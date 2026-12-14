@@ -1548,12 +1548,20 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../sdk/python/kpy/kernel.py"),
     ),
     (
+        "kpy/music.py",
+        include_str!("../../../../sdk/python/kpy/music.py"),
+    ),
+    (
         "kpy/posterior.py",
         include_str!("../../../../sdk/python/kpy/posterior.py"),
     ),
     (
         "kpy/project.py",
         include_str!("../../../../sdk/python/kpy/project.py"),
+    ),
+    (
+        "kpy/sfx.py",
+        include_str!("../../../../sdk/python/kpy/sfx.py"),
     ),
     (
         "kpy/sim.py",

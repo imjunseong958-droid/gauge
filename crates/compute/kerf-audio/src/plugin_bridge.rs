@@ -391,13 +391,20 @@ impl SubprocessPluginBridge {
         res
     }
 
-    fn process_shm_chunk(&mut self, events: &[PluginMidiEvent], audio_inout: &mut [f32]) -> Result<(), String> {
+    fn process_shm_chunk(
+        &mut self,
+        events: &[PluginMidiEvent],
+        audio_inout: &mut [f32],
+    ) -> Result<(), String> {
         let frames = audio_inout.len() / CHANNELS;
         let ev_count = events.len().min(shm_layout::MAX_EVENTS);
         let audio_bytes = audio_inout.len() * 4;
 
         {
-            let shm = self.shm.as_mut().ok_or_else(|| "SHM unavailable".to_owned())?;
+            let shm = self
+                .shm
+                .as_mut()
+                .ok_or_else(|| "SHM unavailable".to_owned())?;
             // 1. Pack binary MIDI/MPE/automation events.
             if ev_count > 0 {
                 let ev_bytes = ev_count * shm_layout::EVENT_STRIDE;
@@ -433,7 +440,10 @@ impl SubprocessPluginBridge {
         self.ring_doorbell()?;
 
         // 4. Read processed audio back directly from SHM.
-        let shm = self.shm.as_mut().ok_or_else(|| "SHM unavailable".to_owned())?;
+        let shm = self
+            .shm
+            .as_mut()
+            .ok_or_else(|| "SHM unavailable".to_owned())?;
         let mut out_bytes = vec![0u8; audio_bytes];
         shm.read_at(shm_layout::AUDIO_OFFSET, &mut out_bytes)?;
         for (dst, chunk) in audio_inout.iter_mut().zip(out_bytes.as_chunks::<4>().0) {
@@ -1128,7 +1138,10 @@ for line in sys.stdin:
         let cmd = vec!["python3".to_owned(), "-c".to_owned(), py_worker.to_owned()];
         let mut bridge = SubprocessPluginBridge::spawn(cmd, "clap.test_sub", None)
             .expect("spawn test subprocess plugin");
-        assert!(!bridge.uses_shm(), "v1 worker must fall back cleanly to NDJSON");
+        assert!(
+            !bridge.uses_shm(),
+            "v1 worker must fall back cleanly to NDJSON"
+        );
         assert_eq!(bridge.latency_samples(), 16);
 
         // State chunk fetch & restore across process boundary.

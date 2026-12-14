@@ -585,8 +585,8 @@ pub fn encode_smf(clip: &MidiClip) -> Vec<u8> {
             continue;
         }
         let tick = (pb.beat.max(0.0) * f64::from(SMF_PPQN)).round() as u32;
-        let raw14 = ((pb.value.clamp(-1.0, 1.0) * 8191.0).round() as i32 + 8192).clamp(0, 16383)
-            as u16;
+        let raw14 =
+            ((pb.value.clamp(-1.0, 1.0) * 8191.0).round() as i32 + 8192).clamp(0, 16383) as u16;
         raw.push(RawEv {
             tick,
             order: 3,
@@ -742,8 +742,8 @@ pub fn decode_smf_tracks(bytes: &[u8]) -> Result<Vec<MidiClip>, String> {
                             return Err("truncated SMF meta event".to_owned());
                         }
                         if meta_type == 0x03 && track_name.is_empty() {
-                            track_name =
-                                String::from_utf8_lossy(&trk[cursor..cursor + meta_len]).into_owned();
+                            track_name = String::from_utf8_lossy(&trk[cursor..cursor + meta_len])
+                                .into_owned();
                         } else if meta_type == 0x51 && meta_len == 3 {
                             let us = (u32::from(trk[cursor]) << 16)
                                 | (u32::from(trk[cursor + 1]) << 8)

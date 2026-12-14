@@ -2595,9 +2595,7 @@ mod tests {
             .axes
             .iter()
             .take(2)
-            .map(|ax| {
-                f64::from(ax.weights[42]).powi(2) + f64::from(ax.weights[217]).powi(2)
-            })
+            .map(|ax| f64::from(ax.weights[42]).powi(2) + f64::from(ax.weights[217]).powi(2))
             .sum();
         assert!(
             top_energy > 1.7,
@@ -2719,7 +2717,9 @@ mod tests {
             "1D Wasserstein W1 must strictly reflect spectral distance across bands"
         );
         // Verify triangle inequality: W1(b0, b2) <= W1(b0, b1) + W1(b1, b2) + eps.
-        assert!(erb_w1_slices(&b0, &b2) <= erb_w1_slices(&b0, &b1) + erb_w1_slices(&b1, &b2) + 1e-12);
+        assert!(
+            erb_w1_slices(&b0, &b2) <= erb_w1_slices(&b0, &b1) + erb_w1_slices(&b1, &b2) + 1e-12
+        );
 
         // Multi-round ACCPM PreferencePolytope stays closer to chosen winners than rejected cuts.
         let mk = |id: &str, band: usize, bright: f64| -> SoundAtlasEntry {
@@ -2756,8 +2756,14 @@ mod tests {
             &["harsh_hi".to_owned(), "dark".to_owned()],
         )
         .expect("ACCPM round 1");
-        assert!(c1.timbral_distance(&entries[1].fingerprint) < c1.timbral_distance(&entries[2].fingerprint));
-        assert!(c1.timbral_distance(&entries[1].fingerprint) < c1.timbral_distance(&entries[0].fingerprint));
+        assert!(
+            c1.timbral_distance(&entries[1].fingerprint)
+                < c1.timbral_distance(&entries[2].fingerprint)
+        );
+        assert!(
+            c1.timbral_distance(&entries[1].fingerprint)
+                < c1.timbral_distance(&entries[0].fingerprint)
+        );
         assert_eq!(poly.constraints.len(), 2);
     }
 

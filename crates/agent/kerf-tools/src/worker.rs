@@ -2115,9 +2115,9 @@ fn handle_env_reset(mut params: Map<String, Value>) -> Result<Value, McpError> {
         .remove("env_id")
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| McpError::new(McpCode::InvalidArguments, "`env.reset` requires `env_id`"))?;
-    let seed = params.remove("seed").and_then(Value::as_u64).unwrap_or(0);
+    let seed = params.get("seed").and_then(Value::as_u64).unwrap_or(0);
     let render_aovs = params
-        .remove("render_aovs")
+        .get("render_aovs")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let rand: Option<kerf_engine::world::env::DomainRandomizationSpec> =
@@ -2161,7 +2161,7 @@ fn handle_env_step(mut params: Map<String, Value>) -> Result<Value, McpError> {
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| McpError::new(McpCode::InvalidArguments, "`env.step` requires `env_id`"))?;
     let render_aovs = params
-        .remove("render_aovs")
+        .get("render_aovs")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let action: kerf_engine::world::env::EnvAction = match params.remove("action") {

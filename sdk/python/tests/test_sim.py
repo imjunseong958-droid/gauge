@@ -119,6 +119,8 @@ class TestSimSpecs(unittest.TestCase):
                 "usd_bytes": 12345,
                 "gpu_accelerated": True,
                 "momentum_residual": 1e-12,
+                "energy_balance_residual": 2e-11,
+                "dissipated_energy": 0.04,
             }
         )
         self.assertEqual(rep.broken_bonds, 5)
@@ -126,6 +128,36 @@ class TestSimSpecs(unittest.TestCase):
         self.assertEqual(rep.usd_out, Path("/tmp/shatter.usda"))
         self.assertTrue(rep.gpu_accelerated)
         self.assertAlmostEqual(rep.momentum_residual or 0.0, 1e-12)
+        self.assertAlmostEqual(rep.energy_balance_residual or 0.0, 2e-11)
+        self.assertAlmostEqual(rep.dissipated_energy or 0.0, 0.04)
+
+    def test_phs_gpu_vbd_dec_inverse_and_kernel_domains(self) -> None:
+        from kpy.sim import build_port_hamiltonian_request
+
+        sheet = kpy.Geo.grid(1.0, 1.0, 2, 2)
+        vbd_req = build_ipc_request(sheet, use_gpu_vbd=True, vbd_iterations=16)
+        self.assertTrue(vbd_req["use_gpu_vbd"])
+        self.assertEqual(vbd_req["vbd_iterations"], 16)
+
+        phs_req = build_port_hamiltonian_request(
+            sheet,
+            bodies=[kpy.PhsBody(position=(0.0, -0.5, 0.0), mass=1.5)],
+            ports=[kpy.PhsPort.body_to_surface(0, 4, stiffness=180.0)],
+            frames=8,
+        )
+        self.assertEqual(phs_req["solver"], "port_hamiltonian")
+        self.assertEqual(phs_req["ports"][0]["a"]["kind"], "rigid_body")
+        self.assertEqual(phs_req["ports"][0]["b"]["kind"], "surface_vertex")
+
+        dec_phys = kpy.InversePhysics(
+            gravity=(0.0, -9.81, 0.0),
+            anchor_stiffness=40.0,
+            stretch_stiffness=8.0,
+            bending_stiffness=1.5,
+        ).to_spec()
+        self.assertEqual(dec_phys["stretch_stiffness"], 8.0)
+        self.assertEqual(dec_phys["bending_stiffness"], 1.5)
+        self.assertEqual(kpy.KERNEL_DOMAINS, ("image", "surface", "geometry", "audio", "field"))
 
 
 @unittest.skipUnless(os.environ.get("KERF_BIN"), "set KERF_BIN to run live engine DOP sim tests")

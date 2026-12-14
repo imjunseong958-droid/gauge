@@ -129,3 +129,84 @@ fn geometry_wrangle_lazily_computes_dec_curvature_and_writes_groups_and_attrs() 
     let mask = with_grp.point_groups.get("upper").unwrap();
     assert!(mask.iter().any(|&b| b) && mask.iter().any(|&b| !b));
 }
+
+#[test]
+fn audio_and_field_domains_match_cpu_dual_ad_and_emit_wgsl() {
+    use kerf_kernel::program::{
+        pack_audio_samples, pack_field_points, AudioSamplePoint, DualSeed, FieldSamplePoint,
+    };
+
+    // 1. Audio DSP domain: composed 2-stage stereo gain + soft saturation (`fn fused_audio`).
+    let audio_prog = CompiledProgram::compose_audio(&[
+        "vec2(left * p0 + sin(phase) * p1, right * p0 + cos(phase) * p1)",
+        "let x = sample; vec2(x.x / (1.0 + abs(x.x)), x.y / (1.0 + abs(x.y)))",
+    ])
+    .unwrap();
+    assert_eq!(audio_prog.domain(), KernelDomain::Audio);
+    let audio_wgsl = audio_prog.emit_wgsl();
+    assert_eq!(audio_wgsl.entry_point, "fused_audio");
+    assert!(audio_wgsl.wgsl.contains("fn fused_audio"));
+    assert!(audio_wgsl.wgsl.contains("@workgroup_size(64, 1, 1)"));
+
+    let s = AudioSamplePoint {
+        left: 0.4,
+        right: -0.3,
+        phase: 0.7,
+        freq_hz: 440.0,
+        ..Default::default()
+    };
+    assert_eq!(pack_audio_samples(&[s]).len(), 5);
+    let make_au = |p0: f32| ProgramUniforms {
+        mix: 1.0,
+        stages: vec![
+            StageParams {
+                p: [p0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            StageParams::default(),
+        ],
+        ..Default::default()
+    };
+    let u0 = make_au(1.5);
+    let cpu_out = audio_prog.eval_audio_slice(&[s], &u0)[0];
+    let dual_out = audio_prog.eval_audio_dual(&s, &u0, DualSeed::Param { stage: 0, index: 0 });
+    assert!((dual_out[0].value - cpu_out[0]).abs() < 1e-6);
+    let eps = 1e-3f32;
+    let p_plus = audio_prog.eval_audio_slice(&[s], &make_au(1.5 + eps))[0];
+    let p_minus = audio_prog.eval_audio_slice(&[s], &make_au(1.5 - eps))[0];
+    let fd_l = (p_plus[0] - p_minus[0]) / (2.0 * eps);
+    assert!(
+        (dual_out[0].deriv - fd_l).abs() < 2e-3,
+        "Audio AD={} vs FD={fd_l}",
+        dual_out[0].deriv
+    );
+
+    // 2. Field domain: 3D buoyancy/density/SDF field expression (`fn fused_field`).
+    let field_prog = CompiledProgram::compile_field(
+        "vec4(v.x, v.y + p0 * (temp - 293.15) * rho, v.z, sdf)",
+    )
+    .unwrap();
+    assert_eq!(field_prog.domain(), KernelDomain::Field);
+    let field_wgsl = field_prog.emit_wgsl();
+    assert_eq!(field_wgsl.entry_point, "fused_field");
+    assert!(field_wgsl.wgsl.contains("fn fused_field"));
+
+    let fp = FieldSamplePoint {
+        pos: [0.2, 0.5, -0.1],
+        vel: [0.1, 0.4, -0.2],
+        density: 0.8,
+        temperature: 1293.15,
+        sdf: -0.05,
+        ..Default::default()
+    };
+    assert_eq!(pack_field_points(&[fp]).len(), 5);
+    let fu = ProgramUniforms::single(StageParams {
+        p: [0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ..Default::default()
+    });
+    let f_out = field_prog.eval_field_slice(&[fp], &fu)[0];
+    assert!((f_out[1] - 8.4).abs() < 1e-4, "got {:?}", f_out);
+    assert!((f_out[3] + 0.05).abs() < 1e-6);
+    let f_dual = field_prog.eval_field_dual(&fp, &fu, DualSeed::Roughness);
+    assert!((f_dual[1].deriv - 10.0).abs() < 1e-4, "got {}", f_dual[1].deriv);
+}

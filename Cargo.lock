@@ -3602,6 +3602,7 @@ dependencies = [
  "base64",
  "kerf-lang",
  "kerf-model",
+ "kerf-oracle",
  "kerf-sidecar",
  "rayon",
  "serde",

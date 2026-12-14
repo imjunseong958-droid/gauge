@@ -32,6 +32,9 @@ def _stdlib_ids(kind: str) -> tuple[str, ...]:
 KERNEL_OPS: tuple[str, ...] = _catalog.OPS
 """Each `op` of `kernel.fx@1` (`Kernel.op`), as the engine's catalog lists them."""
 
+KERNEL_DOMAINS: tuple[str, ...] = ("image", "surface", "geometry", "audio", "field")
+"""All five execution domains supported by Kerf's unified E-Graph/AD/WGSL kernel compiler."""
+
 BLEND_MODES: tuple[str, ...] = (
     "normal",
     "add",

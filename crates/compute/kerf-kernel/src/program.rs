@@ -74,6 +74,16 @@ pub enum KernelDomain {
     /// over `GeoTable` points (`P`/`pos`, `N`/`normal`, `Cd`/`color`, `rest`, `pscale`, `id`,
     /// `curvature`, `uv`, `ptnum`, `numpt`).
     Geometry,
+    /// 1D sample-accurate Audio DSP / waveshaper / synthesizer compute domain
+    /// (`@workgroup_size(64, 1, 1)`, `fn fused_audio`) evaluating over packed [`AudioSamplePoint`]
+    /// buffers (`sample`, `left`/`L`, `right`/`R`, `env`, `gain`, `phase`, `freq`, `sr`/`sample_rate`,
+    /// `sample_time`, `norm_t`, `sample_idx`/`idx`, `num_samples`).
+    Audio,
+    /// 3D volumetric & continuum spacetime Field compute domain (`@workgroup_size(64, 1, 1)`,
+    /// `fn fused_field`) evaluating pointwise expressions over packed [`FieldSamplePoint`] grids
+    /// (`P`/`pos`/`world_pos`, `N`/`normal`, `v`/`vel`, `value`/`field`, `rho`/`density`,
+    /// `temp`/`temperature`, `sdf`, `uv`, `ptnum`, `numpt`).
+    Field,
 }
 
 /// Bitmask of inputs read by a compiled kernel program.
@@ -561,6 +571,178 @@ pub fn pack_geo_points(points: &[GeoPoint]) -> Vec<[f32; 4]> {
     out
 }
 
+/// One stereo audio sample frame evaluated by a [`KernelDomain::Audio`] DSP kernel program.
+///
+/// Shares the exact 5-`vec4<f32>` packed storage-buffer layout with [`SurfacePoint`]/[`GeoPoint`]:
+/// - `[0]` = `[left, right, env, gain]`
+/// - `[1]` = `[phase, freq_hz, sample_rate, sample_time]`
+/// - `[2]` = `[0.0, 0.0, 0.0, norm_t]`
+/// - `[3]` = `[0.0, 0.0, 0.0, 0.0]`
+/// - `[4]` = `[norm_t, sample_time, sample_idx, num_samples]`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioSamplePoint {
+    pub left: f32,
+    pub right: f32,
+    pub env: f32,
+    pub gain: f32,
+    pub phase: f32,
+    pub freq_hz: f32,
+    pub sample_rate: f32,
+    pub sample_time: f32,
+    pub norm_t: f32,
+    pub sample_idx: f32,
+    pub num_samples: f32,
+}
+
+impl Default for AudioSamplePoint {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            right: 0.0,
+            env: 1.0,
+            gain: 1.0,
+            phase: 0.0,
+            freq_hz: 440.0,
+            sample_rate: 48_000.0,
+            sample_time: 0.0,
+            norm_t: 0.0,
+            sample_idx: 0.0,
+            num_samples: 1.0,
+        }
+    }
+}
+
+impl AudioSamplePoint {
+    /// Pack this sample into `5` `vec4<f32>` slots matching the `fused_audio` WGSL storage layout.
+    #[inline]
+    pub const fn pack_vec4s(&self) -> [[f32; 4]; SURFACE_POINT_VEC4S] {
+        [
+            [self.left, self.right, self.env, self.gain],
+            [self.phase, self.freq_hz, self.sample_rate, self.sample_time],
+            [0.0, 0.0, 0.0, self.norm_t],
+            [0.0, 0.0, 0.0, 0.0],
+            [
+                self.norm_t,
+                self.sample_time,
+                self.sample_idx,
+                self.num_samples,
+            ],
+        ]
+    }
+
+    #[inline]
+    fn to_cpu_input(self) -> CpuPixelInput {
+        CpuPixelInput {
+            src_px: [self.left, self.right, self.env, self.gain],
+            px: [0.0, 0.0],
+            size: [0.0, 0.0],
+            uv: [self.norm_t, self.sample_time],
+            world_pos: [self.phase, self.freq_hz, self.sample_rate],
+            surface_normal: [0.0, 0.0, 0.0],
+            view_dir: [0.0, 0.0, 0.0],
+            roughness: self.sample_time,
+            metallic: self.norm_t,
+            curvature: 0.0,
+            pt_info: [self.sample_idx, self.num_samples],
+        }
+    }
+}
+
+/// Pack a slice of [`AudioSamplePoint`] values into flat `vec4<f32>` elements (`points.len() * 5`)
+/// for uploading to binding `@group(0) @binding(1)` of a [`KernelDomain::Audio`] shader.
+pub fn pack_audio_samples(samples: &[AudioSamplePoint]) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(samples.len().saturating_mul(SURFACE_POINT_VEC4S));
+    for s in samples {
+        out.extend_from_slice(&s.pack_vec4s());
+    }
+    out
+}
+
+/// One 3D spacetime continuum/volumetric field sample evaluated by a [`KernelDomain::Field`] kernel.
+///
+/// Shares the exact 5-`vec4<f32>` packed storage-buffer layout:
+/// - `[0]` = `value` (`vec4`: arbitrary multi-channel field payload)
+/// - `[1]` = `[pos.x, pos.y, pos.z, density]`
+/// - `[2]` = `[normal.x, normal.y, normal.z, temperature]`
+/// - `[3]` = `[vel.x, vel.y, vel.z, sdf]`
+/// - `[4]` = `[uv.x, uv.y, ptnum, numpt]`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FieldSamplePoint {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub vel: [f32; 3],
+    pub value: [f32; 4],
+    pub density: f32,
+    pub temperature: f32,
+    pub sdf: f32,
+    pub uv: [f32; 2],
+    pub ptnum: f32,
+    pub numpt: f32,
+}
+
+impl Default for FieldSamplePoint {
+    fn default() -> Self {
+        Self {
+            pos: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            vel: [0.0; 3],
+            value: [0.0, 0.0, 0.0, 1.0],
+            density: 0.0,
+            temperature: 293.15,
+            sdf: 0.0,
+            uv: [0.0; 2],
+            ptnum: 0.0,
+            numpt: 1.0,
+        }
+    }
+}
+
+impl FieldSamplePoint {
+    /// Pack this field sample into `5` `vec4<f32>` slots matching the `fused_field` WGSL layout.
+    #[inline]
+    pub const fn pack_vec4s(&self) -> [[f32; 4]; SURFACE_POINT_VEC4S] {
+        [
+            self.value,
+            [self.pos[0], self.pos[1], self.pos[2], self.density],
+            [
+                self.normal[0],
+                self.normal[1],
+                self.normal[2],
+                self.temperature,
+            ],
+            [self.vel[0], self.vel[1], self.vel[2], self.sdf],
+            [self.uv[0], self.uv[1], self.ptnum, self.numpt],
+        ]
+    }
+
+    #[inline]
+    fn to_cpu_input(self) -> CpuPixelInput {
+        CpuPixelInput {
+            src_px: self.value,
+            px: [0.0, 0.0],
+            size: [0.0, 0.0],
+            uv: self.uv,
+            world_pos: self.pos,
+            surface_normal: self.normal,
+            view_dir: self.vel,
+            roughness: self.density,
+            metallic: self.temperature,
+            curvature: self.sdf,
+            pt_info: [self.ptnum, self.numpt],
+        }
+    }
+}
+
+/// Pack a slice of [`FieldSamplePoint`] values into flat `vec4<f32>` elements (`points.len() * 5`)
+/// for uploading to binding `@group(0) @binding(1)` of a [`KernelDomain::Field`] shader.
+pub fn pack_field_points(points: &[FieldSamplePoint]) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(points.len().saturating_mul(SURFACE_POINT_VEC4S));
+    for pt in points {
+        out.extend_from_slice(&pt.pack_vec4s());
+    }
+    out
+}
+
 /// Which scalar input to differentiate with respect to during [`CompiledProgram::eval_dual`] or
 /// [`CompiledProgram::eval_surface_dual`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,6 +867,29 @@ impl CompiledProgram {
     /// saturation.
     pub fn compose_geometry(sources: &[&str]) -> Result<Self, CompileError> {
         Self::compose_in_domain(KernelDomain::Geometry, sources)
+    }
+
+    /// Compile a single 1D Audio DSP / waveshaper / synth program into an E-Graph-optimized SSA
+    /// graph (`KernelDomain::Audio`, emitting `fn fused_audio`).
+    pub fn compile_audio(source: &str) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Audio, &[source])
+    }
+
+    /// Compose $K \ge 1$ 1D Audio DSP stages into a single SSA graph (operator monoid), wiring
+    /// each stage's output into the next stage's `sample`/`left`/`right` inputs before saturation.
+    pub fn compose_audio(sources: &[&str]) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Audio, sources)
+    }
+
+    /// Compile a single 3D volumetric/continuum spacetime Field kernel into an E-Graph-optimized
+    /// SSA graph (`KernelDomain::Field`, emitting `fn fused_field`).
+    pub fn compile_field(source: &str) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Field, &[source])
+    }
+
+    /// Compose $K \ge 1$ 3D spacetime Field stages into a single SSA graph before saturation.
+    pub fn compose_field(sources: &[&str]) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Field, sources)
     }
 
     /// Compose $K \ge 1$ 3D Surface-domain shaders into a single SSA graph before bounded E-Graph
@@ -816,6 +1021,8 @@ impl CompiledProgram {
             KernelDomain::Image => 0u64,
             KernelDomain::Surface => 1u64 << 48,
             KernelDomain::Geometry => 2u64 << 48,
+            KernelDomain::Audio => 3u64 << 48,
+            KernelDomain::Field => 4u64 << 48,
         };
         let meta = dom_bit | ((self.inputs.0 as u64) << 16) | (self.stage_count as u64 & 0xffff);
         let mixed = meta.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -1218,6 +1425,176 @@ impl CompiledProgram {
         [out[0], out[1], out[2], out[3]]
     }
 
+    /// Evaluate a [`KernelDomain::Audio`] DSP kernel at one [`AudioSamplePoint`] using pre-packed
+    /// uniforms (`[left, right, aux0, aux1]`).
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Audio` program.
+    #[inline]
+    pub fn eval_audio_packed(
+        &self,
+        sample: &AudioSamplePoint,
+        packed: &[[f32; 4]],
+        scratch: &mut CpuScratch,
+    ) -> [f32; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Audio,
+            "cannot evaluate a non-Audio program with eval_audio*"
+        );
+        let input = sample.to_cpu_input();
+        self.cpu_plan
+            .eval_f32(scratch, &input, packed, |_, _, _| [0.0; 4])
+    }
+
+    /// Evaluate a [`KernelDomain::Audio`] DSP kernel across a slice of [`AudioSamplePoint`] frames.
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Audio` program.
+    pub fn eval_audio_slice(
+        &self,
+        samples: &[AudioSamplePoint],
+        uniforms: &ProgramUniforms,
+    ) -> Vec<[f32; 4]> {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Audio,
+            "cannot evaluate a non-Audio program with eval_audio_slice"
+        );
+        let packed = uniforms.pack();
+        if samples.len() >= 1024 {
+            use rayon::prelude::*;
+            let mut out = vec![[0.0f32; 4]; samples.len()];
+            out.par_chunks_mut(256)
+                .zip(samples.par_chunks(256))
+                .for_each(|(out_chunk, s_chunk)| {
+                    let mut scratch = CpuScratch::new();
+                    for (dst, s) in out_chunk.iter_mut().zip(s_chunk) {
+                        *dst = self.eval_audio_packed(s, &packed, &mut scratch);
+                    }
+                });
+            out
+        } else {
+            let mut scratch = CpuScratch::new();
+            samples
+                .iter()
+                .map(|s| self.eval_audio_packed(s, &packed, &mut scratch))
+                .collect()
+        }
+    }
+
+    /// Evaluate a [`KernelDomain::Audio`] DSP kernel with exact Forward-Mode AD ([`Dual`]) at
+    /// `sample` with respect to `seed` (e.g. `DualSeed::Param`, `DualSeed::ColorChannel(0)` for
+    /// `left`, `DualSeed::WorldPos(0)` for `phase`, `DualSeed::Time`).
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Audio` program.
+    pub fn eval_audio_dual(
+        &self,
+        sample: &AudioSamplePoint,
+        uniforms: &ProgramUniforms,
+        seed: DualSeed,
+    ) -> [Dual; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Audio,
+            "cannot evaluate a non-Audio program with eval_audio_dual"
+        );
+        let packed = uniforms.pack();
+        let input = sample.to_cpu_input();
+        let out = self.graph.eval_generic::<Dual>(
+            &self.roots,
+            |name| resolve_input_dual(name, &input, &packed, seed),
+            |_, _, _| [Dual::constant(0.0); 4],
+        );
+        [out[0], out[1], out[2], out[3]]
+    }
+
+    /// Evaluate a [`KernelDomain::Field`] spacetime kernel at one [`FieldSamplePoint`] using
+    /// pre-packed uniforms.
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Field` program.
+    #[inline]
+    pub fn eval_field_packed(
+        &self,
+        point: &FieldSamplePoint,
+        packed: &[[f32; 4]],
+        scratch: &mut CpuScratch,
+    ) -> [f32; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Field,
+            "cannot evaluate a non-Field program with eval_field*"
+        );
+        let input = point.to_cpu_input();
+        self.cpu_plan
+            .eval_f32(scratch, &input, packed, |_, _, _| [0.0; 4])
+    }
+
+    /// Evaluate a [`KernelDomain::Field`] spacetime kernel across a slice of [`FieldSamplePoint`]
+    /// points.
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Field` program.
+    pub fn eval_field_slice(
+        &self,
+        points: &[FieldSamplePoint],
+        uniforms: &ProgramUniforms,
+    ) -> Vec<[f32; 4]> {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Field,
+            "cannot evaluate a non-Field program with eval_field_slice"
+        );
+        let packed = uniforms.pack();
+        if points.len() >= 1024 {
+            use rayon::prelude::*;
+            let mut out = vec![[0.0f32; 4]; points.len()];
+            out.par_chunks_mut(256)
+                .zip(points.par_chunks(256))
+                .for_each(|(out_chunk, pt_chunk)| {
+                    let mut scratch = CpuScratch::new();
+                    for (dst, pt) in out_chunk.iter_mut().zip(pt_chunk) {
+                        *dst = self.eval_field_packed(pt, &packed, &mut scratch);
+                    }
+                });
+            out
+        } else {
+            let mut scratch = CpuScratch::new();
+            points
+                .iter()
+                .map(|pt| self.eval_field_packed(pt, &packed, &mut scratch))
+                .collect()
+        }
+    }
+
+    /// Evaluate a [`KernelDomain::Field`] spacetime kernel with exact Forward-Mode AD ([`Dual`])
+    /// at `point` with respect to `seed`.
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Field` program.
+    pub fn eval_field_dual(
+        &self,
+        point: &FieldSamplePoint,
+        uniforms: &ProgramUniforms,
+        seed: DualSeed,
+    ) -> [Dual; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Field,
+            "cannot evaluate a non-Field program with eval_field_dual"
+        );
+        let packed = uniforms.pack();
+        let input = point.to_cpu_input();
+        let out = self.graph.eval_generic::<Dual>(
+            &self.roots,
+            |name| resolve_input_dual(name, &input, &packed, seed),
+            |_, _, _| [Dual::constant(0.0); 4],
+        );
+        [out[0], out[1], out[2], out[3]]
+    }
+
     /// Emit a complete OpenCL-safe WGSL `@compute` shader for this program's [`KernelDomain`].
     ///
     /// - For [`KernelDomain::Image`]: emits `fn fused` (`@workgroup_size(16, 16)`) targeting
@@ -1227,11 +1604,23 @@ impl CompiledProgram {
     ///   storage `dst: array<vec4<f32>>`).
     /// - For [`KernelDomain::Geometry`]: emits `fn fused_geometry` (`@workgroup_size(64, 1, 1)`)
     ///   over the same 3 storage-buffer bindings (`pack_geo_points`).
+    /// - For [`KernelDomain::Audio`]: emits `fn fused_audio` (`@workgroup_size(64, 1, 1)`)
+    ///   over the same 3 storage-buffer bindings (`pack_audio_samples`).
+    /// - For [`KernelDomain::Field`]: emits `fn fused_field` (`@workgroup_size(64, 1, 1)`)
+    ///   over the same 3 storage-buffer bindings (`pack_field_points`).
     pub fn emit_wgsl(&self) -> ProgramShader {
         match self.domain {
             KernelDomain::Image => self.emit_image_wgsl_inner(),
             KernelDomain::Surface => self.emit_surface_wgsl_inner(),
-            KernelDomain::Geometry => self.emit_geometry_wgsl_inner(),
+            KernelDomain::Geometry => {
+                self.emit_storage_wgsl_inner(KernelDomain::Geometry, "fused_geometry", "Geometry Wrangle")
+            }
+            KernelDomain::Audio => {
+                self.emit_storage_wgsl_inner(KernelDomain::Audio, "fused_audio", "Audio DSP")
+            }
+            KernelDomain::Field => {
+                self.emit_storage_wgsl_inner(KernelDomain::Field, "fused_field", "Spacetime Field")
+            }
         }
     }
 
@@ -1412,7 +1801,12 @@ impl CompiledProgram {
         }
     }
 
-    fn emit_geometry_wgsl_inner(&self) -> ProgramShader {
+    fn emit_storage_wgsl_inner(
+        &self,
+        domain: KernelDomain,
+        entry_point: &'static str,
+        label: &str,
+    ) -> ProgramShader {
         let (body, root_exprs, stats) = self.graph.emit_wgsl_body(&self.roots, "    ");
         let stride = SURFACE_POINT_VEC4S as u32;
         let need_pr = self.inputs.contains(InputMask::WORLD_POS)
@@ -1428,9 +1822,9 @@ impl CompiledProgram {
             self.inputs.contains(InputMask::UV) || self.inputs.contains(InputMask::PT_INFO);
 
         let mut wgsl = String::with_capacity(body.len() + 1800);
-        wgsl.push_str(
-            "// Compiled by kerf-kernel::program (Geometry Wrangle domain, E-Graph SSA -> OpenCL-safe WGSL)\n",
-        );
+        wgsl.push_str(&format!(
+            "// Compiled by kerf-kernel::program ({label} domain, E-Graph SSA -> OpenCL-safe WGSL)\n"
+        ));
         wgsl.push_str(&format!(
             "struct Uniforms {{ p: array<vec4<f32>, {MAX_FUSED_VEC4S}> }}\n\
              @group(0) @binding(0) var<uniform> u: Uniforms;\n\
@@ -1440,7 +1834,7 @@ impl CompiledProgram {
         wgsl.push_str(FUSED_HELPERS);
         wgsl.push_str(&format!(
             "\n@compute @workgroup_size({SURFACE_WORKGROUP_SIZE}, 1, 1)\n\
-             fn fused_geometry(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
+             fn {entry_point}(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
                  let n_src = arrayLength(&src) / {stride}u;\n\
                  let count = min(arrayLength(&dst), n_src);\n\
                  let idx = id.x;\n\
@@ -1492,8 +1886,8 @@ impl CompiledProgram {
             wgsl,
             stats,
             inputs: self.inputs,
-            domain: KernelDomain::Geometry,
-            entry_point: "fused_geometry",
+            domain,
+            entry_point,
             uniform_vec4s: MAX_FUSED_VEC4S,
             stage_count: self.stage_count,
         }
@@ -2645,17 +3039,29 @@ impl Lowerer<'_> {
         match val {
             Val::F4(v) => Ok(v),
             Val::F3([r, g, b]) => {
-                let a = if self.domain == KernelDomain::Geometry {
+                let a = if matches!(
+                    self.domain,
+                    KernelDomain::Geometry | KernelDomain::Audio | KernelDomain::Field
+                ) {
                     Sym::lit(1.0)
                 } else {
                     self.color_input()[3]
                 };
                 Ok([r, g, b, a])
             }
-            Val::F2([x, y]) if self.domain == KernelDomain::Geometry => {
+            Val::F2([x, y])
+                if matches!(
+                    self.domain,
+                    KernelDomain::Geometry | KernelDomain::Audio | KernelDomain::Field
+                ) =>
+            {
                 Ok([x, y, Sym::lit(0.0), Sym::lit(1.0)])
             }
-            Val::F1(x) if self.domain == KernelDomain::Geometry => {
+            Val::F1(x) if self.domain == KernelDomain::Audio => {
+                // Mono audio scalar broadcasts cleanly to stereo [L, R].
+                Ok([x, x, Sym::lit(0.0), Sym::lit(1.0)])
+            }
+            Val::F1(x) if matches!(self.domain, KernelDomain::Geometry | KernelDomain::Field) => {
                 Ok([x, Sym::lit(0.0), Sym::lit(0.0), Sym::lit(1.0)])
             }
             other => Err(CompileError {
@@ -2829,20 +3235,16 @@ impl Lowerer<'_> {
             }
             "px" => match self.domain {
                 KernelDomain::Image => Ok(Val::F2([Graph::input("px.x"), Graph::input("px.y")])),
-                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
-                    message:
-                        "`px` is only available in Image-domain kernels (not Surface/Geometry shaders)"
-                            .into(),
+                    message: "`px` is only available in Image-domain kernels".into(),
                 }),
             },
             "size" => match self.domain {
                 KernelDomain::Image => Ok(Val::F2([Graph::input("sz.x"), Graph::input("sz.y")])),
-                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
-                    message:
-                        "`size` is only available in Image-domain kernels (not Surface/Geometry shaders)"
-                            .into(),
+                    message: "`size` is only available in Image-domain kernels".into(),
                 }),
             },
             "time" | "t" => Ok(Val::F1(Graph::input("u.p[0u].x"))),
@@ -2861,6 +3263,121 @@ impl Lowerer<'_> {
                 ]))
             }
             "color" => Ok(Val::F4(self.color_input())),
+            "value" | "field" => match self.domain {
+                KernelDomain::Field => Ok(Val::F4(self.color_input())),
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!("`{name}` is only available in Field-domain kernels"),
+                }),
+            },
+            "sample" => match self.domain {
+                KernelDomain::Audio => {
+                    let c = self.color_input();
+                    Ok(Val::F2([c[0], c[1]]))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`sample` identifier is only available in Audio-domain kernels".into(),
+                }),
+            },
+            "left" | "L" => match self.domain {
+                KernelDomain::Audio => Ok(Val::F1(self.color_input()[0])),
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!("`{name}` is only available in Audio-domain kernels"),
+                }),
+            },
+            "right" | "R" => match self.domain {
+                KernelDomain::Audio => Ok(Val::F1(self.color_input()[1])),
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!("`{name}` is only available in Audio-domain kernels"),
+                }),
+            },
+            "env" => match self.domain {
+                KernelDomain::Audio => Ok(Val::F1(self.color_input()[2])),
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`env` is only available in Audio-domain kernels".into(),
+                }),
+            },
+            "gain" => match self.domain {
+                KernelDomain::Audio => Ok(Val::F1(self.color_input()[3])),
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`gain` is only available in Audio-domain kernels".into(),
+                }),
+            },
+            "phase" => match self.domain {
+                KernelDomain::Audio => {
+                    self.mask = self.mask.union(InputMask::WORLD_POS);
+                    Ok(Val::F1(Graph::input("wp.x")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`phase` is only available in Audio-domain kernels".into(),
+                }),
+            },
+            "freq" => match self.domain {
+                KernelDomain::Audio => {
+                    self.mask = self.mask.union(InputMask::WORLD_POS);
+                    Ok(Val::F1(Graph::input("wp.y")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`freq` is only available in Audio-domain kernels".into(),
+                }),
+            },
+            "sr" | "sample_rate" => match self.domain {
+                KernelDomain::Audio => {
+                    self.mask = self.mask.union(InputMask::WORLD_POS);
+                    Ok(Val::F1(Graph::input("wp.z")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!("`{name}` is only available in Audio-domain kernels"),
+                }),
+            },
+            "sample_time" => match self.domain {
+                KernelDomain::Audio => {
+                    self.mask = self.mask.union(InputMask::ROUGHNESS);
+                    Ok(Val::F1(Graph::input("mat.x")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`sample_time` is only available in Audio-domain kernels".into(),
+                }),
+            },
+            "norm_t" => match self.domain {
+                KernelDomain::Audio => {
+                    self.mask = self.mask.union(InputMask::METALLIC);
+                    Ok(Val::F1(Graph::input("mat.y")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`norm_t` is only available in Audio-domain kernels".into(),
+                }),
+            },
+            "sample_idx" | "idx" => match self.domain {
+                KernelDomain::Audio => {
+                    self.mask = self.mask.union(InputMask::PT_INFO);
+                    Ok(Val::F1(Graph::input("pt.x")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!("`{name}` is only available in Audio-domain kernels"),
+                }),
+            },
+            "num_samples" => match self.domain {
+                KernelDomain::Audio => {
+                    self.mask = self.mask.union(InputMask::PT_INFO);
+                    Ok(Val::F1(Graph::input("pt.y")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`num_samples` is only available in Audio-domain kernels".into(),
+                }),
+            },
             "Cd" => match self.domain {
                 KernelDomain::Geometry => Ok(Val::F4(self.color_input())),
                 _ => Err(CompileError {
@@ -2870,10 +3387,10 @@ impl Lowerer<'_> {
             },
             "a" => match self.domain {
                 KernelDomain::Image => Ok(Val::F4(self.color_input())),
-                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
                     message:
-                        "`a` is only available in Image-domain kernels; use `base_color` or `color` in Surface/Geometry kernels"
+                        "`a` is only available in Image-domain kernels; use `base_color`, `color`, `sample`, or `value`"
                             .into(),
                 }),
             },
@@ -2883,24 +3400,25 @@ impl Lowerer<'_> {
                     let uv = [Graph::input("uv.x"), Graph::input("uv.y")];
                     Ok(Val::F4(Graph::sample_2d(TEX_AUX, uv[0], uv[1])))
                 }
-                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
-                    message:
-                        "`b` (secondary image) is only available in Image-domain kernels (not Surface/Geometry kernels)"
-                            .into(),
+                    message: "`b` (secondary image) is only available in Image-domain kernels"
+                        .into(),
                 }),
             },
             "base_color" => match self.domain {
-                KernelDomain::Surface | KernelDomain::Geometry => Ok(Val::F4(self.color_input())),
-                KernelDomain::Image => Err(CompileError {
+                KernelDomain::Surface | KernelDomain::Geometry | KernelDomain::Field => {
+                    Ok(Val::F4(self.color_input()))
+                }
+                _ => Err(CompileError {
                     position: pos,
                     message:
-                        "`base_color` is only available in Surface/Geometry shaders (compile with `compile_surface` or `compile_geometry`)"
+                        "`base_color` is only available in Surface/Geometry/Field shaders"
                             .into(),
                 }),
             },
             "world_pos" | "pos" | "P" => match self.domain {
-                KernelDomain::Surface | KernelDomain::Geometry => {
+                KernelDomain::Surface | KernelDomain::Geometry | KernelDomain::Field => {
                     self.mask = self.mask.union(InputMask::WORLD_POS);
                     Ok(Val::F3([
                         Graph::input("wp.x"),
@@ -2908,15 +3426,15 @@ impl Lowerer<'_> {
                         Graph::input("wp.z"),
                     ]))
                 }
-                KernelDomain::Image => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
                     message: format!(
-                        "`{name}` is only available in Surface/Geometry shaders (compile with `compile_surface` or `compile_geometry`)"
+                        "`{name}` is only available in Surface/Geometry/Field shaders"
                     ),
                 }),
             },
             "normal" | "N" => match self.domain {
-                KernelDomain::Surface | KernelDomain::Geometry => {
+                KernelDomain::Surface | KernelDomain::Geometry | KernelDomain::Field => {
                     self.mask = self.mask.union(InputMask::SURFACE_NORMAL);
                     Ok(Val::F3([
                         Graph::input("wn.x"),
@@ -2924,10 +3442,10 @@ impl Lowerer<'_> {
                         Graph::input("wn.z"),
                     ]))
                 }
-                KernelDomain::Image => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
                     message:
-                        "bare `normal`/`N` is only available in Surface/Geometry shaders (or call `normal(uv)` for the 2D AOV)"
+                        "bare `normal`/`N` is only available in Surface/Geometry/Field shaders (or call `normal(uv)` for the 2D AOV)"
                             .into(),
                 }),
             },
@@ -2940,7 +3458,7 @@ impl Lowerer<'_> {
                         Graph::input("vd.z"),
                     ]))
                 }
-                KernelDomain::Image | KernelDomain::Geometry => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
                     message:
                         "`view_dir` is only available in Surface-domain shaders (compile with `compile_surface`)"
@@ -2963,12 +3481,28 @@ impl Lowerer<'_> {
                             .into(),
                 }),
             },
+            "vel" | "v" => match self.domain {
+                KernelDomain::Field => {
+                    self.mask = self.mask.union(InputMask::VIEW_DIR);
+                    Ok(Val::F3([
+                        Graph::input("vd.x"),
+                        Graph::input("vd.y"),
+                        Graph::input("vd.z"),
+                    ]))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!(
+                        "`{name}` is only available in Field-domain kernels (compile with `compile_field`)"
+                    ),
+                }),
+            },
             "roughness" => match self.domain {
                 KernelDomain::Surface => {
                     self.mask = self.mask.union(InputMask::ROUGHNESS);
                     Ok(Val::F1(Graph::input("mat.x")))
                 }
-                KernelDomain::Image | KernelDomain::Geometry => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
                     message:
                         "`roughness` is only available in Surface-domain shaders (compile with `compile_surface`)"
@@ -2987,12 +3521,22 @@ impl Lowerer<'_> {
                             .into(),
                 }),
             },
+            "rho" | "density" => match self.domain {
+                KernelDomain::Field => {
+                    self.mask = self.mask.union(InputMask::ROUGHNESS);
+                    Ok(Val::F1(Graph::input("mat.x")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!("`{name}` is only available in Field-domain kernels"),
+                }),
+            },
             "metallic" => match self.domain {
                 KernelDomain::Surface => {
                     self.mask = self.mask.union(InputMask::METALLIC);
                     Ok(Val::F1(Graph::input("mat.y")))
                 }
-                KernelDomain::Image | KernelDomain::Geometry => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
                     message:
                         "`metallic` is only available in Surface-domain shaders (compile with `compile_surface`)"
@@ -3011,40 +3555,56 @@ impl Lowerer<'_> {
                             .into(),
                 }),
             },
+            "temp" | "temperature" => match self.domain {
+                KernelDomain::Field => {
+                    self.mask = self.mask.union(InputMask::METALLIC);
+                    Ok(Val::F1(Graph::input("mat.y")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: format!("`{name}` is only available in Field-domain kernels"),
+                }),
+            },
             "curvature" => match self.domain {
                 KernelDomain::Surface | KernelDomain::Geometry => {
                     self.mask = self.mask.union(InputMask::CURVATURE);
                     Ok(Val::F1(Graph::input("mat.z")))
                 }
-                KernelDomain::Image => Err(CompileError {
+                _ => Err(CompileError {
                     position: pos,
                     message:
                         "`curvature` is only available in Surface/Geometry shaders (compile with `compile_surface` or `compile_geometry`)"
                             .into(),
                 }),
             },
+            "sdf" => match self.domain {
+                KernelDomain::Field => {
+                    self.mask = self.mask.union(InputMask::CURVATURE);
+                    Ok(Val::F1(Graph::input("mat.z")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`sdf` is only available in Field-domain kernels".into(),
+                }),
+            },
             "ptnum" => match self.domain {
-                KernelDomain::Geometry => {
+                KernelDomain::Geometry | KernelDomain::Field => {
                     self.mask = self.mask.union(InputMask::PT_INFO);
                     Ok(Val::F1(Graph::input("pt.x")))
                 }
                 _ => Err(CompileError {
                     position: pos,
-                    message:
-                        "`ptnum` is only available in Geometry Wrangle kernels (compile with `compile_geometry`)"
-                            .into(),
+                    message: "`ptnum` is only available in Geometry/Field kernels".into(),
                 }),
             },
             "numpt" => match self.domain {
-                KernelDomain::Geometry => {
+                KernelDomain::Geometry | KernelDomain::Field => {
                     self.mask = self.mask.union(InputMask::PT_INFO);
                     Ok(Val::F1(Graph::input("pt.y")))
                 }
                 _ => Err(CompileError {
                     position: pos,
-                    message:
-                        "`numpt` is only available in Geometry Wrangle kernels (compile with `compile_geometry`)"
-                            .into(),
+                    message: "`numpt` is only available in Geometry/Field kernels".into(),
                 }),
             },
             "p0" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].x")))),
@@ -3081,18 +3641,18 @@ impl Lowerer<'_> {
     }
 
     fn lower_call(&mut self, name: &str, args: &[Expr], pos: usize) -> Result<Val, CompileError> {
-        if matches!(self.domain, KernelDomain::Surface | KernelDomain::Geometry)
+        if self.domain != KernelDomain::Image
             && matches!(name, "sample" | "ids" | "depth" | "normal" | "velocity")
         {
             let hint = if name == "normal" {
-                " (use the `vec3` identifier `normal` or `N` without parentheses in Surface/Geometry shaders)"
+                " (use the `vec3` identifier `normal` or `N` without parentheses in Surface/Geometry/Field shaders)"
             } else {
                 ""
             };
             return Err(CompileError {
                 position: pos,
                 message: format!(
-                    "`{name}(...)` is a 2D texture/AOV call and is not available in Surface/Geometry shaders{hint}"
+                    "`{name}(...)` is a 2D texture/AOV call and is only available in Image-domain kernels{hint}"
                 ),
             });
         }

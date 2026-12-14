@@ -34,6 +34,7 @@ pub mod plugin_bridge;
 mod program;
 pub mod sfx;
 mod source;
+pub mod spatial_oracle;
 mod stretch;
 pub mod studio;
 
@@ -78,6 +79,7 @@ pub use plugin_bridge::{
 pub use program::{PlanError, Program};
 pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 pub use source::{Decoded, Library, Reader};
+pub use spatial_oracle::SpatialFoleyAudioOracle;
 pub use studio::{run_studio_request, AudioStudioRequest, ContactSheetCandidateSpec, FxStageSpec};
 
 use kerf_model::time::FLICKS_PER_SECOND;

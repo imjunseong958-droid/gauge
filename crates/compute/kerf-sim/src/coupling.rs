@@ -458,6 +458,7 @@ pub fn couple_rod_with_solids(
 
 /// Unified two-way multiphysics orchestrator coupling articulations, rigid bodies, MPM,
 /// Eulerian fluid/pyro, deformable cloth, and 1D Cosserat rods through a single dynamic SDF field.
+#[derive(Clone, Debug)]
 pub struct CoupledMultiphysicsWorld {
     pub articulations: Vec<ArticulationState>,
     pub rigid_bodies: Vec<RigidBody>,

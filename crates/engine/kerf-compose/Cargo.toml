@@ -20,6 +20,7 @@ kerf-motion = { path = "../../compute/kerf-motion" }
 kerf-raster = { path = "../../compute/kerf-raster" }
 kerf-sim = { path = "../../compute/kerf-sim" }
 kerf-paths = { path = "../../core/kerf-paths" }
+kerf-world = { path = "../kerf-world" }
 log.workspace = true
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 rayon.workspace = true

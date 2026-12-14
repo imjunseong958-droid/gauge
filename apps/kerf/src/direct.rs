@@ -937,7 +937,7 @@ pub(crate) fn run_scene(spec: &Path, requested: Option<&Path>) -> Result<()> {
     crate::acting::spec_written_where_a_tool_may(&raw, &base, requested)?;
     let parsed: kerf_engine::analysis::scene_glb::SceneRequest = serde_json::from_str(&raw)
         .map_err(|e| crate::coded(crate::USAGE, format!("parsing the scene spec's JSON: {e}")))?;
-    kerf_engine::init_sim_gpu_hooks();
+    kerf_engine::init_unified_backends();
     let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base)
         .map_err(|e| anyhow!("{e}"))?;
     crate::say!("{said}");

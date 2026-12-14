@@ -3719,6 +3719,7 @@ dependencies = [
  "kerf-raster",
  "kerf-sim",
  "kerf-text",
+ "kerf-world",
  "log",
  "lz4_flex",
  "rayon",

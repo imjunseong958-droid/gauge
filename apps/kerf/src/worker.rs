@@ -82,6 +82,7 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static GONE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn run() -> Result<()> {
+    kerf_engine::init_unified_backends();
     let (lines, requests) = mpsc::channel::<String>();
     std::thread::Builder::new()
         .name("kerf-worker-input".into())

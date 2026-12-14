@@ -2081,7 +2081,7 @@ fn handle_scene(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Resul
             format!("parsing scene spec: {e}"),
         )
     })?;
-    kerf_engine::init_sim_gpu_hooks();
+    kerf_engine::init_unified_backends();
     let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base_dir)
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
     serde_json::from_str(&said)

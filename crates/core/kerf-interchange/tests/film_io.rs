@@ -192,6 +192,23 @@ fn usda_stage_emits_time_sampled_se3_curves_camera_and_volume() {
     assert!(usda.contains("def Volume \"DustVdb\""));
     assert!(usda.contains("def OpenVDBAsset \"field\""));
     assert!(usda.contains("asset filePath = @sim/dust.0001.vdb@"));
+
+    // Verify animated reader recovers FPS, 5 SE(3) timeSamples, and exact position/rotation.
+    let anim = kerf_interchange::usd::read_usda_animated(&usda).unwrap();
+    assert!((anim.fps - 24.0).abs() < 1e-9);
+    assert_eq!(anim.meshes.len(), 1);
+    assert_eq!(anim.meshes[0].time_samples.len(), 5);
+    let (f5, m5) = anim.meshes[0].time_samples[4];
+    assert!((f5 - 5.0).abs() < 1e-9);
+    let (t5, q5, s5) = UsdTransform::decompose_matrix4d(&m5);
+    let t_exp = 4.0 / 24.0;
+    assert!((t5[1] - (2.0 - 4.9 * t_exp * t_exp)).abs() < 1e-9);
+    assert!((t5[2] - (t_exp * 1.5)).abs() < 1e-9);
+    let ang_exp = 0.4 * t_exp;
+    let q_exp = [0.0, (ang_exp * 0.5).sin(), 0.0, (ang_exp * 0.5).cos()];
+    let dot_q = (q5[0] * q_exp[0] + q5[1] * q_exp[1] + q5[2] * q_exp[2] + q5[3] * q_exp[3]).abs();
+    assert!((dot_q - 1.0).abs() < 1e-9, "quaternion dot={dot_q}");
+    assert!((s5[0] - 1.0).abs() < 1e-9 && (s5[1] - 1.0).abs() < 1e-9 && (s5[2] - 1.0).abs() < 1e-9);
 }
 
 #[test]

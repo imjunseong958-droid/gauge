@@ -116,6 +116,46 @@ impl UsdTransform {
             [pos[0], pos[1], pos[2], 1.0],
         ]
     }
+
+    /// Decompose a USD row-vector `matrix4d` ($p' = p M$) into `(translation, quat_xyzw, scale)`
+    /// using Shepperd's numerically stable rotation-matrix-to-quaternion extraction.
+    pub fn decompose_matrix4d(m: &[[f64; 4]; 4]) -> ([f64; 3], [f64; 4], [f64; 3]) {
+        let trans = [m[3][0], m[3][1], m[3][2]];
+        // In row-vector convention, row i of upper 3x3 is transformed basis axis i (= col i of R*S).
+        let sx = (m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2]).sqrt();
+        let sy = (m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2]).sqrt();
+        let sz = (m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2]).sqrt();
+        let inv_x = if sx > 1e-12 { 1.0 / sx } else { 0.0 };
+        let inv_y = if sy > 1e-12 { 1.0 / sy } else { 0.0 };
+        let inv_z = if sz > 1e-12 { 1.0 / sz } else { 0.0 };
+        // Column-vector rotation matrix R = (M_3x3 * S^{-1})^T: R[row][col] = M[col][row] * inv_s[col].
+        let r00 = m[0][0] * inv_x;
+        let r10 = m[0][1] * inv_x;
+        let r20 = m[0][2] * inv_x;
+        let r01 = m[1][0] * inv_y;
+        let r11 = m[1][1] * inv_y;
+        let r21 = m[1][2] * inv_y;
+        let r02 = m[2][0] * inv_z;
+        let r12 = m[2][1] * inv_z;
+        let r22 = m[2][2] * inv_z;
+
+        let trace = r00 + r11 + r22;
+        let (x, y, z, w) = if trace > 0.0 {
+            let s = (trace + 1.0).sqrt() * 2.0;
+            ((r21 - r12) / s, (r02 - r20) / s, (r10 - r01) / s, 0.25 * s)
+        } else if r00 > r11 && r00 > r22 {
+            let s = (1.0 + r00 - r11 - r22).sqrt() * 2.0;
+            (0.25 * s, (r01 + r10) / s, (r02 + r20) / s, (r21 - r12) / s)
+        } else if r11 > r22 {
+            let s = (1.0 + r11 - r00 - r22).sqrt() * 2.0;
+            ((r01 + r10) / s, 0.25 * s, (r12 + r21) / s, (r02 - r20) / s)
+        } else {
+            let s = (1.0 + r22 - r00 - r11).sqrt() * 2.0;
+            ((r02 + r20) / s, (r12 + r21) / s, 0.25 * s, (r10 - r01) / s)
+        };
+        let qn = (x * x + y * y + z * z + w * w).sqrt().max(1e-12);
+        (trans, [x / qn, y / qn, z / qn, w / qn], [sx, sy, sz])
+    }
 }
 
 /// `UsdPreviewSurface` PBR material definition.
@@ -1616,4 +1656,201 @@ pub fn read_usda_meshes(text: &str) -> Result<Vec<(String, GeoTable)>, Interchan
         search_pos = start + rb + 1;
     }
     Ok(meshes)
+}
+
+/// One mesh prim parsed from a `.usda` stage along with any `xformOp:transform.timeSamples`
+/// inherited from its enclosing `UsdGeomXform` (or defined directly on the mesh).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdAnimatedMesh {
+    pub name: String,
+    pub geo: GeoTable,
+    /// Ordered `(frame_time_code, row_vector_matrix4d)` keyframes (empty when static).
+    pub time_samples: Vec<(f64, [[f64; 4]; 4])>,
+}
+
+/// Parsed `.usda` stage carrying stage frame rate and all static/animated meshes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdAnimatedStage {
+    pub fps: f64,
+    pub meshes: Vec<UsdAnimatedMesh>,
+}
+
+fn parse_matrix4d_literal(text: &str) -> Result<[[f64; 4]; 4], InterchangeError> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('(') {
+        return Err(err_invalid("expected `(` starting matrix4d literal"));
+    }
+    let end = find_matching_delim(trimmed.as_bytes(), 0, b'(', b')')
+        .ok_or_else(|| err_invalid("unterminated matrix4d literal"))?;
+    let rows = parse_tuple_list::<4>(&trimmed[1..end])?;
+    if rows.len() != 4 {
+        return Err(err_invalid(format!(
+            "expected 4 rows in matrix4d literal, got {}",
+            rows.len()
+        )));
+    }
+    Ok([rows[0], rows[1], rows[2], rows[3]])
+}
+
+type Matrix4dTimeSamples = Vec<(f64, [[f64; 4]; 4])>;
+
+fn parse_time_samples_block(block: &str) -> Result<Matrix4dTimeSamples, InterchangeError> {
+    let mut out = Vec::new();
+    let bytes = block.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let rest = &block[pos..];
+        let Some(colon) = rest.find(':') else {
+            break;
+        };
+        let frame_str = rest[..colon].trim();
+        let frame = frame_str
+            .parse::<f64>()
+            .map_err(|e| err_invalid(format!("invalid timeSample frame `{frame_str}`: {e}")))?;
+        let after_colon = &rest[colon + 1..];
+        let Some(lp) = after_colon.find('(') else {
+            return Err(err_invalid("expected matrix4d after timeSample `:`"));
+        };
+        let rp = find_matching_delim(after_colon.as_bytes(), lp, b'(', b')')
+            .ok_or_else(|| err_invalid("unterminated matrix4d in timeSamples"))?;
+        let mat = parse_matrix4d_literal(&after_colon[lp..=rp])?;
+        out.push((frame, mat));
+        pos += colon + 1 + rp + 1;
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out)
+}
+
+fn extract_block_time_samples(body: &str) -> Result<Matrix4dTimeSamples, InterchangeError> {
+    // Only inspect statements directly inside `body` (skipping nested `def ... { ... }` children).
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let rest = &body[pos..];
+        if rest.starts_with("def ") {
+            let Some(lb) = rest.find('{') else {
+                break;
+            };
+            let rb = find_matching_delim(rest.as_bytes(), lb, b'{', b'}')
+                .ok_or_else(|| err_invalid("unterminated nested block"))?;
+            pos += rb + 1;
+            continue;
+        }
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        let line = &rest[..line_end];
+        if line.contains("xformOp:transform.timeSamples") {
+            let Some(lb) = rest.find('{') else {
+                return Err(err_invalid("missing `{` for xformOp:transform.timeSamples"));
+            };
+            let rb = find_matching_delim(rest.as_bytes(), lb, b'{', b'}')
+                .ok_or_else(|| err_invalid("unterminated xformOp:transform.timeSamples"))?;
+            return parse_time_samples_block(&rest[lb + 1..rb]);
+        }
+        if line.contains("matrix4d xformOp:transform =")
+            && let Some(eq) = line.find('=')
+        {
+            let mat = parse_matrix4d_literal(&line[eq + 1..])?;
+            return Ok(vec![(0.0, mat)]);
+        }
+        pos += line_end.saturating_add(1);
+    }
+    Ok(Vec::new())
+}
+
+fn walk_usda_blocks(
+    body: &str,
+    inherited: &[(f64, [[f64; 4]; 4])],
+    out: &mut Vec<UsdAnimatedMesh>,
+) -> Result<(), InterchangeError> {
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let rest = &body[pos..];
+        if rest.starts_with("def ") {
+            let Some(lb) = rest.find('{') else {
+                break;
+            };
+            let rb = find_matching_delim(rest.as_bytes(), lb, b'{', b'}')
+                .ok_or_else(|| err_invalid("unterminated `def` block in usda"))?;
+            let header = &rest[..lb];
+            let inner = &rest[lb + 1..rb];
+            let prim_name = parse_quoted_after(header)
+                .map(|(n, _)| n)
+                .unwrap_or_else(|| "prim".to_owned());
+
+            if header.starts_with("def Mesh ") {
+                let geo = parse_mesh_block(inner)?;
+                let own = extract_block_time_samples(inner)?;
+                let time_samples = if own.is_empty() {
+                    inherited.to_vec()
+                } else {
+                    own
+                };
+                out.push(UsdAnimatedMesh {
+                    name: prim_name,
+                    geo,
+                    time_samples,
+                });
+            } else if header.starts_with("def Xform ") || header.starts_with("def Scope ") {
+                let own = extract_block_time_samples(inner)?;
+                let next_samples = if own.is_empty() { inherited } else { &own };
+                walk_usda_blocks(inner, next_samples, out)?;
+            }
+            pos += rb + 1;
+            continue;
+        }
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        pos += line_end.saturating_add(1);
+    }
+    Ok(())
+}
+
+/// Parse an ASCII `#usda 1.0` stage preserving stage FPS and per-mesh `xformOp:transform.timeSamples`
+/// (including transforms authored on parent `UsdGeomXform` prims such as RBD fracture shards).
+pub fn read_usda_animated(text: &str) -> Result<UsdAnimatedStage, InterchangeError> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("#usda 1.0") {
+        return Err(err_invalid("expected `#usda 1.0` header"));
+    }
+    let mut fps = 24.0;
+    if let Some(lp) = trimmed.find('(')
+        && let Some(rp) = find_matching_delim(trimmed.as_bytes(), lp, b'(', b')')
+    {
+        let meta = &trimmed[lp + 1..rp];
+        for key in ["timeCodesPerSecond", "framesPerSecond"] {
+            if let Some(pos) = meta.find(key) {
+                let line_end = meta[pos..].find('\n').unwrap_or(meta.len() - pos);
+                let line = &meta[pos..pos + line_end];
+                if let Some(eq) = line.find('=')
+                    && let Ok(v) = line[eq + 1..].trim().parse::<f64>()
+                    && v.is_finite()
+                    && v > 0.0
+                {
+                    fps = v;
+                    break;
+                }
+            }
+        }
+    }
+    let mut meshes = Vec::new();
+    walk_usda_blocks(trimmed, &[], &mut meshes)?;
+    Ok(UsdAnimatedStage { fps, meshes })
 }

@@ -2711,6 +2711,7 @@ class Project:
         matte: str | None = None,
         captions: bool = False,
         gpu: bool = False,
+        aov: bool = False,
         frames: int | None = None,
         sheet: int | None = None,
         scale: float | None = None,
@@ -2720,28 +2721,29 @@ class Project:
         out_p = Path(out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         at_str = _fmt_time(at, float(self.rate))
-        worker_params: dict[str, Any] = {
-            "project": str(doc),
-            "out": str(out_p.resolve()),
-            "at": at_str,
-            "captions": bool(captions),
-            "gpu": bool(gpu),
-        }
-        if sequence:
-            worker_params["sequence"] = sequence
-        if pass_kind:
-            worker_params["pass"] = pass_kind
-        if matte:
-            worker_params["matte"] = [matte] if isinstance(matte, str) else list(matte)
-        if frames is not None:
-            worker_params["frames"] = int(frames)
-        if sheet is not None:
-            worker_params["sheet"] = int(sheet)
-        if scale is not None:
-            worker_params["scale"] = float(scale)
-        via_worker = _call_project_worker(self.dir, "frame", worker_params)
-        if via_worker is not None:
-            return out_p
+        if not aov:
+            worker_params: dict[str, Any] = {
+                "project": str(doc),
+                "out": str(out_p.resolve()),
+                "at": at_str,
+                "captions": bool(captions),
+                "gpu": bool(gpu),
+            }
+            if sequence:
+                worker_params["sequence"] = sequence
+            if pass_kind:
+                worker_params["pass"] = pass_kind
+            if matte:
+                worker_params["matte"] = [matte] if isinstance(matte, str) else list(matte)
+            if frames is not None:
+                worker_params["frames"] = int(frames)
+            if sheet is not None:
+                worker_params["sheet"] = int(sheet)
+            if scale is not None:
+                worker_params["scale"] = float(scale)
+            via_worker = _call_project_worker(self.dir, "frame", worker_params)
+            if via_worker is not None:
+                return out_p
 
         cmd = ["frame", str(doc), "--at", at_str, "--out", str(out_p)]
         if sequence:
@@ -2754,6 +2756,8 @@ class Project:
             cmd.append("--captions")
         if gpu:
             cmd.append("--gpu")
+        if aov:
+            cmd.append("--aov")
         if frames is not None:
             cmd.extend(["--frames", str(int(frames))])
         if sheet is not None:

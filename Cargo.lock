@@ -4123,6 +4123,7 @@ dependencies = [
  "kerf-decode",
  "kerf-generate-api",
  "kerf-geom",
+ "kerf-interchange",
  "kerf-lang",
  "kerf-media",
  "kerf-model",

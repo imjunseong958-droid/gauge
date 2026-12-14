@@ -480,6 +480,8 @@ pub enum WorkingSpace {
     Rec709,
     Rec2100Pq,
     Rec2100Hlg,
+    /// Linear scene-referred Academy ACEScg (AP1 primaries, D60 white point) for VFX/film pipelines.
+    AcesCg,
 }
 
 impl WorkingSpace {
@@ -489,12 +491,13 @@ impl WorkingSpace {
             Self::Rec709 => "rec709",
             Self::Rec2100Pq => "rec2100-pq",
             Self::Rec2100Hlg => "rec2100-hlg",
+            Self::AcesCg => "acescg",
         }
     }
 
-    /// Both Rec. 2100 spaces are HDR; Rec. 709 is not.
+    /// Rec. 2100 and scene-referred ACEScg are HDR / extended-range; Rec. 709 is SDR.
     pub fn is_hdr(self) -> bool {
-        matches!(self, Self::Rec2100Pq | Self::Rec2100Hlg)
+        matches!(self, Self::Rec2100Pq | Self::Rec2100Hlg | Self::AcesCg)
     }
 }
 
@@ -516,8 +519,19 @@ impl ColorPipeline {
         auto_tone_map: true,
     };
 
-    /// The primaries pictures are composited in: BT.2020 for HDR or wide-gamut sequences.
+    /// A scene-referred linear Academy ACEScg VFX/film working pipeline (AP1, D60, no SDR tone map).
+    pub const ACESCG: ColorPipeline = ColorPipeline {
+        working: WorkingSpace::AcesCg,
+        wide_gamut: true,
+        auto_tone_map: false,
+    };
+
+    /// The primaries pictures are composited in: ACEScg (AP1) for ACEScg sequences, BT.2020 for
+    /// HDR or wide-gamut broadcast sequences, BT.709 otherwise.
     pub fn working_gamut(&self) -> Gamut {
+        if self.working == WorkingSpace::AcesCg {
+            return Gamut::AcesCg;
+        }
         match (self.working.is_hdr(), self.wide_gamut) {
             (false, false) => Gamut::Bt709,
             _ => Gamut::Bt2020,
@@ -630,5 +644,8 @@ mod tests {
         assert!(!ColorSpace::AcesCg.is_log());
         assert_eq!(ColorSpace::AcesCg.gamut(), Gamut::AcesCg);
         assert_eq!(ColorSpace::Aces2065_1.gamut(), Gamut::Aces2065_1);
+        assert_eq!(WorkingSpace::AcesCg.id(), "acescg");
+        assert!(WorkingSpace::AcesCg.is_hdr());
+        assert_eq!(ColorPipeline::ACESCG.working_gamut(), Gamut::AcesCg);
     }
 }

@@ -44,6 +44,30 @@ class TestEnvSdk(unittest.TestCase):
         self.assertTrue(ds_req["write_kpb2"])
         self.assertTrue(ds_req["write_exr"])
 
+    def test_multimodal_sensor_specs_and_stereo_pair(self) -> None:
+        ft = kpy.ForceTorqueSensor("wrist_ft", link_index=2, force_noise_std=0.05).to_spec()
+        self.assertEqual(ft["link_index"], 2)
+        self.assertAlmostEqual(ft["force_noise_std"], 0.05)
+
+        tac = kpy.TactileSensor("finger_pad", link_index=2, rows=6, cols=4).to_spec()
+        self.assertEqual((tac["rows"], tac["cols"]), (6, 4))
+
+        imu = kpy.ImuSensor("torso_imu", link_index=0, gyro_bias_walk=1e-3).to_spec()
+        self.assertAlmostEqual(imu["gyro_bias_walk"], 1e-3)
+
+        lidar = kpy.LidarSensor("head_lidar", h_beams=128, v_beams=16, mount_link=1).to_spec()
+        self.assertEqual(lidar["h_beams"], 128)
+        self.assertEqual(lidar["mount_link"], 1)
+
+        left, right = kpy.stereo_camera_pair(
+            "stereo", eye=(0.0, 0.8, 2.0), target=(0.0, 0.3, 0.0), baseline_m=0.10
+        )
+        self.assertEqual(left.name, "stereo_left")
+        self.assertEqual(right.name, "stereo_right")
+        dx = right.eye[0] - left.eye[0]
+        dz = right.eye[2] - left.eye[2]
+        self.assertAlmostEqual((dx * dx + dz * dz) ** 0.5, 0.10, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

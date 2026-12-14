@@ -31,11 +31,13 @@ pub mod fluid;
 pub mod focus;
 pub mod kept;
 pub mod motion;
+pub mod mpm;
 pub mod pass;
 pub mod pyramid;
 pub mod volume;
 
 pub use kerf_draw::{ColorEncoding, FrameBuffer};
+pub use mpm::{step_mpm_batch_cpu, MpmBatchParams, MpmBatchState, MpmGpuMaterial};
 pub use wgpu;
 
 /// What is kept from frame to frame in textures. At 4K a title's picture is 133 MB, and what it takes to
@@ -123,6 +125,7 @@ pub struct Gpu {
     pyramid: OnceLock<Option<pyramid::Kernels>>,
     volume: OnceLock<Option<volume::Kernels>>,
     fluid: OnceLock<Option<fluid::Kernels>>,
+    mpm: OnceLock<Option<mpm::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
     point_kernels: Mutex<HashMap<(u64, u64), PointKernelPipe>>,
@@ -1070,6 +1073,7 @@ impl Gpu {
             pyramid: OnceLock::new(),
             volume: OnceLock::new(),
             fluid: OnceLock::new(),
+            mpm: OnceLock::new(),
             mask: OnceLock::new(),
             point_kernels: Mutex::new(HashMap::new()),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
@@ -4236,6 +4240,7 @@ mod tests {
             ("pyramid", include_str!("pyramid.wgsl")),
             ("volume", volume::VOLUME_WGSL),
             ("fluid", fluid::FLUID_WGSL),
+            ("mpm", mpm::MPM_WGSL),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");

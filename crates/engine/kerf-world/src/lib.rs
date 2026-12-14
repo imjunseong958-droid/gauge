@@ -9,5 +9,6 @@ pub mod picture;
 pub mod projection;
 mod resample;
 pub mod scene_glb;
+pub mod sensors_foley;
 pub mod sim_graph;
 pub mod volume;

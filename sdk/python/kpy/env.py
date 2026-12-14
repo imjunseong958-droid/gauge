@@ -293,3 +293,139 @@ def export_dataset(
         spec_path = Path(tmp_s) / "dataset.json"
         spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
         return _run_scene_json(spec_path, "dataset_export")
+
+
+@dataclass(frozen=True)
+class ForceTorqueSensor:
+    """6-axis Force/Torque load-cell specification attached to an articulation link."""
+
+    name: str
+    link_index: int
+    force_noise_std: float = 0.0
+    torque_noise_std: float = 0.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "name": str(self.name),
+            "link_index": int(self.link_index),
+            "force_noise_std": float(self.force_noise_std),
+            "torque_noise_std": float(self.torque_noise_std),
+        }
+
+
+@dataclass(frozen=True)
+class TactileSensor:
+    """M x N tactile taxel pressure & tangential shear array specification."""
+
+    name: str
+    link_index: int
+    rows: int = 4
+    cols: int = 4
+    size: tuple[float, float] = (0.04, 0.04)
+    kernel_sigma: float = 0.02
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "name": str(self.name),
+            "link_index": int(self.link_index),
+            "rows": int(self.rows),
+            "cols": int(self.cols),
+            "size": [float(self.size[0]), float(self.size[1])],
+            "kernel_sigma": float(self.kernel_sigma),
+        }
+
+
+@dataclass(frozen=True)
+class ImuSensor:
+    """MEMS IMU specification (proper acceleration, angular velocity, white noise, bias walk)."""
+
+    name: str
+    link_index: int
+    accel_noise_std: float = 0.0
+    gyro_noise_std: float = 0.0
+    accel_bias_walk: float = 0.0
+    gyro_bias_walk: float = 0.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "name": str(self.name),
+            "link_index": int(self.link_index),
+            "accel_noise_std": float(self.accel_noise_std),
+            "gyro_noise_std": float(self.gyro_noise_std),
+            "accel_bias_walk": float(self.accel_bias_walk),
+            "gyro_bias_walk": float(self.gyro_bias_walk),
+        }
+
+
+@dataclass(frozen=True)
+class LidarSensor:
+    """Multi-beam 3D LiDAR point-cloud scanner specification reusing Layer-0 TriangleBvh."""
+
+    name: str
+    h_beams: int = 64
+    v_beams: int = 16
+    h_fov_deg: float = 360.0
+    v_fov_deg: tuple[float, float] = (-15.0, 15.0)
+    min_range: float = 0.1
+    max_range: float = 50.0
+    range_noise_std: float = 0.0
+    mount_link: int | None = None
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "name": str(self.name),
+            "h_beams": int(self.h_beams),
+            "v_beams": int(self.v_beams),
+            "h_fov_deg": float(self.h_fov_deg),
+            "v_fov_deg": [float(self.v_fov_deg[0]), float(self.v_fov_deg[1])],
+            "min_range": float(self.min_range),
+            "max_range": float(self.max_range),
+            "range_noise_std": float(self.range_noise_std),
+        }
+        if self.mount_link is not None:
+            spec["mount_link"] = int(self.mount_link)
+        return spec
+
+
+def stereo_camera_pair(
+    name_prefix: str,
+    eye: Vec3 = (0.0, 0.8, 2.0),
+    target: Vec3 = (0.0, 0.3, 0.0),
+    *,
+    baseline_m: float = 0.065,
+    width: int = 64,
+    height: int = 64,
+    fov_y_deg: float = 50.0,
+    mount_link: int | None = None,
+) -> tuple[EnvCamera, EnvCamera]:
+    """Create a matched left/right stereo camera pair separated by `baseline_m`."""
+    half = 0.5 * abs(float(baseline_m))
+    e = _vec3(eye)
+    t = _vec3(target)
+    fx, dz = t[0] - e[0], t[2] - e[2]
+    rx, rz = dz, -fx
+    rlen = (rx * rx + rz * rz) ** 0.5
+    if rlen > 1e-9:
+        rx, rz = rx / rlen, rz / rlen
+    else:
+        rx, rz = 1.0, 0.0
+    left = EnvCamera(
+        name=f"{name_prefix}_left",
+        eye=(e[0] - half * rx, e[1], e[2] - half * rz),
+        target=(t[0] - half * rx, t[1], t[2] - half * rz),
+        width=width,
+        height=height,
+        fov_y_deg=fov_y_deg,
+        mount_link=mount_link,
+    )
+    right = EnvCamera(
+        name=f"{name_prefix}_right",
+        eye=(e[0] + half * rx, e[1], e[2] + half * rz),
+        target=(t[0] + half * rx, t[1], t[2] + half * rz),
+        width=width,
+        height=height,
+        fov_y_deg=fov_y_deg,
+        mount_link=mount_link,
+    )
+    return left, right
+

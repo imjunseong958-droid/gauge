@@ -4214,6 +4214,7 @@ dependencies = [
  "kerf-oracle",
  "proptest",
  "rayon",
+ "serde",
 ]
 
 [[package]]
@@ -4305,7 +4306,9 @@ dependencies = [
 name = "kerf-world"
 version = "0.1.8"
 dependencies = [
+ "kerf-audio",
  "kerf-color",
+ "kerf-generate-api",
  "kerf-geom",
  "kerf-interchange",
  "kerf-kernel",

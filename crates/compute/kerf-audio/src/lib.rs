@@ -22,12 +22,16 @@
 //!   and what holds it is read that far ahead, so nothing it outputs is late.
 
 mod curve;
+pub mod foley;
 mod fx;
 mod mixer;
 mod program;
 mod source;
 mod stretch;
 
+pub use foley::{
+    encode_wav_stereo_48k, synthesize_foley, FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
+};
 pub use mixer::Mixer;
 pub use program::{PlanError, Program};
 pub use source::{Decoded, Library, Reader};

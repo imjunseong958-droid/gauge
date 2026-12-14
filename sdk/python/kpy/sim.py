@@ -99,10 +99,15 @@ class SimReport:
     final_positions: tuple[tuple[float, float, float], ...]
     usd_out: Path | None
     usd_bytes: int
+    exr_out: Path | None = None
+    exr_bytes: int | None = None
+    active_volume_blocks: int | None = None
+    volume_stats: dict[str, Any] | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> SimReport:
         usd_raw = data.get("usd_out")
+        exr_raw = data.get("exr_out")
         events = tuple(
             BreakEvent(
                 time_sec=float(e["time_sec"]),
@@ -117,6 +122,8 @@ class SimReport:
             (float(p[0]), float(p[1]), float(p[2])) for p in data.get("final_positions", ())
         )
         clearance = data.get("min_obstacle_clearance")
+        exr_bytes = data.get("exr_bytes")
+        active_blocks = data.get("active_volume_blocks")
         return cls(
             solver=str(data.get("solver", "")),
             frames=int(data.get("frames", 0)),
@@ -132,6 +139,10 @@ class SimReport:
             final_positions=positions,
             usd_out=Path(usd_raw) if usd_raw else None,
             usd_bytes=int(data.get("usd_bytes", 0)),
+            exr_out=Path(exr_raw) if exr_raw else None,
+            exr_bytes=int(exr_bytes) if exr_bytes is not None else None,
+            active_volume_blocks=int(active_blocks) if active_blocks is not None else None,
+            volume_stats=data.get("volume_stats"),
         )
 
 
@@ -295,6 +306,164 @@ def simulate_ipc(
         enable_self_collision=enable_self_collision,
         pinned_vertices=pinned_vertices,
         obstacles=obstacles,
+        usd_out=usd_out,
+        name=name,
+    )
+    with tempfile.TemporaryDirectory(prefix="kerf_sim_") as tmp_s:
+        spec_path = Path(tmp_s) / "sim.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+
+
+@dataclass(frozen=True)
+class FluidEmitter:
+    """Spherical smoke/fire/velocity emitter for Eulerian Pyro fluid simulation."""
+
+    center: Vec3
+    radius: float
+    density_rate: float = 4.0
+    temperature: float = 1800.0
+    fuel_rate: float = 1.0
+    velocity: Vec3 = (0.0, 0.5, 0.0)
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "center": _vec3(self.center),
+            "radius": float(self.radius),
+            "density_rate": float(self.density_rate),
+            "temperature": float(self.temperature),
+            "fuel_rate": float(self.fuel_rate),
+            "velocity": _vec3(self.velocity),
+        }
+
+
+@dataclass(frozen=True)
+class VolumeRender:
+    """Pinhole camera and optical scattering settings for volumetric ACEScg EXR rendering."""
+
+    width: int = 320
+    height: int = 320
+    camera_pos: Vec3 = (0.0, 1.2, 3.2)
+    camera_target: Vec3 = (0.0, 0.9, 0.0)
+    camera_up: Vec3 = (0.0, 1.0, 0.0)
+    fov_deg: float = 45.0
+    light_dir: Vec3 = (0.6, 0.8, 0.45)
+    light_color_acescg: Vec3 = (4.5, 4.3, 4.0)
+    ambient_color_acescg: Vec3 = (0.18, 0.22, 0.28)
+    smoke_albedo: Vec3 = (0.72, 0.74, 0.78)
+    extinction: float = 3.5
+    phase_g: float = 0.35
+    emission_scale: float = 1.8
+    emission_threshold_kelvin: float = 850.0
+    step_ratio: float = 0.6
+    shadow_steps: int = 16
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "width": int(self.width),
+            "height": int(self.height),
+            "camera_pos": _vec3(self.camera_pos),
+            "camera_target": _vec3(self.camera_target),
+            "camera_up": _vec3(self.camera_up),
+            "fov_deg": float(self.fov_deg),
+            "light_dir": _vec3(self.light_dir),
+            "light_color_acescg": _vec3(self.light_color_acescg),
+            "ambient_color_acescg": _vec3(self.ambient_color_acescg),
+            "smoke_albedo": _vec3(self.smoke_albedo),
+            "extinction": float(self.extinction),
+            "phase_g": float(self.phase_g),
+            "emission_scale": float(self.emission_scale),
+            "emission_threshold_kelvin": float(self.emission_threshold_kelvin),
+            "step_ratio": float(self.step_ratio),
+            "shadow_steps": int(self.shadow_steps),
+        }
+
+
+def build_fluid_request(
+    *,
+    emitters: Sequence[FluidEmitter],
+    dims: tuple[int, int, int] = (24, 32, 24),
+    voxel_size: float = 0.08,
+    origin: Vec3 = (-0.96, 0.0, -0.96),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 2,
+    buoyancy_beta: float = 0.012,
+    vorticity_confinement: float = 1.5,
+    density_dissipation: float = 0.15,
+    temperature_cooling: float = 0.8,
+    open_top: bool = True,
+    exr_out: str | Path | None = None,
+    render: VolumeRender | None = None,
+    usd_out: str | Path | None = None,
+    name: str = "pyro_sim",
+) -> dict[str, Any]:
+    """Compile a declarative Eulerian Pyro/Smoke fluid DOP spec dict without executing the engine."""
+    req: dict[str, Any] = {
+        "op": "sim",
+        "solver": "smoke_fluid",
+        "name": str(name),
+        "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+        "voxel_size": float(voxel_size),
+        "origin": _vec3(origin),
+        "frames": int(frames),
+        "fps": float(fps),
+        "substeps": int(substeps),
+        "buoyancy_beta": float(buoyancy_beta),
+        "vorticity_confinement": float(vorticity_confinement),
+        "density_dissipation": float(density_dissipation),
+        "temperature_cooling": float(temperature_cooling),
+        "open_top": bool(open_top),
+        "emitters": [e.to_spec() for e in emitters],
+    }
+    if exr_out is not None:
+        e_path = Path(exr_out).resolve()
+        e_path.parent.mkdir(parents=True, exist_ok=True)
+        req["exr_out"] = str(e_path)
+    if render is not None:
+        req["render"] = render.to_spec()
+    if usd_out is not None:
+        u_path = Path(usd_out).resolve()
+        u_path.parent.mkdir(parents=True, exist_ok=True)
+        req["usd_out"] = str(u_path)
+    return req
+
+
+def simulate_fluid(
+    *,
+    emitters: Sequence[FluidEmitter],
+    dims: tuple[int, int, int] = (24, 32, 24),
+    voxel_size: float = 0.08,
+    origin: Vec3 = (-0.96, 0.0, -0.96),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 2,
+    buoyancy_beta: float = 0.012,
+    vorticity_confinement: float = 1.5,
+    density_dissipation: float = 0.15,
+    temperature_cooling: float = 0.8,
+    open_top: bool = True,
+    exr_out: str | Path | None = None,
+    render: VolumeRender | None = None,
+    usd_out: str | Path | None = None,
+    name: str = "pyro_sim",
+) -> SimReport:
+    """Run Eulerian Pyro/Smoke fluid simulation in Rust with optional volumetric ACEScg EXR & USD export."""
+    req = build_fluid_request(
+        emitters=emitters,
+        dims=dims,
+        voxel_size=voxel_size,
+        origin=origin,
+        frames=frames,
+        fps=fps,
+        substeps=substeps,
+        buoyancy_beta=buoyancy_beta,
+        vorticity_confinement=vorticity_confinement,
+        density_dissipation=density_dissipation,
+        temperature_cooling=temperature_cooling,
+        open_top=open_top,
+        exr_out=exr_out,
+        render=render,
         usd_out=usd_out,
         name=name,
     )

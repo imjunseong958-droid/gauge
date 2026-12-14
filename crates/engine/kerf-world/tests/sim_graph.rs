@@ -105,3 +105,76 @@ fn ipc_cloth_dop_drapes_without_penetrating_sphere_and_exports_usda() {
     assert_eq!(meshes.len(), 1);
     assert_eq!(meshes[0].1.point_count(), 25);
 }
+
+#[test]
+fn smoke_fluid_dop_simulates_pyro_and_renders_acescg_volumetric_exr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let req_json = json!({
+        "op": "sim",
+        "solver": "smoke_fluid",
+        "name": "torch_plume",
+        "usd_out": "torch_plume.usda",
+        "exr_out": "torch_plume.exr",
+        "dims": [16, 24, 16],
+        "voxel_size": 0.1,
+        "origin": [-0.8, 0.0, -0.8],
+        "frames": 8,
+        "fps": 24.0,
+        "substeps": 2,
+        "buoyancy_beta": 0.015,
+        "vorticity_confinement": 1.6,
+        "emitters": [
+            {
+                "center": [0.0, 0.4, 0.0],
+                "radius": 0.3,
+                "density_rate": 5.0,
+                "temperature": 2100.0,
+                "fuel_rate": 1.5,
+                "velocity": [0.0, 0.6, 0.0]
+            }
+        ],
+        "render": {
+            "width": 64,
+            "height": 64,
+            "camera_pos": [0.0, 1.0, 2.8],
+            "camera_target": [0.0, 0.8, 0.0],
+            "shadow_steps": 8
+        }
+    });
+
+    let req: SceneRequest = serde_json::from_value(req_json).unwrap();
+    let out = run_scene_request(&req, tmp.path()).unwrap();
+    let rep: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+    assert_eq!(rep["solver"].as_str(), Some("smoke_fluid"));
+    assert!(rep["active_volume_blocks"].as_u64().unwrap() > 0);
+    assert!(rep["exr_bytes"].as_u64().unwrap() > 1000);
+    assert!(
+        rep["volume_stats"]["occupied_pixels"].as_u64().unwrap() > 50,
+        "volumetric raymarch must hit the rising smoke/fire plume: {rep}"
+    );
+    assert!(
+        rep["volume_stats"]["max_alpha"].as_f64().unwrap() > 0.1,
+        "Beer-Lambert optical extinction must produce visible alpha: {rep}"
+    );
+    assert!(
+        rep["volume_stats"]["max_emission"].as_f64().unwrap() > 0.01,
+        "hot combustion plume must produce ACEScg blackbody fire emission: {rep}"
+    );
+
+    let exr_bytes = std::fs::read(tmp.path().join("torch_plume.exr")).unwrap();
+    let decoded = kerf_interchange::exr::read_exr(&exr_bytes).unwrap();
+    assert_eq!(decoded.width, 64);
+    assert_eq!(decoded.height, 64);
+    for ch in ["R", "G", "B", "A", "depth.Z", "density", "emission"] {
+        assert!(
+            decoded.channels.contains_key(ch),
+            "missing volumetric EXR channel `{ch}`"
+        );
+    }
+
+    let usda = std::fs::read_to_string(tmp.path().join("torch_plume.usda")).unwrap();
+    assert!(usda.contains("def Volume"));
+    assert!(usda.contains("density"));
+    assert!(usda.contains("temperature"));
+}

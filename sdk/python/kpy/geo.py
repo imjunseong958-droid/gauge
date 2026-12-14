@@ -559,3 +559,17 @@ class Geo:
             out_path = Path(tmp_s) / "out.glb"
             self.save(out_path, mat=mat, split_by=split_by, name=name)
             return out_path.read_bytes()
+
+    # ------------------------------------------------------------------ DOP Physics Simulation
+
+    def simulate_fracture(self, **kwargs: Any) -> Any:
+        """Run RBD Voronoi fracture + glue network simulation on this fractured `Geo` DAG."""
+        from .sim import simulate_fracture as _sim_frac
+
+        return _sim_frac(self, **kwargs)
+
+    def simulate_ipc(self, **kwargs: Any) -> Any:
+        """Run intersection-free IPC deformable cloth simulation on this `Geo` DAG."""
+        from .sim import simulate_ipc as _sim_ipc
+
+        return _sim_ipc(self, **kwargs)

@@ -108,6 +108,15 @@ pub struct SensorSuiteSpec {
     pub lidars: Vec<LidarSpec>,
 }
 
+impl SensorSuiteSpec {
+    pub fn is_empty(&self) -> bool {
+        self.force_torque.is_empty()
+            && self.tactile.is_empty()
+            && self.imus.is_empty()
+            && self.lidars.is_empty()
+    }
+}
+
 /// All multimodal non-visual sensor readings captured at a single simulation step.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SensorSuiteReading {
@@ -419,6 +428,9 @@ mod tests {
             ambient: [0.15, 0.15, 0.18],
             goal_pos: None,
             diffusion: DiffusionMetadata::default(),
+            sensors: SensorSuiteSpec::default(),
+            record_foley: false,
+            foley_material: "concrete".into(),
         };
 
         let mut env = SimEnv::new(spec).unwrap();

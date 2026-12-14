@@ -32,7 +32,7 @@ use std::fs;
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -57,8 +57,23 @@ const IO_CHUNK_BYTES: usize = 8192;
 
 /// Supported worker methods advertised in `ping`.
 const CAPABILITIES: &[&str] = &[
-    "ping", "tx", "observe", "solve", "preset", "look", "check", "frame", "picture", "index",
-    "kerfd", "shutdown",
+    "ping",
+    "tx",
+    "observe",
+    "solve",
+    "preset",
+    "look",
+    "check",
+    "frame",
+    "picture",
+    "index",
+    "scene",
+    "env.create",
+    "env.reset",
+    "env.step",
+    "env.close",
+    "kerfd",
+    "shutdown",
 ];
 
 /// Configuration for a persistent NDJSON worker server.
@@ -802,6 +817,11 @@ fn handle_method(
         "preset" => handle_preset(router, params),
         "picture" => handle_picture(router, params),
         "index" => handle_index(router, params),
+        "scene" => handle_scene(router, params),
+        "env.create" => handle_env_create(params),
+        "env.reset" => handle_env_reset(params),
+        "env.step" => handle_env_step(params),
+        "env.close" => handle_env_close(params),
         other => Err(McpError::new(
             McpCode::UnknownTool,
             format!(
@@ -2028,6 +2048,166 @@ fn handle_index(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<Va
         };
     }
     Ok(said)
+}
+
+const MAX_ACTIVE_ENV_SESSIONS: usize = 256;
+
+fn env_sessions() -> &'static Mutex<HashMap<String, kerf_engine::world::env::SimEnv>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, kerf_engine::world::env::SimEnv>>> =
+        OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_env_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("env_{n}")
+}
+
+fn handle_scene(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let base_dir = params
+        .remove("baseDir")
+        .or_else(|| params.remove("base_dir"))
+        .and_then(|v| v.as_str().map(PathBuf::from))
+        .unwrap_or_else(|| router.directory().to_path_buf());
+    let spec_val = params
+        .remove("request")
+        .unwrap_or_else(|| Value::Object(params));
+    let parsed: kerf_engine::analysis::scene_glb::SceneRequest = serde_json::from_value(spec_val)
+        .map_err(|e| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("parsing scene spec: {e}"),
+        )
+    })?;
+    kerf_engine::init_sim_gpu_hooks();
+    let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base_dir)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    serde_json::from_str(&said)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, format!("parsing scene answer: {e}")))
+}
+
+fn handle_env_create(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let env_val = params
+        .remove("env")
+        .ok_or_else(|| McpError::new(McpCode::InvalidArguments, "`env.create` requires `env`"))?;
+    let spec: kerf_engine::world::env::EnvSpec = serde_json::from_value(env_val)
+        .map_err(|e| McpError::new(McpCode::InvalidArguments, format!("invalid env spec: {e}")))?;
+    let env = kerf_engine::world::env::SimEnv::new(spec)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    let dof = env.articulation.q.len();
+    let id = next_env_id();
+    let mut guard = env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_ACTIVE_ENV_SESSIONS {
+        return Err(McpError::new(
+            McpCode::HandlerFailed,
+            format!("env session limit ({MAX_ACTIVE_ENV_SESSIONS}) reached; close unused envs"),
+        ));
+    }
+    guard.insert(id.clone(), env);
+    Ok(json!({ "env_id": id, "dof": dof }))
+}
+
+fn handle_env_reset(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let env_id = params
+        .remove("env_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| McpError::new(McpCode::InvalidArguments, "`env.reset` requires `env_id`"))?;
+    let seed = params.remove("seed").and_then(Value::as_u64).unwrap_or(0);
+    let render_aovs = params
+        .remove("render_aovs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rand: Option<kerf_engine::world::env::DomainRandomizationSpec> =
+        match params.remove("randomization") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(serde_json::from_value(v).map_err(|e| {
+                McpError::new(
+                    McpCode::InvalidArguments,
+                    format!("invalid randomization spec: {e}"),
+                )
+            })?),
+        };
+
+    let mut guard = env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = guard.get_mut(&env_id).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown env_id `{env_id}`"),
+        )
+    })?;
+    let mut obs = env
+        .reset(seed, rand.as_ref())
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    if render_aovs && !env.spec.cameras.is_empty() {
+        let aovs = env
+            .render_multiview_aovs()
+            .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+        obs.cameras = aovs
+            .iter()
+            .map(kerf_engine::world::env::CameraAovFrame::summary)
+            .collect();
+    }
+    Ok(json!({ "obs": obs, "sampled": env.sampled }))
+}
+
+fn handle_env_step(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let env_id = params
+        .remove("env_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| McpError::new(McpCode::InvalidArguments, "`env.step` requires `env_id`"))?;
+    let render_aovs = params
+        .remove("render_aovs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let action: kerf_engine::world::env::EnvAction = match params.remove("action") {
+        Some(v) => serde_json::from_value(v).map_err(|e| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("invalid env action: {e}"),
+            )
+        })?,
+        None => kerf_engine::world::env::EnvAction::default(),
+    };
+
+    let mut guard = env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = guard.get_mut(&env_id).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown env_id `{env_id}`"),
+        )
+    })?;
+    let mut res = env
+        .step(&action)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    if render_aovs && !env.spec.cameras.is_empty() {
+        let aovs = env
+            .render_multiview_aovs()
+            .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+        res.obs.cameras = aovs
+            .iter()
+            .map(kerf_engine::world::env::CameraAovFrame::summary)
+            .collect();
+    }
+    serde_json::to_value(res).map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))
+}
+
+fn handle_env_close(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let env_id = params
+        .remove("env_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| McpError::new(McpCode::InvalidArguments, "`env.close` requires `env_id`"))?;
+    let mut guard = env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let removed = guard.remove(&env_id).is_some();
+    Ok(json!({ "closed": removed }))
 }
 
 #[cfg(test)]

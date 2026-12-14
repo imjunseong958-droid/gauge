@@ -46,3 +46,13 @@ pub use render::encoder::{
     encoder_args, parse_encoder_capabilities, select_video_encoder, EncoderCapabilities,
     EncoderCapability, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions, VideoCodec,
 };
+
+/// Register `kerf-compose::sim_gpu` (`mpm.wgsl` and `fluid.wgsl`) hooks into
+/// `kerf-world::sim_graph` so `kerf scene` and `kerf worker` automatically offload MPM and
+/// 3D MAC Fluid workloads onto `kerf-gpu` whenever a GPU is available.
+pub fn init_sim_gpu_hooks() {
+    kerf_world::sim_graph::register_sim_gpu_hooks(kerf_world::sim_graph::SimGpuHooks {
+        step_mpm: kerf_compose::sim_gpu::step_mpm_solver_gpu,
+        step_fluid: kerf_compose::sim_gpu::step_fluid_grid_gpu,
+    });
+}

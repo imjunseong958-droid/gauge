@@ -103,6 +103,8 @@ class SimReport:
     exr_bytes: int | None = None
     active_volume_blocks: int | None = None
     volume_stats: dict[str, Any] | None = None
+    gpu_accelerated: bool = False
+    momentum_residual: float | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> SimReport:
@@ -124,6 +126,7 @@ class SimReport:
         clearance = data.get("min_obstacle_clearance")
         exr_bytes = data.get("exr_bytes")
         active_blocks = data.get("active_volume_blocks")
+        mom_res = data.get("momentum_residual")
         return cls(
             solver=str(data.get("solver", "")),
             frames=int(data.get("frames", 0)),
@@ -143,6 +146,8 @@ class SimReport:
             exr_bytes=int(exr_bytes) if exr_bytes is not None else None,
             active_volume_blocks=int(active_blocks) if active_blocks is not None else None,
             volume_stats=data.get("volume_stats"),
+            gpu_accelerated=bool(data.get("gpu_accelerated", False)),
+            momentum_residual=float(mom_res) if mom_res is not None else None,
         )
 
 
@@ -973,5 +978,219 @@ def simulate_rod(
         spec_path = Path(tmp_s) / "rod.json"
         spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
         return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+
+
+@dataclass(frozen=True)
+class CoupledSolid:
+    """Rigid or kinematic solid boundary participating in two-way coupled multiphysics."""
+
+    shape: dict[str, Any]
+    position: Vec3 = (0.0, 0.0, 0.0)
+    linear_velocity: Vec3 = (0.0, 0.0, 0.0)
+    angular_velocity: Vec3 = (0.0, 0.0, 0.0)
+    mass: float = 1.0
+    kinematic: bool = False
+    friction: float = 0.5
+    name: str = ""
+
+    @classmethod
+    def sphere(
+        cls,
+        radius: float,
+        *,
+        position: Vec3 = (0.0, 0.0, 0.0),
+        mass: float = 1.0,
+        kinematic: bool = False,
+        name: str = "",
+    ) -> CoupledSolid:
+        return cls(
+            shape={"kind": "sphere", "radius": float(radius)},
+            position=position,
+            mass=mass,
+            kinematic=kinematic,
+            name=name,
+        )
+
+    @classmethod
+    def box(
+        cls,
+        half_extents: Vec3,
+        *,
+        position: Vec3 = (0.0, 0.0, 0.0),
+        mass: float = 1.0,
+        kinematic: bool = False,
+        name: str = "",
+    ) -> CoupledSolid:
+        return cls(
+            shape={"kind": "box", "half_extents": _vec3(half_extents)},
+            position=position,
+            mass=mass,
+            kinematic=kinematic,
+            name=name,
+        )
+
+    @classmethod
+    def cup(
+        cls,
+        *,
+        outer_radius: float = 0.16,
+        inner_radius: float = 0.12,
+        height: float = 0.28,
+        bottom_thickness: float = 0.04,
+        position: Vec3 = (0.0, 0.0, 0.0),
+        linear_velocity: Vec3 = (0.0, 0.0, 0.0),
+        angular_velocity: Vec3 = (0.0, 0.0, 0.0),
+        name: str = "cup",
+    ) -> CoupledSolid:
+        return cls(
+            shape={
+                "kind": "cup",
+                "outer_radius": float(outer_radius),
+                "inner_radius": float(inner_radius),
+                "height": float(height),
+                "bottom_thickness": float(bottom_thickness),
+            },
+            position=position,
+            linear_velocity=linear_velocity,
+            angular_velocity=angular_velocity,
+            mass=0.0,
+            kinematic=True,
+            name=name,
+        )
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "name": str(self.name),
+            "shape": dict(self.shape),
+            "position": _vec3(self.position),
+            "linear_velocity": _vec3(self.linear_velocity),
+            "angular_velocity": _vec3(self.angular_velocity),
+            "mass": float(self.mass),
+            "kinematic": bool(self.kinematic),
+            "friction": float(self.friction),
+        }
+
+
+def build_coupled_request(
+    *,
+    solids: Sequence[CoupledSolid] = (),
+    urdf_xml: str | None = None,
+    mpm_geo: Geo | None = None,
+    mpm_material: MpmLiquid | MpmNeoHookean | MpmSnow | None = None,
+    mpm_dims: tuple[int, int, int] = (20, 20, 20),
+    mpm_voxel_size: float = 0.05,
+    mpm_origin: Vec3 = (-0.5, 0.0, -0.5),
+    mpm_particle_spacing: float = 0.035,
+    mpm_density: float = 1000.0,
+    fluid_emitters: Sequence[FluidEmitter] = (),
+    fluid_dims: tuple[int, int, int] = (20, 20, 20),
+    fluid_voxel_size: float = 0.08,
+    fluid_origin: Vec3 = (-0.8, 0.0, -0.8),
+    fluid_buoyancy_beta: float = 0.012,
+    rods: Sequence[dict[str, Any]] = (),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 4,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    ground_y: float | None = 0.0,
+    usd_out: str | Path | None = None,
+    name: str = "coupled_sim",
+) -> dict[str, Any]:
+    """Compile a declarative two-way coupled multiphysics (`solver: "coupled"`) request."""
+    req: dict[str, Any] = {
+        "op": "sim",
+        "solver": "coupled",
+        "name": str(name),
+        "solids": [s.to_spec() for s in solids],
+        "rods": [dict(r) for r in rods],
+        "frames": int(frames),
+        "fps": float(fps),
+        "substeps": int(substeps),
+        "gravity": _vec3(gravity),
+    }
+    if urdf_xml is not None:
+        req["urdf_xml"] = str(urdf_xml)
+    if mpm_geo is not None:
+        req["mpm"] = {
+            "graph": mpm_geo.to_graph_spec(),
+            "material": (mpm_material or MpmLiquid()).to_spec(),
+            "dims": [int(mpm_dims[0]), int(mpm_dims[1]), int(mpm_dims[2])],
+            "voxel_size": float(mpm_voxel_size),
+            "origin": _vec3(mpm_origin),
+            "particle_spacing": float(mpm_particle_spacing),
+            "density": float(mpm_density),
+        }
+    if fluid_emitters:
+        req["fluid"] = {
+            "dims": [int(fluid_dims[0]), int(fluid_dims[1]), int(fluid_dims[2])],
+            "voxel_size": float(fluid_voxel_size),
+            "origin": _vec3(fluid_origin),
+            "buoyancy_beta": float(fluid_buoyancy_beta),
+            "emitters": [e.to_spec() for e in fluid_emitters],
+        }
+    if ground_y is not None:
+        req["ground_y"] = float(ground_y)
+    if usd_out is not None:
+        u_path = Path(usd_out).resolve()
+        u_path.parent.mkdir(parents=True, exist_ok=True)
+        req["usd_out"] = str(u_path)
+    return req
+
+
+def simulate_coupled(
+    *,
+    solids: Sequence[CoupledSolid] = (),
+    urdf_xml: str | None = None,
+    mpm_geo: Geo | None = None,
+    mpm_material: MpmLiquid | MpmNeoHookean | MpmSnow | None = None,
+    mpm_dims: tuple[int, int, int] = (20, 20, 20),
+    mpm_voxel_size: float = 0.05,
+    mpm_origin: Vec3 = (-0.5, 0.0, -0.5),
+    mpm_particle_spacing: float = 0.035,
+    mpm_density: float = 1000.0,
+    fluid_emitters: Sequence[FluidEmitter] = (),
+    fluid_dims: tuple[int, int, int] = (20, 20, 20),
+    fluid_voxel_size: float = 0.08,
+    fluid_origin: Vec3 = (-0.8, 0.0, -0.8),
+    fluid_buoyancy_beta: float = 0.012,
+    rods: Sequence[dict[str, Any]] = (),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 4,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    ground_y: float | None = 0.0,
+    usd_out: str | Path | None = None,
+    name: str = "coupled_sim",
+) -> SimReport:
+    """Run unified two-way coupled multiphysics (solids/URDF ↔ MPM/fluid/rods) in Rust."""
+    req = build_coupled_request(
+        solids=solids,
+        urdf_xml=urdf_xml,
+        mpm_geo=mpm_geo,
+        mpm_material=mpm_material,
+        mpm_dims=mpm_dims,
+        mpm_voxel_size=mpm_voxel_size,
+        mpm_origin=mpm_origin,
+        mpm_particle_spacing=mpm_particle_spacing,
+        mpm_density=mpm_density,
+        fluid_emitters=fluid_emitters,
+        fluid_dims=fluid_dims,
+        fluid_voxel_size=fluid_voxel_size,
+        fluid_origin=fluid_origin,
+        fluid_buoyancy_beta=fluid_buoyancy_beta,
+        rods=rods,
+        frames=frames,
+        fps=fps,
+        substeps=substeps,
+        gravity=gravity,
+        ground_y=ground_y,
+        usd_out=usd_out,
+        name=name,
+    )
+    with tempfile.TemporaryDirectory(prefix="kerf_coupled_") as tmp_s:
+        spec_path = Path(tmp_s) / "coupled.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+
 
 

@@ -8,8 +8,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use kerf_geom::geo::GeoTable;
+use kerf_geom::lie::{Se3, Twist};
 use kerf_geom::sop::FractureResult;
 use kerf_interchange::exr::write_exr;
 use kerf_interchange::urdf::read_urdf;
@@ -22,17 +24,38 @@ use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
 use kerf_oracle::{LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
-use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
+use kerf_sim::coupling::{CoupledMultiphysicsWorld, DynamicSolid, SolidGeometry, SolidOwner};
+use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid, FluidStepStats};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
-use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver};
+use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver, MpmStepStats};
 use kerf_sim::rod::{CosseratRod, CosseratRodConfig};
 use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
-use kerf_sim::world::Collider;
+use kerf_sim::world::{Collider, RigidBody};
 use serde::{Deserialize, Serialize};
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
+
+/// Optional GPU acceleration callbacks injected at runtime by `kerf-engine` (`kerf-compose::sim_gpu`)
+/// so `kerf-world` stays lightweight (zero `kerf-gpu` / `wgpu` dependency) while `kerf scene` and
+/// `kerf worker` automatically execute MPM and 3D MAC Fluid workloads on GPU when available.
+#[derive(Clone, Copy)]
+pub struct SimGpuHooks {
+    pub step_mpm: fn(&mut MpmSolver, f64) -> Option<MpmStepStats>,
+    pub step_fluid: fn(&mut FluidGrid, &[FluidEmitter], f32) -> Option<FluidStepStats>,
+}
+
+static SIM_GPU_HOOKS: OnceLock<SimGpuHooks> = OnceLock::new();
+
+/// Register process-wide GPU simulation hooks (idempotent; first registration wins).
+pub fn register_sim_gpu_hooks(hooks: SimGpuHooks) {
+    let _ = SIM_GPU_HOOKS.set(hooks);
+}
+
+fn sim_gpu_hooks() -> Option<&'static SimGpuHooks> {
+    SIM_GPU_HOOKS.get()
+}
 
 fn default_frames() -> usize {
     24
@@ -327,6 +350,123 @@ pub enum SimSolverSpec {
         #[serde(default)]
         ground_y: Option<f64>,
     },
+    /// Unified two-way multiphysics coupling (rigid bodies / cups / URDF articulation ↔ MPM,
+    /// Eulerian fluid/pyro, deformable cloth, and 1D Cosserat rods) via shared dynamic SDFs.
+    Coupled {
+        #[serde(default)]
+        solids: Vec<CoupledSolidSpec>,
+        #[serde(default)]
+        urdf_xml: Option<String>,
+        #[serde(default)]
+        mpm: Option<CoupledMpmSpec>,
+        #[serde(default)]
+        fluid: Option<CoupledFluidSpec>,
+        #[serde(default)]
+        rods: Vec<CoupledRodSpec>,
+        #[serde(default = "default_frames")]
+        frames: usize,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_substeps")]
+        substeps: usize,
+        #[serde(default = "default_gravity")]
+        gravity: [f64; 3],
+        #[serde(default)]
+        ground_y: Option<f64>,
+    },
+}
+
+/// Rigid or kinematic solid boundary participating in [`SimSolverSpec::Coupled`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoupledSolidSpec {
+    #[serde(default)]
+    pub name: String,
+    pub shape: CoupledShapeSpec,
+    #[serde(default)]
+    pub position: [f64; 3],
+    #[serde(default)]
+    pub linear_velocity: [f64; 3],
+    #[serde(default)]
+    pub angular_velocity: [f64; 3],
+    /// Mass in kg (`0.0` or `kinematic = true` creates a kinematic solid whose velocity is prescribed).
+    #[serde(default = "default_coupled_mass")]
+    pub mass: f64,
+    #[serde(default)]
+    pub kinematic: bool,
+    #[serde(default = "default_friction")]
+    pub friction: f64,
+}
+
+fn default_coupled_mass() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CoupledShapeSpec {
+    Sphere {
+        radius: f64,
+    },
+    Box {
+        half_extents: [f64; 3],
+    },
+    Capsule {
+        radius: f64,
+        length: f64,
+    },
+    Cup {
+        outer_radius: f64,
+        inner_radius: f64,
+        height: f64,
+        bottom_thickness: f64,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoupledMpmSpec {
+    pub graph: GeoGraphSpec,
+    #[serde(default)]
+    pub material: MpmMaterialSpec,
+    #[serde(default = "default_mpm_dims")]
+    pub dims: [usize; 3],
+    #[serde(default = "default_mpm_voxel_size")]
+    pub voxel_size: f64,
+    #[serde(default = "default_mpm_origin")]
+    pub origin: [f64; 3],
+    #[serde(default = "default_mpm_particle_spacing")]
+    pub particle_spacing: f64,
+    #[serde(default = "default_mpm_density")]
+    pub density: f64,
+    #[serde(default)]
+    pub initial_velocity: [f64; 3],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoupledFluidSpec {
+    #[serde(default = "default_fluid_dims")]
+    pub dims: [usize; 3],
+    #[serde(default = "default_fluid_voxel_size")]
+    pub voxel_size: f32,
+    #[serde(default = "default_fluid_origin")]
+    pub origin: [f32; 3],
+    #[serde(default = "default_buoyancy_beta")]
+    pub buoyancy_beta: f32,
+    #[serde(default)]
+    pub emitters: Vec<FluidEmitterSpec>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoupledRodSpec {
+    #[serde(default = "default_rod_start")]
+    pub start: [f64; 3],
+    #[serde(default = "default_rod_end")]
+    pub end: [f64; 3],
+    #[serde(default = "default_rod_segments")]
+    pub segments: usize,
+    #[serde(default = "default_rod_radius")]
+    pub radius: f64,
+    #[serde(default)]
+    pub pinned_nodes: Vec<usize>,
 }
 
 fn default_pd_kp() -> f64 {
@@ -592,6 +732,12 @@ pub struct SimReport {
     pub active_volume_blocks: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub volume_stats: Option<VolumeRenderStats>,
+    /// True when the simulation offloaded its core compute stages onto `kerf-gpu`.
+    #[serde(default)]
+    pub gpu_accelerated: bool,
+    /// Peak Newton 3rd-law momentum conservation residual across coupled solid–continuum steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub momentum_residual: Option<f64>,
 }
 
 fn write_usd_file(base_dir: &Path, rel: &Path, stage: &UsdStage) -> Result<(PathBuf, usize)> {
@@ -794,6 +940,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_bytes: None,
                 active_volume_blocks: None,
                 volume_stats: None,
+                gpu_accelerated: false,
+                momentum_residual: None,
             })
         }
         SimSolverSpec::IpcCloth {
@@ -965,6 +1113,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_bytes: None,
                 active_volume_blocks: None,
                 volume_stats: None,
+                gpu_accelerated: false,
+                momentum_residual: None,
             })
         }
         SimSolverSpec::SmokeFluid {
@@ -1018,9 +1168,19 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
 
             let mut max_speed = 0.0f64;
             let mut last_centroid_y = origin[1] as f64;
+            let mut gpu_accelerated = false;
             for _frame in 0..frames {
                 for _sub in 0..substeps {
-                    let st = grid.step(&sim_emitters, dt);
+                    let st = if let Some(hooks) = sim_gpu_hooks() {
+                        if let Some(gpu_st) = (hooks.step_fluid)(&mut grid, &sim_emitters, dt) {
+                            gpu_accelerated = true;
+                            gpu_st
+                        } else {
+                            grid.step(&sim_emitters, dt)
+                        }
+                    } else {
+                        grid.step(&sim_emitters, dt)
+                    };
                     max_speed = max_speed.max(st.max_speed as f64);
                     last_centroid_y = st.density_centroid_y as f64;
                 }
@@ -1119,6 +1279,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_bytes,
                 active_volume_blocks: Some(active_blocks),
                 volume_stats,
+                gpu_accelerated,
+                momentum_residual: None,
             })
         }
         SimSolverSpec::Mpm {
@@ -1170,10 +1332,22 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
 
             let mut max_speed = 0.0f64;
             let mut last_stats = solver.stats(0);
+            let mut gpu_accelerated = false;
             for _frame in 0..frames {
-                last_stats = solver
-                    .step(dt)
-                    .map_err(|e| EngineError::msg(format!("mpm step failed: {e}")))?;
+                last_stats = if let Some(hooks) = sim_gpu_hooks() {
+                    if let Some(gpu_st) = (hooks.step_mpm)(&mut solver, dt) {
+                        gpu_accelerated = true;
+                        gpu_st
+                    } else {
+                        solver
+                            .step(dt)
+                            .map_err(|e| EngineError::msg(format!("mpm step failed: {e}")))?
+                    }
+                } else {
+                    solver
+                        .step(dt)
+                        .map_err(|e| EngineError::msg(format!("mpm step failed: {e}")))?
+                };
                 max_speed = max_speed.max(last_stats.max_speed);
             }
 
@@ -1249,6 +1423,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_bytes: None,
                 active_volume_blocks: Some(active_blocks),
                 volume_stats: None,
+                gpu_accelerated,
+                momentum_residual: None,
             })
         }
         SimSolverSpec::Articulation {
@@ -1396,6 +1572,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_bytes: None,
                 active_volume_blocks: None,
                 volume_stats: None,
+                gpu_accelerated: false,
+                momentum_residual: None,
             })
         }
         SimSolverSpec::CosseratRod {
@@ -1509,6 +1687,315 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_bytes: None,
                 active_volume_blocks: None,
                 volume_stats: None,
+                gpu_accelerated: false,
+                momentum_residual: None,
+            })
+        }
+        SimSolverSpec::Coupled {
+            solids,
+            urdf_xml,
+            mpm,
+            fluid,
+            rods,
+            frames,
+            fps,
+            substeps,
+            gravity,
+            ground_y,
+        } => {
+            let frames = (*frames).max(1);
+            let fps = if fps.is_finite() && *fps > 0.0 {
+                *fps
+            } else {
+                24.0
+            };
+            let substeps = (*substeps).clamp(1, 32);
+            let dt = 1.0 / (fps * substeps as f64);
+
+            let mut world = CoupledMultiphysicsWorld {
+                gravity: *gravity,
+                ..CoupledMultiphysicsWorld::default()
+            };
+            if let Some(gy) = ground_y {
+                world.static_colliders.push(Collider::Plane {
+                    normal: [0.0, 1.0, 0.0],
+                    offset: *gy,
+                });
+            }
+
+            let mut solid_names = Vec::new();
+            let mut kin_idx = 0usize;
+            for (si, s) in solids.iter().enumerate() {
+                let name = if s.name.is_empty() {
+                    format!("solid_{si}")
+                } else {
+                    s.name.clone()
+                };
+                solid_names.push(name);
+                let geom = match s.shape {
+                    CoupledShapeSpec::Sphere { radius } => SolidGeometry::Sphere { radius },
+                    CoupledShapeSpec::Box { half_extents } => SolidGeometry::Box { half_extents },
+                    CoupledShapeSpec::Capsule { radius, length } => {
+                        SolidGeometry::Capsule { radius, length }
+                    }
+                    CoupledShapeSpec::Cup {
+                        outer_radius,
+                        inner_radius,
+                        height,
+                        bottom_thickness,
+                    } => SolidGeometry::Cup {
+                        outer_radius,
+                        inner_radius,
+                        height,
+                        bottom_thickness,
+                    },
+                };
+                let is_kin =
+                    s.kinematic || s.mass <= 0.0 || matches!(geom, SolidGeometry::Cup { .. });
+                if is_kin {
+                    world.extra_solids.push(DynamicSolid {
+                        owner: SolidOwner::Kinematic(kin_idx),
+                        pose: Se3::from_translation(s.position),
+                        twist: Twist::new(s.angular_velocity, s.linear_velocity),
+                        geometry: geom,
+                        friction: s.friction,
+                        drag_coeff: 1.0,
+                    });
+                    kin_idx += 1;
+                } else {
+                    let mut rb = match s.shape {
+                        CoupledShapeSpec::Sphere { radius } => {
+                            RigidBody::dynamic_sphere(s.position, s.linear_velocity, radius, s.mass)
+                        }
+                        CoupledShapeSpec::Box { half_extents } => RigidBody::dynamic_box(
+                            s.position,
+                            s.linear_velocity,
+                            half_extents,
+                            s.mass,
+                        ),
+                        CoupledShapeSpec::Capsule { radius, length } => RigidBody::dynamic_box(
+                            s.position,
+                            s.linear_velocity,
+                            [radius, 0.5 * length + radius, radius],
+                            s.mass,
+                        ),
+                        CoupledShapeSpec::Cup {
+                            outer_radius,
+                            height,
+                            ..
+                        } => RigidBody::dynamic_box(
+                            s.position,
+                            s.linear_velocity,
+                            [outer_radius, 0.5 * height, outer_radius],
+                            s.mass,
+                        ),
+                    };
+                    rb.friction = s.friction;
+                    rb.twist.omega = s.angular_velocity;
+                    world.rigid_bodies.push(rb);
+                }
+            }
+
+            if let Some(xml) = urdf_xml {
+                let loaded = read_urdf(xml)
+                    .map_err(|e| EngineError::msg(format!("parsing coupled URDF: {e}")))?;
+                let art = ArticulationState::new(
+                    loaded.skeleton,
+                    ArticulationConfig {
+                        gravity: *gravity,
+                        ..ArticulationConfig::default()
+                    },
+                );
+                world.articulations.push(art);
+            }
+
+            if let Some(ms) = mpm {
+                let eval = eval_geo_graph(&ms.graph)
+                    .map_err(|e| EngineError::msg(format!("evaluating coupled mpm geo: {e}")))?;
+                let mut solver = MpmSolver::new(MpmConfig {
+                    dims: ms.dims,
+                    voxel_size: ms.voxel_size,
+                    origin: ms.origin,
+                    gravity: *gravity,
+                    material: MpmMaterial::from(&ms.material),
+                    ..MpmConfig::default()
+                })
+                .map_err(|e| EngineError::msg(format!("initializing coupled mpm: {e}")))?;
+                solver
+                    .seed_from_geo(
+                        &eval.geo,
+                        ms.particle_spacing,
+                        ms.density,
+                        ms.initial_velocity,
+                    )
+                    .map_err(|e| EngineError::msg(format!("seeding coupled mpm: {e}")))?;
+                world.mpm = Some(solver);
+            }
+
+            if let Some(fs) = fluid {
+                let cfg = FluidConfig {
+                    dims: fs.dims,
+                    voxel_size: fs.voxel_size,
+                    origin: fs.origin,
+                    buoyancy_beta: fs.buoyancy_beta,
+                    ..FluidConfig::default()
+                };
+                world.fluid = Some(FluidGrid::new(cfg).map_err(EngineError::msg)?);
+                world.fluid_emitters = fs
+                    .emitters
+                    .iter()
+                    .map(|e| FluidEmitter {
+                        center: e.center,
+                        radius: e.radius,
+                        density_rate: e.density_rate,
+                        temperature: e.temperature,
+                        fuel_rate: e.fuel_rate,
+                        velocity: e.velocity,
+                    })
+                    .collect();
+            }
+
+            for rs in rods {
+                let mut rod = CosseratRod::straight(
+                    rs.start,
+                    rs.end,
+                    rs.segments,
+                    CosseratRodConfig {
+                        radius: rs.radius,
+                        gravity: *gravity,
+                        ..CosseratRodConfig::default()
+                    },
+                );
+                for &idx in &rs.pinned_nodes {
+                    rod.pin_node(idx, None);
+                }
+                world.rods.push(rod);
+            }
+
+            let mut max_speed = 0.0f64;
+            let mut min_y = f64::INFINITY;
+            let mut max_residual = 0.0f64;
+            let mut rb_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
+                vec![Vec::with_capacity(frames); world.rigid_bodies.len()];
+
+            for f in 0..frames {
+                for (bi, rb) in world.rigid_bodies.iter().enumerate() {
+                    min_y = min_y.min(rb.pose.trans[1]);
+                    let v = rb.twist.v;
+                    max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                    let q = rb.pose.rot;
+                    rb_tracks[bi].push((
+                        f as f64,
+                        UsdTransform::matrix_from_se3(rb.pose.trans, [q.x, q.y, q.z, q.w]),
+                    ));
+                }
+                if let Some(mpm_ref) = &world.mpm {
+                    for p in mpm_ref.particles() {
+                        min_y = min_y.min(p.pos[1]);
+                        let s = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
+                            .sqrt();
+                        max_speed = max_speed.max(s);
+                    }
+                }
+                for rod in &world.rods {
+                    for p in &rod.positions {
+                        min_y = min_y.min(p[1]);
+                    }
+                }
+                if f + 1 < frames {
+                    for _ in 0..substeps {
+                        let rep = world.step(dt).map_err(EngineError::msg)?;
+                        max_residual = max_residual.max(rep.mpm_momentum_residual);
+                    }
+                }
+            }
+            if !min_y.is_finite() {
+                min_y = 0.0;
+            }
+
+            let mut final_positions: Vec<[f64; 3]> =
+                world.rigid_bodies.iter().map(|b| b.pose.trans).collect();
+            if let Some(mpm_ref) = &world.mpm {
+                final_positions.push(mpm_ref.stats(0).center_of_mass);
+            }
+            for rod in &world.rods {
+                if let Some(&tip) = rod.positions.last() {
+                    final_positions.push(tip);
+                }
+            }
+
+            let active_volume_blocks = world
+                .fluid
+                .as_ref()
+                .map(|g| g.extract_sparse_volumes(1e-3).0.active_block_count())
+                .or_else(|| {
+                    world
+                        .mpm
+                        .as_ref()
+                        .map(|m| m.extract_density_volume().active_block_count())
+                });
+
+            let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
+                let mut stage = UsdStage::new("World");
+                stage.fps = fps;
+                stage.doc = Some("Kerf Unified Two-Way Coupled Multiphysics output".to_owned());
+                for (bi, track) in rb_tracks.into_iter().enumerate() {
+                    let mut xform = UsdXform::new(format!("rigid_body_{bi}"));
+                    xform.transform = UsdTransform::TimeSampledMatrices(track);
+                    stage.children.push(UsdPrim::Xform(xform));
+                }
+                if let Some(mpm_ref) = &world.mpm
+                    && !mpm_ref.particles().is_empty()
+                {
+                    let vox = (mpm_ref.config().voxel_size * 0.9).max(0.02);
+                    let rad = (vox * 1.35).max(0.025);
+                    if let Ok(surf) = mpm_ref.reconstruct_surface_geo(vox, rad) {
+                        stage
+                            .children
+                            .push(UsdPrim::Mesh(UsdMesh::from_geo("mpm_surface", surf)));
+                    }
+                }
+                for (ri, rod) in world.rods.iter().enumerate() {
+                    if let Ok(geo) = rod.to_geo_table() {
+                        stage.children.push(UsdPrim::Curves(UsdCurves::from_geo(
+                            format!("rod_{ri}"),
+                            geo,
+                        )));
+                    }
+                }
+                let (p, n) = write_usd_file(base_dir, rel, &stage)?;
+                (Some(p), n)
+            } else {
+                (None, 0)
+            };
+
+            let piece_count = world.rigid_bodies.len()
+                + world.extra_solids.len()
+                + world.articulations.len()
+                + world.mpm.as_ref().map_or(0, |m| m.particles().len())
+                + world.rods.len();
+
+            Ok(SimReport {
+                solver: "coupled".to_owned(),
+                frames,
+                fps,
+                piece_count,
+                initial_bonds: solid_names.len(),
+                intact_bonds: solid_names.len(),
+                broken_bonds: 0,
+                break_events: Vec::new(),
+                min_obstacle_clearance: None,
+                min_y,
+                max_speed,
+                final_positions,
+                usd_out,
+                usd_bytes,
+                exr_out: None,
+                exr_bytes: None,
+                active_volume_blocks,
+                volume_stats: None,
+                gpu_accelerated: false,
+                momentum_residual: Some(max_residual),
             })
         }
     }

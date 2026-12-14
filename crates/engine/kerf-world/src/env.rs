@@ -238,6 +238,29 @@ pub struct EnvSpec {
     pub goal_pos: Option<[f64; 3]>,
     #[serde(default)]
     pub diffusion: DiffusionMetadata,
+    /// Optional non-visual Physical AI sensor suite (6-axis F/T, tactile, IMU, BVH LiDAR).
+    #[serde(default)]
+    pub sensors: crate::sensors_foley::SensorSuiteSpec,
+    /// When true, record contact patches as physics-synchronized 48 kHz stereo modal foley audio.
+    #[serde(default)]
+    pub record_foley: bool,
+    /// Modal foley acoustic material (`concrete`, `metal`, `wood`, `glass`, `ceramic`).
+    #[serde(default = "default_foley_material")]
+    pub foley_material: String,
+}
+
+fn default_foley_material() -> String {
+    "concrete".to_owned()
+}
+
+fn parse_foley_material(name: &str) -> kerf_audio::foley::ModalMaterial {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "metal" => kerf_audio::foley::ModalMaterial::Metal,
+        "wood" => kerf_audio::foley::ModalMaterial::Wood,
+        "glass" => kerf_audio::foley::ModalMaterial::Glass,
+        "ceramic" => kerf_audio::foley::ModalMaterial::Ceramic,
+        _ => kerf_audio::foley::ModalMaterial::Concrete,
+    }
 }
 
 /// Deterministic domain randomization ranges sampled on [`SimEnv::reset`].
@@ -335,6 +358,8 @@ pub struct EnvObservation {
     pub objects: Vec<ObjectState6D>,
     pub contacts_count: usize,
     pub cameras: Vec<CameraSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<crate::sensors_foley::SensorSuiteReading>,
 }
 
 /// Scalar diagnostic & reward-shaping metrics returned by [`SimEnv::step`].
@@ -605,6 +630,8 @@ pub struct SimEnv {
     prev_link_poses: Vec<Se3>,
     prev_prop_poses: Vec<Se3>,
     prev_cam_poses: Vec<Se3>,
+    sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
+    last_sensors: Option<crate::sensors_foley::SensorSuiteReading>,
 }
 
 impl SimEnv {
@@ -679,6 +706,8 @@ impl SimEnv {
             prev_link_poses: vec![Se3::IDENTITY; n_links],
             prev_prop_poses: vec![Se3::IDENTITY; spec.props.len()],
             prev_cam_poses: vec![Se3::IDENTITY; n_cams],
+            sensor_rig: None,
+            last_sensors: None,
             spec,
             base_skeleton,
             rest_robot_geo,
@@ -805,6 +834,28 @@ impl SimEnv {
         self.prev_prop_poses = self.props.iter().map(|b| b.pose).collect();
         self.prev_cam_poses = self.resolved_camera_poses();
 
+        if !self.spec.sensors.is_empty() || self.spec.record_foley {
+            let mut rig = crate::sensors_foley::MultimodalSensorRig::new(
+                self.spec.sensors.clone(),
+                seed.wrapping_add(0x517c_c1b7_2722_0a95),
+            );
+            let dt0 = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
+                1.0 / self.spec.fps
+            } else {
+                1.0 / 24.0
+            };
+            let reading = rig.sample(self, dt0, parse_foley_material(&self.spec.foley_material));
+            self.last_sensors = if self.spec.sensors.is_empty() {
+                None
+            } else {
+                Some(reading)
+            };
+            self.sensor_rig = Some(rig);
+        } else {
+            self.sensor_rig = None;
+            self.last_sensors = None;
+        }
+
         Ok(self.build_observation(None))
     }
 
@@ -929,9 +980,31 @@ impl SimEnv {
             goal_distance,
         };
         let done = self.step_index >= self.spec.max_steps.max(1);
+        if let Some(mut rig) = self.sensor_rig.take() {
+            let reading = rig.sample(
+                self,
+                dt_frame,
+                parse_foley_material(&self.spec.foley_material),
+            );
+            self.last_sensors = if self.spec.sensors.is_empty() {
+                None
+            } else {
+                Some(reading)
+            };
+            self.sensor_rig = Some(rig);
+        }
         let obs = self.build_observation(None);
 
         Ok(EnvStepResult { obs, metrics, done })
+    }
+
+    /// Synthesize accumulated physics-synchronized 48 kHz stereo modal foley audio for the current
+    /// episode as 16-bit PCM WAV bytes (returns `None` when `record_foley` is disabled and no
+    /// sensors are attached).
+    pub fn render_foley_wav(&self) -> Option<Vec<u8>> {
+        let rig = self.sensor_rig.as_ref()?;
+        let duration = self.time_sec.max(0.25) + 0.35;
+        Some(rig.render_foley_wav(duration, kerf_audio::foley::FoleyListener::default()))
     }
 
     /// Resolve world-space camera poses (applying mount link transform + domain randomization jitter).
@@ -1251,6 +1324,7 @@ impl SimEnv {
             objects,
             contacts_count: self.articulation.contacts().len(),
             cameras,
+            sensors: self.last_sensors.clone(),
         }
     }
 }
@@ -1281,6 +1355,8 @@ pub struct DatasetExportRequest {
     pub write_exr: bool,
     #[serde(default = "default_true")]
     pub write_kpb2: bool,
+    #[serde(default = "default_true")]
+    pub write_foley_wav: bool,
 }
 
 /// Summary of one exported episode (also written as one line in `meta/episodes.jsonl`).
@@ -1292,6 +1368,8 @@ pub struct EpisodeExportSummary {
     pub trajectory_path: String,
     pub kpb2_paths: Vec<String>,
     pub exr_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foley_wav_path: Option<String>,
     pub randomization: SampledRandomization,
     pub diffusion: DiffusionMetadata,
 }
@@ -1308,8 +1386,9 @@ pub struct DatasetExportReport {
 }
 
 /// Run `req.episodes` domain-randomized rollouts in parallel with Rayon (headless, zero UI),
-/// writing LeRobot/RLDS-compatible JSONL trajectories, ACEScg multi-AOV `.exr` frames, and
-/// Posterior v2 `.kpb2` bundles with diffusion guide metadata.
+/// writing LeRobot/RLDS-compatible JSONL trajectories, ACEScg multi-AOV `.exr` frames,
+/// Posterior v2 `.kpb2` bundles with diffusion guide metadata, non-visual sensor traces, and
+/// physics-synchronized 48 kHz stereo modal foley `.wav` tracks.
 pub fn export_dataset_batch(
     req: &DatasetExportRequest,
     base_dir: &Path,
@@ -1324,6 +1403,11 @@ pub fn export_dataset_batch(
     if req.write_kpb2 {
         std::fs::create_dir_all(out_root.join("kpb2"))
             .map_err(|e| EngineError::msg(format!("creating dataset kpb2 dir: {e}")))?;
+    }
+    let emit_foley = req.write_foley_wav && (req.env.record_foley || !req.env.sensors.is_empty());
+    if emit_foley {
+        std::fs::create_dir_all(out_root.join("audio"))
+            .map_err(|e| EngineError::msg(format!("creating dataset audio dir: {e}")))?;
     }
 
     // Validate template env once before fanning out across Rayon worker threads.
@@ -1394,6 +1478,7 @@ pub fn export_dataset_batch(
                     "observation.state": state_vec,
                     "observation.q": step_res.obs.q,
                     "observation.qd": step_res.obs.qd,
+                    "observation.sensors": step_res.obs.sensors,
                     "action": action.values,
                     "link_poses_6dof": step_res.obs.link_poses,
                     "objects_6dof": step_res.obs.objects,
@@ -1433,6 +1518,19 @@ pub fn export_dataset_batch(
                 }
             }
 
+            let foley_wav_path = if emit_foley {
+                if let Some(wav_bytes) = env.render_foley_wav() {
+                    let rel = format!("audio/episode_{ep:06}.wav");
+                    std::fs::write(out_root.join(&rel), wav_bytes)
+                        .map_err(|e| EngineError::msg(format!("writing `{rel}`: {e}")))?;
+                    Some(rel)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             Ok(EpisodeExportSummary {
                 episode_index: ep,
                 seed: ep_seed,
@@ -1440,6 +1538,7 @@ pub fn export_dataset_batch(
                 trajectory_path: traj_rel,
                 kpb2_paths,
                 exr_count,
+                foley_wav_path,
                 randomization: env.sampled,
                 diffusion: env.spec.diffusion,
             })
@@ -1803,6 +1902,20 @@ mod tests {
                 reference_images: vec!["refs/lab_01.png".into()],
                 style_notes: "neutral tungsten lighting".into(),
             },
+            sensors: crate::sensors_foley::SensorSuiteSpec {
+                imus: vec![kerf_sim::sensors::ImuSpec {
+                    name: "arm_imu".into(),
+                    link_index: 1,
+                    local_pose: Se3::IDENTITY,
+                    accel_noise_std: 0.01,
+                    gyro_noise_std: 0.005,
+                    accel_bias_walk: 0.0,
+                    gyro_bias_walk: 0.0,
+                }],
+                ..Default::default()
+            },
+            record_foley: true,
+            foley_material: "metal".into(),
         }
     }
 
@@ -1825,6 +1938,10 @@ mod tests {
         let obs_a0 = env_a.reset(12345, Some(&dr)).unwrap();
         let obs_b0 = env_b.reset(12345, Some(&dr)).unwrap();
         assert_eq!(obs_a0, obs_b0);
+        assert!(
+            obs_a0.sensors.as_ref().is_some_and(|s| s.imus.len() == 1),
+            "configured IMU sensor must be sampled automatically on reset"
+        );
 
         // Policy commands +0.8 rad: arm should move toward +0.8 identically across runs.
         for _ in 0..10 {
@@ -1876,6 +1993,7 @@ mod tests {
             output_dir: PathBuf::from("dataset_out"),
             write_exr: true,
             write_kpb2: true,
+            write_foley_wav: true,
         };
 
         let report = export_dataset_batch(&req, tmp.path()).unwrap();
@@ -1884,7 +2002,7 @@ mod tests {
         assert!(report.info_path.is_file());
         assert!(report.episodes_meta_path.is_file());
 
-        // Verify episode 0 trajectory JSONL, EXR round-trip, and Posterior v2 `.kpb2` validation!
+        // Verify episode 0 trajectory JSONL (including sensors), foley WAV, EXR, and `.kpb2`!
         let ep0 = &report.summaries[0];
         let ep1 = &report.summaries[1];
         assert_ne!(
@@ -1893,6 +2011,20 @@ mod tests {
         );
         let traj = std::fs::read_to_string(report.output_dir.join(&ep0.trajectory_path)).unwrap();
         assert_eq!(traj.lines().count(), 4);
+        let first_row: serde_json::Value =
+            serde_json::from_str(traj.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            first_row["observation.sensors"]["imus"][0]["name"],
+            "arm_imu"
+        );
+
+        let wav_rel = ep0
+            .foley_wav_path
+            .as_ref()
+            .expect("record_foley must emit episode foley WAV");
+        let wav_bytes = std::fs::read(report.output_dir.join(wav_rel)).unwrap();
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
 
         let exr_path = report.output_dir.join("aovs/episode_000000/front_0000.exr");
         let exr_bytes = std::fs::read(exr_path).unwrap();

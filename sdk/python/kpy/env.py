@@ -129,13 +129,57 @@ class EnvProp:
 
 @dataclass
 class KerfEnv:
-    """Closed-loop interactive physical environment (`reset` / `step`) backed by Kerf's Rust core."""
+    """Closed-loop interactive physical environment (`reset` / `step`) backed by Kerf's Rust core.
+
+    Uses the persistent `kerf worker` NDJSON session (`env.create` / `env.reset` / $O(1)$
+    `env.step` / `env.close`) whenever available, transparently falling back to one-shot
+    `kerf scene` (`env_rollout`) when `KERF_NO_WORKER=1` or the worker is unavailable.
+    """
 
     env_spec: dict[str, Any]
     render_aovs: bool = False
+    use_worker: bool = True
     _seed: int = field(default=0, init=False)
     _randomization: DomainRandomization | None = field(default=None, init=False)
     _actions: list[dict[str, Any]] = field(default_factory=list, init=False)
+    _worker_client: Any = field(default=None, init=False, repr=False)
+    _worker_env_id: str | None = field(default=None, init=False, repr=False)
+
+    def __enter__(self) -> KerfEnv:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release any resident `SimEnv` session held inside `kerf worker`."""
+        if self._worker_client is not None and self._worker_env_id is not None:
+            try:
+                self._worker_client.call("env.close", {"env_id": self._worker_env_id})
+            except Exception:
+                pass
+        self._worker_client = None
+        self._worker_env_id = None
+
+    def _ensure_worker_session(self) -> tuple[Any, str] | None:
+        if not self.use_worker:
+            return None
+        if self._worker_client is not None and self._worker_env_id is not None:
+            return self._worker_client, self._worker_env_id
+        from . import _worker
+        from .glb import _find_kerf_bin
+
+        client = _worker.get_worker(locate_kerf=_find_kerf_bin, match_dir=False)
+        if client is None:
+            return None
+        try:
+            created = client.call("env.create", {"env": self.env_spec})
+            env_id = str(created["env_id"])
+        except Exception:
+            return None
+        self._worker_client = client
+        self._worker_env_id = env_id
+        return client, env_id
 
     @classmethod
     def from_urdf(
@@ -145,6 +189,12 @@ class KerfEnv:
         name: str = "kerf_env",
         props: Sequence[EnvProp] = (),
         cameras: Sequence[EnvCamera] = (),
+        force_torque: Sequence[ForceTorqueSensor] = (),
+        tactile: Sequence[TactileSensor] = (),
+        imus: Sequence[ImuSensor] = (),
+        lidars: Sequence[LidarSensor] = (),
+        record_foley: bool = False,
+        foley_material: str = "concrete",
         fps: float = 24.0,
         substeps: int = 6,
         max_steps: int = 120,
@@ -157,6 +207,7 @@ class KerfEnv:
         goal_pos: Vec3 | None = None,
         diffusion: DiffusionGuide | None = None,
         render_aovs: bool = False,
+        use_worker: bool = True,
     ) -> KerfEnv:
         action_mode: dict[str, Any] = (
             {"mode": "torque", "max_effort": float(max_effort)}
@@ -179,12 +230,20 @@ class KerfEnv:
             "action_mode": action_mode,
             "ground_y": float(ground_y),
             "gravity": _vec3(gravity),
+            "sensors": {
+                "force_torque": [s.to_spec() for s in force_torque],
+                "tactile": [s.to_spec() for s in tactile],
+                "imus": [s.to_spec() for s in imus],
+                "lidars": [s.to_spec() for s in lidars],
+            },
+            "record_foley": bool(record_foley),
+            "foley_material": str(foley_material),
         }
         if goal_pos is not None:
             spec["goal_pos"] = _vec3(goal_pos)
         if diffusion is not None:
             spec["diffusion"] = diffusion.to_spec()
-        return cls(env_spec=spec, render_aovs=render_aovs)
+        return cls(env_spec=spec, render_aovs=render_aovs, use_worker=use_worker)
 
     def build_rollout_request(self, actions: Sequence[Sequence[float]]) -> dict[str, Any]:
         """Compile a deterministic `env_rollout` request without executing the engine."""
@@ -209,6 +268,23 @@ class KerfEnv:
         self._seed = int(seed)
         self._randomization = randomization
         self._actions = []
+
+        session = self._ensure_worker_session()
+        if session is not None:
+            client, env_id = session
+            params: dict[str, Any] = {
+                "env_id": env_id,
+                "seed": int(self._seed),
+                "render_aovs": bool(self.render_aovs),
+            }
+            if self._randomization is not None:
+                params["randomization"] = self._randomization.to_spec()
+            try:
+                rep = client.call("env.reset", params)
+                return rep["obs"]
+            except Exception:
+                self.close()
+
         req = self.build_rollout_request([])
         with tempfile.TemporaryDirectory(prefix="kerf_env_") as tmp_s:
             spec_path = Path(tmp_s) / "env.json"
@@ -217,8 +293,24 @@ class KerfEnv:
         return rep["initial_obs"]
 
     def step(self, action: Sequence[float]) -> tuple[dict[str, Any], dict[str, Any], bool]:
-        """Apply `action` and return `(obs, metrics, done)` deterministically."""
-        self._actions.append({"values": [float(v) for v in action]})
+        """Apply `action` and return `(obs, metrics, done)` in $O(1)$ via `kerf worker`."""
+        act_payload = {"values": [float(v) for v in action]}
+        self._actions.append(act_payload)
+
+        if self._worker_client is not None and self._worker_env_id is not None:
+            try:
+                rep = self._worker_client.call(
+                    "env.step",
+                    {
+                        "env_id": self._worker_env_id,
+                        "action": act_payload,
+                        "render_aovs": bool(self.render_aovs),
+                    },
+                )
+                return rep["obs"], rep["metrics"], bool(rep["done"])
+            except Exception:
+                self.close()
+
         req: dict[str, Any] = {
             "op": "env_rollout",
             "env": self.env_spec,
@@ -247,6 +339,7 @@ def build_dataset_export_request(
     policy: dict[str, Any] | None = None,
     write_exr: bool = True,
     write_kpb2: bool = True,
+    write_foley_wav: bool = True,
 ) -> dict[str, Any]:
     """Compile a headless Rayon-parallel `dataset_export` request."""
     out_path = Path(output_dir).resolve()
@@ -261,6 +354,7 @@ def build_dataset_export_request(
         "output_dir": str(out_path),
         "write_exr": bool(write_exr),
         "write_kpb2": bool(write_kpb2),
+        "write_foley_wav": bool(write_foley_wav),
     }
     return req
 
@@ -276,8 +370,9 @@ def export_dataset(
     policy: dict[str, Any] | None = None,
     write_exr: bool = True,
     write_kpb2: bool = True,
+    write_foley_wav: bool = True,
 ) -> dict[str, Any]:
-    """Run headless Rayon-parallel domain-randomized episode export (EXR + `.kpb2` + JSONL)."""
+    """Run headless Rayon-parallel domain-randomized episode export (EXR + `.kpb2` + JSONL + WAV)."""
     req = build_dataset_export_request(
         env_spec,
         output_dir,
@@ -288,6 +383,7 @@ def export_dataset(
         policy=policy,
         write_exr=write_exr,
         write_kpb2=write_kpb2,
+        write_foley_wav=write_foley_wav,
     )
     with tempfile.TemporaryDirectory(prefix="kerf_ds_") as tmp_s:
         spec_path = Path(tmp_s) / "dataset.json"

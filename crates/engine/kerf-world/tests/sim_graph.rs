@@ -369,3 +369,59 @@ fn cosserat_rod_dop_simulates_hanging_cable_and_exports_basis_curves() {
     let usda = std::fs::read_to_string(tmp.path().join("cable.usda")).unwrap();
     assert!(usda.contains("def BasisCurves \"cable\""));
 }
+
+#[test]
+fn coupled_multiphysics_dop_pours_mpm_into_cup_with_zero_momentum_residual() {
+    let tmp = tempfile::tempdir().unwrap();
+    let req_json = json!({
+        "op": "sim",
+        "solver": "coupled",
+        "name": "cup_pour",
+        "usd_out": "cup_pour.usda",
+        "solids": [
+            {
+                "name": "cup",
+                "shape": {
+                    "kind": "cup",
+                    "outer_radius": 0.22,
+                    "inner_radius": 0.16,
+                    "height": 0.30,
+                    "bottom_thickness": 0.05
+                },
+                "position": [0.0, 0.05, 0.0],
+                "kinematic": true
+            }
+        ],
+        "mpm": {
+            "graph": {
+                "output": "drop",
+                "nodes": [
+                    { "id": "cube", "op": "seed_box", "size": [0.16, 0.12, 0.16], "divs": [1, 1, 1] },
+                    { "id": "drop", "op": "transform", "input": "cube", "translate": [0.0, 0.20, 0.0] }
+                ]
+            },
+            "material": { "kind": "liquid", "bulk_modulus": 300.0, "gamma": 3.0, "viscosity": 0.02 },
+            "dims": [16, 16, 16],
+            "voxel_size": 0.05,
+            "origin": [-0.4, 0.0, -0.4],
+            "particle_spacing": 0.04,
+            "density": 1000.0
+        },
+        "frames": 8,
+        "fps": 24.0,
+        "substeps": 4,
+        "ground_y": 0.0
+    });
+    let req: SceneRequest = serde_json::from_value(req_json).unwrap();
+    let out = run_scene_request(&req, tmp.path()).unwrap();
+    let rep: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["solver"].as_str(), Some("coupled"));
+    assert!(rep["piece_count"].as_u64().unwrap() > 10);
+    assert!(
+        rep["momentum_residual"].as_f64().unwrap() < 1e-9,
+        "coupled MPM Newton 3rd-law residual must vanish, got {:?}",
+        rep["momentum_residual"]
+    );
+    let usda = std::fs::read_to_string(tmp.path().join("cup_pour.usda")).unwrap();
+    assert!(usda.contains("def Mesh \"mpm_surface\""));
+}

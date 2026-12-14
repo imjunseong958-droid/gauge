@@ -2070,9 +2070,8 @@ fn handle_scene(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Resul
         .or_else(|| params.remove("base_dir"))
         .and_then(|v| v.as_str().map(PathBuf::from))
         .unwrap_or_else(|| router.directory().to_path_buf());
-    let spec_val = params
-        .remove("request")
-        .unwrap_or_else(|| Value::Object(params));
+    let request = params.remove("request");
+    let spec_val = request.unwrap_or(Value::Object(params));
     let parsed: kerf_engine::analysis::scene_glb::SceneRequest = serde_json::from_value(spec_val)
         .map_err(|e| {
         McpError::new(

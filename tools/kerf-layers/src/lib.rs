@@ -728,7 +728,7 @@ fn all_dependencies(manifest: &Table) -> Vec<(String, String, bool, Value)> {
 }
 
 /// Non-editor thin executable shells under `apps/`.
-pub const THIN_APPS: [&str; 3] = ["kerf", "kerfd", "kerf-mcp"];
+pub const THIN_APPS: [&str; 4] = ["kerf", "kerfd", "kerf-mcp", "kerf-plugin-host"];
 
 const KERFD_FORBIDDEN: &[&str] = &[
     "kerf-providers",
@@ -882,7 +882,7 @@ mod tests {
             found.extend(thin_app_violations(&app, &text));
         }
         seen.sort();
-        assert_eq!(seen, ["kerf", "kerf-mcp", "kerfd"]);
+        assert_eq!(seen, ["kerf", "kerf-mcp", "kerf-plugin-host", "kerfd"]);
         assert!(found.is_empty(), "{}", found.join("\n"));
 
         let bad_kerfd = r#"

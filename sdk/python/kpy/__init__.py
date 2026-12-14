@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import importlib
 
-_LAZY_SUBMODULES = frozenset({"posterior", "sim", "solve"})
+_LAZY_SUBMODULES = frozenset({"env", "posterior", "sim", "solve"})
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # contract
@@ -20,6 +20,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "KerfError": (".contract", "KerfError"),
     "__version__": (".contract", "__version__"),
     "engine_contract": (".contract", "engine_contract"),
+    # env (Closed-loop Physical AI Env & Headless Dataset Exporter)
+    "DiffusionGuide": (".env", "DiffusionGuide"),
+    "DomainRandomization": (".env", "DomainRandomization"),
+    "EnvCamera": (".env", "EnvCamera"),
+    "EnvProp": (".env", "EnvProp"),
+    "KerfEnv": (".env", "KerfEnv"),
+    "export_dataset": (".env", "export_dataset"),
     # geo (Houdini-style procedural SOPs, SparseSdf VDB, Geometry Wrangle)
     "FractureConstraint": (".geo", "FractureConstraint"),
     "Geo": (".geo", "Geo"),
@@ -106,8 +113,12 @@ __all__ = [
     "CLI_CONTRACT",
     "ClipRef",
     "ContractMismatch",
+    "DiffusionGuide",
     "DocumentError",
+    "DomainRandomization",
     "EngineUnavailable",
+    "EnvCamera",
+    "EnvProp",
     "FluidEmitter",
     "FractureConstraint",
     "Geo",
@@ -118,6 +129,7 @@ __all__ = [
     "IpcPlane",
     "IpcSphere",
     "KERNEL_OPS",
+    "KerfEnv",
     "Kernel",
     "KerfError",
     "LandmarkTarget",

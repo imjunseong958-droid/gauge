@@ -1,0 +1,1916 @@
+//! Closed-loop interactive physical environment (`SimEnv`) and headless Rayon-parallel
+//! domain-randomized multi-AOV dataset exporter (`export_dataset_batch`).
+//!
+//! Bridges Kerf's unified $SE(3)$ Featherstone ABA articulation & rigid-body physics with:
+//! - Interactive policy feedback (`reset(seed, randomization) -> obs`, `step(action) -> (obs, metrics, done)`).
+//! - Deterministic `SplitMix64` domain randomization (mass, friction, stiffness, lighting,
+//!   camera pose jitter, prop placement, initial joint noise).
+//! - Pixel-aligned multi-AOV rendering via [`TriangleBvh`] (`RGB`, `Depth`, `Normals`,
+//!   `Motion/Optical Flow`, `Instance ID`) exported to Academy ACEScg `.exr`
+//!   ([`kerf_interchange::exr`]) and canonical Posterior v2 `.kpb2` containers
+//!   ([`kerf_generate_api::kpb2`]) with diffusion prompt & reference metadata.
+//! - Timestamp-aligned LeRobot / RLDS-compatible JSONL state/action trajectories + `meta/info.json`.
+
+use std::path::{Path, PathBuf};
+
+use kerf_color::Gamut;
+use kerf_generate_api::kpb2::{self, Data, Kind, TensorOut};
+use kerf_generate_api::posterior::{Continuity, Dtype};
+use kerf_geom::bvh::TriangleBvh;
+use kerf_geom::geo::{AttrColumn, GeoTable};
+use kerf_geom::lie::{Quat, Se3};
+use kerf_geom::skel::Skeleton;
+use kerf_geom::sop::{seed_box, seed_icosphere};
+use kerf_interchange::exr::{write_exr, ExrImage};
+use kerf_interchange::urdf::read_urdf;
+use kerf_media::error::{EngineError, Result};
+use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
+use kerf_sim::world::{Collider, RigidBody};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
+
+/// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
+#[derive(Clone, Debug)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9e37_79b9_7f4a_7c15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `[0, 1)`.
+    fn uniform01(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Uniform in `[lo, hi]`.
+    fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        if (hi - lo).abs() <= 1e-15 {
+            lo
+        } else {
+            lo + self.uniform01() * (hi - lo)
+        }
+    }
+
+    /// Symmetric uniform in `[-amp, +amp]`.
+    fn sym(&mut self, amp: f64) -> f64 {
+        self.range(-amp.abs(), amp.abs())
+    }
+}
+
+fn default_fps() -> f64 {
+    24.0
+}
+fn default_substeps() -> usize {
+    6
+}
+fn default_max_steps() -> usize {
+    120
+}
+fn default_gravity() -> [f64; 3] {
+    [0.0, -9.81, 0.0]
+}
+fn default_ground_y() -> f64 {
+    0.0
+}
+fn default_light_dir() -> [f64; 3] {
+    [0.45, 0.82, 0.35]
+}
+fn default_light_color() -> [f64; 3] {
+    [1.0, 0.98, 0.94]
+}
+fn default_ambient() -> [f64; 3] {
+    [0.14, 0.16, 0.20]
+}
+fn default_cam_w() -> u32 {
+    64
+}
+fn default_cam_h() -> u32 {
+    64
+}
+fn default_fov() -> f64 {
+    50.0
+}
+fn default_unit_range() -> [f64; 2] {
+    [1.0, 1.0]
+}
+fn default_prop_friction() -> f64 {
+    0.5
+}
+fn default_prop_restitution() -> f64 {
+    0.2
+}
+fn default_prop_color() -> [f64; 3] {
+    [0.75, 0.35, 0.22]
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Dynamic rigid prop shape placed inside a [`SimEnv`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PropShapeSpec {
+    Box { half_extents: [f64; 3] },
+    Sphere { radius: f64 },
+}
+
+/// Dynamic rigid prop specification inside a [`SimEnv`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvPropSpec {
+    pub name: String,
+    /// Stable instance ID emitted in `entity_id` AOV (defaults to `1000 + index` when `0`).
+    #[serde(default)]
+    pub entity_id: u32,
+    pub shape: PropShapeSpec,
+    pub mass: f64,
+    pub initial_pos: [f64; 3],
+    #[serde(default = "default_prop_color")]
+    pub color: [f64; 3],
+    #[serde(default = "default_prop_friction")]
+    pub friction: f64,
+    #[serde(default = "default_prop_restitution")]
+    pub restitution: f64,
+}
+
+/// Virtual camera specification for multi-view AOV capture (static or mounted on a robot link).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvCameraSpec {
+    pub name: String,
+    #[serde(default = "default_cam_w")]
+    pub width: u32,
+    #[serde(default = "default_cam_h")]
+    pub height: u32,
+    #[serde(default = "default_fov")]
+    pub fov_y_deg: f64,
+    pub eye: [f64; 3],
+    pub target: [f64; 3],
+    /// Optional robot link index to rigidly mount this camera onto (e.g. wrist camera).
+    #[serde(default)]
+    pub mount_link: Option<usize>,
+    /// Local pose offset relative to `mount_link` when mounted.
+    #[serde(default)]
+    pub mount_offset: Se3,
+}
+
+/// Control interface for [`SimEnv::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ActionMode {
+    /// Policy outputs target joint positions tracked by PD actuators.
+    PdTarget { kp: f64, kd: f64, max_effort: f64 },
+    /// Policy outputs raw joint torques/forces directly.
+    Torque { max_effort: f64 },
+}
+
+impl Default for ActionMode {
+    fn default() -> Self {
+        Self::PdTarget {
+            kp: 120.0,
+            kd: 18.0,
+            max_effort: 150.0,
+        }
+    }
+}
+
+/// Diffusion realization guide metadata carried into `.kpb2` manifests and `meta/episodes.jsonl`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiffusionMetadata {
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: String,
+    #[serde(default)]
+    pub reference_images: Vec<String>,
+    #[serde(default)]
+    pub style_notes: String,
+}
+
+/// Complete declarative specification of a closed-loop [`SimEnv`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnvSpec {
+    pub name: String,
+    #[serde(default)]
+    pub skeleton: Option<Skeleton>,
+    #[serde(default)]
+    pub urdf_xml: Option<String>,
+    #[serde(default)]
+    pub mesh_graph: Option<GeoGraphSpec>,
+    #[serde(default)]
+    pub base_pose: Se3,
+    #[serde(default)]
+    pub initial_q: Vec<f64>,
+    #[serde(default)]
+    pub props: Vec<EnvPropSpec>,
+    #[serde(default = "default_ground_y")]
+    pub ground_y: f64,
+    #[serde(default = "default_gravity")]
+    pub gravity: [f64; 3],
+    #[serde(default = "default_fps")]
+    pub fps: f64,
+    #[serde(default = "default_substeps")]
+    pub substeps: usize,
+    #[serde(default = "default_max_steps")]
+    pub max_steps: usize,
+    #[serde(default)]
+    pub action_mode: ActionMode,
+    #[serde(default)]
+    pub cameras: Vec<EnvCameraSpec>,
+    #[serde(default = "default_light_dir")]
+    pub light_dir: [f64; 3],
+    #[serde(default = "default_light_color")]
+    pub light_color: [f64; 3],
+    #[serde(default = "default_ambient")]
+    pub ambient: [f64; 3],
+    /// Optional 3D world goal position for computing end-effector `goal_distance` metric.
+    #[serde(default)]
+    pub goal_pos: Option<[f64; 3]>,
+    #[serde(default)]
+    pub diffusion: DiffusionMetadata,
+}
+
+/// Deterministic domain randomization ranges sampled on [`SimEnv::reset`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DomainRandomizationSpec {
+    #[serde(default = "default_unit_range")]
+    pub mass_scale: [f64; 2],
+    #[serde(default = "default_unit_range")]
+    pub friction_scale: [f64; 2],
+    #[serde(default = "default_unit_range")]
+    pub stiffness_scale: [f64; 2],
+    #[serde(default)]
+    pub light_azimuth_jitter_deg: f64,
+    #[serde(default = "default_unit_range")]
+    pub light_intensity_scale: [f64; 2],
+    #[serde(default)]
+    pub camera_pos_jitter: [f64; 3],
+    #[serde(default)]
+    pub prop_pos_jitter: [f64; 3],
+    #[serde(default)]
+    pub initial_q_noise: f64,
+}
+
+impl Default for DomainRandomizationSpec {
+    fn default() -> Self {
+        Self {
+            mass_scale: [1.0, 1.0],
+            friction_scale: [1.0, 1.0],
+            stiffness_scale: [1.0, 1.0],
+            light_azimuth_jitter_deg: 0.0,
+            light_intensity_scale: [1.0, 1.0],
+            camera_pos_jitter: [0.0; 3],
+            prop_pos_jitter: [0.0; 3],
+            initial_q_noise: 0.0,
+        }
+    }
+}
+
+/// Realized domain-randomization draw recorded per episode for exact reproducibility.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SampledRandomization {
+    pub seed: u64,
+    pub mass_scale: f64,
+    pub friction_scale: f64,
+    pub stiffness_scale: f64,
+    pub light_dir: [f64; 3],
+    pub light_intensity: f64,
+    pub camera_offsets: Vec<[f64; 3]>,
+}
+
+/// Policy action passed to [`SimEnv::step`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EnvAction {
+    /// Target joint positions (in `PdTarget` mode) or direct joint torques (in `Torque` mode).
+    pub values: Vec<f64>,
+}
+
+/// 6-DoF pose `[x, y, z]` + quaternion `[w, x, y, z]` + linear/angular velocities.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pose6D {
+    pub pos: [f64; 3],
+    pub quat_wxyz: [f64; 4],
+    pub vel: [f64; 3],
+    pub omega: [f64; 3],
+}
+
+/// Named dynamic object 6-DoF state in an [`EnvObservation`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObjectState6D {
+    pub name: String,
+    pub entity_id: u32,
+    pub pose: Pose6D,
+}
+
+/// Compact multi-AOV statistics returned in JSON observations (full pixels go to EXR / `.kpb2`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraSummary {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub mean_rgb: [f32; 3],
+    pub min_depth: f32,
+    pub foreground_pixels: usize,
+    pub max_flow_px: f32,
+}
+
+/// Structured observation returned by [`SimEnv::reset`] and [`SimEnv::step`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvObservation {
+    pub step: usize,
+    pub time_sec: f64,
+    pub q: Vec<f64>,
+    pub qd: Vec<f64>,
+    pub link_poses: Vec<Pose6D>,
+    pub objects: Vec<ObjectState6D>,
+    pub contacts_count: usize,
+    pub cameras: Vec<CameraSummary>,
+}
+
+/// Scalar diagnostic & reward-shaping metrics returned by [`SimEnv::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvMetrics {
+    pub min_prop_y: f64,
+    pub max_link_speed: f64,
+    pub mechanical_energy: f64,
+    pub action_l2: f64,
+    pub contact_force_norm: f64,
+    pub goal_distance: Option<f64>,
+}
+
+/// Output of one closed-loop [`SimEnv::step`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvStepResult {
+    pub obs: EnvObservation,
+    pub metrics: EnvMetrics,
+    pub done: bool,
+}
+
+/// Pixel-aligned multi-AOV frame buffers rendered for one camera at one timestamp.
+#[derive(Clone, Debug)]
+pub struct CameraAovFrame {
+    pub camera_name: String,
+    pub width: u32,
+    pub height: u32,
+    /// Linear scene-referred RGB (`len == w * h * 3`).
+    pub rgb: Vec<f32>,
+    /// Linear depth along camera `+Z` in meters (`+inf` on sky, `len == w * h`).
+    pub depth: Vec<f32>,
+    /// Camera-frame unit normals (`len == w * h * 3`).
+    pub normals_cam: Vec<f32>,
+    /// Backward 2D optical flow `(dx, dy)` in pixels to previous frame (`len == w * h * 2`).
+    pub motion_bwd: Vec<f32>,
+    /// World-space surface position (`NaN` on sky, `len == w * h * 3`).
+    pub world_xyz: Vec<f32>,
+    /// Instance ID per pixel (`0` = background, `1` = ground, `2+` = robot link, `1000+` = prop).
+    pub entity_id: Vec<u32>,
+}
+
+impl CameraAovFrame {
+    /// Summarize pixel statistics for compact JSON telemetry.
+    pub fn summary(&self) -> CameraSummary {
+        let n_px = (self.width as usize) * (self.height as usize);
+        let mut rgb_sum = [0.0f64; 3];
+        let mut min_depth = f32::INFINITY;
+        let mut fg = 0usize;
+        let mut max_flow = 0.0f32;
+        for i in 0..n_px {
+            rgb_sum[0] += self.rgb[3 * i] as f64;
+            rgb_sum[1] += self.rgb[3 * i + 1] as f64;
+            rgb_sum[2] += self.rgb[3 * i + 2] as f64;
+            let d = self.depth[i];
+            if d.is_finite() {
+                min_depth = min_depth.min(d);
+            }
+            if self.entity_id[i] > 1 {
+                fg += 1;
+            }
+            let fx = self.motion_bwd[2 * i];
+            let fy = self.motion_bwd[2 * i + 1];
+            let fm = (fx * fx + fy * fy).sqrt();
+            if fm.is_finite() {
+                max_flow = max_flow.max(fm);
+            }
+        }
+        let inv = if n_px > 0 { 1.0 / n_px as f64 } else { 0.0 };
+        CameraSummary {
+            name: self.camera_name.clone(),
+            width: self.width,
+            height: self.height,
+            mean_rgb: [
+                (rgb_sum[0] * inv) as f32,
+                (rgb_sum[1] * inv) as f32,
+                (rgb_sum[2] * inv) as f32,
+            ],
+            min_depth: if min_depth.is_finite() {
+                min_depth
+            } else {
+                0.0
+            },
+            foreground_pixels: fg,
+            max_flow_px: max_flow,
+        }
+    }
+
+    /// Encode this frame as an Academy ACEScg multi-channel 32-bit float OpenEXR image.
+    pub fn to_exr_bytes(&self) -> Result<Vec<u8>> {
+        let n = (self.width as usize) * (self.height as usize);
+        let mut img = ExrImage::new(self.width, self.height, Some(Gamut::AcesCg));
+        let mut r = Vec::with_capacity(n);
+        let mut g = Vec::with_capacity(n);
+        let mut b = Vec::with_capacity(n);
+        let mut nx = Vec::with_capacity(n);
+        let mut ny = Vec::with_capacity(n);
+        let mut nz = Vec::with_capacity(n);
+        let mut vx = Vec::with_capacity(n);
+        let mut vy = Vec::with_capacity(n);
+        let mut id_f = Vec::with_capacity(n);
+        for i in 0..n {
+            r.push(self.rgb[3 * i]);
+            g.push(self.rgb[3 * i + 1]);
+            b.push(self.rgb[3 * i + 2]);
+            nx.push(self.normals_cam[3 * i]);
+            ny.push(self.normals_cam[3 * i + 1]);
+            nz.push(self.normals_cam[3 * i + 2]);
+            vx.push(self.motion_bwd[2 * i]);
+            vy.push(self.motion_bwd[2 * i + 1]);
+            id_f.push(self.entity_id[i] as f32);
+        }
+        let depth_clean: Vec<f32> = self
+            .depth
+            .iter()
+            .map(|&d| if d.is_finite() { d } else { 1e6 })
+            .collect();
+        for (ch, data) in [
+            ("R", r),
+            ("G", g),
+            ("B", b),
+            ("depth.Z", depth_clean),
+            ("normal.X", nx),
+            ("normal.Y", ny),
+            ("normal.Z", nz),
+            ("velocity.X", vx),
+            ("velocity.Y", vy),
+            ("instance_id", id_f),
+        ] {
+            img.insert_channel(ch, data)
+                .map_err(|e| EngineError::msg(format!("inserting EXR channel `{ch}`: {e}")))?;
+        }
+        write_exr(&img).map_err(|e| EngineError::msg(format!("encoding EXR frame: {e}")))
+    }
+}
+
+/// Encode a sequence of multi-AOV frames for one camera into a canonical Posterior v2 `.kpb2`
+/// container carrying `direct_radiance`, `depth`, `world_xyz`, `normals_cam`, `motion_bwd`, and
+/// `entity_id`, plus diffusion prompt/reference metadata in its manifest.
+pub fn encode_episode_kpb2(
+    frames: &[CameraAovFrame],
+    fps: f64,
+    episode_index: usize,
+    randomization: &SampledRandomization,
+    diffusion: &DiffusionMetadata,
+) -> Result<Vec<u8>> {
+    if frames.is_empty() {
+        return Err(EngineError::msg(
+            "cannot encode empty frame sequence to kpb2",
+        ));
+    }
+    let t = frames.len() as u32;
+    let w = frames[0].width;
+    let h = frames[0].height;
+    let n_px = (w as usize) * (h as usize);
+    let total_px = (t as usize) * n_px;
+
+    let mut rgb_f16 = Vec::with_capacity(total_px * 3 * 2);
+    let mut depth_f32 = Vec::with_capacity(total_px * 4);
+    let mut world_f32 = Vec::with_capacity(total_px * 3 * 4);
+    let mut norm_f16 = Vec::with_capacity(total_px * 3 * 2);
+    let mut flow_f16 = Vec::with_capacity(total_px * 2 * 2);
+    let mut id_u32 = Vec::with_capacity(total_px * 4);
+
+    for f in frames {
+        for &v in &f.rgb {
+            rgb_f16.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        for &v in &f.depth {
+            depth_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &f.world_xyz {
+            world_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &f.normals_cam {
+            norm_f16.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        for &v in &f.motion_bwd {
+            flow_f16.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        for &id in &f.entity_id {
+            id_u32.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+
+    let tensors = [
+        TensorOut {
+            name: "direct_radiance",
+            dtype: Dtype::F16,
+            shape: [t, h, w, 3],
+            data: Data::Inline(&rgb_f16),
+        },
+        TensorOut {
+            name: "depth",
+            dtype: Dtype::F32,
+            shape: [t, h, w, 1],
+            data: Data::Inline(&depth_f32),
+        },
+        TensorOut {
+            name: "world_xyz",
+            dtype: Dtype::F32,
+            shape: [t, h, w, 3],
+            data: Data::Inline(&world_f32),
+        },
+        TensorOut {
+            name: "normals_cam",
+            dtype: Dtype::F16,
+            shape: [t, h, w, 3],
+            data: Data::Inline(&norm_f16),
+        },
+        TensorOut {
+            name: "motion_bwd",
+            dtype: Dtype::F16,
+            shape: [t, h, w, 2],
+            data: Data::Inline(&flow_f16),
+        },
+        TensorOut {
+            name: "entity_id",
+            dtype: Dtype::U32,
+            shape: [t, h, w, 1],
+            data: Data::Inline(&id_u32),
+        },
+    ];
+
+    let mut manifest = Map::new();
+    manifest.insert(
+        "format".to_owned(),
+        Value::String("kerf-env-kpb2".to_owned()),
+    );
+    manifest.insert("fps".to_owned(), serde_json::json!(fps));
+    manifest.insert("episode_index".to_owned(), serde_json::json!(episode_index));
+    manifest.insert(
+        "camera".to_owned(),
+        Value::String(frames[0].camera_name.clone()),
+    );
+    manifest.insert(
+        "randomization".to_owned(),
+        serde_json::to_value(randomization)
+            .map_err(|e| EngineError::msg(format!("serializing randomization: {e}")))?,
+    );
+    manifest.insert(
+        "diffusion".to_owned(),
+        serde_json::to_value(diffusion)
+            .map_err(|e| EngineError::msg(format!("serializing diffusion metadata: {e}")))?,
+    );
+
+    kpb2::encode(Kind::File, 0, Continuity::Cut, manifest, &tensors, true)
+        .map_err(|e| EngineError::msg(format!("encoding kpb2 container: {e}")))
+}
+
+/// Stateful closed-loop interactive physical environment (`reset` / `step`).
+#[derive(Clone, Debug)]
+pub struct SimEnv {
+    pub spec: EnvSpec,
+    base_skeleton: Skeleton,
+    rest_robot_geo: GeoTable,
+    prop_meshes: Vec<GeoTable>,
+    pub articulation: ArticulationState,
+    pub props: Vec<RigidBody>,
+    pub prop_ids: Vec<u32>,
+    pub prop_colors: Vec<[f64; 3]>,
+    pub step_index: usize,
+    pub time_sec: f64,
+    pub sampled: SampledRandomization,
+    stiffness_scale: f64,
+    light_dir: [f64; 3],
+    light_intensity: f64,
+    camera_offsets: Vec<[f64; 3]>,
+    prev_link_poses: Vec<Se3>,
+    prev_prop_poses: Vec<Se3>,
+    prev_cam_poses: Vec<Se3>,
+}
+
+impl SimEnv {
+    /// Construct a new closed-loop environment from `spec` (initialized with default seed `0`).
+    pub fn new(spec: EnvSpec) -> Result<Self> {
+        let (base_skeleton, mut rest_robot_geo) = if let Some(xml) = &spec.urdf_xml {
+            let robot =
+                read_urdf(xml).map_err(|e| EngineError::msg(format!("parsing env URDF: {e}")))?;
+            (robot.skeleton, robot.visual_geo)
+        } else if let Some(skel) = &spec.skeleton {
+            skel.validate()
+                .map_err(|e| EngineError::msg(format!("invalid env skeleton: {e}")))?;
+            (skel.clone(), GeoTable::new())
+        } else {
+            return Err(EngineError::msg(
+                "EnvSpec requires either `skeleton` or `urdf_xml`",
+            ));
+        };
+
+        if let Some(graph) = &spec.mesh_graph {
+            rest_robot_geo = eval_geo_graph(graph)?.geo;
+        }
+
+        let mut prop_meshes = Vec::with_capacity(spec.props.len());
+        let mut prop_ids = Vec::with_capacity(spec.props.len());
+        let mut prop_colors = Vec::with_capacity(spec.props.len());
+        for (i, p) in spec.props.iter().enumerate() {
+            let g = match p.shape {
+                PropShapeSpec::Box { half_extents } => seed_box(
+                    [
+                        2.0 * half_extents[0],
+                        2.0 * half_extents[1],
+                        2.0 * half_extents[2],
+                    ],
+                    [1, 1, 1],
+                ),
+                PropShapeSpec::Sphere { radius } => seed_icosphere(radius, 2),
+            }
+            .map_err(|e| EngineError::msg(format!("building prop `{}` mesh: {e}", p.name)))?;
+            prop_meshes.push(g);
+            prop_ids.push(if p.entity_id != 0 {
+                p.entity_id
+            } else {
+                1000 + i as u32
+            });
+            prop_colors.push(p.color);
+        }
+
+        let articulation = ArticulationState::new(
+            base_skeleton.clone(),
+            ArticulationConfig {
+                gravity: spec.gravity,
+                ..ArticulationConfig::default()
+            },
+        );
+        let n_links = base_skeleton.joints.len();
+        let n_cams = spec.cameras.len();
+        let mut env = Self {
+            light_dir: normalize_or(spec.light_dir, [0.45, 0.82, 0.35]),
+            light_intensity: 1.0,
+            camera_offsets: vec![[0.0; 3]; n_cams],
+            sampled: SampledRandomization {
+                seed: 0,
+                mass_scale: 1.0,
+                friction_scale: 1.0,
+                stiffness_scale: 1.0,
+                light_dir: normalize_or(spec.light_dir, [0.45, 0.82, 0.35]),
+                light_intensity: 1.0,
+                camera_offsets: vec![[0.0; 3]; n_cams],
+            },
+            stiffness_scale: 1.0,
+            prev_link_poses: vec![Se3::IDENTITY; n_links],
+            prev_prop_poses: vec![Se3::IDENTITY; spec.props.len()],
+            prev_cam_poses: vec![Se3::IDENTITY; n_cams],
+            spec,
+            base_skeleton,
+            rest_robot_geo,
+            prop_meshes,
+            articulation,
+            props: Vec::new(),
+            prop_ids,
+            prop_colors,
+            step_index: 0,
+            time_sec: 0.0,
+        };
+        env.reset(0, None)?;
+        Ok(env)
+    }
+
+    /// Deterministically reset the environment with `seed` and optional domain randomization,
+    /// returning the initial [`EnvObservation`].
+    pub fn reset(
+        &mut self,
+        seed: u64,
+        rand: Option<&DomainRandomizationSpec>,
+    ) -> Result<EnvObservation> {
+        let mut rng = SplitMix64::new(seed);
+        let dr = rand.cloned().unwrap_or_default();
+
+        let mass_scale = rng.range(dr.mass_scale[0], dr.mass_scale[1]).max(0.05);
+        let friction_scale = rng
+            .range(dr.friction_scale[0], dr.friction_scale[1])
+            .max(0.0);
+        let stiffness_scale = rng
+            .range(dr.stiffness_scale[0], dr.stiffness_scale[1])
+            .max(0.05);
+        let light_intensity = rng
+            .range(dr.light_intensity_scale[0], dr.light_intensity_scale[1])
+            .max(0.05);
+
+        let az_rad = rng.sym(dr.light_azimuth_jitter_deg).to_radians();
+        let base_l = normalize_or(self.spec.light_dir, [0.45, 0.82, 0.35]);
+        let light_dir = normalize_or(
+            Quat::from_axis_angle([0.0, 1.0, 0.0], az_rad).rotate_vec(base_l),
+            base_l,
+        );
+
+        let mut camera_offsets = Vec::with_capacity(self.spec.cameras.len());
+        for _ in &self.spec.cameras {
+            camera_offsets.push([
+                rng.sym(dr.camera_pos_jitter[0]),
+                rng.sym(dr.camera_pos_jitter[1]),
+                rng.sym(dr.camera_pos_jitter[2]),
+            ]);
+        }
+
+        // Apply mass & friction randomization onto a fresh skeleton clone.
+        let mut skel = self.base_skeleton.clone();
+        for j in &mut skel.joints {
+            j.inertia.mass *= mass_scale;
+            for row in &mut j.inertia.inertia {
+                for v in row {
+                    *v *= mass_scale;
+                }
+            }
+            if let Some(col) = &mut j.collider {
+                col.friction *= friction_scale;
+            }
+            if let Some(lim) = &mut j.limits {
+                lim.friction *= friction_scale;
+            }
+        }
+
+        self.articulation = ArticulationState::new(
+            skel,
+            ArticulationConfig {
+                gravity: self.spec.gravity,
+                ..ArticulationConfig::default()
+            },
+        );
+        self.articulation.base_pose = self.spec.base_pose;
+        for i in 0..self.articulation.q.len() {
+            let base_q = self.spec.initial_q.get(i).copied().unwrap_or(0.0);
+            self.articulation.q[i] = base_q + rng.sym(dr.initial_q_noise);
+        }
+        self.articulation.skeleton.clamp_q(&mut self.articulation.q);
+        self.articulation.refresh_kinematics();
+
+        // Build randomized dynamic props.
+        self.props.clear();
+        for p in &self.spec.props {
+            let pos = [
+                p.initial_pos[0] + rng.sym(dr.prop_pos_jitter[0]),
+                p.initial_pos[1] + rng.sym(dr.prop_pos_jitter[1]),
+                p.initial_pos[2] + rng.sym(dr.prop_pos_jitter[2]),
+            ];
+            let m = (p.mass * mass_scale).max(1e-4);
+            let mut body = match p.shape {
+                PropShapeSpec::Box { half_extents } => {
+                    RigidBody::dynamic_box(pos, [0.0; 3], half_extents, m)
+                }
+                PropShapeSpec::Sphere { radius } => {
+                    RigidBody::dynamic_sphere(pos, [0.0; 3], radius, m)
+                }
+            };
+            body.friction = p.friction * friction_scale;
+            body.restitution = p.restitution;
+            self.props.push(body);
+        }
+
+        self.step_index = 0;
+        self.time_sec = 0.0;
+        self.stiffness_scale = stiffness_scale;
+        self.light_dir = light_dir;
+        self.light_intensity = light_intensity;
+        self.camera_offsets = camera_offsets.clone();
+        self.sampled = SampledRandomization {
+            seed,
+            mass_scale,
+            friction_scale,
+            stiffness_scale,
+            light_dir,
+            light_intensity,
+            camera_offsets,
+        };
+
+        self.prev_link_poses = self.articulation.link_poses().to_vec();
+        self.prev_prop_poses = self.props.iter().map(|b| b.pose).collect();
+        self.prev_cam_poses = self.resolved_camera_poses();
+
+        Ok(self.build_observation(None))
+    }
+
+    /// Advance the closed-loop environment by one frame tick under `action`.
+    pub fn step(&mut self, action: &EnvAction) -> Result<EnvStepResult> {
+        self.prev_link_poses = self.articulation.link_poses().to_vec();
+        self.prev_prop_poses = self.props.iter().map(|b| b.pose).collect();
+        self.prev_cam_poses = self.resolved_camera_poses();
+
+        let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
+            self.spec.fps
+        } else {
+            24.0
+        };
+        let substeps = self.spec.substeps.max(1);
+        let dt_frame = 1.0 / fps;
+        let dt = dt_frame / substeps as f64;
+
+        // Configure actuators from policy action.
+        let mut action_l2 = 0.0;
+        for (i, act) in self.articulation.actuators.iter_mut().enumerate() {
+            let cmd = action.values.get(i).copied().unwrap_or(0.0);
+            let cmd = if cmd.is_finite() { cmd } else { 0.0 };
+            action_l2 += cmd * cmd;
+            match self.spec.action_mode {
+                ActionMode::PdTarget { kp, kd, max_effort } => {
+                    act.kp = kp * self.stiffness_scale;
+                    act.kd = kd * self.stiffness_scale.sqrt();
+                    act.target_q = cmd;
+                    act.target_qd = 0.0;
+                    act.feedforward_tau = 0.0;
+                    act.max_effort = max_effort;
+                }
+                ActionMode::Torque { max_effort } => {
+                    act.kp = 0.0;
+                    act.kd = 0.0;
+                    act.target_q = 0.0;
+                    act.target_qd = 0.0;
+                    act.feedforward_tau = cmd;
+                    act.max_effort = max_effort;
+                }
+            }
+        }
+        action_l2 = action_l2.sqrt();
+
+        let ground = [Collider::Plane {
+            normal: [0.0, 1.0, 0.0],
+            offset: self.spec.ground_y,
+        }];
+        let g = self.spec.gravity;
+        for _ in 0..substeps {
+            // Advance articulation (two-way contact impulse exchange with `self.props`).
+            self.articulation.step(dt, &ground, &mut self.props);
+
+            // Semi-implicit Euler integration + ground-plane contact for dynamic props.
+            for body in &mut self.props {
+                if !body.is_dynamic() {
+                    continue;
+                }
+                body.twist.v = add3(body.twist.v, mul3(g, dt));
+                body.pose.trans = add3(body.pose.trans, mul3(body.twist.v, dt));
+                let dq = Quat::exp(mul3(body.twist.omega, dt));
+                body.pose.rot = (dq * body.pose.rot).normalized();
+
+                let min_extent = match body.collider {
+                    Collider::Sphere { radius } => radius,
+                    Collider::Box { half_extents } => half_extents[1],
+                    _ => 0.05,
+                };
+                let floor_y = self.spec.ground_y + min_extent;
+                if body.pose.trans[1] < floor_y {
+                    body.pose.trans[1] = floor_y;
+                    if body.twist.v[1] < 0.0 {
+                        body.twist.v[1] *= -body.restitution;
+                    }
+                    let damp = (1.0 - body.friction * dt * 8.0).clamp(0.0, 1.0);
+                    body.twist.v[0] *= damp;
+                    body.twist.v[2] *= damp;
+                    body.twist.omega = mul3(body.twist.omega, damp);
+                }
+            }
+        }
+
+        self.step_index += 1;
+        self.time_sec = self.step_index as f64 * dt_frame;
+
+        let min_prop_y = self
+            .props
+            .iter()
+            .map(|b| b.pose.trans[1])
+            .fold(f64::INFINITY, f64::min);
+        let min_prop_y = if min_prop_y.is_finite() {
+            min_prop_y
+        } else {
+            self.spec.ground_y
+        };
+        let max_link_speed = self
+            .articulation
+            .link_twists()
+            .iter()
+            .map(|t| len3(t.v))
+            .fold(0.0f64, f64::max);
+        let contact_force_norm: f64 = self
+            .articulation
+            .contacts()
+            .iter()
+            .map(|c| len3(add3(c.normal_force, c.friction_force)))
+            .sum();
+        let goal_distance = self.spec.goal_pos.and_then(|goal| {
+            self.articulation
+                .link_poses()
+                .last()
+                .map(|ee| len3(sub3(ee.trans, goal)))
+        });
+
+        let metrics = EnvMetrics {
+            min_prop_y,
+            max_link_speed,
+            mechanical_energy: self.articulation.mechanical_energy(),
+            action_l2,
+            contact_force_norm,
+            goal_distance,
+        };
+        let done = self.step_index >= self.spec.max_steps.max(1);
+        let obs = self.build_observation(None);
+
+        Ok(EnvStepResult { obs, metrics, done })
+    }
+
+    /// Resolve world-space camera poses (applying mount link transform + domain randomization jitter).
+    pub fn resolved_camera_poses(&self) -> Vec<Se3> {
+        self.spec
+            .cameras
+            .iter()
+            .enumerate()
+            .map(|(i, cam)| {
+                let jitter = self.camera_offsets.get(i).copied().unwrap_or([0.0; 3]);
+                if let Some(link_idx) = cam.mount_link
+                    && let Some(link_pose) = self.articulation.link_poses().get(link_idx)
+                {
+                    let mounted = link_pose.compose(&cam.mount_offset);
+                    Se3::new(mounted.rot, add3(mounted.trans, jitter))
+                } else {
+                    let eye = add3(cam.eye, jitter);
+                    look_at_yup(eye, cam.target)
+                }
+            })
+            .collect()
+    }
+
+    /// Render pixel-aligned multi-AOV frames (`RGB`, `Depth`, `Normals`, `Motion/Optical Flow`,
+    /// `World XYZ`, `Instance ID`) for all configured cameras using `TriangleBvh`.
+    pub fn render_multiview_aovs(&self) -> Result<Vec<CameraAovFrame>> {
+        if self.spec.cameras.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Build unified posed triangle soup + per-triangle metadata (entity_id, color, prev_transform).
+        let mut positions: Vec<[f64; 3]> = Vec::new();
+        let mut prev_positions: Vec<[f64; 3]> = Vec::new();
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        let mut tri_normals: Vec<[f64; 3]> = Vec::new();
+        let mut tri_colors: Vec<[f32; 3]> = Vec::new();
+        let mut tri_entity_ids: Vec<u32> = Vec::new();
+
+        // 1. Robot mesh deformed by current & previous joint poses.
+        if self.rest_robot_geo.point_count() > 0 {
+            let cur_robot = self
+                .articulation
+                .skeleton
+                .skin_geo_dqs(&self.rest_robot_geo, &self.articulation.q)
+                .map_err(|e| EngineError::msg(format!("skinning env robot geo: {e}")))?;
+            let rest_world = self.articulation.skeleton.rest_world_poses();
+            let cur_world = self.articulation.link_poses();
+            let prev_world = &self.prev_link_poses;
+            let joint_attr = match self.rest_robot_geo.point_attrs.get("joint_index") {
+                Some(AttrColumn::Int(v)) => Some(v),
+                _ => None,
+            };
+            let color_attr = match self.rest_robot_geo.point_attrs.get("Cd") {
+                Some(AttrColumn::Vec3(v)) => Some(v),
+                _ => None,
+            };
+
+            let base_pt = positions.len() as u32;
+            for (pt, &pos) in cur_robot.positions.iter().enumerate() {
+                let p_cur = self.articulation.base_pose.apply_point(pos);
+                positions.push(p_cur);
+                let ji = joint_attr
+                    .and_then(|c| c.get(pt).copied())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let p_prev =
+                    if ji < cur_world.len() && ji < prev_world.len() && ji < rest_world.len() {
+                        let p_local = cur_world[ji].inverse().apply_point(p_cur);
+                        prev_world[ji].apply_point(p_local)
+                    } else {
+                        p_cur
+                    };
+                prev_positions.push(p_prev);
+            }
+
+            let tris = cur_robot.triangulate_point_indices();
+            for tri in tris {
+                let a = tri[0] as usize;
+                let b = tri[1] as usize;
+                let c = tri[2] as usize;
+                let p0 = positions[base_pt as usize + a];
+                let p1 = positions[base_pt as usize + b];
+                let p2 = positions[base_pt as usize + c];
+                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+                let ji = joint_attr
+                    .and_then(|col| col.get(a).copied())
+                    .unwrap_or(0)
+                    .max(0) as u32;
+                let rgb = color_attr
+                    .and_then(|col| col.get(a).copied())
+                    .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+                    .unwrap_or([0.52, 0.58, 0.66]);
+                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
+                tri_normals.push(n);
+                tri_colors.push(rgb);
+                tri_entity_ids.push(2 + ji);
+            }
+        }
+
+        // 2. Dynamic props transformed by current & previous poses.
+        for (pi, (body, mesh)) in self.props.iter().zip(self.prop_meshes.iter()).enumerate() {
+            let prev_pose = self.prev_prop_poses.get(pi).copied().unwrap_or(body.pose);
+            let base_pt = positions.len() as u32;
+            for &p_local in &mesh.positions {
+                positions.push(body.pose.apply_point(p_local));
+                prev_positions.push(prev_pose.apply_point(p_local));
+            }
+            let rgb = self
+                .prop_colors
+                .get(pi)
+                .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
+                .unwrap_or([0.75, 0.35, 0.22]);
+            let eid = self.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32);
+            for tri in mesh.triangulate_point_indices() {
+                let p0 = positions[base_pt as usize + tri[0] as usize];
+                let p1 = positions[base_pt as usize + tri[1] as usize];
+                let p2 = positions[base_pt as usize + tri[2] as usize];
+                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
+                tri_normals.push(n);
+                tri_colors.push(rgb);
+                tri_entity_ids.push(eid);
+            }
+        }
+
+        let bvh = TriangleBvh::build(&positions, &triangles);
+        let cam_poses = self.resolved_camera_poses();
+        let light_dir = self.light_dir;
+        let light_col = [
+            (self.spec.light_color[0] * self.light_intensity) as f32,
+            (self.spec.light_color[1] * self.light_intensity) as f32,
+            (self.spec.light_color[2] * self.light_intensity) as f32,
+        ];
+        let amb = [
+            self.spec.ambient[0] as f32,
+            self.spec.ambient[1] as f32,
+            self.spec.ambient[2] as f32,
+        ];
+
+        let mut frames = Vec::with_capacity(self.spec.cameras.len());
+        for (ci, cam) in self.spec.cameras.iter().enumerate() {
+            let w = cam.width.max(1);
+            let h = cam.height.max(1);
+            let n_px = (w as usize) * (h as usize);
+            let pose = cam_poses[ci];
+            let prev_pose = self.prev_cam_poses.get(ci).copied().unwrap_or(pose);
+            let prev_inv = prev_pose.inverse();
+            let fov_rad = cam.fov_y_deg.clamp(5.0, 160.0).to_radians();
+            let fy = 0.5 * (h as f64) / (0.5 * fov_rad).tan();
+            let fx = fy;
+            let cx = 0.5 * (w as f64);
+            let cy = 0.5 * (h as f64);
+
+            let mut rgb = vec![0.0f32; n_px * 3];
+            let mut depth = vec![f32::INFINITY; n_px];
+            let mut normals_cam = vec![0.0f32; n_px * 3];
+            let mut motion_bwd = vec![0.0f32; n_px * 2];
+            let mut world_xyz = vec![f32::NAN; n_px * 3];
+            let mut entity_id = vec![0u32; n_px];
+
+            for py in 0..h {
+                for px in 0..w {
+                    let idx = (py as usize) * (w as usize) + (px as usize);
+                    let u = (px as f64 + 0.5 - cx) / fx;
+                    let v = (py as f64 + 0.5 - cy) / fy;
+                    let dir_cam = normalize_or([u, v, 1.0], [0.0, 0.0, 1.0]);
+                    let dir_world = pose.rot.rotate_vec(dir_cam);
+                    let orig = pose.trans;
+
+                    let mut best_t = f64::INFINITY;
+                    let mut hit_n_world = [0.0, 1.0, 0.0];
+                    let mut hit_col = [0.0f32; 3];
+                    let mut hit_id = 0u32;
+                    let mut hit_prev_world = [0.0; 3];
+
+                    // Intersect scene meshes via TriangleBvh.
+                    if let Some(hit) = bvh.first_hit(orig, dir_world, 1e-4, 1e5) {
+                        best_t = hit.t;
+                        let ti = hit.tri_index as usize;
+                        let tri = triangles[ti];
+                        let [b0, b1, b2] = hit.bary;
+                        let pp0 = prev_positions[tri[0] as usize];
+                        let pp1 = prev_positions[tri[1] as usize];
+                        let pp2 = prev_positions[tri[2] as usize];
+                        hit_prev_world = [
+                            b0 * pp0[0] + b1 * pp1[0] + b2 * pp2[0],
+                            b0 * pp0[1] + b1 * pp1[1] + b2 * pp2[1],
+                            b0 * pp0[2] + b1 * pp1[2] + b2 * pp2[2],
+                        ];
+                        let mut nw = tri_normals[ti];
+                        if dot3(nw, dir_world) > 0.0 {
+                            nw = [-nw[0], -nw[1], -nw[2]];
+                        }
+                        hit_n_world = nw;
+                        hit_col = tri_colors[ti];
+                        hit_id = tri_entity_ids[ti];
+                    }
+
+                    // Intersect analytical ground plane y = ground_y.
+                    if dir_world[1].abs() > 1e-9 {
+                        let t_g = (self.spec.ground_y - orig[1]) / dir_world[1];
+                        if t_g > 1e-4 && t_g < best_t {
+                            best_t = t_g;
+                            let p_g = add3(orig, mul3(dir_world, t_g));
+                            hit_prev_world = p_g;
+                            hit_n_world = if dir_world[1] < 0.0 {
+                                [0.0, 1.0, 0.0]
+                            } else {
+                                [0.0, -1.0, 0.0]
+                            };
+                            // Subtle procedural checkerboard floor cue for optical flow & visual depth.
+                            let chk = ((p_g[0].floor() as i64) + (p_g[2].floor() as i64)) & 1;
+                            hit_col = if chk == 0 {
+                                [0.32, 0.34, 0.37]
+                            } else {
+                                [0.24, 0.26, 0.29]
+                            };
+                            hit_id = 1;
+                        }
+                    }
+
+                    if hit_id != 0 {
+                        let p_world = add3(orig, mul3(dir_world, best_t));
+                        let p_cam = pose.inverse().apply_point(p_world);
+                        let n_cam = normalize_or(
+                            pose.rot.inverse().rotate_vec(hit_n_world),
+                            [0.0, 0.0, -1.0],
+                        );
+                        // Lambertian + Blinn-Phong shading in linear scene-referred radiance.
+                        let ndl = dot3(hit_n_world, light_dir).max(0.0) as f32;
+                        let half_v = normalize_or(sub3(light_dir, dir_world), light_dir);
+                        let spec = dot3(hit_n_world, half_v).max(0.0).powf(24.0) as f32 * 0.25;
+                        for k in 0..3 {
+                            rgb[3 * idx + k] =
+                                hit_col[k] * (amb[k] + ndl * light_col[k]) + spec * light_col[k];
+                        }
+                        depth[idx] = p_cam[2].max(0.0) as f32;
+                        world_xyz[3 * idx] = p_world[0] as f32;
+                        world_xyz[3 * idx + 1] = p_world[1] as f32;
+                        world_xyz[3 * idx + 2] = p_world[2] as f32;
+                        normals_cam[3 * idx] = n_cam[0] as f32;
+                        normals_cam[3 * idx + 1] = n_cam[1] as f32;
+                        normals_cam[3 * idx + 2] = n_cam[2] as f32;
+                        entity_id[idx] = hit_id;
+
+                        // Exact backward optical flow: project previous world point into previous camera.
+                        let p_prev_cam = prev_inv.apply_point(hit_prev_world);
+                        if p_prev_cam[2] > 1e-4 {
+                            let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
+                            let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
+                            motion_bwd[2 * idx] = (prev_x - (px as f64 + 0.5)) as f32;
+                            motion_bwd[2 * idx + 1] = (prev_y - (py as f64 + 0.5)) as f32;
+                        }
+                    } else {
+                        // Sky gradient background (entity_id = 0, depth = +inf).
+                        let sky_t = (py as f32 / h as f32).clamp(0.0, 1.0);
+                        rgb[3 * idx] = 0.08 + 0.07 * sky_t;
+                        rgb[3 * idx + 1] = 0.11 + 0.08 * sky_t;
+                        rgb[3 * idx + 2] = 0.16 + 0.10 * sky_t;
+                    }
+                }
+            }
+
+            frames.push(CameraAovFrame {
+                camera_name: cam.name.clone(),
+                width: w,
+                height: h,
+                rgb,
+                depth,
+                normals_cam,
+                motion_bwd,
+                world_xyz,
+                entity_id,
+            });
+        }
+        Ok(frames)
+    }
+
+    fn build_observation(&self, rendered: Option<&[CameraAovFrame]>) -> EnvObservation {
+        let link_poses: Vec<Pose6D> = self
+            .articulation
+            .link_poses()
+            .iter()
+            .zip(self.articulation.link_twists().iter())
+            .map(|(p, t)| Pose6D {
+                pos: p.trans,
+                quat_wxyz: [p.rot.w, p.rot.x, p.rot.y, p.rot.z],
+                vel: t.v,
+                omega: t.omega,
+            })
+            .collect();
+        let objects: Vec<ObjectState6D> = self
+            .props
+            .iter()
+            .enumerate()
+            .map(|(i, b)| ObjectState6D {
+                name: self.spec.props[i].name.clone(),
+                entity_id: self.prop_ids[i],
+                pose: Pose6D {
+                    pos: b.pose.trans,
+                    quat_wxyz: [b.pose.rot.w, b.pose.rot.x, b.pose.rot.y, b.pose.rot.z],
+                    vel: b.twist.v,
+                    omega: b.twist.omega,
+                },
+            })
+            .collect();
+        let cameras = match rendered {
+            Some(frames) => frames.iter().map(CameraAovFrame::summary).collect(),
+            None => Vec::new(),
+        };
+        EnvObservation {
+            step: self.step_index,
+            time_sec: self.time_sec,
+            q: self.articulation.q.clone(),
+            qd: self.articulation.qd.clone(),
+            link_poses,
+            objects,
+            contacts_count: self.articulation.contacts().len(),
+            cameras,
+        }
+    }
+}
+
+/// Built-in deterministic rollout policies for headless batch dataset generation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BatchPolicySpec {
+    Zero,
+    PdTargetTrack { target_q: Vec<f64> },
+    SinusoidalWave { amplitude: f64, frequency_hz: f64 },
+    Scripted { actions: Vec<Vec<f64>> },
+}
+
+/// Declarative headless batch dataset export request (`kerf scene`, `op: "dataset_export"`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DatasetExportRequest {
+    pub env: EnvSpec,
+    #[serde(default)]
+    pub randomization: DomainRandomizationSpec,
+    pub episodes: usize,
+    pub steps_per_episode: usize,
+    #[serde(default)]
+    pub base_seed: u64,
+    pub policy: BatchPolicySpec,
+    pub output_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub write_exr: bool,
+    #[serde(default = "default_true")]
+    pub write_kpb2: bool,
+}
+
+/// Summary of one exported episode (also written as one line in `meta/episodes.jsonl`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpisodeExportSummary {
+    pub episode_index: usize,
+    pub seed: u64,
+    pub steps: usize,
+    pub trajectory_path: String,
+    pub kpb2_paths: Vec<String>,
+    pub exr_count: usize,
+    pub randomization: SampledRandomization,
+    pub diffusion: DiffusionMetadata,
+}
+
+/// Summary returned by [`export_dataset_batch`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DatasetExportReport {
+    pub output_dir: PathBuf,
+    pub episodes: usize,
+    pub total_frames: usize,
+    pub info_path: PathBuf,
+    pub episodes_meta_path: PathBuf,
+    pub summaries: Vec<EpisodeExportSummary>,
+}
+
+/// Run `req.episodes` domain-randomized rollouts in parallel with Rayon (headless, zero UI),
+/// writing LeRobot/RLDS-compatible JSONL trajectories, ACEScg multi-AOV `.exr` frames, and
+/// Posterior v2 `.kpb2` bundles with diffusion guide metadata.
+pub fn export_dataset_batch(
+    req: &DatasetExportRequest,
+    base_dir: &Path,
+) -> Result<DatasetExportReport> {
+    let episodes = req.episodes.max(1);
+    let steps = req.steps_per_episode.max(1);
+    let out_root = base_dir.join(&req.output_dir);
+    std::fs::create_dir_all(out_root.join("meta"))
+        .map_err(|e| EngineError::msg(format!("creating dataset meta dir: {e}")))?;
+    std::fs::create_dir_all(out_root.join("data"))
+        .map_err(|e| EngineError::msg(format!("creating dataset data dir: {e}")))?;
+    if req.write_kpb2 {
+        std::fs::create_dir_all(out_root.join("kpb2"))
+            .map_err(|e| EngineError::msg(format!("creating dataset kpb2 dir: {e}")))?;
+    }
+
+    // Validate template env once before fanning out across Rayon worker threads.
+    let template_env = SimEnv::new(req.env.clone())?;
+    let n_dof = template_env.articulation.q.len();
+
+    let ep_results: Vec<Result<EpisodeExportSummary>> = (0..episodes)
+        .into_par_iter()
+        .map(|ep| {
+            let ep_seed = req
+                .base_seed
+                .wrapping_add((ep as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut env = template_env.clone();
+            env.spec.max_steps = steps;
+            let _init_obs = env.reset(ep_seed, Some(&req.randomization))?;
+
+            let n_cams = env.spec.cameras.len();
+            let mut cam_histories: Vec<Vec<CameraAovFrame>> =
+                (0..n_cams).map(|_| Vec::with_capacity(steps)).collect();
+            let mut exr_count = 0usize;
+            let ep_aov_dir = out_root.join(format!("aovs/episode_{ep:06}"));
+            if req.write_exr && n_cams > 0 {
+                std::fs::create_dir_all(&ep_aov_dir)
+                    .map_err(|e| EngineError::msg(format!("creating episode aov dir: {e}")))?;
+            }
+
+            let mut jsonl_lines = String::with_capacity(steps * 256);
+
+            for step_i in 0..steps {
+                let action_vals =
+                    eval_batch_policy(&req.policy, n_dof, step_i, env.time_sec, ep_seed);
+                let action = EnvAction {
+                    values: action_vals,
+                };
+                let step_res = env.step(&action)?;
+
+                let aovs = if n_cams > 0 && (req.write_exr || req.write_kpb2) {
+                    env.render_multiview_aovs()?
+                } else {
+                    Vec::new()
+                };
+
+                let mut exr_rel_paths = Vec::new();
+                for (ci, frame) in aovs.iter().enumerate() {
+                    if req.write_exr {
+                        let rel =
+                            format!("aovs/episode_{ep:06}/{}_{step_i:04}.exr", frame.camera_name);
+                        let bytes = frame.to_exr_bytes()?;
+                        std::fs::write(out_root.join(&rel), bytes)
+                            .map_err(|e| EngineError::msg(format!("writing EXR `{rel}`: {e}")))?;
+                        exr_rel_paths.push(rel);
+                        exr_count += 1;
+                    }
+                    if req.write_kpb2 {
+                        cam_histories[ci].push(frame.clone());
+                    }
+                }
+
+                // Timestamp-aligned LeRobot / RLDS-compatible JSONL step record.
+                let mut state_vec =
+                    Vec::with_capacity(step_res.obs.q.len() + step_res.obs.qd.len());
+                state_vec.extend_from_slice(&step_res.obs.q);
+                state_vec.extend_from_slice(&step_res.obs.qd);
+                let row = serde_json::json!({
+                    "episode_index": ep,
+                    "frame_index": step_i,
+                    "timestamp": step_res.obs.time_sec,
+                    "observation.state": state_vec,
+                    "observation.q": step_res.obs.q,
+                    "observation.qd": step_res.obs.qd,
+                    "action": action.values,
+                    "link_poses_6dof": step_res.obs.link_poses,
+                    "objects_6dof": step_res.obs.objects,
+                    "metrics": step_res.metrics,
+                    "done": step_res.done,
+                    "aov_exr_paths": exr_rel_paths,
+                });
+                jsonl_lines.push_str(
+                    &serde_json::to_string(&row).map_err(|e| {
+                        EngineError::msg(format!("serializing trajectory row: {e}"))
+                    })?,
+                );
+                jsonl_lines.push('\n');
+            }
+
+            let traj_rel = format!("data/episode_{ep:06}.jsonl");
+            std::fs::write(out_root.join(&traj_rel), jsonl_lines)
+                .map_err(|e| EngineError::msg(format!("writing `{traj_rel}`: {e}")))?;
+
+            let mut kpb2_paths = Vec::new();
+            if req.write_kpb2 {
+                for hist in &cam_histories {
+                    if hist.is_empty() {
+                        continue;
+                    }
+                    let rel = format!("kpb2/episode_{ep:06}_{}.kpb2", hist[0].camera_name);
+                    let bytes = encode_episode_kpb2(
+                        hist,
+                        env.spec.fps,
+                        ep,
+                        &env.sampled,
+                        &env.spec.diffusion,
+                    )?;
+                    std::fs::write(out_root.join(&rel), bytes)
+                        .map_err(|e| EngineError::msg(format!("writing `{rel}`: {e}")))?;
+                    kpb2_paths.push(rel);
+                }
+            }
+
+            Ok(EpisodeExportSummary {
+                episode_index: ep,
+                seed: ep_seed,
+                steps,
+                trajectory_path: traj_rel,
+                kpb2_paths,
+                exr_count,
+                randomization: env.sampled,
+                diffusion: env.spec.diffusion,
+            })
+        })
+        .collect();
+
+    let mut summaries = Vec::with_capacity(episodes);
+    for r in ep_results {
+        summaries.push(r?);
+    }
+    summaries.sort_by_key(|s| s.episode_index);
+
+    // Write `meta/episodes.jsonl`
+    let episodes_meta_path = out_root.join("meta/episodes.jsonl");
+    let mut ep_meta_buf = String::new();
+    for s in &summaries {
+        ep_meta_buf.push_str(
+            &serde_json::to_string(s)
+                .map_err(|e| EngineError::msg(format!("serializing episode summary: {e}")))?,
+        );
+        ep_meta_buf.push('\n');
+    }
+    std::fs::write(&episodes_meta_path, ep_meta_buf)
+        .map_err(|e| EngineError::msg(format!("writing episodes.jsonl: {e}")))?;
+
+    // Write LeRobot / RLDS-compatible `meta/info.json`
+    let total_frames = episodes * steps;
+    let info_path = out_root.join("meta/info.json");
+    let info_json = serde_json::json!({
+        "codebase_version": "kerf-dataset-v1",
+        "compat": ["lerobot-v2", "rlds", "posterior-v2-kpb2"],
+        "robot_name": req.env.name,
+        "fps": req.env.fps,
+        "total_episodes": episodes,
+        "total_frames": total_frames,
+        "dof_count": n_dof,
+        "features": {
+            "observation.state": { "dtype": "float64", "shape": [n_dof * 2] },
+            "action": { "dtype": "float64", "shape": [n_dof] },
+            "aovs": ["direct_radiance", "depth", "world_xyz", "normals_cam", "motion_bwd", "entity_id"],
+        },
+        "cameras": req.env.cameras.iter().map(|c| serde_json::json!({
+            "name": c.name, "width": c.width, "height": c.height, "fov_y_deg": c.fov_y_deg
+        })).collect::<Vec<_>>(),
+        "diffusion": req.env.diffusion,
+    });
+    std::fs::write(
+        &info_path,
+        serde_json::to_string_pretty(&info_json)
+            .map_err(|e| EngineError::msg(format!("serializing info.json: {e}")))?,
+    )
+    .map_err(|e| EngineError::msg(format!("writing info.json: {e}")))?;
+
+    Ok(DatasetExportReport {
+        output_dir: out_root,
+        episodes,
+        total_frames,
+        info_path,
+        episodes_meta_path,
+        summaries,
+    })
+}
+
+/// Interactive single-request closed-loop rollout spec (`kerf scene`, `op: "env_rollout"`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnvRolloutRequest {
+    pub env: EnvSpec,
+    #[serde(default)]
+    pub seed: u64,
+    #[serde(default)]
+    pub randomization: Option<DomainRandomizationSpec>,
+    /// Sequence of policy actions to apply step-by-step.
+    pub actions: Vec<EnvAction>,
+    #[serde(default)]
+    pub render_aovs: bool,
+}
+
+/// Output of [`run_env_rollout`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EnvRolloutReport {
+    pub initial_obs: EnvObservation,
+    pub steps: Vec<EnvStepResult>,
+    pub sampled_randomization: SampledRandomization,
+}
+
+/// Execute a closed-loop action sequence on a [`SimEnv`] and return full step-by-step telemetry.
+pub fn run_env_rollout(req: &EnvRolloutRequest) -> Result<EnvRolloutReport> {
+    let mut env = SimEnv::new(req.env.clone())?;
+    let mut initial_obs = env.reset(req.seed, req.randomization.as_ref())?;
+    if req.render_aovs && !env.spec.cameras.is_empty() {
+        let frames = env.render_multiview_aovs()?;
+        initial_obs.cameras = frames.iter().map(CameraAovFrame::summary).collect();
+    }
+    let mut steps = Vec::with_capacity(req.actions.len());
+    for act in &req.actions {
+        let mut res = env.step(act)?;
+        if req.render_aovs && !env.spec.cameras.is_empty() {
+            let frames = env.render_multiview_aovs()?;
+            res.obs.cameras = frames.iter().map(CameraAovFrame::summary).collect();
+        }
+        let done = res.done;
+        steps.push(res);
+        if done {
+            break;
+        }
+    }
+    Ok(EnvRolloutReport {
+        initial_obs,
+        steps,
+        sampled_randomization: env.sampled,
+    })
+}
+
+/// Stateful newline-delimited JSON RPC command for interactive closed-loop sessions
+/// (`kpy.env.KerfEnv` persistent process or in-process Rust loop).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum EnvSessionCommand {
+    Reset {
+        seed: u64,
+        #[serde(default)]
+        randomization: Option<DomainRandomizationSpec>,
+        #[serde(default)]
+        render_aovs: bool,
+    },
+    Step {
+        action: EnvAction,
+        #[serde(default)]
+        render_aovs: bool,
+    },
+}
+
+/// Stateful closed-loop session handler for `reset` / `step` RPC calls.
+pub struct EnvSession {
+    pub env: SimEnv,
+}
+
+impl EnvSession {
+    pub fn new(spec: EnvSpec) -> Result<Self> {
+        Ok(Self {
+            env: SimEnv::new(spec)?,
+        })
+    }
+
+    pub fn handle(&mut self, cmd: &EnvSessionCommand) -> Result<Value> {
+        match cmd {
+            EnvSessionCommand::Reset {
+                seed,
+                randomization,
+                render_aovs,
+            } => {
+                let mut obs = self.env.reset(*seed, randomization.as_ref())?;
+                if *render_aovs && !self.env.spec.cameras.is_empty() {
+                    let frames = self.env.render_multiview_aovs()?;
+                    obs.cameras = frames.iter().map(CameraAovFrame::summary).collect();
+                }
+                serde_json::to_value(obs)
+                    .map_err(|e| EngineError::msg(format!("serializing reset obs: {e}")))
+            }
+            EnvSessionCommand::Step {
+                action,
+                render_aovs,
+            } => {
+                let mut res = self.env.step(action)?;
+                if *render_aovs && !self.env.spec.cameras.is_empty() {
+                    let frames = self.env.render_multiview_aovs()?;
+                    res.obs.cameras = frames.iter().map(CameraAovFrame::summary).collect();
+                }
+                serde_json::to_value(res)
+                    .map_err(|e| EngineError::msg(format!("serializing step result: {e}")))
+            }
+        }
+    }
+}
+
+fn eval_batch_policy(
+    policy: &BatchPolicySpec,
+    n_dof: usize,
+    step_i: usize,
+    time_sec: f64,
+    ep_seed: u64,
+) -> Vec<f64> {
+    match policy {
+        BatchPolicySpec::Zero => vec![0.0; n_dof],
+        BatchPolicySpec::PdTargetTrack { target_q } => (0..n_dof)
+            .map(|i| target_q.get(i).copied().unwrap_or(0.0))
+            .collect(),
+        BatchPolicySpec::SinusoidalWave {
+            amplitude,
+            frequency_hz,
+        } => {
+            let phase = (ep_seed & 0xff) as f64 * 0.02;
+            (0..n_dof)
+                .map(|i| {
+                    amplitude
+                        * (std::f64::consts::TAU * frequency_hz * time_sec + phase + i as f64 * 0.7)
+                            .sin()
+                })
+                .collect()
+        }
+        BatchPolicySpec::Scripted { actions } => actions
+            .get(step_i)
+            .cloned()
+            .unwrap_or_else(|| vec![0.0; n_dof]),
+    }
+}
+
+/// IEEE 754 binary32 -> binary16 (round-to-nearest-even) encoder with zero external dependencies.
+#[inline]
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 0xff {
+        // Inf or NaN
+        return if mant == 0 {
+            sign | 0x7c00
+        } else {
+            sign | 0x7e00 | ((mant >> 13) as u16)
+        };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = (mant | 0x0080_0000) >> (14 - new_exp);
+        return sign | (m as u16);
+    }
+    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn len3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+#[inline]
+fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let l = len3(v);
+    if l > 1e-12 && l.is_finite() {
+        [v[0] / l, v[1] / l, v[2] / l]
+    } else {
+        fallback
+    }
+}
+
+/// Right-handed camera pose (`+X` right, `+Y` down in image space, `+Z` forward) for Y-up worlds
+/// (`world_up = [0, 1, 0]`, so row `py = 0` looks upward toward sky and `py = h - 1` toward ground).
+fn look_at_yup(eye: [f64; 3], target: [f64; 3]) -> Se3 {
+    let forward = normalize_or(sub3(target, eye), [0.0, 0.0, -1.0]);
+    let world_up = [0.0, 1.0, 0.0];
+    let right = normalize_or(cross3(forward, world_up), [1.0, 0.0, 0.0]);
+    let down = normalize_or(cross3(forward, right), [0.0, -1.0, 0.0]);
+    Se3::new(Quat::from_basis(right, down, forward), eye)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_ARM_URDF: &str = r#"<?xml version="1.0"?>
+<robot name="policy_arm">
+  <link name="base">
+    <inertial><mass value="5.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
+    <visual><geometry><box size="0.3 0.2 0.3"/></geometry></visual>
+  </link>
+  <link name="link1">
+    <inertial><origin xyz="0.4 0 0"/><mass value="1.5"/><inertia ixx="0.02" ixy="0" ixz="0" iyy="0.08" iyz="0" izz="0.08"/></inertial>
+    <visual><origin xyz="0.4 0 0"/><geometry><box size="0.8 0.1 0.1"/></geometry></visual>
+  </link>
+  <joint name="j1" type="revolute">
+    <parent link="base"/><child link="link1"/>
+    <origin xyz="0 0.25 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="150" velocity="8"/>
+  </joint>
+</robot>"#;
+
+    fn sample_env_spec() -> EnvSpec {
+        EnvSpec {
+            name: "policy_arm".into(),
+            skeleton: None,
+            urdf_xml: Some(TEST_ARM_URDF.into()),
+            mesh_graph: None,
+            base_pose: Se3::IDENTITY,
+            initial_q: vec![0.0],
+            props: vec![EnvPropSpec {
+                name: "cube".into(),
+                entity_id: 1001,
+                shape: PropShapeSpec::Box {
+                    half_extents: [0.1, 0.1, 0.1],
+                },
+                mass: 0.5,
+                initial_pos: [0.5, 0.3, 0.0],
+                color: [0.85, 0.2, 0.2],
+                friction: 0.5,
+                restitution: 0.2,
+            }],
+            ground_y: 0.0,
+            gravity: [0.0, -9.81, 0.0],
+            fps: 24.0,
+            substeps: 6,
+            max_steps: 20,
+            action_mode: ActionMode::PdTarget {
+                kp: 150.0,
+                kd: 20.0,
+                max_effort: 150.0,
+            },
+            cameras: vec![EnvCameraSpec {
+                name: "front".into(),
+                width: 48,
+                height: 36,
+                fov_y_deg: 50.0,
+                eye: [0.4, 0.65, 1.5],
+                target: [0.3, 0.3, 0.0],
+                mount_link: None,
+                mount_offset: Se3::IDENTITY,
+            }],
+            light_dir: [0.4, 0.8, 0.4],
+            light_color: [1.0, 0.98, 0.94],
+            ambient: [0.15, 0.15, 0.18],
+            goal_pos: Some([0.4, 0.6, 0.0]),
+            diffusion: DiffusionMetadata {
+                prompt: "photoreal industrial robot arm manipulating red cube in clean lab".into(),
+                negative_prompt: "cartoon, lowpoly".into(),
+                reference_images: vec!["refs/lab_01.png".into()],
+                style_notes: "neutral tungsten lighting".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn closed_loop_env_is_deterministic_and_responds_to_policy_actions() {
+        let spec = sample_env_spec();
+        let dr = DomainRandomizationSpec {
+            mass_scale: [0.8, 1.2],
+            friction_scale: [0.6, 1.4],
+            stiffness_scale: [0.85, 1.15],
+            light_azimuth_jitter_deg: 25.0,
+            light_intensity_scale: [0.8, 1.2],
+            camera_pos_jitter: [0.05, 0.05, 0.05],
+            prop_pos_jitter: [0.05, 0.0, 0.05],
+            initial_q_noise: 0.1,
+        };
+
+        let mut env_a = SimEnv::new(spec.clone()).unwrap();
+        let mut env_b = SimEnv::new(spec).unwrap();
+        let obs_a0 = env_a.reset(12345, Some(&dr)).unwrap();
+        let obs_b0 = env_b.reset(12345, Some(&dr)).unwrap();
+        assert_eq!(obs_a0, obs_b0);
+
+        // Policy commands +0.8 rad: arm should move toward +0.8 identically across runs.
+        for _ in 0..10 {
+            let r_a = env_a.step(&EnvAction { values: vec![0.8] }).unwrap();
+            let r_b = env_b.step(&EnvAction { values: vec![0.8] }).unwrap();
+            assert_eq!(r_a, r_b);
+        }
+        assert!(
+            env_a.articulation.q[0] > 0.35,
+            "closed-loop PD action should drive arm: q={}",
+            env_a.articulation.q[0]
+        );
+
+        let aovs = env_a.render_multiview_aovs().unwrap();
+        assert_eq!(aovs.len(), 1);
+        let summary = aovs[0].summary();
+        assert!(
+            summary.foreground_pixels > 20,
+            "robot & cube should be visible"
+        );
+        assert!(
+            summary.max_flow_px > 0.0,
+            "moving robot/cube must produce optical flow"
+        );
+    }
+
+    #[test]
+    fn headless_rayon_batch_dataset_exports_valid_exr_kpb2_and_jsonl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let req = DatasetExportRequest {
+            env: sample_env_spec(),
+            randomization: DomainRandomizationSpec {
+                mass_scale: [0.85, 1.15],
+                friction_scale: [0.7, 1.3],
+                stiffness_scale: [0.9, 1.1],
+                light_azimuth_jitter_deg: 20.0,
+                light_intensity_scale: [0.9, 1.1],
+                camera_pos_jitter: [0.03, 0.03, 0.03],
+                prop_pos_jitter: [0.04, 0.0, 0.04],
+                initial_q_noise: 0.05,
+            },
+            episodes: 3,
+            steps_per_episode: 4,
+            base_seed: 99,
+            policy: BatchPolicySpec::SinusoidalWave {
+                amplitude: 0.7,
+                frequency_hz: 1.5,
+            },
+            output_dir: PathBuf::from("dataset_out"),
+            write_exr: true,
+            write_kpb2: true,
+        };
+
+        let report = export_dataset_batch(&req, tmp.path()).unwrap();
+        assert_eq!(report.episodes, 3);
+        assert_eq!(report.total_frames, 12);
+        assert!(report.info_path.is_file());
+        assert!(report.episodes_meta_path.is_file());
+
+        // Verify episode 0 trajectory JSONL, EXR round-trip, and Posterior v2 `.kpb2` validation!
+        let ep0 = &report.summaries[0];
+        let ep1 = &report.summaries[1];
+        assert_ne!(
+            ep0.randomization.mass_scale, ep1.randomization.mass_scale,
+            "different episode seeds must produce distinct randomized physics"
+        );
+        let traj = std::fs::read_to_string(report.output_dir.join(&ep0.trajectory_path)).unwrap();
+        assert_eq!(traj.lines().count(), 4);
+
+        let exr_path = report.output_dir.join("aovs/episode_000000/front_0000.exr");
+        let exr_bytes = std::fs::read(exr_path).unwrap();
+        let exr = kerf_interchange::exr::read_exr(&exr_bytes).unwrap();
+        assert!(exr.channels.contains_key("depth.Z"));
+        assert!(exr.channels.contains_key("normal.X"));
+        assert!(exr.channels.contains_key("velocity.X"));
+        assert!(exr.channels.contains_key("instance_id"));
+
+        let kpb2_path = report.output_dir.join(&ep0.kpb2_paths[0]);
+        let kpb2_bytes = std::fs::read(kpb2_path).unwrap();
+        let hdr = kpb2::read_header(&kpb2_bytes).unwrap();
+        assert_eq!(hdr.kind, Kind::File);
+        let parsed_kpb2 = kpb2::Container::parse(&kpb2_bytes, Kind::File).unwrap();
+        assert!(parsed_kpb2.tensor("direct_radiance").is_some());
+        assert!(parsed_kpb2.tensor("depth").is_some());
+        assert!(parsed_kpb2.tensor("normals_cam").is_some());
+        assert!(parsed_kpb2.tensor("motion_bwd").is_some());
+        assert!(parsed_kpb2.tensor("entity_id").is_some());
+    }
+}

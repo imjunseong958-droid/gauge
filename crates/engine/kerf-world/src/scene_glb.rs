@@ -207,6 +207,8 @@ pub enum SceneRequest {
     Geo(Box<crate::geo_graph::GeoRequest>),
     Sim(Box<crate::sim_graph::SimRequest>),
     InverseDesign(Box<crate::inverse_design::InverseDesignRequest>),
+    EnvRollout(Box<crate::env::EnvRolloutRequest>),
+    DatasetExport(Box<crate::env::DatasetExportRequest>),
 }
 
 /// Run a [`SceneRequest`] whose paths are from `base_dir`; the answer as one line of JSON.
@@ -231,6 +233,12 @@ pub fn run_scene_request(request: &SceneRequest, base_dir: &Path) -> Result<Stri
         }
         SceneRequest::InverseDesign(spec) => {
             serde_json::to_string(&crate::inverse_design::run_inverse_design(spec, base_dir)?)
+        }
+        SceneRequest::EnvRollout(spec) => {
+            serde_json::to_string(&crate::env::run_env_rollout(spec)?)
+        }
+        SceneRequest::DatasetExport(spec) => {
+            serde_json::to_string(&crate::env::export_dataset_batch(spec, base_dir)?)
         }
     };
     said.map_err(|e| EngineError::msg(format!("writing the answer: {e}")))

@@ -4306,6 +4306,7 @@ name = "kerf-world"
 version = "0.1.8"
 dependencies = [
  "kerf-color",
+ "kerf-generate-api",
  "kerf-geom",
  "kerf-interchange",
  "kerf-kernel",

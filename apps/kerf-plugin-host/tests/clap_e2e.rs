@@ -9,12 +9,19 @@
 //!    `.nksf` (RIFF `NIKS` + `NISI` MessagePack + `.previews/*.ogg`) scraping through
 //!    `discover_plugin_presets`.
 
+#[cfg(unix)]
 use kerf_audio::atlas::{extract_fingerprint, extract_stiff_macros};
+#[cfg(unix)]
 use kerf_audio::midi::{MidiClip, MidiNote, MidiPitchBend};
+#[cfg(unix)]
 use kerf_audio::plugin::{render_midi_clip, PluginInstance};
-use kerf_audio::plugin_bridge::{discover_plugin_presets, SubprocessPluginBridge};
+use kerf_audio::plugin_bridge::discover_plugin_presets;
+#[cfg(unix)]
+use kerf_audio::plugin_bridge::SubprocessPluginBridge;
 use std::fs;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Command;
 
 fn host_cmd() -> Vec<String> {
@@ -648,9 +655,13 @@ fn real_c_clap_plugin_discovery_shm_v2_presets_macros_state_and_crash_recovery()
     assert_eq!(bridge.latency_samples(), 32);
     assert_eq!(bridge.param_count(), 4);
     assert_eq!(bridge.descriptor().remote_pages.len(), 1);
-    assert_eq!(bridge.descriptor().remote_pages[0].param_indices, vec![0, 1]);
     assert_eq!(
-        bridge.descriptor().params[2].discrete_steps, 2,
+        bridge.descriptor().remote_pages[0].param_indices,
+        vec![0, 1]
+    );
+    assert_eq!(
+        bridge.descriptor().params[2].discrete_steps,
+        2,
         "CLAP_PARAM_IS_STEPPED must map to discrete_steps"
     );
 
@@ -673,7 +684,10 @@ fn real_c_clap_plugin_discovery_shm_v2_presets_macros_state_and_crash_recovery()
     });
 
     let default_pcm = render_midi_clip(&mut bridge, &clip, 0.1);
-    let default_rms = (default_pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+    let default_rms = (default_pcm
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
         / default_pcm.len() as f64)
         .sqrt();
     assert!(
@@ -738,7 +752,9 @@ fn real_c_clap_plugin_discovery_shm_v2_presets_macros_state_and_crash_recovery()
     );
 
     // 6. Real native C `abort()` crash isolation + stateful respawn recovery!
-    bridge.set_state_chunk(&saved_chunk).expect("cache clean state");
+    bridge
+        .set_state_chunk(&saved_chunk)
+        .expect("cache clean state");
     bridge.set_param(3, 1.0); // arm crash_trigger > 0.95 (does NOT overwrite saved_chunk!)
     let mut crash_buf = vec![0.25f32; 256 * 2];
     bridge.process(&[], &mut crash_buf);

@@ -101,7 +101,10 @@ fn main() {
         let req: Value = match serde_json::from_str(line.trim()) {
             Ok(v) => v,
             Err(e) => {
-                let _ = write_json(&mut writer, &json!({ "ok": false, "error": format!("invalid JSON: {e}") }));
+                let _ = write_json(
+                    &mut writer,
+                    &json!({ "ok": false, "error": format!("invalid JSON: {e}") }),
+                );
                 continue;
             }
         };
@@ -172,10 +175,7 @@ fn handle_json_command(
 ) -> Value {
     match cmd {
         "load" => {
-            let plugin_id = req
-                .get("plugin_id")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let plugin_id = req.get("plugin_id").and_then(Value::as_str).unwrap_or("");
             let plugin_path = req.get("plugin_path").and_then(Value::as_str);
             let sample_rate = req
                 .get("sample_rate")

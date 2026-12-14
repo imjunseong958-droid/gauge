@@ -201,8 +201,7 @@ struct FUnknownVtbl {
 #[repr(C)]
 struct IPluginFactoryVtbl {
     base: FUnknownVtbl,
-    get_factory_info:
-        unsafe extern "system" fn(this: *mut c_void, info: *mut PFactoryInfo) -> i32,
+    get_factory_info: unsafe extern "system" fn(this: *mut c_void, info: *mut PFactoryInfo) -> i32,
     count_classes: unsafe extern "system" fn(this: *mut c_void) -> i32,
     get_class_info:
         unsafe extern "system" fn(this: *mut c_void, index: i32, info: *mut PClassInfo) -> i32,

@@ -126,12 +126,10 @@ struct ClapPlugin {
     start_processing: Option<unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool>,
     stop_processing: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
     reset: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
-    process: Option<
-        unsafe extern "C" fn(plugin: *const ClapPlugin, process: *const ClapProcess) -> i32,
-    >,
-    get_extension: Option<
-        unsafe extern "C" fn(plugin: *const ClapPlugin, id: *const c_char) -> *const c_void,
-    >,
+    process:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, process: *const ClapProcess) -> i32>,
+    get_extension:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, id: *const c_char) -> *const c_void>,
     on_main_thread: Option<unsafe extern "C" fn(plugin: *const ClapPlugin)>,
 }
 
@@ -158,11 +156,7 @@ struct ClapPluginParams {
         ) -> bool,
     >,
     get_value: Option<
-        unsafe extern "C" fn(
-            plugin: *const ClapPlugin,
-            param_id: u32,
-            out_value: *mut f64,
-        ) -> bool,
+        unsafe extern "C" fn(plugin: *const ClapPlugin, param_id: u32, out_value: *mut f64) -> bool,
     >,
     value_to_text: Option<
         unsafe extern "C" fn(
@@ -205,12 +199,10 @@ struct ClapOstream {
 
 #[repr(C)]
 struct ClapPluginState {
-    save: Option<
-        unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapOstream) -> bool,
-    >,
-    load: Option<
-        unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapIstream) -> bool,
-    >,
+    save:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapOstream) -> bool>,
+    load:
+        Option<unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapIstream) -> bool>,
 }
 
 #[repr(C)]
@@ -832,10 +824,9 @@ impl ClapPluginHost {
                         // SAFETY: Querying live initial parameter value.
                         let _ = unsafe { gv_fn(plugin_ptr, raw.id, &mut current_v) };
                     }
-                    let norm_default = ((raw.default_value - min_v) / (max_v - min_v))
-                        .clamp(0.0, 1.0) as f32;
-                    let norm_cur =
-                        ((current_v - min_v) / (max_v - min_v)).clamp(0.0, 1.0) as f32;
+                    let norm_default =
+                        ((raw.default_value - min_v) / (max_v - min_v)).clamp(0.0, 1.0) as f32;
+                    let norm_cur = ((current_v - min_v) / (max_v - min_v)).clamp(0.0, 1.0) as f32;
 
                     id_to_index.insert(raw.id, param_bindings.len());
                     param_bindings.push(ClapParamBinding {

@@ -66,9 +66,8 @@ impl DynLib {
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `wide` is a valid NUL-terminated UTF-16 path.
-        let handle = unsafe {
-            windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr())
-        };
+        let handle =
+            unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
         if handle.is_null() {
             return Err(format!("LoadLibraryW({}) failed", path.display()));
         }
@@ -118,7 +117,7 @@ impl Drop for DynLib {
         if !self.handle.is_null() {
             // SAFETY: `self.handle` was returned by `LoadLibraryW` and is dropped at most once.
             unsafe {
-                windows_sys::Win32::System::LibraryLoader::FreeLibrary(self.handle);
+                windows_sys::Win32::Foundation::FreeLibrary(self.handle);
             }
         }
     }
@@ -174,11 +173,15 @@ pub fn resolve_plugin_binary(path: &Path) -> Result<PathBuf, String> {
 
     #[cfg(target_os = "windows")]
     {
-        let win_bin = path.join("Contents/x86_64-win").join(format!("{stem}.vst3"));
+        let win_bin = path
+            .join("Contents/x86_64-win")
+            .join(format!("{stem}.vst3"));
         if win_bin.is_file() {
             return Ok(win_bin);
         }
-        let win_clap = path.join("Contents/x86_64-win").join(format!("{stem}.clap"));
+        let win_clap = path
+            .join("Contents/x86_64-win")
+            .join(format!("{stem}.clap"));
         if win_clap.is_file() {
             return Ok(win_clap);
         }

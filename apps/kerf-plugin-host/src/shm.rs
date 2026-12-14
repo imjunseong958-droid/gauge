@@ -152,7 +152,11 @@ impl ShmWorkerView {
         })
     }
 
-    pub fn read_events(&mut self, count: usize, out: &mut Vec<PluginMidiEvent>) -> Result<(), String> {
+    pub fn read_events(
+        &mut self,
+        count: usize,
+        out: &mut Vec<PluginMidiEvent>,
+    ) -> Result<(), String> {
         out.clear();
         if count == 0 {
             return Ok(());
@@ -160,7 +164,8 @@ impl ShmWorkerView {
         let n = count.min(shm_layout::MAX_EVENTS);
         let bytes_len = n * shm_layout::EVENT_STRIDE;
         #[cfg(unix)]
-        let slice = &self.as_slice()[shm_layout::EVENTS_OFFSET..shm_layout::EVENTS_OFFSET + bytes_len];
+        let slice =
+            &self.as_slice()[shm_layout::EVENTS_OFFSET..shm_layout::EVENTS_OFFSET + bytes_len];
         #[cfg(not(unix))]
         let mut owned = vec![0u8; bytes_len];
         #[cfg(not(unix))]
@@ -181,7 +186,8 @@ impl ShmWorkerView {
         let n = count.min(shm_layout::MAX_PARAMS);
         let bytes_len = n * 4;
         #[cfg(unix)]
-        let slice = &self.as_slice()[shm_layout::PARAMS_OFFSET..shm_layout::PARAMS_OFFSET + bytes_len];
+        let slice =
+            &self.as_slice()[shm_layout::PARAMS_OFFSET..shm_layout::PARAMS_OFFSET + bytes_len];
         #[cfg(not(unix))]
         let mut owned = vec![0u8; bytes_len];
         #[cfg(not(unix))]
@@ -201,7 +207,8 @@ impl ShmWorkerView {
         out.resize(samples, 0.0);
         #[cfg(unix)]
         {
-            let slice = &self.as_slice()[shm_layout::AUDIO_OFFSET..shm_layout::AUDIO_OFFSET + bytes_len];
+            let slice =
+                &self.as_slice()[shm_layout::AUDIO_OFFSET..shm_layout::AUDIO_OFFSET + bytes_len];
             for (dst, chunk) in out.iter_mut().zip(slice.as_chunks::<4>().0) {
                 *dst = f32::from_le_bytes(*chunk);
             }
@@ -221,8 +228,8 @@ impl ShmWorkerView {
         let bytes_len = audio.len() * 4;
         #[cfg(unix)]
         {
-            let dst =
-                &mut self.as_mut_slice()[shm_layout::AUDIO_OFFSET..shm_layout::AUDIO_OFFSET + bytes_len];
+            let dst = &mut self.as_mut_slice()
+                [shm_layout::AUDIO_OFFSET..shm_layout::AUDIO_OFFSET + bytes_len];
             for (chunk, &s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(audio.iter()) {
                 *chunk = s.to_le_bytes();
             }

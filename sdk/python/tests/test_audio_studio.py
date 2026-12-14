@@ -15,6 +15,8 @@ def test_music_stays_isolated_when_using_kpy_sfx() -> None:
     assert "SfxRiser" in kpy.__all__
     assert "scan_plugins" not in kpy.__all__
     assert "audio_contact_sheet" not in kpy.__all__
+    assert "render_arrangement" not in kpy.__all__
+    assert "index_atlas" not in kpy.__all__
 
     # Constructing SFX specs works cleanly with zero music module loaded.
     riser = SfxRiser(time=0.0, duration_sec=2.0, start_hz=80.0, end_hz=3000.0)
@@ -54,3 +56,51 @@ def test_lazy_music_submodule_builds_valid_midi_and_audition_specs() -> None:
         "name": "Felt Piano",
         "plugin_id": "builtin.felt_piano",
     }
+
+
+def test_daw_arrangement_and_path_absolutization() -> None:
+    """Phase 2 DAW arrangement specs serialize cleanly and absolutize index/stem paths."""
+    from pathlib import Path
+    from kpy.sfx import _absolutize_paths
+
+    music = kpy.music
+    clip = music.MidiClip(
+        name="hook",
+        tempo_map=music.TempoMap.constant(120.0),
+        notes=[music.MidiNote(beat=0.0, duration_beats=2.0, pitch=60, velocity=90)],
+    )
+    proj = music.DawProject(
+        name="demo",
+        tempo_map=music.TempoMap.constant(120.0),
+        duration_beats=4.0,
+        tracks=[
+            music.DawTrack.instrument(
+                id="keys",
+                plugin_id="builtin.felt_piano",
+                clips=[music.PlacedMidiClip(clip=clip, start_beat=0.0)],
+                sends=[music.BusSend(bus_id="tape", level_db=-9.0)],
+            ),
+            music.DawTrack.sfx(
+                id="riser",
+                events=[SfxRiser(time=0.0, duration_sec=1.5)],
+            ),
+        ],
+        buses=[
+            music.DawBus(
+                id="tape",
+                fx_chain=[music.FxStage(plugin_id="builtin.tape_channel")],
+            )
+        ],
+    )
+    spec = proj.to_spec()
+    assert spec["tracks"][0]["source"]["kind"] == "instrument"
+    assert spec["tracks"][1]["source"]["kind"] == "sfx"
+    assert spec["buses"][0]["id"] == "tape"
+
+    resolved = _absolutize_paths(
+        {"op": "render_arrangement", "out": "mix/master.wav", "stems_out": "mix/stems", "index_path": "atlas.json"},
+        Path("/tmp/work"),
+    )
+    assert resolved["out"] == "/tmp/work/mix/master.wav"
+    assert resolved["stems_out"] == "/tmp/work/mix/stems"
+    assert resolved["index_path"] == "/tmp/work/atlas.json"

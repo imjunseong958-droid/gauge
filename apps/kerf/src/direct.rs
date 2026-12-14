@@ -946,7 +946,8 @@ pub(crate) fn run_scene(spec: &Path, requested: Option<&Path>) -> Result<()> {
 
 /// `kerf audio <spec>`: run procedural SFX (`sfx_render`) or DAW/music Sound Atlas operations
 /// (`scan_plugins`, `render_midi`, `extract_macros`, `probe_fx`, `snap_patch`,
-/// `audio_contact_sheet`, `search_atlas`, `refine_search`).
+/// `audio_contact_sheet`, `search_atlas`, `refine_search`, `index_atlas`, `list_archetypes`,
+/// `search_indexed_atlas`, `render_arrangement`).
 pub(crate) fn run_audio(spec: &Path, requested: Option<&Path>) -> Result<()> {
     let raw =
         std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;

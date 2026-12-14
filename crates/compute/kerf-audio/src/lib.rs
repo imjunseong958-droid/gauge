@@ -22,12 +22,15 @@
 //!   and what holds it is read that far ahead, so nothing it outputs is late.
 
 pub mod atlas;
+pub mod atlas_db;
 mod curve;
+pub mod daw;
 pub mod foley;
 mod fx;
 pub mod midi;
 mod mixer;
 pub mod plugin;
+pub mod plugin_bridge;
 mod program;
 pub mod sfx;
 mod source;
@@ -39,6 +42,14 @@ pub use atlas::{
     probe_fx_operator, refine_query_by_choice, search_atlas, AcousticFingerprint, AtlasSearchHit,
     AtlasSearchQuery, AudioContactSheet, AuditionCandidate, ContactSheetSlotManifest,
     FxOperatorCard, SoundAtlasEntry, StiffMacroAxis, StiffMacroBasis,
+};
+pub use atlas_db::{
+    build_archetype_clusters, cluster_members, ArchetypeCluster, AtlasSyncStats,
+    IndexedSoundRecord, SoundAtlasIndex,
+};
+pub use daw::{
+    load_daw_plugin, render_daw_project, BusSend, DawBus, DawMixResult, DawProject, DawTrack,
+    DawTrackSource, PlacedMidiClip, TrackMixSummary,
 };
 pub use foley::{
     encode_wav_stereo_48k, synthesize_foley, FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
@@ -53,6 +64,7 @@ pub use plugin::{
     system_plugin_dirs, DiscoveredAsset, EcosystemScanReport, KerfPatch, PluginDescriptor,
     PluginFormat, PluginInstance, PluginKind, PluginMidiEvent, PluginParamInfo,
 };
+pub use plugin_bridge::{resolve_plugin_host_cmd, SubprocessPluginBridge, PLUGIN_HOST_ENV};
 pub use program::{PlanError, Program};
 pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 pub use source::{Decoded, Library, Reader};

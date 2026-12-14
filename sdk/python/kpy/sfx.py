@@ -53,7 +53,17 @@ def _run_audio_json(payload: dict[str, Any], base_dir: Path | None = None) -> di
 
 
 def _absolutize_paths(obj: Any, base_dir: Path) -> Any:
-    path_keys = {"out", "output_wav", "output_patch", "patch_path", "wav_path", "backing_wav", "target_wav"}
+    path_keys = {
+        "out",
+        "output_wav",
+        "output_patch",
+        "patch_path",
+        "wav_path",
+        "backing_wav",
+        "target_wav",
+        "index_path",
+        "stems_out",
+    }
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():

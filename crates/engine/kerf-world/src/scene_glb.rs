@@ -152,6 +152,14 @@ pub enum Op {
         bar_radius: f64,
         material: MaterialSpec,
     },
+    /// Procedural Houdini-style SOP + SparseSdf + Geometry Wrangle DAG node(s).
+    Geo {
+        graph: crate::geo_graph::GeoGraphSpec,
+        #[serde(default)]
+        split_by: Option<String>,
+        node: NodeSpec,
+        material: MaterialSpec,
+    },
     Animate {
         node: usize,
         times: Vec<f64>,
@@ -186,8 +194,8 @@ pub struct SceneSpec {
 }
 
 /// What `kerf scene` reads: a scene to build, a texture to make, a picture to write as a PNG,
-/// reference frames to project onto an authored mesh's UV atlas, or an on-the-fly UV-free VDTM
-/// novel-view camera projection render.
+/// reference frames to project onto an authored mesh's UV atlas, an on-the-fly UV-free VDTM
+/// novel-view camera projection render, or a procedural SOP/VDB/Wrangle geometry graph (`geo`).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SceneRequest {
@@ -196,6 +204,7 @@ pub enum SceneRequest {
     Png(textures::PngSpec),
     Project(Box<crate::projection::ProjectSpec>),
     Vdtm(Box<crate::projection::VdtmSpec>),
+    Geo(Box<crate::geo_graph::GeoRequest>),
 }
 
 /// Run a [`SceneRequest`] whose paths are from `base_dir`; the answer as one line of JSON.
@@ -211,6 +220,9 @@ pub fn run_scene_request(request: &SceneRequest, base_dir: &Path) -> Result<Stri
         }
         SceneRequest::Vdtm(spec) => {
             serde_json::to_string(&crate::projection::run_vdtm_spec(spec, base_dir)?)
+        }
+        SceneRequest::Geo(spec) => {
+            serde_json::to_string(&crate::geo_graph::run_geo_request(spec, base_dir)?)
         }
     };
     said.map_err(|e| EngineError::msg(format!("writing the answer: {e}")))
@@ -1066,6 +1078,53 @@ impl Scene {
                 for (ends, radius) in bars {
                     let geometry = shapes::bar(ends, radius).map_err(EngineError::msg)?;
                     self.mesh(&Arrays::of(geometry), &inside, material)?;
+                }
+            }
+            Op::Geo {
+                graph,
+                split_by,
+                node,
+                material,
+            } => {
+                let eval = crate::geo_graph::eval_geo_graph(graph)?;
+                let geo_to_arrays = |g: &kerf_geom::geo::GeoTable| -> Result<Arrays> {
+                    let idx = g
+                        .to_indexed_triangles()
+                        .map_err(|e| EngineError::msg(e.to_string()))?;
+                    let wide = idx.positions.len() > u16::MAX as usize;
+                    Ok(Arrays {
+                        positions: idx.positions,
+                        indices: idx.indices,
+                        normals: Some(idx.normals.into_iter().flatten().collect()),
+                        uvs: Some(idx.uvs.into_iter().flatten().collect()),
+                        colors: idx.colors.map(|cs| cs.into_iter().flatten().collect()),
+                        wide,
+                    })
+                };
+                if let Some(attr) = split_by.as_deref() {
+                    let parts = eval
+                        .geo
+                        .split_by_prim_int_attr(attr)
+                        .map_err(|e| EngineError::msg(e.to_string()))?;
+                    let group = self.node(node, None)?;
+                    for (piece_id, part_geo) in parts {
+                        if part_geo.polygon_count() == 0 {
+                            continue;
+                        }
+                        let arrays = geo_to_arrays(&part_geo)?;
+                        let child = NodeSpec {
+                            name: Some(format!("{attr}_{piece_id}")),
+                            parent: Some(group),
+                            scale: ones(),
+                            ..NodeSpec::default()
+                        };
+                        self.mesh(&arrays, &child, material)?;
+                    }
+                } else if eval.geo.polygon_count() > 0 {
+                    let arrays = geo_to_arrays(&eval.geo)?;
+                    self.mesh(&arrays, node, material)?;
+                } else {
+                    self.node(node, None)?;
                 }
             }
             Op::Animate {

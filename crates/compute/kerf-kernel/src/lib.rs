@@ -8,6 +8,7 @@ pub mod egraph;
 pub mod ir;
 pub mod program;
 pub mod stdlib;
+pub mod wrangle;
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 

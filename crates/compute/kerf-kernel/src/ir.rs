@@ -1241,6 +1241,7 @@ pub(crate) enum InputSlot {
     Roughness,
     Metallic,
     Curvature,
+    PtInfo(u8),
     Uniform { slot: u16, comp: u8 },
     Zero,
 }
@@ -1270,6 +1271,8 @@ impl InputSlot {
             "mat.x" => Self::Roughness,
             "mat.y" => Self::Metallic,
             "mat.z" => Self::Curvature,
+            "pt.x" => Self::PtInfo(0),
+            "pt.y" => Self::PtInfo(1),
             _ => {
                 if let Some(rest) = name.strip_prefix("u.p[")
                     && let Some((slot_str, tail)) = rest.split_once("u].")
@@ -1302,6 +1305,7 @@ impl InputSlot {
             Self::Roughness => input.roughness,
             Self::Metallic => input.metallic,
             Self::Curvature => input.curvature,
+            Self::PtInfo(c) => input.pt_info[c as usize],
             Self::Uniform { slot, comp } => {
                 packed.get(slot as usize).map_or(0.0, |v| v[comp as usize])
             }
@@ -1375,6 +1379,7 @@ pub(crate) struct CpuPixelInput {
     pub(crate) roughness: f32,
     pub(crate) metallic: f32,
     pub(crate) curvature: f32,
+    pub(crate) pt_info: [f32; 2],
 }
 
 /// Reusable per-thread scratch workspace for zero-allocation CPU kernel execution.
@@ -1547,6 +1552,7 @@ fn fingerprint_cpu_plan(ops: &[CpuOp], roots: [u32; 4]) -> (u64, u64) {
                     InputSlot::Roughness => mix(10u64 << 24),
                     InputSlot::Metallic => mix(11u64 << 24),
                     InputSlot::Curvature => mix(12u64 << 24),
+                    InputSlot::PtInfo(c) => mix((13u64 << 24) | (c as u64)),
                 }
             }
             CpuOp::Add(a, b) => {

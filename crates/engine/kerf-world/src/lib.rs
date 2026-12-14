@@ -2,6 +2,7 @@
 //! (`kerf scene`), and deterministic multi-frame camera projection onto authored meshes
 //! (`kerf scene`, `op: "project"`). Pure Rust with zero FFmpeg or GPU dependencies.
 
+pub mod geo_graph;
 pub mod picture;
 pub mod projection;
 mod resample;

@@ -69,6 +69,11 @@ pub enum KernelDomain {
     /// evaluating pointwise PBR / geometric shaders over packed storage buffers (`uv`,
     /// `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, `curvature`).
     Surface,
+    /// 3D Houdini-style Geometry Wrangle compute domain (`@workgroup_size(64, 1, 1)`,
+    /// `fn fused_geometry`) evaluating pointwise procedural deformation and attribute expressions
+    /// over `GeoTable` points (`P`/`pos`, `N`/`normal`, `Cd`/`color`, `rest`, `pscale`, `id`,
+    /// `curvature`, `uv`, `ptnum`, `numpt`).
+    Geometry,
 }
 
 /// Bitmask of inputs read by a compiled kernel program.
@@ -93,20 +98,22 @@ impl InputMask {
     pub const AUDIO: Self = Self(1 << 6);
     /// Reads 3D scene `ids` (exact object/clip ID matte) AOV (2D Image domain).
     pub const IDS: Self = Self(1 << 7);
-    /// Reads 3D surface `world_pos` / `pos` (`vec3`, Surface domain).
+    /// Reads 3D surface/geometry `world_pos` / `pos` / `P` (`vec3`).
     pub const WORLD_POS: Self = Self(1 << 8);
-    /// Reads 3D surface geometric/shading `normal` (`vec3`, Surface domain).
+    /// Reads 3D surface/geometry `normal` / `N` (`vec3`).
     pub const SURFACE_NORMAL: Self = Self(1 << 9);
-    /// Reads 3D surface outgoing `view_dir` (`vec3`, Surface domain).
+    /// Reads 3D surface `view_dir` or geometry `rest` (`vec3`).
     pub const VIEW_DIR: Self = Self(1 << 10);
-    /// Reads 3D surface PBR `roughness` (`float`, Surface domain).
+    /// Reads 3D surface PBR `roughness` or geometry `pscale` (`float`).
     pub const ROUGHNESS: Self = Self(1 << 11);
-    /// Reads 3D surface PBR `metallic` (`float`, Surface domain).
+    /// Reads 3D surface PBR `metallic` or geometry `id` (`float`).
     pub const METALLIC: Self = Self(1 << 12);
-    /// Reads 3D surface discrete mean `curvature` (`float`, Surface domain).
+    /// Reads 3D surface/geometry discrete mean `curvature` (`float`).
     pub const CURVATURE: Self = Self(1 << 13);
     /// Reads normalized `uv` coordinates (`vec2`).
     pub const UV: Self = Self(1 << 14);
+    /// Reads Geometry Wrangle point index metadata (`ptnum`, `numpt`).
+    pub const PT_INFO: Self = Self(1 << 15);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -126,7 +133,7 @@ impl InputMask {
     }
 
     /// True if the program reads any 3D surface-manifold attribute (`world_pos`, `normal`,
-    /// `view_dir`, `roughness`, `metallic`, or `curvature`).
+    /// `view_dir`, `roughness`, `metallic`, `curvature`, or `pt_info`).
     #[inline]
     pub const fn needs_surface_inputs(self) -> bool {
         (self.0
@@ -135,7 +142,8 @@ impl InputMask {
                 | Self::VIEW_DIR.0
                 | Self::ROUGHNESS.0
                 | Self::METALLIC.0
-                | Self::CURVATURE.0))
+                | Self::CURVATURE.0
+                | Self::PT_INFO.0))
             != 0
     }
 
@@ -457,6 +465,7 @@ impl SurfacePoint {
             roughness: self.roughness,
             metallic: self.metallic,
             curvature: self.curvature,
+            pt_info: [0.0, 0.0],
         }
     }
 }
@@ -464,6 +473,87 @@ impl SurfacePoint {
 /// Pack a slice of [`SurfacePoint`] values into flat `vec4<f32>` elements (`points.len() * 5`)
 /// for uploading to binding `@group(0) @binding(1)` of a [`KernelDomain::Surface`] shader.
 pub fn pack_surface_points(points: &[SurfacePoint]) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(points.len().saturating_mul(SURFACE_POINT_VEC4S));
+    for pt in points {
+        out.extend_from_slice(&pt.pack_vec4s());
+    }
+    out
+}
+
+/// One 3D procedural geometry point evaluated by a [`KernelDomain::Geometry`] Wrangle program.
+///
+/// Shares the exact 5-`vec4<f32>` packed storage-buffer layout with [`SurfacePoint`]:
+/// - `[0]` = `color` (`Cd`: rgba)
+/// - `[1]` = `[pos.x, pos.y, pos.z, pscale]`
+/// - `[2]` = `[normal.x, normal.y, normal.z, id]`
+/// - `[3]` = `[rest.x, rest.y, rest.z, curvature]`
+/// - `[4]` = `[uv.x, uv.y, ptnum, numpt]`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeoPoint {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub rest: [f32; 3],
+    pub color: [f32; 4],
+    pub uv: [f32; 2],
+    pub pscale: f32,
+    pub id: f32,
+    pub curvature: f32,
+    pub ptnum: f32,
+    pub numpt: f32,
+}
+
+impl Default for GeoPoint {
+    fn default() -> Self {
+        Self {
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            rest: [0.0, 0.0, 0.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            uv: [0.0, 0.0],
+            pscale: 1.0,
+            id: 0.0,
+            curvature: 0.0,
+            ptnum: 0.0,
+            numpt: 1.0,
+        }
+    }
+}
+
+impl GeoPoint {
+    /// Pack this geometry point into `5` `vec4<f32>` slots matching the `fused_geometry` WGSL
+    /// storage-buffer layout.
+    #[inline]
+    pub const fn pack_vec4s(&self) -> [[f32; 4]; SURFACE_POINT_VEC4S] {
+        [
+            self.color,
+            [self.pos[0], self.pos[1], self.pos[2], self.pscale],
+            [self.normal[0], self.normal[1], self.normal[2], self.id],
+            [self.rest[0], self.rest[1], self.rest[2], self.curvature],
+            [self.uv[0], self.uv[1], self.ptnum, self.numpt],
+        ]
+    }
+
+    #[inline]
+    fn to_cpu_input(self) -> CpuPixelInput {
+        CpuPixelInput {
+            src_px: self.color,
+            px: [0.0, 0.0],
+            size: [0.0, 0.0],
+            uv: self.uv,
+            world_pos: self.pos,
+            surface_normal: self.normal,
+            view_dir: self.rest,
+            roughness: self.pscale,
+            metallic: self.id,
+            curvature: self.curvature,
+            pt_info: [self.ptnum, self.numpt],
+        }
+    }
+}
+
+/// Pack a slice of [`GeoPoint`] values into flat `vec4<f32>` elements (`points.len() * 5`)
+/// for uploading to binding `@group(0) @binding(1)` of a [`KernelDomain::Geometry`] shader.
+pub fn pack_geo_points(points: &[GeoPoint]) -> Vec<[f32; 4]> {
     let mut out = Vec::with_capacity(points.len().saturating_mul(SURFACE_POINT_VEC4S));
     for pt in points {
         out.extend_from_slice(&pt.pack_vec4s());
@@ -579,6 +669,22 @@ impl CompiledProgram {
     /// `color` so no intermediate framebuffer is required).
     pub fn compose(sources: &[&str]) -> Result<Self, CompileError> {
         Self::compose_in_domain(KernelDomain::Image, sources)
+    }
+
+    /// Compile a single 3D Geometry Wrangle program into an E-Graph-optimized SSA graph.
+    ///
+    /// Exposes Houdini-style point attributes: `P` / `pos` / `world_pos` (`vec3`), `N` / `normal`
+    /// (`vec3`), `Cd` / `color` / `base_color` (`vec4`), `rest` (`vec3`), `pscale` (`float`),
+    /// `id` (`float`), `curvature` (`float`), `uv` (`vec2`), `ptnum` (`float`), `numpt` (`float`),
+    /// `time` (`t`), `u`, `p0..p7`, `c0`, `c1`. Accepts `float`, `vec2`, `vec3`, or `vec4` output.
+    pub fn compile_geometry(source: &str) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Geometry, &[source])
+    }
+
+    /// Compose $K \ge 1$ 3D Geometry Wrangle stages into a single SSA graph before E-Graph
+    /// saturation.
+    pub fn compose_geometry(sources: &[&str]) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Geometry, sources)
     }
 
     /// Compose $K \ge 1$ 3D Surface-domain shaders into a single SSA graph before bounded E-Graph
@@ -709,6 +815,7 @@ impl CompiledProgram {
         let dom_bit = match self.domain {
             KernelDomain::Image => 0u64,
             KernelDomain::Surface => 1u64 << 48,
+            KernelDomain::Geometry => 2u64 << 48,
         };
         let meta = dom_bit | ((self.inputs.0 as u64) << 16) | (self.stage_count as u64 & 0xffff);
         let mixed = meta.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -1028,6 +1135,75 @@ impl CompiledProgram {
         blend_dual_mix(point.base_color, raw, mix, seed)
     }
 
+    /// Evaluate a [`KernelDomain::Geometry`] Wrangle at one [`GeoPoint`] using pre-packed uniforms.
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Geometry` program.
+    #[inline]
+    pub fn eval_geometry_packed(
+        &self,
+        point: &GeoPoint,
+        packed: &[[f32; 4]],
+        scratch: &mut CpuScratch,
+    ) -> [f32; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Geometry,
+            "cannot evaluate a non-Geometry program with eval_geometry*"
+        );
+        let input = point.to_cpu_input();
+        self.cpu_plan
+            .eval_f32(scratch, &input, packed, |_, _, _| [0.0; 4])
+    }
+
+    /// Evaluate a [`KernelDomain::Geometry`] Wrangle across a slice of [`GeoPoint`] values.
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Geometry` program.
+    pub fn eval_geometry_slice(
+        &self,
+        points: &[GeoPoint],
+        uniforms: &ProgramUniforms,
+    ) -> Vec<[f32; 4]> {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Geometry,
+            "cannot evaluate a non-Geometry program with eval_geometry_slice"
+        );
+        let packed = uniforms.pack();
+        let mut scratch = CpuScratch::new();
+        points
+            .iter()
+            .map(|pt| self.eval_geometry_packed(pt, &packed, &mut scratch))
+            .collect()
+    }
+
+    /// Evaluate a [`KernelDomain::Geometry`] Wrangle with exact Forward-Mode AD ([`Dual`]) at
+    /// `point` with respect to `seed` (e.g. `DualSeed::Param`, `DualSeed::WorldPos`, `DualSeed::Time`).
+    ///
+    /// # Panics
+    /// Panics if called on a non-`Geometry` program.
+    pub fn eval_geometry_dual(
+        &self,
+        point: &GeoPoint,
+        uniforms: &ProgramUniforms,
+        seed: DualSeed,
+    ) -> [Dual; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Geometry,
+            "cannot evaluate a non-Geometry program with eval_geometry_dual"
+        );
+        let packed = uniforms.pack();
+        let input = point.to_cpu_input();
+        let out = self.graph.eval_generic::<Dual>(
+            &self.roots,
+            |name| resolve_input_dual(name, &input, &packed, seed),
+            |_, _, _| [Dual::constant(0.0); 4],
+        );
+        [out[0], out[1], out[2], out[3]]
+    }
+
     /// Emit a complete OpenCL-safe WGSL `@compute` shader for this program's [`KernelDomain`].
     ///
     /// - For [`KernelDomain::Image`]: emits `fn fused` (`@workgroup_size(16, 16)`) targeting
@@ -1035,10 +1211,13 @@ impl CompiledProgram {
     /// - For [`KernelDomain::Surface`]: emits `fn fused_surface` (`@workgroup_size(64, 1, 1)`)
     ///   over 3 bindings (`uniform` `u`, read-only storage `src: array<vec4<f32>>`, read-write
     ///   storage `dst: array<vec4<f32>>`).
+    /// - For [`KernelDomain::Geometry`]: emits `fn fused_geometry` (`@workgroup_size(64, 1, 1)`)
+    ///   over the same 3 storage-buffer bindings (`pack_geo_points`).
     pub fn emit_wgsl(&self) -> ProgramShader {
         match self.domain {
             KernelDomain::Image => self.emit_image_wgsl_inner(),
             KernelDomain::Surface => self.emit_surface_wgsl_inner(),
+            KernelDomain::Geometry => self.emit_geometry_wgsl_inner(),
         }
     }
 
@@ -1214,6 +1393,93 @@ impl CompiledProgram {
             inputs: self.inputs,
             domain: KernelDomain::Surface,
             entry_point: "fused_surface",
+            uniform_vec4s: MAX_FUSED_VEC4S,
+            stage_count: self.stage_count,
+        }
+    }
+
+    fn emit_geometry_wgsl_inner(&self) -> ProgramShader {
+        let (body, root_exprs, stats) = self.graph.emit_wgsl_body(&self.roots, "    ");
+        let stride = SURFACE_POINT_VEC4S as u32;
+        let need_pr = self.inputs.contains(InputMask::WORLD_POS)
+            || self.inputs.contains(InputMask::ROUGHNESS);
+        let need_nm = self.inputs.contains(InputMask::SURFACE_NORMAL)
+            || self.inputs.contains(InputMask::METALLIC);
+        let need_vc =
+            self.inputs.contains(InputMask::VIEW_DIR) || self.inputs.contains(InputMask::CURVATURE);
+        let need_mat = self.inputs.contains(InputMask::ROUGHNESS)
+            || self.inputs.contains(InputMask::METALLIC)
+            || self.inputs.contains(InputMask::CURVATURE);
+        let need_uv_pt =
+            self.inputs.contains(InputMask::UV) || self.inputs.contains(InputMask::PT_INFO);
+
+        let mut wgsl = String::with_capacity(body.len() + 1800);
+        wgsl.push_str(
+            "// Compiled by kerf-kernel::program (Geometry Wrangle domain, E-Graph SSA -> OpenCL-safe WGSL)\n",
+        );
+        wgsl.push_str(&format!(
+            "struct Uniforms {{ p: array<vec4<f32>, {MAX_FUSED_VEC4S}> }}\n\
+             @group(0) @binding(0) var<uniform> u: Uniforms;\n\
+             @group(0) @binding(1) var<storage, read> src: array<vec4<f32>>;\n\
+             @group(0) @binding(2) var<storage, read_write> dst: array<vec4<f32>>;\n"
+        ));
+        wgsl.push_str(FUSED_HELPERS);
+        wgsl.push_str(&format!(
+            "\n@compute @workgroup_size({SURFACE_WORKGROUP_SIZE}, 1, 1)\n\
+             fn fused_geometry(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
+                 let n_src = arrayLength(&src) / {stride}u;\n\
+                 let count = min(arrayLength(&dst), n_src);\n\
+                 let idx = id.x;\n\
+                 if idx >= count {{ return; }}\n\
+                 let base = idx * {stride}u;\n\
+                 let c = src[base];\n"
+        ));
+        if need_pr {
+            wgsl.push_str("    let pr = src[base + 1u];\n");
+            if self.inputs.contains(InputMask::WORLD_POS) {
+                wgsl.push_str("    let wp = pr.xyz;\n");
+            }
+        }
+        if need_nm {
+            wgsl.push_str("    let nm = src[base + 2u];\n");
+            if self.inputs.contains(InputMask::SURFACE_NORMAL) {
+                wgsl.push_str("    let wn = nm.xyz;\n");
+            }
+        }
+        if need_vc {
+            wgsl.push_str("    let vc = src[base + 3u];\n");
+            if self.inputs.contains(InputMask::VIEW_DIR) {
+                wgsl.push_str("    let vd = vc.xyz;\n");
+            }
+        }
+        if need_mat {
+            let rx = if need_pr { "pr.w" } else { "0.0" };
+            let my = if need_nm { "nm.w" } else { "0.0" };
+            let cz = if need_vc { "vc.w" } else { "0.0" };
+            wgsl.push_str(&format!("    let mat = vec3<f32>({rx}, {my}, {cz});\n"));
+        }
+        if need_uv_pt {
+            wgsl.push_str("    let uvpt = src[base + 4u];\n");
+            if self.inputs.contains(InputMask::UV) {
+                wgsl.push_str("    let uv = uvpt.xy;\n");
+            }
+            if self.inputs.contains(InputMask::PT_INFO) {
+                wgsl.push_str("    let pt = uvpt.zw;\n");
+            }
+        }
+        wgsl.push_str(&body);
+        wgsl.push_str(&format!(
+            "    dst[idx] = vec4<f32>({}, {}, {}, {});\n\
+             }}\n",
+            root_exprs[0], root_exprs[1], root_exprs[2], root_exprs[3]
+        ));
+
+        ProgramShader {
+            wgsl,
+            stats,
+            inputs: self.inputs,
+            domain: KernelDomain::Geometry,
+            entry_point: "fused_geometry",
             uniform_vec4s: MAX_FUSED_VEC4S,
             stage_count: self.stage_count,
         }
@@ -1428,6 +1694,8 @@ fn resolve_input_f32(name: &str, input: &CpuPixelInput, packed: &[[f32; 4]]) -> 
         "mat.x" => input.roughness,
         "mat.y" => input.metallic,
         "mat.z" => input.curvature,
+        "pt.x" => input.pt_info[0],
+        "pt.y" => input.pt_info[1],
         _ => {
             if let Some((slot, comp)) = parse_uniform_slot(name) {
                 packed.get(slot).map_or(0.0, |v| v[comp])
@@ -2363,8 +2631,18 @@ impl Lowerer<'_> {
         match val {
             Val::F4(v) => Ok(v),
             Val::F3([r, g, b]) => {
-                let a = self.color_input()[3];
+                let a = if self.domain == KernelDomain::Geometry {
+                    Sym::lit(1.0)
+                } else {
+                    self.color_input()[3]
+                };
                 Ok([r, g, b, a])
+            }
+            Val::F2([x, y]) if self.domain == KernelDomain::Geometry => {
+                Ok([x, y, Sym::lit(0.0), Sym::lit(1.0)])
+            }
+            Val::F1(x) if self.domain == KernelDomain::Geometry => {
+                Ok([x, Sym::lit(0.0), Sym::lit(0.0), Sym::lit(1.0)])
             }
             other => Err(CompileError {
                 position: 0,
@@ -2537,18 +2815,19 @@ impl Lowerer<'_> {
             }
             "px" => match self.domain {
                 KernelDomain::Image => Ok(Val::F2([Graph::input("px.x"), Graph::input("px.y")])),
-                KernelDomain::Surface => Err(CompileError {
+                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
                     position: pos,
-                    message: "`px` is only available in Image-domain kernels (not Surface shaders)"
-                        .into(),
+                    message:
+                        "`px` is only available in Image-domain kernels (not Surface/Geometry shaders)"
+                            .into(),
                 }),
             },
             "size" => match self.domain {
                 KernelDomain::Image => Ok(Val::F2([Graph::input("sz.x"), Graph::input("sz.y")])),
-                KernelDomain::Surface => Err(CompileError {
+                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
                     position: pos,
                     message:
-                        "`size` is only available in Image-domain kernels (not Surface shaders)"
+                        "`size` is only available in Image-domain kernels (not Surface/Geometry shaders)"
                             .into(),
                 }),
             },
@@ -2568,12 +2847,19 @@ impl Lowerer<'_> {
                 ]))
             }
             "color" => Ok(Val::F4(self.color_input())),
+            "Cd" => match self.domain {
+                KernelDomain::Geometry => Ok(Val::F4(self.color_input())),
+                _ => Err(CompileError {
+                    position: pos,
+                    message: "`Cd` is only available in Geometry Wrangle kernels".into(),
+                }),
+            },
             "a" => match self.domain {
                 KernelDomain::Image => Ok(Val::F4(self.color_input())),
-                KernelDomain::Surface => Err(CompileError {
+                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
                     position: pos,
                     message:
-                        "`a` is only available in Image-domain kernels; use `base_color` or `color` in Surface shaders"
+                        "`a` is only available in Image-domain kernels; use `base_color` or `color` in Surface/Geometry kernels"
                             .into(),
                 }),
             },
@@ -2583,24 +2869,24 @@ impl Lowerer<'_> {
                     let uv = [Graph::input("uv.x"), Graph::input("uv.y")];
                     Ok(Val::F4(Graph::sample_2d(TEX_AUX, uv[0], uv[1])))
                 }
-                KernelDomain::Surface => Err(CompileError {
+                KernelDomain::Surface | KernelDomain::Geometry => Err(CompileError {
                     position: pos,
                     message:
-                        "`b` (secondary image) is only available in Image-domain kernels (not Surface shaders)"
+                        "`b` (secondary image) is only available in Image-domain kernels (not Surface/Geometry kernels)"
                             .into(),
                 }),
             },
             "base_color" => match self.domain {
-                KernelDomain::Surface => Ok(Val::F4(self.color_input())),
+                KernelDomain::Surface | KernelDomain::Geometry => Ok(Val::F4(self.color_input())),
                 KernelDomain::Image => Err(CompileError {
                     position: pos,
                     message:
-                        "`base_color` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                        "`base_color` is only available in Surface/Geometry shaders (compile with `compile_surface` or `compile_geometry`)"
                             .into(),
                 }),
             },
-            "world_pos" | "pos" => match self.domain {
-                KernelDomain::Surface => {
+            "world_pos" | "pos" | "P" => match self.domain {
+                KernelDomain::Surface | KernelDomain::Geometry => {
                     self.mask = self.mask.union(InputMask::WORLD_POS);
                     Ok(Val::F3([
                         Graph::input("wp.x"),
@@ -2611,12 +2897,12 @@ impl Lowerer<'_> {
                 KernelDomain::Image => Err(CompileError {
                     position: pos,
                     message: format!(
-                        "`{name}` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                        "`{name}` is only available in Surface/Geometry shaders (compile with `compile_surface` or `compile_geometry`)"
                     ),
                 }),
             },
-            "normal" => match self.domain {
-                KernelDomain::Surface => {
+            "normal" | "N" => match self.domain {
+                KernelDomain::Surface | KernelDomain::Geometry => {
                     self.mask = self.mask.union(InputMask::SURFACE_NORMAL);
                     Ok(Val::F3([
                         Graph::input("wn.x"),
@@ -2627,7 +2913,7 @@ impl Lowerer<'_> {
                 KernelDomain::Image => Err(CompileError {
                     position: pos,
                     message:
-                        "bare `normal` is only available in Surface-domain shaders (compile with `compile_surface`, or call `normal(uv)` for the 2D AOV)"
+                        "bare `normal`/`N` is only available in Surface/Geometry shaders (or call `normal(uv)` for the 2D AOV)"
                             .into(),
                 }),
             },
@@ -2640,10 +2926,26 @@ impl Lowerer<'_> {
                         Graph::input("vd.z"),
                     ]))
                 }
-                KernelDomain::Image => Err(CompileError {
+                KernelDomain::Image | KernelDomain::Geometry => Err(CompileError {
                     position: pos,
                     message:
                         "`view_dir` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                            .into(),
+                }),
+            },
+            "rest" => match self.domain {
+                KernelDomain::Geometry => {
+                    self.mask = self.mask.union(InputMask::VIEW_DIR);
+                    Ok(Val::F3([
+                        Graph::input("vd.x"),
+                        Graph::input("vd.y"),
+                        Graph::input("vd.z"),
+                    ]))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`rest` is only available in Geometry Wrangle kernels (compile with `compile_geometry`)"
                             .into(),
                 }),
             },
@@ -2652,10 +2954,22 @@ impl Lowerer<'_> {
                     self.mask = self.mask.union(InputMask::ROUGHNESS);
                     Ok(Val::F1(Graph::input("mat.x")))
                 }
-                KernelDomain::Image => Err(CompileError {
+                KernelDomain::Image | KernelDomain::Geometry => Err(CompileError {
                     position: pos,
                     message:
                         "`roughness` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                            .into(),
+                }),
+            },
+            "pscale" => match self.domain {
+                KernelDomain::Geometry => {
+                    self.mask = self.mask.union(InputMask::ROUGHNESS);
+                    Ok(Val::F1(Graph::input("mat.x")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`pscale` is only available in Geometry Wrangle kernels (compile with `compile_geometry`)"
                             .into(),
                 }),
             },
@@ -2664,22 +2978,58 @@ impl Lowerer<'_> {
                     self.mask = self.mask.union(InputMask::METALLIC);
                     Ok(Val::F1(Graph::input("mat.y")))
                 }
-                KernelDomain::Image => Err(CompileError {
+                KernelDomain::Image | KernelDomain::Geometry => Err(CompileError {
                     position: pos,
                     message:
                         "`metallic` is only available in Surface-domain shaders (compile with `compile_surface`)"
                             .into(),
                 }),
             },
+            "id" => match self.domain {
+                KernelDomain::Geometry => {
+                    self.mask = self.mask.union(InputMask::METALLIC);
+                    Ok(Val::F1(Graph::input("mat.y")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`id` is only available in Geometry Wrangle kernels (compile with `compile_geometry`)"
+                            .into(),
+                }),
+            },
             "curvature" => match self.domain {
-                KernelDomain::Surface => {
+                KernelDomain::Surface | KernelDomain::Geometry => {
                     self.mask = self.mask.union(InputMask::CURVATURE);
                     Ok(Val::F1(Graph::input("mat.z")))
                 }
                 KernelDomain::Image => Err(CompileError {
                     position: pos,
                     message:
-                        "`curvature` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                        "`curvature` is only available in Surface/Geometry shaders (compile with `compile_surface` or `compile_geometry`)"
+                            .into(),
+                }),
+            },
+            "ptnum" => match self.domain {
+                KernelDomain::Geometry => {
+                    self.mask = self.mask.union(InputMask::PT_INFO);
+                    Ok(Val::F1(Graph::input("pt.x")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`ptnum` is only available in Geometry Wrangle kernels (compile with `compile_geometry`)"
+                            .into(),
+                }),
+            },
+            "numpt" => match self.domain {
+                KernelDomain::Geometry => {
+                    self.mask = self.mask.union(InputMask::PT_INFO);
+                    Ok(Val::F1(Graph::input("pt.y")))
+                }
+                _ => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`numpt` is only available in Geometry Wrangle kernels (compile with `compile_geometry`)"
                             .into(),
                 }),
             },
@@ -2717,18 +3067,18 @@ impl Lowerer<'_> {
     }
 
     fn lower_call(&mut self, name: &str, args: &[Expr], pos: usize) -> Result<Val, CompileError> {
-        if self.domain == KernelDomain::Surface
+        if matches!(self.domain, KernelDomain::Surface | KernelDomain::Geometry)
             && matches!(name, "sample" | "ids" | "depth" | "normal" | "velocity")
         {
             let hint = if name == "normal" {
-                " (use the `vec3` identifier `normal` without parentheses in Surface shaders)"
+                " (use the `vec3` identifier `normal` or `N` without parentheses in Surface/Geometry shaders)"
             } else {
                 ""
             };
             return Err(CompileError {
                 position: pos,
                 message: format!(
-                    "`{name}(...)` is a 2D texture/AOV call and is not available in Surface-domain shaders{hint}"
+                    "`{name}(...)` is a 2D texture/AOV call and is not available in Surface/Geometry shaders{hint}"
                 ),
             });
         }

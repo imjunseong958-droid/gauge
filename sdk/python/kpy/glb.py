@@ -1065,6 +1065,43 @@ class Scene3D:
             self._new_node(mesh=True)
         return gid
 
+    def add_geo(
+        self,
+        geo: object,
+        *,
+        pos: Vec3 = (0.0, 0.0, 0.0),
+        rot: Vec3 = (0.0, 0.0, 0.0),
+        scale: Vec3 | float = 1.0,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        split_by: str | None = None,
+        name: str | None = None,
+        parent: int | None = None,
+        extras: dict | None = None,
+    ) -> int:
+        """Embed a procedural `kpy.Geo` SOP/VDB/Wrangle graph directly into this `Scene3D`."""
+        if not hasattr(geo, "to_graph_spec"):
+            raise TypeError(f"add_geo expects a `kpy.Geo` instance, got {type(geo).__name__}")
+        node_name = name or "geo"
+        node_spec = self._node_spec(
+            node_name,
+            pos=pos,
+            rot=rot,
+            scale=scale,
+            extras=extras,
+        )
+        if parent is not None:
+            node_spec["parent"] = int(parent)
+        op: dict = {
+            "op": "geo",
+            "graph": geo.to_graph_spec(),
+            "node": node_spec,
+            "material": self._material_spec(_coerce_material(mat)),
+        }
+        if split_by is not None:
+            op["split_by"] = str(split_by)
+        self._ops.append(op)
+        return self._new_node(node_name, mesh=split_by is None)
+
     def animate_node(
         self,
         node: int | str,

@@ -20,6 +20,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "KerfError": (".contract", "KerfError"),
     "__version__": (".contract", "__version__"),
     "engine_contract": (".contract", "engine_contract"),
+    # geo (Houdini-style procedural SOPs, SparseSdf VDB, Geometry Wrangle)
+    "FractureConstraint": (".geo", "FractureConstraint"),
+    "Geo": (".geo", "Geo"),
+    "GeoReport": (".geo", "GeoReport"),
     # glb
     "GlbDocument": (".glb", "GlbDocument"),
     "Material": (".glb", "Material"),
@@ -82,6 +86,9 @@ __all__ = [
     "ContractMismatch",
     "DocumentError",
     "EngineUnavailable",
+    "FractureConstraint",
+    "Geo",
+    "GeoReport",
     "GlbDocument",
     "KERNEL_OPS",
     "Kernel",

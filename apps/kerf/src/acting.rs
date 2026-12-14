@@ -169,7 +169,9 @@ fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
         }
         // Each output a spec names is checked where the command reads the spec, on the bytes it
         // runs ([`spec_written_where_a_tool_may`]): read here, it could change before then.
-        Command::Picture { .. } | Command::Scene { .. } => writes([], requested),
+        Command::Picture { .. } | Command::Scene { .. } | Command::Audio { .. } => {
+            writes([], requested)
+        }
         Command::World(world) => match &world.action {
             WorldAction::Track { .. } | WorldAction::Sheet { .. } => Reads,
             // Its folder as the command finds it (`kerf-solve`'s `segment_video_layers`), and

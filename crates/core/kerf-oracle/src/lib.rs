@@ -35,8 +35,9 @@ pub use audio::{
     AcousticFrame, AcousticFrameRequest, AudioOracle, SilentAudioOracle, SpatialAudioSource,
 };
 pub use physics::{
-    BacktrackingGradientOptimizer, EnergyEvaluation, MonotoneGuardedOptimizer, OptimizeConfig,
-    OptimizeOutcome, PhysicsOptimizer, VariationalEnergy, VariationalState,
+    solve_implicit_adjoint, AdjointConfig, AdjointSolution, BacktrackingGradientOptimizer,
+    EnergyEvaluation, MonotoneGuardedOptimizer, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer,
+    VariationalEnergy, VariationalState,
 };
 pub use registry::{OracleManifest, OracleRegistry};
 #[cfg(feature = "render")]

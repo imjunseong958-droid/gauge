@@ -12,6 +12,7 @@ kerf-color = { path = "../../core/kerf-color" }
 kerf-compose = { path = "../kerf-compose" }
 kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-geom = { path = "../../core/kerf-geom" }
+kerf-interchange = { path = "../../core/kerf-interchange" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }

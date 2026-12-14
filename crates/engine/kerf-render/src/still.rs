@@ -506,13 +506,212 @@ pub fn render_frame_png_with_catalog(
     }))
 }
 
-/// Write `frame` to `path` as a PNG (in-process via `image` for `.png` paths with zero
-/// subprocess overhead, falling back to FFmpeg only for non-PNG image formats).
+/// Exact IEC 61966-2-1 sRGB byte (`0..=255`) to linear Rec. 709 float (`[0.0, 1.0]`).
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f64 {
+    let s = f64::from(v) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Encode `frame`'s `R, G, B, A` pixels in linear scene-referred `gamut` (e.g.
+/// [`kerf_color::Gamut::AcesCg`]) as a 32-bit float OpenEXR 2.0 file with `chromaticities`.
+pub fn write_exr_frame(frame: &Frame, path: &Path, gamut: kerf_color::Gamut) -> Result<()> {
+    let n = (frame.width as usize).saturating_mul(frame.height as usize);
+    let m = kerf_color::spaces::gamut_matrix(kerf_color::Gamut::Bt709, gamut);
+    let mut r_ch = Vec::with_capacity(n);
+    let mut g_ch = Vec::with_capacity(n);
+    let mut b_ch = Vec::with_capacity(n);
+    let mut a_ch = Vec::with_capacity(n);
+    for px in frame.rgba.as_chunks::<4>().0 {
+        let lin = [
+            srgb_u8_to_linear(px[0]),
+            srgb_u8_to_linear(px[1]),
+            srgb_u8_to_linear(px[2]),
+        ];
+        let dst = kerf_color::spaces::mul_vec(&m, lin);
+        r_ch.push(dst[0] as f32);
+        g_ch.push(dst[1] as f32);
+        b_ch.push(dst[2] as f32);
+        a_ch.push(f32::from(px[3]) / 255.0);
+    }
+    let mut img = kerf_interchange::exr::ExrImage::new(frame.width, frame.height, Some(gamut));
+    img.string_attrs
+        .insert("software".to_owned(), "Kerf".to_owned());
+    img.insert_channel("R", r_ch)
+        .map_err(|e| EngineError::msg(e.to_string()))?;
+    img.insert_channel("G", g_ch)
+        .map_err(|e| EngineError::msg(e.to_string()))?;
+    img.insert_channel("B", b_ch)
+        .map_err(|e| EngineError::msg(e.to_string()))?;
+    img.insert_channel("A", a_ch)
+        .map_err(|e| EngineError::msg(e.to_string()))?;
+    let bytes = kerf_interchange::exr::write_exr(&img)
+        .map_err(|e| EngineError::msg(format!("encoding EXR {}: {e}", path.display())))?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Render a multi-channel 32-bit float film AOV OpenEXR plate (`R, G, B, A` in linear `gamut` +
+/// `depth.Z` + `normal.X/Y/Z` + `id.R/G/B` + `velocity.X/Y`) at `at` directly in Rust.
+pub fn render_exr_aov(
+    project: &Project,
+    sequence: Option<&str>,
+    at: Time,
+    scale: f64,
+    out_path: &Path,
+    gamut: kerf_color::Gamut,
+) -> Result<serde_json::Value> {
+    let plan =
+        kerf_compose::CompiledWorldsheet::compile_cached(project, Catalog::bundled(), sequence)
+            .map_err(|error| kerf_compose::ComposeError::Invalid(error.to_string()))?;
+    let make_comp = |pass: kerf_model::Pass| -> Result<Compositor> {
+        let opts = ComposeOptions {
+            sequence: sequence.map(str::to_owned),
+            pass,
+            hard_edges: pass == kerf_model::Pass::Ids,
+            accel: kerf_compose::Accel::Auto,
+            ..ComposeOptions::default()
+        };
+        Compositor::from_worldsheet(&plan, &opts)
+            .map_err(|e| EngineError::msg(format!("compositor ({}): {e}", pass.name())))
+    };
+
+    let beauty = make_comp(kerf_model::Pass::Picture)?.frame(at, scale);
+    let depth = make_comp(kerf_model::Pass::Depth)?.frame(at, scale);
+    let normals = make_comp(kerf_model::Pass::Normals)?.frame(at, scale);
+    let ids_comp = make_comp(kerf_model::Pass::Ids)?;
+    let ids_frame = ids_comp.frame(at, scale);
+    let motion = make_comp(kerf_model::Pass::Motion)?.frame(at, scale);
+
+    let w = beauty.width;
+    let h = beauty.height;
+    let n = (w as usize).saturating_mul(h as usize);
+    let m = kerf_color::spaces::gamut_matrix(kerf_color::Gamut::Bt709, gamut);
+
+    let mut r_ch = Vec::with_capacity(n);
+    let mut g_ch = Vec::with_capacity(n);
+    let mut b_ch = Vec::with_capacity(n);
+    let mut a_ch = Vec::with_capacity(n);
+    for px in beauty.rgba.as_chunks::<4>().0 {
+        let lin = [
+            srgb_u8_to_linear(px[0]),
+            srgb_u8_to_linear(px[1]),
+            srgb_u8_to_linear(px[2]),
+        ];
+        let dst = kerf_color::spaces::mul_vec(&m, lin);
+        r_ch.push(dst[0] as f32);
+        g_ch.push(dst[1] as f32);
+        b_ch.push(dst[2] as f32);
+        a_ch.push(f32::from(px[3]) / 255.0);
+    }
+
+    let depth_z: Vec<f32> = depth
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| f32::from(px[0]) / 255.0)
+        .collect();
+
+    let mut nx = Vec::with_capacity(n);
+    let mut ny = Vec::with_capacity(n);
+    let mut nz = Vec::with_capacity(n);
+    for px in normals.rgba.as_chunks::<4>().0 {
+        if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+            nx.push(0.0);
+            ny.push(0.0);
+            nz.push(0.0);
+        } else {
+            nx.push((f32::from(px[0]) / 255.0) * 2.0 - 1.0);
+            ny.push((f32::from(px[1]) / 255.0) * 2.0 - 1.0);
+            nz.push((f32::from(px[2]) / 255.0) * 2.0 - 1.0);
+        }
+    }
+
+    let mut id_r = Vec::with_capacity(n);
+    let mut id_g = Vec::with_capacity(n);
+    let mut id_b = Vec::with_capacity(n);
+    for px in ids_frame.rgba.as_chunks::<4>().0 {
+        id_r.push(f32::from(px[0]) / 255.0);
+        id_g.push(f32::from(px[1]) / 255.0);
+        id_b.push(f32::from(px[2]) / 255.0);
+    }
+
+    let mut vx = Vec::with_capacity(n);
+    let mut vy = Vec::with_capacity(n);
+    for px in motion.rgba.as_chunks::<4>().0 {
+        if px[2] == 0 {
+            vx.push(0.0);
+            vy.push(0.0);
+        } else {
+            vx.push((f32::from(px[0]) / 255.0) * 2.0 - 1.0);
+            vy.push((f32::from(px[1]) / 255.0) * 2.0 - 1.0);
+        }
+    }
+
+    let mut img = kerf_interchange::exr::ExrImage::new(w, h, Some(gamut));
+    img.string_attrs
+        .insert("software".to_owned(), "Kerf".to_owned());
+    for (name, data) in [
+        ("R", r_ch),
+        ("G", g_ch),
+        ("B", b_ch),
+        ("A", a_ch),
+        ("depth.Z", depth_z),
+        ("normal.X", nx),
+        ("normal.Y", ny),
+        ("normal.Z", nz),
+        ("id.R", id_r),
+        ("id.G", id_g),
+        ("id.B", id_b),
+        ("velocity.X", vx),
+        ("velocity.Y", vy),
+    ] {
+        img.insert_channel(name, data)
+            .map_err(|e| EngineError::msg(e.to_string()))?;
+    }
+
+    let channels: Vec<String> = img.channels.keys().cloned().collect();
+    let encoded = kerf_interchange::exr::write_exr(&img)
+        .map_err(|e| EngineError::msg(format!("encoding multi-AOV EXR: {e}")))?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let byte_len = encoded.len();
+    std::fs::write(out_path, encoded)?;
+
+    let id_legend: serde_json::Map<String, serde_json::Value> = ids_comp
+        .ids()
+        .into_iter()
+        .map(|(clip_id, rgb)| (clip_id, serde_json::json!(rgb)))
+        .collect();
+
+    Ok(serde_json::json!({
+        "out": out_path,
+        "width": w,
+        "height": h,
+        "bytes": byte_len,
+        "channels": channels,
+        "color_space": img.string_attrs.get("colorSpace"),
+        "ids": id_legend,
+    }))
+}
+
+/// Write `frame` to `path` as a PNG or 32-bit float linear ACEScg OpenEXR (in-process for `.png`
+/// and `.exr` paths with zero subprocess overhead, falling back to FFmpeg only for other image
+/// formats).
 pub fn write_png(frame: &Frame, path: &Path) -> Result<()> {
-    let is_png = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_none_or(|ext| ext.eq_ignore_ascii_case("png"));
+    let ext = path.extension().and_then(|e| e.to_str());
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("exr")) {
+        return write_exr_frame(frame, path, kerf_color::Gamut::AcesCg);
+    }
+    let is_png = ext.is_none_or(|e| e.eq_ignore_ascii_case("png"));
     if is_png {
         use image::codecs::png::{CompressionType, FilterType, PngEncoder};
         use image::{ExtendedColorType, ImageEncoder};
@@ -2170,6 +2369,89 @@ mod tests {
         assert_eq!(
             gpu_report["gpu"], has_gpu,
             "explicit --gpu single frame must run on GPU when a GPU is available"
+        );
+    }
+
+    #[test]
+    fn render_exr_aov_and_exr_still_produce_acescg_multichannel_exr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usda_path = dir.path().join("hero.usda");
+        let geo = kerf_geom::sop::seed_icosphere(0.8, 2).expect("icosphere");
+        let mut stage = kerf_interchange::usd::UsdStage::new("World");
+        stage.children.push(kerf_interchange::usd::UsdPrim::Mesh(
+            kerf_interchange::usd::UsdMesh::from_geo("Orb", geo),
+        ));
+        std::fs::write(&usda_path, kerf_interchange::usd::write_usda(&stage)).expect("write usda");
+
+        let source = format!(
+            "kerf 1\n\
+             project name=\"film_aov\"\n\
+             sequence s1 rate=24 size=160x90 audio=48000\n  \
+               track V1 video\n    \
+                 clip hero gen=mesh@1 at=0f dur=24f\n      \
+                   set file=\"{}\" height=0.8 color=#e06040 z=1.8\n",
+            usda_path.display().to_string().replace('\\', "/")
+        );
+        let project = kerf_lang::parse_document(&source, Catalog::builtin())
+            .expect("parse")
+            .project;
+
+        // 1. Multi-channel 13-AOV ACEScg EXR plate.
+        let aov_path = dir.path().join("plate.exr");
+        let report = render_exr_aov(
+            &project,
+            None,
+            Time::ZERO,
+            1.0,
+            &aov_path,
+            kerf_color::Gamut::AcesCg,
+        )
+        .expect("render_exr_aov");
+        assert_eq!(report["color_space"], "ACEScg");
+        assert_eq!(report["channels"].as_array().unwrap().len(), 13);
+
+        let decoded = kerf_interchange::exr::read_exr(&std::fs::read(&aov_path).unwrap()).unwrap();
+        assert_eq!(decoded.width, 160);
+        assert_eq!(decoded.height, 90);
+        assert_eq!(
+            decoded.chromaticities,
+            Some(kerf_interchange::exr::ExrChromaticities::from_gamut(
+                kerf_color::Gamut::AcesCg
+            ))
+        );
+        assert!(decoded.channels["depth.Z"].iter().any(|&d| d > 0.05));
+        assert!(decoded.channels["normal.Z"]
+            .iter()
+            .any(|&nz| nz.abs() > 0.1));
+        assert!(decoded.channels["R"].iter().any(|&r| r > 0.05));
+
+        // 2. Standard `render_frame_png` with `.exr` extension writes native ACEScg EXR in-process.
+        let still_exr = dir.path().join("still.exr");
+        render_frame_png(
+            &project,
+            &FrameOptions {
+                sequence: None,
+                at: "0f".to_owned(),
+                scale: 1.0,
+                captions: false,
+                frames: 1,
+                sheet: None,
+                pass: kerf_model::Pass::Picture,
+                matte: Vec::new(),
+                gpu: false,
+                out: still_exr.clone(),
+            },
+        )
+        .expect("still exr");
+        let still_decoded =
+            kerf_interchange::exr::read_exr(&std::fs::read(&still_exr).unwrap()).unwrap();
+        assert_eq!(still_decoded.channels.len(), 4);
+        assert_eq!(
+            still_decoded
+                .string_attrs
+                .get("colorSpace")
+                .map(String::as_str),
+            Some("ACEScg")
         );
     }
 }

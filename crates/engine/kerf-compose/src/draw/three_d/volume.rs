@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use kerf_geom::vdb::{intersect_aabb_f32, SparseVolume};
+use kerf_gpu::volume::{SparseVolumeView, VolumeRaymarchParams, VolumeShadeMode};
+use kerf_gpu::Gpu;
 use kerf_interchange::kvdb::{read_kvdb, KvdbArchive};
 
 use super::mesh::Shade;
@@ -206,6 +208,7 @@ pub(super) fn draw_volume(
     (w, h): (usize, usize),
     shade: Shade,
     archive: &KvdbArchive,
+    gpu: Option<&Gpu>,
 ) -> (Image, Vec<f32>, Within) {
     let mut out = Image::new(w, h);
     let mut depth = vec![f32::INFINITY; w * h];
@@ -349,6 +352,128 @@ pub(super) fn draw_volume(
         _ => None,
     };
     let is_depth_pass = matches!(shade, Shade::Near);
+
+    // GPU fast path: offload full 3D sparse DDA raymarching + Z-depth onto `kerf-gpu` when available.
+    if let Some(gpu) = gpu
+        && let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h))
+    {
+        let world_to_vol = [
+            [
+                (inv_space[0][0] * s_local_to_vol) as f32,
+                (inv_space[0][1] * s_local_to_vol) as f32,
+                (inv_space[0][2] * s_local_to_vol) as f32,
+            ],
+            [
+                (-inv_space[1][0] * s_local_to_vol) as f32,
+                (-inv_space[1][1] * s_local_to_vol) as f32,
+                (-inv_space[1][2] * s_local_to_vol) as f32,
+            ],
+            [
+                (-inv_space[2][0] * s_local_to_vol) as f32,
+                (-inv_space[2][1] * s_local_to_vol) as f32,
+                (-inv_space[2][2] * s_local_to_vol) as f32,
+            ],
+        ];
+        let shade_mode = if flat_id.is_some() {
+            VolumeShadeMode::FlatId
+        } else if is_depth_pass {
+            VolumeShadeMode::Depth
+        } else {
+            VolumeShadeMode::Picture
+        };
+        let params = VolumeRaymarchParams {
+            width: wu,
+            height: hu,
+            cam_right: [
+                cam.right[0] as f32,
+                cam.right[1] as f32,
+                cam.right[2] as f32,
+            ],
+            cam_down: [cam.down[0] as f32, cam.down[1] as f32, cam.down[2] as f32],
+            cam_forward: [
+                cam.forward[0] as f32,
+                cam.forward[1] as f32,
+                cam.forward[2] as f32,
+            ],
+            cam_center: [cam.center.0 as f32, cam.center.1 as f32],
+            cam_focal: cam.focal as f32,
+            cam_height: cam.height as f32,
+            near_times_height: (NEAR * cam.height) as f32,
+            eye_vol,
+            world_to_vol,
+            light_dir_vol,
+            key_color,
+            ambient,
+            albedo: smoke_albedo,
+            flat_id: flat_id.unwrap_or([0.0; 3]),
+            shade_mode,
+            micro_step,
+            extinction,
+            phase_g,
+            shadow_steps: 8,
+            blackbody_t0: 850.0,
+            blackbody_scale: 1.8,
+        };
+        let rho_view = SparseVolumeView {
+            dims: [
+                density.dims[0] as u32,
+                density.dims[1] as u32,
+                density.dims[2] as u32,
+            ],
+            block_dims: [
+                density.block_dims[0] as u32,
+                density.block_dims[1] as u32,
+                density.block_dims[2] as u32,
+            ],
+            origin: density.origin,
+            voxel_size: density.voxel_size,
+            block_index: &density.block_index,
+            blocks_flat: density.blocks.as_flattened(),
+        };
+        let temp_view = temperature.map(|tg| SparseVolumeView {
+            dims: [tg.dims[0] as u32, tg.dims[1] as u32, tg.dims[2] as u32],
+            block_dims: [
+                tg.block_dims[0] as u32,
+                tg.block_dims[1] as u32,
+                tg.block_dims[2] as u32,
+            ],
+            origin: tg.origin,
+            voxel_size: tg.voxel_size,
+            block_index: &tg.block_index,
+            blocks_flat: tg.blocks.as_flattened(),
+        });
+        if let Some((gpu_px, gpu_depth)) = gpu.raymarch_sparse_volume(&params, rho_view, temp_view)
+        {
+            let mut x0 = w;
+            let mut y0 = h;
+            let mut x1 = 0usize;
+            let mut y1 = 0usize;
+            for py in 0..h {
+                let row_d = &gpu_depth[py * w..(py + 1) * w];
+                for (px, &d) in row_d.iter().enumerate() {
+                    if d.is_finite() {
+                        x0 = x0.min(px);
+                        x1 = x1.max(px + 1);
+                        y0 = y0.min(py);
+                        y1 = y1.max(py + 1);
+                    }
+                }
+            }
+            let within = if x0 < x1 && y0 < y1 {
+                Within {
+                    columns: x0..x1,
+                    rows: y0..y1,
+                }
+            } else {
+                Within {
+                    columns: 0..0,
+                    rows: 0..0,
+                }
+            };
+            out.px = gpu_px;
+            return (out, gpu_depth, within);
+        }
+    }
 
     let px_rows = out.px.par_chunks_mut(w.max(1) * 4);
     let d_rows = depth.par_chunks_mut(w.max(1));

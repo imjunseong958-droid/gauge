@@ -2512,8 +2512,9 @@ pub(in crate::draw) fn draw(
     placement: &Placement,
     (w, h): (usize, usize),
     shade: Shade,
+    gpu: Option<&kerf_gpu::Gpu>,
 ) -> (Image, Vec<f32>, Within) {
-    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, false, None);
+    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, None, gpu);
     (out, depth, within)
 }
 
@@ -2525,18 +2526,10 @@ pub(in crate::draw) fn draw_with_ink(
     placement: &Placement,
     (w, h): (usize, usize),
     shade: Shade,
-    ink_px: f32,
-    ink_color: [f32; 4],
+    ink: (f32, [f32; 4]),
+    gpu: Option<&kerf_gpu::Gpu>,
 ) -> (Image, Vec<f32>, Within) {
-    let (out, depth, within, _) = draw_inner(
-        scene,
-        plan,
-        placement,
-        (w, h),
-        shade,
-        true,
-        Some((ink_px, ink_color)),
-    );
+    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, Some(ink), gpu);
     (out, depth, within)
 }
 
@@ -2546,14 +2539,15 @@ fn draw_inner(
     placement: &Placement,
     (w, h): (usize, usize),
     shade: Shade,
-    want_normals: bool,
     ink: Option<(f32, [f32; 4])>,
+    gpu: Option<&kerf_gpu::Gpu>,
 ) -> (Image, Vec<f32>, Within, Option<Image>) {
+    let want_normals = ink.is_some();
     if let Some(path) = file_of(&plan.clip)
         && let Ok(Some(archive)) = super::volume::loaded_volume(&path)
     {
         let (img, depth, within) =
-            super::volume::draw_volume(scene, plan, placement, (w, h), shade, &archive);
+            super::volume::draw_volume(scene, plan, placement, (w, h), shade, &archive, gpu);
         return (img, depth, within, None);
     }
     let (mesh, space, points) = at_moment(scene, plan, placement);

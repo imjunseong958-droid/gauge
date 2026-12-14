@@ -1,27 +1,36 @@
 # Industrial Kerf
 
-Industrial Kerf is a native, code-first, agent-driven video editor built in Rust
-([GPUI](https://www.gpui.rs) desktop UI, local `kerfd` daemon, and 3-tool MCP
-server).
+> **Ultimate Goal — Infinite Physically Grounded Reality for Cinema & Physical AI**
+>
+> Industrial Kerf combines a **high-precision, Houdini-grade deterministic 4D physics & procedural engine** with **open neural solver hooks** (so future learned physics solvers can accelerate simulation without breaking physical laws) and **open generative/diffusion model hooks** (so evolving video/image diffusion models deliver photorealistic appearance).
+>
+> Autonomous agents orchestrate everything at the right level of fidelity—fast timeline editing when full simulation isn't needed, full continuum/rigid/cloth/fluid physics when precision matters—to both **produce film-grade cinema** and **generate infinite, physically grounded, multi-AOV 4D training data for Physical AI, robotics, and embodied world models**.
+
+Industrial Kerf is a native, code-first, agent-driven 4D world, physics, and video engine built in Rust ([GPUI](https://www.gpui.rs) desktop UI, local `kerfd` daemon, and 3-tool MCP server).
 
 ## Architecture
 
 - **Frontend (`kpy` Python SDK + 3-tool MCP)**: Agents and scripts author
-  everything—timeline time-axis edits, 3D `.glb` scenes (`Scene3D`), 4D `World`
-  scenes, custom kernels & `.cube` LUTs, Rust solvers (`kpy.solve`), and
-  Posterior v2 (`.kpb2`)—in Python with the bundled [`kpy`](sdk/python/kpy) SDK,
-  compiled into atomic CAS-backed transactions.
-- **Declarative IR (`project.kerf` & `.kerfpreset` v2 + `kerfd`)**: `kerfd`
-  (started on demand, one per project) owns revisions, proposals, diffs, and
-  atomic undo. Projects are plain text for Git merging (`kerf new`, `kerf sync`),
-  and `.kerfpreset` v2 (`kerf preset 2`) bundles typed `param` overrides, named
-  kernels, and SHA-256 verified binary assets (`.glb`, `.cube`) that anyone can
-  reapply without Python.
-- **5+2 Unified Engine (Rust + WGSL/OpenCL/CPU)**: Compiles the full spacetime
+  everything—timeline time-axis edits, Houdini-style procedural SOP/VDB/Wrangle
+  geometry (`kpy.Geo`), declarative DOP physics (`kpy.sim`: RBD Voronoi Fracture,
+  IPC cloth, Pyro/Smoke fluid, unified MLS-MPM/APIC liquid/elastic/snow, and
+  bi-level differentiable 4D inverse design), 3D/4D scenes (`Scene3D`, `World`),
+  custom kernels & `.cube` LUTs, Rust solvers (`kpy.solve`), and Posterior v2
+  (`.kpb2`)—in Python with the bundled [`kpy`](sdk/python/kpy) SDK, compiled
+  into atomic CAS-backed transactions.
+- **Declarative IR & Film Interchange (`project.kerf`, `.kerfpreset` v2, `.usda`, `.exr`, `.kvdb`, `kerfd`)**:
+  `kerfd` (started on demand, one per project) owns revisions, proposals, diffs,
+  and atomic undo. Projects are plain text for Git merging (`kerf new`, `kerf sync`),
+  and pure-Rust film interchange supports OpenUSD (`.usda` animated scenes),
+  ACEScg 32-bit multi-AOV OpenEXR (`.exr`), and lossless sparse $8^3$ volumetric
+  archives (`.kvdb`).
+- **Unified 4D Engine (Rust + WGSL/OpenCL/CPU)**: Compiles the full spacetime
   worldsheet (cuts, transitions, speed ramps, rich-text `title@1`, 27 blend
-  modes, `aux` track mattes, 3D/4D, linear-light color, and Rust audio) with
-  Merkle-DAG incremental caching and fast proxy staging previews. FFmpeg/ffprobe
-  are used as controlled sidecars for decode/encode/probe.
+  modes, `aux` track mattes, 3D meshes, sparse `.kvdb`/`.usda` volumes with
+  exact Z-buffer occlusion, linear-light/ACEScg color, and Rust audio) with
+  Merkle-DAG incremental caching and open hooks for learned physics optimizers
+  (`kerf-oracle`) and external generative/neural renderers (`kerf-generate-api`).
+  FFmpeg/ffprobe are used as controlled sidecars for decode/encode/probe.
 
 ## Build and run
 

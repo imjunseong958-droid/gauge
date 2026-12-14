@@ -5800,6 +5800,24 @@ fn kvdb_usda_volume_renders_in_compositor_with_mesh_z_occlusion() {
         center_back[0] > center_front[0] + 20,
         "volume in front of rear box must add warm fire/smoke radiance: front={center_front:?}, back={center_back:?}"
     );
+
+    // 3. When a GPU is available, verify GPU sparse volume raymarcher matches CPU reference.
+    if kerf_gpu::shared().is_some() {
+        let gpu_solo = render_project_pass(dir.path(), solo, Pass::Picture, Accel::Always);
+        assert_eq!(gpu_solo.rgba.len(), vol_only.rgba.len());
+        let mut sum_diff = 0u64;
+        let mut most = 0u8;
+        for (&a, &b) in gpu_solo.rgba.iter().zip(&vol_only.rgba) {
+            let d = a.abs_diff(b);
+            sum_diff += u64::from(d);
+            most = most.max(d);
+        }
+        let mean = sum_diff as f64 / gpu_solo.rgba.len().max(1) as f64;
+        assert!(
+            mean < 1.5 && most <= 8,
+            "GPU sparse volume raymarcher diverged from CPU reference: mean={mean:.3} max={most}"
+        );
+    }
 }
 
 #[test]

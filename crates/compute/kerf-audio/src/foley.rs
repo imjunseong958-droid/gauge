@@ -10,11 +10,12 @@
 //! `.wav` writer for multimodal datasets and film foley stems.
 
 use kerf_model::Time;
+use serde::{Deserialize, Serialize};
 
 use crate::{sample_of, CHANNELS, RATE};
 
 /// One resonant vibrational mode `(frequency_hz, decay_rate_per_sec, relative_gain)`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModalMode {
     pub freq_hz: f64,
     pub decay_rate: f64,
@@ -22,7 +23,8 @@ pub struct ModalMode {
 }
 
 /// Physical material modal profile for impact and friction synthesis.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ModalMaterial {
     Concrete,
     Metal,
@@ -150,26 +152,51 @@ impl ModalMaterial {
 }
 
 /// Physics-timestamped acoustic event synthesized by [`synthesize_foley`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FoleyEvent {
     /// Instantaneous impact or fracture crack excited by impulse magnitude `impulse` (N·s).
     Impact {
+        #[serde(with = "time_secs_serde")]
         time: Time,
         impulse: f64,
+        #[serde(default)]
         position: [f64; 3],
         material: ModalMaterial,
         /// Optional pitch multiplier (e.g. smaller fracture shards ring higher).
+        #[serde(default = "default_pitch_scale")]
         pitch_scale: f64,
     },
     /// Continuous scraping / sliding friction burst over `duration_sec`.
     Friction {
+        #[serde(with = "time_secs_serde")]
         time: Time,
         duration_sec: f64,
         normal_force: f64,
         slip_speed: f64,
+        #[serde(default)]
         position: [f64; 3],
         material: ModalMaterial,
     },
+}
+
+fn default_pitch_scale() -> f64 {
+    1.0
+}
+
+mod time_secs_serde {
+    use kerf_model::Time;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(t: &Time, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_f64(t.seconds())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Time, D::Error> {
+        let secs = f64::deserialize(d)?;
+        Time::from_seconds(secs.max(0.0))
+            .ok_or_else(|| serde::de::Error::custom("invalid foley timestamp"))
+    }
 }
 
 /// Listener pose & reference gain configuration for stereo foley synthesis.

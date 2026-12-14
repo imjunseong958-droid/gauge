@@ -646,3 +646,107 @@ sequence inner rate=24 size=64x36 audio=48000
         "the nested sequence's media is read by one mix"
     );
 }
+
+/// Parallel routing DAG with asymmetric lookahead latencies (direct path latency 0 + aux bus
+/// carrying `audio.limiter` with non-zero lookahead) must align BOTH paths to the exact same
+/// sample via Leiserson–Saxe longest-path retiming (`DelayFifo` edge slack).
+#[test]
+fn parallel_aux_send_dag_aligns_direct_and_delayed_bus_to_exact_sample() {
+    let impulse_sample = 2048usize;
+    let total_frames = 8192usize;
+    let mut impulse = vec![0.0f32; total_frames * 2];
+    // Below limiter threshold (-1 dBFS ≈ 0.891) so limiter acts as a pure unity-gain lookahead
+    // delay line without altering amplitude.
+    impulse[impulse_sample * 2] = 0.25;
+    impulse[impulse_sample * 2 + 1] = 0.25;
+    let lib = library(&[("a", impulse)]);
+
+    let doc = "\
+sequence s1 rate=24 size=64x36 audio=48000
+  bus aux_lim
+    fx audio.limiter limit_db=-1 release_ms=50
+  track A1 audio
+    send aux_lim level=0
+    clip c1 media=a src=0s at=0s dur=1s
+";
+    let proj = project(doc);
+    let prog = program(&proj);
+    let mut mixer = Mixer::new(&prog, lib.clone(), 0);
+    assert!(
+        mixer.pdc_latency_samples() > 0,
+        "aux bus limiter must report positive lookahead PDC latency"
+    );
+    let mut out = vec![0.0f32; total_frames * 2];
+    mixer.pull(&mut out);
+
+    // Direct (0.25) + latency-compensated aux_lim (0.25) must constructively sum to 0.50 on
+    // the exact sample `impulse_sample`, with zero smeared twin peak elsewhere.
+    let peak_l = out[impulse_sample * 2];
+    let peak_r = out[impulse_sample * 2 + 1];
+    assert!(
+        (peak_l - 0.5).abs() < 1e-4 && (peak_r - 0.5).abs() < 1e-4,
+        "expected constructive aligned sum 0.5 at sample {impulse_sample}, got ({peak_l}, {peak_r})"
+    );
+    for f in 0..total_frames {
+        if f != impulse_sample {
+            assert!(
+                out[f * 2].abs() < 1e-5 && out[f * 2 + 1].abs() < 1e-5,
+                "uncompensated twin impulse leaked at sample {f}: ({}, {})",
+                out[f * 2],
+                out[f * 2 + 1]
+            );
+        }
+    }
+}
+
+/// Unified DAG carrying `tempo`, pre/post aux sends, track insert FX, `audio.midi`, `audio.sfx`,
+/// `audio.foley`, and `audio.plugin` must be bit-for-bit chunk-size invariant across arbitrary
+/// block cuts and round-trip cleanly from `DawProject` -> `.kerf` text.
+#[test]
+fn unified_midi_sfx_foley_plugin_dag_is_chunk_size_invariant() {
+    let notes_json = r#"{"notes":[{"beat":0.0,"duration_beats":1.0,"pitch":60,"velocity":100,"channel":0},{"beat":0.5,"duration_beats":0.75,"pitch":67,"velocity":92,"channel":0}]}"#;
+    let doc = format!(
+        "\
+sequence s1 rate=24 size=64x36 audio=48000
+  tempo bpm=120
+  bus master
+    fx audio.limiter limit_db=-2 release_ms=60
+  bus tape to=master gain=-3
+    fx audio.plugin plugin=\"builtin.tape_channel\" mix=0.8
+  track A1 audio bus=master gain=-2 pan=-0.2
+    fx audio.eq3 low=1 mid=0 high=2
+    send tape level=-6 pre=true
+    clip m1 gen=audio.midi@1 at=0s dur=1s
+      set plugin=\"builtin.felt_piano\" notes={notes_json:?}
+  track A2 audio bus=master gain=-4
+    send tape level=-9
+    clip sfx1 gen=audio.sfx@1 at=0s dur=1s
+      set kind=riser intensity=0.6
+  track A3 audio bus=master gain=-3
+    clip f1 gen=audio.foley@1 at=0s dur=1s
+      set material=metal scale=0.9
+"
+    );
+    let proj = project(&doc);
+    let prog = program(&proj);
+    let frames = RATE as usize / 2;
+    let whole = prog.render(sources(), 0, frames);
+    assert!(
+        rms(whole.iter().copied()) > 0.01,
+        "unified MIDI+SFX+Foley+Plugin DAG must emit audible stereo signal"
+    );
+    for block in [1usize, 13, 257, 1024] {
+        let mut mixer = Mixer::new(&prog, sources(), 0);
+        let mut cut = Vec::with_capacity(whole.len());
+        while cut.len() < whole.len() {
+            let n = block.min((whole.len() - cut.len()) / 2);
+            let mut buf = vec![0.0f32; n * 2];
+            mixer.pull(&mut buf);
+            cut.extend_from_slice(&buf);
+        }
+        assert_eq!(
+            whole, cut,
+            "unified audio DAG diverged at block size {block}"
+        );
+    }
+}

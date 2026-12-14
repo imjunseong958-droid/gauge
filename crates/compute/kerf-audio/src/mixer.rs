@@ -1,18 +1,26 @@
-//! A program played: a tree of nodes, each pulled block by block for the samples after the last.
+//! A program played: a topological streaming audio DAG pulled block by block from any sample on.
 //!
-//! The mix is the sum of what feeds it, a bus the sum of what feeds it through its effects, gain,
-//! and pan, a track the sum of its clips, and a clip its source through its speed, gain, pan,
-//! effects, and crossfades. Every bus has one place it feeds, so the graph is a tree and each
-//! node is pulled by one other, in order: what a node holds (its effects' state, its grains, a
-//! nested sequence's own mixer) is all it needs to carry on, wherever a block starts.
+//! Tracks (with clip-level sources — decoded media, nested sequences, MIDI/CLAP/VST3/NKS
+//! instruments, native procedural SFX, and physics modal foley — plus track insert effects and
+//! fader/pan) route into primary buses and parallel auxiliary sends (`pre_fader` or `post_fader`).
 //!
-//! A node whose effects look ahead reads what feeds it that much ahead: it is primed with that
-//! many samples when it starts, whose output (before its start) it lets go.
+//! **Exact Longest-Path Plugin Delay Compensation (DAG Retiming):**
+//! Every node computes its downstream lookahead advance $A(u) = \max_{(u \to v)} (A(v) + d(v))$
+//! in reverse topological order (Master has $A = 0, d = 0$). Each edge $(u \to v)$ carries an
+//! exact FIFO slack delay $\Delta(u \to v) = A(u) - (A(v) + d(v)) \ge 0$ (zero-allocated when
+//! $\Delta = 0$). Priming once in topological order aligns every serial and parallel path to
+//! sample 0 with strict chunk-size invariance and $O(\text{block})$ streaming memory.
 
 use crate::curve::{amplitude, number, pan};
+use crate::foley::synthesize_foley;
 use crate::fx::Chain;
-use crate::program::{Program, SeqPlan, SourcePlan, VoicePlan};
-use crate::source::{Library, Reader};
+use crate::midi::ScheduledMidiEvent;
+use crate::plugin::{PluginInstance, PluginMidiEvent, DEFAULT_PLUGIN_BLOCK_FRAMES};
+use crate::program::{
+    FoleyVoicePlan, MidiVoicePlan, Program, SendPlan, SeqPlan, SfxVoicePlan, SourcePlan, VoicePlan,
+};
+use crate::sfx::synthesize_sfx;
+use crate::source::{copy_from, Library, Reader};
 use crate::stretch::{Input, Stretch, HOP, WINDOW};
 use crate::{sample_of, time_of, CHANNELS, RATE};
 use kerf_model::{Param, Time, Value};
@@ -45,6 +53,11 @@ impl Mixer {
     pub fn position(&self) -> i64 {
         self.root.cursor
     }
+
+    /// Maximum lookahead PDC latency (in samples) across the sequence's routing DAG.
+    pub fn pdc_latency_samples(&self) -> usize {
+        self.root.max_pdc_samples()
+    }
 }
 
 impl Program {
@@ -53,88 +66,6 @@ impl Program {
         let mut out = vec![0.0; frames * CHANNELS];
         Mixer::new(self, library, from).pull(&mut out);
         out
-    }
-}
-
-/// What feeds the mix or a bus.
-enum Node {
-    Track(TrackNode),
-    Bus(BusNode),
-}
-
-impl Node {
-    /// The next frames of this node into `out`, replacing what it held.
-    fn pull(&mut self, out: &mut [f32]) {
-        match self {
-            Self::Track(track) => track.pull(out),
-            Self::Bus(bus) => bus.pull(out),
-        }
-    }
-}
-
-/// The nodes that feed bus `to` (the mix when `None`) of `plan`, starting at `at`.
-fn feeding(
-    plan: &Arc<SeqPlan>,
-    library: &Arc<dyn Library>,
-    to: Option<usize>,
-    at: i64,
-    seen: &mut Vec<usize>,
-    held: &Weak<Held>,
-) -> Vec<Node> {
-    let mut nodes = Vec::new();
-    for (index, track) in plan.tracks.iter().enumerate() {
-        if track.to == to {
-            nodes.push(Node::Track(TrackNode::new(
-                plan.clone(),
-                index,
-                library.clone(),
-                at,
-                held.clone(),
-            )));
-        }
-    }
-    for (index, bus) in plan.buses.iter().enumerate() {
-        // A bus fed by one it feeds is heard by neither.
-        if bus.to == to && !seen.contains(&index) {
-            seen.push(index);
-            let children = feeding(plan, library, Some(index), at, seen, held);
-            nodes.push(Node::Bus(BusNode::new(plan.clone(), index, children, at)));
-        }
-    }
-    nodes
-}
-
-/// A sequence's mix.
-struct SeqNode {
-    cursor: i64,
-    inputs: Vec<Node>,
-    scratch: Vec<f32>,
-}
-
-impl SeqNode {
-    fn new(plan: Arc<SeqPlan>, library: Arc<dyn Library>, at: i64, held: &Weak<Held>) -> Self {
-        Self {
-            inputs: feeding(&plan, &library, None, at, &mut Vec::new(), held),
-            cursor: at,
-            scratch: Vec::new(),
-        }
-    }
-
-    fn pull(&mut self, out: &mut [f32]) {
-        out.fill(0.0);
-        sum(&mut self.inputs, out, &mut self.scratch);
-        self.cursor += (out.len() / CHANNELS) as i64;
-    }
-}
-
-/// `out` plus what each of `inputs` gives for as many frames.
-fn sum(inputs: &mut [Node], out: &mut [f32], scratch: &mut Vec<f32>) {
-    scratch.resize(out.len(), 0.0);
-    for input in inputs {
-        input.pull(scratch);
-        for (into, sample) in out.iter_mut().zip(scratch.iter()) {
-            *into += *sample;
-        }
     }
 }
 
@@ -192,56 +123,485 @@ fn level(frames: &mut [f32], at: i64, origin: Time, gain: &Param, pan_param: &Pa
     }
 }
 
-/// A bus: what feeds it, summed, through its effects, gain, and pan.
-struct BusNode {
-    plan: Arc<SeqPlan>,
-    index: usize,
-    inputs: Vec<Node>,
-    chain: Chain,
-    /// The sample its next output frame plays at; its inputs are `latency` ahead.
-    cursor: i64,
-    primed: bool,
-    scratch: Vec<f32>,
+/// Scale `src` by a send level parameter (in dB, keyed from sequence start) at sample `at` into `dst`.
+fn scale_send(src: &[f32], at: i64, level_param: &Param, dst: &mut Vec<f32>) {
+    dst.resize(src.len(), 0.0);
+    match level_param {
+        Param::Static(Value::Number(db)) => {
+            let factor = gain_of(*db) as f32;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d = s * factor;
+            }
+        }
+        Param::Static(_) => dst.copy_from_slice(src),
+        param => {
+            for (index, (d, s)) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0.iter())
+                .enumerate()
+            {
+                let factor = gain_of(number(param, time_of(at + index as i64), 0.0)) as f32;
+                d[0] = s[0] * factor;
+                d[1] = s[1] * factor;
+            }
+        }
+    }
 }
 
-impl BusNode {
-    fn new(plan: Arc<SeqPlan>, index: usize, inputs: Vec<Node>, at: i64) -> Self {
-        // A bus's parameters are keyed from its sequence's start.
-        let chain = Chain::new(&plan.buses[index].effects, Time::ZERO);
+/// Interleaved stereo ring buffer realizing exact edge slack delay $\Delta(u \to v)$ for DAG PDC.
+struct DelayFifo {
+    delay_frames: usize,
+    buf: Vec<f32>,
+    pos: usize,
+}
+
+impl DelayFifo {
+    fn new(delay_frames: usize) -> Self {
+        Self {
+            delay_frames,
+            buf: vec![0.0; delay_frames * CHANNELS],
+            pos: 0,
+        }
+    }
+
+    /// Pre-load exact `delay_frames` frames from topological priming.
+    fn load_prime(&mut self, frames: &[f32]) {
+        if self.delay_frames == 0 {
+            return;
+        }
+        let need = self.delay_frames * CHANNELS;
+        debug_assert_eq!(frames.len(), need);
+        self.buf.copy_from_slice(frames);
+        self.pos = 0;
+    }
+
+    /// Push `input` frames through the delay line and accumulate the delayed output into `dst`.
+    fn push_add(&mut self, input: &[f32], dst: &mut [f32]) {
+        if self.delay_frames == 0 {
+            for (d, &s) in dst.iter_mut().zip(input.iter()) {
+                *d += s;
+            }
+            return;
+        }
+        let n = input.len() / CHANNELS;
+        for i in 0..n {
+            let slot = self.pos * CHANNELS;
+            let idx = i * CHANNELS;
+            dst[idx] += self.buf[slot];
+            dst[idx + 1] += self.buf[slot + 1];
+            self.buf[slot] = input[idx];
+            self.buf[slot + 1] = input[idx + 1];
+            self.pos += 1;
+            if self.pos == self.delay_frames {
+                self.pos = 0;
+            }
+        }
+    }
+}
+
+/// Target of a routed audio edge inside a [`SeqNode`] DAG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeTarget {
+    Bus(usize),
+    Master,
+}
+
+/// One outgoing audio edge (primary routing or auxiliary send) with its exact PDC slack FIFO.
+struct RoutedEdge {
+    target: EdgeTarget,
+    send: Option<SendPlan>,
+    fifo: DelayFifo,
+    /// Number of initial prime frames routed directly into target's prime accumulator.
+    target_prime_frames: usize,
+}
+
+struct BusState {
+    chain: Chain,
+    latency: usize,
+    advance: usize,
+    edges: Vec<RoutedEdge>,
+    accum: Vec<f32>,
+}
+
+struct TrackState {
+    node: TrackNode,
+    advance: usize,
+    edges: Vec<RoutedEdge>,
+}
+
+/// A sequence's streaming audio DAG with topological longest-path PDC.
+struct SeqNode {
+    plan: Arc<SeqPlan>,
+    cursor: i64,
+    primed: bool,
+    tracks: Vec<TrackState>,
+    buses: Vec<BusState>,
+    pre_scratch: Vec<f32>,
+    send_scratch: Vec<f32>,
+}
+
+impl SeqNode {
+    fn new(plan: Arc<SeqPlan>, library: Arc<dyn Library>, at: i64, held: &Weak<Held>) -> Self {
+        let nb = plan.buses.len();
+        let mut bus_chains: Vec<Chain> = plan
+            .buses
+            .iter()
+            .map(|b| Chain::new(&b.effects, Time::ZERO))
+            .collect();
+        let bus_latencies: Vec<usize> = bus_chains.iter().map(Chain::latency).collect();
+
+        // Reverse topological pass: compute downstream lookahead advance A(b) for every bus.
+        // Master has A = 0, d = 0.
+        let mut bus_advance = vec![0usize; nb];
+        for b in (0..nb).rev() {
+            let mut adv = 0usize;
+            if let Some(to) = plan.buses[b].to {
+                if to < nb {
+                    adv = adv.max(bus_advance[to] + bus_latencies[to]);
+                }
+            }
+            for s in &plan.buses[b].sends {
+                if s.bus < nb {
+                    adv = adv.max(bus_advance[s.bus] + bus_latencies[s.bus]);
+                }
+            }
+            bus_advance[b] = adv;
+        }
+
+        let make_edges = |to: Option<usize>, sends: &[SendPlan], src_advance: usize| {
+            let mut edges = Vec::with_capacity(1 + sends.len());
+            match to {
+                None => {
+                    edges.push(RoutedEdge {
+                        target: EdgeTarget::Master,
+                        send: None,
+                        fifo: DelayFifo::new(src_advance),
+                        target_prime_frames: 0,
+                    });
+                }
+                Some(b) if b < nb => {
+                    let target_prime = bus_advance[b] + bus_latencies[b];
+                    let slack = src_advance.saturating_sub(target_prime);
+                    edges.push(RoutedEdge {
+                        target: EdgeTarget::Bus(b),
+                        send: None,
+                        fifo: DelayFifo::new(slack),
+                        target_prime_frames: target_prime,
+                    });
+                }
+                Some(_) => {}
+            }
+            for s in sends {
+                if s.bus < nb {
+                    let target_prime = bus_advance[s.bus] + bus_latencies[s.bus];
+                    let slack = src_advance.saturating_sub(target_prime);
+                    edges.push(RoutedEdge {
+                        target: EdgeTarget::Bus(s.bus),
+                        send: Some(s.clone()),
+                        fifo: DelayFifo::new(slack),
+                        target_prime_frames: target_prime,
+                    });
+                }
+            }
+            edges
+        };
+
+        let mut buses = Vec::with_capacity(nb);
+        for (b, chain) in bus_chains.drain(..).enumerate() {
+            let edges = make_edges(plan.buses[b].to, &plan.buses[b].sends, bus_advance[b]);
+            buses.push(BusState {
+                chain,
+                latency: bus_latencies[b],
+                advance: bus_advance[b],
+                edges,
+                accum: Vec::new(),
+            });
+        }
+
+        let mut tracks = Vec::with_capacity(plan.tracks.len());
+        for (idx, track_plan) in plan.tracks.iter().enumerate() {
+            let mut adv = 0usize;
+            if let Some(to) = track_plan.to {
+                if to < nb {
+                    adv = adv.max(bus_advance[to] + bus_latencies[to]);
+                }
+            }
+            for s in &track_plan.sends {
+                if s.bus < nb {
+                    adv = adv.max(bus_advance[s.bus] + bus_latencies[s.bus]);
+                }
+            }
+            let edges = make_edges(track_plan.to, &track_plan.sends, adv);
+            tracks.push(TrackState {
+                node: TrackNode::new(plan.clone(), idx, library.clone(), at, held.clone()),
+                advance: adv,
+                edges,
+            });
+        }
+
         Self {
             plan,
-            index,
-            inputs,
-            chain,
             cursor: at,
             primed: false,
-            scratch: Vec::new(),
+            tracks,
+            buses,
+            pre_scratch: Vec::new(),
+            send_scratch: Vec::new(),
+        }
+    }
+
+    fn max_pdc_samples(&self) -> usize {
+        let mut max_lat = 0usize;
+        for tr in &self.tracks {
+            max_lat = max_lat.max(tr.advance + tr.node.chain.latency());
+        }
+        for bus in &self.buses {
+            max_lat = max_lat.max(bus.advance + bus.latency);
+        }
+        max_lat
+    }
+
+    /// Topological DAG priming so every bus FX lookahead and edge slack FIFO is loaded once at
+    /// `self.cursor`, aligning all serial and parallel paths to sample 0.
+    fn prime(&mut self) {
+        if self.primed {
+            return;
+        }
+        self.primed = true;
+        let nb = self.buses.len();
+        let mut bus_prime: Vec<Vec<f32>> = self
+            .buses
+            .iter()
+            .map(|b| vec![0.0; (b.advance + b.latency) * CHANNELS])
+            .collect();
+
+        let route_prime = |edges: &mut [RoutedEdge],
+                           pre: &[f32],
+                           post: &[f32],
+                           at: i64,
+                           send_scratch: &mut Vec<f32>,
+                           bus_prime: &mut [Vec<f32>]| {
+            for edge in edges {
+                let src_slice: &[f32] = match &edge.send {
+                    Some(send) => {
+                        let base = if send.pre_fader { pre } else { post };
+                        scale_send(base, at, &send.level, send_scratch);
+                        send_scratch.as_slice()
+                    }
+                    None => post,
+                };
+                let head_samples = edge.target_prime_frames * CHANNELS;
+                if let EdgeTarget::Bus(b) = edge.target
+                    && head_samples > 0
+                {
+                    let dst = &mut bus_prime[b];
+                    let n = head_samples.min(src_slice.len()).min(dst.len());
+                    for (d, &s) in dst[..n].iter_mut().zip(&src_slice[..n]) {
+                        *d += s;
+                    }
+                }
+                if edge.fifo.delay_frames > 0 {
+                    let tail_end = head_samples + edge.fifo.delay_frames * CHANNELS;
+                    if tail_end <= src_slice.len() {
+                        edge.fifo.load_prime(&src_slice[head_samples..tail_end]);
+                    }
+                }
+            }
+        };
+
+        // 1. Prime every track for its downstream lookahead advance `tr.advance`.
+        for (t_idx, tr) in self.tracks.iter_mut().enumerate() {
+            if tr.advance == 0 {
+                continue;
+            }
+            let n_samples = tr.advance * CHANNELS;
+            self.pre_scratch.resize(n_samples, 0.0);
+            tr.node.pull_pre_fader(&mut self.pre_scratch);
+            let mut post = self.pre_scratch.clone();
+            let tp = &self.plan.tracks[t_idx];
+            level(&mut post, self.cursor, Time::ZERO, &tp.gain, &tp.pan);
+            route_prime(
+                &mut tr.edges,
+                &self.pre_scratch,
+                &post,
+                self.cursor,
+                &mut self.send_scratch,
+                &mut bus_prime,
+            );
+        }
+
+        // 2. Prime every bus in topological order (`0..nb`).
+        for b in 0..nb {
+            let need = self.buses[b].advance + self.buses[b].latency;
+            if need == 0 {
+                continue;
+            }
+            let mut buf = std::mem::take(&mut bus_prime[b]);
+            if !self.buses[b].chain.is_empty() {
+                self.buses[b].chain.run(&mut buf, self.cursor);
+            }
+            let drop_samples = self.buses[b].latency * CHANNELS;
+            let pre_valid = &buf[drop_samples..];
+            if !pre_valid.is_empty() {
+                let mut post = pre_valid.to_vec();
+                let bp = &self.plan.buses[b];
+                level(&mut post, self.cursor, Time::ZERO, &bp.gain, &bp.pan);
+                route_prime(
+                    &mut self.buses[b].edges,
+                    pre_valid,
+                    &post,
+                    self.cursor,
+                    &mut self.send_scratch,
+                    &mut bus_prime,
+                );
+            }
         }
     }
 
     fn pull(&mut self, out: &mut [f32]) {
-        let latency = self.chain.latency() as i64;
         if !self.primed {
-            self.primed = true;
-            if latency > 0 {
-                let mut ahead = vec![0.0; latency as usize * CHANNELS];
-                sum(&mut self.inputs, &mut ahead, &mut self.scratch);
-                self.chain.run(&mut ahead, self.cursor);
-            }
+            self.prime();
         }
         out.fill(0.0);
-        sum(&mut self.inputs, out, &mut self.scratch);
-        if !self.chain.is_empty() {
-            self.chain.run(out, self.cursor + latency);
+        let n_samples = out.len();
+        let frames = (n_samples / CHANNELS) as i64;
+        for bus in &mut self.buses {
+            bus.accum.resize(n_samples, 0.0);
+            bus.accum.fill(0.0);
         }
-        let plan = self.plan.clone();
-        let bus = &plan.buses[self.index];
-        level(out, self.cursor, Time::ZERO, &bus.gain, &bus.pan);
-        self.cursor += (out.len() / CHANNELS) as i64;
+
+        // 1. Pull every track once, route pre-fader sends, apply track fader/pan, route post/main.
+        for (t_idx, tr) in self.tracks.iter_mut().enumerate() {
+            self.pre_scratch.resize(n_samples, 0.0);
+            let t_at = self.cursor + tr.advance as i64;
+            tr.node.pull_pre_fader(&mut self.pre_scratch);
+
+            let has_pre = tr
+                .edges
+                .iter()
+                .any(|e| e.send.as_ref().is_some_and(|s| s.pre_fader));
+            if has_pre {
+                for edge in &mut tr.edges {
+                    if let Some(send) = &edge.send
+                        && send.pre_fader
+                    {
+                        scale_send(&self.pre_scratch, t_at, &send.level, &mut self.send_scratch);
+                        match edge.target {
+                            EdgeTarget::Bus(b) => {
+                                edge.fifo
+                                    .push_add(&self.send_scratch, &mut self.buses[b].accum);
+                            }
+                            EdgeTarget::Master => {
+                                edge.fifo.push_add(&self.send_scratch, out);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let tp = &self.plan.tracks[t_idx];
+            level(&mut self.pre_scratch, t_at, Time::ZERO, &tp.gain, &tp.pan);
+
+            for edge in &mut tr.edges {
+                match &edge.send {
+                    Some(send) if send.pre_fader => {}
+                    Some(send) => {
+                        scale_send(&self.pre_scratch, t_at, &send.level, &mut self.send_scratch);
+                        match edge.target {
+                            EdgeTarget::Bus(b) => {
+                                edge.fifo
+                                    .push_add(&self.send_scratch, &mut self.buses[b].accum);
+                            }
+                            EdgeTarget::Master => {
+                                edge.fifo.push_add(&self.send_scratch, out);
+                            }
+                        }
+                    }
+                    None => match edge.target {
+                        EdgeTarget::Bus(b) => {
+                            edge.fifo
+                                .push_add(&self.pre_scratch, &mut self.buses[b].accum);
+                        }
+                        EdgeTarget::Master => {
+                            edge.fifo.push_add(&self.pre_scratch, out);
+                        }
+                    },
+                }
+            }
+        }
+
+        // 2. Process every bus in topological order (`0..nb`).
+        let nb = self.buses.len();
+        for b in 0..nb {
+            let mut buf = std::mem::take(&mut self.buses[b].accum);
+            let b_out_at = self.cursor + self.buses[b].advance as i64;
+            let b_fx_at = b_out_at + self.buses[b].latency as i64;
+            if !self.buses[b].chain.is_empty() {
+                self.buses[b].chain.run(&mut buf, b_fx_at);
+            }
+            let mut edges = std::mem::take(&mut self.buses[b].edges);
+            let has_pre = edges
+                .iter()
+                .any(|e| e.send.as_ref().is_some_and(|s| s.pre_fader));
+            if has_pre {
+                for edge in &mut edges {
+                    if let Some(send) = &edge.send
+                        && send.pre_fader
+                    {
+                        scale_send(&buf, b_out_at, &send.level, &mut self.send_scratch);
+                        match edge.target {
+                            EdgeTarget::Bus(dst_b) => {
+                                edge.fifo
+                                    .push_add(&self.send_scratch, &mut self.buses[dst_b].accum);
+                            }
+                            EdgeTarget::Master => {
+                                edge.fifo.push_add(&self.send_scratch, out);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let bp = &self.plan.buses[b];
+            level(&mut buf, b_out_at, Time::ZERO, &bp.gain, &bp.pan);
+
+            for edge in &mut edges {
+                match &edge.send {
+                    Some(send) if send.pre_fader => {}
+                    Some(send) => {
+                        scale_send(&buf, b_out_at, &send.level, &mut self.send_scratch);
+                        match edge.target {
+                            EdgeTarget::Bus(dst_b) => {
+                                edge.fifo
+                                    .push_add(&self.send_scratch, &mut self.buses[dst_b].accum);
+                            }
+                            EdgeTarget::Master => {
+                                edge.fifo.push_add(&self.send_scratch, out);
+                            }
+                        }
+                    }
+                    None => match edge.target {
+                        EdgeTarget::Bus(dst_b) => {
+                            edge.fifo.push_add(&buf, &mut self.buses[dst_b].accum);
+                        }
+                        EdgeTarget::Master => {
+                            edge.fifo.push_add(&buf, out);
+                        }
+                    },
+                }
+            }
+            self.buses[b].edges = edges;
+            self.buses[b].accum = buf;
+        }
+
+        self.cursor += frames;
     }
 }
 
-/// A track: its clips, each while it is heard.
+/// A track: its clips summed, then through its optional track-level insert FX chain (latency-
+/// compensated so output sample `k` is always aligned to timeline sample `k`).
 struct TrackNode {
     plan: Arc<SeqPlan>,
     index: usize,
@@ -249,6 +609,11 @@ struct TrackNode {
     /// The next clip to open, by place in the track's voices.
     next: usize,
     voices: Vec<VoiceNode>,
+    chain: Chain,
+    primed: bool,
+    /// Sample cursor of the clips sum (`cursor + chain.latency()` once primed).
+    clip_cursor: i64,
+    /// Sample cursor of the track's aligned pre-fader output.
     cursor: i64,
     held: Weak<Held>,
 }
@@ -261,42 +626,63 @@ impl TrackNode {
         at: i64,
         held: Weak<Held>,
     ) -> Self {
+        let chain = Chain::new(&plan.tracks[index].effects, Time::ZERO);
         Self {
             plan,
             index,
             library,
             next: 0,
             voices: Vec::new(),
+            chain,
+            primed: false,
+            clip_cursor: at,
             cursor: at,
             held,
         }
     }
 
-    fn pull(&mut self, out: &mut [f32]) {
+    fn pull_clips(&mut self, out: &mut [f32]) {
         out.fill(0.0);
         let frames = (out.len() / CHANNELS) as i64;
-        let end = self.cursor + frames;
+        let end = self.clip_cursor + frames;
         let voices = &self.plan.tracks[self.index].voices;
         while let Some(voice) = voices.get(self.next) {
             if voice.lo >= end {
                 break;
             }
-            if voice.hi > self.cursor {
+            if voice.hi > self.clip_cursor {
                 self.voices.push(VoiceNode::new(
                     self.plan.clone(),
                     (self.index, self.next),
                     &self.library,
-                    voice.lo.max(self.cursor),
+                    voice.lo.max(self.clip_cursor),
                     &self.held,
                 ));
             }
             self.next += 1;
         }
         for voice in &mut self.voices {
-            voice.add(out, self.cursor);
+            voice.add(out, self.clip_cursor);
         }
         self.voices.retain(|voice| voice.cursor < voice.hi);
-        self.cursor = end;
+        self.clip_cursor = end;
+    }
+
+    fn pull_pre_fader(&mut self, out: &mut [f32]) {
+        let latency = self.chain.latency() as i64;
+        if !self.primed {
+            self.primed = true;
+            if latency > 0 {
+                let mut ahead = vec![0.0; latency as usize * CHANNELS];
+                self.pull_clips(&mut ahead);
+                self.chain.run(&mut ahead, self.cursor);
+            }
+        }
+        self.pull_clips(out);
+        if !self.chain.is_empty() {
+            self.chain.run(out, self.cursor + latency);
+        }
+        self.cursor += (out.len() / CHANNELS) as i64;
     }
 }
 
@@ -336,6 +722,154 @@ impl Reader for Silence {
     }
 }
 
+/// Streaming, chunk-size-invariant, PDC-compensated MIDI instrument [`Reader`] backed by a
+/// built-in synth or out-of-process CLAP 1.2 / VST3 / NKS plugin.
+struct MidiReader {
+    instance: Box<dyn PluginInstance>,
+    events: Arc<Vec<ScheduledMidiEvent>>,
+    latency: i64,
+    /// Next internal sample index produced by `instance` (starts at 0).
+    internal_cursor: i64,
+    next_event: usize,
+    /// Buffered block `[buf_start, buf_start + buf.len() / 2)` in internal sample coordinates.
+    buf_start: i64,
+    buf: Vec<f32>,
+    ev_scratch: Vec<PluginMidiEvent>,
+}
+
+impl MidiReader {
+    fn new(spec: &MidiVoicePlan) -> Option<Self> {
+        let mut inst = crate::daw::load_daw_plugin(
+            &spec.plugin_id,
+            spec.patch_path.as_deref(),
+            spec.params.as_deref(),
+            spec.host_cmd.as_deref(),
+            &spec.base_dir,
+        )
+        .ok()?;
+        if !spec.macro_deltas.is_empty() {
+            let basis =
+                crate::atlas::extract_stiff_macros(inst.as_mut(), spec.macro_deltas.len(), 0.08);
+            crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, &spec.macro_deltas);
+        }
+        let latency = inst.latency_samples() as i64;
+        inst.reset();
+        Some(Self {
+            instance: inst,
+            events: spec.events.clone(),
+            latency,
+            internal_cursor: 0,
+            next_event: 0,
+            buf_start: 0,
+            buf: Vec::new(),
+            ev_scratch: Vec::new(),
+        })
+    }
+
+    fn reset(&mut self) {
+        self.instance.reset();
+        self.internal_cursor = 0;
+        self.next_event = 0;
+        self.buf_start = 0;
+        self.buf.clear();
+    }
+
+    fn advance_block(&mut self) {
+        let block_frames = DEFAULT_PLUGIN_BLOCK_FRAMES;
+        let b_start = self.internal_cursor;
+        let b_end = b_start + block_frames as i64;
+        self.ev_scratch.clear();
+        while self.next_event < self.events.len() && self.events[self.next_event].sample < b_start {
+            self.next_event += 1;
+        }
+        let mut idx = self.next_event;
+        while idx < self.events.len() && self.events[idx].sample < b_end {
+            let ev = self.events[idx];
+            self.ev_scratch.push(PluginMidiEvent {
+                sample_offset: (ev.sample - b_start) as usize,
+                kind: ev.kind,
+            });
+            idx += 1;
+        }
+        self.next_event = idx;
+
+        let prev_len = self.buf.len();
+        self.buf.resize(prev_len + block_frames * CHANNELS, 0.0);
+        self.instance
+            .process(&self.ev_scratch, &mut self.buf[prev_len..]);
+        self.internal_cursor = b_end;
+    }
+}
+
+impl Reader for MidiReader {
+    fn read(&mut self, first: i64, out: &mut [f32]) {
+        let req_frames = (out.len() / CHANNELS) as i64;
+        if req_frames == 0 {
+            return;
+        }
+        // Shift logical sample index by plugin latency so NoteOn@0 emerges at sample 0!
+        let target_first = first + self.latency;
+        let target_end = target_first + req_frames;
+        if target_end <= 0 {
+            out.fill(0.0);
+            return;
+        }
+        if target_first < self.buf_start {
+            self.reset();
+        }
+        while self.internal_cursor < target_end {
+            self.advance_block();
+        }
+        copy_from(&self.buf, target_first - self.buf_start, out);
+
+        // Drop samples well behind the playhead to keep streaming memory O(1).
+        const KEEP_BEHIND: i64 = 4096;
+        if target_first - KEEP_BEHIND > self.buf_start {
+            let drop_frames = (target_first - KEEP_BEHIND - self.buf_start) as usize;
+            let drop_samples = (drop_frames * CHANNELS).min(self.buf.len());
+            self.buf.drain(..drop_samples);
+            self.buf_start += (drop_samples / CHANNELS) as i64;
+        }
+    }
+}
+
+/// Lazily synthesized procedural SFX or physics modal foley [`Reader`].
+enum LazySynthKind {
+    Sfx(Arc<SfxVoicePlan>),
+    Foley(Arc<FoleyVoicePlan>),
+}
+
+struct LazySynthReader {
+    kind: LazySynthKind,
+    pcm: Option<Vec<f32>>,
+}
+
+impl LazySynthReader {
+    fn ensure_pcm(&mut self) -> &[f32] {
+        self.pcm.get_or_insert_with(|| match &self.kind {
+            LazySynthKind::Sfx(spec) => {
+                synthesize_sfx(&spec.events, spec.duration_sec, spec.listener)
+            }
+            LazySynthKind::Foley(spec) => {
+                let mut pcm = synthesize_foley(&spec.events, spec.duration_sec, spec.listener);
+                if (spec.scale - 1.0).abs() > 1e-6 {
+                    for s in &mut pcm {
+                        *s *= spec.scale;
+                    }
+                }
+                pcm
+            }
+        })
+    }
+}
+
+impl Reader for LazySynthReader {
+    fn read(&mut self, first: i64, out: &mut [f32]) {
+        let pcm = self.ensure_pcm();
+        copy_from(pcm, first, out);
+    }
+}
+
 impl VoiceNode {
     fn new(
         plan: Arc<SeqPlan>,
@@ -362,8 +896,6 @@ impl VoiceNode {
         let reader: Box<dyn Reader> = match &voice.source {
             SourcePlan::Media(path) => library.open(path).unwrap_or_else(|| Box::new(Silence)),
             SourcePlan::Nested(nested) => {
-                // Where the nested mix is first read, so that it starts there as a render of
-                // that window starts it; a reversed clip reads it down from its far end.
                 let margin = if direct { 0 } else { (2 * WINDOW + HOP) as i64 };
                 let floor = if reverse {
                     let last = if direct {
@@ -382,6 +914,17 @@ impl VoiceNode {
                 };
                 Box::new(Nested::new(nested, library, floor, reverse, held))
             }
+            SourcePlan::Midi(spec) => MidiReader::new(spec)
+                .map(|r| Box::new(r) as Box<dyn Reader>)
+                .unwrap_or_else(|| Box::new(Silence)),
+            SourcePlan::Sfx(spec) => Box::new(LazySynthReader {
+                kind: LazySynthKind::Sfx(spec.clone()),
+                pcm: None,
+            }),
+            SourcePlan::Foley(spec) => Box::new(LazySynthReader {
+                kind: LazySynthKind::Foley(spec.clone()),
+                pcm: None,
+            }),
         };
         let chain = Chain::new(&voice.effects, voice.start);
         let hi = voice.hi;
@@ -539,7 +1082,7 @@ impl Mix {
                 mixer.pull(&mut self.frames[from..]);
             }
         }
-        crate::source::copy_from(&self.frames, first - self.base, out);
+        copy_from(&self.frames, first - self.base, out);
         // Let go of a chunk at a time, so that what is kept moves seldom.
         if forget && first - 2 * NESTED_CHUNK > self.base {
             let drop = first - NESTED_CHUNK - self.base;

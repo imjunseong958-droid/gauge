@@ -395,6 +395,14 @@ fn compute_sequence_entry(
         }
         None => h.u8(0),
     }
+    if let Some(tempo) = &seq.tempo {
+        h.u8(1);
+        h.usize(tempo.points.len());
+        for pt in &tempo.points {
+            h.f64(pt.beat);
+            h.f64(pt.bpm);
+        }
+    }
 
     let root = h.finish();
     visiting.remove(&seq.id);
@@ -446,11 +454,25 @@ fn hash_media(media: &Media) -> MerkleHash {
     h.finish()
 }
 
+fn hash_sends(h: &mut Hasher, sends: &[crate::AudioSend]) {
+    if sends.is_empty() {
+        return;
+    }
+    h.u8(0x53);
+    h.usize(sends.len());
+    for send in sends {
+        h.str(send.to.as_str());
+        hash_param(h, &send.level);
+        h.bool(send.pre_fader);
+    }
+}
+
 fn hash_bus(bus: &Bus) -> MerkleHash {
     let mut h = Hasher::new(b"kerf.merkle.bus.v1");
     h.str(bus.id.as_str());
     h.opt_str(bus.name.as_deref());
     h.opt_str(bus.to.as_ref().map(Id::as_str));
+    hash_sends(&mut h, &bus.sends);
     hash_params(&mut h, &bus.params);
     h.usize(bus.effects.len());
     for fx in &bus.effects {
@@ -489,9 +511,24 @@ fn hash_track(
     h.bool(track.enabled);
     h.bool(track.locked);
     h.bool(track.muted);
+    if track.solo {
+        h.u8(0x55);
+    }
     h.opt_str(track.role.as_deref());
     h.bool(track.sync_locked);
     h.opt_str(track.bus.as_ref().map(Id::as_str));
+    hash_sends(&mut h, &track.sends);
+    if !track.params.is_empty() {
+        h.u8(0x50);
+        hash_params(&mut h, &track.params);
+    }
+    if !track.effects.is_empty() {
+        h.u8(0x46);
+        h.usize(track.effects.len());
+        for fx in &track.effects {
+            hash_effect(&mut h, fx);
+        }
+    }
     h.usize(track.clips.len());
     for clip in &track.clips {
         let ch = hash_clip(clip, media, sequences, visiting);
@@ -667,32 +704,36 @@ fn hash_mask_shape(h: &mut Hasher, shape: &MaskShape) {
     }
 }
 
+fn hash_param(h: &mut Hasher, param: &Param) {
+    match param {
+        Param::Static(v) => {
+            h.u8(0);
+            hash_value(h, v);
+        }
+        Param::Animated(keys) => {
+            h.u8(1);
+            h.usize(keys.len());
+            for key in keys {
+                hash_time(h, key.at);
+                hash_value(h, &key.value);
+                hash_interp(h, key.interp);
+            }
+        }
+        Param::Expr(expr) => {
+            h.u8(2);
+            h.str(&expr.to_string());
+            let (min, max) = expr.range();
+            h.opt_f64(min);
+            h.opt_f64(max);
+        }
+    }
+}
+
 fn hash_params(h: &mut Hasher, params: &Params) {
     h.usize(params.len());
     for (name, param) in params {
         h.str(name);
-        match param {
-            Param::Static(v) => {
-                h.u8(0);
-                hash_value(h, v);
-            }
-            Param::Animated(keys) => {
-                h.u8(1);
-                h.usize(keys.len());
-                for key in keys {
-                    hash_time(h, key.at);
-                    hash_value(h, &key.value);
-                    hash_interp(h, key.interp);
-                }
-            }
-            Param::Expr(expr) => {
-                h.u8(2);
-                h.str(&expr.to_string());
-                let (min, max) = expr.range();
-                h.opt_f64(min);
-                h.opt_f64(max);
-            }
-        }
+        hash_param(h, param);
     }
 }
 
@@ -866,6 +907,7 @@ mod tests {
             markers: Vec::new(),
             world: None,
             warp: None,
+            tempo: None,
         };
         let mut v1 = Track::new(Id::new("V1").unwrap(), TrackKind::Video);
         let mut c1 = Clip::new(

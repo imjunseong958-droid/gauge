@@ -398,11 +398,34 @@ impl Validator<'_> {
                     format!("bus `{}` feeds `{to}`, which `{id}` does not have", bus.id),
                 );
             }
-            // Following where it goes comes to an end, or round again.
-            let mut seen = std::collections::HashSet::new();
-            let mut at = Some(bus);
-            while let Some(current) = at {
-                if !seen.insert(current.id.as_str()) {
+            for send in &bus.sends {
+                if sequence.bus(send.to.as_str()).is_none() {
+                    self.error(
+                        "bus.unknown",
+                        &bus.id,
+                        format!(
+                            "bus `{}` sends to `{}`, which `{id}` does not have",
+                            bus.id, send.to
+                        ),
+                    );
+                }
+                if let Some(gain_def) = self.catalog.prop(Domain::Audio, "gain")
+                    && let Err(message) = gain_def.check(&send.level)
+                {
+                    self.error("param.invalid", &bus.id, message);
+                }
+            }
+            // Following primary `to` and auxiliary `sends` must stay acyclic (DAG).
+            let mut visited = std::collections::HashSet::new();
+            let mut stack: Vec<&str> = Vec::new();
+            if let Some(to) = &bus.to {
+                stack.push(to.as_str());
+            }
+            for send in &bus.sends {
+                stack.push(send.to.as_str());
+            }
+            while let Some(next_id) = stack.pop() {
+                if next_id == bus.id.as_str() {
                     self.error(
                         "bus.loop",
                         &bus.id,
@@ -410,7 +433,17 @@ impl Validator<'_> {
                     );
                     break;
                 }
-                at = current.to.as_ref().and_then(|to| sequence.bus(to.as_str()));
+                if !visited.insert(next_id) {
+                    continue;
+                }
+                if let Some(next_bus) = sequence.bus(next_id) {
+                    if let Some(to) = &next_bus.to {
+                        stack.push(to.as_str());
+                    }
+                    for send in &next_bus.sends {
+                        stack.push(send.to.as_str());
+                    }
+                }
             }
             for (key, param) in &bus.params {
                 match self.catalog.prop(Domain::Audio, key) {
@@ -437,27 +470,89 @@ impl Validator<'_> {
             }
         }
         for track in &sequence.tracks {
-            let Some(bus) = &track.bus else {
-                continue;
-            };
-            if track.kind != TrackKind::Audio {
-                self.error(
-                    "bus.track",
-                    &track.id,
-                    format!(
-                        "only sound tracks feed a bus, and `{}` is not one",
-                        track.id
+            if let Some(bus) = &track.bus {
+                if track.kind != TrackKind::Audio {
+                    self.error(
+                        "bus.track",
+                        &track.id,
+                        format!(
+                            "only sound tracks feed a bus, and `{}` is not one",
+                            track.id
+                        ),
+                    );
+                } else if sequence.bus(bus.as_str()).is_none() {
+                    self.error(
+                        "bus.unknown",
+                        &track.id,
+                        format!(
+                            "track `{}` feeds `{bus}`, which `{id}` does not have",
+                            track.id
+                        ),
+                    );
+                }
+            }
+            for send in &track.sends {
+                if track.kind != TrackKind::Audio {
+                    self.error(
+                        "bus.track",
+                        &track.id,
+                        format!(
+                            "only sound tracks send to a bus, and `{}` is not one",
+                            track.id
+                        ),
+                    );
+                } else if sequence.bus(send.to.as_str()).is_none() {
+                    self.error(
+                        "bus.unknown",
+                        &track.id,
+                        format!(
+                            "track `{}` sends to `{}`, which `{id}` does not have",
+                            track.id, send.to
+                        ),
+                    );
+                }
+                if let Some(gain_def) = self.catalog.prop(Domain::Audio, "gain")
+                    && let Err(message) = gain_def.check(&send.level)
+                {
+                    self.error("param.invalid", &track.id, message);
+                }
+            }
+            for (key, param) in &track.params {
+                match self.catalog.prop(Domain::Audio, key) {
+                    None => self.error(
+                        "param.unknown",
+                        &track.id,
+                        format!("track `{}` has no property `{key}`", track.id),
                     ),
-                );
-            } else if sequence.bus(bus.as_str()).is_none() {
-                self.error(
-                    "bus.unknown",
+                    Some(def) => {
+                        if let Err(message) = def.check(param) {
+                            self.error("param.invalid", &track.id, message);
+                        }
+                    }
+                }
+            }
+            for effect in &track.effects {
+                self.fx_params(
                     &track.id,
-                    format!(
-                        "track `{}` feeds `{bus}`, which `{id}` does not have",
-                        track.id
-                    ),
+                    (&effect.fx, effect.version),
+                    FxKind::Effect,
+                    Domain::Audio,
+                    &effect.params,
                 );
+            }
+        }
+        if let Some(tempo) = &sequence.tempo {
+            for pt in &tempo.points {
+                if !pt.beat.is_finite() || pt.beat < 0.0 || !pt.bpm.is_finite() || pt.bpm <= 0.0 {
+                    self.error(
+                        "tempo.invalid",
+                        id,
+                        format!(
+                            "`{id}` has invalid tempo point beat={} bpm={}",
+                            pt.beat, pt.bpm
+                        ),
+                    );
+                }
             }
         }
     }

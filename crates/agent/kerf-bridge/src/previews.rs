@@ -364,6 +364,7 @@ fn compose_generator(
         markers: Vec::new(),
         world: None,
         warp: None,
+        tempo: None,
     };
     let project = Project {
         sequences: vec![sequence.clone()],

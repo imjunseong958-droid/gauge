@@ -520,6 +520,7 @@ pub(crate) fn empty_project() -> Project {
         markers: Vec::new(),
         world: None,
         warp: None,
+        tempo: None,
     });
     project
 }
@@ -2129,6 +2130,7 @@ fn lower_add_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         markers: Vec::new(),
         world: None,
         warp: None,
+        tempo: None,
     }))
 }
 

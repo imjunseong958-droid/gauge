@@ -251,7 +251,10 @@ pub fn reference(catalog: &Catalog) -> String {
     }
 
     writeln!(out, "\n## Audio effects & transitions").expect("writing to a String cannot fail");
-    for fx in catalog.all().filter(|fx| fx.domain == Domain::Audio) {
+    for fx in catalog
+        .all()
+        .filter(|fx| fx.domain == Domain::Audio && fx.kind != FxKind::Generator)
+    {
         out.push_str(&fx_listed(fx));
     }
 
@@ -331,6 +334,14 @@ const BRIEF_PHYSICS_PROPS: &[&str] = &[
 /// first line of one is written with. `look` with `effect` lists them all, as it does for
 /// every effect, so the reference has room for what every edit is written by.
 const BRIEF: &[(&str, &[&str])] = &[
+    ("audio.compressor", &[]),
+    ("audio.delay", &[]),
+    ("audio.denoise", &[]),
+    ("audio.foley", &[]),
+    ("audio.gate", &[]),
+    ("audio.midi", &[]),
+    ("audio.plugin", &[]),
+    ("audio.sfx", &[]),
     ("camera", &["pan", "tilt", "roll", "fov"]),
     (
         "mesh",
@@ -390,8 +401,15 @@ fn fx_listed(fx: &FxDef) -> String {
             left += 1;
         }
     }
-    writeln!(out, "  - {left} more: `look` with `effect: \"{}\"`", fx.id)
+    if left > 0 {
+        let label = if kept.is_empty() { "params" } else { "more" };
+        writeln!(
+            out,
+            "  - {left} {label}: `look` with `effect: \"{}\"`",
+            fx.id
+        )
         .expect("writing to a String cannot fail");
+    }
     out
 }
 

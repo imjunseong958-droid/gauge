@@ -1,32 +1,37 @@
-//! Multi-track DAW arrangement, aux sends, bus FX, sample-accurate Plugin Delay Compensation
-//! (PDC), stem export, and live mix ERB/loudness diagnostics.
+//! Multi-track DAW arrangement compiler & renderer on top of Kerf's ONE unified audio engine
+//! ([`kerf_model::Project`] + [`crate::Program`] + [`crate::Mixer`]).
 //!
-//! Absorbs minimal-friction DAW production directly into `kerf-audio` by unifying:
-//! - MIDI + External/Built-in Instrument tracks ([`DawTrackSource::Instrument`])
-//! - Sample/loop/stem WAV tracks ([`DawTrackSource::AudioClip`])
-//! - Always-on procedural physics/transition SFX tracks ([`DawTrackSource::Sfx`])
+//! Compiles declarative musical arrangements ([`DawProject`]) directly into native
+//! [`kerf_model::Project`] sequences using `tempo`, `bus`, `send`, `audio.midi`, `audio.sfx`,
+//! `audio.plugin`, and media clips — then executes them through the exact same streaming DAG
+//! [`crate::Mixer`] (with Leiserson–Saxe longest-path PDC retiming) used by playback, video
+//! renders, and audio-reactive visuals.
 //!
 //! Every mixdown automatically returns the master's 24-band ERB occupancy vector so an agent can
 //! query [`crate::atlas::search_atlas`] in the psychoacoustic orthogonal complement of the live
 //! arrangement without spectral masking.
 
 use crate::atlas::{extract_fingerprint, AcousticFingerprint};
-use crate::foley::{encode_wav_stereo_48k, FoleyListener};
-use crate::midi::{sort_scheduled_events, MidiClip, ScheduledMidiEvent, TempoMap};
+use crate::foley::encode_wav_stereo_48k;
+use crate::midi::{MidiClip, TempoMap};
 use crate::plugin::{
-    instantiate_builtin, process_fx_chunked, render_scheduled_events, KerfPatch, PluginInstance,
-    DEFAULT_PLUGIN_BLOCK_FRAMES,
+    instantiate_builtin, KerfPatch, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
 use crate::plugin_bridge::{resolve_plugin_host_cmd, PluginWorkerPool};
-use crate::sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
+use crate::sfx::{decode_wav_pcm16_stereo, SfxEvent};
+use crate::source::{Decoded, Library, Reader};
 use crate::studio::FxStageSpec;
-use crate::{CHANNELS, RATE};
+use crate::{Mixer, Program, CHANNELS, RATE};
+use kerf_model::{
+    AudioInfo, AudioSend, Bus, Catalog, Clip, ColorSpace, Content, Effect, Id, Media, Param,
+    Params, Project, Rate, Sequence, Speed, TempoPoint, TempoSpec, Time, Track, TrackKind, Value,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::f64::consts::PI;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// One MIDI clip placed at `start_beat` on an instrument track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -175,17 +180,54 @@ pub struct DawMixResult {
     pub tracks: Vec<TrackMixSummary>,
 }
 
-/// Render a full multi-track [`DawProject`] with buses, aux sends, sample-accurate PDC, optional
-/// per-track stem export, and master mix diagnostics.
-pub fn render_daw_project(
+struct CompiledDaw {
+    project: Project,
+    total_sec: f64,
+    track_ids: Vec<Id>,
+    wav_cache: HashMap<String, Arc<Vec<f32>>>,
+}
+
+struct WavMapLibrary {
+    buffers: HashMap<String, Arc<Vec<f32>>>,
+}
+
+impl Library for WavMapLibrary {
+    fn open(&self, path: &str) -> Option<Box<dyn Reader>> {
+        self.buffers
+            .get(path)
+            .map(|buf| Box::new(Decoded(buf.clone())) as Box<dyn Reader>)
+    }
+}
+
+/// Compile a declarative [`DawProject`] directly into Kerf's ONE unified [`Project`] model,
+/// returning `(project, total_duration_sec)`.
+///
+/// The resulting [`Project`] uses native `tempo`, `bus`, `send`, `audio.midi`, `audio.sfx`,
+/// `audio.plugin`, and audio `Media` clips, so it can be serialized to `.kerf`, edited with
+/// Kerf scripts, synced with 3D/physics sequences, or streamed through [`Program`] + [`Mixer`].
+pub fn daw_project_to_kerf_project(
     project: &DawProject,
     base_dir: &Path,
-    export_stems_dir: Option<&Path>,
-) -> Result<DawMixResult, String> {
-    let sr = f64::from(RATE);
-    let any_solo = project.tracks.iter().any(|t| t.solo);
+) -> Result<(Project, f64), String> {
+    let compiled = compile_daw_project(project, base_dir)?;
+    Ok((compiled.project, compiled.total_sec))
+}
 
-    // 1. Determine total timeline duration in frames.
+fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<CompiledDaw, String> {
+    let sr = f64::from(RATE);
+    let tempo_pts = project.tempo_map.normalized();
+    let tempo_spec = TempoSpec {
+        points: tempo_pts
+            .iter()
+            .map(|c| TempoPoint {
+                beat: c.beat,
+                bpm: c.bpm,
+            })
+            .collect(),
+    };
+
+    // 1. Pre-load AudioClip WAV buffers and determine total timeline duration.
+    let mut wav_cache: HashMap<String, Arc<Vec<f32>>> = HashMap::new();
     let mut end_sec = project
         .duration_beats
         .map_or(0.0, |b| project.tempo_map.beat_to_seconds(b));
@@ -205,7 +247,12 @@ pub fn render_daw_project(
                 ..
             } => {
                 let start_s = project.tempo_map.beat_to_seconds(*start_beat);
-                if let Ok(pcm) = read_wav_file(&resolve_path(base_dir, wav_path)) {
+                if !wav_cache.contains_key(wav_path)
+                    && let Ok(pcm) = read_wav_file(&resolve_path(base_dir, wav_path))
+                {
+                    wav_cache.insert(wav_path.clone(), Arc::new(pcm));
+                }
+                if let Some(pcm) = wav_cache.get(wav_path) {
                     end_sec = end_sec.max(start_s + (pcm.len() / CHANNELS) as f64 / sr);
                 }
             }
@@ -216,201 +263,338 @@ pub fn render_daw_project(
             }
         }
     }
-    let total_sec = (end_sec + project.tail_sec.max(0.1)).max(0.1);
-    let total_frames = (total_sec * sr).ceil() as usize;
+    let tail_sec = project.tail_sec.max(0.1);
+    let total_sec = (end_sec + tail_sec).max(0.1);
+    let total_dur = time_from_sec(total_sec);
 
-    // 2. Render tracks in parallel via Rayon (dry -> chunked track FX -> PDC aligned).
-    struct RenderedTrack {
-        id: String,
-        name: String,
-        audible: bool,
-        bus: Option<String>,
-        sends: Vec<BusSend>,
-        latency: usize,
-        pre_fader: Vec<f32>,
-        post_fader: Vec<f32>,
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let seq_id = sanitize_id(
+        if project.name.is_empty() {
+            "main"
+        } else {
+            &project.name
+        },
+        "seq",
+        &mut used_ids,
+    );
+
+    // 2. Build Bus DAG (optional __master bus when master FX or non-zero master gain exist).
+    let needs_master = !project.master_fx.is_empty() || project.master_gain_db != 0.0;
+    let master_bus_id = needs_master.then(|| sanitize_id("__master", "bus", &mut used_ids));
+
+    let mut bus_id_map: HashMap<String, Id> = HashMap::new();
+    let mut buses: Vec<Bus> = Vec::with_capacity(project.buses.len() + usize::from(needs_master));
+    for db in &project.buses {
+        let id = sanitize_id(&db.id, "bus", &mut used_ids);
+        bus_id_map.insert(db.id.clone(), id.clone());
+        let mut bus = Bus::new(id);
+        if !db.name.is_empty() {
+            bus.name = Some(db.name.clone());
+        }
+        bus.to = master_bus_id.clone();
+        set_gain_pan(&mut bus.params, db.gain_db, db.pan);
+        bus.effects = db.fx_chain.iter().map(fx_stage_to_effect).collect();
+        buses.push(bus);
+    }
+    if let Some(mid) = &master_bus_id {
+        let mut master = Bus::new(mid.clone());
+        master.name = Some("Master".to_owned());
+        set_gain_pan(&mut master.params, project.master_gain_db, 0.0);
+        master.effects = project.master_fx.iter().map(fx_stage_to_effect).collect();
+        buses.push(master);
     }
 
-    let rendered_tracks: Vec<RenderedTrack> = project
-        .tracks
-        .par_iter()
-        .map(|track| -> Result<RenderedTrack, String> {
-            let audible = !track.mute && (!any_solo || track.solo);
-            if !audible {
-                return Ok(RenderedTrack {
-                    id: track.id.clone(),
-                    name: track.name.clone(),
-                    audible: false,
-                    bus: track.bus.clone(),
-                    sends: track.sends.clone(),
-                    latency: 0,
-                    pre_fader: vec![0.0; total_frames * CHANNELS],
-                    post_fader: vec![0.0; total_frames * CHANNELS],
+    // 3. Build Media + Audio Tracks.
+    let mut media: Vec<Media> = Vec::new();
+    let mut media_ids: HashMap<String, Id> = HashMap::new();
+    let mut tracks: Vec<Track> = Vec::with_capacity(project.tracks.len());
+    let mut track_ids: Vec<Id> = Vec::with_capacity(project.tracks.len());
+
+    for tr in &project.tracks {
+        let tid = sanitize_id(&tr.id, "track", &mut used_ids);
+        track_ids.push(tid.clone());
+        let mut track = Track::new(tid, TrackKind::Audio);
+        if !tr.name.is_empty() {
+            track.name = Some(tr.name.clone());
+        }
+        track.muted = tr.mute;
+        track.solo = tr.solo;
+        track.role = Some(match &tr.source {
+            DawTrackSource::Sfx { .. } => "effects".to_owned(),
+            _ => "music".to_owned(),
+        });
+        track.bus = tr
+            .bus
+            .as_ref()
+            .and_then(|b| bus_id_map.get(b).cloned())
+            .or_else(|| master_bus_id.clone());
+        for send in &tr.sends {
+            if let Some(target_bus) = bus_id_map.get(&send.bus_id) {
+                track.sends.push(AudioSend {
+                    to: target_bus.clone(),
+                    level: Param::Static(Value::Number(send.level_db.clamp(-96.0, 24.0))),
+                    pre_fader: send.pre_fader,
                 });
             }
+        }
+        set_gain_pan(&mut track.params, tr.gain_db, tr.pan);
+        track.effects = tr.fx_chain.iter().map(fx_stage_to_effect).collect();
 
-            let (mut pcm, mut latency) =
-                render_track_source(&track.source, &project.tempo_map, total_frames, base_dir)?;
-
-            // Run track insert FX chain in series with bounded block size, accumulating PDC.
-            for fx_spec in &track.fx_chain {
-                let mut fx = load_daw_plugin(
-                    &fx_spec.plugin_id,
-                    fx_spec.patch_path.as_deref(),
-                    fx_spec.params.as_deref(),
-                    None,
-                    base_dir,
-                )?;
-                latency += fx.latency_samples();
-                fx.reset();
-                process_fx_chunked(fx.as_mut(), &mut pcm, DEFAULT_PLUGIN_BLOCK_FRAMES);
+        let clip_id = sanitize_id(&format!("{}_clip", tr.id), "clip", &mut used_ids);
+        match &tr.source {
+            DawTrackSource::Instrument {
+                plugin_id,
+                patch_path,
+                params,
+                macro_deltas,
+                clips,
+                host_cmd,
+            } => {
+                let merged = merge_placed_midi_clips(clips, &project.tempo_map, &tempo_spec);
+                let notes_json = serde_json::to_string(&merged)
+                    .map_err(|e| format!("serializing MIDI track `{}`: {e}", tr.id))?;
+                let mut gen_params = Params::new();
+                gen_params.insert("plugin".to_owned(), Param::Static(Value::Text(plugin_id.clone())));
+                if let Some(pp) = patch_path {
+                    gen_params.insert("patch".to_owned(), Param::Static(Value::Text(pp.clone())));
+                }
+                gen_params.insert("notes".to_owned(), Param::Static(Value::Text(notes_json)));
+                if let Some(vals) = params
+                    && !vals.is_empty()
+                {
+                    gen_params.insert(
+                        "params".to_owned(),
+                        Param::Static(Value::Text(join_csv_f32(vals))),
+                    );
+                }
+                if !macro_deltas.is_empty() {
+                    gen_params.insert(
+                        "macros".to_owned(),
+                        Param::Static(Value::Text(join_csv_f32(macro_deltas))),
+                    );
+                }
+                if let Some(cmd) = host_cmd
+                    && !cmd.is_empty()
+                {
+                    let cmd_json = serde_json::to_string(cmd)
+                        .map_err(|e| format!("serializing host_cmd: {e}"))?;
+                    gen_params.insert("host".to_owned(), Param::Static(Value::Text(cmd_json)));
+                }
+                gen_params.insert(
+                    "tail_s".to_owned(),
+                    Param::Static(Value::Number(tail_sec.min(60.0))),
+                );
+                let clip = Clip::new(
+                    clip_id,
+                    Content::Generator {
+                        fx: Id::new("audio.midi").expect("valid generator id"),
+                        version: 1,
+                        params: gen_params,
+                    },
+                    Time::ZERO,
+                    total_dur,
+                );
+                track.clips.push(clip);
             }
-
-            // Pull track back by its own latency so every track aligns to sample 0.
-            if latency > 0 {
-                shift_left_frames(&mut pcm, latency);
+            DawTrackSource::AudioClip {
+                wav_path,
+                start_beat,
+                gain_db,
+            } => {
+                let pcm = if let Some(cached) = wav_cache.get(wav_path) {
+                    cached.clone()
+                } else {
+                    let loaded = Arc::new(read_wav_file(&resolve_path(base_dir, wav_path))?);
+                    wav_cache.insert(wav_path.clone(), loaded.clone());
+                    loaded
+                };
+                let wav_dur_sec = ((pcm.len() / CHANNELS) as f64 / sr).max(1.0 / sr);
+                let wav_dur = time_from_sec(wav_dur_sec);
+                let media_id = if let Some(existing) = media_ids.get(wav_path) {
+                    existing.clone()
+                } else {
+                    let mid = sanitize_id(&format!("wav_{}", tr.id), "media", &mut used_ids);
+                    media.push(Media {
+                        id: mid.clone(),
+                        path: wav_path.clone(),
+                        rate: Rate::FPS_24,
+                        drop_frame: false,
+                        start: Time::ZERO,
+                        duration: wav_dur,
+                        video: None,
+                        audio: Some(AudioInfo {
+                            channels: CHANNELS as u16,
+                            sample_rate: RATE,
+                        }),
+                        reel: None,
+                        recipe: None,
+                        steps: Vec::new(),
+                        sync: None,
+                    });
+                    media_ids.insert(wav_path.clone(), mid.clone());
+                    mid
+                };
+                let start_s = project.tempo_map.beat_to_seconds(start_beat.max(0.0));
+                let mut clip = Clip::new(
+                    clip_id,
+                    Content::Media {
+                        media: media_id,
+                        source_in: Time::ZERO,
+                        speed: Speed::normal().clone(),
+                    },
+                    time_from_sec(start_s),
+                    wav_dur,
+                );
+                if *gain_db != 0.0 {
+                    clip.props.insert(
+                        "gain".to_owned(),
+                        Param::Static(Value::Number(gain_db.clamp(-96.0, 24.0))),
+                    );
+                }
+                track.clips.push(clip);
             }
+            DawTrackSource::Sfx { events } => {
+                let ev_json = serde_json::to_string(events)
+                    .map_err(|e| format!("serializing SFX track `{}`: {e}", tr.id))?;
+                let mut gen_params = Params::new();
+                gen_params.insert("kind".to_owned(), Param::Static(Value::Text("custom".to_owned())));
+                gen_params.insert("events".to_owned(), Param::Static(Value::Text(ev_json)));
+                let clip = Clip::new(
+                    clip_id,
+                    Content::Generator {
+                        fx: Id::new("audio.sfx").expect("valid generator id"),
+                        version: 1,
+                        params: gen_params,
+                    },
+                    Time::ZERO,
+                    total_dur,
+                );
+                track.clips.push(clip);
+            }
+        }
+        tracks.push(track);
+    }
 
-            let pre_fader = if track.sends.iter().any(|s| s.pre_fader) {
-                pcm.clone()
-            } else {
-                Vec::new()
-            };
-            apply_gain_pan(&mut pcm, track.gain_db, track.pan);
+    let sequence = Sequence {
+        id: seq_id,
+        name: if project.name.is_empty() {
+            "Arrangement".to_owned()
+        } else {
+            project.name.clone()
+        },
+        rate: Rate::FPS_24,
+        drop_frame: false,
+        width: 1920,
+        height: 1080,
+        sample_rate: RATE,
+        color: ColorSpace::Rec709,
+        start: Time::ZERO,
+        metres: None,
+        buses,
+        tracks,
+        markers: Vec::new(),
+        world: None,
+        warp: None,
+        tempo: Some(tempo_spec),
+    };
 
-            Ok(RenderedTrack {
-                id: track.id.clone(),
-                name: track.name.clone(),
-                audible: true,
-                bus: track.bus.clone(),
-                sends: track.sends.clone(),
-                latency,
-                pre_fader,
-                post_fader: pcm,
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let kerf_project = Project {
+        name: if project.name.is_empty() {
+            "Arrangement".to_owned()
+        } else {
+            project.name.clone()
+        },
+        media,
+        sequences: vec![sequence],
+        retired: Default::default(),
+    };
 
-    // 3. Accumulate tracks & aux sends into named buses + master sum.
-    let mut bus_buffers: BTreeMap<String, Vec<f32>> = project
-        .buses
-        .iter()
-        .map(|b| (b.id.clone(), vec![0.0f32; total_frames * CHANNELS]))
-        .collect();
-    let mut master = vec![0.0f32; total_frames * CHANNELS];
-    let mut max_pdc = 0usize;
-    let mut track_summaries = Vec::with_capacity(rendered_tracks.len());
+    Ok(CompiledDaw {
+        project: kerf_project,
+        total_sec,
+        track_ids,
+        wav_cache,
+    })
+}
+
+/// Render a full multi-track [`DawProject`] through Kerf's ONE unified streaming [`Program`] +
+/// [`Mixer`] DAG with exact longest-path PDC, optional per-track stem export, and master mix
+/// diagnostics.
+pub fn render_daw_project(
+    project: &DawProject,
+    base_dir: &Path,
+    export_stems_dir: Option<&Path>,
+) -> Result<DawMixResult, String> {
+    let compiled = compile_daw_project(project, base_dir)?;
+    let sr = f64::from(RATE);
+    let total_frames = (compiled.total_sec * sr).ceil() as usize;
+    let library: Arc<dyn Library> = Arc::new(WavMapLibrary {
+        buffers: compiled.wav_cache,
+    });
+    let catalog = Catalog::builtin();
+    let program = Program::new_in_dir(&compiled.project, catalog, None, Some(base_dir))
+        .map_err(|e| format!("planning unified audio program: {e}"))?;
 
     if let Some(stem_dir) = export_stems_dir {
         fs::create_dir_all(stem_dir)
             .map_err(|e| format!("creating stems dir {}: {e}", stem_dir.display()))?;
     }
 
-    for tr in &rendered_tracks {
-        max_pdc = max_pdc.max(tr.latency);
-        let fp = extract_fingerprint(&tr.post_fader);
-        let peak = tr.post_fader.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
-        let peak_db = if peak > 1e-6 {
-            20.0 * f64::from(peak).log10()
-        } else {
-            -96.0
-        };
-
-        let stem_wav = if let Some(stem_dir) = export_stems_dir {
-            let p = stem_dir.join(format!("{}.wav", sanitize_filename(&tr.id)));
-            fs::write(&p, encode_wav_stereo_48k(&tr.post_fader))
-                .map_err(|e| format!("writing stem {}: {e}", p.display()))?;
-            Some(p.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-
-        track_summaries.push(TrackMixSummary {
-            id: tr.id.clone(),
-            name: tr.name.clone(),
-            audible: tr.audible,
-            latency_samples: tr.latency,
-            rms_db: fp.rms_db,
-            peak_db,
-            brightness: fp.brightness,
-            low_end: fp.low_end,
-            stem_wav,
-        });
-
-        if !tr.audible {
-            continue;
-        }
-
-        // Primary routing (bus or direct to master).
-        if let Some(bus_id) = &tr.bus {
-            if let Some(buf) = bus_buffers.get_mut(bus_id) {
-                add_scaled(buf, &tr.post_fader, 1.0);
-            }
-        } else {
-            add_scaled(&mut master, &tr.post_fader, 1.0);
-        }
-
-        // Aux sends into buses.
-        for send in &tr.sends {
-            if let Some(buf) = bus_buffers.get_mut(&send.bus_id) {
-                let g = db_to_amp(send.level_db) as f32;
-                let src = if send.pre_fader {
-                    &tr.pre_fader
-                } else {
-                    &tr.post_fader
-                };
-                add_scaled(buf, src, g);
-            }
-        }
-    }
-
-    // 4. Process each bus's FX chain (chunked + PDC alignment), apply bus fader/pan, sum into master.
-    for bus in &project.buses {
-        let Some(mut buf) = bus_buffers.remove(&bus.id) else {
-            continue;
-        };
-        let mut bus_lat = 0usize;
-        for fx_spec in &bus.fx_chain {
-            let mut fx = load_daw_plugin(
-                &fx_spec.plugin_id,
-                fx_spec.patch_path.as_deref(),
-                fx_spec.params.as_deref(),
-                None,
-                base_dir,
-            )?;
-            bus_lat += fx.latency_samples();
-            fx.reset();
-            process_fx_chunked(fx.as_mut(), &mut buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
-        }
-        if bus_lat > 0 {
-            shift_left_frames(&mut buf, bus_lat);
-            max_pdc = max_pdc.max(bus_lat);
-        }
-        apply_gain_pan(&mut buf, bus.gain_db, bus.pan);
-        add_scaled(&mut master, &buf, 1.0);
-    }
-
-    // 5. Master FX chain + master gain + soft safety ceiling.
-    let mut master_lat = 0usize;
-    for fx_spec in &project.master_fx {
-        let mut fx = load_daw_plugin(
-            &fx_spec.plugin_id,
-            fx_spec.patch_path.as_deref(),
-            fx_spec.params.as_deref(),
-            None,
-            base_dir,
-        )?;
-        master_lat += fx.latency_samples();
-        fx.reset();
-        process_fx_chunked(fx.as_mut(), &mut master, DEFAULT_PLUGIN_BLOCK_FRAMES);
-    }
-    if master_lat > 0 {
-        shift_left_frames(&mut master, master_lat);
-        max_pdc = max_pdc.max(master_lat);
-    }
-    apply_gain_pan(&mut master, project.master_gain_db, 0.0);
+    // Stream master mixdown block-by-block through the unified topological DAG Mixer.
+    let mut master_mixer = Mixer::new(&program, library.clone(), 0);
+    let mut max_pdc = master_mixer.pdc_latency_samples();
+    let mut master = pull_chunked(&mut master_mixer, total_frames);
     for s in &mut master {
         *s = s.tanh();
+    }
+
+    // Render per-track stems & acoustic summaries in parallel using `program.track(id)`.
+    let track_summaries: Vec<TrackMixSummary> = project
+        .tracks
+        .par_iter()
+        .zip(compiled.track_ids.par_iter())
+        .map(|(tr, tid)| -> Result<TrackMixSummary, String> {
+            let (audible, latency, pcm) = if let Some(track_prog) = program.track(tid.as_str()) {
+                let mut tm = Mixer::new(&track_prog, library.clone(), 0);
+                let lat = tm.pdc_latency_samples();
+                let rendered = pull_chunked(&mut tm, total_frames);
+                (true, lat, rendered)
+            } else {
+                (false, 0, vec![0.0f32; total_frames * CHANNELS])
+            };
+
+            let fp = extract_fingerprint(&pcm);
+            let peak = pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            let peak_db = if peak > 1e-6 {
+                20.0 * f64::from(peak).log10()
+            } else {
+                -96.0
+            };
+            let stem_wav = if let Some(stem_dir) = export_stems_dir {
+                let p = stem_dir.join(format!("{}.wav", sanitize_filename(&tr.id)));
+                fs::write(&p, encode_wav_stereo_48k(&pcm))
+                    .map_err(|e| format!("writing stem {}: {e}", p.display()))?;
+                Some(p.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+
+            Ok(TrackMixSummary {
+                id: tr.id.clone(),
+                name: tr.name.clone(),
+                audible,
+                latency_samples: latency,
+                rms_db: fp.rms_db,
+                peak_db,
+                brightness: fp.brightness,
+                low_end: fp.low_end,
+                stem_wav,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    for summary in &track_summaries {
+        max_pdc = max_pdc.max(summary.latency_samples);
     }
 
     let mix_fingerprint = extract_fingerprint(&master);
@@ -434,109 +618,163 @@ pub fn render_daw_project(
     })
 }
 
-fn render_track_source(
-    source: &DawTrackSource,
-    project_tempo: &TempoMap,
-    total_frames: usize,
-    base_dir: &Path,
-) -> Result<(Vec<f32>, usize), String> {
-    match source {
-        DawTrackSource::Instrument {
-            plugin_id,
-            patch_path,
-            params,
-            macro_deltas,
-            clips,
-            host_cmd,
-        } => {
-            let cached_patch = patch_path
-                .as_deref()
-                .map(|p| read_patch(&resolve_path(base_dir, p)))
-                .transpose()?;
-            let mut inst = load_daw_plugin(
-                plugin_id,
-                patch_path.as_deref(),
-                params.as_deref(),
-                host_cmd.as_deref(),
-                base_dir,
-            )?;
-            if !macro_deltas.is_empty() {
-                if let Some(basis) = cached_patch.as_ref().and_then(|p| p.stiff_macros.as_ref())
-                    && params.is_none()
-                    && basis.total_params == inst.param_count()
-                {
-                    crate::atlas::apply_stiff_macros(inst.as_mut(), basis, macro_deltas);
-                } else {
-                    let basis =
-                        crate::atlas::extract_stiff_macros(inst.as_mut(), macro_deltas.len(), 0.08);
-                    crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, macro_deltas);
-                }
-            }
-            let latency = inst.latency_samples();
+fn pull_chunked(mixer: &mut Mixer, total_frames: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; total_frames * CHANNELS];
+    let chunk_samples = DEFAULT_PLUGIN_BLOCK_FRAMES * CHANNELS;
+    for chunk in out.chunks_mut(chunk_samples) {
+        mixer.pull(chunk);
+    }
+    out
+}
 
-            // Merge all placed clips into ONE continuous track event timeline so release tails,
-            // legato glide, pitch bend, and automation flow uninterrupted across clip boundaries!
-            let mut timeline_events: Vec<ScheduledMidiEvent> = Vec::new();
-            for placed in clips {
-                let start_beat = placed.start_beat.max(0.0);
-                let clip_events = if placed.clip.tempo_map.changes.is_empty()
-                    || placed.clip.tempo_map == *project_tempo
-                {
-                    placed
-                        .clip
-                        .scheduled_events_with_tempo(project_tempo, start_beat)
-                } else {
-                    let start_sample = project_tempo.beat_to_sample(start_beat).max(0);
-                    placed
-                        .clip
-                        .scheduled_events()
-                        .into_iter()
-                        .map(|mut ev| {
-                            ev.sample = ev.sample.saturating_add(start_sample);
-                            ev
-                        })
-                        .collect()
-                };
-                for ev in clip_events {
-                    if ev.sample >= 0 && (ev.sample as usize) < total_frames {
-                        timeline_events.push(ev);
-                    }
-                }
+fn merge_placed_midi_clips(
+    clips: &[PlacedMidiClip],
+    project_tempo: &TempoMap,
+    tempo_spec: &TempoSpec,
+) -> MidiClip {
+    let mut merged = MidiClip {
+        name: "track_midi".to_owned(),
+        tempo_map: project_tempo.clone(),
+        ..MidiClip::default()
+    };
+    for placed in clips {
+        let start_beat = placed.start_beat.max(0.0);
+        let same_tempo =
+            placed.clip.tempo_map.changes.is_empty() || placed.clip.tempo_map == *project_tempo;
+        let start_sec = project_tempo.beat_to_seconds(start_beat);
+        let map_beat = |local_beat: f64| -> f64 {
+            if same_tempo {
+                start_beat + local_beat.max(0.0)
+            } else {
+                let s = start_sec + placed.clip.tempo_map.beat_to_seconds(local_beat.max(0.0));
+                tempo_spec.seconds_to_beat(s)
             }
-            sort_scheduled_events(&mut timeline_events);
-            let out = render_scheduled_events(
-                inst.as_mut(),
-                &timeline_events,
-                total_frames,
-                DEFAULT_PLUGIN_BLOCK_FRAMES,
-            );
-            Ok((out, latency))
+        };
+
+        for n in &placed.clip.notes {
+            let mut note = *n;
+            let b0 = map_beat(n.beat);
+            let b1 = map_beat(n.beat + n.duration_beats.max(0.0));
+            note.beat = b0;
+            note.duration_beats = (b1 - b0).max(0.0);
+            merged.notes.push(note);
         }
-        DawTrackSource::AudioClip {
-            wav_path,
-            start_beat,
-            gain_db,
-        } => {
-            let mut out = vec![0.0f32; total_frames * CHANNELS];
-            let pcm = read_wav_file(&resolve_path(base_dir, wav_path))?;
-            let start_frame = project_tempo.beat_to_sample(start_beat.max(0.0)).max(0) as usize;
-            let g = db_to_amp(*gain_db) as f32;
-            let n = (pcm.len() / CHANNELS).min(total_frames.saturating_sub(start_frame));
-            for f in 0..n {
-                let dst = (start_frame + f) * CHANNELS;
-                let src = f * CHANNELS;
-                out[dst] += pcm[src] * g;
-                out[dst + 1] += pcm[src + 1] * g;
-            }
-            Ok((out, 0))
+        for c in &placed.clip.cc {
+            let mut item = *c;
+            item.beat = map_beat(c.beat);
+            merged.cc.push(item);
         }
-        DawTrackSource::Sfx { events } => {
-            let dur = total_frames as f64 / f64::from(RATE);
-            let mut sfx_pcm = synthesize_sfx(events, dur, FoleyListener::default());
-            sfx_pcm.resize(total_frames * CHANNELS, 0.0);
-            Ok((sfx_pcm, 0))
+        for pb in &placed.clip.pitch_bends {
+            let mut item = *pb;
+            item.beat = map_beat(pb.beat);
+            merged.pitch_bends.push(item);
+        }
+        for at in &placed.clip.aftertouch {
+            let mut item = *at;
+            item.beat = map_beat(at.beat);
+            merged.aftertouch.push(item);
+        }
+        for pc in &placed.clip.program_changes {
+            let mut item = *pc;
+            let mapped = map_beat(pc.beat_thousandths as f64 / 1000.0);
+            item.beat_thousandths = (mapped.max(0.0) * 1000.0).round() as u64;
+            merged.program_changes.push(item);
+        }
+        for ne in &placed.clip.note_expressions {
+            let mut item = *ne;
+            item.beat = map_beat(ne.beat);
+            merged.note_expressions.push(item);
+        }
+        for pa in &placed.clip.param_automation {
+            let mut item = *pa;
+            item.beat = map_beat(pa.beat);
+            merged.param_automation.push(item);
         }
     }
+    merged
+}
+
+fn fx_stage_to_effect(stage: &FxStageSpec) -> Effect {
+    let mut params = Params::new();
+    params.insert(
+        "plugin".to_owned(),
+        Param::Static(Value::Text(stage.plugin_id.clone())),
+    );
+    if let Some(patch) = &stage.patch_path {
+        params.insert("patch".to_owned(), Param::Static(Value::Text(patch.clone())));
+    }
+    if let Some(vals) = &stage.params
+        && !vals.is_empty()
+    {
+        params.insert(
+            "params".to_owned(),
+            Param::Static(Value::Text(join_csv_f32(vals))),
+        );
+    }
+    Effect {
+        fx: Id::new("audio.plugin").expect("valid effect id"),
+        version: 1,
+        enabled: true,
+        params,
+    }
+}
+
+fn set_gain_pan(params: &mut Params, gain_db: f64, pan: f64) {
+    if gain_db != 0.0 {
+        params.insert(
+            "gain".to_owned(),
+            Param::Static(Value::Number(gain_db.clamp(-96.0, 24.0))),
+        );
+    }
+    if pan != 0.0 {
+        params.insert(
+            "pan".to_owned(),
+            Param::Static(Value::Number(pan.clamp(-1.0, 1.0))),
+        );
+    }
+}
+
+fn join_csv_f32(vals: &[f32]) -> String {
+    vals.iter()
+        .map(|v| format!("{v:.6}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn time_from_sec(secs: f64) -> Time {
+    Time::from_seconds(secs.max(0.0)).unwrap_or(Time::ZERO)
+}
+
+fn sanitize_id(raw: &str, prefix: &str, used: &mut HashSet<String>) -> Id {
+    let mut base: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if base.is_empty()
+        || !base
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        base = format!("{prefix}_{base}");
+    }
+    if base.len() > 54 {
+        base.truncate(54);
+    }
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    while used.contains(&candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    used.insert(candidate.clone());
+    Id::new(&candidate).expect("sanitized Id is always valid")
 }
 
 pub fn load_daw_plugin(
@@ -590,49 +828,6 @@ fn sfx_event_end_sec(ev: &SfxEvent) -> f64 {
             time, decay_sec, ..
         } => time.seconds() + decay_sec.max(0.0),
     }
-}
-
-fn db_to_amp(db: f64) -> f64 {
-    if !db.is_finite() || db <= -120.0 {
-        0.0
-    } else {
-        10.0f64.powf(db / 20.0)
-    }
-}
-
-fn apply_gain_pan(pcm: &mut [f32], gain_db: f64, pan: f64) {
-    let g = db_to_amp(gain_db);
-    let angle = 0.25 * PI * (pan.clamp(-1.0, 1.0) + 1.0);
-    // Unity power at center (pan == 0 -> sqrt(2) * cos(pi/4) == 1.0).
-    let gl = (g * angle.cos() * std::f64::consts::SQRT_2) as f32;
-    let gr = (g * angle.sin() * std::f64::consts::SQRT_2) as f32;
-    for pair in pcm.as_chunks_mut::<2>().0 {
-        pair[0] *= gl;
-        pair[1] *= gr;
-    }
-}
-
-fn add_scaled(dst: &mut [f32], src: &[f32], scale: f32) {
-    if scale == 0.0 {
-        return;
-    }
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d += s * scale;
-    }
-}
-
-fn shift_left_frames(pcm: &mut [f32], latency_frames: usize) {
-    let shift = latency_frames * CHANNELS;
-    if shift == 0 {
-        return;
-    }
-    if shift >= pcm.len() {
-        pcm.fill(0.0);
-        return;
-    }
-    pcm.copy_within(shift.., 0);
-    let len = pcm.len();
-    pcm[len - shift..].fill(0.0);
 }
 
 /// Compact ITU-R BS.1770-inspired K-weighted integrated loudness estimate (LUFS).

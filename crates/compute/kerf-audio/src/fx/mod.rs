@@ -16,8 +16,10 @@ mod dynamics;
 mod echo;
 
 use crate::curve::number;
+use crate::plugin::{process_fx_chunked, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES};
 use crate::{time_of, CONTROL};
 use kerf_model::{Catalog, Param, Time, Value};
+use std::path::{Path, PathBuf};
 
 /// The kinds of effect the catalog has for sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +33,7 @@ pub(crate) enum Kind {
     Denoise,
     Delay,
     Reverb,
+    Plugin,
 }
 
 impl Kind {
@@ -45,6 +48,7 @@ impl Kind {
             "audio.denoise" => Self::Denoise,
             "audio.delay" => Self::Delay,
             "audio.reverb" => Self::Reverb,
+            "audio.plugin" => Self::Plugin,
             _ => return None,
         })
     }
@@ -60,6 +64,7 @@ impl Kind {
             Self::Denoise => "audio.denoise",
             Self::Delay => "audio.delay",
             Self::Reverb => "audio.reverb",
+            Self::Plugin => "audio.plugin",
         }
     }
 
@@ -81,7 +86,53 @@ impl Kind {
             Self::Denoise => &["reduction_db", "noise_db"],
             Self::Delay => &["time_ms", "feedback", "mix"],
             Self::Reverb => &["size", "mix"],
+            Self::Plugin => &["mix"],
         }
+    }
+}
+
+/// Static configuration for an `audio.plugin` (built-in or CLAP/VST3/NKS) effect stage.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PluginFxPlan {
+    pub plugin_id: String,
+    pub patch_path: Option<String>,
+    pub params: Option<Vec<f32>>,
+    pub macro_deltas: Vec<f32>,
+    pub host_cmd: Option<Vec<String>>,
+    pub base_dir: PathBuf,
+}
+
+fn parse_csv_f32(raw: &str) -> Option<Vec<f32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let vals: Vec<f32> = trimmed
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    (!vals.is_empty()).then_some(vals)
+}
+
+fn parse_host_cmd(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed)
+        && !vec.is_empty()
+    {
+        return Some(vec);
+    }
+    let parts: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn static_text(params: &kerf_model::Params, name: &str) -> Option<String> {
+    match params.get(name) {
+        Some(Param::Static(Value::Text(t))) if !t.trim().is_empty() => Some(t.trim().to_owned()),
+        _ => None,
     }
 }
 
@@ -90,11 +141,16 @@ impl Kind {
 pub(crate) struct EffectPlan {
     kind: Kind,
     params: Vec<Param>,
+    plugin: Option<PluginFxPlan>,
 }
 
 impl EffectPlan {
-    /// `effect` as a plan; `None` for one that is not a sound effect.
-    pub(crate) fn lower(catalog: &Catalog, effect: &kerf_model::Effect) -> Option<Self> {
+    /// `effect` as a plan resolving relative sidecar paths (`.kerfpatch`) against `base_dir`.
+    pub(crate) fn lower_in_dir(
+        catalog: &Catalog,
+        effect: &kerf_model::Effect,
+        base_dir: Option<&Path>,
+    ) -> Option<Self> {
         let kind = Kind::of(effect.fx.as_str())?;
         let params = kind
             .names()
@@ -110,7 +166,33 @@ impl EffectPlan {
                 })
             })
             .collect();
-        Some(Self { kind, params })
+        let plugin = if kind == Kind::Plugin {
+            let plugin_id = static_text(&effect.params, "plugin")
+                .unwrap_or_else(|| "builtin.reverb".to_owned());
+            let patch_path = static_text(&effect.params, "patch");
+            let raw_params = static_text(&effect.params, "params").and_then(|s| parse_csv_f32(&s));
+            let macro_deltas = static_text(&effect.params, "macros")
+                .and_then(|s| parse_csv_f32(&s))
+                .unwrap_or_default();
+            let host_cmd = static_text(&effect.params, "host").and_then(|s| parse_host_cmd(&s));
+            Some(PluginFxPlan {
+                plugin_id,
+                patch_path,
+                params: raw_params,
+                macro_deltas,
+                host_cmd,
+                base_dir: base_dir
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            })
+        } else {
+            None
+        };
+        Some(Self {
+            kind,
+            params,
+            plugin,
+        })
     }
 
     /// The value of each parameter at `at`; 0 for one that is not a number (an expression that
@@ -147,6 +229,93 @@ trait Processor: Send {
     fn run(&mut self, frames: &mut [f32]);
 }
 
+/// Wraps a built-in or out-of-process CLAP/VST3/NKS [`PluginInstance`] as a streaming
+/// chunk-size-invariant [`Processor`] with exact PDC latency reporting and wet/dry mix.
+struct PluginFxProcessor {
+    instance: Option<Box<dyn PluginInstance>>,
+    latency: usize,
+    mix: f32,
+    dry_scratch: Vec<f32>,
+}
+
+impl PluginFxProcessor {
+    fn new(spec: Option<&PluginFxPlan>) -> Self {
+        let Some(spec) = spec else {
+            return Self {
+                instance: None,
+                latency: 0,
+                mix: 1.0,
+                dry_scratch: Vec::new(),
+            };
+        };
+        match crate::daw::load_daw_plugin(
+            &spec.plugin_id,
+            spec.patch_path.as_deref(),
+            spec.params.as_deref(),
+            spec.host_cmd.as_deref(),
+            &spec.base_dir,
+        ) {
+            Ok(mut inst) => {
+                if !spec.macro_deltas.is_empty() {
+                    let basis = crate::atlas::extract_stiff_macros(
+                        inst.as_mut(),
+                        spec.macro_deltas.len(),
+                        0.08,
+                    );
+                    crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, &spec.macro_deltas);
+                }
+                let latency = inst.latency_samples();
+                inst.reset();
+                Self {
+                    instance: Some(inst),
+                    latency,
+                    mix: 1.0,
+                    dry_scratch: Vec::new(),
+                }
+            }
+            Err(_) => Self {
+                instance: None,
+                latency: 0,
+                mix: 1.0,
+                dry_scratch: Vec::new(),
+            },
+        }
+    }
+}
+
+impl Processor for PluginFxProcessor {
+    fn set(&mut self, values: &[f64]) {
+        if let Some(&m) = values.first() {
+            self.mix = m.clamp(0.0, 1.0) as f32;
+        }
+    }
+
+    fn latency(&self) -> usize {
+        self.latency
+    }
+
+    fn run(&mut self, frames: &mut [f32]) {
+        let Some(inst) = self.instance.as_mut() else {
+            return;
+        };
+        if self.mix <= 1e-6 {
+            return;
+        }
+        if (self.mix - 1.0).abs() <= 1e-6 {
+            process_fx_chunked(inst.as_mut(), frames, DEFAULT_PLUGIN_BLOCK_FRAMES);
+            return;
+        }
+        self.dry_scratch.clear();
+        self.dry_scratch.extend_from_slice(frames);
+        process_fx_chunked(inst.as_mut(), frames, DEFAULT_PLUGIN_BLOCK_FRAMES);
+        let wet = self.mix;
+        let dry = 1.0 - wet;
+        for (dst, &orig) in frames.iter_mut().zip(&self.dry_scratch) {
+            *dst = orig * dry + *dst * wet;
+        }
+    }
+}
+
 fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
     match plan.kind {
         Kind::Eq3 => Box::new(biquad::Eq3::new([
@@ -165,6 +334,7 @@ fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
         Kind::Denoise => Box::new(denoise::Denoise::new()),
         Kind::Delay => Box::new(echo::Echo::delay()),
         Kind::Reverb => Box::new(echo::Echo::reverb()),
+        Kind::Plugin => Box::new(PluginFxProcessor::new(plan.plugin.as_ref())),
     }
 }
 

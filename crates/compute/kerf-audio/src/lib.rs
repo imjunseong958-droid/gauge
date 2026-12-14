@@ -50,8 +50,8 @@ pub use atlas_db::{
     IndexedSoundRecord, SoundAtlasIndex,
 };
 pub use daw::{
-    load_daw_plugin, render_daw_project, BusSend, DawBus, DawMixResult, DawProject, DawTrack,
-    DawTrackSource, PlacedMidiClip, TrackMixSummary,
+    daw_project_to_kerf_project, load_daw_plugin, render_daw_project, BusSend, DawBus,
+    DawMixResult, DawProject, DawTrack, DawTrackSource, PlacedMidiClip, TrackMixSummary,
 };
 pub use foley::{
     encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,

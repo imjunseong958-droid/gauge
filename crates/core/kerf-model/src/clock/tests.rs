@@ -542,6 +542,7 @@ fn edited() -> Project {
         markers: Vec::new(),
         world: None,
         warp: None,
+        tempo: None,
     });
     project
 }

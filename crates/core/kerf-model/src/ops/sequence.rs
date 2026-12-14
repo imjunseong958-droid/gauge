@@ -172,19 +172,17 @@ impl Editor<'_> {
         let at = self.bus_at(sequence, bus)?;
         let found = &mut self.project.sequences[at.0];
         let gone = found.buses.remove(at.1);
-        for track in found
-            .tracks
-            .iter_mut()
-            .filter(|t| t.bus.as_ref() == Some(bus))
-        {
-            track.bus.clone_from(&gone.to);
+        for track in &mut found.tracks {
+            if track.bus.as_ref() == Some(bus) {
+                track.bus.clone_from(&gone.to);
+            }
+            track.sends.retain(|send| send.to != *bus);
         }
-        for other in found
-            .buses
-            .iter_mut()
-            .filter(|b| b.to.as_ref() == Some(bus))
-        {
-            other.to.clone_from(&gone.to);
+        for other in &mut found.buses {
+            if other.to.as_ref() == Some(bus) {
+                other.to.clone_from(&gone.to);
+            }
+            other.sends.retain(|send| send.to != *bus);
         }
         Ok(())
     }

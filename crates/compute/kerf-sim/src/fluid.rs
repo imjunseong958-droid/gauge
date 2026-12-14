@@ -1437,7 +1437,7 @@ mod tests {
             velocity: [0.0, 0.4, 0.0],
         };
 
-        let first = grid.step(&[emitter.clone()], 1.0 / 30.0);
+        let first = grid.step(std::slice::from_ref(&emitter), 1.0 / 30.0);
         assert!(
             first.max_divergence_after < first.max_divergence_before * 0.15,
             "pressure projection should drastically reduce divergence: before={}, after={}",
@@ -1448,7 +1448,7 @@ mod tests {
         let initial_com_y = first.density_centroid_y;
         let mut last = first;
         for _ in 0..18 {
-            last = grid.step(&[emitter.clone()], 1.0 / 30.0);
+            last = grid.step(std::slice::from_ref(&emitter), 1.0 / 30.0);
         }
         assert!(
             last.density_centroid_y > initial_com_y + 0.15,

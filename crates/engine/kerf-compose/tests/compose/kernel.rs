@@ -1242,3 +1242,67 @@ sequence main rate=24 size=32x32
         "expected blended mid pixel for mix=0.5, got {px_half:?}"
     );
 }
+
+#[test]
+fn geometry_wrangle_gpu_matches_cpu_parity() {
+    use kerf_geom::sop::seed_icosphere;
+    use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
+    use kerf_kernel::wrangle::{apply_wrangle, WrangleTarget};
+
+    let geo = seed_icosphere(1.0, 3).expect("seed icosphere");
+    assert!(geo.point_count() > 500);
+
+    // Non-trivial procedural Geometry Wrangle reading @P, @N, ptnum/numpt, and DEC curvature.
+    let prog = CompiledProgram::compile_geometry(
+        "let disp = sin(P.x * 3.0 + time) * p0 + curvature * p1 + (ptnum / numpt) * 0.05; \
+         vec4(P.x + N.x * disp, P.y + N.y * disp, P.z + N.z * disp, 1.0)",
+    )
+    .expect("compile geometry wrangle");
+    let shader = prog.wgsl_cached();
+    assert_eq!(shader.entry_point, "fused_geometry");
+
+    // 1. Validate OpenCL-C portability of emitted `fused_geometry` WGSL unconditionally.
+    let cl_kernels = kerf_gpu::written_for_opencl(&shader.wgsl)
+        .expect("fused_geometry WGSL must translate cleanly to OpenCL C");
+    assert_eq!(cl_kernels, 1);
+
+    let uniforms = ProgramUniforms {
+        time: 0.75,
+        progress: 0.25,
+        onset: 0.0,
+        mix: 1.0,
+        audio: [0.0; 4],
+        stages: vec![StageParams {
+            p: [0.18, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..StageParams::default()
+        }],
+    };
+
+    let cpu = apply_wrangle(&geo, &prog, &uniforms, &WrangleTarget::Position, None, true)
+        .expect("CPU geometry wrangle");
+
+    // 2. Unified cached point-kernel dispatch (uses GPU if available, CPU fallback otherwise).
+    let gpu_res = kerf_compose::apply_geometry_wrangle_gpu(
+        kerf_gpu::shared(),
+        &geo,
+        &prog,
+        &uniforms,
+        &WrangleTarget::Position,
+        None,
+        true,
+    )
+    .expect("GPU geometry wrangle");
+
+    assert_eq!(gpu_res.point_count(), cpu.point_count());
+    let mut max_diff = 0.0_f64;
+    for (a, b) in cpu.positions.iter().zip(gpu_res.positions.iter()) {
+        for c in 0..3 {
+            assert!(b[c].is_finite());
+            max_diff = max_diff.max((a[c] - b[c]).abs());
+        }
+    }
+    assert!(
+        max_diff < 1e-4,
+        "Geometry Wrangle GPU vs CPU parity failed: max_diff={max_diff}"
+    );
+}

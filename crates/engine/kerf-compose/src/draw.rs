@@ -55,7 +55,7 @@ mod ready;
 mod share;
 mod spare;
 mod stack;
-mod three_d;
+pub(crate) mod three_d;
 mod titles;
 
 pub use gpu::gpu_settled;

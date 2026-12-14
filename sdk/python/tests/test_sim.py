@@ -13,6 +13,7 @@ from kpy.sim import (
     build_fracture_request,
     build_inverse_design_request,
     build_ipc_request,
+    build_mpm_request,
 )
 
 
@@ -48,6 +49,17 @@ class TestSimSpecs(unittest.TestCase):
         self.assertEqual(fluid_req["solver"], "smoke_fluid")
         self.assertEqual(fluid_req["dims"], [16, 24, 16])
         self.assertEqual(fluid_req["render"]["width"], 64)
+
+        mpm_req = build_mpm_request(
+            kpy.Geo.box(size=(0.5, 0.5, 0.5)).transform(translate=(0.0, 0.8, 0.0)),
+            material=kpy.MpmSnow(youngs_modulus=6000.0, hardening=8.0),
+            dims=(20, 20, 20),
+            frames=10,
+        )
+        self.assertEqual(mpm_req["op"], "sim")
+        self.assertEqual(mpm_req["solver"], "mpm")
+        self.assertEqual(mpm_req["material"]["kind"], "snow")
+        self.assertEqual(mpm_req["material"]["hardening"], 8.0)
 
         inv_req = build_inverse_design_request(
             kpy.Geo.box(size=(1.0, 1.0, 1.0)),

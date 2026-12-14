@@ -53,7 +53,7 @@ pub(super) mod mesh;
 mod mesh_aovs;
 pub(super) mod physics;
 mod seen;
-pub(super) mod surface;
+pub(crate) mod surface;
 mod texture;
 pub(super) mod volume;
 pub(super) mod world;

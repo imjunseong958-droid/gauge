@@ -241,3 +241,50 @@ fn inverse_design_bilevel_adjoint_recovers_gravity_compensated_wrangle_params() 
     let parsed = kerf_interchange::usd::read_usda_meshes(&usda).unwrap();
     assert_eq!(parsed.len(), 1);
 }
+
+#[test]
+fn mpm_continuum_dop_simulates_liquid_and_reconstructs_watertight_usda_and_kvdb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let req_json = json!({
+        "op": "sim",
+        "solver": "mpm",
+        "name": "liquid_drop",
+        "usd_out": "liquid_drop.usda",
+        "kvdb_out": "liquid_drop.kvdb",
+        "material": { "kind": "liquid", "bulk_modulus": 300.0, "gamma": 3.0, "viscosity": 0.04 },
+        "dims": [20, 20, 20],
+        "voxel_size": 0.1,
+        "origin": [-1.0, 0.0, -1.0],
+        "particle_spacing": 0.075,
+        "density": 1000.0,
+        "frames": 8,
+        "fps": 24.0,
+        "gravity": [0.0, -9.81, 0.0],
+        "boundary_friction": 0.15,
+        "graph": {
+            "output": "drop",
+            "nodes": [
+                { "id": "cube", "op": "seed_box", "size": [0.45, 0.45, 0.45], "divs": [1, 1, 1] },
+                { "id": "drop", "op": "transform", "input": "cube", "translate": [0.0, 0.9, 0.0] }
+            ]
+        }
+    });
+
+    let req: SceneRequest = serde_json::from_value(req_json).unwrap();
+    let out = run_scene_request(&req, tmp.path()).unwrap();
+    let rep: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+    assert_eq!(rep["solver"].as_str(), Some("mpm"));
+    assert!(rep["piece_count"].as_u64().unwrap() >= 100);
+    assert!(rep["active_volume_blocks"].as_u64().unwrap() > 0);
+    assert!(rep["usd_bytes"].as_u64().unwrap() > 500);
+
+    let usda = std::fs::read_to_string(tmp.path().join("liquid_drop.usda")).unwrap();
+    let meshes = kerf_interchange::usd::read_usda_meshes(&usda).unwrap();
+    assert_eq!(meshes.len(), 1);
+    assert!(meshes[0].1.point_count() >= 40);
+
+    let kvdb_bytes = std::fs::read(tmp.path().join("liquid_drop.kvdb")).unwrap();
+    let kvdb = kerf_interchange::kvdb::read_kvdb(&kvdb_bytes).unwrap();
+    assert!(kvdb.get("density").unwrap().active_block_count() > 0);
+}

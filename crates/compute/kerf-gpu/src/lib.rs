@@ -120,7 +120,21 @@ pub struct Gpu {
     pass: OnceLock<Option<pass::Kernels>>,
     pyramid: OnceLock<Option<pyramid::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
+    /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
+    point_kernels: Mutex<HashMap<(u64, u64), PointKernelPipe>>,
     kept: Mutex<kept::Store<Kept>>,
+}
+
+type PointKernelPipe = Arc<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>;
+
+/// Descriptor for a cached 5-`vec4<f32>` point-domain WGSL compute shader (`KernelDomain::Surface`
+/// or `KernelDomain::Geometry`) dispatched via [`Gpu::dispatch_cached_point_kernel`].
+#[derive(Clone, Copy, Debug)]
+pub struct PointKernelSpec<'a> {
+    pub fingerprint: (u64, u64),
+    pub wgsl: &'a str,
+    pub entry_point: &'a str,
+    pub workgroup_size: u32,
 }
 
 /// How a GPU analytic SDF mask combines with prior masks (`kerf_model::MaskMode`).
@@ -1051,6 +1065,7 @@ impl Gpu {
             pass: OnceLock::new(),
             pyramid: OnceLock::new(),
             mask: OnceLock::new(),
+            point_kernels: Mutex::new(HashMap::new()),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
         })
     }
@@ -1257,6 +1272,75 @@ impl Gpu {
             return None;
         }
         out
+    }
+
+    /// Compile (once per `spec.fingerprint`) and execute a cached 5-`vec4<f32>` point-domain WGSL
+    /// compute shader (`KernelDomain::Surface` `fused_surface` or `KernelDomain::Geometry`
+    /// `fused_geometry`) using [`surface_kernel_layout`] and [`Self::dispatch_surface_kernel`].
+    pub fn dispatch_cached_point_kernel(
+        &self,
+        spec: PointKernelSpec<'_>,
+        uniforms: &[[f32; 4]],
+        packed_points: &[[f32; 4]],
+        point_count: usize,
+    ) -> Option<Vec<[f32; 4]>> {
+        const MAX_POINT_KERNEL_CACHE: usize = 128;
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let cached = {
+            let guard = self
+                .point_kernels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.get(&spec.fingerprint).cloned()
+        };
+        let pipe = match cached {
+            Some(hit) => hit,
+            None => {
+                let built = self
+                    .build(|device| {
+                        let layout = surface_kernel_layout(device);
+                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some(spec.entry_point),
+                            source: wgpu::ShaderSource::Wgsl(spec.wgsl.into()),
+                        });
+                        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("kerf-point-kernel-pl"),
+                            bind_group_layouts: &[Some(&layout)],
+                            immediate_size: 0,
+                        });
+                        let pipeline =
+                            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                                label: Some(spec.entry_point),
+                                layout: Some(&pl),
+                                module: &module,
+                                entry_point: Some(spec.entry_point),
+                                compilation_options: Default::default(),
+                                cache: None,
+                            });
+                        Arc::new((layout, pipeline))
+                    })
+                    .ok()?;
+                let mut guard = self
+                    .point_kernels
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if guard.len() >= MAX_POINT_KERNEL_CACHE {
+                    guard.clear();
+                }
+                guard.insert(spec.fingerprint, Arc::clone(&built));
+                built
+            }
+        };
+        self.dispatch_surface_kernel(
+            &pipe.0,
+            &pipe.1,
+            uniforms,
+            packed_points,
+            point_count,
+            spec.workgroup_size,
+        )
     }
 
     /// Start a frame.

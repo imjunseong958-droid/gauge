@@ -8,6 +8,7 @@ fn geo_graph_pipeline_runs_wrangle_vdb_fracture_and_writes_valid_glb() {
         "op": "geo",
         "name": "fractured_rock",
         "out": "rock.glb",
+        "usd_out": "rock.usda",
         "constraints_out": "constraints.json",
         "split_by": "piece",
         "graph": {
@@ -36,6 +37,7 @@ fn geo_graph_pipeline_runs_wrangle_vdb_fracture_and_writes_valid_glb() {
 
     assert_eq!(report["piece_count"].as_u64(), Some(5));
     assert!(report["bytes"].as_u64().unwrap() > 1000);
+    assert!(report["usd_bytes"].as_u64().unwrap() > 1000);
     assert!(report["constraints"].as_array().unwrap().len() >= 4);
     assert!(tmp.path().join("constraints.json").is_file());
 
@@ -47,4 +49,13 @@ fn geo_graph_pipeline_runs_wrangle_vdb_fracture_and_writes_valid_glb() {
     assert_eq!(gltf["meshes"].as_array().unwrap().len(), 5);
     assert!(gltf["asset"]["extras"]["kerf_geo_hash"].is_string());
     assert!(gltf["asset"]["extras"]["fracture_constraints"].is_array());
+
+    // Verify OpenUSD (.usda) parses cleanly back into 5 shard GeoTables with `inside` GeomSubsets.
+    let usda_text = std::fs::read_to_string(tmp.path().join("rock.usda")).unwrap();
+    let usd_meshes = kerf_interchange::usd::read_usda_meshes(&usda_text).unwrap();
+    assert_eq!(usd_meshes.len(), 5);
+    for (_name, shard_geo) in &usd_meshes {
+        assert!(shard_geo.prim_groups.contains_key("inside"));
+        assert!(shard_geo.polygon_count() >= 4);
+    }
 }

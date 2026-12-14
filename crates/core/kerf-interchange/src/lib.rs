@@ -6,9 +6,11 @@
 //! file, the list of what it does not carry; `otio` converts between a
 //! project and the timeline an `.otio` file holds.
 
+pub mod exr;
 pub mod fcpxml;
 pub mod otio;
 pub mod otio_json;
+pub mod usd;
 
 use kerf_model::Project;
 use serde::{Deserialize, Serialize};

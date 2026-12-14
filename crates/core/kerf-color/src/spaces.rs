@@ -2,9 +2,11 @@
 //! spaces a clip can be interpreted as (Interpret Footage ▸ Color Management), and the colour
 //! settings of a sequence.
 //!
-//! All primaries here share the D65 white, so going from one RGB space to another is RGB → XYZ →
-//! RGB with no white-point adaptation in between. The RGB → XYZ matrix of a space is its
-//! normalised primary matrix, derived from the chromaticities as in SMPTE RP 177.
+//! Broadcast and camera gamuts share the D65 white point, so going between them is RGB → XYZ →
+//! RGB with no white-point adaptation in between. Academy ACES gamuts (`AcesCg` / AP1 and
+//! `Aces2065_1` / AP0) use the D60 white point; conversions crossing white points apply Bradford
+//! chromatic adaptation (`bradford_adapt`). The RGB → XYZ matrix of a space is its normalised
+//! primary matrix, derived from the chromaticities as in SMPTE RP 177.
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +18,9 @@ pub type Mat3 = [[f64; 3]; 3];
 /// CIE 1931 chromaticity of the D65 white point.
 pub const D65: [f64; 2] = [0.3127, 0.329];
 
+/// CIE 1931 chromaticity of the Academy ACES D60 white point (SMPTE ST 2065-1 / S-2014-004).
+pub const D60: [f64; 2] = [0.32168, 0.33767];
+
 /// The identity [`Mat3`].
 pub const IDENTITY: Mat3 = diagonal(1.0);
 
@@ -24,7 +29,7 @@ const fn diagonal(k: f64) -> Mat3 {
     [[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k]]
 }
 
-/// A set of RGB primaries (all D65).
+/// A set of RGB primaries (D65 for broadcast/camera gamuts; D60 for Academy ACES AP1/AP0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Gamut {
     Bt709,
@@ -46,6 +51,10 @@ pub enum Gamut {
     DGamut,
     /// Fujifilm F-Gamut C (F-Log2 C). F-Gamut itself has the BT.2020 primaries.
     FGamutC,
+    /// Academy ACEScg working space (AP1 primaries, D60 white point, S-2014-004).
+    AcesCg,
+    /// Academy ACES2065-1 archival interchange space (AP0 primaries, D60 white point, ST 2065-1).
+    Aces2065_1,
 }
 
 /// A chromaticity, for laying out the primaries table.
@@ -55,8 +64,8 @@ const fn xy(x: f64, y: f64) -> [f64; 2] {
 
 impl Gamut {
     /// Chromaticities of the red, green and blue primaries. Taken from ITU-R BT.709-6 and
-    /// BT.2020-2, SMPTE EG 432-1 for P3, and for the camera gamuts the vendor documents the
-    /// crate README lists.
+    /// BT.2020-2, SMPTE EG 432-1 for P3, Academy S-2014-004 / ST 2065-1 for ACES AP1/AP0, and
+    /// for the camera gamuts the vendor documents the crate README lists.
     pub fn primaries(self) -> [[f64; 2]; 3] {
         use Gamut as G;
         //            red                 green               blue
@@ -72,12 +81,22 @@ impl Gamut {
             G::Awg4 => [xy(0.7347, 0.2653), xy(0.1424, 0.8576), xy(0.0991, -0.0308)],
             G::DGamut => [xy(0.71, 0.31), xy(0.21, 0.88), xy(0.09, -0.08)],
             G::FGamutC => [xy(0.7347, 0.2653), xy(0.0263, 0.9737), xy(0.1173, -0.0224)],
+            G::AcesCg => [xy(0.713, 0.293), xy(0.165, 0.830), xy(0.128, 0.044)],
+            G::Aces2065_1 => [xy(0.7347, 0.2653), xy(0.0, 1.0), xy(0.0001, -0.077)],
         }
     }
 
-    /// Linear RGB to CIE XYZ, scaled so that RGB white has Y = 1.
+    /// CIE 1931 reference white point of this gamut (`D60` for ACES, `D65` otherwise).
+    pub const fn white_point(self) -> [f64; 2] {
+        match self {
+            Self::AcesCg | Self::Aces2065_1 => D60,
+            _ => D65,
+        }
+    }
+
+    /// Linear RGB to CIE XYZ, scaled so that RGB white has Y = 1 at [`Self::white_point`].
     pub fn to_xyz(self) -> Mat3 {
-        npm(self.primaries(), D65)
+        npm(self.primaries(), self.white_point())
     }
 
     /// How much each of R, G, B contributes to luminance: the Y row of [`Gamut::to_xyz`].
@@ -90,6 +109,29 @@ impl Gamut {
 /// XYZ of a chromaticity at unit luminance (Y = 1).
 fn unit_luminance_xyz([x, y]: [f64; 2]) -> [f64; 3] {
     [x / y, 1.0, (1.0 - x - y) / y]
+}
+
+/// Bradford cone-response matrix (Lindbloom / Academy ACES chromatic adaptation standard).
+const BRADFORD: Mat3 = [
+    [0.8951, 0.2664, -0.1614],
+    [-0.7502, 1.7135, 0.0367],
+    [0.0389, -0.0685, 1.0296],
+];
+
+/// Bradford XYZ chromatic adaptation matrix moving `src_white` to `dst_white`.
+pub fn bradford_adapt(src_white: [f64; 2], dst_white: [f64; 2]) -> Mat3 {
+    if src_white == dst_white {
+        return IDENTITY;
+    }
+    let src_cone = mul_vec(&BRADFORD, unit_luminance_xyz(src_white));
+    let dst_cone = mul_vec(&BRADFORD, unit_luminance_xyz(dst_white));
+    let scale = [
+        [dst_cone[0] / src_cone[0], 0.0, 0.0],
+        [0.0, dst_cone[1] / src_cone[1], 0.0],
+        [0.0, 0.0, dst_cone[2] / src_cone[2]],
+    ];
+    let inv_b = inverse(&BRADFORD);
+    mul(&inv_b, &mul(&scale, &BRADFORD))
 }
 
 /// Normalised primary matrix (SMPTE RP 177): the RGB → XYZ matrix whose columns are the three
@@ -137,13 +179,18 @@ pub fn inverse(m: &Mat3) -> Mat3 {
     adjugate.map(|row| row.map(|v| v * reciprocal))
 }
 
-/// Linear RGB in `src` → linear RGB in `dst`.
+/// Linear RGB in `src` → linear RGB in `dst` (with Bradford chromatic adaptation when white points differ).
 pub fn gamut_matrix(src: Gamut, dst: Gamut) -> Mat3 {
-    if src != dst {
-        let from_xyz = inverse(&dst.to_xyz());
-        mul(&from_xyz, &src.to_xyz())
+    if src == dst {
+        return IDENTITY;
+    }
+    let from_xyz = inverse(&dst.to_xyz());
+    let to_xyz = src.to_xyz();
+    if src.white_point() == dst.white_point() {
+        mul(&from_xyz, &to_xyz)
     } else {
-        IDENTITY
+        let adapt = bradford_adapt(src.white_point(), dst.white_point());
+        mul(&from_xyz, &mul(&adapt, &to_xyz))
     }
 }
 
@@ -206,6 +253,10 @@ pub enum ColorSpace {
     FLog2CFGamutC,
     /// Linear light with BT.709 primaries (EXR-style float sources).
     Linear709,
+    /// Academy ACEScg linear VFX working space (AP1 primaries, D60 white point).
+    AcesCg,
+    /// Academy ACES2065-1 linear archival interchange space (AP0 primaries, D60 white point).
+    Aces2065_1,
 }
 
 /// Everything fixed about one [`ColorSpace`].
@@ -235,7 +286,7 @@ const fn row(
     }
 }
 
-const SPACE_COUNT: usize = 19;
+const SPACE_COUNT: usize = 21;
 
 /// One row per colour space, in declaration order (checked when [`ColorSpace::ALL`] is built).
 const SPACE_ROWS: [SpaceRow; SPACE_COUNT] = {
@@ -351,6 +402,20 @@ const SPACE_ROWS: [SpaceRow; SPACE_COUNT] = {
             "linear709",
             "Linear (Rec. 709 primaries)",
             G::Bt709,
+            Curve::Linear,
+        ),
+        row(
+            S::AcesCg,
+            "acescg",
+            "ACEScg (AP1 Linear)",
+            G::AcesCg,
+            Curve::Linear,
+        ),
+        row(
+            S::Aces2065_1,
+            "aces2065-1",
+            "ACES2065-1 (AP0 Linear)",
+            G::Aces2065_1,
             Curve::Linear,
         ),
     ]
@@ -515,5 +580,55 @@ mod tests {
             let round_trip = mul(&gamut_matrix(Gamut::Bt709, cam), &to_709);
             assert_matrix_near(&round_trip, &IDENTITY, 1e-9);
         }
+    }
+
+    #[test]
+    fn acescg_and_aces2065_1_match_academy_spec_and_bradford_round_trip() {
+        // Academy S-2014-004 AP0 (ACES2065-1) -> AP1 (ACEScg) matrix (shared D60 white).
+        let ap0_to_ap1_spec = [
+            [1.4514393161, -0.2365107469, -0.2149285693],
+            [-0.0765537734, 1.1762296998, -0.0996759264],
+            [0.0083161484, -0.0060324498, 0.9977163014],
+        ];
+        assert_matrix_near(
+            &gamut_matrix(Gamut::Aces2065_1, Gamut::AcesCg),
+            &ap0_to_ap1_spec,
+            1e-4,
+        );
+
+        // ACEScg (AP1, D60) -> Linear Rec.709 (D65) with Bradford chromatic adaptation.
+        let ap1_to_709_spec = [
+            [1.70505, -0.62179, -0.08326],
+            [-0.13026, 1.14080, -0.01055],
+            [-0.02400, -0.12897, 1.15297],
+        ];
+        let ap1_to_709 = gamut_matrix(Gamut::AcesCg, Gamut::Bt709);
+        assert_matrix_near(&ap1_to_709, &ap1_to_709_spec, 5e-4);
+
+        // Cross-white-point conversions (D60 <-> D65) preserve neutral white and invert exactly.
+        for aces in [Gamut::AcesCg, Gamut::Aces2065_1] {
+            for target in [Gamut::Bt709, Gamut::Bt2020, Gamut::P3D65] {
+                let fwd = gamut_matrix(aces, target);
+                let inv = gamut_matrix(target, aces);
+                let white = mul_vec(&fwd, [1.0; 3]);
+                assert!(
+                    white.iter().all(|v| (v - 1.0).abs() < 1e-9),
+                    "{aces:?}->{target:?}: {white:?}"
+                );
+                assert_matrix_near(&mul(&inv, &fwd), &IDENTITY, 1e-9);
+            }
+        }
+
+        // ColorSpace metadata and stable ID lookup.
+        assert_eq!(ColorSpace::from_id("acescg"), Some(ColorSpace::AcesCg));
+        assert_eq!(
+            ColorSpace::from_id("aces2065-1"),
+            Some(ColorSpace::Aces2065_1)
+        );
+        assert_eq!(ColorSpace::AcesCg.curve(), Curve::Linear);
+        assert_eq!(ColorSpace::Aces2065_1.curve(), Curve::Linear);
+        assert!(!ColorSpace::AcesCg.is_log());
+        assert_eq!(ColorSpace::AcesCg.gamut(), Gamut::AcesCg);
+        assert_eq!(ColorSpace::Aces2065_1.gamut(), Gamut::Aces2065_1);
     }
 }

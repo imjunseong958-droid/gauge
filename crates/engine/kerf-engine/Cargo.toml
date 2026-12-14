@@ -22,6 +22,7 @@ required-features = ["cli"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
+kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-compose = { path = "../kerf-compose" }
 kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }

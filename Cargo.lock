@@ -3599,8 +3599,11 @@ dependencies = [
 name = "kerf-audio"
 version = "0.1.8"
 dependencies = [
+ "base64",
  "kerf-lang",
  "kerf-model",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3782,6 +3785,7 @@ version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
+ "kerf-audio",
  "kerf-color",
  "kerf-compose",
  "kerf-generate-api",

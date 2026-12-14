@@ -944,6 +944,24 @@ pub(crate) fn run_scene(spec: &Path, requested: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// `kerf audio <spec>`: run procedural SFX (`sfx_render`) or DAW/music Sound Atlas operations
+/// (`scan_plugins`, `render_midi`, `extract_macros`, `probe_fx`, `snap_patch`,
+/// `audio_contact_sheet`, `search_atlas`, `refine_search`).
+pub(crate) fn run_audio(spec: &Path, requested: Option<&Path>) -> Result<()> {
+    let raw =
+        std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
+    let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.to_path_buf());
+    let base = abs
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    crate::acting::spec_written_where_a_tool_may(&raw, &base, requested)?;
+    let parsed: kerf_engine::audio::AudioStudioRequest = serde_json::from_str(&raw)
+        .map_err(|e| crate::coded(crate::USAGE, format!("parsing the audio spec's JSON: {e}")))?;
+    let val = kerf_engine::audio::run_studio_request(&parsed, &base).map_err(|e| anyhow!("{e}"))?;
+    crate::say!("{}", serde_json::to_string(&val)?);
+    Ok(())
+}
+
 /// No picture has more frames a second than this: a rate above it is a clock's.
 const MOST_FRAMES_A_SECOND: f64 = 1000.0;
 

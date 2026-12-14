@@ -368,6 +368,11 @@ enum Command {
         /// The JSON spec.
         spec: PathBuf,
     },
+    /// Run a procedural SFX or DAW/music studio op from a JSON spec (`sfx_render`, `scan_plugins`, `render_midi`, `extract_macros`, `probe_fx`, `snap_patch`, `audio_contact_sheet`, `search_atlas`, `refine_search`). Paths are from the spec's folder. No project or daemon needed.
+    Audio {
+        /// The JSON spec.
+        spec: PathBuf,
+    },
     /// Run broadcast Picture QC (gamut, luma levels, flashing, black frames) without starting kerfd.
     Qc {
         /// `.kerf` document or project directory (defaults to `--dir` or `.`).
@@ -727,6 +732,7 @@ fn run() -> Result<()> {
         }
         Some(Command::Picture { spec }) => return direct::run_picture(spec, requested.as_deref()),
         Some(Command::Scene { spec }) => return direct::run_scene(spec, requested.as_deref()),
+        Some(Command::Audio { spec }) => return direct::run_audio(spec, requested.as_deref()),
         Some(Command::Qc { project, sequence }) => {
             return direct::run_qc(
                 project.as_deref(),

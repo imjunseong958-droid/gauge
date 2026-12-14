@@ -6,6 +6,7 @@
 //! and is re-exported here for a single coherent API. (Live hardware audio/video playback
 //! stays in `kerf-playback` so headless CLI/MCP builds never pull audio drivers.)
 
+pub use kerf_audio as audio;
 pub use kerf_compose as compose;
 pub use kerf_media::{error, media, process};
 pub use kerf_oracle as oracle;

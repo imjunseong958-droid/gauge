@@ -8,11 +8,11 @@ import unittest
 from pathlib import Path
 
 import kpy
-from kpy.sim import build_fracture_request, build_ipc_request
+from kpy.sim import build_fluid_request, build_fracture_request, build_ipc_request
 
 
 class TestSimSpecs(unittest.TestCase):
-    def test_build_fracture_and_ipc_requests(self) -> None:
+    def test_build_fracture_ipc_and_fluid_requests(self) -> None:
         shards = kpy.Geo.box(size=(1.2, 1.2, 1.2)).voronoi_fracture(count=4, seed=3)
         req = build_fracture_request(
             shards,
@@ -33,6 +33,16 @@ class TestSimSpecs(unittest.TestCase):
         )
         self.assertEqual(ipc_req["solver"], "ipc_cloth")
         self.assertEqual(len(ipc_req["obstacles"]), 2)
+
+        fluid_req = build_fluid_request(
+            emitters=[kpy.FluidEmitter(center=(0.0, 0.4, 0.0), radius=0.3, temperature=2100.0)],
+            dims=(16, 24, 16),
+            frames=8,
+            render=kpy.VolumeRender(width=64, height=64),
+        )
+        self.assertEqual(fluid_req["solver"], "smoke_fluid")
+        self.assertEqual(fluid_req["dims"], [16, 24, 16])
+        self.assertEqual(fluid_req["render"]["width"], 64)
 
     def test_sim_report_from_json(self) -> None:
         rep = kpy.SimReport.from_json(

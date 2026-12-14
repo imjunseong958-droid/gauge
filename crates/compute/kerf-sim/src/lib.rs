@@ -20,6 +20,7 @@ pub mod avoid;
 pub mod cache;
 mod corot;
 pub mod director;
+pub mod fluid;
 pub mod fracture;
 pub mod ipc;
 mod obstacle;
@@ -33,6 +34,10 @@ pub mod world;
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::{SurfaceStepDrive, SurfaceTimeline, WorldTimeline};
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
+pub use fluid::{
+    FluidConfig, FluidEmitter, FluidGrid, FluidStepStats, SparseVolumeGrid, EMPTY_BLOCK,
+    VOLUME_BLOCK_DIM, VOLUME_BLOCK_VOXELS,
+};
 pub use fracture::{
     polyhedral_mass_properties, BreakEvent, FracturePiece, FracturePlane, FractureSimConfig,
     FractureWorld, GlueBond, PolyhedralInertia,

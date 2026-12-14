@@ -11,19 +11,22 @@ use std::path::{Path, PathBuf};
 
 use kerf_geom::geo::GeoTable;
 use kerf_geom::sop::FractureResult;
+use kerf_interchange::exr::write_exr;
 use kerf_interchange::usd::{
-    write_usda, UsdMaterial, UsdMesh, UsdPrim, UsdStage, UsdTransform, UsdXform,
+    write_usda, UsdMaterial, UsdMesh, UsdPrim, UsdStage, UsdTransform, UsdVolume, UsdXform,
 };
 use kerf_media::error::{EngineError, Result};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
 use kerf_oracle::{BacktrackingGradientOptimizer, OptimizeConfig, OracleContext};
+use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
 use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
 use serde::{Deserialize, Serialize};
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
+use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
 
 fn default_frames() -> usize {
     24
@@ -181,6 +184,96 @@ pub enum SimSolverSpec {
         #[serde(default)]
         obstacles: Vec<IpcObstacleSpec>,
     },
+    /// Eulerian 3D MAC staggered-grid Pyro/Smoke fluid solver with MacCormack advection,
+    /// Vorticity Confinement, Red–Black SOR Hodge–Helmholtz projection, sparse $8^3$ pruning,
+    /// `UsdVolVolume` export, and optional analytical RTE ACEScg multi-AOV EXR plate render.
+    SmokeFluid {
+        #[serde(default = "default_fluid_dims")]
+        dims: [usize; 3],
+        #[serde(default = "default_fluid_voxel_size")]
+        voxel_size: f32,
+        #[serde(default = "default_fluid_origin")]
+        origin: [f32; 3],
+        #[serde(default = "default_frames")]
+        frames: usize,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_fluid_substeps")]
+        substeps: usize,
+        #[serde(default = "default_buoyancy_beta")]
+        buoyancy_beta: f32,
+        #[serde(default = "default_vorticity")]
+        vorticity_confinement: f32,
+        #[serde(default = "default_dissipation")]
+        density_dissipation: f32,
+        #[serde(default = "default_cooling")]
+        temperature_cooling: f32,
+        #[serde(default = "default_true")]
+        open_top: bool,
+        #[serde(default)]
+        emitters: Vec<FluidEmitterSpec>,
+        /// Optional volumetric ACEScg multi-AOV `.exr` output path.
+        #[serde(default)]
+        exr_out: Option<PathBuf>,
+        /// Optional camera/scattering/blackbody parameters for volumetric `.exr` rendering.
+        #[serde(default)]
+        render: Option<VolumeRenderConfig>,
+    },
+}
+
+fn default_fluid_dims() -> [usize; 3] {
+    [24, 32, 24]
+}
+
+fn default_fluid_voxel_size() -> f32 {
+    0.08
+}
+
+fn default_fluid_origin() -> [f32; 3] {
+    [-0.96, 0.0, -0.96]
+}
+
+fn default_fluid_substeps() -> usize {
+    2
+}
+
+fn default_buoyancy_beta() -> f32 {
+    0.012
+}
+
+fn default_vorticity() -> f32 {
+    1.5
+}
+
+fn default_dissipation() -> f32 {
+    0.15
+}
+
+fn default_cooling() -> f32 {
+    0.8
+}
+
+fn default_emitter_temp() -> f32 {
+    1800.0
+}
+
+fn default_emitter_density() -> f32 {
+    4.0
+}
+
+/// Spherical smoke/fire/velocity emitter specification for `SmokeFluid`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FluidEmitterSpec {
+    pub center: [f32; 3],
+    pub radius: f32,
+    #[serde(default = "default_emitter_density")]
+    pub density_rate: f32,
+    #[serde(default = "default_emitter_temp")]
+    pub temperature: f32,
+    #[serde(default)]
+    pub fuel_rate: f32,
+    #[serde(default)]
+    pub velocity: [f32; 3],
 }
 
 /// Serializable record of one broken glue bond event.
@@ -212,6 +305,14 @@ pub struct SimReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usd_out: Option<PathBuf>,
     pub usd_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exr_out: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exr_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_volume_blocks: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_stats: Option<VolumeRenderStats>,
 }
 
 fn write_usd_file(base_dir: &Path, rel: &Path, stage: &UsdStage) -> Result<(PathBuf, usize)> {
@@ -410,6 +511,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 final_positions,
                 usd_out,
                 usd_bytes,
+                exr_out: None,
+                exr_bytes: None,
+                active_volume_blocks: None,
+                volume_stats: None,
             })
         }
         SimSolverSpec::IpcCloth {
@@ -577,6 +682,145 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 final_positions: state.positions,
                 usd_out,
                 usd_bytes,
+                exr_out: None,
+                exr_bytes: None,
+                active_volume_blocks: None,
+                volume_stats: None,
+            })
+        }
+        SimSolverSpec::SmokeFluid {
+            dims,
+            voxel_size,
+            origin,
+            frames,
+            fps,
+            substeps,
+            buoyancy_beta,
+            vorticity_confinement,
+            density_dissipation,
+            temperature_cooling,
+            open_top,
+            emitters,
+            exr_out,
+            render,
+        } => {
+            let frames = (*frames).max(1);
+            let fps = if fps.is_finite() && *fps > 0.0 {
+                *fps
+            } else {
+                24.0
+            };
+            let substeps = (*substeps).clamp(1, 16);
+            let dt = (1.0 / (fps * substeps as f64)) as f32;
+
+            let cfg = FluidConfig {
+                dims: *dims,
+                voxel_size: *voxel_size,
+                origin: *origin,
+                buoyancy_beta: *buoyancy_beta,
+                vorticity_confinement: *vorticity_confinement,
+                density_dissipation: *density_dissipation,
+                temperature_cooling: *temperature_cooling,
+                open_top: *open_top,
+                ..FluidConfig::default()
+            };
+            let mut grid = FluidGrid::new(cfg).map_err(EngineError::msg)?;
+            let sim_emitters: Vec<FluidEmitter> = emitters
+                .iter()
+                .map(|e| FluidEmitter {
+                    center: e.center,
+                    radius: e.radius,
+                    density_rate: e.density_rate,
+                    temperature: e.temperature,
+                    fuel_rate: e.fuel_rate,
+                    velocity: e.velocity,
+                })
+                .collect();
+
+            let mut max_speed = 0.0f64;
+            let mut last_centroid_y = origin[1] as f64;
+            for _frame in 0..frames {
+                for _sub in 0..substeps {
+                    let st = grid.step(&sim_emitters, dt);
+                    max_speed = max_speed.max(st.max_speed as f64);
+                    last_centroid_y = st.density_centroid_y as f64;
+                }
+            }
+
+            let (sparse_rho, sparse_temp) = grid.extract_sparse_volumes(1e-3);
+            let active_blocks = sparse_rho.active_block_count();
+            let (lo, hi) = sparse_rho.world_bounds();
+
+            let (exr_path, exr_bytes, volume_stats) = if let Some(rel) = exr_out {
+                let rcfg = render.clone().unwrap_or_default();
+                let (img, stats) = render_sparse_volume_exr(&sparse_rho, Some(&sparse_temp), &rcfg);
+                let bytes = write_exr(&img)
+                    .map_err(|e| EngineError::msg(format!("encoding volumetric EXR: {e}")))?;
+                let path = base_dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        EngineError::msg(format!("making {}: {e}", parent.display()))
+                    })?;
+                }
+                let nbytes = bytes.len();
+                std::fs::write(&path, bytes)
+                    .map_err(|e| EngineError::msg(format!("writing {}: {e}", path.display())))?;
+                (Some(path), Some(nbytes), Some(stats))
+            } else {
+                (None, None, None)
+            };
+
+            let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
+                let mut stage = UsdStage::new("World");
+                stage.fps = fps;
+                stage.doc = Some("Kerf Eulerian Sparse-8^3 Pyro/Smoke Fluid DOP output".to_owned());
+                let extent = [
+                    [lo[0] as f64, lo[1] as f64, lo[2] as f64],
+                    [hi[0] as f64, hi[1] as f64, hi[2] as f64],
+                ];
+                stage.children.push(UsdPrim::Volume(UsdVolume {
+                    name: format!("{}_density", req.name),
+                    file_path: format!("{}.vdb", req.name),
+                    grid_name: "density".to_owned(),
+                    voxel_size: *voxel_size as f64,
+                    extent,
+                    transform: UsdTransform::Identity,
+                }));
+                stage.children.push(UsdPrim::Volume(UsdVolume {
+                    name: format!("{}_temperature", req.name),
+                    file_path: format!("{}.vdb", req.name),
+                    grid_name: "temperature".to_owned(),
+                    voxel_size: *voxel_size as f64,
+                    extent,
+                    transform: UsdTransform::Identity,
+                }));
+                let (p, n) = write_usd_file(base_dir, rel, &stage)?;
+                (Some(p), n)
+            } else {
+                (None, 0)
+            };
+
+            let center_x = 0.5 * (lo[0] as f64 + hi[0] as f64);
+            let center_z = 0.5 * (lo[2] as f64 + hi[2] as f64);
+            Ok(SimReport {
+                solver: "smoke_fluid".to_owned(),
+                frames,
+                fps,
+                piece_count: active_blocks,
+                initial_bonds: 0,
+                intact_bonds: 0,
+                broken_bonds: 0,
+                break_events: Vec::new(),
+                min_obstacle_clearance: None,
+                min_y: lo[1] as f64,
+                max_speed,
+                final_positions: vec![[center_x, last_centroid_y, center_z]],
+                usd_out,
+                usd_bytes,
+                exr_out: exr_path,
+                exr_bytes,
+                active_volume_blocks: Some(active_blocks),
+                volume_stats,
             })
         }
     }

@@ -61,6 +61,48 @@ impl EnergyEvaluation {
 /// Exact analytical potential energy and gradient residual supplied by the physics engine.
 pub trait VariationalEnergy: Send + Sync {
     fn evaluate(&self, q: &[f64]) -> EnergyEvaluation;
+
+    /// Matrix-free Hessian-vector product $H(q)\,v = \nabla^2_{qq} E(q)\,v$.
+    ///
+    /// Defaults to a scale-normalized central finite difference of [`Self::evaluate`]; concrete
+    /// energies may override with an exact analytical HVP for quadratic convergence and exact
+    /// implicit adjoint solves.
+    fn hessian_vec(&self, q: &[f64], v: &[f64]) -> Vec<f64> {
+        let d = q.len();
+        if v.len() != d || d == 0 {
+            return vec![0.0; d];
+        }
+        let v_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if !(v_norm > 1e-15 && v_norm.is_finite()) {
+            return vec![0.0; d];
+        }
+        let eps = 1e-6 * (1.0 + q.iter().map(|x| x * x).sum::<f64>().sqrt()) / v_norm;
+        let mut q_plus = vec![0.0; d];
+        let mut q_minus = vec![0.0; d];
+        for i in 0..d {
+            q_plus[i] = q[i] + eps * v[i];
+            q_minus[i] = q[i] - eps * v[i];
+        }
+        let g_plus = self.evaluate(&q_plus).residual_grad;
+        let g_minus = self.evaluate(&q_minus).residual_grad;
+        let inv_2eps = 0.5 / eps;
+        (0..d)
+            .map(|i| {
+                let gp = g_plus.get(i).copied().unwrap_or(0.0);
+                let gm = g_minus.get(i).copied().unwrap_or(0.0);
+                (gp - gm) * inv_2eps
+            })
+            .collect()
+    }
+
+    /// Maximum feasible step fraction $\alpha_{\max} \in (0, 1]$ along displacement `dq` from `q`
+    /// that remains strictly inside the collision-free domain (Continuous Collision Detection guard
+    /// for IPC barriers).
+    ///
+    /// Returns `1.0` for unconstrained potentials.
+    fn max_feasible_step(&self, _q: &[f64], _dq: &[f64]) -> f64 {
+        1.0
+    }
 }
 
 /// Stopping and safety controls for [`PhysicsOptimizer::minimize`].
@@ -245,7 +287,19 @@ impl PhysicsOptimizer for BacktrackingGradientOptimizer {
                 });
             }
 
-            let mut alpha = step_hint;
+            let mut step_dir = vec![0.0; d];
+            for i in 0..d {
+                let w = state.inv_mass[i];
+                if w > 0.0 {
+                    step_dir[i] = -step_hint * w * eval.residual_grad[i];
+                }
+            }
+            let ccd_frac = energy.max_feasible_step(&q, &step_dir);
+            let mut alpha = if ccd_frac.is_finite() && ccd_frac > 0.0 {
+                step_hint * ccd_frac.min(1.0)
+            } else {
+                step_hint
+            };
             let mut accepted = false;
             for _ in 0..self.max_line_search {
                 if ctx.is_cancelled() {
@@ -316,7 +370,9 @@ impl PhysicsOptimizer for BacktrackingGradientOptimizer {
 /// 1. Cooperative cancellation is propagated immediately (never swallowed by fallback).
 /// 2. All coordinates are finite and have the exact expected dimension.
 /// 3. Pinned DOFs (`inv_mass[i] <= 0.0`) remain bitwise unchanged (`out.q[i] == state.q[i]`).
-/// 4. Strict Lyapunov energy descent $E(q_{\text{out}}) \le E(q_0)$ holds against the
+/// 4. Continuous Collision Detection feasibility (`max_feasible_step >= 1.0 - 1e-9`) prevents a
+///    neural step from tunneling through an IPC contact barrier.
+/// 5. Strict Lyapunov energy descent $E(q_{\text{out}}) \le E(q_0)$ holds against the
 ///    authoritative analytical [`VariationalEnergy`] evaluator.
 pub struct MonotoneGuardedOptimizer {
     primary: Arc<dyn PhysicsOptimizer>,
@@ -374,7 +430,19 @@ impl PhysicsOptimizer for MonotoneGuardedOptimizer {
                         .iter()
                         .enumerate()
                         .all(|(i, &w)| w > 0.0 || out.q[i].to_bits() == state.q[i].to_bits());
-                if pinned_preserved {
+                let ccd_safe = if pinned_preserved {
+                    let dq: Vec<f64> = out
+                        .q
+                        .iter()
+                        .zip(&state.q)
+                        .map(|(&q1, &q0)| q1 - q0)
+                        .collect();
+                    let frac = energy.max_feasible_step(&state.q, &dq);
+                    frac.is_finite() && frac >= 1.0 - 1e-9
+                } else {
+                    false
+                };
+                if ccd_safe {
                     // Re-evaluate against the authoritative analytical energy so a neural proposer
                     // can never misreport its energy, gradient norm, or convergence.
                     let verified = energy.evaluate(&out.q);
@@ -404,4 +472,154 @@ impl PhysicsOptimizer for MonotoneGuardedOptimizer {
         fb.fallback_used = true;
         Ok(fb)
     }
+}
+
+/// Configuration for [`solve_implicit_adjoint`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdjointConfig {
+    pub max_cg_iters: usize,
+    pub cg_tol: f64,
+    /// Optional nonnegative Tikhonov regularization $\lambda \ge 0$ added to $\nabla^2_{qq} E$.
+    pub tikhonov_damping: f64,
+}
+
+impl Default for AdjointConfig {
+    fn default() -> Self {
+        Self {
+            max_cg_iters: 128,
+            cg_tol: 1e-9,
+            tikhonov_damping: 0.0,
+        }
+    }
+}
+
+/// Result of an Implicit Function Theorem (IFT) solver-agnostic adjoint solve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdjointSolution {
+    /// Adjoint vector $w$ solving $(\nabla^2_{qq} E(q^*) + \lambda I)\,w = \nabla_q L(q^*)$ on
+    /// free DOFs (`0.0` on pinned DOFs).
+    pub adjoint_w: Vec<f64>,
+    /// Total parameter gradient $\frac{dL}{d\theta_k} = - w^\top \frac{\partial}{\partial \theta_k} \nabla_q E(q^*, \theta)$.
+    pub param_grad: Vec<f64>,
+    pub cg_iters: usize,
+    pub residual_norm: f64,
+    pub converged: bool,
+}
+
+/// Solver-agnostic Implicit Function Theorem (IFT) adjoint sensitivity for any equilibrium
+/// $q^* = \arg\min_q E(q, \theta)$ found by any [`PhysicsOptimizer`] (including black-box neural
+/// NeDO solvers):
+///
+/// Differentiating the stationary condition $\nabla_q E(q^*(\theta), \theta) = 0$ on free DOFs
+/// yields $\frac{dq^*}{d\theta} = -(\nabla^2_{qq} E)^{-1} \nabla^2_{q\theta} E$, so for any
+/// downstream scalar loss $L(q^*)$ with gradient `dloss_dq`:
+/// 1. Solves the linear adjoint system $(\nabla^2_{qq} E(q^*) + \lambda I)\,w = \nabla_q L(q^*)$
+///    on free DOFs (`inv_mass[i] > 0`) via matrix-free Conjugate Gradient using
+///    [`VariationalEnergy::hessian_vec`].
+/// 2. Contracts each column of `dgrad_dtheta` ($\partial_{\theta_k} \nabla_q E(q^*, \theta)$) to
+///    return $\frac{dL}{d\theta_k} = - w^\top (\partial_{\theta_k} \nabla_q E)$.
+pub fn solve_implicit_adjoint(
+    inv_mass: &[f64],
+    energy: &dyn VariationalEnergy,
+    q_star: &[f64],
+    dloss_dq: &[f64],
+    dgrad_dtheta: &[Vec<f64>],
+    cfg: &AdjointConfig,
+) -> OracleResult<AdjointSolution> {
+    let d = q_star.len();
+    if inv_mass.len() != d || dloss_dq.len() != d {
+        return Err(OracleError::InvalidInput(
+            "solve_implicit_adjoint dimension mismatch".to_owned(),
+        ));
+    }
+    if !(cfg.cg_tol.is_finite() && cfg.cg_tol >= 0.0)
+        || !(cfg.tikhonov_damping.is_finite() && cfg.tikhonov_damping >= 0.0)
+    {
+        return Err(OracleError::InvalidInput(
+            "invalid AdjointConfig parameters".to_owned(),
+        ));
+    }
+    for (k, col) in dgrad_dtheta.iter().enumerate() {
+        if col.len() != d {
+            return Err(OracleError::InvalidInput(format!(
+                "dgrad_dtheta[{k}] length {} != {d}",
+                col.len()
+            )));
+        }
+    }
+
+    // Project RHS onto free DOFs (`inv_mass[i] > 0`).
+    let mut b = vec![0.0; d];
+    for i in 0..d {
+        if inv_mass[i] > 0.0 {
+            b[i] = dloss_dq[i];
+        }
+    }
+    let b_norm = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if b_norm <= 1e-15 {
+        return Ok(AdjointSolution {
+            adjoint_w: vec![0.0; d],
+            param_grad: vec![0.0; dgrad_dtheta.len()],
+            cg_iters: 0,
+            residual_norm: 0.0,
+            converged: true,
+        });
+    }
+
+    let apply_h = |v: &[f64]| -> Vec<f64> {
+        let mut hv = energy.hessian_vec(q_star, v);
+        for i in 0..d {
+            if inv_mass[i] > 0.0 {
+                hv[i] = hv.get(i).copied().unwrap_or(0.0) + cfg.tikhonov_damping * v[i];
+            } else if i < hv.len() {
+                hv[i] = 0.0;
+            }
+        }
+        hv
+    };
+
+    let mut w = vec![0.0; d];
+    let mut r = b;
+    let mut p = r.clone();
+    let mut rr: f64 = r.iter().map(|x| x * x).sum();
+    let target = cfg.cg_tol * b_norm;
+    let mut iters = 0usize;
+
+    while iters < cfg.max_cg_iters && rr.sqrt() > target {
+        let ap = apply_h(&p);
+        let pap: f64 = p.iter().zip(&ap).map(|(&pi, &api)| pi * api).sum();
+        if !(pap > 1e-24 && pap.is_finite()) {
+            break;
+        }
+        let alpha = rr / pap;
+        for i in 0..d {
+            w[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+        }
+        let rr_new: f64 = r.iter().map(|x| x * x).sum();
+        iters += 1;
+        if rr_new.sqrt() <= target {
+            rr = rr_new;
+            break;
+        }
+        let beta = rr_new / rr;
+        for i in 0..d {
+            p[i] = r[i] + beta * p[i];
+        }
+        rr = rr_new;
+    }
+
+    let param_grad: Vec<f64> = dgrad_dtheta
+        .iter()
+        .map(|col| -w.iter().zip(col).map(|(&wi, &gi)| wi * gi).sum::<f64>())
+        .collect();
+    let res_norm = rr.sqrt();
+
+    Ok(AdjointSolution {
+        adjoint_w: w,
+        param_grad,
+        cg_iters: iters,
+        residual_norm: res_norm,
+        converged: res_norm <= target.max(1e-12),
+    })
 }

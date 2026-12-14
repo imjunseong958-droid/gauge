@@ -878,7 +878,7 @@ fn a_document_is_streamed_live_through_a_render_model() {
     let text = concat!(
         "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
         "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
-        "      set kind=box width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+        "      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa\n",
         "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
         "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
         "  track V3 video\n    clip key gen=light@1 at=0f dur=8f\n",
@@ -1012,7 +1012,7 @@ fn a_media_kept_as_packets_is_made_into_its_own_file() {
             "  render s1 {out} policy=complete\n",
             "sequence s1 rate=24 size=32x18 audio=48000\n",
             "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
-            "      set kind=box width=4 length=4 height=2.5 z=1.0\n",
+            "      set kind=box width=4 length=5 height=2.5 z=0.5\n",
         ),
     )
     .unwrap();
@@ -1052,7 +1052,7 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     let text = concat!(
         "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
         "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
-        "      set kind=box width=4 length=4 height=2.5 z=1.0\n",
+        "      set kind=box width=4 length=5 height=2.5 z=0.5\n",
         "  track V2 video\n    clip key gen=light@1 at=0f dur=4f\n",
         "      set kind=directional x=1 y=-1 z=0.5\n",
     );
@@ -1144,7 +1144,7 @@ fn a_kpb2_file_is_never_written_over_a_file_the_document_names() {
         "media m1 path=\"plate.bin\" rate=24 dur=00:00:01:00 audio=2ch@48000\n",
         "sequence s1 rate=24 size=32x18 audio=48000\n",
         "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
-        "      set kind=box width=4 length=4 height=2.5 z=1.0\n",
+        "      set kind=box width=4 length=5 height=2.5 z=0.5\n",
     );
     std::fs::write(&document, text).unwrap();
     // Empty, as a file a pack would otherwise write over.

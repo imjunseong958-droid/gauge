@@ -224,9 +224,61 @@ impl DynamicSolid {
             surface_vel,
         }
     }
+
+    /// Conservative world-space AABB `(min, max)` enclosing the solid expanded by `margin`,
+    /// enabling $O(\text{local\_cells})$ broadphase culling in MPM and Eulerian fluid loops.
+    pub fn world_aabb(&self, margin: f64) -> Option<([f64; 3], [f64; 3])> {
+        let m = margin.max(0.0);
+        let (local_lo, local_hi) = match &self.geometry {
+            SolidGeometry::Sphere { radius } => {
+                let r = radius.abs() + m;
+                ([-r, -r, -r], [r, r, r])
+            }
+            SolidGeometry::Box { half_extents: h } => (
+                [-(h[0].abs() + m), -(h[1].abs() + m), -(h[2].abs() + m)],
+                [h[0].abs() + m, h[1].abs() + m, h[2].abs() + m],
+            ),
+            SolidGeometry::Capsule { radius, length } => {
+                let r = radius.abs() + m;
+                let hz = 0.5 * length.abs() + r;
+                ([-r, -r, -hz], [r, r, hz])
+            }
+            SolidGeometry::Cup {
+                outer_radius,
+                height,
+                ..
+            } => {
+                let r = outer_radius.abs() + m;
+                ([-r, -m, -r], [r, height.abs() + m, r])
+            }
+            SolidGeometry::SparseSdf(sdf) => {
+                let (lo, hi) = sdf.world_bounds()?;
+                (
+                    [lo[0] - m, lo[1] - m, lo[2] - m],
+                    [hi[0] + m, hi[1] + m, hi[2] + m],
+                )
+            }
+        };
+        // Transform all 8 local AABB corners into world space for an exact rotated conservative AABB.
+        let mut wlo = [f64::INFINITY; 3];
+        let mut whi = [f64::NEG_INFINITY; 3];
+        for sx in [local_lo[0], local_hi[0]] {
+            for sy in [local_lo[1], local_hi[1]] {
+                for sz in [local_lo[2], local_hi[2]] {
+                    let wp = self.pose.apply_point([sx, sy, sz]);
+                    for k in 0..3 {
+                        wlo[k] = wlo[k].min(wp[k]);
+                        whi[k] = whi[k].max(wp[k]);
+                    }
+                }
+            }
+        }
+        Some((wlo, whi))
+    }
 }
 
-/// Accumulated reaction impulse & wrench applied TO a [`DynamicSolid`] over one step.
+/// Accumulated reaction impulse, wrench, and effective added continuum mass applied TO a
+/// [`DynamicSolid`] over one step.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SolidReaction {
     /// Total linear impulse $\Delta p_{\mathrm{solid}}$ (N·s) in world frame.
@@ -235,16 +287,35 @@ pub struct SolidReaction {
     pub angular_impulse: [f64; 3],
     /// Number of active continuum/deformable sample contacts recorded this step.
     pub contact_samples: usize,
+    /// Effective continuum added mass $m_{\mathrm{added}}$ (kg) contacted this step, used for
+    /// Robin Added-Mass Impedance Stabilization (Causin–Gerbeau–Nobile 2005) on light bodies.
+    pub added_mass: f64,
 }
 
 impl SolidReaction {
     /// Record an impulse `imp` (N·s) acting on the solid at `world_point` (about `solid_origin`).
     #[inline]
     pub fn add_impulse_at(&mut self, world_point: [f64; 3], solid_origin: [f64; 3], imp: [f64; 3]) {
+        self.add_impulse_with_mass(world_point, solid_origin, imp, 0.0);
+    }
+
+    /// Record an impulse `imp` (N·s) together with the contacted continuum/cloth parcel mass
+    /// `contact_mass` (kg) contributing to Robin added-mass impedance stabilization.
+    #[inline]
+    pub fn add_impulse_with_mass(
+        &mut self,
+        world_point: [f64; 3],
+        solid_origin: [f64; 3],
+        imp: [f64; 3],
+        contact_mass: f64,
+    ) {
         self.linear_impulse = add3(self.linear_impulse, imp);
         let r = sub3(world_point, solid_origin);
         self.angular_impulse = add3(self.angular_impulse, cross3(r, imp));
         self.contact_samples += 1;
+        if contact_mass.is_finite() && contact_mass > 0.0 {
+            self.added_mass += contact_mass;
+        }
     }
 
     /// Convert accumulated impulse over `dt` into a world-space spatial wrench `[tx, ty, tz, fx, fy, fz]`.
@@ -499,6 +570,7 @@ impl CoupledMultiphysicsWorld {
                 acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
                 acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
                 acc.contact_samples += r.contact_samples;
+                acc.added_mass += r.added_mass;
                 report.mpm_to_solid_impulse_norm += len3(r.linear_impulse);
             }
         }
@@ -510,20 +582,32 @@ impl CoupledMultiphysicsWorld {
                 acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
                 acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
                 acc.contact_samples += r.contact_samples;
+                acc.added_mass += r.added_mass;
                 report.fluid_to_solid_impulse_norm += len3(r.linear_impulse);
             }
         }
 
-        // 3. Soft-surface / Cloth <-> DynamicSolids two-way coupling
+        // 3. Soft-surface / Cloth <-> DynamicSolids two-way coupling via unconditionally stable VBD.
         if let Some((spec, state)) = &mut self.cloth {
-            // Simple symplectic elastic cloth predictor + DEC stretch/bend force + solid contact.
-            step_cloth_elastic_predictor(spec, state, self.gravity, dt);
+            let mut vbd_spec = spec.clone();
+            vbd_spec.gravity = self.gravity;
+            let _ = crate::surface::solve_surface_vbd(
+                &vbd_spec,
+                state,
+                dt,
+                &[],
+                crate::surface::VbdConfig {
+                    iterations: 6,
+                    ..Default::default()
+                },
+            );
             let cloth_reactions =
                 couple_cloth_with_solids(spec, state, &solids, dt, self.cloth_contact_margin);
             for (acc, r) in total_reactions.iter_mut().zip(cloth_reactions.iter()) {
                 acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
                 acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
                 acc.contact_samples += r.contact_samples;
+                acc.added_mass += r.added_mass;
                 report.cloth_to_solid_impulse_norm += len3(r.linear_impulse);
             }
         }
@@ -536,11 +620,15 @@ impl CoupledMultiphysicsWorld {
                 acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
                 acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
                 acc.contact_samples += r.contact_samples;
+                acc.added_mass += r.added_mass;
                 report.rod_to_solid_impulse_norm += len3(r.linear_impulse);
             }
         }
 
-        // 5. Route accumulated reaction wrenches/impulses back into Articulations & RigidBodies!
+        // 5. Route accumulated reaction wrenches/impulses back into Articulations & RigidBodies
+        //    with Robin Added-Mass Impedance Stabilization (Causin-Gerbeau-Nobile 2005):
+        //    dv = dp / (m_solid + m_added), unconditionally preventing added-mass instability at
+        //    low solid-to-fluid density ratios while reducing identically when m_added == 0.
         for (solid, reaction) in solids.iter().zip(total_reactions.iter()) {
             report.reactions.push((solid.owner, *reaction));
             if reaction.contact_samples == 0 {
@@ -549,7 +637,6 @@ impl CoupledMultiphysicsWorld {
             match solid.owner {
                 SolidOwner::ArticulationLink { articulation, link } => {
                     if let Some(art) = self.articulations.get_mut(articulation) {
-                        // Shift moment from collider origin to link origin.
                         let link_origin = art.link_poses()[link].trans;
                         let r_shift = sub3(solid.pose.trans, link_origin);
                         let inv_dt = 1.0 / dt;
@@ -562,14 +649,40 @@ impl CoupledMultiphysicsWorld {
                     if let Some(body) = self.rigid_bodies.get_mut(bi)
                         && body.is_dynamic()
                     {
-                        body.twist.v =
-                            add3(body.twist.v, mul3(reaction.linear_impulse, body.inv_mass));
+                        let m_solid = 1.0 / body.inv_mass;
+                        let m_eff = m_solid + reaction.added_mass.max(0.0);
+                        let inv_m_eff = 1.0 / m_eff;
+                        body.twist.v = add3(body.twist.v, mul3(reaction.linear_impulse, inv_m_eff));
+
+                        let r_char = match body.collider {
+                            Collider::Sphere { radius } => radius,
+                            Collider::Box { half_extents } => {
+                                (half_extents[0] + half_extents[1] + half_extents[2]) / 3.0
+                            }
+                            _ => 0.1,
+                        };
+                        let i_added = 0.4 * reaction.added_mass.max(0.0) * r_char * r_char;
                         let ang_local =
                             body.pose.rot.inverse().rotate_vec(reaction.angular_impulse);
                         let dw_local = [
-                            ang_local[0] * body.inv_inertia[0],
-                            ang_local[1] * body.inv_inertia[1],
-                            ang_local[2] * body.inv_inertia[2],
+                            ang_local[0]
+                                / (if body.inv_inertia[0] > 0.0 {
+                                    1.0 / body.inv_inertia[0] + i_added
+                                } else {
+                                    f64::INFINITY
+                                }),
+                            ang_local[1]
+                                / (if body.inv_inertia[1] > 0.0 {
+                                    1.0 / body.inv_inertia[1] + i_added
+                                } else {
+                                    f64::INFINITY
+                                }),
+                            ang_local[2]
+                                / (if body.inv_inertia[2] > 0.0 {
+                                    1.0 / body.inv_inertia[2] + i_added
+                                } else {
+                                    f64::INFINITY
+                                }),
                         ];
                         body.twist.omega =
                             add3(body.twist.omega, body.pose.rot.rotate_vec(dw_local));
@@ -579,7 +692,8 @@ impl CoupledMultiphysicsWorld {
             }
         }
 
-        // 6. Step articulations & dynamic rigid bodies under gravity + static colliders.
+        // 6. Step articulations & dynamic rigid bodies under gravity, static colliders, and
+        //    dynamic rigid-rigid contact pairs.
         for art in &mut self.articulations {
             art.step(dt, &self.static_colliders, &mut self.rigid_bodies);
         }
@@ -612,58 +726,71 @@ impl CoupledMultiphysicsWorld {
                 }
             }
         }
+        resolve_rigid_rigid_contacts(&mut self.rigid_bodies);
 
         Ok(report)
     }
 }
 
-/// Fast explicit-symplectic DEC cloth predictor step (used inside `CoupledMultiphysicsWorld` so
-/// cloth vertices respond smoothly to gravity, stretch/bending springs, and moving grippers).
-fn step_cloth_elastic_predictor(
-    spec: &SurfaceMeshSpec,
-    state: &mut SurfaceState,
-    gravity: [f64; 3],
-    dt: f64,
-) {
-    let n = state.positions.len();
-    let op = spec.operator();
-    let area_mass = op.mass();
-    let rest = spec.rest_positions();
-    let ks = spec.stretch_stiffness;
-    let damp = (-spec.linear_damping * dt).exp().clamp(0.0, 1.0);
+/// Resolve pairwise elastic/frictional contacts between dynamic & static rigid spheres/boxes.
+fn resolve_rigid_rigid_contacts(bodies: &mut [RigidBody]) {
+    let n = bodies.len();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let inv_mi = if bodies[i].is_dynamic() {
+                bodies[i].inv_mass
+            } else {
+                0.0
+            };
+            let inv_mj = if bodies[j].is_dynamic() {
+                bodies[j].inv_mass
+            } else {
+                0.0
+            };
+            let inv_m_sum = inv_mi + inv_mj;
+            if inv_m_sum <= 0.0 {
+                continue;
+            }
+            let r_of = |c: &Collider| match *c {
+                Collider::Sphere { radius } => radius,
+                Collider::Box { half_extents } => {
+                    (half_extents[0] * half_extents[0]
+                        + half_extents[1] * half_extents[1]
+                        + half_extents[2] * half_extents[2])
+                        .sqrt()
+                        * 0.65
+                }
+                _ => 0.0,
+            };
+            let ri = r_of(&bodies[i].collider);
+            let rj = r_of(&bodies[j].collider);
+            if ri <= 0.0 || rj <= 0.0 {
+                continue;
+            }
+            let diff = sub3(bodies[j].pose.trans, bodies[i].pose.trans);
+            let dist = len3(diff);
+            let min_dist = ri + rj;
+            if dist < min_dist {
+                let normal = normalize_or(diff, [0.0, 1.0, 0.0]);
+                let pen = min_dist - dist;
+                let corr = mul3(normal, pen / inv_m_sum);
+                bodies[i].pose.trans = sub3(bodies[i].pose.trans, mul3(corr, inv_mi));
+                bodies[j].pose.trans = add3(bodies[j].pose.trans, mul3(corr, inv_mj));
 
-    // Apply DEC cotangent Dirichlet gradient force per axis: f = -ks * L_cot * (x - x_rest).
-    let mut forces = vec![[0.0; 3]; n];
-    let mut lx = vec![0.0; n];
-    if ks > 0.0 {
-        for axis in 0..3 {
-            let disp: Vec<f64> = state
-                .positions
-                .iter()
-                .zip(rest.iter())
-                .map(|(p, r)| p[axis] - r[axis])
-                .collect();
-            if op.apply_positive(&disp, &mut lx).is_ok() {
-                for i in 0..n {
-                    forces[i][axis] -= ks * lx[i];
+                let v_rel = sub3(bodies[j].twist.v, bodies[i].twist.v);
+                let vn = dot3(v_rel, normal);
+                if vn < 0.0 {
+                    let e = bodies[i]
+                        .restitution
+                        .min(bodies[j].restitution)
+                        .clamp(0.0, 1.0);
+                    let j_imp = -(1.0 + e) * vn / inv_m_sum;
+                    let imp = mul3(normal, j_imp);
+                    bodies[i].twist.v = sub3(bodies[i].twist.v, mul3(imp, inv_mi));
+                    bodies[j].twist.v = add3(bodies[j].twist.v, mul3(imp, inv_mj));
                 }
             }
         }
-    }
-
-    for i in 0..n {
-        if spec.pinned.get(i).copied().unwrap_or(false) {
-            state.velocities[i] = [0.0; 3];
-            continue;
-        }
-        let m = (spec.area_density * area_mass[i]).max(1e-5);
-        let a = [
-            gravity[0] + forces[i][0] / m,
-            gravity[1] + forces[i][1] / m,
-            gravity[2] + forces[i][2] / m,
-        ];
-        state.velocities[i] = mul3(add3(state.velocities[i], mul3(a, dt)), damp);
-        state.positions[i] = add3(state.positions[i], mul3(state.velocities[i], dt));
     }
 }
 
@@ -997,6 +1124,57 @@ mod tests {
             world.rigid_bodies[0].twist.v[1] < vy_before,
             "impacting rod must slow rising sphere: before={vy_before}, after={}",
             world.rigid_bodies[0].twist.v[1]
+        );
+    }
+
+    #[test]
+    fn robin_added_mass_stabilizes_light_body_and_resolves_rigid_rigid_bounce() {
+        // Ultra-light sphere (mass = 0.02 kg) immersed in dense MPM liquid (particle density 1000).
+        // Explicit velocity kick without Robin added-mass impedance diverges; Robin keeps speed bounded.
+        let mut mpm = MpmSolver::new(MpmConfig {
+            dims: [14, 14, 14],
+            voxel_size: 0.1,
+            origin: [-0.7, 0.0, -0.7],
+            gravity: [0.0, -9.81, 0.0],
+            ..MpmConfig::default()
+        })
+        .unwrap();
+        let cube = seed_box([0.3, 0.3, 0.3], [1, 1, 1]).unwrap();
+        let mut shifted = cube;
+        for p in &mut shifted.positions {
+            p[1] += 0.5;
+        }
+        mpm.seed_from_geo(&shifted, 0.055, 1000.0, [0.0; 3])
+            .unwrap();
+
+        let light = RigidBody::dynamic_sphere([0.0, 0.5, 0.0], [0.0, 0.2, 0.0], 0.12, 0.02);
+        // Second dynamic sphere colliding head-on with a third sphere in free space.
+        let mut s_a = RigidBody::dynamic_sphere([-0.45, 0.9, 0.0], [3.0, 0.0, 0.0], 0.1, 1.0);
+        let mut s_b = RigidBody::dynamic_sphere([-0.28, 0.9, 0.0], [-3.0, 0.0, 0.0], 0.1, 1.0);
+        s_a.restitution = 0.9;
+        s_b.restitution = 0.9;
+
+        let mut world = CoupledMultiphysicsWorld {
+            mpm: Some(mpm),
+            rigid_bodies: vec![light, s_a, s_b],
+            gravity: [0.0, -9.81, 0.0],
+            ..Default::default()
+        };
+
+        for _ in 0..12 {
+            let rep = world.step(1.0 / 120.0).unwrap();
+            assert!(rep.mpm_momentum_residual < 1e-10);
+            let v_light = len3(world.rigid_bodies[0].twist.v);
+            assert!(
+                v_light.is_finite() && v_light < 50.0,
+                "Robin added-mass stabilization must prevent velocity blow-up on light body: |v|={v_light}"
+            );
+        }
+        assert!(
+            world.rigid_bodies[1].twist.v[0] < 0.0 && world.rigid_bodies[2].twist.v[0] > 0.0,
+            "head-on rigid spheres must bounce apart: v1={:?}, v2={:?}",
+            world.rigid_bodies[1].twist.v,
+            world.rigid_bodies[2].twist.v
         );
     }
 }

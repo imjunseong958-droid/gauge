@@ -481,78 +481,125 @@ impl MpmSolver {
         let d_inv = 4.0 * inv_dx * inv_dx;
 
         // 2. Fused MLS-MPM + APIC Particle-to-Grid (P2G) scatter.
-        for p in &self.particles {
-            let gx = (p.pos[0] - origin[0]) * inv_dx;
-            let gy = (p.pos[1] - origin[1]) * inv_dx;
-            let gz = (p.pos[2] - origin[2]) * inv_dx;
-            let bx = (gx - 0.5).floor() as isize;
-            let by = (gy - 0.5).floor() as isize;
-            let bz = (gz - 0.5).floor() as isize;
-            let fx = gx - bx as f64;
-            let fy = gy - by as f64;
-            let fz = gz - bz as f64;
-            let wx = bspline_weights(fx);
-            let wy = bspline_weights(fy);
-            let wz = bspline_weights(fz);
+        // For >= 1024 particles, scatter in Rayon-parallel chunks into per-chunk grid buffers and
+        // fold deterministically in chunk order (zero data races, zero unsafe, bit-deterministic).
+        let scatter_particle =
+            |p: &MpmParticle, gm: &mut [f64], gvx: &mut [f64], gvy: &mut [f64], gvz: &mut [f64]| {
+                let gx = (p.pos[0] - origin[0]) * inv_dx;
+                let gy = (p.pos[1] - origin[1]) * inv_dx;
+                let gz = (p.pos[2] - origin[2]) * inv_dx;
+                let bx = (gx - 0.5).floor() as isize;
+                let by = (gy - 0.5).floor() as isize;
+                let bz = (gz - 0.5).floor() as isize;
+                let fx = gx - bx as f64;
+                let fy = gy - by as f64;
+                let fz = gz - bz as f64;
+                let wx = bspline_weights(fx);
+                let wy = bspline_weights(fy);
+                let wz = bspline_weights(fz);
 
-            // Kirchhoff stress tau = P(F) * F^T.
-            let tau = kirchhoff_stress(p, material);
-            // Fused affine momentum matrix Q = -dt * V0 * D^{-1} * tau + m * C.
-            let stress_scale = -dt * p.vol0 * d_inv;
-            let q = [
-                [
-                    stress_scale * tau[0][0] + p.mass * p.c[0][0],
-                    stress_scale * tau[0][1] + p.mass * p.c[0][1],
-                    stress_scale * tau[0][2] + p.mass * p.c[0][2],
-                ],
-                [
-                    stress_scale * tau[1][0] + p.mass * p.c[1][0],
-                    stress_scale * tau[1][1] + p.mass * p.c[1][1],
-                    stress_scale * tau[1][2] + p.mass * p.c[1][2],
-                ],
-                [
-                    stress_scale * tau[2][0] + p.mass * p.c[2][0],
-                    stress_scale * tau[2][1] + p.mass * p.c[2][1],
-                    stress_scale * tau[2][2] + p.mass * p.c[2][2],
-                ],
-            ];
-            let mv = [p.mass * p.vel[0], p.mass * p.vel[1], p.mass * p.vel[2]];
+                let tau = kirchhoff_stress(p, material);
+                let stress_scale = -dt * p.vol0 * d_inv;
+                let q = [
+                    [
+                        stress_scale * tau[0][0] + p.mass * p.c[0][0],
+                        stress_scale * tau[0][1] + p.mass * p.c[0][1],
+                        stress_scale * tau[0][2] + p.mass * p.c[0][2],
+                    ],
+                    [
+                        stress_scale * tau[1][0] + p.mass * p.c[1][0],
+                        stress_scale * tau[1][1] + p.mass * p.c[1][1],
+                        stress_scale * tau[1][2] + p.mass * p.c[1][2],
+                    ],
+                    [
+                        stress_scale * tau[2][0] + p.mass * p.c[2][0],
+                        stress_scale * tau[2][1] + p.mass * p.c[2][1],
+                        stress_scale * tau[2][2] + p.mass * p.c[2][2],
+                    ],
+                ];
+                let mv = [p.mass * p.vel[0], p.mass * p.vel[1], p.mass * p.vel[2]];
 
-            for (dz, &wz_k) in wz.iter().enumerate() {
-                let iz = bz + dz as isize;
-                if iz < 0 || iz >= nz as isize {
-                    continue;
-                }
-                let dpos_z = (dz as f64 - fz) * dx;
-                let base_z = iz as usize * stride_z;
-                for (dy, &wy_j) in wy.iter().enumerate() {
-                    let iy = by + dy as isize;
-                    if iy < 0 || iy >= ny as isize {
+                for (dz, &wz_k) in wz.iter().enumerate() {
+                    let iz = bz + dz as isize;
+                    if iz < 0 || iz >= nz as isize {
                         continue;
                     }
-                    let dpos_y = (dy as f64 - fy) * dx;
-                    let w_yz = wy_j * wz_k;
-                    let base_yz = base_z + iy as usize * stride_y;
-                    for (dx_i, &wx_i) in wx.iter().enumerate() {
-                        let ix = bx + dx_i as isize;
-                        if ix < 0 || ix >= nx as isize {
+                    let dpos_z = (dz as f64 - fz) * dx;
+                    let base_z = iz as usize * stride_z;
+                    for (dy, &wy_j) in wy.iter().enumerate() {
+                        let iy = by + dy as isize;
+                        if iy < 0 || iy >= ny as isize {
                             continue;
                         }
-                        let w = wx_i * w_yz;
-                        if w <= 0.0 {
-                            continue;
+                        let dpos_y = (dy as f64 - fy) * dx;
+                        let w_yz = wy_j * wz_k;
+                        let base_yz = base_z + iy as usize * stride_y;
+                        for (dx_i, &wx_i) in wx.iter().enumerate() {
+                            let ix = bx + dx_i as isize;
+                            if ix < 0 || ix >= nx as isize {
+                                continue;
+                            }
+                            let w = wx_i * w_yz;
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let dpos_x = (dx_i as f64 - fx) * dx;
+                            let idx = base_yz + ix as usize;
+                            gm[idx] += w * p.mass;
+                            gvx[idx] += w
+                                * (mv[0] + q[0][0] * dpos_x + q[0][1] * dpos_y + q[0][2] * dpos_z);
+                            gvy[idx] += w
+                                * (mv[1] + q[1][0] * dpos_x + q[1][1] * dpos_y + q[1][2] * dpos_z);
+                            gvz[idx] += w
+                                * (mv[2] + q[2][0] * dpos_x + q[2][1] * dpos_y + q[2][2] * dpos_z);
                         }
-                        let dpos_x = (dx_i as f64 - fx) * dx;
-                        let idx = base_yz + ix as usize;
-                        self.grid_mass[idx] += w * p.mass;
-                        self.grid_vx[idx] +=
-                            w * (mv[0] + q[0][0] * dpos_x + q[0][1] * dpos_y + q[0][2] * dpos_z);
-                        self.grid_vy[idx] +=
-                            w * (mv[1] + q[1][0] * dpos_x + q[1][1] * dpos_y + q[1][2] * dpos_z);
-                        self.grid_vz[idx] +=
-                            w * (mv[2] + q[2][0] * dpos_x + q[2][1] * dpos_y + q[2][2] * dpos_z);
                     }
                 }
+            };
+
+        let n_cells = self.grid_mass.len();
+        if self.particles.len() >= 1024 && n_cells <= 262_144 {
+            struct PartialGrid {
+                mass: Vec<f64>,
+                vx: Vec<f64>,
+                vy: Vec<f64>,
+                vz: Vec<f64>,
+            }
+            let n_chunks = rayon::current_num_threads().clamp(2, 16);
+            let chunk_size = self.particles.len().div_ceil(n_chunks);
+            let partials: Vec<PartialGrid> = self
+                .particles
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut g = PartialGrid {
+                        mass: vec![0.0; n_cells],
+                        vx: vec![0.0; n_cells],
+                        vy: vec![0.0; n_cells],
+                        vz: vec![0.0; n_cells],
+                    };
+                    for p in chunk {
+                        scatter_particle(p, &mut g.mass, &mut g.vx, &mut g.vy, &mut g.vz);
+                    }
+                    g
+                })
+                .collect();
+            for g in partials {
+                for i in 0..n_cells {
+                    self.grid_mass[i] += g.mass[i];
+                    self.grid_vx[i] += g.vx[i];
+                    self.grid_vy[i] += g.vy[i];
+                    self.grid_vz[i] += g.vz[i];
+                }
+            }
+        } else {
+            for p in &self.particles {
+                scatter_particle(
+                    p,
+                    &mut self.grid_mass,
+                    &mut self.grid_vx,
+                    &mut self.grid_vy,
+                    &mut self.grid_vz,
+                );
             }
         }
 
@@ -608,61 +655,96 @@ impl MpmSolver {
                 *vz = uz;
             });
 
-        // 3b. Two-Way Dynamic Solid SDF Boundaries + exact Newton 3rd-law impulse transfer.
+        // 3b. AABB-culled Two-Way Dynamic Solid SDF Boundaries + exact Newton 3rd-law impulse &
+        //     Robin added-mass accounting.
         if !solids.is_empty() && reactions.len() == solids.len() {
             let margin = 0.5 * dx;
             let mut sum_dp_mpm = [0.0f64; 3];
             let mut sum_dp_solid = [0.0f64; 3];
-            for idx in 0..self.grid_mass.len() {
-                let m = self.grid_mass[idx];
-                if m <= 1e-12 {
-                    continue;
-                }
-                let iz = idx / stride_z;
-                let rem = idx - iz * stride_z;
-                let iy = rem / stride_y;
-                let ix = rem - iy * stride_y;
-                let xg = [
-                    origin[0] + ix as f64 * dx,
-                    origin[1] + iy as f64 * dx,
-                    origin[2] + iz as f64 * dx,
-                ];
-                let mut u = [self.grid_vx[idx], self.grid_vy[idx], self.grid_vz[idx]];
-                for (si, solid) in solids.iter().enumerate() {
-                    let sample = solid.query(xg);
-                    if sample.phi <= margin {
-                        let v_rel = [
-                            u[0] - sample.surface_vel[0],
-                            u[1] - sample.surface_vel[1],
-                            u[2] - sample.surface_vel[2],
-                        ];
-                        let v_proj = crate::coupling::project_coulomb_velocity(
-                            v_rel,
-                            sample.normal,
-                            solid.friction,
-                        );
-                        let u_new = [
-                            sample.surface_vel[0] + v_proj[0],
-                            sample.surface_vel[1] + v_proj[1],
-                            sample.surface_vel[2] + v_proj[2],
-                        ];
-                        let dp_mpm = [
-                            m * (u_new[0] - u[0]),
-                            m * (u_new[1] - u[1]),
-                            m * (u_new[2] - u[2]),
-                        ];
-                        let dp_solid = [-dp_mpm[0], -dp_mpm[1], -dp_mpm[2]];
-                        for k in 0..3 {
-                            sum_dp_mpm[k] += dp_mpm[k];
-                            sum_dp_solid[k] += dp_solid[k];
+            for (si, solid) in solids.iter().enumerate() {
+                let (ix0, ix1, iy0, iy1, iz0, iz1) =
+                    if let Some((wlo, whi)) = solid.world_aabb(margin + dx) {
+                        let lo_x = ((wlo[0] - origin[0]) * inv_dx).floor() as isize;
+                        let hi_x_b = ((whi[0] - origin[0]) * inv_dx).ceil() as isize;
+                        let lo_y = ((wlo[1] - origin[1]) * inv_dx).floor() as isize;
+                        let hi_y_b = ((whi[1] - origin[1]) * inv_dx).ceil() as isize;
+                        let lo_z = ((wlo[2] - origin[2]) * inv_dx).floor() as isize;
+                        let hi_z_b = ((whi[2] - origin[2]) * inv_dx).ceil() as isize;
+                        if hi_x_b < 0
+                            || lo_x >= nx as isize
+                            || hi_y_b < 0
+                            || lo_y >= ny as isize
+                            || hi_z_b < 0
+                            || lo_z >= nz as isize
+                        {
+                            continue;
                         }
-                        reactions[si].add_impulse_at(xg, solid.pose.trans, dp_solid);
-                        u = u_new;
+                        (
+                            lo_x.max(0) as usize,
+                            hi_x_b.min((nx - 1) as isize) as usize,
+                            lo_y.max(0) as usize,
+                            hi_y_b.min((ny - 1) as isize) as usize,
+                            lo_z.max(0) as usize,
+                            hi_z_b.min((nz - 1) as isize) as usize,
+                        )
+                    } else {
+                        (0, nx - 1, 0, ny - 1, 0, nz - 1)
+                    };
+
+                for iz in iz0..=iz1 {
+                    let base_z = iz * stride_z;
+                    let wz = origin[2] + iz as f64 * dx;
+                    for iy in iy0..=iy1 {
+                        let base_yz = base_z + iy * stride_y;
+                        let wy = origin[1] + iy as f64 * dx;
+                        for ix in ix0..=ix1 {
+                            let idx = base_yz + ix;
+                            let m = self.grid_mass[idx];
+                            if m <= 1e-12 {
+                                continue;
+                            }
+                            let xg = [origin[0] + ix as f64 * dx, wy, wz];
+                            let sample = solid.query(xg);
+                            if sample.phi <= margin {
+                                let u = [self.grid_vx[idx], self.grid_vy[idx], self.grid_vz[idx]];
+                                let v_rel = [
+                                    u[0] - sample.surface_vel[0],
+                                    u[1] - sample.surface_vel[1],
+                                    u[2] - sample.surface_vel[2],
+                                ];
+                                let v_proj = crate::coupling::project_coulomb_velocity(
+                                    v_rel,
+                                    sample.normal,
+                                    solid.friction,
+                                );
+                                let u_new = [
+                                    sample.surface_vel[0] + v_proj[0],
+                                    sample.surface_vel[1] + v_proj[1],
+                                    sample.surface_vel[2] + v_proj[2],
+                                ];
+                                let dp_mpm = [
+                                    m * (u_new[0] - u[0]),
+                                    m * (u_new[1] - u[1]),
+                                    m * (u_new[2] - u[2]),
+                                ];
+                                let dp_solid = [-dp_mpm[0], -dp_mpm[1], -dp_mpm[2]];
+                                for k in 0..3 {
+                                    sum_dp_mpm[k] += dp_mpm[k];
+                                    sum_dp_solid[k] += dp_solid[k];
+                                }
+                                reactions[si].add_impulse_with_mass(
+                                    xg,
+                                    solid.pose.trans,
+                                    dp_solid,
+                                    m,
+                                );
+                                self.grid_vx[idx] = u_new[0];
+                                self.grid_vy[idx] = u_new[1];
+                                self.grid_vz[idx] = u_new[2];
+                            }
+                        }
                     }
                 }
-                self.grid_vx[idx] = u[0];
-                self.grid_vy[idx] = u[1];
-                self.grid_vz[idx] = u[2];
             }
             let res = [
                 sum_dp_mpm[0] + sum_dp_solid[0],

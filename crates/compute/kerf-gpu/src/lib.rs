@@ -34,10 +34,16 @@ pub mod motion;
 pub mod mpm;
 pub mod pass;
 pub mod pyramid;
+pub mod vbd;
 pub mod volume;
 
+pub use fluid::GpuFluidSession;
 pub use kerf_draw::{ColorEncoding, FrameBuffer};
-pub use mpm::{step_mpm_batch_cpu, MpmBatchParams, MpmBatchState, MpmGpuMaterial};
+pub use mpm::{
+    morton_3d, sort_mpm_particles_morton, step_mpm_batch_cpu, GpuMpmSession, GpuSolidSdf,
+    MpmBatchParams, MpmBatchState, MpmGpuMaterial,
+};
+pub use vbd::{step_surface_vbd_cpu, VbdMeshState, VbdStepParams};
 pub use wgpu;
 
 /// What is kept from frame to frame in textures. At 4K a title's picture is 133 MB, and what it takes to
@@ -126,6 +132,7 @@ pub struct Gpu {
     volume: OnceLock<Option<volume::Kernels>>,
     fluid: OnceLock<Option<fluid::Kernels>>,
     mpm: OnceLock<Option<mpm::Kernels>>,
+    vbd: OnceLock<Option<vbd::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
     point_kernels: Mutex<HashMap<(u64, u64), PointKernelPipe>>,
@@ -1074,6 +1081,7 @@ impl Gpu {
             volume: OnceLock::new(),
             fluid: OnceLock::new(),
             mpm: OnceLock::new(),
+            vbd: OnceLock::new(),
             mask: OnceLock::new(),
             point_kernels: Mutex::new(HashMap::new()),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),

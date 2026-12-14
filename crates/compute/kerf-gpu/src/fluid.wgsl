@@ -1,13 +1,15 @@
-// 3D MAC staggered-grid Eulerian fluid compute kernels (divergence, Red-Black SOR Poisson pressure
-// projection, Hodge-Helmholtz gradient subtraction, and semi-Lagrangian scalar advection).
+// 3D MAC staggered-grid Eulerian fluid compute kernels:
+// - Divergence, Red-Black SOR, and Geometric Multigrid V-Cycle (`mg_init_rhs`, `mg_rbgs_smooth`,
+//   `mg_residual`, `mg_restrict`, `mg_prolong_add`) for O(N^3) grid-independent Poisson solves.
+// - Hodge-Helmholtz velocity gradient subtraction and semi-Lagrangian / MacCormack scalar advection.
 // Pure gather/stencil kernels (zero atomics), 100% OpenCL-C portable.
 
 struct FluidUniforms {
-    // nx, ny, nz, flags (bit 0 = open_top, bit 1 = parity for Red-Black SOR)
+    // nx, ny, nz, flags (bit 0 = open_top, bit 1 = parity for Red-Black sweeps)
     dims: vec4<u32>,
     // inv_dx, dx_sq, omega, dt_inv_dx
     params: vec4<f32>,
-    // decay (exp(-dissipation * dt)), unused, unused, unused
+    // extra.x = decay (or fine/coarse nx), extra.y = fine/coarse ny, extra.z = fine/coarse nz, extra.w = unused
     extra: vec4<f32>,
 };
 
@@ -20,6 +22,10 @@ struct FluidUniforms {
 
 fn idx_cell(i: u32, j: u32, k: u32) -> u32 {
     return i + u.dims.x * (j + u.dims.y * k);
+}
+
+fn idx_cell_dims(i: u32, j: u32, k: u32, nx: u32, ny: u32) -> u32 {
+    return i + nx * (j + ny * k);
 }
 
 fn idx_u(i: u32, j: u32, k: u32) -> u32 {
@@ -50,6 +56,25 @@ fn compute_divergence(@builtin(global_invocation_id) gid: vec3<u32>) {
     press_buf[c] = 0.0;
 }
 
+// Compute Poisson stencil RHS `b = -dx * (du + dv + dw)` directly for Geometric Multigrid
+// (solves `deg * p - sum_nbr p = b` with zero pressure initial guess).
+@compute @workgroup_size(4, 4, 4)
+fn mg_init_rhs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let j = gid.y;
+    let k = gid.z;
+    if i >= u.dims.x || j >= u.dims.y || k >= u.dims.z {
+        return;
+    }
+    let du = vel_u[idx_u(i + 1u, j, k)] - vel_u[idx_u(i, j, k)];
+    let dv = vel_v[idx_v(i, j + 1u, k)] - vel_v[idx_v(i, j, k)];
+    let dw = vel_w[idx_w(i, j, k + 1u)] - vel_w[idx_w(i, j, k)];
+    let c = idx_cell(i, j, k);
+    // Notice: `-div * dx^2 = -((du+dv+dw)/dx) * dx^2 = -(du+dv+dw) * dx`, where `dx = dx_sq * inv_dx`.
+    div_buf[c] = -(du + dv + dw) * (u.params.y * u.params.x);
+    press_buf[c] = 0.0;
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn sor_pressure_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -69,33 +94,17 @@ fn sor_pressure_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sum_p = 0.0;
     var count = 0.0;
 
-    if i > 0u {
-        sum_p += press_buf[idx_cell(i - 1u, j, k)];
-        count += 1.0;
-    }
-    if i + 1u < nx {
-        sum_p += press_buf[idx_cell(i + 1u, j, k)];
-        count += 1.0;
-    }
-    if j > 0u {
-        sum_p += press_buf[idx_cell(i, j - 1u, k)];
-        count += 1.0;
-    }
+    if i > 0u { sum_p += press_buf[idx_cell(i - 1u, j, k)]; count += 1.0; }
+    if i + 1u < nx { sum_p += press_buf[idx_cell(i + 1u, j, k)]; count += 1.0; }
+    if j > 0u { sum_p += press_buf[idx_cell(i, j - 1u, k)]; count += 1.0; }
     if j + 1u < ny {
         sum_p += press_buf[idx_cell(i, j + 1u, k)];
         count += 1.0;
     } else if open_top {
-        // Dirichlet p = 0 at open top boundary.
         count += 1.0;
     }
-    if k > 0u {
-        sum_p += press_buf[idx_cell(i, j, k - 1u)];
-        count += 1.0;
-    }
-    if k + 1u < nz {
-        sum_p += press_buf[idx_cell(i, j, k + 1u)];
-        count += 1.0;
-    }
+    if k > 0u { sum_p += press_buf[idx_cell(i, j, k - 1u)]; count += 1.0; }
+    if k + 1u < nz { sum_p += press_buf[idx_cell(i, j, k + 1u)]; count += 1.0; }
     if count > 0.0 {
         let c = idx_cell(i, j, k);
         let p_gs = (sum_p - div_buf[c] * u.params.y) / count;
@@ -104,14 +113,164 @@ fn sor_pressure_pass(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
+// Red-Black Gauss-Seidel smoother for `A p = b` (`deg * p - sum_nbr p = div_buf[c]`).
+@compute @workgroup_size(4, 4, 4)
+fn mg_rbgs_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let j = gid.y;
+    let k = gid.z;
+    let nx = u.dims.x;
+    let ny = u.dims.y;
+    let nz = u.dims.z;
+    if i >= nx || j >= ny || k >= nz { return; }
+    let parity = (u.dims.w >> 1u) & 1u;
+    if ((i + j + k) & 1u) != parity { return; }
+    let open_top = (u.dims.w & 1u) != 0u;
+    var sum_p = 0.0;
+    var count = 0.0;
+
+    if i > 0u { sum_p += press_buf[idx_cell(i - 1u, j, k)]; count += 1.0; }
+    if i + 1u < nx { sum_p += press_buf[idx_cell(i + 1u, j, k)]; count += 1.0; }
+    if j > 0u { sum_p += press_buf[idx_cell(i, j - 1u, k)]; count += 1.0; }
+    if j + 1u < ny {
+        sum_p += press_buf[idx_cell(i, j + 1u, k)];
+        count += 1.0;
+    } else if open_top {
+        count += 1.0;
+    }
+    if k > 0u { sum_p += press_buf[idx_cell(i, j, k - 1u)]; count += 1.0; }
+    if k + 1u < nz { sum_p += press_buf[idx_cell(i, j, k + 1u)]; count += 1.0; }
+    if count > 0.0 {
+        let c = idx_cell(i, j, k);
+        let p_gs = (sum_p + div_buf[c]) / count;
+        let old_p = press_buf[c];
+        press_buf[c] = old_p + u.params.z * (p_gs - old_p);
+    }
+}
+
+// Residual `r = b - A p`, written into `vel_u` (binding 1) from `div_buf` (b) & `press_buf` (p).
+@compute @workgroup_size(4, 4, 4)
+fn mg_residual(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let j = gid.y;
+    let k = gid.z;
+    let nx = u.dims.x;
+    let ny = u.dims.y;
+    let nz = u.dims.z;
+    if i >= nx || j >= ny || k >= nz { return; }
+    let open_top = (u.dims.w & 1u) != 0u;
+    var sum_p = 0.0;
+    var count = 0.0;
+
+    if i > 0u { sum_p += press_buf[idx_cell(i - 1u, j, k)]; count += 1.0; }
+    if i + 1u < nx { sum_p += press_buf[idx_cell(i + 1u, j, k)]; count += 1.0; }
+    if j > 0u { sum_p += press_buf[idx_cell(i, j - 1u, k)]; count += 1.0; }
+    if j + 1u < ny {
+        sum_p += press_buf[idx_cell(i, j + 1u, k)];
+        count += 1.0;
+    } else if open_top {
+        count += 1.0;
+    }
+    if k > 0u { sum_p += press_buf[idx_cell(i, j, k - 1u)]; count += 1.0; }
+    if k + 1u < nz { sum_p += press_buf[idx_cell(i, j, k + 1u)]; count += 1.0; }
+
+    let c = idx_cell(i, j, k);
+    let ap = count * press_buf[c] - sum_p;
+    vel_u[c] = div_buf[c] - ap;
+}
+
+// 2x2x2 restriction: reads fine residual from `vel_u` (dims in `u.extra.xyz`), writes coarse RHS
+// `b_coarse = 4 * mean(r_fine)` into `div_buf` and zeroes `press_buf` (dims = coarse `u.dims.xyz`).
+@compute @workgroup_size(4, 4, 4)
+fn mg_restrict(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let ci = gid.x;
+    let cj = gid.y;
+    let ck = gid.z;
+    let cnx = u.dims.x;
+    let cny = u.dims.y;
+    let cnz = u.dims.z;
+    if ci >= cnx || cj >= cny || ck >= cnz { return; }
+
+    let fnx = u32(round(u.extra.x));
+    let fny = u32(round(u.extra.y));
+    let fnz = u32(round(u.extra.z));
+
+    var acc = 0.0;
+    var cnt = 0.0;
+    for (var dz: u32 = 0u; dz < 2u; dz += 1u) {
+        let fz = ck * 2u + dz;
+        if fz >= fnz { continue; }
+        for (var dy: u32 = 0u; dy < 2u; dy += 1u) {
+            let fy = cj * 2u + dy;
+            if fy >= fny { continue; }
+            for (var dx: u32 = 0u; dx < 2u; dx += 1u) {
+                let fx = ci * 2u + dx;
+                if fx >= fnx { continue; }
+                acc += vel_u[idx_cell_dims(fx, fy, fz, fnx, fny)];
+                cnt += 1.0;
+            }
+        }
+    }
+    let cid = idx_cell(ci, cj, ck);
+    div_buf[cid] = select(0.0, 4.0 * (acc / cnt), cnt > 0.0);
+    press_buf[cid] = 0.0;
+}
+
+// Trilinear prolongation & coarse-grid correction: reads coarse `e_coarse` from `vel_u`
+// (coarse dims in `u.extra.xyz`), adds interpolated correction onto fine `press_buf` (`u.dims.xyz`).
+@compute @workgroup_size(4, 4, 4)
+fn mg_prolong_add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let fi = gid.x;
+    let fj = gid.y;
+    let fk = gid.z;
+    if fi >= u.dims.x || fj >= u.dims.y || fk >= u.dims.z { return; }
+
+    let cnx = i32(round(u.extra.x));
+    let cny = i32(round(u.extra.y));
+    let cnz = i32(round(u.extra.z));
+
+    let cx = clamp((f32(fi) + 0.5) * 0.5 - 0.5, 0.0, f32(cnx - 1));
+    let cy = clamp((f32(fj) + 0.5) * 0.5 - 0.5, 0.0, f32(cny - 1));
+    let cz = clamp((f32(fk) + 0.5) * 0.5 - 0.5, 0.0, f32(cnz - 1));
+    let i0 = min(i32(floor(cx)), cnx - 1);
+    let j0 = min(i32(floor(cy)), cny - 1);
+    let k0 = min(i32(floor(cz)), cnz - 1);
+    let i1 = min(i0 + 1, cnx - 1);
+    let j1 = min(j0 + 1, cny - 1);
+    let k1 = min(k0 + 1, cnz - 1);
+    let tx = cx - f32(i0);
+    let ty = cy - f32(j0);
+    let tz = cz - f32(k0);
+
+    let unx = u32(cnx);
+    let uny = u32(cny);
+    let c000 = vel_u[idx_cell_dims(u32(i0), u32(j0), u32(k0), unx, uny)];
+    let c100 = vel_u[idx_cell_dims(u32(i1), u32(j0), u32(k0), unx, uny)];
+    let c010 = vel_u[idx_cell_dims(u32(i0), u32(j1), u32(k0), unx, uny)];
+    let c110 = vel_u[idx_cell_dims(u32(i1), u32(j1), u32(k0), unx, uny)];
+    let c001 = vel_u[idx_cell_dims(u32(i0), u32(j0), u32(k1), unx, uny)];
+    let c101 = vel_u[idx_cell_dims(u32(i1), u32(j0), u32(k1), unx, uny)];
+    let c011 = vel_u[idx_cell_dims(u32(i0), u32(j1), u32(k1), unx, uny)];
+    let c111 = vel_u[idx_cell_dims(u32(i1), u32(j1), u32(k1), unx, uny)];
+
+    let c00 = c000 + (c100 - c000) * tx;
+    let c10 = c010 + (c110 - c010) * tx;
+    let c01 = c001 + (c101 - c001) * tx;
+    let c11 = c011 + (c111 - c011) * tx;
+    let c0 = c00 + (c10 - c00) * ty;
+    let c1 = c01 + (c11 - c01) * ty;
+    let corr = c0 + (c1 - c0) * tz;
+
+    let fid = idx_cell(fi, fj, fk);
+    press_buf[fid] += corr;
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn subtract_gradient_u(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     let j = gid.y;
     let k = gid.z;
-    if i > u.dims.x || j >= u.dims.y || k >= u.dims.z {
-        return;
-    }
+    if i > u.dims.x || j >= u.dims.y || k >= u.dims.z { return; }
     let uidx = idx_u(i, j, k);
     if i == 0u || i == u.dims.x {
         vel_u[uidx] = 0.0;
@@ -126,9 +285,7 @@ fn subtract_gradient_v(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     let j = gid.y;
     let k = gid.z;
-    if i >= u.dims.x || j > u.dims.y || k >= u.dims.z {
-        return;
-    }
+    if i >= u.dims.x || j > u.dims.y || k >= u.dims.z { return; }
     let vidx = idx_v(i, j, k);
     if j == 0u {
         vel_v[vidx] = 0.0;
@@ -152,9 +309,7 @@ fn subtract_gradient_w(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     let j = gid.y;
     let k = gid.z;
-    if i >= u.dims.x || j >= u.dims.y || k > u.dims.z {
-        return;
-    }
+    if i >= u.dims.x || j >= u.dims.y || k > u.dims.z { return; }
     let widx = idx_w(i, j, k);
     if k == 0u || k == u.dims.z {
         vel_w[widx] = 0.0;
@@ -199,15 +354,12 @@ fn sample_scalar_trilin(gx: f32, gy: f32, gz: f32) -> f32 {
     return c0 + (c1 - c0) * fz;
 }
 
-// Semi-Lagrangian scalar advection: reads source field from `div_buf`, writes advected field to `press_buf`.
 @compute @workgroup_size(4, 4, 4)
 fn advect_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     let j = gid.y;
     let k = gid.z;
-    if i >= u.dims.x || j >= u.dims.y || k >= u.dims.z {
-        return;
-    }
+    if i >= u.dims.x || j >= u.dims.y || k >= u.dims.z { return; }
     let vx = 0.5 * (vel_u[idx_u(i, j, k)] + vel_u[idx_u(i + 1u, j, k)]);
     let vy = 0.5 * (vel_v[idx_v(i, j, k)] + vel_v[idx_v(i, j + 1u, k)]);
     let vz = 0.5 * (vel_w[idx_w(i, j, k)] + vel_w[idx_w(i, j, k + 1u)]);

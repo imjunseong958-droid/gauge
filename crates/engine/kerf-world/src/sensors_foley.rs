@@ -7,7 +7,8 @@
 //! compute domains orchestrated here at Layer 2).
 
 use kerf_audio::foley::{
-    encode_wav_stereo_48k, synthesize_foley, FoleyEvent, FoleyListener, ModalMaterial,
+    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
+    FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
 use kerf_geom::bvh::TriangleBvh;
 use kerf_geom::lie::Se3;
@@ -19,6 +20,7 @@ use kerf_sim::sensors::{
     sample_force_torque, sample_tactile_array, scan_lidar, ForceTorqueReading, ForceTorqueSpec,
     ImuReading, ImuSpec, ImuState, LidarScan, LidarSpec, TactileArrayReading, TactileArraySpec,
 };
+use kerf_sim::surface::SurfaceModalBasis;
 use serde::{Deserialize, Serialize};
 
 use crate::env::{EnvCameraSpec, SimEnv};
@@ -361,6 +363,45 @@ fn collect_env_bvh_mesh(env: &SimEnv) -> EnvBvhMesh {
     }
 }
 
+/// Convert a physical impact on vertex `vertex_idx` of a DEC [`SurfaceModalBasis`] into a
+/// geometry-exact [`CustomModalImpact`] cue for [`kerf_audio::foley::synthesize_custom_modal_foley`].
+///
+/// Respects `kerf-layers` domain isolation: `kerf-sim` extracts DEC eigenmodes $(L_+ \phi = \lambda M \phi)$,
+/// `kerf-audio` synthesizes 2-pole damped modal banks, and `kerf-world` bridges them here.
+pub fn surface_impact_to_custom_modal(
+    basis: &SurfaceModalBasis,
+    vertex_idx: usize,
+    time: Time,
+    impulse: f64,
+    position: [f64; 3],
+) -> CustomModalImpact {
+    let modes = basis
+        .modal_gains_at_vertex(vertex_idx)
+        .into_iter()
+        .map(|(freq_hz, decay_rate, gain)| ModalMode {
+            freq_hz,
+            decay_rate,
+            gain,
+        })
+        .collect();
+    CustomModalImpact {
+        time,
+        impulse: impulse.abs(),
+        position,
+        modes,
+        pitch_scale: 1.0,
+    }
+}
+
+/// Synthesize 48 kHz stereo physical foley audio directly from geometry-derived DEC modal impacts.
+pub fn synthesize_surface_modal_foley(
+    impacts: &[CustomModalImpact],
+    duration_sec: f64,
+    listener: FoleyListener,
+) -> Vec<f32> {
+    synthesize_custom_modal_foley(impacts, duration_sec, listener)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,5 +561,81 @@ mod tests {
         let pcm = synthesize_foley(&events, 0.5, FoleyListener::default());
         let peak = pcm.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert!(peak > 0.1, "fracture foley peak too quiet: {peak}");
+    }
+
+    #[test]
+    fn dec_surface_modal_eigenmodes_synthesize_geometry_dependent_stereo_foley() {
+        use kerf_sim::surface::SurfaceMeshSpec;
+        use kerf_sim::world::DEFAULT_STEP_FLICKS;
+
+        let make_plate = |scale: f64| {
+            let mut pos = Vec::new();
+            for j in 0..6 {
+                for i in 0..6 {
+                    pos.push([
+                        (i as f64 / 5.0 - 0.5) * scale,
+                        0.0,
+                        (j as f64 / 5.0 - 0.5) * scale,
+                    ]);
+                }
+            }
+            let mut tris = Vec::new();
+            for j in 0..5 {
+                for i in 0..5 {
+                    let v00 = (j * 6 + i) as u32;
+                    let v10 = v00 + 1;
+                    let v01 = v00 + 6;
+                    let v11 = v01 + 1;
+                    tris.push([v00, v10, v11]);
+                    tris.push([v00, v11, v01]);
+                }
+            }
+            let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+            for j in 0..6 {
+                for i in 0..6 {
+                    if i == 0 || i == 5 || j == 0 || j == 5 {
+                        spec.pinned[j * 6 + i] = true;
+                    }
+                }
+            }
+            spec
+        };
+
+        let small_plate = make_plate(0.4);
+        let large_plate = make_plate(1.2);
+        let small_basis = small_plate.extract_modal_frequencies(8, 2.0e5, 4.0, 2e-6);
+        let large_basis = large_plate.extract_modal_frequencies(8, 2.0e5, 4.0, 2e-6);
+
+        let small_hit = surface_impact_to_custom_modal(
+            &small_basis,
+            2 * 6 + 2,
+            Time::from_flicks(FLICKS_PER_SECOND / 20),
+            60.0,
+            [0.0, 0.2, 0.0],
+        );
+        let large_hit = surface_impact_to_custom_modal(
+            &large_basis,
+            2 * 6 + 2,
+            Time::from_flicks(FLICKS_PER_SECOND / 20),
+            60.0,
+            [0.0, 0.2, 0.0],
+        );
+        assert!(
+            small_hit.modes[0].freq_hz > large_hit.modes[0].freq_hz * 2.5,
+            "smaller plate must resonate at much higher fundamental frequency ({} vs {})",
+            small_hit.modes[0].freq_hz,
+            large_hit.modes[0].freq_hz
+        );
+
+        let pcm_small = synthesize_surface_modal_foley(&[small_hit], 0.4, FoleyListener::default());
+        let pcm_large = synthesize_surface_modal_foley(&[large_hit], 0.4, FoleyListener::default());
+        let fp_small = kerf_audio::atlas::extract_fingerprint(&pcm_small);
+        let fp_large = kerf_audio::atlas::extract_fingerprint(&pcm_large);
+        assert!(
+            fp_small.brightness > fp_large.brightness,
+            "smaller physical plate impact must sound brighter than larger plate ({} vs {})",
+            fp_small.brightness,
+            fp_large.brightness
+        );
     }
 }

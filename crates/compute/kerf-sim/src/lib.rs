@@ -56,9 +56,9 @@ pub use fracture::{
     FractureWorld, GlueBond, PolyhedralInertia,
 };
 pub use ipc::{
-    build_surface_ipc_problem, ccd_point_plane, ccd_point_sphere, ccd_point_triangle_ca,
-    closest_point_on_triangle, ipc_barrier, step_surface_ipc, IpcConfig, IpcObstacle,
-    IpcSurfaceEnergy,
+    build_surface_ipc_problem, ccd_edge_edge_ca, ccd_point_plane, ccd_point_sphere,
+    ccd_point_triangle_ca, closest_point_on_triangle, closest_points_segment_segment, ipc_barrier,
+    step_surface_ipc, IpcConfig, IpcObstacle, IpcSurfaceEnergy,
 };
 pub use mpm::{MpmConfig, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;
@@ -78,8 +78,9 @@ pub use stl::{
 };
 pub use surface::{
     build_surface_variational_problem, smooth_surface_heat, solve_surface_step_pcg,
-    step_surface_variational, SurfaceElasticModel, SurfaceMeshSpec, SurfacePin, SurfaceState,
-    SurfaceVariationalEnergy, DEFAULT_COROTATIONAL_ITERATIONS, MIN_SURFACE_COMPLIANCE,
+    solve_surface_vbd, step_surface_variational, SurfaceElasticModel, SurfaceMeshSpec,
+    SurfaceModalBasis, SurfacePin, SurfaceState, SurfaceVariationalEnergy, VbdConfig,
+    VertexColoring, DEFAULT_COROTATIONAL_ITERATIONS, MIN_SURFACE_COMPLIANCE,
 };
 pub use variational::{build_variational_problem, step_world_variational, WorldVariationalEnergy};
 pub use world::{

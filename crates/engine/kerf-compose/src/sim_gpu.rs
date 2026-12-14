@@ -12,10 +12,10 @@ use kerf_sim::fluid::{FluidEmitter, FluidGrid, FluidStepStats};
 use kerf_sim::mpm::{MpmMaterial, MpmSolver, MpmStepStats};
 
 /// Step an [`MpmSolver`] for duration `dt` on the shared `kerf-gpu` device in a single command
-/// submission (`substeps` internal CFL iterations).
+/// submission using fused G2P2G (`substeps` internal CFL iterations), Morton Z-order particle
+/// sorting, and full Liquid / Neo-Hookean / Snow 3×3 SVD constitutive support.
 ///
-/// Returns `None` when no GPU device is available, `KERF_GPU=0`, or the solver uses a constitutive
-/// model (`MpmMaterial::Snow`) that stays on CPU SVD elasto-plasticity.
+/// Returns `None` when no GPU device is available or `KERF_GPU=0`.
 pub fn step_mpm_solver_gpu(solver: &mut MpmSolver, dt: f64) -> Option<MpmStepStats> {
     if !dt.is_finite() || dt <= 0.0 || solver.particles().is_empty() {
         return None;
@@ -43,8 +43,24 @@ pub fn step_mpm_solver_gpu(solver: &mut MpmSolver, dt: f64) -> Option<MpmStepSta
                 lambda: lambda as f32,
             }
         }
-        // Snow uses exact 3x3 SVD elasto-plastic return mapping on CPU.
-        MpmMaterial::Snow { .. } => return None,
+        MpmMaterial::Snow {
+            youngs_modulus,
+            poisson_ratio,
+            critical_compression,
+            critical_stretch,
+            hardening,
+        } => {
+            let nu = poisson_ratio.clamp(0.01, 0.48);
+            let mu = youngs_modulus / (2.0 * (1.0 + nu));
+            let lambda = youngs_modulus * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+            MpmGpuMaterial::Snow {
+                mu: mu as f32,
+                lambda: lambda as f32,
+                critical_compression: critical_compression as f32,
+                critical_stretch: critical_stretch as f32,
+                hardening: hardening as f32,
+            }
+        }
     };
 
     let substeps = solver.compute_cfl_substeps(dt);
@@ -55,6 +71,7 @@ pub fn step_mpm_solver_gpu(solver: &mut MpmSolver, dt: f64) -> Option<MpmStepSta
     let mut vel_vol = Vec::with_capacity(n);
     let mut c_mat = Vec::with_capacity(n * 9);
     let mut f_mat = Vec::with_capacity(n * 9);
+    let mut jp = Vec::with_capacity(n);
 
     for p in solver.particles() {
         pos_mass.push([
@@ -76,7 +93,6 @@ pub fn step_mpm_solver_gpu(solver: &mut MpmSolver, dt: f64) -> Option<MpmStepSta
         }
         match cfg.material {
             MpmMaterial::Liquid { .. } => {
-                // Liquid GPU kernel tracks scalar J in f_mat[0].
                 f_mat.extend_from_slice(&[p.jp as f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
             }
             _ => {
@@ -87,6 +103,7 @@ pub fn step_mpm_solver_gpu(solver: &mut MpmSolver, dt: f64) -> Option<MpmStepSta
                 }
             }
         }
+        jp.push(p.jp as f32);
     }
 
     let params = MpmBatchParams {
@@ -117,16 +134,21 @@ pub fn step_mpm_solver_gpu(solver: &mut MpmSolver, dt: f64) -> Option<MpmStepSta
         vel_vol,
         c_mat,
         f_mat,
+        jp,
     };
+    // Spatially sort along the 3D Morton Z-curve so GPU workgroups coalesce P2G/G2P memory access.
+    let perm = kerf_gpu::sort_mpm_particles_morton(&mut state, params.origin, params.voxel_size, n);
     gpu.step_mpm_batch(&params, &mut state)?;
 
     let is_liquid = matches!(cfg.material, MpmMaterial::Liquid { .. });
-    for (i, p) in solver.particles_mut().iter_mut().enumerate() {
-        let pm = state.pos_mass[i];
-        let vv = state.vel_vol[i];
+    let particles = solver.particles_mut();
+    for (sorted_i, &orig_i) in perm.iter().enumerate() {
+        let p = &mut particles[orig_i];
+        let pm = state.pos_mass[sorted_i];
+        let vv = state.vel_vol[sorted_i];
         p.pos = [f64::from(pm[0]), f64::from(pm[1]), f64::from(pm[2])];
         p.vel = [f64::from(vv[0]), f64::from(vv[1]), f64::from(vv[2])];
-        let off = i * 9;
+        let off = sorted_i * 9;
         for r in 0..3 {
             for c in 0..3 {
                 p.c[r][c] = f64::from(state.c_mat[off + r * 3 + c]);
@@ -135,9 +157,11 @@ pub fn step_mpm_solver_gpu(solver: &mut MpmSolver, dt: f64) -> Option<MpmStepSta
                 }
             }
         }
-        if is_liquid {
-            p.jp = f64::from(state.f_mat[off]).clamp(0.1, 4.0);
-        }
+        p.jp = if is_liquid {
+            f64::from(state.f_mat[off]).clamp(0.1, 4.0)
+        } else {
+            f64::from(state.jp[sorted_i]).clamp(0.1, 20.0)
+        };
     }
 
     Some(solver.stats(substeps))

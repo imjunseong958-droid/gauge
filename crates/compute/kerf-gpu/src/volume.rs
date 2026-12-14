@@ -85,6 +85,7 @@ pub struct SparseVolumeView<'a> {
     pub block_dims: [u32; 3],
     pub origin: [f32; 3],
     pub voxel_size: f32,
+    pub background: f32,
     pub block_index: &'a [u32],
     pub blocks_flat: &'a [f32],
 }
@@ -329,8 +330,18 @@ impl Gpu {
                 params.ambient[2],
                 params.blackbody_t0,
             ],
-            albedo: [params.albedo[0], params.albedo[1], params.albedo[2], 0.0],
-            flat_id: [params.flat_id[0], params.flat_id[1], params.flat_id[2], 0.0],
+            albedo: [
+                params.albedo[0],
+                params.albedo[1],
+                params.albedo[2],
+                density.background,
+            ],
+            flat_id: [
+                params.flat_id[0],
+                params.flat_id[1],
+                params.flat_id[2],
+                temperature.map_or(0.0, |t| t.background),
+            ],
         };
 
         let (staging_rgba, staging_depth, submission) = {

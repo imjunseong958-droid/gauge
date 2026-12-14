@@ -38,9 +38,9 @@ struct VolumeUniforms {
     key_color: vec4<f32>,
     // ambient.xyz, blackbody_t0
     ambient_t0: vec4<f32>,
-    // smoke_albedo.xyz, unused
+    // smoke_albedo.xyz, rho_background
     albedo: vec4<f32>,
-    // flat_id_color.xyz, unused
+    // flat_id_color.xyz, temp_background
     flat_id: vec4<f32>,
 };
 
@@ -57,13 +57,13 @@ const DEPTH_INF: f32 = 1e30;
 
 fn get_rho_voxel(ix: i32, iy: i32, iz: i32) -> f32 {
     if ix < 0 || iy < 0 || iz < 0 {
-        return 0.0;
+        return u.albedo.w;
     }
     let ux = u32(ix);
     let uy = u32(iy);
     let uz = u32(iz);
     if ux >= u.dims_rho.x || uy >= u.dims_rho.y || uz >= u.dims_rho.z {
-        return 0.0;
+        return u.albedo.w;
     }
     let bx = ux >> 3u;
     let by = uy >> 3u;
@@ -71,7 +71,7 @@ fn get_rho_voxel(ix: i32, iy: i32, iz: i32) -> f32 {
     let bidx = bx + u.dims_rho.w * (by + u.blocks_rho.x * bz);
     let slot = rho_index[bidx];
     if slot == EMPTY_BLOCK {
-        return 0.0;
+        return u.albedo.w;
     }
     let lx = ux & 7u;
     let ly = uy & 7u;
@@ -112,13 +112,13 @@ fn sample_rho(pos: vec3<f32>) -> f32 {
 
 fn get_temp_voxel(ix: i32, iy: i32, iz: i32) -> f32 {
     if u.flags.x == 0u || ix < 0 || iy < 0 || iz < 0 {
-        return 0.0;
+        return u.flat_id.w;
     }
     let ux = u32(ix);
     let uy = u32(iy);
     let uz = u32(iz);
     if ux >= u.dims_temp.x || uy >= u.dims_temp.y || uz >= u.dims_temp.z {
-        return 0.0;
+        return u.flat_id.w;
     }
     let bx = ux >> 3u;
     let by = uy >> 3u;
@@ -126,7 +126,7 @@ fn get_temp_voxel(ix: i32, iy: i32, iz: i32) -> f32 {
     let bidx = bx + u.dims_temp.w * (by + u.blocks_temp.x * bz);
     let slot = temp_index[bidx];
     if slot == EMPTY_BLOCK {
-        return 0.0;
+        return u.flat_id.w;
     }
     let lx = ux & 7u;
     let ly = uy & 7u;
@@ -189,29 +189,47 @@ fn intersect_aabb(ro: vec3<f32>, inv_d: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f
     let t1 = (bmax - ro) * inv_d;
     let tmin = min(t0, t1);
     let tmax = max(t0, t1);
-    let enter = max(max(tmin.x, tmin.y), tmin.z);
+    let enter = max(max(max(tmin.x, tmin.y), tmin.z), 0.0);
     let exit = min(min(tmax.x, tmax.y), tmax.z);
     return vec2<f32>(enter, exit);
 }
 
 fn henyey_greenstein(cos_theta: f32, g: f32) -> f32 {
     let g2 = g * g;
-    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-4);
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 1e-5);
     return (1.0 - g2) / (12.5663706 * denom * sqrt(denom));
 }
 
-fn blackbody_linear_rec709(temp_k: f32, t0: f32, scale: f32) -> vec3<f32> {
-    if temp_k <= t0 {
+// Exact match to `blackbody_linear_rec709` in `kerf-compose/src/draw/three_d/volume.rs`.
+fn blackbody_linear_rec709(kelvin: f32, threshold_kelvin: f32, scale: f32) -> vec3<f32> {
+    if kelvin <= threshold_kelvin || scale <= 0.0 {
         return vec3<f32>(0.0, 0.0, 0.0);
     }
-    let t = clamp(temp_k, 800.0, 6500.0);
-    let c2 = 1.4387769e-2;
-    let r = 1.0 / max(exp(c2 / (6.30e-7 * t)) - 1.0, 1e-9);
-    let g = 1.0 / max(exp(c2 / (5.32e-7 * t)) - 1.0, 1e-9);
-    let b = 1.0 / max(exp(c2 / (4.67e-7 * t)) - 1.0, 1e-9);
-    let peak = max(max(r, g), max(b, 1e-12));
-    let intensity = pow((temp_k - t0) / 1500.0, 2.2) * scale;
-    return vec3<f32>((r / peak) * intensity, (g / peak) * intensity, (b / peak) * intensity);
+    let t = clamp(kelvin, 800.0, 12000.0) * 0.01;
+    var r = 1.0;
+    if t > 66.0 {
+        r = clamp(329.69873 * pow(max(t - 60.0, 1e-5), -0.13320476) / 255.0, 0.0, 1.0);
+    }
+    var g = 0.0;
+    if t <= 66.0 {
+        g = clamp((99.4708 * log(max(t, 1e-5)) - 161.11957) / 255.0, 0.0, 1.0);
+    } else {
+        g = clamp(288.12216 * pow(max(t - 60.0, 1e-5), -0.07551485) / 255.0, 0.0, 1.0);
+    }
+    var b = 0.0;
+    if t >= 66.0 {
+        b = 1.0;
+    } else if t > 19.0 {
+        b = clamp((138.51773 * log(max(t - 10.0, 1e-5)) - 305.0448) / 255.0, 0.0, 1.0);
+    }
+    let excess = clamp((kelvin - threshold_kelvin) / 400.0, 0.0, 1.0);
+    let ramp = excess * excess * (3.0 - 2.0 * excess);
+    let k2 = (kelvin / 2000.0) * (kelvin / 2000.0);
+    let gain = scale * ramp * k2 * k2;
+    let lr = select(0.0, pow(max(r, 1e-7), 2.2), r > 0.0);
+    let lg = select(0.0, pow(max(g, 1e-7), 2.2), g > 0.0);
+    let lb = select(0.0, pow(max(b, 1e-7), 2.2), b > 0.0);
+    return vec3<f32>(lr * gain, lg * gain, lb * gain);
 }
 
 fn safe_inv(v: f32) -> f32 {
@@ -230,7 +248,7 @@ fn shadow_transmittance(
     extinction: f32,
 ) -> f32 {
     let hit = intersect_aabb(start, inv_light, bmin, bmax);
-    if hit.y < max(hit.x, 0.0) {
+    if hit.y <= hit.x {
         return 1.0;
     }
     let dist = max(hit.y, 0.0);
@@ -296,7 +314,10 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bmax = bmin + vec3<f32>(f32(u.dims_rho.x), f32(u.dims_rho.y), f32(u.dims_rho.z)) * vox;
     let inv_dir = vec3<f32>(safe_inv(dir_vol.x), safe_inv(dir_vol.y), safe_inv(dir_vol.z));
     let hit = intersect_aabb(eye_vol, inv_dir, bmin, bmax);
-    let t_start = max(hit.x, t_min_vol);
+    if hit.y <= hit.x {
+        return;
+    }
+    let t_start = max(hit.x, t_min_vol) + 1e-5;
     let t_end = hit.y;
     if t_end <= t_start {
         return;
@@ -308,7 +329,7 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
     let by_n = i32(u.blocks_rho.x);
     let bz_n = i32(u.blocks_rho.y);
 
-    let p0 = eye_vol + dir_vol * (t_start + 1e-5 * vox);
+    let p0 = eye_vol + dir_vol * t_start;
     var bx = clamp(i32(floor((p0.x - bmin.x) * inv_bs)), 0, bx_n - 1);
     var by = clamp(i32(floor((p0.y - bmin.y) * inv_bs)), 0, by_n - 1);
     var bz = clamp(i32(floor((p0.z - bmin.z) * inv_bs)), 0, bz_n - 1);

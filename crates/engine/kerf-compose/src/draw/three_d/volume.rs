@@ -427,6 +427,7 @@ pub(super) fn draw_volume(
             ],
             origin: density.origin,
             voxel_size: density.voxel_size,
+            background: density.background,
             block_index: &density.block_index,
             blocks_flat: density.blocks.as_flattened(),
         };
@@ -439,6 +440,7 @@ pub(super) fn draw_volume(
             ],
             origin: tg.origin,
             voxel_size: tg.voxel_size,
+            background: tg.background,
             block_index: &tg.block_index,
             blocks_flat: tg.blocks.as_flattened(),
         });

@@ -23,8 +23,10 @@
 use super::harness::{inline_image_bytes, input, input_schema};
 use super::{KerfMcpRouter, McpCode, McpError, ToolAnnotations};
 use kerf_engine::error::EngineError;
+use kerf_engine::process::sidecar::output_cancellable;
 pub use kerf_engine::process::sidecar::CancellationToken;
-use kerf_engine::process::sidecar::{output_cancellable, Sidecar};
+#[cfg(unix)]
+use kerf_engine::process::sidecar::Sidecar;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};

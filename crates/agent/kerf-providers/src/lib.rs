@@ -943,9 +943,12 @@ fn bounded_text(value: &str, max_bytes: usize) -> String {
 }
 
 fn normalize_tool_result(mut value: Value) -> Result<Value, String> {
-    // Native observations use imageBase64 beside path/time metadata. Promote
-    // those bytes to image blocks, never send encoded image data as text.
+    // Native observations use imageBase64/audioBase64 beside path/time metadata.
+    // Promote images to image blocks, and drop inline audio bytes for text/vision
+    // built-in chat sessions (MCP clients receive audio as `type: "audio"` blocks;
+    // the cached WAV remains on disk at `path`).
     if value.get("type").and_then(Value::as_str) != Some("multimodal_tool_result") {
+        let _ = take_inline_audio(&mut value, "audioIndex");
         let images: Vec<Value> = take_inline_images(&mut value, "imageIndex")
             .into_iter()
             .map(|image| json!({"mediaType": image.media_type, "data": image.data, "label": image.label}))
@@ -1193,6 +1196,90 @@ fn collect_inline_images(
                 let length = path.len();
                 path.push_str(&format!("[{index}]"));
                 collect_inline_images(nested, index_key, path, images);
+                path.truncate(length);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An audio clip a tool's answer carried inline, taken out of it.
+pub struct InlineAudio {
+    /// Which clip it is and what range it covers, such as
+    /// `audio 0: the answer (00:00:00:00–00:00:05:00)`.
+    pub label: String,
+    /// `audio/wav` unless the answer said otherwise beside it.
+    pub media_type: String,
+    /// The audio bytes, base64.
+    pub data: String,
+}
+
+/// Take every `audioBase64` out of `value`, leaving under `index_key` the
+/// clip's number where its data was.
+pub fn take_inline_audio(value: &mut Value, index_key: &str) -> Vec<InlineAudio> {
+    let mut clips = Vec::new();
+    collect_inline_audio(value, index_key, &mut String::new(), &mut clips);
+    clips
+}
+
+fn collect_inline_audio(
+    value: &mut Value,
+    index_key: &str,
+    path: &mut String,
+    clips: &mut Vec<InlineAudio>,
+) {
+    match value {
+        Value::Object(object) => {
+            if let Some(Value::String(data)) = object.remove("audioBase64") {
+                let media_type = object
+                    .get("mediaType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("audio/wav")
+                    .to_owned();
+                let range = match (
+                    object.get("from").and_then(Value::as_str),
+                    object.get("to").and_then(Value::as_str),
+                ) {
+                    (Some(from), Some(to)) => format!(" ({from}–{to})"),
+                    _ => String::new(),
+                };
+                let place = if path.is_empty() {
+                    "the answer"
+                } else {
+                    path.as_str()
+                };
+                object.insert(index_key.to_owned(), json!(clips.len()));
+                clips.push(InlineAudio {
+                    label: format!("audio {}: {place}{range}", clips.len()),
+                    media_type,
+                    data,
+                });
+            }
+            let mut keys: Vec<String> = object.keys().cloned().collect();
+            if let (Some(before), Some(after)) = (
+                keys.iter().position(|key| key == "before"),
+                keys.iter().position(|key| key == "after"),
+            ) && after < before
+            {
+                keys.swap(before, after);
+            }
+            for key in keys {
+                let length = path.len();
+                if !path.is_empty() {
+                    path.push('.');
+                }
+                path.push_str(&key);
+                if let Some(nested) = object.get_mut(&key) {
+                    collect_inline_audio(nested, index_key, path, clips);
+                }
+                path.truncate(length);
+            }
+        }
+        Value::Array(values) => {
+            for (index, nested) in values.iter_mut().enumerate() {
+                let length = path.len();
+                path.push_str(&format!("[{index}]"));
+                collect_inline_audio(nested, index_key, path, clips);
                 path.truncate(length);
             }
         }
@@ -1926,5 +2013,41 @@ mod tests {
                 "mismatch on {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn take_inline_audio_extracts_blocks_and_normalize_strips_audio_bytes() {
+        let mut payload = json!({
+            "media": "m1",
+            "audio": {
+                "path": "/tmp/clip.wav",
+                "from": "00:00:00:00",
+                "to": "00:00:02:00",
+                "mediaType": "audio/wav",
+                "audioBase64": "UklGRg==",
+            }
+        });
+        let clips = take_inline_audio(&mut payload, "audio");
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].media_type, "audio/wav");
+        assert_eq!(clips[0].data, "UklGRg==");
+        assert_eq!(clips[0].label, "audio 0: audio (00:00:00:00–00:00:02:00)");
+        assert_eq!(payload["audio"]["audio"], 0);
+        assert!(payload["audio"].get("audioBase64").is_none());
+
+        // Text/vision built-in sessions strip audioBase64 while retaining path & metadata.
+        let normalized = normalize_tool_result(json!({
+            "sequence": "s1",
+            "path": "/tmp/sound.wav",
+            "from": "00:00:00:00",
+            "to": "00:00:02:00",
+            "mediaType": "audio/wav",
+            "audioBase64": "UklGRg==",
+        }))
+        .expect("normalize");
+        let text = normalized.as_str().expect("string tool result");
+        assert!(!text.contains("UklGRg=="));
+        assert!(text.contains("/tmp/sound.wav"));
+        assert!(text.contains("\"audioIndex\":0"));
     }
 }

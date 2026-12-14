@@ -3,8 +3,8 @@
 
 use super::tools::LookInput;
 use super::{
-    inline_image, inline_image_bytes, program, program_position, resolve_project_source_path,
-    MAX_SHEET_FRAMES,
+    inline_audio, inline_image, inline_image_bytes, program, program_position,
+    resolve_project_source_path, MAX_SHEET_FRAMES,
 };
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::media::derivatives::{DerivativeCache, SourceIdentity};
@@ -81,8 +81,8 @@ fn cues(transcript: &kerf_engine::Transcript, offset: f64, clock: &Clock, words:
 /// What is said beside the stretches a transcript may have missed.
 const UNHEARD_NOTE: &str = "These stretches sound like speech and the transcript has no words in them: \
     the transcriber may have left something out, as it does with a quiet voice beside a louder one. \
-    It may also be music or another sound with a beat. Listen to them before trusting captions or cuts \
-    made from this transcript.";
+    It may also be music or another sound with a beat. Listen to them (`audio: true` over `from`–`to`) \
+    before trusting captions or cuts made from this transcript.";
 
 /// Where the sound of `file`, kept by the transcripts the project in `dir` has of it, reads as
 /// speech with no words, within `from`–`to` seconds of it, as positions on `clock` `offset`
@@ -260,6 +260,9 @@ impl KerfMcpRouter {
                 result["unheard"] = json!(unheard);
                 result["unheardNote"] = json!(UNHEARD_NOTE);
             }
+        }
+        if input.audio {
+            result["audio"] = self.media_audio(&path, media, &clock, input)?;
         }
         Ok(result)
     }
@@ -623,15 +626,58 @@ impl KerfMcpRouter {
         Ok(cues(&result.transcript, 0.0, clock, input.words))
     }
 
-    /// What the sequence says from `from` to `to`, as it plays: its sound
-    /// is mixed, with no picture drawn, and transcribed. Times are sequence
-    /// positions.
-    pub(super) fn program_transcript(
+    /// Bounded raw audio clip (16 kHz mono WAV, up to 2 min) of `media` for
+    /// native audio-capable agents, with no whisper sidecar required.
+    fn media_audio(
         &self,
-        project: &Project,
-        revision: u64,
+        path: &std::path::Path,
+        media: &Media,
+        clock: &Clock,
         input: &LookInput,
     ) -> Result<Value, McpError> {
+        if media.audio.is_none() {
+            return Err(McpError::new(
+                McpCode::NoAudio,
+                format!("media `{}` has no audio", media.id),
+            ));
+        }
+        let (from, to) = self.media_range(media, clock, input)?;
+        if to - from > kerf_engine::MAX_LISTEN_RANGE_SECONDS + 1e-9 {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "an audio clip covers at most 2 minutes; choose a range with from and to",
+            ));
+        }
+        let range = kerf_engine::TimeRange::new(from, to)
+            .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))?;
+        let clip = kerf_engine::extract_audio_clip_cached(
+            &path.to_string_lossy(),
+            &DerivativeCache::new(&self.dir),
+            range,
+            &self.cancel,
+        )
+        .map_err(engine_error)?;
+        let mut result = json!({
+            "path": clip.audio_path,
+            "from": print_seconds(clock, from),
+            "to": print_seconds(clock, to),
+            "seconds": ((to - from) * 1000.0).round() / 1000.0,
+            "sampleRate": clip.sample_rate,
+            "channels": clip.channels,
+            "cached": clip.cached,
+        });
+        inline_audio(&mut result)?;
+        Ok(result)
+    }
+
+    /// Mix and cache the sequence's sound over `from`–`to` at 16 kHz mono WAV.
+    fn program_sound_wav(
+        &self,
+        project: &Project,
+        input: &LookInput,
+        max_seconds: f64,
+        limit_message: &str,
+    ) -> Result<(String, Clock, Time, Time, PathBuf), McpError> {
         let sequence = program(project, input.sequence.as_deref())?;
         let clock = Clock::of_sequence(sequence);
         let duration = sequence.duration();
@@ -649,11 +695,8 @@ impl KerfMcpRouter {
                 format!("choose a range inside sequence `{}`", sequence.id),
             ));
         }
-        if (to - from).seconds() > kerf_engine::MAX_TRANSCRIPTION_RANGE_SECONDS + 1e-9 {
-            return Err(McpError::new(
-                McpCode::InvalidArguments,
-                "a transcript covers at most 15 minutes; choose a range with from and to",
-            ));
+        if (to - from).seconds() > max_seconds + 1e-9 {
+            return Err(McpError::new(McpCode::InvalidArguments, limit_message));
         }
         let catalog = self.catalog();
         let mut resolved = project.clone();
@@ -689,6 +732,59 @@ impl KerfMcpRouter {
         {
             log::warn!("older program sounds were not cleared from the cache: {error}");
         }
+        Ok((sequence.id.to_string(), clock, from, to, sound))
+    }
+
+    /// Bounded raw audio mix (16 kHz mono WAV, up to 2 min) of the sequence
+    /// from `from` to `to`, with no whisper sidecar required.
+    pub(super) fn program_audio(
+        &self,
+        project: &Project,
+        revision: u64,
+        input: &LookInput,
+    ) -> Result<Value, McpError> {
+        let (sequence_id, clock, from, to, sound) = self.program_sound_wav(
+            project,
+            input,
+            kerf_engine::MAX_LISTEN_RANGE_SECONDS,
+            "an audio clip covers at most 2 minutes; choose a range with from and to",
+        )?;
+        let mut heard = json!({
+            "sequence": sequence_id,
+            "revision": revision,
+            "from": clock.print_position(from),
+            "to": clock.print_position(to),
+            "seconds": (((to - from).seconds()) * 1000.0).round() / 1000.0,
+            "sampleRate": kerf_engine::TRANSCRIPTION_SAMPLE_RATE,
+            "channels": 1,
+            "path": sound.to_string_lossy(),
+        });
+        inline_audio(&mut heard)?;
+        Ok(heard)
+    }
+
+    /// What the sequence says from `from` to `to`, as it plays: its sound
+    /// is mixed, with no picture drawn, and transcribed. Times are sequence
+    /// positions.
+    pub(super) fn program_transcript(
+        &self,
+        project: &Project,
+        revision: u64,
+        input: &LookInput,
+    ) -> Result<Value, McpError> {
+        let (max_seconds, limit_message) = if input.audio {
+            (
+                kerf_engine::MAX_LISTEN_RANGE_SECONDS,
+                "an audio clip covers at most 2 minutes; choose a range with from and to",
+            )
+        } else {
+            (
+                kerf_engine::MAX_TRANSCRIPTION_RANGE_SECONDS,
+                "a transcript covers at most 15 minutes; choose a range with from and to",
+            )
+        };
+        let (sequence_id, clock, from, to, sound) =
+            self.program_sound_wav(project, input, max_seconds, limit_message)?;
         let range = kerf_engine::TimeRange::new(0.0, (to - from).seconds())
             .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))?;
         let result = kerf_engine::transcribe_cached(
@@ -700,12 +796,24 @@ impl KerfMcpRouter {
         )
         .map_err(engine_error)?;
         let mut heard = json!({
-            "sequence": sequence.id.to_string(),
+            "sequence": sequence_id,
             "revision": revision,
             "from": clock.print_position(from),
             "to": clock.print_position(to),
             "transcript": cues(&result.transcript, from.seconds(), &clock, input.words),
         });
+        if input.audio {
+            let mut clip = json!({
+                "path": sound.to_string_lossy(),
+                "from": clock.print_position(from),
+                "to": clock.print_position(to),
+                "seconds": (((to - from).seconds()) * 1000.0).round() / 1000.0,
+                "sampleRate": kerf_engine::TRANSCRIPTION_SAMPLE_RATE,
+                "channels": 1,
+            });
+            inline_audio(&mut clip)?;
+            heard["audio"] = clip;
+        }
         let unheard = unheard(
             &sound,
             &self.dir,
@@ -1758,5 +1866,84 @@ mod tests {
             !psheet_path.with_file_name("frame-000.jpg").exists(),
             "program_sheet must not write unused individual frame-000.jpg files"
         );
+    }
+
+    #[test]
+    fn raw_audio_observation_extracts_media_and_sequence_wav_without_whisper() {
+        use base64::Engine;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wav_path = tmp.path().join("tone.wav");
+        let rate: u32 = 16_000;
+        let count = rate as usize * 2;
+        let data_bytes = (count * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..count {
+            let t = i as f64 / f64::from(rate);
+            let sample = ((t * 440.0 * std::f64::consts::TAU).sin() * 12000.0) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        fs::write(&wav_path, wav).expect("write tone.wav");
+
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"AudioTest\"\n",
+            "media m1 path=\"tone.wav\" rate=24 dur=00:00:02:00 audio=1ch@16000\n",
+            "sequence s1 name=\"Main\" rate=24 size=640x360 audio=48000 start=00:00:00:00\n",
+            "  track A1 audio\n",
+            "    clip c1 media=m1 at=00:00:00:00 dur=00:00:02:00\n",
+        );
+        fs::write(tmp.path().join("project.kerf"), doc).expect("write project.kerf");
+        let router = KerfMcpRouter::new(tmp.path(), None).expect("router");
+        let project = kerf_lang::parse_document(doc, &router.catalog())
+            .expect("parse project")
+            .project;
+        let media = project.media("m1").expect("media m1");
+
+        let input = LookInput {
+            audio: true,
+            from: Some("0s".into()),
+            to: Some("1s".into()),
+            ..LookInput::default()
+        };
+
+        // 1. Media raw audio observation returns valid inline WAV bytes without whisper.
+        let media_out = router
+            .media_index(&project, media, &input)
+            .expect("media_index with audio");
+        assert_eq!(media_out["audio"]["mediaType"], "audio/wav");
+        assert_eq!(media_out["audio"]["sampleRate"], 16_000);
+        assert_eq!(media_out["audio"]["channels"], 1);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(media_out["audio"]["audioBase64"].as_str().unwrap())
+            .expect("decode media audioBase64");
+        assert!(decoded.starts_with(b"RIFF"));
+        assert_eq!(&decoded[8..12], b"WAVE");
+
+        // 2. Sequence raw audio observation mixes the timeline to cached WAV without whisper.
+        let seq_out = router
+            .program_audio(&project, 1, &input)
+            .expect("program_audio");
+        assert_eq!(seq_out["sequence"], "s1");
+        assert_eq!(seq_out["mediaType"], "audio/wav");
+        assert_eq!(seq_out["sampleRate"], 16_000);
+        assert_eq!(seq_out["channels"], 1);
+        let seq_decoded = base64::engine::general_purpose::STANDARD
+            .decode(seq_out["audioBase64"].as_str().unwrap())
+            .expect("decode sequence audioBase64");
+        assert!(seq_decoded.starts_with(b"RIFF"));
+        assert_eq!(&seq_decoded[8..12], b"WAVE");
     }
 }

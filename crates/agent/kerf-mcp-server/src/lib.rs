@@ -153,25 +153,7 @@ impl McpServer {
                     .unwrap_or_else(|| json!({}));
                 let mut structured = self.router.call_listed(name, arguments);
                 let is_error = structured.get("ok").and_then(Value::as_bool) == Some(false);
-                // Images travel as image content, the index of each left
-                // where its data was; each comes after a line that says
-                // which it is, a preview's before ahead of its after.
-                let images = match structured.get_mut("result") {
-                    Some(result) => kerf_providers::take_inline_images(result, "image"),
-                    None => kerf_providers::take_inline_images(&mut structured, "image"),
-                };
-                let text = serde_json::to_string(&structured).unwrap_or_else(|_| {
-                    "{\"ok\":false,\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"result could not be serialized\"}}".into()
-                });
-                let mut content = vec![json!({"type": "text", "text": text})];
-                for image in images {
-                    content.push(json!({"type": "text", "text": image.label}));
-                    content.push(json!({
-                        "type": "image",
-                        "data": image.data,
-                        "mimeType": image.media_type,
-                    }));
-                }
+                let content = tool_call_content(&mut structured);
                 Some(json_rpc_result(
                     id,
                     json!({
@@ -310,6 +292,43 @@ impl McpServer {
     }
 }
 
+/// Extract inline `imageBase64` and `audioBase64` fields from a router response
+/// into typed MCP `content` blocks, leaving indices in `structured`.
+fn tool_call_content(structured: &mut Value) -> Vec<Value> {
+    // Images and audio travel as typed MCP content blocks, the index of each
+    // left where its data was; each comes after a line that says which it is,
+    // a preview's before ahead of its after.
+    let images = match structured.get_mut("result") {
+        Some(result) => kerf_providers::take_inline_images(result, "image"),
+        None => kerf_providers::take_inline_images(structured, "image"),
+    };
+    let audios = match structured.get_mut("result") {
+        Some(result) => kerf_providers::take_inline_audio(result, "audio"),
+        None => kerf_providers::take_inline_audio(structured, "audio"),
+    };
+    let text = serde_json::to_string(structured).unwrap_or_else(|_| {
+        "{\"ok\":false,\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"result could not be serialized\"}}".into()
+    });
+    let mut content = vec![json!({"type": "text", "text": text})];
+    for image in images {
+        content.push(json!({"type": "text", "text": image.label}));
+        content.push(json!({
+            "type": "image",
+            "data": image.data,
+            "mimeType": image.media_type,
+        }));
+    }
+    for audio in audios {
+        content.push(json!({"type": "text", "text": audio.label}));
+        content.push(json!({
+            "type": "audio",
+            "data": audio.data,
+            "mimeType": audio.media_type,
+        }));
+    }
+    content
+}
+
 /// Read on to the end of the line `input` is in, keeping none of it.
 fn skip_line<R: BufRead>(input: &mut R) -> io::Result<()> {
     loop {
@@ -358,5 +377,53 @@ mod tests {
         // The shared fixture lists the tools every client relies on, in
         // order.
         assert_eq!(harness::TOOL_NAMES.to_vec(), expected);
+    }
+
+    #[test]
+    fn observe_measure_audio_emits_mcp_audio_blocks_and_is_listed_in_schema() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = KerfMcpRouter::new(tmp.path(), None).expect("router");
+        let server = McpServer::new(router);
+
+        // 1. `tools/list` advertises `audio` on `observe` (`measure` op).
+        let listed = server
+            .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .expect("tools/list");
+        let observe = listed["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|tool| tool["name"] == "observe")
+            .expect("observe tool");
+        assert!(
+            observe["inputSchema"]["properties"].get("audio").is_some(),
+            "observe schema missing `audio` property"
+        );
+
+        // 2. `tool_call_content` extracts `audioBase64` into MCP `type: "audio"` blocks
+        //    and replaces it with an index in `structuredContent`.
+        let mut structured = json!({
+            "ok": true,
+            "result": {
+                "sequence": "s1",
+                "from": "00:00:00:00",
+                "to": "00:00:01:00",
+                "mediaType": "audio/wav",
+                "audioBase64": "UklGRg==",
+            }
+        });
+        let content = tool_call_content(&mut structured);
+        assert_eq!(structured["result"]["audio"], 0);
+        assert!(structured["result"].get("audioBase64").is_none());
+        let audio_block = content
+            .iter()
+            .find(|block| block["type"] == "audio")
+            .expect("MCP audio block");
+        assert_eq!(audio_block["mimeType"], "audio/wav");
+        assert_eq!(audio_block["data"], "UklGRg==");
+        assert!(content.iter().any(|block| block["type"] == "text"
+            && block["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("00:00:00:00–00:00:01:00"))));
     }
 }

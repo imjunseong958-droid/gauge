@@ -96,6 +96,7 @@ impl KerfMcpRouter {
         if input.media.is_none()
             && input.at.is_empty()
             && !input.transcript
+            && !input.audio
             && !input.contrast
             && !input.loudness
             && matches!(input.cuts, None | Some(Toggle::Off))
@@ -655,6 +656,7 @@ impl KerfMcpRouter {
             None if input.contrast => self.program_contrast(&project, revision, input)?,
             None if input.track.is_some() => self.program_track(&project, revision, input)?,
             None if input.transcript => self.program_transcript(&project, revision, input)?,
+            None if input.audio => self.program_audio(&project, revision, input)?,
             None if input.sheet.is_some() => {
                 self.program_sheet(&project, revision, input, width, pass)?
             }
@@ -1002,6 +1004,7 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
         && (input.media.is_some()
             || input.scopes
             || input.transcript
+            || input.audio
             || input.contrast
             || input.loudness
             || input.track.is_some()
@@ -1010,7 +1013,7 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
     {
         return Err(McpError::new(
             McpCode::InvalidArguments,
-            "`pass` draws program frames (`at`) or a contact sheet (`sheet`), not with `media`, `scopes`, `transcript`, `contrast`, `loudness`, `cuts`, or `track`",
+            "`pass` draws program frames (`at`) or a contact sheet (`sheet`), not with `media`, `scopes`, `transcript`, `audio`, `contrast`, `loudness`, `cuts`, or `track`",
         ));
     }
     if input.track.is_some() && (input.media.is_some() || !input.at.is_empty()) {
@@ -1020,6 +1023,7 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
         ));
     }
     let ranged = input.transcript
+        || input.audio
         || input.sheet.is_some()
         || input.media.is_some()
         || input.track.is_some()
@@ -1028,7 +1032,7 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
     if !ranged && (input.from.is_some() || input.to.is_some()) {
         return Err(McpError::new(
             McpCode::InvalidArguments,
-            "from and to choose a range for `transcript`, `sheet`, `contrast`, `cuts`, `eye`, `flicker`, or a media's onsets",
+            "from and to choose a range for `transcript`, `audio`, `sheet`, `contrast`, `cuts`, `eye`, `flicker`, or a media's onsets",
         ));
     }
     if let Some(count) = input.sheet {
@@ -1038,10 +1042,10 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
                 format!("a sheet has 2 to {MAX_SHEET_FRAMES} frames"),
             ));
         }
-        if input.transcript || !input.at.is_empty() {
+        if input.transcript || input.audio || !input.at.is_empty() {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "pass one of `sheet`, `at`, or `transcript`",
+                "pass one of `sheet`, `at`, `transcript`, or `audio`",
             ));
         }
     }
@@ -1049,6 +1053,12 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
         return Err(McpError::new(
             McpCode::InvalidArguments,
             "pass `at` for frames or `transcript` for what is said, not both",
+        ));
+    }
+    if input.audio && !input.at.is_empty() {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            "pass `at` for frames or `audio` for raw sound, not both",
         ));
     }
     if input.words && !input.transcript {
@@ -1061,11 +1071,12 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
         && (input.at.is_empty()
             || input.media.is_some()
             || input.transcript
+            || input.audio
             || input.sheet.is_some())
     {
         return Err(McpError::new(
             McpCode::InvalidArguments,
-            "scopes read the program at `at`; pass `at`, and not `media`, `transcript`, or `sheet`",
+            "scopes read the program at `at`; pass `at`, and not `media`, `transcript`, `audio`, or `sheet`",
         ));
     }
     if input.facts && input.media.is_none() {
@@ -1078,6 +1089,7 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
         && (input.media.is_some()
             || !input.at.is_empty()
             || input.transcript
+            || input.audio
             || input.sheet.is_some()
             || input.track.is_some()
             || input.scopes)
@@ -1094,7 +1106,7 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
         ));
     }
     // A transcript nothing here can make is refused now, not after the media is indexed
-    // or the program's sound rendered for it.
+    // or the program's sound rendered for it. Raw `audio: true` needs no transcriber.
     if input.transcript {
         kerf_engine::transcription_available().map_err(engine_error)?;
     }

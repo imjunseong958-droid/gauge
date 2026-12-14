@@ -86,7 +86,10 @@ kerf-mcp --dir ./my-project                  # run stdio server
 
 External MCP servers can also attach into Kerf's built-in chat/terminal via
 `~/.kerf/mcp.json` or `<project>/.kerf/mcp.json` (`--mcp-tools`). Optional local
-transcription uses `whisper.cpp` (`KERF_WHISPER_BIN`, `KERF_WHISPER_MODEL`).
+transcription uses `whisper.cpp` (`KERF_WHISPER_BIN`, `KERF_WHISPER_MODEL`), while
+native audio-capable MCP agents can inspect bounded raw audio clips directly via
+`observe` `measure` with `audio: true` (emitted as MCP `audio` content blocks,
+with no transcriber required).
 
 ## Providers and generation
 

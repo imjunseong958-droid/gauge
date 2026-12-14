@@ -1301,6 +1301,12 @@ impl SimEnv {
             self.spec.ambient[2] as f32,
         ];
 
+        let fluid_volumes = self.multiphysics.as_ref().and_then(|mp| {
+            let fluid = mp.fluid.as_ref()?;
+            let (rho, temp) = fluid.extract_sparse_volumes(1e-3);
+            (rho.active_block_count() > 0 || temp.active_block_count() > 0).then_some((rho, temp))
+        });
+
         let mut frames = Vec::with_capacity(self.spec.cameras.len());
         for (ci, cam) in self.spec.cameras.iter().enumerate() {
             let w = cam.width.max(1);
@@ -1421,6 +1427,61 @@ impl SimEnv {
                         rgb[3 * idx] = 0.08 + 0.07 * sky_t;
                         rgb[3 * idx + 1] = 0.11 + 0.08 * sky_t;
                         rgb[3 * idx + 2] = 0.16 + 0.10 * sky_t;
+                    }
+                }
+            }
+
+            // Z-composite unified sparse volumetric fluid/smoke/fire radiance over the camera AOV
+            // frame using the same GPU/CPU DDA raymarcher (`render_sparse_volume_exr`).
+            if let Some((ref rho, ref temp)) = fluid_volumes {
+                let cam_fwd = pose.rot.rotate_vec([0.0, 0.0, 1.0]);
+                let cam_up = pose.rot.rotate_vec([0.0, -1.0, 0.0]);
+                let cam_pos = [
+                    pose.trans[0] as f32,
+                    pose.trans[1] as f32,
+                    pose.trans[2] as f32,
+                ];
+                let cam_target = [
+                    (pose.trans[0] + cam_fwd[0]) as f32,
+                    (pose.trans[1] + cam_fwd[1]) as f32,
+                    (pose.trans[2] + cam_fwd[2]) as f32,
+                ];
+                let vcfg = crate::volume::VolumeRenderConfig {
+                    width: w,
+                    height: h,
+                    camera_pos: cam_pos,
+                    camera_target: cam_target,
+                    camera_up: [cam_up[0] as f32, cam_up[1] as f32, cam_up[2] as f32],
+                    fov_deg: cam.fov_y_deg as f32,
+                    light_dir: [light_dir[0] as f32, light_dir[1] as f32, light_dir[2] as f32],
+                    light_color_acescg: light_col,
+                    ambient_color_acescg: amb,
+                    shadow_steps: 8,
+                    ..crate::volume::VolumeRenderConfig::default()
+                };
+                let (vol_exr, _) = crate::volume::render_sparse_volume_exr(rho, Some(temp), &vcfg);
+                if let (Some(vr), Some(vg), Some(vb), Some(va), Some(vz)) = (
+                    vol_exr.channels.get("R"),
+                    vol_exr.channels.get("G"),
+                    vol_exr.channels.get("B"),
+                    vol_exr.channels.get("A"),
+                    vol_exr.channels.get("depth.Z"),
+                ) {
+                    for idx in 0..n_px {
+                        let alpha = va[idx].clamp(0.0, 1.0);
+                        let has_rad = vr[idx] > 1e-4 || vg[idx] > 1e-4 || vb[idx] > 1e-4;
+                        let vz_i = vz[idx];
+                        let visible = vz_i > 0.0 && vz_i < depth[idx];
+                        if (alpha > 1e-3 || has_rad) && (visible || !depth[idx].is_finite()) {
+                            let inv_a = 1.0 - alpha;
+                            rgb[3 * idx] = vr[idx] + rgb[3 * idx] * inv_a;
+                            rgb[3 * idx + 1] = vg[idx] + rgb[3 * idx + 1] * inv_a;
+                            rgb[3 * idx + 2] = vb[idx] + rgb[3 * idx + 2] * inv_a;
+                            if alpha > 0.5 && visible {
+                                depth[idx] = vz_i;
+                                entity_id[idx] = 9000; // fluid volume entity class
+                            }
+                        }
                     }
                 }
             }

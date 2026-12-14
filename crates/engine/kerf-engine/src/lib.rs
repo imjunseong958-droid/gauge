@@ -53,6 +53,9 @@ pub use render::encoder::{
 /// entry point shares one unified GPU-accelerated spacetime runtime.
 pub fn init_unified_backends() {
     kerf_world::backend::register_sim_gpu_backend(kerf_compose::sim_gpu::wgpu_sim_backend());
+    kerf_world::backend::register_aov_render_backend(
+        kerf_compose::sim_gpu::wgpu_aov_render_backend(),
+    );
     // Maintain legacy function-pointer hooks for any direct callers during migration.
     kerf_world::sim_graph::register_sim_gpu_hooks(kerf_world::sim_graph::SimGpuHooks {
         step_mpm: kerf_compose::sim_gpu::step_mpm_solver_gpu,

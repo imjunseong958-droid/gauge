@@ -55,6 +55,7 @@ impl Kernels {
                 storage_ro(4),
                 storage_rw(5),
                 storage_rw(6),
+                storage_rw(7),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -97,6 +98,8 @@ pub enum VolumeShadeMode {
     Picture = 0,
     FlatId = 1,
     Depth = 2,
+    /// Linear Academy ACEScg 7-channel EXR AOV mode (`R, G, B, A` + `out_aov = [depth.Z, density, emission, 0]`).
+    AcesCgExr = 3,
 }
 
 /// Camera, affine transform, lighting, and scattering parameters for [`Gpu::raymarch_sparse_volume`].
@@ -175,6 +178,31 @@ impl Gpu {
         density: SparseVolumeView<'_>,
         temperature: Option<SparseVolumeView<'_>>,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let (rgba, depth, _) = self.raymarch_sparse_volume_inner(params, density, temperature)?;
+        Some((rgba, depth))
+    }
+
+    /// Raymarch a sparse $8^3$ density (+ optional temperature) volume on the GPU in Academy
+    /// ACEScg 7-channel EXR AOV mode, returning `(rgba_4f32, aov_4f32)` where `aov_4f32` stores
+    /// `[depth.Z, integrated_density, integrated_emission, 0.0]` per pixel.
+    pub fn raymarch_sparse_volume_acescg_aov(
+        &self,
+        params: &VolumeRaymarchParams,
+        density: SparseVolumeView<'_>,
+        temperature: Option<SparseVolumeView<'_>>,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let mut p = *params;
+        p.shade_mode = VolumeShadeMode::AcesCgExr;
+        let (rgba, _, aov) = self.raymarch_sparse_volume_inner(&p, density, temperature)?;
+        Some((rgba, aov?))
+    }
+
+    fn raymarch_sparse_volume_inner(
+        &self,
+        params: &VolumeRaymarchParams,
+        density: SparseVolumeView<'_>,
+        temperature: Option<SparseVolumeView<'_>>,
+    ) -> Option<(Vec<f32>, Vec<f32>, Option<Vec<f32>>)> {
         if self.failed.load(Ordering::Relaxed) || params.width == 0 || params.height == 0 {
             return None;
         }
@@ -182,6 +210,8 @@ impl Gpu {
         let pixel_count = (params.width as usize).checked_mul(params.height as usize)?;
         let rgba_bytes = (pixel_count as u64).checked_mul(16)?;
         let depth_bytes = (pixel_count as u64).checked_mul(4)?;
+        let want_aov = params.shade_mode == VolumeShadeMode::AcesCgExr;
+        let aov_bytes = if want_aov { rgba_bytes } else { 16u64 };
 
         let dummy_u32 = [u32::MAX];
         let dummy_f32 = [0.0f32];
@@ -238,7 +268,7 @@ impl Gpu {
         check_slice_bytes(rho_blk.len(), 4)?;
         check_slice_bytes(temp_idx.len(), 4)?;
         check_slice_bytes(temp_blk.len(), 4)?;
-        if rgba_bytes > max_buf || depth_bytes > max_buf {
+        if rgba_bytes > max_buf || depth_bytes > max_buf || aov_bytes > max_buf {
             return None;
         }
 
@@ -255,12 +285,7 @@ impl Gpu {
                 params.width,
                 params.height,
             ],
-            flags: [
-                has_temp,
-                params.shade_mode as u32,
-                params.shadow_steps.max(1),
-                0,
-            ],
+            flags: [has_temp, params.shade_mode as u32, params.shadow_steps, 0],
             dims_temp: [temp_dims[0], temp_dims[1], temp_dims[2], temp_bdims[0]],
             blocks_temp: [temp_bdims[1], temp_bdims[2], 0, 0],
             rho_origin_vox: [
@@ -344,7 +369,7 @@ impl Gpu {
             ],
         };
 
-        let (staging_rgba, staging_depth, submission) = {
+        let (staging_rgba, staging_depth, staging_aov, submission) = {
             let _lock = self.building.lock().unwrap_or_else(PoisonError::into_inner);
             let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -396,6 +421,12 @@ impl Gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
+            let out_aov_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kerf-volume-aov"),
+                size: aov_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
             let staging_rgba = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("kerf-volume-rgba-read"),
                 size: rgba_bytes,
@@ -407,6 +438,14 @@ impl Gpu {
                 size: depth_bytes,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
+            });
+            let staging_aov = want_aov.then(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kerf-volume-aov-read"),
+                    size: aov_bytes,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
             });
 
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -441,6 +480,10 @@ impl Gpu {
                         binding: 6,
                         resource: out_depth_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: out_aov_buf.as_entire_binding(),
+                    },
                 ],
             });
 
@@ -460,23 +503,31 @@ impl Gpu {
             }
             encoder.copy_buffer_to_buffer(&out_rgba_buf, 0, &staging_rgba, 0, Some(rgba_bytes));
             encoder.copy_buffer_to_buffer(&out_depth_buf, 0, &staging_depth, 0, Some(depth_bytes));
+            if let Some(ref st_aov) = staging_aov {
+                encoder.copy_buffer_to_buffer(&out_aov_buf, 0, st_aov, 0, Some(aov_bytes));
+            }
             let submission = self.queue.submit([encoder.finish()]);
             let val_err = now(val_scope.pop());
             let oom_err = now(oom_scope.pop());
             if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
                 return None;
             }
-            (staging_rgba, staging_depth, submission)
+            (staging_rgba, staging_depth, staging_aov, submission)
         };
 
         let rgba = self.map_f32_buffer(&staging_rgba, submission.clone(), pixel_count * 4)?;
-        let mut depth = self.map_f32_buffer(&staging_depth, submission, pixel_count)?;
+        let mut depth = self.map_f32_buffer(&staging_depth, submission.clone(), pixel_count)?;
         for d in &mut depth {
             if !d.is_finite() || *d >= 1e29 {
                 *d = f32::INFINITY;
             }
         }
-        Some((rgba, depth))
+        let aov = if let Some(st_aov) = staging_aov {
+            Some(self.map_f32_buffer(&st_aov, submission, pixel_count * 4)?)
+        } else {
+            None
+        };
+        Some((rgba, depth, aov))
     }
 
     pub(crate) fn map_f32_buffer(

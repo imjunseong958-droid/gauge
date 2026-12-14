@@ -446,12 +446,199 @@ pub fn wgpu_sim_backend() -> Arc<dyn SimGpuBackend> {
     Arc::new(WgpuSimBackend)
 }
 
+#[inline]
+fn norm3_f32(a: [f32; 3]) -> [f32; 3] {
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    if len > 1e-12 {
+        [a[0] / len, a[1] / len, a[2] / len]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+#[inline]
+fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Process-wide `wgpu` implementation of [`kerf_world::backend::AovRenderBackend`] executing the
+/// shared GPU sparse $8^3$ DDA volume raymarcher (`volume.wgsl`, `VolumeShadeMode::AcesCgExr`).
+pub struct WgpuAovRenderBackend;
+
+impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
+    fn render_sparse_volume_exr(
+        &self,
+        density: &kerf_geom::vdb::SparseVolume,
+        temperature: Option<&kerf_geom::vdb::SparseVolume>,
+        cfg: &kerf_world::volume::VolumeRenderConfig,
+    ) -> Option<(
+        kerf_interchange::exr::ExrImage,
+        kerf_world::volume::VolumeRenderStats,
+    )> {
+        use kerf_color::Gamut;
+        use kerf_gpu::volume::{SparseVolumeView, VolumeRaymarchParams, VolumeShadeMode};
+        use kerf_interchange::exr::ExrImage;
+        use kerf_world::volume::VolumeRenderStats;
+
+        let gpu = kerf_gpu::shared()?;
+        let w = cfg.width.max(1);
+        let h = cfg.height.max(1);
+        let npix = (w as usize).checked_mul(h as usize)?;
+
+        let forward = norm3_f32([
+            cfg.camera_target[0] - cfg.camera_pos[0],
+            cfg.camera_target[1] - cfg.camera_pos[1],
+            cfg.camera_target[2] - cfg.camera_pos[2],
+        ]);
+        let right = norm3_f32(cross3_f32(forward, cfg.camera_up));
+        let up = cross3_f32(right, forward);
+        let down = [-up[0], -up[1], -up[2]];
+        let half_h = (cfg.fov_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan();
+        let focal = (0.5 * h as f32) / half_h.max(1e-6);
+
+        let params = VolumeRaymarchParams {
+            width: w,
+            height: h,
+            cam_right: right,
+            cam_down: down,
+            cam_forward: forward,
+            cam_center: [0.5 * w as f32, 0.5 * h as f32],
+            cam_focal: focal,
+            cam_height: h as f32,
+            near_times_height: 0.0,
+            eye_vol: cfg.camera_pos,
+            world_to_vol: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            light_dir_vol: norm3_f32(cfg.light_dir),
+            key_color: cfg.light_color_acescg,
+            ambient: cfg.ambient_color_acescg,
+            albedo: cfg.smoke_albedo,
+            flat_id: [0.0; 3],
+            shade_mode: VolumeShadeMode::AcesCgExr,
+            micro_step: (density.voxel_size * cfg.step_ratio.clamp(0.2, 2.0)).max(1e-4),
+            extinction: cfg.extinction,
+            phase_g: cfg.phase_g.clamp(-0.95, 0.95),
+            shadow_steps: cfg.shadow_steps as u32,
+            blackbody_t0: cfg.emission_threshold_kelvin,
+            blackbody_scale: cfg.emission_scale,
+        };
+        let rho_view = SparseVolumeView {
+            dims: [
+                density.dims[0] as u32,
+                density.dims[1] as u32,
+                density.dims[2] as u32,
+            ],
+            block_dims: [
+                density.block_dims[0] as u32,
+                density.block_dims[1] as u32,
+                density.block_dims[2] as u32,
+            ],
+            origin: density.origin,
+            voxel_size: density.voxel_size,
+            background: density.background,
+            block_index: &density.block_index,
+            blocks_flat: density.blocks.as_flattened(),
+        };
+        let temp_view = temperature.map(|tg| SparseVolumeView {
+            dims: [tg.dims[0] as u32, tg.dims[1] as u32, tg.dims[2] as u32],
+            block_dims: [
+                tg.block_dims[0] as u32,
+                tg.block_dims[1] as u32,
+                tg.block_dims[2] as u32,
+            ],
+            origin: tg.origin,
+            voxel_size: tg.voxel_size,
+            background: tg.background,
+            block_index: &tg.block_index,
+            blocks_flat: tg.blocks.as_flattened(),
+        });
+
+        let (rgba, aov) = gpu.raymarch_sparse_volume_acescg_aov(&params, rho_view, temp_view)?;
+        let mut r_ch = Vec::with_capacity(npix);
+        let mut g_ch = Vec::with_capacity(npix);
+        let mut b_ch = Vec::with_capacity(npix);
+        let mut a_ch = Vec::with_capacity(npix);
+        let mut z_ch = Vec::with_capacity(npix);
+        let mut d_ch = Vec::with_capacity(npix);
+        let mut e_ch = Vec::with_capacity(npix);
+
+        let mut occupied_pixels = 0usize;
+        let mut max_alpha = 0.0f32;
+        let mut max_emission = 0.0f32;
+        let mut peak_radiance = [0.0f32; 3];
+
+        for i in 0..npix {
+            let r = rgba[4 * i];
+            let g = rgba[4 * i + 1];
+            let b = rgba[4 * i + 2];
+            let a = rgba[4 * i + 3];
+            let z = aov[4 * i];
+            let d = aov[4 * i + 1];
+            let e = aov[4 * i + 2];
+
+            r_ch.push(r);
+            g_ch.push(g);
+            b_ch.push(b);
+            a_ch.push(a);
+            z_ch.push(z);
+            d_ch.push(d);
+            e_ch.push(e);
+
+            if a > 1e-3 || e > 1e-4 {
+                occupied_pixels += 1;
+            }
+            if a > max_alpha {
+                max_alpha = a;
+            }
+            if e > max_emission {
+                max_emission = e;
+            }
+            for (c, val) in [r, g, b].into_iter().enumerate() {
+                if val > peak_radiance[c] {
+                    peak_radiance[c] = val;
+                }
+            }
+        }
+
+        let mut img = ExrImage::new(w, h, Some(Gamut::AcesCg));
+        let _ = img.insert_channel("R", r_ch);
+        let _ = img.insert_channel("G", g_ch);
+        let _ = img.insert_channel("B", b_ch);
+        let _ = img.insert_channel("A", a_ch);
+        let _ = img.insert_channel("depth.Z", z_ch);
+        let _ = img.insert_channel("density", d_ch);
+        let _ = img.insert_channel("emission", e_ch);
+
+        Some((
+            img,
+            VolumeRenderStats {
+                width: w,
+                height: h,
+                occupied_pixels,
+                max_alpha,
+                max_emission,
+                peak_radiance_acescg: peak_radiance,
+            },
+        ))
+    }
+}
+
+/// Construct the shared [`kerf_world::backend::AovRenderBackend`] handle registered by `kerf-engine`.
+pub fn wgpu_aov_render_backend() -> Arc<dyn kerf_world::backend::AovRenderBackend> {
+    Arc::new(WgpuAovRenderBackend)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kerf_geom::sop::seed_box;
     use kerf_sim::fluid::FluidConfig;
     use kerf_sim::mpm::MpmConfig;
+    use kerf_world::backend::AovRenderBackend;
+    use kerf_world::volume::{render_sparse_volume_exr_cpu, VolumeRenderConfig};
 
     #[test]
     fn gpu_mpm_and_fluid_runtime_hooks_preserve_finite_state_or_fallback_cleanly() {
@@ -498,6 +685,43 @@ mod tests {
         }];
         if let Some(st) = step_fluid_grid_gpu(&mut grid, &emitters, 1.0 / 24.0) {
             assert!(st.total_density_mass > 0.0);
+        } else {
+            let st = grid.step(&emitters, 1.0 / 24.0);
+            assert!(st.total_density_mass > 0.0);
+        }
+
+        // Verify unified ACEScg 7-channel EXR volume backend matches CPU reference (or falls back cleanly).
+        let (rho, temp) = grid.extract_sparse_volumes(1e-4);
+        let vcfg = VolumeRenderConfig {
+            width: 32,
+            height: 32,
+            camera_pos: [0.0, 0.4, 1.4],
+            camera_target: [0.0, 0.3, 0.0],
+            shadow_steps: 8,
+            ..VolumeRenderConfig::default()
+        };
+        let (cpu_img, cpu_stats) = render_sparse_volume_exr_cpu(&rho, Some(&temp), &vcfg);
+        assert!(cpu_stats.occupied_pixels > 0);
+        if let Some((gpu_img, gpu_stats)) =
+            WgpuAovRenderBackend.render_sparse_volume_exr(&rho, Some(&temp), &vcfg)
+        {
+            assert_eq!(gpu_stats.width, cpu_stats.width);
+            assert_eq!(gpu_stats.height, cpu_stats.height);
+            assert!(gpu_stats.occupied_pixels > 0);
+            for ch in ["R", "G", "B", "A", "depth.Z", "density", "emission"] {
+                let c_vals = cpu_img.channels.get(ch).unwrap();
+                let g_vals = gpu_img.channels.get(ch).unwrap();
+                assert_eq!(c_vals.len(), g_vals.len());
+                let max_diff = c_vals
+                    .iter()
+                    .zip(g_vals.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 0.05,
+                    "GPU vs CPU volume AOV channel `{ch}` diverged by {max_diff}"
+                );
+            }
         }
     }
 }

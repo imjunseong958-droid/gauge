@@ -8,6 +8,7 @@
 
 pub mod exr;
 pub mod fcpxml;
+pub mod kvdb;
 pub mod otio;
 pub mod otio_json;
 pub mod usd;

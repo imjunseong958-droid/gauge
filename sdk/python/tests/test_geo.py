@@ -61,7 +61,7 @@ class TestGeoLiveEngine(unittest.TestCase):
             self.assertTrue(out_glb.is_file())
             self.assertGreater(saved.bytes, 1000)
             doc = kpy.read_glb(out_glb)
-            self.assertEqual(len(doc.meshes), 4)
+            self.assertEqual(len(doc.meshes()), 4)
 
 
 if __name__ == "__main__":

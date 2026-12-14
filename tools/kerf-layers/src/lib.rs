@@ -131,13 +131,15 @@ pub fn compute_allowed(from: ComputeSlot, to: ComputeSlot) -> bool {
 /// on none in its row or after.
 ///
 /// - Row 0: leaf I/O & codec crates (`kerf-media`, `kerf-decode`)
-/// - Row 1: pictures and the scene builder (`kerf-world`) and the compositor (`kerf-compose`)
-/// - Row 2: render pipeline (`kerf-render`) and live playback (`kerf-playback`)
-/// - Row 3: multi-step recipes (`kerf-recipe`) and 4D inverse solvers (`kerf-solve`)
-/// - Row 4: thin engine facade (`kerf-engine`)
-pub const ENGINE_ROWS: [&[&str]; 5] = [
+/// - Row 1: unified 4D world, procedural SOP/DOP physics, sensors, and arena (`kerf-world`)
+/// - Row 2: unified spacetime compiler, GPU bridge, and 2D/3D/volume/audio compositor (`kerf-compose`)
+/// - Row 3: render pipeline (`kerf-render`) and live playback (`kerf-playback`)
+/// - Row 4: multi-step recipes (`kerf-recipe`) and 4D inverse solvers (`kerf-solve`)
+/// - Row 5: thin engine facade (`kerf-engine`)
+pub const ENGINE_ROWS: [&[&str]; 6] = [
     &["kerf-media", "kerf-decode"],
-    &["kerf-world", "kerf-compose"],
+    &["kerf-world"],
+    &["kerf-compose"],
     &["kerf-render", "kerf-playback"],
     &["kerf-recipe", "kerf-solve"],
     &["kerf-engine"],

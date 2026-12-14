@@ -169,8 +169,7 @@ impl ChatView {
     pub(super) fn refresh_placeholder(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
         let busy = session.state.work.busy();
-        let cloud = editor_session::session::cloud(cx);
-        let access = (!busy).then(|| session.ai_access(cloud)).flatten();
+        let access = (!busy).then(|| session.ai_access()).flatten();
         if self.access.as_ref() != Some(&access) {
             self.ask_reason = access.as_deref().and_then(access_reason);
             self.access = Some(access);

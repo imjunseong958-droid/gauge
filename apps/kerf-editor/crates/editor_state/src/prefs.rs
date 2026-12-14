@@ -33,8 +33,6 @@ pub const UPDATE_EVERY_MS: u64 = 20 * 60 * 60 * 1000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
-    /// Kerf's hosted model, through the person's Kerf account: no key.
-    Cloud,
     #[default]
     Anthropic,
     Openai,
@@ -45,8 +43,7 @@ pub enum Provider {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 5] = [
-        Provider::Cloud,
+    pub const ALL: [Provider; 4] = [
         Provider::Anthropic,
         Provider::Openai,
         Provider::ClaudeCode,
@@ -55,7 +52,6 @@ impl Provider {
 
     pub fn label(self) -> &'static str {
         match self {
-            Provider::Cloud => "Kerf",
             Provider::Anthropic => "Anthropic",
             Provider::Openai => "OpenAI",
             Provider::ClaudeCode => "Claude Code",
@@ -63,10 +59,9 @@ impl Provider {
         }
     }
 
-    /// The name the bridge's agent command takes (Kerf's is `cloud: true`).
+    /// The name the bridge's agent command takes.
     pub fn wire(self) -> &'static str {
         match self {
-            Provider::Cloud => "cloud",
             Provider::Anthropic => "anthropic",
             Provider::Openai => "openai",
             Provider::ClaudeCode => "claude-code",
@@ -79,7 +74,7 @@ impl Provider {
         match self {
             Provider::Anthropic => Some("agent/anthropic/apiKey"),
             Provider::Openai => Some("agent/openai/apiKey"),
-            Provider::Cloud | Provider::ClaudeCode | Provider::Codex => None,
+            Provider::ClaudeCode | Provider::Codex => None,
         }
     }
 
@@ -88,7 +83,7 @@ impl Provider {
         match self {
             Provider::Anthropic => Some("ANTHROPIC_API_KEY"),
             Provider::Openai => Some("OPENAI_API_KEY"),
-            Provider::Cloud | Provider::ClaudeCode | Provider::Codex => None,
+            Provider::ClaudeCode | Provider::Codex => None,
         }
     }
 
@@ -99,7 +94,6 @@ impl Provider {
             "openai" => Some(Provider::Openai),
             "claude-code" | "claudecode" => Some(Provider::ClaudeCode),
             "codex" => Some(Provider::Codex),
-            "cloud" | "kerf" => Some(Provider::Cloud),
             _ => None,
         }
     }
@@ -140,9 +134,8 @@ pub fn model_label(model: &str) -> String {
 }
 
 /// Who answers when nothing is chosen yet: the provider `KERF_PROVIDER`
-/// names; else a key of one's own, so one who brought a key is answered
-/// with it (OpenAI's when it is the only one, else Anthropic's); else, with
-/// no key kept anywhere, Kerf's hosted model, which needs none.
+/// names; else a key of one's own (OpenAI's when it is the only one, else
+/// Anthropic's); else Anthropic by default.
 pub fn default_provider(
     named: Option<Provider>,
     anthropic_key: bool,
@@ -153,8 +146,7 @@ pub fn default_provider(
     }
     match (anthropic_key, openai_key) {
         (false, true) => Provider::Openai,
-        (true, _) => Provider::Anthropic,
-        (false, false) => Provider::Cloud,
+        _ => Provider::Anthropic,
     }
 }
 
@@ -464,7 +456,7 @@ impl Prefs {
 
     /// The person's settings. With nothing chosen of who answers, a key of
     /// their own in the system's keychain keeps them on its provider; with
-    /// none anywhere, Kerf's hosted model answers ([`default_provider`]).
+    /// none anywhere, Anthropic is the default ([`default_provider`]).
     pub fn load() -> Self {
         let Some(path) = Self::path() else {
             return Self::default();
@@ -472,7 +464,6 @@ impl Prefs {
         let mut prefs = Self::load_from(&path);
         let chosen = read_fields(&path).is_some_and(|fields| fields.contains_key("provider"));
         if !chosen
-            && prefs.provider == Provider::Cloud
             && Provider::from_named_environment().is_none()
             && let Some(own) = keychain_provider()
         {
@@ -641,7 +632,7 @@ impl Prefs {
             Provider::Anthropic => &self.anthropic_model,
             Provider::Openai => &self.openai_model,
             Provider::ClaudeCode if self.claude_code_model != "default" => &self.claude_code_model,
-            Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
+            Provider::ClaudeCode | Provider::Codex => "",
         }
     }
 
@@ -650,7 +641,7 @@ impl Prefs {
         match self.provider {
             Provider::Anthropic => &self.anthropic_base_url,
             Provider::Openai => &self.openai_base_url,
-            Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
+            Provider::ClaudeCode | Provider::Codex => "",
         }
     }
 
@@ -849,9 +840,12 @@ fn keychain_provider() -> Option<Provider> {
         };
         let anthropic = kept(Provider::Anthropic);
         let openai = !anthropic && kept(Provider::Openai);
-        match default_provider(None, anthropic, openai) {
-            Provider::Cloud => None,
-            own => Some(own),
+        if anthropic {
+            Some(Provider::Anthropic)
+        } else if openai {
+            Some(Provider::Openai)
+        } else {
+            None
         }
     })
 }

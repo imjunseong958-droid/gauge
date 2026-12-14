@@ -20,9 +20,7 @@ use editor_state::prefs::{Prefs, Provider};
 use editor_state::store::{Change, EditorState};
 use editor_ui::theme::motion;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, RenderImage, Task, Window};
-use kerf_bridge::event::{
-    AgentUpdate, CloudAccess, CloudStatus, Export, ExportStatus, PreviewStatus, RenderQuality,
-};
+use kerf_bridge::event::{AgentUpdate, Export, ExportStatus, PreviewStatus, RenderQuality};
 use kerf_bridge::{
     AgentSettings, ChatProvider, Command, CommandName, ConversationsRequest, Event, Focus,
     FocusScope,
@@ -2265,10 +2263,10 @@ impl Session {
         self.prefs.save();
     }
 
-    /// What a request runs on, as the agent command takes it: Kerf's
-    /// hosted model (`cloud`), Claude Code and its model, Codex, or a provider
-    /// with its key, model, base URL and (OpenAI) API shape. The MCP
-    /// servers' switch and how many times their file was saved go with each.
+    /// What a request runs on, as the agent command takes it: Claude Code and
+    /// its model, Codex, or a provider with its key, model, base URL and
+    /// (OpenAI) API shape. The MCP servers' switch and how many times their
+    /// file was saved go with each.
     pub fn agent_settings(&self) -> AgentSettings {
         let prefs = &self.prefs;
         let provider = prefs.provider;
@@ -2278,11 +2276,6 @@ impl Session {
             ..AgentSettings::default()
         };
         settings.provider = Some(match provider {
-            Provider::Cloud => {
-                // The service picks the model.
-                settings.cloud = true;
-                return settings;
-            }
             Provider::Anthropic => ChatProvider::Anthropic,
             Provider::Openai => ChatProvider::Openai,
             Provider::ClaudeCode => ChatProvider::ClaudeCode,
@@ -2306,66 +2299,35 @@ impl Session {
 
     /// Why the connection chosen cannot take requests, as the command
     /// registry's `aiAccess` names it: `noKey` for a provider with no key
-    /// kept and none in the environment, Kerf's account standing (`cloud`,
-    /// the last `cloud` event's `access`, `unavailable` until one is
-    /// heard). None when it can.
-    pub fn ai_access(&self, cloud: Option<&CloudStatus>) -> Option<String> {
+    /// kept and none in the environment. None when it can.
+    pub fn ai_access(&self) -> Option<String> {
         match self.prefs.provider {
             Provider::ClaudeCode | Provider::Codex => None,
-            Provider::Cloud => {
-                let access = cloud.map_or(CloudAccess::Unavailable, |cloud| cloud.access);
-                if access == CloudAccess::Ready {
-                    return None;
-                }
-                // The registry takes it by its own word (`signedOut`).
-                serde_json::to_value(access)
-                    .ok()
-                    .and_then(|word| word.as_str().map(str::to_owned))
-            }
             provider => self.api_key(provider).is_none().then(|| "noKey".into()),
         }
     }
 
     /// Each registry command's id with why it is unavailable now, or null
-    /// when it is (`kerf_bridge::commands_states`). `cloud` is the last
-    /// `cloud` event heard, for Ask's reason.
-    pub fn command_states(&self, cloud: Option<&CloudStatus>) -> Value {
+    /// when it is (`kerf_bridge::commands_states`).
+    pub fn command_states(&self) -> Value {
         let mut context = self.command_context();
-        if let Some(access) = self.ai_access(cloud) {
+        if let Some(access) = self.ai_access() {
             context["aiAccess"] = json!(access);
         }
         kerf_bridge::commands_states(&context)
     }
 
     /// Typed unavailability map for all registry commands including `aiAccess`.
-    pub fn command_states_typed(
-        &self,
-        cloud: Option<&CloudStatus>,
-    ) -> BTreeMap<&'static str, Option<&'static str>> {
+    pub fn command_states_typed(&self) -> BTreeMap<&'static str, Option<&'static str>> {
         let mut context = self.command_context_typed();
-        context.ai_access = self.ai_access(cloud);
+        context.ai_access = self.ai_access();
         kerf_bridge::commands_states_typed(&context)
     }
 
-    /// Asks the bridge for what has to be known again: Kerf's account
-    /// ([`Command::CloudRefresh`]), the person's models
-    /// ([`Command::Models`]). False without a project.
+    /// Asks the bridge for what has to be known again, such as the person's
+    /// models ([`Command::Models`]). False without a project.
     pub fn ask_bridge(&mut self, command: Command) -> bool {
         self.bridge.is_some() && self.send(command)
-    }
-
-    /// Signs in to Kerf with `token` (`cloud_sign_in`), or out with None
-    /// (`cloud_sign_out`); a `cloud` event answers. False without a project.
-    pub fn cloud_sign(&mut self, token: Option<&str>) -> bool {
-        if self.bridge.is_none() {
-            return false;
-        }
-        match token.map(str::trim).filter(|token| !token.is_empty()) {
-            Some(token) => self.send(Command::CloudSignIn {
-                token: token.to_owned(),
-            }),
-            None => self.send(Command::CloudSignOut),
-        }
     }
 
     /// Forgets what the keychain answered, so the next request in any
@@ -2516,10 +2478,7 @@ pub fn nearer_frame(shown: Option<f64>, frame: f64, target: f64, fps: f64) -> bo
 pub fn sent_unconnected(kind: &CommandName) -> bool {
     matches!(
         kind,
-        CommandName::CloudSignIn
-            | CommandName::CloudSignOut
-            | CommandName::CloudRefresh
-            | CommandName::Reconnect
+        CommandName::Reconnect
             | CommandName::Abort
             | CommandName::Conversations
             | CommandName::Agent
@@ -2964,28 +2923,6 @@ pub fn set_kerfd(kerfd: Option<PathBuf>, cx: &mut App) {
 /// The kerfd the editor was started with, if one was given.
 pub fn started_kerfd(cx: &App) -> Option<PathBuf> {
     cx.try_global::<StartedKerfd>().map(|kerfd| kerfd.0.clone())
-}
-
-/// The last `cloud` event any window heard: the person's Kerf account.
-struct Cloud(CloudStatus);
-
-impl Global for Cloud {}
-
-/// What was last heard of the person's Kerf account; None before anything
-/// is.
-pub fn cloud(cx: &App) -> Option<&CloudStatus> {
-    cx.try_global::<Cloud>().map(|cloud| &cloud.0)
-}
-
-/// Has `view` drawn again when what is known of the person's Kerf account changes, in
-/// whichever window heard it.
-pub fn follow_cloud<V: 'static>(cx: &mut Context<V>) -> gpui::Subscription {
-    cx.observe_global::<Cloud>(|_, cx| cx.notify())
-}
-
-/// Keeps what a `cloud` event said for every window.
-pub fn hear_cloud(status: &CloudStatus, cx: &mut App) {
-    cx.set_global(Cloud(status.clone()));
 }
 
 /// At most `most` bytes of `text`, cut at a character boundary.

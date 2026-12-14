@@ -372,7 +372,6 @@ fn kerf_menu_input<'a>(
     menu_bar: bool,
 ) -> AppMenuInput<'a> {
     AppMenuInput {
-        signed_in: false,
         keymap: kerf_editor::prefs::Keymap::Kerf,
         commands,
         menus,
@@ -696,7 +695,6 @@ fn premiere_menu_input<'a>(
     menu_bar: bool,
 ) -> AppMenuInput<'a> {
     AppMenuInput {
-        signed_in: false,
         keymap: kerf_editor::prefs::Keymap::Premiere,
         commands,
         menus,
@@ -820,8 +818,7 @@ fn every_row_of_the_app_menu_does_something_or_says_how_things_stand() {
         .collect();
     let states = json!({});
     let checked = BTreeSet::new();
-    let mut input = premiere_menu_input(&commands, &menus, &states, &checked, false);
-    input.signed_in = true;
+    let input = premiere_menu_input(&commands, &menus, &states, &checked, false);
     let rows = app_rows(&input);
     fn walk(rows: &[AppRow]) {
         for row in rows {
@@ -837,7 +834,6 @@ fn every_row_of_the_app_menu_does_something_or_says_how_things_stand() {
         }
     }
     walk(&rows);
-    assert_eq!(rows.last().unwrap().does, AppDoes::SignOut);
 }
 
 // ------------------------------------------------------------ the menu bar

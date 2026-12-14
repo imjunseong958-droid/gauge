@@ -1,9 +1,9 @@
 //! The Settings window: its pages, providers and keys as it shows them.
 
-use kerf_bridge::event::{CloudAccess, CloudAccount, CloudStatus, ListedModel};
+use kerf_bridge::event::ListedModel;
 use kerf_editor::settings::{
-    account_status, cursor_imports, generation_opener, mcp_server_config, model_summary,
-    read_failure, releases_url, validate_mcp_config, McpClient,
+    cursor_imports, generation_opener, mcp_server_config, model_summary, read_failure,
+    releases_url, validate_mcp_config, McpClient,
 };
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -137,67 +137,13 @@ fn tempdir(name: &str) -> PathBuf {
     dir
 }
 
-/// What a `cloud` event says: the access, the account and the message.
-fn cloud(
-    access: CloudAccess,
-    account: Option<(&str, &str, Option<u64>)>,
-    message: Option<&str>,
-) -> CloudStatus {
-    CloudStatus {
-        access,
-        account: account.map(|(email, plan, credits)| CloudAccount {
-            email: email.into(),
-            plan: plan.into(),
-            ai: true,
-            credits,
-        }),
-        message: message.map(str::to_owned),
-    }
-}
-
-#[test]
-fn the_account_says_where_it_stands_and_what_can_be_done() {
-    let unheard = account_status(None);
-    assert!(unheard.words.starts_with("Not available yet"));
-    assert!(!unheard.sign_in && !unheard.sign_out);
-    let signed_out = account_status(Some(&cloud(CloudAccess::SignedOut, None, None)));
-    assert_eq!(
-        signed_out.words,
-        "Signed out. Paste your Kerf sign-in token to sign in"
-    );
-    assert!(signed_out.sign_in && !signed_out.sign_out);
-    let ready = account_status(Some(&cloud(
-        CloudAccess::Ready,
-        Some(("ed@kerf.dev", "Pro", Some(41))),
-        None,
-    )));
-    assert_eq!(
-        ready.words,
-        "Signed in as ed@kerf.dev · Pro plan · 41 requests left"
-    );
-    assert!(ready.sign_out && !ready.sign_in);
-    let spent = account_status(Some(&cloud(
-        CloudAccess::OutOfCredits,
-        Some(("ed@kerf.dev", "Free", Some(0))),
-        None,
-    )));
-    assert!(spent
-        .words
-        .ends_with("\nYou've used this period's requests"));
-    let away = account_status(Some(&cloud(
-        CloudAccess::Unreachable,
-        None,
-        Some("timed out"),
-    )));
-    assert_eq!(away.words, "Kerf can't be reached right now\ntimed out");
-    assert!(away.sign_in);
-}
-
 #[test]
 fn mcp_servers_are_checked_as_kerf_chat_needs_them() {
     assert_eq!(validate_mcp_config("{\"mcpServers\": {}}"), Ok(()));
-    let good = r#"{"mcpServers": {"fs": {"command": "npx", "args": ["-y", "fs"],
-        "env": {"ROOT": "/"}, "tools": null}}}"#;
+    let good = r#"{"mcpServers": {
+        "fs": {"command": "npx", "args": ["-y", "fs"], "env": {"ROOT": "/"}, "tools": null},
+        "video": {"url": "https://mcp.example.com/v1", "headers": {"Authorization": "Bearer k"}, "tools": ["gen"]}
+    }}"#;
     assert_eq!(validate_mcp_config(good), Ok(()));
     let said = |text: &str| validate_mcp_config(text).unwrap_err();
     assert!(said("{").starts_with("Invalid JSON"));
@@ -207,8 +153,18 @@ fn mcp_servers_are_checked_as_kerf_chat_needs_them() {
         said(r#"{"mcpServers": {"a": 1}}"#),
         "Each server must be an object."
     );
-    assert!(said(r#"{"mcpServers": {"a": {"url": "https://x"}}}"#)
-        .starts_with("Each server needs a nonempty local command string."));
+    assert_eq!(
+        said(r#"{"mcpServers": {"a": {}}}"#),
+        "Each server needs either a local command or an http(s) url."
+    );
+    assert_eq!(
+        said(r#"{"mcpServers": {"a": {"command": "x", "url": "https://x"}}}"#),
+        "A server cannot set both command and url."
+    );
+    assert_eq!(
+        said(r#"{"mcpServers": {"a": {"url": "ftp://x"}}}"#),
+        "url must start with http:// or https://."
+    );
     assert_eq!(
         said(r#"{"mcpServers": {"a": {"command": "x", "args": "-y"}}}"#),
         "args must be an array of strings."
@@ -220,6 +176,10 @@ fn mcp_servers_are_checked_as_kerf_chat_needs_them() {
     assert_eq!(
         said(r#"{"mcpServers": {"a": {"command": "x", "env": {"A": 1}}}}"#),
         "env must contain only string values."
+    );
+    assert_eq!(
+        said(r#"{"mcpServers": {"a": {"url": "https://x", "headers": {"Authorization": 1}}}}"#),
+        "headers must contain only string values."
     );
 }
 

@@ -163,9 +163,7 @@ impl Workspace {
             .child(
                 // Its menu says all the tooltip would, so the tooltip waits while it is open.
                 icon_button("toolbar-app-menu-button", Icon::More)
-                    .when(!app_menu_open, |button| {
-                        button.tooltip("Settings, account and more")
-                    })
+                    .when(!app_menu_open, |button| button.tooltip("Settings and more"))
                     .on(app_menu_open)
                     // From the keys (the press is the trigger's).
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {

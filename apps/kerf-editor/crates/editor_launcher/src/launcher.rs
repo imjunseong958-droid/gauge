@@ -330,7 +330,6 @@ impl LauncherView {
         match action.id.as_ref() {
             "app.preferences" if self.settings.is_some() => self.close_settings(window, cx),
             "app.preferences" => self.show_settings(Page::Chat, window, cx),
-            "app.account" => self.show_settings(Page::Account, window, cx),
             "help.about" => self.show_settings(Page::About, window, cx),
             "app.quit" => cx.quit(),
             "file.openProject" => self.open_folder(window, cx),

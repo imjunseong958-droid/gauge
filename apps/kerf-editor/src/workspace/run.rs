@@ -44,16 +44,10 @@ impl Workspace {
             )
     }
 
-    /// What the app's menu chooses (Sign Out, a keymap, the viewer's zoom),
+    /// What the app's menu chooses (a keymap, the viewer's zoom),
     /// and File ▸ Open Recent.
     fn menu_actions(root: Div, cx: &Context<Self>) -> Div {
-        root.on_action(cx.listener(|this, _: &sidebar::SignOut, _, cx| {
-            this.session.update(cx, |session, cx| {
-                session.cloud_sign(None);
-                cx.notify();
-            });
-        }))
-        .on_action(cx.listener(|this, action: &sidebar::ChooseKeymap, _, cx| {
+        root.on_action(cx.listener(|this, action: &sidebar::ChooseKeymap, _, cx| {
             this.choose_keymap(action.keymap, cx)
         }))
         .on_action(
@@ -166,11 +160,9 @@ impl Workspace {
 
     /// Why each of the registry's commands cannot run now (null: it can),
     /// as every menu that lists them greys them: Ask Kerf… with Kerf's
-    /// access too (no key, signed out).
+    /// access too (no key).
     pub(super) fn command_states(&self, cx: &App) -> serde_json::Value {
-        self.session
-            .read(cx)
-            .command_states(editor_session::session::cloud(cx))
+        self.session.read(cx).command_states()
     }
 
     /// The pinned proposal (the card the conversation pins) is what the
@@ -187,8 +179,7 @@ impl Workspace {
         self.pin_proposal(cx);
         let session = self.session.read(cx);
         let states = if id == "ai.ask" {
-            let cloud = editor_session::session::cloud(cx).cloned();
-            session.command_states_typed(cloud.as_ref())
+            session.command_states_typed()
         } else {
             session.commands_states_typed()
         };
@@ -249,7 +240,6 @@ impl Workspace {
         match id {
             "app.quit" => cx.quit(),
             "app.preferences" => self.show_settings(None, window, cx),
-            "app.account" => self.show_settings(Some(Page::Account), window, cx),
             "view.sidebar" => self.set_sidebar(!self.sidebar_open, cx),
             "view.picture" => self.set_panel(!self.panel_open, cx),
             "window.assistant" | "ai.ask" => self

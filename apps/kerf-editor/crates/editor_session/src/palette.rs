@@ -104,8 +104,7 @@ impl CommandPalette {
         session.update(cx, |session, _| session.prefs.refresh());
         let keymap = session.read(cx).prefs.keymap.wire();
         let mut commands = commands::catalog(keymap);
-        let cloud = crate::session::cloud(cx).cloned();
-        let mut states = session.read(cx).command_states(cloud.as_ref());
+        let mut states = session.read(cx).command_states();
         // The recent projects, as File ▸ Open Recent lists them; one whose
         // folder is gone says so.
         let recent = {

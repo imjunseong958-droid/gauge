@@ -54,8 +54,8 @@ fn a_broken_or_partial_file_gives_the_defaults_for_what_it_lacks() {
 // ---------------------------------------------------------------- who answers, faces
 
 #[test]
-fn with_no_key_kept_kerfs_hosted_model_answers() {
-    assert_eq!(default_provider(None, false, false), Provider::Cloud);
+fn with_no_key_kept_anthropic_is_default() {
+    assert_eq!(default_provider(None, false, false), Provider::Anthropic);
     assert_eq!(default_provider(None, true, false), Provider::Anthropic);
     assert_eq!(default_provider(None, true, true), Provider::Anthropic);
     assert_eq!(default_provider(None, false, true), Provider::Openai);
@@ -80,7 +80,9 @@ fn a_key_kept_in_the_file_keeps_its_provider_until_one_is_chosen() {
     );
     assert_eq!(read.provider, Provider::Openai);
     let none = Prefs::from_fields(json!({}).as_object().unwrap());
-    assert_eq!(none.provider, Provider::Cloud);
+    assert_eq!(none.provider, Provider::Anthropic);
+    let legacy_cloud = Prefs::from_fields(json!({"provider": "cloud"}).as_object().unwrap());
+    assert_eq!(legacy_cloud.provider, Provider::Anthropic);
     let chosen = Prefs::from_fields(json!({"provider": "anthropic"}).as_object().unwrap());
     assert_eq!(chosen.provider, Provider::Anthropic);
 }
@@ -176,7 +178,7 @@ fn a_save_in_one_window_never_undoes_anothers() {
     Prefs::default().save_to(&path).unwrap();
     let mut first = Prefs::load_from(&path);
     let mut second = Prefs::load_from(&path);
-    first.provider = Provider::Cloud;
+    first.provider = Provider::ClaudeCode;
     first.opened(Path::new("/films/first"));
     first
         .kept_keys
@@ -192,7 +194,7 @@ fn a_save_in_one_window_never_undoes_anothers() {
     let both = Prefs::load_from(&path);
     assert_eq!(
         both.provider,
-        Provider::Cloud,
+        Provider::ClaudeCode,
         "the first window's choice stays"
     );
     assert_eq!(both.sidebar_width, 400.0);
@@ -203,7 +205,7 @@ fn a_save_in_one_window_never_undoes_anothers() {
     // that it has not saved.
     second.face = kerf_editor::theme::Face::Inter;
     second.refresh_from(&path);
-    assert_eq!(second.provider, Provider::Cloud);
+    assert_eq!(second.provider, Provider::ClaudeCode);
     assert_eq!(second.face, kerf_editor::theme::Face::Inter);
     second.save_to(&path).unwrap();
     assert_eq!(

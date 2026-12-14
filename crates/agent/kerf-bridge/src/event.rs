@@ -20,7 +20,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub use kerf_cloud::{Access as CloudAccess, Account as CloudAccount};
 pub use kerf_mcp::harness::ListedModel;
 
 pub use kerf_runtime::{
@@ -169,8 +168,6 @@ pub enum Event {
         #[serde(default)]
         jobs: Vec<QueuedRender>,
     },
-    /// The Kerf Cloud account: at startup, and for each cloud command.
-    Cloud(CloudStatus),
 
     // ------------------------------------------------------------ media
     /// Media that cannot play as the project names them, or that collaborators do not
@@ -878,20 +875,6 @@ pub struct PresetMade {
     pub of: Option<String>,
     pub steps: Vec<String>,
     pub clips: usize,
-}
-
-// ---------------------------------------------------------------- cloud
-
-/// Where the person's Kerf Cloud account stands: whether hosted requests can be made now (and
-/// if not, why), the account signed in to where there is one, and what the service or the
-/// sign-in said, where it said something.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CloudStatus {
-    pub access: CloudAccess,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<CloudAccount>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
 }
 
 // ---------------------------------------------------------------- media

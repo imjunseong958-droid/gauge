@@ -22,6 +22,7 @@ kerf-tools = { path = "../kerf-tools" }
 libc.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+ureq = { workspace = true, features = ["json", "platform-verifier"] }
 
 [dev-dependencies]
 base64.workspace = true

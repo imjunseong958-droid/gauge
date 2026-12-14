@@ -19,9 +19,6 @@ pub struct ChooseKeymap {
     pub keymap: Keymap,
 }
 
-// SignOut: out of the Kerf account (the app's menu, while signed in).
-gpui::actions!(kerf, [SignOut]);
-
 /// What a row of the app's menu does, chosen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AppDoes {
@@ -29,7 +26,6 @@ pub enum AppDoes {
     Nothing,
     /// The registry's command (or one the window carries out) by its id.
     Command(String),
-    SignOut,
     /// The viewer's zoom, a percent of the frame's own pixels; 0 fits it.
     Zoom(u32),
     Keymap(Keymap),
@@ -46,7 +42,6 @@ impl AppDoes {
             AppDoes::Command(id) => Box::new(RunCommand {
                 id: id.clone().into(),
             }),
-            AppDoes::SignOut => Box::new(SignOut),
             AppDoes::Zoom(percent) => Box::new(editor_stage::stage::SetZoom { percent: *percent }),
             AppDoes::Keymap(keymap) => Box::new(ChooseKeymap { keymap: *keymap }),
             AppDoes::Recent(path) => Box::new(OpenRecent {
@@ -118,8 +113,6 @@ impl AppRow {
 /// What the app's menu is built from: how the window and its commands
 /// stand ([`app_rows`]).
 pub struct AppMenuInput<'a> {
-    /// Signed in to Kerf: Sign Out is offered.
-    pub signed_in: bool,
     pub keymap: Keymap,
     /// The registry's commands in the keymap in use ([`editor_session::commands::catalog`]),
     /// and its menus in order.
@@ -161,13 +154,12 @@ fn command_row(input: &AppMenuInput, id: &str, words: Option<&str>) -> AppRow {
     }
 }
 
-/// The app's menu: Settings…, Account…; Import…; View ▸ (Sidebar,
-/// Preview, Safe Zones, Viewer Zoom ▸, Keyboard ▸); where there is no menu
-/// bar, the registry's menus (File ▸ … Help ▸); Sign Out while signed in.
+/// The app's menu: Settings…; Import…; View ▸ (Sidebar, Preview, Safe
+/// Zones, Viewer Zoom ▸, Keyboard ▸); where there is no menu bar, the
+/// registry's menus (File ▸ … Help ▸).
 pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
     let mut rows = vec![
         command_row(input, "app.preferences", Some("Settings…")).icon(Icon::Gear),
-        AppRow::new("Account…", AppDoes::Command("app.account".into())).icon(Icon::Lock),
         command_row(input, "file.import", Some("Import…"))
             .icon(Icon::Import)
             .separated(),
@@ -184,9 +176,6 @@ pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
             row.separated = std::mem::take(&mut first);
             rows.push(row);
         }
-    }
-    if input.signed_in {
-        rows.push(AppRow::new("Sign Out", AppDoes::SignOut).separated());
     }
     rows
 }

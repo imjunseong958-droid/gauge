@@ -310,10 +310,7 @@ impl ExportView {
 
 impl Render for ExportView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let states = {
-            let cloud = editor_session::session::cloud(cx).cloned();
-            self.session.read(cx).command_states(cloud.as_ref())
-        };
+        let states = self.session.read(cx).command_states();
         let reason = |id: &str| unavailable(&states, id);
         let preview_reason = reason("sequence.renderPreview");
         let master_reason = reason("export.master");

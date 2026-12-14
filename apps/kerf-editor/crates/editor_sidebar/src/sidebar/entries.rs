@@ -19,8 +19,6 @@ pub enum Entry {
     Delete(String),
     /// The registry's command by its id.
     Command(&'static str),
-    /// Out of the Kerf account.
-    SignOut,
     /// The project in a folder, in place of this window's.
     Open(PathBuf),
     /// A folder in the system's file manager.

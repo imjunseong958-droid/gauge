@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Client side of Kerf Cloud, the hosted model behind the paid tier"
+description = "Release update checking, downloading, verification, and self-updating for Industrial Kerf"
 
 [dependencies]
 hex.workspace = true
 kerf-paths = { path = "../../core/kerf-paths" }
 log.workspace = true
-serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 ureq = { workspace = true, features = ["json", "platform-verifier"] }

@@ -28,7 +28,7 @@ use gpui::{
     KeyBinding, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Subscription,
     Task, Window,
 };
-use kerf_bridge::event::{CloudAccess, CloudStatus, ListedModel};
+use kerf_bridge::event::ListedModel;
 use kerf_bridge::{About, Command, CrashReports, Event};
 use kerf_generate::settings::{Protocol, ProviderSettings, Settings as Generation};
 use serde_json::{json, Value};
@@ -48,8 +48,6 @@ const HEAD: f32 = 48.0;
 const NAV: f32 = 184.0;
 /// A field at a row's end: a key or a URL is long.
 const FIELD: f32 = 280.0;
-/// The sign-in token's field, beside its button.
-const TOKEN_FIELD: f32 = 220.0;
 /// A page's edges, and the air between a row's words and its control.
 const PAGE_SIDE: f32 = 24.0;
 const PAGE_TOP: f32 = 20.0;
@@ -68,7 +66,6 @@ pub enum SettingsEvent {
 /// Settings' pages, down its side in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    Account,
     Chat,
     Generation,
     Appearance,
@@ -78,8 +75,7 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
-        Page::Account,
+    pub const ALL: [Page; 6] = [
         Page::Chat,
         Page::Generation,
         Page::Appearance,
@@ -90,7 +86,6 @@ impl Page {
 
     pub fn label(self) -> &'static str {
         match self {
-            Page::Account => "Account",
             Page::Chat => "Chat",
             Page::Generation => "Generation",
             Page::Appearance => "Appearance",
@@ -102,7 +97,6 @@ impl Page {
 
     fn icon(self) -> Icon {
         match self {
-            Page::Account => Icon::Lock,
             Page::Chat => Icon::Chat,
             Page::Generation => Icon::Sparkle,
             Page::Appearance => Icon::Eye,
@@ -155,7 +149,7 @@ pub struct SettingsView {
     /// The page left, which the chosen one fades in over, and when.
     previous: Option<(Page, Instant)>,
     /// Each page keeps where it was scrolled to.
-    scroll: [ScrollHandle; 7],
+    scroll: [ScrollHandle; 6],
     model: Entity<TextInput>,
     key: Entity<TextInput>,
     base_url: Entity<TextInput>,
@@ -163,10 +157,6 @@ pub struct SettingsView {
     key_kept: String,
     /// What saving the key came to, and whether it failed.
     key_status: Option<(SharedString, bool)>,
-    /// Kerf's sign-in token, while it is typed.
-    token: Entity<TextInput>,
-    /// A sign-in or out sent, its `cloud` answer awaited.
-    signing: bool,
     /// The last `models` event: the person's generation file and the models
     /// its providers reach.
     models: Option<Event>,
@@ -247,7 +237,6 @@ impl SettingsView {
             input.set_text(base_url_text, cx);
             input
         });
-        let token = cx.new(|cx| TextInput::new(cx, "Sign-in token").secret());
         let server_name = cx.new(|cx| {
             let mut input = TextInput::new(cx, "pod");
             input.set_text("pod".to_owned(), cx);
@@ -269,7 +258,6 @@ impl SettingsView {
             cx.subscribe_in(&model, window, Self::model_event),
             cx.subscribe_in(&key, window, Self::key_event),
             cx.subscribe_in(&base_url, window, Self::base_url_event),
-            cx.subscribe_in(&token, window, Self::token_event),
             cx.subscribe_in(&servers, window, Self::servers_event),
             cx.subscribe_in(&server_name, window, Self::server_event),
             cx.subscribe_in(&server_url, window, Self::server_event),
@@ -290,7 +278,7 @@ impl SettingsView {
                 cx.notify();
             }));
         }
-        for input in [&token, &servers, &server_name, &server_url, &server_key] {
+        for input in [&servers, &server_name, &server_url, &server_key] {
             let handle = input.read(cx).focus_handle(cx);
             subscriptions.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
             subscriptions.push(cx.on_blur(&handle, window, |_, _, cx| cx.notify()));
@@ -306,8 +294,6 @@ impl SettingsView {
             base_url,
             key_kept: key_text.trim().to_owned(),
             key_status: None,
-            token,
-            signing: false,
             models: None,
             generation: Generation::read(&kerf_generate::Generator::default_file()),
             server_name,
@@ -343,7 +329,6 @@ impl SettingsView {
             "app.quit" => cx.propagate(),
             "app.preferences" => self.dismiss(cx),
             "help.about" => self.show_page(Page::About, cx),
-            "app.account" => self.show_page(Page::Account, cx),
             _ => {}
         }
     }
@@ -359,32 +344,20 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// What a page asks for as it shows: Kerf's account, the person's
-    /// models, the crash reports kept, as they are now.
+    /// What a page asks for as it shows: the person's models and crash
+    /// reports kept, as they are now.
     fn entered(&mut self, page: Page, cx: &mut Context<Self>) {
         match page {
-            Page::Account | Page::Chat => {
-                self.session
-                    .update(cx, |session, _| session.ask_bridge(Command::CloudRefresh));
-            }
             Page::Generation => self.reload_generation(cx),
             Page::About => self.crashes = kerf_bridge::crash_reports(),
-            Page::Appearance | Page::Shortcuts | Page::Mcp => {}
+            Page::Chat | Page::Appearance | Page::Shortcuts | Page::Mcp => {}
         }
     }
 
     fn bridge_event(&mut self, event: &Event, cx: &mut Context<Self>) {
-        match event {
-            Event::Cloud(status) => {
-                editor_session::session::hear_cloud(status, cx);
-                self.signing = false;
-                cx.notify();
-            }
-            Event::Models { .. } => {
-                self.models = Some(event.clone());
-                cx.notify();
-            }
-            _ => {}
+        if matches!(event, Event::Models { .. }) {
+            self.models = Some(event.clone());
+            cx.notify();
         }
     }
 
@@ -403,122 +376,6 @@ impl SettingsView {
         }
     }
 
-    // ------------------------------------------------------------ Account
-
-    fn token_event(
-        &mut self,
-        _: &Entity<TextInput>,
-        event: &InputEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            InputEvent::Changed => {}
-            InputEvent::Submit => self.sign_in(cx),
-            InputEvent::Cancel => self.dismiss(cx),
-        }
-    }
-
-    fn sign_in(&mut self, cx: &mut Context<Self>) {
-        let token = self.token.read(cx).text().trim().to_owned();
-        if token.is_empty() {
-            return;
-        }
-        let sent = self
-            .session
-            .update(cx, |session, _| session.cloud_sign(Some(&token)));
-        if sent {
-            self.signing = true;
-            self.token.update(cx, |input, cx| input.clear(cx));
-        }
-        cx.notify();
-    }
-
-    fn sign_out(&mut self, cx: &mut Context<Self>) {
-        if self
-            .session
-            .update(cx, |session, _| session.cloud_sign(None))
-        {
-            self.signing = true;
-        }
-        cx.notify();
-    }
-
-    fn use_kerf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_provider(Provider::Cloud, window, cx);
-    }
-
-    fn account_page(&self, window: &Window, cx: &Context<Self>) -> Vec<AnyElement> {
-        let session = self.session.read(cx);
-        let connected = session.has_project();
-        let provider = session.prefs.provider;
-        let cloud = editor_session::session::cloud(cx);
-        let status = account_status(cloud);
-        let words: SharedString = if self.signing {
-            "Asking Kerf…".into()
-        } else if cloud.is_some() {
-            status.words.into()
-        } else if connected {
-            "Asking Kerf…".into()
-        } else {
-            "Kerf reaches your account through an open project. Open one to sign in".into()
-        };
-        let controls = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(theme::space::S8))
-            .when(connected && status.sign_in && !self.signing, |controls| {
-                controls
-                    .child(
-                        field(&self.token, window, cx)
-                            .w(px(TOKEN_FIELD))
-                            .flex_none(),
-                    )
-                    .child(
-                        ui::button("settings-sign-in", "Sign In")
-                            .primary()
-                            .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx))),
-                    )
-            })
-            .when(connected && status.sign_out && !self.signing, |controls| {
-                controls.child(
-                    ui::button("settings-sign-out", "Sign Out")
-                        .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
-                )
-            });
-        let chat: AnyElement = if provider == Provider::Cloud {
-            ui::chip("In use", theme::pos()).into_any_element()
-        } else {
-            ui::button("settings-use-kerf", "Use Kerf")
-                .on_click(cx.listener(|this, _, window, cx| this.use_kerf(window, cx)))
-                .into_any_element()
-        };
-        let chat_hint = if provider == Provider::Cloud {
-            "Kerf's hosted model answers in the conversation, on your account".to_owned()
-        } else {
-            format!(
-                "{} answers in the conversation now. Use Kerf to have your account's model answer",
-                provider.label()
-            )
-        };
-        vec![group(vec![
-            row(
-                "Kerf account",
-                Some(words),
-                Some(controls.into_any_element()),
-                Vec::new(),
-            ),
-            row(
-                "Chat on Kerf",
-                Some(chat_hint.into()),
-                Some(chat),
-                Vec::new(),
-            ),
-        ])
-        .into_any_element()]
-    }
-
     // ------------------------------------------------------------ Chat
 
     fn model_event(
@@ -535,7 +392,7 @@ impl SettingsView {
                     .update(cx, |session, _| match session.prefs.provider {
                         Provider::Anthropic => session.prefs.anthropic_model = text,
                         Provider::Openai => session.prefs.openai_model = text,
-                        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => {}
+                        Provider::ClaudeCode | Provider::Codex => {}
                     });
             }
             InputEvent::Submit => self.session.read(cx).save_prefs(),
@@ -557,7 +414,7 @@ impl SettingsView {
                     .update(cx, |session, _| match session.prefs.provider {
                         Provider::Anthropic => session.prefs.anthropic_base_url = text,
                         Provider::Openai => session.prefs.openai_base_url = text,
-                        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => {}
+                        Provider::ClaudeCode | Provider::Codex => {}
                     });
             }
             InputEvent::Submit => self.session.read(cx).save_prefs(),
@@ -636,10 +493,6 @@ impl SettingsView {
             input.set_placeholder(base_url_placeholder(provider), cx);
             input.set_text(base_url, cx);
         });
-        if provider == Provider::Cloud {
-            self.session
-                .update(cx, |session, _| session.ask_bridge(Command::CloudRefresh));
-        }
         cx.notify();
     }
 
@@ -715,26 +568,6 @@ impl SettingsView {
             )
         };
         match provider {
-            Provider::Cloud => {
-                let words = if session.has_project() || editor_session::session::cloud(cx).is_some()
-                {
-                    account_status(editor_session::session::cloud(cx)).words
-                } else {
-                    "Your Kerf account is read with a project open".to_owned()
-                };
-                rows.push(row(
-                    "Kerf account",
-                    Some(words.into()),
-                    Some(
-                        ui::button("settings-account", "Account…")
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.show_page(Page::Account, cx)),
-                            )
-                            .into_any_element(),
-                    ),
-                    Vec::new(),
-                ));
-            }
             Provider::Anthropic | Provider::Openai => {
                 let env = provider.key_env().unwrap_or_default();
                 let status = self.key_status.clone().map(|(said, failed)| {
@@ -1428,7 +1261,10 @@ impl SettingsView {
         let project = session.project.clone();
         let switch_row = row(
             "External MCP tools",
-            Some("Lets Kerf chat call local MCP servers, over stdio".into()),
+            Some(
+                "Lets Kerf chat (API key, Claude Code, or Codex) call external MCP servers over stdio or HTTP"
+                    .into(),
+            ),
             Some(
                 ui::switch(
                     "settings-mcp",
@@ -2056,7 +1892,6 @@ impl SettingsView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let content = match page {
-            Page::Account => self.account_page(window, cx),
             Page::Chat => self.chat_page(window, cx),
             Page::Generation => self.generation_page(window, cx),
             Page::Appearance => self.appearance_page(cx),
@@ -2260,7 +2095,7 @@ fn key_placeholder(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "sk-ant-…",
         Provider::Openai => "sk-…",
-        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
+        Provider::ClaudeCode | Provider::Codex => "",
     }
 }
 
@@ -2268,7 +2103,7 @@ fn base_url_placeholder(provider: Provider) -> &'static str {
     match provider {
         Provider::Anthropic => "https://api.anthropic.com/v1",
         Provider::Openai => "https://api.openai.com/v1",
-        Provider::ClaudeCode | Provider::Codex | Provider::Cloud => "",
+        Provider::ClaudeCode | Provider::Codex => "",
     }
 }
 
@@ -2284,7 +2119,6 @@ fn claude_code_label(model: &str) -> &'static str {
 
 fn provider_hint(provider: Provider) -> SharedString {
     match provider {
-        Provider::Cloud => "Kerf's hosted model, on your Kerf account: no key of your own".into(),
         Provider::Anthropic => "Claude, through Anthropic's API, with your own key".into(),
         Provider::Openai => "OpenAI, or any service that speaks its API, with your own key".into(),
         Provider::ClaudeCode => {
@@ -2661,68 +2495,6 @@ fn config_well(config: String) -> gpui::Div {
         }))
 }
 
-/// Where Kerf's account stands, in words, and what is offered: signing in
-/// (a token field and Sign In) or out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AccountStatus {
-    pub words: String,
-    pub sign_in: bool,
-    pub sign_out: bool,
-}
-
-/// What the last `cloud` event says of the account; None before one is
-/// heard.
-pub fn account_status(cloud: Option<&CloudStatus>) -> AccountStatus {
-    let access = cloud.map(|cloud| cloud.access);
-    let account = cloud.and_then(|cloud| cloud.account.as_ref());
-    let email = account.map_or("", |account| account.email.as_str());
-    let available = access.is_some_and(|access| access != CloudAccess::Unavailable);
-    let signed_in = available && !email.is_empty() && access != Some(CloudAccess::SignedOut);
-    let mut words = if !available {
-        "Not available yet. Chat can run on your own API key, Claude Code or Codex".to_owned()
-    } else if !signed_in {
-        if access == Some(CloudAccess::Unreachable) {
-            "Kerf can't be reached right now".to_owned()
-        } else {
-            "Signed out. Paste your Kerf sign-in token to sign in".to_owned()
-        }
-    } else {
-        let plan = account
-            .map(|account| account.plan.as_str())
-            .filter(|plan| !plan.is_empty())
-            .unwrap_or("Kerf");
-        let mut words = format!("Signed in as {email} · {plan} plan");
-        if let Some(credits) = account.and_then(|account| account.credits) {
-            words.push_str(&format!(
-                " · {credits} request{} left",
-                if credits == 1 { "" } else { "s" }
-            ));
-        }
-        match access {
-            Some(CloudAccess::NotIncluded) => {
-                words.push_str("\nThis plan doesn't include requests to Kerf")
-            }
-            Some(CloudAccess::OutOfCredits) => {
-                words.push_str("\nYou've used this period's requests")
-            }
-            _ => {}
-        }
-        words
-    };
-    if let Some(message) = cloud
-        .and_then(|cloud| cloud.message.as_deref())
-        .filter(|message| !message.trim().is_empty())
-    {
-        words.push('\n');
-        words.push_str(message.trim());
-    }
-    AccountStatus {
-        words,
-        sign_in: available && !signed_in,
-        sign_out: signed_in,
-    }
-}
-
 /// A model of the models event in a line: "832x480 · 16 fps · up to 5 s ·
 /// reads guide, ref".
 pub fn model_summary(model: &ListedModel) -> String {
@@ -2895,8 +2667,9 @@ pub fn component_name(component: &str) -> &'static str {
 }
 
 /// Whether `text` is an MCP servers file Kerf chat can use: an object whose
-/// `mcpServers` names servers, each run by a local command, with `args`
-/// and `tools` lists of words and `env` words by name. The error says what
+/// `mcpServers` names servers, each either a local stdio `command` (with
+/// optional `args` and `env`) or a remote `http://`/`https://` `url` (with
+/// optional `headers`), plus optional `tools` allowlist. The error says what
 /// to mend.
 pub fn validate_mcp_config(text: &str) -> Result<(), String> {
     let document: Value =
@@ -2911,12 +2684,28 @@ pub fn validate_mcp_config(text: &str) -> Result<(), String> {
         let Some(server) = server.as_object() else {
             return Err("Each server must be an object.".into());
         };
-        if !server
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|command| !command.trim().is_empty())
-        {
-            return Err("Each server needs a nonempty local command string. URL-only remote servers are not supported in Kerf chat.".into());
+        let command = match server.get("command") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim()),
+            Some(_) => return Err("command must be a nonempty string.".into()),
+        };
+        let url = match server.get("url") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.trim().is_empty() => {
+                let trimmed = value.trim();
+                if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                    return Err("url must start with http:// or https://.".into());
+                }
+                Some(trimmed)
+            }
+            Some(_) => return Err("url must be a nonempty http(s) string.".into()),
+        };
+        match (command, url) {
+            (Some(_), Some(_)) => return Err("A server cannot set both command and url.".into()),
+            (None, None) => {
+                return Err("Each server needs either a local command or an http(s) url.".into());
+            }
+            (Some(_), None) | (None, Some(_)) => {}
         }
         for field in ["args", "tools"] {
             match server.get(field) {
@@ -2930,14 +2719,16 @@ pub fn validate_mcp_config(text: &str) -> Result<(), String> {
                 Some(_) => return Err(format!("{field} must be an array of strings.")),
             }
         }
-        match server.get("env") {
-            None => {}
-            Some(Value::Object(env)) => {
-                if !env.values().all(Value::is_string) {
-                    return Err("env must contain only string values.".into());
+        for field in ["env", "headers"] {
+            match server.get(field) {
+                None => {}
+                Some(Value::Object(entries)) => {
+                    if !entries.values().all(Value::is_string) {
+                        return Err(format!("{field} must contain only string values."));
+                    }
                 }
+                Some(_) => return Err(format!("{field} must be an object of string values.")),
             }
-            Some(_) => return Err("env must be an object of string values.".into()),
         }
     }
     Ok(())

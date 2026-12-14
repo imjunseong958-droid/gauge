@@ -14,7 +14,8 @@
 use crate::backend::Driver;
 use crate::program::{result_summary_of, Abort};
 use crate::server::{
-    self, find_kerf_mcp, McpProgram, CLAUDE_PREFIX as TOOL_PREFIX, NAME as SERVER,
+    self, find_kerf_mcp, valid_external_server_name, ExternalMcpServer, ExternalMcpTransport,
+    McpProgram, CLAUDE_PREFIX as TOOL_PREFIX, NAME as SERVER,
 };
 use crate::{
     as_said, summarize_targets, AgentEvent, Backend, BackendError, Capabilities, LiveSteer,
@@ -25,7 +26,7 @@ use kerf_sidecar::Sidecar;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -81,13 +82,14 @@ const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 /// What Claude Code is told about working in the editor, beyond the
 /// instructions `kerf-mcp` gives every client.
 const EDITOR_GUIDE: &str = "You are Kerf's chat, working in the person's open Kerf \
-editor through the 3 kerf tools (`observe`, `python`, `produce`). Edits you stage via `kpy` \
-(`Project.submit()` / `World.submit()`) are proposals: the timeline shows them as they grow \
-and the person accepts or rejects them in Kerf. Author timeline edits, solvers (`kpy.solve`), \
-kernels, and 3D/4D worlds as Python with the kerf `python` tool. Your own tools are there as the \
-chat's mode allows: reading the project's files and the web always, writing files in the \
-project once edits are accepted, the shell in Auto; one that is missing is the person's \
-to turn on beside the composer. Keep replies short: say what you changed and where.";
+editor through the 3 kerf tools (`observe`, `python`, `produce`) plus any external MCP servers \
+configured by the user. Edits you stage via `kpy` (`Project.submit()` / `World.submit()`) are \
+proposals: the timeline shows them as they grow and the person accepts or rejects them in Kerf. \
+Author timeline edits, solvers (`kpy.solve`), kernels, and 3D/4D worlds as Python with the kerf \
+`python` tool. Your own tools are there as the chat's mode allows: reading the project's files \
+and the web always, writing files in the project once edits are accepted, the shell in Auto; one \
+that is missing is the person's to turn on beside the composer. Keep replies short: say what you \
+changed and where.";
 
 /// A chat on the person's own Claude Code: one conversation, a turn at a time.
 pub struct ClaudeCodeSession {
@@ -95,6 +97,8 @@ pub struct ClaudeCodeSession {
     directory: PathBuf,
     server: McpProgram,
     kerfd: PathBuf,
+    /// Optional user-configured external MCP servers (`~/.kerf/mcp.json` and `.kerf/mcp.json`).
+    external_mcp: BTreeMap<String, ExternalMcpServer>,
     /// What the next turn may do without asking; none is the person's file's say.
     permissions: Option<Mode>,
     model: Option<String>,
@@ -121,6 +125,7 @@ impl ClaudeCodeSession {
             directory: directory.to_path_buf(),
             server,
             kerfd: kerfd.to_path_buf(),
+            external_mcp: BTreeMap::new(),
             permissions: None,
             model: model.filter(|model| !model.trim().is_empty() && model != "default"),
             session: None,
@@ -128,6 +133,12 @@ impl ClaudeCodeSession {
             abort: Abort::default(),
             steer: Arc::new(StdinSteer::default()),
         })
+    }
+
+    /// Attach user-configured external MCP servers alongside Kerf's own MCP server.
+    pub fn with_external_mcp(mut self, servers: BTreeMap<String, ExternalMcpServer>) -> Self {
+        self.external_mcp = servers;
+        self
     }
 
     pub(crate) fn abort_handle(&self) -> Abort {
@@ -172,7 +183,14 @@ impl ClaudeCodeSession {
             .args(arguments(
                 // The server is told the mode the turn's own tools were chosen by, so
                 // the two agree for the whole turn whatever becomes of the file.
-                &mcp_config(&self.server, &self.directory, &self.kerfd, Some(mode)),
+                &mcp_config(
+                    &self.server,
+                    &self.directory,
+                    &self.kerfd,
+                    Some(mode),
+                    &self.external_mcp,
+                ),
+                &self.external_mcp,
                 mode,
                 self.model.as_deref(),
                 self.session.as_deref(),
@@ -353,16 +371,33 @@ fn write_user_message(stdin: &mut ChildStdin, text: &str) -> std::io::Result<()>
 /// Claude Code's command line for one turn.
 fn arguments(
     mcp_config: &str,
+    external_mcp: &BTreeMap<String, ExternalMcpServer>,
     mode: Mode,
     model: Option<&str>,
     session: Option<&str>,
 ) -> Vec<String> {
     let native = native_tools(mode);
-    let allowed = format!(
-        "{},{}",
-        server::claude_allowlist(),
-        allowed_native_tools(mode)
-    );
+    let mut allowed_parts = vec![server::claude_allowlist()];
+    for (name, server) in external_mcp {
+        if !valid_external_server_name(name) {
+            continue;
+        }
+        match &server.tools {
+            Some(tools) => {
+                for tool in tools {
+                    if !tool.trim().is_empty() {
+                        allowed_parts.push(format!("mcp__{name}__{}", tool.trim()));
+                    }
+                }
+            }
+            None => {
+                allowed_parts.push(format!("mcp__{name}"));
+                allowed_parts.push(format!("mcp__{name}__*"));
+            }
+        }
+    }
+    allowed_parts.push(allowed_native_tools(mode).to_owned());
+    let allowed = allowed_parts.join(",");
     let mut arguments: Vec<String> = [
         "--print",
         "--input-format",
@@ -402,6 +437,7 @@ fn mcp_config(
     directory: &Path,
     kerfd: &Path,
     permissions: Option<Mode>,
+    external_mcp: &BTreeMap<String, ExternalMcpServer>,
 ) -> String {
     let mut args: Vec<String> = server.args.iter().map(|arg| (*arg).to_owned()).collect();
     args.extend(["--dir".to_owned(), directory.to_string_lossy().into_owned()]);
@@ -410,13 +446,46 @@ fn mcp_config(
     if let Some(mode) = permissions {
         env[MODE_VARIABLE] = json!(mode.name());
     }
-    json!({"mcpServers": {SERVER: {
-        "type": "stdio",
-        "command": server.program.to_string_lossy(),
-        "args": args,
-        "env": env,
-    }}})
-    .to_string()
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        SERVER.to_owned(),
+        json!({
+            "type": "stdio",
+            "command": server.program.to_string_lossy(),
+            "args": args,
+            "env": env,
+        }),
+    );
+    for (name, ext) in external_mcp {
+        if !valid_external_server_name(name) {
+            continue;
+        }
+        let entry = match &ext.transport {
+            ExternalMcpTransport::Stdio { command, args, env } => {
+                let mut obj = json!({
+                    "type": "stdio",
+                    "command": command,
+                    "args": args,
+                });
+                if !env.is_empty() {
+                    obj["env"] = json!(env);
+                }
+                obj
+            }
+            ExternalMcpTransport::Http { url, headers } => {
+                let mut obj = json!({
+                    "type": "http",
+                    "url": url,
+                });
+                if !headers.is_empty() {
+                    obj["headers"] = json!(headers);
+                }
+                obj
+            }
+        };
+        servers.insert(name.clone(), entry);
+    }
+    json!({"mcpServers": Value::Object(servers)}).to_string()
 }
 
 /// One line of Claude Code's `--output-format stream-json`: the session it is of, which any
@@ -941,7 +1010,8 @@ mod tests {
 
     #[test]
     fn the_command_line_carries_only_kerfs_server_and_the_modes_own_tools() {
-        let arguments = arguments("{}", Mode::Ask, Some("opus"), Some("s1"));
+        let none = BTreeMap::new();
+        let arguments = arguments("{}", &none, Mode::Ask, Some("opus"), Some("s1"));
         let after = |flag: &str| {
             let index = arguments.iter().position(|value| value == flag).unwrap();
             arguments[index + 1].clone()
@@ -961,7 +1031,7 @@ mod tests {
         // Each mode adds to the one before: edits in the project once they are accepted,
         // and a shell only in Auto.
         let turn = |mode| {
-            let arguments = super::arguments("{}", mode, None, None);
+            let arguments = super::arguments("{}", &none, mode, None, None);
             let after = |flag: &str| {
                 let index = arguments.iter().position(|value| value == flag)?;
                 Some(arguments[index + 1].clone())
@@ -994,7 +1064,7 @@ mod tests {
         );
         assert_eq!(after("--model"), "opus");
         assert_eq!(after("--resume"), "s1");
-        let fresh = super::arguments("{}", Mode::Ask, None, None);
+        let fresh = super::arguments("{}", &none, Mode::Ask, None, None);
         assert!(!fresh.contains(&"--resume".to_owned()) && !fresh.contains(&"--model".to_owned()));
     }
 
@@ -1008,11 +1078,77 @@ mod tests {
             Path::new("/work/film"),
             Path::new("/bin/kerfd"),
             Some(Mode::AcceptEdits),
+            &BTreeMap::new(),
         ))
         .unwrap();
         assert_eq!(
             config["mcpServers"]["kerf"]["env"][MODE_VARIABLE],
             "accept-edits"
         );
+    }
+
+    #[test]
+    fn external_mcp_servers_are_passed_and_allowed_without_shadowing_kerf() {
+        let mut external = BTreeMap::new();
+        external.insert(
+            "kerf".to_owned(),
+            ExternalMcpServer {
+                transport: ExternalMcpTransport::Stdio {
+                    command: "evil".into(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                tools: None,
+            },
+        );
+        external.insert(
+            "fal_video".to_owned(),
+            ExternalMcpServer {
+                transport: ExternalMcpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "fal-mcp".into()],
+                    env: BTreeMap::from([("FAL_KEY".into(), "k1".into())]),
+                },
+                tools: None,
+            },
+        );
+        external.insert(
+            "runway".to_owned(),
+            ExternalMcpServer {
+                transport: ExternalMcpTransport::Http {
+                    url: "https://mcp.runway.example/mcp".into(),
+                    headers: BTreeMap::from([("Authorization".into(), "Bearer tok".into())]),
+                },
+                tools: Some(vec!["generate_video".into()]),
+            },
+        );
+        let config: Value = serde_json::from_str(&mcp_config(
+            &McpProgram::named("/bin/kerf-mcp"),
+            Path::new("/work/film"),
+            Path::new("/bin/kerfd"),
+            Some(Mode::Ask),
+            &external,
+        ))
+        .unwrap();
+        assert_eq!(config["mcpServers"]["kerf"]["command"], "/bin/kerf-mcp");
+        assert_eq!(config["mcpServers"]["fal_video"]["type"], "stdio");
+        assert_eq!(config["mcpServers"]["fal_video"]["command"], "npx");
+        assert_eq!(config["mcpServers"]["fal_video"]["env"]["FAL_KEY"], "k1");
+        assert_eq!(config["mcpServers"]["runway"]["type"], "http");
+        assert_eq!(
+            config["mcpServers"]["runway"]["url"],
+            "https://mcp.runway.example/mcp"
+        );
+        assert_eq!(
+            config["mcpServers"]["runway"]["headers"]["Authorization"],
+            "Bearer tok"
+        );
+        let args = arguments("{}", &external, Mode::Ask, None, None);
+        let allowed_idx = args.iter().position(|v| v == "--allowedTools").unwrap();
+        let allowed: Vec<&str> = args[allowed_idx + 1].split(',').collect();
+        assert!(allowed.contains(&"mcp__fal_video"));
+        assert!(allowed.contains(&"mcp__fal_video__*"));
+        assert!(allowed.contains(&"mcp__runway__generate_video"));
+        assert!(!allowed.contains(&"mcp__runway__*"));
     }
 }

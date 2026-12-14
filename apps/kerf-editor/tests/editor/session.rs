@@ -1203,7 +1203,6 @@ fn while_kerfd_is_away_edits_and_playback_wait_and_reconnect_goes() {
         CommandName::Conversations,
         CommandName::Agent,
         CommandName::PreviewStop,
-        CommandName::CloudRefresh,
     ] {
         assert!(sent_unconnected(&goes), "{goes} should go");
     }

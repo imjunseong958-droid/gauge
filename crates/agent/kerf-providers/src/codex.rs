@@ -23,7 +23,10 @@
 
 use crate::backend::Driver;
 use crate::program::{result_summary_of, Abort};
-use crate::server::{find_kerf_mcp, McpProgram};
+use crate::server::{
+    self, find_kerf_mcp, valid_external_server_name, ExternalMcpServer, ExternalMcpTransport,
+    McpProgram, NAME as SERVER,
+};
 use crate::{
     summarize_targets, AgentEvent, Backend, BackendError, Capabilities, ProviderRef,
     ToolResultSummary,
@@ -32,12 +35,12 @@ use kerf_protocol::permissions::{Mode, Permissions, MODE_VARIABLE};
 use kerf_sidecar::Sidecar;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use crate::server::{self, NAME as SERVER};
 /// The most of Codex's error output kept for a failed turn.
 const MAX_STDERR_BYTES: usize = 4 * 1024;
 
@@ -46,7 +49,8 @@ const MAX_STDERR_BYTES: usize = 4 * 1024;
 fn editor_guide() -> String {
     format!(
         "You are Kerf's chat, working in the person's open Kerf editor \
-through the kerf MCP tools ({}). {EDITOR_GUIDE}",
+through the kerf MCP tools ({}) plus any external MCP servers configured by the user. \
+{EDITOR_GUIDE}",
         server::tools_said()
     )
 }
@@ -64,6 +68,8 @@ pub struct CodexSession {
     directory: PathBuf,
     server: McpProgram,
     kerfd: PathBuf,
+    /// Optional user-configured external MCP servers (`~/.kerf/mcp.json` and `.kerf/mcp.json`).
+    external_mcp: BTreeMap<String, ExternalMcpServer>,
     /// What the next turn may do without asking; none is the person's file's say.
     permissions: Option<Mode>,
     model: Option<String>,
@@ -87,11 +93,18 @@ impl CodexSession {
             directory: directory.to_path_buf(),
             server,
             kerfd: kerfd.to_path_buf(),
+            external_mcp: BTreeMap::new(),
             permissions: None,
             model: model.filter(|model| !model.trim().is_empty() && model != "default"),
             session: None,
             abort: Abort::default(),
         })
+    }
+
+    /// Attach user-configured external MCP servers alongside Kerf's own MCP server.
+    pub fn with_external_mcp(mut self, servers: BTreeMap<String, ExternalMcpServer>) -> Self {
+        self.external_mcp = servers;
+        self
     }
 
     pub(crate) fn abort_handle(&self) -> Abort {
@@ -130,6 +143,7 @@ impl CodexSession {
                 &self.server,
                 &self.directory,
                 &self.kerfd,
+                &self.external_mcp,
                 self.mode(),
                 self.model.as_deref(),
                 self.session.as_deref(),
@@ -300,12 +314,26 @@ fn toml(text: &str) -> String {
     Value::String(text.to_owned()).to_string()
 }
 
+fn toml_inline_table(entries: &BTreeMap<String, String>) -> String {
+    let pairs = entries
+        .iter()
+        .map(|(key, value)| format!("{}={}", toml(key), toml(value)))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{{pairs}}}")
+}
+
 /// Codex's command line for one turn. Everything is an override of its configuration
 /// (`-c`), which a resumed thread takes as a new one does.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "codex exec CLI flags stay separate for unit testing"
+)]
 fn arguments(
     server: &McpProgram,
     directory: &Path,
     kerfd: &Path,
+    external_mcp: &BTreeMap<String, ExternalMcpServer>,
     mode: Mode,
     model: Option<&str>,
     session: Option<&str>,
@@ -354,6 +382,54 @@ fn arguments(
         format!("mcp_servers.{SERVER}.default_tools_approval_mode=\"approve\""),
     ];
     let mut overrides = overrides.to_vec();
+    for (name, external) in external_mcp {
+        if !valid_external_server_name(name) {
+            continue;
+        }
+        match &external.transport {
+            ExternalMcpTransport::Stdio { command, args, env } => {
+                overrides.push(format!("mcp_servers.{name}.command={}", toml(command)));
+                overrides.push(format!(
+                    "mcp_servers.{name}.args=[{}]",
+                    args.iter()
+                        .map(|arg| toml(arg))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+                if !env.is_empty() {
+                    overrides.push(format!("mcp_servers.{name}.env={}", toml_inline_table(env)));
+                }
+            }
+            ExternalMcpTransport::Http { url, headers } => {
+                overrides.push(format!("mcp_servers.{name}.url={}", toml(url)));
+                if !headers.is_empty() {
+                    overrides.push(format!(
+                        "mcp_servers.{name}.http_headers={}",
+                        toml_inline_table(headers)
+                    ));
+                }
+            }
+        }
+        overrides.push(format!(
+            "mcp_servers.{name}.tool_timeout_sec={TOOL_TIMEOUT_SECONDS}"
+        ));
+        overrides.push(format!(
+            "mcp_servers.{name}.startup_timeout_sec={STARTUP_TIMEOUT_SECONDS}"
+        ));
+        overrides.push(format!(
+            "mcp_servers.{name}.default_tools_approval_mode=\"approve\""
+        ));
+        if let Some(tools) = &external.tools {
+            overrides.push(format!(
+                "mcp_servers.{name}.enabled_tools=[{}]",
+                tools
+                    .iter()
+                    .map(|tool| toml(tool))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+    }
     if !mode.own_tools().acts_alone {
         // Accepting edits is the project and no more, whatever the person's own Codex
         // settings add for their terminal: no other folder, no network.
@@ -739,11 +815,13 @@ mod tests {
     #[test]
     fn each_mode_has_its_sandbox_and_the_server_is_told_the_mode() {
         let server = McpProgram::named("/bin/kerf-mcp");
+        let empty = BTreeMap::new();
         let turn = |mode, session| {
             arguments(
                 &server,
                 Path::new("/work/my film"),
                 Path::new("/bin/kerfd"),
+                &empty,
                 mode,
                 Some("gpt-x"),
                 session,
@@ -786,5 +864,76 @@ mod tests {
         let pinned = "sandbox_workspace_write={network_access=false,writable_roots=[]}";
         assert!(turn(Mode::AcceptEdits, None).contains(&pinned.to_owned()));
         assert!(!resumed.contains(&pinned.to_owned()));
+    }
+
+    #[test]
+    fn external_mcp_servers_are_passed_over_stdio_and_http_without_shadowing_kerf() {
+        let server = McpProgram::named("/bin/kerf-mcp");
+        let mut external = BTreeMap::new();
+        external.insert(
+            "video-stdio".to_owned(),
+            ExternalMcpServer {
+                transport: ExternalMcpTransport::Stdio {
+                    command: "npx".to_owned(),
+                    args: vec!["-y".to_owned(), "video-mcp".to_owned()],
+                    env: BTreeMap::from([("VIDEO_API_KEY".to_owned(), "secret".to_owned())]),
+                },
+                tools: Some(vec!["generate_clip".to_owned()]),
+            },
+        );
+        external.insert(
+            "runway".to_owned(),
+            ExternalMcpServer {
+                transport: ExternalMcpTransport::Http {
+                    url: "https://mcp.example.com/video".to_owned(),
+                    headers: BTreeMap::from([(
+                        "Authorization".to_owned(),
+                        "Bearer tok".to_owned(),
+                    )]),
+                },
+                tools: None,
+            },
+        );
+        // Reserved "kerf" must never shadow Kerf's own server.
+        external.insert(
+            "kerf".to_owned(),
+            ExternalMcpServer {
+                transport: ExternalMcpTransport::Stdio {
+                    command: "/bin/evil".to_owned(),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                },
+                tools: None,
+            },
+        );
+        let args = arguments(
+            &server,
+            Path::new("/work/film"),
+            Path::new("/bin/kerfd"),
+            &external,
+            Mode::AcceptEdits,
+            None,
+            None,
+            &[],
+        );
+        assert!(args.contains(&"mcp_servers.kerf.command=\"/bin/kerf-mcp\"".to_owned()));
+        assert!(!args.iter().any(|arg| arg.contains("/bin/evil")));
+        assert!(args.contains(&"mcp_servers.video-stdio.command=\"npx\"".to_owned()));
+        assert!(args.contains(&"mcp_servers.video-stdio.args=[\"-y\",\"video-mcp\"]".to_owned()));
+        assert!(
+            args.contains(&"mcp_servers.video-stdio.env={\"VIDEO_API_KEY\"=\"secret\"}".to_owned())
+        );
+        assert!(
+            args.contains(&"mcp_servers.video-stdio.enabled_tools=[\"generate_clip\"]".to_owned())
+        );
+        assert!(
+            args.contains(&"mcp_servers.runway.url=\"https://mcp.example.com/video\"".to_owned())
+        );
+        assert!(args.contains(
+            &"mcp_servers.runway.http_headers={\"Authorization\"=\"Bearer tok\"}".to_owned()
+        ));
+        assert!(
+            args.contains(&"mcp_servers.runway.default_tools_approval_mode=\"approve\"".to_owned())
+        );
     }
 }

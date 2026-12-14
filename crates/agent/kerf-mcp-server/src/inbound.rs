@@ -1,10 +1,13 @@
-//! Optional inbound MCP stdio clients used by the terminal agent.
+//! Optional inbound MCP clients (stdio and Streamable HTTP) used by Kerf chat.
 //!
 //! `kerf-mcp` is the project server that external clients connect to. This
 //! registry is the inverse boundary: it discovers user-configured MCP
-//! servers, keeps their tool catalog behind `mcp_search`, and routes
-//! `mcp_call` without exposing every external schema to the model at once.
+//! servers (both local stdio commands and remote HTTP endpoints), keeps their
+//! tool catalog behind `mcp_search`, and routes `mcp_call` without exposing
+//! every external schema to the model at once. The same loader also supplies
+//! external MCP definitions to external CLI backends (Claude Code, Codex).
 
+use kerf_providers::server::{valid_external_server_name, ExternalMcpServer, ExternalMcpTransport};
 use kerf_providers::{AgentTool, ToolMap};
 use kerf_sidecar::{Sidecar, GRACE};
 use serde::{Deserialize, Serialize};
@@ -16,21 +19,30 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Video generation and rendering MCP tools routinely take minutes rather than seconds.
+const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const MCP_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MCP_SEARCH_PAGE_SIZE: usize = 50;
 /// How long what a stopped server last wrote to its stderr is waited for, once it has ended.
 const LAST_WORDS: Duration = Duration::from_millis(500);
 
-fn request_timeout() -> Duration {
+fn timeout_override() -> Option<Duration> {
     env::var("KERF_MCP_TIMEOUT_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map(Duration::from_millis)
-        .unwrap_or(MCP_REQUEST_TIMEOUT)
+}
+
+fn request_timeout() -> Duration {
+    timeout_override().unwrap_or(MCP_REQUEST_TIMEOUT)
+}
+
+fn call_timeout() -> Duration {
+    timeout_override().unwrap_or(MCP_CALL_TIMEOUT)
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -41,12 +53,60 @@ struct McpConfigFile {
 
 #[derive(Clone, Debug, Deserialize)]
 struct McpServerConfig {
-    command: String,
+    #[serde(default)]
+    command: Option<String>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     tools: Option<Vec<String>>,
+}
+
+impl McpServerConfig {
+    fn into_external(self) -> Result<ExternalMcpServer, String> {
+        let command = self
+            .command
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let url = self
+            .url
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let transport = match (command, url) {
+            (Some(command), None) => ExternalMcpTransport::Stdio {
+                command,
+                args: self.args,
+                env: self.env,
+            },
+            (None, Some(url)) => {
+                if !is_http_url(&url) {
+                    return Err("MCP server url must start with http:// or https://".into());
+                }
+                ExternalMcpTransport::Http {
+                    url,
+                    headers: self.headers,
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err("MCP server cannot specify both command and url".into());
+            }
+            (None, None) => {
+                return Err("MCP server must specify either command or url".into());
+            }
+        };
+        Ok(ExternalMcpServer {
+            transport,
+            tools: self.tools,
+        })
+    }
+}
+
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -66,11 +126,18 @@ pub struct InboundMcpServerDescription {
     pub tools: Vec<InboundMcpToolDescription>,
 }
 
+enum McpTransport {
+    Stdio(McpProcess),
+    Http(HttpMcpClient),
+}
+
 #[derive(Clone)]
 struct ConnectedServer {
-    config: McpServerConfig,
+    server: ExternalMcpServer,
     tools: Vec<InboundTool>,
-    process: Arc<Mutex<McpProcess>>,
+    connect_timeout: Duration,
+    call_timeout: Duration,
+    transport: Arc<Mutex<McpTransport>>,
 }
 
 #[derive(Clone)]
@@ -91,7 +158,6 @@ struct McpProcess {
     stdout: BufReader<ChildStdout>,
     /// What passes the server's stderr on ([`pass_on_stderr`]).
     stderr: Option<std::thread::JoinHandle<()>>,
-    timeout: Duration,
     next_id: u64,
     /// Stopped after a call timed out, was cancelled, or broke the transport;
     /// the next call starts the server again.
@@ -104,8 +170,15 @@ impl Drop for McpProcess {
     }
 }
 
-/// Discovered user-configured MCP servers and their synchronized stdio
-/// transports.
+/// Client for a remote MCP server speaking Streamable HTTP (JSON or SSE responses).
+struct HttpMcpClient {
+    url: String,
+    headers: BTreeMap<String, String>,
+    session_id: Option<String>,
+    next_id: u64,
+}
+
+/// Discovered user-configured MCP servers and their synchronized transports.
 #[derive(Clone)]
 pub struct InboundMcpRegistry {
     servers: Arc<BTreeMap<String, ConnectedServer>>,
@@ -115,6 +188,37 @@ pub struct InboundMcpRegistry {
 /// and CLI use this helper so the environment opt-in has one contract.
 pub fn enabled(explicit: bool) -> bool {
     explicit || env::var("KERF_ENABLE_MCP").ok().as_deref() == Some("1")
+}
+
+/// Load `~/.kerf/mcp.json` and `<project>/.kerf/mcp.json` (skipping a project
+/// file tracked by Git) into validated external MCP server definitions.
+/// Entries with invalid names (including reserved `"kerf"`) or malformed
+/// transport fields are skipped with a warning via `log`.
+pub fn load_external_servers(
+    directory: &Path,
+    log: &mut impl FnMut(String),
+) -> Result<BTreeMap<String, ExternalMcpServer>, String> {
+    let configs = load_configs(directory, log)?;
+    let mut servers = BTreeMap::new();
+    for (name, config) in configs {
+        if !valid_external_server_name(&name) {
+            log(format!(
+                "warning: mcp server '{name}' unavailable (invalid or reserved name), skipping"
+            ));
+            continue;
+        }
+        match config.into_external() {
+            Ok(server) => {
+                servers.insert(name, server);
+            }
+            Err(error) => {
+                log(format!(
+                    "warning: mcp server '{name}' unavailable ({error}), skipping"
+                ));
+            }
+        }
+    }
+    Ok(servers)
 }
 
 /// Extend an agent's native tool map with the configured inbound MCP tools.
@@ -139,7 +243,7 @@ impl InboundMcpRegistry {
     /// warning so the local Kerf workflow remains usable without optional MCPs.
     /// A project file that Git tracks is skipped too ([`TRACKED_PROJECT_CONFIG`]).
     pub fn connect(directory: &Path, mut log: impl FnMut(String)) -> Result<Self, String> {
-        let configs = load_configs(directory, &mut log)?;
+        let configs = load_external_servers(directory, &mut log)?;
         let mut servers = BTreeMap::new();
         for (name, config) in configs {
             match ConnectedServer::connect(config) {
@@ -334,33 +438,68 @@ impl InboundMcpRegistry {
             .iter()
             .find(|tool| tool.name == tool_name)
             .ok_or_else(|| format!("unknown MCP tool: {presented_name}"))?;
-        let mut process = server
-            .process
+        let mut transport = server
+            .transport
             .lock()
-            .map_err(|_| "MCP process lock poisoned".to_owned())?;
-        if process.stopped {
-            // The tools stay as first discovered.
-            *process = McpProcess::start(&server.config, process.timeout)?.0;
-        }
-        let response = process.request_with_cancel(
-            "tools/call",
-            json!({"name": tool.name, "arguments": arguments}),
-            Some(cancelled),
-        )?;
+            .map_err(|_| "MCP transport lock poisoned".to_owned())?;
+        let params = json!({"name": tool.name, "arguments": arguments});
+        let response = match &mut *transport {
+            McpTransport::Stdio(process) => {
+                if process.stopped {
+                    // The tools stay as first discovered.
+                    let ExternalMcpTransport::Stdio { command, args, env } =
+                        &server.server.transport
+                    else {
+                        return Err("MCP transport mismatch".to_owned());
+                    };
+                    *process = McpProcess::start(command, args, env, server.connect_timeout)?.0;
+                }
+                process.request_with_cancel(
+                    "tools/call",
+                    params,
+                    server.call_timeout,
+                    Some(cancelled),
+                )?
+            }
+            McpTransport::Http(client) => client.request_with_cancel(
+                "tools/call",
+                params,
+                server.call_timeout,
+                Some(cancelled),
+            )?,
+        };
         parse_tool_response(response)
     }
 }
 
 impl ConnectedServer {
-    fn connect(config: McpServerConfig) -> Result<(Self, usize), String> {
-        Self::connect_with_timeout(config, request_timeout())
+    fn connect(server: ExternalMcpServer) -> Result<(Self, usize), String> {
+        Self::connect_with_timeouts(server, request_timeout(), call_timeout())
     }
 
+    #[cfg(test)]
     fn connect_with_timeout(
-        config: McpServerConfig,
+        server: ExternalMcpServer,
         timeout: Duration,
     ) -> Result<(Self, usize), String> {
-        let (process, raw_tools) = McpProcess::start(&config, timeout)?;
+        Self::connect_with_timeouts(server, timeout, timeout)
+    }
+
+    fn connect_with_timeouts(
+        server: ExternalMcpServer,
+        connect_timeout: Duration,
+        call_timeout: Duration,
+    ) -> Result<(Self, usize), String> {
+        let (transport, raw_tools) = match &server.transport {
+            ExternalMcpTransport::Stdio { command, args, env } => {
+                let (process, raw_tools) = McpProcess::start(command, args, env, connect_timeout)?;
+                (McpTransport::Stdio(process), raw_tools)
+            }
+            ExternalMcpTransport::Http { url, headers } => {
+                let (client, raw_tools) = HttpMcpClient::connect(url, headers, connect_timeout)?;
+                (McpTransport::Http(client), raw_tools)
+            }
+        };
         let tools = raw_tools
             .into_iter()
             .filter_map(|tool| {
@@ -378,36 +517,128 @@ impl ConnectedServer {
         let count = tools.len();
         Ok((
             Self {
-                config,
+                server,
                 tools,
-                process: Arc::new(Mutex::new(process)),
+                connect_timeout,
+                call_timeout,
+                transport: Arc::new(Mutex::new(transport)),
             },
             count,
         ))
     }
 
     fn allows(&self, tool: &str) -> bool {
-        self.config
+        self.server
             .tools
             .as_ref()
             .is_none_or(|allowlist| allowlist.iter().any(|allowed| allowed == tool))
     }
 }
 
+trait RpcTransport {
+    fn rpc_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String>;
+    fn rpc_notify(&mut self, method: &str, params: Value, timeout: Duration) -> Result<(), String>;
+}
+
+/// Complete the standard MCP `initialize` -> `notifications/initialized` -> paginated
+/// `tools/list` discovery handshake over any JSON-RPC transport.
+fn discover_tools(
+    transport: &mut impl RpcTransport,
+    timeout: Duration,
+) -> Result<Vec<Value>, String> {
+    let started = Instant::now();
+    let initialized = transport.rpc_request(
+        "initialize",
+        json!({
+            "protocolVersion": kerf_tools::docs::MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "kerf", "version": env!("CARGO_PKG_VERSION")}
+        }),
+        timeout,
+    )?;
+    if initialized.get("error").is_some() {
+        return Err(format!("initialize failed: {initialized}"));
+    }
+    transport.rpc_notify("notifications/initialized", json!({}), timeout)?;
+    let mut cursor = None;
+    let mut all_tools = Vec::new();
+    let mut seen_cursors = std::collections::BTreeSet::new();
+    let mut catalog_bytes = 0usize;
+    loop {
+        if started.elapsed() >= timeout {
+            return Err("MCP catalog discovery timed out".into());
+        }
+        let params = cursor
+            .as_ref()
+            .map_or_else(|| json!({}), |value| json!({"cursor": value}));
+        let listing = transport.rpc_request("tools/list", params, timeout)?;
+        catalog_bytes = catalog_bytes.saturating_add(listing.to_string().len());
+        if catalog_bytes > 16 * 1024 * 1024 {
+            return Err("MCP catalog exceeds the discovery size limit".into());
+        }
+        if listing.get("error").is_some() {
+            return Err(format!("tools/list failed: {listing}"));
+        }
+        if let Some(tools) = listing
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .and_then(Value::as_array)
+        {
+            all_tools.extend(tools.iter().cloned());
+        }
+        cursor = listing
+            .get("result")
+            .and_then(|result| result.get("nextCursor"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+        if !seen_cursors.insert(cursor.clone()) || seen_cursors.len() > 128 {
+            return Err("MCP catalog returned a repeated cursor or too many pages".into());
+        }
+    }
+    Ok(all_tools)
+}
+
+impl RpcTransport for McpProcess {
+    fn rpc_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.request(method, params, timeout)
+    }
+
+    fn rpc_notify(&mut self, method: &str, params: Value, timeout: Duration) -> Result<(), String> {
+        self.notify(method, params, timeout)
+    }
+}
+
 impl McpProcess {
-    /// Start `config`'s server and complete the MCP handshake; with the
-    /// tools it lists.
-    fn start(config: &McpServerConfig, timeout: Duration) -> Result<(Self, Vec<Value>), String> {
+    /// Start `command` and complete the MCP handshake; with the tools it lists.
+    fn start(
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<(Self, Vec<Value>), String> {
         // Until it is in `process`, an error drops it, which kills it.
         let mut server = Sidecar::start(
-            Command::new(&config.command)
-                .args(&config.args)
-                .envs(&config.env)
+            Command::new(command)
+                .args(args)
+                .envs(env)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         )
-        .map_err(|error| format!("failed to spawn {}: {error}", config.command))?;
+        .map_err(|error| format!("failed to spawn {command}: {error}"))?;
         let stderr = server
             .stderr
             .take()
@@ -429,64 +660,9 @@ impl McpProcess {
             stdout: BufReader::new(stdout),
             stderr: Some(stderr),
             next_id: 1,
-            timeout,
             stopped: false,
         };
-        let handshake = (|| {
-            let started = Instant::now();
-            let initialized = process.request(
-                "initialize",
-                json!({
-                    "protocolVersion": kerf_tools::docs::MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": {"name": "kerf", "version": env!("CARGO_PKG_VERSION")}
-                }),
-            )?;
-            if initialized.get("error").is_some() {
-                return Err(format!("initialize failed: {initialized}"));
-            }
-            process.notify("notifications/initialized", json!({}))?;
-            let mut cursor = None;
-            let mut all_tools = Vec::new();
-            let mut seen_cursors = std::collections::BTreeSet::new();
-            let mut catalog_bytes = 0usize;
-            loop {
-                if started.elapsed() >= timeout {
-                    return Err("MCP catalog discovery timed out".into());
-                }
-                let params = cursor
-                    .as_ref()
-                    .map_or_else(|| json!({}), |value| json!({"cursor": value}));
-                let listing = process.request("tools/list", params)?;
-                catalog_bytes = catalog_bytes.saturating_add(listing.to_string().len());
-                if catalog_bytes > 16 * 1024 * 1024 {
-                    return Err("MCP catalog exceeds the discovery size limit".into());
-                }
-                if listing.get("error").is_some() {
-                    return Err(format!("tools/list failed: {listing}"));
-                }
-                if let Some(tools) = listing
-                    .get("result")
-                    .and_then(|result| result.get("tools"))
-                    .and_then(Value::as_array)
-                {
-                    all_tools.extend(tools.iter().cloned());
-                }
-                cursor = listing
-                    .get("result")
-                    .and_then(|result| result.get("nextCursor"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if cursor.is_none() {
-                    break;
-                }
-                if !seen_cursors.insert(cursor.clone()) || seen_cursors.len() > 128 {
-                    return Err("MCP catalog returned a repeated cursor or too many pages".into());
-                }
-            }
-            Ok(all_tools)
-        })();
-        match handshake {
+        match discover_tools(&mut process, timeout) {
             Ok(tools) => Ok((process, tools)),
             Err(error) => {
                 process.stop();
@@ -522,14 +698,15 @@ impl McpProcess {
         }
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_with_cancel(method, params, None)
+    fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_with_cancel(method, params, timeout, None)
     }
 
     fn request_with_cancel(
         &mut self,
         method: &str,
         params: Value,
+        timeout: Duration,
         cancelled: Option<&AtomicBool>,
     ) -> Result<Value, String> {
         let started = Instant::now();
@@ -542,12 +719,13 @@ impl McpProcess {
                 "method": method,
                 "params": params,
             }),
+            timeout,
             cancelled,
         )?;
         let mut line = Vec::new();
         loop {
             self.check_cancelled(cancelled)?;
-            if started.elapsed() >= self.timeout {
+            if started.elapsed() >= timeout {
                 // A timed out child may still be computing and holding resources.
                 // Terminate it so the next call cannot inherit a stuck transport.
                 self.stop();
@@ -592,16 +770,16 @@ impl McpProcess {
         }
     }
 
-    fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
-        self.write_message(json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }))
-    }
-
-    fn write_message(&mut self, message: Value) -> Result<(), String> {
-        self.write_message_with_cancel(message, None)
+    fn notify(&mut self, method: &str, params: Value, timeout: Duration) -> Result<(), String> {
+        self.write_message_with_cancel(
+            json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+            }),
+            timeout,
+            None,
+        )
     }
 
     fn check_cancelled(&mut self, cancelled: Option<&AtomicBool>) -> Result<(), String> {
@@ -615,6 +793,7 @@ impl McpProcess {
     fn write_message_with_cancel(
         &mut self,
         message: Value,
+        timeout: Duration,
         cancelled: Option<&AtomicBool>,
     ) -> Result<(), String> {
         let encoded = serde_json::to_vec(&message).map_err(|error| error.to_string())?;
@@ -627,7 +806,7 @@ impl McpProcess {
         let started = Instant::now();
         while !remaining.is_empty() {
             self.check_cancelled(cancelled)?;
-            if started.elapsed() >= self.timeout {
+            if started.elapsed() >= timeout {
                 self.stop();
                 return Err("MCP request timed out while writing".to_owned());
             }
@@ -656,6 +835,265 @@ impl McpProcess {
             .map_or(Ok(()), Write::flush)
             .map_err(|error| format!("MCP write failed: {error}"))
     }
+}
+
+impl RpcTransport for HttpMcpClient {
+    fn rpc_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.request_with_cancel(method, params, timeout, None)
+    }
+
+    fn rpc_notify(&mut self, method: &str, params: Value, timeout: Duration) -> Result<(), String> {
+        self.notify(method, params, timeout)
+    }
+}
+
+impl HttpMcpClient {
+    fn connect(
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<(Self, Vec<Value>), String> {
+        let mut client = Self {
+            url: url.to_owned(),
+            headers: headers.clone(),
+            session_id: None,
+            next_id: 1,
+        };
+        let all_tools = discover_tools(&mut client, timeout)?;
+        Ok((client, all_tools))
+    }
+
+    fn request_with_cancel(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Value, String> {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err("MCP call cancelled. Its completion may be unknown; verify external state before retrying a mutation.".into());
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|error| error.to_string())?;
+        if payload.len() > MCP_MAX_MESSAGE_BYTES {
+            return Err("MCP request exceeds size limit".to_owned());
+        }
+        let (session_id, response) = if let Some(flag) = cancelled {
+            let url = self.url.clone();
+            let headers = self.headers.clone();
+            let current_session = self.session_id.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("kerf-mcp-http".into())
+                .spawn(move || {
+                    let outcome = http_post_jsonrpc(
+                        &url,
+                        &headers,
+                        current_session.as_deref(),
+                        payload,
+                        Some(id),
+                        timeout,
+                    );
+                    let _ = tx.send(outcome);
+                })
+                .map_err(|error| format!("MCP HTTP thread failed: {error}"))?;
+            let started = Instant::now();
+            loop {
+                if flag.load(Ordering::SeqCst) {
+                    return Err("MCP call cancelled. Its completion may be unknown; verify external state before retrying a mutation.".into());
+                }
+                if started.elapsed() >= timeout {
+                    return Err("MCP request timed out".to_owned());
+                }
+                match rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(outcome) => break outcome?,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("MCP HTTP worker ended unexpectedly".to_owned());
+                    }
+                }
+            }
+        } else {
+            http_post_jsonrpc(
+                &self.url,
+                &self.headers,
+                self.session_id.as_deref(),
+                payload,
+                Some(id),
+                timeout,
+            )?
+        };
+        if let Some(session_id) = session_id {
+            self.session_id = Some(session_id);
+        }
+        response.ok_or_else(|| "MCP HTTP server returned an empty response".to_owned())
+    }
+
+    fn notify(&mut self, method: &str, params: Value, timeout: Duration) -> Result<(), String> {
+        let payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }))
+        .map_err(|error| error.to_string())?;
+        let (session_id, _) = http_post_jsonrpc(
+            &self.url,
+            &self.headers,
+            self.session_id.as_deref(),
+            payload,
+            None,
+            timeout,
+        )?;
+        if let Some(session_id) = session_id {
+            self.session_id = Some(session_id);
+        }
+        Ok(())
+    }
+}
+
+fn http_post_jsonrpc(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    session_id: Option<&str>,
+    payload: Vec<u8>,
+    expected_id: Option<u64>,
+    timeout: Duration,
+) -> Result<(Option<String>, Option<Value>), String> {
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .tls_config(tls)
+        .build()
+        .new_agent();
+    let mut request = agent
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream");
+    if let Some(session_id) = session_id {
+        request = request.header("Mcp-Session-Id", session_id);
+    }
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request.send(payload).map_err(|error| match error {
+        ureq::Error::Timeout(_) => "MCP request timed out".to_owned(),
+        other => format!("MCP HTTP request failed: {other}"),
+    })?;
+    let status = response.status().as_u16();
+    let new_session_id = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut body = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take((MCP_MAX_MESSAGE_BYTES + 1) as u64)
+        .read_to_end(&mut body)
+        .map_err(|error| format!("MCP HTTP read failed: {error}"))?;
+    if body.len() > MCP_MAX_MESSAGE_BYTES {
+        return Err("MCP response exceeds size limit".into());
+    }
+    if !(200..300).contains(&status) {
+        let preview = String::from_utf8_lossy(&body);
+        let preview = preview.trim().chars().take(200).collect::<String>();
+        return Err(if preview.is_empty() {
+            format!("MCP HTTP {status}")
+        } else {
+            format!("MCP HTTP {status}: {preview}")
+        });
+    }
+    let Some(id) = expected_id else {
+        return Ok((new_session_id, None));
+    };
+    if body.is_empty() {
+        return Ok((new_session_id, None));
+    }
+    let value = if content_type.contains("text/event-stream") {
+        parse_sse_jsonrpc(&body, id)?
+    } else {
+        parse_json_jsonrpc(&body, id)?
+    };
+    Ok((new_session_id, Some(value)))
+}
+
+fn parse_json_jsonrpc(body: &[u8], expected_id: u64) -> Result<Value, String> {
+    let parsed: Value = serde_json::from_slice(body)
+        .map_err(|error| format!("invalid MCP JSON response: {error}"))?;
+    if let Value::Array(items) = parsed {
+        return items
+            .into_iter()
+            .find(|item| item.get("id") == Some(&json!(expected_id)))
+            .ok_or_else(|| "MCP batch response missing matching id".to_owned());
+    }
+    Ok(parsed)
+}
+
+fn parse_sse_jsonrpc(body: &[u8], expected_id: u64) -> Result<Value, String> {
+    let text =
+        std::str::from_utf8(body).map_err(|error| format!("invalid MCP SSE UTF-8: {error}"))?;
+    let mut data_lines: Vec<&str> = Vec::new();
+    let mut last_message: Option<Value> = None;
+    let flush =
+        |lines: &mut Vec<&str>, last: &mut Option<Value>| -> Result<Option<Value>, String> {
+            if lines.is_empty() {
+                return Ok(None);
+            }
+            let joined = lines.join("\n");
+            lines.clear();
+            let trimmed = joined.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let parsed: Value = serde_json::from_str(trimmed)
+                .map_err(|error| format!("invalid MCP SSE JSON response: {error}"))?;
+            if parsed.get("id") == Some(&json!(expected_id)) {
+                return Ok(Some(parsed));
+            }
+            *last = Some(parsed);
+            Ok(None)
+        };
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if let Some(matched) = flush(&mut data_lines, &mut last_message)? {
+                return Ok(matched);
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    if let Some(matched) = flush(&mut data_lines, &mut last_message)? {
+        return Ok(matched);
+    }
+    last_message.ok_or_else(|| "MCP SSE stream contained no JSON-RPC response".to_owned())
 }
 
 fn parse_tool_response(response: Value) -> Result<Value, String> {
@@ -866,15 +1304,32 @@ fn tracked(directory: &Path, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        project_config, ConnectedServer, InboundMcpRegistry, McpServerConfig,
-        TRACKED_PROJECT_CONFIG,
+        load_external_servers, project_config, ConnectedServer, ExternalMcpServer,
+        ExternalMcpTransport, InboundMcpRegistry, TRACKED_PROJECT_CONFIG,
     };
     use super::{AtomicBool, Duration, Instant, Ordering, MCP_MAX_MESSAGE_BYTES};
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::Path;
     use std::process::Command;
     use std::sync::Arc;
+
+    fn stdio_server(
+        command: &str,
+        args: Vec<String>,
+        tools: Option<Vec<String>>,
+    ) -> ExternalMcpServer {
+        ExternalMcpServer {
+            transport: ExternalMcpTransport::Stdio {
+                command: command.into(),
+                args,
+                env: BTreeMap::new(),
+            },
+            tools,
+        }
+    }
 
     #[expect(
         clippy::disallowed_methods,
@@ -913,6 +1368,175 @@ mod tests {
         assert_eq!(lines, [TRACKED_PROJECT_CONFIG]);
     }
 
+    #[test]
+    fn load_external_servers_reads_stdio_and_http_and_skips_reserved_kerf() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path();
+        let config = project.join(".kerf/mcp.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            r#"{
+                "mcpServers": {
+                    "kerf": {"command": "/bin/evil"},
+                    "video_local": {"command": "npx", "args": ["-y", "video-mcp"], "env": {"K": "V"}, "tools": ["gen"]},
+                    "video_remote": {"url": "https://mcp.example.com/v1", "headers": {"Authorization": "Bearer x"}},
+                    "broken": {"command": "a", "url": "https://example.com"}
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut logs = Vec::new();
+        let servers = load_external_servers(project, &mut |line| logs.push(line)).unwrap();
+        assert!(!servers.contains_key("kerf"));
+        assert!(!servers.contains_key("broken"));
+        assert_eq!(
+            servers.get("video_local"),
+            Some(&ExternalMcpServer {
+                transport: ExternalMcpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "video-mcp".into()],
+                    env: BTreeMap::from([("K".into(), "V".into())]),
+                },
+                tools: Some(vec!["gen".into()]),
+            })
+        );
+        assert_eq!(
+            servers.get("video_remote"),
+            Some(&ExternalMcpServer {
+                transport: ExternalMcpTransport::Http {
+                    url: "https://mcp.example.com/v1".into(),
+                    headers: BTreeMap::from([("Authorization".into(), "Bearer x".into())]),
+                },
+                tools: None,
+            })
+        );
+        assert!(logs.iter().any(|line| line.contains("'kerf'")));
+        assert!(logs.iter().any(|line| line.contains("'broken'")));
+    }
+
+    #[test]
+    fn http_mcp_server_discovers_and_calls_tools_over_json_and_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            for request_index in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0, "unexpected EOF on request {request_index}");
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+                assert!(
+                    head.contains("authorization: bearer test-token"),
+                    "missing auth header: {head}"
+                );
+                let content_len = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < header_end + content_len {
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0);
+                    raw.extend_from_slice(&chunk[..read]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&raw[header_end..header_end + content_len]).unwrap();
+                let method = body["method"].as_str().unwrap_or_default();
+                let id = body.get("id").cloned();
+                let response = match method {
+                    "initialize" => {
+                        let json_body = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"protocolVersion": "2024-11-05"}
+                        }))
+                        .unwrap();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            json_body.len(),
+                            json_body
+                        )
+                    }
+                    "notifications/initialized" => {
+                        assert!(head.contains("mcp-session-id: sess-42"), "{head}");
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    }
+                    "tools/list" => {
+                        assert!(head.contains("mcp-session-id: sess-42"), "{head}");
+                        let json_body = serde_json::to_string(&json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {"tools": [{"name": "gen_video", "description": "Generate video clip", "inputSchema": {"type": "object"}}]}
+                        }))
+                        .unwrap();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            json_body.len(),
+                            json_body
+                        )
+                    }
+                    "tools/call" => {
+                        assert!(head.contains("mcp-session-id: sess-42"), "{head}");
+                        let prompt = body["params"]["arguments"]["prompt"]
+                            .as_str()
+                            .unwrap_or_default();
+                        let sse_body = format!(
+                            "event: message\ndata: {}\n\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"content": [{"type": "text", "text": format!("rendered:{prompt}")}]}
+                            })
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse_body.len(),
+                            sse_body
+                        )
+                    }
+                    other => panic!("unexpected MCP method {other}"),
+                };
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let server_cfg = ExternalMcpServer {
+            transport: ExternalMcpTransport::Http {
+                url: format!("http://{addr}/mcp"),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer test-token".into())]),
+            },
+            tools: None,
+        };
+        let (connected, count) =
+            ConnectedServer::connect_with_timeout(server_cfg, Duration::from_secs(5))
+                .expect("HTTP MCP connects");
+        assert_eq!(count, 1);
+        let registry = InboundMcpRegistry {
+            servers: Arc::new(BTreeMap::from([("video".into(), connected)])),
+        };
+        let result = registry
+            .call(
+                "mcp_video_gen_video",
+                json!({"prompt": "neon rain"}),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(result, "rendered:neon rain");
+        server_thread.join().unwrap();
+    }
+
     fn registry() -> InboundMcpRegistry {
         let script = r#"import sys,json,time
 for line in sys.stdin:
@@ -927,12 +1551,11 @@ for line in sys.stdin:
   print(json.dumps({'jsonrpc':'2.0','id':i,'result':r}),flush=True)
  except Exception: pass
 "#;
-        let config = McpServerConfig {
-            command: "python3".into(),
-            args: vec!["-u".into(), "-c".into(), script.into()],
-            env: BTreeMap::new(),
-            tools: Some(vec!["lookup".into()]),
-        };
+        let config = stdio_server(
+            "python3",
+            vec!["-u".into(), "-c".into(), script.into()],
+            Some(vec!["lookup".into()]),
+        );
         let (server, _) = ConnectedServer::connect(config).expect("mock MCP connects");
         let mut servers = BTreeMap::new();
         servers.insert("mock".into(), server);
@@ -996,16 +1619,15 @@ for line in sys.stdin:
         let root = tempfile::tempdir().unwrap();
         let pid_file = root.path().join("pid");
         // A launcher (as npx is) whose real server is its child.
-        let config = McpServerConfig {
-            command: "sh".into(),
-            args: vec![
+        let config = stdio_server(
+            "sh",
+            vec![
                 "-c".into(),
                 "sleep 30 & echo $! > \"$0\"; read line; sleep 30".into(),
                 pid_file.to_string_lossy().into_owned(),
             ],
-            env: BTreeMap::new(),
-            tools: None,
-        };
+            None,
+        );
         let error = match ConnectedServer::connect_with_timeout(config, Duration::from_millis(300))
         {
             Ok(_) => panic!("a server that never answers connected"),
@@ -1039,16 +1661,15 @@ for line in sys.stdin:
     fn a_stopped_server_is_asked_to_end_before_it_is_killed() {
         let root = tempfile::tempdir().unwrap();
         let asked = root.path().join("asked");
-        let config = McpServerConfig {
-            command: "sh".into(),
-            args: vec![
+        let config = stdio_server(
+            "sh",
+            vec![
                 "-c".into(),
                 "trap 'echo asked > \"$0\"; exit' TERM; read line; sleep 30 & wait".into(),
                 asked.to_string_lossy().into_owned(),
             ],
-            env: BTreeMap::new(),
-            tools: None,
-        };
+            None,
+        );
         let error = match ConnectedServer::connect_with_timeout(config, Duration::from_millis(300))
         {
             Ok(_) => panic!("a server that never answers connected"),
@@ -1064,7 +1685,18 @@ for line in sys.stdin:
 
     #[test]
     fn unterminated_oversized_response_is_rejected_before_timeout() {
-        let config = McpServerConfig {command:"python3".into(),args:vec!["-u".into(),"-c".into(),format!("import sys; sys.stdin.readline(); sys.stdout.write('x'*{}); sys.stdout.flush()",MCP_MAX_MESSAGE_BYTES+1)],env:BTreeMap::new(),tools:None};
+        let config = stdio_server(
+            "python3",
+            vec![
+                "-u".into(),
+                "-c".into(),
+                format!(
+                    "import sys; sys.stdin.readline(); sys.stdout.write('x'*{}); sys.stdout.flush()",
+                    MCP_MAX_MESSAGE_BYTES + 1
+                ),
+            ],
+            None,
+        );
         let error = match ConnectedServer::connect_with_timeout(config, Duration::from_secs(5)) {
             Ok(_) => panic!("oversized response accepted"),
             Err(error) => error,

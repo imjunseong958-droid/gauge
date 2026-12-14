@@ -11,10 +11,10 @@
 {"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"accept"}
 {"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"reject"}
 {"proposalId":"proposal-18eae86a5c33e398-0","revision":7,"type":"forward"}
-{"apiKey":"sk-example-0000","apiMode":"responses","at":2.5,"baseUrl":"https://models.example.com/v1","cloud":true,"conversation":"c-2026-11-24-064904","focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"mcpConfigVersion":3,"mcpEnabled":true,"model":"example-large","permissions":"accept-edits","provider":"openai","text":"Tighten the first cut by half a second","type":"agent"}
-{"apiKey":"sk-example-0000","apiMode":"chat","at":2.5,"cloud":false,"conversation":"c-2026-11-24-064904","focus":{"clip":null,"fromFrame":48,"scope":"range","toFrame":120},"mcpConfigVersion":0,"mcpEnabled":false,"model":"example-small","permissions":"ask","provider":"anthropic","text":"Cut the pause out of this range","type":"agent"}
-{"cloud":false,"focus":{"clip":"footage","fromFrame":0,"scope":"sequence","toFrame":96},"mcpConfigVersion":3,"mcpEnabled":true,"permissions":"auto","provider":"claude-code","text":"Make the whole cut land on the beat","type":"agent"}
-{"cloud":false,"mcpConfigVersion":0,"mcpEnabled":false,"provider":"codex","text":"Add a title card","type":"agent"}
+{"apiKey":"sk-example-0000","apiMode":"responses","at":2.5,"baseUrl":"https://models.example.com/v1","conversation":"c-2026-11-24-064904","focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"mcpConfigVersion":3,"mcpEnabled":true,"model":"example-large","permissions":"accept-edits","provider":"openai","text":"Tighten the first cut by half a second","type":"agent"}
+{"apiKey":"sk-example-0000","apiMode":"chat","at":2.5,"conversation":"c-2026-11-24-064904","focus":{"clip":null,"fromFrame":48,"scope":"range","toFrame":120},"mcpConfigVersion":0,"mcpEnabled":false,"model":"example-small","permissions":"ask","provider":"anthropic","text":"Cut the pause out of this range","type":"agent"}
+{"focus":{"clip":"footage","fromFrame":0,"scope":"sequence","toFrame":96},"mcpConfigVersion":3,"mcpEnabled":true,"permissions":"auto","provider":"claude-code","text":"Make the whole cut land on the beat","type":"agent"}
+{"mcpConfigVersion":0,"mcpEnabled":false,"provider":"codex","text":"Add a title card","type":"agent"}
 {"at":2.5,"focus":{"clip":"footage","fromFrame":48,"scope":"clip","toFrame":120},"text":"Keep the music as it is","type":"agent_steer"}
 {"type":"abort"}
 {"type":"play"}
@@ -38,8 +38,5 @@
 {"action":"open","id":"c-2026-11-24-064904","type":"conversations"}
 {"action":"rename","id":"c-2026-11-24-064904","title":"Tighten the opening","type":"conversations"}
 {"action":"delete","id":"c-2026-11-24-064904","type":"conversations"}
-{"token":"kc_example_0000","type":"cloud_sign_in"}
-{"type":"cloud_sign_out"}
-{"type":"cloud_refresh"}
 {"pass":"cue","type":"viewer_pass"}
 {"type":"interactions"}

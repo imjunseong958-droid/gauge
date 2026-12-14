@@ -9,32 +9,15 @@ use editor_state::prefs::Provider;
 use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui::{self, icon_button};
-use gpui::{div, prelude::*, px, App, ClickEvent, Context, MouseDownEvent};
-use kerf_bridge::event::CloudStatus;
+use gpui::{div, prelude::*, px, ClickEvent, Context, MouseDownEvent};
 
-/// Who chat runs on, as the account at the sidebar's foot says it: the Kerf
-/// account's email and plan while signed in; else Claude Code on "Your
-/// Claude plan", Kerf "Not signed in", or "My own API key" with its model,
-/// "Set up in Settings" while there is no key.
-pub fn account_line(
-    provider: Provider,
-    cloud: Option<&CloudStatus>,
-    has_key: bool,
-    model: &str,
-) -> (String, String) {
-    if editor_launcher::settings::account_status(cloud).sign_out {
-        let account = cloud.and_then(|cloud| cloud.account.as_ref());
-        let email = account.map_or("", |account| account.email.as_str());
-        let plan = account
-            .map(|account| account.plan.as_str())
-            .filter(|plan| !plan.trim().is_empty())
-            .map_or_else(|| "Kerf account".to_owned(), |plan| format!("{plan} plan"));
-        return (email.to_owned(), plan);
-    }
+/// Who chat runs on, as the foot of the sidebar says it: Claude Code on
+/// "Your Claude plan", Codex on "Your ChatGPT plan", or "My own API key"
+/// with its model, "Set up in Settings" while there is no key.
+pub fn account_line(provider: Provider, has_key: bool, model: &str) -> (String, String) {
     match provider {
         Provider::ClaudeCode => ("Claude Code".into(), "Your Claude plan".into()),
         Provider::Codex => ("Codex".into(), "Your ChatGPT plan".into()),
-        Provider::Cloud => ("Kerf".into(), "Not signed in".into()),
         Provider::Anthropic | Provider::Openai => {
             let model = model.trim();
             let below = if !has_key {
@@ -49,19 +32,10 @@ pub fn account_line(
     }
 }
 
-/// Who chat runs on in `session`'s window, as the account at the foot says
-/// it ([`account_line`]), and whether it is signed in to Kerf.
-pub fn account_of(session: &Session, cx: &App) -> (String, String, bool) {
-    let cloud = editor_session::session::cloud(cx);
-    let has_key = session.ai_access(cloud).as_deref() != Some("noKey");
-    let (title, below) = account_line(
-        session.prefs.provider,
-        cloud,
-        has_key,
-        session.prefs.model(),
-    );
-    let signed_in = editor_launcher::settings::account_status(cloud).sign_out;
-    (title, below, signed_in)
+/// Who chat runs on in `session`'s window, as the foot says it ([`account_line`]).
+pub fn account_of(session: &Session) -> (String, String) {
+    let has_key = session.ai_access().as_deref() != Some("noKey");
+    account_line(session.prefs.provider, has_key, session.prefs.model())
 }
 
 impl SidebarView {

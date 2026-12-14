@@ -212,7 +212,6 @@ fn a_bridge_let_go_leaves_none_of_the_threads_it_started_at_work() {
         assert!(send(&mut bridge, &json!({"type": "models"})));
     }
     for command in [
-        json!({"type": "cloud_refresh"}),
         json!({"type": "render_queue"}),
         json!({"type": "refresh"}),
         json!({"type": "conversations", "action": "list"}),

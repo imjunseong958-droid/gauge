@@ -20,11 +20,11 @@ pub use bundle_io::{load_kpb_extra_pass, KpbExtraLoadOptions, OwnedKpbExtraPass}
 pub use analysis::loudness::{measure_file, measure_program, Loudness};
 pub use analysis::qc::{picture_qc, PictureCheck, PictureQc, QcRange};
 pub use analysis::transcription::{
-    cached_transcripts, listen_cached, parse_whisper_json, transcribe_cached,
-    transcription_available, TimeRange, Transcript, TranscriptCue, TranscriptWord,
-    TranscriptionBackend, TranscriptionOptions, TranscriptionProgress, TranscriptionResult,
-    TranscriptionStage, MAX_LISTEN_RANGE_SECONDS, MAX_TRANSCRIPTION_RANGE_SECONDS,
-    TRANSCRIPTION_SAMPLE_RATE, TRANSCRIPTION_SCHEMA_VERSION,
+    cached_transcripts, extract_audio_clip_cached, listen_cached, parse_whisper_json,
+    transcribe_cached, transcription_available, AudioClipResult, TimeRange, Transcript,
+    TranscriptCue, TranscriptWord, TranscriptionBackend, TranscriptionOptions,
+    TranscriptionProgress, TranscriptionResult, TranscriptionStage, MAX_LISTEN_RANGE_SECONDS,
+    MAX_TRANSCRIPTION_RANGE_SECONDS, TRANSCRIPTION_SAMPLE_RATE, TRANSCRIPTION_SCHEMA_VERSION,
 };
 pub use analysis::unheard::{unheard_speech, Unheard};
 pub use error::{EngineError, Result};

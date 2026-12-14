@@ -1110,6 +1110,7 @@ fn run_tool(
             match value {
                 serde_json::Value::Object(fields) => {
                     fields.remove("imageBase64");
+                    fields.remove("audioBase64");
                     for v in fields.values_mut() {
                         omit_images(v);
                     }

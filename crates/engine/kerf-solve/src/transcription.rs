@@ -184,6 +184,18 @@ pub struct TranscriptionResult {
     pub cached: bool,
 }
 
+/// Bounded raw audio clip extracted for direct listening without a transcriber.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioClipResult {
+    pub key: String,
+    pub range: TimeRange,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub audio_path: String,
+    pub cached: bool,
+}
+
 #[derive(Clone, Debug)]
 struct WhisperConfig {
     binary: PathBuf,
@@ -461,6 +473,62 @@ where
     F: FnMut(TranscriptionProgress),
 {
     transcribe_cached_inner(src, cache, options, cancellation, on_progress, true)
+}
+
+/// Extract and cache a bounded 16 kHz mono PCM WAV clip of `src` over `range`
+/// (at most [`MAX_LISTEN_RANGE_SECONDS`]), with no transcription sidecar required.
+///
+/// Used by native audio-capable agents (via MCP `type: "audio"` blocks) and
+/// listening workflows that do not require `whisper.cpp`.
+pub fn extract_audio_clip_cached(
+    src: &str,
+    cache: &DerivativeCache,
+    range: TimeRange,
+    cancellation: &CancellationToken,
+) -> Result<AudioClipResult> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AudioClipKey {
+        version: u8,
+        range: TimeRange,
+        audio: AudioKey,
+    }
+
+    ensure_not_cancelled(cancellation)?;
+    validate_operation_range(range, true)?;
+    let metadata = info(src)?;
+    if metadata.has_audio == Some(false) {
+        return Err(EngineError::msg("source has no audio stream"));
+    }
+    if let Some(duration) = metadata.duration {
+        validate_source_range(range, duration)?;
+    }
+
+    let key_options = serde_json::to_value(AudioClipKey {
+        version: 1,
+        range,
+        audio: AudioKey {
+            channels: 1,
+            sample_rate: TRANSCRIPTION_SAMPLE_RATE,
+            codec: "pcm_s16le",
+        },
+    })?;
+    let entry = cache.source_entry(Path::new(src), "audio-clip", &key_options)?;
+    let audio_path = entry.path("audio.wav");
+    let cached = entry.is_complete(&["audio.wav"]);
+    if !cached {
+        extract_audio_range(src, range, &audio_path, cancellation, &mut |_| {})?;
+        ensure_not_cancelled(cancellation)?;
+        entry.mark_complete(&["audio.wav"])?;
+    }
+    Ok(AudioClipResult {
+        key: entry.key,
+        range,
+        sample_rate: TRANSCRIPTION_SAMPLE_RATE,
+        channels: 1,
+        audio_path: audio_path.to_string_lossy().into_owned(),
+        cached,
+    })
 }
 
 fn transcribe_cached_inner<F>(
@@ -2317,5 +2385,36 @@ mod tests {
         assert_eq!(seam(&pieces[0], &pieces[1]), 57.5);
         // What nothing heard cannot be answered.
         assert!(stitched(range(0.0, 130.0), &pieces).is_none());
+    }
+
+    #[test]
+    fn extract_audio_clip_cached_enforces_limit_and_caches_without_whisper() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("tone.wav");
+        tone_where(&src, 1.0, |_| true);
+
+        let cache = DerivativeCache::new(dir.path());
+        let cancel = CancellationToken::new();
+
+        // Ranges longer than MAX_LISTEN_RANGE_SECONDS are rejected before extraction.
+        let too_long = TimeRange::new(0.0, MAX_LISTEN_RANGE_SECONDS + 1.0).expect("range");
+        assert!(
+            extract_audio_clip_cached(&src.to_string_lossy(), &cache, too_long, &cancel).is_err()
+        );
+
+        let r = TimeRange::new(0.0, 0.5).expect("range");
+        let first =
+            extract_audio_clip_cached(&src.to_string_lossy(), &cache, r, &cancel).expect("first");
+        assert!(!first.cached);
+        assert_eq!(first.sample_rate, TRANSCRIPTION_SAMPLE_RATE);
+        assert_eq!(first.channels, 1);
+        let bytes = fs::read(&first.audio_path).expect("read cached wav");
+        assert!(bytes.starts_with(b"RIFF"));
+        assert_eq!(&bytes[8..12], b"WAVE");
+
+        let second =
+            extract_audio_clip_cached(&src.to_string_lossy(), &cache, r, &cancel).expect("second");
+        assert!(second.cached);
+        assert_eq!(second.audio_path, first.audio_path);
     }
 }

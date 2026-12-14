@@ -509,6 +509,50 @@ fn inline_image(object: &mut Value) -> Result<(), McpError> {
     inline_image_bytes(object, &data, media_type)
 }
 
+/// Inline already-encoded audio `bytes` of `media_type` into `object` as `audioBase64`.
+pub(super) fn inline_audio_bytes(
+    object: &mut Value,
+    bytes: &[u8],
+    media_type: &str,
+) -> Result<(), McpError> {
+    if bytes.len() > MAX_INLINE_ARTIFACT_BYTES {
+        return Err(McpError::new(
+            McpCode::ResultTooLarge,
+            format!("inline audio artifact exceeds {MAX_INLINE_ARTIFACT_BYTES} bytes"),
+        ));
+    }
+    object["audioBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+    object["mediaType"] = json!(media_type);
+    Ok(())
+}
+
+/// Inline the audio file at `object.path` as `audioBase64`, with its `mediaType`.
+pub(super) fn inline_audio(object: &mut Value) -> Result<(), McpError> {
+    let path = object
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| McpError::new(McpCode::HandlerFailed, "artifact path is missing"))?
+        .to_owned();
+    let media_type = match Path::new(&path).extension().and_then(|ext| ext.to_str()) {
+        Some("wav") => "audio/wav",
+        _ => {
+            return Err(McpError::new(
+                McpCode::HandlerFailed,
+                format!("artifact is not a supported audio file: {path}"),
+            ))
+        }
+    };
+    let metadata = fs::metadata(&path).map_err(io_error)?;
+    if metadata.len() > MAX_INLINE_ARTIFACT_BYTES as u64 {
+        return Err(McpError::new(
+            McpCode::ResultTooLarge,
+            format!("inline audio artifact exceeds {MAX_INLINE_ARTIFACT_BYTES} bytes"),
+        ));
+    }
+    let data = fs::read(path).map_err(io_error)?;
+    inline_audio_bytes(object, &data, media_type)
+}
+
 fn io_error(error: io::Error) -> McpError {
     McpError::new(McpCode::HandlerFailed, error.to_string())
 }

@@ -896,6 +896,7 @@ fn omit_images(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             fields.remove("imageBase64");
+            fields.remove("audioBase64");
             for child in fields.values_mut() {
                 omit_images(child);
             }

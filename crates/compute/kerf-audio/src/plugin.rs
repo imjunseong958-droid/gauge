@@ -902,7 +902,8 @@ impl PluginInstance for AnalogPolySynth {
                     }
                     ScheduledMidiKind::PitchBend { value, .. } => {
                         // Standard ±2 semitones pitch wheel range.
-                        self.pitch_bend_ratio = 2.0f64.powf(f64::from(value.clamp(-1.0, 1.0)) * (2.0 / 12.0));
+                        self.pitch_bend_ratio =
+                            2.0f64.powf(f64::from(value.clamp(-1.0, 1.0)) * (2.0 / 12.0));
                     }
                     ScheduledMidiKind::Aftertouch {
                         pitch, pressure, ..
@@ -1190,7 +1191,8 @@ impl PluginInstance for FeltPiano {
                     } => {
                         let base_freq = midi_pitch_to_hz(pitch);
                         let eff = base_freq * self.pitch_bend_ratio;
-                        let pan = ((f64::from(pitch) - 60.0) / 36.0).clamp(-1.0, 1.0) * width * 0.65;
+                        let pan =
+                            ((f64::from(pitch) - 60.0) / 36.0).clamp(-1.0, 1.0) * width * 0.65;
                         let angle = 0.25 * PI * (pan + 1.0);
                         let (pan_r, pan_l) = angle.sin_cos();
                         self.voices.push(PianoVoice {
@@ -1231,16 +1233,8 @@ impl PluginInstance for FeltPiano {
                         for v in &mut self.voices {
                             let eff = v.base_freq * v.tuning_ratio * self.pitch_bend_ratio;
                             v.p1.retune(eff, decay_s, inv_sr);
-                            v.p2.retune(
-                                2.0 * eff * 1.0006,
-                                decay_s * (0.45 - 0.25 * damp),
-                                inv_sr,
-                            );
-                            v.p3.retune(
-                                3.0 * eff * 1.0018,
-                                decay_s * (0.18 - 0.10 * damp),
-                                inv_sr,
-                            );
+                            v.p2.retune(2.0 * eff * 1.0006, decay_s * (0.45 - 0.25 * damp), inv_sr);
+                            v.p3.retune(3.0 * eff * 1.0018, decay_s * (0.18 - 0.10 * damp), inv_sr);
                         }
                     }
                     ScheduledMidiKind::NoteExpression {

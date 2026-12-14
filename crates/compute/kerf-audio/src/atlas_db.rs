@@ -99,8 +99,7 @@ impl SoundAtlasIndex {
                 cached_min_radius_eps: 0.0,
             });
         }
-        let bytes =
-            fs::read(path).map_err(|e| format!("reading atlas {}: {e}", path.display()))?;
+        let bytes = fs::read(path).map_err(|e| format!("reading atlas {}: {e}", path.display()))?;
         if bytes.starts_with(BINARY_MAGIC) {
             Self::decode_binary(&bytes)
         } else {
@@ -607,12 +606,8 @@ fn build_archetype_clusters_with_assignments(
         let mf = &feats[farthest_idx];
         let merb = &entries[farthest_idx].fingerprint.erb_spectrum;
         for i in 0..entries.len() {
-            let d = feature_and_w1_distance(
-                &feats[i],
-                &entries[i].fingerprint.erb_spectrum,
-                mf,
-                merb,
-            );
+            let d =
+                feature_and_w1_distance(&feats[i], &entries[i].fingerprint.erb_spectrum, mf, merb);
             if d < dist_to_nearest[i] {
                 dist_to_nearest[i] = d;
                 assignment[i] = new_cluster;
@@ -834,7 +829,10 @@ mod tests {
         reloaded.refresh_archetypes(3, 0.05);
         reloaded.save(&bin_path).expect("save binary KATL1");
         let from_bin = SoundAtlasIndex::load_or_empty(&bin_path).expect("load binary KATL1");
-        assert_eq!(reloaded, from_bin, "KATL1 binary format must round-trip losslessly");
+        assert_eq!(
+            reloaded, from_bin,
+            "KATL1 binary format must round-trip losslessly"
+        );
 
         // Hierarchical $\varepsilon$-net clustering groups into compact Level-0 archetypes.
         let entries = reloaded.entries();

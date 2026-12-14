@@ -1400,6 +1400,12 @@ fn loaded(path: &str) -> std::result::Result<Arc<super::gltf::Read>, String> {
 pub(in crate::draw) fn check(clip: &Clip) -> std::result::Result<(), String> {
     match file_of(clip) {
         Some(path) => {
+            if super::volume::loaded_volume(&path)
+                .map_err(|why| format!("`{path}` cannot be read: {why}"))?
+                .is_some()
+            {
+                return Ok(());
+            }
             let read = loaded(&path).map_err(|why| format!("`{path}` cannot be read: {why}"))?;
             match animation_of(clip, &read) {
                 Some(Err(why)) => Err(format!("`{path}` {why}")),
@@ -2543,6 +2549,13 @@ fn draw_inner(
     want_normals: bool,
     ink: Option<(f32, [f32; 4])>,
 ) -> (Image, Vec<f32>, Within, Option<Image>) {
+    if let Some(path) = file_of(&plan.clip)
+        && let Ok(Some(archive)) = super::volume::loaded_volume(&path)
+    {
+        let (img, depth, within) =
+            super::volume::draw_volume(scene, plan, placement, (w, h), shade, &archive);
+        return (img, depth, within, None);
+    }
     let (mesh, space, points) = at_moment(scene, plan, placement);
     // The ways are square to each other, so a side faces along each by its length less.
     let ways = [space.x, space.y, space.z];

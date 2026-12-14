@@ -1,12 +1,15 @@
 //! Temporal checkpoint caches ([`WorldTimeline`], [`SurfaceTimeline`]) enabling bit-identical
 //! random-access scrubbing and causal edit invalidation over stateful physics simulations.
 
+use crate::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
 use crate::obstacle::{project_obstacles, SurfaceObstacle};
 use crate::solver::{interpolate_state, step_world};
 use crate::surface::{solve_surface_step_pcg, SurfaceMeshSpec, SurfaceState};
-use crate::world::{WorldSpec, WorldState};
+use crate::world::{Collider, WorldSpec, WorldState};
 use kerf_model::{Time, TimeWarp};
-use kerf_oracle::{OracleError, OracleResult};
+use kerf_oracle::{
+    LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext, OracleError, OracleResult,
+};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Deterministic random-access timeline over a [`WorldSpec`] backed by periodic state checkpoints.
@@ -206,8 +209,20 @@ impl SurfaceStepDrive {
     }
 }
 
-/// Deterministic random-access timeline over a DEC variational [`SurfaceMeshSpec`] backed by
-/// periodic state checkpoints and exact [`solve_surface_step_pcg`] integration.
+/// Contact resolution strategy used by [`SurfaceTimeline`] against rigid obstacles.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SurfaceContactMode {
+    /// Post-step swept-face PBD projection (default; fastest, bit-identical with legacy timelines).
+    #[default]
+    Projection,
+    /// Intersection-free Incremental Potential Contact ($C^2$ log-barrier + CCD + L-BFGS)
+    /// solved variatonally inside each tick for sphere/plane obstacles, with swept projection
+    /// fallback for box/triangle-mesh obstacles.
+    Ipc(IpcConfig),
+}
+
+/// Deterministic random-access timeline over a [`SurfaceMeshSpec`] backed by periodic state
+/// checkpoints and exact [`solve_surface_step_pcg`] or IPC+L-BFGS integration.
 ///
 /// Seeking to any [`Time`] finds the nearest cached checkpoint at or before the clip-local tick
 /// (`time - spawn_flicks`), replays deterministically from there, and linearly interpolates free
@@ -234,6 +249,7 @@ pub struct SurfaceTimeline {
     /// Whether `obstacles` is given tick by tick as it is needed ([`Self::push_obstacles`]), in
     /// place of its last entry holding for every later tick.
     obstacles_streamed: bool,
+    contact_mode: SurfaceContactMode,
 }
 
 impl SurfaceTimeline {
@@ -297,7 +313,14 @@ impl SurfaceTimeline {
             pins_move: false,
             obstacles: Vec::new(),
             obstacles_streamed: false,
+            contact_mode: SurfaceContactMode::Projection,
         })
+    }
+
+    /// Select the obstacle contact resolution strategy (`Projection` or `Ipc`).
+    pub fn with_contact_mode(mut self, mode: SurfaceContactMode) -> Self {
+        self.contact_mode = mode;
+        self
     }
 
     /// Keep the free vertices out of rigid shapes: entry `k` holds the obstacles, in the
@@ -426,11 +449,126 @@ impl SurfaceTimeline {
             return false;
         };
         let old = state.positions.clone();
-        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol).is_err() {
-            return false;
+        match self.contact_mode {
+            SurfaceContactMode::Projection => {
+                if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol).is_err()
+                {
+                    return false;
+                }
+                project_obstacles(&self.spec, &old, state, now, before);
+                true
+            }
+            SurfaceContactMode::Ipc(ipc_cfg) => {
+                let mut ipc_obs = Vec::new();
+                let mut residual_now = Vec::new();
+                let mut residual_before = Vec::new();
+                for (idx, obs) in now.iter().enumerate() {
+                    if !obs.active {
+                        continue;
+                    }
+                    match &obs.collider {
+                        Collider::Sphere { radius } => {
+                            ipc_obs.push(IpcObstacle::Sphere {
+                                center: obs.trans,
+                                radius: *radius + obs.margin,
+                            });
+                        }
+                        Collider::Plane { normal, offset } => {
+                            let rot_n = [
+                                obs.rot[0][0] * normal[0]
+                                    + obs.rot[0][1] * normal[1]
+                                    + obs.rot[0][2] * normal[2],
+                                obs.rot[1][0] * normal[0]
+                                    + obs.rot[1][1] * normal[1]
+                                    + obs.rot[1][2] * normal[2],
+                                obs.rot[2][0] * normal[0]
+                                    + obs.rot[2][1] * normal[1]
+                                    + obs.rot[2][2] * normal[2],
+                            ];
+                            let local_p =
+                                [normal[0] * offset, normal[1] * offset, normal[2] * offset];
+                            let world_p = [
+                                obs.rot[0][0] * local_p[0]
+                                    + obs.rot[0][1] * local_p[1]
+                                    + obs.rot[0][2] * local_p[2]
+                                    + obs.trans[0]
+                                    + rot_n[0] * obs.margin,
+                                obs.rot[1][0] * local_p[0]
+                                    + obs.rot[1][1] * local_p[1]
+                                    + obs.rot[1][2] * local_p[2]
+                                    + obs.trans[1]
+                                    + rot_n[1] * obs.margin,
+                                obs.rot[2][0] * local_p[0]
+                                    + obs.rot[2][1] * local_p[1]
+                                    + obs.rot[2][2] * local_p[2]
+                                    + obs.trans[2]
+                                    + rot_n[2] * obs.margin,
+                            ];
+                            ipc_obs.push(IpcObstacle::Plane {
+                                point: world_p,
+                                normal: rot_n,
+                            });
+                        }
+                        Collider::Box { .. } | Collider::TriangleMesh(_) => {
+                            residual_now.push(obs.clone());
+                            if let Some(prev) = before.get(idx) {
+                                residual_before.push(prev.clone());
+                            }
+                        }
+                    }
+                }
+                if ipc_obs.is_empty() && !ipc_cfg.enable_self_collision {
+                    if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    project_obstacles(&self.spec, &old, state, now, before);
+                    return true;
+                }
+                let dt = Time::from_flicks(self.spec.step_flicks.max(1)).seconds();
+                let optimizer = LbfgsPhysicsOptimizer::default();
+                let opt_cfg = OptimizeConfig {
+                    max_iters: self.max_iters.clamp(16, 64),
+                    grad_tol: self.grad_tol.max(1e-4),
+                    require_monotone_descent: true,
+                };
+                match step_surface_ipc(
+                    &self.spec,
+                    state,
+                    dt,
+                    &ipc_obs,
+                    ipc_cfg,
+                    &optimizer,
+                    &opt_cfg,
+                    &OracleContext::default(),
+                ) {
+                    Ok((next, _)) => {
+                        *state = next;
+                        if !residual_now.is_empty() {
+                            project_obstacles(
+                                &self.spec,
+                                &old,
+                                state,
+                                &residual_now,
+                                &residual_before,
+                            );
+                        }
+                        true
+                    }
+                    Err(_) => {
+                        // Safe deterministic fallback if initial geometry already starts interpenetrated.
+                        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        project_obstacles(&self.spec, &old, state, now, before);
+                        true
+                    }
+                }
+            }
         }
-        project_obstacles(&self.spec, &old, state, now, before);
-        true
     }
 
     /// Override the per-tick PCG iteration cap and gradient tolerance.

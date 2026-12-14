@@ -8,11 +8,16 @@ import unittest
 from pathlib import Path
 
 import kpy
-from kpy.sim import build_fluid_request, build_fracture_request, build_ipc_request
+from kpy.sim import (
+    build_fluid_request,
+    build_fracture_request,
+    build_inverse_design_request,
+    build_ipc_request,
+)
 
 
 class TestSimSpecs(unittest.TestCase):
-    def test_build_fracture_ipc_and_fluid_requests(self) -> None:
+    def test_build_fracture_ipc_fluid_and_inverse_design_requests(self) -> None:
         shards = kpy.Geo.box(size=(1.2, 1.2, 1.2)).voronoi_fracture(count=4, seed=3)
         req = build_fracture_request(
             shards,
@@ -43,6 +48,16 @@ class TestSimSpecs(unittest.TestCase):
         self.assertEqual(fluid_req["solver"], "smoke_fluid")
         self.assertEqual(fluid_req["dims"], [16, 24, 16])
         self.assertEqual(fluid_req["render"]["width"], 64)
+
+        inv_req = build_inverse_design_request(
+            kpy.Geo.box(size=(1.0, 1.0, 1.0)),
+            "vec4(P.x * p3 + p0, P.y * p4 + p1, P.z * p5 + p2, 1.0)",
+            optimize_params=(0, 1, 2, 3, 4, 5),
+            target_centroid=(0.25, 1.0, -0.15),
+            physics=kpy.InversePhysics(gravity=(0.0, -9.81, 0.0), anchor_stiffness=50.0),
+        )
+        self.assertEqual(inv_req["op"], "inverse_design")
+        self.assertEqual(inv_req["physics"]["anchor_stiffness"], 50.0)
 
     def test_sim_report_from_json(self) -> None:
         rep = kpy.SimReport.from_json(

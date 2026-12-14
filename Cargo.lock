@@ -3898,6 +3898,7 @@ name = "kerf-kernel"
 version = "0.1.8"
 dependencies = [
  "kerf-geom",
+ "rayon",
 ]
 
 [[package]]

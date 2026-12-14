@@ -471,3 +471,161 @@ def simulate_fluid(
         spec_path = Path(tmp_s) / "sim.json"
         spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
         return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+
+
+@dataclass(frozen=True)
+class LandmarkTarget:
+    """Per-vertex target landmark constraint for differentiable inverse asset design."""
+
+    vertex: int
+    target: Vec3
+    weight: float = 1.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "vertex": int(self.vertex),
+            "target": _vec3(self.target),
+            "weight": float(self.weight),
+        }
+
+
+@dataclass(frozen=True)
+class InversePhysics:
+    """Optional inner elastic equilibrium stage coupled via Implicit Function Theorem Adjoint."""
+
+    gravity: Vec3 = (0.0, -9.81, 0.0)
+    anchor_stiffness: float = 50.0
+    edge_stiffness: float = 15.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "gravity": _vec3(self.gravity),
+            "anchor_stiffness": float(self.anchor_stiffness),
+            "edge_stiffness": float(self.edge_stiffness),
+        }
+
+
+@dataclass(frozen=True)
+class InverseDesignReport:
+    """Result of Bi-Level Differentiable 4D Inverse Design (`optimize_wrangle_design`)."""
+
+    name: str
+    point_count: int
+    optimized_param_indices: tuple[int, ...]
+    optimized_params: tuple[float, ...]
+    initial_loss: float
+    final_loss: float
+    grad_norm: float
+    iterations: int
+    converged: bool
+    used_implicit_adjoint: bool
+    final_centroid: tuple[float, float, float]
+    final_rms_extent: tuple[float, float, float]
+    usd_out: Path | None
+    usd_bytes: int
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> InverseDesignReport:
+        usd_raw = data.get("usd_out")
+        c = data.get("final_centroid", [0.0, 0.0, 0.0])
+        r = data.get("final_rms_extent", [0.0, 0.0, 0.0])
+        return cls(
+            name=str(data.get("name", "")),
+            point_count=int(data.get("point_count", 0)),
+            optimized_param_indices=tuple(int(i) for i in data.get("optimized_param_indices", ())),
+            optimized_params=tuple(float(v) for v in data.get("optimized_params", ())),
+            initial_loss=float(data.get("initial_loss", 0.0)),
+            final_loss=float(data.get("final_loss", 0.0)),
+            grad_norm=float(data.get("grad_norm", 0.0)),
+            iterations=int(data.get("iterations", 0)),
+            converged=bool(data.get("converged", False)),
+            used_implicit_adjoint=bool(data.get("used_implicit_adjoint", False)),
+            final_centroid=(float(c[0]), float(c[1]), float(c[2])),
+            final_rms_extent=(float(r[0]), float(r[1]), float(r[2])),
+            usd_out=Path(usd_raw) if usd_raw else None,
+            usd_bytes=int(data.get("usd_bytes", 0)),
+        )
+
+
+def build_inverse_design_request(
+    geo: Geo,
+    wrangle: str,
+    *,
+    init_params: Sequence[float] = (0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0),
+    optimize_params: Sequence[int] = (0, 1, 2),
+    target_centroid: Vec3 | None = None,
+    target_rms_extent: Vec3 | None = None,
+    landmarks: Sequence[LandmarkTarget] = (),
+    physics: InversePhysics | None = None,
+    regularization: float = 0.0,
+    max_iters: int = 40,
+    grad_tol: float = 1e-6,
+    usd_out: str | Path | None = None,
+    name: str = "inverse_design",
+) -> dict[str, Any]:
+    """Compile a declarative Bi-Level Differentiable 4D Inverse Design spec dict."""
+    padded = [0.0] * 8
+    for i, val in enumerate(init_params):
+        if i < 8:
+            padded[i] = float(val)
+    req: dict[str, Any] = {
+        "op": "inverse_design",
+        "name": str(name),
+        "graph": geo.to_graph_spec(),
+        "wrangle": str(wrangle),
+        "init_params": padded,
+        "optimize_params": [int(i) for i in optimize_params],
+        "landmarks": [lm.to_spec() for lm in landmarks],
+        "regularization": float(regularization),
+        "max_iters": int(max_iters),
+        "grad_tol": float(grad_tol),
+    }
+    if target_centroid is not None:
+        req["target_centroid"] = _vec3(target_centroid)
+    if target_rms_extent is not None:
+        req["target_rms_extent"] = _vec3(target_rms_extent)
+    if physics is not None:
+        req["physics"] = physics.to_spec()
+    if usd_out is not None:
+        u_path = Path(usd_out).resolve()
+        u_path.parent.mkdir(parents=True, exist_ok=True)
+        req["usd_out"] = str(u_path)
+    return req
+
+
+def optimize_wrangle_design(
+    geo: Geo,
+    wrangle: str,
+    *,
+    init_params: Sequence[float] = (0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0),
+    optimize_params: Sequence[int] = (0, 1, 2),
+    target_centroid: Vec3 | None = None,
+    target_rms_extent: Vec3 | None = None,
+    landmarks: Sequence[LandmarkTarget] = (),
+    physics: InversePhysics | None = None,
+    regularization: float = 0.0,
+    max_iters: int = 40,
+    grad_tol: float = 1e-6,
+    usd_out: str | Path | None = None,
+    name: str = "inverse_design",
+) -> InverseDesignReport:
+    """Optimize procedural Wrangle parameters via Forward-Mode Dual AD + IFT Adjoint + L-BFGS."""
+    req = build_inverse_design_request(
+        geo,
+        wrangle,
+        init_params=init_params,
+        optimize_params=optimize_params,
+        target_centroid=target_centroid,
+        target_rms_extent=target_rms_extent,
+        landmarks=landmarks,
+        physics=physics,
+        regularization=regularization,
+        max_iters=max_iters,
+        grad_tol=grad_tol,
+        usd_out=usd_out,
+        name=name,
+    )
+    with tempfile.TemporaryDirectory(prefix="kerf_inv_") as tmp_s:
+        spec_path = Path(tmp_s) / "inverse_design.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return InverseDesignReport.from_json(_run_scene_json(spec_path, "inverse_design"))

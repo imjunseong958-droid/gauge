@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 kerf-geom = { path = "../../core/kerf-geom" }
+rayon.workspace = true

@@ -3,6 +3,7 @@
 //! (`kerf scene`, `op: "project"`). Pure Rust with zero FFmpeg or GPU dependencies.
 
 pub mod geo_graph;
+pub mod inverse_design;
 pub mod picture;
 pub mod projection;
 mod resample;

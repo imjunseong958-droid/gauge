@@ -294,11 +294,22 @@ pub fn wrangle_param_jacobian(
         stage: 0,
         index: param_index,
     };
-    Ok(points
-        .iter()
-        .map(|pt| {
-            let d = program.eval_geometry_dual(pt, uniforms, seed);
-            [d[0].deriv, d[1].deriv, d[2].deriv, d[3].deriv]
-        })
-        .collect())
+    if points.len() >= 1024 {
+        use rayon::prelude::*;
+        Ok(points
+            .par_iter()
+            .map(|pt| {
+                let d = program.eval_geometry_dual(pt, uniforms, seed);
+                [d[0].deriv, d[1].deriv, d[2].deriv, d[3].deriv]
+            })
+            .collect())
+    } else {
+        Ok(points
+            .iter()
+            .map(|pt| {
+                let d = program.eval_geometry_dual(pt, uniforms, seed);
+                [d[0].deriv, d[1].deriv, d[2].deriv, d[3].deriv]
+            })
+            .collect())
+    }
 }

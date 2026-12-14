@@ -365,6 +365,295 @@ impl PhysicsOptimizer for BacktrackingGradientOptimizer {
     }
 }
 
+/// Deterministic Quasi-Newton Limited-Memory BFGS (Nocedal 1980) variational minimizer with
+/// Continuous Collision Detection (`max_feasible_step`) and Armijo monotone backtracking.
+///
+/// Exploits $O(m D)$ two-loop inverse-Hessian approximation over the last `history` secant pairs
+/// $(s_k, y_k)$ for superlinear convergence on stiff coupled elastic/IPC potentials while:
+/// - Holding pinned DOFs (`inv_mass[i] == 0.0`) bitwise invariant,
+/// - Enforcing strict collision-free feasibility via [`VariationalEnergy::max_feasible_step`],
+/// - Enforcing monotone Lyapunov descent $E(q_{k+1}) \le E(q_k)$ at every iteration, and
+/// - Resetting curvature history automatically if a direction is not strictly descending.
+#[derive(Clone, Copy, Debug)]
+pub struct LbfgsPhysicsOptimizer {
+    /// Number of curvature pairs `(s_k, y_k)` retained (`m >= 1`, default `8`).
+    pub history: usize,
+    pub armijo_c1: f64,
+    pub shrink: f64,
+    pub max_line_search: usize,
+}
+
+impl Default for LbfgsPhysicsOptimizer {
+    fn default() -> Self {
+        Self {
+            history: 8,
+            armijo_c1: 1e-4,
+            shrink: 0.5,
+            max_line_search: 28,
+        }
+    }
+}
+
+impl PhysicsOptimizer for LbfgsPhysicsOptimizer {
+    fn descriptor(&self) -> OracleDescriptor {
+        OracleDescriptor {
+            id: "kerf.zero_model.lbfgs_variational".to_owned(),
+            name: "L-BFGS CCD-Guarded Variational Optimizer".to_owned(),
+            kind: OracleBackendKind::ZeroModel,
+            deterministic: true,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    fn minimize(
+        &self,
+        state: &VariationalState,
+        energy: &dyn VariationalEnergy,
+        cfg: &OptimizeConfig,
+        ctx: &OracleContext,
+    ) -> OracleResult<OptimizeOutcome> {
+        if ctx.is_cancelled() {
+            return Err(OracleError::Cancelled);
+        }
+        validate_problem_inputs(state, cfg)?;
+        if self.history == 0
+            || !(self.armijo_c1.is_finite() && self.armijo_c1 >= 0.0 && self.armijo_c1 < 1.0)
+            || !(self.shrink.is_finite() && self.shrink > 0.0 && self.shrink < 1.0)
+        {
+            return Err(OracleError::InvalidInput(
+                "invalid LbfgsPhysicsOptimizer hyperparameters".to_owned(),
+            ));
+        }
+
+        let d = state.q.len();
+        let mut q = state.q.clone();
+        let mut eval = energy.evaluate(&q);
+        if !eval.energy.is_finite() || eval.residual_grad.len() != d {
+            return Err(OracleError::InvalidInput(
+                "non-finite initial energy or mismatched gradient dimension".to_owned(),
+            ));
+        }
+        let initial_energy = eval.energy;
+
+        let m = self.history.clamp(1, 32);
+        let mut s_hist: Vec<Vec<f64>> = Vec::with_capacity(m);
+        let mut y_hist: Vec<Vec<f64>> = Vec::with_capacity(m);
+        let mut rho_hist: Vec<f64> = Vec::with_capacity(m);
+        let mut alpha_buf = vec![0.0; m];
+
+        let mut g_free = vec![0.0; d];
+        let mut dir = vec![0.0; d];
+        let mut q_trial = vec![0.0; d];
+        let mut prev_q = vec![0.0; d];
+        let mut prev_g = vec![0.0; d];
+        let mut iters = 0usize;
+
+        while iters < cfg.max_iters {
+            if ctx.is_cancelled() {
+                return Err(OracleError::Cancelled);
+            }
+            let mut free_grad_sq = 0.0;
+            for i in 0..d {
+                if state.inv_mass[i] > 0.0 {
+                    let g = eval.residual_grad[i];
+                    if !g.is_finite() {
+                        return Err(OracleError::ConvergenceFailed(
+                            "non-finite gradient on free DOF".to_owned(),
+                        ));
+                    }
+                    g_free[i] = g;
+                    free_grad_sq += g * g;
+                } else {
+                    g_free[i] = 0.0;
+                }
+            }
+            let free_grad_norm = free_grad_sq.sqrt();
+            if free_grad_norm <= cfg.grad_tol {
+                return Ok(OptimizeOutcome {
+                    q,
+                    initial_energy,
+                    final_energy: eval.energy,
+                    grad_norm: free_grad_norm,
+                    iterations: iters,
+                    converged: true,
+                    fallback_used: false,
+                    source: self.descriptor(),
+                });
+            }
+
+            // Two-Loop Recursion for H_k * g_free.
+            dir.copy_from_slice(&g_free);
+            let hist_len = s_hist.len();
+            for j in (0..hist_len).rev() {
+                let s_j = &s_hist[j];
+                let y_j = &y_hist[j];
+                let mut dot_sd = 0.0;
+                for i in 0..d {
+                    dot_sd += s_j[i] * dir[i];
+                }
+                let a = rho_hist[j] * dot_sd;
+                alpha_buf[j] = a;
+                for i in 0..d {
+                    dir[i] -= a * y_j[i];
+                }
+            }
+
+            // Initial Hessian approximation H_k^0 = gamma * diag(inv_mass).
+            let gamma = if let (Some(s_last), Some(y_last)) = (s_hist.last(), y_hist.last()) {
+                let mut sy = 0.0;
+                let mut yy_m = 0.0;
+                for i in 0..d {
+                    let w = state.inv_mass[i];
+                    if w > 0.0 {
+                        sy += s_last[i] * y_last[i];
+                        yy_m += w * y_last[i] * y_last[i];
+                    }
+                }
+                if sy > 1e-24 && yy_m > 1e-24 {
+                    (sy / yy_m).clamp(1e-10, 1e6)
+                } else {
+                    (state.dt * state.dt).clamp(1e-10, 1.0)
+                }
+            } else {
+                (state.dt * state.dt).clamp(1e-10, 1.0)
+            };
+
+            for i in 0..d {
+                let w = state.inv_mass[i];
+                dir[i] = if w > 0.0 { gamma * w * dir[i] } else { 0.0 };
+            }
+
+            for j in 0..hist_len {
+                let s_j = &s_hist[j];
+                let y_j = &y_hist[j];
+                let mut dot_yd = 0.0;
+                for i in 0..d {
+                    dot_yd += y_j[i] * dir[i];
+                }
+                let beta = rho_hist[j] * dot_yd;
+                let coeff = alpha_buf[j] - beta;
+                for i in 0..d {
+                    dir[i] += s_j[i] * coeff;
+                }
+            }
+
+            // Negate to obtain descent direction p_k = -H_k * g_free.
+            let mut directional_deriv = 0.0;
+            for i in 0..d {
+                if state.inv_mass[i] > 0.0 {
+                    dir[i] = -dir[i];
+                    directional_deriv += g_free[i] * dir[i];
+                } else {
+                    dir[i] = 0.0;
+                }
+            }
+
+            // Curvature safeguard: if direction is not descending, reset L-BFGS history and fall back
+            // to mass-preconditioned steepest descent.
+            if !(directional_deriv.is_finite() && directional_deriv < 0.0) {
+                s_hist.clear();
+                y_hist.clear();
+                rho_hist.clear();
+                directional_deriv = 0.0;
+                let scale = (state.dt * state.dt).clamp(1e-10, 1.0);
+                for i in 0..d {
+                    let w = state.inv_mass[i];
+                    if w > 0.0 {
+                        dir[i] = -scale * w * g_free[i];
+                        directional_deriv += g_free[i] * dir[i];
+                    } else {
+                        dir[i] = 0.0;
+                    }
+                }
+            }
+
+            // Continuous Collision Detection feasibility cap before Armijo line search.
+            let ccd_frac = energy.max_feasible_step(&q, &dir);
+            if !(ccd_frac.is_finite() && ccd_frac > 0.0) {
+                break;
+            }
+            let mut alpha = ccd_frac.min(1.0);
+
+            let mut accepted = false;
+            for _ in 0..self.max_line_search {
+                if ctx.is_cancelled() {
+                    return Err(OracleError::Cancelled);
+                }
+                for i in 0..d {
+                    q_trial[i] = if state.inv_mass[i] > 0.0 {
+                        q[i] + alpha * dir[i]
+                    } else {
+                        q[i]
+                    };
+                }
+                let trial = energy.evaluate(&q_trial);
+                if trial.energy.is_finite()
+                    && trial.residual_grad.len() == d
+                    && trial.energy <= eval.energy + self.armijo_c1 * alpha * directional_deriv
+                {
+                    prev_q.copy_from_slice(&q);
+                    prev_g.copy_from_slice(&g_free);
+                    q.copy_from_slice(&q_trial);
+                    eval = trial;
+
+                    let mut s_k = vec![0.0; d];
+                    let mut y_k = vec![0.0; d];
+                    let mut sy = 0.0;
+                    let mut ss = 0.0;
+                    let mut yy = 0.0;
+                    for i in 0..d {
+                        if state.inv_mass[i] > 0.0 {
+                            let si = q[i] - prev_q[i];
+                            let yi = eval.residual_grad[i] - prev_g[i];
+                            s_k[i] = si;
+                            y_k[i] = yi;
+                            sy += si * yi;
+                            ss += si * si;
+                            yy += yi * yi;
+                        }
+                    }
+                    if sy.is_finite() && sy > 1e-12 * (ss * yy).sqrt().max(1e-24) {
+                        if s_hist.len() == m {
+                            s_hist.remove(0);
+                            y_hist.remove(0);
+                            rho_hist.remove(0);
+                        }
+                        s_hist.push(s_k);
+                        y_hist.push(y_k);
+                        rho_hist.push(1.0 / sy);
+                    }
+                    accepted = true;
+                    break;
+                }
+                alpha *= self.shrink;
+            }
+            if !accepted {
+                // One last retry with fresh steepest descent if L-BFGS history stalled line search.
+                if !s_hist.is_empty() {
+                    s_hist.clear();
+                    y_hist.clear();
+                    rho_hist.clear();
+                    continue;
+                }
+                break;
+            }
+            iters += 1;
+        }
+
+        let free_grad_norm = eval.free_grad_norm(&state.inv_mass);
+        Ok(OptimizeOutcome {
+            q,
+            initial_energy,
+            final_energy: eval.energy,
+            grad_norm: free_grad_norm,
+            iterations: iters,
+            converged: free_grad_norm <= cfg.grad_tol,
+            fallback_used: false,
+            source: self.descriptor(),
+        })
+    }
+}
+
 /// Wraps a fast neural/learned [`PhysicsOptimizer`] (such as a NeDO-class energy minimizer)
 /// with a deterministic analytical fallback and verifies:
 /// 1. Cooperative cancellation is propagated immediately (never swallowed by fallback).
@@ -622,4 +911,128 @@ pub fn solve_implicit_adjoint(
         residual_norm: res_norm,
         converged: res_norm <= target.max(1e-12),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ill-conditioned coupled anisotropic quadratic + quartic barrier potential:
+    /// $E(q) = \frac{1}{2} (q - q^*)^\top A (q - q^*)$ with condition number $\kappa = 200$
+    /// plus a hard wall at $q_0 > 0.0$ enforced via `max_feasible_step`.
+    struct StiffCoupledEnergy {
+        target: Vec<f64>,
+        wall_x0: Option<f64>,
+    }
+
+    impl VariationalEnergy for StiffCoupledEnergy {
+        fn evaluate(&self, q: &[f64]) -> EnergyEvaluation {
+            let mut e = 0.0;
+            let mut g = vec![0.0; q.len()];
+            // Anisotropic diagonal + tridiagonal coupling (condition number ~ 200).
+            for i in 0..q.len() {
+                let stiff = if i % 2 == 0 { 1.0 } else { 150.0 };
+                let d = q[i] - self.target[i];
+                e += 0.5 * stiff * d * d;
+                g[i] += stiff * d;
+                if i + 1 < q.len() {
+                    let diff = (q[i] - self.target[i]) - (q[i + 1] - self.target[i + 1]);
+                    let k = 25.0;
+                    e += 0.5 * k * diff * diff;
+                    g[i] += k * diff;
+                    g[i + 1] -= k * diff;
+                }
+            }
+            EnergyEvaluation {
+                energy: e,
+                residual_grad: g,
+            }
+        }
+
+        fn max_feasible_step(&self, q: &[f64], dq: &[f64]) -> f64 {
+            if let Some(wall) = self.wall_x0
+                && !q.is_empty()
+                && dq[0] < 0.0
+                && q[0] + dq[0] <= wall
+            {
+                let gap = (q[0] - wall).max(0.0);
+                return (0.8 * gap / (-dq[0])).clamp(0.0, 1.0);
+            }
+            1.0
+        }
+    }
+
+    #[test]
+    fn lbfgs_outperforms_gradient_descent_and_respects_pins_and_ccd() {
+        let energy = StiffCoupledEnergy {
+            target: vec![1.5, -0.8, 0.9, -1.2, 0.7, -0.5],
+            wall_x0: None,
+        };
+        let state = VariationalState {
+            q: vec![-2.0, 2.0, -1.5, 1.5, -1.0, 1.0],
+            q_tilde: vec![0.0; 6],
+            // Pin index 5 (`inv_mass == 0.0`) to verify bitwise invariance.
+            inv_mass: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+            dt: 0.1,
+        };
+        let cfg = OptimizeConfig {
+            max_iters: 200,
+            grad_tol: 1e-8,
+            require_monotone_descent: true,
+        };
+        let ctx = OracleContext::default();
+
+        let lbfgs_out = LbfgsPhysicsOptimizer::default()
+            .minimize(&state, &energy, &cfg, &ctx)
+            .expect("lbfgs minimize");
+        let gd_out = BacktrackingGradientOptimizer::default()
+            .minimize(&state, &energy, &cfg, &ctx)
+            .expect("gd minimize");
+
+        assert!(lbfgs_out.converged, "L-BFGS must converge: {lbfgs_out:?}");
+        assert!(
+            lbfgs_out.final_energy <= lbfgs_out.initial_energy,
+            "monotone energy decrease violated"
+        );
+        assert_eq!(
+            lbfgs_out.q[5].to_bits(),
+            state.q[5].to_bits(),
+            "pinned DOF must stay bitwise invariant"
+        );
+        assert!(
+            lbfgs_out.iterations < gd_out.iterations,
+            "L-BFGS ({} iters) should beat first-order GD ({} iters) on stiff coupled potential",
+            lbfgs_out.iterations,
+            gd_out.iterations
+        );
+
+        // Verify CCD feasibility guard keeps q[0] strictly > wall even when target is behind wall.
+        let ccd_energy = StiffCoupledEnergy {
+            target: vec![-5.0, 0.0],
+            wall_x0: Some(0.0),
+        };
+        let ccd_state = VariationalState {
+            q: vec![0.5, 1.0],
+            q_tilde: vec![0.0, 0.0],
+            inv_mass: vec![1.0, 1.0],
+            dt: 0.5,
+        };
+        let ccd_out = LbfgsPhysicsOptimizer::default()
+            .minimize(
+                &ccd_state,
+                &ccd_energy,
+                &OptimizeConfig {
+                    max_iters: 12,
+                    grad_tol: 1e-6,
+                    require_monotone_descent: true,
+                },
+                &ctx,
+            )
+            .expect("ccd minimize");
+        assert!(
+            ccd_out.q[0] > 0.0,
+            "CCD guard must prevent tunneling past wall at 0.0, got q[0]={}",
+            ccd_out.q[0]
+        );
+    }
 }

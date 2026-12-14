@@ -3882,6 +3882,8 @@ dependencies = [
 name = "kerf-interchange"
 version = "0.1.8"
 dependencies = [
+ "kerf-color",
+ "kerf-geom",
  "kerf-lang",
  "kerf-model",
  "roxmltree",
@@ -4300,6 +4302,7 @@ name = "kerf-world"
 version = "0.1.8"
 dependencies = [
  "kerf-geom",
+ "kerf-interchange",
  "kerf-kernel",
  "kerf-media",
  "kerf-raster",

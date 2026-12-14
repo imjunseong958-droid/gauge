@@ -48,10 +48,13 @@ class GeoReport:
     content_hash: str
     piece_count: int
     constraints: tuple[FractureConstraint, ...]
+    usd_out: Path | None = None
+    usd_bytes: int = 0
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> GeoReport:
         out_raw = data.get("out")
+        usd_raw = data.get("usd_out")
         constraints = tuple(
             FractureConstraint(
                 piece_a=int(c["piece_a"]),
@@ -75,6 +78,8 @@ class GeoReport:
             content_hash=str(data.get("content_hash", "")),
             piece_count=int(data.get("piece_count", 1)),
             constraints=constraints,
+            usd_out=Path(usd_raw) if usd_raw else None,
+            usd_bytes=int(data.get("usd_bytes", 0)),
         )
 
 
@@ -468,16 +473,52 @@ class Geo:
         *,
         mat: Material | str | tuple[float, float, float] | None = None,
         split_by: str | None = None,
+        usd_out: str | Path | None = None,
         constraints_out: str | Path | None = None,
         name: str = "geo",
     ) -> GeoReport:
-        """Evaluate the DAG natively in Rust and write binary `.glb` (plus optional constraints JSON)."""
+        """Evaluate the DAG natively in Rust and write binary `.glb` (plus optional `.usda` and constraints JSON)."""
         out_path = Path(path).resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         req: dict[str, Any] = {
             "op": "geo",
             "graph": self.to_graph_spec(),
             "out": str(out_path),
+            "name": str(name),
+        }
+        mat_spec = _material_dict(mat)
+        if mat_spec is not None:
+            req["material"] = mat_spec
+        if split_by is not None:
+            req["split_by"] = str(split_by)
+        if usd_out is not None:
+            u_path = Path(usd_out).resolve()
+            u_path.parent.mkdir(parents=True, exist_ok=True)
+            req["usd_out"] = str(u_path)
+        if constraints_out is not None:
+            req["constraints_out"] = str(Path(constraints_out).resolve())
+
+        with tempfile.TemporaryDirectory(prefix="kerf_geo_") as tmp_s:
+            spec_path = Path(tmp_s) / "geo.json"
+            spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+            return GeoReport.from_json(_run_scene_json(spec_path, "geo"))
+
+    def save_usd(
+        self,
+        path: str | Path,
+        *,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        split_by: str | None = None,
+        constraints_out: str | Path | None = None,
+        name: str = "geo",
+    ) -> GeoReport:
+        """Evaluate the DAG natively in Rust and write OpenUSD ASCII (`.usda`) preserving quad/n-gon topology, primvars, and `GeomSubset`s."""
+        usd_path = Path(path).resolve()
+        usd_path.parent.mkdir(parents=True, exist_ok=True)
+        req: dict[str, Any] = {
+            "op": "geo",
+            "graph": self.to_graph_spec(),
+            "usd_out": str(usd_path),
             "name": str(name),
         }
         mat_spec = _material_dict(mat)
@@ -492,6 +533,19 @@ class Geo:
             spec_path = Path(tmp_s) / "geo.json"
             spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
             return GeoReport.from_json(_run_scene_json(spec_path, "geo"))
+
+    def to_usda_text(
+        self,
+        *,
+        mat: Material | str | tuple[float, float, float] | None = None,
+        split_by: str | None = None,
+        name: str = "geo",
+    ) -> str:
+        """Evaluate the DAG and return the canonical OpenUSD ASCII (`#usda 1.0`) text."""
+        with tempfile.TemporaryDirectory(prefix="kerf_geo_") as tmp_s:
+            out_path = Path(tmp_s) / "out.usda"
+            self.save_usd(out_path, mat=mat, split_by=split_by, name=name)
+            return out_path.read_text(encoding="utf-8")
 
     def to_glb_bytes(
         self,

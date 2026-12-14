@@ -38,6 +38,24 @@ class TestGeoDagSpec(unittest.TestCase):
         self.assertEqual(scene._ops[0]["split_by"], "piece")
         self.assertEqual(scene._ops[0]["graph"]["nodes"][-1]["op"], "voronoi_fracture")
 
+    def test_geo_report_parses_usd_fields(self) -> None:
+        rep = kpy.GeoReport.from_json(
+            {
+                "usd_out": "/tmp/asset.usda",
+                "usd_bytes": 4096,
+                "point_count": 8,
+                "prim_count": 6,
+                "polygon_count": 6,
+                "watertight": True,
+                "euler_characteristic": 2,
+                "content_hash": "0123456789abcdef",
+                "piece_count": 1,
+                "constraints": [],
+            }
+        )
+        self.assertEqual(rep.usd_out, Path("/tmp/asset.usda"))
+        self.assertEqual(rep.usd_bytes, 4096)
+
 
 @unittest.skipUnless(os.environ.get("KERF_BIN"), "set KERF_BIN to run live engine Geo tests")
 class TestGeoLiveEngine(unittest.TestCase):
@@ -57,9 +75,13 @@ class TestGeoLiveEngine(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_s:
             out_glb = Path(tmp_s) / "asset.glb"
-            saved = asset.save(out_glb, split_by="piece")
+            out_usda = Path(tmp_s) / "asset.usda"
+            saved = asset.save(out_glb, usd_out=out_usda, split_by="piece")
             self.assertTrue(out_glb.is_file())
+            self.assertTrue(out_usda.is_file())
             self.assertGreater(saved.bytes, 1000)
+            self.assertGreater(saved.usd_bytes, 1000)
+            self.assertTrue(out_usda.read_text(encoding="utf-8").startswith("#usda 1.0"))
             doc = kpy.read_glb(out_glb)
             self.assertEqual(len(doc.meshes()), 4)
 

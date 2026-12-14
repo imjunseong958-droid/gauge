@@ -1,0 +1,1619 @@
+//! Pure-Rust OpenUSD ASCII (`.usda`) stage writer and mesh round-trip reader.
+//!
+//! Preserves Kerf's Houdini-style [`GeoTable`] cell complex losslessly into OpenUSD primitives:
+//! - Exact quad and n-gon polygon topology (`faceVertexCounts` + `faceVertexIndices`) without
+//!   destructive triangulation.
+//! - 4-class attributes mapped to USD `primvars:*` with exact interpolation semantics:
+//!   - `Point` → `vertex`
+//!   - `Vertex` (face corners) → `faceVarying`
+//!   - `Prim` (polygons) → `uniform`
+//!   - `Detail` → `constant`
+//! - `GeoTable::prim_groups` → child `UsdGeomSubset` prims (`elementType = "face"`), allowing
+//!   per-group shading (e.g. `inside` vs `outside` Voronoi fracture surfaces).
+//! - `PrimKind::Polyline` → `UsdGeomBasisCurves` (`type = "linear"`).
+//! - Rigid-body or keyframed animation → `xformOp:transform.timeSamples` using USD's row-vector
+//!   `matrix4d` convention ($p' = p M$).
+//! - `UsdShadeMaterial` (`UsdPreviewSurface`), `UsdGeomCamera`, and `UsdVolVolume`
+//!   (`OpenVDBAsset`) prims for film-pipeline handoff (Houdini Solaris, usdview, Maya, Blender).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use kerf_geom::geo::{AttrColumn, AttrValue, GeoTable, PrimKind};
+
+use crate::{InterchangeCode, InterchangeError};
+
+/// Stage vertical axis (`upAxis` metadata).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpAxis {
+    #[default]
+    Y,
+    Z,
+}
+
+impl UpAxis {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+}
+
+/// Subdivision scheme emitted on `UsdGeomMesh`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubdivisionScheme {
+    #[default]
+    None,
+    CatmullClark,
+    Loop,
+    Bilinear,
+}
+
+impl SubdivisionScheme {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::CatmullClark => "catmullClark",
+            Self::Loop => "loop",
+            Self::Bilinear => "bilinear",
+        }
+    }
+}
+
+/// Transform specification for `UsdGeomXformable` prims.
+///
+/// Matrices follow USD's row-vector convention ($p' = p M$), where translation sits in row 3
+/// (`m[3][0..3]`). Use [`UsdTransform::matrix_from_se3`] to convert position + quaternion directly.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum UsdTransform {
+    #[default]
+    Identity,
+    /// Static 4×4 row-vector transform (`matrix4d xformOp:transform`).
+    Matrix([[f64; 4]; 4]),
+    /// Static TRS stack (`translate`, `rotateXYZ` in degrees, `scale`).
+    Trs {
+        translate: [f64; 3],
+        rotate_xyz_deg: [f64; 3],
+        scale: [f64; 3],
+    },
+    /// Time-sampled 4×4 row-vector transforms (`(time_code, matrix4d)`).
+    TimeSampledMatrices(Vec<(f64, [[f64; 4]; 4])>),
+}
+
+impl UsdTransform {
+    /// Build a USD row-vector `matrix4d` from world translation `pos` and unit quaternion
+    /// `quat_xyzw = [qx, qy, qz, qw]`.
+    pub fn matrix_from_se3(pos: [f64; 3], quat_xyzw: [f64; 4]) -> [[f64; 4]; 4] {
+        let [mut x, mut y, mut z, mut w] = quat_xyzw;
+        let norm = (x * x + y * y + z * z + w * w).sqrt();
+        if norm > 1e-12 {
+            x /= norm;
+            y /= norm;
+            z /= norm;
+            w /= norm;
+        } else {
+            x = 0.0;
+            y = 0.0;
+            z = 0.0;
+            w = 1.0;
+        }
+        // Standard column-vector rotation matrix R:
+        let r00 = 1.0 - 2.0 * (y * y + z * z);
+        let r01 = 2.0 * (x * y - z * w);
+        let r02 = 2.0 * (x * z + y * w);
+        let r10 = 2.0 * (x * y + z * w);
+        let r11 = 1.0 - 2.0 * (x * x + z * z);
+        let r12 = 2.0 * (y * z - x * w);
+        let r20 = 2.0 * (x * z - y * w);
+        let r21 = 2.0 * (y * z + x * w);
+        let r22 = 1.0 - 2.0 * (x * x + y * y);
+        // USD uses row-vectors p' = p * M, so the linear 3x3 block is R^T and row 3 is translation.
+        [
+            [r00, r10, r20, 0.0],
+            [r01, r11, r21, 0.0],
+            [r02, r12, r22, 0.0],
+            [pos[0], pos[1], pos[2], 1.0],
+        ]
+    }
+}
+
+/// `UsdPreviewSurface` PBR material definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdMaterial {
+    pub name: String,
+    pub diffuse_color: [f64; 3],
+    pub roughness: f64,
+    pub metallic: f64,
+    pub emissive_color: Option<[f64; 3]>,
+    pub opacity: f64,
+    pub ior: f64,
+}
+
+impl Default for UsdMaterial {
+    fn default() -> Self {
+        Self {
+            name: "DefaultMaterial".to_owned(),
+            diffuse_color: [0.78, 0.78, 0.80],
+            roughness: 0.55,
+            metallic: 0.05,
+            emissive_color: None,
+            opacity: 1.0,
+            ior: 1.5,
+        }
+    }
+}
+
+/// `UsdGeomCamera` definition (millimeter filmback + focal length).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdCamera {
+    pub name: String,
+    pub focal_length_mm: f64,
+    pub horizontal_aperture_mm: f64,
+    pub vertical_aperture_mm: f64,
+    pub clipping_range: [f64; 2],
+    pub transform: UsdTransform,
+}
+
+impl Default for UsdCamera {
+    fn default() -> Self {
+        Self {
+            name: "Camera".to_owned(),
+            focal_length_mm: 35.0,
+            horizontal_aperture_mm: 36.0,
+            vertical_aperture_mm: 20.25,
+            clipping_range: [0.1, 10000.0],
+            transform: UsdTransform::Identity,
+        }
+    }
+}
+
+/// `UsdVolVolume` referencing an external OpenVDB sparse volume file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdVolume {
+    pub name: String,
+    pub file_path: String,
+    pub grid_name: String,
+    pub voxel_size: f64,
+    pub extent: [[f64; 3]; 2],
+    pub transform: UsdTransform,
+}
+
+/// `UsdGeomMesh` wrapper around a [`GeoTable`] plus USD shading/subdivision metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdMesh {
+    pub name: String,
+    pub geo: GeoTable,
+    pub subdivision_scheme: SubdivisionScheme,
+    pub transform: UsdTransform,
+    /// Optional SdfPath to a `UsdShadeMaterial`, e.g. `"/World/Materials/Concrete"`.
+    pub material_binding: Option<String>,
+    /// Optional per-`prim_group` material bindings emitted on each `UsdGeomSubset`.
+    pub subset_material_bindings: BTreeMap<String, String>,
+}
+
+impl UsdMesh {
+    /// Wrap a [`GeoTable`] as a `UsdGeomMesh` with identity transform and `none` subdivision.
+    pub fn from_geo(name: impl Into<String>, geo: GeoTable) -> Self {
+        Self {
+            name: name.into(),
+            geo,
+            subdivision_scheme: SubdivisionScheme::None,
+            transform: UsdTransform::Identity,
+            material_binding: None,
+            subset_material_bindings: BTreeMap::new(),
+        }
+    }
+}
+
+/// `UsdGeomBasisCurves` wrapper around polyline primitives in a [`GeoTable`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdCurves {
+    pub name: String,
+    pub geo: GeoTable,
+    pub default_width: f64,
+    pub transform: UsdTransform,
+    pub material_binding: Option<String>,
+}
+
+impl UsdCurves {
+    pub fn from_geo(name: impl Into<String>, geo: GeoTable) -> Self {
+        Self {
+            name: name.into(),
+            geo,
+            default_width: 0.01,
+            transform: UsdTransform::Identity,
+            material_binding: None,
+        }
+    }
+}
+
+/// `UsdGeomXform` container holding child prims and an optional static/animated transform.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsdXform {
+    pub name: String,
+    pub transform: UsdTransform,
+    pub material_binding: Option<String>,
+    pub children: Vec<UsdPrim>,
+}
+
+impl UsdXform {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transform: UsdTransform::Identity,
+            material_binding: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+/// Any scene-graph prim inside a [`UsdStage`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsdPrim {
+    Xform(UsdXform),
+    Mesh(UsdMesh),
+    Curves(UsdCurves),
+    Camera(UsdCamera),
+    Volume(UsdVolume),
+}
+
+/// Complete OpenUSD stage serialized to canonical ASCII `#usda 1.0`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdStage {
+    pub default_prim: String,
+    pub up_axis: UpAxis,
+    pub meters_per_unit: f64,
+    pub fps: f64,
+    pub start_frame: Option<f64>,
+    pub end_frame: Option<f64>,
+    pub doc: Option<String>,
+    pub materials: Vec<UsdMaterial>,
+    pub children: Vec<UsdPrim>,
+}
+
+impl Default for UsdStage {
+    fn default() -> Self {
+        Self::new("World")
+    }
+}
+
+impl UsdStage {
+    pub fn new(default_prim: impl Into<String>) -> Self {
+        Self {
+            default_prim: default_prim.into(),
+            up_axis: UpAxis::Y,
+            meters_per_unit: 1.0,
+            fps: 24.0,
+            start_frame: None,
+            end_frame: None,
+            doc: None,
+            materials: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+
+    /// Canonical SdfPath of a material defined in [`Self::materials`].
+    pub fn material_path(&self, material_name: &str) -> String {
+        format!(
+            "/{}/Materials/{}",
+            sanitize_ident(&self.default_prim),
+            sanitize_ident(material_name)
+        )
+    }
+}
+
+/// Sanitize a string into a valid OpenUSD SdfPath identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn sanitize_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().max(1));
+    for (i, ch) in raw.chars().enumerate() {
+        let ok = if i == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_'
+        };
+        if ok {
+            out.push(ch);
+        } else if i == 0 && ch.is_ascii_digit() {
+            out.push('_');
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "_prim".to_owned()
+    } else {
+        out
+    }
+}
+
+fn fmt_f64(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    let v = if v == 0.0 { 0.0 } else { v };
+    // Full round-trip precision without trailing noise on integers.
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn escape_usd_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_indent(out: &mut String, depth: usize) {
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
+}
+
+fn write_matrix4d(out: &mut String, m: &[[f64; 4]; 4]) {
+    out.push('(');
+    for (r, row) in m.iter().enumerate() {
+        if r > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "({}, {}, {}, {})",
+            fmt_f64(row[0]),
+            fmt_f64(row[1]),
+            fmt_f64(row[2]),
+            fmt_f64(row[3])
+        );
+    }
+    out.push(')');
+}
+
+fn write_transform(out: &mut String, xf: &UsdTransform, depth: usize) {
+    match xf {
+        UsdTransform::Identity => {}
+        UsdTransform::Matrix(m) => {
+            write_indent(out, depth);
+            out.push_str("matrix4d xformOp:transform = ");
+            write_matrix4d(out, m);
+            out.push('\n');
+            write_indent(out, depth);
+            out.push_str("uniform token[] xformOpOrder = [\"xformOp:transform\"]\n");
+        }
+        UsdTransform::Trs {
+            translate,
+            rotate_xyz_deg,
+            scale,
+        } => {
+            write_indent(out, depth);
+            let _ = writeln!(
+                out,
+                "double3 xformOp:translate = ({}, {}, {})",
+                fmt_f64(translate[0]),
+                fmt_f64(translate[1]),
+                fmt_f64(translate[2])
+            );
+            write_indent(out, depth);
+            let _ = writeln!(
+                out,
+                "float3 xformOp:rotateXYZ = ({}, {}, {})",
+                fmt_f64(rotate_xyz_deg[0]),
+                fmt_f64(rotate_xyz_deg[1]),
+                fmt_f64(rotate_xyz_deg[2])
+            );
+            write_indent(out, depth);
+            let _ = writeln!(
+                out,
+                "float3 xformOp:scale = ({}, {}, {})",
+                fmt_f64(scale[0]),
+                fmt_f64(scale[1]),
+                fmt_f64(scale[2])
+            );
+            write_indent(out, depth);
+            out.push_str(
+                "uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\", \"xformOp:scale\"]\n",
+            );
+        }
+        UsdTransform::TimeSampledMatrices(samples) => {
+            if samples.is_empty() {
+                return;
+            }
+            write_indent(out, depth);
+            out.push_str("matrix4d xformOp:transform.timeSamples = {\n");
+            for (frame, m) in samples {
+                write_indent(out, depth + 1);
+                let _ = write!(out, "{}: ", fmt_f64(*frame));
+                write_matrix4d(out, m);
+                out.push_str(",\n");
+            }
+            write_indent(out, depth);
+            out.push_str("}\n");
+            write_indent(out, depth);
+            out.push_str("uniform token[] xformOpOrder = [\"xformOp:transform\"]\n");
+        }
+    }
+}
+
+fn write_vec3_array(out: &mut String, pts: &[[f64; 3]]) {
+    out.push('[');
+    for (i, p) in pts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "({}, {}, {})",
+            fmt_f64(p[0]),
+            fmt_f64(p[1]),
+            fmt_f64(p[2])
+        );
+    }
+    out.push(']');
+}
+
+fn write_vec2_array(out: &mut String, pts: &[[f64; 2]]) {
+    out.push('[');
+    for (i, p) in pts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "({}, {})", fmt_f64(p[0]), fmt_f64(p[1]));
+    }
+    out.push(']');
+}
+
+fn write_vec4_array(out: &mut String, pts: &[[f64; 4]]) {
+    out.push('[');
+    for (i, p) in pts.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(
+            out,
+            "({}, {}, {}, {})",
+            fmt_f64(p[0]),
+            fmt_f64(p[1]),
+            fmt_f64(p[2]),
+            fmt_f64(p[3])
+        );
+    }
+    out.push(']');
+}
+
+fn write_f64_array(out: &mut String, vals: &[f64]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&fmt_f64(v));
+    }
+    out.push(']');
+}
+
+fn write_i64_array(out: &mut String, vals: &[i64]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn write_usize_array(out: &mut String, vals: &[usize]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn write_u32_array(out: &mut String, vals: &[u32]) {
+    out.push('[');
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(']');
+}
+
+fn write_primvar_column(
+    out: &mut String,
+    usd_name: &str,
+    col: &AttrColumn,
+    interpolation: &str,
+    depth: usize,
+) {
+    let type_name = match col {
+        AttrColumn::Float(_) => "float[]",
+        AttrColumn::Vec2(_) => "float2[]",
+        AttrColumn::Vec3(_) => "float3[]",
+        AttrColumn::Vec4(_) => "float4[]",
+        AttrColumn::Int(_) => "int[]",
+    };
+    write_indent(out, depth);
+    let _ = write!(out, "{type_name} primvars:{usd_name} = ");
+    match col {
+        AttrColumn::Float(v) => write_f64_array(out, v),
+        AttrColumn::Vec2(v) => write_vec2_array(out, v),
+        AttrColumn::Vec3(v) => write_vec3_array(out, v),
+        AttrColumn::Vec4(v) => write_vec4_array(out, v),
+        AttrColumn::Int(v) => write_i64_array(out, v),
+    }
+    let _ = writeln!(
+        out,
+        " (\n{}    interpolation = \"{interpolation}\"\n{})",
+        "    ".repeat(depth),
+        "    ".repeat(depth)
+    );
+}
+
+fn write_detail_primvar(out: &mut String, name: &str, val: AttrValue, depth: usize) {
+    let safe = sanitize_ident(name);
+    write_indent(out, depth);
+    match val {
+        AttrValue::Float(v) => {
+            let _ = write!(out, "float primvars:{safe} = {}", fmt_f64(v));
+        }
+        AttrValue::Vec2(v) => {
+            let _ = write!(
+                out,
+                "float2 primvars:{safe} = ({}, {})",
+                fmt_f64(v[0]),
+                fmt_f64(v[1])
+            );
+        }
+        AttrValue::Vec3(v) => {
+            let _ = write!(
+                out,
+                "float3 primvars:{safe} = ({}, {}, {})",
+                fmt_f64(v[0]),
+                fmt_f64(v[1]),
+                fmt_f64(v[2])
+            );
+        }
+        AttrValue::Vec4(v) => {
+            let _ = write!(
+                out,
+                "float4 primvars:{safe} = ({}, {}, {}, {})",
+                fmt_f64(v[0]),
+                fmt_f64(v[1]),
+                fmt_f64(v[2]),
+                fmt_f64(v[3])
+            );
+        }
+        AttrValue::Int(v) => {
+            let _ = write!(out, "int primvars:{safe} = {v}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        " (\n{}    interpolation = \"constant\"\n{})",
+        "    ".repeat(depth),
+        "    ".repeat(depth)
+    );
+}
+
+fn write_material(out: &mut String, root_ident: &str, mat: &UsdMaterial, depth: usize) {
+    let name = sanitize_ident(&mat.name);
+    let shader_path = format!("/{root_ident}/Materials/{name}/PBRShader");
+    write_indent(out, depth);
+    let _ = writeln!(out, "def Material \"{name}\"");
+    write_indent(out, depth);
+    out.push_str("{\n");
+    write_indent(out, depth + 1);
+    let _ = writeln!(
+        out,
+        "token outputs:surface.connect = <{shader_path}.outputs:surface>"
+    );
+    out.push('\n');
+    write_indent(out, depth + 1);
+    out.push_str("def Shader \"PBRShader\"\n");
+    write_indent(out, depth + 1);
+    out.push_str("{\n");
+    write_indent(out, depth + 2);
+    out.push_str("uniform token info:id = \"UsdPreviewSurface\"\n");
+    write_indent(out, depth + 2);
+    let _ = writeln!(
+        out,
+        "color3f inputs:diffuseColor = ({}, {}, {})",
+        fmt_f64(mat.diffuse_color[0]),
+        fmt_f64(mat.diffuse_color[1]),
+        fmt_f64(mat.diffuse_color[2])
+    );
+    write_indent(out, depth + 2);
+    let _ = writeln!(out, "float inputs:roughness = {}", fmt_f64(mat.roughness));
+    write_indent(out, depth + 2);
+    let _ = writeln!(out, "float inputs:metallic = {}", fmt_f64(mat.metallic));
+    if let Some(em) = mat.emissive_color {
+        write_indent(out, depth + 2);
+        let _ = writeln!(
+            out,
+            "color3f inputs:emissiveColor = ({}, {}, {})",
+            fmt_f64(em[0]),
+            fmt_f64(em[1]),
+            fmt_f64(em[2])
+        );
+    }
+    write_indent(out, depth + 2);
+    let _ = writeln!(out, "float inputs:opacity = {}", fmt_f64(mat.opacity));
+    write_indent(out, depth + 2);
+    let _ = writeln!(out, "float inputs:ior = {}", fmt_f64(mat.ior));
+    write_indent(out, depth + 2);
+    out.push_str("token outputs:surface\n");
+    write_indent(out, depth + 1);
+    out.push_str("}\n");
+    write_indent(out, depth);
+    out.push_str("}\n");
+}
+
+fn write_mesh(out: &mut String, mesh: &UsdMesh, depth: usize) {
+    let name = sanitize_ident(&mesh.name);
+    let geo = &mesh.geo;
+
+    // Collect polygon primitives (preserving exact quad/n-gon topology) and their mapping from
+    // GeoTable primitive index -> emitted USD face index.
+    let mut face_counts: Vec<usize> = Vec::new();
+    let mut face_indices: Vec<u32> = Vec::new();
+    let mut poly_prims: Vec<usize> = Vec::new();
+    let mut poly_vertex_slots: Vec<usize> = Vec::new();
+    let mut prim_to_face: Vec<Option<usize>> = vec![None; geo.prim_count()];
+
+    for prim_idx in 0..geo.prim_count() {
+        if geo.prim_kinds[prim_idx] != PrimKind::Polygon {
+            continue;
+        }
+        let start = geo.prim_offsets[prim_idx] as usize;
+        let end = geo.prim_offsets[prim_idx + 1] as usize;
+        if end < start + 3 {
+            continue;
+        }
+        let face_idx = face_counts.len();
+        prim_to_face[prim_idx] = Some(face_idx);
+        poly_prims.push(prim_idx);
+        face_counts.push(end - start);
+        for (offset, &pt_idx) in geo.vertices[start..end].iter().enumerate() {
+            face_indices.push(pt_idx);
+            poly_vertex_slots.push(start + offset);
+        }
+    }
+
+    write_indent(out, depth);
+    if mesh.material_binding.is_some() {
+        let _ = writeln!(out, "def Mesh \"{name}\" (");
+        write_indent(out, depth + 1);
+        out.push_str("prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
+        write_indent(out, depth);
+        out.push_str(")\n");
+    } else {
+        let _ = writeln!(out, "def Mesh \"{name}\"");
+    }
+    write_indent(out, depth);
+    out.push_str("{\n");
+
+    if let Some((lo, hi)) = geo.bounds() {
+        write_indent(out, depth + 1);
+        let _ = writeln!(
+            out,
+            "float3[] extent = [({}, {}, {}), ({}, {}, {})]",
+            fmt_f64(lo[0]),
+            fmt_f64(lo[1]),
+            fmt_f64(lo[2]),
+            fmt_f64(hi[0]),
+            fmt_f64(hi[1]),
+            fmt_f64(hi[2])
+        );
+    }
+
+    write_indent(out, depth + 1);
+    out.push_str("int[] faceVertexCounts = ");
+    write_usize_array(out, &face_counts);
+    out.push('\n');
+
+    write_indent(out, depth + 1);
+    out.push_str("int[] faceVertexIndices = ");
+    write_u32_array(out, &face_indices);
+    out.push('\n');
+
+    write_indent(out, depth + 1);
+    out.push_str("point3f[] points = ");
+    write_vec3_array(out, &geo.positions);
+    out.push('\n');
+
+    write_indent(out, depth + 1);
+    let _ = writeln!(
+        out,
+        "uniform token subdivisionScheme = \"{}\"",
+        mesh.subdivision_scheme.as_str()
+    );
+
+    // Normals: prefer face-varying (`vertex_attrs["N"]`) when present, else point (`point_attrs["N"]`).
+    if let Some(AttrColumn::Vec3(n_vert)) = geo.vertex_attrs.get("N") {
+        let gathered: Vec<[f64; 3]> = poly_vertex_slots
+            .iter()
+            .filter_map(|&slot| n_vert.get(slot).copied())
+            .collect();
+        if gathered.len() == face_indices.len() {
+            write_indent(out, depth + 1);
+            out.push_str("normal3f[] normals = ");
+            write_vec3_array(out, &gathered);
+            let _ = writeln!(
+                out,
+                " (\n{}    interpolation = \"faceVarying\"\n{})",
+                "    ".repeat(depth + 1),
+                "    ".repeat(depth + 1)
+            );
+        }
+    } else if let Some(AttrColumn::Vec3(n_pt)) = geo.point_attrs.get("N")
+        && n_pt.len() == geo.positions.len()
+    {
+        write_indent(out, depth + 1);
+        out.push_str("normal3f[] normals = ");
+        write_vec3_array(out, n_pt);
+        let _ = writeln!(
+            out,
+            " (\n{}    interpolation = \"vertex\"\n{})",
+            "    ".repeat(depth + 1),
+            "    ".repeat(depth + 1)
+        );
+    }
+
+    // UVs (`uv` or `st`) -> `texCoord2f[] primvars:st`
+    if let Some(AttrColumn::Vec2(uv_vert)) = geo
+        .vertex_attrs
+        .get("uv")
+        .or_else(|| geo.vertex_attrs.get("st"))
+    {
+        let gathered: Vec<[f64; 2]> = poly_vertex_slots
+            .iter()
+            .filter_map(|&slot| uv_vert.get(slot).copied())
+            .collect();
+        if gathered.len() == face_indices.len() {
+            write_indent(out, depth + 1);
+            out.push_str("texCoord2f[] primvars:st = ");
+            write_vec2_array(out, &gathered);
+            let _ = writeln!(
+                out,
+                " (\n{}    interpolation = \"faceVarying\"\n{})",
+                "    ".repeat(depth + 1),
+                "    ".repeat(depth + 1)
+            );
+        }
+    } else if let Some(AttrColumn::Vec2(uv_pt)) = geo
+        .point_attrs
+        .get("uv")
+        .or_else(|| geo.point_attrs.get("st"))
+        && uv_pt.len() == geo.positions.len()
+    {
+        write_indent(out, depth + 1);
+        out.push_str("texCoord2f[] primvars:st = ");
+        write_vec2_array(out, uv_pt);
+        let _ = writeln!(
+            out,
+            " (\n{}    interpolation = \"vertex\"\n{})",
+            "    ".repeat(depth + 1),
+            "    ".repeat(depth + 1)
+        );
+    }
+
+    // Display color (`Cd`) -> `color3f[] primvars:displayColor`
+    if let Some(AttrColumn::Vec3(cd_pt)) = geo.point_attrs.get("Cd") {
+        if cd_pt.len() == geo.positions.len() {
+            write_indent(out, depth + 1);
+            out.push_str("color3f[] primvars:displayColor = ");
+            write_vec3_array(out, cd_pt);
+            let _ = writeln!(
+                out,
+                " (\n{}    interpolation = \"vertex\"\n{})",
+                "    ".repeat(depth + 1),
+                "    ".repeat(depth + 1)
+            );
+        }
+    } else if let Some(AttrColumn::Vec3(cd_prim)) = geo.prim_attrs.get("Cd") {
+        let gathered: Vec<[f64; 3]> = poly_prims
+            .iter()
+            .filter_map(|&p| cd_prim.get(p).copied())
+            .collect();
+        if gathered.len() == face_counts.len() {
+            write_indent(out, depth + 1);
+            out.push_str("color3f[] primvars:displayColor = ");
+            write_vec3_array(out, &gathered);
+            let _ = writeln!(
+                out,
+                " (\n{}    interpolation = \"uniform\"\n{})",
+                "    ".repeat(depth + 1),
+                "    ".repeat(depth + 1)
+            );
+        }
+    }
+
+    // Remaining custom Point attributes -> `interpolation = "vertex"`
+    for (attr_name, col) in &geo.point_attrs {
+        if matches!(attr_name.as_str(), "N" | "uv" | "st" | "Cd") {
+            continue;
+        }
+        write_primvar_column(out, &sanitize_ident(attr_name), col, "vertex", depth + 1);
+    }
+
+    // Remaining custom Vertex attributes -> `interpolation = "faceVarying"`
+    for (attr_name, col) in &geo.vertex_attrs {
+        if matches!(attr_name.as_str(), "N" | "uv" | "st") {
+            continue;
+        }
+        if let Ok(gathered) = col.gather(&poly_vertex_slots) {
+            write_primvar_column(
+                out,
+                &sanitize_ident(attr_name),
+                &gathered,
+                "faceVarying",
+                depth + 1,
+            );
+        }
+    }
+
+    // Remaining custom Prim attributes -> `interpolation = "uniform"`
+    for (attr_name, col) in &geo.prim_attrs {
+        if attr_name == "Cd" {
+            continue;
+        }
+        if let Ok(gathered) = col.gather(&poly_prims) {
+            write_primvar_column(
+                out,
+                &sanitize_ident(attr_name),
+                &gathered,
+                "uniform",
+                depth + 1,
+            );
+        }
+    }
+
+    // Detail attributes -> `interpolation = "constant"`
+    for (attr_name, &val) in &geo.detail_attrs {
+        write_detail_primvar(out, attr_name, val, depth + 1);
+    }
+
+    if let Some(mat_path) = &mesh.material_binding {
+        write_indent(out, depth + 1);
+        let _ = writeln!(out, "rel material:binding = <{mat_path}>");
+    }
+
+    write_transform(out, &mesh.transform, depth + 1);
+
+    // Prim groups -> `UsdGeomSubset` children
+    for (group_name, mask) in &geo.prim_groups {
+        let mut subset_indices = Vec::new();
+        for (prim_idx, &member) in mask.iter().enumerate() {
+            if member && let Some(face_idx) = prim_to_face.get(prim_idx).copied().flatten() {
+                subset_indices.push(face_idx);
+            }
+        }
+        let g_ident = sanitize_ident(group_name);
+        let subset_mat = mesh.subset_material_bindings.get(group_name);
+        out.push('\n');
+        write_indent(out, depth + 1);
+        if subset_mat.is_some() {
+            let _ = writeln!(out, "def GeomSubset \"{g_ident}\" (");
+            write_indent(out, depth + 2);
+            out.push_str("prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
+            write_indent(out, depth + 1);
+            out.push_str(")\n");
+        } else {
+            let _ = writeln!(out, "def GeomSubset \"{g_ident}\"");
+        }
+        write_indent(out, depth + 1);
+        out.push_str("{\n");
+        write_indent(out, depth + 2);
+        out.push_str("uniform token elementType = \"face\"\n");
+        write_indent(out, depth + 2);
+        out.push_str("uniform token familyName = \"kerfGroup\"\n");
+        write_indent(out, depth + 2);
+        out.push_str("int[] indices = ");
+        write_usize_array(out, &subset_indices);
+        out.push('\n');
+        if let Some(mat_path) = subset_mat {
+            write_indent(out, depth + 2);
+            let _ = writeln!(out, "rel material:binding = <{mat_path}>");
+        }
+        write_indent(out, depth + 1);
+        out.push_str("}\n");
+    }
+
+    write_indent(out, depth);
+    out.push_str("}\n");
+}
+
+fn write_curves(out: &mut String, curves: &UsdCurves, depth: usize) {
+    let name = sanitize_ident(&curves.name);
+    let geo = &curves.geo;
+    let mut curve_counts: Vec<usize> = Vec::new();
+    let mut curve_points: Vec<[f64; 3]> = Vec::new();
+    let mut curve_widths: Vec<f64> = Vec::new();
+    let mut any_closed = false;
+
+    let width_col = match geo
+        .point_attrs
+        .get("width")
+        .or_else(|| geo.point_attrs.get("pscale"))
+    {
+        Some(AttrColumn::Float(v)) => Some(v),
+        _ => None,
+    };
+
+    for prim_idx in 0..geo.prim_count() {
+        let PrimKind::Polyline { closed } = geo.prim_kinds[prim_idx] else {
+            continue;
+        };
+        if closed {
+            any_closed = true;
+        }
+        let start = geo.prim_offsets[prim_idx] as usize;
+        let end = geo.prim_offsets[prim_idx + 1] as usize;
+        if end < start + 2 {
+            continue;
+        }
+        curve_counts.push(end - start);
+        for &pt_u32 in &geo.vertices[start..end] {
+            let pt = pt_u32 as usize;
+            if let Some(&pos) = geo.positions.get(pt) {
+                curve_points.push(pos);
+                let w = width_col
+                    .and_then(|c| c.get(pt).copied())
+                    .unwrap_or(curves.default_width);
+                curve_widths.push(w);
+            }
+        }
+    }
+
+    write_indent(out, depth);
+    if curves.material_binding.is_some() {
+        let _ = writeln!(out, "def BasisCurves \"{name}\" (");
+        write_indent(out, depth + 1);
+        out.push_str("prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
+        write_indent(out, depth);
+        out.push_str(")\n");
+    } else {
+        let _ = writeln!(out, "def BasisCurves \"{name}\"");
+    }
+    write_indent(out, depth);
+    out.push_str("{\n");
+    write_indent(out, depth + 1);
+    out.push_str("uniform token type = \"linear\"\n");
+    write_indent(out, depth + 1);
+    let wrap = if any_closed {
+        "periodic"
+    } else {
+        "nonperiodic"
+    };
+    let _ = writeln!(out, "uniform token wrap = \"{wrap}\"");
+    if let Some((lo, hi)) = geo.bounds() {
+        write_indent(out, depth + 1);
+        let _ = writeln!(
+            out,
+            "float3[] extent = [({}, {}, {}), ({}, {}, {})]",
+            fmt_f64(lo[0]),
+            fmt_f64(lo[1]),
+            fmt_f64(lo[2]),
+            fmt_f64(hi[0]),
+            fmt_f64(hi[1]),
+            fmt_f64(hi[2])
+        );
+    }
+    write_indent(out, depth + 1);
+    out.push_str("int[] curveVertexCounts = ");
+    write_usize_array(out, &curve_counts);
+    out.push('\n');
+    write_indent(out, depth + 1);
+    out.push_str("point3f[] points = ");
+    write_vec3_array(out, &curve_points);
+    out.push('\n');
+    write_indent(out, depth + 1);
+    out.push_str("float[] widths = ");
+    write_f64_array(out, &curve_widths);
+    let _ = writeln!(
+        out,
+        " (\n{}    interpolation = \"vertex\"\n{})",
+        "    ".repeat(depth + 1),
+        "    ".repeat(depth + 1)
+    );
+    if let Some(mat_path) = &curves.material_binding {
+        write_indent(out, depth + 1);
+        let _ = writeln!(out, "rel material:binding = <{mat_path}>");
+    }
+    write_transform(out, &curves.transform, depth + 1);
+    write_indent(out, depth);
+    out.push_str("}\n");
+}
+
+fn write_camera(out: &mut String, cam: &UsdCamera, depth: usize) {
+    let name = sanitize_ident(&cam.name);
+    write_indent(out, depth);
+    let _ = writeln!(out, "def Camera \"{name}\"");
+    write_indent(out, depth);
+    out.push_str("{\n");
+    write_indent(out, depth + 1);
+    let _ = writeln!(
+        out,
+        "float2 clippingRange = ({}, {})",
+        fmt_f64(cam.clipping_range[0]),
+        fmt_f64(cam.clipping_range[1])
+    );
+    write_indent(out, depth + 1);
+    let _ = writeln!(out, "float focalLength = {}", fmt_f64(cam.focal_length_mm));
+    write_indent(out, depth + 1);
+    let _ = writeln!(
+        out,
+        "float horizontalAperture = {}",
+        fmt_f64(cam.horizontal_aperture_mm)
+    );
+    write_indent(out, depth + 1);
+    let _ = writeln!(
+        out,
+        "float verticalAperture = {}",
+        fmt_f64(cam.vertical_aperture_mm)
+    );
+    write_transform(out, &cam.transform, depth + 1);
+    write_indent(out, depth);
+    out.push_str("}\n");
+}
+
+fn write_volume(out: &mut String, vol: &UsdVolume, parent_path: &str, depth: usize) {
+    let name = sanitize_ident(&vol.name);
+    let field_rel = format!("{parent_path}/{name}/field");
+    let grid = sanitize_ident(&vol.grid_name);
+    write_indent(out, depth);
+    let _ = writeln!(out, "def Volume \"{name}\"");
+    write_indent(out, depth);
+    out.push_str("{\n");
+    write_indent(out, depth + 1);
+    let _ = writeln!(
+        out,
+        "float3[] extent = [({}, {}, {}), ({}, {}, {})]",
+        fmt_f64(vol.extent[0][0]),
+        fmt_f64(vol.extent[0][1]),
+        fmt_f64(vol.extent[0][2]),
+        fmt_f64(vol.extent[1][0]),
+        fmt_f64(vol.extent[1][1]),
+        fmt_f64(vol.extent[1][2])
+    );
+    write_indent(out, depth + 1);
+    let _ = writeln!(out, "rel field:{grid} = <{field_rel}>");
+    write_indent(out, depth + 1);
+    let _ = writeln!(
+        out,
+        "custom double kerf:voxelSize = {}",
+        fmt_f64(vol.voxel_size)
+    );
+    write_transform(out, &vol.transform, depth + 1);
+    out.push('\n');
+    write_indent(out, depth + 1);
+    out.push_str("def OpenVDBAsset \"field\"\n");
+    write_indent(out, depth + 1);
+    out.push_str("{\n");
+    write_indent(out, depth + 2);
+    let _ = writeln!(
+        out,
+        "token fieldName = \"{}\"",
+        escape_usd_string(&vol.grid_name)
+    );
+    write_indent(out, depth + 2);
+    let _ = writeln!(out, "asset filePath = @{}@", vol.file_path);
+    write_indent(out, depth + 1);
+    out.push_str("}\n");
+    write_indent(out, depth);
+    out.push_str("}\n");
+}
+
+fn write_prim(out: &mut String, prim: &UsdPrim, parent_path: &str, depth: usize) {
+    match prim {
+        UsdPrim::Xform(xf) => {
+            let name = sanitize_ident(&xf.name);
+            let this_path = format!("{parent_path}/{name}");
+            write_indent(out, depth);
+            if xf.material_binding.is_some() {
+                let _ = writeln!(out, "def Xform \"{name}\" (");
+                write_indent(out, depth + 1);
+                out.push_str("prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
+                write_indent(out, depth);
+                out.push_str(")\n");
+            } else {
+                let _ = writeln!(out, "def Xform \"{name}\"");
+            }
+            write_indent(out, depth);
+            out.push_str("{\n");
+            if let Some(mat_path) = &xf.material_binding {
+                write_indent(out, depth + 1);
+                let _ = writeln!(out, "rel material:binding = <{mat_path}>");
+            }
+            write_transform(out, &xf.transform, depth + 1);
+            for child in &xf.children {
+                out.push('\n');
+                write_prim(out, child, &this_path, depth + 1);
+            }
+            write_indent(out, depth);
+            out.push_str("}\n");
+        }
+        UsdPrim::Mesh(mesh) => write_mesh(out, mesh, depth),
+        UsdPrim::Curves(curves) => write_curves(out, curves, depth),
+        UsdPrim::Camera(cam) => write_camera(out, cam, depth),
+        UsdPrim::Volume(vol) => write_volume(out, vol, parent_path, depth),
+    }
+}
+
+/// Serialize a [`UsdStage`] into canonical ASCII OpenUSD (`#usda 1.0`).
+pub fn write_usda(stage: &UsdStage) -> String {
+    let root = sanitize_ident(&stage.default_prim);
+    let mut out = String::with_capacity(4096);
+    out.push_str("#usda 1.0\n(\n");
+    let _ = writeln!(out, "    defaultPrim = \"{root}\"");
+    if let Some(doc) = &stage.doc {
+        let _ = writeln!(out, "    doc = \"{}\"", escape_usd_string(doc));
+    }
+    let _ = writeln!(out, "    framesPerSecond = {}", fmt_f64(stage.fps));
+    let _ = writeln!(
+        out,
+        "    metersPerUnit = {}",
+        fmt_f64(stage.meters_per_unit)
+    );
+    if let Some(start) = stage.start_frame {
+        let _ = writeln!(out, "    startTimeCode = {}", fmt_f64(start));
+    }
+    if let Some(end) = stage.end_frame {
+        let _ = writeln!(out, "    endTimeCode = {}", fmt_f64(end));
+    }
+    let _ = writeln!(out, "    timeCodesPerSecond = {}", fmt_f64(stage.fps));
+    let _ = writeln!(out, "    upAxis = \"{}\"", stage.up_axis.as_str());
+    out.push_str(")\n\n");
+
+    let root_path = format!("/{root}");
+    let _ = writeln!(out, "def Xform \"{root}\"");
+    out.push_str("{\n");
+
+    if !stage.materials.is_empty() {
+        out.push_str("    def Scope \"Materials\"\n    {\n");
+        for (i, mat) in stage.materials.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            write_material(&mut out, &root, mat, 2);
+        }
+        out.push_str("    }\n");
+    }
+
+    for child in &stage.children {
+        out.push('\n');
+        write_prim(&mut out, child, &root_path, 1);
+    }
+
+    out.push_str("}\n");
+    out
+}
+
+// --------------------------------------------------------------------------- Round-trip `.usda` parser
+
+fn err_invalid(msg: impl Into<String>) -> InterchangeError {
+    InterchangeError::new(InterchangeCode::InputInvalid, msg)
+}
+
+fn find_matching_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+        } else if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_quoted_after(s: &str) -> Option<(String, usize)> {
+    let q1 = s.find('"')?;
+    let rest = &s[q1 + 1..];
+    let q2 = rest.find('"')?;
+    Some((rest[..q2].to_owned(), q1 + 1 + q2 + 1))
+}
+
+fn parse_i64_list(inner: &str) -> Result<Vec<i64>, InterchangeError> {
+    let mut out = Vec::new();
+    for tok in inner.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v = t
+            .parse::<i64>()
+            .map_err(|e| err_invalid(format!("invalid integer `{t}` in usda array: {e}")))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_f64_list(inner: &str) -> Result<Vec<f64>, InterchangeError> {
+    let mut out = Vec::new();
+    for tok in inner.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let v = t
+            .parse::<f64>()
+            .map_err(|e| err_invalid(format!("invalid float `{t}` in usda array: {e}")))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn parse_tuple_list<const N: usize>(inner: &str) -> Result<Vec<[f64; N]>, InterchangeError> {
+    let mut out = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let end = find_matching_delim(bytes, i, b'(', b')')
+                .ok_or_else(|| err_invalid("unterminated tuple in usda array"))?;
+            let vals = parse_f64_list(&inner[i + 1..end])?;
+            if vals.len() != N {
+                return Err(err_invalid(format!(
+                    "expected {N}-tuple in usda array, got {}",
+                    vals.len()
+                )));
+            }
+            let mut arr = [0.0; N];
+            arr.copy_from_slice(&vals);
+            out.push(arr);
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_interpolation_meta(after_val: &str) -> (Option<String>, usize) {
+    let trimmed_start = after_val.len() - after_val.trim_start().len();
+    let rest = &after_val[trimmed_start..];
+    if !rest.starts_with('(') {
+        return (None, 0);
+    }
+    let Some(end) = find_matching_delim(rest.as_bytes(), 0, b'(', b')') else {
+        return (None, 0);
+    };
+    let meta = &rest[1..end];
+    let interp = meta
+        .find("interpolation")
+        .and_then(|pos| parse_quoted_after(&meta[pos..]).map(|(s, _)| s));
+    (interp, trimmed_start + end + 1)
+}
+
+fn parse_geom_subset(body: &str) -> Result<Vec<usize>, InterchangeError> {
+    let Some(idx_pos) = body.find("indices") else {
+        return Ok(Vec::new());
+    };
+    let rest = &body[idx_pos..];
+    let Some(eq) = rest.find('=') else {
+        return Ok(Vec::new());
+    };
+    let after_eq = &rest[eq + 1..];
+    let Some(lb) = after_eq.find('[') else {
+        return Ok(Vec::new());
+    };
+    let rb = find_matching_delim(after_eq.as_bytes(), lb, b'[', b']')
+        .ok_or_else(|| err_invalid("unterminated GeomSubset indices array"))?;
+    let ints = parse_i64_list(&after_eq[lb + 1..rb])?;
+    ints.into_iter()
+        .map(|v| usize::try_from(v).map_err(|_| err_invalid(format!("negative subset index {v}"))))
+        .collect()
+}
+
+fn parse_mesh_block(body: &str) -> Result<GeoTable, InterchangeError> {
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    let mut face_counts: Vec<usize> = Vec::new();
+    let mut face_indices: Vec<u32> = Vec::new();
+    let mut pending_attrs: Vec<(String, AttrColumn, String)> = Vec::new();
+    let mut pending_details: Vec<(String, AttrValue)> = Vec::new();
+    let mut subsets: Vec<(String, Vec<usize>)> = Vec::new();
+
+    // Walk top-level statements inside the Mesh `{ ... }` body.
+    let bytes = body.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        // Skip whitespace and line comments.
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] == b'#' {
+            while pos < bytes.len() && bytes[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+
+        let rest = &body[pos..];
+
+        // Nested `def GeomSubset "<name>" ... { ... }` (or any other nested `def ... { ... }`).
+        if rest.starts_with("def ") {
+            let Some(lb) = rest.find('{') else {
+                break;
+            };
+            let rb = find_matching_delim(rest.as_bytes(), lb, b'{', b'}')
+                .ok_or_else(|| err_invalid("unterminated nested def block in Mesh"))?;
+            let header = &rest[..lb];
+            if header.starts_with("def GeomSubset")
+                && let Some((gname, _)) = parse_quoted_after(header)
+            {
+                let indices = parse_geom_subset(&rest[lb + 1..rb])?;
+                subsets.push((gname, indices));
+            }
+            pos += rb + 1;
+            continue;
+        }
+
+        // Find end of statement (either array `[...]` + optional `(...)`, or line end).
+        let line_end = rest.find('\n').unwrap_or(rest.len());
+        let line = rest[..line_end].trim();
+        let Some(eq_rel) = rest.find('=') else {
+            pos += line_end.saturating_add(1);
+            continue;
+        };
+        if eq_rel > line_end {
+            pos += line_end.saturating_add(1);
+            continue;
+        }
+
+        let lhs = rest[..eq_rel].trim();
+        let mut lhs_parts = lhs.split_whitespace();
+        let Some(first_tok) = lhs_parts.next() else {
+            pos += line_end.saturating_add(1);
+            continue;
+        };
+        let (type_tok, attr_tok) = if first_tok == "uniform" || first_tok == "custom" {
+            let Some(t) = lhs_parts.next() else {
+                pos += line_end.saturating_add(1);
+                continue;
+            };
+            let Some(a) = lhs_parts.next() else {
+                pos += line_end.saturating_add(1);
+                continue;
+            };
+            (t, a)
+        } else if first_tok == "rel" {
+            pos += line_end.saturating_add(1);
+            continue;
+        } else {
+            let Some(a) = lhs_parts.next() else {
+                pos += line_end.saturating_add(1);
+                continue;
+            };
+            (first_tok, a)
+        };
+
+        let after_eq = &rest[eq_rel + 1..];
+        let after_eq_ws = after_eq.len() - after_eq.trim_start().len();
+        let val_start = eq_rel + 1 + after_eq_ws;
+        let val_rest = &rest[val_start..];
+
+        if val_rest.starts_with('[') {
+            let rb = find_matching_delim(val_rest.as_bytes(), 0, b'[', b']')
+                .ok_or_else(|| err_invalid(format!("unterminated array for `{attr_tok}`")))?;
+            let inner = &val_rest[1..rb];
+            let (interp, meta_consumed) = parse_interpolation_meta(&val_rest[rb + 1..]);
+            let interp = interp.unwrap_or_else(|| "vertex".to_owned());
+
+            match attr_tok {
+                "points" => {
+                    positions = parse_tuple_list::<3>(inner)?;
+                }
+                "faceVertexCounts" => {
+                    let ints = parse_i64_list(inner)?;
+                    face_counts = ints
+                        .into_iter()
+                        .map(|v| {
+                            usize::try_from(v)
+                                .map_err(|_| err_invalid(format!("negative face count {v}")))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                }
+                "faceVertexIndices" => {
+                    let ints = parse_i64_list(inner)?;
+                    face_indices = ints
+                        .into_iter()
+                        .map(|v| {
+                            u32::try_from(v)
+                                .map_err(|_| err_invalid(format!("invalid vertex index {v}")))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                }
+                "normals" => {
+                    let vals = parse_tuple_list::<3>(inner)?;
+                    pending_attrs.push(("N".to_owned(), AttrColumn::Vec3(vals), interp));
+                }
+                "primvars:st" => {
+                    let vals = parse_tuple_list::<2>(inner)?;
+                    pending_attrs.push(("uv".to_owned(), AttrColumn::Vec2(vals), interp));
+                }
+                "primvars:displayColor" => {
+                    let vals = parse_tuple_list::<3>(inner)?;
+                    pending_attrs.push(("Cd".to_owned(), AttrColumn::Vec3(vals), interp));
+                }
+                other if other.starts_with("primvars:") => {
+                    let name = other.trim_start_matches("primvars:").to_owned();
+                    let col = match type_tok {
+                        "float[]" | "double[]" => AttrColumn::Float(parse_f64_list(inner)?),
+                        "float2[]" | "double2[]" | "texCoord2f[]" => {
+                            AttrColumn::Vec2(parse_tuple_list::<2>(inner)?)
+                        }
+                        "float3[]" | "double3[]" | "color3f[]" | "normal3f[]" | "vector3f[]" => {
+                            AttrColumn::Vec3(parse_tuple_list::<3>(inner)?)
+                        }
+                        "float4[]" | "double4[]" | "quatf[]" => {
+                            AttrColumn::Vec4(parse_tuple_list::<4>(inner)?)
+                        }
+                        "int[]" => AttrColumn::Int(parse_i64_list(inner)?),
+                        _ => {
+                            pos += val_start + rb + 1 + meta_consumed;
+                            continue;
+                        }
+                    };
+                    pending_attrs.push((name, col, interp));
+                }
+                _ => {}
+            }
+            pos += val_start + rb + 1 + meta_consumed;
+        } else if attr_tok.starts_with("primvars:") {
+            // Constant (detail) scalar/tuple primvar.
+            let name = attr_tok.trim_start_matches("primvars:").to_owned();
+            let (val_str, val_end_rel) = if val_rest.starts_with('(') {
+                let rp = find_matching_delim(val_rest.as_bytes(), 0, b'(', b')')
+                    .ok_or_else(|| err_invalid(format!("unterminated tuple for `{attr_tok}`")))?;
+                (&val_rest[..=rp], rp + 1)
+            } else {
+                let end = val_rest
+                    .find(|c: char| c.is_whitespace() || c == '(')
+                    .unwrap_or(val_rest.len());
+                (&val_rest[..end], end)
+            };
+            let (_interp, meta_consumed) = parse_interpolation_meta(&val_rest[val_end_rel..]);
+            let maybe_val = match type_tok {
+                "float" | "double" => val_str.trim().parse::<f64>().ok().map(AttrValue::Float),
+                "int" => val_str.trim().parse::<i64>().ok().map(AttrValue::Int),
+                "float2" | "double2" => parse_f64_list(val_str.trim_matches(['(', ')']))
+                    .ok()
+                    .filter(|v| v.len() == 2)
+                    .map(|v| AttrValue::Vec2([v[0], v[1]])),
+                "float3" | "double3" => parse_f64_list(val_str.trim_matches(['(', ')']))
+                    .ok()
+                    .filter(|v| v.len() == 3)
+                    .map(|v| AttrValue::Vec3([v[0], v[1], v[2]])),
+                "float4" | "double4" => parse_f64_list(val_str.trim_matches(['(', ')']))
+                    .ok()
+                    .filter(|v| v.len() == 4)
+                    .map(|v| AttrValue::Vec4([v[0], v[1], v[2], v[3]])),
+                _ => None,
+            };
+            if let Some(v) = maybe_val {
+                pending_details.push((name, v));
+            }
+            pos += val_start + val_end_rel + meta_consumed;
+        } else {
+            let _ = line;
+            pos += line_end.saturating_add(1);
+        }
+    }
+
+    let mut geo = GeoTable::new();
+    for p in positions {
+        geo.add_point(p)
+            .map_err(|e| err_invalid(format!("invalid point in usda Mesh: {e}")))?;
+    }
+    let mut cursor = 0usize;
+    for count in face_counts {
+        if cursor + count > face_indices.len() {
+            return Err(err_invalid(
+                "faceVertexIndices shorter than sum of faceVertexCounts",
+            ));
+        }
+        geo.add_polygon(&face_indices[cursor..cursor + count])
+            .map_err(|e| err_invalid(format!("invalid polygon in usda Mesh: {e}")))?;
+        cursor += count;
+    }
+
+    for (name, col, interp) in pending_attrs {
+        let res = match interp.as_str() {
+            "vertex" | "varying" => geo.set_point_attr(name, col),
+            "faceVarying" => geo.set_vertex_attr(name, col),
+            "uniform" => geo.set_prim_attr(name, col),
+            _ => continue,
+        };
+        res.map_err(|e| err_invalid(format!("invalid primvar in usda Mesh: {e}")))?;
+    }
+
+    for (name, val) in pending_details {
+        geo.set_detail_attr(name, val)
+            .map_err(|e| err_invalid(format!("invalid detail primvar in usda Mesh: {e}")))?;
+    }
+
+    for (group_name, indices) in subsets {
+        let mut mask = vec![false; geo.prim_count()];
+        for idx in indices {
+            if idx < mask.len() {
+                mask[idx] = true;
+            }
+        }
+        geo.set_prim_group(group_name, mask)
+            .map_err(|e| err_invalid(format!("invalid GeomSubset in usda Mesh: {e}")))?;
+    }
+
+    geo.validate()
+        .map_err(|e| err_invalid(format!("parsed usda Mesh failed validation: {e}")))?;
+    Ok(geo)
+}
+
+/// Parse all `def Mesh "<name>"` prims from an ASCII `#usda 1.0` document back into [`GeoTable`]s.
+///
+/// Preserves exact quad/n-gon topology, point coordinates, normals, UVs, display colors, custom
+/// `primvars:*` across all 4 attribute classes, and `UsdGeomSubset` face groups.
+pub fn read_usda_meshes(text: &str) -> Result<Vec<(String, GeoTable)>, InterchangeError> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("#usda 1.0") {
+        return Err(err_invalid("expected `#usda 1.0` header"));
+    }
+    let mut meshes = Vec::new();
+    let mut search_pos = 0usize;
+    let needle = "def Mesh ";
+    while let Some(rel) = text[search_pos..].find(needle) {
+        let start = search_pos + rel;
+        let rest = &text[start..];
+        let Some((name, _)) = parse_quoted_after(rest) else {
+            return Err(err_invalid("missing quoted name after `def Mesh`"));
+        };
+        let Some(lb) = rest.find('{') else {
+            return Err(err_invalid(format!("missing `{{` for Mesh `{name}`")));
+        };
+        let rb = find_matching_delim(rest.as_bytes(), lb, b'{', b'}')
+            .ok_or_else(|| err_invalid(format!("unterminated `{{` for Mesh `{name}`")))?;
+        let geo = parse_mesh_block(&rest[lb + 1..rb])?;
+        meshes.push((name, geo));
+        search_pos = start + rb + 1;
+    }
+    Ok(meshes)
+}

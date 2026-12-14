@@ -1532,6 +1532,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../sdk/python/kpy/contract.py"),
     ),
     (
+        "kpy/env.py",
+        include_str!("../../../../sdk/python/kpy/env.py"),
+    ),
+    (
         "kpy/geo.py",
         include_str!("../../../../sdk/python/kpy/geo.py"),
     ),

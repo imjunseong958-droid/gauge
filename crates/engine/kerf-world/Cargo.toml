@@ -8,6 +8,7 @@ description = "Picture crops/masks, procedural glTF scene builder, and multi-fra
 
 [dependencies]
 kerf-color = { path = "../../core/kerf-color" }
+kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-geom = { path = "../../core/kerf-geom" }
 kerf-interchange = { path = "../../core/kerf-interchange" }
 kerf-kernel = { path = "../../compute/kerf-kernel" }

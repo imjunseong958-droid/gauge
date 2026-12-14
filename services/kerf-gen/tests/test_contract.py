@@ -297,7 +297,7 @@ project name="pack"
 sequence s1 rate=24 size=64x36 audio=48000
   track V1 video
     clip room gen=mesh@1 at=0f dur=6f role=shell
-      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa
+      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa
   track V2 video
     clip crate gen=mesh@1 at=0f dur=6f
       set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30

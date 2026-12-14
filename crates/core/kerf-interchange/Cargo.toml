@@ -10,13 +10,12 @@ description = "Project and film-pipeline interchange for Kerf: OpenTimelineIO, F
 kerf-color = { path = "../kerf-color" }
 kerf-geom = { path = "../kerf-geom" }
 kerf-model = { path = "../kerf-model" }
+roxmltree = "0.21"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
 [dev-dependencies]
 kerf-lang = { path = "../kerf-lang" }
-# The FCPXML the writer makes, read back as a tree.
-roxmltree = "0.21"
 tempfile.workspace = true
 
 [lints]

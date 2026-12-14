@@ -12,18 +12,23 @@ use std::path::{Path, PathBuf};
 use kerf_geom::geo::GeoTable;
 use kerf_geom::sop::FractureResult;
 use kerf_interchange::exr::write_exr;
+use kerf_interchange::urdf::read_urdf;
 use kerf_interchange::usd::{
-    write_usda, UsdMaterial, UsdMesh, UsdPrim, UsdStage, UsdTransform, UsdVolume, UsdXform,
+    write_usda, UsdCurves, UsdMaterial, UsdMesh, UsdPrim, UsdSkelAnimation, UsdSkelRoot,
+    UsdSkeleton, UsdStage, UsdTransform, UsdVolume, UsdXform,
 };
 use kerf_media::error::{EngineError, Result};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
 use kerf_oracle::{LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext};
+use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
 use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver};
+use kerf_sim::rod::{CosseratRod, CosseratRodConfig};
 use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
+use kerf_sim::world::Collider;
 use serde::{Deserialize, Serialize};
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
@@ -255,6 +260,110 @@ pub enum SimSolverSpec {
         #[serde(default)]
         kvdb_out: Option<PathBuf>,
     },
+    /// Unified $O(n)$ Featherstone ABA multi-body articulation & Active Ragdoll solver driven by
+    /// either an inline [`kerf_geom::skel::Skeleton`] or URDF XML, exporting OpenUSD `UsdSkel`
+    /// (`SkelRoot` + `Skeleton` + `SkelAnimation`) `.usda`.
+    Articulation {
+        #[serde(default)]
+        skeleton: Option<kerf_geom::skel::Skeleton>,
+        #[serde(default)]
+        urdf_xml: Option<String>,
+        #[serde(default)]
+        graph: Option<GeoGraphSpec>,
+        #[serde(default)]
+        initial_q: Vec<f64>,
+        #[serde(default)]
+        target_q: Vec<f64>,
+        #[serde(default = "default_pd_kp")]
+        kp: f64,
+        #[serde(default = "default_pd_kd")]
+        kd: f64,
+        #[serde(default = "default_pd_effort")]
+        max_effort: f64,
+        #[serde(default = "default_frames")]
+        frames: usize,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_articulation_substeps")]
+        substeps: usize,
+        #[serde(default = "default_gravity")]
+        gravity: [f64; 3],
+        #[serde(default)]
+        ground_y: Option<f64>,
+    },
+    /// 1D Cosserat Elastic Rod (stretch, shear, bend, twist) for cables, ropes, wires, and hair,
+    /// exporting `UsdGeomBasisCurves` `.usda`.
+    CosseratRod {
+        #[serde(default)]
+        points: Vec<[f64; 3]>,
+        #[serde(default = "default_rod_start")]
+        start: [f64; 3],
+        #[serde(default = "default_rod_end")]
+        end: [f64; 3],
+        #[serde(default = "default_rod_segments")]
+        segments: usize,
+        #[serde(default = "default_rod_radius")]
+        radius: f64,
+        #[serde(default = "default_rod_density")]
+        density: f64,
+        #[serde(default = "default_rod_stretch")]
+        stretch_compliance: f64,
+        #[serde(default = "default_rod_bend")]
+        bend_compliance: f64,
+        #[serde(default = "default_rod_twist")]
+        twist_compliance: f64,
+        #[serde(default)]
+        pinned_nodes: Vec<usize>,
+        #[serde(default)]
+        pinned_orientations: Vec<usize>,
+        #[serde(default = "default_frames")]
+        frames: usize,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_articulation_substeps")]
+        substeps: usize,
+        #[serde(default = "default_gravity")]
+        gravity: [f64; 3],
+        #[serde(default)]
+        ground_y: Option<f64>,
+    },
+}
+
+fn default_pd_kp() -> f64 {
+    120.0
+}
+fn default_pd_kd() -> f64 {
+    18.0
+}
+fn default_pd_effort() -> f64 {
+    200.0
+}
+fn default_articulation_substeps() -> usize {
+    8
+}
+fn default_rod_start() -> [f64; 3] {
+    [0.0, 1.0, 0.0]
+}
+fn default_rod_end() -> [f64; 3] {
+    [1.0, 1.0, 0.0]
+}
+fn default_rod_segments() -> usize {
+    12
+}
+fn default_rod_radius() -> f64 {
+    0.015
+}
+fn default_rod_density() -> f64 {
+    0.4
+}
+fn default_rod_stretch() -> f64 {
+    1e-6
+}
+fn default_rod_bend() -> f64 {
+    2e-3
+}
+fn default_rod_twist() -> f64 {
+    4e-3
 }
 
 /// Declarative continuum material model for `SimSolverSpec::Mpm`.
@@ -1139,6 +1248,266 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_out: None,
                 exr_bytes: None,
                 active_volume_blocks: Some(active_blocks),
+                volume_stats: None,
+            })
+        }
+        SimSolverSpec::Articulation {
+            skeleton,
+            urdf_xml,
+            graph,
+            initial_q,
+            target_q,
+            kp,
+            kd,
+            max_effort,
+            frames,
+            fps,
+            substeps,
+            gravity,
+            ground_y,
+        } => {
+            let frames = (*frames).max(1);
+            let fps = if fps.is_finite() && *fps > 0.0 {
+                *fps
+            } else {
+                24.0
+            };
+            let substeps = (*substeps).max(1);
+            let dt = 1.0 / (fps * substeps as f64);
+
+            let (skel, mut bound_geo) = if let Some(xml) = urdf_xml {
+                let robot = read_urdf(xml)
+                    .map_err(|e| EngineError::msg(format!("parsing articulation URDF: {e}")))?;
+                (robot.skeleton, Some(robot.visual_geo))
+            } else if let Some(s) = skeleton {
+                s.validate()
+                    .map_err(|e| EngineError::msg(format!("invalid articulation skeleton: {e}")))?;
+                (s.clone(), None)
+            } else {
+                return Err(EngineError::msg(
+                    "articulation solver requires either `skeleton` or `urdf_xml`",
+                ));
+            };
+
+            if let Some(g) = graph {
+                let eval = eval_geo_graph(g)
+                    .map_err(|e| EngineError::msg(format!("evaluating articulation geo: {e}")))?;
+                bound_geo = Some(eval.geo);
+            }
+
+            let mut state = ArticulationState::new(
+                skel,
+                ArticulationConfig {
+                    gravity: *gravity,
+                    ..ArticulationConfig::default()
+                },
+            );
+            for (i, &val) in initial_q.iter().enumerate() {
+                if i < state.q.len() {
+                    state.q[i] = val;
+                }
+            }
+            if !target_q.is_empty() {
+                state.set_pd_targets(target_q, *kp, *kd, *max_effort);
+            }
+            state.refresh_kinematics();
+
+            let mut colliders = Vec::new();
+            if let Some(gy) = ground_y {
+                colliders.push(Collider::Plane {
+                    normal: [0.0, 1.0, 0.0],
+                    offset: *gy,
+                });
+            }
+
+            let mut trajectory: Vec<(f64, Vec<f64>)> = Vec::with_capacity(frames);
+            let mut max_speed = 0.0f64;
+            let mut min_y = f64::INFINITY;
+            let mut empty_bodies = [];
+
+            for f in 0..frames {
+                trajectory.push((f as f64, state.q.clone()));
+                for p in state.link_poses() {
+                    min_y = min_y.min(p.trans[1]);
+                }
+                for t in state.link_twists() {
+                    let s = (t.v[0] * t.v[0] + t.v[1] * t.v[1] + t.v[2] * t.v[2]).sqrt();
+                    max_speed = max_speed.max(s);
+                }
+                if f + 1 < frames {
+                    for _ in 0..substeps {
+                        state.step(dt, &colliders, &mut empty_bodies);
+                    }
+                }
+            }
+
+            let final_positions: Vec<[f64; 3]> =
+                state.link_poses().iter().map(|p| p.trans).collect();
+            if !min_y.is_finite() {
+                min_y = 0.0;
+            }
+
+            let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
+                let mut stage = UsdStage::new("World");
+                stage.fps = fps;
+                stage.start_frame = Some(0.0);
+                stage.end_frame = Some((frames.saturating_sub(1)) as f64);
+                stage.doc = Some("Kerf Unified Featherstone ABA / UsdSkel output".to_owned());
+                let anim = UsdSkelAnimation::from_trajectory(
+                    format!("{}_anim", req.name),
+                    &state.skeleton,
+                    &trajectory,
+                );
+                let meshes = match bound_geo {
+                    Some(g) if g.point_count() > 0 => {
+                        vec![UsdMesh::from_geo(format!("{}_mesh", req.name), g)]
+                    }
+                    _ => Vec::new(),
+                };
+                stage.children.push(UsdPrim::SkelRoot(UsdSkelRoot {
+                    name: req.name.clone(),
+                    transform: UsdTransform::Identity,
+                    skeleton: UsdSkeleton::from_skeleton(&state.skeleton),
+                    animation: Some(anim),
+                    meshes,
+                }));
+                let (p, n) = write_usd_file(base_dir, rel, &stage)?;
+                (Some(p), n)
+            } else {
+                (None, 0)
+            };
+
+            Ok(SimReport {
+                solver: "articulation".to_owned(),
+                frames,
+                fps,
+                piece_count: state.skeleton.joints.len(),
+                initial_bonds: state.skeleton.dof_count(),
+                intact_bonds: state.skeleton.dof_count(),
+                broken_bonds: 0,
+                break_events: Vec::new(),
+                min_obstacle_clearance: None,
+                min_y,
+                max_speed,
+                final_positions,
+                usd_out,
+                usd_bytes,
+                exr_out: None,
+                exr_bytes: None,
+                active_volume_blocks: None,
+                volume_stats: None,
+            })
+        }
+        SimSolverSpec::CosseratRod {
+            points,
+            start,
+            end,
+            segments,
+            radius,
+            density,
+            stretch_compliance,
+            bend_compliance,
+            twist_compliance,
+            pinned_nodes,
+            pinned_orientations,
+            frames,
+            fps,
+            substeps,
+            gravity,
+            ground_y,
+        } => {
+            let frames = (*frames).max(1);
+            let fps = if fps.is_finite() && *fps > 0.0 {
+                *fps
+            } else {
+                24.0
+            };
+            let substeps = (*substeps).max(1);
+            let dt = 1.0 / (fps * substeps as f64);
+
+            let cfg = CosseratRodConfig {
+                gravity: *gravity,
+                radius: *radius,
+                density: *density,
+                stretch_compliance: *stretch_compliance,
+                bend_compliance: *bend_compliance,
+                twist_compliance: *twist_compliance,
+                ..CosseratRodConfig::default()
+            };
+            let mut rod = if points.len() >= 2 {
+                CosseratRod::from_points(points.clone(), cfg)
+            } else {
+                CosseratRod::straight(*start, *end, *segments, cfg)
+            };
+            for &idx in pinned_nodes {
+                rod.pin_node(idx, None);
+            }
+            for &idx in pinned_orientations {
+                rod.pin_orientation(idx, None);
+            }
+
+            let mut colliders = Vec::new();
+            if let Some(gy) = ground_y {
+                colliders.push(Collider::Plane {
+                    normal: [0.0, 1.0, 0.0],
+                    offset: *gy,
+                });
+            }
+
+            let mut max_speed = 0.0f64;
+            let mut min_y = f64::INFINITY;
+            for f in 0..frames {
+                for p in &rod.positions {
+                    min_y = min_y.min(p[1]);
+                }
+                for v in &rod.velocities {
+                    let s = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                    max_speed = max_speed.max(s);
+                }
+                if f + 1 < frames {
+                    for _ in 0..substeps {
+                        rod.step(dt, &colliders);
+                    }
+                }
+            }
+            if !min_y.is_finite() {
+                min_y = 0.0;
+            }
+
+            let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
+                let geo = rod
+                    .to_geo_table()
+                    .map_err(|e| EngineError::msg(format!("building rod curve geo: {e}")))?;
+                let mut stage = UsdStage::new("World");
+                stage.fps = fps;
+                stage.doc = Some("Kerf 1D Cosserat Elastic Rod output".to_owned());
+                stage
+                    .children
+                    .push(UsdPrim::Curves(UsdCurves::from_geo(&req.name, geo)));
+                let (p, n) = write_usd_file(base_dir, rel, &stage)?;
+                (Some(p), n)
+            } else {
+                (None, 0)
+            };
+
+            Ok(SimReport {
+                solver: "cosserat_rod".to_owned(),
+                frames,
+                fps,
+                piece_count: rod.positions.len(),
+                initial_bonds: rod.orientations.len(),
+                intact_bonds: rod.orientations.len(),
+                broken_bonds: 0,
+                break_events: Vec::new(),
+                min_obstacle_clearance: None,
+                min_y,
+                max_speed,
+                final_positions: rod.positions,
+                usd_out,
+                usd_bytes,
+                exr_out: None,
+                exr_bytes: None,
+                active_volume_blocks: None,
                 volume_stats: None,
             })
         }

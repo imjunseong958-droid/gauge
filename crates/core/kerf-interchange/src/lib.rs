@@ -11,6 +11,7 @@ pub mod fcpxml;
 pub mod kvdb;
 pub mod otio;
 pub mod otio_json;
+pub mod urdf;
 pub mod usd;
 
 use kerf_model::Project;

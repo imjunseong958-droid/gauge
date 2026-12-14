@@ -950,11 +950,13 @@ mod tests {
         }
 
         fn max_feasible_step(&self, q: &[f64], dq: &[f64]) -> f64 {
-            if let Some(wall) = self.wall_x0 {
-                if !q.is_empty() && dq[0] < 0.0 && q[0] + dq[0] <= wall {
-                    let gap = (q[0] - wall).max(0.0);
-                    return (0.8 * gap / (-dq[0])).clamp(0.0, 1.0);
-                }
+            if let Some(wall) = self.wall_x0
+                && !q.is_empty()
+                && dq[0] < 0.0
+                && q[0] + dq[0] <= wall
+            {
+                let gap = (q[0] - wall).max(0.0);
+                return (0.8 * gap / (-dq[0])).clamp(0.0, 1.0);
             }
             1.0
         }

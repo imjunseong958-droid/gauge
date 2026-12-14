@@ -22,14 +22,14 @@
 //!   populates a flat $O(1)$ block-index table so volumetric raymarchers skip empty space via
 //!   Amanatides–Woo 3D DDA without hash lookups.
 
+pub use kerf_geom::vdb::{
+    SparseVolume as SparseVolumeGrid, EMPTY_VOLUME_BLOCK as EMPTY_BLOCK,
+    LEAF_VOXELS as VOLUME_BLOCK_VOXELS,
+};
 use rayon::prelude::*;
 
 /// Side length of one sparse volume block ($8^3 = 512$ voxels).
-pub const VOLUME_BLOCK_DIM: usize = 8;
-/// Number of voxels in one sparse $8^3$ block.
-pub const VOLUME_BLOCK_VOXELS: usize = VOLUME_BLOCK_DIM * VOLUME_BLOCK_DIM * VOLUME_BLOCK_DIM;
-/// Sentinel indicating an empty (pruned) $8^3$ block in [`SparseVolumeGrid::block_index`].
-pub const EMPTY_BLOCK: u32 = u32::MAX;
+pub const VOLUME_BLOCK_DIM: usize = kerf_geom::vdb::LEAF_DIM as usize;
 
 /// Configuration for [`FluidGrid`] smoke/fire simulation.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,116 +121,6 @@ pub struct FluidStepStats {
     pub max_speed: f32,
     /// Density-weighted vertical center of mass $y_{\text{com}}$ (world meters).
     pub density_centroid_y: f32,
-}
-
-/// Sparse $8^3$-blocked 3D scalar volume with $O(1)$ flat block lookup for DDA empty-space skipping.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SparseVolumeGrid {
-    pub voxel_size: f32,
-    pub origin: [f32; 3],
-    pub dims: [usize; 3],
-    /// Number of $8^3$ macro-blocks along `[bx, by, bz]`.
-    pub block_dims: [usize; 3],
-    /// Flat lookup `[bx + block_dims[0] * (by + block_dims[1] * bz)]` -> index in `blocks`, or
-    /// [`EMPTY_BLOCK`] if the entire $8^3$ block is below threshold.
-    pub block_index: Vec<u32>,
-    /// Contiguous packed active $8^3$ voxel tiles (`x + 8*y + 64*z` order).
-    pub blocks: Vec<[f32; VOLUME_BLOCK_VOXELS]>,
-    /// Background value returned outside the domain or inside empty blocks.
-    pub background: f32,
-}
-
-impl SparseVolumeGrid {
-    /// World-space axis-aligned bounding box `(min, max)` of the volume domain.
-    #[inline]
-    pub fn world_bounds(&self) -> ([f32; 3], [f32; 3]) {
-        let hi = [
-            self.origin[0] + self.dims[0] as f32 * self.voxel_size,
-            self.origin[1] + self.dims[1] as f32 * self.voxel_size,
-            self.origin[2] + self.dims[2] as f32 * self.voxel_size,
-        ];
-        (self.origin, hi)
-    }
-
-    /// Number of active (allocated) $8^3$ blocks.
-    #[inline]
-    pub fn active_block_count(&self) -> usize {
-        self.blocks.len()
-    }
-
-    /// Total number of macro-blocks covering `dims`.
-    #[inline]
-    pub fn total_block_count(&self) -> usize {
-        self.block_dims[0] * self.block_dims[1] * self.block_dims[2]
-    }
-
-    /// Check in $O(1)$ whether macro-block `(bx, by, bz)` contains active voxels.
-    #[inline]
-    pub fn is_block_active(&self, bx: usize, by: usize, bz: usize) -> bool {
-        if bx >= self.block_dims[0] || by >= self.block_dims[1] || bz >= self.block_dims[2] {
-            return false;
-        }
-        let bidx = bx + self.block_dims[0] * (by + self.block_dims[1] * bz);
-        self.block_index[bidx] != EMPTY_BLOCK
-    }
-
-    /// Read integer voxel `(ix, iy, iz)` in $O(1)$ with zero hashing.
-    #[inline]
-    pub fn get_voxel(&self, ix: i32, iy: i32, iz: i32) -> f32 {
-        if ix < 0
-            || iy < 0
-            || iz < 0
-            || (ix as usize) >= self.dims[0]
-            || (iy as usize) >= self.dims[1]
-            || (iz as usize) >= self.dims[2]
-        {
-            return self.background;
-        }
-        let ux = ix as usize;
-        let uy = iy as usize;
-        let uz = iz as usize;
-        let bx = ux >> 3;
-        let by = uy >> 3;
-        let bz = uz >> 3;
-        let slot = self.block_index[bx + self.block_dims[0] * (by + self.block_dims[1] * bz)];
-        if slot == EMPTY_BLOCK {
-            return self.background;
-        }
-        let local = (ux & 7) + ((uy & 7) << 3) + ((uz & 7) << 6);
-        self.blocks[slot as usize][local]
-    }
-
-    /// Trilinearly sample the sparse volume at world position `p`.
-    #[inline]
-    pub fn sample_world(&self, p: [f32; 3]) -> f32 {
-        let inv = 1.0 / self.voxel_size;
-        let fx = (p[0] - self.origin[0]) * inv - 0.5;
-        let fy = (p[1] - self.origin[1]) * inv - 0.5;
-        let fz = (p[2] - self.origin[2]) * inv - 0.5;
-        let ix = fx.floor() as i32;
-        let iy = fy.floor() as i32;
-        let iz = fz.floor() as i32;
-        let tx = fx - ix as f32;
-        let ty = fy - iy as f32;
-        let tz = fz - iz as f32;
-
-        let c000 = self.get_voxel(ix, iy, iz);
-        let c100 = self.get_voxel(ix + 1, iy, iz);
-        let c010 = self.get_voxel(ix, iy + 1, iz);
-        let c110 = self.get_voxel(ix + 1, iy + 1, iz);
-        let c001 = self.get_voxel(ix, iy, iz + 1);
-        let c101 = self.get_voxel(ix + 1, iy, iz + 1);
-        let c011 = self.get_voxel(ix, iy + 1, iz + 1);
-        let c111 = self.get_voxel(ix + 1, iy + 1, iz + 1);
-
-        let c00 = c000 + (c100 - c000) * tx;
-        let c10 = c010 + (c110 - c010) * tx;
-        let c01 = c001 + (c101 - c001) * tx;
-        let c11 = c011 + (c111 - c011) * tx;
-        let c0 = c00 + (c10 - c00) * ty;
-        let c1 = c01 + (c11 - c01) * ty;
-        c0 + (c1 - c0) * tz
-    }
 }
 
 /// Eulerian MAC staggered-grid smoke/fire simulator with pre-allocated ping-pong buffers.
@@ -1338,76 +1228,28 @@ impl FluidGrid {
         );
     }
 
-    /// Pack a dense cell-centered scalar field into a pruned sparse $8^3$ [`SparseVolumeGrid`].
-    fn pack_sparse_field(
-        &self,
-        field: &[f32],
-        background: f32,
-        threshold: f32,
-    ) -> SparseVolumeGrid {
-        let bx_n = self.nx.div_ceil(VOLUME_BLOCK_DIM);
-        let by_n = self.ny.div_ceil(VOLUME_BLOCK_DIM);
-        let bz_n = self.nz.div_ceil(VOLUME_BLOCK_DIM);
-        let total = bx_n * by_n * bz_n;
-        let mut block_index = vec![EMPTY_BLOCK; total];
-        let mut blocks = Vec::new();
-
-        for bz in 0..bz_n {
-            for by in 0..by_n {
-                for bx in 0..bx_n {
-                    let mut tile = [background; VOLUME_BLOCK_VOXELS];
-                    let mut active = false;
-                    for oz in 0..VOLUME_BLOCK_DIM {
-                        let k = bz * VOLUME_BLOCK_DIM + oz;
-                        if k >= self.nz {
-                            break;
-                        }
-                        for oy in 0..VOLUME_BLOCK_DIM {
-                            let j = by * VOLUME_BLOCK_DIM + oy;
-                            if j >= self.ny {
-                                break;
-                            }
-                            for ox in 0..VOLUME_BLOCK_DIM {
-                                let i = bx * VOLUME_BLOCK_DIM + ox;
-                                if i >= self.nx {
-                                    break;
-                                }
-                                let val = field[cidx(i, j, k, self.nx, self.ny)];
-                                tile[ox + (oy << 3) + (oz << 6)] = val;
-                                if (val - background).abs() > threshold {
-                                    active = true;
-                                }
-                            }
-                        }
-                    }
-                    if active {
-                        let slot = blocks.len() as u32;
-                        block_index[bx + bx_n * (by + by_n * bz)] = slot;
-                        blocks.push(tile);
-                    }
-                }
-            }
-        }
-
-        SparseVolumeGrid {
-            voxel_size: self.cfg.voxel_size,
-            origin: self.cfg.origin,
-            dims: [self.nx, self.ny, self.nz],
-            block_dims: [bx_n, by_n, bz_n],
-            block_index,
-            blocks,
-            background,
-        }
-    }
-
     /// Extract sparse $8^3$ smoke density and temperature (Kelvin) volumes for volumetric rendering
-    /// and OpenVDB/USD export.
+    /// and `.kvdb`/USD export using [`kerf_geom::vdb::SparseVolume`].
     pub fn extract_sparse_volumes(
         &self,
         density_threshold: f32,
     ) -> (SparseVolumeGrid, SparseVolumeGrid) {
-        let density = self.pack_sparse_field(&self.density, 0.0, density_threshold.max(1e-5));
-        let temperature = self.pack_sparse_field(&self.temperature, self.cfg.ambient_temp, 1.0);
+        let density = SparseVolumeGrid::from_dense(
+            [self.nx, self.ny, self.nz],
+            self.cfg.voxel_size,
+            self.cfg.origin,
+            &self.density,
+            0.0,
+            density_threshold.max(1e-5),
+        );
+        let temperature = SparseVolumeGrid::from_dense(
+            [self.nx, self.ny, self.nz],
+            self.cfg.voxel_size,
+            self.cfg.origin,
+            &self.temperature,
+            self.cfg.ambient_temp,
+            1.0,
+        );
         (density, temperature)
     }
 }

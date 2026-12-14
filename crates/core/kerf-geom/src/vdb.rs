@@ -1043,3 +1043,466 @@ fn bvh_point_inside_majority(bvh: &TriangleBvh, p: [f64; 3]) -> bool {
     }
     inside_votes >= 2
 }
+
+/// Sentinel indicating an empty (pruned) $8^3$ block in [`SparseVolume::block_index`].
+pub const EMPTY_VOLUME_BLOCK: u32 = u32::MAX;
+
+/// Canonical sparse $8^3$-blocked 3D scalar volume shared across geometry, physics, interchange
+/// (`.kvdb`), and volumetric compositing/raymarching.
+///
+/// Empty $8^3$ tiles are pruned completely; active tiles are stored contiguously in `blocks` and
+/// indexed in $O(1)$ (zero hashing) via the flat occupancy lookup `block_index`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SparseVolume {
+    pub voxel_size: f32,
+    pub origin: [f32; 3],
+    pub dims: [usize; 3],
+    /// Number of $8^3$ macro-blocks along `[bx, by, bz]`.
+    pub block_dims: [usize; 3],
+    /// Flat lookup `[bx + block_dims[0] * (by + block_dims[1] * bz)]` -> slot in `blocks`, or
+    /// [`EMPTY_VOLUME_BLOCK`] if the entire $8^3$ block equals `background`.
+    pub block_index: Vec<u32>,
+    /// Contiguous active $8^3$ voxel tiles in `x + 8*y + 64*z` order.
+    pub blocks: Vec<[f32; LEAF_VOXELS]>,
+    /// Background value returned outside the domain or inside empty blocks.
+    pub background: f32,
+}
+
+/// Ray–AABB slab intersection in `f32`, returning `(t_enter, t_exit)` when the ray intersects
+/// `[lo, hi]` with `t_exit > t_enter >= 0`.
+#[inline]
+pub fn intersect_aabb_f32(
+    o: [f32; 3],
+    inv_d: [f32; 3],
+    lo: [f32; 3],
+    hi: [f32; 3],
+) -> Option<(f32, f32)> {
+    let mut tmin = 0.0f32;
+    let mut tmax = f32::INFINITY;
+    for a in 0..3 {
+        let t0 = (lo[a] - o[a]) * inv_d[a];
+        let t1 = (hi[a] - o[a]) * inv_d[a];
+        let (near, far) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        tmin = tmin.max(near);
+        tmax = tmax.min(far);
+        if tmax <= tmin {
+            return None;
+        }
+    }
+    Some((tmin, tmax))
+}
+
+/// One $8^3$ macro-block span crossed by a ray in [`DdaBlockIter`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DdaBlockSpan {
+    pub bx: usize,
+    pub by: usize,
+    pub bz: usize,
+    pub t_enter: f32,
+    pub t_exit: f32,
+}
+
+/// Zero-allocation Amanatides–Woo 3D DDA iterator walking a ray across the $8^3$ macro-blocks of
+/// a [`SparseVolume`].
+#[derive(Clone, Debug)]
+pub struct DdaBlockIter {
+    bdims: [usize; 3],
+    bx: isize,
+    by: isize,
+    bz: isize,
+    step_x: isize,
+    step_y: isize,
+    step_z: isize,
+    t_max_x: f32,
+    t_max_y: f32,
+    t_max_z: f32,
+    t_delta_x: f32,
+    t_delta_y: f32,
+    t_delta_z: f32,
+    t_cur: f32,
+    t_end: f32,
+    remaining_steps: usize,
+    done: bool,
+}
+
+impl DdaBlockIter {
+    /// Construct a 3D DDA iterator over `volume`'s macro-blocks for ray `origin + t * dir`
+    /// clamped to `[t_min, t_max]`. Returns `None` if the ray misses the volume domain.
+    pub fn new(
+        volume: &SparseVolume,
+        ray_origin: [f32; 3],
+        ray_dir: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<Self> {
+        let inv_dir = [
+            if ray_dir[0].abs() > 1e-8 {
+                1.0 / ray_dir[0]
+            } else {
+                f32::copysign(1e12, ray_dir[0])
+            },
+            if ray_dir[1].abs() > 1e-8 {
+                1.0 / ray_dir[1]
+            } else {
+                f32::copysign(1e12, ray_dir[1])
+            },
+            if ray_dir[2].abs() > 1e-8 {
+                1.0 / ray_dir[2]
+            } else {
+                f32::copysign(1e12, ray_dir[2])
+            },
+        ];
+        let (lo, hi) = volume.world_bounds();
+        let (hit_enter, hit_exit) = intersect_aabb_f32(ray_origin, inv_dir, lo, hi)?;
+        let t_start = hit_enter.max(t_min) + 1e-5;
+        let t_end = hit_exit.min(t_max);
+        if t_start >= t_end {
+            return None;
+        }
+        let bdims = volume.block_dims;
+        if bdims[0] == 0 || bdims[1] == 0 || bdims[2] == 0 {
+            return None;
+        }
+        let block_world = volume.voxel_size * LEAF_DIM as f32;
+        let inv_block_world = 1.0 / block_world;
+        let p0 = [
+            ray_origin[0] + ray_dir[0] * t_start,
+            ray_origin[1] + ray_dir[1] * t_start,
+            ray_origin[2] + ray_dir[2] * t_start,
+        ];
+        let bx =
+            (((p0[0] - lo[0]) * inv_block_world).floor() as isize).clamp(0, bdims[0] as isize - 1);
+        let by =
+            (((p0[1] - lo[1]) * inv_block_world).floor() as isize).clamp(0, bdims[1] as isize - 1);
+        let bz =
+            (((p0[2] - lo[2]) * inv_block_world).floor() as isize).clamp(0, bdims[2] as isize - 1);
+
+        let step_x: isize = if ray_dir[0] >= 0.0 { 1 } else { -1 };
+        let step_y: isize = if ray_dir[1] >= 0.0 { 1 } else { -1 };
+        let step_z: isize = if ray_dir[2] >= 0.0 { 1 } else { -1 };
+
+        let next_x = lo[0] + (bx + if step_x > 0 { 1 } else { 0 }) as f32 * block_world;
+        let next_y = lo[1] + (by + if step_y > 0 { 1 } else { 0 }) as f32 * block_world;
+        let next_z = lo[2] + (bz + if step_z > 0 { 1 } else { 0 }) as f32 * block_world;
+
+        let t_max_x = if ray_dir[0].abs() > 1e-8 {
+            (next_x - ray_origin[0]) * inv_dir[0]
+        } else {
+            f32::INFINITY
+        };
+        let t_max_y = if ray_dir[1].abs() > 1e-8 {
+            (next_y - ray_origin[1]) * inv_dir[1]
+        } else {
+            f32::INFINITY
+        };
+        let t_max_z = if ray_dir[2].abs() > 1e-8 {
+            (next_z - ray_origin[2]) * inv_dir[2]
+        } else {
+            f32::INFINITY
+        };
+
+        Some(Self {
+            bdims,
+            bx,
+            by,
+            bz,
+            step_x,
+            step_y,
+            step_z,
+            t_max_x,
+            t_max_y,
+            t_max_z,
+            t_delta_x: (block_world * inv_dir[0]).abs(),
+            t_delta_y: (block_world * inv_dir[1]).abs(),
+            t_delta_z: (block_world * inv_dir[2]).abs(),
+            t_cur: t_start,
+            t_end,
+            remaining_steps: bdims[0] + bdims[1] + bdims[2] + 4,
+            done: false,
+        })
+    }
+}
+
+impl Iterator for DdaBlockIter {
+    type Item = DdaBlockSpan;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.remaining_steps == 0 || self.t_cur >= self.t_end {
+            return None;
+        }
+        self.remaining_steps -= 1;
+        let t_next = self
+            .t_max_x
+            .min(self.t_max_y)
+            .min(self.t_max_z)
+            .min(self.t_end);
+        let span = DdaBlockSpan {
+            bx: self.bx as usize,
+            by: self.by as usize,
+            bz: self.bz as usize,
+            t_enter: self.t_cur,
+            t_exit: t_next,
+        };
+        self.t_cur = t_next;
+        if self.t_max_x <= self.t_max_y && self.t_max_x <= self.t_max_z {
+            self.bx += self.step_x;
+            self.t_max_x += self.t_delta_x;
+            if self.bx < 0 || self.bx >= self.bdims[0] as isize {
+                self.done = true;
+            }
+        } else if self.t_max_y <= self.t_max_z {
+            self.by += self.step_y;
+            self.t_max_y += self.t_delta_y;
+            if self.by < 0 || self.by >= self.bdims[1] as isize {
+                self.done = true;
+            }
+        } else {
+            self.bz += self.step_z;
+            self.t_max_z += self.t_delta_z;
+            if self.bz < 0 || self.bz >= self.bdims[2] as isize {
+                self.done = true;
+            }
+        }
+        Some(span)
+    }
+}
+
+impl SparseVolume {
+    /// Pack a dense cell-centered `[nx, ny, nz]` scalar field (`i + nx * (j + ny * k)` order)
+    /// into a pruned sparse $8^3$ [`SparseVolume`], dropping blocks within `threshold` of
+    /// `background`.
+    pub fn from_dense(
+        dims: [usize; 3],
+        voxel_size: f32,
+        origin: [f32; 3],
+        field: &[f32],
+        background: f32,
+        threshold: f32,
+    ) -> Self {
+        let [nx, ny, nz] = dims;
+        let block_dim = LEAF_DIM as usize;
+        let bx_n = nx.div_ceil(block_dim);
+        let by_n = ny.div_ceil(block_dim);
+        let bz_n = nz.div_ceil(block_dim);
+        let mut block_index = vec![EMPTY_VOLUME_BLOCK; bx_n * by_n * bz_n];
+        let mut blocks = Vec::new();
+
+        for bz in 0..bz_n {
+            for by in 0..by_n {
+                for bx in 0..bx_n {
+                    let mut tile = [background; LEAF_VOXELS];
+                    let mut active = false;
+                    for oz in 0..block_dim {
+                        let k = bz * block_dim + oz;
+                        if k >= nz {
+                            break;
+                        }
+                        for oy in 0..block_dim {
+                            let j = by * block_dim + oy;
+                            if j >= ny {
+                                break;
+                            }
+                            for ox in 0..block_dim {
+                                let i = bx * block_dim + ox;
+                                if i >= nx {
+                                    break;
+                                }
+                                let val = field[i + nx * (j + ny * k)];
+                                tile[ox + (oy << 3) + (oz << 6)] = val;
+                                if (val - background).abs() > threshold {
+                                    active = true;
+                                }
+                            }
+                        }
+                    }
+                    if active {
+                        let slot = blocks.len() as u32;
+                        block_index[bx + bx_n * (by + by_n * bz)] = slot;
+                        blocks.push(tile);
+                    }
+                }
+            }
+        }
+
+        Self {
+            voxel_size,
+            origin,
+            dims,
+            block_dims: [bx_n, by_n, bz_n],
+            block_index,
+            blocks,
+            background,
+        }
+    }
+
+    /// Reconstruct a [`SparseVolume`] directly from sparse `(bx, by, bz, tile)` blocks (used by
+    /// `.kvdb` binary deserialization).
+    pub fn from_sparse_blocks(
+        dims: [usize; 3],
+        voxel_size: f32,
+        origin: [f32; 3],
+        background: f32,
+        entries: Vec<([u32; 3], [f32; LEAF_VOXELS])>,
+    ) -> Result<Self, GeoError> {
+        if !(voxel_size.is_finite() && voxel_size > 0.0) {
+            return Err(GeoError::InvalidParameter {
+                op: "SparseVolume::from_sparse_blocks",
+                reason: format!("voxel_size must be finite and > 0, got {voxel_size}"),
+            });
+        }
+        let block_dim = LEAF_DIM as usize;
+        let bx_n = dims[0].div_ceil(block_dim);
+        let by_n = dims[1].div_ceil(block_dim);
+        let bz_n = dims[2].div_ceil(block_dim);
+        let mut block_index = vec![EMPTY_VOLUME_BLOCK; bx_n * by_n * bz_n];
+        let mut blocks = Vec::with_capacity(entries.len());
+        for ([bx, by, bz], tile) in entries {
+            let (ux, uy, uz) = (bx as usize, by as usize, bz as usize);
+            if ux >= bx_n || uy >= by_n || uz >= bz_n {
+                return Err(GeoError::InvalidParameter {
+                    op: "SparseVolume::from_sparse_blocks",
+                    reason: format!(
+                        "block [{bx},{by},{bz}] out of bounds {:?}",
+                        [bx_n, by_n, bz_n]
+                    ),
+                });
+            }
+            let slot = blocks.len() as u32;
+            block_index[ux + bx_n * (uy + by_n * uz)] = slot;
+            blocks.push(tile);
+        }
+        Ok(Self {
+            voxel_size,
+            origin,
+            dims,
+            block_dims: [bx_n, by_n, bz_n],
+            block_index,
+            blocks,
+            background,
+        })
+    }
+
+    /// World-space axis-aligned bounding box `(min, max)` of the volume domain.
+    #[inline]
+    pub fn world_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let hi = [
+            self.origin[0] + self.dims[0] as f32 * self.voxel_size,
+            self.origin[1] + self.dims[1] as f32 * self.voxel_size,
+            self.origin[2] + self.dims[2] as f32 * self.voxel_size,
+        ];
+        (self.origin, hi)
+    }
+
+    /// Number of active (allocated) $8^3$ blocks.
+    #[inline]
+    pub fn active_block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Total number of macro-blocks covering `dims`.
+    #[inline]
+    pub fn total_block_count(&self) -> usize {
+        self.block_dims[0] * self.block_dims[1] * self.block_dims[2]
+    }
+
+    /// Check in $O(1)$ whether macro-block `(bx, by, bz)` contains active voxels.
+    #[inline]
+    pub fn is_block_active(&self, bx: usize, by: usize, bz: usize) -> bool {
+        if bx >= self.block_dims[0] || by >= self.block_dims[1] || bz >= self.block_dims[2] {
+            return false;
+        }
+        let bidx = bx + self.block_dims[0] * (by + self.block_dims[1] * bz);
+        self.block_index[bidx] != EMPTY_VOLUME_BLOCK
+    }
+
+    /// Iterate over all active `(bx, by, bz, &tile)` blocks in deterministic `z -> y -> x` order.
+    pub fn iter_active_blocks(&self) -> impl Iterator<Item = ([u32; 3], &[f32; LEAF_VOXELS])> {
+        let [bx_n, by_n, bz_n] = self.block_dims;
+        (0..bz_n).flat_map(move |bz| {
+            (0..by_n).flat_map(move |by| {
+                (0..bx_n).filter_map(move |bx| {
+                    let slot = self.block_index[bx + bx_n * (by + by_n * bz)];
+                    if slot == EMPTY_VOLUME_BLOCK {
+                        None
+                    } else {
+                        Some((
+                            [bx as u32, by as u32, bz as u32],
+                            &self.blocks[slot as usize],
+                        ))
+                    }
+                })
+            })
+        })
+    }
+
+    /// Read integer voxel `(ix, iy, iz)` in $O(1)$ with zero hashing.
+    #[inline]
+    pub fn get_voxel(&self, ix: i32, iy: i32, iz: i32) -> f32 {
+        if ix < 0
+            || iy < 0
+            || iz < 0
+            || (ix as usize) >= self.dims[0]
+            || (iy as usize) >= self.dims[1]
+            || (iz as usize) >= self.dims[2]
+        {
+            return self.background;
+        }
+        let ux = ix as usize;
+        let uy = iy as usize;
+        let uz = iz as usize;
+        let bx = ux >> 3;
+        let by = uy >> 3;
+        let bz = uz >> 3;
+        let slot = self.block_index[bx + self.block_dims[0] * (by + self.block_dims[1] * bz)];
+        if slot == EMPTY_VOLUME_BLOCK {
+            return self.background;
+        }
+        let local = (ux & 7) + ((uy & 7) << 3) + ((uz & 7) << 6);
+        self.blocks[slot as usize][local]
+    }
+
+    /// Trilinearly sample the sparse volume at world position `p`.
+    #[inline]
+    pub fn sample_world(&self, p: [f32; 3]) -> f32 {
+        let inv = 1.0 / self.voxel_size;
+        let fx = (p[0] - self.origin[0]) * inv - 0.5;
+        let fy = (p[1] - self.origin[1]) * inv - 0.5;
+        let fz = (p[2] - self.origin[2]) * inv - 0.5;
+        let ix = fx.floor() as i32;
+        let iy = fy.floor() as i32;
+        let iz = fz.floor() as i32;
+        let tx = fx - ix as f32;
+        let ty = fy - iy as f32;
+        let tz = fz - iz as f32;
+
+        let c000 = self.get_voxel(ix, iy, iz);
+        let c100 = self.get_voxel(ix + 1, iy, iz);
+        let c010 = self.get_voxel(ix, iy + 1, iz);
+        let c110 = self.get_voxel(ix + 1, iy + 1, iz);
+        let c001 = self.get_voxel(ix, iy, iz + 1);
+        let c101 = self.get_voxel(ix + 1, iy, iz + 1);
+        let c011 = self.get_voxel(ix, iy + 1, iz + 1);
+        let c111 = self.get_voxel(ix + 1, iy + 1, iz + 1);
+
+        let c00 = c000 + (c100 - c000) * tx;
+        let c10 = c010 + (c110 - c010) * tx;
+        let c01 = c001 + (c101 - c001) * tx;
+        let c11 = c011 + (c111 - c011) * tx;
+        let c0 = c00 + (c10 - c00) * ty;
+        let c1 = c01 + (c11 - c01) * ty;
+        c0 + (c1 - c0) * tz
+    }
+
+    /// Walk macro-blocks along ray `origin + t * dir` within `[t_min, t_max]` via Amanatides–Woo 3D DDA.
+    #[inline]
+    pub fn dda_blocks(
+        &self,
+        ray_origin: [f32; 3],
+        ray_dir: [f32; 3],
+        t_min: f32,
+        t_max: f32,
+    ) -> Option<DdaBlockIter> {
+        DdaBlockIter::new(self, ray_origin, ray_dir, t_min, t_max)
+    }
+}

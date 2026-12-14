@@ -276,3 +276,30 @@ fn exr_multichannel_acescg_round_trips_bit_for_bit() {
         }
     }
 }
+
+#[test]
+fn kvdb_sparse_volume_archive_round_trips_losslessly_and_prunes_empty_blocks() {
+    use kerf_geom::vdb::SparseVolume;
+    use kerf_interchange::kvdb::{read_kvdb, write_kvdb, KvdbArchive};
+
+    let dims = [16, 16, 16];
+    let mut dense = vec![0.0f32; 16 * 16 * 16];
+    dense[2 + 16 * (3 + 16 * 4)] = 1.75;
+    dense[5 + 16 * (1 + 16 * 2)] = 0.42;
+
+    let vol = SparseVolume::from_dense(dims, 0.1, [-0.8, 0.0, -0.8], &dense, 0.0, 1e-4);
+    assert_eq!(vol.active_block_count(), 1);
+    assert_eq!(vol.total_block_count(), 8);
+
+    let mut archive = KvdbArchive::new();
+    archive.insert("density", vol.clone());
+    let bytes = write_kvdb(&archive).unwrap();
+    assert!(
+        bytes.len() < 2300,
+        "sparse kvdb should prune empty blocks: {} B",
+        bytes.len()
+    );
+
+    let decoded = read_kvdb(&bytes).unwrap();
+    assert_eq!(decoded.get("density"), Some(&vol));
+}

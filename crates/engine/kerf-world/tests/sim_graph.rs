@@ -175,8 +175,13 @@ fn smoke_fluid_dop_simulates_pyro_and_renders_acescg_volumetric_exr() {
 
     let usda = std::fs::read_to_string(tmp.path().join("torch_plume.usda")).unwrap();
     assert!(usda.contains("def Volume"));
+    assert!(usda.contains("torch_plume.kvdb"));
     assert!(usda.contains("density"));
     assert!(usda.contains("temperature"));
+    let kvdb_bytes = std::fs::read(tmp.path().join("torch_plume.kvdb")).unwrap();
+    let kvdb = kerf_interchange::kvdb::read_kvdb(&kvdb_bytes).unwrap();
+    assert!(kvdb.get("density").unwrap().active_block_count() > 0);
+    assert!(kvdb.get("temperature").unwrap().active_block_count() > 0);
 }
 
 #[test]

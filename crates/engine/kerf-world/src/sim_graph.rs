@@ -771,6 +771,25 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             };
 
             let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
+                // Write a real lossless binary `.kvdb` sparse volume next to the `.usda` stage so
+                // `kerf-compose` and downstream tools load the exact simulated 8^3 blocks.
+                let kvdb_filename = format!("{}.kvdb", req.name);
+                let usd_abs = base_dir.join(rel);
+                if let Some(parent) = usd_abs.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        EngineError::msg(format!("making {}: {e}", parent.display()))
+                    })?;
+                }
+                let kvdb_abs = usd_abs.parent().unwrap_or(base_dir).join(&kvdb_filename);
+                let mut archive = kerf_interchange::kvdb::KvdbArchive::new();
+                archive.insert("density", sparse_rho);
+                archive.insert("temperature", sparse_temp);
+                let kvdb_bytes = kerf_interchange::kvdb::write_kvdb(&archive)
+                    .map_err(|e| EngineError::msg(format!("encoding kvdb: {e}")))?;
+                std::fs::write(&kvdb_abs, kvdb_bytes).map_err(|e| {
+                    EngineError::msg(format!("writing {}: {e}", kvdb_abs.display()))
+                })?;
+
                 let mut stage = UsdStage::new("World");
                 stage.fps = fps;
                 stage.doc = Some("Kerf Eulerian Sparse-8^3 Pyro/Smoke Fluid DOP output".to_owned());
@@ -780,7 +799,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 ];
                 stage.children.push(UsdPrim::Volume(UsdVolume {
                     name: format!("{}_density", req.name),
-                    file_path: format!("{}.vdb", req.name),
+                    file_path: kvdb_filename.clone(),
                     grid_name: "density".to_owned(),
                     voxel_size: *voxel_size as f64,
                     extent,
@@ -788,7 +807,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 }));
                 stage.children.push(UsdPrim::Volume(UsdVolume {
                     name: format!("{}_temperature", req.name),
-                    file_path: format!("{}.vdb", req.name),
+                    file_path: kvdb_filename,
                     grid_name: "temperature".to_owned(),
                     voxel_size: *voxel_size as f64,
                     extent,

@@ -18,8 +18,8 @@
 
 use kerf_color::spaces::gamut_matrix;
 use kerf_color::Gamut;
+use kerf_geom::vdb::{intersect_aabb_f32, SparseVolume};
 use kerf_interchange::exr::ExrImage;
-use kerf_sim::fluid::{SparseVolumeGrid, VOLUME_BLOCK_DIM};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -260,28 +260,10 @@ pub fn blackbody_emission_acescg(kelvin: f32, threshold_kelvin: f32, scale: f32)
     ]
 }
 
-/// Ray–AABB slab intersection returning `(t_enter, t_exit)` if the ray hits the box in front of `o`.
-#[inline]
-fn intersect_aabb(o: [f32; 3], inv_d: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> Option<(f32, f32)> {
-    let mut tmin = 0.0f32;
-    let mut tmax = f32::INFINITY;
-    for a in 0..3 {
-        let t0 = (lo[a] - o[a]) * inv_d[a];
-        let t1 = (hi[a] - o[a]) * inv_d[a];
-        let (near, far) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-        tmin = tmin.max(near);
-        tmax = tmax.min(far);
-        if tmax <= tmin {
-            return None;
-        }
-    }
-    Some((tmin, tmax))
-}
-
 /// Single-scattering shadow transmittance $T_{\text{shadow}}(\mathbf{p})$ toward `light_dir`.
 #[inline]
 fn march_shadow_transmittance(
-    density: &SparseVolumeGrid,
+    density: &SparseVolume,
     start: [f32; 3],
     light_dir: [f32; 3],
     inv_light_dir: [f32; 3],
@@ -292,7 +274,7 @@ fn march_shadow_transmittance(
     if steps == 0 {
         return 1.0;
     }
-    let Some((_, t_exit)) = intersect_aabb(start, inv_light_dir, bounds.0, bounds.1) else {
+    let Some((_, t_exit)) = intersect_aabb_f32(start, inv_light_dir, bounds.0, bounds.1) else {
         return 1.0;
     };
     let march_dist = t_exit.max(0.0);
@@ -322,8 +304,8 @@ fn march_shadow_transmittance(
 /// Render sparse $8^3$ `density` and optional `temperature` volumes into a linear Academy ACEScg
 /// 7-channel 32-bit float [`ExrImage`] (`R, G, B, A, depth.Z, density, emission`).
 pub fn render_sparse_volume_exr(
-    density: &SparseVolumeGrid,
-    temperature: Option<&SparseVolumeGrid>,
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
     cfg: &VolumeRenderConfig,
 ) -> (ExrImage, VolumeRenderStats) {
     let w = cfg.width.max(1);
@@ -357,10 +339,7 @@ pub fn render_sparse_volume_exr(
     ];
 
     let (lo, hi) = density.world_bounds();
-    let block_world = density.voxel_size * VOLUME_BLOCK_DIM as f32;
-    let inv_block_world = 1.0 / block_world;
     let micro_step = (density.voxel_size * cfg.step_ratio.clamp(0.2, 2.0)).max(1e-4);
-    let bdims = density.block_dims;
 
     // Parallel scanline evaluation: each pixel produces [r, g, b, a, depth, optical_density, emission].
     let rows: Vec<Vec<[f32; 7]>> = (0..h as usize)
@@ -375,26 +354,7 @@ pub fn render_sparse_volume_exr(
                     forward[1] + right[1] * (ndc_x * half_w) + up[1] * (ndc_y * half_h),
                     forward[2] + right[2] * (ndc_x * half_w) + up[2] * (ndc_y * half_h),
                 ]);
-                let inv_dir = [
-                    if dir[0].abs() > 1e-8 {
-                        1.0 / dir[0]
-                    } else {
-                        f32::copysign(1e12, dir[0])
-                    },
-                    if dir[1].abs() > 1e-8 {
-                        1.0 / dir[1]
-                    } else {
-                        f32::copysign(1e12, dir[1])
-                    },
-                    if dir[2].abs() > 1e-8 {
-                        1.0 / dir[2]
-                    } else {
-                        f32::copysign(1e12, dir[2])
-                    },
-                ];
-
-                let Some((t_enter, t_exit)) = intersect_aabb(cfg.camera_pos, inv_dir, lo, hi)
-                else {
+                let Some(dda) = density.dda_blocks(cfg.camera_pos, dir, 0.0, f32::INFINITY) else {
                     continue;
                 };
 
@@ -402,52 +362,6 @@ pub fn render_sparse_volume_exr(
                 let cos_theta = dot3(dir, light_dir);
                 let phase = henyey_greenstein(cos_theta, cfg.phase_g);
 
-                // Amanatides–Woo 3D DDA setup on coarse 8^3 macro-blocks.
-                let t_start = t_enter + 1e-5;
-                if t_start >= t_exit {
-                    continue;
-                }
-                let p0 = [
-                    cfg.camera_pos[0] + dir[0] * t_start,
-                    cfg.camera_pos[1] + dir[1] * t_start,
-                    cfg.camera_pos[2] + dir[2] * t_start,
-                ];
-                let mut bx = (((p0[0] - lo[0]) * inv_block_world).floor() as isize)
-                    .clamp(0, bdims[0] as isize - 1);
-                let mut by = (((p0[1] - lo[1]) * inv_block_world).floor() as isize)
-                    .clamp(0, bdims[1] as isize - 1);
-                let mut bz = (((p0[2] - lo[2]) * inv_block_world).floor() as isize)
-                    .clamp(0, bdims[2] as isize - 1);
-
-                let step_x: isize = if dir[0] >= 0.0 { 1 } else { -1 };
-                let step_y: isize = if dir[1] >= 0.0 { 1 } else { -1 };
-                let step_z: isize = if dir[2] >= 0.0 { 1 } else { -1 };
-
-                let next_x = lo[0] + (bx + if step_x > 0 { 1 } else { 0 }) as f32 * block_world;
-                let next_y = lo[1] + (by + if step_y > 0 { 1 } else { 0 }) as f32 * block_world;
-                let next_z = lo[2] + (bz + if step_z > 0 { 1 } else { 0 }) as f32 * block_world;
-
-                let mut t_max_x = if dir[0].abs() > 1e-8 {
-                    (next_x - cfg.camera_pos[0]) * inv_dir[0]
-                } else {
-                    f32::INFINITY
-                };
-                let mut t_max_y = if dir[1].abs() > 1e-8 {
-                    (next_y - cfg.camera_pos[1]) * inv_dir[1]
-                } else {
-                    f32::INFINITY
-                };
-                let mut t_max_z = if dir[2].abs() > 1e-8 {
-                    (next_z - cfg.camera_pos[2]) * inv_dir[2]
-                } else {
-                    f32::INFINITY
-                };
-
-                let t_delta_x = (block_world * inv_dir[0]).abs();
-                let t_delta_y = (block_world * inv_dir[1]).abs();
-                let t_delta_z = (block_world * inv_dir[2]).abs();
-
-                let mut t_cur = t_start;
                 let mut transmittance = 1.0f32;
                 let mut rad = [0.0f32; 3];
                 let mut weighted_depth = 0.0f32;
@@ -455,22 +369,18 @@ pub fn render_sparse_volume_exr(
                 let mut integrated_density = 0.0f32;
                 let mut integrated_emission = 0.0f32;
 
-                let max_dda_steps = bdims[0] + bdims[1] + bdims[2] + 4;
-                for _ in 0..max_dda_steps {
-                    if t_cur >= t_exit || transmittance < 1e-3 {
+                for span in dda {
+                    if transmittance < 1e-3 {
                         break;
                     }
-                    let t_next_block = t_max_x.min(t_max_y).min(t_max_z).min(t_exit);
+                    let active_rho = density.is_block_active(span.bx, span.by, span.bz);
+                    let active_temp =
+                        temperature.is_some_and(|tg| tg.is_block_active(span.bx, span.by, span.bz));
 
-                    let active_rho = density.is_block_active(bx as usize, by as usize, bz as usize);
-                    let active_temp = temperature.is_some_and(|tg| {
-                        tg.is_block_active(bx as usize, by as usize, bz as usize)
-                    });
-
-                    if (active_rho || active_temp) && t_next_block > t_cur {
-                        let mut tm = t_cur + 0.5 * micro_step;
-                        while tm < t_next_block && transmittance >= 1e-3 {
-                            let seg = (t_next_block - (tm - 0.5 * micro_step)).min(micro_step);
+                    if (active_rho || active_temp) && span.t_exit > span.t_enter {
+                        let mut tm = span.t_enter + 0.5 * micro_step;
+                        while tm < span.t_exit && transmittance >= 1e-3 {
+                            let seg = (span.t_exit - (tm - 0.5 * micro_step)).min(micro_step);
                             let pos = [
                                 cfg.camera_pos[0] + dir[0] * tm,
                                 cfg.camera_pos[1] + dir[1] * tm,
@@ -530,28 +440,6 @@ pub fn render_sparse_volume_exr(
                                 transmittance *= step_trans;
                             }
                             tm += micro_step;
-                        }
-                    }
-
-                    // Advance Amanatides–Woo DDA to next 8^3 macro-block.
-                    t_cur = t_next_block;
-                    if t_max_x <= t_max_y && t_max_x <= t_max_z {
-                        bx += step_x;
-                        t_max_x += t_delta_x;
-                        if bx < 0 || bx >= bdims[0] as isize {
-                            break;
-                        }
-                    } else if t_max_y <= t_max_z {
-                        by += step_y;
-                        t_max_y += t_delta_y;
-                        if by < 0 || by >= bdims[1] as isize {
-                            break;
-                        }
-                    } else {
-                        bz += step_z;
-                        t_max_z += t_delta_z;
-                        if bz < 0 || bz >= bdims[2] as isize {
-                            break;
                         }
                     }
                 }

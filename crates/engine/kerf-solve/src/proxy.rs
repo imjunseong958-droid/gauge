@@ -3875,7 +3875,7 @@ pub fn auto_block_proxy(
             "overwrite gen=mesh@1 at={first_f}f dur={dur_f}f on={rt} as=proxy_room"
         ));
         lines.push(
-            "set proxy_room kind=box width=6.5 height=3.2 length=6.5 color=#3b424c x=0 y=0 z=3.2"
+            "set proxy_room kind=box width=8.0 height=3.2 length=12.0 color=#3b424c x=0 y=0 z=2.5"
                 .to_owned(),
         );
     }
@@ -4391,7 +4391,7 @@ mod tests {
                  sequence s1 rate=16 size=320x180 audio=48000\n  \
                    track V1 video\n    \
                      clip room gen=mesh@1 at=0f dur=4f\n      \
-                       set kind=box width=4.0 height=2.2 length=8.0 color=#d0d4dc x=0 y=0 z=4.0\n  \
+                       set kind=box width=4.0 height=2.2 length=12.0 color=#d0d4dc x=0 y=0 z=2.0\n  \
                    track V2 video\n    \
                      clip left_curb gen=mesh@1 at=0f dur=4f\n      \
                        set kind=box width=0.18 height=0.12 length=7.5 color=#202834 x=-0.9 y=0.52 z=4.0\n  \

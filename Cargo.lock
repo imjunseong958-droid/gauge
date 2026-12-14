@@ -4048,6 +4048,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-plugin-host"
+version = "0.1.8"
+dependencies = [
+ "base64",
+ "kerf-audio",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "kerf-protocol"
 version = "0.1.8"
 dependencies = [

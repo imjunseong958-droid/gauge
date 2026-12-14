@@ -1,0 +1,29 @@
+[package]
+name = "kerf-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Crash-isolated native CLAP 1.2 / VST3 / NKS out-of-process audio plugin host speaking kerf-plugin-host-shm-v2"
+
+[[bin]]
+name = "kerf-plugin-host"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+kerf-audio = { path = "../../crates/compute/kerf-audio" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

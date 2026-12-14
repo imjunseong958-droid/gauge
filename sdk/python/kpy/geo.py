@@ -18,8 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from .glb import Material, Vec3, _coerce_material, _colour_spec, _vec3
-from .project import _find_kerf_bin, _kerf_ran
+from .glb import Material, Vec3, _coerce_material, _colour_spec, _run_scene_json, _vec3
 
 
 @dataclass(frozen=True)
@@ -459,10 +458,9 @@ class Geo:
         """Evaluate the DAG in Rust without writing a `.glb` and return topological/manifold diagnostics."""
         req: dict[str, Any] = {"op": "geo", "graph": self.to_graph_spec()}
         with tempfile.TemporaryDirectory(prefix="kerf_geo_") as tmp_s:
-            tmp = Path(tmp_s)
-            (tmp / "geo.json").write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
-            out_txt = _kerf_ran(_find_kerf_bin(), ["scene", str(tmp / "geo.json")])
-            return GeoReport.from_json(json.loads(out_txt))
+            spec_path = Path(tmp_s) / "geo.json"
+            spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+            return GeoReport.from_json(_run_scene_json(spec_path, "geo"))
 
     def save(
         self,
@@ -491,10 +489,9 @@ class Geo:
             req["constraints_out"] = str(Path(constraints_out).resolve())
 
         with tempfile.TemporaryDirectory(prefix="kerf_geo_") as tmp_s:
-            tmp = Path(tmp_s)
-            (tmp / "geo.json").write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
-            out_txt = _kerf_ran(_find_kerf_bin(), ["scene", str(tmp / "geo.json")])
-            return GeoReport.from_json(json.loads(out_txt))
+            spec_path = Path(tmp_s) / "geo.json"
+            spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+            return GeoReport.from_json(_run_scene_json(spec_path, "geo"))
 
     def to_glb_bytes(
         self,

@@ -23,6 +23,7 @@ pub mod director;
 pub mod fluid;
 pub mod fracture;
 pub mod ipc;
+pub mod mpm;
 mod obstacle;
 pub mod port_hamiltonian;
 pub mod solver;
@@ -47,6 +48,7 @@ pub use ipc::{
     closest_point_on_triangle, ipc_barrier, step_surface_ipc, IpcConfig, IpcObstacle,
     IpcSurfaceEnergy,
 };
+pub use mpm::{MpmConfig, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;
 pub use port_hamiltonian::{
     CoupledPhsWorld, CouplingPort, EnergyBalanceReport, PhsRigidBody, PortEndpoint,

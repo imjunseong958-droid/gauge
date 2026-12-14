@@ -12,18 +12,19 @@ use super::{dot, minus, unit, Scene, Vector};
 use crate::draw::kernel::{self, KernelOp};
 use crate::draw::ClipPlan;
 use kerf_geom::dec::CotangentOperator;
-use kerf_gpu::{wgpu, Gpu};
+use kerf_geom::geo::{GeoError, GeoTable};
+use kerf_gpu::{Gpu, PointKernelSpec};
 use kerf_kernel::program::{
-    pack_surface_points, CompiledProgram, InputMask, ProgramUniforms, SurfacePoint,
-    MAX_COMPOSED_STAGES, SURFACE_WORKGROUP_SIZE,
+    pack_geo_points, pack_surface_points, CompiledProgram, InputMask, ProgramUniforms,
+    SurfacePoint, MAX_COMPOSED_STAGES, SURFACE_WORKGROUP_SIZE,
 };
 use kerf_kernel::stdlib::{self, StdlibKernel, StdlibKind};
+use kerf_kernel::wrangle::{apply_wrangle_with_eval, WrangleTarget};
 use kerf_model::{Effect, Params, Time};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 const MAX_COMPILED_CACHE: usize = 256;
-const MAX_GPU_PIPELINE_CACHE: usize = 128;
 
 /// Resolve the Surface-domain Kernel DSL source string and optional stdlib definition for
 /// `kernel.fx@1 op=surface`.
@@ -263,72 +264,68 @@ fn compute_welded_mean_curvature(
 /// evaluation (`eval_surface_slice`) avoids synchronous buffer upload/readback stall overhead.
 const SURFACE_GPU_MIN_POINTS: usize = 512;
 
-struct CachedSurfacePipeline {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::ComputePipeline,
-}
-
 fn eval_surface_batch_gpu(
-    gpu: &'static Gpu,
+    gpu: &Gpu,
     program: &CompiledProgram,
     uniforms: &ProgramUniforms,
     points: &[SurfacePoint],
 ) -> Option<Vec<[f32; 4]>> {
-    type PipeKey = (usize, (u64, u64));
-    static PIPES: OnceLock<Mutex<HashMap<PipeKey, Arc<CachedSurfacePipeline>>>> = OnceLock::new();
-    let cache = PIPES.get_or_init(|| Mutex::new(HashMap::new()));
-    let key: PipeKey = (gpu as *const Gpu as usize, program.fingerprint());
-
-    let cached = {
-        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.get(&key).cloned()
-    };
-    let pipe = match cached {
-        Some(hit) => hit,
-        None => {
-            let shader = program.wgsl_cached();
-            let built = gpu
-                .build(|device| {
-                    let layout = kerf_gpu::surface_kernel_layout(device);
-                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("kerf-surface-kernel"),
-                        source: wgpu::ShaderSource::Wgsl(shader.wgsl.as_str().into()),
-                    });
-                    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some("kerf-surface-kernel-pl"),
-                        bind_group_layouts: &[Some(&layout)],
-                        immediate_size: 0,
-                    });
-                    let pipeline =
-                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                            label: Some("kerf-surface-kernel-pipe"),
-                            layout: Some(&pl),
-                            module: &module,
-                            entry_point: Some(shader.entry_point),
-                            compilation_options: Default::default(),
-                            cache: None,
-                        });
-                    Arc::new(CachedSurfacePipeline { layout, pipeline })
-                })
-                .ok()?;
-            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.len() >= MAX_GPU_PIPELINE_CACHE {
-                guard.clear();
-            }
-            guard.insert(key, Arc::clone(&built));
-            built
-        }
-    };
-
+    let shader = program.wgsl_cached();
     let packed_pts = pack_surface_points(points);
     let packed_u = uniforms.pack_padded();
-    gpu.dispatch_surface_kernel(
-        &pipe.layout,
-        &pipe.pipeline,
+    gpu.dispatch_cached_point_kernel(
+        PointKernelSpec {
+            fingerprint: program.fingerprint(),
+            wgsl: &shader.wgsl,
+            entry_point: shader.entry_point,
+            workgroup_size: SURFACE_WORKGROUP_SIZE,
+        },
         &packed_u,
         &packed_pts,
         points.len(),
-        SURFACE_WORKGROUP_SIZE,
+    )
+}
+
+/// Apply a compiled [`kerf_kernel::program::KernelDomain::Geometry`] Wrangle over a [`GeoTable`],
+/// accelerating evaluation through `kerf-gpu`'s unified cached WGSL compute pipeline (`fused_geometry`)
+/// when `gpu` is available, and falling back transparently to Rayon-parallel CPU bytecode evaluation.
+pub fn apply_geometry_wrangle_gpu(
+    gpu: Option<&Gpu>,
+    geo: &GeoTable,
+    program: &CompiledProgram,
+    uniforms: &ProgramUniforms,
+    target: &WrangleTarget,
+    group: Option<&str>,
+    recompute_normals: bool,
+) -> std::result::Result<GeoTable, GeoError> {
+    apply_wrangle_with_eval(
+        geo,
+        program,
+        uniforms,
+        target,
+        group,
+        recompute_normals,
+        |points, u| {
+            if let Some(gpu) = gpu {
+                let shader = program.wgsl_cached();
+                let packed_pts = pack_geo_points(points);
+                let packed_u = u.pack_padded();
+                if let Some(out) = gpu.dispatch_cached_point_kernel(
+                    PointKernelSpec {
+                        fingerprint: program.fingerprint(),
+                        wgsl: &shader.wgsl,
+                        entry_point: shader.entry_point,
+                        workgroup_size: SURFACE_WORKGROUP_SIZE,
+                    },
+                    &packed_u,
+                    &packed_pts,
+                    points.len(),
+                ) {
+                    return out;
+                }
+            }
+            program.eval_geometry_slice(points, u)
+        },
     )
 }
 

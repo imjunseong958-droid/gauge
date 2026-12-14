@@ -22,6 +22,7 @@ use kerf_oracle::{LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext};
 use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
+use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver};
 use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
 use serde::{Deserialize, Serialize};
 
@@ -219,6 +220,175 @@ pub enum SimSolverSpec {
         #[serde(default)]
         render: Option<VolumeRenderConfig>,
     },
+    /// Unified MLS-MPM / APIC continuum solver (Liquid, Neo-Hookean elastic, or Snow/Granular)
+    /// seeded from any procedural `GeoGraphSpec`, reconstructing watertight Surface Nets `.usda`
+    /// meshes and optional sparse `.kvdb` density volumes.
+    Mpm {
+        graph: GeoGraphSpec,
+        #[serde(default)]
+        material: MpmMaterialSpec,
+        #[serde(default = "default_mpm_dims")]
+        dims: [usize; 3],
+        #[serde(default = "default_mpm_voxel_size")]
+        voxel_size: f64,
+        #[serde(default = "default_mpm_origin")]
+        origin: [f64; 3],
+        #[serde(default = "default_mpm_particle_spacing")]
+        particle_spacing: f64,
+        #[serde(default = "default_mpm_density")]
+        density: f64,
+        #[serde(default)]
+        initial_velocity: [f64; 3],
+        #[serde(default = "default_frames")]
+        frames: usize,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_gravity")]
+        gravity: [f64; 3],
+        #[serde(default = "default_mpm_friction")]
+        boundary_friction: f64,
+        #[serde(default)]
+        surface_voxel_size: Option<f64>,
+        #[serde(default)]
+        particle_radius: Option<f64>,
+        /// Optional sibling sparse `.kvdb` density volume output path.
+        #[serde(default)]
+        kvdb_out: Option<PathBuf>,
+    },
+}
+
+/// Declarative continuum material model for `SimSolverSpec::Mpm`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MpmMaterialSpec {
+    Liquid {
+        #[serde(default = "default_mpm_bulk")]
+        bulk_modulus: f64,
+        #[serde(default = "default_mpm_gamma")]
+        gamma: f64,
+        #[serde(default = "default_mpm_viscosity")]
+        viscosity: f64,
+    },
+    NeoHookean {
+        #[serde(default = "default_mpm_youngs")]
+        youngs_modulus: f64,
+        #[serde(default = "default_mpm_poisson")]
+        poisson_ratio: f64,
+    },
+    Snow {
+        #[serde(default = "default_mpm_youngs")]
+        youngs_modulus: f64,
+        #[serde(default = "default_mpm_poisson")]
+        poisson_ratio: f64,
+        #[serde(default = "default_mpm_theta_c")]
+        critical_compression: f64,
+        #[serde(default = "default_mpm_theta_s")]
+        critical_stretch: f64,
+        #[serde(default = "default_mpm_hardening")]
+        hardening: f64,
+    },
+}
+
+impl Default for MpmMaterialSpec {
+    fn default() -> Self {
+        Self::Liquid {
+            bulk_modulus: default_mpm_bulk(),
+            gamma: default_mpm_gamma(),
+            viscosity: default_mpm_viscosity(),
+        }
+    }
+}
+
+impl From<&MpmMaterialSpec> for MpmMaterial {
+    fn from(spec: &MpmMaterialSpec) -> Self {
+        match *spec {
+            MpmMaterialSpec::Liquid {
+                bulk_modulus,
+                gamma,
+                viscosity,
+            } => Self::Liquid {
+                bulk_modulus,
+                gamma,
+                viscosity,
+            },
+            MpmMaterialSpec::NeoHookean {
+                youngs_modulus,
+                poisson_ratio,
+            } => Self::NeoHookean {
+                youngs_modulus,
+                poisson_ratio,
+            },
+            MpmMaterialSpec::Snow {
+                youngs_modulus,
+                poisson_ratio,
+                critical_compression,
+                critical_stretch,
+                hardening,
+            } => Self::Snow {
+                youngs_modulus,
+                poisson_ratio,
+                critical_compression,
+                critical_stretch,
+                hardening,
+            },
+        }
+    }
+}
+
+fn default_mpm_dims() -> [usize; 3] {
+    [24, 24, 24]
+}
+
+fn default_mpm_voxel_size() -> f64 {
+    0.1
+}
+
+fn default_mpm_origin() -> [f64; 3] {
+    [-1.2, 0.0, -1.2]
+}
+
+fn default_mpm_particle_spacing() -> f64 {
+    0.065
+}
+
+fn default_mpm_density() -> f64 {
+    1000.0
+}
+
+fn default_mpm_friction() -> f64 {
+    0.25
+}
+
+fn default_mpm_bulk() -> f64 {
+    400.0
+}
+
+fn default_mpm_gamma() -> f64 {
+    3.0
+}
+
+fn default_mpm_viscosity() -> f64 {
+    0.04
+}
+
+fn default_mpm_youngs() -> f64 {
+    5000.0
+}
+
+fn default_mpm_poisson() -> f64 {
+    0.25
+}
+
+fn default_mpm_theta_c() -> f64 {
+    0.025
+}
+
+fn default_mpm_theta_s() -> f64 {
+    0.0075
+}
+
+fn default_mpm_hardening() -> f64 {
+    10.0
 }
 
 fn default_fluid_dims() -> [usize; 3] {
@@ -840,6 +1010,136 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 exr_bytes,
                 active_volume_blocks: Some(active_blocks),
                 volume_stats,
+            })
+        }
+        SimSolverSpec::Mpm {
+            graph,
+            material,
+            dims,
+            voxel_size,
+            origin,
+            particle_spacing,
+            density,
+            initial_velocity,
+            frames,
+            fps,
+            gravity,
+            boundary_friction,
+            surface_voxel_size,
+            particle_radius,
+            kvdb_out,
+        } => {
+            let frames = (*frames).max(1);
+            let fps = if fps.is_finite() && *fps > 0.0 {
+                *fps
+            } else {
+                24.0
+            };
+            let dt = 1.0 / fps;
+            let eval = eval_geo_graph(graph)
+                .map_err(|e| EngineError::msg(format!("evaluating mpm input geo: {e}")))?;
+
+            let mut solver = MpmSolver::new(MpmConfig {
+                dims: *dims,
+                voxel_size: *voxel_size,
+                origin: *origin,
+                gravity: *gravity,
+                material: MpmMaterial::from(material),
+                boundary_friction: *boundary_friction,
+                ..MpmConfig::default()
+            })
+            .map_err(|e| EngineError::msg(format!("initializing mpm solver: {e}")))?;
+
+            let seeded = solver
+                .seed_from_geo(&eval.geo, *particle_spacing, *density, *initial_velocity)
+                .map_err(|e| EngineError::msg(format!("seeding mpm particles: {e}")))?;
+            if seeded == 0 {
+                return Err(EngineError::msg(
+                    "mpm solver seeded 0 particles inside grid domain (check geometry vs origin/dims)",
+                ));
+            }
+
+            let mut max_speed = 0.0f64;
+            let mut last_stats = solver.stats(0);
+            for _frame in 0..frames {
+                last_stats = solver
+                    .step(dt)
+                    .map_err(|e| EngineError::msg(format!("mpm step failed: {e}")))?;
+                max_speed = max_speed.max(last_stats.max_speed);
+            }
+
+            let sparse_vol = solver.extract_density_volume();
+            let active_blocks = sparse_vol.active_block_count();
+
+            if let Some(rel) = kvdb_out {
+                let kvdb_abs = base_dir.join(rel);
+                if let Some(parent) = kvdb_abs.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        EngineError::msg(format!("making {}: {e}", parent.display()))
+                    })?;
+                }
+                let mut archive = kerf_interchange::kvdb::KvdbArchive::new();
+                archive.insert("density", sparse_vol);
+                let bytes = kerf_interchange::kvdb::write_kvdb(&archive)
+                    .map_err(|e| EngineError::msg(format!("encoding mpm kvdb: {e}")))?;
+                std::fs::write(&kvdb_abs, bytes).map_err(|e| {
+                    EngineError::msg(format!("writing {}: {e}", kvdb_abs.display()))
+                })?;
+            }
+
+            let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
+                let surf_vox = surface_voxel_size.unwrap_or((*voxel_size * 0.85).max(0.02));
+                let p_rad = particle_radius.unwrap_or((*particle_spacing * 1.25).max(surf_vox));
+                let surface_geo = solver
+                    .reconstruct_surface_geo(surf_vox, p_rad)
+                    .map_err(|e| EngineError::msg(format!("reconstructing mpm surface: {e}")))?;
+                let mut stage = UsdStage::new("World");
+                stage.fps = fps;
+                stage.doc = Some("Kerf Unified MLS-MPM / APIC Continuum DOP output".to_owned());
+                let mat_name = format!("{}_mat", req.name);
+                stage.materials.push(UsdMaterial {
+                    name: mat_name.clone(),
+                    diffuse_color: match material {
+                        MpmMaterialSpec::Liquid { .. } => [0.12, 0.45, 0.82],
+                        MpmMaterialSpec::NeoHookean { .. } => [0.85, 0.25, 0.35],
+                        MpmMaterialSpec::Snow { .. } => [0.92, 0.95, 0.98],
+                    },
+                    roughness: match material {
+                        MpmMaterialSpec::Liquid { .. } => 0.08,
+                        MpmMaterialSpec::NeoHookean { .. } => 0.3,
+                        MpmMaterialSpec::Snow { .. } => 0.78,
+                    },
+                    metallic: 0.0,
+                    ..UsdMaterial::default()
+                });
+                let mut mesh = UsdMesh::from_geo(&req.name, surface_geo);
+                mesh.material_binding = Some(stage.material_path(&mat_name));
+                stage.children.push(UsdPrim::Mesh(mesh));
+                let (p, n) = write_usd_file(base_dir, rel, &stage)?;
+                (Some(p), n)
+            } else {
+                (None, 0)
+            };
+
+            Ok(SimReport {
+                solver: "mpm".to_owned(),
+                frames,
+                fps,
+                piece_count: last_stats.particle_count,
+                initial_bonds: 0,
+                intact_bonds: 0,
+                broken_bonds: 0,
+                break_events: Vec::new(),
+                min_obstacle_clearance: None,
+                min_y: last_stats.min_y,
+                max_speed,
+                final_positions: vec![last_stats.center_of_mass],
+                usd_out,
+                usd_bytes,
+                exr_out: None,
+                exr_bytes: None,
+                active_volume_blocks: Some(active_blocks),
+                volume_stats: None,
             })
         }
     }

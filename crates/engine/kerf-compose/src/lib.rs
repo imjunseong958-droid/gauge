@@ -16,6 +16,7 @@ pub(crate) use kerf_decode::sound;
 use kerf_model::{Catalog, Project, Rate, Time};
 
 pub use draw::kernel::{kernel_scene_warnings, validate_kernels, KernelCompileError};
+pub use draw::three_d::surface::apply_geometry_wrangle_gpu;
 pub use kerf_decode::footage::decode_video_frame_rgb8;
 pub use kerf_model::program::ComposeError;
 pub use worldsheet::CompiledWorldsheet;

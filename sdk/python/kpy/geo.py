@@ -573,3 +573,9 @@ class Geo:
         from .sim import simulate_ipc as _sim_ipc
 
         return _sim_ipc(self, **kwargs)
+
+    def simulate_mpm(self, **kwargs: Any) -> Any:
+        """Run unified MLS-MPM / APIC continuum physics (liquid / elastic / snow) seeded from this `Geo`."""
+        from .sim import simulate_mpm as _sim_mpm
+
+        return _sim_mpm(self, **kwargs)

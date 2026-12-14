@@ -141,6 +141,32 @@ pub fn apply_wrangle(
     group: Option<&str>,
     recompute_normals: bool,
 ) -> Result<GeoTable, GeoError> {
+    apply_wrangle_with_eval(
+        geo,
+        program,
+        uniforms,
+        target,
+        group,
+        recompute_normals,
+        |points, u| program.eval_geometry_slice(points, u),
+    )
+}
+
+/// Apply a compiled [`KernelDomain::Geometry`] Wrangle using a custom pointwise evaluator (such as
+/// `kerf-gpu`'s cached WGSL `fused_geometry` compute pipeline with Rayon CPU fallback), sharing
+/// identical validation, group masking, attribute writeback, and normal recomputation.
+pub fn apply_wrangle_with_eval<F>(
+    geo: &GeoTable,
+    program: &CompiledProgram,
+    uniforms: &ProgramUniforms,
+    target: &WrangleTarget,
+    group: Option<&str>,
+    recompute_normals: bool,
+    eval: F,
+) -> Result<GeoTable, GeoError>
+where
+    F: FnOnce(&[GeoPoint], &ProgramUniforms) -> Vec<[f32; 4]>,
+{
     if program.domain() != KernelDomain::Geometry {
         return Err(GeoError::InvalidParameter {
             op: "apply_wrangle",
@@ -161,7 +187,17 @@ pub fn apply_wrangle(
     };
 
     let points = extract_geo_points(geo, program.inputs())?;
-    let evaluated = program.eval_geometry_slice(&points, uniforms);
+    let evaluated = eval(&points, uniforms);
+    if evaluated.len() != points.len() {
+        return Err(GeoError::InvalidParameter {
+            op: "apply_wrangle_with_eval",
+            reason: format!(
+                "evaluator returned {} outputs for {} points",
+                evaluated.len(),
+                points.len()
+            ),
+        });
+    }
 
     let mut out = geo.clone();
     match target {

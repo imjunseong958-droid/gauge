@@ -629,3 +629,157 @@ def optimize_wrangle_design(
         spec_path = Path(tmp_s) / "inverse_design.json"
         spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
         return InverseDesignReport.from_json(_run_scene_json(spec_path, "inverse_design"))
+
+
+@dataclass(frozen=True)
+class MpmLiquid:
+    """Weakly-compressible Newtonian liquid material for `simulate_mpm` (Tait EOS + viscosity)."""
+
+    bulk_modulus: float = 400.0
+    gamma: float = 3.0
+    viscosity: float = 0.04
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "kind": "liquid",
+            "bulk_modulus": float(self.bulk_modulus),
+            "gamma": float(self.gamma),
+            "viscosity": float(self.viscosity),
+        }
+
+
+@dataclass(frozen=True)
+class MpmNeoHookean:
+    """Finite-strain Neo-Hookean hyperelastic elastomer/jelly material for `simulate_mpm`."""
+
+    youngs_modulus: float = 5000.0
+    poisson_ratio: float = 0.25
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "kind": "neo_hookean",
+            "youngs_modulus": float(self.youngs_modulus),
+            "poisson_ratio": float(self.poisson_ratio),
+        }
+
+
+@dataclass(frozen=True)
+class MpmSnow:
+    """Elasto-plastic snow / granular solid material for `simulate_mpm` (SVD yield + hardening)."""
+
+    youngs_modulus: float = 5000.0
+    poisson_ratio: float = 0.2
+    critical_compression: float = 0.025
+    critical_stretch: float = 0.0075
+    hardening: float = 10.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "kind": "snow",
+            "youngs_modulus": float(self.youngs_modulus),
+            "poisson_ratio": float(self.poisson_ratio),
+            "critical_compression": float(self.critical_compression),
+            "critical_stretch": float(self.critical_stretch),
+            "hardening": float(self.hardening),
+        }
+
+
+def build_mpm_request(
+    geo: Geo,
+    *,
+    material: MpmLiquid | MpmNeoHookean | MpmSnow | None = None,
+    dims: tuple[int, int, int] = (24, 24, 24),
+    voxel_size: float = 0.1,
+    origin: Vec3 = (-1.2, 0.0, -1.2),
+    particle_spacing: float = 0.065,
+    density: float = 1000.0,
+    initial_velocity: Vec3 = (0.0, 0.0, 0.0),
+    frames: int = 24,
+    fps: float = 24.0,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    boundary_friction: float = 0.25,
+    surface_voxel_size: float | None = None,
+    particle_radius: float | None = None,
+    usd_out: str | Path | None = None,
+    kvdb_out: str | Path | None = None,
+    name: str = "mpm_sim",
+) -> dict[str, Any]:
+    """Compile a declarative unified MLS-MPM / APIC continuum DOP request dict."""
+    mat = material if material is not None else MpmLiquid()
+    req: dict[str, Any] = {
+        "op": "sim",
+        "solver": "mpm",
+        "name": str(name),
+        "graph": geo.to_graph_spec(),
+        "material": mat.to_spec(),
+        "dims": [int(dims[0]), int(dims[1]), int(dims[2])],
+        "voxel_size": float(voxel_size),
+        "origin": _vec3(origin),
+        "particle_spacing": float(particle_spacing),
+        "density": float(density),
+        "initial_velocity": _vec3(initial_velocity),
+        "frames": int(frames),
+        "fps": float(fps),
+        "gravity": _vec3(gravity),
+        "boundary_friction": float(boundary_friction),
+    }
+    if surface_voxel_size is not None:
+        req["surface_voxel_size"] = float(surface_voxel_size)
+    if particle_radius is not None:
+        req["particle_radius"] = float(particle_radius)
+    if usd_out is not None:
+        u_path = Path(usd_out).resolve()
+        u_path.parent.mkdir(parents=True, exist_ok=True)
+        req["usd_out"] = str(u_path)
+    if kvdb_out is not None:
+        k_path = Path(kvdb_out).resolve()
+        k_path.parent.mkdir(parents=True, exist_ok=True)
+        req["kvdb_out"] = str(k_path)
+    return req
+
+
+def simulate_mpm(
+    geo: Geo,
+    *,
+    material: MpmLiquid | MpmNeoHookean | MpmSnow | None = None,
+    dims: tuple[int, int, int] = (24, 24, 24),
+    voxel_size: float = 0.1,
+    origin: Vec3 = (-1.2, 0.0, -1.2),
+    particle_spacing: float = 0.065,
+    density: float = 1000.0,
+    initial_velocity: Vec3 = (0.0, 0.0, 0.0),
+    frames: int = 24,
+    fps: float = 24.0,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    boundary_friction: float = 0.25,
+    surface_voxel_size: float | None = None,
+    particle_radius: float | None = None,
+    usd_out: str | Path | None = None,
+    kvdb_out: str | Path | None = None,
+    name: str = "mpm_sim",
+) -> SimReport:
+    """Run unified MLS-MPM / APIC continuum physics (liquid / Neo-Hookean / snow) in Rust."""
+    req = build_mpm_request(
+        geo,
+        material=material,
+        dims=dims,
+        voxel_size=voxel_size,
+        origin=origin,
+        particle_spacing=particle_spacing,
+        density=density,
+        initial_velocity=initial_velocity,
+        frames=frames,
+        fps=fps,
+        gravity=gravity,
+        boundary_friction=boundary_friction,
+        surface_voxel_size=surface_voxel_size,
+        particle_radius=particle_radius,
+        usd_out=usd_out,
+        kvdb_out=kvdb_out,
+        name=name,
+    )
+    with tempfile.TemporaryDirectory(prefix="kerf_mpm_") as tmp_s:
+        spec_path = Path(tmp_s) / "mpm.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+

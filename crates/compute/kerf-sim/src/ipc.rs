@@ -15,8 +15,6 @@
 //!   both deterministic zero-model optimizers and guarded NeDO neural optimizers stay strictly
 //!   intersection-free and Lyapunov-monotone.
 
-use std::collections::HashMap;
-
 use kerf_geom::bvh::try_unit3;
 use kerf_model::Time;
 use kerf_oracle::{
@@ -295,12 +293,196 @@ pub fn ccd_point_triangle_ca(
     (t * eta).clamp(1e-9, 1.0)
 }
 
+/// Exact closest points `(pa, pb)` and parameters `(s, t) in [0, 1]^2` between two line segments
+/// `A = [a0, a1]` and `B = [b0, b1]` (Ericson, *Real-Time Collision Detection*, §5.1.9).
+pub fn closest_points_segment_segment(
+    a0: [f64; 3],
+    a1: [f64; 3],
+    b0: [f64; 3],
+    b1: [f64; 3],
+) -> ([f64; 3], [f64; 3], f64, f64) {
+    let d1 = sub3(a1, a0);
+    let d2 = sub3(b1, b0);
+    let r = sub3(a0, b0);
+    let a = dot3(d1, d1);
+    let e = dot3(d2, d2);
+    let f = dot3(d2, r);
+    const EPS: f64 = 1e-18;
+
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0.0, 0.0)
+    } else if a <= EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot3(d1, r);
+        if e <= EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot3(d1, d2);
+            let denom = a * e - b * b;
+            let mut s_val = if denom > EPS {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let t_nom = b * s_val + f;
+            let t_val = if t_nom < 0.0 {
+                s_val = (-c / a).clamp(0.0, 1.0);
+                0.0
+            } else if t_nom > e {
+                s_val = ((b - c) / a).clamp(0.0, 1.0);
+                1.0
+            } else {
+                t_nom / e
+            };
+            (s_val, t_val)
+        }
+    };
+
+    (add3(a0, mul3(d1, s)), add3(b0, mul3(d2, t)), s, t)
+}
+
+/// Conservative Advancement CCD lower bound $\alpha \in [0, 1]$ for moving segment
+/// `(a0 + t*da0, a1 + t*da1)` against moving segment `(b0 + t*db0, b1 + t*db1)`.
+///
+/// Uses the exact Lipschitz-1 bound $v_{\max} = \max(\|da_0\|, \|da_1\|) + \max(\|db_0\|, \|db_1\|)$,
+/// guaranteeing zero missed edge-edge intersections.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "moving edge-edge CCD takes start positions and displacements for all 4 endpoints plus eta"
+)]
+pub fn ccd_edge_edge_ca(
+    a0: [f64; 3],
+    da0: [f64; 3],
+    a1: [f64; 3],
+    da1: [f64; 3],
+    b0: [f64; 3],
+    db0: [f64; 3],
+    b1: [f64; 3],
+    db1: [f64; 3],
+    eta: f64,
+) -> f64 {
+    let v_max = len3(da0).max(len3(da1)) + len3(db0).max(len3(db1));
+    if v_max <= 1e-12 {
+        return 1.0;
+    }
+    let mut t = 0.0;
+    let stop_dist = 1e-7;
+    for _ in 0..32 {
+        let qa0 = add3(a0, mul3(da0, t));
+        let qa1 = add3(a1, mul3(da1, t));
+        let qb0 = add3(b0, mul3(db0, t));
+        let qb1 = add3(b1, mul3(db1, t));
+        let (pa, pb, _, _) = closest_points_segment_segment(qa0, qa1, qb0, qb1);
+        let d = len3(sub3(pa, pb));
+        if d <= stop_dist {
+            return (t * eta).max(0.0);
+        }
+        let dt = (d / v_max) * eta;
+        if t + dt >= 1.0 {
+            return 1.0;
+        }
+        t += dt;
+    }
+    (t * eta).clamp(1e-9, 1.0)
+}
+
+/// Deterministic 64-bit spatial cell key packing signed 21-bit `(cx, cy, cz)` coordinates
+/// without hash collisions across `[-1_048_576, 1_048_575]^3`.
+#[inline]
+fn pack_cell_key(cx: i32, cy: i32, cz: i32) -> u64 {
+    const MASK: u64 = (1u64 << 21) - 1;
+    let x = ((i64::from(cx) + (1i64 << 20)) as u64) & MASK;
+    let y = ((i64::from(cy) + (1i64 << 20)) as u64) & MASK;
+    let z = ((i64::from(cz) + (1i64 << 20)) as u64) & MASK;
+    x | (y << 21) | (z << 42)
+}
+
+/// Flat cell-sorted broadphase grid storing contiguous `(cell_key, prim_idx)` pairs (eliminates
+/// per-cell `HashMap<_, Vec<_>>` allocations and removes arbitrary cell-span truncation caps).
+struct FlatSpatialHash {
+    inv_cell: f64,
+    entries: Vec<(u64, u32)>,
+}
+
+impl FlatSpatialHash {
+    fn build(aabbs: &[([f64; 3], [f64; 3])], cell_size: f64) -> Self {
+        let inv_cell = 1.0 / cell_size.max(1e-4);
+        let mut entries = Vec::with_capacity(aabbs.len().saturating_mul(4));
+        for (idx, &(lo, hi)) in aabbs.iter().enumerate() {
+            let c0 = [
+                (lo[0] * inv_cell).floor() as i32,
+                (lo[1] * inv_cell).floor() as i32,
+                (lo[2] * inv_cell).floor() as i32,
+            ];
+            let c1 = [
+                (hi[0] * inv_cell).floor() as i32,
+                (hi[1] * inv_cell).floor() as i32,
+                (hi[2] * inv_cell).floor() as i32,
+            ];
+            for cz in c0[2]..=c1[2] {
+                for cy in c0[1]..=c1[1] {
+                    for cx in c0[0]..=c1[0] {
+                        entries.push((pack_cell_key(cx, cy, cz), idx as u32));
+                    }
+                }
+            }
+        }
+        entries.sort_unstable();
+        Self { inv_cell, entries }
+    }
+
+    fn query_aabb(&self, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<usize>) {
+        out.clear();
+        let c0 = [
+            (lo[0] * self.inv_cell).floor() as i32,
+            (lo[1] * self.inv_cell).floor() as i32,
+            (lo[2] * self.inv_cell).floor() as i32,
+        ];
+        let c1 = [
+            (hi[0] * self.inv_cell).floor() as i32,
+            (hi[1] * self.inv_cell).floor() as i32,
+            (hi[2] * self.inv_cell).floor() as i32,
+        ];
+        for cz in c0[2]..=c1[2] {
+            for cy in c0[1]..=c1[1] {
+                for cx in c0[0]..=c1[0] {
+                    let key = pack_cell_key(cx, cy, cz);
+                    let start = self.entries.partition_point(|&(k, _)| k < key);
+                    let mut i = start;
+                    while i < self.entries.len() && self.entries[i].0 == key {
+                        out.push(self.entries[i].1 as usize);
+                        i += 1;
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
+fn extract_unique_edges(triangles: &[[u32; 3]]) -> Vec<[u32; 2]> {
+    let mut edges = Vec::with_capacity(triangles.len().saturating_mul(3));
+    for &[i0, i1, i2] in triangles {
+        for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+            if a != b {
+                edges.push(if a < b { [a, b] } else { [b, a] });
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
 /// Variational incremental potential combining [`SurfaceVariationalEnergy`] with IPC rigid-obstacle
-/// barriers and deformable vertex-triangle self-collision barriers.
+/// barriers and full deformable **Vertex–Triangle (VT) + Edge–Edge (EE)** self-collision barriers.
 #[derive(Clone, Debug)]
 pub struct IpcSurfaceEnergy {
     base: SurfaceVariationalEnergy,
     triangles: Vec<[u32; 3]>,
+    edges: Vec<[u32; 2]>,
     obstacles: Vec<IpcObstacle>,
     cfg: IpcConfig,
     /// Optional fixed vertex mask (`true` = free, `false` = pinned/static).
@@ -318,9 +500,11 @@ impl IpcSurfaceEnergy {
         cfg.validate()?;
         let n = inv_mass.len() / 3;
         let free = (0..n).map(|i| inv_mass[i * 3] > 0.0).collect();
+        let edges = extract_unique_edges(&triangles);
         Ok(Self {
             base,
             triangles,
+            edges,
             obstacles,
             cfg,
             free,
@@ -341,23 +525,51 @@ impl IpcSurfaceEnergy {
         }
     }
 
-    /// Spatial grid broadphase collecting candidate `(vertex_idx, tri_idx)` self-collision pairs
-    /// whose expanded AABBs overlap within `pad`.
+    fn adaptive_cell_size(&self, q: &[f64], dq: Option<&[f64]>, pad: f64) -> f64 {
+        let mut max_span = pad * 2.0;
+        let mut sum_edge = 0.0;
+        let mut cnt = 0usize;
+        for &[a, b] in self.edges.iter().take(256) {
+            let pa = Self::pos_at(q, a as usize);
+            let pb = Self::pos_at(q, b as usize);
+            let el = len3(sub3(pb, pa));
+            sum_edge += el;
+            cnt += 1;
+            if let Some(d) = dq {
+                max_span = max_span.max(len3(Self::pos_at(d, a as usize)));
+                max_span = max_span.max(len3(Self::pos_at(d, b as usize)));
+            }
+        }
+        let mean_edge = if cnt > 0 {
+            sum_edge / cnt as f64
+        } else {
+            pad * 2.0
+        };
+        // Keep average primitive span within ~2 cells so no arbitrary cell-span cap is ever needed.
+        (pad * 2.0)
+            .max(mean_edge * 1.5)
+            .max(max_span * 0.5)
+            .max(1e-3)
+    }
+
+    /// Flat cell-sorted broadphase collecting candidate `(vertex_idx, tri_idx)` VT self-collision
+    /// pairs and `(edge_a, edge_b)` EE non-adjacent self-collision pairs with zero missed large
+    /// primitives.
     fn self_collision_candidates(
         &self,
         q: &[f64],
         dq: Option<&[f64]>,
         pad: f64,
-    ) -> Vec<(usize, usize)> {
+    ) -> SelfCollisionCandidates {
         let nv = q.len() / 3;
         if !self.cfg.enable_self_collision || self.triangles.is_empty() || nv == 0 {
-            return Vec::new();
+            return SelfCollisionCandidates::default();
         }
-        let cell_size = (pad * 2.0).max(1e-3);
-        let inv_cell = 1.0 / cell_size;
-        let mut grid: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+        let cell_size = self.adaptive_cell_size(q, dq, pad);
 
-        for (ti, &[i0, i1, i2]) in self.triangles.iter().enumerate() {
+        // 1. Triangle AABBs -> FlatSpatialHash -> VT candidates.
+        let mut tri_aabbs = Vec::with_capacity(self.triangles.len());
+        for &[i0, i1, i2] in &self.triangles {
             let mut lo = [f64::INFINITY; 3];
             let mut hi = [f64::NEG_INFINITY; 3];
             for idx in [i0 as usize, i1 as usize, i2 as usize] {
@@ -374,31 +586,14 @@ impl IpcSurfaceEnergy {
                     }
                 }
             }
-            let c0 = [
-                ((lo[0] - pad) * inv_cell).floor() as i32,
-                ((lo[1] - pad) * inv_cell).floor() as i32,
-                ((lo[2] - pad) * inv_cell).floor() as i32,
-            ];
-            let c1 = [
-                ((hi[0] + pad) * inv_cell).floor() as i32,
-                ((hi[1] + pad) * inv_cell).floor() as i32,
-                ((hi[2] + pad) * inv_cell).floor() as i32,
-            ];
-            // Bound cell span per triangle to avoid blowup on giant triangles.
-            let span_x = (c1[0] - c0[0]).min(8);
-            let span_y = (c1[1] - c0[1]).min(8);
-            let span_z = (c1[2] - c0[2]).min(8);
-            for cz in c0[2]..=(c0[2] + span_z) {
-                for cy in c0[1]..=(c0[1] + span_y) {
-                    for cx in c0[0]..=(c0[0] + span_x) {
-                        grid.entry([cx, cy, cz]).or_default().push(ti);
-                    }
-                }
-            }
+            tri_aabbs.push((
+                [lo[0] - pad, lo[1] - pad, lo[2] - pad],
+                [hi[0] + pad, hi[1] + pad, hi[2] + pad],
+            ));
         }
-
-        let mut pairs = Vec::new();
-        let mut seen = Vec::new();
+        let tri_hash = FlatSpatialHash::build(&tri_aabbs, cell_size);
+        let mut vt_pairs = Vec::new();
+        let mut hits = Vec::new();
         for v in 0..nv {
             let p0 = Self::pos_at(q, v);
             let mut lo = p0;
@@ -410,39 +605,87 @@ impl IpcSurfaceEnergy {
                     hi[k] = hi[k].max(p1[k]);
                 }
             }
-            let c0 = [
-                (lo[0] * inv_cell).floor() as i32,
-                (lo[1] * inv_cell).floor() as i32,
-                (lo[2] * inv_cell).floor() as i32,
-            ];
-            let c1 = [
-                (hi[0] * inv_cell).floor() as i32,
-                (hi[1] * inv_cell).floor() as i32,
-                (hi[2] * inv_cell).floor() as i32,
-            ];
-            seen.clear();
-            for cz in c0[2]..=c1[2].min(c0[2] + 4) {
-                for cy in c0[1]..=c1[1].min(c0[1] + 4) {
-                    for cx in c0[0]..=c1[0].min(c0[0] + 4) {
-                        if let Some(tris) = grid.get(&[cx, cy, cz]) {
-                            for &ti in tris {
-                                let [i0, i1, i2] = self.triangles[ti];
-                                let vu = v as u32;
-                                if vu == i0 || vu == i1 || vu == i2 {
-                                    continue;
-                                }
-                                if !seen.contains(&ti) {
-                                    seen.push(ti);
-                                    pairs.push((v, ti));
-                                }
-                            }
-                        }
-                    }
+            tri_hash.query_aabb(lo, hi, &mut hits);
+            let vu = v as u32;
+            for &ti in &hits {
+                let [i0, i1, i2] = self.triangles[ti];
+                if vu == i0 || vu == i1 || vu == i2 {
+                    continue;
+                }
+                let (tlo, thi) = tri_aabbs[ti];
+                if hi[0] >= tlo[0]
+                    && lo[0] <= thi[0]
+                    && hi[1] >= tlo[1]
+                    && lo[1] <= thi[1]
+                    && hi[2] >= tlo[2]
+                    && lo[2] <= thi[2]
+                {
+                    vt_pairs.push((v, ti));
                 }
             }
         }
-        pairs
+
+        // 2. Edge AABBs -> FlatSpatialHash -> EE candidates (non-adjacent pairs with ei < ej).
+        let mut edge_aabbs = Vec::with_capacity(self.edges.len());
+        let half_pad = 0.5 * pad;
+        for &[a, b] in &self.edges {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for idx in [a as usize, b as usize] {
+                let p = Self::pos_at(q, idx);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                if let Some(d) = dq {
+                    let p1 = add3(p, Self::pos_at(d, idx));
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(p1[k]);
+                        hi[k] = hi[k].max(p1[k]);
+                    }
+                }
+            }
+            edge_aabbs.push((
+                [lo[0] - half_pad, lo[1] - half_pad, lo[2] - half_pad],
+                [hi[0] + half_pad, hi[1] + half_pad, hi[2] + half_pad],
+            ));
+        }
+        let edge_hash = FlatSpatialHash::build(&edge_aabbs, cell_size);
+        let mut ee_pairs = Vec::new();
+        for (ei, &(elo, ehi)) in edge_aabbs.iter().enumerate() {
+            let [a0, a1] = self.edges[ei];
+            edge_hash.query_aabb(elo, ehi, &mut hits);
+            for &ej in &hits {
+                if ej <= ei {
+                    continue;
+                }
+                let [b0, b1] = self.edges[ej];
+                if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
+                    continue;
+                }
+                let (blo, bhi) = edge_aabbs[ej];
+                if ehi[0] >= blo[0]
+                    && elo[0] <= bhi[0]
+                    && ehi[1] >= blo[1]
+                    && elo[1] <= bhi[1]
+                    && ehi[2] >= blo[2]
+                    && elo[2] <= bhi[2]
+                {
+                    ee_pairs.push((ei, ej));
+                }
+            }
+        }
+        SelfCollisionCandidates {
+            vt: vt_pairs,
+            ee: ee_pairs,
+        }
     }
+}
+
+#[derive(Default)]
+struct SelfCollisionCandidates {
+    vt: Vec<(usize, usize)>,
+    ee: Vec<(usize, usize)>,
 }
 
 impl VariationalEnergy for IpcSurfaceEnergy {
@@ -511,8 +754,9 @@ impl VariationalEnergy for IpcSurfaceEnergy {
             }
         }
 
-        // 2. Deformable vertex-triangle self-collision barriers.
-        for (v, ti) in self.self_collision_candidates(q, None, d_hat) {
+        // 2. Deformable Vertex-Triangle (VT) & Edge-Edge (EE) self-collision barriers.
+        let cands = self.self_collision_candidates(q, None, d_hat);
+        for (v, ti) in cands.vt {
             let [i0, i1, i2] = self.triangles[ti];
             let p = Self::pos_at(q, v);
             let a = Self::pos_at(q, i0 as usize);
@@ -534,6 +778,34 @@ impl VariationalEnergy for IpcSurfaceEnergy {
                     self.add_grad(&mut eval.residual_grad, i0 as usize, mul3(g_p, -bary[0]));
                     self.add_grad(&mut eval.residual_grad, i1 as usize, mul3(g_p, -bary[1]));
                     self.add_grad(&mut eval.residual_grad, i2 as usize, mul3(g_p, -bary[2]));
+                }
+            }
+        }
+
+        for (ei, ej) in cands.ee {
+            let [a0, a1] = self.edges[ei];
+            let [b0, b1] = self.edges[ej];
+            let (pa, pb, s, t) = closest_points_segment_segment(
+                Self::pos_at(q, a0 as usize),
+                Self::pos_at(q, a1 as usize),
+                Self::pos_at(q, b0 as usize),
+                Self::pos_at(q, b1 as usize),
+            );
+            let diff = sub3(pa, pb);
+            let d = len3(diff);
+            if d < d_hat {
+                let (bv, db, _) = ipc_barrier(d, d_hat);
+                if !bv.is_finite() {
+                    eval.energy = f64::INFINITY;
+                    return eval;
+                }
+                eval.energy += kappa * bv;
+                if let Some(n) = try_unit3(diff) {
+                    let g = mul3(n, kappa * db);
+                    self.add_grad(&mut eval.residual_grad, a0 as usize, mul3(g, 1.0 - s));
+                    self.add_grad(&mut eval.residual_grad, a1 as usize, mul3(g, s));
+                    self.add_grad(&mut eval.residual_grad, b0 as usize, mul3(g, -(1.0 - t)));
+                    self.add_grad(&mut eval.residual_grad, b1 as usize, mul3(g, -t));
                 }
             }
         }
@@ -578,9 +850,10 @@ impl VariationalEnergy for IpcSurfaceEnergy {
             }
         }
 
-        // 2. Deformable self-collision CCD.
+        // 2. Deformable VT + EE self-collision CCD.
         if self.cfg.enable_self_collision {
-            for (v, ti) in self.self_collision_candidates(q, Some(dq), self.cfg.d_hat) {
+            let cands = self.self_collision_candidates(q, Some(dq), self.cfg.d_hat);
+            for (v, ti) in cands.vt {
                 let [i0, i1, i2] = self.triangles[ti];
                 let a_self = ccd_point_triangle_ca(
                     Self::pos_at(q, v),
@@ -594,6 +867,25 @@ impl VariationalEnergy for IpcSurfaceEnergy {
                     eta,
                 );
                 alpha = alpha.min(a_self);
+                if alpha <= 0.0 {
+                    return 0.0;
+                }
+            }
+            for (ei, ej) in cands.ee {
+                let [a0, a1] = self.edges[ei];
+                let [b0, b1] = self.edges[ej];
+                let a_ee = ccd_edge_edge_ca(
+                    Self::pos_at(q, a0 as usize),
+                    Self::pos_at(dq, a0 as usize),
+                    Self::pos_at(q, a1 as usize),
+                    Self::pos_at(dq, a1 as usize),
+                    Self::pos_at(q, b0 as usize),
+                    Self::pos_at(dq, b0 as usize),
+                    Self::pos_at(q, b1 as usize),
+                    Self::pos_at(dq, b1 as usize),
+                    eta,
+                );
+                alpha = alpha.min(a_ee);
                 if alpha <= 0.0 {
                     return 0.0;
                 }
@@ -678,4 +970,98 @@ pub fn step_surface_ipc(
         velocities: next_velocities,
     };
     Ok((next_state, outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::DEFAULT_STEP_FLICKS;
+
+    #[test]
+    fn edge_edge_ipc_barrier_gradient_and_ccd_prevent_scissoring() {
+        // Two disjoint triangles whose non-adjacent skew edges cross in XZ separated by y = 0.015.
+        let pos = vec![
+            [-0.2, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            [0.0, 0.0, -0.3],
+            [0.0, 0.015, -0.2],
+            [0.0, 0.015, 0.2],
+            [0.3, 0.015, 0.0],
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 0.0;
+        spec.bending_stiffness = 0.0;
+        spec.gravity = [0.0; 3];
+        let state = spec.initial_state();
+        let cfg = IpcConfig {
+            d_hat: 0.04,
+            kappa: 200.0,
+            enable_self_collision: true,
+            ccd_eta: 0.8,
+        };
+        let (vstate, energy) =
+            build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), vec![], cfg).unwrap();
+
+        // 1. Finite-difference gradient check on EE barrier along Y.
+        let eval0 = energy.evaluate(&vstate.q);
+        assert!(eval0.energy.is_finite() && eval0.energy > 0.0);
+        let eps = 1e-6;
+        for v in [0usize, 1, 3, 4] {
+            let mut qp = vstate.q.clone();
+            let mut qm = vstate.q.clone();
+            qp[v * 3 + 1] += eps;
+            qm[v * 3 + 1] -= eps;
+            let fd = (energy.evaluate(&qp).energy - energy.evaluate(&qm).energy) / (2.0 * eps);
+            let ana = eval0.residual_grad[v * 3 + 1];
+            assert!(
+                (fd - ana).abs() < 1e-3 * fd.abs().max(1.0),
+                "EE IPC barrier gradient mismatch at v={v}: fd={fd} ana={ana}"
+            );
+        }
+
+        // 2. Scissoring displacement (upper triangle moving down by -0.05 across lower edge)
+        //    must be clamped strictly before contact (alpha < 0.30).
+        let mut dq = vec![0.0; vstate.q.len()];
+        for v in 3..6 {
+            dq[v * 3 + 1] = -0.05;
+        }
+        let alpha = energy.max_feasible_step(&vstate.q, &dq);
+        assert!(
+            alpha > 0.0 && alpha < 0.30,
+            "EE CCD must halt crossing edges strictly prior to intersection, got alpha={alpha}"
+        );
+    }
+
+    #[test]
+    fn flat_spatial_hash_detects_large_triangle_without_cell_span_truncation() {
+        // One huge triangle spanning 4.0m with small d_hat = 0.02 (200x d_hat) + point near far corner.
+        let pos = vec![
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [0.0, 0.0, 4.0],
+            [1.8, 0.01, 1.8],
+            [2.0, 0.01, 1.8],
+            [1.8, 0.01, 2.0],
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 0.0;
+        spec.bending_stiffness = 0.0;
+        spec.gravity = [0.0; 3];
+        let state = spec.initial_state();
+        let cfg = IpcConfig {
+            d_hat: 0.02,
+            kappa: 100.0,
+            enable_self_collision: true,
+            ccd_eta: 0.8,
+        };
+        let (vstate, energy) =
+            build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), vec![], cfg).unwrap();
+        let eval = energy.evaluate(&vstate.q);
+        assert!(
+            eval.energy > 0.0,
+            "FlatSpatialHash must detect vertex above large triangle without min(8) truncation"
+        );
+    }
 }

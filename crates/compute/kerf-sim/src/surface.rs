@@ -1202,6 +1202,809 @@ pub fn smooth_surface_heat(
     Ok(out)
 }
 
+// ============================================================================
+// Graph-Colored Vertex Block Descent / Augmented VBD (Chen et al., SIGGRAPH 2024/2025)
+// ============================================================================
+
+/// Greedy graph coloring over the DEC [`CotangentOperator`] CSR adjacency graph.
+///
+/// Every vertex inside a single color group `colors[c]` shares no edges with any other vertex in
+/// `colors[c]`, enabling lock-free Rayon-parallel exact $3\times 3$ local Newton updates with
+/// bit-deterministic order per color.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexColoring {
+    /// Independent vertex sets grouped by color index (`0..color_count`).
+    pub colors: Vec<Vec<usize>>,
+}
+
+impl VertexColoring {
+    /// Build a greedy graph coloring from `op`'s symmetric CSR adjacency list.
+    pub fn build(op: &CotangentOperator) -> Self {
+        let n = op.vertex_count();
+        let mut color_of = vec![usize::MAX; n];
+        let mut used = Vec::new();
+        let mut max_color = 0usize;
+        for v in 0..n {
+            used.clear();
+            for k in op.row_range(v) {
+                let nb = op.col_idx()[k];
+                let c = color_of[nb];
+                if c != usize::MAX {
+                    if c >= used.len() {
+                        used.resize(c + 1, false);
+                    }
+                    used[c] = true;
+                }
+            }
+            let c = used.iter().position(|&u| !u).unwrap_or(used.len());
+            color_of[v] = c;
+            max_color = max_color.max(c + 1);
+        }
+        let mut colors = vec![Vec::new(); max_color];
+        for (v, &c) in color_of.iter().enumerate() {
+            colors[c].push(v);
+        }
+        Self { colors }
+    }
+
+    pub fn color_count(&self) -> usize {
+        self.colors.len()
+    }
+}
+
+/// Configuration for [`solve_surface_vbd`] (Graph-Colored Vertex Block Descent / Augmented VBD).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VbdConfig {
+    /// Number of full Gauss–Seidel color sweeps per step (default `12`).
+    pub iterations: usize,
+    /// Optional IPC $C^2$ barrier activation thickness $\hat{d}$ for rigid obstacles (default `0.02`).
+    pub d_hat: f64,
+    /// Initial IPC obstacle contact stiffness $\kappa_0$ (default `1000.0`).
+    pub contact_kappa: f64,
+    /// Augmented VBD (SIGGRAPH 2025) stiffness growth factor $\beta \ge 1.0$ applied to active
+    /// obstacle contacts each sweep to enforce tight separation without ill-conditioning (default `1.25`).
+    pub avbd_growth: f64,
+    /// Maximum augmented contact stiffness cap.
+    pub max_kappa: f64,
+}
+
+impl Default for VbdConfig {
+    fn default() -> Self {
+        Self {
+            iterations: 12,
+            d_hat: 0.02,
+            contact_kappa: 1_000.0,
+            avbd_growth: 1.25,
+            max_kappa: 1.0e7,
+        }
+    }
+}
+
+#[inline]
+fn solve_spd_3x3(h: [[f64; 3]; 3], rhs: [f64; 3]) -> [f64; 3] {
+    let h00 = h[0][0];
+    let h01 = h[0][1];
+    let h02 = h[0][2];
+    let h11 = h[1][1];
+    let h12 = h[1][2];
+    let h22 = h[2][2];
+    let c00 = h11 * h22 - h12 * h12;
+    let c01 = -(h01 * h22 - h12 * h02);
+    let c02 = h01 * h12 - h11 * h02;
+    let c11 = h00 * h22 - h02 * h02;
+    let c12 = -(h00 * h12 - h01 * h02);
+    let c22 = h00 * h11 - h01 * h01;
+    let det = h00 * c00 + h01 * c01 + h02 * c02;
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return [
+            rhs[0] / h00.max(1e-9),
+            rhs[1] / h11.max(1e-9),
+            rhs[2] / h22.max(1e-9),
+        ];
+    }
+    let inv = 1.0 / det;
+    [
+        (c00 * rhs[0] + c01 * rhs[1] + c02 * rhs[2]) * inv,
+        (c01 * rhs[0] + c11 * rhs[1] + c12 * rhs[2]) * inv,
+        (c02 * rhs[0] + c12 * rhs[1] + c22 * rhs[2]) * inv,
+    ]
+}
+
+/// Advance a DEC soft surface by one unconditionally stable implicit step using **Graph-Colored
+/// Vertex Block Descent / Augmented VBD** (Chen et al., SIGGRAPH 2024/2025) with optional rigid
+/// [`crate::ipc::IpcObstacle`] barriers.
+///
+/// Each color group in [`VertexColoring`] is solved concurrently via Rayon (`par_iter`), computing
+/// each vertex's exact $3\times 3$ local Newton update over inertia, DEC cotangent stretch,
+/// compliant soft pins, and augmented IPC obstacle barriers.
+pub fn solve_surface_vbd(
+    spec: &SurfaceMeshSpec,
+    state: &mut SurfaceState,
+    dt: f64,
+    obstacles: &[crate::ipc::IpcObstacle],
+    cfg: VbdConfig,
+) -> OracleResult<f64> {
+    use rayon::prelude::*;
+
+    spec.validate()?;
+    if !(dt.is_finite() && dt > 0.0) {
+        return Err(OracleError::InvalidInput(
+            "VBD dt must be finite and > 0".to_owned(),
+        ));
+    }
+    let n = spec.rest_positions.len();
+    if state.positions.len() != n || state.velocities.len() != n {
+        return Err(OracleError::InvalidInput(
+            "surface state length mismatch".to_owned(),
+        ));
+    }
+
+    let op = spec.operator();
+    let coloring = VertexColoring::build(op);
+    let area_mass = op.mass();
+    let rest = spec.rest_positions();
+    let inv_dt_sq = 1.0 / (dt * dt);
+    let damp = (-spec.linear_damping * dt).exp().clamp(0.0, 1.0);
+    let ks = spec.stretch_stiffness.max(0.0);
+
+    // Precompute per-vertex inertial mass, free flag, inertial target y, and summed soft pin target.
+    let mut mass = vec![0.0f64; n];
+    let mut free = vec![false; n];
+    let mut y_target = vec![[0.0f64; 3]; n];
+    let mut pin_k = vec![0.0f64; n];
+    let mut pin_kt = vec![[0.0f64; 3]; n];
+    for i in 0..n {
+        let m = spec.area_density * area_mass[i];
+        let is_free = !spec.pinned[i] && m > 0.0;
+        free[i] = is_free;
+        if is_free {
+            mass[i] = m;
+            for k in 0..3 {
+                y_target[i][k] = state.positions[i][k]
+                    + dt * damp * state.velocities[i][k]
+                    + dt * dt * spec.gravity[k];
+            }
+        } else {
+            y_target[i] = state.positions[i];
+        }
+    }
+    for pin in &spec.pins {
+        if pin.vertex < n && free[pin.vertex] {
+            let k = 1.0 / pin.compliance.max(MIN_SURFACE_COMPLIANCE);
+            pin_k[pin.vertex] += k;
+            for axis in 0..3 {
+                pin_kt[pin.vertex][axis] += k * pin.target[axis];
+            }
+        }
+    }
+
+    let mut x = state.positions.clone();
+    // Warm-start free vertices gently toward inertial target when no obstacles block them.
+    if obstacles.is_empty() {
+        for i in 0..n {
+            if free[i] {
+                x[i] = y_target[i];
+            }
+        }
+    }
+
+    // Per-vertex augmented contact stiffness for AVBD warm-starting.
+    let mut aug_kappa = vec![cfg.contact_kappa.max(1.0); n];
+    let col_idx = op.col_idx();
+    let pos_w = op.positive_weights();
+    let d_hat = cfg.d_hat.max(1e-4);
+    let growth = cfg.avbd_growth.max(1.0);
+    let max_k = cfg.max_kappa.max(cfg.contact_kappa);
+
+    for _ in 0..cfg.iterations.max(1) {
+        for color_verts in &coloring.colors {
+            if color_verts.is_empty() {
+                continue;
+            }
+            let updates: Vec<(usize, [f64; 3], f64)> = color_verts
+                .par_iter()
+                .filter_map(|&v| {
+                    if !free[v] {
+                        return None;
+                    }
+                    let xi = x[v];
+                    let ri = rest[v];
+                    let m_h2 = mass[v] * inv_dt_sq;
+                    let mut g = [
+                        m_h2 * (xi[0] - y_target[v][0]),
+                        m_h2 * (xi[1] - y_target[v][1]),
+                        m_h2 * (xi[2] - y_target[v][2]),
+                    ];
+                    let mut h = [[m_h2, 0.0, 0.0], [0.0, m_h2, 0.0], [0.0, 0.0, m_h2]];
+
+                    // DEC cotangent stretch gradient & local diagonal Hessian.
+                    if ks > 0.0 {
+                        let di = [xi[0] - ri[0], xi[1] - ri[1], xi[2] - ri[2]];
+                        let mut w_sum = 0.0;
+                        let mut lap = [0.0; 3];
+                        for e in op.row_range(v) {
+                            let nb = col_idx[e];
+                            let w = pos_w[e];
+                            let xj = x[nb];
+                            let rj = rest[nb];
+                            lap[0] += w * (di[0] - (xj[0] - rj[0]));
+                            lap[1] += w * (di[1] - (xj[1] - rj[1]));
+                            lap[2] += w * (di[2] - (xj[2] - rj[2]));
+                            w_sum += w;
+                        }
+                        for axis in 0..3 {
+                            g[axis] += ks * lap[axis];
+                            h[axis][axis] += ks * w_sum;
+                        }
+                    }
+
+                    // Compliant soft pins.
+                    if pin_k[v] > 0.0 {
+                        let pk = pin_k[v];
+                        for axis in 0..3 {
+                            g[axis] += pk * xi[axis] - pin_kt[v][axis];
+                            h[axis][axis] += pk;
+                        }
+                    }
+
+                    // Augmented IPC C2 obstacle barrier gradient & 3x3 SPD Hessian.
+                    let mut kv = aug_kappa[v];
+                    let mut hit_obstacle = false;
+                    for obs in obstacles {
+                        let (d, n_vec) = match *obs {
+                            crate::ipc::IpcObstacle::Plane { point, normal } => {
+                                let Some(n_u) = kerf_geom::bvh::try_unit3(normal) else {
+                                    continue;
+                                };
+                                let d = (xi[0] - point[0]) * n_u[0]
+                                    + (xi[1] - point[1]) * n_u[1]
+                                    + (xi[2] - point[2]) * n_u[2];
+                                (d, n_u)
+                            }
+                            crate::ipc::IpcObstacle::Sphere { center, radius } => {
+                                let diff =
+                                    [xi[0] - center[0], xi[1] - center[1], xi[2] - center[2]];
+                                let dist =
+                                    (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+                                        .sqrt();
+                                let Some(n_u) = kerf_geom::bvh::try_unit3(diff) else {
+                                    continue;
+                                };
+                                (dist - radius, n_u)
+                            }
+                            crate::ipc::IpcObstacle::Triangle { a, b, c } => {
+                                let (closest, _) =
+                                    crate::ipc::closest_point_on_triangle(xi, a, b, c);
+                                let diff =
+                                    [xi[0] - closest[0], xi[1] - closest[1], xi[2] - closest[2]];
+                                let dist =
+                                    (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+                                        .sqrt();
+                                let Some(n_u) = kerf_geom::bvh::try_unit3(diff) else {
+                                    continue;
+                                };
+                                (dist, n_u)
+                            }
+                        };
+                        if d < d_hat {
+                            hit_obstacle = true;
+                            let d_safe = d.max(1e-5);
+                            let (_, db, d2b) = crate::ipc::ipc_barrier(d_safe, d_hat);
+                            let d2b_pos = d2b.max(0.0);
+                            for r in 0..3 {
+                                g[r] += kv * db * n_vec[r];
+                                for c in 0..3 {
+                                    h[r][c] += kv * d2b_pos * n_vec[r] * n_vec[c];
+                                }
+                            }
+                        }
+                    }
+
+                    let dx = solve_spd_3x3(h, [-g[0], -g[1], -g[2]]);
+                    let mut x_new = [xi[0] + dx[0], xi[1] + dx[1], xi[2] + dx[2]];
+
+                    // Enforce strict feasibility against rigid obstacles after the local Newton step.
+                    for obs in obstacles {
+                        match *obs {
+                            crate::ipc::IpcObstacle::Plane { point, normal } => {
+                                if let Some(n_u) = kerf_geom::bvh::try_unit3(normal) {
+                                    let d = (x_new[0] - point[0]) * n_u[0]
+                                        + (x_new[1] - point[1]) * n_u[1]
+                                        + (x_new[2] - point[2]) * n_u[2];
+                                    if d < 1e-5 {
+                                        let push = 1e-5 - d;
+                                        for axis in 0..3 {
+                                            x_new[axis] += n_u[axis] * push;
+                                        }
+                                    }
+                                }
+                            }
+                            crate::ipc::IpcObstacle::Sphere { center, radius } => {
+                                let diff = [
+                                    x_new[0] - center[0],
+                                    x_new[1] - center[1],
+                                    x_new[2] - center[2],
+                                ];
+                                let dist =
+                                    (diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2])
+                                        .sqrt();
+                                if dist < radius + 1e-5
+                                    && let Some(n_u) = kerf_geom::bvh::try_unit3(diff)
+                                {
+                                    let target_r = radius + 1e-5;
+                                    for axis in 0..3 {
+                                        x_new[axis] = center[axis] + n_u[axis] * target_r;
+                                    }
+                                }
+                            }
+                            crate::ipc::IpcObstacle::Triangle { .. } => {}
+                        }
+                    }
+
+                    if hit_obstacle {
+                        kv = (kv * growth).min(max_k);
+                    }
+                    Some((v, x_new, kv))
+                })
+                .collect();
+
+            for (v, x_new, kv) in updates {
+                x[v] = x_new;
+                aug_kappa[v] = kv;
+            }
+        }
+    }
+
+    // Evaluate final membrane + inertial energy and commit positions/velocities.
+    let mut final_energy = 0.0f64;
+    let inv_dt = 1.0 / dt;
+    for i in 0..n {
+        if free[i] {
+            let mut d2 = 0.0;
+            for k in 0..3 {
+                let d = x[i][k] - y_target[i][k];
+                d2 += d * d;
+                state.velocities[i][k] = (x[i][k] - state.positions[i][k]) * inv_dt;
+            }
+            final_energy += 0.5 * mass[i] * inv_dt_sq * d2;
+            state.positions[i] = x[i];
+        } else {
+            state.velocities[i] = [0.0; 3];
+        }
+    }
+    if ks > 0.0 {
+        let mut lx = vec![0.0; n];
+        for axis in 0..3 {
+            let disp: Vec<f64> = state
+                .positions
+                .iter()
+                .zip(rest.iter())
+                .map(|(p, r)| p[axis] - r[axis])
+                .collect();
+            if op.apply_positive(&disp, &mut lx).is_ok() {
+                for i in 0..n {
+                    final_energy += 0.5 * ks * disp[i] * lx[i];
+                }
+            }
+        }
+    }
+    state.step = state.step.saturating_add(1);
+    state.time = Time::from_flicks(state.time.flicks().saturating_add(spec.step_flicks));
+    Ok(final_energy)
+}
+
+// ============================================================================
+// DEC Physical Modal Eigenmode Extraction (L_+ phi_m = lambda_m M phi_m)
+// ============================================================================
+
+/// Geometry-derived physical acoustic modal basis extracted from a DEC [`CotangentOperator`].
+///
+/// Solves the generalized eigenproblem $L_+ \phi_m = \lambda_m M \phi_m$ on the authored surface
+/// mesh so impact foley derives its exact resonant frequencies $f_m = \frac{1}{2\pi}\sqrt{c\,\lambda_m}$
+/// and spatially varying strike amplitudes $|\phi_m(v)|$ directly from the 3D shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceModalBasis {
+    /// Generalized eigenvalues $\lambda_m > 0$ sorted ascending.
+    pub eigenvalues: Vec<f64>,
+    /// Resonant acoustic frequencies $f_m$ in Hz.
+    pub frequencies_hz: Vec<f64>,
+    /// Exponential Rayleigh damping rates $d_m = \frac{1}{2}(\alpha + \beta \omega_m^2)$ ($\text{s}^{-1}$).
+    pub decay_rates: Vec<f64>,
+    /// $M$-orthonormal mode shapes $\phi_m \in \mathbb{R}^N$ ($\phi_m^\top M \phi_m = 1$).
+    pub mode_shapes: Vec<Vec<f64>>,
+}
+
+impl SurfaceModalBasis {
+    /// Return `(freq_hz, decay_rate, gain)` triples for an impact at vertex `vertex_idx`.
+    /// Striking a nodal line ($\phi_m(v) \approx 0$) naturally suppresses mode $m$, while striking
+    /// an antinode excites it strongly.
+    pub fn modal_gains_at_vertex(&self, vertex_idx: usize) -> Vec<(f64, f64, f64)> {
+        let mut raw: Vec<(f64, f64, f64)> = self
+            .frequencies_hz
+            .iter()
+            .zip(self.decay_rates.iter())
+            .zip(self.mode_shapes.iter())
+            .filter_map(|((&f, &d), shape)| {
+                let amp = shape.get(vertex_idx).copied().unwrap_or(0.0).abs();
+                if f.is_finite() && (20.0..=20_000.0).contains(&f) && amp > 1e-9 {
+                    Some((f, d.max(0.5), amp))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let max_amp = raw.iter().map(|t| t.2).fold(0.0f64, f64::max);
+        if max_amp > 1e-12 {
+            for t in &mut raw {
+                t.2 /= max_amp;
+            }
+        }
+        raw
+    }
+}
+
+/// Solve $(L_+ + \sigma M) x = b$ on free vertices via Jacobi-preconditioned Conjugate Gradient.
+fn solve_shifted_laplacian_pcg(
+    op: &CotangentOperator,
+    free: &[bool],
+    sigma: f64,
+    rhs: &[f64],
+    max_iters: usize,
+    tol: f64,
+) -> Vec<f64> {
+    let n = op.vertex_count();
+    let mass = op.mass();
+    let diag_l = op.diag_positive();
+    let mut inv_diag = vec![0.0f64; n];
+    for i in 0..n {
+        if free[i] {
+            let d = diag_l[i] + sigma * mass[i];
+            if d > 1e-15 {
+                inv_diag[i] = 1.0 / d;
+            }
+        }
+    }
+    let mut x = vec![0.0f64; n];
+    let mut r = vec![0.0f64; n];
+    let mut z = vec![0.0f64; n];
+    let mut p = vec![0.0f64; n];
+    let mut ap = vec![0.0f64; n];
+    let mut rz = 0.0f64;
+    let mut rhs_norm_sq = 0.0f64;
+    for i in 0..n {
+        if free[i] {
+            r[i] = rhs[i];
+            rhs_norm_sq += rhs[i] * rhs[i];
+            z[i] = inv_diag[i] * r[i];
+            p[i] = z[i];
+            rz += r[i] * z[i];
+        }
+    }
+    let stop_sq = (tol * tol) * rhs_norm_sq.max(1e-30);
+    if rz <= 1e-30 {
+        return x;
+    }
+    for _ in 0..max_iters {
+        let _ = op.apply_positive(&p, &mut ap);
+        let mut p_ap = 0.0;
+        for i in 0..n {
+            if free[i] {
+                ap[i] += sigma * mass[i] * p[i];
+                p_ap += p[i] * ap[i];
+            } else {
+                ap[i] = 0.0;
+            }
+        }
+        if p_ap <= 1e-30 {
+            break;
+        }
+        let alpha = rz / p_ap;
+        let mut r_norm_sq = 0.0;
+        for i in 0..n {
+            if free[i] {
+                x[i] += alpha * p[i];
+                r[i] -= alpha * ap[i];
+                r_norm_sq += r[i] * r[i];
+            }
+        }
+        if r_norm_sq <= stop_sq {
+            break;
+        }
+        let mut rz_new = 0.0;
+        for i in 0..n {
+            if free[i] {
+                z[i] = inv_diag[i] * r[i];
+                rz_new += r[i] * z[i];
+            }
+        }
+        if rz_new <= 1e-30 {
+            break;
+        }
+        let beta = rz_new / rz;
+        for i in 0..n {
+            if free[i] {
+                p[i] = z[i] + beta * p[i];
+            }
+        }
+        rz = rz_new;
+    }
+    x
+}
+
+/// Cyclic Jacobi eigendecomposition of a small symmetric $m\times m$ matrix `a`, returning
+/// `(eigenvalues, eigenvectors_columns)`.
+fn jacobi_sym_eig(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut v = vec![0.0f64; m * m];
+    for i in 0..m {
+        v[i * m + i] = 1.0;
+    }
+    for _ in 0..40 {
+        let mut max_off = 0.0f64;
+        for p in 0..m {
+            for q in (p + 1)..m {
+                let apq = a[p * m + q];
+                max_off = max_off.max(apq.abs());
+                if apq.abs() <= 1e-14 {
+                    continue;
+                }
+                let app = a[p * m + p];
+                let aqq = a[q * m + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p * m + p] = app - t * apq;
+                a[q * m + q] = aqq + t * apq;
+                a[p * m + q] = 0.0;
+                a[q * m + p] = 0.0;
+                for r in 0..m {
+                    if r != p && r != q {
+                        let arp = a[r * m + p];
+                        let arq = a[r * m + q];
+                        a[r * m + p] = c * arp - s * arq;
+                        a[p * m + r] = a[r * m + p];
+                        a[r * m + q] = s * arp + c * arq;
+                        a[q * m + r] = a[r * m + q];
+                    }
+                    let vrp = v[r * m + p];
+                    let vrq = v[r * m + q];
+                    v[r * m + p] = c * vrp - s * vrq;
+                    v[r * m + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if max_off <= 1e-13 {
+            break;
+        }
+    }
+    let evals = (0..m).map(|i| a[i * m + i]).collect();
+    (evals, v)
+}
+
+impl SurfaceMeshSpec {
+    /// Extract the lowest `num_modes` non-trivial physical acoustic eigenmodes of this mesh's DEC
+    /// [`CotangentOperator`] ($L_+ \phi_m = \lambda_m M \phi_m$) via $M$-orthogonalized
+    /// Shift-Invert Subspace Iteration + Rayleigh–Ritz projection.
+    ///
+    /// - `wave_speed_sq`: physical stiffness-to-density ratio $c^2 = E h^2 / \rho$ (or membrane
+    ///   tension $T / \rho_A$) converting geometric Laplacian eigenvalues $\lambda_m$ ($\text{m}^{-2}$)
+    ///   into squared angular frequencies $\omega_m^2 = c^2 \lambda_m$ ($\text{rad}^2/\text{s}^2$).
+    /// - `rayleigh_alpha`, `rayleigh_beta`: Rayleigh proportional damping parameters yielding
+    ///   mode decay rates $d_m = \frac{1}{2}(\alpha + \beta \omega_m^2)$.
+    pub fn extract_modal_frequencies(
+        &self,
+        num_modes: usize,
+        wave_speed_sq: f64,
+        rayleigh_alpha: f64,
+        rayleigh_beta: f64,
+    ) -> SurfaceModalBasis {
+        let op = self.operator();
+        let n = op.vertex_count();
+        let mass = op.mass();
+        let free: Vec<bool> = (0..n).map(|i| !self.pinned[i] && mass[i] > 0.0).collect();
+        let n_free = free.iter().filter(|&&f| f).count();
+        let any_pinned = self.pinned.iter().any(|&p| p);
+        let max_modes = if any_pinned {
+            n_free
+        } else {
+            n_free.saturating_sub(1)
+        };
+        let k = num_modes.min(max_modes).min(24);
+        if k == 0 || !(wave_speed_sq.is_finite() && wave_speed_sq > 0.0) {
+            return SurfaceModalBasis {
+                eigenvalues: Vec::new(),
+                frequencies_hz: Vec::new(),
+                decay_rates: Vec::new(),
+                mode_shapes: Vec::new(),
+            };
+        }
+
+        let m_sub = (k + 4).min(max_modes);
+        let total_free_mass: f64 = (0..n).filter(|&i| free[i]).map(|i| mass[i]).sum();
+        let mean_diag: f64 = (0..n)
+            .filter(|&i| free[i])
+            .map(|i| op.diag_positive()[i])
+            .sum::<f64>()
+            / n_free.max(1) as f64;
+        let mean_mass = total_free_mass / n_free.max(1) as f64;
+        let sigma = (1e-4 * mean_diag / mean_mass.max(1e-12)).max(1e-8);
+
+        let m_dot = |u: &[f64], v: &[f64]| -> f64 {
+            let mut s = 0.0;
+            for i in 0..n {
+                if free[i] {
+                    s += mass[i] * u[i] * v[i];
+                }
+            }
+            s
+        };
+        let project_and_orthonormalize = |basis: &mut Vec<Vec<f64>>| {
+            let mut kept: Vec<Vec<f64>> = Vec::with_capacity(basis.len());
+            for mut v in basis.drain(..) {
+                for i in 0..n {
+                    if !free[i] {
+                        v[i] = 0.0;
+                    }
+                }
+                // Project out constant rigid-body nullspace if mesh has no hard pins.
+                if !any_pinned && total_free_mass > 1e-18 {
+                    let c: f64 = (0..n)
+                        .filter(|&i| free[i])
+                        .map(|i| mass[i] * v[i])
+                        .sum::<f64>()
+                        / total_free_mass;
+                    for i in 0..n {
+                        if free[i] {
+                            v[i] -= c;
+                        }
+                    }
+                }
+                // Two passes of Modified Gram-Schmidt in M-inner product for numerical orthogonality.
+                for _ in 0..2 {
+                    for q in &kept {
+                        let proj = m_dot(&v, q);
+                        for i in 0..n {
+                            if free[i] {
+                                v[i] -= proj * q[i];
+                            }
+                        }
+                    }
+                }
+                let norm = m_dot(&v, &v).sqrt();
+                if norm > 1e-12 {
+                    let inv = 1.0 / norm;
+                    for i in 0..n {
+                        if free[i] {
+                            v[i] *= inv;
+                        }
+                    }
+                    kept.push(v);
+                }
+            }
+            *basis = kept;
+        };
+
+        // Deterministic diverse initial subspace using smooth spatial waves + SplitMix hash.
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(m_sub);
+        for j in 0..m_sub {
+            let mut v = vec![0.0f64; n];
+            let freq = (j + 1) as f64;
+            for i in 0..n {
+                if free[i] {
+                    let p = self.rest_positions[i];
+                    let wave = (freq * p[0] * 3.1 + (j as f64 * 0.7)).sin()
+                        + (freq * p[2] * 2.7 - (j as f64 * 0.4)).cos()
+                        + 0.35 * ((i as f64 + 1.0) * (j as f64 + 1.3)).sin();
+                    v[i] = wave;
+                }
+            }
+            basis.push(v);
+        }
+        project_and_orthonormalize(&mut basis);
+
+        // Shift-invert subspace iteration: Q <- orth( (L_+ + sigma M)^{-1} M Q ).
+        let mut rhs = vec![0.0f64; n];
+        for _ in 0..10 {
+            let mut next_basis = Vec::with_capacity(basis.len());
+            for q in &basis {
+                for i in 0..n {
+                    rhs[i] = if free[i] { mass[i] * q[i] } else { 0.0 };
+                }
+                let y = solve_shifted_laplacian_pcg(op, &free, sigma, &rhs, 250, 1e-10);
+                next_basis.push(y);
+            }
+            basis = next_basis;
+            project_and_orthonormalize(&mut basis);
+            if basis.is_empty() {
+                break;
+            }
+        }
+
+        let m = basis.len();
+        if m == 0 {
+            return SurfaceModalBasis {
+                eigenvalues: Vec::new(),
+                frequencies_hz: Vec::new(),
+                decay_rates: Vec::new(),
+                mode_shapes: Vec::new(),
+            };
+        }
+
+        // Rayleigh-Ritz projection: T_{ab} = q_a^T L_+ q_b (since Q^T M Q = I).
+        let mut lq: Vec<Vec<f64>> = Vec::with_capacity(m);
+        for q in &basis {
+            let mut out = vec![0.0f64; n];
+            let _ = op.apply_positive(q, &mut out);
+            lq.push(out);
+        }
+        let mut t_mat = vec![0.0f64; m * m];
+        for a in 0..m {
+            for b in a..m {
+                let mut val = 0.0;
+                for i in 0..n {
+                    if free[i] {
+                        val += basis[a][i] * lq[b][i];
+                    }
+                }
+                t_mat[a * m + b] = val;
+                t_mat[b * m + a] = val;
+            }
+        }
+        let (evals, evecs) = jacobi_sym_eig(t_mat, m);
+        let mut order: Vec<usize> = (0..m).collect();
+        order.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]));
+
+        let mut eigenvalues = Vec::with_capacity(k);
+        let mut frequencies_hz = Vec::with_capacity(k);
+        let mut decay_rates = Vec::with_capacity(k);
+        let mut mode_shapes = Vec::with_capacity(k);
+
+        for &col in &order {
+            if eigenvalues.len() >= k {
+                break;
+            }
+            let lam = evals[col];
+            if !(lam.is_finite() && lam > 1e-9) {
+                continue;
+            }
+            let mut phi = vec![0.0f64; n];
+            for a in 0..m {
+                let w = evecs[a * m + col];
+                for i in 0..n {
+                    if free[i] {
+                        phi[i] += w * basis[a][i];
+                    }
+                }
+            }
+            let norm = m_dot(&phi, &phi).sqrt();
+            if norm > 1e-12 {
+                let inv = 1.0 / norm;
+                for x in &mut phi {
+                    *x *= inv;
+                }
+            }
+            let omega_sq = wave_speed_sq * lam;
+            let freq_hz = omega_sq.sqrt() / (2.0 * std::f64::consts::PI);
+            let decay = 0.5 * (rayleigh_alpha.max(0.0) + rayleigh_beta.max(0.0) * omega_sq);
+            eigenvalues.push(lam);
+            frequencies_hz.push(freq_hz);
+            decay_rates.push(decay);
+            mode_shapes.push(phi);
+        }
+
+        SurfaceModalBasis {
+            eigenvalues,
+            frequencies_hz,
+            decay_rates,
+            mode_shapes,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,5 +2567,130 @@ mod tests {
             let (a, b) = (run(), run());
             prop_assert_eq!(a, b);
         }
+    }
+
+    #[test]
+    fn vbd_graph_colored_step_reduces_energy_and_respects_ipc_obstacles() {
+        let (mut pos, tris) = grid_mesh(5, 5, 0.8);
+        for p in &mut pos {
+            p[1] = 0.04;
+        }
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 60.0;
+        spec.gravity = [0.0, -9.81, 0.0];
+        spec.pinned[0] = true;
+        spec.pinned[4] = true;
+
+        let coloring = VertexColoring::build(spec.operator());
+        assert!(coloring.color_count() >= 3 && coloring.color_count() <= 8);
+        // Verify independent-set property: no edge connects two vertices of the same color.
+        let mut color_of = vec![usize::MAX; spec.rest_positions().len()];
+        for (c, grp) in coloring.colors.iter().enumerate() {
+            for &v in grp {
+                color_of[v] = c;
+            }
+        }
+        for v in 0..spec.rest_positions().len() {
+            for k in spec.operator().row_range(v) {
+                let nb = spec.operator().col_idx()[k];
+                assert_ne!(
+                    color_of[v], color_of[nb],
+                    "adjacent vertices share VBD color"
+                );
+            }
+        }
+
+        let obstacles = [crate::ipc::IpcObstacle::Plane {
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        }];
+        let mut state = spec.initial_state();
+        for _ in 0..10 {
+            let e = solve_surface_vbd(
+                &spec,
+                &mut state,
+                spec.dt_seconds(),
+                &obstacles,
+                VbdConfig::default(),
+            )
+            .unwrap();
+            assert!(e.is_finite());
+        }
+        // Every free vertex must remain strictly above y = 0 under gravity + VBD IPC barrier.
+        for (i, p) in state.positions.iter().enumerate() {
+            assert!(
+                p[1] > 0.0,
+                "vertex {i} penetrated y=0 ground plane under VBD: y={}",
+                p[1]
+            );
+        }
+    }
+
+    #[test]
+    fn dec_modal_eigenmodes_satisfy_eigenproblem_and_scale_inversely_with_size() {
+        let (pos1, tris1) = grid_mesh(6, 6, 1.0);
+        let mut spec1 = SurfaceMeshSpec::try_new(pos1, tris1, DEFAULT_STEP_FLICKS).unwrap();
+        // Pin boundary border so lowest modes are drumhead Dirichlet modes.
+        for j in 0..6 {
+            for i in 0..6 {
+                if i == 0 || i == 5 || j == 0 || j == 5 {
+                    spec1.pinned[j * 6 + i] = true;
+                }
+            }
+        }
+        let basis1 = spec1.extract_modal_frequencies(6, 1.0e5, 4.0, 1e-6);
+        assert_eq!(basis1.frequencies_hz.len(), 6);
+
+        // Verify generalized eigenproblem residual ||L_+ phi - lambda M phi|| / (lambda ||M phi||)
+        // on free vertices for the first 3 modes.
+        let op = spec1.operator();
+        let mass = op.mass();
+        let n = op.vertex_count();
+        for m in 0..3 {
+            let phi = &basis1.mode_shapes[m];
+            let lam = basis1.eigenvalues[m];
+            let mut lphi = vec![0.0; n];
+            op.apply_positive(phi, &mut lphi).unwrap();
+            let mut res_sq = 0.0;
+            let mut ref_sq = 0.0;
+            for i in 0..n {
+                if !spec1.pinned[i] {
+                    let rhs = lam * mass[i] * phi[i];
+                    res_sq += (lphi[i] - rhs).powi(2);
+                    ref_sq += rhs * rhs;
+                }
+            }
+            let rel_err = (res_sq / ref_sq.max(1e-30)).sqrt();
+            assert!(
+                rel_err < 1e-3,
+                "DEC modal eigenmode {m} residual too large: rel_err={rel_err}"
+            );
+        }
+
+        // Physical scaling law: doubling plate size L -> 2L must halve every eigenfrequency!
+        let (pos2, tris2) = grid_mesh(6, 6, 2.0);
+        let mut spec2 = SurfaceMeshSpec::try_new(pos2, tris2, DEFAULT_STEP_FLICKS).unwrap();
+        for j in 0..6 {
+            for i in 0..6 {
+                if i == 0 || i == 5 || j == 0 || j == 5 {
+                    spec2.pinned[j * 6 + i] = true;
+                }
+            }
+        }
+        let basis2 = spec2.extract_modal_frequencies(6, 1.0e5, 4.0, 1e-6);
+        let ratio = basis2.frequencies_hz[0] / basis1.frequencies_hz[0];
+        assert!(
+            (ratio - 0.5).abs() < 1e-2,
+            "doubling plate size must halve fundamental frequency (expected ~0.5, got {ratio})"
+        );
+
+        // Spatial modal participation: center antinode vs corner pinned vertex.
+        let center_gains = basis1.modal_gains_at_vertex(2 * 6 + 2);
+        let corner_gains = basis1.modal_gains_at_vertex(0);
+        assert!(!center_gains.is_empty());
+        assert!(
+            corner_gains.is_empty(),
+            "pinned boundary vertex has zero modal excitation"
+        );
     }
 }

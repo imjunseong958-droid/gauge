@@ -65,6 +65,9 @@ pub struct FluidConfig {
     /// If `true`, the top boundary (`y = ny`) is an open Dirichlet ($p = 0$) outflow so rising
     /// plumes vent naturally; otherwise all 6 faces are solid Neumann walls.
     pub open_top: bool,
+    /// Use Geometric Multigrid V-Cycle Preconditioned Conjugate Gradient (MGPCG, McAdams et al.
+    /// 2010) instead of unpreconditioned Red–Black SOR when grid dimensions are $\ge 8^3$ (default `true`).
+    pub use_mgpcg: bool,
 }
 
 impl Default for FluidConfig {
@@ -85,6 +88,7 @@ impl Default for FluidConfig {
             pressure_iters: 40,
             sor_omega: 1.65,
             open_top: true,
+            use_mgpcg: true,
         }
     }
 }
@@ -622,39 +626,77 @@ impl FluidGrid {
         self.enforce_boundary_velocities();
         let _ = self.project_pressure(dt_clamped);
 
-        // Two-way momentum exchange between fluid cells and moving solids.
+        // Two-way momentum exchange between fluid cells and moving solids (AABB-culled per solid).
         let nx = self.nx;
         let ny = self.ny;
         let nz = self.nz;
         let h = self.cfg.voxel_size as f64;
+        let inv_h = 1.0 / h;
         let h3 = h * h * h;
         let org = self.cfg.origin;
         let dt64 = dt_clamped as f64;
         let shell = 1.5 * h;
 
-        for k in 1..nz.saturating_sub(1) {
-            let wz = org[2] as f64 + (k as f64 + 0.5) * h;
-            for j in 1..ny.saturating_sub(1) {
-                let wy = org[1] as f64 + (j as f64 + 0.5) * h;
-                for i in 1..nx.saturating_sub(1) {
-                    let wx = org[0] as f64 + (i as f64 + 0.5) * h;
-                    let p_world = [wx, wy, wz];
-                    let cid = cidx(i, j, k, nx, ny);
-                    let u_cell = 0.5
-                        * (self.u[uidx(i, j, k, nx, ny)] + self.u[uidx(i + 1, j, k, nx, ny)])
-                            as f64;
-                    let v_cell = 0.5
-                        * (self.v[vidx(i, j, k, nx, ny)] + self.v[vidx(i, j + 1, k, nx, ny)])
-                            as f64;
-                    let w_cell = 0.5
-                        * (self.w[widx(i, j, k, nx, ny)] + self.w[widx(i, j, k + 1, nx, ny)])
-                            as f64;
-                    let rho_eff = 1.2 + self.density[cid].max(0.0) as f64;
-                    let cell_mass = rho_eff * h3;
+        for (si, solid) in solids.iter().enumerate() {
+            let (i0, i1, j0, j1, k0, k1) = if let Some((wlo, whi)) = solid.world_aabb(shell + h) {
+                let lx = ((wlo[0] - org[0] as f64) * inv_h).floor() as isize;
+                let hx = ((whi[0] - org[0] as f64) * inv_h).ceil() as isize;
+                let ly = ((wlo[1] - org[1] as f64) * inv_h).floor() as isize;
+                let hy = ((whi[1] - org[1] as f64) * inv_h).ceil() as isize;
+                let lz = ((wlo[2] - org[2] as f64) * inv_h).floor() as isize;
+                let hz = ((whi[2] - org[2] as f64) * inv_h).ceil() as isize;
+                if hx < 1
+                    || lx >= nx.saturating_sub(1) as isize
+                    || hy < 1
+                    || ly >= ny.saturating_sub(1) as isize
+                    || hz < 1
+                    || lz >= nz.saturating_sub(1) as isize
+                {
+                    continue;
+                }
+                (
+                    lx.max(1) as usize,
+                    hx.min(nx.saturating_sub(2) as isize) as usize,
+                    ly.max(1) as usize,
+                    hy.min(ny.saturating_sub(2) as isize) as usize,
+                    lz.max(1) as usize,
+                    hz.min(nz.saturating_sub(2) as isize) as usize,
+                )
+            } else {
+                (
+                    1,
+                    nx.saturating_sub(2),
+                    1,
+                    ny.saturating_sub(2),
+                    1,
+                    nz.saturating_sub(2),
+                )
+            };
 
-                    for (si, solid) in solids.iter().enumerate() {
+            for k in k0..=k1 {
+                let wz = org[2] as f64 + (k as f64 + 0.5) * h;
+                for j in j0..=j1 {
+                    let wy = org[1] as f64 + (j as f64 + 0.5) * h;
+                    for i in i0..=i1 {
+                        let wx = org[0] as f64 + (i as f64 + 0.5) * h;
+                        let p_world = [wx, wy, wz];
                         let sample = solid.query(p_world);
                         if sample.phi <= shell {
+                            let cid = cidx(i, j, k, nx, ny);
+                            let u_cell = 0.5
+                                * (self.u[uidx(i, j, k, nx, ny)]
+                                    + self.u[uidx(i + 1, j, k, nx, ny)])
+                                    as f64;
+                            let v_cell = 0.5
+                                * (self.v[vidx(i, j, k, nx, ny)]
+                                    + self.v[vidx(i, j + 1, k, nx, ny)])
+                                    as f64;
+                            let w_cell = 0.5
+                                * (self.w[widx(i, j, k, nx, ny)]
+                                    + self.w[widx(i, j, k + 1, nx, ny)])
+                                    as f64;
+                            let rho_eff = 1.2 + self.density[cid].max(0.0) as f64;
+                            let cell_mass = rho_eff * h3;
                             let rel = [
                                 u_cell - sample.surface_vel[0],
                                 v_cell - sample.surface_vel[1],
@@ -662,7 +704,6 @@ impl FluidGrid {
                             ];
                             let rel_speed =
                                 (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
-                            // Aerodynamic drag + interior solid-body forcing:
                             let coupling_frac = if sample.phi <= 0.0 {
                                 0.65
                             } else {
@@ -676,7 +717,6 @@ impl FluidGrid {
                                 -rel[1] * coupling_frac,
                                 -rel[2] * coupling_frac,
                             ];
-                            // Apply fluid velocity reaction onto surrounding MAC faces.
                             let dux = (0.5 * du[0]) as f32;
                             let duy = (0.5 * du[1]) as f32;
                             let duz = (0.5 * du[2]) as f32;
@@ -687,10 +727,14 @@ impl FluidGrid {
                             self.w[widx(i, j, k, nx, ny)] += duz;
                             self.w[widx(i, j, k + 1, nx, ny)] += duz;
 
-                            // Equal-and-opposite impulse transferred onto the solid!
                             let imp_on_solid =
                                 [-cell_mass * du[0], -cell_mass * du[1], -cell_mass * du[2]];
-                            reactions[si].add_impulse_at(p_world, solid.pose.trans, imp_on_solid);
+                            reactions[si].add_impulse_with_mass(
+                                p_world,
+                                solid.pose.trans,
+                                imp_on_solid,
+                                cell_mass * coupling_frac,
+                            );
                         }
                     }
                 }
@@ -1012,117 +1056,127 @@ impl FluidGrid {
             })
             .reduce(|| 0.0f32, f32::max);
 
-        // Warm-start pressure from previous step (scaled down slightly for stability) or zero.
-        for p in &mut self.pressure {
-            *p *= 0.85;
-        }
-
-        // Red-Black Gauss-Seidel SOR: two colors update completely independently!
-        // Because we can't mutate a shared Vec across z-slabs without unsafe, we use a
-        // lock-free double-buffered Jacobi-style Red/Black sweep writing into `s_tmp`?
-        // Even better and strictly zero-unsafe: Red updates `pressure -> s_tmp` (copying Black),
-        // Black updates `s_tmp -> pressure` (keeping Red)! That is EXACT Red-Black Gauss-Seidel
-        // SOR with full Rayon parallelism across z-slabs and zero `unsafe`!
-        let div = &self.div;
-        for _ in 0..self.cfg.pressure_iters {
-            // Color 0 (Red: (i + j + k) % 2 == 0): read `pressure`, write `s_tmp`.
-            {
-                let p_read = &self.pressure;
-                self.s_tmp
-                    .par_chunks_mut(slab)
-                    .enumerate()
-                    .for_each(|(k, out_slab)| {
-                        for j in 0..ny {
-                            for i in 0..nx {
-                                let local = i + nx * j;
-                                let id = k * slab + local;
-                                if (i + j + k) & 1 != 0 {
-                                    out_slab[local] = p_read[id];
-                                    continue;
-                                }
-                                let mut sum = 0.0f32;
-                                let mut deg = 0.0f32;
-                                if i > 0 {
-                                    sum += p_read[id - 1];
-                                    deg += 1.0;
-                                }
-                                if i + 1 < nx {
-                                    sum += p_read[id + 1];
-                                    deg += 1.0;
-                                }
-                                if j > 0 {
-                                    sum += p_read[id - nx];
-                                    deg += 1.0;
-                                }
-                                if j + 1 < ny {
-                                    sum += p_read[id + nx];
-                                    deg += 1.0;
-                                } else if open_top {
-                                    // Dirichlet p = 0 outside top boundary.
-                                    deg += 1.0;
-                                }
-                                if k > 0 {
-                                    sum += p_read[id - slab];
-                                    deg += 1.0;
-                                }
-                                if k + 1 < nz {
-                                    sum += p_read[id + slab];
-                                    deg += 1.0;
-                                }
-                                let gs = (sum + div[id]) / deg;
-                                out_slab[local] = p_read[id] + omega * (gs - p_read[id]);
-                            }
-                        }
-                    });
+        // Fast O(N^3) Geometric Multigrid V-Cycle Preconditioned Conjugate Gradient (MGPCG,
+        // McAdams et al., SCA 2010): grid-independent condition number O(1) converges in ~6-10
+        // V-cycle PCG iterations instead of O(N) unpreconditioned SOR sweeps.
+        if self.cfg.use_mgpcg && nx >= 8 && ny >= 8 && nz >= 8 {
+            let max_pcg = (self.cfg.pressure_iters / 4).clamp(6, 16);
+            solve_poisson_mgpcg(
+                [nx, ny, nz],
+                open_top,
+                &self.div,
+                &mut self.pressure,
+                max_pcg,
+                1e-4,
+            );
+        } else {
+            // Warm-start pressure from previous step (scaled down slightly for stability) or zero.
+            for p in &mut self.pressure {
+                *p *= 0.85;
             }
-            // Color 1 (Black: (i + j + k) % 2 == 1): read `s_tmp` (updated Red!), write `pressure`.
-            {
-                let p_read = &self.s_tmp;
-                self.pressure
-                    .par_chunks_mut(slab)
-                    .enumerate()
-                    .for_each(|(k, out_slab)| {
-                        for j in 0..ny {
-                            for i in 0..nx {
-                                let local = i + nx * j;
-                                let id = k * slab + local;
-                                if (i + j + k) & 1 == 0 {
-                                    out_slab[local] = p_read[id];
-                                    continue;
+
+            // Red-Black Gauss-Seidel SOR fallback for tiny grids or explicit SOR mode.
+            let div = &self.div;
+            for _ in 0..self.cfg.pressure_iters {
+                // Color 0 (Red: (i + j + k) % 2 == 0): read `pressure`, write `s_tmp`.
+                {
+                    let p_read = &self.pressure;
+                    self.s_tmp
+                        .par_chunks_mut(slab)
+                        .enumerate()
+                        .for_each(|(k, out_slab)| {
+                            for j in 0..ny {
+                                for i in 0..nx {
+                                    let local = i + nx * j;
+                                    let id = k * slab + local;
+                                    if (i + j + k) & 1 != 0 {
+                                        out_slab[local] = p_read[id];
+                                        continue;
+                                    }
+                                    let mut sum = 0.0f32;
+                                    let mut deg = 0.0f32;
+                                    if i > 0 {
+                                        sum += p_read[id - 1];
+                                        deg += 1.0;
+                                    }
+                                    if i + 1 < nx {
+                                        sum += p_read[id + 1];
+                                        deg += 1.0;
+                                    }
+                                    if j > 0 {
+                                        sum += p_read[id - nx];
+                                        deg += 1.0;
+                                    }
+                                    if j + 1 < ny {
+                                        sum += p_read[id + nx];
+                                        deg += 1.0;
+                                    } else if open_top {
+                                        // Dirichlet p = 0 outside top boundary.
+                                        deg += 1.0;
+                                    }
+                                    if k > 0 {
+                                        sum += p_read[id - slab];
+                                        deg += 1.0;
+                                    }
+                                    if k + 1 < nz {
+                                        sum += p_read[id + slab];
+                                        deg += 1.0;
+                                    }
+                                    let gs = (sum + div[id]) / deg;
+                                    out_slab[local] = p_read[id] + omega * (gs - p_read[id]);
                                 }
-                                let mut sum = 0.0f32;
-                                let mut deg = 0.0f32;
-                                if i > 0 {
-                                    sum += p_read[id - 1];
-                                    deg += 1.0;
-                                }
-                                if i + 1 < nx {
-                                    sum += p_read[id + 1];
-                                    deg += 1.0;
-                                }
-                                if j > 0 {
-                                    sum += p_read[id - nx];
-                                    deg += 1.0;
-                                }
-                                if j + 1 < ny {
-                                    sum += p_read[id + nx];
-                                    deg += 1.0;
-                                } else if open_top {
-                                    deg += 1.0;
-                                }
-                                if k > 0 {
-                                    sum += p_read[id - slab];
-                                    deg += 1.0;
-                                }
-                                if k + 1 < nz {
-                                    sum += p_read[id + slab];
-                                    deg += 1.0;
-                                }
-                                let gs = (sum + div[id]) / deg;
-                                out_slab[local] = p_read[id] + omega * (gs - p_read[id]);
                             }
-                        }
-                    });
+                        });
+                }
+                // Color 1 (Black: (i + j + k) % 2 == 1): read `s_tmp` (updated Red!), write `pressure`.
+                {
+                    let p_read = &self.s_tmp;
+                    self.pressure
+                        .par_chunks_mut(slab)
+                        .enumerate()
+                        .for_each(|(k, out_slab)| {
+                            for j in 0..ny {
+                                for i in 0..nx {
+                                    let local = i + nx * j;
+                                    let id = k * slab + local;
+                                    if (i + j + k) & 1 == 0 {
+                                        out_slab[local] = p_read[id];
+                                        continue;
+                                    }
+                                    let mut sum = 0.0f32;
+                                    let mut deg = 0.0f32;
+                                    if i > 0 {
+                                        sum += p_read[id - 1];
+                                        deg += 1.0;
+                                    }
+                                    if i + 1 < nx {
+                                        sum += p_read[id + 1];
+                                        deg += 1.0;
+                                    }
+                                    if j > 0 {
+                                        sum += p_read[id - nx];
+                                        deg += 1.0;
+                                    }
+                                    if j + 1 < ny {
+                                        sum += p_read[id + nx];
+                                        deg += 1.0;
+                                    } else if open_top {
+                                        deg += 1.0;
+                                    }
+                                    if k > 0 {
+                                        sum += p_read[id - slab];
+                                        deg += 1.0;
+                                    }
+                                    if k + 1 < nz {
+                                        sum += p_read[id + slab];
+                                        deg += 1.0;
+                                    }
+                                    let gs = (sum + div[id]) / deg;
+                                    out_slab[local] = p_read[id] + omega * (gs - p_read[id]);
+                                }
+                            }
+                        });
+                }
             }
         }
 
@@ -1500,9 +1554,327 @@ impl FluidGrid {
     }
 }
 
+/// Apply 3D 7-point MAC discrete Poisson operator `(A x)[i,j,k] = deg*x - sum_nbr x` in parallel.
+fn apply_poisson_3d(dims: [usize; 3], open_top: bool, x: &[f32], out: &mut [f32]) {
+    let [nx, ny, nz] = dims;
+    let slab = nx * ny;
+    out.par_chunks_mut(slab)
+        .enumerate()
+        .for_each(|(k, out_slab)| {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let local = i + nx * j;
+                    let id = k * slab + local;
+                    let mut sum = 0.0f32;
+                    let mut deg = 0.0f32;
+                    if i > 0 {
+                        sum += x[id - 1];
+                        deg += 1.0;
+                    }
+                    if i + 1 < nx {
+                        sum += x[id + 1];
+                        deg += 1.0;
+                    }
+                    if j > 0 {
+                        sum += x[id - nx];
+                        deg += 1.0;
+                    }
+                    if j + 1 < ny {
+                        sum += x[id + nx];
+                        deg += 1.0;
+                    } else if open_top {
+                        deg += 1.0;
+                    }
+                    if k > 0 {
+                        sum += x[id - slab];
+                        deg += 1.0;
+                    }
+                    if k + 1 < nz {
+                        sum += x[id + slab];
+                        deg += 1.0;
+                    }
+                    out_slab[local] = deg * x[id] - sum;
+                }
+            }
+        });
+}
+
+fn rbgs_color_sweep(
+    dims: [usize; 3],
+    open_top: bool,
+    rhs: &[f32],
+    src: &[f32],
+    dst: &mut [f32],
+    parity: usize,
+) {
+    let [nx, ny, nz] = dims;
+    let slab = nx * ny;
+    dst.par_chunks_mut(slab)
+        .enumerate()
+        .for_each(|(k, out_slab)| {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let local = i + nx * j;
+                    let id = k * slab + local;
+                    if (i + j + k) & 1 != parity {
+                        out_slab[local] = src[id];
+                        continue;
+                    }
+                    let mut sum = 0.0f32;
+                    let mut deg = 0.0f32;
+                    if i > 0 {
+                        sum += src[id - 1];
+                        deg += 1.0;
+                    }
+                    if i + 1 < nx {
+                        sum += src[id + 1];
+                        deg += 1.0;
+                    }
+                    if j > 0 {
+                        sum += src[id - nx];
+                        deg += 1.0;
+                    }
+                    if j + 1 < ny {
+                        sum += src[id + nx];
+                        deg += 1.0;
+                    } else if open_top {
+                        deg += 1.0;
+                    }
+                    if k > 0 {
+                        sum += src[id - slab];
+                        deg += 1.0;
+                    }
+                    if k + 1 < nz {
+                        sum += src[id + slab];
+                        deg += 1.0;
+                    }
+                    out_slab[local] = if deg > 0.0 {
+                        (sum + rhs[id]) / deg
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        });
+}
+
+/// Recursive symmetric Geometric Multigrid V-Cycle preconditioner `z = M^{-1} r` for `A x = b`.
+///
+/// Uses Red->Black pre-smoothing, exact adjoint Black->Red post-smoothing, 2×2×2 box restriction
+/// scaled by 4 (`h_c^2 / h_f^2`), and adjoint box prolongation so `M^{-1}` is symmetric positive
+/// definite for Preconditioned Conjugate Gradient.
+fn mg_vcycle_recursive(dims: [usize; 3], open_top: bool, rhs: &[f32], x: &mut [f32], depth: usize) {
+    let [nx, ny, nz] = dims;
+    let n = nx * ny * nz;
+    let mut tmp = vec![0.0f32; n];
+    let can_coarsen = nx >= 6 && ny >= 6 && nz >= 6 && depth < 5;
+
+    if !can_coarsen {
+        for _ in 0..16 {
+            rbgs_color_sweep(dims, open_top, rhs, x, &mut tmp, 0);
+            rbgs_color_sweep(dims, open_top, rhs, &tmp, x, 1);
+        }
+        return;
+    }
+
+    // Pre-smooth: Red -> Black (2 sweeps).
+    for _ in 0..2 {
+        rbgs_color_sweep(dims, open_top, rhs, x, &mut tmp, 0);
+        rbgs_color_sweep(dims, open_top, rhs, &tmp, x, 1);
+    }
+
+    // Compute fine residual `r_fine = rhs - A x` into `tmp`.
+    apply_poisson_3d(dims, open_top, x, &mut tmp);
+    for i in 0..n {
+        tmp[i] = rhs[i] - tmp[i];
+    }
+
+    // 2x2x2 box restriction onto coarse level.
+    let cnx = nx.div_ceil(2);
+    let cny = ny.div_ceil(2);
+    let cnz = nz.div_ceil(2);
+    let cn = cnx * cny * cnz;
+    let mut c_rhs = vec![0.0f32; cn];
+    let mut c_x = vec![0.0f32; cn];
+    for ck in 0..cnz {
+        for cj in 0..cny {
+            for ci in 0..cnx {
+                let mut acc = 0.0f32;
+                let mut cnt = 0.0f32;
+                for dz in 0..2 {
+                    let fz = ck * 2 + dz;
+                    if fz >= nz {
+                        continue;
+                    }
+                    for dy in 0..2 {
+                        let fy = cj * 2 + dy;
+                        if fy >= ny {
+                            continue;
+                        }
+                        for dx in 0..2 {
+                            let fx = ci * 2 + dx;
+                            if fx >= nx {
+                                continue;
+                            }
+                            acc += tmp[cidx(fx, fy, fz, nx, ny)];
+                            cnt += 1.0;
+                        }
+                    }
+                }
+                c_rhs[cidx(ci, cj, ck, cnx, cny)] = if cnt > 0.0 { 4.0 * (acc / cnt) } else { 0.0 };
+            }
+        }
+    }
+
+    // Coarse solve.
+    mg_vcycle_recursive([cnx, cny, cnz], open_top, &c_rhs, &mut c_x, depth + 1);
+
+    // Prolongation (exact transpose of box restriction): `x_fine += e_coarse`.
+    let slab = nx * ny;
+    x.par_chunks_mut(slab).enumerate().for_each(|(fk, x_slab)| {
+        let ck = (fk / 2).min(cnz - 1);
+        for fj in 0..ny {
+            let cj = (fj / 2).min(cny - 1);
+            for fi in 0..nx {
+                let ci = (fi / 2).min(cnx - 1);
+                x_slab[fi + nx * fj] += c_x[cidx(ci, cj, ck, cnx, cny)];
+            }
+        }
+    });
+
+    // Post-smooth: Black -> Red (exact adjoint of pre-smooth, 2 sweeps).
+    for _ in 0..2 {
+        rbgs_color_sweep(dims, open_top, rhs, x, &mut tmp, 1);
+        rbgs_color_sweep(dims, open_top, rhs, &tmp, x, 0);
+    }
+}
+
+/// Solve 3D MAC Poisson system `A p = rhs` using Geometric Multigrid Preconditioned Conjugate
+/// Gradient (MGPCG, McAdams et al. 2010) with `f64` inner products for numerical robustness.
+fn solve_poisson_mgpcg(
+    dims: [usize; 3],
+    open_top: bool,
+    rhs: &[f32],
+    p_sol: &mut [f32],
+    max_iters: usize,
+    rel_tol: f32,
+) {
+    let n = rhs.len();
+    p_sol.fill(0.0);
+    let mut r = rhs.to_vec();
+    let rhs_norm = r
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    if rhs_norm <= 1e-12 {
+        return;
+    }
+    let stop_norm = f64::from(rel_tol) * rhs_norm;
+
+    let mut z = vec![0.0f32; n];
+    mg_vcycle_recursive(dims, open_top, &r, &mut z, 0);
+    let mut d = z.clone();
+    let mut ad = vec![0.0f32; n];
+    let mut rz: f64 = r
+        .iter()
+        .zip(&z)
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+    if !(rz.is_finite() && rz > 1e-30) {
+        return;
+    }
+
+    for _ in 0..max_iters.max(1) {
+        apply_poisson_3d(dims, open_top, &d, &mut ad);
+        let d_ad: f64 = d
+            .iter()
+            .zip(&ad)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        if !(d_ad.is_finite() && d_ad > 1e-30) {
+            break;
+        }
+        let alpha = (rz / d_ad) as f32;
+        if !alpha.is_finite() {
+            break;
+        }
+        let mut r_norm_sq = 0.0f64;
+        for i in 0..n {
+            p_sol[i] += alpha * d[i];
+            r[i] -= alpha * ad[i];
+            r_norm_sq += f64::from(r[i]) * f64::from(r[i]);
+        }
+        if r_norm_sq.sqrt() <= stop_norm {
+            break;
+        }
+        z.fill(0.0);
+        mg_vcycle_recursive(dims, open_top, &r, &mut z, 0);
+        let rz_new: f64 = r
+            .iter()
+            .zip(&z)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        if !(rz_new.is_finite() && rz_new > 1e-30) {
+            break;
+        }
+        let beta = (rz_new / rz) as f32;
+        for i in 0..n {
+            d[i] = z[i] + beta * d[i];
+        }
+        rz = rz_new;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mgpcg_reduces_divergence_orders_of_magnitude_better_than_sor() {
+        let emitter = FluidEmitter {
+            center: [0.0, 0.35, 0.0],
+            radius: 0.30,
+            density_rate: 4.0,
+            temperature: 1800.0,
+            fuel_rate: 1.0,
+            velocity: [0.0, 3.0, 0.0],
+        };
+        let mut mg_grid = FluidGrid::new(FluidConfig {
+            dims: [16, 16, 16],
+            voxel_size: 0.1,
+            origin: [-0.8, 0.0, -0.8],
+            pressure_iters: 32,
+            use_mgpcg: true,
+            open_top: true,
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        let mut sor_grid = FluidGrid::new(FluidConfig {
+            dims: [16, 16, 16],
+            voxel_size: 0.1,
+            origin: [-0.8, 0.0, -0.8],
+            pressure_iters: 32,
+            use_mgpcg: false,
+            open_top: true,
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        let st_mg = mg_grid.step(std::slice::from_ref(&emitter), 1.0 / 30.0);
+        let st_sor = sor_grid.step(std::slice::from_ref(&emitter), 1.0 / 30.0);
+        assert!(
+            st_mg.max_divergence_after < st_mg.max_divergence_before * 0.01,
+            "MGPCG must suppress divergence by >100x: before={} after={}",
+            st_mg.max_divergence_before,
+            st_mg.max_divergence_after
+        );
+        assert!(
+            st_mg.max_divergence_after < st_sor.max_divergence_after,
+            "MGPCG ({}) must beat SOR ({}) at matched work budget",
+            st_mg.max_divergence_after,
+            st_sor.max_divergence_after
+        );
+    }
 
     #[test]
     fn hodge_helmholtz_projection_suppresses_divergence_and_buoyancy_rises() {

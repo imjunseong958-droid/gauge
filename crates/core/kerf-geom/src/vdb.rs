@@ -148,6 +148,37 @@ impl SparseSdf {
             .count()
     }
 
+    /// Tight world-space bounding box `(min, max)` enclosing all active $8^3$ leaves, or `None`
+    /// if the sparse SDF is completely empty.
+    pub fn world_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
+        if self.leaves.is_empty() {
+            return None;
+        }
+        let mut lo = [i32::MAX; 3];
+        let mut hi = [i32::MIN; 3];
+        for &[lx, ly, lz] in self.leaves.keys() {
+            lo[0] = lo[0].min(lx);
+            lo[1] = lo[1].min(ly);
+            lo[2] = lo[2].min(lz);
+            hi[0] = hi[0].max(lx + 1);
+            hi[1] = hi[1].max(ly + 1);
+            hi[2] = hi[2].max(lz + 1);
+        }
+        let step = LEAF_DIM as f64 * self.voxel_size;
+        Some((
+            [
+                lo[0] as f64 * step,
+                lo[1] as f64 * step,
+                lo[2] as f64 * step,
+            ],
+            [
+                hi[0] as f64 * step,
+                hi[1] as f64 * step,
+                hi[2] as f64 * step,
+            ],
+        ))
+    }
+
     /// World-space coordinate of grid node `(ix, iy, iz)`.
     #[inline]
     pub fn index_to_world(&self, ix: i32, iy: i32, iz: i32) -> [f64; 3] {

@@ -5,8 +5,9 @@
 use super::*;
 use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_sim::{
-    Constraint, RigidBody, SurfaceElasticModel, SurfaceMeshSpec, SurfaceObstacle, SurfaceStepDrive,
-    SurfaceTimeline, WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
+    Constraint, IpcConfig, RigidBody, SurfaceContactMode, SurfaceElasticModel, SurfaceMeshSpec,
+    SurfaceObstacle, SurfaceStepDrive, SurfaceTimeline, WorldSpec, WorldTimeline,
+    DEFAULT_STEP_FLICKS,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -1141,11 +1142,23 @@ pub(in crate::draw) fn build_sequence_physics(
                 }
                 hasher.finish()
             };
+            let cloth_use_ipc = matches!(
+                param(clip, "cloth_contact"),
+                Param::Static(Value::Enum(kind)) if kind == "ipc"
+            );
             let Ok(mut timeline) = SurfaceTimeline::try_new(spec, init, spawn_flicks, 6, 64)
                 .and_then(|timeline| timeline.with_drive(drive))
             else {
                 continue;
             };
+            if cloth_use_ipc {
+                timeline = timeline.with_contact_mode(SurfaceContactMode::Ipc(IpcConfig {
+                    d_hat: 0.02,
+                    kappa: 400.0,
+                    enable_self_collision: false,
+                    ccd_eta: 0.8,
+                }));
+            }
             // The sequence's rigid bodies are in the cloth's way, and the cloth is not in
             // theirs: it is simulated after them and moves none of them. Bodies that never
             // move are given once; ones that move or spawn later are given tick by tick.
@@ -1174,6 +1187,7 @@ pub(in crate::draw) fn build_sequence_physics(
             clip.id.hash(&mut hasher);
             (PhysicsMode::Cloth as u8).hash(&mut hasher);
             (pin_mode as u8).hash(&mut hasher);
+            cloth_use_ipc.hash(&mut hasher);
             spawn_flicks.hash(&mut hasher);
             rest_pts.len().hash(&mut hasher);
             welded_tris.len().hash(&mut hasher);

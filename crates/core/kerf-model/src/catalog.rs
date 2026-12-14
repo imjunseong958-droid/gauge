@@ -694,6 +694,8 @@ fn builtin_catalog() -> Catalog {
             .doc("Cloth DEC bending stiffness."),
         P::choice("cloth_pin", &["top", "corners", "left", "right", "none"])
             .doc("Cloth pinned boundary."),
+        P::choice("cloth_contact", &["projection", "ipc"])
+            .doc("Cloth-obstacle contact solver (`projection` or `ipc` C2 log-barrier + L-BFGS + CCD)."),
         P::number("wind_x", 0.0)
             .range(-100.0, 100.0)
             .doc("Cloth lateral wind."),

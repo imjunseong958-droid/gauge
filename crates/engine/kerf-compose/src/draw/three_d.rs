@@ -55,6 +55,7 @@ pub(super) mod physics;
 mod seen;
 pub(super) mod surface;
 mod texture;
+pub(super) mod volume;
 pub(super) mod world;
 
 pub(super) use seen::Seen;

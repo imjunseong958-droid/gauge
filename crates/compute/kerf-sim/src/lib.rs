@@ -32,7 +32,7 @@ pub mod variational;
 pub mod world;
 
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
-pub use cache::{SurfaceStepDrive, SurfaceTimeline, WorldTimeline};
+pub use cache::{SurfaceContactMode, SurfaceStepDrive, SurfaceTimeline, WorldTimeline};
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{
     FluidConfig, FluidEmitter, FluidGrid, FluidStepStats, SparseVolumeGrid, EMPTY_BLOCK,

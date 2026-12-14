@@ -5707,3 +5707,159 @@ fn gltf_pbr_maps_and_mask_match_on_gpu() {
         "MASK depth guide pass must match CPU"
     );
 }
+
+#[test]
+fn kvdb_usda_volume_renders_in_compositor_with_mesh_z_occlusion() {
+    use kerf_interchange::kvdb::{write_kvdb, KvdbArchive};
+    use kerf_interchange::usd::{write_usda, UsdPrim, UsdStage, UsdTransform, UsdVolume};
+    use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
+
+    // Simulate a bright hot pyro plume and serialize to lossless `.kvdb` + `def Volume` `.usda`.
+    let cfg = FluidConfig {
+        dims: [16, 20, 16],
+        voxel_size: 0.1,
+        origin: [-0.8, 0.0, -0.8],
+        pressure_iters: 30,
+        ..FluidConfig::default()
+    };
+    let mut grid = FluidGrid::new(cfg).unwrap();
+    let em = FluidEmitter {
+        center: [0.0, 0.8, 0.0],
+        radius: 0.45,
+        density_rate: 8.0,
+        temperature: 2400.0,
+        fuel_rate: 2.0,
+        velocity: [0.0, 0.5, 0.0],
+    };
+    for _ in 0..8 {
+        grid.step(std::slice::from_ref(&em), 1.0 / 30.0);
+    }
+    let (rho, temp) = grid.extract_sparse_volumes(1e-3);
+    let (lo, hi) = rho.world_bounds();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut archive = KvdbArchive::new();
+    archive.insert("density", rho);
+    archive.insert("temperature", temp);
+    std::fs::write(dir.path().join("plume.kvdb"), write_kvdb(&archive).unwrap()).unwrap();
+
+    let mut stage = UsdStage::new("World");
+    stage.children.push(UsdPrim::Volume(UsdVolume {
+        name: "PyroPlume".to_owned(),
+        file_path: "plume.kvdb".to_owned(),
+        grid_name: "density".to_owned(),
+        voxel_size: 0.1,
+        extent: [
+            [lo[0] as f64, lo[1] as f64, lo[2] as f64],
+            [hi[0] as f64, hi[1] as f64, hi[2] as f64],
+        ],
+        transform: UsdTransform::Identity,
+    }));
+    std::fs::write(dir.path().join("plume.usda"), write_usda(&stage)).unwrap();
+
+    // 1. Volume alone rendered through `kerf-compose`'s real 3D camera and lights.
+    let solo = concat!(
+        "  track V1 video\n",
+        "    clip vol gen=mesh@1 at=0f dur=24f\n",
+        "      set file=\"plume.usda\" height=0.8 z=0.0\n",
+        "  track V2 video\n",
+        "    clip sun gen=light@1 at=0f dur=24f\n",
+        "      set kind=directional x=-0.4 y=0.6 z=0.6 intensity=1.2\n",
+    );
+    let vol_only = render_project_pass(dir.path(), solo, Pass::Picture, Accel::Never);
+    let bright_solo = vol_only
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20)
+        .count();
+    assert!(
+        bright_solo > 100,
+        "volume must render visibly inside kerf-compose 3D scene: bright_px={bright_solo}"
+    );
+
+    // 2. Place a solid blue box IN FRONT of the volume (z=-0.5) vs BEHIND it (z=0.5):
+    //    the real Z-buffer must occlude the fire/smoke behind the front box while letting the
+    //    warm plume shine in front of the rear box!
+    let front_box = format!(
+        "{solo}  track V3 video\n    clip blocker gen=mesh@1 at=0f dur=24f\n      set kind=box width=0.5 height=0.5 length=0.1 z=-0.5 color=#0020ff\n"
+    );
+    let back_box = format!(
+        "{solo}  track V3 video\n    clip blocker gen=mesh@1 at=0f dur=24f\n      set kind=box width=0.5 height=0.5 length=0.1 z=0.5 color=#0020ff\n"
+    );
+    let front_img = render_project_pass(dir.path(), &front_box, Pass::Picture, Accel::Never);
+    let back_img = render_project_pass(dir.path(), &back_box, Pass::Picture, Accel::Never);
+    let center_front = pixel(&front_img, front_img.width / 2, front_img.height / 2);
+    let center_back = pixel(&back_img, back_img.width / 2, back_img.height / 2);
+    assert!(
+        center_front[2] > center_front[0] + 30,
+        "front blue box must Z-occlude the volume at center: front={center_front:?}"
+    );
+    assert!(
+        center_back[0] > center_front[0] + 20,
+        "volume in front of rear box must add warm fire/smoke radiance: front={center_front:?}, back={center_back:?}"
+    );
+}
+
+#[test]
+fn cloth_contact_ipc_drapes_in_compositor_timeline() {
+    let body = concat!(
+        "  track V1 video\n",
+        "    clip ball gen=mesh@1 at=0f dur=48f\n",
+        "      set kind=ball width=0.24 height=0.24 length=0.24 y=0.05 z=0.3 physics=static color=#4060cc\n",
+        "  track V2 video\n",
+        "    clip silk gen=mesh@1 at=0f dur=48f\n",
+        "      set kind=sheet width=0.5 height=0.5 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none cloth_contact=ipc stretch=10 bending=0.002 linear_drag=0.4 color=#e85040\n",
+        "  track V3 video\n",
+        "    clip sun gen=light@1 at=0f dur=48f\n",
+        "      set kind=directional x=-0.3 y=0.7 z=0.5 intensity=1.0\n",
+    );
+    let project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"ipc_cloth\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap()
+    .project;
+    let readings = kerf_compose::sequence_cloth_readings(
+        &project,
+        Catalog::builtin(),
+        None,
+        "silk",
+        &[Rate::FPS_24.time_of(0), Rate::FPS_24.time_of(18)],
+    )
+    .unwrap()
+    .expect("silk is simulated with cloth_contact=ipc");
+    assert_eq!(readings[1].obstacles, 1);
+    assert!(
+        readings[1].max[1] > readings[0].max[1] + 0.05,
+        "cloth_contact=ipc sheet must drape downward under gravity: r0={:?}, r18={:?}",
+        readings[0],
+        readings[1]
+    );
+    // Ball sits at y = 0.05 with radius 0.12 (top at y = -0.07, +Y down); IPC barrier must keep
+    // the sheet's top strictly above the ball's top!
+    assert!(
+        readings[1].min[1] < 0.05 - 0.12,
+        "cloth_contact=ipc must support the sheet above the ball top (y=-0.07): {:?}",
+        readings[1]
+    );
+
+    let comp = compositor(body, Pass::Picture);
+    let f0 = comp.frame(Rate::FPS_24.time_of(0), 1.0);
+    let f18 = comp.frame(Rate::FPS_24.time_of(18), 1.0);
+    let diff = f0
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(f18.rgba.as_chunks::<4>().0)
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 15 || a[1].abs_diff(b[1]) > 15)
+        .count();
+    assert!(
+        diff > 40,
+        "cloth_contact=ipc cloth must visibly animate in compositor: diff_px={diff}"
+    );
+}

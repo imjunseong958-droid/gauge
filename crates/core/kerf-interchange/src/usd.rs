@@ -1854,3 +1854,61 @@ pub fn read_usda_animated(text: &str) -> Result<UsdAnimatedStage, InterchangeErr
     walk_usda_blocks(trimmed, &[], &mut meshes)?;
     Ok(UsdAnimatedStage { fps, meshes })
 }
+
+/// Extract all `def Volume "..."` prims (with `asset filePath = @...@` and `string fieldName`)
+/// from an ASCII `#usda 1.0` stage.
+pub fn read_usda_volumes(text: &str) -> Result<Vec<UsdVolume>, InterchangeError> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("#usda 1.0") {
+        return Err(err_invalid("expected `#usda 1.0` header"));
+    }
+    let mut out = Vec::new();
+    let mut search = trimmed;
+    while let Some(idx) = search.find("def Volume") {
+        let rest = &search[idx + "def Volume".len()..];
+        let Some(q1) = rest.find('"') else {
+            break;
+        };
+        let after_q1 = &rest[q1 + 1..];
+        let Some(q2) = after_q1.find('"') else {
+            break;
+        };
+        let name = after_q1[..q2].to_owned();
+        let Some(lb) = after_q1[q2 + 1..].find('{') else {
+            break;
+        };
+        let body_start = q2 + 1 + lb;
+        let Some(rb) = find_matching_delim(after_q1.as_bytes(), body_start, b'{', b'}') else {
+            return Err(err_invalid(format!("unterminated Volume `{name}`")));
+        };
+        let body = &after_q1[body_start + 1..rb];
+        let mut file_path = String::new();
+        let mut grid_name = "density".to_owned();
+        for line in body.lines() {
+            let l = line.trim();
+            if l.contains("filePath")
+                && let Some(a1) = l.find('@')
+                && let Some(a2) = l[a1 + 1..].find('@')
+            {
+                file_path = l[a1 + 1..a1 + 1 + a2].to_owned();
+            } else if l.contains("fieldName")
+                && let Some(fq1) = l.find('"')
+                && let Some(fq2) = l[fq1 + 1..].find('"')
+            {
+                grid_name = l[fq1 + 1..fq1 + 1 + fq2].to_owned();
+            }
+        }
+        if !file_path.is_empty() {
+            out.push(UsdVolume {
+                name,
+                file_path,
+                grid_name,
+                voxel_size: 0.05,
+                extent: [[0.0; 3]; 2],
+                transform: UsdTransform::Identity,
+            });
+        }
+        search = &after_q1[rb + 1..];
+    }
+    Ok(out)
+}

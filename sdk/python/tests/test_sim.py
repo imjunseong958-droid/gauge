@@ -85,6 +85,17 @@ class TestSimSpecs(unittest.TestCase):
         self.assertEqual(rod_req["solver"], "cosserat_rod")
         self.assertEqual(rod_req["segments"], 8)
 
+        from kpy.sim import build_coupled_request
+
+        coupled_req = build_coupled_request(
+            solids=[kpy.CoupledSolid.cup(position=(0.0, 0.05, 0.0))],
+            mpm_geo=kpy.Geo.box(size=(0.2, 0.2, 0.2)),
+            frames=8,
+        )
+        self.assertEqual(coupled_req["solver"], "coupled")
+        self.assertEqual(coupled_req["solids"][0]["shape"]["kind"], "cup")
+        self.assertEqual(coupled_req["mpm"]["material"]["kind"], "liquid")
+
         urdf_geo = kpy.Geo.from_urdf("<robot name='r'/>", q=[0.2]).to_graph_spec()
         self.assertEqual(urdf_geo["nodes"][0]["op"], "load_urdf")
 
@@ -106,11 +117,15 @@ class TestSimSpecs(unittest.TestCase):
                 "final_positions": [[0.0, -1.2, 0.0]],
                 "usd_out": "/tmp/shatter.usda",
                 "usd_bytes": 12345,
+                "gpu_accelerated": True,
+                "momentum_residual": 1e-12,
             }
         )
         self.assertEqual(rep.broken_bonds, 5)
         self.assertEqual(len(rep.break_events), 1)
         self.assertEqual(rep.usd_out, Path("/tmp/shatter.usda"))
+        self.assertTrue(rep.gpu_accelerated)
+        self.assertAlmostEqual(rep.momentum_residual or 0.0, 1e-12)
 
 
 @unittest.skipUnless(os.environ.get("KERF_BIN"), "set KERF_BIN to run live engine DOP sim tests")

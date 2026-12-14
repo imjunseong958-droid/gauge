@@ -68,6 +68,26 @@ class TestEnvSdk(unittest.TestCase):
         dz = right.eye[2] - left.eye[2]
         self.assertAlmostEqual((dx * dx + dz * dz) ** 0.5, 0.10, places=6)
 
+        with kpy.KerfEnv.from_urdf(
+            "<robot name='arm'/>",
+            cameras=[left, right],
+            force_torque=[kpy.ForceTorqueSensor("wrist_ft", link_index=1)],
+            tactile=[kpy.TactileSensor("finger_pad", link_index=1)],
+            imus=[kpy.ImuSensor("torso_imu", link_index=0)],
+            lidars=[kpy.LidarSensor("head_lidar", h_beams=32, v_beams=8)],
+            record_foley=True,
+            foley_material="metal",
+            use_worker=False,
+        ) as env:
+            self.assertTrue(env.env_spec["record_foley"])
+            self.assertEqual(env.env_spec["foley_material"], "metal")
+            self.assertEqual(len(env.env_spec["sensors"]["imus"]), 1)
+            self.assertEqual(len(env.env_spec["sensors"]["lidars"]), 1)
+            ds_req = build_dataset_export_request(
+                env.env_spec, "/tmp/kerf_ds_9b", write_foley_wav=True
+            )
+            self.assertTrue(ds_req["write_foley_wav"])
+
 
 if __name__ == "__main__":
     unittest.main()

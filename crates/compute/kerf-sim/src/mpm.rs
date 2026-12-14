@@ -354,6 +354,22 @@ impl MpmSolver {
     }
 
     /// Advance the continuum simulation by `dt` seconds with adaptive CFL substepping.
+    /// Compute the CFL-safe substep count for a frame duration `dt`.
+    pub fn compute_cfl_substeps(&self, dt: f64) -> usize {
+        if self.particles.is_empty() || !dt.is_finite() || dt <= 0.0 {
+            return 1;
+        }
+        let max_v = self
+            .particles
+            .iter()
+            .map(|p| (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).sqrt())
+            .fold(0.0_f64, f64::max);
+        let sound_speed = self.estimate_wave_speed();
+        let ref_speed = (max_v + sound_speed).max(1.0);
+        let cfl_dt = (self.config.cfl.clamp(0.05, 0.9) * self.config.voxel_size) / ref_speed;
+        ((dt / cfl_dt).ceil() as usize).clamp(1, self.config.max_substeps.max(1))
+    }
+
     pub fn step(&mut self, dt: f64) -> Result<MpmStepStats, GeoError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(GeoError::InvalidParameter {
@@ -365,15 +381,7 @@ impl MpmSolver {
             return Ok(MpmStepStats::default());
         }
 
-        let max_v = self
-            .particles
-            .iter()
-            .map(|p| (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).sqrt())
-            .fold(0.0_f64, f64::max);
-        let sound_speed = self.estimate_wave_speed();
-        let ref_speed = (max_v + sound_speed).max(1.0);
-        let cfl_dt = (self.config.cfl.clamp(0.05, 0.9) * self.config.voxel_size) / ref_speed;
-        let substeps = ((dt / cfl_dt).ceil() as usize).clamp(1, self.config.max_substeps.max(1));
+        let substeps = self.compute_cfl_substeps(dt);
         let sub_dt = dt / substeps as f64;
 
         for _ in 0..substeps {

@@ -462,6 +462,141 @@ impl FluidGrid {
         self.collect_stats(max_div_before, final_div)
     }
 
+    /// Advance the fluid simulation by `dt`, offloading Hodge–Helmholtz Red–Black SOR pressure
+    /// projection and semi-Lagrangian scalar advection to external GPU callbacks (injected from
+    /// `kerf-compose::sim_gpu` so `kerf-sim` stays free of GPU dependencies). Falls back cleanly
+    /// to CPU whenever a callback returns `None`.
+    pub fn step_with_gpu_hooks<P, A>(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        mut project_gpu: P,
+        mut advect_gpu: A,
+    ) -> (FluidStepStats, bool)
+    where
+        P: FnMut(
+            [usize; 3],
+            f32,
+            usize,
+            f32,
+            bool,
+            &[f32],
+            &[f32],
+            &[f32],
+        ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+        A: FnMut([usize; 3], f32, f32, f32, &[f32], &[f32], &[f32], &[f32]) -> Option<Vec<f32>>,
+    {
+        let dt = dt.max(1e-5);
+        self.apply_emitters(emitters, dt);
+        self.apply_combustion_and_cooling(dt);
+        self.apply_buoyancy(dt);
+        if self.cfg.vorticity_confinement > 0.0 {
+            self.apply_vorticity_confinement(dt);
+        }
+        self.enforce_boundary_velocities();
+
+        let dims = [self.nx, self.ny, self.nz];
+        let max_div_before = self.compute_max_divergence();
+        let mut used_gpu = false;
+
+        if let Some((nu, nv, nw)) = project_gpu(
+            dims,
+            self.cfg.voxel_size,
+            self.cfg.pressure_iters,
+            self.cfg.sor_omega,
+            self.cfg.open_top,
+            &self.u,
+            &self.v,
+            &self.w,
+        ) {
+            if nu.len() == self.u.len() && nv.len() == self.v.len() && nw.len() == self.w.len() {
+                self.u = nu;
+                self.v = nv;
+                self.w = nw;
+                used_gpu = true;
+            } else {
+                let _ = self.project_pressure(dt);
+            }
+        } else {
+            let _ = self.project_pressure(dt);
+        }
+
+        let max_div_after = self.compute_max_divergence();
+        self.advect_velocities_maccormack(dt);
+        self.enforce_boundary_velocities();
+
+        if let Some((nu, nv, nw)) = project_gpu(
+            dims,
+            self.cfg.voxel_size,
+            self.cfg.pressure_iters,
+            self.cfg.sor_omega,
+            self.cfg.open_top,
+            &self.u,
+            &self.v,
+            &self.w,
+        ) {
+            if nu.len() == self.u.len() && nv.len() == self.v.len() && nw.len() == self.w.len() {
+                self.u = nu;
+                self.v = nv;
+                self.w = nw;
+                used_gpu = true;
+            } else {
+                let _ = self.project_pressure(dt);
+            }
+        } else {
+            let _ = self.project_pressure(dt);
+        }
+        let final_div = self.compute_max_divergence().min(max_div_after);
+
+        let dens_gpu = advect_gpu(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            self.cfg.density_dissipation,
+            &self.u,
+            &self.v,
+            &self.w,
+            &self.density,
+        );
+        let temp_gpu = advect_gpu(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            0.0,
+            &self.u,
+            &self.v,
+            &self.w,
+            &self.temperature,
+        );
+        let fuel_gpu = advect_gpu(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            0.0,
+            &self.u,
+            &self.v,
+            &self.w,
+            &self.fuel,
+        );
+        if let (Some(nd), Some(nt), Some(nf)) = (dens_gpu, temp_gpu, fuel_gpu) {
+            if nd.len() == self.density.len()
+                && nt.len() == self.temperature.len()
+                && nf.len() == self.fuel.len()
+            {
+                self.density = nd;
+                self.temperature = nt;
+                self.fuel = nf;
+                used_gpu = true;
+            } else {
+                self.advect_scalars_maccormack(dt);
+            }
+        } else {
+            self.advect_scalars_maccormack(dt);
+        }
+
+        (self.collect_stats(max_div_before, final_div), used_gpu)
+    }
+
     /// Advance the fluid simulation by `dt` while bidirectionally coupling with moving
     /// [`crate::coupling::DynamicSolid`] boundaries (moving solids stir the fluid via no-slip
     /// velocity enforcement, while aerodynamic drag + fluid pressure gradients transfer exact

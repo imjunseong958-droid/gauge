@@ -18,7 +18,7 @@ use kerf_interchange::usd::{
 use kerf_media::error::{EngineError, Result};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
-use kerf_oracle::{BacktrackingGradientOptimizer, OptimizeConfig, OracleContext};
+use kerf_oracle::{LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext};
 use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
@@ -581,7 +581,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 enable_self_collision: *enable_self_collision,
                 ccd_eta: 0.8,
             };
-            let optimizer = BacktrackingGradientOptimizer::default();
+            let optimizer = LbfgsPhysicsOptimizer::default();
             let opt_cfg = OptimizeConfig {
                 max_iters: 60,
                 grad_tol: 1e-4,

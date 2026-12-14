@@ -178,3 +178,61 @@ fn smoke_fluid_dop_simulates_pyro_and_renders_acescg_volumetric_exr() {
     assert!(usda.contains("density"));
     assert!(usda.contains("temperature"));
 }
+
+#[test]
+fn inverse_design_bilevel_adjoint_recovers_gravity_compensated_wrangle_params() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Under gravity g_y = -9.81 and anchor stiffness k = 50, every vertex sags by g_y / k = -0.1962.
+    // The bi-level IFT adjoint + Dual-Number Wrangle Jacobian + L-BFGS must automatically discover
+    // the gravity-precompensated Wrangle shift p1 ~ 1.0 + 0.1962 = 1.1962 and scale p3 so the
+    // settled elastic equilibrium lands squarely on target_centroid & target_rms_extent!
+    let req_json = json!({
+        "op": "inverse_design",
+        "name": "precompensated_arch",
+        "usd_out": "precompensated_arch.usda",
+        "wrangle": "vec4(P.x * p3 + p0, P.y * p4 + p1, P.z * p5 + p2, 1.0)",
+        "init_params": [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+        "optimize_params": [0, 1, 2, 3, 4, 5],
+        "target_centroid": [0.25, 1.0, -0.15],
+        "target_rms_extent": [0.75, 0.6, 0.5],
+        "physics": {
+            "gravity": [0.0, -9.81, 0.0],
+            "anchor_stiffness": 50.0,
+            "edge_stiffness": 15.0
+        },
+        "max_iters": 40,
+        "grad_tol": 1e-6,
+        "graph": {
+            "output": "box",
+            "nodes": [
+                { "id": "box", "op": "seed_box", "size": [1.0, 1.0, 1.0], "divs": [2, 2, 2] }
+            ]
+        }
+    });
+
+    let req: SceneRequest = serde_json::from_value(req_json).unwrap();
+    let out = run_scene_request(&req, tmp.path()).unwrap();
+    let rep: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+    assert_eq!(rep["used_implicit_adjoint"].as_bool(), Some(true));
+    let init_loss = rep["initial_loss"].as_f64().unwrap();
+    let final_loss = rep["final_loss"].as_f64().unwrap();
+    assert!(
+        final_loss < init_loss * 1e-6 && final_loss < 1e-8,
+        "bi-level IFT adjoint + L-BFGS must converge tightly: init={init_loss}, final={final_loss}, rep={rep}"
+    );
+    // Check gravity precompensation on p1: target_y (1.0) - g_y / k (-0.1962) = 1.1962.
+    let p1 = rep["optimized_params"][1].as_f64().unwrap();
+    assert!(
+        (p1 - (1.0 + 9.81 / 50.0)).abs() < 1e-3,
+        "rest-shape y-offset p1 should precompensate gravity sag: got p1={p1}"
+    );
+    let centroid = rep["final_centroid"].as_array().unwrap();
+    assert!((centroid[0].as_f64().unwrap() - 0.25).abs() < 1e-3);
+    assert!((centroid[1].as_f64().unwrap() - 1.0).abs() < 1e-3);
+    assert!((centroid[2].as_f64().unwrap() + 0.15).abs() < 1e-3);
+
+    let usda = std::fs::read_to_string(tmp.path().join("precompensated_arch.usda")).unwrap();
+    let parsed = kerf_interchange::usd::read_usda_meshes(&usda).unwrap();
+    assert_eq!(parsed.len(), 1);
+}

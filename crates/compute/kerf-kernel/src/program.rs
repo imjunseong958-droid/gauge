@@ -1171,11 +1171,25 @@ impl CompiledProgram {
             "cannot evaluate a non-Geometry program with eval_geometry_slice"
         );
         let packed = uniforms.pack();
-        let mut scratch = CpuScratch::new();
-        points
-            .iter()
-            .map(|pt| self.eval_geometry_packed(pt, &packed, &mut scratch))
-            .collect()
+        if points.len() >= 1024 {
+            use rayon::prelude::*;
+            let mut out = vec![[0.0f32; 4]; points.len()];
+            out.par_chunks_mut(256)
+                .zip(points.par_chunks(256))
+                .for_each(|(out_chunk, pt_chunk)| {
+                    let mut scratch = CpuScratch::new();
+                    for (dst, pt) in out_chunk.iter_mut().zip(pt_chunk) {
+                        *dst = self.eval_geometry_packed(pt, &packed, &mut scratch);
+                    }
+                });
+            out
+        } else {
+            let mut scratch = CpuScratch::new();
+            points
+                .iter()
+                .map(|pt| self.eval_geometry_packed(pt, &packed, &mut scratch))
+                .collect()
+        }
     }
 
     /// Evaluate a [`KernelDomain::Geometry`] Wrangle with exact Forward-Mode AD ([`Dual`]) at

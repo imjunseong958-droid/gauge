@@ -36,8 +36,8 @@ pub use audio::{
 };
 pub use physics::{
     solve_implicit_adjoint, AdjointConfig, AdjointSolution, BacktrackingGradientOptimizer,
-    EnergyEvaluation, MonotoneGuardedOptimizer, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer,
-    VariationalEnergy, VariationalState,
+    EnergyEvaluation, LbfgsPhysicsOptimizer, MonotoneGuardedOptimizer, OptimizeConfig,
+    OptimizeOutcome, PhysicsOptimizer, VariationalEnergy, VariationalState,
 };
 pub use registry::{OracleManifest, OracleRegistry};
 #[cfg(feature = "render")]

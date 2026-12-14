@@ -4026,6 +4026,15 @@ pub(in crate::draw) struct PackedMeshTris {
     pub canonical: Vec<f32>,
 }
 
+/// True when `plan` references a sparse `.kvdb` or `UsdVolVolume` `.usda` volumetric asset
+/// rather than a triangle mesh, so triangle-mesh GPU raster/G-buffer paths defer to
+/// `volume::draw_volume` (`Gpu::raymarch_sparse_volume`).
+fn is_volume_clip(plan: &ClipPlan) -> bool {
+    file_of(&plan.clip)
+        .and_then(|path| super::volume::loaded_volume(&path).ok().flatten())
+        .is_some()
+}
+
 /// True when `plan`'s mesh can be shaded faithfully through the CPU-G-buffer -> GPU `shade_gbuffer`
 /// fallback path (which carries a single clip-level material per clip). Meshes carrying per-part
 /// glTF PBR overrides (`metallicFactor`/`roughnessFactor`/`emissiveFactor`), mixing lit and
@@ -4033,6 +4042,9 @@ pub(in crate::draw) struct PackedMeshTris {
 /// a pixel, which the GPU then lights whole) fall back to full CPU `draw_inner` when GPU texture
 /// storage is exceeded.
 pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time) -> bool {
+    if is_volume_clip(plan) {
+        return false;
+    }
     let mesh = Mesh::of(&plan.clip, at);
     if mesh.parts.iter().any(|p| {
         p.has_part_override()
@@ -4069,6 +4081,9 @@ pub(in crate::draw) fn can_gpu_raster(
     allow_mask: bool,
     max_storage_bytes: u64,
 ) -> bool {
+    if is_volume_clip(plan) {
+        return false;
+    }
     let Some(path) = file_of(&plan.clip) else {
         return true;
     };

@@ -2512,8 +2512,9 @@ pub(in crate::draw) fn draw(
     placement: &Placement,
     (w, h): (usize, usize),
     shade: Shade,
+    gpu: Option<&kerf_gpu::Gpu>,
 ) -> (Image, Vec<f32>, Within) {
-    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, false, None);
+    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, None, gpu);
     (out, depth, within)
 }
 
@@ -2525,18 +2526,10 @@ pub(in crate::draw) fn draw_with_ink(
     placement: &Placement,
     (w, h): (usize, usize),
     shade: Shade,
-    ink_px: f32,
-    ink_color: [f32; 4],
+    ink: (f32, [f32; 4]),
+    gpu: Option<&kerf_gpu::Gpu>,
 ) -> (Image, Vec<f32>, Within) {
-    let (out, depth, within, _) = draw_inner(
-        scene,
-        plan,
-        placement,
-        (w, h),
-        shade,
-        true,
-        Some((ink_px, ink_color)),
-    );
+    let (out, depth, within, _) = draw_inner(scene, plan, placement, (w, h), shade, Some(ink), gpu);
     (out, depth, within)
 }
 
@@ -2546,14 +2539,15 @@ fn draw_inner(
     placement: &Placement,
     (w, h): (usize, usize),
     shade: Shade,
-    want_normals: bool,
     ink: Option<(f32, [f32; 4])>,
+    gpu: Option<&kerf_gpu::Gpu>,
 ) -> (Image, Vec<f32>, Within, Option<Image>) {
+    let want_normals = ink.is_some();
     if let Some(path) = file_of(&plan.clip)
         && let Ok(Some(archive)) = super::volume::loaded_volume(&path)
     {
         let (img, depth, within) =
-            super::volume::draw_volume(scene, plan, placement, (w, h), shade, &archive);
+            super::volume::draw_volume(scene, plan, placement, (w, h), shade, &archive, gpu);
         return (img, depth, within, None);
     }
     let (mesh, space, points) = at_moment(scene, plan, placement);
@@ -4032,6 +4026,15 @@ pub(in crate::draw) struct PackedMeshTris {
     pub canonical: Vec<f32>,
 }
 
+/// True when `plan` references a sparse `.kvdb` or `UsdVolVolume` `.usda` volumetric asset
+/// rather than a triangle mesh, so triangle-mesh GPU raster/G-buffer paths defer to
+/// `volume::draw_volume` (`Gpu::raymarch_sparse_volume`).
+fn is_volume_clip(plan: &ClipPlan) -> bool {
+    file_of(&plan.clip)
+        .and_then(|path| super::volume::loaded_volume(&path).ok().flatten())
+        .is_some()
+}
+
 /// True when `plan`'s mesh can be shaded faithfully through the CPU-G-buffer -> GPU `shade_gbuffer`
 /// fallback path (which carries a single clip-level material per clip). Meshes carrying per-part
 /// glTF PBR overrides (`metallicFactor`/`roughnessFactor`/`emissiveFactor`), mixing lit and
@@ -4039,6 +4042,9 @@ pub(in crate::draw) struct PackedMeshTris {
 /// a pixel, which the GPU then lights whole) fall back to full CPU `draw_inner` when GPU texture
 /// storage is exceeded.
 pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time) -> bool {
+    if is_volume_clip(plan) {
+        return false;
+    }
     let mesh = Mesh::of(&plan.clip, at);
     if mesh.parts.iter().any(|p| {
         p.has_part_override()
@@ -4075,6 +4081,9 @@ pub(in crate::draw) fn can_gpu_raster(
     allow_mask: bool,
     max_storage_bytes: u64,
 ) -> bool {
+    if is_volume_clip(plan) {
+        return false;
+    }
     let Some(path) = file_of(&plan.clip) else {
         return true;
     };

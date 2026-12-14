@@ -27,11 +27,13 @@ use wgpu::util::DeviceExt;
 
 pub mod depth;
 mod flow;
+pub mod fluid;
 pub mod focus;
 pub mod kept;
 pub mod motion;
 pub mod pass;
 pub mod pyramid;
+pub mod volume;
 
 pub use kerf_draw::{ColorEncoding, FrameBuffer};
 pub use wgpu;
@@ -119,6 +121,8 @@ pub struct Gpu {
     motion: OnceLock<Option<motion::Kernels>>,
     pass: OnceLock<Option<pass::Kernels>>,
     pyramid: OnceLock<Option<pyramid::Kernels>>,
+    volume: OnceLock<Option<volume::Kernels>>,
+    fluid: OnceLock<Option<fluid::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
     point_kernels: Mutex<HashMap<(u64, u64), PointKernelPipe>>,
@@ -1064,6 +1068,8 @@ impl Gpu {
             motion: OnceLock::new(),
             pass: OnceLock::new(),
             pyramid: OnceLock::new(),
+            volume: OnceLock::new(),
+            fluid: OnceLock::new(),
             mask: OnceLock::new(),
             point_kernels: Mutex::new(HashMap::new()),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
@@ -4228,6 +4234,8 @@ mod tests {
             ("motion_sound", include_str!("motion_sound.wgsl")),
             ("flow_metrics", include_str!("flow_metrics.wgsl")),
             ("pyramid", include_str!("pyramid.wgsl")),
+            ("volume", volume::VOLUME_WGSL),
+            ("fluid", fluid::FLUID_WGSL),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
@@ -6063,5 +6071,89 @@ mod tests {
         let got_lin = f2.read_framebuffer(&p_lin).expect("read linear upload");
         assert_eq!(got_lin.encoding, ColorEncoding::Linear);
         assert_eq!(got_lin, linear);
+    }
+
+    #[test]
+    fn fluid_gpu_projection_removes_divergence_and_advects_scalar() {
+        let Some(gpu) = shared() else {
+            return;
+        };
+        let (nx, ny, nz) = (8usize, 8usize, 8usize);
+        let dx = 0.25f32;
+        let mut u = vec![0.0f32; (nx + 1) * ny * nz];
+        let mut v = vec![0.0f32; nx * (ny + 1) * nz];
+        let w = vec![0.0f32; nx * ny * (nz + 1)];
+
+        // Inject localized upward jet in center -> large initial divergence.
+        for k in 3..5 {
+            for j in 2..5 {
+                for i in 3..5 {
+                    v[i + nx * (j + (ny + 1) * k)] = 2.0;
+                }
+            }
+        }
+        let max_div = |u: &[f32], v: &[f32], w: &[f32]| -> f32 {
+            let mut m = 0.0f32;
+            for k in 0..nz {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let du =
+                            u[(i + 1) + (nx + 1) * (j + ny * k)] - u[i + (nx + 1) * (j + ny * k)];
+                        let dv =
+                            v[i + nx * ((j + 1) + (ny + 1) * k)] - v[i + nx * (j + (ny + 1) * k)];
+                        let dw = w[i + nx * (j + ny * (k + 1))] - w[i + nx * (j + ny * k)];
+                        m = m.max(((du + dv + dw) / dx).abs());
+                    }
+                }
+            }
+            m
+        };
+        let div_before = max_div(&u, &v, &w);
+        assert!(div_before > 1.0);
+
+        let (pu, pv, pw) = gpu
+            .fluid_project_mac_3d(
+                fluid::FluidProjectParams {
+                    dims: [nx as u32, ny as u32, nz as u32],
+                    voxel_size: dx,
+                    sor_iters: 48,
+                    omega: 1.5,
+                    open_top: true,
+                },
+                &u,
+                &v,
+                &w,
+            )
+            .expect("GPU 3D MAC projection succeeds");
+        let div_after = max_div(&pu, &pv, &pw);
+        assert!(
+            div_after < div_before * 0.05,
+            "GPU Red-Black SOR projection must remove divergence: before={div_before} after={div_after}"
+        );
+
+        // Uniform +X flow advects a scalar peak by +1 cell along X.
+        u.fill(dx / 0.1);
+        v.fill(0.0);
+        let mut src = vec![0.0f32; nx * ny * nz];
+        src[3 + nx * (4 + ny * 4)] = 1.0;
+        let adv = gpu
+            .fluid_advect_scalar_3d(
+                fluid::FluidAdvectParams {
+                    dims: [nx as u32, ny as u32, nz as u32],
+                    voxel_size: dx,
+                    dt: 0.1,
+                    dissipation: 0.0,
+                },
+                &u,
+                &v,
+                &w,
+                &src,
+            )
+            .expect("GPU 3D scalar advection succeeds");
+        assert!(
+            adv[4 + nx * (4 + ny * 4)] > 0.95,
+            "scalar peak should advect from x=3 to x=4, got {}",
+            adv[4 + nx * (4 + ny * 4)]
+        );
     }
 }

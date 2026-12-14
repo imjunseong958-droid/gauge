@@ -1087,10 +1087,15 @@ impl Drawing {
         let ink_opt = (self.current_pass() == Pass::Picture && !moment.radiance)
             .then(|| three_d::mesh::clip_ink(plan, time, size.1 as f64))
             .flatten();
-        let (mut picture, depth, mut within) = if let Some((ink_px, ink_color)) = ink_opt {
-            three_d::mesh::draw_with_ink(scene, plan, &placement, size, shade, ink_px, ink_color)
+        let vol_gpu = if self.accel != crate::Accel::Never {
+            kerf_gpu::shared()
         } else {
-            three_d::mesh::draw(scene, plan, &placement, size, shade)
+            None
+        };
+        let (mut picture, depth, mut within) = if let Some(ink) = ink_opt {
+            three_d::mesh::draw_with_ink(scene, plan, &placement, size, shade, ink, vol_gpu)
+        } else {
+            three_d::mesh::draw(scene, plan, &placement, size, shade, vol_gpu)
         };
         let frame = (f64::from(plan.size.0), f64::from(plan.size.1));
         let masks = mask::prepare(&clip.masks, frame, scale, time);

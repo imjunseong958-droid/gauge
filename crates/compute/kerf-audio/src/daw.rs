@@ -12,12 +12,16 @@
 
 use crate::atlas::{extract_fingerprint, AcousticFingerprint};
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
-use crate::midi::{MidiClip, TempoMap};
-use crate::plugin::{instantiate_builtin, render_midi_clip, KerfPatch, PluginInstance};
-use crate::plugin_bridge::{resolve_plugin_host_cmd, SubprocessPluginBridge};
+use crate::midi::{sort_scheduled_events, MidiClip, ScheduledMidiEvent, TempoMap};
+use crate::plugin::{
+    instantiate_builtin, process_fx_chunked, render_scheduled_events, KerfPatch, PluginInstance,
+    DEFAULT_PLUGIN_BLOCK_FRAMES,
+};
+use crate::plugin_bridge::{resolve_plugin_host_cmd, PluginWorkerPool};
 use crate::sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 use crate::studio::FxStageSpec;
 use crate::{CHANNELS, RATE};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -215,7 +219,7 @@ pub fn render_daw_project(
     let total_sec = (end_sec + project.tail_sec.max(0.1)).max(0.1);
     let total_frames = (total_sec * sr).ceil() as usize;
 
-    // 2. Render each track (dry -> track FX -> latency-compensated) and collect pre/post signals.
+    // 2. Render tracks in parallel via Rayon (dry -> chunked track FX -> PDC aligned).
     struct RenderedTrack {
         id: String,
         name: String,
@@ -227,59 +231,65 @@ pub fn render_daw_project(
         post_fader: Vec<f32>,
     }
 
-    let mut rendered_tracks = Vec::with_capacity(project.tracks.len());
-    for track in &project.tracks {
-        let audible = !track.mute && (!any_solo || track.solo);
-        if !audible {
-            rendered_tracks.push(RenderedTrack {
+    let rendered_tracks: Vec<RenderedTrack> = project
+        .tracks
+        .par_iter()
+        .map(|track| -> Result<RenderedTrack, String> {
+            let audible = !track.mute && (!any_solo || track.solo);
+            if !audible {
+                return Ok(RenderedTrack {
+                    id: track.id.clone(),
+                    name: track.name.clone(),
+                    audible: false,
+                    bus: track.bus.clone(),
+                    sends: track.sends.clone(),
+                    latency: 0,
+                    pre_fader: vec![0.0; total_frames * CHANNELS],
+                    post_fader: vec![0.0; total_frames * CHANNELS],
+                });
+            }
+
+            let (mut pcm, mut latency) =
+                render_track_source(&track.source, &project.tempo_map, total_frames, base_dir)?;
+
+            // Run track insert FX chain in series with bounded block size, accumulating PDC.
+            for fx_spec in &track.fx_chain {
+                let mut fx = load_daw_plugin(
+                    &fx_spec.plugin_id,
+                    fx_spec.patch_path.as_deref(),
+                    fx_spec.params.as_deref(),
+                    None,
+                    base_dir,
+                )?;
+                latency += fx.latency_samples();
+                fx.reset();
+                process_fx_chunked(fx.as_mut(), &mut pcm, DEFAULT_PLUGIN_BLOCK_FRAMES);
+            }
+
+            // Pull track back by its own latency so every track aligns to sample 0.
+            if latency > 0 {
+                shift_left_frames(&mut pcm, latency);
+            }
+
+            let pre_fader = if track.sends.iter().any(|s| s.pre_fader) {
+                pcm.clone()
+            } else {
+                Vec::new()
+            };
+            apply_gain_pan(&mut pcm, track.gain_db, track.pan);
+
+            Ok(RenderedTrack {
                 id: track.id.clone(),
                 name: track.name.clone(),
-                audible: false,
+                audible: true,
                 bus: track.bus.clone(),
                 sends: track.sends.clone(),
-                latency: 0,
-                pre_fader: vec![0.0; total_frames * CHANNELS],
-                post_fader: vec![0.0; total_frames * CHANNELS],
-            });
-            continue;
-        }
-
-        let (mut pcm, mut latency) =
-            render_track_source(&track.source, &project.tempo_map, total_frames, base_dir)?;
-
-        // Run track insert FX chain in series, accumulating algorithmic PDC latency.
-        for fx_spec in &track.fx_chain {
-            let mut fx = load_daw_plugin(
-                &fx_spec.plugin_id,
-                fx_spec.patch_path.as_deref(),
-                fx_spec.params.as_deref(),
-                None,
-                base_dir,
-            )?;
-            latency += fx.latency_samples();
-            fx.reset();
-            fx.process(&[], &mut pcm);
-        }
-
-        // Pull track back by its own latency so every track aligns to sample 0.
-        if latency > 0 {
-            shift_left_frames(&mut pcm, latency);
-        }
-
-        let pre_fader = pcm.clone();
-        apply_gain_pan(&mut pcm, track.gain_db, track.pan);
-
-        rendered_tracks.push(RenderedTrack {
-            id: track.id.clone(),
-            name: track.name.clone(),
-            audible: true,
-            bus: track.bus.clone(),
-            sends: track.sends.clone(),
-            latency,
-            pre_fader,
-            post_fader: pcm,
-        });
-    }
+                latency,
+                pre_fader,
+                post_fader: pcm,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     // 3. Accumulate tracks & aux sends into named buses + master sum.
     let mut bus_buffers: BTreeMap<String, Vec<f32>> = project
@@ -354,7 +364,7 @@ pub fn render_daw_project(
         }
     }
 
-    // 4. Process each bus's FX chain (with PDC alignment), apply bus fader/pan, sum into master.
+    // 4. Process each bus's FX chain (chunked + PDC alignment), apply bus fader/pan, sum into master.
     for bus in &project.buses {
         let Some(mut buf) = bus_buffers.remove(&bus.id) else {
             continue;
@@ -370,7 +380,7 @@ pub fn render_daw_project(
             )?;
             bus_lat += fx.latency_samples();
             fx.reset();
-            fx.process(&[], &mut buf);
+            process_fx_chunked(fx.as_mut(), &mut buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
         }
         if bus_lat > 0 {
             shift_left_frames(&mut buf, bus_lat);
@@ -392,7 +402,7 @@ pub fn render_daw_project(
         )?;
         master_lat += fx.latency_samples();
         fx.reset();
-        fx.process(&[], &mut master);
+        process_fx_chunked(fx.as_mut(), &mut master, DEFAULT_PLUGIN_BLOCK_FRAMES);
     }
     if master_lat > 0 {
         shift_left_frames(&mut master, master_lat);
@@ -430,7 +440,6 @@ fn render_track_source(
     total_frames: usize,
     base_dir: &Path,
 ) -> Result<(Vec<f32>, usize), String> {
-    let mut out = vec![0.0f32; total_frames * CHANNELS];
     match source {
         DawTrackSource::Instrument {
             plugin_id,
@@ -440,6 +449,10 @@ fn render_track_source(
             clips,
             host_cmd,
         } => {
+            let cached_patch = patch_path
+                .as_deref()
+                .map(|p| read_patch(&resolve_path(base_dir, p)))
+                .transpose()?;
             let mut inst = load_daw_plugin(
                 plugin_id,
                 patch_path.as_deref(),
@@ -448,28 +461,55 @@ fn render_track_source(
                 base_dir,
             )?;
             if !macro_deltas.is_empty() {
-                let basis =
-                    crate::atlas::extract_stiff_macros(inst.as_mut(), macro_deltas.len(), 0.08);
-                crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, macro_deltas);
+                if let Some(basis) = cached_patch.as_ref().and_then(|p| p.stiff_macros.as_ref())
+                    && params.is_none()
+                    && basis.total_params == inst.param_count()
+                {
+                    crate::atlas::apply_stiff_macros(inst.as_mut(), basis, macro_deltas);
+                } else {
+                    let basis =
+                        crate::atlas::extract_stiff_macros(inst.as_mut(), macro_deltas.len(), 0.08);
+                    crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, macro_deltas);
+                }
             }
             let latency = inst.latency_samples();
+
+            // Merge all placed clips into ONE continuous track event timeline so release tails,
+            // legato glide, pitch bend, and automation flow uninterrupted across clip boundaries!
+            let mut timeline_events: Vec<ScheduledMidiEvent> = Vec::new();
             for placed in clips {
-                let mut clip = placed.clip.clone();
-                if clip.tempo_map.changes.is_empty() {
-                    clip.tempo_map = project_tempo.clone();
-                }
-                let start_frame = project_tempo
-                    .beat_to_sample(placed.start_beat.max(0.0))
-                    .max(0) as usize;
-                let rendered = render_midi_clip(inst.as_mut(), &clip, 0.5);
-                let n = (rendered.len() / CHANNELS).min(total_frames.saturating_sub(start_frame));
-                for f in 0..n {
-                    let dst = (start_frame + f) * CHANNELS;
-                    let src = f * CHANNELS;
-                    out[dst] += rendered[src];
-                    out[dst + 1] += rendered[src + 1];
+                let start_beat = placed.start_beat.max(0.0);
+                let clip_events = if placed.clip.tempo_map.changes.is_empty()
+                    || placed.clip.tempo_map == *project_tempo
+                {
+                    placed
+                        .clip
+                        .scheduled_events_with_tempo(project_tempo, start_beat)
+                } else {
+                    let start_sample = project_tempo.beat_to_sample(start_beat).max(0);
+                    placed
+                        .clip
+                        .scheduled_events()
+                        .into_iter()
+                        .map(|mut ev| {
+                            ev.sample = ev.sample.saturating_add(start_sample);
+                            ev
+                        })
+                        .collect()
+                };
+                for ev in clip_events {
+                    if ev.sample >= 0 && (ev.sample as usize) < total_frames {
+                        timeline_events.push(ev);
+                    }
                 }
             }
+            sort_scheduled_events(&mut timeline_events);
+            let out = render_scheduled_events(
+                inst.as_mut(),
+                &timeline_events,
+                total_frames,
+                DEFAULT_PLUGIN_BLOCK_FRAMES,
+            );
             Ok((out, latency))
         }
         DawTrackSource::AudioClip {
@@ -477,6 +517,7 @@ fn render_track_source(
             start_beat,
             gain_db,
         } => {
+            let mut out = vec![0.0f32; total_frames * CHANNELS];
             let pcm = read_wav_file(&resolve_path(base_dir, wav_path))?;
             let start_frame = project_tempo.beat_to_sample(start_beat.max(0.0)).max(0) as usize;
             let g = db_to_amp(*gain_db) as f32;
@@ -505,21 +546,21 @@ pub fn load_daw_plugin(
     host_cmd: Option<&[String]>,
     base_dir: &Path,
 ) -> Result<Box<dyn PluginInstance>, String> {
+    let loaded_patch = patch_path
+        .map(|p| read_patch(&resolve_path(base_dir, p)))
+        .transpose()?;
     let mut inst: Box<dyn PluginInstance> = if let Some(builtin) = instantiate_builtin(plugin_id) {
         builtin
     } else if let Some(cmd) = resolve_plugin_host_cmd(host_cmd) {
-        let plugin_path = patch_path
-            .and_then(|p| read_patch(&resolve_path(base_dir, p)).ok())
-            .and_then(|patch| patch.plugin_path);
-        Box::new(SubprocessPluginBridge::spawn(cmd, plugin_id, plugin_path)?)
+        let plugin_path = loaded_patch.as_ref().and_then(|p| p.plugin_path.clone());
+        Box::new(PluginWorkerPool::global().checkout(cmd, plugin_id, plugin_path)?)
     } else {
         return Err(format!(
             "plugin `{plugin_id}` is not built-in and no out-of-process host (`host_cmd` or `KERF_PLUGIN_HOST`) is configured"
         ));
     };
 
-    if let Some(ppath) = patch_path {
-        let patch = read_patch(&resolve_path(base_dir, ppath))?;
+    if let Some(patch) = loaded_patch {
         patch.restore_into(inst.as_mut())?;
     }
     if let Some(p) = params {
@@ -689,7 +730,7 @@ mod tests {
                     channel: 0,
                 },
             ],
-            cc: Vec::new(),
+            ..MidiClip::default()
         };
         let bass_clip = MidiClip {
             name: "sub".to_owned(),
@@ -701,7 +742,7 @@ mod tests {
                 velocity: 105,
                 channel: 0,
             }],
-            cc: Vec::new(),
+            ..MidiClip::default()
         };
 
         let proj = DawProject {

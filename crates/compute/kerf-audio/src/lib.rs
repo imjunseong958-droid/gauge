@@ -38,10 +38,12 @@ mod stretch;
 pub mod studio;
 
 pub use atlas::{
-    apply_stiff_macros, build_audio_contact_sheet, extract_fingerprint, extract_stiff_macros,
-    probe_fx_operator, refine_query_by_choice, search_atlas, AcousticFingerprint, AtlasSearchHit,
+    apply_stiff_macros, build_audio_contact_sheet, erb_w1_slices, extract_fingerprint,
+    extract_stiff_macros, multi_condition_probe_midi, probe_fx_operator, refine_query_by_choice,
+    refine_query_cutting_plane, search_atlas, AcousticFingerprint, AtlasSearchHit,
     AtlasSearchQuery, AudioContactSheet, AuditionCandidate, ContactSheetSlotManifest,
-    FxOperatorCard, SoundAtlasEntry, StiffMacroAxis, StiffMacroBasis,
+    DiscreteStratumGate, FxOperatorCard, PreferenceConstraint, PreferencePolytope, SoundAtlasEntry,
+    StiffMacroAxis, StiffMacroBasis,
 };
 pub use atlas_db::{
     build_archetype_clusters, cluster_members, ArchetypeCluster, AtlasSyncStats,
@@ -52,19 +54,27 @@ pub use daw::{
     DawTrackSource, PlacedMidiClip, TrackMixSummary,
 };
 pub use foley::{
-    encode_wav_stereo_48k, synthesize_foley, FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
+    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
+    FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
 pub use midi::{
-    decode_smf, encode_smf, midi_pitch_to_hz, MidiCC, MidiClip, MidiNote, ScheduledMidiEvent,
-    ScheduledMidiKind, TempoChange, TempoMap,
+    decode_smf, decode_smf_tracks, encode_smf, midi_pitch_f64_to_hz, midi_pitch_to_hz,
+    sort_scheduled_events, MidiAftertouch, MidiCC, MidiClip, MidiNote, MidiNoteExpression,
+    MidiParamAutomation, MidiPitchBend, MidiProgramChange, ScheduledMidiEvent, ScheduledMidiKind,
+    TempoChange, TempoMap,
 };
 pub use mixer::Mixer;
 pub use plugin::{
-    builtin_plugin_descriptors, instantiate_builtin, render_midi_clip, scan_plugin_ecosystem,
-    system_plugin_dirs, DiscoveredAsset, EcosystemScanReport, KerfPatch, PluginDescriptor,
-    PluginFormat, PluginInstance, PluginKind, PluginMidiEvent, PluginParamInfo,
+    builtin_plugin_descriptors, instantiate_builtin, process_fx_chunked, render_midi_clip,
+    render_scheduled_events, scan_plugin_ecosystem, system_plugin_dirs, DiscoveredAsset,
+    EcosystemScanReport, KerfPatch, PluginDescriptor, PluginFormat, PluginInstance, PluginKind,
+    PluginMidiEvent, PluginParamInfo, PluginPresetMeta, RemoteControlPage,
+    DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
-pub use plugin_bridge::{resolve_plugin_host_cmd, SubprocessPluginBridge, PLUGIN_HOST_ENV};
+pub use plugin_bridge::{
+    discover_plugin_presets, resolve_plugin_host_cmd, PluginWorkerPool, PooledPluginInstance,
+    SubprocessPluginBridge, PLUGIN_HOST_ENV,
+};
 pub use program::{PlanError, Program};
 pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 pub use source::{Decoded, Library, Reader};

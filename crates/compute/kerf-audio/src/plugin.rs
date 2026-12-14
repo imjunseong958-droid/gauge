@@ -13,7 +13,9 @@
 //! (`get_state_chunk` / `set_state_chunk`) alongside its acoustic fingerprint and extracted
 //! Stiff Macro basis so any patch becomes a first-class searchable, auditionable asset.
 
-use crate::midi::{midi_pitch_to_hz, MidiClip, ScheduledMidiKind};
+use crate::midi::{
+    midi_pitch_f64_to_hz, midi_pitch_to_hz, MidiClip, ScheduledMidiEvent, ScheduledMidiKind,
+};
 use crate::{CHANNELS, RATE};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -52,10 +54,26 @@ pub struct PluginParamInfo {
     /// `0` for continuous parameters; `> 0` for discrete switches/selectors.
     #[serde(default)]
     pub discrete_steps: u32,
+    /// Optional parameter group / VST3 `UnitID` used as structural prior for sparse group testing.
+    #[serde(default)]
+    pub group_id: u32,
+    /// Optional CLAP `module` path (e.g. `"Osc1/Filter"`, `"ModMatrix"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub module: String,
 }
 
 fn default_one() -> f32 {
     1.0
+}
+
+/// Author-curated parameter page (CLAP `remote-controls` / hardware macro mapping) used as a
+/// high-value structural prior for Stiff Macro extraction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteControlPage {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub param_indices: Vec<usize>,
 }
 
 /// Self-describing metadata for an installed or built-in plugin.
@@ -72,6 +90,9 @@ pub struct PluginDescriptor {
     pub tags: Vec<String>,
     #[serde(default)]
     pub params: Vec<PluginParamInfo>,
+    /// Optional author-curated macro pages (CLAP `clap.remote-controls` / VST3 unit pages).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remote_pages: Vec<RemoteControlPage>,
 }
 
 /// Sample-offset MIDI event delivered within a single processing block.
@@ -209,12 +230,36 @@ pub struct DiscoveredAsset {
     pub inferred_tags: Vec<String>,
 }
 
+/// Metadata for a discovered factory/user plugin preset (CLAP `preset-discovery`, VST3
+/// `IProgramListData`/`.vstpreset`, or NKS `.nksf`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPresetMeta {
+    pub preset_id: String,
+    pub name: String,
+    pub plugin_id: String,
+    /// `"file"`, `"plugin"`, or `"nks"`.
+    #[serde(default)]
+    pub location_kind: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_key: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub creator: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub soundpack: String,
+}
+
 /// Unified scan report of installed plugins, `.kerfpatch` vault entries, NKS previews, and
 /// local samples.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EcosystemScanReport {
     pub plugins: Vec<PluginDescriptor>,
     pub assets: Vec<DiscoveredAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<PluginPresetMeta>,
 }
 
 /// Standard OS-level system plugin directories (never reads `HOME`; callers pass user dirs
@@ -303,6 +348,7 @@ fn walk_ecosystem_dir(dir: &Path, depth: usize, out: &mut EcosystemScanReport) {
                     path: Some(path.to_string_lossy().into_owned()),
                     tags: vec!["au".to_owned()],
                     params: Vec::new(),
+                    remote_pages: Vec::new(),
                 });
                 continue;
             }
@@ -319,6 +365,14 @@ fn walk_ecosystem_dir(dir: &Path, depth: usize, out: &mut EcosystemScanReport) {
                     path: path.to_string_lossy().into_owned(),
                     name: stem.clone(),
                     asset_kind: "vstpreset".to_owned(),
+                    inferred_tags: infer_tags_from_path(&path),
+                });
+            }
+            Some("nksf") => {
+                out.assets.push(DiscoveredAsset {
+                    path: path.to_string_lossy().into_owned(),
+                    name: stem.clone(),
+                    asset_kind: "nksf".to_owned(),
                     inferred_tags: infer_tags_from_path(&path),
                 });
             }
@@ -416,6 +470,7 @@ fn inspect_vst3_bundle(path: &Path, stem: &str) -> PluginDescriptor {
         path: Some(path.to_string_lossy().into_owned()),
         tags,
         params: Vec::new(),
+        remote_pages: Vec::new(),
     }
 }
 
@@ -447,6 +502,7 @@ fn inspect_clap_bundle(path: &Path, stem: &str) -> PluginDescriptor {
         path: Some(path.to_string_lossy().into_owned()),
         tags,
         params: Vec::new(),
+        remote_pages: Vec::new(),
     }
 }
 
@@ -508,21 +564,25 @@ fn infer_tags_from_path(path: &Path) -> Vec<String> {
 // MIDI-to-Audio Renderer (works identically on built-in & external PluginInstance)
 // ============================================================================
 
-/// Render a [`MidiClip`] through any [`PluginKind::Instrument`] [`PluginInstance`] at 48 kHz
-/// stereo, including `tail_sec` of release decay after the last note-off.
-pub fn render_midi_clip(
+/// Default audio processing block size in frames used for chunked plugin rendering and IPC.
+pub const DEFAULT_PLUGIN_BLOCK_FRAMES: usize = 512;
+
+/// Render a pre-scheduled stream of [`ScheduledMidiEvent`]s through a [`PluginInstance`] for
+/// `total_frames` frames at 48 kHz stereo in blocks of at most `block_frames`.
+///
+/// Streaming an entire track's placed clips through a single call preserves sustain tails,
+/// legato glide, pitch-bend state, and parameter automation seamlessly across clip boundaries.
+pub fn render_scheduled_events(
     instrument: &mut dyn PluginInstance,
-    clip: &MidiClip,
-    tail_sec: f64,
+    events: &[ScheduledMidiEvent],
+    total_frames: usize,
+    block_frames: usize,
 ) -> Vec<f32> {
-    let sr = f64::from(RATE);
-    let total_sec = (clip.duration_seconds() + tail_sec.max(0.05)).max(0.05);
-    let total_frames = (total_sec * sr).ceil() as usize;
+    let total_frames = total_frames.max(1);
+    let block_frames = block_frames.clamp(64, 4096);
     let mut out = vec![0.0f32; total_frames * CHANNELS];
-    let events = clip.scheduled_events();
-    let block_frames = 256usize;
     let mut ev_cursor = 0usize;
-    let mut block_events = Vec::new();
+    let mut block_events = Vec::with_capacity(64);
 
     instrument.reset();
 
@@ -545,6 +605,34 @@ pub fn render_midi_clip(
         pos += len;
     }
     out
+}
+
+/// Process an audio buffer through a [`PluginKind::Effect`] in bounded blocks of `block_frames`
+/// frames so neither native CLAP/VST3 plugins nor out-of-process SHM bridges ever receive
+/// oversized single-shot buffers.
+pub fn process_fx_chunked(
+    fx: &mut dyn PluginInstance,
+    audio_inout: &mut [f32],
+    block_frames: usize,
+) {
+    let block_samples = block_frames.clamp(64, 4096) * CHANNELS;
+    for chunk in audio_inout.chunks_mut(block_samples) {
+        fx.process(&[], chunk);
+    }
+}
+
+/// Render a [`MidiClip`] through any [`PluginKind::Instrument`] [`PluginInstance`] at 48 kHz
+/// stereo, including `tail_sec` of release decay after the last note-off.
+pub fn render_midi_clip(
+    instrument: &mut dyn PluginInstance,
+    clip: &MidiClip,
+    tail_sec: f64,
+) -> Vec<f32> {
+    let sr = f64::from(RATE);
+    let total_sec = (clip.duration_seconds() + tail_sec.max(0.05)).max(0.05);
+    let total_frames = (total_sec * sr).ceil() as usize;
+    let events = clip.scheduled_events();
+    render_scheduled_events(instrument, &events, total_frames, 256)
 }
 
 // ============================================================================
@@ -586,13 +674,16 @@ pub struct AnalogPolySynth {
     voices: Vec<PolyVoice>,
     svf_l: (f64, f64),
     svf_r: (f64, f64),
+    pitch_bend_ratio: f64,
 }
 
 #[derive(Clone)]
 struct PolyVoice {
     pitch: u8,
     freq: f64,
+    tuning_ratio: f64,
     vel: f64,
+    vol_scale: f64,
     phase_a: f64,
     phase_b: f64,
     phase_sub: f64,
@@ -622,9 +713,12 @@ impl AnalogPolySynth {
                 min: 0.0,
                 max: 1.0,
                 discrete_steps: 0,
+                group_id: 0,
+                module: "Main".to_owned(),
             });
         }
         for i in 8..64 {
+            let bank = 1 + ((i - 8) / 8) as u32;
             params.push(PluginParamInfo {
                 id: i as u32,
                 name: format!("mod_matrix_trim_{i:02}"),
@@ -632,6 +726,8 @@ impl AnalogPolySynth {
                 min: 0.0,
                 max: 1.0,
                 discrete_steps: 0,
+                group_id: bank,
+                module: format!("ModMatrix/Bank{bank}"),
             });
         }
         PluginDescriptor {
@@ -650,6 +746,11 @@ impl AnalogPolySynth {
                 "vintage".to_owned(),
             ],
             params,
+            remote_pages: vec![RemoteControlPage {
+                id: 0,
+                name: "Main Controls".to_owned(),
+                param_indices: (0..8).collect(),
+            }],
         }
     }
 
@@ -665,7 +766,43 @@ impl AnalogPolySynth {
             voices: Vec::new(),
             svf_l: (0.0, 0.0),
             svf_r: (0.0, 0.0),
+            pitch_bend_ratio: 1.0,
         }
+    }
+
+    fn compute_dsp_coeffs(&self, sr: f64, inv_sr: f64) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+        // Sloppy parameters 8..64 contribute only negligible O(1e-4) micro-drift.
+        let micro_trim: f64 = self.params[8..]
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| (f64::from(v) - 0.5) * 1e-4 * if k % 2 == 0 { 1.0 } else { -1.0 })
+            .sum();
+
+        let cutoff_hz = (180.0
+            * (12_000.0 / 180.0f64).powf(f64::from(self.params[0]) + micro_trim))
+        .clamp(80.0, 16_000.0);
+        let q = 0.7 + 4.5 * f64::from(self.params[1]);
+        let attack_sec = 0.002 + 0.45 * f64::from(self.params[2]).powi(2);
+        let release_sec = 0.03 + 1.6 * f64::from(self.params[3]).powi(2);
+        let detune_ratio = 1.0 + 0.025 * f64::from(self.params[4]);
+        let drive = 1.0 + 4.0 * f64::from(self.params[5]);
+        let width = f64::from(self.params[6]);
+        let sub_lvl = f64::from(self.params[7]);
+
+        let attack_step = inv_sr / attack_sec;
+        let release_mul = (-inv_sr / (release_sec * 0.35)).exp();
+        let f_svf = (2.0 * (PI * cutoff_hz / sr).sin()).min(1.25);
+        let damp = (1.0 / q).clamp(0.12, 1.5);
+        (
+            attack_step,
+            release_mul,
+            detune_ratio,
+            drive,
+            width,
+            sub_lvl,
+            f_svf,
+            damp,
+        )
     }
 }
 
@@ -694,6 +831,7 @@ impl PluginInstance for AnalogPolySynth {
         self.voices.clear();
         self.svf_l = (0.0, 0.0);
         self.svf_r = (0.0, 0.0);
+        self.pitch_bend_ratio = 1.0;
     }
 
     fn get_state_chunk(&self) -> Vec<u8> {
@@ -722,29 +860,17 @@ impl PluginInstance for AnalogPolySynth {
         let sr = f64::from(RATE);
         let inv_sr = 1.0 / sr;
         let frames = audio_inout.len() / CHANNELS;
-
-        // Sloppy parameters 8..64 contribute only negligible O(1e-4) micro-drift.
-        let micro_trim: f64 = self.params[8..]
-            .iter()
-            .enumerate()
-            .map(|(k, &v)| (f64::from(v) - 0.5) * 1e-4 * if k % 2 == 0 { 1.0 } else { -1.0 })
-            .sum();
-
-        let cutoff_hz = (180.0
-            * (12_000.0 / 180.0f64).powf(f64::from(self.params[0]) + micro_trim))
-        .clamp(80.0, 16_000.0);
-        let q = 0.7 + 4.5 * f64::from(self.params[1]);
-        let attack_sec = 0.002 + 0.45 * f64::from(self.params[2]).powi(2);
-        let release_sec = 0.03 + 1.6 * f64::from(self.params[3]).powi(2);
-        let detune_ratio = 1.0 + 0.025 * f64::from(self.params[4]);
-        let drive = 1.0 + 4.0 * f64::from(self.params[5]);
-        let width = f64::from(self.params[6]);
-        let sub_lvl = f64::from(self.params[7]);
-
-        let attack_step = inv_sr / attack_sec;
-        let release_mul = (-inv_sr / (release_sec * 0.35)).exp();
-        let f_svf = (2.0 * (PI * cutoff_hz / sr).sin()).min(1.25);
-        let damp = (1.0 / q).clamp(0.12, 1.5);
+        let (
+            mut attack_step,
+            mut release_mul,
+            mut detune_ratio,
+            mut drive,
+            mut width,
+            mut sub_lvl,
+            mut f_svf,
+            mut damp,
+        ) = self.compute_dsp_coeffs(sr, inv_sr);
+        let mut inv_sqrt_drive = 1.0 / drive.sqrt();
 
         let mut ev_idx = 0usize;
         for s in 0..frames {
@@ -756,7 +882,9 @@ impl PluginInstance for AnalogPolySynth {
                         self.voices.push(PolyVoice {
                             pitch,
                             freq: midi_pitch_to_hz(pitch),
+                            tuning_ratio: 1.0,
                             vel: f64::from(velocity) / 127.0,
+                            vol_scale: 1.0,
                             phase_a: 0.0,
                             phase_b: 0.37,
                             phase_sub: 0.0,
@@ -772,7 +900,54 @@ impl PluginInstance for AnalogPolySynth {
                             }
                         }
                     }
-                    ScheduledMidiKind::ControlChange { .. } => {}
+                    ScheduledMidiKind::PitchBend { value, .. } => {
+                        // Standard ±2 semitones pitch wheel range.
+                        self.pitch_bend_ratio =
+                            2.0f64.powf(f64::from(value.clamp(-1.0, 1.0)) * (2.0 / 12.0));
+                    }
+                    ScheduledMidiKind::Aftertouch {
+                        pitch, pressure, ..
+                    } => {
+                        let boost = 1.0 + 0.25 * f64::from(pressure.clamp(0.0, 1.0));
+                        for v in &mut self.voices {
+                            if pitch.is_none_or(|p| p == v.pitch) {
+                                v.vol_scale = boost;
+                            }
+                        }
+                    }
+                    ScheduledMidiKind::NoteExpression {
+                        pitch,
+                        tuning_semitones,
+                        pressure,
+                        ..
+                    } => {
+                        let ratio = 2.0f64.powf(f64::from(tuning_semitones) / 12.0);
+                        let vol = 1.0 + 0.35 * f64::from(pressure.clamp(0.0, 1.0));
+                        for v in &mut self.voices {
+                            if v.pitch == pitch && v.held {
+                                v.tuning_ratio = ratio;
+                                v.vol_scale = vol;
+                            }
+                        }
+                    }
+                    ScheduledMidiKind::ParamAutomation { param_index, value } => {
+                        if let Some(slot) = self.params.get_mut(param_index as usize) {
+                            *slot = value.clamp(0.0, 1.0);
+                            (
+                                attack_step,
+                                release_mul,
+                                detune_ratio,
+                                drive,
+                                width,
+                                sub_lvl,
+                                f_svf,
+                                damp,
+                            ) = self.compute_dsp_coeffs(sr, inv_sr);
+                            inv_sqrt_drive = 1.0 / drive.sqrt();
+                        }
+                    }
+                    ScheduledMidiKind::ControlChange { .. }
+                    | ScheduledMidiKind::ProgramChange { .. } => {}
                 }
                 ev_idx += 1;
             }
@@ -786,9 +961,19 @@ impl PluginInstance for AnalogPolySynth {
                 } else {
                     v.env *= release_mul;
                 }
-                v.phase_a = (v.phase_a + v.freq * inv_sr) % 1.0;
-                v.phase_b = (v.phase_b + v.freq * detune_ratio * inv_sr) % 1.0;
-                v.phase_sub = (v.phase_sub + 0.5 * v.freq * inv_sr) % 1.0;
+                let eff_freq = v.freq * v.tuning_ratio * self.pitch_bend_ratio;
+                v.phase_a += eff_freq * inv_sr;
+                if v.phase_a >= 1.0 {
+                    v.phase_a -= v.phase_a.floor();
+                }
+                v.phase_b += eff_freq * detune_ratio * inv_sr;
+                if v.phase_b >= 1.0 {
+                    v.phase_b -= v.phase_b.floor();
+                }
+                v.phase_sub += 0.5 * eff_freq * inv_sr;
+                if v.phase_sub >= 1.0 {
+                    v.phase_sub -= v.phase_sub.floor();
+                }
 
                 // Soft band-limited-ish dual saw + sub sine.
                 let osc_a = (2.0 * v.phase_a - 1.0) * 0.65 + (TAU * v.phase_a).sin() * 0.35;
@@ -797,7 +982,7 @@ impl PluginInstance for AnalogPolySynth {
 
                 let mid = 0.5 * (osc_a + osc_b) + sub;
                 let side = 0.5 * (osc_a - osc_b) * width;
-                let g = v.env * v.vel * 0.28;
+                let g = v.env * v.vel * v.vol_scale * 0.28;
                 sum_l += (mid + side) * g;
                 sum_r += (mid - side) * g;
             }
@@ -812,8 +997,8 @@ impl PluginInstance for AnalogPolySynth {
             self.svf_r.1 += f_svf * hr;
             self.svf_r.0 += f_svf * self.svf_r.1;
 
-            let out_l = (self.svf_l.0 * drive).tanh() / drive.sqrt();
-            let out_r = (self.svf_r.0 * drive).tanh() / drive.sqrt();
+            let out_l = (self.svf_l.0 * drive).tanh() * inv_sqrt_drive;
+            let out_r = (self.svf_r.0 * drive).tanh() * inv_sqrt_drive;
             audio_inout[s * CHANNELS] += out_l as f32;
             audio_inout[s * CHANNELS + 1] += out_r as f32;
         }
@@ -825,15 +1010,62 @@ pub struct FeltPiano {
     desc: PluginDescriptor,
     params: [f32; 5], // warmth, felt_damp, decay, stereo_image, hammer_click
     voices: Vec<PianoVoice>,
+    pitch_bend_ratio: f64,
+}
+
+#[derive(Clone)]
+struct PianoPhasor {
+    re: f64,
+    im: f64,
+    step_re: f64,
+    step_im: f64,
+}
+
+impl PianoPhasor {
+    fn new(freq_hz: f64, tau_sec: f64, inv_sr: f64) -> Self {
+        let r = (-inv_sr / tau_sec.max(1e-4)).exp();
+        let (s, c) = (TAU * freq_hz * inv_sr).sin_cos();
+        Self {
+            re: 1.0,
+            im: 0.0,
+            step_re: r * c,
+            step_im: r * s,
+        }
+    }
+
+    fn retune(&mut self, freq_hz: f64, tau_sec: f64, inv_sr: f64) {
+        let r = (-inv_sr / tau_sec.max(1e-4)).exp();
+        let (s, c) = (TAU * freq_hz * inv_sr).sin_cos();
+        self.step_re = r * c;
+        self.step_im = r * s;
+    }
+
+    #[inline]
+    fn step(&mut self) -> f64 {
+        let out = self.im;
+        let nr = self.re * self.step_re - self.im * self.step_im;
+        let ni = self.re * self.step_im + self.im * self.step_re;
+        self.re = nr;
+        self.im = ni;
+        out
+    }
 }
 
 struct PianoVoice {
     pitch: u8,
-    freq: f64,
+    base_freq: f64,
+    tuning_ratio: f64,
     vel: f64,
+    vol_scale: f64,
     t: f64,
     held: bool,
     rel_gain: f64,
+    p1: PianoPhasor,
+    p2: PianoPhasor,
+    p3: PianoPhasor,
+    thump: PianoPhasor,
+    pan_l: f64,
+    pan_r: f64,
 }
 
 impl FeltPiano {
@@ -870,8 +1102,15 @@ impl FeltPiano {
                     min: 0.0,
                     max: 1.0,
                     discrete_steps: 0,
+                    group_id: 0,
+                    module: "Piano".to_owned(),
                 })
                 .collect(),
+            remote_pages: vec![RemoteControlPage {
+                id: 0,
+                name: "Piano".to_owned(),
+                param_indices: (0..5).collect(),
+            }],
         }
     }
 
@@ -881,6 +1120,7 @@ impl FeltPiano {
             desc,
             params: [0.72, 0.65, 0.55, 0.50, 0.22],
             voices: Vec::new(),
+            pitch_bend_ratio: 1.0,
         }
     }
 }
@@ -905,6 +1145,7 @@ impl PluginInstance for FeltPiano {
     }
     fn reset(&mut self) {
         self.voices.clear();
+        self.pitch_bend_ratio = 1.0;
     }
     fn get_state_chunk(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + 20);
@@ -930,12 +1171,16 @@ impl PluginInstance for FeltPiano {
         let sr = f64::from(RATE);
         let inv_sr = 1.0 / sr;
         let frames = audio_inout.len() / CHANNELS;
-        let warmth = f64::from(self.params[0]);
-        let damp = f64::from(self.params[1]);
-        let decay_s = 0.5 + 3.0 * f64::from(self.params[2]);
-        let width = f64::from(self.params[3]);
-        let hammer = f64::from(self.params[4]);
+        let mut warmth = f64::from(self.params[0]);
+        let mut damp = f64::from(self.params[1]);
+        let mut decay_s = 0.5 + 3.0 * f64::from(self.params[2]);
+        let mut width = f64::from(self.params[3]);
+        let mut hammer = f64::from(self.params[4]);
         let rel_mul = (-inv_sr / 0.08).exp();
+
+        let mut g1 = 0.75 + 0.25 * warmth;
+        let mut g2 = 0.38 * (1.0 - 0.45 * damp);
+        let mut g3 = 0.16 * (1.0 - 0.65 * damp);
 
         let mut ev_idx = 0usize;
         for s in 0..frames {
@@ -944,13 +1189,35 @@ impl PluginInstance for FeltPiano {
                     ScheduledMidiKind::NoteOn {
                         pitch, velocity, ..
                     } => {
+                        let base_freq = midi_pitch_to_hz(pitch);
+                        let eff = base_freq * self.pitch_bend_ratio;
+                        let pan =
+                            ((f64::from(pitch) - 60.0) / 36.0).clamp(-1.0, 1.0) * width * 0.65;
+                        let angle = 0.25 * PI * (pan + 1.0);
+                        let (pan_r, pan_l) = angle.sin_cos();
                         self.voices.push(PianoVoice {
                             pitch,
-                            freq: midi_pitch_to_hz(pitch),
+                            base_freq,
+                            tuning_ratio: 1.0,
                             vel: f64::from(velocity) / 127.0,
+                            vol_scale: 1.0,
                             t: 0.0,
                             held: true,
                             rel_gain: 1.0,
+                            p1: PianoPhasor::new(eff, decay_s, inv_sr),
+                            p2: PianoPhasor::new(
+                                2.0 * eff * 1.0006,
+                                decay_s * (0.45 - 0.25 * damp),
+                                inv_sr,
+                            ),
+                            p3: PianoPhasor::new(
+                                3.0 * eff * 1.0018,
+                                decay_s * (0.18 - 0.10 * damp),
+                                inv_sr,
+                            ),
+                            thump: PianoPhasor::new(180.0, 0.007, inv_sr),
+                            pan_l,
+                            pan_r,
                         });
                     }
                     ScheduledMidiKind::NoteOff { pitch, .. } => {
@@ -960,7 +1227,68 @@ impl PluginInstance for FeltPiano {
                             }
                         }
                     }
-                    ScheduledMidiKind::ControlChange { .. } => {}
+                    ScheduledMidiKind::PitchBend { value, .. } => {
+                        self.pitch_bend_ratio =
+                            2.0f64.powf(f64::from(value.clamp(-1.0, 1.0)) * (2.0 / 12.0));
+                        for v in &mut self.voices {
+                            let eff = v.base_freq * v.tuning_ratio * self.pitch_bend_ratio;
+                            v.p1.retune(eff, decay_s, inv_sr);
+                            v.p2.retune(2.0 * eff * 1.0006, decay_s * (0.45 - 0.25 * damp), inv_sr);
+                            v.p3.retune(3.0 * eff * 1.0018, decay_s * (0.18 - 0.10 * damp), inv_sr);
+                        }
+                    }
+                    ScheduledMidiKind::NoteExpression {
+                        pitch,
+                        tuning_semitones,
+                        pressure,
+                        ..
+                    } => {
+                        let ratio = 2.0f64.powf(f64::from(tuning_semitones) / 12.0);
+                        let vol = 1.0 + 0.35 * f64::from(pressure.clamp(0.0, 1.0));
+                        for v in &mut self.voices {
+                            if v.pitch == pitch && v.held {
+                                v.tuning_ratio = ratio;
+                                v.vol_scale = vol;
+                                let eff = v.base_freq * v.tuning_ratio * self.pitch_bend_ratio;
+                                v.p1.retune(eff, decay_s, inv_sr);
+                                v.p2.retune(
+                                    2.0 * eff * 1.0006,
+                                    decay_s * (0.45 - 0.25 * damp),
+                                    inv_sr,
+                                );
+                                v.p3.retune(
+                                    3.0 * eff * 1.0018,
+                                    decay_s * (0.18 - 0.10 * damp),
+                                    inv_sr,
+                                );
+                            }
+                        }
+                    }
+                    ScheduledMidiKind::ParamAutomation { param_index, value } => {
+                        if let Some(p) = self.params.get_mut(param_index as usize) {
+                            *p = value.clamp(0.0, 1.0);
+                            warmth = f64::from(self.params[0]);
+                            damp = f64::from(self.params[1]);
+                            decay_s = 0.5 + 3.0 * f64::from(self.params[2]);
+                            width = f64::from(self.params[3]);
+                            hammer = f64::from(self.params[4]);
+                            g1 = 0.75 + 0.25 * warmth;
+                            g2 = 0.38 * (1.0 - 0.45 * damp);
+                            g3 = 0.16 * (1.0 - 0.65 * damp);
+                        }
+                    }
+                    ScheduledMidiKind::Aftertouch {
+                        pitch, pressure, ..
+                    } => {
+                        let boost = 1.0 + 0.2 * f64::from(pressure.clamp(0.0, 1.0));
+                        for v in &mut self.voices {
+                            if pitch.is_none_or(|p| p == v.pitch) {
+                                v.vol_scale = boost;
+                            }
+                        }
+                    }
+                    ScheduledMidiKind::ControlChange { .. }
+                    | ScheduledMidiKind::ProgramChange { .. } => {}
                 }
                 ev_idx += 1;
             }
@@ -970,24 +1298,12 @@ impl PluginInstance for FeltPiano {
                 if !v.held {
                     v.rel_gain *= rel_mul;
                 }
-                let t = v.t;
                 v.t += inv_sr;
-                let env1 = (-t / decay_s).exp();
-                let env2 = (-t / (decay_s * (0.45 - 0.25 * damp))).exp();
-                let env3 = (-t / (decay_s * (0.18 - 0.10 * damp))).exp();
-                // Slight piano string inharmonicity (B ~ 0.0004).
-                let f1 = v.freq;
-                let f2 = 2.0 * v.freq * 1.0006;
-                let f3 = 3.0 * v.freq * 1.0018;
-                let body = (TAU * f1 * t).sin() * env1 * (0.75 + 0.25 * warmth)
-                    + (TAU * f2 * t).sin() * env2 * (0.38 * (1.0 - 0.45 * damp))
-                    + (TAU * f3 * t).sin() * env3 * (0.16 * (1.0 - 0.65 * damp));
-                let thump = hammer * (-t / 0.007).exp() * (TAU * 180.0 * t).sin() * 0.25;
-                let sig = (body + thump) * v.vel * v.rel_gain * 0.35;
-                let pan = ((f64::from(v.pitch) - 60.0) / 36.0).clamp(-1.0, 1.0) * width * 0.65;
-                let angle = 0.25 * PI * (pan + 1.0);
-                l += sig * angle.cos();
-                r += sig * angle.sin();
+                let body = v.p1.step() * g1 + v.p2.step() * g2 + v.p3.step() * g3;
+                let thump = hammer * v.thump.step() * 0.25;
+                let sig = (body + thump) * v.vel * v.vol_scale * v.rel_gain * 0.35;
+                l += sig * v.pan_l;
+                r += sig * v.pan_r;
             }
             self.voices
                 .retain(|v| v.rel_gain > 1e-4 && v.t < decay_s * 5.0);
@@ -1001,12 +1317,15 @@ impl PluginInstance for FeltPiano {
 pub struct VintageSubBass {
     desc: PluginDescriptor,
     params: [f32; 4], // saturation, glide, decay, octave_harm
-    phase: f64,
+    phase_re: f64,
+    phase_im: f64,
     freq: f64,
     target_freq: f64,
+    pitch_bend_ratio: f64,
     env: f64,
     held: bool,
     vel: f64,
+    sample_count: u32,
 }
 
 impl VintageSubBass {
@@ -1041,8 +1360,15 @@ impl VintageSubBass {
                     min: 0.0,
                     max: 1.0,
                     discrete_steps: 0,
+                    group_id: 0,
+                    module: "Sub".to_owned(),
                 })
                 .collect(),
+            remote_pages: vec![RemoteControlPage {
+                id: 0,
+                name: "Sub".to_owned(),
+                param_indices: (0..4).collect(),
+            }],
         }
     }
 
@@ -1050,12 +1376,15 @@ impl VintageSubBass {
         Self {
             desc: Self::build_descriptor(),
             params: [0.35, 0.15, 0.55, 0.25],
-            phase: 0.0,
+            phase_re: 1.0,
+            phase_im: 0.0,
             freq: 55.0,
             target_freq: 55.0,
+            pitch_bend_ratio: 1.0,
             env: 0.0,
             held: false,
             vel: 0.0,
+            sample_count: 0,
         }
     }
 }
@@ -1079,9 +1408,12 @@ impl PluginInstance for VintageSubBass {
         }
     }
     fn reset(&mut self) {
-        self.phase = 0.0;
+        self.phase_re = 1.0;
+        self.phase_im = 0.0;
+        self.pitch_bend_ratio = 1.0;
         self.env = 0.0;
         self.held = false;
+        self.sample_count = 0;
     }
     fn get_state_chunk(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(20);
@@ -1107,12 +1439,16 @@ impl PluginInstance for VintageSubBass {
         let sr = f64::from(RATE);
         let inv_sr = 1.0 / sr;
         let frames = audio_inout.len() / CHANNELS;
-        let drive = 1.0 + 3.5 * f64::from(self.params[0]);
-        let glide_alpha = 1.0 - (-inv_sr / (0.002 + 0.12 * f64::from(self.params[1]))).exp();
-        let rel_mul = (-inv_sr / (0.04 + 0.55 * f64::from(self.params[2]))).exp();
-        let harm = f64::from(self.params[3]);
+        let mut drive = 1.0 + 3.5 * f64::from(self.params[0]);
+        let mut inv_sqrt_drive = 1.0 / drive.sqrt();
+        let mut glide_alpha = 1.0 - (-inv_sr / (0.002 + 0.12 * f64::from(self.params[1]))).exp();
+        let mut rel_mul = (-inv_sr / (0.04 + 0.55 * f64::from(self.params[2]))).exp();
+        let mut harm = f64::from(self.params[3]);
 
         let mut ev_idx = 0usize;
+        let mut step_re = 1.0;
+        let mut step_im = 0.0;
+        let mut freq_dirty = true;
         for s in 0..frames {
             while ev_idx < events.len() && events[ev_idx].sample_offset <= s {
                 match events[ev_idx].kind {
@@ -1126,21 +1462,71 @@ impl PluginInstance for VintageSubBass {
                         self.vel = f64::from(velocity) / 127.0;
                         self.held = true;
                         self.env = 1.0;
+                        freq_dirty = true;
                     }
                     ScheduledMidiKind::NoteOff { .. } => {
                         self.held = false;
                     }
-                    ScheduledMidiKind::ControlChange { .. } => {}
+                    ScheduledMidiKind::PitchBend { value, .. } => {
+                        self.pitch_bend_ratio =
+                            2.0f64.powf(f64::from(value.clamp(-1.0, 1.0)) * (2.0 / 12.0));
+                        freq_dirty = true;
+                    }
+                    ScheduledMidiKind::NoteExpression {
+                        pitch,
+                        tuning_semitones,
+                        ..
+                    } => {
+                        self.target_freq =
+                            midi_pitch_f64_to_hz(f64::from(pitch) + f64::from(tuning_semitones));
+                        freq_dirty = true;
+                    }
+                    ScheduledMidiKind::ParamAutomation { param_index, value } => {
+                        if let Some(p) = self.params.get_mut(param_index as usize) {
+                            *p = value.clamp(0.0, 1.0);
+                            drive = 1.0 + 3.5 * f64::from(self.params[0]);
+                            inv_sqrt_drive = 1.0 / drive.sqrt();
+                            glide_alpha =
+                                1.0 - (-inv_sr / (0.002 + 0.12 * f64::from(self.params[1]))).exp();
+                            rel_mul = (-inv_sr / (0.04 + 0.55 * f64::from(self.params[2]))).exp();
+                            harm = f64::from(self.params[3]);
+                        }
+                    }
+                    ScheduledMidiKind::ControlChange { .. }
+                    | ScheduledMidiKind::Aftertouch { .. }
+                    | ScheduledMidiKind::ProgramChange { .. } => {}
                 }
                 ev_idx += 1;
             }
-            self.freq += (self.target_freq - self.freq) * glide_alpha;
+            let diff = self.target_freq - self.freq;
+            if diff.abs() > 1e-4 {
+                self.freq += diff * glide_alpha;
+                freq_dirty = true;
+            }
+            if freq_dirty {
+                let (si, co) = (TAU * self.freq * self.pitch_bend_ratio * inv_sr).sin_cos();
+                step_re = co;
+                step_im = si;
+                freq_dirty = false;
+            }
             if !self.held {
                 self.env *= rel_mul;
             }
-            self.phase = (self.phase + TAU * self.freq * inv_sr) % TAU;
-            let raw = self.phase.sin() + harm * (2.0 * self.phase).sin();
-            let sig = ((raw * drive).tanh() / drive.sqrt() * self.env * self.vel * 0.55) as f32;
+            let nr = self.phase_re * step_re - self.phase_im * step_im;
+            let ni = self.phase_re * step_im + self.phase_im * step_re;
+            self.phase_re = nr;
+            self.phase_im = ni;
+            self.sample_count = self.sample_count.wrapping_add(1);
+            if self.sample_count & 63 == 0 {
+                let inv_mag = (self.phase_re * self.phase_re + self.phase_im * self.phase_im)
+                    .sqrt()
+                    .recip();
+                self.phase_re *= inv_mag;
+                self.phase_im *= inv_mag;
+            }
+            // Exact sin(theta) + harm * sin(2*theta) = im + harm * 2*im*re.
+            let raw = self.phase_im + harm * (2.0 * self.phase_im * self.phase_re);
+            let sig = ((raw * drive).tanh() * inv_sqrt_drive * self.env * self.vel * 0.55) as f32;
             audio_inout[s * CHANNELS] += sig;
             audio_inout[s * CHANNELS + 1] += sig;
         }
@@ -1198,8 +1584,15 @@ impl TapeChannelFx {
                     min: 0.0,
                     max: 1.0,
                     discrete_steps: 0,
+                    group_id: 0,
+                    module: "Tape".to_owned(),
                 })
                 .collect(),
+            remote_pages: vec![RemoteControlPage {
+                id: 0,
+                name: "Tape Channel".to_owned(),
+                param_indices: (0..6).collect(),
+            }],
         }
     }
 
@@ -1265,20 +1658,45 @@ impl PluginInstance for TapeChannelFx {
         }
         Ok(())
     }
-    fn process(&mut self, _events: &[PluginMidiEvent], audio_inout: &mut [f32]) {
+    fn process(&mut self, events: &[PluginMidiEvent], audio_inout: &mut [f32]) {
         let frames = audio_inout.len() / CHANNELS;
-        let drive = 1.0 + 4.0 * f64::from(self.params[0]);
-        let asym = 0.35 * f64::from(self.params[1]);
-        let tilt = (f64::from(self.params[2]) - 0.5) * 2.0; // -1 dark .. +1 bright
-        let comp = f64::from(self.params[3]);
-        let room = f64::from(self.params[4]);
-        let width = 2.0 * f64::from(self.params[5]); // 0 mono .. 1 neutral .. 2 wide
+        let mut drive = 1.0 + 4.0 * f64::from(self.params[0]);
+        let mut inv_drive_norm = 1.0 / drive.powf(0.72);
+        let mut asym = 0.35 * f64::from(self.params[1]);
+        let mut tilt = (f64::from(self.params[2]) - 0.5) * 2.0; // -1 dark .. +1 bright
+        let mut low_g = 1.0 - 0.45 * tilt;
+        let mut hi_g = 1.0 + 0.65 * tilt;
+        let mut comp = f64::from(self.params[3]);
+        let mut comp_exp = 1.0 / (1.0 + 7.0 * comp) - 1.0;
+        let mut room = f64::from(self.params[4]);
+        let mut width = 2.0 * f64::from(self.params[5]); // 0 mono .. 1 neutral .. 2 wide
 
         let alpha_lp = 0.14;
         let thresh = 0.25;
-        let ratio = 1.0 + 7.0 * comp;
+        let inv_thresh = 1.0 / thresh;
+        let mut ev_idx = 0usize;
 
         for s in 0..frames {
+            while ev_idx < events.len() && events[ev_idx].sample_offset <= s {
+                if let ScheduledMidiKind::ParamAutomation { param_index, value } =
+                    events[ev_idx].kind
+                    && let Some(slot) = self.params.get_mut(param_index as usize)
+                {
+                    *slot = value.clamp(0.0, 1.0);
+                    drive = 1.0 + 4.0 * f64::from(self.params[0]);
+                    inv_drive_norm = 1.0 / drive.powf(0.72);
+                    asym = 0.35 * f64::from(self.params[1]);
+                    tilt = (f64::from(self.params[2]) - 0.5) * 2.0;
+                    low_g = 1.0 - 0.45 * tilt;
+                    hi_g = 1.0 + 0.65 * tilt;
+                    comp = f64::from(self.params[3]);
+                    comp_exp = 1.0 / (1.0 + 7.0 * comp) - 1.0;
+                    room = f64::from(self.params[4]);
+                    width = 2.0 * f64::from(self.params[5]);
+                }
+                ev_idx += 1;
+            }
+
             let mut l = f64::from(audio_inout[s * CHANNELS]);
             let mut r = f64::from(audio_inout[s * CHANNELS + 1]);
 
@@ -1287,8 +1705,7 @@ impl PluginInstance for TapeChannelFx {
             let coeff = if peak > self.env_det { 0.015 } else { 0.0008 };
             self.env_det += (peak - self.env_det) * coeff;
             let gain_red = if comp > 1e-4 && self.env_det > thresh {
-                let over = self.env_det / thresh;
-                over.powf(1.0 / ratio - 1.0)
+                (self.env_det * inv_thresh).powf(comp_exp)
             } else {
                 1.0
             };
@@ -1297,12 +1714,10 @@ impl PluginInstance for TapeChannelFx {
 
             // 2. Asymmetric tape saturation (produces measurable 2nd even + 3rd odd harmonics).
             if drive > 1.001 || asym > 1e-4 {
-                let sat = |x: f64| -> f64 {
-                    let y = (x * drive + asym * (x * drive).powi(2)).tanh();
-                    (y - asym * 0.0) / drive.powf(0.72)
-                };
-                l = sat(l);
-                r = sat(r);
+                let dl = l * drive;
+                let dr = r * drive;
+                l = (dl + asym * dl * dl).tanh() * inv_drive_norm;
+                r = (dr + asym * dr * dr).tanh() * inv_drive_norm;
             }
 
             // 3. Tone tilt shelf (splits low vs high around ~1.1 kHz).
@@ -1310,8 +1725,6 @@ impl PluginInstance for TapeChannelFx {
             self.lp_r += (r - self.lp_r) * alpha_lp;
             let hi_l = l - self.lp_l;
             let hi_r = r - self.lp_r;
-            let low_g = 1.0 - 0.45 * tilt;
-            let hi_g = 1.0 + 0.65 * tilt;
             l = self.lp_l * low_g + hi_l * hi_g;
             r = self.lp_r * low_g + hi_r * hi_g;
 
@@ -1327,8 +1740,14 @@ impl PluginInstance for TapeChannelFx {
                 let dr = self.comb_r[self.comb_pos_r];
                 self.comb_l[self.comb_pos_l] = l + 0.72 * dl;
                 self.comb_r[self.comb_pos_r] = r + 0.74 * dr;
-                self.comb_pos_l = (self.comb_pos_l + 1) % self.comb_l.len();
-                self.comb_pos_r = (self.comb_pos_r + 1) % self.comb_r.len();
+                self.comb_pos_l += 1;
+                if self.comb_pos_l == self.comb_l.len() {
+                    self.comb_pos_l = 0;
+                }
+                self.comb_pos_r += 1;
+                if self.comb_pos_r == self.comb_r.len() {
+                    self.comb_pos_r = 0;
+                }
                 l = (1.0 - room) * l + room * dl;
                 r = (1.0 - room) * r + room * dr;
             }
@@ -1342,7 +1761,7 @@ impl PluginInstance for TapeChannelFx {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::midi::{MidiNote, TempoMap};
+    use crate::midi::{MidiNote, MidiParamAutomation, MidiPitchBend, TempoMap};
 
     #[test]
     fn kerfpatch_state_chunk_round_trips_exact_audio_output() {
@@ -1366,7 +1785,7 @@ mod tests {
                 velocity: 100,
                 channel: 0,
             }],
-            cc: Vec::new(),
+            ..MidiClip::default()
         };
         let expected = render_midi_clip(&mut synth, &clip, 0.25);
 
@@ -1376,6 +1795,47 @@ mod tests {
         assert_eq!(
             expected, restored,
             "restored patch must render bit-identical audio"
+        );
+    }
+
+    #[test]
+    fn expressive_pitch_bend_and_param_automation_change_rendered_audio() {
+        let base_clip = MidiClip {
+            name: "base".to_owned(),
+            tempo_map: TempoMap::constant(120.0),
+            notes: vec![MidiNote {
+                beat: 0.0,
+                duration_beats: 0.5,
+                pitch: 60,
+                velocity: 100,
+                channel: 0,
+            }],
+            ..MidiClip::default()
+        };
+        let mut expressive_clip = base_clip.clone();
+        expressive_clip.pitch_bends.push(MidiPitchBend {
+            beat: 0.1,
+            value: 0.8,
+            channel: 0,
+        });
+        expressive_clip.param_automation.push(MidiParamAutomation {
+            beat: 0.1,
+            param_index: 0,
+            value: 0.95,
+        });
+
+        let mut s1 = AnalogPolySynth::new();
+        let pcm_base = render_midi_clip(&mut s1, &base_clip, 0.15);
+        let mut s2 = AnalogPolySynth::new();
+        let pcm_expr = render_midi_clip(&mut s2, &expressive_clip, 0.15);
+        let diff: f32 = pcm_base
+            .iter()
+            .zip(pcm_expr.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            diff > 50.0,
+            "pitch bend + cutoff automation must audibly alter synth output (diff={diff})"
         );
     }
 }

@@ -21,17 +21,21 @@
 //!    single 12–16 s stereo audition strip so a native-audio LLM picks by ear in 1 turn.
 
 use crate::midi::{MidiClip, MidiNote, TempoMap};
-use crate::plugin::{render_midi_clip, PluginInstance};
+use crate::plugin::{
+    process_fx_chunked, render_midi_clip, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES,
+};
 use crate::{CHANNELS, RATE};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
+use std::sync::OnceLock;
 
 /// Number of psychoacoustic ERB / critical-band channels spanning 50 Hz – 18 kHz.
 pub const ERB_BANDS: usize = 24;
 /// Number of temporal modulation scattering coefficients (8 macro bands × 3 modulation scales).
 pub const MOD_SCATTER_DIMS: usize = 24;
 /// Total feature vector dimension used for pullback Fisher Jacobian calculations.
-const FEATURE_DIM: usize = ERB_BANDS + MOD_SCATTER_DIMS + 7;
+pub const FEATURE_DIM: usize = ERB_BANDS + MOD_SCATTER_DIMS + 7;
 
 /// Deterministic, phase-invariant acoustic timbre & spectral-masking fingerprint.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -112,16 +116,54 @@ impl AcousticFingerprint {
         }
     }
 
-    /// Euclidean distance in standardized scattering + trait space.
+    /// Closed-form 1D Wasserstein-1 Optimal Transport distance between 24-band ERB spectra:
+    /// $$W_1(p, q) = \frac{1}{B} \sum_{b=0}^{B-1} |F_p(b) - F_q(b)| \in [0, 1].$$
+    ///
+    /// Unlike bin-wise $L_2$, $W_1$ varies smoothly when spectral formants or pitch harmonics
+    /// shift across adjacent critical bands (Villani 2003).
+    pub fn erb_wasserstein_distance(&self, other: &Self) -> f64 {
+        erb_w1_slices(&self.erb_spectrum, &other.erb_spectrum)
+    }
+
+    /// Optimal-Transport spectral masking complement cost relative to a mix's ERB spectrum:
+    /// lower when candidate energy sits inside unoccupied ERB valleys of `mix_erb`.
+    pub fn erb_complement_ot_cost(&self, mix_erb: &[f64]) -> f64 {
+        let n = ERB_BANDS.min(self.erb_spectrum.len()).min(mix_erb.len());
+        if n == 0 {
+            return 0.0;
+        }
+        // Build the normalized spectral valley distribution complementary to the live mix.
+        let max_m = mix_erb
+            .iter()
+            .take(n)
+            .copied()
+            .fold(0.0f64, f64::max)
+            .max(1e-9);
+        let mut comp = [0.0f64; ERB_BANDS];
+        let mut sum = 0.0;
+        for i in 0..n {
+            let v = (max_m - mix_erb[i]).max(0.0);
+            comp[i] = v;
+            sum += v;
+        }
+        if sum <= 1e-12 {
+            return 0.0;
+        }
+        for c in comp.iter_mut().take(n) {
+            *c /= sum;
+        }
+        erb_w1_slices(&self.erb_spectrum[..n], &comp[..n])
+    }
+
+    /// Combined scattering-Euclidean + 1D ERB Wasserstein product metric.
+    ///
+    /// As the $\ell_2$-product of two valid metrics ($L_2$ on $\phi$ and $W_1$ on ERB CDFs),
+    /// this distance strictly satisfies symmetry, identity of indiscernibles, and the triangle
+    /// inequality while remaining smooth under frequency/formant translations.
     pub fn timbral_distance(&self, other: &Self) -> f64 {
         let a = self.to_feature_vec();
         let b = other.to_feature_vec();
-        let sq: f64 = a
-            .iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| (x - y) * (x - y))
-            .sum();
-        sq.sqrt()
+        feature_and_w1_distance(&a, &self.erb_spectrum, &b, &other.erb_spectrum)
     }
 
     /// Psychoacoustic ERB masking inner product $\langle E_{\text{ERB}}(M), E_{\text{ERB}}(p) \rangle$.
@@ -144,6 +186,239 @@ impl AcousticFingerprint {
             0.0
         }
     }
+}
+
+/// Fast closed-form 1D Wasserstein-1 distance between two ERB probability vectors.
+#[inline]
+pub fn erb_w1_slices(p: &[f64], q: &[f64]) -> f64 {
+    let n = ERB_BANDS.min(p.len()).min(q.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let sum_p: f64 = p[..n].iter().map(|&x| x.max(0.0)).sum();
+    let sum_q: f64 = q[..n].iter().map(|&x| x.max(0.0)).sum();
+    if sum_p <= 1e-12 && sum_q <= 1e-12 {
+        return 0.0;
+    }
+    let inv_p = if sum_p > 1e-12 { 1.0 / sum_p } else { 0.0 };
+    let inv_q = if sum_q > 1e-12 { 1.0 / sum_q } else { 0.0 };
+    let mut cdf_p = 0.0;
+    let mut cdf_q = 0.0;
+    let mut acc = 0.0;
+    for i in 0..n {
+        cdf_p += p[i].max(0.0) * inv_p;
+        cdf_q += q[i].max(0.0) * inv_q;
+        acc += (cdf_p - cdf_q).abs();
+    }
+    (acc / n as f64).clamp(0.0, 1.0)
+}
+
+#[inline]
+pub(crate) fn feature_and_w1_distance(
+    a: &[f64; FEATURE_DIM],
+    erb_a: &[f64],
+    b: &[f64; FEATURE_DIM],
+    erb_b: &[f64],
+) -> f64 {
+    let mut sq = 0.0f64;
+    for i in 0..FEATURE_DIM {
+        let d = a[i] - b[i];
+        sq += d * d;
+    }
+    let w1 = erb_w1_slices(erb_a, erb_b) * 1.5;
+    (sq + w1 * w1).sqrt()
+}
+
+// ============================================================================
+// Cached STFT / Real-FFT Tables (Zero Per-Call Trigonometric Recomputation)
+// ============================================================================
+
+struct FftPlan {
+    n: usize,
+    bit_rev: Vec<usize>,
+    /// Stage twiddle tables `(re, im)` for forward FFT (`sign = -1`); inverse uses `(re, -im)`.
+    stage_twiddles: Vec<Vec<(f64, f64)>>,
+}
+
+impl FftPlan {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two() && n >= 2);
+        let mut bit_rev = vec![0usize; n];
+        let bits = n.trailing_zeros();
+        for (i, slot) in bit_rev.iter_mut().enumerate() {
+            *slot = i.reverse_bits() >> (usize::BITS - bits);
+        }
+        let mut stage_twiddles = Vec::new();
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let mut tw = Vec::with_capacity(half);
+            let step = -TAU / len as f64;
+            for k in 0..half {
+                let (s, c) = (step * k as f64).sin_cos();
+                tw.push((c, s));
+            }
+            stage_twiddles.push(tw);
+            len <<= 1;
+        }
+        Self {
+            n,
+            bit_rev,
+            stage_twiddles,
+        }
+    }
+
+    fn execute(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+        let n = self.n;
+        debug_assert!(re.len() == n && im.len() == n);
+        for (i, &j) in self.bit_rev.iter().enumerate() {
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let im_sign = if inverse { -1.0 } else { 1.0 };
+        let mut len = 2usize;
+        for tw in &self.stage_twiddles {
+            let half = len / 2;
+            let mut i = 0usize;
+            while i < n {
+                for (k, &(w_re, w_im_fwd)) in tw.iter().enumerate() {
+                    let w_im = w_im_fwd * im_sign;
+                    let a = i + k;
+                    let b = a + half;
+                    let u_re = re[a];
+                    let u_im = im[a];
+                    let v_re = re[b] * w_re - im[b] * w_im;
+                    let v_im = re[b] * w_im + im[b] * w_re;
+                    re[a] = u_re + v_re;
+                    im[a] = u_im + v_im;
+                    re[b] = u_re - v_re;
+                    im[b] = u_im - v_im;
+                }
+                i += len;
+            }
+            len <<= 1;
+        }
+        if inverse {
+            let inv_n = 1.0 / n as f64;
+            for i in 0..n {
+                re[i] *= inv_n;
+                im[i] *= inv_n;
+            }
+        }
+    }
+}
+
+/// Real-to-complex FFT plan of length $N$ using an internal $N/2$-point complex FFT.
+struct RealFftPlan {
+    half_plan: FftPlan,
+    /// Unpack twiddles $W_N^k = (\cos(-2\pi k/N), \sin(-2\pi k/N))$ for $k \in 0..N/2$.
+    unpack_twiddles: Vec<(f64, f64)>,
+}
+
+impl RealFftPlan {
+    fn new(n: usize) -> Self {
+        debug_assert!(n.is_power_of_two() && n >= 4);
+        let half = n / 2;
+        let mut unpack_twiddles = Vec::with_capacity(half);
+        let step = -TAU / n as f64;
+        for k in 0..half {
+            let (s, c) = (step * k as f64).sin_cos();
+            unpack_twiddles.push((c, s));
+        }
+        Self {
+            half_plan: FftPlan::new(half),
+            unpack_twiddles,
+        }
+    }
+
+    /// Compute positive-frequency spectrum bins `1..N/2` of real input `x[0..N]` into
+    /// `(out_re[0..N/2], out_im[0..N/2])` using scratch `(z_re[0..N/2], z_im[0..N/2])`.
+    fn forward_real(
+        &self,
+        x: &[f64],
+        z_re: &mut [f64],
+        z_im: &mut [f64],
+        out_re: &mut [f64],
+        out_im: &mut [f64],
+    ) {
+        let m = self.half_plan.n;
+        for k in 0..m {
+            z_re[k] = x[2 * k];
+            z_im[k] = x[2 * k + 1];
+        }
+        self.half_plan.execute(z_re, z_im, false);
+        // DC bin.
+        out_re[0] = z_re[0] + z_im[0];
+        out_im[0] = 0.0;
+        for k in 1..m {
+            let mk = m - k;
+            let zr = z_re[k];
+            let zi = z_im[k];
+            let zmr = z_re[mk];
+            let zmi = -z_im[mk]; // conjugate of Z[m - k]
+            let even_re = 0.5 * (zr + zmr);
+            let even_im = 0.5 * (zi + zmi);
+            // O_k = -i/2 * (Z_k - conj(Z_{m-k})) = (0.5*(zi - zmi), -0.5*(zr - zmr))
+            let odd_re = 0.5 * (zi - zmi);
+            let odd_im = -0.5 * (zr - zmr);
+            let (wr, wi) = self.unpack_twiddles[k];
+            let t_re = wr * odd_re - wi * odd_im;
+            let t_im = wr * odd_im + wi * odd_re;
+            out_re[k] = even_re + t_re;
+            out_im[k] = even_im + t_im;
+        }
+    }
+}
+
+struct StftContext {
+    hann: Vec<f64>,
+    bin_to_band: Vec<usize>,
+    bin_freqs: Vec<f64>,
+    rfft_1024: RealFftPlan,
+    mod_plans: [RealFftPlan; 6], // lengths 16, 32, 64, 128, 256, 512
+}
+
+fn stft_context() -> &'static StftContext {
+    static CTX: OnceLock<StftContext> = OnceLock::new();
+    CTX.get_or_init(|| {
+        let win = 1024usize;
+        let n_bins = win / 2;
+        let sr = f64::from(RATE);
+        let erb_edges = erb_band_edges_hz();
+        let mut bin_to_band = vec![ERB_BANDS; n_bins];
+        let mut bin_freqs = vec![0.0f64; n_bins];
+        for k in 0..n_bins {
+            let f = k as f64 * sr / win as f64;
+            bin_freqs[k] = f;
+            if f >= erb_edges[0] && f <= erb_edges[ERB_BANDS] {
+                for b in 0..ERB_BANDS {
+                    if f >= erb_edges[b] && f < erb_edges[b + 1] {
+                        bin_to_band[k] = b;
+                        break;
+                    }
+                }
+            }
+        }
+        let hann: Vec<f64> = (0..win)
+            .map(|i| 0.5 * (1.0 - (TAU * i as f64 / win as f64).cos()))
+            .collect();
+        StftContext {
+            hann,
+            bin_to_band,
+            bin_freqs,
+            rfft_1024: RealFftPlan::new(win),
+            mod_plans: [
+                RealFftPlan::new(16),
+                RealFftPlan::new(32),
+                RealFftPlan::new(64),
+                RealFftPlan::new(128),
+                RealFftPlan::new(256),
+                RealFftPlan::new(512),
+            ],
+        }
+    })
 }
 
 /// Extract an [`AcousticFingerprint`] from an interleaved 48 kHz stereo PCM buffer.
@@ -187,30 +462,12 @@ pub fn extract_fingerprint(stereo_48k: &[f32]) -> AcousticFingerprint {
         0.0
     };
 
-    // Short-time FFT scalogram (window = 1024, hop = 256 -> ~5.3 ms time resolution).
+    // Short-time Real-FFT scalogram (window = 1024, hop = 256 -> ~5.3 ms time resolution).
+    let ctx = stft_context();
     let win = 1024usize;
     let hop = 256usize;
     let n_bins = win / 2;
     let sr = f64::from(RATE);
-    let erb_edges = erb_band_edges_hz();
-
-    // Map FFT bins to 24 ERB bands once.
-    let mut bin_to_band = vec![ERB_BANDS; n_bins];
-    for (k, slot) in bin_to_band.iter_mut().enumerate() {
-        let f = k as f64 * sr / win as f64;
-        if f >= erb_edges[0] && f <= erb_edges[ERB_BANDS] {
-            for b in 0..ERB_BANDS {
-                if f >= erb_edges[b] && f < erb_edges[b + 1] {
-                    *slot = b;
-                    break;
-                }
-            }
-        }
-    }
-
-    let hann: Vec<f64> = (0..win)
-        .map(|i| 0.5 * (1.0 - (TAU * i as f64 / win as f64).cos()))
-        .collect();
 
     let n_hops = if frames >= win {
         (frames - win) / hop + 1
@@ -223,32 +480,35 @@ pub fn extract_fingerprint(stereo_48k: &[f32]) -> AcousticFingerprint {
     let mut centroid_num = 0.0f64;
     let mut centroid_den = 0.0f64;
     let mut flux_acc = 0.0f64;
-    let mut prev_mag = vec![0.0f64; n_bins];
-    let mut fft_re = vec![0.0f64; win];
-    let mut fft_im = vec![0.0f64; win];
+    let mut prev_mag = [0.0f64; 512];
+    let mut windowed = [0.0f64; 1024];
+    let mut z_re = [0.0f64; 512];
+    let mut z_im = [0.0f64; 512];
+    let mut spec_re = [0.0f64; 512];
+    let mut spec_im = [0.0f64; 512];
 
     for h in 0..n_hops {
         let start = h * hop;
-        for i in 0..win {
-            let sample = mono.get(start + i).copied().unwrap_or(0.0);
-            fft_re[i] = sample * hann[i];
-            fft_im[i] = 0.0;
+        let avail = frames.saturating_sub(start).min(win);
+        for i in 0..avail {
+            windowed[i] = mono[start + i] * ctx.hann[i];
         }
-        fft_in_place(&mut fft_re, &mut fft_im, false);
+        windowed[avail..win].fill(0.0);
+        ctx.rfft_1024
+            .forward_real(&windowed, &mut z_re, &mut z_im, &mut spec_re, &mut spec_im);
 
         let mut frame_e = 0.0f64;
         let mut frame_band = [0.0f64; ERB_BANDS];
         for k in 1..n_bins {
-            let mag = (fft_re[k] * fft_re[k] + fft_im[k] * fft_im[k]).sqrt();
-            let pow = mag * mag;
+            let pow = spec_re[k] * spec_re[k] + spec_im[k] * spec_im[k];
+            let mag = pow.sqrt();
             frame_e += pow;
-            let f = k as f64 * sr / win as f64;
-            centroid_num += f * pow;
+            centroid_num += ctx.bin_freqs[k] * pow;
             centroid_den += pow;
             let diff = (mag - prev_mag[k]).max(0.0);
             flux_acc += diff;
             prev_mag[k] = mag;
-            let b = bin_to_band[k];
+            let b = ctx.bin_to_band[k];
             if b < ERB_BANDS {
                 frame_band[b] += pow;
                 erb_acc[b] += pow;
@@ -315,29 +575,41 @@ pub fn extract_fingerprint(stereo_48k: &[f32]) -> AcousticFingerprint {
     let high_share: f64 = erb_spectrum.iter().skip(14).sum();
     let roughness = (0.65 * flux_norm + 0.35 * high_share).clamp(0.0, 1.0);
 
-    // 2nd-order temporal modulation scattering: 3 modulation rate bands (slow 1-4 Hz, mid 4-16 Hz,
-    // fast 16-64 Hz) across each of the 8 macro-frequency bands.
+    // 2nd-order temporal modulation scattering via cached real-FFT plan.
     let mut mod_scattering = vec![0.0f64; MOD_SCATTER_DIMS];
     let mod_fft_len = n_hops.next_power_of_two().clamp(16, 512);
+    let plan_idx = (mod_fft_len.trailing_zeros() - 4) as usize;
+    let mod_plan = &ctx.mod_plans[plan_idx];
+    let mod_half = mod_fft_len / 2;
     let mod_sr = sr / hop as f64; // ~187.5 Hz envelope sample rate
-    let mut m_re = vec![0.0f64; mod_fft_len];
-    let mut m_im = vec![0.0f64; mod_fft_len];
+    let mut m_in = [0.0f64; 512];
+    let mut m_zr = [0.0f64; 256];
+    let mut m_zi = [0.0f64; 256];
+    let mut m_re = [0.0f64; 256];
+    let mut m_im = [0.0f64; 256];
     let norm_scale = (peak_e.max(1e-9)).recip();
-    for b in 0..8 {
-        m_re.fill(0.0);
-        m_im.fill(0.0);
-        let env = &macro_env[b];
+    let inv_mod_len = 1.0 / mod_fft_len as f64;
+    let df_mod = mod_sr * inv_mod_len;
+
+    for (b, env) in macro_env.iter().enumerate() {
+        m_in[..mod_fft_len].fill(0.0);
         let mean = env.iter().sum::<f64>() / env.len().max(1) as f64;
         for (i, &val) in env.iter().take(mod_fft_len).enumerate() {
-            m_re[i] = (val - mean) * norm_scale;
+            m_in[i] = (val - mean) * norm_scale;
         }
-        fft_in_place(&mut m_re, &mut m_im, false);
+        mod_plan.forward_real(
+            &m_in[..mod_fft_len],
+            &mut m_zr[..mod_half],
+            &mut m_zi[..mod_half],
+            &mut m_re[..mod_half],
+            &mut m_im[..mod_half],
+        );
         let mut s_slow = 0.0;
         let mut s_mid = 0.0;
         let mut s_fast = 0.0;
-        for k in 1..(mod_fft_len / 2) {
-            let mf = k as f64 * mod_sr / mod_fft_len as f64;
-            let mag = (m_re[k] * m_re[k] + m_im[k] * m_im[k]).sqrt() / mod_fft_len as f64;
+        for k in 1..mod_half {
+            let mf = k as f64 * df_mod;
+            let mag = (m_re[k] * m_re[k] + m_im[k] * m_im[k]).sqrt() * inv_mod_len;
             if (0.8..4.0).contains(&mf) {
                 s_slow += mag;
             } else if (4.0..16.0).contains(&mf) {
@@ -379,8 +651,19 @@ fn erb_band_edges_hz() -> [f64; ERB_BANDS + 1] {
 }
 
 // ============================================================================
-// Sloppy Models & Pullback Fisher Metric (Stiff Macro Basis Extraction)
+// Sloppy Models & Pullback Fisher Metric (Sparse Group Testing + OMP + Geodesic)
 // ============================================================================
+
+/// Discrete switch/mode gate separated out during Whitney-stratified macro extraction so
+/// discontinuous jumps (waveform selectors, filter topology switches) never corrupt continuous
+/// tangent derivatives.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DiscreteStratumGate {
+    pub param_index: usize,
+    pub name: String,
+    pub discrete_steps: u32,
+    pub current_value: f32,
+}
 
 /// One extracted "stiff" eigen-direction on a plugin's parameter manifold.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -395,6 +678,10 @@ pub struct StiffMacroAxis {
     pub weights: Vec<f32>,
     /// Top contributing raw parameter indices and names for transparency.
     pub top_params: Vec<(usize, String, f32)>,
+    /// Optional piecewise-linear curved geodesic trajectory knots `(macro_delta, param_vec)`
+    /// respecting the bounded hypercube $[0, 1]^D$ (MBAM / logit-retraction manifold sweep).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geodesic_knots: Vec<(f32, Vec<f32>)>,
 }
 
 /// Low-rank Stiff Macro tangent space extracted around a plugin preset $\theta_0$.
@@ -408,10 +695,17 @@ pub struct StiffMacroBasis {
     pub axes: Vec<StiffMacroAxis>,
     /// Ratio $\lambda_1 / \lambda_r$ illustrating parameter sloppiness across decades.
     pub sloppiness_ratio: f64,
+    /// Discrete mode/topology switches separated by Whitney stratification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discrete_gates: Vec<DiscreteStratumGate>,
+    /// Number of audio probe evaluations spent extracting this basis (tracks group-testing
+    /// / compressed-sensing sample efficiency).
+    #[serde(default)]
+    pub probe_evals: usize,
 }
 
-/// Canonical 0.45 s MIDI probe (single C3 note + brief release) used for fast offline preset
-/// fingerprinting and Sloppy-Model Jacobian probing.
+/// Canonical 0.45 s MIDI probe (C3 + C4 dyad) used for fast offline preset fingerprinting
+/// and Sloppy-Model Jacobian probing.
 pub fn canonical_probe_midi() -> MidiClip {
     MidiClip {
         name: "kerf_probe".to_owned(),
@@ -432,17 +726,86 @@ pub fn canonical_probe_midi() -> MidiClip {
                 channel: 0,
             },
         ],
-        cc: Vec::new(),
+        ..MidiClip::default()
+    }
+}
+
+/// Compact multi-condition micro-probe (~0.85 s) covering low register, soft velocity layer,
+/// hard velocity chord, and legato overlap so multi-sampled and expressive instruments reveal
+/// velocity-switch, register, and glide behavior within one short render.
+pub fn multi_condition_probe_midi() -> MidiClip {
+    MidiClip {
+        name: "kerf_multi_probe".to_owned(),
+        tempo_map: TempoMap::constant(120.0),
+        notes: vec![
+            MidiNote {
+                beat: 0.0,
+                duration_beats: 0.35,
+                pitch: 36, // C2 low register
+                velocity: 105,
+                channel: 0,
+            },
+            MidiNote {
+                beat: 0.42,
+                duration_beats: 0.30,
+                pitch: 60, // C4 soft velocity layer
+                velocity: 45,
+                channel: 0,
+            },
+            MidiNote {
+                beat: 0.80,
+                duration_beats: 0.38,
+                pitch: 60, // C4 hard dyad
+                velocity: 120,
+                channel: 0,
+            },
+            MidiNote {
+                beat: 0.80,
+                duration_beats: 0.38,
+                pitch: 67, // G4
+                velocity: 116,
+                channel: 0,
+            },
+            MidiNote {
+                beat: 1.08,
+                duration_beats: 0.32,
+                pitch: 69, // A4 legato overlap
+                velocity: 96,
+                channel: 0,
+            },
+        ],
+        ..MidiClip::default()
+    }
+}
+
+#[inline]
+fn deterministic_rademacher(seed: u64) -> f64 {
+    // SplitMix64 hash -> {-1.0, +1.0}.
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    if (z & 1) == 0 {
+        1.0
+    } else {
+        -1.0
     }
 }
 
 /// Extract the top `max_macros` **Stiff Macro Directions** around a plugin's current preset
 /// $\theta_0$ via the Pullback Fisher Information Matrix $G = J^\top J$ (Transtrum–Machta–Sethna
-/// Sloppy Models formalism).
+/// Sloppy Models formalism), accelerated by:
 ///
-/// Uses exact dual Gram matrix eigendecomposition $M = J J^\top \in \mathbb{R}^{K \times K}$
-/// ($K = 55$) so the linear algebra stays $O(K^3)$ (< 1 ms) even for plugins with $D > 1000$
-/// parameters!
+/// 1. **Whitney Stratification**: isolates discrete switches (`discrete_steps > 0`) from
+///    continuous coordinates so discontinuities do not corrupt tangent derivatives.
+/// 2. **Structural Priors + Hierarchical Adaptive Group Testing**: uses CLAP `remote_pages` and
+///    `group_id`/`module` hierarchies to prune dormant/sloppy parameter banks in $O(s \log(D/s))$
+///    renders instead of $O(D)$!
+/// 3. **Compressed Sensing OMP Fallback**: if $> 48$ continuous parameters remain active after
+///    group pruning, recovers the sparse Jacobian rows from $m = 48$ Rademacher directional
+///    probes via Orthogonal Matching Pursuit (Tropp & Gilbert 2007).
+/// 4. **Dual Gram Eigendecomposition**: solves $M = J J^\top \in \mathbb{R}^{K \times K}$
+///    ($K = 55$) in $O(K^3)$ (< 1 ms) regardless of $D$.
 pub fn extract_stiff_macros(
     instance: &mut dyn PluginInstance,
     max_macros: usize,
@@ -450,7 +813,8 @@ pub fn extract_stiff_macros(
 ) -> StiffMacroBasis {
     let base_params = instance.all_params();
     let d = base_params.len();
-    let plugin_id = instance.descriptor().id.clone();
+    let desc = instance.descriptor().clone();
+    let plugin_id = desc.id.clone();
     let max_r = max_macros.clamp(1, 12).min(d.max(1));
     if d == 0 {
         return StiffMacroBasis {
@@ -459,20 +823,45 @@ pub fn extract_stiff_macros(
             base_params,
             axes: Vec::new(),
             sloppiness_ratio: 1.0,
+            discrete_gates: Vec::new(),
+            probe_evals: 0,
         };
     }
 
     let eps = step_eps.clamp(0.01, 0.25);
     let probe_clip = canonical_probe_midi();
-    let is_fx = instance.descriptor().kind == crate::plugin::PluginKind::Effect;
+    let is_fx = desc.kind == crate::plugin::PluginKind::Effect;
 
-    // Helper: evaluate feature vector at a parameter vector.
-    let eval_features = |inst: &mut dyn PluginInstance, params: &[f32]| -> [f64; FEATURE_DIM] {
+    // 1. Whitney stratification: split discrete switches vs continuous coordinates.
+    let mut discrete_gates = Vec::new();
+    let mut cont_indices = Vec::with_capacity(d);
+    for (j, &p0) in base_params.iter().enumerate() {
+        if let Some(info) = desc.params.get(j)
+            && info.discrete_steps > 0
+        {
+            discrete_gates.push(DiscreteStratumGate {
+                param_index: j,
+                name: info.name.clone(),
+                discrete_steps: info.discrete_steps,
+                current_value: p0,
+            });
+            continue;
+        }
+        cont_indices.push(j);
+    }
+    if cont_indices.is_empty() {
+        // All parameters are discrete; fall back to probing all so caller still gets directions.
+        cont_indices.extend(0..d);
+    }
+
+    let mut probe_evals = 0usize;
+    let mut eval_features = |inst: &mut dyn PluginInstance, params: &[f32]| -> [f64; FEATURE_DIM] {
+        probe_evals += 1;
         inst.set_all_params(params);
         inst.reset();
         let pcm = if is_fx {
             let mut buf = fx_probe_signal(0.35);
-            inst.process(&[], &mut buf);
+            process_fx_chunked(inst, &mut buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
             buf
         } else {
             render_midi_clip(inst, &probe_clip, 0.18)
@@ -481,30 +870,195 @@ pub fn extract_stiff_macros(
     };
 
     let base_feat = eval_features(instance, &base_params);
-
-    // Build Jacobian columns J[:, j] = (phi(theta0 + delta*e_j) - phi(theta0)) / delta.
-    // For huge D (> 128), probe only continuous parameters or random Rademacher sketch directions;
-    // for D <= 128, direct coordinate finite differences are exact and fast.
-    let mut jac = vec![[0.0f64; FEATURE_DIM]; d];
     let mut perturbed = base_params.clone();
-    for j in 0..d {
-        let p0 = base_params[j];
-        let p1 = if p0 + eps <= 1.0 {
-            p0 + eps
-        } else {
-            (p0 - eps).max(0.0)
-        };
-        let delta = f64::from(p1 - p0);
-        if delta.abs() < 1e-6 {
-            continue;
+
+    // Helper: test a group of parameters simultaneously with deterministic Rademacher signs.
+    let mut test_group = |inst: &mut dyn PluginInstance, group: &[usize], salt: u64| -> f64 {
+        let mut any_moved = false;
+        for &j in group {
+            let p0 = base_params[j];
+            let s = deterministic_rademacher((j as u64).wrapping_mul(1_000_003) ^ salt) as f32;
+            let cand = p0 + s * eps;
+            let p1 = if (0.0..=1.0).contains(&cand) {
+                cand
+            } else {
+                (p0 - s * eps).clamp(0.0, 1.0)
+            };
+            if (p1 - p0).abs() > 1e-6 {
+                perturbed[j] = p1;
+                any_moved = true;
+            }
         }
-        perturbed[j] = p1;
-        let f1 = eval_features(instance, &perturbed);
-        perturbed[j] = p0;
+        if !any_moved {
+            return 0.0;
+        }
+        let f1 = eval_features(inst, &perturbed);
+        for &j in group {
+            perturbed[j] = base_params[j];
+        }
+        let sq: f64 = f1
+            .iter()
+            .zip(base_feat.iter())
+            .map(|(&a, &b)| (a - b) * (a - b))
+            .sum();
+        sq.sqrt() / f64::from(eps)
+    };
+
+    // 2. Stage-1 Adaptive Hierarchical Group Testing when continuous dimension > 24.
+    let active_candidates: Vec<usize> = if cont_indices.len() <= 24 {
+        cont_indices.clone()
+    } else {
+        let mut is_prior = vec![false; d];
+        let mut active = Vec::new();
+        // Always include author-curated CLAP remote-control / macro page indices directly.
+        for page in &desc.remote_pages {
+            for &idx in &page.param_indices {
+                if idx < d
+                    && !is_prior[idx]
+                    && desc.params.get(idx).is_none_or(|p| p.discrete_steps == 0)
+                {
+                    is_prior[idx] = true;
+                    active.push(idx);
+                }
+            }
+        }
+        // Group remaining continuous parameters by (group_id, module) bank.
+        let mut by_bank: BTreeMap<(u32, String), Vec<usize>> = BTreeMap::new();
+        for &j in &cont_indices {
+            if is_prior[j] {
+                continue;
+            }
+            let key = desc.params.get(j).map_or_else(
+                || ((j / 8) as u32, String::new()),
+                |p| {
+                    if p.module.is_empty() && p.group_id == 0 {
+                        ((j / 8) as u32, String::new())
+                    } else {
+                        (p.group_id, p.module.clone())
+                    }
+                },
+            );
+            by_bank.entry(key).or_default().push(j);
+        }
+        let mut leaf_groups: Vec<Vec<usize>> = Vec::new();
+        for (_, idxs) in by_bank {
+            for chunk in idxs.chunks(12) {
+                leaf_groups.push(chunk.to_vec());
+            }
+        }
+
+        // Measure reference sensitivity scale from prior group (if present).
+        let mut max_resp = if !active.is_empty() {
+            test_group(instance, &active, 0xA11CE)
+        } else {
+            0.0
+        };
+
+        // If many leaf groups (> 24), run a coarse super-group pass first (binary hierarchy!).
+        let candidate_leaves: Vec<Vec<usize>> = if leaf_groups.len() > 24 {
+            let mut super_resps: Vec<(Vec<Vec<usize>>, f64)> = Vec::new();
+            for super_chunk in leaf_groups.chunks(4) {
+                let flat: Vec<usize> = super_chunk.iter().flatten().copied().collect();
+                let r = test_group(instance, &flat, 0x50FE_0001);
+                max_resp = max_resp.max(r);
+                super_resps.push((super_chunk.to_vec(), r));
+            }
+            let thresh = (max_resp * 0.015).max(0.02);
+            super_resps
+                .into_iter()
+                .filter(|(_, r)| *r >= thresh)
+                .flat_map(|(sub, _)| sub)
+                .collect()
+        } else {
+            leaf_groups
+        };
+
+        let mut leaf_resps: Vec<(Vec<usize>, f64)> = Vec::with_capacity(candidate_leaves.len());
+        for (gi, grp) in candidate_leaves.into_iter().enumerate() {
+            let r = test_group(instance, &grp, 0x1EAF_0000u64 + gi as u64);
+            max_resp = max_resp.max(r);
+            leaf_resps.push((grp, r));
+        }
+        let leaf_thresh = (max_resp * 0.015).max(0.02);
+        for (grp, r) in leaf_resps {
+            if r >= leaf_thresh {
+                active.extend(grp);
+            }
+        }
+        active.sort_unstable();
+        active.dedup();
+        if active.is_empty() {
+            cont_indices.iter().copied().take(24).collect()
+        } else {
+            active
+        }
+    };
+
+    // 3. Stage-2 Jacobian construction: exact finite differences when |active| <= 48,
+    //    or Rademacher Compressed Sensing + Orthogonal Matching Pursuit (OMP) when |active| > 48.
+    let mut jac = vec![[0.0f64; FEATURE_DIM]; d];
+    if active_candidates.len() <= 48 {
+        for &j in &active_candidates {
+            let p0 = base_params[j];
+            let p1 = if p0 + eps <= 1.0 {
+                p0 + eps
+            } else {
+                (p0 - eps).max(0.0)
+            };
+            let delta = f64::from(p1 - p0);
+            if delta.abs() < 1e-6 {
+                continue;
+            }
+            perturbed[j] = p1;
+            let f1 = eval_features(instance, &perturbed);
+            perturbed[j] = p0;
+            for k in 0..FEATURE_DIM {
+                jac[j][k] = (f1[k] - base_feat[k]) / delta;
+            }
+        }
+    } else {
+        // Compressed Sensing: m = 48 Rademacher measurements -> OMP sparse row recovery.
+        let n_act = active_candidates.len();
+        let m = 48usize.min(n_act);
+        let mut omega = vec![0.0f64; m * n_act];
+        let mut y_mat = vec![[0.0f64; FEATURE_DIM]; m];
+        let inv_sqrt_m = 1.0 / (m as f64).sqrt();
+
+        for row in 0..m {
+            for (c, &j) in active_candidates.iter().enumerate() {
+                let p0 = base_params[j];
+                let s = deterministic_rademacher(
+                    (row as u64).wrapping_mul(6_364_136_223_846_793_005) ^ (j as u64),
+                );
+                let step = (s as f32) * eps * 0.5;
+                let p1 = (p0 + step).clamp(0.0, 1.0);
+                let actual_delta = f64::from(p1 - p0);
+                omega[row * n_act + c] = actual_delta * inv_sqrt_m;
+                perturbed[j] = p1;
+            }
+            let f1 = eval_features(instance, &perturbed);
+            for &j in &active_candidates {
+                perturbed[j] = base_params[j];
+            }
+            for k in 0..FEATURE_DIM {
+                y_mat[row][k] = (f1[k] - base_feat[k]) * inv_sqrt_m;
+            }
+        }
+
+        // Recover each feature row J[k, active] with Orthogonal Matching Pursuit (sparsity <= 14).
+        let sparsity = 14usize.min(m / 2).min(n_act);
+        let mut y_col = vec![0.0f64; m];
         for k in 0..FEATURE_DIM {
-            jac[j][k] = (f1[k] - base_feat[k]) / delta;
+            for row in 0..m {
+                y_col[row] = y_mat[row][k];
+            }
+            let x_hat = omp_recover(&omega, m, n_act, &y_col, sparsity);
+            for (c, &j) in active_candidates.iter().enumerate() {
+                jac[j][k] = x_hat[c];
+            }
         }
     }
+
     // Restore original plugin preset cleanly.
     instance.set_all_params(&base_params);
     instance.reset();
@@ -583,14 +1137,18 @@ pub fn extract_stiff_macros(
             .iter()
             .enumerate()
             .map(|(idx, &w)| {
-                let pname = instance
-                    .param_info(idx)
+                let pname = desc
+                    .params
+                    .get(idx)
                     .map_or_else(|| format!("p{idx}"), |p| p.name.clone());
                 (idx, pname, w as f32)
             })
             .collect();
         ranked_params.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
         ranked_params.truncate(3);
+
+        let weights_f32: Vec<f32> = u.into_iter().map(|x| x as f32).collect();
+        let geodesic_knots = build_logit_geodesic_knots(&base_params, &weights_f32);
 
         axes.push(StiffMacroAxis {
             label: format!("{label_str}_{}", rank + 1),
@@ -600,8 +1158,9 @@ pub fn extract_stiff_macros(
             } else {
                 0.0
             },
-            weights: u.into_iter().map(|x| x as f32).collect(),
+            weights: weights_f32,
             top_params: ranked_params,
+            geodesic_knots,
         });
     }
 
@@ -619,11 +1178,181 @@ pub fn extract_stiff_macros(
         base_params,
         axes,
         sloppiness_ratio,
+        discrete_gates,
+        probe_evals,
     }
 }
 
-/// Apply macro deltas `deltas[k]` along the extracted [`StiffMacroBasis`] tangent space:
-/// $\theta = \text{clamp}_{[0,1]}(\theta_0 + \sum_k \delta_k u_k)$.
+/// Build smooth logit-retraction geodesic knots along a macro direction on the open hypercube
+/// $(0, 1)^D$, preventing hard clipping stalls at box boundaries while matching the exact
+/// linear tangent $\theta_0 + \delta u$ near $\delta = 0$.
+fn build_logit_geodesic_knots(base: &[f32], weights: &[f32]) -> Vec<(f32, Vec<f32>)> {
+    let knot_deltas = [-0.6f32, -0.3, 0.0, 0.3, 0.6];
+    let mut knots = Vec::with_capacity(knot_deltas.len());
+    for &delta in &knot_deltas {
+        let mut p = Vec::with_capacity(base.len());
+        for (&b, &w) in base.iter().zip(weights.iter()) {
+            if w.abs() < 1e-6 || delta == 0.0 {
+                p.push(b);
+                continue;
+            }
+            // Bernoulli Fisher exponential map: d(theta)/d(delta) = w at delta=0,
+            // smoothly approaching 0/1 asymptotically without hard corner kinks.
+            let bc = f64::from(b).clamp(1e-3, 1.0 - 1e-3);
+            let var = bc * (1.0 - bc);
+            let eta0 = (bc / (1.0 - bc)).ln();
+            let eta = eta0 + f64::from(delta) * f64::from(w) / var.max(0.04);
+            let sig = 1.0 / (1.0 + (-eta.clamp(-12.0, 12.0)).exp());
+            p.push(sig.clamp(0.0, 1.0) as f32);
+        }
+        knots.push((delta, p));
+    }
+    knots
+}
+
+/// Orthogonal Matching Pursuit (Tropp & Gilbert 2007) solving $\min_x \|A x - y\|_2$ subject
+/// to $\|x\|_0 \le s$, where `a` is row-major `m × n`.
+fn omp_recover(a: &[f64], m: usize, n: usize, y: &[f64], max_sparsity: usize) -> Vec<f64> {
+    let mut x = vec![0.0f64; n];
+    let y_norm_sq: f64 = y.iter().map(|&v| v * v).sum();
+    if y_norm_sq <= 1e-18 || m == 0 || n == 0 {
+        return x;
+    }
+
+    let mut col_norms = vec![0.0f64; n];
+    for c in 0..n {
+        let mut s = 0.0;
+        for r in 0..m {
+            let v = a[r * n + c];
+            s += v * v;
+        }
+        col_norms[c] = s.sqrt();
+    }
+
+    let mut support: Vec<usize> = Vec::with_capacity(max_sparsity);
+    let mut residual = y.to_vec();
+    let mut coeffs = Vec::new();
+
+    for _ in 0..max_sparsity {
+        // Select column with largest normalized correlation to residual.
+        let mut best_c = None;
+        let mut best_corr = 1e-12;
+        for c in 0..n {
+            if col_norms[c] <= 1e-12 || support.contains(&c) {
+                continue;
+            }
+            let mut dot = 0.0;
+            for r in 0..m {
+                dot += a[r * n + c] * residual[r];
+            }
+            let score = dot.abs() / col_norms[c];
+            if score > best_corr {
+                best_corr = score;
+                best_c = Some(c);
+            }
+        }
+        let Some(c_new) = best_c else {
+            break;
+        };
+        support.push(c_new);
+        let k = support.len();
+
+        // Solve normal equations (A_S^T A_S + 1e-9 I) c = A_S^T y via Gaussian elimination.
+        let mut ata = vec![0.0f64; k * k];
+        let mut aty = vec![0.0f64; k];
+        for i in 0..k {
+            let ci = support[i];
+            let mut rhs = 0.0;
+            for r in 0..m {
+                rhs += a[r * n + ci] * y[r];
+            }
+            aty[i] = rhs;
+            for j in i..k {
+                let cj = support[j];
+                let mut dot = 0.0;
+                for r in 0..m {
+                    dot += a[r * n + ci] * a[r * n + cj];
+                }
+                if i == j {
+                    dot += 1e-9;
+                }
+                ata[i * k + j] = dot;
+                ata[j * k + i] = dot;
+            }
+        }
+        coeffs = solve_dense_symmetric(&mut ata, &mut aty, k);
+
+        // Update residual r = y - A_S * coeffs.
+        let mut res_sq = 0.0;
+        for r in 0..m {
+            let mut pred = 0.0;
+            for (i, &ci) in support.iter().enumerate() {
+                pred += a[r * n + ci] * coeffs[i];
+            }
+            let diff = y[r] - pred;
+            residual[r] = diff;
+            res_sq += diff * diff;
+        }
+        if res_sq <= 1e-6 * y_norm_sq {
+            break;
+        }
+    }
+
+    for (i, &ci) in support.iter().enumerate() {
+        if let Some(&val) = coeffs.get(i) {
+            x[ci] = val;
+        }
+    }
+    x
+}
+
+fn solve_dense_symmetric(a: &mut [f64], b: &mut [f64], n: usize) -> Vec<f64> {
+    for k in 0..n {
+        let mut piv_row = k;
+        let mut piv_val = a[k * n + k].abs();
+        for r in (k + 1)..n {
+            let v = a[r * n + k].abs();
+            if v > piv_val {
+                piv_val = v;
+                piv_row = r;
+            }
+        }
+        if piv_val < 1e-14 {
+            continue;
+        }
+        if piv_row != k {
+            for c in k..n {
+                a.swap(k * n + c, piv_row * n + c);
+            }
+            b.swap(k, piv_row);
+        }
+        let diag = a[k * n + k];
+        for r in (k + 1)..n {
+            let factor = a[r * n + k] / diag;
+            a[r * n + k] = 0.0;
+            for c in (k + 1)..n {
+                a[r * n + c] -= factor * a[k * n + c];
+            }
+            b[r] -= factor * b[k];
+        }
+    }
+    let mut x = vec![0.0f64; n];
+    for i in (0..n).rev() {
+        let mut s = b[i];
+        for c in (i + 1)..n {
+            s -= a[i * n + c] * x[c];
+        }
+        let diag = a[i * n + i];
+        x[i] = if diag.abs() > 1e-14 { s / diag } else { 0.0 };
+    }
+    x
+}
+
+/// Apply macro deltas `deltas[k]` along the extracted [`StiffMacroBasis`].
+///
+/// When `geodesic_knots` are present on an axis, interpolates smoothly along the bounded
+/// logit-retraction geodesic curve and sums offsets relative to $\theta_0$; otherwise falls
+/// back to the exact linear tangent $\text{clamp}_{[0,1]}(\theta_0 + \sum_k \delta_k u_k)$.
 pub fn apply_stiff_macros(
     instance: &mut dyn PluginInstance,
     basis: &StiffMacroBasis,
@@ -634,19 +1363,55 @@ pub fn apply_stiff_macros(
         if !delta.is_finite() || delta == 0.0 {
             continue;
         }
-        for (p, &w) in params.iter_mut().zip(axis.weights.iter()) {
-            *p = (*p + delta * w).clamp(0.0, 1.0);
+        if axis.geodesic_knots.len() >= 2 && axis.geodesic_knots[0].1.len() == params.len() {
+            let curved = eval_geodesic_knots(&axis.geodesic_knots, delta);
+            for ((p, &b), &c) in params
+                .iter_mut()
+                .zip(basis.base_params.iter())
+                .zip(curved.iter())
+            {
+                *p = (*p + (c - b)).clamp(0.0, 1.0);
+            }
+        } else {
+            for (p, &w) in params.iter_mut().zip(axis.weights.iter()) {
+                *p = (*p + delta * w).clamp(0.0, 1.0);
+            }
         }
     }
     instance.set_all_params(&params);
 }
 
+fn eval_geodesic_knots(knots: &[(f32, Vec<f32>)], delta: f32) -> Vec<f32> {
+    if delta <= knots[0].0 {
+        return knots[0].1.clone();
+    }
+    let last = knots.len() - 1;
+    if delta >= knots[last].0 {
+        return knots[last].1.clone();
+    }
+    for w in knots.windows(2) {
+        let (d0, ref p0) = w[0];
+        let (d1, ref p1) = w[1];
+        if delta >= d0 && delta <= d1 {
+            let span = (d1 - d0).max(1e-6);
+            let t = (delta - d0) / span;
+            return p0
+                .iter()
+                .zip(p1.iter())
+                .map(|(&a, &b)| a + t * (b - a))
+                .collect();
+        }
+    }
+    knots[last].1.clone()
+}
+
 // ============================================================================
-// Farina Synchronized Exponential Sine Sweep (FX Operator Identification)
+// Farina Synchronized Exponential Sine Sweep + Time-Varying FX Identification
 // ============================================================================
 
 /// Physical operator card extracted automatically from any black-box audio effect plugin via
-/// Farina's Exponential Sine Sweep (Volterra/Hammerstein harmonic separation) + dynamic step.
+/// Farina's Exponential Sine Sweep (Volterra/Hammerstein harmonic separation) + dynamic step
+/// + periodic LFO modulation detector.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FxOperatorCard {
     pub plugin_id: String,
@@ -671,11 +1436,24 @@ pub struct FxOperatorCard {
     /// Stereo width delta relative to a neutral L/R test signal (`< 0` narrows, `> 0` widens).
     pub stereo_width_delta: f64,
     pub latency_samples: usize,
+    /// Detected periodic LFO modulation rate (Hz) for chorus/tremolo/phaser (`0.0` if static).
+    #[serde(default)]
+    pub lfo_mod_rate_hz: f64,
+    /// Detected periodic LFO modulation depth in `[0, 1]`.
+    #[serde(default)]
+    pub lfo_mod_depth: f64,
+    /// Estimated dynamic gain-reduction attack time (ms) from step-up transition.
+    #[serde(default)]
+    pub comp_attack_ms: f64,
+    /// Estimated dynamic gain-reduction release time (ms) from step-down transition.
+    #[serde(default)]
+    pub comp_release_ms: f64,
 }
 
 /// Probe any black-box [`PluginKind::Effect`] [`PluginInstance`] with a Farina Synchronized
-/// Exponential Sine Sweep (25 Hz – 18 kHz) + dual-level dynamic step + stereo decorrelation
-/// probe, returning its physical [`FxOperatorCard`].
+/// Exponential Sine Sweep (30 Hz – 16 kHz) + dual-level dynamic attack/release staircase +
+/// periodic LFO modulation detector + stereo decorrelation probe, returning its physical
+/// [`FxOperatorCard`].
 pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
     let sr = f64::from(RATE);
     let plugin_id = fx.descriptor().id.clone();
@@ -691,11 +1469,10 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
     let l_const = t_sweep / (f2 / f1).ln();
 
     let mut sweep = vec![0.0f64; n_sweep];
+    let fade_n = (0.005 * sr) as usize;
     for (i, slot) in sweep.iter_mut().enumerate() {
         let t = i as f64 / sr;
         let phase = TAU * f1 * l_const * ((t / l_const).exp() - 1.0);
-        // Short 5ms edge taper.
-        let fade_n = (0.005 * sr) as usize;
         let env = if i < fade_n {
             i as f64 / fade_n as f64
         } else if i + fade_n >= n_sweep {
@@ -706,9 +1483,6 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         *slot = 0.45 * env * phase.sin();
     }
 
-    // Build Farina inverse filter: time-reversed sweep with +6 dB/octave amplitude compensation
-    // (an exponential sweep spends dt/df ∝ 1/f time at frequency f, so the inverse filter scales
-    // linearly with instantaneous frequency f(t) / f2 = exp((t - T) / L) to yield a flat Dirac IR).
     let mut inv_filter = vec![0.0f64; n_sweep];
     let mut inv_energy = 0.0;
     for (i, slot) in inv_filter.iter_mut().enumerate() {
@@ -728,7 +1502,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         *v *= inv_scale;
     }
 
-    // Feed sweep through FX (stereo).
+    // Feed sweep through FX in bounded blocks (safe for real CLAP/VST3/SHM plugins!).
     let mut buf = vec![0.0f32; n_total * CHANNELS];
     for (i, &val) in sweep.iter().enumerate() {
         let v = val as f32;
@@ -736,10 +1510,11 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         buf[i * 2 + 1] = v;
     }
     fx.reset();
-    fx.process(&[], &mut buf);
+    process_fx_chunked(fx, &mut buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
 
     // FFT deconvolution: h = IFFT(FFT(y) * FFT(inv_filter)).
     let fft_len = (n_total + n_sweep).next_power_of_two();
+    let plan_big = FftPlan::new(fft_len);
     let mut y_re = vec![0.0f64; fft_len];
     let mut y_im = vec![0.0f64; fft_len];
     let mut f_re = vec![0.0f64; fft_len];
@@ -748,21 +1523,20 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         *slot = 0.5 * (f64::from(buf[i * 2]) + f64::from(buf[i * 2 + 1]));
     }
     f_re[..n_sweep].copy_from_slice(&inv_filter[..n_sweep]);
-    fft_in_place(&mut y_re, &mut y_im, false);
-    fft_in_place(&mut f_re, &mut f_im, false);
+    plan_big.execute(&mut y_re, &mut y_im, false);
+    plan_big.execute(&mut f_re, &mut f_im, false);
     for k in 0..fft_len {
         let re = y_re[k] * f_re[k] - y_im[k] * f_im[k];
         let im = y_re[k] * f_im[k] + y_im[k] * f_re[k];
         y_re[k] = re;
         y_im[k] = im;
     }
-    fft_in_place(&mut y_re, &mut y_im, true);
+    plan_big.execute(&mut y_re, &mut y_im, true);
 
-    // Linear IR peak sits at sample index `n_sweep - 1 + latency`; keep small pre-ringing margin
-    // for the EQ FFT so symmetric band-limited sinc energy is not truncated at index 0.
     let ir_peak = (n_sweep - 1 + latency_samples).min(fft_len.saturating_sub(1));
     let pre = 64usize.min(ir_peak);
     let eq_win = 2048usize;
+    let eq_plan = FftPlan::new(eq_win);
     let mut eq_re = vec![0.0f64; eq_win];
     let mut eq_im = vec![0.0f64; eq_win];
     for (i, slot) in eq_re.iter_mut().enumerate() {
@@ -771,7 +1545,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
             *slot = y_re[src];
         }
     }
-    fft_in_place(&mut eq_re, &mut eq_im, false);
+    eq_plan.execute(&mut eq_re, &mut eq_im, false);
     let ir_len = n_tail.min(fft_len - ir_peak).max(1);
     let ir = &y_re[ir_peak..ir_peak + ir_len];
     let band_db = |lo_hz: f64, hi_hz: f64| -> f64 {
@@ -807,15 +1581,14 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
                 break;
             }
         }
-        // Extrapolate -20 dB decay to RT60 (×3), subtracting direct pulse width.
         let t20_s = (t20_idx as f64 / sr).max(0.0);
         (t20_s * 3.0).clamp(0.0, 6.0)
     } else {
         0.0
     };
 
-    // 2. Direct single-tone harmonic distortion measurement (440 Hz @ -6 dBFS) for exact THD2/THD3.
-    let tone_n = 8192usize;
+    // 2. Single-tone harmonic distortion + time-varying LFO modulation detector (440 Hz @ -6 dBFS).
+    let tone_n = 32_768usize; // ~0.68 s -> resolves LFO rates down to ~1.5 Hz cleanly
     let f0 = 440.0f64;
     let mut tone_buf = vec![0.0f32; tone_n * CHANNELS];
     for i in 0..tone_n {
@@ -824,9 +1597,10 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         tone_buf[i * 2 + 1] = v;
     }
     fx.reset();
-    fx.process(&[], &mut tone_buf);
-    // Analyze second half (steady state).
+    process_fx_chunked(fx, &mut tone_buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
+
     let win_h = 4096usize;
+    let plan_h = FftPlan::new(win_h);
     let mut h_re = vec![0.0f64; win_h];
     let mut h_im = vec![0.0f64; win_h];
     for (i, slot) in h_re.iter_mut().enumerate() {
@@ -834,7 +1608,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         let hann = 0.5 * (1.0 - (TAU * i as f64 / win_h as f64).cos());
         *slot = 0.5 * (f64::from(tone_buf[s * 2]) + f64::from(tone_buf[s * 2 + 1])) * hann;
     }
-    fft_in_place(&mut h_re, &mut h_im, false);
+    plan_h.execute(&mut h_re, &mut h_im, false);
     let bin_peak = |target_hz: f64| -> f64 {
         let center = (target_hz * win_h as f64 / sr).round() as usize;
         let lo = center.saturating_sub(2);
@@ -858,12 +1632,15 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         "saturated".to_owned()
     };
 
-    // 3. Dynamic 3-level staircase compression probe (-24 dBFS -> -12 dBFS -> -2 dBFS).
-    // Measuring the upper step (-12 -> -2 dBFS, +10 dB) isolates true above-threshold slope
-    // instead of diluting the ratio with below-threshold linear headroom.
+    // Envelope modulation spectrum over the steady-state portion of `tone_buf` (blocks of 256 samples -> 187.5 Hz).
+    let (lfo_mod_rate_hz, lfo_mod_depth) = detect_lfo_modulation(&tone_buf[8192 * CHANNELS..], sr);
+
+    // 3. Dynamic 4-stage staircase compression + attack/release probe (-24 -> -12 -> -2 -> -12 dBFS).
+    // Dropping back to -12 dBFS (rather than silence/-24) keeps direct signal above any short
+    // reverb tail so compressor gain recovery is clearly observable even on channel strips with room.
     let step_n = 10_000usize; // ~208 ms per level
-    let mut dyn_buf = vec![0.0f32; step_n * 3 * CHANNELS];
-    let levels = [0.0631f64, 0.2512f64, 0.7943f64]; // -24, -12, -2 dBFS
+    let mut dyn_buf = vec![0.0f32; step_n * 4 * CHANNELS];
+    let levels = [0.0631f64, 0.2512f64, 0.7943f64, 0.2512f64];
     for (stage, &amp) in levels.iter().enumerate() {
         for i in 0..step_n {
             let idx = stage * step_n + i;
@@ -873,7 +1650,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         }
     }
     fx.reset();
-    fx.process(&[], &mut dyn_buf);
+    process_fx_chunked(fx, &mut dyn_buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
     let seg_rms = |lo: usize, hi: usize| -> f64 {
         let mut s = 0.0;
         for i in lo..hi {
@@ -885,6 +1662,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
     let out_q = seg_rms(step_n / 2, step_n);
     let out_m = seg_rms(step_n + step_n / 2, step_n * 2);
     let out_h = seg_rms(step_n * 2 + step_n / 2, step_n * 3);
+    let out_rel_steady = seg_rms(step_n * 3 + step_n / 2, step_n * 4);
     let total_in_db = 20.0 * (levels[2] / levels[0]).log10();
     let total_out_db = 20.0 * (out_h / out_q).log10();
     let gain_reduction_db = (total_in_db - total_out_db).max(0.0);
@@ -894,6 +1672,11 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         (upper_in_db / upper_out_db).clamp(1.0, 20.0)
     } else {
         20.0
+    };
+    let (comp_attack_ms, comp_release_ms) = if gain_reduction_db > 1.5 {
+        estimate_comp_attack_release(&dyn_buf, step_n, out_h, out_rel_steady, sr)
+    } else {
+        (0.0, 0.0)
     };
 
     // 4. Stereo width delta on orthogonal L/R sine pair (330 Hz left, 510 Hz right -> width = 0.707).
@@ -905,7 +1688,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
     }
     let in_width = extract_fingerprint(&st_buf).stereo_width;
     fx.reset();
-    fx.process(&[], &mut st_buf);
+    process_fx_chunked(fx, &mut st_buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
     let out_width = extract_fingerprint(&st_buf).stereo_width;
     let stereo_width_delta = out_width - in_width;
 
@@ -925,11 +1708,146 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
         gain_reduction_db,
         stereo_width_delta,
         latency_samples,
+        lfo_mod_rate_hz,
+        lfo_mod_depth,
+        comp_attack_ms,
+        comp_release_ms,
     }
 }
 
+fn detect_lfo_modulation(steady_stereo: &[f32], sr: f64) -> (f64, f64) {
+    let block = 256usize;
+    let frames = steady_stereo.len() / CHANNELS;
+    let n_blocks = frames / block;
+    if n_blocks < 16 {
+        return (0.0, 0.0);
+    }
+    let mut env = Vec::with_capacity(n_blocks);
+    for b in 0..n_blocks {
+        let mut sq = 0.0;
+        let base = b * block;
+        for i in 0..block {
+            let l = f64::from(steady_stereo[(base + i) * CHANNELS]);
+            let r = f64::from(steady_stereo[(base + i) * CHANNELS + 1]);
+            let m = 0.5 * (l + r);
+            sq += m * m;
+        }
+        env.push((sq / block as f64).sqrt());
+    }
+    let mean = env.iter().sum::<f64>() / env.len() as f64;
+    if mean <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let fft_n = n_blocks.next_power_of_two().clamp(16, 256);
+    let plan = FftPlan::new(fft_n);
+    let mut re = vec![0.0f64; fft_n];
+    let mut im = vec![0.0f64; fft_n];
+    let n_used = n_blocks.min(fft_n);
+    for i in 0..n_used {
+        let hann = 0.5 * (1.0 - (TAU * i as f64 / n_used as f64).cos());
+        re[i] = (env[i] - mean) * hann;
+    }
+    plan.execute(&mut re, &mut im, false);
+    let env_sr = sr / block as f64;
+    let mut best_hz = 0.0;
+    let mut best_mag = 0.0;
+    for k in 1..(fft_n / 2) {
+        let hz = k as f64 * env_sr / fft_n as f64;
+        if !(0.4..=20.0).contains(&hz) {
+            continue;
+        }
+        let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() * (4.0 / n_used as f64);
+        if mag > best_mag {
+            best_mag = mag;
+            best_hz = hz;
+        }
+    }
+    let depth = (best_mag / mean).clamp(0.0, 1.0);
+    if depth < 0.03 {
+        (0.0, 0.0)
+    } else {
+        (best_hz, depth)
+    }
+}
+
+fn estimate_comp_attack_release(
+    dyn_buf: &[f32],
+    step_n: usize,
+    steady_high: f64,
+    steady_low: f64,
+    sr: f64,
+) -> (f64, f64) {
+    let win = 160usize; // ~3.3 ms (~1 full cycle of 300 Hz probe)
+    let hop = 40usize; // ~0.83 ms time resolution
+    let win_rms = |start_frame: usize| -> f64 {
+        let mut s = 0.0;
+        let end = (start_frame + win).min(dyn_buf.len() / CHANNELS);
+        for i in start_frame..end {
+            let v = 0.5 * (f64::from(dyn_buf[i * 2]) + f64::from(dyn_buf[i * 2 + 1]));
+            s += v * v;
+        }
+        (s / (end - start_frame).max(1) as f64).sqrt()
+    };
+
+    // Attack: stage 2 start (`step_n * 2`), find overshoot peak within first 20 ms and time to settle.
+    let atk_start = step_n * 2;
+    let mut peak_atk = steady_high;
+    let mut peak_off = 0usize;
+    let search_atk = (step_n / 6).min(1200);
+    let mut off = 0usize;
+    while off < search_atk {
+        let r = win_rms(atk_start + off);
+        if r > peak_atk {
+            peak_atk = r;
+            peak_off = off;
+        }
+        off += hop;
+    }
+    let mut attack_ms = 0.0;
+    if peak_atk > steady_high * 1.02 {
+        let target = steady_high + 0.37 * (peak_atk - steady_high);
+        let mut t_frames = peak_off + hop;
+        while t_frames + win < step_n {
+            if win_rms(atk_start + t_frames) <= target {
+                break;
+            }
+            t_frames += hop;
+        }
+        attack_ms = ((t_frames - peak_off) as f64 / sr * 1000.0).clamp(0.5, 200.0);
+    }
+
+    // Release: stage 3 start (`step_n * 3`), locate minimum ducked trough (skipping any short
+    // comb/reverb bleed from stage 2) and measure 63% recovery time back toward `steady_low`.
+    let rel_start = step_n * 3;
+    let mut dip_rel = f64::INFINITY;
+    let mut dip_off = 0usize;
+    let search_rel = step_n / 2;
+    let mut off = 0usize;
+    while off < search_rel {
+        let r = win_rms(rel_start + off);
+        if r < dip_rel {
+            dip_rel = r;
+            dip_off = off;
+        }
+        off += hop;
+    }
+    let mut release_ms = 0.0;
+    if steady_low > dip_rel * 1.02 {
+        let target = steady_low - 0.37 * (steady_low - dip_rel);
+        let mut t_frames = dip_off + hop;
+        while t_frames + win < step_n {
+            if win_rms(rel_start + t_frames) >= target {
+                break;
+            }
+            t_frames += hop;
+        }
+        release_ms = ((t_frames - dip_off) as f64 / sr * 1000.0).clamp(1.0, 400.0);
+    }
+    (attack_ms, release_ms)
+}
+
 // ============================================================================
-// Sound Atlas Retrieval, Cutting-Plane Preference Update & Audio Contact Sheet
+// Sound Atlas Retrieval, Persistent ACCPM Cutting-Plane & Audio Contact Sheet
 // ============================================================================
 
 /// One searchable sound entry (plugin preset, `.kerfpatch`, NKS preview, or local WAV sample).
@@ -990,78 +1908,84 @@ pub struct AtlasSearchHit {
     pub tag_match: f64,
 }
 
-/// Search `entries` with tag/exclusion filters, JTFS/scattering distance, psychoacoustic ERB
-/// orthogonal complement penalty, and greedy $\varepsilon$-Net / MMR diversity selection.
+/// Search `entries` with tag/exclusion filters, scattering + 1D Wasserstein OT distance,
+/// psychoacoustic ERB orthogonal complement penalty, and greedy $\varepsilon$-Net / MMR diversity.
 pub fn search_atlas(entries: &[SoundAtlasEntry], query: &AtlasSearchQuery) -> Vec<AtlasSearchHit> {
     let k = query.top_k.clamp(1, 32);
     let inc: Vec<String> = query
         .include_tags
         .iter()
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
         .collect();
     let exc: Vec<String> = query
         .exclude_tags
         .iter()
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let target_vec = query
+        .target_fingerprint
+        .as_ref()
+        .map(AcousticFingerprint::to_feature_vec);
+    let target_erb = query
+        .target_fingerprint
+        .as_ref()
+        .map(|t| t.erb_spectrum.as_slice());
 
-    // Base cost per entry (lower is better).
-    let mut scored: Vec<(usize, f64, f64, f64, f64)> = Vec::new();
+    // Precompute feature vectors once for zero redundant allocations inside MMR loop.
+    let mut scored: Vec<(usize, [f64; FEATURE_DIM], f64, f64, f64, f64)> = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
-        let hay = format!(
-            "{} {}",
-            entry.name.to_ascii_lowercase(),
-            entry.tags.join(" ").to_ascii_lowercase()
-        );
-        if exc.iter().any(|bad| !bad.is_empty() && hay.contains(bad)) {
+        let name_lo = entry.name.to_ascii_lowercase();
+        let has_term = |term: &str| -> bool {
+            name_lo.contains(term)
+                || entry
+                    .tags
+                    .iter()
+                    .any(|t| t.to_ascii_lowercase().contains(term))
+        };
+        if exc.iter().any(|bad| has_term(bad)) {
             continue;
         }
         let tag_hits = if inc.is_empty() {
             1.0
         } else {
-            let matched = inc
-                .iter()
-                .filter(|t| !t.is_empty() && hay.contains(t.as_str()))
-                .count();
+            let matched = inc.iter().filter(|t| has_term(t)).count();
             matched as f64 / inc.len() as f64
         };
-        let t_dist = query
-            .target_fingerprint
-            .as_ref()
-            .map_or(0.0, |target| entry.fingerprint.timbral_distance(target));
+        let fvec = entry.fingerprint.to_feature_vec();
+        let t_dist = match (&target_vec, target_erb) {
+            (Some(tv), Some(terb)) => {
+                feature_and_w1_distance(&fvec, &entry.fingerprint.erb_spectrum, tv, terb)
+            }
+            _ => 0.0,
+        };
         let mask = query
             .mix_erb_mask
             .as_deref()
             .map_or(0.0, |m| entry.fingerprint.erb_masking_overlap(m));
         let base_cost = t_dist + query.masking_weight * mask * 3.0 - tag_hits * 1.5;
-        scored.push((idx, base_cost, t_dist, mask, tag_hits));
+        scored.push((idx, fvec, base_cost, t_dist, mask, tag_hits));
     }
 
     // Greedy MMR / farthest-point selection so returned candidates cover distinct timbral modes.
     let div_w = query.diversity_weight.clamp(0.0, 2.0);
-    let mut chosen: Vec<(usize, f64, f64, f64, f64)> = Vec::with_capacity(k);
+    let mut chosen: Vec<(usize, [f64; FEATURE_DIM], f64, f64, f64, f64)> = Vec::with_capacity(k);
     let mut used = vec![false; scored.len()];
+    let mut min_dists = vec![f64::INFINITY; scored.len()];
 
     for _ in 0..k.min(scored.len()) {
         let mut best_pos = None;
         let mut best_obj = f64::INFINITY;
-        for (pos, &(idx, base_cost, _, _, _)) in scored.iter().enumerate() {
+        for (pos, &(_, _, base_cost, _, _, _)) in scored.iter().enumerate() {
             if used[pos] {
                 continue;
             }
             let min_dist = if chosen.is_empty() {
                 0.0
             } else {
-                chosen
-                    .iter()
-                    .map(|&(c_idx, _, _, _, _)| {
-                        entries[idx]
-                            .fingerprint
-                            .timbral_distance(&entries[c_idx].fingerprint)
-                    })
-                    .fold(f64::INFINITY, f64::min)
+                min_dists[pos]
             };
-            // Lower objective is better: reward larger min_dist from already chosen slots.
             let obj = base_cost - div_w * min_dist;
             if obj < best_obj {
                 best_obj = obj;
@@ -1070,14 +1994,31 @@ pub fn search_atlas(entries: &[SoundAtlasEntry], query: &AtlasSearchQuery) -> Ve
         }
         if let Some(pos) = best_pos {
             used[pos] = true;
-            chosen.push(scored[pos]);
+            let picked = scored[pos];
+            let picked_idx = picked.0;
+            let picked_vec = picked.1;
+            chosen.push(picked);
+            // Incrementally maintain min distance to chosen set in O(N) per round (not O(k*N)).
+            for (other_pos, &(other_idx, ref other_vec, _, _, _, _)) in scored.iter().enumerate() {
+                if !used[other_pos] {
+                    let d = feature_and_w1_distance(
+                        other_vec,
+                        &entries[other_idx].fingerprint.erb_spectrum,
+                        &picked_vec,
+                        &entries[picked_idx].fingerprint.erb_spectrum,
+                    );
+                    if d < min_dists[other_pos] {
+                        min_dists[other_pos] = d;
+                    }
+                }
+            }
         }
     }
 
     chosen
         .into_iter()
         .map(
-            |(idx, score, timbral_distance, masking_overlap, tag_match)| AtlasSearchHit {
+            |(idx, _, score, timbral_distance, masking_overlap, tag_match)| AtlasSearchHit {
                 id: entries[idx].id.clone(),
                 name: entries[idx].name.clone(),
                 score,
@@ -1087,6 +2028,165 @@ pub fn search_atlas(entries: &[SoundAtlasEntry], query: &AtlasSearchQuery) -> Ve
             },
         )
         .collect()
+}
+
+/// One accumulated half-space preference constraint `(rejected - winner)^T x <= rhs` representing
+/// "user/agent preferred `winner` over `rejected`" across multi-turn Contact Sheet auditions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreferenceConstraint {
+    pub winner: Vec<f64>,
+    pub rejected: Vec<f64>,
+}
+
+/// Persistent Analytic Center Cutting-Plane Method (ACCPM) preference polytope (Boyd &
+/// Vandenberghe §8.5; Atkinson & Vaidya 1995).
+///
+/// Accumulates pairwise preference cuts across audition turns without forgetting earlier rounds
+/// (unlike stateless Rocchio shifts), contracting the feasible timbre volume exponentially with
+/// turn count while tolerating noisy preference reversals via soft-margin barrier slacks.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreferencePolytope {
+    #[serde(default)]
+    pub constraints: Vec<PreferenceConstraint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Vec<f64>>,
+}
+
+impl PreferencePolytope {
+    /// Record one audition choice (`winner` preferred over every vector in `rejected`).
+    pub fn add_choice(&mut self, winner: &[f64; FEATURE_DIM], rejected: &[[f64; FEATURE_DIM]]) {
+        self.anchor = Some(winner.to_vec());
+        for r in rejected {
+            self.constraints.push(PreferenceConstraint {
+                winner: winner.to_vec(),
+                rejected: r.to_vec(),
+            });
+        }
+    }
+
+    /// Compute the regularized analytic center of the accumulated preference polytope inside the
+    /// feasible feature bounding box, returned as an [`AcousticFingerprint`] query target.
+    pub fn analytic_center(&self) -> Option<AcousticFingerprint> {
+        let anchor = self.anchor.as_ref()?;
+        if anchor.len() != FEATURE_DIM {
+            return None;
+        }
+        let mut x = [0.0f64; FEATURE_DIM];
+        x.copy_from_slice(anchor);
+        if self.constraints.is_empty() {
+            return Some(AcousticFingerprint::from_feature_vec(&x));
+        }
+
+        // Feature bounding box matching AcousticFingerprint::to_feature_vec ranges.
+        let mut lo = [0.0f64; FEATURE_DIM];
+        let mut hi = [4.0f64; FEATURE_DIM];
+        hi[ERB_BANDS..(ERB_BANDS + MOD_SCATTER_DIMS)].fill(5.0);
+        let base = ERB_BANDS + MOD_SCATTER_DIMS;
+        hi[base] = 1.6;
+        hi[base + 1] = 1.4;
+        hi[base + 2] = 2.0;
+        hi[base + 3] = 1.4;
+        hi[base + 4] = 1.2;
+        hi[base + 5] = 1.6;
+        hi[base + 6] = 1.5;
+        lo[0] = 0.0;
+
+        // Precompute normalized half-space normals a_i^T x <= b_i.
+        let mut cuts: Vec<([f64; FEATURE_DIM], f64)> = Vec::with_capacity(self.constraints.len());
+        for c in &self.constraints {
+            if c.winner.len() != FEATURE_DIM || c.rejected.len() != FEATURE_DIM {
+                continue;
+            }
+            let mut a = [0.0f64; FEATURE_DIM];
+            let mut norm_sq = 0.0;
+            let mut w_sq = 0.0;
+            let mut r_sq = 0.0;
+            for k in 0..FEATURE_DIM {
+                let d = c.rejected[k] - c.winner[k];
+                a[k] = d;
+                norm_sq += d * d;
+                w_sq += c.winner[k] * c.winner[k];
+                r_sq += c.rejected[k] * c.rejected[k];
+            }
+            let norm = norm_sq.sqrt();
+            if norm > 1e-9 {
+                let inv = 1.0 / norm;
+                for v in &mut a {
+                    *v *= inv;
+                }
+                let b = 0.5 * (r_sq - w_sq) * inv;
+                cuts.push((a, b));
+            }
+        }
+        if cuts.is_empty() {
+            return Some(AcousticFingerprint::from_feature_vec(&x));
+        }
+
+        // Smooth soft-barrier objective:
+        //   F(x) = sum_i phi_delta(b_i - a_i^T x) + 0.35 * ||x - anchor||^2
+        // where phi_delta(s) = -ln(s + delta) for s > 0, smooth quadratic penalty for violated cuts.
+        let delta = 0.15f64;
+        let reg = 0.35f64;
+        for iter in 0..32 {
+            let mut grad = [0.0f64; FEATURE_DIM];
+            let mut hess_diag = [reg * 2.0; FEATURE_DIM];
+            for k in 0..FEATURE_DIM {
+                grad[k] = 2.0 * reg * (x[k] - anchor[k]);
+            }
+            for (a, b) in &cuts {
+                let mut dot = 0.0;
+                for k in 0..FEATURE_DIM {
+                    dot += a[k] * x[k];
+                }
+                let slack = *b - dot;
+                let (d1, d2) = if slack >= 0.0 {
+                    let denom = slack + delta;
+                    (1.0 / denom, 1.0 / (denom * denom))
+                } else {
+                    // Soft-margin continuation so conflicting user rounds remain strictly well-posed.
+                    let slope = 1.0 / delta - slack / (delta * delta);
+                    (slope, 1.0 / (delta * delta))
+                };
+                for k in 0..FEATURE_DIM {
+                    grad[k] += d1 * a[k];
+                    hess_diag[k] += d2 * a[k] * a[k];
+                }
+            }
+            let step_scale = 0.65 / (1.0 + 0.04 * iter as f64);
+            let mut max_step = 0.0f64;
+            for k in 0..FEATURE_DIM {
+                let dx = (grad[k] / hess_diag[k].max(1e-6)).clamp(-0.5, 0.5);
+                let next = (x[k] - step_scale * dx).clamp(lo[k], hi[k]);
+                max_step = max_step.max((next - x[k]).abs());
+                x[k] = next;
+            }
+            if max_step < 1e-4 {
+                break;
+            }
+        }
+
+        Some(AcousticFingerprint::from_feature_vec(&x))
+    }
+}
+
+/// Persistent ACCPM cutting-plane refinement: adds the new `(winner_id, rejected_ids)` half-spaces
+/// to `polytope` and returns its updated analytic-center acoustic query target.
+pub fn refine_query_cutting_plane(
+    polytope: &mut PreferencePolytope,
+    entries: &[SoundAtlasEntry],
+    winner_id: &str,
+    rejected_ids: &[String],
+) -> Option<AcousticFingerprint> {
+    let winner = entries.iter().find(|e| e.id == winner_id)?;
+    let w_vec = winner.fingerprint.to_feature_vec();
+    let rej_vecs: Vec<[f64; FEATURE_DIM]> = rejected_ids
+        .iter()
+        .filter(|rid| rid.as_str() != winner_id)
+        .filter_map(|rid| entries.iter().find(|e| e.id == *rid))
+        .map(|e| e.fingerprint.to_feature_vec())
+        .collect();
+    polytope.add_choice(&w_vec, &rej_vecs);
+    polytope.analytic_center()
 }
 
 /// Cutting-plane / Rocchio triplet preference update after a native-audio LLM (Gemini / Astra)
@@ -1264,7 +2364,7 @@ pub fn build_audio_contact_sheet(
 }
 
 // ============================================================================
-// Pure-Rust Linear Algebra & DSP Primitives (Cooley-Tukey FFT & Jacobi Eigen)
+// Pure-Rust Linear Algebra & Probe Primitives
 // ============================================================================
 
 /// Broadband harmonic + transient probe signal for FX Stiff-Macro probing.
@@ -1287,61 +2387,6 @@ fn fx_probe_signal(duration_sec: f64) -> Vec<f32> {
         out[i * 2 + 1] = (sig_r * 0.5) as f32;
     }
     out
-}
-
-/// In-place radix-2 Cooley-Tukey FFT (`len` must be a power of two).
-fn fft_in_place(re: &mut [f64], im: &mut [f64], inverse: bool) {
-    let n = re.len();
-    debug_assert!(n.is_power_of_two() && im.len() == n);
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let sign = if inverse { 1.0 } else { -1.0 };
-    let mut len = 2usize;
-    while len <= n {
-        let ang = sign * TAU / len as f64;
-        let wlen_re = ang.cos();
-        let wlen_im = ang.sin();
-        let half = len / 2;
-        let mut i = 0;
-        while i < n {
-            let mut w_re = 1.0;
-            let mut w_im = 0.0;
-            for k in 0..half {
-                let u_re = re[i + k];
-                let u_im = im[i + k];
-                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
-                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
-                re[i + k] = u_re + v_re;
-                im[i + k] = u_im + v_im;
-                re[i + k + half] = u_re - v_re;
-                im[i + k + half] = u_im - v_im;
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
-    if inverse {
-        let inv_n = 1.0 / n as f64;
-        for i in 0..n {
-            re[i] *= inv_n;
-            im[i] *= inv_n;
-        }
-    }
 }
 
 /// Classical cyclic Jacobi eigendecomposition of an `n × n` real symmetric matrix.
@@ -1418,7 +2463,10 @@ fn jacobi_symmetric_eigen(matrix: &[f64], n: usize, max_sweeps: usize) -> (Vec<f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugin::{AnalogPolySynth, FeltPiano, TapeChannelFx, VintageSubBass};
+    use crate::plugin::{
+        AnalogPolySynth, FeltPiano, PluginDescriptor, PluginFormat, PluginKind, PluginMidiEvent,
+        PluginParamInfo, TapeChannelFx, VintageSubBass,
+    };
 
     #[test]
     fn sloppy_models_extracts_stiff_primary_knobs_from_64_param_synth() {
@@ -1426,6 +2474,12 @@ mod tests {
         let basis = extract_stiff_macros(&mut synth, 6, 0.08);
         assert_eq!(basis.total_params, 64);
         assert!(basis.axes.len() >= 3);
+        // Hierarchical group testing must require far fewer evaluations than naive D+1=65!
+        assert!(
+            basis.probe_evals <= 25,
+            "group testing should prune sloppy banks in <= 25 evals, used {}",
+            basis.probe_evals
+        );
 
         // Top stiff eigen-directions must overwhelmingly concentrate weight on primary knobs 0..8
         // rather than the 56 sloppy micro-trim parameters 8..64!
@@ -1446,6 +2500,106 @@ mod tests {
         assert!(
             fp_base.timbral_distance(&fp_moved) > 0.15,
             "moving along stiff macro must produce clear perceptual change"
+        );
+    }
+
+    #[test]
+    fn sparse_group_testing_scales_sublinearly_on_512_param_synth() {
+        struct HugeSynth {
+            desc: PluginDescriptor,
+            params: Vec<f32>,
+            phase: f64,
+        }
+        impl HugeSynth {
+            fn new() -> Self {
+                let mut params = Vec::with_capacity(512);
+                for i in 0..512 {
+                    params.push(PluginParamInfo {
+                        id: i as u32,
+                        name: format!("p_{i:03}"),
+                        default: 0.5,
+                        min: 0.0,
+                        max: 1.0,
+                        discrete_steps: if i == 511 { 4 } else { 0 },
+                        group_id: (i / 8) as u32,
+                        module: format!("Bank{:02}", i / 8),
+                    });
+                }
+                Self {
+                    desc: PluginDescriptor {
+                        id: "test.huge_512".to_owned(),
+                        name: "Huge 512".to_owned(),
+                        vendor: "Test".to_owned(),
+                        format: PluginFormat::Builtin,
+                        kind: PluginKind::Instrument,
+                        path: None,
+                        tags: Vec::new(),
+                        params,
+                        remote_pages: Vec::new(),
+                    },
+                    params: vec![0.5; 512],
+                    phase: 0.0,
+                }
+            }
+        }
+        impl PluginInstance for HugeSynth {
+            fn descriptor(&self) -> &PluginDescriptor {
+                &self.desc
+            }
+            fn get_param(&self, index: usize) -> f32 {
+                self.params.get(index).copied().unwrap_or(0.0)
+            }
+            fn set_param(&mut self, index: usize, value: f32) {
+                if let Some(p) = self.params.get_mut(index) {
+                    *p = value.clamp(0.0, 1.0);
+                }
+            }
+            fn reset(&mut self) {
+                self.phase = 0.0;
+            }
+            fn get_state_chunk(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn set_state_chunk(&mut self, _chunk: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn process(&mut self, _events: &[PluginMidiEvent], audio_inout: &mut [f32]) {
+                // Only params 42 and 217 actually affect sound (true sparsity s = 2 in D = 512).
+                let freq = 180.0 + 1800.0 * f64::from(self.params[42]);
+                let width = f64::from(self.params[217]);
+                let frames = audio_inout.len() / CHANNELS;
+                let step = TAU * freq / f64::from(RATE);
+                for s in 0..frames {
+                    self.phase += step;
+                    let base = (self.phase.sin() * 0.4) as f32;
+                    let side = ((self.phase * 2.0).sin() * 0.25 * width) as f32;
+                    audio_inout[s * 2] = base + side;
+                    audio_inout[s * 2 + 1] = base - side;
+                }
+            }
+        }
+
+        let mut huge = HugeSynth::new();
+        let basis = extract_stiff_macros(&mut huge, 4, 0.1);
+        // Discrete gate 511 must be stratified cleanly.
+        assert_eq!(basis.discrete_gates.len(), 1);
+        assert_eq!(basis.discrete_gates[0].param_index, 511);
+        // Must take dramatically fewer probes than 512!
+        assert!(
+            basis.probe_evals < 65,
+            "hierarchical group testing on 512 params must use < 65 evals (8x+ faster), got {}",
+            basis.probe_evals
+        );
+        // Recovered stiff directions must concentrate energy on true active params 42 and 217.
+        let top_energy: f64 = basis
+            .axes
+            .iter()
+            .take(2)
+            .map(|ax| f64::from(ax.weights[42]).powi(2) + f64::from(ax.weights[217]).powi(2))
+            .sum();
+        assert!(
+            top_energy > 1.7,
+            "must recover both true active params 42 & 217 out of 512, got energy={top_energy}"
         );
     }
 
@@ -1487,6 +2641,130 @@ mod tests {
             clean.reverb_rt60_sec,
             warm.reverb_rt60_sec
         );
+        assert!(
+            warm.comp_release_ms > 1.0,
+            "compression probe must report positive release time, got {}",
+            warm.comp_release_ms
+        );
+    }
+
+    #[test]
+    fn time_varying_lfo_fx_probe_detects_tremolo_rate_and_depth() {
+        struct TremoloFx {
+            desc: PluginDescriptor,
+            phase: f64,
+        }
+        impl PluginInstance for TremoloFx {
+            fn descriptor(&self) -> &PluginDescriptor {
+                &self.desc
+            }
+            fn get_param(&self, _: usize) -> f32 {
+                0.0
+            }
+            fn set_param(&mut self, _: usize, _: f32) {}
+            fn reset(&mut self) {
+                self.phase = 0.0;
+            }
+            fn get_state_chunk(&self) -> Vec<u8> {
+                Vec::new()
+            }
+            fn set_state_chunk(&mut self, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+            fn process(&mut self, _: &[PluginMidiEvent], audio_inout: &mut [f32]) {
+                let step = TAU * 5.0 / f64::from(RATE); // 5 Hz LFO
+                for pair in audio_inout.as_chunks_mut::<2>().0 {
+                    let mod_g = (1.0 + 0.55 * self.phase.sin()) as f32;
+                    pair[0] *= mod_g;
+                    pair[1] *= mod_g;
+                    self.phase += step;
+                }
+            }
+        }
+        let mut trem = TremoloFx {
+            desc: PluginDescriptor {
+                id: "test.tremolo".to_owned(),
+                name: "Tremolo".to_owned(),
+                vendor: "Test".to_owned(),
+                format: PluginFormat::Builtin,
+                kind: PluginKind::Effect,
+                path: None,
+                tags: Vec::new(),
+                params: Vec::new(),
+                remote_pages: Vec::new(),
+            },
+            phase: 0.0,
+        };
+        let card = probe_fx_operator(&mut trem);
+        assert!(
+            (card.lfo_mod_rate_hz - 5.0).abs() < 1.2 && card.lfo_mod_depth > 0.25,
+            "LFO detector must measure ~5 Hz modulation, got rate={:.2} Hz depth={:.2}",
+            card.lfo_mod_rate_hz,
+            card.lfo_mod_depth
+        );
+    }
+
+    #[test]
+    fn wasserstein_erb_metric_is_monotone_in_spectral_shift_and_accpm_tracks_multi_round_cuts() {
+        let mut b0 = vec![0.0; ERB_BANDS];
+        b0[3] = 1.0;
+        let mut b1 = vec![0.0; ERB_BANDS];
+        b1[5] = 1.0;
+        let mut b2 = vec![0.0; ERB_BANDS];
+        b2[15] = 1.0;
+        assert!(
+            erb_w1_slices(&b0, &b1) < erb_w1_slices(&b0, &b2),
+            "1D Wasserstein W1 must strictly reflect spectral distance across bands"
+        );
+        // Verify triangle inequality: W1(b0, b2) <= W1(b0, b1) + W1(b1, b2) + eps.
+        assert!(
+            erb_w1_slices(&b0, &b2) <= erb_w1_slices(&b0, &b1) + erb_w1_slices(&b1, &b2) + 1e-12
+        );
+
+        // Multi-round ACCPM PreferencePolytope stays closer to chosen winners than rejected cuts.
+        let mk = |id: &str, band: usize, bright: f64| -> SoundAtlasEntry {
+            let mut erb = vec![0.0; ERB_BANDS];
+            erb[band] = 1.0;
+            SoundAtlasEntry {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                source_kind: "test".to_owned(),
+                tags: Vec::new(),
+                fingerprint: AcousticFingerprint {
+                    erb_spectrum: erb,
+                    mod_scattering: vec![0.0; MOD_SCATTER_DIMS],
+                    brightness: bright,
+                    attack_sharpness: 0.5,
+                    decay_sec: 0.5,
+                    roughness: 0.2,
+                    stereo_width: 0.5,
+                    low_end: if band < 5 { 1.0 } else { 0.0 },
+                    rms_db: -18.0,
+                },
+            }
+        };
+        let entries = vec![
+            mk("dark", 2, 0.1),
+            mk("warm_mid", 8, 0.45),
+            mk("harsh_hi", 20, 0.95),
+        ];
+        let mut poly = PreferencePolytope::default();
+        let c1 = refine_query_cutting_plane(
+            &mut poly,
+            &entries,
+            "warm_mid",
+            &["harsh_hi".to_owned(), "dark".to_owned()],
+        )
+        .expect("ACCPM round 1");
+        assert!(
+            c1.timbral_distance(&entries[1].fingerprint)
+                < c1.timbral_distance(&entries[2].fingerprint)
+        );
+        assert!(
+            c1.timbral_distance(&entries[1].fingerprint)
+                < c1.timbral_distance(&entries[0].fingerprint)
+        );
+        assert_eq!(poly.constraints.len(), 2);
     }
 
     #[test]
@@ -1501,7 +2779,7 @@ mod tests {
                 velocity: 110,
                 channel: 0,
             }],
-            cc: Vec::new(),
+            ..MidiClip::default()
         };
         let clip_high = MidiClip {
             name: "high".to_owned(),
@@ -1513,7 +2791,7 @@ mod tests {
                 velocity: 100,
                 channel: 0,
             }],
-            cc: Vec::new(),
+            ..MidiClip::default()
         };
 
         let mut sub = VintageSubBass::new();

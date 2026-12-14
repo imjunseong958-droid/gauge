@@ -222,6 +222,46 @@ fn quat_slerp_and_ray_plane_geometry_invariants() {
     }
 }
 
+#[test]
+fn se3_cubic_spline_high_jerk_c1_continuity() {
+    let p0 = Se3 {
+        rot: Quat::IDENTITY,
+        trans: [-39.84512737330948, 46.67920897697848, -34.1825373831625],
+    };
+    let p1 = Se3 {
+        rot: Quat::new(
+            0.49290620947529085,
+            0.0,
+            -0.6180367965303274,
+            -0.6124328426817355,
+        ),
+        trans: [-12.240244909349514, -17.11242216297554, -7.195229562526764],
+    };
+    let p2 = Se3 {
+        rot: Quat::new(0.7529324216235701, 0.6580978411057633, 0.0, 0.0),
+        trans: [-44.23228774285115, 48.51520333663551, 1.8312223210590286],
+    };
+    let p3 = Se3::IDENTITY;
+    let t0 = 1.0;
+    let t1 = t0 + 0.2812908258264322;
+    let t2 = t1 + 0.2823582478301452;
+    let t3 = t2 + 0.25;
+    let keys = [(t0, p0), (t1, p1), (t2, p2), (t3, p3)];
+    let h = 1e-4;
+    for &tk in &[t1, t2] {
+        let xi_left =
+            body_twist_one_sided_order3(|t| Se3::eval_cubic_spline(&keys, t), tk, h, -1.0);
+        let xi_right =
+            body_twist_one_sided_order3(|t| Se3::eval_cubic_spline(&keys, t), tk, h, 1.0);
+        let jump = twist_diff_norm(xi_left, xi_right);
+        let scale = 1.0 + xi_left.norm_sq().sqrt().max(xi_right.norm_sq().sqrt());
+        assert!(
+            jump <= 1e-5 * scale,
+            "C^1 twist jump too large at interior keyframe: {jump} (scale {scale})"
+        );
+    }
+}
+
 fn sim3_twist_strategy() -> impl Strategy<Value = Sim3Twist> {
     (small_vec(1.5), small_vec(50.0), -3.5f64..3.5)
         .prop_map(|(omega, v, sigma)| Sim3Twist::new(omega, v, sigma))
@@ -298,6 +338,14 @@ fn body_twist_one_sided(eval: impl Fn(f64) -> Se3, t: f64, h: f64, sign: f64) ->
         }
     };
     first(h).scale(2.0) - first(2.0 * h)
+}
+
+/// 3rd-order one-sided Richardson estimate of body-frame twist `T(t)^{-1} dT/dt`, eliminating both
+/// $O(h)$ acceleration and $O(h^2)$ cubic-spline jerk truncation error without loosening bounds.
+fn body_twist_one_sided_order3(eval: impl Fn(f64) -> Se3, t: f64, h: f64, sign: f64) -> Twist {
+    let d2_h = body_twist_one_sided(&eval, t, h, sign);
+    let d2_2h = body_twist_one_sided(&eval, t, 2.0 * h, sign);
+    (d2_h.scale(4.0) - d2_2h).scale(1.0 / 3.0)
 }
 
 proptest! {
@@ -433,8 +481,10 @@ proptest! {
         // C^1 body-frame tangent twist continuity across both interior keyframes.
         let h = 1e-4;
         for &tk in &[t1, t2] {
-            let xi_left = body_twist_one_sided(|t| Se3::eval_cubic_spline(&keys, t), tk, h, -1.0);
-            let xi_right = body_twist_one_sided(|t| Se3::eval_cubic_spline(&keys, t), tk, h, 1.0);
+            let xi_left =
+                body_twist_one_sided_order3(|t| Se3::eval_cubic_spline(&keys, t), tk, h, -1.0);
+            let xi_right =
+                body_twist_one_sided_order3(|t| Se3::eval_cubic_spline(&keys, t), tk, h, 1.0);
             let jump = twist_diff_norm(xi_left, xi_right);
             let scale = 1.0 + xi_left.norm_sq().sqrt().max(xi_right.norm_sq().sqrt());
             prop_assert!(

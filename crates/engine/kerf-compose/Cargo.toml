@@ -13,6 +13,7 @@ kerf-decode = { path = "../kerf-decode" }
 kerf-draw = { path = "../../compute/kerf-draw" }
 kerf-geom = { path = "../../core/kerf-geom" }
 kerf-gpu = { path = "../../compute/kerf-gpu" }
+kerf-interchange = { path = "../../core/kerf-interchange" }
 kerf-kernel = { path = "../../compute/kerf-kernel" }
 kerf-model = { path = "../../core/kerf-model" }
 kerf-motion = { path = "../../compute/kerf-motion" }

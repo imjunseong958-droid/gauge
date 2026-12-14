@@ -728,98 +728,14 @@ impl LocalMesh {
         })
     }
 
-    /// Build a minimal built-in `gen=mesh@1` proxy (`box`, `ball`, `cylinder`, `car`, `human`)
-    /// matching `kerf-compose`'s clip-local proxy silhouettes for 7-DoF rigid adjoint fitting.
+    /// Build a minimal built-in `gen=mesh@1` atomic seed (`box`, `ball`, `cylinder`, `sheet`)
+    /// matching `kerf-compose`'s clip-local silhouettes for 7-DoF rigid adjoint fitting.
     pub fn proxy(kind: &str, w: f64, h: f64, l: f64) -> Result<Self> {
         let mut pts: Vec<[f64; 3]> = Vec::new();
         let mut tris: Vec<[u32; 3]> = Vec::new();
         match kind {
             "ball" => push_proxy_ellipsoid(&mut pts, &mut tris, [w, h, l], 24, 14),
             "cylinder" => push_proxy_cylinder(&mut pts, &mut tris, [w, h, l], 24),
-            "car" => {
-                // Match `kerf-compose`'s `a_car` silhouette (chassis + upper-rear cabin + wheel bounds).
-                let wheel_r = (0.21 * h).min(0.16 * l).max(1e-4);
-                let wheel_t = (0.14 * w).max(1e-4);
-                let wheel_y = 0.5 * h - wheel_r;
-                let body_h = 0.36 * h;
-                let body_y = 0.5 * h - wheel_r * 0.65 - body_h * 0.5;
-                push_proxy_box(
-                    &mut pts,
-                    &mut tris,
-                    [0.0, body_y, 0.0],
-                    [0.94 * w, body_h, l],
-                );
-                let cabin_top = -0.5 * h;
-                let cabin_bot = body_y - body_h * 0.5;
-                let cabin_h = (cabin_bot - cabin_top).max(0.1 * h);
-                push_proxy_box(
-                    &mut pts,
-                    &mut tris,
-                    [0.0, cabin_top + cabin_h * 0.5, -0.06 * l],
-                    [0.78 * w, cabin_h, 0.48 * l],
-                );
-                let wx = 0.5 * w - wheel_t * 0.5;
-                let wz = 0.31 * l;
-                for sx in [-1.0, 1.0] {
-                    for sz in [-1.0, 1.0] {
-                        push_proxy_box(
-                            &mut pts,
-                            &mut tris,
-                            [sx * wx, wheel_y, sz * wz],
-                            [wheel_t, 2.0 * wheel_r, 2.0 * wheel_r],
-                        );
-                    }
-                }
-            }
-            "human" => {
-                // Match `kerf-compose`'s neutral `a_human` proxy silhouette (`-h/2` head to `+h/2` feet).
-                let depth = l.max(0.18 * h);
-                let head_h = 0.14 * h;
-                let torso_h = 0.30 * h;
-                let pelvis_h = 0.09 * h;
-                let leg_h = 0.47 * h;
-                let arm_h = 0.35 * h;
-                push_proxy_box(
-                    &mut pts,
-                    &mut tris,
-                    [0.0, -0.5 * h + head_h * 0.5, 0.0],
-                    [0.34 * w, head_h, 0.62 * depth],
-                );
-                let torso_top = -0.5 * h + head_h + 0.01 * h;
-                push_proxy_box(
-                    &mut pts,
-                    &mut tris,
-                    [0.0, torso_top + torso_h * 0.5, 0.0],
-                    [0.64 * w, torso_h, 0.72 * depth],
-                );
-                let pelvis_top = torso_top + torso_h;
-                push_proxy_box(
-                    &mut pts,
-                    &mut tris,
-                    [0.0, pelvis_top + pelvis_h * 0.5, 0.0],
-                    [0.54 * w, pelvis_h, 0.64 * depth],
-                );
-                let shoulder_y = torso_top + 0.04 * h;
-                let hip_y = pelvis_top + pelvis_h * 0.6;
-                let arm_w = (0.17 * w).max(0.04 * h);
-                let leg_w = (0.22 * w).max(0.05 * h);
-                let arm_d = (0.42 * depth).max(0.04 * h);
-                let leg_d = (0.52 * depth).max(0.05 * h);
-                for side in [-1.0f64, 1.0f64] {
-                    push_proxy_box(
-                        &mut pts,
-                        &mut tris,
-                        [side * 0.42 * w, shoulder_y + arm_h * 0.5, 0.0],
-                        [arm_w, arm_h, arm_d],
-                    );
-                    push_proxy_box(
-                        &mut pts,
-                        &mut tris,
-                        [side * 0.16 * w, hip_y + leg_h * 0.5, 0.0],
-                        [leg_w, leg_h, leg_d],
-                    );
-                }
-            }
             _ => push_proxy_box(&mut pts, &mut tris, [0.0; 3], [w, h, l]),
         }
         Self::from_kerf_tris(&pts, &tris)

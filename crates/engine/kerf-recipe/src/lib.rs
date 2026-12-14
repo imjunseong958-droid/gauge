@@ -2004,7 +2004,7 @@ mod kpb_tests {
             "sequence s1 rate=16 size=320x192 audio=48000\n",
             "  track V1 video\n",
             "    clip bg_shell gen=mesh@1 at=0f dur=8f\n",
-            "      set kind=room height=4.0 z=2.0\n",
+            "      set kind=box height=4.0 z=2.0\n",
             "  track V2 video\n",
             "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
             "      set kind=box height=0.6 x={0f:-0.15 7f:0.15} y=0 z=2.0 rotate_y=25\n",

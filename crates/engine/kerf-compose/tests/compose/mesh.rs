@@ -374,7 +374,7 @@ fn a_mesh_is_keyed_and_parented_as_a_clip_is() {
             let body = format!(
                 "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.1 {flip}\n\
                  \x20 track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n\
-                 \x20     set kind=car width=0.3 height=0.2 length=0.4 x=0.2 rotation=20{held}\n"
+                 \x20     set kind=box width=0.3 height=0.2 length=0.4 x=0.2 rotation=20{held}\n"
             );
             frame(&body, Pass::Ids)
         };
@@ -2444,23 +2444,45 @@ fn mesh_4d_controls_retime_parts_extrapolate_morph_and_report_health() {
 }
 
 #[test]
-fn builtin_coarse_3d_proxy_kinds_car_human_room_render_and_animate_with_gpu_parity() {
+fn usda_mesh_renders_and_legacy_proxy_kinds_are_rejected() {
     use kerf_compose::Accel;
     use kerf_model::Time;
 
-    let doc = "kerf 1\n\
-        project name=\"coarse_proxies\"\n\
+    // 1. Legacy coarse built-in proxies (`car`, `human`, `room`) are strictly rejected by the catalog.
+    for legacy in ["car", "human", "room"] {
+        let bad_doc = format!(
+            "kerf 1\nproject name=\"legacy\"\nsequence s1 rate=24 size=160x90\n  track V1 video\n    clip p gen=mesh@1 at=0f dur=24f\n      set kind={legacy}\n"
+        );
+        assert!(
+            kerf_lang::parse_document(&bad_doc, Catalog::builtin()).is_err(),
+            "legacy proxy kind={legacy} should be rejected"
+        );
+    }
+
+    // 2. Author a procedural quad/n-gon GeoTable, export to OpenUSD (.usda), and render via `gen=mesh@1 file=`.
+    let tmp = tempfile::tempdir().unwrap();
+    let usda_path = tmp.path().join("hero.usda");
+    let geo = kerf_geom::sop::seed_box([1.2, 1.0, 1.4], [2, 2, 2]).unwrap();
+    let geo = kerf_geom::sop::subdivide_catmull_clark(&geo, 1).unwrap();
+    let mut stage = kerf_interchange::usd::UsdStage::new("World");
+    stage.children.push(kerf_interchange::usd::UsdPrim::Mesh(
+        kerf_interchange::usd::UsdMesh::from_geo("Hero", geo),
+    ));
+    std::fs::write(&usda_path, kerf_interchange::usd::write_usda(&stage)).unwrap();
+
+    let doc = format!(
+        "kerf 1\n\
+        project name=\"usda_render\"\n\
         sequence s1 rate=24 size=320x180 audio=48000\n  \
           track V1 video\n    \
-            clip room gen=mesh@1 at=0f dur=24f\n      \
-              set kind=room width=5.0 height=2.6 length=5.0 color=#556070 x=0 y=0 z=2.8\n  \
+            clip stage gen=mesh@1 at=0f dur=24f\n      \
+              set kind=box width=5.0 height=2.6 length=5.0 color=#556070 x=0 y=0 z=2.8\n  \
           track V2 video\n    \
-            clip sedan gen=mesh@1 at=0f dur=24f\n      \
-              set kind=car width=0.9 height=0.45 length=1.6 color=#c83228 x=-0.45 y=0.65 z=2.5 rotate_y=28\n  \
-          track V3 video\n    \
-            clip walker gen=mesh@1 at=0f dur=24f\n      \
-              set kind=human animation=\"walk\" width=0.38 height=0.95 length=0.26 color=#2878c8 x=0.42 y=0.42 z=2.2 parts=\"arms=1.3 legs=1.0\"\n";
-    let proj = kerf_lang::parse_document(doc, Catalog::builtin())
+            clip hero gen=mesh@1 at=0f dur=24f\n      \
+              set file=\"{}\" height=0.9 color=#c83228 x=0 y=0.1 z=2.2 rotate_y=28\n",
+        usda_path.display().to_string().replace('\\', "/")
+    );
+    let proj = kerf_lang::parse_document(&doc, Catalog::builtin())
         .unwrap()
         .project;
     let cpu = Compositor::new(
@@ -2473,57 +2495,17 @@ fn builtin_coarse_3d_proxy_kinds_car_human_room_render_and_animate_with_gpu_pari
         },
     )
     .unwrap();
-    let gpu = Compositor::new(
-        &proj,
-        Catalog::builtin(),
-        &ComposeOptions {
-            pass: Pass::Clay,
-            accel: Accel::Always,
-            ..Default::default()
-        },
-    )
-    .unwrap();
     let f0_cpu = cpu.frame(Time::ZERO, 1.0);
-    let f0_gpu = gpu.frame(Time::ZERO, 1.0);
-    let f6_cpu = cpu.frame(Rate::FPS_24.time_of(6), 1.0);
-
-    // Confirm CPU and GPU Clay parity on composite car + human + room scene.
-    let mut sum_diff = 0u64;
-    let mut count = 0u64;
-    for (a, b) in f0_cpu
+    let non_black = f0_cpu
         .rgba
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(f0_gpu.rgba.as_chunks::<4>().0.iter())
-    {
-        for ch in 0..3 {
-            sum_diff += u64::from(a[ch].abs_diff(b[ch]));
-            count += 1;
-        }
-    }
-    let mean = sum_diff as f64 / count as f64;
+        .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
+        .count();
     assert!(
-        mean < 1.5,
-        "builtin car/human/room Clay CPU vs GPU mean diff too high: {mean:.4}"
-    );
-
-    // Confirm procedural human walk cycle visibly animates between frame 0 and frame 6.
-    let mut moved_px = 0usize;
-    for (a, b) in f0_cpu
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(f6_cpu.rgba.as_chunks::<4>().0.iter())
-    {
-        if a[0].abs_diff(b[0]) > 4 {
-            moved_px += 1;
-        }
-    }
-    assert!(
-        moved_px > 40,
-        "procedural human walk cycle should animate limbs between f0 and f6 (moved_px={moved_px})"
+        non_black > 500,
+        "rendered OpenUSD .usda mesh should cover frame pixels (non_black={non_black})"
     );
 }
 

@@ -14,14 +14,62 @@ fn scene_after(first: &str, more: &str) -> Project {
     scene_saying("", first, more)
 }
 
+fn open_stage_usda_path() -> String {
+    static PATH: std::sync::OnceLock<(tempfile::TempDir, String)> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("tempdir for open stage usda");
+        let path = dir.path().join("stage_shell.usda");
+        // 5-face open-front quad enclosure (4 x 2.5 x 4, Y-up, open on +Z facing camera after
+        // Kerf's X-180 glTF/USD frame conversion) — exercises native `.usda` loading in kpb2.
+        let usda = r#"#usda 1.0
+(
+    defaultPrim = "World"
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Mesh "StageShell"
+    {
+        int[] faceVertexCounts = [4, 4, 4, 4, 4]
+        int[] faceVertexIndices = [
+            0, 3, 2, 1,
+            0, 4, 7, 3,
+            1, 2, 6, 5,
+            0, 1, 5, 4,
+            3, 7, 6, 2
+        ]
+        point3f[] points = [
+            (-2.0, -1.25, -2.0),
+            (2.0, -1.25, -2.0),
+            (2.0, 1.25, -2.0),
+            (-2.0, 1.25, -2.0),
+            (-2.0, -1.25, 2.0),
+            (2.0, -1.25, 2.0),
+            (2.0, 1.25, 2.0),
+            (-2.0, 1.25, 2.0)
+        ]
+        uniform token subdivisionScheme = "none"
+    }
+}
+"#;
+        std::fs::write(&path, usda).expect("write stage_shell.usda");
+        let escaped = path.display().to_string().replace('\\', "/");
+        (dir, escaped)
+    })
+    .1
+    .clone()
+}
+
 /// [`scene_after`], with `keys` more on its sequence's line.
 fn scene_saying(keys: &str, first: &str, more: &str) -> Project {
+    let stage_usda = open_stage_usda_path();
     let text = format!(
         concat!(
             "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000{}\n",
             "{}",
             "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
-            "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+            "      set file=\"{}\" height=2.5 z=1.0 color=#8899aa\n",
             "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=6f\n",
             "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30\n",
             "  track V3 video\n    clip orb gen=mesh@1 at=0f dur=6f\n",
@@ -34,7 +82,7 @@ fn scene_saying(keys: &str, first: &str, more: &str) -> Project {
             "      set x={{3f:0.02 5f:0.06}} pan={{3f:2 5f:6}} tilt=-4 fov=50\n",
             "{}"
         ),
-        keys, first, more
+        keys, first, stage_usda, more
     );
     kerf_lang::parse_document(&text, Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))

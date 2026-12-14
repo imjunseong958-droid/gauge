@@ -657,8 +657,8 @@ pub(crate) struct LiftInput {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct AutoBlockInput {
-    /// Procedural 3D proxy primitive kind (`car`, `human`, `box`, or `room`).
-    #[schemars(extend("enum" = ["car", "human", "box", "room"]))]
+    /// Atomic 3D seed kind (`box`, `ball`, `cylinder`, or `sheet`; prefer authored `kpy.Geo` `.glb`/`.usda` assets for hero geometry).
+    #[schemars(extend("enum" = ["box", "ball", "cylinder", "sheet"]))]
     pub(crate) kind: Option<String>,
     /// Target clip id for the generated 3D proxy block.
     pub(crate) clip: Option<String>,

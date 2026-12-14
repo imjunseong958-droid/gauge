@@ -20,6 +20,7 @@ pub mod articulation;
 pub mod avoid;
 pub mod cache;
 mod corot;
+pub mod coupling;
 pub mod director;
 pub mod fluid;
 pub mod fracture;
@@ -40,6 +41,10 @@ pub use articulation::{
 };
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::{SurfaceContactMode, SurfaceStepDrive, SurfaceTimeline, WorldTimeline};
+pub use coupling::{
+    couple_cloth_with_solids, couple_rod_with_solids, CoupledMultiphysicsWorld, CouplingStepReport,
+    DynamicSolid, SolidGeometry, SolidOwner, SolidReaction, SolidSample,
+};
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{
     FluidConfig, FluidEmitter, FluidGrid, FluidStepStats, SparseVolumeGrid, EMPTY_BLOCK,

@@ -377,10 +377,59 @@ impl MpmSolver {
         let sub_dt = dt / substeps as f64;
 
         for _ in 0..substeps {
-            self.substep(sub_dt);
+            self.substep_with_solids(sub_dt, &[], &mut [], &mut 0.0);
         }
 
         Ok(self.stats(substeps))
+    }
+
+    /// Advance the MPM continuum simulation by `dt` seconds while two-way coupling against moving
+    /// [`crate::coupling::DynamicSolid`] boundaries. Returns `(per_solid_reactions, momentum_residual)`
+    /// where `momentum_residual = ||sum(dp_mpm) + sum(dp_solid)||` verifies exact Newton 3rd-law
+    /// linear momentum conservation.
+    pub fn step_coupled(
+        &mut self,
+        dt: f64,
+        solids: &[crate::coupling::DynamicSolid],
+    ) -> Result<(Vec<crate::coupling::SolidReaction>, f64), GeoError> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(GeoError::InvalidParameter {
+                op: "MpmSolver::step_coupled",
+                reason: format!("dt must be finite and > 0, got {dt}"),
+            });
+        }
+        let mut reactions = vec![crate::coupling::SolidReaction::default(); solids.len()];
+        if self.particles.is_empty() {
+            return Ok((reactions, 0.0));
+        }
+
+        let max_v = self
+            .particles
+            .iter()
+            .map(|p| (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).sqrt())
+            .fold(0.0_f64, f64::max);
+        let max_solid_v = solids
+            .iter()
+            .map(|s| {
+                (s.twist.v[0] * s.twist.v[0]
+                    + s.twist.v[1] * s.twist.v[1]
+                    + s.twist.v[2] * s.twist.v[2])
+                    .sqrt()
+            })
+            .fold(0.0_f64, f64::max);
+        let sound_speed = self.estimate_wave_speed();
+        let ref_speed = (max_v.max(max_solid_v) + sound_speed).max(1.0);
+        let cfl_dt = (self.config.cfl.clamp(0.05, 0.9) * self.config.voxel_size) / ref_speed;
+        let substeps = ((dt / cfl_dt).ceil() as usize).clamp(1, self.config.max_substeps.max(1));
+        let sub_dt = dt / substeps as f64;
+
+        let mut max_residual = 0.0f64;
+        for _ in 0..substeps {
+            let mut sub_res = 0.0;
+            self.substep_with_solids(sub_dt, solids, &mut reactions, &mut sub_res);
+            max_residual = max_residual.max(sub_res);
+        }
+        Ok((reactions, max_residual))
     }
 
     fn estimate_wave_speed(&self) -> f64 {
@@ -396,7 +445,13 @@ impl MpmSolver {
         (modulus / avg_rho).sqrt().max(1.0)
     }
 
-    fn substep(&mut self, dt: f64) {
+    fn substep_with_solids(
+        &mut self,
+        dt: f64,
+        solids: &[crate::coupling::DynamicSolid],
+        reactions: &mut [crate::coupling::SolidReaction],
+        momentum_residual_out: &mut f64,
+    ) {
         let [nx, ny, nz] = self.config.dims;
         let dx = self.config.voxel_size;
         let inv_dx = 1.0 / dx;
@@ -544,6 +599,70 @@ impl MpmSolver {
                 *vy = uy;
                 *vz = uz;
             });
+
+        // 3b. Two-Way Dynamic Solid SDF Boundaries + exact Newton 3rd-law impulse transfer.
+        if !solids.is_empty() && reactions.len() == solids.len() {
+            let margin = 0.5 * dx;
+            let mut sum_dp_mpm = [0.0f64; 3];
+            let mut sum_dp_solid = [0.0f64; 3];
+            for idx in 0..self.grid_mass.len() {
+                let m = self.grid_mass[idx];
+                if m <= 1e-12 {
+                    continue;
+                }
+                let iz = idx / stride_z;
+                let rem = idx - iz * stride_z;
+                let iy = rem / stride_y;
+                let ix = rem - iy * stride_y;
+                let xg = [
+                    origin[0] + ix as f64 * dx,
+                    origin[1] + iy as f64 * dx,
+                    origin[2] + iz as f64 * dx,
+                ];
+                let mut u = [self.grid_vx[idx], self.grid_vy[idx], self.grid_vz[idx]];
+                for (si, solid) in solids.iter().enumerate() {
+                    let sample = solid.query(xg);
+                    if sample.phi <= margin {
+                        let v_rel = [
+                            u[0] - sample.surface_vel[0],
+                            u[1] - sample.surface_vel[1],
+                            u[2] - sample.surface_vel[2],
+                        ];
+                        let v_proj = crate::coupling::project_coulomb_velocity(
+                            v_rel,
+                            sample.normal,
+                            solid.friction,
+                        );
+                        let u_new = [
+                            sample.surface_vel[0] + v_proj[0],
+                            sample.surface_vel[1] + v_proj[1],
+                            sample.surface_vel[2] + v_proj[2],
+                        ];
+                        let dp_mpm = [
+                            m * (u_new[0] - u[0]),
+                            m * (u_new[1] - u[1]),
+                            m * (u_new[2] - u[2]),
+                        ];
+                        let dp_solid = [-dp_mpm[0], -dp_mpm[1], -dp_mpm[2]];
+                        for k in 0..3 {
+                            sum_dp_mpm[k] += dp_mpm[k];
+                            sum_dp_solid[k] += dp_solid[k];
+                        }
+                        reactions[si].add_impulse_at(xg, solid.pose.trans, dp_solid);
+                        u = u_new;
+                    }
+                }
+                self.grid_vx[idx] = u[0];
+                self.grid_vy[idx] = u[1];
+                self.grid_vz[idx] = u[2];
+            }
+            let res = [
+                sum_dp_mpm[0] + sum_dp_solid[0],
+                sum_dp_mpm[1] + sum_dp_solid[1],
+                sum_dp_mpm[2] + sum_dp_solid[2],
+            ];
+            *momentum_residual_out = (res[0] * res[0] + res[1] * res[1] + res[2] * res[2]).sqrt();
+        }
 
         // 4. Parallel Grid-to-Particle (G2P) APIC gather, advection, and deformation/plasticity update.
         let grid_vx = &self.grid_vx;

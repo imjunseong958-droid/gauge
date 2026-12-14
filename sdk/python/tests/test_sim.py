@@ -9,11 +9,13 @@ from pathlib import Path
 
 import kpy
 from kpy.sim import (
+    build_articulation_request,
     build_fluid_request,
     build_fracture_request,
     build_inverse_design_request,
     build_ipc_request,
     build_mpm_request,
+    build_rod_request,
 )
 
 
@@ -70,6 +72,21 @@ class TestSimSpecs(unittest.TestCase):
         )
         self.assertEqual(inv_req["op"], "inverse_design")
         self.assertEqual(inv_req["physics"]["anchor_stiffness"], 50.0)
+
+        art_req = build_articulation_request(
+            urdf_xml="<robot name='r'/>",
+            target_q=[0.5],
+            frames=12,
+        )
+        self.assertEqual(art_req["solver"], "articulation")
+        self.assertEqual(art_req["target_q"], [0.5])
+
+        rod_req = build_rod_request(segments=8, pinned_nodes=(0,), frames=10)
+        self.assertEqual(rod_req["solver"], "cosserat_rod")
+        self.assertEqual(rod_req["segments"], 8)
+
+        urdf_geo = kpy.Geo.from_urdf("<robot name='r'/>", q=[0.2]).to_graph_spec()
+        self.assertEqual(urdf_geo["nodes"][0]["op"], "load_urdf")
 
     def test_sim_report_from_json(self) -> None:
         rep = kpy.SimReport.from_json(

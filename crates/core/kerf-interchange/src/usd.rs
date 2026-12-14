@@ -288,6 +288,159 @@ impl UsdXform {
     }
 }
 
+/// OpenUSD `UsdSkelSkeleton` prim (`uniform token[] joints`, `bindTransforms`, `restTransforms`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkeleton {
+    pub name: String,
+    /// Canonical USD hierarchical joint paths (e.g. `["root", "root/shoulder", "root/shoulder/elbow"]`).
+    pub joints: Vec<String>,
+    /// World-space bind transforms (`matrix4d`, row-vector convention).
+    pub bind_transforms: Vec<[[f64; 4]; 4]>,
+    /// Local rest transforms (`matrix4d`, row-vector convention).
+    pub rest_transforms: Vec<[[f64; 4]; 4]>,
+}
+
+impl UsdSkeleton {
+    /// Convert a unified [`kerf_geom::skel::Skeleton`] into an OpenUSD `UsdSkeleton`.
+    pub fn from_skeleton(skel: &kerf_geom::skel::Skeleton) -> Self {
+        let mut paths: Vec<String> = Vec::with_capacity(skel.joints.len());
+        for (i, j) in skel.joints.iter().enumerate() {
+            let ident = sanitize_ident(&j.name);
+            let p = match j.parent.and_then(|pi| paths.get(pi)) {
+                Some(parent_path) => format!("{parent_path}/{ident}"),
+                None => ident,
+            };
+            let _ = i;
+            paths.push(p);
+        }
+        let world_rest = skel.rest_world_poses();
+        let bind_transforms = world_rest
+            .iter()
+            .map(|se3| UsdTransform::matrix_from_se3(se3.trans, se3.rot.to_xyzw()))
+            .collect();
+        let rest_transforms = skel
+            .joints
+            .iter()
+            .map(|j| UsdTransform::matrix_from_se3(j.rest_local.trans, j.rest_local.rot.to_xyzw()))
+            .collect();
+        Self {
+            name: sanitize_ident(if skel.name.is_empty() {
+                "Skeleton"
+            } else {
+                &skel.name
+            }),
+            joints: paths,
+            bind_transforms,
+            rest_transforms,
+        }
+    }
+
+    /// Reconstruct a [`kerf_geom::skel::Skeleton`] from this `UsdSkeleton` (rest poses and
+    /// parent hierarchy preserved from hierarchical joint token paths).
+    pub fn to_skeleton(&self) -> kerf_geom::skel::Skeleton {
+        let mut skel = kerf_geom::skel::Skeleton::new(&self.name);
+        let mut path_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+        for (i, joint_path) in self.joints.iter().enumerate() {
+            let (parent, leaf_name) = match joint_path.rsplit_once('/') {
+                Some((parent_path, leaf)) => (path_to_idx.get(parent_path).copied(), leaf),
+                None => (None, joint_path.as_str()),
+            };
+            let rest_local = self
+                .rest_transforms
+                .get(i)
+                .map(|m| {
+                    let (t, q_xyzw, _) = UsdTransform::decompose_matrix4d(m);
+                    kerf_geom::lie::Se3::new(kerf_geom::lie::Quat::from_xyzw(q_xyzw), t)
+                })
+                .unwrap_or(kerf_geom::lie::Se3::IDENTITY);
+            let _ = skel.add_joint(kerf_geom::skel::JointSpec {
+                name: leaf_name.to_owned(),
+                parent,
+                rest_local,
+                joint_type: kerf_geom::skel::JointType::Spherical,
+                limits: None,
+                inertia: kerf_geom::skel::LinkInertia::default(),
+                collider: None,
+            });
+            path_to_idx.insert(joint_path.clone(), i);
+        }
+        skel
+    }
+}
+
+/// One time-sampled frame inside a [`UsdSkelAnimation`] (local joint TRS in USD conventions).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkelAnimSample {
+    pub time_code: f64,
+    pub translations: Vec<[f64; 3]>,
+    /// Joint local rotations in USD `quatf` `(w, x, y, z)` order.
+    pub rotations_wxyz: Vec<[f64; 4]>,
+    pub scales: Vec<[f64; 3]>,
+}
+
+/// OpenUSD `UsdSkelAnimation` prim holding time-sampled local joint transforms.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkelAnimation {
+    pub name: String,
+    pub joints: Vec<String>,
+    pub samples: Vec<UsdSkelAnimSample>,
+}
+
+impl UsdSkelAnimation {
+    /// Sample a trajectory of `(time_code, q)` generalized poses on `skel` into a
+    /// [`UsdSkelAnimation`].
+    pub fn from_trajectory(
+        name: impl Into<String>,
+        skel: &kerf_geom::skel::Skeleton,
+        frames: &[(f64, Vec<f64>)],
+    ) -> Self {
+        let usd_skel = UsdSkeleton::from_skeleton(skel);
+        let mut samples = Vec::with_capacity(frames.len());
+        for (time_code, q) in frames {
+            let mut translations = Vec::with_capacity(skel.joints.len());
+            let mut rotations_wxyz = Vec::with_capacity(skel.joints.len());
+            let mut scales = Vec::with_capacity(skel.joints.len());
+            let mut off = 0usize;
+            for j in &skel.joints {
+                let n = j.joint_type.dof_count();
+                let q_slice = if off + n <= q.len() {
+                    &q[off..off + n]
+                } else {
+                    &[]
+                };
+                off += n;
+                let local = j.rest_local.compose(&j.joint_type.local_motion(q_slice));
+                let r = local.rot.normalized();
+                translations.push(local.trans);
+                rotations_wxyz.push([r.w, r.x, r.y, r.z]);
+                scales.push([1.0, 1.0, 1.0]);
+            }
+            samples.push(UsdSkelAnimSample {
+                time_code: *time_code,
+                translations,
+                rotations_wxyz,
+                scales,
+            });
+        }
+        Self {
+            name: sanitize_ident(&name.into()),
+            joints: usd_skel.joints,
+            samples,
+        }
+    }
+}
+
+/// OpenUSD `UsdSkelRoot` container grouping a [`UsdSkeleton`], optional [`UsdSkelAnimation`],
+/// and bound [`UsdMesh`] prims.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsdSkelRoot {
+    pub name: String,
+    pub transform: UsdTransform,
+    pub skeleton: UsdSkeleton,
+    pub animation: Option<UsdSkelAnimation>,
+    pub meshes: Vec<UsdMesh>,
+}
+
 /// Any scene-graph prim inside a [`UsdStage`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum UsdPrim {
@@ -296,6 +449,7 @@ pub enum UsdPrim {
     Curves(UsdCurves),
     Camera(UsdCamera),
     Volume(UsdVolume),
+    SkelRoot(UsdSkelRoot),
 }
 
 /// Complete OpenUSD stage serialized to canonical ASCII `#usda 1.0`.
@@ -1162,6 +1316,139 @@ fn write_volume(out: &mut String, vol: &UsdVolume, parent_path: &str, depth: usi
     out.push_str("}\n");
 }
 
+fn write_token_array(out: &mut String, tokens: &[String]) {
+    out.push('[');
+    for (i, tok) in tokens.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        out.push_str(&escape_usd_string(tok));
+        out.push('"');
+    }
+    out.push(']');
+}
+
+fn write_matrix4d_array(out: &mut String, mats: &[[[f64; 4]; 4]]) {
+    out.push('[');
+    for (i, m) in mats.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_matrix4d(out, m);
+    }
+    out.push(']');
+}
+
+fn write_skel_root(out: &mut String, root: &UsdSkelRoot, parent_path: &str, depth: usize) {
+    let name = sanitize_ident(&root.name);
+    let root_path = format!("{parent_path}/{name}");
+    let skel_name = sanitize_ident(&root.skeleton.name);
+    let skel_path = format!("{root_path}/{skel_name}");
+
+    write_indent(out, depth);
+    let _ = writeln!(out, "def SkelRoot \"{name}\"");
+    write_indent(out, depth);
+    out.push_str("{\n");
+    write_transform(out, &root.transform, depth + 1);
+
+    // Child `Skeleton` prim
+    out.push('\n');
+    write_indent(out, depth + 1);
+    if root.animation.is_some() {
+        let _ = writeln!(out, "def Skeleton \"{skel_name}\" (");
+        write_indent(out, depth + 2);
+        out.push_str("prepend apiSchemas = [\"SkelBindingAPI\"]\n");
+        write_indent(out, depth + 1);
+        out.push_str(")\n");
+    } else {
+        let _ = writeln!(out, "def Skeleton \"{skel_name}\"");
+    }
+    write_indent(out, depth + 1);
+    out.push_str("{\n");
+    write_indent(out, depth + 2);
+    out.push_str("uniform token[] joints = ");
+    write_token_array(out, &root.skeleton.joints);
+    out.push('\n');
+    write_indent(out, depth + 2);
+    out.push_str("uniform matrix4d[] bindTransforms = ");
+    write_matrix4d_array(out, &root.skeleton.bind_transforms);
+    out.push('\n');
+    write_indent(out, depth + 2);
+    out.push_str("uniform matrix4d[] restTransforms = ");
+    write_matrix4d_array(out, &root.skeleton.rest_transforms);
+    out.push('\n');
+    if let Some(anim) = &root.animation {
+        let anim_name = sanitize_ident(&anim.name);
+        write_indent(out, depth + 2);
+        let _ = writeln!(out, "rel skel:animationSource = <{root_path}/{anim_name}>");
+    }
+    write_indent(out, depth + 1);
+    out.push_str("}\n");
+
+    // Optional child `SkelAnimation` prim
+    if let Some(anim) = &root.animation {
+        let anim_name = sanitize_ident(&anim.name);
+        out.push('\n');
+        write_indent(out, depth + 1);
+        let _ = writeln!(out, "def SkelAnimation \"{anim_name}\"");
+        write_indent(out, depth + 1);
+        out.push_str("{\n");
+        write_indent(out, depth + 2);
+        out.push_str("uniform token[] joints = ");
+        write_token_array(out, &anim.joints);
+        out.push('\n');
+
+        if !anim.samples.is_empty() {
+            write_indent(out, depth + 2);
+            out.push_str("float3[] translations.timeSamples = {\n");
+            for s in &anim.samples {
+                write_indent(out, depth + 3);
+                let _ = write!(out, "{}: ", fmt_f64(s.time_code));
+                write_vec3_array(out, &s.translations);
+                out.push_str(",\n");
+            }
+            write_indent(out, depth + 2);
+            out.push_str("}\n");
+
+            write_indent(out, depth + 2);
+            out.push_str("quatf[] rotations.timeSamples = {\n");
+            for s in &anim.samples {
+                write_indent(out, depth + 3);
+                let _ = write!(out, "{}: ", fmt_f64(s.time_code));
+                write_vec4_array(out, &s.rotations_wxyz);
+                out.push_str(",\n");
+            }
+            write_indent(out, depth + 2);
+            out.push_str("}\n");
+
+            write_indent(out, depth + 2);
+            out.push_str("half3[] scales.timeSamples = {\n");
+            for s in &anim.samples {
+                write_indent(out, depth + 3);
+                let _ = write!(out, "{}: ", fmt_f64(s.time_code));
+                write_vec3_array(out, &s.scales);
+                out.push_str(",\n");
+            }
+            write_indent(out, depth + 2);
+            out.push_str("}\n");
+        }
+
+        write_indent(out, depth + 1);
+        out.push_str("}\n");
+    }
+
+    // Bound child meshes (referencing `skel_path` via detail metadata if needed)
+    let _ = &skel_path;
+    for mesh in &root.meshes {
+        out.push('\n');
+        write_mesh(out, mesh, depth + 1);
+    }
+
+    write_indent(out, depth);
+    out.push_str("}\n");
+}
+
 fn write_prim(out: &mut String, prim: &UsdPrim, parent_path: &str, depth: usize) {
     match prim {
         UsdPrim::Xform(xf) => {
@@ -1195,6 +1482,7 @@ fn write_prim(out: &mut String, prim: &UsdPrim, parent_path: &str, depth: usize)
         UsdPrim::Curves(curves) => write_curves(out, curves, depth),
         UsdPrim::Camera(cam) => write_camera(out, cam, depth),
         UsdPrim::Volume(vol) => write_volume(out, vol, parent_path, depth),
+        UsdPrim::SkelRoot(root) => write_skel_root(out, root, parent_path, depth),
     }
 }
 
@@ -1911,4 +2199,330 @@ pub fn read_usda_volumes(text: &str) -> Result<Vec<UsdVolume>, InterchangeError>
         search = &after_q1[rb + 1..];
     }
     Ok(out)
+}
+
+fn parse_quoted_string_list(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while let Some((s, consumed)) = parse_quoted_after(rest) {
+        out.push(s);
+        rest = &rest[consumed..];
+    }
+    out
+}
+
+fn parse_matrix4d_array(inner: &str) -> Result<Vec<[[f64; 4]; 4]>, InterchangeError> {
+    let mut out = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != b'(' {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let end = find_matching_delim(bytes, pos, b'(', b')')
+            .ok_or_else(|| err_invalid("unterminated matrix4d in matrix4d[]"))?;
+        out.push(parse_matrix4d_literal(&inner[pos..=end])?);
+        pos = end + 1;
+    }
+    Ok(out)
+}
+
+type TupleTimeSamples<const N: usize> = Vec<(f64, Vec<[f64; N]>)>;
+
+fn parse_tuple_time_samples<const N: usize>(
+    block: &str,
+) -> Result<TupleTimeSamples<N>, InterchangeError> {
+    let mut out = Vec::new();
+    let bytes = block.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let rest = &block[pos..];
+        let Some(colon) = rest.find(':') else {
+            break;
+        };
+        let frame_str = rest[..colon].trim();
+        let frame = frame_str.parse::<f64>().map_err(|e| {
+            err_invalid(format!(
+                "invalid SkelAnimation timeSample `{frame_str}`: {e}"
+            ))
+        })?;
+        let after_colon = &rest[colon + 1..];
+        let Some(lb) = after_colon.find('[') else {
+            return Err(err_invalid(
+                "expected array `[...]` after SkelAnimation timeSample `:`",
+            ));
+        };
+        let rb = find_matching_delim(after_colon.as_bytes(), lb, b'[', b']')
+            .ok_or_else(|| err_invalid("unterminated array in SkelAnimation timeSamples"))?;
+        let vals = parse_tuple_list::<N>(&after_colon[lb + 1..rb])?;
+        out.push((frame, vals));
+        pos += colon + 1 + rb + 1;
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(out)
+}
+
+fn extract_bracket_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let idx = body.find(key)?;
+    let after = &body[idx + key.len()..];
+    let eq = after.find('=')?;
+    let val = &after[eq + 1..];
+    let lb = val.find('[')?;
+    let rb = find_matching_delim(val.as_bytes(), lb, b'[', b']')?;
+    Some(&val[lb + 1..rb])
+}
+
+fn extract_brace_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let idx = body.find(key)?;
+    let after = &body[idx + key.len()..];
+    let eq = after.find('=')?;
+    let val = &after[eq + 1..];
+    let lb = val.find('{')?;
+    let rb = find_matching_delim(val.as_bytes(), lb, b'{', b'}')?;
+    Some(&val[lb + 1..rb])
+}
+
+fn parse_skeleton_block(name: String, body: &str) -> Result<UsdSkeleton, InterchangeError> {
+    let joints = extract_bracket_field(body, "joints")
+        .map(parse_quoted_string_list)
+        .unwrap_or_default();
+    let bind_transforms = extract_bracket_field(body, "bindTransforms")
+        .map(parse_matrix4d_array)
+        .transpose()?
+        .unwrap_or_default();
+    let rest_transforms = extract_bracket_field(body, "restTransforms")
+        .map(parse_matrix4d_array)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(UsdSkeleton {
+        name,
+        joints,
+        bind_transforms,
+        rest_transforms,
+    })
+}
+
+fn parse_skel_anim_block(name: String, body: &str) -> Result<UsdSkelAnimation, InterchangeError> {
+    let joints = extract_bracket_field(body, "joints")
+        .map(parse_quoted_string_list)
+        .unwrap_or_default();
+    let trans_samples = extract_brace_field(body, "translations.timeSamples")
+        .map(parse_tuple_time_samples::<3>)
+        .transpose()?
+        .unwrap_or_default();
+    let rot_samples = extract_brace_field(body, "rotations.timeSamples")
+        .map(parse_tuple_time_samples::<4>)
+        .transpose()?
+        .unwrap_or_default();
+    let scale_samples = extract_brace_field(body, "scales.timeSamples")
+        .map(parse_tuple_time_samples::<3>)
+        .transpose()?
+        .unwrap_or_default();
+
+    let n_joints = joints.len();
+    let mut by_frame: BTreeMap<u64, UsdSkelAnimSample> = BTreeMap::new();
+    for (t, v) in trans_samples {
+        let entry = by_frame
+            .entry(t.to_bits())
+            .or_insert_with(|| UsdSkelAnimSample {
+                time_code: t,
+                translations: vec![[0.0; 3]; n_joints],
+                rotations_wxyz: vec![[1.0, 0.0, 0.0, 0.0]; n_joints],
+                scales: vec![[1.0, 1.0, 1.0]; n_joints],
+            });
+        entry.translations = v;
+    }
+    for (t, v) in rot_samples {
+        let entry = by_frame
+            .entry(t.to_bits())
+            .or_insert_with(|| UsdSkelAnimSample {
+                time_code: t,
+                translations: vec![[0.0; 3]; n_joints],
+                rotations_wxyz: vec![[1.0, 0.0, 0.0, 0.0]; n_joints],
+                scales: vec![[1.0, 1.0, 1.0]; n_joints],
+            });
+        entry.rotations_wxyz = v;
+    }
+    for (t, v) in scale_samples {
+        let entry = by_frame
+            .entry(t.to_bits())
+            .or_insert_with(|| UsdSkelAnimSample {
+                time_code: t,
+                translations: vec![[0.0; 3]; n_joints],
+                rotations_wxyz: vec![[1.0, 0.0, 0.0, 0.0]; n_joints],
+                scales: vec![[1.0, 1.0, 1.0]; n_joints],
+            });
+        entry.scales = v;
+    }
+
+    let mut samples: Vec<UsdSkelAnimSample> = by_frame.into_values().collect();
+    samples.sort_by(|a, b| a.time_code.total_cmp(&b.time_code));
+    Ok(UsdSkelAnimation {
+        name,
+        joints,
+        samples,
+    })
+}
+
+/// Extract all `def SkelRoot "..."` prims (with child `Skeleton`, optional `SkelAnimation`, and
+/// bound `Mesh` prims) from an ASCII `#usda 1.0` stage.
+pub fn read_usda_skel_roots(text: &str) -> Result<Vec<UsdSkelRoot>, InterchangeError> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("#usda 1.0") {
+        return Err(err_invalid("expected `#usda 1.0` header"));
+    }
+    let mut roots = Vec::new();
+    let mut search_pos = 0usize;
+    let needle = "def SkelRoot ";
+    while let Some(rel) = trimmed[search_pos..].find(needle) {
+        let start = search_pos + rel;
+        let rest = &trimmed[start..];
+        let Some((root_name, _)) = parse_quoted_after(rest) else {
+            return Err(err_invalid("missing quoted name after `def SkelRoot`"));
+        };
+        let Some(lb) = rest.find('{') else {
+            return Err(err_invalid(format!(
+                "missing `{{` for SkelRoot `{root_name}`"
+            )));
+        };
+        let rb = find_matching_delim(rest.as_bytes(), lb, b'{', b'}')
+            .ok_or_else(|| err_invalid(format!("unterminated SkelRoot `{root_name}`")))?;
+        let body = &rest[lb + 1..rb];
+
+        let mut skeleton: Option<UsdSkeleton> = None;
+        let mut animation: Option<UsdSkelAnimation> = None;
+        let mut meshes: Vec<UsdMesh> = Vec::new();
+
+        let mut cursor = 0usize;
+        while let Some(d_rel) = body[cursor..].find("def ") {
+            let d_start = cursor + d_rel;
+            let sub = &body[d_start..];
+            let Some(slb) = sub.find('{') else {
+                break;
+            };
+            let srb = find_matching_delim(sub.as_bytes(), slb, b'{', b'}')
+                .ok_or_else(|| err_invalid("unterminated child prim in SkelRoot"))?;
+            let header = &sub[..slb];
+            let child_body = &sub[slb + 1..srb];
+            if header.starts_with("def Skeleton ")
+                && let Some((name, _)) = parse_quoted_after(header)
+            {
+                skeleton = Some(parse_skeleton_block(name, child_body)?);
+            } else if header.starts_with("def SkelAnimation ")
+                && let Some((name, _)) = parse_quoted_after(header)
+            {
+                animation = Some(parse_skel_anim_block(name, child_body)?);
+            } else if header.starts_with("def Mesh ")
+                && let Some((name, _)) = parse_quoted_after(header)
+            {
+                let geo = parse_mesh_block(child_body)?;
+                meshes.push(UsdMesh::from_geo(name, geo));
+            }
+            cursor = d_start + srb + 1;
+        }
+
+        let skel = skeleton.ok_or_else(|| {
+            err_invalid(format!(
+                "SkelRoot `{root_name}` has no child `Skeleton` prim"
+            ))
+        })?;
+        roots.push(UsdSkelRoot {
+            name: root_name,
+            transform: UsdTransform::Identity,
+            skeleton: skel,
+            animation,
+            meshes,
+        });
+        search_pos = start + rb + 1;
+    }
+    Ok(roots)
+}
+
+#[cfg(test)]
+mod skel_tests {
+    use super::*;
+    use kerf_geom::lie::Se3;
+    use kerf_geom::skel::{JointSpec, JointType, LinkInertia, Skeleton};
+    use kerf_geom::sop::seed_box;
+
+    #[test]
+    fn usda_skel_root_roundtrips_skeleton_animation_and_mesh() {
+        let mut skel = Skeleton::new("ArmRig");
+        skel.add_joint(JointSpec {
+            name: "root".into(),
+            parent: None,
+            rest_local: Se3::IDENTITY,
+            joint_type: JointType::Fixed,
+            limits: None,
+            inertia: LinkInertia::default(),
+            collider: None,
+        })
+        .unwrap();
+        skel.add_joint(JointSpec {
+            name: "elbow".into(),
+            parent: Some(0),
+            rest_local: Se3::from_translation([0.0, 1.0, 0.0]),
+            joint_type: JointType::Revolute {
+                axis: [0.0, 0.0, 1.0],
+            },
+            limits: None,
+            inertia: LinkInertia::default(),
+            collider: None,
+        })
+        .unwrap();
+
+        let anim = UsdSkelAnimation::from_trajectory(
+            "ArmAnim",
+            &skel,
+            &[(0.0, vec![0.0]), (1.0, vec![0.5]), (2.0, vec![1.0])],
+        );
+        let mesh = UsdMesh::from_geo("ArmMesh", seed_box([0.2, 1.0, 0.2], [1, 1, 1]).unwrap());
+        let mut stage = UsdStage::new("World");
+        stage.fps = 24.0;
+        stage.children.push(UsdPrim::SkelRoot(UsdSkelRoot {
+            name: "Character".into(),
+            transform: UsdTransform::Identity,
+            skeleton: UsdSkeleton::from_skeleton(&skel),
+            animation: Some(anim.clone()),
+            meshes: vec![mesh],
+        }));
+
+        let text = write_usda(&stage);
+        assert!(text.contains("def SkelRoot \"Character\""));
+        assert!(text.contains("def Skeleton \"ArmRig\""));
+        assert!(text.contains("def SkelAnimation \"ArmAnim\""));
+
+        let parsed = read_usda_skel_roots(&text).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let root = &parsed[0];
+        assert_eq!(root.skeleton.joints, vec!["root", "root/elbow"]);
+        assert_eq!(root.skeleton.bind_transforms.len(), 2);
+        assert_eq!(root.skeleton.rest_transforms.len(), 2);
+        let p_anim = root.animation.as_ref().unwrap();
+        assert_eq!(p_anim.samples.len(), 3);
+        assert!((p_anim.samples[2].time_code - 2.0).abs() < 1e-12);
+        for k in 0..4 {
+            assert!(
+                (p_anim.samples[2].rotations_wxyz[1][k] - anim.samples[2].rotations_wxyz[1][k])
+                    .abs()
+                    < 1e-9
+            );
+        }
+        assert_eq!(root.meshes.len(), 1);
+        assert_eq!(root.meshes[0].geo.point_count(), 8);
+
+        let rebuilt = root.skeleton.to_skeleton();
+        assert_eq!(rebuilt.joints.len(), 2);
+        assert_eq!(rebuilt.joints[1].parent, Some(0));
+        assert!((rebuilt.joints[1].rest_local.trans[1] - 1.0).abs() < 1e-9);
+    }
 }

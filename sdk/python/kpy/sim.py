@@ -783,3 +783,195 @@ def simulate_mpm(
         spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
         return SimReport.from_json(_run_scene_json(spec_path, "sim"))
 
+
+def build_articulation_request(
+    *,
+    skeleton: dict[str, Any] | None = None,
+    urdf_xml: str | None = None,
+    geo: Geo | None = None,
+    initial_q: Sequence[float] = (),
+    target_q: Sequence[float] = (),
+    kp: float = 120.0,
+    kd: float = 18.0,
+    max_effort: float = 200.0,
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 8,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    ground_y: float | None = None,
+    usd_out: str | Path | None = None,
+    name: str = "articulation_sim",
+) -> dict[str, Any]:
+    """Compile a Featherstone ABA articulation / Active Ragdoll DOP request."""
+    if skeleton is None and urdf_xml is None:
+        raise ValueError("build_articulation_request requires either `skeleton` or `urdf_xml`")
+    req: dict[str, Any] = {
+        "op": "sim",
+        "solver": "articulation",
+        "name": str(name),
+        "initial_q": [float(v) for v in initial_q],
+        "target_q": [float(v) for v in target_q],
+        "kp": float(kp),
+        "kd": float(kd),
+        "max_effort": float(max_effort),
+        "frames": int(frames),
+        "fps": float(fps),
+        "substeps": int(substeps),
+        "gravity": _vec3(gravity),
+    }
+    if skeleton is not None:
+        req["skeleton"] = skeleton
+    if urdf_xml is not None:
+        req["urdf_xml"] = str(urdf_xml)
+    if geo is not None:
+        req["graph"] = geo.to_graph_spec()
+    if ground_y is not None:
+        req["ground_y"] = float(ground_y)
+    if usd_out is not None:
+        u_path = Path(usd_out).resolve()
+        u_path.parent.mkdir(parents=True, exist_ok=True)
+        req["usd_out"] = str(u_path)
+    return req
+
+
+def simulate_articulation(
+    *,
+    skeleton: dict[str, Any] | None = None,
+    urdf_xml: str | None = None,
+    geo: Geo | None = None,
+    initial_q: Sequence[float] = (),
+    target_q: Sequence[float] = (),
+    kp: float = 120.0,
+    kd: float = 18.0,
+    max_effort: float = 200.0,
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 8,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    ground_y: float | None = None,
+    usd_out: str | Path | None = None,
+    name: str = "articulation_sim",
+) -> SimReport:
+    """Run unified Featherstone ABA articulation / Active Ragdoll physics with `UsdSkel` export."""
+    req = build_articulation_request(
+        skeleton=skeleton,
+        urdf_xml=urdf_xml,
+        geo=geo,
+        initial_q=initial_q,
+        target_q=target_q,
+        kp=kp,
+        kd=kd,
+        max_effort=max_effort,
+        frames=frames,
+        fps=fps,
+        substeps=substeps,
+        gravity=gravity,
+        ground_y=ground_y,
+        usd_out=usd_out,
+        name=name,
+    )
+    with tempfile.TemporaryDirectory(prefix="kerf_art_") as tmp_s:
+        spec_path = Path(tmp_s) / "articulation.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+
+
+def build_rod_request(
+    *,
+    points: Sequence[Vec3] = (),
+    start: Vec3 = (0.0, 1.0, 0.0),
+    end: Vec3 = (1.0, 1.0, 0.0),
+    segments: int = 12,
+    radius: float = 0.015,
+    density: float = 0.4,
+    stretch_compliance: float = 1e-6,
+    bend_compliance: float = 2e-3,
+    twist_compliance: float = 4e-3,
+    pinned_nodes: Sequence[int] = (0,),
+    pinned_orientations: Sequence[int] = (),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 8,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    ground_y: float | None = None,
+    usd_out: str | Path | None = None,
+    name: str = "rod_sim",
+) -> dict[str, Any]:
+    """Compile a 1D Cosserat Elastic Rod DOP request."""
+    req: dict[str, Any] = {
+        "op": "sim",
+        "solver": "cosserat_rod",
+        "name": str(name),
+        "points": [_vec3(p) for p in points],
+        "start": _vec3(start),
+        "end": _vec3(end),
+        "segments": int(segments),
+        "radius": float(radius),
+        "density": float(density),
+        "stretch_compliance": float(stretch_compliance),
+        "bend_compliance": float(bend_compliance),
+        "twist_compliance": float(twist_compliance),
+        "pinned_nodes": [int(i) for i in pinned_nodes],
+        "pinned_orientations": [int(i) for i in pinned_orientations],
+        "frames": int(frames),
+        "fps": float(fps),
+        "substeps": int(substeps),
+        "gravity": _vec3(gravity),
+    }
+    if ground_y is not None:
+        req["ground_y"] = float(ground_y)
+    if usd_out is not None:
+        u_path = Path(usd_out).resolve()
+        u_path.parent.mkdir(parents=True, exist_ok=True)
+        req["usd_out"] = str(u_path)
+    return req
+
+
+def simulate_rod(
+    *,
+    points: Sequence[Vec3] = (),
+    start: Vec3 = (0.0, 1.0, 0.0),
+    end: Vec3 = (1.0, 1.0, 0.0),
+    segments: int = 12,
+    radius: float = 0.015,
+    density: float = 0.4,
+    stretch_compliance: float = 1e-6,
+    bend_compliance: float = 2e-3,
+    twist_compliance: float = 4e-3,
+    pinned_nodes: Sequence[int] = (0,),
+    pinned_orientations: Sequence[int] = (),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 8,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    ground_y: float | None = None,
+    usd_out: str | Path | None = None,
+    name: str = "rod_sim",
+) -> SimReport:
+    """Run 1D Cosserat Elastic Rod simulation in Rust with `UsdGeomBasisCurves` export."""
+    req = build_rod_request(
+        points=points,
+        start=start,
+        end=end,
+        segments=segments,
+        radius=radius,
+        density=density,
+        stretch_compliance=stretch_compliance,
+        bend_compliance=bend_compliance,
+        twist_compliance=twist_compliance,
+        pinned_nodes=pinned_nodes,
+        pinned_orientations=pinned_orientations,
+        frames=frames,
+        fps=fps,
+        substeps=substeps,
+        gravity=gravity,
+        ground_y=ground_y,
+        usd_out=usd_out,
+        name=name,
+    )
+    with tempfile.TemporaryDirectory(prefix="kerf_rod_") as tmp_s:
+        spec_path = Path(tmp_s) / "rod.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+
+

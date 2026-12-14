@@ -2018,3 +2018,46 @@ pub fn delete_by_group(geo: &GeoTable, group: &str, invert: bool) -> Result<GeoT
         .collect();
     geo.extract_prims(&kept)
 }
+
+/// Houdini KineFX-style proximity bone capture SOP: writes `"bone_indices"` and `"bone_weights"`
+/// point attributes on a clone of `geo` from `skeleton`'s rest bone segments.
+pub fn bone_capture_proximity(
+    geo: &GeoTable,
+    skeleton: &crate::skel::Skeleton,
+    falloff: f64,
+) -> Result<GeoTable, GeoError> {
+    geo.validate()?;
+    skeleton.validate()?;
+    let mut out = geo.clone();
+    skeleton.bind_geo_proximity(&mut out, falloff)?;
+    Ok(out)
+}
+
+/// Houdini KineFX-style Dual-Quaternion Skinning (DQS) deformation SOP: deforms `rest_geo` by
+/// `skeleton` at generalized pose `q`, optionally solving multi-end-effector DLS Full-Body IK
+/// targets first.
+pub fn bone_deform_dqs(
+    rest_geo: &GeoTable,
+    skeleton: &crate::skel::Skeleton,
+    q: &[f64],
+    ik_targets: &[crate::skel::IkTarget],
+    ik_iters: usize,
+) -> Result<(GeoTable, Vec<f64>, Option<crate::skel::IkReport>), GeoError> {
+    rest_geo.validate()?;
+    skeleton.validate()?;
+    let mut solved_q = if q.len() == skeleton.dof_count() {
+        q.to_vec()
+    } else {
+        let mut padded = skeleton.zero_q();
+        let n = padded.len().min(q.len());
+        padded[..n].copy_from_slice(&q[..n]);
+        padded
+    };
+    let report = if !ik_targets.is_empty() {
+        Some(skeleton.solve_ik_dls(ik_targets, &mut solved_q, ik_iters.max(1), 0.05, 1e-5)?)
+    } else {
+        None
+    };
+    let deformed = skeleton.skin_geo_dqs(rest_geo, &solved_q)?;
+    Ok((deformed, solved_q, report))
+}

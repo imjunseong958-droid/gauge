@@ -288,3 +288,84 @@ fn mpm_continuum_dop_simulates_liquid_and_reconstructs_watertight_usda_and_kvdb(
     let kvdb = kerf_interchange::kvdb::read_kvdb(&kvdb_bytes).unwrap();
     assert!(kvdb.get("density").unwrap().active_block_count() > 0);
 }
+
+#[test]
+fn articulation_urdf_dop_simulates_pd_arm_and_exports_usdskel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let urdf = r#"<?xml version="1.0"?>
+<robot name="demo_arm">
+  <link name="base">
+    <inertial><mass value="5.0"/><inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
+    <visual><geometry><box size="0.2 0.2 0.2"/></geometry></visual>
+  </link>
+  <link name="arm">
+    <inertial><origin xyz="0.5 0 0"/><mass value="1.5"/><inertia ixx="0.02" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/></inertial>
+    <visual><origin xyz="0.5 0 0"/><geometry><box size="1.0 0.08 0.08"/></geometry></visual>
+  </link>
+  <joint name="shoulder" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0 0.2 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="150" velocity="8"/>
+  </joint>
+</robot>"#;
+
+    let req_json = json!({
+        "op": "sim",
+        "solver": "articulation",
+        "name": "demo_arm",
+        "usd_out": "demo_arm.usda",
+        "urdf_xml": urdf,
+        "initial_q": [0.0],
+        "target_q": [0.9],
+        "kp": 160.0,
+        "kd": 24.0,
+        "max_effort": 150.0,
+        "frames": 18,
+        "fps": 24.0,
+        "substeps": 8
+    });
+    let req: SceneRequest = serde_json::from_value(req_json).unwrap();
+    let out = run_scene_request(&req, tmp.path()).unwrap();
+    let rep: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["solver"].as_str(), Some("articulation"));
+    assert_eq!(rep["piece_count"].as_u64(), Some(2));
+    assert!(rep["usd_bytes"].as_u64().unwrap() > 200);
+
+    let usda = std::fs::read_to_string(tmp.path().join("demo_arm.usda")).unwrap();
+    let roots = kerf_interchange::usd::read_usda_skel_roots(&usda).unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].skeleton.joints, vec!["base", "base/shoulder"]);
+    assert_eq!(roots[0].animation.as_ref().unwrap().samples.len(), 18);
+    assert_eq!(roots[0].meshes.len(), 1);
+}
+
+#[test]
+fn cosserat_rod_dop_simulates_hanging_cable_and_exports_basis_curves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let req_json = json!({
+        "op": "sim",
+        "solver": "cosserat_rod",
+        "name": "cable",
+        "usd_out": "cable.usda",
+        "start": [0.0, 1.0, 0.0],
+        "end": [1.0, 1.0, 0.0],
+        "segments": 10,
+        "pinned_nodes": [0],
+        "frames": 16,
+        "fps": 24.0,
+        "substeps": 8,
+        "ground_y": -0.5
+    });
+    let req: SceneRequest = serde_json::from_value(req_json).unwrap();
+    let out = run_scene_request(&req, tmp.path()).unwrap();
+    let rep: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rep["solver"].as_str(), Some("cosserat_rod"));
+    assert_eq!(rep["piece_count"].as_u64(), Some(11));
+    assert!(
+        rep["min_y"].as_f64().unwrap() < 0.85,
+        "cable tip should sag under gravity"
+    );
+    let usda = std::fs::read_to_string(tmp.path().join("cable.usda")).unwrap();
+    assert!(usda.contains("def BasisCurves \"cable\""));
+}

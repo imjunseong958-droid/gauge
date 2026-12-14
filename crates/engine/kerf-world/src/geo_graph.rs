@@ -265,6 +265,35 @@ pub enum GeoOp {
         #[serde(default)]
         invert: bool,
     },
+    BoneCaptureProximity {
+        input: String,
+        skeleton: kerf_geom::skel::Skeleton,
+        #[serde(default = "default_capture_falloff")]
+        falloff: f64,
+    },
+    BoneDeformDqs {
+        input: String,
+        skeleton: kerf_geom::skel::Skeleton,
+        #[serde(default)]
+        q: Vec<f64>,
+        #[serde(default)]
+        ik_targets: Vec<kerf_geom::skel::IkTarget>,
+        #[serde(default = "default_ik_iters")]
+        ik_iters: usize,
+    },
+    LoadUrdf {
+        urdf_xml: String,
+        #[serde(default)]
+        q: Vec<f64>,
+    },
+}
+
+fn default_capture_falloff() -> f64 {
+    0.15
+}
+
+fn default_ik_iters() -> usize {
+    40
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -688,6 +717,42 @@ pub fn eval_geo_graph(spec: &GeoGraphSpec) -> Result<GeoEvalResult> {
                 NodeValue::Geo(
                     sop::delete_by_group(g, group, *invert).map_err(|e| map_geo_err(id, e))?,
                 )
+            }
+            GeoOp::BoneCaptureProximity {
+                input,
+                skeleton,
+                falloff,
+            } => {
+                let g = require_geo(&values, id, input)?;
+                NodeValue::Geo(
+                    sop::bone_capture_proximity(g, skeleton, *falloff)
+                        .map_err(|e| map_geo_err(id, e))?,
+                )
+            }
+            GeoOp::BoneDeformDqs {
+                input,
+                skeleton,
+                q,
+                ik_targets,
+                ik_iters,
+            } => {
+                let g = require_geo(&values, id, input)?;
+                let (deformed, _, _) = sop::bone_deform_dqs(g, skeleton, q, ik_targets, *ik_iters)
+                    .map_err(|e| map_geo_err(id, e))?;
+                NodeValue::Geo(deformed)
+            }
+            GeoOp::LoadUrdf { urdf_xml, q } => {
+                let robot = kerf_interchange::urdf::read_urdf(urdf_xml)
+                    .map_err(|e| EngineError::msg(format!("geo node `{id}` URDF error: {e}")))?;
+                let geo = if q.is_empty() {
+                    robot.visual_geo
+                } else {
+                    robot
+                        .skeleton
+                        .skin_geo_dqs(&robot.visual_geo, q)
+                        .map_err(|e| map_geo_err(id, e))?
+                };
+                NodeValue::Geo(geo)
             }
         };
         values.insert(node.id.clone(), val);

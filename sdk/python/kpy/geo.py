@@ -579,3 +579,39 @@ class Geo:
         from .sim import simulate_mpm as _sim_mpm
 
         return _sim_mpm(self, **kwargs)
+
+    # ------------------------------------------------------------------ KineFX Rigging & URDF
+
+    @classmethod
+    def from_urdf(cls, urdf_xml: str, *, q: Sequence[float] = ()) -> Geo:
+        """Load a URDF robot XML string as a bound visual `Geo` posed at joint angles `q`."""
+        return cls("load_urdf", {"urdf_xml": str(urdf_xml), "q": [float(v) for v in q]})
+
+    def bone_capture_proximity(self, skeleton: dict[str, Any], *, falloff: float = 0.15) -> Geo:
+        """Bind vertices to `skeleton` via inverse-distance bone segment proximity weights."""
+        return Geo(
+            "bone_capture_proximity",
+            {"skeleton": skeleton, "falloff": float(falloff)},
+            {"input": self},
+        )
+
+    def bone_deform_dqs(
+        self,
+        skeleton: dict[str, Any],
+        *,
+        q: Sequence[float] = (),
+        ik_targets: Sequence[dict[str, Any]] = (),
+        ik_iters: int = 40,
+    ) -> Geo:
+        """Deform this captured `Geo` via PGA Dual-Quaternion Skinning (optionally solving DLS FBIK)."""
+        return Geo(
+            "bone_deform_dqs",
+            {
+                "skeleton": skeleton,
+                "q": [float(v) for v in q],
+                "ik_targets": list(ik_targets),
+                "ik_iters": int(ik_iters),
+            },
+            {"input": self},
+        )
+

@@ -16,6 +16,7 @@
 //! - `obstacle`: one-way contact of a soft surface with rigid shapes ([`SurfaceObstacle`]), a
 //!   position projection after each surface tick.
 
+pub mod articulation;
 pub mod avoid;
 pub mod cache;
 mod corot;
@@ -26,12 +27,17 @@ pub mod ipc;
 pub mod mpm;
 mod obstacle;
 pub mod port_hamiltonian;
+pub mod rod;
 pub mod solver;
 pub mod stl;
 pub mod surface;
 pub mod variational;
 pub mod world;
 
+pub use articulation::{
+    ArticulationConfig, ArticulationContactPatch, ArticulationState, JointActuator, SpatialMat,
+    SpatialVec,
+};
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::{SurfaceContactMode, SurfaceStepDrive, SurfaceTimeline, WorldTimeline};
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
@@ -53,6 +59,7 @@ pub use obstacle::SurfaceObstacle;
 pub use port_hamiltonian::{
     CoupledPhsWorld, CouplingPort, EnergyBalanceReport, PhsRigidBody, PortEndpoint,
 };
+pub use rod::{CosseratRod, CosseratRodConfig};
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 pub use stl::{
     evaluate_stl, smooth_max, smooth_min, solve_stl_velocity, StlEvaluation, StlFormula,

@@ -38,6 +38,7 @@ pub mod lie;
 pub mod linalg;
 pub mod mat4;
 pub mod place;
+pub mod skel;
 pub mod sop;
 pub mod space;
 pub mod vdb;

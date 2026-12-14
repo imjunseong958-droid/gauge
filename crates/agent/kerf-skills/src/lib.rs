@@ -31,6 +31,7 @@ pub fn bundled_skills() -> Vec<Skill> {
         include_str!("../../../../skills/speech-cleanup/SKILL.md"),
         include_str!("../../../../skills/target-length/SKILL.md"),
         include_str!("../../../../skills/wait-speedup/SKILL.md"),
+        include_str!("../../../../skills/music-production/SKILL.md"),
     ]
     .into_iter()
     .map(|content| {
@@ -242,6 +243,7 @@ mod tests {
                 "speech-cleanup",
                 "target-length",
                 "wait-speedup",
+                "music-production",
             ]
         );
         // A prompt indexes sixteen at most, and cuts an on-demand body off past its bound.

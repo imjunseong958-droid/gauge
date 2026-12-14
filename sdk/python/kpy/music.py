@@ -336,3 +336,321 @@ def refine_search(
     if current_target is not None:
         payload["current_target"] = current_target
     return _run_audio_json(payload, base_dir=base_dir)
+
+
+@dataclass(frozen=True)
+class PlacedMidiClip:
+    clip: MidiClip
+    start_beat: float = 0.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "start_beat": float(self.start_beat),
+            "clip": self.clip.to_spec(),
+        }
+
+
+@dataclass(frozen=True)
+class BusSend:
+    bus_id: str
+    level_db: float = -12.0
+    pre_fader: bool = False
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "bus_id": self.bus_id,
+            "level_db": float(self.level_db),
+            "pre_fader": bool(self.pre_fader),
+        }
+
+
+@dataclass(frozen=True)
+class DawTrack:
+    id: str
+    source: dict[str, Any]
+    name: str = ""
+    gain_db: float = 0.0
+    pan: float = 0.0
+    mute: bool = False
+    solo: bool = False
+    fx_chain: Sequence[FxStage | dict[str, Any]] = ()
+    bus: str | None = None
+    sends: Sequence[BusSend | dict[str, Any]] = ()
+
+    @classmethod
+    def instrument(
+        cls,
+        id: str,
+        plugin_id: str,
+        clips: Sequence[PlacedMidiClip | dict[str, Any]],
+        *,
+        name: str = "",
+        patch_path: str | Path | None = None,
+        params: Sequence[float] | None = None,
+        macro_deltas: Sequence[float] = (),
+        host_cmd: Sequence[str] | None = None,
+        gain_db: float = 0.0,
+        pan: float = 0.0,
+        mute: bool = False,
+        solo: bool = False,
+        fx_chain: Sequence[FxStage | dict[str, Any]] = (),
+        bus: str | None = None,
+        sends: Sequence[BusSend | dict[str, Any]] = (),
+    ) -> "DawTrack":
+        src: dict[str, Any] = {
+            "kind": "instrument",
+            "plugin_id": plugin_id,
+            "clips": [c.to_spec() if isinstance(c, PlacedMidiClip) else dict(c) for c in clips],
+            "macro_deltas": [float(d) for d in macro_deltas],
+        }
+        if patch_path is not None:
+            src["patch_path"] = str(patch_path)
+        if params is not None:
+            src["params"] = [float(p) for p in params]
+        if host_cmd is not None:
+            src["host_cmd"] = list(host_cmd)
+        return cls(
+            id=id,
+            name=name or id,
+            source=src,
+            gain_db=gain_db,
+            pan=pan,
+            mute=mute,
+            solo=solo,
+            fx_chain=fx_chain,
+            bus=bus,
+            sends=sends,
+        )
+
+    @classmethod
+    def audio_clip(
+        cls,
+        id: str,
+        wav_path: str | Path,
+        *,
+        start_beat: float = 0.0,
+        clip_gain_db: float = 0.0,
+        name: str = "",
+        gain_db: float = 0.0,
+        pan: float = 0.0,
+        mute: bool = False,
+        solo: bool = False,
+        fx_chain: Sequence[FxStage | dict[str, Any]] = (),
+        bus: str | None = None,
+        sends: Sequence[BusSend | dict[str, Any]] = (),
+    ) -> "DawTrack":
+        src: dict[str, Any] = {
+            "kind": "audio_clip",
+            "wav_path": str(wav_path),
+            "start_beat": float(start_beat),
+            "gain_db": float(clip_gain_db),
+        }
+        return cls(
+            id=id,
+            name=name or id,
+            source=src,
+            gain_db=gain_db,
+            pan=pan,
+            mute=mute,
+            solo=solo,
+            fx_chain=fx_chain,
+            bus=bus,
+            sends=sends,
+        )
+
+    @classmethod
+    def sfx(
+        cls,
+        id: str,
+        events: Sequence[Any],
+        *,
+        name: str = "",
+        gain_db: float = 0.0,
+        pan: float = 0.0,
+        mute: bool = False,
+        solo: bool = False,
+        fx_chain: Sequence[FxStage | dict[str, Any]] = (),
+        bus: str | None = None,
+        sends: Sequence[BusSend | dict[str, Any]] = (),
+    ) -> "DawTrack":
+        src: dict[str, Any] = {
+            "kind": "sfx",
+            "events": [ev.to_spec() if hasattr(ev, "to_spec") else dict(ev) for ev in events],
+        }
+        return cls(
+            id=id,
+            name=name or id,
+            source=src,
+            gain_db=gain_db,
+            pan=pan,
+            mute=mute,
+            solo=solo,
+            fx_chain=fx_chain,
+            bus=bus,
+            sends=sends,
+        )
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "id": self.id,
+            "name": self.name or self.id,
+            "source": dict(self.source),
+            "gain_db": float(self.gain_db),
+            "pan": float(self.pan),
+            "mute": bool(self.mute),
+            "solo": bool(self.solo),
+            "fx_chain": [s.to_spec() if isinstance(s, FxStage) else dict(s) for s in self.fx_chain],
+            "sends": [s.to_spec() if isinstance(s, BusSend) else dict(s) for s in self.sends],
+        }
+        if self.bus is not None:
+            spec["bus"] = self.bus
+        return spec
+
+
+@dataclass(frozen=True)
+class DawBus:
+    id: str
+    name: str = ""
+    gain_db: float = 0.0
+    pan: float = 0.0
+    fx_chain: Sequence[FxStage | dict[str, Any]] = ()
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "name": self.name or self.id,
+            "gain_db": float(self.gain_db),
+            "pan": float(self.pan),
+            "fx_chain": [s.to_spec() if isinstance(s, FxStage) else dict(s) for s in self.fx_chain],
+        }
+
+
+@dataclass(frozen=True)
+class DawProject:
+    name: str = ""
+    tempo_map: TempoMap = field(default_factory=TempoMap)
+    tracks: Sequence[DawTrack | dict[str, Any]] = ()
+    buses: Sequence[DawBus | dict[str, Any]] = ()
+    master_fx: Sequence[FxStage | dict[str, Any]] = ()
+    master_gain_db: float = 0.0
+    duration_beats: float | None = None
+    tail_sec: float = 0.75
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "name": self.name,
+            "tempo_map": self.tempo_map.to_spec(),
+            "tail_sec": float(self.tail_sec),
+            "tracks": [t.to_spec() if isinstance(t, DawTrack) else dict(t) for t in self.tracks],
+            "buses": [b.to_spec() if isinstance(b, DawBus) else dict(b) for b in self.buses],
+            "master_fx": [s.to_spec() if isinstance(s, FxStage) else dict(s) for s in self.master_fx],
+            "master_gain_db": float(self.master_gain_db),
+        }
+        if self.duration_beats is not None:
+            spec["duration_beats"] = float(self.duration_beats)
+        return spec
+
+
+def index_atlas(
+    out: str | Path,
+    dirs: Sequence[str | Path] = (),
+    *,
+    include_builtins: bool = True,
+    max_clusters: int = 16,
+    min_radius_eps: float = 0.12,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Incrementally index WAVs, `.kerfpatch` vaults, and built-ins into a persistent Sound Atlas."""
+    return _run_audio_json(
+        {
+            "op": "index_atlas",
+            "out": str(out),
+            "dirs": [str(d) for d in dirs],
+            "include_builtins": bool(include_builtins),
+            "max_clusters": int(max_clusters),
+            "min_radius_eps": float(min_radius_eps),
+        },
+        base_dir=base_dir,
+    )
+
+
+def list_archetypes(
+    index_path: str | Path,
+    *,
+    max_clusters: int = 16,
+    min_radius_eps: float = 0.12,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """List Level-0 epsilon-net Archetype cards from a persistent Sound Atlas index."""
+    return _run_audio_json(
+        {
+            "op": "list_archetypes",
+            "index_path": str(index_path),
+            "max_clusters": int(max_clusters),
+            "min_radius_eps": float(min_radius_eps),
+        },
+        base_dir=base_dir,
+    )
+
+
+def search_indexed_atlas(
+    index_path: str | Path,
+    *,
+    cluster_id: str | None = None,
+    max_clusters: int = 16,
+    min_radius_eps: float = 0.12,
+    include_tags: Sequence[str] = (),
+    exclude_tags: Sequence[str] = (),
+    target_fingerprint: dict[str, Any] | None = None,
+    mix_erb_mask: Sequence[float] | None = None,
+    backing_wav: str | Path | None = None,
+    target_wav: str | Path | None = None,
+    masking_weight: float = 0.45,
+    diversity_weight: float = 0.35,
+    top_k: int = 8,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Search a persistent Sound Atlas index (optionally scoped to one Level-0 archetype)."""
+    query: dict[str, Any] = {
+        "include_tags": list(include_tags),
+        "exclude_tags": list(exclude_tags),
+        "masking_weight": float(masking_weight),
+        "diversity_weight": float(diversity_weight),
+        "top_k": int(top_k),
+    }
+    if target_fingerprint is not None:
+        query["target_fingerprint"] = target_fingerprint
+    if mix_erb_mask is not None:
+        query["mix_erb_mask"] = [float(x) for x in mix_erb_mask]
+    payload: dict[str, Any] = {
+        "op": "search_indexed_atlas",
+        "index_path": str(index_path),
+        "max_clusters": int(max_clusters),
+        "min_radius_eps": float(min_radius_eps),
+        "query": query,
+    }
+    if cluster_id is not None:
+        payload["cluster_id"] = cluster_id
+    if backing_wav is not None:
+        payload["backing_wav"] = str(backing_wav)
+    if target_wav is not None:
+        payload["target_wav"] = str(target_wav)
+    return _run_audio_json(payload, base_dir=base_dir)
+
+
+def render_arrangement(
+    project: DawProject | dict[str, Any],
+    out: str | Path,
+    *,
+    stems_out: str | Path | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Render a multi-track DAW arrangement with buses, aux sends, PDC, and optional stem export."""
+    payload: dict[str, Any] = {
+        "op": "render_arrangement",
+        "project": project.to_spec() if isinstance(project, DawProject) else dict(project),
+        "out": str(out),
+    }
+    if stems_out is not None:
+        payload["stems_out"] = str(stems_out)
+    return _run_audio_json(payload, base_dir=base_dir)

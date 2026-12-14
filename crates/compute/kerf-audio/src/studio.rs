@@ -4,18 +4,20 @@
 //! Keeps a clean separation between:
 //! - Always-on procedural SFX (`op: "sfx_render"`) with zero external plugin exposure.
 //! - On-demand DAW/music operations (`scan_plugins`, `render_midi`, `extract_macros`,
-//!   `probe_fx`, `snap_patch`, `audio_contact_sheet`, `search_atlas`, `refine_search`).
+//!   `probe_fx`, `snap_patch`, `audio_contact_sheet`, `search_atlas`, `refine_search`,
+//!   `index_atlas`, `list_archetypes`, `search_indexed_atlas`, `render_arrangement`).
 
 use crate::atlas::{
     apply_stiff_macros, build_audio_contact_sheet, canonical_probe_midi, extract_fingerprint,
     extract_stiff_macros, probe_fx_operator, refine_query_by_choice, search_atlas,
     AcousticFingerprint, AtlasSearchQuery, AuditionCandidate, SoundAtlasEntry,
 };
+use crate::atlas_db::{build_archetype_clusters, cluster_members, SoundAtlasIndex};
+use crate::daw::{load_daw_plugin, render_daw_project, DawProject};
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
 use crate::midi::MidiClip;
 use crate::plugin::{
-    instantiate_builtin, render_midi_clip, scan_plugin_ecosystem, KerfPatch, PluginInstance,
-    PluginKind,
+    render_midi_clip, scan_plugin_ecosystem, KerfPatch, PluginInstance, PluginKind,
 };
 use crate::sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 use crate::{CHANNELS, RATE};
@@ -165,6 +167,55 @@ pub enum AudioStudioRequest {
         #[serde(default)]
         query: AtlasSearchQuery,
     },
+    /// Incrementally scan directories into a persistent on-disk Sound Atlas index and return
+    /// Level-0 $\varepsilon$-net Archetype clusters.
+    IndexAtlas {
+        #[serde(alias = "index_path")]
+        out: String,
+        #[serde(default)]
+        dirs: Vec<String>,
+        #[serde(default = "default_true")]
+        include_builtins: bool,
+        #[serde(default = "default_max_clusters")]
+        max_clusters: usize,
+        #[serde(default = "default_min_radius_eps")]
+        min_radius_eps: f64,
+    },
+    /// List Level-0 $\varepsilon$-net Archetype cards from a persistent Sound Atlas index
+    /// (compact Progressive Disclosure view).
+    ListArchetypes {
+        index_path: String,
+        #[serde(default = "default_max_clusters")]
+        max_clusters: usize,
+        #[serde(default = "default_min_radius_eps")]
+        min_radius_eps: f64,
+    },
+    /// Search a persistent Sound Atlas index (optionally scoped to a single `cluster_id`)
+    /// with optional live `backing_wav` masking and `target_wav` query.
+    SearchIndexedAtlas {
+        index_path: String,
+        #[serde(default)]
+        cluster_id: Option<String>,
+        #[serde(default = "default_max_clusters")]
+        max_clusters: usize,
+        #[serde(default = "default_min_radius_eps")]
+        min_radius_eps: f64,
+        #[serde(default)]
+        query: AtlasSearchQuery,
+        #[serde(default)]
+        backing_wav: Option<String>,
+        #[serde(default)]
+        target_wav: Option<String>,
+    },
+    /// Render a full multi-track [`DawProject`] with buses, aux sends, sample-accurate PDC,
+    /// optional stem export (`stems_out`), and master LUFS/true-peak/ERB diagnostics.
+    RenderArrangement {
+        project: DawProject,
+        #[serde(alias = "output_wav")]
+        out: String,
+        #[serde(default)]
+        stems_out: Option<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -190,6 +241,12 @@ fn default_alpha() -> f64 {
 }
 fn default_beta() -> f64 {
     0.3
+}
+fn default_max_clusters() -> usize {
+    16
+}
+fn default_min_radius_eps() -> f64 {
+    0.12
 }
 
 /// Execute an [`AudioStudioRequest`] resolving relative paths against `base_dir`.
@@ -460,6 +517,107 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 "hits": hits,
             }))
         }
+        AudioStudioRequest::IndexAtlas {
+            out,
+            dirs,
+            include_builtins,
+            max_clusters,
+            min_radius_eps,
+        } => {
+            let index_path = resolve_path(base_dir, out);
+            let mut idx = SoundAtlasIndex::load_or_empty(&index_path)?;
+            let search_dirs: Vec<PathBuf> =
+                dirs.iter().map(|d| resolve_path(base_dir, d)).collect();
+            let stats = idx.sync_dirs(&search_dirs, *include_builtins);
+            idx.save(&index_path)?;
+            let entries = idx.entries();
+            let archetypes = build_archetype_clusters(&entries, *max_clusters, *min_radius_eps);
+            Ok(json!({
+                "op": "index_atlas",
+                "index_path": index_path.to_string_lossy(),
+                "stats": stats,
+                "archetypes": archetypes,
+            }))
+        }
+        AudioStudioRequest::ListArchetypes {
+            index_path,
+            max_clusters,
+            min_radius_eps,
+        } => {
+            let path = resolve_path(base_dir, index_path);
+            let idx = SoundAtlasIndex::load_or_empty(&path)?;
+            let entries = idx.entries();
+            let archetypes = build_archetype_clusters(&entries, *max_clusters, *min_radius_eps);
+            Ok(json!({
+                "op": "list_archetypes",
+                "index_path": path.to_string_lossy(),
+                "total_entries": entries.len(),
+                "archetypes": archetypes,
+            }))
+        }
+        AudioStudioRequest::SearchIndexedAtlas {
+            index_path,
+            cluster_id,
+            max_clusters,
+            min_radius_eps,
+            query,
+            backing_wav,
+            target_wav,
+        } => {
+            let path = resolve_path(base_dir, index_path);
+            let idx = SoundAtlasIndex::load_or_empty(&path)?;
+            let all_entries = idx.entries();
+            let scoped_entries = if let Some(cid) = cluster_id {
+                cluster_members(&all_entries, *max_clusters, *min_radius_eps, cid)
+            } else {
+                all_entries
+            };
+            let mut q = query.clone();
+            if q.mix_erb_mask.is_none()
+                && let Some(b_path) = backing_wav
+            {
+                let pcm = read_wav(&resolve_path(base_dir, b_path))?;
+                q.mix_erb_mask = Some(extract_fingerprint(&pcm).erb_spectrum);
+            }
+            if q.target_fingerprint.is_none()
+                && let Some(t_path) = target_wav
+            {
+                let pcm = read_wav(&resolve_path(base_dir, t_path))?;
+                q.target_fingerprint = Some(extract_fingerprint(&pcm));
+            }
+            let hits = search_atlas(&scoped_entries, &q);
+            Ok(json!({
+                "op": "search_indexed_atlas",
+                "index_path": path.to_string_lossy(),
+                "cluster_id": cluster_id,
+                "candidate_pool_size": scoped_entries.len(),
+                "hits": hits,
+            }))
+        }
+        AudioStudioRequest::RenderArrangement {
+            project,
+            out,
+            stems_out,
+        } => {
+            let stems_dir = stems_out.as_deref().map(|s| resolve_path(base_dir, s));
+            let mix = render_daw_project(project, base_dir, stems_dir.as_deref())?;
+            let out_path = resolve_path(base_dir, out);
+            write_wav(&out_path, &mix.master_pcm)?;
+            Ok(json!({
+                "op": "render_arrangement",
+                "output_wav": out_path.to_string_lossy(),
+                "sample_rate": RATE,
+                "channels": CHANNELS,
+                "frames": mix.master_pcm.len() / CHANNELS,
+                "duration_sec": mix.duration_sec,
+                "rms_db": mix.rms_db,
+                "true_peak_db": mix.true_peak_db,
+                "lufs_est": mix.lufs_est,
+                "max_pdc_latency_samples": mix.max_pdc_latency_samples,
+                "mix_fingerprint": mix.mix_fingerprint,
+                "tracks": mix.tracks,
+            }))
+        }
     }
 }
 
@@ -501,19 +659,7 @@ fn load_plugin_instance(
     params: Option<&[f32]>,
     base_dir: &Path,
 ) -> Result<Box<dyn PluginInstance>, String> {
-    let mut inst = instantiate_builtin(plugin_id).ok_or_else(|| {
-        format!(
-            "plugin `{plugin_id}` is not a built-in DSP module; external CLAP/VST3 binaries run via the out-of-process plugin worker"
-        )
-    })?;
-    if let Some(ppath) = patch_path {
-        let patch = read_kerfpatch(&resolve_path(base_dir, ppath))?;
-        patch.restore_into(inst.as_mut())?;
-    }
-    if let Some(p) = params {
-        inst.set_all_params(p);
-    }
-    Ok(inst)
+    load_daw_plugin(plugin_id, patch_path, params, None, base_dir)
 }
 
 #[cfg(test)]
@@ -667,6 +813,177 @@ mod tests {
         assert_eq!(sheet_res["in_context"], true);
         assert_eq!(sheet_res["slots"].as_array().unwrap().len(), 2);
         assert!(dir.join("audition_sheet.wav").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_phase2_indexed_atlas_and_arrangement_pipeline() {
+        use crate::daw::{BusSend, DawBus, DawTrack, DawTrackSource, PlacedMidiClip};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kerf_audio_studio_phase2_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        // 1. Index built-in instruments into a persistent Sound Atlas file.
+        let idx_res = run_studio_request(
+            &AudioStudioRequest::IndexAtlas {
+                out: "atlas/sound_atlas.json".to_owned(),
+                dirs: Vec::new(),
+                include_builtins: true,
+                max_clusters: 8,
+                min_radius_eps: 0.05,
+            },
+            &dir,
+        )
+        .expect("index_atlas succeeds");
+        assert_eq!(idx_res["op"], "index_atlas");
+        assert!(dir.join("atlas/sound_atlas.json").is_file());
+        let archetypes = idx_res["archetypes"].as_array().expect("archetypes array");
+        assert!(!archetypes.is_empty());
+        let first_cluster_id = archetypes[0]["cluster_id"].as_str().unwrap().to_owned();
+
+        // 2. List archetypes from disk without re-scanning.
+        let list_res = run_studio_request(
+            &AudioStudioRequest::ListArchetypes {
+                index_path: "atlas/sound_atlas.json".to_owned(),
+                max_clusters: 8,
+                min_radius_eps: 0.05,
+            },
+            &dir,
+        )
+        .expect("list_archetypes succeeds");
+        assert_eq!(list_res["op"], "list_archetypes");
+        assert!(list_res["total_entries"].as_u64().unwrap() >= 3);
+
+        // 3. Render a multi-track DAW arrangement with instrument + SFX + aux tape bus + stems.
+        let chords = MidiClip {
+            name: "chords".to_owned(),
+            tempo_map: TempoMap::constant(120.0),
+            notes: vec![
+                MidiNote {
+                    beat: 0.0,
+                    duration_beats: 1.5,
+                    pitch: 53,
+                    velocity: 92,
+                    channel: 0,
+                },
+                MidiNote {
+                    beat: 0.0,
+                    duration_beats: 1.5,
+                    pitch: 60,
+                    velocity: 88,
+                    channel: 0,
+                },
+            ],
+            cc: Vec::new(),
+        };
+        let project = DawProject {
+            name: "phase2_demo".to_owned(),
+            tempo_map: TempoMap::constant(120.0),
+            duration_beats: Some(2.0),
+            tail_sec: 0.25,
+            tracks: vec![
+                DawTrack {
+                    id: "keys".to_owned(),
+                    name: "Felt Keys".to_owned(),
+                    source: DawTrackSource::Instrument {
+                        plugin_id: "builtin.felt_piano".to_owned(),
+                        patch_path: None,
+                        params: None,
+                        macro_deltas: Vec::new(),
+                        clips: vec![PlacedMidiClip {
+                            start_beat: 0.0,
+                            clip: chords,
+                        }],
+                        host_cmd: None,
+                    },
+                    gain_db: -2.0,
+                    pan: -0.15,
+                    mute: false,
+                    solo: false,
+                    fx_chain: Vec::new(),
+                    bus: None,
+                    sends: vec![BusSend {
+                        bus_id: "tape_aux".to_owned(),
+                        level_db: -10.0,
+                        pre_fader: false,
+                    }],
+                },
+                DawTrack {
+                    id: "riser".to_owned(),
+                    name: "Pre-Chorus Riser".to_owned(),
+                    source: DawTrackSource::Sfx {
+                        events: vec![SfxEvent::Riser {
+                            time: Time::ZERO,
+                            duration_sec: 0.6,
+                            start_hz: 150.0,
+                            end_hz: 1800.0,
+                            curve: 2.0,
+                            noise_mix: 0.35,
+                            stereo_spread: 0.4,
+                            gain: 0.65,
+                        }],
+                    },
+                    gain_db: -4.0,
+                    pan: 0.15,
+                    mute: false,
+                    solo: false,
+                    fx_chain: Vec::new(),
+                    bus: None,
+                    sends: Vec::new(),
+                },
+            ],
+            buses: vec![DawBus {
+                id: "tape_aux".to_owned(),
+                name: "Tape Return".to_owned(),
+                gain_db: -3.0,
+                pan: 0.0,
+                fx_chain: vec![FxStageSpec {
+                    plugin_id: "builtin.tape_channel".to_owned(),
+                    patch_path: None,
+                    params: Some(vec![0.45, 0.3, 0.55, 0.2, 0.15, 0.6]),
+                }],
+            }],
+            master_fx: Vec::new(),
+            master_gain_db: 0.0,
+        };
+
+        let mix_res = run_studio_request(
+            &AudioStudioRequest::RenderArrangement {
+                project,
+                out: "mix/master.wav".to_owned(),
+                stems_out: Some("mix/stems".to_owned()),
+            },
+            &dir,
+        )
+        .expect("render_arrangement succeeds");
+        assert_eq!(mix_res["op"], "render_arrangement");
+        assert!(dir.join("mix/master.wav").is_file());
+        assert!(dir.join("mix/stems/keys.wav").is_file());
+        assert!(dir.join("mix/stems/riser.wav").is_file());
+        assert!(mix_res["lufs_est"].as_f64().unwrap().is_finite());
+
+        // 4. Drill into a Level-0 archetype using the rendered mixdown as live backing ERB mask.
+        let search_res = run_studio_request(
+            &AudioStudioRequest::SearchIndexedAtlas {
+                index_path: "atlas/sound_atlas.json".to_owned(),
+                cluster_id: Some(first_cluster_id),
+                max_clusters: 8,
+                min_radius_eps: 0.05,
+                query: AtlasSearchQuery::default(),
+                backing_wav: Some("mix/master.wav".to_owned()),
+                target_wav: None,
+            },
+            &dir,
+        )
+        .expect("search_indexed_atlas succeeds");
+        assert_eq!(search_res["op"], "search_indexed_atlas");
+        assert!(search_res["candidate_pool_size"].as_u64().unwrap() >= 1);
+        assert!(!search_res["hits"].as_array().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

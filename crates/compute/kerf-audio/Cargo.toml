@@ -9,6 +9,7 @@ description = "A program's sound mixed in Rust: sample-accurate envelopes, the a
 [dependencies]
 base64.workspace = true
 kerf-model = { path = "../../core/kerf-model" }
+kerf-sidecar = { path = "../../core/kerf-sidecar" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 

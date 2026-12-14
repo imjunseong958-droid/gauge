@@ -1552,6 +1552,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../sdk/python/kpy/project.py"),
     ),
     (
+        "kpy/sim.py",
+        include_str!("../../../../sdk/python/kpy/sim.py"),
+    ),
+    (
         "kpy/solve.py",
         include_str!("../../../../sdk/python/kpy/solve.py"),
     ),

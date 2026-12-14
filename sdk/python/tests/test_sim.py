@@ -1,0 +1,81 @@
+"""Tests for Houdini-style DOP simulation Python SDK (`kpy.sim`)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+import kpy
+from kpy.sim import build_fracture_request, build_ipc_request
+
+
+class TestSimSpecs(unittest.TestCase):
+    def test_build_fracture_and_ipc_requests(self) -> None:
+        shards = kpy.Geo.box(size=(1.2, 1.2, 1.2)).voronoi_fracture(count=4, seed=3)
+        req = build_fracture_request(
+            shards,
+            frames=10,
+            glue_strength=80.0,
+            impulses=[kpy.ShardImpulse(point=(0.0, 0.0, 0.0), radius=2.0, impulse=(5000.0, 0.0, 0.0), frame=1)],
+        )
+        self.assertEqual(req["op"], "sim")
+        self.assertEqual(req["solver"], "rbd_fracture")
+        self.assertEqual(req["frames"], 10)
+        self.assertEqual(len(req["impulses"]), 1)
+
+        sheet = kpy.Geo.grid(1.2, 1.2, 4, 4).transform(translate=(0.0, 0.6, 0.0))
+        ipc_req = build_ipc_request(
+            sheet,
+            frames=6,
+            obstacles=[kpy.IpcSphere(center=(0.0, 0.0, 0.0), radius=0.45), kpy.IpcPlane(point=(0.0, -1.0, 0.0))],
+        )
+        self.assertEqual(ipc_req["solver"], "ipc_cloth")
+        self.assertEqual(len(ipc_req["obstacles"]), 2)
+
+    def test_sim_report_from_json(self) -> None:
+        rep = kpy.SimReport.from_json(
+            {
+                "solver": "rbd_fracture",
+                "frames": 12,
+                "fps": 24.0,
+                "piece_count": 5,
+                "initial_bonds": 7,
+                "intact_bonds": 2,
+                "broken_bonds": 5,
+                "break_events": [
+                    {"time_sec": 0.04, "piece_a": 0, "piece_b": 1, "anchor": [0.1, 0.2, 0.3], "impulse": 420.0}
+                ],
+                "min_y": -1.2,
+                "max_speed": 8.5,
+                "final_positions": [[0.0, -1.2, 0.0]],
+                "usd_out": "/tmp/shatter.usda",
+                "usd_bytes": 12345,
+            }
+        )
+        self.assertEqual(rep.broken_bonds, 5)
+        self.assertEqual(len(rep.break_events), 1)
+        self.assertEqual(rep.usd_out, Path("/tmp/shatter.usda"))
+
+
+@unittest.skipUnless(os.environ.get("KERF_BIN"), "set KERF_BIN to run live engine DOP sim tests")
+class TestSimLiveEngine(unittest.TestCase):
+    def test_geo_simulate_fracture_to_animated_usda(self) -> None:
+        shards = kpy.Geo.box(size=(1.0, 1.0, 1.0)).voronoi_fracture(count=4, seed=7)
+        with tempfile.TemporaryDirectory() as tmp_s:
+            usd_path = Path(tmp_s) / "shatter.usda"
+            rep = shards.simulate_fracture(
+                frames=8,
+                glue_strength=40.0,
+                impulses=[kpy.ShardImpulse(point=(0.0, 0.0, 0.0), radius=2.5, impulse=(9000.0, 1000.0, 0.0), frame=1)],
+                usd_out=usd_path,
+            )
+            self.assertEqual(rep.piece_count, 4)
+            self.assertGreaterEqual(rep.broken_bonds, 1)
+            self.assertTrue(usd_path.is_file())
+            self.assertIn("xformOp:transform.timeSamples", usd_path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -205,6 +205,7 @@ pub enum SceneRequest {
     Project(Box<crate::projection::ProjectSpec>),
     Vdtm(Box<crate::projection::VdtmSpec>),
     Geo(Box<crate::geo_graph::GeoRequest>),
+    Sim(Box<crate::sim_graph::SimRequest>),
 }
 
 /// Run a [`SceneRequest`] whose paths are from `base_dir`; the answer as one line of JSON.
@@ -223,6 +224,9 @@ pub fn run_scene_request(request: &SceneRequest, base_dir: &Path) -> Result<Stri
         }
         SceneRequest::Geo(spec) => {
             serde_json::to_string(&crate::geo_graph::run_geo_request(spec, base_dir)?)
+        }
+        SceneRequest::Sim(spec) => {
+            serde_json::to_string(&crate::sim_graph::run_sim_request(spec, base_dir)?)
         }
     };
     said.map_err(|e| EngineError::msg(format!("writing the answer: {e}")))

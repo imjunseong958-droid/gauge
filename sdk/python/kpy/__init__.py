@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import importlib
 
-_LAZY_SUBMODULES = frozenset({"posterior", "solve"})
+_LAZY_SUBMODULES = frozenset({"posterior", "sim", "solve"})
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # contract
@@ -24,6 +24,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FractureConstraint": (".geo", "FractureConstraint"),
     "Geo": (".geo", "Geo"),
     "GeoReport": (".geo", "GeoReport"),
+    # sim (Houdini-style DOPs: RBD Fracture + IPC Cloth -> animated OpenUSD)
+    "BreakEvent": (".sim", "BreakEvent"),
+    "IpcPlane": (".sim", "IpcPlane"),
+    "IpcSphere": (".sim", "IpcSphere"),
+    "ShardImpulse": (".sim", "ShardImpulse"),
+    "SimReport": (".sim", "SimReport"),
+    "simulate_fracture": (".sim", "simulate_fracture"),
+    "simulate_ipc": (".sim", "simulate_ipc"),
     # glb
     "GlbDocument": (".glb", "GlbDocument"),
     "Material": (".glb", "Material"),
@@ -80,6 +88,7 @@ __all__ = [
     "__version__",
     "engine_contract",
     "BLEND_MODES",
+    "BreakEvent",
     "CameraKey",
     "CLI_CONTRACT",
     "ClipRef",
@@ -90,6 +99,8 @@ __all__ = [
     "Geo",
     "GeoReport",
     "GlbDocument",
+    "IpcPlane",
+    "IpcSphere",
     "KERNEL_OPS",
     "Kernel",
     "KerfError",
@@ -97,7 +108,12 @@ __all__ = [
     "Project",
     "ProjectedTextures",
     "SE3",
+    "ShardImpulse",
+    "SimReport",
     "STDLIB_ALL",
+    "sim",
+    "simulate_fracture",
+    "simulate_ipc",
     "STDLIB_EFFECTS",
     "STDLIB_FX",
     "STDLIB_OPTICS",

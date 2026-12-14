@@ -192,8 +192,235 @@ impl Default for FoleyListener {
     }
 }
 
+use rayon::prelude::*;
+
+/// Geometry-driven or custom modal bank event (e.g. extracted from a 3D mesh's DEC
+/// `CotangentOperator` generalized eigenmodes $K \phi = \omega^2 M \phi$).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomModalImpact {
+    pub time: Time,
+    pub impulse: f64,
+    pub position: [f64; 3],
+    pub modes: Vec<ModalMode>,
+    pub pitch_scale: f64,
+}
+
+/// Precomputed 2-pole damped complex resonator ($z_{n+1} = z_n \cdot r e^{i\omega}$).
+#[derive(Clone, Copy)]
+struct ModalPhasor {
+    re: f64,
+    im: f64,
+    step_re: f64,
+    step_im: f64,
+}
+
+impl ModalPhasor {
+    #[inline]
+    fn new(freq_hz: f64, decay_rate: f64, gain: f64, phase: f64, inv_sr: f64) -> Self {
+        let r = (-decay_rate * inv_sr).exp();
+        let omega = std::f64::consts::TAU * freq_hz * inv_sr;
+        let (s_w, c_w) = omega.sin_cos();
+        let (s_p, c_p) = phase.sin_cos();
+        Self {
+            re: gain * c_p,
+            im: gain * s_p,
+            step_re: r * c_w,
+            step_im: r * s_w,
+        }
+    }
+
+    #[inline(always)]
+    fn next_sin(&mut self) -> f64 {
+        let out = self.im;
+        let next_re = self.re * self.step_re - self.im * self.step_im;
+        let next_im = self.re * self.step_im + self.im * self.step_re;
+        self.re = next_re;
+        self.im = next_im;
+        out
+    }
+}
+
+struct ModalImpactSpec<'a> {
+    ev_idx: usize,
+    start_sample: usize,
+    impulse: f64,
+    position: [f64; 3],
+    modes: &'a [ModalMode],
+    pitch_scale: f64,
+}
+
+fn render_modal_impact_slice(
+    spec: ModalImpactSpec<'_>,
+    total_frames: usize,
+    listener: FoleyListener,
+) -> Option<(usize, Vec<f32>)> {
+    let ModalImpactSpec {
+        ev_idx,
+        start_sample,
+        impulse,
+        position,
+        modes,
+        pitch_scale,
+    } = spec;
+    if !impulse.is_finite() || impulse <= 0.0 || start_sample >= total_frames || modes.is_empty() {
+        return None;
+    }
+    let inv_sr = 1.0 / f64::from(RATE);
+    let nyquist_guard = 0.45 * f64::from(RATE);
+    let ref_imp = listener.reference_impulse.max(1e-6);
+    let (pan_l, pan_r, atten) = spatial_gains(position, listener);
+    // Soft-saturated loudness mapping so huge fracture impulses stay musical.
+    let amp = (impulse / (impulse + ref_imp)).clamp(0.0, 1.0) * atten * 0.45;
+    let pitch = pitch_scale.clamp(0.25, 4.0);
+
+    let mut phasors = Vec::with_capacity(modes.len());
+    let mut min_decay = f64::INFINITY;
+    for (mi, m) in modes.iter().enumerate() {
+        let f = m.freq_hz * pitch;
+        if f.is_finite() && f > 1.0 && f < nyquist_guard && m.gain.is_finite() && m.gain != 0.0 {
+            let decay = m.decay_rate.max(0.5);
+            min_decay = min_decay.min(decay);
+            let phase = mi as f64 * 0.618;
+            phasors.push(ModalPhasor::new(f, decay, m.gain, phase, inv_sr));
+        }
+    }
+    if phasors.is_empty() {
+        return None;
+    }
+
+    // Synthesize until lowest-decay mode drops below -60 dB (max 1.5 s).
+    let tail_sec = (6.9 / min_decay.max(1.0)).min(1.5);
+    let n_samples = ((tail_sec * f64::from(RATE)).ceil() as usize).min(total_frames - start_sample);
+    if n_samples == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0.0f32; n_samples * CHANNELS];
+    let gain_l = (amp * pan_l) as f32;
+    let gain_r = (amp * pan_r) as f32;
+
+    // Short 4ms broadband impact transient using multiplicative exponential decay (zero exp/sample).
+    let click_samples = ((0.004 * f64::from(RATE)).ceil() as usize).min(n_samples);
+    let click_mul = (-inv_sr / 0.0012).exp();
+    let mut click_env = 0.35f64;
+    let mut noise_state = (ev_idx as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(start_sample as u64 ^ 0xbf58_476d_1ce4_e5b9);
+
+    for s in 0..n_samples {
+        let mut sample = 0.0;
+        for ph in &mut phasors {
+            sample += ph.next_sin();
+        }
+        if s < click_samples {
+            noise_state = noise_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let white = ((noise_state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+            sample += white * click_env;
+            click_env *= click_mul;
+        }
+        let val = sample as f32;
+        let idx = s * CHANNELS;
+        buf[idx] = val * gain_l;
+        buf[idx + 1] = val * gain_r;
+    }
+    Some((start_sample, buf))
+}
+
+fn render_foley_event(
+    ev_idx: usize,
+    ev: FoleyEvent,
+    total_frames: usize,
+    listener: FoleyListener,
+) -> Option<(usize, Vec<f32>)> {
+    let inv_sr = 1.0 / f64::from(RATE);
+    match ev {
+        FoleyEvent::Impact {
+            time,
+            impulse,
+            position,
+            material,
+            pitch_scale,
+        } => {
+            let start_sample = sample_of(time).max(0) as usize;
+            render_modal_impact_slice(
+                ModalImpactSpec {
+                    ev_idx,
+                    start_sample,
+                    impulse,
+                    position,
+                    modes: material.modes(),
+                    pitch_scale,
+                },
+                total_frames,
+                listener,
+            )
+        }
+        FoleyEvent::Friction {
+            time,
+            duration_sec: dur,
+            normal_force,
+            slip_speed,
+            position,
+            material,
+        } => {
+            if normal_force <= 0.0 || slip_speed <= 1e-4 || dur <= 0.0 {
+                return None;
+            }
+            let start_sample = sample_of(time).max(0) as usize;
+            if start_sample >= total_frames {
+                return None;
+            }
+            let n_samples =
+                ((dur * f64::from(RATE)).ceil() as usize).min(total_frames - start_sample);
+            if n_samples == 0 {
+                return None;
+            }
+            let (pan_l, pan_r, atten) = spatial_gains(position, listener);
+            let power =
+                (normal_force * slip_speed / (normal_force * slip_speed + 20.0)).clamp(0.0, 1.0);
+            let amp = 0.25 * power * atten;
+            let gain_l = (amp * pan_l) as f32;
+            let gain_r = (amp * pan_r) as f32;
+            let base_freq = material.modes()[0].freq_hz * (0.8 + 0.4 * slip_speed.min(3.0));
+
+            // 2-pole unit-circle phasors eliminate per-sample `sin()` for both envelope & carrier.
+            let mut env_ph = ModalPhasor::new(
+                0.5 * f64::from(RATE) / (n_samples.max(1) as f64),
+                0.0,
+                1.0,
+                0.0,
+                inv_sr,
+            );
+            let mut car_ph = ModalPhasor::new(base_freq, 0.0, 1.0, 0.0, inv_sr);
+
+            let mut lp = 0.0;
+            let mut noise_state = (ev_idx as u64).wrapping_add(0x517c_c1b7_2722_0a95);
+            let mut buf = vec![0.0f32; n_samples * CHANNELS];
+            for s in 0..n_samples {
+                let env = env_ph.next_sin().clamp(0.0, 1.0);
+                noise_state = noise_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let white = ((noise_state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+                lp = 0.85 * lp + 0.15 * white;
+                let mod_sig = lp * (0.6 + 0.4 * car_ph.next_sin());
+                let val = (env * mod_sig) as f32;
+                let idx = s * CHANNELS;
+                buf[idx] = val * gain_l;
+                buf[idx + 1] = val * gain_r;
+            }
+            Some((start_sample, buf))
+        }
+    }
+}
+
 /// Synthesize a deterministic 48 kHz interleaved stereo PCM buffer (`len == frames * 2`) of
 /// length `duration_sec` synchronized bit-accurately to every [`FoleyEvent`]'s `Time`.
+///
+/// Uses exact 2-pole complex phasor recurrences (zero per-sample `exp()`/`sin()`) and Rayon
+/// parallelism across events with deterministic ordered accumulation.
 pub fn synthesize_foley(
     events: &[FoleyEvent],
     duration_sec: f64,
@@ -201,117 +428,93 @@ pub fn synthesize_foley(
 ) -> Vec<f32> {
     let total_frames = ((duration_sec.max(0.0) * f64::from(RATE)).ceil() as usize).max(1);
     let mut out = vec![0.0f32; total_frames * CHANNELS];
-    let inv_sr = 1.0 / f64::from(RATE);
-    let ref_imp = listener.reference_impulse.max(1e-6);
 
-    for (ev_idx, ev) in events.iter().enumerate() {
-        match *ev {
-            FoleyEvent::Impact {
-                time,
-                impulse,
-                position,
-                material,
-                pitch_scale,
-            } => {
-                if !impulse.is_finite() || impulse <= 0.0 {
-                    continue;
-                }
-                let start_sample = sample_of(time).max(0) as usize;
-                if start_sample >= total_frames {
-                    continue;
-                }
-                let (pan_l, pan_r, atten) = spatial_gains(position, listener);
-                // Soft-saturated loudness mapping so huge fracture impulses stay musical.
-                let amp = (impulse / (impulse + ref_imp)).clamp(0.0, 1.0) * atten;
-                let pitch = pitch_scale.clamp(0.25, 4.0);
-                let modes = material.modes();
-                // Synthesize until lowest-decay mode drops below -60 dB (max 1.5 s).
-                let min_decay = modes
-                    .iter()
-                    .map(|m| m.decay_rate)
-                    .fold(f64::INFINITY, f64::min)
-                    .max(1.0);
-                let tail_sec = (6.9 / min_decay).min(1.5);
-                let n_samples =
-                    ((tail_sec * f64::from(RATE)).ceil() as usize).min(total_frames - start_sample);
+    let rendered: Vec<Option<(usize, Vec<f32>)>> = if events.len() >= 4 {
+        events
+            .par_iter()
+            .enumerate()
+            .map(|(i, &ev)| render_foley_event(i, ev, total_frames, listener))
+            .collect()
+    } else {
+        events
+            .iter()
+            .enumerate()
+            .map(|(i, &ev)| render_foley_event(i, ev, total_frames, listener))
+            .collect()
+    };
 
-                // Deterministic micro-transient click + damped modal sum.
-                let mut noise_state = (ev_idx as u64)
-                    .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                    .wrapping_add(start_sample as u64 ^ 0xbf58_476d_1ce4_e5b9);
-                for s in 0..n_samples {
-                    let t = s as f64 * inv_sr;
-                    let mut sample = 0.0;
-                    for (mi, m) in modes.iter().enumerate() {
-                        let f = m.freq_hz * pitch;
-                        if f < 0.45 * f64::from(RATE) {
-                            let phase = mi as f64 * 0.618;
-                            sample += m.gain
-                                * (-m.decay_rate * t).exp()
-                                * (std::f64::consts::TAU * f * t + phase).sin();
-                        }
-                    }
-                    // Short 4ms broadband impact transient for crisp physical onset.
-                    if t < 0.004 {
-                        noise_state = noise_state
-                            .wrapping_mul(6_364_136_223_846_793_005)
-                            .wrapping_add(1_442_695_040_888_963_407);
-                        let white = ((noise_state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
-                        sample += 0.35 * white * (-t / 0.0012).exp();
-                    }
-                    let val = (amp * sample * 0.45) as f32;
-                    let idx = (start_sample + s) * CHANNELS;
-                    out[idx] += val * pan_l as f32;
-                    out[idx + 1] += val * pan_r as f32;
-                }
-            }
-            FoleyEvent::Friction {
-                time,
-                duration_sec: dur,
-                normal_force,
-                slip_speed,
-                position,
-                material,
-            } => {
-                if normal_force <= 0.0 || slip_speed <= 1e-4 || dur <= 0.0 {
-                    continue;
-                }
-                let start_sample = sample_of(time).max(0) as usize;
-                if start_sample >= total_frames {
-                    continue;
-                }
-                let n_samples =
-                    ((dur * f64::from(RATE)).ceil() as usize).min(total_frames - start_sample);
-                let (pan_l, pan_r, atten) = spatial_gains(position, listener);
-                let power = (normal_force * slip_speed / (normal_force * slip_speed + 20.0))
-                    .clamp(0.0, 1.0);
-                let amp = 0.25 * power * atten;
-                let base_freq = material.modes()[0].freq_hz * (0.8 + 0.4 * slip_speed.min(3.0));
-                let mut lp = 0.0;
-                let mut noise_state = (ev_idx as u64).wrapping_add(0x517c_c1b7_2722_0a95);
-                for s in 0..n_samples {
-                    let env = {
-                        let u = s as f64 / (n_samples.max(1) as f64);
-                        (std::f64::consts::PI * u).sin().clamp(0.0, 1.0)
-                    };
-                    noise_state = noise_state
-                        .wrapping_mul(6_364_136_223_846_793_005)
-                        .wrapping_add(1_442_695_040_888_963_407);
-                    let white = ((noise_state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
-                    lp = 0.85 * lp + 0.15 * white;
-                    let t = s as f64 * inv_sr;
-                    let mod_sig =
-                        0.6 * lp + 0.4 * lp * (std::f64::consts::TAU * base_freq * t).sin();
-                    let val = (amp * env * mod_sig) as f32;
-                    let idx = (start_sample + s) * CHANNELS;
-                    out[idx] += val * pan_l as f32;
-                    out[idx + 1] += val * pan_r as f32;
-                }
-            }
+    for (start_sample, slice) in rendered.into_iter().flatten() {
+        let base = start_sample * CHANNELS;
+        for (dst, &src) in out[base..base + slice.len()].iter_mut().zip(&slice) {
+            *dst += src;
         }
     }
 
     // Soft-clip limiter prevents harsh digital wrap while keeping quiet impacts linear.
+    for s in &mut out {
+        *s = s.tanh();
+    }
+    out
+}
+
+/// Synthesize geometry-driven [`CustomModalImpact`] events (e.g. from DEC mesh eigenmodes) into a
+/// deterministic 48 kHz stereo PCM buffer using the same 2-pole complex phasor bank.
+pub fn synthesize_custom_modal_foley(
+    events: &[CustomModalImpact],
+    duration_sec: f64,
+    listener: FoleyListener,
+) -> Vec<f32> {
+    let total_frames = ((duration_sec.max(0.0) * f64::from(RATE)).ceil() as usize).max(1);
+    let mut out = vec![0.0f32; total_frames * CHANNELS];
+
+    let rendered: Vec<Option<(usize, Vec<f32>)>> = if events.len() >= 4 {
+        events
+            .par_iter()
+            .enumerate()
+            .map(|(i, ev)| {
+                let start = sample_of(ev.time).max(0) as usize;
+                render_modal_impact_slice(
+                    ModalImpactSpec {
+                        ev_idx: i,
+                        start_sample: start,
+                        impulse: ev.impulse,
+                        position: ev.position,
+                        modes: &ev.modes,
+                        pitch_scale: ev.pitch_scale,
+                    },
+                    total_frames,
+                    listener,
+                )
+            })
+            .collect()
+    } else {
+        events
+            .iter()
+            .enumerate()
+            .map(|(i, ev)| {
+                let start = sample_of(ev.time).max(0) as usize;
+                render_modal_impact_slice(
+                    ModalImpactSpec {
+                        ev_idx: i,
+                        start_sample: start,
+                        impulse: ev.impulse,
+                        position: ev.position,
+                        modes: &ev.modes,
+                        pitch_scale: ev.pitch_scale,
+                    },
+                    total_frames,
+                    listener,
+                )
+            })
+            .collect()
+    };
+
+    for (start_sample, slice) in rendered.into_iter().flatten() {
+        let base = start_sample * CHANNELS;
+        for (dst, &src) in out[base..base + slice.len()].iter_mut().zip(&slice) {
+            *dst += src;
+        }
+    }
     for s in &mut out {
         *s = s.tanh();
     }

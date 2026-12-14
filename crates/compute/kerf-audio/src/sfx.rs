@@ -228,7 +228,12 @@ impl Rng {
     }
 }
 
-/// Minimal state-variable filter (Chamberlin SVF) for clean time-varying sweeps without clicks.
+use rayon::prelude::*;
+
+const SFX_CONTROL_BLOCK: usize = 32;
+
+/// Minimal state-variable filter (Chamberlin SVF) supporting control-rate precomputed coefficients
+/// so zero `sin()` calls run inside per-sample DSP loops.
 #[derive(Default)]
 struct Svf {
     low: f64,
@@ -237,10 +242,15 @@ struct Svf {
 
 impl Svf {
     #[inline]
-    fn step(&mut self, input: f64, freq_hz: f64, q: f64, sr: f64) -> (f64, f64, f64) {
+    fn coeffs(freq_hz: f64, q: f64, sr: f64) -> (f64, f64) {
         let fc = freq_hz.clamp(20.0, 0.38 * sr);
         let f = (2.0 * (PI * fc / sr).sin()).min(1.2);
         let damp = (1.0 / q.max(0.5)).clamp(0.05, 2.0);
+        (f, damp)
+    }
+
+    #[inline(always)]
+    fn step_fast(&mut self, input: f64, f: f64, damp: f64) -> (f64, f64, f64) {
         let high = input - self.low - damp * self.band;
         self.band += f * high;
         self.low += f * self.band;
@@ -248,74 +258,138 @@ impl Svf {
     }
 }
 
-/// Synthesize a deterministic 48 kHz interleaved stereo PCM buffer (`len == frames * 2`) from
-/// procedural [`SfxEvent`]s synchronized bit-accurately to every event's [`Time`].
-pub fn synthesize_sfx(events: &[SfxEvent], duration_sec: f64, listener: FoleyListener) -> Vec<f32> {
+/// Unit-circle complex phasor with per-block renormalization and Chebyshev harmonic identities
+/// (zero per-sample `sin()`/`cos()` calls).
+#[derive(Clone, Copy)]
+struct UnitPhasor {
+    re: f64,
+    im: f64,
+}
+
+impl UnitPhasor {
+    #[inline]
+    fn new() -> Self {
+        Self { re: 1.0, im: 0.0 }
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, step_re: f64, step_im: f64) -> (f64, f64) {
+        let next_re = self.re * step_re - self.im * step_im;
+        let next_im = self.re * step_im + self.im * step_re;
+        self.re = next_re;
+        self.im = next_im;
+        (next_re, next_im)
+    }
+
+    #[inline]
+    fn renorm(&mut self) {
+        let n2 = self.re * self.re + self.im * self.im;
+        if n2 > 1e-12 {
+            let inv = 1.5 - 0.5 * n2;
+            self.re *= inv;
+            self.im *= inv;
+        } else {
+            self.re = 1.0;
+            self.im = 0.0;
+        }
+    }
+}
+
+/// Exact 4-harmonic band-limited saw stack computed from `(cos(theta), sin(theta))` via Chebyshev
+/// multiple-angle identities — zero `sin()` calls!
+#[inline(always)]
+fn harmonic_stack_chebyshev(c: f64, s: f64, h2_g: f64, h3_g: f64, h4_g: f64) -> f64 {
+    let s2 = 2.0 * s * c;
+    let c2 = 2.0 * c * c - 1.0;
+    let s3 = s * (2.0 * c2 + 1.0);
+    let s4 = 2.0 * s2 * c2;
+    (s + h2_g * s2 + h3_g * s3 + h4_g * s4) * 0.58
+}
+
+#[inline]
+fn harmonic_gains(freq: f64, sr: f64) -> (f64, f64, f64) {
+    let lim = 0.42 * sr;
+    (
+        if freq * 2.0 < lim { 0.45 } else { 0.0 },
+        if freq * 3.0 < lim { 0.25 } else { 0.0 },
+        if freq * 4.0 < lim { 0.14 } else { 0.0 },
+    )
+}
+
+fn render_sfx_event(
+    ev_idx: usize,
+    ev: &SfxEvent,
+    total_frames: usize,
+    listener: FoleyListener,
+) -> Option<(usize, Vec<f32>)> {
     let sr = f64::from(RATE);
     let inv_sr = 1.0 / sr;
-    let total_frames = ((duration_sec.max(0.0) * sr).ceil() as usize).max(1);
-    let mut out = vec![0.0f32; total_frames * CHANNELS];
+    let mut rng = Rng::new(
+        (ev_idx as u64)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            .wrapping_add(0x27d4_eb2f_1656_67c5),
+    );
 
-    for (ev_idx, ev) in events.iter().enumerate() {
-        let mut rng = Rng::new(
-            (ev_idx as u64)
-                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
-                .wrapping_add(0x27d4_eb2f_1656_67c5),
-        );
-        match *ev {
-            SfxEvent::Fire {
-                time,
-                duration_sec: dur,
-                intensity,
-                crackle_rate,
-                position,
-                gain,
-            } => {
-                if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
-                    continue;
-                }
-                let start = sample_of(time).max(0) as usize;
-                if start >= total_frames {
-                    continue;
-                }
-                let n = ((dur * sr).ceil() as usize).min(total_frames - start);
-                let (pan_l, pan_r, atten) = spatial_gains(position, listener);
-                let amp = gain.clamp(0.0, 2.0) * intensity.clamp(0.05, 1.5) * atten;
-                let crackle_prob = (crackle_rate.clamp(0.0, 400.0) * inv_sr).min(0.05);
+    match *ev {
+        SfxEvent::Fire {
+            time,
+            duration_sec: dur,
+            intensity,
+            crackle_rate,
+            position,
+            gain,
+        } => {
+            if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
+                return None;
+            }
+            let start = sample_of(time).max(0) as usize;
+            if start >= total_frames {
+                return None;
+            }
+            let n = ((dur * sr).ceil() as usize).min(total_frames - start);
+            if n == 0 {
+                return None;
+            }
+            let (pan_l, pan_r, atten) = spatial_gains(position, listener);
+            let amp = gain.clamp(0.0, 2.0) * intensity.clamp(0.05, 1.5) * atten;
+            let crackle_prob = (crackle_rate.clamp(0.0, 400.0) * inv_sr).min(0.05);
+            let crackle_decay = (-inv_sr / 0.0022).exp();
 
-                let mut rumble_lp = 0.0;
-                let mut roar_svf = Svf::default();
-                let mut crackle_env = 0.0;
-                let mut crackle_pan = 0.5;
-                let mut crackle_freq = 3200.0;
-                let mut crackle_phase = 0.0;
-                let mut mod_lp = 0.0;
-                let fade = ((0.03 * sr) as usize).min(n / 4).max(1);
+            let mut rumble_lp = 0.0;
+            let mut roar_svf = Svf::default();
+            let mut crackle_env = 0.0;
+            let mut crackle_pan = 0.5;
+            let mut crackle_ph = UnitPhasor::new();
+            let mut crackle_step = (1.0f64, 0.0f64);
+            let mut mod_lp: f64 = 0.0;
+            let fade = ((0.03 * sr) as usize).min(n / 4).max(1);
+            let mut buf = vec![0.0f32; n * CHANNELS];
 
-                for s in 0..n {
-                    let env = edge_envelope(s, n, fade);
+            let mut s = 0usize;
+            while s < n {
+                let block_end = (s + SFX_CONTROL_BLOCK).min(n);
+                let (roar_f, roar_d) = Svf::coeffs(280.0 + 380.0 * mod_lp.abs(), 1.4, sr);
+                for i in s..block_end {
+                    let env = edge_envelope(i, n, fade);
                     let w = rng.bipolar();
-                    // Slow convective modulation (4–10 Hz flicker).
                     mod_lp = 0.9985 * mod_lp + 0.0015 * rng.bipolar();
                     let flicker = (0.75 + 0.65 * mod_lp.abs()).clamp(0.35, 1.4);
 
-                    // Low flame rumble (< 130 Hz).
                     rumble_lp = 0.985 * rumble_lp + 0.015 * w;
-                    // Mid-band turbulent flame roar (250–700 Hz).
-                    let (_, roar, _) =
-                        roar_svf.step(rng.bipolar(), 280.0 + 380.0 * mod_lp.abs(), 1.4, sr);
+                    let (_, roar, _) = roar_svf.step_fast(rng.bipolar(), roar_f, roar_d);
 
-                    // Poisson crackle pop micro-transients.
                     if rng.unit() < crackle_prob {
                         crackle_env = (0.5 + 0.5 * rng.unit()).max(crackle_env);
                         crackle_pan = rng.unit();
-                        crackle_freq = 2200.0 + 5200.0 * rng.unit();
-                        crackle_phase = 0.0;
+                        let cf = 2200.0 + 5200.0 * rng.unit();
+                        let (sn, cs) = (TAU * cf * inv_sr).sin_cos();
+                        crackle_step = (cs, sn);
+                        crackle_ph = UnitPhasor::new();
                     }
                     let pop = if crackle_env > 1e-4 {
-                        crackle_phase += TAU * crackle_freq * inv_sr;
-                        let sig = crackle_env * (0.65 * crackle_phase.sin() + 0.35 * rng.bipolar());
-                        crackle_env *= (-inv_sr / 0.0022).exp();
+                        let (_, sn) = crackle_ph.advance(crackle_step.0, crackle_step.1);
+                        let sig = crackle_env * (0.65 * sn + 0.35 * rng.bipolar());
+                        crackle_env *= crackle_decay;
                         sig
                     } else {
                         0.0
@@ -324,248 +398,405 @@ pub fn synthesize_sfx(events: &[SfxEvent], duration_sec: f64, listener: FoleyLis
                     let base = (0.55 * rumble_lp * 3.2 + 0.35 * roar * 1.4) * flicker;
                     let l = amp * env * (base * pan_l + pop * 0.55 * (1.0 - crackle_pan * 0.6));
                     let r = amp * env * (base * pan_r + pop * 0.55 * (0.4 + crackle_pan * 0.6));
-                    let idx = (start + s) * CHANNELS;
-                    out[idx] += l as f32;
-                    out[idx + 1] += r as f32;
+                    let idx = i * CHANNELS;
+                    buf[idx] = l as f32;
+                    buf[idx + 1] = r as f32;
                 }
+                if crackle_env > 1e-4 {
+                    crackle_ph.renorm();
+                }
+                s = block_end;
             }
-            SfxEvent::Wind {
-                time,
-                duration_sec: dur,
-                speed,
-                gustiness,
-                position,
-                gain,
-            } => {
-                if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
-                    continue;
-                }
-                let start = sample_of(time).max(0) as usize;
-                if start >= total_frames {
-                    continue;
-                }
-                let n = ((dur * sr).ceil() as usize).min(total_frames - start);
-                let (pan_l, pan_r, atten) = spatial_gains(position, listener);
-                let amp = gain.clamp(0.0, 2.0) * speed.clamp(0.05, 1.5) * atten;
-                let gust_depth = gustiness.clamp(0.0, 1.0);
-                let mut svf_l = Svf::default();
-                let mut svf_r = Svf::default();
-                let mut gust_lp = 0.0;
-                let fade = ((0.06 * sr) as usize).min(n / 4).max(1);
+            Some((start, buf))
+        }
+        SfxEvent::Wind {
+            time,
+            duration_sec: dur,
+            speed,
+            gustiness,
+            position,
+            gain,
+        } => {
+            if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
+                return None;
+            }
+            let start = sample_of(time).max(0) as usize;
+            if start >= total_frames {
+                return None;
+            }
+            let n = ((dur * sr).ceil() as usize).min(total_frames - start);
+            if n == 0 {
+                return None;
+            }
+            let (pan_l, pan_r, atten) = spatial_gains(position, listener);
+            let spd = speed.clamp(0.05, 1.5);
+            let amp = gain.clamp(0.0, 2.0) * spd * atten * 0.45;
+            let gust_depth = gustiness.clamp(0.0, 1.0);
+            let mut svf_l = Svf::default();
+            let mut svf_r = Svf::default();
+            let mut gust_lp: f64 = 0.0;
+            let fade = ((0.06 * sr) as usize).min(n / 4).max(1);
+            let mut buf = vec![0.0f32; n * CHANNELS];
 
-                for s in 0..n {
-                    let t = s as f64 * inv_sr;
-                    let env = edge_envelope(s, n, fade);
+            let mut s = 0usize;
+            while s < n {
+                let block_end = (s + SFX_CONTROL_BLOCK).min(n);
+                let t_mid = (s + (block_end - s) / 2) as f64 * inv_sr;
+                let lfo = (TAU * 0.27 * t_mid).sin();
+                let gust_ctrl =
+                    1.0 + gust_depth * (0.45 * lfo + 0.8 * gust_lp.clamp(-0.6, 0.6));
+                let f_base = 180.0 + 750.0 * spd * gust_ctrl.clamp(0.3, 2.0);
+                let (fl, dl) = Svf::coeffs(f_base, 2.8, sr);
+                let (fr, dr) = Svf::coeffs(f_base * 1.18, 2.5, sr);
+                for i in s..block_end {
+                    let env = edge_envelope(i, n, fade);
                     gust_lp = 0.9994 * gust_lp + 0.0006 * rng.bipolar();
-                    let gust = 1.0
-                        + gust_depth
-                            * (0.45 * (TAU * 0.27 * t).sin() + 0.8 * gust_lp.clamp(-0.6, 0.6));
-                    let f_base = 180.0 + 750.0 * speed.clamp(0.0, 1.5) * gust.clamp(0.3, 2.0);
-                    let (_, bl, _) = svf_l.step(rng.bipolar(), f_base, 2.8, sr);
-                    let (_, br, _) = svf_r.step(rng.bipolar(), f_base * 1.18, 2.5, sr);
-                    let level = amp * env * gust.clamp(0.25, 1.8) * 0.45;
-                    let idx = (start + s) * CHANNELS;
-                    out[idx] += (level * bl * pan_l) as f32;
-                    out[idx + 1] += (level * br * pan_r) as f32;
+                    let gust = 1.0 + gust_depth * (0.45 * lfo + 0.8 * gust_lp.clamp(-0.6, 0.6));
+                    let (_, bl, _) = svf_l.step_fast(rng.bipolar(), fl, dl);
+                    let (_, br, _) = svf_r.step_fast(rng.bipolar(), fr, dr);
+                    let level = amp * env * gust.clamp(0.25, 1.8);
+                    let idx = i * CHANNELS;
+                    buf[idx] = (level * bl * pan_l) as f32;
+                    buf[idx + 1] = (level * br * pan_r) as f32;
                 }
+                s = block_end;
             }
-            SfxEvent::Riser {
-                time,
-                duration_sec: dur,
-                start_hz,
-                end_hz,
-                curve,
-                noise_mix,
-                stereo_spread,
-                gain,
-            } => {
-                if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
-                    continue;
-                }
-                let start = sample_of(time).max(0) as usize;
-                if start >= total_frames {
-                    continue;
-                }
-                let n = ((dur * sr).ceil() as usize).min(total_frames - start);
-                let f0 = start_hz.clamp(25.0, 12_000.0);
-                let f1 = end_hz.clamp(25.0, 16_000.0);
-                let exp = curve.clamp(0.4, 6.0);
-                let nmix = noise_mix.clamp(0.0, 1.0);
-                let spread = stereo_spread.clamp(0.0, 1.0);
-                let amp = gain.clamp(0.0, 2.0);
-
-                let mut phase_l = 0.0;
-                let mut phase_r = 0.0;
-                let mut svf_l = Svf::default();
-                let mut svf_r = Svf::default();
-                // Short 5ms tail fade right at the exact peak boundary to avoid DC pop.
-                let tail_fade = ((0.005 * sr) as usize).min(n / 8).max(1);
-
-                for s in 0..n {
-                    let u = s as f64 / (n.max(1) as f64);
-                    let shaped = u.powf(exp);
-                    let freq = f0 * (f1 / f0).powf(shaped);
-                    let detune = 1.0 + 0.012 * spread * (0.3 + 0.7 * shaped);
-                    phase_l = (phase_l + TAU * freq * inv_sr) % TAU;
-                    phase_r = (phase_r + TAU * (freq * detune) * inv_sr) % TAU;
-
-                    // Rich harmonic saw-like stack (1st + 2nd + 3rd harmonic) without aliasing.
-                    let tone_l = harmonic_stack(phase_l, freq, sr);
-                    let tone_r = harmonic_stack(phase_r, freq * detune, sr);
-
-                    let filter_hz = (250.0 + 8500.0 * shaped).min(0.36 * sr);
-                    let (_, nl, _) = svf_l.step(rng.bipolar(), filter_hz, 2.2 + 3.0 * shaped, sr);
-                    let (_, nr, _) =
-                        svf_r.step(rng.bipolar(), filter_hz * 1.06, 2.2 + 3.0 * shaped, sr);
-
-                    // Rising amplitude envelope peaking at u -> 1, with 5ms anti-click taper.
-                    let env = (0.04 + 0.96 * u.powf(1.5))
-                        * if s + tail_fade >= n {
-                            (n - s) as f64 / (tail_fade as f64)
-                        } else {
-                            1.0
-                        };
-                    let l = amp * env * ((1.0 - nmix) * tone_l * 0.55 + nmix * nl * 0.75);
-                    let r = amp * env * ((1.0 - nmix) * tone_r * 0.55 + nmix * nr * 0.75);
-                    let idx = (start + s) * CHANNELS;
-                    out[idx] += l as f32;
-                    out[idx + 1] += r as f32;
-                }
+            Some((start, buf))
+        }
+        SfxEvent::Riser {
+            time,
+            duration_sec: dur,
+            start_hz,
+            end_hz,
+            curve,
+            noise_mix,
+            stereo_spread,
+            gain,
+        } => {
+            if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
+                return None;
             }
-            SfxEvent::Downlifter {
-                time,
-                duration_sec: dur,
-                start_hz,
-                end_hz,
-                curve,
-                noise_mix,
-                gain,
-            } => {
-                if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
-                    continue;
-                }
-                let start = sample_of(time).max(0) as usize;
-                if start >= total_frames {
-                    continue;
-                }
-                let n = ((dur * sr).ceil() as usize).min(total_frames - start);
-                let f0 = start_hz.clamp(25.0, 16_000.0);
-                let f1 = end_hz.clamp(20.0, 12_000.0);
-                let exp = curve.clamp(0.4, 6.0);
-                let nmix = noise_mix.clamp(0.0, 1.0);
-                let amp = gain.clamp(0.0, 2.0);
-                let mut phase = 0.0;
-                let mut svf_l = Svf::default();
-                let mut svf_r = Svf::default();
-                let attack = ((0.008 * sr) as usize).min(n / 8).max(1);
-
-                for s in 0..n {
-                    let u = s as f64 / (n.max(1) as f64);
-                    let shaped = (1.0 - u).powf(exp);
-                    let freq = f1 * (f0 / f1).powf(shaped);
-                    phase = (phase + TAU * freq * inv_sr) % TAU;
-                    let tone = harmonic_stack(phase, freq, sr);
-                    let filter_hz = (180.0 + 7500.0 * shaped).min(0.36 * sr);
-                    let (_, nl, _) = svf_l.step(rng.bipolar(), filter_hz, 2.0, sr);
-                    let (_, nr, _) = svf_r.step(rng.bipolar(), filter_hz * 1.05, 2.0, sr);
-                    let env = (1.0 - u).powf(1.6)
-                        * if s < attack {
-                            s as f64 / (attack as f64)
-                        } else {
-                            1.0
-                        };
-                    let l = amp * env * ((1.0 - nmix) * tone * 0.55 + nmix * nl * 0.7);
-                    let r = amp * env * ((1.0 - nmix) * tone * 0.55 + nmix * nr * 0.7);
-                    let idx = (start + s) * CHANNELS;
-                    out[idx] += l as f32;
-                    out[idx + 1] += r as f32;
-                }
+            let start = sample_of(time).max(0) as usize;
+            if start >= total_frames {
+                return None;
             }
-            SfxEvent::Impact {
-                time,
-                sub_hz,
-                sub_end_hz,
-                decay_sec,
-                punch,
-                brightness,
-                gain,
-            } => {
-                if !decay_sec.is_finite() || decay_sec <= 0.0 || gain <= 0.0 {
-                    continue;
-                }
-                let start = sample_of(time).max(0) as usize;
-                if start >= total_frames {
-                    continue;
-                }
-                let n = ((decay_sec * sr).ceil() as usize).min(total_frames - start);
-                let f0 = sub_hz.clamp(30.0, 500.0);
-                let f1 = sub_end_hz.clamp(20.0, f0);
-                let drive = 1.0 + 3.5 * punch.clamp(0.0, 1.0);
-                let bright = brightness.clamp(0.0, 1.0);
-                let amp = gain.clamp(0.0, 2.0);
-                let mut phase = 0.0;
-                let mut svf_l = Svf::default();
-                let mut svf_r = Svf::default();
-
-                for s in 0..n {
-                    let t = s as f64 * inv_sr;
-                    let pitch_env = (-t / (0.14 * decay_sec).max(0.025)).exp();
-                    let freq = f1 + (f0 - f1) * pitch_env;
-                    phase += TAU * freq * inv_sr;
-                    let sub_env = (-t / (0.35 * decay_sec).max(0.05)).exp();
-                    let sub = (phase.sin() * drive).tanh() * sub_env * 0.8;
-
-                    let noise_env = (-t / (0.12 * decay_sec).max(0.015)).exp();
-                    let crack_hz = 400.0 + 4200.0 * (-t / 0.035).exp();
-                    let (_, nl, _) = svf_l.step(rng.bipolar(), crack_hz, 1.1, sr);
-                    let (_, nr, _) = svf_r.step(rng.bipolar(), crack_hz * 1.08, 1.1, sr);
-
-                    let l = amp * (sub + bright * nl * noise_env * 0.85);
-                    let r = amp * (sub + bright * nr * noise_env * 0.85);
-                    let idx = (start + s) * CHANNELS;
-                    out[idx] += l as f32;
-                    out[idx + 1] += r as f32;
-                }
+            let n = ((dur * sr).ceil() as usize).min(total_frames - start);
+            if n == 0 {
+                return None;
             }
-            SfxEvent::Whoosh {
-                time,
-                duration_sec: dur,
-                pan_from,
-                pan_to,
-                peak_hz,
-                width,
-                gain,
-            } => {
-                if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
-                    continue;
-                }
-                let start = sample_of(time).max(0) as usize;
-                if start >= total_frames {
-                    continue;
-                }
-                let n = ((dur * sr).ceil() as usize).min(total_frames - start);
-                let p0 = pan_from.clamp(-1.0, 1.0);
-                let p1 = pan_to.clamp(-1.0, 1.0);
-                let f_peak = peak_hz.clamp(120.0, 12_000.0);
-                let q = (1.0 / width.clamp(0.1, 2.0)).clamp(0.6, 8.0);
-                let amp = gain.clamp(0.0, 2.0);
-                let mut svf_l = Svf::default();
-                let mut svf_r = Svf::default();
+            let f0 = start_hz.clamp(25.0, 12_000.0);
+            let f1 = end_hz.clamp(25.0, 16_000.0);
+            let log_ratio = (f1 / f0).ln();
+            let exp = curve.clamp(0.4, 6.0);
+            let nmix = noise_mix.clamp(0.0, 1.0);
+            let tone_w = (1.0 - nmix) * 0.55;
+            let noise_w = nmix * 0.75;
+            let spread = stereo_spread.clamp(0.0, 1.0);
+            let amp = gain.clamp(0.0, 2.0);
+            let inv_n = 1.0 / (n.max(1) as f64);
 
-                for s in 0..n {
-                    let u = s as f64 / (n.max(1) as f64);
-                    // Smooth Hann-like arch peaking at midpoint.
-                    let arch = (PI * u).sin().powf(1.5);
-                    let fc = (0.18 * f_peak + 0.82 * f_peak * arch).clamp(60.0, 0.36 * sr);
-                    let (_, bl, _) = svf_l.step(rng.bipolar(), fc, q, sr);
-                    let (_, br, _) = svf_r.step(rng.bipolar(), fc * 1.04, q, sr);
-                    let pan = p0 + (p1 - p0) * u;
-                    let angle = 0.25 * PI * (pan + 1.0);
-                    let idx = (start + s) * CHANNELS;
-                    out[idx] += (amp * arch * bl * angle.cos() * 0.9) as f32;
-                    out[idx + 1] += (amp * arch * br * angle.sin() * 0.9) as f32;
+            let mut ph_l = UnitPhasor::new();
+            let mut ph_r = UnitPhasor::new();
+            let mut svf_l = Svf::default();
+            let mut svf_r = Svf::default();
+            let tail_fade = ((0.005 * sr) as usize).min(n / 8).max(1);
+            let mut buf = vec![0.0f32; n * CHANNELS];
+
+            let mut s = 0usize;
+            while s < n {
+                let block_end = (s + SFX_CONTROL_BLOCK).min(n);
+                let len = (block_end - s) as f64;
+                let u0 = s as f64 * inv_n;
+                let u1 = block_end as f64 * inv_n;
+                let u_mid = 0.5 * (u0 + u1);
+                let shaped = u_mid.powf(exp);
+                let freq = f0 * (log_ratio * shaped).exp();
+                let detune = 1.0 + 0.012 * spread * (0.3 + 0.7 * shaped);
+                let (sn_l, cs_l) = (TAU * freq * inv_sr).sin_cos();
+                let (sn_r, cs_r) = (TAU * freq * detune * inv_sr).sin_cos();
+                let (h2_l, h3_l, h4_l) = harmonic_gains(freq, sr);
+                let (h2_r, h3_r, h4_r) = harmonic_gains(freq * detune, sr);
+
+                let filter_hz = (250.0 + 8500.0 * shaped).min(0.36 * sr);
+                let q = 2.2 + 3.0 * shaped;
+                let (fl, dl) = Svf::coeffs(filter_hz, q, sr);
+                let (fr, dr) = Svf::coeffs(filter_hz * 1.06, q, sr);
+
+                let env0 = 0.04 + 0.96 * u0.powf(1.5);
+                let env1 = 0.04 + 0.96 * u1.powf(1.5);
+                let env_step = (env1 - env0) / len;
+                let mut env_base = env0;
+
+                for i in s..block_end {
+                    let (cl, sl) = ph_l.advance(cs_l, sn_l);
+                    let (cr, sr_v) = ph_r.advance(cs_r, sn_r);
+                    let tone_l = harmonic_stack_chebyshev(cl, sl, h2_l, h3_l, h4_l);
+                    let tone_r = harmonic_stack_chebyshev(cr, sr_v, h2_r, h3_r, h4_r);
+
+                    let (_, nl, _) = svf_l.step_fast(rng.bipolar(), fl, dl);
+                    let (_, nr, _) = svf_r.step_fast(rng.bipolar(), fr, dr);
+
+                    let taper = if i + tail_fade >= n {
+                        (n - i) as f64 / (tail_fade as f64)
+                    } else {
+                        1.0
+                    };
+                    let g = amp * env_base * taper;
+                    let idx = i * CHANNELS;
+                    buf[idx] = (g * (tone_w * tone_l + noise_w * nl)) as f32;
+                    buf[idx + 1] = (g * (tone_w * tone_r + noise_w * nr)) as f32;
+                    env_base += env_step;
                 }
+                ph_l.renorm();
+                ph_r.renorm();
+                s = block_end;
             }
+            Some((start, buf))
+        }
+        SfxEvent::Downlifter {
+            time,
+            duration_sec: dur,
+            start_hz,
+            end_hz,
+            curve,
+            noise_mix,
+            gain,
+        } => {
+            if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
+                return None;
+            }
+            let start = sample_of(time).max(0) as usize;
+            if start >= total_frames {
+                return None;
+            }
+            let n = ((dur * sr).ceil() as usize).min(total_frames - start);
+            if n == 0 {
+                return None;
+            }
+            let f0 = start_hz.clamp(25.0, 16_000.0);
+            let f1 = end_hz.clamp(20.0, 12_000.0);
+            let log_ratio = (f0 / f1).ln();
+            let exp = curve.clamp(0.4, 6.0);
+            let nmix = noise_mix.clamp(0.0, 1.0);
+            let tone_w = (1.0 - nmix) * 0.55;
+            let noise_w = nmix * 0.7;
+            let amp = gain.clamp(0.0, 2.0);
+            let inv_n = 1.0 / (n.max(1) as f64);
+
+            let mut ph = UnitPhasor::new();
+            let mut svf_l = Svf::default();
+            let mut svf_r = Svf::default();
+            let attack = ((0.008 * sr) as usize).min(n / 8).max(1);
+            let mut buf = vec![0.0f32; n * CHANNELS];
+
+            let mut s = 0usize;
+            while s < n {
+                let block_end = (s + SFX_CONTROL_BLOCK).min(n);
+                let len = (block_end - s) as f64;
+                let u0 = s as f64 * inv_n;
+                let u1 = block_end as f64 * inv_n;
+                let u_mid = 0.5 * (u0 + u1);
+                let shaped = (1.0 - u_mid).max(0.0).powf(exp);
+                let freq = f1 * (log_ratio * shaped).exp();
+                let (sn, cs) = (TAU * freq * inv_sr).sin_cos();
+                let (h2, h3, h4) = harmonic_gains(freq, sr);
+
+                let filter_hz = (180.0 + 7500.0 * shaped).min(0.36 * sr);
+                let (fl, dl) = Svf::coeffs(filter_hz, 2.0, sr);
+                let (fr, dr) = Svf::coeffs(filter_hz * 1.05, 2.0, sr);
+
+                let env0 = (1.0 - u0).max(0.0).powf(1.6);
+                let env1 = (1.0 - u1).max(0.0).powf(1.6);
+                let env_step = (env1 - env0) / len;
+                let mut env_base = env0;
+
+                for i in s..block_end {
+                    let (c, sn_v) = ph.advance(cs, sn);
+                    let tone = harmonic_stack_chebyshev(c, sn_v, h2, h3, h4);
+                    let (_, nl, _) = svf_l.step_fast(rng.bipolar(), fl, dl);
+                    let (_, nr, _) = svf_r.step_fast(rng.bipolar(), fr, dr);
+                    let atk = if i < attack {
+                        i as f64 / (attack as f64)
+                    } else {
+                        1.0
+                    };
+                    let g = amp * env_base * atk;
+                    let idx = i * CHANNELS;
+                    buf[idx] = (g * (tone_w * tone + noise_w * nl)) as f32;
+                    buf[idx + 1] = (g * (tone_w * tone + noise_w * nr)) as f32;
+                    env_base += env_step;
+                }
+                ph.renorm();
+                s = block_end;
+            }
+            Some((start, buf))
+        }
+        SfxEvent::Impact {
+            time,
+            sub_hz,
+            sub_end_hz,
+            decay_sec,
+            punch,
+            brightness,
+            gain,
+        } => {
+            if !decay_sec.is_finite() || decay_sec <= 0.0 || gain <= 0.0 {
+                return None;
+            }
+            let start = sample_of(time).max(0) as usize;
+            if start >= total_frames {
+                return None;
+            }
+            let n = ((decay_sec * sr).ceil() as usize).min(total_frames - start);
+            if n == 0 {
+                return None;
+            }
+            let f0 = sub_hz.clamp(30.0, 500.0);
+            let f1 = sub_end_hz.clamp(20.0, f0);
+            let drive = 1.0 + 3.5 * punch.clamp(0.0, 1.0);
+            let bright = brightness.clamp(0.0, 1.0);
+            let amp = gain.clamp(0.0, 2.0);
+
+            let pitch_mul = (-inv_sr / (0.14 * decay_sec).max(0.025)).exp();
+            let sub_mul = (-inv_sr / (0.35 * decay_sec).max(0.05)).exp();
+            let noise_mul = (-inv_sr / (0.12 * decay_sec).max(0.015)).exp();
+            let crack_mul = (-inv_sr / 0.035).exp();
+
+            let mut pitch_env = 1.0;
+            let mut sub_env = 1.0;
+            let mut noise_env = 1.0;
+            let mut crack_env = 1.0;
+            let mut ph = UnitPhasor::new();
+            let mut svf_l = Svf::default();
+            let mut svf_r = Svf::default();
+            let mut buf = vec![0.0f32; n * CHANNELS];
+
+            let mut s = 0usize;
+            while s < n {
+                let block_end = (s + SFX_CONTROL_BLOCK).min(n);
+                let freq = f1 + (f0 - f1) * pitch_env;
+                let (sn, cs) = (TAU * freq * inv_sr).sin_cos();
+                let crack_hz = 400.0 + 4200.0 * crack_env;
+                let (fl, dl) = Svf::coeffs(crack_hz, 1.1, sr);
+                let (fr, dr) = Svf::coeffs(crack_hz * 1.08, 1.1, sr);
+
+                for i in s..block_end {
+                    let (_, s_val) = ph.advance(cs, sn);
+                    let sub = (s_val * drive).tanh() * sub_env * 0.8;
+                    let (_, nl, _) = svf_l.step_fast(rng.bipolar(), fl, dl);
+                    let (_, nr, _) = svf_r.step_fast(rng.bipolar(), fr, dr);
+                    let n_scale = bright * noise_env * 0.85;
+                    let idx = i * CHANNELS;
+                    buf[idx] = (amp * (sub + n_scale * nl)) as f32;
+                    buf[idx + 1] = (amp * (sub + n_scale * nr)) as f32;
+                    pitch_env *= pitch_mul;
+                    sub_env *= sub_mul;
+                    noise_env *= noise_mul;
+                    crack_env *= crack_mul;
+                }
+                ph.renorm();
+                s = block_end;
+            }
+            Some((start, buf))
+        }
+        SfxEvent::Whoosh {
+            time,
+            duration_sec: dur,
+            pan_from,
+            pan_to,
+            peak_hz,
+            width,
+            gain,
+        } => {
+            if !dur.is_finite() || dur <= 0.0 || gain <= 0.0 {
+                return None;
+            }
+            let start = sample_of(time).max(0) as usize;
+            if start >= total_frames {
+                return None;
+            }
+            let n = ((dur * sr).ceil() as usize).min(total_frames - start);
+            if n == 0 {
+                return None;
+            }
+            let p0 = pan_from.clamp(-1.0, 1.0);
+            let p1 = pan_to.clamp(-1.0, 1.0);
+            let f_peak = peak_hz.clamp(120.0, 12_000.0);
+            let q = (1.0 / width.clamp(0.1, 2.0)).clamp(0.6, 8.0);
+            let amp = gain.clamp(0.0, 2.0) * 0.9;
+            let inv_n = 1.0 / (n.max(1) as f64);
+            let mut svf_l = Svf::default();
+            let mut svf_r = Svf::default();
+            let mut buf = vec![0.0f32; n * CHANNELS];
+
+            let mut s = 0usize;
+            while s < n {
+                let block_end = (s + SFX_CONTROL_BLOCK).min(n);
+                let len = (block_end - s) as f64;
+                let u0 = s as f64 * inv_n;
+                let u1 = block_end as f64 * inv_n;
+                let u_mid = 0.5 * (u0 + u1);
+                let arch0 = (PI * u0).sin().max(0.0).powf(1.5);
+                let arch1 = (PI * u1).sin().max(0.0).powf(1.5);
+                let arch_mid = (PI * u_mid).sin().max(0.0).powf(1.5);
+
+                let fc = (0.18 * f_peak + 0.82 * f_peak * arch_mid).clamp(60.0, 0.36 * sr);
+                let (fl, dl) = Svf::coeffs(fc, q, sr);
+                let (fr, dr) = Svf::coeffs(fc * 1.04, q, sr);
+
+                let ang0 = 0.25 * PI * (p0 + (p1 - p0) * u0 + 1.0);
+                let ang1 = 0.25 * PI * (p0 + (p1 - p0) * u1 + 1.0);
+                let gl0 = amp * arch0 * ang0.cos();
+                let gr0 = amp * arch0 * ang0.sin();
+                let gl_step = (amp * arch1 * ang1.cos() - gl0) / len;
+                let gr_step = (amp * arch1 * ang1.sin() - gr0) / len;
+                let (mut gl, mut gr) = (gl0, gr0);
+
+                for i in s..block_end {
+                    let (_, bl, _) = svf_l.step_fast(rng.bipolar(), fl, dl);
+                    let (_, br, _) = svf_r.step_fast(rng.bipolar(), fr, dr);
+                    let idx = i * CHANNELS;
+                    buf[idx] = (gl * bl) as f32;
+                    buf[idx + 1] = (gr * br) as f32;
+                    gl += gl_step;
+                    gr += gr_step;
+                }
+                s = block_end;
+            }
+            Some((start, buf))
+        }
+    }
+}
+
+/// Synthesize a deterministic 48 kHz interleaved stereo PCM buffer (`len == frames * 2`) from
+/// procedural [`SfxEvent`]s synchronized bit-accurately to every event's [`Time`].
+///
+/// Uses control-rate (`32`-sample) envelope/filter modulation, Chebyshev multiple-angle harmonic
+/// phasors (zero per-sample `powf`/`sin`/`cos`), and Rayon parallelism with deterministic ordered
+/// summation.
+pub fn synthesize_sfx(events: &[SfxEvent], duration_sec: f64, listener: FoleyListener) -> Vec<f32> {
+    let sr = f64::from(RATE);
+    let total_frames = ((duration_sec.max(0.0) * sr).ceil() as usize).max(1);
+    let mut out = vec![0.0f32; total_frames * CHANNELS];
+
+    let rendered: Vec<Option<(usize, Vec<f32>)>> = if events.len() >= 2 {
+        events
+            .par_iter()
+            .enumerate()
+            .map(|(i, ev)| render_sfx_event(i, ev, total_frames, listener))
+            .collect()
+    } else {
+        events
+            .iter()
+            .enumerate()
+            .map(|(i, ev)| render_sfx_event(i, ev, total_frames, listener))
+            .collect()
+    };
+
+    for (start, slice) in rendered.into_iter().flatten() {
+        let base = start * CHANNELS;
+        for (dst, &src) in out[base..base + slice.len()].iter_mut().zip(&slice) {
+            *dst += src;
         }
     }
 
@@ -643,21 +874,6 @@ pub fn decode_wav_pcm16_stereo(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> 
         }
     }
     Ok((sample_rate, out))
-}
-
-#[inline]
-fn harmonic_stack(phase: f64, freq: f64, sr: f64) -> f64 {
-    let mut sum = phase.sin();
-    if freq * 2.0 < 0.42 * sr {
-        sum += 0.45 * (2.0 * phase).sin();
-    }
-    if freq * 3.0 < 0.42 * sr {
-        sum += 0.25 * (3.0 * phase).sin();
-    }
-    if freq * 4.0 < 0.42 * sr {
-        sum += 0.14 * (4.0 * phase).sin();
-    }
-    sum * 0.58
 }
 
 #[inline]

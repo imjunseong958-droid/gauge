@@ -9,18 +9,21 @@
 
 use crate::atlas::{
     apply_stiff_macros, build_audio_contact_sheet, canonical_probe_midi, extract_fingerprint,
-    extract_stiff_macros, probe_fx_operator, refine_query_by_choice, search_atlas,
-    AcousticFingerprint, AtlasSearchQuery, AuditionCandidate, SoundAtlasEntry,
+    extract_stiff_macros, probe_fx_operator, refine_query_by_choice, refine_query_cutting_plane,
+    search_atlas, AcousticFingerprint, AtlasSearchQuery, AuditionCandidate, PreferencePolytope,
+    SoundAtlasEntry,
 };
-use crate::atlas_db::{build_archetype_clusters, cluster_members, SoundAtlasIndex};
+use crate::atlas_db::SoundAtlasIndex;
 use crate::daw::{load_daw_plugin, render_daw_project, DawProject};
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
 use crate::midi::MidiClip;
 use crate::plugin::{
-    render_midi_clip, scan_plugin_ecosystem, KerfPatch, PluginInstance, PluginKind,
+    process_fx_chunked, render_midi_clip, scan_plugin_ecosystem, KerfPatch, PluginInstance,
+    PluginKind, DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
 use crate::sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 use crate::{CHANNELS, RATE};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
@@ -152,10 +155,13 @@ pub enum AudioStudioRequest {
         #[serde(default)]
         target_wav: Option<String>,
     },
-    /// Cutting-plane triplet preference refinement after listening to an Audio Contact Sheet.
+    /// Cutting-plane preference refinement after listening to an Audio Contact Sheet.
+    /// When `polytope` is provided, uses persistent ACCPM analytic-center refinement across turns.
     RefineSearch {
         #[serde(default)]
         current_target: Option<AcousticFingerprint>,
+        #[serde(default)]
+        polytope: Option<PreferencePolytope>,
         entries: Vec<SoundAtlasEntry>,
         winner_id: String,
         #[serde(default)]
@@ -293,6 +299,10 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             tail_sec,
             out,
         } => {
+            let cached_patch = patch_path
+                .as_deref()
+                .map(|p| read_kerfpatch(&resolve_path(base_dir, p)))
+                .transpose()?;
             let mut inst = load_plugin_instance(
                 plugin_id,
                 patch_path.as_deref(),
@@ -300,8 +310,15 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 base_dir,
             )?;
             if !macro_deltas.is_empty() {
-                let basis = extract_stiff_macros(inst.as_mut(), macro_deltas.len(), 0.08);
-                apply_stiff_macros(inst.as_mut(), &basis, macro_deltas);
+                if let Some(basis) = cached_patch.as_ref().and_then(|p| p.stiff_macros.as_ref())
+                    && params.is_none()
+                    && basis.total_params == inst.param_count()
+                {
+                    apply_stiff_macros(inst.as_mut(), basis, macro_deltas);
+                } else {
+                    let basis = extract_stiff_macros(inst.as_mut(), macro_deltas.len(), 0.08);
+                    apply_stiff_macros(inst.as_mut(), &basis, macro_deltas);
+                }
             }
             let mut pcm = render_midi_clip(inst.as_mut(), clip, *tail_sec);
             for stage in fx_chain {
@@ -312,7 +329,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                     base_dir,
                 )?;
                 fx.reset();
-                fx.process(&[], &mut pcm);
+                process_fx_chunked(fx.as_mut(), &mut pcm, DEFAULT_PLUGIN_BLOCK_FRAMES);
             }
             let out_path = resolve_path(base_dir, out);
             write_wav(&out_path, &pcm)?;
@@ -408,36 +425,38 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 None
             };
 
-            let mut rendered: Vec<(String, String, Vec<f32>)> =
-                Vec::with_capacity(candidates.len().min(8));
-            for cand in candidates.iter().take(8) {
-                let pcm = if let Some(wav) = &cand.wav_path {
-                    read_wav(&resolve_path(base_dir, wav))?
-                } else if let Some(pid) = &cand.plugin_id {
-                    let mut inst = load_plugin_instance(
-                        pid,
-                        cand.patch_path.as_deref(),
-                        cand.params.as_deref(),
-                        base_dir,
-                    )?;
-                    render_midi_clip(inst.as_mut(), &probe_clip, 0.25)
-                } else if let Some(ppath) = &cand.patch_path {
-                    let patch = read_kerfpatch(&resolve_path(base_dir, ppath))?;
-                    let mut inst = load_plugin_instance(
-                        &patch.plugin_id,
-                        Some(ppath),
-                        cand.params.as_deref(),
-                        base_dir,
-                    )?;
-                    render_midi_clip(inst.as_mut(), &probe_clip, 0.25)
-                } else {
-                    return Err(format!(
-                        "candidate `{}` must specify `plugin_id`, `patch_path`, or `wav_path`",
-                        cand.id
-                    ));
-                };
-                rendered.push((cand.id.clone(), cand.name.clone(), pcm));
-            }
+            let slice = &candidates[..candidates.len().min(8)];
+            let rendered: Vec<(String, String, Vec<f32>)> = slice
+                .par_iter()
+                .map(|cand| -> Result<(String, String, Vec<f32>), String> {
+                    let pcm = if let Some(wav) = &cand.wav_path {
+                        read_wav(&resolve_path(base_dir, wav))?
+                    } else if let Some(pid) = &cand.plugin_id {
+                        let mut inst = load_plugin_instance(
+                            pid,
+                            cand.patch_path.as_deref(),
+                            cand.params.as_deref(),
+                            base_dir,
+                        )?;
+                        render_midi_clip(inst.as_mut(), &probe_clip, 0.25)
+                    } else if let Some(ppath) = &cand.patch_path {
+                        let patch = read_kerfpatch(&resolve_path(base_dir, ppath))?;
+                        let mut inst = load_plugin_instance(
+                            &patch.plugin_id,
+                            Some(ppath),
+                            cand.params.as_deref(),
+                            base_dir,
+                        )?;
+                        render_midi_clip(inst.as_mut(), &probe_clip, 0.25)
+                    } else {
+                        return Err(format!(
+                            "candidate `{}` must specify `plugin_id`, `patch_path`, or `wav_path`",
+                            cand.id
+                        ));
+                    };
+                    Ok((cand.id.clone(), cand.name.clone(), pcm))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
 
             let refs: Vec<AuditionCandidate<'_>> = rendered
                 .iter()
@@ -492,6 +511,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         }
         AudioStudioRequest::RefineSearch {
             current_target,
+            polytope,
             entries,
             winner_id,
             rejected_ids,
@@ -499,14 +519,19 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             beta,
             query,
         } => {
-            let refined = refine_query_by_choice(
-                current_target.as_ref(),
-                entries,
-                winner_id,
-                rejected_ids,
-                *alpha,
-                *beta,
-            )
+            let mut updated_polytope = polytope.clone();
+            let refined = if let Some(ref mut poly) = updated_polytope {
+                refine_query_cutting_plane(poly, entries, winner_id, rejected_ids)
+            } else {
+                refine_query_by_choice(
+                    current_target.as_ref(),
+                    entries,
+                    winner_id,
+                    rejected_ids,
+                    *alpha,
+                    *beta,
+                )
+            }
             .ok_or_else(|| format!("winner_id `{winner_id}` not found in entries"))?;
             let mut next_q = query.clone();
             next_q.target_fingerprint = Some(refined.clone());
@@ -514,6 +539,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             Ok(json!({
                 "op": "refine_search",
                 "refined_target": refined,
+                "polytope": updated_polytope,
                 "hits": hits,
             }))
         }
@@ -529,9 +555,10 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             let search_dirs: Vec<PathBuf> =
                 dirs.iter().map(|d| resolve_path(base_dir, d)).collect();
             let stats = idx.sync_dirs(&search_dirs, *include_builtins);
+            let archetypes = idx
+                .refresh_archetypes(*max_clusters, *min_radius_eps)
+                .to_vec();
             idx.save(&index_path)?;
-            let entries = idx.entries();
-            let archetypes = build_archetype_clusters(&entries, *max_clusters, *min_radius_eps);
             Ok(json!({
                 "op": "index_atlas",
                 "index_path": index_path.to_string_lossy(),
@@ -546,12 +573,11 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         } => {
             let path = resolve_path(base_dir, index_path);
             let idx = SoundAtlasIndex::load_or_empty(&path)?;
-            let entries = idx.entries();
-            let archetypes = build_archetype_clusters(&entries, *max_clusters, *min_radius_eps);
+            let archetypes = idx.cached_or_compute_archetypes(*max_clusters, *min_radius_eps);
             Ok(json!({
                 "op": "list_archetypes",
                 "index_path": path.to_string_lossy(),
-                "total_entries": entries.len(),
+                "total_entries": idx.records.len(),
                 "archetypes": archetypes,
             }))
         }
@@ -566,11 +592,10 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         } => {
             let path = resolve_path(base_dir, index_path);
             let idx = SoundAtlasIndex::load_or_empty(&path)?;
-            let all_entries = idx.entries();
             let scoped_entries = if let Some(cid) = cluster_id {
-                cluster_members(&all_entries, *max_clusters, *min_radius_eps, cid)
+                idx.cluster_entries(*max_clusters, *min_radius_eps, cid)
             } else {
-                all_entries
+                idx.entries()
             };
             let mut q = query.clone();
             if q.mix_erb_mask.is_none()
@@ -758,7 +783,7 @@ mod tests {
                     channel: 0,
                 },
             ],
-            cc: Vec::new(),
+            ..MidiClip::default()
         };
         let midi_res = run_studio_request(
             &AudioStudioRequest::RenderMidi {
@@ -879,7 +904,7 @@ mod tests {
                     channel: 0,
                 },
             ],
-            cc: Vec::new(),
+            ..MidiClip::default()
         };
         let project = DawProject {
             name: "phase2_demo".to_owned(),

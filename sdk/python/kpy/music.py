@@ -81,19 +81,118 @@ class MidiCC:
 
 
 @dataclass(frozen=True)
+class MidiPitchBend:
+    beat: float
+    value: float
+    channel: int = 0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {"beat": float(self.beat), "value": float(self.value), "channel": int(self.channel)}
+
+
+@dataclass(frozen=True)
+class MidiAftertouch:
+    beat: float
+    pressure: float
+    pitch: int | None = None
+    channel: int = 0
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "beat": float(self.beat),
+            "pressure": float(self.pressure),
+            "channel": int(self.channel),
+        }
+        if self.pitch is not None:
+            spec["pitch"] = int(self.pitch)
+        return spec
+
+
+@dataclass(frozen=True)
+class MidiProgramChange:
+    beat: float
+    program: int
+    bank_msb: int | None = None
+    bank_lsb: int | None = None
+    channel: int = 0
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "beat_thousandths": int(round(max(0.0, float(self.beat)) * 1000.0)),
+            "program": int(self.program),
+            "channel": int(self.channel),
+        }
+        if self.bank_msb is not None:
+            spec["bank_msb"] = int(self.bank_msb)
+        if self.bank_lsb is not None:
+            spec["bank_lsb"] = int(self.bank_lsb)
+        return spec
+
+
+@dataclass(frozen=True)
+class MidiNoteExpression:
+    beat: float
+    pitch: int
+    channel: int = 0
+    tuning_semitones: float = 0.0
+    brightness: float = 0.5
+    pressure: float = 0.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "beat": float(self.beat),
+            "pitch": int(self.pitch),
+            "channel": int(self.channel),
+            "tuning_semitones": float(self.tuning_semitones),
+            "brightness": float(self.brightness),
+            "pressure": float(self.pressure),
+        }
+
+
+@dataclass(frozen=True)
+class MidiParamAutomation:
+    beat: float
+    param_index: int
+    value: float
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "beat": float(self.beat),
+            "param_index": int(self.param_index),
+            "value": float(self.value),
+        }
+
+
+@dataclass(frozen=True)
 class MidiClip:
     name: str = ""
     tempo_map: TempoMap = field(default_factory=TempoMap)
     notes: Sequence[MidiNote] = ()
     cc: Sequence[MidiCC] = ()
+    pitch_bends: Sequence[MidiPitchBend] = ()
+    aftertouch: Sequence[MidiAftertouch] = ()
+    program_changes: Sequence[MidiProgramChange] = ()
+    note_expressions: Sequence[MidiNoteExpression] = ()
+    param_automation: Sequence[MidiParamAutomation] = ()
 
     def to_spec(self) -> dict[str, Any]:
-        return {
+        spec: dict[str, Any] = {
             "name": self.name,
             "tempo_map": self.tempo_map.to_spec(),
             "notes": [n.to_spec() for n in self.notes],
             "cc": [c.to_spec() for c in self.cc],
         }
+        if self.pitch_bends:
+            spec["pitch_bends"] = [p.to_spec() for p in self.pitch_bends]
+        if self.aftertouch:
+            spec["aftertouch"] = [a.to_spec() for a in self.aftertouch]
+        if self.program_changes:
+            spec["program_changes"] = [p.to_spec() for p in self.program_changes]
+        if self.note_expressions:
+            spec["note_expressions"] = [e.to_spec() for e in self.note_expressions]
+        if self.param_automation:
+            spec["param_automation"] = [p.to_spec() for p in self.param_automation]
+        return spec
 
 
 @dataclass(frozen=True)
@@ -318,12 +417,13 @@ def refine_search(
     rejected_ids: Sequence[str] = (),
     *,
     current_target: dict[str, Any] | None = None,
+    polytope: dict[str, Any] | None = None,
     alpha: float = 0.7,
     beta: float = 0.3,
     query: dict[str, Any] | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Apply cutting-plane triplet preference update after auditioning an Audio Contact Sheet."""
+    """Apply cutting-plane (Rocchio or persistent ACCPM polytope) preference update."""
     payload: dict[str, Any] = {
         "op": "refine_search",
         "entries": list(entries),
@@ -335,6 +435,8 @@ def refine_search(
     }
     if current_target is not None:
         payload["current_target"] = current_target
+    if polytope is not None:
+        payload["polytope"] = polytope
     return _run_audio_json(payload, base_dir=base_dir)
 
 

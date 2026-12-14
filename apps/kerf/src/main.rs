@@ -924,7 +924,6 @@ fn run() -> Result<()> {
             api_key: llm.api_key.clone(),
             base_url: llm.base_url.clone(),
             model: llm.model.clone(),
-            hosted: false,
         },
     );
     let mut session = AgentSession::new(AgentSessionOptions {

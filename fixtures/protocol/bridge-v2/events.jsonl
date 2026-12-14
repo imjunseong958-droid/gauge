@@ -55,12 +55,6 @@
 {"codec":null,"jobId":"render-18eae86a5c33e398-5","name":"Master","path":null,"progress":0.0,"quality":null,"status":"cancelled","type":"export"}
 {"jobs":[{"codec":"prores_hq","error":"the disk is full","jobId":"render-18eae86a5c33e398-1","name":"Final cut","outputPath":"/work/film/deliveries/Final cut.mov","progress":0.4,"quality":"master","sequence":"s1","status":"failed"}],"type":"render_queue"}
 {"jobs":[{"codec":"h264","jobId":"render-18eae86a5c33e398-2","name":"Preview","outputPath":"/work/film/deliveries/Preview.mp4","progress":0.0,"quality":"preview","sequence":null,"status":"queued"},{"codec":"hevc","jobId":"render-18eae86a5c33e398-3","name":"Full render","outputPath":"/work/film/deliveries/Full render.mp4","progress":0.4,"quality":"full","sequence":null,"status":"running"},{"codec":"hevc_hdr","jobId":"render-18eae86a5c33e398-4","name":"Review copy","outputPath":"/work/film/deliveries/Review copy.mp4","progress":1.0,"quality":"review","sequence":"s1","status":"completed"},{"codec":"prores_hq","jobId":"render-18eae86a5c33e398-5","name":"Master","outputPath":null,"progress":0.0,"quality":"master","sequence":null,"status":"cancelled"}],"type":"render_queue"}
-{"access":"outOfCredits","account":{"ai":true,"credits":0,"email":"ed@example.com","plan":"Pro"},"message":"timed out","type":"cloud"}
-{"access":"ready","account":{"ai":true,"credits":120,"email":"ed@example.com","plan":"Pro"},"type":"cloud"}
-{"access":"unavailable","type":"cloud"}
-{"access":"signedOut","type":"cloud"}
-{"access":"unreachable","message":"timed out","type":"cloud"}
-{"access":"notIncluded","account":{"ai":false,"credits":null,"email":"ed@example.com","plan":"Free"},"type":"cloud"}
 {"external":["m4"],"missing":["m2"],"pointers":["m3"],"type":"media_status"}
 {"line":"generate model=video: step 12 of 20","media":"shot","take":3,"type":"media_making"}
 {"media":"shot","take":3,"type":"media_made"}

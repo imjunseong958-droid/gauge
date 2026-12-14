@@ -94,7 +94,6 @@
 pub const WIRE_VERSION: u32 = 2;
 
 mod agent;
-mod cloud_session;
 mod collab;
 mod command;
 mod conversations;
@@ -150,7 +149,7 @@ pub use wake::Wake;
 pub use workers::Workers;
 
 use agent::{agent_worker, Agent};
-use event::{CloudAccess, CloudStatus, ErrorEvent};
+use event::ErrorEvent;
 use kerf_model::Project;
 use runtime::runtime_worker;
 use std::path::{Path, PathBuf};
@@ -311,63 +310,6 @@ fn models_value(
     }
 }
 
-/// Carry out a Kerf Cloud command, if any, then report the account:
-/// `{type: "cloud", access, account?, message?}`.
-fn cloud_status(tx: &Outbox, command: Option<Command>) {
-    let Some(path) = kerf_cloud::Store::default_path() else {
-        emit(
-            tx,
-            Event::Cloud(CloudStatus {
-                access: CloudAccess::Unavailable,
-                account: None,
-                message: None,
-            }),
-        );
-        return;
-    };
-    // The token in the system's keychain, else in the file (cloud_session.rs).
-    let keychain = secrets::SystemKeychain::new();
-    let mut message = None;
-    let kept = match command {
-        Some(Command::CloudSignIn { token }) => {
-            cloud_session::keep_token(&path, &keychain, Some(token.trim()))
-        }
-        Some(Command::CloudSignOut) => cloud_session::keep_token(&path, &keychain, None),
-        _ => Ok(()),
-    };
-    if let Err(error) = kept {
-        message = Some(error.to_string());
-    }
-    let store = cloud_session::load(&path, &keychain);
-    let (access, account) = match (store.service_url(), store.token()) {
-        (None, _) => (CloudAccess::Unavailable, None),
-        (Some(_), None) => (CloudAccess::SignedOut, None),
-        (Some(url), Some(token)) => match kerf_cloud::fetch_account(&url, token) {
-            Ok(account) => (kerf_cloud::Access::of(&account), Some(account)),
-            Err(kerf_cloud::CloudError::Unauthorized) => {
-                if let Err(error) = cloud_session::keep_token(&path, &keychain, None) {
-                    log::warn!("the token Kerf Cloud refused was not forgotten: {error}");
-                }
-                message = Some(kerf_cloud::CloudError::Unauthorized.to_string());
-                (CloudAccess::SignedOut, None)
-            }
-            // Keep the session; the service may be briefly unreachable.
-            Err(error) => {
-                message = Some(error.to_string());
-                (CloudAccess::Unreachable, None)
-            }
-        },
-    };
-    emit(
-        tx,
-        Event::Cloud(CloudStatus {
-            access,
-            account,
-            message,
-        }),
-    );
-}
-
 /// Why the bridge did not take a command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -462,10 +404,6 @@ impl Bridge {
             });
         }
         {
-            let tx = emit.clone();
-            workers.spawn("bridge:cloud", move || cloud_status(&tx, None));
-        }
-        {
             // Their events wait for room in the event queue here, never on
             // the caller's thread, which is the one that empties it.
             let tx = emit.clone();
@@ -556,13 +494,6 @@ impl Bridge {
                 self.shared
                     .workers
                     .spawn("bridge:models", move || emit(&tx, models_event()));
-                Ok(())
-            }
-            Command::CloudSignIn { .. } | Command::CloudSignOut | Command::CloudRefresh => {
-                let tx = self.events_tx.clone();
-                self.shared
-                    .workers
-                    .spawn("bridge:cloud", move || cloud_status(&tx, Some(command)));
                 Ok(())
             }
             // A preview is counted as it is sent, and a stop or an exit acts

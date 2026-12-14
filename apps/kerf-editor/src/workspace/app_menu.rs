@@ -119,9 +119,7 @@ impl Workspace {
             .unwrap_or_default();
         let states = self.command_states(cx);
         let checked = self.checked_commands(cx);
-        let (_, _, signed_in) = sidebar::account_of(session, cx);
         sidebar::app_rows(&sidebar::AppMenuInput {
-            signed_in,
             keymap,
             commands: &commands,
             menus: &menus,
@@ -154,7 +152,7 @@ impl Workspace {
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.close_menus(cx));
         let items = sidebar::app_menu_items(&self.app_rows(cx));
-        let (title, _, _) = sidebar::account_of(self.session.read(cx), cx);
+        let (title, _) = sidebar::account_of(self.session.read(cx));
         let menu = cx.new(|cx| {
             let menu = ui::Menu::new(items, window, cx)
                 .header(title)

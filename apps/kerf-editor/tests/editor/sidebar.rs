@@ -1,6 +1,5 @@
 //! The sidebar: the project's conversations, their folders and search.
 
-use kerf_bridge::event::{CloudAccess, CloudAccount, CloudStatus};
 use kerf_editor::commands::catalog;
 use kerf_editor::model::{Conversation, Proposal, ProposalStatus, Speaker, SummaryShow, Turn};
 use kerf_editor::prefs::Provider;
@@ -46,77 +45,40 @@ proptest! {
 
 #[test]
 fn the_account_says_who_chat_runs_on() {
-    let cloud = |access, plan: &str| CloudStatus {
-        access,
-        account: (access != CloudAccess::SignedOut).then(|| CloudAccount {
-            email: "ed@kerf.dev".into(),
-            plan: plan.into(),
-            ai: true,
-            credits: Some(41),
-        }),
-        message: None,
-    };
-    let signed_in = cloud(CloudAccess::Ready, "Pro");
     assert_eq!(
-        account_line(Provider::Anthropic, Some(&signed_in), false, ""),
-        ("ed@kerf.dev".into(), "Pro plan".into())
-    );
-    let no_plan = cloud(CloudAccess::Ready, "");
-    assert_eq!(
-        account_line(Provider::Cloud, Some(&no_plan), true, "").1,
-        "Kerf account"
-    );
-    let signed_out = cloud(CloudAccess::SignedOut, "");
-    assert_eq!(
-        account_line(Provider::Cloud, Some(&signed_out), true, ""),
-        ("Kerf".into(), "Not signed in".into())
-    );
-    assert_eq!(
-        account_line(Provider::ClaudeCode, None, false, "opus"),
+        account_line(Provider::ClaudeCode, false, "opus"),
         ("Claude Code".into(), "Your Claude plan".into())
     );
     assert_eq!(
-        account_line(Provider::Anthropic, None, false, "claude-x"),
-        ("My own API key".into(), "Set up in Settings".into())
+        account_line(Provider::Codex, false, ""),
+        ("Codex".into(), "Your ChatGPT plan".into())
     );
     assert_eq!(
-        account_line(Provider::Openai, None, true, "gpt-5").1,
-        "gpt-5"
+        account_line(Provider::Anthropic, false, "claude-x"),
+        ("My own API key".into(), "Set up in Settings".into())
     );
-    assert_eq!(account_line(Provider::Openai, None, true, "").1, "OpenAI");
+    assert_eq!(account_line(Provider::Openai, true, "gpt-5").1, "gpt-5");
+    assert_eq!(account_line(Provider::Openai, true, "").1, "OpenAI");
 }
 
 #[test]
-fn the_app_menu_offers_sign_out_only_while_signed_in() {
+fn the_app_menu_lists_settings_import_and_view() {
     let commands = catalog("kerf");
     let states = json!({});
     let checked = Default::default();
-    let rows = |signed_in: bool| {
-        app_rows(&sidebar::AppMenuInput {
-            signed_in,
-            keymap: kerf_editor::prefs::Keymap::Kerf,
-            commands: &commands,
-            menus: &[],
-            states: &states,
-            checked: &checked,
-            zoom: 0.0,
-            menu_bar: true,
-            recent: &[],
-            current: None,
-        })
-    };
-    let words = |rows: Vec<sidebar::AppRow>| -> Vec<String> {
-        rows.into_iter().map(|row| row.words).collect()
-    };
-    assert_eq!(
-        words(rows(false)),
-        ["Settings…", "Account…", "Import…", "View"]
-    );
-    let signed_in = rows(true);
-    let sign_out = signed_in.last().unwrap();
-    assert_eq!(sign_out.words, "Sign Out");
-    assert_eq!(sign_out.does, sidebar::AppDoes::SignOut);
-    assert!(sign_out.separated);
+    let rows = app_rows(&sidebar::AppMenuInput {
+        keymap: kerf_editor::prefs::Keymap::Kerf,
+        commands: &commands,
+        menus: &[],
+        states: &states,
+        checked: &checked,
+        zoom: 0.0,
+        menu_bar: true,
+        recent: &[],
+        current: None,
+    });
+    let words: Vec<String> = rows.into_iter().map(|row| row.words).collect();
+    assert_eq!(words, ["Settings…", "Import…", "View"]);
 }
 
 // ------------------------------------------------------------ the sidebar's menus

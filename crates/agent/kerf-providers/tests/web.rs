@@ -73,14 +73,13 @@ impl PageFetcher for OnePage {
     }
 }
 
-fn options(provider: ProviderName, base_url: Option<&str>, hosted: bool) -> WebOptions {
+fn options(provider: ProviderName, base_url: Option<&str>) -> WebOptions {
     WebOptions {
         provider,
         api_mode: OpenAiApiMode::Responses,
         api_key: Some("key".into()),
         base_url: base_url.map(str::to_owned),
         model: None,
-        hosted,
     }
 }
 
@@ -99,7 +98,7 @@ fn ask(service: &Arc<Service>, provider: ProviderName, query: &str) -> Result<Va
     let client: Arc<dyn JsonHttpClient> = service.clone();
     search(
         &client,
-        &options(provider, None, false),
+        &options(provider, None),
         query,
         &AtomicBool::new(false),
     )
@@ -167,35 +166,27 @@ fn a_search_is_the_providers_own_and_only_its_own_service_is_asked_for_one() {
         assert_eq!(asked[0].1["model"], kerf_providers::DEFAULT_RESPONSES_MODEL);
     }
 
-    // The provider's own service searches. Another that speaks its API, and Kerf's hosted
-    // model, are not known to: they read pages, and are not offered a search that fails.
+    // The provider's own service searches. Another that speaks its API is not known to:
+    // it reads pages, and is not offered a search that fails.
     let both = ["web_fetch", "web_search"];
-    assert_eq!(tools(options(ProviderName::Anthropic, None, false)), both);
+    assert_eq!(tools(options(ProviderName::Anthropic, None)), both);
     assert_eq!(
         tools(options(
             ProviderName::Openai,
             Some("https://api.openai.com/v1/"),
-            false
         )),
         both
     );
     for other in [
-        options(
-            ProviderName::Openai,
-            Some("http://localhost:11434/v1"),
-            false,
-        ),
+        options(ProviderName::Openai, Some("http://localhost:11434/v1")),
         options(
             ProviderName::Anthropic,
             Some("https://api.anthropic.com.evil.example/v1"),
-            false,
         ),
         options(
             ProviderName::Anthropic,
             Some("https://api.anthropic.com:x@evil.example/v1"),
-            false,
         ),
-        options(ProviderName::Anthropic, None, true),
     ] {
         assert_eq!(tools(other), ["web_fetch"]);
     }
@@ -257,7 +248,7 @@ fn a_search_that_fails_or_is_cut_short_says_so() {
     let began = Instant::now();
     let ended = search(
         &client,
-        &options(ProviderName::Anthropic, None, false),
+        &options(ProviderName::Anthropic, None),
         "q",
         &AtomicBool::new(true),
     );

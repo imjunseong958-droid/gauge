@@ -213,12 +213,7 @@ fn can_ask(context: &Context) -> Result<(), &'static str> {
     }
     match context.ai_access.as_deref() {
         None | Some("ready") => Ok(()),
-        Some("noKey") => Err("Add your API key in Settings → Chat"),
-        Some(state) => {
-            let access = serde_json::from_value::<kerf_cloud::Access>(Value::from(state))
-                .unwrap_or(kerf_cloud::Access::Unavailable);
-            access.reason().map_or(Ok(()), Err)
-        }
+        Some(_) => Err("Add your API key in Settings → Chat"),
     }
 }
 

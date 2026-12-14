@@ -4,11 +4,10 @@
 //! was written as, writes back the text it was read from.
 
 use kerf_bridge::event::{
-    AgentState, AgentUpdate, CaptionsExport, CloudAccess, CloudAccount, CloudStatus,
-    ConnectionStatus, ConversationSummary, ErrorCode, ErrorEvent, Export, ExportStatus,
-    InteractionKind, InteractionMarker, ListedModel, MeterReading, Preview, PreviewSide,
-    PreviewStatus, QueuedRender, RenderCodec, RenderExport, RenderQuality, RenderStatus, Snapshot,
-    TimelineView, ToolState, ViewParamDef,
+    AgentState, AgentUpdate, CaptionsExport, ConnectionStatus, ConversationSummary, ErrorCode,
+    ErrorEvent, Export, ExportStatus, InteractionKind, InteractionMarker, ListedModel,
+    MeterReading, Preview, PreviewSide, PreviewStatus, QueuedRender, RenderCodec, RenderExport,
+    RenderQuality, RenderStatus, Snapshot, TimelineView, ToolState, ViewParamDef,
 };
 use kerf_bridge::{AgentSettings, Command, Event, Mode};
 use kerf_model::{Content, Interp, Param, Rgba, Time, Value};
@@ -294,7 +293,6 @@ fn event() -> impl Strategy<Value = Event> {
             line,
         }),
         state(),
-        cloud(),
         models(),
         interactions(),
     ]
@@ -391,37 +389,6 @@ fn state() -> impl Strategy<Value = Event> {
                 },
                 ..Snapshot::default()
             }),
-        })
-}
-
-/// Where the Kerf Cloud account stands, with an account and a message or without.
-fn cloud() -> impl Strategy<Value = Event> {
-    let account = (text(), text(), any::<bool>(), option::of(any::<u64>())).prop_map(
-        |(email, plan, ai, credits)| CloudAccount {
-            email,
-            plan,
-            ai,
-            credits,
-        },
-    );
-    (
-        select(vec![
-            CloudAccess::Ready,
-            CloudAccess::Unavailable,
-            CloudAccess::SignedOut,
-            CloudAccess::Unreachable,
-            CloudAccess::NotIncluded,
-            CloudAccess::OutOfCredits,
-        ]),
-        option::of(account),
-        some_text(),
-    )
-        .prop_map(|(access, account, message)| {
-            Event::Cloud(CloudStatus {
-                access,
-                account,
-                message,
-            })
         })
 }
 
@@ -971,7 +938,6 @@ fn event_kind(event: &Event) -> Option<&'static str> {
         Event::EffectPreview(_) => "effect_preview",
         Event::Export(_) => "export",
         Event::RenderQueue { .. } => "render_queue",
-        Event::Cloud(_) => "cloud",
         Event::MediaStatus(_) => "media_status",
         Event::MediaMaking { .. } => "media_making",
         Event::MediaMade { .. } => "media_made",
@@ -1004,7 +970,6 @@ const EVENT_KINDS: &[&str] = &[
     "effect_preview",
     "export",
     "render_queue",
-    "cloud",
     "media_status",
     "media_making",
     "media_made",
@@ -1392,17 +1357,6 @@ wire_names! {
 }
 
 wire_names! {
-    fn cloud_access_name(CloudAccess) in CLOUD_ACCESSES {
-        CloudAccess::Ready => "ready",
-        CloudAccess::Unavailable => "unavailable",
-        CloudAccess::SignedOut => "signedOut",
-        CloudAccess::Unreachable => "unreachable",
-        CloudAccess::NotIncluded => "notIncluded",
-        CloudAccess::OutOfCredits => "outOfCredits",
-    }
-}
-
-wire_names! {
     fn pending_proposal_name(kerf_bridge::event::PendingProposal) in PENDING_PROPOSALS {
         kerf_bridge::event::PendingProposal::Pending { .. } => "pending",
         kerf_bridge::event::PendingProposal::Accepted { .. } => "accepted",
@@ -1507,15 +1461,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         as_read,
         export_status_name,
         EXPORT_STATUSES,
-    );
-    every_value_is_filed(
-        "a cloud account's access",
-        EVENTS,
-        &[("cloud", "access")],
-        Said::Itself,
-        as_read,
-        cloud_access_name,
-        CLOUD_ACCESSES,
     );
     every_value_is_filed(
         "the pending proposal",

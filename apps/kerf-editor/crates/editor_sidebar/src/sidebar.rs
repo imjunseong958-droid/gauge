@@ -33,9 +33,7 @@ mod row;
 
 pub use account::{account_line, account_of};
 pub use ages::{parse_time, relative_time, relative_time_changes};
-pub use app_menu::{
-    app_menu_items, app_rows, AppDoes, AppMenuInput, AppRow, ChooseKeymap, SignOut,
-};
+pub use app_menu::{app_menu_items, app_rows, AppDoes, AppMenuInput, AppRow, ChooseKeymap};
 pub use conversation_files::{conversation_summary, folder_conversations, CONVERSATIONS};
 pub use edge::{is_second_press, EDGE_TIP};
 pub use entries::{
@@ -53,7 +51,7 @@ pub use menus::{menu_item, menu_panel, menu_separator};
 pub use row::{renamed, shimmer_step, TITLE_SHIMMER_STEPS};
 
 use edge::EdgePress;
-use editor_session::session::{BridgeEvent, Session};
+use editor_session::session::Session;
 use editor_state::model::ConversationSummary;
 use editor_state::store::Change;
 use editor_ui::icons::Icon;
@@ -64,7 +62,6 @@ use gpui::{
     div, prelude::*, px, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
     MouseButton, Pixels, Point, Subscription, Task, Window,
 };
-use kerf_bridge::Event;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -216,16 +213,7 @@ impl SidebarView {
                     this.note_arrivals(true, cx);
                 }
             }),
-            // Kerf's account, as the foot says it.
-            cx.subscribe(&session, |_, _, event: &BridgeEvent, cx| {
-                if let Event::Cloud(status) = &*event.0 {
-                    editor_session::session::hear_cloud(status, cx);
-                    cx.notify();
-                }
-            }),
             cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()),
-            // Signed in or out in another window: this one's foot says so too.
-            editor_session::session::follow_cloud(cx),
             cx.subscribe_in(&search, window, |this, field, event: &InputEvent, _, cx| {
                 match event {
                     InputEvent::Changed => {
@@ -399,7 +387,7 @@ impl Render for SidebarView {
         let project_path = session.project.clone();
         let new_chosen = session.conversation.is_none();
         // Who chat runs on, at the foot.
-        let (account_title, account_below, _) = account_of(session, cx);
+        let (account_title, account_below) = account_of(session);
         let list = self.conversations(cx);
         let heading = self.folder_heading(project, cx);
         let update = editor_launcher::settings::update_button("sidebar-update", project_path, cx);

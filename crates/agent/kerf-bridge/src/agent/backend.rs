@@ -1,17 +1,45 @@
 //! The one place a backend is chosen by name. What a backend is, and the agent CLIs that
 //! are one, are `kerf-providers`'; Kerf's own loop is [`super::native`].
 
-use super::native::native_agent;
+use super::native::{mcp_connection_status, native_agent};
 use super::Agent;
+use crate::event::AgentUpdate;
 use crate::wake::Outbox;
-use crate::{AgentSettings, ChatProvider, Shared};
+use crate::{emit, AgentSettings, ChatProvider, Event, Shared};
+use kerf_mcp::inbound;
+use kerf_providers::server::ExternalMcpServer;
 use kerf_providers::{claude_code, codex};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+/// Load user-configured external MCP servers when enabled for this session,
+/// forwarding sanitized warnings (such as Git-tracked project configs) to chat activity.
+fn external_mcp_servers(
+    directory: &Path,
+    settings: &AgentSettings,
+    tx: &Outbox,
+) -> Result<BTreeMap<String, ExternalMcpServer>, String> {
+    if !inbound::enabled(settings.mcp_enabled) {
+        return Ok(BTreeMap::new());
+    }
+    inbound::load_external_servers(directory, &mut |line| {
+        emit(
+            tx,
+            Event::Agent(AgentUpdate::Status {
+                text: mcp_connection_status(&line).to_owned(),
+            }),
+        );
+    })
+    .map_err(|_| {
+        "Could not load MCP configuration. Check ~/.kerf/mcp.json and project .kerf/mcp.json."
+            .to_owned()
+    })
+}
+
 /// The agent `settings` asks for, opened on the project in `directory`: the one place a
-/// backend is chosen by name. Kerf's own is the one for a chat on Kerf's cloud, and for a
-/// provider that is no program of the person's own.
+/// backend is chosen by name. Kerf's own is the one for a provider that is no program of
+/// the person's own.
 pub(super) fn open(
     shared: &Arc<Shared>,
     directory: &Path,
@@ -19,19 +47,19 @@ pub(super) fn open(
     settings: &AgentSettings,
     tx: &Outbox,
 ) -> Result<Agent, String> {
-    let own = |provider| !settings.cloud && settings.provider == Some(provider);
+    let own = |provider| settings.provider == Some(provider);
     Ok(if own(ChatProvider::ClaudeCode) {
-        Box::new(claude_code::ClaudeCodeSession::new(
-            directory,
-            binary,
-            settings.model.clone(),
-        )?)
+        let external = external_mcp_servers(directory, settings, tx)?;
+        Box::new(
+            claude_code::ClaudeCodeSession::new(directory, binary, settings.model.clone())?
+                .with_external_mcp(external),
+        )
     } else if own(ChatProvider::Codex) {
-        Box::new(codex::CodexSession::new(
-            directory,
-            binary,
-            settings.model.clone(),
-        )?)
+        let external = external_mcp_servers(directory, settings, tx)?;
+        Box::new(
+            codex::CodexSession::new(directory, binary, settings.model.clone())?
+                .with_external_mcp(external),
+        )
     } else {
         Box::new(native_agent(shared, directory, binary, settings, tx)?)
     })

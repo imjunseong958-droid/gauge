@@ -28,9 +28,6 @@ pub struct AgentSettings {
     pub mcp_enabled: bool,
     #[serde(rename = "mcpConfigVersion", default)]
     pub mcp_config_version: u64,
-    /// Use Kerf Cloud, the hosted model, instead of a key of one's own.
-    #[serde(default)]
-    pub cloud: bool,
 }
 
 /// Who answers in Kerf chat: a model API with a key, or the person's own
@@ -270,14 +267,6 @@ pub enum Command {
     /// (`conversation`, but for delete, and `conversations`). A refusal is `error
     /// {message, command: conversation}`.
     Conversations(conversations::Request),
-    /// Keep a Kerf Cloud token and read its account: `cloud`.
-    CloudSignIn {
-        token: String,
-    },
-    /// Forget the Kerf Cloud token: `cloud`.
-    CloudSignOut,
-    /// Read the Kerf Cloud account again: `cloud`.
-    CloudRefresh,
     /// Switch the live viewer compositor pass (`"picture"`, `"cue"`, `"clay"`, `"depth"`,
     /// `"relative"`, `"normals"`, `"motion"`, `"ids"`).
     ViewerPass {
@@ -323,9 +312,6 @@ impl Command {
             Self::Changed => &CommandName::Changed,
             Self::EffectPreviews(_) => &CommandName::EffectPreviews,
             Self::Conversations(_) => &CommandName::Conversations,
-            Self::CloudSignIn { .. } => &CommandName::CloudSignIn,
-            Self::CloudSignOut => &CommandName::CloudSignOut,
-            Self::CloudRefresh => &CommandName::CloudRefresh,
             Self::ViewerPass { .. } => &CommandName::ViewerPass,
             Self::Interactions => &CommandName::Interactions,
         }
@@ -396,9 +382,6 @@ kerf_runtime::named! {
         Changed = "changed",
         EffectPreviews = "effect_previews",
         Conversations = "conversations",
-        CloudSignIn = "cloud_sign_in",
-        CloudSignOut = "cloud_sign_out",
-        CloudRefresh = "cloud_refresh",
         ViewerPass = "viewer_pass",
         Interactions = "interactions",
 

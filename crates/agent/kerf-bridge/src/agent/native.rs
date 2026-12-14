@@ -5,13 +5,13 @@
 use super::chosen_permissions;
 use crate::event::{AgentUpdate, NextStep};
 use crate::wake::Outbox;
-use crate::{cloud_session, emit, media, secrets, AgentSettings, ChatProvider, Event, Shared};
+use crate::{emit, media, AgentSettings, ChatProvider, Event, Shared};
 use kerf_mcp::inbound;
 use kerf_protocol::permissions::Mode;
 use kerf_providers::config::{resolve_llm, LlmOverrides};
 use kerf_providers::{
     Abort, AgentEvent, AgentSession, AgentSessionOptions, AgentTool, Backend, BackendError,
-    Capabilities, ProviderName, ProviderRef, Steer,
+    Capabilities, ProviderRef, Steer,
 };
 use kerf_tools::KerfMcpRouter;
 use serde_json::json;
@@ -25,35 +25,15 @@ pub(super) fn native_agent(
     settings: &AgentSettings,
     tx: &Outbox,
 ) -> Result<Native, String> {
-    // Kerf Cloud speaks the Anthropic Messages protocol with the account token.
-    let cloud = if settings.cloud {
-        let store = kerf_cloud::Store::default_path()
-            .map(|path| cloud_session::load(&path, &secrets::SystemKeychain::new()))
-            .unwrap_or_default();
-        Some(kerf_cloud::model_credentials(&store).map_err(|error| error.to_string())?)
-    } else {
-        None
-    };
-    let hosted = cloud.is_some();
     let cfg = resolve_llm(&LlmOverrides {
-        provider: if hosted {
-            Some(ProviderName::Anthropic.name().to_owned())
-        } else {
-            settings
-                .provider
-                .and_then(ChatProvider::api)
-                .map(|p| p.name().to_owned())
-        },
+        provider: settings
+            .provider
+            .and_then(ChatProvider::api)
+            .map(|p| p.name().to_owned()),
         api_mode: settings.api_mode.map(|mode| mode.name().to_owned()),
         reasoning_effort: None,
-        api_key: cloud
-            .as_ref()
-            .map(|(_, token)| token.clone())
-            .or_else(|| settings.api_key.clone()),
-        base_url: cloud
-            .as_ref()
-            .map(|(url, _)| url.clone())
-            .or_else(|| settings.base_url.clone()),
+        api_key: settings.api_key.clone(),
+        base_url: settings.base_url.clone(),
         model: settings.model.clone(),
         read_user_config: false,
         explicit_key_defaults_to_openai: true,
@@ -156,7 +136,6 @@ pub(super) fn native_agent(
             api_key: Some(api_key.clone()),
             base_url: base_url.clone(),
             model: model.clone(),
-            hosted,
         },
     );
     let session = AgentSession::new(AgentSessionOptions {
@@ -198,14 +177,14 @@ Asked for a vertical or square cut, set the format first in the same proposal \
 (`sequence set s1 size=1080x1920`) and frame footage of another shape to fill it; \
 the picture takes the proposal's format as it grows.";
 
-fn mcp_connection_status(line: &str) -> &'static str {
+pub(super) fn mcp_connection_status(line: &str) -> &'static str {
     if line.starts_with("mcp: connected ") {
         "MCP server connected"
     } else if line == inbound::TRACKED_PROJECT_CONFIG {
         "Skipped the project's .kerf/mcp.json: Git tracks it, so it came with the repository \
          rather than from you. Untrack it (git rm --cached .kerf/mcp.json) to use its servers."
     } else {
-        "MCP server unavailable; skipped. Check its local command and configuration."
+        "MCP server unavailable; skipped. Check its command, URL, and configuration."
     }
 }
 

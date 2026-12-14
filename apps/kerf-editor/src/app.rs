@@ -9,9 +9,7 @@
 
 use crate::workspace::Workspace;
 use editor_launcher::launcher::{LauncherEvent, LauncherView};
-use editor_session::session::{
-    hear_cloud, start_update_watcher, started_kerfd, BridgeEvent, Session,
-};
+use editor_session::session::{start_update_watcher, started_kerfd, Session};
 use editor_state::folders::same_folder;
 use editor_state::prefs::Prefs;
 use editor_state::store::Change;
@@ -945,13 +943,6 @@ fn open_at(
     let window = cx.open_window(options, move |window, cx| {
         represent_project(window, &project);
         let session = Session::open(Some(project.clone()), kerfd, prefs, window, cx);
-        // The account is the person's, whichever window heard of it.
-        cx.subscribe(&session, |_, event: &BridgeEvent, cx| {
-            if let Event::Cloud(status) = &*event.0 {
-                hear_cloud(status, cx);
-            }
-        })
-        .detach();
         let links = take_opening_links(&project, cx);
         let pending_conversation = take_pending_conversation(&project, cx);
         if !links.is_empty() || pending_conversation.is_some() {

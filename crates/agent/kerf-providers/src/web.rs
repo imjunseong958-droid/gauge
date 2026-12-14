@@ -73,8 +73,6 @@ pub struct WebOptions {
     /// The service asked, where it is not the provider's own.
     pub base_url: Option<String>,
     pub model: Option<String>,
-    /// Kerf's hosted model: the provider's protocol, not known to be its search.
-    pub hosted: bool,
 }
 
 /// Add `web_fetch`, and `web_search` where the service is one that searches, to `tools`.
@@ -94,11 +92,10 @@ pub fn add_web_tools_with(
     client: Arc<dyn JsonHttpClient>,
     fetcher: Arc<dyn PageFetcher>,
 ) {
-    let own = !options.hosted
-        && options
-            .base_url
-            .as_deref()
-            .is_none_or(|url| url.trim().is_empty() || own_service(options.provider, url));
+    let own = options
+        .base_url
+        .as_deref()
+        .is_none_or(|url| url.trim().is_empty() || own_service(options.provider, url));
     if own {
         tools.insert(
             "web_search".to_owned(),

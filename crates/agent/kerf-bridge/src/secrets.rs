@@ -1,9 +1,9 @@
-//! API keys and the Kerf Cloud token kept in the operating system's own store (`kerf-secrets`),
-//! rather than in the editor's plain settings or a file (`cloud_session.rs`).
+//! API keys kept in the operating system's own store (`kerf-secrets`),
+//! rather than in the editor's plain settings.
 //!
 //! `KERF_SECRETS=off` turns the store off, so a test never reads or writes a developer's real
 //! keychain, and so does [`turn_off`] (the editor's `--settings-dir`); the editor then keeps keys
-//! in its settings, and the token in its file, as it does wherever the store cannot be reached.
+//! in its settings, as it does wherever the store cannot be reached.
 
 pub(crate) use kerf_secrets::{turn_off, Keychain, SystemKeychain};
 use serde_json::{json, Value};

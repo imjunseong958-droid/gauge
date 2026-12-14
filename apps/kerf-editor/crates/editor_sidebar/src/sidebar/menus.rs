@@ -5,7 +5,6 @@
 //! press outside closes it, and the keys go back where they were. And the
 //! pieces the window's own small menus are drawn with.
 
-use super::app_menu::SignOut;
 use super::entries::{
     folder_entries, menu_step, other_folder_entries, row_entries, Entry, MenuEntry,
 };
@@ -340,7 +339,6 @@ impl SidebarView {
             Entry::Command(id) => {
                 window.dispatch_action(Box::new(RunCommand { id: id.into() }), cx)
             }
-            Entry::SignOut => window.dispatch_action(Box::new(SignOut), cx),
             Entry::Open(folder) => {
                 let here = self
                     .session

@@ -67,12 +67,12 @@ fn file_str(file_config: &Value, key: &str) -> Option<String> {
     )
 }
 
-/// Whether `value` names a GUI-editor chat provider (`claude-code`, `codex`, `cloud`, `kerf`)
+/// Whether `value` names a GUI-editor CLI chat provider (`claude-code`, `codex`)
 /// rather than a direct native API provider (`anthropic`, `openai`).
 pub fn is_editor_only_provider(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "claude-code" | "claudecode" | "codex" | "cloud" | "kerf"
+        "claude-code" | "claudecode" | "codex"
     )
 }
 

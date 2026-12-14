@@ -4,10 +4,46 @@
 
 use kerf_paths::program_path;
 use kerf_protocol::TOOL_NAMES;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The name the server goes by in a program's configuration.
 pub(crate) const NAME: &str = "kerf";
+
+/// Transport for a user-configured external MCP server (`~/.kerf/mcp.json` or
+/// `<project>/.kerf/mcp.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalMcpTransport {
+    /// Local MCP server spawned over stdio.
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    },
+    /// Remote MCP server reached over Streamable HTTP (`http://` or `https://`).
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+    },
+}
+
+/// One user-configured external MCP server passed into chat backends alongside Kerf's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalMcpServer {
+    pub transport: ExternalMcpTransport,
+    /// Optional allowlist of tool names exposed by this server; `None` allows all tools.
+    pub tools: Option<Vec<String>>,
+}
+
+/// Whether `name` can name an external MCP server: non-empty, safe as a CLI/TOML/tool-prefix
+/// identifier, and never `"kerf"` (reserved for Kerf's own MCP server).
+pub fn valid_external_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.eq_ignore_ascii_case(NAME)
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
 
 /// What Claude Code puts before the name of each of the server's tools.
 pub const CLAUDE_PREFIX: &str = "mcp__kerf__";

@@ -84,15 +84,18 @@ kerf-mcp --dir ./my-project --print-config   # print client MCP config
 kerf-mcp --dir ./my-project                  # run stdio server
 ```
 
-External MCP servers can also attach into Kerf's built-in chat/terminal via
-`~/.kerf/mcp.json` or `<project>/.kerf/mcp.json` (`--mcp-tools`). Optional local
+External MCP servers (local `stdio` commands or remote `http://`/`https://`
+endpoints, such as external video generation MCPs) can attach into Kerf chat
+(API key, Claude Code, or Codex) and terminal via `~/.kerf/mcp.json` or
+`<project>/.kerf/mcp.json` (`Settings → MCP` or `--mcp-tools`). Optional local
 transcription uses `whisper.cpp` (`KERF_WHISPER_BIN`, `KERF_WHISPER_MODEL`).
 
 ## Providers and generation
 
 Kerf ships no AI models. For built-in chat/terminal (not needed for `kerf-mcp`),
-set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (with optional `--provider`,
-`--model`, `--base-url`) or configure **Settings → Chat**.
+connect an API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, with optional
+`--provider`, `--model`, `--base-url`) or use an installed local CLI (`Claude
+Code` or `Codex`) in **Settings → Chat**.
 
 External render/generation servers (including **Posterior v2** `.kpb2` live
 renderers and the Python reference server in `services/kerf-gen`) are configured

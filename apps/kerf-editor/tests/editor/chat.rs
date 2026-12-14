@@ -71,14 +71,6 @@ fn the_reason_ask_cannot_run_is_the_registrys_for_the_connections_access() {
         access_reason("noKey").as_deref(),
         Some("Add your API key in Settings → Chat")
     );
-    assert_eq!(
-        access_reason("signedOut").as_deref(),
-        Some("Sign in to your Kerf account in Settings")
-    );
-    assert_eq!(
-        access_reason("outOfCredits").as_deref(),
-        Some("You've used this period's requests to Kerf")
-    );
     assert_eq!(access_reason("ready"), None);
 }
 

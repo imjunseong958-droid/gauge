@@ -22,7 +22,7 @@ use gpui::{
     PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, TitlebarOptions, WeakEntity,
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use kerf_bridge::{CrashReport, Event};
+use kerf_bridge::CrashReport;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;

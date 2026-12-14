@@ -2507,6 +2507,75 @@ fn usda_mesh_renders_and_legacy_proxy_kinds_are_rejected() {
         non_black > 500,
         "rendered OpenUSD .usda mesh should cover frame pixels (non_black={non_black})"
     );
+
+    // 3. Animated OpenUSD `.usda` (`xformOp:transform.timeSamples`) plays back smoothly across frames.
+    let anim_path = tmp.path().join("moving_shard.usda");
+    let shard = kerf_geom::sop::seed_box([0.5, 0.5, 0.5], [1, 1, 1]).unwrap();
+    let mut anim_stage = kerf_interchange::usd::UsdStage::new("World");
+    anim_stage.fps = 24.0;
+    anim_stage.start_frame = Some(0.0);
+    anim_stage.end_frame = Some(12.0);
+    let mut xf = kerf_interchange::usd::UsdXform::new("Shard_0");
+    xf.transform = kerf_interchange::usd::UsdTransform::TimeSampledMatrices(vec![
+        (
+            0.0,
+            kerf_interchange::usd::UsdTransform::matrix_from_se3(
+                [-0.6, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ),
+        ),
+        (
+            12.0,
+            kerf_interchange::usd::UsdTransform::matrix_from_se3(
+                [0.6, 0.2, 0.0],
+                [0.0, (0.5f64).sin(), 0.0, (0.5f64).cos()],
+            ),
+        ),
+    ]);
+    xf.children.push(kerf_interchange::usd::UsdPrim::Mesh(
+        kerf_interchange::usd::UsdMesh::from_geo("Geo", shard),
+    ));
+    anim_stage
+        .children
+        .push(kerf_interchange::usd::UsdPrim::Xform(xf));
+    std::fs::write(&anim_path, kerf_interchange::usd::write_usda(&anim_stage)).unwrap();
+
+    let anim_doc = format!(
+        "kerf 1\n\
+        project name=\"usda_anim\"\n\
+        sequence s1 rate=24 size=160x90 audio=48000\n  \
+          track V1 video\n    \
+            clip shard gen=mesh@1 at=0f dur=24f\n      \
+              set file=\"{}\" animation=\"usd\" height=0.6 color=#e05030 z=2.0\n",
+        anim_path.display().to_string().replace('\\', "/")
+    );
+    let anim_proj = kerf_lang::parse_document(&anim_doc, Catalog::builtin())
+        .unwrap()
+        .project;
+    let anim_comp = Compositor::new(
+        &anim_proj,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: Pass::Clay,
+            accel: Accel::Never,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let f0 = anim_comp.frame(Time::ZERO, 1.0);
+    let f10 = anim_comp.frame(Rate::FPS_24.time_of(10), 1.0);
+    let changed_px = f0
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(f10.rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 8)
+        .count();
+    assert!(
+        changed_px > 50,
+        "animated OpenUSD .usda shard should move between frame 0 and frame 10 (changed_px={changed_px})"
+    );
 }
 
 #[test]

@@ -2452,34 +2452,62 @@ impl File<'_> {
     }
 }
 
-/// Load an OpenUSD ASCII (`.usda`) stage into [`Read`] by triangulating each `UsdGeomMesh`
-/// [`kerf_geom::geo::GeoTable`] and converting Y-up / +Z-viewer coordinates into Kerf's Y-down /
-/// +Z-away frame (half-turn about X, identical to glTF).
+/// Load an OpenUSD ASCII (`.usda`) stage into [`Read`], preserving both static meshes and
+/// animated `UsdGeomXform` `xformOp:transform.timeSamples` via Kerf's native [`Rig`] +
+/// [`Animation`] SLERP playback (identical on CPU and GPU).
 fn read_usda(path: &Path) -> Result<Read, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let meshes = kerf_interchange::usd::read_usda_meshes(&text).map_err(|e| e.to_string())?;
-    if meshes.is_empty() {
+    let stage = kerf_interchange::usd::read_usda_animated(&text).map_err(|e| e.to_string())?;
+    if stage.meshes.is_empty() {
         return Err("usda file contains no Mesh prims".into());
     }
+    let inv_fps = 1.0 / stage.fps.max(1e-6);
+
     let mut points = Vec::new();
     let mut normals = Vec::new();
+    let mut rig_points = Vec::new();
+    let mut rig_normals = Vec::new();
     let mut uvs = Vec::new();
     let mut colors = Vec::new();
     let mut triangles = Vec::new();
     let mut parts = Vec::new();
+    let mut nodes = Vec::new();
+    let mut order = Vec::new();
+    let mut runs = Vec::new();
+    let mut channels = Vec::new();
+    let mut max_time = 0.0f64;
+    let mut has_animation = false;
+    let empty_targets = Arc::new(Vec::new());
 
-    for (_name, geo) in meshes {
-        let indexed = geo.to_indexed_triangles().map_err(|e| e.to_string())?;
+    for mesh in stage.meshes {
+        let indexed = mesh.geo.to_indexed_triangles().map_err(|e| e.to_string())?;
         if indexed.indices.len() < 3 {
             continue;
         }
-        let base = u32::try_from(points.len()).map_err(|_| "usda mesh exceeds u32 vertices")?;
+        let corner_start = points.len();
+        let tri_start = triangles.len();
+        let base = u32::try_from(corner_start).map_err(|_| "usda mesh exceeds u32 vertices")?;
         let colored = indexed.colors.is_some();
+
+        let (rest_t, rest_q, rest_s) = mesh
+            .time_samples
+            .first()
+            .map(|(_, m)| kerf_interchange::usd::UsdTransform::decompose_matrix4d(m))
+            .unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0], [1.0; 3]));
+        let rest_told = Told {
+            moved: rest_t,
+            turned: rest_q,
+            sized: rest_s,
+        };
+        let rest_placed = Placed::by(rest_told.place());
+
         for p in &indexed.positions {
-            points.push([p[0], -p[1], -p[2]]);
+            rig_points.push(*p);
+            points.push(rest_placed.point(*p));
         }
         for n in &indexed.normals {
-            normals.push([n[0], -n[1], -n[2]]);
+            rig_normals.push(*n);
+            normals.push(rest_placed.facing(*n));
         }
         for uv in &indexed.uvs {
             uvs.push([uv[0] as f32, uv[1] as f32]);
@@ -2494,6 +2522,86 @@ fn read_usda(path: &Path) -> Result<Read, String> {
         for &tri in indexed.indices.as_chunks::<3>().0 {
             triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
         }
+
+        let node_idx = nodes.len();
+        nodes.push(Node {
+            name: mesh.name,
+            parent: None,
+            matrix: None,
+            told: rest_told,
+        });
+        order.push(node_idx);
+
+        if mesh.time_samples.len() >= 2 {
+            has_animation = true;
+            let mut times = Vec::with_capacity(mesh.time_samples.len());
+            let mut trans_vals = Vec::with_capacity(mesh.time_samples.len() * 3);
+            let mut rot_vals = Vec::with_capacity(mesh.time_samples.len() * 4);
+            let mut scale_vals = Vec::with_capacity(mesh.time_samples.len() * 3);
+            let mut prev_q: Option<[f64; 4]> = None;
+            let mut non_unit_scale = false;
+            for (frame, mat) in &mesh.time_samples {
+                let sec = frame * inv_fps;
+                max_time = max_time.max(sec);
+                let (t, mut q, s) = kerf_interchange::usd::UsdTransform::decompose_matrix4d(mat);
+                // Keep quaternion hemisphere continuous for shortest-arc SLERP.
+                if let Some(pq) = prev_q
+                    && pq[0] * q[0] + pq[1] * q[1] + pq[2] * q[2] + pq[3] * q[3] < 0.0
+                {
+                    q = [-q[0], -q[1], -q[2], -q[3]];
+                }
+                prev_q = Some(q);
+                if (s[0] - 1.0).abs() > 1e-6
+                    || (s[1] - 1.0).abs() > 1e-6
+                    || (s[2] - 1.0).abs() > 1e-6
+                {
+                    non_unit_scale = true;
+                }
+                times.push(sec);
+                trans_vals.extend_from_slice(&t);
+                rot_vals.extend_from_slice(&q);
+                scale_vals.extend_from_slice(&s);
+            }
+            channels.push(Channel {
+                node: node_idx,
+                what: What::Moved,
+                how: How::Linear,
+                across: 3,
+                times: times.clone(),
+                values: trans_vals,
+            });
+            channels.push(Channel {
+                node: node_idx,
+                what: What::Turned,
+                how: How::Linear,
+                across: 4,
+                times: times.clone(),
+                values: rot_vals,
+            });
+            if non_unit_scale {
+                channels.push(Channel {
+                    node: node_idx,
+                    what: What::Sized,
+                    how: How::Linear,
+                    across: 3,
+                    times,
+                    values: scale_vals,
+                });
+            }
+        }
+
+        runs.push(Run {
+            corners: (corner_start, points.len()),
+            triangles: (tri_start, triangles.len()),
+            node: node_idx,
+            skin: None,
+            flat: false,
+            morphs: empty_targets.clone(),
+            points_of: None,
+            weights: Vec::new(),
+            target_names: Vec::new(),
+        });
+
         parts.push(Part {
             end: triangles.len(),
             color: None,
@@ -2520,6 +2628,17 @@ fn read_usda(path: &Path) -> Result<Read, String> {
         return Err("usda file contains no renderable triangles".into());
     }
 
+    let animations = if has_animation {
+        vec![Animation {
+            name: "usd".to_owned(),
+            length: max_time,
+            channels,
+            morphs: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    };
+
     Ok(Read {
         points,
         normals,
@@ -2529,15 +2648,15 @@ fn read_usda(path: &Path) -> Result<Read, String> {
         triangles,
         parts,
         textures: Vec::new(),
-        animations: Vec::new(),
+        animations,
         cameras: Vec::new(),
         rig: Rig {
-            nodes: Vec::new(),
-            order: Vec::new(),
-            points: Vec::new(),
-            normals: Vec::new(),
+            nodes,
+            order,
+            points: rig_points,
+            normals: rig_normals,
             bones: Vec::new(),
-            runs: Vec::new(),
+            runs,
             skins: Vec::new(),
         },
         closed: std::sync::OnceLock::new(),

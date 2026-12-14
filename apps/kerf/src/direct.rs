@@ -54,7 +54,10 @@ pub(crate) struct FrameArgs {
     /// Enable GPU acceleration even when drawing a single frame.
     #[arg(long)]
     pub(crate) gpu: bool,
-    /// Output PNG path.
+    /// Write a 13-channel 32-bit float linear ACEScg OpenEXR film AOV plate (`R/G/B/A`, `depth.Z`, `normal.X/Y/Z`, `id.R/G/B`, `velocity.X/Y`).
+    #[arg(long)]
+    pub(crate) aov: bool,
+    /// Output PNG or OpenEXR (`.exr`) path.
     #[arg(long)]
     pub(crate) out: PathBuf,
 }
@@ -314,8 +317,19 @@ fn project_folder(document: &Path) -> &Path {
 
 pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Result<()> {
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
-    let pass = parse_pass(&args.pass)?;
     let (project, catalog, _) = load_project_document_with_catalog(&path)?;
+    if args.aov {
+        let report = kerf_engine::render::still::render_exr_aov_acescg(
+            &project,
+            args.sequence.as_deref(),
+            &args.at,
+            args.scale,
+            &for_a_program(&args.out),
+        )?;
+        crate::say!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    let pass = parse_pass(&args.pass)?;
     let report = render_frame_png_with_catalog(
         &project,
         &catalog,

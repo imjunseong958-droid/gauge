@@ -167,6 +167,7 @@ fn answer(line: &str) -> serde_json::Value {
     let supported = match &args.command {
         Some(
             Command::Scene { .. }
+            | Command::Audio { .. }
             | Command::Picture { .. }
             | Command::Index { .. }
             | Command::World(_)
@@ -218,6 +219,7 @@ fn answer(line: &str) -> serde_json::Value {
     INPUT.with(|input| *input.borrow_mut() = given.map(str::to_owned));
     let ran = match &args.command {
         Some(Command::Scene { spec }) => direct::run_scene(spec, requested.as_deref()),
+        Some(Command::Audio { spec }) => direct::run_audio(spec, requested.as_deref()),
         Some(Command::Picture { spec }) => direct::run_picture(spec, requested.as_deref()),
         Some(Command::Index { media, flash_luma }) => {
             direct::run_index(media, *flash_luma, requested.as_deref())

@@ -21,20 +21,42 @@
 //! - **Delay compensated.** An effect that looks ahead (the limiter, the denoiser) says how far,
 //!   and what holds it is read that far ahead, so nothing it outputs is late.
 
+pub mod atlas;
 mod curve;
 pub mod foley;
 mod fx;
+pub mod midi;
 mod mixer;
+pub mod plugin;
 mod program;
+pub mod sfx;
 mod source;
 mod stretch;
+pub mod studio;
 
+pub use atlas::{
+    apply_stiff_macros, build_audio_contact_sheet, extract_fingerprint, extract_stiff_macros,
+    probe_fx_operator, refine_query_by_choice, search_atlas, AcousticFingerprint, AtlasSearchHit,
+    AtlasSearchQuery, AudioContactSheet, AuditionCandidate, ContactSheetSlotManifest,
+    FxOperatorCard, SoundAtlasEntry, StiffMacroAxis, StiffMacroBasis,
+};
 pub use foley::{
     encode_wav_stereo_48k, synthesize_foley, FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
+pub use midi::{
+    decode_smf, encode_smf, midi_pitch_to_hz, MidiCC, MidiClip, MidiNote, ScheduledMidiEvent,
+    ScheduledMidiKind, TempoChange, TempoMap,
+};
 pub use mixer::Mixer;
+pub use plugin::{
+    builtin_plugin_descriptors, instantiate_builtin, render_midi_clip, scan_plugin_ecosystem,
+    system_plugin_dirs, DiscoveredAsset, EcosystemScanReport, KerfPatch, PluginDescriptor,
+    PluginFormat, PluginInstance, PluginKind, PluginMidiEvent, PluginParamInfo,
+};
 pub use program::{PlanError, Program};
+pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 pub use source::{Decoded, Library, Reader};
+pub use studio::{run_studio_request, AudioStudioRequest, ContactSheetCandidateSpec, FxStageSpec};
 
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;

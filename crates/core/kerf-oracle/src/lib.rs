@@ -31,8 +31,11 @@ pub mod registry;
 #[cfg(feature = "render")]
 pub mod render;
 
+#[cfg(feature = "render")]
+pub use audio::GeneratorMusicOracle;
 pub use audio::{
-    AcousticFrame, AcousticFrameRequest, AudioOracle, SilentAudioOracle, SpatialAudioSource,
+    AcousticFrame, AcousticFrameRequest, AudioOracle, MusicSketchOracle, MusicSketchRequest,
+    MusicSketchResponse, MusicSketchRole, SilentAudioOracle, SpatialAudioSource,
 };
 pub use physics::{
     solve_implicit_adjoint, AdjointConfig, AdjointSolution, BacktrackingGradientOptimizer,

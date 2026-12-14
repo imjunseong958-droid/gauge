@@ -1,6 +1,6 @@
 //! Runtime registry assembling zero-model defaults and optional neural oracles.
 
-use crate::audio::{AudioOracle, SilentAudioOracle};
+use crate::audio::{AudioOracle, MusicSketchOracle, SilentAudioOracle};
 use crate::physics::{BacktrackingGradientOptimizer, MonotoneGuardedOptimizer, PhysicsOptimizer};
 #[cfg(feature = "render")]
 use crate::render::RenderOracle;
@@ -15,6 +15,8 @@ pub struct OracleManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render: Option<OracleDescriptor>,
     pub audio: OracleDescriptor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<OracleDescriptor>,
 }
 
 /// Dependency-injected bundle of 4D oracles.
@@ -29,6 +31,7 @@ pub struct OracleRegistry {
     #[cfg(feature = "render")]
     pub render: Option<Arc<dyn RenderOracle>>,
     pub audio: Arc<dyn AudioOracle>,
+    pub music: Option<Arc<dyn MusicSketchOracle>>,
 }
 
 impl Default for OracleRegistry {
@@ -45,6 +48,7 @@ impl OracleRegistry {
             #[cfg(feature = "render")]
             render: None,
             audio: Arc::new(SilentAudioOracle),
+            music: None,
         }
     }
 
@@ -68,6 +72,11 @@ impl OracleRegistry {
         self
     }
 
+    pub fn with_music(mut self, music: Arc<dyn MusicSketchOracle>) -> Self {
+        self.music = Some(music);
+        self
+    }
+
     /// Inspect all active oracle backends for agent/MCP status reporting.
     pub fn manifest(&self) -> OracleManifest {
         #[cfg(feature = "render")]
@@ -78,6 +87,7 @@ impl OracleRegistry {
             physics: self.physics.descriptor(),
             render,
             audio: self.audio.descriptor(),
+            music: self.music.as_ref().map(|m| m.descriptor()),
         }
     }
 }
@@ -301,5 +311,126 @@ mod tests {
             .minimize(&bad_dt, &pot, &OptimizeConfig::default(), &ok_ctx)
             .expect_err("NaN dt must be rejected");
         assert!(matches!(err_dt, OracleError::InvalidInput(_)));
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn music_sketch_oracle_bridges_generator_and_honors_cancellation() {
+        use crate::{GeneratorMusicOracle, MusicSketchRequest, MusicSketchRole};
+        use kerf_generate_api::{Catalog, GenerateError, Generation, Generator, HostResult};
+        use std::sync::Mutex;
+
+        struct StubMusicGen {
+            catalog: Catalog,
+            seen_prompt: Mutex<Option<String>>,
+            seen_role: Mutex<Option<String>>,
+        }
+
+        impl Generator for StubMusicGen {
+            fn catalog(&self) -> &Catalog {
+                &self.catalog
+            }
+            fn generate(
+                &self,
+                generation: &Generation<'_>,
+                _on_line: &mut dyn FnMut(&str),
+            ) -> HostResult<()> {
+                if generation.cancellation.is_cancelled() {
+                    return Err(GenerateError::Cancelled);
+                }
+                *self.seen_prompt.lock().unwrap() = Some(generation.request.prompt.clone());
+                *self.seen_role.lock().unwrap() = generation.request.more.get("role").cloned();
+                Ok(())
+            }
+        }
+
+        let stub = Arc::new(StubMusicGen {
+            catalog: Catalog::default(),
+            seen_prompt: Mutex::new(None),
+            seen_role: Mutex::new(None),
+        });
+        struct ArcGen(Arc<StubMusicGen>);
+        impl Generator for ArcGen {
+            fn catalog(&self) -> &Catalog {
+                self.0.catalog()
+            }
+            fn generate(
+                &self,
+                generation: &Generation<'_>,
+                on_line: &mut dyn FnMut(&str),
+            ) -> HostResult<()> {
+                self.0.generate(generation, on_line)
+            }
+        }
+
+        let oracle = Arc::new(GeneratorMusicOracle::new(
+            "test.music_sketch",
+            "Stub Music Sketch Oracle",
+            OracleBackendKind::RemoteApi,
+            ArcGen(Arc::clone(&stub)),
+        ));
+        let reg = OracleRegistry::zero_model().with_music(oracle);
+        let manifest = reg.manifest();
+        assert_eq!(
+            manifest.music.as_ref().map(|d| d.id.as_str()),
+            Some("test.music_sketch")
+        );
+
+        let req = MusicSketchRequest {
+            model: "music-v1".to_owned(),
+            prompt: "warm 80s analog poly pad".to_owned(),
+            negative_prompt: Some("no drums, not harsh".to_owned()),
+            bpm: Some(118.0),
+            key: Some("F minor".to_owned()),
+            duration_secs: 3.0,
+            role: MusicSketchRole::TimbreQuery,
+            reference_audio_path: None,
+            output_path: Some("/tmp/kerf_test_sketch.wav".to_owned()),
+        };
+
+        let ctx = OracleContext::default();
+        let resp = reg
+            .music
+            .as_ref()
+            .unwrap()
+            .generate_sketch(&req, &ctx)
+            .expect("music sketch succeeds");
+        assert_eq!(resp.role, MusicSketchRole::TimbreQuery);
+        assert_eq!(
+            resp.audio_path.as_deref(),
+            Some("/tmp/kerf_test_sketch.wav")
+        );
+        assert_eq!(
+            stub.seen_prompt.lock().unwrap().as_deref(),
+            Some("warm 80s analog poly pad")
+        );
+        assert_eq!(
+            stub.seen_role.lock().unwrap().as_deref(),
+            Some("timbre_query")
+        );
+
+        // Cancellation must be honored immediately.
+        ctx.request_cancel();
+        let err = reg
+            .music
+            .as_ref()
+            .unwrap()
+            .generate_sketch(&req, &ctx)
+            .expect_err("cancelled context must fail");
+        assert!(matches!(err, OracleError::Cancelled));
+
+        // Zero/non-finite duration must be rejected.
+        let ok_ctx = OracleContext::default();
+        let bad_req = MusicSketchRequest {
+            duration_secs: 0.0,
+            ..req
+        };
+        let err_dur = reg
+            .music
+            .as_ref()
+            .unwrap()
+            .generate_sketch(&bad_req, &ok_ctx)
+            .expect_err("zero duration must fail");
+        assert!(matches!(err_dur, OracleError::InvalidInput(_)));
     }
 }

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import importlib
 
-_LAZY_SUBMODULES = frozenset({"env", "posterior", "sim", "solve"})
+_LAZY_SUBMODULES = frozenset({"env", "music", "posterior", "sfx", "sim", "solve"})
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # contract
@@ -20,6 +20,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "KerfError": (".contract", "KerfError"),
     "__version__": (".contract", "__version__"),
     "engine_contract": (".contract", "engine_contract"),
+    # sfx (always-on procedural physics & transition SFX, zero external plugin exposure)
+    "SfxDownlifter": (".sfx", "SfxDownlifter"),
+    "SfxFire": (".sfx", "SfxFire"),
+    "SfxImpact": (".sfx", "SfxImpact"),
+    "SfxRiser": (".sfx", "SfxRiser"),
+    "SfxWhoosh": (".sfx", "SfxWhoosh"),
+    "SfxWind": (".sfx", "SfxWind"),
+    "render_sfx": (".sfx", "render_sfx"),
     # env (Closed-loop Physical AI Env & Headless Dataset Exporter)
     "DiffusionGuide": (".env", "DiffusionGuide"),
     "DomainRandomization": (".env", "DomainRandomization"),
@@ -151,6 +159,12 @@ __all__ = [
     "Project",
     "ProjectedTextures",
     "SE3",
+    "SfxDownlifter",
+    "SfxFire",
+    "SfxImpact",
+    "SfxRiser",
+    "SfxWhoosh",
+    "SfxWind",
     "ShardImpulse",
     "SimReport",
     "STDLIB_ALL",
@@ -158,6 +172,7 @@ __all__ = [
     "VolumeRender",
     "export_dataset",
     "optimize_wrangle_design",
+    "sfx",
     "sim",
     "simulate_articulation",
     "simulate_coupled",
@@ -186,10 +201,12 @@ __all__ = [
     "extract_instance_crop",
     "gltf_to_world",
     "look",
+    "music",
     "posterior",
     "project_mesh_textures",
     "read_glb",
     "read_project",
+    "render_sfx",
     "render_vdtm_view",
     "show_image",
     "solve",

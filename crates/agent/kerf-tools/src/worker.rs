@@ -68,6 +68,7 @@ const CAPABILITIES: &[&str] = &[
     "picture",
     "index",
     "scene",
+    "audio",
     "env.create",
     "env.reset",
     "env.step",
@@ -818,6 +819,7 @@ fn handle_method(
         "picture" => handle_picture(router, params),
         "index" => handle_index(router, params),
         "scene" => handle_scene(router, params),
+        "audio" => handle_audio(router, params),
         "env.create" => handle_env_create(params),
         "env.reset" => handle_env_reset(params),
         "env.step" => handle_env_step(params),
@@ -2084,6 +2086,25 @@ fn handle_scene(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Resul
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
     serde_json::from_str(&said)
         .map_err(|e| McpError::new(McpCode::HandlerFailed, format!("parsing scene answer: {e}")))
+}
+
+fn handle_audio(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let base_dir = params
+        .remove("baseDir")
+        .or_else(|| params.remove("base_dir"))
+        .and_then(|v| v.as_str().map(PathBuf::from))
+        .unwrap_or_else(|| router.directory().to_path_buf());
+    let request = params.remove("request");
+    let spec_val = request.unwrap_or(Value::Object(params));
+    let parsed: kerf_engine::audio::AudioStudioRequest =
+        serde_json::from_value(spec_val).map_err(|e| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("parsing audio spec: {e}"),
+            )
+        })?;
+    kerf_engine::audio::run_studio_request(&parsed, &base_dir)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e))
 }
 
 fn handle_env_create(mut params: Map<String, Value>) -> Result<Value, McpError> {

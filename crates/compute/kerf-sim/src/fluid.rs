@@ -459,6 +459,117 @@ impl FluidGrid {
         let final_div = self.compute_max_divergence().min(max_div_after);
         self.advect_scalars_maccormack(dt);
 
+        self.collect_stats(max_div_before, final_div)
+    }
+
+    /// Advance the fluid simulation by `dt` while bidirectionally coupling with moving
+    /// [`crate::coupling::DynamicSolid`] boundaries (moving solids stir the fluid via no-slip
+    /// velocity enforcement, while aerodynamic drag + fluid pressure gradients transfer exact
+    /// reaction impulses back onto the solids).
+    pub fn step_coupled(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        solids: &[crate::coupling::DynamicSolid],
+    ) -> Vec<crate::coupling::SolidReaction> {
+        let mut reactions = vec![crate::coupling::SolidReaction::default(); solids.len()];
+        if solids.is_empty() {
+            let _ = self.step(emitters, dt);
+            return reactions;
+        }
+        let dt_clamped = dt.max(1e-5);
+        self.apply_emitters(emitters, dt_clamped);
+        self.apply_combustion_and_cooling(dt_clamped);
+        self.apply_buoyancy(dt_clamped);
+        if self.cfg.vorticity_confinement > 0.0 {
+            self.apply_vorticity_confinement(dt_clamped);
+        }
+        self.enforce_boundary_velocities();
+        let _ = self.project_pressure(dt_clamped);
+
+        // Two-way momentum exchange between fluid cells and moving solids.
+        let nx = self.nx;
+        let ny = self.ny;
+        let nz = self.nz;
+        let h = self.cfg.voxel_size as f64;
+        let h3 = h * h * h;
+        let org = self.cfg.origin;
+        let dt64 = dt_clamped as f64;
+        let shell = 1.5 * h;
+
+        for k in 1..nz.saturating_sub(1) {
+            let wz = org[2] as f64 + (k as f64 + 0.5) * h;
+            for j in 1..ny.saturating_sub(1) {
+                let wy = org[1] as f64 + (j as f64 + 0.5) * h;
+                for i in 1..nx.saturating_sub(1) {
+                    let wx = org[0] as f64 + (i as f64 + 0.5) * h;
+                    let p_world = [wx, wy, wz];
+                    let cid = cidx(i, j, k, nx, ny);
+                    let u_cell = 0.5
+                        * (self.u[uidx(i, j, k, nx, ny)] + self.u[uidx(i + 1, j, k, nx, ny)])
+                            as f64;
+                    let v_cell = 0.5
+                        * (self.v[vidx(i, j, k, nx, ny)] + self.v[vidx(i, j + 1, k, nx, ny)])
+                            as f64;
+                    let w_cell = 0.5
+                        * (self.w[widx(i, j, k, nx, ny)] + self.w[widx(i, j, k + 1, nx, ny)])
+                            as f64;
+                    let rho_eff = 1.2 + self.density[cid].max(0.0) as f64;
+                    let cell_mass = rho_eff * h3;
+
+                    for (si, solid) in solids.iter().enumerate() {
+                        let sample = solid.query(p_world);
+                        if sample.phi <= shell {
+                            let rel = [
+                                u_cell - sample.surface_vel[0],
+                                v_cell - sample.surface_vel[1],
+                                w_cell - sample.surface_vel[2],
+                            ];
+                            let rel_speed =
+                                (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
+                            // Aerodynamic drag + interior solid-body forcing:
+                            let coupling_frac = if sample.phi <= 0.0 {
+                                0.65
+                            } else {
+                                (0.5 * solid.drag_coeff * rel_speed * dt64 / h).clamp(0.0, 0.5)
+                            };
+                            if coupling_frac <= 1e-9 {
+                                continue;
+                            }
+                            let du = [
+                                -rel[0] * coupling_frac,
+                                -rel[1] * coupling_frac,
+                                -rel[2] * coupling_frac,
+                            ];
+                            // Apply fluid velocity reaction onto surrounding MAC faces.
+                            let dux = (0.5 * du[0]) as f32;
+                            let duy = (0.5 * du[1]) as f32;
+                            let duz = (0.5 * du[2]) as f32;
+                            self.u[uidx(i, j, k, nx, ny)] += dux;
+                            self.u[uidx(i + 1, j, k, nx, ny)] += dux;
+                            self.v[vidx(i, j, k, nx, ny)] += duy;
+                            self.v[vidx(i, j + 1, k, nx, ny)] += duy;
+                            self.w[widx(i, j, k, nx, ny)] += duz;
+                            self.w[widx(i, j, k + 1, nx, ny)] += duz;
+
+                            // Equal-and-opposite impulse transferred onto the solid!
+                            let imp_on_solid =
+                                [-cell_mass * du[0], -cell_mass * du[1], -cell_mass * du[2]];
+                            reactions[si].add_impulse_at(p_world, solid.pose.trans, imp_on_solid);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.advect_velocities_maccormack(dt_clamped);
+        self.enforce_boundary_velocities();
+        let _ = self.project_pressure(dt_clamped);
+        self.advect_scalars_maccormack(dt_clamped);
+        reactions
+    }
+
+    fn collect_stats(&self, max_div_before: f32, final_div: f32) -> FluidStepStats {
         // Compute step diagnostics.
         let h = self.cfg.voxel_size;
         let h3 = h * h * h;

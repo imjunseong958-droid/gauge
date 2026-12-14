@@ -638,6 +638,14 @@ pub(crate) const MAX_ATTACHMENTS: usize = 64;
 impl KerfMcpRouter {
     /// `tx`: one transaction, as [`TransactionEnvelope`] says it.
     pub(crate) fn tx(&self, arguments: Value) -> Result<Value, McpError> {
+        self.tx_with_preview(arguments, true)
+    }
+
+    pub(crate) fn tx_with_preview(
+        &self,
+        arguments: Value,
+        include_preview: bool,
+    ) -> Result<Value, McpError> {
         let envelope: TransactionEnvelope =
             super::input(super::tools::strip_top_level_nulls(arguments))?;
         if envelope.attachments.len() > MAX_ATTACHMENTS {
@@ -650,7 +658,11 @@ impl KerfMcpRouter {
                 ),
             ));
         }
-        let (revision, _) = self.runtime.get_document(false)?;
+        let needs_project_doc = matches!(
+            envelope.mode,
+            TxMode::Stage | TxMode::Apply | TxMode::Revise
+        );
+        let (revision, doc_opt) = self.runtime.get_document(needs_project_doc)?;
         if envelope.base_revision != revision {
             return Err(super::revision_conflict(envelope.base_revision, revision));
         }
@@ -690,7 +702,12 @@ impl KerfMcpRouter {
                     TxMode::Revise => Some(self.own_proposal(&proposal()?, "revising")?),
                     _ => Some(self.own_proposal(&proposal()?, "extending")?),
                 };
-                return self.tx_stage(&envelope, target.as_deref());
+                return self.tx_stage(
+                    &envelope,
+                    target.as_deref(),
+                    needs_project_doc.then_some(doc_opt.as_str()),
+                    include_preview,
+                );
             }
             TxMode::Forward => {
                 alone("forward")?;
@@ -787,14 +804,20 @@ impl KerfMcpRouter {
     /// a later project, which makes there what no one looked at. kerfd checks both again under
     /// its lock as it accepts.
     pub(super) fn may_accept(&self, id: &str) -> Result<(), McpError> {
-        self.own_proposal(id, "accepting")?;
-        if self.decider()?.is_some()
-            && self
-                .proposal_entry(id)?
-                .versions
-                .iter()
-                .any(|version| version.forwarded)
-        {
+        let Some(session) = self.decider()? else {
+            return Ok(());
+        };
+        let entry = self.proposal_entry(id)?;
+        if entry.author.session.as_deref() != Some(session.as_str()) {
+            return Err(McpError::new(
+                McpCode::Permissions,
+                format!(
+                    "accepting proposal {id} is the person's to decide: it is {}'s, not this agent's",
+                    entry.author.name
+                ),
+            ));
+        }
+        if entry.versions.iter().any(|version| version.forwarded) {
             return Err(McpError::new(
                 McpCode::Permissions,
                 format!(
@@ -862,6 +885,8 @@ impl KerfMcpRouter {
         &self,
         envelope: &TransactionEnvelope,
         target: Option<&str>,
+        preloaded_doc: Option<&str>,
+        include_preview: bool,
     ) -> Result<Value, McpError> {
         if envelope.ops.is_empty() && envelope.attachments.is_empty() {
             return Err(McpError::new(
@@ -872,7 +897,10 @@ impl KerfMcpRouter {
         let extend = (envelope.mode == TxMode::Extend)
             .then_some(target)
             .flatten();
-        let (revision, before) = self.project_at(extend)?;
+        let (revision, before) = match (extend, preloaded_doc) {
+            (None, Some(doc)) => (envelope.base_revision, super::parse(doc, &self.catalog())?),
+            _ => self.project_at(extend)?,
+        };
         if revision != envelope.base_revision {
             return Err(super::revision_conflict(envelope.base_revision, revision));
         }
@@ -891,6 +919,7 @@ impl KerfMcpRouter {
             files: lowered.files,
             stage_only: envelope.mode != TxMode::Apply,
             base_revision: Some(envelope.base_revision),
+            skip_preview: !include_preview,
             ..EditInput::default()
         };
         let mut answer =

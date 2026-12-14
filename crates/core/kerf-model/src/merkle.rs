@@ -182,6 +182,16 @@ impl ProjectMerkle {
 /// Deterministic digest of a [`Catalog`] (all fx definitions, video/audio/mask intrinsic props,
 /// parameter types/ranges/options/animatable flags, and `reads_from` metadata).
 pub fn catalog_digest(catalog: &Catalog) -> MerkleHash {
+    let is_builtin = std::ptr::eq(catalog, Catalog::builtin())
+        || std::ptr::eq(catalog, Catalog::builtin_arc().as_ref());
+    if is_builtin {
+        static BUILTIN_DIGEST: std::sync::OnceLock<MerkleHash> = std::sync::OnceLock::new();
+        return *BUILTIN_DIGEST.get_or_init(|| compute_catalog_digest(Catalog::builtin()));
+    }
+    compute_catalog_digest(catalog)
+}
+
+fn compute_catalog_digest(catalog: &Catalog) -> MerkleHash {
     let mut h = Hasher::new(b"kerf.merkle.catalog.v2");
     hash_param_defs(&mut h, catalog.props(crate::Domain::Video));
     hash_param_defs(&mut h, catalog.props(crate::Domain::Audio));

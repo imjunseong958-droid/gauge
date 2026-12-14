@@ -152,6 +152,30 @@ impl DurableState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProjectionStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    inode: u64,
+}
+
+fn projection_stamp(path: &Path) -> Option<ProjectionStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some(ProjectionStamp {
+        modified,
+        len: meta.len(),
+        inode,
+    })
+}
+
 #[derive(Debug)]
 struct Runtime {
     _lock: RuntimeLock,
@@ -164,6 +188,7 @@ struct Runtime {
     journal_records_since_checkpoint: u64,
     projection_status: ProjectionStatus,
     projection_digest: Option<String>,
+    projection_stamp: Option<ProjectionStamp>,
     /// Whether the journal may hold a record this process does not know it holds: an append
     /// failed, and cutting the journal back did too, whatever the change carried. Only a
     /// start, which reads the journal, can tell; until then nothing is committed.
@@ -450,12 +475,14 @@ impl Runtime {
             if self.materialize_project().is_ok() {
                 self.projection_status = ProjectionStatus::Current;
                 self.projection_digest = projection_digest(&self.project_path).ok();
+                self.projection_stamp = projection_stamp(&self.project_path);
             } else {
                 // The canonical state is already committed in the journal;
                 // keep it in memory and require projection repair instead of
                 // reporting an ambiguous mutation failure to the caller.
                 self.projection_status = ProjectionStatus::Diverged;
                 self.projection_digest = None;
+                self.projection_stamp = None;
             }
         }
         if self.projection_status == ProjectionStatus::Current

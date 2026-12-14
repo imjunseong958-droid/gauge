@@ -221,7 +221,13 @@ impl KerfMcpRouter {
         let staged = first_pending(&snapshot)?;
         let proposal_id = staged.proposal_id.clone();
         let carried_said = self.takes_carried(&before, &applied_project, &carried)?;
-        let mut result = self.staged(staged, revision, &before, &applied_project)?;
+        let mut result = self.staged(
+            staged,
+            revision,
+            &before,
+            &applied_project,
+            input.skip_preview,
+        )?;
         // Where `snap=` put each edge it moved, which the diff shows only as where it is.
         if !applied_snapped.is_empty() {
             result["snapped"] = json!(applied_snapped);
@@ -540,7 +546,7 @@ impl KerfMcpRouter {
         let after = apply_script(&before, &catalog, &staged.script)
             .map_err(refused)?
             .project;
-        let mut result = self.staged(staged, revision, &before, &after)?;
+        let mut result = self.staged(staged, revision, &before, &after, false)?;
         result["forwarded"] = json!(id);
         Ok(result)
     }
@@ -554,6 +560,7 @@ impl KerfMcpRouter {
         revision: u64,
         before: &Project,
         after: &Project,
+        skip_preview: bool,
     ) -> Result<Value, McpError> {
         let catalog = self.catalog();
         // When a proposal attaches CAS files, `proposal_documents` resolves those paths into
@@ -567,14 +574,22 @@ impl KerfMcpRouter {
             let (_, after_document) = self.runtime.proposal_documents(&staged.proposal_id)?;
             parse(&after_document, &catalog)?
         };
-        let mut before_program = before.clone();
-        kerf_runtime::resolve_media_paths_with_catalog(&mut before_program, &catalog, &self.dir);
         let check = kerf_qc::qc::check_with_catalog(&after_program, &catalog, &self.dir).to_json();
-        let preview = match changed_range(before, after) {
-            None => json!({"unavailable": "the edit changes nothing on the sequence"}),
-            Some((sequence, from, to)) => self
-                .preview(&sequence, from, to, &before_program, &after_program)
-                .unwrap_or_else(|error| json!({"unavailable": error.message})),
+        let preview = if skip_preview {
+            json!({"unavailable": "preview omitted by caller"})
+        } else {
+            let mut before_program = before.clone();
+            kerf_runtime::resolve_media_paths_with_catalog(
+                &mut before_program,
+                &catalog,
+                &self.dir,
+            );
+            match changed_range(before, after) {
+                None => json!({"unavailable": "the edit changes nothing on the sequence"}),
+                Some((sequence, from, to)) => self
+                    .preview(&sequence, from, to, &before_program, &after_program)
+                    .unwrap_or_else(|error| json!({"unavailable": error.message})),
+            }
         };
         Ok(json!({
             "proposal": staged.proposal_id,

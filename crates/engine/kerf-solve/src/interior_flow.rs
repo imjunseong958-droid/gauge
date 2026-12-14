@@ -714,20 +714,18 @@ pub fn eval_interior_motion_adjoint(
     )
 }
 
-/// Same as [`eval_interior_motion_adjoint`] with homotopy continuation multipliers
-/// `[flow_mul, photo_mul]` so Stage 1 uses wide-basin optical flow and Stage 2 locks onto
-/// zero-bias direct mesoscale photometry.
-pub fn eval_interior_motion_adjoint_scaled(
+/// Reverse-mode vertex-adjoint version of [`eval_interior_motion_adjoint_scaled`] that
+/// accumulates `dE_interior / d(world_verts[vi])` directly into `g_vert_out` without requiring
+/// a dense `V * n_params` vertex Jacobian matrix.
+pub(crate) fn eval_interior_motion_vertex_adjoints_scaled(
     prev: &InteriorPrevState<'_>,
     world_verts: &[[f64; 3]],
-    dverts_dtheta: &[[f64; 3]],
-    n_params: usize,
     cam: &AdjointCamera,
     cur_zbuf: &[f64],
     [flow_mul, photo_mul]: [f64; 2],
-) -> InteriorAdjointEval {
+    g_vert_out: &mut [[f64; 3]],
+) -> (f64, usize, f64) {
     let (w, h) = (cam.width, cam.height);
-    let mut grad = vec![0.0f64; n_params];
     let lambda_flow = prev.lambda_flow * flow_mul;
     let lambda_photo = prev.lambda_photo * photo_mul;
     if prev.anchors.is_empty()
@@ -736,12 +734,7 @@ pub fn eval_interior_motion_adjoint_scaled(
         || prev.pair.flow.height != h
         || (lambda_flow <= 1e-9 && lambda_photo <= 1e-9)
     {
-        return InteriorAdjointEval {
-            energy: 0.0,
-            grad,
-            active_samples: 0,
-            mean_flow_err_px: 0.0,
-        };
+        return (0.0, 0, 0.0);
     }
 
     let px_scale = (0.08 * h as f64).max(4.0);
@@ -753,6 +746,7 @@ pub fn eval_interior_motion_adjoint_scaled(
     let mut w_sum = 0.0f64;
     let mut flow_err_sum = 0.0f64;
     let mut active_samples = 0usize;
+    let mut local_g = vec![[0.0f64; 3]; world_verts.len()];
 
     let is_visible_cur = |p: [f64; 3]| -> bool {
         let px = p[0].floor() as isize;
@@ -837,40 +831,69 @@ pub fn eval_interior_motion_adjoint_scaled(
             w_v * (gu * du_dx[1] + gv * dv_dx[1]),
             w_v * (gu * du_dx[2] + gv * dv_dx[2]),
         ];
-        let base_a = va * n_params;
-        let base_b = vb * n_params;
-        let base_c = vc * n_params;
-        for (k, g_slot) in grad.iter_mut().enumerate().take(n_params) {
-            let da = dverts_dtheta[base_a + k];
-            let db = dverts_dtheta[base_b + k];
-            let dc = dverts_dtheta[base_c + k];
-            let d_surf = [
-                bw0 * da[0] + bw1 * db[0] + bw2 * dc[0],
-                bw0 * da[1] + bw1 * db[1] + bw2 * dc[1],
-                bw0 * da[2] + bw1 * db[2] + bw2 * dc[2],
-            ];
-            *g_slot += g_world[0] * d_surf[0] + g_world[1] * d_surf[1] + g_world[2] * d_surf[2];
-        }
+        local_g[va][0] += bw0 * g_world[0];
+        local_g[va][1] += bw0 * g_world[1];
+        local_g[va][2] += bw0 * g_world[2];
+        local_g[vb][0] += bw1 * g_world[0];
+        local_g[vb][1] += bw1 * g_world[1];
+        local_g[vb][2] += bw1 * g_world[2];
+        local_g[vc][0] += bw2 * g_world[0];
+        local_g[vc][1] += bw2 * g_world[1];
+        local_g[vc][2] += bw2 * g_world[2];
     }
 
     if active_samples == 0 || w_sum <= 1e-9 {
-        return InteriorAdjointEval {
-            energy: 0.0,
-            grad,
-            active_samples: 0,
-            mean_flow_err_px: 0.0,
-        };
+        return (0.0, 0, 0.0);
     }
 
     let inv_w = 1.0 / w_sum;
-    for g in &mut grad {
-        *g *= inv_w;
+    for (dst, src) in g_vert_out.iter_mut().zip(&local_g) {
+        dst[0] += src[0] * inv_w;
+        dst[1] += src[1] * inv_w;
+        dst[2] += src[2] * inv_w;
+    }
+    (e_sum * inv_w, active_samples, flow_err_sum * inv_w)
+}
+
+/// Same as [`eval_interior_motion_adjoint`] with homotopy continuation multipliers
+/// `[flow_mul, photo_mul]` so Stage 1 uses wide-basin optical flow and Stage 2 locks onto
+/// zero-bias direct mesoscale photometry.
+pub fn eval_interior_motion_adjoint_scaled(
+    prev: &InteriorPrevState<'_>,
+    world_verts: &[[f64; 3]],
+    dverts_dtheta: &[[f64; 3]],
+    n_params: usize,
+    cam: &AdjointCamera,
+    cur_zbuf: &[f64],
+    scales: [f64; 2],
+) -> InteriorAdjointEval {
+    let mut g_vert = vec![[0.0f64; 3]; world_verts.len()];
+    let (energy, active_samples, mean_flow_err_px) = eval_interior_motion_vertex_adjoints_scaled(
+        prev,
+        world_verts,
+        cam,
+        cur_zbuf,
+        scales,
+        &mut g_vert,
+    );
+    let mut grad = vec![0.0f64; n_params];
+    if active_samples > 0 {
+        for (vi, &gv) in g_vert.iter().enumerate() {
+            if gv == [0.0, 0.0, 0.0] {
+                continue;
+            }
+            let base = vi * n_params;
+            for (k, g_slot) in grad.iter_mut().enumerate().take(n_params) {
+                let d = dverts_dtheta[base + k];
+                *g_slot += gv[0] * d[0] + gv[1] * d[1] + gv[2] * d[2];
+            }
+        }
     }
     InteriorAdjointEval {
-        energy: e_sum * inv_w,
+        energy,
         grad,
         active_samples,
-        mean_flow_err_px: flow_err_sum * inv_w,
+        mean_flow_err_px,
     }
 }
 

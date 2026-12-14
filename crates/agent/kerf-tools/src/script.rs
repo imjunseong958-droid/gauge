@@ -25,6 +25,8 @@ use super::{KerfMcpRouter, McpCode, McpError, ToolAnnotations};
 use kerf_engine::error::EngineError;
 use kerf_engine::process::sidecar::output_cancellable;
 pub use kerf_engine::process::sidecar::CancellationToken;
+#[cfg(unix)]
+use kerf_engine::process::sidecar::Sidecar;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,7 +37,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -260,6 +262,7 @@ impl KerfMcpRouter {
             Some(&self.cancel),
             &self.agents_env()?,
             true,
+            Some(&self.py_zygote),
         )?;
         let (proposals, cas_files) = self.collect_staged_proposals(&before_proposals);
         // `kerf-runtime` lists proposals newest-first, so index 0 is the latest staged proposal.
@@ -518,6 +521,7 @@ pub fn run_for_person(
             (crate::worker::WORKER_ENDPOINT_ENV, None),
         ],
         false,
+        None,
     )
     .map_err(|error| error.message)
 }
@@ -637,10 +641,393 @@ if script_dir:
 runpy.run_path(target, run_name='__main__')
 "#;
 
+#[cfg(unix)]
+const SANDBOX_ZYGOTE: &str = r#"import atexit, json, os, resource, runpy, select, signal, sys, time, traceback
+
+# Pre-import kpy core before forking so children inherit compiled bytecode via CoW with
+# zero open sockets or background threads.
+try:
+    import kpy  # noqa: F401
+    import kpy.project  # noqa: F401
+except Exception:
+    pass
+
+_sig_r, _sig_w = os.pipe()
+os.set_blocking(_sig_r, False)
+os.set_blocking(_sig_w, False)
+signal.signal(signal.SIGCHLD, lambda _s, _f: None)
+signal.set_wakeup_fd(_sig_w, warn_on_full_buffer=False)
+
+def _cap(res, soft, hard):
+    try:
+        cur_s, cur_h = resource.getrlimit(res)
+        if cur_h != resource.RLIM_INFINITY:
+            hard = min(hard, cur_h)
+        if cur_s != resource.RLIM_INFINITY:
+            soft = min(soft, cur_s)
+        soft = min(soft, hard)
+        resource.setrlimit(res, (soft, hard))
+    except (OSError, ValueError):
+        pass
+
+def _kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+def _drain_pipe(fd):
+    while True:
+        try:
+            if not os.read(fd, 4096):
+                break
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+
+sys.stdout.write(json.dumps({"ready": True}) + "\n")
+sys.stdout.flush()
+
+_stdin_fd = sys.stdin.fileno()
+_buf = b""
+
+def _read_line():
+    global _buf
+    while b"\n" not in _buf:
+        chunk = os.read(_stdin_fd, 65536)
+        if not chunk:
+            return None
+        _buf += chunk
+    line, _buf = _buf.split(b"\n", 1)
+    return line.decode("utf-8", errors="replace")
+
+while True:
+    raw = _read_line()
+    if raw is None:
+        break
+    raw = raw.strip()
+    if not raw or raw == "cancel":
+        continue
+    req = json.loads(raw)
+    target = req["target"]
+    args = req["args"]
+    tmpdir = req.get("tmpdir")
+    show_images = req.get("show_images")
+    cpu = int(req["cpu"])
+    fsize = int(req["fsize"])
+    nofile = int(req["nofile"])
+    out_path = req["stdout"]
+    err_path = req["stderr"]
+    timeout_s = float(req["timeout"])
+    _drain_pipe(_sig_r)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        code = 0
+        try:
+            signal.set_wakeup_fd(-1)
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            os.close(_sig_r)
+            os.close(_sig_w)
+            try:
+                os.setsid()
+            except OSError:
+                pass
+            _cap(resource.RLIMIT_CPU, cpu, cpu + 5)
+            _cap(resource.RLIMIT_FSIZE, fsize, fsize)
+            _cap(resource.RLIMIT_CORE, 0, 0)
+            _cap(resource.RLIMIT_NOFILE, nofile, nofile)
+            if tmpdir:
+                os.environ["TMPDIR"] = tmpdir
+                os.environ["TEMP"] = tmpdir
+                os.environ["TMP"] = tmpdir
+            if show_images:
+                os.environ["KERF_SHOW_IMAGES_FILE"] = show_images
+            else:
+                os.environ.pop("KERF_SHOW_IMAGES_FILE", None)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            err_fd = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.dup2(devnull, 0)
+            os.dup2(out_fd, 1)
+            os.dup2(err_fd, 2)
+            os.close(devnull)
+            os.close(out_fd)
+            os.close(err_fd)
+            sys.argv = [target] + list(args)
+            script_dir = os.path.dirname(os.path.abspath(target))
+            if script_dir:
+                if sys.path and sys.path[0] == "":
+                    sys.path[0] = script_dir
+                elif script_dir not in sys.path:
+                    sys.path.insert(0, script_dir)
+            runpy.run_path(target, run_name="__main__")
+        except SystemExit as exc:
+            if exc.code is None:
+                code = 0
+            elif isinstance(exc.code, int):
+                code = exc.code
+            else:
+                sys.stderr.write(f"{exc.code}\n")
+                code = 1
+        except BaseException:
+            traceback.print_exc()
+            code = 1
+        finally:
+            try:
+                atexit._run_exitfuncs()
+            except BaseException:
+                pass
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except BaseException:
+                pass
+        os._exit(code & 0xFF)
+    deadline = time.monotonic() + timeout_s
+    timed_out = False
+    cancelled = False
+    exit_code = None
+    while True:
+        wpid, status = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            if os.WIFEXITED(status):
+                exit_code = os.WEXITSTATUS(status)
+            elif os.WIFSIGNALED(status):
+                exit_code = -os.WTERMSIG(status)
+            else:
+                exit_code = 1
+            break
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            timed_out = True
+            _kill_group(pid)
+            os.waitpid(pid, 0)
+            break
+        if _buf:
+            cancelled = True
+            _kill_group(pid)
+            os.waitpid(pid, 0)
+            break
+        try:
+            rlist, _, _ = select.select([_sig_r, _stdin_fd], [], [], rem)
+        except InterruptedError:
+            continue
+        if _sig_r in rlist:
+            _drain_pipe(_sig_r)
+        if _stdin_fd in rlist:
+            chunk = os.read(_stdin_fd, 4096)
+            if not chunk or b"cancel" in chunk:
+                cancelled = True
+                _kill_group(pid)
+                os.waitpid(pid, 0)
+                if not chunk:
+                    sys.exit(0)
+                break
+            _buf += chunk
+    sys.stdout.write(json.dumps({
+        "exit": exit_code,
+        "timedOut": timed_out,
+        "cancelled": cancelled,
+    }) + "\n")
+    sys.stdout.flush()
+"#;
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct ZygoteKey {
+    program: OsString,
+    cwd: PathBuf,
+    envs: Vec<(OsString, Option<OsString>)>,
+}
+
+/// Resident pre-forking Python sandbox worker (Unix) that keeps `kpy` imported in memory
+/// while isolating every script execution in a fresh `os.fork()` child with OS `setrlimit` caps.
+#[cfg(unix)]
+pub(crate) struct PythonZygote {
+    key: ZygoteKey,
+    _sidecar: Sidecar,
+    stdin: Arc<Mutex<std::process::ChildStdin>>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(not(unix))]
+pub(crate) struct PythonZygote;
+
+#[cfg(unix)]
+enum ZygoteRun {
+    Ran {
+        exit_code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+    Cancelled,
+}
+
+#[cfg(unix)]
+fn zygote_disabled() -> bool {
+    matches!(
+        std::env::var("KERF_PYTHON_NO_ZYGOTE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+#[cfg(unix)]
+impl PythonZygote {
+    fn spawn(
+        key: ZygoteKey,
+        directory: &Path,
+        program: &std::ffi::OsStr,
+        envs: &[(OsString, Option<OsString>)],
+    ) -> Option<Self> {
+        use std::io::BufRead;
+        use std::process::Stdio;
+        let mut cmd = Command::new(program);
+        cmd.current_dir(directory);
+        for (k, v) in envs {
+            match v {
+                Some(val) => {
+                    cmd.env(k, val);
+                }
+                None => {
+                    cmd.env_remove(k);
+                }
+            }
+        }
+        cmd.args(["-u", "-c", SANDBOX_ZYGOTE])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut sidecar = Sidecar::start_uncancellable(&mut cmd).ok()?;
+        let stdin = sidecar.stdin.take()?;
+        let mut stdout = std::io::BufReader::new(sidecar.stdout.take()?);
+        let mut ready_line = String::new();
+        let read_ok = stdout.read_line(&mut ready_line).ok().unwrap_or(0) > 0;
+        let ready = read_ok
+            && serde_json::from_str::<Value>(ready_line.trim())
+                .ok()
+                .and_then(|v| v.get("ready").and_then(Value::as_bool))
+                == Some(true);
+        if !ready {
+            sidecar.kill();
+            return None;
+        }
+        Some(Self {
+            key,
+            _sidecar: sidecar,
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout,
+        })
+    }
+
+    fn run_script(
+        &mut self,
+        shown: &str,
+        args: &[String],
+        tmpdir: &Path,
+        show_images_manifest: Option<&Path>,
+        timeout: Duration,
+        stop: Option<&CancellationToken>,
+    ) -> Option<ZygoteRun> {
+        use std::io::{BufRead, Write};
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            return Some(ZygoteRun::Cancelled);
+        }
+        let stdout_path = tmpdir.join(".kerf-stdout");
+        let stderr_path = tmpdir.join(".kerf-stderr");
+        let req = json!({
+            "target": shown,
+            "args": args,
+            "tmpdir": tmpdir.to_string_lossy(),
+            "show_images": show_images_manifest.map(|p| p.to_string_lossy().into_owned()),
+            "cpu": timeout.as_secs(),
+            "fsize": SANDBOX_MAX_FILE_BYTES,
+            "nofile": SANDBOX_MAX_NOFILE,
+            "stdout": stdout_path.to_string_lossy(),
+            "stderr": stderr_path.to_string_lossy(),
+            "timeout": timeout.as_secs_f64(),
+        });
+        let mut line = serde_json::to_vec(&req).ok()?;
+        line.push(b'\n');
+        {
+            let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
+            if stdin.write_all(&line).is_err() || stdin.flush().is_err() {
+                return None;
+            }
+        }
+        // Only spawn a cancel-watcher thread if a cancellation token is supplied; wake it
+        // immediately via Condvar when the child finishes so there is zero exit latency.
+        let done_signal = stop.map(|token| {
+            let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let pair_bg = pair.clone();
+            let stdin_bg = self.stdin.clone();
+            let token_bg = token.clone();
+            let handle = thread::spawn(move || {
+                let (lock, cvar) = &*pair_bg;
+                let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*done {
+                    if token_bg.is_cancelled() {
+                        let mut stdin = stdin_bg.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = stdin.write_all(b"cancel\n");
+                        let _ = stdin.flush();
+                        break;
+                    }
+                    let (guard, _) = cvar
+                        .wait_timeout(done, Duration::from_millis(25))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    done = guard;
+                }
+            });
+            (pair, handle)
+        });
+        let mut resp_line = String::new();
+        let bytes = self.stdout.read_line(&mut resp_line).ok().unwrap_or(0);
+        if let Some((pair, handle)) = done_signal {
+            {
+                let mut done = pair.0.lock().unwrap_or_else(PoisonError::into_inner);
+                *done = true;
+                pair.1.notify_all();
+            }
+            let _ = handle.join();
+        }
+        if bytes == 0 {
+            return None;
+        }
+        let resp: Value = serde_json::from_str(resp_line.trim()).ok()?;
+        if resp.get("cancelled").and_then(Value::as_bool) == Some(true) {
+            return Some(ZygoteRun::Cancelled);
+        }
+        if resp.get("timedOut").and_then(Value::as_bool) == Some(true) {
+            return Some(ZygoteRun::TimedOut);
+        }
+        let exit_code = resp.get("exit").and_then(Value::as_i64).map(|c| c as i32);
+        let stdout = fs::read(&stdout_path).unwrap_or_default();
+        let stderr = fs::read(&stderr_path).unwrap_or_default();
+        Some(ZygoteRun::Ran {
+            exit_code,
+            stdout,
+            stderr,
+        })
+    }
+}
+
 /// Run the script `shown` names from `directory`, in it, and say what it did. It is started
 /// with the variables `told` names set, or removed where they have no value: who it acts as
 /// ([`super::ACTING_AS`]). When `sandboxed` is true, isolates `TMPDIR` inside `.kerf/cache/py-tmp`
 /// and applies OS resource limits (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_CORE`, `RLIMIT_NOFILE`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "script runner threads directory, target, args, timeout, cancel token, env overrides, sandbox flag, and optional zygote pool"
+)]
 fn execute(
     directory: &Path,
     shown: &str,
@@ -649,6 +1036,7 @@ fn execute(
     stop: Option<&CancellationToken>,
     told: &[(&str, Option<String>)],
     sandboxed: bool,
+    zygote_slot: Option<&Arc<Mutex<Option<PythonZygote>>>>,
 ) -> Result<Value, McpError> {
     let timeout = Duration::from_secs(
         timeout_seconds
@@ -660,6 +1048,119 @@ fn execute(
     // It runs in the project folder, so it is named from there: the folder itself may be
     // a relative path, which would be read from inside it otherwise.
     let project = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let isolated_tmp = if sandboxed {
+        Some(IsolatedTmp::new(&project))
+    } else {
+        None
+    };
+    let isolated_tmp_active = isolated_tmp.as_ref().is_some_and(|t| t.path().is_some());
+
+    let show_images_manifest = isolated_tmp
+        .as_ref()
+        .and_then(IsolatedTmp::path)
+        .map(|tmp_path| tmp_path.join(".kerf-show-images.jsonl"));
+
+    // Fast path (Unix, sandboxed): fork from the router's pre-warmed PythonZygote so `kpy`
+    // is inherited via CoW without re-parsing ~12k LOC per call while keeping full process
+    // and RLIMIT isolation. Falls back seamlessly if busy, disabled, or non-standard Python.
+    #[cfg(unix)]
+    if sandboxed
+        && !zygote_disabled()
+        && let Some(slot) = zygote_slot
+        && let Some(tmp_path) = isolated_tmp.as_ref().and_then(IsolatedTmp::path)
+        && let Ok(mut guard) = slot.try_lock()
+    {
+        let base_cmd = python_command(Path::new(shown), &[], None, Some(&project), None);
+        let program = base_cmd.get_program().to_os_string();
+        let mut envs: Vec<(OsString, Option<OsString>)> = base_cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        for (name, value) in told {
+            let key = OsString::from(name);
+            envs.retain(|(k, _)| k != &key);
+            envs.push((key, value.as_ref().map(OsString::from)));
+        }
+        envs.sort_by(|a, b| a.0.cmp(&b.0));
+        let key = ZygoteKey {
+            program: program.clone(),
+            cwd: project.clone(),
+            envs: envs.clone(),
+        };
+        let needs_spawn = guard.as_ref().is_none_or(|z| z.key != key);
+        if needs_spawn {
+            *guard = PythonZygote::spawn(key, directory, &program, &envs);
+        }
+        if let Some(zygote) = guard.as_mut() {
+            match zygote.run_script(
+                shown,
+                args,
+                tmp_path,
+                show_images_manifest.as_deref(),
+                timeout,
+                stop,
+            ) {
+                Some(run) => {
+                    drop(guard);
+                    let shown_images = show_images_manifest
+                        .as_deref()
+                        .map(|manifest| collect_shown_images(&project, Some(tmp_path), manifest))
+                        .unwrap_or_default();
+                    drop(isolated_tmp);
+                    let wrote = wrote(directory, &before, started);
+                    let mut answer = json!({
+                        "script": shown,
+                        "wrote": wrote,
+                        "sandbox": {
+                            "isolatedTmp": isolated_tmp_active,
+                            "rlimits": true,
+                            "cpuLimitSeconds": timeout.as_secs(),
+                            "maxFileBytes": SANDBOX_MAX_FILE_BYTES,
+                        },
+                    });
+                    if !shown_images.is_empty() {
+                        answer["images"] = json!(shown_images);
+                    }
+                    match run {
+                        ZygoteRun::Ran {
+                            exit_code,
+                            stdout,
+                            stderr,
+                        } => {
+                            answer["status"] = json!(if exit_code == Some(0) {
+                                "ran"
+                            } else {
+                                "failed"
+                            });
+                            answer["exit"] = json!(exit_code);
+                            answer["stdout"] = json!(tail(&stdout));
+                            answer["stderr"] = json!(tail(&stderr));
+                        }
+                        ZygoteRun::Cancelled => {
+                            answer["status"] = json!("stopped");
+                            answer["error"] = json!("stopped before it ended");
+                        }
+                        ZygoteRun::TimedOut => {
+                            answer["status"] = json!("timedOut");
+                            answer["error"] = json!(format!(
+                                "stopped after {}s; raise `timeoutSeconds` (at most {MAX_TIMEOUT_SECONDS}) \
+                                 or do less in one script",
+                                timeout.as_secs()
+                            ));
+                        }
+                    }
+                    return Ok(answer);
+                }
+                None => {
+                    // Zygote died or failed unexpectedly; clear it and fall back to fresh spawn.
+                    *guard = None;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = zygote_slot;
+
     let mut command = if sandboxed {
         let mut cmd = python_command(Path::new(shown), &[], None, Some(&project), None);
         // Replace the trailing script arg with `-c <SANDBOX_BOOTSTRAP> <cpu> <fsize> <nofile> <shown> <args...>`
@@ -697,51 +1198,52 @@ fn execute(
             None => command.env_remove(name),
         };
     }
-    let isolated_tmp = if sandboxed {
-        let tmp = IsolatedTmp::new(&project);
-        if let Some(tmp_path) = tmp.path() {
-            command.env("TMPDIR", tmp_path);
-            command.env("TEMP", tmp_path);
-            command.env("TMP", tmp_path);
-        }
-        Some(tmp)
-    } else {
-        None
-    };
-    let show_images_manifest = isolated_tmp
-        .as_ref()
-        .and_then(IsolatedTmp::path)
-        .map(|tmp_path| tmp_path.join(".kerf-show-images.jsonl"));
+    if let Some(tmp_path) = isolated_tmp.as_ref().and_then(IsolatedTmp::path) {
+        command.env("TMPDIR", tmp_path);
+        command.env("TEMP", tmp_path);
+        command.env("TMP", tmp_path);
+    }
     if let Some(manifest) = &show_images_manifest {
         command.env(SHOW_IMAGES_ENV, manifest);
     } else {
         command.env_remove(SHOW_IMAGES_ENV);
     }
     // It ends when it is done, when its time is up, or when it is stopped: whichever is first.
+    // Condvar wakes the watchdog immediately on process exit (eliminating up to 50 ms idle wait).
     let ending = CancellationToken::new();
-    let done = Arc::new(AtomicBool::new(false));
+    let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let timed_out = Arc::new(AtomicBool::new(false));
     let watch = {
-        let (ending, done, timed_out) = (ending.clone(), done.clone(), timed_out.clone());
+        let (ending, done_pair, timed_out) = (ending.clone(), done_pair.clone(), timed_out.clone());
         let stop = stop.cloned();
         let deadline = Instant::now() + timeout;
         thread::spawn(move || {
-            while !done.load(Ordering::SeqCst) {
+            let (lock, cvar) = &*done_pair;
+            let mut done = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*done {
                 if stop.as_ref().is_some_and(CancellationToken::is_cancelled) {
                     return ending.cancel();
                 }
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     timed_out.store(true, Ordering::SeqCst);
                     return ending.cancel();
                 }
-                thread::sleep(Duration::from_millis(50));
+                let step = (deadline - now).min(Duration::from_millis(50));
+                let (guard, _) = cvar
+                    .wait_timeout(done, step)
+                    .unwrap_or_else(PoisonError::into_inner);
+                done = guard;
             }
         })
     };
     let output = output_cancellable(&mut command, &ending);
-    done.store(true, Ordering::SeqCst);
+    {
+        let mut done = done_pair.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *done = true;
+        done_pair.1.notify_all();
+    }
     let _ = watch.join();
-    let isolated_tmp_active = isolated_tmp.as_ref().is_some_and(|t| t.path().is_some());
     let shown_images = show_images_manifest
         .as_deref()
         .map(|manifest| {

@@ -701,7 +701,7 @@ fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (
             );
         }
     };
-    let Some(obj) = request.as_object() else {
+    let Value::Object(mut obj) = request else {
         return (
             error_envelope(
                 Value::Null,
@@ -713,8 +713,11 @@ fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (
             false,
         );
     };
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+    let id = obj.remove("id").unwrap_or(Value::Null);
+    let Some(method) = obj.remove("method").and_then(|value| match value {
+        Value::String(s) => Some(s),
+        _ => None,
+    }) else {
         return (
             error_envelope(
                 id,
@@ -726,9 +729,9 @@ fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (
             false,
         );
     };
-    let params = match obj.get("params") {
+    let params = match obj.remove("params") {
         None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(map)) => map.clone(),
+        Some(Value::Object(map)) => map,
         Some(_) => {
             return (
                 error_envelope(
@@ -757,7 +760,7 @@ fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (
 
     let id_for_panic = id.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        handle_method(router, method, params)
+        handle_method(router, &method, params)
     }));
     match result {
         Ok(Ok(value)) => (ok_envelope(id, value), false, false),
@@ -963,7 +966,11 @@ fn handle_tx(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<V
         }
         return handle_check(router, params, mode == "validate");
     }
-    call_router_tool(router, "tx", Value::Object(params), include_images)
+    let mut result = router.tx_with_preview(Value::Object(params), include_images)?;
+    if !include_images {
+        omit_images(&mut result);
+    }
+    Ok(result)
 }
 
 fn handle_check(

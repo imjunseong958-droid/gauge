@@ -280,6 +280,9 @@ pub struct KerfMcpRouter {
     /// Active local worker IPC endpoint attached to this router, shared by every copy so
     /// sandboxed `python` tool runs reuse this process's warm Phase 3 caches.
     worker_endpoint: Arc<Mutex<Option<String>>>,
+    /// Resident pre-forking Python sandbox zygote (Unix) that keeps `kpy` warm in memory
+    /// across `python` tool calls while preserving per-run OS process & RLIMIT isolation.
+    py_zygote: Arc<Mutex<Option<script::PythonZygote>>>,
 }
 
 /// What a router is about to begin, for the host it runs in to let or refuse
@@ -346,6 +349,7 @@ impl KerfMcpRouter {
             drawing: Arc::default(),
             cancel: kerf_engine::CancellationToken::new(),
             worker_endpoint: Arc::default(),
+            py_zygote: Arc::default(),
         })
     }
 

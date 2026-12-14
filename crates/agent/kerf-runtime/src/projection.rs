@@ -177,10 +177,12 @@ pub fn pose_keys(clip: &ViewClip, rate: Rate, fps: Option<f64>) -> Option<Value>
         let Param::Animated(cut) = uncut.keyed_at(&times) else {
             return None;
         };
+        let cut_interp: HashMap<Time, Interp> =
+            cut.iter().map(|key| (key.at, key.interp)).collect();
         times
             .iter()
             .map(|at| {
-                let easing = cut.iter().find(|key| key.at == *at)?.interp;
+                let easing = *cut_interp.get(at)?;
                 Some((uncut.value_at(*at).as_number()?, easing))
             })
             .collect::<Option<Vec<(f64, Interp)>>>()
@@ -243,6 +245,13 @@ pub fn document_view(
     pose_fps: Option<f64>,
 ) -> Value {
     let written = kerf_lang::keyed_as_written(text);
+    let mut written_by_clip: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    for w in &written {
+        written_by_clip
+            .entry((w.sequence.as_str(), w.clip.as_str()))
+            .or_default()
+            .push((w.param.as_str(), w.text.as_str()));
+    }
     let sequences: Vec<Value> = project
         .sequences
         .iter()
@@ -276,13 +285,14 @@ pub fn document_view(
                 if let Some(pose) = pose.get(id.as_str()) {
                     clip["poseKeys"] = pose.clone();
                 }
-                let as_written: serde_json::Map<String, Value> = written
-                    .iter()
-                    .filter(|w| w.sequence == sequence.id.as_str() && w.clip == id)
-                    .map(|w| (w.param.clone(), json!(w.text)))
-                    .collect();
-                if !as_written.is_empty() {
-                    clip["written"] = Value::Object(as_written);
+                if let Some(entries) = written_by_clip.get(&(sequence.id.as_str(), id.as_str())) {
+                    let as_written: serde_json::Map<String, Value> = entries
+                        .iter()
+                        .map(|&(param, val)| (param.to_owned(), json!(val)))
+                        .collect();
+                    if !as_written.is_empty() {
+                        clip["written"] = Value::Object(as_written);
+                    }
                 }
             }
             let mut said = json!({

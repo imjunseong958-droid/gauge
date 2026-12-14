@@ -116,71 +116,110 @@ pub(crate) fn fill_holes_isotropic(
         return;
     };
     seed_bfs_unknowns(linear, known, aw, ah);
-    const OMEGA: f32 = 1.65;
+    // Pre-collect unknown pixels split by checkerboard parity and interior/border so each
+    // Red-Black SOR iteration touches only unknown texels (exact same update order).
+    let mut red_int: Vec<usize> = Vec::new();
+    let mut red_edge: Vec<(usize, usize, usize)> = Vec::new();
+    let mut black_int: Vec<usize> = Vec::new();
+    let mut black_edge: Vec<(usize, usize, usize)> = Vec::new();
+    for y in 0..ah {
+        let row = y * aw;
+        let y_int = y > 0 && y + 1 < ah;
+        for x in 0..aw {
+            let idx = row + x;
+            if known[idx] {
+                continue;
+            }
+            let parity = (x + y) & 1;
+            if y_int && x > 0 && x + 1 < aw {
+                if parity == 0 {
+                    red_int.push(idx);
+                } else {
+                    black_int.push(idx);
+                }
+            } else if parity == 0 {
+                red_edge.push((x, y, idx));
+            } else {
+                black_edge.push((x, y, idx));
+            }
+        }
+    }
+    if red_int.is_empty() && red_edge.is_empty() && black_int.is_empty() && black_edge.is_empty() {
+        return;
+    }
+    const OMEGA: f64 = 1.65;
+    let one_minus_omega = 1.0 - OMEGA;
+    let omega_quarter = OMEGA * 0.25;
     for _ in 0..pde_iters {
-        for parity in 0..2 {
-            for y in 0..ah {
-                let row = y * aw;
-                let x_start = (y + parity) & 1;
-                let mut x = x_start;
-                while x < aw {
-                    let idx = row + x;
-                    if !known[idx] {
-                        let mut sum = [0.0f64; 3];
-                        let mut cnt = 0.0f64;
-                        if x > 0 {
-                            let c = linear[idx - 1];
-                            sum = [
-                                sum[0] + f64::from(c[0]),
-                                sum[1] + f64::from(c[1]),
-                                sum[2] + f64::from(c[2]),
-                            ];
-                            cnt += 1.0;
-                        }
-                        if x + 1 < aw {
-                            let c = linear[idx + 1];
-                            sum = [
-                                sum[0] + f64::from(c[0]),
-                                sum[1] + f64::from(c[1]),
-                                sum[2] + f64::from(c[2]),
-                            ];
-                            cnt += 1.0;
-                        }
-                        if y > 0 {
-                            let c = linear[idx - aw];
-                            sum = [
-                                sum[0] + f64::from(c[0]),
-                                sum[1] + f64::from(c[1]),
-                                sum[2] + f64::from(c[2]),
-                            ];
-                            cnt += 1.0;
-                        }
-                        if y + 1 < ah {
-                            let c = linear[idx + aw];
-                            sum = [
-                                sum[0] + f64::from(c[0]),
-                                sum[1] + f64::from(c[1]),
-                                sum[2] + f64::from(c[2]),
-                            ];
-                            cnt += 1.0;
-                        }
-                        if cnt > 0.0 {
-                            let inv = 1.0 / cnt;
-                            let omega = f64::from(OMEGA);
-                            let old = linear[idx];
-                            linear[idx] = [0, 1, 2].map(|ch| {
-                                let next = ((1.0 - omega) * f64::from(old[ch])
-                                    + omega * sum[ch] * inv)
-                                    as f32;
-                                if next.is_finite() {
-                                    next.clamp(lo[ch], hi[ch])
-                                } else {
-                                    old[ch].clamp(lo[ch], hi[ch])
-                                }
-                            });
-                        }
+        for (interior, border) in [(&red_int, &red_edge), (&black_int, &black_edge)] {
+            for &idx in interior {
+                let l = linear[idx - 1];
+                let r = linear[idx + 1];
+                let u = linear[idx - aw];
+                let d = linear[idx + aw];
+                let old = linear[idx];
+                linear[idx] = [0, 1, 2].map(|ch| {
+                    let sum =
+                        f64::from(l[ch]) + f64::from(r[ch]) + f64::from(u[ch]) + f64::from(d[ch]);
+                    let next = (one_minus_omega * f64::from(old[ch]) + omega_quarter * sum) as f32;
+                    if next.is_finite() {
+                        next.clamp(lo[ch], hi[ch])
+                    } else {
+                        old[ch].clamp(lo[ch], hi[ch])
                     }
-                    x += 2;
+                });
+            }
+            for &(x, y, idx) in border {
+                let mut sum = [0.0f64; 3];
+                let mut cnt = 0.0f64;
+                if x > 0 {
+                    let c = linear[idx - 1];
+                    sum = [
+                        sum[0] + f64::from(c[0]),
+                        sum[1] + f64::from(c[1]),
+                        sum[2] + f64::from(c[2]),
+                    ];
+                    cnt += 1.0;
+                }
+                if x + 1 < aw {
+                    let c = linear[idx + 1];
+                    sum = [
+                        sum[0] + f64::from(c[0]),
+                        sum[1] + f64::from(c[1]),
+                        sum[2] + f64::from(c[2]),
+                    ];
+                    cnt += 1.0;
+                }
+                if y > 0 {
+                    let c = linear[idx - aw];
+                    sum = [
+                        sum[0] + f64::from(c[0]),
+                        sum[1] + f64::from(c[1]),
+                        sum[2] + f64::from(c[2]),
+                    ];
+                    cnt += 1.0;
+                }
+                if y + 1 < ah {
+                    let c = linear[idx + aw];
+                    sum = [
+                        sum[0] + f64::from(c[0]),
+                        sum[1] + f64::from(c[1]),
+                        sum[2] + f64::from(c[2]),
+                    ];
+                    cnt += 1.0;
+                }
+                if cnt > 0.0 {
+                    let inv = 1.0 / cnt;
+                    let old = linear[idx];
+                    linear[idx] = [0, 1, 2].map(|ch| {
+                        let next =
+                            (one_minus_omega * f64::from(old[ch]) + OMEGA * sum[ch] * inv) as f32;
+                        if next.is_finite() {
+                            next.clamp(lo[ch], hi[ch])
+                        } else {
+                            old[ch].clamp(lo[ch], hi[ch])
+                        }
+                    });
                 }
             }
         }

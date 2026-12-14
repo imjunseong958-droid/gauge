@@ -29,7 +29,7 @@ use crate::interior_flow::{
     eval_interior_motion_adjoint_scaled, rgba_to_luma_01, InteriorMotionPair, InteriorPrevState,
 };
 use crate::proxy::{
-    euclidean_dt, follow_with_recovery, rasterize_outline_mask, score_masks, BinaryMask, MaskScore,
+    euclidean_dt, follow_with_recovery, rasterize_outline_mask, BinaryMask, MaskScore,
 };
 use kerf_geom::glb::{self, json::Named};
 use kerf_media::error::{EngineError, Result};
@@ -306,6 +306,11 @@ pub struct TargetSdf {
     pub edge_dt: Option<Vec<f64>>,
     /// Weight of the boundary edge-distance alignment term (`0.0` when pure SDF).
     pub edge_weight: f64,
+    /// Cached uncensored target boundary & EDT for fast symmetric Chamfer scoring.
+    score_edges: Vec<bool>,
+    score_dt: Vec<f64>,
+    target_fg_count: usize,
+    target_centroid: Option<[f64; 2]>,
 }
 
 impl TargetSdf {
@@ -389,6 +394,18 @@ impl TargetSdf {
                 })
                 .collect()
         };
+        let target_fg_count = mask.fg.iter().filter(|&&b| b).count();
+        let target_centroid = mask.centroid();
+        let (score_edges, score_dt) = if target_fg_count == 0 || w == 0 || h == 0 {
+            (Vec::new(), Vec::new())
+        } else if !censor.top && !censor.bottom && !censor.left && !censor.right {
+            let dt = euclidean_dt(w, h, &edges);
+            (edges, dt)
+        } else {
+            let te = mask.boundary();
+            let dt = euclidean_dt(w, h, &te);
+            (te, dt)
+        };
         Self {
             width: w,
             height: h,
@@ -397,6 +414,95 @@ impl TargetSdf {
             censor,
             edge_dt,
             edge_weight,
+            score_edges,
+            score_dt,
+            target_fg_count,
+            target_centroid,
+        }
+    }
+
+    /// Score `proxy` against `self.mask`, reusing precomputed target boundary/EDT. When
+    /// `require_chamfer` is false and `iou <= 0.965`, skips the proxy 2D EDT completely.
+    pub(super) fn score_mask(&self, proxy: &BinaryMask, require_chamfer: bool) -> MaskScore {
+        let (w, h) = (proxy.width, proxy.height);
+        if w != self.width || h != self.height || w == 0 || h == 0 {
+            return MaskScore {
+                iou: 0.0,
+                precision: 0.0,
+                recall: 0.0,
+                chamfer: 1.0,
+                centroid_off: 1.0,
+            };
+        }
+        let (mut inter, mut p_cnt) = (0usize, 0usize);
+        let t_cnt = self.target_fg_count;
+        for (&p, &t) in proxy.fg.iter().zip(&self.mask.fg) {
+            if p {
+                p_cnt += 1;
+                if t {
+                    inter += 1;
+                }
+            }
+        }
+        let union = p_cnt + t_cnt - inter;
+        let iou = if union == 0 {
+            1.0
+        } else {
+            inter as f64 / union as f64
+        };
+        let precision = if p_cnt == 0 {
+            if t_cnt == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            inter as f64 / p_cnt as f64
+        };
+        let recall = if t_cnt == 0 {
+            if p_cnt == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            inter as f64 / t_cnt as f64
+        };
+        let centroid_off = match (proxy.centroid(), self.target_centroid) {
+            (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]),
+            (None, None) => 0.0,
+            _ => 1.0,
+        };
+        let diag = (w as f64).hypot(h as f64).max(1.0);
+        let chamfer = if p_cnt == 0 && t_cnt == 0 {
+            0.0
+        } else if p_cnt == 0 || t_cnt == 0 || (!require_chamfer && iou <= 0.965) {
+            1.0
+        } else {
+            let pe = proxy.boundary();
+            let dt_p = euclidean_dt(w, h, &pe);
+            let dir = |edges: &[bool], dt: &[f64]| -> f64 {
+                let (mut s, mut n) = (0.0, 0usize);
+                for (&is_e, &d) in edges.iter().zip(dt) {
+                    if is_e {
+                        s += d.min(diag);
+                        n += 1;
+                    }
+                }
+                if n == 0 {
+                    0.0
+                } else {
+                    s / (n as f64 * diag)
+                }
+            };
+            0.5 * (dir(&pe, &self.score_dt) + dir(&self.score_edges, &dt_p))
+        };
+        MaskScore {
+            iou,
+            precision,
+            recall,
+            chamfer,
+            centroid_off,
         }
     }
 
@@ -877,14 +983,40 @@ pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+/// Precompute the 3×3 rotation matrix `R = R_y(ry) * R_x(rx) * R_z(rz)` stored column-major
+/// (`cols[0] = R * e_x`, `cols[1] = R * e_y`, `cols[2] = R * e_z`) with one `sin_cos` per angle.
+#[inline]
+pub(super) fn kerf_rotate_matrix(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
+    let (sz, cz) = rz.sin_cos();
+    let (sx, cx) = rx.sin_cos();
+    let (sy, cy) = ry.sin_cos();
+    // Column 0: R * [1, 0, 0] -> p1=[cz, sz, 0] -> p2=[cz, sz*cx, sz*sx] -> R*e_x
+    let c0 = [cz * cy + sz * sx * sy, sz * cx, -cz * sy + sz * sx * cy];
+    // Column 1: R * [0, 1, 0] -> p1=[-sz, cz, 0] -> p2=[-sz, cz*cx, cz*sx] -> R*e_y
+    let c1 = [-sz * cy + cz * sx * sy, cz * cx, sz * sy + cz * sx * cy];
+    // Column 2: R * [0, 0, 1] -> p1=[0, 0, 1] -> p2=[0, -sx, cx] -> R*e_z
+    let c2 = [cx * sy, -sx, cx * cy];
+    [c0, c1, c2]
+}
+
+#[inline]
+pub(super) fn mat3_mul_vec(cols: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        cols[0][0] * v[0] + cols[1][0] * v[1] + cols[2][0] * v[2],
+        cols[0][1] * v[0] + cols[1][1] * v[1] + cols[2][1] * v[2],
+        cols[0][2] * v[0] + cols[1][2] * v[1] + cols[2][2] * v[2],
+    ]
+}
+
+#[inline]
+pub(super) fn mat3_transpose_mul_vec(cols: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [dot3(cols[0], v), dot3(cols[1], v), dot3(cols[2], v)]
+}
+
 /// Apply Kerf's exact rotation order: roll `rz` (about Z), pitch `rx` (about X), yaw `ry` (about Y).
 pub(super) fn kerf_rotate(p: [f64; 3], rx: f64, ry: f64, rz: f64) -> [f64; 3] {
-    let (sz, cz) = rz.sin_cos();
-    let p1 = [p[0] * cz - p[1] * sz, p[0] * sz + p[1] * cz, p[2]];
-    let (sx, cx) = rx.sin_cos();
-    let p2 = [p1[0], p1[1] * cx - p1[2] * sx, p1[1] * sx + p1[2] * cx];
-    let (sy, cy) = ry.sin_cos();
-    [p2[0] * cy + p2[2] * sy, p2[1], -p2[0] * sy + p2[2] * cy]
+    let m = kerf_rotate_matrix(rx, ry, rz);
+    mat3_mul_vec(&m, p)
 }
 
 /// Result of one Reynolds-Transport forward + boundary-integral adjoint pass.
@@ -909,20 +1041,17 @@ pub fn rasterize_zbuf(
     kerf_raster::zbuf::rasterize_zbuf_f64(&proj, triangles, cam.width, cam.height)
 }
 
-/// Rasterize `world_verts`/`triangles` through `cam`, evaluate the exact SDF area energy
-/// `E = (1/WH) * sum_{p in Omega} phi(p)`, and compute exact analytical Reynolds Transport
-/// boundary-integral gradients `dE / dtheta` for all `n_params` parameters in one pass.
-///
-/// `dverts_dtheta` stores per-vertex world-space derivatives flattened as
-/// `dverts_dtheta[vi * n_params + k] = d(world_verts[vi]) / d(theta_k)`.
-pub fn eval_reynolds_adjoint(
+/// Reverse-mode Reynolds-Transport boundary-integral evaluator returning per-vertex world-space
+/// adjoints `g_vert[vi] = dE / d(world_verts[vi])`. Each boundary pixel does O(1) work instead
+/// of O(n_params), allowing sparse contraction against rigid + skinned degrees of freedom without
+/// ever allocating a dense `V * n_params` Jacobian matrix.
+pub(super) fn eval_reynolds_vertex_adjoints(
     world_verts: &[[f64; 3]],
-    dverts_dtheta: &[[f64; 3]],
-    n_params: usize,
     triangles: &[[u32; 3]],
     cam: &AdjointCamera,
     target: &TargetSdf,
-) -> ReynoldsEval {
+    require_chamfer: bool,
+) -> (f64, Vec<[f64; 3]>, BinaryMask, MaskScore, Vec<f64>) {
     let (w, h) = (cam.width, cam.height);
     let wh = (w * h).max(1);
     let proj: Vec<Option<[f64; 3]>> = world_verts.iter().map(|&p| cam.project(p)).collect();
@@ -946,15 +1075,11 @@ pub fn eval_reynolds_adjoint(
         height: h,
         fg,
     };
-    let score = score_masks(&mask, &target.mask);
+    let score = target.score_mask(&mask, require_chamfer);
 
-    // 3. Exact Discrete-Divergence / Reynolds-Transport Pixel-Boundary Integrator.
-    //    Every outer crack between a foreground pixel `p` (`tbuf[p] = ti`) and an adjacent
-    //    4-neighbor background pixel `q = p + n` is visited strictly once (zero double-counting
-    //    and zero dropped sub-pixel grazing triangles on fine curved capsules). At each
-    //    boundary pixel we reconstruct the exact perspective-correct surface point on winning
-    //    triangle `ti` and accumulate `dE/dtheta = (1/WH) * sum phi((p+q)/2) * (dp/dtheta . n)`.
-    let mut grad = vec![0.0; n_params];
+    // 3. Exact Discrete-Divergence / Reynolds-Transport Pixel-Boundary Integrator accumulated
+    //    into per-vertex world adjoints `g_vert` in O(1) per boundary pixel.
+    let mut g_vert = vec![[0.0f64; 3]; world_verts.len()];
     let mut edge_energy_sum = 0.0;
     const DIRS: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
@@ -1022,8 +1147,6 @@ pub fn eval_reynolds_adjoint(
                 continue;
             };
 
-            // Combine all active outward crack normals at this pixel into one linear weight vector
-            // `g_world = sum_dir coeff_dir * (nx * du_dx + ny * dv_dx)` so we scan `0..n_params` once.
             let mut g_world = [0.0f64; 3];
             let mut has_contrib = false;
             for (di, &(dx, dy)) in DIRS.iter().enumerate() {
@@ -1056,25 +1179,48 @@ pub fn eval_reynolds_adjoint(
                 continue;
             }
 
-            let base_a = va * n_params;
-            let base_b = vb * n_params;
-            let base_c = vc * n_params;
-            for (k, g_slot) in grad.iter_mut().enumerate().take(n_params) {
-                let da = dverts_dtheta[base_a + k];
-                let db = dverts_dtheta[base_b + k];
-                let dc = dverts_dtheta[base_c + k];
-                let d_surf = [
-                    bw0 * da[0] + bw1 * db[0] + bw2 * dc[0],
-                    bw0 * da[1] + bw1 * db[1] + bw2 * dc[1],
-                    bw0 * da[2] + bw1 * db[2] + bw2 * dc[2],
-                ];
-                *g_slot += dot3(g_world, d_surf);
-            }
+            g_vert[va][0] += bw0 * g_world[0];
+            g_vert[va][1] += bw0 * g_world[1];
+            g_vert[va][2] += bw0 * g_world[2];
+            g_vert[vb][0] += bw1 * g_world[0];
+            g_vert[vb][1] += bw1 * g_world[1];
+            g_vert[vb][2] += bw1 * g_world[2];
+            g_vert[vc][0] += bw2 * g_world[0];
+            g_vert[vc][1] += bw2 * g_world[1];
+            g_vert[vc][2] += bw2 * g_world[2];
         }
     }
 
     let energy = (energy_sum + target.edge_weight * edge_energy_sum) * norm;
+    (energy, g_vert, mask, score, zbuf)
+}
 
+/// Rasterize `world_verts`/`triangles` through `cam`, evaluate the exact SDF area energy
+/// `E = (1/WH) * sum_{p in Omega} phi(p)`, and compute exact analytical Reynolds Transport
+/// boundary-integral gradients `dE / dtheta` for all `n_params` parameters in one pass.
+///
+/// `dverts_dtheta` stores per-vertex world-space derivatives flattened as
+/// `dverts_dtheta[vi * n_params + k] = d(world_verts[vi]) / d(theta_k)`.
+pub fn eval_reynolds_adjoint(
+    world_verts: &[[f64; 3]],
+    dverts_dtheta: &[[f64; 3]],
+    n_params: usize,
+    triangles: &[[u32; 3]],
+    cam: &AdjointCamera,
+    target: &TargetSdf,
+) -> ReynoldsEval {
+    let (energy, g_vert, mask, score, zbuf) =
+        eval_reynolds_vertex_adjoints(world_verts, triangles, cam, target, true);
+    let mut grad = vec![0.0; n_params];
+    for (vi, &gv) in g_vert.iter().enumerate() {
+        if gv == [0.0, 0.0, 0.0] {
+            continue;
+        }
+        let base = vi * n_params;
+        for (k, g_slot) in grad.iter_mut().enumerate().take(n_params) {
+            *g_slot += dot3(gv, dverts_dtheta[base + k]);
+        }
+    }
     ReynoldsEval {
         energy,
         grad,
@@ -1177,9 +1323,10 @@ pub fn pose_mesh_7dof(
     let axis_rx = [cy, 0.0, -sy];
     let axis_rz = [cx * sy, -sx, cx * cy];
 
+    let rot = kerf_rotate_matrix(rx, ry, rz);
     for &p0 in &mesh.points {
         // p_scaled = s * p0, rotated = R_y R_x R_z (s * p0)
-        let r0 = kerf_rotate(p0, rx, ry, rz);
+        let r0 = mat3_mul_vec(&rot, p0);
         let scaled_r = [r0[0] * s, r0[1] * s, r0[2] * s];
         let w = [scaled_r[0] + tx, scaled_r[1] + ty, scaled_r[2] + tz];
         world.push(w);

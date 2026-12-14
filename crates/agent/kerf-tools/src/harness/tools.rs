@@ -934,6 +934,9 @@ pub(super) struct EditInput {
     /// The revision a transaction was written on: refused where the project is at another.
     #[serde(skip)]
     pub(super) base_revision: Option<u64>,
+    /// Skip rendering before/after contact-sheet preview frames when the caller omits images.
+    #[serde(skip)]
+    pub(super) skip_preview: bool,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]

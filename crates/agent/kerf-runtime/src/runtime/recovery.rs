@@ -100,6 +100,7 @@ impl Runtime {
                 journal_records_since_checkpoint: 0,
                 projection_status: ProjectionStatus::Missing,
                 projection_digest: checkpoint.projection_digest,
+                projection_stamp: None,
                 journal_unsure: false,
             }
         } else {
@@ -125,6 +126,7 @@ impl Runtime {
                 journal_records_since_checkpoint: 0,
                 projection_status: ProjectionStatus::Missing,
                 projection_digest: None,
+                projection_stamp: None,
                 journal_unsure: false,
             }
         };

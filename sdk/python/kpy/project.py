@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import copy
 import functools
 import io
 import json
@@ -22,10 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.parse
 import warnings
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -597,7 +595,7 @@ def read_project(path: str | Path | None = None) -> dict[str, Any]:
             _find_kerf_bin()
         except FileNotFoundError as missing:
             raise EngineUnavailable(str(missing)) from None
-    return json.loads(json.dumps(_read_document(text, str(target.resolve().parent))))
+    return copy.deepcopy(_read_document(text, str(target.resolve().parent)))
 
 
 def look(
@@ -3000,6 +2998,10 @@ class Project:
         token: str | None = None,
     ) -> dict[str, Any]:
         """Register an instance visual crop into `kerf-gen`'s DriveBlox `InstanceMemoryBank`."""
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
         if kerf_gen_url is None:
             kerf_gen_url = os.environ.get("KERF_GEN_URL", "http://127.0.0.1:8190")
         bank_clean = str(bank).strip()

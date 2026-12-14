@@ -859,47 +859,77 @@ fn bounded(
     clips: Map<String, Value>,
     extra: Map<String, Value>,
 ) -> Map<String, Value> {
-    let size =
+    let json_len =
+        |value: &Value| serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+    let map_len =
         |ir: &Map<String, Value>| serde_json::to_vec(ir).map_or(usize::MAX, |bytes| bytes.len());
     // Room kept for what says what was left out.
     const OMITTED: usize = 96;
+    let mut current_bytes = map_len(&ir);
     let mut omitted = Map::new();
     for (name, value) in extra {
-        ir.insert(name.clone(), value);
-        if size(&ir) + OMITTED > MAX_STATE_BYTES {
-            ir.remove(&name);
+        let entry_bytes = json_len(&Value::String(name.clone()))
+            .saturating_add(1) // `:`
+            .saturating_add(json_len(&value))
+            .saturating_add(usize::from(!ir.is_empty())); // `,`
+        if current_bytes
+            .saturating_add(entry_bytes)
+            .saturating_add(OMITTED)
+            <= MAX_STATE_BYTES
+        {
+            ir.insert(name, value);
+            current_bytes = current_bytes.saturating_add(entry_bytes);
+        } else {
             omitted.insert(name, json!(true));
         }
     }
     let mut kept = Map::new();
     let mut left = 0usize;
-    for (id, lines) in clips {
-        kept.insert(id.clone(), lines);
-        ir.insert("clips".into(), Value::Object(kept.clone()));
-        if size(&ir) + OMITTED > MAX_STATE_BYTES {
-            kept.remove(&id);
-            left += 1;
+    if !clips.is_empty() {
+        // Overhead of `,"clips":{}` (or `"clips":{}` if ir is empty).
+        let wrapper_bytes = "\"clips\":{}".len() + usize::from(!ir.is_empty());
+        let mut clips_bytes = 0usize;
+        for (id, lines) in clips {
+            let entry_bytes = json_len(&Value::String(id.clone()))
+                .saturating_add(1)
+                .saturating_add(json_len(&lines))
+                .saturating_add(usize::from(!kept.is_empty()));
+            let candidate = current_bytes
+                .saturating_add(wrapper_bytes)
+                .saturating_add(clips_bytes)
+                .saturating_add(entry_bytes);
+            if candidate.saturating_add(OMITTED) <= MAX_STATE_BYTES {
+                kept.insert(id, lines);
+                clips_bytes = clips_bytes.saturating_add(entry_bytes);
+            } else {
+                left += 1;
+            }
         }
-    }
-    if kept.is_empty() {
-        ir.remove("clips");
-    } else {
-        ir.insert("clips".into(), Value::Object(kept));
+        if !kept.is_empty() {
+            ir.insert("clips".into(), Value::Object(kept));
+            current_bytes = current_bytes
+                .saturating_add(wrapper_bytes)
+                .saturating_add(clips_bytes);
+        }
     }
     if left > 0 {
         omitted.insert("clips".into(), json!(left));
     }
     // Then the last of each list, frames before proposals before sequences, each counted.
-    for list in ["frames", "proposals", "sequences"] {
-        while size(&ir) + OMITTED > MAX_STATE_BYTES {
-            let Some(Value::Array(items)) = ir.get_mut(list) else {
-                break;
-            };
-            if items.pop().is_none() {
-                break;
+    if current_bytes.saturating_add(OMITTED) > MAX_STATE_BYTES {
+        for list in ["frames", "proposals", "sequences"] {
+            while current_bytes.saturating_add(OMITTED) > MAX_STATE_BYTES {
+                let Some(Value::Array(items)) = ir.get_mut(list) else {
+                    break;
+                };
+                let Some(removed) = items.pop() else {
+                    break;
+                };
+                let removed_bytes = json_len(&removed) + usize::from(!items.is_empty());
+                current_bytes = current_bytes.saturating_sub(removed_bytes);
+                *omitted.entry(list).or_insert(json!(0)) =
+                    json!(omitted.get(list).and_then(Value::as_u64).unwrap_or(0) + 1);
             }
-            *omitted.entry(list).or_insert(json!(0)) =
-                json!(omitted.get(list).and_then(Value::as_u64).unwrap_or(0) + 1);
         }
     }
     if !omitted.is_empty() {

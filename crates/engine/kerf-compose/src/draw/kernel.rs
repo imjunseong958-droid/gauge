@@ -422,6 +422,32 @@ pub(super) fn run_program_cpu(
         return;
     }
     let packed = uniforms.pack();
+    let row_len = w * 4;
+    if program.inputs().is_pointwise_in_color() {
+        let ctx = EvalContext {
+            color: ImageView::new(&[], w, h),
+            aux: aux.map(|img| ImageView::new(&img.px, img.w, img.h)),
+            depth: aovs.0.map(|img| ImageView::new(&img.px, img.w, img.h)),
+            normal: aovs.1.map(|img| ImageView::new(&img.px, img.w, img.h)),
+            velocity: aovs.2.map(|img| ImageView::new(&img.px, img.w, img.h)),
+            ids: aovs.3.map(|img| ImageView::new(&img.px, img.w, img.h)),
+            uniforms,
+        };
+        picture
+            .px
+            .par_chunks_mut(row_len)
+            .enumerate()
+            .for_each_init(CpuScratch::new, |scratch, (y, row)| {
+                for x in 0..w {
+                    let base = x * 4;
+                    let src_px = [row[base], row[base + 1], row[base + 2], row[base + 3]];
+                    let px =
+                        program.eval_pixel_in_place_scratch(src_px, &ctx, &packed, x, y, scratch);
+                    row[base..base + 4].copy_from_slice(&px);
+                }
+            });
+        return;
+    }
     let src_px = picture.px.clone();
     let ctx = EvalContext {
         color: ImageView::new(&src_px, w, h),
@@ -432,7 +458,6 @@ pub(super) fn run_program_cpu(
         ids: aovs.3.map(|img| ImageView::new(&img.px, img.w, img.h)),
         uniforms,
     };
-    let row_len = w * 4;
     picture
         .px
         .par_chunks_mut(row_len)

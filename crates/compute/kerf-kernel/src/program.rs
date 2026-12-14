@@ -773,6 +773,57 @@ impl CompiledProgram {
         }
     }
 
+    /// Zero-allocation in-place CPU (`f32`) evaluation at pixel `(x, y)` for programs that are
+    /// pointwise in `color` ([`InputMask::is_pointwise_in_color`]). Callers pass the current
+    /// pixel `src_px` directly without cloning the full `color` framebuffer.
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Surface`] program.
+    #[inline]
+    pub fn eval_pixel_in_place_scratch(
+        &self,
+        src_px: [f32; 4],
+        ctx: &EvalContext<'_>,
+        packed: &[[f32; 4]],
+        x: usize,
+        y: usize,
+        scratch: &mut CpuScratch,
+    ) -> [f32; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Image,
+            "cannot evaluate a Surface-domain program with eval_pixel*; use eval_surface*"
+        );
+        let mix = clamp_mix(ctx.uniforms.mix);
+        if mix <= 0.0 {
+            return src_px;
+        }
+        let w = ctx.color.w.max(1) as f32;
+        let h = ctx.color.h.max(1) as f32;
+        let px_f = x as f32;
+        let py_f = y as f32;
+        let uv_x = (px_f + 0.5) / w;
+        let uv_y = (py_f + 0.5) / h;
+        let input = CpuPixelInput {
+            src_px,
+            px: [px_f, py_f],
+            size: [w, h],
+            uv: [uv_x, uv_y],
+            ..CpuPixelInput::default()
+        };
+
+        let raw = self
+            .cpu_plan
+            .eval_f32(scratch, &input, packed, |tex, u, v| {
+                sample_ctx_f32(ctx, tex, u, v)
+            });
+        if mix >= 1.0 {
+            raw
+        } else {
+            std::array::from_fn(|i| src_px[i] + (raw[i] - src_px[i]) * mix)
+        }
+    }
+
     /// Evaluate the compiled program on CPU (`f32`) at pixel `(x, y)` using a caller-packed
     /// uniform slice (avoids per-pixel uniform packing allocations during full-frame loops).
     pub fn eval_pixel_packed(

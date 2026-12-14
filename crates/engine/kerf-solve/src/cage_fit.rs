@@ -43,12 +43,13 @@ use kerf_geom::lie::{Motor, Quat};
 use kerf_geom::linalg::symmetric_eigen_sweeps;
 
 use super::adjoint_fit::{
-    cross3, dot3, eval_reynolds_adjoint, fit_rigid_adjoint, kerf_rotate, mask_bbox_norm,
-    pose_mesh_7dof, wrap_deg, AdjointCamera, AdjointRigidResult, CageSkin, LocalMesh, ReynoldsEval,
+    cross3, dot3, eval_reynolds_vertex_adjoints, fit_rigid_adjoint, kerf_rotate,
+    kerf_rotate_matrix, mask_bbox_norm, mat3_mul_vec, mat3_transpose_mul_vec, pose_mesh_7dof,
+    wrap_deg, AdjointCamera, AdjointRigidResult, CageSkin, LocalMesh, ReynoldsEval,
     RigidFitOptions, RigidPose7, TargetSdf,
 };
 use crate::interior_flow::{
-    eval_interior_motion_adjoint_scaled, InteriorMotionPair, InteriorPrevState,
+    eval_interior_motion_vertex_adjoints_scaled, InteriorMotionPair, InteriorPrevState,
 };
 use crate::proxy::MaskScore;
 
@@ -322,6 +323,80 @@ fn bend(
     }
 }
 
+/// Pose `bent` corners into world space without building a dense vertex Jacobian, returning
+/// `(world_points, rotation_matrix)`.
+fn pose_bent_world(
+    bent: &Bent,
+    clip_height: f64,
+    aspect: f64,
+    pose: RigidPose7,
+) -> (Vec<[f64; 3]>, [[f64; 3]; 3]) {
+    let s = (clip_height * pose.scale).max(1e-4);
+    let rx = pose.rotate_x.to_radians();
+    let ry = pose.rotate_y.to_radians();
+    let rz = pose.rotation.to_radians();
+    let rot = kerf_rotate_matrix(rx, ry, rz);
+    let at = [pose.x * aspect, pose.y, pose.z];
+    let mut world = Vec::with_capacity(bent.points.len());
+    for &p0 in &bent.points {
+        let r0 = mat3_mul_vec(&rot, p0);
+        world.push(add(scaled(r0, s), at));
+    }
+    (world, rot)
+}
+
+/// Reverse-mode sparse VJP: contract per-vertex world adjoints `g_vert[v]` directly against
+/// the 7 rigid pose derivatives and each vertex's <=4 active skinning handles via
+/// `g_local = s * (R^T * g_vert[v])`, avoiding `O(V * (7 + 6K))` Jacobian materialization.
+fn contract_bent_adjoints(
+    bent: &Bent,
+    handles: usize,
+    clip_height: f64,
+    aspect: f64,
+    pose: RigidPose7,
+    rot: &[[f64; 3]; 3],
+    g_vert: &[[f64; 3]],
+) -> Vec<f64> {
+    let numbers = 7 + 6 * handles;
+    let mut grad = vec![0.0f64; numbers];
+    let s = (clip_height * pose.scale).max(1e-4);
+    let [axis_rx, axis_ry, axis_rz] = turn_axes(pose.rotate_x, pose.rotate_y);
+    let has_moves = !bent.moves.is_empty();
+
+    for (corner, (&p0, &gv)) in bent.points.iter().zip(g_vert).enumerate() {
+        if gv == [0.0, 0.0, 0.0] {
+            continue;
+        }
+        let r0 = mat3_mul_vec(rot, p0);
+        let reach = scaled(r0, s);
+        grad[0] += gv[0] * aspect;
+        grad[1] += gv[1];
+        grad[2] += gv[2];
+        grad[3] += dot3(gv, r0) * clip_height;
+        grad[4] += dot3(gv, cross3(axis_rx, reach)) * D2R;
+        grad[5] += dot3(gv, cross3(axis_ry, reach)) * D2R;
+        grad[6] += dot3(gv, cross3(axis_rz, reach)) * D2R;
+        if !has_moves {
+            continue;
+        }
+        // `(s * R * m) . gv == m . (s * R^T * gv)`: one 3x3 transpose multiply per active vertex
+        // instead of rotating up to 24 handle-derivative vectors per vertex.
+        let g_local = scaled(mat3_transpose_mul_vec(rot, gv), s);
+        for slot in 0..4 {
+            let handle = bent.slots[corner][slot];
+            if handle == NO_HANDLE {
+                continue;
+            }
+            let first = 7 + 6 * handle as usize;
+            let row = &bent.moves[corner];
+            for number in 0..6 {
+                grad[first + number] += dot3(g_local, row[6 * slot + number]);
+            }
+        }
+    }
+    grad
+}
+
 /// A bent mesh posed, and how each posed corner moves with each of the `7 + 6 * handles`
 /// numbers: the pose's seven as [`pose_mesh_7dof`] has them, then each handle's six.
 fn pose_bent(
@@ -337,13 +412,14 @@ fn pose_bent(
     let rx = pose.rotate_x.to_radians();
     let ry = pose.rotate_y.to_radians();
     let rz = pose.rotation.to_radians();
+    let rot = kerf_rotate_matrix(rx, ry, rz);
     let [axis_rx, axis_ry, axis_rz] = turn_axes(pose.rotate_x, pose.rotate_y);
     let at = [pose.x * aspect, pose.y, pose.z];
 
     let mut world = Vec::with_capacity(count);
     let mut jac = vec![[0.0f64; 3]; count * numbers];
     for (corner, &p0) in bent.points.iter().enumerate() {
-        let r0 = kerf_rotate(p0, rx, ry, rz);
+        let r0 = mat3_mul_vec(&rot, p0);
         let reach = scaled(r0, s);
         world.push(add(reach, at));
         let row = &mut jac[corner * numbers..(corner + 1) * numbers];
@@ -364,7 +440,7 @@ fn pose_bent(
             }
             let first = 7 + 6 * handle as usize;
             for number in 0..6 {
-                let moved = kerf_rotate(bent.moves[corner][6 * slot + number], rx, ry, rz);
+                let moved = mat3_mul_vec(&rot, bent.moves[corner][6 * slot + number]);
                 let into = &mut row[first + number];
                 *into = add(*into, scaled(moved, s));
             }
@@ -981,38 +1057,44 @@ impl Stage<'_> {
         let total = 7 + 6 * count;
         let mut pose = [0.0; 7];
         pose.copy_from_slice(&numbers[..7]);
+        let rigid_pose = RigidPose7::from_array(pose);
         let handles = handles_of(&numbers[7..]);
         let bent = bend(self.mesh, self.skin, self.clip_height, &handles, true);
-        let (world, jac) = pose_bent(
+        let (world, rot) = pose_bent_world(&bent, self.clip_height, self.cam.aspect(), rigid_pose);
+        let (mut energy, mut g_vert, mask, score, zbuf) = eval_reynolds_vertex_adjoints(
+            &world,
+            &self.mesh.triangles,
+            self.cam,
+            self.target,
+            false,
+        );
+        if let Some(interior) = self.interior {
+            let (inside_energy, _, _) = eval_interior_motion_vertex_adjoints_scaled(
+                interior,
+                &world,
+                self.cam,
+                &zbuf,
+                [1.0, 1.0],
+                &mut g_vert,
+            );
+            energy += inside_energy;
+        }
+        let grad = contract_bent_adjoints(
             &bent,
             count,
             self.clip_height,
             self.cam.aspect(),
-            RigidPose7::from_array(pose),
+            rigid_pose,
+            &rot,
+            &g_vert,
         );
-        let mut eval = eval_reynolds_adjoint(
-            &world,
-            &jac,
-            total,
-            &self.mesh.triangles,
-            self.cam,
-            self.target,
-        );
-        if let Some(interior) = self.interior {
-            let inside = eval_interior_motion_adjoint_scaled(
-                interior,
-                &world,
-                &jac,
-                total,
-                self.cam,
-                &eval.zbuf,
-                [1.0, 1.0],
-            );
-            eval.energy += inside.energy;
-            for (g, from) in eval.grad.iter_mut().zip(&inside.grad) {
-                *g += from;
-            }
-        }
+        let eval = ReynoldsEval {
+            energy,
+            grad,
+            mask,
+            score,
+            zbuf,
+        };
 
         let mut held = 0.0;
         let mut held_grad = vec![0.0; total];
@@ -1099,6 +1181,7 @@ impl Stage<'_> {
 
         let mut cur = start.to_vec();
         let mut last = self.judge(&cur, data_scale);
+        let mut best_mask = last.eval.mask.clone();
         let mut best = Fitted {
             numbers: cur.clone(),
             score: last.eval.score,
@@ -1211,12 +1294,16 @@ impl Stage<'_> {
                 best.total = cost;
                 best.score = judged.eval.score;
                 best.numbers.clone_from(&cand);
+                best_mask = judged.eval.mask.clone();
             }
             cur = cand;
             last = judged;
             if converged(&best.score) {
                 break;
             }
+        }
+        if best.score.iou <= 0.965 {
+            best.score = self.target.score_mask(&best_mask, true);
         }
         best
     }
@@ -1300,9 +1387,8 @@ pub(super) fn solve_cage_4d(job: &CageJob<'_>) -> Option<CageSolve> {
             &handles_of(&before[7..]),
             false,
         );
-        let (world, _) = pose_bent(
+        let (world, _) = pose_bent_world(
             &bent,
-            count,
             job.clip_height,
             job.views[k - 1].cam.aspect(),
             RigidPose7::from_array(pose),
@@ -1828,7 +1914,15 @@ mod tests {
             fg: vec![false; cam.width * cam.height],
         });
         let numbers = jac.len() / world.len();
-        eval_reynolds_adjoint(&world, &jac, numbers, &mesh.triangles, cam, &nothing).mask
+        crate::adjoint_fit::eval_reynolds_adjoint(
+            &world,
+            &jac,
+            numbers,
+            &mesh.triangles,
+            cam,
+            &nothing,
+        )
+        .mask
     }
 
     /// A bar whose end handle is turned 35° is fitted closer with its cage than rigidly: by

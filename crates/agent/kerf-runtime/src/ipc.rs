@@ -221,6 +221,8 @@ struct RuntimeClientInner {
     daemon_env: Vec<(OsString, OsString)>,
     request_timeout: Duration,
     startup_timeout: Duration,
+    #[cfg(unix)]
+    pool: Arc<Mutex<Option<(LocalStream, Instant)>>>,
 }
 
 impl std::fmt::Debug for RuntimeClient {
@@ -266,6 +268,8 @@ impl RuntimeClient {
                 daemon_env: Vec::new(),
                 request_timeout: CLIENT_REQUEST_TIMEOUT,
                 startup_timeout: CLIENT_STARTUP_TIMEOUT,
+                #[cfg(unix)]
+                pool: Arc::new(Mutex::new(None)),
             }),
         })
     }
@@ -943,12 +947,56 @@ impl RuntimeClient {
                 format!("request exceeds {MAX_REQUEST_BYTES} bytes"),
             )));
         }
+        #[cfg(unix)]
+        {
+            const POOL_TTL: Duration = Duration::from_millis(1500);
+            let cached = self
+                .inner
+                .pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .filter(|(_, used_at)| used_at.elapsed() < POOL_TTL)
+                .map(|(stream, _)| stream);
+            if let Some(mut stream) = cached {
+                match self.exchange(&mut stream, &payload, &envelope.id) {
+                    Ok(response) => {
+                        *self
+                            .inner
+                            .pool
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) =
+                            Some((stream, Instant::now()));
+                        return Ok(response);
+                    }
+                    Err(error) if error.code == ErrorCode::IpcError => {
+                        // Server closed idle keep-alive socket or restarted; reconnect cleanly.
+                    }
+                    Err(error) => {
+                        return Err(Failed {
+                            connected: true,
+                            error,
+                        });
+                    }
+                }
+            }
+        }
         let mut stream = self.connect_or_start().map_err(Failed::unconnected)?;
-        self.exchange(&mut stream, &payload, &envelope.id)
+        let response = self
+            .exchange(&mut stream, &payload, &envelope.id)
             .map_err(|error| Failed {
                 connected: true,
                 error,
-            })
+            })?;
+        #[cfg(unix)]
+        {
+            *self
+                .inner
+                .pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some((stream, Instant::now()));
+        }
+        Ok(response)
     }
 
     /// Send `payload` on `stream` and read the response to request `id`.
@@ -1974,6 +2022,7 @@ impl Activity {
             // A leasing client's own requests can close after its lease
             // when it exits; they do not make it a one-shot client.
             under_lease: state.leases > 0,
+            busy: true,
         }
     }
 
@@ -2004,12 +2053,13 @@ impl Activity {
     }
 }
 
-/// One accepted connection; it stops counting when dropped.
+/// One accepted connection; it stops counting when dropped or parked idle for keep-alive.
 #[cfg(any(unix, windows))]
 struct Connection {
     activity: Arc<Activity>,
     lease: bool,
     under_lease: bool,
+    busy: bool,
 }
 
 #[cfg(any(unix, windows))]
@@ -2019,18 +2069,46 @@ impl Connection {
         self.lease = true;
         self.activity.lock().leases += 1;
     }
+
+    /// Park a keep-alive connection between requests so it never holds the daemon open past
+    /// its idle timeout.
+    #[cfg(unix)]
+    fn set_idle(&mut self) {
+        if self.busy {
+            let mut state = self.activity.lock();
+            state.open = state.open.saturating_sub(1);
+            state.last = Instant::now();
+            if !self.under_lease {
+                state.lease_released = false;
+            }
+            self.busy = false;
+        }
+    }
+
+    /// Mark a parked keep-alive connection active again as a new request arrives.
+    #[cfg(unix)]
+    fn set_busy(&mut self) {
+        if !self.busy {
+            let mut state = self.activity.lock();
+            state.open += 1;
+            self.under_lease = state.leases > 0;
+            self.busy = true;
+        }
+    }
 }
 
 #[cfg(any(unix, windows))]
 impl Drop for Connection {
     fn drop(&mut self) {
         let mut state = self.activity.lock();
-        state.open = state.open.saturating_sub(1);
-        state.last = Instant::now();
+        if self.busy {
+            state.open = state.open.saturating_sub(1);
+            state.last = Instant::now();
+        }
         if self.lease {
             state.leases = state.leases.saturating_sub(1);
             state.lease_released = true;
-        } else if !self.under_lease {
+        } else if self.busy && !self.under_lease {
             state.lease_released = false;
         }
     }
@@ -2181,13 +2259,49 @@ fn serve_unix_connection(
     if let Err(error) = stream.set_write_timeout(Some(SERVER_REQUEST_TIMEOUT)) {
         log::warn!("a client's answer is written with no time limit: {error}");
     }
-    if serve_request(&mut stream, &handle, closing) {
-        connection.hold();
-        // A lease has no deadline: it ends when its client goes.
-        if let Err(error) = stream.set_read_timeout(None) {
-            log::warn!("a lease may end before its client goes: {error}");
+    match serve_request(&mut stream, &handle, closing) {
+        ServeOutcome::Hold => {
+            connection.hold();
+            // A lease has no deadline: it ends when its client goes.
+            if let Err(error) = stream.set_read_timeout(None) {
+                log::warn!("a lease may end before its client goes: {error}");
+            }
+            read_until_closed(&mut stream);
+            return;
         }
-        read_until_closed(&mut stream);
+        ServeOutcome::Close => return,
+        ServeOutcome::Continue if closing => return,
+        ServeOutcome::Continue => {}
+    }
+    // Keep-alive loop: reuse the already-authenticated socket and thread for subsequent
+    // requests from the same client while parking the connection idle between reads so the
+    // daemon's idle shutdown timer stays exact.
+    const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(2);
+    loop {
+        connection.set_idle();
+        if stream.set_read_timeout(Some(KEEP_ALIVE_IDLE)).is_err() {
+            return;
+        }
+        let line = match read_keepalive_line(&mut stream) {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            Err(error) => {
+                let _ = write_ipc_response(&mut stream, "", Err(error));
+                return;
+            }
+        };
+        connection.set_busy();
+        let _ = stream.set_read_timeout(Some(SERVER_REQUEST_TIMEOUT));
+        match serve_request_bytes(&mut stream, &line, &handle, false) {
+            ServeOutcome::Hold => {
+                connection.hold();
+                let _ = stream.set_read_timeout(None);
+                read_until_closed(&mut stream);
+                return;
+            }
+            ServeOutcome::Continue => {}
+            ServeOutcome::Close => return,
+        }
     }
 }
 
@@ -2216,7 +2330,10 @@ fn serve_pipe_connection(
     // below cannot fail.
     let _ = stream.set_read_timeout(Some(SERVER_REQUEST_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVER_REQUEST_TIMEOUT));
-    if serve_request(&mut stream, &handle, false) {
+    if matches!(
+        serve_request(&mut stream, &handle, false),
+        ServeOutcome::Hold
+    ) {
         connection.hold();
         // A lease has no deadline: it ends when its client goes, which
         // breaks the pipe.
@@ -2227,36 +2344,118 @@ fn serve_pipe_connection(
     stream.wait_until_read();
 }
 
-/// Read one JSONL request from `stream` and write its response. Returns
-/// whether it was a lease the caller should now hold; one sent while
-/// `closing` gets no answer, and its client tries again later.
 #[cfg(any(unix, windows))]
-fn serve_request<S: Read + Write>(stream: &mut S, handle: &RuntimeHandle, closing: bool) -> bool {
+enum ServeOutcome {
+    Hold,
+    Continue,
+    Close,
+}
+
+#[cfg(unix)]
+fn read_keepalive_line<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>, RuntimeError> {
+    let mut bytes = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let count = match reader.read(&mut chunk) {
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if bytes.is_empty()
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(ipc_error(error)),
+        };
+        if count == 0 {
+            return if bytes.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(bytes))
+            };
+        }
+        if let Some(index) = chunk[..count].iter().position(|byte| *byte == b'\n') {
+            bytes.extend_from_slice(&chunk[..index]);
+            return Ok(Some(bytes));
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err(RuntimeError::new(
+                ErrorCode::RequestTooLarge,
+                format!("request exceeds {MAX_REQUEST_BYTES} bytes"),
+            ));
+        }
+    }
+}
+
+/// Read one JSONL request from `stream` and write its response.
+#[cfg(any(unix, windows))]
+fn serve_request<S: Read + Write>(
+    stream: &mut S,
+    handle: &RuntimeHandle,
+    closing: bool,
+) -> ServeOutcome {
     let line = match read_bounded_line(stream) {
         Ok(line) => line,
         Err(error) => {
             // Told why, if it still listens.
             let _ = write_ipc_response(stream, "", Err(error));
-            return false;
+            return ServeOutcome::Close;
         }
     };
-    if let Some(id) = hold_id(&line) {
-        return !closing && write_ipc_response(stream, &id, Ok(RuntimeResponse::Empty)).is_ok();
+    serve_request_bytes(stream, &line, handle, closing)
+}
+
+#[cfg(any(unix, windows))]
+fn serve_request_bytes<S: Read + Write>(
+    stream: &mut S,
+    line: &[u8],
+    handle: &RuntimeHandle,
+    closing: bool,
+) -> ServeOutcome {
+    // Parse the request JSON once and reuse the parsed Value for lease check, test hook,
+    // and RequestEnvelope dispatch instead of parsing the line 2-3 times.
+    let value: Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = write_ipc_response(
+                stream,
+                "",
+                Err(RuntimeError::new(ErrorCode::InvalidJson, error.to_string())),
+            );
+            return ServeOutcome::Close;
+        }
+    };
+    if let Some(id) = hold_id_of(&value) {
+        return if !closing && write_ipc_response(stream, &id, Ok(RuntimeResponse::Empty)).is_ok() {
+            ServeOutcome::Hold
+        } else {
+            ServeOutcome::Close
+        };
     }
-    let (id, result) = process_request_line(&line, handle);
-    if should_drop_test_response(&line) {
-        return false;
+    let drop_response = should_drop_test_response_of(&value);
+    let (id, result) = process_request_value(value, handle);
+    if drop_response {
+        return ServeOutcome::Close;
     }
     // A client that stopped waiting gets no answer; what it asked for is
     // done all the same.
-    let _ = write_ipc_response(stream, &id, result);
-    false
+    if write_ipc_response(stream, &id, result).is_ok() {
+        ServeOutcome::Continue
+    } else {
+        ServeOutcome::Close
+    }
 }
 
-/// The id of `line` when it asks for a lease.
+/// The id of `value` when it asks for a lease.
 #[cfg(any(unix, windows))]
-fn hold_id(line: &[u8]) -> Option<String> {
-    let value: Value = serde_json::from_slice(line).ok()?;
+fn hold_id_of(value: &Value) -> Option<String> {
     let object = value.as_object()?;
     let holds = object.get("operation").and_then(Value::as_str) == Some(HOLD_OPERATION)
         && object.get("protocolVersion").and_then(Value::as_u64)
@@ -2280,18 +2479,13 @@ fn read_until_closed<R: Read>(stream: &mut R) {
 }
 
 #[cfg(any(unix, windows))]
-fn should_drop_test_response(line: &[u8]) -> bool {
+fn should_drop_test_response_of(value: &Value) -> bool {
     let Some(key) = std::env::var_os("KERFD_TEST_DROP_RESPONSE_KEY") else {
         return false;
     };
-    let matches = serde_json::from_slice::<Value>(line)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("idempotencyKey")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+    let matches = value
+        .get("idempotencyKey")
+        .and_then(Value::as_str)
         .is_some_and(|candidate| candidate == key.to_string_lossy());
     matches && !TEST_RESPONSE_DROPPED.swap(true, Ordering::SeqCst)
 }
@@ -2375,6 +2569,26 @@ pub fn verify_unix_peer(stream: &UnixStream) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+fn process_request_value(
+    value: Value,
+    handle: &RuntimeHandle,
+) -> (String, Result<RuntimeResponse, RuntimeError>) {
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    match RequestEnvelope::from_value(value) {
+        Ok(envelope) => {
+            let result = envelope
+                .validate()
+                .and_then(|()| handle.request(envelope.request));
+            (id, result)
+        }
+        Err(error) => (id, Err(error)),
+    }
+}
+
 fn process_request_line(
     line: &[u8],
     handle: &RuntimeHandle,
@@ -2384,22 +2598,7 @@ fn process_request_line(
             String::new(),
             Err(RuntimeError::new(ErrorCode::InvalidJson, error.to_string())),
         ),
-        Ok(value) => {
-            let id = value
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            match RequestEnvelope::from_value(value) {
-                Ok(envelope) => {
-                    let result = envelope
-                        .validate()
-                        .and_then(|()| handle.request(envelope.request));
-                    (id, result)
-                }
-                Err(error) => (id, Err(error)),
-            }
-        }
+        Ok(value) => process_request_value(value, handle),
     }
 }
 

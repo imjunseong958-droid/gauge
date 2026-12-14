@@ -14,10 +14,19 @@ use std::path::{Path, PathBuf};
 
 impl Runtime {
     pub(super) fn refresh_projection_status(&mut self) {
+        let stamp = super::projection_stamp(&self.project_path);
+        if self.projection_status == ProjectionStatus::Current
+            && self.projection_digest.is_some()
+            && stamp.is_some()
+            && stamp == self.projection_stamp
+        {
+            return;
+        }
         // An unchanged file is the document this runtime last wrote.
         let digest = projection_digest(&self.project_path).ok();
         if digest.is_some() && digest == self.projection_digest {
             self.projection_status = ProjectionStatus::Current;
+            self.projection_stamp = stamp;
             return;
         }
         let catalog = self.catalog();
@@ -25,6 +34,9 @@ impl Runtime {
             inspect_projection(&self.project_path, &self.state.project, &catalog);
         if self.projection_status == ProjectionStatus::Current {
             self.projection_digest = digest;
+            self.projection_stamp = stamp;
+        } else {
+            self.projection_stamp = None;
         }
     }
 
@@ -86,6 +98,7 @@ impl Runtime {
             )?;
             self.projection_status = ProjectionStatus::Current;
             self.projection_digest = projection_digest(&self.project_path).ok();
+            self.projection_stamp = super::projection_stamp(&self.project_path);
         }
         let change = Change {
             script: None,
@@ -236,6 +249,7 @@ impl Runtime {
         self.materialize_project()?;
         self.projection_status = ProjectionStatus::Current;
         self.projection_digest = Some(projection_digest(&self.project_path)?);
+        self.projection_stamp = super::projection_stamp(&self.project_path);
         self.persist_checkpoint()?;
         truncate_journal(&self.journal_path)?;
         self.journal_records_since_checkpoint = 0;

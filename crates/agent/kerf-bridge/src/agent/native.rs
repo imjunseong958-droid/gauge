@@ -72,7 +72,7 @@ pub(super) fn native_agent(
     let router = KerfMcpRouter::new(directory, Some(binary))?.held();
     // Keep a local worker IPC endpoint open so sandboxed `python` tool runs reuse this process's
     // warm Phase 3 caches (`SharedFootage`, `CompiledWorldsheet`, `QcCache`, frame LRUs) across turns.
-    let _worker = match router.start_worker_server() {
+    let worker = match router.start_worker_server() {
         Ok(handle) => Some(handle),
         Err(error) => {
             log::warn!("native agent: worker IPC endpoint unavailable: {error}");
@@ -174,7 +174,7 @@ pub(super) fn native_agent(
         context: Some(router.agent_context()),
         ..Default::default()
     });
-    Ok(Native(Box::new(session), router))
+    Ok(Native(Box::new(session), router, worker))
 }
 
 /// The most next steps the editor shows at once.
@@ -210,7 +210,15 @@ fn mcp_connection_status(line: &str) -> &'static str {
 }
 
 /// Kerf's own loop on a model API, with the router its tools run on.
-pub(super) struct Native(Box<AgentSession>, KerfMcpRouter);
+pub(super) struct Native(
+    Box<AgentSession>,
+    KerfMcpRouter,
+    #[expect(
+        dead_code,
+        reason = "keeps local worker socket alive for this agent session"
+    )]
+    Option<kerf_tools::worker::WorkerServerHandle>,
+);
 
 impl Backend for Native {
     fn capabilities(&self) -> Capabilities {

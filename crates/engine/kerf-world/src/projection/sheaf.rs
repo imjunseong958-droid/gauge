@@ -466,52 +466,112 @@ fn solve_channel_laplacian(
             }
         }
         let m = free_nodes.len();
-        let mut lap = vec![0.0f64; m * m];
-        let mut rhs = vec![0.0f64; m];
-        let mut w_scale = 0.0f64;
-
-        for &u in &nodes {
-            for &ei in &adj[u] {
-                let (i, j, d_bar, w) = edges[ei];
-                // Visit each undirected edge once.
-                if u != i {
-                    continue;
-                }
-                w_scale += w;
-                let fi = free_index[i];
-                let fj = free_index[j];
-                if fi != usize::MAX {
-                    lap[fi * m + fi] += w;
-                    rhs[fi] += w * d_bar;
+        const SPARSE_PCG_MIN_DIM: usize = 32;
+        if m > SPARSE_PCG_MIN_DIM {
+            let mut diag = vec![0.0f64; m];
+            let mut rhs = vec![0.0f64; m];
+            let mut free_edges: Vec<(usize, usize, f64)> = Vec::new();
+            let mut w_scale = 0.0f64;
+            for &u in &nodes {
+                for &ei in &adj[u] {
+                    let (i, j, d_bar, w) = edges[ei];
+                    if u != i {
+                        continue;
+                    }
+                    w_scale += w;
+                    let fi = free_index[i];
+                    let fj = free_index[j];
+                    if fi != usize::MAX {
+                        diag[fi] += w;
+                        rhs[fi] += w * d_bar;
+                    }
                     if fj != usize::MAX {
-                        lap[fi * m + fj] -= w;
+                        diag[fj] += w;
+                        rhs[fj] -= w * d_bar;
+                    }
+                    if fi != usize::MAX && fj != usize::MAX {
+                        free_edges.push((fi, fj, w));
                     }
                 }
-                if fj != usize::MAX {
-                    lap[fj * m + fj] += w;
-                    rhs[fj] -= w * d_bar;
-                    if fi != usize::MAX {
+            }
+            if w_scale > 0.0 && w_scale.is_finite() {
+                let inv_scale = 1.0 / w_scale;
+                for d in &mut diag {
+                    *d = *d * inv_scale + 1e-12;
+                }
+                for v in &mut rhs {
+                    *v *= inv_scale;
+                }
+                for (_, _, w) in &mut free_edges {
+                    *w *= inv_scale;
+                }
+                let sol = solve_spd_pcg(&diag, &free_edges, &rhs).or_else(|| {
+                    let mut lap = vec![0.0f64; m * m];
+                    for (k, &d) in diag.iter().enumerate() {
+                        lap[k * m + k] = d;
+                    }
+                    for &(fi, fj, w) in &free_edges {
+                        lap[fi * m + fj] -= w;
                         lap[fj * m + fi] -= w;
                     }
+                    solve_gepp_dense(lap, rhs, m, PIVOT_FLOOR)
+                });
+                if let Some(sol) = sol {
+                    for (k, &node) in free_nodes.iter().enumerate() {
+                        if sol[k].is_finite() {
+                            log_g[node] = sol[k];
+                        }
+                    }
                 }
             }
-        }
+        } else {
+            let mut lap = vec![0.0f64; m * m];
+            let mut rhs = vec![0.0f64; m];
+            let mut w_scale = 0.0f64;
 
-        if w_scale > 0.0 && w_scale.is_finite() {
-            let inv_scale = 1.0 / w_scale;
-            for v in &mut lap {
-                *v *= inv_scale;
+            for &u in &nodes {
+                for &ei in &adj[u] {
+                    let (i, j, d_bar, w) = edges[ei];
+                    // Visit each undirected edge once.
+                    if u != i {
+                        continue;
+                    }
+                    w_scale += w;
+                    let fi = free_index[i];
+                    let fj = free_index[j];
+                    if fi != usize::MAX {
+                        lap[fi * m + fi] += w;
+                        rhs[fi] += w * d_bar;
+                        if fj != usize::MAX {
+                            lap[fi * m + fj] -= w;
+                        }
+                    }
+                    if fj != usize::MAX {
+                        lap[fj * m + fj] += w;
+                        rhs[fj] -= w * d_bar;
+                        if fi != usize::MAX {
+                            lap[fj * m + fi] -= w;
+                        }
+                    }
+                }
             }
-            for v in &mut rhs {
-                *v *= inv_scale;
-            }
-            for k in 0..m {
-                lap[k * m + k] += 1e-12;
-            }
-            if let Some(sol) = solve_gepp_dense(lap, rhs, m, PIVOT_FLOOR) {
-                for (k, &node) in free_nodes.iter().enumerate() {
-                    if sol[k].is_finite() {
-                        log_g[node] = sol[k];
+
+            if w_scale > 0.0 && w_scale.is_finite() {
+                let inv_scale = 1.0 / w_scale;
+                for v in &mut lap {
+                    *v *= inv_scale;
+                }
+                for v in &mut rhs {
+                    *v *= inv_scale;
+                }
+                for k in 0..m {
+                    lap[k * m + k] += 1e-12;
+                }
+                if let Some(sol) = solve_gepp_dense(lap, rhs, m, PIVOT_FLOOR) {
+                    for (k, &node) in free_nodes.iter().enumerate() {
+                        if sol[k].is_finite() {
+                            log_g[node] = sol[k];
+                        }
                     }
                 }
             }
@@ -538,5 +598,126 @@ fn solve_channel_laplacian(
         log_g,
         component_count,
         comp_anchor,
+    }
+}
+
+/// Jacobi-preconditioned Conjugate Gradient solver for sparse SPD graph Laplacians
+/// `A = diag(diag) - sum_{(i,j,w)} w * (e_i e_j^T + e_j e_i^T)`.
+fn solve_spd_pcg(diag: &[f64], edges: &[(usize, usize, f64)], rhs: &[f64]) -> Option<Vec<f64>> {
+    let m = diag.len();
+    if m == 0 {
+        return Some(Vec::new());
+    }
+    let b_norm_sq: f64 = rhs.iter().map(|&v| v * v).sum();
+    if !b_norm_sq.is_finite() {
+        return None;
+    }
+    if b_norm_sq == 0.0 {
+        return Some(vec![0.0; m]);
+    }
+    let inv_diag: Vec<f64> = diag
+        .iter()
+        .map(|&d| if d > 1e-18 { 1.0 / d } else { 1.0 })
+        .collect();
+    let mut x = vec![0.0f64; m];
+    let mut r = rhs.to_vec();
+    let mut z: Vec<f64> = r.iter().zip(&inv_diag).map(|(&ri, &di)| ri * di).collect();
+    let mut p = z.clone();
+    let mut ap = vec![0.0f64; m];
+    let mut rz: f64 = r.iter().zip(&z).map(|(&a, &b)| a * b).sum();
+    let tol_sq = (1e-11 * 1e-11) * b_norm_sq;
+    let max_iters = (m * 4).clamp(200, 4000);
+
+    for _ in 0..max_iters {
+        for k in 0..m {
+            ap[k] = diag[k] * p[k];
+        }
+        for &(fi, fj, w) in edges {
+            ap[fi] -= w * p[fj];
+            ap[fj] -= w * p[fi];
+        }
+        let pap: f64 = p.iter().zip(&ap).map(|(&a, &b)| a * b).sum();
+        if pap <= 1e-30 || !pap.is_finite() {
+            return None;
+        }
+        let alpha = rz / pap;
+        let mut r_norm_sq = 0.0f64;
+        for k in 0..m {
+            x[k] += alpha * p[k];
+            r[k] -= alpha * ap[k];
+            r_norm_sq += r[k] * r[k];
+        }
+        if r_norm_sq <= tol_sq {
+            return x.iter().all(|v| v.is_finite()).then_some(x);
+        }
+        let mut rz_next = 0.0f64;
+        for k in 0..m {
+            z[k] = inv_diag[k] * r[k];
+            rz_next += r[k] * z[k];
+        }
+        if !rz_next.is_finite() || rz.abs() <= 1e-30 {
+            return None;
+        }
+        let beta = rz_next / rz;
+        for k in 0..m {
+            p[k] = z[k] + beta * p[k];
+        }
+        rz = rz_next;
+    }
+    None
+}
+
+#[cfg(test)]
+mod pcg_tests {
+    use super::*;
+
+    #[test]
+    fn sparse_pcg_matches_dense_gepp_on_large_overlap_graph() {
+        let m = 96;
+        let mut diag = vec![1e-12f64; m];
+        let mut rhs = vec![0.0f64; m];
+        let mut edges = Vec::new();
+        // Anchor node connected to node 0 with weight 1.0, plus ring + chord overlaps.
+        diag[0] += 1.0;
+        rhs[0] += 0.35;
+        for i in 0..m {
+            if i + 1 < m {
+                let w = 0.5 + 0.1 * ((i % 5) as f64);
+                let d = 0.02 * ((i as f64) * 0.17).sin();
+                diag[i] += w;
+                diag[i + 1] += w;
+                rhs[i] += w * d;
+                rhs[i + 1] -= w * d;
+                edges.push((i, i + 1, w));
+            }
+            if i + 7 < m {
+                let w = 0.25;
+                let d = -0.015 * ((i as f64) * 0.31).cos();
+                diag[i] += w;
+                diag[i + 7] += w;
+                rhs[i] += w * d;
+                rhs[i + 7] -= w * d;
+                edges.push((i, i + 7, w));
+            }
+        }
+        let mut dense = vec![0.0f64; m * m];
+        for (k, &d) in diag.iter().enumerate() {
+            dense[k * m + k] = d;
+        }
+        for &(i, j, w) in &edges {
+            dense[i * m + j] -= w;
+            dense[j * m + i] -= w;
+        }
+        let sol_dense = solve_gepp_dense(dense, rhs.clone(), m, PIVOT_FLOOR).expect("dense");
+        let sol_pcg = solve_spd_pcg(&diag, &edges, &rhs).expect("pcg");
+        let max_err = sol_dense
+            .iter()
+            .zip(&sol_pcg)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_err < 1e-8,
+            "PCG diverged from dense GEPP: max_err={max_err}"
+        );
     }
 }

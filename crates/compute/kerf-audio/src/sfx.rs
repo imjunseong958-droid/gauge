@@ -443,8 +443,7 @@ fn render_sfx_event(
                 let block_end = (s + SFX_CONTROL_BLOCK).min(n);
                 let t_mid = (s + (block_end - s) / 2) as f64 * inv_sr;
                 let lfo = (TAU * 0.27 * t_mid).sin();
-                let gust_ctrl =
-                    1.0 + gust_depth * (0.45 * lfo + 0.8 * gust_lp.clamp(-0.6, 0.6));
+                let gust_ctrl = 1.0 + gust_depth * (0.45 * lfo + 0.8 * gust_lp.clamp(-0.6, 0.6));
                 let f_base = 180.0 + 750.0 * spd * gust_ctrl.clamp(0.3, 2.0);
                 let (fl, dl) = Svf::coeffs(f_base, 2.8, sr);
                 let (fr, dr) = Svf::coeffs(f_base * 1.18, 2.5, sr);

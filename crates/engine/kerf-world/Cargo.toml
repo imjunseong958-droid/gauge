@@ -8,6 +8,7 @@ description = "Picture crops/masks, procedural glTF scene builder, and multi-fra
 
 [dependencies]
 kerf-geom = { path = "../../core/kerf-geom" }
+kerf-kernel = { path = "../../compute/kerf-kernel" }
 kerf-media = { path = "../kerf-media" }
 kerf-raster = { path = "../../compute/kerf-raster" }
 png = "0.18"

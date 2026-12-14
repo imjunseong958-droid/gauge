@@ -1445,7 +1445,7 @@ fn builtin_catalog() -> Catalog {
             "mesh",
             FxKind::Generator,
             Domain::Video,
-            "A solid thing for a guide, with every side it has: a box, a ball, a cylinder on its end, or a glTF `file`'s mesh. It is in depth without `three_d`, its middle at the clip's `x`, `y`, `z`; lights light it.",
+            "A 3D mesh clip: prefer authored `.glb` `file` assets built with procedural `kpy.Geo` SOP/VDB/Wrangle graphs; `kind` provides atomic seeds (`box`, `ball`, `cylinder`, `sheet`) and legacy coarse proxies (`car`, `human`, `room`).",
         )
         .category("Generate")
         .param(P::choice(

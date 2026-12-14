@@ -32,12 +32,15 @@ pub mod dec;
 pub mod dual;
 pub mod epistemic;
 pub mod gauge;
+pub mod geo;
 pub mod glb;
 pub mod lie;
 pub mod linalg;
 pub mod mat4;
 pub mod place;
+pub mod sop;
 pub mod space;
+pub mod vdb;
 
 pub use mat4::Mat4;
 

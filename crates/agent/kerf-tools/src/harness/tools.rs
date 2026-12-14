@@ -196,6 +196,9 @@ pub(super) struct LookInput {
     /// With `transcript`: include per-word timings for speech cuts.
     #[serde(default)]
     pub(super) words: bool,
+    /// Bounded raw audio clip (16 kHz mono WAV, up to 2 min/call) of `media` or sequence for native audio models; requires no whisper sidecar.
+    #[serde(default)]
+    pub(super) audio: bool,
     /// With `at`: numeric luma/RGB/zones/histogram/vectorscope/HDR scopes (`before` included with `proposal`). See `help: "scopes"`.
     #[serde(default)]
     pub(super) scopes: bool,

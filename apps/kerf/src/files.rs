@@ -28,6 +28,7 @@ pub(crate) fn run_preset(
         match value {
             Value::Object(fields) => {
                 fields.remove("imageBase64");
+                fields.remove("audioBase64");
                 for value in fields.values_mut() {
                     omit_images(value);
                 }

@@ -38,6 +38,7 @@ pub(super) const MEASURE_FIELDS: &[&str] = &[
     "proposal",
     "transcript",
     "words",
+    "audio",
     "scopes",
     "facts",
     "contrast",
@@ -185,7 +186,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 .map(|fields| fields.keys().map(String::as_str).collect())
                 .unwrap_or_default();
             (
-                "Read the project; changes nothing. `op`: `state` (revision, sequences, proposals, clips on screen `at` positions, in ≤4 KiB; `include` `document`/`clips`/`world`/`cast`/`toMake`/`models`), `frame` (program or media frames, contact `sheet`, G-buffer `pass`), `measure` (transcript, scopes, loudness, cuts, eye, shows/stands, flicker, takes, pick, world sheet), `catalog` (`help` manuals, or a field's whole schema, which this lists two deep; `skill` playbooks, effects, fonts, presets, project files).",
+                "Read the project; changes nothing. `op`: `state` (revision, sequences, proposals, clips on screen `at` positions, in ≤4 KiB; `include` `document`/`clips`/`world`/`cast`/`toMake`/`models`), `frame` (program or media frames, contact `sheet`, G-buffer `pass`), `measure` (transcript, raw audio clip, scopes, loudness, cuts, eye, shows/stands, flicker, takes, pick, world sheet), `catalog` (`help` manuals, or a field's whole schema, which this lists two deep; `skill` playbooks, effects, fonts, presets, project files).",
                 ops_schema(&[
                     ("state", &state, &state_fields, &[]),
                     ("frame", &look, FRAME_FIELDS, &[]),

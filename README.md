@@ -88,7 +88,10 @@ External MCP servers (local `stdio` commands or remote `http://`/`https://`
 endpoints, such as external video generation MCPs) can attach into Kerf chat
 (API key, Claude Code, or Codex) and terminal via `~/.kerf/mcp.json` or
 `<project>/.kerf/mcp.json` (`Settings → MCP` or `--mcp-tools`). Optional local
-transcription uses `whisper.cpp` (`KERF_WHISPER_BIN`, `KERF_WHISPER_MODEL`).
+transcription uses `whisper.cpp` (`KERF_WHISPER_BIN`, `KERF_WHISPER_MODEL`), while
+native audio-capable MCP agents can inspect bounded raw audio clips directly via
+`observe` `measure` with `audio: true` (emitted as MCP `audio` content blocks,
+with no transcriber required).
 
 ## Providers and generation
 

@@ -29,6 +29,7 @@ pub mod mpm;
 mod obstacle;
 pub mod port_hamiltonian;
 pub mod rod;
+pub mod sensors;
 pub mod solver;
 pub mod stl;
 pub mod surface;
@@ -65,6 +66,11 @@ pub use port_hamiltonian::{
     CoupledPhsWorld, CouplingPort, EnergyBalanceReport, PhsRigidBody, PortEndpoint,
 };
 pub use rod::{CosseratRod, CosseratRodConfig};
+pub use sensors::{
+    sample_force_torque, sample_tactile_array, sample_tactile_from_patches, scan_lidar,
+    ForceTorqueReading, ForceTorqueSpec, ImuReading, ImuSpec, ImuState, LidarPoint, LidarScan,
+    LidarSpec, TactileArrayReading, TactileArraySpec,
+};
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 pub use stl::{
     evaluate_stl, smooth_max, smooth_min, solve_stl_velocity, StlEvaluation, StlFormula,

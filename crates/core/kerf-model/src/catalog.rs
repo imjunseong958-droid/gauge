@@ -1445,13 +1445,10 @@ fn builtin_catalog() -> Catalog {
             "mesh",
             FxKind::Generator,
             Domain::Video,
-            "A 3D mesh clip: prefer authored `.glb` `file` assets built with procedural `kpy.Geo` SOP/VDB/Wrangle graphs; `kind` provides atomic seeds (`box`, `ball`, `cylinder`, `sheet`) and legacy coarse proxies (`car`, `human`, `room`).",
+            "A 3D mesh clip: prefer authored `.glb` or OpenUSD `.usda` `file` assets built with procedural `kpy.Geo` SOP/VDB/Wrangle graphs; `kind` provides atomic topological seeds (`box`, `ball`, `cylinder`, `sheet`).",
         )
         .category("Generate")
-        .param(P::choice(
-            "kind",
-            &["box", "ball", "cylinder", "sheet", "car", "human", "room"],
-        ))
+        .param(P::choice("kind", &["box", "ball", "cylinder", "sheet"]))
         .param(
             P::number("width", 0.25)
                 .range(0.0, 100.0)

@@ -1462,13 +1462,8 @@ pub fn write_multipass_bundle_from_with_catalog(
                     .filter(|c| {
                         matches!(
                             &c.content,
-                            kerf_model::Content::Generator { fx, params, .. }
+                            kerf_model::Content::Generator { fx, .. }
                                 if fx == "mesh"
-                                    && !matches!(
-                                        params.get("kind").map(|p| p.value_at(Time::ZERO)),
-                                        Some(kerf_model::Value::Enum(k)) | Some(kerf_model::Value::Text(k))
-                                            if k == "room"
-                                    )
                                     && !is_background_mesh(c)
                                     && c.id.as_str() != "room"
                         )
@@ -2025,7 +2020,7 @@ mod tests {
             "sequence s1 rate=16 size=320x192\n",
             "  track V1 video\n",
             "    clip sky gen=mesh@1 at=0f dur=8f role=shell\n",
-            "      set kind=room height=4.0 z=2.0\n",
+            "      set kind=box height=4.0 z=2.0\n",
             "  track V1b video\n",
             "    clip far gen=mesh@1 at=0f dur=8f role=plate\n",
             "      set kind=box height=2.0 z=6.0\n",

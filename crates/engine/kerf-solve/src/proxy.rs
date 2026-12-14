@@ -3186,7 +3186,7 @@ pub struct AutoBlockSpec<'a> {
     pub knots: usize,
     /// Whether to run dynamic Bilevel silhouette refinement after lifting.
     pub refine: bool,
-    /// Whether to prepend a 1-line `kind=room` background enclosure to the generated script.
+    /// Whether to prepend a 1-line `kind=box` background enclosure to the generated script.
     pub add_room: bool,
     /// Optional output path to write the zero-model tracked `matte.mp4`.
     pub matte_out: Option<&'a Path>,
@@ -3565,11 +3565,12 @@ pub(crate) fn follow_with_recovery(
 
 fn proxy_kind_defaults(kind: &str) -> (&'static str, [f64; 3], &'static str, Option<&'static str>) {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "car" | "vehicle" | "sedan" => ("car", [0.85, 0.45, 1.55], "#b82c24", None),
-        "human" | "person" | "walker" | "character" => {
-            ("human", [0.38, 0.95, 0.28], "#2668b8", Some("walk"))
+        "ball" | "sphere" => ("ball", [0.60, 0.60, 0.60], "#888888", None),
+        "cylinder" | "capsule" | "human" | "person" | "walker" | "character" => {
+            ("cylinder", [0.38, 0.95, 0.38], "#2668b8", None)
         }
-        "room" | "interior" => ("room", [6.0, 3.2, 6.0], "#3b424c", None),
+        "sheet" | "plane" => ("sheet", [1.00, 1.00, 0.05], "#888888", None),
+        "car" | "vehicle" | "sedan" => ("box", [0.85, 0.45, 1.55], "#b82c24", None),
         _ => ("box", [0.60, 0.60, 0.60], "#888888", None),
     }
 }
@@ -3874,7 +3875,7 @@ pub fn auto_block_proxy(
             "overwrite gen=mesh@1 at={first_f}f dur={dur_f}f on={rt} as=proxy_room"
         ));
         lines.push(
-            "set proxy_room kind=room width=6.5 height=3.2 length=6.5 color=#3b424c x=0 y=0 z=3.2"
+            "set proxy_room kind=box width=6.5 height=3.2 length=6.5 color=#3b424c x=0 y=0 z=3.2"
                 .to_owned(),
         );
     }
@@ -4046,7 +4047,7 @@ mod tests {
             sequence s1 rate=24 size=320x180 audio=48000\n  \
               track V1 video\n    \
                 clip car gen=mesh@1 at=0f dur=25f\n      \
-                  set kind=car width=0.8 height=0.45 length=1.4 z=2.0\n";
+                  set kind=box width=0.8 height=0.45 length=1.4 z=2.0\n";
         let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
         let seq = proj.sequence("s1").unwrap();
         let aspect = 320.0 / 180.0;
@@ -4123,13 +4124,13 @@ mod tests {
             sequence s1 rate=16 size=320x180 audio=48000\n  \
               track V1 video\n    \
                 clip car gen=mesh@1 at=0f dur=16f\n      \
-                  set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
+                  set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
         let coarse_doc = "kerf 1\n\
             project name=\"dyn_coarse\"\n\
             sequence s1 rate=16 size=320x180 audio=48000\n  \
               track V1 video\n    \
                 clip car gen=mesh@1 at=0f dur=16f\n      \
-                  set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n";
+                  set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n";
         let truth = parse_document(truth_doc, Catalog::builtin())
             .unwrap()
             .project;
@@ -4189,7 +4190,7 @@ mod tests {
              sequence s1 rate=16 size=320x180 audio=48000\n  \
                track V1 video\n    \
                  clip car gen=mesh@1 at=0f dur=16f\n      \
-                   set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n{camera}"
+                   set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n{camera}"
         );
         parse_document(&doc, Catalog::builtin()).unwrap().project
     }
@@ -4201,7 +4202,7 @@ mod tests {
              sequence s1 rate=16 size=320x180 audio=48000\n  \
                track V1 video\n    \
                  clip car gen=mesh@1 at=0f dur=16f\n      \
-                   set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n",
+                   set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n",
             Catalog::builtin(),
         )
         .unwrap()
@@ -4390,7 +4391,7 @@ mod tests {
                  sequence s1 rate=16 size=320x180 audio=48000\n  \
                    track V1 video\n    \
                      clip room gen=mesh@1 at=0f dur=4f\n      \
-                       set kind=room width=4.0 height=2.2 length=8.0 color=#d0d4dc x=0 y=0 z=4.0\n  \
+                       set kind=box width=4.0 height=2.2 length=8.0 color=#d0d4dc x=0 y=0 z=4.0\n  \
                    track V2 video\n    \
                      clip left_curb gen=mesh@1 at=0f dur=4f\n      \
                        set kind=box width=0.18 height=0.12 length=7.5 color=#202834 x=-0.9 y=0.52 z=4.0\n  \
@@ -4452,7 +4453,7 @@ mod tests {
                   set color=#d8dee8\n  \
               track V2 video\n    \
                 clip truth_car gen=mesh@1 at=0f dur=10f\n      \
-                  set kind=car width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.32 9f:0.26} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
+                  set kind=box width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.32 9f:0.26} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
         let proj = parse_document(doc, Catalog::builtin()).unwrap().project;
         let tmp = tempfile::tempdir().unwrap();
         let matte_out = tmp.path().join("auto_matte.mp4");
@@ -4528,8 +4529,8 @@ mod tests {
             fit.after.mean_iou,
             report.elapsed_ms
         );
-        assert!(report.script.contains("kind=room"));
-        assert!(report.script.contains("kind=car"));
+        assert!(report.script.contains("proxy_room kind=box"));
+        assert!(report.script.contains("kind=box"));
         assert!(report.script.contains("set hero_car x={"));
     }
 

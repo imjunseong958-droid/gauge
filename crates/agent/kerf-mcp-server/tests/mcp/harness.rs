@@ -6408,7 +6408,7 @@ fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
 fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
     let dir = TempDir::new().unwrap();
 
-    // Render a moving ground-truth white `kind=car` matte video (`moving_matte.mp4`).
+    // Render a moving ground-truth white `kind=box` matte video (`moving_matte.mp4`).
     let truth_doc = "kerf 1\n\
         project name=\"dyn_matte\"\n\
         media m_matte path=\"moving_matte.mp4\" rate=16 dur=16f video=320x180\n  \
@@ -6416,7 +6416,7 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
         sequence s1 rate=16 size=320x180 audio=48000\n  \
           track V1 video\n    \
             clip car gen=mesh@1 at=0f dur=16f\n      \
-              set kind=car width=0.75 height=0.40 length=1.2 color=#ffffff x={0f:-0.32 15f:0.32} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
+              set kind=box width=0.75 height=0.40 length=1.2 color=#ffffff x={0f:-0.32 15f:0.32} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n";
     let truth_proj = kerf_lang::parse_document(truth_doc, kerf_model::Catalog::builtin())
         .unwrap()
         .project;
@@ -6437,7 +6437,7 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
     )
     .unwrap();
 
-    // Project with 1-line `kind=room` enclosure + coarsely static `kind=car`.
+    // Project with 1-line `kind=box` enclosure + coarsely static `kind=box`.
     std::fs::write(
         dir.path().join("project.kerf"),
         "kerf 1\n\
@@ -6445,10 +6445,10 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
          sequence s1 rate=16 size=320x180 audio=48000\n  \
            track V1 video\n    \
              clip room gen=mesh@1 at=0f dur=16f\n      \
-               set kind=room width=6 height=3 length=6 color=#445060 z=3.0\n  \
+               set kind=box width=6 height=3 length=6 color=#445060 z=3.0\n  \
            track V2 video\n    \
              clip car gen=mesh@1 at=0f dur=16f\n      \
-               set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.4 scale=0.78 rotate_y=40\n",
+               set kind=box width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.4 scale=0.78 rotate_y=40\n",
     )
     .unwrap();
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
@@ -6458,7 +6458,7 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
         ..kerf_mcp::permissions::Permissions::default()
     }));
 
-    // 1. 1-line `kind=room` maintains high novel-view 3D coverage across ±90° orbits.
+    // 1. 1-line `kind=box` maintains high novel-view 3D coverage across ±90° orbits.
     let cov = ok(
         &router,
         "look",
@@ -6466,7 +6466,7 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
     );
     assert!(
         cov["coverage"]["minCovered"].as_f64().unwrap() > 0.70,
-        "1-line kind=room should provide high multi-view coverage: {cov}"
+        "1-line kind=box should provide high multi-view coverage: {cov}"
     );
 
     // 2. Zero-model 2D->3D projective ray-ground lifting + apply script.
@@ -6536,7 +6536,7 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
               set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=0.95 y=0.52 z=4.0\n  \
           track V4 video\n    \
             clip car gen=mesh@1 at=0f dur=10f\n      \
-              set kind=car width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
+              set kind=box width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
     let src_proj = kerf_lang::parse_document(footage_doc, kerf_model::Catalog::builtin())
         .unwrap()
         .project;
@@ -6591,7 +6591,7 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
         json!({
             "proxy": {
                 "autoBlock": {
-                    "kind": "car",
+                    "kind": "box",
                     "clip": "hero_car",
                     "box": [0.16, 0.42, 0.58, 0.78],
                     "groundY": 0.45,
@@ -6653,7 +6653,7 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
               set kind=box width=0.14 height=0.10 length=7.5 color=#26303d x=0.95 y=0.52 z=4.0\n  \
           track V4 video\n    \
             clip car gen=mesh@1 at=0f dur=10f\n      \
-              set kind=car width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
+              set kind=box width=0.85 height=0.45 length=1.55 color=#d42420 x={0f:-0.28 9f:0.24} y=0.22 z={0f:2.5 9f:2.1} rotate_y={0f:65 9f:80}\n";
     let src_proj = kerf_lang::parse_document(footage_doc, kerf_model::Catalog::builtin())
         .unwrap()
         .project;
@@ -6761,7 +6761,7 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                             json!({
                                 "proxy": {
                                     "autoBlock": {
-                                        "kind": "car",
+                                        "kind": "box",
                                         "clip": "hero_car",
                                         "box": [0.16, 0.42, 0.58, 0.78],
                                         "groundY": 0.45,
@@ -6924,8 +6924,8 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
     // Verify the committed project.kerf contains the auto-blocked 3D proxy, geodesic Frame-0
     // orbit camera, clay pass, Frame-0 anchor, guide_trust, and trust_mode=spectral_rms.
     let doc = std::fs::read_to_string(dir.path().join("project.kerf")).unwrap();
-    assert!(doc.contains("kind=car"), "{doc}");
-    assert!(doc.contains("kind=room"), "{doc}");
+    assert!(doc.contains("kind=box"), "{doc}");
+    assert!(doc.contains("kind=box"), "{doc}");
     assert!(doc.contains("geodesic=true"), "{doc}");
     assert!(doc.contains("pass=clay"), "{doc}");
     assert!(doc.contains("first=footage.mp4@0f"), "{doc}");
@@ -13021,7 +13021,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
         "media m1 path=\"plate.kpb2\" rate=24 dur=00:00:01:00 audio=2ch@48000\n",
         "sequence s1 rate=24 size=32x18 audio=48000\n",
         "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
-        "      set kind=room width=4 length=4 height=2.5 z=1.0\n",
+        "      set kind=box width=4 length=4 height=2.5 z=1.0\n",
         "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=6f\n",
         "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x={0f:-0.1 5f:0.1}\n",
         "  track V3 video\n    clip key gen=light@1 at=0f dur=6f\n",

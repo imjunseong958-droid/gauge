@@ -282,7 +282,7 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
         concat!(
             "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
             "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
-            "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+            "      set kind=box width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
             "  track V2 video\n    clip key gen=light@1 at=0f dur=8f\n",
             "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
         ),

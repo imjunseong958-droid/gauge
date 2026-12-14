@@ -2452,8 +2452,109 @@ impl File<'_> {
     }
 }
 
-/// The glTF file at `path`: its triangles at rest, and what moves them.
+/// Load an OpenUSD ASCII (`.usda`) stage into [`Read`] by triangulating each `UsdGeomMesh`
+/// [`kerf_geom::geo::GeoTable`] and converting Y-up / +Z-viewer coordinates into Kerf's Y-down /
+/// +Z-away frame (half-turn about X, identical to glTF).
+fn read_usda(path: &Path) -> Result<Read, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let meshes = kerf_interchange::usd::read_usda_meshes(&text).map_err(|e| e.to_string())?;
+    if meshes.is_empty() {
+        return Err("usda file contains no Mesh prims".into());
+    }
+    let mut points = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut colors = Vec::new();
+    let mut triangles = Vec::new();
+    let mut parts = Vec::new();
+
+    for (_name, geo) in meshes {
+        let indexed = geo.to_indexed_triangles().map_err(|e| e.to_string())?;
+        if indexed.indices.len() < 3 {
+            continue;
+        }
+        let base = u32::try_from(points.len()).map_err(|_| "usda mesh exceeds u32 vertices")?;
+        let colored = indexed.colors.is_some();
+        for p in &indexed.positions {
+            points.push([p[0], -p[1], -p[2]]);
+        }
+        for n in &indexed.normals {
+            normals.push([n[0], -n[1], -n[2]]);
+        }
+        for uv in &indexed.uvs {
+            uvs.push([uv[0] as f32, uv[1] as f32]);
+        }
+        if let Some(cols) = &indexed.colors {
+            for c in cols {
+                colors.push([c[0] as f32, c[1] as f32, c[2] as f32]);
+            }
+        } else {
+            colors.resize(points.len(), [1.0, 1.0, 1.0]);
+        }
+        for &tri in indexed.indices.as_chunks::<3>().0 {
+            triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
+        }
+        parts.push(Part {
+            end: triangles.len(),
+            color: None,
+            alpha: 1.0,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            texture: None,
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            occlusion_texture: None,
+            colored,
+            has_vertex_alpha: false,
+            metallic: None,
+            roughness: None,
+            emissive: None,
+            double_sided: None,
+            unlit: false,
+            specular: None,
+        });
+    }
+
+    if triangles.is_empty() {
+        return Err("usda file contains no renderable triangles".into());
+    }
+
+    Ok(Read {
+        points,
+        normals,
+        uvs,
+        colors,
+        alphas: Vec::new(),
+        triangles,
+        parts,
+        textures: Vec::new(),
+        animations: Vec::new(),
+        cameras: Vec::new(),
+        rig: Rig {
+            nodes: Vec::new(),
+            order: Vec::new(),
+            points: Vec::new(),
+            normals: Vec::new(),
+            bones: Vec::new(),
+            runs: Vec::new(),
+            skins: Vec::new(),
+        },
+        closed: std::sync::OnceLock::new(),
+        fit_bounds: std::sync::OnceLock::new(),
+        gpu_textures: std::sync::OnceLock::new(),
+    })
+}
+
+/// The glTF or OpenUSD (`.usda`) file at `path`: its triangles at rest, and what moves them.
 pub(super) fn read(path: &Path) -> Result<Read, String> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("usda"))
+    {
+        return read_usda(path);
+    }
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let (json, binary) = parts_of(&bytes)?;
     let folder = path.parent().unwrap_or(Path::new("."));

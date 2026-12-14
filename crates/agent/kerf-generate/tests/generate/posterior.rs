@@ -614,7 +614,7 @@ fn moving_scene() -> kerf_model::Project {
     let text = concat!(
         "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
         "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
-        "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+        "      set kind=box width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
         "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
         "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30\n",
         "  track V3 video\n    clip orb gen=mesh@1 at=0f dur=8f\n",
@@ -855,7 +855,7 @@ fn still_scene() -> kerf_model::Project {
     let text = concat!(
         "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
         "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
-        "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+        "      set kind=box width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
         "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
         "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
         "  track V3 video\n    clip key gen=light@1 at=0f dur=8f\n",

@@ -3706,6 +3706,7 @@ dependencies = [
  "kerf-generate-api",
  "kerf-geom",
  "kerf-gpu",
+ "kerf-interchange",
  "kerf-kernel",
  "kerf-lang",
  "kerf-model",

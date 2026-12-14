@@ -2197,7 +2197,7 @@ class WithKerf(WorldCase):
         def build(folder: Path) -> kpy.Project:
             proj = kpy.Project("roles", dir=folder, size=(320, 180))
             seq = proj.sequence("main")
-            seq.mesh("bg_shell_room", kind="room", height=4.0, z=2.0, track="V1")
+            seq.mesh("bg_shell_room", kind="box", height=4.0, z=2.0, track="V1")
             seq.mesh("prop", kind="box", height=0.5, z=1.0, track="V2")
             seq.mesh("far", kind="box", height=1.0, z=3.0, track="V3", role="plate")
             seq.mesh("bg_shell_actor", kind="box", height=0.5, z=0.5, track="V4", role="foreground")

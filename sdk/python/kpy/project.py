@@ -40,13 +40,14 @@ _EXPR_OP_OR_CALL_RE = re.compile(r"[+\-*/]|[A-Za-z_][A-Za-z0-9_]*\(")
 # are never misclassified as bare Kerf math expressions.
 _QUOTED_PROPS = frozenset({
     "text", "name", "font", "caption", "note", "file", "path", "prompt", "negative", "avoid",
-    "handles", "sh_coeffs", "code",
+    "handles", "sh_coeffs", "code", "notes", "events", "patch", "host",
 })
 # Non-numeric string/enum/id parameters that should never be treated as math expressions.
 _LITERAL_PROPS = _QUOTED_PROPS | frozenset({
     "style", "id", "color", "fill", "stroke", "align", "kind", "mat", "animation", "past_end",
     "physics", "cloth_pin", "framing", "look_at", "parent", "image", "preset", "region_lambdas", "session",
-    "fork_branch", "memory_bank", "checkpoint_steps", "pose", "unlit", "stdlib", "op",
+    "fork_branch", "memory_bank", "checkpoint_steps", "pose", "unlit", "stdlib", "op", "plugin", "emitter",
+    "material",
 })
 
 
@@ -1002,22 +1003,66 @@ class ClipRef:
         return self
 
     def fx(self, effect: str | Any, **params: Any) -> ClipRef:
-        from .kernel import Kernel, Transition
-
-        if isinstance(effect, Transition):
-            raise TypeError(
-                "ClipRef.fx() expects a Kernel or effect id string, not a Transition (use seq.transition(..., fx=...))"
-            )
-        if isinstance(effect, Kernel):
-            merged = {**effect.params, **params}
-            self._node.effects.append((effect.fx, merged))
-        else:
-            self._node.effects.append((str(effect), dict(params)))
+        self._node.effects.append(_coerce_fx(effect, params))
         return self
 
     def parent_to(self, parent: ClipRef | str) -> ClipRef:
         self._node.parent = parent.id if isinstance(parent, ClipRef) else str(parent)
         return self
+
+
+def _coerce_fx(effect: str | Any, params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    from .kernel import AudioKernel, Kernel, Transition
+
+    if isinstance(effect, Transition):
+        raise TypeError(
+            "expected a Kernel, AudioKernel, or effect id string, not a Transition (use seq.transition(..., fx=...))"
+        )
+    if isinstance(effect, (Kernel, AudioKernel)):
+        return (effect.fx, {**effect.params, **params})
+    return (str(effect), dict(params))
+
+
+def _coerce_send(spec: dict[str, Any] | tuple[Any, ...]) -> dict[str, Any]:
+    if isinstance(spec, dict):
+        if "to" not in spec:
+            raise ValueError("send dict requires a `to` bus id")
+        return {
+            "to": str(spec["to"]),
+            "level": spec.get("level", 0.0),
+            "pre": bool(spec.get("pre", spec.get("pre_fader", False))),
+        }
+    if isinstance(spec, tuple) and 2 <= len(spec) <= 3:
+        return {
+            "to": str(spec[0]),
+            "level": spec[1],
+            "pre": bool(spec[2]) if len(spec) == 3 else False,
+        }
+    raise TypeError(f"send spec must be a dict or (to, level[, pre]) tuple, got {spec!r}")
+
+
+def _fmt_tempo_cmd(tempo: dict[str, Any]) -> str:
+    if "bpm" in tempo and tempo["bpm"] is not None:
+        return f"tempo bpm={_fmt_num(tempo['bpm'])}"
+    pts = tempo.get("points") or []
+    parts = [f"{_fmt_num(beat)}:{_fmt_num(bpm)}" for beat, bpm in pts]
+    return "tempo points={" + " ".join(parts) + "}"
+
+
+def _fmt_warp_cmd(warp: dict[str, Any], rate: float, *, compose: bool = False) -> str:
+    knot_parts: list[str] = []
+    for obs, world, interp in warp["knots"]:
+        obs_s = _fmt_time(obs, rate)
+        world_s = _fmt_time(world, rate)
+        suffix = f"@{interp}" if interp and interp != "linear" else ""
+        knot_parts.append(f"{obs_s}->{world_s}{suffix}")
+    prefix = "warp compose " if compose else "warp "
+    cmd = prefix + "knots={" + " ".join(knot_parts) + "}"
+    if warp.get("before") is not None and abs(float(warp["before"]) - 1.0) > 1e-12:
+        cmd += f" before={_fmt_num(warp['before'])}"
+    if warp.get("after") is not None and abs(float(warp["after"]) - 1.0) > 1e-12:
+        cmd += f" after={_fmt_num(warp['after'])}"
+    return cmd
 
 
 @dataclass
@@ -1028,8 +1073,12 @@ class _Track:
     enabled: bool = True
     locked: bool = False
     muted: bool = False
+    solo: bool = False
     bus: str | None = None
     role: str | None = None
+    params: dict[str, Any] = field(default_factory=dict)
+    sends: list[dict[str, Any]] = field(default_factory=list)
+    effects: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     clips: list[_ClipNode] = field(default_factory=list)
 
 
@@ -1065,6 +1114,8 @@ class Sequence:
         self._markers: list[dict[str, Any]] = []
         self._links: list[tuple[list[str], str | None]] = []
         self._attaches: list[tuple[list[str], str]] = []
+        self._tempo: dict[str, Any] | None = None
+        self._warps: list[dict[str, Any]] = []
         self._auto_idx = 0
         # The sequence's 4D world (`world_lines`' form), None for none, or `UNSAID` to leave a
         # live document's as it is.
@@ -1072,6 +1123,65 @@ class Sequence:
 
     def _next_id(self, prefix: str) -> str:
         return self._project._next_id(prefix)
+
+    def tempo(
+        self,
+        bpm: float | int | None = None,
+        *,
+        points: Iterable[tuple[float | int, float | int]] | dict[float | int, float | int] | None = None,
+    ) -> Sequence:
+        """Set the sequence's musical tempo map (constant `bpm` or piecewise `points=[(beat, bpm), ...]`)."""
+        if (bpm is None) == (points is None):
+            raise ValueError("tempo() requires either `bpm` or `points` (not both)")
+        if bpm is not None:
+            fbpm = float(bpm)
+            if not math.isfinite(fbpm) or fbpm <= 0.0:
+                raise ValueError(f"tempo `bpm` must be finite and > 0, got {bpm!r}")
+            self._tempo = {"bpm": fbpm}
+            return self
+        assert points is not None
+        items = list(points.items()) if isinstance(points, dict) else list(points)
+        if not items:
+            raise ValueError("tempo `points` cannot be empty")
+        cleaned: list[tuple[float, float]] = []
+        for beat, val in items:
+            fb, fv = float(beat), float(val)
+            if not (math.isfinite(fb) and fb >= 0.0 and math.isfinite(fv) and fv > 0.0):
+                raise ValueError(f"invalid tempo point ({beat!r}, {val!r})")
+            cleaned.append((fb, fv))
+        self._tempo = {"points": cleaned}
+        return self
+
+    def warp(
+        self,
+        knots: Iterable[tuple[Any, ...]],
+        *,
+        before: float | None = None,
+        after: float | None = None,
+    ) -> Sequence:
+        """Attach (or compose) a piecewise sequence `TimeWarp` (`knots=[(obs, world[, interp]), ...]`)."""
+        parsed: list[tuple[Any, Any, str | None]] = []
+        valid_interps = frozenset({"linear", "hold", "step", "ease_in", "ease_out", "smoothstep", "smooth"})
+        for knot in knots:
+            if len(knot) == 2:
+                obs, world = knot
+                interp = None
+            elif len(knot) == 3:
+                obs, world, interp = knot
+                interp = str(interp).strip() if interp is not None else None
+                if interp is not None and interp not in valid_interps:
+                    raise ValueError(f"unknown warp interpolation `{interp}`")
+            else:
+                raise ValueError(f"warp knot must be (obs, world) or (obs, world, interp), got {knot!r}")
+            parsed.append((obs, world, interp))
+        if not parsed:
+            raise ValueError("warp() requires at least one knot")
+        if before is not None and not math.isfinite(float(before)):
+            raise ValueError(f"warp `before` must be finite, got {before!r}")
+        if after is not None and not math.isfinite(float(after)):
+            raise ValueError(f"warp `after` must be finite, got {after!r}")
+        self._warps.append({"knots": parsed, "before": before, "after": after})
+        return self
 
     def track(
         self,
@@ -1082,9 +1192,20 @@ class Sequence:
         enabled: bool | None = None,
         locked: bool | None = None,
         muted: bool | None = None,
+        solo: bool | None = None,
         bus: str | None = None,
         role: str | None = None,
+        gain: Any = None,
+        pan: Any = None,
+        sends: Iterable[dict[str, Any] | tuple[Any, ...]] | None = None,
+        effects: Iterable[Any] | None = None,
+        **params: Any,
     ) -> _Track:
+        p = dict(params)
+        if gain is not None:
+            p["gain"] = gain
+        if pan is not None:
+            p["pan"] = pan
         if id not in self._tracks:
             self._tracks[id] = _Track(
                 id=id,
@@ -1093,8 +1214,10 @@ class Sequence:
                 enabled=True if enabled is None else bool(enabled),
                 locked=False if locked is None else bool(locked),
                 muted=False if muted is None else bool(muted),
+                solo=False if solo is None else bool(solo),
                 bus=bus,
                 role=role,
+                params=p,
             )
             self._track_order.append(id)
         else:
@@ -1111,11 +1234,54 @@ class Sequence:
                 tr.locked = bool(locked)
             if muted is not None:
                 tr.muted = bool(muted)
+            if solo is not None:
+                tr.solo = bool(solo)
             if bus is not None:
                 tr.bus = bus
             if role is not None:
                 tr.role = role
-        return self._tracks[id]
+            if p:
+                tr.params.update(p)
+        tr = self._tracks[id]
+        if sends:
+            for send_spec in sends:
+                s = _coerce_send(send_spec)
+                self.track_send(id, s["to"], level=s["level"], pre=s["pre"])
+        if effects:
+            for fx_item in effects:
+                if isinstance(fx_item, tuple) and len(fx_item) == 2 and isinstance(fx_item[1], dict):
+                    self.track_fx(id, fx_item[0], **fx_item[1])
+                else:
+                    self.track_fx(id, fx_item)
+        return tr
+
+    def track_fx(self, track_id: str, effect: str | Any, **params: Any) -> _Track:
+        """Append an insert effect (including [`AudioKernel`]) to an audio track."""
+        if track_id not in self._tracks:
+            self.track(track_id, kind="audio")
+        tr = self._tracks[track_id]
+        tr.effects.append(_coerce_fx(effect, params))
+        return tr
+
+    def track_send(
+        self,
+        track_id: str,
+        to: str,
+        *,
+        level: Any = 0.0,
+        pre: bool = False,
+    ) -> _Track:
+        """Set or add an auxiliary send from an audio track to bus `to`."""
+        if track_id not in self._tracks:
+            self.track(track_id, kind="audio")
+        tr = self._tracks[track_id]
+        send = {"to": str(to), "level": level, "pre": bool(pre)}
+        for idx, existing in enumerate(tr.sends):
+            if existing["to"] == send["to"]:
+                tr.sends[idx] = send
+                return tr
+        tr.sends.append(send)
+        return tr
 
     def _place(
         self,
@@ -1339,6 +1505,134 @@ class Sequence:
         content = f"media={media_id} src={_fmt_time(src, float(self.rate))}"
         return self._place(
             id or self._next_id("aud"), content, at, dur, track, kind="audio", props=props
+        )
+
+    def audio_midi(
+        self,
+        id: str | None = None,
+        *,
+        plugin: str | None = None,
+        patch: str | Path | None = None,
+        file: str | Path | None = None,
+        notes: str | dict[str, Any] | list[Any] | None = None,
+        bpm: float | int | None = None,
+        start_beat: float | int | None = None,
+        params: str | None = None,
+        macros: str | None = None,
+        host: str | None = None,
+        tail_s: float | int | None = None,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "A1",
+        **props: Any,
+    ) -> ClipRef:
+        """Place a `gen=audio.midi@1` MIDI instrument clip on an audio track."""
+        p = dict(props)
+        if plugin is not None:
+            p["plugin"] = str(plugin)
+        if patch is not None:
+            p["patch"] = Path(patch)
+        if file is not None:
+            p["file"] = Path(file)
+        if notes is not None:
+            p["notes"] = (
+                notes if isinstance(notes, str) else json.dumps(notes, separators=(",", ":"))
+            )
+        if bpm is not None:
+            p["bpm"] = bpm
+        if start_beat is not None:
+            p["start_beat"] = start_beat
+        if params is not None:
+            p["params"] = str(params)
+        if macros is not None:
+            p["macros"] = str(macros)
+        if host is not None:
+            p["host"] = str(host)
+        if tail_s is not None:
+            p["tail_s"] = tail_s
+        return self._place(
+            id or self._next_id("midi"), "gen=audio.midi@1", at, dur, track, kind="audio", props=p
+        )
+
+    def audio_sfx(
+        self,
+        id: str | None = None,
+        *,
+        kind: str = "impact",
+        events: str | list[Any] | tuple[Any, ...] | None = None,
+        file: str | Path | None = None,
+        material: str | None = None,
+        intensity: float | int | None = None,
+        pitch_hz: float | int | None = None,
+        seed: float | int | None = None,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "A1",
+        **props: Any,
+    ) -> ClipRef:
+        """Place a `gen=audio.sfx@1` procedural SFX clip on an audio track."""
+        p: dict[str, Any] = {"kind": str(kind), **props}
+        if events is not None:
+            p["events"] = (
+                events
+                if isinstance(events, str)
+                else json.dumps(list(events), separators=(",", ":"))
+            )
+        if file is not None:
+            p["file"] = Path(file)
+        if material is not None:
+            p["material"] = str(material)
+        if intensity is not None:
+            p["intensity"] = intensity
+        if pitch_hz is not None:
+            p["pitch_hz"] = pitch_hz
+        if seed is not None:
+            p["seed"] = seed
+        return self._place(
+            id or self._next_id("sfx"), "gen=audio.sfx@1", at, dur, track, kind="audio", props=p
+        )
+
+    def audio_foley(
+        self,
+        id: str | None = None,
+        *,
+        events: str | list[Any] | tuple[Any, ...] | None = None,
+        file: str | Path | None = None,
+        material: str | None = None,
+        scale: float | int | None = None,
+        listener_x: float | int | None = None,
+        listener_y: float | int | None = None,
+        listener_z: float | int | None = None,
+        listener_yaw: float | int | None = None,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "A1",
+        **props: Any,
+    ) -> ClipRef:
+        """Place a `gen=audio.foley@1` physics-synced modal foley clip on an audio track."""
+        p = dict(props)
+        if events is not None:
+            p["events"] = (
+                events
+                if isinstance(events, str)
+                else json.dumps(list(events), separators=(",", ":"))
+            )
+        if file is not None:
+            p["file"] = Path(file)
+        if material is not None:
+            p["material"] = str(material)
+        if scale is not None:
+            p["scale"] = scale
+        if listener_x is not None:
+            p["listener_x"] = listener_x
+        if listener_y is not None:
+            p["listener_y"] = listener_y
+        if listener_z is not None:
+            p["listener_z"] = listener_z
+        if listener_yaw is not None:
+            p["listener_yaw"] = listener_yaw
+        return self._place(
+            id or self._next_id("fol"), "gen=audio.foley@1", at, dur, track, kind="audio", props=p
         )
 
     def camera(
@@ -1606,6 +1900,12 @@ class Sequence:
         )
         return mk_id
 
+    def _find_bus(self, bid: str) -> dict[str, Any] | None:
+        for b in self._buses:
+            if b["id"] == bid:
+                return b
+        return None
+
     def bus(
         self,
         id: str,
@@ -1614,17 +1914,78 @@ class Sequence:
         to: str | None = None,
         gain: Any = None,
         pan: Any = None,
+        sends: Iterable[dict[str, Any] | tuple[Any, ...]] | None = None,
+        effects: Iterable[Any] | None = None,
         **params: Any,
     ) -> str:
-        """Define an audio mix bus (`bus <id>`)."""
+        """Define or update an audio mix bus (`bus <id>`)."""
         bid = self._project._claim_id(id)
         p = dict(params)
         if gain is not None:
             p["gain"] = gain
         if pan is not None:
             p["pan"] = pan
-        self._buses.append({"id": bid, "name": name, "to": to, "params": p})
+        entry = self._find_bus(bid)
+        if entry is None:
+            entry = {
+                "id": bid,
+                "name": name,
+                "to": to,
+                "params": p,
+                "sends": [],
+                "effects": [],
+            }
+            self._buses.append(entry)
+        else:
+            if name is not None:
+                entry["name"] = name
+            if to is not None:
+                entry["to"] = to
+            if p:
+                entry["params"].update(p)
+        if sends:
+            for send_spec in sends:
+                s = _coerce_send(send_spec)
+                self.bus_send(bid, s["to"], level=s["level"], pre=s["pre"])
+        if effects:
+            for fx_item in effects:
+                if isinstance(fx_item, tuple) and len(fx_item) == 2 and isinstance(fx_item[1], dict):
+                    self.bus_fx(bid, fx_item[0], **fx_item[1])
+                else:
+                    self.bus_fx(bid, fx_item)
         return bid
+
+    def bus_fx(self, bus_id: str, effect: str | Any, **params: Any) -> str:
+        """Append an insert effect (including [`AudioKernel`]) to audio bus `bus_id`."""
+        entry = self._find_bus(bus_id)
+        if entry is None:
+            self.bus(bus_id)
+            entry = self._find_bus(bus_id)
+            assert entry is not None
+        entry["effects"].append(_coerce_fx(effect, params))
+        return bus_id
+
+    def bus_send(
+        self,
+        bus_id: str,
+        to: str,
+        *,
+        level: Any = 0.0,
+        pre: bool = False,
+    ) -> str:
+        """Set or add an auxiliary send from bus `bus_id` to bus `to`."""
+        entry = self._find_bus(bus_id)
+        if entry is None:
+            self.bus(bus_id)
+            entry = self._find_bus(bus_id)
+            assert entry is not None
+        send = {"to": str(to), "level": level, "pre": bool(pre)}
+        for idx, existing in enumerate(entry["sends"]):
+            if existing["to"] == send["to"]:
+                entry["sends"][idx] = send
+                return bus_id
+        entry["sends"].append(send)
+        return bus_id
 
     def link(self, *clips: ClipRef | str, group: str | None = None) -> str:
         """Link clips together so move/trim/split/delete keep them in sync."""
@@ -1671,8 +2032,22 @@ class Sequence:
                 if v is not None:
                     bl += f" {k}={_fmt_value(v, rate_f, key=k)}"
             lines.append(bl)
+            for fx_id, fx_params in b.get("effects") or []:
+                fkv = " ".join(
+                    f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in fx_params.items() if v is not None
+                )
+                lines.append(f"    fx {fx_id} {fkv}" if fkv else f"    fx {fx_id}")
+            for send in b.get("sends") or []:
+                sl = f"    send {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
+                if send.get("pre"):
+                    sl += " pre=true"
+                lines.append(sl)
         if isinstance(self.world, dict):
             lines.extend(world_lines(self.world, 1))
+        for warp in self._warps:
+            lines.append("  " + _fmt_warp_cmd(warp, rate_f))
+        if self._tempo is not None:
+            lines.append("  " + _fmt_tempo_cmd(self._tempo))
         attached_to: dict[str, str] = {}
         for ids, target in self._attaches:
             for cid in ids:
@@ -1698,11 +2073,26 @@ class Sequence:
                 tl += " locked=true"
             if tr.muted:
                 tl += " muted=true"
+            if tr.solo:
+                tl += " solo=true"
             if tr.role:
                 tl += f" role={tr.role}"
             if tr.bus:
                 tl += f" bus={tr.bus}"
+            for k, v in tr.params.items():
+                if v is not None:
+                    tl += f" {k}={_fmt_value(v, rate_f, key=k)}"
             lines.append(tl)
+            for fx_id, fx_params in tr.effects:
+                fkv = " ".join(
+                    f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in fx_params.items() if v is not None
+                )
+                lines.append(f"    fx {fx_id} {fkv}" if fkv else f"    fx {fx_id}")
+            for send in tr.sends:
+                sl = f"    send {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
+                if send.get("pre"):
+                    sl += " pre=true"
+                lines.append(sl)
             for clip in tr.clips:
                 at_expr = clip.at
                 if clip.id in attached_to:
@@ -2113,6 +2503,10 @@ class Project:
             known_transitions: set[str] = existing["transitions"].get(sid, set())
 
             rate_f = float(seq.rate)
+            if seq._tempo is not None:
+                lines.append(_fmt_tempo_cmd(seq._tempo))
+            for idx, warp in enumerate(seq._warps):
+                lines.append(_fmt_warp_cmd(warp, rate_f, compose=idx > 0))
             for b in seq._buses:
                 bid = b["id"]
                 if bid in known_buses:
@@ -2136,6 +2530,20 @@ class Project:
                         if v is not None:
                             bl += f" {k}={_fmt_value(v, rate_f, key=k)}"
                     lines.append(bl)
+            for b in seq._buses:
+                bid = b["id"]
+                for fx_id, fx_params in b.get("effects") or []:
+                    fkv = " ".join(
+                        f"{k}={_fmt_value(v, rate_f, key=k)}"
+                        for k, v in fx_params.items()
+                        if v is not None
+                    )
+                    lines.append(f"bus fx {bid} add {fx_id} {fkv}" if fkv else f"bus fx {bid} add {fx_id}")
+                for send in b.get("sends") or []:
+                    sl = f"bus send {bid} set {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
+                    if send.get("pre"):
+                        sl += " pre=true"
+                    lines.append(sl)
 
             locked_tracks: list[str] = []
             for tid in seq._track_order:
@@ -2152,12 +2560,31 @@ class Project:
                     tset_parts.append("enabled=false")
                 if tr.muted:
                     tset_parts.append("muted=true")
+                if tr.solo:
+                    tset_parts.append("solo=true")
                 if tr.bus:
                     tset_parts.append(f"bus={tr.bus}")
                 if tr.role:
                     tset_parts.append(f"role={tr.role}")
+                for k, v in tr.params.items():
+                    if v is not None:
+                        tset_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
                 if tset_parts:
                     lines.append(f"track set {tr.id} " + " ".join(tset_parts))
+                for fx_id, fx_params in tr.effects:
+                    fkv = " ".join(
+                        f"{k}={_fmt_value(v, rate_f, key=k)}"
+                        for k, v in fx_params.items()
+                        if v is not None
+                    )
+                    lines.append(
+                        f"track fx {tr.id} add {fx_id} {fkv}" if fkv else f"track fx {tr.id} add {fx_id}"
+                    )
+                for send in tr.sends:
+                    sl = f"track send {tr.id} set {send['to']} level={_fmt_value(send['level'], rate_f, key='level')}"
+                    if send.get("pre"):
+                        sl += " pre=true"
+                    lines.append(sl)
                 if tr.locked:
                     locked_tracks.append(tr.id)
 

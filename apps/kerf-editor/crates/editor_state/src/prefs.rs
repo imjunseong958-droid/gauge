@@ -312,6 +312,10 @@ pub struct Prefs {
     /// Render the picture using the symbolic RGB cue pass (`Pass::Cue`, View ▸ Cue Pass).
     #[serde(default)]
     pub cue_pass: bool,
+    /// Active viewer render pass (`kerf_bridge::Pass::name`; empty falls back to `cue` when legacy
+    /// `cue_pass` is true, else `picture`).
+    #[serde(default)]
+    pub viewer_pass: String,
     /// Draw spatiotemporal interaction pins (3D contacts, Z-swaps, 2D overlaps) over the picture
     /// (View ▸ Interactions).
     #[serde(default)]
@@ -368,6 +372,7 @@ impl Default for Prefs {
             recent: Vec::new(),
             safe_zones: false,
             cue_pass: false,
+            viewer_pass: String::new(),
             interactions_overlay: false,
             send_playhead: true,
             kept_keys: Default::default(),
@@ -714,6 +719,17 @@ impl Prefs {
             .map(|report| u64::try_from(report.at_ms).unwrap_or(u64::MAX))
             .fold(self.crashes_seen_ms, u64::max);
         self.crashes_seen_ms = newest;
+    }
+
+    /// The active viewer render pass, honoring legacy `cue_pass` when `viewer_pass` is unset.
+    pub fn effective_viewer_pass(&self) -> kerf_bridge::Pass {
+        if let Some(pass) = kerf_bridge::Pass::parse(self.viewer_pass.trim()) {
+            pass
+        } else if self.cue_pass {
+            kerf_bridge::Pass::Cue
+        } else {
+            kerf_bridge::Pass::Picture
+        }
     }
 }
 

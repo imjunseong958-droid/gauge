@@ -26,6 +26,8 @@ pub enum AppDoes {
     Nothing,
     /// The registry's command (or one the window carries out) by its id.
     Command(String),
+    /// The viewer's render pass (all 8 `Pass::ALL` modes).
+    ViewerPass(kerf_bridge::Pass),
     /// The viewer's zoom, a percent of the frame's own pixels; 0 fits it.
     Zoom(u32),
     Keymap(Keymap),
@@ -42,6 +44,9 @@ impl AppDoes {
             AppDoes::Command(id) => Box::new(RunCommand {
                 id: id.clone().into(),
             }),
+            AppDoes::ViewerPass(pass) => {
+                Box::new(editor_stage::stage::SetViewerPass { pass: *pass })
+            }
             AppDoes::Zoom(percent) => Box::new(editor_stage::stage::SetZoom { percent: *percent }),
             AppDoes::Keymap(keymap) => Box::new(ChooseKeymap { keymap: *keymap }),
             AppDoes::Recent(path) => Box::new(OpenRecent {
@@ -122,6 +127,8 @@ pub struct AppMenuInput<'a> {
     pub states: &'a Value,
     /// The checkable commands that are on.
     pub checked: &'a std::collections::BTreeSet<String>,
+    /// The active viewer render pass (`Pass::Picture` by default).
+    pub viewer_pass: kerf_bridge::Pass,
     /// The viewer's zoom (0 fits).
     pub zoom: f32,
     /// The system draws the registry's menus in a menu bar (macOS):
@@ -155,7 +162,7 @@ fn command_row(input: &AppMenuInput, id: &str, words: Option<&str>) -> AppRow {
 }
 
 /// The app's menu: Settings…; Import…; View ▸ (Sidebar, Preview, Safe
-/// Zones, Viewer Zoom ▸, Keyboard ▸); where there is no menu bar, the
+/// Zones, Viewer Pass ▸, Viewer Zoom ▸, Keyboard ▸); where there is no menu bar, the
 /// registry's menus (File ▸ … Help ▸).
 pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
     let mut rows = vec![
@@ -180,7 +187,7 @@ pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
     rows
 }
 
-/// View ▸: Sidebar, Preview, Safe Zones, Viewer Zoom, and Keyboard.
+/// View ▸: Sidebar, Preview, Safe Zones, Cue Pass, Interactions, Viewer Pass, Viewer Zoom, and Keyboard.
 fn view_rows(input: &AppMenuInput) -> Vec<AppRow> {
     let mut rows = vec![
         command_row(input, "view.sidebar", Some("Sidebar")),
@@ -193,6 +200,14 @@ fn view_rows(input: &AppMenuInput) -> Vec<AppRow> {
         "view.interactions",
         Some("Interactions"),
     ));
+    let passes = kerf_bridge::Pass::ALL
+        .into_iter()
+        .map(|pass| AppRow {
+            checked: pass == input.viewer_pass,
+            ..AppRow::new(pass.title(), AppDoes::ViewerPass(pass))
+        })
+        .collect();
+    rows.push(AppRow::submenu("Viewer Pass", passes));
     let zooms = editor_stage::stage::ZOOMS
         .into_iter()
         .map(|zoom| AppRow {

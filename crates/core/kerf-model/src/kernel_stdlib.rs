@@ -7,6 +7,9 @@
 
 use crate::catalog::Area;
 
+/// All five execution domains supported by Kerf's unified E-Graph/AD/WGSL kernel compiler.
+pub const DOMAINS: [&str; 5] = ["image", "surface", "geometry", "audio", "field"];
+
 /// Which slot a standard-library kernel is intended for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelStdlibKind {

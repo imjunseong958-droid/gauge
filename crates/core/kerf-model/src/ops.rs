@@ -12,11 +12,12 @@ use crate::diag::Diagnostic;
 use crate::id::{Id, IdGen};
 use crate::making::Step;
 use crate::model::{
-    Align, Clip, ClipAt, Content, Effect, MarkerColor, Mask, MaskMode, MaskShape, Media, Params,
-    Project, Sequence, Synced, TrackKind, Transition,
+    Align, AudioSend, Clip, ClipAt, Content, Effect, MarkerColor, Mask, MaskMode, MaskShape, Media,
+    Params, Project, Sequence, Synced, TempoSpec, TrackKind, Transition,
 };
 use crate::speed::Speed;
 use crate::time::{Rate, Time};
+use crate::time_warp::TimeWarp;
 use crate::validate::errors;
 use crate::value::Param;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -84,6 +85,10 @@ pub struct SequenceChange {
     pub start: Option<(Time, bool)>,
     /// How many metres a frame height is; `Some(None)` leaves it unsaid.
     pub metres: Option<Option<f64>>,
+    /// Musical tempo map (`Some(None)` clears it).
+    pub tempo: Option<Option<TempoSpec>>,
+    /// Non-linear observer-to-world time warp (`Some(None)` clears it).
+    pub warp: Option<Option<TimeWarp>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -92,8 +97,11 @@ pub struct TrackChange {
     pub enabled: Option<bool>,
     pub locked: Option<bool>,
     pub muted: Option<bool>,
+    pub solo: Option<bool>,
     /// `Some(None)` sends it to the sequence's mix.
     pub bus: Option<Option<Id>>,
+    /// Track-level audio properties (`gain`, `pan`); `None` resets a property.
+    pub params: Vec<(String, Option<Param>)>,
 }
 
 /// What [`Op::SetBus`] changes.
@@ -106,7 +114,7 @@ pub struct BusChange {
     pub params: Vec<(String, Option<Param>)>,
 }
 
-/// A change to a bus's effects, with [`Op::BusFx`].
+/// A change to a bus's or audio track's insert effects, with [`Op::BusFx`] or [`Op::TrackFx`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum BusFx {
     Add {
@@ -121,6 +129,24 @@ pub enum BusFx {
     Remove {
         index: usize,
     },
+}
+
+/// Which mixer channel owns an auxiliary send mutated by [`Op::SetSend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendTarget {
+    Track(Id),
+    Bus(Id),
+}
+
+/// A change to a track's or bus's auxiliary sends, with [`Op::SetSend`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SendChange {
+    /// Add or replace the auxiliary send targeting `send.to`.
+    Set(AudioSend),
+    /// Remove the auxiliary send targeting `to`.
+    Remove(Id),
+    /// Clear all auxiliary sends on the target.
+    Clear,
 }
 
 /// A track's role and sync lock, set with [`Op::SetTrackRole`].
@@ -217,6 +243,18 @@ pub enum Op {
         sequence: Id,
         bus: Id,
         change: BusFx,
+    },
+    /// Edit insert audio effects on a sound track (reusing [`BusFx`]).
+    TrackFx {
+        sequence: Id,
+        track: Id,
+        change: BusFx,
+    },
+    /// Add, update, remove, or clear parallel auxiliary sends on a sound track or bus.
+    SetSend {
+        sequence: Id,
+        target: SendTarget,
+        change: SendChange,
     },
     AddTrack {
         sequence: Id,
@@ -1307,6 +1345,16 @@ impl Editor<'_> {
                 bus,
                 change,
             } => self.bus_fx(sequence, bus, change),
+            Op::TrackFx {
+                sequence,
+                track,
+                change,
+            } => self.track_fx(sequence, track, change),
+            Op::SetSend {
+                sequence,
+                target,
+                change,
+            } => self.set_send(sequence, target, change),
             Op::SetTrackRole {
                 sequence,
                 track,

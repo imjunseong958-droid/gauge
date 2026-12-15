@@ -240,6 +240,77 @@ class KpyEngineIntegrationTests(unittest.TestCase):
             cov = kpy.solve.proxy_coverage(dir=root, at="0f", kerfd=self.kerfd_bin, kerf_bin=kerf_bin)
             self.assertIn("minCovered", cov.get("coverage", {}), cov)
 
+    def test_audio_kernel_domains_tempo_warp_and_mix_wiring(self) -> None:
+        kerf_bin = self._require_kerf()
+        self.assertEqual(
+            kpy.KERNEL_DOMAINS,
+            ("image", "surface", "geometry", "audio", "field"),
+        )
+        ak = kpy.AudioKernel.dsl("vec2(left * 0.5, right * 0.5)", freq=220.0, mix=0.8)
+        self.assertEqual(ak.fx, "audio.kernel@1")
+        self.assertEqual(ak.params["freq"], 220.0)
+        with self.assertRaises(ValueError):
+            kpy.AudioKernel.dsl("   ")
+        with self.assertRaises(ValueError):
+            kpy.AudioKernel.dsl("vec2(left, right)", bogus=1.0)
+
+        with tempfile.TemporaryDirectory(prefix="kpy_phase4_") as tmp:
+            proj = Project("KpyPhase4", dir=tmp, rate=24, size=(320, 180))
+            seq = proj.sequence("main")
+            seq.tempo(points=[(0, 120), (8, 136)])
+            seq.warp([(0, 0), (24, 12, "smoothstep")], after=0.5)
+            seq.bus("VERB", name="Hall", gain=-4.0)
+            seq.bus("STEM", to="VERB", gain=-1.0)
+            seq.bus_fx("STEM", ak)
+            seq.bus_send("STEM", "VERB", level=-9.0, pre=True)
+            seq.track(
+                "A1",
+                kind="audio",
+                solo=True,
+                gain=-2.5,
+                pan=0.1,
+                bus="STEM",
+                sends=[("VERB", -6.0, True)],
+                effects=[ak],
+            )
+            seq.audio_midi(
+                "m_lead",
+                track="A1",
+                at="0f",
+                dur="48f",
+                bpm=128.0,
+                notes={"notes": [{"pitch": 60, "start_beat": 0.0, "dur_beats": 1.0, "vel": 0.8}]},
+            )
+            seq.audio_sfx("s_hit", track="A2", at="0f", dur="24f", kind="impact", material="metal", intensity=0.9)
+            seq.audio_foley("f_step", track="A3", at="0f", dur="24f", material="wood", scale=1.2)
+
+            doc_text = proj.to_kerf()
+            self.assertIn("tempo points={0:120 8:136}", doc_text)
+            self.assertIn("warp knots={0f->0f 24f->12f@smoothstep} after=0.5", doc_text)
+            self.assertIn("solo=true", doc_text)
+            self.assertIn("send VERB level=-6 pre=true", doc_text)
+            self.assertIn("fx audio.kernel@1", doc_text)
+            self.assertIn("gen=audio.midi@1", doc_text)
+            self.assertIn("gen=audio.sfx@1", doc_text)
+            self.assertIn("gen=audio.foley@1", doc_text)
+
+            res = proj.check()
+            self.assertTrue(res["ok"], res)
+
+            script = proj.to_edit_script(existing_doc='kerf 1\nproject name="KpyPhase4"\n')
+            self.assertIn("tempo points={0:120 8:136}", script)
+            self.assertIn("warp knots={0f->0f 24f->12f@smoothstep} after=0.5", script)
+            self.assertIn("bus fx STEM add audio.kernel@1", script)
+            self.assertIn("bus send STEM set VERB level=-9 pre=true", script)
+            self.assertIn("track set A1 solo=true bus=STEM gain=-2.5 pan=0.1", script)
+            self.assertIn("track fx A1 add audio.kernel@1", script)
+            self.assertIn("track send A1 set VERB level=-6 pre=true", script)
+
+            cc_ok = compile_check(ak, kerf_bin=kerf_bin)
+            self.assertTrue(cc_ok["ok"], cc_ok)
+            with self.assertRaises(kpy.DocumentError):
+                compile_check("vec2(unknown_symbol, 0.0)", kind="audio", kerf_bin=kerf_bin)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -254,6 +254,11 @@ impl Expression {
         collect_audio_tracks(&self.node, out);
     }
 
+    /// Rewrite sound track ids inside audio-reactive functions (e.g. `audio(A1)`) in place.
+    pub fn rename_audio_tracks(&mut self, rename: &impl Fn(&str) -> Option<String>) {
+        rename_audio_tracks_node(&mut self.node, rename);
+    }
+
     /// Attach a precomputed sequence audio table and this clip's sequence start time so subsequent
     /// [`Self::value_at`] calls sample real audio envelopes in O(1).
     pub fn bind_audio(&mut self, table: Arc<AudioTable>, clip_start: Time) {
@@ -520,6 +525,30 @@ fn collect_audio_tracks(node: &Node, out: &mut Vec<String>) {
         Node::Call(_, arguments) => {
             for arg in arguments {
                 collect_audio_tracks(arg, out);
+            }
+        }
+    }
+}
+
+fn rename_audio_tracks_node(node: &mut Node, rename: &impl Fn(&str) -> Option<String>) {
+    match node {
+        Node::Number(_) | Node::Time => {}
+        Node::Audio(_, track, shift) => {
+            if let Some(new) = rename(track.as_str()) {
+                *track = new;
+            }
+            if let Some(shift) = shift {
+                rename_audio_tracks_node(shift, rename);
+            }
+        }
+        Node::Neg(inner) => rename_audio_tracks_node(inner, rename),
+        Node::Op(_, left, right) => {
+            rename_audio_tracks_node(left, rename);
+            rename_audio_tracks_node(right, rename);
+        }
+        Node::Call(_, arguments) => {
+            for arg in arguments {
+                rename_audio_tracks_node(arg, rename);
             }
         }
     }

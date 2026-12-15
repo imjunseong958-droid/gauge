@@ -141,6 +141,20 @@ impl Pass {
             Self::Cue => "cue",
         }
     }
+
+    /// Its short display title for menus and viewer badges.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Picture => "Picture",
+            Self::Ids => "Ids",
+            Self::Depth => "Depth",
+            Self::Relative => "Relative",
+            Self::Normals => "Normals",
+            Self::Motion => "Motion",
+            Self::Clay => "Clay",
+            Self::Cue => "Cue",
+        }
+    }
 }
 
 /// Which still frame to extract from a video source (`footage/car.mp4@0f`, `{a.mp4}@first`,

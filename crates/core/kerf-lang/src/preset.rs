@@ -1169,6 +1169,8 @@ pub fn instantiate_v2(
                     color: Some(sequence.color),
                     start: Some((sequence.start, sequence.drop_frame)),
                     metres: Some(sequence.metres),
+                    tempo: Some(sequence.tempo.clone()),
+                    warp: Some(sequence.warp.clone()),
                 },
             });
         } else {
@@ -1354,8 +1356,31 @@ fn append_sequence(sequence: &Sequence, ops: &mut Vec<Op>) {
                 enabled: Some(track.enabled),
                 locked: Some(track.locked),
                 muted: Some(track.muted),
+                solo: Some(track.solo),
+                params: track
+                    .params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Some(v.clone())))
+                    .collect(),
             },
         });
+        for send in &track.sends {
+            ops.push(Op::SetSend {
+                sequence: sequence.id.clone(),
+                target: kerf_model::SendTarget::Track(track.id.clone()),
+                change: kerf_model::SendChange::Set(send.clone()),
+            });
+        }
+        for effect in &track.effects {
+            ops.push(Op::TrackFx {
+                sequence: sequence.id.clone(),
+                track: track.id.clone(),
+                change: kerf_model::BusFx::Add {
+                    effect: effect.clone(),
+                    index: None,
+                },
+            });
+        }
         if track.role.is_some() || !track.sync_locked {
             ops.push(Op::SetTrackRole {
                 sequence: sequence.id.clone(),

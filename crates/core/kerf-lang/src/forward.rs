@@ -345,6 +345,8 @@ impl Place<'_> {
             | Op::SetBus { .. }
             | Op::RemoveBus { .. }
             | Op::BusFx { .. }
+            | Op::TrackFx { .. }
+            | Op::SetSend { .. }
             | Op::AddTrack { .. }
             | Op::SetTrack { .. }
             | Op::RemoveTrack { .. }

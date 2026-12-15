@@ -1285,3 +1285,111 @@ fn only_an_entry_both_sides_changed_differently_is_a_conflict_of_the_world() {
     assert_eq!(world.entity("hero").unwrap().retime, Some([3.0, 0.0]));
     assert_eq!(world.entity("a").unwrap().mid, Some([5.0, 0.0, 1.0]));
 }
+
+#[test]
+fn phase4_merge_repairs_audio_exprs_buses_sync_and_world_mic_emitters() {
+    // 1. Ours adds `track A2 video` while theirs adds `track A2 audio` and reads `audio(A2)` in a
+    //    `Param::Expr`; the colliding audio track is renamed and the AST ref must follow it.
+    let ours = edit(
+        BASE,
+        &[(
+            A1_END,
+            "link=L1\n  track A2 video\n    clip c9 gen=solid@1 at=01:00:00:00 dur=00:00:02:00\n  marker",
+        )],
+    );
+    let theirs = edit(
+        BASE,
+        &[
+            (
+                C2_END,
+                "dur=00:00:03:00\n      set opacity=(audio(A2))\n",
+            ),
+            (
+                A1_END,
+                "link=L1\n  track A2 audio\n    clip a3 media=m2 src=00:00:05:00 at=01:00:00:00 dur=00:00:02:00\n  marker",
+            ),
+        ],
+    );
+    let merged = merge(BASE, &ours, &theirs);
+    let renamed_a2 = merged
+        .renamed
+        .iter()
+        .find(|(old, _)| old.as_str() == "A2")
+        .map(|(_, new)| new.as_str().to_owned())
+        .expect("colliding A2 on theirs must be renamed");
+    assert!(
+        merged
+            .text
+            .contains(&format!("opacity=(audio({renamed_a2}))")),
+        "Param::Expr audio track ref must be renamed: {}",
+        merged.text
+    );
+
+    // 2. Ours removes bus `B1` while theirs adds a send to `B1`: merge restores `B1`.
+    let base_bus = edit(
+        BASE,
+        &[("  track V1 video\n", "  bus B1 gain=-2\n  track V1 video\n")],
+    );
+    let ours_del_bus = edit(&base_bus, &[("  bus B1 gain=-2\n", "")]);
+    let theirs_send_bus = edit(
+        &base_bus,
+        &[(
+            "  track A1 audio\n",
+            "  track A1 audio\n    send B1 level=-6 pre=true\n",
+        )],
+    );
+    let merged_bus = merge(&base_bus, &ours_del_bus, &theirs_send_bus);
+    assert!(merged_bus.text.contains("  bus B1"), "{}", merged_bus.text);
+    assert!(
+        merged_bus.text.contains("send B1 level=-6 pre=true"),
+        "{}",
+        merged_bus.text
+    );
+
+    // 3. Ours removes clip `c2` while theirs attaches `audio.world_mic emitter="c2"` on A1:
+    //    merge restores `c2` (referenced by world_mic) so validation stays clean!
+    let ours_del_c2 = edit(BASE, &[(C2, "")]);
+    let theirs_mic = edit(
+        BASE,
+        &[(
+            "  track A1 audio\n",
+            "  track A1 audio\n    fx audio.world_mic@1 emitter=\"c2\"\n",
+        )],
+    );
+    let merged_mic = merge(BASE, &ours_del_c2, &theirs_mic);
+    assert!(merged_mic.text.contains("clip c2 "), "{}", merged_mic.text);
+    assert!(
+        merged_mic.text.contains("emitter=\"c2\""),
+        "{}",
+        merged_mic.text
+    );
+
+    // 4. Ours removes media `m2` (and c2 using it) while theirs adds `sync=m2@1s` on `m1`:
+    //    merge restores `m2` so `media.sync` stays valid.
+    let base_sync = edit(BASE, &[(C2, "")]);
+    let ours_del_m2 = edit(
+        &base_sync,
+        &[(
+            "media m2 path=\"b.mov\" rate=24 dur=00:10:00:00 video=1920x1080 audio=2ch@48000\n",
+            "",
+        )],
+    );
+    let theirs_sync = edit(
+        &base_sync,
+        &[(
+            "media m1 path=\"a.mov\" rate=24 dur=00:10:00:00 video=1920x1080 audio=2ch@48000\n",
+            "media m1 path=\"a.mov\" rate=24 dur=00:10:00:00 video=1920x1080 audio=2ch@48000 sync=m2@1s\n",
+        )],
+    );
+    let merged_sync = merge(&base_sync, &ours_del_m2, &theirs_sync);
+    assert!(
+        merged_sync.text.contains("media m2 "),
+        "{}",
+        merged_sync.text
+    );
+    assert!(
+        merged_sync.text.contains("sync=m2@"),
+        "{}",
+        merged_sync.text
+    );
+}

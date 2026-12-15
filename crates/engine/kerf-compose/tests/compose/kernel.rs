@@ -1306,3 +1306,48 @@ fn geometry_wrangle_gpu_matches_cpu_parity() {
         "Geometry Wrangle GPU vs CPU parity failed: max_diff={max_diff}"
     );
 }
+
+#[test]
+fn validate_kernels_compiles_audio_kernels_on_clips_tracks_and_buses() {
+    let ok_doc = r#"kerf 1
+project name="AudioKernelOk"
+sequence main rate=24 size=160x90 audio=48000
+  bus B1
+    fx audio.kernel@1 code="vec2(left * 0.8, right * 0.8)"
+  track A1 audio
+    fx audio.kernel@1 code="vec2(left, right)"
+    clip s1 gen=audio.sfx@1 at=0f dur=24f
+      fx audio.kernel@1 code="vec2(sin(phase), cos(phase))"
+"#;
+    let ok_proj = parse_document(ok_doc, Catalog::builtin())
+        .expect("valid audio.kernel document parses")
+        .project;
+    assert!(
+        kerf_compose::validate_kernels(&ok_proj).is_empty(),
+        "valid audio.kernel programs must compile cleanly"
+    );
+
+    let bad_doc = r#"kerf 1
+project name="AudioKernelBad"
+sequence main rate=24 size=160x90 audio=48000
+  bus B1
+    fx audio.kernel@1 code="vec2(missing_bus_var, 0.0)"
+  track A1 audio
+    fx audio.kernel@1 code="vec2(missing_track_var, 0.0)"
+    clip s1 gen=audio.sfx@1 at=0f dur=24f
+      fx audio.kernel@1 code="vec2(missing_clip_var, 0.0)"
+"#;
+    let bad_proj = parse_document(bad_doc, Catalog::builtin())
+        .expect("document parses before kernel compile check")
+        .project;
+    let errs = kerf_compose::validate_kernels(&bad_proj);
+    assert_eq!(
+        errs.len(),
+        3,
+        "expected 3 audio.kernel compile errors: {errs:?}"
+    );
+    let entities: Vec<&str> = errs.iter().map(|e| e.entity.as_str()).collect();
+    assert!(entities.contains(&"B1"));
+    assert!(entities.contains(&"A1"));
+    assert!(entities.contains(&"s1"));
+}

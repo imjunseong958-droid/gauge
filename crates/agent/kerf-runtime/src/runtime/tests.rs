@@ -36,6 +36,8 @@ fn resize(runtime: &mut Runtime, width: u32) -> StateSnapshot {
         color: None,
         start: None,
         metres: None,
+        tempo: None,
+        warp: None,
         sequence: None,
     }];
     let revision = runtime.state.revision;
@@ -1711,6 +1713,77 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
         .apply_ops_request("ui", "ext-2", cleanup, 2)
         .expect("cleanup ops apply cleanly");
     assert_eq!(after.timeline["sequences"].as_array().unwrap().len(), 1);
+
+    drop(runtime);
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn phase4_typed_ops_lower_tempo_warp_track_fx_and_sends_and_expose_view_warp() {
+    let (mut runtime, directory) = kernel_runtime("phase4-ops");
+    let ops: Vec<EditOp> = serde_json::from_value(json!([
+        {"op": "bus-add", "id": "verb", "sequence": "s1"},
+        {"op": "bus-add", "id": "stem", "to": "verb", "sequence": "s1"},
+        {"op": "bus-send-set", "bus": "stem", "to": "verb", "level": -9.0, "preFader": true, "sequence": "s1"},
+        {"op": "set-track", "track": "A1", "sequence": "s1", "solo": true, "params": {"gain": -3.0}},
+        {"op": "track-fx-add", "track": "A1", "sequence": "s1", "fx": "audio.kernel", "params": {"code": "vec2(left, right)"}},
+        {"op": "track-send-set", "track": "A1", "to": "verb", "level": -6.0, "preFader": true, "sequence": "s1"},
+        {
+            "op": "set-sequence",
+            "sequence": "s1",
+            "tempo": 126.0,
+            "warp": {
+                "knots": [
+                    {"obs": 0.0, "world": 0.0, "interp": "linear"},
+                    {"obs": 1.0, "world": 0.5, "interp": "smoothstep"}
+                ],
+                "beforeRate": 1.0,
+                "afterRate": 0.5
+            }
+        }
+    ]))
+    .unwrap();
+    let state = runtime
+        .apply_ops_request("ui", "phase4-1", ops, 0)
+        .expect("phase 4 typed EditOps must lower and validate cleanly");
+    assert_eq!(state.revision, 1);
+    assert!(
+        state.document.contains("tempo bpm=126"),
+        "{}",
+        state.document
+    );
+    assert!(
+        state.document.contains("warp knots={"),
+        "{}",
+        state.document
+    );
+    assert!(state.document.contains("solo=true"), "{}", state.document);
+    assert!(
+        state.document.contains("send verb level=-6 pre=true"),
+        "{}",
+        state.document
+    );
+    let sequences = state.timeline["sequences"].as_array().unwrap();
+    let warp_view = &sequences[0]["warp"];
+    assert!(
+        warp_view.is_object(),
+        "ViewSequence.warp must be populated: {warp_view}"
+    );
+    assert_eq!(warp_view["knots"].as_array().unwrap().len(), 2);
+    assert_eq!(warp_view["afterRate"], json!(0.5));
+
+    // Remove sends and clear warp/tempo via typed ops.
+    let cleanup: Vec<EditOp> = serde_json::from_value(json!([
+        {"op": "track-send-remove", "track": "A1", "to": "verb", "sequence": "s1"},
+        {"op": "bus-send-remove", "bus": "stem", "to": "verb", "sequence": "s1"},
+        {"op": "track-fx-remove", "track": "A1", "index": 0, "sequence": "s1"},
+        {"op": "set-sequence", "sequence": "s1", "tempo": {"clear": true}, "warp": {"clear": true}}
+    ]))
+    .unwrap();
+    let after = runtime
+        .apply_ops_request("ui", "phase4-2", cleanup, 1)
+        .expect("cleanup typed ops apply cleanly");
+    assert!(after.timeline["sequences"][0]["warp"].is_null());
 
     drop(runtime);
     let _ = fs::remove_dir_all(directory);

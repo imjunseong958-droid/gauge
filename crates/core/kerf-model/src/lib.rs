@@ -47,7 +47,7 @@ pub use model::{
 };
 pub use ops::{
     apply, BusChange, BusFx, ClipChange, Edge, MarkerChange, NewClip, Op, Rejected, Report,
-    SequenceChange, Steps, TrackChange, TrackRoleChange,
+    SendChange, SendTarget, SequenceChange, Steps, TrackChange, TrackRoleChange,
 };
 pub use path::{parse_moves, parse_path_points, parse_points, MotionPath, PathPoint};
 pub use speed::{Ramp, RampKey, Speed};

@@ -125,6 +125,7 @@ impl Workspace {
             menus: &menus,
             states: &states,
             checked: &checked,
+            viewer_pass: session.viewer_pass(),
             zoom: self.stage.read(cx).zoom(),
             // Only macOS draws a menu bar.
             menu_bar: cfg!(target_os = "macos"),

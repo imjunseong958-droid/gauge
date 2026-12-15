@@ -720,45 +720,9 @@ impl Parser<'_> {
     }
 
     fn tempo_line(&mut self, s: usize, line: &Line) -> Step {
-        let mut fields = Fields::new(line)?;
-        let mut points = Vec::new();
-        if let Some(bpm) = fields.take_with("bpm", |text| {
-            text.parse::<f64>()
-                .map_err(|_| format!("`{text}` is not a valid BPM"))
-        })? {
-            points.push(kerf_model::TempoPoint { beat: 0.0, bpm });
-        }
-        if let Some(pts_arg) = fields.take("points") {
-            let words = match &pts_arg.value {
-                Atom::Group(words) => words,
-                _ => {
-                    return Err(fields.error(
-                        pts_arg,
-                        "`points=` takes a braced list like `{0:120 16:132}`",
-                    ));
-                }
-            };
-            for token in words {
-                let (b_str, bpm_str) = token.split_once(':').ok_or_else(|| {
-                    fields.error(
-                        pts_arg,
-                        format!("invalid tempo point `{token}`: expected `<beat>:<bpm>`"),
-                    )
-                })?;
-                let beat: f64 = b_str.parse().map_err(|_| {
-                    fields.error(pts_arg, format!("invalid beat `{b_str}` in tempo point"))
-                })?;
-                let bpm: f64 = bpm_str.parse().map_err(|_| {
-                    fields.error(pts_arg, format!("invalid bpm `{bpm_str}` in tempo point"))
-                })?;
-                points.push(kerf_model::TempoPoint { beat, bpm });
-            }
-        }
-        fields.finish(1)?;
-        if points.is_empty() {
-            return Err(line.error(1, "`tempo` requires `bpm=` or `points={...}`"));
-        }
-        self.project.sequences[s].tempo = Some(kerf_model::TempoSpec { points });
+        let fields = Fields::new(line)?;
+        let spec = parse_tempo_fields(fields, line)?;
+        self.project.sequences[s].tempo = Some(spec);
         Ok(())
     }
 
@@ -837,123 +801,8 @@ impl Parser<'_> {
 
     fn warp_line(&mut self, s: usize, line: &Line) -> Step {
         let clock = Clock::of_sequence(&self.project.sequences[s]);
-        let mut fields = Fields::new(line)?;
-        let kind = match fields.positional().get(1) {
-            Some(Arg {
-                value: Atom::Word(word),
-                ..
-            }) => Some(word.as_str()),
-            Some(arg) => {
-                return Err(fields.error(
-                    arg,
-                    "expected `bullet_time`, `rewind`, or `knots={...}` after `warp`",
-                ));
-            }
-            None => None,
-        };
-        let parse_f64 = |text: &str| -> Result<f64, String> {
-            let v: f64 = text
-                .parse()
-                .map_err(|_| format!("`{text}` is not a number"))?;
-            if !v.is_finite() {
-                return Err(format!("`{text}` must be finite"));
-            }
-            Ok(v)
-        };
-        let warp = match kind {
-            Some("bullet_time") => {
-                let at = fields
-                    .take_with("at", |text| clock.position(text))?
-                    .ok_or_else(|| line.error(1, "`warp bullet_time` requires `at=`"))?;
-                let dur = fields
-                    .take_with("dur", |text| clock.duration(text))?
-                    .ok_or_else(|| line.error(1, "`warp bullet_time` requires `dur=`"))?;
-                let ramp = fields
-                    .take_with("ramp", |text| clock.duration(text))?
-                    .unwrap_or(Time::ZERO);
-                fields.finish(2)?;
-                TimeWarp::bullet_time(at, dur, ramp).ok_or_else(|| {
-                    line.error(1, "invalid `warp bullet_time` (dur and ramp must be >= 0)")
-                })?
-            }
-            Some("rewind") => {
-                let at = fields
-                    .take_with("at", |text| clock.position(text))?
-                    .ok_or_else(|| line.error(1, "`warp rewind` requires `at=`"))?;
-                let dur = fields
-                    .take_with("dur", |text| clock.duration(text))?
-                    .ok_or_else(|| line.error(1, "`warp rewind` requires `dur=`"))?;
-                let speed = fields.take_with("speed", parse_f64)?.unwrap_or(1.0);
-                let resume = fields.take_with("resume", parse_f64)?.unwrap_or(1.0);
-                fields.finish(2)?;
-                TimeWarp::rewind(at, dur, speed, resume).ok_or_else(|| {
-                    line.error(1, "invalid `warp rewind` (dur > 0 and speed > 0 required)")
-                })?
-            }
-            None => {
-                let knots_arg = fields.require("knots")?;
-                let words = match &knots_arg.value {
-                    Atom::Group(words) => words,
-                    _ => {
-                        return Err(fields.error(
-                            knots_arg,
-                            "`knots=` takes a braced list like `{0f->0f 24f->24f 48f->24f}`",
-                        ));
-                    }
-                };
-                let mut knots = Vec::with_capacity(words.len());
-                for token in words {
-                    let (lhs, rhs_full) = token.split_once("->").ok_or_else(|| {
-                        fields.error(
-                            knots_arg,
-                            format!(
-                                "invalid warp knot `{token}`: expected `<obs>-><world>` (optional `@linear|@smooth|@step`)"
-                            ),
-                        )
-                    })?;
-                    let (rhs, interp) = match rhs_full.split_once('@') {
-                        Some((w, "linear")) => (w, WarpInterp::Linear),
-                        Some((w, "hold" | "step")) => (w, WarpInterp::Hold),
-                        Some((w, "ease_in")) => (w, WarpInterp::QuadEaseIn),
-                        Some((w, "ease_out")) => (w, WarpInterp::QuadEaseOut),
-                        Some((w, "smoothstep" | "smooth")) => (w, WarpInterp::Smoothstep),
-                        Some((_, bad)) => {
-                            return Err(fields.error(
-                                knots_arg,
-                                format!(
-                                    "unknown warp interpolation `@{bad}`: use `@linear`, `@hold`, `@ease_in`, `@ease_out`, or `@smoothstep`"
-                                ),
-                            ));
-                        }
-                        None => (rhs_full, WarpInterp::Linear),
-                    };
-                    let obs = clock
-                        .delta(lhs)
-                        .map_err(|msg| fields.error(knots_arg, msg))?;
-                    let world = clock
-                        .delta(rhs)
-                        .map_err(|msg| fields.error(knots_arg, msg))?;
-                    knots.push(WarpKnot::new(obs, world, interp));
-                }
-                let before = fields.take_with("before", parse_f64)?.unwrap_or(1.0);
-                let after = fields.take_with("after", parse_f64)?.unwrap_or(1.0);
-                fields.finish(1)?;
-                TimeWarp::piecewise(knots, before, after).ok_or_else(|| {
-                    line.error(
-                        1,
-                        "invalid `warp knots`: need >= 1 knot with strictly increasing observer times",
-                    )
-                })?
-            }
-            Some(other) => {
-                return Err(line.error(
-                    1,
-                    format!(
-                        "unknown warp `{other}`: use `warp bullet_time`, `warp rewind`, or `warp knots={{...}}`"
-                    ),
-                ));
-            }
-        };
+        let fields = Fields::new(line)?;
+        let warp = parse_warp_fields(fields, line, &clock, 1)?;
         self.project.sequences[s].warp = match self.project.sequences[s].warp.take() {
             None => Some(warp),
             Some(prev) => Some(prev.then(warp)),
@@ -2296,20 +2145,25 @@ fn print_send(out: &mut String, send: &kerf_model::AudioSend, catalog: &Catalog,
     out.push('\n');
 }
 
-fn print_tempo(out: &mut String, tempo: &kerf_model::TempoSpec) {
+pub(crate) fn print_tempo_command(tempo: &kerf_model::TempoSpec) -> String {
     let pts = tempo.normalized();
     if pts.len() == 1 && pts[0].beat == 0.0 {
-        writeln!(out, "  tempo bpm={}", pts[0].bpm).expect("writing to a String cannot fail");
+        format!("tempo bpm={}", pts[0].bpm)
     } else {
-        out.push_str("  tempo points={");
+        let mut out = String::from("tempo points={");
         for (idx, pt) in pts.iter().enumerate() {
             if idx > 0 {
                 out.push(' ');
             }
             write!(out, "{}:{}", pt.beat, pt.bpm).expect("writing to a String cannot fail");
         }
-        out.push_str("}\n");
+        out.push('}');
+        out
     }
+}
+
+fn print_tempo(out: &mut String, tempo: &kerf_model::TempoSpec) {
+    writeln!(out, "  {}", print_tempo_command(tempo)).expect("writing to a String cannot fail");
 }
 
 /// Source clock and the `media=`/`seq=` key for a clip's content.
@@ -2520,12 +2374,184 @@ fn print_warp_time(clock: &Clock, time: Time) -> String {
     }
 }
 
-fn print_warp(out: &mut String, clock: &Clock, warp: &TimeWarp) {
+pub(crate) fn parse_tempo_fields(
+    mut fields: Fields<'_>,
+    line: &Line,
+) -> Result<kerf_model::TempoSpec, Diagnostic> {
+    let mut points = Vec::new();
+    if let Some(bpm) = fields.take_with("bpm", |text| {
+        text.parse::<f64>()
+            .map_err(|_| format!("`{text}` is not a valid BPM"))
+    })? {
+        points.push(kerf_model::TempoPoint { beat: 0.0, bpm });
+    }
+    if let Some(pts_arg) = fields.take("points") {
+        let words = match &pts_arg.value {
+            Atom::Group(words) => words,
+            _ => {
+                return Err(fields.error(
+                    pts_arg,
+                    "`points=` takes a braced list like `{0:120 16:132}`",
+                ));
+            }
+        };
+        for token in words {
+            let (b_str, bpm_str) = token.split_once(':').ok_or_else(|| {
+                fields.error(
+                    pts_arg,
+                    format!("invalid tempo point `{token}`: expected `<beat>:<bpm>`"),
+                )
+            })?;
+            let beat: f64 = b_str.parse().map_err(|_| {
+                fields.error(pts_arg, format!("invalid beat `{b_str}` in tempo point"))
+            })?;
+            let bpm: f64 = bpm_str.parse().map_err(|_| {
+                fields.error(pts_arg, format!("invalid bpm `{bpm_str}` in tempo point"))
+            })?;
+            points.push(kerf_model::TempoPoint { beat, bpm });
+        }
+    }
+    fields.finish(1)?;
+    if points.is_empty() {
+        return Err(line.error(1, "`tempo` requires `bpm=` or `points={...}`"));
+    }
+    Ok(kerf_model::TempoSpec { points })
+}
+
+pub(crate) fn parse_warp_fields(
+    mut fields: Fields<'_>,
+    line: &Line,
+    clock: &Clock,
+    start_index: usize,
+) -> Result<TimeWarp, Diagnostic> {
+    let kind = match fields.positional().get(start_index) {
+        Some(Arg {
+            value: Atom::Word(word),
+            ..
+        }) => Some(word.as_str()),
+        Some(arg) => {
+            return Err(fields.error(
+                arg,
+                "expected `bullet_time`, `rewind`, or `knots={...}` after `warp`",
+            ));
+        }
+        None => None,
+    };
+    let parse_f64 = |text: &str| -> Result<f64, String> {
+        let v: f64 = text
+            .parse()
+            .map_err(|_| format!("`{text}` is not a number"))?;
+        if !v.is_finite() {
+            return Err(format!("`{text}` must be finite"));
+        }
+        Ok(v)
+    };
+    match kind {
+        Some("bullet_time") => {
+            let at = fields
+                .take_with("at", |text| clock.position(text))?
+                .ok_or_else(|| line.error(1, "`warp bullet_time` requires `at=`"))?;
+            let dur = fields
+                .take_with("dur", |text| clock.duration(text))?
+                .ok_or_else(|| line.error(1, "`warp bullet_time` requires `dur=`"))?;
+            let ramp = fields
+                .take_with("ramp", |text| clock.duration(text))?
+                .unwrap_or(Time::ZERO);
+            fields.finish(start_index + 1)?;
+            TimeWarp::bullet_time(at, dur, ramp).ok_or_else(|| {
+                line.error(1, "invalid `warp bullet_time` (dur and ramp must be >= 0)")
+            })
+        }
+        Some("rewind") => {
+            let at = fields
+                .take_with("at", |text| clock.position(text))?
+                .ok_or_else(|| line.error(1, "`warp rewind` requires `at=`"))?;
+            let dur = fields
+                .take_with("dur", |text| clock.duration(text))?
+                .ok_or_else(|| line.error(1, "`warp rewind` requires `dur=`"))?;
+            let speed = fields.take_with("speed", parse_f64)?.unwrap_or(1.0);
+            let resume = fields.take_with("resume", parse_f64)?.unwrap_or(1.0);
+            fields.finish(start_index + 1)?;
+            TimeWarp::rewind(at, dur, speed, resume).ok_or_else(|| {
+                line.error(1, "invalid `warp rewind` (dur > 0 and speed > 0 required)")
+            })
+        }
+        None => {
+            let knots_arg = fields.require("knots")?;
+            let words = match &knots_arg.value {
+                Atom::Group(words) => words,
+                _ => {
+                    return Err(fields.error(
+                        knots_arg,
+                        "`knots=` takes a braced list like `{0f->0f 24f->24f 48f->24f}`",
+                    ));
+                }
+            };
+            let mut knots = Vec::with_capacity(words.len());
+            for token in words {
+                let (lhs, rhs_full) = token.split_once("->").ok_or_else(|| {
+                    fields.error(
+                        knots_arg,
+                        format!(
+                            "invalid warp knot `{token}`: expected `<obs>-><world>` (optional `@linear|@smooth|@step`)"
+                        ),
+                    )
+                })?;
+                let (rhs, interp) = match rhs_full.split_once('@') {
+                    Some((w, "linear")) => (w, WarpInterp::Linear),
+                    Some((w, "hold" | "step")) => (w, WarpInterp::Hold),
+                    Some((w, "ease_in")) => (w, WarpInterp::QuadEaseIn),
+                    Some((w, "ease_out")) => (w, WarpInterp::QuadEaseOut),
+                    Some((w, "smoothstep" | "smooth")) => (w, WarpInterp::Smoothstep),
+                    Some((_, bad)) => {
+                        return Err(fields.error(
+                            knots_arg,
+                            format!(
+                                "unknown warp interpolation `@{bad}`: use `@linear`, `@hold`, `@ease_in`, `@ease_out`, or `@smoothstep`"
+                            ),
+                        ));
+                    }
+                    None => (rhs_full, WarpInterp::Linear),
+                };
+                let obs = clock
+                    .delta(lhs)
+                    .map_err(|msg| fields.error(knots_arg, msg))?;
+                let world = clock
+                    .delta(rhs)
+                    .map_err(|msg| fields.error(knots_arg, msg))?;
+                knots.push(WarpKnot::new(obs, world, interp));
+            }
+            let before = fields.take_with("before", parse_f64)?.unwrap_or(1.0);
+            let after = fields.take_with("after", parse_f64)?.unwrap_or(1.0);
+            fields.finish(start_index)?;
+            TimeWarp::piecewise(knots, before, after).ok_or_else(|| {
+                line.error(
+                    1,
+                    "invalid `warp knots`: need >= 1 knot with strictly increasing observer times",
+                )
+            })
+        }
+        Some(other) => Err(line.error(
+            1,
+            format!(
+                "unknown warp `{other}`: use `warp bullet_time`, `warp rewind`, or `warp knots={{...}}`"
+            ),
+        )),
+    }
+}
+
+pub(crate) fn print_warp_commands(clock: &Clock, warp: &TimeWarp) -> Vec<String> {
+    let mut lines = Vec::new();
+    collect_warp_commands(clock, warp, &mut lines);
+    lines
+}
+
+fn collect_warp_commands(clock: &Clock, warp: &TimeWarp, out: &mut Vec<String>) {
     match warp {
         TimeWarp::Identity => {}
         TimeWarp::Composed { inner, outer } => {
-            print_warp(out, clock, inner);
-            print_warp(out, clock, outer);
+            collect_warp_commands(clock, inner, out);
+            collect_warp_commands(clock, outer, out);
         }
         TimeWarp::Piecewise {
             knots,
@@ -2535,10 +2561,10 @@ fn print_warp(out: &mut String, clock: &Clock, warp: &TimeWarp) {
             if knots.is_empty() {
                 return;
             }
-            out.push_str("  warp knots={");
+            let mut line = String::from("warp knots={");
             for (idx, knot) in knots.iter().enumerate() {
                 if idx > 0 {
-                    out.push(' ');
+                    line.push(' ');
                 }
                 let obs = print_warp_time(clock, knot.obs);
                 let world = print_warp_time(clock, knot.world);
@@ -2549,19 +2575,25 @@ fn print_warp(out: &mut String, clock: &Clock, warp: &TimeWarp) {
                     WarpInterp::QuadEaseOut => "@ease_out",
                     WarpInterp::Smoothstep => "@smoothstep",
                 };
-                write!(out, "{obs}->{world}{suffix}").expect("writing to a String cannot fail");
+                write!(line, "{obs}->{world}{suffix}").expect("writing to a String cannot fail");
             }
-            out.push('}');
+            line.push('}');
             if (*before_rate - 1.0).abs() > 1e-12 {
-                write!(out, " before={}", number(*before_rate))
+                write!(line, " before={}", number(*before_rate))
                     .expect("writing to a String cannot fail");
             }
             if (*after_rate - 1.0).abs() > 1e-12 {
-                write!(out, " after={}", number(*after_rate))
+                write!(line, " after={}", number(*after_rate))
                     .expect("writing to a String cannot fail");
             }
-            out.push('\n');
+            out.push(line);
         }
+    }
+}
+
+fn print_warp(out: &mut String, clock: &Clock, warp: &TimeWarp) {
+    for line in print_warp_commands(clock, warp) {
+        writeln!(out, "  {line}").expect("writing to a String cannot fail");
     }
 }
 

@@ -1,6 +1,6 @@
 """The engine's programmable kernel surface, as its catalog says it: the operators of
-`kernel.fx`, the parameters of `kernel.fx` and `kernel.transition`, and every
-standard-library kernel.
+`kernel.fx`, the parameters of `kernel.fx`, `kernel.transition`, and `audio.kernel`, the
+compiler execution domains, and every standard-library kernel.
 
 Generated from the engine's catalog (`kerf_model::Catalog::builtin()` and
 `kerf_model::kernel_stdlib::ALL`) by
@@ -16,6 +16,18 @@ FX = "kernel.fx@1"
 
 TRANSITION = "kernel.transition@1"
 """The transition a `Transition` is."""
+
+AUDIO_FX = "audio.kernel@1"
+"""The effect an `AudioKernel` is."""
+
+DOMAINS = (
+    "image",
+    "surface",
+    "geometry",
+    "audio",
+    "field",
+)
+"""All five execution domains of Kerf's unified E-Graph/AD/WGSL kernel compiler."""
 
 OPS = (
     "map",
@@ -67,6 +79,21 @@ TRANSITION_PARAMS = (
     ("c1", "color", "#000000", "Secondary color parameter `c1`."),
 )
 """Each parameter of `kernel.transition`: `(name, type, default, doc)`."""
+
+AUDIO_PARAMS = (
+    ("code", "text", "vec2(left, right)", "Audio-domain Kernel DSL expression returning `vec2(l, r)` or `vec4(l, r, ...)`."),
+    ("freq", "number", 440.0, "Carrier / oscillator frequency driving `freq` and `phase`."),
+    ("p0", "number", 0.0, ""),
+    ("p1", "number", 0.0, ""),
+    ("p2", "number", 0.0, ""),
+    ("p3", "number", 0.0, ""),
+    ("p4", "number", 0.0, ""),
+    ("p5", "number", 0.0, ""),
+    ("p6", "number", 0.0, ""),
+    ("p7", "number", 0.0, ""),
+    ("mix", "number", 1.0, "Wet/dry blend."),
+)
+"""Each parameter of `audio.kernel`: `(name, type, default, doc)`."""
 
 STDLIB = (
     (

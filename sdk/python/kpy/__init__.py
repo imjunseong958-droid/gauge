@@ -96,6 +96,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "tex_wood": (".glb", "tex_wood"),
     "world_to_gltf": (".glb", "world_to_gltf"),
     # kernel
+    "AudioKernel": (".kernel", "AudioKernel"),
     "BLEND_MODES": (".kernel", "BLEND_MODES"),
     "KERNEL_DOMAINS": (".kernel", "KERNEL_DOMAINS"),
     "KERNEL_OPS": (".kernel", "KERNEL_OPS"),
@@ -136,6 +137,7 @@ __all__ = [
     "AcousticEmitter",
     "AcousticListener",
     "AcousticWall",
+    "AudioKernel",
     "BLEND_MODES",
     "BreakEvent",
     "CameraKey",

@@ -32,6 +32,12 @@ fn kernel_transition() -> &'static FxDef {
         .expect("the catalog has kernel.transition")
 }
 
+fn audio_kernel() -> &'static FxDef {
+    Catalog::builtin()
+        .fx("audio.kernel")
+        .expect("the catalog has audio.kernel")
+}
+
 /// The operators `kernel.fx` takes, in the catalog's order.
 fn ops() -> (&'static [String], &'static str) {
     let op = kernel_fx().find("op").expect("kernel.fx has op");
@@ -88,14 +94,17 @@ fn fx_json(def: &FxDef) -> Json {
     })
 }
 
-/// What `kerf contract kernel` prints: `kernel.fx` and `kernel.transition` with their
-/// parameters, the operators of `kernel.fx`, and each standard-library kernel with its kind,
-/// the effect and `op` that run it, what it does and its parameters' defaults.
+/// What `kerf contract kernel` prints: `kernel.fx`, `kernel.transition`, and `audio.kernel`
+/// with their parameters, the five kernel execution domains, the operators of `kernel.fx`,
+/// and each standard-library kernel with its kind, the effect and `op` that run it, what it
+/// does and its parameters' defaults.
 pub(crate) fn contract() -> Json {
     let (ops, ops_doc) = ops();
     json!({
         "fx": fx_json(kernel_fx()),
         "transition": fx_json(kernel_transition()),
+        "audio": fx_json(audio_kernel()),
+        "domains": kernel_stdlib::DOMAINS,
         "ops": ops,
         "opsDoc": ops_doc,
         "stdlib": kernel_stdlib::ALL.iter().map(|entry| json!({
@@ -157,12 +166,13 @@ fn py_params(def: &FxDef) -> String {
 pub(crate) fn python() -> String {
     let fx = kernel_fx();
     let transition = kernel_transition();
+    let audio = audio_kernel();
     let (ops, ops_doc) = ops();
     let mut out = String::new();
     out.push_str(&format!(
         "\"\"\"The engine's programmable kernel surface, as its catalog says it: the operators of
-`kernel.fx`, the parameters of `kernel.fx` and `kernel.transition`, and every
-standard-library kernel.
+`kernel.fx`, the parameters of `kernel.fx`, `kernel.transition`, and `audio.kernel`, the
+compiler execution domains, and every standard-library kernel.
 
 Generated from the engine's catalog (`kerf_model::Catalog::builtin()` and
 `kerf_model::kernel_stdlib::ALL`) by
@@ -179,6 +189,13 @@ FX = {fx_id}
 TRANSITION = {transition_id}
 \"\"\"The transition a `Transition` is.\"\"\"
 
+AUDIO_FX = {audio_id}
+\"\"\"The effect an `AudioKernel` is.\"\"\"
+
+DOMAINS = (
+{domains})
+\"\"\"All five execution domains of Kerf's unified E-Graph/AD/WGSL kernel compiler.\"\"\"
+
 OPS = (
 {ops})
 \"\"\"Each `op` of `kernel.fx`, in the engine's order.\"\"\"
@@ -194,6 +211,10 @@ TRANSITION_PARAMS = (
 {transition_params})
 \"\"\"Each parameter of `kernel.transition`: `(name, type, default, doc)`.\"\"\"
 
+AUDIO_PARAMS = (
+{audio_params})
+\"\"\"Each parameter of `audio.kernel`: `(name, type, default, doc)`.\"\"\"
+
 STDLIB = (
 {stdlib})
 \"\"\"Each standard-library kernel, in the engine's order: `(id, kind, fx, op, summary,
@@ -203,6 +224,11 @@ transition that runs it; `op` the `op` of `kernel.fx` it runs under (`map` on a 
 document gives none.\"\"\"",
         fx_id = py_str(&format!("{}@{}", fx.id, fx.version)),
         transition_id = py_str(&format!("{}@{}", transition.id, transition.version)),
+        audio_id = py_str(&format!("{}@{}", audio.id, audio.version)),
+        domains = kernel_stdlib::DOMAINS
+            .iter()
+            .map(|domain| format!("    {},\n", py_str(domain)))
+            .collect::<String>(),
         ops = ops
             .iter()
             .map(|op| format!("    {},\n", py_str(op)))
@@ -210,6 +236,7 @@ document gives none.\"\"\"",
         ops_doc = py_str(ops_doc),
         fx_params = py_params(fx),
         transition_params = py_params(transition),
+        audio_params = py_params(audio),
         stdlib = kernel_stdlib::ALL
             .iter()
             .map(|entry| {

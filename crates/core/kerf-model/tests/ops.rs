@@ -2435,3 +2435,186 @@ fn kernel_stdlib_validation_rejects_unknown_and_wrong_kind() {
         "transition stdlib on kernel.fx must fail with kernel.stdlib_kind: {diags2:?}"
     );
 }
+
+#[test]
+fn phase4_validation_and_channel_ops() {
+    let catalog = Catalog::builtin();
+    let mut base = scene();
+    let bus_id = id("B1");
+    let seq_id = id("s1");
+    let a1 = id("A1");
+    let v1 = id("V1");
+
+    // 1. Add bus, configure sequence tempo + warp, audio track solo/params, track fx, and track/bus sends.
+    let warp = kerf_model::TimeWarp::piecewise(
+        vec![
+            kerf_model::WarpKnot::new(Time::ZERO, Time::ZERO, kerf_model::WarpInterp::Linear),
+            kerf_model::WarpKnot::new(f(24), f(12), kerf_model::WarpInterp::Smoothstep),
+        ],
+        1.0,
+        1.0,
+    )
+    .unwrap();
+    let mut ak_params = Params::new();
+    ak_params.insert(
+        "code".into(),
+        Param::Static(Value::Text("vec2(left, right)".into())),
+    );
+    let audio_fx = kerf_model::Effect {
+        fx: id("audio.kernel"),
+        version: 1,
+        enabled: true,
+        params: ak_params,
+    };
+    let (after, _) = apply(
+        &base,
+        catalog,
+        &[
+            Op::AddBus {
+                sequence: seq_id.clone(),
+                bus: kerf_model::Bus::new(bus_id.clone()),
+            },
+            Op::SetSequence {
+                sequence: seq_id.clone(),
+                change: SequenceChange {
+                    tempo: Some(Some(kerf_model::TempoSpec::constant(128.0))),
+                    warp: Some(Some(warp.clone())),
+                    ..SequenceChange::default()
+                },
+            },
+            Op::SetTrack {
+                sequence: seq_id.clone(),
+                track: a1.clone(),
+                change: TrackChange {
+                    solo: Some(true),
+                    params: vec![("gain".into(), Some(Param::Static(Value::Number(-3.0))))],
+                    ..TrackChange::default()
+                },
+            },
+            Op::TrackFx {
+                sequence: seq_id.clone(),
+                track: a1.clone(),
+                change: kerf_model::BusFx::Add {
+                    effect: audio_fx.clone(),
+                    index: None,
+                },
+            },
+            Op::SetSend {
+                sequence: seq_id.clone(),
+                target: kerf_model::SendTarget::Track(a1.clone()),
+                change: kerf_model::SendChange::Set(kerf_model::AudioSend {
+                    to: bus_id.clone(),
+                    level: Param::Static(Value::Number(-6.0)),
+                    pre_fader: true,
+                }),
+            },
+        ],
+    )
+    .expect("phase 4 sequence/track/send/fx ops should apply cleanly");
+    assert!(validate(&after, catalog).iter().all(|d| !d.is_error()));
+    let seq = &after.sequences[0];
+    assert_eq!(seq.tempo, Some(kerf_model::TempoSpec::constant(128.0)));
+    assert_eq!(seq.warp, Some(warp));
+    let track_a1 = seq.track("A1").unwrap();
+    assert!(track_a1.solo);
+    assert_eq!(
+        track_a1.params.get("gain"),
+        Some(&Param::Static(Value::Number(-3.0)))
+    );
+    assert_eq!(track_a1.effects.len(), 1);
+    assert_eq!(track_a1.sends.len(), 1);
+    assert!(track_a1.sends[0].pre_fader);
+
+    // 2. Non-audio tracks reject solo, audio params, and track effects.
+    let mut bad_video = after.clone();
+    bad_video.sequences[0].tracks[0].solo = true;
+    bad_video.sequences[0].tracks[0]
+        .params
+        .insert("gain".into(), Param::Static(Value::Number(-1.0)));
+    bad_video.sequences[0].tracks[0].effects.push(audio_fx);
+    let video_errs: Vec<_> = validate(&bad_video, catalog)
+        .into_iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.code)
+        .collect();
+    assert!(
+        video_errs.iter().filter(|c| **c == "bus.track").count() >= 3,
+        "{video_errs:?}"
+    );
+    let _ = v1;
+
+    // 3. Invalid warp, unknown audio.world_mic emitter, empty audio.kernel code, and bad expr track ref.
+    let mut broken = after.clone();
+    broken.sequences[0].warp = Some(kerf_model::TimeWarp::Piecewise {
+        knots: vec![
+            kerf_model::WarpKnot::new(f(12), f(12), kerf_model::WarpInterp::Linear),
+            kerf_model::WarpKnot::new(f(12), f(24), kerf_model::WarpInterp::Linear),
+        ],
+        before_rate: 1.0,
+        after_rate: 1.0,
+    });
+    let mut wm_params = Params::new();
+    wm_params.insert(
+        "emitter".into(),
+        Param::Static(Value::Text("ghost_clip".into())),
+    );
+    broken.sequences[0].tracks[1]
+        .effects
+        .push(kerf_model::Effect {
+            fx: id("audio.world_mic"),
+            version: 1,
+            enabled: true,
+            params: wm_params,
+        });
+    let mut empty_ak = Params::new();
+    empty_ak.insert("code".into(), Param::Static(Value::Text("   ".into())));
+    broken.sequences[0].buses[0]
+        .effects
+        .push(kerf_model::Effect {
+            fx: id("audio.kernel"),
+            version: 1,
+            enabled: true,
+            params: empty_ak,
+        });
+    broken.sequences[0].tracks[1].sends[0].level =
+        Param::Expr(kerf_model::expr::Expression::parse("audio(NO_SUCH_TRACK)").unwrap());
+    let codes: Vec<_> = validate(&broken, catalog)
+        .into_iter()
+        .filter(|d| d.is_error())
+        .map(|d| d.code)
+        .collect();
+    for expected in [
+        "warp.invalid",
+        "audio.emitter_unknown",
+        "kernel.code_empty",
+        "track.read",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "missing `{expected}` in {codes:?}"
+        );
+    }
+
+    // 4. gen=mesh@1 file accepts .usda and .kvdb in addition to .glb/.gltf.
+    for ext in ["assets/stage.usda", "assets/smoke.kvdb"] {
+        let mut p = base.clone();
+        let mut gp = Params::new();
+        gp.insert("file".into(), Param::Static(Value::Text(ext.into())));
+        p.sequences[0].tracks[0].clips.push(Clip::new(
+            id("m_ext"),
+            Content::Generator {
+                fx: id("mesh"),
+                version: 1,
+                params: gp,
+            },
+            f(100),
+            f(24),
+        ));
+        let errs: Vec<_> = validate(&p, catalog)
+            .into_iter()
+            .filter(|d| d.is_error())
+            .collect();
+        assert!(errs.is_empty(), "`{ext}` should validate cleanly: {errs:?}");
+    }
+    base.retired.clear();
+}

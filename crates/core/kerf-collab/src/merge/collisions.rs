@@ -105,22 +105,82 @@ impl Renames {
                 *id = new.clone();
             }
         };
+        let rename_str = |text: &mut String| {
+            if let Some(new) = self.ids.get(text.as_str()) {
+                *text = new.to_string();
+            }
+        };
         for media in &mut project.media {
             rename(&mut media.id);
+            if let Some(sync) = &mut media.sync {
+                rename(&mut sync.with);
+            }
+            for step in &mut media.steps {
+                match step {
+                    kerf_model::making::Step::Render {
+                        sequence, matte, ..
+                    } => {
+                        rename_str(sequence);
+                        if let Some(clip) = matte {
+                            rename_str(clip);
+                        }
+                    }
+                    kerf_model::making::Step::Generate(ask) => {
+                        for signal in &mut ask.signals {
+                            rename_str(signal);
+                        }
+                        for mv in &mut ask.moves {
+                            rename_str(mv);
+                        }
+                    }
+                    kerf_model::making::Step::Join { .. } => {}
+                }
+            }
         }
         for sequence in &mut project.sequences {
             rename(&mut sequence.id);
             let tracks = self.tracks.get(&sequence.id);
             let params = |params: &mut Params, defs: &[ParamDef]| self.params(params, defs, tracks);
+            let rename_effect = |effect: &mut kerf_model::Effect| {
+                self.params(&mut effect.params, params_of(catalog, &effect.fx), tracks);
+                if effect.fx == "audio.world_mic"
+                    && let Some(Param::Static(Value::Text(emitter))) =
+                        effect.params.get_mut("emitter")
+                {
+                    let trimmed = emitter.trim();
+                    if let Some(new) = self.ids.get(trimmed) {
+                        *emitter = new.to_string();
+                    }
+                }
+            };
+            let rename_send = |send: &mut kerf_model::AudioSend| {
+                self.rename_param_expr(&mut send.level, tracks);
+            };
             for marker in &mut sequence.markers {
                 rename(&mut marker.id);
             }
             if let Some(world) = &mut sequence.world {
                 world.ids_mut().for_each(rename);
             }
+            for bus in &mut sequence.buses {
+                params(&mut bus.params, catalog.props(kerf_model::Domain::Audio));
+                for send in &mut bus.sends {
+                    rename_send(send);
+                }
+                for effect in &mut bus.effects {
+                    rename_effect(effect);
+                }
+            }
             for track in &mut sequence.tracks {
                 if let Some(new) = tracks.and_then(|tracks| tracks.get(&track.id)) {
                     track.id = new.clone();
+                }
+                params(&mut track.params, catalog.props(kerf_model::Domain::Audio));
+                for send in &mut track.sends {
+                    rename_send(send);
+                }
+                for effect in &mut track.effects {
+                    rename_effect(effect);
                 }
                 for clip in &mut track.clips {
                     rename(&mut clip.id);
@@ -146,8 +206,11 @@ impl Renames {
                     if let Some(domain) = track.kind.domain() {
                         params(&mut clip.props, catalog.props(domain));
                     }
+                    for mask in &mut clip.masks {
+                        params(&mut mask.params, catalog.mask_props());
+                    }
                     for effect in &mut clip.effects {
-                        params(&mut effect.params, params_of(catalog, &effect.fx));
+                        rename_effect(effect);
                     }
                 }
                 for transition in &mut track.transitions {
@@ -160,9 +223,17 @@ impl Renames {
         }
     }
 
-    /// Rewrite parameters that name a renamed marker or track.
+    /// Rewrite audio-reactive [`Param::Expr`] track references for renamed sound tracks.
+    fn rename_param_expr(&self, param: &mut Param, tracks: Option<&HashMap<Id, Id>>) {
+        if let Some(tracks) = tracks {
+            param.rename_audio_tracks(&|name| tracks.get(name).map(Id::to_string));
+        }
+    }
+
+    /// Rewrite parameters that name a renamed marker or track (including audio-reactive expressions).
     fn params(&self, params: &mut Params, defs: &[ParamDef], tracks: Option<&HashMap<Id, Id>>) {
         for (name, param) in params.iter_mut() {
+            self.rename_param_expr(param, tracks);
             let (Some(def), Param::Static(Value::Text(text))) =
                 (defs.iter().find(|def| def.name == *name), param)
             else {

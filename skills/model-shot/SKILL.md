@@ -25,16 +25,15 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
 - Stack the scene with `overwrite`, a clip a track, each at `at=0f` for the
   shot's length (`insert` puts each after the last), the camera and lights
   on top.
-- A thing seen from more than one side is a `gen=mesh@1`:
-  `kind=box|ball|cylinder|car|human|room`, `width`, `height`, `length` in
-  frame heights, a `color`. It is in depth, its middle at `x`, `y`, `z`,
-  with every side; several with a `gen=null@1` as `parent=` move and turn
-  as one. With no light it is one flat color. With `file="car.glb"` it is
-  a glTF model, `height` tall, a color a part; replacing the file asks for
-  the shot again. A part the file gives a picture or corner colors is
-  drawn in them, unlit without a PBR number, `cel_bands`, or `unlit=false`.
-  `animation="Walk"` plays one of its animations, by name or number,
-  looping; `seconds={0f:0 48f:1}` retimes it.
+- A thing seen from more than one side is a `gen=mesh@1`: atomic seed
+  `kind=box|ball|cylinder|sheet`, `width`, `height`, `length` in frame heights,
+  a `color`. Its middle sits at `x`, `y`, `z`, with every side; several under
+  a `gen=null@1` `parent=` move and turn as one. Unlit without lights. With
+  `file="asset.glb"` (`.gltf`/`.usda`/`.kvdb`, or `kpy.Geo` SOP/VDB/Wrangle)
+  it is `height` tall, a color per part; replacing it asks for the shot again.
+  Parts with textures or vertex colors draw unlit without PBR, `cel_bands`, or
+  `unlit=false`. `animation="Walk"` loops an animation by name or index;
+  `seconds={0f:0 48f:1}` retimes it.
 - A set authored to follow a filmed shot is seen through that shot's
   camera: `solve` with `trackCamera` measures it and returns the lines that
   key a `gen=camera@1`. A `.glb` set that holds its own camera gives it

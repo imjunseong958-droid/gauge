@@ -5,8 +5,8 @@
 //! journaled as the script of the operations it ran.
 
 use crate::{
-    EditOp, EditParam, ErrorCode, GeneratorSpec, MaskOutline, RateSpec, RuntimeError, SpeedKeySpec,
-    TrimSide,
+    EditOp, EditParam, EditTempo, EditWarp, ErrorCode, GeneratorSpec, MaskOutline, RateSpec,
+    RuntimeError, SpeedKeySpec, TrimSide,
 };
 use kerf_engine::ProbeInfo;
 use kerf_lang::{
@@ -14,11 +14,12 @@ use kerf_lang::{
     NoFacts, PrintOptions, Sound, Speech,
 };
 use kerf_model::{
-    apply, track_role, Align, AudioInfo, Bus, BusChange, BusFx, Catalog, ClipChange, ColorSpace,
-    Content, Diagnostic, Domain, Edge, Effect, FxDef, FxKind, Id, Interp, Keyframe, MarkerChange,
-    MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, ParamDef, ParamType,
-    Project, RampKey, Rate, Ratio, Rejected, Retime, Sequence, SequenceChange, Speed, Time,
-    TrackChange, TrackKind, TrackRoleChange, Value,
+    apply, track_role, Align, AudioInfo, AudioSend, Bus, BusChange, BusFx, Catalog, ClipChange,
+    ColorSpace, Content, Diagnostic, Domain, Edge, Effect, FxDef, FxKind, Id, Interp, Keyframe,
+    MarkerChange, MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, ParamDef,
+    ParamType, Project, RampKey, Rate, Ratio, Rejected, Retime, SendChange, SendTarget, Sequence,
+    SequenceChange, Speed, TempoPoint, TempoSpec, Time, TimeWarp, TrackChange, TrackKind,
+    TrackRoleChange, Value, WarpInterp, WarpKnot,
 };
 use serde::Serialize;
 use serde_json::Value as Json;
@@ -1266,6 +1267,105 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
             bus: edit_id(bus)?,
             change: BusFx::Remove { index: *index },
         },
+        EditOp::BusSendSet {
+            bus,
+            to,
+            level,
+            pre_fader,
+            sequence: seq_id,
+        } => lower_send_set(
+            sequence_or_first(project, seq_id)?,
+            catalog,
+            SendTarget::Bus(edit_id(bus)?),
+            to,
+            level.as_ref(),
+            pre_fader.unwrap_or(false),
+        )?,
+        EditOp::BusSendRemove {
+            bus,
+            to,
+            sequence: seq_id,
+        } => Op::SetSend {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            target: SendTarget::Bus(edit_id(bus)?),
+            change: SendChange::Remove(edit_id(to)?),
+        },
+        EditOp::BusSendClear {
+            bus,
+            sequence: seq_id,
+        } => Op::SetSend {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            target: SendTarget::Bus(edit_id(bus)?),
+            change: SendChange::Clear,
+        },
+        EditOp::TrackFxAdd {
+            track,
+            fx,
+            params,
+            index,
+            sequence: seq_id,
+        } => lower_track_fx_add(
+            sequence_or_first(project, seq_id)?,
+            catalog,
+            track,
+            fx,
+            params,
+            *index,
+        )?,
+        EditOp::TrackFxSet {
+            track,
+            index,
+            enabled,
+            params,
+            sequence: seq_id,
+        } => lower_track_fx_set(
+            sequence_or_first(project, seq_id)?,
+            catalog,
+            track,
+            *index,
+            *enabled,
+            params,
+        )?,
+        EditOp::TrackFxRemove {
+            track,
+            index,
+            sequence: seq_id,
+        } => Op::TrackFx {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            track: edit_id(track)?,
+            change: BusFx::Remove { index: *index },
+        },
+        EditOp::TrackSendSet {
+            track,
+            to,
+            level,
+            pre_fader,
+            sequence: seq_id,
+        } => lower_send_set(
+            sequence_or_first(project, seq_id)?,
+            catalog,
+            SendTarget::Track(edit_id(track)?),
+            to,
+            level.as_ref(),
+            pre_fader.unwrap_or(false),
+        )?,
+        EditOp::TrackSendRemove {
+            track,
+            to,
+            sequence: seq_id,
+        } => Op::SetSend {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            target: SendTarget::Track(edit_id(track)?),
+            change: SendChange::Remove(edit_id(to)?),
+        },
+        EditOp::TrackSendClear {
+            track,
+            sequence: seq_id,
+        } => Op::SetSend {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            target: SendTarget::Track(edit_id(track)?),
+            change: SendChange::Clear,
+        },
         // Outlines and values are checked with the rest of the project.
         EditOp::MaskAdd { .. } => lower_mask_add(project, catalog, op)?,
         EditOp::MaskSet {
@@ -1365,7 +1465,7 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
         EditOp::Detach { clips } => Op::Detach {
             clips: edit_ids(clips)?,
         },
-        EditOp::SetTrack { .. } => return lower_set_track(project, op),
+        EditOp::SetTrack { .. } => return lower_set_track(project, catalog, op),
         EditOp::AddTrack {
             kind,
             id,
@@ -1739,6 +1839,91 @@ fn lower_bus_fx_set(
     })
 }
 
+fn lower_track_fx_add(
+    sequence: &Sequence,
+    catalog: &Catalog,
+    track: &str,
+    fx: &str,
+    params: &BTreeMap<String, EditParam>,
+    index: Option<usize>,
+) -> Result<Op, RuntimeError> {
+    let def = catalog
+        .fx(fx)
+        .ok_or_else(|| invalid(format!("no effect `{fx}`")))?;
+    let params = fx_params(def, params, Some(sequence.rate))?
+        .into_iter()
+        .filter_map(|(name, param)| param.map(|param| (name, param)))
+        .collect();
+    Ok(Op::TrackFx {
+        sequence: sequence.id.clone(),
+        track: edit_id(track)?,
+        change: BusFx::Add {
+            effect: Effect {
+                fx: def.id.clone(),
+                version: def.version,
+                enabled: true,
+                params,
+            },
+            index,
+        },
+    })
+}
+
+fn lower_track_fx_set(
+    sequence: &Sequence,
+    catalog: &Catalog,
+    track: &str,
+    index: usize,
+    enabled: Option<bool>,
+    params: &BTreeMap<String, EditParam>,
+) -> Result<Op, RuntimeError> {
+    let effect = sequence
+        .track(track)
+        .and_then(|found| found.effects.get(index))
+        .ok_or_else(|| invalid(format!("track `{track}` has no effect {index}")))?;
+    let def = catalog
+        .fx(effect.fx.as_str())
+        .ok_or_else(|| invalid(format!("no effect `{}`", effect.fx)))?;
+    Ok(Op::TrackFx {
+        sequence: sequence.id.clone(),
+        track: edit_id(track)?,
+        change: BusFx::Set {
+            index,
+            enabled,
+            params: fx_params(def, params, Some(sequence.rate))?,
+        },
+    })
+}
+
+fn lower_send_set(
+    sequence: &Sequence,
+    catalog: &Catalog,
+    target: SendTarget,
+    to: &str,
+    level: Option<&EditParam>,
+    pre_fader: bool,
+) -> Result<Op, RuntimeError> {
+    let level = match level {
+        Some(value) => {
+            let def = catalog
+                .prop(Domain::Audio, "gain")
+                .ok_or_else(|| invalid("audio gain definition missing"))?;
+            param_value("level", def, value, Some(sequence.rate))?
+                .unwrap_or_else(|| Param::Static(Value::Number(-12.0)))
+        }
+        None => Param::Static(Value::Number(-12.0)),
+    };
+    Ok(Op::SetSend {
+        sequence: sequence.id.clone(),
+        target,
+        change: SendChange::Set(AudioSend {
+            to: edit_id(to)?,
+            level,
+            pre_fader,
+        }),
+    })
+}
+
 /// Lower `EditOp::FxAdd` of the effect `fx`.
 fn lower_fx_add(
     project: &Project,
@@ -1984,8 +2169,12 @@ fn lower_set_marker(
 }
 
 /// Lower `EditOp::SetTrack` on `track` of `sequence`: its switches, name, bus,
-/// and its role and sync lock, are kernel operations of their own.
-fn lower_set_track(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeError> {
+/// solo, audio params, and its role and sync lock, are kernel operations of their own.
+fn lower_set_track(
+    project: &Project,
+    catalog: &Catalog,
+    op: &EditOp,
+) -> Result<Vec<Op>, RuntimeError> {
     let EditOp::SetTrack {
         track,
         sequence: id,
@@ -1994,6 +2183,8 @@ fn lower_set_track(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeErr
         enabled,
         locked,
         muted,
+        solo,
+        params,
         role,
         sync_locked,
     } = op
@@ -2001,7 +2192,8 @@ fn lower_set_track(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeErr
         return Err(invalid("expected SetTrack"));
     };
     let sequence = sequence_or_first(project, id)?;
-    let (sequence, track) = (sequence.id.clone(), edit_id(track)?);
+    let (seq_id, rate) = (sequence.id.clone(), sequence.rate);
+    let track_id = edit_id(track)?;
     let parsed_name = name
         .as_deref()
         .map(|s| (!s.trim().is_empty()).then(|| s.trim().to_owned()));
@@ -2012,12 +2204,22 @@ fn lower_set_track(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeErr
             (!s.is_empty()).then(|| edit_id(s)).transpose()
         })
         .transpose()?;
+    let mut parsed_params = Vec::new();
+    for (key, value) in params {
+        let def = catalog
+            .prop(Domain::Audio, key)
+            .ok_or_else(|| invalid(format!("audio track `{track}` has no property `{key}`")))?;
+        let param = param_value(key, def, value, Some(rate))?;
+        parsed_params.push((key.clone(), param));
+    }
     let switches = TrackChange {
         bus: parsed_bus,
         name: parsed_name,
         enabled: *enabled,
         locked: *locked,
         muted: *muted,
+        solo: *solo,
+        params: parsed_params,
     };
     let roles = TrackRoleChange {
         role: role
@@ -2031,15 +2233,15 @@ fn lower_set_track(project: &Project, op: &EditOp) -> Result<Vec<Op>, RuntimeErr
     // which must exist, as `set-track` always has.
     if switches != TrackChange::default() || roles == TrackRoleChange::default() {
         ops.push(Op::SetTrack {
-            sequence: sequence.clone(),
-            track: track.clone(),
+            sequence: seq_id.clone(),
+            track: track_id.clone(),
             change: switches,
         });
     }
     if roles != TrackRoleChange::default() {
         ops.push(Op::SetTrackRole {
-            sequence,
-            track,
+            sequence: seq_id,
+            track: track_id,
             change: roles,
         });
     }
@@ -2156,6 +2358,8 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         color,
         start,
         metres,
+        tempo,
+        warp,
         sequence: id,
     } = op
     else {
@@ -2198,6 +2402,71 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
                 .map_err(|error| invalid(format!("start timecode: {error}")))
         })
         .transpose()?;
+    let tempo = match tempo {
+        None => None,
+        Some(EditTempo::Clear { clear }) => {
+            if !clear {
+                return Err(invalid("tempo clear must be true"));
+            }
+            Some(None)
+        }
+        Some(EditTempo::Bpm(bpm)) => {
+            if !bpm.is_finite() || *bpm <= 0.0 {
+                return Err(invalid(format!("invalid tempo bpm `{bpm}`")));
+            }
+            Some(Some(TempoSpec::constant(*bpm)))
+        }
+        Some(EditTempo::Points { points }) => {
+            if points.is_empty() {
+                return Err(invalid("tempo points cannot be empty"));
+            }
+            let pts: Vec<TempoPoint> = points
+                .iter()
+                .map(|pt| TempoPoint {
+                    beat: pt.beat,
+                    bpm: pt.bpm,
+                })
+                .collect();
+            Some(Some(TempoSpec { points: pts }))
+        }
+    };
+    let warp = match warp {
+        None => None,
+        Some(EditWarp::Clear { clear }) => {
+            if !clear {
+                return Err(invalid("warp clear must be true"));
+            }
+            Some(None)
+        }
+        Some(EditWarp::Knots {
+            knots,
+            before_rate,
+            after_rate,
+        }) => {
+            let mut parsed = Vec::with_capacity(knots.len());
+            for knot in knots {
+                let obs = Time::from_seconds(knot.obs)
+                    .ok_or_else(|| invalid(format!("invalid warp obs time `{}`", knot.obs)))?;
+                let world = Time::from_seconds(knot.world)
+                    .ok_or_else(|| invalid(format!("invalid warp world time `{}`", knot.world)))?;
+                let interp = match knot.interp.as_deref().map(str::trim) {
+                    None | Some("" | "linear") => WarpInterp::Linear,
+                    Some("hold" | "step") => WarpInterp::Hold,
+                    Some("ease_in") => WarpInterp::QuadEaseIn,
+                    Some("ease_out") => WarpInterp::QuadEaseOut,
+                    Some("smoothstep" | "smooth") => WarpInterp::Smoothstep,
+                    Some(other) => {
+                        return Err(invalid(format!("unknown warp interpolation `{other}`")))
+                    }
+                };
+                parsed.push(WarpKnot::new(obs, world, interp));
+            }
+            let spec = TimeWarp::piecewise(parsed, *before_rate, *after_rate).ok_or_else(|| {
+                invalid("invalid warp: need >= 1 knot with strictly increasing obs times and finite rates")
+            })?;
+            Some(Some(spec))
+        }
+    };
     Ok(Op::SetSequence {
         sequence: target.id.clone(),
         change: SequenceChange {
@@ -2208,6 +2477,8 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
             color,
             start,
             metres: edit_metres(*metres)?.map(Some),
+            tempo,
+            warp,
         },
     })
 }

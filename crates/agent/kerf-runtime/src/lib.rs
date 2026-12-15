@@ -42,15 +42,15 @@ pub use ipc::{
 /// For a client's own names to read as kerfd's do: one this build does not know is kept.
 pub use kerf_protocol::named;
 pub use kerf_protocol::{
-    validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, ErrorCode, FileChange,
-    GeneratorSpec, Interp, MaskOutline, PendingProposal, Preimage, ProjectionStatus, ProposalEntry,
-    ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec, RenderCodec, RenderJob,
-    RenderQuality, RenderRange, RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest,
-    RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot, TimelineView, TrimSide,
-    ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
-    ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTempo,
-    ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition, MAX_PROPOSALS,
-    MAX_RENDER_RANGE_SECONDS,
+    validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, EditTempo, EditWarp,
+    EditWarpKnot, ErrorCode, FileChange, GeneratorSpec, Interp, MaskOutline, PendingProposal,
+    Preimage, ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus, ProposalVersion,
+    RateSpec, RenderCodec, RenderJob, RenderQuality, RenderRange, RenderStatus, RequestEnvelope,
+    RuntimeError, RuntimeRequest, RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot,
+    TimelineView, TrimSide, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask,
+    ViewOutline, ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource,
+    ViewSpeedKey, ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition,
+    ViewWarp, ViewWarpKnot, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
 pub use kernel::{
     lower_ops, resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,

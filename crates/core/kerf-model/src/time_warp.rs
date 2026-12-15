@@ -272,6 +272,25 @@ impl TimeWarp {
         })
     }
 
+    /// Whether every piecewise segment has non-empty strictly increasing observer knots and finite
+    /// boundary rates (checked recursively across [`Self::Composed`]).
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Identity => true,
+            Self::Piecewise {
+                knots,
+                before_rate,
+                after_rate,
+            } => {
+                !knots.is_empty()
+                    && before_rate.is_finite()
+                    && after_rate.is_finite()
+                    && knots.windows(2).all(|pair| pair[1].obs > pair[0].obs)
+            }
+            Self::Composed { inner, outer } => inner.is_valid() && outer.is_valid(),
+        }
+    }
+
     /// Bullet-time freeze warp: runs at 1× up to `freeze_at`, optionally decelerates $C^1$-smoothly
     /// over `ramp` into a complete freeze ($\dot{\omega} = 0$) lasting `freeze_duration`, then
     /// accelerates back to 1× over `ramp`.

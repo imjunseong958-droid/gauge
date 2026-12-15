@@ -39,7 +39,8 @@ pub const FORMER_TOOL_NAMES: &[&str] = &[
 pub use author::{Author, AuthorKind};
 pub use canonical::{canonical_json, canonicalize_json, to_canonical_json_string};
 pub use edit::{
-    EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, SpeedKeySpec, TrimSide,
+    EditKey, EditOp, EditParam, EditTempo, EditWarp, EditWarpKnot, GeneratorSpec, MaskOutline,
+    RateSpec, SpeedKeySpec, TrimSide,
 };
 pub use error::{ErrorCode, RuntimeError};
 /// A keyframe's ease ([`ViewKey::interp`], [`EditKey::interp`]), the model's own.
@@ -55,5 +56,6 @@ pub use status::{ProjectionStatus, ProposalStatus, RenderCodec, RenderQuality, R
 pub use view::{
     TimelineView, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
     ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey,
-    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition,
+    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition, ViewWarp,
+    ViewWarpKnot,
 };

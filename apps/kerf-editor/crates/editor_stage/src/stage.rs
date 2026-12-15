@@ -62,6 +62,13 @@ pub struct SetZoom {
     pub percent: u32,
 }
 
+/// The viewer's render pass chosen from the app's menu (View ▸ Viewer Pass).
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = kerf, no_json)]
+pub struct SetViewerPass {
+    pub pass: kerf_bridge::Pass,
+}
+
 /// The picture's key context, there while the stage has the focus.
 pub const CONTEXT: &str = "Stage";
 
@@ -413,7 +420,8 @@ impl Render for StageView {
         });
         let framed = frame.is_some();
         let safe_zones = session.prefs.safe_zones;
-        let cue_pass = session.prefs.cue_pass;
+        let pass = session.viewer_pass();
+        let pass_title = (pass != kerf_bridge::Pass::Picture).then_some(pass.title());
         let interactions_on = session.prefs.interactions_overlay;
         let interactions = if interactions_on {
             let fps = session.timeline().rate().max(1.0);
@@ -422,13 +430,13 @@ impl Render for StageView {
         } else {
             Vec::new()
         };
-        let mode_badge = match (cue_pass, interactions_on, interactions.len()) {
-            (true, true, n) if n > 0 => Some(format!("Cue · {n} pins")),
-            (true, true, _) => Some("Cue · Interactions".to_owned()),
-            (true, false, _) => Some("Cue".to_owned()),
-            (false, true, n) if n > 0 => Some(format!("{n} interactions")),
-            (false, true, _) => Some("Interactions".to_owned()),
-            (false, false, _) => None,
+        let mode_badge = match (pass_title, interactions_on, interactions.len()) {
+            (Some(title), true, n) if n > 0 => Some(format!("{title} · {n} pins")),
+            (Some(title), true, _) => Some(format!("{title} · Interactions")),
+            (Some(title), false, _) => Some(title.to_owned()),
+            (None, true, n) if n > 0 => Some(format!("{n} interactions")),
+            (None, true, _) => Some("Interactions".to_owned()),
+            (None, false, _) => None,
         };
         let compare = self.compare_now(window);
         let comparing = compare.is_some();

@@ -2280,7 +2280,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut max_residual = 0.0f64;
             let mut rb_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
                 vec![Vec::with_capacity(frames); world.rigid_bodies.len()];
-            let mut art_tracks: Vec<Vec<Vec<(f64, [[f64; 4]; 4])>>> = world
+            type MatrixTrack = Vec<(f64, [[f64; 4]; 4])>;
+            let mut art_tracks: Vec<Vec<MatrixTrack>> = world
                 .articulations
                 .iter()
                 .map(|art| vec![Vec::with_capacity(frames); art.skeleton.joints.len()])

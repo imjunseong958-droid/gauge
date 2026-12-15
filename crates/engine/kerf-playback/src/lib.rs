@@ -935,10 +935,29 @@ impl Worker {
         if self.position >= self.timeline.duration {
             self.position = 0.0;
         }
-        self.audio.play(self.position);
         self.decode_cursor = self.position;
         self.decode_queue.clear();
-        self.stop_decoder();
+        self.needs_retarget = false;
+        self.retarget_early = false;
+        if self.drawn.is_none() {
+            // Prime the native decoder (retargeting an open decoder on the same source when
+            // possible) and pre-fill the decode queue before starting the playback clock so
+            // container/codec startup does not consume playback time and drop opening frames.
+            match self.install_decoder(false) {
+                Ok(()) => self.fill_decode_queue(),
+                Err(error) => {
+                    self.emit(PlaybackEvent::Error(error));
+                    if let Some((clip_index, _)) =
+                        self.timeline.video_at_indices(self.decode_cursor)
+                    {
+                        self.decode_cursor = self.timeline.clips()[clip_index].timeline_end();
+                    }
+                }
+            }
+        } else {
+            self.stop_decoder();
+        }
+        self.audio.play(self.position);
         // The composited picture showing, a paused seek's or the last played before a pause,
         // is not drawn or shown again: playing goes on after it, as it does after each frame
         // it shows. Started over from the beginning, the playhead is before it: forgotten.

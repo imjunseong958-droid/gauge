@@ -1,4 +1,4 @@
-<!-- BEGIN lim_agent [automerge,theory]: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
+<!-- BEGIN lim_agent [theory]: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
 ## Verification
 
 1. Verify the changed behavior once through the lightest path that exercises it (targeted unit/in-process test, direct function/handler call, or a quick CLI run). Do not boot full stacks, servers, databases, or browsers for routine changes; reserve end-to-end checks for tasks that specifically touch that layer.
@@ -46,12 +46,6 @@
     EOF
     ```
     Keep the formulation self-contained and abstract (omit secrets, customer data, and unnecessary proprietary internals), and cite the issue URL in your reply or PR. If `gh issue create` is refused (some cloud agent sessions allow only the REST API), send the same title and body with `gh api repos/{owner}/{repo}/issues -f title="<title>" -F body=@-`. If no issue can be created, include the formatted entry and command in your reply or PR instead of a repo file.
-
-## Autonomous PRs and merging
-
-1. Once verified, commit, push, and open or update the PR without asking, then move on without waiting on CI (stack or branch next work per Git 1). For PRs targeting the default branch, enable auto-merge (`gh pr merge --auto` with the repo's merge method) or merge once CI passes (immediately without CI); retarget stacked PRs once their base merges.
-2. Merge only your task's PRs or ones the user asks to merge. Never bypass branch protection or required checks; stop and tell the user if a human requested changes or left unresolved comments.
-3. Ignore default-branch drift unless there is a conflict or the host requires an update. On a conflict, merge the default branch in (no rebase), keep both sides' intent (ask if ambiguous), run only fast tests for the conflicting files, and push. On CI failure, fix on the PR branch (Verification 3).
 <!-- END lim_agent -->
 
 ## Editor

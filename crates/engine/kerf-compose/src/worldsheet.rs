@@ -328,6 +328,12 @@ impl CompiledWorldsheet {
         self.pictures()?.drawable()
     }
 
+    /// Snapshot the top sequence's unified 6-buffer OpenCL/GPU-ready [`kerf_sim::WorldArena`]
+    /// at `at` from its Merkle-cached [`kerf_sim::MultiphysicsTimeline`].
+    pub fn physics_arena_at(&self, at: Time) -> Option<kerf_sim::WorldArena> {
+        self.pictures().ok()?.physics_arena_at(at)
+    }
+
     fn pictures_arc(&self) -> Result<Arc<Planned>, ComposeError> {
         self.pictures
             .get_or_init(|| {
@@ -913,6 +919,88 @@ sequence main rate=24 size=320x180 audio=48000
             auto_warped_ws.sound().unwrap().scene_digest(),
             warped_prog.scene_digest(),
             "sequence.warp via heard() must match explicit sound_warped()"
+        );
+    }
+
+    #[test]
+    fn phase6_shared_multiphysics_timeline_deduplicates_scrub_cue_foley_and_acoustics() {
+        let src = r#"kerf 1
+
+sequence main rate=24 size=160x90 audio=48000
+  track v1 video
+    clip floor gen=mesh@1 at=0s dur=1.2s
+      set kind=box
+      set physics=static
+      set y=0.6
+      set scale_x=4.0
+      set scale_y=0.1
+  track v2 video
+    clip orb gen=mesh@1 at=0s dur=1.2s
+      set kind=sphere
+      set physics=dynamic
+      set y=-0.4
+      set scale_x=0.22
+      set scale_y=0.22
+      set restitution=0.55
+  track v3 video
+    clip drape gen=mesh@1 at=0s dur=1.2s
+      set kind=grid
+      set physics=cloth
+      set y=-0.3
+      set z=0.4
+      set scale_x=0.4
+      set scale_y=0.4
+  track a1 audio
+    clip foley gen=audio.foley@1 at=0s dur=1.2s
+      set events="physics"
+      fx audio.world_mic@1 emitter="orb" listener_x=0 listener_y=0 listener_z=2
+"#;
+        let project = kerf_lang::parse_document(src, Catalog::builtin())
+            .expect("parse phase6 unified physics project")
+            .project;
+        let ws1 = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+            .expect("compile ws1");
+        // Tick 84 (0.70s at 120 Hz) is aligned with both rigid (stride 12) and cloth (stride 6)
+        // checkpoints, verifying strictly 0 extra replay steps on a Merkle cache hit.
+        let t_mid = Time::from_flicks(kerf_sim::DEFAULT_STEP_FLICKS * 84);
+
+        let plan1 = ws1.pictures_arc().expect("plan1");
+        let arena1 = plan1
+            .physics_arena_at(t_mid)
+            .expect("unified WorldArena snapshot");
+        assert_eq!(arena1.header.body_count, 2);
+        assert!(
+            arena1.header.node_count > 10,
+            "cloth vertices must populate unified NodeSoA: {}",
+            arena1.header.node_count
+        );
+        let steps_after_ws1 = plan1.physics_replay_steps();
+        assert!(steps_after_ws1 > 0);
+
+        // 2. Compile a second worldsheet (e.g. concurrent preview/kpb2/audio consumer) over the
+        //    identical project: it must attach to the exact same Merkle-cached MultiphysicsTimeline
+        //    and incur zero additional physics replay steps at t_mid.
+        let ws2 = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+            .expect("compile ws2");
+        let plan2 = ws2.pictures_arc().expect("plan2");
+        let arena2 = plan2
+            .physics_arena_at(t_mid)
+            .expect("shared WorldArena snapshot");
+        assert_eq!(arena1.bodies.pos_inv_mass, arena2.bodies.pos_inv_mass);
+        assert_eq!(arena1.nodes.pos_mass, arena2.nodes.pos_mass);
+        assert_eq!(
+            plan2.physics_replay_steps(),
+            steps_after_ws1,
+            "second worldsheet must reuse the Merkle-cached MultiphysicsTimeline with zero extra steps"
+        );
+
+        // 3. Build 4D acoustic + Foley audio stream through the exact same shared timeline.
+        let prog = ws2.sound().expect("sound with foley + world_mic");
+        let pcm = prog.render(Arc::new(SilentLibrary), 0, 48_000);
+        let peak = pcm.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            peak > 1e-4,
+            "unified physics -> Foley -> 4D world_mic pipeline must produce audible signal, got {peak}"
         );
     }
 }

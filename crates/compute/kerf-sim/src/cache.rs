@@ -955,6 +955,463 @@ fn interpolate_surface_state(
     }
 }
 
+/// Optional rigid-to-surface frame mapping `(rotation_rows, translation)` transforming sequence
+/// world coordinates into a cloth [`SurfaceTimeline`]'s simulation frame.
+pub type SurfaceFrameTransform = ([[f64; 3]; 3], [f64; 3]);
+
+/// One deformable DEC/VBD/IPC surface channel registered inside a [`MultiphysicsTimeline`].
+pub struct CoupledSurfaceChannel {
+    pub timeline: SurfaceTimeline,
+    /// When set, rigid bodies from the unified timeline are streamed as obstacles in this
+    /// surface's simulation space tick-by-tick up to the queried time.
+    pub rigid_to_surface: Option<SurfaceFrameTransform>,
+    /// Contact safety margin in simulation units (e.g. frame heights).
+    pub contact_margin: f64,
+}
+
+/// Checkpoint-backed deterministic timeline for a [`crate::coupling::CoupledMultiphysicsWorld`]
+/// (MPM, Eulerian fluid, Cosserat rods, Featherstone articulations, two-way rigid/cloth).
+struct CoupledWorldTimeline {
+    initial: crate::coupling::CoupledMultiphysicsWorld,
+    step_flicks: i64,
+    checkpoint_stride: u64,
+    max_checkpoints: usize,
+    checkpoints: BTreeMap<u64, crate::coupling::CoupledMultiphysicsWorld>,
+    order: VecDeque<u64>,
+    replay_steps: u64,
+}
+
+impl CoupledWorldTimeline {
+    fn new(
+        world: crate::coupling::CoupledMultiphysicsWorld,
+        step_flicks: i64,
+        checkpoint_stride: u64,
+        max_checkpoints: usize,
+    ) -> Self {
+        let mut checkpoints = BTreeMap::new();
+        checkpoints.insert(0, world.clone());
+        Self {
+            initial: world,
+            step_flicks: step_flicks.max(1),
+            checkpoint_stride: checkpoint_stride.max(1),
+            max_checkpoints: max_checkpoints.max(2),
+            checkpoints,
+            order: VecDeque::new(),
+            replay_steps: 0,
+        }
+    }
+
+    fn dt_seconds(&self) -> f64 {
+        Time::from_flicks(self.step_flicks).seconds()
+    }
+
+    fn state_at_step(&mut self, target_step: u64) -> crate::coupling::CoupledMultiphysicsWorld {
+        if let Some(hit) = self.checkpoints.get(&target_step) {
+            return hit.clone();
+        }
+        let (&base_step, base_world) = self
+            .checkpoints
+            .range(..=target_step)
+            .next_back()
+            .unwrap_or((&0, &self.initial));
+        let mut world = base_world.clone();
+        let dt = self.dt_seconds();
+        for step in (base_step + 1)..=target_step {
+            if world.step(dt).is_err() {
+                break;
+            }
+            self.replay_steps += 1;
+            if step.is_multiple_of(self.checkpoint_stride) {
+                self.insert_checkpoint(step, world.clone());
+            }
+        }
+        world
+    }
+
+    fn state_at(&mut self, at: Time) -> (u64, crate::coupling::CoupledMultiphysicsWorld) {
+        let flicks = at.flicks().max(0);
+        let step = (flicks / self.step_flicks) as u64;
+        (step, self.state_at_step(step))
+    }
+
+    fn invalidate_from(&mut self, edit_time: Time) {
+        let from_step = (edit_time.flicks().max(0) / self.step_flicks) as u64;
+        if from_step == 0 {
+            self.checkpoints.clear();
+            self.order.clear();
+            self.checkpoints.insert(0, self.initial.clone());
+            return;
+        }
+        let stale: Vec<u64> = self
+            .checkpoints
+            .range(from_step..)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in stale {
+            self.checkpoints.remove(&s);
+        }
+        self.order.retain(|&s| s < from_step);
+    }
+
+    fn insert_checkpoint(&mut self, step: u64, world: crate::coupling::CoupledMultiphysicsWorld) {
+        if step == 0 || self.checkpoints.contains_key(&step) {
+            return;
+        }
+        while self.checkpoints.len() >= self.max_checkpoints {
+            if let Some(oldest) = self.order.pop_front() {
+                self.checkpoints.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.checkpoints.insert(step, world);
+        self.order.push_back(step);
+    }
+}
+
+/// Single unified deterministic multiphysics timeline backed by `kerf-sim`'s [`WorldTimeline`],
+/// [`SurfaceTimeline`] channels, optional [`crate::coupling::CoupledMultiphysicsWorld`]
+/// (MPM / Fluid / CosseratRod / Articulation / Port-Hamiltonian), and [`crate::arena::WorldArena`].
+///
+/// Shared via `Arc<Mutex<MultiphysicsTimeline>>` and indexed by Merkle content digest across
+/// timeline scrubbing, live preview, Posterior (`.kpb2`) `Pass::Cue`, Modal Foley extraction, and
+/// 4D acoustics (`audio.world_mic` / FDTD) so every observer reads one deterministic physical state.
+pub struct MultiphysicsTimeline {
+    digest: u64,
+    rigid: Option<WorldTimeline>,
+    surfaces: std::collections::HashMap<String, CoupledSurfaceChannel>,
+    coupled: Option<CoupledWorldTimeline>,
+    arena: crate::arena::WorldArena,
+}
+
+impl MultiphysicsTimeline {
+    /// Create a new unified timeline tagged with its canonical Merkle content digest.
+    pub fn new(digest: u64) -> Self {
+        Self {
+            digest,
+            rigid: None,
+            surfaces: std::collections::HashMap::new(),
+            coupled: None,
+            arena: crate::arena::WorldArena::new(),
+        }
+    }
+
+    /// Attach the sequence's rigid-body [`WorldSpec`] to this unified timeline.
+    pub fn with_rigid(
+        mut self,
+        spec: WorldSpec,
+        checkpoint_stride: u64,
+        max_checkpoints: usize,
+    ) -> Self {
+        self.rigid = Some(WorldTimeline::new(spec, checkpoint_stride, max_checkpoints));
+        self
+    }
+
+    /// Register a deformable DEC/VBD/IPC surface channel keyed by clip/entity id.
+    pub fn add_surface(&mut self, id: impl Into<String>, channel: CoupledSurfaceChannel) {
+        self.surfaces.insert(id.into(), channel);
+    }
+
+    /// Attach a two-way [`crate::coupling::CoupledMultiphysicsWorld`] (MPM, Fluid, Rods,
+    /// Articulations, dynamic SDFs) evaluated on the same deterministic `Flicks` clock.
+    pub fn with_coupled_world(
+        mut self,
+        world: crate::coupling::CoupledMultiphysicsWorld,
+        step_flicks: i64,
+        checkpoint_stride: u64,
+        max_checkpoints: usize,
+    ) -> Self {
+        self.coupled = Some(CoupledWorldTimeline::new(
+            world,
+            step_flicks,
+            checkpoint_stride,
+            max_checkpoints,
+        ));
+        self
+    }
+
+    /// Content digest uniquely identifying this timeline's initial conditions and parameters.
+    pub fn digest(&self) -> u64 {
+        self.digest
+    }
+
+    /// Access the rigid-body [`WorldSpec`], if this timeline includes rigid bodies.
+    pub fn rigid_spec(&self) -> Option<&WorldSpec> {
+        self.rigid.as_ref().map(WorldTimeline::spec)
+    }
+
+    /// Whether a named deformable surface channel is registered.
+    pub fn has_surface(&self, id: &str) -> bool {
+        self.surfaces.contains_key(id)
+    }
+
+    /// Registered deformable surface channel ids.
+    pub fn surface_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.surfaces.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Total deterministic simulation steps replayed across rigid, surface, and coupled solvers.
+    pub fn total_replay_steps(&self) -> u64 {
+        let rigid = self.rigid.as_ref().map_or(0, WorldTimeline::replay_steps);
+        let surfaces: u64 = self
+            .surfaces
+            .values()
+            .map(|c| c.timeline.replay_steps())
+            .sum();
+        let coupled = self.coupled.as_ref().map_or(0, |c| c.replay_steps);
+        rigid + surfaces + coupled
+    }
+
+    /// Causally invalidate all cached checkpoints at or after `edit_time`.
+    pub fn invalidate_from(&mut self, edit_time: Time) {
+        if let Some(rigid) = &mut self.rigid {
+            rigid.invalidate_from(edit_time);
+        }
+        for ch in self.surfaces.values_mut() {
+            ch.timeline.invalidate_from(edit_time);
+        }
+        if let Some(coupled) = &mut self.coupled {
+            coupled.invalidate_from(edit_time);
+        }
+    }
+
+    /// Deterministically sample the rigid-body state at observer time `obs_at` (with optional
+    /// non-monotone [`TimeWarp`] velocity pullback).
+    pub fn rigid_state_warped(
+        &mut self,
+        obs_at: Time,
+        warp: Option<&TimeWarp>,
+    ) -> Option<WorldState> {
+        let rigid = self.rigid.as_mut()?;
+        Some(match warp {
+            Some(w) => rigid.state_at_warped(obs_at, w),
+            None => rigid.state_at(obs_at),
+        })
+    }
+
+    /// Ensure surface `id` has received all rigid-body obstacles up to `world_at`, then return
+    /// its deterministic [`SurfaceState`] and spec reference.
+    pub fn sample_surface(&mut self, id: &str, world_at: Time) -> Option<SurfaceState> {
+        self.sync_surface_obstacles(id, world_at);
+        let ch = self.surfaces.get_mut(id)?;
+        Some(ch.timeline.state_at(world_at))
+    }
+
+    /// Sample surface `id` together with its spec and active obstacles at `world_at` (ensuring at
+    /// least the first tick's obstacles are populated for pre-motion readings).
+    pub fn sample_surface_with_obstacles(
+        &mut self,
+        id: &str,
+        world_at: Time,
+    ) -> Option<(SurfaceState, Vec<SurfaceObstacle>)> {
+        let spawn = self.surfaces.get(id)?.timeline.spawn_flicks();
+        let first = Time::from_flicks(spawn.saturating_add(1));
+        self.sync_surface_obstacles(id, world_at.max(first));
+        let ch = self.surfaces.get_mut(id)?;
+        let state = ch.timeline.state_at(world_at);
+        let obstacles = ch
+            .timeline
+            .obstacles_at(state.step.saturating_sub(1))
+            .iter()
+            .filter(|o| o.active)
+            .cloned()
+            .collect();
+        Some((state, obstacles))
+    }
+
+    /// Read the [`SurfaceMeshSpec`] of a registered deformable surface channel.
+    pub fn surface_spec(&self, id: &str) -> Option<&SurfaceMeshSpec> {
+        self.surfaces.get(id).map(|ch| ch.timeline.spec())
+    }
+
+    /// Feed rigid-body poses from the unified rigid timeline into surface `id`'s streamed
+    /// obstacle table up to `world_at`.
+    fn sync_surface_obstacles(&mut self, id: &str, world_at: Time) {
+        let (Some(rigid), Some(ch)) = (self.rigid.as_mut(), self.surfaces.get_mut(id)) else {
+            return;
+        };
+        let Some((rows, shift)) = ch.rigid_to_surface else {
+            return;
+        };
+        let spawn = ch.timeline.spawn_flicks();
+        let rel = world_at.flicks().saturating_sub(spawn);
+        if rel <= 0 {
+            return;
+        }
+        let step_flicks = crate::world::DEFAULT_STEP_FLICKS;
+        let ticks = rel / step_flicks + i64::from(rel % step_flicks != 0);
+        let margin = ch.contact_margin;
+        while (ch.timeline.obstacle_ticks() as i64) < ticks {
+            let end = spawn + (ch.timeline.obstacle_ticks() as i64 + 1) * step_flicks;
+            let bodies = rigid.state_at(Time::from_flicks(end)).bodies;
+            let obs = bodies_to_surface_obstacles(&bodies, end, &rows, &shift, margin);
+            if ch.timeline.push_obstacles(obs).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Collect solver-emitted contact/friction impulses up to `duration` from the single cached
+    /// rigid timeline without rebuilding a duplicate simulation.
+    pub fn impulses_up_to(&mut self, duration: Time) -> Vec<crate::arena::ArenaImpulseEvent> {
+        match self.rigid.as_mut() {
+            Some(rigid) => rigid.impulses_up_to(duration),
+            None => Vec::new(),
+        }
+    }
+
+    /// Sample the optional two-way [`crate::coupling::CoupledMultiphysicsWorld`] at `at`.
+    pub fn coupled_state_at(
+        &mut self,
+        at: Time,
+    ) -> Option<crate::coupling::CoupledMultiphysicsWorld> {
+        self.coupled.as_mut().map(|c| c.state_at(at).1)
+    }
+
+    /// Synchronize and return the unified 6-buffer OpenCL/GPU-ready [`crate::arena::WorldArena`]
+    /// snapshot at world time `at`.
+    pub fn arena_at(&mut self, at: Time) -> &crate::arena::WorldArena {
+        if let Some(coupled_tl) = self.coupled.as_mut() {
+            let dt = coupled_tl.dt_seconds();
+            let (step, world) = coupled_tl.state_at(at);
+            self.arena
+                .sync_from_coupled(&world, dt, step as u32, at.seconds());
+        } else if let Some(rigid_tl) = self.rigid.as_mut() {
+            let dt = rigid_tl.spec().dt_seconds();
+            let state = rigid_tl.state_at(at);
+            self.arena
+                .sync_from_world(rigid_tl.spec(), &state, dt, at.seconds());
+        } else {
+            self.arena.bodies.clear();
+            self.arena.nodes.clear();
+            self.arena.scene_geo.clear();
+            self.arena.obs_out.events.clear();
+            self.arena.refresh_header(0.0, [0.0; 3], 0, at.seconds());
+        }
+        // Append any standalone surface channels into the arena's unified NodeSoA.
+        if !self.surfaces.is_empty() {
+            let mut ids: Vec<String> = self.surfaces.keys().cloned().collect();
+            ids.sort();
+            let base_entity = (self.arena.bodies.len() as u32) + 1;
+            for (si, id) in ids.iter().enumerate() {
+                if let Some(state) = self.sample_surface(id, at)
+                    && let Some(ch) = self.surfaces.get(id)
+                {
+                    let spec = ch.timeline.spec();
+                    let mass = spec.operator().mass();
+                    let eid = base_entity + si as u32;
+                    for (vi, (&p, &v)) in state
+                        .positions
+                        .iter()
+                        .zip(state.velocities.iter())
+                        .enumerate()
+                    {
+                        let m = if spec.pinned.get(vi).copied().unwrap_or(false) {
+                            0.0
+                        } else {
+                            mass.get(vi).copied().unwrap_or(1.0) as f32
+                        };
+                        self.arena
+                            .nodes
+                            .pos_mass
+                            .push([p[0] as f32, p[1] as f32, p[2] as f32, m]);
+                        self.arena.nodes.vel_param.push([
+                            v[0] as f32,
+                            v[1] as f32,
+                            v[2] as f32,
+                            0.0,
+                        ]);
+                        self.arena.nodes.aux_frame.push([0.0; 4]);
+                        self.arena.nodes.kind_owner.push([
+                            crate::arena::NodeKind::ClothVertex as u32,
+                            eid,
+                            si as u32,
+                            vi as u32,
+                        ]);
+                    }
+                }
+            }
+            self.arena.header.node_count = self.arena.nodes.len() as u32;
+        }
+        &self.arena
+    }
+
+    /// Look up an existing shared [`MultiphysicsTimeline`] by Merkle `digest` or construct and
+    /// cache one. Bounded LRU-style eviction keeps resident memory bounded while allowing
+    /// compositor scrubbing, `.kpb2` cue passes, Foley, and 4D acoustics to share one simulation.
+    pub fn shared_or_insert<F>(digest: u64, build: F) -> Arc<std::sync::Mutex<MultiphysicsTimeline>>
+    where
+        F: FnOnce() -> MultiphysicsTimeline,
+    {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        const MAX_SHARED_TIMELINES: usize = 16;
+        struct SharedCache {
+            entries: HashMap<u64, Arc<Mutex<MultiphysicsTimeline>>>,
+            order: VecDeque<u64>,
+        }
+        static CACHE: OnceLock<Mutex<SharedCache>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(SharedCache {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            })
+        });
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.entries.get(&digest) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(Mutex::new(build()));
+        while guard.entries.len() >= MAX_SHARED_TIMELINES {
+            if let Some(evict) = guard.order.pop_front() {
+                guard.entries.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        guard.entries.insert(digest, Arc::clone(&created));
+        guard.order.push_back(digest);
+        created
+    }
+}
+
+fn bodies_to_surface_obstacles(
+    bodies: &[crate::world::RigidBody],
+    flicks: i64,
+    rows: &[[f64; 3]; 3],
+    shift: &[f64; 3],
+    margin: f64,
+) -> Vec<SurfaceObstacle> {
+    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    bodies
+        .iter()
+        .map(|body| {
+            let (rot, trans) = if matches!(body.collider, Collider::Plane { .. }) {
+                (*rows, *shift)
+            } else {
+                let basis = body.pose.rot.to_basis();
+                (
+                    [0, 1, 2].map(|r| [0, 1, 2].map(|c| dot3(rows[r], basis[c]))),
+                    [0, 1, 2].map(|r| dot3(rows[r], body.pose.trans) + shift[r]),
+                )
+            };
+            SurfaceObstacle {
+                collider: body.collider.clone(),
+                rot,
+                trans,
+                friction: body.friction.max(0.0),
+                margin,
+                active: body.is_active_at(flicks),
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1176,5 +1633,82 @@ mod tests {
                 proptest::prop_assert!((mid[axis] - 0.5 * (lo[axis] + hi[axis])).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn multiphysics_timeline_shares_merkle_cache_and_syncs_world_arena() {
+        use crate::rod::{CosseratRod, CosseratRodConfig};
+        use crate::world::RigidBody;
+
+        let mut rigid_spec = WorldSpec::default();
+        rigid_spec
+            .bodies
+            .push(RigidBody::static_plane([0.0, 1.0, 0.0], 0.0));
+        rigid_spec.bodies.push(RigidBody::dynamic_sphere(
+            [0.0, 1.5, 0.0],
+            [0.0; 3],
+            0.25,
+            1.0,
+        ));
+
+        let (pos, tris) = mini_sheet(2, 2);
+        let mut cloth_spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        cloth_spec.pinned[0] = true;
+        let cloth_init = cloth_spec.initial_state();
+        let cloth_tl = SurfaceTimeline::try_new(cloth_spec, cloth_init, 0, 4, 16)
+            .unwrap()
+            .with_streamed_obstacles();
+
+        let mut coupled = crate::coupling::CoupledMultiphysicsWorld::default();
+        coupled.rods.push(CosseratRod::straight(
+            [0.0, 1.0, 0.0],
+            [0.5, 1.0, 0.0],
+            4,
+            CosseratRodConfig::default(),
+        ));
+
+        let digest = 0x5068_6173_6536_0001u64;
+        let shared_a = MultiphysicsTimeline::shared_or_insert(digest, || {
+            let mut tl = MultiphysicsTimeline::new(digest)
+                .with_rigid(rigid_spec.clone(), 4, 16)
+                .with_coupled_world(coupled, DEFAULT_STEP_FLICKS, 4, 16);
+            tl.add_surface(
+                "flag",
+                CoupledSurfaceChannel {
+                    timeline: cloth_tl,
+                    rigid_to_surface: Some((
+                        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                        [0.0; 3],
+                    )),
+                    contact_margin: 0.005,
+                },
+            );
+            tl
+        });
+        let shared_b = MultiphysicsTimeline::shared_or_insert(digest, || {
+            panic!("Merkle cache hit must reuse the existing MultiphysicsTimeline")
+        });
+        assert!(Arc::ptr_eq(&shared_a, &shared_b));
+
+        let t1 = Time::from_flicks(DEFAULT_STEP_FLICKS * 8);
+        let t2 = Time::from_flicks(DEFAULT_STEP_FLICKS * 16);
+        let (rigid_t2, cloth_t2, steps_after_first) = {
+            let mut tl = shared_a.lock().unwrap();
+            let r2 = tl.rigid_state_warped(t2, None).unwrap();
+            let c2 = tl.sample_surface("flag", t2).unwrap();
+            let arena = tl.arena_at(t1);
+            // Coupled rod (5 nodes) + cloth (4 vertices) = 9 unified nodes
+            assert_eq!(arena.header.node_count, 9);
+            (r2, c2, tl.total_replay_steps())
+        };
+
+        // Second consumer reading the same cached time incurs zero extra replay steps and gets
+        // bit-identical state.
+        let mut tl_b = shared_b.lock().unwrap();
+        let rigid_t2_again = tl_b.rigid_state_warped(t2, None).unwrap();
+        let cloth_t2_again = tl_b.sample_surface("flag", t2).unwrap();
+        assert_eq!(rigid_t2.bodies[1].pose, rigid_t2_again.bodies[1].pose);
+        assert_eq!(cloth_t2.positions, cloth_t2_again.positions);
+        assert_eq!(tl_b.total_replay_steps(), steps_after_first);
     }
 }

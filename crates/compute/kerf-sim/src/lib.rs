@@ -47,7 +47,8 @@ pub use articulation::{
 };
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::{
-    SurfaceContactMode, SurfaceStepDrive, SurfaceTimeline, SurfaceVbdHook, WorldTimeline,
+    CoupledSurfaceChannel, MultiphysicsTimeline, SurfaceContactMode, SurfaceFrameTransform,
+    SurfaceStepDrive, SurfaceTimeline, SurfaceVbdHook, WorldTimeline,
 };
 pub use coupling::{
     couple_cloth_with_solids, couple_rod_with_solids, CoupledMultiphysicsWorld, CouplingStepReport,

@@ -1290,6 +1290,14 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
             target: SendTarget::Bus(edit_id(bus)?),
             change: SendChange::Remove(edit_id(to)?),
         },
+        EditOp::BusSendClear {
+            bus,
+            sequence: seq_id,
+        } => Op::SetSend {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            target: SendTarget::Bus(edit_id(bus)?),
+            change: SendChange::Clear,
+        },
         EditOp::TrackFxAdd {
             track,
             fx,
@@ -1349,6 +1357,14 @@ fn lower(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Vec<Op>, R
             sequence: sequence_or_first(project, seq_id)?.id.clone(),
             target: SendTarget::Track(edit_id(track)?),
             change: SendChange::Remove(edit_id(to)?),
+        },
+        EditOp::TrackSendClear {
+            track,
+            sequence: seq_id,
+        } => Op::SetSend {
+            sequence: sequence_or_first(project, seq_id)?.id.clone(),
+            target: SendTarget::Track(edit_id(track)?),
+            change: SendChange::Clear,
         },
         // Outlines and values are checked with the rest of the project.
         EditOp::MaskAdd { .. } => lower_mask_add(project, catalog, op)?,

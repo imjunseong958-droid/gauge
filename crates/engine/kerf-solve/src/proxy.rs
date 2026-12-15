@@ -3169,8 +3169,7 @@ pub fn write_grey_masks_video(masks: &[BinaryMask], fps: u32, out_path: &Path) -
 
 /// Parameters for one-shot zero-model fitting of an authored proxy to a reference ([`auto_block_proxy`]).
 pub struct AutoBlockSpec<'a> {
-    /// Target coarse 3D proxy primitive kind (`"box"`, `"ball"`, `"cylinder"`, or `"sheet"`;
-    /// legacy aliases `"car"`, `"human"`, and `"room"` remain accepted by `proxy_kind_defaults`).
+    /// Target coarse 3D atomic seed kind (`"box"`, `"ball"`, `"cylinder"`, or `"sheet"`).
     pub kind: &'a str,
     /// Clip ID to assign to the emitted proxy clip.
     pub clip_id: &'a str,

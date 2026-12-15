@@ -240,6 +240,12 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<String>,
     },
+    /// Remove all auxiliary sends from a bus.
+    BusSendClear {
+        bus: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
     TrackFxAdd {
         track: String,
         fx: String,
@@ -281,6 +287,12 @@ pub enum EditOp {
     TrackSendRemove {
         track: String,
         to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+    },
+    /// Remove all auxiliary sends from a sound track.
+    TrackSendClear {
+        track: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<String>,
     },

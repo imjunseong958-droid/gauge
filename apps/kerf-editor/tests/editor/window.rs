@@ -742,6 +742,7 @@ fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
             "Safe Zones",
             "Cue Pass",
             "Interactions",
+            "Inspector",
             "Viewer Pass",
             "Viewer Zoom",
             "Keyboard"

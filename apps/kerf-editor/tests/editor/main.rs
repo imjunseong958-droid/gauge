@@ -2,6 +2,7 @@
 
 mod chat;
 mod components;
+mod inspector;
 mod keys;
 mod launcher;
 mod layers;

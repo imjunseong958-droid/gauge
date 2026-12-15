@@ -40,7 +40,9 @@ pub fn global_oracle_registry() -> OracleRegistry {
     let guard = global_registry_slot()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.clone().unwrap_or_else(OracleRegistry::zero_model)
+    guard.clone().unwrap_or_else(|| {
+        OracleRegistry::zero_model().with_physics(Arc::new(crate::LbfgsPhysicsOptimizer::default()))
+    })
 }
 
 /// Snapshot of active oracle descriptors for provenance, telemetry, and agent inspection.
@@ -132,6 +134,44 @@ impl OracleRegistry {
             audio: self.audio.descriptor(),
             music: self.music.as_ref().map(|m| m.descriptor()),
         }
+    }
+
+    /// Stable 64-bit digest of the active oracle manifest for cache-key soundness.
+    pub fn manifest_digest(&self) -> u64 {
+        self.manifest().digest()
+    }
+}
+
+impl OracleManifest {
+    /// Deterministic 64-bit FNV-1a digest over all active oracle descriptors so swapping any
+    /// physics, audio, render, or music solver immediately invalidates derived caches.
+    pub fn digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mut feed_desc = |tag: u8, opt: Option<&OracleDescriptor>| {
+            feed(&[tag]);
+            match opt {
+                Some(d) => {
+                    feed(&[1]);
+                    feed(&(d.id.len() as u64).to_le_bytes());
+                    feed(d.id.as_bytes());
+                    feed(&(d.version.len() as u64).to_le_bytes());
+                    feed(d.version.as_bytes());
+                    feed(&[d.kind as u8, u8::from(d.deterministic)]);
+                }
+                None => feed(&[0]),
+            }
+        };
+        feed_desc(1, Some(&self.physics));
+        feed_desc(2, self.render.as_ref());
+        feed_desc(3, Some(&self.audio));
+        feed_desc(4, self.music.as_ref());
+        h
     }
 }
 

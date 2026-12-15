@@ -34,12 +34,25 @@ pub(crate) struct Mixer {
     cursor: i64,
 }
 
+/// Tail margin (10 s) retained before seek position when windowing playback audio.
+const PLAYBACK_WINDOW_MARGIN: i64 = 10 * SAMPLE_RATE as i64;
+
 impl Mixer {
     /// Mix `program` from `at` seconds of it on.
     pub fn new(program: Option<&Program>, at: f64) -> Self {
-        let cursor = Time::from_seconds(at.max(0.0)).map_or(0, kerf_audio::sample_of);
+        let clamped_at = at.max(0.0);
+        let at_time = Time::from_seconds(clamped_at).unwrap_or(Time::ZERO);
+        let cursor = kerf_audio::sample_of(at_time);
         Self {
-            mixer: program.map(|program| kerf_audio::Mixer::new(program, media(), cursor)),
+            mixer: program.map(|program| {
+                if cursor > PLAYBACK_WINDOW_MARGIN {
+                    let (windowed, _, _) =
+                        program.window(at_time, program.duration(), PLAYBACK_WINDOW_MARGIN);
+                    kerf_audio::Mixer::new(&windowed, media(), cursor)
+                } else {
+                    kerf_audio::Mixer::new(program, media(), cursor)
+                }
+            }),
             cursor,
         }
     }
@@ -63,9 +76,10 @@ impl Mixer {
 /// The sound of the program `plan` is of with only the audio tracks `solo` of
 /// its program sequence heard, for monitoring: the others are muted in a
 /// copy, so a solo mixes exactly as a render of those tracks would, nested
-/// sequences and all, and the project itself never changes. A track muted
-/// in the project stays muted. `None` when no id in `solo` names an audio
-/// track of the program sequence, and the whole mix plays.
+/// sequences, live foley, 4D BVH acoustics, and `TimeWarp` included, and the
+/// project itself never changes. A track muted in the project stays muted.
+/// `None` when no id in `solo` names an audio track of the program sequence,
+/// and the whole mix plays.
 pub(crate) fn soloed_sounds(plan: &CompiledWorldsheet, solo: &[Id]) -> Option<Option<Program>> {
     let project = plan.project();
     let sequence = plan.sequence();
@@ -87,16 +101,20 @@ pub(crate) fn soloed_sounds(plan: &CompiledWorldsheet, solo: &[Id]) -> Option<Op
             track.muted = true;
         }
     }
-    Some(
-        Program::new_in_dir(
-            &soloed,
-            plan.catalog(),
-            Some(sequence.id.as_str()),
-            plan.base_dir(),
-        )
-        .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
-        .ok(),
+    let compiled = CompiledWorldsheet::compile_in_dir(
+        &soloed,
+        plan.catalog(),
+        Some(sequence.id.as_str()),
+        plan.base_dir(),
     )
+    .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
+    .ok();
+    Some(compiled.and_then(|ws| {
+        ws.sound()
+            .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
+            .ok()
+            .cloned()
+    }))
 }
 
 /// Media files' sound, as the mixer reads it while it plays: each read as it is needed.

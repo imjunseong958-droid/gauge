@@ -715,13 +715,14 @@ impl KerfMcpRouter {
         )?;
         let sound = entry.path("sound.wav");
         if !entry.is_complete(&["sound.wav"]) {
-            kerf_engine::render::render_sound_with_catalog(
+            kerf_engine::render::render_sound_in_dir(
                 &resolved,
                 &catalog,
                 Some(sequence.id.as_str()),
                 Some((from, to)),
                 kerf_engine::TRANSCRIPTION_SAMPLE_RATE,
                 &sound,
+                Some(self.dir.as_path()),
                 &self.cancel,
             )
             .map_err(engine_error)?;

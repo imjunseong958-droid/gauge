@@ -32,14 +32,16 @@ pub use preview::{
 };
 
 pub use timeline::{
-    preview_plan, preview_plan_for, preview_plan_for_with_catalog, preview_plan_of, CaptionCue,
-    ClipKind, PlaybackClip, PlaybackSource, PlaybackTimeline,
+    preview_plan, preview_plan_for, preview_plan_for_with_catalog,
+    preview_plan_for_with_catalog_in_dir, preview_plan_of, CaptionCue, ClipKind, PlaybackClip,
+    PlaybackSource, PlaybackTimeline,
 };
 
 use audio::{AudioRuntime, LevelTap};
 use decoder::{DecodedVideoFrame, VideoDecoder};
 use drawn::Drawn;
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -425,10 +427,11 @@ impl PlaybackSession {
         config: PlaybackConfig,
     ) -> Result<Self, PlaybackError> {
         // The program is compiled once, for its sound and for its pictures.
-        let timeline = PlaybackTimeline::compiled(
+        let timeline = PlaybackTimeline::compiled_in_dir(
             &project,
             config.resolved_catalog(),
             config.sequence.as_deref(),
+            config.base_dir.clone(),
         )?;
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
         let event_queue_capacity = config.event_queue_capacity.max(8);
@@ -598,6 +601,8 @@ pub struct PlaybackConfig {
     pub drawers: Drawers,
     /// Project-scoped catalog (with project-local looks) used to expand and draw this session.
     pub catalog: Option<Arc<kerf_model::Catalog>>,
+    /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars.
+    pub base_dir: Option<PathBuf>,
 }
 
 impl Default for PlaybackConfig {
@@ -613,6 +618,7 @@ impl Default for PlaybackConfig {
             sequence: None,
             drawers: Drawers::default(),
             catalog: None,
+            base_dir: None,
         }
     }
 }
@@ -675,6 +681,12 @@ impl PlaybackConfig {
     /// Use an explicit project-scoped [`Catalog`] for look expansion and effect lookup.
     pub fn with_catalog(mut self, catalog: Arc<kerf_model::Catalog>) -> Self {
         self.catalog = Some(catalog);
+        self
+    }
+
+    /// Resolve relative audio/MIDI/patch/foley sidecars against `base_dir`.
+    pub fn with_base_dir(mut self, base_dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(base_dir.into());
         self
     }
 
@@ -861,10 +873,11 @@ impl Worker {
                 if let Some(catalog) = catalog {
                     self.config.catalog = Some(catalog);
                 }
-                match PlaybackTimeline::compiled(
+                match PlaybackTimeline::compiled_in_dir(
                     &project,
                     self.config.resolved_catalog(),
                     self.config.sequence.as_deref(),
+                    self.config.base_dir.clone(),
                 ) {
                     Ok(timeline) => {
                         self.accept_open(request_id);

@@ -13,6 +13,10 @@ pub struct SpatialAudioSource {
     pub velocity: [f64; 3],
     pub gain: f32,
     pub directivity: f32,
+    /// Optional fundamental frequency (Hz) for zero-model deterministic synthesis when no dry PCM
+    /// buffer is attached for this source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq_hz: Option<f64>,
 }
 
 /// Request to synthesize or spatialize one acoustic audio block at `time_secs`.

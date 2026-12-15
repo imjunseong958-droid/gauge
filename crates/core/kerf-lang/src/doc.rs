@@ -836,9 +836,6 @@ impl Parser<'_> {
     }
 
     fn warp_line(&mut self, s: usize, line: &Line) -> Step {
-        if self.project.sequences[s].warp.is_some() {
-            return Err(line.error(1, "a sequence has one warp"));
-        }
         let clock = Clock::of_sequence(&self.project.sequences[s]);
         let mut fields = Fields::new(line)?;
         let kind = match fields.positional().get(1) {
@@ -957,7 +954,10 @@ impl Parser<'_> {
                 ));
             }
         };
-        self.project.sequences[s].warp = Some(warp);
+        self.project.sequences[s].warp = match self.project.sequences[s].warp.take() {
+            None => Some(warp),
+            Some(prev) => Some(prev.then(warp)),
+        };
         Ok(())
     }
 
@@ -2521,41 +2521,48 @@ fn print_warp_time(clock: &Clock, time: Time) -> String {
 }
 
 fn print_warp(out: &mut String, clock: &Clock, warp: &TimeWarp) {
-    let TimeWarp::Piecewise {
-        knots,
-        before_rate,
-        after_rate,
-    } = warp
-    else {
-        return;
-    };
-    if knots.is_empty() {
-        return;
-    }
-    out.push_str("  warp knots={");
-    for (idx, knot) in knots.iter().enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    match warp {
+        TimeWarp::Identity => {}
+        TimeWarp::Composed { inner, outer } => {
+            print_warp(out, clock, inner);
+            print_warp(out, clock, outer);
         }
-        let obs = print_warp_time(clock, knot.obs);
-        let world = print_warp_time(clock, knot.world);
-        let suffix = match knot.interp {
-            WarpInterp::Linear => "",
-            WarpInterp::Hold => "@hold",
-            WarpInterp::QuadEaseIn => "@ease_in",
-            WarpInterp::QuadEaseOut => "@ease_out",
-            WarpInterp::Smoothstep => "@smoothstep",
-        };
-        write!(out, "{obs}->{world}{suffix}").expect("writing to a String cannot fail");
+        TimeWarp::Piecewise {
+            knots,
+            before_rate,
+            after_rate,
+        } => {
+            if knots.is_empty() {
+                return;
+            }
+            out.push_str("  warp knots={");
+            for (idx, knot) in knots.iter().enumerate() {
+                if idx > 0 {
+                    out.push(' ');
+                }
+                let obs = print_warp_time(clock, knot.obs);
+                let world = print_warp_time(clock, knot.world);
+                let suffix = match knot.interp {
+                    WarpInterp::Linear => "",
+                    WarpInterp::Hold => "@hold",
+                    WarpInterp::QuadEaseIn => "@ease_in",
+                    WarpInterp::QuadEaseOut => "@ease_out",
+                    WarpInterp::Smoothstep => "@smoothstep",
+                };
+                write!(out, "{obs}->{world}{suffix}").expect("writing to a String cannot fail");
+            }
+            out.push('}');
+            if (*before_rate - 1.0).abs() > 1e-12 {
+                write!(out, " before={}", number(*before_rate))
+                    .expect("writing to a String cannot fail");
+            }
+            if (*after_rate - 1.0).abs() > 1e-12 {
+                write!(out, " after={}", number(*after_rate))
+                    .expect("writing to a String cannot fail");
+            }
+            out.push('\n');
+        }
     }
-    out.push('}');
-    if (*before_rate - 1.0).abs() > 1e-12 {
-        write!(out, " before={}", number(*before_rate)).expect("writing to a String cannot fail");
-    }
-    if (*after_rate - 1.0).abs() > 1e-12 {
-        write!(out, " after={}", number(*after_rate)).expect("writing to a String cannot fail");
-    }
-    out.push('\n');
 }
 
 #[cfg(test)]
@@ -2841,5 +2848,50 @@ sequence s1 rate=24 size=1280x720 audio=48000
     send b1 level=-6
 ";
         assert!(parse_document(cyclic, Catalog::builtin()).is_err());
+    }
+
+    #[test]
+    fn composed_time_warp_round_trips_losslessly() {
+        let mut parsed = parse_document(
+            "kerf 1\nproject name=\"warp_rt\"\nsequence s1 rate=24 size=1280x720 audio=48000\n",
+            Catalog::builtin(),
+        )
+        .expect("parse base doc");
+        let w1 = TimeWarp::bullet_time(
+            Time::from_seconds(1.0).unwrap(),
+            Time::from_seconds(0.5).unwrap(),
+            Time::from_seconds(0.25).unwrap(),
+        )
+        .unwrap();
+        let w2 = TimeWarp::rewind(
+            Time::from_seconds(2.0).unwrap(),
+            Time::from_seconds(0.5).unwrap(),
+            0.5,
+            1.0,
+        )
+        .unwrap();
+        let composed = w1.then(w2);
+        parsed.project.sequences[0].warp = Some(composed.clone());
+
+        let printed = print_document(&parsed.project, Catalog::builtin(), PrintOptions::default());
+        assert!(
+            printed.matches("  warp knots=").count() == 2,
+            "composed warp must emit both warp layers:\n{printed}"
+        );
+        let reparsed = parse_document(&printed, Catalog::builtin())
+            .unwrap_or_else(|e| panic!("reparse composed warp failed:\n{printed}\n{e:?}"));
+        let got = reparsed.project.sequences[0]
+            .warp
+            .as_ref()
+            .expect("reparsed warp present");
+        for step in 0..=20 {
+            let t = step as f64 * 0.15;
+            assert!(
+                (composed.eval_seconds(t) - got.eval_seconds(t)).abs() < 1e-6,
+                "composed warp eval mismatch at t={t}: orig={} reparsed={}",
+                composed.eval_seconds(t),
+                got.eval_seconds(t)
+            );
+        }
     }
 }

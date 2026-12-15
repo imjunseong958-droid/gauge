@@ -41,7 +41,7 @@ pub struct CompiledWorldsheet {
     /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars.
     base_dir: Option<PathBuf>,
     heard: OnceLock<Heard>,
-    pictures: OnceLock<Result<Planned, ComposeError>>,
+    pictures: OnceLock<Result<Arc<Planned>, ComposeError>>,
 }
 
 impl std::fmt::Debug for CompiledWorldsheet {
@@ -103,13 +103,15 @@ impl CompiledWorldsheet {
         let seq_hash = merkle
             .sequence(top.id.as_str())
             .map_or(merkle.root, |s| s.root);
-        let key: (MerkleHash, MerkleHash, MerkleHash) = (
+        let oracle_digest = kerf_oracle::global_oracle_registry().manifest_digest();
+        let key: (MerkleHash, MerkleHash, MerkleHash, u64) = (
             seq_hash,
             catalog_digest(catalog),
             file_stamps_digest_in_dir(project, catalog, base_dir),
+            oracle_digest,
         );
 
-        type CacheKey = (MerkleHash, MerkleHash, MerkleHash);
+        type CacheKey = (MerkleHash, MerkleHash, MerkleHash, u64);
         type CacheEntry = (CacheKey, Arc<CompiledWorldsheet>);
         static CACHE: OnceLock<Mutex<VecDeque<CacheEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(WORLDSHEET_CACHE_CAP)));
@@ -231,87 +233,94 @@ impl CompiledWorldsheet {
         }
     }
 
+    /// Single unified sound compiler reusing `self.pictures()` (one `Planned::new_in_dir` per
+    /// worldsheet) for live physics foley, per-sequence 4D BVH acoustics, automatic `TimeWarp`
+    /// pullback, and `scene_digest` tagging.
+    fn compile_sound_for(
+        &self,
+        seq_id: &str,
+        top_warp_override: Option<&kerf_model::TimeWarp>,
+        lenient: bool,
+    ) -> Heard {
+        let planned = self.pictures_arc().ok();
+        let top_id = self.sequence().id.clone();
+        let (acoustic_provider, scene_digest) = match planned.as_deref() {
+            Some(p) => p.build_acoustic_provider(top_warp_override),
+            None => (None, None),
+        };
+        let foley_planned = planned.clone();
+        let foley_project = Arc::clone(&self.project);
+        let foley_warp_ov = top_warp_override.cloned();
+        let foley_provider = move |req_seq_id: &str, mat: kerf_audio::foley::ModalMaterial| {
+            let Some(p) = foley_planned.as_deref() else {
+                return Vec::new();
+            };
+            let Some(seq) = foley_project.sequence(req_seq_id) else {
+                return Vec::new();
+            };
+            let warp_ov = if req_seq_id == top_id.as_str() {
+                foley_warp_ov.as_ref()
+            } else {
+                None
+            };
+            p.extract_foley_for(req_seq_id, seq.duration(), mat, warp_ov)
+        };
+        if lenient {
+            let (program, left) = kerf_audio::Program::lenient_in_dir_with_providers(
+                &self.project,
+                &self.catalog,
+                Some(seq_id),
+                self.base_dir.as_deref(),
+                Some(&foley_provider),
+                acoustic_provider,
+            )?;
+            Ok((program.with_scene_digest(scene_digest), left))
+        } else {
+            let program = kerf_audio::Program::new_in_dir_with_providers(
+                &self.project,
+                &self.catalog,
+                Some(seq_id),
+                self.base_dir.as_deref(),
+                Some(&foley_provider),
+                acoustic_provider,
+            )?;
+            Ok((program.with_scene_digest(scene_digest), Vec::new()))
+        }
+    }
+
+    pub(crate) fn compile_top_heard_with_warp(
+        &self,
+        warp_override: Option<&kerf_model::TimeWarp>,
+    ) -> Heard {
+        self.compile_sound_for(self.sequence().id.as_str(), warp_override, true)
+    }
+
+    pub(crate) fn compile_nested_heard(&self, seq_id: &str) -> Heard {
+        self.compile_sound_for(seq_id, None, true)
+    }
+
     /// The program's sound as far as the mixer can mix it, and what it leaves out: what effects
-    /// that draw a sound track hear, which a fault elsewhere should not silence.
+    /// that draw a sound track hear, which a fault elsewhere should not silence. Automatically
+    /// pulls back `audio.foley` and `audio.world_mic` through `sequence.warp` when present.
     pub fn heard(
         &self,
     ) -> Result<(&kerf_audio::Program, &[kerf_audio::PlanError]), &kerf_audio::PlanError> {
         self.heard
-            .get_or_init(|| {
-                let project_arc = Arc::clone(&self.project);
-                let catalog_arc = Arc::clone(&self.catalog);
-                let base_dir_owned = self.base_dir.clone();
-                let foley_provider = move |seq_id: &str, mat: kerf_audio::foley::ModalMaterial| {
-                    let Some(seq) = project_arc.sequence(seq_id) else {
-                        return Vec::new();
-                    };
-                    crate::draw::extract_foley_events_for_sequence(
-                        &project_arc,
-                        &catalog_arc,
-                        seq,
-                        base_dir_owned.as_deref(),
-                        mat,
-                    )
-                };
-                let acoustic_provider = crate::draw::build_sequence_acoustic_provider(
-                    &self.project,
-                    &self.catalog,
-                    self.sequence(),
-                    self.base_dir.as_deref(),
-                    None,
-                );
-                kerf_audio::Program::lenient_in_dir_with_providers(
-                    &self.project,
-                    &self.catalog,
-                    Some(self.sequence().id.as_str()),
-                    self.base_dir.as_deref(),
-                    Some(&foley_provider),
-                    acoustic_provider,
-                )
-            })
+            .get_or_init(|| self.compile_sound_for(self.sequence().id.as_str(), None, true))
             .as_ref()
             .map(|(program, left)| (program, left.as_slice()))
     }
 
-    /// Compile the program's sound evaluated through a non-monotone [`kerf_model::TimeWarp`]
-    /// (bullet-time, slow-motion, reverse playback), pulling back both live physics excitations
-    /// (`audio.foley`) and 4D BVH acoustic trajectories (`audio.world_mic`) coherently.
+    /// Compile the program's sound evaluated through an explicit non-monotone
+    /// [`kerf_model::TimeWarp`] override (bullet-time, slow-motion, reverse playback), pulling
+    /// back both live physics excitations (`audio.foley`) and 4D BVH acoustic trajectories
+    /// (`audio.world_mic`) coherently.
     pub fn sound_warped(
         &self,
         warp: &kerf_model::TimeWarp,
     ) -> Result<kerf_audio::Program, kerf_audio::PlanError> {
-        let project_arc = Arc::clone(&self.project);
-        let catalog_arc = Arc::clone(&self.catalog);
-        let base_dir_owned = self.base_dir.clone();
-        let warp_foley = warp.clone();
-        let foley_provider = move |seq_id: &str, mat: kerf_audio::foley::ModalMaterial| {
-            let Some(seq) = project_arc.sequence(seq_id) else {
-                return Vec::new();
-            };
-            crate::draw::extract_foley_events_for_sequence_warped(
-                &project_arc,
-                &catalog_arc,
-                seq,
-                base_dir_owned.as_deref(),
-                mat,
-                Some(&warp_foley),
-            )
-        };
-        let acoustic_provider = crate::draw::build_sequence_acoustic_provider(
-            &self.project,
-            &self.catalog,
-            self.sequence(),
-            self.base_dir.as_deref(),
-            Some(warp.clone()),
-        );
-        kerf_audio::Program::new_in_dir_with_providers(
-            &self.project,
-            &self.catalog,
-            Some(self.sequence().id.as_str()),
-            self.base_dir.as_deref(),
-            Some(&foley_provider),
-            acoustic_provider,
-        )
+        self.compile_sound_for(self.sequence().id.as_str(), Some(warp), false)
+            .map(|(program, _)| program)
     }
 
     /// Whether the compositor can draw the program: why not, where it cannot.
@@ -319,23 +328,26 @@ impl CompiledWorldsheet {
         self.pictures()?.drawable()
     }
 
+    fn pictures_arc(&self) -> Result<Arc<Planned>, ComposeError> {
+        self.pictures
+            .get_or_init(|| {
+                let top = self.sequence();
+                Planned::new(&self.project, &self.catalog, top).map(Arc::new)
+            })
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(Clone::clone)
+    }
+
     /// The program's pictures as they are planned once for every drawing of them.
     pub(crate) fn pictures(&self) -> Result<&Planned, ComposeError> {
         self.pictures
             .get_or_init(|| {
                 let top = self.sequence();
-                let heard = self.heard();
-                crate::draw::silent_to_effects(top, heard.map(|(_, left)| left));
-                let heard = heard.ok().map(|(program, _)| program.clone());
-                Planned::new_in_dir(
-                    &self.project,
-                    &self.catalog,
-                    top,
-                    heard,
-                    self.base_dir.as_deref(),
-                )
+                Planned::new(&self.project, &self.catalog, top).map(Arc::new)
             })
             .as_ref()
+            .map(Arc::as_ref)
             .map_err(Clone::clone)
     }
 
@@ -878,6 +890,29 @@ sequence main rate=24 size=320x180 audio=48000
         assert!(
             rms(&warped_pcm) > 1e-3,
             "warped worldsheet audio must be audible"
+        );
+
+        // 5. `CompiledWorldsheet::heard()` automatically pulls back `sequence.warp` and tags
+        //    distinct `scene_digest` values whenever 3D walls or warp change.
+        assert_ne!(
+            open_ws.sound().unwrap().scene_digest(),
+            walled_ws.sound().unwrap().scene_digest(),
+            "adding/moving a 3D acoustic wall must change Program::scene_digest()"
+        );
+        let mut seq_warped_project = open_ws.project().as_ref().clone();
+        seq_warped_project.sequences[0].warp = Some(warp);
+        let auto_warped_ws =
+            CompiledWorldsheet::compile(&seq_warped_project, Catalog::builtin(), None)
+                .expect("compile sequence with warp");
+        assert_ne!(
+            open_ws.sound().unwrap().scene_digest(),
+            auto_warped_ws.sound().unwrap().scene_digest(),
+            "sequence.warp must automatically be reflected in heard()/sound() scene_digest"
+        );
+        assert_eq!(
+            auto_warped_ws.sound().unwrap().scene_digest(),
+            warped_prog.scene_digest(),
+            "sequence.warp via heard() must match explicit sound_warped()"
         );
     }
 }

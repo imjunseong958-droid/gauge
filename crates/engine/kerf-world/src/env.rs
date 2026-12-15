@@ -1458,6 +1458,7 @@ impl SimEnv {
                     velocity: em.velocity,
                     gain: em.gain.clamp(0.0, 4.0) as f32,
                     directivity: em.directivity.clamp(0.0, 1.0) as f32,
+                    freq_hz: em.freq_hz,
                 },
                 None,
             ));
@@ -1483,6 +1484,7 @@ impl SimEnv {
                     velocity: body.twist.v,
                     gain: (0.15 + 0.35 * speed).min(1.0) as f32,
                     directivity: 0.25,
+                    freq_hz: None,
                 },
                 Some(eid),
             ));
@@ -1500,6 +1502,7 @@ impl SimEnv {
                     velocity: vel,
                     gain: (0.1 + 0.3 * speed).min(1.0) as f32,
                     directivity: 0.2,
+                    freq_hz: None,
                 },
                 Some(ee_eid),
             ));
@@ -1602,18 +1605,17 @@ impl SimEnv {
     ) -> Result<kerf_oracle::AcousticFrame> {
         let req = self.spatial_audio_request(camera_idx, sample_rate, num_samples);
         let ctx = kerf_oracle::OracleContext::default();
-        let default_oracle;
+        let reg = kerf_oracle::global_oracle_registry();
+        let fallback_oracle;
         let active: &dyn kerf_oracle::AudioOracle = match oracle {
             Some(o) => o,
             None => {
-                let mut o = kerf_audio::SpatialFoleyAudioOracle::new();
-                for em in &self.spec.acoustic_emitters {
-                    if let Some(hz) = em.freq_hz {
-                        o = o.with_source_freq(em.id.clone(), hz);
-                    }
+                if reg.audio.descriptor().id != "kerf.zero_model.silent_audio" {
+                    reg.audio.as_ref()
+                } else {
+                    fallback_oracle = kerf_audio::SpatialFoleyAudioOracle::new();
+                    &fallback_oracle
                 }
-                default_oracle = o;
-                &default_oracle
             }
         };
         active

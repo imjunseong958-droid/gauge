@@ -1214,6 +1214,13 @@ pub(in crate::draw) fn build_sequence_physics(
             (cloth_contact_kind == 1).hash(&mut hasher);
             if cloth_contact_kind == 2 {
                 "vbd".hash(&mut hasher);
+                kerf_world::backend::sim_gpu_backend()
+                    .is_some()
+                    .hash(&mut hasher);
+            } else if cloth_contact_kind == 1 {
+                kerf_oracle::global_oracle_registry()
+                    .manifest_digest()
+                    .hash(&mut hasher);
             }
             spawn_flicks.hash(&mut hasher);
             rest_pts.len().hash(&mut hasher);
@@ -1442,6 +1449,7 @@ pub(in crate::draw) struct SequenceAcousticScene {
     pub ground_y: Option<f64>,
     pub body_by_clip: HashMap<String, usize>,
     pub timeline: Option<std::sync::Mutex<WorldTimeline>>,
+    pub scene_digest: u64,
 }
 
 impl SequenceAcousticScene {
@@ -1535,6 +1543,42 @@ impl SequenceAcousticScene {
             }
         }
 
+        let mut hasher = DefaultHasher::new();
+        positions.len().hash(&mut hasher);
+        for p in &positions {
+            for c in p {
+                c.to_bits().hash(&mut hasher);
+            }
+        }
+        triangles.hash(&mut hasher);
+        for mat in &materials {
+            for a in mat.absorption {
+                a.to_bits().hash(&mut hasher);
+            }
+            for t in mat.transmission {
+                t.to_bits().hash(&mut hasher);
+            }
+            mat.scattering.to_bits().hash(&mut hasher);
+        }
+        entity_ids.hash(&mut hasher);
+        ground_y.map(f64::to_bits).hash(&mut hasher);
+        world.spec.bodies.len().hash(&mut hasher);
+        for body in &world.spec.bodies {
+            body.inv_mass.to_bits().hash(&mut hasher);
+            for c in body.pose.trans {
+                c.to_bits().hash(&mut hasher);
+            }
+            for c in [
+                body.pose.rot.w,
+                body.pose.rot.x,
+                body.pose.rot.y,
+                body.pose.rot.z,
+            ] {
+                c.to_bits().hash(&mut hasher);
+            }
+        }
+        let scene_digest = hasher.finish();
+
         let bvh = kerf_geom::bvh::TriangleBvh::build(&positions, &triangles);
         let body_by_clip = world
             .body_by_clip
@@ -1552,6 +1596,7 @@ impl SequenceAcousticScene {
             ground_y,
             body_by_clip,
             timeline,
+            scene_digest,
         }
     }
 

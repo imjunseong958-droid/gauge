@@ -1176,7 +1176,23 @@ pub(crate) fn write(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     decodes.need(program, from, frames);
-    let mut mixer = Mixer::new(program, Arc::new(Media(decodes.clone())), from);
+    let end_sample = from.saturating_add(frames as i64);
+    let total_samples = kerf_audio::sample_of(program.duration());
+    let lookahead = kerf_audio::RATE as i64;
+    let windowed;
+    let active_program = if end_sample.saturating_add(lookahead) < total_samples {
+        windowed = program
+            .window(
+                kerf_model::Time::ZERO,
+                kerf_audio::time_of(end_sample),
+                lookahead,
+            )
+            .0;
+        &windowed
+    } else {
+        program
+    };
+    let mut mixer = Mixer::new(active_program, Arc::new(Media(decodes.clone())), from);
     let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
     let mut block = vec![0.0f32; CHUNK * CHANNELS];
     let mut left = frames as usize;
@@ -1207,13 +1223,32 @@ pub(crate) fn name(
     encoded: &[String],
 ) -> std::result::Result<String, String> {
     let mut hash = Sha256::new();
+    let oracle_digest = kerf_oracle::global_oracle_registry().manifest_digest();
     hash.update(format!(
-        "mixed\n{MIXER}\n{DECODE}\n{program:?}\n{from} {frames}\n{encoded:?}\n{BLOCK} {BEFORE} {}\n",
+        "mixed\n{MIXER}\n{DECODE}\n{program:?}\nscene={:?}\noracle={oracle_digest:016x}\n{from} {frames}\n{encoded:?}\n{BLOCK} {BEFORE} {}\n",
+        program.scene_digest(),
         block_filters(0)
     ));
     for path in program.media() {
         hash.update(identity(path)?);
         hash.update("\n");
+    }
+    for path in program.external_files() {
+        hash.update("sidecar:");
+        hash.update(path.to_string_lossy().as_bytes());
+        match std::fs::metadata(&path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0u128, |d| d.as_nanos());
+                hash.update(format!(":1:{}:{mtime}\n", meta.len()));
+            }
+            Err(_) => {
+                hash.update(":0\n");
+            }
+        }
     }
     Ok(hex::encode(&hash.finalize()[..16]))
 }
@@ -1394,5 +1429,65 @@ mod tests {
         let block = decodes.block(path, &identity, 3).expect("decoded");
         assert_eq!(block.len(), BLOCK as usize * CHANNELS);
         decodes.check().expect("no failure");
+    }
+
+    #[test]
+    fn mixed_cache_name_invalidates_on_scene_digest_and_kerfpatch_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let patch_path = dir.path().join("tone.kerfpatch");
+        std::fs::write(&patch_path, b"{\"version\":1,\"params\":[0.2]}").expect("write v1");
+
+        let doc = format!(
+            concat!(
+                "kerf 1\n",
+                "project name=\"cache_key_check\"\n",
+                "sequence s1 rate=24 size=640x360 audio=48000\n",
+                "  track A1 audio\n",
+                "    fx audio.plugin@1 plugin=\"builtin.tape_channel\" patch=\"{}\" mix=1\n",
+                "    clip c1 gen=audio.sfx@1 at=0f dur=24f\n",
+                "      set kind=impact intensity=0.8\n"
+            ),
+            patch_path.display()
+        );
+        let parsed = kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin()).unwrap();
+        let base_prog = kerf_audio::Program::new_in_dir(
+            &parsed.project,
+            kerf_model::Catalog::builtin(),
+            Some("s1"),
+            Some(dir.path()),
+        )
+        .unwrap();
+
+        let key_v1 = name(&base_prog, 0, 24_000, &[]).unwrap();
+        let key_scene_a = name(
+            &base_prog.clone().with_scene_digest(Some(0x1111)),
+            0,
+            24_000,
+            &[],
+        )
+        .unwrap();
+        let key_scene_b = name(
+            &base_prog.clone().with_scene_digest(Some(0x2222)),
+            0,
+            24_000,
+            &[],
+        )
+        .unwrap();
+        assert_ne!(
+            key_scene_a, key_scene_b,
+            "moving a 3D wall / changing scene_digest must invalidate mixed audio cache key"
+        );
+
+        // Mutate the `.kerfpatch` file length in-place: mixed::name must invalidate immediately.
+        std::fs::write(
+            &patch_path,
+            b"{\"version\":1,\"params\":[0.85, 0.42],\"edited\":true}",
+        )
+        .expect("write v2");
+        let key_v2 = name(&base_prog, 0, 24_000, &[]).unwrap();
+        assert_ne!(
+            key_v1, key_v2,
+            "in-place .kerfpatch edit must invalidate mixed audio cache key"
+        );
     }
 }

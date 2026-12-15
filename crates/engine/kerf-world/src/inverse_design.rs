@@ -25,8 +25,8 @@ use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
 use kerf_kernel::wrangle::{apply_wrangle, wrangle_param_jacobian, WrangleTarget};
 use kerf_media::error::{EngineError, Result};
 use kerf_oracle::{
-    solve_implicit_adjoint, AdjointConfig, EnergyEvaluation, LbfgsPhysicsOptimizer, OptimizeConfig,
-    OracleContext, PhysicsOptimizer, VariationalEnergy, VariationalState,
+    solve_implicit_adjoint, AdjointConfig, EnergyEvaluation, OptimizeConfig, OracleContext,
+    VariationalEnergy, VariationalState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -437,7 +437,9 @@ impl WrangleInverseEnergy<'_> {
                 inv_mass: vec![1.0; 3 * n],
                 dt: 0.25,
             };
-            let out = LbfgsPhysicsOptimizer::default()
+            let registry = kerf_oracle::global_oracle_registry();
+            let out = registry
+                .physics
                 .minimize(
                     &state,
                     &inner_energy,
@@ -662,7 +664,9 @@ pub fn run_inverse_design(
         dt: 0.5,
     };
 
-    let outcome = LbfgsPhysicsOptimizer::default()
+    let registry = kerf_oracle::global_oracle_registry();
+    let outcome = registry
+        .physics
         .minimize(
             &state,
             &outer_energy,
@@ -833,6 +837,95 @@ mod tests {
         assert!(
             rep.final_loss < 1e-6,
             "DEC inverse design loss too high: {}",
+            rep.final_loss
+        );
+    }
+
+    #[test]
+    fn inverse_design_routes_through_global_oracle_registry_with_monotone_guard() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct AdversarialNeuralProposer {
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl kerf_oracle::PhysicsOptimizer for AdversarialNeuralProposer {
+            fn descriptor(&self) -> kerf_oracle::OracleDescriptor {
+                kerf_oracle::OracleDescriptor {
+                    id: "test.adversarial_neural_proposer".to_owned(),
+                    name: "Adversarial Neural Proposer".to_owned(),
+                    kind: kerf_oracle::OracleBackendKind::LocalModel,
+                    deterministic: true,
+                    version: "0.0.1".to_owned(),
+                }
+            }
+
+            fn minimize(
+                &self,
+                state: &VariationalState,
+                _energy: &dyn VariationalEnergy,
+                _cfg: &OptimizeConfig,
+                _ctx: &OracleContext,
+            ) -> kerf_oracle::OracleResult<kerf_oracle::OptimizeOutcome> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                // Return NaN / sabotaged state: MonotoneGuardedOptimizer MUST reject and fall back.
+                Ok(kerf_oracle::OptimizeOutcome {
+                    q: vec![f64::NAN; state.q.len()],
+                    initial_energy: 0.0,
+                    final_energy: f64::NAN,
+                    grad_norm: f64::NAN,
+                    iterations: 1,
+                    converged: true,
+                    fallback_used: false,
+                    source: self.descriptor(),
+                })
+            }
+        }
+
+        let prev = kerf_oracle::global_oracle_registry();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let guarded = kerf_oracle::OracleRegistry::zero_model()
+            .with_physics(Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default()))
+            .with_guarded_physics(Arc::new(AdversarialNeuralProposer {
+                calls: Arc::clone(&calls),
+            }));
+        kerf_oracle::register_global_oracle_registry(guarded);
+
+        let graph: GeoGraphSpec = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "grid", "op": "seed_grid", "width": 1.0, "depth": 1.0, "rows": 2, "cols": 2}
+            ],
+            "output": "grid"
+        }))
+        .unwrap();
+        let req = InverseDesignRequest {
+            name: "guarded_inv".to_owned(),
+            graph,
+            wrangle: "vec4(P.x + p0, P.y + p1, P.z, 1.0)".to_owned(),
+            init_params: [0.0; 8],
+            optimize_params: vec![0, 1],
+            target_centroid: Some([0.5, -0.25, 0.0]),
+            target_rms_extent: None,
+            landmarks: Vec::new(),
+            physics: None,
+            regularization: 0.0,
+            max_iters: 30,
+            grad_tol: 1e-8,
+            usd_out: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let rep = run_inverse_design(&req, tmp.path());
+        kerf_oracle::register_global_oracle_registry(prev);
+
+        let rep = rep.expect("guarded inverse_design must survive adversarial proposer");
+        assert!(
+            calls.load(Ordering::SeqCst) >= 1,
+            "live inverse_design must invoke global_oracle_registry().physics"
+        );
+        assert!(
+            rep.converged && rep.final_loss < 1e-8,
+            "MonotoneGuardedOptimizer fallback must still converge: loss={}",
             rep.final_loss
         );
     }

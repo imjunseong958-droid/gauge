@@ -7,6 +7,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct SequencePlan {
+    pub(super) id: Id,
     pub(super) name: String,
     pub(super) width: u32,
     pub(super) height: u32,

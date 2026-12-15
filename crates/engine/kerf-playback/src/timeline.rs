@@ -258,16 +258,8 @@ impl PlaybackTimeline {
     }
 
     /// The playback plan of `sequence_id` of `project` (the first sequence when `None`, or when
-    /// it names none), compiled once ([`CompiledWorldsheet`]) for its sound and its pictures.
-    pub(crate) fn compiled(
-        project: &Project,
-        catalog: Arc<Catalog>,
-        sequence_id: Option<&str>,
-    ) -> Result<Self, PlaybackError> {
-        Self::compiled_in_dir(project, catalog, sequence_id, None)
-    }
-
-    /// [`Self::compiled`] with an optional project sidecar `base_dir`.
+    /// it names none), compiled once ([`CompiledWorldsheet`]) for its sound and its pictures,
+    /// resolving relative sidecars against `base_dir` when set.
     pub(crate) fn compiled_in_dir(
         project: &Project,
         catalog: Arc<Catalog>,
@@ -602,7 +594,18 @@ pub fn preview_plan_for_with_catalog(
     catalog: &Catalog,
     sequence_id: Option<&str>,
 ) -> PreviewPlan {
-    match CompiledWorldsheet::compile(project, catalog, sequence_id) {
+    preview_plan_for_with_catalog_in_dir(project, catalog, sequence_id, None)
+}
+
+/// [`preview_plan_for_with_catalog`] resolving relative audio/MIDI/patch/foley sidecars against
+/// `base_dir` when provided.
+pub fn preview_plan_for_with_catalog_in_dir(
+    project: &Project,
+    catalog: &Catalog,
+    sequence_id: Option<&str>,
+    base_dir: Option<&std::path::Path>,
+) -> PreviewPlan {
+    match CompiledWorldsheet::compile_in_dir(project, catalog, sequence_id, base_dir) {
         Ok(compiled) => preview_plan_of(&compiled),
         Err(ProgramError::Invalid(message) | ProgramError::Unsupported { what: message, .. }) => {
             plan(

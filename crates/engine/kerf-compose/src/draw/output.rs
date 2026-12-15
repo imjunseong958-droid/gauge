@@ -867,7 +867,17 @@ impl Drawing {
             .hash(hash);
         if let Some(digest) = plan.physics_digest {
             digest.hash(hash);
+            kerf_oracle::global_oracle_registry()
+                .manifest_digest()
+                .hash(hash);
             at.flicks().hash(hash);
+        }
+        if let Some(warp) = plan.warp.as_ref() {
+            1u8.hash(hash);
+            warp.eval(at).flicks().hash(hash);
+            warp.rate_at(at).to_bits().hash(hash);
+        } else {
+            0u8.hash(hash);
         }
         if let Some(digest) = plan.audio_digest {
             digest.hash(hash);

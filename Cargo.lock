@@ -3928,6 +3928,7 @@ dependencies = [
 name = "kerf-layers"
 version = "0.1.8"
 dependencies = [
+ "proc-macro2",
  "toml 1.2.3+spec-1.1.0",
 ]
 

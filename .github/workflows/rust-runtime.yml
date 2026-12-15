@@ -417,6 +417,39 @@ jobs:
       - name: Lint workspace
         run: cargo clippy --workspace $EDITOR_EXCLUDES --all-targets --no-deps -- -D warnings
 
+  # How the crates are built, held to tools/kerf-layers/architecture.lock: a
+  # crate naming another, code reaching a part of another crate it never did,
+  # a new module, a file past 800 lines grown. Only kerf-layers is built, so
+  # this says so in a minute or two, long before the test shards that run the
+  # same check among theirs. On a pull request, what the lock itself gained
+  # and lost against its base goes to the run's summary, for whoever reviews.
+  architecture:
+    needs: changes
+    if: ${{ needs.changes.outputs.workspace == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      # A pull request's merge and that merge's parents, the first of which is
+      # its base.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Check the layers and the architecture lock
+        run: cargo test --locked -p kerf-layers
+      - name: Say what the lock gained and lost
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        run: |
+          if git show HEAD^1:tools/kerf-layers/architecture.lock > "$RUNNER_TEMP/base.lock" 2>/dev/null; then
+            {
+              echo '### Architecture lock'
+              echo '```'
+              cargo run --locked -q -p kerf-layers -- since "$RUNNER_TEMP/base.lock"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   # What deny.toml holds the unified workspace's dependencies to: none with a
   # known vulnerability or a withdrawn release, each under a license it names,
   # all from crates.io.
@@ -746,6 +779,7 @@ jobs:
       - linux-slow-2
       - linux-python
       - linux-lint
+      - architecture
       - deny
       - linux-editor
       - windows-runtime
@@ -772,6 +806,7 @@ jobs:
               and ."linux-slow-2".result == want(.changes.outputs.workspace)
               and ."linux-python".result == want(.changes.outputs.python)
               and ."linux-lint".result == want(.changes.outputs.workspace)
+              and .architecture.result == want(.changes.outputs.workspace)
               and ."windows-runtime".result == want(.changes.outputs.workspace)
               and ."windows-lint".result == want(.changes.outputs.workspace)
               and ."macos-runtime".result == want(.changes.outputs.workspace)

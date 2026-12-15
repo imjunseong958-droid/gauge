@@ -48,6 +48,32 @@
     Keep the formulation self-contained and abstract (omit secrets, customer data, and unnecessary proprietary internals), and cite the issue URL in your reply or PR. If `gh issue create` is refused (some cloud agent sessions allow only the REST API), send the same title and body with `gh api repos/{owner}/{repo}/issues -f title="<title>" -F body=@-`. If no issue can be created, include the formatted entry and command in your reply or PR instead of a repo file.
 <!-- END lim_agent -->
 
+## Architecture lock
+
+`tools/kerf-layers/architecture.lock` holds how the crates under `crates/` and the thin apps
+are built: which crate names which, which modules of another crate its code reaches, which
+modules of an engine crate name each other, every source file, and how long the files past
+800 lines are. The tree and the lock say the same or CI fails. Check before you push, in
+seconds and with nothing else built:
+
+```bash
+cargo run -q -p kerf-layers
+```
+
+1. A feature goes where its kind already lives. Before adding a module, a cache, a registry,
+   a reader or writer of a format, or a second function that answers a question the engine
+   already answers, find the one that exists and extend it. The engine's backends and oracles
+   are installed in `kerf_engine::init_unified_backends()` and nowhere else.
+2. Where the tree has less than the lock (a module gone, a long file shorter), run
+   `cargo run -q -p kerf-layers -- tighten` and commit the lock with the change.
+3. Where the tree has more, the check names each thing and why it matters. Undo what the task
+   did not set out to add. Only what the task itself is to add is taken, one line at a time,
+   with `cargo run -q -p kerf-layers -- accept '<line>'`, and every line taken is listed in
+   your reply or PR. Never edit the lock by hand, and never take a line to get a pass: that is
+   weakening a check.
+4. A file past 800 lines does not grow: move a part of it into a module under it, or take
+   out as much as you add.
+
 ## Editor
 
 `apps/kerf-editor` and `apps/kerf-editor/crates/*` are members of the root Cargo workspace,

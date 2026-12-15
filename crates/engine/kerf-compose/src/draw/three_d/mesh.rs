@@ -1227,6 +1227,10 @@ fn evaluate_procedural_geo(
             param_overrides,
         };
         if kerf_world::backend::sim_gpu_backend().is_none() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "from before kerf-engine installed the backends: a compositor in a process that never called init_unified_backends, as this crate's own tests are, still evaluates geometry on the GPU"
+            )]
             kerf_world::backend::register_sim_gpu_backend(crate::sim_gpu::wgpu_sim_backend());
         }
         let eval = kerf_world::geo_graph::eval_geo_graph_with_context(&spec, &ctx).ok()?;

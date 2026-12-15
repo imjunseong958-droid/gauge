@@ -842,6 +842,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "swaps the process's oracles for an adversarial proposer and puts them back, which is what this tests the solve against"
+    )]
     fn inverse_design_routes_through_global_oracle_registry_with_monotone_guard() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;

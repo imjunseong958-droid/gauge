@@ -110,6 +110,7 @@ class EnvProp:
     friction: float = 0.5
     restitution: float = 0.2
     entity_id: int = 0
+    acoustic_material: str = "concrete"
 
     def to_spec(self) -> dict[str, Any]:
         if self.radius is not None:
@@ -126,7 +127,32 @@ class EnvProp:
             "color": _vec3(self.color),
             "friction": float(self.friction),
             "restitution": float(self.restitution),
+            "acoustic_material": str(self.acoustic_material),
         }
+
+
+@dataclass(frozen=True)
+class EnvAcousticEmitter:
+    """3D acoustic emitter placed in a `KerfEnv` (evaluated through shared `TriangleBvh` acoustics)."""
+
+    id: str
+    position: Vec3
+    velocity: Vec3 = (0.0, 0.0, 0.0)
+    gain: float = 0.85
+    directivity: float = 0.0
+    freq_hz: float | None = None
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "id": str(self.id),
+            "position": _vec3(self.position),
+            "velocity": _vec3(self.velocity),
+            "gain": float(self.gain),
+            "directivity": float(self.directivity),
+        }
+        if self.freq_hz is not None:
+            spec["freq_hz"] = float(self.freq_hz)
+        return spec
 
 
 @dataclass
@@ -213,6 +239,7 @@ class KerfEnv:
         rods: Sequence[dict[str, Any]] = (),
         field_wrangle: str | None = None,
         field_params: Sequence[float] | None = None,
+        acoustic_emitters: Sequence[EnvAcousticEmitter] = (),
         render_aovs: bool = False,
         use_worker: bool = True,
     ) -> KerfEnv:
@@ -262,6 +289,8 @@ class KerfEnv:
             padded = [float(v) for v in field_params][:8]
             padded.extend([0.0] * (8 - len(padded)))
             spec["field_params"] = padded
+        if acoustic_emitters:
+            spec["acoustic_emitters"] = [e.to_spec() for e in acoustic_emitters]
         return cls(env_spec=spec, render_aovs=render_aovs, use_worker=use_worker)
 
     def build_rollout_request(self, actions: Sequence[Sequence[float]]) -> dict[str, Any]:

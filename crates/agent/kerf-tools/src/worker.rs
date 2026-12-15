@@ -2284,6 +2284,7 @@ fn handle_env_spatial_audio(mut params: Map<String, Value>) -> Result<Value, Mcp
             format!("unknown env_id `{env_id}`"),
         )
     })?;
+    let transfers = env.solve_acoustic_transfers(camera_idx);
     let frame = env
         .render_spatial_audio(camera_idx, sample_rate, num_samples, None)
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
@@ -2311,6 +2312,7 @@ fn handle_env_spatial_audio(mut params: Map<String, Value>) -> Result<Value, Mcp
         "peak": peak,
         "rms": rms,
         "source": frame.source.id,
+        "transfers": transfers,
         "samples_f32": frame.interleaved_f32,
     }))
 }

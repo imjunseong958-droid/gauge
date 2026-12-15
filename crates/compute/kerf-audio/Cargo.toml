@@ -8,6 +8,7 @@ description = "A program's sound mixed in Rust: sample-accurate envelopes, the a
 
 [dependencies]
 base64.workspace = true
+kerf-geom = { path = "../../core/kerf-geom" }
 kerf-kernel = { path = "../kerf-kernel" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-model = { path = "../../core/kerf-model" }

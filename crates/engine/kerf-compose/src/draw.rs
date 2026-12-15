@@ -132,13 +132,90 @@ pub(crate) fn extract_foley_events_for_sequence(
     base_dir: Option<&std::path::Path>,
     material: kerf_audio::foley::ModalMaterial,
 ) -> Vec<kerf_audio::foley::FoleyEvent> {
+    extract_foley_events_for_sequence_warped(project, catalog, sequence, base_dir, material, None)
+}
+
+/// [`extract_foley_events_for_sequence`] extracting rigid impacts, stick-slip friction, and cloth
+/// rustle excitations, optionally remapped through a non-monotone [`kerf_model::TimeWarp`].
+pub(crate) fn extract_foley_events_for_sequence_warped(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: &Sequence,
+    base_dir: Option<&std::path::Path>,
+    material: kerf_audio::foley::ModalMaterial,
+    warp: Option<&kerf_model::TimeWarp>,
+) -> Vec<kerf_audio::foley::FoleyEvent> {
     let Ok(planned) = Planned::new_in_dir(project, catalog, sequence, None, base_dir) else {
         return Vec::new();
     };
-    let Some(world) = planned.world_spec() else {
-        return Vec::new();
+    let obs_duration = sequence.duration();
+    // Compute world-time horizon needed to cover the observer window under `warp`.
+    let world_duration = match warp {
+        Some(w) => {
+            let mut max_w = obs_duration.max(Time::ZERO);
+            let samples = 64usize;
+            for k in 0..=samples {
+                let frac = (k as f64) / (samples as f64);
+                let obs_t = Time::from_flicks((obs_duration.flicks() as f64 * frac).round() as i64);
+                max_w = max_w.max(w.eval(obs_t));
+            }
+            max_w
+        }
+        None => obs_duration,
     };
-    three_d::physics::extract_sequence_foley_events(&world, sequence.duration(), material)
+
+    let mut events = Vec::new();
+    if let Some(world) = planned.world_spec() {
+        events.extend(three_d::physics::extract_sequence_foley_events(
+            &world,
+            world_duration,
+            material,
+        ));
+    }
+    if let Some(phys_arc) = planned.sequences.first().and_then(|s| s.physics.as_ref()) {
+        let mut phys = phys_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        events.extend(three_d::physics::extract_cloth_foley_events(
+            &mut phys,
+            world_duration,
+        ));
+    }
+    events.sort_by_key(|ev| ev.time().flicks());
+    match warp {
+        Some(w) => kerf_audio::warp_foley_events(&events, w, obs_duration),
+        None => events,
+    }
+}
+
+/// Build an [`kerf_audio::AcousticTransferProvider`] backed by the sequence's shared 3D
+/// [`kerf_geom::bvh::TriangleBvh`] and optional [`kerf_model::TimeWarp`] for `audio.world_mic`.
+pub(crate) fn build_sequence_acoustic_provider(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: &Sequence,
+    base_dir: Option<&std::path::Path>,
+    warp: Option<kerf_model::TimeWarp>,
+) -> Option<Arc<kerf_audio::AcousticTransferProvider>> {
+    let planned = Planned::new_in_dir(project, catalog, sequence, None, base_dir).ok()?;
+    let world = planned.world_spec()?;
+    let acoustic_scene = Arc::new(three_d::physics::SequenceAcousticScene::from_world(&world));
+    let provider: Arc<kerf_audio::AcousticTransferProvider> = Arc::new(
+        move |_seq_id: &str,
+              emitter_ref: &str,
+              obs_at: Time,
+              emitter_hint: &kerf_geom::acoustics::AcousticEmitter,
+              listener_hint: &kerf_geom::acoustics::AcousticListener| {
+            acoustic_scene.solve_transfer(
+                emitter_ref,
+                obs_at,
+                emitter_hint,
+                listener_hint,
+                warp.as_ref(),
+            )
+        },
+    );
+    Some(provider)
 }
 
 /// A program's pictures as they are planned once ([`Builder`]), for every drawing of it: its

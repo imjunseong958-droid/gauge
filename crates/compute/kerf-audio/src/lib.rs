@@ -34,6 +34,7 @@ pub mod plugin_bridge;
 mod program;
 pub mod sfx;
 mod source;
+pub mod spatial;
 pub mod spatial_oracle;
 mod stretch;
 pub mod studio;
@@ -56,8 +57,9 @@ pub use daw::{
     PreparedPluginPool, TrackMixSummary,
 };
 pub use foley::{
-    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
-    FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
+    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley,
+    synthesize_foley_spatial, warp_foley_events, CustomModalImpact, FoleyEvent, FoleyListener,
+    ModalMaterial, ModalMode,
 };
 pub use midi::{
     decode_smf, decode_smf_tracks, encode_smf, midi_pitch_f64_to_hz, midi_pitch_to_hz,
@@ -80,8 +82,14 @@ pub use plugin_bridge::{
 pub use program::{PhysicsFoleyProvider, PlanError, Program};
 pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 pub use source::{Decoded, Library, Reader};
+pub use spatial::{
+    AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
+};
 pub use spatial_oracle::SpatialFoleyAudioOracle;
-pub use studio::{run_studio_request, AudioStudioRequest, ContactSheetCandidateSpec, FxStageSpec};
+pub use studio::{
+    run_studio_request, AcousticWallSpec, AudioStudioRequest, ContactSheetCandidateSpec,
+    FxStageSpec,
+};
 
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;

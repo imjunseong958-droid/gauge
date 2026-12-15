@@ -1286,13 +1286,15 @@ pub(in crate::draw) fn build_sequence_physics(
     Some((PhysicsWorld { rigid, surfaces }, hasher.finish()))
 }
 
-/// Extract time-ordered 3D contact impulse [`kerf_audio::foley::FoleyEvent`]s directly from a
-/// sequence's rigid-body [`SequenceWorldSpec`] over `[0, duration]`.
+/// Extract time-ordered 3D contact impulse and stick-slip friction [`kerf_audio::foley::FoleyEvent`]s
+/// directly from a sequence's rigid-body [`SequenceWorldSpec`] over `[0, duration]`.
 ///
 /// Compares each dynamic body's linear velocity change across fixed 120 Hz physics ticks against
-/// expected free-fall acceleration (`gravity * dt`), emitting a spatially localized modal impact
-/// whenever a sharp collision impulse exceeds threshold (with a short per-body refractory window
-/// to avoid resting micro-jitter spam).
+/// expected free-fall acceleration (`gravity * dt`), emitting:
+/// - [`kerf_audio::foley::FoleyEvent::Impact`] whenever a sharp collision impulse exceeds threshold
+///   (with a short per-body refractory window to avoid resting micro-jitter spam), and
+/// - [`kerf_audio::foley::FoleyEvent::Friction`] whenever a supported body slides tangentially
+///   across a static surface with sustained slip speed.
 pub fn extract_sequence_foley_events(
     world: &SequenceWorldSpec,
     duration: Time,
@@ -1307,12 +1309,15 @@ pub fn extract_sequence_foley_events(
     let dt = Time::from_flicks(step_flicks).seconds();
     let g = world.spec.gravity;
     let refractory_ticks: i64 = (0.04 / dt).round().max(1.0) as i64;
+    let friction_stride: i64 = (0.06 / dt).round().max(1.0) as i64;
     const MIN_CONTACT_DV: f64 = 0.25;
+    const MIN_SLIP_SPEED: f64 = 0.12;
 
     let mut timeline = WorldTimeline::new(world.spec.clone(), 12, 64);
     let mut prev_state = timeline.state_at(Time::ZERO);
     let n_bodies = prev_state.bodies.len();
     let mut last_hit_tick = vec![-refractory_ticks - 1; n_bodies];
+    let mut last_fric_tick = vec![-friction_stride - 1; n_bodies];
     let mut events = Vec::new();
 
     for tick in 1..=total_ticks {
@@ -1328,7 +1333,7 @@ pub fn extract_sequence_foley_events(
             if !cur.is_active_at(t.flicks()) || !prev.is_active_at((tick - 1) * step_flicks) {
                 continue;
             }
-            if cur.inv_mass <= 0.0 || tick - last_hit_tick[body_idx] < refractory_ticks {
+            if cur.inv_mass <= 0.0 {
                 continue;
             }
             let damp = (1.0 - cur.linear_damping * dt).clamp(0.0, 1.0);
@@ -1343,22 +1348,255 @@ pub fn extract_sequence_foley_events(
                 cur.twist.v[2] - pred[2],
             ];
             let dv_mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
-            if dv_mag >= MIN_CONTACT_DV && dv_mag.is_finite() {
-                let mass = 1.0 / cur.inv_mass;
+            let acoustic_pos = [cur.pose.trans[0], -cur.pose.trans[1], cur.pose.trans[2]];
+            let mass = 1.0 / cur.inv_mass;
+
+            if dv_mag >= MIN_CONTACT_DV
+                && dv_mag.is_finite()
+                && tick - last_hit_tick[body_idx] >= refractory_ticks
+            {
                 let impulse = (mass * dv_mag * 8.0).clamp(1.0, 200.0);
                 let pitch_scale = (1.0 / mass.cbrt().clamp(0.4, 2.5)).clamp(0.4, 2.5);
                 events.push(kerf_audio::foley::FoleyEvent::Impact {
                     time: t,
                     impulse,
                     // Map sequence Y-down into acoustic 3D space (Y-up).
-                    position: [cur.pose.trans[0], -cur.pose.trans[1], cur.pose.trans[2]],
+                    position: acoustic_pos,
                     material,
                     pitch_scale,
                 });
                 last_hit_tick[body_idx] = tick;
+            } else if dv_mag >= 0.015
+                && dv_mag.is_finite()
+                && cur.friction > 0.02
+                && tick - last_fric_tick[body_idx] >= friction_stride
+            {
+                // Sustained contact support + tangential sliding -> stick-slip friction excitation.
+                let tang_speed =
+                    (cur.twist.v[0] * cur.twist.v[0] + cur.twist.v[2] * cur.twist.v[2]).sqrt();
+                if tang_speed >= MIN_SLIP_SPEED && tang_speed.is_finite() {
+                    let normal_force = (mass * dv_mag / dt.max(1e-4)).clamp(0.5, 500.0);
+                    events.push(kerf_audio::foley::FoleyEvent::Friction {
+                        time: t,
+                        duration_sec: (friction_stride as f64 * dt).clamp(0.02, 0.2),
+                        normal_force,
+                        slip_speed: tang_speed,
+                        position: acoustic_pos,
+                        material,
+                    });
+                    last_fric_tick[body_idx] = tick;
+                }
             }
         }
         prev_state = cur_state;
     }
     events
+}
+
+/// Extract [`kerf_audio::foley::FoleyEvent::ClothRustle`] excitations from all `physics=cloth`
+/// surfaces in `physics` over `[0, duration]` on the exact `Flicks` timeline.
+pub(in crate::draw) fn extract_cloth_foley_events(
+    physics: &mut PhysicsWorld,
+    duration: Time,
+) -> Vec<kerf_audio::foley::FoleyEvent> {
+    if physics.surfaces.is_empty() {
+        return Vec::new();
+    }
+    let dur_sec = duration.seconds().clamp(0.0, 600.0);
+    let dt = 1.0 / 24.0;
+    let steps = (dur_sec / dt).ceil() as usize;
+    let mut events = Vec::new();
+    let clip_ids: Vec<Id> = physics.surfaces.keys().cloned().collect();
+    for clip_id in clip_ids {
+        for s in 1..=steps {
+            let t_sec = (s as f64) * dt;
+            let Some(t) = Time::from_seconds(t_sec) else {
+                continue;
+            };
+            let Some(reading) = physics.cloth_reading(clip_id.as_str(), t) else {
+                continue;
+            };
+            if reading.speed >= 0.15 && reading.speed.is_finite() {
+                events.push(kerf_audio::foley::FoleyEvent::ClothRustle {
+                    time: t,
+                    duration_sec: dt,
+                    speed: reading.speed,
+                    area_strain: reading.stretch.clamp(0.0, 1.0),
+                    // Map sequence Y-down into acoustic 3D space (Y-up).
+                    position: [reading.center[0], -reading.center[1], reading.center[2]],
+                    softness: 0.45,
+                });
+            }
+        }
+    }
+    events
+}
+
+/// Shared 3D sequence acoustic BVH (built from the sequence's static 3D physics colliders in Y-up
+/// acoustic coordinates) + dynamic body pose sampler for `audio.world_mic`.
+pub(in crate::draw) struct SequenceAcousticScene {
+    pub bvh: kerf_geom::bvh::TriangleBvh,
+    pub normals: Vec<[f64; 3]>,
+    pub materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
+    pub entity_ids: Vec<u32>,
+    pub ground_y: Option<f64>,
+    pub body_by_clip: HashMap<String, usize>,
+    pub timeline: Option<std::sync::Mutex<WorldTimeline>>,
+}
+
+impl SequenceAcousticScene {
+    /// Build an acoustic BVH scene directly from a sequence's [`SequenceWorldSpec`].
+    pub(in crate::draw) fn from_world(world: &SequenceWorldSpec) -> Self {
+        let mut positions: Vec<[f64; 3]> = Vec::new();
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        let mut normals: Vec<[f64; 3]> = Vec::new();
+        let mut materials: Vec<kerf_geom::acoustics::AcousticMaterial> = Vec::new();
+        let mut entity_ids: Vec<u32> = Vec::new();
+        let mut ground_y: Option<f64> = None;
+
+        for (bi, body) in world.spec.bodies.iter().enumerate() {
+            // Static colliders act as acoustic occluders / walls / reflectors.
+            if body.inv_mass > 0.0 {
+                continue;
+            }
+            let eid = (bi as u32) + 1;
+            let mat = kerf_geom::acoustics::AcousticMaterial::CONCRETE;
+            match &body.collider {
+                kerf_sim::Collider::Plane { normal, offset } => {
+                    if normal[1].abs() > 0.85 {
+                        // Horizontal floor plane in Y-down -> Y-up acoustic space.
+                        let y_down = (*offset) / normal[1];
+                        ground_y = Some(-y_down);
+                    }
+                }
+                kerf_sim::Collider::Box { half_extents } => {
+                    if let Ok(mesh) = kerf_geom::sop::seed_box(
+                        [
+                            2.0 * half_extents[0].max(1e-3),
+                            2.0 * half_extents[1].max(1e-3),
+                            2.0 * half_extents[2].max(1e-3),
+                        ],
+                        [1, 1, 1],
+                    ) {
+                        let base = positions.len() as u32;
+                        for &p in &mesh.positions {
+                            let wp = body.pose.apply_point(p);
+                            positions.push([wp[0], -wp[1], wp[2]]);
+                        }
+                        for tri in mesh.triangulate_point_indices() {
+                            let p0 = positions[base as usize + tri[0] as usize];
+                            let p1 = positions[base as usize + tri[1] as usize];
+                            let p2 = positions[base as usize + tri[2] as usize];
+                            let n = unit(cross(minus(p1, p0), minus(p2, p0)));
+                            triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
+                            normals.push(n);
+                            materials.push(mat);
+                            entity_ids.push(eid);
+                        }
+                    }
+                }
+                kerf_sim::Collider::Sphere { radius } => {
+                    let r = (*radius).max(1e-3);
+                    if let Ok(mesh) = kerf_geom::sop::seed_box([2.0 * r; 3], [1, 1, 1]) {
+                        let base = positions.len() as u32;
+                        for &p in &mesh.positions {
+                            let wp = body.pose.apply_point(p);
+                            positions.push([wp[0], -wp[1], wp[2]]);
+                        }
+                        for tri in mesh.triangulate_point_indices() {
+                            let p0 = positions[base as usize + tri[0] as usize];
+                            let p1 = positions[base as usize + tri[1] as usize];
+                            let p2 = positions[base as usize + tri[2] as usize];
+                            let n = unit(cross(minus(p1, p0), minus(p2, p0)));
+                            triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
+                            normals.push(n);
+                            materials.push(mat);
+                            entity_ids.push(eid);
+                        }
+                    }
+                }
+                kerf_sim::Collider::TriangleMesh(mesh_col) => {
+                    for tri in mesh_col.triangles() {
+                        let base = positions.len() as u32;
+                        let p0 = [tri[0][0], -tri[0][1], tri[0][2]];
+                        let p1 = [tri[1][0], -tri[1][1], tri[1][2]];
+                        let p2 = [tri[2][0], -tri[2][1], tri[2][2]];
+                        let n = unit(cross(minus(p1, p0), minus(p2, p0)));
+                        positions.extend_from_slice(&[p0, p1, p2]);
+                        triangles.push([base, base + 1, base + 2]);
+                        normals.push(n);
+                        materials.push(mat);
+                        entity_ids.push(eid);
+                    }
+                }
+            }
+        }
+
+        let bvh = kerf_geom::bvh::TriangleBvh::build(&positions, &triangles);
+        let body_by_clip = world
+            .body_by_clip
+            .iter()
+            .map(|(k, &v)| (k.as_str().to_owned(), v))
+            .collect();
+        let timeline = (!world.dynamic_clips.is_empty())
+            .then(|| std::sync::Mutex::new(WorldTimeline::new(world.spec.clone(), 12, 64)));
+
+        Self {
+            bvh,
+            normals,
+            materials,
+            entity_ids,
+            ground_y,
+            body_by_clip,
+            timeline,
+        }
+    }
+
+    /// Solve [`kerf_geom::acoustics::AcousticTransfer`] for `emitter_ref` at observer time `obs_at`
+    /// through an optional [`kerf_model::TimeWarp`] (pulling back kinematics by $\dot{\omega}$).
+    pub(in crate::draw) fn solve_transfer(
+        &self,
+        emitter_ref: &str,
+        obs_at: Time,
+        emitter_hint: &kerf_geom::acoustics::AcousticEmitter,
+        listener_hint: &kerf_geom::acoustics::AcousticListener,
+        warp: Option<&kerf_model::TimeWarp>,
+    ) -> kerf_geom::acoustics::AcousticTransfer {
+        let mut emitter = emitter_hint.clone();
+        if !emitter_ref.is_empty()
+            && let Some(&body_idx) = self.body_by_clip.get(emitter_ref)
+            && let Some(tl_mutex) = &self.timeline
+        {
+            let mut tl = tl_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = match warp {
+                Some(w) => tl.state_at_warped(obs_at, w),
+                None => tl.state_at(obs_at),
+            };
+            if let Some(body) = state.bodies.get(body_idx) {
+                emitter.position = [body.pose.trans[0], -body.pose.trans[1], body.pose.trans[2]];
+                emitter.velocity = [body.twist.v[0], -body.twist.v[1], body.twist.v[2]];
+                emitter.entity_id = Some((body_idx as u32) + 1);
+            }
+        } else if let Some(w) = warp {
+            // Pull back user-authored emitter velocity by instantaneous time-warp rate.
+            let rate = w.rate_at(obs_at);
+            emitter.velocity = [
+                emitter.velocity[0] * rate,
+                emitter.velocity[1] * rate,
+                emitter.velocity[2] * rate,
+            ];
+        }
+
+        let mut scene = kerf_geom::acoustics::AcousticScene::new(&self.bvh, &self.normals);
+        if !self.materials.is_empty() {
+            scene.tri_materials = Some(&self.materials);
+        }
+        if !self.entity_ids.is_empty() {
+            scene.tri_entity_ids = Some(&self.entity_ids);
+        }
+        scene.ground_y = self.ground_y;
+        kerf_geom::acoustics::solve_acoustic_transfer(&scene, &emitter, listener_hint)
+    }
 }

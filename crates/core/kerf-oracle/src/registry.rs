@@ -212,7 +212,10 @@ mod tests {
                     sample_rate: 48_000,
                     num_samples: 128,
                     listener_pose: Se3::IDENTITY,
+                    listener_velocity: [0.0; 3],
                     sources: Vec::new(),
+                    transfers: Vec::new(),
+                    dry_signals: Vec::new(),
                 },
                 &ctx,
             )

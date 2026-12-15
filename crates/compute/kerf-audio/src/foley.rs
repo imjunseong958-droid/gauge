@@ -151,11 +151,15 @@ impl ModalMaterial {
     }
 }
 
-/// Physics-timestamped acoustic event synthesized by [`synthesize_foley`].
+/// Physics-timestamped acoustic excitation event synthesized by [`synthesize_foley`] or
+/// [`synthesize_foley_spatial`].
+///
+/// Unifies rigid-body impacts, fracture breaks, stick-slip sliding friction, cloth rustle, and
+/// fluid/MPM turbulence splashes on a single exact `Flicks` timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FoleyEvent {
-    /// Instantaneous impact or fracture crack excited by impulse magnitude `impulse` (N·s).
+    /// Instantaneous impact excited by impulse magnitude `impulse` (N·s).
     Impact {
         #[serde(with = "time_secs_serde")]
         time: Time,
@@ -163,11 +167,24 @@ pub enum FoleyEvent {
         #[serde(default)]
         position: [f64; 3],
         material: ModalMaterial,
-        /// Optional pitch multiplier (e.g. smaller fracture shards ring higher).
+        /// Optional pitch multiplier (e.g. smaller bodies ring higher).
         #[serde(default = "default_pitch_scale")]
         pitch_scale: f64,
     },
-    /// Continuous scraping / sliding friction burst over `duration_sec`.
+    /// Brittle fracture crack (from `BreakEvent`) with staggered micro-shard transients + modal ring.
+    Fracture {
+        #[serde(with = "time_secs_serde")]
+        time: Time,
+        impulse: f64,
+        #[serde(default = "default_shard_count")]
+        shard_count: u32,
+        #[serde(default)]
+        position: [f64; 3],
+        material: ModalMaterial,
+        #[serde(default = "default_pitch_scale")]
+        pitch_scale: f64,
+    },
+    /// Continuous scraping / stick-slip sliding friction burst over `duration_sec`.
     Friction {
         #[serde(with = "time_secs_serde")]
         time: Time,
@@ -178,10 +195,119 @@ pub enum FoleyEvent {
         position: [f64; 3],
         material: ModalMaterial,
     },
+    /// Cloth brushing / aerodynamic flutter excitation driven by surface velocity and strain.
+    ClothRustle {
+        #[serde(with = "time_secs_serde")]
+        time: Time,
+        duration_sec: f64,
+        speed: f64,
+        area_strain: f64,
+        #[serde(default)]
+        position: [f64; 3],
+        /// Fabric softness in `[0, 1]` (`0` = crisp canvas/nylon, `1` = soft wool/silk).
+        #[serde(default = "default_softness")]
+        softness: f64,
+    },
+    /// Fluid / MPM turbulence & bubble-splash excitation (Minnaert bubble pings + turbulent wash).
+    FluidTurbulence {
+        #[serde(with = "time_secs_serde")]
+        time: Time,
+        duration_sec: f64,
+        kinetic_energy: f64,
+        splash_rate: f64,
+        #[serde(default)]
+        position: [f64; 3],
+        /// Fluid viscosity factor in `[0, 1]` (`0` = crisp water, `1` = thick mud/snow).
+        #[serde(default)]
+        viscosity: f64,
+    },
 }
 
 fn default_pitch_scale() -> f64 {
     1.0
+}
+
+fn default_shard_count() -> u32 {
+    3
+}
+
+fn default_softness() -> f64 {
+    0.45
+}
+
+impl FoleyEvent {
+    /// Exact `Flicks` timestamp of this physical excitation.
+    #[inline]
+    pub const fn time(self) -> Time {
+        match self {
+            Self::Impact { time, .. }
+            | Self::Fracture { time, .. }
+            | Self::Friction { time, .. }
+            | Self::ClothRustle { time, .. }
+            | Self::FluidTurbulence { time, .. } => time,
+        }
+    }
+
+    /// 3D world position of this physical excitation.
+    #[inline]
+    pub const fn position(self) -> [f64; 3] {
+        match self {
+            Self::Impact { position, .. }
+            | Self::Fracture { position, .. }
+            | Self::Friction { position, .. }
+            | Self::ClothRustle { position, .. }
+            | Self::FluidTurbulence { position, .. } => position,
+        }
+    }
+
+    /// Return a copy of this event placed at `new_time`.
+    #[inline]
+    pub const fn with_time(mut self, new_time: Time) -> Self {
+        match &mut self {
+            Self::Impact { time, .. }
+            | Self::Fracture { time, .. }
+            | Self::Friction { time, .. }
+            | Self::ClothRustle { time, .. }
+            | Self::FluidTurbulence { time, .. } => *time = new_time,
+        }
+        self
+    }
+
+    /// Scale event pitch/duration coherently for a non-unit playback rate (`rate_abs > 0`).
+    #[inline]
+    pub fn with_rate_scale(mut self, rate_abs: f64) -> Self {
+        let r = rate_abs.clamp(0.15, 4.0);
+        match &mut self {
+            Self::Impact { pitch_scale, .. } | Self::Fracture { pitch_scale, .. } => {
+                *pitch_scale = (*pitch_scale * r).clamp(0.2, 4.0);
+            }
+            Self::Friction {
+                duration_sec,
+                slip_speed,
+                ..
+            } => {
+                *duration_sec = (*duration_sec / r).clamp(0.005, 4.0);
+                *slip_speed *= r;
+            }
+            Self::ClothRustle {
+                duration_sec,
+                speed,
+                ..
+            } => {
+                *duration_sec = (*duration_sec / r).clamp(0.005, 4.0);
+                *speed *= r;
+            }
+            Self::FluidTurbulence {
+                duration_sec,
+                splash_rate,
+                ..
+            } => {
+                *duration_sec = (*duration_sec / r).clamp(0.005, 4.0);
+                *splash_rate *= r;
+            }
+        }
+        self
+    }
 }
 
 mod time_secs_serde {
@@ -384,6 +510,56 @@ fn render_foley_event(
                 listener,
             )
         }
+        FoleyEvent::Fracture {
+            time,
+            impulse,
+            shard_count,
+            position,
+            material,
+            pitch_scale,
+        } => {
+            let start_sample = sample_of(time).max(0) as usize;
+            let (base_start, mut buf) = render_modal_impact_slice(
+                ModalImpactSpec {
+                    ev_idx,
+                    start_sample,
+                    impulse: impulse.abs().max(0.1),
+                    position,
+                    modes: material.modes(),
+                    pitch_scale: pitch_scale * 1.15,
+                },
+                total_frames,
+                listener,
+            )?;
+            // Overlay staggered brittle micro-shard crack impulses over the first 12 ms.
+            let n_samples = buf.len() / CHANNELS;
+            let shards = shard_count.clamp(1, 12) as usize;
+            let (pan_l, pan_r, atten) = spatial_gains(position, listener);
+            let ref_imp = listener.reference_impulse.max(1e-6);
+            let crack_amp =
+                (impulse.abs() / (impulse.abs() + ref_imp)).clamp(0.0, 1.0) * atten * 0.4;
+            let mut noise_state = (ev_idx as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(0x6c62_272e_07bb_0142);
+            for sh in 0..shards {
+                let offset = (sh * 64).min(n_samples.saturating_sub(1));
+                let len = (192usize).min(n_samples - offset);
+                let mut env = crack_amp / (1.0 + 0.35 * sh as f64);
+                let decay = (-inv_sr / 0.0009).exp();
+                for s in 0..len {
+                    noise_state = noise_state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let white = ((noise_state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+                    let v = (white * env) as f32;
+                    let idx = (offset + s) * CHANNELS;
+                    buf[idx] += v * pan_l as f32;
+                    buf[idx + 1] += v * pan_r as f32;
+                    env *= decay;
+                }
+            }
+            Some((base_start, buf))
+        }
         FoleyEvent::Friction {
             time,
             duration_sec: dur,
@@ -412,7 +588,6 @@ fn render_foley_event(
             let gain_r = (amp * pan_r) as f32;
             let base_freq = material.modes()[0].freq_hz * (0.8 + 0.4 * slip_speed.min(3.0));
 
-            // 2-pole unit-circle phasors eliminate per-sample `sin()` for both envelope & carrier.
             let mut env_ph = ModalPhasor::new(
                 0.5 * f64::from(RATE) / (n_samples.max(1) as f64),
                 0.0,
@@ -440,7 +615,331 @@ fn render_foley_event(
             }
             Some((start_sample, buf))
         }
+        FoleyEvent::ClothRustle {
+            time,
+            duration_sec: dur,
+            speed,
+            area_strain,
+            position,
+            softness,
+        } => {
+            if !speed.is_finite() || speed <= 1e-4 || dur <= 0.0 {
+                return None;
+            }
+            let start_sample = sample_of(time).max(0) as usize;
+            if start_sample >= total_frames {
+                return None;
+            }
+            let n_samples =
+                ((dur * f64::from(RATE)).ceil() as usize).min(total_frames - start_sample);
+            if n_samples == 0 {
+                return None;
+            }
+            let (pan_l, pan_r, atten) = spatial_gains(position, listener);
+            let energy = (speed + 2.5 * area_strain.abs()).max(0.0);
+            let amp = 0.22 * (energy / (energy + 1.5)).clamp(0.0, 1.0) * atten;
+            let gain_l = (amp * pan_l) as f32;
+            let gain_r = (amp * pan_r) as f32;
+            let soft = softness.clamp(0.0, 1.0);
+            // Band-pass cloth rustle: crisp fabrics carry brighter HF air shear; soft fabrics sit warmer.
+            let lp_alpha = (0.35 - 0.22 * soft).clamp(0.08, 0.40);
+            let hp_alpha = 0.92;
+
+            let mut env_ph = ModalPhasor::new(
+                0.5 * f64::from(RATE) / (n_samples.max(1) as f64),
+                0.0,
+                1.0,
+                0.0,
+                inv_sr,
+            );
+            let mut flutter_ph = ModalPhasor::new(
+                (14.0 + 18.0 * speed.min(4.0)).min(90.0),
+                0.0,
+                1.0,
+                0.3,
+                inv_sr,
+            );
+            let mut lp = 0.0;
+            let mut hp_prev_in = 0.0;
+            let mut hp_prev_out = 0.0;
+            let mut noise_state = (ev_idx as u64)
+                .wrapping_mul(0x94d0_49bb_1331_11eb)
+                .wrapping_add(0x2545_f491_4f6c_dd1d);
+            let mut buf = vec![0.0f32; n_samples * CHANNELS];
+            for s in 0..n_samples {
+                let env = env_ph.next_sin().clamp(0.0, 1.0);
+                noise_state = noise_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let white = ((noise_state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+                lp += lp_alpha * (white - lp);
+                let hp = hp_alpha * (hp_prev_out + lp - hp_prev_in);
+                hp_prev_in = lp;
+                hp_prev_out = hp;
+                let flutter = 0.65 + 0.35 * flutter_ph.next_sin().abs();
+                let val = (env * flutter * hp) as f32;
+                let idx = s * CHANNELS;
+                buf[idx] = val * gain_l;
+                buf[idx + 1] = val * gain_r;
+            }
+            Some((start_sample, buf))
+        }
+        FoleyEvent::FluidTurbulence {
+            time,
+            duration_sec: dur,
+            kinetic_energy,
+            splash_rate,
+            position,
+            viscosity,
+        } => {
+            if !kinetic_energy.is_finite() || kinetic_energy <= 1e-5 || dur <= 0.0 {
+                return None;
+            }
+            let start_sample = sample_of(time).max(0) as usize;
+            if start_sample >= total_frames {
+                return None;
+            }
+            let n_samples =
+                ((dur * f64::from(RATE)).ceil() as usize).min(total_frames - start_sample);
+            if n_samples == 0 {
+                return None;
+            }
+            let (pan_l, pan_r, atten) = spatial_gains(position, listener);
+            let energy = (kinetic_energy / (kinetic_energy + 2.0)).clamp(0.0, 1.0);
+            let amp = 0.28 * energy * atten;
+            let gain_l = (amp * pan_l) as f32;
+            let gain_r = (amp * pan_r) as f32;
+            let visc = viscosity.clamp(0.0, 1.0);
+
+            let mut env_ph = ModalPhasor::new(
+                0.5 * f64::from(RATE) / (n_samples.max(1) as f64),
+                0.0,
+                1.0,
+                0.0,
+                inv_sr,
+            );
+            // Minnaert resonant bubble pair (higher & livelier for low-viscosity water).
+            let b1_hz = (580.0 + 420.0 * (1.0 - visc)).clamp(220.0, 1800.0);
+            let b2_hz = (1120.0 + 780.0 * (1.0 - visc)).clamp(400.0, 3200.0);
+            let mut bubble1 = ModalPhasor::new(b1_hz, 24.0 + 20.0 * visc, 0.55, 0.0, inv_sr);
+            let mut bubble2 = ModalPhasor::new(b2_hz, 32.0 + 24.0 * visc, 0.35, 1.1, inv_sr);
+            let retrigger_stride =
+                ((f64::from(RATE) / splash_rate.clamp(2.0, 80.0)).round() as usize).max(128);
+
+            let mut lp = 0.0;
+            let lp_alpha = (0.22 - 0.14 * visc).clamp(0.04, 0.25);
+            let mut noise_state = (ev_idx as u64)
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut buf = vec![0.0f32; n_samples * CHANNELS];
+            for s in 0..n_samples {
+                if s > 0 && s % retrigger_stride == 0 {
+                    let jitter = 0.8 + ((s / retrigger_stride) % 5) as f64 * 0.11;
+                    bubble1 =
+                        ModalPhasor::new(b1_hz * jitter, 28.0 + 20.0 * visc, 0.50, 0.0, inv_sr);
+                    bubble2 =
+                        ModalPhasor::new(b2_hz * jitter, 36.0 + 24.0 * visc, 0.30, 0.7, inv_sr);
+                }
+                let env = env_ph.next_sin().clamp(0.0, 1.0);
+                noise_state = noise_state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let white = ((noise_state >> 33) as f64 / (u32::MAX as f64)) * 2.0 - 1.0;
+                lp += lp_alpha * (white - lp);
+                let bubbles = (1.0 - 0.6 * visc) * (bubble1.next_sin() + bubble2.next_sin());
+                let val = (env * (0.65 * lp + 0.35 * bubbles)) as f32;
+                let idx = s * CHANNELS;
+                buf[idx] = val * gain_l;
+                buf[idx + 1] = val * gain_r;
+            }
+            Some((start_sample, buf))
+        }
     }
+}
+
+/// Remap world-time [`FoleyEvent`]s onto observer time `[0, obs_duration]` through a non-monotone
+/// [`kerf_model::TimeWarp`] (bullet-time freeze plateaus, slow-motion dilation, and reverse
+/// playback).
+///
+/// Uses [`kerf_model::TimeWarp::preimage_in`] and [`kerf_model::TimeWarp::rate_at`] so every world
+/// impact, fracture, friction, cloth, or fluid excitation aligns with the warped visual physics
+/// frame and scales pitch/duration coherently by $|\dot{\omega}|$.
+pub fn warp_foley_events(
+    events: &[FoleyEvent],
+    warp: &kerf_model::TimeWarp,
+    obs_duration: Time,
+) -> Vec<FoleyEvent> {
+    if matches!(warp, kerf_model::TimeWarp::Identity) {
+        return events.to_vec();
+    }
+    let to = obs_duration.max(Time::ZERO);
+    let mut out = Vec::with_capacity(events.len());
+    for &ev in events {
+        for pre in warp.preimage_in(ev.time(), Time::ZERO, to) {
+            match pre {
+                kerf_model::Preimage::Instant(obs_t) => {
+                    if obs_t.flicks() < 0 {
+                        continue;
+                    }
+                    let rate_abs = warp.rate_at(obs_t).abs().clamp(0.15, 4.0);
+                    out.push(ev.with_time(obs_t).with_rate_scale(rate_abs));
+                }
+                kerf_model::Preimage::Interval(t0, _t1) => {
+                    if t0.flicks() < 0 {
+                        continue;
+                    }
+                    // Bullet-time freeze plateau: emit time-dilated cue at plateau onset.
+                    out.push(ev.with_time(t0).with_rate_scale(0.25));
+                }
+            }
+        }
+    }
+    out.sort_by_key(|ev| ev.time().flicks());
+    out
+}
+
+/// Synthesize physics [`FoleyEvent`]s through the full 4D BVH acoustic transfer operator
+/// ($\mathcal{P}_{4\text{D}}$) using [`kerf_geom::acoustics::solve_acoustic_transfer`] and
+/// [`crate::spatial::AcousticTransferNode`].
+///
+/// Excitations occurring behind occluding walls in `scene` are genuinely delayed, attenuated,
+/// low-pass filtered, reflected by early wall bounces, and tailed by Eyring room reverb.
+pub fn synthesize_foley_spatial(
+    events: &[FoleyEvent],
+    duration_sec: f64,
+    scene: &kerf_geom::acoustics::AcousticScene<'_>,
+    listener: kerf_geom::acoustics::AcousticListener,
+) -> Vec<f32> {
+    let total_frames = ((duration_sec.max(0.0) * f64::from(RATE)).ceil() as usize).max(1);
+    let mut out = vec![0.0f32; total_frames * CHANNELS];
+    let dry_listener = FoleyListener {
+        position: [0.0; 3],
+        right: [1.0, 0.0, 0.0],
+        reference_impulse: FoleyListener::default().reference_impulse,
+    };
+
+    for (ev_idx, &ev) in events.iter().enumerate() {
+        let emitter = kerf_geom::acoustics::AcousticEmitter::new(
+            format!("foley_{ev_idx}"),
+            ev.position(),
+            [0.0; 3],
+        );
+        let transfer = kerf_geom::acoustics::solve_acoustic_transfer(scene, &emitter, &listener);
+        // Render dry event centered at origin (so `AcousticTransferNode` owns 100% of distance,
+        // occlusion, Doppler, early reflections, and late reverb).
+        let centered_ev = match ev {
+            FoleyEvent::Impact {
+                time,
+                impulse,
+                material,
+                pitch_scale,
+                ..
+            } => FoleyEvent::Impact {
+                time,
+                impulse,
+                position: [0.0; 3],
+                material,
+                pitch_scale,
+            },
+            FoleyEvent::Fracture {
+                time,
+                impulse,
+                shard_count,
+                material,
+                pitch_scale,
+                ..
+            } => FoleyEvent::Fracture {
+                time,
+                impulse,
+                shard_count,
+                position: [0.0; 3],
+                material,
+                pitch_scale,
+            },
+            FoleyEvent::Friction {
+                time,
+                duration_sec,
+                normal_force,
+                slip_speed,
+                material,
+                ..
+            } => FoleyEvent::Friction {
+                time,
+                duration_sec,
+                normal_force,
+                slip_speed,
+                position: [0.0; 3],
+                material,
+            },
+            FoleyEvent::ClothRustle {
+                time,
+                duration_sec,
+                speed,
+                area_strain,
+                softness,
+                ..
+            } => FoleyEvent::ClothRustle {
+                time,
+                duration_sec,
+                speed,
+                area_strain,
+                position: [0.0; 3],
+                softness,
+            },
+            FoleyEvent::FluidTurbulence {
+                time,
+                duration_sec,
+                kinetic_energy,
+                splash_rate,
+                viscosity,
+                ..
+            } => FoleyEvent::FluidTurbulence {
+                time,
+                duration_sec,
+                kinetic_energy,
+                splash_rate,
+                position: [0.0; 3],
+                viscosity,
+            },
+        };
+        let Some((start_sample, dry_stereo)) =
+            render_foley_event(ev_idx, centered_ev, total_frames, dry_listener)
+        else {
+            continue;
+        };
+        let dry_frames = dry_stereo.len() / CHANNELS;
+        // Include extra tail frames for acoustic delay + reverb decay within `total_frames`.
+        let extra_tail = ((transfer.direct.delay_sec + transfer.late_reverb.rt60_sec.min(1.5))
+            * f64::from(RATE))
+        .ceil() as usize;
+        let run_frames = (dry_frames + extra_tail).min(total_frames.saturating_sub(start_sample));
+        if run_frames == 0 {
+            continue;
+        }
+        let mut node =
+            crate::spatial::AcousticTransferNode::new(crate::spatial::SpatialTransferConfig {
+                sample_rate: RATE,
+                max_delay_sec: (transfer.direct.delay_sec + 0.35).clamp(0.5, 2.0),
+                ..crate::spatial::SpatialTransferConfig::default()
+            });
+        node.set_transfer(&transfer);
+        for i in 0..run_frames {
+            let dry_mono = if i < dry_frames {
+                0.5 * (dry_stereo[2 * i] + dry_stereo[2 * i + 1])
+            } else {
+                0.0
+            };
+            let [l, r] = node.process_sample(dry_mono);
+            let dst = (start_sample + i) * CHANNELS;
+            out[dst] += l;
+            out[dst + 1] += r;
+        }
+    }
+
+    for s in &mut out {
+        *s = s.tanh();
+    }
+    out
 }
 
 /// Synthesize a deterministic 48 kHz interleaved stereo PCM buffer (`len == frames * 2`) of
@@ -632,5 +1131,112 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + pcm.len() * 2);
+    }
+
+    #[test]
+    fn universal_physics_excitations_warp_and_spatial_occlusion_work_end_to_end() {
+        use kerf_geom::acoustics::{AcousticListener, AcousticMaterial, AcousticScene};
+        use kerf_geom::bvh::TriangleBvh;
+        use kerf_geom::lie::Se3;
+        use kerf_model::{TimeWarp, WarpInterp, WarpKnot};
+
+        let events = [
+            FoleyEvent::Fracture {
+                time: Time::from_flicks(FLICKS_PER_SECOND / 10),
+                impulse: 60.0,
+                shard_count: 4,
+                position: [0.0, 0.0, -2.0],
+                material: ModalMaterial::Glass,
+                pitch_scale: 1.0,
+            },
+            FoleyEvent::ClothRustle {
+                time: Time::from_flicks(FLICKS_PER_SECOND / 5),
+                duration_sec: 0.12,
+                speed: 2.2,
+                area_strain: 0.15,
+                position: [-0.5, 0.2, -1.5],
+                softness: 0.35,
+            },
+            FoleyEvent::FluidTurbulence {
+                time: Time::from_flicks(FLICKS_PER_SECOND / 4),
+                duration_sec: 0.15,
+                kinetic_energy: 5.0,
+                splash_rate: 24.0,
+                position: [0.6, 0.0, -1.8],
+                viscosity: 0.15,
+            },
+        ];
+
+        // 1. All excitation kinds synthesize audibly and stay finite.
+        for ev in events {
+            let pcm = synthesize_foley(&[ev], 0.6, FoleyListener::default());
+            let peak = pcm.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+            assert!(
+                peak > 1e-2,
+                "excitation {ev:?} must be audible, peak={peak}"
+            );
+        }
+
+        // 2. TimeWarp (0.5x slow-motion -> reverse) remaps event timestamps & scales pitch/duration.
+        let warp = TimeWarp::piecewise(
+            vec![
+                WarpKnot::new(Time::ZERO, Time::ZERO, WarpInterp::Linear),
+                WarpKnot::new(
+                    Time::from_seconds(1.0).unwrap(),
+                    Time::from_seconds(0.5).unwrap(),
+                    WarpInterp::Linear,
+                ),
+                WarpKnot::new(
+                    Time::from_seconds(2.0).unwrap(),
+                    Time::ZERO,
+                    WarpInterp::Linear,
+                ),
+            ],
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let warped = warp_foley_events(&events[..1], &warp, Time::from_seconds(2.0).unwrap());
+        // World time 0.1s hits both forward leg (obs=0.2s) and reverse leg (obs=1.8s).
+        assert_eq!(warped.len(), 2);
+        assert!((warped[0].time().seconds() - 0.2).abs() < 1e-3);
+        assert!((warped[1].time().seconds() - 1.8).abs() < 1e-3);
+
+        // 3. BVH wall occlusion attenuates spatialized foley compared to clear line of sight.
+        let empty = TriangleBvh::default();
+        let wall_pos = vec![
+            [-4.0, -4.0, 0.0],
+            [4.0, -4.0, 0.0],
+            [4.0, 4.0, 0.0],
+            [-4.0, 4.0, 0.0],
+        ];
+        let wall_tris = vec![[0, 1, 2], [0, 2, 3]];
+        let wall_normals = vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        let wall = TriangleBvh::build(&wall_pos, &wall_tris);
+
+        let listener = AcousticListener::new(Se3::from_translation([0.0, 0.0, 2.0]), [0.0; 3]);
+        let clear_pcm = synthesize_foley_spatial(
+            &events[..1],
+            0.5,
+            &AcousticScene::new(&empty, &[]),
+            listener,
+        );
+        let mut wall_scene = AcousticScene::new(&wall, &wall_normals);
+        wall_scene.default_material = AcousticMaterial::CONCRETE;
+        let occ_pcm = synthesize_foley_spatial(&events[..1], 0.5, &wall_scene, listener);
+
+        let rms = |buf: &[f32]| -> f64 {
+            (buf.iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / buf.len() as f64)
+                .sqrt()
+        };
+        assert!(
+            rms(&occ_pcm) < rms(&clear_pcm) * 0.4,
+            "BVH concrete wall must attenuate spatialized fracture foley: clear={} occ={}",
+            rms(&clear_pcm),
+            rms(&occ_pcm)
+        );
     }
 }

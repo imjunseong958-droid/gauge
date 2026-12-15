@@ -208,8 +208,28 @@ impl Program {
         base_dir: Option<&Path>,
         physics_foley: Option<&PhysicsFoleyProvider>,
     ) -> Result<Self, PlanError> {
+        Self::new_in_dir_with_providers(project, catalog, sequence, base_dir, physics_foley, None)
+    }
+
+    /// [`Self::new_in_dir`] with optional live 3D physics-to-foley and 4D BVH acoustic transfer
+    /// providers.
+    pub fn new_in_dir_with_providers(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+        physics_foley: Option<&PhysicsFoleyProvider>,
+        acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
+    ) -> Result<Self, PlanError> {
         let sequence = first_or(project, sequence)?;
-        let mut planner = Planner::new(project, catalog, None, base_dir, physics_foley);
+        let mut planner = Planner::new(
+            project,
+            catalog,
+            None,
+            base_dir,
+            physics_foley,
+            acoustic_provider,
+        );
         Ok(Self::of(planner.sequence(sequence, None)?.0))
     }
 
@@ -250,8 +270,34 @@ impl Program {
         base_dir: Option<&Path>,
         physics_foley: Option<&PhysicsFoleyProvider>,
     ) -> Result<(Self, Vec<PlanError>), PlanError> {
+        Self::lenient_in_dir_with_providers(
+            project,
+            catalog,
+            sequence,
+            base_dir,
+            physics_foley,
+            None,
+        )
+    }
+
+    /// Lenient variant of [`Self::new_in_dir_with_providers`].
+    pub fn lenient_in_dir_with_providers(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+        physics_foley: Option<&PhysicsFoleyProvider>,
+        acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
+    ) -> Result<(Self, Vec<PlanError>), PlanError> {
         let sequence = first_or(project, sequence)?;
-        let mut planner = Planner::new(project, catalog, Some(Vec::new()), base_dir, physics_foley);
+        let mut planner = Planner::new(
+            project,
+            catalog,
+            Some(Vec::new()),
+            base_dir,
+            physics_foley,
+            acoustic_provider,
+        );
         let (sequence, _) = planner.sequence(sequence, None)?;
         Ok((Self::of(sequence), planner.left.unwrap_or_default()))
     }
@@ -411,6 +457,7 @@ struct Planner<'a> {
     catalog: &'a Catalog,
     base_dir: PathBuf,
     physics_foley: Option<&'a PhysicsFoleyProvider>,
+    acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
     /// The nested sequences being planned, outermost first; not the one planned first, which a
     /// render's graph does not count either.
     nesting: Vec<Id>,
@@ -432,6 +479,7 @@ impl<'a> Planner<'a> {
         left: Option<Vec<PlanError>>,
         base_dir: Option<&Path>,
         physics_foley: Option<&'a PhysicsFoleyProvider>,
+        acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
     ) -> Self {
         Self {
             project,
@@ -440,6 +488,7 @@ impl<'a> Planner<'a> {
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(".")),
             physics_foley,
+            acoustic_provider,
             nesting: Vec::new(),
             planned: HashMap::new(),
             left,
@@ -569,7 +618,13 @@ impl<'a> Planner<'a> {
         for bus in &order {
             let mut effects = Vec::new();
             for effect in bus.effects.iter().filter(|effect| effect.enabled) {
-                match EffectPlan::lower_in_dir(self.catalog, effect, Some(&self.base_dir)) {
+                match EffectPlan::lower_with_acoustic(
+                    self.catalog,
+                    effect,
+                    Some(&self.base_dir),
+                    sequence.id.as_str(),
+                    self.acoustic_provider.clone(),
+                ) {
                     Some(plan) => effects.push(plan),
                     None => {
                         let what = format!("effect `{}` on sound", effect.fx);
@@ -627,7 +682,13 @@ impl<'a> Planner<'a> {
             voices.sort_by_key(|voice| voice.lo);
             let mut track_effects = Vec::new();
             for effect in track.effects.iter().filter(|effect| effect.enabled) {
-                match EffectPlan::lower_in_dir(self.catalog, effect, Some(&self.base_dir)) {
+                match EffectPlan::lower_with_acoustic(
+                    self.catalog,
+                    effect,
+                    Some(&self.base_dir),
+                    sequence.id.as_str(),
+                    self.acoustic_provider.clone(),
+                ) {
                     Some(plan) => track_effects.push(plan),
                     None => {
                         let what = format!("effect `{}` on sound", effect.fx);
@@ -1072,7 +1133,13 @@ impl<'a> Planner<'a> {
         };
         let mut effects = Vec::new();
         for effect in clip.effects.iter().filter(|effect| effect.enabled) {
-            match EffectPlan::lower_in_dir(self.catalog, effect, Some(&self.base_dir)) {
+            match EffectPlan::lower_with_acoustic(
+                self.catalog,
+                effect,
+                Some(&self.base_dir),
+                sequence.id.as_str(),
+                self.acoustic_provider.clone(),
+            ) {
                 Some(plan) => effects.push(plan),
                 None => {
                     let what = format!("effect `{}` on sound", effect.fx);
@@ -1107,48 +1174,11 @@ impl<'a> Planner<'a> {
 /// Shift a sequence-time [`FoleyEvent`] into clip-local time `[0, clip_end - clip_start)`,
 /// dropping events outside the clip's active timeline window.
 fn shift_foley_event_to_clip(ev: FoleyEvent, clip_start: i64, clip_end: i64) -> Option<FoleyEvent> {
-    match ev {
-        FoleyEvent::Impact {
-            time,
-            impulse,
-            position,
-            material,
-            pitch_scale,
-        } => {
-            let f = time.flicks();
-            if f < clip_start || f >= clip_end {
-                return None;
-            }
-            Some(FoleyEvent::Impact {
-                time: Time::from_flicks(f - clip_start),
-                impulse,
-                position,
-                material,
-                pitch_scale,
-            })
-        }
-        FoleyEvent::Friction {
-            time,
-            duration_sec,
-            normal_force,
-            slip_speed,
-            position,
-            material,
-        } => {
-            let f = time.flicks();
-            if f < clip_start || f >= clip_end {
-                return None;
-            }
-            Some(FoleyEvent::Friction {
-                time: Time::from_flicks(f - clip_start),
-                duration_sec,
-                normal_force,
-                slip_speed,
-                position,
-                material,
-            })
-        }
+    let f = ev.time().flicks();
+    if f < clip_start || f >= clip_end {
+        return None;
     }
+    Some(ev.with_time(Time::from_flicks(f - clip_start)))
 }
 
 /// Convenience helper converting sample count at [`RATE`] to duration in seconds.

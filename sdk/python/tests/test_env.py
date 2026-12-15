@@ -164,6 +164,36 @@ class TestEnvSdk(unittest.TestCase):
             unpacked = list(struct.unpack_from(f"<{batch_size * dof}d", raw, action_offset))
             self.assertEqual(unpacked, [0.5, -0.25, 1.25, 0.0, -0.75, 0.5])
 
+    def test_3d_acoustic_emitter_and_wall_material_env_specs(self) -> None:
+        env = kpy.KerfEnv.from_urdf(
+            "<robot name='listener_bot'/>",
+            props=[
+                kpy.EnvProp(
+                    name="partition_wall",
+                    initial_pos=(0.0, 2.0, 0.0),
+                    mass=0.0,
+                    half_extents=(3.0, 2.0, 0.15),
+                    acoustic_material="concrete",
+                )
+            ],
+            acoustic_emitters=[
+                kpy.EnvAcousticEmitter(
+                    id="behind_wall_alarm",
+                    position=(0.0, 1.0, -2.0),
+                    velocity=(0.0, 0.0, 0.0),
+                    gain=1.0,
+                    freq_hz=720.0,
+                )
+            ],
+            use_worker=False,
+        )
+        self.assertEqual(env.env_spec["props"][0]["acoustic_material"], "concrete")
+        self.assertEqual(len(env.env_spec["acoustic_emitters"]), 1)
+        em = env.env_spec["acoustic_emitters"][0]
+        self.assertEqual(em["id"], "behind_wall_alarm")
+        self.assertEqual(em["position"], [0.0, 1.0, -2.0])
+        self.assertEqual(em["freq_hz"], 720.0)
+
 
 if __name__ == "__main__":
     unittest.main()

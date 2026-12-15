@@ -40,3 +40,5 @@
 {"action":"delete","id":"c-2026-11-24-064904","type":"conversations"}
 {"pass":"cue","type":"viewer_pass"}
 {"type":"interactions"}
+{"ops":[{"op":"set-track","solo":true,"track":"A1"}],"revision":4,"type":"apply_ops"}
+{"atFlicks":0,"clip":"hero","maxRows":16,"sequence":"s1","type":"geo_spreadsheet"}

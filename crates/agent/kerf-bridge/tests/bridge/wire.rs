@@ -943,6 +943,7 @@ fn event_kind(event: &Event) -> Option<&'static str> {
         Event::MediaMade { .. } => "media_made",
         Event::MediaMakeCancelled { .. } => "media_make_cancelled",
         Event::Interactions { .. } => "interactions",
+        Event::GeoSpreadsheet { .. } => "geo_spreadsheet",
         Event::Unknown => return None,
     })
 }
@@ -975,6 +976,7 @@ const EVENT_KINDS: &[&str] = &[
     "media_made",
     "media_make_cancelled",
     "interactions",
+    "geo_spreadsheet",
 ];
 
 // ------------------------------------------------- what a command or an event holds

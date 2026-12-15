@@ -214,20 +214,14 @@ fn few() -> Vec<String> {
             "#c04030",
             " rotate_y=30",
         ),
-        solid("ball", [0.5, 0.5, 0.5], [0.0, 0.25, 0.8], "#3060c0", ""),
-        solid(
-            "cylinder",
-            [0.35, 0.6, 0.35],
-            [0.7, 0.2, 1.1],
-            "#40a050",
-            "",
-        ),
+        solid("sphere", [0.5, 0.5, 0.5], [0.0, 0.25, 0.8], "#3060c0", ""),
+        solid("tube", [0.35, 0.6, 0.35], [0.7, 0.2, 1.1], "#40a050", ""),
     ]
 }
 
 /// A street of 53 solids, as a guide blocks one: seven houses, each a box with a roof and a
-/// door, two carts of thirteen solids on cylinder wheels, and three people, each a cylinder
-/// under a ball.
+/// door, two carts of thirteen solids on tube wheels, and three people, each a tube
+/// under a sphere.
 fn street() -> Vec<String> {
     let mut solids = Vec::new();
     let houses = [
@@ -277,7 +271,7 @@ fn street() -> Vec<String> {
         for axle in [-0.17, 0.17] {
             let turned = " rotate_x=90";
             solids.push(solid(
-                "cylinder",
+                "tube",
                 [0.03, 0.36, 0.03],
                 [x + axle, 0.38, z],
                 "#403020",
@@ -285,13 +279,7 @@ fn street() -> Vec<String> {
             ));
             for wheel in [-0.17, 0.17] {
                 let place = [x + axle, 0.38, z + wheel];
-                solids.push(solid(
-                    "cylinder",
-                    [0.24, 0.03, 0.24],
-                    place,
-                    "#604020",
-                    turned,
-                ));
+                solids.push(solid("tube", [0.24, 0.03, 0.24], place, "#604020", turned));
             }
         }
     }
@@ -300,15 +288,9 @@ fn street() -> Vec<String> {
         (-0.2, 1.9, "#a03040"),
         (0.1, 3.2, "#308050"),
     ] {
+        solids.push(solid("tube", [0.12, 0.3, 0.12], [x, 0.35, z], color, ""));
         solids.push(solid(
-            "cylinder",
-            [0.12, 0.3, 0.12],
-            [x, 0.35, z],
-            color,
-            "",
-        ));
-        solids.push(solid(
-            "ball",
+            "sphere",
             [0.11, 0.11, 0.11],
             [x, 0.145, z],
             "#e0b090",

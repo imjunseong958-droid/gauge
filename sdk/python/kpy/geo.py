@@ -157,7 +157,7 @@ class Geo:
     @classmethod
     def sphere(cls, radius: float = 1.0, subdivisions: int = 2) -> Geo:
         """Uniform geodesic icosphere (watertight manifold, zero polar pinching)."""
-        return cls("seed_icosphere", {"radius": float(radius), "subdivisions": int(subdivisions)})
+        return cls("seed_sphere", {"radius": float(radius), "subdivisions": int(subdivisions)})
 
     @classmethod
     def tube(
@@ -169,7 +169,7 @@ class Geo:
         rows: int = 1,
         capped: bool = True,
     ) -> Geo:
-        """Quad-walled tube/cylinder/frustum along the Y axis."""
+        """Quad-walled $S^1 \\times I$ tube/cylinder/frustum along Y with watertight caps and UVs."""
         rt = float(radius_bottom) if radius_top is None else float(radius_top)
         return cls(
             "seed_tube",
@@ -189,14 +189,24 @@ class Geo:
         start: Vec3 = (0.0, 0.0, 0.0),
         end: Vec3 = (0.0, 1.0, 0.0),
         points: int = 8,
+        *,
+        closed: bool = False,
+        radius: float | None = None,
     ) -> Geo:
-        """3D polyline curve from `start` to `end` carrying `curveu` in `[0, 1]`."""
-        return cls("seed_line", {"start": _vec3(start), "end": _vec3(end), "points": int(points)})
+        """1D curve seed carrying `curveu` in `[0, 1]`.
 
-    @classmethod
-    def circle(cls, radius: float = 0.5, points: int = 24, closed: bool = True) -> Geo:
-        """Circle polyline in the XY plane (ideal cross-section for `.sweep()`)."""
-        return cls("seed_circle", {"radius": float(radius), "points": int(points), "closed": bool(closed)})
+        Pass `radius=<r>` (with `closed=True` by default for loops) to generate an XY circle
+        cross-section for `.sweep()`.
+        """
+        params: dict[str, Any] = {
+            "start": _vec3(start),
+            "end": _vec3(end),
+            "points": int(points),
+            "closed": bool(closed),
+        }
+        if radius is not None:
+            params["radius"] = float(radius)
+        return cls("seed_line", params)
 
     # ------------------------------------------------------------------ Modeling & instancing SOPs
 
@@ -546,6 +556,24 @@ class Geo:
             out_path = Path(tmp_s) / "out.usda"
             self.save_usd(out_path, mat=mat, split_by=split_by, name=name)
             return out_path.read_text(encoding="utf-8")
+
+    def to_json(self) -> str:
+        """Serialize this DAG to compact canonical JSON for `gen=mesh@1 geo="..."` live evaluation."""
+        return json.dumps(self.to_graph_spec(), separators=(",", ":"), allow_nan=False)
+
+    def spreadsheet(self, *, max_rows: int = 16, name: str = "geo") -> dict[str, Any]:
+        """Evaluate this DAG in Rust and return its 4-class Geometry Spreadsheet (Detail/Prim/Point/Vertex)."""
+        req: dict[str, Any] = {
+            "op": "geo",
+            "graph": self.to_graph_spec(),
+            "name": str(name),
+            "spreadsheet_rows": int(max_rows),
+        }
+        with tempfile.TemporaryDirectory(prefix="kerf_geo_") as tmp_s:
+            spec_path = Path(tmp_s) / "geo.json"
+            spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+            raw = _run_scene_json(spec_path, "geo")
+            return dict(raw.get("spreadsheet") or {})
 
     def to_glb_bytes(
         self,

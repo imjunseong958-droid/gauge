@@ -11,8 +11,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use kerf_geom::geo::{AttrClass, GeoTable, ManifoldReport};
-use kerf_geom::sop::{self, FractureConstraint, PromoteMode};
+use kerf_geom::geo::{GeoSpreadsheet, GeoTable, ManifoldReport};
+pub use kerf_geom::graph::{GeoGraphSpec, GeoNode, GeoOp, VdbBoolMode};
+use kerf_geom::sop::{self, FractureConstraint};
 use kerf_geom::vdb::{BooleanOp, SparseSdf};
 use kerf_interchange::usd::{
     write_usda, UsdCurves, UsdMaterial, UsdMesh, UsdPrim, UsdStage, UsdXform,
@@ -24,318 +25,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::scene_glb::{self, Colour, MaterialSpec, NodeSpec, Op, SceneSpec};
 
-fn default_ones() -> [f64; 3] {
-    [1.0, 1.0, 1.0]
-}
-
-fn default_divs() -> [usize; 3] {
-    [1, 1, 1]
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_half_width() -> f64 {
-    3.0
-}
-
-fn default_interior_group() -> String {
-    "inside".to_owned()
-}
-
-fn default_wrangle_target() -> String {
-    "P".to_owned()
-}
-
-fn default_one_f64() -> f64 {
-    1.0
-}
-
-/// Complete declarative SOP/VDB/Wrangle directed acyclic graph.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct GeoGraphSpec {
-    pub nodes: Vec<GeoNode>,
-    /// Terminal node id to return (defaults to the last node when omitted or empty).
-    #[serde(default)]
-    pub output: String,
-}
-
-/// One named node in a [`GeoGraphSpec`].
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct GeoNode {
-    pub id: String,
-    #[serde(flatten)]
-    pub op: GeoOp,
-}
-
-/// Tagged procedural SOP / VDB / Geometry Wrangle operation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum GeoOp {
-    SeedBox {
-        #[serde(default = "default_ones")]
-        size: [f64; 3],
-        #[serde(default = "default_divs")]
-        divs: [usize; 3],
-    },
-    SeedGrid {
-        #[serde(default = "default_one_f64")]
-        width: f64,
-        #[serde(default = "default_one_f64")]
-        depth: f64,
-        #[serde(default = "default_grid_div")]
-        rows: usize,
-        #[serde(default = "default_grid_div")]
-        cols: usize,
-    },
-    SeedIcosphere {
-        #[serde(default = "default_one_f64")]
-        radius: f64,
-        #[serde(default = "default_ico_subdiv")]
-        subdivisions: usize,
-    },
-    SeedTube {
-        #[serde(default = "default_half")]
-        radius_bottom: f64,
-        #[serde(default = "default_half")]
-        radius_top: f64,
-        #[serde(default = "default_one_f64")]
-        height: f64,
-        #[serde(default = "default_tube_cols")]
-        cols: usize,
-        #[serde(default = "default_one_usize")]
-        rows: usize,
-        #[serde(default = "default_true")]
-        capped: bool,
-    },
-    SeedLine {
-        #[serde(default)]
-        start: [f64; 3],
-        #[serde(default = "default_up_end")]
-        end: [f64; 3],
-        #[serde(default = "default_line_pts")]
-        points: usize,
-    },
-    SeedCircle {
-        #[serde(default = "default_half")]
-        radius: f64,
-        #[serde(default = "default_tube_cols")]
-        points: usize,
-        #[serde(default = "default_true")]
-        closed: bool,
-    },
-    Merge {
-        inputs: Vec<String>,
-    },
-    Transform {
-        input: String,
-        #[serde(default)]
-        translate: [f64; 3],
-        #[serde(default)]
-        rotate_deg: [f64; 3],
-        #[serde(default = "default_ones")]
-        scale: [f64; 3],
-    },
-    Scatter {
-        input: String,
-        count: usize,
-        #[serde(default)]
-        seed: u64,
-        #[serde(default)]
-        relax_iters: usize,
-    },
-    CopyToPoints {
-        template: String,
-        targets: String,
-    },
-    Extrude {
-        input: String,
-        distance: f64,
-        #[serde(default)]
-        inset: f64,
-        #[serde(default)]
-        group: Option<String>,
-    },
-    Subdivide {
-        input: String,
-        #[serde(default = "default_one_usize")]
-        levels: usize,
-    },
-    Sweep {
-        backbone: String,
-        profile: String,
-        #[serde(default)]
-        twist_deg: f64,
-        #[serde(default = "default_one_f64")]
-        scale_start: f64,
-        #[serde(default = "default_one_f64")]
-        scale_end: f64,
-        #[serde(default = "default_true")]
-        cap_ends: bool,
-    },
-    VdbFromGeo {
-        input: String,
-        voxel_size: f64,
-        #[serde(default = "default_half_width")]
-        half_width: f64,
-    },
-    VdbBoolean {
-        a: String,
-        b: String,
-        mode: VdbBoolMode,
-        #[serde(default)]
-        blend_radius: f64,
-    },
-    VdbOffset {
-        input: String,
-        delta: f64,
-    },
-    VdbSmooth {
-        input: String,
-        #[serde(default = "default_one_usize")]
-        iterations: usize,
-        #[serde(default = "default_half")]
-        strength: f64,
-    },
-    VdbToGeo {
-        input: String,
-    },
-    VoronoiFracture {
-        input: String,
-        /// Explicit 3D Voronoi site coordinates (if empty, `count` sites are generated deterministically
-        /// inside the input geometry's bounds).
-        #[serde(default)]
-        sites: Vec<[f64; 3]>,
-        /// Optional node id whose point positions supply the Voronoi sites (e.g. a `Scatter` node).
-        #[serde(default)]
-        sites_input: Option<String>,
-        #[serde(default = "default_fracture_count")]
-        count: usize,
-        #[serde(default)]
-        seed: u64,
-        #[serde(default = "default_interior_group")]
-        interior_group: String,
-    },
-    Wrangle {
-        input: String,
-        code: String,
-        #[serde(default = "default_wrangle_target")]
-        target: String,
-        #[serde(default)]
-        group: Option<String>,
-        #[serde(default)]
-        time: f32,
-        #[serde(default)]
-        u: f32,
-        #[serde(default)]
-        params: [f32; 8],
-        #[serde(default = "default_true")]
-        recompute_normals: bool,
-    },
-    DecSmooth {
-        input: String,
-        dt: f64,
-        #[serde(default = "default_one_usize")]
-        steps: usize,
-    },
-    ComputeNormals {
-        input: String,
-    },
-    ComputeCurvature {
-        input: String,
-    },
-    AttribPromote {
-        input: String,
-        name: String,
-        from: AttrClass,
-        to: AttrClass,
-        #[serde(default = "default_promote_mean")]
-        mode: PromoteMode,
-    },
-    GroupByBounds {
-        input: String,
-        group: String,
-        min: [f64; 3],
-        max: [f64; 3],
-    },
-    DeleteByGroup {
-        input: String,
-        group: String,
-        #[serde(default)]
-        invert: bool,
-    },
-    BoneCaptureProximity {
-        input: String,
-        skeleton: kerf_geom::skel::Skeleton,
-        #[serde(default = "default_capture_falloff")]
-        falloff: f64,
-    },
-    BoneDeformDqs {
-        input: String,
-        skeleton: kerf_geom::skel::Skeleton,
-        #[serde(default)]
-        q: Vec<f64>,
-        #[serde(default)]
-        ik_targets: Vec<kerf_geom::skel::IkTarget>,
-        #[serde(default = "default_ik_iters")]
-        ik_iters: usize,
-    },
-    LoadUrdf {
-        urdf_xml: String,
-        #[serde(default)]
-        q: Vec<f64>,
-    },
-}
-
-fn default_capture_falloff() -> f64 {
-    0.15
-}
-
-fn default_ik_iters() -> usize {
-    40
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VdbBoolMode {
-    Union,
-    Subtract,
-    Intersect,
-}
-
-fn default_grid_div() -> usize {
-    4
-}
-fn default_ico_subdiv() -> usize {
-    2
-}
-fn default_half() -> f64 {
-    0.5
-}
-fn default_tube_cols() -> usize {
-    24
-}
-fn default_one_usize() -> usize {
-    1
-}
-fn default_up_end() -> [f64; 3] {
-    [0.0, 1.0, 0.0]
-}
-fn default_line_pts() -> usize {
-    8
-}
-fn default_fracture_count() -> usize {
-    8
-}
-fn default_promote_mean() -> PromoteMode {
-    PromoteMode::Mean
-}
-
 /// Runtime value stored at each evaluated DAG node.
 enum NodeValue {
     Geo(GeoTable),
     Vdb(SparseSdf),
+}
+
+/// Optional live evaluation context injected by `kerf-compose` (frame time, clip progress, and
+/// animated/expression-driven `p0..p7` overrides).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GeoEvalContext {
+    pub time: Option<f32>,
+    pub u: Option<f32>,
+    pub param_overrides: [Option<f32>; 8],
 }
 
 /// Output of evaluating a [`GeoGraphSpec`].
@@ -370,6 +72,9 @@ pub struct GeoRequest {
     /// Optional scene / root prim name.
     #[serde(default = "default_geo_scene_name")]
     pub name: String,
+    /// When set, include a 4-class Geometry Spreadsheet summary (up to this many sample rows).
+    #[serde(default)]
+    pub spreadsheet_rows: Option<usize>,
 }
 
 fn default_geo_scene_name() -> String {
@@ -395,6 +100,8 @@ pub struct GeoReport {
     pub content_hash: String,
     pub piece_count: usize,
     pub constraints: Vec<FractureConstraint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spreadsheet: Option<GeoSpreadsheet>,
 }
 
 fn map_geo_err(node_id: &str, err: impl std::fmt::Display) -> EngineError {
@@ -443,6 +150,15 @@ fn require_vdb<'a>(
 
 /// Evaluate a declarative [`GeoGraphSpec`] DAG into a [`GeoEvalResult`].
 pub fn eval_geo_graph(spec: &GeoGraphSpec) -> Result<GeoEvalResult> {
+    eval_geo_graph_with_context(spec, &GeoEvalContext::default())
+}
+
+/// Evaluate a declarative [`GeoGraphSpec`] DAG with optional live frame time / clip parameter
+/// overrides injected into Geometry Wrangle nodes.
+pub fn eval_geo_graph_with_context(
+    spec: &GeoGraphSpec,
+    ctx: &GeoEvalContext,
+) -> Result<GeoEvalResult> {
     if spec.nodes.is_empty() {
         return Err(EngineError::msg("geo graph has no nodes"));
     }
@@ -452,9 +168,16 @@ pub fn eval_geo_graph(spec: &GeoGraphSpec) -> Result<GeoEvalResult> {
     for node in &spec.nodes {
         let id = node.id.as_str();
         let val = match &node.op {
-            GeoOp::SeedBox { size, divs } => {
-                NodeValue::Geo(sop::seed_box(*size, *divs).map_err(|e| map_geo_err(id, e))?)
-            }
+            GeoOp::SeedLine {
+                start,
+                end,
+                points,
+                closed,
+                radius,
+            } => NodeValue::Geo(
+                sop::seed_line(*start, *end, *points, *closed, *radius)
+                    .map_err(|e| map_geo_err(id, e))?,
+            ),
             GeoOp::SeedGrid {
                 width,
                 depth,
@@ -463,11 +186,14 @@ pub fn eval_geo_graph(spec: &GeoGraphSpec) -> Result<GeoEvalResult> {
             } => NodeValue::Geo(
                 sop::seed_grid(*width, *depth, *rows, *cols).map_err(|e| map_geo_err(id, e))?,
             ),
-            GeoOp::SeedIcosphere {
+            GeoOp::SeedBox { size, divs } => {
+                NodeValue::Geo(sop::seed_box(*size, *divs).map_err(|e| map_geo_err(id, e))?)
+            }
+            GeoOp::SeedSphere {
                 radius,
                 subdivisions,
             } => NodeValue::Geo(
-                sop::seed_icosphere(*radius, *subdivisions).map_err(|e| map_geo_err(id, e))?,
+                sop::seed_sphere(*radius, *subdivisions).map_err(|e| map_geo_err(id, e))?,
             ),
             GeoOp::SeedTube {
                 radius_bottom,
@@ -479,16 +205,6 @@ pub fn eval_geo_graph(spec: &GeoGraphSpec) -> Result<GeoEvalResult> {
             } => NodeValue::Geo(
                 sop::seed_tube(*radius_bottom, *radius_top, *height, *cols, *rows, *capped)
                     .map_err(|e| map_geo_err(id, e))?,
-            ),
-            GeoOp::SeedLine { start, end, points } => NodeValue::Geo(
-                sop::seed_line(*start, *end, *points).map_err(|e| map_geo_err(id, e))?,
-            ),
-            GeoOp::SeedCircle {
-                radius,
-                points,
-                closed,
-            } => NodeValue::Geo(
-                sop::seed_circle(*radius, *points, *closed).map_err(|e| map_geo_err(id, e))?,
             ),
             GeoOp::Merge { inputs } => {
                 let mut refs = Vec::with_capacity(inputs.len());
@@ -647,12 +363,18 @@ pub fn eval_geo_graph(spec: &GeoGraphSpec) -> Result<GeoEvalResult> {
                 let g = require_geo(&values, id, input)?;
                 let prog =
                     CompiledProgram::compile_geometry(code).map_err(|e| map_geo_err(id, e))?;
+                let mut eff_params = *params;
+                for (dst, ov) in eff_params.iter_mut().zip(ctx.param_overrides.iter()) {
+                    if let Some(v) = ov {
+                        *dst = *v;
+                    }
+                }
                 let uniforms = ProgramUniforms {
-                    time: *time,
-                    progress: *u,
+                    time: ctx.time.map_or(*time, |t| *time + t),
+                    progress: ctx.u.unwrap_or(*u),
                     mix: 1.0,
                     stages: vec![StageParams {
-                        p: *params,
+                        p: eff_params,
                         c0: [1.0; 4],
                         c1: [1.0; 4],
                     }],
@@ -990,6 +712,8 @@ pub fn run_geo_request(req: &GeoRequest, base_dir: &Path) -> Result<GeoReport> {
         (None, 0, 0, 0)
     };
 
+    let spreadsheet = req.spreadsheet_rows.map(|rows| eval.geo.spreadsheet(rows));
+
     Ok(GeoReport {
         out: out_path,
         bytes,
@@ -1005,5 +729,6 @@ pub fn run_geo_request(req: &GeoRequest, base_dir: &Path) -> Result<GeoReport> {
         content_hash: format!("{:016x}", eval.content_hash),
         piece_count,
         constraints: eval.constraints,
+        spreadsheet,
     })
 }

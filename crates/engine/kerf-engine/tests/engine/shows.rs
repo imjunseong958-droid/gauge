@@ -298,7 +298,7 @@ fn cart(name: &str, x: f64, z: f64) -> Vec<(String, String)> {
     let wood =
         |part: &str, size, place| solid(&format!("{name}_{part}"), "box", size, place, "#906838");
     let round = |part: &str, size, place, color| {
-        let part = solid(&format!("{name}_{part}"), "cylinder", size, place, color);
+        let part = solid(&format!("{name}_{part}"), "tube", size, place, color);
         with(part, " rotate_x=90")
     };
     vec![
@@ -396,14 +396,14 @@ fn street(size: &str) -> Project {
     for (at, (x, z, color)) in people.into_iter().enumerate() {
         clips.push(solid(
             &format!("body{at}"),
-            "cylinder",
+            "tube",
             [0.12, 0.3, 0.12],
             [x, 0.35, z],
             color,
         ));
         clips.push(solid(
             &format!("head{at}"),
-            "ball",
+            "sphere",
             [0.11; 3],
             [x, 0.145, z],
             "#e0b090",

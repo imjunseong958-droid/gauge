@@ -303,7 +303,7 @@ sequence s2 rate=24 size=640x360 audio=48000
       mask k1 rect=0.33,0.14,0.67,0.86 feather=30
   track V5 video
     clip ball gen=mesh@1 at=0f dur=12f
-      set kind=ball width=0.3 height=0.3 length=0.3 x=0.35 y=0.1
+      set kind=sphere width=0.3 height=0.3 length=0.3 x=0.35 y=0.1
   track V6 video
     clip glow gen=solid@1 at=0f dur=6f
       set color=#ffffff opacity=0.7 scale=0.3 x=-0.3 y=-0.2

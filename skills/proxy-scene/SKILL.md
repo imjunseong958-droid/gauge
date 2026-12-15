@@ -18,8 +18,8 @@ One loop: measure the reference, author a 3D scene, render its passes, compare t
 
 ## 2. Author the scene
 
-- Atomic `gen=mesh@1` seeds (`kind=box|ball|cylinder|sheet`) or procedural `kpy.Geo` SOP/VDB/Wrangle `.glb`/`.usda`/`.kvdb` assets, with `gen=camera@1` and `gen=light@1`.
-- **One-shot `autoBlock`**: `solve` `proxy: {"autoBlock": {"kind": "box"|"ball"|"cylinder"|"sheet", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside`) fits that seed as a `patch`; stage `casArtifacts` via `tx` `attachments`.
+- `gen=mesh@1` seeds (`kind=box|grid|sphere|tube|line`), inline `geo` DAG (`kpy.Geo.to_json()`), or `.glb`/`.usda`/`.kvdb` `file`, with `gen=camera@1` and `gen=light@1`.
+- **One-shot `autoBlock`**: `solve` `proxy: {"autoBlock": {"kind": "box"|"grid"|"sphere"|"tube"|"line", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside`) fits that seed as a `patch`; stage `casArtifacts` via `tx` `attachments`.
 - By hand: `proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`.
 - Models of your own: `Scene3D`/`Material` via `script`, in a `World` with lights and the tracked camera (`WorldCamera.from_track_camera`), staged with `stage_proposal()` (`help: "python"`).
 

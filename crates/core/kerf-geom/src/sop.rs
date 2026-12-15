@@ -2,8 +2,10 @@
 //!
 //! Every operator is a pure deterministic function transforming [`GeoTable`] instances while
 //! preserving topological manifoldness and typed 4-class attributes:
-//! - **Atomic topological seeds**: [`seed_box`], [`seed_grid`], [`seed_icosphere`], [`seed_tube`],
-//!   [`seed_line`], [`seed_circle`].
+//! - **5 atomic topological seeds**: [`seed_line`] (1D curve / closed circle), [`seed_grid`]
+//!   (2D planar grid; `1×1` is a quad sheet), [`seed_box`] (3D cuboid), [`seed_sphere`] (3D
+//!   isotropic geodesic icosphere), [`seed_tube`] (3D $S^1 \times I$ cylinder/cone/pipe with
+//!   watertight caps and UVs).
 //! - **Modeling & instancing**: [`merge`], [`transform`], [`scatter`], [`copy_to_points`],
 //!   [`extrude`], [`subdivide_catmull_clark`], [`sweep`] (Rotation-Minimizing Frames, Wang et al.
 //!   2008).
@@ -130,15 +132,17 @@ pub fn seed_box(size: [f64; 3], divs: [usize; 3]) -> Result<GeoTable, GeoError> 
 
     let mut geo = GeoTable::new();
     let mut uvs: Vec<[f64; 2]> = Vec::new();
+    let mut v_normals: Vec<[f64; 3]> = Vec::new();
 
-    type BoxFaceSpec = ([f64; 3], [f64; 3], [f64; 3], usize, usize);
-    // 6 faces defined by (origin, u_vec, v_vec, u_divs, v_divs) with outward CCW winding.
+    type BoxFaceSpec = ([f64; 3], [f64; 3], [f64; 3], [f64; 3], usize, usize);
+    // 6 faces defined by (origin, u_vec, v_vec, outward_normal, u_divs, v_divs) with outward CCW winding.
     let faces: [BoxFaceSpec; 6] = [
         // +Z front
         (
             [-hx, -hy, hz],
             [size[0], 0.0, 0.0],
             [0.0, size[1], 0.0],
+            [0.0, 0.0, 1.0],
             dx,
             dy,
         ),
@@ -147,6 +151,7 @@ pub fn seed_box(size: [f64; 3], divs: [usize; 3]) -> Result<GeoTable, GeoError> 
             [hx, -hy, -hz],
             [-size[0], 0.0, 0.0],
             [0.0, size[1], 0.0],
+            [0.0, 0.0, -1.0],
             dx,
             dy,
         ),
@@ -155,6 +160,7 @@ pub fn seed_box(size: [f64; 3], divs: [usize; 3]) -> Result<GeoTable, GeoError> 
             [hx, -hy, hz],
             [0.0, 0.0, -size[2]],
             [0.0, size[1], 0.0],
+            [1.0, 0.0, 0.0],
             dz,
             dy,
         ),
@@ -163,6 +169,7 @@ pub fn seed_box(size: [f64; 3], divs: [usize; 3]) -> Result<GeoTable, GeoError> 
             [-hx, -hy, -hz],
             [0.0, 0.0, size[2]],
             [0.0, size[1], 0.0],
+            [-1.0, 0.0, 0.0],
             dz,
             dy,
         ),
@@ -171,6 +178,7 @@ pub fn seed_box(size: [f64; 3], divs: [usize; 3]) -> Result<GeoTable, GeoError> 
             [-hx, hy, hz],
             [size[0], 0.0, 0.0],
             [0.0, 0.0, -size[2]],
+            [0.0, 1.0, 0.0],
             dx,
             dz,
         ),
@@ -179,12 +187,13 @@ pub fn seed_box(size: [f64; 3], divs: [usize; 3]) -> Result<GeoTable, GeoError> 
             [-hx, -hy, -hz],
             [size[0], 0.0, 0.0],
             [0.0, 0.0, size[2]],
+            [0.0, -1.0, 0.0],
             dx,
             dz,
         ),
     ];
 
-    for (orig, u_dir, v_dir, nu, nv) in faces {
+    for (orig, u_dir, v_dir, face_n, nu, nv) in faces {
         let base = geo.point_count() as u32;
         for iv in 0..=nv {
             let tv = iv as f64 / nv as f64;
@@ -207,11 +216,13 @@ pub fn seed_box(size: [f64; 3], divs: [usize; 3]) -> Result<GeoTable, GeoError> 
                 let d = a + stride;
                 geo.add_polygon(&[a, b, c, d])?;
                 uvs.extend_from_slice(&[[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+                v_normals.extend_from_slice(&[face_n, face_n, face_n, face_n]);
             }
         }
     }
     geo.set_vertex_attr("uv", AttrColumn::Vec2(uvs))?;
-    // Weld shared cube edge/corner points while keeping per-vertex UV seams intact.
+    geo.set_vertex_attr("N", AttrColumn::Vec3(v_normals))?;
+    // Weld shared cube edge/corner points while keeping per-vertex UV seams and hard normals intact.
     let min_step = (size[0] / dx as f64)
         .min(size[1] / dy as f64)
         .min(size[2] / dz as f64);
@@ -260,10 +271,10 @@ pub fn seed_grid(width: f64, depth: f64, rows: usize, cols: usize) -> Result<Geo
 }
 
 /// Atomic geodesic icosphere (uniform triangles, zero polar pinching, watertight $\chi = 2$).
-pub fn seed_icosphere(radius: f64, subdivisions: usize) -> Result<GeoTable, GeoError> {
+pub fn seed_sphere(radius: f64, subdivisions: usize) -> Result<GeoTable, GeoError> {
     if !radius.is_finite() || radius <= 0.0 {
         return Err(GeoError::InvalidParameter {
-            op: "seed_icosphere",
+            op: "seed_sphere",
             reason: format!("radius must be finite and > 0, got {radius}"),
         });
     }
@@ -356,7 +367,8 @@ pub fn seed_icosphere(radius: f64, subdivisions: usize) -> Result<GeoTable, GeoE
     Ok(geo)
 }
 
-/// Atomic quad-walled tube/cylinder/frustum along the Y axis, watertight when `capped == true`.
+/// Atomic quad-walled $S^1 \times I$ tube/cylinder/frustum along the Y axis with watertight caps,
+/// seam-free per-vertex UVs, and crisp wall/cap vertex normals when `capped == true`.
 pub fn seed_tube(
     radius_bottom: f64,
     radius_top: f64,
@@ -382,23 +394,43 @@ pub fn seed_tube(
     let rows = rows.clamp(1, 128);
     let mut geo = GeoTable::new();
 
+    let slope_y = (radius_bottom - radius_top) / height;
+    let mut ring_dirs = Vec::with_capacity(cols);
+    let mut ring_wall_n = Vec::with_capacity(cols);
+    for ic in 0..cols {
+        let ang = (ic as f64 / cols as f64) * TAU;
+        let (sin, cos) = ang.sin_cos();
+        ring_dirs.push((cos, sin));
+        ring_wall_n.push(try_unit3([cos, slope_y, -sin]).unwrap_or([cos, 0.0, -sin]));
+    }
+
     for ir in 0..=rows {
         let t = ir as f64 / rows as f64;
         let y = (t - 0.5) * height;
         let r = radius_bottom * (1.0 - t) + radius_top * t;
-        for ic in 0..cols {
-            let ang = (ic as f64 / cols as f64) * TAU;
-            geo.add_point([r * ang.cos(), y, -r * ang.sin()])?;
+        for &(cos, sin) in &ring_dirs {
+            geo.add_point([r * cos, y, -r * sin])?;
         }
     }
+
     let stride = cols as u32;
+    let mut v_uvs: Vec<[f64; 2]> = Vec::new();
+    let mut v_normals: Vec<[f64; 3]> = Vec::new();
     for ir in 0..rows {
+        let v0 = ir as f64 / rows as f64;
+        let v1 = (ir + 1) as f64 / rows as f64;
         let r0 = (ir as u32) * stride;
         let r1 = ((ir + 1) as u32) * stride;
         for ic in 0..cols {
+            let u0 = ic as f64 / cols as f64;
+            let u1 = (ic + 1) as f64 / cols as f64;
             let c0 = ic as u32;
             let c1 = ((ic + 1) % cols) as u32;
             geo.add_polygon(&[r0 + c0, r0 + c1, r1 + c1, r1 + c0])?;
+            v_uvs.extend_from_slice(&[[u0, v0], [u1, v0], [u1, v1], [u0, v1]]);
+            let n0 = ring_wall_n[ic];
+            let n1 = ring_wall_n[(ic + 1) % cols];
+            v_normals.extend_from_slice(&[n0, n1, n1, n0]);
         }
     }
 
@@ -406,50 +438,73 @@ pub fn seed_tube(
         if radius_bottom > 1e-12 {
             let bot_ring: Vec<u32> = (0..cols as u32).rev().collect();
             geo.add_polygon(&bot_ring)?;
+            for &idx in &bot_ring {
+                let (cos, sin) = ring_dirs[idx as usize];
+                v_uvs.push([0.5 + 0.5 * cos, 0.5 + 0.5 * sin]);
+                v_normals.push([0.0, -1.0, 0.0]);
+            }
         }
         if radius_top > 1e-12 {
             let top_base = (rows as u32) * stride;
             let top_ring: Vec<u32> = (0..cols as u32).map(|c| top_base + c).collect();
             geo.add_polygon(&top_ring)?;
+            for &(cos, sin) in &ring_dirs {
+                v_uvs.push([0.5 + 0.5 * cos, 0.5 - 0.5 * sin]);
+                v_normals.push([0.0, 1.0, 0.0]);
+            }
         }
     }
+    geo.set_vertex_attr("uv", AttrColumn::Vec2(v_uvs))?;
+    geo.set_vertex_attr("N", AttrColumn::Vec3(v_normals))?;
     geo.compute_normals()?;
     Ok(geo)
 }
 
-/// Atomic 3D polyline from `start` to `end` with point attribute `"curveu"` in `[0, 1]`.
-pub fn seed_line(start: [f64; 3], end: [f64; 3], points: usize) -> Result<GeoTable, GeoError> {
-    let n = points.clamp(2, 4096);
+/// Atomic 1D curve seed with point attribute `"curveu"` in `[0, 1]`.
+///
+/// - When `radius` is `Some(r)`: generates an open or closed circle in the XY plane centered at
+///   `start` (absorbs circular sweep profiles).
+/// - When `radius` is `None`: generates a straight polyline from `start` to `end` (open or closed).
+pub fn seed_line(
+    start: [f64; 3],
+    end: [f64; 3],
+    points: usize,
+    closed: bool,
+    radius: Option<f64>,
+) -> Result<GeoTable, GeoError> {
     let mut geo = GeoTable::new();
+    if let Some(r) = radius {
+        if !r.is_finite() || r <= 0.0 {
+            return Err(GeoError::InvalidParameter {
+                op: "seed_line",
+                reason: format!("radius must be finite and > 0, got {r}"),
+            });
+        }
+        let n = points.clamp(3, 1024);
+        let mut ids = Vec::with_capacity(n);
+        let mut curveu = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / n as f64;
+            let ang = t * TAU;
+            ids.push(geo.add_point([
+                start[0] + r * ang.cos(),
+                start[1] + r * ang.sin(),
+                start[2],
+            ])?);
+            curveu.push(t);
+        }
+        geo.add_polyline(&ids, closed)?;
+        geo.set_point_attr("curveu", AttrColumn::Float(curveu))?;
+        return Ok(geo);
+    }
+
+    let n = points.clamp(2, 4096);
     let mut curveu = Vec::with_capacity(n);
     let mut ids = Vec::with_capacity(n);
     for i in 0..n {
         let t = i as f64 / (n - 1) as f64;
         let p = add3(mul3(start, 1.0 - t), mul3(end, t));
         ids.push(geo.add_point(p)?);
-        curveu.push(t);
-    }
-    geo.add_polyline(&ids, false)?;
-    geo.set_point_attr("curveu", AttrColumn::Float(curveu))?;
-    Ok(geo)
-}
-
-/// Atomic circle polyline in the XY plane (ideal as a cross-section for [`sweep`]).
-pub fn seed_circle(radius: f64, points: usize, closed: bool) -> Result<GeoTable, GeoError> {
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err(GeoError::InvalidParameter {
-            op: "seed_circle",
-            reason: format!("radius must be finite and > 0, got {radius}"),
-        });
-    }
-    let n = points.clamp(3, 1024);
-    let mut geo = GeoTable::new();
-    let mut ids = Vec::with_capacity(n);
-    let mut curveu = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = i as f64 / n as f64;
-        let ang = t * TAU;
-        ids.push(geo.add_point([radius * ang.cos(), radius * ang.sin(), 0.0])?);
         curveu.push(t);
     }
     geo.add_polyline(&ids, closed)?;

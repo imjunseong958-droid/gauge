@@ -2,7 +2,7 @@
 //! right-handed frame with `y` up: every number worked out in the order the Python SDK
 //! worked it out in, so a shape is the same mesh to the last bit.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use serde::Deserialize;
 
@@ -210,64 +210,38 @@ impl Shape {
     }
 }
 
-fn a_box(size: V3, uv_scale: [f64; 2]) -> Geometry {
-    let (hx, hy, hz) = (size[0] * 0.5, size[1] * 0.5, size[2] * 0.5);
-    let [us, vs] = uv_scale;
-    let faces: [([V3; 4], V3); 6] = [
-        // Front, back, right, left, top, bottom.
-        (
-            [[-hx, hy, hz], [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz]],
-            [0.0, 0.0, 1.0],
-        ),
-        (
-            [
-                [hx, hy, -hz],
-                [hx, -hy, -hz],
-                [-hx, -hy, -hz],
-                [-hx, hy, -hz],
-            ],
-            [0.0, 0.0, -1.0],
-        ),
-        (
-            [[hx, hy, hz], [hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz]],
-            [1.0, 0.0, 0.0],
-        ),
-        (
-            [
-                [-hx, hy, -hz],
-                [-hx, -hy, -hz],
-                [-hx, -hy, hz],
-                [-hx, hy, hz],
-            ],
-            [-1.0, 0.0, 0.0],
-        ),
-        (
-            [[-hx, hy, -hz], [-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz]],
-            [0.0, 1.0, 0.0],
-        ),
-        (
-            [
-                [-hx, -hy, hz],
-                [-hx, -hy, -hz],
-                [hx, -hy, -hz],
-                [hx, -hy, hz],
-            ],
-            [0.0, -1.0, 0.0],
-        ),
-    ];
-    let mut g = Geometry::default();
-    for (corners, n) in faces {
-        let base = g.at();
-        for (corner, uv) in corners
+/// Convert a [`kerf_geom::geo::GeoTable`] produced by `kerf_geom::sop` into glTF-ready
+/// [`Geometry`], scaling UVs by `uv_scale`.
+fn geometry_from_geo(geo: &kerf_geom::geo::GeoTable, uv_scale: [f64; 2]) -> Geometry {
+    let Ok(tris) = geo.to_indexed_triangles() else {
+        return Geometry::default();
+    };
+    let uvs = if uv_scale == [1.0, 1.0] {
+        tris.uvs
+    } else {
+        tris.uvs
             .into_iter()
-            .zip([[0.0, 0.0], [0.0, vs], [us, vs], [us, 0.0]])
-        {
-            g.vertex(corner, n, uv);
-        }
-        g.indices
-            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            .map(|[u, v]| [u * uv_scale[0], v * uv_scale[1]])
+            .collect()
+    };
+    Geometry {
+        positions: tris.positions,
+        normals: tris.normals,
+        uvs,
+        indices: tris.indices,
     }
-    g
+}
+
+fn a_box(size: V3, uv_scale: [f64; 2]) -> Geometry {
+    let dims = [
+        size[0].abs().max(1e-6),
+        size[1].abs().max(1e-6),
+        size[2].abs().max(1e-6),
+    ];
+    match kerf_geom::sop::seed_box(dims, [1, 1, 1]) {
+        Ok(geo) => geometry_from_geo(&geo, uv_scale),
+        Err(_) => Geometry::default(),
+    }
 }
 
 fn beveled_box(size: V3, bevel: f64) -> Result<Geometry, String> {
@@ -456,81 +430,30 @@ fn beveled_box(size: V3, bevel: f64) -> Result<Geometry, String> {
 
 fn plane(width: f64, depth: f64, subdivs: [i64; 2], uv_scale: [f64; 2]) -> Geometry {
     let (nx, nz) = (at_least(subdivs[0], 1), at_least(subdivs[1], 1));
-    let [us, vs] = uv_scale;
-    let mut g = Geometry::default();
-    for iz in 0..=nz {
-        let fz = iz as f64 / nz as f64;
-        let z = (fz - 0.5) * depth;
-        for ix in 0..=nx {
-            let fx = ix as f64 / nx as f64;
-            let x = (fx - 0.5) * width;
-            g.vertex([x, 0.0, z], [0.0, 1.0, 0.0], [fx * us, fz * vs]);
-        }
+    match kerf_geom::sop::seed_grid(width.abs().max(1e-6), depth.abs().max(1e-6), nz, nx) {
+        Ok(geo) => geometry_from_geo(&geo, uv_scale),
+        Err(_) => Geometry::default(),
     }
-    let row = nx + 1;
-    for iz in 0..nz {
-        for ix in 0..nx {
-            let a = (iz * row + ix) as u32;
-            let (b, c) = (a + 1, a + row as u32);
-            let d = c + 1;
-            g.indices.extend([a, c, d, a, d, b]);
-        }
-    }
-    g
 }
 
 fn quad(width: f64, height: f64, uv_scale: [f64; 2]) -> Geometry {
-    let (hx, hy) = (width * 0.5, height * 0.5);
-    let [us, vs] = uv_scale;
-    let mut g = Geometry::default();
-    for (p, uv) in [
-        [-hx, hy, 0.0],
-        [-hx, -hy, 0.0],
-        [hx, -hy, 0.0],
-        [hx, hy, 0.0],
-    ]
-    .into_iter()
-    .zip([[0.0, 0.0], [0.0, vs], [us, vs], [us, 0.0]])
-    {
-        g.vertex(p, [0.0, 0.0, 1.0], uv);
-    }
-    g.indices.extend([0, 1, 2, 0, 2, 3]);
-    g
+    let Ok(grid) = kerf_geom::sop::seed_grid(width.abs().max(1e-6), height.abs().max(1e-6), 1, 1)
+    else {
+        return Geometry::default();
+    };
+    let Ok(standing) = kerf_geom::sop::transform(&grid, [0.0; 3], [90.0, 0.0, 0.0], [1.0; 3])
+    else {
+        return Geometry::default();
+    };
+    geometry_from_geo(&standing, uv_scale)
 }
 
-fn sphere(radius: f64, rings: i64, segments: i64) -> Geometry {
-    let (rings, segments) = (at_least(rings, 4), at_least(segments, 6));
-    let mut g = Geometry::default();
-    for r in 0..=rings {
-        let v = r as f64 / rings as f64;
-        let phi = v * PI;
-        let (sp, cp) = (phi.sin(), phi.cos());
-        for s in 0..=segments {
-            let u = s as f64 / segments as f64;
-            let theta = u * TAU;
-            let (nx, ny, nz) = (sp * theta.sin(), cp, sp * theta.cos());
-            g.vertex(
-                [nx * radius, ny * radius, nz * radius],
-                [nx, ny, nz],
-                [u, v],
-            );
-        }
+fn sphere(radius: f64, _rings: i64, segments: i64) -> Geometry {
+    let subdivs = ((segments.max(8) as f64 / 6.0).log2().round() as usize).clamp(1, 4);
+    match kerf_geom::sop::seed_sphere(radius.abs().max(1e-6), subdivs) {
+        Ok(geo) => geometry_from_geo(&geo, [1.0, 1.0]),
+        Err(_) => Geometry::default(),
     }
-    let row = (segments + 1) as u32;
-    for r in 0..rings as u32 {
-        for s in 0..segments as u32 {
-            let a = r * row + s;
-            let (b, c) = (a + 1, a + row);
-            let d = c + 1;
-            if r > 0 {
-                g.indices.extend([a, c, b]);
-            }
-            if r < rings as u32 - 1 {
-                g.indices.extend([b, c, d]);
-            }
-        }
-    }
-    g
 }
 
 fn cylinder(
@@ -540,62 +463,13 @@ fn cylinder(
     segments: i64,
     capped: bool,
 ) -> Geometry {
-    let rb = radius;
-    let rt = radius_top.unwrap_or(rb);
-    let hy = height * 0.5;
+    let rb = radius.abs();
+    let rt = radius_top.unwrap_or(rb).abs();
     let segs = at_least(segments, 6);
-    let slope = (rb - rt) / if height > 1e-6 { height } else { 1e-6 };
-    let mut g = Geometry::default();
-    for s in 0..=segs {
-        let u = s as f64 / segs as f64;
-        let th = u * TAU;
-        let (sx, cz) = (th.sin(), th.cos());
-        let n = normalized([sx, slope, cz]);
-        g.vertex([sx * rt, hy, cz * rt], n, [u, 0.0]);
-        g.vertex([sx * rb, -hy, cz * rb], n, [u, 1.0]);
+    match kerf_geom::sop::seed_tube(rb, rt, height.abs().max(1e-6), segs, 1, capped) {
+        Ok(geo) => geometry_from_geo(&geo, [1.0, 1.0]),
+        Err(_) => Geometry::default(),
     }
-    for s in 0..segs as u32 {
-        let a = s * 2;
-        let (b, c, d) = (a + 1, a + 2, a + 3);
-        if rb > 1e-6 {
-            g.indices.extend([a, b, d]);
-        }
-        if rt > 1e-6 {
-            g.indices.extend([a, d, c]);
-        }
-    }
-    if capped {
-        let segs_u = segs as u32;
-        let cap = |g: &mut Geometry, r: f64, y: f64, ny: f64, top: bool| {
-            let centre = g.at();
-            g.vertex([0.0, y, 0.0], [0.0, ny, 0.0], [0.5, 0.5]);
-            let ring = g.at();
-            for s in 0..segs {
-                let th = (s as f64 / segs as f64) * TAU;
-                let (sx, cz) = (th.sin(), th.cos());
-                g.vertex(
-                    [sx * r, y, cz * r],
-                    [0.0, ny, 0.0],
-                    [0.5 + 0.5 * sx, 0.5 + 0.5 * cz],
-                );
-            }
-            for s in 0..segs_u {
-                let (here, next) = (ring + s, ring + (s + 1) % segs_u);
-                if top {
-                    g.indices.extend([centre, here, next]);
-                } else {
-                    g.indices.extend([centre, next, here]);
-                }
-            }
-        };
-        if rt > 1e-6 {
-            cap(&mut g, rt, hy, 1.0, true);
-        }
-        if rb > 1e-6 {
-            cap(&mut g, rb, -hy, -1.0, false);
-        }
-    }
-    g
 }
 
 fn torus(major: f64, minor: f64, major_segs: i64, minor_segs: i64) -> Geometry {

@@ -1788,3 +1788,62 @@ fn phase4_typed_ops_lower_tempo_warp_track_fx_and_sends_and_expose_view_warp() {
     drop(runtime);
     let _ = fs::remove_dir_all(directory);
 }
+
+#[test]
+fn phase5_geo_spreadsheet_request_returns_atomic_and_inline_dag_tables() {
+    let directory = std::env::temp_dir().join(format!("kerf-phase5-geo-{}", unique_id()));
+    let mut runtime = Runtime::open(&directory).unwrap();
+    let geo_json = r#"{"nodes":[{"id":"s","op":"seed_sphere","radius":0.5,"subdivisions":1},{"id":"w","op":"wrangle","input":"s","code":"vec4(P.x, P.y + p0 + time * 0.1, P.z, 1.0)","target":"P"}],"output":"w"}"#;
+    let escaped = geo_json.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "track add V1 video\n\
+         overwrite gen=mesh@1 at=0s dur=4s on=V1 as=c_tube kind=tube\n\
+         overwrite gen=mesh@1 at=4s dur=4s on=V1 as=c_dag p0=0.25 geo=\"{escaped}\""
+    );
+    let state = edit(&mut runtime, &script, 0).expect("add 5-seed tube and inline GeoGraph clip");
+    assert_eq!(state.revision, 1);
+
+    let resp_tube = runtime
+        .execute(RuntimeRequest::GetGeoSpreadsheet {
+            sequence: None,
+            clip: Some("c_tube".to_owned()),
+            at_flicks: kerf_model::Time::from_seconds(1.0).unwrap().flicks(),
+            max_rows: 4,
+        })
+        .expect("GetGeoSpreadsheet for c_tube succeeds");
+    match resp_tube {
+        RuntimeResponse::GeoSpreadsheet { revision, clips } => {
+            assert_eq!(revision, 1);
+            let tube = clips.get("c_tube").expect("c_tube spreadsheet present");
+            assert!(tube.manifold.watertight);
+            assert!(tube.point_count > 10 && tube.prim_count > 10);
+            assert!(tube.vertex_attrs.iter().any(|c| c.name == "uv"));
+            assert!(tube.point_attrs.iter().all(|c| c.sample.len() <= 4));
+        }
+        other => panic!("expected GeoSpreadsheet response, got {other:?}"),
+    }
+
+    let resp_dag = runtime
+        .execute(RuntimeRequest::GetGeoSpreadsheet {
+            sequence: None,
+            clip: Some("c_dag".to_owned()),
+            at_flicks: kerf_model::Time::from_seconds(5.0).unwrap().flicks(),
+            max_rows: 4,
+        })
+        .expect("GetGeoSpreadsheet for c_dag succeeds");
+    match resp_dag {
+        RuntimeResponse::GeoSpreadsheet { revision, clips } => {
+            assert_eq!(revision, 1);
+            let dag = clips.get("c_dag").expect("c_dag spreadsheet present");
+            assert!(dag.manifold.watertight);
+            assert_eq!(dag.point_count, 42);
+            assert_eq!(dag.prim_count, 80);
+            let (bmin, _bmax) = dag.bounds.expect("dag bounds present");
+            assert!(bmin[1] > -0.2, "wrangle offset should shift +Y: {bmin:?}");
+        }
+        other => panic!("expected GeoSpreadsheet response, got {other:?}"),
+    }
+
+    drop(runtime);
+    let _ = fs::remove_dir_all(directory);
+}

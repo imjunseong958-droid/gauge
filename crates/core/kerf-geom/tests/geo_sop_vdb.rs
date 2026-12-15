@@ -1,7 +1,8 @@
 use kerf_geom::geo::{AttrClass, AttrColumn, GeoTable};
+use kerf_geom::graph::GeoGraphSpec;
 use kerf_geom::sop::{
     self, attrib_promote, copy_to_points, dec_smooth, delete_by_group, extrude, group_by_bounds,
-    merge, scatter, seed_box, seed_circle, seed_grid, seed_icosphere, seed_line, seed_tube,
+    merge, scatter, seed_box, seed_grid, seed_line, seed_sphere, seed_tube,
     subdivide_catmull_clark, sweep, transform, voronoi_fracture, PromoteMode,
 };
 use kerf_geom::vdb::{BooleanOp, SparseSdf};
@@ -30,8 +31,10 @@ fn atomic_seeds_are_watertight_genus_zero_manifolds() {
     assert!(r_box.watertight, "box report: {r_box:?}");
     assert_eq!(r_box.euler_characteristic, 2);
     assert!((signed_volume(&box_geo) - 24.0).abs() < 1e-6);
+    assert!(box_geo.vertex_attrs.contains_key("uv"));
+    assert!(box_geo.vertex_attrs.contains_key("N"));
 
-    let sphere = seed_icosphere(1.5, 2).unwrap();
+    let sphere = seed_sphere(1.5, 2).unwrap();
     let r_sph = sphere.manifold_report();
     assert!(r_sph.watertight, "sphere report: {r_sph:?}");
     assert_eq!(r_sph.euler_characteristic, 2);
@@ -42,6 +45,25 @@ fn atomic_seeds_are_watertight_genus_zero_manifolds() {
     assert!(r_tube.watertight, "tube report: {r_tube:?}");
     assert_eq!(r_tube.euler_characteristic, 2);
     assert!(signed_volume(&tube) > 0.0);
+    assert!(tube.vertex_attrs.contains_key("uv"));
+    assert!(tube.vertex_attrs.contains_key("N"));
+
+    // Verify 4-class Geometry Spreadsheet and canonical GeoGraphSpec hashing.
+    let sheet = tube.spreadsheet(4);
+    assert!(sheet.manifold.watertight);
+    assert!(sheet.vertex_attrs.iter().any(|c| c.name == "uv"));
+    assert!(sheet.point_attrs.iter().any(|c| c.name == "P"));
+
+    let g1 = GeoGraphSpec::parse_json(
+        r#"{"nodes":[{"id":"t","op":"seed_tube","height":2.0,"cols":12}],"output":"t"}"#,
+    )
+    .unwrap();
+    let g2 = GeoGraphSpec::parse_json(
+        r#"{ "output": "t", "nodes": [ { "cols": 12, "op": "seed_tube", "id": "t", "height": 2.0 } ] }"#,
+    )
+    .unwrap();
+    g1.validate().unwrap();
+    assert_eq!(g1.canonical_hash(), g2.canonical_hash());
 }
 
 #[test]
@@ -85,14 +107,14 @@ fn catmull_clark_preserves_euler_characteristic_and_produces_pure_quads() {
 
 #[test]
 fn rmf_sweep_produces_watertight_curved_tube_without_twist_flip() {
-    let mut backbone = seed_line([0.0, 0.0, 0.0], [0.0, 3.0, 0.0], 16).unwrap();
+    let mut backbone = seed_line([0.0, 0.0, 0.0], [0.0, 3.0, 0.0], 16, false, None).unwrap();
     // Bend into an S-curve with an inflection point where Frenet frames would flip 180 deg.
     for (i, p) in backbone.positions.iter_mut().enumerate() {
         let t = i as f64 / 15.0;
         p[0] = 0.6 * (t * std::f64::consts::TAU).sin();
         p[2] = 0.3 * (t * std::f64::consts::PI).sin();
     }
-    let profile = seed_circle(0.2, 12, true).unwrap();
+    let profile = seed_line([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 12, true, Some(0.2)).unwrap();
     let swept = sweep(&backbone, &profile, 0.5, 1.0, 0.6, true).unwrap();
     let rep = swept.manifold_report();
     assert!(rep.watertight, "sweep report: {rep:?}");
@@ -108,7 +130,7 @@ fn scatter_and_copy_to_points_stamps_oriented_instances_deterministically() {
     assert_eq!(pts_a.content_hash(), pts_b.content_hash());
     assert_eq!(pts_a.point_count(), 25);
 
-    let pebble = seed_icosphere(0.1, 1).unwrap();
+    let pebble = seed_sphere(0.1, 1).unwrap();
     let copied = copy_to_points(&pebble, &pts_a).unwrap();
     assert_eq!(copied.polygon_count(), pebble.polygon_count() * 25);
     assert!(copied.prim_attrs.contains_key("copy_id"));
@@ -131,7 +153,7 @@ fn extrude_and_group_ops_tag_faces_and_keep_closed_manifold() {
 
 #[test]
 fn dec_curvature_and_heat_smoothing_satisfy_geometric_invariants() {
-    let mut sph = seed_icosphere(2.0, 2).unwrap();
+    let mut sph = seed_sphere(2.0, 2).unwrap();
     sph.compute_dec_curvature().unwrap();
     let AttrColumn::Float(curv) = sph.point_attrs.get("curvature").unwrap() else {
         panic!("expected float curvature");

@@ -432,6 +432,31 @@ impl RuntimeClient {
         }
     }
 
+    /// Query 4-class Geometry Spreadsheet summaries for procedural `gen=mesh@1` clips.
+    pub fn get_geo_spreadsheet(
+        &self,
+        sequence: Option<&str>,
+        clip: Option<&str>,
+        at_flicks: i64,
+        max_rows: usize,
+    ) -> Result<
+        (
+            u64,
+            std::collections::BTreeMap<String, kerf_model::GeoSpreadsheet>,
+        ),
+        RuntimeError,
+    > {
+        match self.request(RuntimeRequest::GetGeoSpreadsheet {
+            sequence: sequence.map(str::to_owned),
+            clip: clip.map(str::to_owned),
+            at_flicks,
+            max_rows,
+        })? {
+            RuntimeResponse::GeoSpreadsheet { revision, clips } => Ok((revision, clips)),
+            _ => Err(unexpected_response("geoSpreadsheet")),
+        }
+    }
+
     pub fn apply_script_request(
         &self,
         actor: &str,
@@ -1367,6 +1392,7 @@ fn request_is_read_only(request: &RuntimeRequest) -> bool {
         request,
         RuntimeRequest::GetState { .. }
             | RuntimeRequest::GetDocument { .. }
+            | RuntimeRequest::GetGeoSpreadsheet { .. }
             | RuntimeRequest::GetProposalDocuments { .. }
             | RuntimeRequest::GetRender { .. }
             | RuntimeRequest::ListRenders
@@ -1418,6 +1444,7 @@ fn request_has_stable_idempotency_key(request: &RuntimeRequest) -> bool {
         } => !idempotency_key.trim().is_empty(),
         RuntimeRequest::GetState { .. }
         | RuntimeRequest::GetDocument { .. }
+        | RuntimeRequest::GetGeoSpreadsheet { .. }
         | RuntimeRequest::GetProposalDocuments { .. }
         | RuntimeRequest::StartRender { .. }
         | RuntimeRequest::GetRender { .. }
@@ -1462,6 +1489,16 @@ fn decode_response(value: &Value, expected_id: &str) -> Result<RuntimeResponse, 
             .unwrap_or_else(|| {
                 RuntimeError::new(ErrorCode::Unspecified, "runtime request failed")
             }));
+    }
+    if let (Some(revision), Some(geo_clips)) = (
+        object.get("revision").and_then(Value::as_u64),
+        object.get("geoSpreadsheet"),
+    ) {
+        let clips = serde_json::from_value::<
+            std::collections::BTreeMap<String, kerf_model::GeoSpreadsheet>,
+        >(geo_clips.clone())
+        .map_err(|error| RuntimeError::new(ErrorCode::RuntimeProtocolError, error.to_string()))?;
+        return Ok(RuntimeResponse::GeoSpreadsheet { revision, clips });
     }
     if let (Some(revision), Some(document)) = (
         object.get("revision").and_then(Value::as_u64),
@@ -1652,6 +1689,13 @@ pub fn response_value(id: &str, result: Result<RuntimeResponse, RuntimeError>) -
             "ok": true,
             "revision": revision,
             "document": document
+        }),
+        Ok(RuntimeResponse::GeoSpreadsheet { revision, clips }) => json!({
+            "protocolVersion": RequestEnvelope::PROTOCOL_VERSION,
+            "id": id,
+            "ok": true,
+            "revision": revision,
+            "geoSpreadsheet": clips
         }),
         Ok(RuntimeResponse::ProposalDocuments { before, after }) => json!({
             "protocolVersion": RequestEnvelope::PROTOCOL_VERSION,

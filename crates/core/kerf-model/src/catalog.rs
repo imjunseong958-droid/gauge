@@ -1627,10 +1627,19 @@ fn builtin_catalog() -> Catalog {
             "mesh",
             FxKind::Generator,
             Domain::Video,
-            "A 3D mesh clip: prefer authored `.glb` or OpenUSD `.usda` `file` assets built with procedural `kpy.Geo` SOP/VDB/Wrangle graphs; `kind` provides atomic topological seeds (`box`, `ball`, `cylinder`, `sheet`).",
+            "3D mesh clip: inline procedural `geo` DAG (SOP/VDB/Wrangle), external `.glb`/`.gltf`/`.usda`/`.kvdb` `file`, or 5 atomic seeds (`box`, `grid`, `sphere`, `tube`, `line`).",
         )
         .category("Generate")
-        .param(P::choice("kind", &["box", "ball", "cylinder", "sheet"]))
+        .param(P::choice("kind", &["box", "grid", "sphere", "tube", "line"]))
+        .param(
+            P::text("geo", "").doc(
+                "Inline procedural GeoGraph JSON DAG evaluated live per frame (takes precedence over `kind`, uses `p0..p3` and time).",
+            ),
+        )
+        .param(P::number("p0", 0.0).doc("GeoGraph parameter 0."))
+        .param(P::number("p1", 0.0).doc("GeoGraph parameter 1."))
+        .param(P::number("p2", 0.0).doc("GeoGraph parameter 2."))
+        .param(P::number("p3", 0.0).doc("GeoGraph parameter 3."))
         .param(
             P::number("width", 0.25)
                 .range(0.0, 100.0)

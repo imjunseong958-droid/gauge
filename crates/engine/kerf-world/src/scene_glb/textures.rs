@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use kerf_kernel::program::{CompiledProgram, EvalContext, ImageView, ProgramUniforms, StageParams};
 use kerf_media::error::{EngineError, Result};
 
 type Rgb = [u8; 3];
@@ -57,6 +58,20 @@ pub enum Texture {
         #[serde(default)]
         horizon: Option<Rgb>,
     },
+    /// General procedural texture synthesized directly by `kerf-kernel` DSL.
+    Kernel {
+        code: String,
+        #[serde(default)]
+        params: [f32; 8],
+        #[serde(default = "default_white_f32")]
+        c0: [f32; 4],
+        #[serde(default)]
+        c1: [f32; 4],
+    },
+}
+
+fn default_white_f32() -> [f32; 4] {
+    [1.0, 1.0, 1.0, 1.0]
 }
 
 /// What `kerf scene texture` reads.
@@ -129,6 +144,52 @@ fn as_f32(c: Rgb) -> [f32; 3] {
     c.map(f32::from)
 }
 
+fn as_unit_rgba(c: Rgb) -> [f32; 4] {
+    [
+        f32::from(c[0]) / 255.0,
+        f32::from(c[1]) / 255.0,
+        f32::from(c[2]) / 255.0,
+        1.0,
+    ]
+}
+
+/// Evaluate a procedural texture expression via the unified `kerf-kernel` image engine.
+fn eval_kernel_rgb(
+    code: &str,
+    w: usize,
+    h: usize,
+    p: [f32; 8],
+    c0: [f32; 4],
+    c1: [f32; 4],
+) -> Option<Vec<u8>> {
+    let prog = CompiledProgram::compile(code).ok()?;
+    let dummy = vec![0.0f32; w * h * 4];
+    let uniforms = ProgramUniforms {
+        time: 0.0,
+        progress: 0.0,
+        mix: 1.0,
+        stages: vec![StageParams { p, c0, c1 }],
+        ..Default::default()
+    };
+    let ctx = EvalContext {
+        color: ImageView { px: &dummy, w, h },
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: None,
+        uniforms: &uniforms,
+    };
+    let rgba = prog.eval_image(&ctx);
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.push(byte((px[0] * 255.0).round()));
+        rgb.push(byte((px[1] * 255.0).round()));
+        rgb.push(byte((px[2] * 255.0).round()));
+    }
+    Some(rgb)
+}
+
 /// What is left of `v` after its whole part, never negative.
 fn fract(v: f32) -> f32 {
     v - v.floor()
@@ -167,13 +228,28 @@ impl Texture {
     pub fn pixels(&self, w: usize, h: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(w * h * 3);
         match self {
+            Self::Kernel {
+                code,
+                params,
+                c0,
+                c1,
+            } => {
+                if let Some(rgb) = eval_kernel_rgb(code, w, h, *params, *c0, *c1) {
+                    return rgb;
+                }
+                out.resize(w * h * 3, 0);
+            }
             Self::Checker { a, b, cells } => {
-                let cell = |i: usize, side: usize| (i as i64 * cells).div_euclid(side as i64);
-                for y in 0..h {
-                    for x in 0..w {
-                        let even = (cell(x, w) + cell(y, h)).rem_euclid(2) == 0;
-                        out.extend(if even { a } else { b });
-                    }
+                let code = "let s = floor(uv.x * p0) + floor(uv.y * p0); let odd = step(0.5, fract(s * 0.5)); vec4(mix(c0.rgb, c1.rgb, odd), 1.0)";
+                if let Some(rgb) = eval_kernel_rgb(
+                    code,
+                    w,
+                    h,
+                    [*cells as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    as_unit_rgba(*a),
+                    as_unit_rgba(*b),
+                ) {
+                    return rgb;
                 }
             }
             Self::Stripes {
@@ -182,12 +258,19 @@ impl Texture {
                 bands,
                 vertical,
             } => {
-                for y in 0..h {
-                    for x in 0..w {
-                        let (i, side) = if *vertical { (x, w) } else { (y, h) };
-                        let even = (i as i64 * bands).div_euclid(side as i64).rem_euclid(2) == 0;
-                        out.extend(if even { a } else { b });
-                    }
+                let axis = if *vertical { "uv.x" } else { "uv.y" };
+                let code = format!(
+                    "let odd = step(0.5, fract(floor({axis} * p0) * 0.5)); vec4(mix(c0.rgb, c1.rgb, odd), 1.0)"
+                );
+                if let Some(rgb) = eval_kernel_rgb(
+                    &code,
+                    w,
+                    h,
+                    [*bands as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    as_unit_rgba(*a),
+                    as_unit_rgba(*b),
+                ) {
+                    return rgb;
                 }
             }
             Self::Gradient {
@@ -195,20 +278,29 @@ impl Texture {
                 bottom,
                 horizon,
             } => {
-                let (top, bottom) = (as_f32(*top), as_f32(*bottom));
-                for t in linspace(0.0, 1.0, h) {
-                    let colour = match horizon {
-                        None => mixed(top, bottom, t),
-                        Some(horizon) if t <= 0.5 => {
-                            mixed(top, as_f32(*horizon), (t * 2.0).clamp(0.0, 1.0))
-                        }
-                        Some(horizon) => {
-                            mixed(as_f32(*horizon), bottom, ((t - 0.5) * 2.0).clamp(0.0, 1.0))
-                        }
-                    };
-                    for _ in 0..w {
-                        out.extend(colour.map(byte));
-                    }
+                let (code, p) = match horizon {
+                    None => (
+                        "vec4(mix(c0.rgb, c1.rgb, uv.y), 1.0)",
+                        [0.0f32; 8],
+                    ),
+                    Some(h_col) => (
+                        "let hcol = vec3(p0, p1, p2); let lo = mix(c0.rgb, hcol, clamp(uv.y * 2.0, 0.0, 1.0)); let hi = mix(hcol, c1.rgb, clamp((uv.y - 0.5) * 2.0, 0.0, 1.0)); vec4(mix(lo, hi, step(0.5, uv.y)), 1.0)",
+                        [
+                            f32::from(h_col[0]) / 255.0,
+                            f32::from(h_col[1]) / 255.0,
+                            f32::from(h_col[2]) / 255.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ],
+                    ),
+                };
+                if let Some(rgb) =
+                    eval_kernel_rgb(code, w, h, p, as_unit_rgba(*top), as_unit_rgba(*bottom))
+                {
+                    return rgb;
                 }
             }
             Self::Wood {
@@ -397,7 +489,7 @@ pub fn run_texture_spec(spec: &TextureSpec, base_dir: &Path) -> Result<TextureRe
         Texture::Concrete { tiles, .. } => ("tiles", *tiles),
         Texture::Checker { cells, .. } => ("cells", *cells),
         Texture::Stripes { bands, .. } => ("bands", *bands),
-        Texture::Water { .. } | Texture::Gradient { .. } => ("", 0),
+        Texture::Water { .. } | Texture::Gradient { .. } | Texture::Kernel { .. } => ("", 0),
     };
     if count.unsigned_abs() > u64::from(MOST_PIXELS_A_SIDE) {
         return Err(EngineError::msg(format!(

@@ -2,7 +2,8 @@
 //! what it reads beside the project: the catalog's effects and clip properties, and fonts.
 
 use super::tools::{
-    input, strip_top_level_nulls, CutsWith, EyeWith, FlickerWith, LookInput, PickInput, Toggle,
+    input, strip_top_level_nulls, CutsWith, EyeWith, FlickerWith, GeoSpreadsheetWith, LookInput,
+    PickInput, Toggle,
 };
 use super::{program, program_position, MAX_LOOK_FRAMES, MAX_SHEET_FRAMES};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
@@ -20,13 +21,23 @@ const MAX_FOUND_FX: usize = 20;
 /// How many clip properties `effects` gives.
 const MAX_FOUND_PROPERTIES: usize = 6;
 
+#[derive(Clone, Copy)]
+struct LookBeside {
+    eye: bool,
+    flicker: bool,
+    match_sensor: bool,
+    world: bool,
+    geo: bool,
+    pick: bool,
+}
+
 impl KerfMcpRouter {
     pub(crate) fn look(&self, arguments: Value) -> Result<Value, McpError> {
         let mut arguments = strip_top_level_nulls(arguments);
-        // `world: false` and `flicker: false` ask for nothing and are read as not given:
-        // neither should stop another argument from being accepted alone.
+        // `world: false`, `flicker: false`, and `geo: false` ask for nothing and are read as not given:
+        // none should stop another argument from being accepted alone.
         if let Some(given) = arguments.as_object_mut() {
-            for flag in ["world", "flicker"] {
+            for flag in ["world", "flicker", "geo"] {
                 if given.get(flag) == Some(&Value::Bool(false)) {
                     given.remove(flag);
                 }
@@ -59,6 +70,11 @@ impl KerfMcpRouter {
                 .keys()
                 .all(|name| matches!(name.as_str(), "world" | "at" | "sequence" | "proposal"))
         });
+        let beside_geo = arguments.as_object().is_some_and(|given| {
+            given
+                .keys()
+                .all(|name| matches!(name.as_str(), "geo" | "at" | "sequence" | "proposal"))
+        });
         let beside_pick = arguments.as_object().is_some_and(|given| {
             given
                 .keys()
@@ -82,14 +98,15 @@ impl KerfMcpRouter {
                 "`pass` draws program frames or a contact sheet (`at` or `sheet`), not with named analysis queries",
             ));
         }
-        if let Some(read) = self.look_named(
-            &input,
-            beside_eye,
-            beside_flicker,
-            beside_match_sensor,
-            beside_world,
-            beside_pick,
-        )? {
+        let beside = LookBeside {
+            eye: beside_eye,
+            flicker: beside_flicker,
+            match_sensor: beside_match_sensor,
+            world: beside_world,
+            geo: beside_geo,
+            pick: beside_pick,
+        };
+        if let Some(read) = self.look_named(&input, beside)? {
             return Ok(read);
         }
         asked_together(&input)?;
@@ -202,17 +219,9 @@ impl KerfMcpRouter {
     /// sequence, proposal, or range: where the eye is across cuts, what frames cost, a
     /// signal's keys from a sound, a take held to its guide, a shot, a mesh's file, what shows
     /// and what stands, and recordings lined up. None where none of them is asked for.
-    fn look_named(
-        &self,
-        input: &LookInput,
-        beside_eye: bool,
-        beside_flicker: bool,
-        beside_match_sensor: bool,
-        beside_world: bool,
-        beside_pick: bool,
-    ) -> Result<Option<Value>, McpError> {
+    fn look_named(&self, input: &LookInput, beside: LookBeside) -> Result<Option<Value>, McpError> {
         if input.world == Some(true) {
-            if !beside_world {
+            if !beside.world {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     "`world` is used alone, or with a single `at`, `sequence`, or `proposal`",
@@ -226,8 +235,23 @@ impl KerfMcpRouter {
             }
             return self.look_world(input).map(Some);
         }
+        if let Some(geo_req) = geo_spreadsheet_asked(input.geo.as_ref())? {
+            if !beside.geo {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`geo` is used alone, or with a single `at`, `sequence`, or `proposal`",
+                ));
+            }
+            if input.at.len() > 1 {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`geo` takes at most one `at` position",
+                ));
+            }
+            return self.look_geo_spreadsheet(input, geo_req).map(Some);
+        }
         if let Some(pick) = &input.pick {
-            if !beside_pick {
+            if !beside.pick {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     "`pick` is used alone, or with `sequence` or `proposal`",
@@ -245,7 +269,7 @@ impl KerfMcpRouter {
                 .map(Some);
         }
         if let Some(subjects) = eye_subjects(input.eye.as_ref())? {
-            if !beside_eye {
+            if !beside.eye {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     "`eye` is of the cuts of a sequence's picture, and is used alone, or with `sequence`, `proposal`, `from`, or `to`",
@@ -257,7 +281,7 @@ impl KerfMcpRouter {
                 .map(Some);
         }
         if let Some(flicker_opts) = flicker_asked(input.flicker.as_ref())? {
-            if !beside_flicker {
+            if !beside.flicker {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     "`flicker` measures temporal stability of a sequence, and is used alone, or with `sequence`, `proposal`, `from`, or `to`",
@@ -451,7 +475,7 @@ impl KerfMcpRouter {
             return Ok(Some(out));
         }
         if let Some(match_sensor) = &input.match_sensor {
-            if !beside_match_sensor {
+            if !beside.match_sensor {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     "`matchSensor` solves an L5 optical/grain match, and is used alone or with `sequence` or `proposal`",
@@ -730,6 +754,50 @@ impl KerfMcpRouter {
         Ok(sheet.unwrap_or_else(|| json!({ "exists": false })))
     }
 
+    /// 4-class Geometry Spreadsheet (Detail / Primitive / Point / Vertex) for `gen=mesh@1` clips.
+    pub(super) fn look_geo_spreadsheet(
+        &self,
+        input: &LookInput,
+        req: GeoSpreadsheetWith,
+    ) -> Result<Value, McpError> {
+        let (revision, project) = self.project_at(input.proposal.as_deref())?;
+        let seq = program(&project, input.sequence.as_deref())?;
+        let at = match input.at.first() {
+            Some(raw) => {
+                let t = program_position(&project, seq, raw)?;
+                if t.is_negative() {
+                    return Err(McpError::new(
+                        McpCode::InvalidArguments,
+                        format!("`geo` `at` position `{raw}` is before 0"),
+                    ));
+                }
+                t
+            }
+            None => Time::ZERO,
+        };
+        let rows = req.rows.unwrap_or(16).clamp(1, 256);
+        let mut clips = BTreeMap::new();
+        for track in &seq.tracks {
+            for clip in &track.clips {
+                if let Some(target_id) = req.clip.as_deref()
+                    && clip.id.as_str() != target_id
+                {
+                    continue;
+                }
+                if let Some(sheet) = kerf_compose::clip_geo_spreadsheet(clip, at, rows) {
+                    clips.insert(clip.id.to_string(), sheet);
+                }
+            }
+        }
+        Ok(json!({
+            "schema": "kerf.geo.spreadsheet.v1",
+            "revision": revision,
+            "sequence": seq.id.as_str(),
+            "at": at.seconds(),
+            "clips": clips,
+        }))
+    }
+
     /// O(1) hard-edged `Pass::Ids` pixel pick at normalized `{x, y, at?}` returning the hit clip id.
     fn look_pick(
         &self,
@@ -960,6 +1028,7 @@ fn parse_pass(given: Option<&str>) -> Result<kerf_model::Pass, McpError> {
 /// Whether `input` asks for one of the named analysis queries handled by [`KerfMcpRouter::look_named`].
 fn has_named_reading(input: &LookInput) -> bool {
     input.world == Some(true)
+        || !matches!(input.geo, None | Some(Toggle::Off))
         || input.pick.is_some()
         || !matches!(input.eye, None | Some(Toggle::Off))
         || input.cost
@@ -993,6 +1062,23 @@ fn flicker_asked(
         Some(Toggle::Wrong) => Err(McpError::new(
             McpCode::InvalidArguments,
             "`flicker` takes `true`, `false`, or `{\"maxFrames\"?, \"compensateCamera\"?, \"regions\"?}`",
+        )),
+    }
+}
+
+fn geo_spreadsheet_asked(
+    given: Option<&Toggle<GeoSpreadsheetWith>>,
+) -> Result<Option<GeoSpreadsheetWith>, McpError> {
+    match given {
+        None | Some(Toggle::Off) => Ok(None),
+        Some(Toggle::On) => Ok(Some(GeoSpreadsheetWith::default())),
+        Some(Toggle::With(with)) => Ok(Some(GeoSpreadsheetWith {
+            clip: with.clip.clone(),
+            rows: with.rows,
+        })),
+        Some(Toggle::Wrong) => Err(McpError::new(
+            McpCode::InvalidArguments,
+            "`geo` takes `true`, `false`, or `{\"clip\"?, \"rows\"?}`",
         )),
     }
 }

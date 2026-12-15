@@ -1044,7 +1044,7 @@ sequence main rate=24 size=1280x720
       set kind=box width=0.4 height=0.4 length=0.2 x=0 y=0 z=1.5
   track V2 video
     clip front gen=mesh@1 at=0f dur=24f
-      set kind=ball width=0.2 height=0.2 length=0.2 x={0f:-0.4 23f:0.4} y=0 z=0.2
+      set kind=sphere width=0.2 height=0.2 length=0.2 x={0f:-0.4 23f:0.4} y=0 z=0.2
 "#;
         let project = kerf_lang::parse_document(doc, Catalog::bundled())
             .expect("valid kerf doc")

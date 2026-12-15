@@ -16,7 +16,7 @@ use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::skel::{
     JointLimits, JointSpec, JointType, LinkCollider, LinkInertia, LinkShape, Skeleton,
 };
-use kerf_geom::sop::{merge, seed_box, seed_icosphere, seed_tube};
+use kerf_geom::sop::{merge, seed_box, seed_sphere, seed_tube};
 
 use crate::{InterchangeCode, InterchangeError};
 
@@ -205,7 +205,7 @@ fn shape_to_geo(shape: &RawShape) -> Result<GeoTable, InterchangeError> {
                 .map_err(|e| err_invalid(format!("URDF cylinder normals error: {e}")))?;
             return Ok(tube);
         }
-        RawShape::Sphere { radius } => seed_icosphere(radius.max(1e-4), 2),
+        RawShape::Sphere { radius } => seed_sphere(radius.max(1e-4), 2),
     };
     geo.map_err(|e| err_invalid(format!("URDF primitive geometry error: {e}")))
 }

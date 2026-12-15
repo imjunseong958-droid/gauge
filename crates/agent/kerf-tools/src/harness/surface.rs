@@ -57,6 +57,7 @@ pub(super) const MEASURE_FIELDS: &[&str] = &[
     "takes",
     "pick",
     "world",
+    "geo",
 ];
 pub(super) const CATALOG_FIELDS: &[&str] = &[
     "skill", "help", "preset", "presets", "effect", "effects", "font", "area", "file",

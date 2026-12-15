@@ -1,5 +1,5 @@
 use kerf_geom::geo::AttrColumn;
-use kerf_geom::sop::seed_icosphere;
+use kerf_geom::sop::seed_sphere;
 use kerf_kernel::program::{
     CompiledProgram, InputMask, KernelDomain, ProgramUniforms, StageParams,
 };
@@ -7,7 +7,7 @@ use kerf_kernel::wrangle::{apply_wrangle, wrangle_param_jacobian, WrangleTarget}
 
 #[test]
 fn geometry_wrangle_displaces_positions_and_emits_fused_geometry_wgsl() {
-    let sphere = seed_icosphere(1.0, 2).unwrap();
+    let sphere = seed_sphere(1.0, 2).unwrap();
     let prog = CompiledProgram::compile_geometry("P + N * (p0 * sin(P.x * 3.0 + p1))").unwrap();
     assert_eq!(prog.domain(), KernelDomain::Geometry);
     assert!(prog.inputs().contains(InputMask::WORLD_POS));
@@ -44,7 +44,7 @@ fn geometry_wrangle_displaces_positions_and_emits_fused_geometry_wgsl() {
 
 #[test]
 fn geometry_wrangle_forward_ad_matches_finite_differences() {
-    let sphere = seed_icosphere(1.2, 1).unwrap();
+    let sphere = seed_sphere(1.2, 1).unwrap();
     let prog = CompiledProgram::compile_geometry("P + N * (p0 * cos(P.y * 2.0 + p1))").unwrap();
     let base_p0 = 0.3f32;
     let base_p1 = 0.7f32;
@@ -94,7 +94,7 @@ fn geometry_wrangle_forward_ad_matches_finite_differences() {
 
 #[test]
 fn geometry_wrangle_lazily_computes_dec_curvature_and_writes_groups_and_attrs() {
-    let sphere = seed_icosphere(2.0, 2).unwrap();
+    let sphere = seed_sphere(2.0, 2).unwrap();
     assert!(!sphere.point_attrs.contains_key("curvature"));
 
     let prog_attr = CompiledProgram::compile_geometry("curvature * 2.0").unwrap();

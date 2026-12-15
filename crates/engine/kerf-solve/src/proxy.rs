@@ -3169,7 +3169,7 @@ pub fn write_grey_masks_video(masks: &[BinaryMask], fps: u32, out_path: &Path) -
 
 /// Parameters for one-shot zero-model fitting of an authored proxy to a reference ([`auto_block_proxy`]).
 pub struct AutoBlockSpec<'a> {
-    /// Target coarse 3D atomic seed kind (`"box"`, `"ball"`, `"cylinder"`, or `"sheet"`).
+    /// Target coarse 3D atomic seed kind (`"box"`, `"sphere"`, `"tube"`, `"grid"`, or `"line"`).
     pub kind: &'a str,
     /// Clip ID to assign to the emitted proxy clip.
     pub clip_id: &'a str,
@@ -3565,14 +3565,75 @@ pub(crate) fn follow_with_recovery(
 
 fn proxy_kind_defaults(kind: &str) -> (&'static str, [f64; 3], &'static str, Option<&'static str>) {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "ball" | "sphere" => ("ball", [0.60, 0.60, 0.60], "#888888", None),
-        "cylinder" | "capsule" | "human" | "person" | "walker" | "character" => {
-            ("cylinder", [0.38, 0.95, 0.38], "#2668b8", None)
-        }
-        "sheet" | "plane" => ("sheet", [1.00, 1.00, 0.05], "#888888", None),
-        "car" | "vehicle" | "sedan" => ("box", [0.85, 0.45, 1.55], "#b82c24", None),
+        "sphere" => ("sphere", [0.60, 0.60, 0.60], "#888888", None),
+        "tube" => ("tube", [0.38, 0.95, 0.38], "#2668b8", None),
+        "grid" => ("grid", [1.00, 1.00, 0.05], "#888888", None),
+        "line" => ("line", [0.60, 0.05, 0.05], "#888888", None),
         _ => ("box", [0.60, 0.60, 0.60], "#888888", None),
     }
+}
+
+fn infer_box_dimensions_from_outlines(
+    outlines: &[Vec<[f64; 2]>],
+    frame_aspect: f64,
+    lift_points: &[LiftedPoint],
+    def_h: f64,
+) -> Option<[f64; 3]> {
+    let mut aspects: Vec<f64> = outlines
+        .iter()
+        .filter_map(|poly| {
+            if poly.len() < 3 {
+                return None;
+            }
+            let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &[x, y] in poly {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            if dx > 1e-4 && dy > 1e-4 {
+                Some((dx * frame_aspect) / dy)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if aspects.is_empty() {
+        return None;
+    }
+    aspects.sort_by(f64::total_cmp);
+    let alpha = aspects[aspects.len() / 2].clamp(0.2, 6.0);
+
+    let mut headings: Vec<f64> = lift_points.iter().map(|p| p.rotate_y).collect();
+    let theta_rad = if headings.is_empty() {
+        0.0
+    } else {
+        headings.sort_by(f64::total_cmp);
+        headings[headings.len() / 2].to_radians()
+    };
+    let c = theta_rad.cos().abs();
+    let s = theta_rad.sin().abs();
+
+    // Closed-form projective silhouette aspect inversion:
+    //   projected horizontal span ≈ W |cos θ| + L |sin θ| ≈ α · H.
+    // Elongated horizontal objects (α > 1.25) solve with lateral-to-longitudinal ratio γ = 0.55;
+    // compact/vertical objects solve isotropically (W = L) without semantic preset tables.
+    let (w, l) = if alpha > 1.25 {
+        let gamma = 0.55;
+        let denom = (gamma * c + s).max(0.35);
+        let l = (alpha * def_h / denom).clamp(def_h, def_h * 5.0);
+        let w = (gamma * l).clamp(def_h * 0.4, l);
+        (w, l)
+    } else {
+        let denom = (c + s).max(0.7);
+        let side = (alpha * def_h / denom).clamp(def_h * 0.25, def_h * 1.5);
+        (side, side)
+    };
+    Some([round4(w), round4(def_h), round4(l)])
 }
 
 /// One-shot zero-model pipeline fitting an authored proxy to a reference:
@@ -3649,7 +3710,8 @@ pub fn auto_block_proxy(
     }
 
     // 5. Extract foot contacts and lift 2D -> 3D trajectory via Anisotropic Projective BA.
-    let (canonical_kind, [def_w, def_h, def_l], color, anim) = proxy_kind_defaults(spec.kind);
+    let (canonical_kind, [mut def_w, mut def_h, mut def_l], color, anim) =
+        proxy_kind_defaults(spec.kind);
     let observations = observations_from_outlines(first_f, &followed.outlines);
     if observations.is_empty() {
         return Err(EngineError::msg(
@@ -3665,6 +3727,18 @@ pub fn auto_block_proxy(
         spec.smooth,
         def_h,
     )?;
+    if canonical_kind == "box"
+        && let Some([iw, ih, il]) = infer_box_dimensions_from_outlines(
+            &followed.outlines,
+            *fw as f64 / (*fh).max(1) as f64,
+            &lift.points,
+            def_h,
+        )
+    {
+        def_w = iw;
+        def_h = ih;
+        def_l = il;
+    }
 
     // 6. Build lightweight proxy-only scratch project (camera + new 3D proxy clip) for fast Bilevel
     // refinement and epistemic trust video writing without decoding source video frames.

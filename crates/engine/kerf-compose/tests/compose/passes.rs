@@ -201,7 +201,7 @@ fn a_normals_pass_says_which_way_each_pixel_faces() {
     // while different surface normals shade to distinct neutral-grey values.
     let ball = |color: &str| {
         format!(
-            "  track V1 video\n    clip b gen=mesh@1 at=0f dur=24f\n      set kind=ball width=0.8 height=0.8 length=0.8 z=1.5 color={color}\n"
+            "  track V1 video\n    clip b gen=mesh@1 at=0f dur=24f\n      set kind=sphere width=0.8 height=0.8 length=0.8 z=1.5 color={color}\n"
         )
     };
     let red_clay = self::frame(&ball("#ff1010"), Pass::Clay);

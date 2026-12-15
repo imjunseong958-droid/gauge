@@ -89,19 +89,19 @@ sequence snowman name="Snowman orbit" rate=16 size=832x480 audio=48000 start=00:
       set y=0.5 three_d=true z=3 rotate_x=-90 scale=40 color=#eef1f5
   track V3 video
     clip snow_base gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set y=0.22 z=2 kind=ball width=0.56 height=0.56 length=0.56 color=#ffffff
+      set y=0.22 z=2 kind=sphere width=0.56 height=0.56 length=0.56 color=#ffffff
   track V4 video
     clip snow_belly gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set y=-0.2 z=2 kind=ball width=0.42 height=0.42 length=0.42 color=#ffffff
+      set y=-0.2 z=2 kind=sphere width=0.42 height=0.42 length=0.42 color=#ffffff
   track V5 video
     clip snow_head gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set y=-0.52 z=2 kind=ball width=0.3 height=0.3 length=0.3 color=#ffffff
+      set y=-0.52 z=2 kind=sphere width=0.3 height=0.3 length=0.3 color=#ffffff
   track V6 video
     clip snow_brim gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set y=-0.66 z=2 kind=cylinder width=0.36 height=0.03 length=0.36 color=#202020
+      set y=-0.66 z=2 kind=tube width=0.36 height=0.03 length=0.36 color=#202020
   track V7 video
     clip snow_hat gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set y=-0.78 z=2 kind=cylinder width=0.22 height=0.22 length=0.22 color=#202020
+      set y=-0.78 z=2 kind=tube width=0.22 height=0.22 length=0.22 color=#202020
   track V8 video
     clip snow_nose gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set y=-0.52 z=1.8 kind=box width=0.05 height=0.05 length=0.2 color=#ff7a1a
@@ -113,10 +113,10 @@ sequence snowman name="Snowman orbit" rate=16 size=832x480 audio=48000 start=00:
       set x=0.2077 y=-0.26 z=2 rotation=25 kind=box width=0.36 height=0.03 length=0.03 color=#5a3a1a
   track V11 video
     clip snow_tree gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.9231 y=-0.15 z=4.5 kind=cylinder width=0.5 height=1.3 length=0.5 color=#1f5a2a
+      set x=0.9231 y=-0.15 z=4.5 kind=tube width=0.5 height=1.3 length=0.5 color=#1f5a2a
   track V12 video
     clip snow_tree2 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-1.0962 y=0 z=5.5 kind=cylinder width=0.4 height=1 length=0.4 color=#1f5a2a
+      set x=-1.0962 y=0 z=5.5 kind=tube width=0.4 height=1 length=0.4 color=#1f5a2a
   track V13 video
     clip snow_sun gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=0.5 y=0.8 z=0.5 kind=directional intensity=1 shadow=0.7
@@ -159,22 +159,22 @@ sequence solar name="Planets round a sun" rate=16 size=832x480 audio=48000 start
       set color=#05060c
   track V2 video
     clip sun gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set z=3 kind=ball width=0.7 height=0.7 length=0.7 color=#ffcc33
+      set z=3 kind=sphere width=0.7 height=0.7 length=0.7 color=#ffcc33
   track V3 video
     clip mercury gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=(cos(t*2.2+0.4)*0.3577) y=(sin(t*2.2+0.4)*-0.1364) z=(3+sin(t*2.2+0.4)*0.62) kind=ball width=0.1 height=0.1 length=0.1 color=#b0a090
+      set x=(cos(t*2.2+0.4)*0.3577) y=(sin(t*2.2+0.4)*-0.1364) z=(3+sin(t*2.2+0.4)*0.62) kind=sphere width=0.1 height=0.1 length=0.1 color=#b0a090
   track V4 video
     clip earth gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=(cos(t*1.3+2.1)*0.6058) y=(sin(t*1.3+2.1)*-0.231) z=(3+sin(t*1.3+2.1)*1.05) kind=ball width=0.18 height=0.18 length=0.18 color=#3a7bd5
+      set x=(cos(t*1.3+2.1)*0.6058) y=(sin(t*1.3+2.1)*-0.231) z=(3+sin(t*1.3+2.1)*1.05) kind=sphere width=0.18 height=0.18 length=0.18 color=#3a7bd5
   track V5 video
     clip mars gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=(cos(t*0.95+4)*0.8654) y=(sin(t*0.95+4)*-0.33) z=(3+sin(t*0.95+4)*1.5) kind=ball width=0.14 height=0.14 length=0.14 color=#c1440e
+      set x=(cos(t*0.95+4)*0.8654) y=(sin(t*0.95+4)*-0.33) z=(3+sin(t*0.95+4)*1.5) kind=sphere width=0.14 height=0.14 length=0.14 color=#c1440e
   track V6 video
     clip jupiter gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=(cos(t*0.6+5.2)*1.2404) y=(sin(t*0.6+5.2)*-0.473) z=(3+sin(t*0.6+5.2)*2.15) kind=ball width=0.34 height=0.34 length=0.34 color=#d9b38c
+      set x=(cos(t*0.6+5.2)*1.2404) y=(sin(t*0.6+5.2)*-0.473) z=(3+sin(t*0.6+5.2)*2.15) kind=sphere width=0.34 height=0.34 length=0.34 color=#d9b38c
   track V7 video
     clip ring gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=(cos(t*0.6+5.2)*1.2404) y=(sin(t*0.6+5.2)*-0.473) z=(3+sin(t*0.6+5.2)*2.15) kind=cylinder width=0.62 height=0.012 length=0.62 color=#e8d8b0
+      set x=(cos(t*0.6+5.2)*1.2404) y=(sin(t*0.6+5.2)*-0.473) z=(3+sin(t*0.6+5.2)*2.15) kind=tube width=0.62 height=0.012 length=0.62 color=#e8d8b0
   track V8 video
     clip sunlight gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=0 y=0 z=3 kind=point intensity=2.2
@@ -221,13 +221,13 @@ sequence robot name="Robot walks up" rate=16 size=832x480 audio=48000 start=00:0
       set y=-0.45 z={0f:6.5 80f:1.6} kind=box width=0.34 height=0.26 length=0.28 color=#d8d8d8
   track V12 video
     clip bot_eye_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01 parent=bot
-      set x=-0.0462 y=-0.47 z={0f:6.34 80f:1.44} rotate_x=90 kind=cylinder width=0.07 height=0.04 length=0.07 color=#40e0ff
+      set x=-0.0462 y=-0.47 z={0f:6.34 80f:1.44} rotate_x=90 kind=tube width=0.07 height=0.04 length=0.07 color=#40e0ff
   track V13 video
     clip bot_eye_r gen=mesh@1 at=00:00:00:00 dur=00:00:05:01 parent=bot
-      set x=0.0462 y=-0.47 z={0f:6.34 80f:1.44} rotate_x=90 kind=cylinder width=0.07 height=0.04 length=0.07 color=#40e0ff
+      set x=0.0462 y=-0.47 z={0f:6.34 80f:1.44} rotate_x=90 kind=tube width=0.07 height=0.04 length=0.07 color=#40e0ff
   track V14 video
     clip bot_antenna gen=mesh@1 at=00:00:00:00 dur=00:00:05:01 parent=bot
-      set y=-0.66 z={0f:6.5 80f:1.6} kind=cylinder width=0.03 height=0.16 length=0.03 color=#d8d8d8
+      set y=-0.66 z={0f:6.5 80f:1.6} kind=tube width=0.03 height=0.16 length=0.03 color=#d8d8d8
   track V15 video
     clip bot_leg_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01 parent=bot
       set x=-0.075 y=0.35 z={0f:6.5 80f:1.6} rotate_x=(sin(t*6.2832)*28) kind=box width=0.14 height=0.3 length=0.16 color=#8a8a8a
@@ -295,7 +295,7 @@ sequence city name="Flight between towers" rate=16 size=832x480 audio=48000 star
       set x=0.9231 y=-0.75 z=14.5 kind=box width=1.3 height=2.5 length=1.1 color=#8fa3b8
   track V15 video
     clip spire gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set y=-2.1 z=17.5 kind=cylinder width=0.5 height=5.2 length=0.5 color=#d0d8e0
+      set y=-2.1 z=17.5 kind=tube width=0.5 height=5.2 length=0.5 color=#d0d8e0
   track V16 video
     clip city_sun gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=0.6 y=0.6 z=0.5 kind=directional intensity=1
@@ -321,25 +321,25 @@ sequence bowling name="A strike" rate=16 size=832x480 audio=48000 start=00:00:00
       set x=0.6923 y=0.5 z=6 kind=box width=0.12 height=0.06 length=12 color=#2a2a2a
   track V5 video
     clip ball gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x={0f:0.1442 48f:0 80f:-0.1154} y=0.32 z={0f:2.6 48f:7.6 80f:10.5} kind=ball width=0.36 height=0.36 length=0.36 color=#1b3fa8
+      set x={0f:0.1442 48f:0 80f:-0.1154} y=0.32 z={0f:2.6 48f:7.6 80f:10.5} kind=sphere width=0.36 height=0.36 length=0.36 color=#1b3fa8
   track V6 video
     clip pin0 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0 y={0f:0.22 48f:0.22 62f:0.4} z={0f:8 48f:8 80f:9.2} rotation={0f:0 48f:0 62f:55} kind=cylinder width=0.16 height=0.56 length=0.16 color=#ffffff
+      set x=0 y={0f:0.22 48f:0.22 62f:0.4} z={0f:8 48f:8 80f:9.2} rotation={0f:0 48f:0 62f:55} kind=tube width=0.16 height=0.56 length=0.16 color=#ffffff
   track V7 video
     clip pin1 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.1269 y={0f:0.22 50f:0.22 64f:0.4} z={0f:8.4 50f:8.4 80f:9.8} rotation={0f:0 50f:0 64f:-65} kind=cylinder width=0.16 height=0.56 length=0.16 color=#ffffff
+      set x=-0.1269 y={0f:0.22 50f:0.22 64f:0.4} z={0f:8.4 50f:8.4 80f:9.8} rotation={0f:0 50f:0 64f:-65} kind=tube width=0.16 height=0.56 length=0.16 color=#ffffff
   track V8 video
     clip pin2 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.1269 y={0f:0.22 52f:0.22 66f:0.4} z={0f:8.4 52f:8.4 80f:10} rotation={0f:0 52f:0 66f:75} kind=cylinder width=0.16 height=0.56 length=0.16 color=#ffffff
+      set x=0.1269 y={0f:0.22 52f:0.22 66f:0.4} z={0f:8.4 52f:8.4 80f:10} rotation={0f:0 52f:0 66f:75} kind=tube width=0.16 height=0.56 length=0.16 color=#ffffff
   track V9 video
     clip pin3 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.2538 y={0f:0.22 54f:0.22 68f:0.4} z={0f:8.8 54f:8.8 80f:10.6} rotation={0f:0 54f:0 68f:-85} kind=cylinder width=0.16 height=0.56 length=0.16 color=#ffffff
+      set x=-0.2538 y={0f:0.22 54f:0.22 68f:0.4} z={0f:8.8 54f:8.8 80f:10.6} rotation={0f:0 54f:0 68f:-85} kind=tube width=0.16 height=0.56 length=0.16 color=#ffffff
   track V10 video
     clip pin4 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0 y={0f:0.22 56f:0.22 70f:0.4} z={0f:8.8 56f:8.8 80f:10.8} rotation={0f:0 56f:0 70f:95} kind=cylinder width=0.16 height=0.56 length=0.16 color=#ffffff
+      set x=0 y={0f:0.22 56f:0.22 70f:0.4} z={0f:8.8 56f:8.8 80f:10.8} rotation={0f:0 56f:0 70f:95} kind=tube width=0.16 height=0.56 length=0.16 color=#ffffff
   track V11 video
     clip pin5 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.2538 y={0f:0.22 58f:0.22 72f:0.4} z={0f:8.8 58f:8.8 80f:11} rotation={0f:0 58f:0 72f:105} kind=cylinder width=0.16 height=0.56 length=0.16 color=#ffffff
+      set x=0.2538 y={0f:0.22 58f:0.22 72f:0.4} z={0f:8.8 58f:8.8 80f:11} rotation={0f:0 58f:0 72f:105} kind=tube width=0.16 height=0.56 length=0.16 color=#ffffff
   track V12 video
     clip strike gen=signal@1 at=00:00:00:00 dur=00:00:05:01
       set value={0f:0 47f:0 48f:1 52f:1 56f:0}
@@ -362,16 +362,16 @@ sequence donut name="A donut turns" rate=16 size=832x480 audio=48000 start=00:00
       set y=0.5 three_d=true z=2 rotate_x=-90 scale=30 color=#b89068
   track V3 video
     clip plate gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set y=0.48 z=1.6 kind=cylinder width=1.5 height=0.04 length=1.5 color=#f6f6f6
+      set y=0.48 z=1.6 kind=tube width=1.5 height=0.04 length=1.5 color=#f6f6f6
   track V4 video
     clip ring_cake gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set y=0.28 z=1.6 height=0.36 file="models/donut.glb" animation="Spin"
   track V5 video
     clip cup gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.7212 y=0.3 z=2.6 kind=cylinder width=0.34 height=0.4 length=0.34 color=#ffffff
+      set x=0.7212 y=0.3 z=2.6 kind=tube width=0.34 height=0.4 length=0.34 color=#ffffff
   track V6 video
     clip jar gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.8077 y=0.1 z=3.2 kind=cylinder width=0.4 height=0.8 length=0.4 color=#c8e0e8
+      set x=-0.8077 y=0.1 z=3.2 kind=tube width=0.4 height=0.8 length=0.4 color=#c8e0e8
   track V7 video
     clip shop_key gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=-0.4 y=0.8 z=0.5 kind=directional intensity=1 shadow=0.6
@@ -397,7 +397,7 @@ sequence saucer name="A saucer over a barn" rate=16 size=832x480 audio=48000 sta
       set x=-0.8654 y=-0.3 z=6 rotation=45 kind=box width=1 height=1 length=1.7 color=#5a2018
   track V5 video
     clip silo gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-1.5 y=-0.25 z=6.8 kind=cylinder width=0.5 height=1.5 length=0.5 color=#b8bcc0
+      set x=-1.5 y=-0.25 z=6.8 kind=tube width=0.5 height=1.5 length=0.5 color=#b8bcc0
   track V6 video
     clip cow_body gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set x=0.5192 y=0.25 z=4.6 kind=box width=0.5 height=0.26 length=0.24 color=#f0f0f0
@@ -421,7 +421,7 @@ sequence saucer name="A saucer over a barn" rate=16 size=832x480 audio=48000 sta
       set x={0f:1.9615 50f:0.5481 80f:0.5192} y={0f:-1.5 50f:-0.95 64f:-0.86 80f:-0.9} z=4.6 rotation={0f:-14 50f:0} height=0.42 file="models/saucer.glb" animation="Spin"
   track V13 video
     clip beam gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.5192 y=-0.2 z=4.6 opacity={0f:0 54f:0 62f:0.5} kind=cylinder width=0.7 height=1.1 length=0.7 color=#c8ffd0
+      set x=0.5192 y=-0.2 z=4.6 opacity={0f:0 54f:0 62f:0.5} kind=tube width=0.7 height=1.1 length=0.7 color=#c8ffd0
   track V14 video
     clip moon gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=-0.5 y=0.6 z=0.6 kind=directional intensity=0.9
@@ -450,16 +450,16 @@ sequence lighthouse name="A lighthouse, craned" rate=16 size=832x480 audio=48000
       set x=-0.4327 y=-0.25 z=5.2 rotate_y=18 kind=box width=0.8 height=0.5 length=0.7 color=#e8e2d4
   track V6 video
     clip tower_base gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.1731 y=-0.75 z=5 kind=cylinder width=0.62 height=1.5 length=0.62 color=#f4f1ea
+      set x=0.1731 y=-0.75 z=5 kind=tube width=0.62 height=1.5 length=0.62 color=#f4f1ea
   track V7 video
     clip gallery gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.1731 y=-1.53 z=5 kind=cylinder width=0.8 height=0.06 length=0.8 color=#303030
+      set x=0.1731 y=-1.53 z=5 kind=tube width=0.8 height=0.06 length=0.8 color=#303030
   track V8 video
     clip lantern gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.1731 y=-1.73 z=5 kind=cylinder width=0.42 height=0.34 length=0.42 color=#ffe680
+      set x=0.1731 y=-1.73 z=5 kind=tube width=0.42 height=0.34 length=0.42 color=#ffe680
   track V9 video
     clip cap gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.1731 y=-1.93 z=5 kind=ball width=0.5 height=0.3 length=0.5 color=#a02a22
+      set x=0.1731 y=-1.93 z=5 kind=sphere width=0.5 height=0.3 length=0.5 color=#a02a22
   track V10 video
     clip lamp gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=0.1731 y=-1.73 z=4.2 kind=point color=#ffe9a8 intensity=1.5
@@ -497,13 +497,13 @@ sequence ready name="Bolt walks to the rocket" rate=16 size=832x480 audio=48000 
       set x={0f:1.3269 80f:0.6058} y=-0.022 z={0f:3.2 80f:3.7} kind=box width=0.187 height=0.143 length=0.154 color=#d8d8d8
   track V8 video
     clip rd_eye_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x={0f:1.3015 80f:0.5804} y=-0.033 z={0f:3.112 80f:3.612} rotate_x=90 kind=cylinder width=0.039 height=0.022 length=0.039 color=#40e0ff
+      set x={0f:1.3015 80f:0.5804} y=-0.033 z={0f:3.112 80f:3.612} rotate_x=90 kind=tube width=0.039 height=0.022 length=0.039 color=#40e0ff
   track V9 video
     clip rd_eye_r gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x={0f:1.3523 80f:0.6312} y=-0.033 z={0f:3.112 80f:3.612} rotate_x=90 kind=cylinder width=0.039 height=0.022 length=0.039 color=#40e0ff
+      set x={0f:1.3523 80f:0.6312} y=-0.033 z={0f:3.112 80f:3.612} rotate_x=90 kind=tube width=0.039 height=0.022 length=0.039 color=#40e0ff
   track V10 video
     clip rd_antenna gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x={0f:1.3269 80f:0.6058} y=-0.138 z={0f:3.2 80f:3.7} kind=cylinder width=0.017 height=0.088 length=0.017 color=#d8d8d8
+      set x={0f:1.3269 80f:0.6058} y=-0.138 z={0f:3.2 80f:3.7} kind=tube width=0.017 height=0.088 length=0.017 color=#d8d8d8
   track V11 video
     clip rd_leg_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set x={0f:1.2857 80f:0.5645} y=0.417 z={0f:3.2 80f:3.7} rotate_x=(sin(t*6.2832)*26) kind=box width=0.077 height=0.165 length=0.088 color=#8a8a8a
@@ -535,22 +535,22 @@ sequence landed name="Bolt on the moon" rate=16 size=832x480 audio=48000 start=0
       set y=0.5 three_d=true z=5 rotate_x=-90 scale=40 color=#9a9a9a
   track V3 video
     clip crater0 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-1.0962 y=0.49 z=3 kind=cylinder width=1.1 height=0.05 length=1.1 color=#7d7d7d
+      set x=-1.0962 y=0.49 z=3 kind=tube width=1.1 height=0.05 length=1.1 color=#7d7d7d
   track V4 video
     clip crater1 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=1.0962 y=0.49 z=6.2 kind=cylinder width=1.6 height=0.05 length=1.6 color=#7d7d7d
+      set x=1.0962 y=0.49 z=6.2 kind=tube width=1.6 height=0.05 length=1.6 color=#7d7d7d
   track V5 video
     clip crater2 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.2308 y=0.49 z=8 kind=cylinder width=2.2 height=0.05 length=2.2 color=#7d7d7d
+      set x=-0.2308 y=0.49 z=8 kind=tube width=2.2 height=0.05 length=2.2 color=#7d7d7d
   track V6 video
     clip stone0 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=1.3846 y=0.41 z=3.2 kind=ball width=0.3 height=0.21 length=0.3 color=#6f6f6f
+      set x=1.3846 y=0.41 z=3.2 kind=sphere width=0.3 height=0.21 length=0.3 color=#6f6f6f
   track V7 video
     clip stone1 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-1.6154 y=0.365 z=5.4 kind=ball width=0.45 height=0.315 length=0.45 color=#6f6f6f
+      set x=-1.6154 y=0.365 z=5.4 kind=sphere width=0.45 height=0.315 length=0.45 color=#6f6f6f
   track V8 video
     clip stone2 gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.3462 y=0.44 z=5.2 kind=ball width=0.2 height=0.14 length=0.2 color=#6f6f6f
+      set x=0.3462 y=0.44 z=5.2 kind=sphere width=0.2 height=0.14 length=0.2 color=#6f6f6f
   track V9 video
     clip lander gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set x=-0.6058 y=-0.26 z=5 height=1.7 file="models/rocket.glb"
@@ -562,13 +562,13 @@ sequence landed name="Bolt on the moon" rate=16 size=832x480 audio=48000 start=0
       set x=0.4327 y=-0.212 z=2.6 kind=box width=0.255 height=0.195 length=0.21 color=#d8d8d8
   track V12 video
     clip ld_eye_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.3981 y=-0.228 z=2.48 rotate_x=90 kind=cylinder width=0.053 height=0.03 length=0.053 color=#40e0ff
+      set x=0.3981 y=-0.228 z=2.48 rotate_x=90 kind=tube width=0.053 height=0.03 length=0.053 color=#40e0ff
   track V13 video
     clip ld_eye_r gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.4673 y=-0.228 z=2.48 rotate_x=90 kind=cylinder width=0.053 height=0.03 length=0.053 color=#40e0ff
+      set x=0.4673 y=-0.228 z=2.48 rotate_x=90 kind=tube width=0.053 height=0.03 length=0.053 color=#40e0ff
   track V14 video
     clip ld_antenna gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.4327 y=-0.37 z=2.6 kind=cylinder width=0.022 height=0.12 length=0.022 color=#d8d8d8
+      set x=0.4327 y=-0.37 z=2.6 kind=tube width=0.022 height=0.12 length=0.022 color=#d8d8d8
   track V15 video
     clip ld_leg_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set x=0.3764 y=0.387 z=2.6 rotate_x=0 kind=box width=0.105 height=0.225 length=0.12 color=#8a8a8a
@@ -583,7 +583,7 @@ sequence landed name="Bolt on the moon" rate=16 size=832x480 audio=48000 start=0
       set x=0.6058 y={0f:0.087 24f:0.087 36f:-0.19} z=2.6 rotation={0f:0 24f:0 36f:150 44f:125 52f:155 60f:125 68f:155 80f:140} kind=box width=0.075 height=0.315 length=0.09 color=#8a8a8a
   track V19 video
     clip home gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=3.1731 y=-2.3 z=11 kind=ball width=2.4 height=2.4 length=2.4 color=#2f6fd0
+      set x=3.1731 y=-2.3 z=11 kind=sphere width=2.4 height=2.4 length=2.4 color=#2f6fd0
   track V20 video
     clip landed_sun gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=0.5 y=0.6 z=0.6 kind=directional intensity=1.1 shadow=0.7
@@ -624,13 +624,13 @@ sequence gaze name="Bolt looks at the moon" rate=16 size=832x480 audio=48000 sta
       set x=-0.3173 y=-0.26 z=1.5 kind=box width=0.272 height=0.208 length=0.224 color=#d8d8d8
   track V10 video
     clip gz_eye_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.3542 y=-0.276 z=1.628 rotate_x=90 kind=cylinder width=0.056 height=0.032 length=0.056 color=#40e0ff
+      set x=-0.3542 y=-0.276 z=1.628 rotate_x=90 kind=tube width=0.056 height=0.032 length=0.056 color=#40e0ff
   track V11 video
     clip gz_eye_r gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.2804 y=-0.276 z=1.628 rotate_x=90 kind=cylinder width=0.056 height=0.032 length=0.056 color=#40e0ff
+      set x=-0.2804 y=-0.276 z=1.628 rotate_x=90 kind=tube width=0.056 height=0.032 length=0.056 color=#40e0ff
   track V12 video
     clip gz_antenna gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.3173 y=-0.428 z=1.5 kind=cylinder width=0.024 height=0.128 length=0.024 color=#d8d8d8
+      set x=-0.3173 y=-0.428 z=1.5 kind=tube width=0.024 height=0.128 length=0.024 color=#d8d8d8
   track V13 video
     clip gz_leg_l gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set x=-0.3773 y=0.38 z=1.5 rotate_x=0 kind=box width=0.112 height=0.24 length=0.128 color=#8a8a8a
@@ -645,7 +645,7 @@ sequence gaze name="Bolt looks at the moon" rate=16 size=832x480 audio=48000 sta
       set x=-0.165 y=0.06 z=1.5 rotate_x=0 kind=box width=0.08 height=0.336 length=0.096 color=#8a8a8a
   track V17 video
     clip full_moon gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=0.5769 y=-2.6 z=9 kind=ball width=2.6 height=2.6 length=2.6 color=#f2f0e0
+      set x=0.5769 y=-2.6 z=9 kind=sphere width=2.6 height=2.6 length=2.6 color=#f2f0e0
   track V18 video
     clip gaze_glow gen=light@1 at=00:00:00:00 dur=00:00:05:01
       set x=-0.3 y=0.5 z=-0.8 kind=directional intensity=1
@@ -662,10 +662,10 @@ sequence voyage name="The rocket in space" rate=16 size=832x480 audio=48000 star
       set color=#030408
   track V2 video
     clip blue_earth gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=-0.8654 y=1 z=2.6 kind=ball width=2.4 height=2.4 length=2.4 color=#2f6fd0
+      set x=-0.8654 y=1 z=2.6 kind=sphere width=2.4 height=2.4 length=2.4 color=#2f6fd0
   track V3 video
     clip far_moon gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
-      set x=1.0962 y=-0.75 z=7 kind=ball width=1.3 height=1.3 length=1.3 color=#d8d6cc
+      set x=1.0962 y=-0.75 z=7 kind=sphere width=1.3 height=1.3 length=1.3 color=#d8d6cc
   track V4 video
     clip voyager gen=mesh@1 at=00:00:00:00 dur=00:00:05:01
       set x={0f:-0.7212 80f:0.5769} y={0f:0.2 80f:-0.42} z={0f:1.3 80f:4.6} rotation=58 height=0.8 file="models/rocket.glb" animation="Spin"

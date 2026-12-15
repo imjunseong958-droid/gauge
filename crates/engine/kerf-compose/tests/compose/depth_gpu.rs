@@ -142,7 +142,7 @@ fn a_mesh_among_clips_in_depth_holds_to_the_cpu() {
     let alone = concat!(
         "  track V1 video\n    clip back gen=solid@1 at=0f dur=24f\n      set color=#203040\n",
         "  track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=ball width=0.5 height=0.5 length=0.5 color=#ffcc00 opacity=0.6\n",
+        "      set kind=sphere width=0.5 height=0.5 length=0.5 color=#ffcc00 opacity=0.6\n",
     );
     holds("a mesh alone", alone);
     // Deferred GPU G-buffer lighting + BVH shadow casters handle hard and soft shadows on meshes
@@ -500,7 +500,7 @@ fn a_light_all_around_holds_to_the_cpu() {
     holds(
         "environment on a mesh",
         &format!(
-            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set kind=ball width=0.5 height=0.5 length=0.5 color=#ffffff\n  track V2 video\n    clip l gen=light@1 at=0f dur=24f\n      set kind=environment image=V9 intensity=1.4\n{around}"
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set kind=sphere width=0.5 height=0.5 length=0.5 color=#ffffff\n  track V2 video\n    clip l gen=light@1 at=0f dur=24f\n      set kind=environment image=V9 intensity=1.4\n{around}"
         ),
     );
 }
@@ -668,7 +668,7 @@ fn a_cameras_blur_through_more_holds_to_the_cpu() {
         "focus on a 3d mesh over empty sky",
         &focused(
             "aperture=0.04 focus=0.0",
-            "  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#101828\n  track V2 video\n    clip b gen=mesh@1 at=0f dur=24f\n      set kind=ball width=0.25 height=0.25 length=0.25 color=#ff2e88 x=-0.25 y=-0.15 z=-0.12\n  track V3 video\n    clip c gen=mesh@1 at=0f dur=24f\n      set kind=cylinder width=0.18 height=0.35 length=0.18 color=#ffb838 x=0.25 y=0.1 z=0.25\n  track V4 video\n    clip l gen=light@1 at=0f dur=24f\n      set kind=directional x=-0.4 y=-0.5 z=1\n",
+            "  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#101828\n  track V2 video\n    clip b gen=mesh@1 at=0f dur=24f\n      set kind=sphere width=0.25 height=0.25 length=0.25 color=#ff2e88 x=-0.25 y=-0.15 z=-0.12\n  track V3 video\n    clip c gen=mesh@1 at=0f dur=24f\n      set kind=tube width=0.18 height=0.35 length=0.18 color=#ffb838 x=0.25 y=0.1 z=0.25\n  track V4 video\n    clip l gen=light@1 at=0f dur=24f\n      set kind=directional x=-0.4 y=-0.5 z=1\n",
         ),
     );
 }
@@ -707,7 +707,7 @@ fn batched_meshes_masked_meshes_and_many_crossing_layers_hold_to_the_cpu() {
         "  track V1 video\n    clip floor gen=solid@1 at=0f dur=24f\n",
         "      set color=#a0a0a0 three_d=true rotate_x=-90 y=0.35 z=1.5 scale=4\n",
         "  track V2 video\n    clip b gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=ball width=0.5 height=0.5 length=0.5 color=#ff6040 z=0.8\n",
+        "      set kind=sphere width=0.5 height=0.5 length=0.5 color=#ff6040 z=0.8\n",
         "      mask m ellipse=0.5,0.5,0.22,0.22 feather=4\n",
         "      fx kernel.fx@1 stdlib=\"grade.basic\" p0=0.4\n",
         "  track V3 video\n    clip l gen=light@1 at=0f dur=24f\n",
@@ -725,9 +725,9 @@ fn batched_meshes_masked_meshes_and_many_crossing_layers_hold_to_the_cpu() {
                 "  track V2 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n",
                 "      set kind=box width=0.45 height=0.45 length=0.45 color=#c04030 x=-0.25 y=0.15 z=1.1 rotate_y=25\n",
                 "  track V3 video\n    clip m2 gen=mesh@1 at=0f dur=24f\n",
-                "      set kind=ball width=0.45 height=0.45 length=0.45 color=#3060c0 x=0.05 y=0.15 z=0.9\n",
+                "      set kind=sphere width=0.45 height=0.45 length=0.45 color=#3060c0 x=0.05 y=0.15 z=0.9\n",
                 "  track V4 video\n    clip m3 gen=mesh@1 at=0f dur=24f\n",
-                "      set kind=cylinder width=0.3 height=0.5 length=0.3 color=#40a050 x=0.28 y=0.12 z=1.2\n",
+                "      set kind=tube width=0.3 height=0.5 length=0.3 color=#40a050 x=0.28 y=0.12 z=1.2\n",
                 "  track V5 video\n    clip l gen=light@1 at=0f dur=24f\n",
                 "      set {light}\n",
                 "  track V6 video\n    clip amb gen=light@1 at=0f dur=24f\n",
@@ -772,9 +772,9 @@ fn mesh_ai_guide_passes_hold_to_the_cpu() {
         "  track V2 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n",
         "      set kind=box width=0.4 height=0.4 length=0.4 color=#c04030 x={0f:-0.35 24f:-0.05} y=0.12 z=0.8 rotate_y=25\n",
         "  track V3 video\n    clip m2 gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=ball width=0.32 height=0.32 length=0.32 color=#3060c0 x=0.05 y=0.14 z=0.15\n",
+        "      set kind=sphere width=0.32 height=0.32 length=0.32 color=#3060c0 x=0.05 y=0.14 z=0.15\n",
         "  track V4 video\n    clip m3 gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=cylinder width=0.28 height=0.46 length=0.28 color=#40a050 x=0.26 y=0.10 z=1.5\n",
+        "      set kind=tube width=0.28 height=0.46 length=0.28 color=#40a050 x=0.26 y=0.10 z=1.5\n",
         "  track V5 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
         "      set x={0f:-0.08 24f:0.08}\n",
     );
@@ -798,9 +798,9 @@ fn simultaneous_multi_aov_passes_match_individual_draws() {
         "  track V2 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n",
         "      set kind=box width=0.4 height=0.4 length=0.4 color=#c04030 x={0f:-0.35 24f:-0.05} y=0.12 z=0.8 rotate_y=25\n",
         "  track V3 video\n    clip m2 gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=ball width=0.32 height=0.32 length=0.32 color=#3060c0 x=0.05 y=0.14 z=0.15\n",
+        "      set kind=sphere width=0.32 height=0.32 length=0.32 color=#3060c0 x=0.05 y=0.14 z=0.15\n",
         "  track V4 video\n    clip m3 gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=cylinder width=0.28 height=0.46 length=0.28 color=#40a050 x=0.26 y=0.10 z=1.5\n",
+        "      set kind=tube width=0.28 height=0.46 length=0.28 color=#40a050 x=0.26 y=0.10 z=1.5\n",
         "  track V5 video\n    clip sun gen=light@1 at=0f dur=24f\n",
         "      set kind=directional x=0.35 y=1 z=0.45 shadow=0.9\n",
         "  track V6 video\n    clip cam gen=camera@1 at=0f dur=24f\n",
@@ -991,8 +991,8 @@ fn tlas_multi_mesh_hard_and_soft_shadows_hold_to_the_cpu() {
             let y = 0.35 - h * 0.5;
             let kind = match (row + col) % 3 {
                 0 => "box",
-                1 => "cylinder",
-                _ => "ball",
+                1 => "tube",
+                _ => "sphere",
             };
             tracks.push_str(&format!(
                 "  track V{track_idx} video\n    clip m{track_idx} gen=mesh@1 at=0f dur=24f\n      set kind={kind} width=0.14 height={h:.2} length=0.14 color=#c06040 x={x:.2} y={y:.2} z={z:.2}\n"
@@ -1032,7 +1032,7 @@ fn pbr_metallic_roughness_emissive_holds_to_the_cpu_and_conserves_white_furnace_
                 "sequence s1 rate=24 size=160x90 audio=48000\n",
                 "  track V1 video\n",
                 "    clip ball gen=mesh@1 at=0f dur=24f\n",
-                "      set kind=ball width=0.6 height=0.6 length=0.6 color=#ffffff metallic=1 roughness={roughness} z=0.2\n",
+                "      set kind=sphere width=0.6 height=0.6 length=0.6 color=#ffffff metallic=1 roughness={roughness} z=0.2\n",
                 "  track V2 video\n",
                 "    clip dome gen=light@1 at=0f dur=24f\n",
                 "      set kind=ambient intensity=1.0\n",
@@ -1073,7 +1073,7 @@ fn pbr_metallic_roughness_emissive_holds_to_the_cpu_and_conserves_white_furnace_
         "      set text=\"PBR\" size=0.28 color=#d8e4f4 three_d=true depth=0.12 bevel=0.025 bevel_profile=round rotate_y=22 z=0.2 metallic=0.92 roughness=0.18\n",
         "  track V3 video\n",
         "    clip orb gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=ball width=0.28 height=0.28 length=0.28 color=#ff3060 x=-0.34 y=0.18 z=0.4 roughness=0.15 metallic=0.0\n",
+        "      set kind=sphere width=0.28 height=0.28 length=0.28 color=#ff3060 x=-0.34 y=0.18 z=0.4 roughness=0.15 metallic=0.0\n",
         "  track V4 video\n",
         "    clip gold gen=mesh@1 at=0f dur=24f\n",
         "      set kind=box width=0.26 height=0.26 length=0.26 color=#f5c451 x=0.34 y=0.18 z=0.45 rotate_y=-28 roughness=0.32 metallic=0.95\n",
@@ -1311,7 +1311,7 @@ fn procedural_patterns_cel_ink_and_nested_dag_memo_match_cpu_and_gpu() {
                 "      set kind=directional intensity=1.1 x=-0.4 y=-0.4 z=-0.8\n",
                 "  track V4 video\n",
                 "    clip ball gen=mesh@1 at=0f dur=24f\n",
-                "      set kind=ball width=0.55 height=0.55 length=0.55 color=#ffe4d4 three_d=true z=1.2 roughness=0.7 cel_bands={cel} ink={ink} ink_color=#ff00cc\n",
+                "      set kind=sphere width=0.55 height=0.55 length=0.55 color=#ffe4d4 three_d=true z=1.2 roughness=0.7 cel_bands={cel} ink={ink} ink_color=#ff00cc\n",
             ),
             cel = cel,
             ink = ink

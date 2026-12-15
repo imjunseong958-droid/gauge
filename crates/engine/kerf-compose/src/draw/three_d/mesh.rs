@@ -28,10 +28,9 @@
 //! triangles is between the four rays around the light ([`Beam`]): a place in plain light
 //! walks the trees once and sends no ray.
 //!
-//! It is one of a few solids, a box, a ball, a cylinder, or the triangles of a glTF file
-//! ([`super::gltf`]), as tall as the clip says and in the file's own proportions. A file's
-//! animation moves it where the clip names one: its nodes, and the bones its skin bends with, are
-//! where the animation has them as many seconds in as the clip has run, or as its `seconds` says.
+//! It is an inline procedural `geo` DAG ([`kerf_geom::graph::GeoGraphSpec`]), an external asset
+//! (`file` `.glb`/`.gltf`/`.usda`/`.kvdb`), or one of the 5 atomic topological seeds (`box`,
+//! `grid`, `sphere`, `tube`, `line`) generated through [`kerf_geom::sop`].
 //!
 //! A mesh stands where its clip's 2D geometry puts the middle of the frame, turned and pushed back
 //! by `z`, `rotate_x`, and `rotate_y` as a plane is. Its own space runs x right, y down, and z away
@@ -42,9 +41,6 @@ use super::*;
 
 /// How many places across and down a pixel are read, for an edge that is not jagged.
 const SAMPLES: usize = 2;
-/// How many sides a ball or a cylinder has around, and how many bands a ball has from top to bottom.
-const AROUND: usize = 48;
-const BANDS: usize = 24;
 /// No triangle.
 const NONE: u32 = u32::MAX;
 /// How many rows of the places read one core scans at a time.
@@ -54,14 +50,14 @@ const BAND: usize = 16;
 pub(in crate::draw) struct Mesh {
     points: Vec<Vector>,
     normals: Vec<Vector>,
-    /// Per-vertex `[u, v]` coordinates in `[0, 1]²` for built-in procedural shapes (`file.is_none()`).
+    /// Per-vertex `[u, v]` coordinates in `[0, 1]²` for procedural meshes (`file.is_none()`).
     uvs: Vec<[f32; 2]>,
     triangles: Vec<[u32; 3]>,
     parts: Vec<Part>,
     /// The file it was read from, which has its parts' pictures and its corners' colors and
     /// places on them, corner for corner.
     file: Option<Arc<super::gltf::Read>>,
-    /// True for open procedural surfaces (`kind=sheet`) that never enclose a convex solid volume.
+    /// True for open procedural surfaces (`kind=grid`) that never enclose a convex solid volume.
     open_sheet: bool,
 }
 
@@ -236,57 +232,116 @@ impl Mesh {
         }
     }
 
-    /// Subdivided 16×16 rectangular open sheet (`kind=sheet`, 289 vertices, 512 triangles)
-    /// centered at the origin facing `-Z` with `[0, 1]²` UVs for DEC cloth simulation and
-    /// procedural surface shaders.
-    fn a_sheet([w, h, _l]: Vector, color: [f32; 3]) -> Self {
-        const GRID: usize = 16;
-        let cols = GRID + 1;
+    /// Convert a right-handed Y-up [`kerf_geom::geo::GeoTable`] into a render-ready [`Mesh`] in
+    /// Kerf's Y-down / Z-away frame (exact 180° X rotation, preserving outward winding).
+    ///
+    /// Curve-only geometries (e.g. `kind=line`) are swept with a thin closed circular profile
+    /// through [`kerf_geom::sop::sweep`] so 1D curves rasterize cleanly across all passes.
+    fn from_geo_table(
+        geo: &kerf_geom::geo::GeoTable,
+        color: [f32; 3],
+        unlit_override: Option<bool>,
+        open_sheet: bool,
+    ) -> Self {
+        let render_geo_owned;
+        let render_geo = if geo.polygon_count() == 0 && geo.prim_count() > 0 {
+            let span = geo
+                .bounds()
+                .map(|(lo, hi)| {
+                    (hi[0] - lo[0])
+                        .abs()
+                        .max((hi[1] - lo[1]).abs())
+                        .max((hi[2] - lo[2]).abs())
+                })
+                .unwrap_or(0.25);
+            let r = (span * 0.03).clamp(0.002, 0.05);
+            match kerf_geom::sop::seed_line([0.0; 3], [0.0; 3], 6, true, Some(r))
+                .and_then(|profile| kerf_geom::sop::sweep(geo, &profile, 0.0, 1.0, 1.0, true))
+            {
+                Ok(swept) => {
+                    render_geo_owned = swept;
+                    &render_geo_owned
+                }
+                Err(_) => geo,
+            }
+        } else {
+            geo
+        };
+
+        let Ok(indexed) = render_geo.to_indexed_triangles() else {
+            return Self::new();
+        };
         let mut mesh = Self::new();
-        mesh.open_sheet = true;
-        mesh.points.reserve(cols * cols);
-        mesh.normals.reserve(cols * cols);
-        mesh.uvs.reserve(cols * cols);
-        mesh.triangles.reserve(GRID * GRID * 2);
-        for j in 0..cols {
-            let v = j as f64 / GRID as f64;
-            let y = (v - 0.5) * h;
-            for i in 0..cols {
-                let u = i as f64 / GRID as f64;
-                let x = (u - 0.5) * w;
-                mesh.corner_uv([x, y, 0.0], [0.0, 0.0, -1.0], [u as f32, v as f32]);
+        mesh.open_sheet = open_sheet;
+        mesh.points = indexed
+            .positions
+            .into_iter()
+            .map(|[x, y, z]| [x, -y, -z])
+            .collect();
+        mesh.normals = indexed
+            .normals
+            .into_iter()
+            .map(|[nx, ny, nz]| unit([nx, -ny, -nz]))
+            .collect();
+        mesh.uvs = indexed
+            .uvs
+            .into_iter()
+            .map(|[u, v]| [u as f32, v as f32])
+            .collect();
+        mesh.triangles = indexed.indices.as_chunks::<3>().0.to_vec();
+        let mut out = mesh.finished(color);
+        if let Some(forced) = unlit_override {
+            for part in &mut out.parts {
+                part.unlit_override = Some(forced);
             }
         }
-        for j in 0..GRID {
-            for i in 0..GRID {
-                let v00 = (j * cols + i) as u32;
-                let v10 = v00 + 1;
-                let v01 = ((j + 1) * cols + i) as u32;
-                let v11 = v01 + 1;
-                // Front-facing toward `-Z` (`cross(p01 - p00, p11 - p00) = [0, 0, -dx*dy]`).
-                mesh.triangles.push([v00, v01, v11]);
-                mesh.triangles.push([v00, v11, v10]);
+        out
+    }
+
+    /// Build one of the 5 canonical atomic seeds (`box`, `grid`, `sphere`, `tube`, `line`) via
+    /// [`kerf_geom::sop`] scaled to `size` (`[width, height, length]`).
+    fn atomic_seed_geo(kind: &str, [w, h, l]: Vector) -> (kerf_geom::geo::GeoTable, bool) {
+        let degenerate = w <= 0.0 || h <= 0.0 || l <= 0.0;
+        let sx = w.max(1e-6);
+        let sy = h.max(1e-6);
+        let sz = l.max(1e-6);
+        match kind {
+            "grid" => {
+                // 16x16 subdivided planar grid oriented to face camera (-Z in Kerf frame).
+                let geo = kerf_geom::sop::seed_grid(sx, sy, 16, 16)
+                    .and_then(|g| {
+                        kerf_geom::sop::transform(&g, [0.0; 3], [90.0, 0.0, 0.0], [1.0; 3])
+                    })
+                    .unwrap_or_default();
+                (geo, true)
+            }
+            "sphere" => {
+                let geo = kerf_geom::sop::seed_sphere(0.5, 3)
+                    .and_then(|g| kerf_geom::sop::transform(&g, [0.0; 3], [0.0; 3], [sx, sy, sz]))
+                    .unwrap_or_default();
+                (geo, degenerate)
+            }
+            "tube" => {
+                let geo = kerf_geom::sop::seed_tube(0.5, 0.5, 1.0, 32, 1, true)
+                    .and_then(|g| kerf_geom::sop::transform(&g, [0.0; 3], [0.0; 3], [sx, sy, sz]))
+                    .unwrap_or_default();
+                (geo, degenerate)
+            }
+            "line" => {
+                let (start, end) = if sx >= sy {
+                    ([-sx * 0.5, 0.0, 0.0], [sx * 0.5, 0.0, 0.0])
+                } else {
+                    ([0.0, -sy * 0.5, 0.0], [0.0, sy * 0.5, 0.0])
+                };
+                let geo =
+                    kerf_geom::sop::seed_line(start, end, 16, false, None).unwrap_or_default();
+                (geo, false)
+            }
+            _ => {
+                let geo = kerf_geom::sop::seed_box([sx, sy, sz], [1, 1, 1]).unwrap_or_default();
+                (geo, degenerate)
             }
         }
-        mesh.finished(color)
-    }
-
-    fn corner_uv(&mut self, point: Vector, normal: Vector, uv: [f32; 2]) -> u32 {
-        self.points.push(point);
-        self.normals.push(normal);
-        self.uvs.push(uv);
-        (self.points.len() - 1) as u32
-    }
-
-    /// Four corners in order round a flat side, as two triangles, mapped onto `[0, 1]²`.
-    fn side(&mut self, corners: [Vector; 4], normal: Vector) {
-        const QUAD_UVS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        let a = self.corner_uv(corners[0], normal, QUAD_UVS[0]);
-        let b = self.corner_uv(corners[1], normal, QUAD_UVS[1]);
-        let c = self.corner_uv(corners[2], normal, QUAD_UVS[2]);
-        let d = self.corner_uv(corners[3], normal, QUAD_UVS[3]);
-        self.triangles.push([a, b, c]);
-        self.triangles.push([a, c, d]);
     }
 
     fn finished(mut self, color: [f32; 3]) -> Self {
@@ -312,112 +367,6 @@ impl Mesh {
             specular: None,
         });
         self
-    }
-
-    /// A box `size` across, down, and back, about its middle.
-    fn a_box([w, h, l]: Vector, color: [f32; 3]) -> Self {
-        let (x, y, z) = (w / 2.0, h / 2.0, l / 2.0);
-        let mut mesh = Self::new();
-        // Front and back, left and right, top and bottom.
-        mesh.side(
-            [[-x, -y, -z], [x, -y, -z], [x, y, -z], [-x, y, -z]],
-            [0.0, 0.0, -1.0],
-        );
-        mesh.side(
-            [[x, -y, z], [-x, -y, z], [-x, y, z], [x, y, z]],
-            [0.0, 0.0, 1.0],
-        );
-        mesh.side(
-            [[-x, -y, z], [-x, -y, -z], [-x, y, -z], [-x, y, z]],
-            [-1.0, 0.0, 0.0],
-        );
-        mesh.side(
-            [[x, -y, -z], [x, -y, z], [x, y, z], [x, y, -z]],
-            [1.0, 0.0, 0.0],
-        );
-        mesh.side(
-            [[-x, -y, z], [x, -y, z], [x, -y, -z], [-x, -y, -z]],
-            [0.0, -1.0, 0.0],
-        );
-        mesh.side(
-            [[-x, y, -z], [x, y, -z], [x, y, z], [-x, y, z]],
-            [0.0, 1.0, 0.0],
-        );
-        mesh.finished(color)
-    }
-
-    /// A ball that fills a box of `size`: round when its three sizes are one.
-    fn a_ball([w, h, l]: Vector, color: [f32; 3]) -> Self {
-        let (a, b, c) = (
-            (w / 2.0).max(1e-9),
-            (h / 2.0).max(1e-9),
-            (l / 2.0).max(1e-9),
-        );
-        let mut mesh = Self::new();
-        for band in 0..=BANDS {
-            let v = band as f32 / BANDS as f32;
-            let (ring, up) = (band as f64 / BANDS as f64 * std::f64::consts::PI).sin_cos();
-            for step in 0..=AROUND {
-                let u = step as f32 / AROUND as f32;
-                let (sin, cos) = (step as f64 / AROUND as f64 * std::f64::consts::TAU).sin_cos();
-                let way = [ring * cos, -up, ring * sin];
-                // A squashed ball faces more along the way it is squashed.
-                let normal = unit([way[0] / a, way[1] / b, way[2] / c]);
-                mesh.corner_uv([way[0] * a, way[1] * b, way[2] * c], normal, [u, v]);
-            }
-        }
-        let row = (AROUND + 1) as u32;
-        for band in 0..BANDS as u32 {
-            for step in 0..AROUND as u32 {
-                let (here, below) = (band * row + step, (band + 1) * row + step);
-                if band > 0 {
-                    mesh.triangles.push([here, below, here + 1]);
-                }
-                if band + 1 < BANDS as u32 {
-                    mesh.triangles.push([here + 1, below, below + 1]);
-                }
-            }
-        }
-        mesh.finished(color)
-    }
-
-    /// A cylinder standing in a box of `size`, its ends at the top and the bottom.
-    fn a_cylinder([w, h, l]: Vector, color: [f32; 3]) -> Self {
-        let (a, y, c) = ((w / 2.0).max(1e-9), h / 2.0, (l / 2.0).max(1e-9));
-        let mut mesh = Self::new();
-        let round: Vec<(f64, f64)> = (0..=AROUND)
-            .map(|step| (step as f64 / AROUND as f64 * std::f64::consts::TAU).sin_cos())
-            .collect();
-        for (i, pair) in round.windows(2).enumerate() {
-            let [(sin, cos), (next_sin, next_cos)] = [pair[0], pair[1]];
-            let u0 = i as f32 / AROUND as f32;
-            let u1 = (i + 1) as f32 / AROUND as f32;
-            let facing = |cos: f64, sin: f64| unit([cos / a, 0.0, sin / c]);
-            let top = mesh.corner_uv([cos * a, -y, sin * c], facing(cos, sin), [u0, 0.0]);
-            let bottom = mesh.corner_uv([cos * a, y, sin * c], facing(cos, sin), [u0, 1.0]);
-            let next_top = mesh.corner_uv(
-                [next_cos * a, -y, next_sin * c],
-                facing(next_cos, next_sin),
-                [u1, 0.0],
-            );
-            let next_bottom = mesh.corner_uv(
-                [next_cos * a, y, next_sin * c],
-                facing(next_cos, next_sin),
-                [u1, 1.0],
-            );
-            mesh.triangles.push([top, bottom, next_top]);
-            mesh.triangles.push([next_top, bottom, next_bottom]);
-            for (end, normal) in [(-y, [0.0, -1.0, 0.0]), (y, [0.0, 1.0, 0.0])] {
-                let v_sign = if end < 0.0 { -0.5 } else { 0.5 };
-                let cap0 = [0.5 + 0.5 * cos as f32, 0.5 + v_sign * sin as f32];
-                let cap1 = [0.5 + 0.5 * next_cos as f32, 0.5 + v_sign * next_sin as f32];
-                let middle = mesh.corner_uv([0.0, end, 0.0], normal, [0.5, 0.5]);
-                let here = mesh.corner_uv([cos * a, end, sin * c], normal, cap0);
-                let next = mesh.corner_uv([next_cos * a, end, next_sin * c], normal, cap1);
-                mesh.triangles.push([middle, here, next]);
-            }
-        }
-        mesh.finished(color)
     }
 
     /// What was read of a file, about the middle of the box it fills at rest and `height` tall
@@ -508,6 +457,9 @@ impl Mesh {
         };
         let [r, g, b, _] = premultiplied(Rgba { a: 255, ..color });
         let unlit_override = unlit_override_of(clip, at);
+        if let Some((geo, open_sheet)) = evaluate_procedural_geo(clip, at, size) {
+            return Self::from_geo_table(&geo, [r, g, b], unlit_override, open_sheet);
+        }
         if let Some(path) = file_of(clip) {
             // A file that cannot be read was said when the sequence was planned.
             return match loaded(&path) {
@@ -518,26 +470,17 @@ impl Mesh {
                 Err(_) => Self::new(),
             };
         }
-        let mut mesh = match generated(def, clip, "kind", at) {
-            Some(Value::Enum(kind)) if kind == "ball" => Self::a_ball(size, [r, g, b]),
-            Some(Value::Enum(kind)) if kind == "cylinder" => Self::a_cylinder(size, [r, g, b]),
-            Some(Value::Enum(kind)) if kind == "sheet" => Self::a_sheet(size, [r, g, b]),
-            _ => Self::a_box(size, [r, g, b]),
-        };
-        if let Some(forced) = unlit_override {
-            for part in &mut mesh.parts {
-                part.unlit_override = Some(forced);
-            }
-        }
-        mesh
+        Self::new()
     }
 
     /// The mesh of a `gen=mesh` clip at rest, where [`PackedMeshTris::canonical`] has its
     /// places: a file's as the file has it before any animation, skin or morph moves it, and a
-    /// shape as its numbers make it; either fitted and sized as at the clip's first frame. It is
-    /// the same at every frame, and has the triangles [`Mesh::of`] has then, corner for corner.
+    /// procedural `geo` DAG or atomic seed as evaluated at the clip's first frame.
     pub(in crate::draw) fn at_rest(clip: &Clip) -> Self {
         let first = clip.start;
+        if geo_of(clip).is_some() {
+            return Self::of(clip, first);
+        }
         let Some(path) = file_of(clip) else {
             return Self::of(clip, first);
         };
@@ -551,9 +494,8 @@ impl Mesh {
         Self::fitted(&read, height, [1.0; 3], None, None)
     }
 
-    /// Whether its surface closes round it: a file's mesh none of whose edges is open, and a
-    /// box, a ball, or a cylinder, which are made closed, unless it has no size one way and
-    /// so nothing inside it.
+    /// Whether its surface closes round it: a file's mesh none of whose edges is open, or a
+    /// procedural solid mesh (all seeds except open `grid`), unless degenerate along an axis.
     fn closed(&self) -> bool {
         if self.open_sheet {
             return false;
@@ -1206,18 +1148,165 @@ fn unlit_override_of(clip: &Clip, at: Time) -> Option<bool> {
     }
 }
 
+/// Inline procedural `geo` DAG JSON text on a `gen=mesh@1` clip, if non-empty.
+fn geo_of(clip: &Clip) -> Option<&str> {
+    let Content::Generator { params, .. } = &clip.content else {
+        return None;
+    };
+    match params.get("geo") {
+        Some(Param::Static(Value::Text(text))) if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    }
+}
+
+/// Evaluate a `gen=mesh@1` clip's procedural [`kerf_geom::geo::GeoTable`] (`geo` DAG or one of
+/// the 5 atomic seeds), using a bounded content-hash cache so static graphs and seeds evaluate
+/// once while time/audio-animated `GeoGraph`s update incrementally per frame.
+fn evaluate_procedural_geo(
+    clip: &Clip,
+    at: Time,
+    size: Vector,
+) -> Option<(Arc<kerf_geom::geo::GeoTable>, bool)> {
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_GEO_CACHE: usize = 256;
+    type GeoCacheEntry = (Arc<kerf_geom::geo::GeoTable>, bool);
+    type GeoCacheMap = HashMap<u64, GeoCacheEntry>;
+    static GEO_CACHE: OnceLock<Mutex<GeoCacheMap>> = OnceLock::new();
+    let cache = GEO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let def = Catalog::builtin().fx("mesh");
+
+    if let Some(geo_json) = geo_of(clip) {
+        let spec = kerf_geom::graph::GeoGraphSpec::parse_json(geo_json).ok()?;
+        let local_sec = match &clip.content {
+            Content::Generator { params, .. } => match params.get("seconds") {
+                Some(p) => p.value_at(clip.time_at(at)).as_number().unwrap_or(0.0) as f32,
+                None => clip.time_at(at).seconds() as f32,
+            },
+            _ => 0.0,
+        };
+        let dur_sec = clip.duration.seconds();
+        let u = if dur_sec > 1e-9 {
+            (clip.time_at(at).seconds() / dur_sec).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let mut param_overrides = [None; 8];
+        if let Content::Generator { params, .. } = &clip.content {
+            for (idx, name) in ["p0", "p1", "p2", "p3"].iter().enumerate() {
+                if let Some(p) = params.get(*name)
+                    && let Some(val) = p.value_at(clip.time_at(at)).as_number()
+                {
+                    param_overrides[idx] = Some(val as f32);
+                }
+            }
+        }
+        let time_dep = spec.is_time_dependent();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        0x4745_4f31u64.hash(&mut hasher);
+        spec.canonical_hash().hash(&mut hasher);
+        if time_dep {
+            local_sec.to_bits().hash(&mut hasher);
+            u.to_bits().hash(&mut hasher);
+            for ov in param_overrides {
+                ov.map(f32::to_bits).hash(&mut hasher);
+            }
+        }
+        let key = hasher.finish();
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Some((Arc::clone(&hit.0), hit.1));
+        }
+        let ctx = kerf_world::geo_graph::GeoEvalContext {
+            time: Some(local_sec),
+            u: Some(u),
+            param_overrides,
+        };
+        let eval = kerf_world::geo_graph::eval_geo_graph_with_context(&spec, &ctx).ok()?;
+        let open_sheet = !eval.manifold.watertight && eval.geo.polygon_count() > 0;
+        let arc = Arc::new(eval.geo);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_GEO_CACHE {
+                guard.clear();
+            }
+            guard.insert(key, (Arc::clone(&arc), open_sheet));
+        }
+        return Some((arc, open_sheet));
+    }
+
+    if file_of(clip).is_some() {
+        return None;
+    }
+
+    let kind = match generated(def, clip, "kind", at) {
+        Some(Value::Enum(k)) => k,
+        _ => "box".to_owned(),
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    0x5345_4544u64.hash(&mut hasher);
+    kind.hash(&mut hasher);
+    for c in size {
+        c.to_bits().hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Some((Arc::clone(&hit.0), hit.1));
+    }
+    let (geo, open_sheet) = Mesh::atomic_seed_geo(&kind, size);
+    let arc = Arc::new(geo);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_GEO_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, (Arc::clone(&arc), open_sheet));
+    }
+    Some((arc, open_sheet))
+}
+
+/// Evaluate a `gen=mesh@1` clip at sequence time `at` and return its 4-class Geometry Spreadsheet
+/// (Detail / Primitive / Point / Vertex attributes, groups, bounds, manifold health, and content
+/// hash). Works for inline `geo` DAGs and all 5 atomic seeds.
+pub fn clip_geo_spreadsheet(
+    clip: &Clip,
+    at: Time,
+    max_rows: usize,
+) -> Option<kerf_geom::geo::GeoSpreadsheet> {
+    let Content::Generator { fx, .. } = &clip.content else {
+        return None;
+    };
+    if fx.as_str() != "mesh" {
+        return None;
+    }
+    let def = Catalog::builtin().fx("mesh");
+    let read = |name: &str| {
+        generated(def, clip, name, at)
+            .and_then(|value| value.as_number())
+            .unwrap_or(0.0)
+            .max(0.0)
+    };
+    let size = [read("width"), read("height"), read("length")];
+    let (geo, _) = evaluate_procedural_geo(clip, at, size)?;
+    Some(geo.spreadsheet(max_rows))
+}
+
 /// Fitted rest-pose triangles (in Kerf frame-height local coordinates) for static `gen=mesh@1`
-/// clips backed by a `.glb`/`.gltf` file or a non-primitive procedural mesh (`room`, `car`,
-/// `human`, `cylinder`). Returns `None` for primitive `box`/`ball` meshes so their analytical
-/// box/sphere colliders stay untouched.
+/// clips backed by an inline `geo` DAG, a `.glb`/`.gltf`/`.usda` file, or non-analytical atomic
+/// seeds (`tube`, `grid`, `line`). Returns `None` for analytical `box`/`sphere` seeds so their
+/// exact analytical colliders stay untouched.
 pub(super) fn static_collider_triangles(clip: &Clip) -> Option<Vec<[Vector; 3]>> {
-    if file_of(clip).is_none() {
+    if file_of(clip).is_none() && geo_of(clip).is_none() {
         let def = Catalog::builtin().fx("mesh");
-        let is_primitive = matches!(
+        let is_analytical = matches!(
             generated(def, clip, "kind", clip.start),
-            Some(Value::Enum(kind)) if kind == "box" || kind == "ball"
+            Some(Value::Enum(kind)) if kind == "box" || kind == "sphere"
         );
-        if is_primitive {
+        if is_analytical {
             return None;
         }
     }
@@ -1396,8 +1485,15 @@ fn loaded(path: &str) -> std::result::Result<Arc<super::gltf::Read>, String> {
     Ok(read)
 }
 
-/// Whether the file a `gen=mesh` clip names can be read, and why not.
+/// Whether the `geo` DAG or asset `file` a `gen=mesh` clip names can be read, and why not.
 pub(in crate::draw) fn check(clip: &Clip) -> std::result::Result<(), String> {
+    if let Some(geo_json) = geo_of(clip) {
+        let spec = kerf_geom::graph::GeoGraphSpec::parse_json(geo_json)
+            .map_err(|why| format!("invalid `geo` DAG: {why}"))?;
+        spec.validate()
+            .map_err(|why| format!("invalid `geo` DAG: {why}"))?;
+        return Ok(());
+    }
     match file_of(clip) {
         Some(path) => {
             if super::volume::loaded_volume(&path)
@@ -5069,10 +5165,14 @@ mod tests {
 
     #[test]
     fn solids_are_closed_and_face_outward() {
+        let build = |kind: &str, size: Vector| {
+            let (geo, open) = Mesh::atomic_seed_geo(kind, size);
+            Mesh::from_geo_table(&geo, [1.0; 3], None, open)
+        };
         for mesh in [
-            Mesh::a_box([1.0, 2.0, 3.0], [1.0; 3]),
-            Mesh::a_ball([1.0, 2.0, 3.0], [1.0; 3]),
-            Mesh::a_cylinder([1.0, 2.0, 3.0], [1.0; 3]),
+            build("box", [1.0, 2.0, 3.0]),
+            build("sphere", [1.0, 2.0, 3.0]),
+            build("tube", [1.0, 2.0, 3.0]),
         ] {
             assert_eq!(mesh.parts.len(), 1);
             assert_eq!(mesh.parts[0].end, mesh.triangles.len());
@@ -5095,11 +5195,52 @@ mod tests {
             assert!(mesh.closed());
         }
         // One with no size one way has nothing inside it, and one with a side taken off is open.
-        assert!(!Mesh::a_box([1.0, 0.0, 3.0], [1.0; 3]).closed());
-        let mut open = Mesh::a_box([1.0, 2.0, 3.0], [1.0; 3]);
+        assert!(!build("box", [1.0, 0.0, 3.0]).closed());
+        let mut open = build("box", [1.0, 2.0, 3.0]);
         open.triangles.truncate(open.triangles.len() - 2);
         assert!(!super::super::gltf::closes(&open.points, &open.triangles));
         assert!(!super::super::gltf::closes(&[], &[]));
+    }
+
+    #[test]
+    fn inline_geo_graph_evaluates_live_over_time_and_exposes_spreadsheet() {
+        let mut params = kerf_model::Params::new();
+        params.insert(
+            "geo".into(),
+            Param::Static(Value::Text(
+                r#"{"nodes":[{"id":"s","op":"seed_sphere","radius":0.3,"subdivisions":1},{"id":"w","op":"wrangle","input":"s","code":"P + N * (p0 + 0.2 * sin(t * 3.14159265))","target":"P"}],"output":"w"}"#.into(),
+            )),
+        );
+        params.insert("p0".into(), Param::Static(Value::Number(0.05)));
+        let clip = Clip::new(
+            Id::new("morph_orb").unwrap(),
+            Content::Generator {
+                fx: Id::new("mesh").unwrap(),
+                version: 1,
+                params,
+            },
+            Time::ZERO,
+            kerf_model::Rate::FPS_24.time_of(24),
+        );
+        let t0 = Time::ZERO;
+        let t1 = Time::from_seconds(0.5).unwrap();
+        let m0 = Mesh::of(&clip, t0);
+        let m1 = Mesh::of(&clip, t1);
+        assert!(!m0.points.is_empty());
+        assert_eq!(m0.points.len(), m1.points.len());
+        let r0 = m0.points.iter().map(|p| dot(*p, *p).sqrt()).sum::<f64>() / m0.points.len() as f64;
+        let r1 = m1.points.iter().map(|p| dot(*p, *p).sqrt()).sum::<f64>() / m1.points.len() as f64;
+        assert!(
+            (r1 - r0 - 0.2).abs() < 0.02,
+            "time-animated GeoGraph wrangle must expand radius by ~0.2 at t=0.5s: r0={r0}, r1={r1}"
+        );
+        let sheet = clip_geo_spreadsheet(&clip, t1, 4).unwrap();
+        assert!(sheet.manifold.watertight);
+        assert_eq!(sheet.manifold.euler_characteristic, 2);
+        assert!(sheet
+            .point_attrs
+            .iter()
+            .any(|c| c.name == "P" && c.sample.len() == 4));
     }
 
     /// The triangles of `mesh` in a world of pixels, turned `turn` degrees about the way down
@@ -5121,10 +5262,11 @@ mod tests {
 
     #[test]
     fn a_ray_through_the_tree_meets_what_it_meets_of_every_triangle() {
-        // A ball has triangles enough for a tree some levels deep.
-        let ball = Mesh::a_ball([100.0, 140.0, 80.0], [1.0; 3]);
-        let ball = standing("ball", 1.0, &ball, 0.0, [10.0, -20.0, 30.0]);
-        assert!(ball.tree.boxes.len() > 100);
+        // A sphere has triangles enough for a tree some levels deep.
+        let (geo, open) = Mesh::atomic_seed_geo("sphere", [100.0, 140.0, 80.0]);
+        let sphere = Mesh::from_geo_table(&geo, [1.0; 3], None, open);
+        let sphere = standing("sphere", 1.0, &sphere, 0.0, [10.0, -20.0, 30.0]);
+        assert!(sphere.tree.boxes.len() > 100);
         let (mut met, mut passed) = (0, 0);
         for step in 0..400 {
             // From all around it, toward it and beside it.
@@ -5142,8 +5284,8 @@ mod tests {
             let way = unit(minus(toward, at));
             for reach in [f64::INFINITY, 140.0] {
                 let every =
-                    (0..ball.triangles.len()).any(|which| ball.stops(which, at, way, reach));
-                let found = ball.meets(at, way, &over(way), reach);
+                    (0..sphere.triangles.len()).any(|which| sphere.stops(which, at, way, reach));
+                let found = sphere.meets(at, way, &over(way), reach);
                 assert_eq!(found.is_some(), every, "from {at:?} along {way:?}");
                 if every {
                     met += 1;
@@ -5151,13 +5293,13 @@ mod tests {
                     passed += 1;
                 }
                 // And the first it meets is the nearest of them all.
-                let nearest = ball
+                let nearest = sphere
                     .triangles
                     .iter()
                     .filter_map(|triangle| along(at, way, triangle))
                     .filter(|along| *along >= 0.0 && *along <= reach)
                     .min_by(f64::total_cmp);
-                let first = ball.first(at, way, reach).map(|(along, _)| along);
+                let first = sphere.first(at, way, reach).map(|(along, _)| along);
                 assert_eq!(first, nearest, "from {at:?} along {way:?}");
             }
         }
@@ -5208,12 +5350,9 @@ mod tests {
     #[test]
     fn builtin_procedural_meshes_carry_valid_nondegenerate_uvs() {
         let size = [1.2, 1.8, 2.4];
-        let shapes: [(&str, Mesh); 3] = [
-            ("box", Mesh::a_box(size, [1.0; 3])),
-            ("ball", Mesh::a_ball(size, [1.0; 3])),
-            ("cylinder", Mesh::a_cylinder(size, [1.0; 3])),
-        ];
-        for (name, mesh) in shapes {
+        for name in ["box", "grid", "sphere", "tube", "line"] {
+            let (geo, open) = Mesh::atomic_seed_geo(name, size);
+            let mesh = Mesh::from_geo_table(&geo, [1.0; 3], None, open);
             assert_eq!(mesh.uvs.len(), mesh.points.len(), "{name}: uv count");
             assert!(!mesh.triangles.is_empty(), "{name}: empty triangles");
             for (i, &[u, v]) in mesh.uvs.iter().enumerate() {
@@ -5225,13 +5364,16 @@ mod tests {
                     "{name}: uv[{i}] = [{u}, {v}] out of [0, 1]^2"
                 );
             }
-            for ti in 0..mesh.triangles.len() {
-                let [a, b, c] = mesh.places(ti);
-                let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
-                assert!(
-                    area2 > 1e-8,
-                    "{name}: triangle {ti} has degenerate UV area2={area2} ({a:?}, {b:?}, {c:?})"
-                );
+            if name != "line" {
+                for ti in 0..mesh.triangles.len() {
+                    let [a, b, c] = mesh.places(ti);
+                    let area2 =
+                        ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+                    assert!(
+                        area2 > 1e-8,
+                        "{name}: triangle {ti} has degenerate UV area2={area2} ({a:?}, {b:?}, {c:?})"
+                    );
+                }
             }
         }
     }

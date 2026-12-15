@@ -1490,9 +1490,27 @@ impl Validator<'_> {
                 "physics.cloth_no_mesh",
                 id,
                 format!(
-                    "clip `{id}`: `physics=cloth` requires a `gen=mesh` clip (e.g. `gen=mesh@1` with `kind=sheet` or a `.glb` `file`)"
+                    "clip `{id}`: `physics=cloth` requires a `gen=mesh` clip (e.g. `gen=mesh@1` with `kind=grid`, `geo`, or a `.glb` `file`)"
                 ),
             );
+        }
+        if let Content::Generator { fx, params, .. } = &clip.content
+            && fx == "mesh"
+            && let Some(Param::Static(Value::Text(geo_json))) = params.get("geo")
+            && !geo_json.trim().is_empty()
+        {
+            match kerf_geom::graph::GeoGraphSpec::parse_json(geo_json)
+                .and_then(|spec| spec.validate())
+            {
+                Ok(()) => {}
+                Err(err) => {
+                    self.error(
+                        "mesh.invalid_geo_graph",
+                        id,
+                        format!("clip `{id}`: invalid `geo` DAG: {err}"),
+                    );
+                }
+            }
         }
         if let Content::Generator { fx, params, .. } = &clip.content
             && fx == "shape"

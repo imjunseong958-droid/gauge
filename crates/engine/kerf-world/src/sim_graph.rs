@@ -2398,7 +2398,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         if let Some(col) = world.articulations[ai].skeleton.joints[li].collider {
                             let proxy = match col.shape {
                                 kerf_geom::skel::LinkShape::Sphere { radius } => {
-                                    kerf_geom::sop::seed_icosphere(radius.max(1e-3), 1)
+                                    kerf_geom::sop::seed_sphere(radius.max(1e-3), 1)
                                 }
                                 kerf_geom::skel::LinkShape::Box { half_extents } => {
                                     kerf_geom::sop::seed_box(
@@ -2652,7 +2652,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     let name = sanitize_usd_name(raw, &format!("phs_body_{bi}"));
                     let mut xform = UsdXform::new(name);
                     xform.transform = UsdTransform::TimeSampledMatrices(track);
-                    if let Ok(sphere_geo) = kerf_geom::sop::seed_icosphere(0.08, 1) {
+                    if let Ok(sphere_geo) = kerf_geom::sop::seed_sphere(0.08, 1) {
                         xform
                             .children
                             .push(UsdPrim::Mesh(UsdMesh::from_geo("proxy", sphere_geo)));
@@ -2719,7 +2719,7 @@ fn coupled_shape_proxy_geo(
     shape: &CoupledShapeSpec,
 ) -> std::result::Result<GeoTable, kerf_geom::geo::GeoError> {
     match *shape {
-        CoupledShapeSpec::Sphere { radius } => kerf_geom::sop::seed_icosphere(radius.max(1e-4), 1),
+        CoupledShapeSpec::Sphere { radius } => kerf_geom::sop::seed_sphere(radius.max(1e-4), 1),
         CoupledShapeSpec::Box { half_extents } => kerf_geom::sop::seed_box(
             [
                 (half_extents[0] * 2.0).max(1e-4),

@@ -291,6 +291,20 @@ pub(super) struct LookInput {
     /// The compact (< 4 KB) 4D world sheet (`kerf.world.sheet.v1`), at one `at`, of `sequence` or `proposal`.
     #[serde(default)]
     pub(super) world: Option<bool>,
+    /// 4-class Geometry Spreadsheet (`true` or `{"clip"?, "rows"?}`) for `gen=mesh@1` clips at `at`.
+    #[serde(default)]
+    #[schemars(schema_with = "true_or_object")]
+    pub(super) geo: Option<Toggle<GeoSpreadsheetWith>>,
+}
+
+/// Optional filter for `observe(op="measure", geo={...})`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GeoSpreadsheetWith {
+    /// Optional clip id to inspect (default: every `gen=mesh@1` clip in the sequence).
+    pub(super) clip: Option<String>,
+    /// Maximum sample rows per attribute column (default 16, max 256).
+    pub(super) rows: Option<usize>,
 }
 
 /// What `cuts` or `eye` is given: `true`, or an object that says more of what is asked

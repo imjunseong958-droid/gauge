@@ -588,7 +588,7 @@ sequence main rate=24 size=320x180 audio=48000
       set scale_y=0.1
   track v2 video
     clip ball gen=mesh@1 at=0s dur=1.5s
-      set kind=ball
+      set kind=sphere
       set physics=dynamic
       set y=-0.35
       set scale=0.16
@@ -596,7 +596,7 @@ sequence main rate=24 size=320x180 audio=48000
       set restitution=0.6
   track v3 video
     clip flag gen=mesh@1 at=0s dur=1.5s
-      set kind=sheet
+      set kind=grid
       set physics=cloth
       set cloth_pin=top
       set cloth_contact=vbd
@@ -669,7 +669,7 @@ sequence main rate=24 size=320x180 audio=48000
       set color=#445566
   track v2 video
     clip late_ball gen=mesh@1 at=3s dur=1s
-      set kind=ball
+      set kind=sphere
       set physics=dynamic
       set y=-0.3
   track a1 audio

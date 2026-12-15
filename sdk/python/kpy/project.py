@@ -1325,6 +1325,7 @@ class Sequence:
         *,
         file: str | Path | None = None,
         kind: str | None = None,
+        geo: Any = None,
         at: str | int | float = "0f",
         dur: str | int | float = "48f",
         track: str = "V2",
@@ -1340,6 +1341,13 @@ class Sequence:
             p["file"] = Path(file)
         if kind is not None:
             p["kind"] = kind
+        if geo is not None:
+            if hasattr(geo, "to_json"):
+                p["geo"] = geo.to_json()
+            elif isinstance(geo, dict):
+                p["geo"] = json.dumps(geo, separators=(",", ":"), allow_nan=False)
+            else:
+                p["geo"] = str(geo)
         if unlit is not None:
             if isinstance(unlit, bool):
                 p["unlit"] = "true" if unlit else "false"
@@ -3019,6 +3027,28 @@ class Project:
             kerfd=kerfd,
             kerf_bin=kerf_bin,
         )
+
+    def geo_spreadsheet(
+        self,
+        *,
+        clip: str | None = None,
+        at: str | int | float | None = None,
+        rows: int = 16,
+        sequence: str | None = None,
+        proposal: str | None = None,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Inspect 4-class Geometry Spreadsheets (Detail/Prim/Point/Vertex) of `gen=mesh@1` clips via `observe(op="measure", geo=...)`."""
+        geo_arg: Any = {"rows": int(rows)} if clip is None else {"clip": str(clip), "rows": int(rows)}
+        query: dict[str, Any] = {"geo": geo_arg}
+        if at is not None:
+            query["at"] = [str(at)]
+        if sequence is not None:
+            query["sequence"] = sequence
+        if proposal is not None:
+            query["proposal"] = proposal
+        return self.observe("measure", kerfd=kerfd, kerf_bin=kerf_bin, **query)
 
     def submit(
         self,

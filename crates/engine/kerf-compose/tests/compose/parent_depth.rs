@@ -165,7 +165,7 @@ fn a_null_moved_back_takes_its_children_as_their_own_z_would() {
                 "mesh",
                 parent,
                 &format!(
-                    "kind=ball width=0.2 height=0.2 length=0.2 color=#e0c020 y=-0.22 z={}",
+                    "kind=sphere width=0.2 height=0.2 length=0.2 color=#e0c020 y=-0.22 z={}",
                     back[1]
                 ),
             ),
@@ -235,7 +235,7 @@ fn a_null_turned_swings_its_children_round_its_middle() {
         (
             "arm",
             "mesh",
-            "kind=cylinder width=0.1 height=0.4 length=0.1 color=#2040c0",
+            "kind=tube width=0.1 height=0.4 length=0.1 color=#2040c0",
             [0.3 * WIDE, 0.0, 0.2 * TALL],
         ),
         (
@@ -341,7 +341,7 @@ fn parents_chain_in_depth_from_the_one_a_clip_names_outward() {
 #[test]
 fn a_clip_in_depth_that_draws_takes_its_children_with_it() {
     // A head parented to a body that is itself somewhere in depth, and keyed: no null.
-    let head = "kind=ball width=0.2 height=0.2 length=0.2 color=#e0c020";
+    let head = "kind=sphere width=0.2 height=0.2 length=0.2 color=#e0c020";
     let body = "kind=box width=0.3 height=0.4 length=0.2 color=#c04020";
     let rigged = [
         stage(),
@@ -476,7 +476,7 @@ fn all_on(rig: &str, turns: bool) -> String {
             "head",
             "mesh",
             "rig",
-            "kind=ball width=0.2 height=0.2 length=0.2 color=#e0c020 y=-0.2 z=0.8",
+            "kind=sphere width=0.2 height=0.2 length=0.2 color=#e0c020 y=-0.2 z=0.8",
         ),
         clip(
             6,

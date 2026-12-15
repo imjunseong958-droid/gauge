@@ -840,7 +840,7 @@ mod tests {
             node.set_transfer(&transfer);
             let mut out = vec![0.0f32; n * 2];
             node.process_mono(&dry, &mut out);
-            let mono_out: Vec<f32> = out.chunks_exact(2).map(|c| c[0] + c[1]).collect();
+            let mono_out: Vec<f32> = out.as_chunks::<2>().0.iter().map(|c| c[0] + c[1]).collect();
             estimate_dominant_freq_hz(&mono_out, f64::from(RATE))
         };
 

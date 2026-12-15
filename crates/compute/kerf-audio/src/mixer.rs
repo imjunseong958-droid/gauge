@@ -849,7 +849,19 @@ impl LazySynthReader {
                 synthesize_sfx(&spec.events, spec.duration_sec, spec.listener)
             }
             LazySynthKind::Foley(spec) => {
-                let mut pcm = synthesize_foley(&spec.events, spec.duration_sec, spec.listener);
+                let mut pcm = if let Some(provider) = spec.acoustic_provider.as_deref() {
+                    crate::foley::synthesize_foley_with_provider(
+                        &spec.events,
+                        spec.duration_sec,
+                        spec.listener,
+                        spec.listener_yaw_deg,
+                        &spec.sequence_id,
+                        spec.clip_start,
+                        provider,
+                    )
+                } else {
+                    synthesize_foley(&spec.events, spec.duration_sec, spec.listener)
+                };
                 if (spec.scale - 1.0).abs() > 1e-6 {
                     for s in &mut pcm {
                         *s *= spec.scale;

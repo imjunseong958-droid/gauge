@@ -93,9 +93,9 @@ impl SpatialFoleyAudioOracle {
         sig as f32
     }
 
-    fn resolve_transfer<'a>(
+    fn resolve_transfer(
         &self,
-        req: &'a AcousticFrameRequest,
+        req: &AcousticFrameRequest,
         src_idx: usize,
         src: &kerf_oracle::SpatialAudioSource,
     ) -> AcousticTransfer {

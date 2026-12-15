@@ -9,7 +9,7 @@
 //! Zero external plugin or sample-library dependencies: always available across video editing,
 //! 4D physics simulations, and music production without exposing any DAW plugin catalog.
 
-use crate::foley::FoleyListener;
+use crate::foley::{spatial_gains, FoleyListener};
 use crate::{sample_of, CHANNELS, RATE};
 use kerf_model::Time;
 use serde::{Deserialize, Serialize};
@@ -884,23 +884,6 @@ fn edge_envelope(s: usize, n: usize, fade: usize) -> f64 {
     } else {
         1.0
     }
-}
-
-fn spatial_gains(pos: [f64; 3], listener: FoleyListener) -> (f64, f64, f64) {
-    let dx = pos[0] - listener.position[0];
-    let dy = pos[1] - listener.position[1];
-    let dz = pos[2] - listener.position[2];
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    let atten = 1.0 / (1.0 + 0.35 * dist);
-    let pan = if dist > 1e-6 {
-        let dot_r =
-            (dx * listener.right[0] + dy * listener.right[1] + dz * listener.right[2]) / dist;
-        dot_r.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
-    let angle = 0.25 * PI * (pan + 1.0);
-    (angle.cos(), angle.sin(), atten)
 }
 
 #[cfg(test)]

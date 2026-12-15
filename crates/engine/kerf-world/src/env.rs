@@ -1317,12 +1317,12 @@ impl SimEnv {
     }
 
     /// Synthesize accumulated physics-synchronized 48 kHz stereo modal foley audio for the current
-    /// episode as 16-bit PCM WAV bytes (returns `None` when `record_foley` is disabled and no
-    /// sensors are attached).
+    /// episode through the scene's shared [`TriangleBvh`] acoustic transfer operator as 16-bit PCM
+    /// WAV bytes (returns `None` when `record_foley` is disabled and no sensors are attached).
     pub fn render_foley_wav(&self) -> Option<Vec<u8>> {
         let rig = self.sensor_rig.as_ref()?;
         let duration = self.time_sec.max(0.25) + 0.35;
-        Some(rig.render_foley_wav(duration, kerf_audio::foley::FoleyListener::default()))
+        Some(rig.render_spatial_foley_wav(self, 0, duration))
     }
 
     /// Unified posed scene [`TriangleBvh`] with per-triangle normals, acoustic materials, and

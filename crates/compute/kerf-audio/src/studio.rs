@@ -334,12 +334,11 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             if !duration_sec.is_finite() || *duration_sec <= 0.0 || *duration_sec > 600.0 {
                 return Err("duration_sec must be finite and in (0, 600]".to_owned());
             }
-            let (positions, triangles, normals, materials) =
-                build_studio_acoustic_mesh(walls, *room_size, room_material);
-            let bvh = kerf_geom::bvh::TriangleBvh::build(&positions, &triangles);
-            let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &normals);
-            if !materials.is_empty() {
-                scene.tri_materials = Some(&materials);
+            let mesh = build_studio_acoustic_mesh(walls, *room_size, room_material);
+            let bvh = kerf_geom::bvh::TriangleBvh::build(&mesh.positions, &mesh.triangles);
+            let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &mesh.normals);
+            if !mesh.materials.is_empty() {
+                scene.tri_materials = Some(&mesh.materials);
             }
             let transfer = kerf_geom::acoustics::solve_acoustic_transfer(&scene, emitter, listener);
 
@@ -820,49 +819,58 @@ fn load_plugin_instance(
     load_daw_plugin(plugin_id, patch_path, params, None, base_dir)
 }
 
-fn append_aabb_box(
-    center: [f64; 3],
-    half: [f64; 3],
-    inward: bool,
-    mat: kerf_geom::acoustics::AcousticMaterial,
-    positions: &mut Vec<[f64; 3]>,
-    triangles: &mut Vec<[u32; 3]>,
-    normals: &mut Vec<[f64; 3]>,
-    materials: &mut Vec<kerf_geom::acoustics::AcousticMaterial>,
-) {
-    let base = positions.len() as u32;
-    let [cx, cy, cz] = center;
-    let [hx, hy, hz] = [
-        half[0].abs().max(1e-3),
-        half[1].abs().max(1e-3),
-        half[2].abs().max(1e-3),
-    ];
-    positions.extend_from_slice(&[
-        [cx - hx, cy - hy, cz - hz],
-        [cx + hx, cy - hy, cz - hz],
-        [cx + hx, cy + hy, cz - hz],
-        [cx - hx, cy + hy, cz - hz],
-        [cx - hx, cy - hy, cz + hz],
-        [cx + hx, cy - hy, cz + hz],
-        [cx + hx, cy + hy, cz + hz],
-        [cx - hx, cy + hy, cz + hz],
-    ]);
-    let s = if inward { -1.0 } else { 1.0 };
-    let faces: [([u32; 3], [u32; 3], [f64; 3]); 6] = [
-        ([0, 1, 2], [0, 2, 3], [0.0, 0.0, -s]),
-        ([4, 6, 5], [4, 7, 6], [0.0, 0.0, s]),
-        ([0, 3, 7], [0, 7, 4], [-s, 0.0, 0.0]),
-        ([1, 5, 6], [1, 6, 2], [s, 0.0, 0.0]),
-        ([0, 4, 5], [0, 5, 1], [0.0, -s, 0.0]),
-        ([3, 2, 6], [3, 6, 7], [0.0, s, 0.0]),
-    ];
-    for (t0, t1, n) in faces {
-        triangles.push([base + t0[0], base + t0[1], base + t0[2]]);
-        triangles.push([base + t1[0], base + t1[1], base + t1[2]]);
-        normals.push(n);
-        normals.push(n);
-        materials.push(mat);
-        materials.push(mat);
+#[derive(Default)]
+struct StudioAcousticMesh {
+    positions: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+    normals: Vec<[f64; 3]>,
+    materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
+}
+
+impl StudioAcousticMesh {
+    fn append_aabb_box(
+        &mut self,
+        center: [f64; 3],
+        half: [f64; 3],
+        inward: bool,
+        mat: kerf_geom::acoustics::AcousticMaterial,
+    ) {
+        let base = self.positions.len() as u32;
+        let [cx, cy, cz] = center;
+        let [hx, hy, hz] = [
+            half[0].abs().max(1e-3),
+            half[1].abs().max(1e-3),
+            half[2].abs().max(1e-3),
+        ];
+        self.positions.extend_from_slice(&[
+            [cx - hx, cy - hy, cz - hz],
+            [cx + hx, cy - hy, cz - hz],
+            [cx + hx, cy + hy, cz - hz],
+            [cx - hx, cy + hy, cz - hz],
+            [cx - hx, cy - hy, cz + hz],
+            [cx + hx, cy - hy, cz + hz],
+            [cx + hx, cy + hy, cz + hz],
+            [cx - hx, cy + hy, cz + hz],
+        ]);
+        let s = if inward { -1.0 } else { 1.0 };
+        let faces: [([u32; 3], [u32; 3], [f64; 3]); 6] = [
+            ([0, 1, 2], [0, 2, 3], [0.0, 0.0, -s]),
+            ([4, 6, 5], [4, 7, 6], [0.0, 0.0, s]),
+            ([0, 3, 7], [0, 7, 4], [-s, 0.0, 0.0]),
+            ([1, 5, 6], [1, 6, 2], [s, 0.0, 0.0]),
+            ([0, 4, 5], [0, 5, 1], [0.0, -s, 0.0]),
+            ([3, 2, 6], [3, 6, 7], [0.0, s, 0.0]),
+        ];
+        for (t0, t1, n) in faces {
+            self.triangles
+                .push([base + t0[0], base + t0[1], base + t0[2]]);
+            self.triangles
+                .push([base + t1[0], base + t1[1], base + t1[2]]);
+            self.normals.push(n);
+            self.normals.push(n);
+            self.materials.push(mat);
+            self.materials.push(mat);
+        }
     }
 }
 
@@ -870,47 +878,21 @@ fn build_studio_acoustic_mesh(
     walls: &[AcousticWallSpec],
     room_size: Option<[f64; 3]>,
     room_material: &str,
-) -> (
-    Vec<[f64; 3]>,
-    Vec<[u32; 3]>,
-    Vec<[f64; 3]>,
-    Vec<kerf_geom::acoustics::AcousticMaterial>,
-) {
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let mut normals = Vec::new();
-    let mut materials = Vec::new();
+) -> StudioAcousticMesh {
+    let mut mesh = StudioAcousticMesh::default();
     if let Some([sx, sy, sz]) = room_size
         && sx > 0.1
         && sy > 0.1
         && sz > 0.1
     {
         let mat = kerf_geom::acoustics::AcousticMaterial::from_name(room_material);
-        append_aabb_box(
-            [0.0, 0.0, 0.0],
-            [sx * 0.5, sy * 0.5, sz * 0.5],
-            true,
-            mat,
-            &mut positions,
-            &mut triangles,
-            &mut normals,
-            &mut materials,
-        );
+        mesh.append_aabb_box([0.0, 0.0, 0.0], [sx * 0.5, sy * 0.5, sz * 0.5], true, mat);
     }
     for w in walls {
         let mat = kerf_geom::acoustics::AcousticMaterial::from_name(&w.material);
-        append_aabb_box(
-            w.center,
-            w.half_extents,
-            false,
-            mat,
-            &mut positions,
-            &mut triangles,
-            &mut normals,
-            &mut materials,
-        );
+        mesh.append_aabb_box(w.center, w.half_extents, false, mat);
     }
-    (positions, triangles, normals, materials)
+    mesh
 }
 
 #[cfg(test)]

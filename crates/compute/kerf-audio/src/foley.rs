@@ -810,6 +810,59 @@ pub fn synthesize_foley_spatial(
     scene: &kerf_geom::acoustics::AcousticScene<'_>,
     listener: kerf_geom::acoustics::AcousticListener,
 ) -> Vec<f32> {
+    synthesize_foley_with_transfers(events, duration_sec, |ev_idx, ev| {
+        let emitter = kerf_geom::acoustics::AcousticEmitter::new(
+            format!("foley_{ev_idx}"),
+            ev.position(),
+            [0.0; 3],
+        );
+        kerf_geom::acoustics::solve_acoustic_transfer(scene, &emitter, &listener)
+    })
+}
+
+/// Synthesize [`FoleyEvent`]s inside the unified [`Mixer`](crate::Mixer) through a sequence-bound
+/// [`crate::spatial::AcousticTransferProvider`] (shared 3D BVH + `TimeWarp`).
+pub(crate) fn synthesize_foley_with_provider(
+    events: &[FoleyEvent],
+    duration_sec: f64,
+    listener: FoleyListener,
+    listener_yaw_deg: f64,
+    sequence_id: &str,
+    clip_start: Time,
+    provider: &crate::spatial::AcousticTransferProvider,
+) -> Vec<f32> {
+    let acoustic_listener = kerf_geom::acoustics::AcousticListener::new(
+        kerf_geom::lie::Se3::new(
+            kerf_geom::lie::Quat::from_axis_angle([0.0, 1.0, 0.0], listener_yaw_deg.to_radians()),
+            listener.position,
+        ),
+        [0.0; 3],
+    );
+    synthesize_foley_with_transfers(events, duration_sec, |ev_idx, ev| {
+        let emitter = kerf_geom::acoustics::AcousticEmitter::new(
+            format!("foley_{ev_idx}"),
+            ev.position(),
+            [0.0; 3],
+        );
+        let obs_at = Time::from_flicks(clip_start.flicks().saturating_add(ev.time().flicks()));
+        provider(
+            sequence_id,
+            &emitter.id,
+            obs_at,
+            &emitter,
+            &acoustic_listener,
+        )
+    })
+}
+
+fn synthesize_foley_with_transfers<F>(
+    events: &[FoleyEvent],
+    duration_sec: f64,
+    mut transfer_for: F,
+) -> Vec<f32>
+where
+    F: FnMut(usize, &FoleyEvent) -> kerf_geom::acoustics::AcousticTransfer,
+{
     let total_frames = ((duration_sec.max(0.0) * f64::from(RATE)).ceil() as usize).max(1);
     let mut out = vec![0.0f32; total_frames * CHANNELS];
     let dry_listener = FoleyListener {
@@ -819,12 +872,7 @@ pub fn synthesize_foley_spatial(
     };
 
     for (ev_idx, &ev) in events.iter().enumerate() {
-        let emitter = kerf_geom::acoustics::AcousticEmitter::new(
-            format!("foley_{ev_idx}"),
-            ev.position(),
-            [0.0; 3],
-        );
-        let transfer = kerf_geom::acoustics::solve_acoustic_transfer(scene, &emitter, &listener);
+        let transfer = transfer_for(ev_idx, &ev);
         // Render dry event centered at origin (so `AcousticTransferNode` owns 100% of distance,
         // occlusion, Doppler, early reflections, and late reverb).
         let centered_ev = match ev {
@@ -1076,7 +1124,7 @@ pub fn encode_wav_stereo_48k(samples: &[f32]) -> Vec<u8> {
     buf
 }
 
-fn spatial_gains(pos: [f64; 3], listener: FoleyListener) -> (f64, f64, f64) {
+pub(crate) fn spatial_gains(pos: [f64; 3], listener: FoleyListener) -> (f64, f64, f64) {
     let dx = pos[0] - listener.position[0];
     let dy = pos[1] - listener.position[1];
     let dz = pos[2] - listener.position[2];

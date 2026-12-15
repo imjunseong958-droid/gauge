@@ -10,7 +10,6 @@ use kerf_audio::foley::{
     encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
     FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
-use kerf_geom::bvh::TriangleBvh;
 use kerf_geom::lie::Se3;
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
@@ -206,8 +205,7 @@ impl MultimodalSensorRig {
         let lidars = if self.spec.lidars.is_empty() {
             Vec::new()
         } else {
-            let mesh = collect_env_bvh_mesh(env);
-            let bvh = TriangleBvh::build(&mesh.positions, &mesh.triangles);
+            let mesh = env.build_acoustic_bvh_mesh();
             self.spec
                 .lidars
                 .iter()
@@ -223,7 +221,7 @@ impl MultimodalSensorRig {
                     scan_lidar(
                         l,
                         world_pose,
-                        &bvh,
+                        &mesh.bvh,
                         &mesh.normals,
                         Some(env.spec.ground_y),
                         step_seed.wrapping_add(100 + i as u64),
@@ -464,55 +462,6 @@ pub fn contact_patches_to_foley(
         }
     }
     out
-}
-
-struct EnvBvhMesh {
-    positions: Vec<[f64; 3]>,
-    triangles: Vec<[u32; 3]>,
-    normals: Vec<[f64; 3]>,
-}
-
-/// Collect dynamic prop + articulation bounding meshes into a flat triangle soup for LiDAR BVH.
-fn collect_env_bvh_mesh(env: &SimEnv) -> EnvBvhMesh {
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let mut normals = Vec::new();
-
-    for (bi, body) in env.props.iter().enumerate() {
-        let half = match env.spec.props.get(bi).map(|p| p.shape) {
-            Some(crate::env::PropShapeSpec::Box { half_extents }) => half_extents,
-            Some(crate::env::PropShapeSpec::Sphere { radius }) => [radius; 3],
-            None => continue,
-        };
-        if let Ok(mesh) =
-            kerf_geom::sop::seed_box([2.0 * half[0], 2.0 * half[1], 2.0 * half[2]], [1, 1, 1])
-        {
-            let base = positions.len() as u32;
-            for &p in &mesh.positions {
-                positions.push(body.pose.apply_point(p));
-            }
-            for tri in mesh.triangulate_point_indices() {
-                let p0 = positions[base as usize + tri[0] as usize];
-                let p1 = positions[base as usize + tri[1] as usize];
-                let p2 = positions[base as usize + tri[2] as usize];
-                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                let n = [
-                    e1[1] * e2[2] - e1[2] * e2[1],
-                    e1[2] * e2[0] - e1[0] * e2[2],
-                    e1[0] * e2[1] - e1[1] * e2[0],
-                ];
-                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
-                triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
-                normals.push([n[0] / l, n[1] / l, n[2] / l]);
-            }
-        }
-    }
-    EnvBvhMesh {
-        positions,
-        triangles,
-        normals,
-    }
 }
 
 /// Convert a physical impact on vertex `vertex_idx` of a DEC [`SurfaceModalBasis`] into a

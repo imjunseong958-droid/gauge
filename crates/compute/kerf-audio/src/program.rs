@@ -12,6 +12,7 @@ use crate::midi::{
     decode_smf, sort_scheduled_events, MidiClip, ScheduledMidiEvent, TempoChange, TempoMap,
 };
 use crate::sfx::SfxEvent;
+use crate::spatial::AcousticTransferProvider;
 use crate::{sample_of, RATE};
 use kerf_model::{
     Catalog, Clip, Content, Domain, Id, Param, Project, Sequence, Speed, TempoSpec, Time, TimeMap,
@@ -134,12 +135,31 @@ pub(crate) struct SfxVoicePlan {
 }
 
 /// Planned physics-synchronized modal foley generator voice.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct FoleyVoicePlan {
     pub events: Arc<Vec<FoleyEvent>>,
     pub listener: FoleyListener,
+    pub listener_yaw_deg: f64,
     pub scale: f32,
     pub duration_sec: f64,
+    pub sequence_id: String,
+    pub clip_start: Time,
+    pub acoustic_provider: Option<Arc<AcousticTransferProvider>>,
+}
+
+impl std::fmt::Debug for FoleyVoicePlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FoleyVoicePlan")
+            .field("events", &self.events)
+            .field("listener", &self.listener)
+            .field("listener_yaw_deg", &self.listener_yaw_deg)
+            .field("scale", &self.scale)
+            .field("duration_sec", &self.duration_sec)
+            .field("sequence_id", &self.sequence_id)
+            .field("clip_start", &self.clip_start)
+            .field("has_acoustic_provider", &self.acoustic_provider.is_some())
+            .finish()
+    }
 }
 
 /// What a clip plays.
@@ -1021,7 +1041,8 @@ impl<'a> Planner<'a> {
         let lx = static_num(params, "listener_x", 0.0);
         let ly = static_num(params, "listener_y", 1.0);
         let lz = static_num(params, "listener_z", 2.5);
-        let yaw_rad = static_num(params, "listener_yaw", 0.0).to_radians();
+        let listener_yaw_deg = static_num(params, "listener_yaw", 0.0);
+        let yaw_rad = listener_yaw_deg.to_radians();
         let listener = FoleyListener {
             position: [lx, ly, lz],
             right: [yaw_rad.cos(), 0.0, yaw_rad.sin()],
@@ -1030,8 +1051,12 @@ impl<'a> Planner<'a> {
         Ok(FoleyVoicePlan {
             events: Arc::new(events),
             listener,
+            listener_yaw_deg,
             scale,
             duration_sec,
+            sequence_id: sequence.id.as_str().to_owned(),
+            clip_start: clip.start,
+            acoustic_provider: self.acoustic_provider.clone(),
         })
     }
 

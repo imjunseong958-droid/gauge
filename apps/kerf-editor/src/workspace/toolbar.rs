@@ -78,6 +78,7 @@ impl Workspace {
                 .flatten(),
         );
         let preview_key = self.shown_key("view.picture");
+        let inspector_key = self.shown_key("view.inspector");
         let export_open = self.export.is_some();
         // At the window's leading edge on macOS, the window buttons' room.
         let lead = toolbar_places(leading, editor_ui::chrome::window_buttons_room(window)).lead;
@@ -130,6 +131,14 @@ impl Workspace {
                 window,
                 cx,
             ))
+            .child(
+                with_key(
+                    icon_button("inspector", Icon::List).tooltip("Inspector"),
+                    inspector_key,
+                )
+                .on(self.inspector_open())
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_inspector(window, cx))),
+            )
             .child(
                 with_key(
                     icon_button("panel", Icon::Panel).tooltip("Preview"),

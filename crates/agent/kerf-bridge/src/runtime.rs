@@ -614,6 +614,10 @@ impl Worker {
                 refusal = Some(CommandName::Forward);
                 active_client.forward_proposal(operation, revision, &proposal_id)
             }
+            Command::ApplyOps { ops, revision } => {
+                refusal = Some(CommandName::ApplyOps);
+                active_client.apply_ops_request("ui", operation, ops, revision)
+            }
             Command::Preview {
                 proposal_id,
                 start,

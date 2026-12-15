@@ -22,12 +22,14 @@ use std::collections::BTreeMap;
 
 pub use kerf_mcp::harness::ListedModel;
 
+pub use kerf_model::GeoSpreadsheet;
 pub use kerf_runtime::{
-    Author, AuthorKind, ErrorCode, Interp, PendingProposal, ProjectionStatus, ProposalEntry,
-    ProposalFreshness, ProposalStatus, ProposalVersion, RenderCodec, RenderQuality, RenderStatus,
-    TimelineView, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
-    ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey,
-    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition,
+    Author, AuthorKind, EditOp, EditParam, EditTempo, EditWarp, EditWarpKnot, ErrorCode, Interp,
+    PendingProposal, ProjectionStatus, ProposalEntry, ProposalFreshness, ProposalStatus,
+    ProposalVersion, RenderCodec, RenderQuality, RenderStatus, TimelineView, ViewBus, ViewClip,
+    ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey, ViewParam,
+    ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTempo,
+    ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition, ViewWarp, ViewWarpKnot,
 };
 
 /// An event from the bridge. Each [`Command`](crate::Command) says which events answer it.
@@ -202,6 +204,14 @@ pub enum Event {
         revision: u64,
         #[serde(default)]
         markers: Vec<InteractionMarker>,
+    },
+    /// 4-class Geometry Spreadsheet (`Detail`/`Primitive`/`Point`/`Vertex`) summaries for
+    /// procedural `gen=mesh@1` clips at the requested sequence time.
+    GeoSpreadsheet {
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        clips: BTreeMap<String, GeoSpreadsheet>,
     },
 
     /// An event of a type this build does not know, or without one. It is never sent;

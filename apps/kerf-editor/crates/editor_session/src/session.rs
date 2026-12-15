@@ -225,6 +225,9 @@ pub struct Session {
     /// Spatiotemporal interaction markers (3D contacts, Z-swaps, 2D overlaps) for the active
     /// project revision, populated when View ▸ Interactions is on.
     pub interactions: Vec<kerf_bridge::InteractionMarker>,
+    /// 4-class Geometry Spreadsheet (`Detail`/`Primitive`/`Point`/`Vertex`) snapshots for
+    /// procedural `gen=mesh@1` clips at the last queried playhead position.
+    pub geo_spreadsheets: std::collections::BTreeMap<String, editor_state::model::GeoSpreadsheet>,
     _pump: Option<Task<()>>,
     _due_sooner: gpui::Subscription,
 }
@@ -564,6 +567,7 @@ impl Session {
                 making_second: None,
                 noticed: 0,
                 interactions: Vec::new(),
+                geo_spreadsheets: std::collections::BTreeMap::new(),
                 _pump: pump,
                 // A seek or a reel's wait set from the window: the pump wakes
                 // for it if it is due sooner than it waits for.
@@ -708,6 +712,10 @@ impl Session {
                 self.interactions = markers.clone();
                 changed = true;
             }
+            if let Event::GeoSpreadsheet { clips, .. } = &*event {
+                self.geo_spreadsheets = clips.clone();
+                changed = true;
+            }
             match &change {
                 Change::Snapshot => {
                     self.follow_link();
@@ -752,6 +760,7 @@ impl Session {
                 // and its caption go.
                 Change::Connection => {
                     self.interactions.clear();
+                    self.geo_spreadsheets.clear();
                     self.lose_picture(window, cx);
                 }
                 Change::Playback => self.follow_playing(was_playing),
@@ -1207,6 +1216,29 @@ impl Session {
         } else {
             self.interactions.clear();
         }
+    }
+
+    /// Apply typed [`editor_state::model::EditOp`]s atomically at the active revision
+    /// (Track Solo/Mute/FX, Track/Bus Aux Sends, Sequence Tempo & TimeWarp).
+    pub fn apply_ops(&mut self, ops: Vec<editor_state::model::EditOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        let revision = self.revision();
+        self.send(Command::ApplyOps { ops, revision });
+    }
+
+    /// Refresh 4-class Geometry Spreadsheet (`Detail`/`Primitive`/`Point`/`Vertex`) summaries
+    /// for procedural `gen=mesh@1` clips at the current playhead time.
+    pub fn refresh_geo_spreadsheet(&mut self, clip: Option<String>, max_rows: usize) {
+        let sequence = self.state.snapshot.timeline.sequence.clone();
+        let at_flicks = (self.state.position.max(0.0) * 705_600_000.0).round() as i64;
+        self.send(Command::GeoSpreadsheet {
+            sequence,
+            clip,
+            at_flicks,
+            max_rows: max_rows.clamp(1, 256),
+        });
     }
 
     pub fn undo(&mut self) {

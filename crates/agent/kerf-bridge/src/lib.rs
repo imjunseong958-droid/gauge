@@ -474,6 +474,28 @@ impl Bridge {
                 });
                 Ok(())
             }
+            Command::GeoSpreadsheet {
+                sequence,
+                clip,
+                at_flicks,
+                max_rows,
+            } => {
+                let shared = self.shared.clone();
+                let tx = self.events_tx.clone();
+                self.shared.workers.spawn("bridge:geo-sheet", move || {
+                    emit(
+                        &tx,
+                        geo_spreadsheet_event(
+                            &shared,
+                            sequence.as_deref(),
+                            clip.as_deref(),
+                            at_flicks,
+                            max_rows,
+                        ),
+                    );
+                });
+                Ok(())
+            }
             Command::Abort => self
                 .shared
                 .agent
@@ -762,4 +784,49 @@ fn interactions_event(shared: &Shared) -> Event {
         });
     }
     Event::Interactions { revision, markers }
+}
+
+/// Evaluate the 4-class Geometry Spreadsheet (`Detail`/`Primitive`/`Point`/`Vertex`) for
+/// procedural `gen=mesh@1` clips in the active sequence at `at_flicks`.
+fn geo_spreadsheet_event(
+    shared: &Shared,
+    sequence: Option<&str>,
+    clip: Option<&str>,
+    at_flicks: i64,
+    max_rows: usize,
+) -> Event {
+    let revision = shared.revision.load(Ordering::Relaxed);
+    let project = shared.model.lock().ok().and_then(|slot| slot.clone());
+    let Some(project) = project else {
+        return Event::GeoSpreadsheet {
+            revision,
+            clips: std::collections::BTreeMap::new(),
+        };
+    };
+    let seq = match sequence {
+        Some(id) => project.sequence(id),
+        None => project.sequences.first(),
+    };
+    let Some(seq) = seq else {
+        return Event::GeoSpreadsheet {
+            revision,
+            clips: std::collections::BTreeMap::new(),
+        };
+    };
+    let at = kerf_model::Time::from_flicks(at_flicks.max(0));
+    let rows = max_rows.clamp(1, 256);
+    let mut clips = std::collections::BTreeMap::new();
+    for track in &seq.tracks {
+        for c in &track.clips {
+            if let Some(target_id) = clip
+                && c.id.as_str() != target_id
+            {
+                continue;
+            }
+            if let Some(sheet) = kerf_engine::compose::clip_geo_spreadsheet(c, at, rows) {
+                clips.insert(c.id.to_string(), sheet);
+            }
+        }
+    }
+    Event::GeoSpreadsheet { revision, clips }
 }

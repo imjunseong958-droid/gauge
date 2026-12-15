@@ -142,10 +142,10 @@ fn a_clip_set_down_by_its_line_rests() {
     // leans: the document with the line run on it is read again, and the clip is down.
     let things = [
         ("mesh", "kind=box width=0.2 height=0.3 length=0.4 z=2.2"),
-        ("mesh", "kind=ball width=0.3 height=0.3 length=0.3 z=2.2"),
+        ("mesh", "kind=sphere width=0.3 height=0.3 length=0.3 z=2.2"),
         (
             "mesh",
-            "kind=cylinder width=0.2 height=0.3 length=0.2 z=2.2 x=0.1",
+            "kind=tube width=0.2 height=0.3 length=0.2 z=2.2 x=0.1",
         ),
         ("solid", "color=#ff0000 three_d=true scale=0.3 z=2.2"),
         (
@@ -362,7 +362,7 @@ fn a_ball_in_the_air_is_in_the_air_and_the_floor_is_not() {
             2,
             "ball",
             "mesh",
-            &format!("kind=ball width=0.1 height=0.1 length=0.1 z=1 y={y}"),
+            &format!("kind=sphere width=0.1 height=0.1 length=0.1 z=1 y={y}"),
         )
     };
     let stands = read(&[level(), ball(-0.05)].concat());
@@ -389,7 +389,7 @@ fn a_ball_in_the_air_is_in_the_air_and_the_floor_is_not() {
                 2,
                 "ball",
                 "mesh",
-                "kind=ball width=0.1 height=0.1 length=0.1 z=1 x=5",
+                "kind=sphere width=0.1 height=0.1 length=0.1 z=1 x=5",
             ),
         ]
         .concat(),
@@ -413,17 +413,17 @@ fn what_stands_on_a_clip_and_reaches_into_it_is_sunk_and_the_clip_under_it_is_no
         mesh(
             2,
             "base",
-            "kind=ball width=0.3 height=0.3 length=0.3 y=0.25",
+            "kind=sphere width=0.3 height=0.3 length=0.3 y=0.25",
         ),
         mesh(
             3,
             "belly",
-            "kind=ball width=0.2 height=0.2 length=0.2 y=0.02",
+            "kind=sphere width=0.2 height=0.2 length=0.2 y=0.02",
         ),
         mesh(
             4,
             "head",
-            "kind=ball width=0.1 height=0.1 length=0.1 y=-0.11",
+            "kind=sphere width=0.1 height=0.1 length=0.1 y=-0.11",
         ),
     ]
     .concat();
@@ -568,7 +568,7 @@ fn a_clip_wider_than_what_it_stands_on_stands_by_the_feet_that_are_over_it() {
             mesh(
                 3,
                 "brim",
-                &format!("kind=cylinder width=0.3 height=0.02 length=0.3 y={y}"),
+                &format!("kind=tube width=0.3 height=0.02 length=0.3 y={y}"),
             ),
         ]
         .concat()
@@ -605,7 +605,7 @@ fn a_clip_wider_than_what_it_stands_on_stands_by_the_feet_that_are_over_it() {
             mesh(
                 2,
                 "ball",
-                "kind=ball width=0.3 height=0.3 length=0.3 y=0.2545",
+                "kind=sphere width=0.3 height=0.3 length=0.3 y=0.2545",
             ),
         ]
         .concat(),
@@ -831,7 +831,7 @@ fn what_is_as_near_to_two_clips_is_on_the_lower_tracks_on_every_frame() {
     // A cart: an axle through a wheel at each end, a bed on the two axles, a board along
     // each side of the bed, and one across its back that goes down into those two.
     let cart = |moves: bool| {
-        let wheel = "kind=cylinder rotation=90 width=0.2 height=0.06 length=0.2 y=0.3";
+        let wheel = "kind=tube rotation=90 width=0.2 height=0.06 length=0.2 y=0.3";
         let axle = "kind=box width=0.5 height=0.03 length=0.03 y=0.3";
         let side = "kind=box width=0.03 height=0.14 length=0.6 y=0.175";
         let scene = [
@@ -1261,7 +1261,7 @@ fn a_sequence_of_any_size_says_the_same() {
         on_track(2, "body", "shape", "kind=rect width=0.9 height=0.22 fill=#c02020 three_d=true depth=0.4 x=-0.1337 y=0.8431 z=2"),
         on_track(3, "crate", "mesh", "kind=box width=0.213 height=0.217 length=0.4 x=0.3 y=0.7719 z=2.3 rotate_y=20"),
         on_track(4, "card", "solid", "color=#ff0000 three_d=true scale=0.2 z=1.6 y=0.8873 x=-0.31"),
-        on_track(5, "ball", "mesh", "kind=ball width=0.1 height=0.1 length=0.1 z=3 y={0f:0.2 23f:0.9}"),
+        on_track(5, "ball", "mesh", "kind=sphere width=0.1 height=0.1 length=0.1 z=3 y={0f:0.2 23f:0.9}"),
     ]
     .concat();
     let read_at = |size: &str| standing(&project_of(size, &scene), None, &[]).expect("reads");

@@ -618,7 +618,7 @@ fn moving_scene() -> kerf_model::Project {
         "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
         "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30\n",
         "  track V3 video\n    clip orb gen=mesh@1 at=0f dur=8f\n",
-        "      set kind=ball width=0.3 length=0.3 height=0.3 y=0.1 color=#44aa66 x={0f:0.15 7f:0.25} z={0f:0.2 7f:0.4}\n",
+        "      set kind=sphere width=0.3 length=0.3 height=0.3 y=0.1 color=#44aa66 x={0f:0.15 7f:0.25} z={0f:0.2 7f:0.4}\n",
         "  track V4 video\n    clip key gen=light@1 at=0f dur=8f\n",
         "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
         "  track V5 video\n    clip cam1 gen=camera@1 at=0f dur=3f\n",

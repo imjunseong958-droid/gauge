@@ -19,10 +19,18 @@ class TestGeoDagSpec(unittest.TestCase):
 
         spec = merged.to_graph_spec()
         ops = [n["op"] for n in spec["nodes"]]
-        # Shared `base` icosphere appears only once in topological DAG order.
-        self.assertEqual(ops.count("seed_icosphere"), 1)
+        # Shared `base` sphere appears only once in topological DAG order.
+        self.assertEqual(ops.count("seed_sphere"), 1)
         self.assertEqual(ops[-1], "compute_curvature")
         self.assertEqual(spec["output"], spec["nodes"][-1]["id"])
+        self.assertIn('"op":"seed_sphere"', merged.to_json())
+
+        # Circular 1D curve absorbed into seed_line via radius + closed.
+        ring = kpy.Geo.line(points=16, closed=True, radius=0.4)
+        ring_node = ring.to_graph_spec()["nodes"][0]
+        self.assertEqual(ring_node["op"], "seed_line")
+        self.assertTrue(ring_node["closed"])
+        self.assertAlmostEqual(ring_node["radius"], 0.4)
 
     def test_wrangle_and_scene3d_add_geo_wire_correctly(self) -> None:
         rock = (

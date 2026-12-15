@@ -35,6 +35,8 @@ pub use expr::{AudioBand, AudioTable, AudioTrackCurve};
 pub use features::parse_features;
 pub use id::{Id, IdGen, InvalidId};
 pub use kerf_color::ColorSpace;
+pub use kerf_geom::geo::GeoSpreadsheet;
+pub use kerf_geom::graph::{GeoGraphSpec, GeoNode, GeoOp, VdbBoolMode};
 pub use making::Pass;
 pub use merkle::{
     catalog_digest, file_stamps_digest, referenced_files, MerkleHash, ProjectMerkle,

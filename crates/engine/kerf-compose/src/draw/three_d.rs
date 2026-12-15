@@ -49,7 +49,7 @@ use kerf_geom::place::lifted;
 
 mod gltf;
 mod handles_query;
-pub(super) mod mesh;
+pub(crate) mod mesh;
 mod mesh_aovs;
 pub(super) mod physics;
 mod seen;

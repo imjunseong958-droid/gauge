@@ -595,6 +595,41 @@ impl Runtime {
                 revision: self.state.revision,
                 document: self.document(annotated),
             }),
+            RuntimeRequest::GetGeoSpreadsheet {
+                sequence,
+                clip,
+                at_flicks,
+                max_rows,
+            } => {
+                let seq = match sequence.as_deref() {
+                    Some(id) => self.state.project.sequence(id).ok_or_else(|| {
+                        RuntimeError::new(ErrorCode::UnknownSequence, format!("no sequence `{id}`"))
+                    })?,
+                    None => self.state.project.sequences.first().ok_or_else(|| {
+                        RuntimeError::new(ErrorCode::UnknownSequence, "project has no sequences")
+                    })?,
+                };
+                let at = kerf_model::Time::from_flicks(at_flicks.max(0));
+                let rows = max_rows.clamp(1, 256);
+                let mut clips = std::collections::BTreeMap::new();
+                for track in &seq.tracks {
+                    for c in &track.clips {
+                        if let Some(target_id) = clip.as_deref()
+                            && c.id.as_str() != target_id
+                        {
+                            continue;
+                        }
+                        if let Some(sheet) = kerf_engine::compose::clip_geo_spreadsheet(c, at, rows)
+                        {
+                            clips.insert(c.id.to_string(), sheet);
+                        }
+                    }
+                }
+                Ok(RuntimeResponse::GeoSpreadsheet {
+                    revision: self.state.revision,
+                    clips,
+                })
+            }
             RuntimeRequest::ApplyScript {
                 actor,
                 idempotency_key,

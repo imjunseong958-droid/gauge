@@ -158,7 +158,7 @@ fn usda_stage_emits_time_sampled_se3_curves_camera_and_volume() {
         .push(UsdPrim::Mesh(UsdMesh::from_geo("Geo", shard_geo)));
     stage.children.push(UsdPrim::Xform(shard_xf));
 
-    let line = sop::seed_line([0.0, 0.0, 0.0], [0.0, 3.0, 0.0], 6).unwrap();
+    let line = sop::seed_line([0.0, 0.0, 0.0], [0.0, 3.0, 0.0], 6, false, None).unwrap();
     stage
         .children
         .push(UsdPrim::Curves(UsdCurves::from_geo("GuideStrand", line)));

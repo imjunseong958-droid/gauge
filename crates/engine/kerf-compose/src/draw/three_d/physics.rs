@@ -589,11 +589,11 @@ pub(in crate::draw) fn build_sequence_world(
                     let w = mread("width") * sx;
                     let h = mread("height") * sy;
                     let l = mread("length") * scale;
-                    let is_ball = matches!(
+                    let is_sphere = matches!(
                         generated(mesh_def, clip, "kind", Time::ZERO),
-                        Some(Value::Enum(kind)) if kind == "ball"
+                        Some(Value::Enum(kind)) if kind == "sphere"
                     );
-                    let mut b = if is_ball {
+                    let mut b = if is_sphere {
                         let r = w.max(h).max(l) * 0.5;
                         RigidBody::dynamic_sphere(pose.trans, vel, r, mass)
                     } else {

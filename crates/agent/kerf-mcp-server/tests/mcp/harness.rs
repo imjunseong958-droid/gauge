@@ -4445,7 +4445,7 @@ fn the_check_says_what_does_nothing() {
     );
     // Nor has one whose only thing in depth is a mesh, which is in depth without saying so:
     // its light falls on the mesh, and its camera's aperture blurs it.
-    let meshes = run("track add V3 video\noverwrite gen=mesh at=0f dur=30f on=V3 kind=ball z=1 as=ball\ntrack add V4 video\noverwrite gen=light at=0f dur=30f on=V4 kind=point z=-1 as=lamp\ntrack add V5 video\noverwrite gen=camera at=0f dur=30f on=V5 aperture=0.03 focus=0.1 as=lens");
+    let meshes = run("track add V3 video\noverwrite gen=mesh at=0f dur=30f on=V3 kind=sphere z=1 as=ball\ntrack add V4 video\noverwrite gen=light at=0f dur=30f on=V4 kind=point z=-1 as=lamp\ntrack add V5 video\noverwrite gen=camera at=0f dur=30f on=V5 aperture=0.03 focus=0.1 as=lens");
     let findings = meshes["check"]["findings"]
         .as_array()
         .cloned()
@@ -4577,10 +4577,10 @@ fn look_says_what_stands_on_what_and_its_line_sets_a_clip_down() {
       set kind=box width=0.3 height=0.2 length=0.4 x=-0.2 y=0.83 z=2
   track V4 video
     clip post gen=mesh@1 at=0f dur=60f
-      set kind=cylinder width=0.05 height=0.4 length=0.05 x=0.2 y=0.8 z=2
+      set kind=tube width=0.05 height=0.4 length=0.05 x=0.2 y=0.8 z=2
   track V5 video
     clip ball gen=mesh@1 at=0f dur=60f
-      set kind=ball width=0.1 height=0.1 length=0.1 z=3 y=0.2
+      set kind=sphere width=0.1 height=0.1 length=0.1 z=3 y=0.2
   track V6 video
     clip wall gen=solid@1 at=0f dur=60f
       set color=#808080 three_d=true scale=0.4 z=3 x=0.4 y=0.656
@@ -5756,7 +5756,7 @@ project name=\"Director\"
 sequence s1 rate=24 size=320x180 audio=48000
   track V1 video
     clip ball gen=mesh@1 at=0f dur=48f
-      set kind=ball width=0.14 height=0.14 length=0.14 color=#ff9933 x=-0.3 y=-0.1 z=0.0 physics=dynamic world_gravity=2.4 linear_drag=0.4
+      set kind=sphere width=0.14 height=0.14 length=0.14 color=#ff9933 x=-0.3 y=-0.1 z=0.0 physics=dynamic world_gravity=2.4 linear_drag=0.4
   track V2 video
     clip sun gen=light@1 at=0f dur=48f
       set kind=directional x=-0.4 y=-0.5 z=1
@@ -6346,10 +6346,10 @@ fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
          sequence s1 rate=24 size=320x180 audio=48000\n  \
            track V1 video\n    \
              clip a1 gen=mesh@1 at=0f dur=24f\n      \
-               set kind=cylinder width=0.3 height=0.8 length=0.3 x={0f:-0.5 24f:0.5} y=0 z=2.0\n  \
+               set kind=tube width=0.3 height=0.8 length=0.3 x={0f:-0.5 24f:0.5} y=0 z=2.0\n  \
            track V2 video\n    \
              clip a2 gen=mesh@1 at=0f dur=24f\n      \
-               set kind=cylinder width=0.3 height=0.8 length=0.3 x={0f:0.5 24f:-0.5} y=0 z=2.0\n  \
+               set kind=tube width=0.3 height=0.8 length=0.3 x={0f:0.5 24f:-0.5} y=0 z=2.0\n  \
            track V3 video\n    \
              clip cam gen=camera@1 at=0f dur=24f\n      \
                set x=0.15 y=-0.1 z=0.4 pan=12 tilt=-5 roll=0 fov=42\n",
@@ -9362,7 +9362,7 @@ fn director_plan_camera_emits_geodesic_and_cubic_flags() {
         "sequence s1 rate=24 size=320x180 audio=48000\n",
         "  track V1 video\n",
         "    clip ball gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=ball width=0.25 height=0.25 length=0.25 x=-0.3 y=0 z=2.0 physics=dynamic vel_x=0.6 vel_y=-0.2\n",
+        "      set kind=sphere width=0.25 height=0.25 length=0.25 x=-0.3 y=0 z=2.0 physics=dynamic vel_x=0.6 vel_y=-0.2\n",
     );
     let (_dir, router) = open_test_doc(doc);
     router.set_permissions(Some(kerf_mcp::permissions::Permissions {
@@ -9413,10 +9413,10 @@ fn solve_direct_reads_a_cloth_clip_as_it_is_simulated_over_rigid_bodies() {
         "      set color=#445566 three_d=true y=0.3 rotate_x=90 physics=static\n",
         "  track V2 video\n",
         "    clip ball gen=mesh@1 at=0f dur=72f\n",
-        "      set kind=ball width=0.24 height=0.24 length=0.24 y=0.05 z=0.3 physics=static friction=0.8\n",
+        "      set kind=sphere width=0.24 height=0.24 length=0.24 y=0.05 z=0.3 physics=static friction=0.8\n",
         "  track V3 video\n",
         "    clip sheet gen=mesh@1 at=0f dur=72f\n",
-        "      set kind=sheet width=0.5 height=0.5 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none stretch=120 bending=0.002 linear_drag=0.4\n",
+        "      set kind=grid width=0.5 height=0.5 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none stretch=120 bending=0.002 linear_drag=0.4\n",
     );
     let (_dir, router) = open_test_doc(doc);
 

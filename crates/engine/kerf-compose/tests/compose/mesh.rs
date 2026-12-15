@@ -95,13 +95,13 @@ fn a_mesh_is_as_large_as_it_says_where_its_clip_is() {
     );
     // A ball is round, and a cylinder stands on its end with straight sides.
     let ball = frame(
-        &mesh("thing", 1, "kind=ball width=0.5 height=0.5 length=0.5"),
+        &mesh("thing", 1, "kind=sphere width=0.5 height=0.5 length=0.5"),
         Pass::Picture,
     );
     assert!(lit(&ball, 160, 90) && lit(&ball, 160, 50) && lit(&ball, 120, 90));
     assert!(!lit(&ball, 125, 55), "a ball has no corner");
     let can = frame(
-        &mesh("thing", 1, "kind=cylinder width=0.5 height=0.5 length=0.5"),
+        &mesh("thing", 1, "kind=tube width=0.5 height=0.5 length=0.5"),
         Pass::Picture,
     );
     assert!(lit(&can, 125, 55), "a cylinder's side goes straight up");
@@ -291,7 +291,7 @@ fn a_depth_pass_has_a_mesh_by_the_pixel() {
     // A ball about z=0: its middle bulges toward the camera, nearer than a clip at z=0 would be,
     // and it falls away to its rim, with nothing around it.
     let ball = frame(
-        &mesh("thing", 1, "kind=ball width=0.6 height=0.6 length=0.6"),
+        &mesh("thing", 1, "kind=sphere width=0.6 height=0.6 length=0.6"),
         Pass::Depth,
     );
     let greys: Vec<u8> = (0..3)
@@ -315,7 +315,7 @@ fn a_depth_pass_has_a_mesh_by_the_pixel() {
 fn a_normals_pass_has_a_mesh_by_the_way_each_place_faces() {
     // A ball: its middle faces the camera, its left side the left, and its top up.
     let ball = frame(
-        &mesh("thing", 1, "kind=ball width=0.6 height=0.6 length=0.6"),
+        &mesh("thing", 1, "kind=sphere width=0.6 height=0.6 length=0.6"),
         Pass::Normals,
     );
     let [across, up, toward] = pixel(&ball, 160, 90);
@@ -348,14 +348,14 @@ fn a_mesh_is_keyed_and_parented_as_a_clip_is() {
     let keyed = mesh(
         "thing",
         1,
-        "kind=ball width=0.2 height=0.2 length=0.2 x={0f:-0.25 12f:0.25}",
+        "kind=sphere width=0.2 height=0.2 length=0.2 x={0f:-0.25 12f:0.25}",
     );
     assert!(reach(&frame_at(&keyed, Pass::Ids, 0))[2] < 160);
     assert!(reach(&frame_at(&keyed, Pass::Ids, 12))[0] > 160);
     let carried = concat!(
         "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.25\n",
         "  track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n",
-        "      set kind=ball width=0.2 height=0.2 length=0.2\n",
+        "      set kind=sphere width=0.2 height=0.2 length=0.2\n",
     );
     assert!(reach(&frame(carried, Pass::Ids))[0] > 160);
     // Holding a rigid pose of its own between its keys (`geodesic=true`), it is carried across
@@ -363,7 +363,7 @@ fn a_mesh_is_keyed_and_parented_as_a_clip_is() {
     let rigid = concat!(
         "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.25\n",
         "  track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n",
-        "      set kind=ball width=0.2 height=0.2 length=0.2 y={0f:0 12f:0.01} geodesic=true\n",
+        "      set kind=sphere width=0.2 height=0.2 length=0.2 y={0f:0 12f:0.01} geodesic=true\n",
     );
     assert!(reach(&frame_at(rigid, Pass::Ids, 6))[0] > 160);
     assert!(reach(&frame_at(rigid, Pass::Ids, 18))[0] > 160);
@@ -2012,7 +2012,7 @@ fn what_is_added_to_a_set_is_hidden_by_the_sets_sides_before_it() {
         let more = format!(
             concat!(
                 "  track V2 video\n    clip ball gen=mesh@1 at=0f dur=48f\n",
-                "      set kind=ball width=0.2 height=0.2 length=0.2 color=#ff0000 z={}\n",
+                "      set kind=sphere width=0.2 height=0.2 length=0.2 color=#ff0000 z={}\n",
                 "  track V3 video\n    clip cam gen=camera@1 at=0f dur=48f\n",
                 "      set x={} y={} z={} pan={} tilt={} roll={} fov={}\n",
             ),
@@ -2586,7 +2586,7 @@ fn camera_look_at_tracks_3d_subject_in_vertical_orbit() {
         "sequence s1 rate=24 size=180x320 audio=48000\n",
         "  track V1 video\n",
         "    clip hero gen=mesh@1 at=0f dur=24f\n",
-        "      set kind=ball width=0.25 height=0.25 length=0.25 color=#ff2020 x=-0.12 y=0.06 z=2.2\n",
+        "      set kind=sphere width=0.25 height=0.25 length=0.25 color=#ff2020 x=-0.12 y=0.06 z=2.2\n",
         "  track V2 video\n",
         "    clip cam gen=camera@1 at=0f dur=24f\n",
         "      set x={0f:-0.65 12f:0.65} y=-0.12 z=0.4 look_at=\"hero\" fov=42\n",
@@ -3195,10 +3195,10 @@ fn sh_order2_lighting_cpu_vs_gpu_parity_and_energy_conservation() {
             "kerf 1\nproject name=\"sh_order2\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
             "  track V1 video\n",
             "    clip matte gen=mesh@1 at=0f dur=12f\n",
-            "      set kind=ball width=0.45 height=0.45 length=0.45 x=-0.24 color=#e6e6e6\n",
+            "      set kind=sphere width=0.45 height=0.45 length=0.45 x=-0.24 color=#e6e6e6\n",
             "  track V2 video\n",
             "    clip glossy gen=mesh@1 at=0f dur=12f\n",
-            "      set kind=ball width=0.45 height=0.45 length=0.45 x=0.24 color=#d8d8d8 roughness=0.28 metallic=0.75\n",
+            "      set kind=sphere width=0.45 height=0.45 length=0.45 x=0.24 color=#d8d8d8 roughness=0.28 metallic=0.75\n",
             "  track L1 video\n",
             "    clip sh_env gen=light@1 at=0f dur=12f\n",
             "      set kind=sh intensity=1.1 sh_coeffs=\"{}\"\n",
@@ -3246,10 +3246,10 @@ fn sh_order2_lighting_cpu_vs_gpu_parity_and_energy_conservation() {
         "kerf 1\nproject name=\"sh_furnace\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
         "  track V1 video\n",
         "    clip matte gen=mesh@1 at=0f dur=12f\n",
-        "      set kind=ball width=0.45 height=0.45 length=0.45 x=-0.24 color=#e6e6e6\n",
+        "      set kind=sphere width=0.45 height=0.45 length=0.45 x=-0.24 color=#e6e6e6\n",
         "  track V2 video\n",
         "    clip glossy gen=mesh@1 at=0f dur=12f\n",
-        "      set kind=ball width=0.45 height=0.45 length=0.45 x=0.24 color=#d8d8d8 roughness=0.28 metallic=0.75\n",
+        "      set kind=sphere width=0.45 height=0.45 length=0.45 x=0.24 color=#d8d8d8 roughness=0.28 metallic=0.75\n",
         "  track L1 video\n",
         "    clip sh_env gen=light@1 at=0f dur=12f\n",
         "      set kind=ambient intensity=1.1\n",
@@ -4628,7 +4628,7 @@ fn static_concave_glb_bg_shell_catches_dynamic_physics_sphere() {
             "  track V1 video\n    clip bg_shell gen=mesh@1 at=0f dur=48f\n",
             "      set file=\"{}\" height=0.8 y=0.0 z=0.4 physics=static restitution=0.35 friction=0.3\n",
             "  track V2 video\n    clip ball gen=mesh@1 at=0f dur=48f\n",
-            "      set kind=ball width=0.14 height=0.14 length=0.14 color=#ff2020 ",
+            "      set kind=sphere width=0.14 height=0.14 length=0.14 color=#ff2020 ",
             "x=0.0 y=-0.05 z=0.4 physics=dynamic vel_x=0.35 mass=1.0 world_gravity=2.4 restitution=0.35 friction=0.3\n",
             "  track V3 video\n    clip cam gen=camera@1 at=0f dur=48f\n",
             "      set y=-0.85 z=-0.30 look_at=bg_shell\n",
@@ -5825,10 +5825,10 @@ fn cloth_contact_ipc_drapes_in_compositor_timeline() {
     let body = concat!(
         "  track V1 video\n",
         "    clip ball gen=mesh@1 at=0f dur=48f\n",
-        "      set kind=ball width=0.24 height=0.24 length=0.24 y=0.05 z=0.3 physics=static color=#4060cc\n",
+        "      set kind=sphere width=0.24 height=0.24 length=0.24 y=0.05 z=0.3 physics=static color=#4060cc\n",
         "  track V2 video\n",
         "    clip silk gen=mesh@1 at=0f dur=48f\n",
-        "      set kind=sheet width=0.5 height=0.5 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none cloth_contact=ipc stretch=10 bending=0.002 linear_drag=0.4 color=#e85040\n",
+        "      set kind=grid width=0.5 height=0.5 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none cloth_contact=ipc stretch=10 bending=0.002 linear_drag=0.4 color=#e85040\n",
         "  track V3 video\n",
         "    clip sun gen=light@1 at=0f dur=48f\n",
         "      set kind=directional x=-0.3 y=0.7 z=0.5 intensity=1.0\n",

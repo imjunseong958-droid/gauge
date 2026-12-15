@@ -24,7 +24,7 @@ use kerf_geom::bvh::{TriangleBvh, UnifiedLBVH};
 use kerf_geom::geo::{AttrColumn, GeoTable};
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::skel::Skeleton;
-use kerf_geom::sop::{seed_box, seed_icosphere};
+use kerf_geom::sop::{seed_box, seed_sphere};
 use kerf_interchange::exr::{write_exr, ExrImage};
 use kerf_interchange::urdf::read_urdf;
 use kerf_media::error::{EngineError, Result};
@@ -793,7 +793,7 @@ impl SimEnv {
                     ],
                     [1, 1, 1],
                 ),
-                PropShapeSpec::Sphere { radius } => seed_icosphere(radius, 2),
+                PropShapeSpec::Sphere { radius } => seed_sphere(radius, 2),
             }
             .map_err(|e| EngineError::msg(format!("building prop `{}` mesh: {e}", p.name)))?;
             prop_meshes.push(g);

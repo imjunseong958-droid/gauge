@@ -1119,7 +1119,7 @@ project name="stl"
 sequence s1 rate=24 size=1280x720 audio=48000
   track V1 video
     clip hero gen=mesh@1 at=0f dur=48f
-      set kind=ball three_d=true physics=dynamic x=-0.3 y=0.0 z=1.5 width=0.2 height=0.2 length=0.2 world_gravity=0.0
+      set kind=sphere three_d=true physics=dynamic x=-0.3 y=0.0 z=1.5 width=0.2 height=0.2 length=0.2 world_gravity=0.0
   track V2 video
     clip post gen=mesh@1 at=0f dur=48f
       set kind=box three_d=true physics=static x=0.0 y=0.0 z=1.45 width=0.15 height=0.5 length=0.15

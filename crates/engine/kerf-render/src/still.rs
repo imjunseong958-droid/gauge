@@ -2429,7 +2429,7 @@ mod tests {
     fn render_exr_aov_and_exr_still_produce_acescg_multichannel_exr() {
         let dir = tempfile::tempdir().expect("tempdir");
         let usda_path = dir.path().join("hero.usda");
-        let geo = kerf_geom::sop::seed_icosphere(0.8, 2).expect("icosphere");
+        let geo = kerf_geom::sop::seed_sphere(0.8, 2).expect("sphere");
         let mut stage = kerf_interchange::usd::UsdStage::new("World");
         stage.children.push(kerf_interchange::usd::UsdPrim::Mesh(
             kerf_interchange::usd::UsdMesh::from_geo("Orb", geo),

@@ -73,7 +73,7 @@ fn scene_saying(keys: &str, first: &str, more: &str) -> Project {
             "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=6f\n",
             "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30\n",
             "  track V3 video\n    clip orb gen=mesh@1 at=0f dur=6f\n",
-            "      set kind=ball width=0.3 length=0.3 height=0.3 y=0.1 color=#44aa66 x={{0f:0.15 5f:0.25}} z={{0f:0.2 5f:0.4}}\n",
+            "      set kind=sphere width=0.3 length=0.3 height=0.3 y=0.1 color=#44aa66 x={{0f:0.15 5f:0.25}} z={{0f:0.2 5f:0.4}}\n",
             "  track V4 video\n    clip key gen=light@1 at=0f dur=6f\n",
             "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
             "  track V5 video\n    clip cam1 gen=camera@1 at=0f dur=3f\n",
@@ -1316,7 +1316,7 @@ project name="warp_kpb2"
 sequence s1 rate=24 size=64x36 audio=48000
   track V1 video
     clip orb gen=mesh@1 at=0f dur=12f
-      set kind=ball three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
+      set kind=sphere three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
 "#;
     let project = kerf_lang::parse_document(doc, Catalog::builtin())
         .expect("parses")
@@ -1374,7 +1374,7 @@ sequence s1 rate=24 size=64x36 audio=48000
   warp bullet_time at=2f dur=4f
   track V1 video
     clip orb gen=mesh@1 at=0f dur=12f
-      set kind=ball three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
+      set kind=sphere three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
 "#;
     let project = kerf_lang::parse_document(doc, Catalog::builtin())
         .expect("parses")

@@ -26,6 +26,18 @@ pub enum RuntimeRequest {
         #[serde(default)]
         annotated: bool,
     },
+    /// 4-class Geometry Spreadsheet (Detail / Primitive / Point / Vertex) of procedural
+    /// `gen=mesh@1` clips at `atFlicks`.
+    GetGeoSpreadsheet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<String>,
+        #[serde(rename = "atFlicks", default)]
+        at_flicks: i64,
+        #[serde(rename = "maxRows", default = "default_spreadsheet_rows")]
+        max_rows: usize,
+    },
     /// The documents before and after a pending proposal, with media paths
     /// resolved for a renderer.
     GetProposalDocuments {
@@ -463,7 +475,16 @@ pub enum RuntimeResponse {
     },
     /// The change the project's state is at (`wait_change`).
     Change(u64),
+    /// 4-class Geometry Spreadsheet summaries keyed by clip id.
+    GeoSpreadsheet {
+        revision: u64,
+        clips: std::collections::BTreeMap<String, kerf_model::GeoSpreadsheet>,
+    },
     Empty,
+}
+
+fn default_spreadsheet_rows() -> usize {
+    16
 }
 
 pub fn validate_actor(actor: &str) -> Result<(), RuntimeError> {

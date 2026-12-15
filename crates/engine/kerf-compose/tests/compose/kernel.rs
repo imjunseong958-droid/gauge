@@ -114,7 +114,7 @@ sequence main rate=24 size=160x90
       set kind=box width=0.55 height=0.55 length=0.55 color=#e05030 z=0.3 x={0f:-0.25 23f:0.25} rotate_y={0f:-25 23f:25} rotate_x=15
   track V2 video
     clip far_ball gen=mesh@1 at=0f dur=24f
-      set kind=ball width=0.75 height=0.75 length=0.75 color=#3080e0 z=1.4 x=0.30
+      set kind=sphere width=0.75 height=0.75 length=0.75 color=#3080e0 z=1.4 x=0.30
   track V3 video
     clip key_light gen=light@1 at=0f dur=24f
       set kind=directional x=0.5 y=-0.6 z=0.8 intensity=1.4
@@ -170,7 +170,7 @@ sequence main rate=24 size=160x90
       set kind=box width=0.55 height=0.55 length=0.55 color=#e03020 z=0.4 x=-0.32 rotate_y=-20 rotate_x=10
   track V2 video
     clip right_ball gen=mesh@1 at=0f dur=24f
-      set kind=ball width=0.55 height=0.55 length=0.55 color=#2060e0 z=0.4 x=0.32
+      set kind=sphere width=0.55 height=0.55 length=0.55 color=#2060e0 z=0.4 x=0.32
   track V3 video
     clip key_light gen=light@1 at=0f dur=24f
       set kind=directional x=0.0 y=-0.4 z=0.9 intensity=1.5
@@ -857,7 +857,7 @@ project name="SurfaceKernelMesh"
 sequence main rate=24 size={size}
   track V1 video
     clip orb gen=mesh@1 at=0f dur=24f
-      set kind=ball width=0.72 height=0.72 length=0.72 color=#887766 roughness=0.55 z=0.45 rotate_y=25
+      set kind=sphere width=0.72 height=0.72 length=0.72 color=#887766 roughness=0.55 z=0.45 rotate_y=25
 {effects}  track V2 video
     clip cube gen=mesh@1 at=0f dur=24f
       set kind=box width=0.40 height=0.40 length=0.40 color=#5588aa x=0.42 z=0.60 rotate_x=22 rotate_y=-30
@@ -916,7 +916,7 @@ project name="HdrMetallicSurface"
 sequence main rate=24 size=160x90
   track V1 video
     clip orb gen=mesh@1 at=0f dur=24f
-      set kind=ball width=0.72 height=0.72 length=0.72 color=#aa9988 roughness=0.5 metallic=0.5 z=0.45
+      set kind=sphere width=0.72 height=0.72 length=0.72 color=#aa9988 roughness=0.5 metallic=0.5 z=0.45
       fx kernel.fx@1 op=surface code="vec4(base_color.xyz * 4.0, 1.0)"
   track V2 video
     clip key_light gen=light@1 at=0f dur=24f
@@ -958,7 +958,7 @@ project name="ValidSurface"
 sequence main rate=24 size=160x90
   track V1 video
     clip orb gen=mesh@1 at=0f dur=24f
-      set kind=ball color=#cccccc
+      set kind=sphere color=#cccccc
       fx kernel.fx@1 op=surface code="vec4(base_color.xyz * (0.5 + 0.2 * curvature), 1.0)"
 "#;
     let ok_proj = parse_document(ok_doc, Catalog::builtin())
@@ -973,7 +973,7 @@ project name="CodeOverridesStdlib"
 sequence main rate=24 size=160x90
   track V1 video
     clip orb gen=mesh@1 at=0f dur=24f
-      set kind=ball color=#cccccc
+      set kind=sphere color=#cccccc
       fx kernel.fx@1 op=surface code="vec4(base_color.xyz, 1.0)" stdlib="grade.filmic"
 "#;
     let override_proj = parse_document(override_doc, Catalog::builtin())
@@ -987,7 +987,7 @@ project name="BadSurfaceDsl"
 sequence main rate=24 size=160x90
   track V1 video
     clip orb gen=mesh@1 at=0f dur=24f
-      set kind=ball
+      set kind=sphere
       fx kernel.fx@1 op=surface code="sample(color, uv)"
 "#;
     let bad_dsl_proj = parse_document(bad_dsl_doc, Catalog::builtin())
@@ -1245,11 +1245,11 @@ sequence main rate=24 size=32x32
 
 #[test]
 fn geometry_wrangle_gpu_matches_cpu_parity() {
-    use kerf_geom::sop::seed_icosphere;
+    use kerf_geom::sop::seed_sphere;
     use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
     use kerf_kernel::wrangle::{apply_wrangle, WrangleTarget};
 
-    let geo = seed_icosphere(1.0, 3).expect("seed icosphere");
+    let geo = seed_sphere(1.0, 3).expect("seed sphere");
     assert!(geo.point_count() > 500);
 
     // Non-trivial procedural Geometry Wrangle reading @P, @N, ptnum/numpt, and DEC curvature.

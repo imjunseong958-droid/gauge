@@ -11,10 +11,11 @@ fn geo_graph_pipeline_runs_wrangle_vdb_fracture_and_writes_valid_glb() {
         "usd_out": "rock.usda",
         "constraints_out": "constraints.json",
         "split_by": "piece",
+        "spreadsheet_rows": 4,
         "graph": {
             "output": "shards",
             "nodes": [
-                { "id": "base", "op": "seed_icosphere", "radius": 1.0, "subdivisions": 2 },
+                { "id": "base", "op": "seed_sphere", "radius": 1.0, "subdivisions": 2 },
                 {
                     "id": "sculpt",
                     "op": "wrangle",
@@ -39,6 +40,7 @@ fn geo_graph_pipeline_runs_wrangle_vdb_fracture_and_writes_valid_glb() {
     assert!(report["bytes"].as_u64().unwrap() > 1000);
     assert!(report["usd_bytes"].as_u64().unwrap() > 1000);
     assert!(report["constraints"].as_array().unwrap().len() >= 4);
+    assert!(report["spreadsheet"]["point_count"].as_u64().unwrap() > 0);
     assert!(tmp.path().join("constraints.json").is_file());
 
     // Verify binary .glb parses cleanly with 1 parent group + 5 shard mesh nodes.

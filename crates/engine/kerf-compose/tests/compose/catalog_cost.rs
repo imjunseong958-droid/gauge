@@ -124,7 +124,7 @@ fn what_the_catalog_sends_to_the_cpu() {
         }
     }
     // `kernel.fx@1 op=surface` on a 3D `gen=mesh@1` clip must also stay 100% on GPU.
-    let surface_body = "  track V1 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n      set kind=ball color=#c08060\n      fx kernel.fx@1 op=surface stdlib=\"surface.curvature_cavity\"\n";
+    let surface_body = "  track V1 video\n    clip m1 gen=mesh@1 at=0f dur=24f\n      set kind=sphere color=#c08060\n      fx kernel.fx@1 op=surface stdlib=\"surface.curvature_cavity\"\n";
     match why(&media, surface_body) {
         Ok(why) if why.is_empty() => {}
         Ok(why) => {

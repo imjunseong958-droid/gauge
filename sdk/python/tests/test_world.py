@@ -3099,7 +3099,7 @@ class KernelAuthoringTests(unittest.TestCase):
                 seq.camera("cam", dur="24f")
                 seq.light("key", kind="point", x=-0.4, y=-0.5, z=-0.6, intensity=1.2, dur="24f", track="L1")
                 seq.light("amb", kind="ambient", intensity=0.4, dur="24f", track="L2")
-                ball = seq.mesh("ball", kind="ball", width=0.5, height=0.5, length=0.5, color="#808080", dur="24f")
+                ball = seq.mesh("ball", kind="sphere", width=0.5, height=0.5, length=0.5, color="#808080", dur="24f")
                 if shader is not None:
                     ball.fx(shader)
                 self.assertTrue(proj.check()["ok"])
@@ -3192,7 +3192,7 @@ class KernelAuthoringTests(unittest.TestCase):
             seq = proj.sequence("s1", rate=24, size=(128, 72))
             seq.mesh(
                 "banner",
-                kind="sheet",
+                kind="grid",
                 track="V1",
                 at="0f",
                 dur="24f",
@@ -3205,7 +3205,7 @@ class KernelAuthoringTests(unittest.TestCase):
                 wind_z=1.5,
             )
             doc_text = proj.to_kerf()
-            self.assertIn("kind=sheet", doc_text)
+            self.assertIn("kind=grid", doc_text)
             self.assertIn("physics=cloth", doc_text)
             self.assertIn("cloth_pin=corners", doc_text)
             self.assertNotIn('cloth_pin="corners"', doc_text)
@@ -3326,7 +3326,7 @@ class OneTransaction(WorldCase):
         seq = proj.sequence("s1", rate=24, size=(160, 90))
         seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
         first = proj.submit(kerfd=kerfd_bin)["proposal"]
-        seq.mesh("lamp", kind="ball", track="V3", at=0.0, dur="24f", z=3.0)
+        seq.mesh("lamp", kind="sphere", track="V3", at=0.0, dur="24f", z=3.0)
         extended = proj.submit(mode="extend", proposal=first, kerfd=kerfd_bin)["proposal"]
         staged = self.staged_document(proj, extended, kerfd_bin)
         # Each clip and track once: what the proposal held is not added again.

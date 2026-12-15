@@ -1449,7 +1449,7 @@ fn rigid_body_mesh_falls_bounces_on_static_floor_and_random_seek_is_bit_identica
              \x20\x20\x20\x20\x20\x20set color=#445566 three_d=true y=0.3 rotate_x=90 physics=static restitution=0.8\n\
              \x20\x20track V2 video\n\
              \x20\x20\x20\x20clip ball gen=mesh@1 at=0f dur=48f\n\
-             \x20\x20\x20\x20\x20\x20set kind=ball width=0.16 height=0.16 length=0.16 color=#ff8822 y=-0.3 physics=dynamic world_gravity=3.2 restitution=0.8 vel_x={vel_x}\n\
+             \x20\x20\x20\x20\x20\x20set kind=sphere width=0.16 height=0.16 length=0.16 color=#ff8822 y=-0.3 physics=dynamic world_gravity=3.2 restitution=0.8 vel_x={vel_x}\n\
              \x20\x20track V3 video\n\
              \x20\x20\x20\x20clip sun gen=light@1 at=0f dur=48f\n\
              \x20\x20\x20\x20\x20\x20set kind=directional x=-0.4 y=-0.5 z=1\n"
@@ -1681,7 +1681,7 @@ fn cloth_sheet_drapes_renders_on_gpu_random_seeks_bit_identical_and_composes_wit
     if !why.iter().any(|w| w == "no GPU on this machine") {
         assert!(
             why.is_empty(),
-            "physics=cloth kind=sheet must run on GPU without CPU fallback, got {why:?}"
+            "physics=cloth kind=grid must run on GPU without CPU fallback, got {why:?}"
         );
         let gpu_f18 = gpu_comp.frame(t18, 1.0);
         let mean_diff: f64 = gpu_f18
@@ -1711,7 +1711,7 @@ fn cloth_reads_moving_forces_at_each_tick_and_is_carried_by_a_moving_clip() {
             "kerf 1\nproject name=\"cloth_drive\"\nsequence s1 rate=24 size=256x144 audio=48000\n\
              \x20\x20track V1 video\n\
              \x20\x20\x20\x20clip banner gen=mesh@1 at=0f dur=36f\n\
-             \x20\x20\x20\x20\x20\x20set kind=sheet width=0.65 height=0.45 length=0.15 color=#e05533 z=0.25 physics=cloth {cloth_props}\n\
+             \x20\x20\x20\x20\x20\x20set kind=grid width=0.65 height=0.45 length=0.15 color=#e05533 z=0.25 physics=cloth {cloth_props}\n\
              \x20\x20track V2 video\n\
              \x20\x20\x20\x20clip sun gen=light@1 at=0f dur=36f\n\
              \x20\x20\x20\x20\x20\x20set kind=directional x=-0.4 y=-0.4 z=0.9 intensity=1.3\n\
@@ -2278,7 +2278,7 @@ fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
     };
     let sheet = "\x20\x20track V3 video\n\
          \x20\x20\x20\x20clip sheet gen=mesh@1 at=0f dur=48f\n\
-         \x20\x20\x20\x20\x20\x20set kind=sheet width=0.5 height=0.5 color=#e05533 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none stretch=10 bending=0.002 linear_drag=0.4\n";
+         \x20\x20\x20\x20\x20\x20set kind=grid width=0.5 height=0.5 color=#e05533 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none stretch=10 bending=0.002 linear_drag=0.4\n";
     let floor = "\x20\x20track V1 video\n\
          \x20\x20\x20\x20clip floor gen=solid@1 at=0f dur=48f\n\
          \x20\x20\x20\x20\x20\x20set color=#445566 three_d=true y=0.3 rotate_x=90 physics=static\n";
@@ -2286,7 +2286,7 @@ fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
         format!(
             "\x20\x20track V2 video\n\
              \x20\x20\x20\x20clip ball gen=mesh@1 at=0f dur=48f\n\
-             \x20\x20\x20\x20\x20\x20set kind=ball width=0.24 height=0.24 length=0.24 color=#ff8822 x={x} y=0.05 z=0.3 physics=static friction=0.8\n"
+             \x20\x20\x20\x20\x20\x20set kind=sphere width=0.24 height=0.24 length=0.24 color=#ff8822 x={x} y=0.05 z=0.3 physics=static friction=0.8\n"
         )
     };
     let read = |project: &kerf_model::Project, frame: i64| {
@@ -2339,10 +2339,10 @@ fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
     let thrown = project_of(
         "\x20\x20track V2 video\n\
          \x20\x20\x20\x20clip ball gen=mesh@1 at=0f dur=48f\n\
-         \x20\x20\x20\x20\x20\x20set kind=ball width=0.2 height=0.2 length=0.2 color=#ff8822 z=-0.3 physics=dynamic world_gravity=0 vel_z=1.2\n\
+         \x20\x20\x20\x20\x20\x20set kind=sphere width=0.2 height=0.2 length=0.2 color=#ff8822 z=-0.3 physics=dynamic world_gravity=0 vel_z=1.2\n\
          \x20\x20track V3 video\n\
          \x20\x20\x20\x20clip sheet gen=mesh@1 at=0f dur=48f\n\
-         \x20\x20\x20\x20\x20\x20set kind=sheet width=0.6 height=0.5 color=#e05533 z=0.3 physics=cloth cloth_pin=top stretch=10 bending=0.002 world_gravity=0.5 linear_drag=0.4\n",
+         \x20\x20\x20\x20\x20\x20set kind=grid width=0.6 height=0.5 color=#e05533 z=0.3 physics=cloth cloth_pin=top stretch=10 bending=0.002 world_gravity=0.5 linear_drag=0.4\n",
     );
     assert_eq!(read(&thrown, 0).obstacles, 1);
     let hanging = read(&thrown, 6);

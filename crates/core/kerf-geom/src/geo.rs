@@ -1582,6 +1582,137 @@ impl GeoTable {
         }
         h
     }
+
+    /// Build a bounded Houdini-style 4-class Geometry Spreadsheet summary (Detail / Primitive /
+    /// Point / Vertex schemas, sample rows, groups, bounds, manifold health, and content hash).
+    pub fn spreadsheet(&self, max_rows: usize) -> GeoSpreadsheet {
+        let cap = max_rows.min(256);
+        let point_count = self.point_count();
+        let vertex_count = self.vertex_count();
+        let prim_count = self.prim_count();
+        let polygon_count = self.polygon_count();
+        let polyline_count = prim_count.saturating_sub(polygon_count);
+
+        let sample_col = |name: &String, col: &AttrColumn| -> AttrColumnSummary {
+            let len = col.len();
+            let take = len.min(cap);
+            let mut sample = Vec::with_capacity(take);
+            for i in 0..take {
+                if let Some(v) = col.get(i) {
+                    sample.push(v);
+                }
+            }
+            AttrColumnSummary {
+                name: name.clone(),
+                attr_type: col.attr_type(),
+                len,
+                sample,
+            }
+        };
+
+        let mut point_attrs = Vec::with_capacity(self.point_attrs.len() + 1);
+        point_attrs.push(AttrColumnSummary {
+            name: "P".to_owned(),
+            attr_type: AttrType::Vec3,
+            len: point_count,
+            sample: self
+                .positions
+                .iter()
+                .take(cap)
+                .copied()
+                .map(AttrValue::Vec3)
+                .collect(),
+        });
+        for (k, c) in &self.point_attrs {
+            point_attrs.push(sample_col(k, c));
+        }
+
+        let vertex_attrs = self
+            .vertex_attrs
+            .iter()
+            .map(|(k, c)| sample_col(k, c))
+            .collect();
+        let prim_attrs = self
+            .prim_attrs
+            .iter()
+            .map(|(k, c)| sample_col(k, c))
+            .collect();
+
+        let point_groups = self
+            .point_groups
+            .iter()
+            .map(|(name, mask)| GroupSummary {
+                name: name.clone(),
+                active: mask.iter().filter(|&&b| b).count(),
+                total: mask.len(),
+            })
+            .collect();
+        let prim_groups = self
+            .prim_groups
+            .iter()
+            .map(|(name, mask)| GroupSummary {
+                name: name.clone(),
+                active: mask.iter().filter(|&&b| b).count(),
+                total: mask.len(),
+            })
+            .collect();
+
+        let manifold = self.manifold_report();
+
+        GeoSpreadsheet {
+            point_count,
+            vertex_count,
+            prim_count,
+            polygon_count,
+            polyline_count,
+            bounds: self.bounds(),
+            manifold,
+            content_hash: format!("{:016x}", self.content_hash()),
+            detail: self.detail_attrs.clone(),
+            point_attrs,
+            vertex_attrs,
+            prim_attrs,
+            point_groups,
+            prim_groups,
+        }
+    }
+}
+
+/// Summary of one typed attribute column in a [`GeoSpreadsheet`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AttrColumnSummary {
+    pub name: String,
+    pub attr_type: AttrType,
+    pub len: usize,
+    pub sample: Vec<AttrValue>,
+}
+
+/// Summary of one named point or primitive group in a [`GeoSpreadsheet`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSummary {
+    pub name: String,
+    pub active: usize,
+    pub total: usize,
+}
+
+/// Complete 4-class Geometry Spreadsheet view (Detail / Primitive / Point / Vertex) of a
+/// [`GeoTable`], suitable for MCP `observe`, `kpy`, and the `kerf-editor` Inspector.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeoSpreadsheet {
+    pub point_count: usize,
+    pub vertex_count: usize,
+    pub prim_count: usize,
+    pub polygon_count: usize,
+    pub polyline_count: usize,
+    pub bounds: Option<([f64; 3], [f64; 3])>,
+    pub manifold: ManifoldReport,
+    pub content_hash: String,
+    pub detail: BTreeMap<String, AttrValue>,
+    pub point_attrs: Vec<AttrColumnSummary>,
+    pub vertex_attrs: Vec<AttrColumnSummary>,
+    pub prim_attrs: Vec<AttrColumnSummary>,
+    pub point_groups: Vec<GroupSummary>,
+    pub prim_groups: Vec<GroupSummary>,
 }
 
 #[inline]

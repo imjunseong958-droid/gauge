@@ -3565,12 +3565,10 @@ pub(crate) fn follow_with_recovery(
 
 fn proxy_kind_defaults(kind: &str) -> (&'static str, [f64; 3], &'static str, Option<&'static str>) {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "ball" | "sphere" => ("ball", [0.60, 0.60, 0.60], "#888888", None),
-        "cylinder" | "capsule" | "human" | "person" | "walker" | "character" => {
-            ("cylinder", [0.38, 0.95, 0.38], "#2668b8", None)
-        }
-        "sheet" | "plane" => ("sheet", [1.00, 1.00, 0.05], "#888888", None),
-        "car" | "vehicle" | "sedan" => ("box", [0.85, 0.45, 1.55], "#b82c24", None),
+        "sphere" => ("sphere", [0.60, 0.60, 0.60], "#888888", None),
+        "tube" => ("tube", [0.38, 0.95, 0.38], "#2668b8", None),
+        "grid" => ("grid", [1.00, 1.00, 0.05], "#888888", None),
+        "line" => ("line", [0.60, 0.05, 0.05], "#888888", None),
         _ => ("box", [0.60, 0.60, 0.60], "#888888", None),
     }
 }

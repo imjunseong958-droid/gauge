@@ -1352,7 +1352,7 @@ fn normalize3(a: [f64; 3]) -> [f64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerf_geom::sop::{seed_box, seed_icosphere, transform};
+    use kerf_geom::sop::{seed_box, seed_sphere, transform};
 
     #[test]
     fn svd33_reconstructs_general_3x3_matrix_with_rotation_factors() {
@@ -1447,7 +1447,7 @@ mod tests {
     #[test]
     fn mpm_neohookean_elastic_and_snow_plastic_exhibit_distinct_mechanics() {
         let ball = transform(
-            &seed_icosphere(0.24, 2).unwrap(),
+            &seed_sphere(0.24, 2).unwrap(),
             [0.0, 0.65, 0.0],
             [0.0; 3],
             [1.0; 3],

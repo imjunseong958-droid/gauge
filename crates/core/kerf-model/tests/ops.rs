@@ -1155,7 +1155,7 @@ fn physics_cloth_validates_on_mesh_and_warns_on_non_mesh() {
     let mut good = scene();
     let clip = &mut good.sequences[0].tracks[0].clips[0];
     let mut params = std::collections::BTreeMap::new();
-    params.insert("kind".into(), Param::Static(Value::Enum("sheet".into())));
+    params.insert("kind".into(), Param::Static(Value::Enum("grid".into())));
     clip.content = Content::Generator {
         fx: id("mesh"),
         version: 1,
@@ -1178,7 +1178,72 @@ fn physics_cloth_validates_on_mesh_and_warns_on_non_mesh() {
         !good_diags.iter().any(|d| d.code == "physics.cloth_no_mesh"
             || d.code == "param.invalid"
             || d.code == "param.unknown"),
-        "gen=mesh@1 kind=sheet physics=cloth must validate cleanly: {good_diags:?}"
+        "gen=mesh@1 kind=grid physics=cloth must validate cleanly: {good_diags:?}"
+    );
+}
+
+#[test]
+fn mesh_geo_graph_validates_and_hashes_canonically_in_merkle_dag() {
+    let catalog = Catalog::builtin();
+    let mut p1 = scene();
+    let mut params1 = std::collections::BTreeMap::new();
+    params1.insert(
+        "geo".into(),
+        Param::Static(Value::Text(
+            r#"{"nodes":[{"id":"s","op":"seed_sphere","radius":0.5,"subdivisions":2}],"output":"s"}"#
+                .into(),
+        )),
+    );
+    p1.sequences[0].tracks[0].clips[0].content = Content::Generator {
+        fx: id("mesh"),
+        version: 1,
+        params: params1,
+    };
+    let diags = validate(&p1, catalog);
+    assert!(
+        diags
+            .iter()
+            .all(|d| d.severity != kerf_model::Severity::Error),
+        "valid GeoGraphSpec must pass validation: {diags:?}"
+    );
+
+    let mut p2 = scene();
+    let mut params2 = std::collections::BTreeMap::new();
+    params2.insert(
+        "geo".into(),
+        Param::Static(Value::Text(
+            r#"{ "output": "s", "nodes": [ { "subdivisions": 2, "radius": 0.5, "op": "seed_sphere", "id": "s" } ] }"#
+                .into(),
+        )),
+    );
+    p2.sequences[0].tracks[0].clips[0].content = Content::Generator {
+        fx: id("mesh"),
+        version: 1,
+        params: params2,
+    };
+    assert_eq!(
+        kerf_model::ProjectMerkle::compute(&p1).root,
+        kerf_model::ProjectMerkle::compute(&p2).root,
+        "whitespace/key-order differences in geo DAG JSON must not bust Merkle-DAG cache"
+    );
+
+    let mut bad = scene();
+    let mut bad_params = std::collections::BTreeMap::new();
+    bad_params.insert(
+        "geo".into(),
+        Param::Static(Value::Text(
+            r#"{"nodes":[{"id":"t","op":"transform","input":"missing"}],"output":"t"}"#.into(),
+        )),
+    );
+    bad.sequences[0].tracks[0].clips[0].content = Content::Generator {
+        fx: id("mesh"),
+        version: 1,
+        params: bad_params,
+    };
+    let bad_diags = validate(&bad, catalog);
+    assert!(
+        bad_diags.iter().any(|d| d.code == "mesh.invalid_geo_graph"),
+        "missing input node in geo DAG must produce validation error: {bad_diags:?}"
     );
 }
 

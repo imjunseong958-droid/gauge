@@ -650,7 +650,20 @@ fn hash_clip(
             h.u8(2);
             h.str(fx.as_str());
             h.u32(*version);
-            hash_params(&mut h, params);
+            if fx == "mesh"
+                && let Some(Param::Static(Value::Text(geo_json))) = params.get("geo")
+                && !geo_json.trim().is_empty()
+                && let Ok(spec) = kerf_geom::graph::GeoGraphSpec::parse_json(geo_json)
+            {
+                // Hash all other params verbatim and replace raw `geo` text with canonical DAG hash.
+                let mut filtered = params.clone();
+                filtered.remove("geo");
+                hash_params(&mut h, &filtered);
+                h.u8(0x67);
+                h.u64(spec.canonical_hash());
+            } else {
+                hash_params(&mut h, params);
+            }
         }
         Content::Caption { text } => {
             h.u8(3);
@@ -857,6 +870,10 @@ impl Hasher {
     }
 
     fn u32(&mut self, v: u32) {
+        self.0.update(v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
         self.0.update(v.to_le_bytes());
     }
 

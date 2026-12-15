@@ -35,6 +35,7 @@ pub mod epistemic;
 pub mod gauge;
 pub mod geo;
 pub mod glb;
+pub mod graph;
 pub mod lie;
 pub mod linalg;
 pub mod mat4;

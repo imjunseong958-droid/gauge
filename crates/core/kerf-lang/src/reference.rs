@@ -16,7 +16,7 @@ line, in order, all or none.
 ## Times
 - Positions: sequence timecode (`01:00:04:12`, drop-frame `01:00:04;12`), offset
   (`96f`, `4.5s`), or anchor (`end`, `c3.start`, `c3.end`, marker `beat1`/
-  `beat1.end`, `c3@<media tc>`) + optional delta (`at=c3.end`, `to=c3.start-6f`,
+  `beat1.end`, `c3@<media timecode>`) + optional delta (`at=c3.end`, `to=c3.start-6f`,
   `at=beat1+2f`, `at=c3@00:12:04:10`). Prefer anchors to timecode.
 - Source (`src=`, `out=`): media timecode, offset from media start, or spoken
   phrase (`src="so we closed"`): in at start, out at end.
@@ -81,7 +81,7 @@ attach <clip> … to=<clip>  ·  detach <clip> …
     a move, slide, or ripple of that clip takes it along, and ripples pass under it uncut
 track add <id> video|audio|subtitle [before=<t>|after=<t>] [name="…"] [locked|solo=true] [gain|pan=…]
 bus add|set|remove <id> [to=<bus>] [name="…"] [gain|pan=…]  ·  bus|track fx <id> add|set|remove …
-bus|track send <id> set <bus> level=<val> [pre=true]  ·  remove <bus>  ·  clear
+bus|track send <id> set <bus> level=<val> [pre=true] | remove <bus> | clear
 track set <id> [bus=<id>] [name=…] [enabled|locked|muted|solo=…] [gain|pan=…] [reset=…]  ·  track remove <id>
 media add <id> path="…" rate=<fps> dur=<dur> [tc=<tc>] [video=WxH [alpha=true]] [audio=<n>ch@<hz>] [reel="…"]
 media replace <id> <same as media add>

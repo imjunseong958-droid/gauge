@@ -1544,7 +1544,7 @@ fn cloth_sheet_drapes_renders_on_gpu_random_seeks_bit_identical_and_composes_wit
     };
     let base_props =
         "cloth_pin=corners stretch=10 bending=0.002 world_gravity=2.5 wind_z=1.8 linear_drag=0.4";
-    let base_doc = build_doc("sheet", base_props, "");
+    let base_doc = build_doc("grid", base_props, "");
     let project = kerf_lang::parse_document(&base_doc, Catalog::builtin())
         .unwrap_or_else(|e| panic!("{e:?}"))
         .project;
@@ -1591,10 +1591,9 @@ fn cloth_sheet_drapes_renders_on_gpu_random_seeks_bit_identical_and_composes_wit
         "cloth_pin=corners stretch=10 bending=0.05 world_gravity=2.5 wind_z=1.8 linear_drag=0.4",
         "cloth_pin=corners stretch=10 bending=0.002 world_gravity=2.5 wind_z=-1.0 linear_drag=0.4",
     ] {
-        let proj_v =
-            kerf_lang::parse_document(&build_doc("sheet", variant, ""), Catalog::builtin())
-                .unwrap_or_else(|e| panic!("{e:?}"))
-                .project;
+        let proj_v = kerf_lang::parse_document(&build_doc("grid", variant, ""), Catalog::builtin())
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .project;
         let comp_v =
             Compositor::new(&proj_v, Catalog::builtin(), &ComposeOptions::default()).unwrap();
         assert_ne!(
@@ -1633,7 +1632,7 @@ fn cloth_sheet_drapes_renders_on_gpu_random_seeks_bit_identical_and_composes_wit
 
     // 5. Cloth composes with `kernel.fx@1 op=surface stdlib="surface.curvature_cavity"` (live DEC curvature).
     let surf_doc = build_doc(
-        "sheet",
+        "grid",
         base_props,
         "      fx kernel.fx@1 op=surface stdlib=\"surface.curvature_cavity\" p0=2.5\n",
     );

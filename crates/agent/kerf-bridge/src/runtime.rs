@@ -256,8 +256,8 @@ const UNTOLD_POLL: Duration = Duration::from_secs(5);
 struct Changes {
     /// Whether kerfd says when the project changes.
     told: AtomicBool,
-    /// A `changed` is on the worker's queue, not yet taken: kerfd is not asked again until it
-    /// is, so the queue holds one at most.
+    /// A `changed` is on the worker's queue or being read: kerfd is not asked again until
+    /// that read finishes, so changes arriving during a slow read coalesce into one wait.
     pending: AtomicBool,
     /// How many times the worker reached kerfd again: one that does not say when the project
     /// changes is asked again once it has, as another kerfd may answer now.
@@ -454,6 +454,7 @@ impl Worker {
                 Err(_) => {}
             }
         }
+        self.polled = Instant::now();
     }
 
     /// kerfd is gone (`message` says how): playback pauses, the editor is told, and commands
@@ -495,11 +496,11 @@ impl Worker {
             self.reconnect();
             return;
         }
-        // kerfd said the project changed: the next change it tells of may be sent once this
-        // one is taken.
+        // kerfd said the project changed: finish reading the project before allowing the next
+        // change wait so edits arriving during a slow read coalesce into one wait and one read.
         if matches!(command, Command::Changed) {
-            self.changes.pending.store(false, Ordering::SeqCst);
             self.poll();
+            self.changes.pending.store(false, Ordering::SeqCst);
             return;
         }
         let Some(active_client) = self.client.clone() else {

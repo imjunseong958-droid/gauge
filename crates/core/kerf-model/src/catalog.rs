@@ -1065,14 +1065,14 @@ fn builtin_catalog() -> Catalog {
                 .unit("Hz")
                 .doc("Carrier / oscillator frequency driving `freq` and `phase`."),
         )
-        .param(P::number("p0", 0.0))
-        .param(P::number("p1", 0.0))
-        .param(P::number("p2", 0.0))
-        .param(P::number("p3", 0.0))
-        .param(P::number("p4", 0.0))
-        .param(P::number("p5", 0.0))
-        .param(P::number("p6", 0.0))
-        .param(P::number("p7", 0.0))
+        .param(P::number("p0", 0.0).range(-1000.0, 1000.0))
+        .param(P::number("p1", 0.0).range(-1000.0, 1000.0))
+        .param(P::number("p2", 0.0).range(-1000.0, 1000.0))
+        .param(P::number("p3", 0.0).range(-1000.0, 1000.0))
+        .param(P::number("p4", 0.0).range(-1000.0, 1000.0))
+        .param(P::number("p5", 0.0).range(-1000.0, 1000.0))
+        .param(P::number("p6", 0.0).range(-1000.0, 1000.0))
+        .param(P::number("p7", 0.0).range(-1000.0, 1000.0))
         .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
         FxDef::new(
             "audio.midi",

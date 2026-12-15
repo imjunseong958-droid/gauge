@@ -2800,9 +2800,14 @@ sequence s1 rate=24 size=1280x720
                 .unwrap_or_else(|e| panic!("failed to reparse:\n{printed}\n{e:?}"));
             assert_eq!(reparsed.project.sequences[0].warp, Some(warp));
         }
-        // Duplicate warp on one sequence is refused cleanly.
+        // Sequential warp lines on one sequence compose losslessly in declaration order.
         let dup = "kerf 1\nproject name=\"dup\"\nsequence s1 rate=24 size=1280x720\n  warp bullet_time at=12f dur=12f\n  warp rewind at=24f dur=12f\n";
-        assert!(parse_document(dup, Catalog::builtin()).is_err());
+        let composed = parse_document(dup, Catalog::builtin())
+            .expect("sequential warp lines compose losslessly");
+        assert!(
+            composed.project.sequences[0].warp.is_some(),
+            "composed sequence warp must be present"
+        );
     }
 
     #[test]

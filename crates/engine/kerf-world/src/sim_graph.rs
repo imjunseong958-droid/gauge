@@ -29,11 +29,13 @@ use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid, FluidStepStats};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
 use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver, MpmStepStats};
+use kerf_sim::port_hamiltonian::{CoupledPhsWorld, CouplingPort, PhsRigidBody, PortEndpoint};
 use kerf_sim::rod::{CosseratRod, CosseratRodConfig};
 use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
 use kerf_sim::world::{Collider, RigidBody};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{sim_gpu_backend, VbdSurfaceRequest};
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
 
@@ -212,6 +214,12 @@ pub enum SimSolverSpec {
         pinned_vertices: Vec<usize>,
         #[serde(default)]
         obstacles: Vec<IpcObstacleSpec>,
+        /// When true and a GPU backend is registered, solve cloth via Graph-Colored VBD on GPU
+        /// (`vbd.wgsl`) with transparent fallback to CPU IPC when unavailable.
+        #[serde(default)]
+        use_gpu_vbd: bool,
+        #[serde(default = "default_vbd_iters")]
+        vbd_iterations: u32,
     },
     /// Eulerian 3D MAC staggered-grid Pyro/Smoke fluid solver with MacCormack advection,
     /// Vorticity Confinement, Red–Black SOR Hodge–Helmholtz projection, sparse $8^3$ pruning,
@@ -374,6 +382,75 @@ pub enum SimSolverSpec {
         #[serde(default)]
         ground_y: Option<f64>,
     },
+    /// Energy-preserving Port-Hamiltonian multiphysics coupling (rigid bodies ↔ DEC soft surface
+    /// via skew-symmetric power-conserving Dirac ports and Implicit Midpoint symplectic integration).
+    PortHamiltonian {
+        graph: GeoGraphSpec,
+        #[serde(default)]
+        bodies: Vec<PhsBodySpec>,
+        #[serde(default)]
+        ports: Vec<PhsPortSpec>,
+        #[serde(default = "default_stretch")]
+        stretch_stiffness: f64,
+        #[serde(default = "default_bend")]
+        bending_stiffness: f64,
+        #[serde(default)]
+        surface_damping: f64,
+        #[serde(default)]
+        pinned_vertices: Vec<usize>,
+        #[serde(default = "default_frames")]
+        frames: usize,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_substeps")]
+        substeps: usize,
+        #[serde(default = "default_gravity")]
+        gravity: [f64; 3],
+    },
+}
+
+fn default_vbd_iters() -> u32 {
+    12
+}
+
+/// Translational rigid body participating in [`SimSolverSpec::PortHamiltonian`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PhsBodySpec {
+    #[serde(default)]
+    pub name: String,
+    pub position: [f64; 3],
+    #[serde(default)]
+    pub velocity: [f64; 3],
+    #[serde(default = "default_coupled_mass")]
+    pub mass: f64,
+    #[serde(default)]
+    pub damping: f64,
+}
+
+/// Endpoint of a power-conserving Dirac coupling port in [`SimSolverSpec::PortHamiltonian`].
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PhsEndpointSpec {
+    RigidBody { index: usize },
+    SurfaceVertex { index: usize },
+}
+
+/// Declarative skew-symmetric Dirac coupling port with spring storage `stiffness` and Rayleigh
+/// damper `damping`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PhsPortSpec {
+    pub a: PhsEndpointSpec,
+    pub b: PhsEndpointSpec,
+    #[serde(default)]
+    pub rest_offset: Option<[f64; 3]>,
+    #[serde(default = "default_phs_stiffness")]
+    pub stiffness: f64,
+    #[serde(default)]
+    pub damping: f64,
+}
+
+fn default_phs_stiffness() -> f64 {
+    200.0
 }
 
 /// Rigid or kinematic solid boundary participating in [`SimSolverSpec::Coupled`].
@@ -706,7 +783,7 @@ pub struct BreakEventRecord {
 }
 
 /// JSON report returned by `kerf scene` (`op: "sim"`).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SimReport {
     pub solver: String,
     pub frames: usize,
@@ -738,6 +815,12 @@ pub struct SimReport {
     /// Peak Newton 3rd-law momentum conservation residual across coupled solid–continuum steps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub momentum_residual: Option<f64>,
+    /// Peak discrete Port-Hamiltonian energy-balance residual `|(H_{n+1} - H_n) + D - W_ext|`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energy_balance_residual: Option<f64>,
+    /// Total cumulative Rayleigh dissipation energy across Port-Hamiltonian steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dissipated_energy: Option<f64>,
 }
 
 fn write_usd_file(base_dir: &Path, rel: &Path, stage: &UsdStage) -> Result<(PathBuf, usize)> {
@@ -942,6 +1025,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 volume_stats: None,
                 gpu_accelerated: false,
                 momentum_residual: None,
+                ..SimReport::default()
             })
         }
         SimSolverSpec::IpcCloth {
@@ -958,6 +1042,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             enable_self_collision,
             pinned_vertices,
             obstacles,
+            use_gpu_vbd,
+            vbd_iterations,
         } => {
             let frames = (*frames).max(1);
             let fps = if fps.is_finite() && *fps > 0.0 {
@@ -1023,9 +1109,45 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 velocities: vec![[0.0; 3]; eval.geo.positions.len()],
             };
 
+            let vbd_plane = obs.iter().find_map(|o| match *o {
+                IpcObstacle::Plane { point, normal } => {
+                    let len =
+                        (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                            .sqrt()
+                            .max(1e-12);
+                    let n = [
+                        (normal[0] / len) as f32,
+                        (normal[1] / len) as f32,
+                        (normal[2] / len) as f32,
+                    ];
+                    let off = ((point[0] * normal[0] + point[1] * normal[1] + point[2] * normal[2])
+                        / len) as f32;
+                    Some((n, off, *kappa as f32, *d_hat as f32))
+                }
+                _ => None,
+            });
+            let vbd_eligible =
+                *use_gpu_vbd && !obs.iter().any(|o| !matches!(o, IpcObstacle::Plane { .. }));
+            let vbd_req = VbdSurfaceRequest {
+                dt: dt as f32,
+                stretch_k: spec.stretch_stiffness as f32,
+                iterations: (*vbd_iterations).max(1),
+                plane: vbd_plane,
+            };
+
             let mut max_speed = 0.0f64;
+            let mut gpu_accelerated = false;
             for _frame in 0..frames {
                 for _sub in 0..substeps {
+                    if vbd_eligible
+                        && let Some(backend) = sim_gpu_backend()
+                        && backend
+                            .step_surface_vbd(&spec, &mut state, &vbd_req)
+                            .is_some()
+                    {
+                        gpu_accelerated = true;
+                        continue;
+                    }
                     let (next, _out) = step_surface_ipc(
                         &spec, &state, dt, &obs, ipc_cfg, &optimizer, &opt_cfg, &ctx,
                     )
@@ -1099,22 +1221,14 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 frames,
                 fps,
                 piece_count: 1,
-                initial_bonds: 0,
-                intact_bonds: 0,
-                broken_bonds: 0,
-                break_events: Vec::new(),
                 min_obstacle_clearance: min_clearance.is_finite().then_some(min_clearance),
                 min_y: if min_y.is_finite() { min_y } else { 0.0 },
                 max_speed,
                 final_positions: state.positions,
                 usd_out,
                 usd_bytes,
-                exr_out: None,
-                exr_bytes: None,
-                active_volume_blocks: None,
-                volume_stats: None,
-                gpu_accelerated: false,
-                momentum_residual: None,
+                gpu_accelerated,
+                ..SimReport::default()
             })
         }
         SimSolverSpec::SmokeFluid {
@@ -1171,13 +1285,14 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut gpu_accelerated = false;
             for _frame in 0..frames {
                 for _sub in 0..substeps {
-                    let st = if let Some(hooks) = sim_gpu_hooks() {
-                        if let Some(gpu_st) = (hooks.step_fluid)(&mut grid, &sim_emitters, dt) {
-                            gpu_accelerated = true;
-                            gpu_st
-                        } else {
-                            grid.step(&sim_emitters, dt)
-                        }
+                    let st = if let Some(gpu_st) = sim_gpu_backend()
+                        .and_then(|b| b.step_fluid(&mut grid, &sim_emitters, dt))
+                        .or_else(|| {
+                            sim_gpu_hooks()
+                                .and_then(|hooks| (hooks.step_fluid)(&mut grid, &sim_emitters, dt))
+                        }) {
+                        gpu_accelerated = true;
+                        gpu_st
                     } else {
                         grid.step(&sim_emitters, dt)
                     };
@@ -1281,6 +1396,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 volume_stats,
                 gpu_accelerated,
                 momentum_residual: None,
+                ..SimReport::default()
             })
         }
         SimSolverSpec::Mpm {
@@ -1333,22 +1449,43 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut max_speed = 0.0f64;
             let mut last_stats = solver.stats(0);
             let mut gpu_accelerated = false;
-            for _frame in 0..frames {
-                last_stats = if let Some(hooks) = sim_gpu_hooks() {
-                    if let Some(gpu_st) = (hooks.step_mpm)(&mut solver, dt) {
+
+            // Prefer persistent VRAM-resident `GpuMpmSession` (1 upload, F fused G2P2G dispatches,
+            // 1 download — eliminating per-frame PCIe particle copies).
+            if let Some(mut session) = sim_gpu_backend().and_then(|b| b.create_mpm_session(&solver))
+            {
+                let substeps = solver.compute_cfl_substeps(dt);
+                let sub_dt = (dt / substeps as f64) as f32;
+                let mut ok = true;
+                for _frame in 0..frames {
+                    if !session.step(substeps as u32, sub_dt) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && session.download_into(&mut solver) {
+                    gpu_accelerated = true;
+                    last_stats = solver.stats(substeps);
+                    max_speed = last_stats.max_speed;
+                }
+            }
+
+            if !gpu_accelerated {
+                for _frame in 0..frames {
+                    last_stats = if let Some(gpu_st) = sim_gpu_backend()
+                        .and_then(|b| b.step_mpm_one(&mut solver, dt))
+                        .or_else(|| {
+                            sim_gpu_hooks().and_then(|hooks| (hooks.step_mpm)(&mut solver, dt))
+                        }) {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
                         solver
                             .step(dt)
                             .map_err(|e| EngineError::msg(format!("mpm step failed: {e}")))?
-                    }
-                } else {
-                    solver
-                        .step(dt)
-                        .map_err(|e| EngineError::msg(format!("mpm step failed: {e}")))?
-                };
-                max_speed = max_speed.max(last_stats.max_speed);
+                    };
+                    max_speed = max_speed.max(last_stats.max_speed);
+                }
             }
 
             let sparse_vol = solver.extract_density_volume();
@@ -1425,6 +1562,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 volume_stats: None,
                 gpu_accelerated,
                 momentum_residual: None,
+                ..SimReport::default()
             })
         }
         SimSolverSpec::Articulation {
@@ -1574,6 +1712,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 volume_stats: None,
                 gpu_accelerated: false,
                 momentum_residual: None,
+                ..SimReport::default()
             })
         }
         SimSolverSpec::CosseratRod {
@@ -1689,6 +1828,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 volume_stats: None,
                 gpu_accelerated: false,
                 momentum_residual: None,
+                ..SimReport::default()
             })
         }
         SimSolverSpec::Coupled {
@@ -1996,7 +2136,238 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 volume_stats: None,
                 gpu_accelerated: false,
                 momentum_residual: Some(max_residual),
+                ..SimReport::default()
             })
         }
+        SimSolverSpec::PortHamiltonian {
+            graph,
+            bodies,
+            ports,
+            stretch_stiffness,
+            bending_stiffness,
+            surface_damping,
+            pinned_vertices,
+            frames,
+            fps,
+            substeps,
+            gravity,
+        } => {
+            let frames = (*frames).max(1);
+            let fps = if fps.is_finite() && *fps > 0.0 {
+                *fps
+            } else {
+                24.0
+            };
+            let substeps = (*substeps).clamp(1, 32);
+            let eval = eval_geo_graph(graph)?;
+            let tris = eval.geo.triangulate_point_indices();
+            if tris.is_empty() {
+                return Err(EngineError::msg(
+                    "port_hamiltonian requires input surface geometry with at least one polygon",
+                ));
+            }
+            let step_flicks = ((FLICKS_PER_SECOND as f64) / (fps * substeps as f64))
+                .round()
+                .max(1.0) as i64;
+            let dt = step_flicks as f64 / FLICKS_PER_SECOND as f64;
+
+            let mut spec = SurfaceMeshSpec::try_new(eval.geo.positions.clone(), tris, step_flicks)
+                .map_err(|e| EngineError::msg(format!("building PHS DEC surface spec: {e}")))?;
+            spec.gravity = *gravity;
+            spec.stretch_stiffness = stretch_stiffness.max(0.0);
+            spec.bending_stiffness = bending_stiffness.max(0.0);
+            spec.linear_damping = 0.0;
+            for &v in pinned_vertices {
+                if v < spec.pinned.len() {
+                    spec.pinned[v] = true;
+                }
+            }
+            let state = spec.initial_state();
+
+            let phs_bodies: Vec<PhsRigidBody> = bodies
+                .iter()
+                .map(|b| PhsRigidBody {
+                    position: b.position,
+                    velocity: b.velocity,
+                    mass: b.mass.max(0.0),
+                    damping: b.damping.max(0.0),
+                })
+                .collect();
+
+            let endpoint_pos = |ep: PhsEndpointSpec| -> Result<[f64; 3]> {
+                match ep {
+                    PhsEndpointSpec::RigidBody { index } => {
+                        phs_bodies.get(index).map(|b| b.position).ok_or_else(|| {
+                            EngineError::msg(format!(
+                                "PHS port rigid body index {index} out of bounds"
+                            ))
+                        })
+                    }
+                    PhsEndpointSpec::SurfaceVertex { index } => {
+                        state.positions.get(index).copied().ok_or_else(|| {
+                            EngineError::msg(format!(
+                                "PHS port surface vertex index {index} out of bounds"
+                            ))
+                        })
+                    }
+                }
+            };
+            let to_ep = |ep: PhsEndpointSpec| match ep {
+                PhsEndpointSpec::RigidBody { index } => PortEndpoint::RigidBody(index),
+                PhsEndpointSpec::SurfaceVertex { index } => PortEndpoint::SurfaceVertex(index),
+            };
+
+            let mut phs_ports = Vec::with_capacity(ports.len());
+            for p in ports {
+                let rest_offset = match p.rest_offset {
+                    Some(off) => off,
+                    None => {
+                        let pa = endpoint_pos(p.a)?;
+                        let pb = endpoint_pos(p.b)?;
+                        [pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]]
+                    }
+                };
+                phs_ports.push(CouplingPort {
+                    a: to_ep(p.a),
+                    b: to_ep(p.b),
+                    rest_offset,
+                    stiffness: p.stiffness.max(0.0),
+                    damping: p.damping.max(0.0),
+                });
+            }
+
+            let mut world = CoupledPhsWorld::new(phs_bodies, spec, state, phs_ports)
+                .map_err(|e| EngineError::msg(format!("initializing CoupledPhsWorld: {e}")))?;
+            world.surface_rayleigh_damping = surface_damping.max(0.0);
+            world.gravity = *gravity;
+
+            let mut max_speed = 0.0f64;
+            let mut min_y = f64::INFINITY;
+            let mut max_balance_residual = 0.0f64;
+            let mut total_dissipated = 0.0f64;
+
+            for _frame in 0..frames {
+                for _sub in 0..substeps {
+                    let rep = world
+                        .step(dt, 400, 1e-10)
+                        .map_err(|e| EngineError::msg(format!("PHS step failed: {e}")))?;
+                    max_balance_residual = max_balance_residual.max(rep.balance_residual);
+                    total_dissipated += rep.dissipated;
+                }
+                for b in &world.bodies {
+                    min_y = min_y.min(b.position[1]);
+                    let v = b.velocity;
+                    max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                }
+                for (p, v) in world
+                    .surface_state
+                    .positions
+                    .iter()
+                    .zip(&world.surface_state.velocities)
+                {
+                    min_y = min_y.min(p[1]);
+                    max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                }
+            }
+
+            let mut final_geo = eval.geo;
+            final_geo.positions = world.surface_state.positions.clone();
+            final_geo
+                .compute_normals()
+                .map_err(|e| EngineError::msg(format!("recomputing PHS normals: {e}")))?;
+
+            let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
+                let mut stage = UsdStage::new("World");
+                stage.fps = fps;
+                stage.doc =
+                    Some("Kerf Energy-Preserving Port-Hamiltonian Coupled DOP output".to_owned());
+                stage
+                    .children
+                    .push(UsdPrim::Mesh(UsdMesh::from_geo(&req.name, final_geo)));
+                let (p, n) = write_usd_file(base_dir, rel, &stage)?;
+                (Some(p), n)
+            } else {
+                (None, 0)
+            };
+
+            let final_positions: Vec<[f64; 3]> = world
+                .bodies
+                .iter()
+                .map(|b| b.position)
+                .chain(world.surface_state.positions.iter().copied())
+                .collect();
+
+            Ok(SimReport {
+                solver: "port_hamiltonian".to_owned(),
+                frames,
+                fps,
+                piece_count: world.bodies.len() + 1,
+                initial_bonds: world.ports.len(),
+                intact_bonds: world.ports.len(),
+                min_y: if min_y.is_finite() { min_y } else { 0.0 },
+                max_speed,
+                final_positions,
+                usd_out,
+                usd_bytes,
+                energy_balance_residual: Some(max_balance_residual),
+                dissipated_energy: Some(total_dissipated),
+                ..SimReport::default()
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn port_hamiltonian_dop_preserves_exact_discrete_energy_balance() {
+        let req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "phs_cloth_pendulum",
+            "solver": "port_hamiltonian",
+            "graph": {
+                "nodes": [
+                    { "id": "grid", "op": "seed_grid", "width": 1.0, "depth": 1.0, "rows": 2, "cols": 2 }
+                ],
+                "output": "grid"
+            },
+            "bodies": [
+                { "name": "weight", "position": [0.0, -0.4, 0.0], "velocity": [0.4, -0.2, 0.0], "mass": 1.5, "damping": 0.05 }
+            ],
+            "ports": [
+                {
+                    "a": { "kind": "rigid_body", "index": 0 },
+                    "b": { "kind": "surface_vertex", "index": 4 },
+                    "stiffness": 150.0,
+                    "damping": 0.1
+                }
+            ],
+            "pinned_vertices": [0, 2, 6, 8],
+            "stretch_stiffness": 20.0,
+            "bending_stiffness": 0.5,
+            "surface_damping": 0.02,
+            "frames": 6,
+            "fps": 24.0,
+            "substeps": 4,
+            "gravity": [0.0, -9.81, 0.0]
+        }))
+        .expect("deserialize PHS request");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let report = run_sim_request(&req, tmp.path()).expect("PHS run succeeds");
+        assert_eq!(report.solver, "port_hamiltonian");
+        let residual = report
+            .energy_balance_residual
+            .expect("energy balance residual reported");
+        let dissipated = report.dissipated_energy.expect("dissipation reported");
+        assert!(
+            residual < 1e-6,
+            "Port-Hamiltonian discrete energy balance residual too large: {residual}"
+        );
+        assert!(
+            dissipated > 0.0,
+            "positive Rayleigh damping must strictly dissipate energy: {dissipated}"
+        );
     }
 }

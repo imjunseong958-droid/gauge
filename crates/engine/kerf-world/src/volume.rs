@@ -303,7 +303,25 @@ fn march_shadow_transmittance(
 
 /// Render sparse $8^3$ `density` and optional `temperature` volumes into a linear Academy ACEScg
 /// 7-channel 32-bit float [`ExrImage`] (`R, G, B, A, depth.Z, density, emission`).
+///
+/// Dispatches through the unified GPU [`crate::backend::AovRenderBackend`] (`volume.wgsl`) when
+/// registered and available, falling back transparently to [`render_sparse_volume_exr_cpu`].
 pub fn render_sparse_volume_exr(
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
+    cfg: &VolumeRenderConfig,
+) -> (ExrImage, VolumeRenderStats) {
+    if let Some(rendered) = crate::backend::aov_render_backend()
+        .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
+    {
+        return rendered;
+    }
+    render_sparse_volume_exr_cpu(density, temperature, cfg)
+}
+
+/// Deterministic Rayon-parallel CPU Amanatides–Woo 3D DDA volumetric raymarcher producing a
+/// 7-channel linear Academy ACEScg [`ExrImage`] (`R, G, B, A, depth.Z, density, emission`).
+pub fn render_sparse_volume_exr_cpu(
     density: &SparseVolume,
     temperature: Option<&SparseVolume>,
     cfg: &VolumeRenderConfig,

@@ -48,12 +48,22 @@ pub use render::encoder::{
     EncoderCapability, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions, VideoCodec,
 };
 
-/// Register `kerf-compose::sim_gpu` (`mpm.wgsl` and `fluid.wgsl`) hooks into
-/// `kerf-world::sim_graph` so `kerf scene` and `kerf worker` automatically offload MPM and
-/// 3D MAC Fluid workloads onto `kerf-gpu` whenever a GPU is available.
-pub fn init_sim_gpu_hooks() {
+/// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid)
+/// and AOV rendering backends into `kerf-world::backend` so every CLI, worker, and `SimEnv`
+/// entry point shares one unified GPU-accelerated spacetime runtime.
+pub fn init_unified_backends() {
+    kerf_world::backend::register_sim_gpu_backend(kerf_compose::sim_gpu::wgpu_sim_backend());
+    kerf_world::backend::register_aov_render_backend(
+        kerf_compose::sim_gpu::wgpu_aov_render_backend(),
+    );
+    // Maintain legacy function-pointer hooks for any direct callers during migration.
     kerf_world::sim_graph::register_sim_gpu_hooks(kerf_world::sim_graph::SimGpuHooks {
         step_mpm: kerf_compose::sim_gpu::step_mpm_solver_gpu,
         step_fluid: kerf_compose::sim_gpu::step_fluid_grid_gpu,
     });
+}
+
+/// Backward-compatible alias for [`init_unified_backends`].
+pub fn init_sim_gpu_hooks() {
+    init_unified_backends();
 }

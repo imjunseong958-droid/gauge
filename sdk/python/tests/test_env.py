@@ -88,6 +88,17 @@ class TestEnvSdk(unittest.TestCase):
             )
             self.assertTrue(ds_req["write_foley_wav"])
 
+        mp_env = kpy.KerfEnv.from_urdf(
+            "<robot name='arm'/>",
+            mpm={"dims": [8, 8, 8], "voxel_size": 0.08},
+            fluid={"dims": [8, 8, 8], "voxel_size": 0.1},
+            rods=[{"start": [0.0, 0.5, 0.0], "end": [0.5, 0.5, 0.0], "segments": 4}],
+            use_worker=False,
+        )
+        self.assertEqual(mp_env.env_spec["mpm"]["dims"], [8, 8, 8])
+        self.assertEqual(mp_env.env_spec["fluid"]["dims"], [8, 8, 8])
+        self.assertEqual(len(mp_env.env_spec["rods"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

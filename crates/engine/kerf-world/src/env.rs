@@ -25,12 +25,17 @@ use kerf_interchange::exr::{write_exr, ExrImage};
 use kerf_interchange::urdf::read_urdf;
 use kerf_media::error::{EngineError, Result};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
+use kerf_sim::coupling::CoupledMultiphysicsWorld;
+use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
+use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver};
+use kerf_sim::rod::{CosseratRod, CosseratRodConfig};
 use kerf_sim::world::{Collider, RigidBody};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
+use crate::sim_graph::{CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec};
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
 #[derive(Clone, Debug)]
@@ -247,6 +252,16 @@ pub struct EnvSpec {
     /// Modal foley acoustic material (`concrete`, `metal`, `wood`, `glass`, `ceramic`).
     #[serde(default = "default_foley_material")]
     pub foley_material: String,
+    /// Optional two-way coupled MLS-MPM continuum substrate (liquid, snow, soft elastic) interacting
+    /// bidirectionally with the articulated robot and dynamic props.
+    #[serde(default)]
+    pub mpm: Option<CoupledMpmSpec>,
+    /// Optional two-way coupled 3D MAC Eulerian fluid/smoke substrate.
+    #[serde(default)]
+    pub fluid: Option<CoupledFluidSpec>,
+    /// Optional two-way coupled 1D Cosserat elastic rods (cables, ropes, wires).
+    #[serde(default)]
+    pub rods: Vec<CoupledRodSpec>,
 }
 
 fn default_foley_material() -> String {
@@ -347,6 +362,17 @@ pub struct CameraSummary {
     pub max_flow_px: f32,
 }
 
+/// Compact multiphysics continuum/fluid/rod state summary embedded in [`EnvObservation`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MultiphysicsSummary {
+    pub mpm_particle_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpm_center_of_mass: Option<[f64; 3]>,
+    pub fluid_active_blocks: usize,
+    pub rod_tip_positions: Vec<[f64; 3]>,
+    pub last_momentum_residual: f64,
+}
+
 /// Structured observation returned by [`SimEnv::reset`] and [`SimEnv::step`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EnvObservation {
@@ -360,6 +386,8 @@ pub struct EnvObservation {
     pub cameras: Vec<CameraSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensors: Option<crate::sensors_foley::SensorSuiteReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiphysics: Option<MultiphysicsSummary>,
 }
 
 /// Scalar diagnostic & reward-shaping metrics returned by [`SimEnv::step`].
@@ -632,6 +660,9 @@ pub struct SimEnv {
     prev_cam_poses: Vec<Se3>,
     sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
     last_sensors: Option<crate::sensors_foley::SensorSuiteReading>,
+    /// Optional unified two-way multiphysics continuum/fluid/rod world coupled to `articulation` & `props`.
+    pub multiphysics: Option<CoupledMultiphysicsWorld>,
+    last_momentum_residual: f64,
 }
 
 impl SimEnv {
@@ -708,6 +739,8 @@ impl SimEnv {
             prev_cam_poses: vec![Se3::IDENTITY; n_cams],
             sensor_rig: None,
             last_sensors: None,
+            multiphysics: None,
+            last_momentum_residual: 0.0,
             spec,
             base_skeleton,
             rest_robot_geo,
@@ -833,6 +866,82 @@ impl SimEnv {
         self.prev_link_poses = self.articulation.link_poses().to_vec();
         self.prev_prop_poses = self.props.iter().map(|b| b.pose).collect();
         self.prev_cam_poses = self.resolved_camera_poses();
+        self.last_momentum_residual = 0.0;
+
+        // Initialize unified two-way multiphysics substrates (MPM, Fluid, Rods) when requested.
+        if self.spec.mpm.is_some() || self.spec.fluid.is_some() || !self.spec.rods.is_empty() {
+            let mut world = CoupledMultiphysicsWorld {
+                gravity: self.spec.gravity,
+                static_colliders: vec![Collider::Plane {
+                    normal: [0.0, 1.0, 0.0],
+                    offset: self.spec.ground_y,
+                }],
+                ..CoupledMultiphysicsWorld::default()
+            };
+            if let Some(ms) = &self.spec.mpm {
+                let eval = eval_geo_graph(&ms.graph)
+                    .map_err(|e| EngineError::msg(format!("evaluating env mpm geo: {e}")))?;
+                let mut solver = MpmSolver::new(MpmConfig {
+                    dims: ms.dims,
+                    voxel_size: ms.voxel_size,
+                    origin: ms.origin,
+                    gravity: self.spec.gravity,
+                    material: MpmMaterial::from(&ms.material),
+                    ..MpmConfig::default()
+                })
+                .map_err(|e| EngineError::msg(format!("initializing env mpm: {e}")))?;
+                solver
+                    .seed_from_geo(
+                        &eval.geo,
+                        ms.particle_spacing,
+                        ms.density,
+                        ms.initial_velocity,
+                    )
+                    .map_err(|e| EngineError::msg(format!("seeding env mpm: {e}")))?;
+                world.mpm = Some(solver);
+            }
+            if let Some(fs) = &self.spec.fluid {
+                let cfg = FluidConfig {
+                    dims: fs.dims,
+                    voxel_size: fs.voxel_size,
+                    origin: fs.origin,
+                    buoyancy_beta: fs.buoyancy_beta,
+                    ..FluidConfig::default()
+                };
+                world.fluid = Some(FluidGrid::new(cfg).map_err(EngineError::msg)?);
+                world.fluid_emitters = fs
+                    .emitters
+                    .iter()
+                    .map(|e| FluidEmitter {
+                        center: e.center,
+                        radius: e.radius,
+                        density_rate: e.density_rate,
+                        temperature: e.temperature,
+                        fuel_rate: e.fuel_rate,
+                        velocity: e.velocity,
+                    })
+                    .collect();
+            }
+            for rs in &self.spec.rods {
+                let mut rod = CosseratRod::straight(
+                    rs.start,
+                    rs.end,
+                    rs.segments,
+                    CosseratRodConfig {
+                        radius: rs.radius,
+                        gravity: self.spec.gravity,
+                        ..CosseratRodConfig::default()
+                    },
+                );
+                for &idx in &rs.pinned_nodes {
+                    rod.pin_node(idx, None);
+                }
+                world.rods.push(rod);
+            }
+            self.multiphysics = Some(world);
+        } else {
+            self.multiphysics = None;
+        }
 
         if !self.spec.sensors.is_empty() || self.spec.record_foley {
             let mut rig = crate::sensors_foley::MultimodalSensorRig::new(
@@ -906,35 +1015,69 @@ impl SimEnv {
             offset: self.spec.ground_y,
         }];
         let g = self.spec.gravity;
-        for _ in 0..substeps {
-            // Advance articulation (two-way contact impulse exchange with `self.props`).
-            self.articulation.step(dt, &ground, &mut self.props);
+        if let Some(mut world) = self.multiphysics.take() {
+            let art = std::mem::replace(
+                &mut self.articulation,
+                ArticulationState::new(self.base_skeleton.clone(), ArticulationConfig::default()),
+            );
+            let props = std::mem::take(&mut self.props);
+            world.articulations.clear();
+            world.articulations.push(art);
+            world.rigid_bodies = props;
+            world.gravity = g;
 
-            // Semi-implicit Euler integration + ground-plane contact for dynamic props.
-            for body in &mut self.props {
-                if !body.is_dynamic() {
-                    continue;
-                }
-                body.twist.v = add3(body.twist.v, mul3(g, dt));
-                body.pose.trans = add3(body.pose.trans, mul3(body.twist.v, dt));
-                let dq = Quat::exp(mul3(body.twist.omega, dt));
-                body.pose.rot = (dq * body.pose.rot).normalized();
-
-                let min_extent = match body.collider {
-                    Collider::Sphere { radius } => radius,
-                    Collider::Box { half_extents } => half_extents[1],
-                    _ => 0.05,
-                };
-                let floor_y = self.spec.ground_y + min_extent;
-                if body.pose.trans[1] < floor_y {
-                    body.pose.trans[1] = floor_y;
-                    if body.twist.v[1] < 0.0 {
-                        body.twist.v[1] *= -body.restitution;
+            let mut step_err: Option<EngineError> = None;
+            for _ in 0..substeps {
+                match world.step(dt) {
+                    Ok(rep) => {
+                        self.last_momentum_residual =
+                            self.last_momentum_residual.max(rep.mpm_momentum_residual);
                     }
-                    let damp = (1.0 - body.friction * dt * 8.0).clamp(0.0, 1.0);
-                    body.twist.v[0] *= damp;
-                    body.twist.v[2] *= damp;
-                    body.twist.omega = mul3(body.twist.omega, damp);
+                    Err(e) => {
+                        step_err = Some(EngineError::msg(format!("env multiphysics step: {e}")));
+                        break;
+                    }
+                }
+            }
+            if let Some(art_back) = world.articulations.pop() {
+                self.articulation = art_back;
+            }
+            self.props = std::mem::take(&mut world.rigid_bodies);
+            self.multiphysics = Some(world);
+            if let Some(err) = step_err {
+                return Err(err);
+            }
+        } else {
+            for _ in 0..substeps {
+                // Advance articulation (two-way contact impulse exchange with `self.props`).
+                self.articulation.step(dt, &ground, &mut self.props);
+
+                // Semi-implicit Euler integration + ground-plane contact for dynamic props.
+                for body in &mut self.props {
+                    if !body.is_dynamic() {
+                        continue;
+                    }
+                    body.twist.v = add3(body.twist.v, mul3(g, dt));
+                    body.pose.trans = add3(body.pose.trans, mul3(body.twist.v, dt));
+                    let dq = Quat::exp(mul3(body.twist.omega, dt));
+                    body.pose.rot = (dq * body.pose.rot).normalized();
+
+                    let min_extent = match body.collider {
+                        Collider::Sphere { radius } => radius,
+                        Collider::Box { half_extents } => half_extents[1],
+                        _ => 0.05,
+                    };
+                    let floor_y = self.spec.ground_y + min_extent;
+                    if body.pose.trans[1] < floor_y {
+                        body.pose.trans[1] = floor_y;
+                        if body.twist.v[1] < 0.0 {
+                            body.twist.v[1] *= -body.restitution;
+                        }
+                        let damp = (1.0 - body.friction * dt * 8.0).clamp(0.0, 1.0);
+                        body.twist.v[0] *= damp;
+                        body.twist.v[2] *= damp;
+                        body.twist.omega = mul3(body.twist.omega, damp);
+                    }
                 }
             }
         }
@@ -996,6 +1139,20 @@ impl SimEnv {
         let obs = self.build_observation(None);
 
         Ok(EnvStepResult { obs, metrics, done })
+    }
+
+    /// Recorded physics-synchronized [`kerf_audio::foley::FoleyEvent`] stream for this episode.
+    pub fn foley_events(&self) -> &[kerf_audio::foley::FoleyEvent] {
+        self.sensor_rig
+            .as_ref()
+            .map_or(&[], crate::sensors_foley::MultimodalSensorRig::foley_events)
+    }
+
+    /// Serialize accumulated contact foley events as a JSON array ready to bind directly onto
+    /// a `.kerf` timeline `gen=audio.foley@1` clip (`events="..."` or JSON sidecar).
+    pub fn export_foley_events_json(&self) -> Result<String> {
+        serde_json::to_string(self.foley_events())
+            .map_err(|e| EngineError::msg(format!("serializing env foley events: {e}")))
     }
 
     /// Synthesize accumulated physics-synchronized 48 kHz stereo modal foley audio for the current
@@ -1144,6 +1301,12 @@ impl SimEnv {
             self.spec.ambient[2] as f32,
         ];
 
+        let fluid_volumes = self.multiphysics.as_ref().and_then(|mp| {
+            let fluid = mp.fluid.as_ref()?;
+            let (rho, temp) = fluid.extract_sparse_volumes(1e-3);
+            (rho.active_block_count() > 0 || temp.active_block_count() > 0).then_some((rho, temp))
+        });
+
         let mut frames = Vec::with_capacity(self.spec.cameras.len());
         for (ci, cam) in self.spec.cameras.iter().enumerate() {
             let w = cam.width.max(1);
@@ -1268,6 +1431,65 @@ impl SimEnv {
                 }
             }
 
+            // Z-composite unified sparse volumetric fluid/smoke/fire radiance over the camera AOV
+            // frame using the same GPU/CPU DDA raymarcher (`render_sparse_volume_exr`).
+            if let Some((ref rho, ref temp)) = fluid_volumes {
+                let cam_fwd = pose.rot.rotate_vec([0.0, 0.0, 1.0]);
+                let cam_up = pose.rot.rotate_vec([0.0, -1.0, 0.0]);
+                let cam_pos = [
+                    pose.trans[0] as f32,
+                    pose.trans[1] as f32,
+                    pose.trans[2] as f32,
+                ];
+                let cam_target = [
+                    (pose.trans[0] + cam_fwd[0]) as f32,
+                    (pose.trans[1] + cam_fwd[1]) as f32,
+                    (pose.trans[2] + cam_fwd[2]) as f32,
+                ];
+                let vcfg = crate::volume::VolumeRenderConfig {
+                    width: w,
+                    height: h,
+                    camera_pos: cam_pos,
+                    camera_target: cam_target,
+                    camera_up: [cam_up[0] as f32, cam_up[1] as f32, cam_up[2] as f32],
+                    fov_deg: cam.fov_y_deg as f32,
+                    light_dir: [
+                        light_dir[0] as f32,
+                        light_dir[1] as f32,
+                        light_dir[2] as f32,
+                    ],
+                    light_color_acescg: light_col,
+                    ambient_color_acescg: amb,
+                    shadow_steps: 8,
+                    ..crate::volume::VolumeRenderConfig::default()
+                };
+                let (vol_exr, _) = crate::volume::render_sparse_volume_exr(rho, Some(temp), &vcfg);
+                if let (Some(vr), Some(vg), Some(vb), Some(va), Some(vz)) = (
+                    vol_exr.channels.get("R"),
+                    vol_exr.channels.get("G"),
+                    vol_exr.channels.get("B"),
+                    vol_exr.channels.get("A"),
+                    vol_exr.channels.get("depth.Z"),
+                ) {
+                    for idx in 0..n_px {
+                        let alpha = va[idx].clamp(0.0, 1.0);
+                        let has_rad = vr[idx] > 1e-4 || vg[idx] > 1e-4 || vb[idx] > 1e-4;
+                        let vz_i = vz[idx];
+                        let visible = vz_i > 0.0 && vz_i < depth[idx];
+                        if (alpha > 1e-3 || has_rad) && (visible || !depth[idx].is_finite()) {
+                            let inv_a = 1.0 - alpha;
+                            rgb[3 * idx] = vr[idx] + rgb[3 * idx] * inv_a;
+                            rgb[3 * idx + 1] = vg[idx] + rgb[3 * idx + 1] * inv_a;
+                            rgb[3 * idx + 2] = vb[idx] + rgb[3 * idx + 2] * inv_a;
+                            if alpha > 0.5 && visible {
+                                depth[idx] = vz_i;
+                                entity_id[idx] = 9000; // fluid volume entity class
+                            }
+                        }
+                    }
+                }
+            }
+
             frames.push(CameraAovFrame {
                 camera_name: cam.name.clone(),
                 width: w,
@@ -1315,6 +1537,31 @@ impl SimEnv {
             Some(frames) => frames.iter().map(CameraAovFrame::summary).collect(),
             None => Vec::new(),
         };
+        let multiphysics = self.multiphysics.as_ref().map(|world| {
+            let (mpm_particle_count, mpm_center_of_mass) = match &world.mpm {
+                Some(mpm) if !mpm.particles().is_empty() => {
+                    let st = mpm.stats(0);
+                    (st.particle_count, Some(st.center_of_mass))
+                }
+                _ => (0, None),
+            };
+            let fluid_active_blocks = world
+                .fluid
+                .as_ref()
+                .map_or(0, |f| f.extract_sparse_volumes(1e-3).0.active_block_count());
+            let rod_tip_positions = world
+                .rods
+                .iter()
+                .filter_map(|r| r.positions.last().copied())
+                .collect();
+            MultiphysicsSummary {
+                mpm_particle_count,
+                mpm_center_of_mass,
+                fluid_active_blocks,
+                rod_tip_positions,
+                last_momentum_residual: self.last_momentum_residual,
+            }
+        });
         EnvObservation {
             step: self.step_index,
             time_sec: self.time_sec,
@@ -1325,7 +1572,75 @@ impl SimEnv {
             contacts_count: self.articulation.contacts().len(),
             cameras,
             sensors: self.last_sensors.clone(),
+            multiphysics,
         }
+    }
+}
+
+/// Rayon-parallel batched `WorldStateArena` running $B$ independent [`SimEnv`] instances
+/// concurrently for vectorized reinforcement learning and domain-randomized data generation.
+#[derive(Clone, Debug)]
+pub struct VecSimEnv {
+    envs: Vec<SimEnv>,
+}
+
+impl VecSimEnv {
+    /// Construct `batch_size` independent environments from `spec` (`batch_size >= 1`).
+    pub fn new(spec: EnvSpec, batch_size: usize) -> Result<Self> {
+        let count = batch_size.max(1);
+        let template = SimEnv::new(spec)?;
+        let mut envs = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut e = template.clone();
+            e.reset(i as u64, None)?;
+            envs.push(e);
+        }
+        Ok(Self { envs })
+    }
+
+    pub fn len(&self) -> usize {
+        self.envs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.envs.is_empty()
+    }
+
+    pub fn envs(&self) -> &[SimEnv] {
+        &self.envs
+    }
+
+    pub fn envs_mut(&mut self) -> &mut [SimEnv] {
+        &mut self.envs
+    }
+
+    /// Deterministically reset every environment in parallel using per-env `seeds`.
+    pub fn reset_all(
+        &mut self,
+        seeds: &[u64],
+        rand: Option<&DomainRandomizationSpec>,
+    ) -> Result<Vec<EnvObservation>> {
+        self.envs
+            .par_iter_mut()
+            .enumerate()
+            .map(|(i, env)| {
+                let seed = seeds.get(i).copied().unwrap_or(i as u64);
+                env.reset(seed, rand)
+            })
+            .collect()
+    }
+
+    /// Advance all $B$ environments in parallel by one frame tick under per-env `actions`.
+    pub fn step_all(&mut self, actions: &[EnvAction]) -> Result<Vec<EnvStepResult>> {
+        let default_action = EnvAction::default();
+        self.envs
+            .par_iter_mut()
+            .enumerate()
+            .map(|(i, env)| {
+                let act = actions.get(i).unwrap_or(&default_action);
+                env.step(act)
+            })
+            .collect()
     }
 }
 
@@ -1916,6 +2231,9 @@ mod tests {
             },
             record_foley: true,
             foley_material: "metal".into(),
+            mpm: None,
+            fluid: None,
+            rods: Vec::new(),
         }
     }
 
@@ -2044,5 +2362,79 @@ mod tests {
         assert!(parsed_kpb2.tensor("normals_cam").is_some());
         assert!(parsed_kpb2.tensor("motion_bwd").is_some());
         assert!(parsed_kpb2.tensor("entity_id").is_some());
+    }
+
+    #[test]
+    fn multiphysics_sim_env_couples_robot_mpm_rod_foley_and_vec_arena() {
+        let mut spec = sample_env_spec();
+        spec.substeps = 2;
+        spec.mpm = Some(CoupledMpmSpec {
+            graph: serde_json::from_value(serde_json::json!({
+                "nodes": [
+                    { "id": "b", "op": "seed_box", "size": [0.16, 0.16, 0.16], "divs": [1, 1, 1] },
+                    { "id": "t", "op": "transform", "input": "b", "translate": [0.0, 0.25, 0.0] }
+                ],
+                "output": "t"
+            }))
+            .unwrap(),
+            material: crate::sim_graph::MpmMaterialSpec::Liquid {
+                bulk_modulus: 400.0,
+                gamma: 7.0,
+                viscosity: 0.05,
+            },
+            dims: [10, 10, 10],
+            voxel_size: 0.08,
+            origin: [-0.4, 0.0, -0.4],
+            particle_spacing: 0.06,
+            density: 1000.0,
+            initial_velocity: [0.0; 3],
+        });
+        spec.rods = vec![CoupledRodSpec {
+            start: [0.0, 0.6, 0.2],
+            end: [0.4, 0.6, 0.2],
+            segments: 6,
+            radius: 0.015,
+            pinned_nodes: vec![0],
+        }];
+
+        let mut env = SimEnv::new(spec).unwrap();
+        let obs0 = env.reset(42, None).unwrap();
+        let mp0 = obs0.multiphysics.expect("multiphysics summary present");
+        assert!(mp0.mpm_particle_count > 0);
+        assert_eq!(mp0.rod_tip_positions.len(), 1);
+        let tip_y0 = mp0.rod_tip_positions[0][1];
+
+        let mut last = None;
+        for _ in 0..4 {
+            last = Some(env.step(&EnvAction { values: vec![0.5] }).unwrap());
+        }
+        let mp1 = last
+            .unwrap()
+            .obs
+            .multiphysics
+            .expect("multiphysics summary present after step");
+        assert!(
+            mp1.rod_tip_positions[0][1] < tip_y0,
+            "rod should sag under gravity"
+        );
+        assert!(mp1.mpm_center_of_mass.unwrap()[1].is_finite());
+
+        // Foley JSON stream must deserialize directly into `Vec<FoleyEvent>` (for `audio.foley`).
+        let foley_json = env.export_foley_events_json().unwrap();
+        let _events: Vec<kerf_audio::foley::FoleyEvent> =
+            serde_json::from_str(&foley_json).expect("valid audio.foley JSON");
+
+        // Batched parallel VecSimEnv arena must execute distinct actions deterministically.
+        let mut vec_env = VecSimEnv::new(sample_env_spec(), 3).unwrap();
+        let _ = vec_env.reset_all(&[10, 20, 30], None).unwrap();
+        let stepped = vec_env
+            .step_all(&[
+                EnvAction { values: vec![0.4] },
+                EnvAction { values: vec![-0.4] },
+                EnvAction { values: vec![0.0] },
+            ])
+            .unwrap();
+        assert_eq!(stepped.len(), 3);
+        assert!(stepped[0].obs.q[0] > stepped[1].obs.q[0]);
     }
 }

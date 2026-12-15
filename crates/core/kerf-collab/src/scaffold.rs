@@ -167,6 +167,7 @@ pub fn initial_project(name: &str, template: Template, rate: Rate) -> Project {
         markers: Vec::new(),
         world: None,
         warp: None,
+        tempo: None,
     });
     project
 }

@@ -206,6 +206,9 @@ class KerfEnv:
         gravity: Vec3 = (0.0, -9.81, 0.0),
         goal_pos: Vec3 | None = None,
         diffusion: DiffusionGuide | None = None,
+        mpm: dict[str, Any] | None = None,
+        fluid: dict[str, Any] | None = None,
+        rods: Sequence[dict[str, Any]] = (),
         render_aovs: bool = False,
         use_worker: bool = True,
     ) -> KerfEnv:
@@ -243,6 +246,12 @@ class KerfEnv:
             spec["goal_pos"] = _vec3(goal_pos)
         if diffusion is not None:
             spec["diffusion"] = diffusion.to_spec()
+        if mpm is not None:
+            spec["mpm"] = dict(mpm)
+        if fluid is not None:
+            spec["fluid"] = dict(fluid)
+        if rods:
+            spec["rods"] = [dict(r) for r in rods]
         return cls(env_spec=spec, render_aovs=render_aovs, use_worker=use_worker)
 
     def build_rollout_request(self, actions: Sequence[Sequence[float]]) -> dict[str, Any]:

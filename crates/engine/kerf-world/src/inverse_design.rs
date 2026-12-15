@@ -18,6 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
+use kerf_geom::dec::CotangentOperator;
 use kerf_geom::geo::GeoTable;
 use kerf_interchange::usd::{write_usda, UsdMaterial, UsdMesh, UsdPrim, UsdStage};
 use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
@@ -63,8 +64,10 @@ pub struct LandmarkTarget {
 /// Optional inner elastic equilibrium stage solved at every design evaluation and differentiated
 /// via the Implicit Function Theorem ([`solve_implicit_adjoint`]).
 ///
-/// Models a gravity-loaded elastic body attached to its procedural rest shape $X(\theta)$:
-/// $$E(q; X(\theta)) = \frac{k}{2} \sum_{i} \|q_i - X_i(\theta)\|_2^2 + \frac{k_{\text{edge}}}{2} \sum_{(i,j)\in\mathcal{E}} \|(q_i - q_j) - (X_i(\theta) - X_j(\theta))\|_2^2 - \sum_{i} m_i \mathbf{g}\cdot q_i.$$
+/// Models a gravity-loaded elastic body attached to its procedural rest shape $X(\theta)$ with
+/// optional Discrete Exterior Calculus (DEC) continuum membrane stretch ($\frac{k_s}{2}\Delta q^\top L_+ \Delta q$)
+/// and Kirchhoff–Love bi-Laplacian shell bending ($\frac{k_b}{2}\Delta q^\top L_+ M_{\text{scaled}}^{-1} L_+ \Delta q$):
+/// $$E(q; X(\theta)) = \frac{k}{2} \sum_{i} \|q_i - X_i(\theta)\|_2^2 + \frac{k_{\text{edge}}}{2} \sum_{(i,j)\in\mathcal{E}} \|(q_i - q_j) - (X_i(\theta) - X_j(\theta))\|_2^2 + E_{\text{DEC}}(\Delta q) - \sum_{i} m_i \mathbf{g}\cdot q_i.$$
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InversePhysicsSpec {
     /// Gravity acceleration `[gx, gy, gz]` (m/s^2).
@@ -75,6 +78,12 @@ pub struct InversePhysicsSpec {
     /// Optional edge-cohesion spring stiffness $k_{\text{edge}} \ge 0$ coupling neighboring vertices.
     #[serde(default)]
     pub edge_stiffness: f64,
+    /// Optional DEC cotangent-Laplacian membrane stretch stiffness $k_{\text{stretch}} \ge 0$.
+    #[serde(default)]
+    pub stretch_stiffness: f64,
+    /// Optional DEC scale-invariant bi-Laplacian shell bending stiffness $k_{\text{bend}} \ge 0$.
+    #[serde(default)]
+    pub bending_stiffness: f64,
 }
 
 /// Declarative Bi-Level Differentiable 4D Inverse Design request (`kerf scene`, `op: "inverse_design"`).
@@ -136,13 +145,53 @@ pub struct InverseDesignReport {
     pub usd_bytes: usize,
 }
 
-/// Inner coupled elastic equilibrium energy $E(q; X)$ for bi-level IFT adjoint differentiation.
+/// Inner coupled elastic + DEC continuum shell equilibrium energy $E(q; X)$ for bi-level IFT
+/// adjoint differentiation.
 struct CoupledElasticEquilibrium<'a> {
     rest: &'a [[f64; 3]],
     edges: &'a [(usize, usize)],
+    dec_op: Option<&'a CotangentOperator>,
     gravity: [f64; 3],
     k_anchor: f64,
     k_edge: f64,
+    k_stretch: f64,
+    k_bend: f64,
+}
+
+impl CoupledElasticEquilibrium<'_> {
+    fn add_dec_linear_action(&self, vec_in: &[f64], out: &mut [f64], sign: f64) {
+        let Some(op) = self.dec_op else {
+            return;
+        };
+        if self.k_stretch <= 0.0 && self.k_bend <= 0.0 {
+            return;
+        }
+        let n = self.rest.len();
+        let mut axis_in = vec![0.0f64; n];
+        let mut tmp = vec![0.0f64; n];
+        let mut scratch = vec![0.0f64; n];
+        for a in 0..3 {
+            for i in 0..n {
+                axis_in[i] = vec_in[3 * i + a];
+            }
+            if self.k_stretch > 0.0 && op.apply_positive(&axis_in, &mut tmp).is_ok() {
+                let s = sign * self.k_stretch;
+                for i in 0..n {
+                    out[3 * i + a] += s * tmp[i];
+                }
+            }
+            if self.k_bend > 0.0
+                && op
+                    .apply_bilaplacian_scaled(&axis_in, &mut scratch, &mut tmp)
+                    .is_ok()
+            {
+                let s = sign * self.k_bend;
+                for i in 0..n {
+                    out[3 * i + a] += s * tmp[i];
+                }
+            }
+        }
+    }
 }
 
 impl VariationalEnergy for CoupledElasticEquilibrium<'_> {
@@ -173,6 +222,41 @@ impl VariationalEnergy for CoupledElasticEquilibrium<'_> {
                 }
             }
         }
+        if let Some(op) = self.dec_op
+            && (self.k_stretch > 0.0 || self.k_bend > 0.0)
+        {
+            let mut disp = vec![0.0f64; n];
+            let mut tmp = vec![0.0f64; n];
+            let mut scratch = vec![0.0f64; n];
+            for a in 0..3 {
+                for i in 0..n {
+                    disp[i] = q[3 * i + a] - self.rest[i][a];
+                }
+                if self.k_stretch > 0.0 {
+                    if let Ok(e_s) = op.dirichlet_energy_positive(&disp) {
+                        energy += self.k_stretch * e_s;
+                    }
+                    if op.apply_positive(&disp, &mut tmp).is_ok() {
+                        for i in 0..n {
+                            grad[3 * i + a] += self.k_stretch * tmp[i];
+                        }
+                    }
+                }
+                if self.k_bend > 0.0 {
+                    if let Ok(e_b) = op.energy_bilaplacian_scaled(&disp) {
+                        energy += self.k_bend * e_b;
+                    }
+                    if op
+                        .apply_bilaplacian_scaled(&disp, &mut scratch, &mut tmp)
+                        .is_ok()
+                    {
+                        for i in 0..n {
+                            grad[3 * i + a] += self.k_bend * tmp[i];
+                        }
+                    }
+                }
+            }
+        }
         EnergyEvaluation {
             energy,
             residual_grad: grad,
@@ -195,6 +279,7 @@ impl VariationalEnergy for CoupledElasticEquilibrium<'_> {
                 }
             }
         }
+        self.add_dec_linear_action(v, &mut hv, 1.0);
         hv
     }
 }
@@ -287,6 +372,7 @@ fn evaluate_position_loss(
 struct WrangleInverseEnergy<'a> {
     base_geo: &'a GeoTable,
     edges: &'a [(usize, usize)],
+    dec_op: Option<&'a CotangentOperator>,
     program: &'a CompiledProgram,
     init_params: [f32; 8],
     active_indices: &'a [usize],
@@ -338,9 +424,12 @@ impl WrangleInverseEnergy<'_> {
             let inner_energy = CoupledElasticEquilibrium {
                 rest: &deformed.positions,
                 edges: self.edges,
+                dec_op: self.dec_op,
                 gravity: phys.gravity,
                 k_anchor: phys.anchor_stiffness.max(1e-6),
                 k_edge: phys.edge_stiffness.max(0.0),
+                k_stretch: phys.stretch_stiffness.max(0.0),
+                k_bend: phys.bending_stiffness.max(0.0),
             };
             let state = VariationalState {
                 q: q0.clone(),
@@ -353,7 +442,7 @@ impl WrangleInverseEnergy<'_> {
                     &state,
                     &inner_energy,
                     &OptimizeConfig {
-                        max_iters: 80,
+                        max_iters: 120,
                         grad_tol: 1e-10,
                         require_monotone_descent: true,
                     },
@@ -411,15 +500,20 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
 
         let mut grad = if let Some(phys) = self.physics {
             // Bi-level Implicit Function Theorem Adjoint:
-            //   d(grad_q E)/d(theta_j) = -k_anchor * J_j - k_edge * L_edge * J_j
+            //   d(grad_q E)/d(theta_j) = -(k_anchor * I + k_edge * L_edge + k_stretch * L_+ + k_bend * Q) * J_j
             let k_anchor = phys.anchor_stiffness.max(1e-6);
             let k_edge = phys.edge_stiffness.max(0.0);
+            let k_stretch = phys.stretch_stiffness.max(0.0);
+            let k_bend = phys.bending_stiffness.max(0.0);
             let inner_energy = CoupledElasticEquilibrium {
                 rest: &rest_geo.positions,
                 edges: self.edges,
+                dec_op: self.dec_op,
                 gravity: phys.gravity,
                 k_anchor,
                 k_edge,
+                k_stretch,
+                k_bend,
             };
             let mut q_star = Vec::with_capacity(3 * n);
             for p in &active_positions {
@@ -428,21 +522,26 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
             let dgrad_dtheta: Vec<Vec<f64>> = jacs
                 .iter()
                 .map(|jac| {
+                    let mut j_flat = vec![0.0; 3 * n];
                     let mut col = vec![0.0; 3 * n];
                     for (i, j_i) in jac.iter().enumerate() {
-                        col[3 * i] = -k_anchor * j_i[0] as f64;
-                        col[3 * i + 1] = -k_anchor * j_i[1] as f64;
-                        col[3 * i + 2] = -k_anchor * j_i[2] as f64;
+                        j_flat[3 * i] = j_i[0] as f64;
+                        j_flat[3 * i + 1] = j_i[1] as f64;
+                        j_flat[3 * i + 2] = j_i[2] as f64;
+                        col[3 * i] = -k_anchor * j_flat[3 * i];
+                        col[3 * i + 1] = -k_anchor * j_flat[3 * i + 1];
+                        col[3 * i + 2] = -k_anchor * j_flat[3 * i + 2];
                     }
                     if k_edge > 0.0 {
                         for &(u, v) in self.edges {
                             for a in 0..3 {
-                                let dj = jac[u][a] as f64 - jac[v][a] as f64;
+                                let dj = j_flat[3 * u + a] - j_flat[3 * v + a];
                                 col[3 * u + a] -= k_edge * dj;
                                 col[3 * v + a] += k_edge * dj;
                             }
                         }
                     }
+                    inner_energy.add_dec_linear_action(&j_flat, &mut col, -1.0);
                     col
                 })
                 .collect();
@@ -522,10 +621,26 @@ pub fn run_inverse_design(
     } else {
         Vec::new()
     };
+    let dec_op = if let Some(phys) = &req.physics
+        && (phys.stretch_stiffness > 0.0 || phys.bending_stiffness > 0.0)
+    {
+        let tris = base_geo.triangulate_point_indices();
+        if tris.is_empty() {
+            None
+        } else {
+            Some(
+                CotangentOperator::build(&base_geo.positions, &tris)
+                    .map_err(|e| EngineError::msg(format!("building DEC operator: {e}")))?,
+            )
+        }
+    } else {
+        None
+    };
 
     let outer_energy = WrangleInverseEnergy {
         base_geo: &base_geo,
         edges: &edges,
+        dec_op: dec_op.as_ref(),
         program: &program,
         init_params: req.init_params,
         active_indices: &active_indices,
@@ -625,4 +740,100 @@ pub fn run_inverse_design(
         usd_out,
         usd_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dec_continuum_shell_ift_adjoint_matches_finite_differences_and_converges() {
+        let graph: GeoGraphSpec = serde_json::from_value(json!({
+            "nodes": [
+                {"id": "grid", "op": "seed_grid", "width": 1.0, "depth": 1.0, "rows": 3, "cols": 3}
+            ],
+            "output": "grid"
+        }))
+        .unwrap();
+        let eval = eval_geo_graph(&graph).unwrap();
+        let base_geo = eval.geo;
+        let tris = base_geo.triangulate_point_indices();
+        let dec_op = CotangentOperator::build(&base_geo.positions, &tris).unwrap();
+        let edges = extract_unique_edges(&base_geo);
+        let program = CompiledProgram::compile_geometry(
+            "vec4(P.x * p0, P.y + p1 + p2 * P.x * P.x, P.z, 1.0)",
+        )
+        .unwrap();
+
+        let phys = InversePhysicsSpec {
+            gravity: [0.0, -9.81, 0.0],
+            anchor_stiffness: 40.0,
+            edge_stiffness: 0.0,
+            stretch_stiffness: 8.0,
+            bending_stiffness: 1.5,
+        };
+        let v4 = base_geo.positions[4];
+        let active = [0usize, 1, 2];
+        let landmarks = [LandmarkTarget {
+            vertex: 4,
+            target: [v4[0] * 1.2, 0.45, v4[2]],
+            weight: 2.0,
+        }];
+        let outer = WrangleInverseEnergy {
+            base_geo: &base_geo,
+            edges: &edges,
+            dec_op: Some(&dec_op),
+            program: &program,
+            init_params: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            active_indices: &active,
+            target_centroid: Some([0.0, 0.25, 0.0]),
+            target_rms_extent: None,
+            landmarks: &landmarks,
+            physics: Some(&phys),
+            regularization: 0.0,
+        };
+
+        let theta = [1.1, 0.2, 0.3];
+        let ev = outer.evaluate(&theta);
+        let eps = 1e-4;
+        for j in 0..3 {
+            let mut tp = theta;
+            let mut tm = theta;
+            tp[j] += eps;
+            tm[j] -= eps;
+            let fd = (outer.evaluate(&tp).energy - outer.evaluate(&tm).energy) / (2.0 * eps);
+            assert!(
+                (ev.residual_grad[j] - fd).abs() < 2e-3,
+                "DEC IFT adjoint grad[{j}]={} vs FD={fd}",
+                ev.residual_grad[j]
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let req = InverseDesignRequest {
+            name: "dec_shell_inv".to_owned(),
+            graph,
+            wrangle: "vec4(P.x * p0, P.y + p1 + p2 * P.x * P.x, P.z, 1.0)".to_owned(),
+            init_params: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            optimize_params: vec![0, 1, 2],
+            target_centroid: Some([0.0, 0.25, 0.0]),
+            target_rms_extent: None,
+            landmarks: landmarks.to_vec(),
+            physics: Some(phys),
+            regularization: 0.0,
+            max_iters: 40,
+            grad_tol: 1e-6,
+            usd_out: None,
+        };
+        let rep = run_inverse_design(&req, tmp.path()).unwrap();
+        assert!(rep.used_implicit_adjoint);
+        assert!(rep.converged);
+        assert!(rep.final_loss < rep.initial_loss * 1e-4);
+        assert!(
+            rep.final_loss < 1e-6,
+            "DEC inverse design loss too high: {}",
+            rep.final_loss
+        );
+    }
 }

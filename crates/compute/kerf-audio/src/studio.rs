@@ -14,7 +14,7 @@ use crate::atlas::{
     SoundAtlasEntry,
 };
 use crate::atlas_db::SoundAtlasIndex;
-use crate::daw::{load_daw_plugin, render_daw_project, DawProject};
+use crate::daw::{daw_project_to_kerf_project, load_daw_plugin, render_daw_project, DawProject};
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
 use crate::midi::MidiClip;
 use crate::plugin::{
@@ -221,6 +221,14 @@ pub enum AudioStudioRequest {
         out: String,
         #[serde(default)]
         stems_out: Option<String>,
+    },
+    /// Compile a [`DawProject`] directly into Kerf's unified `.kerf` timeline document (with
+    /// `tempo`, `bus`, `send`, `audio.midi`, `audio.sfx`, and `audio.plugin`), optionally writing
+    /// it to `out`.
+    ExportKerfProject {
+        project: DawProject,
+        #[serde(default, alias = "output_kerf")]
+        out: Option<String>,
     },
 }
 
@@ -641,6 +649,34 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 "max_pdc_latency_samples": mix.max_pdc_latency_samples,
                 "mix_fingerprint": mix.mix_fingerprint,
                 "tracks": mix.tracks,
+            }))
+        }
+        AudioStudioRequest::ExportKerfProject { project, out } => {
+            let (kerf_project, duration_sec) = daw_project_to_kerf_project(project, base_dir)?;
+            let doc = kerf_lang::print_document(
+                &kerf_project,
+                kerf_model::Catalog::builtin(),
+                kerf_lang::PrintOptions::default(),
+            );
+            let output_kerf = if let Some(raw_out) = out {
+                let out_path = resolve_path(base_dir, raw_out);
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("creating directory {}: {e}", parent.display()))?;
+                }
+                fs::write(&out_path, &doc)
+                    .map_err(|e| format!("writing {}: {e}", out_path.display()))?;
+                Some(out_path.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            Ok(json!({
+                "op": "export_kerf_project",
+                "output_kerf": output_kerf,
+                "duration_sec": duration_sec,
+                "kerf_doc": doc,
             }))
         }
     }

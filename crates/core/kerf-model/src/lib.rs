@@ -41,9 +41,9 @@ pub use merkle::{
     SequenceMerkle, TrackMerkle,
 };
 pub use model::{
-    track_role, Align, AudioInfo, Bus, Clip, ClipAt, Content, Effect, Marker, MarkerColor, Mask,
-    MaskMode, MaskShape, Media, OutlineKey, Params, Project, Retime, Sequence, Synced, Track,
-    TrackKind, Transition, VideoInfo, TRACK_ROLES,
+    track_role, Align, AudioInfo, AudioSend, Bus, Clip, ClipAt, Content, Effect, Marker,
+    MarkerColor, Mask, MaskMode, MaskShape, Media, OutlineKey, Params, Project, Retime, Sequence,
+    Synced, TempoPoint, TempoSpec, Track, TrackKind, Transition, VideoInfo, TRACK_ROLES,
 };
 pub use ops::{
     apply, BusChange, BusFx, ClipChange, Edge, MarkerChange, NewClip, Op, Rejected, Report,

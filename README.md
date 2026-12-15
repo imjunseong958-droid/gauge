@@ -1,36 +1,23 @@
 # Industrial Kerf
 
-> **Ultimate Goal — Infinite Physically Grounded Reality for Cinema & Physical AI**
+> **Ultimate Goal — Total Spacetime Sovereignty: A Unified Reality Simulation Space for Cinema, Sound, and Physical AI**
 >
-> Industrial Kerf combines a **high-precision, Houdini-grade deterministic 4D physics & procedural engine** with **open neural solver hooks** (so future learned physics solvers can accelerate simulation without breaking physical laws) and **open generative/diffusion model hooks** (so evolving video/image diffusion models deliver photorealistic appearance).
+> Industrial Kerf is **not a game engine**. Its goal is to build a **massive, physically grounded 4D simulation space that reproduces all of reality** through the convergence of a **strong deterministic physics engine + mathematical physics solvers + open diffusion/generative models** — a code- and mathematics-driven space where autonomous agents freely dominate and control 4D spacetime $(x, y, z, t)$ to both **direct film-grade cinema & music** and **train embodied robots from scratch**.
 >
-> Autonomous agents orchestrate everything at the right level of fidelity—fast timeline editing when full simulation isn't needed, full continuum/rigid/cloth/fluid physics when precision matters—to both **produce film-grade cinema** and **generate infinite, physically grounded, multi-AOV 4D training data for Physical AI, robotics, and embodied world models**.
+> Disciplines that traditionally looked separate — **non-linear timeline editing**, **Houdini-grade procedural 3D (SOP/VDB/Wrangle)**, **multi-physics simulation**, **sample-accurate audio/MIDI/CLAP production**, and **code-first authoring (`kpy`)** — converge here into **one single idea and one unified engine**: every 4D space, dynamical system, optical observation, and acoustic signal is governed by mathematics and physics on the same deterministic spacetime graph, with agent-friendly progressive disclosure (`kpy` + 3-tool MCP) so agents select only the capabilities they need without overflowing context windows.
 
-Industrial Kerf is a native, code-first, agent-driven 4D world, physics, and video engine built in Rust ([GPUI](https://www.gpui.rs) desktop UI, local `kerfd` daemon, and 3-tool MCP server).
+Industrial Kerf is a native, code-first, agent-driven 4D spacetime simulation, editing, 3D, and audio engine built in Rust ([GPUI](https://www.gpui.rs) desktop UI, local `kerfd` daemon, out-of-process `kerf-plugin-host`, and 3-tool MCP server).
 
 ## Architecture
 
-- **Frontend (`kpy` Python SDK + 3-tool MCP)**: Agents and scripts author
-  everything—timeline time-axis edits, Houdini-style procedural SOP/VDB/Wrangle
-  geometry (`kpy.Geo`), declarative DOP physics (`kpy.sim`: RBD Voronoi Fracture,
-  IPC cloth, Pyro/Smoke fluid, unified MLS-MPM/APIC liquid/elastic/snow, and
-  bi-level differentiable 4D inverse design), 3D/4D scenes (`Scene3D`, `World`),
-  custom kernels & `.cube` LUTs, Rust solvers (`kpy.solve`), and Posterior v2
-  (`.kpb2`)—in Python with the bundled [`kpy`](sdk/python/kpy) SDK, compiled
-  into atomic CAS-backed transactions.
-- **Declarative IR & Film Interchange (`project.kerf`, `.kerfpreset` v2, `.usda`, `.exr`, `.kvdb`, `kerfd`)**:
-  `kerfd` (started on demand, one per project) owns revisions, proposals, diffs,
-  and atomic undo. Projects are plain text for Git merging (`kerf new`, `kerf sync`),
-  and pure-Rust film interchange supports OpenUSD (`.usda` animated scenes),
-  ACEScg 32-bit multi-AOV OpenEXR (`.exr`), and lossless sparse $8^3$ volumetric
-  archives (`.kvdb`).
-- **Unified 4D Engine (Rust + WGSL/OpenCL/CPU)**: Compiles the full spacetime
-  worldsheet (cuts, transitions, speed ramps, rich-text `title@1`, 27 blend
-  modes, `aux` track mattes, 3D meshes, sparse `.kvdb`/`.usda` volumes with
-  exact Z-buffer occlusion, linear-light/ACEScg color, and Rust audio) with
-  Merkle-DAG incremental caching and open hooks for learned physics optimizers
-  (`kerf-oracle`) and external generative/neural renderers (`kerf-generate-api`).
-  FFmpeg/ffprobe are used as controlled sidecars for decode/encode/probe.
+One unified spacetime engine — zero bolted-on sub-engines — structured so capabilities are composed on demand:
+
+- **Agent-First Code Surface (`kpy` Python SDK + 3-Tool MCP)**: `kpy` exists so autonomous agents and engineers control the entire 4D spacetime directly in concise Python — timeline cuts & stratified time-warps (`Project`, `Sequence`), Houdini-style procedural SOP/VDB/Wrangle geometry (`kpy.Geo`), multi-physics & inverse design (`kpy.sim`), closed-loop robotics environments & domain randomization (`kpy.env`), procedural SFX (`kpy.sfx`), lazy music/MIDI/plugin production (`kpy.music` + Sound Atlas progressive disclosure), E-Graph differentiable kernels (`Kernel`, `Transition`), zero-model Rust solvers (`kpy.solve`), and Posterior v2 (`.kpb2`) diffusion packets — all compiling into atomic CAS-backed transactions.
+- **Single Declarative IR & Film/Robotics Interchange (`project.kerf`, `.kerfpreset`, `.kerfpatch`, `.mid`, `.usda`, `.exr`, `.kvdb`, `kerfd`)**: `kerfd` owns revisions, proposals, diffs, and atomic undo over a single Merkle-hashed project IR (`kerf-model`) on an exact integer `Flicks` ($705{,}600{,}000\text{ Hz}$) clock unifying video frames, physics substeps, robot control ticks, audio samples, and rational `TempoMap` beat morphisms. Heavy payloads (meshes, sparse $8^3$ volumes, MIDI clips, plugin state snapshots) bind cleanly as content-addressed sidecars, keeping Git diffs and agent context compact.
+- **Unified 4D Spacetime Engine (Rust + WGSL/OpenCL/CPU)**:
+  - **Physics & Multi-Physics Core (`kerf-sim` + `kerf-world` + `kerf-gpu`)**: Deterministic $SE(3)$ rigid bodies, Featherstone $O(n)$ ABA articulated robots (URDF/UsdSkel), Voronoi fracture + breakable XPBD glue, intersection-free IPC $C^2$ log-barrier + GPU graph-colored AVBD cloth, 1D Cosserat rods, GPU-resident fused G2P2G MLS-MPM/APIC continua (liquid/elastic/snow), Eulerian 3D MAC Pyro/Smoke fluid, and energy-preserving Port-Hamiltonian Dirac coupling — serving both single-world cinema ($B=1$) and closed-loop multimodal robot environments (RGB/Depth/Normals/Flow/IDs, LiDAR, 6-axis F/T, Tactile, IMU, Modal Foley).
+  - **Unified Streaming Audio/MIDI DAG (`kerf-audio` + `kerf-plugin-host`)**: Sharp sound boundary inside **one** sample-accurate DAG mixer with aux sends and topological longest-path PDC — **procedural SFX and physics-synchronized modal foley** are synthesized natively in Rust (`audio.sfx`, `audio.foley`), while **external virtual instruments and effects (CLAP 1.2 / VST3 / NKS via SHM-v2 worker pool + `.kerfpatch` vaults + Sound Atlas)** power music (`audio.midi`, `audio.plugin`) directly on the shared timeline alongside decoded media, live playback, render, and audio-reactive visuals.
+  - **Unified Optics, Kernels & Open Neural/Diffusion Oracles (`kerf-compose` + `kerf-kernel` + `kerf-oracle` + `kerf-render`)**: Compiles the spacetime worldsheet once (`CompiledWorldsheet`) with 2D/4D DoD/RoI pruning, E-Graph-fused differentiable kernels across `Image`, `Surface`, `Geometry`, `Audio`, and `Field` domains, linear ACEScg multi-AOV rendering (`.exr`), and open Lyapunov/epistemic-guarded hooks for neural physics optimizers (`PhysicsOptimizer`), generative video/appearance diffusion (`PosteriorOracle` / `.kpb2`), and spatial/sketch acoustics (`AudioOracle`, `MusicSketchOracle`). FFmpeg/ffprobe act only as controlled sidecars for decode/encode/probe.
 
 ## Build and run
 

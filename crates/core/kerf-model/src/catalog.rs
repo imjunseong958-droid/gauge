@@ -1024,6 +1024,118 @@ fn builtin_catalog() -> Catalog {
         )
         .param(P::number("mix", 0.3).range(0.0, 1.0)),
         FxDef::new(
+            "audio.plugin",
+            FxKind::Effect,
+            Domain::Audio,
+            "Built-in or external CLAP/VST3/NKS plugin audio effect with automatic sample-accurate PDC.",
+        )
+        .category("Audio")
+        .param(
+            P::text("plugin", "builtin.reverb")
+                .doc("Built-in (`builtin.*`) or external CLAP/VST3/NKS plugin ID."),
+        )
+        .param(
+            P::file("patch", &["kerfpatch"])
+                .doc("Optional `.kerfpatch` snapshot sidecar restoring opaque plugin state."),
+        )
+        .param(
+            P::text("params", "")
+                .doc("Optional comma-separated normalized parameter overrides (`0..1`)."),
+        )
+        .param(
+            P::text("macros", "")
+                .doc("Optional comma-separated Stiff Macro deltas applied around the patch."),
+        )
+        .param(P::text("host", "").doc("Optional out-of-process `kerf-plugin-host` command."))
+        .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
+        FxDef::new(
+            "audio.midi",
+            FxKind::Generator,
+            Domain::Audio,
+            "MIDI instrument clip driven by a built-in synth or external CLAP/VST3/NKS plugin directly on the timeline.",
+        )
+        .category("Audio")
+        .param(
+            P::text("plugin", "builtin.analog_poly")
+                .doc("Built-in (`builtin.*`) or external CLAP/VST3/NKS instrument plugin ID."),
+        )
+        .param(
+            P::file("patch", &["kerfpatch"])
+                .doc("Optional `.kerfpatch` snapshot sidecar."),
+        )
+        .param(
+            P::file("file", &["mid", "midi", "json"])
+                .doc("Optional Standard MIDI File (`.mid`) or `MidiClip` JSON sidecar."),
+        )
+        .param(
+            P::text("notes", "")
+                .doc("Optional inline `MidiClip` JSON for self-contained musical patterns."),
+        )
+        .param(
+            P::number("bpm", 120.0)
+                .range(10.0, 960.0)
+                .doc("Fallback BPM when neither sequence tempo nor MIDI clip specifies tempo."),
+        )
+        .param(
+            P::number("start_beat", 0.0)
+                .range(0.0, 1_000_000.0)
+                .doc("Musical beat offset inside the sequence's tempo map."),
+        )
+        .param(P::text("params", "").doc("Optional comma-separated normalized parameter values."))
+        .param(P::text("macros", "").doc("Optional comma-separated Stiff Macro deltas."))
+        .param(P::text("host", "").doc("Optional out-of-process `kerf-plugin-host` command."))
+        .param(
+            P::number("tail_s", 0.75)
+                .range(0.0, 60.0)
+                .unit("s")
+                .doc("Extra release/reverb tail rendered after the last MIDI note."),
+        ),
+        FxDef::new(
+            "audio.sfx",
+            FxKind::Generator,
+            Domain::Audio,
+            "Always-on in-engine procedural SFX & transition synthesis (impact, whoosh, riser, downlifter, fire, wind).",
+        )
+        .category("Audio")
+        .param(P::choice(
+            "kind",
+            &[
+                "impact",
+                "whoosh",
+                "riser",
+                "downlifter",
+                "fire",
+                "wind",
+                "custom",
+            ],
+        ))
+        .param(
+            P::text("events", "")
+                .doc("Optional inline JSON array of `SfxEvent` specs (takes precedence when non-empty)."),
+        )
+        .param(P::file("file", &["json"]).doc("Optional `SfxEvent` JSON sidecar."))
+        .param(P::choice(
+            "material",
+            &["concrete", "metal", "wood", "glass", "ceramic"],
+        ))
+        .param(P::number("intensity", 0.8).range(0.0, 10.0))
+        .param(P::number("pitch_hz", 220.0).range(20.0, 12000.0).unit("Hz"))
+        .param(P::number("seed", 1.0)),
+        FxDef::new(
+            "audio.foley",
+            FxKind::Generator,
+            Domain::Audio,
+            "Physics-synchronized 48 kHz stereo modal foley driven by rigid/fracture/robot contact streams.",
+        )
+        .category("Audio")
+        .param(P::text("events", "").doc("Inline JSON array of `FoleyEvent` records."))
+        .param(P::file("file", &["json"]).doc("Optional physics `FoleyEvent` JSON sidecar."))
+        .param(P::choice(
+            "material",
+            &["concrete", "metal", "wood", "glass", "ceramic"],
+        ))
+        .param(P::number("scale", 1.0).range(0.0, 10.0)),
+        FxDef::new(
             "crossfade",
             FxKind::Transition,
             Domain::Audio,

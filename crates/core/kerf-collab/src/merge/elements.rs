@@ -215,6 +215,7 @@ impl Flat {
                 markers: Vec::new(),
                 world: sequence.world.clone(),
                 warp: sequence.warp.clone(),
+                tempo: sequence.tempo.clone(),
                 ..*sequence
             };
             flat.sequences.push((id.clone(), head));
@@ -301,9 +302,13 @@ pub(super) fn track_head(track: &Track) -> Track {
         enabled: track.enabled,
         locked: track.locked,
         muted: track.muted,
+        solo: track.solo,
         role: track.role.clone(),
         sync_locked: track.sync_locked,
         bus: track.bus.clone(),
+        sends: track.sends.clone(),
+        params: track.params.clone(),
+        effects: track.effects.clone(),
         ..Track::new(track.id.clone(), track.kind)
     }
 }

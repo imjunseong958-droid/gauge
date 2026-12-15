@@ -652,6 +652,15 @@ class DawProject:
             spec["duration_beats"] = float(self.duration_beats)
         return spec
 
+    def export_kerf(
+        self,
+        out: str | Path | None = None,
+        *,
+        base_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Export this arrangement directly as an editable canonical `.kerf` timeline."""
+        return export_kerf_project(self, out=out, base_dir=base_dir)
+
 
 def index_atlas(
     out: str | Path,
@@ -755,4 +764,20 @@ def render_arrangement(
     }
     if stems_out is not None:
         payload["stems_out"] = str(stems_out)
+    return _run_audio_json(payload, base_dir=base_dir)
+
+
+def export_kerf_project(
+    project: DawProject | dict[str, Any],
+    out: str | Path | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Convert a DAW arrangement into a canonical unified `.kerf` timeline (with tempo, buses, sends, and MIDI/SFX/Foley/Plugin bindings)."""
+    payload: dict[str, Any] = {
+        "op": "export_kerf_project",
+        "project": project.to_spec() if isinstance(project, DawProject) else dict(project),
+    }
+    if out is not None:
+        payload["out"] = str(out)
     return _run_audio_json(payload, base_dir=base_dir)

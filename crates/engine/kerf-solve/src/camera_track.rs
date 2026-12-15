@@ -1914,6 +1914,7 @@ pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
         markers: Vec::new(),
         world: None,
         warp: None,
+        tempo: None,
     };
 
     Ok(Project {

@@ -105,6 +105,8 @@ class SimReport:
     volume_stats: dict[str, Any] | None = None
     gpu_accelerated: bool = False
     momentum_residual: float | None = None
+    energy_balance_residual: float | None = None
+    dissipated_energy: float | None = None
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> SimReport:
@@ -127,6 +129,8 @@ class SimReport:
         exr_bytes = data.get("exr_bytes")
         active_blocks = data.get("active_volume_blocks")
         mom_res = data.get("momentum_residual")
+        en_res = data.get("energy_balance_residual")
+        diss_en = data.get("dissipated_energy")
         return cls(
             solver=str(data.get("solver", "")),
             frames=int(data.get("frames", 0)),
@@ -148,6 +152,8 @@ class SimReport:
             volume_stats=data.get("volume_stats"),
             gpu_accelerated=bool(data.get("gpu_accelerated", False)),
             momentum_residual=float(mom_res) if mom_res is not None else None,
+            energy_balance_residual=float(en_res) if en_res is not None else None,
+            dissipated_energy=float(diss_en) if diss_en is not None else None,
         )
 
 
@@ -247,6 +253,8 @@ def build_ipc_request(
     d_hat: float = 0.04,
     kappa: float = 500.0,
     enable_self_collision: bool = True,
+    use_gpu_vbd: bool = False,
+    vbd_iterations: int = 12,
     pinned_vertices: Sequence[int] = (),
     obstacles: Sequence[IpcPlane | IpcSphere] = (),
     usd_out: str | Path | None = None,
@@ -268,6 +276,8 @@ def build_ipc_request(
         "d_hat": float(d_hat),
         "kappa": float(kappa),
         "enable_self_collision": bool(enable_self_collision),
+        "use_gpu_vbd": bool(use_gpu_vbd),
+        "vbd_iterations": int(vbd_iterations),
         "pinned_vertices": [int(i) for i in pinned_vertices],
         "obstacles": [o.to_spec() for o in obstacles],
     }
@@ -291,6 +301,8 @@ def simulate_ipc(
     d_hat: float = 0.04,
     kappa: float = 500.0,
     enable_self_collision: bool = True,
+    use_gpu_vbd: bool = False,
+    vbd_iterations: int = 12,
     pinned_vertices: Sequence[int] = (),
     obstacles: Sequence[IpcPlane | IpcSphere] = (),
     usd_out: str | Path | None = None,
@@ -309,6 +321,8 @@ def simulate_ipc(
         d_hat=d_hat,
         kappa=kappa,
         enable_self_collision=enable_self_collision,
+        use_gpu_vbd=use_gpu_vbd,
+        vbd_iterations=vbd_iterations,
         pinned_vertices=pinned_vertices,
         obstacles=obstacles,
         usd_out=usd_out,
@@ -501,13 +515,20 @@ class InversePhysics:
     gravity: Vec3 = (0.0, -9.81, 0.0)
     anchor_stiffness: float = 50.0
     edge_stiffness: float = 15.0
+    stretch_stiffness: float = 0.0
+    bending_stiffness: float = 0.0
 
     def to_spec(self) -> dict[str, Any]:
-        return {
+        spec: dict[str, Any] = {
             "gravity": _vec3(self.gravity),
             "anchor_stiffness": float(self.anchor_stiffness),
             "edge_stiffness": float(self.edge_stiffness),
         }
+        if self.stretch_stiffness > 0.0:
+            spec["stretch_stiffness"] = float(self.stretch_stiffness)
+        if self.bending_stiffness > 0.0:
+            spec["bending_stiffness"] = float(self.bending_stiffness)
+        return spec
 
 
 @dataclass(frozen=True)
@@ -1189,6 +1210,148 @@ def simulate_coupled(
     )
     with tempfile.TemporaryDirectory(prefix="kerf_coupled_") as tmp_s:
         spec_path = Path(tmp_s) / "coupled.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return SimReport.from_json(_run_scene_json(spec_path, "sim"))
+
+
+@dataclass(frozen=True)
+class PhsBody:
+    """Translational rigid body participating in an energy-preserving Port-Hamiltonian world."""
+
+    position: Vec3
+    velocity: Vec3 = (0.0, 0.0, 0.0)
+    mass: float = 1.0
+    damping: float = 0.0
+    name: str = ""
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "name": str(self.name),
+            "position": _vec3(self.position),
+            "velocity": _vec3(self.velocity),
+            "mass": float(self.mass),
+            "damping": float(self.damping),
+        }
+
+
+@dataclass(frozen=True)
+class PhsPort:
+    """Power-conserving skew-symmetric Dirac coupling port between rigid bodies and/or surface vertices."""
+
+    a_kind: str
+    a_index: int
+    b_kind: str
+    b_index: int
+    stiffness: float = 200.0
+    damping: float = 0.0
+    rest_offset: Vec3 | None = None
+
+    @classmethod
+    def body_to_surface(
+        cls,
+        body_index: int,
+        vertex_index: int,
+        *,
+        stiffness: float = 200.0,
+        damping: float = 0.0,
+        rest_offset: Vec3 | None = None,
+    ) -> PhsPort:
+        return cls(
+            a_kind="rigid_body",
+            a_index=int(body_index),
+            b_kind="surface_vertex",
+            b_index=int(vertex_index),
+            stiffness=float(stiffness),
+            damping=float(damping),
+            rest_offset=rest_offset,
+        )
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "a": {"kind": str(self.a_kind), "index": int(self.a_index)},
+            "b": {"kind": str(self.b_kind), "index": int(self.b_index)},
+            "stiffness": float(self.stiffness),
+            "damping": float(self.damping),
+        }
+        if self.rest_offset is not None:
+            spec["rest_offset"] = _vec3(self.rest_offset)
+        return spec
+
+
+def build_port_hamiltonian_request(
+    geo: Geo,
+    *,
+    bodies: Sequence[PhsBody] = (),
+    ports: Sequence[PhsPort] = (),
+    stretch_stiffness: float = 12.0,
+    bending_stiffness: float = 0.25,
+    surface_damping: float = 0.0,
+    pinned_vertices: Sequence[int] = (),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 4,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    usd_out: str | Path | None = None,
+    name: str = "phs_sim",
+) -> dict[str, Any]:
+    """Compile a declarative energy-preserving Port-Hamiltonian (`solver: "port_hamiltonian"`) DOP spec."""
+    req: dict[str, Any] = {
+        "op": "sim",
+        "solver": "port_hamiltonian",
+        "name": str(name),
+        "graph": geo.to_graph_spec(),
+        "bodies": [b.to_spec() for b in bodies],
+        "ports": [p.to_spec() for p in ports],
+        "stretch_stiffness": float(stretch_stiffness),
+        "bending_stiffness": float(bending_stiffness),
+        "surface_damping": float(surface_damping),
+        "pinned_vertices": [int(i) for i in pinned_vertices],
+        "frames": int(frames),
+        "fps": float(fps),
+        "substeps": int(substeps),
+        "gravity": _vec3(gravity),
+    }
+    if usd_out is not None:
+        u_path = Path(usd_out).resolve()
+        u_path.parent.mkdir(parents=True, exist_ok=True)
+        req["usd_out"] = str(u_path)
+    return req
+
+
+def simulate_port_hamiltonian(
+    geo: Geo,
+    *,
+    bodies: Sequence[PhsBody] = (),
+    ports: Sequence[PhsPort] = (),
+    stretch_stiffness: float = 12.0,
+    bending_stiffness: float = 0.25,
+    surface_damping: float = 0.0,
+    pinned_vertices: Sequence[int] = (),
+    frames: int = 24,
+    fps: float = 24.0,
+    substeps: int = 4,
+    gravity: Vec3 = (0.0, -9.81, 0.0),
+    usd_out: str | Path | None = None,
+    name: str = "phs_sim",
+) -> SimReport:
+    """Run an energy-preserving Port-Hamiltonian multiphysics solve with exact discrete energy-balance reporting."""
+    req = build_port_hamiltonian_request(
+        geo,
+        bodies=bodies,
+        ports=ports,
+        stretch_stiffness=stretch_stiffness,
+        bending_stiffness=bending_stiffness,
+        surface_damping=surface_damping,
+        pinned_vertices=pinned_vertices,
+        frames=frames,
+        fps=fps,
+        substeps=substeps,
+        gravity=gravity,
+        usd_out=usd_out,
+        name=name,
+    )
+    with tempfile.TemporaryDirectory(prefix="kerf_phs_") as tmp_s:
+        spec_path = Path(tmp_s) / "phs.json"
         spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
         return SimReport.from_json(_run_scene_json(spec_path, "sim"))
 

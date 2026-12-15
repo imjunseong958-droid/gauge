@@ -104,3 +104,6 @@ def test_daw_arrangement_and_path_absolutization() -> None:
     assert resolved["out"] == "/tmp/work/mix/master.wav"
     assert resolved["stems_out"] == "/tmp/work/mix/stems"
     assert resolved["index_path"] == "/tmp/work/atlas.json"
+    assert "export_kerf_project" not in kpy.__all__
+    assert callable(music.export_kerf_project)
+    assert callable(proj.export_kerf)

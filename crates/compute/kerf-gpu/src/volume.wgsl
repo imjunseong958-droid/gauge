@@ -51,6 +51,7 @@ struct VolumeUniforms {
 @group(0) @binding(4) var<storage, read> temp_blocks: array<f32>;
 @group(0) @binding(5) var<storage, read_write> out_rgba: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> out_depth: array<f32>;
+@group(0) @binding(7) var<storage, read_write> out_aov: array<vec4<f32>>;
 
 const EMPTY_BLOCK: u32 = 0xffffffffu;
 const DEPTH_INF: f32 = 1e30;
@@ -232,6 +233,18 @@ fn blackbody_linear_rec709(kelvin: f32, threshold_kelvin: f32, scale: f32) -> ve
     return vec3<f32>(lr * gain, lg * gain, lb * gain);
 }
 
+// Academy AP1/D60 Bradford-adapted linear Rec.709 -> ACEScg matrix matching `kerf_color::spaces::gamut_matrix`.
+fn rec709_to_acescg(c: vec3<f32>) -> vec3<f32> {
+    return max(
+        vec3<f32>(
+            0.6130974 * c.x + 0.3395231 * c.y + 0.0473795 * c.z,
+            0.0701937 * c.x + 0.9163539 * c.y + 0.0134524 * c.z,
+            0.0206156 * c.x + 0.1095698 * c.y + 0.8698146 * c.z,
+        ),
+        vec3<f32>(0.0, 0.0, 0.0),
+    );
+}
+
 fn safe_inv(v: f32) -> f32 {
     if abs(v) > 1e-8 {
         return 1.0 / v;
@@ -247,6 +260,9 @@ fn shadow_transmittance(
     bmax: vec3<f32>,
     extinction: f32,
 ) -> f32 {
+    if u.flags.z == 0u {
+        return 1.0;
+    }
     let hit = intersect_aabb(start, inv_light, bmin, bmax);
     if hit.y <= hit.x {
         return 1.0;
@@ -255,7 +271,7 @@ fn shadow_transmittance(
     if dist <= 1e-5 {
         return 1.0;
     }
-    let steps = max(u.flags.z, 1u);
+    let steps = u.flags.z;
     let dt = dist / f32(steps);
     var od = 0.0;
     for (var s = 0u; s < steps; s++) {
@@ -280,8 +296,12 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let idx = gid.y * w + gid.x;
+    let shade_mode = u.flags.y;
     out_rgba[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     out_depth[idx] = DEPTH_INF;
+    if shade_mode == 3u {
+        out_aov[idx] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
 
     let sx = f32(gid.x) + 0.5 - u.cam_right_cx.w;
     let sy = f32(gid.y) + 0.5 - u.cam_down_cy.w;
@@ -365,12 +385,15 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
     let phase = henyey_greenstein(dot(dir_vol, light_dir), u.w2v_row2.w);
     let micro_step = u.w2v_row0.w;
     let extinction = u.w2v_row1.w;
-    let shade_mode = u.flags.y;
 
     var transmittance = 1.0;
     var rad = vec3<f32>(0.0, 0.0, 0.0);
     var weighted_t = 0.0;
     var weight_sum = 0.0;
+    var scatter_weighted_t = 0.0;
+    var scatter_weight_sum = 0.0;
+    var integrated_density = 0.0;
+    var integrated_emission = 0.0;
     var t_cur = t_start;
 
     for (var dda_it = 0u; dda_it < 512u; dda_it++) {
@@ -405,18 +428,28 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var emit = vec3<f32>(0.0, 0.0, 0.0);
                 if active_temp {
                     emit = blackbody_linear_rec709(sample_temp(pos), u.ambient_t0.w, u.key_color.w);
+                    if shade_mode == 3u {
+                        emit = rec709_to_acescg(emit);
+                    }
                 }
                 if rho > 1e-5 || emit.x > 0.0 || emit.y > 0.0 || emit.z > 0.0 {
                     let step_t = exp(-rho * extinction * seg);
                     let absorbed = 1.0 - step_t;
                     let sw = transmittance * absorbed;
-                    if shade_mode == 0u {
+                    if shade_mode == 0u || shade_mode == 3u {
                         var sh = 1.0;
                         if rho > 1e-5 {
                             sh = shadow_transmittance(pos, light_dir, inv_light, bmin, bmax, extinction);
                         }
                         let li = u.key_color.xyz * (sh * phase) + u.ambient_t0.xyz;
                         rad += u.albedo.xyz * li * sw + emit * (transmittance * seg);
+                    }
+                    if shade_mode == 3u {
+                        let emit_lum = 0.2722287 * emit.x + 0.6740818 * emit.y + 0.0536895 * emit.z;
+                        integrated_emission += transmittance * emit_lum * seg;
+                        integrated_density += rho * seg;
+                        scatter_weighted_t += sw * tm;
+                        scatter_weight_sum += sw;
                     }
                     let w_hit = sw + (emit.x + emit.y + emit.z) * 0.1 * seg;
                     weighted_t += w_hit * tm;
@@ -441,6 +474,14 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let alpha = clamp(1.0 - transmittance, 0.0, 1.0);
+    if shade_mode == 3u {
+        let ray_depth = select(0.0, scatter_weighted_t / scatter_weight_sum, scatter_weight_sum > 1e-6);
+        out_rgba[idx] = vec4<f32>(rad.x, rad.y, rad.z, alpha);
+        out_depth[idx] = select(DEPTH_INF, ray_depth, scatter_weight_sum > 1e-6);
+        out_aov[idx] = vec4<f32>(ray_depth, integrated_density, integrated_emission, 0.0);
+        return;
+    }
+
     let has_emit = rad.x > 1e-4 || rad.y > 1e-4 || rad.z > 1e-4;
     if alpha <= 1e-3 && !has_emit {
         return;

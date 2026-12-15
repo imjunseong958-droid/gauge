@@ -34,6 +34,7 @@ pub mod plugin_bridge;
 mod program;
 pub mod sfx;
 mod source;
+pub mod spatial_oracle;
 mod stretch;
 pub mod studio;
 
@@ -50,8 +51,8 @@ pub use atlas_db::{
     IndexedSoundRecord, SoundAtlasIndex,
 };
 pub use daw::{
-    load_daw_plugin, render_daw_project, BusSend, DawBus, DawMixResult, DawProject, DawTrack,
-    DawTrackSource, PlacedMidiClip, TrackMixSummary,
+    daw_project_to_kerf_project, load_daw_plugin, render_daw_project, BusSend, DawBus,
+    DawMixResult, DawProject, DawTrack, DawTrackSource, PlacedMidiClip, TrackMixSummary,
 };
 pub use foley::{
     encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
@@ -78,6 +79,7 @@ pub use plugin_bridge::{
 pub use program::{PlanError, Program};
 pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 pub use source::{Decoded, Library, Reader};
+pub use spatial_oracle::SpatialFoleyAudioOracle;
 pub use studio::{run_studio_request, AudioStudioRequest, ContactSheetCandidateSpec, FxStageSpec};
 
 use kerf_model::time::FLICKS_PER_SECOND;

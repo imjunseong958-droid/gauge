@@ -214,6 +214,7 @@ pub(super) fn merge_sequence(
         // (`worlds::merge_worlds`).
         world: ours.world.clone(),
         warp: pick("warp", &base.warp, &ours.warp, &theirs.warp, clashes),
+        tempo: pick("tempo", &base.tempo, &ours.tempo, &theirs.tempo, clashes),
         tracks: Vec::new(),
         markers: Vec::new(),
     }
@@ -244,7 +245,23 @@ pub(super) fn merge_track(
             clashes,
         ),
         muted: pick("muted", &base.muted, &ours.muted, &theirs.muted, clashes),
+        solo: pick("solo", &base.solo, &ours.solo, &theirs.solo, clashes),
         bus: pick("bus", &base.bus, &ours.bus, &theirs.bus, clashes),
+        sends: pick("sends", &base.sends, &ours.sends, &theirs.sends, clashes),
+        params: pick(
+            "params",
+            &base.params,
+            &ours.params,
+            &theirs.params,
+            clashes,
+        ),
+        effects: pick(
+            "effects",
+            &base.effects,
+            &ours.effects,
+            &theirs.effects,
+            clashes,
+        ),
         role: pick("role", &base.role, &ours.role, &theirs.role, clashes),
         sync_locked: pick(
             "sync lock",

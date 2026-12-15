@@ -472,6 +472,9 @@ mod tests {
             sensors: SensorSuiteSpec::default(),
             record_foley: false,
             foley_material: "concrete".into(),
+            mpm: None,
+            fluid: None,
+            rods: Vec::new(),
         };
 
         let mut env = SimEnv::new(spec).unwrap();

@@ -99,10 +99,17 @@ impl Processor for Echo {
     }
 
     fn run(&mut self, frames: &mut [f32]) {
-        if self.taps.is_empty() {
+        let size = self.history.len();
+        if size == 0 {
             return;
         }
-        let size = self.history.len();
+        if self.taps.is_empty() {
+            for frame in frames.as_chunks::<2>().0 {
+                self.history[self.at] = *frame;
+                self.at = (self.at + 1) % size;
+            }
+            return;
+        }
         for frame in frames.as_chunks_mut::<2>().0 {
             let input = *frame;
             for channel in 0..2 {

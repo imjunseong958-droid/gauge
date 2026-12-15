@@ -255,6 +255,7 @@ enum CliCodec {
 
 fn main() -> Result<()> {
     kerf_engine::process::sidecar::forward_termination_signals();
+    kerf_engine::init_unified_backends();
     let done = run(Cli::parse());
     // A command that drew frames may have had the GPU brought up on a thread of its own.
     kerf_engine::render::settle_gpu("kerf-engine");

@@ -42,7 +42,10 @@ pub use physics::{
     EnergyEvaluation, LbfgsPhysicsOptimizer, MonotoneGuardedOptimizer, OptimizeConfig,
     OptimizeOutcome, PhysicsOptimizer, VariationalEnergy, VariationalState,
 };
-pub use registry::{OracleManifest, OracleRegistry};
+pub use registry::{
+    global_oracle_registry, register_global_oracle_registry,
+    register_global_oracle_registry_if_unset, OracleManifest, OracleRegistry,
+};
 #[cfg(feature = "render")]
 pub use render::{
     stream_clock, GeneratorRenderOracle, PosteriorOracle, PosteriorSession, RenderOracle, SlabPut,

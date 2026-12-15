@@ -138,11 +138,12 @@ pub use serve::{hello, serve, serve_stdio, Ended};
 pub use standalone::{
     about, commands_catalog, commands_resolve_typed, commands_run, commands_states,
     commands_states_typed, crash_install, crash_reports, ffmpeg_bin, forward_termination_signals,
-    keychain_off, preset_inspect, project_inspect, secret, secret_delete, secret_get, secret_set,
-    serve_mcp, update_can_self_update, update_check, update_check_with_etag,
-    update_download_and_verify, update_install_kind, update_stage_and_install, About, CheckOutcome,
-    CommandContext, CommandProposalState, CrashReport, CrashReports, DownloadProgress,
-    DownloadedUpdate, InstallKind, ReleaseAsset, UpdateCheck, UpdateRelease, REPOSITORY,
+    init_unified_backends, keychain_off, preset_inspect, project_inspect, secret, secret_delete,
+    secret_get, secret_set, serve_mcp, update_can_self_update, update_check,
+    update_check_with_etag, update_download_and_verify, update_install_kind,
+    update_stage_and_install, About, CheckOutcome, CommandContext, CommandProposalState,
+    CrashReport, CrashReports, DownloadProgress, DownloadedUpdate, InstallKind, ReleaseAsset,
+    UpdateCheck, UpdateRelease, REPOSITORY,
 };
 pub use tasks::{CheckedFile, PresetCheck, ProjectInfo, Task, TaskDone, TaskStatus};
 pub use wake::Wake;

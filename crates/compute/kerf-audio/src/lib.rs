@@ -80,7 +80,10 @@ pub use plugin_bridge::{
     SubprocessPluginBridge, PLUGIN_HOST_ENV,
 };
 pub use program::{PhysicsFoleyProvider, PlanError, Program};
-pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
+pub use sfx::{
+    decode_wav_pcm16_stereo, decode_wav_pcm16_stereo_48k, resample_stereo_to_48k, synthesize_sfx,
+    SfxEvent,
+};
 pub use source::{Decoded, Library, Reader};
 pub use spatial::{
     AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,

@@ -14,6 +14,7 @@ kerf-lang = { path = "../../core/kerf-lang" }
 kerf-model = { path = "../../core/kerf-model" }
 kerf-oracle = { path = "../../core/kerf-oracle" }
 kerf-sidecar = { path = "../../core/kerf-sidecar" }
+log.workspace = true
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

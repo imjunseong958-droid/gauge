@@ -875,6 +875,48 @@ pub fn decode_wav_pcm16_stereo(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> 
     Ok((sample_rate, out))
 }
 
+/// Resample interleaved stereo PCM from `src_rate` to `RATE` (48 kHz) via Catmull–Rom cubic
+/// interpolation. Returns the buffer unchanged when `src_rate == RATE`.
+pub fn resample_stereo_to_48k(src_rate: u32, pcm: Vec<f32>) -> Vec<f32> {
+    if src_rate == 0 || src_rate == RATE || pcm.len() < 4 {
+        return pcm;
+    }
+    let src_frames = pcm.len() / CHANNELS;
+    let dst_frames = ((src_frames as f64) * f64::from(RATE) / f64::from(src_rate))
+        .round()
+        .max(1.0) as usize;
+    let ratio = f64::from(src_rate) / f64::from(RATE);
+    let mut out = Vec::with_capacity(dst_frames * CHANNELS);
+    let sample_at = |frame: isize, ch: usize| -> f64 {
+        let clamped = frame.clamp(0, (src_frames - 1) as isize) as usize;
+        f64::from(pcm[clamped * CHANNELS + ch])
+    };
+    for i in 0..dst_frames {
+        let pos = i as f64 * ratio;
+        let idx = pos.floor() as isize;
+        let frac = pos - (idx as f64);
+        for ch in 0..CHANNELS {
+            let ym1 = sample_at(idx - 1, ch);
+            let y0 = sample_at(idx, ch);
+            let y1 = sample_at(idx + 1, ch);
+            let y2 = sample_at(idx + 2, ch);
+            let c0 = y0;
+            let c1 = 0.5 * (y1 - ym1);
+            let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+            let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+            let v = ((c3 * frac + c2) * frac + c1) * frac + c0;
+            out.push(v.clamp(-1.0, 1.0) as f32);
+        }
+    }
+    out
+}
+
+/// Decode a 16-bit PCM WAV file into interleaved stereo f32 resampled to Kerf's 48 kHz [`RATE`].
+pub fn decode_wav_pcm16_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    let (sr, pcm) = decode_wav_pcm16_stereo(bytes)?;
+    Ok(resample_stereo_to_48k(sr, pcm))
+}
+
 #[inline]
 fn edge_envelope(s: usize, n: usize, fade: usize) -> f64 {
     if s < fade {

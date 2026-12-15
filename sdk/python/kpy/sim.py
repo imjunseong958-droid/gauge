@@ -1075,6 +1075,25 @@ class CoupledSolid:
         )
 
     @classmethod
+    def capsule(
+        cls,
+        radius: float,
+        length: float,
+        *,
+        position: Vec3 = (0.0, 0.0, 0.0),
+        mass: float = 1.0,
+        kinematic: bool = False,
+        name: str = "",
+    ) -> CoupledSolid:
+        return cls(
+            shape={"kind": "capsule", "radius": float(radius), "length": float(length)},
+            position=position,
+            mass=mass,
+            kinematic=kinematic,
+            name=name,
+        )
+
+    @classmethod
     def cup(
         cls,
         *,

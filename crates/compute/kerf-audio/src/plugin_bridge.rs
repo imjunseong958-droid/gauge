@@ -558,6 +558,10 @@ impl PluginInstance for SubprocessPluginBridge {
         self.last_state_chunk.clone().unwrap_or_default()
     }
 
+    fn refresh_state_chunk(&mut self) -> Result<Vec<u8>, String> {
+        self.fetch_state_chunk()
+    }
+
     fn set_state_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
         let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
         self.send_json(&json!({
@@ -712,6 +716,11 @@ impl PluginWorkerPool {
         if worker.has_crashed() {
             return;
         }
+        let defaults: Vec<f32> = worker.desc.params.iter().map(|p| p.default).collect();
+        if !defaults.is_empty() {
+            worker.set_all_params(&defaults);
+        }
+        worker.last_state_chunk = None;
         worker.reset();
         if worker.has_crashed() {
             return;
@@ -788,6 +797,12 @@ impl PluginInstance for PooledPluginInstance {
             .as_ref()
             .expect("active worker")
             .get_state_chunk()
+    }
+    fn refresh_state_chunk(&mut self) -> Result<Vec<u8>, String> {
+        self.inner
+            .as_mut()
+            .expect("active worker")
+            .refresh_state_chunk()
     }
     fn set_state_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
         self.inner

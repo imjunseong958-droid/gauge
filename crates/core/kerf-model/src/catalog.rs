@@ -1031,7 +1031,7 @@ fn builtin_catalog() -> Catalog {
         )
         .category("Audio")
         .param(
-            P::text("plugin", "builtin.reverb")
+            P::text("plugin", "builtin.tape_channel")
                 .doc("Built-in (`builtin.*`) or external CLAP/VST3/NKS plugin ID."),
         )
         .param(

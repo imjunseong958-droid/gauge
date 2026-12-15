@@ -48,27 +48,27 @@ pub use render::encoder::{
     EncoderCapability, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions, VideoCodec,
 };
 
-/// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid)
-/// and AOV rendering backends into `kerf-world::backend` so every CLI, worker, and `SimEnv`
-/// entry point shares one unified GPU-accelerated spacetime runtime.
+/// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid),
+/// AOV rendering backends, and the default zero-model + 4D spatial audio [`kerf_oracle::OracleRegistry`]
+/// so every CLI, worker, MCP, editor, and `SimEnv` entry point shares ONE unified runtime.
 pub fn init_unified_backends() {
     kerf_world::backend::register_sim_gpu_backend(kerf_compose::sim_gpu::wgpu_sim_backend());
     kerf_world::backend::register_aov_render_backend(
         kerf_compose::sim_gpu::wgpu_aov_render_backend(),
     );
-    // Maintain legacy function-pointer hooks for any direct callers during migration.
-    kerf_world::sim_graph::register_sim_gpu_hooks(kerf_world::sim_graph::SimGpuHooks {
-        step_mpm: kerf_compose::sim_gpu::step_mpm_solver_gpu,
-        step_fluid: kerf_compose::sim_gpu::step_fluid_grid_gpu,
-    });
+    kerf_oracle::register_global_oracle_registry_if_unset(default_oracle_registry);
 }
 
 /// Construct the default unified [`kerf_oracle::OracleRegistry`] wired with deterministic
-/// zero-model physics optimization and [`kerf_audio::SpatialFoleyAudioOracle`] 4D spatial acoustics.
+/// zero-model L-BFGS physics optimization and [`kerf_audio::SpatialFoleyAudioOracle`] 4D spatial acoustics.
 pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {
-    kerf_oracle::OracleRegistry::zero_model().with_audio(std::sync::Arc::new(
-        kerf_audio::SpatialFoleyAudioOracle::new(),
-    ))
+    kerf_oracle::OracleRegistry::zero_model()
+        .with_physics(std::sync::Arc::new(
+            kerf_oracle::LbfgsPhysicsOptimizer::default(),
+        ))
+        .with_audio(std::sync::Arc::new(
+            kerf_audio::SpatialFoleyAudioOracle::new(),
+        ))
 }
 
 /// Backward-compatible alias for [`init_unified_backends`].

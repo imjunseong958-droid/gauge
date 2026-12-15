@@ -1518,9 +1518,12 @@ impl SequenceAcousticScene {
                 kerf_sim::Collider::TriangleMesh(mesh_col) => {
                     for tri in mesh_col.triangles() {
                         let base = positions.len() as u32;
-                        let p0 = [tri[0][0], -tri[0][1], tri[0][2]];
-                        let p1 = [tri[1][0], -tri[1][1], tri[1][2]];
-                        let p2 = [tri[2][0], -tri[2][1], tri[2][2]];
+                        let w0 = body.pose.apply_point(tri[0]);
+                        let w1 = body.pose.apply_point(tri[1]);
+                        let w2 = body.pose.apply_point(tri[2]);
+                        let p0 = [w0[0], -w0[1], w0[2]];
+                        let p1 = [w1[0], -w1[1], w1[2]];
+                        let p2 = [w2[0], -w2[1], w2[2]];
                         let n = unit(cross(minus(p1, p0), minus(p2, p0)));
                         positions.extend_from_slice(&[p0, p1, p2]);
                         triangles.push([base, base + 1, base + 2]);

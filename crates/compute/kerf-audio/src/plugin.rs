@@ -143,6 +143,12 @@ pub trait PluginInstance: Send {
     /// Capture opaque binary state chunk (analogous to VST3 `IComponent::getState` / CLAP state).
     fn get_state_chunk(&self) -> Vec<u8>;
 
+    /// Actively fetch a fresh opaque binary state chunk (for out-of-process plugins that require
+    /// an IPC round-trip rather than a cached snapshot). Defaults to [`Self::get_state_chunk`].
+    fn refresh_state_chunk(&mut self) -> Result<Vec<u8>, String> {
+        Ok(self.get_state_chunk())
+    }
+
     /// Restore opaque binary state chunk (enables snapping Kontakt/Omnisphere/vintage patches).
     fn set_state_chunk(&mut self, chunk: &[u8]) -> Result<(), String>;
 
@@ -208,6 +214,33 @@ impl KerfPatch {
             stiff_macros: None,
             fx_card: None,
         }
+    }
+
+    /// Snapshot a live [`PluginInstance`] after actively fetching its latest state chunk (ensuring
+    /// out-of-process CLAP/VST3 plugins serialize their live binary state rather than empty bytes).
+    pub fn snap_live(
+        instance: &mut dyn PluginInstance,
+        patch_id: impl Into<String>,
+        name: impl Into<String>,
+        tags: Vec<String>,
+    ) -> Result<Self, String> {
+        let chunk = instance.refresh_state_chunk()?;
+        let desc = instance.descriptor();
+        let state_chunk_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+        Ok(Self {
+            patch_id: patch_id.into(),
+            name: name.into(),
+            plugin_id: desc.id.clone(),
+            plugin_name: desc.name.clone(),
+            format: desc.format,
+            kind: desc.kind,
+            plugin_path: desc.path.clone(),
+            tags,
+            state_chunk_b64,
+            fingerprint: None,
+            stiff_macros: None,
+            fx_card: None,
+        })
     }
 
     /// Decode and apply this patch's binary state chunk onto a matching [`PluginInstance`].

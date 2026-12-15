@@ -953,6 +953,11 @@ fn engine_error(error: kerf_engine::EngineError) -> McpError {
     }
 }
 
+/// Register unified GPU simulation, AOV rendering, and default oracle backends once per process.
+pub fn init_unified_backends() {
+    kerf_engine::init_unified_backends();
+}
+
 /// Wait for any in-process GPU context initialized by tool handlers to settle before process exit.
 pub fn settle_gpu(name: &str) {
     kerf_engine::render::settle_gpu(name);

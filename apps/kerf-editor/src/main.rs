@@ -161,6 +161,7 @@ fn start_again_with_path(_path: &str) -> std::io::Error {
 }
 
 fn main() {
+    kerf_bridge::init_unified_backends();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = kerf_bridge::serve_mcp(&raw) {
         std::process::exit(code);

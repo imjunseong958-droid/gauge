@@ -544,6 +544,33 @@ def get_worker(
     )
 
 
+def call_worker(
+    project_dir: str | Path | None,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    kerf_bin: str | Path | None = None,
+    kerfd: str | Path | None = None,
+    locate_kerf: Any = None,
+    match_dir: bool = False,
+) -> Any:
+    """Call `method` on the persistent `kerf worker` (or raise `WorkerUnavailable` for fallback)."""
+    if locate_kerf is None:
+        from .glb import _find_kerf_bin
+
+        locate_kerf = _find_kerf_bin
+    client = get_worker(
+        project_dir,
+        kerf_bin=kerf_bin,
+        kerfd=kerfd,
+        locate_kerf=locate_kerf,
+        match_dir=match_dir,
+    )
+    if client is None:
+        raise WorkerUnavailable(f"no persistent worker available for `{method}`")
+    return client.call(method, params or {})
+
+
 def close_all_workers() -> None:
     """Cleanly shut down all spawned stdio workers and close endpoint sockets."""
     _registry.close_all()

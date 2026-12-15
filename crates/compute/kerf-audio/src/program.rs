@@ -1045,7 +1045,7 @@ impl<'a> Planner<'a> {
         let yaw_rad = listener_yaw_deg.to_radians();
         let listener = FoleyListener {
             position: [lx, ly, lz],
-            right: [yaw_rad.cos(), 0.0, yaw_rad.sin()],
+            right: [yaw_rad.cos(), 0.0, -yaw_rad.sin()],
             ..FoleyListener::default()
         };
         Ok(FoleyVoicePlan {

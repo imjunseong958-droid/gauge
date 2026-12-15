@@ -6,7 +6,42 @@ use crate::physics::{BacktrackingGradientOptimizer, MonotoneGuardedOptimizer, Ph
 use crate::render::RenderOracle;
 use crate::OracleDescriptor;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
+
+static GLOBAL_ORACLE_REGISTRY: OnceLock<RwLock<Option<OracleRegistry>>> = OnceLock::new();
+
+fn global_registry_slot() -> &'static RwLock<Option<OracleRegistry>> {
+    GLOBAL_ORACLE_REGISTRY.get_or_init(|| RwLock::new(None))
+}
+
+/// Install a process-wide [`OracleRegistry`] used by physics, acoustics, and render entry points
+/// whenever a caller does not pass an explicit registry.
+pub fn register_global_oracle_registry(registry: OracleRegistry) {
+    let mut guard = global_registry_slot()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(registry);
+}
+
+/// Install the default process-wide [`OracleRegistry`] only if none has been registered yet
+/// (so custom neural/guarded registrations are never overwritten by startup init).
+pub fn register_global_oracle_registry_if_unset<F: FnOnce() -> OracleRegistry>(build: F) {
+    let mut guard = global_registry_slot()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_none() {
+        *guard = Some(build());
+    }
+}
+
+/// Return a clone of the active process-wide [`OracleRegistry`], falling back to
+/// [`OracleRegistry::zero_model`] if none has been registered.
+pub fn global_oracle_registry() -> OracleRegistry {
+    let guard = global_registry_slot()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clone().unwrap_or_else(OracleRegistry::zero_model)
+}
 
 /// Snapshot of active oracle descriptors for provenance, telemetry, and agent inspection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +85,14 @@ impl OracleRegistry {
             audio: Arc::new(SilentAudioOracle),
             music: None,
         }
+    }
+
+    /// Replace the active [`PhysicsOptimizer`] directly (for deterministic analytical solvers
+    /// such as [`crate::LbfgsPhysicsOptimizer`]; prefer [`Self::with_guarded_physics`] for
+    /// learned/neural proposers).
+    pub fn with_physics(mut self, physics: Arc<dyn PhysicsOptimizer>) -> Self {
+        self.physics = physics;
+        self
     }
 
     /// Install a neural or custom [`PhysicsOptimizer`] guarded by the current analytical fallback

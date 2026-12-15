@@ -1325,6 +1325,29 @@ impl SimEnv {
         Some(rig.render_spatial_foley_wav(self, 0, duration))
     }
 
+    /// Extract the 4 live observation extras `(ee_xyz, goal_dist, contacts, min_prop_y)` for
+    /// zero-copy `VecShm` buffers so `open`, `reset`, and `step` emit identical schemas.
+    pub fn shm_obs_extras(&self) -> ([f64; 3], f64, f64, f64) {
+        let ee = self
+            .articulation
+            .link_poses()
+            .last()
+            .map_or([0.0; 3], |p| p.trans);
+        let goal_dist = self.spec.goal_pos.map_or(0.0, |goal| len3(sub3(ee, goal)));
+        let contacts = self.articulation.contacts().len() as f64;
+        let min_prop_y_raw = self
+            .props
+            .iter()
+            .map(|b| b.pose.trans[1])
+            .fold(f64::INFINITY, f64::min);
+        let min_prop_y = if min_prop_y_raw.is_finite() {
+            min_prop_y_raw
+        } else {
+            self.spec.ground_y
+        };
+        (ee, goal_dist, contacts, min_prop_y)
+    }
+
     /// Unified posed scene [`TriangleBvh`] with per-triangle normals, acoustic materials, and
     /// entity IDs shared between optical AOV rendering, LiDAR, and 4D acoustics.
     pub fn build_acoustic_bvh_mesh(&self) -> AcousticBvhMesh {
@@ -1439,8 +1462,13 @@ impl SimEnv {
                 None,
             ));
         }
-        // 2. Dynamic props (skipping each prop's own entity_id so its shell does not self-occlude).
+        // 2. Dynamic props only (static zero-inverse-mass walls/obstacles act purely as acoustic
+        //    occluders/reflectors, not sound emitters; skip each prop's own entity_id so its shell
+        //    does not self-occlude).
         for (i, body) in self.props.iter().enumerate() {
+            if body.inv_mass <= 0.0 {
+                continue;
+            }
             let speed = len3(body.twist.v);
             let name = self
                 .spec

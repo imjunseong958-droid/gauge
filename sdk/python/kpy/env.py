@@ -17,11 +17,40 @@ import json
 import mmap
 import struct
 import tempfile
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
 from .glb import Vec3, _run_scene_json, _vec3
+
+
+def _finalize_env_session(state: list[Any]) -> None:
+    client, env_id = state[0], state[1]
+    state[0] = None
+    state[1] = None
+    if client is not None and env_id is not None:
+        try:
+            client.call("env.close", {"env_id": env_id})
+        except Exception:
+            pass
+
+
+def _finalize_vec_session(state: list[Any]) -> None:
+    client, vec_id, shm = state[0], state[1], state[2]
+    state[0] = None
+    state[1] = None
+    state[2] = None
+    if shm is not None:
+        try:
+            shm.close(notify_worker=False)
+        except Exception:
+            pass
+    if client is not None and vec_id is not None:
+        try:
+            client.call("env.vec_close", {"vec_id": vec_id})
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -64,6 +93,8 @@ class EnvCamera:
     height: int = 64
     fov_y_deg: float = 50.0
     mount_link: int | None = None
+    mount_offset: Vec3 | None = None
+    mount_quat: tuple[float, float, float, float] | None = None
 
     def to_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {
@@ -76,6 +107,13 @@ class EnvCamera:
         }
         if self.mount_link is not None:
             spec["mount_link"] = int(self.mount_link)
+        if self.mount_offset is not None or self.mount_quat is not None:
+            q = self.mount_quat if self.mount_quat is not None else (1.0, 0.0, 0.0, 0.0)
+            t = _vec3(self.mount_offset) if self.mount_offset is not None else [0.0, 0.0, 0.0]
+            spec["mount_offset"] = {
+                "rot": {"w": float(q[0]), "x": float(q[1]), "y": float(q[2]), "z": float(q[3])},
+                "trans": t,
+            }
         return spec
 
 
@@ -172,6 +210,11 @@ class KerfEnv:
     _actions: list[dict[str, Any]] = field(default_factory=list, init=False)
     _worker_client: Any = field(default=None, init=False, repr=False)
     _worker_env_id: str | None = field(default=None, init=False, repr=False)
+    _finalizer_state: list[Any] = field(default_factory=lambda: [None, None], init=False, repr=False)
+    _finalizer: Any = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._finalizer = weakref.finalize(self, _finalize_env_session, self._finalizer_state)
 
     def __enter__(self) -> KerfEnv:
         return self
@@ -181,11 +224,7 @@ class KerfEnv:
 
     def close(self) -> None:
         """Release any resident `SimEnv` session held inside `kerf worker`."""
-        if self._worker_client is not None and self._worker_env_id is not None:
-            try:
-                self._worker_client.call("env.close", {"env_id": self._worker_env_id})
-            except Exception:
-                pass
+        _finalize_env_session(self._finalizer_state)
         self._worker_client = None
         self._worker_env_id = None
 
@@ -207,6 +246,8 @@ class KerfEnv:
             return None
         self._worker_client = client
         self._worker_env_id = env_id
+        self._finalizer_state[0] = client
+        self._finalizer_state[1] = env_id
         return client, env_id
 
     @classmethod
@@ -345,12 +386,14 @@ class KerfEnv:
         act_payload = {"values": [float(v) for v in action]}
         self._actions.append(act_payload)
 
-        if self._worker_client is not None and self._worker_env_id is not None:
+        session = self._ensure_worker_session()
+        if session is not None:
+            client, env_id = session
             try:
-                rep = self._worker_client.call(
+                rep = client.call(
                     "env.step",
                     {
-                        "env_id": self._worker_env_id,
+                        "env_id": env_id,
                         "action": act_payload,
                         "render_aovs": bool(self.render_aovs),
                     },
@@ -554,6 +597,13 @@ class KerfVecEnv:
     _worker_client: Any = field(default=None, init=False, repr=False)
     _vec_id: str | None = field(default=None, init=False, repr=False)
     _shm: VecShmViews | None = field(default=None, init=False, repr=False)
+    _finalizer_state: list[Any] = field(
+        default_factory=lambda: [None, None, None], init=False, repr=False
+    )
+    _finalizer: Any = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._finalizer = weakref.finalize(self, _finalize_vec_session, self._finalizer_state)
 
     def __enter__(self) -> KerfVecEnv:
         return self
@@ -585,14 +635,8 @@ class KerfVecEnv:
         }
 
     def close(self) -> None:
-        if self._shm is not None:
-            self._shm.close(notify_worker=False)
-            self._shm = None
-        if self._worker_client is not None and self._vec_id is not None:
-            try:
-                self._worker_client.call("env.vec_close", {"vec_id": self._vec_id})
-            except Exception:
-                pass
+        _finalize_vec_session(self._finalizer_state)
+        self._shm = None
         self._worker_client = None
         self._vec_id = None
 
@@ -608,6 +652,8 @@ class KerfVecEnv:
         created = client.call("env.vec_create", self.build_create_params())
         self._worker_client = client
         self._vec_id = str(created["vec_id"])
+        self._finalizer_state[0] = client
+        self._finalizer_state[1] = self._vec_id
         return client, self._vec_id
 
     def open_shm(self) -> VecShmViews:
@@ -617,6 +663,7 @@ class KerfVecEnv:
         client, vec_id = self._ensure_session()
         meta = client.call("env.vec_shm_open", {"vec_id": vec_id})
         self._shm = VecShmViews(meta["path"], worker_client=client, vec_id=vec_id)
+        self._finalizer_state[2] = self._shm
         return self._shm
 
     def step_shm(self, actions: Sequence[Sequence[float]] | None = None) -> memoryview:
@@ -841,6 +888,8 @@ def stereo_camera_pair(
         rx, rz = rx / rlen, rz / rlen
     else:
         rx, rz = 1.0, 0.0
+    left_offset = (-half, 0.0, 0.0) if mount_link is not None else None
+    right_offset = (half, 0.0, 0.0) if mount_link is not None else None
     left = EnvCamera(
         name=f"{name_prefix}_left",
         eye=(e[0] - half * rx, e[1], e[2] - half * rz),
@@ -849,6 +898,7 @@ def stereo_camera_pair(
         height=height,
         fov_y_deg=fov_y_deg,
         mount_link=mount_link,
+        mount_offset=left_offset,
     )
     right = EnvCamera(
         name=f"{name_prefix}_right",
@@ -858,6 +908,7 @@ def stereo_camera_pair(
         height=height,
         fov_y_deg=fov_y_deg,
         mount_link=mount_link,
+        mount_offset=right_offset,
     )
     return left, right
 

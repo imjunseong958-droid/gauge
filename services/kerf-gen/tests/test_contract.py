@@ -303,7 +303,7 @@ sequence s1 rate=24 size=64x36 audio=48000
       set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30
   track V3 video
     clip orb gen=mesh@1 at=0f dur=6f
-      set kind=ball width=0.3 length=0.3 height=0.3 color=#44aa66 x={0f:0.1 5f:0.3} z={0f:0.2 5f:0.5}
+      set kind=sphere width=0.3 length=0.3 height=0.3 color=#44aa66 x={0f:0.1 5f:0.3} z={0f:0.2 5f:0.5}
   track V4 video
     clip key gen=light@1 at=0f dur=6f
       set kind=directional x=1 y=-1 z=0.5 intensity=1.5

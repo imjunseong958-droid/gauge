@@ -728,14 +728,14 @@ impl LocalMesh {
         })
     }
 
-    /// Build a minimal built-in `gen=mesh@1` atomic seed (`box`, `ball`, `cylinder`, `sheet`)
+    /// Build a minimal built-in `gen=mesh@1` atomic seed (`box`, `sphere`, `tube`, `grid`, `line`)
     /// matching `kerf-compose`'s clip-local silhouettes for 7-DoF rigid adjoint fitting.
     pub fn proxy(kind: &str, w: f64, h: f64, l: f64) -> Result<Self> {
         let mut pts: Vec<[f64; 3]> = Vec::new();
         let mut tris: Vec<[u32; 3]> = Vec::new();
         match kind {
-            "ball" => push_proxy_ellipsoid(&mut pts, &mut tris, [w, h, l], 24, 14),
-            "cylinder" => push_proxy_cylinder(&mut pts, &mut tris, [w, h, l], 24),
+            "sphere" => push_proxy_ellipsoid(&mut pts, &mut tris, [w, h, l], 24, 14),
+            "tube" => push_proxy_cylinder(&mut pts, &mut tris, [w, h, l], 24),
             _ => push_proxy_box(&mut pts, &mut tris, [0.0; 3], [w, h, l]),
         }
         Self::from_kerf_tris(&pts, &tris)

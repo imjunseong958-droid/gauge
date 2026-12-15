@@ -1,6 +1,7 @@
 //! World specification and state types for deterministic rigid-body, constraint, and particle
 //! simulation on $SE(3)$.
 
+use kerf_geom::bvh::UnifiedLBVH;
 use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
@@ -13,250 +14,32 @@ pub const DEFAULT_STEP_FLICKS: i64 = FLICKS_PER_SECOND / 120;
 /// Safety cap on concurrently alive simulated particles per field.
 pub const MAX_SIM_PARTICLES: usize = 10_000;
 
-#[derive(Clone, Debug, PartialEq)]
-struct BvhNode {
-    aabb_min: [f64; 3],
-    aabb_max: [f64; 3],
-    /// For leaves (`count > 0`): start offset into `tri_indices`.
-    /// For internal nodes (`count == 0`): left child index in `nodes`.
-    left_or_first: u32,
-    /// Right child index in `nodes` (unused for leaves).
-    right: u32,
-    /// Number of triangles in this leaf (`0` marks an internal node).
-    count: u32,
-}
-
-#[inline]
-fn aabb_overlaps(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> bool {
-    a_min[0] <= b_max[0]
-        && a_max[0] >= b_min[0]
-        && a_min[1] <= b_max[1]
-        && a_max[1] >= b_min[1]
-        && a_min[2] <= b_max[2]
-        && a_max[2] >= b_min[2]
-}
-
-#[inline]
-fn aabb_surface_area(min: [f64; 3], max: [f64; 3]) -> f64 {
-    let dx = (max[0] - min[0]).max(0.0);
-    let dy = (max[1] - min[1]).max(0.0);
-    let dz = (max[2] - min[2]).max(0.0);
-    2.0 * (dx * dy + dy * dz + dz * dx)
-}
-
-#[inline]
-fn aabb_union(
-    a_min: [f64; 3],
-    a_max: [f64; 3],
-    b_min: [f64; 3],
-    b_max: [f64; 3],
-) -> ([f64; 3], [f64; 3]) {
-    (
-        [
-            a_min[0].min(b_min[0]),
-            a_min[1].min(b_min[1]),
-            a_min[2].min(b_min[2]),
-        ],
-        [
-            a_max[0].max(b_max[0]),
-            a_max[1].max(b_max[1]),
-            a_max[2].max(b_max[2]),
-        ],
-    )
-}
-
-struct BvhBuildCtx<'a> {
-    tri_aabbs: &'a [([f64; 3], [f64; 3])],
-    centroids: &'a [[f64; 3]],
-}
-
-fn build_bvh_node(
-    ctx: &BvhBuildCtx<'_>,
-    nodes: &mut Vec<BvhNode>,
-    tri_indices: &mut [u32],
-    start: usize,
-    end: usize,
-    depth: u32,
-) -> u32 {
-    const LEAF_MAX: usize = 4;
-    const MAX_DEPTH: u32 = 56;
-    const NUM_BINS: usize = 8;
-
-    let mut b_min = [f64::INFINITY; 3];
-    let mut b_max = [f64::NEG_INFINITY; 3];
-    let mut c_min = [f64::INFINITY; 3];
-    let mut c_max = [f64::NEG_INFINITY; 3];
-    for &ti in &tri_indices[start..end] {
-        let (tmin, tmax) = ctx.tri_aabbs[ti as usize];
-        let c = ctx.centroids[ti as usize];
-        for k in 0..3 {
-            b_min[k] = b_min[k].min(tmin[k]);
-            b_max[k] = b_max[k].max(tmax[k]);
-            c_min[k] = c_min[k].min(c[k]);
-            c_max[k] = c_max[k].max(c[k]);
-        }
-    }
-
-    let node_idx = nodes.len() as u32;
-    let count = end - start;
-    if count <= LEAF_MAX || depth >= MAX_DEPTH {
-        nodes.push(BvhNode {
-            aabb_min: b_min,
-            aabb_max: b_max,
-            left_or_first: start as u32,
-            right: 0,
-            count: count as u32,
-        });
-        return node_idx;
-    }
-
-    // Reserve placeholder slot so parent precedes its children in flat pre-order.
-    nodes.push(BvhNode {
-        aabb_min: b_min,
-        aabb_max: b_max,
-        left_or_first: 0,
-        right: 0,
-        count: 0,
-    });
-
-    let ext = [
-        c_max[0] - c_min[0],
-        c_max[1] - c_min[1],
-        c_max[2] - c_min[2],
-    ];
-    let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
-        0
-    } else if ext[1] >= ext[2] {
-        1
-    } else {
-        2
-    };
-    let span = ext[axis];
-
-    let mut mid = start + count / 2;
-    let mut partitioned = false;
-    if span > 1e-12 {
-        let inv_span = NUM_BINS as f64 / span;
-        let mut bin_min = [[f64::INFINITY; 3]; NUM_BINS];
-        let mut bin_max = [[f64::NEG_INFINITY; 3]; NUM_BINS];
-        let mut bin_count = [0usize; NUM_BINS];
-        for &ti in &tri_indices[start..end] {
-            let raw = ((ctx.centroids[ti as usize][axis] - c_min[axis]) * inv_span).floor();
-            let b = (raw.clamp(0.0, (NUM_BINS - 1) as f64)) as usize;
-            let (tmin, tmax) = ctx.tri_aabbs[ti as usize];
-            let (umin, umax) = aabb_union(bin_min[b], bin_max[b], tmin, tmax);
-            bin_min[b] = umin;
-            bin_max[b] = umax;
-            bin_count[b] += 1;
-        }
-
-        // Evaluate the 7 SAH split planes between adjacent bins.
-        let mut left_area = [0.0f64; NUM_BINS - 1];
-        let mut left_cnt = [0usize; NUM_BINS - 1];
-        let mut cur_min = [f64::INFINITY; 3];
-        let mut cur_max = [f64::NEG_INFINITY; 3];
-        let mut cur_cnt = 0usize;
-        for s in 0..(NUM_BINS - 1) {
-            if bin_count[s] > 0 {
-                let (umin, umax) = aabb_union(cur_min, cur_max, bin_min[s], bin_max[s]);
-                cur_min = umin;
-                cur_max = umax;
-                cur_cnt += bin_count[s];
-            }
-            left_cnt[s] = cur_cnt;
-            left_area[s] = if cur_cnt > 0 {
-                aabb_surface_area(cur_min, cur_max)
-            } else {
-                0.0
-            };
-        }
-
-        let mut best_cost = f64::INFINITY;
-        let mut best_split = 0usize;
-        cur_min = [f64::INFINITY; 3];
-        cur_max = [f64::NEG_INFINITY; 3];
-        cur_cnt = 0;
-        for s in (0..(NUM_BINS - 1)).rev() {
-            let b = s + 1;
-            if bin_count[b] > 0 {
-                let (umin, umax) = aabb_union(cur_min, cur_max, bin_min[b], bin_max[b]);
-                cur_min = umin;
-                cur_max = umax;
-                cur_cnt += bin_count[b];
-            }
-            if left_cnt[s] > 0 && cur_cnt > 0 {
-                let right_area = aabb_surface_area(cur_min, cur_max);
-                let cost = left_area[s] * left_cnt[s] as f64 + right_area * cur_cnt as f64;
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_split = b;
-                }
-            }
-        }
-
-        if best_split > 0 {
-            let mut i = start;
-            for j in start..end {
-                let ti = tri_indices[j];
-                let raw = ((ctx.centroids[ti as usize][axis] - c_min[axis]) * inv_span).floor();
-                let b = (raw.clamp(0.0, (NUM_BINS - 1) as f64)) as usize;
-                if b < best_split {
-                    tri_indices.swap(i, j);
-                    i += 1;
-                }
-            }
-            if i > start && i < end {
-                mid = i;
-                partitioned = true;
-            }
-        }
-    }
-
-    if !partitioned {
-        let local_mid = count / 2;
-        tri_indices[start..end].select_nth_unstable_by(local_mid, |&a, &b| {
-            ctx.centroids[a as usize][axis]
-                .total_cmp(&ctx.centroids[b as usize][axis])
-                .then_with(|| a.cmp(&b))
-        });
-        mid = start + local_mid;
-    }
-
-    let left = build_bvh_node(ctx, nodes, tri_indices, start, mid, depth + 1);
-    let right = build_bvh_node(ctx, nodes, tri_indices, mid, end, depth + 1);
-    nodes[node_idx as usize].left_or_first = left;
-    nodes[node_idx as usize].right = right;
-    node_idx
-}
-
-/// Immutable static triangle-mesh collider accelerated by a flat SAH/median AABB BVH for
-/// $O(\log T)$ broadphase triangle culling.
+/// Immutable static triangle-mesh collider accelerated by the unified Karras (2012) Linear BVH
+/// ([`UnifiedLBVH`]) for $O(\log T)$ broadphase triangle culling with zero duplicate BVH code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriangleMeshCollider {
     triangles: Vec<[[f64; 3]; 3]>,
     normals: Vec<[f64; 3]>,
     aabb: ([f64; 3], [f64; 3]),
-    nodes: Vec<BvhNode>,
-    tri_indices: Vec<u32>,
+    bvh: UnifiedLBVH,
 }
 
 impl TriangleMeshCollider {
-    /// Build a static triangle-mesh collider with precomputed unit face normals and a flat BVH.
+    /// Build a static triangle-mesh collider with precomputed unit face normals and a unified LBVH.
     pub fn new(triangles: Vec<[[f64; 3]; 3]>) -> Self {
         if triangles.is_empty() {
             return Self {
                 triangles,
                 normals: Vec::new(),
                 aabb: ([0.0; 3], [0.0; 3]),
-                nodes: Vec::new(),
-                tri_indices: Vec::new(),
+                bvh: UnifiedLBVH::default(),
             };
         }
 
         let n = triangles.len();
         let mut normals = Vec::with_capacity(n);
-        let mut tri_aabbs = Vec::with_capacity(n);
-        let mut centroids = Vec::with_capacity(n);
+        let mut positions = Vec::with_capacity(n * 3);
+        let mut tri_indices = Vec::with_capacity(n);
         let mut global_min = [f64::INFINITY; 3];
         let mut global_max = [f64::NEG_INFINITY; 3];
 
@@ -277,42 +60,24 @@ impl TriangleMeshCollider {
             };
             normals.push(unit);
 
-            let tmin = [
-                v0[0].min(v1[0]).min(v2[0]),
-                v0[1].min(v1[1]).min(v2[1]),
-                v0[2].min(v1[2]).min(v2[2]),
-            ];
-            let tmax = [
-                v0[0].max(v1[0]).max(v2[0]),
-                v0[1].max(v1[1]).max(v2[1]),
-                v0[2].max(v1[2]).max(v2[2]),
-            ];
+            let base = positions.len() as u32;
+            positions.push(v0);
+            positions.push(v1);
+            positions.push(v2);
+            tri_indices.push([base, base + 1, base + 2]);
+
             for k in 0..3 {
-                global_min[k] = global_min[k].min(tmin[k]);
-                global_max[k] = global_max[k].max(tmax[k]);
+                global_min[k] = global_min[k].min(v0[k]).min(v1[k]).min(v2[k]);
+                global_max[k] = global_max[k].max(v0[k]).max(v1[k]).max(v2[k]);
             }
-            tri_aabbs.push((tmin, tmax));
-            centroids.push([
-                (v0[0] + v1[0] + v2[0]) / 3.0,
-                (v0[1] + v1[1] + v2[1]) / 3.0,
-                (v0[2] + v1[2] + v2[2]) / 3.0,
-            ]);
         }
 
-        let mut tri_indices: Vec<u32> = (0..n as u32).collect();
-        let mut nodes = Vec::with_capacity(n.saturating_mul(2));
-        let ctx = BvhBuildCtx {
-            tri_aabbs: &tri_aabbs,
-            centroids: &centroids,
-        };
-        build_bvh_node(&ctx, &mut nodes, &mut tri_indices, 0, n, 0);
-
+        let bvh = UnifiedLBVH::build_lbvh(&positions, &tri_indices);
         Self {
             triangles,
             normals,
             aabb: (global_min, global_max),
-            nodes,
-            tri_indices,
+            bvh,
         }
     }
 
@@ -342,33 +107,9 @@ impl TriangleMeshCollider {
     }
 
     /// Visit every triangle index whose BVH leaf AABB overlaps `[min, max]` in $O(\log T + k)$
-    /// time with zero heap allocation.
+    /// time with zero heap allocation via [`UnifiedLBVH::query_aabb`].
     pub fn query_aabb(&self, min: [f64; 3], max: [f64; 3], mut visit: impl FnMut(usize)) {
-        if self.nodes.is_empty() || !aabb_overlaps(min, max, self.aabb.0, self.aabb.1) {
-            return;
-        }
-        let mut stack = [0u32; 64];
-        let mut sp = 1usize;
-        stack[0] = 0;
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp] as usize];
-            if !aabb_overlaps(min, max, node.aabb_min, node.aabb_max) {
-                continue;
-            }
-            if node.count > 0 {
-                let start = node.left_or_first as usize;
-                let end = start + node.count as usize;
-                for &ti in &self.tri_indices[start..end] {
-                    visit(ti as usize);
-                }
-            } else {
-                stack[sp] = node.right;
-                sp += 1;
-                stack[sp] = node.left_or_first;
-                sp += 1;
-            }
-        }
+        self.bvh.query_aabb(min, max, |ti| visit(ti as usize));
     }
 }
 
@@ -599,6 +340,7 @@ impl WorldSpec {
             bodies: self.bodies.clone(),
             particles: Vec::new(),
             next_particle_id: 0,
+            contact_impulses: Vec::new(),
         }
     }
 
@@ -617,6 +359,8 @@ pub struct WorldState {
     pub bodies: Vec<RigidBody>,
     pub particles: Vec<SimParticle>,
     pub next_particle_id: u64,
+    /// Contact impact and sliding-friction impulses emitted directly by the XPBD solver on this tick.
+    pub contact_impulses: Vec<crate::arena::ArenaImpulseEvent>,
 }
 
 impl WorldState {

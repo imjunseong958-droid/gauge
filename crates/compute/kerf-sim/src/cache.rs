@@ -25,6 +25,10 @@ pub struct WorldTimeline {
     checkpoints: BTreeMap<u64, WorldState>,
     order: VecDeque<u64>,
     replay_steps: u64,
+    /// Solver-emitted contact/friction impulses keyed by discrete tick (`1..=max_recorded_step`).
+    impulse_log: BTreeMap<u64, Vec<crate::arena::ArenaImpulseEvent>>,
+    /// Highest consecutive tick whose solver impulses have been recorded since tick 0.
+    recorded_impulse_step: u64,
 }
 
 impl WorldTimeline {
@@ -40,6 +44,8 @@ impl WorldTimeline {
             checkpoints,
             order: VecDeque::new(),
             replay_steps: 0,
+            impulse_log: BTreeMap::new(),
+            recorded_impulse_step: 0,
         }
     }
 
@@ -65,6 +71,8 @@ impl WorldTimeline {
             self.checkpoints.clear();
             self.order.clear();
             self.checkpoints.insert(0, self.spec.initial_state());
+            self.impulse_log.clear();
+            self.recorded_impulse_step = 0;
             return;
         }
         let stale: Vec<u64> = self
@@ -76,6 +84,15 @@ impl WorldTimeline {
             self.checkpoints.remove(&step);
         }
         self.order.retain(|&step| step < from_step);
+        let stale_imp: Vec<u64> = self
+            .impulse_log
+            .range(from_step..)
+            .map(|(step, _)| *step)
+            .collect();
+        for step in stale_imp {
+            self.impulse_log.remove(&step);
+        }
+        self.recorded_impulse_step = self.recorded_impulse_step.min(from_step.saturating_sub(1));
     }
 
     /// Replace the world specification starting at `edit_time` and causally invalidate future
@@ -83,6 +100,39 @@ impl WorldTimeline {
     pub fn update_spec(&mut self, spec: WorldSpec, edit_time: Time) {
         self.spec = spec;
         self.invalidate_from(edit_time);
+    }
+
+    fn record_step_impulses(&mut self, state: &WorldState) {
+        if !state.contact_impulses.is_empty() {
+            self.impulse_log
+                .insert(state.step, state.contact_impulses.clone());
+        }
+        if state.step == self.recorded_impulse_step + 1 {
+            self.recorded_impulse_step = state.step;
+        }
+    }
+
+    /// Collect all solver-emitted contact and friction impulse events across ticks `1..=target_step`
+    /// up to `duration`, stepping only un-recorded ticks without rebuilding a second simulation.
+    pub fn impulses_up_to(&mut self, duration: Time) -> Vec<crate::arena::ArenaImpulseEvent> {
+        let step_flicks = self.spec.step_flicks.max(1);
+        let target_step = ((duration.flicks().max(0) / step_flicks).min(120 * 600)) as u64;
+        if target_step > self.recorded_impulse_step {
+            let mut state = self.state_at_step(self.recorded_impulse_step);
+            while state.step < target_step {
+                step_world(&self.spec, &mut state);
+                self.replay_steps += 1;
+                self.record_step_impulses(&state);
+                if state.step.is_multiple_of(self.checkpoint_stride) {
+                    self.insert_checkpoint(state.step, state.clone());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (_, events) in self.impulse_log.range(1..=target_step) {
+            out.extend_from_slice(events);
+        }
+        out
     }
 
     /// Deterministic world state at exact tick `target_step`.
@@ -100,6 +150,7 @@ impl WorldTimeline {
         while state.step < target_step {
             step_world(&self.spec, &mut state);
             self.replay_steps += 1;
+            self.record_step_impulses(&state);
             if state.step.is_multiple_of(self.checkpoint_stride) {
                 self.insert_checkpoint(state.step, state.clone());
             }
@@ -127,6 +178,7 @@ impl WorldTimeline {
             let mut next = lo.clone();
             step_world(&self.spec, &mut next);
             self.replay_steps += 1;
+            self.record_step_impulses(&next);
             if next.step.is_multiple_of(self.checkpoint_stride) {
                 self.insert_checkpoint(next.step, next.clone());
             }

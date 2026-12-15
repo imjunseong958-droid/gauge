@@ -234,20 +234,24 @@ impl Planned {
             None => obs_duration,
         };
         let mut events = Vec::new();
-        if let Some(world) = self.world_spec_of(plan) {
-            events.extend(three_d::physics::extract_sequence_foley_events(
-                &world,
-                world_duration,
-                material,
-            ));
-        }
         if let Some(phys_arc) = plan.physics.as_ref() {
             let mut phys = phys_arc
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            events.extend(three_d::physics::extract_rigid_foley_events(
+                &mut phys,
+                world_duration,
+                material,
+            ));
             events.extend(three_d::physics::extract_cloth_foley_events(
                 &mut phys,
                 world_duration,
+            ));
+        } else if let Some(world) = self.world_spec_of(plan) {
+            events.extend(three_d::physics::extract_sequence_foley_events(
+                &world,
+                world_duration,
+                material,
             ));
         }
         events.sort_by_key(|ev| ev.time().flicks());

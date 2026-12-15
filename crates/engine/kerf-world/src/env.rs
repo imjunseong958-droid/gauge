@@ -14,12 +14,13 @@
 use std::path::{Path, PathBuf};
 
 use kerf_color::Gamut;
-use kerf_generate_api::kpb2::{self, Data, Kind, Kpb2Manifest, TensorOut};
+use kerf_generate_api::kpb2::{encode_canonical_sequence_kpb2, CanonicalSequenceFrame};
 use kerf_generate_api::posterior::{
-    Camera as PosteriorCamera, Clock as PosteriorClock, Continuity, Dtype, Intrinsics, Light,
-    LightKind, Lighting, Pose as PosteriorPose, PosteriorPolicy, StreamC,
+    AudioSource, AudioWindow, Camera as PosteriorCamera, Clock as PosteriorClock, Continuity,
+    Intrinsics, Light, LightKind, Lighting, Pose as PosteriorPose, PosteriorPolicy, StreamC,
+    Twist as PosteriorTwist, VisibleEntity,
 };
-use kerf_geom::bvh::TriangleBvh;
+use kerf_geom::bvh::{TriangleBvh, UnifiedLBVH};
 use kerf_geom::geo::{AttrColumn, GeoTable};
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::skel::Skeleton;
@@ -474,8 +475,15 @@ pub struct CameraAovFrame {
     pub motion_bwd: Vec<f32>,
     /// World-space surface position (`NaN` on sky, `len == w * h * 3`).
     pub world_xyz: Vec<f32>,
-    /// Instance ID per pixel (`0` = background, `1` = ground, `2+` = robot link, `1000+` = prop).
+    /// Canonical rest-frame entity position (`NaN` on sky, `len == w * h * 3`).
+    pub canonical_xyz: Vec<f32>,
+    /// Instance ID per pixel (`0` = background, `1` = ground, `2+` = robot link, `1000+` = prop,
+    /// `7000` = cloth, `7500+` = rod, `8000` = MPM, `9000` = fluid volume).
     pub entity_id: Vec<u32>,
+    /// Entities active in the scene with world-frame $se(3)$ twists for Posterior v2 `StreamC`.
+    pub visible_entities: Vec<VisibleEntity>,
+    /// 3D acoustic sources active during this frame for Posterior v2 `StreamC::audio_window`.
+    pub audio_sources: Vec<AudioSource>,
 }
 
 impl CameraAovFrame {
@@ -537,15 +545,16 @@ impl CameraAovFrame {
         let mut vx = Vec::with_capacity(n);
         let mut vy = Vec::with_capacity(n);
         let mut id_f = Vec::with_capacity(n);
+        let fin0 = |v: f32| if v.is_finite() { v } else { 0.0 };
         for i in 0..n {
             r.push(self.rgb[3 * i]);
             g.push(self.rgb[3 * i + 1]);
             b.push(self.rgb[3 * i + 2]);
-            nx.push(self.normals_cam[3 * i]);
-            ny.push(self.normals_cam[3 * i + 1]);
-            nz.push(self.normals_cam[3 * i + 2]);
-            vx.push(self.motion_bwd[2 * i]);
-            vy.push(self.motion_bwd[2 * i + 1]);
+            nx.push(fin0(self.normals_cam[3 * i]));
+            ny.push(fin0(self.normals_cam[3 * i + 1]));
+            nz.push(fin0(self.normals_cam[3 * i + 2]));
+            vx.push(fin0(self.motion_bwd[2 * i]));
+            vy.push(fin0(self.motion_bwd[2 * i + 1]));
             id_f.push(self.entity_id[i] as f32);
         }
         let depth_clean: Vec<f32> = self
@@ -572,9 +581,10 @@ impl CameraAovFrame {
     }
 }
 
-/// Encode a sequence of multi-AOV frames for one camera into a canonical Posterior v2 `.kpb2`
-/// container carrying `direct_radiance`, `depth`, `world_xyz`, `normals_cam`, `motion_bwd`, and
-/// `entity_id`, plus diffusion prompt/reference metadata in its manifest.
+/// Encode a sequence of multi-AOV frames for one camera through the single canonical Posterior v2
+/// encoder ([`encode_canonical_sequence_kpb2`]), emitting `direct_radiance`, `depth`, `world_xyz`,
+/// `canonical_xyz`, `normals_cam`, `motion_bwd`, `entity_id`, populated `StreamC::entities`, and
+/// `StreamC::audio_window`.
 pub fn encode_episode_kpb2(
     frames: &[CameraAovFrame],
     fps: f64,
@@ -587,84 +597,12 @@ pub fn encode_episode_kpb2(
             "cannot encode empty frame sequence to kpb2",
         ));
     }
-    let t = frames.len() as u32;
-    let w = frames[0].width;
-    let h = frames[0].height;
-    let n_px = (w as usize) * (h as usize);
-    let total_px = (t as usize) * n_px;
-
-    let mut rgb_f16 = Vec::with_capacity(total_px * 3 * 2);
-    let mut depth_f32 = Vec::with_capacity(total_px * 4);
-    let mut world_f32 = Vec::with_capacity(total_px * 3 * 4);
-    let mut norm_f16 = Vec::with_capacity(total_px * 3 * 2);
-    let mut flow_f16 = Vec::with_capacity(total_px * 2 * 2);
-    let mut id_u32 = Vec::with_capacity(total_px * 4);
-
-    for f in frames {
-        for &v in &f.rgb {
-            rgb_f16.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-        }
-        for &v in &f.depth {
-            depth_f32.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &f.world_xyz {
-            world_f32.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in &f.normals_cam {
-            norm_f16.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-        }
-        for &v in &f.motion_bwd {
-            flow_f16.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-        }
-        for &id in &f.entity_id {
-            id_u32.extend_from_slice(&id.to_le_bytes());
-        }
-    }
-
-    let tensors = [
-        TensorOut {
-            name: "direct_radiance",
-            dtype: Dtype::F16,
-            shape: [t, h, w, 3],
-            data: Data::Inline(&rgb_f16),
-        },
-        TensorOut {
-            name: "depth",
-            dtype: Dtype::F32,
-            shape: [t, h, w, 1],
-            data: Data::Inline(&depth_f32),
-        },
-        TensorOut {
-            name: "world_xyz",
-            dtype: Dtype::F32,
-            shape: [t, h, w, 3],
-            data: Data::Inline(&world_f32),
-        },
-        TensorOut {
-            name: "normals_cam",
-            dtype: Dtype::F16,
-            shape: [t, h, w, 3],
-            data: Data::Inline(&norm_f16),
-        },
-        TensorOut {
-            name: "motion_bwd",
-            dtype: Dtype::F16,
-            shape: [t, h, w, 2],
-            data: Data::Inline(&flow_f16),
-        },
-        TensorOut {
-            name: "entity_id",
-            dtype: Dtype::U32,
-            shape: [t, h, w, 1],
-            data: Data::Inline(&id_u32),
-        },
-    ];
 
     const FLICKS_PER_SEC: f64 = 705_600_000.0;
     let dt_flicks = (FLICKS_PER_SEC / fps.max(1e-6)).round().max(1.0) as i64;
     let shot_id = format!("ep_{episode_index:06}_{}", frames[0].camera_name);
 
-    let stream_c: Vec<StreamC> = frames
+    let canonical_frames: Vec<CanonicalSequenceFrame<'_>> = frames
         .iter()
         .enumerate()
         .map(|(fi, f)| {
@@ -687,53 +625,74 @@ pub fn encode_episode_kpb2(
             } else {
                 [0.0, 1.0, 0.0]
             };
-            StreamC {
-                camera: PosteriorCamera {
-                    intrinsics: Intrinsics {
-                        fx,
-                        fy,
-                        cx,
-                        cy,
-                        width: f.width,
-                        height: f.height,
+            let time_flicks = (f.time_s * FLICKS_PER_SEC).round() as i64;
+            let audio_window = (!f.audio_sources.is_empty()).then(|| AudioWindow {
+                start_flicks: time_flicks,
+                duration_flicks: dt_flicks,
+                sample_rate: 48_000,
+                channels: 2,
+                pcm: None,
+                features: None,
+                sources: f.audio_sources.clone(),
+            });
+            CanonicalSequenceFrame {
+                width: f.width,
+                height: f.height,
+                direct_radiance: &f.rgb,
+                depth: &f.depth,
+                world_xyz: &f.world_xyz,
+                canonical_xyz: &f.canonical_xyz,
+                normals_cam: &f.normals_cam,
+                motion_bwd: &f.motion_bwd,
+                entity_id: &f.entity_id,
+                stream_c: StreamC {
+                    camera: PosteriorCamera {
+                        intrinsics: Intrinsics {
+                            fx,
+                            fy,
+                            cx,
+                            cy,
+                            width: f.width,
+                            height: f.height,
+                        },
+                        world_from_camera: PosteriorPose {
+                            rotation_wxyz: [q.w, q.x, q.y, q.z],
+                            translation_m: f.camera_pose.trans,
+                        },
+                        focus_distance_m: None,
+                        f_stop: None,
+                        shutter_s: Some(0.5 / fps.max(1e-6)),
                     },
-                    world_from_camera: PosteriorPose {
-                        rotation_wxyz: [q.w, q.x, q.y, q.z],
-                        translation_m: f.camera_pose.trans,
+                    clock: PosteriorClock {
+                        time_flicks,
+                        dt_flicks,
+                        speed_ratio: 1.0,
+                        shot_id: shot_id.clone(),
+                        continuity: if fi == 0 {
+                            Continuity::Cut
+                        } else {
+                            Continuity::Continuous
+                        },
+                        transition_alpha: None,
                     },
-                    focus_distance_m: None,
-                    f_stop: None,
-                    shutter_s: Some(0.5 / fps.max(1e-6)),
-                },
-                clock: PosteriorClock {
-                    time_flicks: (f.time_s * FLICKS_PER_SEC).round() as i64,
-                    dt_flicks,
-                    speed_ratio: 1.0,
-                    shot_id: shot_id.clone(),
-                    continuity: if fi == 0 {
-                        Continuity::Cut
-                    } else {
-                        Continuity::Continuous
+                    lighting: Lighting {
+                        lights: vec![Light {
+                            kind: LightKind::Directional,
+                            radiance: f.light_radiance,
+                            position_m: None,
+                            direction: Some(dir),
+                            cone_deg: None,
+                            size_m: None,
+                            inst_id: None,
+                        }],
+                        sh: None,
                     },
-                    transition_alpha: None,
+                    entities: f.visible_entities.clone(),
+                    audio_window,
+                    paired_refs: Vec::new(),
+                    policy: PosteriorPolicy::default(),
+                    extra: Map::new(),
                 },
-                lighting: Lighting {
-                    lights: vec![Light {
-                        kind: LightKind::Directional,
-                        radiance: f.light_radiance,
-                        position_m: None,
-                        direction: Some(dir),
-                        cone_deg: None,
-                        size_m: None,
-                        inst_id: None,
-                    }],
-                    sh: None,
-                },
-                entities: Vec::new(),
-                audio_window: None,
-                paired_refs: Vec::new(),
-                policy: PosteriorPolicy::default(),
-                extra: Map::new(),
             }
         })
         .collect();
@@ -760,19 +719,8 @@ pub fn encode_episode_kpb2(
             .map_err(|e| EngineError::msg(format!("serializing diffusion metadata: {e}")))?,
     );
 
-    let kpb2_manifest = Kpb2Manifest {
-        frames: t,
-        size: [w, h],
-        tensors: Vec::new(),
-        stream_c,
-        cross_time_holdout: None,
-        extra,
-    };
-    let manifest = kpb2::manifest_object(&kpb2_manifest)
-        .map_err(|e| EngineError::msg(format!("encoding kpb2 manifest object: {e}")))?;
-
-    kpb2::encode(Kind::File, 0, Continuity::Cut, manifest, &tensors, true)
-        .map_err(|e| EngineError::msg(format!("encoding kpb2 container: {e}")))
+    encode_canonical_sequence_kpb2(&canonical_frames, extra)
+        .map_err(|e| EngineError::msg(format!("encoding canonical kpb2 container: {e}")))
 }
 
 /// Stateful closed-loop interactive physical environment (`reset` / `step`).
@@ -1393,55 +1341,104 @@ impl SimEnv {
         (ee, goal_dist, contacts, min_prop_y)
     }
 
-    /// Unified posed scene [`TriangleBvh`] with per-triangle normals, acoustic materials, and
-    /// entity IDs shared between optical AOV rendering, LiDAR, and 4D acoustics.
-    pub fn build_acoustic_bvh_mesh(&self) -> AcousticBvhMesh {
-        let mut positions: Vec<[f64; 3]> = Vec::new();
-        let mut triangles: Vec<[u32; 3]> = Vec::new();
-        let mut normals: Vec<[f64; 3]> = Vec::new();
-        let mut materials: Vec<kerf_geom::acoustics::AcousticMaterial> = Vec::new();
-        let mut entity_ids: Vec<u32> = Vec::new();
+    /// Collect ONE canonical posed triangle soup (`positions`, `prev_positions`, `rest_positions`,
+    /// `triangles`, `tri_normals`, `tri_colors`, `tri_entity_ids`, `tri_materials`) spanning the
+    /// articulated robot, dynamic/static props, coupled cloth, Cosserat rods, and MPM particles.
+    ///
+    /// Shared identically across optical multi-view AOVs, BVH LiDAR, and 4D acoustic transfer.
+    fn build_scene_soup(&self) -> Result<SceneMeshSoup> {
+        let mut soup = SceneMeshSoup::default();
+        let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
+            self.spec.fps
+        } else {
+            24.0
+        };
+        let dt_frame = 1.0 / fps;
 
-        // 1. Articulated robot mesh deformed by current joint poses.
-        if self.rest_robot_geo.point_count() > 0
-            && let Ok(cur_robot) = self
+        // 1. Articulated robot mesh deformed by current & previous joint poses.
+        if self.rest_robot_geo.point_count() > 0 {
+            let cur_robot = self
                 .articulation
                 .skeleton
                 .skin_geo_dqs(&self.rest_robot_geo, &self.articulation.q)
-        {
+                .map_err(|e| EngineError::msg(format!("skinning env robot geo: {e}")))?;
+            let rest_world = self.articulation.skeleton.rest_world_poses();
+            let cur_world = self.articulation.link_poses();
+            let prev_world = &self.prev_link_poses;
             let joint_attr = match self.rest_robot_geo.point_attrs.get("joint_index") {
                 Some(AttrColumn::Int(v)) => Some(v),
                 _ => None,
             };
-            let base_pt = positions.len() as u32;
-            for &pos in &cur_robot.positions {
-                positions.push(self.articulation.base_pose.apply_point(pos));
+            let color_attr = match self.rest_robot_geo.point_attrs.get("Cd") {
+                Some(AttrColumn::Vec3(v)) => Some(v),
+                _ => None,
+            };
+
+            let base_pt = soup.positions.len() as u32;
+            for (pt, &pos) in cur_robot.positions.iter().enumerate() {
+                let p_cur = self.articulation.base_pose.apply_point(pos);
+                soup.positions.push(p_cur);
+                let ji = joint_attr
+                    .and_then(|c| c.get(pt).copied())
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let p_prev =
+                    if ji < cur_world.len() && ji < prev_world.len() && ji < rest_world.len() {
+                        let p_local = cur_world[ji].inverse().apply_point(p_cur);
+                        prev_world[ji].apply_point(p_local)
+                    } else {
+                        p_cur
+                    };
+                soup.prev_positions.push(p_prev);
+                soup.rest_positions.push(
+                    self.rest_robot_geo
+                        .positions
+                        .get(pt)
+                        .copied()
+                        .unwrap_or(p_cur),
+                );
             }
+
             for tri in cur_robot.triangulate_point_indices() {
                 let a = tri[0] as usize;
                 let b = tri[1] as usize;
                 let c = tri[2] as usize;
-                let p0 = positions[base_pt as usize + a];
-                let p1 = positions[base_pt as usize + b];
-                let p2 = positions[base_pt as usize + c];
+                let p0 = soup.positions[base_pt as usize + a];
+                let p1 = soup.positions[base_pt as usize + b];
+                let p2 = soup.positions[base_pt as usize + c];
                 let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
                 let ji = joint_attr
                     .and_then(|col| col.get(a).copied())
                     .unwrap_or(0)
                     .max(0) as u32;
-                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
-                normals.push(n);
-                materials.push(kerf_geom::acoustics::AcousticMaterial::METAL);
-                entity_ids.push(2 + ji);
+                let rgb = color_attr
+                    .and_then(|col| col.get(a).copied())
+                    .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
+                    .unwrap_or([0.52, 0.58, 0.66]);
+                soup.triangles
+                    .push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
+                soup.tri_normals.push(n);
+                soup.tri_colors.push(rgb);
+                soup.tri_entity_ids.push(2 + ji);
+                soup.tri_materials
+                    .push(kerf_geom::acoustics::AcousticMaterial::METAL);
             }
         }
 
         // 2. Props (dynamic objects and static walls/partitions) posed in world space.
         for (pi, (body, mesh)) in self.props.iter().zip(self.prop_meshes.iter()).enumerate() {
-            let base_pt = positions.len() as u32;
+            let prev_pose = self.prev_prop_poses.get(pi).copied().unwrap_or(body.pose);
+            let base_pt = soup.positions.len() as u32;
             for &p_local in &mesh.positions {
-                positions.push(body.pose.apply_point(p_local));
+                soup.positions.push(body.pose.apply_point(p_local));
+                soup.prev_positions.push(prev_pose.apply_point(p_local));
+                soup.rest_positions.push(p_local);
             }
+            let rgb = self
+                .prop_colors
+                .get(pi)
+                .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
+                .unwrap_or([0.75, 0.35, 0.22]);
             let eid = self.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32);
             let mat = self
                 .spec
@@ -1450,23 +1447,190 @@ impl SimEnv {
                 .map(|p| kerf_geom::acoustics::AcousticMaterial::from_name(&p.acoustic_material))
                 .unwrap_or(kerf_geom::acoustics::AcousticMaterial::CONCRETE);
             for tri in mesh.triangulate_point_indices() {
-                let p0 = positions[base_pt as usize + tri[0] as usize];
-                let p1 = positions[base_pt as usize + tri[1] as usize];
-                let p2 = positions[base_pt as usize + tri[2] as usize];
+                let p0 = soup.positions[base_pt as usize + tri[0] as usize];
+                let p1 = soup.positions[base_pt as usize + tri[1] as usize];
+                let p2 = soup.positions[base_pt as usize + tri[2] as usize];
                 let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
-                normals.push(n);
-                materials.push(mat);
-                entity_ids.push(eid);
+                soup.triangles
+                    .push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
+                soup.tri_normals.push(n);
+                soup.tri_colors.push(rgb);
+                soup.tri_entity_ids.push(eid);
+                soup.tri_materials.push(mat);
             }
         }
 
-        let bvh = TriangleBvh::build(&positions, &triangles);
+        // 3. Coupled continuum & slender substrates (Cloth, Cosserat rods, MPM particles).
+        if let Some(ref mp) = self.multiphysics {
+            // 3a. Coupled DEC cloth mesh (`entity_id = 7000`).
+            if let Some((ref spec, ref state)) = mp.cloth {
+                let base_pt = soup.positions.len() as u32;
+                let rest = spec.rest_positions();
+                for (vi, (&p, &v)) in state
+                    .positions
+                    .iter()
+                    .zip(state.velocities.iter())
+                    .enumerate()
+                {
+                    soup.positions.push(p);
+                    soup.prev_positions.push(sub3(p, mul3(v, dt_frame)));
+                    soup.rest_positions.push(rest.get(vi).copied().unwrap_or(p));
+                }
+                for &tri in spec.triangles() {
+                    let p0 = soup.positions[base_pt as usize + tri[0] as usize];
+                    let p1 = soup.positions[base_pt as usize + tri[1] as usize];
+                    let p2 = soup.positions[base_pt as usize + tri[2] as usize];
+                    let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+                    soup.triangles
+                        .push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
+                    soup.tri_normals.push(n);
+                    soup.tri_colors.push([0.82, 0.76, 0.68]);
+                    soup.tri_entity_ids.push(7000);
+                    soup.tri_materials
+                        .push(kerf_geom::acoustics::AcousticMaterial::FABRIC);
+                }
+            }
+
+            // 3b. Cosserat rods (`entity_id = 7500 + ri`) tessellated into closed 4-sided tubes.
+            for (ri, rod) in mp.rods.iter().enumerate() {
+                let rad = rod.config.radius.max(0.008);
+                let eid = 7500 + ri as u32;
+                let color = [0.88f32, 0.62, 0.24];
+                for seg in 0..rod.positions.len().saturating_sub(1) {
+                    let a = rod.positions[seg];
+                    let b = rod.positions[seg + 1];
+                    let va = rod.velocities.get(seg).copied().unwrap_or([0.0; 3]);
+                    let vb = rod.velocities.get(seg + 1).copied().unwrap_or([0.0; 3]);
+                    let a_prev = sub3(a, mul3(va, dt_frame));
+                    let b_prev = sub3(b, mul3(vb, dt_frame));
+                    let tangent = normalize_or(sub3(b, a), [0.0, 1.0, 0.0]);
+                    let ref_up = if tangent[1].abs() < 0.9 {
+                        [0.0, 1.0, 0.0]
+                    } else {
+                        [1.0, 0.0, 0.0]
+                    };
+                    let u_ax = normalize_or(cross3(tangent, ref_up), [1.0, 0.0, 0.0]);
+                    let v_ax = cross3(tangent, u_ax);
+                    let ring_offs = [
+                        mul3(u_ax, rad),
+                        mul3(v_ax, rad),
+                        mul3(u_ax, -rad),
+                        mul3(v_ax, -rad),
+                    ];
+                    let base = soup.positions.len() as u32;
+                    let s0 = seg as f64 * rad * 2.0;
+                    let s1 = (seg + 1) as f64 * rad * 2.0;
+                    for (k, &off) in ring_offs.iter().enumerate() {
+                        let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
+                        soup.positions.push(add3(a, off));
+                        soup.prev_positions.push(add3(a_prev, off));
+                        soup.rest_positions
+                            .push([rad * ang.cos(), s0, rad * ang.sin()]);
+                    }
+                    for (k, &off) in ring_offs.iter().enumerate() {
+                        let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
+                        soup.positions.push(add3(b, off));
+                        soup.prev_positions.push(add3(b_prev, off));
+                        soup.rest_positions
+                            .push([rad * ang.cos(), s1, rad * ang.sin()]);
+                    }
+                    for k in 0..4u32 {
+                        let kn = (k + 1) & 3;
+                        let q = [
+                            [base + k, base + kn, base + 4 + kn],
+                            [base + k, base + 4 + kn, base + 4 + k],
+                        ];
+                        for tri in q {
+                            let p0 = soup.positions[tri[0] as usize];
+                            let p1 = soup.positions[tri[1] as usize];
+                            let p2 = soup.positions[tri[2] as usize];
+                            let n =
+                                normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+                            soup.triangles.push(tri);
+                            soup.tri_normals.push(n);
+                            soup.tri_colors.push(color);
+                            soup.tri_entity_ids.push(eid);
+                            soup.tri_materials
+                                .push(kerf_geom::acoustics::AcousticMaterial::FABRIC);
+                        }
+                    }
+                }
+            }
+
+            // 3c. MPM continuum particles (`entity_id = 8000`) tessellated as octahedral surface proxies.
+            if let Some(ref mpm) = mp.mpm {
+                let particles = mpm.particles();
+                if !particles.is_empty() {
+                    let stride = (particles.len() / 2048).max(1);
+                    let r = (mpm.config().voxel_size * 0.45).max(0.015);
+                    let color = match mpm.config().material {
+                        MpmMaterial::Liquid { .. } => [0.22f32, 0.54, 0.86],
+                        MpmMaterial::Snow { .. } => [0.92f32, 0.94, 0.97],
+                        MpmMaterial::Sand { .. } => [0.80f32, 0.68, 0.46],
+                        MpmMaterial::NeoHookean { .. } => [0.82f32, 0.34, 0.48],
+                    };
+                    let mat = match mpm.config().material {
+                        MpmMaterial::Liquid { .. } => kerf_geom::acoustics::AcousticMaterial::GLASS,
+                        _ => kerf_geom::acoustics::AcousticMaterial::WOOD,
+                    };
+                    const OCT_VERTS: [[f64; 3]; 6] = [
+                        [1.0, 0.0, 0.0],
+                        [-1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, -1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        [0.0, 0.0, -1.0],
+                    ];
+                    const OCT_FACES: [[u32; 3]; 8] = [
+                        [2, 4, 0],
+                        [2, 1, 4],
+                        [2, 5, 1],
+                        [2, 0, 5],
+                        [3, 0, 4],
+                        [3, 4, 1],
+                        [3, 1, 5],
+                        [3, 5, 0],
+                    ];
+                    for p in particles.iter().step_by(stride) {
+                        let p_prev = sub3(p.pos, mul3(p.vel, dt_frame));
+                        let base = soup.positions.len() as u32;
+                        for v in OCT_VERTS {
+                            let off = mul3(v, r);
+                            soup.positions.push(add3(p.pos, off));
+                            soup.prev_positions.push(add3(p_prev, off));
+                            soup.rest_positions.push(off);
+                        }
+                        for [a, b, c] in OCT_FACES {
+                            let tri = [base + a, base + b, base + c];
+                            let p0 = soup.positions[tri[0] as usize];
+                            let p1 = soup.positions[tri[1] as usize];
+                            let p2 = soup.positions[tri[2] as usize];
+                            let n =
+                                normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+                            soup.triangles.push(tri);
+                            soup.tri_normals.push(n);
+                            soup.tri_colors.push(color);
+                            soup.tri_entity_ids.push(8000);
+                            soup.tri_materials.push(mat);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(soup)
+    }
+
+    /// Unified posed scene [`UnifiedLBVH`] with per-triangle normals, acoustic materials, and
+    /// entity IDs shared between optical AOV rendering, LiDAR, and 4D acoustics.
+    pub fn build_acoustic_bvh_mesh(&self) -> AcousticBvhMesh {
+        let soup = self.build_scene_soup().unwrap_or_default();
+        let bvh = UnifiedLBVH::build_lbvh(&soup.positions, &soup.triangles);
         AcousticBvhMesh {
             bvh,
-            normals,
-            materials,
-            entity_ids,
+            normals: soup.tri_normals,
+            materials: soup.tri_materials,
+            entity_ids: soup.tri_entity_ids,
         }
     }
 
@@ -1690,108 +1854,27 @@ impl SimEnv {
     }
 
     /// Render pixel-aligned multi-AOV frames (`RGB`, `Depth`, `Normals`, `Motion/Optical Flow`,
-    /// `World XYZ`, `Instance ID`) for all configured cameras using `TriangleBvh`.
+    /// `World XYZ`, `Canonical XYZ`, `Instance ID`) for all configured cameras from ONE shared
+    /// [`SceneMeshSoup`] + [`UnifiedLBVH`] covering robot links, props, cloth, Cosserat rods, MPM,
+    /// and volumetric fluid.
     pub fn render_multiview_aovs(&self) -> Result<Vec<CameraAovFrame>> {
         if self.spec.cameras.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Build unified posed triangle soup + per-triangle metadata (entity_id, color, prev_transform).
-        let mut positions: Vec<[f64; 3]> = Vec::new();
-        let mut prev_positions: Vec<[f64; 3]> = Vec::new();
-        let mut triangles: Vec<[u32; 3]> = Vec::new();
-        let mut tri_normals: Vec<[f64; 3]> = Vec::new();
-        let mut tri_colors: Vec<[f32; 3]> = Vec::new();
-        let mut tri_entity_ids: Vec<u32> = Vec::new();
+        let soup = self.build_scene_soup()?;
+        let SceneMeshSoup {
+            positions,
+            prev_positions,
+            rest_positions,
+            triangles,
+            tri_normals,
+            tri_colors,
+            tri_entity_ids,
+            ..
+        } = soup;
 
-        // 1. Robot mesh deformed by current & previous joint poses.
-        if self.rest_robot_geo.point_count() > 0 {
-            let cur_robot = self
-                .articulation
-                .skeleton
-                .skin_geo_dqs(&self.rest_robot_geo, &self.articulation.q)
-                .map_err(|e| EngineError::msg(format!("skinning env robot geo: {e}")))?;
-            let rest_world = self.articulation.skeleton.rest_world_poses();
-            let cur_world = self.articulation.link_poses();
-            let prev_world = &self.prev_link_poses;
-            let joint_attr = match self.rest_robot_geo.point_attrs.get("joint_index") {
-                Some(AttrColumn::Int(v)) => Some(v),
-                _ => None,
-            };
-            let color_attr = match self.rest_robot_geo.point_attrs.get("Cd") {
-                Some(AttrColumn::Vec3(v)) => Some(v),
-                _ => None,
-            };
-
-            let base_pt = positions.len() as u32;
-            for (pt, &pos) in cur_robot.positions.iter().enumerate() {
-                let p_cur = self.articulation.base_pose.apply_point(pos);
-                positions.push(p_cur);
-                let ji = joint_attr
-                    .and_then(|c| c.get(pt).copied())
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                let p_prev =
-                    if ji < cur_world.len() && ji < prev_world.len() && ji < rest_world.len() {
-                        let p_local = cur_world[ji].inverse().apply_point(p_cur);
-                        prev_world[ji].apply_point(p_local)
-                    } else {
-                        p_cur
-                    };
-                prev_positions.push(p_prev);
-            }
-
-            let tris = cur_robot.triangulate_point_indices();
-            for tri in tris {
-                let a = tri[0] as usize;
-                let b = tri[1] as usize;
-                let c = tri[2] as usize;
-                let p0 = positions[base_pt as usize + a];
-                let p1 = positions[base_pt as usize + b];
-                let p2 = positions[base_pt as usize + c];
-                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                let ji = joint_attr
-                    .and_then(|col| col.get(a).copied())
-                    .unwrap_or(0)
-                    .max(0) as u32;
-                let rgb = color_attr
-                    .and_then(|col| col.get(a).copied())
-                    .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-                    .unwrap_or([0.52, 0.58, 0.66]);
-                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
-                tri_normals.push(n);
-                tri_colors.push(rgb);
-                tri_entity_ids.push(2 + ji);
-            }
-        }
-
-        // 2. Dynamic props transformed by current & previous poses.
-        for (pi, (body, mesh)) in self.props.iter().zip(self.prop_meshes.iter()).enumerate() {
-            let prev_pose = self.prev_prop_poses.get(pi).copied().unwrap_or(body.pose);
-            let base_pt = positions.len() as u32;
-            for &p_local in &mesh.positions {
-                positions.push(body.pose.apply_point(p_local));
-                prev_positions.push(prev_pose.apply_point(p_local));
-            }
-            let rgb = self
-                .prop_colors
-                .get(pi)
-                .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
-                .unwrap_or([0.75, 0.35, 0.22]);
-            let eid = self.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32);
-            for tri in mesh.triangulate_point_indices() {
-                let p0 = positions[base_pt as usize + tri[0] as usize];
-                let p1 = positions[base_pt as usize + tri[1] as usize];
-                let p2 = positions[base_pt as usize + tri[2] as usize];
-                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
-                tri_normals.push(n);
-                tri_colors.push(rgb);
-                tri_entity_ids.push(eid);
-            }
-        }
-
-        let mut bvh: Option<TriangleBvh> = None;
+        let mut bvh: Option<UnifiedLBVH> = None;
         let cam_poses = self.resolved_camera_poses();
         let light_dir = self.light_dir;
         let light_col = [
@@ -1804,6 +1887,39 @@ impl SimEnv {
             self.spec.ambient[1] as f32,
             self.spec.ambient[2] as f32,
         ];
+
+        // Collect Posterior v2 StreamC entity velocities once for all cameras in this frame.
+        let mut visible_entities: Vec<VisibleEntity> =
+            Vec::with_capacity(self.articulation.link_twists().len() + self.props.len() + 1);
+        visible_entities.push(VisibleEntity {
+            inst_id: 1,
+            velocity: PosteriorTwist::default(),
+            dirty: false,
+            ref_hash: None,
+        });
+        for (li, twist) in self.articulation.link_twists().iter().enumerate() {
+            visible_entities.push(VisibleEntity {
+                inst_id: 2 + li as u32,
+                velocity: PosteriorTwist {
+                    angular: twist.omega,
+                    linear: twist.v,
+                },
+                dirty: false,
+                ref_hash: None,
+            });
+        }
+        for (pi, body) in self.props.iter().enumerate() {
+            let eid = self.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32);
+            visible_entities.push(VisibleEntity {
+                inst_id: eid,
+                velocity: PosteriorTwist {
+                    angular: body.twist.omega,
+                    linear: body.twist.v,
+                },
+                dirty: false,
+                ref_hash: None,
+            });
+        }
 
         let fluid_volumes = self.multiphysics.as_ref().and_then(|mp| {
             let fluid = mp.fluid.as_ref()?;
@@ -1818,6 +1934,12 @@ impl SimEnv {
             let n_px = (w as usize) * (h as usize);
             let pose = cam_poses[ci];
             let prev_pose = self.prev_cam_poses.get(ci).copied().unwrap_or(pose);
+            let prev_inv = prev_pose.inverse();
+            let fov_rad = cam.fov_y_deg.clamp(5.0, 160.0).to_radians();
+            let fy = 0.5 * (h as f64) / (0.5 * fov_rad).tan();
+            let fx = fy;
+            let cx = 0.5 * (w as f64);
+            let cy = 0.5 * (h as f64);
 
             let mesh_req = crate::backend::MeshAovSceneRequest {
                 positions: &positions,
@@ -1839,144 +1961,192 @@ impl SimEnv {
                 },
             };
 
-            let (mut rgb, mut depth, normals_cam, motion_bwd, world_xyz, mut entity_id) =
-                if let Some(gpu_out) = crate::backend::aov_render_backend()
-                    .and_then(|backend| backend.render_scene_mesh_aovs(&mesh_req))
-                {
-                    (
-                        gpu_out.rgb,
-                        gpu_out.depth,
-                        gpu_out.normals_cam,
-                        gpu_out.motion_bwd,
-                        gpu_out.world_xyz,
-                        gpu_out.entity_id,
-                    )
-                } else {
-                    let bvh_ref =
-                        bvh.get_or_insert_with(|| TriangleBvh::build(&positions, &triangles));
-                    let prev_inv = prev_pose.inverse();
-                    let fov_rad = cam.fov_y_deg.clamp(5.0, 160.0).to_radians();
-                    let fy = 0.5 * (h as f64) / (0.5 * fov_rad).tan();
-                    let fx = fy;
-                    let cx = 0.5 * (w as f64);
-                    let cy = 0.5 * (h as f64);
+            let (
+                mut rgb,
+                mut depth,
+                mut normals_cam,
+                mut motion_bwd,
+                mut world_xyz,
+                mut canonical_xyz,
+                mut entity_id,
+            ) = if let Some(gpu_out) = crate::backend::aov_render_backend()
+                .and_then(|backend| backend.render_scene_mesh_aovs(&mesh_req))
+            {
+                let mut canonical = vec![f32::NAN; n_px * 3];
+                let mut normals = gpu_out.normals_cam;
+                let mut flow = gpu_out.motion_bwd;
+                for idx in 0..n_px {
+                    let id = gpu_out.entity_id[idx];
+                    if id == 0 {
+                        normals[3 * idx] = f32::NAN;
+                        normals[3 * idx + 1] = f32::NAN;
+                        normals[3 * idx + 2] = f32::NAN;
+                        flow[2 * idx] = f32::NAN;
+                        flow[2 * idx + 1] = f32::NAN;
+                        continue;
+                    }
+                    let pw = [
+                        gpu_out.world_xyz[3 * idx] as f64,
+                        gpu_out.world_xyz[3 * idx + 1] as f64,
+                        gpu_out.world_xyz[3 * idx + 2] as f64,
+                    ];
+                    let pc = self.world_to_canonical_for_entity(id, pw);
+                    canonical[3 * idx] = pc[0] as f32;
+                    canonical[3 * idx + 1] = pc[1] as f32;
+                    canonical[3 * idx + 2] = pc[2] as f32;
+                }
+                (
+                    gpu_out.rgb,
+                    gpu_out.depth,
+                    normals,
+                    flow,
+                    gpu_out.world_xyz,
+                    canonical,
+                    gpu_out.entity_id,
+                )
+            } else {
+                let bvh_ref =
+                    bvh.get_or_insert_with(|| UnifiedLBVH::build_lbvh(&positions, &triangles));
 
-                    let mut rgb = vec![0.0f32; n_px * 3];
-                    let mut depth = vec![f32::INFINITY; n_px];
-                    let mut normals_cam = vec![0.0f32; n_px * 3];
-                    let mut motion_bwd = vec![0.0f32; n_px * 2];
-                    let mut world_xyz = vec![f32::NAN; n_px * 3];
-                    let mut entity_id = vec![0u32; n_px];
+                let mut rgb = vec![0.0f32; n_px * 3];
+                let mut depth = vec![f32::INFINITY; n_px];
+                let mut normals_cam = vec![f32::NAN; n_px * 3];
+                let mut motion_bwd = vec![f32::NAN; n_px * 2];
+                let mut world_xyz = vec![f32::NAN; n_px * 3];
+                let mut canonical_xyz = vec![f32::NAN; n_px * 3];
+                let mut entity_id = vec![0u32; n_px];
 
-                    for py in 0..h {
-                        for px in 0..w {
-                            let idx = (py as usize) * (w as usize) + (px as usize);
-                            let u = (px as f64 + 0.5 - cx) / fx;
-                            let v = (py as f64 + 0.5 - cy) / fy;
-                            let dir_cam = normalize_or([u, v, 1.0], [0.0, 0.0, 1.0]);
-                            let dir_world = pose.rot.rotate_vec(dir_cam);
-                            let orig = pose.trans;
+                for py in 0..h {
+                    for px in 0..w {
+                        let idx = (py as usize) * (w as usize) + (px as usize);
+                        let u = (px as f64 + 0.5 - cx) / fx;
+                        let v = (py as f64 + 0.5 - cy) / fy;
+                        let dir_cam = normalize_or([u, v, 1.0], [0.0, 0.0, 1.0]);
+                        let dir_world = pose.rot.rotate_vec(dir_cam);
+                        let orig = pose.trans;
 
-                            let mut best_t = f64::INFINITY;
-                            let mut hit_n_world = [0.0, 1.0, 0.0];
-                            let mut hit_col = [0.0f32; 3];
-                            let mut hit_id = 0u32;
-                            let mut hit_prev_world = [0.0; 3];
+                        let mut best_t = f64::INFINITY;
+                        let mut hit_n_world = [0.0, 1.0, 0.0];
+                        let mut hit_col = [0.0f32; 3];
+                        let mut hit_id = 0u32;
+                        let mut hit_prev_world = [0.0; 3];
+                        let mut hit_canonical = [0.0; 3];
 
-                            // Intersect scene meshes via TriangleBvh.
-                            if let Some(hit) = bvh_ref.first_hit(orig, dir_world, 1e-4, 1e5) {
-                                best_t = hit.t;
-                                let ti = hit.tri_index as usize;
-                                let tri = triangles[ti];
-                                let [b0, b1, b2] = hit.bary;
-                                let pp0 = prev_positions[tri[0] as usize];
-                                let pp1 = prev_positions[tri[1] as usize];
-                                let pp2 = prev_positions[tri[2] as usize];
-                                hit_prev_world = [
-                                    b0 * pp0[0] + b1 * pp1[0] + b2 * pp2[0],
-                                    b0 * pp0[1] + b1 * pp1[1] + b2 * pp2[1],
-                                    b0 * pp0[2] + b1 * pp1[2] + b2 * pp2[2],
-                                ];
-                                let mut nw = tri_normals[ti];
-                                if dot3(nw, dir_world) > 0.0 {
-                                    nw = [-nw[0], -nw[1], -nw[2]];
-                                }
-                                hit_n_world = nw;
-                                hit_col = tri_colors[ti];
-                                hit_id = tri_entity_ids[ti];
+                        // Intersect scene meshes via UnifiedLBVH.
+                        if let Some(hit) = bvh_ref.first_hit(orig, dir_world, 1e-4, 1e5) {
+                            best_t = hit.t;
+                            let ti = hit.tri_index as usize;
+                            let tri = triangles[ti];
+                            let [b0, b1, b2] = hit.bary;
+                            let pp0 = prev_positions[tri[0] as usize];
+                            let pp1 = prev_positions[tri[1] as usize];
+                            let pp2 = prev_positions[tri[2] as usize];
+                            hit_prev_world = [
+                                b0 * pp0[0] + b1 * pp1[0] + b2 * pp2[0],
+                                b0 * pp0[1] + b1 * pp1[1] + b2 * pp2[1],
+                                b0 * pp0[2] + b1 * pp1[2] + b2 * pp2[2],
+                            ];
+                            let rp0 = rest_positions[tri[0] as usize];
+                            let rp1 = rest_positions[tri[1] as usize];
+                            let rp2 = rest_positions[tri[2] as usize];
+                            hit_canonical = [
+                                b0 * rp0[0] + b1 * rp1[0] + b2 * rp2[0],
+                                b0 * rp0[1] + b1 * rp1[1] + b2 * rp2[1],
+                                b0 * rp0[2] + b1 * rp1[2] + b2 * rp2[2],
+                            ];
+                            let mut nw = tri_normals[ti];
+                            if dot3(nw, dir_world) > 0.0 {
+                                nw = [-nw[0], -nw[1], -nw[2]];
                             }
+                            hit_n_world = nw;
+                            hit_col = tri_colors[ti];
+                            hit_id = tri_entity_ids[ti];
+                        }
 
-                            // Intersect analytical ground plane y = ground_y.
-                            if dir_world[1].abs() > 1e-9 {
-                                let t_g = (self.spec.ground_y - orig[1]) / dir_world[1];
-                                if t_g > 1e-4 && t_g < best_t {
-                                    best_t = t_g;
-                                    let p_g = add3(orig, mul3(dir_world, t_g));
-                                    hit_prev_world = p_g;
-                                    hit_n_world = if dir_world[1] < 0.0 {
-                                        [0.0, 1.0, 0.0]
-                                    } else {
-                                        [0.0, -1.0, 0.0]
-                                    };
-                                    // Subtle procedural checkerboard floor cue for optical flow & visual depth.
-                                    let chk =
-                                        ((p_g[0].floor() as i64) + (p_g[2].floor() as i64)) & 1;
-                                    hit_col = if chk == 0 {
-                                        [0.32, 0.34, 0.37]
-                                    } else {
-                                        [0.24, 0.26, 0.29]
-                                    };
-                                    hit_id = 1;
-                                }
-                            }
-
-                            if hit_id != 0 {
-                                let p_world = add3(orig, mul3(dir_world, best_t));
-                                let p_cam = pose.inverse().apply_point(p_world);
-                                let n_cam = normalize_or(
-                                    pose.rot.inverse().rotate_vec(hit_n_world),
-                                    [0.0, 0.0, -1.0],
-                                );
-                                // Lambertian + Blinn-Phong shading in linear scene-referred radiance.
-                                let ndl = dot3(hit_n_world, light_dir).max(0.0) as f32;
-                                let half_v = normalize_or(sub3(light_dir, dir_world), light_dir);
-                                let spec =
-                                    dot3(hit_n_world, half_v).max(0.0).powf(24.0) as f32 * 0.25;
-                                for k in 0..3 {
-                                    rgb[3 * idx + k] = hit_col[k] * (amb[k] + ndl * light_col[k])
-                                        + spec * light_col[k];
-                                }
-                                depth[idx] = p_cam[2].max(0.0) as f32;
-                                world_xyz[3 * idx] = p_world[0] as f32;
-                                world_xyz[3 * idx + 1] = p_world[1] as f32;
-                                world_xyz[3 * idx + 2] = p_world[2] as f32;
-                                normals_cam[3 * idx] = n_cam[0] as f32;
-                                normals_cam[3 * idx + 1] = n_cam[1] as f32;
-                                normals_cam[3 * idx + 2] = n_cam[2] as f32;
-                                entity_id[idx] = hit_id;
-
-                                // Exact backward optical flow: project previous world point into previous camera.
-                                let p_prev_cam = prev_inv.apply_point(hit_prev_world);
-                                if p_prev_cam[2] > 1e-4 {
-                                    let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
-                                    let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
-                                    motion_bwd[2 * idx] = (prev_x - (px as f64 + 0.5)) as f32;
-                                    motion_bwd[2 * idx + 1] = (prev_y - (py as f64 + 0.5)) as f32;
-                                }
-                            } else {
-                                // Sky gradient background (entity_id = 0, depth = +inf).
-                                let sky_t = (py as f32 / h as f32).clamp(0.0, 1.0);
-                                rgb[3 * idx] = 0.08 + 0.07 * sky_t;
-                                rgb[3 * idx + 1] = 0.11 + 0.08 * sky_t;
-                                rgb[3 * idx + 2] = 0.16 + 0.10 * sky_t;
+                        // Intersect analytical ground plane y = ground_y.
+                        if dir_world[1].abs() > 1e-9 {
+                            let t_g = (self.spec.ground_y - orig[1]) / dir_world[1];
+                            if t_g > 1e-4 && t_g < best_t {
+                                best_t = t_g;
+                                let p_g = add3(orig, mul3(dir_world, t_g));
+                                hit_prev_world = p_g;
+                                hit_canonical = p_g;
+                                hit_n_world = if dir_world[1] < 0.0 {
+                                    [0.0, 1.0, 0.0]
+                                } else {
+                                    [0.0, -1.0, 0.0]
+                                };
+                                // Subtle procedural checkerboard floor cue for optical flow & visual depth.
+                                let chk = ((p_g[0].floor() as i64) + (p_g[2].floor() as i64)) & 1;
+                                hit_col = if chk == 0 {
+                                    [0.32, 0.34, 0.37]
+                                } else {
+                                    [0.24, 0.26, 0.29]
+                                };
+                                hit_id = 1;
                             }
                         }
+
+                        if hit_id != 0 {
+                            let p_world = add3(orig, mul3(dir_world, best_t));
+                            let p_cam = pose.inverse().apply_point(p_world);
+                            let n_cam = normalize_or(
+                                pose.rot.inverse().rotate_vec(hit_n_world),
+                                [0.0, 0.0, -1.0],
+                            );
+                            // Lambertian + Blinn-Phong shading in linear scene-referred radiance.
+                            let ndl = dot3(hit_n_world, light_dir).max(0.0) as f32;
+                            let half_v = normalize_or(sub3(light_dir, dir_world), light_dir);
+                            let spec = dot3(hit_n_world, half_v).max(0.0).powf(24.0) as f32 * 0.25;
+                            for k in 0..3 {
+                                rgb[3 * idx + k] = hit_col[k] * (amb[k] + ndl * light_col[k])
+                                    + spec * light_col[k];
+                            }
+                            depth[idx] = p_cam[2].max(0.0) as f32;
+                            world_xyz[3 * idx] = p_world[0] as f32;
+                            world_xyz[3 * idx + 1] = p_world[1] as f32;
+                            world_xyz[3 * idx + 2] = p_world[2] as f32;
+                            canonical_xyz[3 * idx] = hit_canonical[0] as f32;
+                            canonical_xyz[3 * idx + 1] = hit_canonical[1] as f32;
+                            canonical_xyz[3 * idx + 2] = hit_canonical[2] as f32;
+                            normals_cam[3 * idx] = n_cam[0] as f32;
+                            normals_cam[3 * idx + 1] = n_cam[1] as f32;
+                            normals_cam[3 * idx + 2] = n_cam[2] as f32;
+                            entity_id[idx] = hit_id;
+
+                            // Exact backward optical flow: project previous world point into previous camera.
+                            let p_prev_cam = prev_inv.apply_point(hit_prev_world);
+                            if p_prev_cam[2] > 1e-4 {
+                                let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
+                                let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
+                                motion_bwd[2 * idx] = (prev_x - (px as f64 + 0.5)) as f32;
+                                motion_bwd[2 * idx + 1] = (prev_y - (py as f64 + 0.5)) as f32;
+                            } else {
+                                motion_bwd[2 * idx] = 0.0;
+                                motion_bwd[2 * idx + 1] = 0.0;
+                            }
+                        } else {
+                            // Sky gradient background (entity_id = 0, depth = +inf, geom AOVs = NaN).
+                            let sky_t = (py as f32 / h as f32).clamp(0.0, 1.0);
+                            rgb[3 * idx] = 0.08 + 0.07 * sky_t;
+                            rgb[3 * idx + 1] = 0.11 + 0.08 * sky_t;
+                            rgb[3 * idx + 2] = 0.16 + 0.10 * sky_t;
+                        }
                     }
-                    (rgb, depth, normals_cam, motion_bwd, world_xyz, entity_id)
-                };
+                }
+                (
+                    rgb,
+                    depth,
+                    normals_cam,
+                    motion_bwd,
+                    world_xyz,
+                    canonical_xyz,
+                    entity_id,
+                )
+            };
 
             // Z-composite unified sparse volumetric fluid/smoke/fire radiance over the camera AOV
-            // frame using the same GPU/CPU DDA raymarcher (`render_sparse_volume_exr`).
+            // frame using the same GPU/CPU DDA raymarcher (`render_sparse_volume_exr`, Camera-Z).
             if let Some((ref rho, ref temp)) = fluid_volumes {
                 let cam_fwd = pose.rot.rotate_vec([0.0, 0.0, 1.0]);
                 let cam_up = pose.rot.rotate_vec([0.0, -1.0, 0.0]);
@@ -2028,11 +2198,45 @@ impl SimEnv {
                             if alpha > 0.5 && visible {
                                 depth[idx] = vz_i;
                                 entity_id[idx] = 9000; // fluid volume entity class
+                                let py = (idx / (w as usize)) as f64;
+                                let px = (idx % (w as usize)) as f64;
+                                let u = (px + 0.5 - cx) / fx;
+                                let v = (py + 0.5 - cy) / fy;
+                                let z = f64::from(vz_i);
+                                let p_world = pose.apply_point([u * z, v * z, z]);
+                                world_xyz[3 * idx] = p_world[0] as f32;
+                                world_xyz[3 * idx + 1] = p_world[1] as f32;
+                                world_xyz[3 * idx + 2] = p_world[2] as f32;
+                                canonical_xyz[3 * idx] = p_world[0] as f32;
+                                canonical_xyz[3 * idx + 1] = p_world[1] as f32;
+                                canonical_xyz[3 * idx + 2] = p_world[2] as f32;
+                                normals_cam[3 * idx] = 0.0;
+                                normals_cam[3 * idx + 1] = 0.0;
+                                normals_cam[3 * idx + 2] = -1.0;
+                                let p_prev_cam = prev_inv.apply_point(p_world);
+                                if p_prev_cam[2] > 1e-4 {
+                                    let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
+                                    let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
+                                    motion_bwd[2 * idx] = (prev_x - (px + 0.5)) as f32;
+                                    motion_bwd[2 * idx + 1] = (prev_y - (py + 0.5)) as f32;
+                                } else {
+                                    motion_bwd[2 * idx] = 0.0;
+                                    motion_bwd[2 * idx + 1] = 0.0;
+                                }
                             }
                         }
                     }
                 }
             }
+
+            let (_, raw_sources) = self.resolved_acoustic_sources_and_listener(ci);
+            let audio_sources: Vec<AudioSource> = raw_sources
+                .into_iter()
+                .map(|(src, inst_id)| AudioSource {
+                    inst_id,
+                    position_m: src.position,
+                })
+                .collect();
 
             frames.push(CameraAovFrame {
                 camera_name: cam.name.clone(),
@@ -2048,10 +2252,28 @@ impl SimEnv {
                 normals_cam,
                 motion_bwd,
                 world_xyz,
+                canonical_xyz,
                 entity_id,
+                visible_entities: visible_entities.clone(),
+                audio_sources,
             });
         }
         Ok(frames)
+    }
+
+    fn world_to_canonical_for_entity(&self, entity_id: u32, p_world: [f64; 3]) -> [f64; 3] {
+        if entity_id >= 2 && entity_id < 1000 {
+            let ji = (entity_id - 2) as usize;
+            if let Some(pose) = self.articulation.link_poses().get(ji) {
+                return pose.inverse().apply_point(p_world);
+            }
+        }
+        if let Some(pi) = self.prop_ids.iter().position(|&id| id == entity_id)
+            && let Some(body) = self.props.get(pi)
+        {
+            return body.pose.inverse().apply_point(p_world);
+        }
+        p_world
     }
 
     fn build_observation(&self, rendered: Option<&[CameraAovFrame]>) -> EnvObservation {
@@ -2126,7 +2348,21 @@ impl SimEnv {
     }
 }
 
-/// Shared posed [`TriangleBvh`] geometry + acoustic material metadata built once per scene frame
+/// Internal canonical triangle soup produced once by [`SimEnv::build_scene_soup`] and shared
+/// across optical multi-view AOVs, BVH LiDAR, and 4D acoustics.
+#[derive(Clone, Debug, Default)]
+struct SceneMeshSoup {
+    positions: Vec<[f64; 3]>,
+    prev_positions: Vec<[f64; 3]>,
+    rest_positions: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+    tri_normals: Vec<[f64; 3]>,
+    tri_colors: Vec<[f32; 3]>,
+    tri_entity_ids: Vec<u32>,
+    tri_materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
+}
+
+/// Shared posed [`UnifiedLBVH`] geometry + acoustic material metadata built once per scene frame
 /// for optical rendering, LiDAR, and 4D acoustics.
 #[derive(Clone, Debug)]
 pub struct AcousticBvhMesh {
@@ -2190,8 +2426,84 @@ impl VecSimEnv {
     }
 
     /// Advance all $B$ environments in parallel by one frame tick under per-env `actions`.
+    ///
+    /// When `B > 1`, a [`crate::backend::SimGpuBackend`] is registered, and every environment runs
+    /// an active MPM continuum without custom per-particle CPU wrangles, all $B$ MPM solvers are
+    /// dispatched in ONE batched GPU submission via [`crate::backend::SimGpuBackend::step_mpm_batch_solvers`]
+    /// while articulations/props/sensors step in parallel.
     pub fn step_all(&mut self, actions: &[EnvAction]) -> Result<Vec<EnvStepResult>> {
         let default_action = EnvAction::default();
+        let can_batch_mpm = self.envs.len() > 1
+            && crate::backend::sim_gpu_backend().is_some()
+            && self.envs.iter().all(|e| {
+                e.field_kernel.is_none()
+                    && e.props.is_empty()
+                    && e.multiphysics.as_ref().is_some_and(|w| {
+                        w.mpm.is_some()
+                            && w.fluid.is_none()
+                            && w.cloth.is_none()
+                            && w.rods.is_empty()
+                    })
+            });
+        if can_batch_mpm && let Some(backend) = crate::backend::sim_gpu_backend() {
+            let fps = if self.envs[0].spec.fps.is_finite() && self.envs[0].spec.fps > 0.0 {
+                self.envs[0].spec.fps
+            } else {
+                24.0
+            };
+            let substeps = self.envs[0].spec.substeps.max(1);
+            let dt = (1.0 / fps) / (substeps as f64);
+            let same_clock = self.envs.iter().all(|e| {
+                (e.spec.fps - self.envs[0].spec.fps).abs() < 1e-9
+                    && e.spec.substeps == self.envs[0].spec.substeps
+            });
+            if same_clock {
+                let mut mpm_batch: Vec<MpmSolver> = self
+                    .envs
+                    .iter_mut()
+                    .filter_map(|e| e.multiphysics.as_mut().and_then(|w| w.mpm.take()))
+                    .collect();
+                if mpm_batch.len() == self.envs.len() {
+                    let mut all_ok = true;
+                    for _ in 0..substeps {
+                        if backend.step_mpm_batch_solvers(&mut mpm_batch, dt).is_none() {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        // Step articulation/metrics/sensors in parallel while MPM is already stepped.
+                        let results: Result<Vec<EnvStepResult>> = self
+                            .envs
+                            .par_iter_mut()
+                            .enumerate()
+                            .map(|(i, env)| {
+                                let act = actions.get(i).unwrap_or(&default_action);
+                                env.step(act)
+                            })
+                            .collect();
+                        for (env, mpm) in self.envs.iter_mut().zip(mpm_batch.into_iter()) {
+                            if let Some(ref mut w) = env.multiphysics {
+                                w.mpm = Some(mpm);
+                            }
+                        }
+                        if let Ok(mut res) = results {
+                            for (env, r) in self.envs.iter().zip(res.iter_mut()) {
+                                r.obs = env.build_observation(None);
+                            }
+                            return Ok(res);
+                        }
+                        return results;
+                    }
+                }
+                // Restore MPM solvers before falling back to standard coupled CPU/per-env stepping.
+                for (env, mpm) in self.envs.iter_mut().zip(mpm_batch.into_iter()) {
+                    if let Some(ref mut w) = env.multiphysics {
+                        w.mpm = Some(mpm);
+                    }
+                }
+            }
+        }
         self.envs
             .par_iter_mut()
             .enumerate()
@@ -2631,36 +2943,6 @@ fn eval_batch_policy(
             .cloned()
             .unwrap_or_else(|| vec![0.0; n_dof]),
     }
-}
-
-/// IEEE 754 binary32 -> binary16 (round-to-nearest-even) encoder with zero external dependencies.
-#[inline]
-fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 0xff {
-        // Inf or NaN
-        return if mant == 0 {
-            sign | 0x7c00
-        } else {
-            sign | 0x7e00 | ((mant >> 13) as u16)
-        };
-    }
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (14 - new_exp);
-        return sign | (m as u16);
-    }
-    sign | ((new_exp as u16) << 10) | ((mant >> 13) as u16)
 }
 
 #[inline]
@@ -3158,5 +3440,88 @@ mod tests {
         let frames = vec_env.render_spatial_audio_all(0, 48_000, 512).unwrap();
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].interleaved_f32.len(), 1024);
+    }
+
+    #[test]
+    fn unified_scene_lbvh_includes_mpm_rods_and_canonical_kpb2_emits_required_streams() {
+        let mut spec = sample_env_spec();
+        spec.cameras[0].width = 40;
+        spec.cameras[0].height = 30;
+        spec.cameras[0].eye = [0.0, 0.7, 1.5];
+        spec.cameras[0].target = [0.0, 0.5, 0.0];
+        spec.mpm = Some(CoupledMpmSpec {
+            graph: crate::geo_graph::GeoGraphSpec {
+                nodes: vec![serde_json::from_value(serde_json::json!({
+                    "id": "b",
+                    "op": "seed_box",
+                    "size": [0.35, 0.35, 0.35],
+                    "divisions": [1, 1, 1]
+                }))
+                .unwrap()],
+                output: "b".into(),
+            },
+            material: MpmMaterialSpec::Liquid {
+                bulk_modulus: 1200.0,
+                viscosity: 0.05,
+            },
+            dims: [12, 12, 12],
+            voxel_size: 0.08,
+            origin: [-0.48, 0.15, -0.48],
+            particle_spacing: 0.07,
+            density: 1000.0,
+            initial_velocity: [0.0; 3],
+        });
+        spec.rods = vec![CoupledRodSpec {
+            start: [-0.35, 0.65, 0.35],
+            end: [0.35, 0.65, 0.35],
+            segments: 6,
+            radius: 0.03,
+            pinned_nodes: vec![0, 6],
+        }];
+
+        let mut env = SimEnv::new(spec).unwrap();
+        env.reset(7, None).unwrap();
+        env.step(&EnvAction { values: vec![0.2] }).unwrap();
+
+        let mesh = env.build_acoustic_bvh_mesh();
+        assert!(
+            mesh.entity_ids.contains(&7500),
+            "unified acoustic/LiDAR LBVH must include Cosserat rod geometry (entity 7500)"
+        );
+        assert!(
+            mesh.entity_ids.contains(&8000),
+            "unified acoustic/LiDAR LBVH must include MPM continuum proxies (entity 8000)"
+        );
+
+        let aovs = env.render_multiview_aovs().unwrap();
+        assert_eq!(aovs.len(), 1);
+        let f = &aovs[0];
+        assert!(
+            f.entity_id.contains(&7500) || f.entity_id.contains(&8000),
+            "camera AOV render must visibly intersect Cosserat rods or MPM particles"
+        );
+        assert_eq!(f.canonical_xyz.len(), (f.width * f.height * 3) as usize);
+        assert!(
+            !f.visible_entities.is_empty(),
+            "StreamC visible_entities must be populated"
+        );
+        assert!(
+            !f.audio_sources.is_empty(),
+            "StreamC audio_sources must be populated"
+        );
+
+        let bytes =
+            encode_episode_kpb2(&aovs, env.spec.fps, 0, &env.sampled, &env.spec.diffusion).unwrap();
+        let parsed =
+            kerf_generate_api::kpb2::Container::parse(&bytes, kerf_generate_api::kpb2::Kind::File)
+                .expect("canonical KPB2 container parses cleanly");
+        assert!(
+            parsed.tensor("canonical_xyz").is_some(),
+            "canonical KPB2 must include required `canonical_xyz` tensor"
+        );
+        let manifest: kerf_generate_api::kpb2::Kpb2Manifest =
+            serde_json::from_value(parsed.manifest.clone()).expect("valid Kpb2Manifest");
+        assert!(!manifest.stream_c[0].entities.is_empty());
+        assert!(manifest.stream_c[0].audio_window.is_some());
     }
 }

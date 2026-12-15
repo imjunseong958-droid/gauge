@@ -475,10 +475,11 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let alpha = clamp(1.0 - transmittance, 0.0, 1.0);
     if shade_mode == 3u {
-        let ray_depth = select(0.0, scatter_weighted_t / scatter_weight_sum, scatter_weight_sum > 1e-6);
+        let mean_t = select(0.0, scatter_weighted_t / scatter_weight_sum, scatter_weight_sum > 1e-6);
+        let cam_z = (mean_t / vol_units_per_world_unit) * ahead_per_world_unit;
         out_rgba[idx] = vec4<f32>(rad.x, rad.y, rad.z, alpha);
-        out_depth[idx] = select(DEPTH_INF, ray_depth, scatter_weight_sum > 1e-6);
-        out_aov[idx] = vec4<f32>(ray_depth, integrated_density, integrated_emission, 0.0);
+        out_depth[idx] = select(DEPTH_INF, cam_z, scatter_weight_sum > 1e-6);
+        out_aov[idx] = vec4<f32>(cam_z, integrated_density, integrated_emission, 0.0);
         return;
     }
 

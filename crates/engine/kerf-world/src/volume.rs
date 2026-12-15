@@ -463,8 +463,9 @@ pub fn render_sparse_volume_exr_cpu(
                 }
 
                 let alpha = (1.0 - transmittance).clamp(0.0, 1.0);
+                let cos_z = dot3(dir, forward).max(0.0);
                 let depth = if depth_weight > 1e-6 {
-                    weighted_depth / depth_weight
+                    (weighted_depth / depth_weight) * cos_z
                 } else {
                     0.0
                 };
@@ -539,4 +540,45 @@ pub fn render_sparse_volume_exr_cpu(
         peak_radiance_acescg: peak_radiance,
     };
     (img, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_depth_is_planar_camera_z_not_radial_ray_distance() {
+        // Build a uniform flat smoke slab spanning x in [-3, 3], y in [-1, 1], z in [-0.2, 0.2]
+        // at Z = 0, viewed by a wide-FOV camera at (0, 0, 2) looking toward (0, 0, 0).
+        // True planar Camera-Z is ~2.0 at BOTH center and off-axis pixels, whereas radial distance
+        // at off-axis corner pixels is > 2.4.
+        let mut dense = vec![0.0f32; 32 * 16 * 8];
+        for iz in 2..6 {
+            for iy in 2..14 {
+                for ix in 2..30 {
+                    dense[ix + 32 * (iy + 16 * iz)] = 4.0;
+                }
+            }
+        }
+        let vol = SparseVolume::from_dense([32, 16, 8], [-3.2, -1.6, -0.4], 0.2, &dense, 0.0, 1e-3);
+        let cfg = VolumeRenderConfig {
+            width: 33,
+            height: 17,
+            camera_pos: [0.0, 0.0, 2.0],
+            camera_target: [0.0, 0.0, 0.0],
+            camera_up: [0.0, 1.0, 0.0],
+            fov_deg: 70.0,
+            shadow_steps: 2,
+            ..Default::default()
+        };
+        let (exr, _) = render_sparse_volume_exr_cpu(&vol, None, &cfg);
+        let z = exr.channels.get("depth.Z").expect("depth.Z channel");
+        let center_z = z[8 * 33 + 16];
+        let off_axis_z = z[8 * 33 + 5]; // strongly off-axis horizontally (~38 deg -> cos ~ 0.78)
+        assert!(center_z > 1.5 && center_z < 2.5, "center_z={center_z}");
+        assert!(
+            (off_axis_z - center_z).abs() < 0.25,
+            "planar Camera-Z must stay near center_z={center_z} on flat slab, got off_axis_z={off_axis_z}"
+        );
+    }
 }

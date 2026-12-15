@@ -1477,6 +1477,229 @@ fn unreachable_entry(name: &str) -> Result<PacketData> {
     Err(tensor_error(name, "it has neither bytes nor a slab"))
 }
 
+/// One frame of pixel-aligned multi-AOV geometry, radiance, and Stream C metadata fed into the
+/// single canonical Posterior v2 `.kpb2` file writer ([`encode_canonical_sequence_kpb2`]).
+pub struct CanonicalSequenceFrame<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Linear Rec.709 scene-referred radiance `[H * W * 3]` (encoded as `f16`).
+    pub direct_radiance: &'a [f32],
+    /// Planar Camera-Z depth in metres `[H * W]` (`+inf` on sky/miss, encoded as `f32`).
+    pub depth: &'a [f32],
+    /// World-space surface XYZ `[H * W * 3]` (`NaN` on sky/miss, encoded as `f32`).
+    pub world_xyz: &'a [f32],
+    /// Rest-frame / canonical-pose entity XYZ `[H * W * 3]` (`NaN` on sky/miss, encoded as `f32`).
+    pub canonical_xyz: &'a [f32],
+    /// Camera-space unit surface normals `[H * W * 3]` (`NaN` on sky/miss, encoded as `f16`).
+    pub normals_cam: &'a [f32],
+    /// Backward optical flow in pixels to the previous frame (`+x right, +y down`, `[H * W * 2]`, `f16`).
+    pub motion_bwd: &'a [f32],
+    /// Per-pixel instance ID `[H * W]` (`0` on sky/miss, encoded as `u32`).
+    pub entity_id: &'a [u32],
+    /// Structured per-frame Stream C world state (camera, clock, lighting, entities, audio window).
+    pub stream_c: StreamC,
+}
+
+/// Canonical Posterior v2 `.kpb2` sequence writer shared across interactive simulation rollouts
+/// (`kerf-world`) and offline dataset generation, guaranteeing `canonical_xyz`, `entity_id`,
+/// `normals_cam`, `motion_bwd`, and `StreamC` schema compliance in one place.
+pub fn encode_canonical_sequence_kpb2(
+    frames: &[CanonicalSequenceFrame<'_>],
+    extra: Map<String, Value>,
+) -> Result<Vec<u8>> {
+    if frames.is_empty() {
+        return Err(Kpb2Error::Manifest(
+            "cannot encode an empty frame sequence to `.kpb2`".to_owned(),
+        ));
+    }
+    let t = u32::try_from(frames.len())
+        .map_err(|_| Kpb2Error::Manifest("frame count exceeds u32::MAX".to_owned()))?;
+    let w = frames[0].width;
+    let h = frames[0].height;
+    let n_px = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| Kpb2Error::Manifest("frame resolution overflow".to_owned()))?;
+    let total_px = (frames.len())
+        .checked_mul(n_px)
+        .ok_or_else(|| Kpb2Error::Manifest("sequence pixel count overflow".to_owned()))?;
+
+    let mut rgb_f16 = Vec::with_capacity(total_px * 3 * 2);
+    let mut depth_f32 = Vec::with_capacity(total_px * 4);
+    let mut world_f32 = Vec::with_capacity(total_px * 3 * 4);
+    let mut canonical_f32 = Vec::with_capacity(total_px * 3 * 4);
+    let mut norm_f16 = Vec::with_capacity(total_px * 3 * 2);
+    let mut flow_f16 = Vec::with_capacity(total_px * 2 * 2);
+    let mut id_u32 = Vec::with_capacity(total_px * 4);
+    let mut stream_c = Vec::with_capacity(frames.len());
+
+    for (fi, f) in frames.iter().enumerate() {
+        if f.width != w || f.height != h {
+            return Err(Kpb2Error::Manifest(format!(
+                "frame {fi} size {}x{} disagrees with frame 0 size {w}x{h}",
+                f.width, f.height
+            )));
+        }
+        if f.direct_radiance.len() != n_px * 3
+            || f.depth.len() != n_px
+            || f.world_xyz.len() != n_px * 3
+            || f.canonical_xyz.len() != n_px * 3
+            || f.normals_cam.len() != n_px * 3
+            || f.motion_bwd.len() != n_px * 2
+            || f.entity_id.len() != n_px
+        {
+            return Err(Kpb2Error::Manifest(format!(
+                "frame {fi} AOV buffer lengths do not match {w}x{h}"
+            )));
+        }
+        for &v in f.direct_radiance {
+            rgb_f16.extend_from_slice(&crate::posterior::f16_from_f32(v).to_le_bytes());
+        }
+        for &v in f.depth {
+            depth_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in f.world_xyz {
+            world_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in f.canonical_xyz {
+            canonical_f32.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in f.normals_cam {
+            norm_f16.extend_from_slice(&crate::posterior::f16_from_f32(v).to_le_bytes());
+        }
+        for &v in f.motion_bwd {
+            flow_f16.extend_from_slice(&crate::posterior::f16_from_f32(v).to_le_bytes());
+        }
+        for &id in f.entity_id {
+            id_u32.extend_from_slice(&id.to_le_bytes());
+        }
+        stream_c.push(f.stream_c.clone());
+    }
+
+    let tensors = [
+        TensorOut {
+            name: "direct_radiance",
+            dtype: Dtype::F16,
+            shape: [t, h, w, 3],
+            data: Data::Inline(&rgb_f16),
+        },
+        TensorOut {
+            name: "depth",
+            dtype: Dtype::F32,
+            shape: [t, h, w, 1],
+            data: Data::Inline(&depth_f32),
+        },
+        TensorOut {
+            name: "world_xyz",
+            dtype: Dtype::F32,
+            shape: [t, h, w, 3],
+            data: Data::Inline(&world_f32),
+        },
+        TensorOut {
+            name: "canonical_xyz",
+            dtype: Dtype::F32,
+            shape: [t, h, w, 3],
+            data: Data::Inline(&canonical_f32),
+        },
+        TensorOut {
+            name: "normals_cam",
+            dtype: Dtype::F16,
+            shape: [t, h, w, 3],
+            data: Data::Inline(&norm_f16),
+        },
+        TensorOut {
+            name: "motion_bwd",
+            dtype: Dtype::F16,
+            shape: [t, h, w, 2],
+            data: Data::Inline(&flow_f16),
+        },
+        TensorOut {
+            name: "entity_id",
+            dtype: Dtype::U32,
+            shape: [t, h, w, 1],
+            data: Data::Inline(&id_u32),
+        },
+    ];
+
+    let kpb2_manifest = Kpb2Manifest {
+        frames: t,
+        size: [w, h],
+        tensors: Vec::new(),
+        stream_c,
+        cross_time_holdout: None,
+        extra,
+    };
+    let manifest =
+        manifest_object(&kpb2_manifest).map_err(|e| Kpb2Error::Manifest(e.to_string()))?;
+    encode(Kind::File, 0, Continuity::Cut, manifest, &tensors, true)
+        .map_err(|e| Kpb2Error::Manifest(e.to_string()))
+}
+
+/// Minimum eigenvalue $\lambda_{\min}(G)$ of a packed symmetric 2×2 pullback metric tensor
+/// `[g11, g12, g22]`, matching `eigen_2x2_symmetric` in `services/kerf-gen`.
+#[inline]
+pub fn metric_tensor_min_eigenvalue(g11: f32, g12: f32, g22: f32) -> f32 {
+    let trace = g11 + g22;
+    let diff = g11 - g22;
+    let disc = (diff * diff + 4.0 * g12 * g12).max(0.0).sqrt();
+    0.5 * (trace - disc)
+}
+
+/// Check that a model kept what the policy says is observed: every pixel whose `precision` is
+/// `min_precision` or more is, in `made` (`hdr_linear_rgb`), the `footage_rgb` it was sent, bit
+/// for bit — except pixels gated as sub-Nyquist ($\lambda_{\min}(G) < 0.999$) when
+/// `use_metric_nyquist_gating` is enabled and `anisotropy` (`[g11, g12, g22]` per pixel) is given.
+pub fn verify_posterior_consistency_with_policy(
+    footage_rgb: &[u8],
+    precision: &[f32],
+    anisotropy: Option<&[f32]>,
+    min_precision: f64,
+    use_metric_nyquist_gating: bool,
+    made: &[u8],
+) -> std::result::Result<u64, String> {
+    if footage_rgb.len() != precision.len() * 6 || made.len() != footage_rgb.len() {
+        return Err(format!(
+            "the footage ({} bytes), the precision ({} pixels) and what was made ({} bytes) are not of the same pixels",
+            footage_rgb.len(),
+            precision.len(),
+            made.len()
+        ));
+    }
+    if let Some(aniso) = anisotropy
+        && aniso.len() != precision.len() * 3
+    {
+        return Err(format!(
+            "the anisotropy ({} floats) does not match the precision ({} pixels × 3)",
+            aniso.len(),
+            precision.len()
+        ));
+    }
+    let mut observed = 0;
+    for (pixel, known) in precision.iter().enumerate() {
+        if f64::from(*known) < min_precision {
+            continue;
+        }
+        if use_metric_nyquist_gating && let Some(aniso) = anisotropy {
+            let at3 = pixel * 3;
+            let (g11, g12, g22) = (aniso[at3], aniso[at3 + 1], aniso[at3 + 2]);
+            if g11.is_finite()
+                && g12.is_finite()
+                && g22.is_finite()
+                && metric_tensor_min_eigenvalue(g11, g12, g22) < 0.999
+            {
+                continue;
+            }
+        }
+        let at = pixel * 6..pixel * 6 + 6;
+        if footage_rgb[at.clone()] != made[at] {
+            return Err(format!(
+                "pixel {pixel} is observed (precision {known}) and the model changed it"
+            ));
+        }
+        observed += 1;
+    }
+    Ok(observed)
+}
+
 /// Check that a model kept what the policy says is observed: every pixel whose `precision` is
 /// `min_precision` or more is, in `made` (`hdr_linear_rgb`), the `footage_rgb` it was sent, bit
 /// for bit. Both are `f16` RGB of the same pixels, `precision` one `f32` a pixel, finite where
@@ -1489,26 +1712,60 @@ pub fn verify_posterior_consistency(
     min_precision: f64,
     made: &[u8],
 ) -> std::result::Result<u64, String> {
-    if footage_rgb.len() != precision.len() * 6 || made.len() != footage_rgb.len() {
-        return Err(format!(
-            "the footage ({} bytes), the precision ({} pixels) and what was made ({} bytes) are not of the same pixels",
-            footage_rgb.len(),
-            precision.len(),
-            made.len()
-        ));
+    verify_posterior_consistency_with_policy(
+        footage_rgb,
+        precision,
+        None,
+        min_precision,
+        false,
+        made,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::posterior::{f16_from_f32, PosteriorPolicy};
+
+    #[test]
+    fn nyquist_gating_default_is_true_and_consistency_honors_metric_eigenvalue() {
+        assert!(PosteriorPolicy::default().use_metric_nyquist_gating);
+        let de: PosteriorPolicy = serde_json::from_str(r#"{"mode":"forward"}"#).unwrap();
+        assert!(de.use_metric_nyquist_gating);
+
+        let rgb = |v: f32| -> Vec<u8> {
+            let h = f16_from_f32(v).to_le_bytes();
+            vec![h[0], h[1], h[0], h[1], h[0], h[1]]
+        };
+        let mut footage = rgb(0.25);
+        footage.extend(rgb(0.75));
+        let mut made = rgb(0.9); // Pixel 0 changed (sub-Nyquist)
+        made.extend(rgb(0.75)); // Pixel 1 kept (Nyquist-adequate)
+        let precision = [8.0f32, 8.0];
+        // Pixel 0 has lambda_min = 0.25 < 0.999 (sub-Nyquist); Pixel 1 has lambda_min = 2.0 >= 1.0.
+        let aniso = [0.25f32, 0.0, 2.0, 2.0, 0.0, 3.0];
+
+        // With Nyquist gating enabled, pixel 0 is allowed to synthesize finer detail; pixel 1 is held.
+        let kept = verify_posterior_consistency_with_policy(
+            &footage,
+            &precision,
+            Some(&aniso),
+            1.0,
+            true,
+            &made,
+        )
+        .expect("sub-Nyquist pixel should be gated");
+        assert_eq!(kept, 1);
+
+        // With Nyquist gating disabled, changing pixel 0 must fail consistency.
+        assert!(verify_posterior_consistency_with_policy(
+            &footage,
+            &precision,
+            Some(&aniso),
+            1.0,
+            false,
+            &made
+        )
+        .is_err());
     }
-    let mut observed = 0;
-    for (pixel, known) in precision.iter().enumerate() {
-        if f64::from(*known) < min_precision {
-            continue;
-        }
-        let at = pixel * 6..pixel * 6 + 6;
-        if footage_rgb[at.clone()] != made[at] {
-            return Err(format!(
-                "pixel {pixel} is observed (precision {known}) and the model changed it"
-            ));
-        }
-        observed += 1;
-    }
-    Ok(observed)
 }

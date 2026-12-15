@@ -690,8 +690,12 @@ pub struct PairedRef {
     pub size: [u32; 2],
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// What a model is asked to do, and how far to hold to what is observed.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PosteriorPolicy {
     pub mode: Mode,
     /// Pixels whose `precision` is this or more are held to: the model hands them back as
@@ -702,7 +706,7 @@ pub struct PosteriorPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_observed_min_precision: Option<f64>,
     /// Whether detail finer than a surface's sampling (its `anisotropy`) is left to the model.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub use_metric_nyquist_gating: bool,
     /// For a model that works in two stages, how far through its steps it moves from
     /// structure (Stream B and the paired references' XYZ) to appearance (their RGB alone).
@@ -711,6 +715,18 @@ pub struct PosteriorPolicy {
     /// What a model reads that is its own, by name.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub extra: Map<String, Value>,
+}
+
+impl Default for PosteriorPolicy {
+    fn default() -> Self {
+        Self {
+            mode: Mode::default(),
+            preserve_observed_min_precision: None,
+            use_metric_nyquist_gating: true,
+            structure_switch_ratio: None,
+            extra: Map::new(),
+        }
+    }
 }
 
 /// Stream C of a frame: its world, as JSON.

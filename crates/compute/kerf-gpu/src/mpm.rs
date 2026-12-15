@@ -9,6 +9,8 @@ pub(crate) const MPM_WGSL: &str = include_str!("mpm.wgsl");
 
 const FIXED_SCALE: f32 = 65536.0;
 const INV_FIXED_SCALE: f32 = 1.0 / FIXED_SCALE;
+const P_STATE_STRIDE: usize = 19;
+const SOLID_IMPULSE_STRIDE: usize = 8;
 
 /// Lazily built 3D batched MLS-MPM compute pipelines (including fused `mpm_g2p2g`).
 pub struct Kernels {
@@ -42,6 +44,7 @@ impl Kernels {
             },
             count: None,
         };
+        // 7 storage buffers total (<= 8 WebGPU/OpenCL limit).
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kerf-mpm-layout"),
             entries: &[
@@ -60,9 +63,8 @@ impl Kernels {
                 storage_rw(3),
                 storage_rw(4),
                 storage_rw(5),
-                storage_rw(6),
+                storage_ro(6),
                 storage_rw(7),
-                storage_ro(8),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -108,7 +110,7 @@ struct MpmUniforms {
     extra: [u32; 4],
 }
 
-/// Analytic moving solid SDF boundary evaluated on GPU MPM grid nodes (`struct GpuSolidSdf`, 64 bytes).
+/// Analytic moving solid SDF boundary evaluated on GPU MPM grid nodes (`struct GpuSolidSdf`, 80 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuSolidSdf {
@@ -120,6 +122,8 @@ pub struct GpuSolidSdf {
     pub extents_fric: [f32; 4],
     /// `[vx, vy, vz, margin]`.
     pub vel_margin: [f32; 4],
+    /// `[env_id, 0, 0, 0]` (`u32::MAX` applies to every batched environment).
+    pub env_meta: [u32; 4],
 }
 
 impl GpuSolidSdf {
@@ -129,6 +133,7 @@ impl GpuSolidSdf {
             rot_quat: [0.0, 0.0, 0.0, 1.0],
             extents_fric: [radius, 0.0, 0.0, friction],
             vel_margin: [vel[0], vel[1], vel[2], margin],
+            env_meta: [u32::MAX, 0, 0, 0],
         }
     }
 
@@ -145,15 +150,35 @@ impl GpuSolidSdf {
             rot_quat,
             extents_fric: [half_extents[0], half_extents[1], half_extents[2], friction],
             vel_margin: [vel[0], vel[1], vel[2], margin],
+            env_meta: [u32::MAX, 0, 0, 0],
         }
     }
+
+    /// Scope this solid boundary to a single environment index inside a batched MPM dispatch.
+    pub fn with_env(mut self, env_id: u32) -> Self {
+        self.env_meta[0] = env_id;
+        self
+    }
+}
+
+/// Decoded Newton 3rd-law reaction impulse accumulated on the GPU for one [`GpuSolidSdf`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuSolidReaction {
+    pub linear_impulse: [f32; 3],
+    pub angular_impulse: [f32; 3],
+    pub added_mass: f32,
+    pub contact_samples: u32,
 }
 
 /// Constitutive model selected for GPU MLS-MPM dispatch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MpmGpuMaterial {
-    /// Weakly compressible Tait-EOS liquid (`bulk_modulus`, `gamma`).
-    Liquid { bulk_modulus: f32, gamma: f32 },
+    /// Weakly compressible Tait-EOS Newtonian liquid (`bulk_modulus`, `gamma`, `viscosity`).
+    Liquid {
+        bulk_modulus: f32,
+        gamma: f32,
+        viscosity: f32,
+    },
     /// Compressible Neo-Hookean hyperelastic solid (`mu`, `lambda`).
     NeoHookean { mu: f32, lambda: f32 },
     /// Fixed-corotated elasto-plastic Snow (Stomakhin et al. 2013) with GPU 3×3 SVD return mapping.
@@ -215,6 +240,41 @@ impl MpmBatchState {
             c_mat,
             f_mat,
             jp: vec![1.0f32; n],
+        }
+    }
+
+    fn pack_p_state(&self) -> Vec<f32> {
+        let n = self.pos_mass.len();
+        let mut out = vec![0.0f32; n * P_STATE_STRIDE];
+        for i in 0..n {
+            let dst = i * P_STATE_STRIDE;
+            let mbase = i * 9;
+            if mbase + 9 <= self.c_mat.len() {
+                out[dst..dst + 9].copy_from_slice(&self.c_mat[mbase..mbase + 9]);
+            }
+            if mbase + 9 <= self.f_mat.len() {
+                out[dst + 9..dst + 18].copy_from_slice(&self.f_mat[mbase..mbase + 9]);
+            } else {
+                out[dst + 9] = 1.0;
+                out[dst + 13] = 1.0;
+                out[dst + 17] = 1.0;
+            }
+            out[dst + 18] = self.jp.get(i).copied().unwrap_or(1.0);
+        }
+        out
+    }
+
+    fn unpack_p_state(&mut self, packed: &[f32]) {
+        let n = self.pos_mass.len();
+        self.c_mat.resize(n * 9, 0.0);
+        self.f_mat.resize(n * 9, 0.0);
+        self.jp.resize(n, 1.0);
+        for i in 0..n {
+            let src = i * P_STATE_STRIDE;
+            let mbase = i * 9;
+            self.c_mat[mbase..mbase + 9].copy_from_slice(&packed[src..src + 9]);
+            self.f_mat[mbase..mbase + 9].copy_from_slice(&packed[src + 9..src + 18]);
+            self.jp[i] = packed[src + 18];
         }
     }
 }
@@ -286,13 +346,27 @@ pub fn sort_mpm_particles_morton(
     perm
 }
 
+#[inline]
+fn safe_boundary_pad(dims: [u32; 3], requested: u32) -> u32 {
+    let min_dim = dims[0].min(dims[1]).min(dims[2]);
+    let max_pad = min_dim.saturating_sub(1) / 3;
+    requested.min(max_pad)
+}
+
 fn build_uniforms(params: &MpmBatchParams, total_particles: u32, solid_count: u32) -> MpmUniforms {
     let [nx, ny, nz] = params.dims;
+    let pad = safe_boundary_pad(params.dims, params.boundary_pad);
     let (mat_kind, p0, p1, snow_params) = match params.material {
         MpmGpuMaterial::Liquid {
             bulk_modulus,
             gamma,
-        } => (0u32, bulk_modulus, gamma, [0.975, 1.0075, 10.0, 0.0]),
+            viscosity,
+        } => (
+            0u32,
+            bulk_modulus,
+            gamma,
+            [0.975, 1.0075, 10.0, viscosity.max(0.0)],
+        ),
         MpmGpuMaterial::NeoHookean { mu, lambda } => (1u32, mu, lambda, [0.975, 1.0075, 10.0, 0.0]),
         MpmGpuMaterial::Snow {
             mu,
@@ -317,7 +391,7 @@ fn build_uniforms(params: &MpmBatchParams, total_particles: u32, solid_count: u3
         counts: [
             params.particles_per_env.max(1),
             total_particles,
-            params.boundary_pad,
+            pad,
             mat_kind,
         ],
         origin_dx: [
@@ -348,18 +422,16 @@ pub struct GpuMpmSession {
     u_buf: wgpu::Buffer,
     pm_buf: wgpu::Buffer,
     vv_buf: wgpu::Buffer,
-    c_buf: wgpu::Buffer,
-    f_buf: wgpu::Buffer,
-    jp_buf: wgpu::Buffer,
+    state_buf: wgpu::Buffer,
     solids_buf: wgpu::Buffer,
+    solid_impulses_buf: wgpu::Buffer,
     _grid_fixed_buf: wgpu::Buffer,
     _grid_vel_buf: wgpu::Buffer,
     bg: wgpu::BindGroup,
     staging_pm: wgpu::Buffer,
     staging_vv: wgpu::Buffer,
-    staging_c: wgpu::Buffer,
-    staging_f: wgpu::Buffer,
-    staging_jp: wgpu::Buffer,
+    staging_state: wgpu::Buffer,
+    staging_impulses: wgpu::Buffer,
 }
 
 impl GpuMpmSession {
@@ -391,6 +463,9 @@ impl GpuMpmSession {
                 0,
                 bytemuck::cast_slice(&solids[..solid_n]),
             );
+            let zeros = vec![0u32; solid_n * SOLID_IMPULSE_STRIDE];
+            gpu.queue
+                .write_buffer(&self.solid_impulses_buf, 0, bytemuck::cast_slice(&zeros));
         }
         let uniforms = build_uniforms(&self.params, self.total_particles, solid_n as u32);
         gpu.queue
@@ -424,7 +499,7 @@ impl GpuMpmSession {
                 pass.set_pipeline(&kernels.g2p2g);
                 pass.dispatch_workgroups(wg_parts, 1, 1);
             }
-            // Final GridUpdate -> G2P to commit `vel_vol` and `c_mat`.
+            // Final GridUpdate -> G2P to commit `vel_vol` and packed `C`.
             pass.set_pipeline(&kernels.grid_update);
             pass.dispatch_workgroups(wg_cells, 1, 1);
             pass.set_pipeline(&kernels.g2p);
@@ -432,6 +507,55 @@ impl GpuMpmSession {
         }
         gpu.queue.submit([enc.finish()]);
         Some(())
+    }
+
+    /// Download Newton 3rd-law reaction impulses accumulated on the GPU for `count` solids during
+    /// the last [`Self::step`] call.
+    pub fn download_solid_reactions(
+        &self,
+        gpu: &Gpu,
+        count: usize,
+    ) -> Option<Vec<GpuSolidReaction>> {
+        let solid_n = count.min(self.max_solids);
+        if solid_n == 0 {
+            return Some(Vec::new());
+        }
+        let words = solid_n * SOLID_IMPULSE_STRIDE;
+        let bytes = (words as u64) * 4;
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kerf-mpm-impulses-dl"),
+            });
+        enc.copy_buffer_to_buffer(
+            &self.solid_impulses_buf,
+            0,
+            &self.staging_impulses,
+            0,
+            Some(bytes),
+        );
+        gpu.queue.submit([enc.finish()]);
+        let mut raw = vec![0u32; words];
+        gpu.read_staging(&self.staging_impulses, bytemuck::cast_slice_mut(&mut raw))?;
+        let mut out = Vec::with_capacity(solid_n);
+        for si in 0..solid_n {
+            let b = si * SOLID_IMPULSE_STRIDE;
+            out.push(GpuSolidReaction {
+                linear_impulse: [
+                    decode_fixed_cpu(raw[b]),
+                    decode_fixed_cpu(raw[b + 1]),
+                    decode_fixed_cpu(raw[b + 2]),
+                ],
+                angular_impulse: [
+                    decode_fixed_cpu(raw[b + 3]),
+                    decode_fixed_cpu(raw[b + 4]),
+                    decode_fixed_cpu(raw[b + 5]),
+                ],
+                added_mass: decode_fixed_cpu(raw[b + 6]),
+                contact_samples: raw[b + 7],
+            });
+        }
+        Some(out)
     }
 
     /// Download GPU-resident particle state back to host memory (called only when rendering or
@@ -443,26 +567,25 @@ impl GpuMpmSession {
         }
         state.pos_mass.resize(n, [0.0; 4]);
         state.vel_vol.resize(n, [0.0; 4]);
-        state.c_mat.resize(n * 9, 0.0);
-        state.f_mat.resize(n * 9, 0.0);
-        state.jp.resize(n, 1.0);
 
         let pm_bytes = (n * 16) as u64;
         let vv_bytes = (n * 16) as u64;
-        let c_bytes = (n * 9 * 4) as u64;
-        let f_bytes = (n * 9 * 4) as u64;
-        let jp_bytes = (n * 4) as u64;
+        let state_bytes = (n * P_STATE_STRIDE * 4) as u64;
 
         let mut enc = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kerf-mpm-session-dl"),
             });
-        enc.copy_buffer_to_buffer(&self.pm_buf, 0, &self.staging_pm, 0, pm_bytes);
-        enc.copy_buffer_to_buffer(&self.vv_buf, 0, &self.staging_vv, 0, vv_bytes);
-        enc.copy_buffer_to_buffer(&self.c_buf, 0, &self.staging_c, 0, c_bytes);
-        enc.copy_buffer_to_buffer(&self.f_buf, 0, &self.staging_f, 0, f_bytes);
-        enc.copy_buffer_to_buffer(&self.jp_buf, 0, &self.staging_jp, 0, jp_bytes);
+        enc.copy_buffer_to_buffer(&self.pm_buf, 0, &self.staging_pm, 0, Some(pm_bytes));
+        enc.copy_buffer_to_buffer(&self.vv_buf, 0, &self.staging_vv, 0, Some(vv_bytes));
+        enc.copy_buffer_to_buffer(
+            &self.state_buf,
+            0,
+            &self.staging_state,
+            0,
+            Some(state_bytes),
+        );
         gpu.queue.submit([enc.finish()]);
 
         gpu.read_staging(
@@ -473,9 +596,9 @@ impl GpuMpmSession {
             &self.staging_vv,
             bytemuck::cast_slice_mut(&mut state.vel_vol),
         )?;
-        gpu.read_staging(&self.staging_c, bytemuck::cast_slice_mut(&mut state.c_mat))?;
-        gpu.read_staging(&self.staging_f, bytemuck::cast_slice_mut(&mut state.f_mat))?;
-        gpu.read_staging(&self.staging_jp, bytemuck::cast_slice_mut(&mut state.jp))?;
+        let mut packed = vec![0.0f32; n * P_STATE_STRIDE];
+        gpu.read_staging(&self.staging_state, bytemuck::cast_slice_mut(&mut packed))?;
+        state.unpack_p_state(&packed);
         Some(())
     }
 }
@@ -501,28 +624,53 @@ impl Gpu {
         state: &MpmBatchState,
         max_solids: usize,
     ) -> Option<GpuMpmSession> {
+        if self.failed.load(Ordering::Relaxed)
+            || !params.voxel_size.is_finite()
+            || params.voxel_size <= 0.0
+        {
+            return None;
+        }
         let kernels = self.mpm_kernels()?;
-        let total_particles = state.pos_mass.len() as u32;
-        if total_particles == 0 || params.batch_size == 0 {
+        let total_particles = u32::try_from(state.pos_mass.len()).ok()?;
+        if total_particles == 0
+            || params.batch_size == 0
+            || state.vel_vol.len() != state.pos_mass.len()
+        {
             return None;
         }
         let [nx, ny, nz] = params.dims;
+        if nx < 3 || ny < 3 || nz < 3 {
+            return None;
+        }
         let total_cells = nx
             .checked_mul(ny)?
             .checked_mul(nz)?
             .checked_mul(params.batch_size)?;
+        let cap_solids = max_solids.max(1);
+        let n_u64 = u64::from(total_particles);
+        let state_bytes = n_u64.checked_mul((P_STATE_STRIDE * 4) as u64)?;
+        let grid_bytes = u64::from(total_cells).checked_mul(16)?;
+        let imp_bytes = (cap_solids as u64).checked_mul((SOLID_IMPULSE_STRIDE * 4) as u64)?;
+        let limits = self.device.limits();
+        let max_buf = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if state_bytes > max_buf || grid_bytes > max_buf || imp_bytes > max_buf {
+            return None;
+        }
+
         let uniforms = build_uniforms(&params, total_particles, 0);
+        let packed_state = state.pack_p_state();
+        let dummy_solids: Vec<GpuSolidSdf> = vec![bytemuck::Zeroable::zeroed(); cap_solids];
+        let zero_impulses = vec![0u32; cap_solids * SOLID_IMPULSE_STRIDE];
+
+        let _lock = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+
         let rw_usage = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
-        let jp_init = if state.jp.len() == state.pos_mass.len() {
-            state.jp.clone()
-        } else {
-            vec![1.0f32; state.pos_mass.len()]
-        };
-        let cap_solids = max_solids.max(1);
-        let dummy_solids: Vec<GpuSolidSdf> = vec![bytemuck::Zeroable::zeroed(); cap_solids];
-
         let u_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -544,25 +692,11 @@ impl Gpu {
                 contents: bytemuck::cast_slice(&state.vel_vol),
                 usage: rw_usage,
             });
-        let c_buf = self
+        let state_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-mpm-c-mat"),
-                contents: bytemuck::cast_slice(&state.c_mat),
-                usage: rw_usage,
-            });
-        let f_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-mpm-f-mat"),
-                contents: bytemuck::cast_slice(&state.f_mat),
-                usage: rw_usage,
-            });
-        let jp_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-mpm-jp"),
-                contents: bytemuck::cast_slice(&jp_init),
+                label: Some("kerf-mpm-p-state"),
+                contents: bytemuck::cast_slice(&packed_state),
                 usage: rw_usage,
             });
         let solids_buf = self
@@ -572,15 +706,22 @@ impl Gpu {
                 contents: bytemuck::cast_slice(&dummy_solids),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             });
+        let solid_impulses_buf =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kerf-mpm-solid-impulses"),
+                    contents: bytemuck::cast_slice(&zero_impulses),
+                    usage: rw_usage,
+                });
         let grid_fixed_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kerf-mpm-grid-fixed"),
-            size: u64::from(total_cells) * 16,
+            size: grid_bytes,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         let grid_vel_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kerf-mpm-grid-vel"),
-            size: u64::from(total_cells) * 16,
+            size: grid_bytes,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -603,37 +744,37 @@ impl Gpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: c_buf.as_entire_binding(),
+                    resource: state_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: f_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
                     resource: grid_fixed_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 6,
+                    binding: 5,
                     resource: grid_vel_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: jp_buf.as_entire_binding(),
+                    binding: 6,
+                    resource: solids_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: solids_buf.as_entire_binding(),
+                    binding: 7,
+                    resource: solid_impulses_buf.as_entire_binding(),
                 },
             ],
         });
 
-        let n = total_particles as u64;
-        let staging_pm = self.staging_read_buffer("kerf-mpm-read-pm", n * 16);
-        let staging_vv = self.staging_read_buffer("kerf-mpm-read-vv", n * 16);
-        let staging_c = self.staging_read_buffer("kerf-mpm-read-c", n * 36);
-        let staging_f = self.staging_read_buffer("kerf-mpm-read-f", n * 36);
-        let staging_jp = self.staging_read_buffer("kerf-mpm-read-jp", n * 4);
+        let staging_pm = self.staging_read_buffer("kerf-mpm-read-pm", n_u64 * 16);
+        let staging_vv = self.staging_read_buffer("kerf-mpm-read-vv", n_u64 * 16);
+        let staging_state = self.staging_read_buffer("kerf-mpm-read-state", state_bytes);
+        let staging_impulses = self.staging_read_buffer("kerf-mpm-read-impulses", imp_bytes);
+
+        let val_err = now(val_scope.pop());
+        let oom_err = now(oom_scope.pop());
+        if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
 
         Some(GpuMpmSession {
             params,
@@ -643,18 +784,16 @@ impl Gpu {
             u_buf,
             pm_buf,
             vv_buf,
-            c_buf,
-            f_buf,
-            jp_buf,
+            state_buf,
             solids_buf,
+            solid_impulses_buf,
             _grid_fixed_buf: grid_fixed_buf,
             _grid_vel_buf: grid_vel_buf,
             bg,
             staging_pm,
             staging_vv,
-            staging_c,
-            staging_f,
-            staging_jp,
+            staging_state,
+            staging_impulses,
         })
     }
 
@@ -687,11 +826,18 @@ impl Gpu {
         });
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         rx.recv().ok()?.ok()?;
-        let data = slice.get_mapped_range().ok()?;
-        dst.copy_from_slice(&data[..dst.len()]);
-        drop(data);
+        let ok = {
+            let mapped = slice.get_mapped_range().ok();
+            match mapped {
+                Some(data) if data.len() >= dst.len() => {
+                    dst.copy_from_slice(&data[..dst.len()]);
+                    true
+                }
+                _ => false,
+            }
+        };
         buf.unmap();
-        Some(())
+        ok.then_some(())
     }
 }
 
@@ -909,7 +1055,7 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
     let inv_dx = 1.0 / dx;
     let dt = params.dt;
     let stride_z = nx * ny;
-    let pad = params.boundary_pad as usize;
+    let pad = safe_boundary_pad(params.dims, params.boundary_pad) as usize;
     let hi_x = nx - 1 - pad;
     let hi_y = ny - 1 - pad;
     let hi_z = nz - 1 - pad;
@@ -937,13 +1083,25 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                 MpmGpuMaterial::Liquid {
                     bulk_modulus,
                     gamma,
+                    viscosity,
                 } => {
                     let j_val = state.f_mat[cb].clamp(0.25, 4.0);
                     let pressure = (bulk_modulus * ((1.0 / j_val).powf(gamma) - 1.0)).max(0.0);
-                    let p_diag = scale * (-pressure * j_val);
-                    s[0] = p_diag;
-                    s[4] = p_diag;
-                    s[8] = p_diag;
+                    let p_diag = -pressure * j_val;
+                    let visc = viscosity.max(0.0);
+                    let c = &state.c_mat[cb..cb + 9];
+                    s[0] = scale * (p_diag + 2.0 * visc * c[0]);
+                    s[4] = scale * (p_diag + 2.0 * visc * c[4]);
+                    s[8] = scale * (p_diag + 2.0 * visc * c[8]);
+                    let s01 = scale * (visc * (c[1] + c[3]));
+                    let s02 = scale * (visc * (c[2] + c[6]));
+                    let s12 = scale * (visc * (c[5] + c[7]));
+                    s[1] = s01;
+                    s[3] = s01;
+                    s[2] = s02;
+                    s[6] = s02;
+                    s[5] = s12;
+                    s[7] = s12;
                 }
                 MpmGpuMaterial::NeoHookean { mu, lambda } => {
                     let f: [f32; 9] = state.f_mat[cb..cb + 9].try_into().unwrap();
@@ -1186,7 +1344,30 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                         1.0 + dt * c[8],
                     ];
                     let f: [f32; 9] = state.f_mat[cb..cb + 9].try_into().unwrap();
-                    state.f_mat[cb..cb + 9].copy_from_slice(&m3_mul_cpu(&a, &f));
+                    let mut f_new = m3_mul_cpu(&a, &f);
+                    let det_f = m3_det_cpu(&f_new);
+                    let max_f = f_new.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                    if det_f < 0.25 || det_f > 4.0 || max_f > 4.0 {
+                        let (u_m, sig, v_m) = svd3_jacobi_cpu(&f_new);
+                        let sc = [
+                            sig[0].clamp(0.25, 4.0),
+                            sig[1].clamp(0.25, 4.0),
+                            sig[2].clamp(0.25, 4.0),
+                        ];
+                        let us = [
+                            u_m[0] * sc[0],
+                            u_m[1] * sc[1],
+                            u_m[2] * sc[2],
+                            u_m[3] * sc[0],
+                            u_m[4] * sc[1],
+                            u_m[5] * sc[2],
+                            u_m[6] * sc[0],
+                            u_m[7] * sc[1],
+                            u_m[8] * sc[2],
+                        ];
+                        f_new = m3_mul_t_cpu(&us, &v_m);
+                    }
+                    state.f_mat[cb..cb + 9].copy_from_slice(&f_new);
                 }
                 MpmGpuMaterial::Snow {
                     critical_compression,
@@ -1255,6 +1436,7 @@ mod tests {
             material: MpmGpuMaterial::Liquid {
                 bulk_modulus: 250.0,
                 gamma: 3.0,
+                viscosity: 0.02,
             },
         };
         let mut pm = Vec::new();

@@ -618,11 +618,13 @@ impl FluidGrid {
         }
         let final_div = self.compute_max_divergence().min(max_div_after);
 
+        // `apply_combustion_and_cooling` already applied `density_dissipation` above (matching CPU
+        // `advect_scalars_maccormack`); pass 0.0 here so GPU does not dissipate density twice.
         let dens_gpu = advect_gpu(
             dims,
             self.cfg.voxel_size,
             dt,
-            self.cfg.density_dissipation,
+            0.0,
             &self.u,
             &self.v,
             &self.w,

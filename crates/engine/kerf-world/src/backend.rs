@@ -35,8 +35,11 @@ pub struct VbdSurfaceRequest {
     pub dt: f32,
     pub stretch_k: f32,
     pub iterations: u32,
-    /// Optional ground/obstacle half-space `(unit_normal, offset, kappa, d_hat)` with IPC barrier.
+    /// Optional primary ground/obstacle half-space `(unit_normal, offset, kappa, d_hat)` with IPC barrier.
     pub plane: Option<([f32; 3], f32, f32, f32)>,
+    /// Optional additional half-space planes `(unit_normal, offset)` (up to 3 extra, 4 total).
+    pub extra_planes: [([f32; 3], f32); 3],
+    pub extra_plane_count: u8,
 }
 
 /// Unified GPU compute backend for `kerf-world` physics solvers.
@@ -48,7 +51,17 @@ pub trait SimGpuBackend: Send + Sync {
     /// with CPU rigid/articulated bodies).
     fn step_mpm_one(&self, solver: &mut MpmSolver, dt: f64) -> Option<MpmStepStats>;
 
-    /// Offload 3D MAC Fluid Red–Black SOR pressure projection and scalar advection onto GPU.
+    /// Batched multi-environment GPU MPM step (`batch_size > 1`) advancing homogeneous solvers in
+    /// one command submission. Returns `None` if GPU is unavailable or solvers are heterogeneous.
+    fn step_mpm_batch_solvers(
+        &self,
+        _solvers: &mut [MpmSolver],
+        _dt: f64,
+    ) -> Option<Vec<MpmStepStats>> {
+        None
+    }
+
+    /// Offload 3D MAC Fluid pressure projection and MacCormack scalar advection onto GPU.
     fn step_fluid(
         &self,
         grid: &mut FluidGrid,

@@ -2,12 +2,15 @@
 // GPU compute kernel solving exact per-vertex 3x3 local Newton systems in parallel per color group.
 
 struct VbdUniforms {
-    // color_offset, color_count, plane_enabled, sphere_count
+    // color_offset, color_count, plane_count (0..=4), vertex_count
     counts: vec4<u32>,
     // inv_dt_sq, stretch_k, contact_kappa, d_hat
     params: vec4<f32>,
-    // plane_nx, plane_ny, plane_nz, plane_offset (plane: dot(x, n) >= offset)
-    plane: vec4<f32>,
+    // Up to 4 half-space planes: dot(x, plane.xyz) >= plane.w
+    plane0: vec4<f32>,
+    plane1: vec4<f32>,
+    plane2: vec4<f32>,
+    plane3: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VbdUniforms;
@@ -15,7 +18,7 @@ struct VbdUniforms {
 @group(0) @binding(1) var<storage, read_write> pos_mass: array<vec4<f32>>;
 // Inertial target y = x_n + dt*v_n + dt^2*g [yx, yy, yz, pin_stiffness].
 @group(0) @binding(2) var<storage, read> target_pin: array<vec4<f32>>;
-// Rest positions [rx, ry, rz, 0] (for linearized DEC stretch) or soft pin target [px, py, pz, has_pin].
+// Packed [0..n): rest positions [rx, ry, rz, has_pin_target]; optional [n..2n): soft pin targets [px, py, pz, 0].
 @group(0) @binding(3) var<storage, read> rest_pos: array<vec4<f32>>;
 // CSR adjacency row_ptr (len = n + 1).
 @group(0) @binding(4) var<storage, read> row_ptr: array<u32>;
@@ -25,6 +28,19 @@ struct VbdUniforms {
 @group(0) @binding(6) var<storage, read> edge_weights: array<f32>;
 // Color-grouped vertex index list.
 @group(0) @binding(7) var<storage, read> color_verts: array<u32>;
+
+fn get_plane(idx: u32) -> vec4<f32> {
+    if idx == 0u {
+        return u.plane0;
+    }
+    if idx == 1u {
+        return u.plane1;
+    }
+    if idx == 2u {
+        return u.plane2;
+    }
+    return u.plane3;
+}
 
 fn solve_spd_3x3(
     h00: f32, h01: f32, h02: f32,
@@ -64,7 +80,8 @@ fn vbd_color_sweep(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let xi = pm.xyz;
     let tp = target_pin[vi];
-    let ri = rest_pos[vi].xyz;
+    let rest_entry = rest_pos[vi];
+    let ri = rest_entry.xyz;
 
     // 1. Inertial term: (m / dt^2) * (x_i - y_i)
     let m_h2 = mass * u.params.x;
@@ -98,20 +115,26 @@ fn vbd_color_sweep(@builtin(global_invocation_id) id: vec3<u32>) {
         h22 += kh;
     }
 
-    // 3. Optional compliant soft-pin toward rest position if tp.w > 0.
+    // 3. Optional compliant soft-pin toward pin target (or rest_pos if no custom target).
     if tp.w > 0.0 {
-        g += tp.w * (xi - ri);
+        var pin_tgt = ri;
+        if rest_entry.w > 0.5 {
+            pin_tgt = rest_pos[u.counts.w + vi].xyz;
+        }
+        g += tp.w * (xi - pin_tgt);
         h00 += tp.w;
         h11 += tp.w;
         h22 += tp.w;
     }
 
-    // 4. Optional IPC C2 log-barrier against half-space plane dot(x, n) - offset > 0.
-    if u.counts.z != 0u {
-        let n = u.plane.xyz;
-        let d = dot(xi, n) - u.plane.w;
-        let d_hat = u.params.w;
-        let kappa = u.params.z;
+    // 4. Optional IPC C2 log-barriers against up to 4 half-space planes dot(x, n) - offset > 0.
+    let plane_count = min(u.counts.z, 4u);
+    let d_hat = u.params.w;
+    let kappa = u.params.z;
+    for (var pi: u32 = 0u; pi < plane_count; pi += 1u) {
+        let pl = get_plane(pi);
+        let n = pl.xyz;
+        let d = dot(xi, n) - pl.w;
         if d < d_hat {
             let d_safe = max(d, 1e-4);
             let gap = d_safe - d_hat;
@@ -131,9 +154,10 @@ fn vbd_color_sweep(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let dx = solve_spd_3x3(h00, h01, h02, h11, h12, h22, -g);
     var x_next = xi + dx;
-    if u.counts.z != 0u {
-        let n = u.plane.xyz;
-        let d_next = dot(x_next, n) - u.plane.w;
+    for (var pi: u32 = 0u; pi < plane_count; pi += 1u) {
+        let pl = get_plane(pi);
+        let n = pl.xyz;
+        let d_next = dot(x_next, n) - pl.w;
         if d_next < 1e-4 {
             x_next += n * (1e-4 - d_next);
         }

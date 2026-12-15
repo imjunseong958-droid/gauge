@@ -18,7 +18,7 @@ struct MpmUniforms {
     gravity_dt: vec4<f32>,
     // bulk_or_mu, gamma_or_lambda, damping, friction
     mat_params: vec4<f32>,
-    // snow_smin (1 - theta_c), snow_smax (1 + theta_s), snow_hardening, unused
+    // snow_smin (1 - theta_c), snow_smax (1 + theta_s), snow_hardening, liquid_viscosity
     snow_params: vec4<f32>,
     // solid_count, unused, unused, unused
     extra: vec4<u32>,
@@ -33,20 +33,25 @@ struct GpuSolidSdf {
     extents_fric: vec4<f32>,
     // xyz = surface linear velocity, w = margin
     vel_margin: vec4<f32>,
+    // x = env_id (0xFFFFFFFFu = all envs), yzw = reserved
+    env_meta: vec4<u32>,
 };
 
+// 7 storage buffers total (<= 8 WebGPU/OpenCL limit, offset == 0).
 @group(0) @binding(0) var<uniform> u: MpmUniforms;
 @group(0) @binding(1) var<storage, read_write> p_pos_mass: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> p_vel_vol: array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> p_c_mat: array<f32>;
-@group(0) @binding(4) var<storage, read_write> p_f_mat: array<f32>;
-@group(0) @binding(5) var<storage, read_write> grid_fixed: array<atomic<u32>>;
-@group(0) @binding(6) var<storage, read_write> grid_vel: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> p_jp: array<f32>;
-@group(0) @binding(8) var<storage, read> solids: array<GpuSolidSdf>;
+// Packed per-particle state (stride 19 f32): [0..9) = APIC C, [9..18) = F, [18] = Jp.
+@group(0) @binding(3) var<storage, read_write> p_state: array<f32>;
+@group(0) @binding(4) var<storage, read_write> grid_fixed: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> grid_vel: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> solids: array<GpuSolidSdf>;
+// Per-solid two-way reaction impulses (stride 8 atomic<u32>): [jx, jy, jz, tx, ty, tz, added_mass, count].
+@group(0) @binding(7) var<storage, read_write> solid_impulses: array<atomic<u32>>;
 
 const FIXED_SCALE: f32 = 65536.0;
 const INV_FIXED_SCALE: f32 = 1.5258789e-5;
+const P_STATE_STRIDE: u32 = 19u;
 
 struct Mat3 {
     m00: f32, m01: f32, m02: f32,
@@ -235,14 +240,22 @@ fn quat_inv_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 }
 
 // Compute Kirchhoff stress scaled by `scale = -4 * dt * inv_dx^2 * vol0`.
-fn compute_scaled_stress(f: Mat3, jp_val: f32, scale: f32) -> Mat3 {
+fn compute_scaled_stress(c: Mat3, f: Mat3, jp_val: f32, scale: f32) -> Mat3 {
     if u.counts.w == 0u {
         let j_val = clamp(f.m00, 0.25, 4.0);
         let bulk = u.mat_params.x;
         let gamma = u.mat_params.y;
+        let visc = max(u.snow_params.w, 0.0);
         let pressure = max(bulk * (pow(1.0 / j_val, gamma) - 1.0), 0.0);
-        let p_diag = scale * (-pressure * j_val);
-        return Mat3(p_diag, 0.0, 0.0, 0.0, p_diag, 0.0, 0.0, 0.0, p_diag);
+        let p_diag = -pressure * j_val;
+        // Newtonian viscous shear stress: 2 * mu * sym(C) = mu * (C + C^T)
+        let s00 = scale * (p_diag + 2.0 * visc * c.m00);
+        let s11 = scale * (p_diag + 2.0 * visc * c.m11);
+        let s22 = scale * (p_diag + 2.0 * visc * c.m22);
+        let s01 = scale * (visc * (c.m01 + c.m10));
+        let s02 = scale * (visc * (c.m02 + c.m20));
+        let s12 = scale * (visc * (c.m12 + c.m21));
+        return Mat3(s00, s01, s02, s01, s11, s12, s02, s12, s22);
     }
     if u.counts.w == 2u {
         // Fixed-corotated elasto-plastic Snow (Stomakhin et al. 2013).
@@ -282,43 +295,24 @@ fn compute_scaled_stress(f: Mat3, jp_val: f32, scale: f32) -> Mat3 {
     );
 }
 
-fn load_mat3(buf_base: u32, is_f: bool) -> Mat3 {
-    if is_f {
-        return Mat3(
-            p_f_mat[buf_base], p_f_mat[buf_base + 1u], p_f_mat[buf_base + 2u],
-            p_f_mat[buf_base + 3u], p_f_mat[buf_base + 4u], p_f_mat[buf_base + 5u],
-            p_f_mat[buf_base + 6u], p_f_mat[buf_base + 7u], p_f_mat[buf_base + 8u],
-        );
-    }
+fn load_mat3(off: u32) -> Mat3 {
     return Mat3(
-        p_c_mat[buf_base], p_c_mat[buf_base + 1u], p_c_mat[buf_base + 2u],
-        p_c_mat[buf_base + 3u], p_c_mat[buf_base + 4u], p_c_mat[buf_base + 5u],
-        p_c_mat[buf_base + 6u], p_c_mat[buf_base + 7u], p_c_mat[buf_base + 8u],
+        p_state[off], p_state[off + 1u], p_state[off + 2u],
+        p_state[off + 3u], p_state[off + 4u], p_state[off + 5u],
+        p_state[off + 6u], p_state[off + 7u], p_state[off + 8u],
     );
 }
 
-fn store_f_mat(buf_base: u32, m: Mat3) {
-    p_f_mat[buf_base] = m.m00;
-    p_f_mat[buf_base + 1u] = m.m01;
-    p_f_mat[buf_base + 2u] = m.m02;
-    p_f_mat[buf_base + 3u] = m.m10;
-    p_f_mat[buf_base + 4u] = m.m11;
-    p_f_mat[buf_base + 5u] = m.m12;
-    p_f_mat[buf_base + 6u] = m.m20;
-    p_f_mat[buf_base + 7u] = m.m21;
-    p_f_mat[buf_base + 8u] = m.m22;
-}
-
-fn store_c_mat(buf_base: u32, m: Mat3) {
-    p_c_mat[buf_base] = m.m00;
-    p_c_mat[buf_base + 1u] = m.m01;
-    p_c_mat[buf_base + 2u] = m.m02;
-    p_c_mat[buf_base + 3u] = m.m10;
-    p_c_mat[buf_base + 4u] = m.m11;
-    p_c_mat[buf_base + 5u] = m.m12;
-    p_c_mat[buf_base + 6u] = m.m20;
-    p_c_mat[buf_base + 7u] = m.m21;
-    p_c_mat[buf_base + 8u] = m.m22;
+fn store_mat3(off: u32, m: Mat3) {
+    p_state[off] = m.m00;
+    p_state[off + 1u] = m.m01;
+    p_state[off + 2u] = m.m02;
+    p_state[off + 3u] = m.m10;
+    p_state[off + 4u] = m.m11;
+    p_state[off + 5u] = m.m12;
+    p_state[off + 6u] = m.m20;
+    p_state[off + 7u] = m.m21;
+    p_state[off + 8u] = m.m22;
 }
 
 fn scatter_particle_p2g(
@@ -338,7 +332,7 @@ fn scatter_particle_p2g(
     let inv_dx = 1.0 / dx;
     let dt = u.gravity_dt.w;
     let scale = -4.0 * dt * inv_dx * inv_dx * vol0;
-    let s = compute_scaled_stress(f, jp_val, scale);
+    let s = compute_scaled_stress(c, f, jp_val, scale);
 
     let q00 = s.m00 + mass * c.m00; let q01 = s.m01 + mass * c.m01; let q02 = s.m02 + mass * c.m02;
     let q10 = s.m10 + mass * c.m10; let q11 = s.m11 + mass * c.m11; let q12 = s.m12 + mass * c.m12;
@@ -457,18 +451,21 @@ fn gather_and_update_particle(pi: u32, env_cell_base: u32) -> G2pOut {
 
     let pad = f32(u.counts.z);
     let min_p = u.origin_dx.xyz + vec3<f32>((pad + 0.5) * dx);
-    let max_p = u.origin_dx.xyz + vec3<f32>(
-        (f32(nx - 1u) - pad - 0.5) * dx,
-        (f32(ny - 1u) - pad - 0.5) * dx,
-        (f32(nz - 1u) - pad - 0.5) * dx,
+    let max_p = max(
+        min_p,
+        u.origin_dx.xyz + vec3<f32>(
+            (f32(nx - 1u) - pad - 0.5) * dx,
+            (f32(ny - 1u) - pad - 0.5) * dx,
+            (f32(nz - 1u) - pad - 0.5) * dx,
+        ),
     );
     let vel_new = vec3<f32>(vx_new, vy_new, vz_new);
     let pos_new = clamp(pm.xyz + dt * vel_new, min_p, max_p);
     let c_new = Mat3(c00, c01, c02, c10, c11, c12, c20, c21, c22);
 
-    let c_base = pi * 9u;
-    var f_new = load_mat3(c_base, true);
-    var jp_new = p_jp[pi];
+    let s_base = pi * P_STATE_STRIDE;
+    var f_new = load_mat3(s_base + 9u);
+    var jp_new = p_state[s_base + 18u];
 
     if u.counts.w == 0u {
         let j_new = clamp(f_new.m00 * (1.0 + dt * (c00 + c11 + c22)), 0.25, 4.0);
@@ -496,6 +493,23 @@ fn gather_and_update_particle(pi: u32, env_cell_base: u32) -> G2pOut {
                 svd.u.m20 * s_clamped.x, svd.u.m21 * s_clamped.y, svd.u.m22 * s_clamped.z,
             );
             f_new = m3_mul_t(us, svd.v);
+        } else {
+            // Neo-Hookean SVD clamp: prevent element inversion / degenerate F blowup.
+            let det_f = m3_det(f_new);
+            let max_f = max(
+                max(max(abs(f_new.m00), abs(f_new.m01)), max(abs(f_new.m02), abs(f_new.m10))),
+                max(max(abs(f_new.m11), abs(f_new.m12)), max(max(abs(f_new.m20), abs(f_new.m21)), abs(f_new.m22))),
+            );
+            if det_f < 0.25 || det_f > 4.0 || max_f > 4.0 {
+                let svd = svd3_jacobi(f_new);
+                let sc = clamp(svd.s, vec3<f32>(0.25), vec3<f32>(4.0));
+                let us = Mat3(
+                    svd.u.m00 * sc.x, svd.u.m01 * sc.y, svd.u.m02 * sc.z,
+                    svd.u.m10 * sc.x, svd.u.m11 * sc.y, svd.u.m12 * sc.z,
+                    svd.u.m20 * sc.x, svd.u.m21 * sc.y, svd.u.m22 * sc.z,
+                );
+                f_new = m3_mul_t(us, svd.v);
+            }
         }
     }
 
@@ -523,10 +537,10 @@ fn mpm_p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     let env_cell_base = env_id * cells_per_env;
     let pm = p_pos_mass[pi];
     let vv = p_vel_vol[pi];
-    let cb = pi * 9u;
-    let c = load_mat3(cb, false);
-    let f = load_mat3(cb, true);
-    let jp_val = p_jp[pi];
+    let sb = pi * P_STATE_STRIDE;
+    let c = load_mat3(sb);
+    let f = load_mat3(sb + 9u);
+    let jp_val = p_state[sb + 18u];
     scatter_particle_p2g(pm.xyz, vv.xyz, pm.w, vv.w, c, f, jp_val, env_cell_base);
 }
 
@@ -553,7 +567,8 @@ fn mpm_grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
     var vy = (decode_fixed(atomicLoad(&grid_fixed[gbase + 2u])) * inv_m + u.gravity_dt.y * dt) * damp;
     var vz = (decode_fixed(atomicLoad(&grid_fixed[gbase + 3u])) * inv_m + u.gravity_dt.z * dt) * damp;
 
-    let local_cell = cell % cells_per_env;
+    let env_id = cell / cells_per_env;
+    let local_cell = cell - env_id * cells_per_env;
     let stride_z = nx * ny;
     let iz = local_cell / stride_z;
     let rem = local_cell - iz * stride_z;
@@ -575,7 +590,8 @@ fn mpm_grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
         vz = 0.0; vx *= 1.0 - fric; vy *= 1.0 - fric;
     }
 
-    // Analytic GPU dynamic solid SDF boundary projection (Sphere / Box / Capsule).
+    // Analytic GPU dynamic solid SDF boundary projection (Sphere / Box / Capsule) with per-env
+    // filtering and Newton 3rd-law atomic impulse writeback into `solid_impulses`.
     let n_solids = u.extra.x;
     if n_solids > 0u {
         let dx = u.origin_dx.w;
@@ -583,6 +599,9 @@ fn mpm_grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
         var vel = vec3<f32>(vx, vy, vz);
         for (var si: u32 = 0u; si < n_solids; si += 1u) {
             let s = solids[si];
+            if s.env_meta.x != 0xFFFFFFFFu && s.env_meta.x != env_id {
+                continue;
+            }
             let lp = quat_inv_rot(s.rot_quat, xg - s.pos_kind.xyz);
             var phi = 1e6;
             var n_loc = vec3<f32>(0.0, 1.0, 0.0);
@@ -616,6 +635,7 @@ fn mpm_grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             if phi <= s.vel_margin.w {
                 let n = normalize(quat_rot(s.rot_quat, n_loc));
+                let v_old = vel;
                 let v_rel = vel - s.vel_margin.xyz;
                 let vn = dot(v_rel, n);
                 if vn < 0.0 {
@@ -624,6 +644,17 @@ fn mpm_grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
                     let mu_f = max(s.extents_fric.w, 0.0);
                     let v_proj = select(vt * max(1.0 + mu_f * vn / vtl, 0.0), vec3<f32>(0.0), vtl <= -mu_f * vn || vtl <= 1e-6);
                     vel = s.vel_margin.xyz + v_proj;
+                    let imp = -m * (vel - v_old);
+                    let torque = cross(xg - s.pos_kind.xyz, imp);
+                    let ib = si * 8u;
+                    atomicAdd(&solid_impulses[ib], encode_fixed(imp.x));
+                    atomicAdd(&solid_impulses[ib + 1u], encode_fixed(imp.y));
+                    atomicAdd(&solid_impulses[ib + 2u], encode_fixed(imp.z));
+                    atomicAdd(&solid_impulses[ib + 3u], encode_fixed(torque.x));
+                    atomicAdd(&solid_impulses[ib + 4u], encode_fixed(torque.y));
+                    atomicAdd(&solid_impulses[ib + 5u], encode_fixed(torque.z));
+                    atomicAdd(&solid_impulses[ib + 6u], encode_fixed(m));
+                    atomicAdd(&solid_impulses[ib + 7u], 1u);
                 }
             }
         }
@@ -645,15 +676,15 @@ fn mpm_g2p(@builtin(global_invocation_id) id: vec3<u32>) {
     let res = gather_and_update_particle(pi, env_cell_base);
     p_pos_mass[pi] = vec4<f32>(res.pos, pm.w);
     p_vel_vol[pi] = vec4<f32>(res.vel, vv.w);
-    let cb = pi * 9u;
-    store_c_mat(cb, res.c);
-    store_f_mat(cb, res.f);
-    p_jp[pi] = res.jp;
+    let sb = pi * P_STATE_STRIDE;
+    store_mat3(sb, res.c);
+    store_mat3(sb + 9u, res.f);
+    p_state[sb + 18u] = res.jp;
 }
 
 // Fused G2P2G kernel (Wang et al., SIGGRAPH 2020): gathers step k velocity/C from `grid_vel`,
 // updates pos/F/Jp in registers, and immediately scatters step k+1 momentum & stress into
-// `grid_fixed` without writing or re-reading `p_vel_vol` or `p_c_mat` between substeps.
+// `grid_fixed` without writing or re-reading `p_vel_vol` or `C` between substeps.
 @compute @workgroup_size(64)
 fn mpm_g2p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     let pi = id.x;
@@ -665,8 +696,8 @@ fn mpm_g2p2g(@builtin(global_invocation_id) id: vec3<u32>) {
     let vv = p_vel_vol[pi];
     let res = gather_and_update_particle(pi, env_cell_base);
     p_pos_mass[pi] = vec4<f32>(res.pos, pm.w);
-    let cb = pi * 9u;
-    store_f_mat(cb, res.f);
-    p_jp[pi] = res.jp;
+    let sb = pi * P_STATE_STRIDE;
+    store_mat3(sb + 9u, res.f);
+    p_state[sb + 18u] = res.jp;
     scatter_particle_p2g(res.pos, res.vel, pm.w, vv.w, res.c, res.f, res.jp, env_cell_base);
 }

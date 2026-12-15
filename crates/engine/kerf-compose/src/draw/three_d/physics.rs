@@ -1175,6 +1175,8 @@ pub(in crate::draw) fn build_sequence_physics(
                                 stretch_k: spec.stretch_stiffness as f32,
                                 iterations: iters,
                                 plane,
+                                extra_planes: [([0.0, 1.0, 0.0], 0.0); 3],
+                                extra_plane_count: 0,
                             };
                             backend.step_surface_vbd(spec, state, &req).is_some()
                         }));

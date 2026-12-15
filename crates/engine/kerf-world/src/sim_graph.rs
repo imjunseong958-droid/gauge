@@ -517,6 +517,8 @@ pub enum SimSolverSpec {
         #[serde(default)]
         fluid: Option<CoupledFluidSpec>,
         #[serde(default)]
+        cloth: Option<CoupledClothSpec>,
+        #[serde(default)]
         rods: Vec<CoupledRodSpec>,
         #[serde(default = "default_frames")]
         frames: usize,
@@ -677,6 +679,37 @@ pub struct CoupledFluidSpec {
     pub buoyancy_beta: f32,
     #[serde(default)]
     pub emitters: Vec<FluidEmitterSpec>,
+}
+
+/// Deformable DEC soft-surface / cloth substrate participating in [`SimSolverSpec::Coupled`]
+/// and [`crate::env::EnvSpec`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CoupledClothSpec {
+    pub graph: GeoGraphSpec,
+    #[serde(default = "default_stretch")]
+    pub stretch_stiffness: f64,
+    #[serde(default = "default_bend")]
+    pub bending_stiffness: f64,
+    #[serde(default = "default_cloth_area_density")]
+    pub area_density: f64,
+    #[serde(default = "default_cloth_linear_damping")]
+    pub linear_damping: f64,
+    #[serde(default)]
+    pub pinned_vertices: Vec<usize>,
+    #[serde(default = "default_cloth_contact_margin")]
+    pub contact_margin: f64,
+}
+
+fn default_cloth_area_density() -> f64 {
+    1.0
+}
+
+fn default_cloth_linear_damping() -> f64 {
+    0.02
+}
+
+fn default_cloth_contact_margin() -> f64 {
+    0.015
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1256,30 +1289,51 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 velocities: vec![[0.0; 3]; eval.geo.positions.len()],
             };
 
-            let vbd_plane = obs.iter().find_map(|o| match *o {
-                IpcObstacle::Plane { point, normal } => {
-                    let len =
-                        (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
-                            .sqrt()
-                            .max(1e-12);
-                    let n = [
-                        (normal[0] / len) as f32,
-                        (normal[1] / len) as f32,
-                        (normal[2] / len) as f32,
-                    ];
-                    let off = ((point[0] * normal[0] + point[1] * normal[1] + point[2] * normal[2])
-                        / len) as f32;
-                    Some((n, off, *kappa as f32, *d_hat as f32))
-                }
-                _ => None,
-            });
-            let vbd_eligible =
-                *use_gpu_vbd && !obs.iter().any(|o| !matches!(o, IpcObstacle::Plane { .. }));
+            let plane_obs: Vec<([f32; 3], f32)> = obs
+                .iter()
+                .filter_map(|o| match o {
+                    IpcObstacle::Plane { point, normal } => {
+                        let len =
+                            (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                                .sqrt()
+                                .max(1e-12);
+                        let n = [
+                            (normal[0] / len) as f32,
+                            (normal[1] / len) as f32,
+                            (normal[2] / len) as f32,
+                        ];
+                        let off =
+                            ((point[0] * normal[0] + point[1] * normal[1] + point[2] * normal[2])
+                                / len) as f32;
+                        Some((n, off))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let vbd_plane = plane_obs
+                .first()
+                .map(|&(n, off)| (n, off, *kappa as f32, *d_hat as f32));
+            let mut extra_planes = [([0.0f32, 1.0, 0.0], 0.0f32); 3];
+            let extra_plane_count = plane_obs.len().saturating_sub(1).min(3);
+            for (dst, &src) in extra_planes
+                .iter_mut()
+                .zip(plane_obs.iter().skip(1).take(3))
+            {
+                *dst = src;
+            }
+            let vbd_eligible = *use_gpu_vbd
+                && !*enable_self_collision
+                && plane_obs.len() == obs.len()
+                && plane_obs.len() <= 4
+                && spec.bending_stiffness <= 0.0
+                && matches!(spec.elastic, kerf_sim::SurfaceElasticModel::Linearized);
             let vbd_req = VbdSurfaceRequest {
                 dt: dt as f32,
                 stretch_k: spec.stretch_stiffness as f32,
                 iterations: (*vbd_iterations).max(1),
                 plane: vbd_plane,
+                extra_planes,
+                extra_plane_count: extra_plane_count as u8,
             };
 
             let mut max_speed = 0.0f64;
@@ -2008,6 +2062,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             urdf_xml,
             mpm,
             fluid,
+            cloth,
             rods,
             frames,
             fps,
@@ -2036,6 +2091,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             }
 
             let mut solid_names = Vec::new();
+            let mut rb_names: Vec<String> = Vec::new();
+            let mut rb_shapes: Vec<CoupledShapeSpec> = Vec::new();
             let mut kin_idx = 0usize;
             for (si, s) in solids.iter().enumerate() {
                 let name = if s.name.is_empty() {
@@ -2043,7 +2100,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 } else {
                     s.name.clone()
                 };
-                solid_names.push(name);
+                solid_names.push(name.clone());
                 let geom = match s.shape {
                     CoupledShapeSpec::Sphere { radius } => SolidGeometry::Sphere { radius },
                     CoupledShapeSpec::Box { half_extents } => SolidGeometry::Box { half_extents },
@@ -2105,6 +2162,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     rb.friction = s.friction;
                     rb.twist.omega = s.angular_velocity;
                     world.rigid_bodies.push(rb);
+                    rb_names.push(name);
+                    rb_shapes.push(s.shape.clone());
                 }
             }
 
@@ -2167,6 +2226,38 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     .collect();
             }
 
+            let mut cloth_base_geo: Option<GeoTable> = None;
+            if let Some(cs) = cloth {
+                let eval = eval_geo_graph(&cs.graph)
+                    .map_err(|e| EngineError::msg(format!("evaluating coupled cloth geo: {e}")))?;
+                let tris = eval.geo.triangulate_point_indices();
+                if tris.is_empty() {
+                    return Err(EngineError::msg(
+                        "coupled cloth requires input surface geometry with at least one polygon",
+                    ));
+                }
+                let step_flicks = ((FLICKS_PER_SECOND as f64) * dt).round().max(1.0) as i64;
+                let mut spec =
+                    SurfaceMeshSpec::try_new(eval.geo.positions.clone(), tris, step_flicks)
+                        .map_err(|e| {
+                            EngineError::msg(format!("building coupled cloth spec: {e}"))
+                        })?;
+                spec.gravity = *gravity;
+                spec.stretch_stiffness = cs.stretch_stiffness.max(0.0);
+                spec.bending_stiffness = cs.bending_stiffness.max(0.0);
+                spec.area_density = cs.area_density.max(1e-4);
+                spec.linear_damping = cs.linear_damping.max(0.0);
+                for &v in &cs.pinned_vertices {
+                    if v < spec.pinned.len() {
+                        spec.pinned[v] = true;
+                    }
+                }
+                let state = spec.initial_state();
+                world.cloth = Some((spec, state));
+                world.cloth_contact_margin = cs.contact_margin.max(1e-4);
+                cloth_base_geo = Some(eval.geo);
+            }
+
             for rs in rods {
                 let mut rod = CosseratRod::straight(
                     rs.start,
@@ -2189,6 +2280,11 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut max_residual = 0.0f64;
             let mut rb_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
                 vec![Vec::with_capacity(frames); world.rigid_bodies.len()];
+            let mut art_tracks: Vec<Vec<Vec<(f64, [[f64; 4]; 4])>>> = world
+                .articulations
+                .iter()
+                .map(|art| vec![Vec::with_capacity(frames); art.skeleton.joints.len()])
+                .collect();
 
             for f in 0..frames {
                 for (bi, rb) in world.rigid_bodies.iter().enumerate() {
@@ -2200,6 +2296,22 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         f as f64,
                         UsdTransform::matrix_from_se3(rb.pose.trans, [q.x, q.y, q.z, q.w]),
                     ));
+                }
+                for (ai, art) in world.articulations.iter().enumerate() {
+                    for (li, pose) in art.link_poses().iter().enumerate() {
+                        min_y = min_y.min(pose.trans[1]);
+                        let q = pose.rot;
+                        art_tracks[ai][li].push((
+                            f as f64,
+                            UsdTransform::matrix_from_se3(pose.trans, [q.x, q.y, q.z, q.w]),
+                        ));
+                    }
+                }
+                if let Some((_, cloth_st)) = &world.cloth {
+                    for (p, v) in cloth_st.positions.iter().zip(&cloth_st.velocities) {
+                        min_y = min_y.min(p[1]);
+                        max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                    }
                 }
                 if let Some(mpm_ref) = &world.mpm {
                     for p in mpm_ref.particles() {
@@ -2227,6 +2339,18 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
 
             let mut final_positions: Vec<[f64; 3]> =
                 world.rigid_bodies.iter().map(|b| b.pose.trans).collect();
+            if let Some((_, cloth_st)) = &world.cloth
+                && !cloth_st.positions.is_empty()
+            {
+                let inv_n = 1.0 / cloth_st.positions.len() as f64;
+                let mut com = [0.0; 3];
+                for p in &cloth_st.positions {
+                    com[0] += p[0] * inv_n;
+                    com[1] += p[1] * inv_n;
+                    com[2] += p[2] * inv_n;
+                }
+                final_positions.push(com);
+            }
             if let Some(mpm_ref) = &world.mpm {
                 final_positions.push(mpm_ref.stats(0).center_of_mass);
             }
@@ -2252,9 +2376,66 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 stage.fps = fps;
                 stage.doc = Some("Kerf Unified Two-Way Coupled Multiphysics output".to_owned());
                 for (bi, track) in rb_tracks.into_iter().enumerate() {
-                    let mut xform = UsdXform::new(format!("rigid_body_{bi}"));
+                    let raw_name = rb_names.get(bi).map(String::as_str).unwrap_or("rigid_body");
+                    let prim_name = sanitize_usd_name(raw_name, &format!("rigid_body_{bi}"));
+                    let mut xform = UsdXform::new(prim_name);
                     xform.transform = UsdTransform::TimeSampledMatrices(track);
+                    if let Some(shape) = rb_shapes.get(bi)
+                        && let Ok(geo) = coupled_shape_proxy_geo(shape)
+                    {
+                        xform
+                            .children
+                            .push(UsdPrim::Mesh(UsdMesh::from_geo("mesh", geo)));
+                    }
                     stage.children.push(UsdPrim::Xform(xform));
+                }
+                for (ai, links) in art_tracks.into_iter().enumerate() {
+                    let mut art_xform = UsdXform::new(format!("articulation_{ai}"));
+                    for (li, track) in links.into_iter().enumerate() {
+                        let mut link_xform = UsdXform::new(format!("link_{li}"));
+                        link_xform.transform = UsdTransform::TimeSampledMatrices(track);
+                        if let Some(col) = world.articulations[ai].skeleton.joints[li].collider {
+                            let proxy = match col.shape {
+                                kerf_geom::skel::LinkShape::Sphere { radius } => {
+                                    kerf_geom::sop::seed_icosphere(radius.max(1e-3), 1)
+                                }
+                                kerf_geom::skel::LinkShape::Box { half_extents } => {
+                                    kerf_geom::sop::seed_box(
+                                        [
+                                            (half_extents[0] * 2.0).max(1e-3),
+                                            (half_extents[1] * 2.0).max(1e-3),
+                                            (half_extents[2] * 2.0).max(1e-3),
+                                        ],
+                                        [1, 1, 1],
+                                    )
+                                }
+                                kerf_geom::skel::LinkShape::Capsule { radius, length } => {
+                                    kerf_geom::sop::seed_box(
+                                        [
+                                            (radius * 2.0).max(1e-3),
+                                            (length + 2.0 * radius).max(1e-3),
+                                            (radius * 2.0).max(1e-3),
+                                        ],
+                                        [1, 1, 1],
+                                    )
+                                }
+                            };
+                            if let Ok(geo) = proxy {
+                                link_xform
+                                    .children
+                                    .push(UsdPrim::Mesh(UsdMesh::from_geo("collider", geo)));
+                            }
+                        }
+                        art_xform.children.push(UsdPrim::Xform(link_xform));
+                    }
+                    stage.children.push(UsdPrim::Xform(art_xform));
+                }
+                if let (Some(mut cgeo), Some((_, cloth_st))) = (cloth_base_geo, &world.cloth) {
+                    cgeo.positions = cloth_st.positions.clone();
+                    let _ = cgeo.compute_normals();
+                    stage
+                        .children
+                        .push(UsdPrim::Mesh(UsdMesh::from_geo("cloth_surface", cgeo)));
                 }
                 if let Some(mpm_ref) = &world.mpm
                     && !mpm_ref.particles().is_empty()
@@ -2284,6 +2465,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let piece_count = world.rigid_bodies.len()
                 + world.extra_solids.len()
                 + world.articulations.len()
+                + usize::from(world.cloth.is_some())
                 + world.mpm.as_ref().map_or(0, |m| m.particles().len())
                 + world.rods.len();
 
@@ -2417,16 +2599,15 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut min_y = f64::INFINITY;
             let mut max_balance_residual = 0.0f64;
             let mut total_dissipated = 0.0f64;
+            let mut body_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
+                vec![Vec::with_capacity(frames); world.bodies.len()];
 
-            for _frame in 0..frames {
-                for _sub in 0..substeps {
-                    let rep = world
-                        .step(dt, 400, 1e-10)
-                        .map_err(|e| EngineError::msg(format!("PHS step failed: {e}")))?;
-                    max_balance_residual = max_balance_residual.max(rep.balance_residual);
-                    total_dissipated += rep.dissipated;
-                }
-                for b in &world.bodies {
+            for frame in 0..frames {
+                for (bi, b) in world.bodies.iter().enumerate() {
+                    body_tracks[bi].push((
+                        frame as f64,
+                        UsdTransform::matrix_from_se3(b.position, [0.0, 0.0, 0.0, 1.0]),
+                    ));
                     min_y = min_y.min(b.position[1]);
                     let v = b.velocity;
                     max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
@@ -2439,6 +2620,15 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 {
                     min_y = min_y.min(p[1]);
                     max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+                }
+                if frame + 1 < frames {
+                    for _sub in 0..substeps {
+                        let rep = world
+                            .step(dt, 400, 1e-10)
+                            .map_err(|e| EngineError::msg(format!("PHS step failed: {e}")))?;
+                        max_balance_residual = max_balance_residual.max(rep.balance_residual);
+                        total_dissipated += rep.dissipated;
+                    }
                 }
             }
 
@@ -2456,6 +2646,18 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 stage
                     .children
                     .push(UsdPrim::Mesh(UsdMesh::from_geo(&req.name, final_geo)));
+                for (bi, track) in body_tracks.into_iter().enumerate() {
+                    let raw = bodies.get(bi).map(|b| b.name.as_str()).unwrap_or("");
+                    let name = sanitize_usd_name(raw, &format!("phs_body_{bi}"));
+                    let mut xform = UsdXform::new(name);
+                    xform.transform = UsdTransform::TimeSampledMatrices(track);
+                    if let Ok(sphere_geo) = kerf_geom::sop::seed_icosphere(0.08, 1) {
+                        xform
+                            .children
+                            .push(UsdPrim::Mesh(UsdMesh::from_geo("proxy", sphere_geo)));
+                    }
+                    stage.children.push(UsdPrim::Xform(xform));
+                }
                 let (p, n) = write_usd_file(base_dir, rel, &stage)?;
                 (Some(p), n)
             } else {
@@ -2486,6 +2688,65 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 ..SimReport::default()
             })
         }
+    }
+}
+
+fn sanitize_usd_name(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 1);
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if idx == 0 && ch.is_ascii_digit() {
+                out.push('_');
+            }
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().all(|c| c == '_') {
+        fallback.to_owned()
+    } else {
+        out
+    }
+}
+
+fn coupled_shape_proxy_geo(
+    shape: &CoupledShapeSpec,
+) -> std::result::Result<GeoTable, kerf_geom::geo::GeoError> {
+    match *shape {
+        CoupledShapeSpec::Sphere { radius } => kerf_geom::sop::seed_icosphere(radius.max(1e-4), 1),
+        CoupledShapeSpec::Box { half_extents } => kerf_geom::sop::seed_box(
+            [
+                (half_extents[0] * 2.0).max(1e-4),
+                (half_extents[1] * 2.0).max(1e-4),
+                (half_extents[2] * 2.0).max(1e-4),
+            ],
+            [1, 1, 1],
+        ),
+        CoupledShapeSpec::Capsule { radius, length } => kerf_geom::sop::seed_box(
+            [
+                (radius * 2.0).max(1e-4),
+                (length + radius * 2.0).max(1e-4),
+                (radius * 2.0).max(1e-4),
+            ],
+            [1, 1, 1],
+        ),
+        CoupledShapeSpec::Cup {
+            outer_radius,
+            height,
+            ..
+        } => kerf_geom::sop::seed_box(
+            [
+                (outer_radius * 2.0).max(1e-4),
+                height.max(1e-4),
+                (outer_radius * 2.0).max(1e-4),
+            ],
+            [1, 1, 1],
+        ),
     }
 }
 
@@ -2614,6 +2875,85 @@ mod tests {
             "expected upward +Y field_wrangle acceleration on SmokeFluid: base={:?} vs field={:?}",
             f0.final_positions[0],
             f1.final_positions[0]
+        );
+    }
+
+    #[test]
+    fn coupled_with_cloth_and_phs_export_full_usd_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let coupled_req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "coupled_cloth_usd",
+            "solver": "coupled",
+            "frames": 3,
+            "fps": 24.0,
+            "substeps": 2,
+            "gravity": [0.0, -9.81, 0.0],
+            "usd_out": "coupled.usda",
+            "solids": [
+                {
+                    "name": "ball-1",
+                    "dynamic": true,
+                    "mass": 1.0,
+                    "position": [0.0, 0.3, 0.0],
+                    "shape": { "kind": "sphere", "radius": 0.12 }
+                }
+            ],
+            "cloth": {
+                "graph": {
+                    "nodes": [
+                        { "id": "g", "op": "seed_grid", "width": 0.6, "depth": 0.6, "rows": 2, "cols": 2 },
+                        { "id": "t", "op": "transform", "input": "g", "translate": [0.0, 0.55, 0.0] }
+                    ],
+                    "output": "t"
+                },
+                "pinned_vertices": [0, 2]
+            }
+        }))
+        .expect("deserialize coupled cloth request");
+        let coupled_rep = run_sim_request(&coupled_req, tmp.path()).expect("coupled run");
+        assert!(coupled_rep.usd_bytes > 0);
+        let coupled_usda = std::fs::read_to_string(tmp.path().join("coupled.usda")).unwrap();
+        assert!(
+            coupled_usda.contains("ball_1"),
+            "missing sanitized rigid xform"
+        );
+        assert!(
+            coupled_usda.contains("cloth_surface"),
+            "missing cloth_surface prim"
+        );
+
+        let phs_req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "phs_usd",
+            "solver": "port_hamiltonian",
+            "graph": {
+                "nodes": [
+                    { "id": "grid", "op": "seed_grid", "width": 0.8, "depth": 0.8, "rows": 2, "cols": 2 }
+                ],
+                "output": "grid"
+            },
+            "bodies": [
+                { "name": "1weight", "position": [0.0, -0.3, 0.0], "mass": 1.0 }
+            ],
+            "ports": [
+                { "a": { "kind": "rigid_body", "index": 0 }, "b": { "kind": "surface_vertex", "index": 4 }, "stiffness": 80.0 }
+            ],
+            "pinned_vertices": [0, 2, 6, 8],
+            "frames": 3,
+            "fps": 24.0,
+            "substeps": 2,
+            "usd_out": "phs.usda"
+        }))
+        .expect("deserialize phs usd request");
+        let phs_rep = run_sim_request(&phs_req, tmp.path()).expect("phs usd run");
+        assert!(phs_rep.usd_bytes > 0);
+        let phs_usda = std::fs::read_to_string(tmp.path().join("phs.usda")).unwrap();
+        assert!(
+            phs_usda.contains("_1weight"),
+            "missing sanitized PHS rigid xform"
+        );
+        assert!(
+            phs_usda.contains("phs_usd"),
+            "missing PHS surface mesh prim"
         );
     }
 }

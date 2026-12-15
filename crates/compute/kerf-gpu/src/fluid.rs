@@ -6,9 +6,10 @@ use super::*;
 
 pub(crate) const FLUID_WGSL: &str = include_str!("fluid.wgsl");
 
-/// Lazily built 3D fluid compute pipelines (SOR + Geometric Multigrid V-Cycle + Advection).
+/// Lazily built 3D fluid compute pipelines (SOR + Geometric Multigrid V-Cycle + MacCormack Advection).
 pub struct Kernels {
     layout: wgpu::BindGroupLayout,
+    maccormack_layout: wgpu::BindGroupLayout,
     compute_divergence: wgpu::ComputePipeline,
     mg_init_rhs: wgpu::ComputePipeline,
     sor_pressure_pass: wgpu::ComputePipeline,
@@ -20,6 +21,8 @@ pub struct Kernels {
     subtract_gradient_v: wgpu::ComputePipeline,
     subtract_gradient_w: wgpu::ComputePipeline,
     advect_scalar: wgpu::ComputePipeline,
+    advect_scalar_forward: wgpu::ComputePipeline,
+    advect_scalar_maccormack_clamp: wgpu::ComputePipeline,
 }
 
 impl Kernels {
@@ -34,24 +37,37 @@ impl Kernels {
             },
             count: None,
         };
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kerf-fluid-layout"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                uniform_entry,
                 storage_rw(1),
                 storage_rw(2),
                 storage_rw(3),
                 storage_rw(4),
                 storage_rw(5),
+            ],
+        });
+        let maccormack_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kerf-fluid-mc-layout"),
+            entries: &[
+                uniform_entry,
+                storage_rw(1),
+                storage_rw(2),
+                storage_rw(3),
+                storage_rw(4),
+                storage_rw(5),
+                storage_rw(6),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -63,10 +79,15 @@ impl Kernels {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str| {
+        let mc_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kerf-fluid-mc-pl"),
+            bind_group_layouts: &[Some(&maccormack_layout)],
+            immediate_size: 0,
+        });
+        let make = |entry: &str, pipe_layout: &wgpu::PipelineLayout| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&pl),
+                layout: Some(pipe_layout),
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
@@ -75,20 +96,32 @@ impl Kernels {
         };
         Self {
             layout,
-            compute_divergence: make("compute_divergence"),
-            mg_init_rhs: make("mg_init_rhs"),
-            sor_pressure_pass: make("sor_pressure_pass"),
-            mg_rbgs_smooth: make("mg_rbgs_smooth"),
-            mg_residual: make("mg_residual"),
-            mg_restrict: make("mg_restrict"),
-            mg_prolong_add: make("mg_prolong_add"),
-            subtract_gradient_u: make("subtract_gradient_u"),
-            subtract_gradient_v: make("subtract_gradient_v"),
-            subtract_gradient_w: make("subtract_gradient_w"),
-            advect_scalar: make("advect_scalar"),
+            maccormack_layout,
+            compute_divergence: make("compute_divergence", &pl),
+            mg_init_rhs: make("mg_init_rhs", &pl),
+            sor_pressure_pass: make("sor_pressure_pass", &pl),
+            mg_rbgs_smooth: make("mg_rbgs_smooth", &pl),
+            mg_residual: make("mg_residual", &pl),
+            mg_restrict: make("mg_restrict", &pl),
+            mg_prolong_add: make("mg_prolong_add", &pl),
+            subtract_gradient_u: make("subtract_gradient_u", &pl),
+            subtract_gradient_v: make("subtract_gradient_v", &pl),
+            subtract_gradient_w: make("subtract_gradient_w", &pl),
+            advect_scalar: make("advect_scalar", &pl),
+            advect_scalar_forward: make("advect_scalar_forward", &pl),
+            advect_scalar_maccormack_clamp: make("advect_scalar_maccormack_clamp", &mc_pl),
         }
     }
 }
+
+/// LRU entry stored on [`Gpu`] to reuse persistent fluid sessions across substeps without
+/// reallocating VRAM buffers.
+pub(crate) struct CachedFluidSession {
+    key: ([u32; 3], u32, bool),
+    session: Arc<Mutex<GpuFluidSession>>,
+}
+
+const FLUID_SESSION_CACHE_CAP: usize = 4;
 
 /// GPU uniform block matching `struct FluidUniforms` in `fluid.wgsl` (48 bytes).
 #[repr(C)]
@@ -127,11 +160,12 @@ struct MgGpuLevel {
     bg_prolong: Option<wgpu::BindGroup>,
 }
 
-/// Persistent GPU-resident 3D MAC Fluid & Geometric Multigrid session avoiding per-step buffer
-/// re-allocations across frames.
+/// Persistent GPU-resident 3D MAC Fluid & Geometric Multigrid + MacCormack Advection session
+/// avoiding per-step buffer re-allocations across frames.
 pub struct GpuFluidSession {
     dims: [u32; 3],
     voxel_size: f32,
+    cells: usize,
     u_len: usize,
     v_len: usize,
     w_len: usize,
@@ -144,6 +178,16 @@ pub struct GpuFluidSession {
     st_u: wgpu::Buffer,
     st_v: wgpu::Buffer,
     st_w: wgpu::Buffer,
+    // Persistent MacCormack scalar advection scratch buffers (zero per-substep allocations).
+    buf_adv_src: wgpu::Buffer,
+    buf_adv_hat: wgpu::Buffer,
+    _buf_adv_back: wgpu::Buffer,
+    uni_adv_step: wgpu::Buffer,
+    uni_adv_clamp: wgpu::Buffer,
+    bg_adv_bwd: wgpu::BindGroup,
+    bg_adv_fwd: wgpu::BindGroup,
+    bg_adv_clamp: wgpu::BindGroup,
+    st_scalar: wgpu::Buffer,
 }
 
 impl GpuFluidSession {
@@ -347,6 +391,96 @@ impl GpuFluidSession {
         let out_w = gpu.map_f32_buffer(&self.st_w, sub, self.w_len)?;
         Some((out_u, out_v, out_w))
     }
+
+    /// Execute 2nd-order MacCormack scalar advection with 8-corner local min/max clamping inside
+    /// a single command submission reusing persistent VRAM buffers (zero per-substep allocations).
+    pub fn advect_scalar_maccormack(
+        &self,
+        gpu: &Gpu,
+        dt: f32,
+        dissipation: f32,
+        vel: (&[f32], &[f32], &[f32]),
+        src_scalar: &[f32],
+    ) -> Option<Vec<f32>> {
+        if src_scalar.len() != self.cells {
+            return None;
+        }
+        let (vel_u, vel_v, vel_w) = vel;
+        self.upload_velocities(gpu, vel_u, vel_v, vel_w)?;
+        let kernels = gpu.fluid_kernels()?;
+        let [nx, ny, nz] = self.dims;
+        let gx = nx.div_ceil(4);
+        let gy = ny.div_ceil(4);
+        let gz = nz.div_ceil(4);
+        let cell_bytes = (self.cells as u64).checked_mul(4)?;
+
+        let uni_step = FluidUniforms {
+            dims: [nx, ny, nz, 0],
+            params: [
+                1.0 / self.voxel_size,
+                self.voxel_size * self.voxel_size,
+                1.0,
+                dt / self.voxel_size,
+            ],
+            extra: [1.0, 0.0, 0.0, 0.0],
+        };
+        let uni_clamp = FluidUniforms {
+            dims: [nx, ny, nz, 0],
+            params: [
+                1.0 / self.voxel_size,
+                self.voxel_size * self.voxel_size,
+                1.0,
+                dt / self.voxel_size,
+            ],
+            extra: [(-dissipation.max(0.0) * dt).exp(), 0.0, 0.0, 0.0],
+        };
+
+        gpu.queue
+            .write_buffer(&self.buf_adv_src, 0, bytemuck::cast_slice(src_scalar));
+        gpu.queue
+            .write_buffer(&self.uni_adv_step, 0, bytemuck::bytes_of(&uni_step));
+        gpu.queue
+            .write_buffer(&self.uni_adv_clamp, 0, bytemuck::bytes_of(&uni_clamp));
+
+        let mut enc = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kerf-fluid-mc-enc"),
+            });
+        // Pass 1: backward semi-Lagrangian trace phi_n -> phi_hat.
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-fluid-mc-bwd"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&kernels.advect_scalar);
+            pass.set_bind_group(0, &self.bg_adv_bwd, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        // Pass 2: forward semi-Lagrangian trace phi_hat -> phi_hat_back.
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-fluid-mc-fwd"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&kernels.advect_scalar_forward);
+            pass.set_bind_group(0, &self.bg_adv_fwd, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        // Pass 3: MacCormack error correction clamped to 8-corner local min/max of phi_n.
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("kerf-fluid-mc-clamp"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&kernels.advect_scalar_maccormack_clamp);
+            pass.set_bind_group(0, &self.bg_adv_clamp, &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        enc.copy_buffer_to_buffer(&self.buf_adv_hat, 0, &self.st_scalar, 0, Some(cell_bytes));
+        let sub = gpu.queue.submit([enc.finish()]);
+        gpu.map_f32_buffer(&self.st_scalar, sub, self.cells)
+    }
 }
 
 impl Gpu {
@@ -374,10 +508,13 @@ impl Gpu {
             return None;
         }
         let [nx, ny, nz] = dims;
-        if nx < 4 || ny < 4 || nz < 4 {
+        if nx == 0 || ny == 0 || nz == 0 {
             return None;
         }
         let kernels = self.fluid_kernels()?;
+        let cells = (nx as usize)
+            .checked_mul(ny as usize)?
+            .checked_mul(nz as usize)?;
         let u_len = (nx as usize + 1)
             .checked_mul(ny as usize)?
             .checked_mul(nz as usize)?;
@@ -387,9 +524,17 @@ impl Gpu {
         let w_len = (nx as usize)
             .checked_mul(ny as usize)?
             .checked_mul(nz as usize + 1)?;
+        let cell_bytes = (cells as u64).checked_mul(4)?;
         let u_bytes = (u_len as u64).checked_mul(4)?;
         let v_bytes = (v_len as u64).checked_mul(4)?;
         let w_bytes = (w_len as u64).checked_mul(4)?;
+        let limits = self.device.limits();
+        let max_buf = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
+        if u_bytes > max_buf || v_bytes > max_buf || w_bytes > max_buf || cell_bytes > max_buf {
+            return None;
+        }
 
         let buf_u = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("kerf-fluid-sess-u"),
@@ -465,8 +610,8 @@ impl Gpu {
         };
 
         for (li, &ld) in level_dims.iter().enumerate() {
-            let cells = (ld[0] as u64) * (ld[1] as u64) * (ld[2] as u64);
-            let bytes = (cells * 4).max(4);
+            let l_cells = (ld[0] as u64) * (ld[1] as u64) * (ld[2] as u64);
+            let bytes = (l_cells * 4).max(4);
             let rhs = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("kerf-mg-rhs"),
                 size: bytes,
@@ -619,9 +764,101 @@ impl Gpu {
             mapped_at_creation: false,
         });
 
+        let buf_adv_src = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerf-fluid-sess-adv-src"),
+            size: cell_bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let buf_adv_hat = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerf-fluid-sess-adv-hat"),
+            size: cell_bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let buf_adv_back = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerf-fluid-sess-adv-back"),
+            size: cell_bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let uni_adv_step = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-fluid-sess-uadv-step"),
+                contents: bytemuck::bytes_of(&uni_vel_val),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let uni_adv_clamp = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("kerf-fluid-sess-uadv-clamp"),
+                contents: bytemuck::bytes_of(&uni_vel_val),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let bg_adv_bwd = make_bg(
+            "kerf-fluid-sess-bg-adv-bwd",
+            &uni_adv_step,
+            &buf_u,
+            &buf_v,
+            &buf_w,
+            &buf_adv_src,
+            &buf_adv_hat,
+        );
+        let bg_adv_fwd = make_bg(
+            "kerf-fluid-sess-bg-adv-fwd",
+            &uni_adv_step,
+            &buf_u,
+            &buf_v,
+            &buf_w,
+            &buf_adv_hat,
+            &buf_adv_back,
+        );
+        let bg_adv_clamp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kerf-fluid-sess-bg-adv-clamp"),
+            layout: &kernels.maccormack_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uni_adv_clamp.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: buf_u.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: buf_v.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: buf_w.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: buf_adv_src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buf_adv_hat.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: buf_adv_back.as_entire_binding(),
+                },
+            ],
+        });
+        let st_scalar = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerf-fluid-sess-scalar-read"),
+            size: cell_bytes.max(4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
         Some(GpuFluidSession {
             dims,
             voxel_size,
+            cells,
             u_len,
             v_len,
             w_len,
@@ -634,12 +871,61 @@ impl Gpu {
             st_u,
             st_v,
             st_w,
+            buf_adv_src,
+            buf_adv_hat,
+            _buf_adv_back: buf_adv_back,
+            uni_adv_step,
+            uni_adv_clamp,
+            bg_adv_bwd,
+            bg_adv_fwd,
+            bg_adv_clamp,
+            st_scalar,
         })
     }
 
+    fn cached_fluid_session(
+        &self,
+        dims: [u32; 3],
+        voxel_size: f32,
+        open_top: bool,
+    ) -> Option<Arc<Mutex<GpuFluidSession>>> {
+        let key = (dims, voxel_size.to_bits(), open_top);
+        {
+            let mut cache = self
+                .fluid_sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = cache.iter().position(|e| e.key == key)
+                && let Some(entry) = cache.remove(pos)
+            {
+                let hit = Arc::clone(&entry.session);
+                cache.push_back(entry);
+                return Some(hit);
+            }
+        }
+        let created = Arc::new(Mutex::new(
+            self.create_fluid_session(dims, voxel_size, open_top)?,
+        ));
+        let mut cache = self
+            .fluid_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = cache.iter().position(|e| e.key == key) {
+            cache.remove(pos);
+        }
+        if cache.len() >= FLUID_SESSION_CACHE_CAP {
+            cache.pop_front();
+        }
+        cache.push_back(CachedFluidSession {
+            key,
+            session: Arc::clone(&created),
+        });
+        Some(created)
+    }
+
     /// Execute full 3D MAC Hodge–Helmholtz pressure projection on the GPU using **Geometric
-    /// Multigrid V-Cycles** (for grids $\ge 8^3$) or Red–Black SOR (for tiny grids), returning
-    /// divergence-free `(u, v, w)` face velocities.
+    /// Multigrid V-Cycles** (for grids $\ge 8^3$) or Red–Black SOR (for tiny grids), reusing a
+    /// cached persistent [`GpuFluidSession`] with zero per-substep buffer allocations.
     pub fn fluid_project_mac_mg_3d(
         &self,
         params: FluidProjectParams,
@@ -648,7 +934,9 @@ impl Gpu {
         vel_v: &[f32],
         vel_w: &[f32],
     ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
-        let session = self.create_fluid_session(params.dims, params.voxel_size, params.open_top)?;
+        let session_arc =
+            self.cached_fluid_session(params.dims, params.voxel_size, params.open_top)?;
+        let session = session_arc.lock().unwrap_or_else(PoisonError::into_inner);
         session.upload_velocities(self, vel_u, vel_v, vel_w)?;
         session.project_multigrid(self, v_cycles.max(2), 3)?;
         session.download_velocities(self)
@@ -935,7 +1223,8 @@ pub struct FluidAdvectParams {
 }
 
 impl Gpu {
-    /// Execute 3D semi-Lagrangian trilinear scalar advection on the GPU.
+    /// Execute 3D 2nd-order MacCormack scalar advection (clamped to local 8-corner extrema) on the
+    /// GPU, reusing the cached persistent [`GpuFluidSession`] with zero per-substep allocations.
     pub fn fluid_advect_scalar_3d(
         &self,
         params: FluidAdvectParams,
@@ -953,157 +1242,29 @@ impl Gpu {
         if self.failed.load(Ordering::Relaxed) || !voxel_size.is_finite() || voxel_size <= 0.0 {
             return None;
         }
-        let [nx, ny, nz] = dims;
-        if nx == 0 || ny == 0 || nz == 0 {
-            return None;
-        }
-        let cells = (nx as usize)
-            .checked_mul(ny as usize)?
-            .checked_mul(nz as usize)?;
-        let u_len = (nx as usize + 1)
-            .checked_mul(ny as usize)?
-            .checked_mul(nz as usize)?;
-        let v_len = (nx as usize)
-            .checked_mul(ny as usize + 1)?
-            .checked_mul(nz as usize)?;
-        let w_len = (nx as usize)
-            .checked_mul(ny as usize)?
-            .checked_mul(nz as usize + 1)?;
-        if src_scalar.len() != cells
-            || vel_u.len() != u_len
-            || vel_v.len() != v_len
-            || vel_w.len() != w_len
-        {
-            return None;
-        }
-        let kernels = self.fluid_kernels()?;
-        let cell_bytes = (cells as u64).checked_mul(4)?;
-        let limits = self.device.limits();
-        let max_buf = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
-        if cell_bytes > max_buf {
-            return None;
-        }
-
-        let uni = FluidUniforms {
-            dims: [nx, ny, nz, 0],
-            params: [
-                1.0 / voxel_size,
-                voxel_size * voxel_size,
-                1.0,
-                dt / voxel_size,
-            ],
-            extra: [(-dissipation.max(0.0) * dt).exp(), 0.0, 0.0, 0.0],
+        // Prefer any already-cached session matching `(dims, voxel_size)` regardless of `open_top`
+        // so projection + advection share one VRAM allocation.
+        let vbits = voxel_size.to_bits();
+        let existing = {
+            let mut cache = self
+                .fluid_sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache
+                .iter()
+                .position(|e| e.key.0 == dims && e.key.1 == vbits)
+                .and_then(|pos| cache.remove(pos))
+                .map(|entry| {
+                    let hit = Arc::clone(&entry.session);
+                    cache.push_back(entry);
+                    hit
+                })
         };
-
-        let (staging, submission) = {
-            let _lock = self.building.lock().unwrap_or_else(PoisonError::into_inner);
-            let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-
-            let uni_buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-fluid-adv-u"),
-                    contents: bytemuck::bytes_of(&uni),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-            let buf_u = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-fluid-adv-vel-u"),
-                    contents: bytemuck::cast_slice(vel_u),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let buf_v = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-fluid-adv-vel-v"),
-                    contents: bytemuck::cast_slice(vel_v),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let buf_w = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-fluid-adv-vel-w"),
-                    contents: bytemuck::cast_slice(vel_w),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let buf_src = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-fluid-adv-src"),
-                    contents: bytemuck::cast_slice(src_scalar),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let buf_dst = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kerf-fluid-adv-dst"),
-                size: cell_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kerf-fluid-adv-read"),
-                size: cell_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("kerf-fluid-adv-bg"),
-                layout: &kernels.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: uni_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: buf_u.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: buf_v.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: buf_w.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: buf_src.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: buf_dst.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("kerf-fluid-adv-enc"),
-                });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("kerf-fluid-adv-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&kernels.advect_scalar);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4));
-            }
-            encoder.copy_buffer_to_buffer(&buf_dst, 0, &staging, 0, Some(cell_bytes));
-            let submission = self.queue.submit([encoder.finish()]);
-            let val_err = now(val_scope.pop());
-            let oom_err = now(oom_scope.pop());
-            if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
-                return None;
-            }
-            (staging, submission)
+        let session_arc = match existing {
+            Some(s) => s,
+            None => self.cached_fluid_session(dims, voxel_size, true)?,
         };
-
-        self.map_f32_buffer(&staging, submission, cells)
+        let session = session_arc.lock().unwrap_or_else(PoisonError::into_inner);
+        session.advect_scalar_maccormack(self, dt, dissipation, (vel_u, vel_v, vel_w), src_scalar)
     }
 }

@@ -16,6 +16,7 @@
 //! - `obstacle`: one-way contact of a soft surface with rigid shapes ([`SurfaceObstacle`]), a
 //!   position projection after each surface tick.
 
+pub mod arena;
 pub mod articulation;
 pub mod avoid;
 pub mod cache;
@@ -36,6 +37,10 @@ pub mod surface;
 pub mod variational;
 pub mod world;
 
+pub use arena::{
+    ArenaEventKind, ArenaHeader, ArenaImpulseEvent, BodyKind, BodySoA, EventAndObsOut,
+    GridBrickPool, NodeKind, NodeSoA, SceneGeo, WorldArena, WORLD_ARENA_BUFFER_COUNT,
+};
 pub use articulation::{
     ArticulationConfig, ArticulationContactPatch, ArticulationState, JointActuator, SpatialMat,
     SpatialVec,

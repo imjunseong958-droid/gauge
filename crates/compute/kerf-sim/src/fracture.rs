@@ -509,6 +509,44 @@ impl FractureWorld {
                     }
                 }
             }
+            // 3b. Pairwise shard-to-shard XPBD positional separation for unbonded shards.
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if self.pieces[i].inv_mass <= 0.0 && self.pieces[j].inv_mass <= 0.0 {
+                        continue;
+                    }
+                    let bonded = self.bonds.iter().any(|b| {
+                        b.intact
+                            && ((b.body_a == i && b.body_b == j)
+                                || (b.body_a == j && b.body_b == i))
+                    });
+                    if bonded {
+                        continue;
+                    }
+                    let delta = sub3(self.pieces[j].pose.trans, self.pieces[i].pose.trans);
+                    let dist = len3(delta);
+                    let min_sep =
+                        0.65 * (self.pieces[i].bounding_radius + self.pieces[j].bounding_radius);
+                    if dist < min_sep {
+                        let normal = if dist > 1e-10 {
+                            mul3(delta, 1.0 / dist)
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        };
+                        let pen = min_sep - dist;
+                        let w_sum = self.pieces[i].inv_mass + self.pieces[j].inv_mass;
+                        if w_sum > 1e-15 {
+                            let corr = pen / w_sum;
+                            let wi = self.pieces[i].inv_mass;
+                            let wj = self.pieces[j].inv_mass;
+                            self.pieces[i].pose.trans =
+                                sub3(self.pieces[i].pose.trans, mul3(normal, corr * wi));
+                            self.pieces[j].pose.trans =
+                                add3(self.pieces[j].pose.trans, mul3(normal, corr * wj));
+                        }
+                    }
+                }
+            }
         }
 
         // 4. Derive velocities from XPBD position/orientation updates.
@@ -573,6 +611,59 @@ impl FractureWorld {
                                     apply_velocity_impulse(p, deepest_r, mul3(t_dir, -jt));
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4b. Velocity-level restitution & Coulomb friction for colliding unbonded shard pairs.
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let wi = self.pieces[i].inv_mass;
+                let wj = self.pieces[j].inv_mass;
+                let w_sum = wi + wj;
+                if w_sum <= 1e-15 {
+                    continue;
+                }
+                let bonded = self.bonds.iter().any(|b| {
+                    b.intact
+                        && ((b.body_a == i && b.body_b == j) || (b.body_a == j && b.body_b == i))
+                });
+                if bonded {
+                    continue;
+                }
+                let delta = sub3(self.pieces[j].pose.trans, self.pieces[i].pose.trans);
+                let dist = len3(delta);
+                let min_sep =
+                    0.65 * (self.pieces[i].bounding_radius + self.pieces[j].bounding_radius) + 1e-4;
+                if dist < min_sep {
+                    let normal = if dist > 1e-10 {
+                        mul3(delta, 1.0 / dist)
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    };
+                    let v_rel = sub3(self.pieces[j].vel, self.pieces[i].vel);
+                    let vn = dot3(v_rel, normal);
+                    if vn < 0.0 {
+                        let e = if -vn > 0.2 {
+                            self.config.restitution
+                        } else {
+                            0.0
+                        };
+                        let jn = -(1.0 + e) * vn / w_sum;
+                        let imp_n = mul3(normal, jn);
+                        self.pieces[i].vel = sub3(self.pieces[i].vel, mul3(imp_n, wi));
+                        self.pieces[j].vel = add3(self.pieces[j].vel, mul3(imp_n, wj));
+
+                        let v_tan = sub3(v_rel, mul3(normal, vn));
+                        let vt = len3(v_tan);
+                        if vt > 1e-10 && self.config.friction > 0.0 {
+                            let t_dir = mul3(v_tan, 1.0 / vt);
+                            let jt = (vt / w_sum).min(self.config.friction * jn);
+                            let imp_t = mul3(t_dir, jt);
+                            self.pieces[i].vel = add3(self.pieces[i].vel, mul3(imp_t, wi));
+                            self.pieces[j].vel = sub3(self.pieces[j].vel, mul3(imp_t, wj));
                         }
                     }
                 }
@@ -665,4 +756,54 @@ fn apply_velocity_impulse(p: &mut FracturePiece, r_world: [f64; 3], j_vec: [f64;
         tau_loc[2] * p.inv_inertia_local[2],
     ];
     p.omega = add3(p.omega, p.pose.rot.rotate_vec(dw_loc));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unbonded_fracture_shards_collide_and_separate() {
+        let shard = |id: i64, x: f64, vx: f64| FracturePiece {
+            piece_id: id,
+            pose: Se3::from_translation([x, 0.5, 0.0]),
+            vel: [vx, 0.0, 0.0],
+            omega: [0.0; 3],
+            mass: 1.0,
+            inv_mass: 1.0,
+            inv_inertia_local: [2.5; 3],
+            bounding_radius: 0.15,
+            local_vertices: vec![[-0.1, 0.0, 0.0], [0.1, 0.0, 0.0]],
+        };
+        let mut world = FractureWorld {
+            time: Time::ZERO,
+            config: FractureSimConfig {
+                gravity: [0.0; 3],
+                restitution: 0.8,
+                friction: 0.1,
+                linear_damping: 0.0,
+                angular_damping: 0.0,
+                ..Default::default()
+            },
+            pieces: vec![shard(0, -0.06, 3.0), shard(1, 0.06, -3.0)],
+            bonds: Vec::new(),
+            planes: Vec::new(),
+            break_events: Vec::new(),
+        };
+        for _ in 0..4 {
+            world.step();
+        }
+        let min_sep = 0.65 * (0.15 + 0.15);
+        let dist = (world.pieces[1].pose.trans[0] - world.pieces[0].pose.trans[0]).abs();
+        assert!(
+            dist >= min_sep - 1e-4,
+            "unbonded shards must separate to at least effective radius {min_sep}: dist={dist}"
+        );
+        assert!(
+            world.pieces[0].vel[0] < 0.0 && world.pieces[1].vel[0] > 0.0,
+            "colliding shards must rebound apart: v0={:?}, v1={:?}",
+            world.pieces[0].vel,
+            world.pieces[1].vel
+        );
+    }
 }

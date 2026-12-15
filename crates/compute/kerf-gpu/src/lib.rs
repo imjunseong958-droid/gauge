@@ -40,8 +40,8 @@ pub mod volume;
 pub use fluid::GpuFluidSession;
 pub use kerf_draw::{ColorEncoding, FrameBuffer};
 pub use mpm::{
-    morton_3d, sort_mpm_particles_morton, step_mpm_batch_cpu, GpuMpmSession, GpuSolidSdf,
-    MpmBatchParams, MpmBatchState, MpmGpuMaterial,
+    morton_3d, sort_mpm_particles_morton, step_mpm_batch_cpu, GpuMpmSession, GpuSolidReaction,
+    GpuSolidSdf, MpmBatchParams, MpmBatchState, MpmGpuMaterial,
 };
 pub use vbd::{step_surface_vbd_cpu, VbdMeshState, VbdStepParams};
 pub use wgpu;
@@ -131,6 +131,7 @@ pub struct Gpu {
     pyramid: OnceLock<Option<pyramid::Kernels>>,
     volume: OnceLock<Option<volume::Kernels>>,
     fluid: OnceLock<Option<fluid::Kernels>>,
+    fluid_sessions: Mutex<std::collections::VecDeque<fluid::CachedFluidSession>>,
     mpm: OnceLock<Option<mpm::Kernels>>,
     vbd: OnceLock<Option<vbd::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
@@ -1080,6 +1081,7 @@ impl Gpu {
             pyramid: OnceLock::new(),
             volume: OnceLock::new(),
             fluid: OnceLock::new(),
+            fluid_sessions: Mutex::new(std::collections::VecDeque::new()),
             mpm: OnceLock::new(),
             vbd: OnceLock::new(),
             mask: OnceLock::new(),
@@ -4249,6 +4251,7 @@ mod tests {
             ("volume", volume::VOLUME_WGSL),
             ("fluid", fluid::FLUID_WGSL),
             ("mpm", mpm::MPM_WGSL),
+            ("vbd", vbd::VBD_WGSL),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");

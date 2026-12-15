@@ -518,6 +518,7 @@ pub fn serve_stream<R: BufRead, W: Write>(
     mut output: W,
     config: WorkerConfig,
 ) -> io::Result<bool> {
+    kerf_engine::init_unified_backends();
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -636,6 +637,7 @@ fn serve_rw<S: Read + Write>(
     stream: &mut S,
     config: WorkerConfig,
 ) -> io::Result<bool> {
+    kerf_engine::init_unified_backends();
     let mut rw = BufferedRw::new(stream);
     let mut line = Vec::new();
     loop {
@@ -702,6 +704,20 @@ fn too_large_envelope(max_bytes: usize) -> Value {
         &format!("worker request exceeds maximum size of {max_bytes} bytes"),
         Some(json!({"maxBytes": max_bytes})),
     )
+}
+
+/// Dispatch one parsed NDJSON RPC request line against `router`.
+///
+/// Exposed publicly so the unified `kerf worker` CLI process can dispatch both legacy argv
+/// envelopes and stateful NDJSON RPC envelopes inside the exact same process and cache space.
+/// Returns `(response_json, close_this_connection, stop_entire_server)`.
+pub fn dispatch_json_line(
+    router: &KerfMcpRouter,
+    line: &[u8],
+    config: WorkerConfig,
+) -> (Value, bool, bool) {
+    kerf_engine::init_unified_backends();
+    dispatch_line(router, line, config)
 }
 
 /// Dispatch one parsed NDJSON request line.

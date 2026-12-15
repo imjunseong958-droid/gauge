@@ -175,6 +175,10 @@ pub(crate) struct VoicePlan {
     pub fade_out: Option<Fade>,
 }
 
+/// Callback supplying live 3D-physics-synchronized [`FoleyEvent`]s (in sequence time) for an
+/// `audio.foley` clip whose `events` parameter is `"physics"` or `"sequence"`.
+pub type PhysicsFoleyProvider = dyn Fn(&str, ModalMaterial) -> Vec<FoleyEvent> + Send + Sync;
+
 impl Program {
     /// The sound of `sequence` of `project` (the first when `None`).
     pub fn new(
@@ -193,8 +197,19 @@ impl Program {
         sequence: Option<&str>,
         base_dir: Option<&Path>,
     ) -> Result<Self, PlanError> {
+        Self::new_in_dir_with_foley(project, catalog, sequence, base_dir, None)
+    }
+
+    /// [`Self::new_in_dir`] with an optional live 3D physics-to-foley event provider.
+    pub fn new_in_dir_with_foley(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+        physics_foley: Option<&PhysicsFoleyProvider>,
+    ) -> Result<Self, PlanError> {
         let sequence = first_or(project, sequence)?;
-        let mut planner = Planner::new(project, catalog, None, base_dir);
+        let mut planner = Planner::new(project, catalog, None, base_dir, physics_foley);
         Ok(Self::of(planner.sequence(sequence, None)?.0))
     }
 
@@ -224,8 +239,19 @@ impl Program {
         sequence: Option<&str>,
         base_dir: Option<&Path>,
     ) -> Result<(Self, Vec<PlanError>), PlanError> {
+        Self::lenient_in_dir_with_foley(project, catalog, sequence, base_dir, None)
+    }
+
+    /// Lenient variant of [`Self::new_in_dir_with_foley`].
+    pub fn lenient_in_dir_with_foley(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+        physics_foley: Option<&PhysicsFoleyProvider>,
+    ) -> Result<(Self, Vec<PlanError>), PlanError> {
         let sequence = first_or(project, sequence)?;
-        let mut planner = Planner::new(project, catalog, Some(Vec::new()), base_dir);
+        let mut planner = Planner::new(project, catalog, Some(Vec::new()), base_dir, physics_foley);
         let (sequence, _) = planner.sequence(sequence, None)?;
         Ok((Self::of(sequence), planner.left.unwrap_or_default()))
     }
@@ -326,6 +352,7 @@ struct Planner<'a> {
     project: &'a Project,
     catalog: &'a Catalog,
     base_dir: PathBuf,
+    physics_foley: Option<&'a PhysicsFoleyProvider>,
     /// The nested sequences being planned, outermost first; not the one planned first, which a
     /// render's graph does not count either.
     nesting: Vec<Id>,
@@ -346,6 +373,7 @@ impl<'a> Planner<'a> {
         catalog: &'a Catalog,
         left: Option<Vec<PlanError>>,
         base_dir: Option<&Path>,
+        physics_foley: Option<&'a PhysicsFoleyProvider>,
     ) -> Self {
         Self {
             project,
@@ -353,6 +381,7 @@ impl<'a> Planner<'a> {
             base_dir: base_dir
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from(".")),
+            physics_foley,
             nesting: Vec::new(),
             planned: HashMap::new(),
             left,
@@ -826,14 +855,29 @@ impl<'a> Planner<'a> {
         &self,
         clip: &Clip,
         params: &kerf_model::Params,
+        sequence: &Sequence,
     ) -> Result<FoleyVoicePlan, PlanError> {
         let duration_sec = clip.duration.seconds().max(0.05);
         let default_mat = parse_modal_material(&static_str(params, "material").unwrap_or_default());
         let scale = static_num(params, "scale", 1.0).clamp(0.0, 10.0) as f32;
-        let events: Vec<FoleyEvent> = if let Some(ev_json) = static_str(params, "events") {
-            serde_json::from_str(&ev_json).map_err(|e| {
-                PlanError::Invalid(format!("clip `{}` audio.foley `events` JSON: {e}", clip.id))
-            })?
+        let events: Vec<FoleyEvent> = if let Some(ev_raw) = static_str(params, "events") {
+            let trimmed = ev_raw.trim();
+            if trimmed.eq_ignore_ascii_case("physics") || trimmed.eq_ignore_ascii_case("sequence") {
+                let raw_events = self
+                    .physics_foley
+                    .map(|provider| provider(sequence.id.as_str(), default_mat))
+                    .unwrap_or_default();
+                let clip_start = clip.start.flicks();
+                let clip_end = clip.end().flicks();
+                raw_events
+                    .into_iter()
+                    .filter_map(|ev| shift_foley_event_to_clip(ev, clip_start, clip_end))
+                    .collect()
+            } else {
+                serde_json::from_str(&ev_raw).map_err(|e| {
+                    PlanError::Invalid(format!("clip `{}` audio.foley `events` JSON: {e}", clip.id))
+                })?
+            }
         } else if let Some(file_raw) = static_str(params, "file") {
             let resolved = resolve_sidecar(&self.base_dir, &file_raw);
             let raw = std::fs::read_to_string(&resolved).map_err(|e| {
@@ -960,7 +1004,7 @@ impl<'a> Planner<'a> {
                     Ok(spec) => (SourcePlan::Sfx(Arc::new(spec)), 0),
                     Err(err) => return self.leave(err, false),
                 },
-                "audio.foley" => match self.plan_foley_generator(clip, params) {
+                "audio.foley" => match self.plan_foley_generator(clip, params, sequence) {
                     Ok(spec) => (SourcePlan::Foley(Arc::new(spec)), 0),
                     Err(err) => return self.leave(err, false),
                 },
@@ -999,6 +1043,53 @@ impl<'a> Planner<'a> {
             fade_out: fade(item.fade_out),
         };
         Ok(Some((voice, depth)))
+    }
+}
+
+/// Shift a sequence-time [`FoleyEvent`] into clip-local time `[0, clip_end - clip_start)`,
+/// dropping events outside the clip's active timeline window.
+fn shift_foley_event_to_clip(ev: FoleyEvent, clip_start: i64, clip_end: i64) -> Option<FoleyEvent> {
+    match ev {
+        FoleyEvent::Impact {
+            time,
+            impulse,
+            position,
+            material,
+            pitch_scale,
+        } => {
+            let f = time.flicks();
+            if f < clip_start || f >= clip_end {
+                return None;
+            }
+            Some(FoleyEvent::Impact {
+                time: Time::from_flicks(f - clip_start),
+                impulse,
+                position,
+                material,
+                pitch_scale,
+            })
+        }
+        FoleyEvent::Friction {
+            time,
+            duration_sec,
+            normal_force,
+            slip_speed,
+            position,
+            material,
+        } => {
+            let f = time.flicks();
+            if f < clip_start || f >= clip_end {
+                return None;
+            }
+            Some(FoleyEvent::Friction {
+                time: Time::from_flicks(f - clip_start),
+                duration_sec,
+                normal_force,
+                slip_speed,
+                position,
+                material,
+            })
+        }
     }
 }
 

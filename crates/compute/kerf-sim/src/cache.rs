@@ -4,13 +4,16 @@
 use crate::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
 use crate::obstacle::{project_obstacles, SurfaceObstacle};
 use crate::solver::{interpolate_state, step_world};
-use crate::surface::{solve_surface_step_pcg, SurfaceMeshSpec, SurfaceState};
+use crate::surface::{
+    solve_surface_step_pcg, solve_surface_vbd, SurfaceMeshSpec, SurfaceState, VbdConfig,
+};
 use crate::world::{Collider, WorldSpec, WorldState};
 use kerf_model::{Time, TimeWarp};
 use kerf_oracle::{
     LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext, OracleError, OracleResult,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 /// Deterministic random-access timeline over a [`WorldSpec`] backed by periodic state checkpoints.
 ///
@@ -209,6 +212,19 @@ impl SurfaceStepDrive {
     }
 }
 
+/// Optional GPU-accelerated Graph-Colored VBD step hook injected by higher layers (`kerf-compose` /
+/// `kerf-world`) into [`SurfaceTimeline`].
+///
+/// Receives `(spec, state, optional_plane_barrier)` where `optional_plane_barrier` is
+/// `(unit_normal, offset, kappa, d_hat)` in `f32`, and returns `true` if the GPU backend advanced
+/// `state` by one tick (`spec.step_flicks`). Returning `false` transparently falls back to CPU
+/// [`solve_surface_vbd`].
+pub type SurfaceVbdHook = Arc<
+    dyn Fn(&SurfaceMeshSpec, &mut SurfaceState, Option<([f32; 3], f32, f32, f32)>) -> bool
+        + Send
+        + Sync,
+>;
+
 /// Contact resolution strategy used by [`SurfaceTimeline`] against rigid obstacles.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SurfaceContactMode {
@@ -219,10 +235,14 @@ pub enum SurfaceContactMode {
     /// solved variatonally inside each tick for sphere/plane obstacles, with swept projection
     /// fallback for box/triangle-mesh obstacles.
     Ipc(IpcConfig),
+    /// Graph-Colored Augmented Vertex Block Descent (Chen et al., SIGGRAPH 2024/2025) with
+    /// optional GPU compute acceleration via [`SurfaceTimeline::with_vbd_hook`] and deterministic
+    /// Rayon CPU [`solve_surface_vbd`] fallback.
+    Vbd(VbdConfig),
 }
 
 /// Deterministic random-access timeline over a [`SurfaceMeshSpec`] backed by periodic state
-/// checkpoints and exact [`solve_surface_step_pcg`] or IPC+L-BFGS integration.
+/// checkpoints and exact [`solve_surface_step_pcg`], IPC+L-BFGS, or Graph-Colored AVBD integration.
 ///
 /// Seeking to any [`Time`] finds the nearest cached checkpoint at or before the clip-local tick
 /// (`time - spawn_flicks`), replays deterministically from there, and linearly interpolates free
@@ -250,6 +270,7 @@ pub struct SurfaceTimeline {
     /// place of its last entry holding for every later tick.
     obstacles_streamed: bool,
     contact_mode: SurfaceContactMode,
+    vbd_hook: Option<SurfaceVbdHook>,
 }
 
 impl SurfaceTimeline {
@@ -314,12 +335,20 @@ impl SurfaceTimeline {
             obstacles: Vec::new(),
             obstacles_streamed: false,
             contact_mode: SurfaceContactMode::Projection,
+            vbd_hook: None,
         })
     }
 
-    /// Select the obstacle contact resolution strategy (`Projection` or `Ipc`).
+    /// Select the obstacle contact resolution strategy (`Projection`, `Ipc`, or `Vbd`).
     pub fn with_contact_mode(mut self, mode: SurfaceContactMode) -> Self {
         self.contact_mode = mode;
+        self
+    }
+
+    /// Attach an optional GPU Graph-Colored VBD step hook invoked when
+    /// [`SurfaceContactMode::Vbd`] is selected.
+    pub fn with_vbd_hook(mut self, hook: SurfaceVbdHook) -> Self {
+        self.vbd_hook = Some(hook);
         self
     }
 
@@ -442,6 +471,15 @@ impl SurfaceTimeline {
             }
         }
         if self.obstacles.is_empty() && !self.obstacles_streamed {
+            if let SurfaceContactMode::Vbd(vbd_cfg) = self.contact_mode {
+                if let Some(hook) = &self.vbd_hook
+                    && hook(&self.spec, state, None)
+                {
+                    return true;
+                }
+                let dt = Time::from_flicks(self.spec.step_flicks.max(1)).seconds();
+                return solve_surface_vbd(&self.spec, state, dt, &[], vbd_cfg).is_ok();
+            }
             return solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
                 .is_ok();
         }
@@ -457,6 +495,107 @@ impl SurfaceTimeline {
                 }
                 project_obstacles(&self.spec, &old, state, now, before);
                 true
+            }
+            SurfaceContactMode::Vbd(vbd_cfg) => {
+                let mut ipc_obs = Vec::new();
+                let mut gpu_plane: Option<([f32; 3], f32, f32, f32)> = None;
+                let mut residual_now = Vec::new();
+                let mut residual_before = Vec::new();
+                for (idx, obs) in now.iter().enumerate() {
+                    if !obs.active {
+                        continue;
+                    }
+                    match &obs.collider {
+                        Collider::Sphere { radius } => {
+                            ipc_obs.push(IpcObstacle::Sphere {
+                                center: obs.trans,
+                                radius: *radius + obs.margin,
+                            });
+                            residual_now.push(obs.clone());
+                            if let Some(prev) = before.get(idx) {
+                                residual_before.push(prev.clone());
+                            }
+                        }
+                        Collider::Plane { normal, offset } => {
+                            let rot_n = [
+                                obs.rot[0][0] * normal[0]
+                                    + obs.rot[0][1] * normal[1]
+                                    + obs.rot[0][2] * normal[2],
+                                obs.rot[1][0] * normal[0]
+                                    + obs.rot[1][1] * normal[1]
+                                    + obs.rot[1][2] * normal[2],
+                                obs.rot[2][0] * normal[0]
+                                    + obs.rot[2][1] * normal[1]
+                                    + obs.rot[2][2] * normal[2],
+                            ];
+                            let local_p =
+                                [normal[0] * offset, normal[1] * offset, normal[2] * offset];
+                            let world_p = [
+                                obs.rot[0][0] * local_p[0]
+                                    + obs.rot[0][1] * local_p[1]
+                                    + obs.rot[0][2] * local_p[2]
+                                    + obs.trans[0]
+                                    + rot_n[0] * obs.margin,
+                                obs.rot[1][0] * local_p[0]
+                                    + obs.rot[1][1] * local_p[1]
+                                    + obs.rot[1][2] * local_p[2]
+                                    + obs.trans[1]
+                                    + rot_n[1] * obs.margin,
+                                obs.rot[2][0] * local_p[0]
+                                    + obs.rot[2][1] * local_p[1]
+                                    + obs.rot[2][2] * local_p[2]
+                                    + obs.trans[2]
+                                    + rot_n[2] * obs.margin,
+                            ];
+                            ipc_obs.push(IpcObstacle::Plane {
+                                point: world_p,
+                                normal: rot_n,
+                            });
+                            if gpu_plane.is_none() {
+                                let d_off = world_p[0] * rot_n[0]
+                                    + world_p[1] * rot_n[1]
+                                    + world_p[2] * rot_n[2];
+                                gpu_plane = Some((
+                                    [rot_n[0] as f32, rot_n[1] as f32, rot_n[2] as f32],
+                                    d_off as f32,
+                                    vbd_cfg.contact_kappa as f32,
+                                    vbd_cfg.d_hat as f32,
+                                ));
+                            }
+                        }
+                        Collider::Box { .. } | Collider::TriangleMesh(_) => {
+                            residual_now.push(obs.clone());
+                            if let Some(prev) = before.get(idx) {
+                                residual_before.push(prev.clone());
+                            }
+                        }
+                    }
+                }
+                let used_gpu = self
+                    .vbd_hook
+                    .as_ref()
+                    .is_some_and(|hook| hook(&self.spec, state, gpu_plane));
+                if used_gpu {
+                    if !residual_now.is_empty() {
+                        project_obstacles(&self.spec, &old, state, &residual_now, &residual_before);
+                    }
+                    return true;
+                }
+                let dt = Time::from_flicks(self.spec.step_flicks.max(1)).seconds();
+                if solve_surface_vbd(&self.spec, state, dt, &ipc_obs, vbd_cfg).is_ok() {
+                    if !residual_now.is_empty() {
+                        project_obstacles(&self.spec, &old, state, &residual_now, &residual_before);
+                    }
+                    true
+                } else {
+                    if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    project_obstacles(&self.spec, &old, state, now, before);
+                    true
+                }
             }
             SurfaceContactMode::Ipc(ipc_cfg) => {
                 let mut ipc_obs = Vec::new();

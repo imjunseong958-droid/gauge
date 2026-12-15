@@ -1,12 +1,13 @@
 //! Deterministic 3D rigid-body and DEC variational cloth/soft-surface simulation built directly
-//! from a sequence's `physics=dynamic|static|cloth` clips and evaluated through
-//! [`kerf_sim::WorldTimeline`] and [`kerf_sim::SurfaceTimeline`].
+//! from a sequence's `physics=dynamic|static|cloth` clips and evaluated through `kerf-sim`'s
+//! unified [`kerf_sim::MultiphysicsTimeline`] and Merkle cache.
 
 use super::*;
 use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_sim::{
-    Constraint, IpcConfig, RigidBody, SurfaceContactMode, SurfaceElasticModel, SurfaceMeshSpec,
-    SurfaceObstacle, SurfaceStepDrive, SurfaceTimeline, WorldSpec, WorldTimeline,
+    Constraint, CoupledSurfaceChannel, IpcConfig, MultiphysicsTimeline, RigidBody,
+    SurfaceContactMode, SurfaceElasticModel, SurfaceFrameTransform, SurfaceMeshSpec,
+    SurfaceObstacle, SurfaceState, SurfaceStepDrive, SurfaceTimeline, WorldSpec,
     DEFAULT_STEP_FLICKS,
 };
 use std::collections::HashMap;
@@ -154,8 +155,9 @@ impl MovingClothFrame {
     }
 }
 
-struct SurfaceClipRuntime {
-    timeline: SurfaceTimeline,
+/// Clip-space coordinate mapping for one `physics=cloth` clip whose simulation state lives in
+/// the shared [`MultiphysicsTimeline`].
+struct SurfaceClipBinding {
     orig_to_welded: Vec<usize>,
     welded_tris: Vec<[u32; 3]>,
     welded_rest_normals: Vec<Vector>,
@@ -165,14 +167,11 @@ struct SurfaceClipRuntime {
     moving: Option<MovingClothFrame>,
     /// The clip's placement when the cloth spawned: the space the cloth is simulated in.
     spawn_pose: Se3,
-    /// Set when the sequence's rigid bodies move or spawn while the cloth is simulated: the
-    /// cloth is then given them tick by tick, as it is asked for later times.
-    meets: Option<ToCloth>,
 }
 
 /// What takes the sequence's space to the space a cloth is simulated in: `(rotation rows,
 /// translation)`.
-type ToCloth = ([[f64; 3]; 3], [f64; 3]);
+type ToCloth = SurfaceFrameTransform;
 
 /// The rigid bodies as a cloth meets them at `flicks`, in the cloth's own space: the shapes the
 /// rigid solver collides, each where its body is. One entry a body, whatever the time.
@@ -230,46 +229,16 @@ pub struct ClothReading {
     pub touching: usize,
 }
 
-impl SurfaceClipRuntime {
-    /// Give the cloth the rigid bodies of every tick up to `at` that it has not been given.
-    fn meet(&mut self, world: &mut WorldTimeline, at: Time) {
-        let Some(to_cloth) = &self.meets else {
-            return;
-        };
-        let spawn = self.timeline.spawn_flicks();
-        let rel = at.flicks().saturating_sub(spawn);
-        if rel <= 0 {
-            return;
-        }
-        let ticks = rel / DEFAULT_STEP_FLICKS + i64::from(rel % DEFAULT_STEP_FLICKS != 0);
-        while (self.timeline.obstacle_ticks() as i64) < ticks {
-            let end = spawn + (self.timeline.obstacle_ticks() as i64 + 1) * DEFAULT_STEP_FLICKS;
-            let bodies = world.state_at(Time::from_flicks(end)).bodies;
-            if self
-                .timeline
-                .push_obstacles(cloth_obstacles(&bodies, end, to_cloth))
-                .is_err()
-            {
-                // A body that left the finite numbers: the cloth stops where it last was.
-                return;
-            }
-        }
-    }
-
-    fn reading(&mut self, at: Time) -> ClothReading {
-        let state = self.timeline.state_at(at);
-        let spec = self.timeline.spec();
+impl SurfaceClipBinding {
+    fn reading_from_state(
+        &self,
+        state: &SurfaceState,
+        spec: &SurfaceMeshSpec,
+        obstacles: &[SurfaceObstacle],
+    ) -> ClothReading {
         let rest = spec.rest_positions();
         let mass = spec.operator().mass();
         let free = |i: usize| !spec.pinned[i] && mass[i] > 0.0;
-        // The obstacles the tick that ended in this state met; before any tick has run, the
-        // ones its first tick meets, so a cloth that has not moved yet says what is in its way.
-        let obstacles: Vec<&SurfaceObstacle> = self
-            .timeline
-            .obstacles_at(state.step.saturating_sub(1))
-            .iter()
-            .filter(|obstacle| obstacle.active)
-            .collect();
         let count = state.positions.len();
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
@@ -290,7 +259,7 @@ impl SurfaceClipRuntime {
                 squares += speed;
                 fastest = fastest.max(speed.sqrt());
                 moving += 1;
-                let near = |obstacle: &&SurfaceObstacle| {
+                let near = |obstacle: &SurfaceObstacle| {
                     obstacle
                         .clearance(*p)
                         .is_some_and(|gap| gap <= 2.0 * obstacle.margin)
@@ -300,10 +269,10 @@ impl SurfaceClipRuntime {
         }
         let mut stretch = 0.0f64;
         for &[a, b, c] in spec.triangles() {
-            // A face that lies on a ball or a corner holds its own vertices off it.
+            // A face that lies on a sphere or a corner holds its own vertices off it.
             let ids = [a, b, c].map(|v| v as usize);
             let face = ids.map(|v| state.positions[v]);
-            let near = |obstacle: &&SurfaceObstacle| {
+            let near = |obstacle: &SurfaceObstacle| {
                 obstacle
                     .face_clearance(face)
                     .is_some_and(|gap| gap <= 2.0 * obstacle.margin)
@@ -337,8 +306,12 @@ impl SurfaceClipRuntime {
         }
     }
 
-    fn sample(&mut self, at: Time) -> Arc<DeformedSurface> {
-        let mut state = self.timeline.state_at(at);
+    fn deform_from_state(
+        &self,
+        mut state: SurfaceState,
+        spec: &SurfaceMeshSpec,
+        at: Time,
+    ) -> Arc<DeformedSurface> {
         if let Some(moving) = self
             .moving
             .as_ref()
@@ -347,7 +320,6 @@ impl SurfaceClipRuntime {
             // Bring the cloth back into the clip's own space as it is now, where the picture
             // places it. A pinned vertex is at rest there, whatever the tick it is between.
             let (rot, trans) = moving.frame_at(moving.clip.time_at(at));
-            let spec = self.timeline.spec();
             let rest = spec.rest_positions();
             for (i, p) in state.positions.iter_mut().enumerate() {
                 if spec.pinned[i] {
@@ -397,14 +369,24 @@ impl SurfaceClipRuntime {
     }
 }
 
-/// Stateful per-sequence physics cache wrapping rigid-body [`WorldTimeline`] and DEC cloth
-/// [`SurfaceTimeline`] instances.
+/// Unified per-sequence physics binding backed by `kerf-sim`'s shared Merkle-cached
+/// [`MultiphysicsTimeline`].
+///
+/// Timeline scrubbing, real-time preview, Posterior (`.kpb2`) `Pass::Cue`, Modal Foley, and 4D
+/// acoustics (`SequenceAcousticScene`) all read this single deterministic timeline.
 pub(in crate::draw) struct PhysicsWorld {
-    rigid: Option<(Vec<(Id, usize)>, WorldTimeline)>,
-    surfaces: HashMap<Id, SurfaceClipRuntime>,
+    timeline: Arc<std::sync::Mutex<MultiphysicsTimeline>>,
+    dynamic_clips: Vec<(Id, usize)>,
+    surfaces: HashMap<Id, SurfaceClipBinding>,
 }
 
 impl PhysicsWorld {
+    /// Clone the underlying shared [`MultiphysicsTimeline`] handle so 4D acoustics and Foley
+    /// share the exact same cached simulation state as the compositor.
+    pub(in crate::draw) fn shared_timeline(&self) -> Arc<std::sync::Mutex<MultiphysicsTimeline>> {
+        Arc::clone(&self.timeline)
+    }
+
     /// Deterministically sample rigid-body poses, $T(SE(3))$ observer-pulled-back twists, and
     /// deformed cloth surfaces at observer time `obs_at` through an optional non-monotone
     /// [`kerf_model::TimeWarp`].
@@ -414,25 +396,28 @@ impl PhysicsWorld {
         warp: Option<&kerf_model::TimeWarp>,
     ) -> PhysicsSample {
         let world_at = warp.map_or(obs_at, |w| w.eval(obs_at).max(Time::ZERO));
+        let mut tl = self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rigid = HashMap::new();
-        if let Some((dynamic_clips, timeline)) = self.rigid.as_mut() {
-            let state = match warp {
-                Some(w) => timeline.state_at_warped(obs_at, w),
-                None => timeline.state_at(obs_at),
-            };
-            rigid.reserve(dynamic_clips.len());
-            for (id, idx) in dynamic_clips.iter() {
+        if !self.dynamic_clips.is_empty()
+            && let Some(state) = tl.rigid_state_warped(obs_at, warp)
+        {
+            rigid.reserve(self.dynamic_clips.len());
+            for (id, idx) in &self.dynamic_clips {
                 if let Some(body) = state.bodies.get(*idx) {
                     rigid.insert(id.clone(), (body.pose, body.twist));
                 }
             }
         }
         let mut surfaces = HashMap::with_capacity(self.surfaces.len());
-        for (id, rt) in &mut self.surfaces {
-            if let Some((_, world)) = self.rigid.as_mut() {
-                rt.meet(world, world_at);
+        for (id, binding) in &self.surfaces {
+            if let Some(state) = tl.sample_surface(id.as_str(), world_at)
+                && let Some(spec) = tl.surface_spec(id.as_str())
+            {
+                surfaces.insert(id.clone(), binding.deform_from_state(state, spec, world_at));
             }
-            surfaces.insert(id.clone(), rt.sample(world_at));
         }
         PhysicsSample { rigid, surfaces }
     }
@@ -440,16 +425,17 @@ impl PhysicsWorld {
     /// What the simulation says of the `physics=cloth` clip `clip` at sequence time `at`, or
     /// `None` when no cloth of that id is simulated.
     pub(in crate::draw) fn cloth_reading(&mut self, clip: &str, at: Time) -> Option<ClothReading> {
-        let rt = self
+        let binding = self
             .surfaces
-            .iter_mut()
-            .find_map(|(id, rt)| (id.as_str() == clip).then_some(rt))?;
-        if let Some((_, world)) = self.rigid.as_mut() {
-            // At least its first tick's bodies, which a reading before any tick counts.
-            let first = Time::from_flicks(rt.timeline.spawn_flicks().saturating_add(1));
-            rt.meet(world, at.max(first));
-        }
-        Some(rt.reading(at))
+            .iter()
+            .find_map(|(id, b)| (id.as_str() == clip).then_some(b))?;
+        let mut tl = self
+            .timeline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, obstacles) = tl.sample_surface_with_obstacles(clip, at)?;
+        let spec = tl.surface_spec(clip)?;
+        Some(binding.reading_from_state(&state, spec, &obstacles))
     }
 }
 
@@ -969,7 +955,8 @@ pub(in crate::draw) fn build_sequence_physics(
     let rigid_spec = build_sequence_world(tracks, rigs, canvas, rate);
     let canvas_f = (f64::from(canvas.0.max(1)), f64::from(canvas.1.max(1)));
 
-    let mut surfaces: HashMap<Id, SurfaceClipRuntime> = HashMap::new();
+    let mut surfaces: HashMap<Id, SurfaceClipBinding> = HashMap::new();
+    let mut surface_channels: Vec<(String, CoupledSurfaceChannel)> = Vec::new();
     let mut hasher = DefaultHasher::new();
     if let Some(ref w) = rigid_spec {
         1u8.hash(&mut hasher);
@@ -1270,10 +1257,17 @@ pub(in crate::draw) fn build_sequence_physics(
                 }
             }
 
+            surface_channels.push((
+                clip.id.as_str().to_owned(),
+                CoupledSurfaceChannel {
+                    timeline,
+                    rigid_to_surface: meets,
+                    contact_margin: CLOTH_CONTACT_MARGIN,
+                },
+            ));
             surfaces.insert(
                 clip.id.clone(),
-                SurfaceClipRuntime {
-                    timeline,
+                SurfaceClipBinding {
                     orig_to_welded,
                     welded_tris,
                     welded_rest_normals,
@@ -1281,7 +1275,6 @@ pub(in crate::draw) fn build_sequence_physics(
                     normal_sign,
                     moving,
                     spawn_pose: pose,
-                    meets,
                 },
             );
         }
@@ -1291,8 +1284,28 @@ pub(in crate::draw) fn build_sequence_physics(
         return None;
     }
 
-    let rigid = rigid_spec.map(|w| (w.dynamic_clips, WorldTimeline::new(w.spec, 12, 128)));
-    Some((PhysicsWorld { rigid, surfaces }, hasher.finish()))
+    let digest = hasher.finish();
+    let dynamic_clips = rigid_spec
+        .as_ref()
+        .map_or_else(Vec::new, |w| w.dynamic_clips.clone());
+    let timeline = MultiphysicsTimeline::shared_or_insert(digest, move || {
+        let mut unified = MultiphysicsTimeline::new(digest);
+        if let Some(w) = rigid_spec {
+            unified = unified.with_rigid(w.spec, 12, 128);
+        }
+        for (id, channel) in surface_channels {
+            unified.add_surface(id, channel);
+        }
+        unified
+    });
+    Some((
+        PhysicsWorld {
+            timeline,
+            dynamic_clips,
+            surfaces,
+        },
+        digest,
+    ))
 }
 
 /// Translate solver-emitted [`kerf_sim::ArenaImpulseEvent`]s into Modal Foley excitations with
@@ -1374,22 +1387,29 @@ fn arena_impulses_to_foley(
     events
 }
 
-/// Extract rigid-body Modal Foley directly from the shared [`PhysicsWorld`]'s already-cached
-/// [`WorldTimeline`] impulse log (stepping only un-recorded ticks, with zero duplicate world).
+/// Extract rigid-body Modal Foley directly from the shared [`PhysicsWorld`]'s Merkle-cached
+/// [`MultiphysicsTimeline`] impulse log (stepping only un-recorded ticks, zero duplicate world).
 pub(in crate::draw) fn extract_rigid_foley_events(
     physics: &mut PhysicsWorld,
     duration: Time,
     material: kerf_audio::foley::ModalMaterial,
 ) -> Vec<kerf_audio::foley::FoleyEvent> {
-    let Some((_, timeline)) = physics.rigid.as_mut() else {
+    let mut tl = physics
+        .timeline
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if tl.rigid_spec().is_none() {
+        return Vec::new();
+    }
+    let impulses = tl.impulses_up_to(duration);
+    let Some(spec) = tl.rigid_spec() else {
         return Vec::new();
     };
-    let impulses = timeline.impulses_up_to(duration);
-    arena_impulses_to_foley(&impulses, timeline.spec(), material)
+    arena_impulses_to_foley(&impulses, spec, material)
 }
 
 /// Extract rigid-body Modal Foley events from a standalone [`SequenceWorldSpec`] via the canonical
-/// solver impulse log (`WorldTimeline::impulses_up_to`).
+/// Merkle-cached [`MultiphysicsTimeline`] impulse stream.
 pub fn extract_sequence_foley_events(
     world: &SequenceWorldSpec,
     duration: Time,
@@ -1398,9 +1418,17 @@ pub fn extract_sequence_foley_events(
     if duration.flicks() <= 0 || world.dynamic_clips.is_empty() {
         return Vec::new();
     }
-    let mut timeline = WorldTimeline::new(world.spec.clone(), 12, 64);
-    let impulses = timeline.impulses_up_to(duration);
-    arena_impulses_to_foley(&impulses, timeline.spec(), material)
+    let shared = MultiphysicsTimeline::shared_or_insert(world.digest, || {
+        MultiphysicsTimeline::new(world.digest).with_rigid(world.spec.clone(), 12, 64)
+    });
+    let mut tl = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let impulses = tl.impulses_up_to(duration);
+    let Some(spec) = tl.rigid_spec() else {
+        return Vec::new();
+    };
+    arena_impulses_to_foley(&impulses, spec, material)
 }
 
 /// Extract [`kerf_audio::foley::FoleyEvent::ClothRustle`] excitations from all `physics=cloth`
@@ -1444,6 +1472,9 @@ pub(in crate::draw) fn extract_cloth_foley_events(
 
 /// Shared 3D sequence acoustic BVH (built from the sequence's static 3D physics colliders in Y-up
 /// acoustic coordinates) + dynamic body pose sampler for `audio.world_mic`.
+///
+/// Shares the exact same [`MultiphysicsTimeline`] handle as [`PhysicsWorld`] so visual scrubbing,
+/// `.kpb2` `Pass::Cue`, Modal Foley, and 4D acoustics read one deterministic physics cache.
 pub(in crate::draw) struct SequenceAcousticScene {
     pub bvh: kerf_geom::bvh::TriangleBvh,
     pub normals: Vec<[f64; 3]>,
@@ -1451,13 +1482,17 @@ pub(in crate::draw) struct SequenceAcousticScene {
     pub entity_ids: Vec<u32>,
     pub ground_y: Option<f64>,
     pub body_by_clip: HashMap<String, usize>,
-    pub timeline: Option<std::sync::Mutex<WorldTimeline>>,
+    pub timeline: Option<Arc<std::sync::Mutex<MultiphysicsTimeline>>>,
     pub scene_digest: u64,
 }
 
 impl SequenceAcousticScene {
-    /// Build an acoustic BVH scene directly from a sequence's [`SequenceWorldSpec`].
-    pub(in crate::draw) fn from_world(world: &SequenceWorldSpec) -> Self {
+    /// Build an acoustic BVH scene from `world`, reusing `shared_timeline` from [`PhysicsWorld`]
+    /// when present (or the Merkle-cached [`MultiphysicsTimeline`] otherwise).
+    pub(in crate::draw) fn from_world_shared(
+        world: &SequenceWorldSpec,
+        shared_timeline: Option<Arc<std::sync::Mutex<MultiphysicsTimeline>>>,
+    ) -> Self {
         let mut positions: Vec<[f64; 3]> = Vec::new();
         let mut triangles: Vec<[u32; 3]> = Vec::new();
         let mut normals: Vec<[f64; 3]> = Vec::new();
@@ -1565,21 +1600,7 @@ impl SequenceAcousticScene {
         }
         entity_ids.hash(&mut hasher);
         ground_y.map(f64::to_bits).hash(&mut hasher);
-        world.spec.bodies.len().hash(&mut hasher);
-        for body in &world.spec.bodies {
-            body.inv_mass.to_bits().hash(&mut hasher);
-            for c in body.pose.trans {
-                c.to_bits().hash(&mut hasher);
-            }
-            for c in [
-                body.pose.rot.w,
-                body.pose.rot.x,
-                body.pose.rot.y,
-                body.pose.rot.z,
-            ] {
-                c.to_bits().hash(&mut hasher);
-            }
-        }
+        world.digest.hash(&mut hasher);
         let scene_digest = hasher.finish();
 
         let bvh = kerf_geom::bvh::TriangleBvh::build(&positions, &triangles);
@@ -1588,8 +1609,15 @@ impl SequenceAcousticScene {
             .iter()
             .map(|(k, &v)| (k.as_str().to_owned(), v))
             .collect();
-        let timeline = (!world.dynamic_clips.is_empty())
-            .then(|| std::sync::Mutex::new(WorldTimeline::new(world.spec.clone(), 12, 64)));
+        let timeline = if world.dynamic_clips.is_empty() {
+            None
+        } else {
+            Some(shared_timeline.unwrap_or_else(|| {
+                MultiphysicsTimeline::shared_or_insert(world.digest, || {
+                    MultiphysicsTimeline::new(world.digest).with_rigid(world.spec.clone(), 12, 64)
+                })
+            }))
+        };
 
         Self {
             bvh,
@@ -1621,11 +1649,9 @@ impl SequenceAcousticScene {
             let mut tl = tl_mutex
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let state = match warp {
-                Some(w) => tl.state_at_warped(obs_at, w),
-                None => tl.state_at(obs_at),
-            };
-            if let Some(body) = state.bodies.get(body_idx) {
+            if let Some(state) = tl.rigid_state_warped(obs_at, warp)
+                && let Some(body) = state.bodies.get(body_idx)
+            {
                 emitter.position = [body.pose.trans[0], -body.pose.trans[1], body.pose.trans[2]];
                 emitter.velocity = [body.twist.v[0], -body.twist.v[1], body.twist.v[2]];
                 emitter.entity_id = Some((body_idx as u32) + 1);

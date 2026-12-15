@@ -261,6 +261,40 @@ impl Planned {
         }
     }
 
+    /// Snapshot the top sequence's unified 6-buffer OpenCL/GPU-ready [`kerf_sim::WorldArena`]
+    /// at `at` from its shared Merkle-cached [`kerf_sim::MultiphysicsTimeline`].
+    pub(crate) fn physics_arena_at(&self, at: Time) -> Option<kerf_sim::WorldArena> {
+        let sequence = self.sequences.first()?;
+        let world = sequence.physics.as_ref()?;
+        let shared = world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shared_timeline();
+        let mut tl = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(tl.arena_at(at).clone())
+    }
+
+    /// Total deterministic physics steps replayed on the shared [`kerf_sim::MultiphysicsTimeline`].
+    #[cfg(test)]
+    pub(crate) fn physics_replay_steps(&self) -> u64 {
+        let Some(sequence) = self.sequences.first() else {
+            return 0;
+        };
+        let Some(world) = sequence.physics.as_ref() else {
+            return 0;
+        };
+        let shared = world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shared_timeline();
+        let tl = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tl.total_replay_steps()
+    }
+
     /// Build a single per-`seq_id` [`kerf_audio::AcousticTransferProvider`] covering both the top
     /// sequence and every nested sequence in this plan, plus a deterministic `scene_digest` for
     /// audio cache invalidation.
@@ -298,7 +332,15 @@ impl Planned {
                 format!("{w:?}").hash(&mut hasher);
             }
             if let Some(world) = self.world_spec_of(plan) {
-                let scene = Arc::new(three_d::physics::SequenceAcousticScene::from_world(&world));
+                let shared_timeline = plan.physics.as_ref().map(|p| {
+                    p.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .shared_timeline()
+                });
+                let scene = Arc::new(three_d::physics::SequenceAcousticScene::from_world_shared(
+                    &world,
+                    shared_timeline,
+                ));
                 has_digest_material = true;
                 plan.id.as_str().hash(&mut hasher);
                 scene.scene_digest.hash(&mut hasher);

@@ -1,0 +1,7 @@
+# What holds the architecture in place is reviewed by a person: the lock, the tool that reads
+# it, the lints clippy refuses, and the job that runs them. This asks for that review only
+# where the branch's rules require a code owner's.
+/tools/kerf-layers/ @imjunseong958-droid
+/clippy.toml @imjunseong958-droid
+/.github/workflows/rust-runtime.yml @imjunseong958-droid
+/.github/CODEOWNERS @imjunseong958-droid

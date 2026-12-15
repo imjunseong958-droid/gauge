@@ -50,29 +50,37 @@
 
 ## Architecture lock
 
-`tools/kerf-layers/architecture.lock` holds how the crates under `crates/` and the thin apps
-are built: which crate names which, which modules of another crate its code reaches, which
-modules of an engine crate name each other, every source file, and how long the files past
-800 lines are. The tree and the lock say the same or CI fails. Check before you push, in
-seconds and with nothing else built:
+`tools/kerf-layers/architecture.lock` holds how the workspace is built: its crates, which
+crate names which, which modules of another crate a crate's code reaches, which modules of an
+engine crate name each other, every source file under a crate's `src` and its build script,
+how long the files past 800 lines of code are, how many lints each crate excuses, and the
+lints and clippy settings the workspace turns on. The tree may have no more than the lock
+holds, or CI fails. Tests are not read (`#[cfg(test)]`, `tests/`, `benches/`, `examples/`),
+and of the editor's crates only that they exist. Check before you push, in seconds and with
+nothing else built:
 
 ```bash
-cargo run -q -p kerf-layers
+cargo test -q -p kerf-layers
 ```
 
 1. A feature goes where its kind already lives. Before adding a module, a cache, a registry,
    a reader or writer of a format, or a second function that answers a question the engine
    already answers, find the one that exists and extend it. The engine's backends and oracles
-   are installed in `kerf_engine::init_unified_backends()` and nowhere else.
-2. Where the tree has less than the lock (a module gone, a long file shorter), run
-   `cargo run -q -p kerf-layers -- tighten` and commit the lock with the change.
-3. Where the tree has more, the check names each thing and why it matters. Undo what the task
-   did not set out to add. Only what the task itself is to add is taken, one line at a time,
-   with `cargo run -q -p kerf-layers -- accept '<line>'`, and every line taken is listed in
-   your reply or PR. Never edit the lock by hand, and never take a line to get a pass: that is
-   weakening a check.
-4. A file past 800 lines does not grow: move a part of it into a module under it, or take
-   out as much as you add.
+   are installed in `kerf_engine::init_unified_backends()`: clippy refuses a call that
+   installs one anywhere else, and excusing it there is a line of the lock.
+2. Where the tree has more, the check names each thing and why it matters. Undo what the task
+   did not set out to add. Only what the task itself is to add is taken, one line to a
+   command, with `cargo run -q -p kerf-layers -- accept '<line>'`, and every line taken is
+   listed in your reply or PR. Never edit the lock by hand, and never take a line to get a
+   pass: that is weakening a check.
+3. Where the tree has less or has only moved (a module gone, a long file shorter, a file at a
+   new path), nothing fails. Run `cargo run -q -p kerf-layers -- tighten` and commit the lock
+   with the change, so that what was given up is not left for a later change to take.
+4. A file past 800 lines of code is held to the length it has, with 24 lines of room for a
+   fix. To add more, move a part of it into a module right under it: the parts are not new
+   while together they hold no more than the file gave up.
+5. A conflict in the lock is settled by taking the base branch's lock, then `tighten`, then
+   `accept` for each line the change itself adds.
 
 ## Editor
 

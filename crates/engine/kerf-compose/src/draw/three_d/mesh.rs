@@ -1229,7 +1229,7 @@ fn evaluate_procedural_geo(
         if kerf_world::backend::sim_gpu_backend().is_none() {
             #[expect(
                 clippy::disallowed_methods,
-                reason = "from before kerf-engine installed the backends: a compositor in a process that never called init_unified_backends, as this crate's own tests are, still evaluates geometry on the GPU"
+                reason = "a second place the GPU backend is installed, beside kerf_engine::init_unified_backends: this crate's own tests and benches make a compositor in a process that never called it"
             )]
             kerf_world::backend::register_sim_gpu_backend(crate::sim_gpu::wgpu_sim_backend());
         }

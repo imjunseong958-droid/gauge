@@ -221,3 +221,12 @@ opt-level = 2
 # 48 kHz sample-by-sample mixing and stretching loops dominate audio and sound E2E tests.
 [profile.dev.package.kerf-audio]
 opt-level = 2
+
+# The architecture check reads every source file of the workspace each time it runs, which
+# an agent does before every push: optimized, with the lexer it reads them with, that takes a
+# second, not ten.
+[profile.dev.package.kerf-layers]
+opt-level = 3
+
+[profile.dev.package.proc-macro2]
+opt-level = 3

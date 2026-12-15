@@ -867,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tree_and_its_architecture_lock_say_the_same() {
+    fn the_tree_has_no_more_than_its_architecture_lock_holds() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if let Err(said) = lock::check(&root) {
             panic!("\n{said}");

@@ -174,11 +174,13 @@ impl Drop for WorkerServerHandle {
 pub fn serve_stdio(router: &KerfMcpRouter, config: WorkerConfig) -> Result<(), String> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    serve_stream(
+    let mut sessions = ConnectionEnvSessions::default();
+    serve_stream_scoped(
         router,
         io::BufReader::new(stdin.lock()),
         io::BufWriter::new(stdout.lock()),
         config,
+        Some(&mut sessions),
     )
     .map(|_| ())
     .map_err(|error| error.to_string())
@@ -512,14 +514,97 @@ fn is_disconnect(error: &io::Error) -> bool {
     )
 }
 
-/// Serve NDJSON requests on a split `BufRead` + `Write` stream (stdio and unit tests).
+/// Tracks `SimEnv` and `VecSimEnv` (+ `VecShm`) IDs created on one client connection and
+/// automatically frees them (including unlinking `/dev/shm/kerf_vec_*.shm`) when the connection
+/// disconnects or errors out.
+#[derive(Default)]
+struct ConnectionEnvSessions {
+    env_ids: Vec<String>,
+    vec_ids: Vec<String>,
+}
+
+impl ConnectionEnvSessions {
+    fn track_env(&mut self, id: String) {
+        if !self.env_ids.contains(&id) {
+            self.env_ids.push(id);
+        }
+    }
+
+    fn untrack_env(&mut self, id: &str) {
+        self.env_ids.retain(|x| x != id);
+    }
+
+    fn track_vec(&mut self, id: String) {
+        if !self.vec_ids.contains(&id) {
+            self.vec_ids.push(id);
+        }
+    }
+
+    fn untrack_vec(&mut self, id: &str) {
+        self.vec_ids.retain(|x| x != id);
+    }
+}
+
+impl Drop for ConnectionEnvSessions {
+    fn drop(&mut self) {
+        if !self.env_ids.is_empty() {
+            let mut guard = env_sessions()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in self.env_ids.drain(..) {
+                guard.remove(&id);
+            }
+        }
+        if !self.vec_ids.is_empty() {
+            let mut shm_guard = vec_shm_sessions()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut vec_guard = vec_env_sessions()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in self.vec_ids.drain(..) {
+                shm_guard.remove(&id);
+                vec_guard.remove(&id);
+            }
+        }
+    }
+}
+
+/// Remove all live `SimEnv`, `VecSimEnv`, and `VecShmSession` entries (unlinking any backing
+/// `/dev/shm/kerf_vec_*.shm` files). Intended for standalone `kerf worker` process shutdown.
+pub fn cleanup_all_env_sessions() {
+    vec_shm_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    vec_env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+/// Serve NDJSON requests on a split `BufRead` + `Write` stream (unit tests).
 ///
 /// Returns `Ok(true)` if the client requested `shutdown` and `config.allow_shutdown` is true.
 pub fn serve_stream<R: BufRead, W: Write>(
     router: &KerfMcpRouter,
+    input: R,
+    output: W,
+    config: WorkerConfig,
+) -> io::Result<bool> {
+    serve_stream_scoped(router, input, output, config, None)
+}
+
+fn serve_stream_scoped<R: BufRead, W: Write>(
+    router: &KerfMcpRouter,
     mut input: R,
     mut output: W,
     config: WorkerConfig,
+    mut sessions: Option<&mut ConnectionEnvSessions>,
 ) -> io::Result<bool> {
     kerf_engine::init_unified_backends();
     let mut line = Vec::new();
@@ -540,7 +625,8 @@ pub fn serve_stream<R: BufRead, W: Write>(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let (response, close_connection, stop_server) = dispatch_line(router, &line, config);
+        let (response, close_connection, stop_server) =
+            dispatch_line(router, &line, config, sessions.as_deref_mut());
         write_json_line(&mut output, &response)?;
         if close_connection {
             return Ok(stop_server);
@@ -641,6 +727,7 @@ fn serve_rw<S: Read + Write>(
     config: WorkerConfig,
 ) -> io::Result<bool> {
     kerf_engine::init_unified_backends();
+    let mut sessions = ConnectionEnvSessions::default();
     let mut rw = BufferedRw::new(stream);
     let mut line = Vec::new();
     loop {
@@ -656,7 +743,8 @@ fn serve_rw<S: Read + Write>(
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let (response, close_connection, stop_server) = dispatch_line(router, &line, config);
+        let (response, close_connection, stop_server) =
+            dispatch_line(router, &line, config, Some(&mut sessions));
         write_json_line(rw.inner, &response)?;
         if close_connection {
             return Ok(stop_server);
@@ -720,12 +808,17 @@ pub fn dispatch_json_line(
     config: WorkerConfig,
 ) -> (Value, bool, bool) {
     kerf_engine::init_unified_backends();
-    dispatch_line(router, line, config)
+    dispatch_line(router, line, config, None)
 }
 
 /// Dispatch one parsed NDJSON request line.
 /// Returns `(response_json, close_this_connection, stop_entire_server)`.
-fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (Value, bool, bool) {
+fn dispatch_line(
+    router: &KerfMcpRouter,
+    line: &[u8],
+    config: WorkerConfig,
+    sessions: Option<&mut ConnectionEnvSessions>,
+) -> (Value, bool, bool) {
     let request: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(error) => {
@@ -800,7 +893,7 @@ fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (
 
     let id_for_panic = id.clone();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        handle_method(router, &method, params)
+        handle_method(router, &method, params, sessions)
     }));
     match result {
         Ok(Ok(value)) => (ok_envelope(id, value), false, false),
@@ -829,6 +922,7 @@ fn handle_method(
     router: &KerfMcpRouter,
     method: &str,
     params: Map<String, Value>,
+    sessions: Option<&mut ConnectionEnvSessions>,
 ) -> Result<Value, McpError> {
     match method {
         "ping" => Ok(handle_ping(router)),
@@ -844,18 +938,54 @@ fn handle_method(
         "index" => handle_index(router, params),
         "scene" => handle_scene(router, params),
         "audio" => handle_audio(router, params),
-        "env.create" => handle_env_create(params),
+        "env.create" => {
+            let res = handle_env_create(params)?;
+            if let (Some(track), Some(env_id)) =
+                (sessions, res.get("env_id").and_then(Value::as_str))
+            {
+                track.track_env(env_id.to_owned());
+            }
+            Ok(res)
+        }
         "env.reset" => handle_env_reset(params),
         "env.step" => handle_env_step(params),
         "env.spatial_audio" => handle_env_spatial_audio(params),
-        "env.close" => handle_env_close(params),
-        "env.vec_create" => handle_env_vec_create(params),
+        "env.close" => {
+            let closed_id = params
+                .get("env_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let res = handle_env_close(params)?;
+            if let (Some(track), Some(id)) = (sessions, closed_id.as_deref()) {
+                track.untrack_env(id);
+            }
+            Ok(res)
+        }
+        "env.vec_create" => {
+            let res = handle_env_vec_create(params)?;
+            if let (Some(track), Some(vec_id)) =
+                (sessions, res.get("vec_id").and_then(Value::as_str))
+            {
+                track.track_vec(vec_id.to_owned());
+            }
+            Ok(res)
+        }
         "env.vec_reset" => handle_env_vec_reset(params),
         "env.vec_step" => handle_env_vec_step(params),
         "env.vec_shm_open" => handle_env_vec_shm_open(params),
         "env.vec_shm_step" => handle_env_vec_shm_step(params),
         "env.vec_shm_close" => handle_env_vec_shm_close(params),
-        "env.vec_close" => handle_env_vec_close(params),
+        "env.vec_close" => {
+            let closed_id = params
+                .get("vec_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let res = handle_env_vec_close(params)?;
+            if let (Some(track), Some(id)) = (sessions, closed_id.as_deref()) {
+                track.untrack_vec(id);
+            }
+            Ok(res)
+        }
         other => Err(McpError::new(
             McpCode::UnknownTool,
             format!(
@@ -1968,6 +2098,103 @@ fn handle_preset(
     }
 }
 
+/// Resolve `path` to its real on-disk location (canonicalizing the deepest existing ancestor so
+/// symlinks cannot escape), rejecting `..` traversal, symlinks, broken links, and hard links.
+fn real_worker_write_place(path: &Path, field: &str) -> Result<PathBuf, McpError> {
+    let refused = |why: String| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("`{field}` cannot write `{}`: {why}", path.display()),
+        )
+    };
+    if path.to_str().is_none() {
+        return Err(refused("path is not valid UTF-8".to_owned()));
+    }
+    if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(refused("path climbs out of a folder with `..`".to_owned()));
+    }
+    let abs = std::path::absolute(path).map_err(|e| refused(e.to_string()))?;
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
+        if meta.file_type().is_symlink() {
+            return Err(refused("target is a symbolic link".to_owned()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.file_type().is_file() && meta.nlink() > 1 {
+                return Err(refused("target is a hard link".to_owned()));
+            }
+        }
+    }
+    let mut there = abs.clone();
+    let mut rest = Vec::new();
+    let real_there = loop {
+        if let Ok(real) = kerf_paths::canonicalize(&there) {
+            break real;
+        }
+        if fs::symlink_metadata(&there).is_ok() {
+            return Err(refused(format!(
+                "path traverses a dangling symbolic link `{}`",
+                there.display()
+            )));
+        }
+        match (there.file_name(), there.parent()) {
+            (Some(part), Some(up)) => {
+                rest.push(part.to_owned());
+                there = up.to_path_buf();
+            }
+            _ => return Err(refused("cannot resolve parent directory".to_owned())),
+        }
+    };
+    let mut real = real_there;
+    for part in rest.iter().rev() {
+        real.push(part);
+    }
+    Ok(real)
+}
+
+/// Unified write-target sandbox for worker `picture`, `scene`, and `audio` RPCs.
+///
+/// Regardless of `baseDir`, any resolved output path that lands inside the router's project folder
+/// (or any ancestor directory containing a `project.kerf`) must pass [`crate::harness::safe_project_output`]
+/// so `project.kerf`, `.kerf/` internals outside `.kerf/cache/`, and source media can never be overwritten.
+fn check_worker_write_paths(
+    router: &KerfMcpRouter,
+    field: &str,
+    outputs: &[PathBuf],
+) -> Result<(), McpError> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let real_router_proj = kerf_paths::canonicalize(router.directory()).ok();
+    let acting_as_agent = std::env::var_os(crate::ACTING_AS).is_some();
+    for out_path in outputs {
+        let real = real_worker_write_place(out_path, field)?;
+        let mut projects: Vec<PathBuf> = real
+            .ancestors()
+            .filter(|dir| dir.join("project.kerf").is_file())
+            .map(Path::to_path_buf)
+            .collect();
+        if let Some(ref proj) = real_router_proj
+            && (proj.join("project.kerf").is_file() || acting_as_agent)
+            && real.starts_with(proj)
+            && !projects.iter().any(|p| p == proj)
+        {
+            projects.push(proj.clone());
+        }
+        for proj in projects {
+            if let Ok(rel) = real.strip_prefix(&proj) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                crate::harness::safe_project_output(&proj, field, &rel_str)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run a `PictureSpec` (`mask`, `resize`, or `crop`) in-process without spawning `kerf picture`.
 fn handle_picture(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<Value, McpError> {
     let spec_val = params.get("spec").ok_or_else(|| {
@@ -1994,20 +2221,6 @@ fn handle_picture(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<
             format!("`picture` `baseDir` is not a directory: {base_dir_str}"),
         ));
     }
-    // Enforce that any output inside the project folder stays in `.kerf/cache/` or an allowed
-    // project output path (never overwriting `project.kerf` or source media).
-    if let (Ok(real_base), Ok(real_proj)) = (
-        kerf_paths::canonicalize(&base_dir),
-        kerf_paths::canonicalize(router.directory()),
-    ) && real_base.starts_with(&real_proj)
-        && let Some(out_rel) = spec_val.get("out").and_then(Value::as_str)
-    {
-        let resolved_out = real_base.join(out_rel);
-        if let Ok(rel_to_proj) = resolved_out.strip_prefix(&real_proj) {
-            let rel_str = rel_to_proj.to_string_lossy().replace('\\', "/");
-            crate::harness::safe_project_output(router.directory(), "picture.out", &rel_str)?;
-        }
-    }
     let parsed: kerf_engine::analysis::picture::PictureSpec =
         serde_json::from_value(spec_val.clone()).map_err(|error| {
             McpError::new(
@@ -2015,6 +2228,8 @@ fn handle_picture(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<
                 format!("parsing PictureSpec JSON: {error}"),
             )
         })?;
+    let outputs = parsed.output_paths(&base_dir);
+    check_worker_write_paths(router, "picture.out", &outputs)?;
     let report = kerf_engine::analysis::picture::run_picture_spec(&parsed, &base_dir)
         .map_err(crate::engine_error)?;
     serde_json::to_value(&report)
@@ -2113,6 +2328,8 @@ fn handle_scene(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Resul
             format!("parsing scene spec: {e}"),
         )
     })?;
+    let outputs = parsed.output_paths(&base_dir);
+    check_worker_write_paths(router, "scene.out", &outputs)?;
     kerf_engine::init_unified_backends();
     let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base_dir)
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
@@ -2135,6 +2352,8 @@ fn handle_audio(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Resul
                 format!("parsing audio spec: {e}"),
             )
         })?;
+    let outputs = parsed.output_paths(&base_dir);
+    check_worker_write_paths(router, "audio.out", &outputs)?;
     kerf_engine::audio::run_studio_request(&parsed, &base_dir)
         .map_err(|e| McpError::new(McpCode::HandlerFailed, e))
 }
@@ -2432,8 +2651,13 @@ fn handle_env_vec_reset(mut params: Map<String, Value>) -> Result<Value, McpErro
             }
         }
     }
+    let extras: Vec<([f64; 3], f64, f64, f64)> = vec_env
+        .envs()
+        .iter()
+        .map(kerf_engine::world::env::SimEnv::shm_obs_extras)
+        .collect();
     drop(guard);
-    refresh_vec_shm_from_reset(&vec_id, &obs_list);
+    refresh_vec_shm_from_reset(&vec_id, &obs_list, &extras);
     Ok(json!({ "obs": obs_list }))
 }
 
@@ -2663,7 +2887,11 @@ fn pack_step_results_into_obs(
     done_count
 }
 
-fn refresh_vec_shm_from_reset(vec_id: &str, obs_list: &[kerf_engine::world::env::EnvObservation]) {
+fn refresh_vec_shm_from_reset(
+    vec_id: &str,
+    obs_list: &[kerf_engine::world::env::EnvObservation],
+    extras: &[([f64; 3], f64, f64, f64)],
+) {
     let mut guard = vec_shm_sessions()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2686,11 +2914,16 @@ fn refresh_vec_shm_from_reset(vec_id: &str, obs_list: &[kerf_engine::world::env:
         for (j, &qd) in obs.qd.iter().enumerate().take(d) {
             row[d + j] = qd;
         }
-        let ee = obs.link_poses.last().map_or([0.0; 3], |pose| pose.pos);
+        let (ee, goal_dist, contacts, min_prop_y) = extras.get(i).copied().unwrap_or_else(|| {
+            let ee = obs.link_poses.last().map_or([0.0; 3], |pose| pose.pos);
+            (ee, 0.0, obs.contacts_count as f64, 0.0)
+        });
         row[2 * d] = ee[0];
         row[2 * d + 1] = ee[1];
         row[2 * d + 2] = ee[2];
-        row[2 * d + 4] = obs.contacts_count as f64;
+        row[2 * d + 3] = goal_dist;
+        row[2 * d + 4] = contacts;
+        row[2 * d + 5] = min_prop_y;
         write_f64_row(&mut session.obs_buf, i, s, &row);
     }
     session.step_seq = session.step_seq.saturating_add(1);
@@ -2723,10 +2956,16 @@ fn handle_env_vec_shm_open(mut params: Map<String, Value>) -> Result<Value, McpE
             .envs()
             .first()
             .map_or(0, |env| env.articulation.q.len()) as u32;
-        let states: Vec<(Vec<f64>, Vec<f64>)> = vec_env
+        let states: Vec<_> = vec_env
             .envs()
             .iter()
-            .map(|env| (env.articulation.q.clone(), env.articulation.qd.clone()))
+            .map(|env| {
+                (
+                    env.articulation.q.clone(),
+                    env.articulation.qd.clone(),
+                    env.shm_obs_extras(),
+                )
+            })
             .collect();
         (b, d, states)
     };
@@ -2747,14 +2986,21 @@ fn handle_env_vec_shm_open(mut params: Map<String, Value>) -> Result<Value, McpE
 
     let mut obs_buf = vec![0u8; obs_bytes as usize];
     let mut row = vec![0.0f64; obs_stride as usize];
-    for (i, (q, qd)) in initial_states.iter().enumerate() {
+    let d = dof as usize;
+    for (i, (q, qd, (ee, goal_dist, contacts, min_prop_y))) in initial_states.iter().enumerate() {
         row.fill(0.0);
-        for (j, &val) in q.iter().enumerate().take(dof as usize) {
+        for (j, &val) in q.iter().enumerate().take(d) {
             row[j] = val;
         }
-        for (j, &val) in qd.iter().enumerate().take(dof as usize) {
-            row[dof as usize + j] = val;
+        for (j, &val) in qd.iter().enumerate().take(d) {
+            row[d + j] = val;
         }
+        row[2 * d] = ee[0];
+        row[2 * d + 1] = ee[1];
+        row[2 * d + 2] = ee[2];
+        row[2 * d + 3] = *goal_dist;
+        row[2 * d + 4] = *contacts;
+        row[2 * d + 5] = *min_prop_y;
         write_f64_row(&mut obs_buf, i, obs_stride as usize, &row);
     }
 
@@ -3458,6 +3704,184 @@ mod tests {
             !shm_path.exists(),
             "SHM backing file must be unlinked on env.vec_close: {}",
             shm_path.display()
+        );
+    }
+
+    #[test]
+    fn worker_sandbox_blocks_project_kerf_overwrites_even_with_external_base_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let external = tempfile::tempdir().expect("external dir");
+        let router = test_router(tmp.path());
+        let project_kerf = tmp.path().join("project.kerf");
+        let before = fs::read_to_string(&project_kerf).expect("read project.kerf");
+
+        let audio_resp = round_trip(
+            &router,
+            &[json!({
+                "id": 1,
+                "method": "audio",
+                "params": {
+                    "baseDir": external.path(),
+                    "request": {
+                        "op": "sfx_render",
+                        "duration_sec": 0.1,
+                        "events": [],
+                        "out": project_kerf
+                    }
+                }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(
+            audio_resp[0]["ok"], false,
+            "audio RPC must refuse overwriting project.kerf: {audio_resp:?}"
+        );
+
+        let scene_resp = round_trip(
+            &router,
+            &[json!({
+                "id": 2,
+                "method": "scene",
+                "params": {
+                    "baseDir": external.path(),
+                    "request": {
+                        "op": "build",
+                        "name": "evil",
+                        "ops": [],
+                        "out": project_kerf
+                    }
+                }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(
+            scene_resp[0]["ok"], false,
+            "scene RPC must refuse overwriting project.kerf: {scene_resp:?}"
+        );
+
+        let dummy_rgb = external.path().join("in.rgb");
+        fs::write(&dummy_rgb, vec![0u8; 4 * 4 * 3]).expect("write dummy rgb");
+        let pic_resp = round_trip(
+            &router,
+            &[json!({
+                "id": 3,
+                "method": "picture",
+                "params": {
+                    "baseDir": external.path(),
+                    "spec": {
+                        "op": "mask",
+                        "rgb_path": dummy_rgb,
+                        "width": 4,
+                        "height": 4,
+                        "border_frac": 0.1,
+                        "threshold": 10.0,
+                        "out": project_kerf
+                    }
+                }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(
+            pic_resp[0]["ok"], false,
+            "picture RPC must refuse overwriting project.kerf from external baseDir: {pic_resp:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&project_kerf).expect("re-read project.kerf"),
+            before,
+            "project.kerf must remain untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_connection_drop_cleans_up_vec_shm_and_env_sessions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        let urdf = r#"<?xml version="1.0"?>
+<robot name="cleanup_arm">
+  <link name="base"/>
+  <link name="arm">
+    <inertial><origin xyz="0 0.2 0"/><mass value="1.0"/><inertia ixx="0.02" iyy="0.02" izz="0.02" ixy="0" ixz="0" iyz="0"/></inertial>
+  </link>
+  <joint name="j1" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0 0.5 0"/><axis xyz="0 0 1"/>
+    <limit lower="-1.5" upper="1.5" effort="50" velocity="10"/>
+  </joint>
+</robot>"#;
+
+        let (mut client, mut server) = UnixStream::pair().expect("unix pair");
+        let router_clone = router.clone();
+        let server_thread = thread::spawn(move || {
+            let _ = serve_rw(&router_clone, &mut server, WorkerConfig::managed());
+        });
+
+        let mut reader = io::BufReader::new(client.try_clone().expect("clone stream"));
+        let mut send_req = |req: Value| -> Value {
+            let mut bytes = serde_json::to_vec(&req).expect("json");
+            bytes.push(b'\n');
+            client.write_all(&bytes).expect("write");
+            client.flush().expect("flush");
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read");
+            serde_json::from_str(&line).expect("parse resp")
+        };
+
+        let created = send_req(json!({
+            "id": 1,
+            "method": "env.vec_create",
+            "params": {
+                "batch_size": 2,
+                "env": {
+                    "name": "cleanup_test",
+                    "urdf_xml": urdf,
+                    "goal_pos": [1.0, 0.5, 0.0],
+                    "fps": 30.0,
+                    "substeps": 2,
+                    "max_steps": 10
+                }
+            }
+        }));
+        assert_eq!(created["ok"], true, "{created:?}");
+        let vec_id = created["result"]["vec_id"].as_str().unwrap().to_owned();
+
+        let opened = send_req(json!({
+            "id": 2,
+            "method": "env.vec_shm_open",
+            "params": { "vec_id": vec_id }
+        }));
+        assert_eq!(opened["ok"], true, "{opened:?}");
+        let shm_path = PathBuf::from(opened["result"]["path"].as_str().unwrap());
+        let obs_offset = opened["result"]["obs_offset"].as_u64().unwrap() as usize;
+        let dof = opened["result"]["dof"].as_u64().unwrap() as usize;
+        assert!(shm_path.is_file());
+
+        let raw0 = fs::read(&shm_path).expect("read initial shm");
+        let goal_dist_0 = f64::from_le_bytes(
+            raw0[obs_offset + (2 * dof + 3) * 8..obs_offset + (2 * dof + 4) * 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert!(
+            goal_dist_0 > 0.1,
+            "env.vec_shm_open must populate initial goal_dist, got {goal_dist_0}"
+        );
+
+        drop(reader);
+        drop(client);
+        server_thread.join().expect("server thread exits cleanly");
+
+        assert!(
+            !shm_path.exists(),
+            "disconnecting client must automatically unlink leaked SHM file {}",
+            shm_path.display()
+        );
+        assert!(
+            !vec_env_sessions()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&vec_id),
+            "disconnecting client must remove leaked vec_env session `{vec_id}`"
         );
     }
 }

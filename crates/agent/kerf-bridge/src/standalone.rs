@@ -143,6 +143,11 @@ pub fn crash_install() {
     kerf_runtime::crash::install("editor");
 }
 
+/// Register unified GPU simulation, AOV rendering, and default oracle backends once per process.
+pub fn init_unified_backends() {
+    kerf_tools::init_unified_backends();
+}
+
 /// The crash folder, where there is one to keep reports in, and its reports.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CrashReports {

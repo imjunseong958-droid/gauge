@@ -189,9 +189,33 @@ impl AudioOracle for SpatialFoleyAudioOracle {
             node.set_transfer(&transfer);
 
             if let Some(dry) = req.dry_signals.get(src_idx).filter(|s| !s.is_empty()) {
-                // Spatialize arbitrary caller-provided dry mono PCM directly through P_4D.
+                // Spatialize arbitrary caller-provided dry mono PCM through P_4D.
+                // If caller supplies extra leading history (`dry.len() > req.num_samples`), prime
+                // the delay line with the leading prefix first. If a stateless single-block call
+                // has propagation delay larger than 75% of the block window, evaluate in the
+                // retarded wavefront frame (shifting direct delay to 0 while preserving exact
+                // occlusion, distance gain, panning, ITD, Doppler, and relative early-tap offsets)
+                // so short blocks do not return pure leading silence.
+                let prefix = dry.len().saturating_sub(req.num_samples);
+                if prefix > 0 {
+                    for &s in &dry[..prefix] {
+                        let _ = node.process_sample(s);
+                    }
+                } else {
+                    let direct_samples = transfer.direct.delay_sec * sr_f;
+                    if direct_samples >= (req.num_samples as f64) * 0.75 {
+                        let mut shifted = transfer.clone();
+                        let t0 = shifted.direct.delay_sec;
+                        shifted.direct.delay_sec = 0.0;
+                        for r in &mut shifted.early_reflections {
+                            r.delay_sec = (r.delay_sec - t0).max(0.0);
+                        }
+                        node.set_transfer(&shifted);
+                        node.set_delay_cursor_samples(0.0);
+                    }
+                }
                 for i in 0..req.num_samples {
-                    let s = dry.get(i).copied().unwrap_or(0.0);
+                    let s = dry.get(prefix + i).copied().unwrap_or(0.0);
                     let [l, r] = node.process_sample(s);
                     out[2 * i] += l;
                     out[2 * i + 1] += r;

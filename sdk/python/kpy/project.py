@@ -2233,7 +2233,7 @@ class Project:
                                 reset_str = ""
                                 if fx_base == "kernel.fx":
                                     all_kfx = (
-                                        "op", "stdlib", "code", "aux",
+                                        "op", "stdlib", "code", "file", "aux",
                                         "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
                                         "c0", "c1", "mix",
                                     )

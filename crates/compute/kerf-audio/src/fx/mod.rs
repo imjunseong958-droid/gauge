@@ -20,7 +20,7 @@ use crate::plugin::{process_fx_chunked, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRA
 use crate::spatial::{
     AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
 };
-use crate::{time_of, CONTROL, RATE};
+use crate::{time_of, CHANNELS, CONTROL, RATE};
 use kerf_geom::acoustics::{
     solve_retarded_direct_path, AcousticEmitter, AcousticListener, AcousticTransfer,
     LateReverbEstimate, SPEED_OF_SOUND_MPS,
@@ -28,6 +28,7 @@ use kerf_geom::acoustics::{
 use kerf_geom::lie::{Quat, Se3};
 use kerf_kernel::program::{AudioSamplePoint, CompiledProgram, CpuScratch};
 use kerf_model::{Catalog, Param, Time, Value};
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -255,7 +256,7 @@ impl EffectPlan {
             .collect();
         let plugin = if kind == Kind::Plugin {
             let plugin_id = static_text(&effect.params, "plugin")
-                .unwrap_or_else(|| "builtin.reverb".to_owned());
+                .unwrap_or_else(|| "builtin.tape_channel".to_owned());
             let patch_path = static_text(&effect.params, "patch");
             let raw_params = static_text(&effect.params, "params").and_then(|s| parse_csv_f32(&s));
             let macro_deltas = static_text(&effect.params, "macros")
@@ -337,8 +338,9 @@ trait Processor: Send {
     }
     /// Run on interleaved stereo frames, in place.
     fn run(&mut self, frames: &mut [f32]);
-    /// Run on interleaved stereo frames starting at `sample_offset` relative to the effect origin.
-    fn run_at(&mut self, frames: &mut [f32], _sample_offset: i64) {
+    /// Run on interleaved stereo frames starting at `clip_sample` (relative to the effect origin)
+    /// and `seq_sample` (absolute sample index in the enclosing sequence).
+    fn run_at(&mut self, frames: &mut [f32], _clip_sample: i64, _seq_sample: i64) {
         self.run(frames);
     }
 }
@@ -396,10 +398,10 @@ impl Processor for AudioKernelProcessor {
     }
 
     fn run(&mut self, frames: &mut [f32]) {
-        self.run_at(frames, 0);
+        self.run_at(frames, 0, 0);
     }
 
-    fn run_at(&mut self, frames: &mut [f32], sample_offset: i64) {
+    fn run_at(&mut self, frames: &mut [f32], clip_sample: i64, _seq_sample: i64) {
         let Some(program) = self.program.as_ref() else {
             return;
         };
@@ -411,7 +413,7 @@ impl Processor for AudioKernelProcessor {
         let sr = RATE as f32;
         let inv_sr = 1.0 / sr;
         for (i, pair) in frames.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let sample_idx = sample_offset + i as i64;
+            let sample_idx = clip_sample + i as i64;
             let sample_time = (sample_idx as f64 / f64::from(RATE)) as f32;
             let phase = (TAU as f64
                 * f64::from(self.freq_hz)
@@ -440,12 +442,14 @@ impl Processor for AudioKernelProcessor {
 }
 
 /// Wraps a built-in or out-of-process CLAP/VST3/NKS [`PluginInstance`] as a streaming
-/// chunk-size-invariant [`Processor`] with exact PDC latency reporting and wet/dry mix.
+/// chunk-size-invariant [`Processor`] with exact PDC latency reporting and latency-aligned
+/// wet/dry mix.
 struct PluginFxProcessor {
     instance: Option<Box<dyn PluginInstance>>,
     latency: usize,
     mix: f32,
     dry_scratch: Vec<f32>,
+    dry_delay: VecDeque<f32>,
 }
 
 impl PluginFxProcessor {
@@ -456,6 +460,7 @@ impl PluginFxProcessor {
                 latency: 0,
                 mix: 1.0,
                 dry_scratch: Vec::new(),
+                dry_delay: VecDeque::new(),
             };
         };
         match crate::daw::PreparedPluginPool::global().checkout(
@@ -469,19 +474,29 @@ impl PluginFxProcessor {
             Ok(inst) => {
                 let inst: Box<dyn PluginInstance> = Box::new(inst);
                 let latency = inst.latency_samples();
+                let mut dry_delay = VecDeque::with_capacity(latency * CHANNELS);
+                dry_delay.resize(latency * CHANNELS, 0.0);
                 Self {
                     instance: Some(inst),
                     latency,
                     mix: 1.0,
                     dry_scratch: Vec::new(),
+                    dry_delay,
                 }
             }
-            Err(_) => Self {
-                instance: None,
-                latency: 0,
-                mix: 1.0,
-                dry_scratch: Vec::new(),
-            },
+            Err(err) => {
+                log::warn!(
+                    "audio.plugin checkout failed for `{}` (passing dry signal through): {err}",
+                    spec.plugin_id
+                );
+                Self {
+                    instance: None,
+                    latency: 0,
+                    mix: 1.0,
+                    dry_scratch: Vec::new(),
+                    dry_delay: VecDeque::new(),
+                }
+            }
         }
     }
 }
@@ -501,20 +516,34 @@ impl Processor for PluginFxProcessor {
         let Some(inst) = self.instance.as_mut() else {
             return;
         };
-        if self.mix <= 1e-6 {
-            return;
+        // Always maintain the latency-aligned dry delay line and advance the plugin state even
+        // when `mix == 0` so PDC timing and stateful automation transitions stay phase-exact.
+        let need_dry_blend = (self.mix - 1.0).abs() > 1e-6;
+        if self.latency > 0 {
+            self.dry_scratch.clear();
+            if need_dry_blend {
+                self.dry_scratch.reserve(frames.len());
+            }
+            for &orig in frames.iter() {
+                self.dry_delay.push_back(orig);
+                let delayed = self.dry_delay.pop_front().unwrap_or(0.0);
+                if need_dry_blend {
+                    self.dry_scratch.push(delayed);
+                }
+            }
+        } else if need_dry_blend {
+            self.dry_scratch.clear();
+            self.dry_scratch.extend_from_slice(frames);
         }
-        if (self.mix - 1.0).abs() <= 1e-6 {
-            process_fx_chunked(inst.as_mut(), frames, DEFAULT_PLUGIN_BLOCK_FRAMES);
-            return;
-        }
-        self.dry_scratch.clear();
-        self.dry_scratch.extend_from_slice(frames);
+
         process_fx_chunked(inst.as_mut(), frames, DEFAULT_PLUGIN_BLOCK_FRAMES);
-        let wet = self.mix;
-        let dry = 1.0 - wet;
-        for (dst, &orig) in frames.iter_mut().zip(&self.dry_scratch) {
-            *dst = orig * dry + *dst * wet;
+
+        if need_dry_blend {
+            let wet = self.mix;
+            let dry = 1.0 - wet;
+            for (dst, &orig) in frames.iter_mut().zip(&self.dry_scratch) {
+                *dst = orig * dry + *dst * wet;
+            }
         }
     }
 }
@@ -556,7 +585,7 @@ impl WorldMicProcessor {
         }
     }
 
-    fn update_transfer_at(&mut self, sample_offset: i64) {
+    fn update_transfer_at(&mut self, seq_sample: i64) {
         let emitter_id = self
             .plan
             .as_ref()
@@ -579,7 +608,7 @@ impl WorldMicProcessor {
             ),
             [0.0; 3],
         );
-        let t = time_of(sample_offset.max(0));
+        let t = time_of(seq_sample.max(0));
         let transfer = if let Some(plan) = &self.plan
             && let Some(provider) = &plan.provider
         {
@@ -626,10 +655,10 @@ impl Processor for WorldMicProcessor {
     }
 
     fn run(&mut self, frames: &mut [f32]) {
-        self.run_at(frames, 0);
+        self.run_at(frames, 0, 0);
     }
 
-    fn run_at(&mut self, frames: &mut [f32], sample_offset: i64) {
+    fn run_at(&mut self, frames: &mut [f32], _clip_sample: i64, seq_sample: i64) {
         // Exact bit-identical P = I bypass (zero overhead when bypassed or mix == 0).
         if self.bypass || self.mix <= 1e-6 {
             return;
@@ -640,7 +669,7 @@ impl Processor for WorldMicProcessor {
         let full_wet = (wet - 1.0).abs() <= 1e-6;
         let mut done = 0i64;
         while done < total {
-            let cur = sample_offset + done;
+            let cur = seq_sample + done;
             let bucket = cur.div_euclid(WORLD_MIC_CTRL_STEP);
             let phase = cur.rem_euclid(WORLD_MIC_CTRL_STEP);
             let until = (done + WORLD_MIC_CTRL_STEP - phase).min(total);
@@ -738,7 +767,7 @@ impl Effect {
                 self.processor.set(&self.values);
                 self.set = true;
             }
-            self.processor.run_at(frames, at - self.zero);
+            self.processor.run_at(frames, at - self.zero, at);
             return;
         }
         let total = (frames.len() / 2) as i64;
@@ -759,6 +788,7 @@ impl Effect {
             self.processor.run_at(
                 &mut frames[(done * 2) as usize..(until * 2) as usize],
                 n - self.zero,
+                n,
             );
             done = until;
         }

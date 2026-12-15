@@ -85,6 +85,13 @@ static GONE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn run() -> Result<()> {
     kerf_engine::init_unified_backends();
+    struct EnvCleanupGuard;
+    impl Drop for EnvCleanupGuard {
+        fn drop(&mut self) {
+            kerf_tools::worker::cleanup_all_env_sessions();
+        }
+    }
+    let _cleanup_guard = EnvCleanupGuard;
     let (lines, requests) = mpsc::channel::<String>();
     std::thread::Builder::new()
         .name("kerf-worker-input".into())

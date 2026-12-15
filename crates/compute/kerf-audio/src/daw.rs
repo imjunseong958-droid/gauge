@@ -19,7 +19,7 @@ use crate::plugin::{
     PluginParamInfo, DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
 use crate::plugin_bridge::{resolve_plugin_host_cmd, PluginWorkerPool};
-use crate::sfx::{decode_wav_pcm16_stereo, SfxEvent};
+use crate::sfx::{decode_wav_pcm16_stereo_48k, SfxEvent};
 use crate::source::{Decoded, Library, Reader};
 use crate::studio::FxStageSpec;
 use crate::{Mixer, Program, CHANNELS, RATE};
@@ -465,7 +465,7 @@ fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<Compiled
                 let mut gen_params = Params::new();
                 gen_params.insert(
                     "kind".to_owned(),
-                    Param::Static(Value::Text("custom".to_owned())),
+                    Param::Static(Value::Enum("custom".to_owned())),
                 );
                 gen_params.insert("events".to_owned(), Param::Static(Value::Text(ev_json)));
                 let clip = Clip::new(
@@ -553,6 +553,7 @@ pub fn render_daw_project(
     let mut master_mixer = Mixer::new(&program, library.clone(), 0);
     let mut max_pdc = master_mixer.pdc_latency_samples();
     let mut master = pull_chunked(&mut master_mixer, total_frames);
+    drop(master_mixer);
     for s in &mut master {
         *s = s.tanh();
     }
@@ -796,14 +797,29 @@ pub fn load_daw_plugin(
     host_cmd: Option<&[String]>,
     base_dir: &Path,
 ) -> Result<Box<dyn PluginInstance>, String> {
+    load_daw_plugin_with_path(plugin_id, None, patch_path, params, host_cmd, base_dir)
+}
+
+/// Like [`load_daw_plugin`], with an optional explicit `plugin_path` (e.g. a `.clap` bundle)
+/// for snapping or auditioning external plugins before a `.kerfpatch` exists.
+pub fn load_daw_plugin_with_path(
+    plugin_id: &str,
+    plugin_path: Option<&str>,
+    patch_path: Option<&str>,
+    params: Option<&[f32]>,
+    host_cmd: Option<&[String]>,
+    base_dir: &Path,
+) -> Result<Box<dyn PluginInstance>, String> {
     let loaded_patch = patch_path
         .map(|p| read_patch(&resolve_path(base_dir, p)))
         .transpose()?;
     let mut inst: Box<dyn PluginInstance> = if let Some(builtin) = instantiate_builtin(plugin_id) {
         builtin
     } else if let Some(cmd) = resolve_plugin_host_cmd(host_cmd) {
-        let plugin_path = loaded_patch.as_ref().and_then(|p| p.plugin_path.clone());
-        Box::new(PluginWorkerPool::global().checkout(cmd, plugin_id, plugin_path)?)
+        let resolved_plugin_path = plugin_path
+            .map(|p| resolve_path(base_dir, p).to_string_lossy().into_owned())
+            .or_else(|| loaded_patch.as_ref().and_then(|p| p.plugin_path.clone()));
+        Box::new(PluginWorkerPool::global().checkout(cmd, plugin_id, resolved_plugin_path)?)
     } else {
         return Err(format!(
             "plugin `{plugin_id}` is not built-in and no out-of-process host (`host_cmd` or `KERF_PLUGIN_HOST`) is configured"
@@ -822,6 +838,7 @@ pub fn load_daw_plugin(
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PreparedPluginKey {
     plugin_id: String,
+    plugin_path: Option<PathBuf>,
     patch_path: Option<PathBuf>,
     /// `(file_len, modified_unix_nanos)` so edits to a `.kerfpatch` invalidate pooled instances.
     patch_stamp: Option<(u64, u128)>,
@@ -912,11 +929,39 @@ impl PreparedPluginPool {
         host_cmd: Option<&[String]>,
         base_dir: &Path,
     ) -> Result<PreparedPluginInstance, String> {
+        self.checkout_with_path(
+            plugin_id,
+            None,
+            patch_path,
+            params,
+            macro_deltas,
+            host_cmd,
+            base_dir,
+        )
+    }
+
+    /// Check out a warm prepared plugin with an optional explicit external `plugin_path`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors checkout + optional plugin_path"
+    )]
+    pub fn checkout_with_path(
+        &self,
+        plugin_id: &str,
+        plugin_path: Option<&str>,
+        patch_path: Option<&str>,
+        params: Option<&[f32]>,
+        macro_deltas: &[f32],
+        host_cmd: Option<&[String]>,
+        base_dir: &Path,
+    ) -> Result<PreparedPluginInstance, String> {
+        let resolved_plugin = plugin_path.map(|p| resolve_path(base_dir, p));
         let resolved_patch = patch_path.map(|p| resolve_path(base_dir, p));
         let patch_stamp = resolved_patch.as_deref().and_then(file_stamp);
         let effective_host = resolve_plugin_host_cmd(host_cmd);
         let key = PreparedPluginKey {
             plugin_id: plugin_id.to_owned(),
+            plugin_path: resolved_plugin,
             patch_path: resolved_patch,
             patch_stamp,
             params_bits: params.map(|vals| vals.iter().map(|v| v.to_bits()).collect()),
@@ -940,7 +985,14 @@ impl PreparedPluginPool {
             warm
         } else {
             self.inner.misses.fetch_add(1, Ordering::Relaxed);
-            let mut inst = load_daw_plugin(plugin_id, patch_path, params, host_cmd, base_dir)?;
+            let mut inst = load_daw_plugin_with_path(
+                plugin_id,
+                plugin_path,
+                patch_path,
+                params,
+                host_cmd,
+                base_dir,
+            )?;
             if !macro_deltas.is_empty() {
                 let basis =
                     crate::atlas::extract_stiff_macros(inst.as_mut(), macro_deltas.len(), 0.08);
@@ -1076,6 +1128,14 @@ impl PluginInstance for PreparedPluginInstance {
             .get_state_chunk()
     }
 
+    fn refresh_state_chunk(&mut self) -> Result<Vec<u8>, String> {
+        self.entry
+            .as_mut()
+            .expect("active prepared plugin")
+            .instance
+            .refresh_state_chunk()
+    }
+
     fn set_state_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
         self.dirty_chunk = true;
         self.entry
@@ -1168,8 +1228,7 @@ fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
 
 fn read_wav_file(path: &Path) -> Result<Vec<f32>, String> {
     let bytes = fs::read(path).map_err(|e| format!("reading WAV {}: {e}", path.display()))?;
-    let (_sr, pcm) = decode_wav_pcm16_stereo(&bytes)?;
-    Ok(pcm)
+    decode_wav_pcm16_stereo_48k(&bytes)
 }
 
 fn read_patch(path: &Path) -> Result<KerfPatch, String> {
@@ -1322,6 +1381,7 @@ mod tests {
                 pan: 0.0,
                 fx_chain: vec![FxStageSpec {
                     plugin_id: "builtin.tape_channel".to_owned(),
+                    plugin_path: None,
                     patch_path: None,
                     params: Some(vec![0.4, 0.3, 0.55, 0.25, 0.45, 0.7]),
                 }],
@@ -1484,6 +1544,62 @@ mod tests {
             assert!((inst.get_param(0) - 0.8).abs() < 1e-5);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daw_sfx_export_parses_and_validates_as_kerf_document() {
+        let dir = std::env::temp_dir().join(format!("kerf_daw_sfx_rt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let proj = DawProject {
+            name: "sfx_export_check".to_owned(),
+            tempo_map: TempoMap::constant(120.0),
+            duration_beats: Some(2.0),
+            tail_sec: 0.25,
+            tracks: vec![DawTrack {
+                id: "fx_hit".to_owned(),
+                name: "Impact".to_owned(),
+                source: DawTrackSource::Sfx {
+                    events: vec![SfxEvent::Impact {
+                        time: Time::from_seconds(0.25).unwrap(),
+                        sub_hz: 80.0,
+                        sub_end_hz: 30.0,
+                        decay_sec: 0.4,
+                        punch: 0.6,
+                        brightness: 0.5,
+                        gain: 0.8,
+                    }],
+                },
+                gain_db: 0.0,
+                pan: 0.0,
+                mute: false,
+                solo: false,
+                fx_chain: Vec::new(),
+                bus: None,
+                sends: Vec::new(),
+            }],
+            buses: Vec::new(),
+            master_fx: Vec::new(),
+            master_gain_db: 0.0,
+        };
+
+        let (kerf_proj, _dur) =
+            daw_project_to_kerf_project(&proj, &dir).expect("compile daw project");
+        let printed = kerf_lang::print_document(
+            &kerf_proj,
+            Catalog::builtin(),
+            kerf_lang::PrintOptions::default(),
+        );
+        let parsed = kerf_lang::parse_document(&printed, Catalog::builtin()).unwrap_or_else(|e| {
+            panic!("exported DAW SFX .kerf must parse & validate:\n{printed}\n{e:?}")
+        });
+        let issues = kerf_model::validate(&parsed.project, Catalog::builtin());
+        assert!(
+            issues.is_empty(),
+            "exported DAW SFX .kerf must have zero validation issues: {issues:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

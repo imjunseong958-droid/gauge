@@ -3606,6 +3606,7 @@ dependencies = [
  "kerf-model",
  "kerf-oracle",
  "kerf-sidecar",
+ "log",
  "rayon",
  "serde",
  "serde_json",

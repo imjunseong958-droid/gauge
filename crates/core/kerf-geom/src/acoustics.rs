@@ -606,12 +606,14 @@ pub fn solve_retarded_direct_path(
     } else {
         0.0
     };
-    // Combine listener forward directivity (cardioid along +Z in listener space) when emitter
-    // forward is default, and emitter radiation cone when non-omnidirectional.
+    // Combine independent non-negative listener forward cardioid (+Z in listener space) and
+    // emitter radiation cardioid so turning either away monotonically reduces gain.
     let listener_fwd_cos = direction_listener[2].clamp(-1.0, 1.0);
     let emitter_axis = try_unit3(emitter.forward).unwrap_or([0.0, 0.0, 1.0]);
     let emitter_cos = dot3(emitter_axis, prop_dir).clamp(-1.0, 1.0);
-    let cardioid = 0.5 + 0.5 * listener_fwd_cos * (0.5 + 0.5 * emitter_cos);
+    let listener_lobe = 0.5 + 0.5 * listener_fwd_cos;
+    let emitter_lobe = 0.5 + 0.5 * emitter_cos;
+    let cardioid = (listener_lobe * emitter_lobe).sqrt();
     let directivity_gain = 1.0 - dir_w + dir_w * cardioid;
 
     let base_gain = if emitter.gain.is_finite() && emitter.gain > 0.0 {
@@ -1405,5 +1407,39 @@ mod tests {
             prop_assert!(a.direct.lowpass_cutoff_hz.is_finite());
             prop_assert!(a.late_reverb.rt60_sec.is_finite());
         }
+    }
+
+    #[test]
+    fn cardioid_directivity_attenuates_off_axis_and_nulls_behind() {
+        let listener = AcousticListener::new(Se3::IDENTITY, [0.0; 3]);
+        // Kerf listener-local convention is (+X right, +Y down, +Z forward); emitter at +Z facing -Z is on-axis.
+        let mut front = AcousticEmitter::new("front", [0.0, 0.0, 3.0], [0.0; 3]);
+        front.forward = [0.0, 0.0, -1.0];
+        front.directivity = 1.0;
+
+        let mut side = front.clone();
+        side.position = [3.0, 0.0, 0.0];
+        side.forward = [-1.0, 0.0, 0.0];
+
+        let mut back = front.clone();
+        back.position = [0.0, 0.0, -3.0];
+        back.forward = [0.0, 0.0, 1.0];
+
+        let (d_front, _) = solve_retarded_direct_path(&front, &listener, 0.35, SPEED_OF_SOUND_MPS);
+        let (d_side, _) = solve_retarded_direct_path(&side, &listener, 0.35, SPEED_OF_SOUND_MPS);
+        let (d_back, _) = solve_retarded_direct_path(&back, &listener, 0.35, SPEED_OF_SOUND_MPS);
+
+        assert!(
+            d_front.gain > d_side.gain && d_side.gain > d_back.gain,
+            "cardioid directivity must decrease monotonically front > side > back: front={} side={} back={}",
+            d_front.gain,
+            d_side.gain,
+            d_back.gain
+        );
+        assert!(
+            d_back.gain < 1e-6,
+            "full cardioid behind listener must have rear null, got {}",
+            d_back.gain
+        );
     }
 }

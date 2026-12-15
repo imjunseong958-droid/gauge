@@ -2326,6 +2326,25 @@ def _serialize_observations(tmp: Path, observations: Sequence[dict], n_verts: in
 def _run_scene_json(spec_path: Path, op_name: str) -> dict:
     from .contract import KerfError
 
+    # Prefer the warm persistent worker so GPU sessions, caches, and unified backends stay resident.
+    try:
+        from ._worker import WorkerUnavailable, call_worker, worker_disabled
+
+        if not worker_disabled():
+            spec_obj = json.loads(spec_path.read_text(encoding="utf-8"))
+            if isinstance(spec_obj, dict):
+                base_dir = spec_path.parent.resolve()
+                res = call_worker(
+                    base_dir,
+                    "scene",
+                    {"baseDir": str(base_dir), "request": spec_obj},
+                    match_dir=False,
+                )
+                if isinstance(res, dict):
+                    return res
+    except (ImportError, WorkerUnavailable, OSError, ValueError):
+        pass
+
     ran = _kerf_ran(_find_kerf_bin(), ["scene", str(spec_path)])
     lines = [line for line in ran.stdout.splitlines() if line.strip()]
     if not lines:

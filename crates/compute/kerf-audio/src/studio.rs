@@ -14,14 +14,14 @@ use crate::atlas::{
     SoundAtlasEntry,
 };
 use crate::atlas_db::SoundAtlasIndex;
-use crate::daw::{daw_project_to_kerf_project, load_daw_plugin, render_daw_project, DawProject};
+use crate::daw::{daw_project_to_kerf_project, render_daw_project, DawProject};
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
 use crate::midi::MidiClip;
 use crate::plugin::{
     process_fx_chunked, render_midi_clip, scan_plugin_ecosystem, KerfPatch, PluginInstance,
     PluginKind, DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
-use crate::sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
+use crate::sfx::{decode_wav_pcm16_stereo_48k, synthesize_sfx, SfxEvent};
 use crate::{CHANNELS, RATE};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FxStageSpec {
     pub plugin_id: String,
+    #[serde(default)]
+    pub plugin_path: Option<String>,
     #[serde(default)]
     pub patch_path: Option<String>,
     #[serde(default)]
@@ -47,6 +49,9 @@ pub struct ContactSheetCandidateSpec {
     /// Built-in or hosted plugin id (e.g. `"builtin.analog_poly"`).
     #[serde(default)]
     pub plugin_id: Option<String>,
+    /// Optional explicit CLAP/external plugin file path.
+    #[serde(default)]
+    pub plugin_path: Option<String>,
     /// Optional `.kerfpatch` file path.
     #[serde(default)]
     pub patch_path: Option<String>,
@@ -113,6 +118,8 @@ pub enum AudioStudioRequest {
     RenderMidi {
         plugin_id: String,
         #[serde(default)]
+        plugin_path: Option<String>,
+        #[serde(default)]
         patch_path: Option<String>,
         clip: MidiClip,
         #[serde(default)]
@@ -130,6 +137,8 @@ pub enum AudioStudioRequest {
     ExtractMacros {
         plugin_id: String,
         #[serde(default)]
+        plugin_path: Option<String>,
+        #[serde(default)]
         patch_path: Option<String>,
         #[serde(default)]
         params: Option<Vec<f32>>,
@@ -142,6 +151,8 @@ pub enum AudioStudioRequest {
     ProbeFx {
         plugin_id: String,
         #[serde(default)]
+        plugin_path: Option<String>,
+        #[serde(default)]
         patch_path: Option<String>,
         #[serde(default)]
         params: Option<Vec<f32>>,
@@ -150,6 +161,8 @@ pub enum AudioStudioRequest {
     /// a portable `.kerfpatch` file.
     SnapPatch {
         plugin_id: String,
+        #[serde(default)]
+        plugin_path: Option<String>,
         patch_id: String,
         name: String,
         #[serde(default)]
@@ -295,6 +308,57 @@ fn default_min_radius_eps() -> f64 {
     0.12
 }
 
+impl AudioStudioRequest {
+    /// Every filesystem output path this request will write to, resolved against `base_dir`.
+    /// Exhaustively covers all variants so CLI/worker sandboxes share ONE single source of truth.
+    pub fn output_paths(&self, base_dir: &Path) -> Vec<PathBuf> {
+        match self {
+            Self::SfxRender { out, .. }
+            | Self::SpatialRender { out, .. }
+            | Self::RenderMidi { out, .. }
+            | Self::SnapPatch { out, .. }
+            | Self::AudioContactSheet { out, .. }
+            | Self::IndexAtlas { out, .. } => vec![resolve_path(base_dir, out)],
+            Self::RenderArrangement { out, stems_out, .. } => {
+                let mut paths = vec![resolve_path(base_dir, out)];
+                if let Some(stems) = stems_out {
+                    paths.push(resolve_path(base_dir, stems));
+                }
+                paths
+            }
+            Self::ExportKerfProject { out, .. } => out
+                .as_deref()
+                .map(|p| vec![resolve_path(base_dir, p)])
+                .unwrap_or_default(),
+            Self::ScanPlugins { .. }
+            | Self::ExtractMacros { .. }
+            | Self::ProbeFx { .. }
+            | Self::SearchAtlas { .. }
+            | Self::RefineSearch { .. }
+            | Self::ListArchetypes { .. }
+            | Self::SearchIndexedAtlas { .. } => Vec::new(),
+        }
+    }
+}
+
+/// Strip 3D source positions from Layer-1 [`SfxEvent`]s so [`AcousticTransferNode`] ($\mathcal{P}_{4\text{D}}$)
+/// owns 100% of geometric attenuation, ITD, and occlusion without double-attenuating Fire/Wind.
+fn dry_centered_sfx_events(events: &[SfxEvent]) -> Vec<SfxEvent> {
+    events
+        .iter()
+        .cloned()
+        .map(|mut ev| {
+            match &mut ev {
+                SfxEvent::Fire { position, .. } | SfxEvent::Wind { position, .. } => {
+                    *position = [0.0; 3];
+                }
+                _ => {}
+            }
+            ev
+        })
+        .collect()
+}
+
 /// Execute an [`AudioStudioRequest`] resolving relative paths against `base_dir`.
 pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<Value, String> {
     match req {
@@ -342,13 +406,15 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             }
             let transfer = kerf_geom::acoustics::solve_acoustic_transfer(&scene, emitter, listener);
 
-            // Synthesize dry Layer-1 SFX centered at origin, then pass through P_4D.
+            // Synthesize dry Layer-1 SFX centered at origin (stripping per-event 3D positions
+            // so AcousticTransferNode owns 100% of geometric attenuation/ITD/occlusion).
             let dry_listener = FoleyListener {
                 position: [0.0; 3],
                 right: [1.0, 0.0, 0.0],
                 ..FoleyListener::default()
             };
-            let dry_stereo = synthesize_sfx(events, *duration_sec, dry_listener);
+            let centered_events = dry_centered_sfx_events(events);
+            let dry_stereo = synthesize_sfx(&centered_events, *duration_sec, dry_listener);
             let dry_frames = dry_stereo.len() / CHANNELS;
             let extra_tail = ((transfer.direct.delay_sec + transfer.late_reverb.rt60_sec.min(1.5))
                 * f64::from(RATE))
@@ -395,6 +461,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         }
         AudioStudioRequest::RenderMidi {
             plugin_id,
+            plugin_path,
             patch_path,
             clip,
             params,
@@ -409,6 +476,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 .transpose()?;
             let mut inst = load_plugin_instance(
                 plugin_id,
+                plugin_path.as_deref(),
                 patch_path.as_deref(),
                 params.as_deref(),
                 base_dir,
@@ -428,6 +496,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             for stage in fx_chain {
                 let mut fx = load_plugin_instance(
                     &stage.plugin_id,
+                    stage.plugin_path.as_deref(),
                     stage.patch_path.as_deref(),
                     stage.params.as_deref(),
                     base_dir,
@@ -451,6 +520,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         }
         AudioStudioRequest::ExtractMacros {
             plugin_id,
+            plugin_path,
             patch_path,
             params,
             max_macros,
@@ -458,6 +528,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         } => {
             let mut inst = load_plugin_instance(
                 plugin_id,
+                plugin_path.as_deref(),
                 patch_path.as_deref(),
                 params.as_deref(),
                 base_dir,
@@ -467,11 +538,13 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         }
         AudioStudioRequest::ProbeFx {
             plugin_id,
+            plugin_path,
             patch_path,
             params,
         } => {
             let mut inst = load_plugin_instance(
                 plugin_id,
+                plugin_path.as_deref(),
                 patch_path.as_deref(),
                 params.as_deref(),
                 base_dir,
@@ -481,6 +554,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         }
         AudioStudioRequest::SnapPatch {
             plugin_id,
+            plugin_path,
             patch_id,
             name,
             tags,
@@ -488,8 +562,17 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             extract_macros,
             out,
         } => {
-            let mut inst = load_plugin_instance(plugin_id, None, params.as_deref(), base_dir)?;
-            let mut patch = KerfPatch::snap(inst.as_ref(), patch_id, name, tags.clone());
+            let mut inst = load_plugin_instance(
+                plugin_id,
+                plugin_path.as_deref(),
+                None,
+                params.as_deref(),
+                base_dir,
+            )?;
+            let mut patch = KerfPatch::snap_live(inst.as_mut(), patch_id, name, tags.clone())?;
+            if let Some(p) = plugin_path {
+                patch.plugin_path = Some(resolve_path(base_dir, p).to_string_lossy().into_owned());
+            }
             if inst.descriptor().kind == PluginKind::Instrument {
                 let probe_pcm = render_midi_clip(inst.as_mut(), &canonical_probe_midi(), 0.2);
                 patch.fingerprint = Some(extract_fingerprint(&probe_pcm));
@@ -538,6 +621,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                     } else if let Some(pid) = &cand.plugin_id {
                         let mut inst = load_plugin_instance(
                             pid,
+                            cand.plugin_path.as_deref(),
                             cand.patch_path.as_deref(),
                             cand.params.as_deref(),
                             base_dir,
@@ -547,6 +631,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                         let patch = read_kerfpatch(&resolve_path(base_dir, ppath))?;
                         let mut inst = load_plugin_instance(
                             &patch.plugin_id,
+                            cand.plugin_path.as_deref(),
                             Some(ppath),
                             cand.params.as_deref(),
                             base_dir,
@@ -800,8 +885,7 @@ fn write_wav(path: &Path, pcm: &[f32]) -> Result<(), String> {
 
 fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
     let bytes = fs::read(path).map_err(|e| format!("reading WAV {}: {e}", path.display()))?;
-    let (_sr, pcm) = decode_wav_pcm16_stereo(&bytes)?;
-    Ok(pcm)
+    decode_wav_pcm16_stereo_48k(&bytes)
 }
 
 fn read_kerfpatch(path: &Path) -> Result<KerfPatch, String> {
@@ -812,11 +896,21 @@ fn read_kerfpatch(path: &Path) -> Result<KerfPatch, String> {
 
 fn load_plugin_instance(
     plugin_id: &str,
+    plugin_path: Option<&str>,
     patch_path: Option<&str>,
     params: Option<&[f32]>,
     base_dir: &Path,
 ) -> Result<Box<dyn PluginInstance>, String> {
-    load_daw_plugin(plugin_id, patch_path, params, None, base_dir)
+    let inst = crate::daw::PreparedPluginPool::global().checkout_with_path(
+        plugin_id,
+        plugin_path,
+        patch_path,
+        params,
+        &[],
+        None,
+        base_dir,
+    )?;
+    Ok(Box::new(inst))
 }
 
 #[derive(Default)]
@@ -945,6 +1039,7 @@ mod tests {
         let snap_res = run_studio_request(
             &AudioStudioRequest::SnapPatch {
                 plugin_id: "builtin.analog_poly".to_owned(),
+                plugin_path: None,
                 patch_id: "patch.warm_pad".to_owned(),
                 name: "Warm 80s Pad".to_owned(),
                 tags: vec!["vintage".to_owned(), "pad".to_owned(), "warm".to_owned()],
@@ -996,12 +1091,14 @@ mod tests {
         let midi_res = run_studio_request(
             &AudioStudioRequest::RenderMidi {
                 plugin_id: "builtin.analog_poly".to_owned(),
+                plugin_path: None,
                 patch_path: Some("vault/warm_pad.kerfpatch".to_owned()),
                 clip: clip.clone(),
                 params: None,
                 macro_deltas: Vec::new(),
                 fx_chain: vec![FxStageSpec {
                     plugin_id: "builtin.tape_channel".to_owned(),
+                    plugin_path: None,
                     patch_path: None,
                     params: Some(vec![0.4, 0.3, 0.55, 0.25, 0.15, 0.6]),
                 }],
@@ -1021,6 +1118,7 @@ mod tests {
                         id: "felt".to_owned(),
                         name: "Felt Piano".to_owned(),
                         plugin_id: Some("builtin.felt_piano".to_owned()),
+                        plugin_path: None,
                         patch_path: None,
                         wav_path: None,
                         params: None,
@@ -1029,6 +1127,7 @@ mod tests {
                         id: "sub".to_owned(),
                         name: "Vintage Sub".to_owned(),
                         plugin_id: Some("builtin.vintage_sub".to_owned()),
+                        plugin_path: None,
                         patch_path: None,
                         wav_path: None,
                         params: None,
@@ -1177,6 +1276,7 @@ mod tests {
                 pan: 0.0,
                 fx_chain: vec![FxStageSpec {
                     plugin_id: "builtin.tape_channel".to_owned(),
+                    plugin_path: None,
                     patch_path: None,
                     params: Some(vec![0.45, 0.3, 0.55, 0.2, 0.15, 0.6]),
                 }],

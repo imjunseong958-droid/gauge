@@ -24,7 +24,8 @@ build_cli() {
     cargo build --release \
         -p kerf-cli --bin kerf \
         -p kerfd --bin kerfd \
-        -p kerf-mcp --bin kerf-mcp
+        -p kerf-mcp --bin kerf-mcp \
+        -p kerf-plugin-host --bin kerf-plugin-host
 }
 
 build_editor() {
@@ -36,7 +37,8 @@ build_all() {
         -p kerf-editor --bin kerf-editor \
         -p kerf-cli --bin kerf \
         -p kerfd --bin kerfd \
-        -p kerf-mcp --bin kerf-mcp
+        -p kerf-mcp --bin kerf-mcp \
+        -p kerf-plugin-host --bin kerf-plugin-host
 }
 
 # Copy a file over whatever is at the destination, including an older
@@ -48,7 +50,7 @@ place() {
 }
 
 install_cli() {
-    for binary in kerf kerfd kerf-mcp; do
+    for binary in kerf kerfd kerf-mcp kerf-plugin-host; do
         place "$kerf_root/target/release/$binary" "$dest/$binary"
     done
 }
@@ -108,7 +110,7 @@ case "$mode" in
 esac
 
 echo "installed to $dest:"
-ls -la "$dest/kerf" "$dest/kerfd" "$dest/kerf-mcp"
+ls -la "$dest/kerf" "$dest/kerfd" "$dest/kerf-mcp" "$dest/kerf-plugin-host"
 if [ "$(uname -s)" = Darwin ] && [ -d "$apps_dir/Industrial Kerf.app" ]; then
     echo "editor: $apps_dir/Industrial Kerf.app"
 elif [ -e "$dest/kerf-editor" ]; then

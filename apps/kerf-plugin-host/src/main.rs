@@ -22,27 +22,23 @@ use serde_json::{json, Value};
 use shm::ShmWorkerView;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
-use vst3_abi::Vst3PluginHost;
 
 enum LoadedPlugin {
-    Clap(ClapPluginHost),
-    Vst3(Vst3PluginHost),
+    Clap(Box<ClapPluginHost>),
     Builtin(Box<dyn PluginInstance>),
 }
 
 impl LoadedPlugin {
     fn as_instance(&self) -> &dyn PluginInstance {
         match self {
-            Self::Clap(p) => p,
-            Self::Vst3(p) => p,
+            Self::Clap(p) => p.as_ref(),
             Self::Builtin(p) => p.as_ref(),
         }
     }
 
     fn as_instance_mut(&mut self) -> &mut dyn PluginInstance {
         match self {
-            Self::Clap(p) => p,
-            Self::Vst3(p) => p,
+            Self::Clap(p) => p.as_mut(),
             Self::Builtin(p) => p.as_mut(),
         }
     }
@@ -234,10 +230,6 @@ fn handle_json_command(
                     Ok(params) => json!({ "ok": true, "params": params }),
                     Err(e) => json!({ "ok": false, "error": e }),
                 },
-                LoadedPlugin::Vst3(v) => match v.load_vstpreset_file(Path::new(location)) {
-                    Ok(()) => json!({ "ok": true, "params": v.all_params() }),
-                    Err(e) => json!({ "ok": false, "error": e }),
-                },
                 LoadedPlugin::Builtin(_) => {
                     json!({ "ok": false, "error": "builtin plugins do not use external presets" })
                 }
@@ -276,12 +268,16 @@ fn handle_json_command(
             json!({ "ok": true })
         }
         "get_state" => {
-            let Some(plugin) = active.as_ref() else {
+            let Some(plugin) = active.as_mut() else {
                 return json!({ "ok": false, "error": "no plugin loaded" });
             };
-            let bytes = plugin.as_instance().get_state_chunk();
-            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-            json!({ "ok": true, "chunk_b64": b64 })
+            match plugin.as_instance_mut().refresh_state_chunk() {
+                Ok(bytes) => {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    json!({ "ok": true, "chunk_b64": b64 })
+                }
+                Err(e) => json!({ "ok": false, "error": e }),
+            }
         }
         "set_state" => {
             let Some(plugin) = active.as_mut() else {
@@ -348,16 +344,13 @@ fn load_plugin(
         .map(str::to_ascii_lowercase);
     match ext.as_deref() {
         Some("clap") | Some("so") | Some("dylib") | Some("dll") => {
-            if let Ok(clap) = ClapPluginHost::load(path, plugin_id, sample_rate) {
-                return Ok(LoadedPlugin::Clap(clap));
-            }
-            let vst3 = Vst3PluginHost::load(path, plugin_id)?;
-            Ok(LoadedPlugin::Vst3(vst3))
+            let clap = ClapPluginHost::load(path, plugin_id, sample_rate)?;
+            Ok(LoadedPlugin::Clap(Box::new(clap)))
         }
-        Some("vst3") => {
-            let vst3 = Vst3PluginHost::load(path, plugin_id)?;
-            Ok(LoadedPlugin::Vst3(vst3))
-        }
+        Some("vst3") => Err(format!(
+            "VST3 real-time audio processing is not yet implemented for `{}` (use CLAP 1.2 or built-in plugins; `.vstpreset` metadata discovery remains supported)",
+            path.display()
+        )),
         _ => Err(format!(
             "unsupported plugin format for `{}`",
             path.display()

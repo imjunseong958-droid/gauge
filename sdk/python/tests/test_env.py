@@ -194,6 +194,19 @@ class TestEnvSdk(unittest.TestCase):
         self.assertEqual(em["position"], [0.0, 1.0, -2.0])
         self.assertEqual(em["freq_hz"], 720.0)
 
+    def test_mounted_stereo_camera_pair_and_sdk_exports(self) -> None:
+        left, right = kpy.stereo_camera_pair("wrist", baseline_m=0.08, mount_link=2)
+        lspec = left.to_spec()
+        rspec = right.to_spec()
+        self.assertEqual(lspec["mount_link"], 2)
+        self.assertEqual(rspec["mount_link"], 2)
+        self.assertAlmostEqual(lspec["mount_offset"]["trans"][0], -0.04, places=6)
+        self.assertAlmostEqual(rspec["mount_offset"]["trans"][0], 0.04, places=6)
+        cap = kpy.CoupledSolid.capsule(0.15, 0.8, position=(0.0, 0.5, 0.0)).to_spec()
+        self.assertEqual(cap["shape"], {"kind": "capsule", "radius": 0.15, "length": 0.8})
+        self.assertIn("env", kpy.__all__)
+        self.assertIn("direct_stl", kpy.solve.__all__)
+
 
 if __name__ == "__main__":
     unittest.main()

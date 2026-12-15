@@ -57,6 +57,8 @@ def _absolutize_paths(obj: Any, base_dir: Path) -> Any:
         "out",
         "output_wav",
         "output_patch",
+        "output_kerf",
+        "plugin_path",
         "patch_path",
         "wav_path",
         "backing_wav",

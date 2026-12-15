@@ -211,6 +211,88 @@ pub enum SceneRequest {
     DatasetExport(Box<crate::env::DatasetExportRequest>),
 }
 
+impl SceneRequest {
+    /// Every filesystem output path (file or output directory) this request writes to, resolved
+    /// against `base_dir`. Exhaustively matches all variants so CLI and worker sandboxes enforce
+    /// one single source of truth.
+    pub fn output_paths(&self, base_dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let push = |paths: &mut Vec<PathBuf>, p: &Path| {
+            paths.push(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_dir.join(p)
+            });
+        };
+        let push_opt = |paths: &mut Vec<PathBuf>, opt: Option<&PathBuf>| {
+            if let Some(p) = opt {
+                push(paths, p);
+            }
+        };
+        match self {
+            Self::Build(spec) => push(&mut out, &spec.out),
+            Self::Texture(spec) => push(&mut out, &spec.out),
+            Self::Png(spec) => push(&mut out, &spec.out),
+            Self::Project(spec) => {
+                push(&mut out, &spec.out);
+                push_opt(&mut out, spec.filled_out.as_ref());
+                push_opt(&mut out, spec.trust_out.as_ref());
+                push_opt(&mut out, spec.residual_out.as_ref());
+                push_opt(&mut out, spec.specular_out.as_ref());
+                push_opt(&mut out, spec.precision_out.as_ref());
+                push_opt(&mut out, spec.anisotropy_out.as_ref());
+                if let Some(sa) = &spec.shadow_albedo {
+                    push_opt(&mut out, sa.albedo_out.as_ref());
+                    push_opt(&mut out, sa.visibility_out.as_ref());
+                    push_opt(&mut out, sa.irradiance_out.as_ref());
+                }
+                if let Some(disp) = &spec.displacement {
+                    push_opt(&mut out, disp.ghosting_out.as_ref());
+                    push_opt(&mut out, disp.displacement_uv_out.as_ref());
+                    push_opt(&mut out, disp.displacement_world_out.as_ref());
+                    push_opt(&mut out, disp.slip_out.as_ref());
+                    push_opt(&mut out, disp.normal_offset_out.as_ref());
+                    push_opt(&mut out, disp.condition_out.as_ref());
+                }
+            }
+            Self::Vdtm(spec) => {
+                push(&mut out, &spec.out);
+                push_opt(&mut out, spec.alpha_out.as_ref());
+                push_opt(&mut out, spec.trust_out.as_ref());
+                push_opt(&mut out, spec.residual_out.as_ref());
+                push_opt(&mut out, spec.depth_out.as_ref());
+                push_opt(&mut out, spec.precision_out.as_ref());
+            }
+            Self::Geo(spec) => {
+                push_opt(&mut out, spec.out.as_ref());
+                push_opt(&mut out, spec.usd_out.as_ref());
+                push_opt(&mut out, spec.constraints_out.as_ref());
+            }
+            Self::Sim(spec) => {
+                push_opt(&mut out, spec.usd_out.as_ref());
+                match &spec.solver {
+                    crate::sim_graph::SimSolverSpec::SmokeFluid { exr_out, .. } => {
+                        push_opt(&mut out, exr_out.as_ref());
+                    }
+                    crate::sim_graph::SimSolverSpec::Mpm { kvdb_out, .. } => {
+                        push_opt(&mut out, kvdb_out.as_ref());
+                    }
+                    crate::sim_graph::SimSolverSpec::RbdFracture { .. }
+                    | crate::sim_graph::SimSolverSpec::IpcCloth { .. }
+                    | crate::sim_graph::SimSolverSpec::Articulation { .. }
+                    | crate::sim_graph::SimSolverSpec::CosseratRod { .. }
+                    | crate::sim_graph::SimSolverSpec::Coupled { .. }
+                    | crate::sim_graph::SimSolverSpec::PortHamiltonian { .. } => {}
+                }
+            }
+            Self::InverseDesign(spec) => push_opt(&mut out, spec.usd_out.as_ref()),
+            Self::EnvRollout(_) => {}
+            Self::DatasetExport(spec) => push(&mut out, &spec.output_dir),
+        }
+        out
+    }
+}
+
 /// Run a [`SceneRequest`] whose paths are from `base_dir`; the answer as one line of JSON.
 pub fn run_scene_request(request: &SceneRequest, base_dir: &Path) -> Result<String> {
     let said = match request {

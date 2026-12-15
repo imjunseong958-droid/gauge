@@ -93,8 +93,10 @@ impl FractionalDelayLine {
         self.write_idx = (self.write_idx + 1) & self.mask;
     }
 
-    /// Read sample delayed by `delay_samples >= 0` using Catmull–Rom cubic interpolation.
-    /// `delay_samples = 0.0` returns the most recently pushed sample.
+    /// Read sample delayed by `delay_samples >= 0` using causal interpolation (linear for
+    /// `0 < delay_samples < 1` so we never read the unwritten slot at `write_idx`, and 4-point
+    /// Catmull–Rom cubic for `delay_samples >= 1`). `delay_samples = 0.0` returns the most
+    /// recently pushed sample.
     #[inline]
     fn read(&self, delay_samples: f64) -> f64 {
         let d = delay_samples.clamp(0.0, self.max_delay);
@@ -105,8 +107,14 @@ impl FractionalDelayLine {
         if frac < 1e-9 {
             return self.buf[i0];
         }
-        let im1 = (i0 + 1) & self.mask;
         let i1 = i0.wrapping_sub(1) & self.mask;
+        if d_int == 0 {
+            // Strictly causal & passive convex blend between delay 0 (`i0`) and delay 1 (`i1`).
+            let y0 = self.buf[i0];
+            let y1 = self.buf[i1];
+            return y0 + frac * (y1 - y0);
+        }
+        let im1 = (i0 + 1) & self.mask;
         let i2 = i0.wrapping_sub(2) & self.mask;
 
         let ym1 = self.buf[im1];
@@ -510,13 +518,16 @@ impl AcousticTransferNode {
         self.cur_wet_gain += a * (self.target_wet_gain - self.cur_wet_gain);
         self.occlusion_lp.set_cutoff(self.cur_cutoff_hz, self.sr);
 
-        // Delay cursor tracks target delay + continuous Doppler rate (d(delay)/dt = 1 - D).
+        // Delay cursor tracks target delay + continuous Doppler rate (d(delay)/dt = 1 - D),
+        // with proportional lock (`a * (target - cur)`) preventing unbounded drift across updates.
+        let max_d = self.dry_delay.max_delay - 8.0;
         if self.config.enable_doppler_slew && (self.doppler_ratio - 1.0).abs() > 1e-6 {
             let slew = 1.0 - self.doppler_ratio;
-            self.target_delay_samples =
-                (self.target_delay_samples + slew).clamp(0.0, self.dry_delay.max_delay - 8.0);
-            self.cur_delay_samples =
-                (self.cur_delay_samples + slew).clamp(0.0, self.dry_delay.max_delay - 8.0);
+            self.target_delay_samples = (self.target_delay_samples + slew).clamp(0.0, max_d);
+            self.cur_delay_samples = (self.cur_delay_samples
+                + slew
+                + a * (self.target_delay_samples - self.cur_delay_samples))
+                .clamp(0.0, max_d);
         } else {
             self.cur_delay_samples += a * (self.target_delay_samples - self.cur_delay_samples);
         }
@@ -565,8 +576,9 @@ impl AcousticTransferNode {
             early_r = self.early_lp_state[1];
         }
 
-        // 3. Passive Hadamard FDN late reverb tail.
-        let rev_in = delayed_direct * self.cur_wet_gain;
+        // 3. Passive Hadamard FDN late reverb tail driven by gain- and occlusion-attenuated energy
+        //    so muted, distant, or occluded sources cannot inject unattenuated phantom reverb.
+        let rev_in = filtered_direct * self.cur_wet_gain;
         let [rev_l, rev_r] = self.fdn.tick(rev_in);
 
         [
@@ -856,5 +868,69 @@ mod tests {
             f_recede < f_static * 0.90,
             "receding source must shift pitch downward: static={f_static} recede={f_recede}"
         );
+    }
+
+    #[test]
+    fn sub_sample_fractional_delay_is_strictly_causal() {
+        let mut dl = FractionalDelayLine::new(64);
+        // Fill ring with sentinel non-zero values, then push a clean step from 0 -> 1.
+        for _ in 0..64 {
+            dl.push(99.0);
+        }
+        for _ in 0..64 {
+            dl.push(0.0);
+        }
+        dl.push(1.0);
+        let y_half = dl.read(0.5);
+        assert!(
+            (y_half - 0.5).abs() < 1e-6,
+            "delay 0.5 after pushing 1.0 onto zeros must interpolate (0.5*1.0 + 0.5*0.0)=0.5, got {y_half}"
+        );
+        let y_zero = dl.read(0.0);
+        assert!(
+            (y_zero - 1.0).abs() < 1e-6,
+            "delay 0.0 must equal latest sample, got {y_zero}"
+        );
+    }
+
+    #[test]
+    fn muted_emitter_injects_zero_phantom_reverb() {
+        let emitter = AcousticEmitter::new("muted", [0.0, 0.0, 1.7], [0.0; 3]);
+        let listener = AcousticListener::default();
+        let (mut direct, _) =
+            solve_retarded_direct_path(&emitter, &listener, 0.35, SPEED_OF_SOUND_MPS);
+        direct.gain = 0.0;
+        let mut transfer = AcousticTransfer {
+            emitter_id: "muted".to_owned(),
+            direct,
+            early_reflections: Vec::new(),
+            late_reverb: LateReverbEstimate {
+                rt60_sec: 2.0,
+                wet_gain: 0.8,
+                ..LateReverbEstimate::default()
+            },
+        };
+        let mut node = AcousticTransferNode::new(SpatialTransferConfig::default());
+        node.set_transfer(&transfer);
+        // Converge smoothers first, then feed loud impulse train and verify zero output.
+        let mut out = vec![0.0f32; 8192 * 2];
+        let dry = vec![1.0f32; 8192];
+        node.process_mono(&dry, &mut out);
+        // After smoother settles (second half), muted emitter must output silence (no phantom reverb).
+        let tail_peak = out[out.len() / 2..]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            tail_peak < 1e-4,
+            "muted emitter (direct.gain == 0) must not inject phantom FDN reverb, peak={tail_peak}"
+        );
+
+        // Sanity: non-zero direct gain produces audible reverb.
+        transfer.direct.gain = 0.5;
+        node.set_transfer(&transfer);
+        node.process_mono(&dry, &mut out);
+        let active_peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(active_peak > 0.05, "audible emitter must produce signal");
     }
 }

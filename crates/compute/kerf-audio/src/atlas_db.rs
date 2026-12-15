@@ -17,7 +17,6 @@ use crate::plugin::{
     builtin_plugin_descriptors, instantiate_builtin, render_midi_clip, scan_plugin_ecosystem,
     KerfPatch, PluginKind,
 };
-use crate::sfx::decode_wav_pcm16_stereo;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -498,7 +497,7 @@ impl SoundAtlasIndex {
                         let Ok(bytes) = fs::read(path) else {
                             return SyncOutcome::Skipped;
                         };
-                        let Ok((_sr, pcm)) = decode_wav_pcm16_stereo(&bytes) else {
+                        let Ok(pcm) = crate::sfx::decode_wav_pcm16_stereo_48k(&bytes) else {
                             return SyncOutcome::Skipped;
                         };
                         let max_samples = (2.5 * 48_000.0) as usize * 2;

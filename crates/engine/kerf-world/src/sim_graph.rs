@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use kerf_geom::geo::GeoTable;
 use kerf_geom::lie::{Se3, Twist};
@@ -26,10 +26,10 @@ use kerf_model::Time;
 use kerf_oracle::{LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::coupling::{CoupledMultiphysicsWorld, DynamicSolid, SolidGeometry, SolidOwner};
-use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid, FluidStepStats};
+use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
-use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver, MpmStepStats};
+use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver};
 use kerf_sim::port_hamiltonian::{CoupledPhsWorld, CouplingPort, PhsRigidBody, PortEndpoint};
 use kerf_sim::rod::{CosseratRod, CosseratRodConfig};
 use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
@@ -190,26 +190,6 @@ impl CompiledFieldKernel {
             }
         }
     }
-}
-
-/// Optional GPU acceleration callbacks injected at runtime by `kerf-engine` (`kerf-compose::sim_gpu`)
-/// so `kerf-world` stays lightweight (zero `kerf-gpu` / `wgpu` dependency) while `kerf scene` and
-/// `kerf worker` automatically execute MPM and 3D MAC Fluid workloads on GPU when available.
-#[derive(Clone, Copy)]
-pub struct SimGpuHooks {
-    pub step_mpm: fn(&mut MpmSolver, f64) -> Option<MpmStepStats>,
-    pub step_fluid: fn(&mut FluidGrid, &[FluidEmitter], f32) -> Option<FluidStepStats>,
-}
-
-static SIM_GPU_HOOKS: OnceLock<SimGpuHooks> = OnceLock::new();
-
-/// Register process-wide GPU simulation hooks (idempotent; first registration wins).
-pub fn register_sim_gpu_hooks(hooks: SimGpuHooks) {
-    let _ = SIM_GPU_HOOKS.set(hooks);
-}
-
-fn sim_gpu_hooks() -> Option<&'static SimGpuHooks> {
-    SIM_GPU_HOOKS.get()
 }
 
 fn default_frames() -> usize {
@@ -1462,12 +1442,9 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         let t_sec = (frame as f32 / fps as f32) + sub as f32 * dt;
                         kernel.apply_to_fluid(&mut grid, *field_params, t_sec, dt);
                     }
-                    let st = if let Some(gpu_st) = sim_gpu_backend()
-                        .and_then(|b| b.step_fluid(&mut grid, &sim_emitters, dt))
-                        .or_else(|| {
-                            sim_gpu_hooks()
-                                .and_then(|hooks| (hooks.step_fluid)(&mut grid, &sim_emitters, dt))
-                        }) {
+                    let st = if let Some(gpu_st) =
+                        sim_gpu_backend().and_then(|b| b.step_fluid(&mut grid, &sim_emitters, dt))
+                    {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
@@ -1662,11 +1639,9 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         let t_sec = (frame as f64 * dt) as f32;
                         kernel.apply_to_mpm(&mut solver, *field_params, t_sec, dt);
                     }
-                    last_stats = if let Some(gpu_st) = sim_gpu_backend()
-                        .and_then(|b| b.step_mpm_one(&mut solver, dt))
-                        .or_else(|| {
-                            sim_gpu_hooks().and_then(|hooks| (hooks.step_mpm)(&mut solver, dt))
-                        }) {
+                    last_stats = if let Some(gpu_st) =
+                        sim_gpu_backend().and_then(|b| b.step_mpm_one(&mut solver, dt))
+                    {
                         gpu_accelerated = true;
                         gpu_st
                     } else {

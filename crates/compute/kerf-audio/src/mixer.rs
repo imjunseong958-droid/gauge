@@ -926,7 +926,13 @@ impl VoiceNode {
             }
             SourcePlan::Midi(spec) => MidiReader::new(spec)
                 .map(|r| Box::new(r) as Box<dyn Reader>)
-                .unwrap_or_else(|| Box::new(Silence)),
+                .unwrap_or_else(|| {
+                    log::warn!(
+                        "audio.midi plugin `{}` could not be instantiated; falling back to silence",
+                        spec.plugin_id
+                    );
+                    Box::new(Silence)
+                }),
             SourcePlan::Sfx(spec) => Box::new(LazySynthReader {
                 kind: LazySynthKind::Sfx(spec.clone()),
                 pcm: None,

@@ -71,6 +71,20 @@ pub enum PictureSpec {
     },
 }
 
+impl PictureSpec {
+    /// Every filesystem output path this request writes to, resolved against `base_dir`.
+    pub fn output_paths(&self, base_dir: &Path) -> Vec<PathBuf> {
+        let raw = match self {
+            Self::Mask { out, .. } | Self::Resize { out, .. } | Self::Crop { out, .. } => out,
+        };
+        vec![if raw.is_absolute() {
+            raw.clone()
+        } else {
+            base_dir.join(raw)
+        }]
+    }
+}
+
 /// What a plane holds and how it is read at another size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

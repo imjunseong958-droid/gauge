@@ -670,6 +670,7 @@ def interactions(
 
 __all__ = [
     "direct",
+    "direct_stl",
     "fit",
     "fit_scene",
     "horizon",

@@ -14,6 +14,7 @@ struct Options {
 fn main() {
     kerf_runtime::logging::to_stderr();
     kerf_sidecar::forward_termination_signals();
+    kerf_tools::init_unified_backends();
     let served = run();
     // A tool that drew in this process, scopes or a still, may have had the GPU brought up on
     // a thread of its own, which the client closing its end does not wait for.

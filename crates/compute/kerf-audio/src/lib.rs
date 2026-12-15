@@ -52,7 +52,8 @@ pub use atlas_db::{
 };
 pub use daw::{
     daw_project_to_kerf_project, load_daw_plugin, render_daw_project, BusSend, DawBus,
-    DawMixResult, DawProject, DawTrack, DawTrackSource, PlacedMidiClip, TrackMixSummary,
+    DawMixResult, DawProject, DawTrack, DawTrackSource, PlacedMidiClip, PreparedPluginInstance,
+    PreparedPluginPool, TrackMixSummary,
 };
 pub use foley::{
     encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,

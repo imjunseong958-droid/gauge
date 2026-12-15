@@ -29,7 +29,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -77,6 +77,9 @@ const CAPABILITIES: &[&str] = &[
     "env.vec_create",
     "env.vec_reset",
     "env.vec_step",
+    "env.vec_shm_open",
+    "env.vec_shm_step",
+    "env.vec_shm_close",
     "env.vec_close",
     "kerfd",
     "shutdown",
@@ -849,6 +852,9 @@ fn handle_method(
         "env.vec_create" => handle_env_vec_create(params),
         "env.vec_reset" => handle_env_vec_reset(params),
         "env.vec_step" => handle_env_vec_step(params),
+        "env.vec_shm_open" => handle_env_vec_shm_open(params),
+        "env.vec_shm_step" => handle_env_vec_shm_step(params),
+        "env.vec_shm_close" => handle_env_vec_shm_close(params),
         "env.vec_close" => handle_env_vec_close(params),
         other => Err(McpError::new(
             McpCode::UnknownTool,
@@ -2424,6 +2430,8 @@ fn handle_env_vec_reset(mut params: Map<String, Value>) -> Result<Value, McpErro
             }
         }
     }
+    drop(guard);
+    refresh_vec_shm_from_reset(&vec_id, &obs_list);
     Ok(json!({ "obs": obs_list }))
 }
 
@@ -2484,6 +2492,414 @@ fn handle_env_vec_step(mut params: Map<String, Value>) -> Result<Value, McpError
     Ok(json!({ "results": results }))
 }
 
+const VEC_SHM_MAGIC: &[u8; 4] = b"KVSH";
+const VEC_SHM_VERSION: u32 = 1;
+const VEC_SHM_HEADER_BYTES: u64 = 64;
+const VEC_SHM_OBS_EXTRA_COLS: u32 = 8;
+
+struct VecShmSession {
+    path: PathBuf,
+    file: Option<fs::File>,
+    batch_size: u32,
+    dof: u32,
+    obs_stride: u32,
+    action_offset: u64,
+    obs_offset: u64,
+    total_bytes: u64,
+    step_seq: u64,
+    action_buf: Vec<u8>,
+    obs_buf: Vec<u8>,
+}
+
+impl Drop for VecShmSession {
+    fn drop(&mut self) {
+        // Close handle before removing so Windows unlinks cleanly too.
+        self.file.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl VecShmSession {
+    fn encode_header(&self) -> [u8; 64] {
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(VEC_SHM_MAGIC);
+        hdr[4..8].copy_from_slice(&VEC_SHM_VERSION.to_le_bytes());
+        hdr[8..12].copy_from_slice(&self.batch_size.to_le_bytes());
+        hdr[12..16].copy_from_slice(&self.dof.to_le_bytes());
+        hdr[16..20].copy_from_slice(&self.obs_stride.to_le_bytes());
+        hdr[20..24].copy_from_slice(&0u32.to_le_bytes());
+        hdr[24..32].copy_from_slice(&self.action_offset.to_le_bytes());
+        hdr[32..40].copy_from_slice(&self.obs_offset.to_le_bytes());
+        hdr[40..48].copy_from_slice(&self.total_bytes.to_le_bytes());
+        hdr[48..56].copy_from_slice(&self.step_seq.to_le_bytes());
+        hdr[56..64].copy_from_slice(&0u64.to_le_bytes());
+        hdr
+    }
+
+    fn write_obs_and_seq(&mut self) -> io::Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("closed vec shm file"))?;
+        file.seek(SeekFrom::Start(self.obs_offset))?;
+        file.write_all(&self.obs_buf)?;
+        file.seek(SeekFrom::Start(48))?;
+        file.write_all(&self.step_seq.to_le_bytes())?;
+        file.flush()
+    }
+
+    fn read_actions(&mut self) -> io::Result<Vec<kerf_engine::world::env::EnvAction>> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("closed vec shm file"))?;
+        let expected = (self.batch_size as usize) * (self.dof as usize) * 8;
+        self.action_buf.resize(expected, 0);
+        if expected > 0 {
+            file.seek(SeekFrom::Start(self.action_offset))?;
+            file.read_exact(&mut self.action_buf)?;
+        }
+        let b = self.batch_size as usize;
+        let d = self.dof as usize;
+        let mut actions = Vec::with_capacity(b);
+        for env_idx in 0..b {
+            let mut vals = Vec::with_capacity(d);
+            let row_byte = env_idx * d * 8;
+            for j in 0..d {
+                let off = row_byte + j * 8;
+                let bytes: [u8; 8] = self.action_buf[off..off + 8]
+                    .try_into()
+                    .expect("8-byte f64 slice");
+                vals.push(f64::from_le_bytes(bytes));
+            }
+            actions.push(kerf_engine::world::env::EnvAction { values: vals });
+        }
+        Ok(actions)
+    }
+}
+
+fn align64(n: u64) -> u64 {
+    (n + 63) & !63
+}
+
+fn vec_shm_sessions() -> &'static Mutex<HashMap<String, VecShmSession>> {
+    static SHM: OnceLock<Mutex<HashMap<String, VecShmSession>>> = OnceLock::new();
+    SHM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn create_vec_shm_file(vec_id: &str) -> io::Result<(PathBuf, fs::File)> {
+    static NEXT_SHM: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_SHM.fetch_add(1, Ordering::Relaxed);
+    let filename = format!("kerf_vec_{}_{}_{}.shm", std::process::id(), vec_id, seq);
+
+    let open_private = |path: &Path| -> io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let dev_shm = Path::new("/dev/shm");
+        if dev_shm.is_dir() {
+            let candidate = dev_shm.join(&filename);
+            if let Ok(file) = open_private(&candidate) {
+                return Ok((candidate, file));
+            }
+        }
+    }
+
+    let fallback = std::env::temp_dir().join(filename);
+    let file = open_private(&fallback)?;
+    Ok((fallback, file))
+}
+
+fn write_f64_row(dst: &mut [u8], row_idx: usize, stride: usize, values: &[f64]) {
+    let base = row_idx * stride * 8;
+    for (col, &val) in values.iter().enumerate().take(stride) {
+        let off = base + col * 8;
+        dst[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn pack_step_results_into_obs(
+    session: &mut VecShmSession,
+    results: &[kerf_engine::world::env::EnvStepResult],
+) -> usize {
+    let d = session.dof as usize;
+    let s = session.obs_stride as usize;
+    session.obs_buf.fill(0);
+    let mut row = vec![0.0f64; s];
+    let mut done_count = 0usize;
+    for (i, res) in results.iter().enumerate().take(session.batch_size as usize) {
+        row.fill(0.0);
+        for (j, &q) in res.obs.q.iter().enumerate().take(d) {
+            row[j] = q;
+        }
+        for (j, &qd) in res.obs.qd.iter().enumerate().take(d) {
+            row[d + j] = qd;
+        }
+        let ee = res.obs.link_poses.last().map_or([0.0; 3], |pose| pose.pos);
+        row[2 * d] = ee[0];
+        row[2 * d + 1] = ee[1];
+        row[2 * d + 2] = ee[2];
+        row[2 * d + 3] = res.metrics.goal_distance.unwrap_or(0.0);
+        row[2 * d + 4] = res.obs.contacts_count as f64;
+        row[2 * d + 5] = res.metrics.min_prop_y;
+        row[2 * d + 6] = res.metrics.action_l2;
+        if res.done {
+            row[2 * d + 7] = 1.0;
+            done_count += 1;
+        }
+        write_f64_row(&mut session.obs_buf, i, s, &row);
+    }
+    done_count
+}
+
+fn refresh_vec_shm_from_reset(vec_id: &str, obs_list: &[kerf_engine::world::env::EnvObservation]) {
+    let mut guard = vec_shm_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(session) = guard.get_mut(vec_id) else {
+        return;
+    };
+    let d = session.dof as usize;
+    let s = session.obs_stride as usize;
+    session.obs_buf.fill(0);
+    let mut row = vec![0.0f64; s];
+    for (i, obs) in obs_list
+        .iter()
+        .enumerate()
+        .take(session.batch_size as usize)
+    {
+        row.fill(0.0);
+        for (j, &q) in obs.q.iter().enumerate().take(d) {
+            row[j] = q;
+        }
+        for (j, &qd) in obs.qd.iter().enumerate().take(d) {
+            row[d + j] = qd;
+        }
+        let ee = obs.link_poses.last().map_or([0.0; 3], |pose| pose.pos);
+        row[2 * d] = ee[0];
+        row[2 * d + 1] = ee[1];
+        row[2 * d + 2] = ee[2];
+        row[2 * d + 4] = obs.contacts_count as f64;
+        write_f64_row(&mut session.obs_buf, i, s, &row);
+    }
+    session.step_seq = session.step_seq.saturating_add(1);
+    let _ = session.write_obs_and_seq();
+}
+
+fn handle_env_vec_shm_open(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let vec_id = params
+        .remove("vec_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.vec_shm_open` requires `vec_id`",
+            )
+        })?;
+
+    let (batch_size, dof, initial_states) = {
+        let guard = vec_env_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vec_env = guard.get(&vec_id).ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("unknown vec_id `{vec_id}`"),
+            )
+        })?;
+        let b = vec_env.len() as u32;
+        let d = vec_env
+            .envs()
+            .first()
+            .map_or(0, |env| env.articulation.q.len()) as u32;
+        let states: Vec<(Vec<f64>, Vec<f64>)> = vec_env
+            .envs()
+            .iter()
+            .map(|env| (env.articulation.q.clone(), env.articulation.qd.clone()))
+            .collect();
+        (b, d, states)
+    };
+
+    let obs_stride = 2 * dof + VEC_SHM_OBS_EXTRA_COLS;
+    let action_offset = VEC_SHM_HEADER_BYTES;
+    let action_bytes = u64::from(batch_size) * u64::from(dof) * 8;
+    let obs_offset = align64(action_offset + action_bytes);
+    let obs_bytes = u64::from(batch_size) * u64::from(obs_stride) * 8;
+    let total_bytes = obs_offset + obs_bytes;
+
+    let (path, mut file) = create_vec_shm_file(&vec_id).map_err(|e| {
+        McpError::new(
+            McpCode::HandlerFailed,
+            format!("creating vec shm file: {e}"),
+        )
+    })?;
+
+    let mut obs_buf = vec![0u8; obs_bytes as usize];
+    let mut row = vec![0.0f64; obs_stride as usize];
+    for (i, (q, qd)) in initial_states.iter().enumerate() {
+        row.fill(0.0);
+        for (j, &val) in q.iter().enumerate().take(dof as usize) {
+            row[j] = val;
+        }
+        for (j, &val) in qd.iter().enumerate().take(dof as usize) {
+            row[dof as usize + j] = val;
+        }
+        write_f64_row(&mut obs_buf, i, obs_stride as usize, &row);
+    }
+
+    let mut session = VecShmSession {
+        path: path.clone(),
+        file: None,
+        batch_size,
+        dof,
+        obs_stride,
+        action_offset,
+        obs_offset,
+        total_bytes,
+        step_seq: 0,
+        action_buf: vec![0u8; action_bytes as usize],
+        obs_buf,
+    };
+
+    let init_res = (|| -> io::Result<()> {
+        file.set_len(total_bytes)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&session.encode_header())?;
+        file.seek(SeekFrom::Start(obs_offset))?;
+        file.write_all(&session.obs_buf)?;
+        file.flush()
+    })();
+    if let Err(e) = init_res {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(McpError::new(
+            McpCode::HandlerFailed,
+            format!("initializing vec shm file: {e}"),
+        ));
+    }
+    session.file = Some(file);
+
+    let payload = json!({
+        "vec_id": vec_id,
+        "path": path.to_string_lossy(),
+        "version": VEC_SHM_VERSION,
+        "batch_size": batch_size,
+        "dof": dof,
+        "obs_stride": obs_stride,
+        "action_offset": action_offset,
+        "obs_offset": obs_offset,
+        "total_bytes": total_bytes,
+        "step_seq": 0,
+    });
+
+    let mut shm_guard = vec_shm_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    shm_guard.insert(vec_id, session);
+    Ok(payload)
+}
+
+fn handle_env_vec_shm_step(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let vec_id = params
+        .remove("vec_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.vec_shm_step` requires `vec_id`",
+            )
+        })?;
+
+    // 1. Read binary f64 actions from shared memory without holding vec_env lock.
+    let actions = {
+        let mut shm_guard = vec_shm_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = shm_guard.get_mut(&vec_id).ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("no open SHM session for vec_id `{vec_id}`; call `env.vec_shm_open` first"),
+            )
+        })?;
+        session.read_actions().map_err(|e| {
+            McpError::new(
+                McpCode::HandlerFailed,
+                format!("reading vec shm actions: {e}"),
+            )
+        })?
+    };
+
+    // 2. Step all batched environments in parallel via Rayon.
+    let results = {
+        let mut env_guard = vec_env_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let vec_env = env_guard.get_mut(&vec_id).ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("unknown vec_id `{vec_id}`"),
+            )
+        })?;
+        vec_env
+            .step_all(&actions)
+            .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?
+    };
+
+    // 3. Write binary f64 observations and monotonic step_seq back to shared memory.
+    let (step_seq, done_count) = {
+        let mut shm_guard = vec_shm_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = shm_guard.get_mut(&vec_id).ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("SHM session for vec_id `{vec_id}` was closed concurrently"),
+            )
+        })?;
+        let done_count = pack_step_results_into_obs(session, &results);
+        session.step_seq = session.step_seq.saturating_add(1);
+        session.write_obs_and_seq().map_err(|e| {
+            McpError::new(
+                McpCode::HandlerFailed,
+                format!("writing vec shm observations: {e}"),
+            )
+        })?;
+        (session.step_seq, done_count)
+    };
+
+    Ok(json!({
+        "vec_id": vec_id,
+        "step_seq": step_seq,
+        "done_count": done_count,
+    }))
+}
+
+fn handle_env_vec_shm_close(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let vec_id = params
+        .remove("vec_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.vec_shm_close` requires `vec_id`",
+            )
+        })?;
+    let mut shm_guard = vec_shm_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let closed = shm_guard.remove(&vec_id).is_some();
+    Ok(json!({ "closed": closed }))
+}
+
 fn handle_env_vec_close(mut params: Map<String, Value>) -> Result<Value, McpError> {
     let vec_id = params
         .remove("vec_id")
@@ -2494,11 +2910,19 @@ fn handle_env_vec_close(mut params: Map<String, Value>) -> Result<Value, McpErro
                 "`env.vec_close` requires `vec_id`",
             )
         })?;
-    let mut guard = vec_env_sessions()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let removed = guard.remove(&vec_id).is_some();
-    Ok(json!({ "closed": removed }))
+    let removed = {
+        let mut guard = vec_env_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&vec_id).is_some()
+    };
+    let shm_closed = {
+        let mut shm_guard = vec_shm_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shm_guard.remove(&vec_id).is_some()
+    };
+    Ok(json!({ "closed": removed, "shm_closed": shm_closed }))
 }
 
 #[cfg(test)]
@@ -2877,5 +3301,161 @@ mod tests {
         );
         assert!(audio_ops[0]["result"]["peak"].as_f64().unwrap() > 1e-3);
         assert_eq!(audio_ops[1]["result"]["closed"], true);
+    }
+
+    #[test]
+    fn worker_vec_shm_zero_copy_tensor_bridge_round_trip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        let urdf = r#"
+<robot name="shm_arm">
+  <link name="base"/>
+  <link name="arm">
+    <inertial><origin xyz="0.3 0 0"/><mass value="1.5"/><inertia ixx="0.05" iyy="0.25" izz="0.25"/></inertial>
+  </link>
+  <joint name="j0" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0 0.5 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.0" upper="2.0" effort="50.0" velocity="10.0"/>
+  </joint>
+</robot>"#;
+        let env_spec = json!({
+            "name": "shm_bot",
+            "urdf_xml": urdf,
+            "fps": 24.0,
+            "substeps": 4,
+            "max_steps": 16
+        });
+
+        let create = round_trip(
+            &router,
+            &[json!({
+                "id": 1,
+                "method": "env.vec_create",
+                "params": { "env": env_spec, "batch_size": 3 }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(create[0]["ok"], true, "{create:?}");
+        let vec_id = create[0]["result"]["vec_id"].as_str().unwrap().to_owned();
+
+        let opened = round_trip(
+            &router,
+            &[json!({
+                "id": 2,
+                "method": "env.vec_shm_open",
+                "params": { "vec_id": vec_id }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(opened[0]["ok"], true, "{opened:?}");
+        let meta = &opened[0]["result"];
+        let shm_path = PathBuf::from(meta["path"].as_str().unwrap());
+        let batch_size = meta["batch_size"].as_u64().unwrap() as usize;
+        let dof = meta["dof"].as_u64().unwrap() as usize;
+        let obs_stride = meta["obs_stride"].as_u64().unwrap() as usize;
+        let action_offset = meta["action_offset"].as_u64().unwrap();
+        let obs_offset = meta["obs_offset"].as_u64().unwrap();
+        let total_bytes = meta["total_bytes"].as_u64().unwrap();
+        assert_eq!((batch_size, dof, obs_stride), (3, 1, 10));
+        assert_eq!(action_offset, 64);
+        assert_eq!(obs_offset % 64, 0);
+        assert!(shm_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&shm_path)
+                .expect("shm metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "SHM file must be 0600, got {mode:o}");
+        }
+
+        // Verify KVSH header bytes directly.
+        let raw0 = fs::read(&shm_path).expect("read shm");
+        assert_eq!(raw0.len() as u64, total_bytes);
+        assert_eq!(&raw0[0..4], b"KVSH");
+        assert_eq!(u32::from_le_bytes(raw0[4..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(raw0[48..56].try_into().unwrap()), 0);
+
+        // env.vec_reset refreshes the open SHM buffer and advances step_seq -> 1.
+        let reset = round_trip(
+            &router,
+            &[json!({
+                "id": 3,
+                "method": "env.vec_reset",
+                "params": { "vec_id": vec_id, "seeds": [10, 20, 30] }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(reset[0]["ok"], true, "{reset:?}");
+
+        // Write raw LE f64 actions [0.8, -0.8, 0.0] directly into the SHM tensor region.
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .open(&shm_path)
+                .expect("open shm for actions");
+            f.seek(SeekFrom::Start(action_offset)).expect("seek");
+            for &act in &[0.8f64, -0.8f64, 0.0f64] {
+                f.write_all(&act.to_le_bytes()).expect("write action");
+            }
+            f.flush().expect("flush");
+        }
+
+        // Step via zero-copy SHM trigger (no action/obs JSON payload on the wire).
+        let stepped = round_trip(
+            &router,
+            &[json!({
+                "id": 4,
+                "method": "env.vec_shm_step",
+                "params": { "vec_id": vec_id }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(stepped[0]["ok"], true, "{stepped:?}");
+        assert_eq!(stepped[0]["result"]["step_seq"], 2);
+        assert_eq!(stepped[0]["result"]["done_count"], 0);
+
+        let raw1 = fs::read(&shm_path).expect("read shm post-step");
+        assert_eq!(u64::from_le_bytes(raw1[48..56].try_into().unwrap()), 2);
+        let read_obs = |env_idx: usize, col: usize| -> f64 {
+            let off = obs_offset as usize + (env_idx * obs_stride + col) * 8;
+            f64::from_le_bytes(raw1[off..off + 8].try_into().unwrap())
+        };
+        let q0 = read_obs(0, 0);
+        let q1 = read_obs(1, 0);
+        let action_l2_0 = read_obs(0, 2 * dof + 6);
+        let done_0 = read_obs(0, 2 * dof + 7);
+        assert!(
+            q0 > q1,
+            "zero-copy SHM binary actions must diverge batched envs: q0={q0}, q1={q1}"
+        );
+        assert!(
+            action_l2_0 > 0.0,
+            "expected positive action_l2, got {action_l2_0}"
+        );
+        assert_eq!(done_0, 0.0);
+
+        // Closing the vec arena automatically tears down and removes the SHM file.
+        let closed = round_trip(
+            &router,
+            &[json!({
+                "id": 5,
+                "method": "env.vec_close",
+                "params": { "vec_id": vec_id }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(closed[0]["ok"], true, "{closed:?}");
+        assert_eq!(closed[0]["result"]["closed"], true);
+        assert_eq!(closed[0]["result"]["shm_closed"], true);
+        assert!(
+            !shm_path.exists(),
+            "SHM backing file must be unlinked on env.vec_close: {}",
+            shm_path.display()
+        );
     }
 }

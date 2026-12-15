@@ -739,21 +739,19 @@ struct MidiReader {
 
 impl MidiReader {
     fn new(spec: &MidiVoicePlan) -> Option<Self> {
-        let mut inst = crate::daw::load_daw_plugin(
-            &spec.plugin_id,
-            spec.patch_path.as_deref(),
-            spec.params.as_deref(),
-            spec.host_cmd.as_deref(),
-            &spec.base_dir,
-        )
-        .ok()?;
-        if !spec.macro_deltas.is_empty() {
-            let basis =
-                crate::atlas::extract_stiff_macros(inst.as_mut(), spec.macro_deltas.len(), 0.08);
-            crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, &spec.macro_deltas);
-        }
+        let inst: Box<dyn PluginInstance> = Box::new(
+            crate::daw::PreparedPluginPool::global()
+                .checkout(
+                    &spec.plugin_id,
+                    spec.patch_path.as_deref(),
+                    spec.params.as_deref(),
+                    &spec.macro_deltas,
+                    spec.host_cmd.as_deref(),
+                    &spec.base_dir,
+                )
+                .ok()?,
+        );
         let latency = inst.latency_samples() as i64;
-        inst.reset();
         Some(Self {
             instance: inst,
             events: spec.events.clone(),

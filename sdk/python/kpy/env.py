@@ -14,6 +14,8 @@ Provides:
 from __future__ import annotations
 
 import json
+import mmap
+import struct
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -367,12 +369,154 @@ class KerfEnv:
         )
 
 
+_VEC_SHM_MAGIC = b"KVSH"
+_VEC_SHM_HEADER_FMT = "<4sIIIIIQQQQQ"
+_VEC_SHM_HEADER_BYTES = 64
+
+
+class VecShmViews:
+    """Zero-copy shared-memory tensor views (`actions: [B, D] f64`, `obs: [B, S] f64`) for `KerfVecEnv`.
+
+    Backs directly onto the worker's `/dev/shm` (or temp-file) `KVSH` buffer via Python stdlib
+    `mmap` + `memoryview` with zero JSON serialization on the inner RL control loop. Compatible
+    with `numpy.frombuffer(shm.obs, dtype=np.float64).reshape(shm.batch_size, shm.obs_stride)`
+    and `torch.from_numpy(...)` without copies.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        worker_client: Any = None,
+        vec_id: str | None = None,
+    ) -> None:
+        self.path = Path(path)
+        self._worker_client = worker_client
+        self._vec_id = vec_id
+        self._file = self.path.open("r+b")
+        self._mmap = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_WRITE)
+        if len(self._mmap) < _VEC_SHM_HEADER_BYTES:
+            self.close()
+            raise ValueError(f"SHM file too small ({len(self._mmap)} bytes): {self.path}")
+        (
+            magic,
+            version,
+            batch_size,
+            dof,
+            obs_stride,
+            _flags,
+            action_offset,
+            obs_offset,
+            total_bytes,
+            _step_seq,
+            _reserved,
+        ) = struct.unpack_from(_VEC_SHM_HEADER_FMT, self._mmap, 0)
+        if magic != _VEC_SHM_MAGIC or version != 1:
+            self.close()
+            raise ValueError(f"Invalid Kerf VecShm header: magic={magic!r}, version={version}")
+        if total_bytes > len(self._mmap):
+            self.close()
+            raise ValueError(
+                f"SHM mapping truncated: header expects {total_bytes}, file has {len(self._mmap)}"
+            )
+        self.version = int(version)
+        self.batch_size = int(batch_size)
+        self.dof = int(dof)
+        self.obs_stride = int(obs_stride)
+        self.action_offset = int(action_offset)
+        self.obs_offset = int(obs_offset)
+        self.total_bytes = int(total_bytes)
+
+        action_bytes = self.batch_size * self.dof * 8
+        obs_bytes = self.batch_size * self.obs_stride * 8
+        self._raw_view = memoryview(self._mmap)
+        self.actions: memoryview = self._raw_view[
+            self.action_offset : self.action_offset + action_bytes
+        ].cast("d")
+        self.obs: memoryview = self._raw_view[
+            self.obs_offset : self.obs_offset + obs_bytes
+        ].cast("d")
+        self._closed = False
+
+    def __enter__(self) -> VecShmViews:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @property
+    def step_seq(self) -> int:
+        """Monotonic step sequence counter written atomically by Rust after each step/reset."""
+        if self._closed:
+            return 0
+        return int(struct.unpack_from("<Q", self._mmap, 48)[0])
+
+    def set_action(self, env_idx: int, values: Sequence[float]) -> None:
+        """Write joint actions for environment `env_idx` directly into shared memory."""
+        base = int(env_idx) * self.dof
+        for j in range(min(self.dof, len(values))):
+            self.actions[base + j] = float(values[j])
+
+    def set_actions(self, actions: Sequence[Sequence[float]]) -> None:
+        """Write a `[B, D]` action batch directly into shared memory."""
+        for i in range(min(self.batch_size, len(actions))):
+            self.set_action(i, actions[i])
+
+    def obs_row(self, env_idx: int) -> list[float]:
+        """Read one environment's flat observation vector `[q(D), qd(D), ee_xyz(3), goal_dist, contacts, min_prop_y, action_l2, done]`."""
+        base = int(env_idx) * self.obs_stride
+        return [float(self.obs[base + k]) for k in range(self.obs_stride)]
+
+    def step(self, actions: Sequence[Sequence[float]] | None = None) -> dict[str, Any]:
+        """Trigger a Rayon-parallel zero-copy `env.vec_shm_step` over the mapped tensors."""
+        if self._closed:
+            raise RuntimeError("VecShmViews is closed")
+        if self._worker_client is None or self._vec_id is None:
+            raise RuntimeError("VecShmViews is not attached to an active KerfVecEnv worker")
+        if actions is not None:
+            self.set_actions(actions)
+        return self._worker_client.call("env.vec_shm_step", {"vec_id": self._vec_id})
+
+    def close(self, *, notify_worker: bool = True) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        for attr in ("actions", "obs", "_raw_view"):
+            view = getattr(self, attr, None)
+            if view is not None:
+                try:
+                    view.release()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        mm = getattr(self, "_mmap", None)
+        if mm is not None:
+            try:
+                mm.close()
+            except Exception:
+                pass
+            self._mmap = None
+        f = getattr(self, "_file", None)
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
+            self._file = None
+        if notify_worker and self._worker_client is not None and self._vec_id is not None:
+            try:
+                self._worker_client.call("env.vec_shm_close", {"vec_id": self._vec_id})
+            except Exception:
+                pass
+
+
 @dataclass
 class KerfVecEnv:
     """Rayon-parallel batched `VecSimEnv` arena (`B` environments stepped in parallel) over `kerf worker`.
 
     Mirrors `KerfEnv` while executing `reset_all` and `step_all` concurrently across all `batch_size`
-    fibers inside one persistent Rust worker process.
+    fibers inside one persistent Rust worker process. Call `open_shm()` for zero-copy `mmap`
+    binary tensor stepping without JSON marshaling on the inner RL loop.
     """
 
     env_spec: dict[str, Any]
@@ -380,6 +524,7 @@ class KerfVecEnv:
     render_aovs: bool = False
     _worker_client: Any = field(default=None, init=False, repr=False)
     _vec_id: str | None = field(default=None, init=False, repr=False)
+    _shm: VecShmViews | None = field(default=None, init=False, repr=False)
 
     def __enter__(self) -> KerfVecEnv:
         return self
@@ -411,6 +556,9 @@ class KerfVecEnv:
         }
 
     def close(self) -> None:
+        if self._shm is not None:
+            self._shm.close(notify_worker=False)
+            self._shm = None
         if self._worker_client is not None and self._vec_id is not None:
             try:
                 self._worker_client.call("env.vec_close", {"vec_id": self._vec_id})
@@ -432,6 +580,21 @@ class KerfVecEnv:
         self._worker_client = client
         self._vec_id = str(created["vec_id"])
         return client, self._vec_id
+
+    def open_shm(self) -> VecShmViews:
+        """Open (or return) the zero-copy `mmap` shared-memory tensor bridge for this arena."""
+        if self._shm is not None and not self._shm._closed:
+            return self._shm
+        client, vec_id = self._ensure_session()
+        meta = client.call("env.vec_shm_open", {"vec_id": vec_id})
+        self._shm = VecShmViews(meta["path"], worker_client=client, vec_id=vec_id)
+        return self._shm
+
+    def step_shm(self, actions: Sequence[Sequence[float]] | None = None) -> memoryview:
+        """Step all environments through shared memory and return the zero-copy `obs` `memoryview`."""
+        shm = self.open_shm()
+        shm.step(actions)
+        return shm.obs
 
     def reset_all(
         self,

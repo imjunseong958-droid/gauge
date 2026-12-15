@@ -289,6 +289,176 @@ impl CompiledWorldsheet {
             .as_ref()
             .map_err(Clone::clone)
     }
+
+    /// Prune the compiled sound program to the causal temporal domain of dependence of `window`,
+    /// widened by `margin_samples` on both sides for lookahead PDC and FX tails.
+    ///
+    /// Returns `(pruned_program, retained_voices, pruned_voices)`.
+    pub fn sound_in_window(
+        &self,
+        window: SpacetimeWindow,
+        margin_samples: i64,
+    ) -> Result<(kerf_audio::Program, usize, usize), &kerf_audio::PlanError> {
+        let program = self.sound()?;
+        Ok(program.window(window.from, window.to, margin_samples))
+    }
+
+    /// Compute the 4D spacetime causal Domain-of-Dependence (DoD) / Region-of-Interest (RoI)
+    /// slice for evaluating `window`:
+    ///
+    /// - active video clips overlapping `[from, to)` (closed under parent transform chains),
+    /// - pruned audio voices & active audio tracks inside `[from, to)`,
+    /// - forward physics integration horizon (`Some(window.to)` only when dynamic/cloth physics
+    ///   begins strictly before `window.to`; future physics after `window.to` is causally pruned),
+    /// - deduplicated media files read inside `[from, to)` across video and audio.
+    pub fn causal_slice(
+        &self,
+        window: SpacetimeWindow,
+        audio_margin_samples: i64,
+    ) -> Result<CausalSliceReport, ComposeError> {
+        use kerf_model::{Content, Param, TrackKind, Value};
+        use std::collections::{BTreeSet, HashMap};
+
+        let seq = self.sequence();
+
+        // Index clips on enabled video tracks to close active clips under `parent` references.
+        let mut video_clips: HashMap<&str, &kerf_model::Clip> = HashMap::new();
+        let mut overlapping_video: Vec<&kerf_model::Clip> = Vec::new();
+        let mut has_causal_physics = false;
+
+        for track in &seq.tracks {
+            if track.kind != TrackKind::Video || !track.enabled {
+                continue;
+            }
+            for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
+                video_clips.insert(clip.id.as_str(), clip);
+                let clip_end = clip.end();
+                if clip.start < window.to && clip_end > window.from {
+                    overlapping_video.push(clip);
+                }
+                if clip.start < window.to && is_stateful_physics_clip(clip) {
+                    has_causal_physics = true;
+                }
+            }
+        }
+
+        // Close active video clips under parent-transform dependencies while preserving order.
+        let mut active_set: BTreeSet<String> = BTreeSet::new();
+        for clip in &overlapping_video {
+            let mut cur = Some(*clip);
+            while let Some(c) = cur {
+                if !active_set.insert(c.id.as_str().to_owned()) {
+                    break;
+                }
+                cur = c
+                    .parent
+                    .as_ref()
+                    .and_then(|pid| video_clips.get(pid.as_str()).copied());
+            }
+        }
+        let mut active_video_clips: Vec<String> = Vec::with_capacity(active_set.len());
+        let mut media_reads: BTreeSet<String> = BTreeSet::new();
+        for track in &seq.tracks {
+            if track.kind != TrackKind::Video || !track.enabled {
+                continue;
+            }
+            for clip in &track.clips {
+                if !active_set.contains(clip.id.as_str()) {
+                    continue;
+                }
+                active_video_clips.push(clip.id.as_str().to_owned());
+                if let Content::Media { media, .. } = &clip.content
+                    && let Some(m) = self.project.media(media.as_str())
+                {
+                    media_reads.insert(m.path.clone());
+                } else if let Content::Generator { params, .. } = &clip.content
+                    && let Some(Param::Static(Value::Text(file))) = params.get("file")
+                    && !file.is_empty()
+                {
+                    media_reads.insert(file.clone());
+                }
+            }
+        }
+
+        let (active_audio_tracks, retained_audio_voices, pruned_audio_voices) =
+            if let Ok((program, _)) = self.heard() {
+                let (pruned_prog, retained, pruned) =
+                    program.window(window.from, window.to, audio_margin_samples);
+                let from_s = kerf_audio::sample_of(window.from);
+                let to_s = kerf_audio::sample_of(window.to).max(from_s);
+                for (path, _, _) in program.reads(from_s, to_s, audio_margin_samples.max(0)) {
+                    media_reads.insert(path.to_owned());
+                }
+                let tracks = pruned_prog
+                    .active_tracks()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                (tracks, retained, pruned)
+            } else {
+                (Vec::new(), 0, 0)
+            };
+
+        Ok(CausalSliceReport {
+            window,
+            active_video_clips,
+            active_audio_tracks,
+            retained_audio_voices,
+            pruned_audio_voices,
+            physics_horizon: has_causal_physics.then_some(window.to),
+            media_reads: media_reads.into_iter().collect(),
+        })
+    }
+}
+
+/// Bounded 4D spacetime evaluation window `[from, to)` on a [`CompiledWorldsheet`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpacetimeWindow {
+    pub from: Time,
+    pub to: Time,
+}
+
+impl SpacetimeWindow {
+    pub fn new(from: Time, to: Time) -> Self {
+        let from = from.max(Time::ZERO);
+        let to = to.max(from);
+        Self { from, to }
+    }
+}
+
+/// Causal Domain-of-Dependence (DoD) / Region-of-Interest (RoI) analysis for evaluating a
+/// [`SpacetimeWindow`] without integrating future physics or mixing out-of-window audio voices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CausalSliceReport {
+    pub window: SpacetimeWindow,
+    /// Video clip ids whose span overlaps `[from, to)` (closed under parent transforms).
+    pub active_video_clips: Vec<String>,
+    /// Audio track ids that retain at least one audible voice inside the pruned window.
+    pub active_audio_tracks: Vec<String>,
+    /// Number of audio voices retained in the pruned audio [`kerf_audio::Program`].
+    pub retained_audio_voices: usize,
+    /// Number of audio voices outside the causal window that were pruned.
+    pub pruned_audio_voices: usize,
+    /// Forward-simulation causal horizon (`Some(window.to)`) when any stateful physics clip
+    /// starts strictly before `window.to`; `None` when no stateful physics needs integration.
+    pub physics_horizon: Option<Time>,
+    /// Deduplicated media paths required inside `[from, to)` across picture and sound.
+    pub media_reads: Vec<String>,
+}
+
+fn is_stateful_physics_clip(clip: &kerf_model::Clip) -> bool {
+    use kerf_model::{Content, Param, Value};
+    match &clip.content {
+        Content::Generator { params, .. } => matches!(
+            params.get("physics").or_else(|| clip.props.get("physics")),
+            Some(Param::Static(Value::Enum(kind) | Value::Text(kind)))
+                if matches!(kind.as_str(), "dynamic" | "cloth")
+        ),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -424,5 +594,88 @@ sequence main rate=24 size=320x180 audio=48000
             "VBD cloth should deform under gravity, got {:?}",
             readings[1]
         );
+    }
+
+    #[test]
+    fn causal_slice_prunes_out_of_window_voices_bit_identically_and_bounds_physics_horizon() {
+        let src = r#"kerf 1
+
+sequence main rate=24 size=320x180 audio=48000
+  track v1 video
+    clip intro gen=solid@1 at=0s dur=1s
+      set color=#112233
+    clip middle gen=solid@1 at=2s dur=1s
+      set color=#445566
+  track v2 video
+    clip late_ball gen=mesh@1 at=3s dur=1s
+      set kind=ball
+      set physics=dynamic
+      set y=-0.3
+  track a1 audio
+    clip early_sfx gen=audio.sfx@1 at=0s dur=1s
+      set kind=riser
+      set gain=0.6
+    clip mid_sfx gen=audio.sfx@1 at=2s dur=1s
+      set kind=whoosh
+      set gain=0.7
+    clip late_sfx gen=audio.sfx@1 at=4s dur=1s
+      set kind=riser
+      set gain=0.6
+"#;
+        let project = kerf_lang::parse_document(src, Catalog::builtin())
+            .expect("parse causal slice project")
+            .project;
+        let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+            .expect("compile worldsheet");
+
+        // Window [2s, 3s): precedes late_ball (which starts at 3s), overlaps only middle + mid_sfx.
+        let win_mid = SpacetimeWindow::new(
+            Time::from_seconds(2.0).unwrap(),
+            Time::from_seconds(3.0).unwrap(),
+        );
+        let report = ws.causal_slice(win_mid, 0).expect("causal_slice");
+        assert_eq!(report.active_video_clips, vec!["middle".to_owned()]);
+        assert_eq!(report.active_audio_tracks, vec!["a1".to_owned()]);
+        assert_eq!(report.retained_audio_voices, 1);
+        assert_eq!(report.pruned_audio_voices, 2);
+        assert_eq!(
+            report.physics_horizon, None,
+            "dynamic ball starts at 3s >= window.to, so [2s, 3s) requires zero physics integration"
+        );
+
+        // Mixing the pruned program over [2s, 3s) must match the full program bit-for-bit.
+        let full_prog = ws.sound().expect("full sound");
+        let (pruned_prog, retained, pruned) =
+            ws.sound_in_window(win_mid, 0).expect("sound_in_window");
+        assert_eq!((retained, pruned), (1, 2));
+
+        let start_sample = kerf_audio::sample_of(win_mid.from);
+        let frames = (kerf_audio::sample_of(win_mid.to) - start_sample) as usize;
+        let full_pcm = full_prog.render(Arc::new(SilentLibrary), start_sample, frames);
+        let pruned_pcm = pruned_prog.render(Arc::new(SilentLibrary), start_sample, frames);
+        assert_eq!(
+            full_pcm, pruned_pcm,
+            "causally pruned audio program must mix bit-identically over the window"
+        );
+        let peak = pruned_pcm
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak > 1e-3,
+            "expected audible whoosh in [2s, 3s), peak={peak}"
+        );
+
+        // Window [3s, 4s): overlaps late_ball -> physics_horizon must bound at Some(4s).
+        let win_late = SpacetimeWindow::new(
+            Time::from_seconds(3.0).unwrap(),
+            Time::from_seconds(4.0).unwrap(),
+        );
+        let late_report = ws.causal_slice(win_late, 0).expect("late causal_slice");
+        assert_eq!(late_report.physics_horizon, Some(win_late.to));
+        assert_eq!(late_report.active_video_clips, vec!["late_ball".to_owned()]);
+        assert_eq!(late_report.retained_audio_voices, 0);
+        assert_eq!(late_report.pruned_audio_voices, 3);
     }
 }

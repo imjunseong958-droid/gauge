@@ -14,7 +14,10 @@
 use crate::atlas::{extract_fingerprint, AcousticFingerprint};
 use crate::foley::encode_wav_stereo_48k;
 use crate::midi::{MidiClip, TempoMap};
-use crate::plugin::{instantiate_builtin, KerfPatch, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES};
+use crate::plugin::{
+    instantiate_builtin, KerfPatch, PluginDescriptor, PluginInstance, PluginMidiEvent,
+    PluginParamInfo, DEFAULT_PLUGIN_BLOCK_FRAMES,
+};
 use crate::plugin_bridge::{resolve_plugin_host_cmd, PluginWorkerPool};
 use crate::sfx::{decode_wav_pcm16_stereo, SfxEvent};
 use crate::source::{Decoded, Library, Reader};
@@ -29,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 /// One MIDI clip placed at `start_beat` on an instrument track.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -814,6 +819,291 @@ pub fn load_daw_plugin(
     Ok(inst)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PreparedPluginKey {
+    plugin_id: String,
+    patch_path: Option<PathBuf>,
+    /// `(file_len, modified_unix_nanos)` so edits to a `.kerfpatch` invalidate pooled instances.
+    patch_stamp: Option<(u64, u128)>,
+    params_bits: Option<Vec<u32>>,
+    macro_deltas_bits: Vec<u32>,
+    host_cmd: Option<Vec<String>>,
+}
+
+struct PreparedEntry {
+    instance: Box<dyn PluginInstance>,
+    base_params: Vec<f32>,
+}
+
+struct PreparedPoolInner {
+    max_per_key: usize,
+    idle: Mutex<HashMap<PreparedPluginKey, Vec<PreparedEntry>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// Process-wide (or scoped) warm pool of pre-configured [`PluginInstance`] objects.
+///
+/// Unlike [`PluginWorkerPool`] (which only pools raw subprocesses), [`PreparedPluginPool`] caches
+/// fully prepared instances *after* `.kerfpatch` chunk restoration, static parameter overrides,
+/// and expensive Stiff Macro perturbation extraction (`extract_stiff_macros`). Each entry captures
+/// its prepared parameter vector (`base_params`) and restores it alongside `reset()` upon return,
+/// giving $O(1)$ warm checkout across playhead scrubs and re-renders while preserving bit-exact
+/// determinism even after runtime MIDI `ParamAutomation`.
+#[derive(Clone)]
+pub struct PreparedPluginPool {
+    inner: Arc<PreparedPoolInner>,
+}
+
+impl PreparedPluginPool {
+    pub fn new(max_per_key: usize) -> Self {
+        Self {
+            inner: Arc::new(PreparedPoolInner {
+                max_per_key: max_per_key.clamp(1, 16),
+                idle: Mutex::new(HashMap::new()),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Process-wide default warm prepared-plugin pool (up to 4 warm instances per configuration).
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<PreparedPluginPool> = OnceLock::new();
+        GLOBAL.get_or_init(|| Self::new(4))
+    }
+
+    /// Cumulative `(hits, misses)` served by this pool.
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.inner.hits.load(Ordering::Relaxed),
+            self.inner.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Number of warm prepared instances currently idle in this pool.
+    pub fn idle_count(&self) -> usize {
+        let guard = self
+            .inner
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.values().map(Vec::len).sum()
+    }
+
+    /// Drop all idle pooled instances.
+    pub fn clear(&self) {
+        let mut guard = self
+            .inner
+            .idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+
+    /// Check out a warm prepared plugin matching `(plugin_id, patch_path, params, macro_deltas,
+    /// host_cmd)` or build and prepare a new one on cache miss.
+    pub fn checkout(
+        &self,
+        plugin_id: &str,
+        patch_path: Option<&str>,
+        params: Option<&[f32]>,
+        macro_deltas: &[f32],
+        host_cmd: Option<&[String]>,
+        base_dir: &Path,
+    ) -> Result<PreparedPluginInstance, String> {
+        let resolved_patch = patch_path.map(|p| resolve_path(base_dir, p));
+        let patch_stamp = resolved_patch.as_deref().and_then(file_stamp);
+        let effective_host = resolve_plugin_host_cmd(host_cmd);
+        let key = PreparedPluginKey {
+            plugin_id: plugin_id.to_owned(),
+            patch_path: resolved_patch,
+            patch_stamp,
+            params_bits: params.map(|vals| vals.iter().map(|v| v.to_bits()).collect()),
+            macro_deltas_bits: macro_deltas.iter().map(|v| v.to_bits()).collect(),
+            host_cmd: effective_host,
+        };
+
+        let maybe_warm = {
+            let mut guard = self
+                .inner
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get_mut(&key).and_then(Vec::pop)
+        };
+
+        let entry = if let Some(mut warm) = maybe_warm {
+            self.inner.hits.fetch_add(1, Ordering::Relaxed);
+            warm.instance.set_all_params(&warm.base_params);
+            warm.instance.reset();
+            warm
+        } else {
+            self.inner.misses.fetch_add(1, Ordering::Relaxed);
+            let mut inst = load_daw_plugin(plugin_id, patch_path, params, host_cmd, base_dir)?;
+            if !macro_deltas.is_empty() {
+                let basis =
+                    crate::atlas::extract_stiff_macros(inst.as_mut(), macro_deltas.len(), 0.08);
+                crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, macro_deltas);
+            }
+            let base_params = inst.all_params();
+            inst.reset();
+            PreparedEntry {
+                instance: inst,
+                base_params,
+            }
+        };
+
+        Ok(PreparedPluginInstance {
+            pool: Arc::clone(&self.inner),
+            key,
+            entry: Some(entry),
+            dirty_chunk: false,
+        })
+    }
+}
+
+/// RAII handle wrapping a prepared [`PluginInstance`] checked out from [`PreparedPluginPool`].
+///
+/// Restores `base_params` and calls `reset()` before returning the instance to the pool on drop
+/// (or evicts it if `set_state_chunk` mutated opaque binary plugin state).
+pub struct PreparedPluginInstance {
+    pool: Arc<PreparedPoolInner>,
+    key: PreparedPluginKey,
+    entry: Option<PreparedEntry>,
+    dirty_chunk: bool,
+}
+
+impl Drop for PreparedPluginInstance {
+    fn drop(&mut self) {
+        if self.dirty_chunk {
+            return;
+        }
+        if let Some(mut entry) = self.entry.take() {
+            entry.instance.set_all_params(&entry.base_params);
+            entry.instance.reset();
+            let mut guard = self
+                .pool
+                .idle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slot = guard.entry(self.key.clone()).or_default();
+            if slot.len() < self.pool.max_per_key {
+                slot.push(entry);
+            }
+        }
+    }
+}
+
+impl PluginInstance for PreparedPluginInstance {
+    fn descriptor(&self) -> &PluginDescriptor {
+        self.entry
+            .as_ref()
+            .expect("active prepared plugin")
+            .instance
+            .descriptor()
+    }
+
+    fn param_count(&self) -> usize {
+        self.entry
+            .as_ref()
+            .expect("active prepared plugin")
+            .instance
+            .param_count()
+    }
+
+    fn param_info(&self, index: usize) -> Option<&PluginParamInfo> {
+        self.entry
+            .as_ref()
+            .expect("active prepared plugin")
+            .instance
+            .param_info(index)
+    }
+
+    fn get_param(&self, index: usize) -> f32 {
+        self.entry
+            .as_ref()
+            .expect("active prepared plugin")
+            .instance
+            .get_param(index)
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        self.entry
+            .as_mut()
+            .expect("active prepared plugin")
+            .instance
+            .set_param(index, value);
+    }
+
+    fn all_params(&self) -> Vec<f32> {
+        self.entry
+            .as_ref()
+            .expect("active prepared plugin")
+            .instance
+            .all_params()
+    }
+
+    fn set_all_params(&mut self, values: &[f32]) {
+        self.entry
+            .as_mut()
+            .expect("active prepared plugin")
+            .instance
+            .set_all_params(values);
+    }
+
+    fn latency_samples(&self) -> usize {
+        self.entry
+            .as_ref()
+            .expect("active prepared plugin")
+            .instance
+            .latency_samples()
+    }
+
+    fn reset(&mut self) {
+        self.entry
+            .as_mut()
+            .expect("active prepared plugin")
+            .instance
+            .reset();
+    }
+
+    fn get_state_chunk(&self) -> Vec<u8> {
+        self.entry
+            .as_ref()
+            .expect("active prepared plugin")
+            .instance
+            .get_state_chunk()
+    }
+
+    fn set_state_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        self.dirty_chunk = true;
+        self.entry
+            .as_mut()
+            .expect("active prepared plugin")
+            .instance
+            .set_state_chunk(chunk)
+    }
+
+    fn process(&mut self, events: &[PluginMidiEvent], audio_inout: &mut [f32]) {
+        self.entry
+            .as_mut()
+            .expect("active prepared plugin")
+            .instance
+            .process(events, audio_inout);
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime))
+}
+
 fn sfx_event_end_sec(ev: &SfxEvent) -> f64 {
     match *ev {
         SfxEvent::Fire {
@@ -1057,6 +1347,142 @@ mod tests {
         assert!(!solo_mix.tracks[0].audible);
         assert!(solo_mix.tracks[1].audible);
         assert!(!solo_mix.tracks[2].audible);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_plugin_pool_reuses_warm_stiff_macro_instances_and_restores_params_deterministically(
+    ) {
+        use crate::midi::ScheduledMidiKind;
+
+        let dir = std::env::temp_dir().join(format!("kerf_pool_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        let pool = PreparedPluginPool::new(2);
+        let base_params = [0.45f32, 0.35, 0.6, 0.25, 0.5, 0.7];
+        let macro_deltas = [0.25f32, -0.15];
+
+        let events = vec![
+            PluginMidiEvent {
+                sample_offset: 0,
+                kind: ScheduledMidiKind::NoteOn {
+                    channel: 0,
+                    pitch: 60,
+                    velocity: 100,
+                },
+            },
+            PluginMidiEvent {
+                sample_offset: 256,
+                kind: ScheduledMidiKind::NoteOff {
+                    channel: 0,
+                    pitch: 60,
+                },
+            },
+        ];
+
+        // 1. Cold checkout (miss): runs Stiff Macro extraction + captures base_params.
+        let (pcm_first, prepared_params) = {
+            let mut inst = pool
+                .checkout(
+                    "builtin.felt_piano",
+                    None,
+                    Some(&base_params),
+                    &macro_deltas,
+                    None,
+                    &dir,
+                )
+                .expect("cold checkout");
+            assert_eq!(pool.stats(), (0, 1));
+            let captured = inst.all_params();
+            let mut buf = vec![0.0f32; 512 * CHANNELS];
+            inst.process(&events, &mut buf);
+            // Simulate runtime MIDI ParamAutomation mutating parameters mid-render.
+            inst.set_param(0, 0.99);
+            if inst.param_count() > 1 {
+                inst.set_param(1, 0.01);
+            }
+            (buf, captured)
+        };
+        assert_eq!(pool.idle_count(), 1);
+
+        // 2. Warm checkout (hit): restores base_params + resets DSP state -> bit-identical PCM.
+        let pcm_second = {
+            let mut inst = pool
+                .checkout(
+                    "builtin.felt_piano",
+                    None,
+                    Some(&base_params),
+                    &macro_deltas,
+                    None,
+                    &dir,
+                )
+                .expect("warm checkout");
+            assert_eq!(pool.stats(), (1, 1));
+            assert_eq!(
+                inst.all_params(),
+                prepared_params,
+                "warm pooled plugin must restore exact pre-automation parameters"
+            );
+            let mut buf = vec![0.0f32; 512 * CHANNELS];
+            inst.process(&events, &mut buf);
+            buf
+        };
+        assert_eq!(
+            pcm_first, pcm_second,
+            "warm pooled checkout must produce bit-identical PCM"
+        );
+        let peak = pcm_second
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        assert!(peak > 1e-4, "expected audible synth output, peak={peak}");
+
+        // 3. Patch file edits invalidate the pool key via (len, mtime) stamp.
+        let patch_path = dir.join("custom.kerfpatch");
+        let mut raw_inst = instantiate_builtin("builtin.felt_piano").expect("felt_piano");
+        raw_inst.set_param(0, 0.2);
+        let patch_v1 = KerfPatch::snap(raw_inst.as_ref(), "test_v1", "test_patch", Vec::new());
+        fs::write(&patch_path, serde_json::to_string(&patch_v1).unwrap()).expect("write patch v1");
+        {
+            let inst = pool
+                .checkout(
+                    "builtin.felt_piano",
+                    Some("custom.kerfpatch"),
+                    None,
+                    &[],
+                    None,
+                    &dir,
+                )
+                .expect("patch v1 checkout");
+            assert_eq!(pool.stats(), (1, 2));
+            assert!((inst.get_param(0) - 0.2).abs() < 1e-5);
+        }
+        // Rewrite with different length so file_stamp changes deterministically even within 1ms.
+        raw_inst.set_param(0, 0.8);
+        let patch_v2 = KerfPatch::snap(
+            raw_inst.as_ref(),
+            "test_v2",
+            "test_patch_updated_with_extra_bytes",
+            Vec::new(),
+        );
+        fs::write(&patch_path, serde_json::to_string(&patch_v2).unwrap()).expect("write patch v2");
+        {
+            let inst = pool
+                .checkout(
+                    "builtin.felt_piano",
+                    Some("custom.kerfpatch"),
+                    None,
+                    &[],
+                    None,
+                    &dir,
+                )
+                .expect("patch v2 checkout");
+            assert_eq!(pool.stats(), (1, 3), "modified .kerfpatch must miss pool");
+            assert!((inst.get_param(0) - 0.8).abs() < 1e-5);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

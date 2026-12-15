@@ -1274,6 +1274,7 @@ struct SubstepScratch {
     cached_valid: Vec<bool>,
     dyn_pairs: Vec<(usize, usize)>,
     static_pairs: Vec<(usize, usize)>,
+    substep_impulses: Vec<crate::arena::ArenaImpulseEvent>,
 }
 
 /// Build canonically ordered dynamic-dynamic and dynamic-static candidate pairs via 3D AABB
@@ -2018,6 +2019,7 @@ fn step_substep<S: SimScalar>(
 
     // Build broadphase pairs ONCE for this substep with conservative dynamic AABB padding.
     build_substep_broadphase(bodies, &prev_trans_f64, t_sub_flicks, scratch, 1.0);
+    scratch.substep_impulses.clear();
 
     // 2 & 3. XPBD constraint and multi-contact non-penetration positional projection.
     // Accumulate normal Lagrange multipliers `lambda_n` per contact slot so Step 5's
@@ -2140,10 +2142,14 @@ fn step_substep<S: SimScalar>(
         let jn_cone = jn_rest + lambda_n.scale_f64(inv_h);
         let vt_vec = sub(v_rel, scale(contact.normal, vn));
         let vt_sq = dot(vt_vec, vt_vec);
+        let mut slip_speed_val = 0.0f64;
+        let mut mu_val = 0.0f64;
         if vt_sq.val() > 1e-18 && jn_cone.val() > 0.0 {
             let vt_len = vt_sq.sqrt();
+            slip_speed_val = vt_len.val();
             let t_dir = scale(vt_vec, S::ONE / vt_len);
             let mu = (bodies[ia].friction * bodies[ib].friction).sqrt();
+            mu_val = mu;
             let denom_t = S::from_f64(wa + wb)
                 + rotational_term(&bodies[ia], ra, t_dir)
                 + rotational_term(&bodies[ib], rb, t_dir);
@@ -2154,6 +2160,38 @@ fn step_substep<S: SimScalar>(
             bodies[ib].v = sub(bodies[ib].v, scale_f64(imp_t, wb));
             apply_angular_impulse(&mut bodies[ia], ra, imp_t);
             apply_angular_impulse(&mut bodies[ib], rb, scale_f64(imp_t, -1.0));
+        }
+
+        // Stream true solver impulses directly for Modal Foley & telemetry (zero re-simulation).
+        let jn_total = jn_cone.val();
+        if jn_total > 1e-4 && jn_total.is_finite() && (wa > 0.0 || wb > 0.0) {
+            if vn_pre.val() < -bounce_thresh {
+                scratch
+                    .substep_impulses
+                    .push(crate::arena::ArenaImpulseEvent {
+                        time_sec: 0.0,
+                        pos: val3(contact.point),
+                        normal: val3(contact.normal),
+                        impulse_ns: jn_total,
+                        body_a: ia as u32,
+                        body_b: ib as u32,
+                        material_tag: 0,
+                        kind: crate::arena::ArenaEventKind::RigidContact,
+                    });
+            } else if slip_speed_val > 0.12 && mu_val > 0.02 {
+                scratch
+                    .substep_impulses
+                    .push(crate::arena::ArenaImpulseEvent {
+                        time_sec: 0.0,
+                        pos: val3(contact.point),
+                        normal: val3(vt_vec),
+                        impulse_ns: jn_total,
+                        body_a: ia as u32,
+                        body_b: ib as u32,
+                        material_tag: 0,
+                        kind: crate::arena::ArenaEventKind::FrictionSlip,
+                    });
+            }
         }
     }
 }
@@ -2169,6 +2207,7 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
     let mut dyn_bodies: Vec<DynBody<'_, f64>> =
         state.bodies.iter().map(DynBody::from_rigid_body).collect();
     let mut scratch = SubstepScratch::default();
+    state.contact_impulses.clear();
 
     for sub_idx in 0..substeps {
         let t_sub_prev = t_start + f64::from(sub_idx) * h;
@@ -2184,6 +2223,11 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
             t_sub_flicks,
             &mut scratch,
         );
+        for ev in &scratch.substep_impulses {
+            let mut stamped = *ev;
+            stamped.time_sec = t_sub_now;
+            state.contact_impulses.push(stamped);
+        }
 
         // 6. Step deterministic particle field if present.
         if let Some(pf) = &spec.particles {
@@ -2357,6 +2401,7 @@ pub fn interpolate_state(a: &WorldState, b: &WorldState, alpha: f64) -> WorldSta
         bodies,
         particles,
         next_particle_id: b.next_particle_id,
+        contact_impulses: Vec::new(),
     }
 }
 
@@ -2579,6 +2624,7 @@ mod tests {
                 },
             ],
             next_particle_id: 6,
+            contact_impulses: Vec::new(),
         };
         let state_b = WorldState {
             step: 1,
@@ -2601,6 +2647,7 @@ mod tests {
                 },
             ],
             next_particle_id: 8,
+            contact_impulses: Vec::new(),
         };
         let mid = interpolate_state(&state_a, &state_b, 0.5);
         assert_eq!(mid.particles.len(), 2);

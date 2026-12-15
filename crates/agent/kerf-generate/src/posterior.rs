@@ -17,8 +17,8 @@ use crate::endpoint::{agent, refused, KEY_ENV};
 use crate::settings::{Protocol, Settings};
 use crate::Generator;
 use kerf_generate_api::kpb2::{
-    self, decode_responses, verify_posterior_consistency, Container, FrameEncoder, FrameRequest,
-    FrameResponse, Kind, Kpb2Manifest, PacketData, PacketTensor, TensorOut,
+    self, decode_responses, verify_posterior_consistency_with_policy, Container, FrameEncoder,
+    FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketData, PacketTensor, TensorOut,
 };
 use kerf_generate_api::posterior::{
     f16_from_f32, path, Camera, Capabilities, Clock, Continuity, Dtype, Intrinsics, Mode, Pose,
@@ -757,10 +757,17 @@ pub fn probe(client: &PosteriorClient, options: &ProbeOptions) -> Result<ProbeRe
                 .tensor("hdr_linear_rgb")
                 .and_then(PacketTensor::bytes)
                 .ok_or_else(|| format!("frame {} came back with no hdr_linear_rgb", sent.seq_id))?;
-            let observed = verify_posterior_consistency(
+            let aniso = sent
+                .tensors
+                .iter()
+                .find(|t| t.name == "anisotropy")
+                .and_then(PacketTensor::to_floats);
+            let observed = verify_posterior_consistency_with_policy(
                 &footage_bytes,
                 &precision,
+                aniso.as_deref(),
                 options.min_precision,
+                sent.stream_c.policy.use_metric_nyquist_gating,
                 rgb,
             )
             .map_err(|why| format!("frame {}: {why}", sent.seq_id))?;
@@ -834,13 +841,24 @@ pub fn probe(client: &PosteriorClient, options: &ProbeOptions) -> Result<ProbeRe
         .ok_or("the file came back with no hdr_linear_rgb")?;
     let frame_bytes = pixels * 6;
     let mut kept = 0;
-    for frame in 0..options.frames as usize {
+    for (frame, sent) in frames.iter().enumerate().take(options.frames as usize) {
         let made = rgb
             .get(frame * frame_bytes..(frame + 1) * frame_bytes)
             .ok_or("the file came back with fewer frames than it was sent")?;
-        kept +=
-            verify_posterior_consistency(&footage_bytes, &precision, options.min_precision, made)
-                .map_err(|why| format!("frame {frame} of the file: {why}"))?;
+        let aniso = sent
+            .tensors
+            .iter()
+            .find(|t| t.name == "anisotropy")
+            .and_then(PacketTensor::to_floats);
+        kept += verify_posterior_consistency_with_policy(
+            &footage_bytes,
+            &precision,
+            aniso.as_deref(),
+            options.min_precision,
+            sent.stream_c.policy.use_metric_nyquist_gating,
+            made,
+        )
+        .map_err(|why| format!("frame {frame} of the file: {why}"))?;
     }
     let batch = json!({
         "bytes_sent": file.len(),

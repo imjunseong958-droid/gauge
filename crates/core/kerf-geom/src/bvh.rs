@@ -32,7 +32,7 @@ pub struct RayHit {
     pub bary: [f64; 3],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct BvhTri {
     tri_index: u32,
     p0: [f64; 3],
@@ -43,7 +43,7 @@ struct BvhTri {
     centroid: [f64; 3],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct BvhNode {
     min: [f64; 3],
     max: [f64; 3],
@@ -53,12 +53,33 @@ struct BvhNode {
     skip: usize,
 }
 
+/// Compact 32-byte GPU-ready stackless BVH node matching WebGPU / OpenCL `vec4` alignment.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuBvhNode {
+    pub aabb_min: [f32; 3],
+    /// For leaves (`count > 0`): start index in the reordered triangle array.
+    /// For internal nodes (`count == 0`): left child node index (`idx + 1`).
+    pub left_or_start: u32,
+    pub aabb_max: [f32; 3],
+    /// High bit 0 (`count > 0`): leaf triangle count in bits `[0..31]`, skip is `idx + 1`.
+    /// High bit 1 (`skip_flag`): pre-order skip index encoded as `0x8000_0000 | skip`.
+    pub skip_or_count: u32,
+}
+
 /// Flat stackless pre-order AABB bounding volume hierarchy over a triangle mesh.
-#[derive(Clone, Debug, Default)]
+///
+/// Uses Karras (2012) 30-bit Morton Z-curve LBVH construction for $O(N \log N)$ build and
+/// reverse-preorder bottom-up $O(N)$ zero-allocation [`TriangleBvh::refit`] for deforming meshes.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TriangleBvh {
     tris: Vec<BvhTri>,
     nodes: Vec<BvhNode>,
 }
+
+/// Canonical unified Linear BVH shared across physics broadphase, optical AOV rendering, LiDAR,
+/// and 4D acoustics.
+pub type UnifiedLBVH = TriangleBvh;
 
 #[inline]
 fn finite3(v: [f64; 3]) -> bool {
@@ -283,6 +304,23 @@ fn safe_inv_dir(dir: [f64; 3]) -> [Option<f64>; 3] {
     })
 }
 
+#[inline]
+fn expand_bits_10(mut v: u32) -> u32 {
+    v = (v.wrapping_mul(0x0001_0001)) & 0xFF00_00FF;
+    v = (v.wrapping_mul(0x0000_0101)) & 0x0F00_F00F;
+    v = (v.wrapping_mul(0x0000_0011)) & 0xC30C_30C3;
+    v = (v.wrapping_mul(0x0000_0005)) & 0x4924_9249;
+    v
+}
+
+#[inline]
+fn morton3d_30(nx: f64, ny: f64, nz: f64) -> u32 {
+    let x = (nx.clamp(0.0, 1.0) * 1023.0).min(1023.0) as u32;
+    let y = (ny.clamp(0.0, 1.0) * 1023.0).min(1023.0) as u32;
+    let z = (nz.clamp(0.0, 1.0) * 1023.0).min(1023.0) as u32;
+    (expand_bits_10(x) << 2) | (expand_bits_10(y) << 1) | expand_bits_10(z)
+}
+
 impl TriangleBvh {
     /// Build a stackless pre-order AABB BVH over `positions` and `triangles`.
     ///
@@ -344,13 +382,112 @@ impl TriangleBvh {
         if tris.is_empty() {
             return Self::default();
         }
-        let est_nodes = (tris.len() / LEAF_CAPACITY.max(1)) * 2 + 4;
-        let mut nodes = Vec::with_capacity(est_nodes);
+        Self::build_from_tris(tris)
+    }
+
+    /// Alias of [`Self::build`] emphasizing the Karras (2012) Morton-code Linear BVH path.
+    #[inline]
+    pub fn build_lbvh(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> Self {
+        Self::build(positions, triangles)
+    }
+
+    fn build_from_tris(mut tris: Vec<BvhTri>) -> Self {
         let len = tris.len();
+        let est_nodes = (len / LEAF_CAPACITY.max(1)) * 2 + 4;
+        let mut nodes = Vec::with_capacity(est_nodes);
+
+        // Compute global centroid bounds for 30-bit Morton quantization.
+        let mut cmin = [f64::INFINITY; 3];
+        let mut cmax = [f64::NEG_INFINITY; 3];
+        for t in &tris {
+            for a in 0..3 {
+                cmin[a] = cmin[a].min(t.centroid[a]);
+                cmax[a] = cmax[a].max(t.centroid[a]);
+            }
+        }
+        let span = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+        if len > LEAF_CAPACITY && finite3(span) {
+            let inv_span = [
+                if span[0] > 0.0 { 1.0 / span[0] } else { 0.0 },
+                if span[1] > 0.0 { 1.0 / span[1] } else { 0.0 },
+                if span[2] > 0.0 { 1.0 / span[2] } else { 0.0 },
+            ];
+            let mut keyed: Vec<(u64, BvhTri)> = tris
+                .into_iter()
+                .map(|t| {
+                    let nx = ((t.centroid[0] - cmin[0]) * inv_span[0]).clamp(0.0, 1.0);
+                    let ny = ((t.centroid[1] - cmin[1]) * inv_span[1]).clamp(0.0, 1.0);
+                    let nz = ((t.centroid[2] - cmin[2]) * inv_span[2]).clamp(0.0, 1.0);
+                    let morton = morton3d_30(nx, ny, nz);
+                    let key = (u64::from(morton) << 32) | u64::from(t.tri_index);
+                    (key, t)
+                })
+                .collect();
+            keyed.sort_unstable_by_key(|(k, _)| *k);
+            let keys: Vec<u64> = keyed.iter().map(|(k, _)| *k).collect();
+            let sorted_tris: Vec<BvhTri> = keyed.into_iter().map(|(_, t)| t).collect();
+            Self::build_karras_subtree(&keys, 0, len, &mut nodes);
+            let mut bvh = Self {
+                tris: sorted_tris,
+                nodes,
+            };
+            bvh.refit_bounds_bottom_up();
+            return bvh;
+        }
+
         Self::build_node(&mut tris, 0, len, &mut nodes);
         Self { tris, nodes }
     }
 
+    /// Karras (2012) binary radix tree split over strictly increasing 64-bit `(morton30 << 32) | id`
+    /// keys, emitted directly in cache-friendly pre-order with skip links.
+    fn build_karras_subtree(keys: &[u64], start: usize, end: usize, nodes: &mut Vec<BvhNode>) {
+        let own = nodes.len();
+        let count = end - start;
+        nodes.push(BvhNode {
+            min: [f64::INFINITY; 3],
+            max: [f64::NEG_INFINITY; 3],
+            leaf: Some((start, end)),
+            skip: 0,
+        });
+        if count > LEAF_CAPACITY {
+            let first_code = keys[start];
+            let last_code = keys[end - 1];
+            let mid = if first_code == last_code {
+                start + count / 2
+            } else {
+                let common_prefix = (first_code ^ last_code).leading_zeros();
+                let mut split = start;
+                let mut step = count;
+                loop {
+                    step = (step + 1) >> 1;
+                    let new_split = split + step;
+                    if new_split < end - 1 {
+                        let split_prefix = (first_code ^ keys[new_split]).leading_zeros();
+                        if split_prefix > common_prefix {
+                            split = new_split;
+                        }
+                    }
+                    if step <= 1 {
+                        break;
+                    }
+                }
+                split + 1
+            };
+            Self::build_karras_subtree(keys, start, mid, nodes);
+            Self::build_karras_subtree(keys, mid, end, nodes);
+            if let Some(node) = nodes.get_mut(own) {
+                node.leaf = None;
+            }
+        }
+        let after = nodes.len();
+        if let Some(node) = nodes.get_mut(own) {
+            node.skip = after;
+        }
+    }
+
+    /// Fallback median-split builder for extreme near-`f64::MAX` coordinates whose centroid span
+    /// overflows `f64`.
     fn build_node(tris: &mut [BvhTri], start: usize, end: usize, nodes: &mut Vec<BvhNode>) {
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
@@ -401,6 +538,162 @@ impl TriangleBvh {
         if let Some(node) = nodes.get_mut(own) {
             node.skip = after;
         }
+    }
+
+    /// Recompute all node AABBs bottom-up in $O(N)$ with zero heap allocation using reverse
+    /// pre-order traversal (`left = idx + 1`, `right = nodes[idx + 1].skip`).
+    fn refit_bounds_bottom_up(&mut self) {
+        for idx in (0..self.nodes.len()).rev() {
+            if let Some((start, end)) = self.nodes[idx].leaf {
+                let mut min = [f64::INFINITY; 3];
+                let mut max = [f64::NEG_INFINITY; 3];
+                for t in &self.tris[start..end] {
+                    for a in 0..3 {
+                        min[a] = min[a].min(t.min[a]);
+                        max[a] = max[a].max(t.max[a]);
+                    }
+                }
+                self.nodes[idx].min = min;
+                self.nodes[idx].max = max;
+            } else {
+                let left = idx + 1;
+                let right = self.nodes[left].skip;
+                let (lmin, lmax) = (self.nodes[left].min, self.nodes[left].max);
+                let (rmin, rmax) = (self.nodes[right].min, self.nodes[right].max);
+                self.nodes[idx].min = [
+                    lmin[0].min(rmin[0]),
+                    lmin[1].min(rmin[1]),
+                    lmin[2].min(rmin[2]),
+                ];
+                self.nodes[idx].max = [
+                    lmax[0].max(rmax[0]),
+                    lmax[1].max(rmax[1]),
+                    lmax[2].max(rmax[2]),
+                ];
+            }
+        }
+    }
+
+    /// Fast $O(N)$ zero-allocation in-place BVH refit for deforming meshes (skinned characters,
+    /// cloth, MPM isosurfaces) whose triangle topology is unchanged.
+    ///
+    /// Returns `false` if any triangle index is out of bounds or non-finite, leaving the caller
+    /// free to invoke a full [`Self::build`].
+    pub fn refit(&mut self, positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> bool {
+        if self.nodes.is_empty() {
+            return triangles.is_empty();
+        }
+        for tri in &mut self.tris {
+            let Some(&[i0, i1, i2]) = triangles.get(tri.tri_index as usize) else {
+                return false;
+            };
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                positions.get(i0 as usize),
+                positions.get(i1 as usize),
+                positions.get(i2 as usize),
+            ) else {
+                return false;
+            };
+            if !(finite3(p0) && finite3(p1) && finite3(p2)) {
+                return false;
+            }
+            let e1 = sub3(p1, p0);
+            let e2 = sub3(p2, p0);
+            if !(finite3(e1) && finite3(e2)) {
+                return false;
+            }
+            let raw_min = [0, 1, 2].map(|a| p0[a].min(p1[a]).min(p2[a]));
+            let raw_max = [0, 1, 2].map(|a| p0[a].max(p1[a]).max(p2[a]));
+            let mut min = [0.0f64; 3];
+            let mut max = [0.0f64; 3];
+            for a in 0..3 {
+                let half_span = 0.5 * raw_max[a] - 0.5 * raw_min[a];
+                let pad = (4.0 * BARY_EPS * half_span).max(0.0);
+                let lo = raw_min[a] - pad;
+                let hi = raw_max[a] + pad;
+                min[a] = if lo.is_finite() { lo } else { -f64::MAX };
+                max[a] = if hi.is_finite() { hi } else { f64::MAX };
+            }
+            let centroid = [0, 1, 2].map(|a| p0[a] + e1[a] / 3.0 + e2[a] / 3.0);
+            if !finite3(centroid) {
+                return false;
+            }
+            tri.p0 = p0;
+            tri.e1 = e1;
+            tri.e2 = e2;
+            tri.min = min;
+            tri.max = max;
+            tri.centroid = centroid;
+        }
+        self.refit_bounds_bottom_up();
+        true
+    }
+
+    /// Visit every original `tri_index` whose leaf AABB overlaps `[min, max]` in $O(\log T + k)$
+    /// time with zero heap allocation (stackless pre-order traversal).
+    pub fn query_aabb(&self, min: [f64; 3], max: [f64; 3], mut visit: impl FnMut(u32)) {
+        if self.nodes.is_empty() || !finite3(min) || !finite3(max) {
+            return;
+        }
+        let mut idx = 0usize;
+        while let Some(node) = self.nodes.get(idx) {
+            let overlaps = min[0] <= node.max[0]
+                && max[0] >= node.min[0]
+                && min[1] <= node.max[1]
+                && max[1] >= node.min[1]
+                && min[2] <= node.max[2]
+                && max[2] >= node.min[2];
+            if !overlaps {
+                idx = node.skip;
+                continue;
+            }
+            if let Some((start, end)) = node.leaf {
+                for tri in &self.tris[start..end] {
+                    if min[0] <= tri.max[0]
+                        && max[0] >= tri.min[0]
+                        && min[1] <= tri.max[1]
+                        && max[1] >= tri.min[1]
+                        && min[2] <= tri.max[2]
+                        && max[2] >= tri.min[2]
+                    {
+                        visit(tri.tri_index);
+                    }
+                }
+                idx = node.skip;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Export this stackless hierarchy into 32-byte `f32` GPU nodes plus the reordered original
+    /// triangle indices (`tri_order`) for WebGPU / OpenCL ray and contact traversal.
+    pub fn to_gpu_nodes(&self) -> (Vec<GpuBvhNode>, Vec<u32>) {
+        let gpu_nodes = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let aabb_min = [n.min[0] as f32, n.min[1] as f32, n.min[2] as f32];
+                let aabb_max = [n.max[0] as f32, n.max[1] as f32, n.max[2] as f32];
+                match n.leaf {
+                    Some((start, end)) => GpuBvhNode {
+                        aabb_min,
+                        left_or_start: start as u32,
+                        aabb_max,
+                        skip_or_count: ((end - start) as u32) & 0x7fff_ffff,
+                    },
+                    None => GpuBvhNode {
+                        aabb_min,
+                        left_or_start: (i + 1) as u32,
+                        aabb_max,
+                        skip_or_count: 0x8000_0000 | ((n.skip as u32) & 0x7fff_ffff),
+                    },
+                }
+            })
+            .collect();
+        let tri_order = self.tris.iter().map(|t| t.tri_index).collect();
+        (gpu_nodes, tri_order)
     }
 
     /// True if no valid triangles are stored in this BVH.
@@ -1060,6 +1353,76 @@ mod tests {
                     expect.is_some()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn unified_lbvh_refit_and_query_aabb_match_brute_force_after_deformation() {
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        let n = 6usize;
+        for iy in 0..=n {
+            for ix in 0..=n {
+                positions.push([ix as f64 * 0.25, iy as f64 * 0.25, 0.0]);
+            }
+        }
+        let s = n + 1;
+        for iy in 0..n {
+            for ix in 0..n {
+                let a = (iy * s + ix) as u32;
+                let b = a + 1;
+                let c = a + s as u32;
+                let d = c + 1;
+                triangles.push([a, b, c]);
+                triangles.push([b, d, c]);
+            }
+        }
+        let mut bvh = UnifiedLBVH::build_lbvh(&positions, &triangles);
+        let (gpu_nodes, tri_order) = bvh.to_gpu_nodes();
+        assert!(!gpu_nodes.is_empty());
+        assert_eq!(tri_order.len(), triangles.len());
+
+        // Deform all vertices by a non-uniform translation + Z-wave and refit in-place.
+        for p in &mut positions {
+            p[0] += 1.5;
+            p[2] = 0.3 * (p[0] * 2.0 + p[1]).sin();
+        }
+        assert!(bvh.refit(&positions, &triangles));
+
+        let qmin = [1.8, 0.2, -0.5];
+        let qmax = [2.4, 0.9, 0.5];
+        let mut got = Vec::new();
+        bvh.query_aabb(qmin, qmax, |ti| got.push(ti));
+        got.sort_unstable();
+
+        let mut expected = Vec::new();
+        for (ti, &[i0, i1, i2]) in triangles.iter().enumerate() {
+            let p0 = positions[i0 as usize];
+            let p1 = positions[i1 as usize];
+            let p2 = positions[i2 as usize];
+            let tmin = [0, 1, 2].map(|a| p0[a].min(p1[a]).min(p2[a]));
+            let tmax = [0, 1, 2].map(|a| p0[a].max(p1[a]).max(p2[a]));
+            if qmin[0] <= tmax[0]
+                && qmax[0] >= tmin[0]
+                && qmin[1] <= tmax[1]
+                && qmax[1] >= tmin[1]
+                && qmin[2] <= tmax[2]
+                && qmax[2] >= tmin[2]
+            {
+                expected.push(ti as u32);
+            }
+        }
+        assert_eq!(got, expected);
+
+        // Ray hits after refit must match brute-force on the deformed mesh.
+        for sample in 0..8 {
+            let ox = 1.6 + sample as f64 * 0.15;
+            let oy = 0.2 + sample as f64 * 0.12;
+            let orig = [ox, oy, 2.0];
+            let dir = [0.0, 0.0, -1.0];
+            let hit = bvh.first_hit(orig, dir, 1e-4, 10.0);
+            let brute = brute_first_hit(&positions, &triangles, orig, dir, 1e-4, 10.0);
+            assert_eq!(hit.map(|h| h.tri_index), brute.map(|h| h.tri_index));
         }
     }
 }

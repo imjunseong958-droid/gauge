@@ -1295,111 +1295,112 @@ pub(in crate::draw) fn build_sequence_physics(
     Some((PhysicsWorld { rigid, surfaces }, hasher.finish()))
 }
 
-/// Extract time-ordered 3D contact impulse and stick-slip friction [`kerf_audio::foley::FoleyEvent`]s
-/// directly from a sequence's rigid-body [`SequenceWorldSpec`] over `[0, duration]`.
-///
-/// Compares each dynamic body's linear velocity change across fixed 120 Hz physics ticks against
-/// expected free-fall acceleration (`gravity * dt`), emitting:
-/// - [`kerf_audio::foley::FoleyEvent::Impact`] whenever a sharp collision impulse exceeds threshold
-///   (with a short per-body refractory window to avoid resting micro-jitter spam), and
-/// - [`kerf_audio::foley::FoleyEvent::Friction`] whenever a supported body slides tangentially
-///   across a static surface with sustained slip speed.
+/// Translate solver-emitted [`kerf_sim::ArenaImpulseEvent`]s into Modal Foley excitations with
+/// per-body refractory/stride gating (zero finite-difference guessing and zero duplicate simulation).
+fn arena_impulses_to_foley(
+    impulses: &[kerf_sim::ArenaImpulseEvent],
+    spec: &WorldSpec,
+    material: kerf_audio::foley::ModalMaterial,
+) -> Vec<kerf_audio::foley::FoleyEvent> {
+    let dt = spec.dt_seconds().max(1e-4);
+    let n_bodies = spec.bodies.len().max(1);
+    let mut last_hit_s = vec![-1.0f64; n_bodies];
+    let mut last_fric_s = vec![-1.0f64; n_bodies];
+    let mut events = Vec::new();
+
+    for ev in impulses {
+        let ba = ev.body_a as usize;
+        let bb = ev.body_b as usize;
+        let primary = if spec.bodies.get(ba).is_some_and(|b| b.inv_mass > 0.0) {
+            ba
+        } else if spec.bodies.get(bb).is_some_and(|b| b.inv_mass > 0.0) {
+            bb
+        } else {
+            continue;
+        };
+        let mass = spec
+            .bodies
+            .get(primary)
+            .filter(|b| b.inv_mass > 0.0)
+            .map_or(1.0, |b| 1.0 / b.inv_mass);
+        let Some(t) = Time::from_seconds(ev.time_sec.max(0.0)) else {
+            continue;
+        };
+        // Map sequence Y-down into acoustic 3D space (Y-up).
+        let acoustic_pos = [ev.pos[0], -ev.pos[1], ev.pos[2]];
+
+        match ev.kind {
+            kerf_sim::ArenaEventKind::RigidContact
+            | kerf_sim::ArenaEventKind::ArticulationContact
+            | kerf_sim::ArenaEventKind::ContinuumImpact
+            | kerf_sim::ArenaEventKind::FractureBreak => {
+                if ev.time_sec - last_hit_s[primary] < 0.04 {
+                    continue;
+                }
+                let impulse = (ev.impulse_ns * 8.0).clamp(1.0, 200.0);
+                let pitch_scale = (1.0 / mass.cbrt().clamp(0.4, 2.5)).clamp(0.4, 2.5);
+                events.push(kerf_audio::foley::FoleyEvent::Impact {
+                    time: t,
+                    impulse,
+                    position: acoustic_pos,
+                    material,
+                    pitch_scale,
+                });
+                last_hit_s[primary] = ev.time_sec;
+            }
+            kerf_sim::ArenaEventKind::FrictionSlip => {
+                if ev.time_sec - last_fric_s[primary] < 0.06 {
+                    continue;
+                }
+                let slip_speed = (ev.normal[0] * ev.normal[0]
+                    + ev.normal[1] * ev.normal[1]
+                    + ev.normal[2] * ev.normal[2])
+                    .sqrt();
+                if slip_speed >= 0.12 && slip_speed.is_finite() {
+                    let normal_force = (ev.impulse_ns / dt).clamp(0.5, 500.0);
+                    events.push(kerf_audio::foley::FoleyEvent::Friction {
+                        time: t,
+                        duration_sec: 0.06,
+                        normal_force,
+                        slip_speed,
+                        position: acoustic_pos,
+                        material,
+                    });
+                    last_fric_s[primary] = ev.time_sec;
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Extract rigid-body Modal Foley directly from the shared [`PhysicsWorld`]'s already-cached
+/// [`WorldTimeline`] impulse log (stepping only un-recorded ticks, with zero duplicate world).
+pub(in crate::draw) fn extract_rigid_foley_events(
+    physics: &mut PhysicsWorld,
+    duration: Time,
+    material: kerf_audio::foley::ModalMaterial,
+) -> Vec<kerf_audio::foley::FoleyEvent> {
+    let Some((_, timeline)) = physics.rigid.as_mut() else {
+        return Vec::new();
+    };
+    let impulses = timeline.impulses_up_to(duration);
+    arena_impulses_to_foley(&impulses, timeline.spec(), material)
+}
+
+/// Extract rigid-body Modal Foley events from a standalone [`SequenceWorldSpec`] via the canonical
+/// solver impulse log (`WorldTimeline::impulses_up_to`).
 pub fn extract_sequence_foley_events(
     world: &SequenceWorldSpec,
     duration: Time,
     material: kerf_audio::foley::ModalMaterial,
 ) -> Vec<kerf_audio::foley::FoleyEvent> {
-    let step_flicks = world.spec.step_flicks.max(1);
-    let total_ticks = (duration.flicks().max(0) / step_flicks).min(120 * 600);
-    if total_ticks <= 0 || world.dynamic_clips.is_empty() {
+    if duration.flicks() <= 0 || world.dynamic_clips.is_empty() {
         return Vec::new();
     }
-
-    let dt = Time::from_flicks(step_flicks).seconds();
-    let g = world.spec.gravity;
-    let refractory_ticks: i64 = (0.04 / dt).round().max(1.0) as i64;
-    let friction_stride: i64 = (0.06 / dt).round().max(1.0) as i64;
-    const MIN_CONTACT_DV: f64 = 0.25;
-    const MIN_SLIP_SPEED: f64 = 0.12;
-
     let mut timeline = WorldTimeline::new(world.spec.clone(), 12, 64);
-    let mut prev_state = timeline.state_at(Time::ZERO);
-    let n_bodies = prev_state.bodies.len();
-    let mut last_hit_tick = vec![-refractory_ticks - 1; n_bodies];
-    let mut last_fric_tick = vec![-friction_stride - 1; n_bodies];
-    let mut events = Vec::new();
-
-    for tick in 1..=total_ticks {
-        let t = Time::from_flicks(tick * step_flicks);
-        let cur_state = timeline.state_at(t);
-        for &(_, body_idx) in &world.dynamic_clips {
-            let (Some(prev), Some(cur)) = (
-                prev_state.bodies.get(body_idx),
-                cur_state.bodies.get(body_idx),
-            ) else {
-                continue;
-            };
-            if !cur.is_active_at(t.flicks()) || !prev.is_active_at((tick - 1) * step_flicks) {
-                continue;
-            }
-            if cur.inv_mass <= 0.0 {
-                continue;
-            }
-            let damp = (1.0 - cur.linear_damping * dt).clamp(0.0, 1.0);
-            let pred = [
-                (prev.twist.v[0] + g[0] * dt) * damp,
-                (prev.twist.v[1] + g[1] * dt) * damp,
-                (prev.twist.v[2] + g[2] * dt) * damp,
-            ];
-            let dv = [
-                cur.twist.v[0] - pred[0],
-                cur.twist.v[1] - pred[1],
-                cur.twist.v[2] - pred[2],
-            ];
-            let dv_mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
-            let acoustic_pos = [cur.pose.trans[0], -cur.pose.trans[1], cur.pose.trans[2]];
-            let mass = 1.0 / cur.inv_mass;
-
-            if dv_mag >= MIN_CONTACT_DV
-                && dv_mag.is_finite()
-                && tick - last_hit_tick[body_idx] >= refractory_ticks
-            {
-                let impulse = (mass * dv_mag * 8.0).clamp(1.0, 200.0);
-                let pitch_scale = (1.0 / mass.cbrt().clamp(0.4, 2.5)).clamp(0.4, 2.5);
-                events.push(kerf_audio::foley::FoleyEvent::Impact {
-                    time: t,
-                    impulse,
-                    // Map sequence Y-down into acoustic 3D space (Y-up).
-                    position: acoustic_pos,
-                    material,
-                    pitch_scale,
-                });
-                last_hit_tick[body_idx] = tick;
-            } else if dv_mag >= 0.015
-                && dv_mag.is_finite()
-                && cur.friction > 0.02
-                && tick - last_fric_tick[body_idx] >= friction_stride
-            {
-                // Sustained contact support + tangential sliding -> stick-slip friction excitation.
-                let tang_speed =
-                    (cur.twist.v[0] * cur.twist.v[0] + cur.twist.v[2] * cur.twist.v[2]).sqrt();
-                if tang_speed >= MIN_SLIP_SPEED && tang_speed.is_finite() {
-                    let normal_force = (mass * dv_mag / dt.max(1e-4)).clamp(0.5, 500.0);
-                    events.push(kerf_audio::foley::FoleyEvent::Friction {
-                        time: t,
-                        duration_sec: (friction_stride as f64 * dt).clamp(0.02, 0.2),
-                        normal_force,
-                        slip_speed: tang_speed,
-                        position: acoustic_pos,
-                        material,
-                    });
-                    last_fric_tick[body_idx] = tick;
-                }
-            }
-        }
-        prev_state = cur_state;
-    }
-    events
+    let impulses = timeline.impulses_up_to(duration);
+    arena_impulses_to_foley(&impulses, timeline.spec(), material)
 }
 
 /// Extract [`kerf_audio::foley::FoleyEvent::ClothRustle`] excitations from all `physics=cloth`

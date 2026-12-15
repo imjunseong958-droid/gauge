@@ -53,6 +53,7 @@ pub enum ArenaEventKind {
     FractureBreak = 1,
     ArticulationContact = 2,
     ContinuumImpact = 3,
+    FrictionSlip = 4,
 }
 
 /// Buffer 1: Header & simulation metadata (`#[repr(C)]`, 16-byte aligned).
@@ -918,6 +919,10 @@ impl WorldArena {
                 .kind_owner
                 .push([NodeKind::SimParticle as u32, 0, 0, pi as u32]);
         }
+        self.obs_out.events.clear();
+        self.obs_out
+            .events
+            .extend_from_slice(&state.contact_impulses);
         self.refresh_header(
             dt as f32,
             [

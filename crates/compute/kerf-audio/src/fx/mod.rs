@@ -17,7 +17,15 @@ mod echo;
 
 use crate::curve::number;
 use crate::plugin::{process_fx_chunked, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES};
+use crate::spatial::{
+    AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
+};
 use crate::{time_of, CONTROL, RATE};
+use kerf_geom::acoustics::{
+    solve_retarded_direct_path, AcousticEmitter, AcousticListener, AcousticTransfer,
+    LateReverbEstimate, SPEED_OF_SOUND_MPS,
+};
+use kerf_geom::lie::{Quat, Se3};
 use kerf_kernel::program::{AudioSamplePoint, CompiledProgram, CpuScratch};
 use kerf_model::{Catalog, Param, Time, Value};
 use std::f32::consts::TAU;
@@ -38,6 +46,7 @@ pub(crate) enum Kind {
     Reverb,
     Plugin,
     Kernel,
+    WorldMic,
 }
 
 impl Kind {
@@ -54,6 +63,7 @@ impl Kind {
             "audio.reverb" => Self::Reverb,
             "audio.plugin" => Self::Plugin,
             "audio.kernel" => Self::Kernel,
+            "audio.world_mic" => Self::WorldMic,
             _ => return None,
         })
     }
@@ -71,6 +81,7 @@ impl Kind {
             Self::Reverb => "audio.reverb",
             Self::Plugin => "audio.plugin",
             Self::Kernel => "audio.kernel",
+            Self::WorldMic => "audio.world_mic",
         }
     }
 
@@ -95,6 +106,21 @@ impl Kind {
             Self::Plugin => &["mix"],
             Self::Kernel => &[
                 "freq", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "mix",
+            ],
+            Self::WorldMic => &[
+                "x",
+                "y",
+                "z",
+                "vx",
+                "vy",
+                "vz",
+                "listener_x",
+                "listener_y",
+                "listener_z",
+                "listener_yaw",
+                "directivity",
+                "bypass",
+                "mix",
             ],
         }
     }
@@ -166,6 +192,32 @@ fn static_text(params: &kerf_model::Params, name: &str) -> Option<String> {
     }
 }
 
+/// Static configuration for an `audio.world_mic` 4D acoustic transfer stage.
+#[derive(Clone)]
+pub(crate) struct WorldMicPlan {
+    pub sequence_id: String,
+    pub emitter_ref: String,
+    pub provider: Option<Arc<AcousticTransferProvider>>,
+}
+
+impl std::fmt::Debug for WorldMicPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorldMicPlan")
+            .field("sequence_id", &self.sequence_id)
+            .field("emitter_ref", &self.emitter_ref)
+            .field("has_provider", &self.provider.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for WorldMicPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence_id == other.sequence_id
+            && self.emitter_ref == other.emitter_ref
+            && self.provider.is_some() == other.provider.is_some()
+    }
+}
+
 /// An effect as the model gives it, its parameters filled in from the catalog.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct EffectPlan {
@@ -173,14 +225,18 @@ pub(crate) struct EffectPlan {
     params: Vec<Param>,
     plugin: Option<PluginFxPlan>,
     kernel: Option<CompiledAudioKernel>,
+    world_mic: Option<WorldMicPlan>,
 }
 
 impl EffectPlan {
-    /// `effect` as a plan resolving relative sidecar paths (`.kerfpatch`) against `base_dir`.
-    pub(crate) fn lower_in_dir(
+    /// `effect` as a plan resolving relative sidecar paths (`.kerfpatch`) against `base_dir`
+    /// with optional 4D BVH [`AcousticTransferProvider`] binding for `audio.world_mic`.
+    pub(crate) fn lower_with_acoustic(
         catalog: &Catalog,
         effect: &kerf_model::Effect,
         base_dir: Option<&Path>,
+        sequence_id: &str,
+        acoustic_provider: Option<Arc<AcousticTransferProvider>>,
     ) -> Option<Self> {
         let kind = Kind::of(effect.fx.as_str())?;
         let params = kind
@@ -230,11 +286,22 @@ impl EffectPlan {
         } else {
             None
         };
+        let world_mic = if kind == Kind::WorldMic {
+            let emitter_ref = static_text(&effect.params, "emitter").unwrap_or_default();
+            Some(WorldMicPlan {
+                sequence_id: sequence_id.to_owned(),
+                emitter_ref,
+                provider: acoustic_provider,
+            })
+        } else {
+            None
+        };
         Some(Self {
             kind,
             params,
             plugin,
             kernel,
+            world_mic,
         })
     }
 
@@ -452,6 +519,157 @@ impl Processor for PluginFxProcessor {
     }
 }
 
+/// Control-rate stride for `audio.world_mic` BVH acoustic transfer updates (256 samples @ 48 kHz
+/// = 187.5 Hz, within the 60–240 Hz LTV adiabatic control band and strictly chunk-size invariant).
+const WORLD_MIC_CTRL_STEP: i64 = 256;
+
+/// Streaming 4D acoustic transfer [`Processor`] executing `audio.world_mic` via
+/// [`AcousticTransferNode`] or exact bit-identical [`SpatialStage::Bypass`] ($\mathcal{P}=I$).
+struct WorldMicProcessor {
+    plan: Option<WorldMicPlan>,
+    stage: SpatialStage,
+    emitter_pos: [f64; 3],
+    emitter_vel: [f64; 3],
+    listener_pos: [f64; 3],
+    listener_yaw_deg: f64,
+    directivity: f64,
+    bypass: bool,
+    mix: f32,
+    transfer_dirty: bool,
+    last_ctrl_bucket: Option<i64>,
+}
+
+impl WorldMicProcessor {
+    fn new(plan: Option<&WorldMicPlan>) -> Self {
+        Self {
+            plan: plan.cloned(),
+            stage: SpatialStage::Bypass,
+            emitter_pos: [0.0; 3],
+            emitter_vel: [0.0; 3],
+            listener_pos: [0.0, 1.0, 2.5],
+            listener_yaw_deg: 0.0,
+            directivity: 0.0,
+            bypass: false,
+            mix: 1.0,
+            transfer_dirty: true,
+            last_ctrl_bucket: None,
+        }
+    }
+
+    fn update_transfer_at(&mut self, sample_offset: i64) {
+        let emitter_id = self
+            .plan
+            .as_ref()
+            .filter(|p| !p.emitter_ref.is_empty())
+            .map_or_else(|| "world_mic".to_owned(), |p| p.emitter_ref.clone());
+        let emitter = AcousticEmitter {
+            id: emitter_id.clone(),
+            position: self.emitter_pos,
+            velocity: self.emitter_vel,
+            forward: [0.0, 0.0, 1.0],
+            directivity: self.directivity.clamp(0.0, 1.0),
+            gain: 1.0,
+            entity_id: None,
+        };
+        let yaw_rad = self.listener_yaw_deg.to_radians();
+        let listener = AcousticListener::new(
+            Se3::new(
+                Quat::from_axis_angle([0.0, 1.0, 0.0], yaw_rad),
+                self.listener_pos,
+            ),
+            [0.0; 3],
+        );
+        let t = time_of(sample_offset.max(0));
+        let transfer = if let Some(plan) = &self.plan
+            && let Some(provider) = &plan.provider
+        {
+            provider(&plan.sequence_id, &plan.emitter_ref, t, &emitter, &listener)
+        } else {
+            let (direct, _) =
+                solve_retarded_direct_path(&emitter, &listener, 0.35, SPEED_OF_SOUND_MPS);
+            AcousticTransfer {
+                emitter_id,
+                direct,
+                early_reflections: Vec::new(),
+                late_reverb: LateReverbEstimate::default(),
+            }
+        };
+
+        match &mut self.stage {
+            SpatialStage::Active(node) => node.set_transfer(&transfer),
+            SpatialStage::Bypass => {
+                let mut node = AcousticTransferNode::new(SpatialTransferConfig::default());
+                node.set_transfer(&transfer);
+                self.stage = SpatialStage::Active(Box::new(node));
+            }
+        }
+        self.transfer_dirty = false;
+    }
+}
+
+impl Processor for WorldMicProcessor {
+    fn set(&mut self, values: &[f64]) {
+        if values.len() < 13 {
+            return;
+        }
+        self.emitter_pos = [values[0], values[1], values[2]];
+        self.emitter_vel = [values[3], values[4], values[5]];
+        self.listener_pos = [values[6], values[7], values[8]];
+        self.listener_yaw_deg = values[9];
+        self.directivity = values[10].clamp(0.0, 1.0);
+        self.bypass = values[11] >= 0.5;
+        self.mix = values[12].clamp(0.0, 1.0) as f32;
+        if self.bypass {
+            self.stage = SpatialStage::Bypass;
+        }
+        self.transfer_dirty = true;
+    }
+
+    fn run(&mut self, frames: &mut [f32]) {
+        self.run_at(frames, 0);
+    }
+
+    fn run_at(&mut self, frames: &mut [f32], sample_offset: i64) {
+        // Exact bit-identical P = I bypass (zero overhead when bypassed or mix == 0).
+        if self.bypass || self.mix <= 1e-6 {
+            return;
+        }
+        let total = (frames.len() / 2) as i64;
+        let wet = self.mix;
+        let dry = 1.0 - wet;
+        let full_wet = (wet - 1.0).abs() <= 1e-6;
+        let mut done = 0i64;
+        while done < total {
+            let cur = sample_offset + done;
+            let bucket = cur.div_euclid(WORLD_MIC_CTRL_STEP);
+            let phase = cur.rem_euclid(WORLD_MIC_CTRL_STEP);
+            let until = (done + WORLD_MIC_CTRL_STEP - phase).min(total);
+            if self.transfer_dirty
+                || self.stage.is_bypass()
+                || self.last_ctrl_bucket != Some(bucket)
+            {
+                let ctrl_sample = bucket * WORLD_MIC_CTRL_STEP;
+                self.update_transfer_at(ctrl_sample);
+                self.last_ctrl_bucket = Some(bucket);
+            }
+            let slice = &mut frames[(done * 2) as usize..(until * 2) as usize];
+            if let SpatialStage::Active(node) = &mut self.stage {
+                if full_wet {
+                    node.process_interleaved_in_place(slice);
+                } else {
+                    for pair in slice.as_chunks_mut::<2>().0 {
+                        let mono = 0.5 * (pair[0] + pair[1]);
+                        let [wl, wr] = node.process_sample(mono);
+                        pair[0] = pair[0] * dry + wl * wet;
+                        pair[1] = pair[1] * dry + wr * wet;
+                    }
+                }
+            }
+            done = until;
+        }
+    }
+}
+
 fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
     match plan.kind {
         Kind::Eq3 => Box::new(biquad::Eq3::new([
@@ -472,6 +690,7 @@ fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
         Kind::Reverb => Box::new(echo::Echo::reverb()),
         Kind::Plugin => Box::new(PluginFxProcessor::new(plan.plugin.as_ref())),
         Kind::Kernel => Box::new(AudioKernelProcessor::new(plan.kernel.as_ref())),
+        Kind::WorldMic => Box::new(WorldMicProcessor::new(plan.world_mic.as_ref())),
     }
 }
 

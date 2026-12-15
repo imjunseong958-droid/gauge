@@ -1,32 +1,40 @@
 //! Zero-model deterministic 4D spatial acoustics implementation of [`kerf_oracle::AudioOracle`]
-//! coupled to camera/listener `Se3` pose, Doppler shift, directivity, and inverse-distance
-//! attenuation.
+//! powered by [`kerf_geom::acoustics::AcousticTransfer`] and [`crate::spatial::AcousticTransferNode`].
+//!
+//! Renders arbitrary dry mono signals (`req.dry_signals`) or phase-continuous multi-mode harmonic
+//! excitations through the full 4D acoustic transfer operator $\mathcal{P}_{4\text{D}}$:
+//! - **Retarded acoustic cone & exact Doppler shift** via fractional cubic delay line,
+//! - **BVH wall occlusion low-pass biquad** (`direct.lowpass_cutoff_hz`) + per-band transmission,
+//! - **Listener-frame `Se3` equal-power stereo panning + ITD**,
+//! - **Deterministic 1–3 bounce early reflection taps**, and
+//! - **Passive 4-channel Hadamard FDN late reverb tail** parameterized by Eyring $RT_{60}$.
 
 use std::collections::BTreeMap;
-use std::f64::consts::{FRAC_PI_4, TAU};
+use std::f64::consts::TAU;
 
+use kerf_geom::acoustics::{
+    solve_retarded_direct_path, AcousticEmitter, AcousticListener, AcousticTransfer,
+    LateReverbEstimate, SPEED_OF_SOUND_MPS,
+};
 use kerf_oracle::{
     AcousticFrame, AcousticFrameRequest, AudioOracle, OracleBackendKind, OracleContext,
     OracleDescriptor, OracleError, OracleResult,
 };
 
-const SPEED_OF_SOUND_MPS: f64 = 343.0;
+use crate::spatial::{AcousticTransferNode, SpatialTransferConfig};
 
 /// Deterministic zero-model 4D spatial acoustics oracle coupling [`kerf_oracle::SpatialAudioSource`]
-/// kinematics to the listener's `Se3` frame (`+X` right, `+Y` down, `+Z` forward).
-///
-/// Renders phase-continuous harmonic modal carriers per source with:
-/// - **Listener-frame `Se3` coordinate pullback** (`listener_pose.inverse().apply_point(src)`),
-/// - **Equal-power stereo ear panning** ($\theta = (\text{pan} + 1)\pi/4$),
-/// - **Inverse-distance acoustic attenuation** ($1 / (1 + \alpha r^2)$),
-/// - **Cardioid directivity weighting**, and
-/// - **Line-of-sight acoustic Doppler frequency shift** ($c / (c + v_{\text{radial}})$).
+/// kinematics and BVH [`AcousticTransfer`] packets to the listener's `Se3` frame
+/// (`+X` right, `+Y` down, `+Z` forward).
 #[derive(Clone, Debug)]
 pub struct SpatialFoleyAudioOracle {
-    /// Distance rolloff coefficient $\alpha$ in $1 / (1 + \alpha r^2)$.
+    /// Distance rolloff coefficient $\alpha$ in $1 / (1 + \alpha r^2)$ (used when no pre-solved
+    /// [`AcousticTransfer`] is supplied on the request).
     pub distance_rolloff: f64,
-    /// Optional explicit fundamental frequency (Hz) per source ID.
+    /// Optional explicit fundamental frequency (Hz) per source ID for synthetic modal carriers.
     pub source_frequencies: BTreeMap<String, f64>,
+    /// Enable spherical-head ITD on top of equal-power stereo panning.
+    pub enable_itd: bool,
 }
 
 impl Default for SpatialFoleyAudioOracle {
@@ -34,6 +42,7 @@ impl Default for SpatialFoleyAudioOracle {
         Self {
             distance_rolloff: 0.35,
             source_frequencies: BTreeMap::new(),
+            enable_itd: true,
         }
     }
 }
@@ -61,6 +70,65 @@ impl SpatialFoleyAudioOracle {
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
         140.0 + ((h % 480) as f64)
+    }
+
+    /// Multi-mode harmonic modal body carrier spanning fundamental through bright upper partials
+    /// so wall-occlusion low-pass filtering audibly and measurably attenuates high frequencies.
+    #[inline]
+    fn synthesize_modal_sample(f0: f64, t: f64, sr: f64) -> f32 {
+        let nyquist = 0.45 * sr;
+        let mut sig = 0.52 * (TAU * f0 * t).sin();
+        let f1 = f0 * 2.41;
+        if f1 < nyquist {
+            sig += 0.24 * (TAU * f1 * t).sin();
+        }
+        let f2 = f0 * 4.18;
+        if f2 < nyquist {
+            sig += 0.14 * (TAU * f2 * t).sin();
+        }
+        let f3 = f0 * 6.73;
+        if f3 < nyquist {
+            sig += 0.10 * (TAU * f3 * t).sin();
+        }
+        sig as f32
+    }
+
+    fn resolve_transfer(
+        &self,
+        req: &AcousticFrameRequest,
+        src_idx: usize,
+        src: &kerf_oracle::SpatialAudioSource,
+    ) -> AcousticTransfer {
+        if let Some(t) = req
+            .transfers
+            .get(src_idx)
+            .filter(|t| t.emitter_id == src.id)
+            .or_else(|| req.transfers.iter().find(|t| t.emitter_id == src.id))
+        {
+            return t.clone();
+        }
+        let emitter = AcousticEmitter {
+            id: src.id.clone(),
+            position: src.position,
+            velocity: src.velocity,
+            forward: [0.0, 0.0, 1.0],
+            directivity: f64::from(src.directivity.clamp(0.0, 1.0)),
+            gain: f64::from(src.gain),
+            entity_id: None,
+        };
+        let listener = AcousticListener::new(req.listener_pose, req.listener_velocity);
+        let (direct, _) = solve_retarded_direct_path(
+            &emitter,
+            &listener,
+            self.distance_rolloff.max(0.0),
+            SPEED_OF_SOUND_MPS,
+        );
+        AcousticTransfer {
+            emitter_id: src.id.clone(),
+            direct,
+            early_reflections: Vec::new(),
+            late_reverb: LateReverbEstimate::default(),
+        }
     }
 }
 
@@ -94,63 +162,71 @@ impl AudioOracle for SpatialFoleyAudioOracle {
             .checked_mul(usize::from(channels))
             .ok_or_else(|| OracleError::InvalidInput("audio buffer length overflow".to_owned()))?;
         let mut out = vec![0.0f32; len];
-        let inv_sr = 1.0 / f64::from(req.sample_rate);
-        let inv_listener = req.listener_pose.inverse();
-        let rolloff = self.distance_rolloff.max(0.0);
+        let sr_f = f64::from(req.sample_rate);
+        let inv_sr = 1.0 / sr_f;
 
-        for src in &req.sources {
+        for (src_idx, src) in req.sources.iter().enumerate() {
             if !src.gain.is_finite() || src.gain <= 0.0 {
                 continue;
             }
-            let rel = inv_listener.apply_point(src.position);
-            let dist = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
-            let safe_dist = dist.max(0.25);
-            let atten = 1.0 / (1.0 + rolloff * safe_dist * safe_dist);
-
-            let pan = if dist > 1e-9 {
-                (rel[0] / dist).clamp(-1.0, 1.0)
-            } else {
-                0.0
+            let transfer = self.resolve_transfer(req, src_idx, src);
+            let max_tap_delay = transfer
+                .early_reflections
+                .iter()
+                .map(|r| r.delay_sec)
+                .fold(transfer.direct.delay_sec, f64::max);
+            let cfg = SpatialTransferConfig {
+                sample_rate: req.sample_rate,
+                max_delay_sec: (max_tap_delay + 0.15).clamp(0.25, 2.0),
+                enable_itd: self.enable_itd,
+                enable_early_reflections: !transfer.early_reflections.is_empty(),
+                enable_late_reverb: transfer.late_reverb.wet_gain > 1e-4
+                    && transfer.late_reverb.rt60_sec > 0.03,
+                param_smooth_ms: 4.0,
+                enable_doppler_slew: true,
             };
-            let angle = (pan + 1.0) * FRAC_PI_4;
-            let (sin_a, cos_a) = angle.sin_cos();
+            let mut node = AcousticTransferNode::new(cfg);
+            node.set_transfer(&transfer);
 
-            // Cardioid directivity along listener forward axis (+Z in Kerf right-handed coords).
-            let fwd_cos = if dist > 1e-9 {
-                (rel[2] / dist).clamp(-1.0, 1.0)
+            if let Some(dry) = req.dry_signals.get(src_idx).filter(|s| !s.is_empty()) {
+                // Spatialize arbitrary caller-provided dry mono PCM directly through P_4D.
+                for i in 0..req.num_samples {
+                    let s = dry.get(i).copied().unwrap_or(0.0);
+                    let [l, r] = node.process_sample(s);
+                    out[2 * i] += l;
+                    out[2 * i + 1] += r;
+                }
             } else {
-                1.0
-            };
-            let dir_w = f64::from(src.directivity.clamp(0.0, 1.0));
-            let directivity_gain = 1.0 - dir_w + dir_w * (0.5 + 0.5 * fwd_cos);
-
-            // Line-of-sight radial velocity in world space for Doppler shift.
-            let to_src = [
-                src.position[0] - req.listener_pose.trans[0],
-                src.position[1] - req.listener_pose.trans[1],
-                src.position[2] - req.listener_pose.trans[2],
-            ];
-            let v_radial = if dist > 1e-9 {
-                (src.velocity[0] * to_src[0]
-                    + src.velocity[1] * to_src[1]
-                    + src.velocity[2] * to_src[2])
-                    / dist
-            } else {
-                0.0
-            };
-            let doppler = (SPEED_OF_SOUND_MPS / (SPEED_OF_SOUND_MPS + v_radial)).clamp(0.5, 2.0);
-            let f0 = self.base_freq_for(&src.id) * doppler;
-
-            let amp = f64::from(src.gain) * atten * directivity_gain;
-            let gain_l = (amp * cos_a) as f32;
-            let gain_r = (amp * sin_a) as f32;
-
-            for i in 0..req.num_samples {
-                let t = req.time_secs + (i as f64) * inv_sr;
-                // Two-mode harmonic modal body (fundamental + 2.41x damped partial).
-                let sig = (0.75 * (TAU * f0 * t).sin() + 0.25 * (TAU * f0 * 2.41 * t).sin()) as f32;
-                out[2 * i] += sig * gain_l;
-                out[2 * i + 1] += sig * gain_r;
+                // Continuous modal carrier: pre-fill the retarded delay line + early reflection
+                // history so the retarded wavefront arrives phase-continuously at `req.time_secs`.
+                let f0 = self.base_freq_for(&src.id);
+                let doppler = transfer.direct.doppler_ratio.clamp(0.25, 4.0);
+                // Ensure approaching Doppler slew (1 - D < 0) has positive delay headroom over the block.
+                let slew_headroom = if doppler > 1.0 {
+                    ((doppler - 1.0) * (req.num_samples as f64)).ceil() as usize + 32
+                } else {
+                    0
+                };
+                let prefill = (node.required_prefill_samples() + slew_headroom + 64).min(24_000);
+                if slew_headroom > 0 {
+                    let base_d = (transfer.direct.delay_sec * sr_f) + (slew_headroom as f64);
+                    node.set_delay_cursor_samples(base_d);
+                }
+                // Temporarily hold delay cursor fixed during pre-fill, then render the live block
+                // through the primed occlusion filter, early reflection taps, and passive FDN.
+                node.set_doppler_slew_enabled(false);
+                for p in 0..prefill {
+                    let t_past = req.time_secs - ((prefill - p) as f64) * inv_sr;
+                    let sig = Self::synthesize_modal_sample(f0 * doppler, t_past, sr_f);
+                    let _ = node.process_sample(sig);
+                }
+                for i in 0..req.num_samples {
+                    let t = req.time_secs + (i as f64) * inv_sr;
+                    let sig = Self::synthesize_modal_sample(f0 * doppler, t, sr_f);
+                    let [l, r] = node.process_sample(sig);
+                    out[2 * i] += l;
+                    out[2 * i + 1] += r;
+                }
             }
         }
 
@@ -171,6 +247,9 @@ impl AudioOracle for SpatialFoleyAudioOracle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kerf_geom::acoustics::{solve_acoustic_transfer, AcousticMaterial, AcousticScene};
+    use kerf_geom::bvh::TriangleBvh;
+    use kerf_geom::lie::Se3;
     use kerf_oracle::SpatialAudioSource;
 
     fn channel_rms(interleaved: &[f32]) -> (f32, f32) {
@@ -195,6 +274,7 @@ mod tests {
             sample_rate: 48_000,
             num_samples: 1024,
             listener_pose: Default::default(),
+            listener_velocity: [0.0; 3],
             sources: vec![SpatialAudioSource {
                 id: "bell".to_owned(),
                 position: [2.0, 0.0, 1.0],
@@ -202,6 +282,8 @@ mod tests {
                 gain: 0.8,
                 directivity: 0.2,
             }],
+            transfers: Vec::new(),
+            dry_signals: Vec::new(),
         };
         let frame_right = oracle.render_spatial_audio(&req_right, &ctx).unwrap();
         let (l_r, r_r) = channel_rms(&frame_right.interleaved_f32);
@@ -236,5 +318,73 @@ mod tests {
             oracle.render_spatial_audio(&req_far, &ctx),
             Err(OracleError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn spatial_oracle_applies_bvh_wall_occlusion_and_spatializes_arbitrary_dry_signals() {
+        let oracle = SpatialFoleyAudioOracle::new().with_source_freq("siren", 600.0);
+        let ctx = OracleContext::default();
+
+        // Concrete wall at z = 0 between emitter (z = -2) and listener (z = +2).
+        let wall_pos = vec![
+            [-4.0, -4.0, 0.0],
+            [4.0, -4.0, 0.0],
+            [4.0, 4.0, 0.0],
+            [-4.0, 4.0, 0.0],
+        ];
+        let wall_tris = vec![[0, 1, 2], [0, 2, 3]];
+        let wall_normals = vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        let wall_bvh = TriangleBvh::build(&wall_pos, &wall_tris);
+        let empty_bvh = TriangleBvh::default();
+
+        let emitter = AcousticEmitter::new("siren", [0.0, 0.0, -2.0], [0.0; 3]);
+        let listener = AcousticListener::new(Se3::from_translation([0.0, 0.0, 2.0]), [0.0; 3]);
+
+        let clear_transfer =
+            solve_acoustic_transfer(&AcousticScene::new(&empty_bvh, &[]), &emitter, &listener);
+        let mut wall_scene = AcousticScene::new(&wall_bvh, &wall_normals);
+        wall_scene.default_material = AcousticMaterial::CONCRETE;
+        let wall_transfer = solve_acoustic_transfer(&wall_scene, &emitter, &listener);
+
+        let base_req = AcousticFrameRequest {
+            time_secs: 0.0,
+            sample_rate: 48_000,
+            num_samples: 2048,
+            listener_pose: listener.pose,
+            listener_velocity: [0.0; 3],
+            sources: vec![SpatialAudioSource {
+                id: "siren".to_owned(),
+                position: emitter.position,
+                velocity: [0.0; 3],
+                gain: 1.0,
+                directivity: 0.0,
+            }],
+            transfers: vec![clear_transfer],
+            dry_signals: Vec::new(),
+        };
+        let mut occ_req = base_req.clone();
+        occ_req.transfers = vec![wall_transfer];
+
+        let clear_frame = oracle.render_spatial_audio(&base_req, &ctx).unwrap();
+        let occ_frame = oracle.render_spatial_audio(&occ_req, &ctx).unwrap();
+        let (cl, cr) = channel_rms(&clear_frame.interleaved_f32);
+        let (ol, or) = channel_rms(&occ_frame.interleaved_f32);
+        assert!(
+            ol + or < (cl + cr) * 0.35,
+            "BVH concrete wall must attenuate spatial oracle output: clear={} occ={}",
+            cl + cr,
+            ol + or
+        );
+
+        // Arbitrary dry signal (e.g. from Layer-1 synth/riser/CLAP) spatializes cleanly.
+        let dry: Vec<f32> = (0..4096)
+            .map(|i| (TAU * 880.0 * i as f64 / 48_000.0).sin() as f32)
+            .collect();
+        let mut dry_req = base_req;
+        dry_req.num_samples = 4096;
+        dry_req.dry_signals = vec![dry];
+        let dry_frame = oracle.render_spatial_audio(&dry_req, &ctx).unwrap();
+        let (dl, dr) = channel_rms(&dry_frame.interleaved_f32);
+        assert!(dl + dr > 0.05, "arbitrary dry signal must render audibly");
     }
 }

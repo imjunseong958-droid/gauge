@@ -10,7 +10,6 @@ use kerf_audio::foley::{
     encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
     FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
-use kerf_geom::bvh::TriangleBvh;
 use kerf_geom::lie::Se3;
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
@@ -206,8 +205,7 @@ impl MultimodalSensorRig {
         let lidars = if self.spec.lidars.is_empty() {
             Vec::new()
         } else {
-            let mesh = collect_env_bvh_mesh(env);
-            let bvh = TriangleBvh::build(&mesh.positions, &mesh.triangles);
+            let mesh = env.build_acoustic_bvh_mesh();
             self.spec
                 .lidars
                 .iter()
@@ -223,7 +221,7 @@ impl MultimodalSensorRig {
                     scan_lidar(
                         l,
                         world_pose,
-                        &bvh,
+                        &mesh.bvh,
                         &mesh.normals,
                         Some(env.spec.ground_y),
                         step_seed.wrapping_add(100 + i as u64),
@@ -241,6 +239,12 @@ impl MultimodalSensorRig {
         );
         self.foley_events.extend(new_events);
 
+        // Record coupled MPM / fluid turbulence and cloth rustle on the same Flicks stream.
+        if let Some(mp) = env.multiphysics.as_ref() {
+            self.foley_events
+                .extend(multiphysics_to_foley(env.time_sec, dt, mp));
+        }
+
         SensorSuiteReading {
             time_sec: env.time_sec,
             force_torque,
@@ -255,9 +259,38 @@ impl MultimodalSensorRig {
         let pcm = synthesize_foley(&self.foley_events, duration_sec, listener);
         encode_wav_stereo_48k(&pcm)
     }
+
+    /// Synthesize the episode's physics foley through the shared scene [`TriangleBvh`] acoustic
+    /// transfer operator ($\mathcal{P}_{4\text{D}}$) from `camera_idx`'s `Se3` pose.
+    pub fn render_spatial_foley_wav(
+        &self,
+        env: &SimEnv,
+        camera_idx: usize,
+        duration_sec: f64,
+    ) -> Vec<u8> {
+        let mesh = env.build_acoustic_bvh_mesh();
+        let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
+        if !mesh.materials.is_empty() {
+            scene.tri_materials = Some(&mesh.materials);
+        }
+        scene.ground_y = Some(env.spec.ground_y);
+        let listener_pose = env
+            .resolved_camera_poses()
+            .get(camera_idx)
+            .copied()
+            .unwrap_or(Se3::IDENTITY);
+        let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
+        let pcm = kerf_audio::synthesize_foley_spatial(
+            &self.foley_events,
+            duration_sec,
+            &scene,
+            listener,
+        );
+        encode_wav_stereo_48k(&pcm)
+    }
 }
 
-/// Convert RBD fracture [`BreakEvent`]s into timestamp-exact [`FoleyEvent::Impact`] cues.
+/// Convert RBD fracture [`BreakEvent`]s into timestamp-exact [`FoleyEvent::Fracture`] cues.
 pub fn break_events_to_foley(events: &[BreakEvent], material: ModalMaterial) -> Vec<FoleyEvent> {
     events
         .iter()
@@ -265,15 +298,132 @@ pub fn break_events_to_foley(events: &[BreakEvent], material: ModalMaterial) -> 
         .map(|(i, ev)| {
             // Subtle deterministic pitch variation per shard bond so multi-shard breaks sound rich.
             let pitch = 0.85 + ((i * 37) % 10) as f64 * 0.04;
-            FoleyEvent::Impact {
+            FoleyEvent::Fracture {
                 time: ev.time,
                 impulse: ev.impulse.abs(),
+                shard_count: 3 + ((i as u32) % 4),
                 position: ev.anchor,
                 material,
                 pitch_scale: pitch,
             }
         })
         .collect()
+}
+
+/// Extract fluid/MPM turbulence splashes and coupled cloth rustle excitations from a live
+/// [`kerf_sim::coupling::CoupledMultiphysicsWorld`] onto the unified `Flicks` timeline.
+pub fn multiphysics_to_foley(
+    time_sec: f64,
+    dt: f64,
+    mp: &kerf_sim::coupling::CoupledMultiphysicsWorld,
+) -> Vec<FoleyEvent> {
+    let time = Time::from_flicks((time_sec * FLICKS_PER_SECOND as f64).round() as i64);
+    let dur = dt.max(0.015);
+    let mut out = Vec::new();
+
+    if let Some(mpm) = mp.mpm.as_ref() {
+        let particles = mpm.particles();
+        if !particles.is_empty() {
+            let mut ke = 0.0f64;
+            let mut com = [0.0f64; 3];
+            let mut mass_sum = 0.0f64;
+            let mut fast_count = 0usize;
+            for p in particles {
+                let v2 = p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2];
+                if v2.is_finite() {
+                    ke += 0.5 * p.mass.max(1e-6) * v2;
+                    if v2 > 0.25 {
+                        fast_count += 1;
+                    }
+                }
+                let m = p.mass.max(1e-6);
+                com[0] += p.pos[0] * m;
+                com[1] += p.pos[1] * m;
+                com[2] += p.pos[2] * m;
+                mass_sum += m;
+            }
+            if ke > 0.02 && mass_sum > 0.0 {
+                let pos = [com[0] / mass_sum, com[1] / mass_sum, com[2] / mass_sum];
+                let splash_rate =
+                    (6.0 + 40.0 * (fast_count as f64 / particles.len() as f64)).clamp(4.0, 60.0);
+                let viscosity = match mpm.config().material {
+                    kerf_sim::mpm::MpmMaterial::Liquid { .. } => 0.15,
+                    kerf_sim::mpm::MpmMaterial::Snow { .. } => 0.85,
+                    _ => 0.65,
+                };
+                out.push(FoleyEvent::FluidTurbulence {
+                    time,
+                    duration_sec: dur,
+                    kinetic_energy: ke * 10.0,
+                    splash_rate,
+                    position: pos,
+                    viscosity,
+                });
+            }
+        }
+    }
+
+    if let Some(fluid) = mp.fluid.as_ref() {
+        let density = fluid.density_slice();
+        let mut active_cells = 0usize;
+        let mut density_sum = 0.0f64;
+        for &d in density {
+            if d > 0.05 && d.is_finite() {
+                active_cells += 1;
+                density_sum += f64::from(d);
+            }
+        }
+        if active_cells > 8 {
+            let [nx, ny, nz] = fluid.dims();
+            let total = (nx * ny * nz).max(1) as f64;
+            let energy = (density_sum / total.sqrt()).clamp(0.05, 10.0);
+            out.push(FoleyEvent::FluidTurbulence {
+                time,
+                duration_sec: dur,
+                kinetic_energy: energy,
+                splash_rate: 18.0,
+                position: [0.0, 0.5, 0.0],
+                viscosity: 0.30,
+            });
+        }
+    }
+
+    if let Some((spec, state)) = mp.cloth.as_ref() {
+        let mut v2_sum = 0.0f64;
+        let mut free_n = 0usize;
+        let mut center = [0.0f64; 3];
+        for (i, v) in state.velocities.iter().enumerate() {
+            if spec.pinned.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let s2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+            if s2.is_finite() {
+                v2_sum += s2;
+                free_n += 1;
+            }
+            if let Some(&p) = state.positions.get(i) {
+                center[0] += p[0];
+                center[1] += p[1];
+                center[2] += p[2];
+            }
+        }
+        if free_n > 0 {
+            let rms_speed = (v2_sum / free_n as f64).sqrt();
+            if rms_speed > 0.15 {
+                let inv = 1.0 / free_n as f64;
+                out.push(FoleyEvent::ClothRustle {
+                    time,
+                    duration_sec: dur,
+                    speed: rms_speed,
+                    area_strain: (rms_speed * 0.05).clamp(0.0, 0.5),
+                    position: [center[0] * inv, center[1] * inv, center[2] * inv],
+                    softness: 0.45,
+                });
+            }
+        }
+    }
+
+    out
 }
 
 /// Convert live [`ArticulationContactPatch`]es at `time_sec` into synchronized impact/friction
@@ -312,55 +462,6 @@ pub fn contact_patches_to_foley(
         }
     }
     out
-}
-
-struct EnvBvhMesh {
-    positions: Vec<[f64; 3]>,
-    triangles: Vec<[u32; 3]>,
-    normals: Vec<[f64; 3]>,
-}
-
-/// Collect dynamic prop + articulation bounding meshes into a flat triangle soup for LiDAR BVH.
-fn collect_env_bvh_mesh(env: &SimEnv) -> EnvBvhMesh {
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let mut normals = Vec::new();
-
-    for (bi, body) in env.props.iter().enumerate() {
-        let half = match env.spec.props.get(bi).map(|p| p.shape) {
-            Some(crate::env::PropShapeSpec::Box { half_extents }) => half_extents,
-            Some(crate::env::PropShapeSpec::Sphere { radius }) => [radius; 3],
-            None => continue,
-        };
-        if let Ok(mesh) =
-            kerf_geom::sop::seed_box([2.0 * half[0], 2.0 * half[1], 2.0 * half[2]], [1, 1, 1])
-        {
-            let base = positions.len() as u32;
-            for &p in &mesh.positions {
-                positions.push(body.pose.apply_point(p));
-            }
-            for tri in mesh.triangulate_point_indices() {
-                let p0 = positions[base as usize + tri[0] as usize];
-                let p1 = positions[base as usize + tri[1] as usize];
-                let p2 = positions[base as usize + tri[2] as usize];
-                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                let n = [
-                    e1[1] * e2[2] - e1[2] * e2[1],
-                    e1[2] * e2[0] - e1[0] * e2[2],
-                    e1[0] * e2[1] - e1[1] * e2[0],
-                ];
-                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
-                triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
-                normals.push([n[0] / l, n[1] / l, n[2] / l]);
-            }
-        }
-    }
-    EnvBvhMesh {
-        positions,
-        triangles,
-        normals,
-    }
 }
 
 /// Convert a physical impact on vertex `vertex_idx` of a DEC [`SurfaceModalBasis`] into a
@@ -456,6 +557,7 @@ mod tests {
                 color: [0.8, 0.2, 0.2],
                 friction: 0.5,
                 restitution: 0.2,
+                acoustic_material: "concrete".into(),
             }],
             ground_y: 0.0,
             gravity: [0.0, -9.81, 0.0],
@@ -477,6 +579,7 @@ mod tests {
             rods: Vec::new(),
             field_wrangle: None,
             field_params: [0.0; 8],
+            acoustic_emitters: Vec::new(),
         };
 
         let mut env = SimEnv::new(spec).unwrap();

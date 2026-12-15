@@ -150,6 +150,29 @@ pub struct EnvPropSpec {
     pub friction: f64,
     #[serde(default = "default_prop_restitution")]
     pub restitution: f64,
+    /// Acoustic surface material preset (`concrete`, `wood`, `glass`, `metal`, `drywall`, `fabric`, `anechoic`).
+    #[serde(default = "default_foley_material")]
+    pub acoustic_material: String,
+}
+
+/// Optional 3D acoustic emitter placed inside a [`SimEnv`] (e.g. alarm, machine hum, speaker)
+/// evaluated through the scene's shared [`TriangleBvh`] acoustic transfer operator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvAcousticEmitterSpec {
+    pub id: String,
+    pub position: [f64; 3],
+    #[serde(default)]
+    pub velocity: [f64; 3],
+    #[serde(default = "default_emitter_gain")]
+    pub gain: f64,
+    #[serde(default)]
+    pub directivity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq_hz: Option<f64>,
+}
+
+fn default_emitter_gain() -> f64 {
+    0.85
 }
 
 /// Virtual camera specification for multi-view AOV capture (static or mounted on a robot link).
@@ -272,6 +295,9 @@ pub struct EnvSpec {
     /// Optional uniform parameters `p0..p7` passed to `field_wrangle`.
     #[serde(default)]
     pub field_params: [f32; 8],
+    /// Optional 3D acoustic emitters (e.g. off-camera alarms, speakers, machines behind walls).
+    #[serde(default)]
+    pub acoustic_emitters: Vec<EnvAcousticEmitterSpec>,
 }
 
 fn default_foley_material() -> String {
@@ -1291,25 +1317,129 @@ impl SimEnv {
     }
 
     /// Synthesize accumulated physics-synchronized 48 kHz stereo modal foley audio for the current
-    /// episode as 16-bit PCM WAV bytes (returns `None` when `record_foley` is disabled and no
-    /// sensors are attached).
+    /// episode through the scene's shared [`TriangleBvh`] acoustic transfer operator as 16-bit PCM
+    /// WAV bytes (returns `None` when `record_foley` is disabled and no sensors are attached).
     pub fn render_foley_wav(&self) -> Option<Vec<u8>> {
         let rig = self.sensor_rig.as_ref()?;
         let duration = self.time_sec.max(0.25) + 0.35;
-        Some(rig.render_foley_wav(duration, kerf_audio::foley::FoleyListener::default()))
+        Some(rig.render_spatial_foley_wav(self, 0, duration))
     }
 
-    /// Build a 4D [`kerf_oracle::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
-    /// listener pose to every dynamic prop and robot end-effector kinematics.
-    pub fn spatial_audio_request(
+    /// Unified posed scene [`TriangleBvh`] with per-triangle normals, acoustic materials, and
+    /// entity IDs shared between optical AOV rendering, LiDAR, and 4D acoustics.
+    pub fn build_acoustic_bvh_mesh(&self) -> AcousticBvhMesh {
+        let mut positions: Vec<[f64; 3]> = Vec::new();
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        let mut normals: Vec<[f64; 3]> = Vec::new();
+        let mut materials: Vec<kerf_geom::acoustics::AcousticMaterial> = Vec::new();
+        let mut entity_ids: Vec<u32> = Vec::new();
+
+        // 1. Articulated robot mesh deformed by current joint poses.
+        if self.rest_robot_geo.point_count() > 0
+            && let Ok(cur_robot) = self
+                .articulation
+                .skeleton
+                .skin_geo_dqs(&self.rest_robot_geo, &self.articulation.q)
+        {
+            let joint_attr = match self.rest_robot_geo.point_attrs.get("joint_index") {
+                Some(AttrColumn::Int(v)) => Some(v),
+                _ => None,
+            };
+            let base_pt = positions.len() as u32;
+            for &pos in &cur_robot.positions {
+                positions.push(self.articulation.base_pose.apply_point(pos));
+            }
+            for tri in cur_robot.triangulate_point_indices() {
+                let a = tri[0] as usize;
+                let b = tri[1] as usize;
+                let c = tri[2] as usize;
+                let p0 = positions[base_pt as usize + a];
+                let p1 = positions[base_pt as usize + b];
+                let p2 = positions[base_pt as usize + c];
+                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+                let ji = joint_attr
+                    .and_then(|col| col.get(a).copied())
+                    .unwrap_or(0)
+                    .max(0) as u32;
+                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
+                normals.push(n);
+                materials.push(kerf_geom::acoustics::AcousticMaterial::METAL);
+                entity_ids.push(2 + ji);
+            }
+        }
+
+        // 2. Props (dynamic objects and static walls/partitions) posed in world space.
+        for (pi, (body, mesh)) in self.props.iter().zip(self.prop_meshes.iter()).enumerate() {
+            let base_pt = positions.len() as u32;
+            for &p_local in &mesh.positions {
+                positions.push(body.pose.apply_point(p_local));
+            }
+            let eid = self.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32);
+            let mat = self
+                .spec
+                .props
+                .get(pi)
+                .map(|p| kerf_geom::acoustics::AcousticMaterial::from_name(&p.acoustic_material))
+                .unwrap_or(kerf_geom::acoustics::AcousticMaterial::CONCRETE);
+            for tri in mesh.triangulate_point_indices() {
+                let p0 = positions[base_pt as usize + tri[0] as usize];
+                let p1 = positions[base_pt as usize + tri[1] as usize];
+                let p2 = positions[base_pt as usize + tri[2] as usize];
+                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
+                triangles.push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
+                normals.push(n);
+                materials.push(mat);
+                entity_ids.push(eid);
+            }
+        }
+
+        let bvh = TriangleBvh::build(&positions, &triangles);
+        AcousticBvhMesh {
+            bvh,
+            normals,
+            materials,
+            entity_ids,
+        }
+    }
+
+    fn resolved_acoustic_sources_and_listener(
         &self,
         camera_idx: usize,
-        sample_rate: u32,
-        num_samples: usize,
-    ) -> kerf_oracle::AcousticFrameRequest {
+    ) -> (
+        kerf_geom::acoustics::AcousticListener,
+        Vec<(kerf_oracle::SpatialAudioSource, Option<u32>)>,
+    ) {
         let cam_poses = self.resolved_camera_poses();
         let listener_pose = cam_poses.get(camera_idx).copied().unwrap_or(Se3::IDENTITY);
-        let mut sources = Vec::with_capacity(self.props.len() + 1);
+        let prev_cam_pose = self
+            .prev_cam_poses
+            .get(camera_idx)
+            .copied()
+            .unwrap_or(listener_pose);
+        let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
+            self.spec.fps
+        } else {
+            24.0
+        };
+        let listener_vel = mul3(sub3(listener_pose.trans, prev_cam_pose.trans), fps);
+        let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, listener_vel);
+
+        let mut sources =
+            Vec::with_capacity(self.spec.acoustic_emitters.len() + self.props.len() + 1);
+        // 1. Explicit 3D acoustic emitters (alarms, speakers, off-camera machines behind walls).
+        for em in &self.spec.acoustic_emitters {
+            sources.push((
+                kerf_oracle::SpatialAudioSource {
+                    id: em.id.clone(),
+                    position: em.position,
+                    velocity: em.velocity,
+                    gain: em.gain.clamp(0.0, 4.0) as f32,
+                    directivity: em.directivity.clamp(0.0, 1.0) as f32,
+                },
+                None,
+            ));
+        }
+        // 2. Dynamic props (skipping each prop's own entity_id so its shell does not self-occlude).
         for (i, body) in self.props.iter().enumerate() {
             let speed = len3(body.twist.v);
             let name = self
@@ -1317,42 +1447,124 @@ impl SimEnv {
                 .props
                 .get(i)
                 .map_or_else(|| format!("prop_{i}"), |p| p.name.clone());
-            sources.push(kerf_oracle::SpatialAudioSource {
-                id: name,
-                position: body.pose.trans,
-                velocity: body.twist.v,
-                gain: (0.15 + 0.35 * speed).min(1.0) as f32,
-                directivity: 0.25,
-            });
+            let eid = self.prop_ids.get(i).copied().unwrap_or(1000 + i as u32);
+            sources.push((
+                kerf_oracle::SpatialAudioSource {
+                    id: name,
+                    position: body.pose.trans,
+                    velocity: body.twist.v,
+                    gain: (0.15 + 0.35 * speed).min(1.0) as f32,
+                    directivity: 0.25,
+                },
+                Some(eid),
+            ));
         }
+        // 3. Robot end-effector (skipping its own link entity_id).
         if let Some(ee) = self.articulation.link_poses().last() {
             let prev = self.prev_link_poses.last().copied().unwrap_or(*ee);
-            let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
-                self.spec.fps
-            } else {
-                24.0
-            };
             let vel = mul3(sub3(ee.trans, prev.trans), fps);
             let speed = len3(vel);
-            sources.push(kerf_oracle::SpatialAudioSource {
-                id: format!("{}_ee", self.spec.name),
-                position: ee.trans,
-                velocity: vel,
-                gain: (0.1 + 0.3 * speed).min(1.0) as f32,
-                directivity: 0.2,
-            });
+            let ee_eid = 2 + self.articulation.link_poses().len().saturating_sub(1) as u32;
+            sources.push((
+                kerf_oracle::SpatialAudioSource {
+                    id: format!("{}_ee", self.spec.name),
+                    position: ee.trans,
+                    velocity: vel,
+                    gain: (0.1 + 0.3 * speed).min(1.0) as f32,
+                    directivity: 0.2,
+                },
+                Some(ee_eid),
+            ));
+        }
+        (listener, sources)
+    }
+
+    /// Solve 4D BVH [`kerf_geom::acoustics::AcousticTransfer`] packets (occlusion, low-pass cutoff,
+    /// Doppler, early reflections, Eyring RT60) for every acoustic source heard by `camera_idx`.
+    pub fn solve_acoustic_transfers(
+        &self,
+        camera_idx: usize,
+    ) -> Vec<kerf_geom::acoustics::AcousticTransfer> {
+        let mesh = self.build_acoustic_bvh_mesh();
+        let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
+        if !mesh.materials.is_empty() {
+            scene.tri_materials = Some(&mesh.materials);
+        }
+        if !mesh.entity_ids.is_empty() {
+            scene.tri_entity_ids = Some(&mesh.entity_ids);
+        }
+        scene.ground_y = Some(self.spec.ground_y);
+
+        let (listener, sources) = self.resolved_acoustic_sources_and_listener(camera_idx);
+        sources
+            .iter()
+            .map(|(src, ignore_eid)| {
+                let emitter = kerf_geom::acoustics::AcousticEmitter {
+                    id: src.id.clone(),
+                    position: src.position,
+                    velocity: src.velocity,
+                    forward: [0.0, 0.0, 1.0],
+                    directivity: f64::from(src.directivity),
+                    gain: f64::from(src.gain),
+                    entity_id: *ignore_eid,
+                };
+                kerf_geom::acoustics::solve_acoustic_transfer(&scene, &emitter, &listener)
+            })
+            .collect()
+    }
+
+    /// Build a 4D [`kerf_oracle::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
+    /// listener pose and the scene's shared [`TriangleBvh`] acoustic transfers (wall occlusion,
+    /// early reflections, Eyring reverb) to every emitter, dynamic prop, and robot end-effector.
+    pub fn spatial_audio_request(
+        &self,
+        camera_idx: usize,
+        sample_rate: u32,
+        num_samples: usize,
+    ) -> kerf_oracle::AcousticFrameRequest {
+        let mesh = self.build_acoustic_bvh_mesh();
+        let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
+        if !mesh.materials.is_empty() {
+            scene.tri_materials = Some(&mesh.materials);
+        }
+        if !mesh.entity_ids.is_empty() {
+            scene.tri_entity_ids = Some(&mesh.entity_ids);
+        }
+        scene.ground_y = Some(self.spec.ground_y);
+
+        let (listener, raw_sources) = self.resolved_acoustic_sources_and_listener(camera_idx);
+        let mut sources = Vec::with_capacity(raw_sources.len());
+        let mut transfers = Vec::with_capacity(raw_sources.len());
+        for (src, ignore_eid) in raw_sources {
+            let emitter = kerf_geom::acoustics::AcousticEmitter {
+                id: src.id.clone(),
+                position: src.position,
+                velocity: src.velocity,
+                forward: [0.0, 0.0, 1.0],
+                directivity: f64::from(src.directivity),
+                gain: f64::from(src.gain),
+                entity_id: ignore_eid,
+            };
+            transfers.push(kerf_geom::acoustics::solve_acoustic_transfer(
+                &scene, &emitter, &listener,
+            ));
+            sources.push(src);
         }
         kerf_oracle::AcousticFrameRequest {
             time_secs: self.time_sec,
             sample_rate: sample_rate.max(8_000),
             num_samples,
-            listener_pose,
+            listener_pose: listener.pose,
+            listener_velocity: listener.velocity,
             sources,
+            transfers,
+            dry_signals: Vec::new(),
         }
     }
 
     /// Render a 4D camera-coupled stereo acoustic frame using `oracle` (defaulting to the
-    /// deterministic zero-model [`kerf_audio::SpatialFoleyAudioOracle`]).
+    /// deterministic zero-model [`kerf_audio::SpatialFoleyAudioOracle`]) with full scene
+    /// [`TriangleBvh`] occlusion, early reflections, and Eyring reverb.
     pub fn render_spatial_audio(
         &self,
         camera_idx: usize,
@@ -1366,7 +1578,13 @@ impl SimEnv {
         let active: &dyn kerf_oracle::AudioOracle = match oracle {
             Some(o) => o,
             None => {
-                default_oracle = kerf_audio::SpatialFoleyAudioOracle::new();
+                let mut o = kerf_audio::SpatialFoleyAudioOracle::new();
+                for em in &self.spec.acoustic_emitters {
+                    if let Some(hz) = em.freq_hz {
+                        o = o.with_source_freq(em.id.clone(), hz);
+                    }
+                }
+                default_oracle = o;
                 &default_oracle
             }
         };
@@ -1833,6 +2051,16 @@ impl SimEnv {
     }
 }
 
+/// Shared posed [`TriangleBvh`] geometry + acoustic material metadata built once per scene frame
+/// for optical rendering, LiDAR, and 4D acoustics.
+#[derive(Clone, Debug)]
+pub struct AcousticBvhMesh {
+    pub bvh: TriangleBvh,
+    pub normals: Vec<[f64; 3]>,
+    pub materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
+    pub entity_ids: Vec<u32>,
+}
+
 /// Rayon-parallel batched `WorldStateArena` running $B$ independent [`SimEnv`] instances
 /// concurrently for vectorized reinforcement learning and domain-randomized data generation.
 #[derive(Clone, Debug)]
@@ -1896,6 +2124,19 @@ impl VecSimEnv {
                 let act = actions.get(i).unwrap_or(&default_action);
                 env.step(act)
             })
+            .collect()
+    }
+
+    /// Render 4D BVH-occluded spatial audio frames across all $B$ environments in parallel.
+    pub fn render_spatial_audio_all(
+        &self,
+        camera_idx: usize,
+        sample_rate: u32,
+        num_samples: usize,
+    ) -> Result<Vec<kerf_oracle::AcousticFrame>> {
+        self.envs
+            .par_iter()
+            .map(|env| env.render_spatial_audio(camera_idx, sample_rate, num_samples, None))
             .collect()
     }
 }
@@ -2442,6 +2683,7 @@ mod tests {
                 color: [0.85, 0.2, 0.2],
                 friction: 0.5,
                 restitution: 0.2,
+                acoustic_material: "concrete".into(),
             }],
             ground_y: 0.0,
             gravity: [0.0, -9.81, 0.0],
@@ -2492,6 +2734,7 @@ mod tests {
             rods: Vec::new(),
             field_wrangle: None,
             field_params: [0.0; 8],
+            acoustic_emitters: Vec::new(),
         }
     }
 
@@ -2745,5 +2988,99 @@ mod tests {
             .unwrap();
         assert_eq!(stepped.len(), 3);
         assert!(stepped[0].obs.q[0] > stepped[1].obs.q[0]);
+    }
+
+    #[test]
+    fn sim_env_bvh_wall_occlusion_and_vec_spatial_audio() {
+        // Place camera at (1.2, 1.0, +2) looking toward -Z and off-camera alarm at (1.2, 1.0, -2)
+        // (clear of the robot base at the origin so the ground-plane bounce is unobstructed).
+        let mut clear_spec = sample_env_spec();
+        clear_spec.props.clear();
+        clear_spec.cameras[0].eye = [1.2, 1.0, 2.0];
+        clear_spec.cameras[0].target = [1.2, 1.0, -2.0];
+        clear_spec.acoustic_emitters = vec![EnvAcousticEmitterSpec {
+            id: "behind_wall_alarm".into(),
+            position: [1.2, 1.0, -2.0],
+            velocity: [0.0; 3],
+            gain: 1.0,
+            directivity: 0.0,
+            freq_hz: Some(720.0),
+        }];
+
+        // Add a tall concrete partition wall at z = 0 between camera (+2) and alarm (-2).
+        let mut walled_spec = clear_spec.clone();
+        walled_spec.props.push(EnvPropSpec {
+            name: "concrete_wall".into(),
+            entity_id: 2001,
+            shape: PropShapeSpec::Box {
+                half_extents: [3.0, 2.0, 0.15],
+            },
+            mass: 0.0,
+            initial_pos: [0.0, 2.0, 0.0],
+            color: [0.6, 0.6, 0.6],
+            friction: 0.5,
+            restitution: 0.1,
+            acoustic_material: "concrete".into(),
+        });
+
+        let mut env_clear = SimEnv::new(clear_spec).unwrap();
+        let mut env_walled = SimEnv::new(walled_spec.clone()).unwrap();
+        env_clear.reset(0, None).unwrap();
+        env_walled.reset(0, None).unwrap();
+
+        let tr_clear = env_clear.solve_acoustic_transfers(0);
+        let tr_walled = env_walled.solve_acoustic_transfers(0);
+        let alarm_clear = tr_clear
+            .iter()
+            .find(|t| t.emitter_id == "behind_wall_alarm")
+            .expect("clear alarm transfer");
+        let alarm_walled = tr_walled
+            .iter()
+            .find(|t| t.emitter_id == "behind_wall_alarm")
+            .expect("walled alarm transfer");
+
+        assert_eq!(alarm_clear.direct.occluder_count, 0);
+        assert!(alarm_walled.direct.occluder_count >= 1);
+        assert!(
+            alarm_walled.direct.lowpass_cutoff_hz < alarm_clear.direct.lowpass_cutoff_hz * 0.25,
+            "concrete wall must muffle alarm behind wall: clear={} walled={}",
+            alarm_clear.direct.lowpass_cutoff_hz,
+            alarm_walled.direct.lowpass_cutoff_hz
+        );
+        assert!(
+            !alarm_clear.early_reflections.is_empty(),
+            "ground plane must contribute deterministic early reflection"
+        );
+
+        let f_clear = env_clear
+            .render_spatial_audio(0, 48_000, 2048, None)
+            .unwrap();
+        let f_walled = env_walled
+            .render_spatial_audio(0, 48_000, 2048, None)
+            .unwrap();
+        let rms = |buf: &[f32]| -> f64 {
+            (buf.iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / buf.len() as f64)
+                .sqrt()
+        };
+        assert!(
+            rms(&f_walled.interleaved_f32) < rms(&f_clear.interleaved_f32) * 0.5,
+            "walled SimEnv spatial audio must be strongly attenuated vs clear: clear={} walled={}",
+            rms(&f_clear.interleaved_f32),
+            rms(&f_walled.interleaved_f32)
+        );
+        // Even behind the concrete wall, the robot still hears the attenuated/muffled alarm!
+        assert!(
+            rms(&f_walled.interleaved_f32) > 1e-4,
+            "robot must still detect muffled acoustic signal behind wall"
+        );
+
+        // Batched VecSimEnv parallel spatial audio rendering.
+        let vec_env = VecSimEnv::new(walled_spec, 2).unwrap();
+        let frames = vec_env.render_spatial_audio_all(0, 48_000, 512).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].interleaved_f32.len(), 1024);
     }
 }

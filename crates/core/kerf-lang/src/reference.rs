@@ -343,6 +343,7 @@ const BRIEF: &[(&str, &[&str])] = &[
     ("audio.midi", &[]),
     ("audio.plugin", &[]),
     ("audio.sfx", &[]),
+    ("audio.world_mic", &[]),
     ("camera", &["pan", "tilt", "roll", "fov"]),
     (
         "mesh",

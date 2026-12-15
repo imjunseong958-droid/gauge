@@ -253,16 +253,65 @@ impl CompiledWorldsheet {
                         mat,
                     )
                 };
-                kerf_audio::Program::lenient_in_dir_with_foley(
+                let acoustic_provider = crate::draw::build_sequence_acoustic_provider(
+                    &self.project,
+                    &self.catalog,
+                    self.sequence(),
+                    self.base_dir.as_deref(),
+                    None,
+                );
+                kerf_audio::Program::lenient_in_dir_with_providers(
                     &self.project,
                     &self.catalog,
                     Some(self.sequence().id.as_str()),
                     self.base_dir.as_deref(),
                     Some(&foley_provider),
+                    acoustic_provider,
                 )
             })
             .as_ref()
             .map(|(program, left)| (program, left.as_slice()))
+    }
+
+    /// Compile the program's sound evaluated through a non-monotone [`kerf_model::TimeWarp`]
+    /// (bullet-time, slow-motion, reverse playback), pulling back both live physics excitations
+    /// (`audio.foley`) and 4D BVH acoustic trajectories (`audio.world_mic`) coherently.
+    pub fn sound_warped(
+        &self,
+        warp: &kerf_model::TimeWarp,
+    ) -> Result<kerf_audio::Program, kerf_audio::PlanError> {
+        let project_arc = Arc::clone(&self.project);
+        let catalog_arc = Arc::clone(&self.catalog);
+        let base_dir_owned = self.base_dir.clone();
+        let warp_foley = warp.clone();
+        let foley_provider = move |seq_id: &str, mat: kerf_audio::foley::ModalMaterial| {
+            let Some(seq) = project_arc.sequence(seq_id) else {
+                return Vec::new();
+            };
+            crate::draw::extract_foley_events_for_sequence_warped(
+                &project_arc,
+                &catalog_arc,
+                seq,
+                base_dir_owned.as_deref(),
+                mat,
+                Some(&warp_foley),
+            )
+        };
+        let acoustic_provider = crate::draw::build_sequence_acoustic_provider(
+            &self.project,
+            &self.catalog,
+            self.sequence(),
+            self.base_dir.as_deref(),
+            Some(warp.clone()),
+        );
+        kerf_audio::Program::new_in_dir_with_providers(
+            &self.project,
+            &self.catalog,
+            Some(self.sequence().id.as_str()),
+            self.base_dir.as_deref(),
+            Some(&foley_provider),
+            acoustic_provider,
+        )
     }
 
     /// Whether the compositor can draw the program: why not, where it cannot.
@@ -677,5 +726,158 @@ sequence main rate=24 size=320x180 audio=48000
         assert_eq!(late_report.active_video_clips, vec!["late_ball".to_owned()]);
         assert_eq!(late_report.retained_audio_voices, 0);
         assert_eq!(late_report.pruned_audio_voices, 3);
+    }
+
+    #[test]
+    fn three_layer_audio_world_mic_bvh_occlusion_bypass_and_time_warp() {
+        use kerf_model::{TimeWarp, WarpInterp, WarpKnot};
+
+        // 1. Non-spatial EDM riser vs audio.world_mic(bypass=1) must be bit-identical (P = I).
+        let dry_src = r#"kerf 1
+
+sequence main rate=24 size=320x180 audio=48000
+  track a1 audio
+    clip r1 gen=audio.sfx@1 at=0s dur=0.5s
+      set kind=riser
+      set pitch_hz=440
+"#;
+        let bypass_src = r#"kerf 1
+
+sequence main rate=24 size=320x180 audio=48000
+  track a1 audio
+    clip r1 gen=audio.sfx@1 at=0s dur=0.5s
+      set kind=riser
+      set pitch_hz=440
+      fx audio.world_mic@1 x=0 y=0 z=-2 bypass=1
+"#;
+        let dry_proj = kerf_lang::parse_document(dry_src, Catalog::builtin())
+            .expect("parse dry")
+            .project;
+        let bypass_proj = kerf_lang::parse_document(bypass_src, Catalog::builtin())
+            .expect("parse bypass")
+            .project;
+        let dry_ws = CompiledWorldsheet::compile(&dry_proj, Catalog::builtin(), Some("main"))
+            .expect("compile dry");
+        let bypass_ws = CompiledWorldsheet::compile(&bypass_proj, Catalog::builtin(), Some("main"))
+            .expect("compile bypass");
+        let dry_pcm = dry_ws
+            .sound()
+            .expect("dry sound")
+            .render(Arc::new(SilentLibrary), 0, 24_000);
+        let bypass_pcm =
+            bypass_ws
+                .sound()
+                .expect("bypass sound")
+                .render(Arc::new(SilentLibrary), 0, 24_000);
+        assert_eq!(
+            dry_pcm, bypass_pcm,
+            "audio.world_mic bypass=1 (P=I) must match unbound non-spatial track bit-for-bit"
+        );
+
+        // 2. Spatialized riser behind a static 3D wall in the sequence BVH must attenuate vs open air.
+        let open_src = r#"kerf 1
+
+sequence main rate=24 size=320x180 audio=48000
+  track v1 video
+    clip floor gen=mesh@1 at=0s dur=1s
+      set kind=box
+      set physics=static
+      set y=2.0
+      set scale_x=4.0
+      set scale_y=0.1
+  track a1 audio
+    clip turbine gen=audio.sfx@1 at=0s dur=0.6s
+      set kind=riser
+      set pitch_hz=600
+      fx audio.world_mic@1 x=0 y=0 z=-2 listener_x=0 listener_y=0 listener_z=2
+"#;
+        let walled_src = r#"kerf 1
+
+sequence main rate=24 size=320x180 audio=48000
+  track v1 video
+    clip wall gen=mesh@1 at=0s dur=1s
+      set kind=box
+      set physics=static
+      set x=0
+      set y=0
+      set z=0
+      set scale_x=6.0
+      set scale_y=6.0
+  track a1 audio
+    clip turbine gen=audio.sfx@1 at=0s dur=0.6s
+      set kind=riser
+      set pitch_hz=600
+      fx audio.world_mic@1 x=0 y=0 z=-2 listener_x=0 listener_y=0 listener_z=2
+"#;
+        let open_proj = kerf_lang::parse_document(open_src, Catalog::builtin())
+            .expect("parse open")
+            .project;
+        let walled_proj = kerf_lang::parse_document(walled_src, Catalog::builtin())
+            .expect("parse walled")
+            .project;
+        let open_ws = CompiledWorldsheet::compile(&open_proj, Catalog::builtin(), Some("main"))
+            .expect("compile open");
+        let walled_ws = CompiledWorldsheet::compile(&walled_proj, Catalog::builtin(), Some("main"))
+            .expect("compile walled");
+        let open_pcm =
+            open_ws
+                .sound()
+                .expect("open sound")
+                .render(Arc::new(SilentLibrary), 0, 28_800);
+        let walled_pcm =
+            walled_ws
+                .sound()
+                .expect("walled sound")
+                .render(Arc::new(SilentLibrary), 0, 28_800);
+        let rms = |buf: &[f32]| -> f64 {
+            (buf.iter()
+                .map(|&s| f64::from(s) * f64::from(s))
+                .sum::<f64>()
+                / buf.len() as f64)
+                .sqrt()
+        };
+        assert!(
+            rms(&walled_pcm) < rms(&open_pcm) * 0.45,
+            "3D BVH wall must attenuate audio.world_mic stream: open={} walled={}",
+            rms(&open_pcm),
+            rms(&walled_pcm)
+        );
+
+        // 3. Chunk-size invariance of Mixer running audio.world_mic.
+        let prog = walled_ws.sound().expect("walled sound");
+        let mut chunked_mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut chunked_pcm = vec![0.0f32; 28_800 * 2];
+        let mut pos = 0usize;
+        for &sz in &[17usize, 131, 512, 2048, 7000, 19_092] {
+            let take = sz.min(28_800 - pos);
+            chunked_mixer.pull(&mut chunked_pcm[pos * 2..(pos + take) * 2]);
+            pos += take;
+        }
+        assert_eq!(pos, 28_800);
+        assert_eq!(
+            walled_pcm, chunked_pcm,
+            "audio.world_mic inside Mixer must remain strictly chunk-size invariant"
+        );
+
+        // 4. TimeWarp coherent sound_warped compilation succeeds and renders audibly.
+        let warp = TimeWarp::piecewise(
+            vec![
+                WarpKnot::new(Time::ZERO, Time::ZERO, WarpInterp::Linear),
+                WarpKnot::new(
+                    Time::from_seconds(0.6).unwrap(),
+                    Time::from_seconds(0.3).unwrap(),
+                    WarpInterp::Linear,
+                ),
+            ],
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        let warped_prog = open_ws.sound_warped(&warp).expect("sound_warped");
+        let warped_pcm = warped_prog.render(Arc::new(SilentLibrary), 0, 28_800);
+        assert!(
+            rms(&warped_pcm) > 1e-3,
+            "warped worldsheet audio must be audible"
+        );
     }
 }

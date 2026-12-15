@@ -27,6 +27,7 @@
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
+pub mod acoustics;
 pub mod bvh;
 pub mod dec;
 pub mod dual;

@@ -1,6 +1,7 @@
 //! Future 4D spatial audio / acoustic wavefield oracle contract coupled to listener `Se3`.
 
 use crate::{OracleBackendKind, OracleContext, OracleDescriptor, OracleError, OracleResult};
+use kerf_geom::acoustics::AcousticTransfer;
 use kerf_geom::lie::Se3;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,19 @@ pub struct AcousticFrameRequest {
     pub sample_rate: u32,
     pub num_samples: usize,
     pub listener_pose: Se3,
+    /// Listener linear velocity in world coordinates (m/s) for exact acoustic Doppler.
+    #[serde(default)]
+    pub listener_velocity: [f64; 3],
     pub sources: Vec<SpatialAudioSource>,
+    /// Optional BVH-solved 4D [`AcousticTransfer`] packets (indexed aligned with `sources` or
+    /// matched by `emitter_id`). When empty, free-field retarded-cone transfer is derived on the
+    /// fly from `sources` and `listener_pose`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<AcousticTransfer>,
+    /// Optional mono dry source PCM signals (one `Vec<f32>` per source, at `sample_rate`) to
+    /// spatialize through `transfers` instead of synthesizing a fallback modal excitation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dry_signals: Vec<Vec<f32>>,
 }
 
 /// Rendered interleaved PCM float32 audio block.

@@ -58,13 +58,45 @@ pub struct ContactSheetCandidateSpec {
     pub params: Option<Vec<f32>>,
 }
 
+/// Axis-aligned acoustic wall/obstacle slab used by [`AudioStudioRequest::SpatialRender`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcousticWallSpec {
+    pub center: [f64; 3],
+    pub half_extents: [f64; 3],
+    #[serde(default = "default_concrete_mat")]
+    pub material: String,
+}
+
+fn default_concrete_mat() -> String {
+    "concrete".to_owned()
+}
+
 /// Unified studio request executed by [`run_studio_request`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AudioStudioRequest {
     /// Always-on procedural SFX & transition synthesis (fire, wind, riser, impact, whoosh).
+    /// Non-spatial bypass ($\mathcal{P}=I$, zero 3D overhead).
     SfxRender {
         events: Vec<SfxEvent>,
+        duration_sec: f64,
+        #[serde(alias = "output_wav")]
+        out: String,
+    },
+    /// Render Layer-1 procedural SFX bound to a 3D [`kerf_geom::acoustics::AcousticEmitter`]
+    /// through the 4D BVH acoustic transfer operator ($\mathcal{P}_{4\text{D}}$) with optional
+    /// walls, room enclosure, occlusion low-pass, early reflections, and Eyring reverb.
+    SpatialRender {
+        events: Vec<SfxEvent>,
+        emitter: kerf_geom::acoustics::AcousticEmitter,
+        #[serde(default)]
+        listener: kerf_geom::acoustics::AcousticListener,
+        #[serde(default)]
+        walls: Vec<AcousticWallSpec>,
+        #[serde(default)]
+        room_size: Option<[f64; 3]>,
+        #[serde(default = "default_concrete_mat")]
+        room_material: String,
         duration_sec: f64,
         #[serde(alias = "output_wav")]
         out: String,
@@ -287,6 +319,70 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 "duration_sec": (pcm.len() / CHANNELS) as f64 / f64::from(RATE),
                 "rms_db": fp.rms_db,
                 "fingerprint": fp,
+            }))
+        }
+        AudioStudioRequest::SpatialRender {
+            events,
+            emitter,
+            listener,
+            walls,
+            room_size,
+            room_material,
+            duration_sec,
+            out,
+        } => {
+            if !duration_sec.is_finite() || *duration_sec <= 0.0 || *duration_sec > 600.0 {
+                return Err("duration_sec must be finite and in (0, 600]".to_owned());
+            }
+            let mesh = build_studio_acoustic_mesh(walls, *room_size, room_material);
+            let bvh = kerf_geom::bvh::TriangleBvh::build(&mesh.positions, &mesh.triangles);
+            let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &mesh.normals);
+            if !mesh.materials.is_empty() {
+                scene.tri_materials = Some(&mesh.materials);
+            }
+            let transfer = kerf_geom::acoustics::solve_acoustic_transfer(&scene, emitter, listener);
+
+            // Synthesize dry Layer-1 SFX centered at origin, then pass through P_4D.
+            let dry_listener = FoleyListener {
+                position: [0.0; 3],
+                right: [1.0, 0.0, 0.0],
+                ..FoleyListener::default()
+            };
+            let dry_stereo = synthesize_sfx(events, *duration_sec, dry_listener);
+            let dry_frames = dry_stereo.len() / CHANNELS;
+            let extra_tail = ((transfer.direct.delay_sec + transfer.late_reverb.rt60_sec.min(1.5))
+                * f64::from(RATE))
+            .ceil() as usize;
+            let total_frames = dry_frames + extra_tail;
+            let mut mono = vec![0.0f32; total_frames];
+            for i in 0..dry_frames {
+                mono[i] = 0.5 * (dry_stereo[2 * i] + dry_stereo[2 * i + 1]);
+            }
+            let mut node =
+                crate::spatial::AcousticTransferNode::new(crate::spatial::SpatialTransferConfig {
+                    sample_rate: RATE,
+                    max_delay_sec: (transfer.direct.delay_sec + 0.35).clamp(0.5, 2.0),
+                    ..crate::spatial::SpatialTransferConfig::default()
+                });
+            node.set_transfer(&transfer);
+            let mut pcm = vec![0.0f32; total_frames * CHANNELS];
+            node.process_mono(&mono, &mut pcm);
+            for s in &mut pcm {
+                *s = s.tanh();
+            }
+            let out_path = resolve_path(base_dir, out);
+            write_wav(&out_path, &pcm)?;
+            let fp = extract_fingerprint(&pcm);
+            Ok(json!({
+                "op": "spatial_render",
+                "output_wav": out_path.to_string_lossy(),
+                "sample_rate": RATE,
+                "channels": CHANNELS,
+                "frames": total_frames,
+                "duration_sec": total_frames as f64 / f64::from(RATE),
+                "rms_db": fp.rms_db,
+                "fingerprint": fp,
+                "transfer": transfer,
             }))
         }
         AudioStudioRequest::ScanPlugins {
@@ -721,6 +817,82 @@ fn load_plugin_instance(
     base_dir: &Path,
 ) -> Result<Box<dyn PluginInstance>, String> {
     load_daw_plugin(plugin_id, patch_path, params, None, base_dir)
+}
+
+#[derive(Default)]
+struct StudioAcousticMesh {
+    positions: Vec<[f64; 3]>,
+    triangles: Vec<[u32; 3]>,
+    normals: Vec<[f64; 3]>,
+    materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
+}
+
+impl StudioAcousticMesh {
+    fn append_aabb_box(
+        &mut self,
+        center: [f64; 3],
+        half: [f64; 3],
+        inward: bool,
+        mat: kerf_geom::acoustics::AcousticMaterial,
+    ) {
+        let base = self.positions.len() as u32;
+        let [cx, cy, cz] = center;
+        let [hx, hy, hz] = [
+            half[0].abs().max(1e-3),
+            half[1].abs().max(1e-3),
+            half[2].abs().max(1e-3),
+        ];
+        self.positions.extend_from_slice(&[
+            [cx - hx, cy - hy, cz - hz],
+            [cx + hx, cy - hy, cz - hz],
+            [cx + hx, cy + hy, cz - hz],
+            [cx - hx, cy + hy, cz - hz],
+            [cx - hx, cy - hy, cz + hz],
+            [cx + hx, cy - hy, cz + hz],
+            [cx + hx, cy + hy, cz + hz],
+            [cx - hx, cy + hy, cz + hz],
+        ]);
+        let s = if inward { -1.0 } else { 1.0 };
+        let faces: [([u32; 3], [u32; 3], [f64; 3]); 6] = [
+            ([0, 1, 2], [0, 2, 3], [0.0, 0.0, -s]),
+            ([4, 6, 5], [4, 7, 6], [0.0, 0.0, s]),
+            ([0, 3, 7], [0, 7, 4], [-s, 0.0, 0.0]),
+            ([1, 5, 6], [1, 6, 2], [s, 0.0, 0.0]),
+            ([0, 4, 5], [0, 5, 1], [0.0, -s, 0.0]),
+            ([3, 2, 6], [3, 6, 7], [0.0, s, 0.0]),
+        ];
+        for (t0, t1, n) in faces {
+            self.triangles
+                .push([base + t0[0], base + t0[1], base + t0[2]]);
+            self.triangles
+                .push([base + t1[0], base + t1[1], base + t1[2]]);
+            self.normals.push(n);
+            self.normals.push(n);
+            self.materials.push(mat);
+            self.materials.push(mat);
+        }
+    }
+}
+
+fn build_studio_acoustic_mesh(
+    walls: &[AcousticWallSpec],
+    room_size: Option<[f64; 3]>,
+    room_material: &str,
+) -> StudioAcousticMesh {
+    let mut mesh = StudioAcousticMesh::default();
+    if let Some([sx, sy, sz]) = room_size
+        && sx > 0.1
+        && sy > 0.1
+        && sz > 0.1
+    {
+        let mat = kerf_geom::acoustics::AcousticMaterial::from_name(room_material);
+        mesh.append_aabb_box([0.0, 0.0, 0.0], [sx * 0.5, sy * 0.5, sz * 0.5], true, mat);
+    }
+    for w in walls {
+        let mat = kerf_geom::acoustics::AcousticMaterial::from_name(&w.material);
+        mesh.append_aabb_box(w.center, w.half_extents, false, mat);
+    }
+    mesh
 }
 
 #[cfg(test)]

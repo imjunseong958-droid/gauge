@@ -441,15 +441,26 @@ fn node_vs_collider(p: [f64; 3], radius: f64, col: &Collider) -> Option<([f64; 3
             ];
             let diff = sub3(p, clamped);
             let d = len3(diff);
-            if d < radius {
-                let n = if d > 1e-10 {
-                    mul3(diff, 1.0 / d)
+            if d > 1e-10 {
+                if d < radius {
+                    Some((mul3(diff, 1.0 / d), radius - d))
                 } else {
-                    [0.0, 1.0, 0.0]
-                };
-                Some((n, radius - d))
+                    None
+                }
             } else {
-                None
+                // Rod center lies inside the box: push out along nearest face with full depth
+                // `radius + min_face_dist` so deep penetrations never stick or invert.
+                let dx = half_extents[0] - p[0].abs();
+                let dy = half_extents[1] - p[1].abs();
+                let dz = half_extents[2] - p[2].abs();
+                let (n, face_dist) = if dx <= dy && dx <= dz {
+                    ([if p[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0], dx)
+                } else if dy <= dz {
+                    ([0.0, if p[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0], dy)
+                } else {
+                    ([0.0, 0.0, if p[2] >= 0.0 { 1.0 } else { -1.0 }], dz)
+                };
+                Some((n, radius + face_dist))
             }
         }
         Collider::TriangleMesh(mesh) => {
@@ -634,5 +645,29 @@ mod tests {
         let geo = rod.to_geo_table().unwrap();
         assert_eq!(geo.point_count(), 7);
         assert_eq!(geo.prim_count(), 1);
+    }
+
+    #[test]
+    fn rod_node_inside_box_collider_exits_through_nearest_face() {
+        let mut rod = CosseratRod::straight(
+            [0.35, -0.1, 0.0],
+            [0.35, 0.1, 0.0],
+            2,
+            CosseratRodConfig {
+                gravity: [0.0; 3],
+                radius: 0.05,
+                ..Default::default()
+            },
+        );
+        let obstacle = Collider::Box {
+            half_extents: [0.5, 0.5, 0.5],
+        };
+        rod.step(1.0 / 120.0, &[obstacle]);
+        for p in &rod.positions {
+            assert!(
+                p[0] >= 0.5 + 0.05 - 1e-4,
+                "rod node inside box near +X face should exit to x >= 0.55, got {p:?}"
+            );
+        }
     }
 }

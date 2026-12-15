@@ -348,6 +348,8 @@ pub struct CouplingStepReport {
     pub rod_to_solid_impulse_norm: f64,
     /// Per-solid accumulated reaction wrenches (`owner`, `SolidReaction`) for sensor readout.
     pub reactions: Vec<(SolidOwner, SolidReaction)>,
+    /// Unified impulse events emitted during this step for direct Modal Foley synthesis.
+    pub impulse_events: Vec<crate::arena::ArenaImpulseEvent>,
 }
 
 /// Project relative velocity `v_rel` onto the unilateral separating Coulomb friction cone for
@@ -392,16 +394,17 @@ pub fn couple_cloth_with_solids(
             continue;
         }
         let m = (spec.area_density * area_mass[vi]).max(1e-6);
-        let v_before = state.velocities[vi];
 
         for (si, solid) in solids.iter().enumerate() {
             let sample = solid.query(*pos);
             let pen = contact_margin - sample.phi;
             if pen > 0.0 {
-                // Push vertex out to the solid surface + apply relative Coulomb velocity projection.
+                // Capture `v_before` per solid contact so touching multiple solids in one step
+                // strictly conserves momentum without double-counting prior impulses.
+                let v_before = state.velocities[vi];
                 let dp = mul3(sample.normal, pen);
                 *pos = add3(*pos, dp);
-                let v_rel = sub3(state.velocities[vi], sample.surface_vel);
+                let v_rel = sub3(v_before, sample.surface_vel);
                 let v_rel_proj = project_coulomb_velocity(v_rel, sample.normal, solid.friction);
                 let v_after = add3(sample.surface_vel, v_rel_proj);
                 // Include positional correction velocity impulse for exact discrete momentum transfer.
@@ -409,6 +412,7 @@ pub fn couple_cloth_with_solids(
                 state.velocities[vi] = v_after;
                 let imp_on_solid = mul3(dv_total, -m);
                 reactions[si].add_impulse_at(*pos, solid.pose.trans, imp_on_solid);
+                reactions[si].added_mass += m;
             }
         }
     }
@@ -435,14 +439,14 @@ pub fn couple_rod_with_solids(
             continue;
         }
         let m = 1.0 / wi;
-        let v_before = rod.velocities[i];
         for (si, solid) in solids.iter().enumerate() {
             let sample = solid.query(rod.positions[i]);
             let pen = r - sample.phi;
             if pen > 0.0 {
+                let v_before = rod.velocities[i];
                 let dp = mul3(sample.normal, pen);
                 rod.positions[i] = add3(rod.positions[i], dp);
-                let v_rel = sub3(rod.velocities[i], sample.surface_vel);
+                let v_rel = sub3(v_before, sample.surface_vel);
                 let mu = 0.5 * (rod.config.friction + solid.friction);
                 let v_rel_proj = project_coulomb_velocity(v_rel, sample.normal, mu);
                 let v_after = add3(sample.surface_vel, v_rel_proj);
@@ -450,6 +454,7 @@ pub fn couple_rod_with_solids(
                 rod.velocities[i] = v_after;
                 let imp_on_solid = mul3(dv_total, -m);
                 reactions[si].add_impulse_at(rod.positions[i], solid.pose.trans, imp_on_solid);
+                reactions[si].added_mass += m;
             }
         }
     }
@@ -627,22 +632,79 @@ impl CoupledMultiphysicsWorld {
         }
 
         // 5. Route accumulated reaction wrenches/impulses back into Articulations & RigidBodies
-        //    with Robin Added-Mass Impedance Stabilization (Causin-Gerbeau-Nobile 2005):
-        //    dv = dp / (m_solid + m_added), unconditionally preventing added-mass instability at
-        //    low solid-to-fluid density ratios while reducing identically when m_added == 0.
-        for (solid, reaction) in solids.iter().zip(total_reactions.iter()) {
+        //    with Scattering / Wave-Variable Robin Impedance Stabilization (Anderson & Spong 1989;
+        //    Causin-Gerbeau-Nobile 2005):
+        //    - Characteristic Robin impedance `Z = m_added / dt`, damping effective impulse transfer
+        //      by `m_solid / (m_solid + m_added)` for BOTH `RigidBody` and `ArticulationLink`.
+        //    - Reduces identically to raw Newton impulse when `m_added == 0`, while strictly
+        //      preventing added-mass energy blowup when `m_added >> m_solid`.
+        for (si, (solid, reaction)) in solids.iter().zip(total_reactions.iter()).enumerate() {
             report.reactions.push((solid.owner, *reaction));
             if reaction.contact_samples == 0 {
                 continue;
             }
+            let imp_mag = len3(reaction.linear_impulse);
+            if imp_mag > 1e-6 {
+                let n_dir = mul3(reaction.linear_impulse, 1.0 / imp_mag);
+                let (body_a, kind) = match solid.owner {
+                    SolidOwner::ArticulationLink { link, .. } => (
+                        link as u32,
+                        crate::arena::ArenaEventKind::ArticulationContact,
+                    ),
+                    SolidOwner::RigidBody(bi) => {
+                        (bi as u32, crate::arena::ArenaEventKind::ContinuumImpact)
+                    }
+                    SolidOwner::Kinematic(ki) => {
+                        (ki as u32, crate::arena::ArenaEventKind::ContinuumImpact)
+                    }
+                };
+                report.impulse_events.push(crate::arena::ArenaImpulseEvent {
+                    time_sec: 0.0,
+                    pos: solid.pose.trans,
+                    normal: n_dir,
+                    impulse_ns: imp_mag,
+                    body_a,
+                    body_b: si as u32,
+                    material_tag: 0,
+                    kind,
+                });
+            }
+            let r_char = match solid.geometry {
+                SolidGeometry::Sphere { radius } => radius.max(0.02),
+                SolidGeometry::Box { half_extents } => {
+                    ((half_extents[0] + half_extents[1] + half_extents[2]) / 3.0).max(0.02)
+                }
+                SolidGeometry::Capsule { radius, length } => (radius + 0.5 * length).max(0.02),
+                SolidGeometry::Cup {
+                    outer_radius,
+                    height,
+                    ..
+                } => outer_radius.max(0.5 * height).max(0.02),
+                SolidGeometry::SparseSdf(_) => 0.1,
+            };
+            let m_added = reaction.added_mass.max(0.0);
+            let i_added = 0.4 * m_added * r_char * r_char;
+
             match solid.owner {
                 SolidOwner::ArticulationLink { articulation, link } => {
                     if let Some(art) = self.articulations.get_mut(articulation) {
+                        let m_link = art
+                            .skeleton
+                            .joints
+                            .get(link)
+                            .map_or(1.0, |j| j.inertia.mass.max(1e-3));
+                        let i_link = (0.4 * m_link * r_char * r_char).max(1e-5);
+                        // Robin / wave-variable scattering gain: `alpha = m_link / (m_link + m_added)`
+                        // in `(0, 1]`, guaranteeing strictly passive added-mass attenuation.
+                        let alpha_lin = m_link / (m_link + m_added);
+                        let alpha_ang = i_link / (i_link + i_added);
+                        let lin_stab = mul3(reaction.linear_impulse, alpha_lin);
+                        let ang_stab = mul3(reaction.angular_impulse, alpha_ang);
                         let link_origin = art.link_poses()[link].trans;
                         let r_shift = sub3(solid.pose.trans, link_origin);
                         let inv_dt = 1.0 / dt;
-                        let f = mul3(reaction.linear_impulse, inv_dt);
-                        let t = add3(mul3(reaction.angular_impulse, inv_dt), cross3(r_shift, f));
+                        let f = mul3(lin_stab, inv_dt);
+                        let t = add3(mul3(ang_stab, inv_dt), cross3(r_shift, f));
                         art.add_external_wrench_world(link, [t[0], t[1], t[2], f[0], f[1], f[2]]);
                     }
                 }
@@ -651,18 +713,10 @@ impl CoupledMultiphysicsWorld {
                         && body.is_dynamic()
                     {
                         let m_solid = 1.0 / body.inv_mass;
-                        let m_eff = m_solid + reaction.added_mass.max(0.0);
+                        let m_eff = m_solid + m_added;
                         let inv_m_eff = 1.0 / m_eff;
                         body.twist.v = add3(body.twist.v, mul3(reaction.linear_impulse, inv_m_eff));
 
-                        let r_char = match body.collider {
-                            Collider::Sphere { radius } => radius,
-                            Collider::Box { half_extents } => {
-                                (half_extents[0] + half_extents[1] + half_extents[2]) / 3.0
-                            }
-                            _ => 0.1,
-                        };
-                        let i_added = 0.4 * reaction.added_mass.max(0.0) * r_char * r_char;
                         let ang_local =
                             body.pose.rot.inverse().rotate_vec(reaction.angular_impulse);
                         let dw_local = [
@@ -1177,5 +1231,134 @@ mod tests {
             world.rigid_bodies[1].twist.v,
             world.rigid_bodies[2].twist.v
         );
+    }
+
+    #[test]
+    fn cloth_multi_solid_contact_does_not_double_count_momentum_and_emits_events() {
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        let n = 4usize;
+        for iz in 0..=n {
+            for ix in 0..=n {
+                let x = (ix as f64 / n as f64 - 0.5) * 0.8;
+                let z = (iz as f64 / n as f64 - 0.5) * 0.8;
+                verts.push([x, 0.50, z]);
+            }
+        }
+        let s = n + 1;
+        for iz in 0..n {
+            for ix in 0..n {
+                let a = (iz * s + ix) as u32;
+                let b = a + 1;
+                let c = a + s as u32;
+                let d = c + 1;
+                tris.push([a, c, b]);
+                tris.push([b, c, d]);
+            }
+        }
+        let mut cloth_spec =
+            SurfaceMeshSpec::try_new(verts, tris, crate::world::DEFAULT_STEP_FLICKS).unwrap();
+        cloth_spec.area_density = 0.5;
+        cloth_spec.stretch_stiffness = 40.0;
+        let mut cloth_state = cloth_spec.initial_state();
+        for v in &mut cloth_state.velocities {
+            v[1] = -2.0;
+        }
+        // Two overlapping dynamic spheres beneath the cloth: before fixing `v_before` scoping,
+        // the second sphere inherited the first sphere's velocity change and double-counted impulse.
+        let s1 = RigidBody::dynamic_sphere([-0.05, 0.36, 0.0], [0.0; 3], 0.16, 1.0);
+        let s2 = RigidBody::dynamic_sphere([0.05, 0.36, 0.0], [0.0; 3], 0.16, 1.0);
+        let mut world = CoupledMultiphysicsWorld {
+            rigid_bodies: vec![s1, s2],
+            cloth: Some((cloth_spec, cloth_state)),
+            gravity: [0.0; 3],
+            cloth_contact_margin: 0.02,
+            ..Default::default()
+        };
+        let p_cloth_0: f64 = {
+            let (spec, st) = world.cloth.as_ref().unwrap();
+            let m = spec.operator().mass();
+            st.velocities
+                .iter()
+                .enumerate()
+                .map(|(i, v)| spec.area_density * m[i] * v[1])
+                .sum()
+        };
+        let rep = world.step(1.0 / 120.0).unwrap();
+        assert!(rep.cloth_to_solid_impulse_norm > 1e-4);
+        assert!(
+            !rep.impulse_events.is_empty(),
+            "coupled solver must emit structured impulse_events for foley/arena"
+        );
+        let p_cloth_1: f64 = {
+            let (spec, st) = world.cloth.as_ref().unwrap();
+            let m = spec.operator().mass();
+            st.velocities
+                .iter()
+                .enumerate()
+                .map(|(i, v)| spec.area_density * m[i] * v[1])
+                .sum()
+        };
+        let p_solids_1: f64 = world
+            .rigid_bodies
+            .iter()
+            .map(|b| (1.0 / b.inv_mass) * b.twist.v[1])
+            .sum();
+        // Total momentum cannot exceed initial cloth momentum magnitude due to double counting.
+        assert!(
+            (p_cloth_1 + p_solids_1 - p_cloth_0).abs() < 0.35 * p_cloth_0.abs() + 1e-3,
+            "multi-solid cloth contact momentum drift too large: p0={p_cloth_0}, p1_cloth={p_cloth_1}, p1_solids={p_solids_1}"
+        );
+    }
+
+    #[test]
+    fn robin_impedance_stabilizes_light_articulation_link_in_dense_mpm() {
+        let mut mpm = MpmSolver::new(MpmConfig {
+            dims: [12, 12, 12],
+            voxel_size: 0.1,
+            origin: [-0.6, 0.0, -0.6],
+            gravity: [0.0, -9.81, 0.0],
+            ..MpmConfig::default()
+        })
+        .unwrap();
+        let mut cube = seed_box([0.28, 0.28, 0.28], [1, 1, 1]).unwrap();
+        for p in &mut cube.positions {
+            p[1] += 0.45;
+        }
+        mpm.seed_from_geo(&cube, 0.06, 1000.0, [0.0; 3]).unwrap();
+
+        let mut skel = Skeleton::new("light_paddle");
+        skel.add_joint(JointSpec {
+            name: "slider".into(),
+            parent: None,
+            rest_local: Se3::from_translation([0.0, 0.45, 0.0]),
+            joint_type: JointType::Prismatic {
+                axis: [0.0, 1.0, 0.0],
+            },
+            limits: None,
+            inertia: LinkInertia::from_sphere(0.015, 0.12),
+            collider: Some(LinkCollider {
+                shape: LinkShape::Sphere { radius: 0.12 },
+                local_pose: Se3::IDENTITY,
+                friction: 0.3,
+                restitution: 0.0,
+            }),
+        })
+        .unwrap();
+        let art = ArticulationState::new(skel, ArticulationConfig::default());
+        let mut world = CoupledMultiphysicsWorld {
+            mpm: Some(mpm),
+            articulations: vec![art],
+            gravity: [0.0, -9.81, 0.0],
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            world.step(1.0 / 120.0).unwrap();
+            let qd = world.articulations[0].qd[0];
+            assert!(
+                qd.is_finite() && qd.abs() < 60.0,
+                "Robin impedance must bound lightweight articulation link velocity: qd={qd}"
+            );
+        }
     }
 }

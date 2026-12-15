@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
-use crate::sim_graph::{CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec};
+use crate::sim_graph::{CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec};
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
 #[derive(Clone, Debug)]
@@ -285,6 +285,9 @@ pub struct EnvSpec {
     /// Optional two-way coupled 3D MAC Eulerian fluid/smoke substrate.
     #[serde(default)]
     pub fluid: Option<CoupledFluidSpec>,
+    /// Optional two-way coupled deformable DEC cloth substrate.
+    #[serde(default)]
+    pub cloth: Option<CoupledClothSpec>,
     /// Optional two-way coupled 1D Cosserat elastic rods (cables, ropes, wires).
     #[serde(default)]
     pub rods: Vec<CoupledRodSpec>,
@@ -1012,8 +1015,12 @@ impl SimEnv {
         self.prev_cam_poses = self.resolved_camera_poses();
         self.last_momentum_residual = 0.0;
 
-        // Initialize unified two-way multiphysics substrates (MPM, Fluid, Rods) when requested.
-        if self.spec.mpm.is_some() || self.spec.fluid.is_some() || !self.spec.rods.is_empty() {
+        // Initialize unified two-way multiphysics substrates (MPM, Fluid, Cloth, Rods) when requested.
+        if self.spec.mpm.is_some()
+            || self.spec.fluid.is_some()
+            || self.spec.cloth.is_some()
+            || !self.spec.rods.is_empty()
+        {
             let mut world = CoupledMultiphysicsWorld {
                 gravity: self.spec.gravity,
                 static_colliders: vec![Collider::Plane {
@@ -1065,6 +1072,44 @@ impl SimEnv {
                         velocity: e.velocity,
                     })
                     .collect();
+            }
+            if let Some(cs) = &self.spec.cloth {
+                let eval = eval_geo_graph(&cs.graph)
+                    .map_err(|e| EngineError::msg(format!("evaluating env cloth geo: {e}")))?;
+                let tris = eval.geo.triangulate_point_indices();
+                if tris.is_empty() {
+                    return Err(EngineError::msg(
+                        "env cloth requires input surface geometry with at least one polygon",
+                    ));
+                }
+                let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
+                    self.spec.fps
+                } else {
+                    24.0
+                };
+                let sub = self.spec.substeps.max(1) as f64;
+                let step_flicks = ((kerf_model::time::FLICKS_PER_SECOND as f64) / (fps * sub))
+                    .round()
+                    .max(1.0) as i64;
+                let mut spec = kerf_sim::surface::SurfaceMeshSpec::try_new(
+                    eval.geo.positions.clone(),
+                    tris,
+                    step_flicks,
+                )
+                .map_err(|e| EngineError::msg(format!("building env cloth spec: {e}")))?;
+                spec.gravity = self.spec.gravity;
+                spec.stretch_stiffness = cs.stretch_stiffness.max(0.0);
+                spec.bending_stiffness = cs.bending_stiffness.max(0.0);
+                spec.area_density = cs.area_density.max(1e-4);
+                spec.linear_damping = cs.linear_damping.max(0.0);
+                for &v in &cs.pinned_vertices {
+                    if v < spec.pinned.len() {
+                        spec.pinned[v] = true;
+                    }
+                }
+                let state = spec.initial_state();
+                world.cloth = Some((spec, state));
+                world.cloth_contact_margin = cs.contact_margin.max(1e-4);
             }
             for rs in &self.spec.rods {
                 let mut rod = CosseratRod::straight(
@@ -2761,6 +2806,7 @@ mod tests {
             foley_material: "metal".into(),
             mpm: None,
             fluid: None,
+            cloth: None,
             rods: Vec::new(),
             field_wrangle: None,
             field_params: [0.0; 8],

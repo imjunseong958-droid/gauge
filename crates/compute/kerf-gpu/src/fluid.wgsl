@@ -19,6 +19,7 @@ struct FluidUniforms {
 @group(0) @binding(3) var<storage, read_write> vel_w: array<f32>;
 @group(0) @binding(4) var<storage, read_write> div_buf: array<f32>;
 @group(0) @binding(5) var<storage, read_write> press_buf: array<f32>;
+@group(0) @binding(6) var<storage, read_write> aux_buf: array<f32>;
 
 fn idx_cell(i: u32, j: u32, k: u32) -> u32 {
     return i + u.dims.x * (j + u.dims.y * k);
@@ -367,4 +368,63 @@ fn advect_scalar(@builtin(global_invocation_id) gid: vec3<u32>) {
     let back_y = f32(j) - vy * u.params.w;
     let back_z = f32(k) - vz * u.params.w;
     press_buf[idx_cell(i, j, k)] = sample_scalar_trilin(back_x, back_y, back_z) * u.extra.x;
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn advect_scalar_forward(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let j = gid.y;
+    let k = gid.z;
+    if i >= u.dims.x || j >= u.dims.y || k >= u.dims.z { return; }
+    let vx = 0.5 * (vel_u[idx_u(i, j, k)] + vel_u[idx_u(i + 1u, j, k)]);
+    let vy = 0.5 * (vel_v[idx_v(i, j, k)] + vel_v[idx_v(i, j + 1u, k)]);
+    let vz = 0.5 * (vel_w[idx_w(i, j, k)] + vel_w[idx_w(i, j, k + 1u)]);
+    let fwd_x = f32(i) + vx * u.params.w;
+    let fwd_y = f32(j) + vy * u.params.w;
+    let fwd_z = f32(k) + vz * u.params.w;
+    press_buf[idx_cell(i, j, k)] = sample_scalar_trilin(fwd_x, fwd_y, fwd_z);
+}
+
+// Second-order MacCormack scalar correction clamped to the 8-corner local min/max of `div_buf`
+// (`phi_n`) at the backtraced departure cell, updating `press_buf` (`phi_hat`) in place.
+@compute @workgroup_size(4, 4, 4)
+fn advect_scalar_maccormack_clamp(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let j = gid.y;
+    let k = gid.z;
+    if i >= u.dims.x || j >= u.dims.y || k >= u.dims.z { return; }
+    let vx = 0.5 * (vel_u[idx_u(i, j, k)] + vel_u[idx_u(i + 1u, j, k)]);
+    let vy = 0.5 * (vel_v[idx_v(i, j, k)] + vel_v[idx_v(i, j + 1u, k)]);
+    let vz = 0.5 * (vel_w[idx_w(i, j, k)] + vel_w[idx_w(i, j, k + 1u)]);
+    let nx = i32(u.dims.x);
+    let ny = i32(u.dims.y);
+    let nz = i32(u.dims.z);
+    let back_x = clamp(f32(i) - vx * u.params.w, 0.0, f32(nx - 1));
+    let back_y = clamp(f32(j) - vy * u.params.w, 0.0, f32(ny - 1));
+    let back_z = clamp(f32(k) - vz * u.params.w, 0.0, f32(nz - 1));
+    let ix = min(i32(floor(back_x)), nx - 1);
+    let iy = min(i32(floor(back_y)), ny - 1);
+    let iz = min(i32(floor(back_z)), nz - 1);
+    let ix1 = min(ix + 1, nx - 1);
+    let iy1 = min(iy + 1, ny - 1);
+    let iz1 = min(iz + 1, nz - 1);
+
+    let c000 = div_buf[idx_cell(u32(ix), u32(iy), u32(iz))];
+    let c100 = div_buf[idx_cell(u32(ix1), u32(iy), u32(iz))];
+    let c010 = div_buf[idx_cell(u32(ix), u32(iy1), u32(iz))];
+    let c110 = div_buf[idx_cell(u32(ix1), u32(iy1), u32(iz))];
+    let c001 = div_buf[idx_cell(u32(ix), u32(iy), u32(iz1))];
+    let c101 = div_buf[idx_cell(u32(ix1), u32(iy), u32(iz1))];
+    let c011 = div_buf[idx_cell(u32(ix), u32(iy1), u32(iz1))];
+    let c111 = div_buf[idx_cell(u32(ix1), u32(iy1), u32(iz1))];
+
+    let lo = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111)));
+    let hi = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
+
+    let c = idx_cell(i, j, k);
+    let phi_n = div_buf[c];
+    let phi_hat = press_buf[c];
+    let phi_back = aux_buf[c];
+    let corr = phi_hat + 0.5 * (phi_n - phi_back);
+    press_buf[c] = clamp(corr, lo, hi) * u.extra.x;
 }

@@ -576,6 +576,7 @@ mod tests {
             foley_material: "concrete".into(),
             mpm: None,
             fluid: None,
+            cloth: None,
             rods: Vec::new(),
             field_wrangle: None,
             field_params: [0.0; 8],

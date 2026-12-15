@@ -519,13 +519,27 @@ impl ArticulationState {
                         dt * self.qd[off + 2],
                     ]);
                     let mut w_next = (r_cur * dr).normalized().log();
-                    if let Some(lim) = j.limits
-                        && lim.upper > 0.0
-                    {
-                        let ang = len3(w_next);
-                        if ang > lim.upper && ang > 1e-12 {
-                            let s = lim.upper / ang;
-                            w_next = mul3(w_next, s);
+                    if let Some(lim) = j.limits {
+                        let max_cone = if lim.upper > 0.0 {
+                            lim.upper
+                        } else if lim.lower < 0.0 {
+                            lim.lower.abs()
+                        } else {
+                            0.0
+                        };
+                        if max_cone > 0.0 {
+                            let ang = len3(w_next);
+                            if ang > max_cone && ang > 1e-12 {
+                                let axis = mul3(w_next, 1.0 / ang);
+                                w_next = mul3(axis, max_cone);
+                                let qd_vec = [self.qd[off], self.qd[off + 1], self.qd[off + 2]];
+                                let vn = dot3(qd_vec, axis);
+                                if vn > 0.0 {
+                                    self.qd[off] -= axis[0] * vn;
+                                    self.qd[off + 1] -= axis[1] * vn;
+                                    self.qd[off + 2] -= axis[2] * vn;
+                                }
+                            }
                         }
                     }
                     self.q[off] = w_next[0];
@@ -581,17 +595,15 @@ impl ArticulationState {
                             wrench_world[3] += total_f[0];
                             wrench_world[4] += total_f[1];
                             wrench_world[5] += total_f[2];
-                            if self.ws.contacts.len() < self.ws.contacts.capacity() {
-                                self.ws.contacts.push(ArticulationContactPatch {
-                                    link_index: i,
-                                    world_point: contact_pt,
-                                    world_normal: normal,
-                                    penetration: pen,
-                                    normal_force: fn_vec,
-                                    friction_force: ft_vec,
-                                    slip_speed: slip,
-                                });
-                            }
+                            self.ws.contacts.push(ArticulationContactPatch {
+                                link_index: i,
+                                world_point: contact_pt,
+                                world_normal: normal,
+                                penetration: pen,
+                                normal_force: fn_vec,
+                                friction_force: ft_vec,
+                                slip_speed: slip,
+                            });
                         }
                     }
 
@@ -642,17 +654,15 @@ impl ArticulationState {
                                 body.twist.omega = add3(body.twist.omega, dw_world);
                             }
 
-                            if self.ws.contacts.len() < self.ws.contacts.capacity() {
-                                self.ws.contacts.push(ArticulationContactPatch {
-                                    link_index: i,
-                                    world_point: contact_pt,
-                                    world_normal: normal,
-                                    penetration: pen,
-                                    normal_force: fn_vec,
-                                    friction_force: ft_vec,
-                                    slip_speed: slip,
-                                });
-                            }
+                            self.ws.contacts.push(ArticulationContactPatch {
+                                link_index: i,
+                                world_point: contact_pt,
+                                world_normal: normal,
+                                penetration: pen,
+                                normal_force: fn_vec,
+                                friction_force: ft_vec,
+                                slip_speed: slip,
+                            });
                         }
                     }
                 }
@@ -1017,28 +1027,47 @@ fn sphere_vs_collider(
             ];
             let diff = sub3(local, clamped);
             let d = len3(diff);
-            if d < radius {
-                let n_local = if d > 1e-10 {
-                    mul3(diff, 1.0 / d)
+            if d > 1e-10 {
+                if d < radius {
+                    let n_local = mul3(diff, 1.0 / d);
+                    let n_world = col_pose.rot.rotate_vec(n_local);
+                    let pt_world = col_pose.apply_point(clamped);
+                    let pen = radius - d;
+                    Some((pt_world, n_world, pen))
                 } else {
-                    // Inside box: push out along nearest face.
-                    let dx = half_extents[0] - local[0].abs();
-                    let dy = half_extents[1] - local[1].abs();
-                    let dz = half_extents[2] - local[2].abs();
-                    if dx <= dy && dx <= dz {
-                        [if local[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0]
-                    } else if dy <= dz {
-                        [0.0, if local[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0]
-                    } else {
-                        [0.0, 0.0, if local[2] >= 0.0 { 1.0 } else { -1.0 }]
-                    }
+                    None
+                }
+            } else {
+                // Sphere center lies inside the box: project contact point onto nearest face
+                // and compute exact penetration depth `radius + face_dist`.
+                let dx = half_extents[0] - local[0].abs();
+                let dy = half_extents[1] - local[1].abs();
+                let dz = half_extents[2] - local[2].abs();
+                let (n_local, pt_local, face_dist) = if dx <= dy && dx <= dz {
+                    let sx = if local[0] >= 0.0 { 1.0 } else { -1.0 };
+                    (
+                        [sx, 0.0, 0.0],
+                        [sx * half_extents[0], local[1], local[2]],
+                        dx,
+                    )
+                } else if dy <= dz {
+                    let sy = if local[1] >= 0.0 { 1.0 } else { -1.0 };
+                    (
+                        [0.0, sy, 0.0],
+                        [local[0], sy * half_extents[1], local[2]],
+                        dy,
+                    )
+                } else {
+                    let sz = if local[2] >= 0.0 { 1.0 } else { -1.0 };
+                    (
+                        [0.0, 0.0, sz],
+                        [local[0], local[1], sz * half_extents[2]],
+                        dz,
+                    )
                 };
                 let n_world = col_pose.rot.rotate_vec(n_local);
-                let pt_world = col_pose.apply_point(clamped);
-                let pen = radius - d;
-                Some((pt_world, n_world, pen))
-            } else {
-                None
+                let pt_world = col_pose.apply_point(pt_local);
+                Some((pt_world, n_world, radius + face_dist))
             }
         }
         Collider::TriangleMesh(mesh) => {
@@ -1365,6 +1394,69 @@ mod tests {
         assert!(
             tip_y > -1.55,
             "link tunneled through ground plane: tip_y={tip_y}"
+        );
+    }
+
+    #[test]
+    fn sphere_inside_box_reports_nearest_face_contact_and_exact_depth() {
+        let box_col = Collider::Box {
+            half_extents: [0.5, 0.5, 0.5],
+        };
+        let (pt, n, pen) = sphere_vs_collider([0.35, 0.0, 0.0], 0.1, &box_col, Se3::IDENTITY)
+            .expect("inside sphere must collide");
+        assert!((n[0] - 1.0).abs() < 1e-9 && n[1].abs() < 1e-9 && n[2].abs() < 1e-9);
+        assert!(
+            (pt[0] - 0.5).abs() < 1e-9,
+            "contact point must sit on +X face: {pt:?}"
+        );
+        // face_dist = 0.5 - 0.35 = 0.15, so pen = radius (0.1) + face_dist (0.15) = 0.25.
+        assert!((pen - 0.25).abs() < 1e-9, "expected depth 0.25, got {pen}");
+    }
+
+    #[test]
+    fn spherical_joint_cone_limit_clamps_angle_and_cancels_outward_radial_velocity() {
+        let mut skel = Skeleton::new("ball_joint");
+        skel.add_joint(JointSpec {
+            name: "ball".into(),
+            parent: None,
+            rest_local: Se3::IDENTITY,
+            joint_type: JointType::Spherical,
+            limits: Some(JointLimits {
+                lower: -0.5,
+                upper: 0.5,
+                effort: 0.0,
+                velocity: 50.0,
+                damping: 0.0,
+                friction: 0.0,
+            }),
+            inertia: LinkInertia::from_sphere(1.0, 0.2),
+            collider: None,
+        })
+        .unwrap();
+        let mut state = ArticulationState::new(
+            skel,
+            ArticulationConfig {
+                gravity: [0.0; 3],
+                ..Default::default()
+            },
+        );
+        // Push past the 0.5 rad cone limit around +X with strong outward angular velocity.
+        state.q = vec![0.49, 0.0, 0.0];
+        state.qd = vec![10.0, 0.5, 0.0];
+        let mut bodies = [];
+        state.step(1.0 / 60.0, &[], &mut bodies);
+        let mag =
+            (state.q[0] * state.q[0] + state.q[1] * state.q[1] + state.q[2] * state.q[2]).sqrt();
+        assert!(
+            mag <= 0.5 + 1e-6,
+            "spherical cone angle exceeded limit: {mag}"
+        );
+        let radial_v =
+            (state.q[0] * state.qd[0] + state.q[1] * state.qd[1] + state.q[2] * state.qd[2])
+                / mag.max(1e-9);
+        assert!(
+            radial_v <= 1e-6,
+            "outward radial angular velocity must be canceled at spherical cone limit: radial_v={radial_v}"
         );
     }
 }

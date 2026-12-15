@@ -182,10 +182,9 @@ fn audio_and_field_domains_match_cpu_dual_ad_and_emit_wgsl() {
     );
 
     // 2. Field domain: 3D buoyancy/density/SDF field expression (`fn fused_field`).
-    let field_prog = CompiledProgram::compile_field(
-        "vec4(v.x, v.y + p0 * (temp - 293.15) * rho, v.z, sdf)",
-    )
-    .unwrap();
+    let field_prog =
+        CompiledProgram::compile_field("vec4(v.x, v.y + p0 * (temp - 293.15) * rho, v.z, sdf)")
+            .unwrap();
     assert_eq!(field_prog.domain(), KernelDomain::Field);
     let field_wgsl = field_prog.emit_wgsl();
     assert_eq!(field_wgsl.entry_point, "fused_field");
@@ -208,5 +207,9 @@ fn audio_and_field_domains_match_cpu_dual_ad_and_emit_wgsl() {
     assert!((f_out[1] - 8.4).abs() < 1e-4, "got {:?}", f_out);
     assert!((f_out[3] + 0.05).abs() < 1e-6);
     let f_dual = field_prog.eval_field_dual(&fp, &fu, DualSeed::Roughness);
-    assert!((f_dual[1].deriv - 10.0).abs() < 1e-4, "got {}", f_dual[1].deriv);
+    assert!(
+        (f_dual[1].deriv - 10.0).abs() < 1e-4,
+        "got {}",
+        f_dual[1].deriv
+    );
 }

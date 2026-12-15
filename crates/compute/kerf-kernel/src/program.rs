@@ -1612,9 +1612,11 @@ impl CompiledProgram {
         match self.domain {
             KernelDomain::Image => self.emit_image_wgsl_inner(),
             KernelDomain::Surface => self.emit_surface_wgsl_inner(),
-            KernelDomain::Geometry => {
-                self.emit_storage_wgsl_inner(KernelDomain::Geometry, "fused_geometry", "Geometry Wrangle")
-            }
+            KernelDomain::Geometry => self.emit_storage_wgsl_inner(
+                KernelDomain::Geometry,
+                "fused_geometry",
+                "Geometry Wrangle",
+            ),
             KernelDomain::Audio => {
                 self.emit_storage_wgsl_inner(KernelDomain::Audio, "fused_audio", "Audio DSP")
             }

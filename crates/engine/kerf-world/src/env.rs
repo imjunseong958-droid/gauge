@@ -1453,7 +1453,11 @@ impl SimEnv {
                     camera_target: cam_target,
                     camera_up: [cam_up[0] as f32, cam_up[1] as f32, cam_up[2] as f32],
                     fov_deg: cam.fov_y_deg as f32,
-                    light_dir: [light_dir[0] as f32, light_dir[1] as f32, light_dir[2] as f32],
+                    light_dir: [
+                        light_dir[0] as f32,
+                        light_dir[1] as f32,
+                        light_dir[2] as f32,
+                    ],
                     light_color_acescg: light_col,
                     ambient_color_acescg: amb,
                     shadow_steps: 8,

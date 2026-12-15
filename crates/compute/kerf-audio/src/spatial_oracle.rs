@@ -148,8 +148,7 @@ impl AudioOracle for SpatialFoleyAudioOracle {
             for i in 0..req.num_samples {
                 let t = req.time_secs + (i as f64) * inv_sr;
                 // Two-mode harmonic modal body (fundamental + 2.41x damped partial).
-                let sig =
-                    (0.75 * (TAU * f0 * t).sin() + 0.25 * (TAU * f0 * 2.41 * t).sin()) as f32;
+                let sig = (0.75 * (TAU * f0 * t).sin() + 0.25 * (TAU * f0 * 2.41 * t).sin()) as f32;
                 out[2 * i] += sig * gain_l;
                 out[2 * i + 1] += sig * gain_r;
             }
@@ -178,7 +177,7 @@ mod tests {
         let n = (interleaved.len() / 2).max(1) as f32;
         let mut l2 = 0.0f32;
         let mut r2 = 0.0f32;
-        for ch in interleaved.chunks_exact(2) {
+        for ch in interleaved.as_chunks::<2>().0 {
             l2 += ch[0] * ch[0];
             r2 += ch[1] * ch[1];
         }

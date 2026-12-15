@@ -248,7 +248,13 @@ pub(super) fn merge_track(
         solo: pick("solo", &base.solo, &ours.solo, &theirs.solo, clashes),
         bus: pick("bus", &base.bus, &ours.bus, &theirs.bus, clashes),
         sends: pick("sends", &base.sends, &ours.sends, &theirs.sends, clashes),
-        params: pick("params", &base.params, &ours.params, &theirs.params, clashes),
+        params: pick(
+            "params",
+            &base.params,
+            &ours.params,
+            &theirs.params,
+            clashes,
+        ),
         effects: pick(
             "effects",
             &base.effects,

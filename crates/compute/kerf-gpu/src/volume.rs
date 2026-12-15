@@ -156,6 +156,8 @@ struct VolumeUniforms {
     flat_id: [f32; 4],
 }
 
+type VolumeRaymarchOutput = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
+
 impl Gpu {
     fn volume_kernels(&self) -> Option<&Kernels> {
         self.volume
@@ -202,7 +204,7 @@ impl Gpu {
         params: &VolumeRaymarchParams,
         density: SparseVolumeView<'_>,
         temperature: Option<SparseVolumeView<'_>>,
-    ) -> Option<(Vec<f32>, Vec<f32>, Option<Vec<f32>>)> {
+    ) -> Option<VolumeRaymarchOutput> {
         if self.failed.load(Ordering::Relaxed) || params.width == 0 || params.height == 0 {
             return None;
         }

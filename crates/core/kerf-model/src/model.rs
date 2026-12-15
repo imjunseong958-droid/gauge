@@ -463,8 +463,7 @@ impl Sequence {
         while !left.is_empty() {
             let (ready, rest): (Vec<&Bus>, Vec<&Bus>) = left.iter().partition(|bus| {
                 !left.iter().any(|other| {
-                    other.to.as_ref() == Some(&bus.id)
-                        || other.sends.iter().any(|s| s.to == bus.id)
+                    other.to.as_ref() == Some(&bus.id) || other.sends.iter().any(|s| s.to == bus.id)
                 })
             });
             if ready.is_empty() {

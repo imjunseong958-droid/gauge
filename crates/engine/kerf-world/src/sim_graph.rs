@@ -1111,11 +1111,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
 
             let vbd_plane = obs.iter().find_map(|o| match *o {
                 IpcObstacle::Plane { point, normal } => {
-                    let len = (normal[0] * normal[0]
-                        + normal[1] * normal[1]
-                        + normal[2] * normal[2])
-                        .sqrt()
-                        .max(1e-12);
+                    let len =
+                        (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                            .sqrt()
+                            .max(1e-12);
                     let n = [
                         (normal[0] / len) as f32,
                         (normal[1] / len) as f32,
@@ -1127,8 +1126,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 }
                 _ => None,
             });
-            let vbd_eligible = *use_gpu_vbd
-                && !obs.iter().any(|o| !matches!(o, IpcObstacle::Plane { .. }));
+            let vbd_eligible =
+                *use_gpu_vbd && !obs.iter().any(|o| !matches!(o, IpcObstacle::Plane { .. }));
             let vbd_req = VbdSurfaceRequest {
                 dt: dt as f32,
                 stretch_k: spec.stretch_stiffness as f32,
@@ -1142,7 +1141,9 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 for _sub in 0..substeps {
                     if vbd_eligible
                         && let Some(backend) = sim_gpu_backend()
-                        && backend.step_surface_vbd(&spec, &mut state, &vbd_req).is_some()
+                        && backend
+                            .step_surface_vbd(&spec, &mut state, &vbd_req)
+                            .is_some()
                     {
                         gpu_accelerated = true;
                         continue;
@@ -1289,8 +1290,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         .or_else(|| {
                             sim_gpu_hooks()
                                 .and_then(|hooks| (hooks.step_fluid)(&mut grid, &sim_emitters, dt))
-                        })
-                    {
+                        }) {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
@@ -1476,8 +1476,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         .and_then(|b| b.step_mpm_one(&mut solver, dt))
                         .or_else(|| {
                             sim_gpu_hooks().and_then(|hooks| (hooks.step_mpm)(&mut solver, dt))
-                        })
-                    {
+                        }) {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
@@ -2197,23 +2196,20 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
 
             let endpoint_pos = |ep: PhsEndpointSpec| -> Result<[f64; 3]> {
                 match ep {
-                    PhsEndpointSpec::RigidBody { index } => phs_bodies
-                        .get(index)
-                        .map(|b| b.position)
-                        .ok_or_else(|| {
+                    PhsEndpointSpec::RigidBody { index } => {
+                        phs_bodies.get(index).map(|b| b.position).ok_or_else(|| {
                             EngineError::msg(format!(
                                 "PHS port rigid body index {index} out of bounds"
                             ))
-                        }),
-                    PhsEndpointSpec::SurfaceVertex { index } => state
-                        .positions
-                        .get(index)
-                        .copied()
-                        .ok_or_else(|| {
+                        })
+                    }
+                    PhsEndpointSpec::SurfaceVertex { index } => {
+                        state.positions.get(index).copied().ok_or_else(|| {
                             EngineError::msg(format!(
                                 "PHS port surface vertex index {index} out of bounds"
                             ))
-                        }),
+                        })
+                    }
                 }
             };
             let to_ep = |ep: PhsEndpointSpec| match ep {

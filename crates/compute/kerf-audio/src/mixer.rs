@@ -257,10 +257,10 @@ impl SeqNode {
         let mut bus_advance = vec![0usize; nb];
         for b in (0..nb).rev() {
             let mut adv = 0usize;
-            if let Some(to) = plan.buses[b].to {
-                if to < nb {
-                    adv = adv.max(bus_advance[to] + bus_latencies[to]);
-                }
+            if let Some(to) = plan.buses[b].to
+                && to < nb
+            {
+                adv = adv.max(bus_advance[to] + bus_latencies[to]);
             }
             for s in &plan.buses[b].sends {
                 if s.bus < nb {
@@ -323,10 +323,10 @@ impl SeqNode {
         let mut tracks = Vec::with_capacity(plan.tracks.len());
         for (idx, track_plan) in plan.tracks.iter().enumerate() {
             let mut adv = 0usize;
-            if let Some(to) = track_plan.to {
-                if to < nb {
-                    adv = adv.max(bus_advance[to] + bus_latencies[to]);
-                }
+            if let Some(to) = track_plan.to
+                && to < nb
+            {
+                adv = adv.max(bus_advance[to] + bus_latencies[to]);
             }
             for s in &track_plan.sends {
                 if s.bus < nb {

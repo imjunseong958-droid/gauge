@@ -828,8 +828,7 @@ impl<'a> Planner<'a> {
         params: &kerf_model::Params,
     ) -> Result<FoleyVoicePlan, PlanError> {
         let duration_sec = clip.duration.seconds().max(0.05);
-        let default_mat =
-            parse_modal_material(&static_str(params, "material").unwrap_or_default());
+        let default_mat = parse_modal_material(&static_str(params, "material").unwrap_or_default());
         let scale = static_num(params, "scale", 1.0).clamp(0.0, 10.0) as f32;
         let events: Vec<FoleyEvent> = if let Some(ev_json) = static_str(params, "events") {
             serde_json::from_str(&ev_json).map_err(|e| {
@@ -911,7 +910,9 @@ impl<'a> Planner<'a> {
                 }
                 (SourcePlan::Media(media.path.clone()), 0)
             }
-            Content::Sequence { sequence: seq_id, .. } => {
+            Content::Sequence {
+                sequence: seq_id, ..
+            } => {
                 if self.nesting.len() >= MAX_NESTING || self.nesting.contains(seq_id) {
                     let deep = unsupported(&clip.id, "sequences nested this deep");
                     return self.leave(deep, true);
@@ -993,7 +994,7 @@ impl<'a> Planner<'a> {
 }
 
 /// Convenience helper converting sample count at [`RATE`] to duration in seconds.
-#[allow(dead_code, reason = "internal helper for timing diagnostics")]
+#[expect(dead_code, reason = "internal helper for timing diagnostics")]
 pub(crate) fn samples_to_seconds(samples: i64) -> f64 {
     samples as f64 / f64::from(RATE)
 }

@@ -14,9 +14,7 @@
 use crate::atlas::{extract_fingerprint, AcousticFingerprint};
 use crate::foley::encode_wav_stereo_48k;
 use crate::midi::{MidiClip, TempoMap};
-use crate::plugin::{
-    instantiate_builtin, KerfPatch, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES,
-};
+use crate::plugin::{instantiate_builtin, KerfPatch, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES};
 use crate::plugin_bridge::{resolve_plugin_host_cmd, PluginWorkerPool};
 use crate::sfx::{decode_wav_pcm16_stereo, SfxEvent};
 use crate::source::{Decoded, Library, Reader};
@@ -354,7 +352,10 @@ fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<Compiled
                 let notes_json = serde_json::to_string(&merged)
                     .map_err(|e| format!("serializing MIDI track `{}`: {e}", tr.id))?;
                 let mut gen_params = Params::new();
-                gen_params.insert("plugin".to_owned(), Param::Static(Value::Text(plugin_id.clone())));
+                gen_params.insert(
+                    "plugin".to_owned(),
+                    Param::Static(Value::Text(plugin_id.clone())),
+                );
                 if let Some(pp) = patch_path {
                     gen_params.insert("patch".to_owned(), Param::Static(Value::Text(pp.clone())));
                 }
@@ -457,7 +458,10 @@ fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<Compiled
                 let ev_json = serde_json::to_string(events)
                     .map_err(|e| format!("serializing SFX track `{}`: {e}", tr.id))?;
                 let mut gen_params = Params::new();
-                gen_params.insert("kind".to_owned(), Param::Static(Value::Text("custom".to_owned())));
+                gen_params.insert(
+                    "kind".to_owned(),
+                    Param::Static(Value::Text("custom".to_owned())),
+                );
                 gen_params.insert("events".to_owned(), Param::Static(Value::Text(ev_json)));
                 let clip = Clip::new(
                     clip_id,
@@ -701,7 +705,10 @@ fn fx_stage_to_effect(stage: &FxStageSpec) -> Effect {
         Param::Static(Value::Text(stage.plugin_id.clone())),
     );
     if let Some(patch) = &stage.patch_path {
-        params.insert("patch".to_owned(), Param::Static(Value::Text(patch.clone())));
+        params.insert(
+            "patch".to_owned(),
+            Param::Static(Value::Text(patch.clone())),
+        );
     }
     if let Some(vals) = &stage.params
         && !vals.is_empty()

@@ -761,9 +761,10 @@ mod tests {
         let tris = base_geo.triangulate_point_indices();
         let dec_op = CotangentOperator::build(&base_geo.positions, &tris).unwrap();
         let edges = extract_unique_edges(&base_geo);
-        let program =
-            CompiledProgram::compile_geometry("vec4(P.x * p0, P.y + p1 + p2 * P.x * P.x, P.z, 1.0)")
-                .unwrap();
+        let program = CompiledProgram::compile_geometry(
+            "vec4(P.x * p0, P.y + p1 + p2 * P.x * P.x, P.z, 1.0)",
+        )
+        .unwrap();
 
         let phys = InversePhysicsSpec {
             gravity: [0.0, -9.81, 0.0],

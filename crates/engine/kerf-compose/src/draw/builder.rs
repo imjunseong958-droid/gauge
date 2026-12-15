@@ -14,6 +14,8 @@ pub(super) const MAX_NESTING: usize = 16;
 pub(super) struct Builder<'a> {
     pub(super) project: &'a Project,
     pub(super) catalog: &'a Catalog,
+    /// Optional project directory for resolving relative audio/MIDI/patch/foley sidecars.
+    pub(super) base_dir: Option<&'a std::path::Path>,
     /// Planned sequences by index; `None` while one is being planned.
     pub(super) sequences: Vec<Option<SequencePlan>>,
     /// The index of each nested sequence planned.
@@ -67,10 +69,11 @@ impl<'a> Builder<'a> {
         let heard = match self.heard.take() {
             Some(heard) => heard,
             None => {
-                let heard = kerf_audio::Program::lenient(
+                let heard = kerf_audio::Program::lenient_in_dir(
                     self.project,
                     self.catalog,
                     Some(sequence.id.as_str()),
+                    self.base_dir,
                 );
                 silent_to_effects(sequence, heard.as_ref().map(|(_, left)| left.as_slice()));
                 heard.ok().map(|(heard, _)| heard)

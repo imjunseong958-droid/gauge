@@ -339,6 +339,7 @@ const BRIEF: &[(&str, &[&str])] = &[
     ("audio.denoise", &[]),
     ("audio.foley", &[]),
     ("audio.gate", &[]),
+    ("audio.kernel", &[]),
     ("audio.midi", &[]),
     ("audio.plugin", &[]),
     ("audio.sfx", &[]),

@@ -17,9 +17,12 @@ mod echo;
 
 use crate::curve::number;
 use crate::plugin::{process_fx_chunked, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES};
-use crate::{time_of, CONTROL};
+use crate::{time_of, CONTROL, RATE};
+use kerf_kernel::program::{AudioSamplePoint, CompiledProgram, CpuScratch};
 use kerf_model::{Catalog, Param, Time, Value};
+use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The kinds of effect the catalog has for sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +37,7 @@ pub(crate) enum Kind {
     Delay,
     Reverb,
     Plugin,
+    Kernel,
 }
 
 impl Kind {
@@ -49,6 +53,7 @@ impl Kind {
             "audio.delay" => Self::Delay,
             "audio.reverb" => Self::Reverb,
             "audio.plugin" => Self::Plugin,
+            "audio.kernel" => Self::Kernel,
             _ => return None,
         })
     }
@@ -65,6 +70,7 @@ impl Kind {
             Self::Delay => "audio.delay",
             Self::Reverb => "audio.reverb",
             Self::Plugin => "audio.plugin",
+            Self::Kernel => "audio.kernel",
         }
     }
 
@@ -87,6 +93,9 @@ impl Kind {
             Self::Delay => &["time_ms", "feedback", "mix"],
             Self::Reverb => &["size", "mix"],
             Self::Plugin => &["mix"],
+            Self::Kernel => &[
+                "freq", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "mix",
+            ],
         }
     }
 }
@@ -100,6 +109,27 @@ pub(crate) struct PluginFxPlan {
     pub macro_deltas: Vec<f32>,
     pub host_cmd: Option<Vec<String>>,
     pub base_dir: PathBuf,
+}
+
+/// Pre-compiled [`kerf_kernel::program::CompiledProgram`] for an `audio.kernel` stage.
+#[derive(Clone)]
+pub(crate) struct CompiledAudioKernel {
+    pub code: String,
+    pub program: Arc<CompiledProgram>,
+}
+
+impl std::fmt::Debug for CompiledAudioKernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledAudioKernel")
+            .field("code", &self.code)
+            .finish()
+    }
+}
+
+impl PartialEq for CompiledAudioKernel {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+    }
 }
 
 fn parse_csv_f32(raw: &str) -> Option<Vec<f32>> {
@@ -142,6 +172,7 @@ pub(crate) struct EffectPlan {
     kind: Kind,
     params: Vec<Param>,
     plugin: Option<PluginFxPlan>,
+    kernel: Option<CompiledAudioKernel>,
 }
 
 impl EffectPlan {
@@ -188,10 +219,22 @@ impl EffectPlan {
         } else {
             None
         };
+        let kernel = if kind == Kind::Kernel {
+            let code = static_text(&effect.params, "code")
+                .unwrap_or_else(|| "vec2(left, right)".to_owned());
+            let program = CompiledProgram::compile_audio(&code).ok()?;
+            Some(CompiledAudioKernel {
+                code,
+                program: Arc::new(program),
+            })
+        } else {
+            None
+        };
         Some(Self {
             kind,
             params,
             plugin,
+            kernel,
         })
     }
 
@@ -227,6 +270,106 @@ trait Processor: Send {
     }
     /// Run on interleaved stereo frames, in place.
     fn run(&mut self, frames: &mut [f32]);
+    /// Run on interleaved stereo frames starting at `sample_offset` relative to the effect origin.
+    fn run_at(&mut self, frames: &mut [f32], _sample_offset: i64) {
+        self.run(frames);
+    }
+}
+
+/// Zero-allocation sample-accurate [`Processor`] executing a pre-compiled `KernelDomain::Audio`
+/// [`CompiledProgram`] across stereo audio streams.
+struct AudioKernelProcessor {
+    program: Option<Arc<CompiledProgram>>,
+    scratch: CpuScratch,
+    freq_hz: f32,
+    mix: f32,
+    /// Fixed 1-stage packed uniforms (`[time/prog/onset/mix, audio, p0..p3, p4..p7, c0, c1]`).
+    packed: [[f32; 4]; 6],
+}
+
+impl AudioKernelProcessor {
+    fn new(spec: Option<&CompiledAudioKernel>) -> Self {
+        let program = spec.map(|k| Arc::clone(&k.program));
+        let mut scratch = CpuScratch::new();
+        let packed = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [1.0; 4],
+            [0.0; 4],
+        ];
+        // Pre-warm scratch buffer capacity once at construction so real-time `run_at` allocates nothing.
+        if let Some(ref prog) = program {
+            let _ = prog.eval_audio_packed(&AudioSamplePoint::default(), &packed, &mut scratch);
+        }
+        Self {
+            program,
+            scratch,
+            freq_hz: 440.0,
+            mix: 1.0,
+            packed,
+        }
+    }
+}
+
+impl Processor for AudioKernelProcessor {
+    fn set(&mut self, values: &[f64]) {
+        if let Some(&f) = values.first() {
+            self.freq_hz = (f as f32).clamp(0.0, 24_000.0);
+        }
+        for i in 0..4 {
+            self.packed[2][i] = values.get(1 + i).copied().unwrap_or(0.0) as f32;
+            self.packed[3][i] = values.get(5 + i).copied().unwrap_or(0.0) as f32;
+        }
+        if let Some(&m) = values.get(9) {
+            self.mix = m.clamp(0.0, 1.0) as f32;
+            self.packed[0][3] = self.mix;
+        }
+    }
+
+    fn run(&mut self, frames: &mut [f32]) {
+        self.run_at(frames, 0);
+    }
+
+    fn run_at(&mut self, frames: &mut [f32], sample_offset: i64) {
+        let Some(program) = self.program.as_ref() else {
+            return;
+        };
+        let wet = self.mix;
+        if wet <= 1e-6 {
+            return;
+        }
+        let dry = 1.0 - wet;
+        let sr = RATE as f32;
+        let inv_sr = 1.0 / sr;
+        for (i, pair) in frames.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let sample_idx = sample_offset + i as i64;
+            let sample_time = (sample_idx as f64 / f64::from(RATE)) as f32;
+            let phase = (TAU as f64
+                * f64::from(self.freq_hz)
+                * (sample_idx as f64 * f64::from(inv_sr))) as f32;
+            self.packed[0][0] = sample_time;
+            let pt = AudioSamplePoint {
+                left: pair[0],
+                right: pair[1],
+                env: 1.0,
+                gain: 1.0,
+                phase,
+                freq_hz: self.freq_hz,
+                sample_rate: sr,
+                sample_time,
+                norm_t: 0.0,
+                sample_idx: sample_idx as f32,
+                num_samples: sr,
+            };
+            let out = program.eval_audio_packed(&pt, &self.packed, &mut self.scratch);
+            let wl = if out[0].is_finite() { out[0] } else { 0.0 };
+            let wr = if out[1].is_finite() { out[1] } else { 0.0 };
+            pair[0] = pair[0] * dry + wl * wet;
+            pair[1] = pair[1] * dry + wr * wet;
+        }
+    }
 }
 
 /// Wraps a built-in or out-of-process CLAP/VST3/NKS [`PluginInstance`] as a streaming
@@ -335,6 +478,7 @@ fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
         Kind::Delay => Box::new(echo::Echo::delay()),
         Kind::Reverb => Box::new(echo::Echo::reverb()),
         Kind::Plugin => Box::new(PluginFxProcessor::new(plan.plugin.as_ref())),
+        Kind::Kernel => Box::new(AudioKernelProcessor::new(plan.kernel.as_ref())),
     }
 }
 
@@ -382,7 +526,7 @@ impl Effect {
                 self.processor.set(&self.values);
                 self.set = true;
             }
-            self.processor.run(frames);
+            self.processor.run_at(frames, at - self.zero);
             return;
         }
         let total = (frames.len() / 2) as i64;
@@ -400,8 +544,10 @@ impl Effect {
                     self.set = true;
                 }
             }
-            self.processor
-                .run(&mut frames[(done * 2) as usize..(until * 2) as usize]);
+            self.processor.run_at(
+                &mut frames[(done * 2) as usize..(until * 2) as usize],
+                n - self.zero,
+            );
             done = until;
         }
     }

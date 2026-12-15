@@ -72,7 +72,12 @@ const CAPABILITIES: &[&str] = &[
     "env.create",
     "env.reset",
     "env.step",
+    "env.spatial_audio",
     "env.close",
+    "env.vec_create",
+    "env.vec_reset",
+    "env.vec_step",
+    "env.vec_close",
     "kerfd",
     "shutdown",
 ];
@@ -823,7 +828,12 @@ fn handle_method(
         "env.create" => handle_env_create(params),
         "env.reset" => handle_env_reset(params),
         "env.step" => handle_env_step(params),
+        "env.spatial_audio" => handle_env_spatial_audio(params),
         "env.close" => handle_env_close(params),
+        "env.vec_create" => handle_env_vec_create(params),
+        "env.vec_reset" => handle_env_vec_reset(params),
+        "env.vec_step" => handle_env_vec_step(params),
+        "env.vec_close" => handle_env_vec_close(params),
         other => Err(McpError::new(
             McpCode::UnknownTool,
             format!(
@@ -2218,6 +2228,71 @@ fn handle_env_step(mut params: Map<String, Value>) -> Result<Value, McpError> {
     serde_json::to_value(res).map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))
 }
 
+fn handle_env_spatial_audio(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let env_id = params
+        .remove("env_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.spatial_audio` requires `env_id`",
+            )
+        })?;
+    let camera_idx = params
+        .get("camera_idx")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let sample_rate = params
+        .get("sample_rate")
+        .and_then(Value::as_u64)
+        .unwrap_or(48_000)
+        .clamp(8_000, 192_000) as u32;
+    let num_samples = params
+        .get("num_samples")
+        .and_then(Value::as_u64)
+        .unwrap_or(1024)
+        .clamp(1, 48_000) as usize;
+
+    let guard = env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = guard.get(&env_id).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown env_id `{env_id}`"),
+        )
+    })?;
+    let frame = env
+        .render_spatial_audio(camera_idx, sample_rate, num_samples, None)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    let peak = frame
+        .interleaved_f32
+        .iter()
+        .copied()
+        .map(f32::abs)
+        .fold(0.0f32, f32::max);
+    let rms = if frame.interleaved_f32.is_empty() {
+        0.0f32
+    } else {
+        (frame
+            .interleaved_f32
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / frame.interleaved_f32.len() as f64)
+            .sqrt() as f32
+    };
+    Ok(json!({
+        "sample_rate": frame.sample_rate,
+        "channels": frame.channels,
+        "num_samples": num_samples,
+        "peak": peak,
+        "rms": rms,
+        "source": frame.source.id,
+        "samples_f32": frame.interleaved_f32,
+    }))
+}
+
 fn handle_env_close(mut params: Map<String, Value>) -> Result<Value, McpError> {
     let env_id = params
         .remove("env_id")
@@ -2227,6 +2302,186 @@ fn handle_env_close(mut params: Map<String, Value>) -> Result<Value, McpError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let removed = guard.remove(&env_id).is_some();
+    Ok(json!({ "closed": removed }))
+}
+
+fn vec_env_sessions() -> &'static Mutex<HashMap<String, kerf_engine::world::env::VecSimEnv>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, kerf_engine::world::env::VecSimEnv>>> =
+        OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_vec_env_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("vec_{n}")
+}
+
+fn handle_env_vec_create(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let env_val = params.remove("env").ok_or_else(|| {
+        McpError::new(McpCode::InvalidArguments, "`env.vec_create` requires `env`")
+    })?;
+    let batch_size = params
+        .get("batch_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .clamp(1, 256) as usize;
+    let spec: kerf_engine::world::env::EnvSpec = serde_json::from_value(env_val)
+        .map_err(|e| McpError::new(McpCode::InvalidArguments, format!("invalid env spec: {e}")))?;
+    let vec_env = kerf_engine::world::env::VecSimEnv::new(spec, batch_size)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    let dof = vec_env
+        .envs()
+        .first()
+        .map_or(0, |env| env.articulation.q.len());
+    let id = next_vec_env_id();
+    let mut guard = vec_env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() >= MAX_ACTIVE_ENV_SESSIONS {
+        return Err(McpError::new(
+            McpCode::HandlerFailed,
+            format!("vec env session limit ({MAX_ACTIVE_ENV_SESSIONS}) reached; close unused envs"),
+        ));
+    }
+    guard.insert(id.clone(), vec_env);
+    Ok(json!({ "vec_id": id, "batch_size": batch_size, "dof": dof }))
+}
+
+fn handle_env_vec_reset(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let vec_id = params
+        .remove("vec_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.vec_reset` requires `vec_id`",
+            )
+        })?;
+    let render_aovs = params
+        .get("render_aovs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let seeds: Vec<u64> = params
+        .remove("seeds")
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let rand: Option<kerf_engine::world::env::DomainRandomizationSpec> =
+        match params.remove("randomization") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(serde_json::from_value(v).map_err(|e| {
+                McpError::new(
+                    McpCode::InvalidArguments,
+                    format!("invalid randomization spec: {e}"),
+                )
+            })?),
+        };
+
+    let mut guard = vec_env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vec_env = guard.get_mut(&vec_id).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown vec_id `{vec_id}`"),
+        )
+    })?;
+    let batch = vec_env.len();
+    let seeds: Vec<u64> = if seeds.is_empty() {
+        (0..batch as u64).collect()
+    } else {
+        seeds
+    };
+    let mut obs_list = vec_env
+        .reset_all(&seeds, rand.as_ref())
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    if render_aovs {
+        for (env, obs) in vec_env.envs().iter().zip(obs_list.iter_mut()) {
+            if !env.spec.cameras.is_empty() {
+                let aovs = env
+                    .render_multiview_aovs()
+                    .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+                obs.cameras = aovs
+                    .iter()
+                    .map(kerf_engine::world::env::CameraAovFrame::summary)
+                    .collect();
+            }
+        }
+    }
+    Ok(json!({ "obs": obs_list }))
+}
+
+fn handle_env_vec_step(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let vec_id = params
+        .remove("vec_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.vec_step` requires `vec_id`",
+            )
+        })?;
+    let render_aovs = params
+        .get("render_aovs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let actions: Vec<kerf_engine::world::env::EnvAction> = match params.remove("actions") {
+        Some(v) => serde_json::from_value(v).map_err(|e| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("invalid vec env actions: {e}"),
+            )
+        })?,
+        None => Vec::new(),
+    };
+
+    let mut guard = vec_env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vec_env = guard.get_mut(&vec_id).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown vec_id `{vec_id}`"),
+        )
+    })?;
+    let actions = if actions.is_empty() {
+        vec![kerf_engine::world::env::EnvAction::default(); vec_env.len()]
+    } else {
+        actions
+    };
+    let mut results = vec_env
+        .step_all(&actions)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    if render_aovs {
+        for (env, res) in vec_env.envs().iter().zip(results.iter_mut()) {
+            if !env.spec.cameras.is_empty() {
+                let aovs = env
+                    .render_multiview_aovs()
+                    .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+                res.obs.cameras = aovs
+                    .iter()
+                    .map(kerf_engine::world::env::CameraAovFrame::summary)
+                    .collect();
+            }
+        }
+    }
+    Ok(json!({ "results": results }))
+}
+
+fn handle_env_vec_close(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let vec_id = params
+        .remove("vec_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.vec_close` requires `vec_id`",
+            )
+        })?;
+    let mut guard = vec_env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let removed = guard.remove(&vec_id).is_some();
     Ok(json!({ "closed": removed }))
 }
 
@@ -2471,5 +2726,140 @@ mod tests {
         // Corner pixel is background (0), center pixel is foreground (>0).
         assert_eq!(mask[0], 0);
         assert!(mask[8 * w + 8] > 0);
+    }
+
+    #[test]
+    fn worker_vec_env_and_spatial_audio_round_trip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        let urdf = r#"
+<robot name="vec_arm">
+  <link name="base"/>
+  <link name="arm">
+    <inertial><origin xyz="0.3 0 0"/><mass value="1.5"/><inertia ixx="0.05" iyy="0.25" izz="0.25"/></inertial>
+  </link>
+  <joint name="j0" type="revolute">
+    <parent link="base"/><child link="arm"/>
+    <origin xyz="0 0.5 0"/><axis xyz="0 0 1"/>
+    <limit lower="-2.0" upper="2.0" effort="50.0" velocity="10.0"/>
+  </joint>
+</robot>"#;
+        let env_spec = json!({
+            "name": "vec_bot",
+            "urdf_xml": urdf,
+            "props": [{
+                "name": "box0",
+                "shape": { "kind": "box", "half_extents": [0.1, 0.1, 0.1] },
+                "mass": 0.5,
+                "initial_pos": [0.4, 0.3, 0.0]
+            }],
+            "cameras": [{
+                "name": "front",
+                "width": 16,
+                "height": 12,
+                "eye": [0.0, 0.5, 1.5],
+                "target": [0.0, 0.3, 0.0]
+            }],
+            "fps": 24.0,
+            "substeps": 4,
+            "max_steps": 16
+        });
+
+        // 1. Batched VecSimEnv RPC lifecycle.
+        let create = round_trip(
+            &router,
+            &[json!({
+                "id": 1,
+                "method": "env.vec_create",
+                "params": { "env": env_spec, "batch_size": 3 }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(create[0]["ok"], true, "{create:?}");
+        let vec_id = create[0]["result"]["vec_id"].as_str().unwrap().to_owned();
+        assert_eq!(create[0]["result"]["batch_size"], 3);
+
+        let vec_ops = round_trip(
+            &router,
+            &[
+                json!({
+                    "id": 2,
+                    "method": "env.vec_reset",
+                    "params": { "vec_id": vec_id, "seeds": [1, 2, 3] }
+                }),
+                json!({
+                    "id": 3,
+                    "method": "env.vec_step",
+                    "params": {
+                        "vec_id": vec_id,
+                        "actions": [
+                            { "values": [0.6] },
+                            { "values": [-0.6] },
+                            { "values": [0.0] }
+                        ]
+                    }
+                }),
+                json!({
+                    "id": 4,
+                    "method": "env.vec_close",
+                    "params": { "vec_id": vec_id }
+                }),
+            ],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(vec_ops[0]["ok"], true, "{vec_ops:?}");
+        assert_eq!(vec_ops[0]["result"]["obs"].as_array().unwrap().len(), 3);
+        assert_eq!(vec_ops[1]["ok"], true, "{vec_ops:?}");
+        let res = vec_ops[1]["result"]["results"].as_array().unwrap();
+        assert_eq!(res.len(), 3);
+        let q0 = res[0]["obs"]["q"][0].as_f64().unwrap();
+        let q1 = res[1]["obs"]["q"][0].as_f64().unwrap();
+        assert!(
+            q0 > q1,
+            "distinct batched actions must diverge: q0={q0} q1={q1}"
+        );
+        assert_eq!(vec_ops[2]["result"]["closed"], true);
+
+        // 2. Single SimEnv 4D spatial audio oracle RPC.
+        let env_create = round_trip(
+            &router,
+            &[json!({
+                "id": 10,
+                "method": "env.create",
+                "params": { "env": env_spec }
+            })],
+            WorkerConfig::managed(),
+        );
+        let env_id = env_create[0]["result"]["env_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let audio_ops = round_trip(
+            &router,
+            &[
+                json!({
+                    "id": 11,
+                    "method": "env.spatial_audio",
+                    "params": { "env_id": env_id, "camera_idx": 0, "sample_rate": 48000, "num_samples": 256 }
+                }),
+                json!({
+                    "id": 12,
+                    "method": "env.close",
+                    "params": { "env_id": env_id }
+                }),
+            ],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(audio_ops[0]["ok"], true, "{audio_ops:?}");
+        assert_eq!(audio_ops[0]["result"]["channels"], 2);
+        assert_eq!(
+            audio_ops[0]["result"]["samples_f32"]
+                .as_array()
+                .unwrap()
+                .len(),
+            512
+        );
+        assert!(audio_ops[0]["result"]["peak"].as_f64().unwrap() > 1e-3);
+        assert_eq!(audio_ops[1]["result"]["closed"], true);
     }
 }

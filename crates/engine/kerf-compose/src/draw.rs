@@ -128,16 +128,18 @@ struct Bound {
 
 impl Planned {
     /// Plan the pictures of `top` of `project`, whose sound the mixer plans as `heard` (`None`
-    /// for one it cannot plan at all).
-    pub(crate) fn new(
+    /// for one it cannot plan at all), resolving nested sequence audio sidecars against `base_dir`.
+    pub(crate) fn new_in_dir(
         project: &Project,
         catalog: &Catalog,
         top: &Sequence,
         heard: Option<kerf_audio::Program>,
+        base_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
         let mut builder = Builder {
             project,
             catalog,
+            base_dir,
             sequences: Vec::new(),
             built: HashMap::new(),
             clips: Vec::new(),

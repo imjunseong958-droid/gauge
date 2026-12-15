@@ -209,6 +209,8 @@ class KerfEnv:
         mpm: dict[str, Any] | None = None,
         fluid: dict[str, Any] | None = None,
         rods: Sequence[dict[str, Any]] = (),
+        field_wrangle: str | None = None,
+        field_params: Sequence[float] | None = None,
         render_aovs: bool = False,
         use_worker: bool = True,
     ) -> KerfEnv:
@@ -252,6 +254,12 @@ class KerfEnv:
             spec["fluid"] = dict(fluid)
         if rods:
             spec["rods"] = [dict(r) for r in rods]
+        if field_wrangle is not None:
+            spec["field_wrangle"] = str(field_wrangle)
+        if field_params is not None:
+            padded = [float(v) for v in field_params][:8]
+            padded.extend([0.0] * (8 - len(padded)))
+            spec["field_params"] = padded
         return cls(env_spec=spec, render_aovs=render_aovs, use_worker=use_worker)
 
     def build_rollout_request(self, actions: Sequence[Sequence[float]]) -> dict[str, Any]:
@@ -335,6 +343,133 @@ class KerfEnv:
             rep = _run_scene_json(spec_path, "env_rollout")
         last = rep["steps"][-1]
         return last["obs"], last["metrics"], bool(last["done"])
+
+    def render_spatial_audio(
+        self,
+        *,
+        camera_idx: int = 0,
+        sample_rate: int = 48_000,
+        num_samples: int = 1024,
+    ) -> dict[str, Any]:
+        """Render a 4D camera-`Se3`-coupled stereo acoustic frame via `SpatialFoleyAudioOracle`."""
+        session = self._ensure_worker_session()
+        if session is None:
+            raise RuntimeError("render_spatial_audio requires an active `kerf worker` session")
+        client, env_id = session
+        return client.call(
+            "env.spatial_audio",
+            {
+                "env_id": env_id,
+                "camera_idx": int(camera_idx),
+                "sample_rate": int(sample_rate),
+                "num_samples": int(num_samples),
+            },
+        )
+
+
+@dataclass
+class KerfVecEnv:
+    """Rayon-parallel batched `VecSimEnv` arena (`B` environments stepped in parallel) over `kerf worker`.
+
+    Mirrors `KerfEnv` while executing `reset_all` and `step_all` concurrently across all `batch_size`
+    fibers inside one persistent Rust worker process.
+    """
+
+    env_spec: dict[str, Any]
+    batch_size: int = 4
+    render_aovs: bool = False
+    _worker_client: Any = field(default=None, init=False, repr=False)
+    _vec_id: str | None = field(default=None, init=False, repr=False)
+
+    def __enter__(self) -> KerfVecEnv:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @classmethod
+    def from_urdf(
+        cls,
+        urdf_xml: str,
+        *,
+        batch_size: int = 4,
+        render_aovs: bool = False,
+        **kwargs: Any,
+    ) -> KerfVecEnv:
+        base = KerfEnv.from_urdf(urdf_xml, render_aovs=render_aovs, use_worker=False, **kwargs)
+        return cls(
+            env_spec=base.env_spec,
+            batch_size=max(1, int(batch_size)),
+            render_aovs=render_aovs,
+        )
+
+    def build_create_params(self) -> dict[str, Any]:
+        """Compile the `env.vec_create` RPC parameter payload without spawning a worker."""
+        return {
+            "env": self.env_spec,
+            "batch_size": max(1, int(self.batch_size)),
+        }
+
+    def close(self) -> None:
+        if self._worker_client is not None and self._vec_id is not None:
+            try:
+                self._worker_client.call("env.vec_close", {"vec_id": self._vec_id})
+            except Exception:
+                pass
+        self._worker_client = None
+        self._vec_id = None
+
+    def _ensure_session(self) -> tuple[Any, str]:
+        if self._worker_client is not None and self._vec_id is not None:
+            return self._worker_client, self._vec_id
+        from . import _worker
+        from .glb import _find_kerf_bin
+
+        client = _worker.get_worker(locate_kerf=_find_kerf_bin, match_dir=False)
+        if client is None:
+            raise RuntimeError("KerfVecEnv requires an available `kerf` worker binary")
+        created = client.call("env.vec_create", self.build_create_params())
+        self._worker_client = client
+        self._vec_id = str(created["vec_id"])
+        return client, self._vec_id
+
+    def reset_all(
+        self,
+        *,
+        seeds: Sequence[int] | None = None,
+        randomization: DomainRandomization | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reset all `batch_size` environments in parallel and return `list[obs]`."""
+        client, vec_id = self._ensure_session()
+        seed_list = (
+            [int(s) for s in seeds]
+            if seeds is not None
+            else list(range(max(1, int(self.batch_size))))
+        )
+        params: dict[str, Any] = {
+            "vec_id": vec_id,
+            "seeds": seed_list,
+            "render_aovs": bool(self.render_aovs),
+        }
+        if randomization is not None:
+            params["randomization"] = randomization.to_spec()
+        rep = client.call("env.vec_reset", params)
+        return list(rep["obs"])
+
+    def step_all(
+        self, actions: Sequence[Sequence[float]]
+    ) -> list[tuple[dict[str, Any], dict[str, Any], bool]]:
+        """Step all `batch_size` environments in parallel and return `[(obs, metrics, done), ...]`."""
+        client, vec_id = self._ensure_session()
+        rep = client.call(
+            "env.vec_step",
+            {
+                "vec_id": vec_id,
+                "actions": [{"values": [float(v) for v in a]} for a in actions],
+                "render_aovs": bool(self.render_aovs),
+            },
+        )
+        return [(r["obs"], r["metrics"], bool(r["done"])) for r in rep["results"]]
 
 
 def build_dataset_export_request(

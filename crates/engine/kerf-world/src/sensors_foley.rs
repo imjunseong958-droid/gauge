@@ -475,6 +475,8 @@ mod tests {
             mpm: None,
             fluid: None,
             rods: Vec::new(),
+            field_wrangle: None,
+            field_params: [0.0; 8],
         };
 
         let mut env = SimEnv::new(spec).unwrap();

@@ -63,6 +63,14 @@ pub fn init_unified_backends() {
     });
 }
 
+/// Construct the default unified [`kerf_oracle::OracleRegistry`] wired with deterministic
+/// zero-model physics optimization and [`kerf_audio::SpatialFoleyAudioOracle`] 4D spatial acoustics.
+pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {
+    kerf_oracle::OracleRegistry::zero_model().with_audio(std::sync::Arc::new(
+        kerf_audio::SpatialFoleyAudioOracle::new(),
+    ))
+}
+
 /// Backward-compatible alias for [`init_unified_backends`].
 pub fn init_sim_gpu_hooks() {
     init_unified_backends();

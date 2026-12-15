@@ -415,6 +415,8 @@ def build_fluid_request(
     exr_out: str | Path | None = None,
     render: VolumeRender | None = None,
     usd_out: str | Path | None = None,
+    field_wrangle: str | None = None,
+    field_params: Sequence[float] | None = None,
     name: str = "pyro_sim",
 ) -> dict[str, Any]:
     """Compile a declarative Eulerian Pyro/Smoke fluid DOP spec dict without executing the engine."""
@@ -445,6 +447,12 @@ def build_fluid_request(
         u_path = Path(usd_out).resolve()
         u_path.parent.mkdir(parents=True, exist_ok=True)
         req["usd_out"] = str(u_path)
+    if field_wrangle is not None:
+        req["field_wrangle"] = str(field_wrangle)
+    if field_params is not None:
+        padded = [float(v) for v in field_params][:8]
+        padded.extend([0.0] * (8 - len(padded)))
+        req["field_params"] = padded
     return req
 
 
@@ -465,6 +473,8 @@ def simulate_fluid(
     exr_out: str | Path | None = None,
     render: VolumeRender | None = None,
     usd_out: str | Path | None = None,
+    field_wrangle: str | None = None,
+    field_params: Sequence[float] | None = None,
     name: str = "pyro_sim",
 ) -> SimReport:
     """Run Eulerian Pyro/Smoke fluid simulation in Rust with optional volumetric ACEScg EXR & USD export."""
@@ -484,6 +494,8 @@ def simulate_fluid(
         exr_out=exr_out,
         render=render,
         usd_out=usd_out,
+        field_wrangle=field_wrangle,
+        field_params=field_params,
         name=name,
     )
     with tempfile.TemporaryDirectory(prefix="kerf_sim_") as tmp_s:
@@ -728,6 +740,8 @@ def build_mpm_request(
     particle_radius: float | None = None,
     usd_out: str | Path | None = None,
     kvdb_out: str | Path | None = None,
+    field_wrangle: str | None = None,
+    field_params: Sequence[float] | None = None,
     name: str = "mpm_sim",
 ) -> dict[str, Any]:
     """Compile a declarative unified MLS-MPM / APIC continuum DOP request dict."""
@@ -761,6 +775,12 @@ def build_mpm_request(
         k_path = Path(kvdb_out).resolve()
         k_path.parent.mkdir(parents=True, exist_ok=True)
         req["kvdb_out"] = str(k_path)
+    if field_wrangle is not None:
+        req["field_wrangle"] = str(field_wrangle)
+    if field_params is not None:
+        padded = [float(v) for v in field_params][:8]
+        padded.extend([0.0] * (8 - len(padded)))
+        req["field_params"] = padded
     return req
 
 
@@ -782,6 +802,8 @@ def simulate_mpm(
     particle_radius: float | None = None,
     usd_out: str | Path | None = None,
     kvdb_out: str | Path | None = None,
+    field_wrangle: str | None = None,
+    field_params: Sequence[float] | None = None,
     name: str = "mpm_sim",
 ) -> SimReport:
     """Run unified MLS-MPM / APIC continuum physics (liquid / Neo-Hookean / snow) in Rust."""
@@ -802,6 +824,8 @@ def simulate_mpm(
         particle_radius=particle_radius,
         usd_out=usd_out,
         kvdb_out=kvdb_out,
+        field_wrangle=field_wrangle,
+        field_params=field_params,
         name=name,
     )
     with tempfile.TemporaryDirectory(prefix="kerf_mpm_") as tmp_s:

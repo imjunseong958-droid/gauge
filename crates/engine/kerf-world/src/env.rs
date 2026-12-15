@@ -262,6 +262,13 @@ pub struct EnvSpec {
     /// Optional two-way coupled 1D Cosserat elastic rods (cables, ropes, wires).
     #[serde(default)]
     pub rods: Vec<CoupledRodSpec>,
+    /// Optional `KernelDomain::Field` expression (`vec4(ax, ay, az, density_rate)`) injecting a
+    /// programmable 3D spacetime acceleration/source field across props, MPM, and fluid.
+    #[serde(default)]
+    pub field_wrangle: Option<String>,
+    /// Optional uniform parameters `p0..p7` passed to `field_wrangle`.
+    #[serde(default)]
+    pub field_params: [f32; 8],
 }
 
 fn default_foley_material() -> String {
@@ -663,11 +670,19 @@ pub struct SimEnv {
     /// Optional unified two-way multiphysics continuum/fluid/rod world coupled to `articulation` & `props`.
     pub multiphysics: Option<CoupledMultiphysicsWorld>,
     last_momentum_residual: f64,
+    /// Optional compiled `KernelDomain::Field` external spacetime force field.
+    field_kernel: Option<crate::sim_graph::CompiledFieldKernel>,
 }
 
 impl SimEnv {
     /// Construct a new closed-loop environment from `spec` (initialized with default seed `0`).
     pub fn new(spec: EnvSpec) -> Result<Self> {
+        let field_kernel = match spec.field_wrangle.as_deref().map(str::trim) {
+            Some(code) if !code.is_empty() => {
+                Some(crate::sim_graph::CompiledFieldKernel::compile(code)?)
+            }
+            _ => None,
+        };
         let (base_skeleton, mut rest_robot_geo) = if let Some(xml) = &spec.urdf_xml {
             let robot =
                 read_urdf(xml).map_err(|e| EngineError::msg(format!("parsing env URDF: {e}")))?;
@@ -741,6 +756,7 @@ impl SimEnv {
             last_sensors: None,
             multiphysics: None,
             last_momentum_residual: 0.0,
+            field_kernel,
             spec,
             base_skeleton,
             rest_robot_geo,
@@ -1015,6 +1031,8 @@ impl SimEnv {
             offset: self.spec.ground_y,
         }];
         let g = self.spec.gravity;
+        let field_kernel = self.field_kernel.clone();
+        let field_params = self.spec.field_params;
         if let Some(mut world) = self.multiphysics.take() {
             let art = std::mem::replace(
                 &mut self.articulation,
@@ -1027,7 +1045,17 @@ impl SimEnv {
             world.gravity = g;
 
             let mut step_err: Option<EngineError> = None;
-            for _ in 0..substeps {
+            for sub in 0..substeps {
+                if let Some(ref kernel) = field_kernel {
+                    let t_sec = (self.time_sec + sub as f64 * dt) as f32;
+                    kernel.apply_to_rigids(&mut world.rigid_bodies, field_params, t_sec, dt);
+                    if let Some(ref mut mpm) = world.mpm {
+                        kernel.apply_to_mpm(mpm, field_params, t_sec, dt);
+                    }
+                    if let Some(ref mut fluid) = world.fluid {
+                        kernel.apply_to_fluid(fluid, field_params, t_sec, dt as f32);
+                    }
+                }
                 match world.step(dt) {
                     Ok(rep) => {
                         self.last_momentum_residual =
@@ -1048,9 +1076,14 @@ impl SimEnv {
                 return Err(err);
             }
         } else {
-            for _ in 0..substeps {
+            for sub in 0..substeps {
                 // Advance articulation (two-way contact impulse exchange with `self.props`).
                 self.articulation.step(dt, &ground, &mut self.props);
+
+                if let Some(ref kernel) = field_kernel {
+                    let t_sec = (self.time_sec + sub as f64 * dt) as f32;
+                    kernel.apply_to_rigids(&mut self.props, field_params, t_sec, dt);
+                }
 
                 // Semi-implicit Euler integration + ground-plane contact for dynamic props.
                 for body in &mut self.props {
@@ -1162,6 +1195,82 @@ impl SimEnv {
         let rig = self.sensor_rig.as_ref()?;
         let duration = self.time_sec.max(0.25) + 0.35;
         Some(rig.render_foley_wav(duration, kerf_audio::foley::FoleyListener::default()))
+    }
+
+    /// Build a 4D [`kerf_oracle::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
+    /// listener pose to every dynamic prop and robot end-effector kinematics.
+    pub fn spatial_audio_request(
+        &self,
+        camera_idx: usize,
+        sample_rate: u32,
+        num_samples: usize,
+    ) -> kerf_oracle::AcousticFrameRequest {
+        let cam_poses = self.resolved_camera_poses();
+        let listener_pose = cam_poses.get(camera_idx).copied().unwrap_or(Se3::IDENTITY);
+        let mut sources = Vec::with_capacity(self.props.len() + 1);
+        for (i, body) in self.props.iter().enumerate() {
+            let speed = len3(body.twist.v);
+            let name = self
+                .spec
+                .props
+                .get(i)
+                .map_or_else(|| format!("prop_{i}"), |p| p.name.clone());
+            sources.push(kerf_oracle::SpatialAudioSource {
+                id: name,
+                position: body.pose.trans,
+                velocity: body.twist.v,
+                gain: (0.15 + 0.35 * speed).min(1.0) as f32,
+                directivity: 0.25,
+            });
+        }
+        if let Some(ee) = self.articulation.link_poses().last() {
+            let prev = self.prev_link_poses.last().copied().unwrap_or(*ee);
+            let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
+                self.spec.fps
+            } else {
+                24.0
+            };
+            let vel = mul3(sub3(ee.trans, prev.trans), fps);
+            let speed = len3(vel);
+            sources.push(kerf_oracle::SpatialAudioSource {
+                id: format!("{}_ee", self.spec.name),
+                position: ee.trans,
+                velocity: vel,
+                gain: (0.1 + 0.3 * speed).min(1.0) as f32,
+                directivity: 0.2,
+            });
+        }
+        kerf_oracle::AcousticFrameRequest {
+            time_secs: self.time_sec,
+            sample_rate: sample_rate.max(8_000),
+            num_samples,
+            listener_pose,
+            sources,
+        }
+    }
+
+    /// Render a 4D camera-coupled stereo acoustic frame using `oracle` (defaulting to the
+    /// deterministic zero-model [`kerf_audio::SpatialFoleyAudioOracle`]).
+    pub fn render_spatial_audio(
+        &self,
+        camera_idx: usize,
+        sample_rate: u32,
+        num_samples: usize,
+        oracle: Option<&dyn kerf_oracle::AudioOracle>,
+    ) -> Result<kerf_oracle::AcousticFrame> {
+        let req = self.spatial_audio_request(camera_idx, sample_rate, num_samples);
+        let ctx = kerf_oracle::OracleContext::default();
+        let default_oracle;
+        let active: &dyn kerf_oracle::AudioOracle = match oracle {
+            Some(o) => o,
+            None => {
+                default_oracle = kerf_audio::SpatialFoleyAudioOracle::new();
+                &default_oracle
+            }
+        };
+        active
+            .render_spatial_audio(&req, &ctx)
+            .map_err(|e| EngineError::msg(format!("spatial audio oracle failed: {e}")))
     }
 
     /// Resolve world-space camera poses (applying mount link transform + domain randomization jitter).
@@ -2234,6 +2343,8 @@ mod tests {
             mpm: None,
             fluid: None,
             rods: Vec::new(),
+            field_wrangle: None,
+            field_params: [0.0; 8],
         }
     }
 
@@ -2423,6 +2534,40 @@ mod tests {
         let foley_json = env.export_foley_events_json().unwrap();
         let _events: Vec<kerf_audio::foley::FoleyEvent> =
             serde_json::from_str(&foley_json).expect("valid audio.foley JSON");
+
+        // 4D camera-Se3-coupled spatial audio oracle must emit finite non-silent stereo audio.
+        let acoustic = env.render_spatial_audio(0, 48_000, 1024, None).unwrap();
+        assert_eq!(acoustic.channels, 2);
+        assert_eq!(acoustic.interleaved_f32.len(), 2048);
+        let peak_audio = acoustic
+            .interleaved_f32
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0f32, f32::max);
+        assert!(
+            peak_audio > 1e-3,
+            "expected audible 4D spatial acoustics from SimEnv, got peak={peak_audio}"
+        );
+
+        // Programmable `field_wrangle` must accelerate dynamic props in SimEnv.
+        let mut field_spec = sample_env_spec();
+        field_spec.field_wrangle = Some("vec4(0.0, 0.0, p0, 0.0)".into());
+        field_spec.field_params[0] = 20.0;
+        let mut base_env = SimEnv::new(sample_env_spec()).unwrap();
+        let mut wind_env = SimEnv::new(field_spec).unwrap();
+        base_env.reset(1, None).unwrap();
+        wind_env.reset(1, None).unwrap();
+        for _ in 0..4 {
+            base_env.step(&EnvAction { values: vec![0.0] }).unwrap();
+            wind_env.step(&EnvAction { values: vec![0.0] }).unwrap();
+        }
+        assert!(
+            wind_env.props[0].pose.trans[2] > base_env.props[0].pose.trans[2] + 0.05,
+            "field_wrangle +Z wind must accelerate SimEnv prop: base={} vs wind={}",
+            base_env.props[0].pose.trans[2],
+            wind_env.props[0].pose.trans[2]
+        );
 
         // Batched parallel VecSimEnv arena must execute distinct actions deterministically.
         let mut vec_env = VecSimEnv::new(sample_env_spec(), 3).unwrap();

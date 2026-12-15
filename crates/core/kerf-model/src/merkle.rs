@@ -283,6 +283,9 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
             }
         }
         for track in &seq.tracks {
+            for fx in &track.effects {
+                collect_params(fx.fx.as_str(), &fx.params);
+            }
             for clip in &track.clips {
                 if let Content::Generator { fx, params, .. } = &clip.content {
                     collect_params(fx.as_str(), params);
@@ -300,15 +303,32 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
 }
 
 /// Deterministic digest of `(path, is_file, len, mtime_ns)` for every external file referenced by
-/// `project` (media, `.glb` meshes, `.cube` LUTs, textures, etc.) so caches invalidate immediately
-/// on in-place file edits, creation, or removal.
+/// `project` (media, `.glb` meshes, `.cube` LUTs, `.mid`, `.kerfpatch`, textures, etc.) so caches
+/// invalidate immediately on in-place file edits, creation, or removal.
 pub fn file_stamps_digest(project: &Project, catalog: &Catalog) -> MerkleHash {
+    file_stamps_digest_in_dir(project, catalog, None)
+}
+
+/// [`file_stamps_digest`] resolving relative file parameters against `base_dir` when provided.
+pub fn file_stamps_digest_in_dir(
+    project: &Project,
+    catalog: &Catalog,
+    base_dir: Option<&std::path::Path>,
+) -> MerkleHash {
     let files = referenced_files(project, catalog);
     let mut h = Hasher::new(b"kerf.merkle.file-stamps.v1");
+    if let Some(dir) = base_dir {
+        h.u8(1);
+        h.str(&dir.to_string_lossy());
+    }
     h.usize(files.len());
     for path in files {
         h.str(&path);
-        match std::fs::metadata(&path) {
+        let resolved = match base_dir {
+            Some(dir) if std::path::Path::new(&path).is_relative() => dir.join(&path),
+            _ => std::path::PathBuf::from(&path),
+        };
+        match std::fs::metadata(&resolved) {
             Ok(meta) => {
                 h.u8(1);
                 h.bool(meta.is_file());

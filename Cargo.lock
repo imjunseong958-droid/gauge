@@ -3600,6 +3600,7 @@ name = "kerf-audio"
 version = "0.1.8"
 dependencies = [
  "base64",
+ "kerf-kernel",
  "kerf-lang",
  "kerf-model",
  "kerf-oracle",

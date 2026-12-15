@@ -14,11 +14,13 @@ use std::collections::HashMap;
 
 pub use kerf_bridge::event::{
     Author, Conversation, ConversationAsk as Ask, ConversationItem as Turn, ConversationSummary,
-    Interp, ProjectionStatus, ProposalEntry as Proposal, ProposalFreshness, ProposalStatus,
-    ProposalVersion, QueuedRender as RenderJob, RenderCodec, RenderQuality, RenderStatus, Snapshot,
-    TimelineView as Timeline, ViewClip as Clip, ViewEffect, ViewKey, ViewMarker as Marker,
-    ViewParam, ViewSequence as SequenceInfo, ViewSource as Source, ViewTake as Take,
-    ViewTrack as Track, ViewTrackKind as TrackKind, ViewTransition as Transition,
+    EditOp, EditParam, EditTempo, EditWarp, EditWarpKnot, GeoSpreadsheet, Interp, ProjectionStatus,
+    ProposalEntry as Proposal, ProposalFreshness, ProposalStatus, ProposalVersion,
+    QueuedRender as RenderJob, RenderCodec, RenderQuality, RenderStatus, Snapshot,
+    TimelineView as Timeline, ViewBus as Bus, ViewClip as Clip, ViewEffect, ViewKey,
+    ViewMarker as Marker, ViewParam, ViewSend as SendRoute, ViewSequence as SequenceInfo,
+    ViewSource as Source, ViewTake as Take, ViewTempo, ViewTempoPoint, ViewTrack as Track,
+    ViewTrackKind as TrackKind, ViewTransition as Transition, ViewWarp, ViewWarpKnot,
 };
 
 /// How the editor reads and shows a timeline.

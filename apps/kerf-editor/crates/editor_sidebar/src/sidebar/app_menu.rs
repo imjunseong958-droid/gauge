@@ -200,6 +200,7 @@ fn view_rows(input: &AppMenuInput) -> Vec<AppRow> {
         "view.interactions",
         Some("Interactions"),
     ));
+    rows.push(command_row(input, "view.inspector", Some("Inspector")));
     let passes = kerf_bridge::Pass::ALL
         .into_iter()
         .map(|pass| AppRow {

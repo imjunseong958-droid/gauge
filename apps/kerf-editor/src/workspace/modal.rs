@@ -4,6 +4,7 @@
 //! deleting a conversation.
 
 use super::asked::Confirm;
+use super::inspector::{self, InspectorView};
 use super::Workspace;
 use editor_launcher::settings::{Page, SettingsEvent, SettingsView};
 use editor_state::model::SummaryShow;
@@ -16,6 +17,27 @@ use gpui::{
 };
 
 impl Workspace {
+    /// Whether the unified Audio/Timing & Geometry Spreadsheet Inspector modal is currently open.
+    pub fn inspector_open(&self) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|(view, _)| view.clone().downcast::<InspectorView>().is_ok())
+    }
+
+    /// Toggle the unified Inspector modal over the window (Audio & Timing + Geometry Spreadsheet).
+    pub fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = self.modal.as_ref()
+            && view.clone().downcast::<InspectorView>().is_ok()
+        {
+            let id = view.entity_id();
+            self.close_modal_of(id, window, cx);
+            return;
+        }
+        let session = self.session.clone();
+        let inspector = cx.new(|cx| InspectorView::new(session, cx));
+        self.open_modal(inspector, window, cx);
+    }
+
     /// Opens Settings over the window, on `page` (None: where Settings
     /// opens by itself, Chat). Open already, it goes to `page`; anything
     /// else open over the window gives way to it.
@@ -211,10 +233,12 @@ impl Workspace {
 }
 
 /// The most a panel that fills what it is given is over the window:
-/// Settings, at its largest (`settings::MOST`).
+/// Settings (`settings::MOST`) or Inspector (`inspector::MOST`).
 fn modal_most(view: &AnyView, _cx: &App) -> Option<gpui::Size<Pixels>> {
     let most = if view.clone().downcast::<SettingsView>().is_ok() {
         editor_launcher::settings::MOST
+    } else if view.clone().downcast::<InspectorView>().is_ok() {
+        inspector::MOST
     } else {
         return None;
     };

@@ -47,7 +47,7 @@ fn layer(module: &str) -> Option<u8> {
         "theme" | "icons" | "motion" => 1,
         // Pure data: none of these names gpui.
         "model" | "names" | "links" | "store" | "prefs" | "chip" | "changes" | "delivery"
-        | "folders" | "shortcuts" | "book" => 2,
+        | "folders" | "shortcuts" | "book" | "inspector" => 2,
         // The window's session, and the media pictures it keeps (`session.artwork`).
         "session" | "artwork" => 3,
         // The kit: generic; app-specific contexts, actions and lookups come in as parameters.

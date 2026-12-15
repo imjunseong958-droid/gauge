@@ -142,6 +142,7 @@ impl Workspace {
                 session.viewer_pass() == kerf_bridge::Pass::Cue,
             ),
             ("view.interactions", session.prefs.interactions_overlay),
+            ("view.inspector", self.inspector_open()),
             ("playback.loop", looping),
         ]
         .into_iter()
@@ -360,6 +361,10 @@ impl Workspace {
                 self.reveal_picture(cx);
                 self.stage
                     .update(cx, |stage, cx| stage.toggle_zoom_menu(window, cx));
+                true
+            }
+            "view.inspector" => {
+                self.toggle_inspector(window, cx);
                 true
             }
             _ => false,

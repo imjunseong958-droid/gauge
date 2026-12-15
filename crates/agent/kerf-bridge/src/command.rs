@@ -275,6 +275,28 @@ pub enum Command {
     /// Compute the spatiotemporal interaction report (3D contacts, screen overlaps, Z-swaps)
     /// for the active project sequence and emit [`Event::Interactions`].
     Interactions,
+    /// Apply typed [`kerf_runtime::EditOp`]s atomically on `revision` (e.g. Track Solo/FX,
+    /// Track/Bus Aux Sends, Sequence Tempo/TimeWarp) and publish the resulting `state`.
+    ApplyOps {
+        ops: Vec<kerf_runtime::EditOp>,
+        revision: u64,
+    },
+    /// Inspect the 4-class Geometry Spreadsheet (`Detail`/`Primitive`/`Point`/`Vertex`) for
+    /// procedural `gen=mesh@1` clips at `at_flicks` and emit [`Event::GeoSpreadsheet`].
+    GeoSpreadsheet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<String>,
+        #[serde(default, rename = "atFlicks")]
+        at_flicks: i64,
+        #[serde(default = "default_spreadsheet_rows", rename = "maxRows")]
+        max_rows: usize,
+    },
+}
+
+fn default_spreadsheet_rows() -> usize {
+    16
 }
 
 impl Command {
@@ -314,6 +336,8 @@ impl Command {
             Self::Conversations(_) => &CommandName::Conversations,
             Self::ViewerPass { .. } => &CommandName::ViewerPass,
             Self::Interactions => &CommandName::Interactions,
+            Self::ApplyOps { .. } => &CommandName::ApplyOps,
+            Self::GeoSpreadsheet { .. } => &CommandName::GeoSpreadsheet,
         }
     }
 
@@ -384,6 +408,8 @@ kerf_runtime::named! {
         Conversations = "conversations",
         ViewerPass = "viewer_pass",
         Interactions = "interactions",
+        ApplyOps = "apply_ops",
+        GeoSpreadsheet = "geo_spreadsheet",
 
         // What an error is about, where no one command is.
         /// Changing a conversation: renaming, archiving, deleting or opening it.

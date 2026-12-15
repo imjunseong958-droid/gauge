@@ -523,6 +523,14 @@ pub static COMMANDS: &[Command] = &[
         Menu::View,
         0,
     ))),
+    checkable(keys(
+        frontend(menu(
+            command("view.inspector", "Inspector", always),
+            Menu::View,
+            0,
+        )),
+        &["Ctrl+Alt+I"],
+    )),
     keys(
         frontend(menu(
             command("viewer.zoom", "Viewer Zoom…", always),

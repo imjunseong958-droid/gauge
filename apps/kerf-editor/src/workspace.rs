@@ -23,6 +23,7 @@ mod asked;
 mod bars;
 mod events;
 mod flights;
+mod inspector;
 mod keys;
 mod modal;
 mod panel;

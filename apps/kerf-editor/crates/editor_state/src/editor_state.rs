@@ -7,6 +7,7 @@ pub mod changes;
 pub mod chip;
 pub mod delivery;
 pub mod folders;
+pub mod inspector;
 pub mod links;
 pub mod model;
 pub mod names;

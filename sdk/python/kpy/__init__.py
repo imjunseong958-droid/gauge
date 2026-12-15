@@ -39,6 +39,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "KerfVecEnv": (".env", "KerfVecEnv"),
     "LidarSensor": (".env", "LidarSensor"),
     "TactileSensor": (".env", "TactileSensor"),
+    "VecShmViews": (".env", "VecShmViews"),
     "export_dataset": (".env", "export_dataset"),
     "stereo_camera_pair": (".env", "stereo_camera_pair"),
     # geo (Houdini-style procedural SOPs, SparseSdf VDB, Geometry Wrangle)
@@ -178,6 +179,7 @@ __all__ = [
     "SimReport",
     "STDLIB_ALL",
     "TactileSensor",
+    "VecShmViews",
     "VolumeRender",
     "export_dataset",
     "optimize_wrangle_design",

@@ -53,7 +53,7 @@ pub use state::{
 };
 pub use status::{ProjectionStatus, ProposalStatus, RenderCodec, RenderQuality, RenderStatus};
 pub use view::{
-    TimelineView, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
-    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
-    ViewTrackKind, ViewTransition,
+    TimelineView, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
+    ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey,
+    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition,
 };

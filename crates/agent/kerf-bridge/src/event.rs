@@ -25,9 +25,9 @@ pub use kerf_mcp::harness::ListedModel;
 pub use kerf_runtime::{
     Author, AuthorKind, ErrorCode, Interp, PendingProposal, ProjectionStatus, ProposalEntry,
     ProposalFreshness, ProposalStatus, ProposalVersion, RenderCodec, RenderQuality, RenderStatus,
-    TimelineView, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
-    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
-    ViewTrackKind, ViewTransition,
+    TimelineView, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
+    ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey,
+    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition,
 };
 
 /// An event from the bridge. Each [`Command`](crate::Command) says which events answer it.

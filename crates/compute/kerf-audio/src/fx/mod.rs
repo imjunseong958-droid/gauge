@@ -391,24 +391,17 @@ impl PluginFxProcessor {
                 dry_scratch: Vec::new(),
             };
         };
-        match crate::daw::load_daw_plugin(
+        match crate::daw::PreparedPluginPool::global().checkout(
             &spec.plugin_id,
             spec.patch_path.as_deref(),
             spec.params.as_deref(),
+            &spec.macro_deltas,
             spec.host_cmd.as_deref(),
             &spec.base_dir,
         ) {
-            Ok(mut inst) => {
-                if !spec.macro_deltas.is_empty() {
-                    let basis = crate::atlas::extract_stiff_macros(
-                        inst.as_mut(),
-                        spec.macro_deltas.len(),
-                        0.08,
-                    );
-                    crate::atlas::apply_stiff_macros(inst.as_mut(), &basis, &spec.macro_deltas);
-                }
+            Ok(inst) => {
+                let inst: Box<dyn PluginInstance> = Box::new(inst);
                 let latency = inst.latency_samples();
-                inst.reset();
                 Self {
                     instance: Some(inst),
                     latency,

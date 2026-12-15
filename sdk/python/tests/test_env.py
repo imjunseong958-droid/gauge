@@ -113,6 +113,57 @@ class TestEnvSdk(unittest.TestCase):
         self.assertEqual(create_params["batch_size"], 8)
         self.assertEqual(create_params["env"]["field_wrangle"], "vec4(0.0, p0, 0.0, 0.0)")
 
+    def test_vec_shm_views_binary_layout_and_zero_copy_memoryview(self) -> None:
+        import struct
+        import tempfile
+        from pathlib import Path
+
+        batch_size, dof = 3, 2
+        obs_stride = 2 * dof + 8
+        action_offset = 64
+        obs_offset = (64 + batch_size * dof * 8 + 63) & ~63
+        total_bytes = obs_offset + batch_size * obs_stride * 8
+
+        with tempfile.TemporaryDirectory(prefix="kerf_shm_test_") as tmp_s:
+            shm_path = Path(tmp_s) / "vec.shm"
+            buf = bytearray(total_bytes)
+            struct.pack_into(
+                "<4sIIIIIQQQQQ",
+                buf,
+                0,
+                b"KVSH",
+                1,
+                batch_size,
+                dof,
+                obs_stride,
+                0,
+                action_offset,
+                obs_offset,
+                total_bytes,
+                7,
+                0,
+            )
+            # Pre-populate obs row 1: q=[0.25, -0.5], qd=[0.1, 0.2], ee=[1,2,3], goal=0.4, contacts=2, min_y=0.05, l2=0.3, done=1.0
+            row1 = [0.25, -0.5, 0.1, 0.2, 1.0, 2.0, 3.0, 0.4, 2.0, 0.05, 0.3, 1.0]
+            struct.pack_into(f"<{obs_stride}d", buf, obs_offset + obs_stride * 8, *row1)
+            shm_path.write_bytes(buf)
+
+            with kpy.VecShmViews(shm_path) as views:
+                self.assertEqual(views.batch_size, batch_size)
+                self.assertEqual(views.dof, dof)
+                self.assertEqual(views.obs_stride, obs_stride)
+                self.assertEqual(views.step_seq, 7)
+                self.assertEqual(len(views.actions), batch_size * dof)
+                self.assertEqual(len(views.obs), batch_size * obs_stride)
+                self.assertEqual(views.obs_row(1), row1)
+
+                # Zero-copy writes through memoryview persist directly into the backing file.
+                views.set_actions([[0.5, -0.25], [1.25, 0.0], [-0.75, 0.5]])
+
+            raw = shm_path.read_bytes()
+            unpacked = list(struct.unpack_from(f"<{batch_size * dof}d", raw, action_offset))
+            self.assertEqual(unpacked, [0.5, -0.25, 1.25, 0.0, -0.75, 0.5])
+
 
 if __name__ == "__main__":
     unittest.main()

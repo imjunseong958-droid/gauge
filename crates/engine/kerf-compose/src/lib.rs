@@ -20,7 +20,7 @@ pub use draw::kernel::{kernel_scene_warnings, validate_kernels, KernelCompileErr
 pub use draw::three_d::surface::apply_geometry_wrangle_gpu;
 pub use kerf_decode::footage::decode_video_frame_rgb8;
 pub use kerf_model::program::ComposeError;
-pub use worldsheet::CompiledWorldsheet;
+pub use worldsheet::{CausalSliceReport, CompiledWorldsheet, SpacetimeWindow};
 
 /// Where frames are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

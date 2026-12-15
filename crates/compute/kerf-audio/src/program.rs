@@ -103,7 +103,7 @@ pub(crate) struct TrackPlan {
     pub voices: Vec<VoicePlan>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct BusPlan {
     pub to: Option<usize>,
     pub sends: Vec<SendPlan>,
@@ -332,6 +332,64 @@ impl Program {
             }),
             held: self.held.clone(),
         })
+    }
+
+    /// The ids of tracks that still hold at least one audible voice.
+    pub fn active_tracks(&self) -> Vec<&str> {
+        self.sequence
+            .tracks
+            .iter()
+            .filter(|track| !track.voices.is_empty())
+            .map(|track| track.id.as_str())
+            .collect()
+    }
+
+    /// Prune this program to the causal temporal domain of dependence for rendering `[from, to)`,
+    /// widened by `margin_samples` on both sides to accommodate lookahead PDC, grain stretch
+    /// windows, and stateful FX tails.
+    ///
+    /// Track and bus DAG indices are preserved intact so every surviving track/bus/send path
+    /// mixes bit-identically over `[from, to)`. Returns `(pruned_program, retained_voices,
+    /// pruned_voices)`.
+    pub fn window(&self, from: Time, to: Time, margin_samples: i64) -> (Self, usize, usize) {
+        let from_s = sample_of(from);
+        let to_s = sample_of(to).max(from_s);
+        let margin = margin_samples.max(0);
+        let lo_bound = from_s.saturating_sub(margin);
+        let hi_bound = to_s.saturating_add(margin);
+
+        let mut retained = 0usize;
+        let mut pruned = 0usize;
+        let tracks = self
+            .sequence
+            .tracks
+            .iter()
+            .map(|track| {
+                let mut voices = Vec::with_capacity(track.voices.len());
+                for voice in &track.voices {
+                    if voice.hi > lo_bound && voice.lo < hi_bound {
+                        retained += 1;
+                        voices.push(voice.clone());
+                    } else {
+                        pruned += 1;
+                    }
+                }
+                TrackPlan {
+                    voices,
+                    ..track.clone()
+                }
+            })
+            .collect();
+
+        let program = Self {
+            sequence: Arc::new(SeqPlan {
+                tracks,
+                buses: self.sequence.buses.clone(),
+                duration: self.sequence.duration,
+            }),
+            held: self.held.clone(),
+        };
+        (program, retained, pruned)
     }
 }
 

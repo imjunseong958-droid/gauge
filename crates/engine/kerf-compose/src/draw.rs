@@ -114,108 +114,9 @@ pub fn sequence_foley_events(
 ) -> Result<Vec<kerf_audio::foley::FoleyEvent>> {
     let plan = crate::CompiledWorldsheet::compile(project, catalog, sequence)
         .map_err(|error| ComposeError::Invalid(error.to_string()))?;
-    Ok(extract_foley_events_for_sequence(
-        project,
-        catalog,
-        plan.sequence(),
-        None,
-        material,
-    ))
-}
-
-/// Internal lock-free helper used by [`crate::CompiledWorldsheet::heard`] so live `audio.foley`
-/// `events="physics"` synthesis never re-enters `CompiledWorldsheet::pictures()`.
-pub(crate) fn extract_foley_events_for_sequence(
-    project: &Project,
-    catalog: &Catalog,
-    sequence: &Sequence,
-    base_dir: Option<&std::path::Path>,
-    material: kerf_audio::foley::ModalMaterial,
-) -> Vec<kerf_audio::foley::FoleyEvent> {
-    extract_foley_events_for_sequence_warped(project, catalog, sequence, base_dir, material, None)
-}
-
-/// [`extract_foley_events_for_sequence`] extracting rigid impacts, stick-slip friction, and cloth
-/// rustle excitations, optionally remapped through a non-monotone [`kerf_model::TimeWarp`].
-pub(crate) fn extract_foley_events_for_sequence_warped(
-    project: &Project,
-    catalog: &Catalog,
-    sequence: &Sequence,
-    base_dir: Option<&std::path::Path>,
-    material: kerf_audio::foley::ModalMaterial,
-    warp: Option<&kerf_model::TimeWarp>,
-) -> Vec<kerf_audio::foley::FoleyEvent> {
-    let Ok(planned) = Planned::new_in_dir(project, catalog, sequence, None, base_dir) else {
-        return Vec::new();
-    };
-    let obs_duration = sequence.duration();
-    // Compute world-time horizon needed to cover the observer window under `warp`.
-    let world_duration = match warp {
-        Some(w) => {
-            let mut max_w = obs_duration.max(Time::ZERO);
-            let samples = 64usize;
-            for k in 0..=samples {
-                let frac = (k as f64) / (samples as f64);
-                let obs_t = Time::from_flicks((obs_duration.flicks() as f64 * frac).round() as i64);
-                max_w = max_w.max(w.eval(obs_t));
-            }
-            max_w
-        }
-        None => obs_duration,
-    };
-
-    let mut events = Vec::new();
-    if let Some(world) = planned.world_spec() {
-        events.extend(three_d::physics::extract_sequence_foley_events(
-            &world,
-            world_duration,
-            material,
-        ));
-    }
-    if let Some(phys_arc) = planned.sequences.first().and_then(|s| s.physics.as_ref()) {
-        let mut phys = phys_arc
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        events.extend(three_d::physics::extract_cloth_foley_events(
-            &mut phys,
-            world_duration,
-        ));
-    }
-    events.sort_by_key(|ev| ev.time().flicks());
-    match warp {
-        Some(w) => kerf_audio::warp_foley_events(&events, w, obs_duration),
-        None => events,
-    }
-}
-
-/// Build an [`kerf_audio::AcousticTransferProvider`] backed by the sequence's shared 3D
-/// [`kerf_geom::bvh::TriangleBvh`] and optional [`kerf_model::TimeWarp`] for `audio.world_mic`.
-pub(crate) fn build_sequence_acoustic_provider(
-    project: &Project,
-    catalog: &Catalog,
-    sequence: &Sequence,
-    base_dir: Option<&std::path::Path>,
-    warp: Option<kerf_model::TimeWarp>,
-) -> Option<Arc<kerf_audio::AcousticTransferProvider>> {
-    let planned = Planned::new_in_dir(project, catalog, sequence, None, base_dir).ok()?;
-    let world = planned.world_spec()?;
-    let acoustic_scene = Arc::new(three_d::physics::SequenceAcousticScene::from_world(&world));
-    let provider: Arc<kerf_audio::AcousticTransferProvider> = Arc::new(
-        move |_seq_id: &str,
-              emitter_ref: &str,
-              obs_at: Time,
-              emitter_hint: &kerf_geom::acoustics::AcousticEmitter,
-              listener_hint: &kerf_geom::acoustics::AcousticListener| {
-            acoustic_scene.solve_transfer(
-                emitter_ref,
-                obs_at,
-                emitter_hint,
-                listener_hint,
-                warp.as_ref(),
-            )
-        },
-    );
-    Some(provider)
+    let seq = plan.sequence();
+    let planned = plan.pictures()?;
+    Ok(planned.extract_foley_for(seq.id.as_str(), seq.duration(), material, None))
 }
 
 /// A program's pictures as they are planned once ([`Builder`]), for every drawing of it: its
@@ -241,26 +142,19 @@ struct Bound {
 }
 
 impl Planned {
-    /// Plan the pictures of `top` of `project`, whose sound the mixer plans as `heard` (`None`
-    /// for one it cannot plan at all), resolving nested sequence audio sidecars against `base_dir`.
-    pub(crate) fn new_in_dir(
-        project: &Project,
-        catalog: &Catalog,
-        top: &Sequence,
-        heard: Option<kerf_audio::Program>,
-        base_dir: Option<&std::path::Path>,
-    ) -> Result<Self> {
+    /// Plan the pictures and 3D physics worlds of `top` (and all sequences nested in it) once,
+    /// without invoking audio planning up front so [`crate::CompiledWorldsheet::heard`] can reuse
+    /// this single plan for live foley and 4D BVH acoustics.
+    pub(crate) fn new(project: &Project, catalog: &Catalog, top: &Sequence) -> Result<Self> {
         let mut builder = Builder {
             project,
             catalog,
-            base_dir,
             sequences: Vec::new(),
             built: HashMap::new(),
             clips: Vec::new(),
             nesting: vec![top.id.clone()],
             effects: Vec::new(),
             hdr: HdrOutput::new(top.color).is_some(),
-            heard: Some(heard),
         };
         // The program's sequence is planned first, so it is the first.
         builder.sequences.push(None);
@@ -292,13 +186,155 @@ impl Planned {
 
     /// The `kerf-sim` world of the program's sequence, from its clips that take part in one.
     pub(crate) fn world_spec(&self) -> Option<SequenceWorldSpec> {
-        let plan = &self.sequences[0];
+        self.world_spec_of(&self.sequences[0])
+    }
+
+    fn world_spec_of(&self, plan: &SequencePlan) -> Option<SequenceWorldSpec> {
         three_d::physics::build_sequence_world(
             &plan.tracks,
             &plan.rigs,
             (plan.width, plan.height),
             plan.rate,
         )
+    }
+
+    fn sequence_plan(&self, seq_id: &str) -> Option<&SequencePlan> {
+        self.sequences
+            .iter()
+            .find(|plan| plan.id.as_str() == seq_id)
+    }
+
+    /// Extract rigid impacts, stick-slip friction, and cloth rustle excitations for `seq_id`
+    /// directly from this already-planned world (reusing its cloth physics runtime and never
+    /// re-running `Planned::new_in_dir`), remapped through `warp_override` or the sequence's own
+    /// `TimeWarp`.
+    pub(crate) fn extract_foley_for(
+        &self,
+        seq_id: &str,
+        obs_duration: Time,
+        material: kerf_audio::foley::ModalMaterial,
+        warp_override: Option<&kerf_model::TimeWarp>,
+    ) -> Vec<kerf_audio::foley::FoleyEvent> {
+        let Some(plan) = self.sequence_plan(seq_id) else {
+            return Vec::new();
+        };
+        let effective_warp = warp_override.or(plan.warp.as_ref());
+        let world_duration = match effective_warp {
+            Some(w) => {
+                let mut max_w = obs_duration.max(Time::ZERO);
+                let samples = 64usize;
+                for k in 0..=samples {
+                    let frac = (k as f64) / (samples as f64);
+                    let obs_t =
+                        Time::from_flicks((obs_duration.flicks() as f64 * frac).round() as i64);
+                    max_w = max_w.max(w.eval(obs_t));
+                }
+                max_w
+            }
+            None => obs_duration,
+        };
+        let mut events = Vec::new();
+        if let Some(world) = self.world_spec_of(plan) {
+            events.extend(three_d::physics::extract_sequence_foley_events(
+                &world,
+                world_duration,
+                material,
+            ));
+        }
+        if let Some(phys_arc) = plan.physics.as_ref() {
+            let mut phys = phys_arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            events.extend(three_d::physics::extract_cloth_foley_events(
+                &mut phys,
+                world_duration,
+            ));
+        }
+        events.sort_by_key(|ev| ev.time().flicks());
+        match effective_warp {
+            Some(w) => kerf_audio::warp_foley_events(&events, w, obs_duration),
+            None => events,
+        }
+    }
+
+    /// Build a single per-`seq_id` [`kerf_audio::AcousticTransferProvider`] covering both the top
+    /// sequence and every nested sequence in this plan, plus a deterministic `scene_digest` for
+    /// audio cache invalidation.
+    pub(crate) fn build_acoustic_provider(
+        &self,
+        top_warp_override: Option<&kerf_model::TimeWarp>,
+    ) -> (
+        Option<Arc<kerf_audio::AcousticTransferProvider>>,
+        Option<u64>,
+    ) {
+        let mut scenes: HashMap<
+            String,
+            (
+                Arc<three_d::physics::SequenceAcousticScene>,
+                Option<kerf_model::TimeWarp>,
+            ),
+        > = HashMap::new();
+        let mut hasher = DefaultHasher::new();
+        let mut has_digest_material = false;
+        let top_id = self
+            .sequences
+            .first()
+            .map(|s| s.id.as_str().to_owned())
+            .unwrap_or_default();
+
+        for (idx, plan) in self.sequences.iter().enumerate() {
+            let warp = if idx == 0 {
+                top_warp_override.cloned().or_else(|| plan.warp.clone())
+            } else {
+                plan.warp.clone()
+            };
+            if let Some(w) = &warp {
+                has_digest_material = true;
+                plan.id.as_str().hash(&mut hasher);
+                format!("{w:?}").hash(&mut hasher);
+            }
+            if let Some(world) = self.world_spec_of(plan) {
+                let scene = Arc::new(three_d::physics::SequenceAcousticScene::from_world(&world));
+                has_digest_material = true;
+                plan.id.as_str().hash(&mut hasher);
+                scene.scene_digest.hash(&mut hasher);
+                scenes.insert(plan.id.as_str().to_owned(), (scene, warp));
+            }
+        }
+
+        let scene_digest = has_digest_material.then(|| hasher.finish());
+        if scenes.is_empty() {
+            return (None, scene_digest);
+        }
+        let scenes = Arc::new(scenes);
+        let provider: Arc<kerf_audio::AcousticTransferProvider> = Arc::new(
+            move |seq_id: &str,
+                  emitter_ref: &str,
+                  obs_at: Time,
+                  emitter_hint: &kerf_geom::acoustics::AcousticEmitter,
+                  listener_hint: &kerf_geom::acoustics::AcousticListener| {
+                let entry = scenes.get(seq_id).or_else(|| scenes.get(&top_id));
+                match entry {
+                    Some((scene, warp)) => scene.solve_transfer(
+                        emitter_ref,
+                        obs_at,
+                        emitter_hint,
+                        listener_hint,
+                        warp.as_ref(),
+                    ),
+                    None => {
+                        let empty_bvh = kerf_geom::bvh::TriangleBvh::default();
+                        let empty_scene = kerf_geom::acoustics::AcousticScene::new(&empty_bvh, &[]);
+                        kerf_geom::acoustics::solve_acoustic_transfer(
+                            &empty_scene,
+                            emitter_hint,
+                            listener_hint,
+                        )
+                    }
+                }
+            },
+        );
+        (Some(provider), scene_digest)
     }
 
     /// The simulated cloth `clip` of the program's sequence at each of `times`.
@@ -310,14 +346,47 @@ impl Planned {
             .collect()
     }
 
+    /// Bind audio stems and precompute audio-reactive curves for `self.sequences` using the
+    /// already-compiled audio from `worldsheet` (reusing its physics foley and 4D BVH acoustics
+    /// providers for both top-level and nested sequences).
+    fn bind_sequences(
+        &self,
+        worldsheet: &crate::CompiledWorldsheet,
+        top_heard_override: Option<Option<kerf_audio::Program>>,
+        sounds: &Arc<dyn kerf_audio::Library>,
+    ) -> Vec<SequencePlan> {
+        let mut sequences = self.sequences.clone();
+        let top_heard = match top_heard_override {
+            Some(h) => h,
+            None => {
+                let heard = worldsheet.heard();
+                silent_to_effects(worldsheet.sequence(), heard.map(|(_, left)| left));
+                heard.ok().map(|(program, _)| program.clone())
+            }
+        };
+        for (idx, plan) in sequences.iter_mut().enumerate() {
+            let seq_heard = if idx == 0 {
+                top_heard.clone()
+            } else {
+                let res = worldsheet.compile_nested_heard(plan.id.as_str());
+                if let Some(seq_model) = worldsheet.project().sequence(plan.id.as_str()) {
+                    silent_to_effects(seq_model, res.as_ref().map(|(_, left)| left.as_slice()));
+                }
+                res.ok().map(|(p, _)| p)
+            };
+            for sound in &mut plan.sounds {
+                sound.stem = seq_heard.as_ref().and_then(|p| p.track(sound.id.as_str()));
+            }
+            audio_signals::bind_sequence_audio(plan, sounds);
+        }
+        sequences
+    }
+
     /// The sequences as they are drawn, with their sound bound in for the effects that hear it.
-    fn bound(&self) -> &Bound {
+    fn bound(&self, worldsheet: &crate::CompiledWorldsheet) -> &Bound {
         self.bound.get_or_init(|| {
             let sounds: Arc<dyn kerf_audio::Library> = Arc::new(audio_signals::Decodes::default());
-            let mut sequences = self.sequences.clone();
-            for plan in &mut sequences {
-                audio_signals::bind_sequence_audio(plan, &sounds);
-            }
+            let sequences = self.bind_sequences(worldsheet, None, &sounds);
             Bound { sequences, sounds }
         })
     }
@@ -371,9 +440,13 @@ pub(crate) struct Drawing {
 
 impl Drawing {
     pub fn new(project: &Project, catalog: &Catalog, options: &ComposeOptions) -> Result<Self> {
-        let plan =
-            crate::CompiledWorldsheet::compile(project, catalog, options.sequence.as_deref())
-                .map_err(|error| ComposeError::Invalid(error.to_string()))?;
+        let plan = crate::CompiledWorldsheet::compile_in_dir(
+            project,
+            catalog,
+            options.sequence.as_deref(),
+            options.base_dir.as_deref(),
+        )
+        .map_err(|error| ComposeError::Invalid(error.to_string()))?;
         Self::of(&plan, options)
     }
 
@@ -396,8 +469,18 @@ impl Drawing {
         };
         let planned = plan.pictures()?;
         planned.drawable()?;
-        let bound = planned.bound();
-        let mut sequences = bound.sequences.clone();
+        let bound = planned.bound(plan);
+        let mut sequences = if let Some(warp) = options.warp.as_ref()
+            && top.warp.as_ref() != Some(warp)
+        {
+            let warped_heard = plan
+                .compile_top_heard_with_warp(Some(warp))
+                .ok()
+                .map(|(p, _)| p);
+            planned.bind_sequences(plan, Some(warped_heard), &bound.sounds)
+        } else {
+            bound.sequences.clone()
+        };
         // Each clip keeps the color it has with all of them drawn, whichever are left out.
         let ids = told_ids(&sequences);
         let matte = matte_colors(&options.matte, &ids)?;

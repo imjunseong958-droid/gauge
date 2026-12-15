@@ -223,7 +223,10 @@ impl AudioOracle for SpatialFoleyAudioOracle {
             } else {
                 // Continuous modal carrier: pre-fill the retarded delay line + early reflection
                 // history so the retarded wavefront arrives phase-continuously at `req.time_secs`.
-                let f0 = self.base_freq_for(&src.id);
+                let f0 = src
+                    .freq_hz
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .unwrap_or_else(|| self.base_freq_for(&src.id));
                 let doppler = transfer.direct.doppler_ratio.clamp(0.25, 4.0);
                 // Ensure approaching Doppler slew (1 - D < 0) has positive delay headroom over the block.
                 let slew_headroom = if doppler > 1.0 {
@@ -305,6 +308,7 @@ mod tests {
                 velocity: [0.0, 0.0, 0.0],
                 gain: 0.8,
                 directivity: 0.2,
+                freq_hz: None,
             }],
             transfers: Vec::new(),
             dry_signals: Vec::new(),
@@ -382,6 +386,7 @@ mod tests {
                 velocity: [0.0; 3],
                 gain: 1.0,
                 directivity: 0.0,
+                freq_hz: None,
             }],
             transfers: vec![clear_transfer],
             dry_signals: Vec::new(),

@@ -14,8 +14,6 @@ pub(super) const MAX_NESTING: usize = 16;
 pub(super) struct Builder<'a> {
     pub(super) project: &'a Project,
     pub(super) catalog: &'a Catalog,
-    /// Optional project directory for resolving relative audio/MIDI/patch/foley sidecars.
-    pub(super) base_dir: Option<&'a std::path::Path>,
     /// Planned sequences by index; `None` while one is being planned.
     pub(super) sequences: Vec<Option<SequencePlan>>,
     /// The index of each nested sequence planned.
@@ -26,10 +24,6 @@ pub(super) struct Builder<'a> {
     pub(super) effects: Vec<Effect>,
     /// The program is an HDR sequence, so footage keeps what SDR could not show.
     pub(super) hdr: bool,
-    /// The sound of the next sequence planned as the mixer plans it, where it has been planned
-    /// already: the program's, which its plan holds ([`crate::CompiledWorldsheet`]). `None`
-    /// inside for a sequence whose sound cannot be planned at all.
-    pub(super) heard: Option<Option<kerf_audio::Program>>,
 }
 
 /// A clip's span on its track, from when to when it shows with its transitions' handles.
@@ -63,29 +57,11 @@ impl<'a> Builder<'a> {
         let mut tracks = Vec::new();
         let mut captions = Vec::new();
         let mut sounds = Vec::new();
-        // The sequence's sound as the mixer plans it, which each sound track's stem is taken
-        // from. What cannot be mixed (a clip, a track's transitions) is silent to the effects
-        // that draw it, and leaves the rest heard.
-        let heard = match self.heard.take() {
-            Some(heard) => heard,
-            None => {
-                let heard = kerf_audio::Program::lenient_in_dir(
-                    self.project,
-                    self.catalog,
-                    Some(sequence.id.as_str()),
-                    self.base_dir,
-                );
-                silent_to_effects(sequence, heard.as_ref().map(|(_, left)| left.as_slice()));
-                heard.ok().map(|(heard, _)| heard)
-            }
-        };
         for track in &sequence.tracks {
             match track.kind {
                 TrackKind::Audio => sounds.push(SoundPlan {
                     id: track.id.to_string(),
-                    stem: heard
-                        .as_ref()
-                        .and_then(|heard| heard.track(track.id.as_str())),
+                    stem: None,
                 }),
                 TrackKind::Video if track.enabled => tracks.push(self.track(sequence, track)?),
                 // Effects read hidden tracks too; one that cannot be drawn
@@ -122,6 +98,7 @@ impl<'a> Builder<'a> {
             None => (None, None),
         };
         Ok(SequencePlan {
+            id: sequence.id.clone(),
             rigs,
             physics,
             physics_digest,

@@ -440,6 +440,26 @@ class KerfEnv:
             },
         )
 
+    def foley_events(self) -> list[dict[str, Any]]:
+        """Return contact-impulse modal foley events accumulated by this environment."""
+        session = self._ensure_worker_session()
+        if session is None:
+            raise RuntimeError("foley_events requires an active `kerf worker` session")
+        client, env_id = session
+        rep = client.call("env.foley_events", {"env_id": env_id})
+        return list(rep.get("events", []))
+
+    def render_foley_wav(self, *, output_wav: str | Path | None = None) -> dict[str, Any]:
+        """Render accumulated modal foley events to WAV (on disk if `output_wav` is given, else base64)."""
+        session = self._ensure_worker_session()
+        if session is None:
+            raise RuntimeError("render_foley_wav requires an active `kerf worker` session")
+        client, env_id = session
+        params: dict[str, Any] = {"env_id": env_id}
+        if output_wav is not None:
+            params["output_wav"] = str(Path(output_wav).resolve())
+        return client.call("env.render_foley_wav", params)
+
 
 _VEC_SHM_MAGIC = b"KVSH"
 _VEC_SHM_HEADER_FMT = "<4sIIIIIQQQQQ"
@@ -709,6 +729,26 @@ class KerfVecEnv:
             },
         )
         return [(r["obs"], r["metrics"], bool(r["done"])) for r in rep["results"]]
+
+    def render_spatial_audio_all(
+        self,
+        *,
+        camera_idx: int = 0,
+        sample_rate: int = 48_000,
+        num_samples: int = 1024,
+    ) -> list[dict[str, Any]]:
+        """Render 4D BVH-occluded stereo acoustic frames for all `batch_size` environments."""
+        client, vec_id = self._ensure_session()
+        rep = client.call(
+            "env.vec_spatial_audio",
+            {
+                "vec_id": vec_id,
+                "camera_idx": int(camera_idx),
+                "sample_rate": int(sample_rate),
+                "num_samples": int(num_samples),
+            },
+        )
+        return list(rep.get("frames", []))
 
 
 def build_dataset_export_request(

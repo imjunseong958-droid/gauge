@@ -73,10 +73,13 @@ const CAPABILITIES: &[&str] = &[
     "env.reset",
     "env.step",
     "env.spatial_audio",
+    "env.foley_events",
+    "env.render_foley_wav",
     "env.close",
     "env.vec_create",
     "env.vec_reset",
     "env.vec_step",
+    "env.vec_spatial_audio",
     "env.vec_shm_open",
     "env.vec_shm_step",
     "env.vec_shm_close",
@@ -950,6 +953,8 @@ fn handle_method(
         "env.reset" => handle_env_reset(params),
         "env.step" => handle_env_step(params),
         "env.spatial_audio" => handle_env_spatial_audio(params),
+        "env.foley_events" => handle_env_foley_events(params),
+        "env.render_foley_wav" => handle_env_render_foley_wav(router, params),
         "env.close" => {
             let closed_id = params
                 .get("env_id")
@@ -972,6 +977,7 @@ fn handle_method(
         }
         "env.vec_reset" => handle_env_vec_reset(params),
         "env.vec_step" => handle_env_vec_step(params),
+        "env.vec_spatial_audio" => handle_env_vec_spatial_audio(params),
         "env.vec_shm_open" => handle_env_vec_shm_open(params),
         "env.vec_shm_step" => handle_env_vec_shm_step(params),
         "env.vec_shm_close" => handle_env_vec_shm_close(params),
@@ -1003,6 +1009,7 @@ fn handle_ping(router: &KerfMcpRouter) -> Value {
     let (ws_hits, ws_misses) = kerf_compose::CompiledWorldsheet::cache_stats();
     let (pf_hits, pf_misses) = crate::harness::preview_frame_cache_stats();
     let (sf_hits, sf_misses) = crate::harness::source_frame_cache_stats();
+    let oracles = kerf_engine::oracle::global_oracle_registry().manifest();
     json!({
         "pong": true,
         "pid": std::process::id(),
@@ -1010,6 +1017,7 @@ fn handle_ping(router: &KerfMcpRouter) -> Value {
         "dir": dir.to_string_lossy(),
         "version": env!("CARGO_PKG_VERSION"),
         "capabilities": CAPABILITIES,
+        "oracles": oracles,
         "cacheStats": {
             "qc": {"hits": qc_hits, "misses": qc_misses},
             "worldsheet": {"hits": ws_hits, "misses": ws_misses},
@@ -1115,7 +1123,17 @@ fn handle_observe(
     if !params.contains_key("op") {
         params.insert("op".into(), json!("state"));
     }
-    call_router_tool(router, "observe", Value::Object(params), include_images)
+    let mut res = call_router_tool(router, "observe", Value::Object(params), include_images)?;
+    if let Some(obj) = res.as_object_mut()
+        && !obj.contains_key("oracles")
+    {
+        obj.insert(
+            "oracles".into(),
+            serde_json::to_value(kerf_engine::oracle::global_oracle_registry().manifest())
+                .unwrap_or(Value::Null),
+        );
+    }
+    Ok(res)
 }
 
 fn handle_look(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<Value, McpError> {
@@ -2533,6 +2551,195 @@ fn handle_env_spatial_audio(mut params: Map<String, Value>) -> Result<Value, Mcp
         "source": frame.source.id,
         "transfers": transfers,
         "samples_f32": frame.interleaved_f32,
+    }))
+}
+
+fn handle_env_foley_events(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let env_id = params
+        .remove("env_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.foley_events` requires `env_id`",
+            )
+        })?;
+    let guard = env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let env = guard.get(&env_id).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown env_id `{env_id}`"),
+        )
+    })?;
+    let events = env.foley_events();
+    let count = events.len();
+    let events_json = serde_json::to_value(events)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    Ok(json!({
+        "count": count,
+        "events": events_json,
+    }))
+}
+
+fn handle_env_render_foley_wav(
+    router: &KerfMcpRouter,
+    mut params: Map<String, Value>,
+) -> Result<Value, McpError> {
+    use base64::Engine as _;
+    let env_id = params
+        .remove("env_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.render_foley_wav` requires `env_id`",
+            )
+        })?;
+    let output_wav = params
+        .remove("output_wav")
+        .or_else(|| params.remove("outputWav"))
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty());
+    let resolved_out = if let Some(raw) = output_wav {
+        let p = PathBuf::from(&raw);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            router.directory().join(p)
+        };
+        check_worker_write_paths(
+            router,
+            "env.render_foley_wav.output_wav",
+            std::slice::from_ref(&full),
+        )?;
+        Some(full)
+    } else {
+        None
+    };
+
+    let wav_opt = {
+        let guard = env_sessions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let env = guard.get(&env_id).ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("unknown env_id `{env_id}`"),
+            )
+        })?;
+        env.render_foley_wav()
+    };
+
+    let Some(wav_bytes) = wav_opt else {
+        return Ok(json!({
+            "has_audio": false,
+            "bytes": 0,
+        }));
+    };
+
+    if let Some(path) = resolved_out {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                McpError::new(
+                    McpCode::HandlerFailed,
+                    format!("creating foley output dir: {e}"),
+                )
+            })?;
+        }
+        fs::write(&path, &wav_bytes).map_err(|e| {
+            McpError::new(
+                McpCode::HandlerFailed,
+                format!("writing foley wav `{}`: {e}", path.display()),
+            )
+        })?;
+        return Ok(json!({
+            "has_audio": true,
+            "bytes": wav_bytes.len(),
+            "output_wav": path.to_string_lossy(),
+        }));
+    }
+
+    let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
+    Ok(json!({
+        "has_audio": true,
+        "bytes": wav_bytes.len(),
+        "wav_b64": wav_b64,
+    }))
+}
+
+fn handle_env_vec_spatial_audio(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let vec_id = params
+        .remove("vec_id")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`env.vec_spatial_audio` requires `vec_id`",
+            )
+        })?;
+    let camera_idx = params
+        .get("camera_idx")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let sample_rate = params
+        .get("sample_rate")
+        .and_then(Value::as_u64)
+        .unwrap_or(48_000)
+        .clamp(8_000, 192_000) as u32;
+    let num_samples = params
+        .get("num_samples")
+        .and_then(Value::as_u64)
+        .unwrap_or(1024)
+        .clamp(1, 48_000) as usize;
+
+    let guard = vec_env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let vec_env = guard.get(&vec_id).ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown vec_id `{vec_id}`"),
+        )
+    })?;
+    let frames = vec_env
+        .render_spatial_audio_all(camera_idx, sample_rate, num_samples)
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+    let out: Vec<Value> = frames
+        .into_iter()
+        .map(|frame| {
+            let peak = frame
+                .interleaved_f32
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0f32, f32::max);
+            let rms = if frame.interleaved_f32.is_empty() {
+                0.0f32
+            } else {
+                (frame
+                    .interleaved_f32
+                    .iter()
+                    .map(|&s| f64::from(s) * f64::from(s))
+                    .sum::<f64>()
+                    / frame.interleaved_f32.len() as f64)
+                    .sqrt() as f32
+            };
+            json!({
+                "sample_rate": frame.sample_rate,
+                "channels": frame.channels,
+                "num_samples": num_samples,
+                "peak": peak,
+                "rms": rms,
+                "source": frame.source.id,
+                "samples_f32": frame.interleaved_f32,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "batch_size": out.len(),
+        "frames": out,
     }))
 }
 

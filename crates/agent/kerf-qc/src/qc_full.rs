@@ -665,8 +665,13 @@ fn locate_peak(
     if dir.is_dir() {
         project.resolve_paths(catalog, dir);
     }
-    let sound =
-        kerf_engine::render::program_sound(&project, catalog, Some(sequence.id.as_str()), cancel)?;
+    let sound = kerf_engine::render::program_sound_in_dir(
+        &project,
+        catalog,
+        Some(sequence.id.as_str()),
+        dir.is_dir().then_some(dir),
+        cancel,
+    )?;
     // The program mixes its sound at one rate whatever the media's.
     let rate = kerf_engine::render::MIX_RATE * PEAK_OVERSAMPLE;
     let block = (f64::from(rate) * PEAK_BLOCK_SECONDS).round() as u32;

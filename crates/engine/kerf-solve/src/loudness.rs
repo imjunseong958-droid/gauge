@@ -162,7 +162,13 @@ pub fn measure_program_with_progress(
     if dir.is_dir() {
         project.resolve_paths(catalog, dir);
     }
-    let sound = kerf_render::program_sound(&project, catalog, sequence, cancellation)?;
+    let sound = kerf_render::program_sound_in_dir(
+        &project,
+        catalog,
+        sequence,
+        dir.is_dir().then_some(dir),
+        cancellation,
+    )?;
     let duration = sound.duration.seconds();
     let args = measure_args(&sound.input);
     // The same command over the same sound hears the same: what an earlier

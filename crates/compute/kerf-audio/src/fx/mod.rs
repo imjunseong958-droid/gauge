@@ -230,6 +230,22 @@ pub(crate) struct EffectPlan {
 }
 
 impl EffectPlan {
+    /// External sidecar file referenced by this effect (such as a `.kerfpatch` snapshot),
+    /// resolved against its `base_dir` for audio cache invalidation.
+    pub(crate) fn external_file(&self) -> Option<PathBuf> {
+        let plugin = self.plugin.as_ref()?;
+        let raw = plugin.patch_path.as_deref()?;
+        if raw.is_empty() {
+            return None;
+        }
+        let p = Path::new(raw);
+        Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            plugin.base_dir.join(p)
+        })
+    }
+
     /// `effect` as a plan resolving relative sidecar paths (`.kerfpatch`) against `base_dir`
     /// with optional 4D BVH [`AcousticTransferProvider`] binding for `audio.world_mic`.
     pub(crate) fn lower_with_acoustic(

@@ -1458,6 +1458,21 @@ impl Project {
         };
         for media in &mut self.media {
             resolve(&mut media.path);
+            if let Some(recipe) = &mut media.recipe {
+                resolve(recipe);
+            }
+            for step in &mut media.steps {
+                step.rename(|named, path| {
+                    if named == crate::making::Named::File
+                        && !path.is_empty()
+                        && Path::new(path).is_relative()
+                    {
+                        Some(directory.join(path).to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                });
+            }
         }
         // A file a generator reads, as a mesh's.
         let generators = self
@@ -1505,6 +1520,15 @@ impl Project {
             resolve_fx(effect);
         }
         for sequence in &mut self.sequences {
+            if let Some(world) = &mut sequence.world {
+                for light in &mut world.auto_lights {
+                    if let Some(said) = &mut light.said
+                        && let Some(image) = &mut said.image
+                    {
+                        resolve(image);
+                    }
+                }
+            }
             for bus in &mut sequence.buses {
                 for effect in &mut bus.effects {
                     resolve_fx(effect);
@@ -1513,6 +1537,18 @@ impl Project {
             for track in &mut sequence.tracks {
                 for effect in &mut track.effects {
                     resolve_fx(effect);
+                }
+                for transition in &mut track.transitions {
+                    if let Some(fx) = catalog.fx(transition.fx.as_str()) {
+                        for (name, param) in &mut transition.params {
+                            let file = fx
+                                .find(name)
+                                .is_some_and(|def| matches!(def.ty, ParamType::File(_)));
+                            if let (true, Param::Static(Value::Text(path))) = (file, param) {
+                                resolve(path);
+                            }
+                        }
+                    }
                 }
             }
         }

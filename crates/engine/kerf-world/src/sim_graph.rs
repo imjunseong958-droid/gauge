@@ -23,7 +23,7 @@ use kerf_kernel::program::{CompiledProgram, CpuScratch, FieldSamplePoint};
 use kerf_media::error::{EngineError, Result};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
-use kerf_oracle::{LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext};
+use kerf_oracle::{OptimizeConfig, OracleContext};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::coupling::{CoupledMultiphysicsWorld, DynamicSolid, SolidGeometry, SolidOwner};
 use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
@@ -1241,7 +1241,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 enable_self_collision: *enable_self_collision,
                 ccd_eta: 0.8,
             };
-            let optimizer = LbfgsPhysicsOptimizer::default();
+            let registry = kerf_oracle::global_oracle_registry();
             let opt_cfg = OptimizeConfig {
                 max_iters: 60,
                 grad_tol: 1e-4,
@@ -1296,7 +1296,14 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         continue;
                     }
                     let (next, _out) = step_surface_ipc(
-                        &spec, &state, dt, &obs, ipc_cfg, &optimizer, &opt_cfg, &ctx,
+                        &spec,
+                        &state,
+                        dt,
+                        &obs,
+                        ipc_cfg,
+                        registry.physics.as_ref(),
+                        &opt_cfg,
+                        &ctx,
                     )
                     .map_err(|e| EngineError::msg(format!("IPC step failed: {e}")))?;
                     state = next;

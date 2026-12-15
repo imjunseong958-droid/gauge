@@ -929,8 +929,11 @@ fn plan_to_mix(
     project: &kerf_model::Project,
     catalog: &kerf_model::Catalog,
     sequence: Option<&str>,
+    base_dir: Option<&Path>,
 ) -> Result<CompiledWorldsheet> {
-    Ok(CompiledWorldsheet::compile(project, catalog, sequence)?)
+    Ok(CompiledWorldsheet::compile_in_dir(
+        project, catalog, sequence, base_dir,
+    )?)
 }
 
 /// What the mixer refuses, as a render's error: about the clip, transition or bus it names.
@@ -1033,17 +1036,45 @@ pub fn render_sound_with_catalog(
     output: &Path,
     cancellation: &CancellationToken,
 ) -> Result<()> {
+    render_sound_in_dir(
+        project,
+        catalog,
+        sequence,
+        range,
+        sample_rate,
+        output,
+        None,
+        cancellation,
+    )
+}
+
+/// [`render_sound_with_catalog`] resolving relative sidecars against `base_dir` when provided.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors render_sound_with_catalog plus base_dir"
+)]
+pub fn render_sound_in_dir(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+    range: Option<(Time, Time)>,
+    sample_rate: u32,
+    output: &Path,
+    base_dir: Option<&Path>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
     let mut command = kerf_media::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
     // Held until FFmpeg has read it.
-    let (pcm, duration) = mix_sound(
+    let (pcm, duration) = mix_sound_in_dir(
         project,
         catalog,
         sequence,
         range,
         &CacheFolder::Default,
+        base_dir,
         cancellation,
     )?;
     command.args(["-hide_banner", "-nostats", "-y"]);
@@ -1080,14 +1111,46 @@ pub fn mix_sound(
     section_cache: &CacheFolder,
     cancellation: &CancellationToken,
 ) -> Result<(tempfile::NamedTempFile, Time)> {
-    let plan = plan_to_mix(project, catalog, sequence)?;
-    let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
+    mix_sound_in_dir(
+        project,
+        catalog,
+        sequence,
+        range,
+        section_cache,
+        None,
+        cancellation,
+    )
+}
+
+/// [`mix_sound`] resolving relative sidecars against `base_dir` when provided.
+pub fn mix_sound_in_dir(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+    range: Option<(Time, Time)>,
+    section_cache: &CacheFolder,
+    base_dir: Option<&Path>,
+    cancellation: &CancellationToken,
+) -> Result<(tempfile::NamedTempFile, Time)> {
+    let plan = plan_to_mix(project, catalog, sequence, base_dir)?;
     let (duration, _) = picture_span(&plan, range)?;
     let from = range.map_or(0, |(from, _)| kerf_audio::sample_of(from));
     let (scratch, decodes) = decodes_for(section_cache, false, cancellation);
     let file = sound_scratch(scratch.as_deref())?;
     let frames = kerf_audio::sample_of(duration).max(0) as u64;
-    crate::mixed::write(program, &decodes, from, frames, file.path(), cancellation)?;
+    if let Some((_, to)) = range {
+        // Prune strictly future voices past `to + 1 s` (causally bit-identical over `[from, to)`).
+        let (pruned, _, _) = plan
+            .sound_in_window(
+                kerf_compose::SpacetimeWindow::new(Time::ZERO, to),
+                kerf_audio::RATE as i64,
+            )
+            .map_err(|error| unmixable(error.clone()))?;
+        crate::mixed::write(&pruned, &decodes, from, frames, file.path(), cancellation)?;
+    } else {
+        let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
+        crate::mixed::write(program, &decodes, from, frames, file.path(), cancellation)?;
+    }
     Ok((file, duration))
 }
 
@@ -1119,7 +1182,18 @@ pub fn program_sound(
     sequence: Option<&str>,
     cancellation: &CancellationToken,
 ) -> Result<ProgramSound> {
-    let plan = plan_to_mix(project, catalog, sequence)?;
+    program_sound_in_dir(project, catalog, sequence, None, cancellation)
+}
+
+/// [`program_sound`] resolving relative sidecars against `base_dir` when provided.
+pub fn program_sound_in_dir(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+    base_dir: Option<&Path>,
+    cancellation: &CancellationToken,
+) -> Result<ProgramSound> {
+    let plan = plan_to_mix(project, catalog, sequence, base_dir)?;
     let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
     let (duration, _) = picture_span(&plan, None)?;
     let frames = kerf_audio::sample_of(duration).max(0) as u64;
@@ -1533,6 +1607,7 @@ fn compose_options(sequence: Option<&str>, opts: &RenderOptions) -> ComposeOptio
         hard_edges: true,
         // The same file each time: no frame is the CPU's because the GPU was not ready yet.
         accel: kerf_compose::Accel::Settled,
+        base_dir: opts.project_dir.clone(),
         ..Default::default()
     }
 }

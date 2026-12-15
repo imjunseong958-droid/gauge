@@ -309,7 +309,12 @@ impl Player {
             },
         );
         let catalog = shared.catalog();
-        let plan = kerf_playback::preview_plan_for_with_catalog(&project, &catalog, None);
+        let plan = kerf_playback::preview_plan_for_with_catalog_in_dir(
+            &project,
+            &catalog,
+            None,
+            Some(&shared.directory),
+        );
         let message = plan
             .reasons
             .iter()
@@ -396,7 +401,8 @@ impl Player {
                     .with_composited(composited)
                     .with_pass(active_pass)
                     .with_drawers(shared.drawers.clone())
-                    .with_catalog(shared.catalog()),
+                    .with_catalog(shared.catalog())
+                    .with_base_dir(shared.directory.clone()),
             ),
         };
         self.session = match session {

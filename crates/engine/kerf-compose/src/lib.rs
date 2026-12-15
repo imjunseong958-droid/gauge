@@ -105,6 +105,9 @@ pub struct ComposeOptions {
     /// Optional non-monotone observer-to-world [`kerf_model::TimeWarp`] decoupling observer/camera
     /// time from simulated physics proper time (bullet-time freezes, rewinds, per-shot retiming).
     pub warp: Option<kerf_model::TimeWarp>,
+    /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars when
+    /// constructing a [`Compositor`] directly from a [`Project`].
+    pub base_dir: Option<std::path::PathBuf>,
 }
 
 /// A stamp of the code that draws frames: what was drawn under one stamp is what would be drawn

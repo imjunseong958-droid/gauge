@@ -9,9 +9,7 @@ use crate::surface::{
 };
 use crate::world::{Collider, WorldSpec, WorldState};
 use kerf_model::{Time, TimeWarp};
-use kerf_oracle::{
-    LbfgsPhysicsOptimizer, OptimizeConfig, OracleContext, OracleError, OracleResult,
-};
+use kerf_oracle::{OptimizeConfig, OracleContext, OracleError, OracleResult};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -666,7 +664,7 @@ impl SurfaceTimeline {
                     return true;
                 }
                 let dt = Time::from_flicks(self.spec.step_flicks.max(1)).seconds();
-                let optimizer = LbfgsPhysicsOptimizer::default();
+                let registry = kerf_oracle::global_oracle_registry();
                 let opt_cfg = OptimizeConfig {
                     max_iters: self.max_iters.clamp(16, 64),
                     grad_tol: self.grad_tol.max(1e-4),
@@ -678,7 +676,7 @@ impl SurfaceTimeline {
                     dt,
                     &ipc_obs,
                     ipc_cfg,
-                    &optimizer,
+                    registry.physics.as_ref(),
                     &opt_cfg,
                     &OracleContext::default(),
                 ) {

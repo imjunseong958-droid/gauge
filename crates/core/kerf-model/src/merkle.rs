@@ -262,8 +262,20 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
         if !media.path.is_empty() {
             paths.insert(media.path.clone());
         }
+        if let Some(recipe) = media.recipe.as_deref()
+            && !recipe.is_empty()
+        {
+            paths.insert(recipe.to_owned());
+        }
+        for step in &media.steps {
+            for (named, name) in step.names() {
+                if named == crate::making::Named::File && !name.is_empty() {
+                    paths.insert(name.to_owned());
+                }
+            }
+        }
     }
-    let mut collect_params = |fx_id: &str, params: &Params| {
+    let collect_params = |paths: &mut BTreeSet<String>, fx_id: &str, params: &Params| {
         let Some(def) = catalog.fx(fx_id) else {
             return;
         };
@@ -277,25 +289,35 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
         }
     };
     for seq in &project.sequences {
+        if let Some(world) = &seq.world {
+            for light in &world.auto_lights {
+                if let Some(said) = &light.said
+                    && let Some(image) = said.image.as_deref()
+                    && !image.is_empty()
+                {
+                    paths.insert(image.to_owned());
+                }
+            }
+        }
         for bus in &seq.buses {
             for fx in &bus.effects {
-                collect_params(fx.fx.as_str(), &fx.params);
+                collect_params(&mut paths, fx.fx.as_str(), &fx.params);
             }
         }
         for track in &seq.tracks {
             for fx in &track.effects {
-                collect_params(fx.fx.as_str(), &fx.params);
+                collect_params(&mut paths, fx.fx.as_str(), &fx.params);
             }
             for clip in &track.clips {
                 if let Content::Generator { fx, params, .. } = &clip.content {
-                    collect_params(fx.as_str(), params);
+                    collect_params(&mut paths, fx.as_str(), params);
                 }
                 for fx in &clip.effects {
-                    collect_params(fx.fx.as_str(), &fx.params);
+                    collect_params(&mut paths, fx.fx.as_str(), &fx.params);
                 }
             }
             for tr in &track.transitions {
-                collect_params(tr.fx.as_str(), &tr.params);
+                collect_params(&mut paths, tr.fx.as_str(), &tr.params);
             }
         }
     }
@@ -317,9 +339,12 @@ pub fn file_stamps_digest_in_dir(
 ) -> MerkleHash {
     let files = referenced_files(project, catalog);
     let mut h = Hasher::new(b"kerf.merkle.file-stamps.v1");
-    if let Some(dir) = base_dir {
-        h.u8(1);
-        h.str(&dir.to_string_lossy());
+    match base_dir {
+        Some(dir) => {
+            h.u8(1);
+            h.str(&dir.to_string_lossy());
+        }
+        None => h.u8(0),
     }
     h.usize(files.len());
     for path in files {
@@ -415,13 +440,16 @@ fn compute_sequence_entry(
         }
         None => h.u8(0),
     }
-    if let Some(tempo) = &seq.tempo {
-        h.u8(1);
-        h.usize(tempo.points.len());
-        for pt in &tempo.points {
-            h.f64(pt.beat);
-            h.f64(pt.bpm);
+    match &seq.tempo {
+        Some(tempo) => {
+            h.u8(1);
+            h.usize(tempo.points.len());
+            for pt in &tempo.points {
+                h.f64(pt.beat);
+                h.f64(pt.bpm);
+            }
         }
+        None => h.u8(0),
     }
 
     let root = h.finish();
@@ -475,10 +503,6 @@ fn hash_media(media: &Media) -> MerkleHash {
 }
 
 fn hash_sends(h: &mut Hasher, sends: &[crate::AudioSend]) {
-    if sends.is_empty() {
-        return;
-    }
-    h.u8(0x53);
     h.usize(sends.len());
     for send in sends {
         h.str(send.to.as_str());
@@ -531,23 +555,15 @@ fn hash_track(
     h.bool(track.enabled);
     h.bool(track.locked);
     h.bool(track.muted);
-    if track.solo {
-        h.u8(0x55);
-    }
+    h.bool(track.solo);
     h.opt_str(track.role.as_deref());
     h.bool(track.sync_locked);
     h.opt_str(track.bus.as_ref().map(Id::as_str));
     hash_sends(&mut h, &track.sends);
-    if !track.params.is_empty() {
-        h.u8(0x50);
-        hash_params(&mut h, &track.params);
-    }
-    if !track.effects.is_empty() {
-        h.u8(0x46);
-        h.usize(track.effects.len());
-        for fx in &track.effects {
-            hash_effect(&mut h, fx);
-        }
+    hash_params(&mut h, &track.params);
+    h.usize(track.effects.len());
+    for fx in &track.effects {
+        hash_effect(&mut h, fx);
     }
     h.usize(track.clips.len());
     for clip in &track.clips {

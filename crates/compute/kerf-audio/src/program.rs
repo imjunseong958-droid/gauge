@@ -61,14 +61,20 @@ pub struct Program {
     /// The mixes of nested sequences played backward, made by the mixers of this program and
     /// kept for the others while it is.
     pub(crate) held: Arc<crate::mixer::Held>,
+    /// Optional content digest covering 3D acoustic scene geometry/materials/transforms and
+    /// `TimeWarp` so audio render caches invalidate when the 4D scene changes.
+    pub(crate) scene_digest: Option<u64>,
 }
 
 impl std::fmt::Debug for Program {
     /// The plan alone: what it holds is what any mixer of it would make again.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Program")
-            .field("sequence", &self.sequence)
-            .finish_non_exhaustive()
+        let mut s = f.debug_struct("Program");
+        s.field("sequence", &self.sequence);
+        if let Some(digest) = self.scene_digest {
+            s.field("scene_digest", &digest);
+        }
+        s.finish_non_exhaustive()
     }
 }
 
@@ -257,7 +263,20 @@ impl Program {
         Self {
             sequence,
             held: Arc::default(),
+            scene_digest: None,
         }
+    }
+
+    /// Attach a deterministic content digest covering the 3D acoustic scene and time warp
+    /// bound to this program's providers so downstream render caches invalidate on scene edits.
+    pub fn with_scene_digest(mut self, digest: Option<u64>) -> Self {
+        self.scene_digest = digest;
+        self
+    }
+
+    /// Optional 4D scene/warp digest attached to this program.
+    pub fn scene_digest(&self) -> Option<u64> {
+        self.scene_digest
     }
 
     /// The sound of `sequence` as far as it can be mixed, and what could not be and was left
@@ -345,6 +364,53 @@ impl Program {
         media.into_iter().collect()
     }
 
+    /// Resolved external sidecar files referenced by audio effects or MIDI instruments
+    /// (such as `.kerfpatch` snapshots), nested sequences included, in deterministic sorted order.
+    pub fn external_files(&self) -> Vec<PathBuf> {
+        fn walk(plan: &SeqPlan, into: &mut std::collections::BTreeSet<PathBuf>) {
+            for bus in &plan.buses {
+                for fx in &bus.effects {
+                    if let Some(path) = fx.external_file() {
+                        into.insert(path);
+                    }
+                }
+            }
+            for track in &plan.tracks {
+                for fx in &track.effects {
+                    if let Some(path) = fx.external_file() {
+                        into.insert(path);
+                    }
+                }
+                for voice in &track.voices {
+                    for fx in &voice.effects {
+                        if let Some(path) = fx.external_file() {
+                            into.insert(path);
+                        }
+                    }
+                    match &voice.source {
+                        SourcePlan::Nested(nested) => walk(nested, into),
+                        SourcePlan::Midi(midi) => {
+                            if let Some(raw) = midi.patch_path.as_deref()
+                                && !raw.is_empty()
+                            {
+                                let p = Path::new(raw);
+                                into.insert(if p.is_absolute() {
+                                    p.to_path_buf()
+                                } else {
+                                    midi.base_dir.join(p)
+                                });
+                            }
+                        }
+                        SourcePlan::Media(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
+                    }
+                }
+            }
+        }
+        let mut files = std::collections::BTreeSet::new();
+        walk(&self.sequence, &mut files);
+        files.into_iter().collect()
+    }
+
     /// Where mixing samples `[from, to)` of the sequence reads each media file: spans of the
     /// file's samples, nested sequences' included, each widened by `margin` on both sides, as
     /// the stretch of the sequence each is read for is. That widening is what an effect looks
@@ -397,6 +463,7 @@ impl Program {
                 duration: self.sequence.duration,
             }),
             held: self.held.clone(),
+            scene_digest: self.scene_digest,
         })
     }
 
@@ -412,48 +479,82 @@ impl Program {
 
     /// Prune this program to the causal temporal domain of dependence for rendering `[from, to)`,
     /// widened by `margin_samples` on both sides to accommodate lookahead PDC, grain stretch
-    /// windows, and stateful FX tails.
+    /// windows, and stateful FX tails. Recurses through [`SourcePlan::Nested`] sequences.
     ///
     /// Track and bus DAG indices are preserved intact so every surviving track/bus/send path
     /// mixes bit-identically over `[from, to)`. Returns `(pruned_program, retained_voices,
     /// pruned_voices)`.
     pub fn window(&self, from: Time, to: Time, margin_samples: i64) -> (Self, usize, usize) {
+        fn prune_seq(
+            plan: &SeqPlan,
+            from_s: i64,
+            to_s: i64,
+            margin: i64,
+            retained: &mut usize,
+            pruned: &mut usize,
+        ) -> Arc<SeqPlan> {
+            let lo_bound = from_s.saturating_sub(margin);
+            let hi_bound = to_s.saturating_add(margin);
+            let tracks = plan
+                .tracks
+                .iter()
+                .map(|track| {
+                    let mut voices = Vec::with_capacity(track.voices.len());
+                    for voice in &track.voices {
+                        if voice.hi > lo_bound && voice.lo < hi_bound {
+                            *retained += 1;
+                            let mut cloned = voice.clone();
+                            if let SourcePlan::Nested(nested) = &voice.source {
+                                let clamped_lo = voice.lo.max(lo_bound);
+                                let clamped_hi = voice.hi.min(hi_bound);
+                                let (first, last) = voice
+                                    .map
+                                    .window(crate::time_of(clamped_lo), crate::time_of(clamped_hi));
+                                let nested_pruned = prune_seq(
+                                    nested,
+                                    sample_of(first),
+                                    sample_of(last),
+                                    margin,
+                                    retained,
+                                    pruned,
+                                );
+                                cloned.source = SourcePlan::Nested(nested_pruned);
+                            }
+                            voices.push(cloned);
+                        } else {
+                            *pruned += 1;
+                        }
+                    }
+                    TrackPlan {
+                        voices,
+                        ..track.clone()
+                    }
+                })
+                .collect();
+            Arc::new(SeqPlan {
+                tracks,
+                buses: plan.buses.clone(),
+                duration: plan.duration,
+            })
+        }
+
         let from_s = sample_of(from);
         let to_s = sample_of(to).max(from_s);
         let margin = margin_samples.max(0);
-        let lo_bound = from_s.saturating_sub(margin);
-        let hi_bound = to_s.saturating_add(margin);
-
         let mut retained = 0usize;
         let mut pruned = 0usize;
-        let tracks = self
-            .sequence
-            .tracks
-            .iter()
-            .map(|track| {
-                let mut voices = Vec::with_capacity(track.voices.len());
-                for voice in &track.voices {
-                    if voice.hi > lo_bound && voice.lo < hi_bound {
-                        retained += 1;
-                        voices.push(voice.clone());
-                    } else {
-                        pruned += 1;
-                    }
-                }
-                TrackPlan {
-                    voices,
-                    ..track.clone()
-                }
-            })
-            .collect();
-
+        let sequence = prune_seq(
+            &self.sequence,
+            from_s,
+            to_s,
+            margin,
+            &mut retained,
+            &mut pruned,
+        );
         let program = Self {
-            sequence: Arc::new(SeqPlan {
-                tracks,
-                buses: self.sequence.buses.clone(),
-                duration: self.sequence.duration,
-            }),
+            sequence,
             held: self.held.clone(),
+            scene_digest: self.scene_digest,
         };
         (program, retained, pruned)
     }

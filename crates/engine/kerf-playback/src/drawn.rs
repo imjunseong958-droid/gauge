@@ -229,7 +229,8 @@ impl Drawn {
         epoch: Arc<AtomicU64>,
         drawers: &Drawers,
     ) -> Result<Self, PlaybackError> {
-        let timeline = PlaybackTimeline::compiled(project, Catalog::bundled_arc(), sequence)?;
+        let timeline =
+            PlaybackTimeline::compiled_in_dir(project, Catalog::bundled_arc(), sequence, None)?;
         Self::open_for(&timeline, sequence, frame_size, pass, epoch, drawers)
     }
 

@@ -511,6 +511,89 @@ impl FluidGrid {
         }
     }
 
+    /// Batched variant of [`Self::apply_field_force`] that collects all cell-centered
+    /// `(pos, vel, density, temperature)` samples once so a GPU compute shader (`fused_field`)
+    /// or Rayon CPU evaluator can evaluate the whole grid in one pass before scattering forces
+    /// and density deltas onto the MAC grid.
+    pub fn apply_field_force_batch<F>(&mut self, dt: f32, eval_batch: F)
+    where
+        F: FnOnce(&[([f32; 3], [f32; 3], f32, f32)]) -> Vec<[f32; 4]>,
+    {
+        let nx = self.nx;
+        let ny = self.ny;
+        let nz = self.nz;
+        let total = nx * ny * nz;
+        if total == 0 {
+            return;
+        }
+        let h = self.cfg.voxel_size;
+        let org = self.cfg.origin;
+        let mut samples = Vec::with_capacity(total);
+        for k in 0..nz {
+            let wz = org[2] + (k as f32 + 0.5) * h;
+            for j in 0..ny {
+                let wy = org[1] + (j as f32 + 0.5) * h;
+                for i in 0..nx {
+                    let wx = org[0] + (i as f32 + 0.5) * h;
+                    let id = cidx(i, j, k, nx, ny);
+                    let u_c =
+                        0.5 * (self.u[uidx(i, j, k, nx, ny)] + self.u[uidx(i + 1, j, k, nx, ny)]);
+                    let v_c =
+                        0.5 * (self.v[vidx(i, j, k, nx, ny)] + self.v[vidx(i, j + 1, k, nx, ny)]);
+                    let w_c =
+                        0.5 * (self.w[widx(i, j, k, nx, ny)] + self.w[widx(i, j, k + 1, nx, ny)]);
+                    samples.push((
+                        [wx, wy, wz],
+                        [u_c, v_c, w_c],
+                        self.density[id],
+                        self.temperature[id],
+                    ));
+                }
+            }
+        }
+        let outputs = eval_batch(&samples);
+        if outputs.len() != total {
+            return;
+        }
+        let mut idx = 0usize;
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let out = outputs[idx];
+                    idx += 1;
+                    let id = cidx(i, j, k, nx, ny);
+                    let fx = if out[0].is_finite() { out[0] } else { 0.0 };
+                    let fy = if out[1].is_finite() { out[1] } else { 0.0 };
+                    let fz = if out[2].is_finite() { out[2] } else { 0.0 };
+                    let drho = if out[3].is_finite() { out[3] } else { 0.0 };
+                    if drho != 0.0 {
+                        self.density[id] = (self.density[id] + drho * dt).clamp(0.0, 10.0);
+                    }
+                    if i > 0 {
+                        self.u[uidx(i, j, k, nx, ny)] += 0.5 * fx * dt;
+                    }
+                    if i + 1 < nx {
+                        self.u[uidx(i + 1, j, k, nx, ny)] += 0.5 * fx * dt;
+                    }
+                    if j > 0 {
+                        self.v[vidx(i, j, k, nx, ny)] += 0.5 * fy * dt;
+                    }
+                    if j + 1 < ny {
+                        self.v[vidx(i, j + 1, k, nx, ny)] += 0.5 * fy * dt;
+                    } else if self.cfg.open_top {
+                        self.v[vidx(i, ny, k, nx, ny)] += fy * dt;
+                    }
+                    if k > 0 {
+                        self.w[widx(i, j, k, nx, ny)] += 0.5 * fz * dt;
+                    }
+                    if k + 1 < nz {
+                        self.w[widx(i, j, k + 1, nx, ny)] += 0.5 * fz * dt;
+                    }
+                }
+            }
+        }
+    }
+
     /// Advance the fluid simulation by one substep `dt` (seconds) with `emitters`.
     pub fn step(&mut self, emitters: &[FluidEmitter], dt: f32) -> FluidStepStats {
         let dt = dt.max(1e-5);

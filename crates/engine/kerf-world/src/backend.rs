@@ -42,7 +42,17 @@ pub struct VbdSurfaceRequest {
     pub extra_plane_count: u8,
 }
 
-/// Unified GPU compute backend for `kerf-world` physics solvers.
+/// Descriptor for one cached 5-`vec4<f32>` storage-buffer WGSL compute kernel (`fused_geometry`
+/// or `fused_field`) executed through `kerf-gpu`'s unified point-kernel pipeline cache.
+#[derive(Clone, Copy, Debug)]
+pub struct PointWrangleRequest<'a> {
+    pub fingerprint: (u64, u64),
+    pub wgsl: &'a str,
+    pub entry_point: &'a str,
+    pub workgroup_size: u32,
+}
+
+/// Unified GPU compute backend for `kerf-world` physics solvers and point/field wrangles.
 pub trait SimGpuBackend: Send + Sync {
     /// Upload `solver`'s initial particles once into a persistent VRAM-resident session.
     fn create_mpm_session(&self, solver: &MpmSolver) -> Option<Box<dyn GpuMpmHandle>>;
@@ -76,6 +86,27 @@ pub trait SimGpuBackend: Send + Sync {
         state: &mut SurfaceState,
         req: &VbdSurfaceRequest,
     ) -> Option<()>;
+
+    /// Cheap O(1) check whether a usable GPU compute device is active behind this backend,
+    /// avoiding unnecessary host point packing on CPU-only machines.
+    fn has_gpu(&self) -> bool {
+        false
+    }
+
+    /// Execute a cached 5-`vec4<f32>` storage-buffer WGSL compute kernel (`fused_geometry` or
+    /// `fused_field`) on `kerf-gpu`'s unified point-kernel pipeline cache.
+    ///
+    /// Returns `None` when no GPU device is available so callers seamlessly fall back to
+    /// identical Rayon-parallel CPU bytecode evaluation.
+    fn eval_point_wrangle(
+        &self,
+        _req: PointWrangleRequest<'_>,
+        _uniforms: &[[f32; 4]],
+        _packed_points: &[[f32; 4]],
+        _point_count: usize,
+    ) -> Option<Vec<[f32; 4]>> {
+        None
+    }
 }
 
 /// Camera parameters for one view of [`MeshAovSceneRequest`].

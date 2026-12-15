@@ -18,12 +18,61 @@ use kerf_geom::vdb::{BooleanOp, SparseSdf};
 use kerf_interchange::usd::{
     write_usda, UsdCurves, UsdMaterial, UsdMesh, UsdPrim, UsdStage, UsdXform,
 };
-use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
-use kerf_kernel::wrangle::{apply_wrangle, WrangleTarget};
+use kerf_kernel::program::{
+    pack_geo_points, CompiledProgram, ProgramUniforms, StageParams, SURFACE_WORKGROUP_SIZE,
+};
+use kerf_kernel::wrangle::{apply_wrangle_with_eval, WrangleTarget};
 use kerf_media::error::{EngineError, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{sim_gpu_backend, PointWrangleRequest};
 use crate::scene_glb::{self, Colour, MaterialSpec, NodeSpec, Op, SceneSpec};
+
+/// Apply a compiled [`kerf_kernel::program::KernelDomain::Geometry`] Wrangle over `geo`,
+/// automatically dispatching onto `kerf-gpu`'s cached `fused_geometry` WGSL compute pipeline
+/// via [`sim_gpu_backend`] when a GPU is available and falling back seamlessly to Rayon-parallel
+/// CPU bytecode evaluation.
+pub(crate) fn apply_wrangle_accelerated(
+    geo: &GeoTable,
+    program: &CompiledProgram,
+    uniforms: &ProgramUniforms,
+    target: &WrangleTarget,
+    group: Option<&str>,
+    recompute_normals: bool,
+) -> std::result::Result<GeoTable, kerf_geom::geo::GeoError> {
+    apply_wrangle_with_eval(
+        geo,
+        program,
+        uniforms,
+        target,
+        group,
+        recompute_normals,
+        |points, u| {
+            if !points.is_empty()
+                && let Some(backend) = sim_gpu_backend()
+                && backend.has_gpu()
+            {
+                let shader = program.wgsl_cached();
+                let packed_pts = pack_geo_points(points);
+                let packed_u = u.pack_padded();
+                if let Some(out) = backend.eval_point_wrangle(
+                    PointWrangleRequest {
+                        fingerprint: program.fingerprint(),
+                        wgsl: &shader.wgsl,
+                        entry_point: shader.entry_point,
+                        workgroup_size: SURFACE_WORKGROUP_SIZE,
+                    },
+                    &packed_u,
+                    &packed_pts,
+                    points.len(),
+                ) {
+                    return out;
+                }
+            }
+            program.eval_geometry_slice(points, u)
+        },
+    )
+}
 
 /// Runtime value stored at each evaluated DAG node.
 enum NodeValue {
@@ -381,7 +430,7 @@ pub fn eval_geo_graph_with_context(
                     ..Default::default()
                 };
                 let tgt = WrangleTarget::parse(target);
-                let res = apply_wrangle(
+                let res = apply_wrangle_accelerated(
                     g,
                     &prog,
                     &uniforms,

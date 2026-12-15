@@ -1226,6 +1226,9 @@ fn evaluate_procedural_geo(
             u: Some(u),
             param_overrides,
         };
+        if kerf_world::backend::sim_gpu_backend().is_none() {
+            kerf_world::backend::register_sim_gpu_backend(crate::sim_gpu::wgpu_sim_backend());
+        }
         let eval = kerf_world::geo_graph::eval_geo_graph_with_context(&spec, &ctx).ok()?;
         let open_sheet = !eval.manifold.watertight && eval.geo.polygon_count() > 0;
         let arc = Arc::new(eval.geo);

@@ -159,6 +159,22 @@ class TestSimSpecs(unittest.TestCase):
         self.assertEqual(dec_phys["bending_stiffness"], 1.5)
         self.assertEqual(kpy.KERNEL_DOMAINS, ("image", "surface", "geometry", "audio", "field"))
 
+        fluid_req = kpy.sim.build_fluid_request(
+            emitters=[kpy.FluidEmitter(center=(0.0, 0.2, 0.0), radius=0.15)],
+            field_wrangle="vec4(-P.z * p0, p1, P.x * p0, 0.0)",
+            field_params=(4.0, 9.5),
+        )
+        self.assertEqual(fluid_req["field_wrangle"], "vec4(-P.z * p0, p1, P.x * p0, 0.0)")
+        self.assertEqual(fluid_req["field_params"][:2], [4.0, 9.5])
+
+        mpm_req = kpy.sim.build_mpm_request(
+            sheet,
+            field_wrangle="vec4(p0, 0.0, 0.0, 0.0)",
+            field_params=(12.0,),
+        )
+        self.assertEqual(mpm_req["field_wrangle"], "vec4(p0, 0.0, 0.0, 0.0)")
+        self.assertEqual(mpm_req["field_params"][0], 12.0)
+
 
 @unittest.skipUnless(os.environ.get("KERF_BIN"), "set KERF_BIN to run live engine DOP sim tests")
 class TestSimLiveEngine(unittest.TestCase):

@@ -16,10 +16,11 @@
 
 use crate::draw::Planned;
 use crate::ComposeError;
-use kerf_model::merkle::{catalog_digest, file_stamps_digest, MerkleHash, ProjectMerkle};
+use kerf_model::merkle::{catalog_digest, file_stamps_digest_in_dir, MerkleHash, ProjectMerkle};
 use kerf_model::program::{program_sequence, ProgramError};
 use kerf_model::{Catalog, Project, Rate, Sequence, Time};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Maximum cached compiled worldsheets retained in process memory.
@@ -37,6 +38,8 @@ pub struct CompiledWorldsheet {
     catalog: Arc<Catalog>,
     /// The program's sequence, by its place in the project.
     sequence: usize,
+    /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars.
+    base_dir: Option<PathBuf>,
     heard: OnceLock<Heard>,
     pictures: OnceLock<Result<Planned, ComposeError>>,
 }
@@ -58,10 +61,22 @@ impl CompiledWorldsheet {
         catalog: &Catalog,
         sequence: Option<&str>,
     ) -> Result<Self, ProgramError> {
-        Self::compile_shared(
+        Self::compile_in_dir(project, catalog, sequence, None)
+    }
+
+    /// [`Self::compile`] resolving relative sidecar paths (`.mid`, `.kerfpatch`, SFX/Foley JSON)
+    /// against `base_dir` when provided.
+    pub fn compile_in_dir(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+    ) -> Result<Self, ProgramError> {
+        Self::compile_shared_in_dir(
             Arc::new(project.clone()),
             Arc::new(catalog.clone()),
             sequence,
+            base_dir.map(Path::to_path_buf),
         )
     }
 
@@ -73,6 +88,16 @@ impl CompiledWorldsheet {
         catalog: &Catalog,
         sequence: Option<&str>,
     ) -> Result<Arc<Self>, ProgramError> {
+        Self::compile_cached_in_dir(project, catalog, sequence, None)
+    }
+
+    /// [`Self::compile_cached`] with explicit sidecar resolution directory `base_dir`.
+    pub fn compile_cached_in_dir(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+    ) -> Result<Arc<Self>, ProgramError> {
         let top = program_sequence(project, sequence)?;
         let merkle = ProjectMerkle::compute(project);
         let seq_hash = merkle
@@ -81,7 +106,7 @@ impl CompiledWorldsheet {
         let key: (MerkleHash, MerkleHash, MerkleHash) = (
             seq_hash,
             catalog_digest(catalog),
-            file_stamps_digest(project, catalog),
+            file_stamps_digest_in_dir(project, catalog, base_dir),
         );
 
         type CacheKey = (MerkleHash, MerkleHash, MerkleHash);
@@ -102,7 +127,12 @@ impl CompiledWorldsheet {
             }
         }
         WORLDSHEET_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let compiled = Arc::new(Self::compile(project, catalog, Some(top.id.as_str()))?);
+        let compiled = Arc::new(Self::compile_in_dir(
+            project,
+            catalog,
+            Some(top.id.as_str()),
+            base_dir,
+        )?);
         let mut guard = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -130,6 +160,16 @@ impl CompiledWorldsheet {
         catalog: Arc<Catalog>,
         sequence: Option<&str>,
     ) -> Result<Self, ProgramError> {
+        Self::compile_shared_in_dir(project, catalog, sequence, None)
+    }
+
+    /// [`Self::compile_shared`] with explicit sidecar resolution directory `base_dir`.
+    pub fn compile_shared_in_dir(
+        project: Arc<Project>,
+        catalog: Arc<Catalog>,
+        sequence: Option<&str>,
+        base_dir: Option<PathBuf>,
+    ) -> Result<Self, ProgramError> {
         let top = program_sequence(&project, sequence)?;
         let sequence = project
             .sequences
@@ -140,6 +180,7 @@ impl CompiledWorldsheet {
             project,
             catalog,
             sequence,
+            base_dir,
             heard: OnceLock::new(),
             pictures: OnceLock::new(),
         })
@@ -153,6 +194,11 @@ impl CompiledWorldsheet {
     /// The catalog its effects were compiled with.
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
+    }
+
+    /// Optional project directory used to resolve relative sidecars.
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
     }
 
     /// The program's sequence.
@@ -192,10 +238,11 @@ impl CompiledWorldsheet {
     ) -> Result<(&kerf_audio::Program, &[kerf_audio::PlanError]), &kerf_audio::PlanError> {
         self.heard
             .get_or_init(|| {
-                kerf_audio::Program::lenient(
+                kerf_audio::Program::lenient_in_dir(
                     &self.project,
                     &self.catalog,
                     Some(self.sequence().id.as_str()),
+                    self.base_dir.as_deref(),
                 )
             })
             .as_ref()
@@ -215,9 +262,68 @@ impl CompiledWorldsheet {
                 let heard = self.heard();
                 crate::draw::silent_to_effects(top, heard.map(|(_, left)| left));
                 let heard = heard.ok().map(|(program, _)| program.clone());
-                Planned::new(&self.project, &self.catalog, top, heard)
+                Planned::new_in_dir(
+                    &self.project,
+                    &self.catalog,
+                    top,
+                    heard,
+                    self.base_dir.as_deref(),
+                )
             })
             .as_ref()
             .map_err(Clone::clone)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_audio::{Library, Mixer};
+
+    struct SilentLibrary;
+    impl Library for SilentLibrary {
+        fn open(&self, _path: &str) -> Option<Box<dyn kerf_audio::Reader>> {
+            None
+        }
+    }
+
+    #[test]
+    fn compile_in_dir_resolves_relative_audio_foley_sidecar_and_caches_stamps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sidecar = dir.path().join("impacts.json");
+        std::fs::write(
+            &sidecar,
+            r#"[{"kind":"impact","time":0.05,"impulse":18.0,"position":[0.0,0.0,0.0],"material":"metal"}]"#,
+        )
+        .expect("write foley sidecar");
+
+        let src = r#"kerf 1
+
+sequence main rate=24 size=320x180 audio=48000
+  track a1 audio
+    clip f1 gen=audio.foley@1 at=0s dur=1s
+      set file="impacts.json"
+"#;
+        let project = kerf_lang::parse_document(src, Catalog::builtin())
+            .expect("parse project")
+            .project;
+        let plan = CompiledWorldsheet::compile_cached_in_dir(
+            &project,
+            Catalog::builtin(),
+            Some("main"),
+            Some(dir.path()),
+        )
+        .expect("compile_cached_in_dir");
+        assert_eq!(plan.base_dir(), Some(dir.path()));
+        let prog = plan.sound().expect("relative foley sidecar must resolve");
+
+        let mut mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut buf = vec![0.0f32; 48_000 * 2];
+        mixer.pull(&mut buf);
+        let peak = buf.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+        assert!(
+            peak > 1e-3,
+            "expected audible modal foley from relative sidecar, got peak={peak}"
+        );
     }
 }

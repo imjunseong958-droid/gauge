@@ -890,15 +890,37 @@ fn decodes_for(
     (scratch, decodes)
 }
 
+/// [`renderable_with_catalog`] resolving relative audio/MIDI/patch/foley sidecars against
+/// `base_dir`.
+pub fn renderable_in_dir(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<()> {
+    let plan = CompiledWorldsheet::compile_cached_in_dir(project, catalog, sequence, base_dir)
+        .map_err(|error| ComposeError::Invalid(error.to_string()))?;
+    plan.drawable()?;
+    plan.sound().map_err(|error| unmixable(error.clone()))?;
+    Ok(())
+}
+
 /// The plan of `sequence` of `project` (the first when `None`) a render draws and mixes, with
-/// `catalog`'s effects. A sequence that is not there is what the compositor refuses.
+/// `catalog`'s effects and optional `base_dir` for relative sidecars. A sequence that is not there
+/// is what the compositor refuses.
 fn plan_to_draw(
     project: &kerf_model::Project,
     catalog: Arc<kerf_model::Catalog>,
     sequence: Option<&str>,
+    base_dir: Option<&Path>,
 ) -> Result<CompiledWorldsheet> {
-    CompiledWorldsheet::compile_shared(Arc::new(project.clone()), catalog, sequence)
-        .map_err(|error| ComposeError::Invalid(error.to_string()).into())
+    CompiledWorldsheet::compile_shared_in_dir(
+        Arc::new(project.clone()),
+        catalog,
+        sequence,
+        base_dir.map(Path::to_path_buf),
+    )
+    .map_err(|error| ComposeError::Invalid(error.to_string()).into())
 }
 
 /// The plan of `sequence` of `project` (the first when `None`) for its sound alone: a sequence
@@ -1542,7 +1564,8 @@ where
         .first()
         .map(RenderOptions::resolved_catalog)
         .unwrap_or_else(kerf_model::Catalog::bundled_arc);
-    let plan = plan_to_draw(project, catalog, sequence)?;
+    let base_dir = opts.first().and_then(|o| o.project_dir.as_deref());
+    let plan = plan_to_draw(project, catalog, sequence, base_dir)?;
     let compositors = Compositor::passes_of(&plan, &options)?;
 
     let can_batch = !opts.iter().any(|o| needs_measuring(&plan, o));
@@ -2110,7 +2133,12 @@ where
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let plan = plan_to_draw(project, opts.resolved_catalog(), sequence)?;
+    let plan = plan_to_draw(
+        project,
+        opts.resolved_catalog(),
+        sequence,
+        opts.project_dir.as_deref(),
+    )?;
     let compositor = Compositor::from_worldsheet(&plan, &compose_options(sequence, opts))?;
     render_drawn(
         &compositor,

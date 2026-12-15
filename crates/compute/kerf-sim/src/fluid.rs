@@ -445,6 +445,72 @@ impl FluidGrid {
         }
     }
 
+    /// Apply a programmable 3D external acceleration and scalar density-source field
+    /// `eval(world_pos, cell_vel, density, temperature, cell_idx, total_cells) -> [ax, ay, az, density_rate]`
+    /// across interior cells and staggered MAC velocity faces over substep `dt`.
+    pub fn apply_field_force<F>(&mut self, dt: f32, mut eval: F)
+    where
+        F: FnMut([f32; 3], [f32; 3], f32, f32, usize, usize) -> [f32; 4],
+    {
+        let nx = self.nx;
+        let ny = self.ny;
+        let nz = self.nz;
+        let total = nx * ny * nz;
+        let h = self.cfg.voxel_size;
+        let org = self.cfg.origin;
+        for k in 0..nz {
+            let wz = org[2] + (k as f32 + 0.5) * h;
+            for j in 0..ny {
+                let wy = org[1] + (j as f32 + 0.5) * h;
+                for i in 0..nx {
+                    let wx = org[0] + (i as f32 + 0.5) * h;
+                    let id = cidx(i, j, k, nx, ny);
+                    let u_c =
+                        0.5 * (self.u[uidx(i, j, k, nx, ny)] + self.u[uidx(i + 1, j, k, nx, ny)]);
+                    let v_c =
+                        0.5 * (self.v[vidx(i, j, k, nx, ny)] + self.v[vidx(i, j + 1, k, nx, ny)]);
+                    let w_c =
+                        0.5 * (self.w[widx(i, j, k, nx, ny)] + self.w[widx(i, j, k + 1, nx, ny)]);
+                    let out = eval(
+                        [wx, wy, wz],
+                        [u_c, v_c, w_c],
+                        self.density[id],
+                        self.temperature[id],
+                        id,
+                        total,
+                    );
+                    let fx = if out[0].is_finite() { out[0] } else { 0.0 };
+                    let fy = if out[1].is_finite() { out[1] } else { 0.0 };
+                    let fz = if out[2].is_finite() { out[2] } else { 0.0 };
+                    let drho = if out[3].is_finite() { out[3] } else { 0.0 };
+                    if drho != 0.0 {
+                        self.density[id] = (self.density[id] + drho * dt).clamp(0.0, 10.0);
+                    }
+                    if i > 0 {
+                        self.u[uidx(i, j, k, nx, ny)] += 0.5 * fx * dt;
+                    }
+                    if i + 1 < nx {
+                        self.u[uidx(i + 1, j, k, nx, ny)] += 0.5 * fx * dt;
+                    }
+                    if j > 0 {
+                        self.v[vidx(i, j, k, nx, ny)] += 0.5 * fy * dt;
+                    }
+                    if j + 1 < ny {
+                        self.v[vidx(i, j + 1, k, nx, ny)] += 0.5 * fy * dt;
+                    } else if self.cfg.open_top {
+                        self.v[vidx(i, ny, k, nx, ny)] += fy * dt;
+                    }
+                    if k > 0 {
+                        self.w[widx(i, j, k, nx, ny)] += 0.5 * fz * dt;
+                    }
+                    if k + 1 < nz {
+                        self.w[widx(i, j, k + 1, nx, ny)] += 0.5 * fz * dt;
+                    }
+                }
+            }
+        }
+    }
+
     /// Advance the fluid simulation by one substep `dt` (seconds) with `emitters`.
     pub fn step(&mut self, emitters: &[FluidEmitter], dt: f32) -> FluidStepStats {
         let dt = dt.max(1e-5);

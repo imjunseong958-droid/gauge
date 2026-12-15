@@ -1027,7 +1027,7 @@ fn builtin_catalog() -> Catalog {
             "audio.plugin",
             FxKind::Effect,
             Domain::Audio,
-            "Built-in or external CLAP/VST3/NKS plugin audio effect with automatic sample-accurate PDC.",
+            "Built-in or CLAP/VST3/NKS plugin FX with PDC.",
         )
         .category("Audio")
         .param(
@@ -1049,10 +1049,36 @@ fn builtin_catalog() -> Catalog {
         .param(P::text("host", "").doc("Optional out-of-process `kerf-plugin-host` command."))
         .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
         FxDef::new(
+            "audio.kernel",
+            FxKind::Effect,
+            Domain::Audio,
+            "Programmable audio DSP kernel (`left`, `right`, `phase`, `p0..p7`).",
+        )
+        .category("Audio")
+        .param(
+            P::text("code", "vec2(left, right)")
+                .doc("Audio-domain Kernel DSL expression returning `vec2(l, r)` or `vec4(l, r, ...)`."),
+        )
+        .param(
+            P::number("freq", 440.0)
+                .range(0.0, 24_000.0)
+                .unit("Hz")
+                .doc("Carrier / oscillator frequency driving `freq` and `phase`."),
+        )
+        .param(P::number("p0", 0.0))
+        .param(P::number("p1", 0.0))
+        .param(P::number("p2", 0.0))
+        .param(P::number("p3", 0.0))
+        .param(P::number("p4", 0.0))
+        .param(P::number("p5", 0.0))
+        .param(P::number("p6", 0.0))
+        .param(P::number("p7", 0.0))
+        .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
+        FxDef::new(
             "audio.midi",
             FxKind::Generator,
             Domain::Audio,
-            "MIDI instrument clip driven by a built-in synth or external CLAP/VST3/NKS plugin directly on the timeline.",
+            "MIDI instrument clip (built-in or CLAP/VST3/NKS).",
         )
         .category("Audio")
         .param(
@@ -1094,7 +1120,7 @@ fn builtin_catalog() -> Catalog {
             "audio.sfx",
             FxKind::Generator,
             Domain::Audio,
-            "Always-on in-engine procedural SFX & transition synthesis (impact, whoosh, riser, downlifter, fire, wind).",
+            "In-engine procedural SFX (impact, whoosh, riser, fire, wind).",
         )
         .category("Audio")
         .param(P::choice(
@@ -1125,7 +1151,7 @@ fn builtin_catalog() -> Catalog {
             "audio.foley",
             FxKind::Generator,
             Domain::Audio,
-            "Physics-synchronized 48 kHz stereo modal foley driven by rigid/fracture/robot contact streams.",
+            "Physics-synced 48 kHz stereo modal foley.",
         )
         .category("Audio")
         .param(P::text("events", "").doc("Inline JSON array of `FoleyEvent` records."))
@@ -1134,7 +1160,16 @@ fn builtin_catalog() -> Catalog {
             "material",
             &["concrete", "metal", "wood", "glass", "ceramic"],
         ))
-        .param(P::number("scale", 1.0).range(0.0, 10.0)),
+        .param(P::number("scale", 1.0).range(0.0, 10.0))
+        .param(P::number("listener_x", 0.0).doc("3D listener X position (m)."))
+        .param(P::number("listener_y", 1.0).doc("3D listener Y position (m)."))
+        .param(P::number("listener_z", 2.5).doc("3D listener Z position (m)."))
+        .param(
+            P::number("listener_yaw", 0.0)
+                .range(-180.0, 180.0)
+                .unit("deg")
+                .doc("3D listener yaw rotation (degrees) steering equal-power stereo panning."),
+        ),
         FxDef::new(
             "crossfade",
             FxKind::Transition,

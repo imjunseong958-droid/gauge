@@ -93,11 +93,25 @@ class TestEnvSdk(unittest.TestCase):
             mpm={"dims": [8, 8, 8], "voxel_size": 0.08},
             fluid={"dims": [8, 8, 8], "voxel_size": 0.1},
             rods=[{"start": [0.0, 0.5, 0.0], "end": [0.5, 0.5, 0.0], "segments": 4}],
+            field_wrangle="vec4(p0, p1, 0.0, 0.0)",
+            field_params=(10.0, 2.0),
             use_worker=False,
         )
         self.assertEqual(mp_env.env_spec["mpm"]["dims"], [8, 8, 8])
         self.assertEqual(mp_env.env_spec["fluid"]["dims"], [8, 8, 8])
         self.assertEqual(len(mp_env.env_spec["rods"]), 1)
+        self.assertEqual(mp_env.env_spec["field_wrangle"], "vec4(p0, p1, 0.0, 0.0)")
+        self.assertEqual(mp_env.env_spec["field_params"], [10.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+        vec_env = kpy.KerfVecEnv.from_urdf(
+            "<robot name='arm'/>",
+            batch_size=8,
+            field_wrangle="vec4(0.0, p0, 0.0, 0.0)",
+            field_params=(5.0,),
+        )
+        create_params = vec_env.build_create_params()
+        self.assertEqual(create_params["batch_size"], 8)
+        self.assertEqual(create_params["env"]["field_wrangle"], "vec4(0.0, p0, 0.0, 0.0)")
 
 
 if __name__ == "__main__":

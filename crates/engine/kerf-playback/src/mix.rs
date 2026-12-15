@@ -88,9 +88,14 @@ pub(crate) fn soloed_sounds(plan: &CompiledWorldsheet, solo: &[Id]) -> Option<Op
         }
     }
     Some(
-        Program::new(&soloed, plan.catalog(), Some(sequence.id.as_str()))
-            .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
-            .ok(),
+        Program::new_in_dir(
+            &soloed,
+            plan.catalog(),
+            Some(sequence.id.as_str()),
+            plan.base_dir(),
+        )
+        .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
+        .ok(),
     )
 }
 

@@ -238,7 +238,23 @@ impl PlaybackTimeline {
         catalog: &Catalog,
         sequence_id: Option<&str>,
     ) -> Result<Self, PlaybackError> {
-        Self::compiled(project, Arc::new(catalog.clone()), sequence_id)
+        Self::compiled_in_dir(project, Arc::new(catalog.clone()), sequence_id, None)
+    }
+
+    /// [`Self::from_project_sequence_with_catalog`] resolving relative audio/MIDI/patch/foley
+    /// sidecars against `base_dir`.
+    pub fn from_project_sequence_in_dir(
+        project: &Project,
+        catalog: &Catalog,
+        sequence_id: Option<&str>,
+        base_dir: Option<&std::path::Path>,
+    ) -> Result<Self, PlaybackError> {
+        Self::compiled_in_dir(
+            project,
+            Arc::new(catalog.clone()),
+            sequence_id,
+            base_dir.map(std::path::Path::to_path_buf),
+        )
     }
 
     /// The playback plan of `sequence_id` of `project` (the first sequence when `None`, or when
@@ -248,15 +264,26 @@ impl PlaybackTimeline {
         catalog: Arc<Catalog>,
         sequence_id: Option<&str>,
     ) -> Result<Self, PlaybackError> {
+        Self::compiled_in_dir(project, catalog, sequence_id, None)
+    }
+
+    /// [`Self::compiled`] with an optional project sidecar `base_dir`.
+    pub(crate) fn compiled_in_dir(
+        project: &Project,
+        catalog: Arc<Catalog>,
+        sequence_id: Option<&str>,
+        base_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, PlaybackError> {
         let sequence = sequence_id
             .and_then(|id| project.sequence(id))
             .or_else(|| project.sequences.first());
         let plan = match sequence {
             Some(sequence) => Some(
-                CompiledWorldsheet::compile_shared(
+                CompiledWorldsheet::compile_shared_in_dir(
                     Arc::new(project.clone()),
                     catalog,
                     Some(sequence.id.as_str()),
+                    base_dir,
                 )
                 .map_err(|error| PlaybackError::InvalidProject(error.to_string()))?,
             ),

@@ -750,3 +750,47 @@ sequence s1 rate=24 size=64x36 audio=48000
         );
     }
 }
+
+/// Programmable `audio.kernel` (`KernelDomain::Audio`) must evaluate `left`/`right`/`phase`/`p0`
+/// analytically in the streaming DAG and stay bit-for-bit invariant across arbitrary block sizes.
+#[test]
+fn audio_kernel_effect_matches_analytic_dsp_and_is_chunk_size_invariant() {
+    let doc = r#"
+sequence s1 rate=24 size=64x36 audio=48000
+  bus master
+    fx audio.kernel code="vec2(left * p0 + 0.25 * sin(phase), right * p0 - 0.25 * sin(phase))" freq=220 p0=0.5 mix=1.0
+  track A1 audio bus=master
+    clip sfx1 gen=audio.sfx@1 at=0s dur=1s
+      set kind=impact intensity=0.4
+"#;
+    let proj = project(doc);
+    let prog = program(&proj);
+    let frames = 4096usize;
+    let whole = prog.render(sources(), 0, frames);
+    assert!(
+        rms(whole.iter().copied()) > 0.1,
+        "audio.kernel carrier + processed signal must be audible"
+    );
+    // Late samples (where impact has decayed) must still show opposite-sign stereo carrier (+/-0.25*sin).
+    let tail_diff: f32 = whole[whole.len() - 512..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[l, r]| (l - r).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        tail_diff > 0.3,
+        "expected opposing stereo kernel carrier in tail, got max |L-R|={tail_diff}"
+    );
+    for block in [1usize, 17, 137, 512] {
+        let mut mixer = Mixer::new(&prog, sources(), 0);
+        let mut cut = Vec::with_capacity(whole.len());
+        while cut.len() < whole.len() {
+            let n = block.min((whole.len() - cut.len()) / 2);
+            let mut buf = vec![0.0f32; n * 2];
+            mixer.pull(&mut buf);
+            cut.extend_from_slice(&buf);
+        }
+        assert_eq!(whole, cut, "audio.kernel diverged at block size {block}");
+    }
+}

@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use kerf_geom::geo::GeoTable;
 use kerf_geom::lie::{Se3, Twist};
@@ -19,6 +19,7 @@ use kerf_interchange::usd::{
     write_usda, UsdCurves, UsdMaterial, UsdMesh, UsdPrim, UsdSkelAnimation, UsdSkelRoot,
     UsdSkeleton, UsdStage, UsdTransform, UsdVolume, UsdXform,
 };
+use kerf_kernel::program::{CompiledProgram, CpuScratch, FieldSamplePoint};
 use kerf_media::error::{EngineError, Result};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
@@ -38,6 +39,158 @@ use serde::{Deserialize, Serialize};
 use crate::backend::{sim_gpu_backend, VbdSurfaceRequest};
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
+
+/// Pre-compiled [`kerf_kernel::program::CompiledProgram`] in [`kerf_kernel::program::KernelDomain::Field`]
+/// shared across DOP solvers (`Mpm`, `SmokeFluid`) and closed-loop `SimEnv` worlds.
+#[derive(Clone)]
+pub(crate) struct CompiledFieldKernel {
+    code: String,
+    program: Arc<CompiledProgram>,
+}
+
+impl std::fmt::Debug for CompiledFieldKernel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledFieldKernel")
+            .field("code", &self.code)
+            .finish()
+    }
+}
+
+impl CompiledFieldKernel {
+    pub(crate) fn compile(code: &str) -> Result<Self> {
+        let program = CompiledProgram::compile_field(code)
+            .map_err(|e| EngineError::msg(format!("compiling field_wrangle: {e}")))?;
+        Ok(Self {
+            code: code.to_owned(),
+            program: Arc::new(program),
+        })
+    }
+
+    #[inline]
+    fn packed_uniforms(params: [f32; 8], time_sec: f32) -> [[f32; 4]; 6] {
+        [
+            [time_sec, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [params[0], params[1], params[2], params[3]],
+            [params[4], params[5], params[6], params[7]],
+            [1.0; 4],
+            [0.0; 4],
+        ]
+    }
+
+    #[inline]
+    pub(crate) fn eval_point(
+        &self,
+        pt: &FieldSamplePoint,
+        packed: &[[f32; 4]; 6],
+        scratch: &mut CpuScratch,
+    ) -> [f32; 4] {
+        self.program.eval_field_packed(pt, packed, scratch)
+    }
+
+    pub(crate) fn apply_to_mpm(
+        &self,
+        solver: &mut MpmSolver,
+        params: [f32; 8],
+        time_sec: f32,
+        dt: f64,
+    ) {
+        let packed = Self::packed_uniforms(params, time_sec);
+        let mut scratch = CpuScratch::new();
+        let particles = solver.particles_mut();
+        let total = particles.len().max(1) as f32;
+        for (i, p) in particles.iter_mut().enumerate() {
+            let rho = if p.vol0 > 0.0 {
+                (p.mass / p.vol0) as f32
+            } else {
+                1000.0
+            };
+            let pt = FieldSamplePoint {
+                pos: [p.pos[0] as f32, p.pos[1] as f32, p.pos[2] as f32],
+                vel: [p.vel[0] as f32, p.vel[1] as f32, p.vel[2] as f32],
+                density: rho,
+                temperature: 293.15,
+                ptnum: i as f32,
+                numpt: total,
+                ..Default::default()
+            };
+            let out = self.eval_point(&pt, &packed, &mut scratch);
+            for axis in 0..3 {
+                if out[axis].is_finite() {
+                    p.vel[axis] += f64::from(out[axis]) * dt;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_to_fluid(
+        &self,
+        grid: &mut FluidGrid,
+        params: [f32; 8],
+        time_sec: f32,
+        dt: f32,
+    ) {
+        let packed = Self::packed_uniforms(params, time_sec);
+        let mut scratch = CpuScratch::new();
+        grid.apply_field_force(dt, |pos, vel, density, temperature, idx, total| {
+            let pt = FieldSamplePoint {
+                pos,
+                vel,
+                density,
+                temperature,
+                ptnum: idx as f32,
+                numpt: total.max(1) as f32,
+                ..Default::default()
+            };
+            self.eval_point(&pt, &packed, &mut scratch)
+        });
+    }
+
+    pub(crate) fn apply_to_rigids(
+        &self,
+        bodies: &mut [RigidBody],
+        params: [f32; 8],
+        time_sec: f32,
+        dt: f64,
+    ) {
+        let packed = Self::packed_uniforms(params, time_sec);
+        let mut scratch = CpuScratch::new();
+        let total = bodies.len().max(1) as f32;
+        for (i, body) in bodies.iter_mut().enumerate() {
+            if !body.is_dynamic() {
+                continue;
+            }
+            let mass = if body.inv_mass > 0.0 {
+                (1.0 / body.inv_mass) as f32
+            } else {
+                0.0
+            };
+            let pt = FieldSamplePoint {
+                pos: [
+                    body.pose.trans[0] as f32,
+                    body.pose.trans[1] as f32,
+                    body.pose.trans[2] as f32,
+                ],
+                vel: [
+                    body.twist.v[0] as f32,
+                    body.twist.v[1] as f32,
+                    body.twist.v[2] as f32,
+                ],
+                density: mass,
+                temperature: 293.15,
+                ptnum: i as f32,
+                numpt: total,
+                ..Default::default()
+            };
+            let out = self.eval_point(&pt, &packed, &mut scratch);
+            for axis in 0..3 {
+                if out[axis].is_finite() {
+                    body.twist.v[axis] += f64::from(out[axis]) * dt;
+                }
+            }
+        }
+    }
+}
 
 /// Optional GPU acceleration callbacks injected at runtime by `kerf-engine` (`kerf-compose::sim_gpu`)
 /// so `kerf-world` stays lightweight (zero `kerf-gpu` / `wgpu` dependency) while `kerf scene` and
@@ -255,6 +408,13 @@ pub enum SimSolverSpec {
         /// Optional camera/scattering/blackbody parameters for volumetric `.exr` rendering.
         #[serde(default)]
         render: Option<VolumeRenderConfig>,
+        /// Optional `KernelDomain::Field` expression returning `vec4(ax, ay, az, density_rate)`
+        /// applied across 3D MAC cells every substep.
+        #[serde(default)]
+        field_wrangle: Option<String>,
+        /// Optional uniform parameters `p0..p7` passed to `field_wrangle`.
+        #[serde(default)]
+        field_params: [f32; 8],
     },
     /// Unified MLS-MPM / APIC continuum solver (Liquid, Neo-Hookean elastic, or Snow/Granular)
     /// seeded from any procedural `GeoGraphSpec`, reconstructing watertight Surface Nets `.usda`
@@ -290,6 +450,13 @@ pub enum SimSolverSpec {
         /// Optional sibling sparse `.kvdb` density volume output path.
         #[serde(default)]
         kvdb_out: Option<PathBuf>,
+        /// Optional `KernelDomain::Field` expression returning `vec4(ax, ay, az, _)` applied to
+        /// MPM particle velocities every frame.
+        #[serde(default)]
+        field_wrangle: Option<String>,
+        /// Optional uniform parameters `p0..p7` passed to `field_wrangle`.
+        #[serde(default)]
+        field_params: [f32; 8],
     },
     /// Unified $O(n)$ Featherstone ABA multi-body articulation & Active Ragdoll solver driven by
     /// either an inline [`kerf_geom::skel::Skeleton`] or URDF XML, exporting OpenUSD `UsdSkel`
@@ -1246,6 +1413,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             emitters,
             exr_out,
             render,
+            field_wrangle,
+            field_params,
         } => {
             let frames = (*frames).max(1);
             let fps = if fps.is_finite() && *fps > 0.0 {
@@ -1255,6 +1424,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             };
             let substeps = (*substeps).clamp(1, 16);
             let dt = (1.0 / (fps * substeps as f64)) as f32;
+            let field_kernel = match field_wrangle.as_deref().map(str::trim) {
+                Some(code) if !code.is_empty() => Some(CompiledFieldKernel::compile(code)?),
+                _ => None,
+            };
 
             let cfg = FluidConfig {
                 dims: *dims,
@@ -1283,8 +1456,12 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut max_speed = 0.0f64;
             let mut last_centroid_y = origin[1] as f64;
             let mut gpu_accelerated = false;
-            for _frame in 0..frames {
-                for _sub in 0..substeps {
+            for frame in 0..frames {
+                for sub in 0..substeps {
+                    if let Some(ref kernel) = field_kernel {
+                        let t_sec = (frame as f32 / fps as f32) + sub as f32 * dt;
+                        kernel.apply_to_fluid(&mut grid, *field_params, t_sec, dt);
+                    }
                     let st = if let Some(gpu_st) = sim_gpu_backend()
                         .and_then(|b| b.step_fluid(&mut grid, &sim_emitters, dt))
                         .or_else(|| {
@@ -1415,6 +1592,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             surface_voxel_size,
             particle_radius,
             kvdb_out,
+            field_wrangle,
+            field_params,
         } => {
             let frames = (*frames).max(1);
             let fps = if fps.is_finite() && *fps > 0.0 {
@@ -1423,6 +1602,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 24.0
             };
             let dt = 1.0 / fps;
+            let field_kernel = match field_wrangle.as_deref().map(str::trim) {
+                Some(code) if !code.is_empty() => Some(CompiledFieldKernel::compile(code)?),
+                _ => None,
+            };
             let eval = eval_geo_graph(graph)
                 .map_err(|e| EngineError::msg(format!("evaluating mpm input geo: {e}")))?;
 
@@ -1451,8 +1634,11 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut gpu_accelerated = false;
 
             // Prefer persistent VRAM-resident `GpuMpmSession` (1 upload, F fused G2P2G dispatches,
-            // 1 download — eliminating per-frame PCIe particle copies).
-            if let Some(mut session) = sim_gpu_backend().and_then(|b| b.create_mpm_session(&solver))
+            // 1 download — eliminating per-frame PCIe particle copies) when no per-frame CPU
+            // `field_wrangle` force field is active.
+            if field_kernel.is_none()
+                && let Some(mut session) =
+                    sim_gpu_backend().and_then(|b| b.create_mpm_session(&solver))
             {
                 let substeps = solver.compute_cfl_substeps(dt);
                 let sub_dt = (dt / substeps as f64) as f32;
@@ -1471,7 +1657,11 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             }
 
             if !gpu_accelerated {
-                for _frame in 0..frames {
+                for frame in 0..frames {
+                    if let Some(ref kernel) = field_kernel {
+                        let t_sec = (frame as f64 * dt) as f32;
+                        kernel.apply_to_mpm(&mut solver, *field_params, t_sec, dt);
+                    }
                     last_stats = if let Some(gpu_st) = sim_gpu_backend()
                         .and_then(|b| b.step_mpm_one(&mut solver, dt))
                         .or_else(|| {
@@ -2368,6 +2558,80 @@ mod tests {
         assert!(
             dissipated > 0.0,
             "positive Rayleigh damping must strictly dissipate energy: {dissipated}"
+        );
+    }
+
+    #[test]
+    fn field_wrangle_drives_mpm_and_smoke_fluid_deterministically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mpm_base = |wrangle: Option<&str>, p0: f32| -> SimRequest {
+            serde_json::from_value(serde_json::json!({
+                "name": "mpm_field",
+                "solver": "mpm",
+                "graph": {
+                    "nodes": [
+                        { "id": "b", "op": "seed_box", "size": [0.2, 0.2, 0.2], "divisions": [1, 1, 1] },
+                        { "id": "t", "op": "transform", "input": "b", "translate": [0.0, 0.45, 0.0] }
+                    ],
+                    "output": "t"
+                },
+                "dims": [12, 12, 12],
+                "voxel_size": 0.1,
+                "origin": [-0.6, 0.0, -0.6],
+                "particle_spacing": 0.06,
+                "frames": 5,
+                "fps": 24.0,
+                "gravity": [0.0, 0.0, 0.0],
+                "field_wrangle": wrangle,
+                "field_params": [p0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }))
+            .expect("mpm req")
+        };
+        let r0 = run_sim_request(&mpm_base(None, 0.0), tmp.path()).expect("mpm baseline");
+        let r1 = run_sim_request(&mpm_base(Some("vec4(p0, 0.0, 0.0, 0.0)"), 15.0), tmp.path())
+            .expect("mpm field_wrangle");
+        assert!(
+            r1.final_positions[0][0] > r0.final_positions[0][0] + 0.05,
+            "expected positive +X field_wrangle acceleration on MPM: base={:?} vs field={:?}",
+            r0.final_positions[0],
+            r1.final_positions[0]
+        );
+
+        let fluid_req = |wrangle: Option<&str>, p1: f32| -> SimRequest {
+            serde_json::from_value(serde_json::json!({
+                "name": "fluid_field",
+                "solver": "smoke_fluid",
+                "dims": [8, 8, 8],
+                "voxel_size": 0.1,
+                "origin": [-0.4, 0.0, -0.4],
+                "frames": 8,
+                "fps": 24.0,
+                "substeps": 1,
+                "buoyancy_beta": 0.0,
+                "emitters": [{
+                    "center": [0.0, 0.25, 0.0],
+                    "radius": 0.14,
+                    "density_rate": 6.0,
+                    "temperature": 293.15,
+                    "fuel_rate": 0.0,
+                    "velocity": [0.0, 0.0, 0.0]
+                }],
+                "field_wrangle": wrangle,
+                "field_params": [0.0, p1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }))
+            .expect("fluid req")
+        };
+        let f0 = run_sim_request(&fluid_req(None, 0.0), tmp.path()).expect("fluid baseline");
+        let f1 = run_sim_request(
+            &fluid_req(Some("vec4(0.0, p1 * rho, 0.0, 0.0)"), 30.0),
+            tmp.path(),
+        )
+        .expect("fluid field_wrangle");
+        assert!(
+            f1.final_positions[0][1] > f0.final_positions[0][1] + 0.02,
+            "expected upward +Y field_wrangle acceleration on SmokeFluid: base={:?} vs field={:?}",
+            f0.final_positions[0],
+            f1.final_positions[0]
         );
     }
 }

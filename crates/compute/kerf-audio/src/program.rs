@@ -855,9 +855,18 @@ impl<'a> Planner<'a> {
                 pitch_scale: 1.0,
             }]
         };
+        let lx = static_num(params, "listener_x", 0.0);
+        let ly = static_num(params, "listener_y", 1.0);
+        let lz = static_num(params, "listener_z", 2.5);
+        let yaw_rad = static_num(params, "listener_yaw", 0.0).to_radians();
+        let listener = FoleyListener {
+            position: [lx, ly, lz],
+            right: [yaw_rad.cos(), 0.0, yaw_rad.sin()],
+            ..FoleyListener::default()
+        };
         Ok(FoleyVoicePlan {
             events: Arc::new(events),
-            listener: FoleyListener::default(),
+            listener,
             scale,
             duration_sec,
         })

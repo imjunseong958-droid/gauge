@@ -164,7 +164,7 @@ fn answer_unified(
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("KERF_PROJECT_DIR").map(PathBuf::from))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let key = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let key = kerf_paths::canonicalize(&dir).unwrap_or(dir);
         let router = match routers.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => match open_router(&key, None) {

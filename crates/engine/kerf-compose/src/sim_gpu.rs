@@ -727,7 +727,10 @@ fn env_norm3(a: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
 
 fn empty_surface_aovs(w: usize, h: usize) -> kerf_raster::zbuf::SurfaceAovs {
     let mut words = vec![0u32; w * h * kerf_raster::zbuf::SURFACE_AOV_WORDS];
-    for px in words.chunks_exact_mut(kerf_raster::zbuf::SURFACE_AOV_WORDS) {
+    for px in words
+        .as_chunks_mut::<{ kerf_raster::zbuf::SURFACE_AOV_WORDS }>()
+        .0
+    {
         px[12] = kerf_raster::zbuf::VIS_EMPTY;
         px[13] = kerf_raster::zbuf::VIS_EMPTY;
         px[15] = kerf_raster::zbuf::VIS_EMPTY;

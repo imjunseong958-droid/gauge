@@ -51,6 +51,15 @@ impl Workspace {
             this.choose_keymap(action.keymap, cx)
         }))
         .on_action(
+            cx.listener(|this, action: &editor_stage::stage::SetViewerPass, _, cx| {
+                this.reveal_picture(cx);
+                this.session.update(cx, |session, cx| {
+                    session.set_viewer_pass(action.pass);
+                    cx.notify();
+                });
+            }),
+        )
+        .on_action(
             cx.listener(|this, action: &editor_stage::stage::SetZoom, _, cx| {
                 this.reveal_picture(cx);
                 let zoom = action.percent as f32 / 100.0;
@@ -128,7 +137,10 @@ impl Workspace {
             ("view.sidebar", self.sidebar_open),
             ("view.picture", self.panel_open),
             ("view.safeZones", session.prefs.safe_zones),
-            ("view.cuePass", session.prefs.cue_pass),
+            (
+                "view.cuePass",
+                session.viewer_pass() == kerf_bridge::Pass::Cue,
+            ),
             ("view.interactions", session.prefs.interactions_overlay),
             ("playback.loop", looping),
         ]
@@ -324,9 +336,10 @@ impl Workspace {
                 session.prefs.safe_zones = !session.prefs.safe_zones;
                 session.save_prefs();
             }),
-            "view.cuePass" => session.update(cx, |session, _| {
-                let next = !session.prefs.cue_pass;
+            "view.cuePass" => session.update(cx, |session, cx| {
+                let next = session.viewer_pass() != kerf_bridge::Pass::Cue;
                 session.set_cue_pass(next);
+                cx.notify();
             }),
             "view.interactions" => session.update(cx, |session, _| {
                 let next = !session.prefs.interactions_overlay;

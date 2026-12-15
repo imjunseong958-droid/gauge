@@ -504,7 +504,7 @@ def proxy_auto_block(
     kerf_bin: str | Path | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Place and fit a built-in 3D proxy (`car|human|box|room`) to a reference shot in one call."""
+    """Place and fit a built-in 3D proxy (`box|ball|cylinder|sheet`; legacy aliases `car|human|room` accepted) to a reference shot in one call."""
     ab: dict[str, Any] = {"kind": kind, **extra}
     if box is not None:
         ab["box"] = [float(v) for v in box]

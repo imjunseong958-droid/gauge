@@ -517,6 +517,26 @@ impl Validator<'_> {
                     self.error("param.invalid", &track.id, message);
                 }
             }
+            if track.solo && track.kind != TrackKind::Audio {
+                self.error(
+                    "bus.track",
+                    &track.id,
+                    format!(
+                        "only sound tracks can be soloed, and `{}` is not one",
+                        track.id
+                    ),
+                );
+            }
+            if !track.params.is_empty() && track.kind != TrackKind::Audio {
+                self.error(
+                    "bus.track",
+                    &track.id,
+                    format!(
+                        "only sound tracks carry mix properties, and `{}` is not one",
+                        track.id
+                    ),
+                );
+            }
             for (key, param) in &track.params {
                 match self.catalog.prop(Domain::Audio, key) {
                     None => self.error(
@@ -530,6 +550,16 @@ impl Validator<'_> {
                         }
                     }
                 }
+            }
+            if !track.effects.is_empty() && track.kind != TrackKind::Audio {
+                self.error(
+                    "bus.track",
+                    &track.id,
+                    format!(
+                        "only sound tracks carry track insert effects, and `{}` is not one",
+                        track.id
+                    ),
+                );
             }
             for effect in &track.effects {
                 self.fx_params(
@@ -553,6 +583,71 @@ impl Validator<'_> {
                         ),
                     );
                 }
+            }
+        }
+        if let Some(warp) = &sequence.warp
+            && !warp.is_valid()
+        {
+            self.error(
+                "warp.invalid",
+                id,
+                format!(
+                    "`{id}` has an invalid time warp: knots must be non-empty with strictly increasing observer times and finite boundary rates"
+                ),
+            );
+        }
+        self.audio_effects(sequence);
+    }
+
+    /// Validate audio effect invariants across clips, tracks, and buses:
+    /// - `audio.world_mic` `emitter` (when non-empty) must name a clip in `sequence`.
+    /// - `audio.kernel` `code` (when static text) must be non-empty.
+    fn audio_effects(&mut self, sequence: &Sequence) {
+        let clip_ids: HashSet<&str> = sequence
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id.as_str()))
+            .collect();
+        let check_effect = |this: &mut Self, owner: &Id, effect: &crate::Effect| {
+            if effect.fx == "audio.world_mic"
+                && let Some(Param::Static(Value::Text(emitter))) = effect.params.get("emitter")
+            {
+                let trimmed = emitter.trim();
+                if !trimmed.is_empty() && !clip_ids.contains(trimmed) {
+                    this.error(
+                        "audio.emitter_unknown",
+                        owner,
+                        format!(
+                            "`{owner}` audio.world_mic: `emitter` names `{trimmed}`, which is not a clip of sequence `{}`",
+                            sequence.id
+                        ),
+                    );
+                }
+            }
+            if effect.fx == "audio.kernel"
+                && let Some(Param::Static(Value::Text(code))) = effect.params.get("code")
+                && code.trim().is_empty()
+            {
+                this.error(
+                    "kernel.code_empty",
+                    owner,
+                    format!("`{owner}` audio.kernel: `code` must be a non-empty Audio Kernel DSL expression"),
+                );
+            }
+        };
+        for track in &sequence.tracks {
+            for effect in &track.effects {
+                check_effect(self, &track.id, effect);
+            }
+            for clip in &track.clips {
+                for effect in &clip.effects {
+                    check_effect(self, &clip.id, effect);
+                }
+            }
+        }
+        for bus in &sequence.buses {
+            for effect in &bus.effects {
+                check_effect(self, &bus.id, effect);
             }
         }
     }
@@ -643,26 +738,36 @@ impl Validator<'_> {
         let mut reads: Vec<(&str, &str, &Id)> = Vec::new();
         for track in &sequence.tracks {
             // Validate sound tracks referenced by audio-reactive expressions (`audio(A1)`, `onset(A1)`…).
-            let mut expr_tracks = Vec::new();
-            let mut check_expr_params = |this: &mut Self, owner: &Id, params: &Params| {
-                for (name, param) in params {
-                    expr_tracks.clear();
-                    param.audio_tracks(&mut expr_tracks);
-                    for read in &expr_tracks {
-                        if !sound(read) {
-                            this.error(
+            let check_expr_param = |this: &mut Self, owner: &Id, name: &str, param: &Param| {
+                let mut expr_tracks = Vec::new();
+                param.audio_tracks(&mut expr_tracks);
+                for read in &expr_tracks {
+                    if !sound(read) {
+                        this.error(
                                 "track.read",
                                 owner,
                                 format!(
                                     "`{owner}`: `{name}` expression reads `{read}`, which is not a sound track of this sequence"
                                 ),
                             );
-                        }
                     }
+                }
+            };
+            let check_expr_params = |this: &mut Self, owner: &Id, params: &Params| {
+                for (name, param) in params {
+                    check_expr_param(this, owner, name, param);
                 }
             };
             // (owner, effect or transition, its parameters)
             let mut uses: Vec<(&Id, &Id, &Params)> = Vec::new();
+            check_expr_params(self, &track.id, &track.params);
+            for send in &track.sends {
+                check_expr_param(self, &track.id, "level", &send.level);
+            }
+            for effect in &track.effects {
+                check_expr_params(self, &track.id, &effect.params);
+                uses.push((&track.id, &effect.fx, &effect.params));
+            }
             for clip in &track.clips {
                 check_expr_params(self, &clip.id, &clip.props);
                 for effect in &clip.effects {
@@ -747,6 +852,22 @@ impl Validator<'_> {
                     }
                 }
             }
+            for send in &bus.sends {
+                bus_expr_tracks.clear();
+                send.level.audio_tracks(&mut bus_expr_tracks);
+                for read in &bus_expr_tracks {
+                    if !sound(read) {
+                        self.error(
+                            "track.read",
+                            &bus.id,
+                            format!(
+                                "`{}`: `level` expression reads `{read}`, which is not a sound track of this sequence",
+                                bus.id
+                            ),
+                        );
+                    }
+                }
+            }
             for effect in &bus.effects {
                 for (name, param) in &effect.params {
                     bus_expr_tracks.clear();
@@ -822,6 +943,10 @@ impl Validator<'_> {
     fn marker_reads(&mut self, sequence: &Sequence) {
         let markers: HashSet<&str> = sequence.markers.iter().map(|m| m.id.as_str()).collect();
         for track in &sequence.tracks {
+            let track_effects = track
+                .effects
+                .iter()
+                .map(|effect| (&track.id, &effect.fx, &effect.params, false));
             let effects = track.clips.iter().flat_map(|clip| {
                 clip.effects
                     .iter()
@@ -835,7 +960,11 @@ impl Validator<'_> {
                 .transitions
                 .iter()
                 .map(|t| (&t.id, &t.fx, &t.params, true));
-            for (owner, fx, params, transition) in effects.chain(generators).chain(transitions) {
+            for (owner, fx, params, transition) in track_effects
+                .chain(effects)
+                .chain(generators)
+                .chain(transitions)
+            {
                 let Some(def) = self.catalog.fx(fx.as_str()) else {
                     continue;
                 };

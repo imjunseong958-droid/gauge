@@ -32,7 +32,7 @@ def _stdlib_ids(kind: str) -> tuple[str, ...]:
 KERNEL_OPS: tuple[str, ...] = _catalog.OPS
 """Each `op` of `kernel.fx@1` (`Kernel.op`), as the engine's catalog lists them."""
 
-KERNEL_DOMAINS: tuple[str, ...] = ("image", "surface", "geometry", "audio", "field")
+KERNEL_DOMAINS: tuple[str, ...] = _catalog.DOMAINS
 """All five execution domains supported by Kerf's unified E-Graph/AD/WGSL kernel compiler."""
 
 BLEND_MODES: tuple[str, ...] = (
@@ -94,6 +94,7 @@ _KERNEL_OP_SET = frozenset(KERNEL_OPS)
 _PROGRAM_PARAMS = frozenset({"op", "stdlib", "code"})
 _FX_USER_PARAMS = frozenset(p[0] for p in _catalog.FX_PARAMS) - _PROGRAM_PARAMS
 _TRANSITION_USER_PARAMS = frozenset(p[0] for p in _catalog.TRANSITION_PARAMS) - _PROGRAM_PARAMS
+_AUDIO_USER_PARAMS = frozenset(p[0] for p in _catalog.AUDIO_PARAMS) - frozenset({"code"})
 _MAX_CONV1D_TAPS = 33
 
 
@@ -565,18 +566,40 @@ class Transition:
         return cls.stdlib("transition.whip_blur", p0=strength)
 
 
+@dataclass(frozen=True)
+class AudioKernel:
+    """Programmable `audio.kernel@1` DSP specification authored from Python and executed by Rust/WGSL."""
+
+    fx: str = _catalog.AUDIO_FX
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def dsl(cls, code: str, **params: Any) -> AudioKernel:
+        """Compile an inline Audio-domain Kerf Kernel DSL expression (`left`, `right`, `phase`, `freq`, `p0..p7`)."""
+        src = str(code).strip()
+        if not src:
+            raise ValueError("AudioKernel.dsl() requires non-empty Kerf Kernel DSL code")
+        unknown = sorted(set(params) - _AUDIO_USER_PARAMS)
+        if unknown:
+            raise ValueError(
+                f"unknown audio.kernel parameter(s) {', '.join(unknown)}; expected subset of {sorted(_AUDIO_USER_PARAMS)}"
+            )
+        clean = {k: v for k, v in params.items() if v is not None}
+        return cls(params={"code": src, **clean})
+
+
 def compile_check(
-    target: Kernel | Transition | str,
+    target: Kernel | Transition | AudioKernel | str,
     *,
     kind: str = "fx",
     kerf_bin: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Compile-check a [`Kernel`], [`Transition`], or raw DSL string against the real Rust `kerf` compiler.
+    """Compile-check a [`Kernel`], [`Transition`], [`AudioKernel`], or raw DSL string against the real Rust `kerf` compiler.
 
     Pipes a minimal in-memory `.kerf` document to `kerf check -` without writing any files: a
-    `Kernel` on a solid, or on a mesh where it is a surface shader (`op=surface`), and a
-    `Transition` between two solids. A DSL string is checked as `kind` says: `fx`,
-    `transition`, or `surface`.
+    `Kernel` on a solid, or on a mesh where it is a surface shader (`op=surface`), a
+    `Transition` between two solids, or an `AudioKernel` on an audio track. A DSL string is
+    checked as `kind` says: `fx`, `transition`, `surface`, or `audio`.
     Raises [`kerf.DocumentError`] with the exact byte offset and error message when the DSL fails to
     compile, or returns the `kerf check` JSON dict (`{"ok": True, ...}`) when valid.
     """
@@ -595,6 +618,9 @@ def compile_check(
         if isinstance(aux_track, str) and aux_track.strip() and aux_track.strip() != "V1":
             seq.track(aux_track.strip(), kind="video", enabled=False)
         c1.fx(target)
+    elif isinstance(target, AudioKernel):
+        seq.track("A1", kind="audio")
+        seq.track_fx("A1", target)
     elif isinstance(target, Transition):
         c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
         c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#ffffff")
@@ -610,10 +636,15 @@ def compile_check(
         elif kind == "surface":
             c1 = seq.mesh("c1", track="V1", at="0f", dur="24f")
             c1.fx(Kernel.surface(target))
+        elif kind == "audio":
+            seq.track("A1", kind="audio")
+            seq.track_fx("A1", AudioKernel.dsl(target))
         else:
-            raise ValueError(f"compile_check kind must be 'fx', 'transition' or 'surface', got {kind!r}")
+            raise ValueError(
+                f"compile_check kind must be 'fx', 'transition', 'surface', or 'audio', got {kind!r}"
+            )
     else:
-        raise TypeError("compile_check expects a Kernel, Transition, or DSL code string")
+        raise TypeError("compile_check expects a Kernel, Transition, AudioKernel, or DSL code string")
 
     try:
         res = proj._run_kerf(["check", "-"], input_text=proj.to_kerf(), kerf_bin=kerf_bin)

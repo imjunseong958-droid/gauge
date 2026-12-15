@@ -61,8 +61,13 @@ pub fn print_ops(project: &Project, catalog: &Catalog, ops: &[Op]) -> String {
 /// The sequence an operation acts in through the script's `use` context.
 fn context_of(op: &Op) -> Option<&Id> {
     match op {
+        Op::SetSequence { sequence, change } if change.tempo.is_some() || change.warp.is_some() => {
+            Some(sequence)
+        }
         Op::AddTrack { sequence, .. }
         | Op::SetTrack { sequence, .. }
+        | Op::TrackFx { sequence, .. }
+        | Op::SetSend { sequence, .. }
         | Op::SetTrackRole { sequence, .. }
         | Op::RemoveTrack { sequence, .. }
         | Op::Insert { sequence, .. }
@@ -147,8 +152,22 @@ fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: 
             sequence,
             bus,
             change,
-        } => bus_fx_line(project, catalog, sequence, bus, change),
-        Op::SetTrack { track, change, .. } => set_track_line(track, change),
+        } => channel_fx_line(project, catalog, sequence, "bus", bus, change),
+        Op::TrackFx {
+            sequence,
+            track,
+            change,
+        } => channel_fx_line(project, catalog, sequence, "track", track, change),
+        Op::SetSend {
+            sequence,
+            target,
+            change,
+        } => set_send_line(project, sequence, target, change),
+        Op::SetTrack {
+            sequence,
+            track,
+            change,
+        } => set_track_line(project, sequence, track, change),
         Op::SetTrackRole { track, change, .. } => set_track_role_line(track, change),
         Op::RemoveTrack { track, .. } => format!("track remove {track}"),
         Op::Insert {
@@ -340,42 +359,79 @@ fn add_media_line(media: &Media) -> String {
     text
 }
 
-/// `sequence set …`.
+/// `sequence set …`, plus `tempo …` and `warp …` lines when set.
 fn set_sequence_line(project: &Project, sequence: &Id, change: &SequenceChange) -> String {
-    let mut text = format!("sequence set {sequence}");
-    if let Some(name) = &change.name {
-        write!(text, " name={}", quote(name)).expect("writing to a String cannot fail");
+    let mut lines: Vec<String> = Vec::new();
+    let has_head = change.name.is_some()
+        || change.rate.is_some()
+        || change.size.is_some()
+        || change.sample_rate.is_some()
+        || change.color.is_some()
+        || change.start.is_some()
+        || change.metres.is_some();
+    if has_head || (change.tempo.is_none() && change.warp.is_none()) {
+        let mut text = format!("sequence set {sequence}");
+        if let Some(name) = &change.name {
+            write!(text, " name={}", quote(name)).expect("writing to a String cannot fail");
+        }
+        if let Some(rate) = change.rate {
+            write!(text, " rate={rate}").expect("writing to a String cannot fail");
+        }
+        if let Some((width, height)) = change.size {
+            write!(text, " size={width}x{height}").expect("writing to a String cannot fail");
+        }
+        if let Some(sample_rate) = change.sample_rate {
+            write!(text, " audio={sample_rate}").expect("writing to a String cannot fail");
+        }
+        if let Some(color) = change.color {
+            write!(text, " color={}", color.id()).expect("writing to a String cannot fail");
+        }
+        if let Some(metres) = change.metres {
+            let said = metres.map_or_else(|| "none".to_owned(), number);
+            write!(text, " metres={said}").expect("writing to a String cannot fail");
+        }
+        if let Some((start, drop_frame)) = change.start {
+            let rate = change
+                .rate
+                .or_else(|| project.sequence(sequence.as_str()).map(|s| s.rate))
+                .unwrap_or(Rate::FPS_24);
+            let clock = Clock {
+                rate,
+                origin: Time::ZERO,
+                drop_frame,
+            };
+            write!(text, " start={}", clock.print_position(start))
+                .expect("writing to a String cannot fail");
+        }
+        lines.push(text);
     }
-    if let Some(rate) = change.rate {
-        write!(text, " rate={rate}").expect("writing to a String cannot fail");
+    if let Some(tempo) = &change.tempo {
+        match tempo {
+            Some(spec) => lines.push(crate::doc::print_tempo_command(spec)),
+            None => lines.push("tempo remove".to_owned()),
+        }
     }
-    if let Some((width, height)) = change.size {
-        write!(text, " size={width}x{height}").expect("writing to a String cannot fail");
+    if let Some(warp) = &change.warp {
+        match warp {
+            Some(spec) => {
+                let clock = sequence_clock(project, sequence).unwrap_or(FALLBACK);
+                let cmds = crate::doc::print_warp_commands(&clock, spec);
+                if cmds.is_empty() {
+                    lines.push("warp remove".to_owned());
+                } else {
+                    for (idx, cmd) in cmds.into_iter().enumerate() {
+                        if idx == 0 {
+                            lines.push(cmd);
+                        } else {
+                            lines.push(cmd.replacen("warp ", "warp compose ", 1));
+                        }
+                    }
+                }
+            }
+            None => lines.push("warp remove".to_owned()),
+        }
     }
-    if let Some(sample_rate) = change.sample_rate {
-        write!(text, " audio={sample_rate}").expect("writing to a String cannot fail");
-    }
-    if let Some(color) = change.color {
-        write!(text, " color={}", color.id()).expect("writing to a String cannot fail");
-    }
-    if let Some(metres) = change.metres {
-        let said = metres.map_or_else(|| "none".to_owned(), number);
-        write!(text, " metres={said}").expect("writing to a String cannot fail");
-    }
-    if let Some((start, drop_frame)) = change.start {
-        let rate = change
-            .rate
-            .or_else(|| project.sequence(sequence.as_str()).map(|s| s.rate))
-            .unwrap_or(Rate::FPS_24);
-        let clock = Clock {
-            rate,
-            origin: Time::ZERO,
-            drop_frame,
-        };
-        write!(text, " start={}", clock.print_position(start))
-            .expect("writing to a String cannot fail");
-    }
-    text
+    lines.join("\n")
 }
 
 /// `track add …`, before the track that is at `index` now.
@@ -446,19 +502,20 @@ fn set_bus_line(project: &Project, sequence: &Id, bus: &Id, change: &BusChange) 
     text
 }
 
-/// `bus fx <bus> add|set|remove …`.
-fn bus_fx_line(
+/// `<bus|track> fx <id> add|set|remove …`.
+fn channel_fx_line(
     project: &Project,
     catalog: &Catalog,
     sequence: &Id,
-    bus: &Id,
+    kind_word: &str,
+    owner: &Id,
     change: &BusFx,
 ) -> String {
     let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
     match change {
         kerf_model::BusFx::Add { effect, index } => {
             let mut text = format!(
-                "bus fx {bus} add {}",
+                "{kind_word} fx {owner} add {}",
                 print_fx_ref(&effect.fx, effect.version)
             );
             if let Some(index) = index {
@@ -477,7 +534,7 @@ fn bus_fx_line(
             enabled,
             params,
         } => {
-            let mut text = format!("bus fx {bus} set {}", index + 1);
+            let mut text = format!("{kind_word} fx {owner} set {}", index + 1);
             if let Some(enabled) = enabled {
                 write!(text, " enabled={enabled}").expect("writing to a String cannot fail");
             }
@@ -499,13 +556,43 @@ fn bus_fx_line(
             text
         }
         kerf_model::BusFx::Remove { index } => {
-            format!("bus fx {bus} remove {}", index + 1)
+            format!("{kind_word} fx {owner} remove {}", index + 1)
         }
     }
 }
 
+/// `<bus|track> send <id> set|remove|clear …`.
+fn set_send_line(
+    project: &Project,
+    sequence: &Id,
+    target: &kerf_model::SendTarget,
+    change: &kerf_model::SendChange,
+) -> String {
+    let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
+    let (kind_word, owner) = match target {
+        kerf_model::SendTarget::Track(id) => ("track", id),
+        kerf_model::SendTarget::Bus(id) => ("bus", id),
+    };
+    match change {
+        kerf_model::SendChange::Set(send) => {
+            let mut text = format!(
+                "{kind_word} send {owner} set {} level={}",
+                send.to,
+                crate::text::print_param(&send.level, rate)
+            );
+            if send.pre_fader {
+                text.push_str(" pre=true");
+            }
+            text
+        }
+        kerf_model::SendChange::Remove(to) => format!("{kind_word} send {owner} remove {to}"),
+        kerf_model::SendChange::Clear => format!("{kind_word} send {owner} clear"),
+    }
+}
+
 /// `track set …` with what a track change sets.
-fn set_track_line(track: &Id, change: &TrackChange) -> String {
+fn set_track_line(project: &Project, sequence: &Id, track: &Id, change: &TrackChange) -> String {
+    let rate = sequence_clock(project, sequence).unwrap_or(FALLBACK).rate;
     let mut text = format!("track set {track}");
     match &change.bus {
         Some(Some(bus)) => write!(text, " bus={bus}").expect("writing to a String cannot fail"),
@@ -520,9 +607,25 @@ fn set_track_line(track: &Id, change: &TrackChange) -> String {
         ("enabled", change.enabled),
         ("locked", change.locked),
         ("muted", change.muted),
+        ("solo", change.solo),
     ] {
         if let Some(value) = value {
             write!(text, " {flag}={value}").expect("writing to a String cannot fail");
+        }
+    }
+    let resets: Vec<&str> = change
+        .params
+        .iter()
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !resets.is_empty() {
+        write!(text, " reset={}", resets.join(",")).expect("writing to a String cannot fail");
+    }
+    for (name, value) in &change.params {
+        if let Some(value) = value {
+            write!(text, " {name}={}", crate::text::print_param(value, rate))
+                .expect("writing to a String cannot fail");
         }
     }
     text

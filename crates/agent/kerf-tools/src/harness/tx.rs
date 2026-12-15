@@ -125,6 +125,23 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
             kerf_model::BusFx::Set { .. } => "bus-fx-set",
             kerf_model::BusFx::Remove { .. } => "bus-fx-remove",
         },
+        Op::TrackFx { change, .. } => match change {
+            kerf_model::BusFx::Add { .. } => "track-fx-add",
+            kerf_model::BusFx::Set { .. } => "track-fx-set",
+            kerf_model::BusFx::Remove { .. } => "track-fx-remove",
+        },
+        Op::SetSend { target, change, .. } => match (target, change) {
+            (kerf_model::SendTarget::Bus(_), kerf_model::SendChange::Set(_)) => "bus-send-set",
+            (kerf_model::SendTarget::Bus(_), kerf_model::SendChange::Remove(_)) => {
+                "bus-send-remove"
+            }
+            (kerf_model::SendTarget::Bus(_), kerf_model::SendChange::Clear) => "bus-send-clear",
+            (kerf_model::SendTarget::Track(_), kerf_model::SendChange::Set(_)) => "track-send-set",
+            (kerf_model::SendTarget::Track(_), kerf_model::SendChange::Remove(_)) => {
+                "track-send-remove"
+            }
+            (kerf_model::SendTarget::Track(_), kerf_model::SendChange::Clear) => "track-send-clear",
+        },
         Op::AddTrack { .. } => "add-track",
         Op::SetTrack { .. } | Op::SetTrackRole { .. } => "set-track",
         Op::RemoveTrack { .. } => "remove-track",

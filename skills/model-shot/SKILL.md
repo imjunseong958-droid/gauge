@@ -26,11 +26,11 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
   shot's length (`insert` puts each after the last), the camera and lights
   on top.
 - A thing seen from more than one side is a `gen=mesh@1`:
-  `kind=box|ball|cylinder|car|human|room`, `width`, `height`, `length` in
+  `kind=box|ball|cylinder|sheet` (legacy aliases `car|human|room`), `width`, `height`, `length` in
   frame heights, a `color`. It is in depth, its middle at `x`, `y`, `z`,
   with every side; several with a `gen=null@1` as `parent=` move and turn
-  as one. With no light it is one flat color. With `file="car.glb"` it is
-  a glTF model, `height` tall, a color a part; replacing the file asks for
+  as one. With no light it is one flat color. With `file="car.glb"` (or `.gltf`/`.usda`/`.kvdb`) it is
+  a loaded mesh/volume asset, `height` tall, a color a part; replacing the file asks for
   the shot again. A part the file gives a picture or corner colors is
   drawn in them, unlit without a PBR number, `cel_bands`, or `unlit=false`.
   `animation="Walk"` plays one of its animations, by name or number,

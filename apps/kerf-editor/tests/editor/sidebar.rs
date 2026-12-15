@@ -72,6 +72,7 @@ fn the_app_menu_lists_settings_import_and_view() {
         menus: &[],
         states: &states,
         checked: &checked,
+        viewer_pass: kerf_bridge::Pass::Picture,
         zoom: 0.0,
         menu_bar: true,
         recent: &[],

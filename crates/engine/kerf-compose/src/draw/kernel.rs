@@ -1638,17 +1638,85 @@ pub struct KernelCompileError {
 /// compiling inline Kernel DSL `code` so syntax, type, and limit errors surface at check/edit
 /// time instead of failing silently at render time.
 pub fn validate_kernels(project: &kerf_model::Project) -> Vec<KernelCompileError> {
+    fn check_audio_kernel(
+        errors: &mut Vec<KernelCompileError>,
+        sequence_id: &str,
+        owner_label: &str,
+        entity: &str,
+        index: usize,
+        effect: &kerf_model::Effect,
+    ) {
+        if !effect.enabled || effect.fx.as_str() != "audio.kernel" {
+            return;
+        }
+        let code = static_text(&effect.params, "code").unwrap_or("").trim();
+        if code.is_empty() {
+            errors.push(KernelCompileError {
+                sequence: sequence_id.to_owned(),
+                entity: entity.to_owned(),
+                message: format!(
+                    "{owner_label} effect #{} (`audio.kernel`): empty `code` expression",
+                    index + 1
+                ),
+            });
+            return;
+        }
+        if let Err(err) = kerf_kernel::program::CompiledProgram::compile_audio(code) {
+            errors.push(KernelCompileError {
+                sequence: sequence_id.to_owned(),
+                entity: entity.to_owned(),
+                message: format!(
+                    "{owner_label} effect #{} (`audio.kernel`): {err}",
+                    index + 1
+                ),
+            });
+        }
+    }
+
     let mut errors = Vec::new();
     for sequence in &project.sequences {
+        for bus in &sequence.buses {
+            for (index, effect) in bus.effects.iter().enumerate() {
+                check_audio_kernel(
+                    &mut errors,
+                    sequence.id.as_str(),
+                    &format!("bus `{}`", bus.id),
+                    bus.id.as_str(),
+                    index,
+                    effect,
+                );
+            }
+        }
         for track in &sequence.tracks {
             if !track.enabled {
                 continue;
+            }
+            for (index, effect) in track.effects.iter().enumerate() {
+                check_audio_kernel(
+                    &mut errors,
+                    sequence.id.as_str(),
+                    &format!("track `{}`", track.id),
+                    track.id.as_str(),
+                    index,
+                    effect,
+                );
             }
             for clip in &track.clips {
                 if !clip.enabled {
                     continue;
                 }
                 for (index, effect) in clip.effects.iter().enumerate() {
+                    if effect.fx.as_str() == "audio.kernel" {
+                        check_audio_kernel(
+                            &mut errors,
+                            sequence.id.as_str(),
+                            &format!("clip `{}`", clip.id),
+                            clip.id.as_str(),
+                            index,
+                            effect,
+                        );
+                        continue;
+                    }
                     if !effect.enabled || effect.fx.as_str() != KERNEL_FX {
                         continue;
                     }

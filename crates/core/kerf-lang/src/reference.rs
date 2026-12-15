@@ -83,16 +83,21 @@ link <clip> <clip> … [as=<group>]  ·  unlink <clip> …
 attach <clip> … to=<clip>  ·  detach <clip> …
     a title follows its shot, music the first clip, `at=c2.start+12f` in a document:
     a move, slide, or ripple of that clip takes it along, and ripples pass under it uncut
-track add <id> video|audio|subtitle [before=<track>|after=<track>] [name="…"] [locked=true]
+track add <id> video|audio|subtitle [before=<track>|after=<track>] [name="…"] [locked=true] [solo=true] [gain=…] [pan=…]
 bus add <id> [to=<bus>] [name="…"] [gain=…] [pan=…]  ·  bus set <id> …  ·  bus remove <id>
 bus fx <id> add <effect> [<param>=<value> …]  ·  bus fx <id> set|remove <n|effect>
-track set <id> [bus=<id>] [name=…] [enabled=…] [locked=…] [muted=…]  ·  track remove <id>
+bus send <id> set <bus> level=<val> [pre=true]  ·  bus send <id> remove <bus>  ·  bus send <id> clear
+track set <id> [bus=<id>] [name=…] [enabled=…] [locked=…] [muted=…] [solo=…] [gain=…] [pan=…] [reset=…]  ·  track remove <id>
+track fx <id> add <effect> [<param>=<value> …]  ·  track fx <id> set|remove <n|effect>
+track send <id> set <bus> level=<val> [pre=true]  ·  track send <id> remove <bus>  ·  track send <id> clear
 media add <id> path="…" rate=<fps> dur=<dur> [tc=<tc>] [video=WxH [alpha=true]] [audio=<n>ch@<hz>] [reel="…"]
 media replace <id> <same as media add>
     swap an id's file; clips keep timing and must fit; an answered .kpb2 is footage
 media relink <id> path="…"  ·  media remove <id>
 media sync m2 with=m1@1.5s  m2 recorded what m1 did, 1.5s into it
 sequence add <id> rate=<fps> size=WxH [name="…"] [start=<tc>] [color=rec2100-pq|rec2100-hlg] [metres=<metres per frame height>]  ·  sequence set|remove <id> … (metres=none unsays it)
+tempo bpm=<bpm> | tempo points={<beat>:<bpm> …} | tempo remove
+warp knots={<obs>-><world>[@linear|@hold|@ease_in|@ease_out|@smoothstep] …} [before=…] [after=…] | warp bullet_time … | warp rewind … | warp compose … | warp remove
 world set|remove  a sequence's 4D world, lines under it as its document `world`; role=shell|plate: env mesh
 ```
 
@@ -103,8 +108,8 @@ lift|extract <clip> snaps to a pause, cut, musical beat, or sound onset.
 intersect, difference), with the shape's own numbers and `x`, `y`, `rotation`.
 
 A media Kerf or a model makes has its steps under its line, written by `step` lines after `media add`: `render <sequence> {name}
-[size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed]` (Kerf draws a guide, no sound, at a model's
-size and rate; `pass=depth`, `ids`, `clay`; `{x.kpb2}`: Posterior v2 packets, `[policy=<mode>] [preserve=<precision>]`),
+[size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay|cue] [matte=<clip>] [only=filmed]` (Kerf draws a guide, no sound, at a model's
+size and rate; `pass=depth`, `ids`, `clay`, `cue`; `{x.kpb2}`: Posterior v2 packets, `[policy=<mode>] [preserve=<precision>]`),
 `generate model=<name> prompt="…" [guide=|guide_<name>=|first=|last=|ref=<file>[@first|@last|@<n>f|@<s>s]]
 [signal=<clip>] [moves=<clip>] [cast=<name>] [style=<name>] [seconds=<n>] [size=WxH] [seed=<n>] [out={name}]`, or `join {part} … {name}`. `cast=`/`style=` name
 one of `look`'s `cast`/`styles`. A guide says where, the prompts what (a clip's too), and a signal when: a `gen=signal@1`
@@ -134,7 +139,7 @@ One operation per line, in order, all or none. Full grammar & docs: `kerf://refe
 - Positions: timecode (`01:00:04:12`), offset (`96f`, `4.5s`), or anchor (`end`, `c3.start`, `c3.end`, `beat1`, `c3@00:12:04:10`) + optional `±delta`.
 - Keyframes: `{0f:0 12f:1:ease}` (`linear|hold|ease-in|ease-out|ease|x1,y1,x2,y2`); expr `(t*90)` with math + `audio/bass/mid/high/onset(A1[,dt])`.
 - 3D/4D: `three_d=true z=0.5 rotate_y=30` under `gen=camera@1` and `gen=light@1`; `parent=c1`; `retime=flow|blend`; macros `let`, `for`, `grid`, `pills`.
-- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove`, `bus add|set|remove`, `bus fx`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `world set|remove`, `step`.
+- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove|fx|send`, `bus add|set|remove|fx|send`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `tempo`, `warp`, `world set|remove`, `step`.
 "#;
 
 /// Compact Turn-0 language reference for agents: keeps the edit script summary,

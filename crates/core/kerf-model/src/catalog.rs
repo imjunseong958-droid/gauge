@@ -1648,8 +1648,8 @@ fn builtin_catalog() -> Catalog {
                 .doc("How far back it goes."),
         )
         .param(P::color("color", Rgba::WHITE))
-        .param(P::file("file", &["glb", "gltf"]).doc(
-            "A glTF file's mesh in place of `kind`: `height` tall, a color a part, or its own colors, unlit.",
+        .param(P::file("file", &["glb", "gltf", "usda", "kvdb"]).doc(
+            "A `.glb`/`.gltf` mesh, OpenUSD `.usda` scene, or `.kvdb` sparse volume in place of `kind`: `height` tall, a color a part, or its own colors, unlit.",
         ))
         .param(P::text("animation", "").doc(
             "One of the file's animations, by name or number from 0.",

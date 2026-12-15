@@ -16,7 +16,9 @@ use collisions::rename_collisions;
 use elements::{place, written, Flat, Placed, Written};
 use kerf_lang::{parse_document, print_document, PrintOptions};
 use kerf_model::{Catalog, Diagnostic, Id, Project};
-use repairs::{repair_follows, repair_transitions, restore, separate_overlaps};
+use repairs::{
+    repair_buses_and_audio, repair_follows, repair_transitions, restore, separate_overlaps,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use three_way::{
@@ -160,6 +162,7 @@ pub fn merge_projects(
     }
     separate_overlaps(&mut project, &o, &track_ids, &mut conflicts);
     repair_transitions(&mut project, &o, catalog, &mut conflicts);
+    repair_buses_and_audio(&mut project, [ours, &renamed_theirs], &mut conflicts);
     worlds::merge_worlds(&mut project, [base, ours, &renamed_theirs], &mut conflicts);
     let live: HashSet<&Id> = project.ids().collect();
     let retired = [base, ours, theirs]

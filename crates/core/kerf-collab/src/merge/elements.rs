@@ -350,22 +350,56 @@ fn named<'a>(
     })
 }
 
+/// The markers a parameter map's `Time` parameters land on.
+pub(super) fn param_landings<'a>(
+    catalog: &'a Catalog,
+    fx: &Id,
+    params: &'a Params,
+) -> impl Iterator<Item = Id> + 'a + use<'a> {
+    named(params_of(catalog, fx), params, |ty| *ty == ParamType::Time)
+}
+
 /// The markers an effect's times land on.
 pub(super) fn landings<'a>(
     catalog: &'a Catalog,
     effect: &'a Effect,
 ) -> impl Iterator<Item = Id> + 'a {
-    let defs = params_of(catalog, &effect.fx);
-    named(defs, &effect.params, |ty| *ty == ParamType::Time)
+    param_landings(catalog, &effect.fx, &effect.params)
 }
 
-/// The tracks of its sequence that a clip's effects and generator read.
+/// Sound track ids referenced inside audio-reactive [`Param::Expr`] values in `params`.
+pub(super) fn expr_track_reads(params: &Params) -> Vec<Id> {
+    let mut raw = Vec::new();
+    for param in params.values() {
+        param.audio_tracks(&mut raw);
+    }
+    raw.into_iter().filter_map(|t| Id::new(&t).ok()).collect()
+}
+
+/// Sound track ids referenced inside a single parameter's audio-reactive expression.
+pub(super) fn param_expr_reads(param: &Param) -> Vec<Id> {
+    let mut raw = Vec::new();
+    param.audio_tracks(&mut raw);
+    raw.into_iter().filter_map(|t| Id::new(&t).ok()).collect()
+}
+
+/// The tracks of its sequence that a clip's properties, masks, effects, and generator read.
 pub(super) fn clip_reads<'a>(
     catalog: &'a Catalog,
     clip: &'a Clip,
 ) -> impl Iterator<Item = Id> + 'a {
+    let mut exprs = expr_track_reads(&clip.props);
+    for mask in &clip.masks {
+        exprs.extend(expr_track_reads(&mask.params));
+    }
+    for effect in &clip.effects {
+        exprs.extend(expr_track_reads(&effect.params));
+    }
     let generator = match &clip.content {
-        Content::Generator { fx, params, .. } => Some((fx, params)),
+        Content::Generator { fx, params, .. } => {
+            exprs.extend(expr_track_reads(params));
+            Some((fx, params))
+        }
         _ => None,
     };
     clip.effects
@@ -373,6 +407,49 @@ pub(super) fn clip_reads<'a>(
         .map(|effect| (&effect.fx, &effect.params))
         .chain(generator)
         .flat_map(|(fx, params)| track_reads(catalog, fx, params))
+        .chain(exprs)
+}
+
+/// The tracks of its sequence read by a track's own mix params, sends, and insert effects.
+pub(super) fn track_extra_reads(catalog: &Catalog, track: &Track) -> Vec<Id> {
+    let mut out = expr_track_reads(&track.params);
+    for send in &track.sends {
+        out.extend(param_expr_reads(&send.level));
+    }
+    for effect in &track.effects {
+        out.extend(expr_track_reads(&effect.params));
+        out.extend(track_reads(catalog, &effect.fx, &effect.params));
+    }
+    out
+}
+
+/// The tracks of its sequence read by a bus's params, sends, and insert effects.
+pub(super) fn bus_reads(catalog: &Catalog, bus: &kerf_model::Bus) -> Vec<Id> {
+    let mut out = expr_track_reads(&bus.params);
+    for send in &bus.sends {
+        out.extend(param_expr_reads(&send.level));
+    }
+    for effect in &bus.effects {
+        out.extend(expr_track_reads(&effect.params));
+        out.extend(track_reads(catalog, &effect.fx, &effect.params));
+    }
+    out
+}
+
+/// Optional clip id referenced by an `audio.world_mic` effect's `emitter` parameter.
+pub(super) fn world_mic_emitter(effect: &Effect) -> Option<Id> {
+    if effect.fx != "audio.world_mic" {
+        return None;
+    }
+    match effect.params.get("emitter") {
+        Some(Param::Static(Value::Text(text))) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty())
+                .then(|| Id::new(trimmed).ok())
+                .flatten()
+        }
+        _ => None,
+    }
 }
 
 /// The tracks an effect, generator, or transition reads.

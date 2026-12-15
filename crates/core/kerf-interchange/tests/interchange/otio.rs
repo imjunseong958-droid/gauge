@@ -631,3 +631,46 @@ fn the_bridge_reads_what_is_written_here_and_writes_what_is_read_here() {
     here.sort();
     assert_eq!(codes(&answer["report"]["issues"]), here);
 }
+
+#[test]
+fn otio_export_reports_losses_for_warp_tempo_world_solo_and_track_mix() {
+    let doc = r#"kerf 1
+project name="LossCheck"
+
+media m1 path="/media/a.mov" rate=24 dur=00:01:00:00 video=1920x1080 audio=2ch@48000
+
+sequence s1 name="Main" rate=24 size=1920x1080 audio=48000
+  bus B1 gain=-2
+  world fps=24 seconds=2
+  warp knots={0f->0f 24f->12f@smoothstep}
+  tempo bpm=124
+  track V1 video
+    clip c1 media=m1 src=0f at=0f dur=24f
+  track A1 audio solo=true gain=-3
+    fx audio.kernel@1 code="vec2(left, right)"
+    send B1 level=-6 pre=true
+    clip a1 media=m1 src=0f at=0f dur=24f
+"#;
+    let proj = project(doc);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("loss.otio");
+    let written = export(&proj, None, &path, Format::Otio).unwrap();
+    let codes: Vec<&str> = written
+        .report
+        .losses
+        .iter()
+        .map(|i| i.code.as_str())
+        .collect();
+    for expected in [
+        "warp_not_exported",
+        "tempo_not_exported",
+        "world_not_exported",
+        "solo_not_exported",
+        "mix_not_exported",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "missing `{expected}` in {codes:?}"
+        );
+    }
+}

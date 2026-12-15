@@ -247,6 +247,24 @@ pub struct ViewBus {
     pub effects: Vec<ViewEffect>,
 }
 
+/// One knot of a non-linear [`ViewWarp`] mapping observer time to world time (seconds).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewWarpKnot {
+    pub obs: f64,
+    pub world: f64,
+    pub interp: String,
+}
+
+/// Non-linear observer-to-world time warp on a [`ViewSequence`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewWarp {
+    pub knots: Vec<ViewWarpKnot>,
+    pub before_rate: f64,
+    pub after_rate: f64,
+}
+
 /// A sequence of the project.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -269,6 +287,9 @@ pub struct ViewSequence {
     /// Musical tempo clock aligning beats to exact sequence time; absent when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tempo: Option<ViewTempo>,
+    /// Observer-to-world time warp (`warp`); absent when unset or identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warp: Option<ViewWarp>,
 }
 
 /// What a track holds.

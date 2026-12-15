@@ -127,6 +127,7 @@ pub use conversations::Request as ConversationsRequest;
 pub use event::{Event, InteractionKind, InteractionMarker, Snapshot};
 pub use kerf_collab::git::Tools as GitTools;
 pub use kerf_collab::scaffold::Created as CreatedProject;
+pub use kerf_model::Pass;
 pub use kerf_playback::drawing_settled;
 pub use kerf_protocol::permissions::Mode;
 pub use kerf_providers::server::SERVE_MCP;

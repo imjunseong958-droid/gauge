@@ -5,12 +5,13 @@
 use crate::{
     TimelineView, ViewBus, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline,
     ViewOutlineKey, ViewParam, ViewParamDef, ViewSend, ViewSequence, ViewSource, ViewSpeedKey,
-    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition,
+    ViewTake, ViewTempo, ViewTempoPoint, ViewTrack, ViewTrackKind, ViewTransition, ViewWarp,
+    ViewWarpKnot,
 };
 use kerf_model::{
     AudioSend, Bus, Catalog, Clip, Content, Domain, Effect, FxKind, Mask, MaskMode, MaskShape,
     Media, Param, ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, TempoSpec, Time,
-    Track, TrackKind, Value,
+    TimeWarp, Track, TrackKind, Value, WarpInterp,
 };
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
@@ -185,6 +186,51 @@ fn bus_view(catalog: &Catalog, rate: Rate, bus: &Bus) -> ViewBus {
     }
 }
 
+fn warp_view(warp: &TimeWarp) -> Option<ViewWarp> {
+    fn flatten(warp: &TimeWarp, out: &mut Vec<ViewWarpKnot>, before: &mut f64, after: &mut f64) {
+        match warp {
+            TimeWarp::Identity => {}
+            TimeWarp::Piecewise {
+                knots,
+                before_rate,
+                after_rate,
+            } => {
+                if out.is_empty() {
+                    *before = *before_rate;
+                }
+                *after = *after_rate;
+                for knot in knots {
+                    let interp = match knot.interp {
+                        WarpInterp::Linear => "linear",
+                        WarpInterp::Hold => "hold",
+                        WarpInterp::QuadEaseIn => "ease_in",
+                        WarpInterp::QuadEaseOut => "ease_out",
+                        WarpInterp::Smoothstep => "smoothstep",
+                    };
+                    out.push(ViewWarpKnot {
+                        obs: knot.obs.seconds(),
+                        world: knot.world.seconds(),
+                        interp: interp.to_owned(),
+                    });
+                }
+            }
+            TimeWarp::Composed { inner, outer } => {
+                flatten(inner, out, before, after);
+                flatten(outer, out, before, after);
+            }
+        }
+    }
+    let mut knots = Vec::new();
+    let mut before_rate = 1.0;
+    let mut after_rate = 1.0;
+    flatten(warp, &mut knots, &mut before_rate, &mut after_rate);
+    (!knots.is_empty()).then_some(ViewWarp {
+        knots,
+        before_rate,
+        after_rate,
+    })
+}
+
 fn sequence_view(sequence: &Sequence) -> ViewSequence {
     ViewSequence {
         id: sequence.id.as_str().to_owned(),
@@ -198,6 +244,7 @@ fn sequence_view(sequence: &Sequence) -> ViewSequence {
         color: sequence.color.id().to_owned(),
         metres: sequence.metres,
         tempo: sequence.tempo.as_ref().map(tempo_view),
+        warp: sequence.warp.as_ref().and_then(warp_view),
     }
 }
 

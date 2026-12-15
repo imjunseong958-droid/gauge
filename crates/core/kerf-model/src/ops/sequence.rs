@@ -1,14 +1,72 @@
 //! Edits to sequences and what they hold besides clips: their tracks, buses, and markers.
 
 use super::{
-    fail, BusChange, BusFx, Editor, MarkerChange, Outcome, SequenceChange, TrackChange,
-    TrackRoleChange,
+    fail, BusChange, BusFx, Editor, MarkerChange, Outcome, SendChange, SendTarget, SequenceChange,
+    TrackChange, TrackRoleChange,
 };
 use crate::diag::Diagnostic;
 use crate::id::Id;
-use crate::model::{Bus, Content, Marker, MarkerColor, Sequence, Track, TrackKind};
+use crate::model::{
+    AudioSend, Bus, Content, Effect, Marker, MarkerColor, Sequence, Track, TrackKind,
+};
 use crate::time::Time;
 use crate::world::World;
+
+/// Apply a [`BusFx`] mutation to any channel's effect stack (shared by buses and audio tracks).
+fn apply_fx_change(
+    effects: &mut Vec<Effect>,
+    owner: &Id,
+    code: &'static str,
+    change: &BusFx,
+) -> Outcome {
+    let missing = |index: &usize| fail(code, format!("`{owner}` has no effect {}", index + 1));
+    match change {
+        BusFx::Add { effect, index } => {
+            let index = index.unwrap_or(effects.len()).min(effects.len());
+            effects.insert(index, effect.clone());
+        }
+        BusFx::Set {
+            index,
+            enabled,
+            params,
+        } => {
+            let effect = effects.get_mut(*index).ok_or_else(|| missing(index))?;
+            effect.enabled = enabled.unwrap_or(effect.enabled);
+            for (name, value) in params {
+                match value {
+                    Some(value) => effect.params.insert(name.clone(), value.clone()),
+                    None => effect.params.remove(name),
+                };
+            }
+        }
+        BusFx::Remove { index } => {
+            if *index >= effects.len() {
+                return Err(missing(index));
+            }
+            effects.remove(*index);
+        }
+    }
+    Ok(())
+}
+
+/// Apply a [`SendChange`] mutation to a track's or bus's auxiliary send list.
+fn apply_send_change(sends: &mut Vec<AudioSend>, change: &SendChange) {
+    match change {
+        SendChange::Set(send) => {
+            if let Some(existing) = sends.iter_mut().find(|s| s.to == send.to) {
+                *existing = send.clone();
+            } else {
+                sends.push(send.clone());
+            }
+        }
+        SendChange::Remove(to) => {
+            sends.retain(|s| s.to != *to);
+        }
+        SendChange::Clear => {
+            sends.clear();
+        }
+    }
+}
 
 /// A role as a track keeps it ([`crate::model::track_role`]).
 fn track_role(role: Option<&str>) -> Outcome<Option<String>> {
@@ -78,6 +136,12 @@ impl Editor<'_> {
             target.drop_frame = drop_frame;
         }
         target.metres = change.metres.unwrap_or(target.metres);
+        if let Some(tempo) = &change.tempo {
+            target.tempo.clone_from(tempo);
+        }
+        if let Some(warp) = &change.warp {
+            target.warp.clone_from(warp);
+        }
         Ok(())
     }
 
@@ -190,37 +254,31 @@ impl Editor<'_> {
     pub(super) fn bus_fx(&mut self, sequence: &Id, bus: &Id, change: &BusFx) -> Outcome {
         let at = self.bus_at(sequence, bus)?;
         let found = &mut self.project.sequences[at.0].buses[at.1];
-        let missing =
-            |index: &usize| fail("bus.effect", format!("`{bus}` has no effect {}", index + 1));
-        match change {
-            BusFx::Add { effect, index } => {
-                let index = index
-                    .unwrap_or(found.effects.len())
-                    .min(found.effects.len());
-                found.effects.insert(index, effect.clone());
+        apply_fx_change(&mut found.effects, bus, "bus.effect", change)
+    }
+
+    pub(super) fn track_fx(&mut self, sequence: &Id, track: &Id, change: &BusFx) -> Outcome {
+        let s = self.sequence(sequence)?;
+        let t = self.track(s, track)?;
+        let found = &mut self.project.sequences[s].tracks[t];
+        apply_fx_change(&mut found.effects, track, "track.effect", change)
+    }
+
+    pub(super) fn set_send(
+        &mut self,
+        sequence: &Id,
+        target: &SendTarget,
+        change: &SendChange,
+    ) -> Outcome {
+        match target {
+            SendTarget::Track(track) => {
+                let s = self.sequence(sequence)?;
+                let t = self.track(s, track)?;
+                apply_send_change(&mut self.project.sequences[s].tracks[t].sends, change);
             }
-            BusFx::Set {
-                index,
-                enabled,
-                params,
-            } => {
-                let effect = found
-                    .effects
-                    .get_mut(*index)
-                    .ok_or_else(|| missing(index))?;
-                effect.enabled = enabled.unwrap_or(effect.enabled);
-                for (name, value) in params {
-                    match value {
-                        Some(value) => effect.params.insert(name.clone(), value.clone()),
-                        None => effect.params.remove(name),
-                    };
-                }
-            }
-            BusFx::Remove { index } => {
-                if *index >= found.effects.len() {
-                    return Err(missing(index));
-                }
-                found.effects.remove(*index);
+            SendTarget::Bus(bus) => {
+                let at = self.bus_at(sequence, bus)?;
+                apply_send_change(&mut self.project.sequences[at.0].buses[at.1].sends, change);
             }
         }
         Ok(())
@@ -270,8 +328,15 @@ impl Editor<'_> {
         track.enabled = change.enabled.unwrap_or(track.enabled);
         track.locked = change.locked.unwrap_or(track.locked);
         track.muted = change.muted.unwrap_or(track.muted);
+        track.solo = change.solo.unwrap_or(track.solo);
         if let Some(bus) = &change.bus {
             track.bus.clone_from(bus);
+        }
+        for (name, value) in &change.params {
+            match value {
+                Some(value) => track.params.insert(name.clone(), value.clone()),
+                None => track.params.remove(name),
+            };
         }
         Ok(())
     }

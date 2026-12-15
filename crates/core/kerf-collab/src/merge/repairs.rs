@@ -3,7 +3,10 @@
 //! overlap move to a free track, and transitions follow their clips or go.
 
 use super::collisions::prefix;
-use super::elements::{clip_reads, landings, track_reads, Flat, Placed};
+use super::elements::{
+    bus_reads, clip_reads, expr_track_reads, landings, param_landings, track_extra_reads,
+    track_reads, world_mic_emitter, Flat, Placed,
+};
 use super::Conflict;
 use kerf_model::{Catalog, Clip, Content, Id, IdGen, Project, Track, Transition};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -45,6 +48,12 @@ fn restore_used(
             Content::Sequence { sequence, .. } => Some(sequence.clone()),
             _ => None,
         })
+        .chain(flat.media.iter().flat_map(|(_, media)| {
+            media.steps.iter().filter_map(|step| match step {
+                kerf_model::making::Step::Render { sequence, .. } => Id::new(sequence).ok(),
+                _ => None,
+            })
+        }))
         .filter(|id| !merged_sequences.contains(id))
         .collect();
     for id in nested {
@@ -67,7 +76,20 @@ fn restore_used(
         .chain(flat.transitions.iter().flat_map(|(_, placed)| {
             let transition = &placed.item;
             track_reads(catalog, &transition.fx, &transition.params)
+                .chain(expr_track_reads(&transition.params))
                 .map(move |track| (placed.sequence.clone(), track))
+        }))
+        .chain(flat.tracks.iter().flat_map(|((sequence, _), track)| {
+            track_extra_reads(catalog, track)
+                .into_iter()
+                .map(move |read_track| (sequence.clone(), read_track))
+        }))
+        .chain(flat.sequences.iter().flat_map(|(sequence, seq)| {
+            seq.buses.iter().flat_map(move |bus| {
+                bus_reads(catalog, bus)
+                    .into_iter()
+                    .map(move |read_track| (sequence.clone(), read_track))
+            })
         }))
         .filter(|key| !merged_tracks.contains(key))
         .collect();
@@ -81,6 +103,37 @@ fn restore_used(
             conflicts,
         );
         restored |= put_back_contents(flat, [ours, theirs], &key.0, Some(&key.1));
+    }
+    let emitter_clips: BTreeSet<Id> = flat
+        .clips
+        .iter()
+        .flat_map(|(_, placed)| placed.item.effects.iter().filter_map(world_mic_emitter))
+        .chain(
+            flat.tracks
+                .iter()
+                .flat_map(|(_, track)| track.effects.iter().filter_map(world_mic_emitter)),
+        )
+        .chain(flat.sequences.iter().flat_map(|(_, seq)| {
+            seq.buses
+                .iter()
+                .flat_map(|bus| bus.effects.iter().filter_map(world_mic_emitter))
+        }))
+        .collect();
+    for id in emitter_clips {
+        let path = || {
+            ours.clips
+                .iter()
+                .chain(&theirs.clips)
+                .find(|(cid, _)| cid == &id)
+                .map_or_else(|| format!("clip {id}"), |(_, p)| Placed::path(&id, p))
+        };
+        restored |= bring_back(
+            &mut flat.clips,
+            [&ours.clips, &theirs.clips],
+            &id,
+            path,
+            conflicts,
+        );
     }
     let sequences: BTreeSet<Id> = flat
         .tracks
@@ -128,6 +181,11 @@ fn restore_used(
             Content::Media { media, .. } => Some(media.clone()),
             _ => None,
         })
+        .chain(
+            flat.media
+                .iter()
+                .filter_map(|(_, media)| media.sync.as_ref().map(|sync| sync.with.clone())),
+        )
         .collect();
     for id in media {
         let path = || format!("media {id}");
@@ -143,13 +201,35 @@ fn restore_used(
         .clips
         .iter()
         .flat_map(|(_, placed)| {
+            let gen_markers = match &placed.item.content {
+                Content::Generator { fx, params, .. } => {
+                    param_landings(catalog, fx, params).collect::<Vec<_>>()
+                }
+                _ => Vec::new(),
+            };
             placed
                 .item
                 .effects
                 .iter()
                 .flat_map(move |effect| landings(catalog, effect))
+                .chain(gen_markers)
                 .map(move |marker| (placed.sequence.clone(), marker))
         })
+        .chain(flat.tracks.iter().flat_map(|((sequence, _), track)| {
+            track
+                .effects
+                .iter()
+                .flat_map(move |effect| landings(catalog, effect))
+                .map(move |marker| (sequence.clone(), marker))
+        }))
+        .chain(flat.sequences.iter().flat_map(|(sequence, seq)| {
+            seq.buses.iter().flat_map(move |bus| {
+                bus.effects
+                    .iter()
+                    .flat_map(move |effect| landings(catalog, effect))
+                    .map(move |marker| (sequence.clone(), marker))
+            })
+        }))
         .collect();
     for key in markers {
         let path = || format!("{}/marker {}", key.0, key.1);
@@ -559,6 +639,159 @@ pub(super) fn repair_transitions(
         }
         if conflicts.len() == before {
             return;
+        }
+    }
+}
+
+/// Restore any mixing bus removed on one side while the merged tracks or buses still route to it,
+/// clear any remaining dangling bus/send targets, and clear any dangling `audio.world_mic`
+/// `emitter` clip references.
+pub(super) fn repair_buses_and_audio(
+    project: &mut Project,
+    [ours, theirs]: [&Project; 2],
+    conflicts: &mut Vec<Conflict>,
+) {
+    for sequence in &mut project.sequences {
+        let ours_seq = ours.sequence(sequence.id.as_str());
+        let theirs_seq = theirs.sequence(sequence.id.as_str());
+        // Fixed-point restore of buses still named by tracks or other buses.
+        loop {
+            let have: HashSet<Id> = sequence.buses.iter().map(|b| b.id.clone()).collect();
+            let mut needed: BTreeSet<Id> = BTreeSet::new();
+            for track in &sequence.tracks {
+                if let Some(bus) = &track.bus
+                    && !have.contains(bus)
+                {
+                    needed.insert(bus.clone());
+                }
+                for send in &track.sends {
+                    if !have.contains(&send.to) {
+                        needed.insert(send.to.clone());
+                    }
+                }
+            }
+            for bus in &sequence.buses {
+                if let Some(to) = &bus.to
+                    && !have.contains(to)
+                {
+                    needed.insert(to.clone());
+                }
+                for send in &bus.sends {
+                    if !have.contains(&send.to) {
+                        needed.insert(send.to.clone());
+                    }
+                }
+            }
+            let mut restored_any = false;
+            for missing_id in needed {
+                let candidate = ours_seq
+                    .and_then(|s| s.bus(missing_id.as_str()))
+                    .map(|b| (b.clone(), "removed there, used here; restored", "ours"))
+                    .or_else(|| {
+                        theirs_seq
+                            .and_then(|s| s.bus(missing_id.as_str()))
+                            .map(|b| (b.clone(), "removed here, used there; restored", "theirs"))
+                    });
+                if let Some((bus, what, kept)) = candidate {
+                    sequence.buses.push(bus);
+                    conflicts.push(Conflict {
+                        path: format!("{}/bus {missing_id}", sequence.id),
+                        what: what.to_owned(),
+                        kept,
+                    });
+                    restored_any = true;
+                }
+            }
+            if !restored_any {
+                break;
+            }
+        }
+
+        // Clear any still-dangling bus targets / sends that neither side has.
+        let have: HashSet<Id> = sequence.buses.iter().map(|b| b.id.clone()).collect();
+        for track in &mut sequence.tracks {
+            if let Some(bus) = track.bus.clone()
+                && !have.contains(&bus)
+            {
+                track.bus = None;
+                conflicts.push(Conflict {
+                    path: format!("{}/{}", sequence.id, track.id),
+                    what: format!("bus {bus} is gone; routed to mix"),
+                    kept: "ours",
+                });
+            }
+            track.sends.retain(|send| {
+                if have.contains(&send.to) {
+                    true
+                } else {
+                    conflicts.push(Conflict {
+                        path: format!("{}/{}", sequence.id, track.id),
+                        what: format!("send to missing bus {} removed", send.to),
+                        kept: "ours",
+                    });
+                    false
+                }
+            });
+        }
+        for bus in &mut sequence.buses {
+            if let Some(to) = bus.to.clone()
+                && !have.contains(&to)
+            {
+                bus.to = None;
+                conflicts.push(Conflict {
+                    path: format!("{}/bus {}", sequence.id, bus.id),
+                    what: format!("target bus {to} is gone; routed to mix"),
+                    kept: "ours",
+                });
+            }
+            let bid = bus.id.clone();
+            bus.sends.retain(|send| {
+                if have.contains(&send.to) {
+                    true
+                } else {
+                    conflicts.push(Conflict {
+                        path: format!("{}/bus {bid}", sequence.id),
+                        what: format!("send to missing bus {} removed", send.to),
+                        kept: "ours",
+                    });
+                    false
+                }
+            });
+        }
+
+        // Clear any dangling `audio.world_mic` `emitter` clip reference.
+        let clip_ids: HashSet<Id> = sequence
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+            .collect();
+        let mut clean_world_mic = |path: String, effects: &mut [kerf_model::Effect]| {
+            for effect in effects {
+                if let Some(emitter) = world_mic_emitter(effect)
+                    && !clip_ids.contains(&emitter)
+                {
+                    effect.params.remove("emitter");
+                    conflicts.push(Conflict {
+                        path: path.clone(),
+                        what: format!(
+                            "audio.world_mic emitter `{emitter}` is gone; cleared emitter binding"
+                        ),
+                        kept: "ours",
+                    });
+                }
+            }
+        };
+        for bus in &mut sequence.buses {
+            clean_world_mic(format!("{}/bus {}", sequence.id, bus.id), &mut bus.effects);
+        }
+        for track in &mut sequence.tracks {
+            clean_world_mic(format!("{}/{}", sequence.id, track.id), &mut track.effects);
+            for clip in &mut track.clips {
+                clean_world_mic(
+                    format!("{}/{}/{}", sequence.id, track.id, clip.id),
+                    &mut clip.effects,
+                );
+            }
         }
     }
 }

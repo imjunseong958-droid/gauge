@@ -438,10 +438,45 @@ pub(crate) fn sequence_losses(sequence: &Sequence, issues: &mut Vec<InterchangeI
             sequence.id.as_str(),
         ));
     }
-    if !sequence.buses.is_empty() || sequence.tracks.iter().any(|track| track.bus.is_some()) {
+    let has_track_mix = sequence.tracks.iter().any(|track| {
+        track.bus.is_some()
+            || !track.sends.is_empty()
+            || !track.params.is_empty()
+            || !track.effects.is_empty()
+    });
+    if !sequence.buses.is_empty() || has_track_mix {
         issues.push(lost(
             "mix_not_exported",
-            "the mix buses and what is on them were not exported".into(),
+            "the mix buses, track audio properties/effects, and auxiliary sends were not exported"
+                .into(),
+            sequence.id.as_str(),
+        ));
+    }
+    if sequence.tracks.iter().any(|track| track.solo) {
+        issues.push(lost(
+            "solo_not_exported",
+            "audio track solo switches were not exported".into(),
+            sequence.id.as_str(),
+        ));
+    }
+    if sequence.tempo.is_some() {
+        issues.push(lost(
+            "tempo_not_exported",
+            "the sequence's musical tempo map was not exported".into(),
+            sequence.id.as_str(),
+        ));
+    }
+    if sequence.warp.is_some() {
+        issues.push(lost(
+            "warp_not_exported",
+            "the sequence's non-linear time warp was not exported".into(),
+            sequence.id.as_str(),
+        ));
+    }
+    if sequence.world.is_some() {
+        issues.push(lost(
+            "world_not_exported",
+            "the sequence's 4D world block was not exported".into(),
             sequence.id.as_str(),
         ));
     }

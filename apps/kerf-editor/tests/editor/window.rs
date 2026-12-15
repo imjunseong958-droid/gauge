@@ -377,6 +377,7 @@ fn kerf_menu_input<'a>(
         menus,
         states,
         checked,
+        viewer_pass: kerf_bridge::Pass::Picture,
         zoom: 0.0,
         menu_bar,
         recent: &[],
@@ -700,6 +701,7 @@ fn premiere_menu_input<'a>(
         menus,
         states,
         checked,
+        viewer_pass: kerf_bridge::Pass::Normals,
         zoom: 0.5,
         menu_bar,
         recent: &[],
@@ -740,6 +742,7 @@ fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
             "Safe Zones",
             "Cue Pass",
             "Interactions",
+            "Viewer Pass",
             "Viewer Zoom",
             "Keyboard"
         ]
@@ -749,6 +752,27 @@ fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
     assert!(!find(&view.rows, "Preview").checked);
     assert!(find(&view.rows, "Safe Zones").checked);
     assert!(find(&view.rows, "Sidebar").key.is_some());
+    // Every canonical pass is offered, and the active one is ticked.
+    let pass_menu = find(&view.rows, "Viewer Pass");
+    let pass_words: Vec<&str> = pass_menu
+        .rows
+        .iter()
+        .map(|row| row.words.as_str())
+        .collect();
+    assert_eq!(
+        pass_words,
+        ["Picture", "Ids", "Depth", "Relative", "Normals", "Motion", "Clay", "Cue"]
+    );
+    let ticked_pass: Vec<&AppDoes> = pass_menu
+        .rows
+        .iter()
+        .filter(|row| row.checked)
+        .map(|row| &row.does)
+        .collect();
+    assert_eq!(
+        ticked_pass,
+        [&AppDoes::ViewerPass(kerf_bridge::Pass::Normals)]
+    );
     // The zoom in use and the keymap in use are ticked.
     let zoom = find(&view.rows, "Viewer Zoom");
     let ticked: Vec<&str> = zoom
@@ -772,6 +796,18 @@ fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
     );
     // With a menu bar the registry's menus are not repeated.
     assert!(!rows.iter().any(|row| row.words == "File"));
+}
+
+#[test]
+fn viewer_pass_prefs_honors_explicit_pass_and_legacy_cue_fallback() {
+    let mut prefs = kerf_editor::prefs::Prefs::default();
+    assert_eq!(prefs.effective_viewer_pass(), kerf_bridge::Pass::Picture);
+    prefs.cue_pass = true;
+    assert_eq!(prefs.effective_viewer_pass(), kerf_bridge::Pass::Cue);
+    prefs.viewer_pass = "depth".to_owned();
+    assert_eq!(prefs.effective_viewer_pass(), kerf_bridge::Pass::Depth);
+    prefs.viewer_pass = "picture".to_owned();
+    assert_eq!(prefs.effective_viewer_pass(), kerf_bridge::Pass::Picture);
 }
 
 #[test]

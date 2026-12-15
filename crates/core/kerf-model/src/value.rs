@@ -421,6 +421,13 @@ impl Param {
         }
     }
 
+    /// Rewrite sound track ids inside audio-reactive expressions in place.
+    pub fn rename_audio_tracks(&mut self, rename: &impl Fn(&str) -> Option<String>) {
+        if let Self::Expr(expression) = self {
+            expression.rename_audio_tracks(rename);
+        }
+    }
+
     /// Bind a precomputed sequence audio table onto this parameter if it is an audio-reactive
     /// expression.
     pub fn bind_audio(

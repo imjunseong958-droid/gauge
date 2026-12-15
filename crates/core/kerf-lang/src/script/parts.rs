@@ -13,8 +13,8 @@ use crate::text::{parse_fx_ref, parse_param, Clock, Fields};
 use kerf_model::time::parse_timecode;
 use kerf_model::world::EntityRole;
 use kerf_model::{
-    Clip, ClipChange, Content, Domain, Effect, Id, MarkerChange, Mask, Op, ParamDef, Params, Rate,
-    SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange,
+    Clip, ClipChange, Content, Domain, Effect, Id, MarkerChange, Mask, Op, Param, ParamDef, Params,
+    Rate, SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange, Value,
 };
 
 impl Script<'_, '_> {
@@ -198,6 +198,8 @@ impl Script<'_, '_> {
                                 parse_metres(t).map(Some)
                             }
                         })?,
+                        tempo: None,
+                        warp: None,
                     },
                 }
             }
@@ -210,13 +212,77 @@ impl Script<'_, '_> {
         Ok(vec![op])
     }
 
-    /// `bus add|set|remove <id> …` and `bus fx <id> add|set|remove …`.
+    /// `tempo bpm=120`, `tempo points={0:120 16:132}`, or `tempo remove`.
+    pub(super) fn tempo(&mut self, fields: Fields<'_>) -> Parsed {
+        let line = fields.line();
+        let s = self.current(line)?;
+        let sequence = self.project().sequences[s].id.clone();
+        let tempo = if matches!(
+            fields.positional().get(1),
+            Some(Arg {
+                value: Atom::Word(w),
+                ..
+            }) if w == "remove"
+        ) {
+            fields.finish(2)?;
+            None
+        } else {
+            Some(crate::doc::parse_tempo_fields(fields, line)?)
+        };
+        Ok(vec![Op::SetSequence {
+            sequence,
+            change: SequenceChange {
+                tempo: Some(tempo),
+                ..SequenceChange::default()
+            },
+        }])
+    }
+
+    /// `warp bullet_time …`, `warp rewind …`, `warp knots={…} [before=…] [after=…]`,
+    /// `warp compose …`, or `warp remove`.
+    pub(super) fn warp(&mut self, fields: Fields<'_>) -> Parsed {
+        let line = fields.line();
+        let s = self.current(line)?;
+        let seq = &self.project().sequences[s];
+        let sequence = seq.id.clone();
+        let clock = Clock::of_sequence(seq);
+        let first_word = match fields.positional().get(1) {
+            Some(Arg {
+                value: Atom::Word(w),
+                ..
+            }) => Some(w.as_str()),
+            _ => None,
+        };
+        let warp = match first_word {
+            Some("remove") => {
+                fields.finish(2)?;
+                None
+            }
+            Some("compose") => {
+                let next = crate::doc::parse_warp_fields(fields, line, &clock, 2)?;
+                Some(match &seq.warp {
+                    Some(existing) => existing.clone().then(next),
+                    None => next,
+                })
+            }
+            _ => Some(crate::doc::parse_warp_fields(fields, line, &clock, 1)?),
+        };
+        Ok(vec![Op::SetSequence {
+            sequence,
+            change: SequenceChange {
+                warp: Some(warp),
+                ..SequenceChange::default()
+            },
+        }])
+    }
+
+    /// `bus add|set|remove <id> …`, `bus fx <id> add|set|remove …`, and `bus send <id> set|remove|clear …`.
     pub(super) fn bus(&mut self, mut fields: Fields<'_>) -> Parsed {
         let line = fields.line();
         let s = self.current(line)?;
         let sequence = self.project().sequences[s].id.clone();
         let rate = self.project().sequences[s].rate;
-        let action = fields.word(1, "add, set, remove, or fx")?;
+        let action = fields.word(1, "add, set, remove, fx, or send")?;
         let id = fields.id(2, "a bus id")?;
         let defs = self.catalog.props(Domain::Audio);
         let take_to = |fields: &mut Fields<'_>| -> Parsed<Option<Option<Id>>> {
@@ -266,13 +332,29 @@ impl Script<'_, '_> {
                 fields.finish(3)?;
                 Ok(vec![Op::RemoveBus { sequence, bus: id }])
             }
-            "fx" => self.bus_fx(fields, sequence, id, rate),
-            other => Err(line.error(1, format!("bus {other}? use add, set, remove, or fx"))),
+            "fx" => self.channel_fx(fields, sequence, id, rate, true),
+            "send" => self.channel_send(
+                fields,
+                sequence,
+                kerf_model::SendTarget::Bus(id),
+                rate,
+                "bus",
+            ),
+            other => Err(line.error(1, format!("bus {other}? use add, set, remove, fx, or send"))),
         }
     }
 
-    fn bus_fx(&mut self, mut fields: Fields<'_>, sequence: Id, bus: Id, rate: Rate) -> Parsed {
+    /// Unified `<bus|track> fx <id> add|set|remove <target> …` parser.
+    fn channel_fx(
+        &mut self,
+        mut fields: Fields<'_>,
+        sequence: Id,
+        owner: Id,
+        rate: Rate,
+        is_bus: bool,
+    ) -> Parsed {
         let line = fields.line();
+        let kind_word = if is_bus { "bus" } else { "track" };
         let action = fields.word(3, "add, set, or remove")?;
         let target = fields.word(4, "an effect")?;
         let column = fields.positional()[4].column;
@@ -297,27 +379,34 @@ impl Script<'_, '_> {
                 }
             }
             "set" | "remove" => {
-                let found = self
-                    .project()
-                    .sequence(sequence.as_str())
-                    .and_then(|s| s.bus(bus.as_str()))
-                    .ok_or_else(|| line.error(1, format!("no bus `{bus}`")))?;
+                let effects = if is_bus {
+                    self.project()
+                        .sequence(sequence.as_str())
+                        .and_then(|s| s.bus(owner.as_str()))
+                        .map(|b| b.effects.as_slice())
+                        .ok_or_else(|| line.error(1, format!("no bus `{owner}`")))?
+                } else {
+                    self.project()
+                        .sequence(sequence.as_str())
+                        .and_then(|s| s.track(owner.as_str()))
+                        .map(|t| t.effects.as_slice())
+                        .ok_or_else(|| line.error(1, format!("no track `{owner}`")))?
+                };
                 let index = position_index(target)
                     .ok()
                     .or_else(|| {
-                        found
-                            .effects
+                        effects
                             .iter()
                             .position(|effect| effect.fx.as_str() == target)
                     })
-                    .filter(|index| *index < found.effects.len())
+                    .filter(|index| *index < effects.len())
                     .ok_or_else(|| {
-                        line.missing(column, format!("`{bus}` has no effect `{target}`"))
+                        line.missing(column, format!("`{owner}` has no effect `{target}`"))
                     })?;
                 if action == "remove" {
                     kerf_model::BusFx::Remove { index }
                 } else {
-                    let fx = found.effects[index].fx.clone();
+                    let fx = effects[index].fx.clone();
                     let def = self.catalog.fx(fx.as_str()).ok_or_else(|| {
                         line.error(column, kerf_model::catalog::unknown("effect", fx.as_str()))
                     })?;
@@ -340,12 +429,80 @@ impl Script<'_, '_> {
                     }
                 }
             }
-            other => return Err(line.error(1, format!("bus fx {other}? use add, set, or remove"))),
+            other => {
+                return Err(line.error(
+                    1,
+                    format!("{kind_word} fx {other}? use add, set, or remove"),
+                ))
+            }
         };
         fields.finish(5)?;
-        Ok(vec![Op::BusFx {
+        Ok(vec![if is_bus {
+            Op::BusFx {
+                sequence,
+                bus: owner,
+                change,
+            }
+        } else {
+            Op::TrackFx {
+                sequence,
+                track: owner,
+                change,
+            }
+        }])
+    }
+
+    /// Unified `<bus|track> send <id> set <to> [level=…] [pre=true|false] | remove <to> | clear`.
+    fn channel_send(
+        &mut self,
+        mut fields: Fields<'_>,
+        sequence: Id,
+        target: kerf_model::SendTarget,
+        rate: Rate,
+        kind_word: &str,
+    ) -> Parsed {
+        let line = fields.line();
+        let action = fields.word(3, "set, remove, or clear")?;
+        let change = match action {
+            "set" => {
+                let to = fields.id(4, "a destination bus id")?;
+                let pre_fader = fields.take_bool("pre")?.unwrap_or(false);
+                let level = if let Some(gain_def) = self.catalog.prop(Domain::Audio, "gain") {
+                    let mut single = vec![gain_def.clone()];
+                    single[0].name = "level".to_owned();
+                    let mut parsed = params(&mut fields, &single, &to, rate)?;
+                    parsed
+                        .remove("level")
+                        .unwrap_or_else(|| Param::Static(Value::Number(-12.0)))
+                } else {
+                    Param::Static(Value::Number(-12.0))
+                };
+                fields.finish(5)?;
+                kerf_model::SendChange::Set(kerf_model::AudioSend {
+                    to,
+                    level,
+                    pre_fader,
+                })
+            }
+            "remove" => {
+                let to = fields.id(4, "a destination bus id")?;
+                fields.finish(5)?;
+                kerf_model::SendChange::Remove(to)
+            }
+            "clear" => {
+                fields.finish(4)?;
+                kerf_model::SendChange::Clear
+            }
+            other => {
+                return Err(line.error(
+                    1,
+                    format!("{kind_word} send {other}? use set, remove, or clear"),
+                ))
+            }
+        };
+        Ok(vec![Op::SetSend {
             sequence,
-            bus,
+            target,
             change,
         }])
     }
@@ -354,8 +511,21 @@ impl Script<'_, '_> {
         let line = fields.line();
         let s = self.current(line)?;
         let sequence = self.project().sequences[s].id.clone();
-        let action = fields.word(1, "add, set, or remove")?;
+        let rate = self.project().sequences[s].rate;
+        let action = fields.word(1, "add, set, remove, fx, or send")?;
         let id = fields.id(2, "a track id")?;
+        if action == "fx" {
+            return self.channel_fx(fields, sequence, id, rate, false);
+        }
+        if action == "send" {
+            return self.channel_send(
+                fields,
+                sequence,
+                kerf_model::SendTarget::Track(id),
+                rate,
+                "track",
+            );
+        }
         let mut ops = Vec::new();
         let mut used = 3;
         match action {
@@ -396,21 +566,50 @@ impl Script<'_, '_> {
                 sequence: sequence.clone(),
                 track: id.clone(),
             }),
-            other => return Err(line.error(1, format!("track {other}? use add, set, or remove"))),
+            other => {
+                return Err(line.error(
+                    1,
+                    format!("track {other}? use add, set, remove, fx, or send"),
+                ))
+            }
         }
         if action != "remove" {
+            let name = fields
+                .take_text("name")?
+                .map(|n| (!n.is_empty()).then(|| n.to_owned()));
+            let enabled = fields.take_bool("enabled")?;
+            let locked = fields.take_bool("locked")?;
+            let muted = fields.take_bool("muted")?;
+            let solo = fields.take_bool("solo")?;
+            let bus = fields
+                .take_text("bus")?
+                .map(|bus| (!bus.is_empty()).then(|| Id::new(bus)).transpose())
+                .transpose()
+                .map_err(|_| line.error(1, "`bus=` names a bus"))?;
+            let role = TrackRoleChange {
+                role: take_role(&mut fields)?,
+                sync_locked: take_sync(&mut fields)?,
+            };
+            let mut param_changes = Vec::new();
+            if let Some(reset) = fields.take("reset") {
+                for property in fields.text(reset)?.split(',') {
+                    param_changes.push((property.to_owned(), None));
+                }
+            }
+            let defs = self.catalog.props(Domain::Audio);
+            param_changes.extend(
+                params(&mut fields, defs, &id, rate)?
+                    .into_iter()
+                    .map(|(k, v)| (k, Some(v))),
+            );
             let change = TrackChange {
-                name: fields
-                    .take_text("name")?
-                    .map(|n| (!n.is_empty()).then(|| n.to_owned())),
-                enabled: fields.take_bool("enabled")?,
-                locked: fields.take_bool("locked")?,
-                muted: fields.take_bool("muted")?,
-                bus: fields
-                    .take_text("bus")?
-                    .map(|bus| (!bus.is_empty()).then(|| Id::new(bus)).transpose())
-                    .transpose()
-                    .map_err(|_| line.error(1, "`bus=` names a bus"))?,
+                name,
+                enabled,
+                locked,
+                muted,
+                solo,
+                bus,
+                params: param_changes,
             };
             if change != TrackChange::default() {
                 ops.push(Op::SetTrack {
@@ -419,10 +618,6 @@ impl Script<'_, '_> {
                     change,
                 });
             }
-            let role = TrackRoleChange {
-                role: take_role(&mut fields)?,
-                sync_locked: take_sync(&mut fields)?,
-            };
             if role != TrackRoleChange::default() {
                 ops.push(Op::SetTrackRole {
                     sequence,

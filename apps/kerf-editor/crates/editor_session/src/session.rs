@@ -738,9 +738,10 @@ impl Session {
                     // The jobs kerfd has, this window's or another's, finished
                     // ones among them (the toolbar's Export).
                     self.send(Command::RenderQueue);
-                    if self.prefs.cue_pass {
+                    let pass = self.prefs.effective_viewer_pass();
+                    if pass != kerf_bridge::Pass::Picture {
                         self.send(Command::ViewerPass {
-                            pass: "cue".to_owned(),
+                            pass: pass.name().to_owned(),
                         });
                     }
                     if self.prefs.interactions_overlay {
@@ -1173,12 +1174,27 @@ impl Session {
         self.send(Command::Volume { value: effective })
     }
 
-    /// Switch the live viewer between the regular picture pass and the symbolic RGB `Pass::Cue`.
-    pub fn set_cue_pass(&mut self, on: bool) {
-        self.prefs.cue_pass = on;
+    /// The active live viewer render pass.
+    pub fn viewer_pass(&self) -> kerf_bridge::Pass {
+        self.prefs.effective_viewer_pass()
+    }
+
+    /// Switch the live viewer to any of the 8 canonical `kerf_bridge::Pass` modes.
+    pub fn set_viewer_pass(&mut self, pass: kerf_bridge::Pass) {
+        self.prefs.viewer_pass = pass.name().to_owned();
+        self.prefs.cue_pass = pass == kerf_bridge::Pass::Cue;
         self.save_prefs();
         self.send(Command::ViewerPass {
-            pass: if on { "cue" } else { "picture" }.to_owned(),
+            pass: pass.name().to_owned(),
+        });
+    }
+
+    /// Switch the live viewer between the regular picture pass and the symbolic RGB `Pass::Cue`.
+    pub fn set_cue_pass(&mut self, on: bool) {
+        self.set_viewer_pass(if on {
+            kerf_bridge::Pass::Cue
+        } else {
+            kerf_bridge::Pass::Picture
         });
     }
 

@@ -22,7 +22,7 @@ use kerf_geom::dec::CotangentOperator;
 use kerf_geom::geo::GeoTable;
 use kerf_interchange::usd::{write_usda, UsdMaterial, UsdMesh, UsdPrim, UsdStage};
 use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
-use kerf_kernel::wrangle::{apply_wrangle, wrangle_param_jacobian, WrangleTarget};
+use kerf_kernel::wrangle::{wrangle_param_jacobian, WrangleTarget};
 use kerf_media::error::{EngineError, Result};
 use kerf_oracle::{
     solve_implicit_adjoint, AdjointConfig, EnergyEvaluation, OptimizeConfig, OracleContext,
@@ -405,7 +405,7 @@ impl WrangleInverseEnergy<'_> {
         theta: &[f64],
     ) -> std::result::Result<(GeoTable, Vec<[f64; 3]>), String> {
         let uniforms = self.uniforms_from_theta(theta);
-        let deformed = apply_wrangle(
+        let deformed = crate::geo_graph::apply_wrangle_accelerated(
             self.base_geo,
             self.program,
             &uniforms,

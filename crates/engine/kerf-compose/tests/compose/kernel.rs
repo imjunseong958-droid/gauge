@@ -1351,3 +1351,190 @@ sequence main rate=24 size=160x90 audio=48000
     assert!(entities.contains(&"A1"));
     assert!(entities.contains(&"s1"));
 }
+
+#[test]
+fn phase7_geograph_and_field_wrangle_gpu_auto_dispatch_matches_cpu_parity() {
+    use kerf_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+    use kerf_kernel::program::{CompiledProgram, FieldSamplePoint, ProgramUniforms, StageParams};
+    use kerf_kernel::wrangle::{apply_wrangle, WrangleTarget};
+    use kerf_sim::fluid::{FluidConfig, FluidGrid};
+    use kerf_world::geo_graph::{eval_geo_graph_with_context, GeoEvalContext};
+    use kerf_world::sim_graph::CompiledFieldKernel;
+    use std::time::Instant;
+
+    kerf_world::backend::register_sim_gpu_backend(kerf_compose::sim_gpu::wgpu_sim_backend());
+
+    // 1. Live GeoGraph Geometry Wrangle (fused_geometry) auto-dispatched through WgpuSimBackend.
+    let code = "let disp = sin(P.x * 3.0 + time) * p0 + curvature * p1 + (ptnum / numpt) * 0.05; \
+                vec4(P.x + N.x * disp, P.y + N.y * disp, P.z + N.z * disp, 1.0)";
+    let spec = GeoGraphSpec {
+        nodes: vec![
+            GeoNode {
+                id: "seed".to_owned(),
+                op: GeoOp::SeedSphere {
+                    radius: 1.0,
+                    subdivisions: 4, // 2,562 points
+                },
+            },
+            GeoNode {
+                id: "warp".to_owned(),
+                op: GeoOp::Wrangle {
+                    input: "seed".to_owned(),
+                    code: code.to_owned(),
+                    target: "P".to_owned(),
+                    group: None,
+                    time: 0.0,
+                    u: 0.0,
+                    params: [0.0; 8],
+                    recompute_normals: false,
+                },
+            },
+        ],
+        output: "warp".to_owned(),
+    };
+    let mut overrides = [None; 8];
+    overrides[0] = Some(0.18);
+    overrides[1] = Some(0.06);
+    let ctx = GeoEvalContext {
+        time: Some(1.25),
+        u: Some(0.5),
+        param_overrides: overrides,
+    };
+
+    // Warm pipeline cache once, then measure GPU-accelerated vs CPU evaluation.
+    let gpu_eval = eval_geo_graph_with_context(&spec, &ctx).expect("eval geograph via backend");
+    let t_gpu_geo = Instant::now();
+    let gpu_eval_warm = eval_geo_graph_with_context(&spec, &ctx).expect("warm eval geograph");
+    let dt_gpu_geo = t_gpu_geo.elapsed();
+    assert_eq!(gpu_eval.geo.positions, gpu_eval_warm.geo.positions);
+
+    let base_sphere = kerf_geom::sop::seed_sphere(1.0, 4).expect("seed_sphere");
+    let geo_prog = CompiledProgram::compile_geometry(code).expect("compile geometry");
+    let geo_u = ProgramUniforms {
+        time: 1.25,
+        progress: 0.5,
+        mix: 1.0,
+        stages: vec![StageParams {
+            p: [0.18, 0.06, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            c0: [1.0; 4],
+            c1: [1.0; 4],
+        }],
+        ..Default::default()
+    };
+    let t_cpu_geo = Instant::now();
+    let cpu_geo = apply_wrangle(
+        &base_sphere,
+        &geo_prog,
+        &geo_u,
+        &WrangleTarget::Position,
+        None,
+        false,
+    )
+    .expect("cpu wrangle");
+    let dt_cpu_geo = t_cpu_geo.elapsed();
+
+    assert_eq!(gpu_eval.geo.point_count(), cpu_geo.point_count());
+    let mut max_geo_diff = 0.0_f64;
+    for (a, b) in cpu_geo.positions.iter().zip(gpu_eval.geo.positions.iter()) {
+        for c in 0..3 {
+            assert!(b[c].is_finite());
+            max_geo_diff = max_geo_diff.max((a[c] - b[c]).abs());
+        }
+    }
+    assert!(
+        max_geo_diff < 1e-4,
+        "GeoGraph Geometry Wrangle GPU vs CPU parity failed: max_diff={max_geo_diff}"
+    );
+
+    // 2. Field Wrangle (fused_field) auto-dispatched through WgpuSimBackend on 13,824 fluid cells.
+    let field_code = "let swirl = sin(P.x * 2.0 + time) * p0; \
+                      vec4(-P.z * p1 + swirl, p2 + temperature * 0.001, P.x * p1, density * 0.01)";
+    let field_kernel = CompiledFieldKernel::compile(field_code).expect("compile field wrangle");
+    let field_shader = field_kernel.program().wgsl_cached();
+    assert_eq!(field_shader.entry_point, "fused_field");
+    let cl_field = kerf_gpu::written_for_opencl(&field_shader.wgsl)
+        .expect("fused_field WGSL must translate cleanly to OpenCL-C");
+    assert!(cl_field >= 1, "expected at least one OpenCL-C kernel");
+
+    let n_cells = 24 * 24 * 24; // 13,824 cells
+    let samples: Vec<FieldSamplePoint> = (0..n_cells)
+        .map(|i| {
+            let x = ((i % 24) as f32 - 12.0) * 0.1;
+            let y = (((i / 24) % 24) as f32 - 12.0) * 0.1;
+            let z = ((i / (24 * 24)) as f32 - 12.0) * 0.1;
+            FieldSamplePoint {
+                pos: [x, y, z],
+                vel: [0.1, -0.2, 0.05],
+                density: 0.5 + (i % 7) as f32 * 0.05,
+                temperature: 300.0 + (i % 11) as f32 * 5.0,
+                ptnum: i as f32,
+                numpt: n_cells as f32,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let params = [2.5, 1.2, 4.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let field_u = ProgramUniforms {
+        time: 0.75,
+        progress: 0.0,
+        mix: 1.0,
+        stages: vec![StageParams {
+            p: params,
+            c0: [1.0; 4],
+            c1: [0.0; 4],
+        }],
+        ..Default::default()
+    };
+
+    // Warm pipeline cache once, then measure GPU-dispatched batch vs CPU bytecode.
+    let _ = field_kernel.eval_batch(&samples, params, 0.75);
+    let t_gpu_field = Instant::now();
+    let gpu_field = field_kernel.eval_batch(&samples, params, 0.75);
+    let dt_gpu_field = t_gpu_field.elapsed();
+
+    let t_cpu_field = Instant::now();
+    let cpu_field = field_kernel.program().eval_field_slice(&samples, &field_u);
+    let dt_cpu_field = t_cpu_field.elapsed();
+
+    assert_eq!(gpu_field.len(), cpu_field.len());
+    let mut max_field_diff = 0.0_f32;
+    for (a, b) in cpu_field.iter().zip(gpu_field.iter()) {
+        for c in 0..4 {
+            assert!(b[c].is_finite());
+            max_field_diff = max_field_diff.max((a[c] - b[c]).abs());
+        }
+    }
+    assert!(
+        max_field_diff < 1e-4,
+        "Field Wrangle GPU vs CPU parity failed: max_diff={max_field_diff}"
+    );
+
+    // 3. FluidGrid::apply_field_force_batch integration through CompiledFieldKernel::apply_to_fluid.
+    let mut fluid = FluidGrid::new(FluidConfig {
+        dims: [8, 8, 8],
+        voxel_size: 0.1,
+        origin: [-0.4, 0.0, -0.4],
+        ..Default::default()
+    })
+    .expect("valid fluid grid");
+    field_kernel.apply_to_fluid(&mut fluid, params, 0.75, 1.0 / 24.0);
+    let stats = fluid.step(&[], 1.0 / 24.0);
+    assert!(
+        stats.max_speed > 0.05,
+        "GPU/CPU batched Field Wrangle must drive FluidGrid velocity, got max_speed={}",
+        stats.max_speed
+    );
+
+    eprintln!(
+        "[phase7-bench] gpu_present={} geo({} pts): auto={:?} cpu={:?} max_diff={:.2e} | field({} cells): auto={:?} cpu={:?} max_diff={:.2e}",
+        kerf_gpu::shared().is_some(),
+        cpu_geo.point_count(),
+        dt_gpu_geo,
+        dt_cpu_geo,
+        max_geo_diff,
+        n_cells,
+        dt_gpu_field,
+        dt_cpu_field,
+        max_field_diff,
+    );
+}

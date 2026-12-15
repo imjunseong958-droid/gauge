@@ -19,7 +19,10 @@ use kerf_interchange::usd::{
     write_usda, UsdCurves, UsdMaterial, UsdMesh, UsdPrim, UsdSkelAnimation, UsdSkelRoot,
     UsdSkeleton, UsdStage, UsdTransform, UsdVolume, UsdXform,
 };
-use kerf_kernel::program::{CompiledProgram, CpuScratch, FieldSamplePoint};
+use kerf_kernel::program::{
+    pack_field_points, CompiledProgram, FieldSamplePoint, ProgramUniforms, StageParams,
+    SURFACE_WORKGROUP_SIZE,
+};
 use kerf_media::error::{EngineError, Result};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
@@ -36,14 +39,18 @@ use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
 use kerf_sim::world::{Collider, RigidBody};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{sim_gpu_backend, VbdSurfaceRequest};
+use crate::backend::{sim_gpu_backend, PointWrangleRequest, VbdSurfaceRequest};
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
 
 /// Pre-compiled [`kerf_kernel::program::CompiledProgram`] in [`kerf_kernel::program::KernelDomain::Field`]
 /// shared across DOP solvers (`Mpm`, `SmokeFluid`) and closed-loop `SimEnv` worlds.
+///
+/// Dispatches batched [`FieldSamplePoint`] slices onto `kerf-gpu`'s cached `fused_field` WGSL
+/// compute pipeline via [`sim_gpu_backend`] when a GPU is available, falling back seamlessly to
+/// Rayon-parallel CPU bytecode evaluation (`eval_field_slice`).
 #[derive(Clone)]
-pub(crate) struct CompiledFieldKernel {
+pub struct CompiledFieldKernel {
     code: String,
     program: Arc<CompiledProgram>,
 }
@@ -57,7 +64,7 @@ impl std::fmt::Debug for CompiledFieldKernel {
 }
 
 impl CompiledFieldKernel {
-    pub(crate) fn compile(code: &str) -> Result<Self> {
+    pub fn compile(code: &str) -> Result<Self> {
         let program = CompiledProgram::compile_field(code)
             .map_err(|e| EngineError::msg(format!("compiling field_wrangle: {e}")))?;
         Ok(Self {
@@ -66,55 +73,89 @@ impl CompiledFieldKernel {
         })
     }
 
-    #[inline]
-    fn packed_uniforms(params: [f32; 8], time_sec: f32) -> [[f32; 4]; 6] {
-        [
-            [time_sec, 0.0, 0.0, 1.0],
-            [0.0; 4],
-            [params[0], params[1], params[2], params[3]],
-            [params[4], params[5], params[6], params[7]],
-            [1.0; 4],
-            [0.0; 4],
-        ]
+    /// Access the underlying compiled `KernelDomain::Field` program (e.g. for WGSL / CPU parity).
+    pub fn program(&self) -> &CompiledProgram {
+        &self.program
     }
 
     #[inline]
-    pub(crate) fn eval_point(
-        &self,
-        pt: &FieldSamplePoint,
-        packed: &[[f32; 4]; 6],
-        scratch: &mut CpuScratch,
-    ) -> [f32; 4] {
-        self.program.eval_field_packed(pt, packed, scratch)
+    fn uniforms(params: [f32; 8], time_sec: f32) -> ProgramUniforms {
+        ProgramUniforms {
+            time: time_sec,
+            progress: 0.0,
+            mix: 1.0,
+            stages: vec![StageParams {
+                p: params,
+                c0: [1.0; 4],
+                c1: [0.0; 4],
+            }],
+            ..Default::default()
+        }
     }
 
-    pub(crate) fn apply_to_mpm(
+    /// Evaluate `points` through `kerf-gpu`'s cached `fused_field` WGSL compute pipeline when
+    /// available, transparently falling back to Rayon CPU bytecode (`eval_field_slice`).
+    pub fn eval_batch(
         &self,
-        solver: &mut MpmSolver,
+        points: &[FieldSamplePoint],
         params: [f32; 8],
         time_sec: f32,
-        dt: f64,
-    ) {
-        let packed = Self::packed_uniforms(params, time_sec);
-        let mut scratch = CpuScratch::new();
+    ) -> Vec<[f32; 4]> {
+        if points.is_empty() {
+            return Vec::new();
+        }
+        let u = Self::uniforms(params, time_sec);
+        if let Some(backend) = sim_gpu_backend()
+            && backend.has_gpu()
+        {
+            let shader = self.program.wgsl_cached();
+            let packed_pts = pack_field_points(points);
+            let packed_u = u.pack_padded();
+            if let Some(out) = backend.eval_point_wrangle(
+                PointWrangleRequest {
+                    fingerprint: self.program.fingerprint(),
+                    wgsl: &shader.wgsl,
+                    entry_point: shader.entry_point,
+                    workgroup_size: SURFACE_WORKGROUP_SIZE,
+                },
+                &packed_u,
+                &packed_pts,
+                points.len(),
+            ) {
+                return out;
+            }
+        }
+        self.program.eval_field_slice(points, &u)
+    }
+
+    pub fn apply_to_mpm(&self, solver: &mut MpmSolver, params: [f32; 8], time_sec: f32, dt: f64) {
         let particles = solver.particles_mut();
+        if particles.is_empty() {
+            return;
+        }
         let total = particles.len().max(1) as f32;
-        for (i, p) in particles.iter_mut().enumerate() {
-            let rho = if p.vol0 > 0.0 {
-                (p.mass / p.vol0) as f32
-            } else {
-                1000.0
-            };
-            let pt = FieldSamplePoint {
-                pos: [p.pos[0] as f32, p.pos[1] as f32, p.pos[2] as f32],
-                vel: [p.vel[0] as f32, p.vel[1] as f32, p.vel[2] as f32],
-                density: rho,
-                temperature: 293.15,
-                ptnum: i as f32,
-                numpt: total,
-                ..Default::default()
-            };
-            let out = self.eval_point(&pt, &packed, &mut scratch);
+        let samples: Vec<FieldSamplePoint> = particles
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let rho = if p.vol0 > 0.0 {
+                    (p.mass / p.vol0) as f32
+                } else {
+                    1000.0
+                };
+                FieldSamplePoint {
+                    pos: [p.pos[0] as f32, p.pos[1] as f32, p.pos[2] as f32],
+                    vel: [p.vel[0] as f32, p.vel[1] as f32, p.vel[2] as f32],
+                    density: rho,
+                    temperature: 293.15,
+                    ptnum: i as f32,
+                    numpt: total,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let outputs = self.eval_batch(&samples, params, time_sec);
+        for (p, out) in particles.iter_mut().zip(outputs.iter()) {
             for axis in 0..3 {
                 if out[axis].is_finite() {
                     p.vel[axis] += f64::from(out[axis]) * dt;
@@ -123,40 +164,39 @@ impl CompiledFieldKernel {
         }
     }
 
-    pub(crate) fn apply_to_fluid(
-        &self,
-        grid: &mut FluidGrid,
-        params: [f32; 8],
-        time_sec: f32,
-        dt: f32,
-    ) {
-        let packed = Self::packed_uniforms(params, time_sec);
-        let mut scratch = CpuScratch::new();
-        grid.apply_field_force(dt, |pos, vel, density, temperature, idx, total| {
-            let pt = FieldSamplePoint {
-                pos,
-                vel,
-                density,
-                temperature,
-                ptnum: idx as f32,
-                numpt: total.max(1) as f32,
-                ..Default::default()
-            };
-            self.eval_point(&pt, &packed, &mut scratch)
+    pub fn apply_to_fluid(&self, grid: &mut FluidGrid, params: [f32; 8], time_sec: f32, dt: f32) {
+        grid.apply_field_force_batch(dt, |raw_cells| {
+            let total = raw_cells.len().max(1) as f32;
+            let samples: Vec<FieldSamplePoint> = raw_cells
+                .iter()
+                .enumerate()
+                .map(
+                    |(idx, &(pos, vel, density, temperature))| FieldSamplePoint {
+                        pos,
+                        vel,
+                        density,
+                        temperature,
+                        ptnum: idx as f32,
+                        numpt: total,
+                        ..Default::default()
+                    },
+                )
+                .collect();
+            self.eval_batch(&samples, params, time_sec)
         });
     }
 
-    pub(crate) fn apply_to_rigids(
+    pub fn apply_to_rigids(
         &self,
         bodies: &mut [RigidBody],
         params: [f32; 8],
         time_sec: f32,
         dt: f64,
     ) {
-        let packed = Self::packed_uniforms(params, time_sec);
-        let mut scratch = CpuScratch::new();
         let total = bodies.len().max(1) as f32;
-        for (i, body) in bodies.iter_mut().enumerate() {
+        let mut dynamic_indices = Vec::new();
+        let mut samples = Vec::new();
+        for (i, body) in bodies.iter().enumerate() {
             if !body.is_dynamic() {
                 continue;
             }
@@ -165,7 +205,8 @@ impl CompiledFieldKernel {
             } else {
                 0.0
             };
-            let pt = FieldSamplePoint {
+            dynamic_indices.push(i);
+            samples.push(FieldSamplePoint {
                 pos: [
                     body.pose.trans[0] as f32,
                     body.pose.trans[1] as f32,
@@ -181,8 +222,11 @@ impl CompiledFieldKernel {
                 ptnum: i as f32,
                 numpt: total,
                 ..Default::default()
-            };
-            let out = self.eval_point(&pt, &packed, &mut scratch);
+            });
+        }
+        let outputs = self.eval_batch(&samples, params, time_sec);
+        for (idx, out) in dynamic_indices.into_iter().zip(outputs.iter()) {
+            let body = &mut bodies[idx];
             for axis in 0..3 {
                 if out[axis].is_finite() {
                     body.twist.v[axis] += f64::from(out[axis]) * dt;

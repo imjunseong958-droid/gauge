@@ -659,6 +659,34 @@ impl SimGpuBackend for WgpuSimBackend {
     ) -> Option<()> {
         step_surface_vbd_gpu(spec, state, req)
     }
+
+    fn has_gpu(&self) -> bool {
+        kerf_gpu::shared().is_some()
+    }
+
+    fn eval_point_wrangle(
+        &self,
+        req: kerf_world::backend::PointWrangleRequest<'_>,
+        uniforms: &[[f32; 4]],
+        packed_points: &[[f32; 4]],
+        point_count: usize,
+    ) -> Option<Vec<[f32; 4]>> {
+        if point_count == 0 {
+            return Some(Vec::new());
+        }
+        let gpu = kerf_gpu::shared()?;
+        gpu.dispatch_cached_point_kernel(
+            kerf_gpu::PointKernelSpec {
+                fingerprint: req.fingerprint,
+                wgsl: req.wgsl,
+                entry_point: req.entry_point,
+                workgroup_size: req.workgroup_size,
+            },
+            uniforms,
+            packed_points,
+            point_count,
+        )
+    }
 }
 
 /// Construct the shared [`SimGpuBackend`] handle registered by `kerf-engine`.

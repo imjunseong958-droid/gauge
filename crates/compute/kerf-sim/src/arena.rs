@@ -919,9 +919,9 @@ impl WorldArena {
                 .kind_owner
                 .push([NodeKind::SimParticle as u32, 0, 0, pi as u32]);
         }
-        self.obs_out.impulses.clear();
+        self.obs_out.events.clear();
         self.obs_out
-            .impulses
+            .events
             .extend_from_slice(&state.contact_impulses);
         self.refresh_header(
             dt as f32,

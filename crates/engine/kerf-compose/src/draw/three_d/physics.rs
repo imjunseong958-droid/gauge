@@ -1323,7 +1323,7 @@ fn arena_impulses_to_foley(
             .get(primary)
             .filter(|b| b.inv_mass > 0.0)
             .map_or(1.0, |b| 1.0 / b.inv_mass);
-        let Ok(t) = Time::from_seconds(ev.time_sec.max(0.0)) else {
+        let Some(t) = Time::from_seconds(ev.time_sec.max(0.0)) else {
             continue;
         };
         // Map sequence Y-down into acoustic 3D space (Y-up).

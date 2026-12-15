@@ -841,11 +841,10 @@ pub fn probe(client: &PosteriorClient, options: &ProbeOptions) -> Result<ProbeRe
         .ok_or("the file came back with no hdr_linear_rgb")?;
     let frame_bytes = pixels * 6;
     let mut kept = 0;
-    for frame in 0..options.frames as usize {
+    for (frame, sent) in frames.iter().enumerate().take(options.frames as usize) {
         let made = rgb
             .get(frame * frame_bytes..(frame + 1) * frame_bytes)
             .ok_or("the file came back with fewer frames than it was sent")?;
-        let sent = &frames[frame];
         let aniso = sent
             .tensors
             .iter()

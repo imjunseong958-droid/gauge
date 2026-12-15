@@ -553,14 +553,14 @@ mod tests {
         // True planar Camera-Z is ~2.0 at BOTH center and off-axis pixels, whereas radial distance
         // at off-axis corner pixels is > 2.4.
         let mut dense = vec![0.0f32; 32 * 16 * 8];
-        for iz in 2..6 {
+        for iz in 3..5 {
             for iy in 2..14 {
                 for ix in 2..30 {
                     dense[ix + 32 * (iy + 16 * iz)] = 4.0;
                 }
             }
         }
-        let vol = SparseVolume::from_dense([32, 16, 8], [-3.2, -1.6, -0.4], 0.2, &dense, 0.0, 1e-3);
+        let vol = SparseVolume::from_dense([32, 16, 8], 0.2, [-3.2, -1.6, -0.8], &dense, 0.0, 1e-3);
         let cfg = VolumeRenderConfig {
             width: 33,
             height: 17,

@@ -1566,7 +1566,6 @@ impl SimEnv {
                     let color = match mpm.config().material {
                         MpmMaterial::Liquid { .. } => [0.22f32, 0.54, 0.86],
                         MpmMaterial::Snow { .. } => [0.92f32, 0.94, 0.97],
-                        MpmMaterial::Sand { .. } => [0.80f32, 0.68, 0.46],
                         MpmMaterial::NeoHookean { .. } => [0.82f32, 0.34, 0.48],
                     };
                     let mat = match mpm.config().material {
@@ -2262,7 +2261,7 @@ impl SimEnv {
     }
 
     fn world_to_canonical_for_entity(&self, entity_id: u32, p_world: [f64; 3]) -> [f64; 3] {
-        if entity_id >= 2 && entity_id < 1000 {
+        if (2..1000).contains(&entity_id) {
             let ji = (entity_id - 2) as usize;
             if let Some(pose) = self.articulation.link_poses().get(ji) {
                 return pose.inverse().apply_point(p_world);
@@ -2482,7 +2481,7 @@ impl VecSimEnv {
                                 env.step(act)
                             })
                             .collect();
-                        for (env, mpm) in self.envs.iter_mut().zip(mpm_batch.into_iter()) {
+                        for (env, mpm) in self.envs.iter_mut().zip(mpm_batch) {
                             if let Some(ref mut w) = env.multiphysics {
                                 w.mpm = Some(mpm);
                             }
@@ -2497,7 +2496,7 @@ impl VecSimEnv {
                     }
                 }
                 // Restore MPM solvers before falling back to standard coupled CPU/per-env stepping.
-                for (env, mpm) in self.envs.iter_mut().zip(mpm_batch.into_iter()) {
+                for (env, mpm) in self.envs.iter_mut().zip(mpm_batch) {
                     if let Some(ref mut w) = env.multiphysics {
                         w.mpm = Some(mpm);
                     }
@@ -3002,6 +3001,8 @@ fn look_at_yup(eye: [f64; 3], target: [f64; 3]) -> Se3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim_graph::MpmMaterialSpec;
+    use kerf_generate_api::kpb2::{self, Kind, Kpb2Manifest};
 
     const TEST_ARM_URDF: &str = r#"<?xml version="1.0"?>
 <robot name="policy_arm">
@@ -3450,23 +3451,22 @@ mod tests {
         spec.cameras[0].eye = [0.0, 0.7, 1.5];
         spec.cameras[0].target = [0.0, 0.5, 0.0];
         spec.mpm = Some(CoupledMpmSpec {
-            graph: crate::geo_graph::GeoGraphSpec {
-                nodes: vec![serde_json::from_value(serde_json::json!({
-                    "id": "b",
-                    "op": "seed_box",
-                    "size": [0.35, 0.35, 0.35],
-                    "divisions": [1, 1, 1]
-                }))
-                .unwrap()],
-                output: "b".into(),
-            },
+            graph: serde_json::from_value(serde_json::json!({
+                "nodes": [
+                    { "id": "b", "op": "seed_box", "size": [0.35, 0.35, 0.35], "divs": [1, 1, 1] },
+                    { "id": "t", "op": "transform", "input": "b", "translate": [0.0, 0.45, 0.0] }
+                ],
+                "output": "t"
+            }))
+            .unwrap(),
             material: MpmMaterialSpec::Liquid {
                 bulk_modulus: 1200.0,
+                gamma: 3.0,
                 viscosity: 0.05,
             },
             dims: [12, 12, 12],
             voxel_size: 0.08,
-            origin: [-0.48, 0.15, -0.48],
+            origin: [-0.48, 0.0, -0.48],
             particle_spacing: 0.07,
             density: 1000.0,
             initial_velocity: [0.0; 3],
@@ -3512,15 +3512,13 @@ mod tests {
 
         let bytes =
             encode_episode_kpb2(&aovs, env.spec.fps, 0, &env.sampled, &env.spec.diffusion).unwrap();
-        let parsed =
-            kerf_generate_api::kpb2::Container::parse(&bytes, kerf_generate_api::kpb2::Kind::File)
-                .expect("canonical KPB2 container parses cleanly");
+        let parsed = kpb2::Container::parse(&bytes, Kind::File)
+            .expect("canonical KPB2 container parses cleanly");
         assert!(
             parsed.tensor("canonical_xyz").is_some(),
             "canonical KPB2 must include required `canonical_xyz` tensor"
         );
-        let manifest: kerf_generate_api::kpb2::Kpb2Manifest =
-            serde_json::from_value(parsed.manifest.clone()).expect("valid Kpb2Manifest");
+        let manifest: Kpb2Manifest = parsed.manifest_as().expect("valid Kpb2Manifest");
         assert!(!manifest.stream_c[0].entities.is_empty());
         assert!(manifest.stream_c[0].audio_window.is_some());
     }

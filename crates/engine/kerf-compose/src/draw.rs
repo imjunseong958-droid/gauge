@@ -104,6 +104,43 @@ pub fn sequence_cloth_readings(
     Ok(plan.pictures()?.cloth_readings(clip, times))
 }
 
+/// Extract physics-synchronized 3D contact impulse [`kerf_audio::foley::FoleyEvent`]s directly
+/// from a sequence's inline `physics=dynamic|static` clips without requiring a disk sidecar.
+pub fn sequence_foley_events(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    material: kerf_audio::foley::ModalMaterial,
+) -> Result<Vec<kerf_audio::foley::FoleyEvent>> {
+    let plan = crate::CompiledWorldsheet::compile(project, catalog, sequence)
+        .map_err(|error| ComposeError::Invalid(error.to_string()))?;
+    Ok(extract_foley_events_for_sequence(
+        project,
+        catalog,
+        plan.sequence(),
+        None,
+        material,
+    ))
+}
+
+/// Internal lock-free helper used by [`crate::CompiledWorldsheet::heard`] so live `audio.foley`
+/// `events="physics"` synthesis never re-enters `CompiledWorldsheet::pictures()`.
+pub(crate) fn extract_foley_events_for_sequence(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: &Sequence,
+    base_dir: Option<&std::path::Path>,
+    material: kerf_audio::foley::ModalMaterial,
+) -> Vec<kerf_audio::foley::FoleyEvent> {
+    let Ok(planned) = Planned::new_in_dir(project, catalog, sequence, None, base_dir) else {
+        return Vec::new();
+    };
+    let Some(world) = planned.world_spec() else {
+        return Vec::new();
+    };
+    three_d::physics::extract_sequence_foley_events(&world, sequence.duration(), material)
+}
+
 /// A program's pictures as they are planned once ([`Builder`]), for every drawing of it: its
 /// sequence first, then the sequences nested in it, and the media clips they decode. What a
 /// drawing asks of it beyond that is its own ([`Drawing::of`]).

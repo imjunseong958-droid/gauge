@@ -65,6 +65,46 @@ pub trait SimGpuBackend: Send + Sync {
     ) -> Option<()>;
 }
 
+/// Camera parameters for one view of [`MeshAovSceneRequest`].
+#[derive(Clone, Copy, Debug)]
+pub struct MeshAovCamera {
+    pub width: u32,
+    pub height: u32,
+    pub fov_y_deg: f64,
+    pub pose: kerf_geom::lie::Se3,
+    pub prev_pose: kerf_geom::lie::Se3,
+}
+
+/// Posed scene geometry, lighting, and camera parameters for GPU-accelerated multi-AOV mesh
+/// rendering shared between `kerf-compose` (`bin_meshes` + `vis_emit_aovs`) and `kerf-world`
+/// (`SimEnv`).
+#[derive(Clone, Copy, Debug)]
+pub struct MeshAovSceneRequest<'a> {
+    pub positions: &'a [[f64; 3]],
+    pub prev_positions: &'a [[f64; 3]],
+    pub triangles: &'a [[u32; 3]],
+    pub tri_normals: &'a [[f64; 3]],
+    pub tri_colors: &'a [[f32; 3]],
+    pub tri_entity_ids: &'a [u32],
+    pub ground_y: f64,
+    pub light_dir: [f64; 3],
+    pub light_color: [f32; 3],
+    pub ambient: [f32; 3],
+    pub camera: MeshAovCamera,
+}
+
+/// Pixel-aligned linear radiance and geometric AOV buffers emitted by
+/// [`AovRenderBackend::render_scene_mesh_aovs`].
+#[derive(Clone, Debug)]
+pub struct MeshAovFrameOutput {
+    pub rgb: Vec<f32>,
+    pub depth: Vec<f32>,
+    pub normals_cam: Vec<f32>,
+    pub motion_bwd: Vec<f32>,
+    pub world_xyz: Vec<f32>,
+    pub entity_id: Vec<u32>,
+}
+
 /// Unified GPU/compositor AOV rendering backend for volumetric & multi-AOV world passes.
 pub trait AovRenderBackend: Send + Sync {
     /// Render a sparse $8^3$ density (+ optional Kelvin temperature) volume into a linear ACEScg
@@ -75,6 +115,14 @@ pub trait AovRenderBackend: Send + Sync {
         temperature: Option<&SparseVolume>,
         cfg: &VolumeRenderConfig,
     ) -> Option<(ExrImage, VolumeRenderStats)>;
+
+    /// Render pixel-aligned multi-AOV buffers (`rgb`, `depth`, `normals_cam`, `motion_bwd`,
+    /// `world_xyz`, `entity_id`) for a posed triangle scene using the shared GPU visibility-buffer
+    /// rasterizer (`bin_meshes` + `vis_emit_aovs`). Returns `None` if no GPU is available so the
+    /// caller transparently uses the deterministic CPU `TriangleBvh` path.
+    fn render_scene_mesh_aovs(&self, _req: &MeshAovSceneRequest<'_>) -> Option<MeshAovFrameOutput> {
+        None
+    }
 }
 
 static SIM_GPU_BACKEND: OnceLock<Arc<dyn SimGpuBackend>> = OnceLock::new();

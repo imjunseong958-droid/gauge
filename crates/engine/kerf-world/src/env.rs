@@ -14,8 +14,11 @@
 use std::path::{Path, PathBuf};
 
 use kerf_color::Gamut;
-use kerf_generate_api::kpb2::{self, Data, Kind, TensorOut};
-use kerf_generate_api::posterior::{Continuity, Dtype};
+use kerf_generate_api::kpb2::{self, Data, Kind, Kpb2Manifest, TensorOut};
+use kerf_generate_api::posterior::{
+    Camera as PosteriorCamera, Clock as PosteriorClock, Continuity, Dtype, Intrinsics, Light,
+    LightKind, Lighting, Pose as PosteriorPose, PosteriorPolicy, StreamC,
+};
 use kerf_geom::bvh::TriangleBvh;
 use kerf_geom::geo::{AttrColumn, GeoTable};
 use kerf_geom::lie::{Quat, Se3};
@@ -422,6 +425,16 @@ pub struct CameraAovFrame {
     pub camera_name: String,
     pub width: u32,
     pub height: u32,
+    /// Camera-to-world pose at this frame's timestamp.
+    pub camera_pose: Se3,
+    /// Vertical field of view in degrees.
+    pub fov_y_deg: f64,
+    /// Simulation timestamp in seconds.
+    pub time_s: f64,
+    /// Directional light direction in world frame.
+    pub light_dir: [f64; 3],
+    /// Directional light linear radiance (color * intensity).
+    pub light_radiance: [f32; 3],
     /// Linear scene-referred RGB (`len == w * h * 3`).
     pub rgb: Vec<f32>,
     /// Linear depth along camera `+Z` in meters (`+inf` on sky, `len == w * h`).
@@ -618,27 +631,116 @@ pub fn encode_episode_kpb2(
         },
     ];
 
-    let mut manifest = Map::new();
-    manifest.insert(
+    const FLICKS_PER_SEC: f64 = 705_600_000.0;
+    let dt_flicks = (FLICKS_PER_SEC / fps.max(1e-6)).round().max(1.0) as i64;
+    let shot_id = format!("ep_{episode_index:06}_{}", frames[0].camera_name);
+
+    let stream_c: Vec<StreamC> = frames
+        .iter()
+        .enumerate()
+        .map(|(fi, f)| {
+            let fov_rad = f.fov_y_deg.clamp(5.0, 160.0).to_radians();
+            let fy = 0.5 * (f.height.max(1) as f64) / (0.5 * fov_rad).tan();
+            let fx = fy;
+            let cx = 0.5 * (f.width.max(1) as f64);
+            let cy = 0.5 * (f.height.max(1) as f64);
+            let q = f.camera_pose.rot;
+            let light_len = (f.light_dir[0] * f.light_dir[0]
+                + f.light_dir[1] * f.light_dir[1]
+                + f.light_dir[2] * f.light_dir[2])
+                .sqrt();
+            let dir = if light_len > 1e-12 {
+                [
+                    f.light_dir[0] / light_len,
+                    f.light_dir[1] / light_len,
+                    f.light_dir[2] / light_len,
+                ]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            StreamC {
+                camera: PosteriorCamera {
+                    intrinsics: Intrinsics {
+                        fx,
+                        fy,
+                        cx,
+                        cy,
+                        width: f.width,
+                        height: f.height,
+                    },
+                    world_from_camera: PosteriorPose {
+                        rotation_wxyz: [q.w, q.x, q.y, q.z],
+                        translation_m: f.camera_pose.trans,
+                    },
+                    focus_distance_m: None,
+                    f_stop: None,
+                    shutter_s: Some(0.5 / fps.max(1e-6)),
+                },
+                clock: PosteriorClock {
+                    time_flicks: (f.time_s * FLICKS_PER_SEC).round() as i64,
+                    dt_flicks,
+                    speed_ratio: 1.0,
+                    shot_id: shot_id.clone(),
+                    continuity: if fi == 0 {
+                        Continuity::Cut
+                    } else {
+                        Continuity::Continuous
+                    },
+                    transition_alpha: None,
+                },
+                lighting: Lighting {
+                    lights: vec![Light {
+                        kind: LightKind::Directional,
+                        radiance: f.light_radiance,
+                        position_m: None,
+                        direction: Some(dir),
+                        cone_deg: None,
+                        size_m: None,
+                        inst_id: None,
+                    }],
+                    sh: None,
+                },
+                entities: Vec::new(),
+                audio_window: None,
+                paired_refs: Vec::new(),
+                policy: PosteriorPolicy::default(),
+                extra: Map::new(),
+            }
+        })
+        .collect();
+
+    let mut extra = Map::new();
+    extra.insert(
         "format".to_owned(),
         Value::String("kerf-env-kpb2".to_owned()),
     );
-    manifest.insert("fps".to_owned(), serde_json::json!(fps));
-    manifest.insert("episode_index".to_owned(), serde_json::json!(episode_index));
-    manifest.insert(
+    extra.insert("fps".to_owned(), serde_json::json!(fps));
+    extra.insert("episode_index".to_owned(), serde_json::json!(episode_index));
+    extra.insert(
         "camera".to_owned(),
         Value::String(frames[0].camera_name.clone()),
     );
-    manifest.insert(
+    extra.insert(
         "randomization".to_owned(),
         serde_json::to_value(randomization)
             .map_err(|e| EngineError::msg(format!("serializing randomization: {e}")))?,
     );
-    manifest.insert(
+    extra.insert(
         "diffusion".to_owned(),
         serde_json::to_value(diffusion)
             .map_err(|e| EngineError::msg(format!("serializing diffusion metadata: {e}")))?,
     );
+
+    let kpb2_manifest = Kpb2Manifest {
+        frames: t,
+        size: [w, h],
+        tensors: Vec::new(),
+        stream_c,
+        cross_time_holdout: None,
+        extra,
+    };
+    let manifest = kpb2::manifest_object(&kpb2_manifest)
+        .map_err(|e| EngineError::msg(format!("encoding kpb2 manifest object: {e}")))?;
 
     kpb2::encode(Kind::File, 0, Continuity::Cut, manifest, &tensors, true)
         .map_err(|e| EngineError::msg(format!("encoding kpb2 container: {e}")))
@@ -1396,7 +1498,7 @@ impl SimEnv {
             }
         }
 
-        let bvh = TriangleBvh::build(&positions, &triangles);
+        let mut bvh: Option<TriangleBvh> = None;
         let cam_poses = self.resolved_camera_poses();
         let light_dir = self.light_dir;
         let light_col = [
@@ -1423,122 +1525,162 @@ impl SimEnv {
             let n_px = (w as usize) * (h as usize);
             let pose = cam_poses[ci];
             let prev_pose = self.prev_cam_poses.get(ci).copied().unwrap_or(pose);
-            let prev_inv = prev_pose.inverse();
-            let fov_rad = cam.fov_y_deg.clamp(5.0, 160.0).to_radians();
-            let fy = 0.5 * (h as f64) / (0.5 * fov_rad).tan();
-            let fx = fy;
-            let cx = 0.5 * (w as f64);
-            let cy = 0.5 * (h as f64);
 
-            let mut rgb = vec![0.0f32; n_px * 3];
-            let mut depth = vec![f32::INFINITY; n_px];
-            let mut normals_cam = vec![0.0f32; n_px * 3];
-            let mut motion_bwd = vec![0.0f32; n_px * 2];
-            let mut world_xyz = vec![f32::NAN; n_px * 3];
-            let mut entity_id = vec![0u32; n_px];
+            let mesh_req = crate::backend::MeshAovSceneRequest {
+                positions: &positions,
+                prev_positions: &prev_positions,
+                triangles: &triangles,
+                tri_normals: &tri_normals,
+                tri_colors: &tri_colors,
+                tri_entity_ids: &tri_entity_ids,
+                ground_y: self.spec.ground_y,
+                light_dir,
+                light_color: light_col,
+                ambient: amb,
+                camera: crate::backend::MeshAovCamera {
+                    width: w,
+                    height: h,
+                    fov_y_deg: cam.fov_y_deg,
+                    pose,
+                    prev_pose,
+                },
+            };
 
-            for py in 0..h {
-                for px in 0..w {
-                    let idx = (py as usize) * (w as usize) + (px as usize);
-                    let u = (px as f64 + 0.5 - cx) / fx;
-                    let v = (py as f64 + 0.5 - cy) / fy;
-                    let dir_cam = normalize_or([u, v, 1.0], [0.0, 0.0, 1.0]);
-                    let dir_world = pose.rot.rotate_vec(dir_cam);
-                    let orig = pose.trans;
+            let (mut rgb, mut depth, normals_cam, motion_bwd, world_xyz, mut entity_id) =
+                if let Some(gpu_out) = crate::backend::aov_render_backend()
+                    .and_then(|backend| backend.render_scene_mesh_aovs(&mesh_req))
+                {
+                    (
+                        gpu_out.rgb,
+                        gpu_out.depth,
+                        gpu_out.normals_cam,
+                        gpu_out.motion_bwd,
+                        gpu_out.world_xyz,
+                        gpu_out.entity_id,
+                    )
+                } else {
+                    let bvh_ref =
+                        bvh.get_or_insert_with(|| TriangleBvh::build(&positions, &triangles));
+                    let prev_inv = prev_pose.inverse();
+                    let fov_rad = cam.fov_y_deg.clamp(5.0, 160.0).to_radians();
+                    let fy = 0.5 * (h as f64) / (0.5 * fov_rad).tan();
+                    let fx = fy;
+                    let cx = 0.5 * (w as f64);
+                    let cy = 0.5 * (h as f64);
 
-                    let mut best_t = f64::INFINITY;
-                    let mut hit_n_world = [0.0, 1.0, 0.0];
-                    let mut hit_col = [0.0f32; 3];
-                    let mut hit_id = 0u32;
-                    let mut hit_prev_world = [0.0; 3];
+                    let mut rgb = vec![0.0f32; n_px * 3];
+                    let mut depth = vec![f32::INFINITY; n_px];
+                    let mut normals_cam = vec![0.0f32; n_px * 3];
+                    let mut motion_bwd = vec![0.0f32; n_px * 2];
+                    let mut world_xyz = vec![f32::NAN; n_px * 3];
+                    let mut entity_id = vec![0u32; n_px];
 
-                    // Intersect scene meshes via TriangleBvh.
-                    if let Some(hit) = bvh.first_hit(orig, dir_world, 1e-4, 1e5) {
-                        best_t = hit.t;
-                        let ti = hit.tri_index as usize;
-                        let tri = triangles[ti];
-                        let [b0, b1, b2] = hit.bary;
-                        let pp0 = prev_positions[tri[0] as usize];
-                        let pp1 = prev_positions[tri[1] as usize];
-                        let pp2 = prev_positions[tri[2] as usize];
-                        hit_prev_world = [
-                            b0 * pp0[0] + b1 * pp1[0] + b2 * pp2[0],
-                            b0 * pp0[1] + b1 * pp1[1] + b2 * pp2[1],
-                            b0 * pp0[2] + b1 * pp1[2] + b2 * pp2[2],
-                        ];
-                        let mut nw = tri_normals[ti];
-                        if dot3(nw, dir_world) > 0.0 {
-                            nw = [-nw[0], -nw[1], -nw[2]];
-                        }
-                        hit_n_world = nw;
-                        hit_col = tri_colors[ti];
-                        hit_id = tri_entity_ids[ti];
-                    }
+                    for py in 0..h {
+                        for px in 0..w {
+                            let idx = (py as usize) * (w as usize) + (px as usize);
+                            let u = (px as f64 + 0.5 - cx) / fx;
+                            let v = (py as f64 + 0.5 - cy) / fy;
+                            let dir_cam = normalize_or([u, v, 1.0], [0.0, 0.0, 1.0]);
+                            let dir_world = pose.rot.rotate_vec(dir_cam);
+                            let orig = pose.trans;
 
-                    // Intersect analytical ground plane y = ground_y.
-                    if dir_world[1].abs() > 1e-9 {
-                        let t_g = (self.spec.ground_y - orig[1]) / dir_world[1];
-                        if t_g > 1e-4 && t_g < best_t {
-                            best_t = t_g;
-                            let p_g = add3(orig, mul3(dir_world, t_g));
-                            hit_prev_world = p_g;
-                            hit_n_world = if dir_world[1] < 0.0 {
-                                [0.0, 1.0, 0.0]
+                            let mut best_t = f64::INFINITY;
+                            let mut hit_n_world = [0.0, 1.0, 0.0];
+                            let mut hit_col = [0.0f32; 3];
+                            let mut hit_id = 0u32;
+                            let mut hit_prev_world = [0.0; 3];
+
+                            // Intersect scene meshes via TriangleBvh.
+                            if let Some(hit) = bvh_ref.first_hit(orig, dir_world, 1e-4, 1e5) {
+                                best_t = hit.t;
+                                let ti = hit.tri_index as usize;
+                                let tri = triangles[ti];
+                                let [b0, b1, b2] = hit.bary;
+                                let pp0 = prev_positions[tri[0] as usize];
+                                let pp1 = prev_positions[tri[1] as usize];
+                                let pp2 = prev_positions[tri[2] as usize];
+                                hit_prev_world = [
+                                    b0 * pp0[0] + b1 * pp1[0] + b2 * pp2[0],
+                                    b0 * pp0[1] + b1 * pp1[1] + b2 * pp2[1],
+                                    b0 * pp0[2] + b1 * pp1[2] + b2 * pp2[2],
+                                ];
+                                let mut nw = tri_normals[ti];
+                                if dot3(nw, dir_world) > 0.0 {
+                                    nw = [-nw[0], -nw[1], -nw[2]];
+                                }
+                                hit_n_world = nw;
+                                hit_col = tri_colors[ti];
+                                hit_id = tri_entity_ids[ti];
+                            }
+
+                            // Intersect analytical ground plane y = ground_y.
+                            if dir_world[1].abs() > 1e-9 {
+                                let t_g = (self.spec.ground_y - orig[1]) / dir_world[1];
+                                if t_g > 1e-4 && t_g < best_t {
+                                    best_t = t_g;
+                                    let p_g = add3(orig, mul3(dir_world, t_g));
+                                    hit_prev_world = p_g;
+                                    hit_n_world = if dir_world[1] < 0.0 {
+                                        [0.0, 1.0, 0.0]
+                                    } else {
+                                        [0.0, -1.0, 0.0]
+                                    };
+                                    // Subtle procedural checkerboard floor cue for optical flow & visual depth.
+                                    let chk =
+                                        ((p_g[0].floor() as i64) + (p_g[2].floor() as i64)) & 1;
+                                    hit_col = if chk == 0 {
+                                        [0.32, 0.34, 0.37]
+                                    } else {
+                                        [0.24, 0.26, 0.29]
+                                    };
+                                    hit_id = 1;
+                                }
+                            }
+
+                            if hit_id != 0 {
+                                let p_world = add3(orig, mul3(dir_world, best_t));
+                                let p_cam = pose.inverse().apply_point(p_world);
+                                let n_cam = normalize_or(
+                                    pose.rot.inverse().rotate_vec(hit_n_world),
+                                    [0.0, 0.0, -1.0],
+                                );
+                                // Lambertian + Blinn-Phong shading in linear scene-referred radiance.
+                                let ndl = dot3(hit_n_world, light_dir).max(0.0) as f32;
+                                let half_v = normalize_or(sub3(light_dir, dir_world), light_dir);
+                                let spec =
+                                    dot3(hit_n_world, half_v).max(0.0).powf(24.0) as f32 * 0.25;
+                                for k in 0..3 {
+                                    rgb[3 * idx + k] = hit_col[k] * (amb[k] + ndl * light_col[k])
+                                        + spec * light_col[k];
+                                }
+                                depth[idx] = p_cam[2].max(0.0) as f32;
+                                world_xyz[3 * idx] = p_world[0] as f32;
+                                world_xyz[3 * idx + 1] = p_world[1] as f32;
+                                world_xyz[3 * idx + 2] = p_world[2] as f32;
+                                normals_cam[3 * idx] = n_cam[0] as f32;
+                                normals_cam[3 * idx + 1] = n_cam[1] as f32;
+                                normals_cam[3 * idx + 2] = n_cam[2] as f32;
+                                entity_id[idx] = hit_id;
+
+                                // Exact backward optical flow: project previous world point into previous camera.
+                                let p_prev_cam = prev_inv.apply_point(hit_prev_world);
+                                if p_prev_cam[2] > 1e-4 {
+                                    let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
+                                    let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
+                                    motion_bwd[2 * idx] = (prev_x - (px as f64 + 0.5)) as f32;
+                                    motion_bwd[2 * idx + 1] = (prev_y - (py as f64 + 0.5)) as f32;
+                                }
                             } else {
-                                [0.0, -1.0, 0.0]
-                            };
-                            // Subtle procedural checkerboard floor cue for optical flow & visual depth.
-                            let chk = ((p_g[0].floor() as i64) + (p_g[2].floor() as i64)) & 1;
-                            hit_col = if chk == 0 {
-                                [0.32, 0.34, 0.37]
-                            } else {
-                                [0.24, 0.26, 0.29]
-                            };
-                            hit_id = 1;
+                                // Sky gradient background (entity_id = 0, depth = +inf).
+                                let sky_t = (py as f32 / h as f32).clamp(0.0, 1.0);
+                                rgb[3 * idx] = 0.08 + 0.07 * sky_t;
+                                rgb[3 * idx + 1] = 0.11 + 0.08 * sky_t;
+                                rgb[3 * idx + 2] = 0.16 + 0.10 * sky_t;
+                            }
                         }
                     }
-
-                    if hit_id != 0 {
-                        let p_world = add3(orig, mul3(dir_world, best_t));
-                        let p_cam = pose.inverse().apply_point(p_world);
-                        let n_cam = normalize_or(
-                            pose.rot.inverse().rotate_vec(hit_n_world),
-                            [0.0, 0.0, -1.0],
-                        );
-                        // Lambertian + Blinn-Phong shading in linear scene-referred radiance.
-                        let ndl = dot3(hit_n_world, light_dir).max(0.0) as f32;
-                        let half_v = normalize_or(sub3(light_dir, dir_world), light_dir);
-                        let spec = dot3(hit_n_world, half_v).max(0.0).powf(24.0) as f32 * 0.25;
-                        for k in 0..3 {
-                            rgb[3 * idx + k] =
-                                hit_col[k] * (amb[k] + ndl * light_col[k]) + spec * light_col[k];
-                        }
-                        depth[idx] = p_cam[2].max(0.0) as f32;
-                        world_xyz[3 * idx] = p_world[0] as f32;
-                        world_xyz[3 * idx + 1] = p_world[1] as f32;
-                        world_xyz[3 * idx + 2] = p_world[2] as f32;
-                        normals_cam[3 * idx] = n_cam[0] as f32;
-                        normals_cam[3 * idx + 1] = n_cam[1] as f32;
-                        normals_cam[3 * idx + 2] = n_cam[2] as f32;
-                        entity_id[idx] = hit_id;
-
-                        // Exact backward optical flow: project previous world point into previous camera.
-                        let p_prev_cam = prev_inv.apply_point(hit_prev_world);
-                        if p_prev_cam[2] > 1e-4 {
-                            let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
-                            let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
-                            motion_bwd[2 * idx] = (prev_x - (px as f64 + 0.5)) as f32;
-                            motion_bwd[2 * idx + 1] = (prev_y - (py as f64 + 0.5)) as f32;
-                        }
-                    } else {
-                        // Sky gradient background (entity_id = 0, depth = +inf).
-                        let sky_t = (py as f32 / h as f32).clamp(0.0, 1.0);
-                        rgb[3 * idx] = 0.08 + 0.07 * sky_t;
-                        rgb[3 * idx + 1] = 0.11 + 0.08 * sky_t;
-                        rgb[3 * idx + 2] = 0.16 + 0.10 * sky_t;
-                    }
-                }
-            }
+                    (rgb, depth, normals_cam, motion_bwd, world_xyz, entity_id)
+                };
 
             // Z-composite unified sparse volumetric fluid/smoke/fire radiance over the camera AOV
             // frame using the same GPU/CPU DDA raymarcher (`render_sparse_volume_exr`).
@@ -1603,6 +1745,11 @@ impl SimEnv {
                 camera_name: cam.name.clone(),
                 width: w,
                 height: h,
+                camera_pose: pose,
+                fov_y_deg: cam.fov_y_deg,
+                time_s: self.time_sec,
+                light_dir,
+                light_radiance: light_col,
                 rgb,
                 depth,
                 normals_cam,
@@ -2468,6 +2615,23 @@ mod tests {
         let hdr = kpb2::read_header(&kpb2_bytes).unwrap();
         assert_eq!(hdr.kind, Kind::File);
         let parsed_kpb2 = kpb2::Container::parse(&kpb2_bytes, Kind::File).unwrap();
+        parsed_kpb2.verify_hashes().unwrap();
+        let manifest: Kpb2Manifest = parsed_kpb2
+            .manifest_as()
+            .expect("robot episode .kpb2 must conform to canonical Posterior v2 Kpb2Manifest");
+        assert_eq!(manifest.frames, 4);
+        assert_eq!(manifest.size, [48, 36]);
+        assert_eq!(manifest.stream_c.len(), 4);
+        assert_eq!(manifest.stream_c[0].clock.continuity, Continuity::Cut);
+        assert_eq!(
+            manifest.stream_c[1].clock.continuity,
+            Continuity::Continuous
+        );
+        assert!(manifest.stream_c[0].clock.dt_flicks > 0);
+        assert_eq!(manifest.stream_c[0].camera.intrinsics.width, 48);
+        assert_eq!(manifest.stream_c[0].camera.intrinsics.height, 36);
+        assert_eq!(manifest.extra["format"], "kerf-env-kpb2");
+        assert!(manifest.extra.contains_key("diffusion"));
         assert!(parsed_kpb2.tensor("direct_radiance").is_some());
         assert!(parsed_kpb2.tensor("depth").is_some());
         assert!(parsed_kpb2.tensor("normals_cam").is_some());

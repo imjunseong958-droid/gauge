@@ -14,6 +14,7 @@
 //! and not begun is not run: who asks keeps the input open until the answer is read.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,8 +22,9 @@ use std::sync::mpsc;
 
 use anyhow::Result;
 use clap::Parser;
+use kerf_tools::KerfMcpRouter;
 
-use crate::{direct, error_json, requested_project, Args, Command};
+use crate::{direct, error_json, open_router, requested_project, Args, Command};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct WorkerArgs {
@@ -103,6 +105,7 @@ pub(crate) fn run() -> Result<()> {
         })?;
     let mut out = std::io::stdout().lock();
     let started_in = std::env::current_dir().ok();
+    let mut routers: HashMap<PathBuf, KerfMcpRouter> = HashMap::new();
     for line in requests {
         if line.trim().is_empty() {
             continue;
@@ -115,11 +118,13 @@ pub(crate) fn run() -> Result<()> {
         if let Some(started_in) = &started_in {
             let _ = std::env::set_current_dir(started_in);
         }
-        let answered = std::panic::catch_unwind(|| answer(&line));
+        let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            answer_unified(&line, &mut routers)
+        }));
         BUSY.store(false, Ordering::SeqCst);
         SAID.with(|said| said.borrow_mut().take());
         INPUT.with(|input| input.borrow_mut().take());
-        let Ok(answer) = answered else {
+        let Ok((answer, close)) = answered else {
             // What a panic left behind is not to be built on: the script starts another.
             writeln!(
                 out,
@@ -131,17 +136,74 @@ pub(crate) fn run() -> Result<()> {
         };
         writeln!(out, "{answer}")?;
         out.flush()?;
+        if close {
+            break;
+        }
+    }
+    for (_, router) in routers {
+        router.finish_renders(true);
+        router.finish_makings(true);
     }
     Ok(())
 }
 
-fn answer(line: &str) -> serde_json::Value {
+/// Dispatch either a stateful NDJSON RPC request (`{"id": ..., "method": "...", "params": ...}`)
+/// or a legacy CLI argv request (`{"args": [...], "cwd": "...", "stdin": "..."}`) inside one
+/// unified worker process sharing `CompiledWorldsheet` caches, GPU device, and `SimEnv`/`VecSimEnv`
+/// sessions.
+fn answer_unified(
+    line: &str,
+    routers: &mut HashMap<PathBuf, KerfMcpRouter>,
+) -> (serde_json::Value, bool) {
     let request: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    if request.get("method").and_then(|v| v.as_str()).is_some() {
+        let dir = request
+            .get("dir")
+            .or_else(|| request.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("KERF_PROJECT_DIR").map(PathBuf::from))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let key = kerf_paths::canonicalize(&dir).unwrap_or(dir);
+        let router = match routers.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => match open_router(&key, None) {
+                Ok(r) => entry.insert(r.held()),
+                Err(error) => {
+                    let id = request
+                        .get("id")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    return (
+                        serde_json::json!({
+                            "id": id,
+                            "ok": false,
+                            "error": {
+                                "code": "PROJECT_OPEN_FAILED",
+                                "message": error.to_string(),
+                            }
+                        }),
+                        false,
+                    );
+                }
+            },
+        };
+        let (resp, close, _stop) = kerf_tools::worker::dispatch_json_line(
+            router,
+            line.as_bytes(),
+            kerf_tools::worker::WorkerConfig::standalone(),
+        );
+        return (resp, close);
+    }
+    (answer_argv(&request), false)
+}
+
+fn answer_argv(request: &serde_json::Value) -> serde_json::Value {
     let Some(asked) = request["args"].as_array() else {
         return failure(
             2,
             &serde_json::json!({
-                "error": { "code": crate::USAGE, "message": "a worker's request has no `args`" }
+                "error": { "code": crate::USAGE, "message": "a worker's request has no `args` or `method`" }
             }),
         );
     };
@@ -260,4 +322,43 @@ fn answer(line: &str) -> serde_json::Value {
 
 fn failure(code: i32, error: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "code": code, "stderr": error.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_worker_handles_both_argv_and_stateful_ndjson_rpc_in_one_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("project.kerf"),
+            "kerf 1\nsequence main rate=24 size=160x90 audio=48000\n  track v1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+        )
+        .expect("write project.kerf");
+        let mut routers: HashMap<PathBuf, KerfMcpRouter> = HashMap::new();
+
+        // 1. Stateful NDJSON RPC `ping` envelope.
+        let ping_req = serde_json::json!({
+            "id": 1,
+            "method": "ping",
+            "dir": dir.path().to_string_lossy(),
+            "params": {}
+        })
+        .to_string();
+        let (ping_resp, close) = answer_unified(&ping_req, &mut routers);
+        assert!(!close);
+        assert_eq!(ping_resp["ok"], true);
+        assert_eq!(routers.len(), 1);
+
+        // 2. Legacy CLI argv envelope in the same process / session.
+        let argv_req = serde_json::json!({
+            "args": ["check", "project.kerf"],
+            "cwd": dir.path().to_string_lossy(),
+        })
+        .to_string();
+        let (argv_resp, close) = answer_unified(&argv_req, &mut routers);
+        assert!(!close);
+        assert_eq!(argv_resp["code"], 0, "argv check response: {argv_resp}");
+    }
 }

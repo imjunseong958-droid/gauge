@@ -238,11 +238,27 @@ impl CompiledWorldsheet {
     ) -> Result<(&kerf_audio::Program, &[kerf_audio::PlanError]), &kerf_audio::PlanError> {
         self.heard
             .get_or_init(|| {
-                kerf_audio::Program::lenient_in_dir(
+                let project_arc = Arc::clone(&self.project);
+                let catalog_arc = Arc::clone(&self.catalog);
+                let base_dir_owned = self.base_dir.clone();
+                let foley_provider = move |seq_id: &str, mat: kerf_audio::foley::ModalMaterial| {
+                    let Some(seq) = project_arc.sequence(seq_id) else {
+                        return Vec::new();
+                    };
+                    crate::draw::extract_foley_events_for_sequence(
+                        &project_arc,
+                        &catalog_arc,
+                        seq,
+                        base_dir_owned.as_deref(),
+                        mat,
+                    )
+                };
+                kerf_audio::Program::lenient_in_dir_with_foley(
                     &self.project,
                     &self.catalog,
                     Some(self.sequence().id.as_str()),
                     self.base_dir.as_deref(),
+                    Some(&foley_provider),
                 )
             })
             .as_ref()
@@ -324,6 +340,89 @@ sequence main rate=24 size=320x180 audio=48000
         assert!(
             peak > 1e-3,
             "expected audible modal foley from relative sidecar, got peak={peak}"
+        );
+    }
+
+    #[test]
+    fn live_physics_to_foley_synthesizes_impact_audio_and_vbd_cloth_drapes() {
+        let src = r#"kerf 1
+
+sequence main rate=24 size=320x180 audio=48000
+  track v1 video
+    clip floor gen=mesh@1 at=0s dur=1.5s
+      set kind=box
+      set physics=static
+      set y=0.35
+      set scale_x=2.0
+      set scale_y=0.1
+  track v2 video
+    clip ball gen=mesh@1 at=0s dur=1.5s
+      set kind=ball
+      set physics=dynamic
+      set y=-0.35
+      set scale=0.16
+      set mass=2.0
+      set restitution=0.6
+  track v3 video
+    clip flag gen=mesh@1 at=0s dur=1.5s
+      set kind=sheet
+      set physics=cloth
+      set cloth_pin=top
+      set cloth_contact=vbd
+      set x=0.45
+      set scale=0.3
+  track a1 audio
+    clip foley_live gen=audio.foley@1 at=0s dur=1.5s
+      set events="physics"
+      set material=metal
+"#;
+        let project = kerf_lang::parse_document(src, Catalog::builtin())
+            .expect("parse live physics+foley project")
+            .project;
+
+        // 1. Live physics-to-foley extraction detects the ball hitting the floor without sidecars.
+        let events = crate::sequence_foley_events(
+            &project,
+            Catalog::builtin(),
+            Some("main"),
+            kerf_audio::foley::ModalMaterial::Metal,
+        )
+        .expect("sequence_foley_events");
+        assert!(
+            !events.is_empty(),
+            "falling dynamic sphere hitting static floor must emit at least one impact foley event"
+        );
+
+        // 2. CompiledWorldsheet wires events="physics" straight into the streaming audio mixer.
+        let plan = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+            .expect("compile worldsheet");
+        let prog = plan.sound().expect("live physics foley audio program");
+        let mut mixer = Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut buf = vec![0.0f32; 72_000 * 2];
+        mixer.pull(&mut buf);
+        let peak = buf.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
+        assert!(
+            peak > 1e-3,
+            "expected audible live physics-synchronized modal foley, got peak={peak}"
+        );
+
+        // 3. Inline cloth_contact=vbd drapes deterministically under gravity with finite vertices.
+        let readings = crate::sequence_cloth_readings(
+            &project,
+            Catalog::builtin(),
+            Some("main"),
+            "flag",
+            &[Time::ZERO, Time::from_seconds(0.5).unwrap()],
+        )
+        .expect("cloth_readings")
+        .expect("flag cloth present");
+        assert_eq!(readings.len(), 2);
+        assert!(readings[1].vertices > 4);
+        assert!(readings[1].center.iter().all(|c| c.is_finite()));
+        assert!(
+            readings[1].drop > 0.0 || readings[1].speed > 0.0,
+            "VBD cloth should deform under gravity, got {:?}",
+            readings[1]
         );
     }
 }

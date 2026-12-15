@@ -118,8 +118,8 @@ pub use disk::{
     remove_stamped, FrameCacheStats,
 };
 pub use draw::{
-    gpu_settled, sequence_cloth_readings, sequence_world_spec, ClothReading, Form, InDepth,
-    SequenceWorldSpec, World, ID_COLORS,
+    gpu_settled, sequence_cloth_readings, sequence_foley_events, sequence_world_spec, ClothReading,
+    Form, InDepth, SequenceWorldSpec, World, ID_COLORS,
 };
 
 /// One frame of straight RGBA, row by row: 8 bits a component, or 16 from

@@ -1142,22 +1142,44 @@ pub(in crate::draw) fn build_sequence_physics(
                 }
                 hasher.finish()
             };
-            let cloth_use_ipc = matches!(
-                param(clip, "cloth_contact"),
-                Param::Static(Value::Enum(kind)) if kind == "ipc"
-            );
+            let cloth_contact_kind: u8 = match param(clip, "cloth_contact") {
+                Param::Static(Value::Enum(kind)) if kind == "ipc" => 1,
+                Param::Static(Value::Enum(kind)) if kind == "vbd" => 2,
+                _ => 0,
+            };
             let Ok(mut timeline) = SurfaceTimeline::try_new(spec, init, spawn_flicks, 6, 64)
                 .and_then(|timeline| timeline.with_drive(drive))
             else {
                 continue;
             };
-            if cloth_use_ipc {
-                timeline = timeline.with_contact_mode(SurfaceContactMode::Ipc(IpcConfig {
-                    d_hat: 0.02,
-                    kappa: 400.0,
-                    enable_self_collision: false,
-                    ccd_eta: 0.8,
-                }));
+            match cloth_contact_kind {
+                1 => {
+                    timeline = timeline.with_contact_mode(SurfaceContactMode::Ipc(IpcConfig {
+                        d_hat: 0.02,
+                        kappa: 400.0,
+                        enable_self_collision: false,
+                        ccd_eta: 0.8,
+                    }));
+                }
+                2 => {
+                    let vbd_cfg = kerf_sim::VbdConfig::default();
+                    let iters = vbd_cfg.iterations as u32;
+                    timeline = timeline
+                        .with_contact_mode(SurfaceContactMode::Vbd(vbd_cfg))
+                        .with_vbd_hook(Arc::new(move |spec, state, plane| {
+                            let Some(backend) = kerf_world::backend::sim_gpu_backend() else {
+                                return false;
+                            };
+                            let req = kerf_world::backend::VbdSurfaceRequest {
+                                dt: spec.dt_seconds() as f32,
+                                stretch_k: spec.stretch_stiffness as f32,
+                                iterations: iters,
+                                plane,
+                            };
+                            backend.step_surface_vbd(spec, state, &req).is_some()
+                        }));
+                }
+                _ => {}
             }
             // The sequence's rigid bodies are in the cloth's way, and the cloth is not in
             // theirs: it is simulated after them and moves none of them. Bodies that never
@@ -1187,7 +1209,12 @@ pub(in crate::draw) fn build_sequence_physics(
             clip.id.hash(&mut hasher);
             (PhysicsMode::Cloth as u8).hash(&mut hasher);
             (pin_mode as u8).hash(&mut hasher);
-            cloth_use_ipc.hash(&mut hasher);
+            // Keep projection (`false`) and ipc (`true`) digest bits identical for existing keys;
+            // distinguish `vbd` with an additional tag byte.
+            (cloth_contact_kind == 1).hash(&mut hasher);
+            if cloth_contact_kind == 2 {
+                "vbd".hash(&mut hasher);
+            }
             spawn_flicks.hash(&mut hasher);
             rest_pts.len().hash(&mut hasher);
             welded_tris.len().hash(&mut hasher);
@@ -1257,4 +1284,81 @@ pub(in crate::draw) fn build_sequence_physics(
 
     let rigid = rigid_spec.map(|w| (w.dynamic_clips, WorldTimeline::new(w.spec, 12, 128)));
     Some((PhysicsWorld { rigid, surfaces }, hasher.finish()))
+}
+
+/// Extract time-ordered 3D contact impulse [`kerf_audio::foley::FoleyEvent`]s directly from a
+/// sequence's rigid-body [`SequenceWorldSpec`] over `[0, duration]`.
+///
+/// Compares each dynamic body's linear velocity change across fixed 120 Hz physics ticks against
+/// expected free-fall acceleration (`gravity * dt`), emitting a spatially localized modal impact
+/// whenever a sharp collision impulse exceeds threshold (with a short per-body refractory window
+/// to avoid resting micro-jitter spam).
+pub fn extract_sequence_foley_events(
+    world: &SequenceWorldSpec,
+    duration: Time,
+    material: kerf_audio::foley::ModalMaterial,
+) -> Vec<kerf_audio::foley::FoleyEvent> {
+    let step_flicks = world.spec.step_flicks.max(1);
+    let total_ticks = (duration.flicks().max(0) / step_flicks).min(120 * 600);
+    if total_ticks <= 0 || world.dynamic_clips.is_empty() {
+        return Vec::new();
+    }
+
+    let dt = Time::from_flicks(step_flicks).seconds();
+    let g = world.spec.gravity;
+    let refractory_ticks: i64 = (0.04 / dt).round().max(1.0) as i64;
+    const MIN_CONTACT_DV: f64 = 0.25;
+
+    let mut timeline = WorldTimeline::new(world.spec.clone(), 12, 64);
+    let mut prev_state = timeline.state_at(Time::ZERO);
+    let n_bodies = prev_state.bodies.len();
+    let mut last_hit_tick = vec![-refractory_ticks - 1; n_bodies];
+    let mut events = Vec::new();
+
+    for tick in 1..=total_ticks {
+        let t = Time::from_flicks(tick * step_flicks);
+        let cur_state = timeline.state_at(t);
+        for &(_, body_idx) in &world.dynamic_clips {
+            let (Some(prev), Some(cur)) = (
+                prev_state.bodies.get(body_idx),
+                cur_state.bodies.get(body_idx),
+            ) else {
+                continue;
+            };
+            if !cur.is_active_at(t.flicks()) || !prev.is_active_at((tick - 1) * step_flicks) {
+                continue;
+            }
+            if cur.inv_mass <= 0.0 || tick - last_hit_tick[body_idx] < refractory_ticks {
+                continue;
+            }
+            let damp = (1.0 - cur.linear_damping * dt).clamp(0.0, 1.0);
+            let pred = [
+                (prev.twist.v[0] + g[0] * dt) * damp,
+                (prev.twist.v[1] + g[1] * dt) * damp,
+                (prev.twist.v[2] + g[2] * dt) * damp,
+            ];
+            let dv = [
+                cur.twist.v[0] - pred[0],
+                cur.twist.v[1] - pred[1],
+                cur.twist.v[2] - pred[2],
+            ];
+            let dv_mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+            if dv_mag >= MIN_CONTACT_DV && dv_mag.is_finite() {
+                let mass = 1.0 / cur.inv_mass;
+                let impulse = (mass * dv_mag * 8.0).clamp(1.0, 200.0);
+                let pitch_scale = (1.0 / mass.cbrt().clamp(0.4, 2.5)).clamp(0.4, 2.5);
+                events.push(kerf_audio::foley::FoleyEvent::Impact {
+                    time: t,
+                    impulse,
+                    // Map sequence Y-down into acoustic 3D space (Y-up).
+                    position: [cur.pose.trans[0], -cur.pose.trans[1], cur.pose.trans[2]],
+                    material,
+                    pitch_scale,
+                });
+                last_hit_tick[body_idx] = tick;
+            }
+        }
+        prev_state = cur_state;
+    }
+    events
 }

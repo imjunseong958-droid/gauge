@@ -76,7 +76,7 @@ pub use plugin_bridge::{
     discover_plugin_presets, resolve_plugin_host_cmd, PluginWorkerPool, PooledPluginInstance,
     SubprocessPluginBridge, PLUGIN_HOST_ENV,
 };
-pub use program::{PlanError, Program};
+pub use program::{PhysicsFoleyProvider, PlanError, Program};
 pub use sfx::{decode_wav_pcm16_stereo, synthesize_sfx, SfxEvent};
 pub use source::{Decoded, Library, Reader};
 pub use spatial_oracle::SpatialFoleyAudioOracle;

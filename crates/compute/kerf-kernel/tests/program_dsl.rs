@@ -131,6 +131,110 @@ fn all_stdlib_kernels_compile_emit_wgsl_and_evaluate_finitely() {
     }
 }
 
+/// A transition's first frame is drawn at `u = 0`, and the frame after its last is clip `b`
+/// alone: whatever is not `a` at 0, or not `b` at 1, comes or goes in a single frame. Held on
+/// every frame shape and away from the default parameters too, since a front that clears a 16:9
+/// frame at its default softness need not clear a wider frame, a softer band or another angle.
+#[test]
+fn every_stdlib_transition_is_a_at_progress_zero_and_b_at_progress_one() {
+    // Float rounding only (`sin(pi)` is not quite zero): far below one step of a 16-bit channel.
+    const TOLERANCE: f32 = 1e-5;
+    // 16:9, 21:9, 9:16, and an odd square whose middle pixel sits exactly on the frame's center.
+    const SHAPES: [(usize, usize); 4] = [(160, 90), (210, 90), (90, 160), (45, 45)];
+    // `[p0, p1]` away from an id's defaults: other angles, wide and narrow bands, strong warps.
+    const AWAY_FROM_DEFAULT: [(&str, [f32; 2]); 11] = [
+        ("transition.luma_wipe", [0.6, 0.0]),
+        ("transition.radial_wave", [6.0, 3.0]),
+        ("transition.chromatic_dissolve", [4.0, 0.0]),
+        ("transition.whip_blur", [4.0, 0.0]),
+        ("transition.glitch_cut", [3.0, 4.0]),
+        ("transition.iris_reveal", [0.4, 0.0]),
+        ("transition.iris_reveal", [0.005, 0.0]),
+        ("transition.burn_edge", [0.5, 0.0]),
+        ("transition.wipe", [45.0, 0.04]),
+        ("transition.wipe", [90.0, 0.3]),
+        ("transition.wipe", [-150.0, 0.002]),
+    ];
+
+    let is_transition = |k: &stdlib::StdlibKernel| k.kind == stdlib::StdlibKind::Transition;
+    for (id, _) in AWAY_FROM_DEFAULT {
+        assert!(
+            stdlib::get(id).is_some_and(is_transition),
+            "`{id}` is not a stdlib transition"
+        );
+    }
+
+    let mut wrong = Vec::new();
+    for (w, h) in SHAPES {
+        // The two are 0.5 apart in blue everywhere, so any pixel of the wrong clip shows, and
+        // `a` runs brighter than 1 to the right, as linear-light footage does.
+        let a = synthetic_plane(w, h, |u, v| [1.6 * u, v, 0.25, 1.0]);
+        let b = synthetic_plane(w, h, |u, _| [1.0 - u, 0.3, 0.75, 1.0]);
+        for k in stdlib::ALL.iter().filter(|k| is_transition(k)) {
+            let compiled = CompiledProgram::compile(k.code)
+                .unwrap_or_else(|e| panic!("stdlib kernel `{}` failed to compile: {e}", k.id));
+            let away =
+                AWAY_FROM_DEFAULT
+                    .iter()
+                    .filter(|(id, _)| *id == k.id)
+                    .map(|(_, [p0, p1])| {
+                        let mut p = k.defaults;
+                        (p[0], p[1]) = (*p0, *p1);
+                        p
+                    });
+            for p in std::iter::once(k.defaults).chain(away) {
+                for (progress, clip, name) in [(0.0, &a, "a"), (1.0, &b, "b")] {
+                    let uniforms = ProgramUniforms {
+                        progress,
+                        stages: vec![StageParams {
+                            p,
+                            c0: [0.9, 0.7, 0.5, 1.0],
+                            c1: [0.1, 0.15, 0.25, 1.0],
+                        }],
+                        ..ProgramUniforms::default()
+                    };
+                    let img = compiled.eval_image(&EvalContext {
+                        color: ImageView::new(&a, w, h),
+                        aux: Some(ImageView::new(&b, w, h)),
+                        depth: None,
+                        normal: None,
+                        velocity: None,
+                        ids: None,
+                        uniforms: &uniforms,
+                    });
+                    let off: Vec<f32> = img
+                        .iter()
+                        .zip(clip)
+                        .map(|(got, want)| (got - want).abs())
+                        .collect();
+                    // Asked as "not all within", so a pixel that is not a number is off too.
+                    let pixels = off
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|px| !px.iter().all(|d| *d <= TOLERANCE))
+                        .count();
+                    if pixels > 0 {
+                        let worst = off.iter().copied().fold(0.0f32, f32::max);
+                        wrong.push(format!(
+                            "{} p0={} p1={} on {w}x{h} at u={progress}: {pixels} of {} pixels are not `{name}`, off by up to {worst}",
+                            k.id,
+                            p[0],
+                            p[1],
+                            w * h
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "transitions that do not start on `a` and end on `b`:\n{}",
+        wrong.join("\n")
+    );
+}
+
 #[test]
 fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
     let (w, h) = (12, 8);

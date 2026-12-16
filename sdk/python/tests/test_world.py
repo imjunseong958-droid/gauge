@@ -1931,6 +1931,27 @@ class WithKerf(WorldCase):
                     self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(box, plain_box)), (box, plain_box))
                     self.assertLess(abs(count - plain_count), 0.03 * plain_count, (count, plain_count))
 
+    def test_a_model_whose_nodes_are_no_tree_has_no_box(self):
+        """A file whose nodes are no tree is refused, as the engine refuses it: a node under
+        itself, two each under the other, one under two, and one named twice beside a ring
+        nothing leads to (as many names as nodes, and not each node once)."""
+        from kpy import read_glb
+
+        def box(nodes: list[dict]):
+            model = flat_model([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
+            model.json["nodes"] = nodes
+            return read_glb(model.save(self.tmp / "nodes.glb")).rest_bounds()
+
+        for what, nodes in (
+            ("a node under itself", [{"mesh": 0, "children": [0]}]),
+            ("two nodes each under the other", [{"mesh": 0}, {"children": [2]}, {"children": [1]}]),
+            ("a node under two", [{"mesh": 0, "children": [2]}, {"children": [2]}, {}]),
+            ("a node named twice beside a ring", [{"mesh": 0, "children": [1, 1]}, {}, {"children": [2]}]),
+        ):
+            with self.subTest(what), self.assertRaisesRegex(ValueError, "its nodes go round in a ring"):
+                box(nodes)
+        self.assertEqual(box([{"mesh": 0, "children": [1, 2]}, {}, {"children": [3]}, {}]), ((0, 0, 0), (1, 1, 0)))
+
     def test_a_parented_mesh_is_drawn_where_the_world_composes_it_on_and_between_keys(self):
         """A mesh with a parent is where the world puts it, `parent_world * child_local`: the
         engine draws it on the very pixels it draws an object with no parent on, set at those

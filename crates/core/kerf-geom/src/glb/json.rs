@@ -47,6 +47,82 @@ impl Document {
         object_of(json)
     }
 
+    /// The nodes the file has that node `node` names as its children, as it names them.
+    pub fn under(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+        let children = self
+            .nodes
+            .get(node)
+            .and_then(|node| node.children.as_deref());
+        let nodes = self.nodes.len();
+        children
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .filter(move |child| *child < nodes)
+    }
+
+    /// The node each node is under: the last that names it among its children.
+    pub fn parents(&self) -> Vec<Option<usize>> {
+        let mut parents = vec![None; self.nodes.len()];
+        for node in 0..self.nodes.len() {
+            for child in self.under(node) {
+                parents[child] = Some(node);
+            }
+        }
+        parents
+    }
+
+    /// Every node once, each after the one it is under: those under none as the file lists
+    /// them, then theirs, a level at a time. Nodes that are no tree (one under itself, or
+    /// named twice) are [`Error::Ring`]: so where this is `Ok`, the way up `parents` from any
+    /// node ends.
+    pub fn order(&self, parents: &[Option<usize>]) -> Result<Vec<usize>, Error> {
+        let order = self.with_all_under(self.tops(parents));
+        // As many as the file has is not each of them once: one named twice makes up the
+        // count for one in a ring, which nothing under no other leads to.
+        let mut listed = vec![false; self.nodes.len()];
+        let each_once = order.len() == self.nodes.len()
+            && order
+                .iter()
+                .all(|node| !std::mem::replace(&mut listed[*node], true));
+        if each_once {
+            Ok(order)
+        } else {
+            Err(Error::Ring)
+        }
+    }
+
+    /// The nodes of the scene it opens on with all under them, a level at a time: the
+    /// scene's as it lists them, or, where it names no scene, those under no other.
+    pub fn shown(&self, parents: &[Option<usize>]) -> Vec<usize> {
+        let scene = self.scenes.get(self.scene.unwrap_or(0));
+        let roots = match scene.and_then(|scene| scene.nodes.as_ref()) {
+            Some(roots) => roots
+                .iter()
+                .copied()
+                .filter(|root| *root < self.nodes.len())
+                .collect(),
+            None => self.tops(parents),
+        };
+        self.with_all_under(roots)
+    }
+
+    fn tops(&self, parents: &[Option<usize>]) -> Vec<usize> {
+        (0..self.nodes.len())
+            .filter(|node| parents[*node].is_none())
+            .collect()
+    }
+
+    /// `nodes` and then all under them, stopping once more are listed than the file has.
+    fn with_all_under(&self, mut nodes: Vec<usize>) -> Vec<usize> {
+        let mut next = 0;
+        while next < nodes.len() && nodes.len() <= self.nodes.len() {
+            nodes.extend(self.under(nodes[next]));
+            next += 1;
+        }
+        nodes
+    }
+
     /// The bytes of buffer view `view`, from `buffers`, the file's buffers in order.
     pub fn view<'a, B: AsRef<[u8]>>(
         &self,

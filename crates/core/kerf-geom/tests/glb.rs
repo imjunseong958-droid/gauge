@@ -198,6 +198,202 @@ fn a_glb_read_by_its_bytes_reads_whatever_its_header_says_while_its_chunks_are_w
     assert_eq!(kinds, [Ok(glb::JSON), Err(Error::EndsEarly)]);
 }
 
+/// A file of nodes that name these children, and nothing else.
+fn nodes_naming(children: &[Vec<usize>]) -> Document {
+    let nodes: Vec<_> = children
+        .iter()
+        .map(|named| json!({"children": named}))
+        .collect();
+    Document::of(&json!({"nodes": nodes}))
+}
+
+/// Whether nodes naming these children are a tree or trees, by glTF's own rule: no node is
+/// named twice, and the way up from each ends.
+fn trees(children: &[Vec<usize>]) -> bool {
+    let nodes = children.len();
+    let mut named = vec![0; nodes];
+    let mut above = vec![None; nodes];
+    for (node, names) in children.iter().enumerate() {
+        for &child in names.iter().filter(|child| **child < nodes) {
+            named[child] += 1;
+            above[child] = Some(node);
+        }
+    }
+    named.iter().all(|times| *times <= 1)
+        && (0..nodes).all(|node| {
+            // A way up that ends has fewer steps than there are nodes.
+            (0..nodes).try_fold(node, |at, _| above[at]).is_none()
+        })
+}
+
+/// Checks the order [`Document::order`] gives nodes naming `children`: trees in an order
+/// that is each node once, each after the one it is under, a level at a time; anything else
+/// refused as a ring. Says whether they were trees.
+fn ordered_or_refused(children: &[Vec<usize>]) -> bool {
+    let doc = nodes_naming(children);
+    let nodes = children.len();
+    let parents = doc.parents();
+    let trees = trees(children);
+    match doc.order(&parents) {
+        Err(error) => {
+            assert_eq!(error, Error::Ring, "{children:?}");
+            assert!(!trees, "trees were refused: {children:?}");
+        }
+        Ok(order) => {
+            assert!(trees, "nodes that are no tree were ordered: {children:?}");
+            let mut place = vec![None; nodes];
+            for (at, node) in order.iter().enumerate() {
+                assert_eq!(place[*node].replace(at), None, "{children:?}: twice");
+            }
+            assert_eq!(order.len(), nodes, "{children:?}");
+            for node in 0..nodes {
+                assert!(parents[node].is_none_or(|parent| place[parent] < place[node]));
+            }
+            // Those under none as the file lists them, then theirs as they name them.
+            let mut want: Vec<usize> = (0..nodes).filter(|node| parents[*node].is_none()).collect();
+            let mut next = 0;
+            while next < want.len() {
+                want.extend(children[want[next]].iter().filter(|child| **child < nodes));
+                next += 1;
+            }
+            assert_eq!(order, want, "{children:?}");
+            // A file with no scene shows them all, in that order.
+            assert_eq!(doc.shown(&parents), order, "{children:?}");
+        }
+    }
+    trees
+}
+
+#[test]
+fn nodes_are_ordered_each_after_the_one_it_is_under_or_refused_as_a_ring() {
+    // Every file of up to three nodes that each name up to two children, one past the
+    // file's nodes among them.
+    let (mut read, mut refused) = (0, 0);
+    for nodes in 0..=3usize {
+        let mut named: Vec<Vec<usize>> = vec![Vec::new()];
+        for first in 0..=nodes {
+            named.push(vec![first]);
+            named.extend((0..=nodes).map(|second| vec![first, second]));
+        }
+        let mut choice = vec![0; nodes];
+        loop {
+            let children: Vec<Vec<usize>> = choice.iter().map(|at| named[*at].clone()).collect();
+            if ordered_or_refused(&children) {
+                read += 1;
+            } else {
+                refused += 1;
+            }
+            let Some(turn) = choice.iter().position(|at| at + 1 < named.len()) else {
+                break;
+            };
+            choice[..turn].fill(0);
+            choice[turn] += 1;
+        }
+    }
+    assert_eq!(read + refused, 1 + 7 + 169 + 9261);
+    assert!(
+        read > 100 && refused > 100,
+        "{read} read, {refused} refused"
+    );
+
+    // As many names as nodes is not each node once: node 1 named twice makes up the count
+    // for node 2, under itself, which nothing leads to.
+    assert!(!ordered_or_refused(&[vec![1, 1], vec![], vec![2]]));
+    assert!(!ordered_or_refused(&[vec![2], vec![2], vec![], vec![3]]));
+    // A file that lists each node before the one it is under is read from its last.
+    let upward: Vec<Vec<usize>> = (0..2000usize)
+        .map(|node| node.checked_sub(1).into_iter().collect())
+        .collect();
+    assert!(ordered_or_refused(&upward));
+    assert_eq!(
+        nodes_naming(&upward)
+            .order(&nodes_naming(&upward).parents())
+            .unwrap(),
+        (0..2000).rev().collect::<Vec<_>>()
+    );
+    // Rings as long as a file is, and a node that names itself over and over, end.
+    let ring: Vec<Vec<usize>> = (0..20_000).map(|node| vec![(node + 1) % 20_000]).collect();
+    assert!(!ordered_or_refused(&ring));
+    let mut tailed = ring.clone();
+    tailed.push(vec![0]);
+    assert!(!ordered_or_refused(&tailed));
+    assert!(!ordered_or_refused(&[vec![0; 20_000]]));
+    assert!(!ordered_or_refused(&[vec![1; 20_000], vec![]]));
+}
+
+/// Trees of up to nine nodes, listed in any order, and what one or two more names make of
+/// them: a node named twice, a ring, or a name past the file's nodes.
+fn named_children() -> impl Strategy<Value = Vec<Vec<usize>>> {
+    (1usize..10).prop_flat_map(|nodes| {
+        (
+            Just((0..nodes).collect::<Vec<usize>>()).prop_shuffle(),
+            proptest::collection::vec(
+                proptest::option::weighted(0.8, any::<prop::sample::Index>()),
+                nodes,
+            ),
+            proptest::collection::vec((0..nodes, 0..nodes + 1), 0..3),
+        )
+            .prop_map(move |(listed, above, more)| {
+                let mut children = vec![Vec::new(); nodes];
+                // Each hangs under one before it, or under none.
+                for (node, above) in above.iter().enumerate().skip(1) {
+                    if let Some(above) = above {
+                        children[listed[above.index(node)]].push(listed[node]);
+                    }
+                }
+                for (from, to) in more {
+                    children[from].push(to);
+                }
+                children
+            })
+    })
+}
+
+proptest! {
+    #[test]
+    fn any_nodes_are_ordered_as_trees_or_refused_as_a_ring(children in named_children()) {
+        ordered_or_refused(&children);
+    }
+}
+
+#[test]
+fn a_scene_shows_the_nodes_it_names_and_all_under_them() {
+    let nodes = json!([
+        {"children": [3]}, {}, {"children": [0, 9]}, {}, {"children": [1]},
+    ]);
+    let shown = |more: serde_json::Value| {
+        let mut file = json!({"nodes": nodes});
+        for (key, value) in more.as_object().unwrap() {
+            file[key] = value.clone();
+        }
+        let doc = Document::of(&file);
+        doc.shown(&doc.parents())
+    };
+    // No scene: those under no other as the file lists them, then theirs.
+    assert_eq!(shown(json!({})), [2, 4, 0, 1, 3]);
+    assert_eq!(shown(json!({"scenes": [{}]})), [2, 4, 0, 1, 3]);
+    // The scene it opens on, or its first: the nodes it names that the file has, as it
+    // names them, with all under them.
+    let scenes = json!([{"nodes": [4, 7, 0]}, {"nodes": [2]}, {"nodes": []}]);
+    assert_eq!(shown(json!({"scenes": scenes})), [4, 0, 1, 3]);
+    assert_eq!(shown(json!({"scenes": scenes, "scene": 1})), [2, 0, 3]);
+    assert_eq!(shown(json!({"scenes": scenes, "scene": 2})), [0usize; 0]);
+    // A scene the file has not shows what a file with no scene does.
+    assert_eq!(
+        shown(json!({"scenes": scenes, "scene": 5})),
+        [2, 4, 0, 1, 3]
+    );
+    // The node each is under is the last that names it.
+    let twice = Document::of(&json!({"nodes": [{"children": [2]}, {"children": [2, 1]}, {}]}));
+    assert_eq!(twice.parents(), [None, Some(1), Some(1)]);
+    // A scene on a ring ends.
+    let ring = Document::of(&json!({
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"children": [1]}, {"children": [0]}],
+    }));
+    assert!(ring.shown(&ring.parents()).len() <= 4);
+}
+
 /// A file's buffers, in order.
 type Buffers<'a> = &'a [&'a [u8]];
 

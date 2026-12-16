@@ -728,6 +728,50 @@ fn a_file_whose_accessor_starts_past_any_buffer_is_said_when_the_sequence_is_pla
     );
 }
 
+/// A file whose nodes are no tree is refused, and says so: a node under itself, two each
+/// under the other, one under two, and one named twice beside a ring nothing leads to (as
+/// many names as nodes, and not each node once).
+#[test]
+fn a_file_whose_nodes_are_no_tree_is_refused_and_says_so() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let read = |nodes: &str| {
+        let mut file = Writing::default();
+        let (points, indices) = file.sheet();
+        file.glb(
+            folder.path(),
+            "nodes.glb",
+            &format!(
+                "\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":{nodes},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"indices\":{indices}}}]}}]"
+            ),
+        );
+        from_file(folder.path(), "nodes.glb", "", Pass::Picture).map(|_| ())
+    };
+    for (what, nodes) in [
+        ("a node under itself", r#"[{"mesh":0,"children":[0]}]"#),
+        (
+            "two nodes each under the other",
+            r#"[{"mesh":0},{"children":[2]},{"children":[1]}]"#,
+        ),
+        (
+            "a node under two",
+            r#"[{"mesh":0,"children":[2]},{"children":[2]},{}]"#,
+        ),
+        (
+            "a node named twice beside a ring",
+            r#"[{"mesh":0,"children":[1,1]},{},{"children":[2]}]"#,
+        ),
+    ] {
+        let refused = read(nodes)
+            .err()
+            .unwrap_or_else(|| panic!("{what} was read"));
+        assert!(
+            refused.contains("its nodes go round in a ring"),
+            "{what}: {refused}"
+        );
+    }
+    read(r#"[{"mesh":0,"children":[1,2]},{},{"children":[3]},{}]"#).expect("a tree of nodes");
+}
+
 /// The sheet as a `.glb` named `name` in `folder`, with the views and accessors `change` says
 /// and the more of its primitive's JSON it gives, and what it draws, or why it does not.
 fn sheet_drawn(

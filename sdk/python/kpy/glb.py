@@ -1647,7 +1647,9 @@ class GlbDocument:
         while k < len(order) and len(order) <= count:
             order.extend(under(told[order[k]]))
             k += 1
-        if len(order) != count:
+        # As many as the file has is not each of them once: one named twice makes up the count
+        # for one in a ring.
+        if len(order) != count or len(set(order)) != count:
             raise ValueError("malformed GLB: its nodes go round in a ring")
         places: list[list[list[float]]] = [_REST_IDENTITY] * count
         for i in order:

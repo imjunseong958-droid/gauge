@@ -1735,8 +1735,6 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
     let unread = |error: glb::Error| EngineError::msg(format!("GLB: {error}"));
 
     let nodes = &doc.nodes;
-    let mut node_worlds: Vec<[f64; 16]> = Vec::new();
-    let mut node_parents: Vec<Option<usize>> = Vec::new();
     // Each mesh a node holds: the mesh, where the node puts it, and the skin the node gives it.
     let mut mesh_instances: Vec<(usize, [f64; 16], Option<usize>)> = Vec::new();
     let mul_mat4 = |a: [f64; 16], b: [f64; 16]| -> [f64; 16] {
@@ -1744,6 +1742,7 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             .to_col_major_f64()
     };
     let ident4 = kerf_geom::Mat4::IDENTITY.to_col_major_f64();
+    let mut node_worlds = vec![ident4; nodes.len()];
     // A node's place a number at a time, each one that is not a number the identity's.
     let local_mat4 = |node: usize| -> [f64; 16] {
         let node = &root["nodes"][node];
@@ -1770,44 +1769,21 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
         let rot = kerf_geom::lie::Quat::new(r[3], r[0], r[1], r[2]).normalized();
         kerf_geom::Mat4::from_trs([tx, ty, tz], rot, [sx, sy, sz]).to_col_major_f64()
     };
-    if !nodes.is_empty() {
-        let mut parent_of = vec![None::<usize>; nodes.len()];
-        for (pi, node) in nodes.iter().enumerate() {
-            for &ci in node.children.iter().flatten() {
-                if ci < nodes.len() {
-                    parent_of[ci] = Some(pi);
-                }
-            }
+    // Each node's place after the one it is under, and the mesh of each node that holds one.
+    let node_parents = doc.parents();
+    for node in doc.order(&node_parents).map_err(unread)? {
+        let loc = local_mat4(node);
+        node_worlds[node] = match node_parents[node] {
+            Some(parent) => mul_mat4(node_worlds[parent], loc),
+            None => loc,
+        };
+    }
+    for ni in 0..nodes.len() {
+        if let Some(mi) = nodes[ni].mesh
+            && mi < doc.meshes.len()
+        {
+            mesh_instances.push((mi, node_worlds[ni], nodes[ni].skin));
         }
-        node_worlds.resize(nodes.len(), ident4);
-        let mut computed = vec![false; nodes.len()];
-        for ni in 0..nodes.len() {
-            let mut chain = Vec::new();
-            let mut cur = Some(ni);
-            let mut steps = 0;
-            while let Some(k) = cur {
-                if computed[k] || steps > nodes.len() {
-                    break;
-                }
-                chain.push(k);
-                cur = parent_of[k];
-                steps += 1;
-            }
-            for &k in chain.iter().rev() {
-                let loc = local_mat4(k);
-                node_worlds[k] = match parent_of[k] {
-                    Some(p) => mul_mat4(node_worlds[p], loc),
-                    None => loc,
-                };
-                computed[k] = true;
-            }
-            if let Some(mi) = nodes[ni].mesh
-                && mi < doc.meshes.len()
-            {
-                mesh_instances.push((mi, node_worlds[ni], nodes[ni].skin));
-            }
-        }
-        node_parents = parent_of;
     }
     if mesh_instances.is_empty() {
         for mi in 0..doc.meshes.len() {
@@ -1918,8 +1894,6 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             "GLB contained no readable triangle primitives",
         ));
     }
-    // Whether a joint hangs under a ring of nodes, which has no top to read it from.
-    let mut ring = false;
     let cage = match (no_cage, cage_skin) {
         (Some(why), _) => Err(why),
         (None, None) => Err("its mesh has no skin"),
@@ -1947,19 +1921,18 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             for &node in &joint_nodes {
                 is_joint[node] = true;
             }
-            let above = above_each(&node_parents, &is_joint);
             let mut anchors = Vec::with_capacity(joint_nodes.len());
             let mut names = Vec::with_capacity(joint_nodes.len());
             for (&node, bind) in joint_nodes.iter().zip(&binds) {
                 let world = node_worlds[node];
                 let anchor = [world[12], world[13], world[14]];
-                match above[node] {
-                    Above::Nothing => {}
-                    Above::Joint => return Err("its handles hang on one another"),
-                    Above::Ring => {
-                        ring = true;
-                        return Err("its nodes hang in a ring");
+                // Its nodes are a tree, so the way up from a joint ends.
+                let mut above = node_parents[node];
+                while let Some(parent) = above {
+                    if is_joint[parent] {
+                        return Err("its handles hang on one another");
                     }
+                    above = node_parents[parent];
                 }
                 // A handle moves and turns its joint's own place: with a turned or sized joint,
                 // or one under a turned node, that is not a turn about the anchor in the mesh's
@@ -2001,60 +1974,11 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             })
         })(),
     };
-    if ring {
-        return Err(EngineError::msg(
-            "GLB: a joint hangs under a ring of nodes, each under the next",
-        ));
-    }
     Ok(GlbRead {
         positions,
         indices,
         cage,
     })
-}
-
-/// What a node hangs under, up its parents: a joint, nothing, or a ring of nodes with no joint
-/// in it, which goes on without end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Above {
-    Nothing,
-    Joint,
-    Ring,
-}
-
-/// [`Above`] for each node, by `parents` (each within them) and which nodes are joints: each
-/// node's parents walked once, in all.
-fn above_each(parents: &[Option<usize>], is_joint: &[bool]) -> Vec<Above> {
-    let mut above: Vec<Option<Above>> = vec![None; parents.len()];
-    // The walk that last passed each node, by the node it started from.
-    let mut walked = vec![usize::MAX; parents.len()];
-    let mut path = Vec::new();
-    for start in 0..parents.len() {
-        path.clear();
-        let mut at = start;
-        let found = loop {
-            if let Some(known) = above[at] {
-                break known;
-            }
-            if walked[at] == start {
-                break Above::Ring;
-            }
-            walked[at] = start;
-            path.push(at);
-            match parents[at] {
-                None => break Above::Nothing,
-                Some(parent) if is_joint[parent] => break Above::Joint,
-                Some(parent) => at = parent,
-            }
-        };
-        for &node in &path {
-            above[node] = Some(found);
-        }
-    }
-    above
-        .into_iter()
-        .map(|above| above.unwrap_or(Above::Nothing))
-        .collect()
 }
 
 /// Whether the upper-left 3x3 of a column-major 4x4 is the identity: no turn, size or shear.
@@ -4127,32 +4051,109 @@ mod tests {
     fn a_cage_under_a_ring_of_nodes_is_refused_and_does_not_hang() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("ring.glb");
-        let mesh = |nodes: Value| {
+        let mesh = |nodes: Value, joints: [usize; 2]| {
             triangle_glb(|gltf| {
                 gltf["nodes"] = nodes;
-                gltf["skins"] = serde_json::json!([{"joints": [2, 3]}]);
+                gltf["skins"] = serde_json::json!([{"joints": joints}]);
             })
         };
-        // Nodes 0 and 1 each hang under the other, and joint 2 under them.
-        let ring = serde_json::json!([
-            {"children": [1, 2]}, {"children": [0]}, {}, {}, {"mesh": 0, "skin": 0},
-        ]);
-        std::fs::write(&path, mesh(ring)).unwrap();
-        let (sent, read) = std::sync::mpsc::channel();
-        let reading = path.clone();
-        std::thread::spawn(move || {
-            let _ = sent.send(local_mesh_from_glb(&reading).map(|_| ()));
-        });
-        let read = read
-            .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("a ring of nodes is read without end");
-        assert!(read.is_err(), "a cage under a ring of nodes was read");
+        for (what, nodes, joints) in [
+            (
+                "nodes 0 and 1 each under the other, and joint 2 under them",
+                serde_json::json!([
+                    {"children": [1, 2]}, {"children": [0]}, {}, {}, {"mesh": 0, "skin": 0},
+                ]),
+                [2, 3],
+            ),
+            (
+                // Node 1, named four times, makes the names as many as the nodes.
+                "joint 4 under nodes 2 and 3, each under the other, which nothing leads to",
+                serde_json::json!([
+                    {"children": [1, 1, 1, 1]}, {}, {"children": [3]}, {"children": [2, 4]}, {},
+                    {"mesh": 0, "skin": 0},
+                ]),
+                [4, 1],
+            ),
+        ] {
+            std::fs::write(&path, mesh(nodes, joints)).unwrap();
+            let (sent, read) = std::sync::mpsc::channel();
+            let reading = path.clone();
+            std::thread::spawn(move || {
+                let cage = local_mesh_from_glb(&reading).map(|_| ());
+                let corners = read_glb_geometry(&reading).map(|_| ());
+                let _ = sent.send([cage, corners].map(|read| read.map_err(|why| why.to_string())));
+            });
+            let read = read
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("{what}: read without end"));
+            let ring = Err("GLB: its nodes go round in a ring".to_owned());
+            assert_eq!(read, [ring.clone(), ring], "{what}");
+        }
         // The same nodes with no ring hang the cage nowhere it cannot read.
         let tree = serde_json::json!([
             {"children": [1, 2]}, {}, {}, {}, {"mesh": 0, "skin": 0},
         ]);
-        std::fs::write(&path, mesh(tree)).unwrap();
+        std::fs::write(&path, mesh(tree, [2, 3])).unwrap();
         let (_, no_cage) = local_mesh_from_glb(&path).unwrap();
         assert_eq!(no_cage, None);
+    }
+
+    #[test]
+    fn a_glb_puts_its_meshes_where_its_nodes_do_however_it_lists_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("nodes.glb");
+        // A mesh under a node moved and turned, sized and moved itself, and a second under
+        // it placed by a matrix: listed from the top down, and from the bottom up.
+        let top = |under: usize| {
+            serde_json::json!({
+                "translation": [1.0, 2.0, 3.0], "rotation": [0.0, 0.6, 0.0, 0.8],
+                "children": [under],
+            })
+        };
+        let middle = |under: usize| {
+            serde_json::json!({
+                "scale": [2.0, 0.5, 1.5], "translation": [0.25, 0.0, -1.0], "mesh": 0,
+                "children": [under],
+            })
+        };
+        let bottom = serde_json::json!({
+            "matrix": [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0.5, 0.25, 0.125, 1], "mesh": 0,
+        });
+        let read = |nodes: Value| {
+            std::fs::write(&path, triangle_glb(|gltf| gltf["nodes"] = nodes)).unwrap();
+            let (corners, triangles) = read_glb_geometry(&path).unwrap();
+            assert_eq!(triangles, [[0, 1, 2], [3, 4, 5]]);
+            corners
+                .iter()
+                .map(|corner| corner.map(f32::to_bits))
+                .collect::<Vec<_>>()
+        };
+        let down = read(serde_json::json!([top(1), middle(2), bottom]));
+        let up = read(serde_json::json!([bottom, middle(0), top(1)]));
+        // The meshes are read in the order of the nodes that hold them.
+        assert_eq!(down[..3], up[3..]);
+        assert_eq!(down[3..], up[..3]);
+        // The corner at the mesh's own middle is where each node's place, after those above
+        // it, puts it: a quarter turn and more about y, by the quaternion (0, 0.6, 0, 0.8).
+        let turned = |[x, y, z]: [f64; 3]| [0.28 * x + 0.96 * z, y, -0.96 * x + 0.28 * z];
+        let placed = |at: [f64; 3]| {
+            let [x, y, z] = turned(at);
+            [(x + 1.0) as f32, (y + 2.0) as f32, (z + 3.0) as f32]
+        };
+        let near = |got: [u32; 3], want: [f32; 3]| {
+            got.iter()
+                .zip(want)
+                .all(|(got, want)| (f32::from_bits(*got) - want).abs() < 1e-5)
+        };
+        assert!(near(down[0], placed([0.25, 0.0, -1.0])), "{:?}", down[0]);
+        // The matrix puts its own middle at (0.5, 0.25, 0.125), which the node above sizes.
+        assert!(
+            near(
+                down[3],
+                placed([0.25 + 2.0 * 0.5, 0.5 * 0.25, -1.0 + 1.5 * 0.125])
+            ),
+            "{:?}",
+            down[3]
+        );
     }
 }

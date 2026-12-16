@@ -1263,7 +1263,7 @@ module crates/engine/kerf-compose/src/draw/share.rs
 module crates/engine/kerf-compose/src/draw/spare.rs
 module crates/engine/kerf-compose/src/draw/stack.rs lines=956
 module crates/engine/kerf-compose/src/draw/three_d.rs lines=3304
-module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2667
+module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2631
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4447
@@ -1329,7 +1329,7 @@ module crates/engine/kerf-render/src/lib.rs lines=2368
 module crates/engine/kerf-render/src/mixed.rs lines=997
 module crates/engine/kerf-render/src/sections.rs pub
 module crates/engine/kerf-render/src/still.rs pub lines=1771
-module crates/engine/kerf-solve/src/adjoint_fit.rs pub lines=3162
+module crates/engine/kerf-solve/src/adjoint_fit.rs pub lines=3092
 module crates/engine/kerf-solve/src/cage_fit.rs pub lines=1341
 module crates/engine/kerf-solve/src/camera_track.rs pub lines=1676
 module crates/engine/kerf-solve/src/eye.rs pub

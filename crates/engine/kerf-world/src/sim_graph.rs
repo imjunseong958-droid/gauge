@@ -43,6 +43,9 @@ use crate::backend::{sim_gpu_backend, PointWrangleRequest, VbdSurfaceRequest};
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
 
+mod coupled;
+pub(crate) use coupled::Continua;
+
 /// Pre-compiled [`kerf_kernel::program::CompiledProgram`] in [`kerf_kernel::program::KernelDomain::Field`]
 /// shared across DOP solvers (`Mpm`, `SmokeFluid`) and closed-loop `SimEnv` worlds.
 ///
@@ -2224,100 +2227,14 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 world.articulations.push(art);
             }
 
-            if let Some(ms) = mpm {
-                let eval = eval_geo_graph(&ms.graph)
-                    .map_err(|e| EngineError::msg(format!("evaluating coupled mpm geo: {e}")))?;
-                let mut solver = MpmSolver::new(MpmConfig {
-                    dims: ms.dims,
-                    voxel_size: ms.voxel_size,
-                    origin: ms.origin,
-                    gravity: *gravity,
-                    material: MpmMaterial::from(&ms.material),
-                    ..MpmConfig::default()
-                })
-                .map_err(|e| EngineError::msg(format!("initializing coupled mpm: {e}")))?;
-                solver
-                    .seed_from_geo(
-                        &eval.geo,
-                        ms.particle_spacing,
-                        ms.density,
-                        ms.initial_velocity,
-                    )
-                    .map_err(|e| EngineError::msg(format!("seeding coupled mpm: {e}")))?;
-                world.mpm = Some(solver);
+            let step_flicks = ((FLICKS_PER_SECOND as f64) * dt).round().max(1.0) as i64;
+            let cloth_base_geo = Continua {
+                mpm: mpm.as_ref(),
+                fluid: fluid.as_ref(),
+                cloth: cloth.as_ref(),
+                rods,
             }
-
-            if let Some(fs) = fluid {
-                let cfg = FluidConfig {
-                    dims: fs.dims,
-                    voxel_size: fs.voxel_size,
-                    origin: fs.origin,
-                    buoyancy_beta: fs.buoyancy_beta,
-                    ..FluidConfig::default()
-                };
-                world.fluid = Some(FluidGrid::new(cfg).map_err(EngineError::msg)?);
-                world.fluid_emitters = fs
-                    .emitters
-                    .iter()
-                    .map(|e| FluidEmitter {
-                        center: e.center,
-                        radius: e.radius,
-                        density_rate: e.density_rate,
-                        temperature: e.temperature,
-                        fuel_rate: e.fuel_rate,
-                        velocity: e.velocity,
-                    })
-                    .collect();
-            }
-
-            let mut cloth_base_geo: Option<GeoTable> = None;
-            if let Some(cs) = cloth {
-                let eval = eval_geo_graph(&cs.graph)
-                    .map_err(|e| EngineError::msg(format!("evaluating coupled cloth geo: {e}")))?;
-                let tris = eval.geo.triangulate_point_indices();
-                if tris.is_empty() {
-                    return Err(EngineError::msg(
-                        "coupled cloth requires input surface geometry with at least one polygon",
-                    ));
-                }
-                let step_flicks = ((FLICKS_PER_SECOND as f64) * dt).round().max(1.0) as i64;
-                let mut spec =
-                    SurfaceMeshSpec::try_new(eval.geo.positions.clone(), tris, step_flicks)
-                        .map_err(|e| {
-                            EngineError::msg(format!("building coupled cloth spec: {e}"))
-                        })?;
-                spec.gravity = *gravity;
-                spec.stretch_stiffness = cs.stretch_stiffness.max(0.0);
-                spec.bending_stiffness = cs.bending_stiffness.max(0.0);
-                spec.area_density = cs.area_density.max(1e-4);
-                spec.linear_damping = cs.linear_damping.max(0.0);
-                for &v in &cs.pinned_vertices {
-                    if v < spec.pinned.len() {
-                        spec.pinned[v] = true;
-                    }
-                }
-                let state = spec.initial_state();
-                world.cloth = Some((spec, state));
-                world.cloth_contact_margin = cs.contact_margin.max(1e-4);
-                cloth_base_geo = Some(eval.geo);
-            }
-
-            for rs in rods {
-                let mut rod = CosseratRod::straight(
-                    rs.start,
-                    rs.end,
-                    rs.segments,
-                    CosseratRodConfig {
-                        radius: rs.radius,
-                        gravity: *gravity,
-                        ..CosseratRodConfig::default()
-                    },
-                );
-                for &idx in &rs.pinned_nodes {
-                    rod.pin_node(idx, None);
-                }
-                world.rods.push(rod);
-            }
+            .put_into(&mut world, step_flicks, "coupled")?;
 
             let mut max_speed = 0.0f64;
             let mut min_y = f64::INFINITY;

@@ -30,16 +30,16 @@ use kerf_interchange::urdf::read_urdf;
 use kerf_media::error::{EngineError, Result};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::coupling::CoupledMultiphysicsWorld;
-use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
-use kerf_sim::mpm::{MpmConfig, MpmMaterial, MpmSolver};
-use kerf_sim::rod::{CosseratRod, CosseratRodConfig};
+use kerf_sim::mpm::{MpmMaterial, MpmSolver};
 use kerf_sim::world::{Collider, RigidBody};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
-use crate::sim_graph::{CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec};
+use crate::sim_graph::{
+    Continua, CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec,
+};
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
 #[derive(Clone, Debug)]
@@ -964,11 +964,15 @@ impl SimEnv {
         self.last_momentum_residual = 0.0;
 
         // Initialize unified two-way multiphysics substrates (MPM, Fluid, Cloth, Rods) when requested.
-        if self.spec.mpm.is_some()
-            || self.spec.fluid.is_some()
-            || self.spec.cloth.is_some()
-            || !self.spec.rods.is_empty()
-        {
+        let continua = Continua {
+            mpm: self.spec.mpm.as_ref(),
+            fluid: self.spec.fluid.as_ref(),
+            cloth: self.spec.cloth.as_ref(),
+            rods: &self.spec.rods,
+        };
+        self.multiphysics = if continua.is_empty() {
+            None
+        } else {
             let mut world = CoupledMultiphysicsWorld {
                 gravity: self.spec.gravity,
                 static_colliders: vec![Collider::Plane {
@@ -977,108 +981,18 @@ impl SimEnv {
                 }],
                 ..CoupledMultiphysicsWorld::default()
             };
-            if let Some(ms) = &self.spec.mpm {
-                let eval = eval_geo_graph(&ms.graph)
-                    .map_err(|e| EngineError::msg(format!("evaluating env mpm geo: {e}")))?;
-                let mut solver = MpmSolver::new(MpmConfig {
-                    dims: ms.dims,
-                    voxel_size: ms.voxel_size,
-                    origin: ms.origin,
-                    gravity: self.spec.gravity,
-                    material: MpmMaterial::from(&ms.material),
-                    ..MpmConfig::default()
-                })
-                .map_err(|e| EngineError::msg(format!("initializing env mpm: {e}")))?;
-                solver
-                    .seed_from_geo(
-                        &eval.geo,
-                        ms.particle_spacing,
-                        ms.density,
-                        ms.initial_velocity,
-                    )
-                    .map_err(|e| EngineError::msg(format!("seeding env mpm: {e}")))?;
-                world.mpm = Some(solver);
-            }
-            if let Some(fs) = &self.spec.fluid {
-                let cfg = FluidConfig {
-                    dims: fs.dims,
-                    voxel_size: fs.voxel_size,
-                    origin: fs.origin,
-                    buoyancy_beta: fs.buoyancy_beta,
-                    ..FluidConfig::default()
-                };
-                world.fluid = Some(FluidGrid::new(cfg).map_err(EngineError::msg)?);
-                world.fluid_emitters = fs
-                    .emitters
-                    .iter()
-                    .map(|e| FluidEmitter {
-                        center: e.center,
-                        radius: e.radius,
-                        density_rate: e.density_rate,
-                        temperature: e.temperature,
-                        fuel_rate: e.fuel_rate,
-                        velocity: e.velocity,
-                    })
-                    .collect();
-            }
-            if let Some(cs) = &self.spec.cloth {
-                let eval = eval_geo_graph(&cs.graph)
-                    .map_err(|e| EngineError::msg(format!("evaluating env cloth geo: {e}")))?;
-                let tris = eval.geo.triangulate_point_indices();
-                if tris.is_empty() {
-                    return Err(EngineError::msg(
-                        "env cloth requires input surface geometry with at least one polygon",
-                    ));
-                }
-                let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
-                    self.spec.fps
-                } else {
-                    24.0
-                };
-                let sub = self.spec.substeps.max(1) as f64;
-                let step_flicks = ((kerf_model::time::FLICKS_PER_SECOND as f64) / (fps * sub))
-                    .round()
-                    .max(1.0) as i64;
-                let mut spec = kerf_sim::surface::SurfaceMeshSpec::try_new(
-                    eval.geo.positions.clone(),
-                    tris,
-                    step_flicks,
-                )
-                .map_err(|e| EngineError::msg(format!("building env cloth spec: {e}")))?;
-                spec.gravity = self.spec.gravity;
-                spec.stretch_stiffness = cs.stretch_stiffness.max(0.0);
-                spec.bending_stiffness = cs.bending_stiffness.max(0.0);
-                spec.area_density = cs.area_density.max(1e-4);
-                spec.linear_damping = cs.linear_damping.max(0.0);
-                for &v in &cs.pinned_vertices {
-                    if v < spec.pinned.len() {
-                        spec.pinned[v] = true;
-                    }
-                }
-                let state = spec.initial_state();
-                world.cloth = Some((spec, state));
-                world.cloth_contact_margin = cs.contact_margin.max(1e-4);
-            }
-            for rs in &self.spec.rods {
-                let mut rod = CosseratRod::straight(
-                    rs.start,
-                    rs.end,
-                    rs.segments,
-                    CosseratRodConfig {
-                        radius: rs.radius,
-                        gravity: self.spec.gravity,
-                        ..CosseratRodConfig::default()
-                    },
-                );
-                for &idx in &rs.pinned_nodes {
-                    rod.pin_node(idx, None);
-                }
-                world.rods.push(rod);
-            }
-            self.multiphysics = Some(world);
-        } else {
-            self.multiphysics = None;
-        }
+            let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
+                self.spec.fps
+            } else {
+                24.0
+            };
+            let sub = self.spec.substeps.max(1) as f64;
+            let step_flicks = ((kerf_model::time::FLICKS_PER_SECOND as f64) / (fps * sub))
+                .round()
+                .max(1.0) as i64;
+            continua.put_into(&mut world, step_flicks, "env")?;
+            Some(world)
+        };
 
         if !self.spec.sensors.is_empty() || self.spec.record_foley {
             let mut rig = crate::sensors_foley::MultimodalSensorRig::new(

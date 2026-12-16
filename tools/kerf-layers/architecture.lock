@@ -810,6 +810,7 @@ edge kerf-world sensors_foley -> env
 edge kerf-world sim_graph -> backend
 edge kerf-world sim_graph -> geo_graph
 edge kerf-world sim_graph -> volume
+edge kerf-world sim_graph::coupled -> geo_graph
 edge kerf-world volume -> backend
 
 module apps/kerf-mcp/src/main.rs
@@ -1349,7 +1350,7 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2665
+module crates/engine/kerf-world/src/env.rs pub lines=2579
 module crates/engine/kerf-world/src/geo_graph.rs pub
 module crates/engine/kerf-world/src/inverse_design.rs pub
 module crates/engine/kerf-world/src/lib.rs
@@ -1370,7 +1371,8 @@ module crates/engine/kerf-world/src/scene_glb/json.rs pub
 module crates/engine/kerf-world/src/scene_glb/shapes.rs pub
 module crates/engine/kerf-world/src/scene_glb/textures.rs pub
 module crates/engine/kerf-world/src/sensors_foley.rs pub
-module crates/engine/kerf-world/src/sim_graph.rs pub lines=2557
+module crates/engine/kerf-world/src/sim_graph.rs pub lines=2476
+module crates/engine/kerf-world/src/sim_graph/coupled.rs
 module crates/engine/kerf-world/src/volume.rs pub
 module tools/kerf-icon/src/lib.rs
 module tools/kerf-icon/src/main.rs

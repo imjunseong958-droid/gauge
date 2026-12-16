@@ -889,7 +889,7 @@ impl Drawing {
                     continue;
                 }
                 self.hash_shown(hash, plan, shown, at)?;
-                hash_pairs(hash, track, place, at);
+                hash_pairs(hash, track, place, at)?;
             }
         }
         if self.captions {
@@ -965,10 +965,14 @@ impl Drawing {
 }
 
 /// Hash the transitions of `track` that mix its clip `place` at `at`, and how far each has got.
-fn hash_pairs(hash: &mut DefaultHasher, track: &TrackPlan, place: usize, at: Time) {
+/// None where one names a track to read: what that track shows is not in the hash.
+fn hash_pairs(hash: &mut DefaultHasher, track: &TrackPlan, place: usize, at: Time) -> Option<()> {
     for pair in track.pairs.iter().filter(|pair| {
         pair.start <= at && at < pair.end && (pair.from == place || pair.to == place)
     }) {
+        if kernel::aux_track(&pair.params).is_some() {
+            return None;
+        }
         format!("{}{:?}", pair.def.id, pair.params).hash(hash);
         (pair.from == place, pair.from_nothing).hash(hash);
         progress(at, pair.start, pair.end).to_bits().hash(hash);
@@ -976,6 +980,7 @@ fn hash_pairs(hash: &mut DefaultHasher, track: &TrackPlan, place: usize, at: Tim
             at.flicks().hash(hash);
         }
     }
+    Some(())
 }
 
 /// A depth pass's greys stretched to the nearest and the farthest it has, as they are

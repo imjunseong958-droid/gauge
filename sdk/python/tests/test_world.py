@@ -2948,11 +2948,11 @@ class WorldUnits(unittest.TestCase):
 
 
 class KernelAuthoringTests(unittest.TestCase):
-    def test_stdlib_catalog_constants_cover_all_34_unique_ids(self):
+    def test_stdlib_catalog_constants_cover_all_35_unique_ids(self):
         from kpy import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
 
-        self.assertEqual(len(STDLIB_ALL), 34)
-        self.assertEqual(len(set(STDLIB_ALL)), 34)
+        self.assertEqual(len(STDLIB_ALL), 35)
+        self.assertEqual(len(set(STDLIB_ALL)), 35)
         self.assertEqual(STDLIB_FX, STDLIB_OPTICS + STDLIB_EFFECTS)
         self.assertEqual(STDLIB_ALL, STDLIB_FX + STDLIB_TRANSITIONS)
 
@@ -3029,6 +3029,8 @@ class KernelAuthoringTests(unittest.TestCase):
             Transition.wipe(angle_deg=35.0, softness=0.08),
             Transition.dip(color="#111111"),
             Transition.whip_blur(strength=1.2),
+            Transition.track_wipe("V4", softness=0.08, edge_glow=2.0, glow_color="#ff7a1a"),
+            Transition.dsl("mix(sample(a, uv), sample(b, uv), step(u, sample(aux, uv).x))", aux="V4"),
         ):
             res = compile_check(spec, kerf_bin=kerf_bin)
             self.assertTrue(res["ok"], f"expected valid kernel, got {res}")

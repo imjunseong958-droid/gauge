@@ -894,7 +894,7 @@ fn builtin_catalog() -> Catalog {
                 "kernel.transition",
                 FxKind::Transition,
                 Domain::Video,
-                "Programmable binary transition mixing outgoing `a` and incoming `b` by progress `u` (0..1) via inline `code` or `stdlib` (e.g. `transition.dissolve`, `transition.radial_wave`, `transition.luma_wipe`, `transition.whip_blur`).",
+                "Programmable binary transition mixing outgoing `a` and incoming `b` by progress `u` (0..1) via inline `code` or `stdlib` (e.g. `transition.dissolve`, `transition.radial_wave`, `transition.luma_wipe`, `transition.whip_blur`), and optional `aux=<track>` (`transition.track_wipe`).",
             )
             .category("Kernel")
             .param(
@@ -904,6 +904,10 @@ fn builtin_catalog() -> Catalog {
             .param(
                 P::text("code", "")
                     .doc("Inline Kerf Kernel DSL expression combining `a`, `b`, and progress `u`."),
+            )
+            .param(
+                P::track("aux")
+                    .doc("Optional video track read as a third picture, `sample(aux, uv)`: a map or a matte that says where and when `b` comes in, hidden or not."),
             )
             .param(P::number("p0", 0.0).doc("User parameter 0."))
             .param(P::number("p1", 0.0).doc("User parameter 1."))

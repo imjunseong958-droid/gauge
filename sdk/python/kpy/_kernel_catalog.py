@@ -67,6 +67,7 @@ FX_PARAMS = (
 TRANSITION_PARAMS = (
     ("stdlib", "text", "transition.dissolve", "Standard-library transition kernel id (used when `code` is empty)."),
     ("code", "text", "", "Inline Kerf Kernel DSL expression combining `a`, `b`, and progress `u`."),
+    ("aux", "track", "", "Optional video track read as a third picture, `sample(aux, uv)`: a map or a matte that says where and when `b` comes in, hidden or not."),
     ("p0", "number", 0.0, "User parameter 0."),
     ("p1", "number", 0.0, "User parameter 1."),
     ("p2", "number", 0.0, "User parameter 2."),
@@ -343,6 +344,14 @@ STDLIB = (
         None,
         "Angled soft linear wipe from a to b (p0=angle_deg, p1=softness).",
         (0.0, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ),
+    (
+        "transition.track_wipe",
+        "transition",
+        "kernel.transition@1",
+        None,
+        "Reveal of b in the order an `aux=<track>` picture's brightness gives, dark first (p0=softness, p1=invert, p2=edge_glow, c0=glow_color).",
+        (0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     ),
     (
         "matte.luma",

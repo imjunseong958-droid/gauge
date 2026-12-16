@@ -91,8 +91,12 @@ fn all_stdlib_kernels_compile_emit_wgsl_and_evaluate_finitely() {
             );
             continue;
         }
-        let compiled = CompiledProgram::compile(k.code)
-            .unwrap_or_else(|e| panic!("stdlib kernel `{}` failed to compile: {e}", k.id));
+        let compiled = if k.kind == stdlib::StdlibKind::Transition {
+            CompiledProgram::compile_transition(k.code)
+        } else {
+            CompiledProgram::compile(k.code)
+        }
+        .unwrap_or_else(|e| panic!("stdlib kernel `{}` failed to compile: {e}", k.id));
         let shader = compiled.emit_wgsl();
         assert!(
             shader.wgsl.contains("fn fused("),
@@ -114,6 +118,7 @@ fn all_stdlib_kernels_compile_emit_wgsl_and_evaluate_finitely() {
             normal: Some(ImageView::new(&normal, w, h)),
             velocity: Some(ImageView::new(&velocity, w, h)),
             ids: Some(ImageView::new(&color, w, h)),
+            third: Some(ImageView::new(&depth, w, h)),
             uniforms: &uniforms,
         };
         let img = compiled.eval_image(&ctx);
@@ -176,6 +181,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &u0,
     });
     let img1 = c1.eval_image(&EvalContext {
@@ -185,6 +191,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &u1,
     });
     let seq_out = c2.eval_image(&EvalContext {
@@ -194,6 +201,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &u2,
     });
 
@@ -217,6 +225,7 @@ fn operator_monoid_fusion_matches_sequential_and_cancels_color_gauge() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &u_fused,
     });
 
@@ -266,6 +275,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_base,
         },
         11,
@@ -287,6 +297,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_plus,
         },
         11,
@@ -300,6 +311,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_minus,
         },
         11,
@@ -331,6 +343,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_fog,
         },
         14,
@@ -351,6 +364,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_fp,
         },
         14,
@@ -364,6 +378,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_fm,
         },
         14,
@@ -399,6 +414,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_mid,
         },
         18,
@@ -423,6 +439,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_up,
         },
         18,
@@ -436,6 +453,7 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &u_dn,
         },
         18,
@@ -488,6 +506,7 @@ fn parser_and_numeric_edge_cases() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &uniforms,
     };
     assert_eq!(p_if.eval_pixel(&ctx, 0, 0), [1.0, 0.0, 0.0, 1.0]);
@@ -533,6 +552,7 @@ fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &uniforms,
     };
     let p_gt = CompiledProgram::compile(
@@ -604,6 +624,7 @@ fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
         normal: None,
         velocity: None,
         ids: Some(ImageView::new(&ids_buf, 4, 2)),
+        third: None,
         uniforms: &uniforms,
     };
     assert_eq!(p_ids.eval_pixel(&ctx_ids, 0, 0), [1.0, 0.0, 0.0, 1.0]);
@@ -637,6 +658,7 @@ fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
         normal: None,
         velocity: None,
         ids: Some(ImageView::new(&id_pair, 2, 1)),
+        third: None,
         uniforms: &iso_u,
     };
     let hit = p_iso.eval_pixel(&ctx_iso, 0, 0);
@@ -662,6 +684,7 @@ fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
         normal: None,
         velocity: Some(ImageView::new(&vel_buf, 1, 1)),
         ids: None,
+        third: None,
         uniforms: &uniforms,
     };
     let v_out = p_vel.eval_pixel(&ctx_vel, 0, 0);
@@ -688,6 +711,7 @@ fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &g_u0,
     };
     let ctx_g1 = EvalContext {
@@ -720,6 +744,7 @@ fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &u_zero_mix,
     };
     let d_param = p_gain.eval_dual(&ctx_zm, 0, 0, DualSeed::Param { stage: 0, index: 0 });
@@ -1229,6 +1254,7 @@ fn surface_and_image_domains_are_strictly_isolated() {
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &u,
     };
     let pt = SurfacePoint::default();
@@ -1242,4 +1268,143 @@ fn surface_and_image_domains_are_strictly_isolated() {
     .is_err());
     assert!(std::panic::catch_unwind(|| img.eval_surface_slice(&[], &u)).is_err());
     assert!(std::panic::catch_unwind(|| img.eval_surface_dual(&pt, &u, DualSeed::Time)).is_err());
+}
+
+fn one_stage(progress: f32, p: [f32; 8], c0: [f32; 4]) -> ProgramUniforms {
+    ProgramUniforms {
+        time: 0.0,
+        progress,
+        onset: 0.0,
+        mix: 1.0,
+        audio: [0.0; 4],
+        stages: vec![StageParams {
+            p,
+            c0,
+            c1: [0.0, 0.0, 0.0, 1.0],
+        }],
+    }
+}
+
+/// A transition's pictures: the two it mixes and the third its `aux` reads.
+fn mixing<'a>(
+    (a, b, third): (&'a [f32], &'a [f32], Option<&'a [f32]>),
+    (w, h): (usize, usize),
+    uniforms: &'a ProgramUniforms,
+) -> EvalContext<'a> {
+    EvalContext {
+        color: ImageView::new(a, w, h),
+        aux: Some(ImageView::new(b, w, h)),
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: None,
+        third: third.map(|px| ImageView::new(px, w, h)),
+        uniforms,
+    }
+}
+
+/// `aux` is an effect's second picture, the same as its `b`, and a transition's third, beside the
+/// `b` it mixes in. Only a program that reads the third is bound the wider layout.
+#[test]
+fn a_transitions_aux_is_a_third_picture() {
+    let (w, h) = (8, 6);
+    let red = synthetic_plane(w, h, |_, _| [1.0, 0.0, 0.0, 1.0]);
+    let green = synthetic_plane(w, h, |_, _| [0.0, 1.0, 0.0, 1.0]);
+    let blue = synthetic_plane(w, h, |_, _| [0.0, 0.0, 1.0, 1.0]);
+    let uniforms = one_stage(0.5, [0.0; 8], [1.0; 4]);
+    let bound = |third| mixing((&red, &green, third), (w, h), &uniforms);
+    let all = |img: &[f32], want: [f32; 4]| img.chunks(4).all(|px| px == want);
+
+    let effect = CompiledProgram::compile("sample(aux, uv)").unwrap();
+    assert!(effect.inputs().contains(InputMask::AUX));
+    assert!(!effect.inputs().contains(InputMask::THIRD));
+    assert!(!effect.inputs().needs_aov_layout());
+    assert!(all(
+        &effect.eval_image(&bound(Some(&blue[..]))),
+        [0.0, 1.0, 0.0, 1.0]
+    ));
+
+    let transition = CompiledProgram::compile_transition("sample(aux, uv)").unwrap();
+    assert!(transition.inputs().contains(InputMask::THIRD));
+    assert!(!transition.inputs().contains(InputMask::AUX));
+    assert!(transition.inputs().needs_aov_layout());
+    assert!(all(
+        &transition.eval_image(&bound(Some(&blue[..]))),
+        [0.0, 0.0, 1.0, 1.0]
+    ));
+    // With no track named, it reads nothing.
+    assert!(all(&transition.eval_image(&bound(None)), [0.0; 4]));
+    let wgsl = transition.emit_wgsl().wgsl;
+    assert!(wgsl.contains("@group(0) @binding(8) var third: texture_2d<f32>;"));
+    assert!(wgsl.contains("fn sample_2d_third(") && wgsl.contains("= sample_2d_third("));
+    assert_ne!(effect.fingerprint(), transition.fingerprint());
+
+    // `b` is the second picture in both, and a transition that reads no third picture is the
+    // program an effect of the same source is.
+    let mixes = "mix(sample(a, uv), sample(b, uv), u)";
+    let (as_effect, as_transition) = (
+        CompiledProgram::compile(mixes).unwrap(),
+        CompiledProgram::compile_transition(mixes).unwrap(),
+    );
+    assert!(all(
+        &as_transition.eval_image(&bound(Some(&blue[..]))),
+        [0.5, 0.5, 0.0, 1.0]
+    ));
+    assert!(!as_transition.inputs().needs_aov_layout());
+    assert_eq!(as_effect.fingerprint(), as_transition.fingerprint());
+    let wgsl = as_transition.emit_wgsl().wgsl;
+    assert!(wgsl.contains("fn sample_2d_src(") && wgsl.contains("fn sample_2d_aux("));
+    assert!(!wgsl.contains("third"));
+}
+
+/// A track wipe is all of `a` when it starts and all of `b` when it ends, whatever the frame's
+/// shape, its softness, its glow, and the way round it goes: between the two, `b` is where the
+/// track's picture is dark, or bright when it is inverted.
+#[test]
+fn a_track_wipe_starts_as_a_and_ends_as_b() {
+    let wipe = stdlib::get("transition.track_wipe").unwrap();
+    let program = CompiledProgram::compile_transition(wipe.code).unwrap();
+    for (w, h) in [(32, 18), (42, 18), (18, 32)] {
+        let a = synthetic_plane(w, h, |u, v| [0.05 + 0.9 * u, 0.05 + 0.9 * v, 0.4, 1.0]);
+        let b = synthetic_plane(w, h, |u, v| [0.9 - 0.8 * v, 0.2, 0.1 + 0.8 * u, 1.0]);
+        // Dark on the left, bright on the right, and nothing at all along the top row.
+        let map = synthetic_plane(w, h, |u, v| {
+            if v < 1.0 / h as f32 {
+                [0.0; 4]
+            } else {
+                [u, u, u, 1.0]
+            }
+        });
+        for (softness, invert, glow) in [(0.05, 0.0, 0.0), (0.3, 0.0, 2.0), (0.05, 1.0, 2.0)] {
+            let mut p = wipe.defaults;
+            (p[0], p[1], p[2]) = (softness, invert, glow);
+            let drawn = |progress: f32| {
+                let uniforms = one_stage(progress, p, [1.0, 0.5, 0.1, 1.0]);
+                program.eval_image(&mixing((&a, &b, Some(&map)), (w, h), &uniforms))
+            };
+            let far = |img: &[f32], want: &[f32]| {
+                img.iter()
+                    .zip(want)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let said = format!("{w}x{h} softness={softness} invert={invert} glow={glow}");
+            assert!(far(&drawn(0.0), &a) < 1e-5, "starts as a: {said}");
+            assert!(far(&drawn(1.0), &b) < 1e-5, "ends as b: {said}");
+            if softness < 0.1 {
+                let half = drawn(0.5);
+                let at = |x: usize| (h / 2 * w + x) * 4;
+                let (first, last) = if invert > 0.5 { (w - 1, 0) } else { (0, w - 1) };
+                let (first, last) = (at(first), at(last));
+                assert!(
+                    far(&half[first..first + 4], &b[first..first + 4]) < 1e-3,
+                    "{said}"
+                );
+                assert!(
+                    far(&half[last..last + 4], &a[last..last + 4]) < 1e-3,
+                    "{said}"
+                );
+            }
+        }
+    }
 }

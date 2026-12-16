@@ -3983,6 +3983,7 @@ version = "0.1.8"
 dependencies = [
  "hex",
  "kerf-generate-api",
+ "kerf-geom",
  "kerf-lang",
  "kerf-model",
  "kerf-paths",

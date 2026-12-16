@@ -252,7 +252,7 @@ fn loudness(wave: &[f64], rate: f64, bands: usize) -> Vec<f64> {
     for (index, sample) in wave.iter().enumerate() {
         real[index] = sample * (0.5 - 0.5 * (2.0 * PI * index as f64 / last).cos());
     }
-    fourier(&mut real, &mut imaginary);
+    kerf_geom::fft::transform(&mut real, &mut imaginary, false);
     // A full-scale sine through the window comes to 1.
     let scale = 4.0 / count.max(1) as f64;
     let per_bin = rate / size as f64;
@@ -277,42 +277,4 @@ fn loudness(wave: &[f64], rate: f64, bands: usize) -> Vec<f64> {
             (1.0 + 20.0 * loudest.log10() / RANGE_DB).clamp(0.0, 1.0)
         })
         .collect()
-}
-
-/// An in-place radix-2 Fourier transform; both lengths a power of two.
-fn fourier(real: &mut [f64], imaginary: &mut [f64]) {
-    let count = real.len();
-    let mut swapped = 0;
-    for index in 1..count {
-        let mut bit = count >> 1;
-        while swapped & bit != 0 {
-            swapped ^= bit;
-            bit >>= 1;
-        }
-        swapped |= bit;
-        if index < swapped {
-            real.swap(index, swapped);
-            imaginary.swap(index, swapped);
-        }
-    }
-    let mut length = 2;
-    while length <= count {
-        let (sin, cos) = (-2.0 * PI / length as f64).sin_cos();
-        for start in (0..count).step_by(length) {
-            let (mut turn_real, mut turn_imaginary) = (1.0, 0.0);
-            for step in 0..length / 2 {
-                let (near, far) = (start + step, start + step + length / 2);
-                let real_far = real[far] * turn_real - imaginary[far] * turn_imaginary;
-                let imaginary_far = real[far] * turn_imaginary + imaginary[far] * turn_real;
-                real[far] = real[near] - real_far;
-                imaginary[far] = imaginary[near] - imaginary_far;
-                real[near] += real_far;
-                imaginary[near] += imaginary_far;
-                let next = turn_real * cos - turn_imaginary * sin;
-                turn_imaginary = turn_real * sin + turn_imaginary * cos;
-                turn_real = next;
-            }
-        }
-        length <<= 1;
-    }
 }

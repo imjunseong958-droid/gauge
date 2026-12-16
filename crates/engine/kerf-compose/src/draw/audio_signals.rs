@@ -62,11 +62,10 @@ const SYNAPSE_TAU_DECAY: f64 = 0.080;
 /// Kernel support in hops (96 hops = 480 ms = 6 * tau_decay).
 const SYNAPSE_SUPPORT_HOPS: usize = 96;
 
-/// Precomputed Hann window, energy sum, and bit-reversal table for `FFT_SIZE`.
+/// Precomputed Hann window and energy sum for `FFT_SIZE`.
 struct FftPlan {
     hann: [f64; FFT_SIZE],
     hann_energy: f64,
-    bit_rev: [usize; FFT_SIZE],
     synapse_kernel: [f64; SYNAPSE_SUPPORT_HOPS + 1],
 }
 
@@ -79,11 +78,6 @@ fn fft_plan() -> &'static FftPlan {
             let w = 0.5 * (1.0 - (2.0 * PI * i as f64 / FFT_SIZE as f64).cos());
             *slot = w;
             hann_energy += w * w;
-        }
-        let mut bit_rev = [0usize; FFT_SIZE];
-        let bits = FFT_SIZE.trailing_zeros();
-        for (i, slot) in bit_rev.iter_mut().enumerate() {
-            *slot = i.reverse_bits() >> (usize::BITS - bits);
         }
         // Peak of exp(-t/td) - exp(-t/ta) occurs at t_peak = (ta*td/(td-ta)) * ln(td/ta).
         let t_peak = (SYNAPSE_TAU_ATTACK * SYNAPSE_TAU_DECAY)
@@ -102,66 +96,9 @@ fn fft_plan() -> &'static FftPlan {
         FftPlan {
             hann,
             hann_energy,
-            bit_rev,
             synapse_kernel,
         }
     })
-}
-
-/// In-place Radix-2 Cooley–Tukey FFT (`re.len() == im.len()`, power of two).
-pub(crate) fn radix2_fft(re: &mut [f64], im: &mut [f64]) {
-    let n = re.len();
-    debug_assert_eq!(n, im.len());
-    debug_assert!(n.is_power_of_two());
-    if n <= 1 {
-        return;
-    }
-    if n == FFT_SIZE {
-        let rev = &fft_plan().bit_rev;
-        for (i, &j) in rev.iter().enumerate() {
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-    } else {
-        let mut j = 0usize;
-        for i in 1..n {
-            let mut bit = n >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j |= bit;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let half = len >> 1;
-        let angle = -2.0 * PI / len as f64;
-        let (w_step_im, w_step_re) = angle.sin_cos();
-        for start in (0..n).step_by(len) {
-            let (mut wr, mut wi) = (1.0_f64, 0.0_f64);
-            for step in 0..half {
-                let u = start + step;
-                let v = u + half;
-                let tr = re[v] * wr - im[v] * wi;
-                let ti = re[v] * wi + im[v] * wr;
-                re[v] = re[u] - tr;
-                im[v] = im[u] - ti;
-                re[u] += tr;
-                im[u] += ti;
-                let next_wr = wr * w_step_re - wi * w_step_im;
-                wi = wr * w_step_im + wi * w_step_re;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
-    }
 }
 
 /// Exact zero-order-hold analytical state-transition matrix $\exp(\mathbf{A}\Delta t)$ for a
@@ -241,7 +178,7 @@ pub(crate) fn analyze_hops(
         }
         raw_audio[hop] = (energy_sum / plan.hann_energy).sqrt();
 
-        radix2_fft(&mut re, &mut im);
+        kerf_geom::fft::transform(&mut re, &mut im, false);
 
         let cur_slot = hop % (SUPERFLUX_LAG + 1);
         let lag_slot = (hop + 1) % (SUPERFLUX_LAG + 1);
@@ -744,7 +681,7 @@ mod tests {
         for _ in 0..10 {
             re.copy_from_slice(&input);
             im.fill(0.0);
-            radix2_fft(&mut re, &mut im);
+            kerf_geom::fft::transform(&mut re, &mut im, false);
         }
         let fft_us = t1.elapsed().as_secs_f64() * 1e6 / 10.0;
 

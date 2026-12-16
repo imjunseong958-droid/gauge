@@ -8,6 +8,7 @@ description = "FFmpeg process supervision, hardware encoder probing, media index
 
 [dependencies]
 kerf-generate-api = { path = "../../core/kerf-generate-api" }
+kerf-geom = { path = "../../core/kerf-geom" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-model = { path = "../../core/kerf-model" }
 kerf-paths = { path = "../../core/kerf-paths" }

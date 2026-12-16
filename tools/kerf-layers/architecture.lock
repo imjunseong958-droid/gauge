@@ -212,6 +212,7 @@ wire kerf-mcp-server -> kerf-text dev
 wire kerf-mcp-server -> kerf-tools
 wire kerf-mcp-server -> kerf-track dev
 wire kerf-media -> kerf-generate-api
+wire kerf-media -> kerf-geom
 wire kerf-media -> kerf-lang
 wire kerf-media -> kerf-model
 wire kerf-media -> kerf-paths
@@ -1127,6 +1128,7 @@ module crates/core/kerf-geom/src/bvh.rs pub lines=919
 module crates/core/kerf-geom/src/dec.rs pub lines=944
 module crates/core/kerf-geom/src/dual.rs pub
 module crates/core/kerf-geom/src/epistemic.rs pub
+module crates/core/kerf-geom/src/fft.rs pub
 module crates/core/kerf-geom/src/gauge.rs pub
 module crates/core/kerf-geom/src/geo.rs pub lines=1666
 module crates/core/kerf-geom/src/glb.rs pub
@@ -1273,7 +1275,7 @@ module crates/engine/kerf-compose/src/draw/three_d/world.rs
 module crates/engine/kerf-compose/src/draw/titles.rs
 module crates/engine/kerf-compose/src/frames.rs
 module crates/engine/kerf-compose/src/lib.rs
-module crates/engine/kerf-compose/src/sim_gpu.rs pub lines=1243
+module crates/engine/kerf-compose/src/sim_gpu.rs pub lines=1212
 module crates/engine/kerf-compose/src/worldsheet.rs
 module crates/engine/kerf-decode/src/footage.rs pub lines=1032
 module crates/engine/kerf-decode/src/lib.rs
@@ -1289,7 +1291,7 @@ module crates/engine/kerf-media/src/ffmpeg_encode.rs pub
 module crates/engine/kerf-media/src/lib.rs
 module crates/engine/kerf-media/src/media.rs pub
 module crates/engine/kerf-media/src/media/derivatives.rs pub
-module crates/engine/kerf-media/src/media/index.rs pub lines=862
+module crates/engine/kerf-media/src/media/index.rs pub lines=824
 module crates/engine/kerf-media/src/media/probe.rs pub lines=976
 module crates/engine/kerf-media/src/media/proxy.rs pub
 module crates/engine/kerf-media/src/process.rs pub

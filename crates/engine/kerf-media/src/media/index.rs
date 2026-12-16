@@ -589,7 +589,7 @@ pub fn analyze_pcm(samples: &[f32], sample_rate: u32) -> PcmAnalysis {
             re[i] = s * hann[i];
             im[i] = 0.0;
         }
-        fft_radix2(&mut re, &mut im);
+        kerf_geom::fft::transform(&mut re, &mut im, false);
         for k in 0..BINS {
             let mag = (re[k] * re[k] + im[k] * im[k]).sqrt() / (FFT_N as f64 * 0.5);
             cur_mag[k] = (1.0 + LOG_GAMMA * mag).ln();
@@ -656,46 +656,6 @@ pub fn analyze_pcm(samples: &[f32], sample_rate: u32) -> PcmAnalysis {
         kicks,
         snares,
         tempo: tempo_est,
-    }
-}
-
-/// In-place iterative radix-2 Cooley-Tukey FFT (`N` must be a power of two).
-fn fft_radix2<const N: usize>(re: &mut [f64; N], im: &mut [f64; N]) {
-    let mut j = 0usize;
-    for i in 1..N {
-        let mut bit = N >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= N {
-        let ang = -2.0 * std::f64::consts::PI / len as f64;
-        let (wlen_im, wlen_re) = ang.sin_cos();
-        let half = len / 2;
-        for start in (0..N).step_by(len) {
-            let (mut wr, mut wi) = (1.0f64, 0.0f64);
-            for k in 0..half {
-                let u = start + k;
-                let v = u + half;
-                let tr = re[v] * wr - im[v] * wi;
-                let ti = re[v] * wi + im[v] * wr;
-                re[v] = re[u] - tr;
-                im[v] = im[u] - ti;
-                re[u] += tr;
-                im[u] += ti;
-                let next_wr = wr * wlen_re - wi * wlen_im;
-                wi = wr * wlen_im + wi * wlen_re;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
     }
 }
 

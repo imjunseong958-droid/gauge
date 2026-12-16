@@ -13,6 +13,7 @@
 //! first went in, and windows are [`HOP`] apart.
 
 use super::Processor;
+use kerf_geom::fft::Plan;
 use std::f64::consts::PI;
 
 const SIZE: usize = 2048;
@@ -43,7 +44,7 @@ pub(crate) struct Denoise {
     /// window, so that a window allocates nothing.
     spectra: [(Vec<f64>, Vec<f64>); 2],
     power: Vec<f64>,
-    fft: Fft,
+    fft: Plan,
 }
 
 impl Denoise {
@@ -63,7 +64,7 @@ impl Denoise {
             gains: vec![1.0; BINS],
             spectra: std::array::from_fn(|_| (vec![0.0; SIZE], vec![0.0; SIZE])),
             power: vec![0.0; BINS],
-            fft: Fft::new(SIZE),
+            fft: Plan::new(SIZE),
         }
     }
 
@@ -82,7 +83,7 @@ impl Denoise {
                 *into = x * w;
             }
             im.fill(0.0);
-            self.fft.run(re, im);
+            self.fft.execute(re, im, false);
             for (bin, power) in power.iter_mut().enumerate() {
                 *power += (re[bin] * re[bin] + im[bin] * im[bin]) / 2.0;
             }
@@ -114,7 +115,7 @@ impl Denoise {
             for value in im.iter_mut() {
                 *value = -*value;
             }
-            self.fft.run(re, im);
+            self.fft.execute(re, im, false);
             let output = &mut self.output[channel];
             for (at, value) in re.iter().enumerate() {
                 output[at] += value / SIZE as f64 * self.window[at] / 1.5;
@@ -155,56 +156,6 @@ impl Processor for Denoise {
             }
             frame[0] = self.ready.pop_front().unwrap_or(0.0);
             frame[1] = self.ready.pop_front().unwrap_or(0.0);
-        }
-    }
-}
-
-/// An in-place radix-2 FFT of a fixed size.
-struct Fft {
-    twiddles: Vec<(f64, f64)>,
-    reversed: Vec<usize>,
-}
-
-impl Fft {
-    fn new(size: usize) -> Self {
-        let bits = size.trailing_zeros();
-        Self {
-            twiddles: (0..size / 2)
-                .map(|k| {
-                    let angle = -2.0 * PI * k as f64 / size as f64;
-                    (angle.cos(), angle.sin())
-                })
-                .collect(),
-            reversed: (0..size)
-                .map(|i| i.reverse_bits() >> (usize::BITS - bits))
-                .collect(),
-        }
-    }
-
-    fn run(&self, re: &mut [f64], im: &mut [f64]) {
-        let size = re.len();
-        for (i, &j) in self.reversed.iter().enumerate() {
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= size {
-            let step = size / len;
-            for start in (0..size).step_by(len) {
-                for k in 0..len / 2 {
-                    let (wr, wi) = self.twiddles[k * step];
-                    let (u, v) = (start + k, start + k + len / 2);
-                    let tr = re[v] * wr - im[v] * wi;
-                    let ti = re[v] * wi + im[v] * wr;
-                    re[v] = re[u] - tr;
-                    im[v] = im[u] - ti;
-                    re[u] += tr;
-                    im[u] += ti;
-                }
-            }
-            len <<= 1;
         }
     }
 }

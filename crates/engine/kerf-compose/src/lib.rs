@@ -21,7 +21,7 @@ pub use draw::three_d::mesh::clip_geo_spreadsheet;
 pub use draw::three_d::surface::apply_geometry_wrangle_gpu;
 pub use kerf_decode::footage::decode_video_frame_rgb8;
 pub use kerf_model::program::ComposeError;
-pub use worldsheet::{CausalSliceReport, CompiledWorldsheet, SpacetimeWindow};
+pub use worldsheet::{CausalSliceReport, CompiledWorldsheet, ProgramIdentity, SpacetimeWindow};
 
 /// Where frames are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

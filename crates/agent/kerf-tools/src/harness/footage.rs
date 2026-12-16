@@ -7,13 +7,11 @@ use super::{
     resolve_project_source_path, MAX_SHEET_FRAMES,
 };
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
+use kerf_compose::ProgramIdentity;
 use kerf_engine::media::derivatives::{DerivativeCache, SourceIdentity};
 use kerf_engine::render::still;
 use kerf_lang::Clock;
-use kerf_model::{
-    catalog_digest, file_stamps_digest, Clip, Content, Media, MerkleHash, Project, ProjectMerkle,
-    Time,
-};
+use kerf_model::{Clip, Content, Media, Project, Time};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -843,12 +841,7 @@ impl KerfMcpRouter {
         let catalog = self.catalog();
         kerf_engine::render::renderable_with_catalog(project, &catalog, Some(sequence))
             .map_err(|error| McpError::new(McpCode::Unrenderable, error.to_string()))?;
-        let merkle = ProjectMerkle::compute(project);
-        let seq_hash = merkle
-            .sequence(sequence)
-            .map_or(merkle.root, |seq| seq.root)
-            .to_hex();
-        let cat_hash = catalog_digest(&catalog).to_hex();
+        let program = ProgramIdentity::of(project, &catalog, sequence, None);
         let identities = kerf_qc::qc::used_media(project)
             .map(|media| {
                 SourceIdentity::from_path(std::path::Path::new(&media.path)).map_err(|error| {
@@ -861,11 +854,11 @@ impl KerfMcpRouter {
             .collect::<Result<Vec<_>, _>>()?;
         let mut options = options.clone();
         options["sequence"] = json!(sequence);
-        let files_hash = file_stamps_digest(project, &catalog).to_hex();
         let key_doc = json!({
-            "seqMerkle": seq_hash,
-            "catalog": cat_hash,
-            "files": files_hash,
+            "seqMerkle": program.sequence.to_hex(),
+            "catalog": program.catalog.to_hex(),
+            "files": program.files.to_hex(),
+            "oracles": format!("{:016x}", program.oracles),
         });
         DerivativeCache::new(&self.dir)
             .project_entry(&key_doc, &identities, kind, &options)
@@ -1178,17 +1171,12 @@ impl KerfMcpRouter {
         let mut sheet_bytes: Option<Vec<u8>> = None;
 
         if !entry.is_complete(&required) && !times.is_empty() {
-            // 1. Key each preview frame by the sequence's Merkle-DAG root, catalog digest,
-            //    external file stamps (media + meshes + LUTs), timestamp, preview width, and pass
-            //    so repeated iterative edits (where `before` matches the previous edit's `after`)
-            //    hit in O(1).
+            // 1. Key each preview frame by what its program is made from (the sequence's
+            //    Merkle-DAG root, the catalog, the files it reads, the solvers installed),
+            //    timestamp, preview width, and pass so repeated iterative edits (where `before`
+            //    matches the previous edit's `after`) hit in O(1).
             let catalog = self.catalog();
-            let merkle = ProjectMerkle::compute(project);
-            let seq_hash = merkle
-                .sequence(sequence.id.as_str())
-                .map_or(merkle.root, |seq| seq.root);
-            let cat_hash = catalog_digest(&catalog);
-            let files_stamp = file_stamps_digest(project, &catalog);
+            let program = ProgramIdentity::of(project, &catalog, sequence.id.as_str(), None);
             let pass_name = pass.name();
 
             let mut unique: Vec<Time> = times.to_vec();
@@ -1200,9 +1188,7 @@ impl KerfMcpRouter {
             let mut missing: Vec<Time> = Vec::new();
             for &at in &unique {
                 let key = PreviewFrameKey {
-                    seq_hash,
-                    cat_hash,
-                    files_stamp,
+                    program,
                     flicks: at.flicks(),
                     width,
                     pass: pass_name,
@@ -1257,9 +1243,7 @@ impl KerfMcpRouter {
                     let drawn = compositor.frame(at, scale);
                     let rgb = Arc::new(rgba_frame_to_rgb(&drawn));
                     let key = PreviewFrameKey {
-                        seq_hash,
-                        cat_hash,
-                        files_stamp,
+                        program,
                         flicks: at.flicks(),
                         width,
                         pass: pass_name,
@@ -1449,9 +1433,7 @@ impl<K: PartialEq> FrameLru<K> {
 
 #[derive(Clone, PartialEq, Eq)]
 struct PreviewFrameKey {
-    seq_hash: MerkleHash,
-    cat_hash: MerkleHash,
-    files_stamp: MerkleHash,
+    program: ProgramIdentity,
     flicks: i64,
     width: u32,
     pass: &'static str,

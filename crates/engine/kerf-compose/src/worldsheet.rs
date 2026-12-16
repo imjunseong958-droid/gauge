@@ -29,6 +29,36 @@ const WORLDSHEET_CACHE_CAP: usize = 32;
 static WORLDSHEET_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WORLDSHEET_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// What a sequence's program is made from: the sequence, the catalog, each file it reads as it
+/// is now, and the solvers installed. Whatever is kept of a program is kept by all four, so that
+/// nothing one solver drew is found again once another is in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProgramIdentity {
+    pub sequence: MerkleHash,
+    pub catalog: MerkleHash,
+    pub files: MerkleHash,
+    pub oracles: u64,
+}
+
+impl ProgramIdentity {
+    /// Of `project`'s sequence `sequence`, or of all of it where it has no sequence by that id,
+    /// with files it names by a relative path looked for in `base_dir`.
+    pub fn of(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: &str,
+        base_dir: Option<&Path>,
+    ) -> Self {
+        let merkle = ProjectMerkle::compute(project);
+        Self {
+            sequence: merkle.sequence(sequence).map_or(merkle.root, |s| s.root),
+            catalog: catalog_digest(catalog),
+            files: file_stamps_digest_in_dir(project, catalog, base_dir),
+            oracles: kerf_oracle::global_oracle_registry().manifest_digest(),
+        }
+    }
+}
+
 /// A program's sound as the mixer plans it, with what it leaves out; or why it cannot plan it.
 type Heard = Result<(kerf_audio::Program, Vec<kerf_audio::PlanError>), kerf_audio::PlanError>;
 
@@ -99,20 +129,9 @@ impl CompiledWorldsheet {
         base_dir: Option<&Path>,
     ) -> Result<Arc<Self>, ProgramError> {
         let top = program_sequence(project, sequence)?;
-        let merkle = ProjectMerkle::compute(project);
-        let seq_hash = merkle
-            .sequence(top.id.as_str())
-            .map_or(merkle.root, |s| s.root);
-        let oracle_digest = kerf_oracle::global_oracle_registry().manifest_digest();
-        let key: (MerkleHash, MerkleHash, MerkleHash, u64) = (
-            seq_hash,
-            catalog_digest(catalog),
-            file_stamps_digest_in_dir(project, catalog, base_dir),
-            oracle_digest,
-        );
+        let key = ProgramIdentity::of(project, catalog, top.id.as_str(), base_dir);
 
-        type CacheKey = (MerkleHash, MerkleHash, MerkleHash, u64);
-        type CacheEntry = (CacheKey, Arc<CompiledWorldsheet>);
+        type CacheEntry = (ProgramIdentity, Arc<CompiledWorldsheet>);
         static CACHE: OnceLock<Mutex<VecDeque<CacheEntry>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(WORLDSHEET_CACHE_CAP)));
         {

@@ -946,7 +946,7 @@ module crates/agent/kerf-tools/src/harness.rs pub
 module crates/agent/kerf-tools/src/harness/autograde.rs
 module crates/agent/kerf-tools/src/harness/director.rs lines=980
 module crates/agent/kerf-tools/src/harness/edit.rs
-module crates/agent/kerf-tools/src/harness/footage.rs lines=1571
+module crates/agent/kerf-tools/src/harness/footage.rs lines=1553
 module crates/agent/kerf-tools/src/harness/former.rs
 module crates/agent/kerf-tools/src/harness/look.rs lines=1414
 module crates/agent/kerf-tools/src/harness/manual.rs pub

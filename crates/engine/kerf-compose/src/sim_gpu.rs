@@ -15,8 +15,8 @@ use kerf_gpu::{
     Gpu, GpuMpmSession, MpmBatchParams, MpmBatchState, MpmGpuMaterial, VbdMeshState, VbdStepParams,
 };
 use kerf_sim::fluid::{FluidEmitter, FluidGrid, FluidStepStats};
-use kerf_sim::mpm::{MpmMaterial, MpmSolver, MpmStepStats};
-use kerf_sim::surface::{SurfaceElasticModel, SurfaceMeshSpec, SurfaceState};
+use kerf_sim::mpm::{lame_params, MpmMaterial, MpmSolver, MpmStepStats};
+use kerf_sim::surface::{SurfaceElasticModel, SurfaceMeshSpec, SurfaceState, VertexColoring};
 use kerf_world::backend::{GpuMpmHandle, SimGpuBackend, VbdSurfaceRequest};
 
 fn convert_mpm_material(mat: MpmMaterial) -> MpmGpuMaterial {
@@ -34,9 +34,7 @@ fn convert_mpm_material(mat: MpmMaterial) -> MpmGpuMaterial {
             youngs_modulus,
             poisson_ratio,
         } => {
-            let nu = poisson_ratio.clamp(0.01, 0.48);
-            let mu = youngs_modulus / (2.0 * (1.0 + nu));
-            let lambda = youngs_modulus * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
             MpmGpuMaterial::NeoHookean {
                 mu: mu as f32,
                 lambda: lambda as f32,
@@ -49,9 +47,7 @@ fn convert_mpm_material(mat: MpmMaterial) -> MpmGpuMaterial {
             critical_stretch,
             hardening,
         } => {
-            let nu = poisson_ratio.clamp(0.01, 0.48);
-            let mu = youngs_modulus / (2.0 * (1.0 + nu));
-            let lambda = youngs_modulus * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
             MpmGpuMaterial::Snow {
                 mu: mu as f32,
                 lambda: lambda as f32,
@@ -415,45 +411,16 @@ pub fn step_fluid_grid_gpu(
     used_gpu.then_some(stats)
 }
 
-/// Build greedy graph coloring `(color_groups, color_verts)` from CSR adjacency so every vertex
-/// inside a color group forms an independent set for race-free GPU VBD sweeps.
-fn greedy_graph_coloring(
-    n: usize,
-    row_ptr: &[usize],
-    col_idx: &[usize],
-) -> (Vec<(u32, u32)>, Vec<u32>) {
-    let mut color_of = vec![u32::MAX; n];
-    let mut used = Vec::new();
-    let mut num_colors = 0usize;
-
-    for v in 0..n {
-        used.clear();
-        for &nb in &col_idx[row_ptr[v]..row_ptr[v + 1]] {
-            let c = color_of[nb];
-            if c != u32::MAX {
-                used.push(c);
-            }
-        }
-        let mut chosen = 0u32;
-        while used.contains(&chosen) {
-            chosen += 1;
-        }
-        color_of[v] = chosen;
-        num_colors = num_colors.max(chosen as usize + 1);
-    }
-
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); num_colors];
-    for (v, &c) in color_of.iter().enumerate() {
-        buckets[c as usize].push(v as u32);
-    }
-
-    let mut color_groups = Vec::with_capacity(num_colors);
-    let mut color_verts = Vec::with_capacity(n);
-    for bucket in buckets {
-        let offset = color_verts.len() as u32;
-        let count = bucket.len() as u32;
-        color_verts.extend(bucket);
-        color_groups.push((offset, count));
+/// The colouring of `op`'s vertices as the GPU takes it: each colour's run of `color_verts`
+/// as `(offset, count)`, and the vertices colour by colour. No two of a colour share an edge,
+/// so a sweep over one colour races with nothing.
+fn flat_coloring(op: &kerf_geom::dec::CotangentOperator) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let coloring = VertexColoring::build(op);
+    let mut color_groups = Vec::with_capacity(coloring.color_count());
+    let mut color_verts = Vec::with_capacity(op.vertex_count());
+    for bucket in &coloring.colors {
+        color_groups.push((color_verts.len() as u32, bucket.len() as u32));
+        color_verts.extend(bucket.iter().map(|&v| v as u32));
     }
     (color_groups, color_verts)
 }
@@ -482,7 +449,7 @@ pub fn step_surface_vbd_gpu(
     let col_idx_usize = op.col_idx();
     let weights = op.positive_weights();
 
-    let (color_groups, color_verts) = greedy_graph_coloring(n, row_ptr_usize, col_idx_usize);
+    let (color_groups, color_verts) = flat_coloring(op);
     let damp = (1.0 - spec.linear_damping * dt).clamp(0.0, 1.0);
     let g = spec.gravity;
 

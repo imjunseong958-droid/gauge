@@ -1119,8 +1119,11 @@ fn kirchhoff_stress(p: &MpmParticle, material: MpmMaterial) -> M3 {
     }
 }
 
+/// The Lamé parameters `(mu, lambda)` of Young's modulus `e` and Poisson ratio `nu`, the ratio
+/// held to `0.01..=0.48` so that neither runs away. The solver here and the GPU's take theirs
+/// from this.
 #[inline]
-fn lame_params(e: f64, nu: f64) -> (f64, f64) {
+pub fn lame_params(e: f64, nu: f64) -> (f64, f64) {
     let nu_c = nu.clamp(0.01, 0.48);
     let mu = e / (2.0 * (1.0 + nu_c));
     let lambda = (e * nu_c) / ((1.0 + nu_c) * (1.0 - 2.0 * nu_c));

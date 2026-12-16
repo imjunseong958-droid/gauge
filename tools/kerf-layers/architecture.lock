@@ -1054,7 +1054,7 @@ module crates/compute/kerf-scopes/src/lib.rs
 module crates/compute/kerf-sim/src/arena.rs pub lines=837
 module crates/compute/kerf-sim/src/articulation.rs pub lines=1065
 module crates/compute/kerf-sim/src/avoid.rs pub
-module crates/compute/kerf-sim/src/cache.rs pub lines=1193
+module crates/compute/kerf-sim/src/cache.rs pub lines=1191
 module crates/compute/kerf-sim/src/corot.rs
 module crates/compute/kerf-sim/src/coupling.rs pub
 module crates/compute/kerf-sim/src/director.rs pub
@@ -1200,6 +1200,7 @@ module crates/core/kerf-model/src/ops/timeline.rs lines=809
 module crates/core/kerf-model/src/ops/trim.rs
 module crates/core/kerf-model/src/path.rs
 module crates/core/kerf-model/src/program.rs pub
+module crates/core/kerf-model/src/recent.rs
 module crates/core/kerf-model/src/speed.rs pub
 module crates/core/kerf-model/src/time.rs pub
 module crates/core/kerf-model/src/time_map.rs pub
@@ -1266,7 +1267,7 @@ module crates/engine/kerf-compose/src/draw/three_d.rs lines=3304
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2612
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
-module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4447
+module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4435
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
 module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1456
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs
@@ -1326,7 +1327,7 @@ module crates/engine/kerf-render/src/kept_sound.rs
 module crates/engine/kerf-render/src/kpb2.rs pub lines=1776
 module crates/engine/kerf-render/src/kpb2/tests.rs
 module crates/engine/kerf-render/src/lib.rs lines=2368
-module crates/engine/kerf-render/src/mixed.rs lines=997
+module crates/engine/kerf-render/src/mixed.rs lines=988
 module crates/engine/kerf-render/src/sections.rs pub
 module crates/engine/kerf-render/src/still.rs pub lines=1771
 module crates/engine/kerf-solve/src/adjoint_fit.rs pub lines=3092

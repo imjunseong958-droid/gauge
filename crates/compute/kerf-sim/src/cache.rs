@@ -8,6 +8,7 @@ use crate::surface::{
     solve_surface_step_pcg, solve_surface_vbd, SurfaceMeshSpec, SurfaceState, VbdConfig,
 };
 use crate::world::{Collider, WorldSpec, WorldState};
+use kerf_model::Recent;
 use kerf_model::{Time, TimeWarp};
 use kerf_oracle::{OptimizeConfig, OracleContext, OracleError, OracleResult};
 use std::collections::{BTreeMap, VecDeque};
@@ -1345,8 +1346,8 @@ impl MultiphysicsTimeline {
     where
         F: FnOnce() -> MultiphysicsTimeline,
     {
-        static SEQUENCES: SharedTimelines = SharedTimelines::holding(16);
-        SEQUENCES.shared_or_insert(digest, build)
+        static SEQUENCES: SharedTimelines = std::sync::Mutex::new(Recent::holding(16));
+        shared_in(&SEQUENCES, digest, build)
     }
 
     /// The same for a world that belongs to no sequence, such as one particle field. These are
@@ -1359,45 +1360,30 @@ impl MultiphysicsTimeline {
     where
         F: FnOnce() -> MultiphysicsTimeline,
     {
-        static FIELDS: SharedTimelines = SharedTimelines::holding(8);
-        FIELDS.shared_or_insert(digest, build)
+        static FIELDS: SharedTimelines = std::sync::Mutex::new(Recent::holding(8));
+        shared_in(&FIELDS, digest, build)
     }
 }
 
-/// The timelines asked for most lately, by digest, the one asked for longest ago first.
-struct SharedTimelines {
-    most: usize,
-    kept: std::sync::Mutex<VecDeque<(u64, Arc<std::sync::Mutex<MultiphysicsTimeline>>)>>,
-}
+/// The timelines asked for most lately, by digest.
+type SharedTimelines = std::sync::Mutex<Recent<u64, Arc<std::sync::Mutex<MultiphysicsTimeline>>>>;
 
-impl SharedTimelines {
-    const fn holding(most: usize) -> Self {
-        Self {
-            most,
-            kept: std::sync::Mutex::new(VecDeque::new()),
-        }
+/// The timeline `kept` holds under `digest`, built while it is held where there is none, so
+/// that two who ask at once are given the one.
+fn shared_in(
+    kept: &SharedTimelines,
+    digest: u64,
+    build: impl FnOnce() -> MultiphysicsTimeline,
+) -> Arc<std::sync::Mutex<MultiphysicsTimeline>> {
+    let mut kept = kept
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(timeline) = kept.get(&digest) {
+        return Arc::clone(timeline);
     }
-
-    fn shared_or_insert(
-        &self,
-        digest: u64,
-        build: impl FnOnce() -> MultiphysicsTimeline,
-    ) -> Arc<std::sync::Mutex<MultiphysicsTimeline>> {
-        let mut kept = self
-            .kept
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let timeline = match kept.iter().position(|(held, _)| *held == digest) {
-            Some(at) => kept.remove(at).map(|(_, timeline)| timeline),
-            None => None,
-        }
-        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(build())));
-        while kept.len() >= self.most {
-            kept.pop_front();
-        }
-        kept.push_back((digest, Arc::clone(&timeline)));
-        timeline
-    }
+    let timeline = Arc::new(std::sync::Mutex::new(build()));
+    kept.insert(digest, Arc::clone(&timeline));
+    timeline
 }
 
 fn bodies_to_surface_obstacles(

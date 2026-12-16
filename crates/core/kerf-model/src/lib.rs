@@ -18,6 +18,7 @@ pub mod model;
 pub mod ops;
 mod path;
 pub mod program;
+mod recent;
 pub mod speed;
 pub mod time;
 pub mod time_map;
@@ -52,6 +53,7 @@ pub use ops::{
     SendChange, SendTarget, SequenceChange, Steps, TrackChange, TrackRoleChange,
 };
 pub use path::{parse_moves, parse_path_points, parse_points, MotionPath, PathPoint};
+pub use recent::Recent;
 pub use speed::{Ramp, RampKey, Speed};
 pub use time::{Rate, Ratio, Time, TimeError};
 pub use time_map::TimeMap;

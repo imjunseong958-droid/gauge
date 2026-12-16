@@ -18,8 +18,8 @@ use crate::draw::Planned;
 use crate::ComposeError;
 use kerf_model::merkle::{catalog_digest, file_stamps_digest_in_dir, MerkleHash, ProjectMerkle};
 use kerf_model::program::{program_sequence, ProgramError};
+use kerf_model::Recent;
 use kerf_model::{Catalog, Project, Rate, Sequence, Time};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -131,21 +131,16 @@ impl CompiledWorldsheet {
         let top = program_sequence(project, sequence)?;
         let key = ProgramIdentity::of(project, catalog, top.id.as_str(), base_dir);
 
-        type CacheEntry = (ProgramIdentity, Arc<CompiledWorldsheet>);
-        static CACHE: OnceLock<Mutex<VecDeque<CacheEntry>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(WORLDSHEET_CACHE_CAP)));
-        {
-            let mut guard = cache
+        static CACHE: Mutex<Recent<ProgramIdentity, Arc<CompiledWorldsheet>>> =
+            Mutex::new(Recent::holding(WORLDSHEET_CACHE_CAP));
+        let cache = || {
+            CACHE
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key)
-                && let Some(entry) = guard.remove(pos)
-            {
-                let hit = Arc::clone(&entry.1);
-                guard.push_back(entry);
-                WORLDSHEET_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(hit);
-            }
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some(hit) = cache().get(&key) {
+            WORLDSHEET_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Arc::clone(hit));
         }
         WORLDSHEET_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let compiled = Arc::new(Self::compile_in_dir(
@@ -154,16 +149,7 @@ impl CompiledWorldsheet {
             Some(top.id.as_str()),
             base_dir,
         )?);
-        let mut guard = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-            guard.remove(pos);
-        }
-        if guard.len() >= WORLDSHEET_CACHE_CAP {
-            guard.pop_front();
-        }
-        guard.push_back((key, Arc::clone(&compiled)));
+        cache().insert(key, Arc::clone(&compiled));
         Ok(compiled)
     }
 

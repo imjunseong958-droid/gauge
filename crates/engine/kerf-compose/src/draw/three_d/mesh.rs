@@ -3952,28 +3952,22 @@ impl PackedRasterTextures {
     }
 }
 
-type MergedAtlasEntry = (Vec<u64>, Arc<super::gltf::GpuTextureAtlas>, Vec<u32>);
+type MergedAtlas = (Arc<super::gltf::GpuTextureAtlas>, Vec<u32>);
 
-fn merged_gpu_atlas(
-    unique_atlases: &[Arc<super::gltf::GpuTextureAtlas>],
-) -> (Arc<super::gltf::GpuTextureAtlas>, Vec<u32>) {
+fn merged_gpu_atlas(unique_atlases: &[Arc<super::gltf::GpuTextureAtlas>]) -> MergedAtlas {
     const MAX_MERGED: usize = 16;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<MergedAtlasEntry>>> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::Mutex<kerf_model::Recent<Vec<u64>, MergedAtlas>> =
+        std::sync::Mutex::new(kerf_model::Recent::holding(MAX_MERGED));
+    let cache = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
 
     let all_keyed = unique_atlases.iter().all(|a| a.cache_key != 0);
     let keys: Vec<u64> = unique_atlases.iter().map(|a| a.cache_key).collect();
-    if all_keyed {
-        let mut cache = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = cache.iter().position(|(k, _, _)| k == &keys) {
-            let entry = cache.remove(pos);
-            let res = (entry.1.clone(), entry.2.clone());
-            cache.push(entry);
-            return res;
-        }
+    if all_keyed && let Some(hit) = cache().get(&keys) {
+        return hit.clone();
     }
 
     let total_meta_words: usize = unique_atlases.iter().map(|a| a.meta_words).sum();
@@ -4012,15 +4006,10 @@ fn merged_gpu_atlas(
         cache_key,
     });
     if all_keyed {
-        let mut cache = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cache.iter().any(|(k, _, _)| k == &keys) {
-            cache.push((keys, atlas.clone(), atlas_level_base.clone()));
-            if cache.len() > MAX_MERGED {
-                cache.remove(0);
-            }
+        // One merged meanwhile by another thread stays: its key is what the GPU keeps it by.
+        let mut cache = cache();
+        if !cache.holds(&keys) {
+            cache.insert(keys, (atlas.clone(), atlas_level_base.clone()));
         }
     }
     (atlas, atlas_level_base)

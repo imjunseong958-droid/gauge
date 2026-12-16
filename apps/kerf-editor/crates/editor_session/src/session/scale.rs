@@ -7,6 +7,7 @@
 //! light before uploading to the atlas eliminates minification aliasing while
 //! also shrinking atlas uploads during playback.
 
+use kerf_model::Recent;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Fixed-point shift for 1D area weights (`sum == 1 << WEIGHT_SHIFT`).
@@ -124,30 +125,20 @@ impl AxisWeights {
     }
 
     fn cached(src_len: usize, dst_len: usize) -> Arc<Self> {
-        type Entry = ((usize, usize), Arc<AxisWeights>);
-        static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(KERNEL_CACHE_LIMIT)));
+        static CACHE: Mutex<Recent<(usize, usize), Arc<AxisWeights>>> =
+            Mutex::new(Recent::holding(KERNEL_CACHE_LIMIT));
         let key = (src_len, dst_len);
-        if let Ok(mut entries) = cache.lock()
-            && let Some(pos) = entries.iter().position(|(k, _)| *k == key)
+        if let Ok(mut entries) = CACHE.lock()
+            && let Some(kept) = entries.get(&key)
         {
-            if pos != 0 {
-                let entry = entries.remove(pos);
-                entries.insert(0, entry);
-            }
-            return Arc::clone(&entries[0].1);
+            return Arc::clone(kept);
         }
         let built = Arc::new(Self::new(src_len, dst_len));
-        if let Ok(mut entries) = cache.lock() {
-            if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
-                let entry = entries.remove(pos);
-                entries.insert(0, entry);
-                return Arc::clone(&entries[0].1);
+        if let Ok(mut entries) = CACHE.lock() {
+            if let Some(kept) = entries.get(&key) {
+                return Arc::clone(kept);
             }
-            if entries.len() >= KERNEL_CACHE_LIMIT {
-                entries.pop();
-            }
-            entries.insert(0, (key, Arc::clone(&built)));
+            entries.insert(key, Arc::clone(&built));
         }
         built
     }

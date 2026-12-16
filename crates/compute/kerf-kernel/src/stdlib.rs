@@ -568,6 +568,24 @@ mix(sample(b, uv), sample(a, uv), m)
 "#,
     },
     StdlibKernel {
+        id: "transition.track_wipe",
+        kind: StdlibKind::Transition,
+        summary: "Reveal of b in the order an `aux=<track>` picture's brightness gives, dark first (p0=softness, p1=invert, p2=edge_glow, c0=glow_color).",
+        defaults: [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let ca = sample(a, uv);
+let cb = sample(b, uv);
+let lum = lin_to_srgb(clamp(luma(sample(aux, uv).xyz), 0.0, 1.0));
+let when = mix(lum, 1.0 - lum, clamp(p1, 0.0, 1.0));
+let s = max(p0, 0.005);
+let edge = u * (1.0 + 2.0 * s) - s;
+let base = mix(cb, ca, smoothstep(edge - s, edge + s, when));
+let off = (when - edge) / s;
+let glow = exp(-(off * off)) * sin(u * pi) * max(p2, 0.0);
+vec4(base.xyz + c0.xyz * glow, base.w)
+"#,
+    },
+    StdlibKernel {
         id: "matte.luma",
         kind: StdlibKind::Effect,
         summary: "Luminance matte keyer modulating premultiplied RGBA by smoothstepped luma (p0=low, p1=high, p2=invert).",

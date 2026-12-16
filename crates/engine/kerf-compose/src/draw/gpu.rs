@@ -1496,9 +1496,21 @@ impl Drawing {
         let b = side(frame, incoming)?;
         let p = progress(at, pair.start, pair.end) as f32;
         let audio = kernel::sequence_audio_at(sequence, at);
-        let mixed = kernel::run_transition_gpu(frame, &pair.params, &a, &b, p, at, audio)?;
+        // The track its `aux` names, where it reads one: a track the GPU cannot draw sends the
+        // whole frame to the CPU.
+        let third = match kernel::transition_track(&pair.params) {
+            Some(id) => self
+                .render_aux_track_gpu(frame, sequence, id, at, scale)
+                .ok()?,
+            None => None,
+        };
+        let pictures = (&a, &b, third.as_ref());
+        let mixed = kernel::run_transition_gpu(frame, &pair.params, pictures, p, at, audio)?;
         frame.release(a);
         frame.release(b);
+        if let Some(third) = third {
+            frame.release(third);
+        }
         let out = if self.is_hard() {
             let colors = [&from.plan.clip.id, &to.plan.clip.id].map(|id| self.id_color(id));
             frame.lay_hard(canvas, &mixed, &colors)?
@@ -3776,7 +3788,7 @@ impl Drawing {
                         &picture,
                         &batch.program,
                         &batch.uniforms,
-                        aux_pic.as_ref(),
+                        (aux_pic.as_ref(), None),
                         aovs,
                     );
                     if let Some(aux) = aux_pic {

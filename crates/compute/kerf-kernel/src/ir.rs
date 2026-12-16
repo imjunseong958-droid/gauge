@@ -1105,7 +1105,7 @@ impl Graph {
 
     /// Emit dead-code-eliminated WGSL statements computing `roots`, returning `(body, root_exprs, stats)`.
     /// Expects `kpow`, `lin_to_srgb`, and `srgb_to_lin` helpers in scope (plus `sample_lut1d_{r,g,b}`
-    /// when any `ToneLut1D` op is present, and `sample_2d_{src,aux,depth,normal,velocity,ids}` when
+    /// when any `ToneLut1D` op is present, and `sample_2d_{src,aux,depth,normal,velocity,ids,third}` when
     /// `Sample2D` ops are present).
     pub fn emit_wgsl_body(&self, roots: &[Sym], indent: &str) -> (String, Vec<String>, GraphStats) {
         let live = self.live_mask(roots);
@@ -1183,7 +1183,8 @@ impl Graph {
                             2 => "sample_2d_depth",
                             3 => "sample_2d_normal",
                             4 => "sample_2d_velocity",
-                            _ => "sample_2d_ids",
+                            5 => "sample_2d_ids",
+                            _ => "sample_2d_third",
                         };
                         body.push_str(indent);
                         body.push_str(&format!(

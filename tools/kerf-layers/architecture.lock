@@ -1256,7 +1256,8 @@ module crates/engine/kerf-compose/src/draw/geometry.rs
 module crates/engine/kerf-compose/src/draw/gpu.rs lines=4140
 module crates/engine/kerf-compose/src/draw/heard.rs
 module crates/engine/kerf-compose/src/draw/ids.rs
-module crates/engine/kerf-compose/src/draw/kernel.rs lines=1735
+module crates/engine/kerf-compose/src/draw/kernel.rs lines=1676
+module crates/engine/kerf-compose/src/draw/kernel/transition.rs
 module crates/engine/kerf-compose/src/draw/output.rs lines=1231
 module crates/engine/kerf-compose/src/draw/plan.rs
 module crates/engine/kerf-compose/src/draw/ready.rs

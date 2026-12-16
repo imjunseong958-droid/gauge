@@ -884,7 +884,11 @@ impl Drawing {
             false => (clears(from), clears(to)),
         };
         let audio = kernel::sequence_audio_at(sequence, at);
-        let Some(mut mixed) = kernel::run_transition_cpu(&pair.params, &a, &b, p, at, audio) else {
+        let third = kernel::transition_track(&pair.params)
+            .and_then(|id| self.render_aux_track_cpu(sequence, id, at, moment.scale));
+        let pictures = (&a, &b, third.as_ref());
+        let Some(mut mixed) = kernel::run_transition_cpu(&pair.params, pictures, p, at, audio)
+        else {
             return;
         };
         match (a_clears, b_clears) {
@@ -902,14 +906,14 @@ impl Drawing {
                     } else {
                         (&empty, &b, &a, &empty)
                     };
-                    if let Some(mut cut) =
-                        kernel::run_transition_cpu(&pair.params, cut_a, cut_b, p, at, audio)
-                    {
+                    let mix = |a, b| {
+                        let pictures = (a, b, third.as_ref());
+                        kernel::run_transition_cpu(&pair.params, pictures, p, at, audio)
+                    };
+                    if let Some(mut cut) = mix(cut_a, cut_b) {
                         clear_under(canvas, &mut cut, false);
                     }
-                    if let Some(keep) =
-                        kernel::run_transition_cpu(&pair.params, keep_a, keep_b, p, at, audio)
-                    {
+                    if let Some(keep) = mix(keep_a, keep_b) {
                         composite(canvas, &keep, 1.0, self.blend(Blend::Normal));
                     }
                 }

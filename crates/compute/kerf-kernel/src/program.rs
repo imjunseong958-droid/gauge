@@ -53,6 +53,8 @@ pub const TEX_DEPTH: u8 = 2;
 pub const TEX_NORMAL: u8 = 3;
 pub const TEX_VELOCITY: u8 = 4;
 pub const TEX_IDS: u8 = 5;
+/// A transition's third picture, beside the two it mixes: the track its `aux` names.
+pub const TEX_THIRD: u8 = 6;
 
 /// Number of packed `vec4<f32>` elements per [`SurfacePoint`] in storage-buffer Surface WGSL.
 pub const SURFACE_POINT_VEC4S: usize = 5;
@@ -124,6 +126,8 @@ impl InputMask {
     pub const UV: Self = Self(1 << 14);
     /// Reads Geometry Wrangle point index metadata (`ptnum`, `numpt`).
     pub const PT_INFO: Self = Self(1 << 15);
+    /// Reads a transition's third picture (`aux` in a `kernel.transition`).
+    pub const THIRD: Self = Self(1 << 16);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -136,10 +140,12 @@ impl InputMask {
     }
 
     /// True if the program reads any 2D screen-space camera AOV (`depth`, `normal(uv)`,
-    /// `velocity`, or `ids`) and therefore requires the 8-binding AOV GPU layout.
+    /// `velocity`, or `ids`) or a transition's third picture, and therefore requires the
+    /// 9-binding AOV GPU layout.
     #[inline]
     pub const fn needs_aov_layout(self) -> bool {
-        (self.0 & (Self::DEPTH.0 | Self::NORMAL.0 | Self::VELOCITY.0 | Self::IDS.0)) != 0
+        let wide = Self::DEPTH.0 | Self::NORMAL.0 | Self::VELOCITY.0 | Self::IDS.0 | Self::THIRD.0;
+        (self.0 & wide) != 0
     }
 
     /// True if the program reads any 3D surface-manifold attribute (`world_pos`, `normal`,
@@ -393,6 +399,8 @@ pub struct EvalContext<'a> {
     pub normal: Option<ImageView<'a>>,
     pub velocity: Option<ImageView<'a>>,
     pub ids: Option<ImageView<'a>>,
+    /// A transition's third picture ([`TEX_THIRD`]).
+    pub third: Option<ImageView<'a>>,
     pub uniforms: &'a ProgramUniforms,
 }
 
@@ -899,9 +907,28 @@ impl CompiledProgram {
         Self::compose_in_domain(KernelDomain::Surface, sources)
     }
 
+    /// Compile a `kernel.transition`: a 2D Image-domain program whose `b` is the picture it mixes
+    /// in and whose `aux` is a third picture ([`TEX_THIRD`]), where an effect's `aux` is its `b`.
+    pub fn compile_transition(source: &str) -> Result<Self, CompileError> {
+        Self::compose_reading(
+            KernelDomain::Image,
+            (TEX_THIRD, InputMask::THIRD),
+            &[source],
+        )
+    }
+
     /// Compose $K \ge 1$ kernel programs in an explicit [`KernelDomain`]. Mixing `Image` and
     /// `Surface` constructs inside the same chain returns a [`CompileError`].
     pub fn compose_in_domain(domain: KernelDomain, sources: &[&str]) -> Result<Self, CompileError> {
+        Self::compose_reading(domain, (TEX_AUX, InputMask::AUX), sources)
+    }
+
+    /// [`Self::compose_in_domain`], with the slot and flag that `sample(aux, ..)` reads.
+    fn compose_reading(
+        domain: KernelDomain,
+        aux: (u8, InputMask),
+        sources: &[&str],
+    ) -> Result<Self, CompileError> {
         if sources.is_empty() {
             return Err(CompileError {
                 position: 0,
@@ -942,6 +969,7 @@ impl CompiledProgram {
                 for (stage_idx, block) in parsed.iter().enumerate() {
                     let mut lower = Lowerer {
                         domain,
+                        aux,
                         stage: stage_idx,
                         env: HashMap::new(),
                         mask: InputMask::EMPTY,
@@ -1670,13 +1698,17 @@ impl CompiledProgram {
                 "@group(0) @binding(4) var aov_depth: texture_2d<f32>;\n\
                  @group(0) @binding(5) var aov_normal: texture_2d<f32>;\n\
                  @group(0) @binding(6) var aov_velocity: texture_2d<f32>;\n\
-                 @group(0) @binding(7) var aov_ids: texture_2d<f32>;\n",
+                 @group(0) @binding(7) var aov_ids: texture_2d<f32>;\n\
+                 @group(0) @binding(8) var third: texture_2d<f32>;\n",
             );
         }
         wgsl.push_str(FUSED_HELPERS);
+        // One bilinear reader, written out for each plain picture a program is bound.
         wgsl.push_str(SAMPLE_2D_HELPER_SRC);
+        wgsl.push_str(&SAMPLE_2D_HELPER_SRC.replace("src", "aux"));
         if aov {
             wgsl.push_str(SAMPLE_2D_HELPERS_AOV);
+            wgsl.push_str(&SAMPLE_2D_HELPER_SRC.replace("src", "third"));
         }
         wgsl.push_str(
             "\n@compute @workgroup_size(16, 16)\n\
@@ -1947,29 +1979,6 @@ fn sample_2d_src(u_in: f32, v_in: f32) -> vec4<f32> {
     let p11 = textureLoad(src, vec2<i32>(cx1, cy1), 0);
     return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
 }
-
-fn sample_2d_aux(u_in: f32, v_in: f32) -> vec4<f32> {
-    let dims = textureDimensions(aux);
-    let wf = f32(dims.x);
-    let hf = f32(dims.y);
-    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
-    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
-    let x0 = i32(floor(fx));
-    let y0 = i32(floor(fy));
-    let tx = fx - f32(x0);
-    let ty = fy - f32(y0);
-    let mx = i32(dims.x) - 1;
-    let my = i32(dims.y) - 1;
-    let cx0 = clamp(x0, 0, mx);
-    let cy0 = clamp(y0, 0, my);
-    let cx1 = clamp(x0 + 1, 0, mx);
-    let cy1 = clamp(y0 + 1, 0, my);
-    let p00 = textureLoad(aux, vec2<i32>(cx0, cy0), 0);
-    let p10 = textureLoad(aux, vec2<i32>(cx1, cy0), 0);
-    let p01 = textureLoad(aux, vec2<i32>(cx0, cy1), 0);
-    let p11 = textureLoad(aux, vec2<i32>(cx1, cy1), 0);
-    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
-}
 "#;
 
 const SAMPLE_2D_HELPERS_AOV: &str = r#"
@@ -2174,6 +2183,7 @@ fn sample_ctx_f32(ctx: &EvalContext<'_>, tex: u8, u: f32, v: f32) -> [f32; 4] {
         TEX_NORMAL => ctx.normal,
         TEX_VELOCITY => ctx.velocity,
         TEX_IDS => ctx.ids,
+        TEX_THIRD => ctx.third,
         _ => None,
     };
     match view {
@@ -2191,6 +2201,7 @@ fn sample_ctx_dual(ctx: &EvalContext<'_>, tex: u8, u: Dual, v: Dual) -> [Dual; 4
         TEX_NORMAL => ctx.normal,
         TEX_VELOCITY => ctx.velocity,
         TEX_IDS => ctx.ids,
+        TEX_THIRD => ctx.third,
         _ => None,
     };
     match view {
@@ -3014,6 +3025,8 @@ impl Val {
 
 struct Lowerer<'a> {
     domain: KernelDomain,
+    /// What `sample(aux, ..)` reads: an effect's second picture, or a transition's third.
+    aux: (u8, InputMask),
     stage: usize,
     env: HashMap<String, Val>,
     mask: InputMask,
@@ -3672,13 +3685,14 @@ impl Lowerer<'_> {
                 _ => {
                     return Err(CompileError {
                         position: pos,
-                        message: "first argument to `sample` must be an image handle (`color`, `a`, `b`, `depth`, `normal`, `velocity`, `ids`)".into(),
+                        message: "first argument to `sample` must be an image handle (`color`, `a`, `b`, `aux`, `depth`, `normal`, `velocity`, `ids`)".into(),
                     });
                 }
             };
             let (slot, flag) = match tex_name {
                 "color" | "a" => (TEX_COLOR, InputMask::COLOR.union(InputMask::SPATIAL)),
-                "b" | "aux" => (TEX_AUX, InputMask::AUX),
+                "b" => (TEX_AUX, InputMask::AUX),
+                "aux" => self.aux,
                 "depth" => (TEX_DEPTH, InputMask::DEPTH),
                 "normal" => (TEX_NORMAL, InputMask::NORMAL),
                 "velocity" => (TEX_VELOCITY, InputMask::VELOCITY),

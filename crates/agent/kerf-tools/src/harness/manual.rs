@@ -276,7 +276,7 @@ receipt = proj.submit(mode=\"stage\")
         body: "\
 # Kerf Kernel DSL (`kernel.fx@1` & `kernel.transition@1`)
 
-Every video filter and transition runs through `kernel.fx@1` (7-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`) and `kernel.transition@1`. All 37 `stdlib` ids (`observe(op=\"catalog\", effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL/OpenCL compute shaders, and forward-mode AD.
+Every video filter and transition runs through `kernel.fx@1` (7-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`) and `kernel.transition@1`. Every `stdlib` id (`observe(op=\"catalog\", effects=\"...\")`) is a pure Kernel DSL expression compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL/OpenCL compute shaders, and forward-mode AD.
 
 ## Language & return value
 - Pure functional expression returning `vec4` or `vec3` (for `op=map` / `kernel.transition`: premultiplied linear RGBA; for `op=surface`: straight linear RGB albedo/emission — `.w` chains across `op=surface` stages and is discarded after the final stage).
@@ -291,7 +291,7 @@ Every video filter and transition runs through `kernel.fx@1` (7-operator basis: 
 - Time & transition: `t` or `time` (seconds), `u` (transition progress `0..1`).
 - Pixels (`op=map`): `color` or `a` (`vec4` primary input, premultiplied linear), `b` (`vec4` incoming clip in `kernel.transition@1`).
 - 3D surface manifold (`op=surface` on `gen=mesh@1`): `base_color`/`color` (`vec4`), `world_pos`/`pos` (`vec3` in frame heights), `normal` (`vec3`), `view_dir` (`vec3`), `roughness`, `metallic`, DEC mean `curvature` (`1/R` in `1/frame_height`), `uv` (`vec2`). Attaching `op=surface` to a non-mesh clip reports `check.findings` code `kernel.no_mesh`.
-- Parameters: `p0`..`p7` (`float`, animatable via keyframes/expressions), `c0`, `c1` (`vec4` linear RGBA colors), `aux` (optional video track id whose rendered frame is bound to `sample(aux, uv)`, even when that track is `enabled=false` — use for track mattes like `matte.track_luma` / `matte.track_alpha` or displacement maps).
+- Parameters: `p0`..`p7` (`float`, animatable via keyframes/expressions), `c0`, `c1` (`vec4` linear RGBA colors), `aux` (optional video track id whose rendered frame is bound to `sample(aux, uv)`, even when that track is `enabled=false` — use for track mattes like `matte.track_luma` / `matte.track_alpha` or displacement maps). In `kernel.transition@1` the `aux` track is a third picture beside `a` and `b`: a map or a matte of where and when `b` comes in (`transition.track_wipe` reveals `b` in the order of its brightness, dark first); a transition that names no `aux` reads `b` there.
 - Audio reactive (reads real sequence audio envelopes): `audio` (`vec4(rms, bass, mid, high)` in `[0,1]`), `onset` (`float` in `[0,1]`).
 - Constants: `pi`/`PI`, `tau`/`TAU`, `e`/`E`.
 
@@ -318,6 +318,9 @@ fx title1 add kernel.fx@1 stdlib=\"matte.track_luma\" aux=V4 p0=0.1 p1=0.9
 
 # Custom 3D camera depth + rim highlight on gen=camera@1
 fx cam add kernel.fx@1 code=\"let z = depth(uv); let n = normalize(normal(uv)); let rim = pow(clamp(1.0 - max(n.z, 0.0), 0.0, 1.0), 2.5); vec4(color.rgb + c0.rgb * (rim * z * p0), color.a)\" p0=0.8 c0=#66ccff
+
+# Transition led by another track: b comes in where hidden track V4's picture is dark first, behind a glowing front (p0=softness, p2=edge_glow, c0=glow_color)
+transition add from=c1 to=c2 fx=kernel.transition@1 dur=24f stdlib=\"transition.track_wipe\" aux=V4 p0=0.06 p2=3 c0=#ff7a1a
 
 # Custom radial swirl transition mixing a, b, and u
 transition add from=c1 to=c2 fx=kernel.transition@1 dur=18f code=\"let d = uv - vec2(0.5, 0.5); let ang = (1.0 - smoothstep(0.0, 0.7, length(d))) * sin(u * pi) * p0; let cs = cos(ang); let sn = sin(ang); let ruv = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + vec2(0.5, 0.5); mix(sample(a, ruv), sample(b, ruv), smoothstep(0.0, 1.0, u))\" p0=2.2

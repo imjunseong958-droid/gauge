@@ -401,8 +401,8 @@ sequence main rate=24 size=160x90
 fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
     assert_eq!(
         kerf_kernel::stdlib::ALL.len(),
-        37,
-        "expected all 37 stdlib kernels"
+        38,
+        "expected all 38 stdlib kernels"
     );
     assert_eq!(
         kerf_model::kernel_stdlib::ALL.len(),
@@ -449,10 +449,15 @@ fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
     };
     for entry in kerf_kernel::stdlib::ALL {
         let is_surface = entry.kind == kerf_kernel::stdlib::StdlibKind::Surface;
-        let prog = if is_surface {
-            kerf_kernel::program::CompiledProgram::compile_surface(entry.code)
-        } else {
-            kerf_kernel::program::CompiledProgram::compile(entry.code)
+        let prog = match entry.kind {
+            kerf_kernel::stdlib::StdlibKind::Surface => {
+                kerf_kernel::program::CompiledProgram::compile_surface(entry.code)
+            }
+            // A transition's `aux` is its third picture, on a binding of its own.
+            kerf_kernel::stdlib::StdlibKind::Transition => {
+                kerf_kernel::program::CompiledProgram::compile_transition(entry.code)
+            }
+            _ => kerf_kernel::program::CompiledProgram::compile(entry.code),
         }
         .unwrap_or_else(|e| panic!("stdlib `{}` failed to compile: {e}", entry.id));
         let shader = prog.emit_wgsl();
@@ -1114,6 +1119,105 @@ sequence main rate=24 size=32x32
       fx kernel.fx@1 stdlib="matte.track_luma" aux=V1
 "#;
     assert!(parse_document(mutual_cycle_doc, Catalog::builtin()).is_err());
+}
+
+/// Red `a` cut to blue `b` over 12 frames, and a hidden track `M` whose left half is white.
+fn mapped_cut(transition: &str) -> String {
+    format!(
+        r#"kerf 1
+project name="TransitionAux"
+sequence main rate=24 size=64x64
+  track V1 video
+    clip a gen=solid@1 at=0f dur=24f
+      set color=#ff0000
+    clip b gen=solid@1 at=24f dur=24f
+      set color=#0000ff
+    transition t1 from=a to=b fx=kernel.transition@1 dur=12f {transition}
+  track M video enabled=false
+    clip map gen=shape@1 at=0f dur=48f
+      set kind=rect width=0.5 height=1 x=-0.25 fill=#ffffff
+"#
+    )
+}
+
+#[test]
+fn a_transition_reads_the_track_its_aux_names() {
+    let is_a = |px: [u8; 4]| px[0] > 200 && px[2] < 30;
+    let is_b = |px: [u8; 4]| px[2] > 200 && px[0] < 30;
+    // The map's dark half goes first: half way, `b` is there and `a` is still where it is white.
+    let wipe = mapped_cut(r#"stdlib="transition.track_wipe" aux=M"#);
+    let half = render(&wipe, Accel::Never, 24);
+    assert!(is_a(pixel(&half, 8, 32)), "{:?}", pixel(&half, 8, 32));
+    assert!(is_b(pixel(&half, 56, 32)), "{:?}", pixel(&half, 56, 32));
+    // Its ends are the two clips whole, whatever the map.
+    let first = render(&wipe, Accel::Never, 18);
+    let after = render(&wipe, Accel::Never, 30);
+    for x in [8, 56] {
+        assert!(is_a(pixel(&first, x, 32)), "{:?}", pixel(&first, x, 32));
+        assert!(is_b(pixel(&after, x, 32)), "{:?}", pixel(&after, x, 32));
+    }
+    // Inverted, the white half goes first.
+    let inverted = mapped_cut(r#"stdlib="transition.track_wipe" aux=M p1=1"#);
+    let half_inverted = render(&inverted, Accel::Never, 24);
+    assert!(is_b(pixel(&half_inverted, 8, 32)));
+    assert!(is_a(pixel(&half_inverted, 56, 32)));
+    // Code of its own reads the same picture, and `b` is still `b` beside it.
+    let own = mapped_cut(
+        r#"code="mix(sample(a, uv), sample(b, uv), step(0.5, sample(aux, uv).x))" aux=M"#,
+    );
+    let own_half = render(&own, Accel::Never, 24);
+    assert!(is_b(pixel(&own_half, 8, 32)));
+    assert!(is_a(pixel(&own_half, 56, 32)));
+    // The GPU draws what the CPU draws, and a pass that is not the picture reads the map too.
+    for doc in [&wipe, &inverted, &own] {
+        if kerf_gpu::shared().is_some() {
+            let cpu = render(doc, Accel::Never, 24);
+            let gpu = render(doc, Accel::Always, 24);
+            let diff = max_channel_diff(&cpu, &gpu);
+            assert!(diff <= 2, "CPU vs GPU mismatch max_diff={diff}");
+        }
+        let ids = render_pass(doc, Accel::Never, Pass::Ids, 24);
+        assert_ne!(pixel(&ids, 8, 32), pixel(&ids, 56, 32));
+    }
+}
+
+#[test]
+fn a_transition_that_names_no_track_reads_b_as_aux() {
+    // Before a transition could name a track, `aux` in its code was `b`.
+    let as_b = mapped_cut(r#"code="sample(aux, uv)""#);
+    let as_named = mapped_cut(r#"code="sample(b, uv)""#);
+    let cpu = render(&as_b, Accel::Never, 24);
+    assert_eq!(cpu, render(&as_named, Accel::Never, 24));
+    assert_eq!(pixel(&cpu, 8, 32), [0, 0, 255, 255]);
+    if kerf_gpu::shared().is_some() {
+        let diff = max_channel_diff(&cpu, &render(&as_b, Accel::Always, 24));
+        assert!(diff <= 2, "CPU vs GPU mismatch max_diff={diff}");
+    }
+}
+
+#[test]
+fn a_transitions_track_is_checked_as_an_effects_is() {
+    let refused = |transition: &str| {
+        let errors = parse_document(&mapped_cut(transition), Catalog::builtin())
+            .err()
+            .unwrap_or_else(|| panic!("`{transition}` should be refused"));
+        format!("{errors:?}")
+    };
+    assert!(refused(r#"stdlib="transition.track_wipe" aux=V1"#).contains("track.read"));
+    assert!(refused(r#"stdlib="transition.track_wipe" aux=V9"#).contains("track.read"));
+    // A frame whose transition reads a track is not kept: what the track shows is not hashed.
+    let key = |transition: &str, frame: i64| {
+        let project = parse_document(&mapped_cut(transition), Catalog::builtin())
+            .unwrap_or_else(|errors| panic!("{errors:?}"))
+            .project;
+        Compositor::new(&project, Catalog::builtin(), &ComposeOptions::default())
+            .expect("composes")
+            .frame_key(Rate::FPS_24.time_of(frame), 1.0)
+    };
+    let named = r#"stdlib="transition.track_wipe" aux=M"#;
+    assert!(key(r#"stdlib="transition.track_wipe""#, 24).is_some());
+    assert_eq!(key(named, 24), None);
+    assert!(key(named, 6).is_some(), "a frame outside it is kept");
 }
 
 #[test]

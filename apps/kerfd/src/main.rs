@@ -22,6 +22,7 @@ fn main() {
         .or_else(|| env::var_os("KERF_PROJECT_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(".kerf/runtime"));
     kerf_runtime::logging::to_project(&directory);
+    kerf_runtime::init_unified_backends();
     let result = if args.iter().any(|arg| arg == "--endpoint") {
         // Print where clients reach this project's daemon: `<dir>/.kerfd.sock`,
         // or a per-user socket when that path is too long for the OS.

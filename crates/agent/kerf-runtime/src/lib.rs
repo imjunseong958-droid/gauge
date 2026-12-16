@@ -73,6 +73,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Install the engine's backends and oracles in a process that serves a runtime, once, before
+/// it serves: the runtime reads a clip's geometry itself, and is to read it as a render does.
+pub fn init_unified_backends() {
+    kerf_engine::init_unified_backends();
+}
+
 struct MailboxMessage {
     request: RuntimeRequest,
     reply: Sender<Result<RuntimeResponse, RuntimeError>>,

@@ -1226,13 +1226,6 @@ fn evaluate_procedural_geo(
             u: Some(u),
             param_overrides,
         };
-        if kerf_world::backend::sim_gpu_backend().is_none() {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a second place the GPU backend is installed, beside kerf_engine::init_unified_backends: this crate's own tests and benches make a compositor in a process that never called it"
-            )]
-            kerf_world::backend::register_sim_gpu_backend(crate::sim_gpu::wgpu_sim_backend());
-        }
         let eval = kerf_world::geo_graph::eval_geo_graph_with_context(&spec, &ctx).ok()?;
         let open_sheet = !eval.manifold.watertight && eval.geo.polygon_count() > 0;
         let arc = Arc::new(eval.geo);
@@ -5248,6 +5241,31 @@ mod tests {
             .point_attrs
             .iter()
             .any(|c| c.name == "P" && c.sample.len() == 4));
+    }
+
+    #[test]
+    fn reading_a_clips_geometry_installs_no_backend() {
+        // Which backends a process has is for whoever started it to say, once
+        // (`kerf_engine::init_unified_backends`), and not for the first clip that is drawn.
+        let mut params = kerf_model::Params::new();
+        params.insert(
+            "geo".into(),
+            Param::Static(Value::Text(
+                r#"{"nodes":[{"id":"s","op":"seed_sphere","radius":0.3,"subdivisions":1},{"id":"w","op":"wrangle","input":"s","code":"P + N * 0.1","target":"P"}],"output":"w"}"#.into(),
+            )),
+        );
+        let clip = Clip::new(
+            Id::new("orb").unwrap(),
+            Content::Generator {
+                fx: Id::new("mesh").unwrap(),
+                version: 1,
+                params,
+            },
+            Time::ZERO,
+            kerf_model::Rate::FPS_24.time_of(24),
+        );
+        assert!(!Mesh::of(&clip, Time::ZERO).points.is_empty());
+        assert!(kerf_world::backend::sim_gpu_backend().is_none());
     }
 
     /// The triangles of `mesh` in a world of pixels, turned `turn` degrees about the way down

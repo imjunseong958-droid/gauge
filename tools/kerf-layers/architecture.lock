@@ -532,6 +532,7 @@ door kerf-render -> kerf_media::process
 door kerf-render -> kerf_raster::zbuf
 door kerf-render -> kerf_track::homography_motion
 door kerf-runtime -> kerf_compose
+door kerf-runtime -> kerf_engine
 door kerf-runtime -> kerf_media::encoder
 door kerf-runtime -> kerf_media::error
 door kerf-runtime -> kerf_media::ffmpeg_encode
@@ -699,7 +700,6 @@ edge kerf-compose draw::three_d -> draw::focus
 edge kerf-compose draw::three_d -> draw::kernel
 edge kerf-compose draw::three_d -> draw::plan
 edge kerf-compose draw::three_d -> draw::spare
-edge kerf-compose draw::three_d -> sim_gpu
 edge kerf-compose draw::titles -> draw::dod
 edge kerf-compose worldsheet -> draw
 edge kerf-decode footage -> packets
@@ -1262,7 +1262,7 @@ module crates/engine/kerf-compose/src/draw/three_d.rs lines=3304
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2667
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
-module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4508
+module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4501
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
 module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1457
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs
@@ -1391,7 +1391,7 @@ excused kerf-bridge 4
 excused kerf-cloud 14
 excused kerf-collab 4
 excused kerf-color 3
-excused kerf-compose 12
+excused kerf-compose 11
 excused kerf-decode 1
 excused kerf-draw 1
 excused kerf-engine 1

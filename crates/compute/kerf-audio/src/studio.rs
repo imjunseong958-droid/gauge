@@ -21,7 +21,7 @@ use crate::plugin::{
     process_fx_chunked, render_midi_clip, scan_plugin_ecosystem, KerfPatch, PluginInstance,
     PluginKind, DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
-use crate::sfx::{decode_wav_pcm16_stereo_48k, synthesize_sfx, SfxEvent};
+use crate::sfx::{read_wav_pcm16_stereo_48k, synthesize_sfx, SfxEvent};
 use crate::{CHANNELS, RATE};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -607,7 +607,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         } => {
             let probe_clip = clip.clone().unwrap_or_else(canonical_probe_midi);
             let backing_pcm = if let Some(b_path) = backing_wav {
-                Some(read_wav(&resolve_path(base_dir, b_path))?)
+                Some(read_wav_pcm16_stereo_48k(&resolve_path(base_dir, b_path))?)
             } else {
                 None
             };
@@ -617,7 +617,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 .par_iter()
                 .map(|cand| -> Result<(String, String, Vec<f32>), String> {
                     let pcm = if let Some(wav) = &cand.wav_path {
-                        read_wav(&resolve_path(base_dir, wav))?
+                        read_wav_pcm16_stereo_48k(&resolve_path(base_dir, wav))?
                     } else if let Some(pid) = &cand.plugin_id {
                         let mut inst = load_plugin_instance(
                             pid,
@@ -683,13 +683,13 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             if q.mix_erb_mask.is_none()
                 && let Some(b_path) = backing_wav
             {
-                let pcm = read_wav(&resolve_path(base_dir, b_path))?;
+                let pcm = read_wav_pcm16_stereo_48k(&resolve_path(base_dir, b_path))?;
                 q.mix_erb_mask = Some(extract_fingerprint(&pcm).erb_spectrum);
             }
             if q.target_fingerprint.is_none()
                 && let Some(t_path) = target_wav
             {
-                let pcm = read_wav(&resolve_path(base_dir, t_path))?;
+                let pcm = read_wav_pcm16_stereo_48k(&resolve_path(base_dir, t_path))?;
                 q.target_fingerprint = Some(extract_fingerprint(&pcm));
             }
             let hits = search_atlas(entries, &q);
@@ -790,13 +790,13 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             if q.mix_erb_mask.is_none()
                 && let Some(b_path) = backing_wav
             {
-                let pcm = read_wav(&resolve_path(base_dir, b_path))?;
+                let pcm = read_wav_pcm16_stereo_48k(&resolve_path(base_dir, b_path))?;
                 q.mix_erb_mask = Some(extract_fingerprint(&pcm).erb_spectrum);
             }
             if q.target_fingerprint.is_none()
                 && let Some(t_path) = target_wav
             {
-                let pcm = read_wav(&resolve_path(base_dir, t_path))?;
+                let pcm = read_wav_pcm16_stereo_48k(&resolve_path(base_dir, t_path))?;
                 q.target_fingerprint = Some(extract_fingerprint(&pcm));
             }
             let hits = search_atlas(&scoped_entries, &q);
@@ -881,11 +881,6 @@ fn write_wav(path: &Path, pcm: &[f32]) -> Result<(), String> {
     }
     let wav = encode_wav_stereo_48k(pcm);
     fs::write(path, wav).map_err(|e| format!("writing {}: {e}", path.display()))
-}
-
-fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes = fs::read(path).map_err(|e| format!("reading WAV {}: {e}", path.display()))?;
-    decode_wav_pcm16_stereo_48k(&bytes)
 }
 
 fn read_kerfpatch(path: &Path) -> Result<KerfPatch, String> {

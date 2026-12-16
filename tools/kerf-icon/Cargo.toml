@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The SVG renderer alone: the icon has no text, and its photographs are JPEG.
-resvg = { version = "0.50", default-features = false, features = ["raster-images"] }
+resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
 
 [lints]
 workspace = true

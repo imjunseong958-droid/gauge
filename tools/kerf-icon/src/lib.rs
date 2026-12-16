@@ -116,9 +116,10 @@ impl Picture {
 
 /// The icon at `side` pixels, its tile scaled by `scale` about the centre.
 pub fn render(side: u32, scale: f32) -> Picture {
-    let tree = usvg::Tree::from_data(SVG, &usvg::Options::default()).expect(
-        "the icon's SVG is built in, and `the_icon_files_are_what_the_svg_makes` renders it",
-    );
+    let tree = usvg::Tree::from_data(SVG, &usvg::Options::default(), &usvg::Resolvers::default())
+        .expect(
+            "the icon's SVG is built in, and `the_icon_files_are_what_the_svg_makes` renders it",
+        );
     let mut pixmap = Pixmap::new(side, side)
         .expect("every side asked for is one of PNG_SIDES, ICO_SIDES or ICNS_ENTRIES, none zero");
     let unit = side as f32 / CANVAS;

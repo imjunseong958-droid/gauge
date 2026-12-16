@@ -88,9 +88,3 @@ Find a person's home folder with `kerf_paths::home()`, their `~/.kerf` with
 folder with `kerf_paths::crash_dir()`, never by reading `HOME`: Windows sets none, so code
 that reads it finds nothing there. A font folder that each system places by its own rule
 may name `HOME` in its macOS and Linux branches.
-
-## Motion UI
-
-Before adding or changing UI animation in `apps/kerf-editor`, read
-`apps/kerf-editor/MOTION_UI.md`. Keep its scenes table current in the same change,
-and put new durations and distances in `theme::motion` (`apps/kerf-editor/crates/editor_ui/src/theme.rs`).

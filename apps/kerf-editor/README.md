@@ -100,9 +100,9 @@ xvfb-run -a -s "-screen 0 1600x1000x24 +extension Composite" sh -c '
 With no window manager, GPUI draws its first frame on the first input event, so the
 pointer is moved over the window before the picture is taken.
 
-`KERF_REDUCE_MOTION=1` turns motion off, as Settings ▸ Appearance does
-([MOTION_UI.md](MOTION_UI.md)), and `RUST_LOG=editor_session::session=debug` logs every event
-the bridge sends.
+`KERF_REDUCE_MOTION=1` turns motion off, as Settings ▸ Appearance does, and `=0` keeps it on
+whatever Settings and the system say. `RUST_LOG=editor_session::session=debug` logs every
+event the bridge sends.
 
 If Vulkan finds no driver there, point it at lavapipe:
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json`. On macOS, `screencapture -l`

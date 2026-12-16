@@ -10,9 +10,7 @@ use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::sequence_world_spec;
 use kerf_geom::gauge::GaugeConnection;
 use kerf_geom::lie::Se3;
-use kerf_model::{
-    Clip, Content, Param, Project, Sequence, Time, TimeWarp, TrackKind, Value as ParamValue,
-};
+use kerf_model::{Clip, Content, Physics, Project, Sequence, Time, TimeWarp, TrackKind};
 use kerf_sim::{
     plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, solve_stl_velocity,
     ActorTrack, CbfConfig, StlFormula, StlPredicate, StlSolveConfig, TrajectoryGoal, WorldTimeline,
@@ -127,12 +125,7 @@ impl KerfMcpRouter {
                 .iter()
                 .flat_map(|track| &track.clips)
                 .find(|clip| clip.id.as_str() == id)
-                .filter(|clip| {
-                    matches!(
-                        clip.props.get("physics"),
-                        Some(Param::Static(ParamValue::Enum(kind))) if kind == "cloth"
-                    )
-                })
+                .filter(|clip| clip.physics() == Physics::Cloth)
         });
         if let Some(cloth) = cloth {
             if req.target.is_some() || req.follow.is_some() || req.stl.is_some() {

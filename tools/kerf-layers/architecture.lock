@@ -941,7 +941,7 @@ module crates/agent/kerf-tools/src/docs.rs pub
 module crates/agent/kerf-tools/src/eye.rs
 module crates/agent/kerf-tools/src/harness.rs pub
 module crates/agent/kerf-tools/src/harness/autograde.rs
-module crates/agent/kerf-tools/src/harness/director.rs lines=987
+module crates/agent/kerf-tools/src/harness/director.rs lines=980
 module crates/agent/kerf-tools/src/harness/edit.rs
 module crates/agent/kerf-tools/src/harness/footage.rs lines=1571
 module crates/agent/kerf-tools/src/harness/former.rs
@@ -1199,7 +1199,7 @@ module crates/core/kerf-model/src/speed.rs pub
 module crates/core/kerf-model/src/time.rs pub
 module crates/core/kerf-model/src/time_map.rs pub
 module crates/core/kerf-model/src/time_warp.rs pub
-module crates/core/kerf-model/src/validate.rs pub lines=1923
+module crates/core/kerf-model/src/validate.rs pub lines=1921
 module crates/core/kerf-model/src/value.rs pub
 module crates/core/kerf-model/src/world.rs pub
 module crates/core/kerf-oracle/src/audio.rs pub
@@ -1242,7 +1242,7 @@ module crates/engine/kerf-compose/src/domains.rs
 module crates/engine/kerf-compose/src/draw.rs lines=865
 module crates/engine/kerf-compose/src/draw/audio_signals.rs
 module crates/engine/kerf-compose/src/draw/bevel.rs
-module crates/engine/kerf-compose/src/draw/builder.rs lines=802
+module crates/engine/kerf-compose/src/draw/builder.rs
 module crates/engine/kerf-compose/src/draw/dod.rs
 module crates/engine/kerf-compose/src/draw/effects.rs
 module crates/engine/kerf-compose/src/draw/focus.rs
@@ -1263,7 +1263,7 @@ module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4508
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
-module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1471
+module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1457
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs
 module crates/engine/kerf-compose/src/draw/three_d/surface.rs
 module crates/engine/kerf-compose/src/draw/three_d/texture.rs

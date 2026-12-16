@@ -406,7 +406,7 @@ impl CompiledWorldsheet {
                 if clip.start < window.to && clip_end > window.from {
                     overlapping_video.push(clip);
                 }
-                if clip.start < window.to && is_stateful_physics_clip(clip) {
+                if clip.start < window.to && clip.simulated_through_time() {
                     has_causal_physics = true;
                 }
             }
@@ -514,18 +514,6 @@ pub struct CausalSliceReport {
     pub physics_horizon: Option<Time>,
     /// Deduplicated media paths required inside `[from, to)` across picture and sound.
     pub media_reads: Vec<String>,
-}
-
-fn is_stateful_physics_clip(clip: &kerf_model::Clip) -> bool {
-    use kerf_model::{Content, Param, Value};
-    match &clip.content {
-        Content::Generator { params, .. } => matches!(
-            params.get("physics").or_else(|| clip.props.get("physics")),
-            Some(Param::Static(Value::Enum(kind) | Value::Text(kind)))
-                if matches!(kind.as_str(), "dynamic" | "cloth")
-        ),
-        _ => false,
-    }
 }
 
 #[cfg(test)]
@@ -744,6 +732,55 @@ sequence main rate=24 size=320x180 audio=48000
         assert_eq!(late_report.active_video_clips, vec!["late_ball".to_owned()]);
         assert_eq!(late_report.retained_audio_voices, 0);
         assert_eq!(late_report.pruned_audio_voices, 3);
+    }
+
+    #[test]
+    fn a_slice_has_a_physics_horizon_exactly_where_the_compositor_simulates_through_time() {
+        let catalog = Catalog::builtin();
+        let window = SpacetimeWindow::new(Time::ZERO, Time::from_seconds(0.5).unwrap());
+        for content in ["gen=solid@1", "gen=mesh@1", "seq=inner"] {
+            for physics in ["none", "dynamic", "static", "cloth"] {
+                for three_d in [false, true] {
+                    let src = format!(
+                        "kerf 1\n\n\
+                         sequence inner rate=24 size=320x180\n  track v1 video\n    \
+                         clip fill gen=solid@1 at=0s dur=1s\n\n\
+                         sequence main rate=24 size=320x180\n  track v1 video\n    \
+                         clip body {content} at=0s dur=1s\n      \
+                         set physics={physics} three_d={three_d}\n"
+                    );
+                    let case = format!("{content} physics={physics} three_d={three_d}");
+                    let project = kerf_lang::parse_document(&src, catalog)
+                        .unwrap_or_else(|error| panic!("{case}: {error:?}"))
+                        .project;
+                    // What the compositor carries from each time to the next: a body its
+                    // simulation moves, a cloth it drapes.
+                    let moved = crate::sequence_world_spec(&project, catalog, Some("main"))
+                        .expect("the world")
+                        .is_some_and(|world| {
+                            world
+                                .dynamic_clips
+                                .iter()
+                                .any(|(id, _)| id.as_str() == "body")
+                        });
+                    let draped = crate::sequence_cloth_readings(
+                        &project,
+                        catalog,
+                        Some("main"),
+                        "body",
+                        &[Time::ZERO],
+                    )
+                    .expect("the cloth")
+                    .is_some();
+                    let horizon = CompiledWorldsheet::compile(&project, catalog, Some("main"))
+                        .expect("compile worldsheet")
+                        .causal_slice(window, 0)
+                        .expect("causal_slice")
+                        .physics_horizon;
+                    assert_eq!(horizon.is_some(), moved || draped, "{case}");
+                }
+            }
+        }
     }
 
     #[test]

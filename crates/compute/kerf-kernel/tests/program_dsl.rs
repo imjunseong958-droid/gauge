@@ -574,6 +574,95 @@ fn dual_ad_matches_finite_differences_across_spatial_aov_and_transition_kernels(
     }
 }
 
+/// The ember of `transition.burn_edge` is a band around the burn front, not a tint over all that
+/// has burned through. Where the front is, is read off the pictures and not off the kernel's
+/// arithmetic: a pixel that was all `b` well before the middle of the transition is far behind
+/// the front at the middle, one that is still all `a` well after it is far ahead, and one that
+/// is half of each at the middle is on the front.
+#[test]
+fn burn_edge_glows_on_the_front_and_not_behind_or_ahead_of_it() {
+    // Below one step of a 16-bit channel.
+    const NO_EMBER: f32 = 1e-5;
+    const BLACK: [f32; 3] = [0.0; 3];
+    // `#ff4a0a` in linear light. Its red is 1, so what it adds to a pixel's red is how strongly
+    // the rim glows there.
+    const EMBER: [f32; 3] = [1.0, 0.068, 0.003];
+
+    let (w, h) = (96, 54);
+    // `a` has no blue and `b` is all blue, so under a black ember a pixel's blue is how much of
+    // `b` shows there. `a` brightens to the right, past 1 as linear-light footage does, so the
+    // front crosses the frame and leaves pixels on both sides of it at the middle.
+    let a = synthetic_plane(w, h, |u, _| [1.2 * u, 1.2 * u, 0.0, 1.0]);
+    let b = synthetic_plane(w, h, |_, v| [0.2, 0.5 * v, 1.0, 1.0]);
+    let kernel = stdlib::get("transition.burn_edge").unwrap();
+    let compiled = CompiledProgram::compile(kernel.code).unwrap();
+    let render = |progress: f32, ember: [f32; 3]| {
+        let uniforms = ProgramUniforms {
+            progress,
+            stages: vec![StageParams {
+                p: kernel.defaults,
+                c0: [ember[0], ember[1], ember[2], 1.0],
+                ..StageParams::default()
+            }],
+            ..ProgramUniforms::default()
+        };
+        compiled.eval_image(&EvalContext {
+            color: ImageView::new(&a, w, h),
+            aux: Some(ImageView::new(&b, w, h)),
+            depth: None,
+            normal: None,
+            velocity: None,
+            ids: None,
+            third: None,
+            uniforms: &uniforms,
+        })
+    };
+    let share_of_b = |img: &[f32], pixel: usize| img[pixel * 4 + 2];
+
+    let earlier = render(0.3, BLACK);
+    let later = render(0.7, BLACK);
+    let plain = render(0.5, BLACK);
+    let lit = render(0.5, EMBER);
+    // The most the ember adds to any of a pixel's three colours at the middle.
+    let added = |pixel: usize| {
+        (0..3)
+            .map(|ch| (lit[pixel * 4 + ch] - plain[pixel * 4 + ch]).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let (mut behind, mut ahead, mut on_front) = (0, 0, 0);
+    for pixel in 0..w * h {
+        let (x, y) = (pixel % w, pixel / w);
+        if share_of_b(&earlier, pixel) >= 1.0 - 1e-6 {
+            behind += 1;
+            assert!(
+                added(pixel) <= NO_EMBER,
+                "pixel {x},{y} burned through by u=0.3, yet at u=0.5 the ember adds {} to it",
+                added(pixel)
+            );
+        } else if share_of_b(&later, pixel) <= 1e-6 {
+            ahead += 1;
+            assert!(
+                added(pixel) <= NO_EMBER,
+                "pixel {x},{y} is untouched past u=0.7, yet at u=0.5 the ember adds {} to it",
+                added(pixel)
+            );
+        } else if (0.4..=0.6).contains(&share_of_b(&plain, pixel)) {
+            on_front += 1;
+            assert!(
+                added(pixel) >= 1.0,
+                "pixel {x},{y} is half burned at u=0.5, yet the ember adds only {} to it",
+                added(pixel)
+            );
+        }
+    }
+    // Each of the three is asked of some pixel, or the test says nothing.
+    assert!(
+        behind > 0 && ahead > 0 && on_front > 0,
+        "pixels behind the front: {behind}, ahead of it: {ahead}, on it: {on_front}"
+    );
+}
+
 #[test]
 fn sandbox_limits_reject_unsafe_or_malformed_kernels() {
     // Excessive loop bound

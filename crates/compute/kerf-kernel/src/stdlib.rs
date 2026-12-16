@@ -431,6 +431,8 @@ mix(sample(b, uv), sample(a, uv), m)
         defaults: [0.16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         // The luma is held to 0..1 so the noise is too: footage brighter than 1 would otherwise
         // lie past where the front ends, and never burn through.
+        // The rim's offset is squared by multiplying: `pow` holds its base to 0 and up, so it
+        // would make the rim 1 over everything behind the front.
         code: r#"
 let ca = sample(a, uv);
 let cb = sample(b, uv);
@@ -438,7 +440,8 @@ let n = 0.5 * clamp(luma(ca.xyz), 0.0, 1.0) + 0.5 * hash21(floor(uv * 24.0));
 let s = max(p0, 0.02);
 let front = mix(-s, 1.0 + s, u);
 let m = smoothstep(front - s, front + s, n);
-let rim = exp(-pow((n - front) / (s * 0.6), 2.0)) * sin(u * pi);
+let off = (n - front) / (s * 0.6);
+let rim = exp(-(off * off)) * sin(u * pi);
 let base = mix(cb, ca, m);
 vec4(base.xyz + c0.xyz * (rim * 1.8), base.w)
 "#,

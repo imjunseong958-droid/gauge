@@ -13,12 +13,21 @@
 # end on cancel and kills what is left after a grace. Where a plain spawn is right (a short
 # child waited on at once, or one meant to outlive us, as kerfd is), that line expects the
 # lint and says why.
+#
+# The GPU simulation and AOV backends and the oracle registry are each one for the process,
+# and the first registration wins: a second place that installs them decides, by which runs
+# first, what every other part of the engine draws and solves with. kerf-engine installs them
+# (init_unified_backends), and each entry point calls that.
 disallowed-methods = [
     { path = "std::fs::canonicalize", reason = 'Windows makes it a verbatim path (\\?\C:\...); use kerf_paths::canonicalize' },
     { path = "std::path::Path::canonicalize", reason = 'Windows makes it a verbatim path (\\?\C:\...); use kerf_paths::canonicalize' },
     { path = "std::process::Command::spawn", reason = "a plain child outlives cancellation, and its own children outlive it; start it as a kerf_sidecar::Sidecar" },
     { path = "std::process::Command::output", reason = "a plain child outlives cancellation, and its own children outlive it; run it as a sidecar" },
     { path = "std::process::Command::status", reason = "a plain child outlives cancellation, and its own children outlive it; run it as a sidecar" },
+    { path = "kerf_world::backend::register_sim_gpu_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_world::backend::register_aov_render_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_oracle::registry::register_global_oracle_registry", reason = "the oracles are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_oracle::registry::register_global_oracle_registry_if_unset", reason = "the oracles are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
 ]
 
 # Some crates deny unwrap, expect and panics, and turn those lints on themselves. Their tests may use them.

@@ -32,6 +32,7 @@ pub mod bvh;
 pub mod dec;
 pub mod dual;
 pub mod epistemic;
+pub mod fft;
 pub mod gauge;
 pub mod geo;
 pub mod glb;

@@ -10,12 +10,10 @@ use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::sequence_world_spec;
 use kerf_geom::gauge::GaugeConnection;
 use kerf_geom::lie::Se3;
-use kerf_model::{
-    Clip, Content, Param, Project, Sequence, Time, TimeWarp, TrackKind, Value as ParamValue,
-};
+use kerf_model::{Clip, Content, Physics, Project, Sequence, Time, TimeWarp, TrackKind};
 use kerf_sim::{
     plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, solve_stl_velocity,
-    ActorTrack, CbfConfig, StlFormula, StlPredicate, StlSolveConfig, TrajectoryGoal, WorldTimeline,
+    ActorTrack, CbfConfig, StlFormula, StlPredicate, StlSolveConfig, TrajectoryGoal,
 };
 use serde_json::{json, Value};
 
@@ -127,12 +125,7 @@ impl KerfMcpRouter {
                 .iter()
                 .flat_map(|track| &track.clips)
                 .find(|clip| clip.id.as_str() == id)
-                .filter(|clip| {
-                    matches!(
-                        clip.props.get("physics"),
-                        Some(Param::Static(ParamValue::Enum(kind))) if kind == "cloth"
-                    )
-                })
+                .filter(|clip| clip.physics() == Physics::Cloth)
         });
         if let Some(cloth) = cloth {
             if req.target.is_some() || req.follow.is_some() || req.stl.is_some() {
@@ -387,8 +380,19 @@ fn plan_camera(
     }
     let times: Vec<Time> = frames.iter().map(|&f| seq.rate.time_of(f)).collect();
 
-    let mut timeline = WorldTimeline::new(world.spec.clone(), 12, 128);
-    let poses = plan_tracking_camera(&mut timeline, body_idx, offset, &times, smoothing);
+    let poses = {
+        let shared = world.timeline();
+        let mut timeline = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plan_tracking_camera(
+            |at| timeline.rigid_state_warped(at, None),
+            body_idx,
+            offset,
+            &times,
+            smoothing,
+        )
+    };
 
     let (w_f, h_f) = (
         f64::from(world.size.0.max(1)),

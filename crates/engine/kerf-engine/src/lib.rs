@@ -51,6 +51,10 @@ pub use render::encoder::{
 /// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid),
 /// AOV rendering backends, and the default zero-model + 4D spatial audio [`kerf_oracle::OracleRegistry`]
 /// so every CLI, worker, MCP, editor, and `SimEnv` entry point shares ONE unified runtime.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one place the engine's backends and oracles are installed"
+)]
 pub fn init_unified_backends() {
     kerf_world::backend::register_sim_gpu_backend(kerf_compose::sim_gpu::wgpu_sim_backend());
     kerf_world::backend::register_aov_render_backend(
@@ -69,9 +73,4 @@ pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {
         .with_audio(std::sync::Arc::new(
             kerf_audio::SpatialFoleyAudioOracle::new(),
         ))
-}
-
-/// Backward-compatible alias for [`init_unified_backends`].
-pub fn init_sim_gpu_hooks() {
-    init_unified_backends();
 }

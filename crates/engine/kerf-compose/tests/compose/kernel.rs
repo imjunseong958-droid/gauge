@@ -1362,6 +1362,10 @@ fn phase7_geograph_and_field_wrangle_gpu_auto_dispatch_matches_cpu_parity() {
     use kerf_world::sim_graph::CompiledFieldKernel;
     use std::time::Instant;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kerf-engine, which installs the backends, is above the compositor this tests"
+    )]
     kerf_world::backend::register_sim_gpu_backend(kerf_compose::sim_gpu::wgpu_sim_backend());
 
     // 1. Live GeoGraph Geometry Wrangle (fused_geometry) auto-dispatched through WgpuSimBackend.

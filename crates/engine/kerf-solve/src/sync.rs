@@ -254,46 +254,6 @@ fn rise_of_loudness(samples: &[f32]) -> Vec<f32> {
     rise
 }
 
-/// An in-place FFT, `invert` for the way back, without its scale. `re` and `im` are a power of two
-/// long.
-fn fft(re: &mut [f64], im: &mut [f64], invert: bool) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut length = 2;
-    while length <= n {
-        let angle = std::f64::consts::TAU / length as f64 * if invert { 1.0 } else { -1.0 };
-        let (step_re, step_im) = (angle.cos(), angle.sin());
-        for start in (0..n).step_by(length) {
-            let (mut w_re, mut w_im) = (1.0f64, 0.0f64);
-            for k in 0..length / 2 {
-                let (a, b) = (start + k, start + k + length / 2);
-                let (t_re, t_im) = (re[b] * w_re - im[b] * w_im, re[b] * w_im + im[b] * w_re);
-                re[b] = re[a] - t_re;
-                im[b] = im[a] - t_im;
-                re[a] += t_re;
-                im[a] += t_im;
-                (w_re, w_im) = (
-                    w_re * step_re - w_im * step_im,
-                    w_re * step_im + w_im * step_re,
-                );
-            }
-        }
-        length <<= 1;
-    }
-}
-
 /// How far into `first` the start of `other` falls.
 fn align(first: &[f32], other: &[f32]) -> Match {
     Correlation::of(first, other).map_or_else(Match::none, |found| found.peak(1))
@@ -322,8 +282,8 @@ impl Correlation {
         };
         let (mut a_re, mut a_im) = (load(first), vec![0.0; n]);
         let (mut b_re, mut b_im) = (load(other), vec![0.0; n]);
-        fft(&mut a_re, &mut a_im, false);
-        fft(&mut b_re, &mut b_im, false);
+        kerf_geom::fft::transform(&mut a_re, &mut a_im, false);
+        kerf_geom::fft::transform(&mut b_re, &mut b_im, false);
         let mut c_re = vec![0.0; n];
         let mut c_im = vec![0.0; n];
         for i in 0..n {
@@ -331,7 +291,7 @@ impl Correlation {
             c_re[i] = a_re[i] * b_re[i] + a_im[i] * b_im[i];
             c_im[i] = a_im[i] * b_re[i] - a_re[i] * b_im[i];
         }
-        fft(&mut c_re, &mut c_im, true);
+        kerf_geom::fft::transform(&mut c_re, &mut c_im, true);
         Some(Self {
             values: c_re,
             first: first.len(),

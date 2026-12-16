@@ -15,6 +15,8 @@
 
 use crate::clock::ClockMorphism;
 use crate::id::Id;
+use crate::model::{Clip, Content};
+use crate::value::{Param, Value};
 
 /// What a clip is to the world it is in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -60,13 +62,75 @@ impl EntityRole {
     /// edit's `insert` or `overwrite`, a program): a mesh named as an environment shell was
     /// before roles ([`LEGACY_SHELL_PREFIX`]) is one, and any other clip is a thing in front.
     /// So a document or a script of before means what it meant.
-    pub fn unsaid(id: &str, content: &crate::model::Content) -> Self {
-        let mesh =
-            matches!(content, crate::model::Content::Generator { fx, .. } if fx.as_str() == "mesh");
-        if mesh && id.starts_with(LEGACY_SHELL_PREFIX) {
+    pub fn unsaid(id: &str, content: &Content) -> Self {
+        if is_mesh(content) && id.starts_with(LEGACY_SHELL_PREFIX) {
             Self::EnvironmentShell
         } else {
             Self::Foreground
+        }
+    }
+}
+
+fn is_mesh(content: &Content) -> bool {
+    matches!(content, Content::Generator { fx, .. } if fx.as_str() == "mesh")
+}
+
+/// What a clip is to the simulation of the world it is in (`physics=cloth`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Physics {
+    /// No part of it: it is where its own numbers put it.
+    #[default]
+    None,
+    /// A rigid body the simulation moves.
+    Dynamic,
+    /// A rigid body that stays where it is, for the others to meet.
+    Static,
+    /// A sheet of cloth.
+    Cloth,
+}
+
+impl Physics {
+    pub const ALL: [Self; 4] = [Self::None, Self::Dynamic, Self::Static, Self::Cloth];
+
+    /// The word a document writes it with.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Dynamic => "dynamic",
+            Self::Static => "static",
+            Self::Cloth => "cloth",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|physics| physics.id() == id)
+    }
+
+    /// Whether what it is at one time takes what it was before: a body the simulation moves,
+    /// and a cloth. A body that stays is the same at every time.
+    pub const fn carries_state(self) -> bool {
+        matches!(self, Self::Dynamic | Self::Cloth)
+    }
+}
+
+impl Clip {
+    /// What it is to its sequence's simulation. Everything that asks reads it here: a clip
+    /// that says nothing is no part of it.
+    pub fn physics(&self) -> Physics {
+        match self.props.get("physics") {
+            Some(Param::Static(Value::Enum(word))) => Physics::from_id(word).unwrap_or_default(),
+            _ => Physics::None,
+        }
+    }
+
+    /// Whether the simulation carries it from each time to the next, as the compositor runs
+    /// it: a body in depth that it moves, or a mesh of cloth. What such a clip is at one time
+    /// takes every time before it, so nothing of it is known from that time alone.
+    pub fn simulated_through_time(&self) -> bool {
+        match self.physics() {
+            Physics::Dynamic => self.in_depth(),
+            Physics::Cloth => is_mesh(&self.content),
+            Physics::None | Physics::Static => false,
         }
     }
 }
@@ -334,4 +398,24 @@ pub(crate) fn numbers(world: &World) -> impl Iterator<Item = f64> + '_ {
             .chain(saids)
     });
     header.chain(camera).chain(lights).chain(entities)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Catalog, Domain, ParamType};
+
+    #[test]
+    fn the_words_the_catalog_takes_for_physics_are_the_ones_a_clip_is_read_by() {
+        let def = Catalog::builtin()
+            .prop(Domain::Video, "physics")
+            .expect("clips have a `physics`");
+        let ParamType::Enum(words) = &def.ty else {
+            panic!("`physics` is one of a few words");
+        };
+        let read: Vec<&str> = Physics::ALL.into_iter().map(Physics::id).collect();
+        assert_eq!(words.iter().map(String::as_str).collect::<Vec<_>>(), read);
+        // What a clip that says nothing is: the catalog's own default.
+        assert_eq!(def.default, Value::Enum(Physics::default().id().to_owned()));
+    }
 }

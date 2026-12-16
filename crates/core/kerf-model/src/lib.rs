@@ -57,7 +57,7 @@ pub use time::{Rate, Ratio, Time, TimeError};
 pub use time_map::TimeMap;
 pub use time_warp::{Preimage, Stratum, StratumKind, TimeWarp, WarpInterp, WarpKnot};
 pub use validate::validate;
-pub use world::{EntityRole, World};
+pub use world::{EntityRole, Physics, World};
 
 /// The effect that gives a `gen=shape` clip another outline. It draws no pass of its own: the shape
 /// reads it where it draws.

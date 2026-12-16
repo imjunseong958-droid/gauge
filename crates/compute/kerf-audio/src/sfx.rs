@@ -917,6 +917,12 @@ pub fn decode_wav_pcm16_stereo_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(resample_stereo_to_48k(sr, pcm))
 }
 
+/// Read the 16-bit PCM WAV file at `path` as [`decode_wav_pcm16_stereo_48k`] decodes it.
+pub fn read_wav_pcm16_stereo_48k(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("reading WAV {}: {e}", path.display()))?;
+    decode_wav_pcm16_stereo_48k(&bytes)
+}
+
 #[inline]
 fn edge_envelope(s: usize, n: usize, fade: usize) -> f64 {
     if s < fade {

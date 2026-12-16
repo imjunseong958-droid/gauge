@@ -7,6 +7,9 @@ description = "Checks that Kerf's crates depend only on what their folder, and t
 publish.workspace = true
 
 [dependencies]
+# A source file as tokens, each with the line it is on: what a file names is read from them,
+# a macro's arguments included, and the lines of its test modules are left out of its length.
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 # Read only: nothing here writes a manifest.
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 

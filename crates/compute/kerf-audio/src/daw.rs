@@ -19,7 +19,7 @@ use crate::plugin::{
     PluginParamInfo, DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
 use crate::plugin_bridge::{resolve_plugin_host_cmd, PluginWorkerPool};
-use crate::sfx::{decode_wav_pcm16_stereo_48k, SfxEvent};
+use crate::sfx::{read_wav_pcm16_stereo_48k, SfxEvent};
 use crate::source::{Decoded, Library, Reader};
 use crate::studio::FxStageSpec;
 use crate::{Mixer, Program, CHANNELS, RATE};
@@ -251,7 +251,7 @@ fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<Compiled
             } => {
                 let start_s = project.tempo_map.beat_to_seconds(*start_beat);
                 if !wav_cache.contains_key(wav_path)
-                    && let Ok(pcm) = read_wav_file(&resolve_path(base_dir, wav_path))
+                    && let Ok(pcm) = read_wav_pcm16_stereo_48k(&resolve_path(base_dir, wav_path))
                 {
                     wav_cache.insert(wav_path.clone(), Arc::new(pcm));
                 }
@@ -410,7 +410,9 @@ fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<Compiled
                 let pcm = if let Some(cached) = wav_cache.get(wav_path) {
                     cached.clone()
                 } else {
-                    let loaded = Arc::new(read_wav_file(&resolve_path(base_dir, wav_path))?);
+                    let loaded = Arc::new(read_wav_pcm16_stereo_48k(&resolve_path(
+                        base_dir, wav_path,
+                    ))?);
                     wav_cache.insert(wav_path.clone(), loaded.clone());
                     loaded
                 };
@@ -1224,11 +1226,6 @@ fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {
     } else {
         base_dir.join(p)
     }
-}
-
-fn read_wav_file(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes = fs::read(path).map_err(|e| format!("reading WAV {}: {e}", path.display()))?;
-    decode_wav_pcm16_stereo_48k(&bytes)
 }
 
 fn read_patch(path: &Path) -> Result<KerfPatch, String> {

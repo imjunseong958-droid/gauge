@@ -1,0 +1,1439 @@
+# Kerf's architecture as the tree has it, checked by `cargo test -p kerf-layers`.
+#
+#   crate    a member of the workspace
+#   wire     a crate names another in its manifest (`dev`: for its tests alone)
+#   door     a crate's code names a module of another crate, read through whatever
+#            brings it in (kerf_engine::world::env is kerf_world::env)
+#   edge     in an engine crate, a module names one beside it
+#   module   a source file under `src`, a build script, or a module written out in a file
+#            (`file.rs::name`); `pub` where other crates may name it; `lines=` where it
+#            has more than 800 lines of code, which is then as long as it may be
+#   excused  how many lints a crate's code excuses (`expect`, `allow`)
+#   guard    a lint the workspace turns on, with its level; a thing clippy.toml refuses;
+#            a setting of clippy's
+#
+# Tests are not held: `#[cfg(test)]`, `tests/`, `benches/`, `examples/`.
+#
+# More in the tree than here is a change to the architecture, and fails. Undo it, or,
+# where the task is to make that change, take it by its line and say so in the pull
+# request:            cargo run -p kerf-layers -- accept '<line>'
+# Less in the tree than here fails nothing:
+#                     cargo run -p kerf-layers -- tighten
+# Never edited by hand. A conflict in it is settled by taking the base branch's and
+# running `tighten`, then `accept` for each line the change itself adds.
+
+crate apps/kerf
+crate apps/kerf-editor
+crate apps/kerf-editor/crates/editor_chat
+crate apps/kerf-editor/crates/editor_launcher
+crate apps/kerf-editor/crates/editor_session
+crate apps/kerf-editor/crates/editor_sidebar
+crate apps/kerf-editor/crates/editor_stage
+crate apps/kerf-editor/crates/editor_state
+crate apps/kerf-editor/crates/editor_ui
+crate apps/kerf-mcp
+crate apps/kerf-plugin-host
+crate apps/kerfd
+crate crates/agent/kerf-bridge
+crate crates/agent/kerf-cloud
+crate crates/agent/kerf-generate
+crate crates/agent/kerf-mcp-server
+crate crates/agent/kerf-providers
+crate crates/agent/kerf-qc
+crate crates/agent/kerf-runtime
+crate crates/agent/kerf-shots
+crate crates/agent/kerf-skills
+crate crates/agent/kerf-tools
+crate crates/compute/kerf-audio
+crate crates/compute/kerf-draw
+crate crates/compute/kerf-gpu
+crate crates/compute/kerf-gpu-cl
+crate crates/compute/kerf-kernel
+crate crates/compute/kerf-motion
+crate crates/compute/kerf-raster
+crate crates/compute/kerf-scopes
+crate crates/compute/kerf-sim
+crate crates/compute/kerf-track
+crate crates/core/kerf-collab
+crate crates/core/kerf-color
+crate crates/core/kerf-generate-api
+crate crates/core/kerf-geom
+crate crates/core/kerf-interchange
+crate crates/core/kerf-lang
+crate crates/core/kerf-model
+crate crates/core/kerf-oracle
+crate crates/core/kerf-paths
+crate crates/core/kerf-protocol
+crate crates/core/kerf-secrets
+crate crates/core/kerf-sidecar
+crate crates/core/kerf-text
+crate crates/engine/kerf-compose
+crate crates/engine/kerf-decode
+crate crates/engine/kerf-engine
+crate crates/engine/kerf-media
+crate crates/engine/kerf-playback
+crate crates/engine/kerf-recipe
+crate crates/engine/kerf-render
+crate crates/engine/kerf-solve
+crate crates/engine/kerf-world
+crate tools/kerf-icon
+crate tools/kerf-layers
+
+wire apps/kerf -> kerf-collab
+wire apps/kerf -> kerf-engine
+wire apps/kerf -> kerf-generate
+wire apps/kerf -> kerf-interchange
+wire apps/kerf -> kerf-lang
+wire apps/kerf -> kerf-mcp-server
+wire apps/kerf -> kerf-model
+wire apps/kerf -> kerf-paths
+wire apps/kerf -> kerf-protocol
+wire apps/kerf -> kerf-providers
+wire apps/kerf -> kerf-runtime
+wire apps/kerf -> kerf-skills
+wire apps/kerf -> kerf-tools
+wire apps/kerf-mcp -> kerf-mcp-server
+wire apps/kerf-mcp -> kerf-paths
+wire apps/kerf-mcp -> kerf-runtime
+wire apps/kerf-mcp -> kerf-sidecar
+wire apps/kerf-mcp -> kerf-tools
+wire apps/kerf-plugin-host -> kerf-audio
+wire apps/kerfd -> kerf-collab
+wire apps/kerfd -> kerf-engine dev
+wire apps/kerfd -> kerf-lang dev
+wire apps/kerfd -> kerf-model dev
+wire apps/kerfd -> kerf-protocol dev
+wire apps/kerfd -> kerf-runtime
+wire apps/kerfd -> kerf-sidecar
+wire kerf-audio -> kerf-geom
+wire kerf-audio -> kerf-kernel
+wire kerf-audio -> kerf-lang
+wire kerf-audio -> kerf-model
+wire kerf-audio -> kerf-oracle
+wire kerf-audio -> kerf-sidecar
+wire kerf-bridge -> kerf-cloud
+wire kerf-bridge -> kerf-collab
+wire kerf-bridge -> kerf-compose
+wire kerf-bridge -> kerf-engine
+wire kerf-bridge -> kerf-generate
+wire kerf-bridge -> kerf-lang
+wire kerf-bridge -> kerf-mcp-server
+wire kerf-bridge -> kerf-model
+wire kerf-bridge -> kerf-paths
+wire kerf-bridge -> kerf-playback
+wire kerf-bridge -> kerf-protocol
+wire kerf-bridge -> kerf-providers
+wire kerf-bridge -> kerf-runtime
+wire kerf-bridge -> kerf-secrets
+wire kerf-bridge -> kerf-tools
+wire kerf-cloud -> kerf-paths
+wire kerf-collab -> kerf-lang
+wire kerf-collab -> kerf-model
+wire kerf-collab -> kerf-paths
+wire kerf-compose -> kerf-audio
+wire kerf-compose -> kerf-color
+wire kerf-compose -> kerf-decode
+wire kerf-compose -> kerf-draw
+wire kerf-compose -> kerf-generate-api dev
+wire kerf-compose -> kerf-geom
+wire kerf-compose -> kerf-gpu
+wire kerf-compose -> kerf-interchange
+wire kerf-compose -> kerf-kernel
+wire kerf-compose -> kerf-lang dev
+wire kerf-compose -> kerf-model
+wire kerf-compose -> kerf-motion
+wire kerf-compose -> kerf-oracle
+wire kerf-compose -> kerf-paths
+wire kerf-compose -> kerf-raster
+wire kerf-compose -> kerf-sim
+wire kerf-compose -> kerf-text dev
+wire kerf-compose -> kerf-world
+wire kerf-decode -> kerf-color
+wire kerf-decode -> kerf-draw
+wire kerf-decode -> kerf-generate-api
+wire kerf-decode -> kerf-model
+wire kerf-decode -> kerf-raster
+wire kerf-draw -> kerf-color
+wire kerf-draw -> kerf-geom
+wire kerf-draw -> kerf-model
+wire kerf-draw -> kerf-raster
+wire kerf-draw -> kerf-text
+wire kerf-engine -> kerf-audio
+wire kerf-engine -> kerf-color dev
+wire kerf-engine -> kerf-compose
+wire kerf-engine -> kerf-generate-api dev
+wire kerf-engine -> kerf-lang dev
+wire kerf-engine -> kerf-media
+wire kerf-engine -> kerf-model
+wire kerf-engine -> kerf-oracle
+wire kerf-engine -> kerf-playback dev
+wire kerf-engine -> kerf-recipe
+wire kerf-engine -> kerf-render
+wire kerf-engine -> kerf-sidecar dev
+wire kerf-engine -> kerf-solve
+wire kerf-engine -> kerf-world
+wire kerf-generate -> kerf-engine dev
+wire kerf-generate -> kerf-generate-api
+wire kerf-generate -> kerf-lang dev
+wire kerf-generate -> kerf-model
+wire kerf-generate -> kerf-oracle
+wire kerf-generate -> kerf-paths
+wire kerf-generate -> kerf-secrets
+wire kerf-generate -> kerf-sidecar
+wire kerf-generate-api -> kerf-model
+wire kerf-generate-api -> kerf-protocol
+wire kerf-generate-api -> kerf-sidecar
+wire kerf-gpu -> kerf-color
+wire kerf-gpu -> kerf-draw
+wire kerf-gpu -> kerf-gpu-cl
+wire kerf-gpu -> kerf-raster
+wire kerf-gpu-cl -> kerf-paths
+wire kerf-interchange -> kerf-color
+wire kerf-interchange -> kerf-geom
+wire kerf-interchange -> kerf-lang dev
+wire kerf-interchange -> kerf-model
+wire kerf-kernel -> kerf-geom
+wire kerf-lang -> kerf-model
+wire kerf-mcp-server -> kerf-compose dev
+wire kerf-mcp-server -> kerf-engine dev
+wire kerf-mcp-server -> kerf-generate dev
+wire kerf-mcp-server -> kerf-geom dev
+wire kerf-mcp-server -> kerf-lang
+wire kerf-mcp-server -> kerf-model dev
+wire kerf-mcp-server -> kerf-paths
+wire kerf-mcp-server -> kerf-protocol dev
+wire kerf-mcp-server -> kerf-providers
+wire kerf-mcp-server -> kerf-qc
+wire kerf-mcp-server -> kerf-runtime
+wire kerf-mcp-server -> kerf-shots dev
+wire kerf-mcp-server -> kerf-sidecar
+wire kerf-mcp-server -> kerf-skills
+wire kerf-mcp-server -> kerf-text dev
+wire kerf-mcp-server -> kerf-tools
+wire kerf-mcp-server -> kerf-track dev
+wire kerf-media -> kerf-generate-api
+wire kerf-media -> kerf-geom
+wire kerf-media -> kerf-lang
+wire kerf-media -> kerf-model
+wire kerf-media -> kerf-paths
+wire kerf-media -> kerf-sidecar
+wire kerf-model -> kerf-color
+wire kerf-model -> kerf-geom
+wire kerf-motion -> kerf-draw
+wire kerf-motion -> kerf-model
+wire kerf-motion -> kerf-sim
+wire kerf-oracle -> kerf-generate-api
+wire kerf-oracle -> kerf-geom
+wire kerf-oracle -> kerf-lang dev
+wire kerf-oracle -> kerf-model
+wire kerf-oracle -> kerf-sidecar
+wire kerf-playback -> kerf-audio
+wire kerf-playback -> kerf-compose
+wire kerf-playback -> kerf-draw
+wire kerf-playback -> kerf-lang dev
+wire kerf-playback -> kerf-model
+wire kerf-protocol -> kerf-model
+wire kerf-protocol -> kerf-paths
+wire kerf-providers -> kerf-paths
+wire kerf-providers -> kerf-protocol
+wire kerf-providers -> kerf-sidecar
+wire kerf-providers -> kerf-skills
+wire kerf-qc -> kerf-compose
+wire kerf-qc -> kerf-engine
+wire kerf-qc -> kerf-lang
+wire kerf-qc -> kerf-model
+wire kerf-qc -> kerf-runtime
+wire kerf-qc -> kerf-text
+wire kerf-raster -> kerf-color
+wire kerf-raster -> kerf-geom
+wire kerf-recipe -> kerf-compose
+wire kerf-recipe -> kerf-generate-api
+wire kerf-recipe -> kerf-lang
+wire kerf-recipe -> kerf-media
+wire kerf-recipe -> kerf-model
+wire kerf-recipe -> kerf-render
+wire kerf-render -> kerf-audio
+wire kerf-render -> kerf-color
+wire kerf-render -> kerf-compose
+wire kerf-render -> kerf-decode dev
+wire kerf-render -> kerf-generate-api
+wire kerf-render -> kerf-geom
+wire kerf-render -> kerf-interchange
+wire kerf-render -> kerf-lang
+wire kerf-render -> kerf-media
+wire kerf-render -> kerf-model
+wire kerf-render -> kerf-oracle
+wire kerf-render -> kerf-paths
+wire kerf-render -> kerf-protocol
+wire kerf-render -> kerf-sidecar
+wire kerf-render -> kerf-text
+wire kerf-render -> kerf-track
+wire kerf-runtime -> kerf-collab
+wire kerf-runtime -> kerf-engine
+wire kerf-runtime -> kerf-lang
+wire kerf-runtime -> kerf-model
+wire kerf-runtime -> kerf-paths
+wire kerf-runtime -> kerf-protocol
+wire kerf-scopes -> kerf-color
+wire kerf-shots -> kerf-draw
+wire kerf-shots -> kerf-engine
+wire kerf-shots -> kerf-geom
+wire kerf-shots -> kerf-gpu
+wire kerf-shots -> kerf-model
+wire kerf-shots -> kerf-runtime dev
+wire kerf-shots -> kerf-track
+wire kerf-sim -> kerf-geom
+wire kerf-sim -> kerf-model
+wire kerf-sim -> kerf-oracle
+wire kerf-solve -> kerf-color
+wire kerf-solve -> kerf-compose
+wire kerf-solve -> kerf-geom
+wire kerf-solve -> kerf-lang
+wire kerf-solve -> kerf-media
+wire kerf-solve -> kerf-model
+wire kerf-solve -> kerf-raster
+wire kerf-solve -> kerf-render
+wire kerf-solve -> kerf-sidecar
+wire kerf-solve -> kerf-track
+wire kerf-tools -> kerf-color
+wire kerf-tools -> kerf-compose
+wire kerf-tools -> kerf-engine
+wire kerf-tools -> kerf-generate
+wire kerf-tools -> kerf-geom
+wire kerf-tools -> kerf-interchange
+wire kerf-tools -> kerf-kernel
+wire kerf-tools -> kerf-lang
+wire kerf-tools -> kerf-model
+wire kerf-tools -> kerf-paths
+wire kerf-tools -> kerf-protocol
+wire kerf-tools -> kerf-providers
+wire kerf-tools -> kerf-qc
+wire kerf-tools -> kerf-runtime
+wire kerf-tools -> kerf-scopes
+wire kerf-tools -> kerf-shots
+wire kerf-tools -> kerf-sim
+wire kerf-tools -> kerf-skills
+wire kerf-tools -> kerf-text
+wire kerf-tools -> kerf-track
+wire kerf-track -> kerf-draw dev
+wire kerf-track -> kerf-geom
+wire kerf-track -> kerf-raster
+wire kerf-world -> kerf-audio
+wire kerf-world -> kerf-color
+wire kerf-world -> kerf-generate-api
+wire kerf-world -> kerf-geom
+wire kerf-world -> kerf-interchange
+wire kerf-world -> kerf-kernel
+wire kerf-world -> kerf-media
+wire kerf-world -> kerf-model
+wire kerf-world -> kerf-oracle
+wire kerf-world -> kerf-raster
+wire kerf-world -> kerf-sim
+
+door apps/kerf -> kerf_audio
+door apps/kerf -> kerf_compose
+door apps/kerf -> kerf_engine
+door apps/kerf -> kerf_generate
+door apps/kerf -> kerf_generate::live
+door apps/kerf -> kerf_generate::posterior
+door apps/kerf -> kerf_mcp::inbound
+door apps/kerf -> kerf_media::error
+door apps/kerf -> kerf_media::media
+door apps/kerf -> kerf_providers
+door apps/kerf -> kerf_providers::config
+door apps/kerf -> kerf_providers::web
+door apps/kerf -> kerf_recipe
+door apps/kerf -> kerf_recipe::shots
+door apps/kerf -> kerf_recipe::takes
+door apps/kerf -> kerf_render
+door apps/kerf -> kerf_render::kpb2
+door apps/kerf -> kerf_render::still
+door apps/kerf -> kerf_runtime
+door apps/kerf -> kerf_runtime::crash
+door apps/kerf -> kerf_runtime::logging
+door apps/kerf -> kerf_skills
+door apps/kerf -> kerf_solve::camera_track
+door apps/kerf -> kerf_solve::loudness
+door apps/kerf -> kerf_solve::qc
+door apps/kerf -> kerf_solve::shows
+door apps/kerf -> kerf_solve::world_frames
+door apps/kerf -> kerf_solve::world_segment
+door apps/kerf -> kerf_solve::world_sheet
+door apps/kerf -> kerf_tools
+door apps/kerf -> kerf_tools::docs
+door apps/kerf -> kerf_tools::posterior
+door apps/kerf -> kerf_tools::script
+door apps/kerf -> kerf_tools::worker
+door apps/kerf -> kerf_world::picture
+door apps/kerf -> kerf_world::scene_glb
+door apps/kerf-mcp -> kerf_runtime::logging
+door apps/kerf-mcp -> kerf_tools
+door apps/kerf-plugin-host -> kerf_audio
+door apps/kerf-plugin-host -> kerf_audio::midi
+door apps/kerf-plugin-host -> kerf_audio::plugin
+door apps/kerf-plugin-host -> kerf_audio::plugin_bridge
+door apps/kerfd -> kerf_runtime
+door apps/kerfd -> kerf_runtime::crash
+door apps/kerfd -> kerf_runtime::logging
+door kerf-audio -> kerf_kernel::program
+door kerf-bridge -> kerf_cloud::updates
+door kerf-bridge -> kerf_compose
+door kerf-bridge -> kerf_generate
+door kerf-bridge -> kerf_mcp
+door kerf-bridge -> kerf_mcp::inbound
+door kerf-bridge -> kerf_media::error
+door kerf-bridge -> kerf_media::media
+door kerf-bridge -> kerf_media::process
+door kerf-bridge -> kerf_playback
+door kerf-bridge -> kerf_providers
+door kerf-bridge -> kerf_providers::claude_code
+door kerf-bridge -> kerf_providers::codex
+door kerf-bridge -> kerf_providers::config
+door kerf-bridge -> kerf_providers::server
+door kerf-bridge -> kerf_providers::web
+door kerf-bridge -> kerf_recipe
+door kerf-bridge -> kerf_recipe::told
+door kerf-bridge -> kerf_render
+door kerf-bridge -> kerf_render::still
+door kerf-bridge -> kerf_runtime
+door kerf-bridge -> kerf_runtime::author
+door kerf-bridge -> kerf_runtime::crash
+door kerf-bridge -> kerf_solve::interaction_report
+door kerf-bridge -> kerf_tools
+door kerf-bridge -> kerf_tools::harness
+door kerf-bridge -> kerf_tools::script
+door kerf-bridge -> kerf_tools::worker
+door kerf-compose -> kerf_audio
+door kerf-compose -> kerf_audio::foley
+door kerf-compose -> kerf_decode
+door kerf-compose -> kerf_decode::footage
+door kerf-compose -> kerf_decode::packets
+door kerf-compose -> kerf_decode::sound
+door kerf-compose -> kerf_draw
+door kerf-compose -> kerf_draw::blend
+door kerf-compose -> kerf_draw::effect
+door kerf-compose -> kerf_draw::mask
+door kerf-compose -> kerf_draw::source
+door kerf-compose -> kerf_draw::text
+door kerf-compose -> kerf_gpu
+door kerf-compose -> kerf_gpu::depth
+door kerf-compose -> kerf_gpu::fluid
+door kerf-compose -> kerf_gpu::focus
+door kerf-compose -> kerf_gpu::kept
+door kerf-compose -> kerf_gpu::motion
+door kerf-compose -> kerf_gpu::pass
+door kerf-compose -> kerf_gpu::volume
+door kerf-compose -> kerf_kernel::program
+door kerf-compose -> kerf_kernel::stdlib
+door kerf-compose -> kerf_kernel::wrangle
+door kerf-compose -> kerf_motion
+door kerf-compose -> kerf_raster
+door kerf-compose -> kerf_raster::pyramid
+door kerf-compose -> kerf_raster::transfer
+door kerf-compose -> kerf_raster::zbuf
+door kerf-compose -> kerf_sim
+door kerf-compose -> kerf_sim::fluid
+door kerf-compose -> kerf_sim::mpm
+door kerf-compose -> kerf_sim::surface
+door kerf-compose -> kerf_world::backend
+door kerf-compose -> kerf_world::geo_graph
+door kerf-compose -> kerf_world::volume
+door kerf-decode -> kerf_raster
+door kerf-decode -> kerf_raster::flow
+door kerf-decode -> kerf_raster::transfer
+door kerf-draw -> kerf_raster
+door kerf-draw -> kerf_raster::transfer
+door kerf-engine -> kerf_audio
+door kerf-engine -> kerf_compose
+door kerf-engine -> kerf_compose::sim_gpu
+door kerf-engine -> kerf_media::encoder
+door kerf-engine -> kerf_media::error
+door kerf-engine -> kerf_media::ffmpeg_encode
+door kerf-engine -> kerf_media::media
+door kerf-engine -> kerf_media::process
+door kerf-engine -> kerf_recipe
+door kerf-engine -> kerf_render
+door kerf-engine -> kerf_render::still
+door kerf-engine -> kerf_solve::adjoint_fit
+door kerf-engine -> kerf_solve::cage_fit
+door kerf-engine -> kerf_solve::camera_track
+door kerf-engine -> kerf_solve::eye
+door kerf-engine -> kerf_solve::flicker
+door kerf-engine -> kerf_solve::follows
+door kerf-engine -> kerf_solve::interaction_report
+door kerf-engine -> kerf_solve::interior_flow
+door kerf-engine -> kerf_solve::loudness
+door kerf-engine -> kerf_solve::placed
+door kerf-engine -> kerf_solve::proxy
+door kerf-engine -> kerf_solve::qc
+door kerf-engine -> kerf_solve::scene_match
+door kerf-engine -> kerf_solve::sensor
+door kerf-engine -> kerf_solve::shows
+door kerf-engine -> kerf_solve::stands
+door kerf-engine -> kerf_solve::sync
+door kerf-engine -> kerf_solve::transcription
+door kerf-engine -> kerf_solve::unheard
+door kerf-engine -> kerf_solve::world_frames
+door kerf-engine -> kerf_solve::world_segment
+door kerf-engine -> kerf_solve::world_sheet
+door kerf-engine -> kerf_track::homography_motion
+door kerf-engine -> kerf_world
+door kerf-engine -> kerf_world::backend
+door kerf-engine -> kerf_world::picture
+door kerf-engine -> kerf_world::projection
+door kerf-engine -> kerf_world::scene_glb
+door kerf-gpu -> kerf_draw
+door kerf-gpu -> kerf_gpu_cl
+door kerf-gpu -> kerf_raster
+door kerf-gpu -> kerf_raster::pyramid
+door kerf-gpu -> kerf_raster::zbuf
+door kerf-mcp-server -> kerf_providers
+door kerf-mcp-server -> kerf_providers::server
+door kerf-mcp-server -> kerf_qc
+door kerf-mcp-server -> kerf_qc::qc
+door kerf-mcp-server -> kerf_skills
+door kerf-mcp-server -> kerf_tools
+door kerf-mcp-server -> kerf_tools::docs
+door kerf-mcp-server -> kerf_tools::harness
+door kerf-mcp-server -> kerf_tools::worker
+door kerf-motion -> kerf_draw::source
+door kerf-motion -> kerf_raster
+door kerf-motion -> kerf_raster::transfer
+door kerf-motion -> kerf_sim
+door kerf-playback -> kerf_audio
+door kerf-playback -> kerf_compose
+door kerf-playback -> kerf_draw::mask
+door kerf-playback -> kerf_raster::transfer
+door kerf-providers -> kerf_skills
+door kerf-qc -> kerf_audio
+door kerf-qc -> kerf_compose
+door kerf-qc -> kerf_media::error
+door kerf-qc -> kerf_media::process
+door kerf-qc -> kerf_recipe
+door kerf-qc -> kerf_render
+door kerf-qc -> kerf_render::still
+door kerf-qc -> kerf_runtime
+door kerf-qc -> kerf_solve::loudness
+door kerf-qc -> kerf_solve::qc
+door kerf-qc -> kerf_solve::sync
+door kerf-recipe -> kerf_compose
+door kerf-recipe -> kerf_media::encoder
+door kerf-recipe -> kerf_media::error
+door kerf-recipe -> kerf_media::ffmpeg_encode
+door kerf-recipe -> kerf_media::process
+door kerf-recipe -> kerf_render
+door kerf-recipe -> kerf_render::kpb2
+door kerf-recipe -> kerf_render::still
+door kerf-render -> kerf_audio
+door kerf-render -> kerf_compose
+door kerf-render -> kerf_decode::footage
+door kerf-render -> kerf_media::encoder
+door kerf-render -> kerf_media::error
+door kerf-render -> kerf_media::ffmpeg_encode
+door kerf-render -> kerf_media::process
+door kerf-render -> kerf_raster::zbuf
+door kerf-render -> kerf_track::homography_motion
+door kerf-runtime -> kerf_compose
+door kerf-runtime -> kerf_engine
+door kerf-runtime -> kerf_media::encoder
+door kerf-runtime -> kerf_media::error
+door kerf-runtime -> kerf_media::ffmpeg_encode
+door kerf-runtime -> kerf_media::media
+door kerf-runtime -> kerf_recipe::cast
+door kerf-runtime -> kerf_recipe::takes
+door kerf-runtime -> kerf_render
+door kerf-runtime -> kerf_render::still
+door kerf-runtime -> kerf_solve::transcription
+door kerf-runtime -> kerf_solve::unheard
+door kerf-shots -> kerf_compose
+door kerf-shots -> kerf_gpu
+door kerf-shots -> kerf_media::error
+door kerf-shots -> kerf_media::media
+door kerf-shots -> kerf_raster
+door kerf-shots -> kerf_recipe
+door kerf-shots -> kerf_recipe::graph
+door kerf-shots -> kerf_recipe::takes
+door kerf-shots -> kerf_recipe::text
+door kerf-shots -> kerf_render::still
+door kerf-shots -> kerf_solve::placed
+door kerf-shots -> kerf_track
+door kerf-solve -> kerf_compose
+door kerf-solve -> kerf_media::encoder
+door kerf-solve -> kerf_media::error
+door kerf-solve -> kerf_media::ffmpeg_encode
+door kerf-solve -> kerf_media::media
+door kerf-solve -> kerf_media::process
+door kerf-solve -> kerf_media::said
+door kerf-solve -> kerf_raster::klt
+door kerf-solve -> kerf_raster::plane
+door kerf-solve -> kerf_raster::zbuf
+door kerf-solve -> kerf_render
+door kerf-solve -> kerf_render::still
+door kerf-solve -> kerf_track
+door kerf-solve -> kerf_track::camera
+door kerf-solve -> kerf_track::homography_motion
+door kerf-solve -> kerf_track::planar
+door kerf-solve -> kerf_track::roto
+door kerf-tools -> kerf_audio
+door kerf-tools -> kerf_compose
+door kerf-tools -> kerf_decode::footage
+door kerf-tools -> kerf_engine
+door kerf-tools -> kerf_generate
+door kerf-tools -> kerf_generate::live
+door kerf-tools -> kerf_generate::posterior
+door kerf-tools -> kerf_generate::settings
+door kerf-tools -> kerf_kernel::autograde
+door kerf-tools -> kerf_media::error
+door kerf-tools -> kerf_media::media
+door kerf-tools -> kerf_media::process
+door kerf-tools -> kerf_providers
+door kerf-tools -> kerf_qc
+door kerf-tools -> kerf_qc::brand
+door kerf-tools -> kerf_qc::cuts
+door kerf-tools -> kerf_qc::lined_up
+door kerf-tools -> kerf_qc::qc
+door kerf-tools -> kerf_qc::text_lint
+door kerf-tools -> kerf_recipe
+door kerf-tools -> kerf_recipe::cast
+door kerf-tools -> kerf_recipe::takes
+door kerf-tools -> kerf_render
+door kerf-tools -> kerf_render::kpb2
+door kerf-tools -> kerf_render::still
+door kerf-tools -> kerf_runtime
+door kerf-tools -> kerf_runtime::author
+door kerf-tools -> kerf_runtime::cas
+door kerf-tools -> kerf_scopes
+door kerf-tools -> kerf_shots
+door kerf-tools -> kerf_shots::graph
+door kerf-tools -> kerf_shots::signals
+door kerf-tools -> kerf_shots::takes
+door kerf-tools -> kerf_shots::tracks
+door kerf-tools -> kerf_sim
+door kerf-tools -> kerf_skills
+door kerf-tools -> kerf_solve::adjoint_fit
+door kerf-tools -> kerf_solve::cage_fit
+door kerf-tools -> kerf_solve::camera_track
+door kerf-tools -> kerf_solve::eye
+door kerf-tools -> kerf_solve::flicker
+door kerf-tools -> kerf_solve::follows
+door kerf-tools -> kerf_solve::interaction_report
+door kerf-tools -> kerf_solve::loudness
+door kerf-tools -> kerf_solve::placed
+door kerf-tools -> kerf_solve::proxy
+door kerf-tools -> kerf_solve::scene_match
+door kerf-tools -> kerf_solve::sensor
+door kerf-tools -> kerf_solve::shows
+door kerf-tools -> kerf_solve::stands
+door kerf-tools -> kerf_solve::sync
+door kerf-tools -> kerf_solve::transcription
+door kerf-tools -> kerf_solve::unheard
+door kerf-tools -> kerf_solve::world_frames
+door kerf-tools -> kerf_solve::world_segment
+door kerf-tools -> kerf_solve::world_sheet
+door kerf-tools -> kerf_track
+door kerf-tools -> kerf_track::camera
+door kerf-tools -> kerf_track::shot
+door kerf-tools -> kerf_world::env
+door kerf-tools -> kerf_world::picture
+door kerf-tools -> kerf_world::projection
+door kerf-tools -> kerf_world::scene_glb
+door kerf-track -> kerf_raster
+door kerf-track -> kerf_raster::flow
+door kerf-track -> kerf_raster::klt
+door kerf-track -> kerf_raster::plane
+door kerf-world -> kerf_audio
+door kerf-world -> kerf_audio::foley
+door kerf-world -> kerf_kernel::program
+door kerf-world -> kerf_kernel::wrangle
+door kerf-world -> kerf_media::error
+door kerf-world -> kerf_raster::ewa
+door kerf-world -> kerf_raster::zbuf
+door kerf-world -> kerf_sim
+door kerf-world -> kerf_sim::articulation
+door kerf-world -> kerf_sim::coupling
+door kerf-world -> kerf_sim::fluid
+door kerf-world -> kerf_sim::fracture
+door kerf-world -> kerf_sim::ipc
+door kerf-world -> kerf_sim::mpm
+door kerf-world -> kerf_sim::port_hamiltonian
+door kerf-world -> kerf_sim::rod
+door kerf-world -> kerf_sim::sensors
+door kerf-world -> kerf_sim::surface
+door kerf-world -> kerf_sim::world
+
+edge kerf-compose alone -> domains
+edge kerf-compose alone -> draw::kernel
+edge kerf-compose domains -> draw::kernel
+edge kerf-compose draw -> disk
+edge kerf-compose draw -> domains
+edge kerf-compose draw -> frames
+edge kerf-compose draw -> worldsheet
+edge kerf-compose draw::audio_signals -> draw::kernel
+edge kerf-compose draw::audio_signals -> draw::plan
+edge kerf-compose draw::builder -> domains
+edge kerf-compose draw::builder -> draw::kernel
+edge kerf-compose draw::builder -> draw::three_d
+edge kerf-compose draw::effects -> domains
+edge kerf-compose draw::effects -> draw::kernel
+edge kerf-compose draw::gpu -> draw::bevel
+edge kerf-compose draw::gpu -> draw::dod
+edge kerf-compose draw::gpu -> draw::effects
+edge kerf-compose draw::gpu -> draw::focus
+edge kerf-compose draw::gpu -> draw::kernel
+edge kerf-compose draw::gpu -> draw::output
+edge kerf-compose draw::gpu -> draw::three_d
+edge kerf-compose draw::kernel -> draw::bevel
+edge kerf-compose draw::kernel -> draw::three_d
+edge kerf-compose draw::output -> disk
+edge kerf-compose draw::output -> draw::kernel
+edge kerf-compose draw::output -> draw::spare
+edge kerf-compose draw::output -> frames
+edge kerf-compose draw::plan -> draw::three_d
+edge kerf-compose draw::ready -> draw::bevel
+edge kerf-compose draw::ready -> draw::spare
+edge kerf-compose draw::ready -> draw::three_d
+edge kerf-compose draw::share -> draw::three_d
+edge kerf-compose draw::stack -> draw::kernel
+edge kerf-compose draw::stack -> draw::output
+edge kerf-compose draw::stack -> draw::spare
+edge kerf-compose draw::stack -> draw::three_d
+edge kerf-compose draw::three_d -> draw::bevel
+edge kerf-compose draw::three_d -> draw::focus
+edge kerf-compose draw::three_d -> draw::kernel
+edge kerf-compose draw::three_d -> draw::plan
+edge kerf-compose draw::three_d -> draw::spare
+edge kerf-compose draw::titles -> draw::dod
+edge kerf-compose worldsheet -> draw
+edge kerf-decode footage -> packets
+edge kerf-decode sound -> footage
+edge kerf-media ffmpeg_encode -> encoder
+edge kerf-media ffmpeg_encode -> error
+edge kerf-media ffmpeg_encode -> process::ffmpeg
+edge kerf-media ffmpeg_encode -> process::resources
+edge kerf-media ffmpeg_encode -> process::sidecar
+edge kerf-media media::derivatives -> error
+edge kerf-media media::index -> error
+edge kerf-media media::index -> media::derivatives
+edge kerf-media media::index -> media::probe
+edge kerf-media media::index -> process::ffmpeg
+edge kerf-media media::index -> process::sidecar
+edge kerf-media media::probe -> error
+edge kerf-media media::probe -> media::derivatives
+edge kerf-media media::probe -> process::ffmpeg
+edge kerf-media media::probe -> process::resources
+edge kerf-media media::probe -> said
+edge kerf-media media::proxy -> encoder
+edge kerf-media media::proxy -> error
+edge kerf-media media::proxy -> ffmpeg_encode
+edge kerf-media media::proxy -> media::derivatives
+edge kerf-media media::proxy -> media::probe
+edge kerf-media media::proxy -> process::ffmpeg
+edge kerf-media media::proxy -> process::resources
+edge kerf-media media::proxy -> process::sidecar
+edge kerf-media process::ffmpeg -> error
+edge kerf-media process::ffmpeg -> process::resources
+edge kerf-media process::ffmpeg -> process::sidecar
+edge kerf-media process::resources -> process::ffmpeg
+edge kerf-media process::sidecar -> error
+edge kerf-playback audio -> loudness
+edge kerf-playback audio -> mix
+edge kerf-playback audio -> timeline
+edge kerf-playback decoder -> libav
+edge kerf-playback decoder -> timeline
+edge kerf-playback drawn -> timeline
+edge kerf-playback mix -> libav
+edge kerf-playback mix -> timeline
+edge kerf-playback timeline -> mix
+edge kerf-playback timeline -> preview
+edge kerf-recipe cast -> model
+edge kerf-recipe graph -> cast
+edge kerf-recipe graph -> model
+edge kerf-recipe graph -> signal
+edge kerf-recipe graph -> takes
+edge kerf-recipe graph -> text
+edge kerf-recipe model -> moves
+edge kerf-recipe model -> signal
+edge kerf-recipe shots -> cast
+edge kerf-recipe shots -> takes
+edge kerf-recipe takes -> cast
+edge kerf-recipe takes -> moves
+edge kerf-recipe takes -> signal
+edge kerf-recipe takes -> text
+edge kerf-render kept_sound -> mixed
+edge kerf-render kept_sound -> sections
+edge kerf-render mixed -> sections
+edge kerf-solve adjoint_fit -> cage_fit
+edge kerf-solve adjoint_fit -> interior_flow
+edge kerf-solve adjoint_fit -> proxy
+edge kerf-solve cage_fit -> adjoint_fit
+edge kerf-solve cage_fit -> interior_flow
+edge kerf-solve cage_fit -> proxy
+edge kerf-solve camera_track -> interior_flow
+edge kerf-solve eye -> placed
+edge kerf-solve interior_flow -> adjoint_fit
+edge kerf-solve loudness -> qc::kept
+edge kerf-solve scene_match -> interior_flow
+edge kerf-solve scene_match -> proxy
+edge kerf-solve unheard -> transcription
+edge kerf-solve world_frames -> camera_track
+edge kerf-solve world_segment -> camera_track
+edge kerf-solve world_segment -> interior_flow
+edge kerf-world backend -> volume
+edge kerf-world env -> backend
+edge kerf-world env -> geo_graph
+edge kerf-world env -> sensors_foley
+edge kerf-world env -> sim_graph
+edge kerf-world env -> volume
+edge kerf-world geo_graph -> backend
+edge kerf-world geo_graph -> scene_glb
+edge kerf-world inverse_design -> geo_graph
+edge kerf-world picture -> resample
+edge kerf-world projection::intrinsic -> projection::lighting
+edge kerf-world projection::intrinsic -> projection::math
+edge kerf-world projection::intrinsic -> projection::sheaf
+edge kerf-world projection::intrinsic -> projection::vdtm
+edge kerf-world projection::lighting -> projection::math
+edge kerf-world projection::sheaf -> projection::math
+edge kerf-world projection::spec -> projection::intrinsic
+edge kerf-world projection::spec -> projection::lighting
+edge kerf-world projection::spec -> projection::sheaf
+edge kerf-world projection::spec -> projection::vdtm
+edge kerf-world projection::spec -> scene_glb::textures
+edge kerf-world projection::specular -> projection::math
+edge kerf-world projection::vdtm -> projection::field
+edge kerf-world projection::vdtm -> projection::math
+edge kerf-world projection::vdtm -> projection::sheaf
+edge kerf-world scene_glb -> env
+edge kerf-world scene_glb -> geo_graph
+edge kerf-world scene_glb -> inverse_design
+edge kerf-world scene_glb -> projection
+edge kerf-world scene_glb -> sim_graph
+edge kerf-world sensors_foley -> env
+edge kerf-world sim_graph -> backend
+edge kerf-world sim_graph -> geo_graph
+edge kerf-world sim_graph -> volume
+edge kerf-world sim_graph::coupled -> geo_graph
+edge kerf-world volume -> backend
+
+module apps/kerf-mcp/src/main.rs
+module apps/kerf-plugin-host/src/clap_abi.rs lines=1717
+module apps/kerf-plugin-host/src/dynlib.rs
+module apps/kerf-plugin-host/src/main.rs
+module apps/kerf-plugin-host/src/nks.rs
+module apps/kerf-plugin-host/src/shm.rs
+module apps/kerf-plugin-host/src/vst3_abi.rs
+module apps/kerf/src/acting.rs
+module apps/kerf/src/agent.rs
+module apps/kerf/src/direct.rs lines=1453
+module apps/kerf/src/editor.rs
+module apps/kerf/src/files.rs
+module apps/kerf/src/kernel_contract.rs
+module apps/kerf/src/llm.rs
+module apps/kerf/src/main.rs lines=940
+module apps/kerf/src/making.rs
+module apps/kerf/src/media.rs
+module apps/kerf/src/posterior.rs
+module apps/kerf/src/proposals.rs
+module apps/kerf/src/sharing.rs
+module apps/kerf/src/worker.rs
+module apps/kerfd/src/main.rs
+module crates/agent/kerf-bridge/src/agent.rs
+module crates/agent/kerf-bridge/src/agent/backend.rs
+module crates/agent/kerf-bridge/src/agent/native.rs
+module crates/agent/kerf-bridge/src/bin/kerf-bridge.rs
+module crates/agent/kerf-bridge/src/collab.rs
+module crates/agent/kerf-bridge/src/command.rs
+module crates/agent/kerf-bridge/src/command.rs::mode_named
+module crates/agent/kerf-bridge/src/conversations.rs
+module crates/agent/kerf-bridge/src/error.rs
+module crates/agent/kerf-bridge/src/event.rs pub
+module crates/agent/kerf-bridge/src/lib.rs
+module crates/agent/kerf-bridge/src/media.rs
+module crates/agent/kerf-bridge/src/meter.rs
+module crates/agent/kerf-bridge/src/paperwork.rs
+module crates/agent/kerf-bridge/src/presets.rs
+module crates/agent/kerf-bridge/src/preview_turns.rs
+module crates/agent/kerf-bridge/src/previews.rs
+module crates/agent/kerf-bridge/src/proposed.rs
+module crates/agent/kerf-bridge/src/queue.rs
+module crates/agent/kerf-bridge/src/registry.rs
+module crates/agent/kerf-bridge/src/runtime.rs
+module crates/agent/kerf-bridge/src/secrets.rs
+module crates/agent/kerf-bridge/src/serve.rs
+module crates/agent/kerf-bridge/src/sessions.rs
+module crates/agent/kerf-bridge/src/standalone.rs
+module crates/agent/kerf-bridge/src/steps.rs
+module crates/agent/kerf-bridge/src/tasks.rs
+module crates/agent/kerf-bridge/src/tests_support.rs
+module crates/agent/kerf-bridge/src/tools.rs
+module crates/agent/kerf-bridge/src/viewer.rs
+module crates/agent/kerf-bridge/src/viewer/live.rs
+module crates/agent/kerf-bridge/src/viewer/preview.rs
+module crates/agent/kerf-bridge/src/wake.rs
+module crates/agent/kerf-bridge/src/workers.rs
+module crates/agent/kerf-cloud/src/lib.rs
+module crates/agent/kerf-cloud/src/updates.rs pub lines=1431
+module crates/agent/kerf-generate/src/command.rs pub
+module crates/agent/kerf-generate/src/endpoint.rs pub
+module crates/agent/kerf-generate/src/lib.rs
+module crates/agent/kerf-generate/src/live.rs pub
+module crates/agent/kerf-generate/src/posterior.rs pub lines=812
+module crates/agent/kerf-generate/src/settings.rs pub
+module crates/agent/kerf-mcp-server/src/inbound.rs pub lines=1162
+module crates/agent/kerf-mcp-server/src/lib.rs
+module crates/agent/kerf-providers/src/backend.rs
+module crates/agent/kerf-providers/src/claude_code.rs pub
+module crates/agent/kerf-providers/src/codex.rs pub
+module crates/agent/kerf-providers/src/config.rs pub
+module crates/agent/kerf-providers/src/context.rs
+module crates/agent/kerf-providers/src/focus.rs
+module crates/agent/kerf-providers/src/lib.rs lines=1131
+module crates/agent/kerf-providers/src/program.rs pub
+module crates/agent/kerf-providers/src/provider.rs
+module crates/agent/kerf-providers/src/provider/anthropic.rs
+module crates/agent/kerf-providers/src/provider/chat.rs
+module crates/agent/kerf-providers/src/provider/responses.rs
+module crates/agent/kerf-providers/src/provider/said.rs
+module crates/agent/kerf-providers/src/provider/transcript.rs
+module crates/agent/kerf-providers/src/server.rs pub
+module crates/agent/kerf-providers/src/summary.rs
+module crates/agent/kerf-providers/src/summary.rs::status pub
+module crates/agent/kerf-providers/src/web.rs pub
+module crates/agent/kerf-qc/src/brand.rs pub
+module crates/agent/kerf-qc/src/cuts.rs pub lines=896
+module crates/agent/kerf-qc/src/lib.rs
+module crates/agent/kerf-qc/src/lined_up.rs pub
+module crates/agent/kerf-qc/src/lint.rs pub lines=1706
+module crates/agent/kerf-qc/src/qc.rs pub
+module crates/agent/kerf-qc/src/qc_full.rs pub
+module crates/agent/kerf-qc/src/text_lint.rs pub lines=1036
+module crates/agent/kerf-runtime/src/author.rs pub
+module crates/agent/kerf-runtime/src/cas.rs pub lines=1050
+module crates/agent/kerf-runtime/src/crash.rs pub
+module crates/agent/kerf-runtime/src/crash/native.rs
+module crates/agent/kerf-runtime/src/crash/native.rs::unix
+module crates/agent/kerf-runtime/src/crash/native.rs::windows
+module crates/agent/kerf-runtime/src/ipc.rs lines=2220
+module crates/agent/kerf-runtime/src/kernel.rs lines=2337
+module crates/agent/kerf-runtime/src/lib.rs
+module crates/agent/kerf-runtime/src/logging.rs pub
+module crates/agent/kerf-runtime/src/named_pipe.rs
+module crates/agent/kerf-runtime/src/projection.rs pub
+module crates/agent/kerf-runtime/src/render.rs
+module crates/agent/kerf-runtime/src/runtime.rs lines=859
+module crates/agent/kerf-runtime/src/runtime/edit_render_tests.rs
+module crates/agent/kerf-runtime/src/runtime/edits.rs
+module crates/agent/kerf-runtime/src/runtime/forward_tests.rs
+module crates/agent/kerf-runtime/src/runtime/projection.rs
+module crates/agent/kerf-runtime/src/runtime/proposal_tests.rs
+module crates/agent/kerf-runtime/src/runtime/proposals.rs lines=963
+module crates/agent/kerf-runtime/src/runtime/recovery.rs
+module crates/agent/kerf-runtime/src/runtime/renders.rs
+module crates/agent/kerf-runtime/src/runtime/tests.rs
+module crates/agent/kerf-runtime/src/store.rs
+module crates/agent/kerf-runtime/src/timeline.rs
+module crates/agent/kerf-shots/src/error.rs
+module crates/agent/kerf-shots/src/graph.rs pub
+module crates/agent/kerf-shots/src/lib.rs
+module crates/agent/kerf-shots/src/signals.rs pub
+module crates/agent/kerf-shots/src/takes.rs pub
+module crates/agent/kerf-shots/src/tracks.rs pub
+module crates/agent/kerf-skills/src/lib.rs
+module crates/agent/kerf-tools/src/camera_file.rs
+module crates/agent/kerf-tools/src/docs.rs pub
+module crates/agent/kerf-tools/src/eye.rs
+module crates/agent/kerf-tools/src/harness.rs pub
+module crates/agent/kerf-tools/src/harness/autograde.rs
+module crates/agent/kerf-tools/src/harness/director.rs lines=980
+module crates/agent/kerf-tools/src/harness/edit.rs
+module crates/agent/kerf-tools/src/harness/footage.rs lines=1553
+module crates/agent/kerf-tools/src/harness/former.rs
+module crates/agent/kerf-tools/src/harness/look.rs lines=1414
+module crates/agent/kerf-tools/src/harness/manual.rs pub
+module crates/agent/kerf-tools/src/harness/mesh.rs
+module crates/agent/kerf-tools/src/harness/neural_preview.rs
+module crates/agent/kerf-tools/src/harness/preview.rs
+module crates/agent/kerf-tools/src/harness/project.rs
+module crates/agent/kerf-tools/src/harness/projection.rs
+module crates/agent/kerf-tools/src/harness/proxy.rs lines=811
+module crates/agent/kerf-tools/src/harness/readings.rs
+module crates/agent/kerf-tools/src/harness/render.rs
+module crates/agent/kerf-tools/src/harness/shots.rs
+module crates/agent/kerf-tools/src/harness/stability.rs
+module crates/agent/kerf-tools/src/harness/surface.rs lines=1016
+module crates/agent/kerf-tools/src/harness/tools.rs lines=846
+module crates/agent/kerf-tools/src/harness/track.rs
+module crates/agent/kerf-tools/src/harness/tx.rs lines=1622
+module crates/agent/kerf-tools/src/lib.rs
+module crates/agent/kerf-tools/src/making.rs
+module crates/agent/kerf-tools/src/media_facts.rs
+module crates/agent/kerf-tools/src/mesh_camera.rs
+module crates/agent/kerf-tools/src/neural_preview.rs pub
+module crates/agent/kerf-tools/src/posterior.rs pub
+module crates/agent/kerf-tools/src/presets.rs
+module crates/agent/kerf-tools/src/script.rs pub lines=1566
+module crates/agent/kerf-tools/src/set_scale.rs
+module crates/agent/kerf-tools/src/stands.rs
+module crates/agent/kerf-tools/src/three_d.rs pub
+module crates/agent/kerf-tools/src/worker.rs pub lines=3152
+module crates/compute/kerf-audio/src/atlas.rs pub lines=2010
+module crates/compute/kerf-audio/src/atlas_db.rs pub
+module crates/compute/kerf-audio/src/curve.rs
+module crates/compute/kerf-audio/src/daw.rs pub lines=1100
+module crates/compute/kerf-audio/src/foley.rs pub lines=1021
+module crates/compute/kerf-audio/src/foley.rs::time_secs_serde
+module crates/compute/kerf-audio/src/fx/biquad.rs
+module crates/compute/kerf-audio/src/fx/denoise.rs
+module crates/compute/kerf-audio/src/fx/dynamics.rs
+module crates/compute/kerf-audio/src/fx/echo.rs
+module crates/compute/kerf-audio/src/fx/mod.rs
+module crates/compute/kerf-audio/src/lib.rs
+module crates/compute/kerf-audio/src/midi.rs pub lines=831
+module crates/compute/kerf-audio/src/mixer.rs lines=1010
+module crates/compute/kerf-audio/src/plugin.rs pub lines=1576
+module crates/compute/kerf-audio/src/plugin_bridge.rs pub lines=955
+module crates/compute/kerf-audio/src/plugin_bridge.rs::shm_layout pub
+module crates/compute/kerf-audio/src/program.rs lines=1147
+module crates/compute/kerf-audio/src/sfx.rs pub lines=816
+module crates/compute/kerf-audio/src/sfx.rs::time_secs_serde
+module crates/compute/kerf-audio/src/source.rs
+module crates/compute/kerf-audio/src/spatial.rs pub
+module crates/compute/kerf-audio/src/spatial_oracle.rs pub
+module crates/compute/kerf-audio/src/stretch.rs
+module crates/compute/kerf-audio/src/studio.rs pub lines=912
+module crates/compute/kerf-draw/src/blend.rs pub
+module crates/compute/kerf-draw/src/color.rs pub
+module crates/compute/kerf-draw/src/effect.rs pub
+module crates/compute/kerf-draw/src/image.rs pub
+module crates/compute/kerf-draw/src/lib.rs
+module crates/compute/kerf-draw/src/mask.rs pub
+module crates/compute/kerf-draw/src/source.rs pub
+module crates/compute/kerf-draw/src/text.rs pub
+module crates/compute/kerf-gpu-cl/src/backend.rs lines=1983
+module crates/compute/kerf-gpu-cl/src/cl.rs
+module crates/compute/kerf-gpu-cl/src/format.rs pub
+module crates/compute/kerf-gpu-cl/src/lib.rs
+module crates/compute/kerf-gpu-cl/src/translate.rs pub lines=1808
+module crates/compute/kerf-gpu/src/depth.rs pub lines=2605
+module crates/compute/kerf-gpu/src/flow.rs lines=893
+module crates/compute/kerf-gpu/src/fluid.rs pub lines=1174
+module crates/compute/kerf-gpu/src/focus.rs pub
+module crates/compute/kerf-gpu/src/kept.rs pub
+module crates/compute/kerf-gpu/src/lib.rs lines=3711
+module crates/compute/kerf-gpu/src/motion.rs pub
+module crates/compute/kerf-gpu/src/mpm.rs pub lines=1299
+module crates/compute/kerf-gpu/src/pass.rs pub
+module crates/compute/kerf-gpu/src/pyramid.rs pub
+module crates/compute/kerf-gpu/src/vbd.rs pub
+module crates/compute/kerf-gpu/src/volume.rs pub
+module crates/compute/kerf-kernel/src/autograde.rs pub
+module crates/compute/kerf-kernel/src/dual.rs pub
+module crates/compute/kerf-kernel/src/egraph.rs pub lines=877
+module crates/compute/kerf-kernel/src/ir.rs pub lines=1703
+module crates/compute/kerf-kernel/src/lib.rs
+module crates/compute/kerf-kernel/src/program.rs pub lines=3557
+module crates/compute/kerf-kernel/src/stdlib.rs pub
+module crates/compute/kerf-kernel/src/wrangle.rs pub
+module crates/compute/kerf-motion/src/lib.rs
+module crates/compute/kerf-motion/src/outline.rs pub
+module crates/compute/kerf-motion/src/particles.rs pub
+module crates/compute/kerf-motion/src/shape.rs pub
+module crates/compute/kerf-motion/src/sources.rs
+module crates/compute/kerf-raster/src/blur.rs pub
+module crates/compute/kerf-raster/src/buffer.rs pub lines=994
+module crates/compute/kerf-raster/src/ewa.rs pub
+module crates/compute/kerf-raster/src/flow.rs pub
+module crates/compute/kerf-raster/src/flow/dense.rs
+module crates/compute/kerf-raster/src/klt.rs pub
+module crates/compute/kerf-raster/src/lib.rs
+module crates/compute/kerf-raster/src/plane.rs pub
+module crates/compute/kerf-raster/src/pyramid.rs pub
+module crates/compute/kerf-raster/src/transfer.rs pub
+module crates/compute/kerf-raster/src/zbuf.rs pub
+module crates/compute/kerf-scopes/src/lib.rs
+module crates/compute/kerf-sim/src/arena.rs pub lines=837
+module crates/compute/kerf-sim/src/articulation.rs pub lines=1065
+module crates/compute/kerf-sim/src/avoid.rs pub
+module crates/compute/kerf-sim/src/cache.rs pub lines=1193
+module crates/compute/kerf-sim/src/corot.rs
+module crates/compute/kerf-sim/src/coupling.rs pub
+module crates/compute/kerf-sim/src/director.rs pub
+module crates/compute/kerf-sim/src/fluid.rs pub lines=1765
+module crates/compute/kerf-sim/src/fracture.rs pub
+module crates/compute/kerf-sim/src/ipc.rs pub lines=854
+module crates/compute/kerf-sim/src/lib.rs
+module crates/compute/kerf-sim/src/mpm.rs pub lines=1179
+module crates/compute/kerf-sim/src/obstacle.rs
+module crates/compute/kerf-sim/src/port_hamiltonian.rs pub
+module crates/compute/kerf-sim/src/rod.rs pub
+module crates/compute/kerf-sim/src/sensors.rs pub
+module crates/compute/kerf-sim/src/solver.rs pub lines=2162
+module crates/compute/kerf-sim/src/stl.rs pub
+module crates/compute/kerf-sim/src/surface.rs pub lines=1726
+module crates/compute/kerf-sim/src/variational.rs pub
+module crates/compute/kerf-sim/src/world.rs pub
+module crates/compute/kerf-track/src/camera.rs pub
+module crates/compute/kerf-track/src/camera/adjust.rs
+module crates/compute/kerf-track/src/camera/align.rs pub lines=939
+module crates/compute/kerf-track/src/camera/cuts.rs pub
+module crates/compute/kerf-track/src/camera/follow.rs
+module crates/compute/kerf-track/src/camera/gric.rs
+module crates/compute/kerf-track/src/camera/math.rs
+module crates/compute/kerf-track/src/camera/reconstruct.rs lines=1096
+module crates/compute/kerf-track/src/camera/scene.rs pub
+module crates/compute/kerf-track/src/camera/tests.rs
+module crates/compute/kerf-track/src/camera/views.rs
+module crates/compute/kerf-track/src/homography_motion.rs pub lines=1505
+module crates/compute/kerf-track/src/lib.rs
+module crates/compute/kerf-track/src/planar.rs pub
+module crates/compute/kerf-track/src/roto.rs pub lines=1370
+module crates/compute/kerf-track/src/roto/gmm.rs pub
+module crates/compute/kerf-track/src/roto/matting.rs pub
+module crates/compute/kerf-track/src/roto/maxflow.rs pub
+module crates/compute/kerf-track/src/roto/shutter.rs
+module crates/compute/kerf-track/src/roto/soft.rs
+module crates/compute/kerf-track/src/roto/tests.rs
+module crates/compute/kerf-track/src/shot.rs pub
+module crates/core/kerf-collab/src/driver.rs
+module crates/core/kerf-collab/src/git.rs pub lines=1210
+module crates/core/kerf-collab/src/lib.rs
+module crates/core/kerf-collab/src/media.rs pub
+module crates/core/kerf-collab/src/merge.rs
+module crates/core/kerf-collab/src/merge/collisions.rs
+module crates/core/kerf-collab/src/merge/elements.rs
+module crates/core/kerf-collab/src/merge/repairs.rs
+module crates/core/kerf-collab/src/merge/summary.rs
+module crates/core/kerf-collab/src/merge/tests.rs
+module crates/core/kerf-collab/src/merge/three_way.rs
+module crates/core/kerf-collab/src/merge/worlds.rs
+module crates/core/kerf-collab/src/scaffold.rs pub
+module crates/core/kerf-color/src/grade.rs pub
+module crates/core/kerf-color/src/lib.rs
+module crates/core/kerf-color/src/log.rs pub
+module crates/core/kerf-color/src/lut.rs pub
+module crates/core/kerf-color/src/spaces.rs pub
+module crates/core/kerf-color/src/transform.rs pub
+module crates/core/kerf-generate-api/src/host.rs pub
+module crates/core/kerf-generate-api/src/kpb2.rs pub lines=1417
+module crates/core/kerf-generate-api/src/lib.rs
+module crates/core/kerf-generate-api/src/lib.rs::in_order
+module crates/core/kerf-generate-api/src/lib.rs::path pub
+module crates/core/kerf-generate-api/src/lib.rs::reads pub
+module crates/core/kerf-generate-api/src/lib.rs::serves pub
+module crates/core/kerf-generate-api/src/posterior.rs pub
+module crates/core/kerf-generate-api/src/posterior.rs::path pub
+module crates/core/kerf-generate-api/src/posterior.rs::transport pub
+module crates/core/kerf-generate-api/src/session.rs pub
+module crates/core/kerf-geom/src/acoustics.rs pub lines=977
+module crates/core/kerf-geom/src/bvh.rs pub lines=919
+module crates/core/kerf-geom/src/dec.rs pub lines=944
+module crates/core/kerf-geom/src/dual.rs pub
+module crates/core/kerf-geom/src/epistemic.rs pub
+module crates/core/kerf-geom/src/fft.rs pub
+module crates/core/kerf-geom/src/gauge.rs pub
+module crates/core/kerf-geom/src/geo.rs pub lines=1666
+module crates/core/kerf-geom/src/glb.rs pub
+module crates/core/kerf-geom/src/glb/json.rs pub
+module crates/core/kerf-geom/src/graph.rs pub
+module crates/core/kerf-geom/src/lib.rs
+module crates/core/kerf-geom/src/lie.rs pub lines=1412
+module crates/core/kerf-geom/src/linalg.rs pub
+module crates/core/kerf-geom/src/mat4.rs pub
+module crates/core/kerf-geom/src/place.rs pub
+module crates/core/kerf-geom/src/skel.rs pub lines=923
+module crates/core/kerf-geom/src/sop.rs pub lines=1897
+module crates/core/kerf-geom/src/space.rs pub
+module crates/core/kerf-geom/src/vdb.rs pub lines=1339
+module crates/core/kerf-interchange/src/exr.rs pub
+module crates/core/kerf-interchange/src/fcpxml.rs pub
+module crates/core/kerf-interchange/src/kvdb.rs pub
+module crates/core/kerf-interchange/src/lib.rs
+module crates/core/kerf-interchange/src/otio.rs pub
+module crates/core/kerf-interchange/src/otio_json.rs pub
+module crates/core/kerf-interchange/src/urdf.rs pub
+module crates/core/kerf-interchange/src/usd.rs pub lines=2209
+module crates/core/kerf-lang/src/captions.rs
+module crates/core/kerf-lang/src/diff.rs
+module crates/core/kerf-lang/src/doc.rs lines=2381
+module crates/core/kerf-lang/src/facts.rs
+module crates/core/kerf-lang/src/forward.rs lines=847
+module crates/core/kerf-lang/src/forward/tests.rs
+module crates/core/kerf-lang/src/legacy.rs pub
+module crates/core/kerf-lang/src/lex.rs
+module crates/core/kerf-lang/src/lib.rs
+module crates/core/kerf-lang/src/making.rs
+module crates/core/kerf-lang/src/preset.rs pub lines=2160
+module crates/core/kerf-lang/src/reference.rs
+module crates/core/kerf-lang/src/script.rs
+module crates/core/kerf-lang/src/script/edits.rs
+module crates/core/kerf-lang/src/script/macros.rs pub lines=1075
+module crates/core/kerf-lang/src/script/parts.rs lines=1065
+module crates/core/kerf-lang/src/script/positions.rs
+module crates/core/kerf-lang/src/script/print.rs lines=1021
+module crates/core/kerf-lang/src/script/snap.rs
+module crates/core/kerf-lang/src/script/speech.rs
+module crates/core/kerf-lang/src/script/tests.rs
+module crates/core/kerf-lang/src/sound.rs
+module crates/core/kerf-lang/src/text.rs
+module crates/core/kerf-lang/src/world.rs
+module crates/core/kerf-model/src/catalog.rs pub lines=1731
+module crates/core/kerf-model/src/clock.rs pub
+module crates/core/kerf-model/src/clock/tests.rs
+module crates/core/kerf-model/src/diag.rs pub
+module crates/core/kerf-model/src/expr.rs pub lines=864
+module crates/core/kerf-model/src/features.rs
+module crates/core/kerf-model/src/handles.rs pub
+module crates/core/kerf-model/src/id.rs pub
+module crates/core/kerf-model/src/kernel_stdlib.rs pub
+module crates/core/kerf-model/src/lib.rs
+module crates/core/kerf-model/src/making.rs pub lines=995
+module crates/core/kerf-model/src/merkle.rs pub lines=850
+module crates/core/kerf-model/src/model.rs pub lines=1321
+module crates/core/kerf-model/src/ops.rs pub lines=1621
+module crates/core/kerf-model/src/ops/clip.rs
+module crates/core/kerf-model/src/ops/follow.rs
+module crates/core/kerf-model/src/ops/lookup.rs
+module crates/core/kerf-model/src/ops/media.rs
+module crates/core/kerf-model/src/ops/sequence.rs
+module crates/core/kerf-model/src/ops/timeline.rs lines=809
+module crates/core/kerf-model/src/ops/trim.rs
+module crates/core/kerf-model/src/path.rs
+module crates/core/kerf-model/src/program.rs pub
+module crates/core/kerf-model/src/speed.rs pub
+module crates/core/kerf-model/src/time.rs pub
+module crates/core/kerf-model/src/time_map.rs pub
+module crates/core/kerf-model/src/time_warp.rs pub
+module crates/core/kerf-model/src/validate.rs pub lines=1921
+module crates/core/kerf-model/src/value.rs pub
+module crates/core/kerf-model/src/world.rs pub
+module crates/core/kerf-oracle/src/audio.rs pub
+module crates/core/kerf-oracle/src/lib.rs
+module crates/core/kerf-oracle/src/physics.rs pub
+module crates/core/kerf-oracle/src/registry.rs pub
+module crates/core/kerf-oracle/src/render.rs pub
+module crates/core/kerf-paths/src/canonical.rs
+module crates/core/kerf-paths/src/kept.rs
+module crates/core/kerf-paths/src/lib.rs
+module crates/core/kerf-protocol/src/author.rs
+module crates/core/kerf-protocol/src/canonical.rs
+module crates/core/kerf-protocol/src/edit.rs
+module crates/core/kerf-protocol/src/error.rs
+module crates/core/kerf-protocol/src/lib.rs
+module crates/core/kerf-protocol/src/named.rs
+module crates/core/kerf-protocol/src/permissions.rs pub
+module crates/core/kerf-protocol/src/render.rs
+module crates/core/kerf-protocol/src/request.rs
+module crates/core/kerf-protocol/src/state.rs
+module crates/core/kerf-protocol/src/status.rs
+module crates/core/kerf-protocol/src/view.rs
+module crates/core/kerf-protocol/src/view.rs::interp_name
+module crates/core/kerf-secrets/src/lib.rs
+module crates/core/kerf-sidecar/src/job.rs
+module crates/core/kerf-sidecar/src/lib.rs
+module crates/core/kerf-sidecar/src/run.rs
+module crates/core/kerf-text/src/color.rs pub
+module crates/core/kerf-text/src/fonts.rs pub lines=1200
+module crates/core/kerf-text/src/layout.rs pub lines=1022
+module crates/core/kerf-text/src/lib.rs
+module crates/core/kerf-text/src/mask.rs pub
+module crates/core/kerf-text/src/raster.rs pub
+module crates/core/kerf-text/src/render.rs pub
+module crates/core/kerf-text/src/sfnt.rs pub
+module crates/engine/kerf-compose/build.rs
+module crates/engine/kerf-compose/src/alone.rs
+module crates/engine/kerf-compose/src/disk.rs
+module crates/engine/kerf-compose/src/domains.rs
+module crates/engine/kerf-compose/src/draw.rs lines=865
+module crates/engine/kerf-compose/src/draw/audio_signals.rs
+module crates/engine/kerf-compose/src/draw/bevel.rs
+module crates/engine/kerf-compose/src/draw/builder.rs
+module crates/engine/kerf-compose/src/draw/dod.rs
+module crates/engine/kerf-compose/src/draw/effects.rs
+module crates/engine/kerf-compose/src/draw/focus.rs
+module crates/engine/kerf-compose/src/draw/geometry.rs
+module crates/engine/kerf-compose/src/draw/gpu.rs lines=4140
+module crates/engine/kerf-compose/src/draw/heard.rs
+module crates/engine/kerf-compose/src/draw/ids.rs
+module crates/engine/kerf-compose/src/draw/kernel.rs lines=1735
+module crates/engine/kerf-compose/src/draw/output.rs lines=1231
+module crates/engine/kerf-compose/src/draw/plan.rs
+module crates/engine/kerf-compose/src/draw/ready.rs
+module crates/engine/kerf-compose/src/draw/share.rs
+module crates/engine/kerf-compose/src/draw/spare.rs
+module crates/engine/kerf-compose/src/draw/stack.rs lines=956
+module crates/engine/kerf-compose/src/draw/three_d.rs lines=3304
+module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2667
+module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
+module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
+module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4501
+module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
+module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1456
+module crates/engine/kerf-compose/src/draw/three_d/seen.rs
+module crates/engine/kerf-compose/src/draw/three_d/surface.rs
+module crates/engine/kerf-compose/src/draw/three_d/texture.rs
+module crates/engine/kerf-compose/src/draw/three_d/volume.rs
+module crates/engine/kerf-compose/src/draw/three_d/world.rs
+module crates/engine/kerf-compose/src/draw/titles.rs
+module crates/engine/kerf-compose/src/frames.rs
+module crates/engine/kerf-compose/src/lib.rs
+module crates/engine/kerf-compose/src/sim_gpu.rs pub lines=1212
+module crates/engine/kerf-compose/src/worldsheet.rs
+module crates/engine/kerf-decode/src/footage.rs pub lines=1032
+module crates/engine/kerf-decode/src/lib.rs
+module crates/engine/kerf-decode/src/packets.rs pub
+module crates/engine/kerf-decode/src/sound.rs pub
+module crates/engine/kerf-engine/src/analysis.rs pub
+module crates/engine/kerf-engine/src/bin/kerf-engine.rs
+module crates/engine/kerf-engine/src/bundle_io.rs pub
+module crates/engine/kerf-engine/src/lib.rs
+module crates/engine/kerf-media/src/encoder.rs pub
+module crates/engine/kerf-media/src/error.rs pub
+module crates/engine/kerf-media/src/ffmpeg_encode.rs pub
+module crates/engine/kerf-media/src/lib.rs
+module crates/engine/kerf-media/src/media.rs pub
+module crates/engine/kerf-media/src/media/derivatives.rs pub
+module crates/engine/kerf-media/src/media/index.rs pub lines=824
+module crates/engine/kerf-media/src/media/probe.rs pub lines=976
+module crates/engine/kerf-media/src/media/proxy.rs pub
+module crates/engine/kerf-media/src/process.rs pub
+module crates/engine/kerf-media/src/process/ffmpeg.rs pub
+module crates/engine/kerf-media/src/process/resources.rs pub
+module crates/engine/kerf-media/src/process/sidecar.rs pub
+module crates/engine/kerf-media/src/said.rs pub
+module crates/engine/kerf-playback/src/audio.rs lines=1109
+module crates/engine/kerf-playback/src/decoder.rs
+module crates/engine/kerf-playback/src/drawn.rs
+module crates/engine/kerf-playback/src/lib.rs lines=1460
+module crates/engine/kerf-playback/src/libav.rs
+module crates/engine/kerf-playback/src/loudness.rs
+module crates/engine/kerf-playback/src/mix.rs
+module crates/engine/kerf-playback/src/preview.rs
+module crates/engine/kerf-playback/src/timeline.rs
+module crates/engine/kerf-recipe/src/cast.rs pub
+module crates/engine/kerf-recipe/src/graph.rs pub lines=932
+module crates/engine/kerf-recipe/src/lib.rs lines=1626
+module crates/engine/kerf-recipe/src/model.rs pub
+module crates/engine/kerf-recipe/src/moves.rs pub
+module crates/engine/kerf-recipe/src/regions.rs pub
+module crates/engine/kerf-recipe/src/shots.rs pub
+module crates/engine/kerf-recipe/src/signal.rs pub
+module crates/engine/kerf-recipe/src/takes.rs pub
+module crates/engine/kerf-recipe/src/tests.rs
+module crates/engine/kerf-recipe/src/text.rs pub
+module crates/engine/kerf-recipe/src/told.rs pub
+module crates/engine/kerf-render/src/kept_sound.rs
+module crates/engine/kerf-render/src/kpb2.rs pub lines=1776
+module crates/engine/kerf-render/src/kpb2/tests.rs
+module crates/engine/kerf-render/src/lib.rs lines=2368
+module crates/engine/kerf-render/src/mixed.rs lines=997
+module crates/engine/kerf-render/src/sections.rs pub
+module crates/engine/kerf-render/src/still.rs pub lines=1771
+module crates/engine/kerf-solve/src/adjoint_fit.rs pub lines=3172
+module crates/engine/kerf-solve/src/cage_fit.rs pub lines=1342
+module crates/engine/kerf-solve/src/camera_track.rs pub lines=1676
+module crates/engine/kerf-solve/src/eye.rs pub
+module crates/engine/kerf-solve/src/flicker.rs pub
+module crates/engine/kerf-solve/src/follows.rs pub
+module crates/engine/kerf-solve/src/interaction_report.rs pub
+module crates/engine/kerf-solve/src/interior_flow.rs pub
+module crates/engine/kerf-solve/src/lib.rs
+module crates/engine/kerf-solve/src/loudness.rs pub
+module crates/engine/kerf-solve/src/placed.rs pub
+module crates/engine/kerf-solve/src/proxy.rs pub lines=3522
+module crates/engine/kerf-solve/src/qc.rs pub
+module crates/engine/kerf-solve/src/qc/kept.rs
+module crates/engine/kerf-solve/src/scene_match.rs pub lines=1928
+module crates/engine/kerf-solve/src/sensor.rs pub lines=853
+module crates/engine/kerf-solve/src/shows.rs pub
+module crates/engine/kerf-solve/src/stands.rs pub
+module crates/engine/kerf-solve/src/sync.rs pub
+module crates/engine/kerf-solve/src/transcription.rs pub lines=1786
+module crates/engine/kerf-solve/src/unheard.rs pub
+module crates/engine/kerf-solve/src/world_frames.rs pub
+module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
+module crates/engine/kerf-solve/src/world_sheet.rs pub
+module crates/engine/kerf-world/src/backend.rs pub
+module crates/engine/kerf-world/src/env.rs pub lines=2576
+module crates/engine/kerf-world/src/geo_graph.rs pub
+module crates/engine/kerf-world/src/inverse_design.rs pub
+module crates/engine/kerf-world/src/lib.rs
+module crates/engine/kerf-world/src/picture.rs pub
+module crates/engine/kerf-world/src/projection.rs pub lines=1948
+module crates/engine/kerf-world/src/projection/field.rs
+module crates/engine/kerf-world/src/projection/hole_fill.rs
+module crates/engine/kerf-world/src/projection/intrinsic.rs lines=1497
+module crates/engine/kerf-world/src/projection/lighting.rs
+module crates/engine/kerf-world/src/projection/math.rs
+module crates/engine/kerf-world/src/projection/sheaf.rs
+module crates/engine/kerf-world/src/projection/spec.rs lines=1236
+module crates/engine/kerf-world/src/projection/specular.rs
+module crates/engine/kerf-world/src/projection/vdtm.rs lines=882
+module crates/engine/kerf-world/src/resample.rs
+module crates/engine/kerf-world/src/scene_glb.rs pub lines=1229
+module crates/engine/kerf-world/src/scene_glb/json.rs pub
+module crates/engine/kerf-world/src/scene_glb/shapes.rs pub
+module crates/engine/kerf-world/src/scene_glb/textures.rs pub
+module crates/engine/kerf-world/src/sensors_foley.rs pub
+module crates/engine/kerf-world/src/sim_graph.rs pub lines=2475
+module crates/engine/kerf-world/src/sim_graph/coupled.rs
+module crates/engine/kerf-world/src/volume.rs pub
+module tools/kerf-icon/src/lib.rs
+module tools/kerf-icon/src/main.rs
+module tools/kerf-layers/src/lib.rs
+module tools/kerf-layers/src/lock.rs pub
+module tools/kerf-layers/src/lock/moved.rs
+module tools/kerf-layers/src/main.rs
+module tools/kerf-layers/src/source.rs pub
+module tools/kerf-layers/src/tree.rs pub
+module tools/kerf-layers/src/wiring.rs pub
+
+excused apps/kerf 2
+excused apps/kerf-plugin-host 3
+excused kerf-audio 2
+excused kerf-bridge 4
+excused kerf-cloud 14
+excused kerf-collab 4
+excused kerf-color 3
+excused kerf-compose 11
+excused kerf-decode 1
+excused kerf-draw 1
+excused kerf-engine 1
+excused kerf-generate 1
+excused kerf-geom 2
+excused kerf-gpu 2
+excused kerf-gpu-cl 18
+excused kerf-lang 1
+excused kerf-mcp-server 5
+excused kerf-media 5
+excused kerf-model 1
+excused kerf-paths 1
+excused kerf-playback 3
+excused kerf-providers 2
+excused kerf-render 9
+excused kerf-runtime 14
+excused kerf-sidecar 9
+excused kerf-sim 4
+excused kerf-solve 9
+excused kerf-text 1
+excused kerf-tools 3
+excused kerf-track 6
+excused kerf-world 5
+
+guard clippy.toml::allow-expect-in-tests true
+guard clippy.toml::allow-indexing-slicing-in-tests true
+guard clippy.toml::allow-panic-in-tests true
+guard clippy.toml::allow-unwrap-in-tests true
+guard clippy::allow_attributes warn
+guard clippy::allow_attributes_without_reason warn
+guard clippy::dbg_macro warn
+guard clippy::todo warn
+guard disallowed-methods::kerf_oracle::registry::register_global_oracle_registry on
+guard disallowed-methods::kerf_oracle::registry::register_global_oracle_registry_if_unset on
+guard disallowed-methods::kerf_world::backend::register_aov_render_backend on
+guard disallowed-methods::kerf_world::backend::register_sim_gpu_backend on
+guard disallowed-methods::std::fs::canonicalize on
+guard disallowed-methods::std::path::Path::canonicalize on
+guard disallowed-methods::std::process::Command::output on
+guard disallowed-methods::std::process::Command::spawn on
+guard disallowed-methods::std::process::Command::status on
+guard rust::unsafe_code deny

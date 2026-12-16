@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 kerf-draw = { path = "../../compute/kerf-draw" }
 kerf-engine = { path = "../../engine/kerf-engine", default-features = false }
+kerf-geom = { path = "../../core/kerf-geom" }
 kerf-gpu = { path = "../../compute/kerf-gpu" }
 kerf-model = { path = "../../core/kerf-model" }
 # What follows a point and cuts an object out of footage.

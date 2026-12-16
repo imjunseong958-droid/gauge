@@ -1,9 +1,8 @@
 //! Inverse Director Solver: solves agent-declared spatiotemporal goals over the real XPBD
 //! simulator and plans smooth $SE(3)$ camera trajectories tracking simulated entities.
 
-use crate::cache::WorldTimeline;
 use crate::solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
-use crate::world::WorldSpec;
+use crate::world::{WorldSpec, WorldState};
 use kerf_geom::lie::Se3;
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
@@ -199,8 +198,11 @@ pub fn solve_launch_velocity(
 /// Plan a smooth gimbal-lock-free $SE(3)$ camera trajectory tracking `target_body` across `times`,
 /// positioned at `target + offset_world` and smoothed via geodesic [`Se3::interpolate`] with factor
 /// `smoothing ∈ (0, 1]` (`1.0` = instant lock, smaller = smoother damped tracking).
+///
+/// `state_at` is the world at a time, read from whichever timeline the caller shares with the
+/// frames the camera is for; a time it has no world for looks nowhere.
 pub fn plan_tracking_camera(
-    timeline: &mut WorldTimeline,
+    mut state_at: impl FnMut(Time) -> Option<WorldState>,
     target_body: usize,
     offset_world: [f64; 3],
     times: &[Time],
@@ -209,8 +211,8 @@ pub fn plan_tracking_camera(
     let alpha = smoothing.clamp(1e-3, 1.0);
     let mut poses = Vec::with_capacity(times.len());
     for &t in times {
-        let state = timeline.state_at(t);
-        let Some(body) = state.bodies.get(target_body) else {
+        let state = state_at(t);
+        let Some(body) = state.as_ref().and_then(|s| s.bodies.get(target_body)) else {
             poses.push(Se3::IDENTITY);
             continue;
         };

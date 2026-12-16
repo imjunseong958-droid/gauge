@@ -19,8 +19,8 @@ use super::*;
 use kerf_draw::effect::{EffectRun, Files, PictureEffect};
 use kerf_gpu::{wgpu, Frame as GpuFrame, Gpu, Picture as GpuPicture};
 use kerf_kernel::program::{
-    CompiledProgram, CpuScratch, EvalContext, ImageView, InputMask, ProgramUniforms, StageParams,
-    MAX_COMPOSED_STAGES,
+    CompiledProgram, CpuScratch, EvalContext, ImageView, InputMask, KernelDomain, ProgramUniforms,
+    StageParams, MAX_COMPOSED_STAGES,
 };
 use kerf_kernel::stdlib::{self, StdlibKernel};
 use kerf_raster::pyramid::{self, BloomSpec, LowRankPsf};
@@ -280,26 +280,41 @@ pub(super) fn eval_stage_params(
     StageParams { p, c0, c1 }
 }
 
-/// Compile (or fetch from cache) a single or fused multi-stage [`CompiledProgram`].
-pub(super) fn compile_cached(
+/// How many chains of one domain are kept compiled: past it, that domain's are all let go.
+const MAX_COMPILED_CACHE: usize = 256;
+
+/// Compile (or fetch from cache) a single or fused multi-stage [`CompiledProgram`] of `domain`:
+/// the one place a chain of kernel sources is kept compiled, whatever it is drawn over.
+pub(super) fn compile_cached_in(
+    domain: KernelDomain,
     sources: &[String],
 ) -> std::result::Result<Arc<CompiledProgram>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Arc<CompiledProgram>>>> = OnceLock::new();
+    type Chains = HashMap<Vec<String>, Arc<CompiledProgram>>;
+    static CACHE: OnceLock<Mutex<HashMap<KernelDomain, Chains>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(hit) = guard.get(sources) {
+        if let Some(hit) = guard.get(&domain).and_then(|chains| chains.get(sources)) {
             return Ok(Arc::clone(hit));
         }
     }
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
-    let compiled = Arc::new(CompiledProgram::compose(&refs).map_err(|e| e.to_string())?);
+    let compiled =
+        Arc::new(CompiledProgram::compose_in_domain(domain, &refs).map_err(|e| e.to_string())?);
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= 256 {
-        guard.clear();
+    let chains = guard.entry(domain).or_default();
+    if chains.len() >= MAX_COMPILED_CACHE {
+        chains.clear();
     }
-    guard.insert(sources.to_vec(), Arc::clone(&compiled));
+    chains.insert(sources.to_vec(), Arc::clone(&compiled));
     Ok(compiled)
+}
+
+/// Compile (or fetch from cache) a single or fused multi-stage image [`CompiledProgram`].
+pub(super) fn compile_cached(
+    sources: &[String],
+) -> std::result::Result<Arc<CompiledProgram>, String> {
+    compile_cached_in(KernelDomain::Image, sources)
 }
 
 /// Union of [`InputMask`] flags required by a clip's `kernel.fx` (`op=map`) effects.

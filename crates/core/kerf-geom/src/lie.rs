@@ -122,6 +122,14 @@ impl Quat {
     /// Build a unit quaternion from intrinsic ZYX (roll-yaw-pitch) Euler angles in degrees:
     /// `R_z(rz) * R_y(ry) * R_x(rx)`.
     pub fn from_euler_zyx_deg(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> Self {
+        Self::euler_zyx_deg_product(rx_deg, ry_deg, rz_deg).normalized()
+    }
+
+    /// The product `R_z(rz) * R_y(ry) * R_x(rx)` written out, in degrees, as it comes:
+    /// [`Self::from_euler_zyx_deg`] before it is brought to unit length, which it has but for
+    /// rounding. A writer that has always put these numbers down as they come (a glTF node's
+    /// rotation) takes them from here, and so writes what it wrote.
+    pub fn euler_zyx_deg_product(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> Self {
         let (sx, cx) = (rx_deg.to_radians() * 0.5).sin_cos();
         let (sy, cy) = (ry_deg.to_radians() * 0.5).sin_cos();
         let (sz, cz) = (rz_deg.to_radians() * 0.5).sin_cos();
@@ -131,7 +139,6 @@ impl Quat {
             y: cx * sy * cz + sx * cy * sz,
             z: cx * cy * sz - sx * sy * cz,
         }
-        .normalized()
     }
 
     /// Normalize to unit length, returning [`Self::IDENTITY`] for degenerate zero quaternions.

@@ -394,26 +394,23 @@ impl Texture {
 
 /// RGB bytes, a row after a row, as a PNG.
 pub fn png_of(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let failed = |e: png::EncodingError| EngineError::msg(format!("writing a PNG: {e}"));
-    let mut writer = encoder.write_header().map_err(failed)?;
-    writer.write_image_data(rgb).map_err(failed)?;
-    writer.finish().map_err(failed)?;
-    Ok(out)
+    png_bytes(png::ColorType::Rgb, rgb, width, height)
 }
 
 /// Greyscale bytes (`width * height`), a row after a row, as an 8-bit PNG.
 pub fn png_grey_of(grey: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    png_bytes(png::ColorType::Grayscale, grey, width, height)
+}
+
+/// 8-bit samples of `color`, a row after a row, as a PNG.
+fn png_bytes(color: png::ColorType, samples: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_color(color);
     encoder.set_depth(png::BitDepth::Eight);
     let failed = |e: png::EncodingError| EngineError::msg(format!("writing a PNG: {e}"));
     let mut writer = encoder.write_header().map_err(failed)?;
-    writer.write_image_data(grey).map_err(failed)?;
+    writer.write_image_data(samples).map_err(failed)?;
     writer.finish().map_err(failed)?;
     Ok(out)
 }

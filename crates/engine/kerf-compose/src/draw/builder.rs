@@ -256,10 +256,7 @@ impl<'a> Builder<'a> {
             Content::Caption { .. } => return Ok(None),
         };
         let animated = clip.parent.is_some()
-            || matches!(
-                three_d::physics::physics_mode(clip),
-                three_d::physics::PhysicsMode::Dynamic | three_d::physics::PhysicsMode::Cloth
-            )
+            || clip.physics().carries_state()
             || !matches!(param(clip, "path"), Param::Static(Value::Text(text)) if text.is_empty())
             || Geometry::NAMES
                 .iter()

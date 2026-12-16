@@ -25,6 +25,7 @@ use crate::plugin::{
     process_fx_chunked, render_midi_clip, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES,
 };
 use crate::{CHANNELS, RATE};
+use kerf_geom::fft::Plan;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -233,86 +234,9 @@ pub(crate) fn feature_and_w1_distance(
 // Cached STFT / Real-FFT Tables (Zero Per-Call Trigonometric Recomputation)
 // ============================================================================
 
-struct FftPlan {
-    n: usize,
-    bit_rev: Vec<usize>,
-    /// Stage twiddle tables `(re, im)` for forward FFT (`sign = -1`); inverse uses `(re, -im)`.
-    stage_twiddles: Vec<Vec<(f64, f64)>>,
-}
-
-impl FftPlan {
-    fn new(n: usize) -> Self {
-        debug_assert!(n.is_power_of_two() && n >= 2);
-        let mut bit_rev = vec![0usize; n];
-        let bits = n.trailing_zeros();
-        for (i, slot) in bit_rev.iter_mut().enumerate() {
-            *slot = i.reverse_bits() >> (usize::BITS - bits);
-        }
-        let mut stage_twiddles = Vec::new();
-        let mut len = 2usize;
-        while len <= n {
-            let half = len / 2;
-            let mut tw = Vec::with_capacity(half);
-            let step = -TAU / len as f64;
-            for k in 0..half {
-                let (s, c) = (step * k as f64).sin_cos();
-                tw.push((c, s));
-            }
-            stage_twiddles.push(tw);
-            len <<= 1;
-        }
-        Self {
-            n,
-            bit_rev,
-            stage_twiddles,
-        }
-    }
-
-    fn execute(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
-        let n = self.n;
-        debug_assert!(re.len() == n && im.len() == n);
-        for (i, &j) in self.bit_rev.iter().enumerate() {
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let im_sign = if inverse { -1.0 } else { 1.0 };
-        let mut len = 2usize;
-        for tw in &self.stage_twiddles {
-            let half = len / 2;
-            let mut i = 0usize;
-            while i < n {
-                for (k, &(w_re, w_im_fwd)) in tw.iter().enumerate() {
-                    let w_im = w_im_fwd * im_sign;
-                    let a = i + k;
-                    let b = a + half;
-                    let u_re = re[a];
-                    let u_im = im[a];
-                    let v_re = re[b] * w_re - im[b] * w_im;
-                    let v_im = re[b] * w_im + im[b] * w_re;
-                    re[a] = u_re + v_re;
-                    im[a] = u_im + v_im;
-                    re[b] = u_re - v_re;
-                    im[b] = u_im - v_im;
-                }
-                i += len;
-            }
-            len <<= 1;
-        }
-        if inverse {
-            let inv_n = 1.0 / n as f64;
-            for i in 0..n {
-                re[i] *= inv_n;
-                im[i] *= inv_n;
-            }
-        }
-    }
-}
-
 /// Real-to-complex FFT plan of length $N$ using an internal $N/2$-point complex FFT.
 struct RealFftPlan {
-    half_plan: FftPlan,
+    half_plan: Plan,
     /// Unpack twiddles $W_N^k = (\cos(-2\pi k/N), \sin(-2\pi k/N))$ for $k \in 0..N/2$.
     unpack_twiddles: Vec<(f64, f64)>,
 }
@@ -328,7 +252,7 @@ impl RealFftPlan {
             unpack_twiddles.push((c, s));
         }
         Self {
-            half_plan: FftPlan::new(half),
+            half_plan: Plan::new(half),
             unpack_twiddles,
         }
     }
@@ -343,7 +267,7 @@ impl RealFftPlan {
         out_re: &mut [f64],
         out_im: &mut [f64],
     ) {
-        let m = self.half_plan.n;
+        let m = self.half_plan.size();
         for k in 0..m {
             z_re[k] = x[2 * k];
             z_im[k] = x[2 * k + 1];
@@ -1514,7 +1438,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
 
     // FFT deconvolution: h = IFFT(FFT(y) * FFT(inv_filter)).
     let fft_len = (n_total + n_sweep).next_power_of_two();
-    let plan_big = FftPlan::new(fft_len);
+    let plan_big = Plan::new(fft_len);
     let mut y_re = vec![0.0f64; fft_len];
     let mut y_im = vec![0.0f64; fft_len];
     let mut f_re = vec![0.0f64; fft_len];
@@ -1536,7 +1460,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
     let ir_peak = (n_sweep - 1 + latency_samples).min(fft_len.saturating_sub(1));
     let pre = 64usize.min(ir_peak);
     let eq_win = 2048usize;
-    let eq_plan = FftPlan::new(eq_win);
+    let eq_plan = Plan::new(eq_win);
     let mut eq_re = vec![0.0f64; eq_win];
     let mut eq_im = vec![0.0f64; eq_win];
     for (i, slot) in eq_re.iter_mut().enumerate() {
@@ -1600,7 +1524,7 @@ pub fn probe_fx_operator(fx: &mut dyn PluginInstance) -> FxOperatorCard {
     process_fx_chunked(fx, &mut tone_buf, DEFAULT_PLUGIN_BLOCK_FRAMES);
 
     let win_h = 4096usize;
-    let plan_h = FftPlan::new(win_h);
+    let plan_h = Plan::new(win_h);
     let mut h_re = vec![0.0f64; win_h];
     let mut h_im = vec![0.0f64; win_h];
     for (i, slot) in h_re.iter_mut().enumerate() {
@@ -1739,7 +1663,7 @@ fn detect_lfo_modulation(steady_stereo: &[f32], sr: f64) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let fft_n = n_blocks.next_power_of_two().clamp(16, 256);
-    let plan = FftPlan::new(fft_n);
+    let plan = Plan::new(fft_n);
     let mut re = vec![0.0f64; fft_n];
     let mut im = vec![0.0f64; fft_n];
     let n_used = n_blocks.min(fft_n);

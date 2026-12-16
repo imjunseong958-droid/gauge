@@ -18,6 +18,11 @@
 //! the bridge. What it shows and what it asks for pass through `kerf-bridge`'s commands and
 //! events, so the window could be written again, in this language or another, against those alone.
 
+pub mod lock;
+pub mod source;
+pub mod tree;
+pub mod wiring;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -859,6 +864,14 @@ mod tests {
             ));
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    #[test]
+    fn the_tree_has_no_more_than_its_architecture_lock_holds() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if let Err(said) = lock::check(&root) {
+            panic!("\n{said}");
+        }
     }
 
     #[test]

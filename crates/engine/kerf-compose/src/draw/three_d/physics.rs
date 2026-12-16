@@ -4,6 +4,7 @@
 
 use super::*;
 use kerf_geom::lie::{Quat, Se3, Twist};
+use kerf_model::Physics;
 use kerf_sim::{
     Constraint, CoupledSurfaceChannel, IpcConfig, MultiphysicsTimeline, RigidBody,
     SurfaceContactMode, SurfaceElasticModel, SurfaceFrameTransform, SurfaceMeshSpec,
@@ -43,24 +44,6 @@ const CLOTH_FORCE_NAMES: [&str; 6] = [
 
 /// The parameters that place a clip in depth, which carry a cloth's pinned vertices.
 const CLOTH_POSE_NAMES: [&str; 3] = ["z", "rotate_x", "rotate_y"];
-
-/// Physics participation mode declared on a video clip via `physics=none|dynamic|static|cloth`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::draw) enum PhysicsMode {
-    None,
-    Dynamic,
-    Static,
-    Cloth,
-}
-
-pub(in crate::draw) fn physics_mode(clip: &Clip) -> PhysicsMode {
-    match param(clip, "physics") {
-        Param::Static(Value::Enum(kind)) if kind == "dynamic" => PhysicsMode::Dynamic,
-        Param::Static(Value::Enum(kind)) if kind == "static" => PhysicsMode::Static,
-        Param::Static(Value::Enum(kind)) if kind == "cloth" => PhysicsMode::Cloth,
-        _ => PhysicsMode::None,
-    }
-}
 
 /// Rest-pose boundary pinning mode declared on a `physics=cloth` clip via `cloth_pin`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +108,14 @@ impl SequenceWorldSpec {
             .iter()
             .find(|(id, _)| id.as_str() == clip_id)
             .map(|(_, &idx)| idx)
+    }
+
+    /// The one simulation of this world that its readers share: its sound, the room it sounds in,
+    /// and the director that plans a camera after one of its bodies.
+    pub fn timeline(&self) -> Arc<std::sync::Mutex<MultiphysicsTimeline>> {
+        MultiphysicsTimeline::shared_or_insert(self.digest, || {
+            MultiphysicsTimeline::new(self.digest).with_rigid(self.spec.clone(), 12, 64)
+        })
     }
 }
 
@@ -506,8 +497,8 @@ pub(in crate::draw) fn build_sequence_world(
         for shown in &track.shown {
             let plan = &shown.plan;
             let clip = &plan.clip;
-            let mode = physics_mode(clip);
-            if matches!(mode, PhysicsMode::None | PhysicsMode::Cloth) || !plan.three_d {
+            let mode = clip.physics();
+            if matches!(mode, Physics::None | Physics::Cloth) || !plan.three_d {
                 continue;
             }
             if body_by_clip.contains_key(&clip.id) {
@@ -522,7 +513,7 @@ pub(in crate::draw) fn build_sequence_world(
             let linear_drag = read("linear_drag").max(0.0);
             let vel = [read("vel_x"), read("vel_y"), read("vel_z")];
 
-            if mode == PhysicsMode::Dynamic && world_gravity.is_none() {
+            if mode == Physics::Dynamic && world_gravity.is_none() {
                 world_gravity = Some(read("world_gravity"));
             }
 
@@ -532,7 +523,7 @@ pub(in crate::draw) fn build_sequence_world(
                 let sx = scale * read("scale_x").abs().max(1e-3);
                 let sy = scale * read("scale_y").abs().max(1e-3);
                 let sz = (sx * sy).sqrt();
-                let static_mesh_body = if mode == PhysicsMode::Static {
+                let static_mesh_body = if mode == Physics::Static {
                     super::mesh::static_collider_triangles(clip).and_then(|local_tris| {
                         const MAX_STATIC_MESH_TRIS: usize = 16_384;
                         let n = local_tris.len();
@@ -585,7 +576,7 @@ pub(in crate::draw) fn build_sequence_world(
                     } else {
                         RigidBody::dynamic_box(pose.trans, vel, [w * 0.5, h * 0.5, l * 0.5], mass)
                     };
-                    if mode == PhysicsMode::Static {
+                    if mode == Physics::Static {
                         b.inv_mass = 0.0;
                         b.inv_inertia = [0.0; 3];
                         b.twist = Twist::ZERO;
@@ -594,7 +585,7 @@ pub(in crate::draw) fn build_sequence_world(
                 }
             } else {
                 let depth = read("depth").max(0.0);
-                if mode == PhysicsMode::Static && depth <= 1e-6 {
+                if mode == Physics::Static && depth <= 1e-6 {
                     // Flat static 3D plane (floor / ramp / wall): orient normal upward (-y) when
                     // non-vertical, or toward camera (-z) when vertical.
                     let [_, _, mut n] = pose.rot.to_basis();
@@ -622,7 +613,7 @@ pub(in crate::draw) fn build_sequence_world(
                         pose.trans[2] + normal[2] * (depth * 0.5),
                     ];
                     let mut b = RigidBody::dynamic_box(center, vel, half, mass);
-                    if mode == PhysicsMode::Static {
+                    if mode == Physics::Static {
                         b.inv_mass = 0.0;
                         b.inv_inertia = [0.0; 3];
                         b.twist = Twist::ZERO;
@@ -653,7 +644,7 @@ pub(in crate::draw) fn build_sequence_world(
             let body = &bodies[idx];
             body_by_clip.insert(clip.id.clone(), idx);
             let mut pin_hash: Option<([f64; 3], f64)> = None;
-            if mode == PhysicsMode::Dynamic {
+            if mode == Physics::Dynamic {
                 dynamic_clips.push((clip.id.clone(), idx));
                 let pin_dist = read("pin_distance");
                 if pin_dist > 0.0 {
@@ -969,7 +960,7 @@ pub(in crate::draw) fn build_sequence_physics(
         for shown in &track.shown {
             let plan = &shown.plan;
             let clip = &plan.clip;
-            if physics_mode(clip) != PhysicsMode::Cloth || !matches!(plan.source, Source::Mesh) {
+            if clip.physics() != Physics::Cloth || !matches!(plan.source, Source::Mesh) {
                 continue;
             }
             if surfaces.contains_key(&clip.id) {
@@ -1196,7 +1187,7 @@ pub(in crate::draw) fn build_sequence_physics(
 
             // Hash every deterministic cloth property into the sequence physics digest.
             clip.id.hash(&mut hasher);
-            (PhysicsMode::Cloth as u8).hash(&mut hasher);
+            (Physics::Cloth as u8).hash(&mut hasher);
             (pin_mode as u8).hash(&mut hasher);
             // Keep projection (`false`) and ipc (`true`) digest bits identical for existing keys;
             // distinguish `vbd` with an additional tag byte.
@@ -1418,9 +1409,7 @@ pub fn extract_sequence_foley_events(
     if duration.flicks() <= 0 || world.dynamic_clips.is_empty() {
         return Vec::new();
     }
-    let shared = MultiphysicsTimeline::shared_or_insert(world.digest, || {
-        MultiphysicsTimeline::new(world.digest).with_rigid(world.spec.clone(), 12, 64)
-    });
+    let shared = world.timeline();
     let mut tl = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1612,11 +1601,7 @@ impl SequenceAcousticScene {
         let timeline = if world.dynamic_clips.is_empty() {
             None
         } else {
-            Some(shared_timeline.unwrap_or_else(|| {
-                MultiphysicsTimeline::shared_or_insert(world.digest, || {
-                    MultiphysicsTimeline::new(world.digest).with_rigid(world.spec.clone(), 12, 64)
-                })
-            }))
+            Some(shared_timeline.unwrap_or_else(|| world.timeline()))
         };
 
         Self {

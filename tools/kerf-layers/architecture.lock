@@ -277,6 +277,7 @@ wire kerf-runtime -> kerf-protocol
 wire kerf-scopes -> kerf-color
 wire kerf-shots -> kerf-draw
 wire kerf-shots -> kerf-engine
+wire kerf-shots -> kerf-geom
 wire kerf-shots -> kerf-gpu
 wire kerf-shots -> kerf-model
 wire kerf-shots -> kerf-runtime dev
@@ -975,10 +976,10 @@ module crates/agent/kerf-tools/src/set_scale.rs
 module crates/agent/kerf-tools/src/stands.rs
 module crates/agent/kerf-tools/src/three_d.rs pub
 module crates/agent/kerf-tools/src/worker.rs pub lines=3152
-module crates/compute/kerf-audio/src/atlas.rs pub lines=2082
+module crates/compute/kerf-audio/src/atlas.rs pub lines=2010
 module crates/compute/kerf-audio/src/atlas_db.rs pub
 module crates/compute/kerf-audio/src/curve.rs
-module crates/compute/kerf-audio/src/daw.rs pub lines=1102
+module crates/compute/kerf-audio/src/daw.rs pub lines=1100
 module crates/compute/kerf-audio/src/foley.rs pub lines=1021
 module crates/compute/kerf-audio/src/foley.rs::time_secs_serde
 module crates/compute/kerf-audio/src/fx/biquad.rs
@@ -999,7 +1000,7 @@ module crates/compute/kerf-audio/src/source.rs
 module crates/compute/kerf-audio/src/spatial.rs pub
 module crates/compute/kerf-audio/src/spatial_oracle.rs pub
 module crates/compute/kerf-audio/src/stretch.rs
-module crates/compute/kerf-audio/src/studio.rs pub lines=916
+module crates/compute/kerf-audio/src/studio.rs pub lines=912
 module crates/compute/kerf-draw/src/blend.rs pub
 module crates/compute/kerf-draw/src/color.rs pub
 module crates/compute/kerf-draw/src/effect.rs pub
@@ -1368,7 +1369,7 @@ module crates/engine/kerf-world/src/projection/spec.rs lines=1236
 module crates/engine/kerf-world/src/projection/specular.rs
 module crates/engine/kerf-world/src/projection/vdtm.rs lines=882
 module crates/engine/kerf-world/src/resample.rs
-module crates/engine/kerf-world/src/scene_glb.rs pub lines=1242
+module crates/engine/kerf-world/src/scene_glb.rs pub lines=1229
 module crates/engine/kerf-world/src/scene_glb/json.rs pub
 module crates/engine/kerf-world/src/scene_glb/shapes.rs pub
 module crates/engine/kerf-world/src/scene_glb/textures.rs pub

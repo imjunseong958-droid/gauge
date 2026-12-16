@@ -4213,6 +4213,7 @@ version = "0.1.8"
 dependencies = [
  "kerf-draw",
  "kerf-engine",
+ "kerf-geom",
  "kerf-gpu",
  "kerf-model",
  "kerf-runtime",

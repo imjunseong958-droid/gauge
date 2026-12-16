@@ -526,20 +526,7 @@ fn clamped(value: f64, least: f64, most: f64) -> f64 {
 
 /// Unit quaternion `(x, y, z, w)` of a turn about `x`, then `y`, then `z`, in degrees.
 fn quaternion_of_euler(rot: V3) -> [f64; 4] {
-    let (hx, hy, hz) = (
-        rot[0].to_radians() * 0.5,
-        rot[1].to_radians() * 0.5,
-        rot[2].to_radians() * 0.5,
-    );
-    let (cx, sx) = (hx.cos(), hx.sin());
-    let (cy, sy) = (hy.cos(), hy.sin());
-    let (cz, sz) = (hz.cos(), hz.sin());
-    [
-        sx * cy * cz - cx * sy * sz,
-        cx * sy * cz + sx * cy * sz,
-        cx * cy * sz - sx * sy * cz,
-        cx * cy * cz + sx * sy * sz,
-    ]
+    kerf_geom::lie::Quat::euler_zyx_deg_product(rot[0], rot[1], rot[2]).to_xyzw()
 }
 
 #[derive(Default)]

@@ -555,12 +555,7 @@ pub fn in_depth(quad: [[f64; 2]; 4], picture: (f64, f64), frame: (f64, f64)) -> 
     let yaw = facing[0].atan2(facing[2]);
     // The picture's own ways across and down, so turned, and the two columns in their terms: the
     // flat placing that the turn takes into depth.
-    let turned = |[x, y, z]: [f64; 3]| {
-        let (sin, cos) = pitch.sin_cos();
-        let (y, z) = (y * cos - z * sin, y * sin + z * cos);
-        let (sin, cos) = yaw.sin_cos();
-        [x * cos + z * sin, y, -x * sin + z * cos]
-    };
+    let turned = |way: [f64; 3]| kerf_geom::place::turned(way, pitch, yaw);
     let (right, below) = (turned([1.0, 0.0, 0.0]), turned([0.0, 1.0, 0.0]));
     let flat = |column: [f64; 3]| [dotted(column, right), dotted(column, below)];
     let (first, second) = (flat(first), flat(second));

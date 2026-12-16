@@ -1125,7 +1125,8 @@ module crates/core/kerf-generate-api/src/posterior.rs::path pub
 module crates/core/kerf-generate-api/src/posterior.rs::transport pub
 module crates/core/kerf-generate-api/src/session.rs pub
 module crates/core/kerf-geom/src/acoustics.rs pub lines=977
-module crates/core/kerf-geom/src/bvh.rs pub lines=919
+module crates/core/kerf-geom/src/bvh.rs pub
+module crates/core/kerf-geom/src/bvh/tree.rs
 module crates/core/kerf-geom/src/dec.rs pub lines=944
 module crates/core/kerf-geom/src/dual.rs pub
 module crates/core/kerf-geom/src/epistemic.rs pub
@@ -1265,7 +1266,7 @@ module crates/engine/kerf-compose/src/draw/three_d.rs lines=3304
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2667
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
-module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4501
+module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4447
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
 module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1456
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs

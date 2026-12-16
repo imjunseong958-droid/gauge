@@ -286,7 +286,8 @@ impl RuntimeClient {
     }
 
     /// This client, waiting up to `timeout` for a freshly spawned kerfd to
-    /// accept its first connection instead of 5 seconds.
+    /// accept its first connection instead of 5 seconds. The one kerfd it
+    /// starts in place of one that gave up is waited for as long again.
     pub fn with_startup_timeout(self, timeout: Duration) -> Self {
         let mut inner = Arc::unwrap_or_clone(self.inner);
         inner.startup_timeout = timeout;
@@ -1061,7 +1062,7 @@ impl RuntimeClient {
         })?;
         let (mut child, mut said) = self.spawn_daemon(binary)?;
         let mut respawned = false;
-        let deadline = std::time::Instant::now() + self.inner.startup_timeout;
+        let mut deadline = std::time::Instant::now() + self.inner.startup_timeout;
         let result = loop {
             match self.connect_once() {
                 Ok(stream) => break Ok(stream),
@@ -1093,6 +1094,10 @@ impl RuntimeClient {
                                     break Err(error);
                                 }
                             };
+                            // It has as long to become ready as the first had. What
+                            // the first left can be less than a start takes: it waits
+                            // `STARTUP_LOCK_WAIT` for the project before it gives up.
+                            deadline = std::time::Instant::now() + self.inner.startup_timeout;
                         }
                     }
                     thread::sleep(Duration::from_millis(20));

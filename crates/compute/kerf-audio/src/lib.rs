@@ -61,6 +61,7 @@ pub use foley::{
     synthesize_foley_spatial, warp_foley_events, CustomModalImpact, FoleyEvent, FoleyListener,
     ModalMaterial, ModalMode,
 };
+pub use fx::KWeighting;
 pub use midi::{
     decode_smf, decode_smf_tracks, encode_smf, midi_pitch_f64_to_hz, midi_pitch_to_hz,
     sort_scheduled_events, MidiAftertouch, MidiCC, MidiClip, MidiNote, MidiNoteExpression,

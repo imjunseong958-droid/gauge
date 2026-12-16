@@ -680,8 +680,11 @@ struct Kerfd {
 #[derive(Default)]
 struct Ways {
     stop: std::sync::atomic::AtomicBool,
-    /// How long each read of the project waits first, in milliseconds.
-    slow: std::sync::atomic::AtomicU64,
+    /// How many changes more the test makes before a read of the project is answered:
+    /// reading is that much slower than changing, whatever the machine. With 0, no slower.
+    slower: std::sync::atomic::AtomicU64,
+    /// How many changes the test has made.
+    made: std::sync::atomic::AtomicU64,
     /// The project as it was read last is served until kerfd says it changed.
     stale: std::sync::atomic::AtomicBool,
     /// The document read is not one.
@@ -819,7 +822,13 @@ fn pass(front: std::os::unix::net::UnixStream, to: &Path, ways: &Ways) {
             answer(&said);
         }
         "get_state" => {
-            std::thread::sleep(Duration::from_millis(ways.slow.load(Ordering::SeqCst)));
+            let until = ways.made.load(Ordering::SeqCst) + ways.slower.load(Ordering::SeqCst);
+            while ways.made.load(Ordering::SeqCst) < until
+                && ways.slower.load(Ordering::SeqCst) != 0
+                && !ways.stop.load(Ordering::SeqCst)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let mut what = request.clone();
             what["id"] = Value::Null;
             let what = what.to_string();
@@ -920,29 +929,34 @@ fn a_proposal_made_reaches_the_editor_as_kerfd_tells_of_it() {
 }
 
 /// Changes kerfd tells of faster than the bridge reads the project are read together: the
-/// bridge has one change at most waiting to be read, and asks kerfd for the next once it is
-/// taken, so a burst of edits is asked after and read a few times rather than once for each,
+/// bridge has one change at most waiting to be read, and asks kerfd for the next once that one
+/// is read, so a burst of edits is asked after and read a few times rather than once for each,
 /// the last of them is read, and nothing is left to read once it has been.
+///
+/// Reading is made slower than changing by a count of changes and not by the clock, so the
+/// most the bridge reads is the same on a machine of any speed: a read lasts five changes, so
+/// four reads last the twenty, and a fifth reads what was made during the fourth.
 #[cfg(unix)]
 #[test]
 #[ignore = "slow e2e: rapid kerfd change coalescing over kerf-bridge"]
 fn changes_told_faster_than_the_project_is_read_are_read_together() {
+    use std::sync::atomic::Ordering;
     let kerfd = Kerfd::start("burst");
+    let opened = Instant::now();
     let mut editor = Editor::open(kerfd.front());
     ready(&mut editor);
     editor.state("the project", |_| true);
+    // Its first wait is answered at once, and it reads the project before it waits again: at
+    // the second it has read all there is, and waits for the first change.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while kerfd.asked("wait_change") == 0 {
+    while kerfd.asked("wait_change") < 2 {
         assert!(
             Instant::now() < deadline,
             "the bridge never waited on kerfd"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    kerfd
-        .ways
-        .slow
-        .store(400, std::sync::atomic::Ordering::SeqCst);
+    kerfd.ways.slower.store(5, Ordering::SeqCst);
     let client = kerfd.client();
     let mut revision = client.get_state().unwrap().revision;
     let (read, waited) = (kerfd.asked("get_state"), kerfd.asked("wait_change"));
@@ -956,19 +970,25 @@ fn changes_told_faster_than_the_project_is_read_are_read_together() {
             )
             .unwrap()
             .revision;
+        kerfd.ways.made.fetch_add(1, Ordering::SeqCst);
     }
+    kerfd.ways.slower.store(0, Ordering::SeqCst);
     editor.state_within(30.0, "the last edit", |snapshot| {
         snapshot["revision"].as_u64() == Some(revision)
     });
-    // Time for a dozen reads more, were any left to do.
+    // Time for every read more, were any left to do.
     std::thread::sleep(Duration::from_secs(5));
     let (read, waited) = (
         kerfd.asked("get_state") - read,
         kerfd.asked("wait_change") - waited,
     );
+    // Told of nothing, the bridge reads the project itself every five seconds, and has a wait
+    // answered with no change after five: once each for every five seconds it has been open.
+    let most = 5 + usize::try_from(opened.elapsed().as_secs() / 5).unwrap();
     assert!(
-        read <= 6 && waited <= 6,
-        "for 20 changes the project was read {read} times, and kerfd asked {waited} times"
+        read <= most && waited <= most,
+        "for 20 changes the project was read {read} times, and kerfd asked {waited} times: \
+         {most} of each at most"
     );
 }
 

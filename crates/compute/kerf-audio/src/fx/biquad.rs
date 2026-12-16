@@ -1,8 +1,10 @@
-//! Second-order filters as FFmpeg's `bass`, `treble`, `equalizer`, and `highpass` make them
-//! (Robert Bristow-Johnson's cookbook), run in direct form I.
+//! Second-order filters: the equalizers, as FFmpeg's `bass`, `treble`, `equalizer`, and
+//! `highpass` make them (Robert Bristow-Johnson's cookbook), run in direct form I, and the
+//! K-weighting filter loudness is measured through ([`KWeighting`]).
 
 use super::Processor;
 use crate::RATE;
+use std::f64::consts::PI;
 
 /// What a biquad shapes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,6 +200,183 @@ impl Processor for ChannelEq {
         }
         if let Some(filter) = &mut self.presence {
             filter.run(frames);
+        }
+    }
+}
+
+/// One second-order section of [`KWeighting`], for one channel, in transposed direct form II.
+///
+/// Not a [`Biquad`], which is direct form I and flushes what it holds: the two forms round
+/// differently, so one type for both would change the last bits of what the equalizers or
+/// this filter put out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Section {
+    /// b0, b1, b2.
+    b: [f64; 3],
+    /// a1, a2, with a0 normalised to 1.
+    a: [f64; 2],
+    state: [f64; 2],
+}
+
+impl Section {
+    fn new(b: [f64; 3], a: [f64; 2]) -> Self {
+        Self {
+            b,
+            a,
+            state: [0.0; 2],
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b[0] * x + self.state[0];
+        self.state[0] = self.b[1] * x - self.a[0] * y + self.state[1];
+        self.state[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+
+    /// The magnitude of the section's response at `frequency` Hz.
+    #[cfg(test)]
+    fn magnitude(&self, frequency: f64, rate: f64) -> f64 {
+        let w = 2.0 * PI * frequency / rate;
+        // H(z) at z = e^{jw}, with z^-1 = cos w - j sin w.
+        let (c1, s1) = (w.cos(), -w.sin());
+        let (c2, s2) = ((2.0 * w).cos(), -(2.0 * w).sin());
+        let num = (
+            self.b[0] + self.b[1] * c1 + self.b[2] * c2,
+            self.b[1] * s1 + self.b[2] * s2,
+        );
+        let den = (
+            1.0 + self.a[0] * c1 + self.a[1] * c2,
+            self.a[0] * s1 + self.a[1] * s2,
+        );
+        (num.0.hypot(num.1)) / (den.0.hypot(den.1))
+    }
+
+    #[cfg(test)]
+    fn coefficients(&self) -> ([f64; 3], [f64; 2]) {
+        (self.b, self.a)
+    }
+}
+
+/// The BS.1770-4 K-weighting filter for one channel. Loudness in LUFS is `-0.691 + 10 log10`
+/// of the mean square of what it puts out, summed over the channels.
+///
+/// BS.1770 tabulates the coefficients at 48 kHz only. These come from the
+/// analogue prototypes those coefficients were designed from (as libebur128
+/// derives them), so other rates get the same curve; at 48 kHz they match
+/// the tables.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KWeighting {
+    shelf: Section,
+    highpass: Section,
+}
+
+impl KWeighting {
+    /// The filter for a channel sampled `rate` times a second, holding nothing yet.
+    pub fn new(rate: u32) -> Self {
+        let rate = f64::from(rate.max(1));
+        // Stage 1: the high shelf that models the head.
+        let f0 = 1_681.974_450_955_533;
+        let gain = 3.999_843_853_973_347;
+        let q = 0.707_175_236_955_419_6;
+        let k = (PI * f0 / rate).tan();
+        let vh = 10f64.powf(gain / 20.0);
+        let vb = vh.powf(0.499_666_774_154_541_6);
+        let a0 = 1.0 + k / q + k * k;
+        let shelf = Section::new(
+            [
+                (vh + vb * k / q + k * k) / a0,
+                2.0 * (k * k - vh) / a0,
+                (vh - vb * k / q + k * k) / a0,
+            ],
+            [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
+        );
+        // Stage 2: the revised low-frequency B-curve high-pass.
+        let f0 = 38.135_470_876_024_44;
+        let q = 0.500_327_037_323_877_3;
+        let k = (PI * f0 / rate).tan();
+        let a0 = 1.0 + k / q + k * k;
+        let highpass = Section::new(
+            [1.0, -2.0, 1.0],
+            [2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0],
+        );
+        Self { shelf, highpass }
+    }
+
+    /// The channel's next sample, weighted.
+    pub fn process(&mut self, x: f64) -> f64 {
+        self.highpass.process(self.shelf.process(x))
+    }
+
+    /// The filter's gain at `frequency` Hz, in dB.
+    #[cfg(test)]
+    fn gain_db(&self, frequency: f64, rate: u32) -> f64 {
+        let rate = f64::from(rate);
+        20.0 * (self.shelf.magnitude(frequency, rate) * self.highpass.magnitude(frequency, rate))
+            .log10()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KWeighting;
+
+    fn close(actual: f64, expected: f64, tolerance: f64) -> bool {
+        (actual - expected).abs() <= tolerance
+    }
+
+    #[test]
+    fn k_weighting_matches_the_bs1770_tables_at_48_khz() {
+        let filter = KWeighting::new(48_000);
+        let (b, a) = filter.shelf.coefficients();
+        let expected_b = [
+            1.535_124_859_586_97,
+            -2.691_696_189_406_38,
+            1.198_392_810_852_85,
+        ];
+        let expected_a = [-1.690_659_293_182_41, 0.732_480_774_215_85];
+        for (actual, expected) in b.iter().zip(expected_b).chain(a.iter().zip(expected_a)) {
+            assert!(
+                close(*actual, expected, 1e-8),
+                "{actual} against {expected}"
+            );
+        }
+        let (b, a) = filter.highpass.coefficients();
+        assert_eq!(b, [1.0, -2.0, 1.0]);
+        let expected_a = [-1.990_047_454_833_98, 0.990_072_250_366_21];
+        for (actual, expected) in a.iter().zip(expected_a) {
+            assert!(
+                close(*actual, expected, 1e-8),
+                "{actual} against {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn k_weighting_has_the_bs1770_response() {
+        for rate in [44_100, 48_000, 96_000] {
+            let filter = KWeighting::new(rate);
+            // The −0.691 in the loudness formula takes out the filter's gain
+            // at 997 Hz, so a 997 Hz tone reads its own level.
+            let at_1k = filter.gain_db(997.0, rate);
+            assert!(
+                close(at_1k - 0.691, 0.0, 0.1),
+                "{rate} Hz: {at_1k} dB at 1 kHz"
+            );
+            // The head's high shelf: about +4 dB well above 2 kHz. At 2 kHz
+            // the curve is still on its way up: the BS.1770 48 kHz filters
+            // give +3.07 dB there, not the shelf's +4.
+            let shelf = filter.gain_db(10_000.0, rate);
+            assert!(close(shelf, 4.0, 0.3), "{rate} Hz: {shelf} dB at 10 kHz");
+            let at_2k = filter.gain_db(2_000.0, rate);
+            assert!(close(at_2k, 3.07, 0.1), "{rate} Hz: {at_2k} dB at 2 kHz");
+            assert!(
+                at_1k < at_2k && at_2k < shelf,
+                "{rate} Hz: {at_2k} dB at 2 kHz"
+            );
+            // The RLB high-pass cuts the lows.
+            let low = filter.gain_db(20.0, rate);
+            assert!(low < -10.0, "{rate} Hz: {low} dB at 20 Hz");
         }
     }
 }

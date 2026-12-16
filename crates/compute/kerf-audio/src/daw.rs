@@ -22,7 +22,7 @@ use crate::plugin_bridge::{resolve_plugin_host_cmd, PluginWorkerPool};
 use crate::sfx::{read_wav_pcm16_stereo_48k, SfxEvent};
 use crate::source::{Decoded, Library, Reader};
 use crate::studio::FxStageSpec;
-use crate::{Mixer, Program, CHANNELS, RATE};
+use crate::{KWeighting, Mixer, Program, CHANNELS, RATE};
 use kerf_model::{
     AudioInfo, AudioSend, Bus, Catalog, Clip, ColorSpace, Content, Effect, Id, Media, Param,
     Params, Project, Rate, Sequence, Speed, TempoPoint, TempoSpec, Time, Track, TrackKind, Value,
@@ -1189,29 +1189,27 @@ fn sfx_event_end_sec(ev: &SfxEvent) -> f64 {
     }
 }
 
-/// Compact ITU-R BS.1770-inspired K-weighted integrated loudness estimate (LUFS).
+/// How loud a whole mix is, in LUFS, as ITU-R BS.1770-4 measures loudness: each channel through
+/// the K-weighting filter playback's meter reads through ([`KWeighting`]), the channels' mean
+/// squares summed, and `-0.691 + 10 log10` of the sum, held between -70 and 0.
+///
+/// Not gated. BS.1770's integrated loudness leaves out the 400 ms blocks under its absolute
+/// and relative gates, and this leaves out nothing: a mix with silence or quiet stretches
+/// reads lower here than an integrated-loudness meter reads it.
 fn estimate_k_weighted_lufs(pcm: &[f32]) -> f64 {
     let frames = pcm.len() / CHANNELS;
     if frames == 0 {
         return -70.0;
     }
-    // Simple 1st-order high-pass (~80 Hz) pre-filter approximating RLB weighting.
-    let alpha = 0.989f64;
-    let (mut xl_prev, mut yl_prev) = (0.0, 0.0);
-    let (mut xr_prev, mut yr_prev) = (0.0, 0.0);
-    let mut mean_sq = 0.0;
-    for pair in pcm.as_chunks::<2>().0 {
-        let xl = f64::from(pair[0]);
-        let xr = f64::from(pair[1]);
-        let yl = alpha * (yl_prev + xl - xl_prev);
-        let yr = alpha * (yr_prev + xr - xr_prev);
-        xl_prev = xl;
-        yl_prev = yl;
-        xr_prev = xr;
-        yr_prev = yr;
-        mean_sq += yl * yl + yr * yr;
+    let mut filters = [KWeighting::new(RATE); CHANNELS];
+    let mut squares = 0.0;
+    for frame in pcm.as_chunks::<CHANNELS>().0 {
+        for (filter, sample) in filters.iter_mut().zip(frame) {
+            let weighted = filter.process(f64::from(*sample));
+            squares += weighted * weighted;
+        }
     }
-    let z = mean_sq / (frames as f64);
+    let z = squares / (frames as f64);
     if z > 1e-12 {
         (-0.691 + 10.0 * z.log10()).clamp(-70.0, 0.0)
     } else {
@@ -1598,5 +1596,37 @@ mod tests {
             "exported DAW SFX .kerf must have zero validation issues: {issues:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mix_reads_the_loudness_bs1770_gives_its_tones() {
+        // ITU-R BS.1770: a full-scale 997 Hz sine in the left channel or the right reads
+        // -3.01 LUFS. So one 23 dB under full scale reads -23.0 in both (the first test signal
+        // of EBU Tech 3341, which allows a meter 0.1 LU) and 3.01 less in one alone. A tone
+        // elsewhere reads what the standard's 48 kHz filters make of it: 3.35 dB over its
+        // 997 Hz reading at 10 kHz, where the head's shelf is, and 4.63 dB under it at 50 Hz,
+        // where the low cut is.
+        let tone = |hertz: f64, [left, right]: [f64; 2]| -> Vec<f32> {
+            let level = 10f64.powf(-23.0 / 20.0);
+            (0..5 * RATE)
+                .flat_map(|frame| {
+                    let turn = std::f64::consts::TAU * hertz * f64::from(frame) / f64::from(RATE);
+                    let sample = level * turn.sin();
+                    [(left * sample) as f32, (right * sample) as f32]
+                })
+                .collect()
+        };
+        for (hertz, channels, lufs) in [
+            (997.0, [1.0, 1.0], -23.0),
+            (997.0, [1.0, 0.0], -26.01),
+            (10_000.0, [1.0, 1.0], -19.65),
+            (50.0, [1.0, 1.0], -27.63),
+        ] {
+            let read = estimate_k_weighted_lufs(&tone(hertz, channels));
+            assert!(
+                (read - lufs).abs() <= 0.1,
+                "{hertz} Hz in {channels:?} reads {read} LUFS, not {lufs}"
+            );
+        }
     }
 }

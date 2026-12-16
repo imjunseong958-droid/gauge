@@ -1,4 +1,4 @@
-//! Metadata registry for the 35 standard-library programmable kernels (`kernel.fx` /
+//! Metadata registry for the standard-library programmable kernels (`kernel.fx` /
 //! `kernel.transition` `stdlib="..."`).
 //!
 //! Kept in `kerf-model` with zero heavy dependencies so project validation, language reference,
@@ -68,7 +68,7 @@ pub fn get(id: &str) -> Option<&'static KernelStdlibEntry> {
     ALL.iter().find(|entry| entry.id == id)
 }
 
-/// All 35 standard-library programmable kernels (order and defaults match `kerf_kernel::stdlib::ALL`).
+/// Every standard-library programmable kernel (order and defaults match `kerf_kernel::stdlib::ALL`).
 pub const ALL: &[KernelStdlibEntry] = &[
     KernelStdlibEntry {
         id: "optics.chromatic",
@@ -255,6 +255,12 @@ pub const ALL: &[KernelStdlibEntry] = &[
         kind: KernelStdlibKind::Transition,
         summary: "Angled soft linear wipe from a to b (p0=angle_deg, p1=softness).",
         defaults: [0.0, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    KernelStdlibEntry {
+        id: "transition.track_wipe",
+        kind: KernelStdlibKind::Transition,
+        summary: "Reveal of b in the order an `aux=<track>` picture's brightness gives, dark first (p0=softness, p1=invert, p2=edge_glow, c0=glow_color).",
+        defaults: [0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     },
     KernelStdlibEntry {
         id: "matte.luma",

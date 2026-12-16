@@ -143,11 +143,7 @@ impl<'a> Builder<'a> {
                 .catalog
                 .fx(fx)
                 .ok_or_else(|| ComposeError::Invalid(format!("unknown transition `{fx}`")))?;
-            let (src, _) =
-                kernel::resolve_transition_source(&transition.params).map_err(|err| {
-                    ComposeError::Invalid(format!("transition `{}`: {err}", transition.id))
-                })?;
-            kernel::compile_cached(&[src]).map_err(|err| {
+            kernel::transition_program(&transition.params).map_err(|err| {
                 ComposeError::Invalid(format!("transition `{}`: {err}", transition.id))
             })?;
             // Both clips show through the transition, which mixes them.

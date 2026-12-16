@@ -2,7 +2,7 @@
 //!
 //! Connects [`kerf_kernel::program::CompiledProgram`] and [`kerf_kernel::stdlib`] to both the
 //! CPU compositor (`rayon` row-parallel `f32`) and GPU compositor (`wgpu` compute shaders via
-//! 4-binding [`kerf_gpu::kernel_layout`] and 8-binding [`kerf_gpu::aov_kernel_layout`]).
+//! 4-binding [`kerf_gpu::kernel_layout`] and 9-binding [`kerf_gpu::aov_kernel_layout`]).
 //!
 //! Supports the unified 7-operator basis of `kernel.fx@1`:
 //! - `op="map"` (default): E-Graph-fused pure Kernel DSL (`code` / `stdlib`), composing adjacent
@@ -25,6 +25,12 @@ use kerf_kernel::program::{
 use kerf_kernel::stdlib::{self, StdlibKernel};
 use kerf_raster::pyramid::{self, BloomSpec, LowRankPsf};
 use std::sync::{Mutex, OnceLock, PoisonError};
+
+mod transition;
+pub(super) use transition::{
+    compile_transition_cached, run_transition_cpu, run_transition_gpu, transition_program,
+    transition_track,
+};
 
 /// Catalog id of the programmable clip/camera kernel effect.
 pub(crate) const KERNEL_FX: &str = "kernel.fx";
@@ -170,7 +176,8 @@ impl PictureEffect for KernelEffect {
             audio: [0.0; 4],
             stages: vec![stage],
         };
-        run_program_cpu(picture, &program, &uniforms, None, (None, None, None, None));
+        let alone = ((None, None), (None, None, None, None));
+        run_program_cpu(picture, &program, &uniforms, alone.0, alone.1);
     }
 }
 
@@ -198,33 +205,6 @@ pub(super) fn resolve_fx_source(
         return Ok((def.code.to_owned(), Some(def)));
     }
     Ok(("color".to_owned(), None))
-}
-
-/// Resolve the DSL source string and optional stdlib definition for `kernel.transition`.
-pub(super) fn resolve_transition_source(
-    params: &Params,
-) -> std::result::Result<(String, Option<&'static StdlibKernel>), String> {
-    let code = static_text(params, "code").unwrap_or("").trim();
-    if !code.is_empty() {
-        return Ok((code.to_owned(), None));
-    }
-    let stdlib_id = static_text(params, "stdlib")
-        .unwrap_or("transition.dissolve")
-        .trim();
-    let id = if stdlib_id.is_empty() {
-        "transition.dissolve"
-    } else {
-        stdlib_id
-    };
-    let def = stdlib::get(id).ok_or_else(|| {
-        format!("unknown transition kernel stdlib `{id}` (try e.g. `transition.radial_wave`, `transition.luma_wipe`)")
-    })?;
-    if def.kind != stdlib::StdlibKind::Transition {
-        return Err(format!(
-            "stdlib `{id}` is not a transition kernel (use `transition.*` with `kernel.transition@1`)"
-        ));
-    }
-    Ok((def.code.to_owned(), Some(def)))
 }
 
 pub(super) fn static_text_param<'a>(params: &'a Params, name: &str) -> Option<&'a str> {
@@ -289,20 +269,32 @@ pub(super) fn compile_cached_in(
     domain: KernelDomain,
     sources: &[String],
 ) -> std::result::Result<Arc<CompiledProgram>, String> {
+    compile_cached_as((domain, false), sources)
+}
+
+/// [`compile_cached_in`], or the one source of a transition, whose program is kept apart from
+/// an effect's of the same source: its `aux` is a third picture.
+fn compile_cached_as(
+    kind: (KernelDomain, bool),
+    sources: &[String],
+) -> std::result::Result<Arc<CompiledProgram>, String> {
     type Chains = HashMap<Vec<String>, Arc<CompiledProgram>>;
-    static CACHE: OnceLock<Mutex<HashMap<KernelDomain, Chains>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<(KernelDomain, bool), Chains>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(hit) = guard.get(&domain).and_then(|chains| chains.get(sources)) {
+        if let Some(hit) = guard.get(&kind).and_then(|chains| chains.get(sources)) {
             return Ok(Arc::clone(hit));
         }
     }
     let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
-    let compiled =
-        Arc::new(CompiledProgram::compose_in_domain(domain, &refs).map_err(|e| e.to_string())?);
+    let compiled = match kind {
+        (_, true) => CompiledProgram::compile_transition(refs[0]),
+        (domain, false) => CompiledProgram::compose_in_domain(domain, &refs),
+    };
+    let compiled = Arc::new(compiled.map_err(|e| e.to_string())?);
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    let chains = guard.entry(domain).or_default();
+    let chains = guard.entry(kind).or_default();
     if chains.len() >= MAX_COMPILED_CACHE {
         chains.clear();
     }
@@ -424,12 +416,13 @@ pub(super) fn fuse_kernel_run(
 }
 
 /// Evaluate a [`CompiledProgram`] on CPU over `picture` in parallel rows, optionally reading
-/// secondary `aux` and 3D AOV planes (`depth`, `normal`, `velocity`, `ids`).
+/// secondary `aux`, a transition's `third` picture, and 3D AOV planes (`depth`, `normal`,
+/// `velocity`, `ids`).
 pub(super) fn run_program_cpu(
     picture: &mut Image,
     program: &CompiledProgram,
     uniforms: &ProgramUniforms,
-    aux: Option<&Image>,
+    (aux, third): (Option<&Image>, Option<&Image>),
     aovs: CpuAovs<'_>,
 ) {
     let (w, h) = (picture.w, picture.h);
@@ -446,6 +439,7 @@ pub(super) fn run_program_cpu(
             normal: aovs.1.map(|img| ImageView::new(&img.px, img.w, img.h)),
             velocity: aovs.2.map(|img| ImageView::new(&img.px, img.w, img.h)),
             ids: aovs.3.map(|img| ImageView::new(&img.px, img.w, img.h)),
+            third: third.map(|img| ImageView::new(&img.px, img.w, img.h)),
             uniforms,
         };
         picture
@@ -471,6 +465,7 @@ pub(super) fn run_program_cpu(
         normal: aovs.1.map(|img| ImageView::new(&img.px, img.w, img.h)),
         velocity: aovs.2.map(|img| ImageView::new(&img.px, img.w, img.h)),
         ids: aovs.3.map(|img| ImageView::new(&img.px, img.w, img.h)),
+        third: third.map(|img| ImageView::new(&img.px, img.w, img.h)),
         uniforms,
     };
     picture
@@ -484,37 +479,6 @@ pub(super) fn run_program_cpu(
                 row[base..base + 4].copy_from_slice(&px);
             }
         });
-}
-
-/// Evaluate a `kernel.transition` on CPU mixing `a` and `b` at progress `u` (`0..1`).
-pub(super) fn run_transition_cpu(
-    params: &Params,
-    a: &Image,
-    b: &Image,
-    u: f32,
-    at: Time,
-    (audio, onset): ([f32; 4], f32),
-) -> Option<Image> {
-    let (src, stdlib_def) = resolve_transition_source(params).ok()?;
-    let program = compile_cached(&[src]).ok()?;
-    let stage = eval_stage_params(params, stdlib_def, at);
-    let uniforms = ProgramUniforms {
-        time: at.seconds() as f32,
-        progress: u,
-        onset,
-        mix: 1.0,
-        audio,
-        stages: vec![stage],
-    };
-    let mut out = a.clone();
-    run_program_cpu(
-        &mut out,
-        &program,
-        &uniforms,
-        Some(b),
-        (None, None, None, None),
-    );
-    Some(out)
 }
 
 /// Execute a mixed list of `kernel.fx` effects (any combination of `op=map` and non-`map` ops)
@@ -577,7 +541,7 @@ pub(super) fn run_effects_cpu(
                         picture,
                         &batch.program,
                         &batch.uniforms,
-                        aux_img.as_ref(),
+                        (aux_img.as_ref(), None),
                         aovs,
                     );
                 }
@@ -708,7 +672,7 @@ pub(super) fn run_non_map_op_cpu(
                 picture,
                 &prog,
                 &uniforms,
-                Some(&blurred),
+                (Some(&blurred), None),
                 (None, None, None, None),
             );
         }
@@ -858,7 +822,7 @@ pub(super) fn run_non_map_op_gpu(
                 &picture,
                 &prog,
                 &uniforms,
-                Some(&blurred),
+                (Some(&blurred), None),
                 (None, None, None, None),
             )?;
             frame.release(blurred);
@@ -1513,14 +1477,15 @@ fn pack_uniform_bytes(uniforms: &ProgramUniforms) -> Vec<u8> {
     bytes
 }
 
-/// Execute a [`CompiledProgram`] on GPU reading `src`, optional `aux`, and optional 3D AOV
-/// textures (`depth`, `normal`, `velocity`, `ids`), returning the newly written output [`GpuPicture`].
+/// Execute a [`CompiledProgram`] on GPU reading `src`, optional `aux`, a transition's optional
+/// `third` picture, and optional 3D AOV textures (`depth`, `normal`, `velocity`, `ids`),
+/// returning the newly written output [`GpuPicture`].
 pub(super) fn run_program_gpu(
     frame: &mut GpuFrame<'static>,
     src: &GpuPicture,
     program: &CompiledProgram,
     uniforms: &ProgramUniforms,
-    aux: Option<&GpuPicture>,
+    (aux, third): (Option<&GpuPicture>, Option<&GpuPicture>),
     aovs: GpuAovs<'_>,
 ) -> Option<GpuPicture> {
     let cached = gpu_program_pipeline(frame.gpu(), program)?;
@@ -1533,12 +1498,7 @@ pub(super) fn run_program_gpu(
             &cached.layout,
             &bytes,
             (&src.view, &dst.view, aux.map(|p| &p.view)),
-            (
-                aovs.0.map(|p| &p.view),
-                aovs.1.map(|p| &p.view),
-                aovs.2.map(|p| &p.view),
-                aovs.3.map(|p| &p.view),
-            ),
+            [aovs.0, aovs.1, aovs.2, aovs.3, third].map(|plane| plane.map(|p| &p.view)),
             groups,
         );
     } else {
@@ -1553,47 +1513,12 @@ pub(super) fn run_program_gpu(
     Some(dst)
 }
 
-/// Execute a `kernel.transition` on GPU mixing `a` (`src`) and `b` (`aux`) at progress `u`.
-pub(super) fn run_transition_gpu(
-    frame: &mut GpuFrame<'static>,
-    params: &Params,
-    a: &GpuPicture,
-    b: &GpuPicture,
-    u: f32,
-    at: Time,
-    (audio, onset): ([f32; 4], f32),
-) -> Option<GpuPicture> {
-    let (src, stdlib_def) = resolve_transition_source(params).ok()?;
-    let program = compile_cached(&[src]).ok()?;
-    let stage = eval_stage_params(params, stdlib_def, at);
-    let uniforms = ProgramUniforms {
-        time: at.seconds() as f32,
-        progress: u,
-        onset,
-        mix: 1.0,
-        audio,
-        stages: vec![stage],
-    };
-    run_program_gpu(
-        frame,
-        a,
-        &program,
-        &uniforms,
-        Some(b),
-        (None, None, None, None),
-    )
-}
-
 /// True if the `kernel.fx` or `kernel.transition` parameter block compiles to a program that
 /// reads `audio` or `onset` reactive uniforms.
 pub(super) fn params_read_audio(params: &Params, is_transition: bool) -> bool {
     if is_transition {
-        let Ok((src, _)) = resolve_transition_source(params) else {
-            return false;
-        };
-        return compile_cached(&[src])
-            .map(|prog| prog.inputs().contains(InputMask::AUDIO))
-            .unwrap_or(false);
+        return transition_program(params)
+            .is_ok_and(|(prog, _)| prog.inputs().contains(InputMask::AUDIO));
     }
     match kernel_op(params) {
         KernelOp::Map => {
@@ -1770,7 +1695,7 @@ pub fn validate_kernels(project: &kerf_model::Project) -> Vec<KernelCompileError
                 if code.is_empty() {
                     continue;
                 }
-                if let Err(err) = compile_cached(&[code.to_owned()]) {
+                if let Err(err) = compile_transition_cached(code.to_owned()) {
                     errors.push(KernelCompileError {
                         sequence: sequence.id.to_string(),
                         entity: transition.id.to_string(),
@@ -1821,11 +1746,13 @@ fn passes_said(passes: &[&str]) -> String {
 /// `op=surface` executes on a 3D mesh manifold and has no effect on non-mesh clips. Programs that
 /// do not compile are [`validate_kernels`]'s to say.
 pub fn kernel_scene_warnings(project: &kerf_model::Project) -> Vec<KernelCompileError> {
-    let reads = |source: (String, Option<&'static StdlibKernel>)| {
-        compile_cached(&[source.0])
+    let passes_of = |program: std::result::Result<Arc<CompiledProgram>, String>| {
+        program
             .map(|program| scene_passes_read(program.inputs()))
             .unwrap_or_default()
     };
+    let reads =
+        |source: (String, Option<&'static StdlibKernel>)| passes_of(compile_cached(&[source.0]));
     let mut warnings = Vec::new();
     for sequence in &project.sequences {
         for track in &sequence.tracks {
@@ -1887,10 +1814,8 @@ pub fn kernel_scene_warnings(project: &kerf_model::Project) -> Vec<KernelCompile
                 if transition.fx.as_str() != KERNEL_TRANSITION {
                     continue;
                 }
-                let Ok(source) = resolve_transition_source(&transition.params) else {
-                    continue;
-                };
-                let passes = reads(source);
+                let program = transition_program(&transition.params);
+                let passes = passes_of(program.map(|(program, _)| program));
                 if passes.is_empty() {
                     continue;
                 }
@@ -1898,7 +1823,7 @@ pub fn kernel_scene_warnings(project: &kerf_model::Project) -> Vec<KernelCompile
                     sequence: sequence.id.to_string(),
                     entity: transition.id.to_string(),
                     message: format!(
-                        "transition `{}` (`kernel.transition`) reads {}, which a transition is never given (its only images are `a` and `b`); it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids)",
+                        "transition `{}` (`kernel.transition`) reads {}, which a transition is never given (its only images are `a`, `b` and the track its `aux` names); it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids)",
                         transition.id,
                         passes_said(&passes)
                     ),

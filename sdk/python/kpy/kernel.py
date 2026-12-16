@@ -558,6 +558,27 @@ class Transition:
         return cls.stdlib("transition.wipe", p0=angle_deg, p1=softness)
 
     @classmethod
+    def track_wipe(
+        cls,
+        aux: str,
+        *,
+        softness: Any = 0.05,
+        invert: bool = False,
+        edge_glow: Any = 0.0,
+        glow_color: str | None = None,
+    ) -> Transition:
+        """Reveal of `b` in the order the brightness of video track `aux` gives, dark first
+        (`transition.track_wipe`); `edge_glow` lights the moving front in `glow_color`."""
+        return cls.stdlib(
+            "transition.track_wipe",
+            aux=str(aux),
+            p0=softness,
+            p1=1.0 if invert else 0.0,
+            p2=edge_glow,
+            c0=glow_color,
+        )
+
+    @classmethod
     def dip(cls, *, color: str = "#000000") -> Transition:
         return cls.stdlib("transition.dip", c0=color)
 
@@ -598,7 +619,8 @@ def compile_check(
 
     Pipes a minimal in-memory `.kerf` document to `kerf check -` without writing any files: a
     `Kernel` on a solid, or on a mesh where it is a surface shader (`op=surface`), a
-    `Transition` between two solids, or an `AudioKernel` on an audio track. A DSL string is
+    `Transition` between two solids, or an `AudioKernel` on an audio track; a track an `aux`
+    names is made, hidden and empty. A DSL string is
     checked as `kind` says: `fx`, `transition`, `surface`, or `audio`.
     Raises [`kerf.DocumentError`] with the exact byte offset and error message when the DSL fails to
     compile, or returns the `kerf check` JSON dict (`{"ok": True, ...}`) when valid.
@@ -609,14 +631,19 @@ def compile_check(
 
     proj = Project("_kernel_check")
     seq = proj.sequence("s1", rate=24, size=(64, 64))
+
+    def read_track() -> None:
+        # The track a kernel's `aux` names has to be there to be read; hidden, it draws nothing.
+        aux_track = target.params.get("aux")
+        if isinstance(aux_track, str) and aux_track.strip() and aux_track.strip() != "V1":
+            seq.track(aux_track.strip(), kind="video", enabled=False)
+
     if isinstance(target, Kernel) and target.params.get("op") == "surface":
         c1 = seq.mesh("c1", track="V1", at="0f", dur="24f")
         c1.fx(target)
     elif isinstance(target, Kernel):
         c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
-        aux_track = target.params.get("aux")
-        if isinstance(aux_track, str) and aux_track.strip() and aux_track.strip() != "V1":
-            seq.track(aux_track.strip(), kind="video", enabled=False)
+        read_track()
         c1.fx(target)
     elif isinstance(target, AudioKernel):
         seq.track("A1", kind="audio")
@@ -624,6 +651,7 @@ def compile_check(
     elif isinstance(target, Transition):
         c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
         c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#ffffff")
+        read_track()
         seq.transition(c1, c2, fx=target, dur="12f")
     elif isinstance(target, str):
         if kind == "fx":

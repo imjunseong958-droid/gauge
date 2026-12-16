@@ -380,7 +380,8 @@ pub fn kernel_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 }
 
 /// The bind group layout of an AOV optical kernel that reads `src`, `aux`, `aov_depth`,
-/// `aov_normal`, `aov_velocity`, and `aov_ids`, and writes a working picture through its uniforms.
+/// `aov_normal`, `aov_velocity`, and `aov_ids`, or of a transition that reads a `third` picture,
+/// and writes a working picture through its uniforms.
 pub fn aov_kernel_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("kerf-aov-kernel"),
@@ -402,6 +403,7 @@ pub fn aov_kernel_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             texture_entry(5),
             texture_entry(6),
             texture_entry(7),
+            texture_entry(8),
         ],
     })
 }
@@ -1869,8 +1871,9 @@ impl<'a> Frame<'a> {
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
 
-    /// Run `pipeline` of an 8-binding AOV kernel reading `src`, optional `aux`, and optional
-    /// 3D AOV textures (`depth`, `normal`, `velocity`, `ids`) into `dst`.
+    /// Run `pipeline` of a 9-binding AOV kernel reading `src`, optional `aux`, and `planes`
+    /// (the optional 3D AOV textures `depth`, `normal`, `velocity`, `ids`, then an optional
+    /// `third` picture, in the order of their bindings) into `dst`.
     pub fn dispatch_aov(
         &mut self,
         pipeline: &wgpu::ComputePipeline,
@@ -1881,16 +1884,11 @@ impl<'a> Frame<'a> {
             &wgpu::TextureView,
             Option<&wgpu::TextureView>,
         ),
-        aovs: (
-            Option<&wgpu::TextureView>,
-            Option<&wgpu::TextureView>,
-            Option<&wgpu::TextureView>,
-            Option<&wgpu::TextureView>,
-        ),
+        planes: [Option<&wgpu::TextureView>; 5],
         groups: (u32, u32),
     ) {
         let (src, dst, aux) = views;
-        let (depth, normal, velocity, ids) = aovs;
+        let [depth, normal, velocity, ids, third] = planes;
         let buffer = self
             .gpu
             .device
@@ -1946,6 +1944,12 @@ impl<'a> Frame<'a> {
                         binding: 7,
                         resource: wgpu::BindingResource::TextureView(
                             ids.unwrap_or(&self.gpu.dummy),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            third.unwrap_or(&self.gpu.dummy),
                         ),
                     },
                 ],

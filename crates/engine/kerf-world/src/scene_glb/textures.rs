@@ -178,6 +178,7 @@ fn eval_kernel_rgb(
         normal: None,
         velocity: None,
         ids: None,
+        third: None,
         uniforms: &uniforms,
     };
     let rgba = prog.eval_image(&ctx);

@@ -171,7 +171,7 @@ pub fn reference_compact(catalog: &Catalog) -> String {
         out,
         "\n## Unified programmable kernels (DSL guide: `observe(op=\"catalog\", help=\"kernel\")`)\n\
          - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface|lut`, `stdlib`, `code`, `aux`, `file`, `p0..p7`, `c0`, `c1`, `mix`. `map` reads optional external track `aux` (`sample(aux, uv)`) and 3D AOVs (`depth`, `normal`, `velocity`, `ids`); `surface` shades `gen=mesh@1`; `lut` applies `.cube`/`.3dl` `file` (`p0=1` linear).\n\
-         - `kernel.transition@1` (video): `stdlib=transition.dissolve`, `code`, `p0..p7`, `c0`, `c1` mixing `a`, `b`, and progress `u`."
+         - `kernel.transition@1` (video): `stdlib=transition.dissolve`, `code`, `aux`, `p0..p7`, `c0`, `c1` mixing `a`, `b`, and progress `u`; optional track `aux` is a third picture (`sample(aux, uv)`)."
     )
     .expect("writing to a String cannot fail");
 
@@ -300,7 +300,7 @@ pub fn reference(catalog: &Catalog) -> String {
 const UNIFIED_KERNELS: &str = "## Unified programmable kernels
 All visual effects and video transitions run through `kernel.fx@1` and `kernel.transition@1`:
 - `kernel.fx@1` provides the 8-operator basis via `op`: `map` (E-Graph-fused 2D Kernel DSL reading color, optional `aux` track, plus 3D `depth`, `normal`, `velocity`, `ids` AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `surface` (3D manifold DSL on `gen=mesh@1`), and `lut` (`.cube`/`.3dl` 3D LUT via `file`; `p0=1` linear).
-- `kernel.transition@1` mixes outgoing `a` and incoming `b` by progress `u` (0..1) using `stdlib` (default `transition.dissolve`) or inline `code`.";
+- `kernel.transition@1` mixes outgoing `a` and incoming `b` by progress `u` (0..1) using `stdlib` (default `transition.dissolve`) or inline `code`; an optional `aux=<track>` is a third picture, a map of where `b` comes in first (`transition.track_wipe`).";
 
 /// Secondary 3D physics, PBR material, and outline-border properties summarized on one line in
 /// [`reference_compact`] (full descriptions remain in [`reference`] and `look`).

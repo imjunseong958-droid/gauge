@@ -305,7 +305,6 @@ Only a camera's effects are given `depth`, `normal`, `velocity` and `ids`. On an
 
 ## Built-in functions
 - Math: `abs`, `sqrt`, `sin`, `cos`, `tan`, `exp`, `ln`/`log`, `log10`, `floor`, `fract`, `sign`, `min`, `max`, `pow`, `mod`, `atan2`, `hypot`, `step`, `clamp`, `mix`/`lerp`, `smoothstep`.
-- `pow(x, y)` holds its base at 0 and up, each lane of a vector alike: where `x < 0` it reads `x` as `0`, so `pow(x, 2.0)` is `0` there, not `x * x`. Square a signed value as `x * x`; for another power write `pow(abs(x), y)`, times `sign(x)` to keep its sign.
 - Vector: `dot`, `length`, `distance`, `normalize`, `cross`, `reflect`.
 - Color & noise: `luma(v3|v4)`, `rgb_to_hsv(v3)`, `hsv_to_rgb(v3)`, `lin_to_srgb(x)`, `srgb_to_lin(x)`, `hash21(vec2)` (`0..1` deterministic hash).
 

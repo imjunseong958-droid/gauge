@@ -76,8 +76,6 @@ cargo test -q -p kerf-layers
 
 ## Editor
 
-`apps/kerf-editor` and `apps/kerf-editor/crates/*` are members of the root Cargo workspace,
-so workspace-wide `cargo` commands cover them too (`-p kerf-editor` builds the desktop app).
 To launch, drive, or screenshot the editor in a real window, follow
 `.agents/skills/run-kerf-editor/SKILL.md`.
 
@@ -88,9 +86,3 @@ Find a person's home folder with `kerf_paths::home()`, their `~/.kerf` with
 folder with `kerf_paths::crash_dir()`, never by reading `HOME`: Windows sets none, so code
 that reads it finds nothing there. A font folder that each system places by its own rule
 may name `HOME` in its macOS and Linux branches.
-
-## Motion UI
-
-Before adding or changing UI animation in `apps/kerf-editor`, read
-`apps/kerf-editor/MOTION_UI.md`. Keep its scenes table current in the same change,
-and put new durations and distances in `theme::motion` (`apps/kerf-editor/crates/editor_ui/src/theme.rs`).

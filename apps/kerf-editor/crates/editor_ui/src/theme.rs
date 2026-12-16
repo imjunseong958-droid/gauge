@@ -381,8 +381,7 @@ pub mod height {
 
 // ---------------------------------------------------------------- motion
 
-/// What each scene takes; MOTION_UI.md says which is which. Durations in
-/// milliseconds, distances in points.
+/// What each scene takes. Durations in milliseconds, distances in points.
 pub mod motion {
     use std::time::Duration;
 

@@ -6,7 +6,7 @@
 //!   (`Detail` / `Primitive` / `Point` / `Vertex`) with groups, world AABB bounds, Merkle hash,
 //!   and `ManifoldReport` topological health for procedural `gen=mesh@1` clips at the playhead.
 //!
-//! Obeys `MOTION_UI.md` ("One room", neutral surface, Reduce Motion, `theme::motion`, Kit
+//! Obeys `editor_ui::motion` ("One room", neutral surface, Reduce Motion, `theme::motion`, Kit
 //! controls, Esc and click-outside dismiss via `Workspace::open_modal`).
 
 use editor_session::session::Session;

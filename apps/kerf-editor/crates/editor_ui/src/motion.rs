@@ -8,7 +8,37 @@
 //!
 //! [`Tween`] carries one animated value; a view samples it while rendering
 //! and asks for the next frame while it runs ([`Tween::sample`]). Fades and
-//! rises of whole elements use GPUI's `with_animation` with [`ease`].
+//! rises of whole elements use GPUI's `with_animation` with [`ease`]; its
+//! id stays the same for as long as the thing is the same thing, or the
+//! animation starts again every frame.
+//!
+//! What a new scene keeps to, which no one scene's code shows:
+//!
+//! - Things become the next thing. Nothing opens like a tab: what is on
+//!   screen turns into what comes next. Where nothing on screen becomes the
+//!   new thing, ask whether it should be a separate thing at all.
+//! - One room. The conversation and the stage share a surface with no line
+//!   between them: nothing opens beside the conversation, and no timeline
+//!   lies under the picture.
+//! - Never wait on a blank. If a picture is coming, something stands in for
+//!   it; decide what shows while anything slow happens.
+//! - Nothing moves the picture's colours. The room round the picture stays
+//!   neutral, and motion round it uses no colour taken from it.
+//! - Every scene works with no motion, and what repeats (a light, a
+//!   shimmer) holds still under Reduce Motion.
+//! - A duration, a stagger or a distance is a name in
+//!   [`crate::theme::motion`], never a number where the motion is.
+//!
+//! GPUI draws every frame on the GPU from what the views lay out, so a frame
+//! costs what is laid out, not its pixels. Ask for the next frame only while
+//! something moves: nothing holding still draws frames. One motion to a
+//! property: a new [`Tween::go`] takes over from where the last got to.
+//! Where many pieces move, paint them in one `canvas`, not an element each.
+//!
+//! Motion can only be judged in a real window, or from screenshots taken
+//! while it runs (`.agents/skills/run-kerf-editor`). Look at a scene in 16:9
+//! and in 9:16, from an empty project and from one with a cut, and with
+//! Reduce Motion on.
 
 use crate::theme::motion;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};

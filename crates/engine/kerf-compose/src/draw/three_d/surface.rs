@@ -15,16 +15,14 @@ use kerf_geom::dec::CotangentOperator;
 use kerf_geom::geo::{GeoError, GeoTable};
 use kerf_gpu::{Gpu, PointKernelSpec};
 use kerf_kernel::program::{
-    pack_geo_points, pack_surface_points, CompiledProgram, InputMask, ProgramUniforms,
-    SurfacePoint, MAX_COMPOSED_STAGES, SURFACE_WORKGROUP_SIZE,
+    pack_geo_points, pack_surface_points, CompiledProgram, InputMask, KernelDomain,
+    ProgramUniforms, SurfacePoint, MAX_COMPOSED_STAGES, SURFACE_WORKGROUP_SIZE,
 };
 use kerf_kernel::stdlib::{self, StdlibKernel, StdlibKind};
 use kerf_kernel::wrangle::{apply_wrangle_with_eval, WrangleTarget};
 use kerf_model::{Effect, Params, Time};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-
-const MAX_COMPILED_CACHE: usize = 256;
+use std::sync::Arc;
 
 /// Resolve the Surface-domain Kernel DSL source string and optional stdlib definition for
 /// `kernel.fx@1 op=surface`.
@@ -56,27 +54,11 @@ pub(in crate::draw) fn resolve_surface_source(
     Ok(("base_color".to_owned(), None))
 }
 
-/// Compile (or fetch from bounded cache) a single or fused multi-stage `KernelDomain::Surface`
-/// [`CompiledProgram`].
+/// Compile (or fetch from cache) a single or fused multi-stage surface [`CompiledProgram`].
 pub(in crate::draw) fn compile_surface_cached(
     sources: &[String],
 ) -> Result<Arc<CompiledProgram>, String> {
-    static CACHE: OnceLock<Mutex<HashMap<Vec<String>, Arc<CompiledProgram>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(hit) = guard.get(sources) {
-            return Ok(Arc::clone(hit));
-        }
-    }
-    let refs: Vec<&str> = sources.iter().map(String::as_str).collect();
-    let compiled = Arc::new(CompiledProgram::compose_surface(&refs).map_err(|e| e.to_string())?);
-    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= MAX_COMPILED_CACHE {
-        guard.clear();
-    }
-    guard.insert(sources.to_vec(), Arc::clone(&compiled));
-    Ok(compiled)
+    kernel::compile_cached_in(KernelDomain::Surface, sources)
 }
 
 /// True when `effects` contains at least one active `kernel.fx@1 op=surface` stage at `at`.

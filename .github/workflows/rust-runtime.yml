@@ -475,6 +475,11 @@ jobs:
   # What deny.toml holds the unified workspace's dependencies to: none with a
   # known vulnerability or a withdrawn release, each under a license it names,
   # all from crates.io.
+  #
+  # cargo-deny runs from its release binary, on the runner. Its own action
+  # builds a container for each run from an image on Docker Hub, so the job
+  # failed whenever Docker Hub turned the runner away, before one dependency
+  # was looked at. The command is the one that action ran.
   deny:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
@@ -482,10 +487,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Check the workspace's dependencies
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
         with:
-          arguments: --workspace
+          tool: cargo-deny@0.22
+      - name: Check the workspace's dependencies
+        run: cargo deny --log-level warn --manifest-path ./Cargo.toml --workspace check
 
   # The editor: part of the unified workspace, smoked on a virtual X server
   # (Xvfb + Mesa lavapipe) with kerfd beside it before running tests so the

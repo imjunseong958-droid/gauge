@@ -286,6 +286,12 @@ vec4(r, g, b, color.w)
 "#,
     },
     // ----------------------------------------------------------------- Binary Transitions
+    // Each is exactly `a` at `u = 0` and exactly `b` at `u = 1`, whatever the frame's shape and
+    // its parameters: the first frame of a transition is drawn at 0 and the frame after its last
+    // is `b` alone, so anything else comes or goes in one frame. One that moves a soft front
+    // across a field (a wipe's distance along its angle, an iris's radius, a burn's noise) runs
+    // the front from `s` before the field's least value on the frame to `s` past its greatest,
+    // `s` being half the band's width, so the band is off the frame at both ends.
     StdlibKernel {
         id: "transition.dissolve",
         kind: StdlibKind::Transition,
@@ -315,6 +321,7 @@ mix(cb, ca, m)
         kind: StdlibKind::Transition,
         summary: "Refractive concentric ripple transition from frame center (p0=frequency, p1=amplitude).",
         defaults: [22.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        // `r` is measured in `uv`, where a corner is `sqrt(0.5)` from the center on any frame.
         code: r#"
 let d = uv - vec2(0.5, 0.5);
 let r = length(d);
@@ -323,7 +330,9 @@ let wave = sin(r * max(p0, 1.0) - u * 10.0) * 0.025 * p1 * env;
 let dir = d / max(r, 1e-4);
 let ca = sample(a, uv + dir * wave);
 let cb = sample(b, uv - dir * wave);
-let m = smoothstep(u - 0.12, u + 0.12, r / 0.72);
+let s = 0.12 * 0.72;
+let front = mix(-s, sqrt(0.5) + s, u);
+let m = smoothstep(front - s, front + s, r);
 mix(cb, ca, m)
 "#,
     },
@@ -376,6 +385,8 @@ acc / 5.0
         kind: StdlibKind::Transition,
         summary: "Digital horizontal RGB block-tear transition (p0=bands, p1=displacement).",
         defaults: [20.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        // `hash21` is in `[0, 1)` and is 0 for the top row at `u = 0`, so a row takes `b` only
+        // where its hash is strictly below `u`: none at 0, all at 1.
         code: r#"
 let env = sin(u * pi);
 let row = floor(uv.y * max(p0, 2.0));
@@ -393,7 +404,7 @@ let cb = vec4(
     sample(b, vec2(uv.x + dx, uv.y)).z,
     sample(b, uv).w
 );
-let pick = step(h, u);
+let pick = 1.0 - step(u, h);
 mix(ca, cb, pick)
 "#,
     },
@@ -402,10 +413,13 @@ mix(ca, cb, pick)
         kind: StdlibKind::Transition,
         summary: "Soft circular iris reveal from center (p0=softness).",
         defaults: [0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        // The edge opens to the frame's own farthest corner, so a wide frame's corners open by
+        // the end and a tall frame's iris is not fully open long before it.
         code: r#"
-let r = length((uv - vec2(0.5, 0.5)) * vec2(size.x / max(size.y, 1.0), 1.0));
-let edge = u * 1.1;
+let aspect = vec2(size.x / max(size.y, 1.0), 1.0);
+let r = length((uv - vec2(0.5, 0.5)) * aspect);
 let s = max(p0, 0.005);
+let edge = mix(-s, length(aspect * 0.5) + s, u);
 let m = smoothstep(edge - s, edge + s, r);
 mix(sample(b, uv), sample(a, uv), m)
 "#,
@@ -415,15 +429,18 @@ mix(sample(b, uv), sample(a, uv), m)
         kind: StdlibKind::Transition,
         summary: "Glowing ember burn-through transition (p0=softness, c0=ember_color).",
         defaults: [0.16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        // The luma is held to 0..1 so the noise is too: footage brighter than 1 would otherwise
+        // lie past where the front ends, and never burn through.
         // The rim's offset is squared by multiplying: `pow` holds its base to 0 and up, so it
         // would make the rim 1 over everything behind the front.
         code: r#"
 let ca = sample(a, uv);
 let cb = sample(b, uv);
-let n = 0.5 * luma(ca.xyz) + 0.5 * hash21(floor(uv * 24.0));
+let n = 0.5 * clamp(luma(ca.xyz), 0.0, 1.0) + 0.5 * hash21(floor(uv * 24.0));
 let s = max(p0, 0.02);
-let m = smoothstep(u - s, u + s, n);
-let off = (n - u) / (s * 0.6);
+let front = mix(-s, 1.0 + s, u);
+let m = smoothstep(front - s, front + s, n);
+let off = (n - front) / (s * 0.6);
 let rim = exp(-(off * off)) * sin(u * pi);
 let base = mix(cb, ca, m);
 vec4(base.xyz + c0.xyz * (rim * 1.8), base.w)
@@ -539,12 +556,17 @@ if u < 0.5 {
         kind: StdlibKind::Transition,
         summary: "Angled soft linear wipe from a to b (p0=angle_deg, p1=softness).",
         defaults: [0.0, 0.04, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        // Along `dir` the frame reaches `0.5 * (|cos| + |sin|)` either side of its center: 0.5
+        // straight across or straight down, more at any other angle, where a corner lies
+        // farther out than the sides do.
         code: r#"
 let rad = p0 * (pi / 180.0);
 let dir = vec2(cos(rad), sin(rad));
-let proj = dot(uv - vec2(0.5, 0.5), dir) + 0.5;
+let proj = dot(uv - vec2(0.5, 0.5), dir);
+let reach = 0.5 * (abs(dir.x) + abs(dir.y));
 let s = max(p1, 0.002);
-let m = smoothstep(u - s, u + s, proj);
+let front = mix(-reach - s, reach + s, u);
+let m = smoothstep(front - s, front + s, proj);
 mix(sample(b, uv), sample(a, uv), m)
 "#,
     },

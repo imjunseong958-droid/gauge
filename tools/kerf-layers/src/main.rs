@@ -2,6 +2,7 @@
 //! brought to the tree ([`kerf_layers::lock`]).
 
 use kerf_layers::lock::{self, LOCK};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -28,12 +29,14 @@ fn main() -> ExitCode {
         _ => Err(USAGE.to_owned()),
     };
     match done {
+        // Whoever reads this may have stopped reading (`| head`): what was to be done is done
+        // by now, and saying it to no one is no failure.
         Ok(said) => {
-            println!("{said}");
+            let _ = writeln!(std::io::stdout(), "{said}");
             ExitCode::SUCCESS
         }
         Err(said) => {
-            eprintln!("{said}");
+            let _ = writeln!(std::io::stderr(), "{said}");
             ExitCode::FAILURE
         }
     }

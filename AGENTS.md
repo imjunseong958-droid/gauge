@@ -76,8 +76,6 @@ cargo test -q -p kerf-layers
 
 ## Editor
 
-`apps/kerf-editor` and `apps/kerf-editor/crates/*` are members of the root Cargo workspace,
-so workspace-wide `cargo` commands cover them too (`-p kerf-editor` builds the desktop app).
 To launch, drive, or screenshot the editor in a real window, follow
 `.agents/skills/run-kerf-editor/SKILL.md`.
 

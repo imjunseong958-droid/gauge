@@ -415,13 +415,16 @@ mix(sample(b, uv), sample(a, uv), m)
         kind: StdlibKind::Transition,
         summary: "Glowing ember burn-through transition (p0=softness, c0=ember_color).",
         defaults: [0.16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        // The rim's offset is squared by multiplying: `pow` holds its base to 0 and up, so it
+        // would make the rim 1 over everything behind the front.
         code: r#"
 let ca = sample(a, uv);
 let cb = sample(b, uv);
 let n = 0.5 * luma(ca.xyz) + 0.5 * hash21(floor(uv * 24.0));
 let s = max(p0, 0.02);
 let m = smoothstep(u - s, u + s, n);
-let rim = exp(-pow((n - u) / (s * 0.6), 2.0)) * sin(u * pi);
+let off = (n - u) / (s * 0.6);
+let rim = exp(-(off * off)) * sin(u * pi);
 let base = mix(cb, ca, m);
 vec4(base.xyz + c0.xyz * (rim * 1.8), base.w)
 "#,

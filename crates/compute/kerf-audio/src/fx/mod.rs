@@ -15,6 +15,8 @@ mod denoise;
 mod dynamics;
 mod echo;
 
+pub use biquad::KWeighting;
+
 use crate::curve::number;
 use crate::plugin::{process_fx_chunked, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES};
 use crate::spatial::{

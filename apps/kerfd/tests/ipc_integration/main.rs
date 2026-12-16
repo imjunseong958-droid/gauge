@@ -1315,6 +1315,37 @@ fn a_daemon_that_cannot_start_is_not_started_again_for_a_read() {
     assert_eq!(count, 2);
 }
 
+/// The kerfd a client starts in place of one that gave up has as long to become ready as the
+/// first had, not what the first left of it: here the first takes three of the five seconds
+/// to give up, and the second three to start.
+#[cfg(unix)]
+#[test]
+#[ignore = "slow e2e: kerfd started a second time is waited for afresh"]
+fn a_daemon_started_again_is_waited_for_as_long_as_the_first() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _project = Project::new("started-again");
+    let directory = _project.0.clone();
+    // Beside the project, so the kerfd that does start opens a folder with nothing else in it.
+    let _beside = Project::new("started-again-bin");
+    let starts = _beside.0.join("starts");
+    let binary = _beside.0.join("slow-kerfd");
+    fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\necho start >> '{starts}'\nsleep 3\n[ \"$(wc -l < '{starts}')\" -gt 1 ] || exit 1\nexec '{kerfd}' \"$@\"\n",
+            starts = starts.display(),
+            kerfd = env!("CARGO_BIN_EXE_kerfd"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let client = RuntimeClient::connect_or_spawn(&directory, Some(&binary)).unwrap();
+    let state = client.get_state();
+    assert_eq!(state.unwrap().revision, 0);
+    assert_eq!(fs::read_to_string(&starts).unwrap().lines().count(), 2);
+}
+
 /// A client tells refusals apart by their code, so the code it reads has to be the one kerfd
 /// wrote, whatever build either is.
 #[test]

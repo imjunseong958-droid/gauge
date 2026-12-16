@@ -1987,11 +1987,10 @@ impl File<'_> {
         target_names: &[String],
         out: &mut Read,
     ) -> Result<(), String> {
-        let mode = primitive.mode.unwrap_or(4);
-        if !matches!(mode, 4..=6) {
+        let Some(triangles) = primitive.triangles() else {
             // Points and lines have no sides.
             return Ok(());
-        }
+        };
         let attributes = &primitive.attributes;
         let Some(position) = attributes.position else {
             return Ok(());
@@ -2010,25 +2009,7 @@ impl File<'_> {
         if indices.iter().any(|index| *index as usize >= points.len()) {
             return Err("an index is past its points".into());
         }
-        let corners: Vec<[u32; 3]> = match mode {
-            4 => indices.as_chunks::<3>().0.to_vec(),
-            5 => indices
-                .windows(3)
-                .enumerate()
-                .map(|(i, three)| {
-                    if i & 1 == 1 {
-                        [three[0], three[2], three[1]]
-                    } else {
-                        [three[0], three[1], three[2]]
-                    }
-                })
-                .collect(),
-            _ => indices
-                .windows(2)
-                .skip(1)
-                .map(|pair| [indices[0], pair[0], pair[1]])
-                .collect(),
-        };
+        let corners = triangles.of(&indices);
         // Which bones move each corner, and how much each: the first four it names.
         let bones: Option<Vec<Bones>> = match (skin, attributes.joints, attributes.weights) {
             (Some(_), Some(joints), Some(weights)) => {

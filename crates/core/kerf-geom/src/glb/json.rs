@@ -306,6 +306,56 @@ pub struct Primitive {
     pub targets: Vec<Morph>,
 }
 
+impl Primitive {
+    /// How its corners make triangles, where they make any: points and lines make none.
+    pub fn triangles(&self) -> Option<Triangles> {
+        match self.mode.unwrap_or(4) {
+            4 => Some(Triangles::List),
+            5 => Some(Triangles::Strip),
+            6 => Some(Triangles::Fan),
+            _ => None,
+        }
+    }
+}
+
+/// How a primitive's corners make triangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Triangles {
+    /// Three at a time.
+    List,
+    /// Each with the two before it, every other one's last two the other way round, so
+    /// that all face as the first does.
+    Strip,
+    /// The first with each two that follow one another.
+    Fan,
+}
+
+impl Triangles {
+    /// The triangles `corners` make, in the order a primitive names them: corners too few
+    /// for one more make none.
+    pub fn of(self, corners: &[u32]) -> Vec<[u32; 3]> {
+        match self {
+            Self::List => corners.as_chunks::<3>().0.to_vec(),
+            Self::Strip => corners
+                .windows(3)
+                .enumerate()
+                .map(|(at, three)| {
+                    if at & 1 == 1 {
+                        [three[0], three[2], three[1]]
+                    } else {
+                        [three[0], three[1], three[2]]
+                    }
+                })
+                .collect(),
+            Self::Fan => corners
+                .windows(2)
+                .skip(1)
+                .map(|pair| [corners[0], pair[0], pair[1]])
+                .collect(),
+        }
+    }
+}
+
 /// What a primitive's corners have, each in the accessor named.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]

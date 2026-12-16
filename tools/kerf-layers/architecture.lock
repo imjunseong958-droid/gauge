@@ -1263,7 +1263,7 @@ module crates/engine/kerf-compose/src/draw/share.rs
 module crates/engine/kerf-compose/src/draw/spare.rs
 module crates/engine/kerf-compose/src/draw/stack.rs lines=956
 module crates/engine/kerf-compose/src/draw/three_d.rs lines=3304
-module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2631
+module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2612
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4447

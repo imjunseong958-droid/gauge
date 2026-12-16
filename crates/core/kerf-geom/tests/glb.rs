@@ -2,7 +2,7 @@
 //! accessors that do not read, each refused with why and none read by a length it does not
 //! have.
 
-use kerf_geom::glb::json::{Bound, Document, Named};
+use kerf_geom::glb::json::{Bound, Document, Named, Triangles};
 use kerf_geom::glb::{self, Component, Elements, Error, Glb};
 use proptest::prelude::*;
 use serde_json::json;
@@ -392,6 +392,51 @@ fn a_scene_shows_the_nodes_it_names_and_all_under_them() {
         "nodes": [{"children": [1]}, {"children": [0]}],
     }));
     assert!(ring.shown(&ring.parents()).len() <= 4);
+}
+
+#[test]
+fn a_primitives_corners_make_the_triangles_its_mode_says() {
+    let primitive = |mode: serde_json::Value| {
+        let file = json!({"meshes": [{"primitives": [{"mode": mode}]}]});
+        Document::of(&file).meshes[0].primitives[0].triangles()
+    };
+    assert_eq!(primitive(json!(null)), Some(Triangles::List));
+    assert_eq!(primitive(json!("5")), Some(Triangles::List));
+    assert_eq!(primitive(json!(4)), Some(Triangles::List));
+    assert_eq!(primitive(json!(5)), Some(Triangles::Strip));
+    assert_eq!(primitive(json!(6)), Some(Triangles::Fan));
+    // Points, lines, a loop and a strip of them, and what glTF has no name for.
+    for mode in [0, 1, 2, 3, 7, u64::MAX] {
+        assert_eq!(primitive(json!(mode)), None, "mode {mode}");
+    }
+
+    let corners = [7, 8, 9, 10, 11, 12, 13];
+    assert_eq!(Triangles::List.of(&corners), [[7, 8, 9], [10, 11, 12]]);
+    // glTF 2.0 §3.7.2.1: every other triangle of a strip names its last two the other way.
+    assert_eq!(
+        Triangles::Strip.of(&corners),
+        [
+            [7, 8, 9],
+            [8, 10, 9],
+            [9, 10, 11],
+            [10, 12, 11],
+            [11, 12, 13]
+        ]
+    );
+    assert_eq!(
+        Triangles::Fan.of(&corners),
+        [[7, 8, 9], [7, 9, 10], [7, 10, 11], [7, 11, 12], [7, 12, 13]]
+    );
+    for triangles in [Triangles::List, Triangles::Strip, Triangles::Fan] {
+        for few in 0..3 {
+            assert_eq!(
+                triangles.of(&corners[..few]),
+                [[0u32; 3]; 0],
+                "{triangles:?}"
+            );
+        }
+        assert_eq!(triangles.of(&corners[..3]), [[7, 8, 9]], "{triangles:?}");
+    }
 }
 
 /// A file's buffers, in order.

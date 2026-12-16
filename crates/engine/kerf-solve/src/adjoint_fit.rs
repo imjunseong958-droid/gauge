@@ -1801,7 +1801,17 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
     for (mesh_idx, world_m, node_skin) in mesh_instances {
+        // A place that mirrors (glTF 2.0 §3.7.4) turns each triangle to face the other way:
+        // its last two corners change places, and it faces as the file made it.
+        let mirrored = kerf_geom::Mat4::from_col_major_f64(world_m)
+            .to_affine3()
+            .determinant()
+            < 0.0;
         for prim in &doc.meshes[mesh_idx].primitives {
+            // Points and lines have no sides: nothing of theirs is read.
+            let Some(triangles) = prim.triangles() else {
+                continue;
+            };
             let Some(pos_idx) = prim.attributes.position.filter(|named| named.0.is_some()) else {
                 continue;
             };
@@ -1855,7 +1865,10 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 let wz = world_m[2] * x + world_m[6] * y + world_m[10] * z + world_m[14];
                 positions.push([wx as f32, wy as f32, wz as f32]);
             }
-            if let Some(ind_idx) = prim.indices.filter(|named| named.0.is_some()) {
+            // The corners in the order the primitive names them, or else as they come.
+            let named: Vec<u32> = if let Some(ind_idx) =
+                prim.indices.filter(|named| named.0.is_some())
+            {
                 // One whole number after another, whatever the accessor's type says; of any
                 // other kind, none.
                 let (accessor, idata, istride) =
@@ -1877,15 +1890,16 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 if flat.iter().any(|&index| index as usize >= pcount) {
                     return Err(EngineError::msg("GLB: an index is past its points"));
                 }
-                for tri in flat.as_chunks::<3>().0 {
-                    indices.push([base + tri[0], base + tri[1], base + tri[2]]);
-                }
+                flat
             } else {
-                for i in (0..pcount).step_by(3) {
-                    if i + 2 < pcount {
-                        indices.push([base + i as u32, base + i as u32 + 1, base + i as u32 + 2]);
-                    }
-                }
+                (0..pcount as u32).collect()
+            };
+            for [first, second, third] in triangles.of(&named) {
+                indices.push(if mirrored {
+                    [base + first, base + third, base + second]
+                } else {
+                    [base + first, base + second, base + third]
+                });
             }
         }
     }
@@ -4154,6 +4168,234 @@ mod tests {
             ),
             "{:?}",
             down[3]
+        );
+    }
+
+    /// Five corners that zigzag up the plane of x and y, each triangle of their strip facing
+    /// +z, with their indices in order (accessor 1) and those of a fan of the first four
+    /// (accessor 2), in a `.glb` of these primitives and nodes.
+    fn zigzag_glb(primitives: Value, nodes: Value) -> Vec<u8> {
+        let corners = [
+            [0.0f32, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 1.0],
+            [0.0, 2.0],
+        ];
+        let mut bin: Vec<u8> = corners
+            .iter()
+            .flat_map(|[x, y]| [*x, *y, 0.0])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        for index in [0u16, 1, 2, 3, 4, 0, 0, 1, 3, 2] {
+            bin.extend(index.to_le_bytes());
+        }
+        let mut gltf = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "meshes": [{"primitives": primitives}],
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteLength": 60},
+                {"buffer": 0, "byteOffset": 60, "byteLength": 10},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 8},
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 5, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5123, "count": 5, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5123, "count": 4, "type": "SCALAR"},
+            ],
+        });
+        if !nodes.is_null() {
+            gltf["nodes"] = nodes;
+        }
+        kerf_geom::glb::write(gltf.to_string().as_bytes(), &bin)
+    }
+
+    /// A primitive's corners make the triangles its `mode` says: a list, a strip or a fan,
+    /// by its indices or, with none, as its corners come. Points and lines make none, and
+    /// nothing of theirs is read. (Every primitive was once read as a list: a strip of
+    /// three triangles as one, and a line as a triangle.)
+    #[test]
+    fn a_glb_is_read_by_what_its_primitives_say_their_corners_make() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("modes.glb");
+        let read = |primitives: Value| {
+            std::fs::write(&path, zigzag_glb(primitives, Value::Null)).unwrap();
+            read_glb_geometry(&path).map_err(|error| error.to_string())
+        };
+        let corners = serde_json::json!({"POSITION": 0});
+        let strip = [[0, 1, 2], [1, 3, 2], [2, 3, 4]];
+        let fan = [[0, 1, 2], [0, 2, 3], [0, 3, 4]];
+        let quad = [[0, 1, 3], [0, 3, 2]];
+        let list = [[0, 1, 2]];
+        for (what, primitive, want, faces_one_way) in [
+            (
+                "a strip by its indices",
+                serde_json::json!({"attributes": corners, "indices": 1, "mode": 5}),
+                &strip[..],
+                true,
+            ),
+            (
+                "a strip as its corners come",
+                serde_json::json!({"attributes": corners, "mode": 5}),
+                &strip[..],
+                true,
+            ),
+            (
+                "a fan by its indices",
+                serde_json::json!({"attributes": corners, "indices": 2, "mode": 6}),
+                &quad[..],
+                true,
+            ),
+            (
+                "a fan as its corners come",
+                serde_json::json!({"attributes": corners, "mode": 6}),
+                &fan[..],
+                false,
+            ),
+            (
+                "a list said to be one",
+                serde_json::json!({"attributes": corners, "indices": 1, "mode": 4}),
+                &list[..],
+                true,
+            ),
+            (
+                "a list not said to be one",
+                serde_json::json!({"attributes": corners}),
+                &list[..],
+                true,
+            ),
+        ] {
+            let (points, triangles) = read(serde_json::json!([primitive])).expect(what);
+            assert_eq!(points.len(), 5, "{what}");
+            assert_eq!(triangles, want, "{what}");
+            // Each faces +z, where the corners were laid for it: a fan of the zigzag folds.
+            if !faces_one_way {
+                continue;
+            }
+            for [a, b, c] in triangles
+                .iter()
+                .map(|three| three.map(|at| points[at as usize]))
+            {
+                let across = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                assert!(across > 0.0, "{what}: {a:?} {b:?} {c:?}");
+            }
+        }
+        // A second primitive's corners are numbered after the first's.
+        let (points, triangles) = read(serde_json::json!([
+            {"attributes": corners, "mode": 5},
+            {"attributes": corners, "indices": 2, "mode": 6},
+        ]))
+        .unwrap();
+        assert_eq!(points.len(), 10);
+        assert_eq!(triangles[..3], strip);
+        assert_eq!(triangles[3..], [[5, 6, 8], [5, 8, 7]]);
+        // Points, lines, a loop and a strip of them, and what glTF has no name for.
+        for mode in [0, 1, 2, 3, 7] {
+            let no_sides = serde_json::json!({"attributes": corners, "indices": 1, "mode": mode});
+            assert_eq!(
+                read(serde_json::json!([no_sides])),
+                Err("GLB contained no readable triangle primitives".to_owned()),
+                "mode {mode} alone"
+            );
+            let (points, triangles) =
+                read(serde_json::json!([no_sides, {"attributes": corners}, no_sides]))
+                    .unwrap_or_else(|why| panic!("mode {mode} beside a list: {why}"));
+            assert_eq!(
+                (points.len(), &triangles[..]),
+                (5, &list[..]),
+                "mode {mode}"
+            );
+        }
+    }
+
+    /// A node that mirrors its mesh (glTF 2.0 §3.7.4) turns its triangles over, and they are
+    /// read turned back, each facing as the file made it: the way its own +z goes under the
+    /// node. (They were once read as they were named, facing inward.)
+    #[test]
+    fn a_glb_mirrored_by_its_node_faces_as_the_file_made_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("mirrored.glb");
+        let strip = serde_json::json!([{"attributes": {"POSITION": 0}, "mode": 5}]);
+        let read = |nodes: Value| {
+            std::fs::write(&path, zigzag_glb(strip.clone(), nodes)).unwrap();
+            read_glb_geometry(&path).unwrap()
+        };
+        let as_named = [[0, 1, 2], [1, 3, 2], [2, 3, 4]];
+        let turned_back = as_named.map(|[a, b, c]| [a, c, b]);
+        let z_mirror = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1];
+        // Each with which way a face that looked along +z looks under it.
+        for (what, nodes, mirrored, faces) in [
+            ("no node", Value::Null, false, 1.0),
+            (
+                "a node that sizes it",
+                serde_json::json!([{"mesh": 0, "scale": [2.0, 3.0, 4.0]}]),
+                false,
+                1.0,
+            ),
+            (
+                "a node that turns it half round x",
+                serde_json::json!([{"mesh": 0, "rotation": [1.0, 0.0, 0.0, 0.0]}]),
+                false,
+                -1.0,
+            ),
+            (
+                "a node that mirrors it across x",
+                serde_json::json!([{"mesh": 0, "scale": [-1.0, 1.0, 1.0]}]),
+                true,
+                1.0,
+            ),
+            (
+                "a matrix that mirrors it across z",
+                serde_json::json!([{"mesh": 0, "matrix": z_mirror}]),
+                true,
+                -1.0,
+            ),
+            (
+                "a node under one that mirrors",
+                serde_json::json!([
+                    {"mesh": 0, "translation": [1.0, 0.0, 0.0]},
+                    {"scale": [1.0, -1.0, 1.0], "children": [0]},
+                ]),
+                true,
+                1.0,
+            ),
+            (
+                "a node that mirrors under one that mirrors",
+                serde_json::json!([
+                    {"mesh": 0, "scale": [-1.0, 1.0, 1.0]},
+                    {"scale": [1.0, -1.0, 1.0], "children": [0]},
+                ]),
+                false,
+                1.0,
+            ),
+            (
+                "a node that mirrors across all three",
+                serde_json::json!([{"mesh": 0, "scale": [-1.0, -1.0, -1.0]}]),
+                true,
+                -1.0,
+            ),
+        ] {
+            let (points, triangles) = read(nodes);
+            let want = if mirrored { turned_back } else { as_named };
+            assert_eq!(triangles, want, "{what}");
+            for [a, b, c] in triangles
+                .iter()
+                .map(|three| three.map(|at| points[at as usize]))
+            {
+                let across = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                assert!(across * faces > 0.0, "{what}: {a:?} {b:?} {c:?}");
+            }
+        }
+        // One mesh under two nodes is turned back under the one that mirrors it alone.
+        let (_, triangles) = read(serde_json::json!([
+            {"mesh": 0},
+            {"mesh": 0, "scale": [1.0, 1.0, -1.0]},
+        ]));
+        assert_eq!(triangles[..3], as_named);
+        assert_eq!(
+            triangles[3..],
+            turned_back.map(|three| three.map(|at| at + 5))
         );
     }
 }

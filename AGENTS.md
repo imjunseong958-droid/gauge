@@ -1,16 +1,7 @@
-<!-- BEGIN lim_agent [theory]: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
-## Verification
+<!-- BEGIN lim_agent: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
+## Code
 
-1. Verify the changed behavior once through the lightest path that exercises it (targeted unit/in-process test, direct function/handler call, or a quick CLI run). Do not boot full stacks, servers, databases, or browsers for routine changes; reserve end-to-end checks for tasks that specifically touch that layer.
-2. Keep test runs fast: while iterating, run only the narrow, fast tests directly affected, and do not re-run tests after every small edit. Skip slow E2E, browser, and heavy integration suites locally unless the task specifically edits them—let CI run E2E, the full suite, build, and linter (without CI, run the fast suite once at the end).
-3. Never weaken a check to get a pass: no changing tests, snapshots, golden files, lint settings, or CI config, and no rerunning, skipping, or loosening a flaky test. Change a test or regenerate a snapshot only when the task changes the behavior it checks, and list those files in your reply or PR. If a check still fails after 3 fix attempts, stop and report what fails, what you tried, and your best guess why.
-
-## Tests
-
-1. Add a test only for behavior the task adds or changes, or to reproduce a bug you fixed. Not for coverage or to show work. Prefer fast in-process tests at the module or handler boundary and extend existing test files; do not add slow E2E, browser, or full-stack tests unless the task specifically requires one.
-2. A test states what the task asked so breaking that behavior makes it fail. No tests that mirror the implementation or check only mocks, getters, constructors, or the framework.
-3. One-off checks are scratch commands, deleted afterwards, not tests.
-4. Where a property exists (round-trip, old versus new output, an invariant that must never break), check the property instead of adding examples.
+1. Before adding a new module, subsystem, helper, or abstraction, search the repo for one that already does the job and extend it. If you still add a new one, say in the PR what already exists and why it does not fit.
 
 ## Docs
 
@@ -20,9 +11,10 @@
 
 ## Git
 
-1. Never push directly to the default branch. Branch from the latest default branch for independent work, from an open PR branch for stacked (dependent) work, or reuse the existing branch when continuing a PR. Do not wait on an open PR before starting the next branch.
+1. Never push directly to the default branch. Branch from the latest default branch for independent work, from an open PR branch for stacked (dependent) work, or reuse the existing branch when continuing a PR. Do not wait for an open PR to merge before starting the next branch.
 2. Never discard uncommitted work. Commit only the task's changes. Ask before force-pushing.
-3. When opening or updating a PR, keep the description short: what changed, what you ran to verify it and what you saw, what you did not check and why, and any tests or config you changed.
+3. When the task's changes are ready, push and open a PR, or update the one already open. Keep the description short: what changed, what you checked and what you saw, what you did not check and why, and any check you changed (a test, a lint or architecture rule, CI config).
+4. The PR's checks and reviewers decide whether the work is done. Read the CI results and review comments, fix what they call for on the same branch, and push again. Fix the code, not the check: change a test, a lint or architecture rule, or CI config only when the task itself changes what it checks. Once the checks pass and no review comment is left unanswered, stop: leave the PR open for a human to merge.
 
 ## Theory and open problems
 

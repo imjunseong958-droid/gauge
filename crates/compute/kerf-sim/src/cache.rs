@@ -1338,45 +1338,65 @@ impl MultiphysicsTimeline {
         &self.arena
     }
 
-    /// Look up an existing shared [`MultiphysicsTimeline`] by Merkle `digest` or construct and
-    /// cache one. Bounded LRU-style eviction keeps resident memory bounded while allowing
-    /// compositor scrubbing, `.kpb2` cue passes, Foley, and 4D acoustics to share one simulation.
+    /// The shared [`MultiphysicsTimeline`] of a sequence's world, by its content `digest`, built
+    /// the first time it is asked for. The sixteen asked for most lately are kept, so compositor
+    /// scrubbing, `.kpb2` cue passes, Foley, 4D acoustics and the director read one simulation.
     pub fn shared_or_insert<F>(digest: u64, build: F) -> Arc<std::sync::Mutex<MultiphysicsTimeline>>
     where
         F: FnOnce() -> MultiphysicsTimeline,
     {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
+        static SEQUENCES: SharedTimelines = SharedTimelines::holding(16);
+        SEQUENCES.shared_or_insert(digest, build)
+    }
 
-        const MAX_SHARED_TIMELINES: usize = 16;
-        struct SharedCache {
-            entries: HashMap<u64, Arc<Mutex<MultiphysicsTimeline>>>,
-            order: VecDeque<u64>,
+    /// The same for a world that belongs to no sequence, such as one particle field. These are
+    /// kept apart from the sequences' worlds: a field whose parameters are keyed is a new world
+    /// each frame, and must not push out a world that every frame of a sequence reads.
+    pub fn shared_field_or_insert<F>(
+        digest: u64,
+        build: F,
+    ) -> Arc<std::sync::Mutex<MultiphysicsTimeline>>
+    where
+        F: FnOnce() -> MultiphysicsTimeline,
+    {
+        static FIELDS: SharedTimelines = SharedTimelines::holding(8);
+        FIELDS.shared_or_insert(digest, build)
+    }
+}
+
+/// The timelines asked for most lately, by digest, the one asked for longest ago first.
+struct SharedTimelines {
+    most: usize,
+    kept: std::sync::Mutex<VecDeque<(u64, Arc<std::sync::Mutex<MultiphysicsTimeline>>)>>,
+}
+
+impl SharedTimelines {
+    const fn holding(most: usize) -> Self {
+        Self {
+            most,
+            kept: std::sync::Mutex::new(VecDeque::new()),
         }
-        static CACHE: OnceLock<Mutex<SharedCache>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| {
-            Mutex::new(SharedCache {
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-            })
-        });
-        let mut guard = cache
+    }
+
+    fn shared_or_insert(
+        &self,
+        digest: u64,
+        build: impl FnOnce() -> MultiphysicsTimeline,
+    ) -> Arc<std::sync::Mutex<MultiphysicsTimeline>> {
+        let mut kept = self
+            .kept
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.entries.get(&digest) {
-            return Arc::clone(existing);
+        let timeline = match kept.iter().position(|(held, _)| *held == digest) {
+            Some(at) => kept.remove(at).map(|(_, timeline)| timeline),
+            None => None,
         }
-        let created = Arc::new(Mutex::new(build()));
-        while guard.entries.len() >= MAX_SHARED_TIMELINES {
-            if let Some(evict) = guard.order.pop_front() {
-                guard.entries.remove(&evict);
-            } else {
-                break;
-            }
+        .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(build())));
+        while kept.len() >= self.most {
+            kept.pop_front();
         }
-        guard.entries.insert(digest, Arc::clone(&created));
-        guard.order.push_back(digest);
-        created
+        kept.push_back((digest, Arc::clone(&timeline)));
+        timeline
     }
 }
 

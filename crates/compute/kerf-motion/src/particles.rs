@@ -5,15 +5,12 @@
 use kerf_draw::Image;
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
-use kerf_sim::{ParticleFieldSpec, WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS};
-use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use kerf_sim::{MultiphysicsTimeline, ParticleFieldSpec, WorldSpec, DEFAULT_STEP_FLICKS};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::PoisonError;
 
 /// The most particles alive at once in closed-form mode.
 const MOST_ALIVE: f64 = 100_000.0;
-
-/// Maximum distinct simulated particle fields kept cached in memory.
-const MAX_CACHED_FIELDS: usize = 8;
 
 /// What an emitter does, in pixels and seconds.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,55 +49,49 @@ pub struct Emitter {
     pub seed: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SimCacheKey {
-    rate: u64,
-    life: u64,
-    velocity: u64,
-    vary: u64,
-    direction: u64,
-    spread: u64,
-    gravity: u64,
-    drag: u64,
-    bounce: u64,
-    floor_y: Option<u64>,
-    turbulence: u64,
-    turbulence_scale: u64,
-    origin: [u64; 2],
-    area: [u64; 2],
-    seed: u64,
-}
-
-impl SimCacheKey {
-    fn from_spec(spec: &ParticleFieldSpec) -> Self {
-        Self {
-            rate: spec.rate.to_bits(),
-            life: spec.life.to_bits(),
-            velocity: spec.velocity.to_bits(),
-            vary: spec.vary.to_bits(),
-            direction: spec.direction_deg.to_bits(),
-            spread: spec.spread_deg.to_bits(),
-            gravity: spec.gravity.to_bits(),
-            drag: spec.drag.to_bits(),
-            bounce: spec.bounce.to_bits(),
-            floor_y: spec.floor_y.map(f64::to_bits),
-            turbulence: spec.turbulence.to_bits(),
-            turbulence_scale: spec.turbulence_scale.to_bits(),
-            origin: [spec.origin[0].to_bits(), spec.origin[1].to_bits()],
-            area: [spec.area[0].to_bits(), spec.area[1].to_bits()],
-            seed: spec.seed,
-        }
+/// The name a simulated field's world is shared by: everything the field is made from. Every
+/// part is named, so a part added to [`ParticleFieldSpec`] has to be said here too.
+fn field_digest(spec: &ParticleFieldSpec) -> u64 {
+    let ParticleFieldSpec {
+        rate,
+        life,
+        velocity,
+        vary,
+        direction_deg,
+        spread_deg,
+        gravity,
+        drag,
+        bounce,
+        floor_y,
+        turbulence,
+        turbulence_scale,
+        origin,
+        area,
+        seed,
+    } = *spec;
+    let mut hash = DefaultHasher::new();
+    for part in [
+        rate,
+        life,
+        velocity,
+        vary,
+        direction_deg,
+        spread_deg,
+        gravity,
+        drag,
+        bounce,
+        turbulence,
+        turbulence_scale,
+        origin[0],
+        origin[1],
+        area[0],
+        area[1],
+    ] {
+        part.to_bits().hash(&mut hash);
     }
-}
-
-struct CachedTimeline {
-    key: SimCacheKey,
-    timeline: WorldTimeline,
-}
-
-fn sim_cache() -> &'static Mutex<VecDeque<CachedTimeline>> {
-    static CACHE: OnceLock<Mutex<VecDeque<CachedTimeline>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_FIELDS)))
+    floor_y.map(f64::to_bits).hash(&mut hash);
+    seed.hash(&mut hash);
+    hash.finish()
 }
 
 /// A number from 0 to 1 that stands for `index` of what is drawn of particle `id`.
@@ -250,43 +241,23 @@ impl Emitter {
         if self.rate <= 0.0 || self.life <= 0.0 || time.flicks() < 0 {
             return None;
         }
-        let pf = self.particle_field_spec();
-        let key = SimCacheKey::from_spec(&pf);
-        let state = if let Ok(mut cache) = sim_cache().lock() {
-            if let Some(pos) = cache.iter().position(|entry| entry.key == key) {
-                let mut entry = cache.remove(pos).expect("index in bounds");
-                let state = entry.timeline.state_at(time);
-                cache.push_back(entry);
-                state
-            } else {
-                let spec = WorldSpec {
-                    gravity: [0.0, self.gravity, 0.0],
-                    substeps: 2,
-                    step_flicks: DEFAULT_STEP_FLICKS,
-                    bodies: Vec::new(),
-                    constraints: Vec::new(),
-                    particles: Some(pf),
-                };
-                let mut timeline = WorldTimeline::new(spec, 12, 128);
-                let state = timeline.state_at(time);
-                if cache.len() >= MAX_CACHED_FIELDS {
-                    cache.pop_front();
-                }
-                cache.push_back(CachedTimeline { key, timeline });
-                state
-            }
-        } else {
+        let field = self.particle_field_spec();
+        let digest = field_digest(&field);
+        let shared = MultiphysicsTimeline::shared_field_or_insert(digest, || {
             let spec = WorldSpec {
                 gravity: [0.0, self.gravity, 0.0],
                 substeps: 2,
                 step_flicks: DEFAULT_STEP_FLICKS,
                 bodies: Vec::new(),
                 constraints: Vec::new(),
-                particles: Some(pf),
+                particles: Some(field),
             };
-            let mut timeline = WorldTimeline::new(spec, 12, 32);
-            timeline.state_at(time)
-        };
+            MultiphysicsTimeline::new(digest).with_rigid(spec, 12, 128)
+        });
+        let state = shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rigid_state_warped(time, None)?;
         Some(
             state
                 .particles

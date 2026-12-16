@@ -431,7 +431,13 @@ fn tracking_camera_keeps_dynamic_body_centered_through_kerf_camera() {
         .collect();
 
     // Instant lock (smoothing = 1.0) must project target right onto screen center (960, 540).
-    let locked = plan_tracking_camera(&mut timeline, 0, [0.0, -0.2, -2.5], &times, 1.0);
+    let locked = plan_tracking_camera(
+        |at| Some(timeline.state_at(at)),
+        0,
+        [0.0, -0.2, -2.5],
+        &times,
+        1.0,
+    );
     assert_eq!(locked.len(), times.len());
     let focal = 540.0 / (45.0_f64.to_radians() / 2.0).tan();
     for (&t, pose) in times.iter().zip(&locked) {
@@ -446,7 +452,13 @@ fn tracking_camera_keeps_dynamic_body_centered_through_kerf_camera() {
     }
 
     // Smooth tracking (smoothing = 0.25) keeps poses unit-length and reduces step-to-step deltas.
-    let smooth = plan_tracking_camera(&mut timeline, 0, [0.0, -0.2, -2.5], &times, 0.25);
+    let smooth = plan_tracking_camera(
+        |at| Some(timeline.state_at(at)),
+        0,
+        [0.0, -0.2, -2.5],
+        &times,
+        0.25,
+    );
     let step_motion = |poses: &[Se3]| -> f64 {
         poses
             .windows(2)

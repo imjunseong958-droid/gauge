@@ -13,7 +13,7 @@ use kerf_geom::lie::Se3;
 use kerf_model::{Clip, Content, Physics, Project, Sequence, Time, TimeWarp, TrackKind};
 use kerf_sim::{
     plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, solve_stl_velocity,
-    ActorTrack, CbfConfig, StlFormula, StlPredicate, StlSolveConfig, TrajectoryGoal, WorldTimeline,
+    ActorTrack, CbfConfig, StlFormula, StlPredicate, StlSolveConfig, TrajectoryGoal,
 };
 use serde_json::{json, Value};
 
@@ -380,8 +380,19 @@ fn plan_camera(
     }
     let times: Vec<Time> = frames.iter().map(|&f| seq.rate.time_of(f)).collect();
 
-    let mut timeline = WorldTimeline::new(world.spec.clone(), 12, 128);
-    let poses = plan_tracking_camera(&mut timeline, body_idx, offset, &times, smoothing);
+    let poses = {
+        let shared = world.timeline();
+        let mut timeline = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        plan_tracking_camera(
+            |at| timeline.rigid_state_warped(at, None),
+            body_idx,
+            offset,
+            &times,
+            smoothing,
+        )
+    };
 
     let (w_f, h_f) = (
         f64::from(world.size.0.max(1)),

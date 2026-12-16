@@ -109,6 +109,14 @@ impl SequenceWorldSpec {
             .find(|(id, _)| id.as_str() == clip_id)
             .map(|(_, &idx)| idx)
     }
+
+    /// The one simulation of this world that its readers share: its sound, the room it sounds in,
+    /// and the director that plans a camera after one of its bodies.
+    pub fn timeline(&self) -> Arc<std::sync::Mutex<MultiphysicsTimeline>> {
+        MultiphysicsTimeline::shared_or_insert(self.digest, || {
+            MultiphysicsTimeline::new(self.digest).with_rigid(self.spec.clone(), 12, 64)
+        })
+    }
 }
 
 /// A cloth whose clip moves: the cloth is simulated in the space the clip had when it spawned,
@@ -1401,9 +1409,7 @@ pub fn extract_sequence_foley_events(
     if duration.flicks() <= 0 || world.dynamic_clips.is_empty() {
         return Vec::new();
     }
-    let shared = MultiphysicsTimeline::shared_or_insert(world.digest, || {
-        MultiphysicsTimeline::new(world.digest).with_rigid(world.spec.clone(), 12, 64)
-    });
+    let shared = world.timeline();
     let mut tl = shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1595,11 +1601,7 @@ impl SequenceAcousticScene {
         let timeline = if world.dynamic_clips.is_empty() {
             None
         } else {
-            Some(shared_timeline.unwrap_or_else(|| {
-                MultiphysicsTimeline::shared_or_insert(world.digest, || {
-                    MultiphysicsTimeline::new(world.digest).with_rigid(world.spec.clone(), 12, 64)
-                })
-            }))
+            Some(shared_timeline.unwrap_or_else(|| world.timeline()))
         };
 
         Self {

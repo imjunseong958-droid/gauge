@@ -1267,7 +1267,7 @@ module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4501
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
-module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1457
+module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1456
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs
 module crates/engine/kerf-compose/src/draw/three_d/surface.rs
 module crates/engine/kerf-compose/src/draw/three_d/texture.rs

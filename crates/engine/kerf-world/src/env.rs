@@ -38,7 +38,7 @@ use serde_json::{Map, Value};
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::sim_graph::{
-    Continua, CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec,
+    substep_flicks, Continua, CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec,
 };
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
@@ -986,10 +986,7 @@ impl SimEnv {
             } else {
                 24.0
             };
-            let sub = self.spec.substeps.max(1) as f64;
-            let step_flicks = ((kerf_model::time::FLICKS_PER_SECOND as f64) / (fps * sub))
-                .round()
-                .max(1.0) as i64;
+            let step_flicks = substep_flicks(fps, self.spec.substeps.max(1));
             continua.put_into(&mut world, step_flicks, "env")?;
             Some(world)
         };

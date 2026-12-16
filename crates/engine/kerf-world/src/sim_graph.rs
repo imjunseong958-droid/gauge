@@ -46,6 +46,15 @@ use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderSt
 mod coupled;
 pub(crate) use coupled::Continua;
 
+/// The flicks one of a frame's `substeps` takes at `fps`: the whole number of them nearest to
+/// it, and never none. Every solver that steps on the flick grid, and an environment's coupled
+/// world, takes its step from here.
+pub(crate) fn substep_flicks(fps: f64, substeps: usize) -> i64 {
+    ((FLICKS_PER_SECOND as f64) / (fps * substeps as f64))
+        .round()
+        .max(1.0) as i64
+}
+
 /// Pre-compiled [`kerf_kernel::program::CompiledProgram`] in [`kerf_kernel::program::KernelDomain::Field`]
 /// shared across DOP solvers (`Mpm`, `SmokeFluid`) and closed-loop `SimEnv` worlds.
 ///
@@ -1109,9 +1118,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 constraints: eval.constraints.clone(),
             };
 
-            let step_flicks = ((FLICKS_PER_SECOND as f64) / (fps * substeps as f64))
-                .round()
-                .max(1.0) as i64;
+            let step_flicks = substep_flicks(fps, substeps);
             let cfg = FractureSimConfig {
                 density: density.max(1e-3),
                 gravity: *gravity,
@@ -1286,9 +1293,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     "ipc_cloth requires input geometry with at least one polygon",
                 ));
             }
-            let step_flicks = ((FLICKS_PER_SECOND as f64) / (fps * substeps as f64))
-                .round()
-                .max(1.0) as i64;
+            let step_flicks = substep_flicks(fps, substeps);
             let dt = step_flicks as f64 / FLICKS_PER_SECOND as f64;
 
             let mut spec = SurfaceMeshSpec::try_new(eval.geo.positions.clone(), tris, step_flicks)
@@ -2227,7 +2232,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 world.articulations.push(art);
             }
 
-            let step_flicks = ((FLICKS_PER_SECOND as f64) * dt).round().max(1.0) as i64;
+            let step_flicks = substep_flicks(fps, substeps);
             let cloth_base_geo = Continua {
                 mpm: mpm.as_ref(),
                 fluid: fluid.as_ref(),
@@ -2482,9 +2487,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     "port_hamiltonian requires input surface geometry with at least one polygon",
                 ));
             }
-            let step_flicks = ((FLICKS_PER_SECOND as f64) / (fps * substeps as f64))
-                .round()
-                .max(1.0) as i64;
+            let step_flicks = substep_flicks(fps, substeps);
             let dt = step_flicks as f64 / FLICKS_PER_SECOND as f64;
 
             let mut spec = SurfaceMeshSpec::try_new(eval.geo.positions.clone(), tris, step_flicks)

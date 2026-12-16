@@ -899,22 +899,6 @@ pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// Precompute the 3×3 rotation matrix `R = R_y(ry) * R_x(rx) * R_z(rz)` stored column-major
-/// (`cols[0] = R * e_x`, `cols[1] = R * e_y`, `cols[2] = R * e_z`) with one `sin_cos` per angle.
-#[inline]
-pub(super) fn kerf_rotate_matrix(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
-    let (sz, cz) = rz.sin_cos();
-    let (sx, cx) = rx.sin_cos();
-    let (sy, cy) = ry.sin_cos();
-    // Column 0: R * [1, 0, 0] -> p1=[cz, sz, 0] -> p2=[cz, sz*cx, sz*sx] -> R*e_x
-    let c0 = [cz * cy + sz * sx * sy, sz * cx, -cz * sy + sz * sx * cy];
-    // Column 1: R * [0, 1, 0] -> p1=[-sz, cz, 0] -> p2=[-sz, cz*cx, cz*sx] -> R*e_y
-    let c1 = [-sz * cy + cz * sx * sy, cz * cx, sz * sy + cz * sx * cy];
-    // Column 2: R * [0, 0, 1] -> p1=[0, 0, 1] -> p2=[0, -sx, cx] -> R*e_z
-    let c2 = [cx * sy, -sx, cx * cy];
-    [c0, c1, c2]
-}
-
 #[inline]
 pub(super) fn mat3_mul_vec(cols: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
@@ -931,7 +915,7 @@ pub(super) fn mat3_transpose_mul_vec(cols: &[[f64; 3]; 3], v: [f64; 3]) -> [f64;
 
 /// Apply Kerf's exact rotation order: roll `rz` (about Z), pitch `rx` (about X), yaw `ry` (about Y).
 pub(super) fn kerf_rotate(p: [f64; 3], rx: f64, ry: f64, rz: f64) -> [f64; 3] {
-    let m = kerf_rotate_matrix(rx, ry, rz);
+    let m = kerf_geom::place::axes_turned(rx, ry, rz);
     mat3_mul_vec(&m, p)
 }
 
@@ -1239,7 +1223,7 @@ pub fn pose_mesh_7dof(
     let axis_rx = [cy, 0.0, -sy];
     let axis_rz = [cx * sy, -sx, cx * cy];
 
-    let rot = kerf_rotate_matrix(rx, ry, rz);
+    let rot = kerf_geom::place::axes_turned(rx, ry, rz);
     for &p0 in &mesh.points {
         // p_scaled = s * p0, rotated = R_y R_x R_z (s * p0)
         let r0 = mat3_mul_vec(&rot, p0);

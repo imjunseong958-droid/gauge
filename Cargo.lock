@@ -1753,6 +1753,7 @@ dependencies = [
  "image",
  "kerf-bridge",
  "kerf-generate",
+ "kerf-model",
  "kerf-paths",
  "kerf-sidecar",
  "log",

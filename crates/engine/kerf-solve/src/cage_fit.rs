@@ -43,10 +43,9 @@ use kerf_geom::lie::{Motor, Quat};
 use kerf_geom::linalg::symmetric_eigen_sweeps;
 
 use super::adjoint_fit::{
-    cross3, dot3, eval_reynolds_vertex_adjoints, fit_rigid_adjoint, kerf_rotate,
-    kerf_rotate_matrix, mask_bbox_norm, mat3_mul_vec, mat3_transpose_mul_vec, pose_mesh_7dof,
-    wrap_deg, AdjointCamera, AdjointRigidResult, CageSkin, LocalMesh, ReynoldsEval,
-    RigidFitOptions, RigidPose7, TargetSdf,
+    cross3, dot3, eval_reynolds_vertex_adjoints, fit_rigid_adjoint, kerf_rotate, mask_bbox_norm,
+    mat3_mul_vec, mat3_transpose_mul_vec, pose_mesh_7dof, wrap_deg, AdjointCamera,
+    AdjointRigidResult, CageSkin, LocalMesh, ReynoldsEval, RigidFitOptions, RigidPose7, TargetSdf,
 };
 use crate::interior_flow::{
     eval_interior_motion_vertex_adjoints_scaled, InteriorMotionPair, InteriorPrevState,
@@ -335,7 +334,7 @@ fn pose_bent_world(
     let rx = pose.rotate_x.to_radians();
     let ry = pose.rotate_y.to_radians();
     let rz = pose.rotation.to_radians();
-    let rot = kerf_rotate_matrix(rx, ry, rz);
+    let rot = kerf_geom::place::axes_turned(rx, ry, rz);
     let at = [pose.x * aspect, pose.y, pose.z];
     let mut world = Vec::with_capacity(bent.points.len());
     for &p0 in &bent.points {
@@ -412,7 +411,7 @@ fn pose_bent(
     let rx = pose.rotate_x.to_radians();
     let ry = pose.rotate_y.to_radians();
     let rz = pose.rotation.to_radians();
-    let rot = kerf_rotate_matrix(rx, ry, rz);
+    let rot = kerf_geom::place::axes_turned(rx, ry, rz);
     let [axis_rx, axis_ry, axis_rz] = turn_axes(pose.rotate_x, pose.rotate_y);
     let at = [pose.x * aspect, pose.y, pose.z];
 

@@ -8,6 +8,9 @@
 //! and apply Ize (2013) conservative rounding factors so axis-grazing rays cannot slip between
 //! sibling boxes.
 
+mod tree;
+pub use tree::{Node, Tree};
+
 /// Golden angle on the circle: $\pi (3 - \sqrt{5}) \approx 2.3999632297286535$ rad.
 pub const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653_5;
 
@@ -43,38 +46,13 @@ struct BvhTri {
     centroid: [f64; 3],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BvhNode {
-    min: [f64; 3],
-    max: [f64; 3],
-    /// Leaf triangle slice `[start..end)`; `None` for internal nodes whose left child is `idx + 1`.
-    leaf: Option<(usize, usize)>,
-    /// Index of the next node in pre-order *after* this entire subtree.
-    skip: usize,
-}
-
-/// Compact 32-byte GPU-ready stackless BVH node matching WebGPU / OpenCL `vec4` alignment.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GpuBvhNode {
-    pub aabb_min: [f32; 3],
-    /// For leaves (`count > 0`): start index in the reordered triangle array.
-    /// For internal nodes (`count == 0`): left child node index (`idx + 1`).
-    pub left_or_start: u32,
-    pub aabb_max: [f32; 3],
-    /// High bit 0 (`count > 0`): leaf triangle count in bits `[0..31]`, skip is `idx + 1`.
-    /// High bit 1 (`skip_flag`): pre-order skip index encoded as `0x8000_0000 | skip`.
-    pub skip_or_count: u32,
-}
-
 /// Flat stackless pre-order AABB bounding volume hierarchy over a triangle mesh.
 ///
-/// Uses Karras (2012) 30-bit Morton Z-curve LBVH construction for $O(N \log N)$ build and
-/// reverse-preorder bottom-up $O(N)$ zero-allocation [`TriangleBvh::refit`] for deforming meshes.
+/// Uses Karras (2012) 30-bit Morton Z-curve LBVH construction for $O(N \log N)$ build.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TriangleBvh {
     tris: Vec<BvhTri>,
-    nodes: Vec<BvhNode>,
+    tree: Tree,
 }
 
 /// Canonical unified Linear BVH shared across physics broadphase, optical AOV rendering, LiDAR,
@@ -393,8 +371,7 @@ impl TriangleBvh {
 
     fn build_from_tris(mut tris: Vec<BvhTri>) -> Self {
         let len = tris.len();
-        let est_nodes = (len / LEAF_CAPACITY.max(1)) * 2 + 4;
-        let mut nodes = Vec::with_capacity(est_nodes);
+        let about = |t: &BvhTri| (t.min, t.max);
 
         // Compute global centroid bounds for 30-bit Morton quantization.
         let mut cmin = [f64::INFINITY; 3];
@@ -425,229 +402,107 @@ impl TriangleBvh {
                 .collect();
             keyed.sort_unstable_by_key(|(k, _)| *k);
             let keys: Vec<u64> = keyed.iter().map(|(k, _)| *k).collect();
-            let sorted_tris: Vec<BvhTri> = keyed.into_iter().map(|(_, t)| t).collect();
-            Self::build_karras_subtree(&keys, 0, len, &mut nodes);
-            let mut bvh = Self {
+            let mut sorted_tris: Vec<BvhTri> = keyed.into_iter().map(|(_, t)| t).collect();
+            let unboxed = None::<&fn(&BvhTri) -> ([f64; 3], [f64; 3])>;
+            let mut tree = Tree::build(&mut sorted_tris, false, unboxed, &mut |_, run, _| {
+                Self::karras_cut(&keys, run)
+            });
+            tree.refit(&sorted_tris, &about);
+            return Self {
                 tris: sorted_tris,
-                nodes,
+                tree,
             };
-            bvh.refit_bounds_bottom_up();
-            return bvh;
         }
 
-        Self::build_node(&mut tris, 0, len, &mut nodes);
-        Self { tris, nodes }
+        let tree = Tree::build(&mut tris, false, Some(&about), &mut |tris, run, _| {
+            Self::median_cut(tris, run)
+        });
+        Self { tris, tree }
     }
 
     /// Karras (2012) binary radix tree split over strictly increasing 64-bit `(morton30 << 32) | id`
-    /// keys, emitted directly in cache-friendly pre-order with skip links.
-    fn build_karras_subtree(keys: &[u64], start: usize, end: usize, nodes: &mut Vec<BvhNode>) {
-        let own = nodes.len();
+    /// keys: where the run `[start..end)` is cut, and nowhere where it is a leaf.
+    fn karras_cut(keys: &[u64], (start, end): (usize, usize)) -> Option<usize> {
         let count = end - start;
-        nodes.push(BvhNode {
-            min: [f64::INFINITY; 3],
-            max: [f64::NEG_INFINITY; 3],
-            leaf: Some((start, end)),
-            skip: 0,
-        });
-        if count > LEAF_CAPACITY {
-            let first_code = keys[start];
-            let last_code = keys[end - 1];
-            let mid = if first_code == last_code {
-                start + count / 2
-            } else {
-                let common_prefix = (first_code ^ last_code).leading_zeros();
-                let mut split = start;
-                let mut step = count;
-                loop {
-                    step = (step + 1) >> 1;
-                    let new_split = split + step;
-                    if new_split < end - 1 {
-                        let split_prefix = (first_code ^ keys[new_split]).leading_zeros();
-                        if split_prefix > common_prefix {
-                            split = new_split;
-                        }
-                    }
-                    if step <= 1 {
-                        break;
-                    }
+        if count <= LEAF_CAPACITY {
+            return None;
+        }
+        let first_code = keys[start];
+        let last_code = keys[end - 1];
+        if first_code == last_code {
+            return Some(start + count / 2);
+        }
+        let common_prefix = (first_code ^ last_code).leading_zeros();
+        let mut split = start;
+        let mut step = count;
+        loop {
+            step = (step + 1) >> 1;
+            let new_split = split + step;
+            if new_split < end - 1 {
+                let split_prefix = (first_code ^ keys[new_split]).leading_zeros();
+                if split_prefix > common_prefix {
+                    split = new_split;
                 }
-                split + 1
-            };
-            Self::build_karras_subtree(keys, start, mid, nodes);
-            Self::build_karras_subtree(keys, mid, end, nodes);
-            if let Some(node) = nodes.get_mut(own) {
-                node.leaf = None;
+            }
+            if step <= 1 {
+                break;
             }
         }
-        let after = nodes.len();
-        if let Some(node) = nodes.get_mut(own) {
-            node.skip = after;
-        }
+        Some(split + 1)
     }
 
-    /// Fallback median-split builder for extreme near-`f64::MAX` coordinates whose centroid span
+    /// Fallback median split for extreme near-`f64::MAX` coordinates whose centroid span
     /// overflows `f64`.
-    fn build_node(tris: &mut [BvhTri], start: usize, end: usize, nodes: &mut Vec<BvhNode>) {
-        let mut min = [f64::INFINITY; 3];
-        let mut max = [f64::NEG_INFINITY; 3];
+    fn median_cut(tris: &mut [BvhTri], (start, end): (usize, usize)) -> Option<usize> {
+        let count = end - start;
+        if count <= LEAF_CAPACITY {
+            return None;
+        }
         let mut cmin = [f64::INFINITY; 3];
         let mut cmax = [f64::NEG_INFINITY; 3];
         for t in &tris[start..end] {
             for a in 0..3 {
-                min[a] = min[a].min(t.min[a]);
-                max[a] = max[a].max(t.max[a]);
                 cmin[a] = cmin[a].min(t.centroid[a]);
                 cmax[a] = cmax[a].max(t.centroid[a]);
             }
         }
-        let own = nodes.len();
-        nodes.push(BvhNode {
-            min,
-            max,
-            leaf: Some((start, end)),
-            skip: 0,
+        let mut axis = 0usize;
+        let mut best_half_span = 0.5 * cmax[0] - 0.5 * cmin[0];
+        for a in 1..3 {
+            let half_span = 0.5 * cmax[a] - 0.5 * cmin[a];
+            if half_span > best_half_span {
+                best_half_span = half_span;
+                axis = a;
+            }
+        }
+        if !(best_half_span > 0.0 && best_half_span.is_finite()) {
+            return None;
+        }
+        let mid = start + count / 2;
+        tris[start..end].select_nth_unstable_by(mid - start, |a, b| {
+            a.centroid[axis]
+                .total_cmp(&b.centroid[axis])
+                .then_with(|| a.tri_index.cmp(&b.tri_index))
         });
-        let count = end - start;
-        if count > LEAF_CAPACITY {
-            let mut axis = 0usize;
-            let mut best_half_span = 0.5 * cmax[0] - 0.5 * cmin[0];
-            for a in 1..3 {
-                let half_span = 0.5 * cmax[a] - 0.5 * cmin[a];
-                if half_span > best_half_span {
-                    best_half_span = half_span;
-                    axis = a;
-                }
-            }
-            if best_half_span > 0.0 && best_half_span.is_finite() {
-                let mid = start + count / 2;
-                let rel_mid = mid - start;
-                tris[start..end].select_nth_unstable_by(rel_mid, |a, b| {
-                    a.centroid[axis]
-                        .total_cmp(&b.centroid[axis])
-                        .then_with(|| a.tri_index.cmp(&b.tri_index))
-                });
-                Self::build_node(tris, start, mid, nodes);
-                Self::build_node(tris, mid, end, nodes);
-                if let Some(node) = nodes.get_mut(own) {
-                    node.leaf = None;
-                }
-            }
-        }
-        let after = nodes.len();
-        if let Some(node) = nodes.get_mut(own) {
-            node.skip = after;
-        }
-    }
-
-    /// Recompute all node AABBs bottom-up in $O(N)$ with zero heap allocation using reverse
-    /// pre-order traversal (`left = idx + 1`, `right = nodes[idx + 1].skip`).
-    fn refit_bounds_bottom_up(&mut self) {
-        for idx in (0..self.nodes.len()).rev() {
-            if let Some((start, end)) = self.nodes[idx].leaf {
-                let mut min = [f64::INFINITY; 3];
-                let mut max = [f64::NEG_INFINITY; 3];
-                for t in &self.tris[start..end] {
-                    for a in 0..3 {
-                        min[a] = min[a].min(t.min[a]);
-                        max[a] = max[a].max(t.max[a]);
-                    }
-                }
-                self.nodes[idx].min = min;
-                self.nodes[idx].max = max;
-            } else {
-                let left = idx + 1;
-                let right = self.nodes[left].skip;
-                let (lmin, lmax) = (self.nodes[left].min, self.nodes[left].max);
-                let (rmin, rmax) = (self.nodes[right].min, self.nodes[right].max);
-                self.nodes[idx].min = [
-                    lmin[0].min(rmin[0]),
-                    lmin[1].min(rmin[1]),
-                    lmin[2].min(rmin[2]),
-                ];
-                self.nodes[idx].max = [
-                    lmax[0].max(rmax[0]),
-                    lmax[1].max(rmax[1]),
-                    lmax[2].max(rmax[2]),
-                ];
-            }
-        }
-    }
-
-    /// Fast $O(N)$ zero-allocation in-place BVH refit for deforming meshes (skinned characters,
-    /// cloth, MPM isosurfaces) whose triangle topology is unchanged.
-    ///
-    /// Returns `false` if any triangle index is out of bounds or non-finite, leaving the caller
-    /// free to invoke a full [`Self::build`].
-    pub fn refit(&mut self, positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> bool {
-        if self.nodes.is_empty() {
-            return triangles.is_empty();
-        }
-        for tri in &mut self.tris {
-            let Some(&[i0, i1, i2]) = triangles.get(tri.tri_index as usize) else {
-                return false;
-            };
-            let (Some(&p0), Some(&p1), Some(&p2)) = (
-                positions.get(i0 as usize),
-                positions.get(i1 as usize),
-                positions.get(i2 as usize),
-            ) else {
-                return false;
-            };
-            if !(finite3(p0) && finite3(p1) && finite3(p2)) {
-                return false;
-            }
-            let e1 = sub3(p1, p0);
-            let e2 = sub3(p2, p0);
-            if !(finite3(e1) && finite3(e2)) {
-                return false;
-            }
-            let raw_min = [0, 1, 2].map(|a| p0[a].min(p1[a]).min(p2[a]));
-            let raw_max = [0, 1, 2].map(|a| p0[a].max(p1[a]).max(p2[a]));
-            let mut min = [0.0f64; 3];
-            let mut max = [0.0f64; 3];
-            for a in 0..3 {
-                let half_span = 0.5 * raw_max[a] - 0.5 * raw_min[a];
-                let pad = (4.0 * BARY_EPS * half_span).max(0.0);
-                let lo = raw_min[a] - pad;
-                let hi = raw_max[a] + pad;
-                min[a] = if lo.is_finite() { lo } else { -f64::MAX };
-                max[a] = if hi.is_finite() { hi } else { f64::MAX };
-            }
-            let centroid = [0, 1, 2].map(|a| p0[a] + e1[a] / 3.0 + e2[a] / 3.0);
-            if !finite3(centroid) {
-                return false;
-            }
-            tri.p0 = p0;
-            tri.e1 = e1;
-            tri.e2 = e2;
-            tri.min = min;
-            tri.max = max;
-            tri.centroid = centroid;
-        }
-        self.refit_bounds_bottom_up();
-        true
+        Some(mid)
     }
 
     /// Visit every original `tri_index` whose leaf AABB overlaps `[min, max]` in $O(\log T + k)$
     /// time with zero heap allocation (stackless pre-order traversal).
     pub fn query_aabb(&self, min: [f64; 3], max: [f64; 3], mut visit: impl FnMut(u32)) {
-        if self.nodes.is_empty() || !finite3(min) || !finite3(max) {
+        if self.tree.nodes.is_empty() || !finite3(min) || !finite3(max) {
             return;
         }
-        let mut idx = 0usize;
-        while let Some(node) = self.nodes.get(idx) {
-            let overlaps = min[0] <= node.max[0]
-                && max[0] >= node.min[0]
-                && min[1] <= node.max[1]
-                && max[1] >= node.min[1]
-                && min[2] <= node.max[2]
-                && max[2] >= node.min[2];
-            if !overlaps {
-                idx = node.skip;
-                continue;
-            }
-            if let Some((start, end)) = node.leaf {
+        self.tree.walk(
+            |node| {
+                min[0] <= node.max[0]
+                    && max[0] >= node.min[0]
+                    && min[1] <= node.max[1]
+                    && max[1] >= node.min[1]
+                    && min[2] <= node.max[2]
+                    && max[2] >= node.min[2]
+            },
+            |start, end| {
                 for tri in &self.tris[start..end] {
                     if min[0] <= tri.max[0]
                         && max[0] >= tri.min[0]
@@ -659,41 +514,9 @@ impl TriangleBvh {
                         visit(tri.tri_index);
                     }
                 }
-                idx = node.skip;
-            } else {
-                idx += 1;
-            }
-        }
-    }
-
-    /// Export this stackless hierarchy into 32-byte `f32` GPU nodes plus the reordered original
-    /// triangle indices (`tri_order`) for WebGPU / OpenCL ray and contact traversal.
-    pub fn to_gpu_nodes(&self) -> (Vec<GpuBvhNode>, Vec<u32>) {
-        let gpu_nodes = self
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                let aabb_min = [n.min[0] as f32, n.min[1] as f32, n.min[2] as f32];
-                let aabb_max = [n.max[0] as f32, n.max[1] as f32, n.max[2] as f32];
-                match n.leaf {
-                    Some((start, end)) => GpuBvhNode {
-                        aabb_min,
-                        left_or_start: start as u32,
-                        aabb_max,
-                        skip_or_count: ((end - start) as u32) & 0x7fff_ffff,
-                    },
-                    None => GpuBvhNode {
-                        aabb_min,
-                        left_or_start: (i + 1) as u32,
-                        aabb_max,
-                        skip_or_count: 0x8000_0000 | ((n.skip as u32) & 0x7fff_ffff),
-                    },
-                }
-            })
-            .collect();
-        let tri_order = self.tris.iter().map(|t| t.tri_index).collect();
-        (gpu_nodes, tri_order)
+                false
+            },
+        );
     }
 
     /// True if no valid triangles are stored in this BVH.
@@ -711,7 +534,7 @@ impl TriangleBvh {
     /// Root world-space AABB `(min, max)`, or `None` if empty.
     #[inline]
     pub fn bounds(&self) -> Option<([f64; 3], [f64; 3])> {
-        self.nodes.first().map(|n| (n.min, n.max))
+        self.tree.nodes.first().map(|n| (n.min, n.max))
     }
 
     /// Find the closest hit along `origin + t * dir` with `t in [t_min, t_max]`.
@@ -724,50 +547,7 @@ impl TriangleBvh {
         t_min: f64,
         t_max: f64,
     ) -> Option<RayHit> {
-        if self.nodes.is_empty()
-            || !finite3(origin)
-            || !finite3(dir)
-            || !(t_min.is_finite() && t_min <= t_max)
-            || (dir[0] == 0.0 && dir[1] == 0.0 && dir[2] == 0.0)
-        {
-            return None;
-        }
-        let inv_dir = safe_inv_dir(dir);
-        let mut best_t = t_max;
-        let mut best: Option<RayHit> = None;
-        let mut idx = 0usize;
-        while let Some(node) = self.nodes.get(idx) {
-            if !slab_intersects(node.min, node.max, origin, dir, inv_dir, t_min, best_t) {
-                idx = node.skip;
-                continue;
-            }
-            if let Some((start, end)) = node.leaf {
-                for tri in &self.tris[start..end] {
-                    if let Some((t, bary)) =
-                        ray_triangle_hit(origin, dir, tri.p0, tri.e1, tri.e2, t_min, best_t)
-                    {
-                        let better = match best {
-                            None => true,
-                            Some(prev) => {
-                                t < prev.t || (t == prev.t && tri.tri_index < prev.tri_index)
-                            }
-                        };
-                        if better {
-                            best_t = t;
-                            best = Some(RayHit {
-                                t,
-                                tri_index: tri.tri_index,
-                                bary,
-                            });
-                        }
-                    }
-                }
-                idx = node.skip;
-            } else {
-                idx += 1;
-            }
-        }
-        best
+        self.first_hit_filtered(origin, dir, t_min, t_max, |_, _| true)
     }
 
     /// Find the closest hit passing `accept(tri_index, bary)` (e.g. single-sided back-face culling)
@@ -780,7 +560,7 @@ impl TriangleBvh {
         t_max: f64,
         mut accept: impl FnMut(u32, [f64; 3]) -> bool,
     ) -> Option<RayHit> {
-        if self.nodes.is_empty()
+        if self.tree.nodes.is_empty()
             || !finite3(origin)
             || !finite3(dir)
             || !(t_min.is_finite() && t_min <= t_max)
@@ -789,18 +569,24 @@ impl TriangleBvh {
             return None;
         }
         let inv_dir = safe_inv_dir(dir);
-        let mut best_t = t_max;
+        let best_t = std::cell::Cell::new(t_max);
         let mut best: Option<RayHit> = None;
-        let mut idx = 0usize;
-        while let Some(node) = self.nodes.get(idx) {
-            if !slab_intersects(node.min, node.max, origin, dir, inv_dir, t_min, best_t) {
-                idx = node.skip;
-                continue;
-            }
-            if let Some((start, end)) = node.leaf {
+        self.tree.walk(
+            |node| {
+                slab_intersects(
+                    node.min,
+                    node.max,
+                    origin,
+                    dir,
+                    inv_dir,
+                    t_min,
+                    best_t.get(),
+                )
+            },
+            |start, end| {
                 for tri in &self.tris[start..end] {
                     if let Some((t, bary)) =
-                        ray_triangle_hit(origin, dir, tri.p0, tri.e1, tri.e2, t_min, best_t)
+                        ray_triangle_hit(origin, dir, tri.p0, tri.e1, tri.e2, t_min, best_t.get())
                     {
                         if !accept(tri.tri_index, bary) {
                             continue;
@@ -812,7 +598,7 @@ impl TriangleBvh {
                             }
                         };
                         if better {
-                            best_t = t;
+                            best_t.set(t);
                             best = Some(RayHit {
                                 t,
                                 tri_index: tri.tri_index,
@@ -821,11 +607,9 @@ impl TriangleBvh {
                         }
                     }
                 }
-                idx = node.skip;
-            } else {
-                idx += 1;
-            }
-        }
+                false
+            },
+        );
         best
     }
 
@@ -847,7 +631,7 @@ impl TriangleBvh {
         t_max: f64,
         ignore_tri: Option<u32>,
     ) -> bool {
-        if self.nodes.is_empty()
+        if self.tree.nodes.is_empty()
             || !finite3(origin)
             || !finite3(dir)
             || !(t_min.is_finite() && t_min <= t_max)
@@ -856,28 +640,16 @@ impl TriangleBvh {
             return false;
         }
         let inv_dir = safe_inv_dir(dir);
-        let mut idx = 0usize;
-        while let Some(node) = self.nodes.get(idx) {
-            if !slab_intersects(node.min, node.max, origin, dir, inv_dir, t_min, t_max) {
-                idx = node.skip;
-                continue;
-            }
-            if let Some((start, end)) = node.leaf {
-                for tri in &self.tris[start..end] {
-                    if ignore_tri == Some(tri.tri_index) {
-                        continue;
-                    }
-                    if ray_triangle_hit(origin, dir, tri.p0, tri.e1, tri.e2, t_min, t_max).is_some()
-                    {
-                        return true;
-                    }
-                }
-                idx = node.skip;
-            } else {
-                idx += 1;
-            }
-        }
-        false
+        self.tree.walk(
+            |node| slab_intersects(node.min, node.max, origin, dir, inv_dir, t_min, t_max),
+            |start, end| {
+                self.tris[start..end].iter().any(|tri| {
+                    ignore_tri != Some(tri.tri_index)
+                        && ray_triangle_hit(origin, dir, tri.p0, tri.e1, tri.e2, t_min, t_max)
+                            .is_some()
+                })
+            },
+        )
     }
 
     /// Estimate fractional soft-shadow visibility `V(origin) in [0, 1]` toward an area light
@@ -1377,17 +1149,13 @@ mod tests {
                 triangles.push([b, d, c]);
             }
         }
-        let mut bvh = UnifiedLBVH::build_lbvh(&positions, &triangles);
-        let (gpu_nodes, tri_order) = bvh.to_gpu_nodes();
-        assert!(!gpu_nodes.is_empty());
-        assert_eq!(tri_order.len(), triangles.len());
 
         // Deform all vertices by a non-uniform translation + Z-wave and refit in-place.
         for p in &mut positions {
             p[0] += 1.5;
             p[2] = 0.3 * (p[0] * 2.0 + p[1]).sin();
         }
-        assert!(bvh.refit(&positions, &triangles));
+        let bvh = UnifiedLBVH::build_lbvh(&positions, &triangles);
 
         let qmin = [1.8, 0.2, -0.5];
         let qmax = [2.4, 0.9, 0.5];
@@ -1424,5 +1192,345 @@ mod tests {
             let brute = brute_first_hit(&positions, &triangles, orig, dir, 1e-4, 10.0);
             assert_eq!(hit.map(|h| h.tri_index), brute.map(|h| h.tri_index));
         }
+    }
+
+    /// The two builders as they were written out before [`Tree`] built for them, kept to hold
+    /// what it builds to their boxes and their order.
+    mod built_before {
+        use super::super::*;
+
+        pub(super) fn build(mut tris: Vec<BvhTri>) -> (Vec<BvhTri>, Vec<Node>) {
+            let len = tris.len();
+            let mut nodes = Vec::new();
+            let mut cmin = [f64::INFINITY; 3];
+            let mut cmax = [f64::NEG_INFINITY; 3];
+            for t in &tris {
+                for a in 0..3 {
+                    cmin[a] = cmin[a].min(t.centroid[a]);
+                    cmax[a] = cmax[a].max(t.centroid[a]);
+                }
+            }
+            let span = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
+            if len > LEAF_CAPACITY && finite3(span) {
+                let inv_span = span.map(|span| if span > 0.0 { 1.0 / span } else { 0.0 });
+                let mut keyed: Vec<(u64, BvhTri)> = tris
+                    .into_iter()
+                    .map(|t| {
+                        let nx = ((t.centroid[0] - cmin[0]) * inv_span[0]).clamp(0.0, 1.0);
+                        let ny = ((t.centroid[1] - cmin[1]) * inv_span[1]).clamp(0.0, 1.0);
+                        let nz = ((t.centroid[2] - cmin[2]) * inv_span[2]).clamp(0.0, 1.0);
+                        let morton = morton3d_30(nx, ny, nz);
+                        ((u64::from(morton) << 32) | u64::from(t.tri_index), t)
+                    })
+                    .collect();
+                keyed.sort_unstable_by_key(|(k, _)| *k);
+                let keys: Vec<u64> = keyed.iter().map(|(k, _)| *k).collect();
+                let sorted: Vec<BvhTri> = keyed.into_iter().map(|(_, t)| t).collect();
+                karras(&keys, 0, len, &mut nodes);
+                bounds_from_the_leaves_up(&sorted, &mut nodes);
+                return (sorted, nodes);
+            }
+            median(&mut tris, 0, len, &mut nodes);
+            (tris, nodes)
+        }
+
+        fn karras(keys: &[u64], start: usize, end: usize, nodes: &mut Vec<Node>) {
+            let own = nodes.len();
+            let count = end - start;
+            nodes.push(Node {
+                min: [f64::INFINITY; 3],
+                max: [f64::NEG_INFINITY; 3],
+                leaf: Some((start, end)),
+                skip: 0,
+            });
+            if count > LEAF_CAPACITY {
+                let first_code = keys[start];
+                let last_code = keys[end - 1];
+                let mid = if first_code == last_code {
+                    start + count / 2
+                } else {
+                    let common_prefix = (first_code ^ last_code).leading_zeros();
+                    let mut split = start;
+                    let mut step = count;
+                    loop {
+                        step = (step + 1) >> 1;
+                        let new_split = split + step;
+                        if new_split < end - 1 {
+                            let split_prefix = (first_code ^ keys[new_split]).leading_zeros();
+                            if split_prefix > common_prefix {
+                                split = new_split;
+                            }
+                        }
+                        if step <= 1 {
+                            break;
+                        }
+                    }
+                    split + 1
+                };
+                karras(keys, start, mid, nodes);
+                karras(keys, mid, end, nodes);
+                nodes[own].leaf = None;
+            }
+            nodes[own].skip = nodes.len();
+        }
+
+        fn median(tris: &mut [BvhTri], start: usize, end: usize, nodes: &mut Vec<Node>) {
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            let mut cmin = [f64::INFINITY; 3];
+            let mut cmax = [f64::NEG_INFINITY; 3];
+            for t in &tris[start..end] {
+                for a in 0..3 {
+                    min[a] = min[a].min(t.min[a]);
+                    max[a] = max[a].max(t.max[a]);
+                    cmin[a] = cmin[a].min(t.centroid[a]);
+                    cmax[a] = cmax[a].max(t.centroid[a]);
+                }
+            }
+            let own = nodes.len();
+            nodes.push(Node {
+                min,
+                max,
+                leaf: Some((start, end)),
+                skip: 0,
+            });
+            let count = end - start;
+            if count > LEAF_CAPACITY {
+                let mut axis = 0usize;
+                let mut best_half_span = 0.5 * cmax[0] - 0.5 * cmin[0];
+                for a in 1..3 {
+                    let half_span = 0.5 * cmax[a] - 0.5 * cmin[a];
+                    if half_span > best_half_span {
+                        best_half_span = half_span;
+                        axis = a;
+                    }
+                }
+                if best_half_span > 0.0 && best_half_span.is_finite() {
+                    let mid = start + count / 2;
+                    tris[start..end].select_nth_unstable_by(mid - start, |a, b| {
+                        a.centroid[axis]
+                            .total_cmp(&b.centroid[axis])
+                            .then_with(|| a.tri_index.cmp(&b.tri_index))
+                    });
+                    median(tris, start, mid, nodes);
+                    median(tris, mid, end, nodes);
+                    nodes[own].leaf = None;
+                }
+            }
+            nodes[own].skip = nodes.len();
+        }
+
+        fn bounds_from_the_leaves_up(tris: &[BvhTri], nodes: &mut [Node]) {
+            for idx in (0..nodes.len()).rev() {
+                if let Some((start, end)) = nodes[idx].leaf {
+                    let mut min = [f64::INFINITY; 3];
+                    let mut max = [f64::NEG_INFINITY; 3];
+                    for t in &tris[start..end] {
+                        for a in 0..3 {
+                            min[a] = min[a].min(t.min[a]);
+                            max[a] = max[a].max(t.max[a]);
+                        }
+                    }
+                    nodes[idx].min = min;
+                    nodes[idx].max = max;
+                } else {
+                    let left = idx + 1;
+                    let right = nodes[left].skip;
+                    let (lmin, lmax) = (nodes[left].min, nodes[left].max);
+                    let (rmin, rmax) = (nodes[right].min, nodes[right].max);
+                    nodes[idx].min = [0, 1, 2].map(|a| lmin[a].min(rmin[a]));
+                    nodes[idx].max = [0, 1, 2].map(|a| lmax[a].max(rmax[a]));
+                }
+            }
+        }
+    }
+
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn within(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (self.next() >> 11) as f64 / (1u64 << 53) as f64 * (hi - lo)
+        }
+
+        fn soup(
+            &mut self,
+            verts: usize,
+            tris: usize,
+            scale: f64,
+        ) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+            let positions = (0..verts)
+                .map(|_| [0, 1, 2].map(|_| self.within(-scale, scale)))
+                .collect();
+            let triangles = (0..tris)
+                .map(|_| [0, 1, 2].map(|_| (self.next() % verts as u64) as u32))
+                .collect();
+            (positions, triangles)
+        }
+    }
+
+    /// Whether the tree over these is, to the bit, the one the builders written out give: its
+    /// boxes, its leaves and skips, and the order its triangles are left in. Says whether the
+    /// median builder was the one that built it.
+    fn built_as_before(name: &str, positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> bool {
+        let new = TriangleBvh::build(positions, triangles);
+        // What `build` kept of the triangles, in the order it met them.
+        let mut given = new.tris.clone();
+        given.sort_by_key(|tri| tri.tri_index);
+        let (cmin, cmax) = given.iter().fold(
+            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            |(lo, hi), tri| {
+                (
+                    [0, 1, 2].map(|a| lo[a].min(tri.centroid[a])),
+                    [0, 1, 2].map(|a| hi[a].max(tri.centroid[a])),
+                )
+            },
+        );
+        let by_median =
+            given.len() > LEAF_CAPACITY && !finite3([0, 1, 2].map(|a| cmax[a] - cmin[a]));
+        let (tris, nodes) = if given.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            built_before::build(given)
+        };
+        let node_bits = |node: &Node| {
+            (
+                node.min.map(f64::to_bits),
+                node.max.map(f64::to_bits),
+                node.leaf,
+                node.skip,
+            )
+        };
+        let tri_bits = |tri: &BvhTri| {
+            (
+                tri.tri_index,
+                [tri.p0, tri.e1, tri.e2, tri.min, tri.max, tri.centroid]
+                    .map(|v| v.map(f64::to_bits)),
+            )
+        };
+        assert_eq!(
+            new.tree.nodes.iter().map(node_bits).collect::<Vec<_>>(),
+            nodes.iter().map(node_bits).collect::<Vec<_>>(),
+            "{name}: the boxes"
+        );
+        assert_eq!(
+            new.tris.iter().map(tri_bits).collect::<Vec<_>>(),
+            tris.iter().map(tri_bits).collect::<Vec<_>>(),
+            "{name}: the order of the triangles"
+        );
+        by_median && new.tree.nodes.len() > 1
+    }
+
+    #[test]
+    fn the_shared_tree_builds_what_the_builders_written_out_built() {
+        let mut rng = Seeded(0x9e37_79b9_7f4a_7c15);
+        // Soups of every size across a leaf and well past it.
+        for tris in (1..=40).chain([63, 64, 65, 100, 255, 256, 257, 1000, 4096, 20_000]) {
+            for rep in 0..(if tris <= 300 { 20 } else { 3 }) {
+                let verts = 3 + (rng.next() as usize % (tris * 2 + 3));
+                let (p, t) = rng.soup(verts, tris, 5.0);
+                built_as_before(&format!("soup {tris}/{rep}"), &p, &t);
+            }
+        }
+        // A grid in a plane: no extent along one axis, rows of equal middles along the others.
+        for n in [1usize, 2, 3, 8, 40] {
+            let side = (n + 1) as u32;
+            let p: Vec<[f64; 3]> = (0..=n)
+                .flat_map(|iy| (0..=n).map(move |ix| [ix as f64 * 0.25, iy as f64 * 0.25, 0.0]))
+                .collect();
+            let t: Vec<[u32; 3]> = (0..n as u32)
+                .flat_map(|iy| (0..n as u32).map(move |ix| iy * side + ix))
+                .flat_map(|a| [[a, a + 1, a + side], [a + 1, a + side + 1, a + side]])
+                .collect();
+            built_as_before(&format!("grid {n}"), &p, &t);
+        }
+        // One triangle many times over: every Morton code equal, the keys apart by index alone.
+        for copies in [2usize, 8, 9, 17, 100, 1000] {
+            let corners = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+            built_as_before(
+                &format!("copies {copies}"),
+                &corners,
+                &vec![[0u32, 1, 2]; copies],
+            );
+            let p: Vec<[f64; 3]> = (0..copies * 3).map(|i| corners[i % 3]).collect();
+            let t: Vec<[u32; 3]> = (0..copies as u32)
+                .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
+                .collect();
+            built_as_before(&format!("copies apart {copies}"), &p, &t);
+        }
+        // Triangles of no area, at a point or along a line; all at one place; signed zeros.
+        for count in [1usize, 8, 9, 50, 500] {
+            let t: Vec<[u32; 3]> = (0..count as u32)
+                .map(|i| [3 * i, 3 * i + 1, 3 * i + 2])
+                .collect();
+            let at = |i: usize| (i / 3) as f64;
+            let p: Vec<[f64; 3]> = (0..count * 3).map(|i| [at(i); 3]).collect();
+            built_as_before(&format!("points {count}"), &p, &t);
+            let p: Vec<[f64; 3]> = (0..count * 3)
+                .map(|i| [at(i) + (i % 3) as f64, 0.0, -0.0])
+                .collect();
+            built_as_before(&format!("along a line {count}"), &p, &t);
+            let p: Vec<[f64; 3]> = (0..count * 3)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        [0.0, -0.0, 0.0]
+                    } else {
+                        [-0.0, 0.0, -0.0]
+                    }
+                })
+                .collect();
+            built_as_before(&format!("one place {count}"), &p, &t);
+        }
+        // What is not a number or has no end, and corners that are not there, among a soup.
+        for tris in [5usize, 9, 60, 600] {
+            let (mut p, mut t) = rng.soup(tris + 5, tris, 5.0);
+            for (k, corner) in p.iter_mut().enumerate() {
+                match k % 7 {
+                    0 => corner[k % 3] = f64::NAN,
+                    3 => corner[k % 3] = f64::INFINITY,
+                    5 => corner[k % 3] = f64::NEG_INFINITY,
+                    _ => {}
+                }
+            }
+            t.extend([[0, 0, 1], [1, 2, 9_999_999]]);
+            built_as_before(&format!("not finite {tris}"), &p, &t);
+        }
+        // Two clusters at either end of what an f64 holds: each triangle within one, so its
+        // edges are finite, and the middles so far apart that the median builder is the one
+        // that runs.
+        let mut by_median = 0;
+        for tris in [9usize, 10, 16, 17, 33, 100, 1000, 5000] {
+            for rep in 0..10 {
+                let half = tris + 4;
+                // The first five with every middle its own, the rest with many the same.
+                let off = |rng: &mut Seeded| {
+                    if rep < 5 {
+                        rng.within(0.0, 1e307)
+                    } else {
+                        (rng.next() % 3) as f64 * 1e306
+                    }
+                };
+                let p: Vec<[f64; 3]> = [-1.0, 1.0]
+                    .into_iter()
+                    .flat_map(|side| (0..half).map(move |_| side))
+                    .map(|side: f64| [side * 1.6e308 + off(&mut rng), off(&mut rng), off(&mut rng)])
+                    .collect();
+                let t: Vec<[u32; 3]> = (0..tris)
+                    .map(|_| {
+                        let base = if rng.next() & 1 == 0 { 0 } else { half as u64 };
+                        [0, 1, 2].map(|_| (base + rng.next() % half as u64) as u32)
+                    })
+                    .collect();
+                by_median +=
+                    usize::from(built_as_before(&format!("clusters {tris}/{rep}"), &p, &t));
+            }
+        }
+        assert!(by_median >= 60, "the median builder built {by_median}");
     }
 }

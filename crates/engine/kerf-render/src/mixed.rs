@@ -26,6 +26,7 @@ use kerf_media::process::ffmpeg::{
     run_allow_failure_timeout,
 };
 use kerf_media::process::sidecar::{self, CancellationToken, Sidecar};
+use kerf_model::Recent;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -141,7 +142,7 @@ pub(crate) struct Decodes {
     scratch: Option<PathBuf>,
     cancellation: CancellationToken,
     /// Blocks read lately, by name, the latest last.
-    held: Mutex<VecDeque<(String, Arc<Vec<f32>>)>>,
+    held: Mutex<Recent<String, Arc<Vec<f32>>>>,
     /// The blocks kept where nothing is kept, once there are any.
     blocks: Mutex<Option<Scratch>>,
     /// The kept files read, which a render marks as used.
@@ -186,7 +187,7 @@ impl Decodes {
             kept,
             scratch,
             cancellation: cancellation.clone(),
-            held: Mutex::new(VecDeque::new()),
+            held: Mutex::new(Recent::holding(HELD)),
             blocks: Mutex::new(None),
             used: Mutex::new(BTreeSet::new()),
             failed: Mutex::new(None),
@@ -294,14 +295,8 @@ impl Decodes {
             return Some(Arc::new(Vec::new()));
         }
         let name = block_name(identity, index, decoding);
-        {
-            let mut held = lock(&self.held);
-            if let Some(at) = held.iter().position(|(held, _)| *held == name) {
-                let found = held.remove(at)?;
-                let block = found.1.clone();
-                held.push_back(found);
-                return Some(block);
-            }
+        if let Some(block) = lock(&self.held).get(&name) {
+            return Some(block.clone());
         }
         // Counted where they are kept: kept, or decoded (or tried) now.
         let counted = |kept, decoded| {
@@ -403,11 +398,7 @@ impl Decodes {
     /// `block`, held in memory as `name`.
     fn hold(&self, name: String, block: Vec<f32>) -> Arc<Vec<f32>> {
         let block = Arc::new(block);
-        let mut held = lock(&self.held);
-        held.push_back((name, block.clone()));
-        while held.len() > HELD {
-            held.pop_front();
-        }
+        lock(&self.held).insert(name, block.clone());
         block
     }
 

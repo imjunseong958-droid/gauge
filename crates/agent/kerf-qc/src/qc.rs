@@ -651,13 +651,12 @@ struct QcCacheKey {
 const QC_CACHE_CAP: usize = 32;
 const RENDERABLE_CACHE_CAP: usize = 64;
 
-fn qc_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(QcCacheKey, CheckReport)>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<(QcCacheKey, CheckReport)>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(QC_CACHE_CAP))
-    })
+fn qc_cache() -> std::sync::MutexGuard<'static, kerf_model::Recent<QcCacheKey, CheckReport>> {
+    static CACHE: std::sync::Mutex<kerf_model::Recent<QcCacheKey, CheckReport>> =
+        std::sync::Mutex::new(kerf_model::Recent::holding(QC_CACHE_CAP));
+    CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 static QC_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -672,31 +671,17 @@ pub fn qc_cache_stats() -> (u64, u64) {
 }
 
 fn qc_cache_get(key: &QcCacheKey) -> Option<CheckReport> {
-    let mut guard = qc_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(pos) = guard.iter().position(|(k, _)| k == key) else {
+    let mut cache = qc_cache();
+    let Some(hit) = cache.get(key) else {
         QC_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
-    let entry = guard.remove(pos)?;
-    let hit = entry.1.clone();
-    guard.push_back(entry);
     QC_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Some(hit)
+    Some(hit.clone())
 }
 
 fn qc_cache_put(key: QcCacheKey, report: CheckReport) {
-    let mut guard = qc_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-        guard.remove(pos);
-    }
-    if guard.len() >= QC_CACHE_CAP {
-        guard.pop_front();
-    }
-    guard.push_back((key, report));
+    qc_cache().insert(key, report);
 }
 
 type RenderableResult = Result<(), (Option<String>, String)>;
@@ -712,38 +697,19 @@ fn renderable_cached(
         kerf_model::MerkleHash,
         kerf_model::MerkleHash,
     );
-    type Entry = (Key, RenderableResult);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<Entry>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| {
-        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
-            RENDERABLE_CACHE_CAP,
-        ))
-    });
-    let key = (seq_hash, catalog_hash, files_stamp);
-    {
-        let mut guard = cache
+    static CACHE: std::sync::Mutex<kerf_model::Recent<Key, RenderableResult>> =
+        std::sync::Mutex::new(kerf_model::Recent::holding(RENDERABLE_CACHE_CAP));
+    let cache = || {
+        CACHE
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == key)
-            && let Some(entry) = guard.remove(pos)
-        {
-            let hit = entry.1.clone();
-            guard.push_back(entry);
-            return hit;
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let key = (seq_hash, catalog_hash, files_stamp);
+    if let Some(hit) = cache().get(&key) {
+        return hit.clone();
     }
     let result = compute();
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-        guard.remove(pos);
-    }
-    if guard.len() >= RENDERABLE_CACHE_CAP {
-        guard.pop_front();
-    }
-    guard.push_back((key, result.clone()));
+    cache().insert(key, result.clone());
     result
 }
 

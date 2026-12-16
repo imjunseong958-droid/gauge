@@ -67,6 +67,13 @@ fn rolled(a: Vector, roll: f64) -> Vector {
     [a[0] * c - a[1] * s, a[0] * s + a[1] * c, a[2]]
 }
 
+/// The three axes rolled and then turned, in radians: `[R e_x, R e_y, R e_z]` of
+/// `R = R_y(yaw) * R_x(pitch) * R_z(roll)`, which is a turn's matrix a column at a time.
+pub fn axes_turned(pitch: f64, yaw: f64, roll: f64) -> [Vector; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        .map(|axis| turned(rolled(axis, roll), pitch, yaw))
+}
+
 /// The numbers that place a clip's picture on the frame at a moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geometry {
@@ -811,6 +818,52 @@ mod tests {
                 px < w / 2.0 - 20.0,
                 "positive pan should shift target left: {px}"
             );
+        }
+    }
+
+    /// A turn's matrix written out in full, a column to an axis, as the fits had it before
+    /// [`axes_turned`] took its place.
+    fn axes_written_out(pitch: f64, yaw: f64, roll: f64) -> [Vector; 3] {
+        let (sz, cz) = roll.sin_cos();
+        let (sx, cx) = pitch.sin_cos();
+        let (sy, cy) = yaw.sin_cos();
+        [
+            [cz * cy + sz * sx * sy, sz * cx, -cz * sy + sz * sx * cy],
+            [-sz * cy + cz * sx * sy, cz * cx, sz * sy + cz * sx * cy],
+            [cx * sy, -sx, cx * cy],
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn the_axes_turned_are_the_matrix_written_out(
+            pitch in -7.0f64..7.0,
+            yaw in -7.0f64..7.0,
+            roll in -7.0f64..7.0,
+        ) {
+            let (turned, written) = (axes_turned(pitch, yaw, roll), axes_written_out(pitch, yaw, roll));
+            prop_assert_eq!(turned, written);
+            // To the bit, but for the sign of a zero where a sine is none at all.
+            if [pitch, yaw, roll].iter().all(|angle| angle.sin() != 0.0) {
+                prop_assert_eq!(turned.map(|axis| axis.map(f64::to_bits)), written.map(|axis| axis.map(f64::to_bits)));
+            }
+        }
+    }
+
+    #[test]
+    fn the_axes_turned_by_quarter_and_half_turns_are_the_matrix_written_out() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let turns = [0.0, -0.0, FRAC_PI_2, -FRAC_PI_2, PI, -PI];
+        for pitch in turns {
+            for yaw in turns {
+                for roll in turns {
+                    assert_eq!(
+                        axes_turned(pitch, yaw, roll),
+                        axes_written_out(pitch, yaw, roll),
+                        "{pitch} {yaw} {roll}"
+                    );
+                }
+            }
         }
     }
 }

@@ -2069,23 +2069,7 @@ pub(in crate::draw) struct Standing {
     tree: Tree,
 }
 
-/// Boxes about things in a row, a mesh's triangles or a scene's meshes, each box halved while
-/// it holds more than a few. The root is first, and after each box come all those in it, so
-/// that one who walks it keeps no list of where to go next: into a box is the box after it,
-/// and past a box is where the box says.
-#[derive(Default)]
-struct Tree {
-    boxes: Vec<Boxed>,
-}
-
-struct Boxed {
-    least: Vector,
-    most: Vector,
-    /// The run of things it holds, where it is not halved.
-    run: Option<(usize, usize)>,
-    /// The box after it and all that are in it.
-    after: usize,
-}
+use kerf_geom::bvh::{Node as Boxed, Tree};
 
 /// The most triangles a box of a mesh's tree holds without being halved.
 const LEAF: usize = 8;
@@ -2095,107 +2079,56 @@ const LEAF: usize = 8;
 /// ten-thousandth of a pixel on, the world being in pixels.
 const STARTS: f64 = 1e-4;
 
-impl Tree {
-    /// Over `things`, which it puts in the order of its boxes, no box left unhalved with more
-    /// than `few` of them. `about` is the box about a thing, and `middle` where along an axis
-    /// the thing is taken to be, which says the half it goes in.
-    fn over<T>(
-        things: &mut [T],
-        few: usize,
-        about: impl Fn(&T) -> (Vector, Vector),
-        middle: impl Fn(&T, usize) -> f64,
-    ) -> Self {
-        let mut boxes = Vec::new();
-        let all = (0, things.len());
-        Self::halve(things, all, few.max(1), &(about, middle), &mut boxes);
-        Self { boxes }
-    }
-
-    /// Put `things[from..to]` in a box at the end of `boxes`, halved along its longest side
-    /// while it holds more than `few`.
-    fn halve<T, A: Fn(&T) -> (Vector, Vector), M: Fn(&T, usize) -> f64>(
-        things: &mut [T],
-        (from, to): (usize, usize),
-        few: usize,
-        of: &(A, M),
-        boxes: &mut Vec<Boxed>,
-    ) {
-        let (about, middle) = of;
-        let (mut least, mut most) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for thing in &things[from..to] {
-            let (low, high) = about(thing);
-            for axis in 0..3 {
-                least[axis] = least[axis].min(low[axis]);
-                most[axis] = most[axis].max(high[axis]);
+/// The tree of boxes over `things`, which it puts in the order of its boxes, each box halved
+/// along its longest side while it holds more than `few` of them. `about` is the box about a
+/// thing, and `middle` where along an axis the thing is taken to be, which says the half it
+/// goes in.
+fn tree_over<T>(
+    things: &mut [T],
+    few: usize,
+    about: impl Fn(&T) -> (Vector, Vector),
+    middle: impl Fn(&T, usize) -> f64,
+) -> Tree {
+    let few = few.max(1);
+    // The second half is walked before the first, as it was when a walk kept a list and took
+    // the last thing put on it: which of two triangles met equally far off is the first met
+    // stays as it was.
+    Tree::build(
+        things,
+        true,
+        Some(&about),
+        &mut |things, (from, to), boxed| {
+            if to - from <= few {
+                return None;
             }
-        }
-        let own = boxes.len();
-        boxes.push(Boxed {
-            least,
-            most,
-            run: Some((from, to)),
-            after: 0,
-        });
-        if to - from > few {
             let axis = (0..3)
-                .max_by(|a, b| (most[*a] - least[*a]).total_cmp(&(most[*b] - least[*b])))
+                .max_by(|a, b| {
+                    (boxed.max[*a] - boxed.min[*a]).total_cmp(&(boxed.max[*b] - boxed.min[*b]))
+                })
                 .unwrap_or(0);
             let half = from + (to - from) / 2;
             things[from..to].select_nth_unstable_by(half - from, |a, b| {
                 middle(a, axis).total_cmp(&middle(b, axis))
             });
-            // The second half is walked before the first, as it was when a walk kept a list
-            // and took the last thing put on it: which of two triangles met equally far off is
-            // the first met stays as it was.
-            Self::halve(things, (half, to), few, of, boxes);
-            Self::halve(things, (from, half), few, of, boxes);
-            boxes[own].run = None;
-        }
-        boxes[own].after = boxes.len();
-    }
-
-    /// Walk it from the root. `into` says whether a box is gone into, and `run` is given the
-    /// things of each box gone into that is not halved, and says whether the walk is over.
-    /// Whether a run ended it.
-    #[inline]
-    fn walk(
-        &self,
-        mut into: impl FnMut(&Boxed) -> bool,
-        mut run: impl FnMut(usize, usize) -> bool,
-    ) -> bool {
-        let mut index = 0;
-        while let Some(boxed) = self.boxes.get(index) {
-            index = match (into(boxed), boxed.run) {
-                (false, _) => boxed.after,
-                (true, None) => index + 1,
-                (true, Some((from, to))) => {
-                    if run(from, to) {
-                        return true;
-                    }
-                    boxed.after
-                }
-            };
-        }
-        false
-    }
+            Some(half)
+        },
+    )
 }
 
-impl Boxed {
-    /// Whether a ray from `at` is in it anywhere from `from` to `to` along itself, `over` being
-    /// one over how far the ray goes along each axis ([`over`]).
-    #[inline]
-    fn crossed(&self, at: &Vector, over: &Vector, from: f64, to: f64) -> bool {
-        let (mut enters, mut leaves) = (from, to);
-        for axis in 0..3 {
-            let (one, other) = (
-                (self.least[axis] - at[axis]) * over[axis],
-                (self.most[axis] - at[axis]) * over[axis],
-            );
-            enters = enters.max(one.min(other));
-            leaves = leaves.min(one.max(other));
-        }
-        enters <= leaves
+/// Whether a ray from `at` is in `boxed` anywhere from `from` to `to` along itself, `over`
+/// being one over how far the ray goes along each axis ([`over`]).
+#[inline]
+fn crossed(boxed: &Boxed, at: &Vector, over: &Vector, from: f64, to: f64) -> bool {
+    let (mut enters, mut leaves) = (from, to);
+    for axis in 0..3 {
+        let (one, other) = (
+            (boxed.min[axis] - at[axis]) * over[axis],
+            (boxed.max[axis] - at[axis]) * over[axis],
+        );
+        enters = enters.max(one.min(other));
+        leaves = leaves.min(one.max(other));
     }
+    enters <= leaves
 }
 
 /// One over how far a ray along `way` goes along each axis, and a great deal where it does not.
@@ -2344,7 +2277,7 @@ impl Standing {
     /// `corners`, triangles in the world, whichever clip they are of: a mesh's, or the two
     /// of a flat clip.
     pub fn over(clip: Id, opacity: f32, mut corners: Vec<[Vector; 3]>) -> Self {
-        let tree = Tree::over(
+        let tree = tree_over(
             &mut corners,
             LEAF,
             |triangle| {
@@ -2387,19 +2320,19 @@ impl Standing {
         let vec_f32 = |v: Vector| [v[0] as f32, v[1] as f32, v[2] as f32];
         let boxes = self
             .tree
-            .boxes
+            .nodes
             .iter()
             .map(|b| {
-                let (tri_start, tri_count) = match b.run {
+                let (tri_start, tri_count) = match b.leaf {
                     Some((start, end)) => (start as u32, (end - start) as u32),
                     None => (0, 0),
                 };
                 kerf_gpu::depth::BvhBox {
-                    least: rel(b.least),
-                    most: rel(b.most),
+                    least: rel(b.min),
+                    most: rel(b.max),
                     tri_start,
                     tri_count,
-                    after: b.after as u32,
+                    after: b.skip as u32,
                 }
             })
             .collect();
@@ -2419,10 +2352,10 @@ impl Standing {
     /// The box about all of it: nowhere, for a mesh of no triangles.
     fn about(&self) -> (Vector, Vector) {
         self.tree
-            .boxes
+            .nodes
             .first()
             .map_or(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |boxed| {
-                (boxed.least, boxed.most)
+                (boxed.min, boxed.max)
             })
     }
 
@@ -2470,7 +2403,7 @@ impl Standing {
     fn meets(&self, at: Vector, way: Vector, over: &Vector, reach: f64) -> Option<usize> {
         let mut met = None;
         self.tree.walk(
-            |boxed| boxed.crossed(&at, over, STARTS, reach),
+            |boxed| crossed(boxed, &at, over, STARTS, reach),
             |from, to| {
                 met = (from..to).find(|which| self.stops(*which, at, way, reach));
                 met.is_some()
@@ -2483,7 +2416,7 @@ impl Standing {
     /// the beam, which one walk of its tree says for all of the beam's rays.
     fn reached_by(&self, beam: &Beam) -> bool {
         self.tree.walk(
-            |boxed| !beam.clears_box(&boxed.least, &boxed.most),
+            |boxed| !beam.clears_box(&boxed.min, &boxed.max),
             |from, to| {
                 self.triangles[from..to]
                     .iter()
@@ -2503,7 +2436,7 @@ impl Standing {
         self.tree.walk(
             |boxed| {
                 let within = nearest.get().map_or(reach, |(along, _)| along);
-                boxed.crossed(&at, &over, 0.0, within)
+                crossed(boxed, &at, &over, 0.0, within)
             },
             |from, to| {
                 for triangle in &self.triangles[from..to] {
@@ -2537,7 +2470,7 @@ pub(in crate::draw) struct InTheWay {
 impl InTheWay {
     /// `meshes`, each in a box of the tree by itself.
     pub fn of(mut meshes: Vec<Standing>) -> Self {
-        let tree = Tree::over(
+        let tree = tree_over(
             &mut meshes,
             1,
             |mesh| mesh.about(),
@@ -2567,7 +2500,7 @@ impl InTheWay {
         let over = over(way);
         let mut through = 1.0f32;
         self.tree.walk(
-            |boxed| boxed.crossed(&at, &over, STARTS, reach),
+            |boxed| crossed(boxed, &at, &over, STARTS, reach),
             |from, to| {
                 for mesh in &self.meshes[from..to] {
                     if mesh.clip == *receiver {
@@ -2589,7 +2522,7 @@ impl InTheWay {
     /// that a ray of `beam` may meet, until it says that no more are wanted.
     pub fn reached(&self, beam: &Beam, mut each: impl FnMut(&Standing) -> bool) {
         self.tree.walk(
-            |boxed| !beam.clears_box(&boxed.least, &boxed.most),
+            |boxed| !beam.clears_box(&boxed.min, &boxed.max),
             |from, to| {
                 self.meshes[from..to]
                     .iter()
@@ -4019,28 +3952,22 @@ impl PackedRasterTextures {
     }
 }
 
-type MergedAtlasEntry = (Vec<u64>, Arc<super::gltf::GpuTextureAtlas>, Vec<u32>);
+type MergedAtlas = (Arc<super::gltf::GpuTextureAtlas>, Vec<u32>);
 
-fn merged_gpu_atlas(
-    unique_atlases: &[Arc<super::gltf::GpuTextureAtlas>],
-) -> (Arc<super::gltf::GpuTextureAtlas>, Vec<u32>) {
+fn merged_gpu_atlas(unique_atlases: &[Arc<super::gltf::GpuTextureAtlas>]) -> MergedAtlas {
     const MAX_MERGED: usize = 16;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<MergedAtlasEntry>>> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::Mutex<kerf_model::Recent<Vec<u64>, MergedAtlas>> =
+        std::sync::Mutex::new(kerf_model::Recent::holding(MAX_MERGED));
+    let cache = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
 
     let all_keyed = unique_atlases.iter().all(|a| a.cache_key != 0);
     let keys: Vec<u64> = unique_atlases.iter().map(|a| a.cache_key).collect();
-    if all_keyed {
-        let mut cache = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = cache.iter().position(|(k, _, _)| k == &keys) {
-            let entry = cache.remove(pos);
-            let res = (entry.1.clone(), entry.2.clone());
-            cache.push(entry);
-            return res;
-        }
+    if all_keyed && let Some(hit) = cache().get(&keys) {
+        return hit.clone();
     }
 
     let total_meta_words: usize = unique_atlases.iter().map(|a| a.meta_words).sum();
@@ -4079,15 +4006,10 @@ fn merged_gpu_atlas(
         cache_key,
     });
     if all_keyed {
-        let mut cache = CACHE
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !cache.iter().any(|(k, _, _)| k == &keys) {
-            cache.push((keys, atlas.clone(), atlas_level_base.clone()));
-            if cache.len() > MAX_MERGED {
-                cache.remove(0);
-            }
+        // One merged meanwhile by another thread stays: its key is what the GPU keeps it by.
+        let mut cache = cache();
+        if !cache.holds(&keys) {
+            cache.insert(keys, (atlas.clone(), atlas_level_base.clone()));
         }
     }
     (atlas, atlas_level_base)
@@ -5291,7 +5213,7 @@ mod tests {
         let (geo, open) = Mesh::atomic_seed_geo("sphere", [100.0, 140.0, 80.0]);
         let sphere = Mesh::from_geo_table(&geo, [1.0; 3], None, open);
         let sphere = standing("sphere", 1.0, &sphere, 0.0, [10.0, -20.0, 30.0]);
-        assert!(sphere.tree.boxes.len() > 100);
+        assert!(sphere.tree.nodes.len() > 100);
         let (mut met, mut passed) = (0, 0);
         for step in 0..400 {
             // From all around it, toward it and beside it.
@@ -5399,6 +5321,340 @@ mod tests {
                         "{name}: triangle {ti} has degenerate UV area2={area2} ({a:?}, {b:?}, {c:?})"
                     );
                 }
+            }
+        }
+    }
+
+    /// A box as it was kept before the shared tree kept it: about what, the run it holds where
+    /// it is not halved, and the box after it and all in it.
+    type BoxedBefore = (Vector, Vector, Option<(usize, usize)>, usize);
+
+    /// The tree as it was halved here before [`Tree`] built it, written out, kept to hold what
+    /// is built now to its boxes and its order.
+    fn halved_before<T>(
+        things: &mut [T],
+        (from, to): (usize, usize),
+        few: usize,
+        about: &impl Fn(&T) -> (Vector, Vector),
+        middle: &impl Fn(&T, usize) -> f64,
+        boxes: &mut Vec<BoxedBefore>,
+    ) {
+        let (mut least, mut most) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for thing in &things[from..to] {
+            let (low, high) = about(thing);
+            for axis in 0..3 {
+                least[axis] = least[axis].min(low[axis]);
+                most[axis] = most[axis].max(high[axis]);
+            }
+        }
+        let own = boxes.len();
+        boxes.push((least, most, Some((from, to)), 0));
+        if to - from > few {
+            let axis = (0..3)
+                .max_by(|a, b| (most[*a] - least[*a]).total_cmp(&(most[*b] - least[*b])))
+                .unwrap_or(0);
+            let half = from + (to - from) / 2;
+            things[from..to].select_nth_unstable_by(half - from, |a, b| {
+                middle(a, axis).total_cmp(&middle(b, axis))
+            });
+            halved_before(things, (half, to), few, about, middle, boxes);
+            halved_before(things, (from, half), few, about, middle, boxes);
+            boxes[own].2 = None;
+        }
+        boxes[own].3 = boxes.len();
+    }
+
+    fn box_bits(
+        least: Vector,
+        most: Vector,
+        run: Option<(usize, usize)>,
+        after: usize,
+    ) -> [u64; 9] {
+        let (from, to) = run.map_or((u64::MAX, u64::MAX), |(from, to)| (from as u64, to as u64));
+        let (least, most) = (least.map(f64::to_bits), most.map(f64::to_bits));
+        [
+            least[0],
+            least[1],
+            least[2],
+            most[0],
+            most[1],
+            most[2],
+            from,
+            to,
+            after as u64,
+        ]
+    }
+
+    fn tree_bits(tree: &Tree) -> Vec<[u64; 9]> {
+        tree.nodes
+            .iter()
+            .map(|boxed| box_bits(boxed.min, boxed.max, boxed.leaf, boxed.skip))
+            .collect()
+    }
+
+    fn before_bits(boxes: &[BoxedBefore]) -> Vec<[u64; 9]> {
+        boxes
+            .iter()
+            .map(|(least, most, run, after)| box_bits(*least, *most, *run, *after))
+            .collect()
+    }
+
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn within(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (self.next() >> 11) as f64 / (1u64 << 53) as f64 * (hi - lo)
+        }
+
+        /// `count` small triangles anywhere within `scale` of the middle.
+        fn soup(&mut self, count: usize, scale: f64) -> Vec<[Vector; 3]> {
+            (0..count)
+                .map(|_| {
+                    let middle = [0, 1, 2].map(|_| self.within(-scale, scale));
+                    [0, 1, 2].map(|_| middle.map(|at| at + self.within(-0.3, 0.3)))
+                })
+                .collect()
+        }
+    }
+
+    /// Whether what stands over `corners` has, to the bit, the boxes and the order of its
+    /// triangles that halving them as before gives.
+    fn stands_as_before(name: &str, corners: &[[Vector; 3]]) {
+        let stands = Standing::over(Id::new("a").unwrap(), 1.0, corners.to_vec());
+        let mut before = corners.to_vec();
+        let mut boxes = Vec::new();
+        let all = (0, before.len());
+        halved_before(
+            &mut before,
+            all,
+            LEAF,
+            &|triangle: &[Vector; 3]| {
+                let (mut least, mut most) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for corner in triangle {
+                    for axis in 0..3 {
+                        least[axis] = least[axis].min(corner[axis]);
+                        most[axis] = most[axis].max(corner[axis]);
+                    }
+                }
+                (least, most)
+            },
+            &|triangle: &[Vector; 3], axis| {
+                triangle[0][axis] + triangle[1][axis] + triangle[2][axis]
+            },
+            &mut boxes,
+        );
+        assert_eq!(
+            tree_bits(&stands.tree),
+            before_bits(&boxes),
+            "{name}: the boxes"
+        );
+        let bits = |triangles: &[[Vector; 3]]| -> Vec<u64> {
+            triangles
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|x| x.to_bits())
+                .collect()
+        };
+        let before: Vec<[Vector; 3]> = before
+            .into_iter()
+            .map(|[a, b, c]| [a, minus(b, a), minus(c, a)])
+            .collect();
+        assert_eq!(
+            bits(&stands.triangles),
+            bits(&before),
+            "{name}: the order of the triangles"
+        );
+    }
+
+    #[test]
+    fn the_shared_tree_halves_triangles_as_they_were_halved_here() {
+        let mut rng = Seeded(0x2545_f491_4f6c_dd1d);
+        // Soups of every size across a leaf and well past it.
+        for count in (0..=40).chain([63, 64, 65, 127, 128, 129, 300, 1000, 5000, 30_000]) {
+            for rep in 0..(if count <= 300 { 20 } else { 3 }) {
+                stands_as_before(&format!("soup {count}/{rep}"), &rng.soup(count, 5.0));
+            }
+        }
+        // The meshes the generators make, turned and placed.
+        for kind in ["box", "grid", "sphere", "tube", "line"] {
+            for (turn, place) in [
+                (0.0, [0.0; 3]),
+                (33.0, [10.0, -20.0, 30.0]),
+                (90.0, [0.5, 0.25, -7.0]),
+            ] {
+                let (geo, open) = Mesh::atomic_seed_geo(kind, [100.0, 140.0, 80.0]);
+                let mesh = Mesh::from_geo_table(&geo, [1.0; 3], None, open);
+                let (sin, cos) = f64::to_radians(turn).sin_cos();
+                let corners: Vec<[Vector; 3]> = mesh
+                    .triangles
+                    .iter()
+                    .map(|triangle| {
+                        triangle.map(|corner| {
+                            let [x, y, z] = mesh.points[corner as usize];
+                            add([x * cos + z * sin, y, z * cos - x * sin], place)
+                        })
+                    })
+                    .collect();
+                stands_as_before(&format!("{kind} turned {turn}"), &corners);
+            }
+        }
+        // A flat grid: no extent along one axis, and whole rows of equal middles at every cut.
+        for n in [1usize, 2, 3, 5, 8, 16, 64] {
+            let corners: Vec<[Vector; 3]> = (0..n)
+                .flat_map(|iy| (0..n).map(move |ix| (ix as f64, iy as f64)))
+                .flat_map(|(x, y)| {
+                    [
+                        [[x, y, 0.0], [x + 1.0, y, 0.0], [x, y + 1.0, 0.0]],
+                        [
+                            [x + 1.0, y, 0.0],
+                            [x + 1.0, y + 1.0, 0.0],
+                            [x, y + 1.0, 0.0],
+                        ],
+                    ]
+                })
+                .collect();
+            stands_as_before(&format!("flat grid {n}"), &corners);
+        }
+        // One triangle many times over; triangles of no area; all at one place; zeros of either
+        // sign, which are equal as numbers and not as the comparison has them.
+        for count in [1usize, 2, 8, 9, 16, 17, 33, 100, 1000] {
+            let each = |make: &dyn Fn(usize) -> [Vector; 3]| -> Vec<[Vector; 3]> {
+                (0..count).map(make).collect()
+            };
+            stands_as_before(
+                &format!("copies {count}"),
+                &each(&|_| [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+            );
+            stands_as_before(
+                &format!("points {count}"),
+                &each(&|k| [[k as f64, 1.0, 2.0]; 3]),
+            );
+            stands_as_before(
+                &format!("lines {count}"),
+                &each(&|k| {
+                    let k = (k % 5) as f64;
+                    [[k, 0.0, 0.0], [k + 1.0, 0.0, 0.0], [k + 2.0, 0.0, 0.0]]
+                }),
+            );
+            stands_as_before(&format!("one place {count}"), &each(&|_| [[3.0; 3]; 3]));
+            stands_as_before(
+                &format!("signed zeros {count}"),
+                &each(&|k| {
+                    if k % 2 == 0 {
+                        [[0.0, -0.0, 0.0]; 3]
+                    } else {
+                        [[-0.0, 0.0, -0.0]; 3]
+                    }
+                }),
+            );
+            stands_as_before(
+                &format!("mixed zeros {count}"),
+                &each(&|k| {
+                    let z = if k % 3 == 0 { -0.0 } else { 0.0 };
+                    [[z, k as f64 % 2.0, z], [z, 1.0, z], [z, 0.0, -z]]
+                }),
+            );
+        }
+        // What is not a number or has no end among the corners, which nothing here leaves out.
+        for count in [3usize, 9, 40, 400, 4000] {
+            for rep in 0..5 {
+                let mut corners = rng.soup(count, 5.0);
+                for (k, triangle) in corners.iter_mut().enumerate() {
+                    match (k + rep) % 6 {
+                        0 => triangle[k % 3][k % 3] = f64::NAN,
+                        2 => triangle[k % 3][(k + 1) % 3] = f64::INFINITY,
+                        4 => triangle[(k + 1) % 3][k % 3] = f64::NEG_INFINITY,
+                        5 if rep > 2 => triangle[0] = [-f64::NAN, f64::NAN, f64::MAX],
+                        _ => {}
+                    }
+                }
+                stands_as_before(&format!("not finite {count}/{rep}"), &corners);
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_tree_halves_a_scenes_meshes_as_they_were_halved_here() {
+        let mut rng = Seeded(0x9e37_79b9_7f4a_7c15);
+        for count in (0..=40).chain([100, 1000]) {
+            for rep in 0..10 {
+                let made: Vec<(String, Vec<[Vector; 3]>)> = (0..count)
+                    .map(|k| {
+                        // The last five on a lattice, so that many boxes have the same middles;
+                        // the very last with meshes of no triangles, whose boxes are nowhere.
+                        let place = if rep < 5 {
+                            [0, 1, 2].map(|_| rng.within(-50.0, 50.0))
+                        } else {
+                            [
+                                (rng.next() % 3) as f64 * 10.0,
+                                (rng.next() % 2) as f64 * 10.0,
+                                0.0,
+                            ]
+                        };
+                        let triangles = if rep == 9 {
+                            0
+                        } else {
+                            1 + (rng.next() % 12) as usize
+                        };
+                        let corners = if rep < 5 {
+                            rng.soup(triangles, 1.0)
+                        } else {
+                            vec![[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]]; triangles]
+                        };
+                        let corners = corners
+                            .into_iter()
+                            .map(|triangle| triangle.map(|corner| add(corner, place)))
+                            .collect();
+                        (format!("m{k}"), corners)
+                    })
+                    .collect();
+                let list = || -> Vec<Standing> {
+                    made.iter()
+                        .map(|(id, corners)| {
+                            Standing::over(Id::new(id).unwrap(), 0.5, corners.clone())
+                        })
+                        .collect()
+                };
+                let in_the_way = InTheWay::of(list());
+                let mut before = list();
+                let mut boxes = Vec::new();
+                let all = (0, before.len());
+                halved_before(
+                    &mut before,
+                    all,
+                    1,
+                    &|mesh: &Standing| mesh.about(),
+                    &|mesh: &Standing, axis| {
+                        let (least, most) = mesh.about();
+                        least[axis] + most[axis]
+                    },
+                    &mut boxes,
+                );
+                let name = format!("scene of {count}/{rep}");
+                assert_eq!(
+                    tree_bits(&in_the_way.tree),
+                    before_bits(&boxes),
+                    "{name}: the boxes"
+                );
+                let clips = |meshes: &[Standing]| {
+                    meshes
+                        .iter()
+                        .map(|mesh| mesh.clip.to_string())
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    clips(&in_the_way.meshes),
+                    clips(&before),
+                    "{name}: the order of the meshes"
+                );
             }
         }
     }

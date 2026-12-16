@@ -65,6 +65,8 @@ pub enum Error {
     StartPastView,
     /// An accessor's elements run past its buffer.
     BufferEndsEarly,
+    /// Its nodes are no tree: one is under itself, or under two.
+    Ring,
 }
 
 impl fmt::Display for Error {
@@ -103,6 +105,7 @@ impl fmt::Display for Error {
             Self::PastView => f.write_str("an accessor runs past its buffer view"),
             Self::StartPastView => f.write_str("an accessor starts past its buffer view's end"),
             Self::BufferEndsEarly => f.write_str("a buffer ends early"),
+            Self::Ring => f.write_str("its nodes go round in a ring"),
         }
     }
 }

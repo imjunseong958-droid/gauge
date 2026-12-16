@@ -1,6 +1,8 @@
 //! Where a solved camera is at given times of its video: what `kerf world track --sample-at`
 //! adds to a track.
 
+use kerf_geom::lie::Se3;
+use kerf_geom::place::Lens;
 use serde::{Deserialize, Serialize};
 
 use crate::camera_track::{CameraKeyframe, CameraTrackResult};
@@ -21,204 +23,6 @@ pub struct SampledCameraKey {
     pub tilt: f64,
     pub roll: f64,
     pub fov: f64,
-}
-
-type Mat3 = [[f64; 3]; 3];
-
-/// A rigid pose: a turn and a place.
-#[derive(Clone, Copy, Debug)]
-struct Pose {
-    r: Mat3,
-    t: [f64; 3],
-}
-
-/// The distance at which a clip at z = 0 is its flat self, in frame heights.
-fn resting_distance() -> f64 {
-    kerf_geom::place::Camera::resting_distance_norm()
-}
-
-fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
-    // Each sum from zero and left to right, as the SDK's poses were multiplied: the same
-    // cameras to the last bit.
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| 0.0 + a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c])
-    })
-}
-
-fn apply(a: &Mat3, v: [f64; 3]) -> [f64; 3] {
-    [
-        a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
-        a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
-        a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
-    ]
-}
-
-fn skew(w: [f64; 3]) -> Mat3 {
-    [[0.0, -w[2], w[1]], [w[2], 0.0, -w[0]], [-w[1], w[0], 0.0]]
-}
-
-/// `identity + a * k + b * k2`, cell by cell.
-fn about(k: &Mat3, k2: &Mat3, a: f64, b: f64) -> Mat3 {
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| (if r == c { 1.0 } else { 0.0 }) + a * k[r][c] + b * k2[r][c])
-    })
-}
-
-/// Shepperd's rotation matrix to unit quaternion `(x, y, z, w)`, delegated to `kerf_geom::lie::Quat`.
-pub(crate) fn quaternion_of(r: &Mat3) -> [f64; 4] {
-    let q = kerf_geom::lie::Quat::from_basis(
-        [r[0][0], r[1][0], r[2][0]],
-        [r[0][1], r[1][1], r[2][1]],
-        [r[0][2], r[1][2], r[2][2]],
-    );
-    [q.x, q.y, q.z, q.w]
-}
-
-fn turn_log(r: &Mat3) -> [f64; 3] {
-    let trace = r[0][0] + r[1][1] + r[2][2];
-    let cos = (0.5 * (trace - 1.0)).clamp(-1.0, 1.0);
-    let angle = cos.acos();
-    if angle < 1e-7 {
-        return [
-            0.5 * (r[2][1] - r[1][2]),
-            0.5 * (r[0][2] - r[2][0]),
-            0.5 * (r[1][0] - r[0][1]),
-        ];
-    }
-    if std::f64::consts::PI - angle < 1e-4 {
-        // Near a half turn the axis is read from the quaternion.
-        let [qx, qy, qz, qw] = quaternion_of(r);
-        let length = (qx * qx + qy * qy + qz * qz).sqrt();
-        if length < 1e-12 {
-            return [0.0, 0.0, 0.0];
-        }
-        let sign = if qw < 0.0 { -1.0 } else { 1.0 };
-        let around = 2.0 * length.atan2(qw.abs());
-        let s = sign * around / length;
-        return [qx * s, qy * s, qz * s];
-    }
-    let s = angle / (2.0 * angle.sin());
-    [
-        (r[2][1] - r[1][2]) * s,
-        (r[0][2] - r[2][0]) * s,
-        (r[1][0] - r[0][1]) * s,
-    ]
-}
-
-impl Pose {
-    /// `Ry(ry) * Rx(rx) * Rz(rz)` in degrees, at `t`.
-    fn turned(rx: f64, ry: f64, rz: f64, t: [f64; 3]) -> Self {
-        let (cx, sx) = (rx.to_radians().cos(), rx.to_radians().sin());
-        let (cy, sy) = (ry.to_radians().cos(), ry.to_radians().sin());
-        let (cz, sz) = (rz.to_radians().cos(), rz.to_radians().sin());
-        let about_x = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
-        let about_y = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
-        let about_z = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
-        Self {
-            r: mul(&mul(&about_y, &about_x), &about_z),
-            t,
-        }
-    }
-
-    /// `(rx, ry, rz)` in degrees of `Ry(ry) * Rx(rx) * Rz(rz)`.
-    fn turns(&self) -> [f64; 3] {
-        let rx = (-self.r[1][2]).clamp(-1.0, 1.0).asin();
-        let (ry, rz) = if rx.cos().abs() > 1e-7 {
-            (
-                self.r[0][2].atan2(self.r[2][2]),
-                self.r[1][0].atan2(self.r[1][1]),
-            )
-        } else {
-            ((-self.r[2][0]).atan2(self.r[0][0]), 0.0)
-        };
-        [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
-    }
-
-    fn then(&self, other: &Self) -> Self {
-        let moved = apply(&self.r, other.t);
-        Self {
-            r: mul(&self.r, &other.r),
-            t: [
-                self.t[0] + moved[0],
-                self.t[1] + moved[1],
-                self.t[2] + moved[2],
-            ],
-        }
-    }
-
-    fn inverse(&self) -> Self {
-        let back: Mat3 = std::array::from_fn(|r| std::array::from_fn(|c| self.r[c][r]));
-        Self {
-            t: apply(&back, [-self.t[0], -self.t[1], -self.t[2]]),
-            r: back,
-        }
-    }
-
-    /// The Lie exponential of a twist: a turn `w` and a travel `v`.
-    fn exp(w: [f64; 3], v: [f64; 3]) -> Self {
-        let th2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
-        let k = skew(w);
-        let k2 = mul(&k, &k);
-        let (a, b, c) = if th2 < 1e-10 {
-            (
-                1.0 - th2 / 6.0 + (th2 * th2) / 120.0,
-                0.5 - th2 / 24.0 + (th2 * th2) / 720.0,
-                1.0 / 6.0 - th2 / 120.0 + (th2 * th2) / 5040.0,
-            )
-        } else {
-            let th = th2.sqrt();
-            (
-                th.sin() / th,
-                (1.0 - th.cos()) / th2,
-                (th - th.sin()) / (th2 * th),
-            )
-        };
-        Self {
-            r: about(&k, &k2, a, b),
-            t: apply(&about(&k, &k2, b, c), v),
-        }
-    }
-
-    /// The twist whose exponential this is.
-    fn log(&self) -> ([f64; 3], [f64; 3]) {
-        let w = turn_log(&self.r);
-        let th2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
-        let c = if th2 < 1e-10 {
-            1.0 / 12.0 + th2 / 720.0
-        } else {
-            let th = th2.sqrt();
-            let half = 0.5 * th;
-            (1.0 - th * half.cos() / (2.0 * half.sin())) / th2
-        };
-        let k = skew(w);
-        let k2 = mul(&k, &k);
-        (w, apply(&about(&k, &k2, -0.5, c), self.t))
-    }
-
-    /// The shortest way from this pose to `other`, `alpha` of the way along.
-    fn toward(&self, other: &Self, alpha: f64) -> Self {
-        let a = alpha.clamp(0.0, 1.0);
-        if a <= 0.0 {
-            return *self;
-        }
-        if a >= 1.0 {
-            return *other;
-        }
-        let (w, v) = self.inverse().then(other).log();
-        self.then(&Self::exp(
-            [w[0] * a, w[1] * a, w[2] * a],
-            [v[0] * a, v[1] * a, v[2] * a],
-        ))
-    }
-}
-
-fn pose_of(key: &SampledCameraKey, aspect: f64) -> Pose {
-    Pose::turned(
-        key.tilt,
-        key.pan,
-        key.roll,
-        [key.x * aspect, key.y, key.z - resting_distance()],
-    )
 }
 
 /// A camera's keys in the order of their times, and the camera they give at any time.
@@ -271,22 +75,37 @@ impl Keyed {
             if k0.t <= t && t <= k1.t {
                 let span = k1.t - k0.t;
                 let alpha = (t - k0.t) / (if span > 1e-9 { span } else { 1e-9 });
-                let pose = pose_of(&k0, self.aspect).toward(&pose_of(&k1, self.aspect), alpha);
-                let [tilt, pan, roll] = pose.turns();
+                // The frame as `aspect` across and one down: places in frame heights.
+                let frame = (self.aspect, 1.0);
+                let pose = |key: &SampledCameraKey| {
+                    let lens = Lens {
+                        at: [key.x, key.y, key.z],
+                        tilt: key.tilt,
+                        pan: key.pan,
+                        roll: key.roll,
+                        fov: key.fov,
+                    };
+                    Se3::from_lens(&lens, frame)
+                };
+                // A key's own pose at its own time, and between two the shortest way.
+                let (from, to) = (pose(&k0), pose(&k1));
+                let between = if alpha <= 0.0 {
+                    from
+                } else if alpha >= 1.0 {
+                    to
+                } else {
+                    from.interpolate(&to, alpha)
+                };
+                let lens = between.to_lens(frame, k0.fov + (k1.fov - k0.fov) * alpha);
                 return SampledCameraKey {
                     t,
-                    x: pose.t[0]
-                        / (if self.aspect > 1e-9 {
-                            self.aspect
-                        } else {
-                            1e-9
-                        }),
-                    y: pose.t[1],
-                    z: pose.t[2] + resting_distance(),
-                    pan,
-                    tilt,
-                    roll,
-                    fov: k0.fov + (k1.fov - k0.fov) * alpha,
+                    x: lens.at[0],
+                    y: lens.at[1],
+                    z: lens.at[2],
+                    pan: lens.pan,
+                    tilt: lens.tilt,
+                    roll: lens.roll,
+                    fov: lens.fov,
                 };
             }
         }
@@ -372,27 +191,144 @@ mod tests {
     }
 
     #[test]
-    fn a_pose_carried_part_of_the_way_and_the_rest_arrives() {
-        let from = Pose::turned(10.0, -35.0, 4.0, [0.2, -0.1, 1.0]);
-        let to = Pose::turned(-20.0, 50.0, 170.0, [-0.4, 0.3, 2.0]);
-        let part = from.toward(&to, 0.37);
-        let rest = part.toward(&to, 1.0 - 1e-12);
-        for r in 0..3 {
-            assert!((rest.t[r] - to.t[r]).abs() < 1e-9);
-            for c in 0..3 {
-                assert!((rest.r[r][c] - to.r[r][c]).abs() < 1e-9);
+    fn a_camera_between_two_keys_is_on_the_one_way_between_them() {
+        let keys = |x: [f64; 2], pan: [f64; 2], tilt: [f64; 2], roll: [f64; 2]| Keyed {
+            keys: (0..2)
+                .map(|i| SampledCameraKey {
+                    t: i as f64,
+                    x: x[i],
+                    y: -0.1 + 0.4 * i as f64,
+                    z: 0.3 * i as f64,
+                    pan: pan[i],
+                    tilt: tilt[i],
+                    roll: roll[i],
+                    fov: 40.0 + 20.0 * i as f64,
+                })
+                .collect(),
+            aspect: 16.0 / 9.0,
+        };
+        let whole = keys([0.2, -0.4], [-35.0, 50.0], [10.0, -20.0], [4.0, 170.0]);
+        // Part of the way and then the rest of it arrives: the way is one way.
+        let part = whole.at(0.37);
+        let rest = Keyed {
+            keys: vec![SampledCameraKey { t: 0.0, ..part }, whole.keys[1]],
+            aspect: whole.aspect,
+        }
+        .at(1.0 - 1e-12);
+        let to = whole.keys[1];
+        for (got, asked) in [
+            (rest.x, to.x),
+            (rest.y, to.y),
+            (rest.z, to.z),
+            (rest.pan, to.pan),
+            (rest.tilt, to.tilt),
+            (rest.roll, to.roll),
+        ] {
+            assert!((got - asked).abs() < 1e-9, "{rest:?}");
+        }
+        // A key's time gives the key, read back as the same turn.
+        let at_key = keys([0.0, 0.0], [-40.0, -40.0], [12.0, 12.0], [75.0, 75.0]).at(0.5);
+        for (got, asked) in [
+            (at_key.tilt, 12.0),
+            (at_key.pan, -40.0),
+            (at_key.roll, 75.0),
+        ] {
+            assert!((got - asked).abs() < 1e-9, "{at_key:?}");
+        }
+    }
+
+    /// Cameras between two keys as the pose this file once worked out by hand gave them, to
+    /// the bit (place, then pan, tilt and roll, then the lens), before it asked
+    /// [`kerf_geom::lie::Se3`]: six pairs of keys as a tracker gives them, close together,
+    /// and two far apart. The shared pose gives the same cameras to within what either
+    /// rounds to.
+    #[test]
+    fn a_camera_between_two_keys_is_where_the_pose_worked_out_here_put_it() {
+        type Key = [f64; 8];
+        let key = |[t, x, y, z, pan, tilt, roll, fov]: Key| SampledCameraKey {
+            t,
+            x,
+            y,
+            z,
+            pan,
+            tilt,
+            roll,
+            fov,
+        };
+        #[rustfmt::skip]
+        let cases: [(f64, f64, Key, Key, [u64; 7]); 8] = [
+            (
+                1.7777777777777777,
+                0.2967422603733919,
+                [0.0, -0.09446681356290873, 0.2240106129432185, -0.2944172108572284, -3.610903986772705, 6.04900770032128, -4.317970976674436, 34.51844304248705],
+                [0.6924671917293702, -0.08026654741164237, 0.2061456580842201, -0.2816897956129906, -2.7360883976934436, 5.877469730469134, -4.225859516484808, 34.51844304248705],
+                [0xbfb6a128c3ff64d0, 0x3fcbb1379c654736, 0xbfd27db7c342eb10, 0xc009e33b271de0c0, 0x4017e7161055caea, 0xc0111cd948cf9483, 0x4041425c5774290a],
+            ),
+            (
+                2.39,
+                0.46563914392919087,
+                [0.0, -0.19136970092186123, -0.19726971282035533, -0.012960846788758085, -24.923591283013742, 15.31950285022856, -1.3647866352150495, 25.89652403462462],
+                [0.48459920317360833, -0.1734238905329058, -0.20765286102871297, -0.0038939049698990813, -24.153372161894726, 15.99932412698789, -1.5457386307543832, 25.89652403462462],
+                [0xbfc649cce37d7aab, 0xbfca870c3d7cee04, 0xbf71587962a0a500, 0xc0382efac6daf181, 0x402ff203697bb65d, 0xbff89f0826afa8b3, 0x4039e5829960ca6c],
+            ),
+            (
+                0.5625,
+                0.35457688395137715,
+                [0.0, -0.06919838316288665, -0.08457186624259214, -0.0009871364520575021, 21.25042343929556, 14.05809190321203, -2.8832411511523537, 39.71602449087625],
+                [0.6598103278945534, -0.07612418400202085, -0.09660702752349382, 0.007500185877924642, 20.424582702128443, 13.812265594134997, -2.5303215175008624, 39.71602449087625],
+                [0xbfb2aa3012f9f421, 0xbfb74e445624aadb, 0x3f6d513743197a00, 0x4034ce8466bc940f, 0x402bd9ca7d47b5c9, 0xc0058d4ba05c0ade, 0x4043dba6b0c5b96a],
+            ),
+            (
+                1.0,
+                0.46966185177326053,
+                [0.0, 0.2213266515072962, 0.15330840241176874, 0.11905522044203926, -22.19849118828615, -18.428520333886695, -2.6245326303014718, 31.471814359802686],
+                [0.9598264163808728, 0.2323505992622423, 0.13644111153390737, 0.11970405394377968, -21.801166301180796, -18.070243053971748, -3.079737216856777, 31.471814359802686],
+                [0x3fcd057fddc913e4, 0x3fc2916464052b98, 0x3fbe90cd60e1c630, 0xc03600eba2620ac1, 0xc03240eacdfc26ca, 0xc006c82000ea056b, 0x403f78c8d36d22be],
+            ),
+            (
+                0.5625,
+                0.3869412406454314,
+                [0.0, -0.22292456726645488, 0.2045358589350263, -0.014963589346941475, -4.328746270202004, 1.6942834759433758, 0.37180741689883945, 26.82207812967492],
+                [0.5508613527071888, -0.2129226105548766, 0.20961750789435976, 0.004046583420554448, -3.838888222373003, 0.8131291389728943, 0.04962742746107274, 26.82207812967492],
+                [0xbfcba3c9548cb92c, 0x3fcaa25a89e51ca2, 0xbf5a2b318ec8c800, 0xc00fe19a665cac14, 0x3ff13363b5c2c38c, 0x3fc2b92a0ce2062f, 0x403ad273b659b5ec],
+            ),
+            (
+                1.0,
+                0.2441245881638019,
+                [0.0, -0.19338022034930655, 0.05188890284060749, -0.03590018181863841, 10.743091355178471, -6.506203531620166, 4.242342910429381, 65.03985915878742],
+                [0.6654418720208692, -0.20271559862694288, 0.0583496887466539, -0.05517180133160613, 11.484137985627415, -5.841660890765007, 4.211941099755901, 65.03985915878742],
+                [0xbfc930077ad34853, 0x3fabc4262f9528fd, 0xbfa6031f95fd4ca0, 0x402607bb86de6aee, 0xc0190cc0f453a69c, 0x4010ebb493b01ea8, 0x4050428d0d6ddc09],
+            ),
+            (
+                1.7777777777777777,
+                0.028439747230769585,
+                [0.0, 2.8711155786421303, 1.6145817060810206, -2.7892162772742806, 107.42776309274564, 75.02920960068559, -144.59515543609743, 40.455750793938584],
+                [0.5, 0.5884899090378557, -1.5020220852980468, -2.174925518861749, -152.30825904820688, 60.93810690145688, -138.91810815800835, 78.56800345551541],
+                [0x4005f692cf07340d, 0x3ff7161984e9cc36, 0xc0076034c67978cc, 0x405ce1957521c6f2, 0x4052a038b4c2b0e1, 0xc061b8a1c27a45fc, 0x40454fd0b2b16a9e],
+            ),
+            (
+                1.0,
+                0.3731603761748483,
+                [0.0, 0.6678142758208514, 0.41204025122408083, 1.9582913282739565, 84.50856257792321, -46.70527742605451, 156.79555812599233, 25.5014046625331],
+                [0.5, 1.8006492896049613, -1.2722310842981386, 1.709599115020752, -127.90070657837191, 71.67133609177873, 165.66397895864424, 86.61714684759187],
+                [0x3ffbebf8ad7e0e40, 0xbfe6fa4b0fcb9772, 0x3ff78c9ba969b3a8, 0x4064e61bf025c388, 0x40466c8d63691249, 0x405d008705d51245, 0x4051c7412605d5af],
+            ),
+        ];
+        for (aspect, t, from, to, before) in cases {
+            let keyed = Keyed {
+                keys: vec![key(from), key(to)],
+                aspect,
+            };
+            let got = keyed.at(t);
+            let before = before.map(f64::from_bits);
+            for (got, before) in [got.x, got.y, got.z].into_iter().zip(&before[..3]) {
+                assert!((got - before).abs() < 1e-12, "t {t}: {got} for {before}");
             }
-        }
-        // And the way is one way: half of it twice is the whole of it.
-        let half = from.toward(&to, 0.5);
-        let (w, v) = from.inverse().then(&half).log();
-        let whole = from.then(&Pose::exp(w.map(|x| x * 2.0), v.map(|x| x * 2.0)));
-        for r in 0..3 {
-            assert!((whole.t[r] - to.t[r]).abs() < 1e-9);
-        }
-        let turns = Pose::turned(12.0, -40.0, 75.0, [0.0; 3]).turns();
-        for (got, asked) in turns.iter().zip([12.0, -40.0, 75.0]) {
-            assert!((got - asked).abs() < 1e-9, "{turns:?}");
+            // Degrees.
+            for (got, before) in [got.pan, got.tilt, got.roll].into_iter().zip(&before[3..6]) {
+                assert!((got - before).abs() < 1e-11, "t {t}: {got} for {before}");
+            }
+            assert_eq!(got.fov.to_bits(), before[6].to_bits(), "t {t}");
         }
     }
 

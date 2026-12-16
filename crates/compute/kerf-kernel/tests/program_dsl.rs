@@ -613,6 +613,7 @@ fn burn_edge_glows_on_the_front_and_not_behind_or_ahead_of_it() {
             normal: None,
             velocity: None,
             ids: None,
+            third: None,
             uniforms: &uniforms,
         })
     };

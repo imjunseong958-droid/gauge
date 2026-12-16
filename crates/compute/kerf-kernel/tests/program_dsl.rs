@@ -200,6 +200,7 @@ fn every_stdlib_transition_is_a_at_progress_zero_and_b_at_progress_one() {
                         normal: None,
                         velocity: None,
                         ids: None,
+                        third: None,
                         uniforms: &uniforms,
                     });
                     let off: Vec<f32> = img

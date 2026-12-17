@@ -642,13 +642,18 @@ impl Turn {
     /// folder `directory` where it is inside it, so that a project moved still finds it.
     pub(crate) fn file(&mut self, directory: &Path, path: &str) {
         let path = Path::new(path);
-        let kept = match path.strip_prefix(directory) {
-            Ok(inside) => inside
+        // A tool may say the folder as the disk has it, links followed.
+        let inside = path.strip_prefix(directory).ok().or_else(|| {
+            let directory = kerf_paths::canonicalize(directory).ok()?;
+            path.strip_prefix(directory).ok()
+        });
+        let kept = match inside {
+            Some(inside) => inside
                 .components()
                 .map(|part| part.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/"),
-            Err(_) => path.to_string_lossy().into_owned(),
+            None => path.to_string_lossy().into_owned(),
         };
         if !kept.is_empty() && self.files.len() < MOST_FILES && !self.files.contains(&kept) {
             self.files.push(kept);

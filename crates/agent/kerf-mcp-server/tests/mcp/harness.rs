@@ -964,18 +964,30 @@ fn renders_are_waited_for_or_cancelled_before_the_process_exits() {
     assert_eq!(left, 0);
 }
 
+/// Whether `file` is right in the `deliveries` folder of the project at `directory`, however
+/// either path is written.
+fn in_deliveries(directory: &Path, file: &Path) -> bool {
+    let Some(folder) = file.parent() else {
+        return false;
+    };
+    folder.file_name().is_some_and(|name| name == "deliveries")
+        && folder
+            .parent()
+            .and_then(|project| kerf_paths::canonicalize(project).ok())
+            == kerf_paths::canonicalize(directory).ok()
+}
+
 #[test]
 fn the_finished_file_goes_to_deliveries_under_the_sequences_name() {
     let Some((directory, router)) = router() else {
         return;
     };
-    let deliveries = directory.path().join("deliveries");
     // The cut, whole, as a copy to send round: what the person keeps, where
     // deliveries are kept.
     let review = ok(&router, "render", json!({"quality": "review"}));
     assert_eq!(review["deliverable"], true, "{review}");
     let output = PathBuf::from(review["output"].as_str().unwrap());
-    assert_eq!(output.parent(), Some(deliveries.as_path()), "{review}");
+    assert!(in_deliveries(directory.path(), &output), "{review}");
     let stem = output.file_stem().unwrap().to_string_lossy().into_owned();
     assert!(stem.ends_with("_review"), "{review}");
     assert_eq!(output.extension().unwrap(), "mp4", "{review}");
@@ -993,18 +1005,16 @@ fn the_finished_file_goes_to_deliveries_under_the_sequences_name() {
         "render",
         json!({"quality": "master", "name": "Final"}),
     );
-    assert_eq!(
-        PathBuf::from(master["output"].as_str().unwrap()),
-        deliveries.join("Final.mov"),
-        "{master}"
-    );
+    let master = PathBuf::from(master["output"].as_str().unwrap());
+    assert!(in_deliveries(directory.path(), &master), "{master:?}");
+    assert_eq!(master.file_name().unwrap(), "Final.mov");
     let small = ok(
         &router,
         "render",
         json!({"quality": "master", "codec": "h264"}),
     );
     let small = PathBuf::from(small["output"].as_str().unwrap());
-    assert_eq!(small.parent(), Some(deliveries.as_path()));
+    assert!(in_deliveries(directory.path(), &small), "{small:?}");
     assert_eq!(small.extension().unwrap(), "mp4");
     assert!(small
         .file_stem()
@@ -1018,7 +1028,7 @@ fn the_finished_file_goes_to_deliveries_under_the_sequences_name() {
         let check = ok(&router, "render", arguments.clone());
         assert_eq!(check["deliverable"], false, "{arguments}: {check}");
         let output = PathBuf::from(check["output"].as_str().unwrap());
-        assert_ne!(output.parent(), Some(deliveries.as_path()), "{check}");
+        assert!(!in_deliveries(directory.path(), &output), "{check}");
         let read = ok(&router, "render", json!({"job": check["job"]}));
         assert_eq!(read["deliverable"], false, "{arguments}: {read}");
     }
@@ -1064,11 +1074,7 @@ fn captions_are_handed_off_as_subtitles_beside_the_deliveries() {
             json!({"handoff": format, "proposal": proposal}),
         );
         let output = PathBuf::from(handed["output"].as_str().unwrap());
-        assert_eq!(
-            output.parent(),
-            Some(directory.path().join("deliveries").as_path()),
-            "{handed}"
-        );
+        assert!(in_deliveries(directory.path(), &output), "{handed}");
         assert_eq!(output.extension().unwrap(), format, "{handed}");
         let text = std::fs::read_to_string(&output).unwrap();
         assert!(text.starts_with(starts), "{text}");

@@ -1068,16 +1068,18 @@ module crates/compute/kerf-sim/src/coupling.rs pub
 module crates/compute/kerf-sim/src/director.rs pub
 module crates/compute/kerf-sim/src/fluid/advect.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
-module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1214
+module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1129
 module crates/compute/kerf-sim/src/fluid/sgs.rs
 module crates/compute/kerf-sim/src/fracture/equilibrium.rs
 module crates/compute/kerf-sim/src/fracture/mod.rs pub
 module crates/compute/kerf-sim/src/fracture/narrowphase.rs
-module crates/compute/kerf-sim/src/ipc/mod.rs pub lines=854
+module crates/compute/kerf-sim/src/ipc/mod.rs pub
+module crates/compute/kerf-sim/src/ipc/pairs.rs
 module crates/compute/kerf-sim/src/ipc/planar_dat.rs
 module crates/compute/kerf-sim/src/lib.rs
 module crates/compute/kerf-sim/src/mpm/implicit_flip.rs
-module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=1109
+module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=1036
+module crates/compute/kerf-sim/src/mpm/transfer.rs
 module crates/compute/kerf-sim/src/obstacle.rs
 module crates/compute/kerf-sim/src/port_hamiltonian.rs pub
 module crates/compute/kerf-sim/src/rod.rs pub

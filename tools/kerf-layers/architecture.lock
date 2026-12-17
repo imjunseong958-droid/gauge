@@ -1025,7 +1025,8 @@ module crates/compute/kerf-gpu/src/kept.rs pub
 module crates/compute/kerf-gpu/src/lib.rs lines=3711
 module crates/compute/kerf-gpu/src/motion.rs pub
 module crates/compute/kerf-gpu/src/mpm.rs pub lines=1299
-module crates/compute/kerf-gpu/src/oracle.rs
+module crates/compute/kerf-gpu/src/oracle/mod.rs
+module crates/compute/kerf-gpu/src/oracle/opgraph.rs
 module crates/compute/kerf-gpu/src/pass.rs pub
 module crates/compute/kerf-gpu/src/pyramid.rs pub
 module crates/compute/kerf-gpu/src/vbd.rs pub

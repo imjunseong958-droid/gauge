@@ -10,14 +10,15 @@
 
 use std::sync::Arc;
 
-use kerf_gpu::fluid::{FluidAdvectParams, FluidProjectParams};
+use kerf_gpu::fluid::{FluidAdvectParams, FluidProjectParams, MacVelocitySlice, SparseBrickGrid};
 use kerf_gpu::{
-    Gpu, GpuMpmSession, MpmBatchParams, MpmBatchState, MpmGpuMaterial, VbdMeshState, VbdStepParams,
+    AvbdParams, Gpu, GpuMpmSession, MpmBatchParams, MpmBatchState, MpmGpuMaterial, VbdMeshState,
+    VbdStepParams,
 };
 use kerf_sim::fluid::{FluidEmitter, FluidGrid, FluidStepStats};
 use kerf_sim::mpm::{lame_params, MpmMaterial, MpmSolver, MpmStepStats};
 use kerf_sim::surface::{SurfaceElasticModel, SurfaceMeshSpec, SurfaceState, VertexColoring};
-use kerf_world::backend::{GpuMpmHandle, SimGpuBackend, VbdSurfaceRequest};
+use kerf_world::backend::{AvbdSurfaceConfig, GpuMpmHandle, SimGpuBackend, VbdSurfaceRequest};
 
 fn convert_mpm_material(mat: MpmMaterial) -> MpmGpuMaterial {
     match mat {
@@ -59,6 +60,40 @@ fn convert_mpm_material(mat: MpmMaterial) -> MpmGpuMaterial {
     }
 }
 
+fn push_solver_particles(solver: &MpmSolver, is_liquid: bool, state: &mut MpmBatchState) {
+    for p in solver.particles() {
+        state.pos_mass.push([
+            p.pos[0] as f32,
+            p.pos[1] as f32,
+            p.pos[2] as f32,
+            p.mass as f32,
+        ]);
+        state.vel_vol.push([
+            p.vel[0] as f32,
+            p.vel[1] as f32,
+            p.vel[2] as f32,
+            p.vol0 as f32,
+        ]);
+        for row in &p.c {
+            for &v in row {
+                state.c_mat.push(v as f32);
+            }
+        }
+        if is_liquid {
+            state
+                .f_mat
+                .extend_from_slice(&[p.jp as f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        } else {
+            for row in &p.f {
+                for &v in row {
+                    state.f_mat.push(v as f32);
+                }
+            }
+        }
+        state.jp.push(p.jp as f32);
+    }
+}
+
 fn pack_mpm_batch(
     solver: &MpmSolver,
     dt: f64,
@@ -68,49 +103,18 @@ fn pack_mpm_batch(
     }
     let cfg = solver.config();
     let gpu_mat = convert_mpm_material(cfg.material);
-
     let substeps = solver.compute_cfl_substeps(dt);
     let sub_dt = (dt / substeps as f64) as f32;
     let n = solver.particles().len();
-
-    let mut pos_mass = Vec::with_capacity(n);
-    let mut vel_vol = Vec::with_capacity(n);
-    let mut c_mat = Vec::with_capacity(n * 9);
-    let mut f_mat = Vec::with_capacity(n * 9);
-    let mut jp = Vec::with_capacity(n);
-
-    for p in solver.particles() {
-        pos_mass.push([
-            p.pos[0] as f32,
-            p.pos[1] as f32,
-            p.pos[2] as f32,
-            p.mass as f32,
-        ]);
-        vel_vol.push([
-            p.vel[0] as f32,
-            p.vel[1] as f32,
-            p.vel[2] as f32,
-            p.vol0 as f32,
-        ]);
-        for row in &p.c {
-            for &v in row {
-                c_mat.push(v as f32);
-            }
-        }
-        match cfg.material {
-            MpmMaterial::Liquid { .. } => {
-                f_mat.extend_from_slice(&[p.jp as f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-            }
-            _ => {
-                for row in &p.f {
-                    for &v in row {
-                        f_mat.push(v as f32);
-                    }
-                }
-            }
-        }
-        jp.push(p.jp as f32);
-    }
+    let is_liquid = matches!(cfg.material, MpmMaterial::Liquid { .. });
+    let mut state = MpmBatchState {
+        pos_mass: Vec::with_capacity(n),
+        vel_vol: Vec::with_capacity(n),
+        c_mat: Vec::with_capacity(n * 9),
+        f_mat: Vec::with_capacity(n * 9),
+        jp: Vec::with_capacity(n),
+    };
+    push_solver_particles(solver, is_liquid, &mut state);
 
     let params = MpmBatchParams {
         dims: [cfg.dims[0] as u32, cfg.dims[1] as u32, cfg.dims[2] as u32],
@@ -135,16 +139,8 @@ fn pack_mpm_batch(
         material: gpu_mat,
     };
 
-    let mut state = MpmBatchState {
-        pos_mass,
-        vel_vol,
-        c_mat,
-        f_mat,
-        jp,
-    };
     // Spatially sort along the 3D Morton Z-curve so GPU workgroups coalesce P2G/G2P memory access.
     let perm = kerf_gpu::sort_mpm_particles_morton(&mut state, params.origin, params.voxel_size, n);
-    let is_liquid = matches!(cfg.material, MpmMaterial::Liquid { .. });
     Some((params, state, perm, is_liquid, substeps))
 }
 
@@ -214,42 +210,15 @@ pub fn step_mpm_batch_solvers_gpu(solvers: &mut [MpmSolver], dt: f64) -> Option<
     let batch_size = solvers.len();
     let total = batch_size * p_per_env;
     let is_liquid = matches!(ref_cfg.material, MpmMaterial::Liquid { .. });
-    let mut pos_mass = Vec::with_capacity(total);
-    let mut vel_vol = Vec::with_capacity(total);
-    let mut c_mat = Vec::with_capacity(total * 9);
-    let mut f_mat = Vec::with_capacity(total * 9);
-    let mut jp = Vec::with_capacity(total);
-
+    let mut state = MpmBatchState {
+        pos_mass: Vec::with_capacity(total),
+        vel_vol: Vec::with_capacity(total),
+        c_mat: Vec::with_capacity(total * 9),
+        f_mat: Vec::with_capacity(total * 9),
+        jp: Vec::with_capacity(total),
+    };
     for s in solvers.iter() {
-        for p in s.particles() {
-            pos_mass.push([
-                p.pos[0] as f32,
-                p.pos[1] as f32,
-                p.pos[2] as f32,
-                p.mass as f32,
-            ]);
-            vel_vol.push([
-                p.vel[0] as f32,
-                p.vel[1] as f32,
-                p.vel[2] as f32,
-                p.vol0 as f32,
-            ]);
-            for row in &p.c {
-                for &v in row {
-                    c_mat.push(v as f32);
-                }
-            }
-            if is_liquid {
-                f_mat.extend_from_slice(&[p.jp as f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-            } else {
-                for row in &p.f {
-                    for &v in row {
-                        f_mat.push(v as f32);
-                    }
-                }
-            }
-            jp.push(p.jp as f32);
-        }
+        push_solver_particles(s, is_liquid, &mut state);
     }
 
     let params = MpmBatchParams {
@@ -277,14 +246,6 @@ pub fn step_mpm_batch_solvers_gpu(solvers: &mut [MpmSolver], dt: f64) -> Option<
         damping: ref_cfg.linear_damping as f32,
         friction: ref_cfg.boundary_friction as f32,
         material: ref_mat,
-    };
-
-    let mut state = MpmBatchState {
-        pos_mass,
-        vel_vol,
-        c_mat,
-        f_mat,
-        jp,
     };
     let perm = kerf_gpu::sort_mpm_particles_morton(
         &mut state,
@@ -394,18 +355,25 @@ pub fn step_fluid_grid_gpu(
             )
         },
         |dims, voxel_size, sub_dt, dissipation, u, v, w, scalar| {
-            gpu.fluid_advect_scalar_3d(
-                FluidAdvectParams {
-                    dims: [dims[0] as u32, dims[1] as u32, dims[2] as u32],
-                    voxel_size,
-                    dt: sub_dt,
-                    dissipation,
-                },
-                u,
-                v,
-                w,
-                scalar,
-            )
+            let u_dims = [dims[0] as u32, dims[1] as u32, dims[2] as u32];
+            let adv_p = FluidAdvectParams {
+                dims: u_dims,
+                voxel_size,
+                dt: sub_dt,
+                dissipation,
+            };
+            if dims[0] >= 16 && dims[1] >= 16 && dims[2] >= 16 {
+                let bricks = SparseBrickGrid::from_scalar_field(u_dims, scalar, 1e-4, 1);
+                if bricks.skipped_fraction() >= 0.40 {
+                    return gpu.fluid_sparse_advect_scalar_3d(
+                        adv_p,
+                        &bricks,
+                        MacVelocitySlice { u, v, w },
+                        scalar,
+                    );
+                }
+            }
+            gpu.fluid_advect_scalar_3d(adv_p, u, v, w, scalar)
         },
     );
     used_gpu.then_some(stats)
@@ -433,6 +401,15 @@ pub fn step_surface_vbd_gpu(
     spec: &SurfaceMeshSpec,
     state: &mut SurfaceState,
     req: &VbdSurfaceRequest,
+) -> Option<()> {
+    step_surface_vbd_gpu_inner(spec, state, req, None)
+}
+
+fn step_surface_vbd_gpu_inner(
+    spec: &SurfaceMeshSpec,
+    state: &mut SurfaceState,
+    req: &VbdSurfaceRequest,
+    avbd: Option<&AvbdSurfaceConfig>,
 ) -> Option<()> {
     if spec.bending_stiffness > 0.0 || !matches!(spec.elastic, SurfaceElasticModel::Linearized) {
         return None;
@@ -557,7 +534,17 @@ pub fn step_surface_vbd_gpu(
         color_groups,
     };
 
-    gpu.step_surface_vbd(&params, &mut vbd_state)?;
+    if let Some(a) = avbd {
+        let avbd_p = AvbdParams {
+            penalty_growth: a.penalty_growth,
+            max_kappa: a.max_kappa,
+            relax_omega: a.relax_omega,
+            friction_mu: a.friction_mu,
+        };
+        gpu.step_surface_avbd(&params, &avbd_p, &mut vbd_state)?;
+    } else {
+        gpu.step_surface_vbd(&params, &mut vbd_state)?;
+    }
 
     let inv_dt = 1.0 / dt;
     for i in 0..n {
@@ -625,6 +612,34 @@ impl SimGpuBackend for WgpuSimBackend {
         req: &VbdSurfaceRequest,
     ) -> Option<()> {
         step_surface_vbd_gpu(spec, state, req)
+    }
+
+    fn step_surface_avbd(
+        &self,
+        spec: &SurfaceMeshSpec,
+        state: &mut SurfaceState,
+        req: &VbdSurfaceRequest,
+        avbd: &AvbdSurfaceConfig,
+    ) -> Option<()> {
+        step_surface_vbd_gpu_inner(spec, state, req, Some(avbd))
+    }
+
+    fn run_nedo_capsule_step(
+        &self,
+        capsule: &kerf_oracle::ModelCapsule,
+        budget: &kerf_oracle::ComputeBudget,
+        input: &kerf_oracle::VariationalStepInput<'_>,
+    ) -> Option<Vec<f32>> {
+        kerf_gpu::shared()?.run_nedo_gnn_step(capsule, budget, input)
+    }
+
+    fn run_opgraph_capsule(
+        &self,
+        capsule: &kerf_oracle::ModelCapsule,
+        budget: &kerf_oracle::ComputeBudget,
+        inputs: &kerf_oracle::TensorF32InputMap<'_>,
+    ) -> Option<kerf_oracle::TensorF32Map> {
+        kerf_gpu::shared()?.run_opgraph(capsule, budget, inputs)
     }
 
     fn has_gpu(&self) -> bool {

@@ -581,6 +581,8 @@ mod tests {
             field_wrangle: None,
             field_params: [0.0; 8],
             acoustic_emitters: Vec::new(),
+            use_hydroelastic: false,
+            loop_constraints: Vec::new(),
         };
 
         let mut env = SimEnv::new(spec).unwrap();

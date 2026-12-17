@@ -42,6 +42,26 @@ pub struct VbdSurfaceRequest {
     pub extra_plane_count: u8,
 }
 
+/// Parameters for GPU Augmented Vertex Block Descent (AVBD) penalty escalation & friction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvbdSurfaceConfig {
+    pub penalty_growth: f32,
+    pub max_kappa: f32,
+    pub relax_omega: f32,
+    pub friction_mu: f32,
+}
+
+impl Default for AvbdSurfaceConfig {
+    fn default() -> Self {
+        Self {
+            penalty_growth: 1.35,
+            max_kappa: 1.0e6,
+            relax_omega: 1.0,
+            friction_mu: 0.35,
+        }
+    }
+}
+
 /// Descriptor for one cached 5-`vec4<f32>` storage-buffer WGSL compute kernel (`fused_geometry`
 /// or `fused_field`) executed through `kerf-gpu`'s unified point-kernel pipeline cache.
 #[derive(Clone, Copy, Debug)]
@@ -71,7 +91,7 @@ pub trait SimGpuBackend: Send + Sync {
         None
     }
 
-    /// Offload 3D MAC Fluid pressure projection and MacCormack scalar advection onto GPU.
+    /// Offload 3D MAC Fluid pressure projection and sparse/MacCormack scalar advection onto GPU.
     fn step_fluid(
         &self,
         grid: &mut FluidGrid,
@@ -86,6 +106,39 @@ pub trait SimGpuBackend: Send + Sync {
         state: &mut SurfaceState,
         req: &VbdSurfaceRequest,
     ) -> Option<()>;
+
+    /// Run Augmented Vertex Block Descent (AVBD: penalty escalation + SOR + plane friction) on GPU.
+    fn step_surface_avbd(
+        &self,
+        spec: &SurfaceMeshSpec,
+        state: &mut SurfaceState,
+        req: &VbdSurfaceRequest,
+        _avbd: &AvbdSurfaceConfig,
+    ) -> Option<()> {
+        self.step_surface_vbd(spec, state, req)
+    }
+
+    /// Execute one Level-A WGSL-NeDO (`ModelArchitecture::NedoGnnV1`) descent step on the GPU
+    /// using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
+    fn run_nedo_capsule_step(
+        &self,
+        _capsule: &kerf_oracle::ModelCapsule,
+        _budget: &kerf_oracle::ComputeBudget,
+        _input: &kerf_oracle::VariationalStepInput<'_>,
+    ) -> Option<Vec<f32>> {
+        None
+    }
+
+    /// Execute a full multi-layer Level-B [`kerf_oracle::OpGraph`] `.kmdl` capsule on the GPU in
+    /// one command submission against its SHA-256 VRAM-cached weight slab.
+    fn run_opgraph_capsule(
+        &self,
+        _capsule: &kerf_oracle::ModelCapsule,
+        _budget: &kerf_oracle::ComputeBudget,
+        _inputs: &kerf_oracle::TensorF32InputMap<'_>,
+    ) -> Option<kerf_oracle::TensorF32Map> {
+        None
+    }
 
     /// Cheap O(1) check whether a usable GPU compute device is active behind this backend,
     /// avoiding unnecessary host point packing on CPU-only machines.
@@ -190,6 +243,208 @@ pub fn register_aov_render_backend(backend: Arc<dyn AovRenderBackend>) {
 /// Access the active [`AovRenderBackend`], if registered.
 pub fn aov_render_backend() -> Option<&'static Arc<dyn AovRenderBackend>> {
     AOV_RENDER_BACKEND.get()
+}
+
+/// GPU-accelerated Plane 1 [`kerf_oracle::VariationalStepSlot`] wrapping a validated `NedoGnnV1`
+/// `.kmdl` capsule: dispatches through [`SimGpuBackend::run_nedo_capsule_step`] in VRAM whenever
+/// a GPU device is present, and falls back deterministically to [`kerf_oracle::CapsuleNedoGnnSlot`]
+/// on CPU-only machines (`KERF_GPU=0`).
+pub struct GpuAcceleratedNedoSlot {
+    capsule: Arc<kerf_oracle::ModelCapsule>,
+    cpu_fallback: kerf_oracle::CapsuleNedoGnnSlot,
+    budget: kerf_oracle::ComputeBudget,
+}
+
+impl GpuAcceleratedNedoSlot {
+    pub fn new(
+        capsule: Arc<kerf_oracle::ModelCapsule>,
+        budget: kerf_oracle::ComputeBudget,
+    ) -> kerf_oracle::OracleResult<Self> {
+        let cpu_fallback = kerf_oracle::CapsuleNedoGnnSlot::new(Arc::clone(&capsule))?;
+        Ok(Self {
+            capsule,
+            cpu_fallback,
+            budget,
+        })
+    }
+}
+
+impl kerf_oracle::VariationalStepSlot for GpuAcceleratedNedoSlot {
+    fn descriptor(&self) -> kerf_oracle::OracleDescriptor {
+        self.cpu_fallback.descriptor()
+    }
+
+    fn capsule_digest(&self) -> Option<[u8; 32]> {
+        self.cpu_fallback.capsule_digest()
+    }
+
+    fn history_window(&self) -> usize {
+        self.cpu_fallback.history_window()
+    }
+
+    fn propose_delta(
+        &self,
+        input: &kerf_oracle::VariationalStepInput<'_>,
+        dq_out: &mut [f32],
+    ) -> kerf_oracle::OracleResult<()> {
+        if let Some(backend) = sim_gpu_backend()
+            && backend.has_gpu()
+            && let Some(gpu_dq) = backend.run_nedo_capsule_step(&self.capsule, &self.budget, input)
+            && gpu_dq.len() == dq_out.len()
+        {
+            dq_out.copy_from_slice(&gpu_dq);
+            return Ok(());
+        }
+        self.cpu_fallback.propose_delta(input, dq_out)
+    }
+}
+
+/// Load and SHA-256-verify a pure-data `.kmdl` capsule from disk (100% zero-Python).
+pub fn load_kmdl_file(
+    path: &std::path::Path,
+) -> kerf_media::error::Result<kerf_oracle::ModelCapsule> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        kerf_media::error::EngineError::msg(format!(
+            "reading .kmdl capsule `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    kerf_oracle::ModelCapsule::from_bytes(&bytes).map_err(|e| {
+        kerf_media::error::EngineError::msg(format!(
+            "validating .kmdl capsule `{}`: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Pre-flight check, install, and auto-accelerate a `.kmdl` [`kerf_oracle::ModelCapsule`] into
+/// `reg`: `NedoGnnV1` variational capsules are automatically wrapped in [`GpuAcceleratedNedoSlot`]
+/// so plugging a capsule activates VRAM acceleration immediately whenever a GPU backend exists.
+pub fn install_kmdl_capsule(
+    reg: &mut kerf_oracle::EmbeddedRegistry,
+    capsule: kerf_oracle::ModelCapsule,
+) -> kerf_media::error::Result<kerf_oracle::OracleDiagnostic> {
+    let is_nedo = capsule.manifest.slot == kerf_oracle::EmbeddedSlotKind::VariationalStep
+        && capsule.manifest.architecture == kerf_oracle::ModelArchitecture::NedoGnnV1;
+    let cap_arc = Arc::new(capsule.clone());
+    let diag = reg.install_capsule(capsule).map_err(|d| {
+        kerf_media::error::EngineError::msg(format!(
+            "kmdl preflight rejected [code={:?} path={}]: {} (fix: {})",
+            d.code, d.path, d.message, d.fix
+        ))
+    })?;
+    if is_nedo {
+        let gpu_slot = GpuAcceleratedNedoSlot::new(cap_arc, reg.budget).map_err(|e| {
+            kerf_media::error::EngineError::msg(format!("wrapping GPU NeDO slot: {e}"))
+        })?;
+        reg.variational_step = Some(Arc::new(gpu_slot));
+    }
+    Ok(diag)
+}
+
+/// Pre-flight memory budget guard checked before allocating a 3D MAC fluid grid, preventing OOM
+/// crashes with a structured [`kerf_oracle::OracleDiagnostic`] (`{ok, code, path, message, fix}`).
+pub fn preflight_fluid_grid_budget(
+    dims: [usize; 3],
+    budget: &kerf_oracle::ComputeBudget,
+) -> kerf_oracle::OracleDiagnostic {
+    let cells = dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) as u64;
+    // MAC velocity faces + pressure + rhs + scalars + flow-map/SGS scratch (~64 bytes/voxel).
+    let est_bytes = cells.saturating_mul(64);
+    let est_us = (cells / 16).max(50);
+    let path = format!("sim.fluid.grid_{}x{}x{}", dims[0], dims[1], dims[2]);
+    if est_bytes > budget.max_vram_bytes {
+        return kerf_oracle::OracleDiagnostic::reject(
+            kerf_oracle::DiagnosticCode::BudgetVramExceeded,
+            path,
+            format!(
+                "fluid grid {}x{}x{} estimates {} MB, exceeding budget {} MB",
+                dims[0],
+                dims[1],
+                dims[2],
+                est_bytes / (1024 * 1024),
+                budget.max_vram_bytes / (1024 * 1024)
+            ),
+            "reduce dims or raise ComputeBudget.max_vram_bytes before allocating the fluid grid",
+            est_bytes,
+            est_us,
+        );
+    }
+    kerf_oracle::OracleDiagnostic::ok(path, est_bytes, est_us)
+}
+
+/// Enforce [`preflight_fluid_grid_budget`] before allocating a 3D MAC fluid grid, returning a
+/// structured actionable error string when `dims` exceeds `budget`.
+pub fn check_fluid_budget(
+    dims: [usize; 3],
+    max_vram_bytes: Option<u64>,
+) -> kerf_media::error::Result<()> {
+    let mut budget = kerf_oracle::ComputeBudget::default();
+    if let Some(cap) = max_vram_bytes {
+        budget.max_vram_bytes = cap;
+    }
+    let diag = preflight_fluid_grid_budget(dims, &budget);
+    if !diag.ok {
+        return Err(kerf_media::error::EngineError::msg(format!(
+            "preflight rejected [code={:?} path={}]: {} (fix: {})",
+            diag.code, diag.path, diag.message, diag.fix
+        )));
+    }
+    Ok(())
+}
+
+/// Build the cloth variational optimizer for `IpcCloth`: hot-swaps a `.kmdl` NeDO capsule via
+/// [`GpuAcceleratedNedoSlot`] when `kmdl_path` is provided and attaches [`PlanarDatFilter`] when
+/// `use_planar_dat` is true, always preserving deterministic L-BFGS fallback inside
+/// [`kerf_oracle::GuardedVariationalDriver`].
+pub fn build_cloth_optimizer_from_kmdl(
+    base_dir: &std::path::Path,
+    kmdl_path: Option<&std::path::Path>,
+    use_planar_dat: bool,
+    spec: &SurfaceMeshSpec,
+    obs: &[kerf_sim::ipc::IpcObstacle],
+    fallback: Arc<dyn kerf_oracle::PhysicsOptimizer>,
+) -> kerf_media::error::Result<Arc<dyn kerf_oracle::PhysicsOptimizer>> {
+    let Some(rel) = kmdl_path else {
+        return Ok(fallback);
+    };
+    let full = if rel.is_absolute() {
+        rel.to_path_buf()
+    } else {
+        base_dir.join(rel)
+    };
+    let capsule = load_kmdl_file(&full)?;
+    let mut reg = default_embedded_registry();
+    install_kmdl_capsule(&mut reg, capsule)?;
+    let slot = reg.variational_step.ok_or_else(|| {
+        kerf_media::error::EngineError::msg(format!(
+            "kmdl capsule `{}` did not populate VariationalStepSlot",
+            full.display()
+        ))
+    })?;
+    let filter: Option<Arc<dyn kerf_oracle::GeometricFilter>> = if use_planar_dat {
+        let masses = spec.operator().mass();
+        let mut inv_mass = Vec::with_capacity(masses.len() * 3);
+        for (i, &a) in masses.iter().enumerate() {
+            let im = if spec.pinned.get(i).copied().unwrap_or(false) {
+                0.0
+            } else {
+                1.0 / (spec.area_density * a).max(1e-9)
+            };
+            inv_mass.extend_from_slice(&[im, im, im]);
+        }
+        Some(Arc::new(kerf_sim::ipc::PlanarDatFilter::new(
+            spec.triangles().to_vec(),
+            obs.to_vec(),
+            &inv_mass,
+            kerf_sim::ipc::PlanarDatConfig::default(),
+        )))
+    } else {
+        None
+    };
+    Ok(Arc::new(kerf_oracle::GuardedVariationalDriver::new(
+        slot, filter, fallback,
+    )))
 }
 
 /// Construct the default Plane 1 [`kerf_oracle::EmbeddedRegistry`] populated with Kerf's

@@ -12,7 +12,10 @@ use kerf_oracle::{
 };
 use std::collections::VecDeque;
 
-pub(crate) const ORACLE_EMBEDDED_WGSL: &str = include_str!("oracle_embedded.wgsl");
+mod opgraph;
+pub use opgraph::run_opgraph_cpu;
+
+pub(crate) const ORACLE_EMBEDDED_WGSL: &str = include_str!("../oracle_embedded.wgsl");
 
 /// Lazily built Plane 1 embedded oracle compute pipelines.
 pub struct Kernels {
@@ -20,6 +23,11 @@ pub struct Kernels {
     stencil_half_a: wgpu::ComputePipeline,
     stencil_half_b: wgpu::ComputePipeline,
     opgraph_linear_act: wgpu::ComputePipeline,
+    opgraph_residual_add: wgpu::ComputePipeline,
+    opgraph_elem_mul: wgpu::ComputePipeline,
+    opgraph_scale_bias: wgpu::ComputePipeline,
+    opgraph_layer_norm: wgpu::ComputePipeline,
+    opgraph_stencil_3d_7pt: wgpu::ComputePipeline,
     nedo_encode: wgpu::ComputePipeline,
     nedo_msg_agg: wgpu::ComputePipeline,
     nedo_msg_proj: wgpu::ComputePipeline,
@@ -83,6 +91,11 @@ impl Kernels {
             stencil_half_a: make("stencil_precond_half_a"),
             stencil_half_b: make("stencil_precond_half_b"),
             opgraph_linear_act: make("opgraph_linear_act"),
+            opgraph_residual_add: make("opgraph_residual_add"),
+            opgraph_elem_mul: make("opgraph_elem_mul"),
+            opgraph_scale_bias: make("opgraph_scale_bias"),
+            opgraph_layer_norm: make("opgraph_layer_norm"),
+            opgraph_stencil_3d_7pt: make("opgraph_stencil_3d_7pt"),
             nedo_encode: make("nedo_gnn_encode"),
             nedo_msg_agg: make("nedo_gnn_msg_agg"),
             nedo_msg_proj: make("nedo_gnn_msg_proj"),
@@ -787,8 +800,8 @@ mod tests {
         let count = written_for_opencl(ORACLE_EMBEDDED_WGSL)
             .expect("oracle_embedded.wgsl must translate to OpenCL C");
         assert_eq!(
-            count, 8,
-            "expected 8 compute kernels in oracle_embedded.wgsl (stencil + opgraph + 5 NeDO passes)"
+            count, 13,
+            "expected 13 compute kernels in oracle_embedded.wgsl (2 stencil + 6 OpGraph + 5 NeDO)"
         );
     }
 

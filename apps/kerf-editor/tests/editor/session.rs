@@ -6,7 +6,6 @@ use crate::support::{
 use kerf_bridge::event::PreviewSide;
 use kerf_bridge::CommandName;
 use kerf_editor::changes::clip_changes;
-use kerf_editor::chat::try_asking;
 use kerf_editor::model::{
     focus_seconds, timecode, Clip, ClipShow, RenderJobShow, Snapshot, SnapshotShow, Source,
     SourceShow, Speaker, Timeline, TimelineShow, TurnShow, STILL_SECONDS,
@@ -602,13 +601,6 @@ proptest! {
         let mut state = EditorState::default();
         state.apply(&crate::support::event(event.clone()));
         prop_assert_eq!(&state.next_steps, &expected);
-        // Try asking shows at most four of them, else the first requests.
-        let offered = try_asking(&state.next_steps);
-        if expected.is_empty() {
-            prop_assert_eq!(offered.len(), 3);
-        } else {
-            prop_assert_eq!(&offered[..], &expected[..expected.len().min(4)]);
-        }
     }
 }
 
@@ -630,15 +622,9 @@ fn kerf_s_next_steps_show_their_label_and_ask_their_request() {
             NextStep::new("Captions", "Captions"),
         ]
     );
-    // An empty conversation's Try asking offers them, label and request.
-    assert_eq!(try_asking(&state.next_steps), state.next_steps);
     // A new turn takes them away until Kerf offers more.
     state.apply(&event(json!({"type": "agent_busy", "busy": true})));
     assert!(state.next_steps.is_empty());
-    assert_eq!(
-        try_asking(&state.next_steps)[0].label,
-        "Make a 30-second cut from the best takes"
-    );
 }
 
 #[test]

@@ -55,8 +55,9 @@ target/debug/kerf-editor [project-dir] [kerfd-binary]
 ```
 
 The project and kerfd may come from `KERF_PROJECT_DIR` and `KERFD_BIN` instead. Without
-a project the editor opens the one last worked on, or with none to go back to, its
-project launcher. A `kerf://<project>/rev<N>@HH:MM:SS:FF` link in place of the project
+a project the editor opens the one last worked on, or with none to go back to, makes an
+untitled one where new projects go and opens that: it starts on the conversation, and
+the project launcher is what New Project… opens. A `kerf://<project>/rev<N>@HH:MM:SS:FF` link in place of the project
 opens the recent project it names at that moment (`crates/editor_state/src/links.rs`); macOS hands links to
 the running editor. `kerf` opens it the same way, finding it
 beside itself, in the installed app on macOS, or in `target/debug` and `target/release`
@@ -64,8 +65,8 @@ beside itself, in the installed app on macOS, or in `target/debug` and `target/r
 
 - `--quit-after-ms <ms>` quits after that long, for a smoke run; the package checks start
   the editor so and need it to exit cleanly. A smoke run (one that quits on its own, or
-  asks for `--screenshot`) opens no project it was not given, and says nothing on its own
-  at launch.
+  asks for `--screenshot`) opens no project it was not given and makes none (with no
+  project it shows the launcher), and says nothing on its own at launch.
 - `--settings-dir <dir>` keeps the editor's settings in that folder (`editor.json`), and
   keys out of the system's keychain; `KERF_EDITOR_PREFS` names the file itself.
 - `--window-size WxH` (as `1600x1000`) opens each window of the run at that size rather

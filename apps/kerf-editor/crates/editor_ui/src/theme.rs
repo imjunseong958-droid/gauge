@@ -53,6 +53,13 @@ pub fn popup_hover() -> Rgba {
 pub fn ink() -> Rgba {
     rgb(0xece6da)
 }
+/// The line over a new conversation's composer: above its cut, and below.
+pub fn line_over() -> Rgba {
+    rgb(0xf4f1ea)
+}
+pub fn line_under() -> Rgba {
+    rgb(0xa29e96)
+}
 /// Secondary text, icon default.
 pub fn ink2() -> Rgba {
     rgb(0xada79b)
@@ -328,7 +335,7 @@ pub mod text {
     pub const SIDE_NAME: TypeStyle = style(15.0, 20.0, true, false);
     pub const SIDE_NOTE: TypeStyle = style(14.0, 20.0, false, false);
     pub const DISPLAY: TypeStyle = style(34.0, 44.0, true, false);
-    pub const READING: TypeStyle = style(14.0, 22.0, false, false);
+    pub const READING: TypeStyle = style(16.0, 26.0, false, false);
     pub const TITLE: TypeStyle = style(14.0, 20.0, true, false);
     pub const CONTROL: TypeStyle = style(12.0, 16.0, false, false);
     pub const CONTROL_STRONG: TypeStyle = style(12.0, 16.0, true, false);
@@ -340,12 +347,17 @@ pub mod text {
     pub const CAPTION: TypeStyle = style(15.0, 20.0, false, false);
     pub const MENU_ITEM: TypeStyle = style(14.0, 20.0, false, false);
     pub const MENU_QUIET: TypeStyle = style(13.0, 18.0, false, false);
+    /// The line over a new conversation's composer, at its largest: set
+    /// smaller where the column is too narrow for it on one line, never
+    /// under `LINE_LEAST` points.
+    pub const LINE: TypeStyle = style(36.0, 48.0, false, false);
+    pub const LINE_LEAST: f32 = 13.0;
 }
 
 // The faces and their families: the settings keep a face, so they are defined
 // with the settings in editor_state, which names no gpui.
 pub use editor_state::tokens::{
-    system_family, Face, ReadingFace, INTER_FAMILY, JETBRAINS_FAMILY, MONO_FAMILY,
+    system_family, Face, ReadingFace, INTER_FAMILY, JETBRAINS_FAMILY, LINE_FAMILY, MONO_FAMILY,
     PLEX_HANGUL_FAMILY, PRETENDARD_FAMILY, SERIF_FAMILY, SERIF_HANGUL_FAMILY, UI_FAMILY,
 };
 
@@ -552,6 +564,27 @@ pub mod motion {
     /// title is drawn: it moves in steps, not every frame.
     pub const TITLE_SHIMMER_STEPS: u32 = 66;
 
+    /// What stands on the chat box moves in beats, a picture to a beat
+    /// (`editor_chat`'s pack): a beat of the cranes' walk, and of what
+    /// falls onto the box; of their shifting from leg to leg in a
+    /// conversation under way; of a peck while Kerf works; of the call as
+    /// an answer comes; of sleep.
+    pub const PERCH_BEAT: Duration = ms(230);
+    pub const PERCH_IDLE_BEAT: Duration = ms(400);
+    pub const PERCH_WORK_BEAT: Duration = ms(260);
+    pub const PERCH_READY_BEAT: Duration = ms(300);
+    pub const PERCH_REST_BEAT: Duration = ms(700);
+    /// How often a crane blinks, and how long its eye is shut.
+    pub const PERCH_BLINK: Duration = ms(4600);
+    pub const PERCH_BLINK_SHUT: Duration = ms(184);
+    /// How long after her mate a crane blinks, so the two never blink as one.
+    pub const PERCH_BLINK_APART: Duration = ms(1900);
+    /// How long the box is left alone before a crane sleeps.
+    pub const PERCH_SLEEPS_AFTER: Duration = ms(480_000);
+    /// A new conversation's composer coming down to the window's foot as
+    /// the conversation begins.
+    pub const COMPOSER_SETTLE: Duration = ms(520);
+
     /// The one easing curve: cubic-bezier(.32, .72, 0, 1).
     pub const EASE: (f32, f32, f32, f32) = (0.32, 0.72, 0.0, 1.0);
 }
@@ -586,6 +619,17 @@ pub mod layout {
     pub const SIDEBAR_WINDOW_LEAST: f32 = 1100.0;
     pub const SIDEBAR_FOOT: f32 = 44.0;
     pub const CONVERSATION_COLUMN: f32 = 720.0;
+    /// A new conversation's composer stands this share of the room left
+    /// over up from the window's foot, its line over it.
+    pub const START_UNDER: f32 = 0.47;
+    /// The line's cut: how far it leans from level (degrees, rising
+    /// towards the far end), how far down the words it crosses, and how
+    /// thick it is, as shares of the words' height along the lean.
+    pub const LINE_CUT_TILT: f32 = 1.1;
+    pub const LINE_CUT_AT: f32 = 0.53;
+    pub const LINE_CUT_GAP: f32 = 0.035;
+    /// The least kept each side of the line.
+    pub const LINE_MARGIN: f32 = 32.0;
     pub const TRANSPORT: f32 = 56.0;
     /// The transport's round Play, and the line beside it that stands where
     /// a timeline's playhead would.
@@ -662,8 +706,6 @@ pub mod layout {
     pub const CHIP_MOST: f32 = 420.0;
     /// Points the chip stands in from the picture's top left.
     pub const CHIP_IN: f32 = 12.0;
-    /// How wide a new conversation's column of folders and conversations is.
-    pub const WELCOME_COLUMN: f32 = 384.0;
     /// The widest the composer's folder chip grows before its name is cut.
     pub const COMPOSER_FOLDER_MOST: f32 = 160.0;
     /// Points the Before/After tags and the reel's strip keep in from the
@@ -741,6 +783,21 @@ pub fn ui_font(weight: FontWeight) -> gpui::Font {
 
 pub fn prose_font(weight: FontWeight) -> gpui::Font {
     font(reading_face().family(face()), weight, false)
+}
+
+/// The font of the line over a new conversation's composer: the one
+/// brushed face, with what it lacks from the serif Hangul.
+pub fn line_font() -> gpui::Font {
+    gpui::Font {
+        family: LINE_FAMILY.into(),
+        features: gpui::FontFeatures::default(),
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+            SERIF_HANGUL_FAMILY.to_owned(),
+            PRETENDARD_FAMILY.to_owned(),
+        ])),
+        weight: FontWeight::NORMAL,
+        style: gpui::FontStyle::Normal,
+    }
 }
 
 pub fn mono_font(weight: FontWeight) -> gpui::Font {
@@ -835,6 +892,7 @@ pub fn bundled_fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
         "Pretendard-Medium.ttf",
         "NotoSerif-Regular.ttf",
         "NanumMyeongjo-Regular.ttf",
+        "SongMyung-Regular.ttf",
     ]
 }
 

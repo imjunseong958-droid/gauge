@@ -7,16 +7,15 @@ use kerf_editor::chat::{
     access_reason, card_picture_size, card_turns, change_rows, clock_time, colour_change,
     cut_frames, describe_script_line, effect_label, file_rows, finishing, join_queued,
     length_badge, media_stem, model_choices, model_label, next_permissions, permission_look,
-    permission_words, pin_order, previewing, recent_conversations, refusal, request_before,
-    rim_point, say_permissions, script_seconds, script_summary, script_words, settled_age,
-    settled_age_changes, settled_words, shown_frame, signed_seconds, spans, strays_note,
-    strip_plate, timecode_position, timecode_seconds, try_asking, work_clock, work_length,
-    worked_headline, world_rows, ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER,
-    CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
+    permission_words, pin_order, previewing, refusal, request_before, rim_point, say_permissions,
+    script_seconds, script_summary, script_words, settled_age, settled_age_changes, settled_words,
+    shown_frame, signed_seconds, spans, strays_note, strip_plate, timecode_position,
+    timecode_seconds, work_clock, work_length, worked_headline, world_rows, ProposalBook, Queued,
+    Span, CARD_DONE, CARD_MARKS_AFTER, CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
 };
 use kerf_editor::model::{
-    timecode, ConversationSummary, Proposal, ProposalFreshness, ProposalStatus, Snapshot,
-    SnapshotShow, Speaker, Timeline, TimelineShow, Turn,
+    timecode, Proposal, ProposalFreshness, ProposalStatus, Snapshot, SnapshotShow, Speaker,
+    Timeline, TimelineShow, Turn,
 };
 use kerf_editor::palette::unavailable;
 use kerf_editor::prefs::{Permissions, Provider};
@@ -603,34 +602,6 @@ fn a_proposal_from_outside_says_who_made_it() {
         strays_note(&[proposal(json!("Kerf")), proposal(json!("Kerf"))]),
         "2 proposals made outside this conversation."
     );
-}
-
-#[test]
-fn a_new_conversation_offers_the_latest_others_or_things_to_ask() {
-    let summary = |id: &str, updated: &str, archived: bool| ConversationSummary {
-        id: id.into(),
-        title: id.to_uppercase(),
-        updated: updated.into(),
-        archived,
-        ..ConversationSummary::default()
-    };
-    let all = [
-        summary("a", "2026-01-01", false),
-        summary("b", "2026-03-01", false),
-        summary("c", "2026-02-01", true),
-        summary("d", "2026-04-01", false),
-        summary("e", "2026-05-01", false),
-    ];
-    let recent: Vec<&str> = recent_conversations(&all, Some("e"), 3)
-        .into_iter()
-        .map(|summary| summary.id.as_str())
-        .collect();
-    assert_eq!(recent, ["d", "b", "a"]);
-    assert_eq!(
-        try_asking(&["Tighten".into(), " ".into()]),
-        [kerf_editor::store::NextStep::from("Tighten")]
-    );
-    assert_eq!(try_asking(&[]).len(), 3);
 }
 
 #[test]

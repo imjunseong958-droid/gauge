@@ -1,7 +1,8 @@
-//! The project launcher: what opens with no project. Kerf's mark and one
-//! question, the ways to begin (New Project or Open Folder…), and recent
-//! projects with staggered entrance motion. Settings opens over it as over
-//! a project's window.
+//! The project launcher: what New Project… opens, and what the editor
+//! starts on when the project it would make itself cannot be made
+//! ([`untitled_plan`]). Kerf's mark and one question, the ways to begin
+//! (New Project or Open Folder…), and recent projects with staggered
+//! entrance motion. Settings opens over it as over a project's window.
 //!
 //! Full keyboard navigation: Tab and Shift-Tab move across controls, Up and
 //! Down pick among recent projects, Return creates or opens, and Esc puts
@@ -103,6 +104,37 @@ pub enum LauncherEvent {
     },
     /// Given up (Cancel or Esc with no form open) when opened over an editor.
     Cancel,
+}
+
+/// The format a new project was last given, else the standard one.
+fn kept_format(prefs: &Prefs) -> Format {
+    Format::ALL
+        .into_iter()
+        .find(|format| format.wire() == prefs.launcher_format)
+        .unwrap_or(Format::Standard)
+}
+
+/// The frame rate a new project was last given, else 30.
+fn kept_rate(prefs: &Prefs) -> &'static str {
+    RATES
+        .iter()
+        .map(|(rate, _)| *rate)
+        .find(|rate| *rate == prefs.launcher_rate)
+        .unwrap_or("30")
+}
+
+/// The project the editor makes when it starts with none to open, so that
+/// it starts on a conversation and not on a question: the first free
+/// Untitled where new projects go, in the format and rate last chosen.
+pub fn untitled_plan(prefs: &Prefs, kerfd: Option<PathBuf>) -> Plan {
+    let location = default_location(prefs);
+    Plan {
+        name: untitled(&location),
+        location,
+        template: kept_format(prefs).wire().to_owned(),
+        rate: kept_rate(prefs).to_owned(),
+        kerfd,
+    }
 }
 
 /// The launcher's column, and the air above it.
@@ -214,15 +246,8 @@ impl LauncherView {
         .detach();
 
         let mode = Mode::from_wire(&prefs.launcher_way);
-        let format = Format::ALL
-            .into_iter()
-            .find(|format| format.wire() == prefs.launcher_format)
-            .unwrap_or(Format::Standard);
-        let rate = RATES
-            .iter()
-            .map(|(rate, _)| *rate)
-            .find(|rate| *rate == prefs.launcher_rate)
-            .unwrap_or("30");
+        let format = kept_format(&prefs);
+        let rate = kept_rate(&prefs);
         let details = prefs.launcher_details;
         let focus_handle = cx.focus_handle();
         let stops = Stop::FIXED

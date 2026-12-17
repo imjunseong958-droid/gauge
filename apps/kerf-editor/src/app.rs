@@ -1,14 +1,14 @@
-//! Opening the editor's windows: a project in a window of its own, or the
-//! launcher when there is none; following kerf:// links to them; and what
-//! Kerf says on its own at launch (a crash since the last notice, a newer
-//! release).
+//! Opening the editor's windows: a project in a window of its own (with
+//! none to open, a new untitled one, [`open_untitled`]), or the launcher;
+//! following kerf:// links to them; and what Kerf says on its own at launch
+//! (a crash since the last notice, a newer release).
 //!
 //! One window per project: opening or following a link to a project that
 //! is open raises its window. What answers questions over a window
 //! (`Window::prompt`) is drawn in Kerf's own look off macOS ([`install_prompts`]).
 
 use crate::workspace::Workspace;
-use editor_launcher::launcher::{LauncherEvent, LauncherView};
+use editor_launcher::launcher::{details_problem, untitled_plan, LauncherEvent, LauncherView};
 use editor_session::session::{start_update_watcher, started_kerfd, Session};
 use editor_state::folders::same_folder;
 use editor_state::prefs::Prefs;
@@ -22,7 +22,7 @@ use gpui::{
     PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, TitlebarOptions, WeakEntity,
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use kerf_bridge::CrashReport;
+use kerf_bridge::{CrashReport, TaskDone, TaskStatus};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -833,6 +833,52 @@ impl Global for RenderPreviewOnOpen {}
 /// started with ([`editor_session::session::set_kerfd`]) is kept.
 pub fn open(project: Option<PathBuf>, kerfd: Option<PathBuf>, cx: &mut App) {
     open_at(project, kerfd, None, None, false, cx);
+}
+
+/// What the editor starts on with no project to open: a new untitled one
+/// ([`untitled_plan`]), made without asking, so that the first thing there
+/// is the conversation. Where it cannot be made, the launcher says why and
+/// asks where to begin instead.
+pub fn open_untitled(kerfd: Option<PathBuf>, cx: &mut App) {
+    let kerfd = kerfd.or_else(|| started_kerfd(cx));
+    let plan = untitled_plan(&Prefs::load(), kerfd.clone());
+    if let Some(problem) = details_problem(&plan.name, &plan.location) {
+        open_launcher(Some(problem), kerfd, cx);
+        return;
+    }
+    let task = kerf_bridge::Task::start(plan.request());
+    // No window is open while the folder is made: counted as one opening,
+    // so nothing takes the editor for done.
+    begin_window_open(cx);
+    cx.spawn(async move |cx| {
+        let made = loop {
+            match task.status() {
+                TaskStatus::Running { .. } => {
+                    cx.background_executor().timer(theme::motion::POLL).await;
+                }
+                TaskStatus::Done(TaskDone::Project(created))
+                    if !created.path.as_os_str().is_empty() =>
+                {
+                    break Ok(created);
+                }
+                TaskStatus::Done(_) => {
+                    break Err("The task finished without a project folder".to_owned());
+                }
+                TaskStatus::Failed { error } => break Err(error),
+            }
+        };
+        cx.update(|cx| {
+            match made {
+                Ok(created) => {
+                    warn_when_open(&created.path, created.warnings, cx);
+                    open_in_place_starting(created.path, true, kerfd, None, cx);
+                }
+                Err(problem) => open_launcher(Some(problem), kerfd, cx),
+            }
+            finish_window_open(cx);
+        });
+    })
+    .detach();
 }
 
 /// [`open`], in the place of a window `place` gives (its bounds, as

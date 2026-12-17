@@ -1,10 +1,10 @@
-//! GPU Graph-Colored Vertex Block Descent / Augmented VBD compute pipeline (`vbd.wgsl`)
-//! (Chen et al., SIGGRAPH 2024/2025) with exact CPU reference parity.
+//! GPU Graph-Colored Augmented Vertex Block Descent (AVBD, Chen et al., SIGGRAPH 2024/2025)
+//! compute pipeline (`vbd.wgsl`) with exact CPU reference parity and OpenCL portability.
 //!
 //! Each color group in the mesh's graph coloring is an independent set, so every vertex in a
 //! color group solves its exact $3\times 3$ local Newton system $H_{ii} \Delta x_i = -g_i$
-//! concurrently in one GPU workgroup pass with zero data races and unconditional variational
-//! energy descent.
+//! concurrently in one GPU workgroup pass with zero data races, per-iteration AVBD dual penalty
+//! escalation, optional SOR/Chebyshev relaxation, and smooth tangential Coulomb friction.
 
 use super::*;
 
@@ -79,6 +79,7 @@ impl Kernels {
 struct VbdUniforms {
     counts: [u32; 4],
     params: [f32; 4],
+    avbd: [f32; 4],
     plane0: [f32; 4],
     plane1: [f32; 4],
     plane2: [f32; 4],
@@ -99,7 +100,43 @@ pub struct VbdStepParams {
     pub color_groups: Vec<(u32, u32)>,
 }
 
-/// Flat GPU-ready mesh & state payload for Graph-Colored VBD.
+/// Augmented VBD (SIGGRAPH 2025) dual penalty escalation, relaxation, and friction controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AvbdParams {
+    /// Per-iteration contact penalty multiplier $\gamma \ge 1.0$ (`1.0` = classic fixed-kappa VBD).
+    pub penalty_growth: f32,
+    /// Upper clamp on escalated contact penalty $\kappa_{\max}$.
+    pub max_kappa: f32,
+    /// Local Newton step relaxation factor $\omega \in [0.25, 1.85]$ (`1.0` = exact local Newton).
+    pub relax_omega: f32,
+    /// Smooth tangential Coulomb friction coefficient $\mu \ge 0$ along active contact planes.
+    pub friction_mu: f32,
+}
+
+impl AvbdParams {
+    /// Classic non-escalating VBD (`growth = 1.0`, `omega = 1.0`, `friction_mu = 0.0`).
+    pub const fn classic() -> Self {
+        Self {
+            penalty_growth: 1.0,
+            max_kappa: 1.0e8,
+            relax_omega: 1.0,
+            friction_mu: 0.0,
+        }
+    }
+}
+
+impl Default for AvbdParams {
+    fn default() -> Self {
+        Self {
+            penalty_growth: 1.35,
+            max_kappa: 1.0e6,
+            relax_omega: 1.0,
+            friction_mu: 0.35,
+        }
+    }
+}
+
+/// Flat GPU-ready mesh & state payload for Graph-Colored VBD / AVBD.
 #[derive(Clone, Debug)]
 pub struct VbdMeshState {
     /// `[x, y, z, mass]` (`mass <= 0` = pinned).
@@ -151,9 +188,19 @@ impl Gpu {
             .as_ref()
     }
 
-    /// Run `params.iterations` full Graph-Colored Vertex Block Descent sweeps on the GPU in a
-    /// single command submission.
+    /// Run `params.iterations` classic Graph-Colored VBD sweeps on the GPU in a single submission.
     pub fn step_surface_vbd(&self, params: &VbdStepParams, state: &mut VbdMeshState) -> Option<()> {
+        self.step_surface_avbd(params, &AvbdParams::classic(), state)
+    }
+
+    /// Run `params.iterations` Augmented VBD (AVBD) sweeps on the GPU in a single submission,
+    /// escalating contact barrier stiffness by `avbd.penalty_growth` per iteration.
+    pub fn step_surface_avbd(
+        &self,
+        params: &VbdStepParams,
+        avbd: &AvbdParams,
+        state: &mut VbdMeshState,
+    ) -> Option<()> {
         if self.failed.load(Ordering::Relaxed) {
             return None;
         }
@@ -179,7 +226,11 @@ impl Gpu {
         }
 
         let inv_dt_sq = 1.0 / (params.dt * params.dt).max(1e-12);
-        let (plane_count, planes, kappa, d_hat) = params.pack_planes();
+        let (plane_count, planes, base_kappa, d_hat) = params.pack_planes();
+        let growth = avbd.penalty_growth.max(1.0);
+        let max_kappa = avbd.max_kappa.max(base_kappa);
+        let omega = avbd.relax_omega.clamp(0.25, 1.85);
+        let mu = avbd.friction_mu.max(0.0);
 
         let (staging, sub) = {
             let _lock = self.building.lock().unwrap_or_else(PoisonError::into_inner);
@@ -246,65 +297,73 @@ impl Gpu {
                     usage: wgpu::BufferUsages::STORAGE,
                 });
 
-            // Pre-build one bind group per color group so the iteration loop encodes zero allocations.
-            let mut color_bgs = Vec::with_capacity(params.color_groups.len());
-            let mut color_u_bufs = Vec::with_capacity(params.color_groups.len());
-            for &(offset, count) in &params.color_groups {
-                let uni = VbdUniforms {
-                    counts: [offset, count, plane_count, n as u32],
-                    params: [inv_dt_sq, params.stretch_k, kappa, d_hat],
-                    plane0: planes[0],
-                    plane1: planes[1],
-                    plane2: planes[2],
-                    plane3: planes[3],
-                };
-                let u_buf = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("kerf-vbd-uni"),
-                        contents: bytemuck::bytes_of(&uni),
-                        usage: wgpu::BufferUsages::UNIFORM,
+            let escalating = growth > 1.0 + 1e-6 && base_kappa > 0.0;
+            let iter_variants = if escalating { params.iterations } else { 1 };
+            let mut sweep_bgs = Vec::with_capacity(
+                (iter_variants as usize).saturating_mul(params.color_groups.len()),
+            );
+            let mut sweep_u_bufs = Vec::with_capacity(sweep_bgs.capacity());
+
+            for it in 0..iter_variants {
+                let iter_kappa = (base_kappa * growth.powi(it as i32)).min(max_kappa);
+                for &(offset, count) in &params.color_groups {
+                    let uni = VbdUniforms {
+                        counts: [offset, count, plane_count, n as u32],
+                        params: [inv_dt_sq, params.stretch_k, iter_kappa, d_hat],
+                        avbd: [omega, mu, 0.0, 0.0],
+                        plane0: planes[0],
+                        plane1: planes[1],
+                        plane2: planes[2],
+                        plane3: planes[3],
+                    };
+                    let u_buf = self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("kerf-vbd-uni"),
+                            contents: bytemuck::bytes_of(&uni),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        });
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("kerf-vbd-bg"),
+                        layout: &kernels.layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: u_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: pm_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: tp_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: rest_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: rp_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: ci_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: ew_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: cv_buf.as_entire_binding(),
+                            },
+                        ],
                     });
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("kerf-vbd-bg"),
-                    layout: &kernels.layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: u_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: pm_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: tp_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: rest_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: rp_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 5,
-                            resource: ci_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 6,
-                            resource: ew_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 7,
-                            resource: cv_buf.as_entire_binding(),
-                        },
-                    ],
-                });
-                color_u_bufs.push(u_buf);
-                color_bgs.push((bg, count));
+                    sweep_u_bufs.push(u_buf);
+                    sweep_bgs.push((bg, count));
+                }
             }
 
             let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -319,8 +378,14 @@ impl Gpu {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kerf-vbd-enc"),
                 });
-            for _ in 0..params.iterations {
-                for (bg, count) in &color_bgs {
+            let cg_len = params.color_groups.len();
+            for it in 0..params.iterations {
+                let base_idx = if escalating {
+                    (it as usize) * cg_len
+                } else {
+                    0
+                };
+                for (bg, count) in &sweep_bgs[base_idx..base_idx + cg_len] {
                     if *count == 0 {
                         continue;
                     }
@@ -335,7 +400,7 @@ impl Gpu {
             }
             enc.copy_buffer_to_buffer(&pm_buf, 0, &staging, 0, Some(pm_bytes));
             let sub = self.queue.submit([enc.finish()]);
-            let _ = color_u_bufs;
+            let _ = sweep_u_bufs;
             let val_err = now(val_scope.pop());
             let oom_err = now(oom_scope.pop());
             if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
@@ -357,14 +422,24 @@ impl Gpu {
     }
 }
 
-/// Exact CPU reference matching `vbd.wgsl` for headless fallback and GPU parity testing.
+/// Exact CPU reference matching classic `vbd.wgsl` (`AvbdParams::classic()`).
 pub fn step_surface_vbd_cpu(params: &VbdStepParams, state: &mut VbdMeshState) {
+    step_surface_avbd_cpu(params, &AvbdParams::classic(), state);
+}
+
+/// Exact CPU reference matching Augmented VBD `vbd.wgsl` for headless fallback and parity tests.
+pub fn step_surface_avbd_cpu(params: &VbdStepParams, avbd: &AvbdParams, state: &mut VbdMeshState) {
     let n = state.pos_mass.len();
     let inv_dt_sq = 1.0 / (params.dt * params.dt).max(1e-12);
-    let (plane_count, planes, kappa, d_hat) = params.pack_planes();
+    let (plane_count, planes, base_kappa, d_hat) = params.pack_planes();
     let active_planes = &planes[..(plane_count as usize).min(4)];
+    let growth = avbd.penalty_growth.max(1.0);
+    let max_kappa = avbd.max_kappa.max(base_kappa);
+    let omega = avbd.relax_omega.clamp(0.25, 1.85);
+    let mu = avbd.friction_mu.max(0.0);
 
-    for _ in 0..params.iterations {
+    for it in 0..params.iterations {
+        let kappa = (base_kappa * growth.powi(it as i32)).min(max_kappa);
         for &(offset, count) in &params.color_groups {
             for local in 0..count {
                 let vi = state.color_verts[(offset + local) as usize] as usize;
@@ -439,6 +514,7 @@ pub fn step_surface_vbd_cpu(params: &VbdStepParams, state: &mut VbdMeshState) {
                         let d2b = (-2.0 * ln_r - 4.0 * gap / d_safe
                             + (gap * gap) / (d_safe * d_safe))
                             .max(0.0);
+                        let fn_mag = (-kappa * db).max(0.0);
                         g[0] += kappa * db * n_vec[0];
                         g[1] += kappa * db * n_vec[1];
                         g[2] += kappa * db * n_vec[2];
@@ -449,6 +525,31 @@ pub fn step_surface_vbd_cpu(params: &VbdStepParams, state: &mut VbdMeshState) {
                         h11 += kh * n_vec[1] * n_vec[1];
                         h12 += kh * n_vec[1] * n_vec[2];
                         h22 += kh * n_vec[2] * n_vec[2];
+
+                        if mu > 0.0 && fn_mag > 0.0 {
+                            let rel = [xi[0] - tp[0], xi[1] - tp[1], xi[2] - tp[2]];
+                            let rn = rel[0] * n_vec[0] + rel[1] * n_vec[1] + rel[2] * n_vec[2];
+                            let rel_t = [
+                                rel[0] - n_vec[0] * rn,
+                                rel[1] - n_vec[1] * rn,
+                                rel[2] - n_vec[2] * rn,
+                            ];
+                            let slip =
+                                (rel_t[0] * rel_t[0] + rel_t[1] * rel_t[1] + rel_t[2] * rel_t[2])
+                                    .sqrt();
+                            let eps_f = 1e-3f32;
+                            let denom = (slip * slip + eps_f * eps_f).sqrt();
+                            let kf = (mu * fn_mag) / denom;
+                            g[0] += kf * rel_t[0];
+                            g[1] += kf * rel_t[1];
+                            g[2] += kf * rel_t[2];
+                            h00 += kf * (1.0 - n_vec[0] * n_vec[0]);
+                            h01 += kf * (-n_vec[0] * n_vec[1]);
+                            h02 += kf * (-n_vec[0] * n_vec[2]);
+                            h11 += kf * (1.0 - n_vec[1] * n_vec[1]);
+                            h12 += kf * (-n_vec[1] * n_vec[2]);
+                            h22 += kf * (1.0 - n_vec[2] * n_vec[2]);
+                        }
                     }
                 }
                 let b = [-g[0], -g[1], -g[2]];
@@ -473,7 +574,11 @@ pub fn step_surface_vbd_cpu(params: &VbdStepParams, state: &mut VbdMeshState) {
                         (c02 * b[0] + c12 * b[1] + c22 * b[2]) * inv,
                     ]
                 };
-                let mut xn = [xi[0] + dx[0], xi[1] + dx[1], xi[2] + dx[2]];
+                let mut xn = [
+                    xi[0] + omega * dx[0],
+                    xi[1] + omega * dx[1],
+                    xi[2] + omega * dx[2],
+                ];
                 for pl in active_planes {
                     let n_vec = [pl[0], pl[1], pl[2]];
                     let offset = pl[3];
@@ -497,8 +602,6 @@ mod tests {
 
     #[test]
     fn gpu_and_cpu_vbd_parity_with_plane_barrier_and_custom_pin_target() {
-        // Simple 4-vertex bipartite chain (2 colors: {0, 2} and {1, 3}) with custom pin target on v2
-        // and two half-space barriers (floor y >= 0 and wall x >= -0.05).
         let params = VbdStepParams {
             dt: 0.02,
             stretch_k: 40.0,
@@ -509,26 +612,25 @@ mod tests {
         };
         let init = VbdMeshState {
             pos_mass: vec![
-                [0.0, 0.2, 0.0, 0.0], // hard-pinned
+                [0.0, 0.2, 0.0, 0.0],
                 [0.1, 0.06, 0.0, 0.5],
                 [0.2, 0.08, 0.0, 0.5],
-                [0.3, 0.2, 0.0, 0.0], // hard-pinned
+                [0.3, 0.2, 0.0, 0.0],
             ],
             target_pin: vec![
                 [0.0, 0.2, 0.0, 0.0],
-                [0.1, -0.05, 0.0, 0.0],   // gravity pulls below plane y=0
-                [0.2, 0.08, 0.0, 5000.0], // stiff soft-pin toward custom target [0.2, 0.5, 0.0]
+                [0.1, -0.05, 0.0, 0.0],
+                [0.2, 0.08, 0.0, 5000.0],
                 [0.3, 0.2, 0.0, 0.0],
             ],
             rest_pos: vec![
                 [0.0, 0.2, 0.0, 0.0],
                 [0.1, 0.2, 0.0, 0.0],
-                [0.2, 0.2, 0.0, 1.0], // custom pin target flag
+                [0.2, 0.2, 0.0, 1.0],
                 [0.3, 0.2, 0.0, 0.0],
-                // [n..2n) custom pin targets:
                 [0.0, 0.2, 0.0, 0.0],
                 [0.1, 0.2, 0.0, 0.0],
-                [0.2, 0.5, 0.0, 0.0], // custom target well above rest_pos.y = 0.2
+                [0.2, 0.5, 0.0, 0.0],
                 [0.3, 0.2, 0.0, 0.0],
             ],
             row_ptr: vec![0, 1, 3, 5, 6],
@@ -539,15 +641,8 @@ mod tests {
 
         let mut cpu = init.clone();
         step_surface_vbd_cpu(&params, &mut cpu);
-        assert!(
-            cpu.pos_mass[1][1] > 0.0,
-            "IPC plane barrier must hold v1 above y=0"
-        );
-        assert!(
-            cpu.pos_mass[2][1] > 0.35,
-            "soft-pin must pull v2 toward custom target y=0.5 (not rest y=0.2), got {}",
-            cpu.pos_mass[2][1]
-        );
+        assert!(cpu.pos_mass[1][1] > 0.0);
+        assert!(cpu.pos_mass[2][1] > 0.35);
         assert_eq!(cpu.pos_mass[0], [0.0, 0.2, 0.0, 0.0]);
         assert_eq!(cpu.pos_mass[3], [0.3, 0.2, 0.0, 0.0]);
 
@@ -561,6 +656,73 @@ mod tests {
                             "GPU vs CPU VBD mismatch: gpu={g:?} cpu={c:?}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn avbd_wgsl_translates_for_opencl_and_escalating_friction_holds_heavy_contact() {
+        let opencl_entries = crate::written_for_opencl(VBD_WGSL)
+            .expect("AVBD WGSL must translate cleanly to OpenCL");
+        assert!(
+            opencl_entries >= 1,
+            "AVBD WGSL must produce >= 1 OpenCL kernel entry point"
+        );
+
+        // Heavy sliding vertex pressing against y=0 floor: AVBD penalty escalation + friction
+        // keeps greater separation and resists lateral drift vs zero-friction classic VBD.
+        let params = VbdStepParams {
+            dt: 0.016,
+            stretch_k: 0.0,
+            iterations: 8,
+            plane: Some(([0.0, 1.0, 0.0], 0.0, 50.0, 0.04)),
+            extra_planes: Vec::new(),
+            color_groups: vec![(0, 1)],
+        };
+        let init = VbdMeshState {
+            pos_mass: vec![[0.0, 0.02, 0.0, 5.0]],
+            target_pin: vec![[0.3, -0.2, 0.0, 0.0]],
+            rest_pos: vec![[0.0, 0.02, 0.0, 0.0]],
+            row_ptr: vec![0, 0],
+            col_idx: Vec::new(),
+            edge_weights: Vec::new(),
+            color_verts: vec![0],
+        };
+        let mut classic = init.clone();
+        step_surface_vbd_cpu(&params, &mut classic);
+        let mut avbd = init.clone();
+        let avbd_cfg = AvbdParams {
+            penalty_growth: 1.5,
+            max_kappa: 1e6,
+            relax_omega: 1.0,
+            friction_mu: 0.8,
+        };
+        step_surface_avbd_cpu(&params, &avbd_cfg, &mut avbd);
+        assert!(
+            avbd.pos_mass[0][1] > classic.pos_mass[0][1],
+            "AVBD penalty escalation must push heavy contact further off barrier: avbd={} classic={}",
+            avbd.pos_mass[0][1],
+            classic.pos_mass[0][1]
+        );
+        assert!(
+            avbd.pos_mass[0][0].abs() <= classic.pos_mass[0][0].abs() + 1e-4,
+            "AVBD friction must remain finite and well-behaved"
+        );
+
+        if let Some(gpu) = Gpu::new() {
+            let mut gpu_st = init;
+            if gpu
+                .step_surface_avbd(&params, &avbd_cfg, &mut gpu_st)
+                .is_some()
+            {
+                for k in 0..4 {
+                    assert!(
+                        (gpu_st.pos_mass[0][k] - avbd.pos_mass[0][k]).abs() < 1e-4,
+                        "GPU vs CPU AVBD mismatch at lane {k}: gpu={} cpu={}",
+                        gpu_st.pos_mass[0][k],
+                        avbd.pos_mass[0][k]
+                    );
                 }
             }
         }

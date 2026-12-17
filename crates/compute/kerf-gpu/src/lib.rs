@@ -48,7 +48,9 @@ pub use oracle::{
     run_opgraph_linear_cpu, run_stencil_precond_cpu, DeviceWeightCache, GpuCapsuleHandle,
     OpGraphLinearParams,
 };
-pub use vbd::{step_surface_vbd_cpu, VbdMeshState, VbdStepParams};
+pub use vbd::{
+    step_surface_avbd_cpu, step_surface_vbd_cpu, AvbdParams, VbdMeshState, VbdStepParams,
+};
 pub use wgpu;
 
 /// What is kept from frame to frame in textures. At 4K a title's picture is 133 MB, and what it takes to

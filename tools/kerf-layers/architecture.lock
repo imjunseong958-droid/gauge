@@ -1054,7 +1054,9 @@ module crates/compute/kerf-raster/src/transfer.rs pub
 module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
 module crates/compute/kerf-sim/src/arena.rs pub lines=837
-module crates/compute/kerf-sim/src/articulation.rs pub lines=1065
+module crates/compute/kerf-sim/src/articulation/hydroelastic.rs
+module crates/compute/kerf-sim/src/articulation/kkt.rs
+module crates/compute/kerf-sim/src/articulation/mod.rs pub lines=930
 module crates/compute/kerf-sim/src/avoid.rs pub
 module crates/compute/kerf-sim/src/cache.rs pub lines=1191
 module crates/compute/kerf-sim/src/corot.rs
@@ -1064,8 +1066,11 @@ module crates/compute/kerf-sim/src/fluid/advect.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
 module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1214
 module crates/compute/kerf-sim/src/fluid/sgs.rs
-module crates/compute/kerf-sim/src/fracture.rs pub
-module crates/compute/kerf-sim/src/ipc.rs pub lines=854
+module crates/compute/kerf-sim/src/fracture/equilibrium.rs
+module crates/compute/kerf-sim/src/fracture/mod.rs pub
+module crates/compute/kerf-sim/src/fracture/narrowphase.rs
+module crates/compute/kerf-sim/src/ipc/mod.rs pub lines=854
+module crates/compute/kerf-sim/src/ipc/planar_dat.rs
 module crates/compute/kerf-sim/src/lib.rs
 module crates/compute/kerf-sim/src/mpm.rs pub lines=1179
 module crates/compute/kerf-sim/src/obstacle.rs
@@ -1147,7 +1152,8 @@ module crates/core/kerf-geom/src/linalg.rs pub
 module crates/core/kerf-geom/src/mat4.rs pub
 module crates/core/kerf-geom/src/place.rs pub
 module crates/core/kerf-geom/src/skel.rs pub lines=923
-module crates/core/kerf-geom/src/sop.rs pub lines=1897
+module crates/core/kerf-geom/src/sop/mod.rs pub lines=1630
+module crates/core/kerf-geom/src/sop/voronoi.rs
 module crates/core/kerf-geom/src/space.rs pub
 module crates/core/kerf-geom/src/vdb.rs pub lines=1339
 module crates/core/kerf-interchange/src/exr.rs pub

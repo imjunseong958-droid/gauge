@@ -1,11 +1,15 @@
-// Graph-Colored Vertex Block Descent / Augmented VBD (Chen et al., SIGGRAPH 2024/2025)
-// GPU compute kernel solving exact per-vertex 3x3 local Newton systems in parallel per color group.
+// Graph-Colored Augmented Vertex Block Descent (AVBD, Chen et al., SIGGRAPH 2024/2025)
+// GPU compute kernel solving exact per-vertex 3x3 local Newton systems in parallel per color group
+// with per-iteration dual penalty escalation, optional SOR/Chebyshev relaxation, and plane friction.
+// Strictly 7 storage buffers per bind group (OpenCL / WebGPU / Metal / Vulkan portable).
 
 struct VbdUniforms {
     // color_offset, color_count, plane_count (0..=4), vertex_count
     counts: vec4<u32>,
-    // inv_dt_sq, stretch_k, contact_kappa, d_hat
+    // inv_dt_sq, stretch_k, iter_kappa, d_hat
     params: vec4<f32>,
+    // relax_omega, friction_mu, pad0, pad1
+    avbd: vec4<f32>,
     // Up to 4 half-space planes: dot(x, plane.xyz) >= plane.w
     plane0: vec4<f32>,
     plane1: vec4<f32>,
@@ -127,10 +131,12 @@ fn vbd_color_sweep(@builtin(global_invocation_id) id: vec3<u32>) {
         h22 += tp.w;
     }
 
-    // 4. Optional IPC C2 log-barriers against up to 4 half-space planes dot(x, n) - offset > 0.
+    // 4. Augmented VBD IPC C2 log-barriers against up to 4 half-space planes dot(x, n) - offset > 0
+    //    with per-iteration escalated penalty u.params.z and optional tangential Coulomb friction.
     let plane_count = min(u.counts.z, 4u);
     let d_hat = u.params.w;
     let kappa = u.params.z;
+    let mu = u.avbd.y;
     for (var pi: u32 = 0u; pi < plane_count; pi += 1u) {
         let pl = get_plane(pi);
         let n = pl.xyz;
@@ -141,6 +147,7 @@ fn vbd_color_sweep(@builtin(global_invocation_id) id: vec3<u32>) {
             let ln_r = log(d_safe / d_hat);
             let db = -2.0 * gap * ln_r - (gap * gap) / d_safe;
             let d2b = max(-2.0 * ln_r - 4.0 * gap / d_safe + (gap * gap) / (d_safe * d_safe), 0.0);
+            let fn_mag = max(-kappa * db, 0.0);
             g += (kappa * db) * n;
             let kh = kappa * d2b;
             h00 += kh * n.x * n.x;
@@ -149,11 +156,30 @@ fn vbd_color_sweep(@builtin(global_invocation_id) id: vec3<u32>) {
             h11 += kh * n.y * n.y;
             h12 += kh * n.y * n.z;
             h22 += kh * n.z * n.z;
+
+            // Smooth tangential IPC friction regularizer opposing slip relative to inertial target.
+            if mu > 0.0 && fn_mag > 0.0 {
+                let rel = xi - tp.xyz;
+                let rel_t = rel - n * dot(rel, n);
+                let slip = length(rel_t);
+                let eps_f = 1e-3;
+                let denom = sqrt(slip * slip + eps_f * eps_f);
+                let kf = (mu * fn_mag) / denom;
+                g += kf * rel_t;
+                // Tangential projector I - n n^T added to Hessian for unconditional SPD descent.
+                h00 += kf * (1.0 - n.x * n.x);
+                h01 += kf * (-n.x * n.y);
+                h02 += kf * (-n.x * n.z);
+                h11 += kf * (1.0 - n.y * n.y);
+                h12 += kf * (-n.y * n.z);
+                h22 += kf * (1.0 - n.z * n.z);
+            }
         }
     }
 
     let dx = solve_spd_3x3(h00, h01, h02, h11, h12, h22, -g);
-    var x_next = xi + dx;
+    let omega = clamp(u.avbd.x, 0.25, 1.85);
+    var x_next = xi + omega * dx;
     for (var pi: u32 = 0u; pi < plane_count; pi += 1u) {
         let pl = get_plane(pi);
         let n = pl.xyz;

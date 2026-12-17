@@ -186,6 +186,7 @@ wire kerf-generate-api -> kerf-sidecar
 wire kerf-gpu -> kerf-color
 wire kerf-gpu -> kerf-draw
 wire kerf-gpu -> kerf-gpu-cl
+wire kerf-gpu -> kerf-oracle
 wire kerf-gpu -> kerf-raster
 wire kerf-gpu-cl -> kerf-paths
 wire kerf-interchange -> kerf-color
@@ -1022,6 +1023,7 @@ module crates/compute/kerf-gpu/src/kept.rs pub
 module crates/compute/kerf-gpu/src/lib.rs lines=3711
 module crates/compute/kerf-gpu/src/motion.rs pub
 module crates/compute/kerf-gpu/src/mpm.rs pub lines=1299
+module crates/compute/kerf-gpu/src/oracle.rs
 module crates/compute/kerf-gpu/src/pass.rs pub
 module crates/compute/kerf-gpu/src/pyramid.rs pub
 module crates/compute/kerf-gpu/src/vbd.rs pub
@@ -1058,7 +1060,10 @@ module crates/compute/kerf-sim/src/cache.rs pub lines=1191
 module crates/compute/kerf-sim/src/corot.rs
 module crates/compute/kerf-sim/src/coupling.rs pub
 module crates/compute/kerf-sim/src/director.rs pub
-module crates/compute/kerf-sim/src/fluid.rs pub lines=1765
+module crates/compute/kerf-sim/src/fluid/advect.rs
+module crates/compute/kerf-sim/src/fluid/mgpcg.rs
+module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1214
+module crates/compute/kerf-sim/src/fluid/sgs.rs
 module crates/compute/kerf-sim/src/fracture.rs pub
 module crates/compute/kerf-sim/src/ipc.rs pub lines=854
 module crates/compute/kerf-sim/src/lib.rs
@@ -1209,6 +1214,10 @@ module crates/core/kerf-model/src/validate.rs pub lines=1921
 module crates/core/kerf-model/src/value.rs pub
 module crates/core/kerf-model/src/world.rs pub
 module crates/core/kerf-oracle/src/audio.rs pub
+module crates/core/kerf-oracle/src/capsule/mod.rs
+module crates/core/kerf-oracle/src/capsule/op_graph.rs
+module crates/core/kerf-oracle/src/embedded/mod.rs
+module crates/core/kerf-oracle/src/embedded/variational.rs
 module crates/core/kerf-oracle/src/lib.rs
 module crates/core/kerf-oracle/src/physics.rs pub
 module crates/core/kerf-oracle/src/registry.rs pub
@@ -1256,7 +1265,7 @@ module crates/engine/kerf-compose/src/draw/geometry.rs
 module crates/engine/kerf-compose/src/draw/gpu.rs lines=4140
 module crates/engine/kerf-compose/src/draw/heard.rs
 module crates/engine/kerf-compose/src/draw/ids.rs
-module crates/engine/kerf-compose/src/draw/kernel.rs lines=1676
+module crates/engine/kerf-compose/src/draw/kernel.rs lines=1670
 module crates/engine/kerf-compose/src/draw/kernel/transition.rs
 module crates/engine/kerf-compose/src/draw/output.rs lines=1231
 module crates/engine/kerf-compose/src/draw/plan.rs

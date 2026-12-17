@@ -1,17 +1,16 @@
-//! Pluggable neural and zero-model oracle traits for Industrial Kerf's 4D spacetime engine.
+//! Two-plane pluggable neural and zero-model oracle vessel for Industrial Kerf's 4D spacetime engine.
 //!
-//! Kerf's symplectic/XPBD physics operates strictly **zero-model by default** — deterministic,
-//! offline, and exact. Where a problem asks more than that (fast equilibrium finding for stiff
-//! nonlinear potentials such as NeDO-style neural descent optimizers, generative synthesis, or
-//! future 4D spatial acoustics), external models plug in strictly through the traits
-//! defined here:
+//! Kerf's physics operates strictly **zero-model and zero-Python by default** — deterministic,
+//! offline, and exact. Learned accelerators and generative models plug in through two explicit planes:
 //!
-//! - [`PhysicsOptimizer`]: variational incremental-potential minimization ($\nabla E(q^*) = 0$)
-//!   with [`MonotoneGuardedOptimizer`] enforcing strict Lyapunov energy decrease ($E(q) \le E(q_0)$).
-//! - [`RenderOracle`]: generative guide/video/inpaint synthesis bridged to `kerf-generate-api`.
-//! - [`PosteriorOracle`]: a render model that makes frames from the engine's packets, frame by
-//!   frame in a session or a `.kpb2` file at a time (Posterior v2), whichever model it is.
-//! - [`AudioOracle`]: future 4D spatial audio & acoustic rendering coupled to camera `Se3`.
+//! - **Plane 1 — Embedded In-Loop Vessel (`0.05–0.5 ms`, [`EmbeddedRegistry`], `.kmdl` [`ModelCapsule`])**:
+//!   - [`VariationalStepSlot`] + per-iteration [`GeometricFilter`] (Planar-DAT / CCD) inside [`GuardedVariationalDriver`],
+//!   - [`LinearPreconditionerSlot`] inside [`SpdGuardedPreconditioner`] (Krylov SPD guard $r^\top z > 0$),
+//!   - [`SubgridClosureSlot`] inside [`ConservativeClosureGuard`] (momentum + energy passivity),
+//!   - [`FieldTransformSlot`] and portable Level-B [`OpGraph`] capsules with [`ComputeBudget`] pre-flight checks.
+//! - **Plane 2 — External / Out-of-Band Oracles (`100 ms–30 s`)**:
+//!   - [`PhysicsOptimizer`] + [`MonotoneGuardedOptimizer`], [`RenderOracle`], [`PosteriorOracle`] (`.kpb2`),
+//!     [`AudioOracle`], and [`MusicSketchOracle`].
 
 #![cfg_attr(
     not(test),
@@ -26,6 +25,8 @@
 )]
 
 pub mod audio;
+mod capsule;
+mod embedded;
 pub mod physics;
 pub mod registry;
 #[cfg(feature = "render")]
@@ -36,6 +37,19 @@ pub use audio::GeneratorMusicOracle;
 pub use audio::{
     AcousticFrame, AcousticFrameRequest, AudioOracle, MusicSketchOracle, MusicSketchRequest,
     MusicSketchResponse, MusicSketchRole, SilentAudioOracle, SpatialAudioSource,
+};
+pub use capsule::{
+    ActivationKind, EmbeddedSlotKind, ModelArchitecture, ModelCapsule, ModelCapsuleBuilder,
+    ModelManifest, OpGraph, OpNode, TensorDType, TensorF32InputMap, TensorF32Map, TensorPort,
+    TensorSchema, TensorSpec, KMDL_ALIGNMENT, KMDL_MAGIC,
+};
+pub use embedded::{
+    preflight_capsule, CapsuleOpGraphSlot, CapsuleStencilPreconditioner, ClosureMetrics,
+    ComputeBudget, ConservativeClosureGuard, DeviceBufferId, DiagnosticCode, EmbeddedExecMode,
+    EmbeddedManifest, EmbeddedRegistry, FieldTransformSlot, FluidFieldSpec, GeometricFilter,
+    GraphTopologyRef, GuardedVariationalDriver, LinearGridSpec, LinearPreconditionerSlot,
+    NoopGeometricFilter, OracleDiagnostic, SlotTelemetry, SlotTelemetrySnapshot,
+    SpdGuardedPreconditioner, SubgridClosureSlot, VariationalStepInput, VariationalStepSlot,
 };
 pub use physics::{
     solve_implicit_adjoint, AdjointConfig, AdjointSolution, BacktrackingGradientOptimizer,

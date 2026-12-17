@@ -32,6 +32,7 @@ pub mod focus;
 pub mod kept;
 pub mod motion;
 pub mod mpm;
+mod oracle;
 pub mod pass;
 pub mod pyramid;
 pub mod vbd;
@@ -42,6 +43,10 @@ pub use kerf_draw::{ColorEncoding, FrameBuffer};
 pub use mpm::{
     morton_3d, sort_mpm_particles_morton, step_mpm_batch_cpu, GpuMpmSession, GpuSolidReaction,
     GpuSolidSdf, MpmBatchParams, MpmBatchState, MpmGpuMaterial,
+};
+pub use oracle::{
+    run_opgraph_linear_cpu, run_stencil_precond_cpu, DeviceWeightCache, GpuCapsuleHandle,
+    OpGraphLinearParams,
 };
 pub use vbd::{step_surface_vbd_cpu, VbdMeshState, VbdStepParams};
 pub use wgpu;
@@ -134,6 +139,8 @@ pub struct Gpu {
     fluid_sessions: Mutex<std::collections::VecDeque<fluid::CachedFluidSession>>,
     mpm: OnceLock<Option<mpm::Kernels>>,
     vbd: OnceLock<Option<vbd::Kernels>>,
+    oracle: OnceLock<Option<oracle::Kernels>>,
+    oracle_weights: Mutex<oracle::DeviceWeightCache>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
     point_kernels: Mutex<HashMap<(u64, u64), PointKernelPipe>>,
@@ -1086,6 +1093,8 @@ impl Gpu {
             fluid_sessions: Mutex::new(std::collections::VecDeque::new()),
             mpm: OnceLock::new(),
             vbd: OnceLock::new(),
+            oracle: OnceLock::new(),
+            oracle_weights: Mutex::default(),
             mask: OnceLock::new(),
             point_kernels: Mutex::new(HashMap::new()),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
@@ -4256,6 +4265,7 @@ mod tests {
             ("fluid", fluid::FLUID_WGSL),
             ("mpm", mpm::MPM_WGSL),
             ("vbd", vbd::VBD_WGSL),
+            ("oracle_embedded", oracle::ORACLE_EMBEDDED_WGSL),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");

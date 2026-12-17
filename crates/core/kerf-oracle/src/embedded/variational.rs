@@ -1,0 +1,325 @@
+//! Slot 1: Embedded per-iteration variational descent step ([`VariationalStepSlot`]),
+//! per-iteration [`GeometricFilter`] (Planar-DAT / IPC CCD), and [`GuardedVariationalDriver`].
+
+use super::{SlotTelemetry, SlotTelemetrySnapshot};
+use crate::physics::{
+    LbfgsPhysicsOptimizer, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer, VariationalEnergy,
+    VariationalState,
+};
+use crate::{OracleBackendKind, OracleContext, OracleDescriptor, OracleError, OracleResult};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// Sparse CSR mesh/constraint graph passed into [`VariationalStepSlot`] (NeDO GNN ready).
+#[derive(Clone, Copy, Debug)]
+pub struct GraphTopologyRef<'a> {
+    pub row_ptr: &'a [u32],
+    pub col_idx: &'a [u32],
+    pub edge_rest_len: &'a [f32],
+    pub edge_stiffness: &'a [f32],
+}
+
+/// Single-iteration state, gradient, graph topology, and $k_{\text{his}}$ history window
+/// handed to an embedded [`VariationalStepSlot`].
+pub struct VariationalStepInput<'a> {
+    pub q: &'a [f32],
+    pub q_tilde: &'a [f32],
+    pub inv_mass: &'a [f32],
+    pub grad: &'a [f32],
+    pub dt: f32,
+    pub iteration: usize,
+    pub topology: Option<GraphTopologyRef<'a>>,
+    pub grad_history: &'a [&'a [f32]],
+    pub delta_history: &'a [&'a [f32]],
+}
+
+/// Per-iteration geometric feasibility filter executed *inside* the iterative descent loop
+/// (designed for Planar-DAT projection and Continuous Collision Detection step clamping).
+pub trait GeometricFilter: Send + Sync {
+    /// Filter or clamp candidate displacement `dq` from state `q`, returning feasible scale
+    /// $\alpha \in [0, 1]$ to apply to `dq` (returning `0.0` rejects the step).
+    fn filter_step(&self, q: &[f64], dq: &mut [f64]) -> f64;
+}
+
+/// Pass-through geometric filter for unconstrained potentials.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopGeometricFilter;
+
+impl GeometricFilter for NoopGeometricFilter {
+    #[inline]
+    fn filter_step(&self, _q: &[f64], _dq: &mut [f64]) -> f64 {
+        1.0
+    }
+}
+
+/// Slot 1: Embedded per-iteration variational descent proposer (NeDO / learned Newton / AVBD).
+pub trait VariationalStepSlot: Send + Sync {
+    fn descriptor(&self) -> OracleDescriptor;
+
+    fn capsule_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Number of prior `(grad, delta)` iterations requested ($k_{\text{his}}$).
+    fn history_window(&self) -> usize {
+        0
+    }
+
+    /// Propose displacement `dq_out` (same length as `input.q`) for one descent iteration.
+    fn propose_delta(
+        &self,
+        input: &VariationalStepInput<'_>,
+        dq_out: &mut [f32],
+    ) -> OracleResult<()>;
+}
+
+/// Iterative driver wrapping a [`VariationalStepSlot`] with:
+/// 1. Rolling `(grad, delta)` history window ($k_{\text{his}}$),
+/// 2. Per-iteration [`GeometricFilter`] (Planar-DAT) + [`VariationalEnergy::max_feasible_step`] (CCD),
+/// 3. Bitwise pinned-DOF invariance (`inv_mass[i] <= 0.0`),
+/// 4. Strict per-step Lyapunov descent $E(q_{k+1}) \le E(q_k)$ with backtracking,
+/// 5. Automatic deterministic fallback (`LbfgsPhysicsOptimizer` by default) whenever a step fails.
+pub struct GuardedVariationalDriver {
+    step_slot: Arc<dyn VariationalStepSlot>,
+    geometric_filter: Option<Arc<dyn GeometricFilter>>,
+    fallback: Arc<dyn PhysicsOptimizer>,
+    telemetry: SlotTelemetry,
+}
+
+impl GuardedVariationalDriver {
+    pub fn new(
+        step_slot: Arc<dyn VariationalStepSlot>,
+        geometric_filter: Option<Arc<dyn GeometricFilter>>,
+        fallback: Arc<dyn PhysicsOptimizer>,
+    ) -> Self {
+        Self {
+            step_slot,
+            geometric_filter,
+            fallback,
+            telemetry: SlotTelemetry::default(),
+        }
+    }
+
+    pub fn with_default_fallback(
+        step_slot: Arc<dyn VariationalStepSlot>,
+        geometric_filter: Option<Arc<dyn GeometricFilter>>,
+    ) -> Self {
+        Self::new(
+            step_slot,
+            geometric_filter,
+            Arc::new(LbfgsPhysicsOptimizer::default()),
+        )
+    }
+
+    pub fn telemetry(&self) -> SlotTelemetrySnapshot {
+        self.telemetry.snapshot()
+    }
+}
+
+impl PhysicsOptimizer for GuardedVariationalDriver {
+    fn descriptor(&self) -> OracleDescriptor {
+        let s = self.step_slot.descriptor();
+        let f = self.fallback.descriptor();
+        OracleDescriptor {
+            id: format!("kerf.embedded.variational:{}+{}", s.id, f.id),
+            name: format!("GuardedStep({}) -> {}", s.name, f.name),
+            kind: OracleBackendKind::Composite,
+            deterministic: s.deterministic && f.deterministic,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    fn minimize(
+        &self,
+        state: &VariationalState,
+        energy: &dyn VariationalEnergy,
+        cfg: &OptimizeConfig,
+        ctx: &OracleContext,
+    ) -> OracleResult<OptimizeOutcome> {
+        if ctx.is_cancelled() {
+            return Err(OracleError::Cancelled);
+        }
+        let d = state.q.len();
+        if state.q_tilde.len() != d
+            || state.inv_mass.len() != d
+            || !(state.dt.is_finite() && state.dt > 0.0)
+            || !(cfg.grad_tol.is_finite() && cfg.grad_tol >= 0.0)
+        {
+            return Err(OracleError::InvalidInput(
+                "invalid variational state or config".to_owned(),
+            ));
+        }
+
+        let mut q = state.q.clone();
+        let mut eval = energy.evaluate(&q);
+        if !eval.energy.is_finite() || eval.residual_grad.len() != d {
+            return Err(OracleError::InvalidInput(
+                "non-finite initial energy or gradient mismatch".to_owned(),
+            ));
+        }
+        let initial_energy = eval.energy;
+        let q_tilde_f32: Vec<f32> = state.q_tilde.iter().map(|&v| v as f32).collect();
+        let inv_mass_f32: Vec<f32> = state.inv_mass.iter().map(|&v| v as f32).collect();
+        let mut q_f32 = vec![0.0f32; d];
+        let mut grad_f32 = vec![0.0f32; d];
+        let mut dq_f32 = vec![0.0f32; d];
+        let mut dq_f64 = vec![0.0f64; d];
+        let mut q_trial = vec![0.0f64; d];
+
+        let k_his = self.step_slot.history_window().min(16);
+        let mut grad_hist: VecDeque<Vec<f32>> = VecDeque::with_capacity(k_his);
+        let mut delta_hist: VecDeque<Vec<f32>> = VecDeque::with_capacity(k_his);
+        let mut iters = 0usize;
+
+        while iters < cfg.max_iters {
+            if ctx.is_cancelled() {
+                return Err(OracleError::Cancelled);
+            }
+            let grad_norm = eval.free_grad_norm(&state.inv_mass);
+            if grad_norm <= cfg.grad_tol {
+                self.telemetry.record(false);
+                return Ok(OptimizeOutcome {
+                    q,
+                    initial_energy,
+                    final_energy: eval.energy,
+                    grad_norm,
+                    iterations: iters,
+                    converged: true,
+                    fallback_used: false,
+                    source: self.descriptor(),
+                });
+            }
+
+            for i in 0..d {
+                q_f32[i] = q[i] as f32;
+                grad_f32[i] = if state.inv_mass[i] > 0.0 {
+                    eval.residual_grad[i] as f32
+                } else {
+                    0.0
+                };
+            }
+            let gh_refs: Vec<&[f32]> = grad_hist.iter().map(Vec::as_slice).collect();
+            let dh_refs: Vec<&[f32]> = delta_hist.iter().map(Vec::as_slice).collect();
+            let input = VariationalStepInput {
+                q: &q_f32,
+                q_tilde: &q_tilde_f32,
+                inv_mass: &inv_mass_f32,
+                grad: &grad_f32,
+                dt: state.dt as f32,
+                iteration: iters,
+                topology: None,
+                grad_history: &gh_refs,
+                delta_history: &dh_refs,
+            };
+
+            dq_f32.fill(0.0);
+            let slot_ok = match self.step_slot.propose_delta(&input, &mut dq_f32) {
+                Ok(()) => dq_f32.iter().all(|v| v.is_finite()),
+                Err(OracleError::Cancelled) => return Err(OracleError::Cancelled),
+                Err(_) => false,
+            };
+
+            let mut step_accepted = false;
+            if slot_ok {
+                for i in 0..d {
+                    dq_f64[i] = if state.inv_mass[i] > 0.0 {
+                        f64::from(dq_f32[i])
+                    } else {
+                        0.0
+                    };
+                }
+                // Per-iteration geometric filter (Planar-DAT) + IPC CCD feasibility clamp.
+                let mut alpha = 1.0f64;
+                if let Some(filter) = &self.geometric_filter {
+                    let f_alpha = filter.filter_step(&q, &mut dq_f64);
+                    if f_alpha.is_finite() && f_alpha > 0.0 {
+                        alpha = alpha.min(f_alpha.min(1.0));
+                    } else {
+                        alpha = 0.0;
+                    }
+                }
+                // Re-zero pinned DOFs after geometric filtering to preserve bit-invariance.
+                for i in 0..d {
+                    if state.inv_mass[i] <= 0.0 {
+                        dq_f64[i] = 0.0;
+                    }
+                }
+                if alpha > 0.0 {
+                    let ccd = energy.max_feasible_step(&q, &dq_f64);
+                    if ccd.is_finite() && ccd > 0.0 {
+                        alpha = alpha.min(ccd.min(1.0));
+                    } else {
+                        alpha = 0.0;
+                    }
+                }
+                // Backtrack to enforce strict Lyapunov energy descent E(q_trial) <= E(q).
+                let mut bt = alpha;
+                for _ in 0..10 {
+                    if !(bt > 1e-12 && bt.is_finite()) {
+                        break;
+                    }
+                    for i in 0..d {
+                        q_trial[i] = if state.inv_mass[i] > 0.0 {
+                            q[i] + bt * dq_f64[i]
+                        } else {
+                            q[i]
+                        };
+                    }
+                    let trial = energy.evaluate(&q_trial);
+                    if trial.energy.is_finite()
+                        && trial.residual_grad.len() == d
+                        && (!cfg.require_monotone_descent || trial.energy <= eval.energy)
+                    {
+                        if k_his > 0 {
+                            if grad_hist.len() == k_his {
+                                grad_hist.pop_front();
+                                delta_hist.pop_front();
+                            }
+                            grad_hist.push_back(grad_f32.clone());
+                            delta_hist.push_back(dq_f64.iter().map(|&v| (bt * v) as f32).collect());
+                        }
+                        q.copy_from_slice(&q_trial);
+                        eval = trial;
+                        step_accepted = true;
+                        break;
+                    }
+                    bt *= 0.5;
+                }
+            }
+
+            if !step_accepted {
+                // Hand remaining iterations to deterministic analytical fallback from current q.
+                let rem_state = VariationalState {
+                    q,
+                    q_tilde: state.q_tilde.clone(),
+                    inv_mass: state.inv_mass.clone(),
+                    dt: state.dt,
+                };
+                let rem_cfg = OptimizeConfig {
+                    max_iters: cfg.max_iters.saturating_sub(iters).max(1),
+                    ..*cfg
+                };
+                let mut fb = self.fallback.minimize(&rem_state, energy, &rem_cfg, ctx)?;
+                fb.initial_energy = initial_energy;
+                fb.iterations = fb.iterations.saturating_add(iters);
+                fb.fallback_used = true;
+                self.telemetry.record(true);
+                return Ok(fb);
+            }
+            iters += 1;
+        }
+
+        let grad_norm = eval.free_grad_norm(&state.inv_mass);
+        self.telemetry.record(false);
+        Ok(OptimizeOutcome {
+            q,
+            initial_energy,
+            final_energy: eval.energy,
+            grad_norm,
+            iterations: iters,
+            converged: grad_norm <= cfg.grad_tol,
+            fallback_used: false,
+            source: self.descriptor(),
+        })
+    }
+}

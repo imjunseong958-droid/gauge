@@ -11,6 +11,7 @@ bytemuck = "1"
 kerf-color = { path = "../../core/kerf-color" }
 kerf-draw = { path = "../kerf-draw", default-features = false }
 kerf-gpu-cl = { path = "../kerf-gpu-cl" }
+kerf-oracle = { path = "../../core/kerf-oracle", default-features = false }
 kerf-raster = { path = "../kerf-raster" }
 pollster = "1.0"
 rayon.workspace = true

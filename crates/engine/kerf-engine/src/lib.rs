@@ -64,9 +64,11 @@ pub fn init_unified_backends() {
 }
 
 /// Construct the default unified [`kerf_oracle::OracleRegistry`] wired with deterministic
-/// zero-model L-BFGS physics optimization and [`kerf_audio::SpatialFoleyAudioOracle`] 4D spatial acoustics.
+/// Plane 1 embedded operators (MG V-cycle preconditioner + guarded Wave-Packet SGS) and Plane 2
+/// zero-model L-BFGS physics optimization + [`kerf_audio::SpatialFoleyAudioOracle`] spatial acoustics.
 pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {
     kerf_oracle::OracleRegistry::zero_model()
+        .with_embedded(kerf_world::backend::default_embedded_registry())
         .with_physics(std::sync::Arc::new(
             kerf_oracle::LbfgsPhysicsOptimizer::default(),
         ))

@@ -56,8 +56,9 @@ pub use coupling::{
 };
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{
-    FluidConfig, FluidEmitter, FluidGrid, FluidStepStats, SparseVolumeGrid, EMPTY_BLOCK,
-    VOLUME_BLOCK_DIM, VOLUME_BLOCK_VOXELS,
+    AdvectionScheme, FluidConfig, FluidEmitter, FluidGrid, FluidStabilityMetrics, FluidStepStats,
+    MgVcyclePreconditioner, MgpcgWorkspace, SparseVolumeGrid, TurbulenceModel, WavePacketSgsConfig,
+    WavePacketSgsSlot, EMPTY_BLOCK, VOLUME_BLOCK_DIM, VOLUME_BLOCK_VOXELS,
 };
 pub use fracture::{
     polyhedral_mass_properties, BreakEvent, FracturePiece, FracturePlane, FractureSimConfig,

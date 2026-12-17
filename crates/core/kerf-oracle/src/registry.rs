@@ -1,6 +1,12 @@
 //! Runtime registry assembling zero-model defaults and optional neural oracles.
 
 use crate::audio::{AudioOracle, MusicSketchOracle, SilentAudioOracle};
+use crate::capsule::ModelCapsule;
+use crate::embedded::{
+    EmbeddedManifest, EmbeddedRegistry, FieldTransformSlot, GeometricFilter,
+    GuardedVariationalDriver, LinearPreconditionerSlot, OracleDiagnostic, SubgridClosureSlot,
+    VariationalStepSlot,
+};
 use crate::physics::{BacktrackingGradientOptimizer, MonotoneGuardedOptimizer, PhysicsOptimizer};
 #[cfg(feature = "render")]
 use crate::render::RenderOracle;
@@ -45,7 +51,8 @@ pub fn global_oracle_registry() -> OracleRegistry {
     })
 }
 
-/// Snapshot of active oracle descriptors for provenance, telemetry, and agent inspection.
+/// Snapshot of active Plane 1 (embedded) and Plane 2 (external) oracle descriptors for provenance,
+/// telemetry, cache soundness, and agent inspection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleManifest {
     pub physics: OracleDescriptor,
@@ -54,14 +61,19 @@ pub struct OracleManifest {
     pub audio: OracleDescriptor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub music: Option<OracleDescriptor>,
+    #[serde(default)]
+    pub embedded: EmbeddedManifest,
 }
 
-/// Dependency-injected bundle of 4D oracles.
+/// Two-plane dependency-injected bundle of 4D oracles:
+/// - **Plane 1 ([`Self::embedded`])**: sub-millisecond in-loop accelerators (`.kmdl` weight
+///   capsules, `VariationalStepSlot`, `LinearPreconditionerSlot`, `SubgridClosureSlot`,
+///   `FieldTransformSlot`) with built-in Lyapunov/SPD/conservation guards and VRAM budgets.
+/// - **Plane 2 (`physics`, `render`, `audio`, `music`)**: whole-step / out-of-band solvers and
+///   generative synthesis oracles (`PosteriorOracle`, `RenderOracle`, `MusicSketchOracle`).
 ///
 /// [`OracleRegistry::zero_model`] constructs a 100% deterministic, offline-capable default stack
-/// with no external model dependencies; callers may override any slot with a neural sidecar or
-/// remote backend (using [`Self::with_guarded_physics`] to wrap neural physics optimizers in
-/// [`MonotoneGuardedOptimizer`]).
+/// with zero external model dependencies.
 #[derive(Clone)]
 pub struct OracleRegistry {
     pub physics: Arc<dyn PhysicsOptimizer>,
@@ -69,6 +81,7 @@ pub struct OracleRegistry {
     pub render: Option<Arc<dyn RenderOracle>>,
     pub audio: Arc<dyn AudioOracle>,
     pub music: Option<Arc<dyn MusicSketchOracle>>,
+    pub embedded: EmbeddedRegistry,
 }
 
 impl Default for OracleRegistry {
@@ -78,7 +91,7 @@ impl Default for OracleRegistry {
 }
 
 impl OracleRegistry {
-    /// Construct the deterministic zero-model default oracle stack.
+    /// Construct the deterministic zero-model default oracle stack (Plane 1 + Plane 2).
     pub fn zero_model() -> Self {
         Self {
             physics: Arc::new(BacktrackingGradientOptimizer::default()),
@@ -86,6 +99,7 @@ impl OracleRegistry {
             render: None,
             audio: Arc::new(SilentAudioOracle),
             music: None,
+            embedded: EmbeddedRegistry::zero_model(),
         }
     }
 
@@ -106,6 +120,53 @@ impl OracleRegistry {
         self
     }
 
+    /// Replace the Plane 1 [`EmbeddedRegistry`] directly.
+    pub fn with_embedded(mut self, embedded: EmbeddedRegistry) -> Self {
+        self.embedded = embedded;
+        self
+    }
+
+    /// Install an in-loop [`VariationalStepSlot`] (e.g. NeDO) with an optional per-iteration
+    /// [`GeometricFilter`] (Planar-DAT / CCD) and wire it into [`Self::physics`] through
+    /// [`GuardedVariationalDriver`] using the current analytical solver as fallback.
+    pub fn with_embedded_variational_step(
+        mut self,
+        slot: Arc<dyn VariationalStepSlot>,
+        filter: Option<Arc<dyn GeometricFilter>>,
+    ) -> Self {
+        let fallback = Arc::clone(&self.physics);
+        self.embedded.variational_step = Some(Arc::clone(&slot));
+        self.embedded.geometric_filter = filter.clone();
+        self.physics = Arc::new(GuardedVariationalDriver::new(slot, filter, fallback));
+        self
+    }
+
+    /// Install an in-loop [`LinearPreconditionerSlot`] for Krylov / MGPCG solves.
+    pub fn with_embedded_preconditioner(mut self, slot: Arc<dyn LinearPreconditionerSlot>) -> Self {
+        self.embedded.linear_preconditioner = Some(slot);
+        self
+    }
+
+    /// Install an in-loop conservative [`SubgridClosureSlot`] for fluid turbulence modeling.
+    pub fn with_embedded_subgrid_closure(mut self, slot: Arc<dyn SubgridClosureSlot>) -> Self {
+        self.embedded.subgrid_closure = Some(slot);
+        self
+    }
+
+    /// Install an in-loop [`FieldTransformSlot`] for single-pass neural field transforms.
+    pub fn with_embedded_field_transform(mut self, slot: Arc<dyn FieldTransformSlot>) -> Self {
+        self.embedded.field_transform = Some(slot);
+        self
+    }
+
+    /// Validate and hot-swap a pure-data `.kmdl` [`ModelCapsule`] into Plane 1.
+    pub fn install_capsule(
+        &mut self,
+        capsule: ModelCapsule,
+    ) -> Result<OracleDiagnostic, OracleDiagnostic> {
+        self.embedded.install_capsule(capsule)
+    }
+
     #[cfg(feature = "render")]
     pub fn with_render(mut self, render: Arc<dyn RenderOracle>) -> Self {
         self.render = Some(render);
@@ -122,7 +183,7 @@ impl OracleRegistry {
         self
     }
 
-    /// Inspect all active oracle backends for agent/MCP status reporting.
+    /// Inspect all active Plane 1 & Plane 2 oracle backends for agent/MCP status reporting.
     pub fn manifest(&self) -> OracleManifest {
         #[cfg(feature = "render")]
         let render = self.render.as_ref().map(|r| r.descriptor());
@@ -133,18 +194,20 @@ impl OracleRegistry {
             render,
             audio: self.audio.descriptor(),
             music: self.music.as_ref().map(|m| m.descriptor()),
+            embedded: self.embedded.manifest(),
         }
     }
 
-    /// Stable 64-bit digest of the active oracle manifest for cache-key soundness.
+    /// Stable 64-bit digest of the active oracle manifest (including loaded `.kmdl` SHA-256
+    /// digests) for cache-key soundness.
     pub fn manifest_digest(&self) -> u64 {
         self.manifest().digest()
     }
 }
 
 impl OracleManifest {
-    /// Deterministic 64-bit FNV-1a digest over all active oracle descriptors so swapping any
-    /// physics, audio, render, or music solver immediately invalidates derived caches.
+    /// Deterministic 64-bit FNV-1a digest over all active Plane 1 & Plane 2 oracle descriptors and
+    /// `.kmdl` SHA-256 hashes so swapping any solver or weight capsule invalidates derived caches.
     pub fn digest(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut feed = |bytes: &[u8]| {
@@ -171,6 +234,17 @@ impl OracleManifest {
         feed_desc(2, self.render.as_ref());
         feed_desc(3, Some(&self.audio));
         feed_desc(4, self.music.as_ref());
+        feed_desc(5, self.embedded.variational_step.as_ref());
+        feed_desc(6, self.embedded.linear_preconditioner.as_ref());
+        feed_desc(7, self.embedded.subgrid_closure.as_ref());
+        feed_desc(8, self.embedded.field_transform.as_ref());
+        feed(&[9]);
+        feed(&(self.embedded.capsule_digests.len() as u64).to_le_bytes());
+        for (slot, sha_hex) in &self.embedded.capsule_digests {
+            feed(&[*slot as u8]);
+            feed(&(sha_hex.len() as u64).to_le_bytes());
+            feed(sha_hex.as_bytes());
+        }
         h
     }
 }
@@ -518,5 +592,46 @@ mod tests {
             .generate_sketch(&bad_req, &ok_ctx)
             .expect_err("zero duration must fail");
         assert!(matches!(err_dur, OracleError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn hot_swap_capsule_invalidates_manifest_digest() {
+        use crate::{EmbeddedSlotKind, ModelArchitecture, ModelCapsule};
+
+        let mut reg = OracleRegistry::zero_model();
+        let d0 = reg.manifest_digest();
+
+        let cap_v1 = ModelCapsule::builder(
+            "kerf.precond.v1",
+            "1.0.0",
+            EmbeddedSlotKind::LinearPreconditioner,
+            ModelArchitecture::MultiStageStencilPrecondV1,
+        )
+        .add_tensor_f32("stencil_weights", vec![2], &[0.4, 0.05])
+        .build()
+        .expect("v1 builds");
+        reg.install_capsule(cap_v1).expect("install v1");
+        let d1 = reg.manifest_digest();
+        assert_ne!(
+            d0, d1,
+            "installing a .kmdl capsule must change manifest_digest"
+        );
+
+        // Swapping weights alone (same model_id & version!) must change SHA-256 and digest!
+        let cap_v2 = ModelCapsule::builder(
+            "kerf.precond.v1",
+            "1.0.0",
+            EmbeddedSlotKind::LinearPreconditioner,
+            ModelArchitecture::MultiStageStencilPrecondV1,
+        )
+        .add_tensor_f32("stencil_weights", vec![2], &[0.45, 0.06])
+        .build()
+        .expect("v2 builds");
+        reg.install_capsule(cap_v2).expect("install v2");
+        let d2 = reg.manifest_digest();
+        assert_ne!(
+            d1, d2,
+            "swapping .kmdl tensor weights must invalidate manifest_digest via SHA-256"
+        );
     }
 }

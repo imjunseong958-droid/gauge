@@ -191,3 +191,17 @@ pub fn register_aov_render_backend(backend: Arc<dyn AovRenderBackend>) {
 pub fn aov_render_backend() -> Option<&'static Arc<dyn AovRenderBackend>> {
     AOV_RENDER_BACKEND.get()
 }
+
+/// Construct the default Plane 1 [`kerf_oracle::EmbeddedRegistry`] populated with Kerf's
+/// deterministic zero-model in-loop physics operators:
+/// - [`kerf_sim::fluid::MgVcyclePreconditioner`] (also acts as automatic SPD fallback whenever a
+///   `.kmdl` linear preconditioner capsule is hot-swapped in), and
+/// - [`kerf_sim::fluid::WavePacketSgsSlot`] wrapped in [`kerf_oracle::ConservativeClosureGuard`].
+pub fn default_embedded_registry() -> kerf_oracle::EmbeddedRegistry {
+    let mut reg = kerf_oracle::EmbeddedRegistry::zero_model();
+    reg.linear_preconditioner = Some(Arc::new(kerf_sim::fluid::MgVcyclePreconditioner::new()));
+    reg.subgrid_closure = Some(Arc::new(kerf_oracle::ConservativeClosureGuard::new(
+        Arc::new(kerf_sim::fluid::WavePacketSgsSlot::default()),
+    )));
+    reg
+}

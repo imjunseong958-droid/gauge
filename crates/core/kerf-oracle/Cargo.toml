@@ -17,6 +17,8 @@ kerf-geom = { path = "../kerf-geom" }
 kerf-model = { path = "../kerf-model", optional = true }
 kerf-sidecar = { path = "../kerf-sidecar", optional = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [lints]

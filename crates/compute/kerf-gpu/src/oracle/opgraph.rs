@@ -17,7 +17,7 @@ struct NodeDispatch {
     in_a: String,
     in_b: Option<String>,
     out_name: String,
-    groups: u32,
+    elements: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -100,7 +100,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                     in_a: in_name.clone(),
                     in_b: None,
                     out_name: out_name.clone(),
-                    groups: u32::try_from(total).ok()?.div_ceil(64),
+                    elements: u32::try_from(total).ok()?,
                 });
                 shapes.insert(out_name.clone(), out_shape);
             }
@@ -128,7 +128,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                     in_a: a.clone(),
                     in_b: (a != b).then(|| b.clone()),
                     out_name: out_name.clone(),
-                    groups: u32::try_from(total).ok()?.div_ceil(64),
+                    elements: u32::try_from(total).ok()?,
                 });
                 shapes.insert(out_name.clone(), sa);
             }
@@ -151,7 +151,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                     in_a: a.clone(),
                     in_b: (a != b).then(|| b.clone()),
                     out_name: out_name.clone(),
-                    groups: u32::try_from(total).ok()?.div_ceil(64),
+                    elements: u32::try_from(total).ok()?,
                 });
                 shapes.insert(out_name.clone(), sa);
             }
@@ -175,7 +175,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                     in_a: in_name.clone(),
                     in_b: None,
                     out_name: out_name.clone(),
-                    groups: u32::try_from(total).ok()?.div_ceil(64),
+                    elements: u32::try_from(total).ok()?,
                 });
                 shapes.insert(out_name.clone(), s);
             }
@@ -213,7 +213,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                     in_a: in_name.clone(),
                     in_b: None,
                     out_name: out_name.clone(),
-                    groups: u32::try_from(rows).ok()?.div_ceil(64),
+                    elements: u32::try_from(rows).ok()?,
                 });
                 shapes.insert(out_name.clone(), s);
             }
@@ -250,7 +250,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                     in_a: in_name.clone(),
                     in_b: None,
                     out_name: out_name.clone(),
-                    groups: u32::try_from(total).ok()?.div_ceil(64),
+                    elements: u32::try_from(total).ok()?,
                 });
                 shapes.insert(out_name.clone(), s);
             }
@@ -393,7 +393,7 @@ impl Gpu {
                 });
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(step.groups, 1, 1);
+                self.dispatch_elements(&mut pass, step.elements);
             }
 
             let mut readbacks = Vec::with_capacity(graph.outputs.len());
@@ -412,10 +412,8 @@ impl Gpu {
             }
             let _keep_unis = uni_bufs;
             let sub = self.queue.submit([enc.finish()]);
-            if now(val.pop()).is_some()
-                || now(oom.pop()).is_some()
-                || self.failed.load(Ordering::Relaxed)
-            {
+            let refusals = [now(val.pop()), now(oom.pop())];
+            if self.turned_down("a learned graph", refusals) {
                 return None;
             }
             (readbacks, sub)
@@ -536,5 +534,56 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(max_err < 1e-4, "OpGraph GPU vs CPU max_err={max_err}");
         }
+    }
+
+    /// 162^3 is more than one row of workgroups holds (65,535 of 64).
+    #[test]
+    fn a_grid_past_one_row_of_workgroups_still_runs_on_the_gpu() {
+        let Some(gpu) = crate::shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        let graph = OpGraph {
+            inputs: vec!["x".to_owned()],
+            outputs: vec!["y".to_owned()],
+            nodes: vec![
+                OpNode::Stencil3d7pt {
+                    in_name: "x".to_owned(),
+                    weight: "w".to_owned(),
+                    out_name: "s".to_owned(),
+                },
+                OpNode::ScaleBias {
+                    in_name: "s".to_owned(),
+                    scale: 1.5,
+                    bias: -0.2,
+                    out_name: "y".to_owned(),
+                },
+            ],
+        };
+        let cap = ModelCapsule::builder(
+            "kerf.test.opgraph_wide",
+            "1.0.0",
+            EmbeddedSlotKind::FieldTransform,
+            ModelArchitecture::OpGraphV1,
+        )
+        .add_tensor_f32("w", vec![2], &[0.5, 0.08])
+        .with_op_graph(graph)
+        .build()
+        .expect("build wide opgraph capsule");
+        let side = 162usize;
+        let x: Vec<f32> = (0..side.pow(3)).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut inputs = TensorF32InputMap::new();
+        inputs.insert("x".to_owned(), (&x[..], vec![side; 3]));
+        let cpu = run_opgraph_cpu(&cap, &inputs).expect("cpu opgraph");
+        let out = gpu
+            .run_opgraph(&cap, &ComputeBudget::default(), &inputs)
+            .expect("the GPU must take a grid this large");
+        let off = cpu["y"]
+            .0
+            .iter()
+            .zip(&out["y"].0)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(off < 1e-4, "GPU and CPU part by {off}");
     }
 }

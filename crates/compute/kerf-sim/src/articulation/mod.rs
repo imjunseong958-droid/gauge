@@ -3,19 +3,28 @@
 //!
 //! Uses Featherstone's 6D spatial algebra (Featherstone 2008, *Rigid Body Dynamics Algorithms*,
 //! Ch. 7) in link-local Plücker coordinates:
-//! - Motion vectors $v = [\omega; v_O] \in \mathfrak{se}(3)$
-//! - Force/wrench vectors $f = [\tau_O; f] \in \mathfrak{se}^*(3)$
-//! - Spatial rigid-body inertia $I_i \in \mathbb{R}^{6\times 6}$ symmetric positive semidefinite
 //! - Exact 3-pass $O(n)$ forward dynamics supporting `Fixed` (0-DOF), `Revolute`/`Continuous`/
 //!   `Prismatic` (1-DOF), and `Spherical` (3-DOF $SO(3)$) joints.
-//!
-//! All scratch buffers live in [`ArticulationWorkspace`] pre-allocated at construction so
-//! [`ArticulationState::step`] performs **zero heap allocations per step**.
+//! - Opt-in $C^1$-smooth analytical Hydroelastic Contact ([`HydroelasticPatch`]) with Hunt–Crossley
+//!   dissipation and exact torsional friction torque for robotics grasping and differentiable control.
+//! - Exact operational-space Closed-Loop KKT constraint solver ([`LoopClosureConstraint`]) for
+//!   4-bar linkages, parallel manipulators, and multi-contact kinematic loops.
+//! - Pre-allocated [`ArticulationWorkspace`] guaranteeing **zero heap allocations per step** on
+//!   open-chain articulations.
+
+mod hydroelastic;
+mod kkt;
 
 use kerf_geom::lie::{Quat, Se3, Twist};
-use kerf_geom::skel::{JointType, LinkCollider, LinkInertia, LinkShape, Skeleton};
+use kerf_geom::skel::{JointType, LinkInertia, Skeleton};
 
 use crate::world::{Collider, RigidBody};
+
+pub use hydroelastic::{
+    hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,
+    HydroelasticParams, HydroelasticPatch,
+};
+pub use kkt::{LoopClosureConstraint, LoopConstraintKind};
 
 /// 6D spatial vector (`[wx, wy, wz, vx, vy, vz]` for motion, `[tx, ty, tz, fx, fy, fz]` for force).
 pub type SpatialVec = [f64; 6];
@@ -25,7 +34,7 @@ pub type SpatialMat = [[f64; 6]; 6];
 
 /// Spatial transform ${}^B X_A$ from parent frame $A$ to child frame $B$.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct SpatialXform {
+pub(super) struct SpatialXform {
     /// $E = R_{\mathrm{rel}}^\top$: rotates vectors from parent $A$ into child $B$.
     e: [[f64; 3]; 3],
     /// Child origin $p$ expressed in parent frame $A$.
@@ -38,22 +47,17 @@ impl SpatialXform {
         p: [0.0; 3],
     };
 
-    /// Build ${}^B X_A$ from parent-to-child relative pose `x_rel` (`world_B = world_A * x_rel`).
     #[inline]
     fn from_se3_rel(x_rel: Se3) -> Self {
         let basis = x_rel.rot.to_basis();
-        // `basis[k]` is child axis k expressed in parent frame (columns of R_rel).
-        // Therefore E = R_rel^T has rows = basis[0], basis[1], basis[2].
         Self {
             e: [basis[0], basis[1], basis[2]],
             p: x_rel.trans,
         }
     }
 
-    /// Apply motion transform ${}^B X_A v_A$:
-    /// $\omega_B = E \omega_A$, $v_B = E (v_A - p \times \omega_A)$.
     #[inline]
-    fn apply_motion(&self, v: SpatialVec) -> SpatialVec {
+    pub(super) fn apply_motion(&self, v: SpatialVec) -> SpatialVec {
         let w_a = [v[0], v[1], v[2]];
         let v_a = [v[3], v[4], v[5]];
         let w_b = mat3_vec(self.e, w_a);
@@ -62,10 +66,8 @@ impl SpatialXform {
         [w_b[0], w_b[1], w_b[2], v_b[0], v_b[1], v_b[2]]
     }
 
-    /// Apply dual force transform ${}^A X_B^* f_B = ({}^B X_A)^\top f_B$:
-    /// $f_A = E^\top f_B$, $\tau_A = E^\top \tau_B + p \times f_A$.
     #[inline]
-    fn apply_force_dual(&self, f: SpatialVec) -> SpatialVec {
+    pub(super) fn apply_force_dual(&self, f: SpatialVec) -> SpatialVec {
         let t_b = [f[0], f[1], f[2]];
         let f_b = [f[3], f[4], f[5]];
         let f_a = mat3_t_vec(self.e, f_b);
@@ -74,11 +76,8 @@ impl SpatialXform {
         [t_a[0], t_a[1], t_a[2], f_a[0], f_a[1], f_a[2]]
     }
 
-    /// Project a 6×6 articulated inertia from child frame $B$ to parent frame $A$:
-    /// $I_A = {}^A X_B^*\, I_B\, {}^B X_A$.
     #[inline]
     fn transform_inertia_to_parent(&self, ia_b: &SpatialMat) -> SpatialMat {
-        // Compute columns of M = I_B * (^B X_A), then apply (^A X_B^*) to each column.
         let mut x_cols = [[0.0; 6]; 6];
         for col in 0..6 {
             let mut e_col = [0.0; 6];
@@ -93,7 +92,6 @@ impl SpatialXform {
                 out[r][c] = x_cols[c][r];
             }
         }
-        // Enforce exact numerical symmetry to prevent drift over long chains.
         for r in 0..6 {
             for c in (r + 1)..6 {
                 let avg = 0.5 * (out[r][c] + out[c][r]);
@@ -105,7 +103,6 @@ impl SpatialXform {
     }
 }
 
-/// Spatial motion cross product $v \times m$.
 #[inline]
 fn spatial_cross_motion(v: SpatialVec, m: SpatialVec) -> SpatialVec {
     let w = [v[0], v[1], v[2]];
@@ -117,7 +114,6 @@ fn spatial_cross_motion(v: SpatialVec, m: SpatialVec) -> SpatialVec {
     [top[0], top[1], top[2], bot[0], bot[1], bot[2]]
 }
 
-/// Dual spatial force cross product $v \times^* f$.
 #[inline]
 fn spatial_cross_force(v: SpatialVec, f: SpatialVec) -> SpatialVec {
     let w = [v[0], v[1], v[2]];
@@ -129,12 +125,10 @@ fn spatial_cross_force(v: SpatialVec, f: SpatialVec) -> SpatialVec {
     [top[0], top[1], top[2], bot[0], bot[1], bot[2]]
 }
 
-/// Build 6×6 link-frame spatial inertia matrix from [`LinkInertia`] via parallel-axis shift.
 fn spatial_inertia(in_spec: &LinkInertia) -> SpatialMat {
     let m = in_spec.mass.max(0.0);
     let c = in_spec.com;
     let cx = skew3(c);
-    // I_origin = I_com + m * ((c·c) I - c c^T) = I_com - m * [c]_x [c]_x
     let c2 = dot3(c, c);
     let mut out = [[0.0; 6]; 6];
     for r in 0..3 {
@@ -153,17 +147,11 @@ fn spatial_inertia(in_spec: &LinkInertia) -> SpatialMat {
 /// controller and film Active Ragdoll muscle driver).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointActuator {
-    /// Proportional stiffness $k_p \ge 0$.
     pub kp: f64,
-    /// Derivative damping $k_d \ge 0$.
     pub kd: f64,
-    /// Target generalized position $q^*$.
     pub target_q: f64,
-    /// Target generalized velocity $\dot{q}^*$.
     pub target_qd: f64,
-    /// Direct feedforward torque/force $\tau_{\mathrm{ff}}$.
     pub feedforward_tau: f64,
-    /// Maximum actuator effort (`<= 0` falls back to joint limit effort or unbounded).
     pub max_effort: f64,
 }
 
@@ -185,14 +173,10 @@ impl Default for JointActuator {
 pub struct ArticulationContactPatch {
     pub link_index: usize,
     pub world_point: [f64; 3],
-    /// Unit contact normal pointing into the link (pushing link out of obstacle).
     pub world_normal: [f64; 3],
     pub penetration: f64,
-    /// World-space normal contact force vector (N).
     pub normal_force: [f64; 3],
-    /// World-space tangential friction force vector (N).
     pub friction_force: [f64; 3],
-    /// Tangential slip speed at the contact point (m/s).
     pub slip_speed: f64,
 }
 
@@ -200,18 +184,19 @@ pub struct ArticulationContactPatch {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArticulationConfig {
     pub gravity: [f64; 3],
-    /// Contact penalty stiffness (N/m).
     pub contact_stiffness: f64,
-    /// Contact penalty normal damping (N·s/m).
     pub contact_damping: f64,
-    /// Joint-limit penalty stiffness (N·m/rad or N/m).
     pub limit_stiffness: f64,
-    /// Joint-limit penalty damping.
     pub limit_damping: f64,
-    /// Default Coulomb friction when obstacle does not specify one.
     pub default_friction: f64,
-    /// Global viscous damping added to every DOF for numerical stability.
     pub global_damping: f64,
+    /// Use globally $C^1$-smooth analytical Hydroelastic contact with Hunt–Crossley dissipation
+    /// and torsional friction torque instead of piecewise-linear penalty springs.
+    pub use_hydroelastic: bool,
+    /// Hydroelastic pressure modulus $E_h$ (Pa) used when `use_hydroelastic = true`.
+    pub hydroelastic_modulus: f64,
+    /// Hunt–Crossley nonlinear hydroelastic dissipation $d_{\text{hc}}$ (s/m).
+    pub hunt_crossley_damping: f64,
 }
 
 impl Default for ArticulationConfig {
@@ -224,36 +209,34 @@ impl Default for ArticulationConfig {
             limit_damping: 50.0,
             default_friction: 0.6,
             global_damping: 0.0,
+            use_hydroelastic: false,
+            hydroelastic_modulus: 2.0e6,
+            hunt_crossley_damping: 0.5,
         }
     }
 }
 
-/// Pre-allocated ABA scratch buffers guaranteeing **zero heap allocations per step**.
+/// Pre-allocated ABA scratch buffers guaranteeing **zero heap allocations per step** on open chains.
 #[derive(Clone, Debug)]
-struct ArticulationWorkspace {
-    dof_offsets: Vec<usize>,
+pub(super) struct ArticulationWorkspace {
+    pub(super) dof_offsets: Vec<usize>,
     link_inertias: Vec<SpatialMat>,
-    x_parent: Vec<SpatialXform>,
+    pub(super) x_parent: Vec<SpatialXform>,
     v: Vec<SpatialVec>,
     c: Vec<SpatialVec>,
     ia: Vec<SpatialMat>,
     pa: Vec<SpatialVec>,
-    /// Up to 3 columns of $U_i = I_i^A S_i$ per link.
-    u_cols: Vec<[SpatialVec; 3]>,
-    /// Up to 3×3 inverse $D_i^{-1} = (S_i^\top U_i)^{-1}$ per link.
-    d_inv: Vec<[[f64; 3]; 3]>,
-    /// Up to 3 components of $u_i = \tau_i - S_i^\top p_i^A$ per link.
+    pub(super) u_cols: Vec<[SpatialVec; 3]>,
+    pub(super) d_inv: Vec<[[f64; 3]; 3]>,
     u_rhs: Vec<[f64; 3]>,
-    a: Vec<SpatialVec>,
-    /// External spatial wrenches in world-frame link origin converted to link frame before ABA.
+    pub(super) a: Vec<SpatialVec>,
     ext_wrenches_link: Vec<SpatialVec>,
-    /// User-supplied external world-space wrenches `[tx, ty, tz, fx, fy, fz]` at link origin.
     user_ext_wrenches_world: Vec<SpatialVec>,
     tau_total: Vec<f64>,
-    qdd: Vec<f64>,
-    link_poses: Vec<Se3>,
-    link_twists: Vec<Twist>,
-    link_world_accels: Vec<[f64; 3]>,
+    pub(super) qdd: Vec<f64>,
+    pub(super) link_poses: Vec<Se3>,
+    pub(super) link_twists: Vec<Twist>,
+    pub(super) link_world_accels: Vec<[f64; 3]>,
     contacts: Vec<ArticulationContactPatch>,
 }
 
@@ -298,15 +281,13 @@ impl ArticulationWorkspace {
 pub struct ArticulationState {
     pub skeleton: Skeleton,
     pub config: ArticulationConfig,
-    /// Generalized joint coordinates `q` (length = `skeleton.dof_count()`).
     pub q: Vec<f64>,
-    /// Generalized joint velocities `qd` (length = `skeleton.dof_count()`).
     pub qd: Vec<f64>,
-    /// Per-DOF PD/torque actuators (length = `skeleton.dof_count()`).
     pub actuators: Vec<JointActuator>,
-    /// World-space base frame transform (allows placing or mounting the robot anywhere in world).
     pub base_pose: Se3,
-    ws: ArticulationWorkspace,
+    /// Optional bilateral closed-loop kinematic constraints enforced via operational-space KKT.
+    pub loop_constraints: Vec<LoopClosureConstraint>,
+    pub(super) ws: ArticulationWorkspace,
 }
 
 impl ArticulationState {
@@ -321,49 +302,52 @@ impl ArticulationState {
             qd: vec![0.0; n_dof],
             actuators: vec![JointActuator::default(); n_dof],
             base_pose: Se3::IDENTITY,
+            loop_constraints: Vec::new(),
             ws,
         };
         state.refresh_kinematics();
         state
     }
 
-    /// World-space poses of all links from the latest step or [`Self::refresh_kinematics`].
+    /// Add a bilateral closed-loop constraint (4-bar linkage, parallel robot, closed grasp).
+    pub fn add_loop_constraint(&mut self, constraint: LoopClosureConstraint) {
+        self.loop_constraints.push(constraint);
+    }
+
+    /// Maximum scalar position/orientation error across all [`Self::loop_constraints`].
+    pub fn max_loop_closure_error(&self) -> f64 {
+        kkt::max_loop_error(self)
+    }
+
     #[inline]
     pub fn link_poses(&self) -> &[Se3] {
         &self.ws.link_poses
     }
 
-    /// World-space twists `(omega_world, v_origin_world)` of all links.
     #[inline]
     pub fn link_twists(&self) -> &[Twist] {
         &self.ws.link_twists
     }
 
-    /// World-space linear accelerations of link origins from the latest ABA pass (for IMU sensors).
     #[inline]
     pub fn link_world_accelerations(&self) -> &[[f64; 3]] {
         &self.ws.link_world_accels
     }
 
-    /// Recorded contact patches from the latest step (for tactile & 6-axis F/T sensors).
     #[inline]
     pub fn contacts(&self) -> &[ArticulationContactPatch] {
         &self.ws.contacts
     }
 
-    /// Last computed generalized accelerations $\ddot{q}$.
     #[inline]
     pub fn qdd(&self) -> &[f64] {
         &self.ws.qdd
     }
 
-    /// Clear all user-injected external wrenches (called automatically after each [`Self::step`]).
     pub fn clear_external_wrenches(&mut self) {
         self.ws.user_ext_wrenches_world.fill([0.0; 6]);
     }
 
-    /// Accumulate a world-space force `force` applied at `world_point` onto `link_index`.
-    /// Used by Phase 9A two-way multiphysics coupling (fluid/MPM/cloth/rod reaction forces).
     pub fn add_external_force_at_point(
         &mut self,
         link_index: usize,
@@ -385,7 +369,6 @@ impl ArticulationState {
         }
     }
 
-    /// Accumulate a pure world-space wrench `[tx, ty, tz, fx, fy, fz]` at `link_index`'s origin.
     pub fn add_external_wrench_world(&mut self, link_index: usize, wrench: SpatialVec) {
         if let Some(slot) = self.ws.user_ext_wrenches_world.get_mut(link_index) {
             for k in 0..6 {
@@ -394,7 +377,6 @@ impl ArticulationState {
         }
     }
 
-    /// Configure all DOFs as Active Ragdoll / Robot PD position trackers with uniform `(kp, kd)`.
     pub fn set_pd_targets(&mut self, target_q: &[f64], kp: f64, kd: f64, max_effort: f64) {
         for (i, act) in self.actuators.iter_mut().enumerate() {
             act.target_q = target_q.get(i).copied().unwrap_or(0.0);
@@ -405,8 +387,6 @@ impl ArticulationState {
         }
     }
 
-    /// Recompute world-space `link_poses` and `link_twists` from current `(q, qd)` without
-    /// stepping dynamics (allocation-free).
     pub fn refresh_kinematics(&mut self) {
         let n_links = self.skeleton.joints.len();
         for i in 0..n_links {
@@ -433,15 +413,12 @@ impl ArticulationState {
             };
             self.ws.v[i] = v_i;
 
-            // Convert link-frame spatial velocity to world-frame Twist at link origin.
             let w_world = world_pose.rot.rotate_vec([v_i[0], v_i[1], v_i[2]]);
             let v_world = world_pose.rot.rotate_vec([v_i[3], v_i[4], v_i[5]]);
             self.ws.link_twists[i] = Twist::new(w_world, v_world);
         }
     }
 
-    /// Total mechanical energy $E = T + V$ (kinetic + gravitational potential) for conservation
-    /// audits.
     pub fn mechanical_energy(&self) -> f64 {
         let mut ke = 0.0;
         let mut pe = 0.0;
@@ -460,9 +437,7 @@ impl ArticulationState {
     }
 
     /// Advance articulated dynamics by `dt > 0` using semi-implicit Euler integration on Featherstone
-    /// ABA accelerations, resolving contacts with static `colliders` and dynamic `bodies`.
-    ///
-    /// Performs **zero heap allocations**.
+    /// ABA accelerations + optional operational-space closed-loop KKT constraints.
     pub fn step(&mut self, dt: f64, colliders: &[Collider], bodies: &mut [RigidBody]) {
         if !(dt.is_finite() && dt > 0.0) || self.skeleton.joints.is_empty() {
             return;
@@ -471,8 +446,10 @@ impl ArticulationState {
         self.compute_contacts(colliders, bodies, dt);
         self.compute_actuation_and_limits();
         self.run_aba_forward_dynamics();
+        if !self.loop_constraints.is_empty() {
+            kkt::solve_loop_kkt(self, dt);
+        }
 
-        // Semi-implicit (symplectic) Euler integration: qd += dt * qdd, q += dt * qd.
         let n_links = self.skeleton.joints.len();
         for i in 0..n_links {
             let j = &self.skeleton.joints[i];
@@ -511,7 +488,6 @@ impl ArticulationState {
                     for k in 0..3 {
                         self.qd[off + k] += dt * self.ws.qdd[off + k];
                     }
-                    // Exact Lie-group update on SO(3): R_{n+1} = R_n * exp(dt * omega_local).
                     let r_cur = Quat::exp([self.q[off], self.q[off + 1], self.q[off + 2]]);
                     let dr = Quat::exp([
                         dt * self.qd[off],
@@ -553,42 +529,45 @@ impl ArticulationState {
         self.refresh_kinematics();
     }
 
-    /// Compute contact wrenches between link colliders and environment `colliders` / `bodies`.
     fn compute_contacts(&mut self, colliders: &[Collider], bodies: &mut [RigidBody], dt: f64) {
         self.ws.contacts.clear();
         let n_links = self.skeleton.joints.len();
         for i in 0..n_links {
-            // Start from user-injected world-space external wrench.
             let mut wrench_world = self.ws.user_ext_wrenches_world[i];
             let pose = self.ws.link_poses[i];
             let twist = self.ws.link_twists[i];
 
             if let Some(link_col) = self.skeleton.joints[i].collider {
                 let col_pose = pose.compose(&link_col.local_pose);
-                // Extract representative contact spheres for the link shape (1 for sphere, 2 for
-                // capsule endpoints, or 1 bounding sphere + local support for box).
-                let (pts, count, radius) = link_contact_spheres(&link_col, col_pose);
+                let (pts, count, radius) = hydroelastic::link_contact_spheres(&link_col, col_pose);
 
                 for &sphere_center in &pts[..count] {
-                    // Static world colliders
                     for col in colliders {
-                        if let Some((contact_pt, normal, pen)) =
-                            sphere_vs_collider(sphere_center, radius, col, Se3::IDENTITY)
-                        {
+                        if let Some((contact_pt, normal, pen)) = hydroelastic::sphere_vs_collider(
+                            sphere_center,
+                            radius,
+                            col,
+                            Se3::IDENTITY,
+                        ) {
                             let v_pt =
                                 add3(twist.v, cross3(twist.omega, sub3(contact_pt, pose.trans)));
                             let mu = link_col.friction.max(0.0);
-                            let (fn_vec, ft_vec, slip) = penalty_contact_force(
-                                normal,
-                                pen,
-                                v_pt,
-                                self.config.contact_stiffness,
-                                self.config.contact_damping,
-                                mu,
-                            );
+                            let (fn_vec, ft_vec, tors_tau, slip) =
+                                hydroelastic::eval_link_contact_forces(
+                                    &self.config,
+                                    hydroelastic::ContactEvalInput {
+                                        radius,
+                                        contact_pt,
+                                        normal,
+                                        penetration: pen,
+                                        v_rel: v_pt,
+                                        omega_rel: twist.omega,
+                                        mu,
+                                    },
+                                );
                             let total_f = add3(fn_vec, ft_vec);
                             let r = sub3(contact_pt, pose.trans);
-                            let tau = cross3(r, total_f);
+                            let tau = add3(cross3(r, total_f), tors_tau);
                             wrench_world[0] += tau[0];
                             wrench_world[1] += tau[1];
                             wrench_world[2] += tau[2];
@@ -607,11 +586,13 @@ impl ArticulationState {
                         }
                     }
 
-                    // Dynamic/static RigidBody obstacles (two-way Newton 3rd-law exchange!)
                     for body in bodies.iter_mut() {
-                        if let Some((contact_pt, normal, pen)) =
-                            sphere_vs_collider(sphere_center, radius, &body.collider, body.pose)
-                        {
+                        if let Some((contact_pt, normal, pen)) = hydroelastic::sphere_vs_collider(
+                            sphere_center,
+                            radius,
+                            &body.collider,
+                            body.pose,
+                        ) {
                             let v_link =
                                 add3(twist.v, cross3(twist.omega, sub3(contact_pt, pose.trans)));
                             let v_body = add3(
@@ -619,18 +600,24 @@ impl ArticulationState {
                                 cross3(body.twist.omega, sub3(contact_pt, body.pose.trans)),
                             );
                             let v_rel = sub3(v_link, v_body);
+                            let omega_rel = sub3(twist.omega, body.twist.omega);
                             let mu = 0.5 * (link_col.friction + body.friction).max(0.0);
-                            let (fn_vec, ft_vec, slip) = penalty_contact_force(
-                                normal,
-                                pen,
-                                v_rel,
-                                self.config.contact_stiffness,
-                                self.config.contact_damping,
-                                mu,
-                            );
+                            let (fn_vec, ft_vec, tors_tau, slip) =
+                                hydroelastic::eval_link_contact_forces(
+                                    &self.config,
+                                    hydroelastic::ContactEvalInput {
+                                        radius,
+                                        contact_pt,
+                                        normal,
+                                        penetration: pen,
+                                        v_rel,
+                                        omega_rel,
+                                        mu,
+                                    },
+                                );
                             let total_f = add3(fn_vec, ft_vec);
                             let r_l = sub3(contact_pt, pose.trans);
-                            let tau_l = cross3(r_l, total_f);
+                            let tau_l = add3(cross3(r_l, total_f), tors_tau);
                             wrench_world[0] += tau_l[0];
                             wrench_world[1] += tau_l[1];
                             wrench_world[2] += tau_l[2];
@@ -638,20 +625,19 @@ impl ArticulationState {
                             wrench_world[4] += total_f[1];
                             wrench_world[5] += total_f[2];
 
-                            // Apply equal and opposite impulse to dynamic rigid body!
                             if body.is_dynamic() {
                                 let imp = mul3(total_f, -dt);
                                 body.twist.v = add3(body.twist.v, mul3(imp, body.inv_mass));
                                 let r_b = sub3(contact_pt, body.pose.trans);
-                                let ang_imp_w = cross3(r_b, imp);
+                                let ang_imp_w = add3(cross3(r_b, imp), mul3(tors_tau, -dt));
                                 let ang_imp_local = body.pose.rot.inverse().rotate_vec(ang_imp_w);
                                 let dw_local = [
                                     ang_imp_local[0] * body.inv_inertia[0],
                                     ang_imp_local[1] * body.inv_inertia[1],
                                     ang_imp_local[2] * body.inv_inertia[2],
                                 ];
-                                let dw_world = body.pose.rot.rotate_vec(dw_local);
-                                body.twist.omega = add3(body.twist.omega, dw_world);
+                                body.twist.omega =
+                                    add3(body.twist.omega, body.pose.rot.rotate_vec(dw_local));
                             }
 
                             self.ws.contacts.push(ArticulationContactPatch {
@@ -668,7 +654,6 @@ impl ArticulationState {
                 }
             }
 
-            // Rotate world-space wrench at link origin into link local frame for Featherstone Pass 1.
             let inv_rot = pose.rot.inverse();
             let t_local = inv_rot.rotate_vec([wrench_world[0], wrench_world[1], wrench_world[2]]);
             let f_local = inv_rot.rotate_vec([wrench_world[3], wrench_world[4], wrench_world[5]]);
@@ -678,8 +663,6 @@ impl ArticulationState {
         }
     }
 
-    /// Evaluate PD/torque actuators, passive viscous/Coulomb friction, and soft joint-limit
-    /// restoring torques into `ws.tau_total`.
     fn compute_actuation_and_limits(&mut self) {
         let n_links = self.skeleton.joints.len();
         for i in 0..n_links {
@@ -708,14 +691,12 @@ impl ArticulationState {
                     tau_cmd = tau_cmd.clamp(-cap, cap);
                 }
 
-                // Passive viscous damping + smooth tanh Coulomb friction.
                 let mut passive = -self.config.global_damping * qd;
                 if let Some(lim) = j.limits {
                     passive -= lim.damping * qd;
                     if lim.friction > 0.0 {
                         passive -= lim.friction * (qd / 0.05).tanh();
                     }
-                    // Soft unilateral joint-limit penalty (for 1-DOF bounded joints).
                     if n == 1 && !matches!(j.joint_type, JointType::Continuous { .. }) {
                         if q < lim.lower {
                             passive += self.config.limit_stiffness * (lim.lower - q)
@@ -731,15 +712,12 @@ impl ArticulationState {
         }
     }
 
-    /// Execute Featherstone's 3-pass $O(n)$ Articulated Body Algorithm into `ws.qdd`.
     fn run_aba_forward_dynamics(&mut self) {
         let n_links = self.skeleton.joints.len();
         let g = self.config.gravity;
-        // Root base spatial acceleration = [0, -g] in base frame so gravity propagates cleanly.
         let g_base = self.base_pose.rot.inverse().rotate_vec(g);
         let a_base: SpatialVec = [0.0, 0.0, 0.0, -g_base[0], -g_base[1], -g_base[2]];
 
-        // Pass 1 (root -> leaves): kinematics, Coriolis bias c_i, init I^A_i and p^A_i.
         for i in 0..n_links {
             let j = &self.skeleton.joints[i];
             let off = self.ws.dof_offsets[i];
@@ -754,7 +732,6 @@ impl ArticulationState {
             self.ws.pa[i] = sub6(bias, self.ws.ext_wrenches_link[i]);
         }
 
-        // Pass 2 (leaves -> root): articulated inertia & bias-force recursion.
         for i in (0..n_links).rev() {
             let j = &self.skeleton.joints[i];
             let off = self.ws.dof_offsets[i];
@@ -778,14 +755,12 @@ impl ArticulationState {
                     self.ws.d_inv[i][0][0] = d_inv;
                     self.ws.u_rhs[i][0] = u_rhs;
 
-                    // I^a = I^A - U * D^{-1} * U^T
                     let mut i_a = ia_i;
                     for r in 0..6 {
                         for col in 0..6 {
                             i_a[r][col] -= u_vec[r] * d_inv * u_vec[col];
                         }
                     }
-                    // p^a = p^A + I^a * c + U * D^{-1} * u
                     let ia_c = mat6_vec(&i_a, self.ws.c[i]);
                     let mut p_a = add6(pa_i, ia_c);
                     let scale = d_inv * u_rhs;
@@ -795,7 +770,6 @@ impl ArticulationState {
                     (i_a, p_a)
                 }
                 JointType::Spherical => {
-                    // S = [I_3; 0_3], so U_k = column k of I^A (k=0..3), D = top-left 3x3 of I^A.
                     let mut u_cols = [[0.0; 6]; 3];
                     let mut d_mat = [[0.0; 3]; 3];
                     let mut u_rhs = [0.0; 3];
@@ -806,7 +780,6 @@ impl ArticulationState {
                         for c_k in 0..3 {
                             d_mat[k][c_k] = ia_i[k][c_k];
                         }
-                        // Regularize near-singular massless spherical joints.
                         d_mat[k][k] += 1e-9;
                         u_rhs[k] = self.ws.tau_total[off + k] - pa_i[k];
                     }
@@ -815,7 +788,6 @@ impl ArticulationState {
                     self.ws.d_inv[i] = d_inv;
                     self.ws.u_rhs[i] = u_rhs;
 
-                    // Compute W = U * D^{-1} (6x3)
                     let mut w_mat = [[0.0; 3]; 6];
                     for r in 0..6 {
                         for c_k in 0..3 {
@@ -856,7 +828,6 @@ impl ArticulationState {
             }
         }
 
-        // Pass 3 (root -> leaves): resolve qdd and link spatial accelerations a_i.
         for i in 0..n_links {
             let j = &self.skeleton.joints[i];
             let off = self.ws.dof_offsets[i];
@@ -895,23 +866,19 @@ impl ArticulationState {
             };
             self.ws.a[i] = a_i;
 
-            // Convert spatial acceleration to classical world linear acceleration of link origin:
-            // a_classical_local = a_spatial_lin + omega x v_origin + g_local
             let v_i = self.ws.v[i];
             let a_classical_local = add3(
                 [a_i[3], a_i[4], a_i[5]],
                 cross3([v_i[0], v_i[1], v_i[2]], [v_i[3], v_i[4], v_i[5]]),
             );
             let a_world_no_g = self.ws.link_poses[i].rot.rotate_vec(a_classical_local);
-            // Remember a_base injected -g, so adding +g recovers true coordinate acceleration.
             self.ws.link_world_accels[i] = add3(a_world_no_g, g);
         }
     }
 }
 
-/// 1-DOF motion subspace vector $S_i \in \mathbb{R}^6$ in link frame.
 #[inline]
-fn joint_subspace_1dof(jt: JointType) -> SpatialVec {
+pub(super) fn joint_subspace_1dof(jt: JointType) -> SpatialVec {
     match jt {
         JointType::Revolute { axis } | JointType::Continuous { axis } => {
             let u = normalize_or(axis, [0.0, 0.0, 1.0]);
@@ -925,7 +892,6 @@ fn joint_subspace_1dof(jt: JointType) -> SpatialVec {
     }
 }
 
-/// Link-frame joint velocity $v_J = S_i \dot{q}_i$.
 #[inline]
 fn joint_velocity_spatial(jt: JointType, qd: &[f64]) -> SpatialVec {
     match jt {
@@ -944,211 +910,28 @@ fn joint_velocity_spatial(jt: JointType, qd: &[f64]) -> SpatialVec {
     }
 }
 
-/// Represent a link's collider shape as up to 2 world-space bounding contact spheres.
-fn link_contact_spheres(col: &LinkCollider, world_pose: Se3) -> ([[f64; 3]; 2], usize, f64) {
-    match col.shape {
-        LinkShape::Sphere { radius } => ([world_pose.trans, [0.0; 3]], 1, radius.max(1e-4)),
-        LinkShape::Capsule { radius, length } => {
-            let half = 0.5 * length.max(0.0);
-            let a = world_pose.apply_point([0.0, 0.0, -half]);
-            let b = world_pose.apply_point([0.0, 0.0, half]);
-            ([a, b], 2, radius.max(1e-4))
-        }
-        LinkShape::Box { half_extents } => {
-            let r = half_extents[0]
-                .min(half_extents[1])
-                .min(half_extents[2])
-                .max(1e-4);
-            // Place two spheres along the longest axis of the box for clean edge/end support.
-            let (axis, ext) =
-                if half_extents[0] >= half_extents[1] && half_extents[0] >= half_extents[2] {
-                    (0, half_extents[0])
-                } else if half_extents[1] >= half_extents[2] {
-                    (1, half_extents[1])
-                } else {
-                    (2, half_extents[2])
-                };
-            let span = (ext - r).max(0.0);
-            if span <= 1e-5 {
-                ([world_pose.trans, [0.0; 3]], 1, r)
-            } else {
-                let mut off = [0.0; 3];
-                off[axis] = span;
-                let a = world_pose.apply_point([-off[0], -off[1], -off[2]]);
-                let b = world_pose.apply_point(off);
-                ([a, b], 2, r)
-            }
-        }
-    }
-}
-
-/// Sphere-vs-Collider signed penetration query returning `(contact_point, outward_normal, depth)`.
-fn sphere_vs_collider(
-    center: [f64; 3],
-    radius: f64,
-    col: &Collider,
-    col_pose: Se3,
-) -> Option<([f64; 3], [f64; 3], f64)> {
-    match col {
-        Collider::Plane { normal, offset } => {
-            let n = normalize_or(*normal, [0.0, 1.0, 0.0]);
-            let dist = dot3(center, n) - *offset;
-            let pen = radius - dist;
-            if pen > 0.0 {
-                let pt = sub3(center, mul3(n, radius - 0.5 * pen));
-                Some((pt, n, pen))
-            } else {
-                None
-            }
-        }
-        Collider::Sphere { radius: r_other } => {
-            let delta = sub3(center, col_pose.trans);
-            let d = len3(delta);
-            let sum_r = radius + *r_other;
-            if d < sum_r {
-                let n = if d > 1e-10 {
-                    mul3(delta, 1.0 / d)
-                } else {
-                    [0.0, 1.0, 0.0]
-                };
-                let pen = sum_r - d;
-                let pt = add3(col_pose.trans, mul3(n, *r_other));
-                Some((pt, n, pen))
-            } else {
-                None
-            }
-        }
-        Collider::Box { half_extents } => {
-            let local = col_pose.inverse().apply_point(center);
-            let clamped = [
-                local[0].clamp(-half_extents[0], half_extents[0]),
-                local[1].clamp(-half_extents[1], half_extents[1]),
-                local[2].clamp(-half_extents[2], half_extents[2]),
-            ];
-            let diff = sub3(local, clamped);
-            let d = len3(diff);
-            if d > 1e-10 {
-                if d < radius {
-                    let n_local = mul3(diff, 1.0 / d);
-                    let n_world = col_pose.rot.rotate_vec(n_local);
-                    let pt_world = col_pose.apply_point(clamped);
-                    let pen = radius - d;
-                    Some((pt_world, n_world, pen))
-                } else {
-                    None
-                }
-            } else {
-                // Sphere center lies inside the box: project contact point onto nearest face
-                // and compute exact penetration depth `radius + face_dist`.
-                let dx = half_extents[0] - local[0].abs();
-                let dy = half_extents[1] - local[1].abs();
-                let dz = half_extents[2] - local[2].abs();
-                let (n_local, pt_local, face_dist) = if dx <= dy && dx <= dz {
-                    let sx = if local[0] >= 0.0 { 1.0 } else { -1.0 };
-                    (
-                        [sx, 0.0, 0.0],
-                        [sx * half_extents[0], local[1], local[2]],
-                        dx,
-                    )
-                } else if dy <= dz {
-                    let sy = if local[1] >= 0.0 { 1.0 } else { -1.0 };
-                    (
-                        [0.0, sy, 0.0],
-                        [local[0], sy * half_extents[1], local[2]],
-                        dy,
-                    )
-                } else {
-                    let sz = if local[2] >= 0.0 { 1.0 } else { -1.0 };
-                    (
-                        [0.0, 0.0, sz],
-                        [local[0], local[1], sz * half_extents[2]],
-                        dz,
-                    )
-                };
-                let n_world = col_pose.rot.rotate_vec(n_local);
-                let pt_world = col_pose.apply_point(pt_local);
-                Some((pt_world, n_world, radius + face_dist))
-            }
-        }
-        Collider::TriangleMesh(mesh) => {
-            let local = col_pose.inverse().apply_point(center);
-            let b_min = [local[0] - radius, local[1] - radius, local[2] - radius];
-            let b_max = [local[0] + radius, local[1] + radius, local[2] + radius];
-            let mut best: Option<([f64; 3], [f64; 3], f64)> = None;
-            mesh.query_aabb(b_min, b_max, |ti| {
-                let tri = mesh.triangles()[ti];
-                let (closest, _) =
-                    crate::ipc::closest_point_on_triangle(local, tri[0], tri[1], tri[2]);
-                let diff = sub3(local, closest);
-                let d = len3(diff);
-                if d < radius {
-                    let pen = radius - d;
-                    if best.is_none_or(|b| pen > b.2) {
-                        let n_local = if d > 1e-10 {
-                            mul3(diff, 1.0 / d)
-                        } else {
-                            mesh.normals()[ti]
-                        };
-                        best = Some((
-                            col_pose.apply_point(closest),
-                            col_pose.rot.rotate_vec(n_local),
-                            pen,
-                        ));
-                    }
-                }
-            });
-            best
-        }
-    }
-}
-
-/// Spring-damper normal contact + regularized Coulomb tangential friction force.
-fn penalty_contact_force(
-    normal: [f64; 3],
-    penetration: f64,
-    v_rel: [f64; 3],
-    stiffness: f64,
-    damping: f64,
-    mu: f64,
-) -> ([f64; 3], [f64; 3], f64) {
-    let vn = dot3(v_rel, normal);
-    let fn_mag = (stiffness * penetration - damping * vn).max(0.0);
-    let fn_vec = mul3(normal, fn_mag);
-    let vt = sub3(v_rel, mul3(normal, vn));
-    let slip = len3(vt);
-    let ft_vec = if slip > 1e-8 && mu > 0.0 && fn_mag > 0.0 {
-        let dir = mul3(vt, 1.0 / slip);
-        // Smooth Coulomb ramp prevents chatter near zero velocity.
-        let ft_mag = (mu * fn_mag) * (slip / 0.02).min(1.0);
-        mul3(dir, -ft_mag)
-    } else {
-        [0.0; 3]
-    };
-    (fn_vec, ft_vec, slip)
-}
-
 #[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
+pub(super) fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 #[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -1157,12 +940,12 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-fn len3(a: [f64; 3]) -> f64 {
+pub(super) fn len3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
 
 #[inline]
-fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+pub(super) fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let l = len3(v);
     if l > 1e-12 && l.is_finite() {
         [v[0] / l, v[1] / l, v[2] / l]
@@ -1177,7 +960,7 @@ fn skew3(v: [f64; 3]) -> [[f64; 3]; 3] {
 }
 
 #[inline]
-fn mat3_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+pub(super) fn mat3_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
         m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
@@ -1218,7 +1001,7 @@ fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
 }
 
 #[inline]
-fn add6(a: SpatialVec, b: SpatialVec) -> SpatialVec {
+pub(super) fn add6(a: SpatialVec, b: SpatialVec) -> SpatialVec {
     [
         a[0] + b[0],
         a[1] + b[1],
@@ -1242,12 +1025,12 @@ fn sub6(a: SpatialVec, b: SpatialVec) -> SpatialVec {
 }
 
 #[inline]
-fn scale6(a: SpatialVec, s: f64) -> SpatialVec {
+pub(super) fn scale6(a: SpatialVec, s: f64) -> SpatialVec {
     [a[0] * s, a[1] * s, a[2] * s, a[3] * s, a[4] * s, a[5] * s]
 }
 
 #[inline]
-fn dot6(a: SpatialVec, b: SpatialVec) -> f64 {
+pub(super) fn dot6(a: SpatialVec, b: SpatialVec) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] + a[4] * b[4] + a[5] * b[5]
 }
 
@@ -1268,7 +1051,7 @@ fn mat6_vec(m: &SpatialMat, v: SpatialVec) -> SpatialVec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerf_geom::skel::{JointLimits, JointSpec};
+    use kerf_geom::skel::{JointLimits, JointSpec, LinkCollider, LinkShape};
 
     fn make_double_pendulum() -> Skeleton {
         let mut skel = Skeleton::new("double_pendulum");
@@ -1280,7 +1063,6 @@ mod tests {
                 axis: [0.0, 0.0, 1.0],
             },
             limits: None,
-            // Point mass 1 kg at (0, -1, 0) with tiny rotational inertia.
             inertia: LinkInertia {
                 mass: 1.0,
                 com: [0.0, -1.0, 0.0],
@@ -1402,14 +1184,14 @@ mod tests {
         let box_col = Collider::Box {
             half_extents: [0.5, 0.5, 0.5],
         };
-        let (pt, n, pen) = sphere_vs_collider([0.35, 0.0, 0.0], 0.1, &box_col, Se3::IDENTITY)
-            .expect("inside sphere must collide");
+        let (pt, n, pen) =
+            hydroelastic::sphere_vs_collider([0.35, 0.0, 0.0], 0.1, &box_col, Se3::IDENTITY)
+                .expect("inside sphere must collide");
         assert!((n[0] - 1.0).abs() < 1e-9 && n[1].abs() < 1e-9 && n[2].abs() < 1e-9);
         assert!(
             (pt[0] - 0.5).abs() < 1e-9,
             "contact point must sit on +X face: {pt:?}"
         );
-        // face_dist = 0.5 - 0.35 = 0.15, so pen = radius (0.1) + face_dist (0.15) = 0.25.
         assert!((pen - 0.25).abs() < 1e-9, "expected depth 0.25, got {pen}");
     }
 
@@ -1440,7 +1222,6 @@ mod tests {
                 ..Default::default()
             },
         );
-        // Push past the 0.5 rad cone limit around +X with strong outward angular velocity.
         state.q = vec![0.49, 0.0, 0.0];
         state.qd = vec![10.0, 0.5, 0.0];
         let mut bodies = [];
@@ -1457,6 +1238,152 @@ mod tests {
         assert!(
             radial_v <= 1e-6,
             "outward radial angular velocity must be canceled at spherical cone limit: radial_v={radial_v}"
+        );
+    }
+
+    #[test]
+    fn hydroelastic_contact_is_globally_c1_smooth_and_applies_torsional_friction() {
+        let r = 0.1;
+        let eh = 1.0e6;
+        let eps = 1e-6;
+        // C1 continuity at onset (delta -> 0+): derivative goes smoothly to 0.
+        let (f_tiny, _, _) = hydroelastic_normal_force(eps, r, eh);
+        assert!(
+            f_tiny / eps < 1e2,
+            "hydroelastic force derivative at onset must approach 0 (C1), got {}",
+            f_tiny / eps
+        );
+        // C1 continuity across delta = R transition.
+        let (f_minus, _, _) = hydroelastic_normal_force(r - eps, r, eh);
+        let (f_mid, _, _) = hydroelastic_normal_force(r, r, eh);
+        let (f_plus, _, _) = hydroelastic_normal_force(r + eps, r, eh);
+        let d_left = (f_mid - f_minus) / eps;
+        let d_right = (f_plus - f_mid) / eps;
+        assert!(
+            (d_left - d_right).abs() / d_right.abs() < 1e-4,
+            "hydroelastic force must be C1 across delta=R: left={d_left}, right={d_right}"
+        );
+
+        // Spinning sphere pressed against y=0 plane must generate opposing torsional friction torque.
+        let patch = hydroelastic_sphere_plane(
+            [0.0, 0.08, 0.0],
+            0.1,
+            [0.0, 0.0, 0.0],
+            [0.0, 5.0, 0.0],
+            [0.0, 1.0, 0.0],
+            0.0,
+            HydroelasticParams::default(),
+        )
+        .expect("penetrating sphere must produce hydroelastic patch");
+        assert!(patch.normal_force[1] > 0.0);
+        assert!(
+            patch.torsional_torque[1] < -1e-3,
+            "spinning sphere must experience opposing torsional friction torque: {:?}",
+            patch.torsional_torque
+        );
+
+        // Opt-in hydroelastic mode inside ArticulationState::step supports pendulum cleanly.
+        let skel = make_double_pendulum();
+        let mut state = ArticulationState::new(
+            skel,
+            ArticulationConfig {
+                use_hydroelastic: true,
+                hydroelastic_modulus: 4.0e6,
+                ..Default::default()
+            },
+        );
+        state.q = vec![0.4, 0.2];
+        state.refresh_kinematics();
+        let ground = [Collider::Plane {
+            normal: [0.0, 1.0, 0.0],
+            offset: -1.5,
+        }];
+        let mut bodies = [];
+        for _ in 0..300 {
+            state.step(1.0 / 480.0, &ground, &mut bodies);
+        }
+        let tip_y = state.link_poses()[1].apply_point([0.0, -1.0, 0.0])[1];
+        assert!(
+            tip_y > -1.55,
+            "hydroelastic contact failed to support link: y={tip_y}"
+        );
+    }
+
+    #[test]
+    fn closed_loop_four_bar_linkage_kkt_holds_closure_under_gravity() {
+        // Closed 4-bar linkage in the XY plane:
+        // Branch 1: crank (link 0, length 1.0, anchored at origin) -> coupler (link 1, length 1.0).
+        // Branch 2: rocker (link 2, length 1.0, anchored at x = 1.0).
+        // Initial pose forms a unit square:
+        //   crank tip = (0, 1, 0), coupler tip = (1, 1, 0), rocker tip = (1, 1, 0).
+        let mut skel = Skeleton::new("four_bar");
+        // Link 0: crank hinged at (0,0,0), extends along +Y to (0,1,0).
+        skel.add_joint(JointSpec {
+            name: "crank".into(),
+            parent: None,
+            rest_local: Se3::IDENTITY,
+            joint_type: JointType::Continuous {
+                axis: [0.0, 0.0, 1.0],
+            },
+            limits: None,
+            inertia: LinkInertia::from_box(1.0, [0.08, 1.0, 0.08], [0.0, 0.5, 0.0]),
+            collider: None,
+        })
+        .unwrap();
+        // Link 1: coupler hinged at crank tip (0,1,0), extends along +X to (1,1,0).
+        skel.add_joint(JointSpec {
+            name: "coupler".into(),
+            parent: Some(0),
+            rest_local: Se3::from_translation([0.0, 1.0, 0.0]),
+            joint_type: JointType::Continuous {
+                axis: [0.0, 0.0, 1.0],
+            },
+            limits: None,
+            inertia: LinkInertia::from_box(1.0, [1.0, 0.08, 0.08], [0.5, 0.0, 0.0]),
+            collider: None,
+        })
+        .unwrap();
+        // Link 2: rocker hinged at ground pivot (1,0,0), extends along +Y to (1,1,0).
+        skel.add_joint(JointSpec {
+            name: "rocker".into(),
+            parent: None,
+            rest_local: Se3::from_translation([1.0, 0.0, 0.0]),
+            joint_type: JointType::Continuous {
+                axis: [0.0, 0.0, 1.0],
+            },
+            limits: None,
+            inertia: LinkInertia::from_box(1.0, [0.08, 1.0, 0.08], [0.0, 0.5, 0.0]),
+            collider: None,
+        })
+        .unwrap();
+
+        let mut state = ArticulationState::new(skel, ArticulationConfig::default());
+        // Close the loop: coupler tip [1, 0, 0] == rocker tip [0, 1, 0].
+        state.add_loop_constraint(LoopClosureConstraint::ball(
+            1,
+            [1.0, 0.0, 0.0],
+            Some(2),
+            [0.0, 1.0, 0.0],
+        ));
+        // Give the crank an initial angular velocity so the 4-bar mechanism swings dynamically.
+        state.qd = vec![1.5, -1.5, 1.5];
+        state.refresh_kinematics();
+        assert!(state.max_loop_closure_error() < 1e-12);
+
+        let mut bodies = [];
+        let mut max_err = 0.0f64;
+        for _ in 0..240 {
+            state.step(1.0 / 480.0, &[], &mut bodies);
+            max_err = max_err.max(state.max_loop_closure_error());
+        }
+        assert!(
+            max_err < 1e-3,
+            "4-bar closed-loop KKT drifted beyond 1 mm: max_err={max_err}"
+        );
+        assert!(
+            state.q[0].abs() > 0.2 && (state.q[0] - state.q[2]).abs() < 0.02,
+            "parallel 4-bar crank & rocker must swing together: q={:?}",
+            state.q
         );
     }
 }

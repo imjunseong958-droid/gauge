@@ -15,6 +15,8 @@
 //!   both deterministic zero-model optimizers and guarded NeDO neural optimizers stay strictly
 //!   intersection-free and Lyapunov-monotone.
 
+mod planar_dat;
+
 use kerf_geom::bvh::try_unit3;
 use kerf_model::Time;
 use kerf_oracle::{
@@ -25,6 +27,8 @@ use kerf_oracle::{
 use crate::surface::{
     build_surface_variational_problem, SurfaceMeshSpec, SurfaceState, SurfaceVariationalEnergy,
 };
+
+pub use planar_dat::{PlanarDatConfig, PlanarDatFilter, PlanarDatReport};
 
 /// Exact $C^2$ IPC barrier potential value and derivatives `(b, db_dd, d2b_dd2)` for separation
 /// distance `d` and activation threshold `d_hat > 0`.
@@ -114,27 +118,27 @@ impl IpcConfig {
 }
 
 #[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(super) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
+pub(super) fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 #[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn len3(a: [f64; 3]) -> f64 {
+pub(super) fn len3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
 
@@ -400,13 +404,13 @@ fn pack_cell_key(cx: i32, cy: i32, cz: i32) -> u64 {
 
 /// Flat cell-sorted broadphase grid storing contiguous `(cell_key, prim_idx)` pairs (eliminates
 /// per-cell `HashMap<_, Vec<_>>` allocations and removes arbitrary cell-span truncation caps).
-struct FlatSpatialHash {
+pub(super) struct FlatSpatialHash {
     inv_cell: f64,
     entries: Vec<(u64, u32)>,
 }
 
 impl FlatSpatialHash {
-    fn build(aabbs: &[([f64; 3], [f64; 3])], cell_size: f64) -> Self {
+    pub(super) fn build(aabbs: &[([f64; 3], [f64; 3])], cell_size: f64) -> Self {
         let inv_cell = 1.0 / cell_size.max(1e-4);
         let mut entries = Vec::with_capacity(aabbs.len().saturating_mul(4));
         for (idx, &(lo, hi)) in aabbs.iter().enumerate() {
@@ -432,7 +436,7 @@ impl FlatSpatialHash {
         Self { inv_cell, entries }
     }
 
-    fn query_aabb(&self, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<usize>) {
+    pub(super) fn query_aabb(&self, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<usize>) {
         out.clear();
         let c0 = [
             (lo[0] * self.inv_cell).floor() as i32,
@@ -462,7 +466,7 @@ impl FlatSpatialHash {
     }
 }
 
-fn extract_unique_edges(triangles: &[[u32; 3]]) -> Vec<[u32; 2]> {
+pub(super) fn extract_unique_edges(triangles: &[[u32; 3]]) -> Vec<[u32; 2]> {
     let mut edges = Vec::with_capacity(triangles.len().saturating_mul(3));
     for &[i0, i1, i2] in triangles {
         for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
@@ -1062,6 +1066,140 @@ mod tests {
         assert!(
             eval.energy > 0.0,
             "FlatSpatialHash must detect vertex above large triangle without min(8) truncation"
+        );
+    }
+
+    #[test]
+    fn planar_dat_filter_eliminates_global_ccd_stalling_and_keeps_zero_penetration() {
+        let obs = vec![IpcObstacle::Plane {
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        }];
+        let inv_mass = vec![1.0; 6];
+        let filter = PlanarDatFilter::new(Vec::new(), obs, &inv_mass, PlanarDatConfig::default());
+        // Vertex 0 is 4 mm above floor; Vertex 1 is 1.0 m above floor. Both propose dy = -0.5.
+        let q = vec![0.0, 0.004, 0.0, 0.5, 1.0, 0.0];
+        let mut dq = vec![0.12, -0.5, 0.0, 0.0, -0.5, 0.0];
+
+        let report = filter.filter_with_report(&q, &mut dq);
+        assert!(report.active_planes >= 1);
+        assert!(report.projected_constraints >= 1);
+        assert!(
+            report.ccd_alpha > 0.99,
+            "Planar-DAT must eliminate global CCD step stalling: alpha={}",
+            report.ccd_alpha
+        );
+        let y0_next = q[1] + report.ccd_alpha * dq[1];
+        let x0_next = q[0] + report.ccd_alpha * dq[0];
+        let y1_next = q[4] + report.ccd_alpha * dq[4];
+        assert!(
+            y0_next > 0.0,
+            "contacting vertex penetrated floor: {y0_next}"
+        );
+        assert!(
+            (x0_next - 0.12).abs() < 1e-6,
+            "tangential slide must be preserved: {x0_next}"
+        );
+        assert!(
+            (y1_next - 0.5).abs() < 1e-6,
+            "free vertex must take full un-stalled step: {y1_next}"
+        );
+    }
+
+    #[test]
+    fn planar_dat_guarded_driver_keeps_zero_penetration_under_extreme_stiffness_and_adversarial_steps(
+    ) {
+        use kerf_oracle::{
+            GuardedVariationalDriver, OracleBackendKind, OracleDescriptor, VariationalStepInput,
+            VariationalStepSlot,
+        };
+        use std::sync::Arc;
+
+        struct AdversarialSlamSlot;
+        impl VariationalStepSlot for AdversarialSlamSlot {
+            fn descriptor(&self) -> OracleDescriptor {
+                OracleDescriptor {
+                    id: "test.adversarial.slam".into(),
+                    name: "AdversarialSlam".into(),
+                    kind: OracleBackendKind::LocalModel,
+                    deterministic: true,
+                    version: "0.1.0".into(),
+                }
+            }
+            fn propose_delta(
+                &self,
+                input: &VariationalStepInput<'_>,
+                dq_out: &mut [f32],
+            ) -> OracleResult<()> {
+                // Deliberately tries to slam every free vertex straight down by -0.5 m.
+                for i in 0..dq_out.len() / 3 {
+                    if input.inv_mass[i * 3] > 0.0 {
+                        dq_out[i * 3] = -1e-4 * input.grad[i * 3];
+                        dq_out[i * 3 + 1] = -0.5;
+                        dq_out[i * 3 + 2] = -1e-4 * input.grad[i * 3 + 2];
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // Two stacked horizontal cloth triangles above floor y = 0 with extreme 10,000x stretch stiffness.
+        let pos = vec![
+            [0.0, 0.03, 0.0],
+            [0.4, 0.03, 0.0],
+            [0.0, 0.03, 0.4],
+            [0.0, 0.06, 0.0],
+            [0.4, 0.06, 0.0],
+            [0.0, 0.06, 0.4],
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris.clone(), DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 1.0e4;
+        spec.bending_stiffness = 0.0;
+        spec.gravity = [0.0, -9.81, 0.0];
+        let state = spec.initial_state();
+        let obs = vec![IpcObstacle::Plane {
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        }];
+        let ipc_cfg = IpcConfig {
+            d_hat: 0.02,
+            kappa: 250.0,
+            enable_self_collision: true,
+            ccd_eta: 0.85,
+        };
+        let (vstate, energy) =
+            build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), obs.clone(), ipc_cfg)
+                .unwrap();
+        let filter = Arc::new(PlanarDatFilter::new(
+            tris,
+            obs,
+            &vstate.inv_mass,
+            PlanarDatConfig::default(),
+        ));
+        let driver = GuardedVariationalDriver::with_default_fallback(
+            Arc::new(AdversarialSlamSlot),
+            Some(filter),
+        );
+        let outcome = driver
+            .minimize(
+                &vstate,
+                &energy,
+                &OptimizeConfig::default(),
+                &OracleContext::default(),
+            )
+            .unwrap();
+        assert!(outcome.final_energy <= outcome.initial_energy + 1e-9);
+        // Zero floor penetrations and upper sheet stays strictly above lower sheet!
+        for v in 0..6 {
+            let y = outcome.q[v * 3 + 1];
+            assert!(y > 0.0, "vertex {v} penetrated floor: y={y}");
+        }
+        let lower_max_y = outcome.q[1].max(outcome.q[4]).max(outcome.q[7]);
+        let upper_min_y = outcome.q[10].min(outcome.q[13]).min(outcome.q[16]);
+        assert!(
+            upper_min_y > lower_max_y,
+            "stacked cloth layers interpenetrated: lower_max={lower_max_y}, upper_min={upper_min_y}"
         );
     }
 }

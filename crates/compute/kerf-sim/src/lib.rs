@@ -42,7 +42,9 @@ pub use arena::{
     GridBrickPool, NodeKind, NodeSoA, SceneGeo, WorldArena, WORLD_ARENA_BUFFER_COUNT,
 };
 pub use articulation::{
-    ArticulationConfig, ArticulationContactPatch, ArticulationState, JointActuator, SpatialMat,
+    hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,
+    ArticulationConfig, ArticulationContactPatch, ArticulationState, HydroelasticParams,
+    HydroelasticPatch, JointActuator, LoopClosureConstraint, LoopConstraintKind, SpatialMat,
     SpatialVec,
 };
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
@@ -61,13 +63,15 @@ pub use fluid::{
     WavePacketSgsSlot, EMPTY_BLOCK, VOLUME_BLOCK_DIM, VOLUME_BLOCK_VOXELS,
 };
 pub use fracture::{
-    polyhedral_mass_properties, BreakEvent, FracturePiece, FracturePlane, FractureSimConfig,
-    FractureWorld, GlueBond, PolyhedralInertia,
+    broadphase_aabb_pairs, compute_convex_aabb, gjk_epa_convex, polyhedral_mass_properties,
+    BreakEvent, ConvexContact, FracturePiece, FracturePlane, FractureSimConfig, FractureWorld,
+    GlueBond, PolyhedralInertia, StructuralEquilibriumReport,
 };
 pub use ipc::{
     build_surface_ipc_problem, ccd_edge_edge_ca, ccd_point_plane, ccd_point_sphere,
     ccd_point_triangle_ca, closest_point_on_triangle, closest_points_segment_segment, ipc_barrier,
-    step_surface_ipc, IpcConfig, IpcObstacle, IpcSurfaceEnergy,
+    step_surface_ipc, IpcConfig, IpcObstacle, IpcSurfaceEnergy, PlanarDatConfig, PlanarDatFilter,
+    PlanarDatReport,
 };
 pub use mpm::{MpmConfig, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;

@@ -1,0 +1,807 @@
+//! Sparse 6×6 Block Structural Equilibrium Solver for intact Voronoi-fractured rigid clusters.
+//!
+//! Solves the linearized 6-DOF Cosserat/Timoshenko structural equilibrium $K u = f_{\text{ext}}$
+//! over every grounded connected component of intact [`GlueBond`] constraints using matrix-free
+//! Block-Jacobi Preconditioned Conjugate Gradient (exact $6\times 6$ Cholesky diagonal blocks).
+//!
+//! Eliminates Gauss-Seidel XPBD self-weight sag on tall pre-fractured structures while still
+//! detecting genuine tensile, bending, shear (with Mohr–Coulomb compression strengthening), and
+//! torsional structural overload (e.g. unsupported overhangs) and emitting deterministic breaks.
+
+use kerf_geom::bvh::try_unit3;
+use kerf_model::Time;
+
+use super::{BreakEvent, FracturePiece, FracturePlane, FractureSimConfig, GlueBond};
+
+/// Diagnostics returned by [`solve_static_equilibrium`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StructuralEquilibriumReport {
+    /// Number of grounded connected components analyzed.
+    pub grounded_clusters: usize,
+    /// Number of pieces verified structurally stable and locked at 0.000 mm self-weight sag.
+    pub locked_pieces: usize,
+    /// Number of overloaded bonds broken due to static tensile/bending/shear/torsion failure.
+    pub bonds_broken: usize,
+    /// Maximum utilization ratio $\max_b (\sigma_{\text{eff}}(b) / \sigma_{\max}(b))$ over surviving bonds.
+    pub max_stress_ratio: f64,
+    /// Total PCG iterations spent across all grounded clusters.
+    pub pcg_iterations: usize,
+}
+
+#[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn len3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+/// Orthonormal frame `(e1 = unit_dir, e2, e3)` aligned with bond axis.
+fn bond_frame(dir: [f64; 3]) -> [[f64; 3]; 3] {
+    let e1 = try_unit3(dir).unwrap_or([0.0, 1.0, 0.0]);
+    let ref_v = if e1[0].abs() < 0.8 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let e2 = try_unit3(cross3(e1, ref_v)).unwrap_or([1.0, 0.0, 0.0]);
+    let e3 = cross3(e1, e2);
+    [e1, e2, e3]
+}
+
+#[derive(Clone, Copy)]
+struct BeamElem {
+    bond_idx: usize,
+    /// Local indices inside the cluster `0..m`.
+    la: usize,
+    lb: usize,
+    r_a: [f64; 3],
+    r_b: [f64; 3],
+    frame: [[f64; 3]; 3],
+    /// Local 6-DOF stiffness diagonal `[k_axial, k_shear1, k_shear2, k_torsion, k_bend1, k_bend2]`.
+    k_loc: [f64; 6],
+    area: f64,
+    r_eff: f64,
+    max_stress: f64,
+}
+
+/// Evaluate relative 6-DOF deformation `e_loc = B_b u_b - B_a u_a` in the bond frame.
+#[inline]
+fn beam_strain(elem: &BeamElem, ua: [f64; 6], ub: [f64; 6]) -> [f64; 6] {
+    let dxa = [ua[0], ua[1], ua[2]];
+    let dta = [ua[3], ua[4], ua[5]];
+    let dxb = [ub[0], ub[1], ub[2]];
+    let dtb = [ub[3], ub[4], ub[5]];
+    let pa = add3(dxa, cross3(dta, elem.r_a));
+    let pb = add3(dxb, cross3(dtb, elem.r_b));
+    let dp = sub3(pb, pa);
+    let dtheta = sub3(dtb, dta);
+    let [e1, e2, e3] = elem.frame;
+    [
+        dot3(dp, e1),
+        dot3(dp, e2),
+        dot3(dp, e3),
+        dot3(dtheta, e1),
+        dot3(dtheta, e2),
+        dot3(dtheta, e3),
+    ]
+}
+
+/// Accumulate `B_e^T * s_loc` into nodal force vectors `fa` and `fb`.
+#[inline]
+fn beam_scatter_forces(elem: &BeamElem, s_loc: [f64; 6], fa: &mut [f64; 6], fb: &mut [f64; 6]) {
+    let [e1, e2, e3] = elem.frame;
+    let f_w = add3(
+        add3(mul3(e1, s_loc[0]), mul3(e2, s_loc[1])),
+        mul3(e3, s_loc[2]),
+    );
+    let m_w = add3(
+        add3(mul3(e1, s_loc[3]), mul3(e2, s_loc[4])),
+        mul3(e3, s_loc[5]),
+    );
+    let tau_a = add3(m_w, cross3(elem.r_a, f_w));
+    let tau_b = add3(m_w, cross3(elem.r_b, f_w));
+    for k in 0..3 {
+        fa[k] -= f_w[k];
+        fa[k + 3] -= tau_a[k];
+        fb[k] += f_w[k];
+        fb[k + 3] += tau_b[k];
+    }
+}
+
+/// Add $B_{\text{node}}^\top K_{\text{loc}} B_{\text{node}}$ into a $6\times 6$ nodal diagonal block.
+fn accumulate_beam_diag(elem: &BeamElem, r: [f64; 3], diag: &mut [[f64; 6]; 6]) {
+    let [e1, e2, e3] = elem.frame;
+    // Translational stiffness: sum_a k_a (e_a e_a^T)
+    // Coupling with rotation via r_x: for basis vector e_a, row is [e_a^T, (r x e_a)^T].
+    for (a, &e_a) in [e1, e2, e3].iter().enumerate() {
+        let k_f = elem.k_loc[a];
+        let rxe = cross3(r, e_a);
+        let row = [e_a[0], e_a[1], e_a[2], rxe[0], rxe[1], rxe[2]];
+        for i in 0..6 {
+            for j in 0..6 {
+                diag[i][j] += k_f * row[i] * row[j];
+            }
+        }
+        // Pure rotational stiffness: k_rot * (e_a e_a^T) on bottom-right 3x3.
+        let k_m = elem.k_loc[a + 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                diag[i + 3][j + 3] += k_m * e_a[i] * e_a[j];
+            }
+        }
+    }
+}
+
+/// Exact 6×6 Cholesky factorization ($L L^\top = A$) with safe diagonal floor.
+fn cholesky_6x6(mut a: [[f64; 6]; 6]) -> [[f64; 6]; 6] {
+    let trace = (0..6).map(|i| a[i][i].abs()).sum::<f64>().max(1.0);
+    let reg = 1e-8 * trace;
+    for (i, row) in a.iter_mut().enumerate() {
+        row[i] += reg;
+    }
+    let mut l = [[0.0f64; 6]; 6];
+    for i in 0..6 {
+        for j in 0..=i {
+            let mut sum = a[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                l[i][j] = sum.max(reg).sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    l
+}
+
+#[inline]
+fn cholesky_solve_6x6(l: &[[f64; 6]; 6], b: [f64; 6]) -> [f64; 6] {
+    let mut y = [0.0f64; 6];
+    for i in 0..6 {
+        let mut s = b[i];
+        for k in 0..i {
+            s -= l[i][k] * y[k];
+        }
+        y[i] = s / l[i][i];
+    }
+    let mut x = [0.0f64; 6];
+    for i in (0..6).rev() {
+        let mut s = y[i];
+        for k in (i + 1)..6 {
+            s -= l[k][i] * x[k];
+        }
+        x[i] = s / l[i][i];
+    }
+    x
+}
+
+/// Collect world-space levers `r_c` of vertices on `piece` touching any static support plane
+/// within `support_tol`.
+fn piece_ground_support_levers(
+    piece: &FracturePiece,
+    planes: &[FracturePlane],
+    support_tol: f64,
+) -> Vec<([f64; 3], [f64; 3])> {
+    let mut supports = Vec::new();
+    for plane in planes {
+        let center_d = dot3(sub3(piece.pose.trans, plane.point), plane.normal);
+        if center_d > piece.bounding_radius + support_tol {
+            continue;
+        }
+        for &lv in &piece.local_vertices {
+            let r = piece.pose.rot.rotate_vec(lv);
+            let wp = add3(piece.pose.trans, r);
+            let d = dot3(sub3(wp, plane.point), plane.normal);
+            if d <= support_tol {
+                supports.push((r, plane.normal));
+            }
+        }
+    }
+    supports
+}
+
+/// Partition pieces into connected components over currently intact bonds.
+pub(super) fn connected_components(n_pieces: usize, bonds: &[GlueBond]) -> Vec<Vec<usize>> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_pieces];
+    for b in bonds {
+        if b.intact && b.body_a < n_pieces && b.body_b < n_pieces && b.body_a != b.body_b {
+            adj[b.body_a].push(b.body_b);
+            adj[b.body_b].push(b.body_a);
+        }
+    }
+    let mut visited = vec![false; n_pieces];
+    let mut comps = Vec::new();
+    let mut stack = Vec::new();
+    for start in 0..n_pieces {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.push(start);
+        let mut comp = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &v in &adj[u] {
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        comps.push(comp);
+    }
+    comps
+}
+
+/// Solve sparse 6×6 block static structural equilibrium over all grounded static clusters.
+///
+/// Updates `static_cluster_locked` (`true` for pieces belonging to a structurally stable grounded
+/// cluster that should hold exact rest poses with zero self-weight sag) and breaks any overloaded
+/// bonds (appending deterministic [`BreakEvent`]s).
+pub(super) fn solve_static_equilibrium(
+    time: Time,
+    config: &FractureSimConfig,
+    pieces: &[FracturePiece],
+    bonds: &mut [GlueBond],
+    planes: &[FracturePlane],
+    break_events: &mut Vec<BreakEvent>,
+    static_cluster_locked: &mut [bool],
+) -> StructuralEquilibriumReport {
+    let n = pieces.len();
+    static_cluster_locked.fill(false);
+    let mut report = StructuralEquilibriumReport::default();
+    if n == 0 || !config.enable_static_equilibrium {
+        return report;
+    }
+
+    let dt = (config.step_flicks as f64 / kerf_model::time::FLICKS_PER_SECOND as f64).max(1e-6);
+    let e_mod = config.youngs_modulus.max(1e5);
+    let nu = config.poissons_ratio.clamp(0.0, 0.48);
+    let g_mod = e_mod / (2.0 * (1.0 + nu));
+    let mu_c = config.coulomb_cohesion_mu.max(0.0);
+    let vel_tol = config.sleep_linear_tol.max(1e-3);
+    let ang_tol = config.sleep_angular_tol.max(1e-3);
+    let support_tol = 0.025;
+
+    // Iterate fracture cascades (if an overhang snaps, re-evaluate the remaining cluster).
+    for _cascade in 0..8 {
+        let comps = connected_components(n, bonds);
+        let mut any_broken_this_pass = false;
+        static_cluster_locked.fill(false);
+        report.grounded_clusters = 0;
+        report.max_stress_ratio = 0.0;
+
+        for comp in comps {
+            // Only analyze clusters where all pieces are currently quasi-static (no active motion).
+            let all_quiet = comp.iter().all(|&pi| {
+                let p = &pieces[pi];
+                p.inv_mass <= 0.0 || (len3(p.vel) <= vel_tol && len3(p.omega) <= ang_tol)
+            });
+            if !all_quiet {
+                continue;
+            }
+
+            // Collect support points (pinned pieces or vertices resting on static planes).
+            let m = comp.len();
+            let mut global_to_local = vec![usize::MAX; n];
+            for (li, &gi) in comp.iter().enumerate() {
+                global_to_local[gi] = li;
+            }
+            let mut has_ground = false;
+            let mut pinned = vec![false; m];
+            let mut ground_supports: Vec<Vec<([f64; 3], [f64; 3])>> = Vec::with_capacity(m);
+            for (li, &gi) in comp.iter().enumerate() {
+                let p = &pieces[gi];
+                if p.inv_mass <= 0.0 {
+                    pinned[li] = true;
+                    has_ground = true;
+                    ground_supports.push(Vec::new());
+                } else {
+                    let sup = piece_ground_support_levers(p, planes, support_tol);
+                    if !sup.is_empty() {
+                        has_ground = true;
+                    }
+                    ground_supports.push(sup);
+                }
+            }
+            if !has_ground {
+                continue;
+            }
+            report.grounded_clusters += 1;
+
+            // Single grounded shard (no intact bonds): if pinned or resting stably on plane, lock it.
+            let mut elems = Vec::new();
+            for (bi, b) in bonds.iter().enumerate() {
+                if !b.intact {
+                    continue;
+                }
+                let la = global_to_local[b.body_a];
+                let lb = global_to_local[b.body_b];
+                if la == usize::MAX || lb == usize::MAX {
+                    continue;
+                }
+                let pa = &pieces[b.body_a];
+                let pb = &pieces[b.body_b];
+                let r_a = pa.pose.rot.rotate_vec(b.local_anchor_a);
+                let r_b = pb.pose.rot.rotate_vec(b.local_anchor_b);
+                let axis_vec = sub3(pb.pose.trans, pa.pose.trans);
+                let l_eff = len3(axis_vec).max(0.02);
+                let area = b.contact_area.max(1e-4);
+                let r_eff = (area / std::f64::consts::PI).sqrt().max(1e-3);
+                let i_bend = 0.25 * area * r_eff * r_eff;
+                let j_tors = 0.5 * area * r_eff * r_eff;
+                let k_loc = [
+                    e_mod * area / l_eff,
+                    g_mod * area / l_eff,
+                    g_mod * area / l_eff,
+                    g_mod * j_tors / l_eff,
+                    e_mod * i_bend / l_eff,
+                    e_mod * i_bend / l_eff,
+                ];
+                let max_stress = if b.break_impulse > 0.0 {
+                    b.break_impulse / (dt * area)
+                } else {
+                    0.0
+                };
+                elems.push(BeamElem {
+                    bond_idx: bi,
+                    la,
+                    lb,
+                    r_a,
+                    r_b,
+                    frame: bond_frame(axis_vec),
+                    k_loc,
+                    area,
+                    r_eff,
+                    max_stress,
+                });
+            }
+
+            if elems.is_empty() {
+                if pinned[0] || ground_supports[0].len() >= 3 {
+                    static_cluster_locked[comp[0]] = true;
+                }
+                continue;
+            }
+
+            // Assemble nodal 6x6 diagonal blocks + ground foundation springs + gravity RHS.
+            let mut diag = vec![[[0.0f64; 6]; 6]; m];
+            let mut rhs = vec![[0.0f64; 6]; m];
+            let k_gnd = e_mod * 0.25;
+
+            for elem in &elems {
+                accumulate_beam_diag(elem, elem.r_a, &mut diag[elem.la]);
+                accumulate_beam_diag(elem, elem.r_b, &mut diag[elem.lb]);
+            }
+            for li in 0..m {
+                if pinned[li] {
+                    diag[li] = [[0.0; 6]; 6];
+                    for (k, row) in diag[li].iter_mut().enumerate() {
+                        row[k] = 1.0;
+                    }
+                    continue;
+                }
+                let p = &pieces[comp[li]];
+                rhs[li] = [
+                    p.mass * config.gravity[0],
+                    p.mass * config.gravity[1],
+                    p.mass * config.gravity[2],
+                    0.0,
+                    0.0,
+                    0.0,
+                ];
+                // Elastic foundation springs at ground contact points (normal + frictional shear).
+                let k_sup = k_gnd / (ground_supports[li].len().max(1) as f64);
+                for &(r_c, n_c) in &ground_supports[li] {
+                    let frame = bond_frame(n_c);
+                    let ks = [k_sup, 0.5 * k_sup, 0.5 * k_sup];
+                    for (ax, &e_a) in frame.iter().enumerate() {
+                        let rxe = cross3(r_c, e_a);
+                        let row = [e_a[0], e_a[1], e_a[2], rxe[0], rxe[1], rxe[2]];
+                        for i in 0..6 {
+                            for j in 0..6 {
+                                diag[li][i][j] += ks[ax] * row[i] * row[j];
+                            }
+                        }
+                    }
+                }
+            }
+
+            let chol: Vec<[[f64; 6]; 6]> = diag.iter().map(|&d| cholesky_6x6(d)).collect();
+
+            // Matrix-free matvec y = K * x.
+            let matvec = |x: &[[f64; 6]], y: &mut [[f64; 6]]| {
+                for yi in y.iter_mut() {
+                    *yi = [0.0; 6];
+                }
+                for elem in &elems {
+                    let strain = beam_strain(elem, x[elem.la], x[elem.lb]);
+                    let s_loc = [
+                        elem.k_loc[0] * strain[0],
+                        elem.k_loc[1] * strain[1],
+                        elem.k_loc[2] * strain[2],
+                        elem.k_loc[3] * strain[3],
+                        elem.k_loc[4] * strain[4],
+                        elem.k_loc[5] * strain[5],
+                    ];
+                    let mut fa = [0.0; 6];
+                    let mut fb = [0.0; 6];
+                    beam_scatter_forces(elem, s_loc, &mut fa, &mut fb);
+                    for k in 0..6 {
+                        y[elem.la][k] += fa[k];
+                        y[elem.lb][k] += fb[k];
+                    }
+                }
+                for li in 0..m {
+                    if pinned[li] {
+                        y[li] = x[li];
+                        continue;
+                    }
+                    let k_sup = k_gnd / (ground_supports[li].len().max(1) as f64);
+                    let u = x[li];
+                    let dx = [u[0], u[1], u[2]];
+                    let dt_v = [u[3], u[4], u[5]];
+                    for &(r_c, n_c) in &ground_supports[li] {
+                        let disp = add3(dx, cross3(dt_v, r_c));
+                        let dn = dot3(disp, n_c);
+                        let disp_t = sub3(disp, mul3(n_c, dn));
+                        let f_sup = add3(mul3(n_c, k_sup * dn), mul3(disp_t, 0.5 * k_sup));
+                        let tau_sup = cross3(r_c, f_sup);
+                        for k in 0..3 {
+                            y[li][k] += f_sup[k];
+                            y[li][k + 3] += tau_sup[k];
+                        }
+                    }
+                }
+            };
+
+            // Block-Jacobi Preconditioned Conjugate Gradient solve K u = rhs.
+            let mut u = vec![[0.0f64; 6]; m];
+            let mut r = rhs.clone();
+            for li in 0..m {
+                if pinned[li] {
+                    r[li] = [0.0; 6];
+                }
+            }
+            let rhs_norm2: f64 = r.iter().flat_map(|v| v.iter()).map(|&v| v * v).sum();
+            let mut z = vec![[0.0f64; 6]; m];
+            let mut p_dir = vec![[0.0f64; 6]; m];
+            let mut ap = vec![[0.0f64; 6]; m];
+
+            if rhs_norm2 > 1e-24 {
+                for li in 0..m {
+                    z[li] = if pinned[li] {
+                        [0.0; 6]
+                    } else {
+                        cholesky_solve_6x6(&chol[li], r[li])
+                    };
+                    p_dir[li] = z[li];
+                }
+                let mut rz: f64 = r
+                    .iter()
+                    .zip(z.iter())
+                    .map(|(a, b)| (0..6).map(|k| a[k] * b[k]).sum::<f64>())
+                    .sum();
+                let max_iters = (m * 12).clamp(64, 400);
+                let tol2 = 1e-10 * rhs_norm2;
+
+                for _ in 0..max_iters {
+                    report.pcg_iterations += 1;
+                    matvec(&p_dir, &mut ap);
+                    let pap: f64 = p_dir
+                        .iter()
+                        .zip(ap.iter())
+                        .map(|(a, b)| (0..6).map(|k| a[k] * b[k]).sum::<f64>())
+                        .sum();
+                    if !(pap.is_finite() && pap > 1e-30) {
+                        break;
+                    }
+                    let alpha = rz / pap;
+                    let mut r_norm2 = 0.0;
+                    for li in 0..m {
+                        if pinned[li] {
+                            continue;
+                        }
+                        for k in 0..6 {
+                            u[li][k] += alpha * p_dir[li][k];
+                            r[li][k] -= alpha * ap[li][k];
+                            r_norm2 += r[li][k] * r[li][k];
+                        }
+                    }
+                    if r_norm2 <= tol2 {
+                        break;
+                    }
+                    let mut rz_new = 0.0;
+                    for li in 0..m {
+                        if pinned[li] {
+                            continue;
+                        }
+                        z[li] = cholesky_solve_6x6(&chol[li], r[li]);
+                        for k in 0..6 {
+                            rz_new += r[li][k] * z[li][k];
+                        }
+                    }
+                    if !(rz_new.is_finite() && rz.abs() > 1e-30) {
+                        break;
+                    }
+                    let beta = rz_new / rz;
+                    for li in 0..m {
+                        for k in 0..6 {
+                            p_dir[li][k] = z[li][k] + beta * p_dir[li][k];
+                        }
+                    }
+                    rz = rz_new;
+                }
+            }
+
+            // Evaluate Mohr-Coulomb / Drucker-Prager combined bond stress ratios.
+            let mut cluster_failed = Vec::new();
+            let mut cluster_max_ratio = 0.0f64;
+            for elem in &elems {
+                let strain = beam_strain(elem, u[elem.la], u[elem.lb]);
+                let f_n = elem.k_loc[0] * strain[0];
+                let f_s1 = elem.k_loc[1] * strain[1];
+                let f_s2 = elem.k_loc[2] * strain[2];
+                let m_t = elem.k_loc[3] * strain[3];
+                let m_b1 = elem.k_loc[4] * strain[4];
+                let m_b2 = elem.k_loc[5] * strain[5];
+
+                // Tension is positive f_n; compression (-f_n > 0) strengthens shear resistance!
+                let tensile = f_n.max(0.0) / elem.area;
+                let compression = (-f_n).max(0.0);
+                let shear_force = (f_s1 * f_s1 + f_s2 * f_s2).sqrt();
+                let shear = (shear_force - mu_c * compression).max(0.0) / elem.area;
+                let bend_moment = (m_b1 * m_b1 + m_b2 * m_b2).sqrt();
+                let bending = 4.0 * bend_moment / (elem.area * elem.r_eff);
+                let torsion = 2.0 * m_t.abs() / (elem.area * elem.r_eff);
+
+                let sigma_eff = tensile + shear + bending + torsion;
+                let ratio = if elem.max_stress > 1e-12 {
+                    sigma_eff / elem.max_stress
+                } else {
+                    f64::INFINITY
+                };
+                if ratio > 1.0 {
+                    cluster_failed.push((elem.bond_idx, sigma_eff * elem.area * dt, ratio));
+                } else {
+                    cluster_max_ratio = cluster_max_ratio.max(ratio);
+                }
+            }
+
+            if !cluster_failed.is_empty() {
+                any_broken_this_pass = true;
+                for (bi, eq_impulse, _) in cluster_failed {
+                    let b = &mut bonds[bi];
+                    if b.intact {
+                        b.intact = false;
+                        report.bonds_broken += 1;
+                        let pa = &pieces[b.body_a];
+                        let anchor = add3(pa.pose.trans, pa.pose.rot.rotate_vec(b.local_anchor_a));
+                        break_events.push(BreakEvent {
+                            time,
+                            piece_a: b.piece_a,
+                            piece_b: b.piece_b,
+                            anchor,
+                            impulse: eq_impulse,
+                        });
+                    }
+                }
+            } else {
+                report.max_stress_ratio = report.max_stress_ratio.max(cluster_max_ratio);
+                for &gi in &comp {
+                    static_cluster_locked[gi] = true;
+                }
+            }
+        }
+
+        if !any_broken_this_pass {
+            break;
+        }
+    }
+
+    report.locked_pieces = static_cluster_locked.iter().filter(|&&v| v).count();
+    report
+}
+
+/// Runtime secondary Voronoi shattering helper backing [`super::FractureWorld::impact_fracture_piece`].
+pub(super) fn shatter_piece_voronoi(
+    world: &mut super::FractureWorld,
+    body_idx: usize,
+    shard_geo_local: &kerf_geom::geo::GeoTable,
+    impact_world: [f64; 3],
+    sub_sites: usize,
+    sub_bond_scale: f64,
+) -> Option<usize> {
+    use kerf_geom::lie::Se3;
+    use kerf_geom::sop::voronoi_fracture;
+    use std::collections::HashMap;
+
+    world.sync_internal_buffers();
+    if body_idx >= world.pieces.len() || sub_sites < 2 || shard_geo_local.positions.is_empty() {
+        return None;
+    }
+    let parent = world.pieces[body_idx].clone();
+    let impact_local = parent
+        .pose
+        .rot
+        .conjugate()
+        .rotate_vec(sub3(impact_world, parent.pose.trans));
+
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &p in &shard_geo_local.positions {
+        for k in 0..3 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let span = sub3(hi, lo);
+    let impact_clamped = [
+        impact_local[0].clamp(lo[0], hi[0]),
+        impact_local[1].clamp(lo[1], hi[1]),
+        impact_local[2].clamp(lo[2], hi[2]),
+    ];
+
+    let mut sites = Vec::with_capacity(sub_sites);
+    let golden_angle = 2.399_963_229_728_653_5_f64;
+    for i in 0..sub_sites {
+        let t = (i as f64 + 0.5) / sub_sites as f64;
+        let rad = 0.12 + 0.36 * t.sqrt();
+        let theta = golden_angle * i as f64;
+        let z = 1.0 - 2.0 * t;
+        let xy = (1.0 - z * z).max(0.0).sqrt();
+        let offset = [
+            xy * theta.cos() * rad * span[0].max(1e-3),
+            z * rad * span[1].max(1e-3),
+            xy * theta.sin() * rad * span[2].max(1e-3),
+        ];
+        sites.push([
+            (impact_clamped[0] + offset[0]).clamp(lo[0] + 1e-4, hi[0] - 1e-4),
+            (impact_clamped[1] + offset[1]).clamp(lo[1] + 1e-4, hi[1] - 1e-4),
+            (impact_clamped[2] + offset[2]).clamp(lo[2] + 1e-4, hi[2] - 1e-4),
+        ]);
+    }
+
+    let frac = voronoi_fracture(shard_geo_local, &sites, "inside").ok()?;
+    let split = frac.geo.split_by_prim_int_attr("piece").ok()?;
+    if split.len() < 2 {
+        return None;
+    }
+
+    for b in &mut world.bonds {
+        if b.intact && (b.body_a == body_idx || b.body_b == body_idx) {
+            b.intact = false;
+        }
+    }
+
+    let mut local_id_to_body = HashMap::with_capacity(split.len());
+    let mut created_indices = Vec::with_capacity(split.len());
+    let mut first = true;
+
+    for (sub_local_id, sub_geo) in split {
+        let props = super::polyhedral_mass_properties(&sub_geo, world.config.density);
+        let local_vertices: Vec<[f64; 3]> = sub_geo
+            .positions
+            .iter()
+            .map(|&p| sub3(p, props.center_of_mass))
+            .collect();
+        let world_offset = parent.pose.rot.rotate_vec(props.center_of_mass);
+        let world_com = add3(parent.pose.trans, world_offset);
+        let sub_vel = add3(parent.vel, cross3(parent.omega, world_offset));
+        let piece_id = if first {
+            parent.piece_id
+        } else {
+            let id = world.next_piece_id;
+            world.next_piece_id += 1;
+            id
+        };
+        let new_piece = FracturePiece {
+            piece_id,
+            pose: Se3::new(parent.pose.rot, world_com),
+            vel: sub_vel,
+            omega: parent.omega,
+            mass: props.mass,
+            inv_mass: if parent.inv_mass > 0.0 {
+                1.0 / props.mass
+            } else {
+                0.0
+            },
+            inv_inertia_local: if parent.inv_mass > 0.0 {
+                [
+                    1.0 / props.inertia_diag[0],
+                    1.0 / props.inertia_diag[1],
+                    1.0 / props.inertia_diag[2],
+                ]
+            } else {
+                [0.0; 3]
+            },
+            bounding_radius: props.bounding_radius,
+            local_vertices,
+        };
+
+        let target_idx = if first {
+            first = false;
+            world.pieces[body_idx] = new_piece;
+            world.sleeping[body_idx] = false;
+            world.sleep_counters[body_idx] = 0;
+            world.static_cluster_locked[body_idx] = false;
+            body_idx
+        } else {
+            let idx = world.pieces.len();
+            world.pieces.push(new_piece);
+            world.sleeping.push(false);
+            world.sleep_counters.push(0);
+            world.static_cluster_locked.push(false);
+            idx
+        };
+        local_id_to_body.insert(sub_local_id, target_idx);
+        created_indices.push(target_idx);
+    }
+
+    if sub_bond_scale > 0.0 {
+        for c in &frac.constraints {
+            let (Some(&ba), Some(&bb)) = (
+                local_id_to_body.get(&c.piece_a),
+                local_id_to_body.get(&c.piece_b),
+            ) else {
+                continue;
+            };
+            let anchor_world = add3(parent.pose.trans, parent.pose.rot.rotate_vec(c.anchor));
+            let pa = &world.pieces[ba];
+            let pb = &world.pieces[bb];
+            world.bonds.push(GlueBond {
+                body_a: ba,
+                body_b: bb,
+                piece_a: pa.piece_id,
+                piece_b: pb.piece_id,
+                local_anchor_a: pa
+                    .pose
+                    .rot
+                    .conjugate()
+                    .rotate_vec(sub3(anchor_world, pa.pose.trans)),
+                local_anchor_b: pb
+                    .pose
+                    .rot
+                    .conjugate()
+                    .rotate_vec(sub3(anchor_world, pb.pose.trans)),
+                rest_rel_rot: (pa.pose.rot.conjugate() * pb.pose.rot).normalized(),
+                contact_area: c.contact_area,
+                break_impulse: (world.config.glue_strength * sub_bond_scale * c.contact_area)
+                    .max(0.0),
+                intact: true,
+            });
+        }
+    }
+
+    world.equilibrium_dirty = true;
+    Some(created_indices.len())
+}

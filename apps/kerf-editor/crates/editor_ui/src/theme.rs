@@ -24,10 +24,6 @@ pub fn chrome() -> Rgba {
 pub fn card() -> Rgba {
     rgb(0x1c1c1c)
 }
-/// The folders and conversations, a step up from the room.
-pub fn sidebar() -> Rgba {
-    rgb(0x1a1a1a)
-}
 /// Hover fill, segmented track, proposal card, composer.
 pub fn raised() -> Rgba {
     rgb(0x262626)
@@ -52,6 +48,13 @@ pub fn popup_hover() -> Rgba {
 /// Primary text.
 pub fn ink() -> Rgba {
     rgb(0xece6da)
+}
+/// The line over a new conversation's composer: above its cut, and below.
+pub fn line_over() -> Rgba {
+    rgb(0xf4f1ea)
+}
+pub fn line_under() -> Rgba {
+    rgb(0xa29e96)
 }
 /// Secondary text, icon default.
 pub fn ink2() -> Rgba {
@@ -264,8 +267,8 @@ pub mod cut {
     }
 }
 
-/// The shadow under what floats in the room (the sidebar's card, a
-/// proposal's, the composer), `depth` points deep, under the light its top
+/// The shadow under what floats in the room (a proposal's card, the
+/// composer, All work's Search), `depth` points deep, under the light its top
 /// edge catches: depth here is a step of brightness and a soft shadow,
 /// never a blur of what is behind.
 pub fn lift(depth: f32) -> Vec<gpui::BoxShadow> {
@@ -328,8 +331,11 @@ pub mod text {
     pub const SIDE_NAME: TypeStyle = style(15.0, 20.0, true, false);
     pub const SIDE_NOTE: TypeStyle = style(14.0, 20.0, false, false);
     pub const DISPLAY: TypeStyle = style(34.0, 44.0, true, false);
-    pub const READING: TypeStyle = style(14.0, 22.0, false, false);
+    pub const READING: TypeStyle = style(16.0, 26.0, false, false);
     pub const TITLE: TypeStyle = style(14.0, 20.0, true, false);
+    /// All work's name over its list, and a conversation's name in it.
+    pub const SHEET_TITLE: TypeStyle = style(28.0, 36.0, true, false);
+    pub const SHEET_NAME: TypeStyle = style(16.0, 22.0, false, false);
     pub const CONTROL: TypeStyle = style(12.0, 16.0, false, false);
     pub const CONTROL_STRONG: TypeStyle = style(12.0, 16.0, true, false);
     pub const META: TypeStyle = style(11.0, 16.0, false, false);
@@ -340,12 +346,17 @@ pub mod text {
     pub const CAPTION: TypeStyle = style(15.0, 20.0, false, false);
     pub const MENU_ITEM: TypeStyle = style(14.0, 20.0, false, false);
     pub const MENU_QUIET: TypeStyle = style(13.0, 18.0, false, false);
+    /// The line over a new conversation's composer, at its largest: set
+    /// smaller where the column is too narrow for it on one line, never
+    /// under `LINE_LEAST` points.
+    pub const LINE: TypeStyle = style(36.0, 48.0, false, false);
+    pub const LINE_LEAST: f32 = 13.0;
 }
 
 // The faces and their families: the settings keep a face, so they are defined
 // with the settings in editor_state, which names no gpui.
 pub use editor_state::tokens::{
-    system_family, Face, ReadingFace, INTER_FAMILY, JETBRAINS_FAMILY, MONO_FAMILY,
+    system_family, Face, ReadingFace, INTER_FAMILY, JETBRAINS_FAMILY, LINE_FAMILY, MONO_FAMILY,
     PLEX_HANGUL_FAMILY, PRETENDARD_FAMILY, SERIF_FAMILY, SERIF_HANGUL_FAMILY, UI_FAMILY,
 };
 
@@ -356,7 +367,7 @@ pub mod radius {
     pub const CONTROL: f32 = 8.0;
     pub const CARD: f32 = 12.0;
     pub const PANEL: f32 = 16.0;
-    /// The sidebar's card, a proposal's card.
+    /// A proposal's card.
     pub const SHEET: f32 = 14.0;
     /// The composer's box: a line of words with round ends.
     pub const COMPOSER: f32 = 22.0;
@@ -397,10 +408,8 @@ pub mod motion {
     pub const SEGMENT: Duration = ms(200);
     /// The window's regions moving to a new arrangement (the stage growing).
     pub const STAGE: Duration = ms(850);
-    /// A pane opened or closed by hand: the sidebar, the panel, the Media band.
+    /// A pane opened or closed by hand: the panel, the Media band.
     pub const PANEL: Duration = ms(380);
-    /// The sidebar put away: going is quicker than coming.
-    pub const SIDEBAR_AWAY: Duration = ms(260);
     /// A button going down under a press; it comes back over `HOVER`.
     pub const PRESS: Duration = ms(90);
     /// Falling back or coming forward: dims.
@@ -416,7 +425,7 @@ pub mod motion {
     /// A tile appearing.
     pub const POP: Duration = ms(460);
     pub const POP_STAGGER: Duration = ms(70);
-    /// Between the sidebar's archived conversations as they unfold.
+    /// Between All work's archived conversations as they unfold.
     pub const UNFOLD_STAGGER: Duration = ms(30);
     /// The light once over a working conversation's title, and the rest after it.
     pub const TITLE_SHIMMER: Duration = ms(2200);
@@ -434,9 +443,7 @@ pub mod motion {
     pub const WORK_PULSE: Duration = ms(1200);
     /// Done: how long a finished render or cut says so.
     pub const DONE_HOLD: Duration = ms(2400);
-    /// A picture or tile flying to where it lands (an export going home).
-    pub const FLIGHT: Duration = ms(720);
-    /// Its fade once landed, over what it became.
+    /// A flight's fade once landed, over what it became.
     pub const FLIGHT_LAND: Duration = ms(240);
     /// How long what stood in for the picture takes to fade once the picture
     /// has grown.
@@ -444,9 +451,6 @@ pub mod motion {
     /// The most the picture's stand-in holds where it landed while its
     /// picture is coming.
     pub const STAND_IN_MOST: Duration = ms(6000);
-    /// How long a press waits to learn it was the first of a double-click
-    /// (the sidebar's edge: one press puts it away, two reset its width).
-    pub const DOUBLE_CLICK: Duration = ms(400);
     /// How soon what was due and could not be done is tried again (an
     /// exact seek the bridge would not take yet), and how often
     /// `--screenshot` looks whether the window has drawn. Events and frames
@@ -471,11 +475,6 @@ pub mod motion {
     /// How long the pointer rests, skimming the picture or the lanes or
     /// dragging the playhead, before the frame under it is asked for exactly.
     pub const SCRUB_SETTLE: Duration = ms(50);
-
-    /// Where a flight lands in a row: in from the row's
-    /// left and top (and as far up from its bottom), and how wide.
-    pub const LANDING_INSET: (f32, f32) = (8.0, 4.0);
-    pub const LANDING_WIDTH: f32 = 44.0;
     /// Points Settings' pages come up.
     pub const PAGE_RISE: f32 = 16.0;
     /// Points a message rises as it fades in.
@@ -552,6 +551,27 @@ pub mod motion {
     /// title is drawn: it moves in steps, not every frame.
     pub const TITLE_SHIMMER_STEPS: u32 = 66;
 
+    /// What stands on the chat box moves in beats, a picture to a beat
+    /// (`editor_chat`'s pack): a beat of the cranes' walk, and of what
+    /// falls onto the box; of their shifting from leg to leg in a
+    /// conversation under way; of a peck while Kerf works; of the call as
+    /// an answer comes; of sleep.
+    pub const PERCH_BEAT: Duration = ms(230);
+    pub const PERCH_IDLE_BEAT: Duration = ms(400);
+    pub const PERCH_WORK_BEAT: Duration = ms(260);
+    pub const PERCH_READY_BEAT: Duration = ms(300);
+    pub const PERCH_REST_BEAT: Duration = ms(700);
+    /// How often a crane blinks, and how long its eye is shut.
+    pub const PERCH_BLINK: Duration = ms(4600);
+    pub const PERCH_BLINK_SHUT: Duration = ms(184);
+    /// How long after her mate a crane blinks, so the two never blink as one.
+    pub const PERCH_BLINK_APART: Duration = ms(1900);
+    /// How long the box is left alone before a crane sleeps.
+    pub const PERCH_SLEEPS_AFTER: Duration = ms(480_000);
+    /// A new conversation's composer coming down to the window's foot as
+    /// the conversation begins.
+    pub const COMPOSER_SETTLE: Duration = ms(520);
+
     /// The one easing curve: cubic-bezier(.32, .72, 0, 1).
     pub const EASE: (f32, f32, f32, f32) = (0.32, 0.72, 0.0, 1.0);
 }
@@ -560,7 +580,7 @@ pub mod motion {
 
 pub mod layout {
     pub const TOOLBAR: f32 = 48.0;
-    /// How far the sidebar's card and the monitor's stand in from the window's edge.
+    /// How far the monitor's card stands in from the window's edge.
     pub const INSET: f32 = 8.0;
     /// The size a window opens at when no other window gives it one.
     pub const WINDOW: (f32, f32) = (1500.0, 940.0);
@@ -579,13 +599,36 @@ pub mod layout {
     pub const WINDOW_BUTTONS_ROOM: f32 = 84.0;
     /// The window buttons' height, to stand them on the toolbar's middle.
     pub const WINDOW_BUTTON: f32 = 14.0;
-    pub const SIDEBAR: f32 = editor_state::tokens::layout::SIDEBAR;
-    pub const SIDEBAR_LEAST: f32 = 232.0;
-    pub const SIDEBAR_LEAVES: f32 = 640.0;
-    pub const SIDEBAR_GRIP: f32 = 8.0;
-    pub const SIDEBAR_WINDOW_LEAST: f32 = 1100.0;
-    pub const SIDEBAR_FOOT: f32 = 44.0;
+    /// How far the line under the composer's box stands up from the
+    /// window's foot.
+    pub const COMPOSER_FOOT: f32 = 18.0;
+    /// A file a turn made, in the conversation: its row, and the widest it
+    /// is.
+    pub const FILE_ROW: f32 = 60.0;
+    pub const FILE_ROW_WIDE: f32 = 460.0;
+    /// All work, the sheet over the window: its column at its widest, with
+    /// how far what is in it keeps from the window's sides; a row's least
+    /// height and how far its words are in from its ends; the room over a
+    /// day's name; Search's height and width.
+    pub const SHEET_COLUMN: f32 = 1040.0;
+    pub const SHEET_MARGIN: f32 = 48.0;
+    pub const SHEET_ROW: f32 = 60.0;
+    pub const SHEET_ROW_PAD: f32 = 12.0;
+    pub const SHEET_DAY: f32 = 28.0;
+    pub const SHEET_SEARCH: f32 = 40.0;
+    pub const SHEET_SEARCH_WIDE: f32 = 320.0;
     pub const CONVERSATION_COLUMN: f32 = 720.0;
+    /// A new conversation's composer stands this share of the room left
+    /// over up from the window's foot, its line over it.
+    pub const START_UNDER: f32 = 0.47;
+    /// The line's cut: how far it leans from level (degrees, rising
+    /// towards the far end), how far down the words it crosses, and how
+    /// thick it is, as shares of the words' height along the lean.
+    pub const LINE_CUT_TILT: f32 = 1.1;
+    pub const LINE_CUT_AT: f32 = 0.53;
+    pub const LINE_CUT_GAP: f32 = 0.035;
+    /// The least kept each side of the line.
+    pub const LINE_MARGIN: f32 = 32.0;
     pub const TRANSPORT: f32 = 56.0;
     /// The transport's round Play, and the line beside it that stands where
     /// a timeline's playhead would.
@@ -662,8 +705,6 @@ pub mod layout {
     pub const CHIP_MOST: f32 = 420.0;
     /// Points the chip stands in from the picture's top left.
     pub const CHIP_IN: f32 = 12.0;
-    /// How wide a new conversation's column of folders and conversations is.
-    pub const WELCOME_COLUMN: f32 = 384.0;
     /// The widest the composer's folder chip grows before its name is cut.
     pub const COMPOSER_FOLDER_MOST: f32 = 160.0;
     /// Points the Before/After tags and the reel's strip keep in from the
@@ -671,11 +712,6 @@ pub mod layout {
     pub const COMPARE_TAG_IN: f32 = 12.0;
     pub const REEL_STRIP_IN: f32 = 12.0;
     pub const REEL_STRIP_MOST: f32 = 460.0;
-
-    /// The widest a drag leaves the sidebar in a window `window` wide.
-    pub fn sidebar_most(window: f32) -> f32 {
-        (window - SIDEBAR_LEAVES).max(SIDEBAR_LEAST)
-    }
 }
 
 // ---------------------------------------------------------------- faces in use
@@ -741,6 +777,21 @@ pub fn ui_font(weight: FontWeight) -> gpui::Font {
 
 pub fn prose_font(weight: FontWeight) -> gpui::Font {
     font(reading_face().family(face()), weight, false)
+}
+
+/// The font of the line over a new conversation's composer: the one
+/// brushed face, with what it lacks from the serif Hangul.
+pub fn line_font() -> gpui::Font {
+    gpui::Font {
+        family: LINE_FAMILY.into(),
+        features: gpui::FontFeatures::default(),
+        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
+            SERIF_HANGUL_FAMILY.to_owned(),
+            PRETENDARD_FAMILY.to_owned(),
+        ])),
+        weight: FontWeight::NORMAL,
+        style: gpui::FontStyle::Normal,
+    }
 }
 
 pub fn mono_font(weight: FontWeight) -> gpui::Font {
@@ -835,6 +886,7 @@ pub fn bundled_fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
         "Pretendard-Medium.ttf",
         "NotoSerif-Regular.ttf",
         "NanumMyeongjo-Regular.ttf",
+        "SongMyung-Regular.ttf",
     ]
 }
 

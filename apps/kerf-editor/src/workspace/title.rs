@@ -183,8 +183,8 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Renames the open conversation where it is named: in the sidebar
-    /// while it shows, else in the toolbar.
+    /// Renames the open conversation where it is named: on All work while
+    /// it shows, else in the toolbar.
     pub(super) fn rename_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.session.read(cx).conversation.clone() else {
             return;

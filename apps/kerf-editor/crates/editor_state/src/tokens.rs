@@ -1,8 +1,9 @@
 //! The tokens the editor's data takes its defaults from: the faces the
-//! settings keep (with the families they stand for), the sidebar's and a
-//! track's first sizes, and how long a notice holds. The kit's theme
-//! (`editor_ui::theme`) gives them out among the rest; they are here so
-//! that the settings and the store, which name no gpui, can keep them.
+//! settings keep (with the families they stand for), a track's first size
+//! (and the width a sidebar once had), and how long a notice holds. The
+//! kit's theme (`editor_ui::theme`) gives them out among the rest; they are
+//! here so that the settings and the store, which name no gpui, can keep
+//! them.
 
 /// The bundled families (assets/fonts).
 pub const UI_FAMILY: &str = "IBM Plex Sans";
@@ -13,6 +14,8 @@ pub const PRETENDARD_FAMILY: &str = "Pretendard";
 pub const PLEX_HANGUL_FAMILY: &str = "IBM Plex Sans KR";
 pub const SERIF_FAMILY: &str = "Noto Serif";
 pub const SERIF_HANGUL_FAMILY: &str = "NanumMyeongjo";
+/// The face of the one line over a new conversation's composer.
+pub const LINE_FAMILY: &str = "Song Myung";
 
 /// The faces the interface can be set in (Settings ▸ Appearance ▸
 /// Interface font), each with the mono it brings. `Serif` is the one face

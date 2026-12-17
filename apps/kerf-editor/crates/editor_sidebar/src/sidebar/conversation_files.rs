@@ -34,7 +34,7 @@ pub fn folder_conversations(folder: &Path) -> Vec<ConversationSummary> {
     all
 }
 
-/// A conversation's file as the sidebar lists it; None for one that is
+/// A conversation's file as All work lists it; None for one that is
 /// not a conversation's (its id is not one the bridge makes). Its turns
 /// are only counted, not kept: a long conversation's file is large.
 pub fn conversation_summary(text: &str) -> Option<ConversationSummary> {

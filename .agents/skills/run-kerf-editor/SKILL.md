@@ -68,7 +68,9 @@ KERF
 ## Launch
 
 `kerf-editor [project-dir] [kerfd-binary]`; `KERF_PROJECT_DIR` and `KERFD_BIN` do the same.
-Without a project it shows the launcher. Point `KERF_EDITOR_PREFS` at a scratch file, so the run
+Without a project it opens the one last worked on, else makes an untitled one among the
+person's videos and opens that; a run that quits on its own or takes `--screenshot` makes
+nothing and shows the launcher instead. Point `KERF_EDITOR_PREFS` at a scratch file, so the run
 does not add the project to the person's recent list in `~/.kerf/editor.json`:
 
 ```bash

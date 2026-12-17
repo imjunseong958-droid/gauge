@@ -1,7 +1,10 @@
 //! The launcher: new projects and recent projects.
 
 use kerf_editor::folders::needs_start;
-use kerf_editor::launcher::{details_problem, launcher_escape, LauncherEscape, Plan};
+use kerf_editor::launcher::{
+    details_problem, launcher_escape, untitled_plan, LauncherEscape, Plan,
+};
+use kerf_editor::prefs::Prefs;
 use kerf_editor::workspace::folder_media;
 use proptest::prelude::*;
 use serde_json::json;
@@ -89,6 +92,44 @@ fn the_create_task_carries_format_rate_and_kerfd() {
     }
     .request();
     assert!(bare.get("kerfd").is_none());
+}
+
+#[test]
+fn with_no_project_to_open_the_editor_plans_the_first_free_untitled() {
+    let root = tempfile::tempdir().unwrap();
+    let last = root.path().join("Last film");
+    std::fs::create_dir_all(&last).unwrap();
+    let mut prefs = Prefs {
+        recent: vec![last],
+        ..Prefs::default()
+    };
+    // Beside the last project opened, in the standard format at 30.
+    let plan = untitled_plan(&prefs, None);
+    assert_eq!(
+        plan,
+        Plan {
+            name: "Untitled".into(),
+            location: root.path().to_path_buf(),
+            template: "standard".into(),
+            rate: "30".into(),
+            kerfd: None,
+        }
+    );
+    assert_eq!(details_problem(&plan.name, &plan.location), None);
+    // An Untitled with something in it is left as it is, and the format
+    // and rate last chosen are kept; a rate no project can have is not.
+    std::fs::create_dir_all(root.path().join("Untitled/media")).unwrap();
+    prefs.launcher_format = "vertical".into();
+    prefs.launcher_rate = "25".into();
+    let plan = untitled_plan(&prefs, Some(PathBuf::from("/opt/kerf/kerfd")));
+    assert_eq!(plan.name, "Untitled 2");
+    assert_eq!(
+        (plan.template.as_str(), plan.rate.as_str()),
+        ("vertical", "25")
+    );
+    assert_eq!(plan.kerfd, Some(PathBuf::from("/opt/kerf/kerfd")));
+    prefs.launcher_rate = "17".into();
+    assert_eq!(untitled_plan(&prefs, None).rate, "30");
 }
 
 #[cfg(unix)]

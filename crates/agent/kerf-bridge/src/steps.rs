@@ -40,6 +40,26 @@ pub(crate) fn kind<'a>(name: &'a str, summary: Option<&ToolResultSummary>) -> &'
     }
 }
 
+/// Whether `status` says a render is over and its file is whole.
+fn finished_status(status: &str) -> bool {
+    matches!(status, "completed" | "done" | "succeeded")
+}
+
+/// The file a call of the tool `name` made for the person to take, once it is all there:
+/// the cut itself rendered whole, or a sequence handed off as a timeline or as captions. A
+/// render that has only started has made none yet, and a draft or a proposal's is a check.
+pub(crate) fn made_file<'a>(
+    name: &str,
+    ok: bool,
+    summary: &'a ToolResultSummary,
+) -> Option<&'a str> {
+    let whole =
+        summary.deliverable && finished_status(summary.status.as_deref().unwrap_or_default());
+    (ok && kind(name, Some(summary)) == "render" && (summary.handoff || whole))
+        .then(|| summary.artifact_paths.first().map(String::as_str))
+        .flatten()
+}
+
 /// What the call is about: its clips, media, tracks and times, a few of them.
 fn about(targets: &AgentTargetSummary) -> String {
     let all: Vec<&str> = targets
@@ -142,8 +162,10 @@ pub(crate) fn finished(
                 .first()
                 .and_then(|path| std::path::Path::new(path).file_name())
                 .map(|name| name.to_string_lossy().into_owned());
-            let done = matches!(said_status, "completed" | "done" | "succeeded");
+            let done = finished_status(said_status);
             match (done, file) {
+                // A timeline or captions written for another program is no render.
+                (_, Some(file)) if summary.handoff => format!("Exported {file}"),
                 (true, Some(file)) => format!("Rendered {file}"),
                 (true, None) => "Rendered".to_owned(),
                 (false, Some(file)) => format!("Rendering {file}"),

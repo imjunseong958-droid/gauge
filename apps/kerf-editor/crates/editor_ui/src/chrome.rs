@@ -7,8 +7,8 @@ use crate::theme;
 use gpui::{prelude::*, Window};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// What a bar along the window's top at its leading end (the sidebar's
-/// top; the toolbar with the sidebar away) leaves for macOS's window
+/// What a bar along the window's top at its leading end (the toolbar;
+/// All work's head; the launcher's) leaves for macOS's window
 /// buttons in `window` (`WINDOW_BUTTONS_ROOM`, where its first control
 /// starts); none elsewhere, or in full screen, where there are none
 /// beside it. See [`title_bar_lead`].
@@ -21,8 +21,8 @@ pub fn window_buttons_room(window: &Window) -> f32 {
 }
 
 /// Where the first control of a bar along the window's top edge at its
-/// leading end starts (the sidebar's top; the toolbar with the sidebar
-/// away): past macOS's window buttons ([`window_buttons_room`]), else 8 in.
+/// leading end starts (the toolbar; All work's head): past macOS's window
+/// buttons ([`window_buttons_room`]), else 8 in.
 pub fn title_bar_lead(window: &Window) -> f32 {
     lead_past(window_buttons_room(window))
 }
@@ -36,7 +36,7 @@ pub fn lead_past(room: f32) -> f32 {
 /// A press on a title bar's empty stretch, its drag still to come (macOS).
 static TITLE_PRESSED: AtomicBool = AtomicBool::new(false);
 
-/// `stretch`, an empty stretch of the toolbar or the sidebar's top (the
+/// `stretch`, an empty stretch of the toolbar or of All work's head (the
 /// title bar on macOS): there, a press then a drag on it moves the window
 /// and a double-click does what the system has a title bar's do (zoom, as
 /// a rule). Elsewhere, where the system's title bar does that, it is left

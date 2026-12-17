@@ -1,21 +1,19 @@
-//! The sidebar: the project's conversations, their folders and search.
+//! All work: the project's conversations, their folders and search.
 
 use kerf_editor::commands::catalog;
 use kerf_editor::model::{Conversation, Proposal, ProposalStatus, Speaker, SummaryShow, Turn};
 use kerf_editor::prefs::Provider;
 use kerf_editor::sidebar;
 use kerf_editor::sidebar::{
-    account_line, app_rows, conversation_summary, folder_conversations, folder_entries,
-    forget_folder, is_second_press, matches, menu_step, other_folder_entries, recent_folders,
-    renamed, reveal_words, row_entries, row_state, shown, Entry, MenuEntry, More, RowState,
-    CONVERSATIONS, SHOWN_AT_FIRST,
+    account_line, ago, app_rows, conversation_summary, day_words, folder_conversations,
+    folder_entries, forget_folder, local_day, matches, menu_step, other_folder_entries,
+    recent_folders, relative_time_changes, renamed, reveal_words, row_entries, row_meta, row_state,
+    shown, Entry, MenuEntry, More, RowState, CONVERSATIONS, SHOWN_AT_FIRST,
 };
-use kerf_editor::theme::motion;
 use kerf_editor::workspace::conversation_error;
 use proptest::prelude::*;
 use serde_json::json;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------ ages
 
@@ -41,7 +39,7 @@ proptest! {
     }
 }
 
-// ------------------------------------------------------------ the sidebar's foot
+// ------------------------------------------------------------ who chat runs on
 
 #[test]
 fn the_account_says_who_chat_runs_on() {
@@ -82,7 +80,7 @@ fn the_app_menu_lists_settings_import_and_view() {
     assert_eq!(words, ["Settings…", "Import…", "View"]);
 }
 
-// ------------------------------------------------------------ the sidebar's menus
+// ------------------------------------------------------------ the sheet's menus
 
 #[test]
 fn a_conversation_cannot_be_deleted_while_kerf_works_in_it() {
@@ -144,7 +142,7 @@ fn the_folders_menu_lists_the_open_one_first_then_the_ways_to_another() {
 }
 
 #[test]
-fn another_folder_can_be_taken_off_the_sidebar_and_its_files_stay() {
+fn another_folder_can_be_taken_off_all_work_and_its_files_stay() {
     let root = tempfile::tempdir().unwrap();
     let folder = root.path().join("trailer");
     std::fs::create_dir_all(&folder).unwrap();
@@ -153,7 +151,7 @@ fn another_folder_can_be_taken_off_the_sidebar_and_its_files_stay() {
         entries
             .last()
             .map(|entry| (&entry.entry, entry.words.as_str())),
-        Some((&Entry::Forget(folder.clone()), "Remove from Sidebar"))
+        Some((&Entry::Forget(folder.clone()), "Remove from All Work"))
     );
     let written_otherwise = folder.join("..").join("trailer");
     let kept = PathBuf::from("/somewhere/else");
@@ -206,20 +204,100 @@ fn the_first_arrow_goes_to_the_first_or_last_item() {
     assert_eq!(menu_step(&menu, Some(2), true), Some(1));
 }
 
-// ------------------------------------------------------------ the sidebar's edge
+// ------------------------------------------------------------ the list's days and lines
+
+/// Seconds since 1970 of a day and time of 2026, UTC.
+fn at_2026(month: i64, day: i64, hour: i64) -> i64 {
+    // 2026-01-01 is day 20454 since 1970.
+    const BEFORE: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    (20_454 + BEFORE[(month - 1) as usize] + day - 1) * 86_400 + hour * 3600
+}
 
 #[test]
-fn a_second_press_soon_after_the_first_is_a_double_click() {
-    let now = Instant::now() + Duration::from_secs(10);
-    assert!(!is_second_press(None, now, 1));
-    assert!(is_second_press(None, now, 2));
-    let soon = now - motion::DOUBLE_CLICK / 2;
-    assert!(is_second_press(Some(soon), now, 1));
-    let late = now - motion::DOUBLE_CLICK - Duration::from_millis(1);
-    assert!(!is_second_press(Some(late), now, 1));
+fn a_day_is_named_as_the_person_counts_it() {
+    let now = at_2026(12, 17, 1);
+    // Today and yesterday by the person's own midnight, not UTC's.
+    assert_eq!(day_words(at_2026(12, 17, 0), now, 0), "Today");
+    assert_eq!(day_words(at_2026(12, 16, 20), now, 0), "Yesterday");
+    // Nine hours east it is 10:00 on the 17th: 20:00 UTC on the 16th was
+    // 05:00 today there.
+    assert_eq!(day_words(at_2026(12, 16, 20), now, 9 * 3600), "Today");
+    assert_eq!(day_words(at_2026(12, 16, 10), now, 9 * 3600), "Yesterday");
+    // Before that, the weekday and the date; with its year once that turned.
+    assert_eq!(day_words(at_2026(12, 9, 12), now, 0), "Wednesday Dec 9");
+    assert_eq!(day_words(at_2026(1, 1, 12), now, 0), "Thursday Jan 1");
     assert_eq!(
-        sidebar::EDGE_TIP,
-        "Drag to resize · click to hide · double-click to reset"
+        day_words(at_2026(1, 1, 12) - 86_400, now, 0),
+        "Dec 31, 2025"
+    );
+    // A clock ahead of this one says nothing of tomorrow.
+    assert_eq!(day_words(now + 90_000, now, 0), "Today");
+}
+
+proptest! {
+    /// Two times are under one name exactly when they fall on one day of
+    /// the person's, wherever they are; and a later time is never under an
+    /// earlier day's name than an earlier time.
+    #[test]
+    fn the_days_names_follow_the_persons_days(
+        a in 1_600_000_000i64..1_800_000_000,
+        b in 1_600_000_000i64..1_800_000_000,
+        ahead in 0i64..40_000_000,
+        offset in -43_200i64..50_400,
+    ) {
+        let now = a.max(b) + ahead;
+        let same_day = local_day(a, offset) == local_day(b, offset);
+        prop_assert_eq!(day_words(a, now, offset) == day_words(b, now, offset), same_day);
+    }
+
+    /// A row's age reads as a sentence and changes when the short age does.
+    #[test]
+    fn a_rows_age_says_ago_until_it_names_a_date(
+        when in 1_600_000_000i64..1_800_000_000,
+        back in 0i64..40_000_000,
+    ) {
+        let now = when + back;
+        let said = ago(when, now);
+        if back < 60 {
+            prop_assert_eq!(&said, "Just now");
+        } else if back < 7 * 86_400 {
+            prop_assert!(said.ends_with(" ago"), "{said}");
+        } else {
+            prop_assert!(!said.ends_with(" ago"), "{said}");
+        }
+        // It says the same until the short age is said to change.
+        if let Some(next) = relative_time_changes(when, now) {
+            prop_assert_eq!(ago(when, next - 1), said);
+        }
+    }
+}
+
+#[test]
+fn a_rows_line_says_its_age_how_it_stands_and_its_folder() {
+    assert_eq!(
+        row_meta("4m ago", RowState::Working, false, "Night market"),
+        "4m ago · Working · Night market"
+    );
+    assert_eq!(
+        row_meta("Open now", RowState::Review, false, "Night market"),
+        "Open now · Needs review · Night market"
+    );
+    assert_eq!(
+        row_meta("2d ago", RowState::Idle, true, "Jeju winter"),
+        "2d ago · Archived · Jeju winter"
+    );
+    // A time that cannot be read is left out, not said as nothing.
+    assert_eq!(
+        row_meta("", RowState::Idle, false, "Jeju winter"),
+        "Jeju winter"
+    );
+    assert_eq!(
+        row_meta("1h ago", RowState::Failed, false, "A"),
+        "1h ago · Failed · A"
+    );
+    assert_eq!(
+        row_meta("1h ago", RowState::Done, false, "A"),
+        "1h ago · Answered · A"
     );
 }
 
@@ -263,7 +341,7 @@ fn a_folders_menu_starts_a_new_conversation_in_it() {
             "Open Project",
             reveal_words(),
             "Copy Path",
-            "Remove from Sidebar"
+            "Remove from All Work"
         ]
     );
     assert_eq!(
@@ -556,10 +634,10 @@ proptest! {
 
     #[test]
     fn a_long_list_shows_its_first_few_unless_asked_searched_or_open_past_them(
-        total in 0usize..30,
+        total in 0usize..90,
         searching: bool,
         show_all: bool,
-        open_at in proptest::option::of(0usize..30),
+        open_at in proptest::option::of(0usize..90),
     ) {
         let open_at = open_at.filter(|at| *at < total);
         let (count, more) = shown(total, searching, show_all, open_at);
@@ -581,10 +659,11 @@ proptest! {
 
 #[test]
 fn a_long_list_says_show_more_then_show_less() {
-    assert_eq!(shown(9, false, false, None), (6, Some(More::Show(3))));
-    assert_eq!(shown(9, false, true, None), (9, Some(More::Less)));
-    // Open past the first six, all show, with nothing to fold them.
-    assert_eq!(shown(9, false, false, Some(7)), (9, None));
-    assert_eq!(shown(9, true, false, None), (9, None));
-    assert_eq!(shown(6, false, false, None), (6, None));
+    assert_eq!(SHOWN_AT_FIRST, 30);
+    assert_eq!(shown(39, false, false, None), (30, Some(More::Show(9))));
+    assert_eq!(shown(39, false, true, None), (39, Some(More::Less)));
+    // Open past the first thirty, all show, with nothing to fold them.
+    assert_eq!(shown(39, false, false, Some(30)), (39, None));
+    assert_eq!(shown(39, true, false, None), (39, None));
+    assert_eq!(shown(30, false, false, None), (30, None));
 }

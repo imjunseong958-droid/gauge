@@ -349,7 +349,7 @@ impl SnapshotShow for Snapshot {
     }
 }
 
-/// What the sidebar calls a conversation.
+/// What All work calls a conversation.
 pub trait SummaryShow {
     /// Its title, else "New conversation".
     fn label(&self) -> &str;

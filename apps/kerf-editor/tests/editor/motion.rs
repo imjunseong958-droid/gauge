@@ -7,8 +7,8 @@ use kerf_editor::motion::{ease, shimmer_at, Tween};
 use kerf_editor::stage::{compare_at, pulse_level};
 use kerf_editor::theme::motion as scene;
 use kerf_editor::workspace::{
-    back_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in, lerp_bounds,
-    let_go_flight_at, picture_within, FlightKind, STAND_IN_RELEASE,
+    back_flight_at, grow_flight_at, grow_shows, lerp_bounds, let_go_flight_at, picture_within,
+    FlightKind, STAND_IN_RELEASE,
 };
 use kerf_editor::{motion, sidebar, theme};
 use proptest::prelude::*;
@@ -114,7 +114,7 @@ fn what_flies_into_the_panel_is_let_go_as_the_panel_goes() {
         was: Box::new(stand_in),
         clear: 1.0,
     };
-    for kind in [FlightKind::Export, back, let_go] {
+    for kind in [back, let_go] {
         assert!(kind.flies_on(), "{kind:?}");
     }
 }
@@ -191,26 +191,6 @@ fn a_card_goes_in_and_out_only_while_it_is_whole_in_sight() {
     assert!(!in_sight(rect(320.0, -400.0, 440.0, 248.0), view));
 }
 
-proptest! {
-    #[test]
-    fn a_flight_lands_inside_the_projects_row(
-        x in 0f32..400.0,
-        y in 0f32..800.0,
-        width in 60f32..600.0,
-        height in 20f32..60.0,
-    ) {
-        let row = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
-        let landing = landing_in(row);
-        let (left, top) = kerf_editor::theme::motion::LANDING_INSET;
-        prop_assert_eq!(landing.origin, point(px(x + left), px(y + top)));
-        prop_assert_eq!(f32::from(landing.size.width), kerf_editor::theme::motion::LANDING_WIDTH);
-        prop_assert!((f32::from(landing.size.height) - (height - top * 2.0)).abs() < 1e-3);
-        // Inside the row, at its start.
-        prop_assert!(landing.origin.x + landing.size.width <= row.origin.x + row.size.width);
-        prop_assert!(landing.origin.y + landing.size.height <= row.origin.y + row.size.height + px(1e-3));
-    }
-}
-
 #[test]
 fn the_light_over_a_title_rests_after_crossing() {
     assert_eq!(shimmer_at(0.0, 0.7), Some(-0.3));
@@ -279,33 +259,9 @@ fn the_light_over_a_working_title_moves_in_steps() {
     assert_eq!(seen.len(), steps);
 }
 
-#[test]
-fn a_finished_exports_frame_crosses_fading_then_fades_where_it_lands() {
-    let (along, opacity) = export_flight_at(Duration::ZERO).unwrap();
-    assert_eq!(along, 0.0);
-    assert!((opacity - 0.9).abs() < 1e-4);
-    let (along, opacity) = export_flight_at(kerf_editor::theme::motion::FLIGHT).unwrap();
-    assert!((along - 1.0).abs() < 1e-4);
-    assert!((opacity - 0.2).abs() < 1e-4);
-    let (_, opacity) = export_flight_at(
-        kerf_editor::theme::motion::FLIGHT + kerf_editor::theme::motion::FLIGHT_LAND / 2,
-    )
-    .unwrap();
-    assert!((opacity - 0.1).abs() < 1e-3);
-    assert!(export_flight_at(
-        kerf_editor::theme::motion::FLIGHT + kerf_editor::theme::motion::FLIGHT_LAND
-    )
-    .is_none());
-}
-
 proptest! {
     #[test]
-    fn the_frame_never_brightens_and_ends_where_it_lands(ms in 0u64..1200) {
-        let now = Duration::from_millis(ms);
-        let later = now + Duration::from_millis(16);
-        if let (Some((_, now)), Some((_, later))) = (export_flight_at(now), export_flight_at(later)) {
-            prop_assert!(later <= now + 1e-6);
-        }
+    fn a_flight_starts_where_it_leaves_and_ends_where_it_lands(_ms in 0u64..1200) {
         let from = Bounds::new(point(px(600.0), px(200.0)), size(px(640.0), px(360.0)));
         let to = Bounds::new(point(px(12.0), px(118.0)), size(px(44.0), px(26.0)));
         prop_assert_eq!(lerp_bounds(from, to, 0.0), from);

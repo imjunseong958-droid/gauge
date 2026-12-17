@@ -54,6 +54,8 @@ pub struct ToolResultSummary {
     pub script: Option<String>,
     /// A `render` of the cut itself: whole, at full quality, not a proposal.
     pub deliverable: bool,
+    /// A sequence written for another program: a timeline, or its captions.
+    pub handoff: bool,
 }
 
 /// The longest plan a person is asked to make, in bytes.
@@ -349,6 +351,7 @@ fn collect_result_fields(
                             .map(|value| bounded_text(value, MAX_AGENT_SUMMARY_TEXT_BYTES))
                     }
                     "deliverable" => summary.deliverable |= value.as_bool() == Some(true),
+                    "handoff" => summary.handoff |= value.is_string(),
                     "count" if summary.count.is_none() => {
                         summary.count = value.as_u64().and_then(|value| usize::try_from(value).ok())
                     }

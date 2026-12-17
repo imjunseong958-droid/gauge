@@ -8,12 +8,10 @@ use editor_ui::theme::{self, layout, motion as scene};
 use gpui::{canvas, div, point, prelude::*, px, size, AnyElement, Bounds, Context, Pixels};
 use std::time::Duration;
 
-/// Where the stage was laid out in the window, and where the panel's top
-/// edge was drawn then and was to come to rest: kept as the stage is laid
-/// out, for the next frame and for what flies from the picture.
+/// Where the panel's top edge was drawn as the stage was last laid out,
+/// and where it was to come to rest: kept for the next frame.
 #[derive(Clone, Copy)]
 pub(super) struct StageSlot {
-    pub(super) bounds: Bounds<Pixels>,
     pub(super) panel_top: (f32, f32),
 }
 
@@ -122,7 +120,7 @@ impl Workspace {
                     .child({
                         let slot = self.stage_slot.clone();
                         canvas(
-                            move |bounds, _, _| slot.set(Some(StageSlot { bounds, panel_top })),
+                            move |_, _, _| slot.set(Some(StageSlot { panel_top })),
                             |_, _, _, _| {},
                         )
                         .absolute()

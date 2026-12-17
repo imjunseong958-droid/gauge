@@ -90,6 +90,9 @@ pub(crate) struct Item {
     /// The makings Kerf asked the person to run, each a card with Make.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<Ask>,
+    /// The files Kerf made for the person to take, as [`Turn::file`] keeps them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// A making an agent asked for and the person has to say yes to: the media,
@@ -185,6 +188,7 @@ impl From<&Item> for crate::event::ConversationItem {
             stopped: item.stopped,
             proposal: item.proposal.clone(),
             asks: item.asks.iter().map(Into::into).collect(),
+            files: item.files.clone(),
         }
     }
 }
@@ -207,6 +211,9 @@ impl From<&Ask> for crate::event::ConversationAsk {
 const MOST_EARLIER_BYTES: usize = 24 * 1024;
 /// The most makings one turn asks for that it keeps.
 const MOST_ASKS: usize = 16;
+
+/// As many files as one turn keeps for the person to take.
+const MOST_FILES: usize = 8;
 
 /// The conversations of one project folder.
 pub(crate) struct Store {
@@ -469,6 +476,7 @@ pub(crate) struct Turn {
     thinking_elapsed: Duration,
     steers: Vec<(String, Option<f64>)>,
     asks: Vec<Ask>,
+    files: Vec<String>,
     answer: Option<String>,
     stopped: bool,
 }
@@ -511,6 +519,7 @@ impl Turn {
             thinking_elapsed: Duration::ZERO,
             steers: Vec::new(),
             asks: Vec::new(),
+            files: Vec::new(),
             answer: None,
             stopped: false,
         })
@@ -629,6 +638,28 @@ impl Turn {
         }
     }
 
+    /// A file the agent made for the person to take, at `path`: said from the project's
+    /// folder `directory` where it is inside it, so that a project moved still finds it.
+    pub(crate) fn file(&mut self, directory: &Path, path: &str) {
+        let path = Path::new(path);
+        // A tool may say the folder as the disk has it, links followed.
+        let inside = path.strip_prefix(directory).ok().or_else(|| {
+            let directory = kerf_paths::canonicalize(directory).ok()?;
+            path.strip_prefix(directory).ok()
+        });
+        let kept = match inside {
+            Some(inside) => inside
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/"),
+            None => path.to_string_lossy().into_owned(),
+        };
+        if !kept.is_empty() && self.files.len() < MOST_FILES && !self.files.contains(&kept) {
+            self.files.push(kept);
+        }
+    }
+
     /// The agent's answer, as its `done` event gave it.
     pub(crate) fn done(&mut self, text: &str) {
         self.answer = Some(text.to_owned());
@@ -698,6 +729,7 @@ impl Turn {
             stopped: self.stopped,
             proposal,
             asks: std::mem::take(&mut self.asks),
+            files: std::mem::take(&mut self.files),
             ..Item::default()
         });
         if provider_session.is_some() {

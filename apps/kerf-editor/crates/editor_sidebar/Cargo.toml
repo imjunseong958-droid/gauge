@@ -16,7 +16,6 @@ test = false
 editor_state = { path = "../editor_state" }
 editor_ui = { path = "../editor_ui" }
 editor_session = { path = "../editor_session" }
-editor_launcher = { path = "../editor_launcher" }
 editor_stage = { path = "../editor_stage" }
 kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
 gpui.workspace = true

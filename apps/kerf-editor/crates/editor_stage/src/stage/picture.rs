@@ -304,15 +304,15 @@ struct Prepared {
 }
 
 impl StageView {
-    /// The picture as last placed, in the window's coordinates: where the
-    /// workspace's export flight leaves from (`Workspace::fly_export_home`).
+    /// The picture as last placed, in the window's coordinates: where what
+    /// the workspace flies from the picture leaves from.
     pub fn picture_bounds(&self) -> Option<Bounds<Pixels>> {
         self.picture.get()
     }
 
     /// The canvas the picture is painted on, filling the stage. As it is
     /// laid out it keeps where the stage and the picture are for skimming
-    /// and export flights; pictures let go of since it last drew leave the
+    /// and flights; pictures let go of since it last drew leave the
     /// atlas then, as nothing drawn from now on shows them.
     pub(super) fn picture_canvas(
         &self,

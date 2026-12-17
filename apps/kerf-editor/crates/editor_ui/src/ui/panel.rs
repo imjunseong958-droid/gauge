@@ -11,8 +11,8 @@ pub const PANEL: &str = "KitPanel";
 
 /// The key contexts of the panels open over the window (Settings, Finish,
 /// a preset's dialog, the command palette, a shot's plan or graph, a
-/// question, the export popover), and [`PANEL`].
-pub const PANELS: [&str; 9] = [
+/// question), and [`PANEL`].
+pub const PANELS: [&str; 8] = [
     PANEL,
     "Settings",
     "Finish",
@@ -21,7 +21,6 @@ pub const PANELS: [&str; 9] = [
     "Making",
     "Confirm",
     "KerfPrompt",
-    "ExportPopover",
 ];
 
 /// The innermost panel in `stack`, by the context that names it.

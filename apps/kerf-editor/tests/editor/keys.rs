@@ -388,8 +388,7 @@ fn tab_from_a_panel_itself_goes_into_it() {
         "kerf",
         vec![KeyBinding::new("tab", OwnTab, Some("Launcher"))],
     );
-    // Settings, Finish, a question, the export popover open with the keys
-    // on their own box: nothing binds Tab there, so the kit takes it round
+    // Settings, Finish, a question open with the keys on their own box: nothing binds Tab there, so the kit takes it round
     // the panel.
     for panel in ui::PANELS {
         let open = [WORKSPACE, panel];

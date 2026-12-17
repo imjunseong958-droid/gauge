@@ -1,4 +1,4 @@
-//! The sidebar's keys: Tab from row to button, Enter and Space pressing
+//! All work's keys: Tab from row to button, Enter and Space pressing
 //! what has them, Shift+F10 or the Menu key opening a row's menu, F2 and
 //! Delete on a row, the arrows in an open menu, Right and Left on another
 //! folder; and the ring round what has them.
@@ -24,7 +24,7 @@ gpui::actions!(
     ]
 );
 
-/// The sidebar's key context: Tab goes from one of its rows and buttons
+/// All work's key context: Tab goes from one of its rows and buttons
 /// to the next, Shift-Tab back.
 pub const CONTEXT: &str = "Sidebar";
 /// What in it takes the keys: Enter and Space press it, Shift+F10 or the
@@ -44,7 +44,7 @@ pub const FOLDER: &str = "SidebarFolder";
 /// What another folder's row answers in: [`ITEM`] and [`FOLDER`].
 pub const FOLDER_KEYS: &str = "SidebarItem SidebarFolder";
 
-/// The sidebar's keys, as [`bind_keys`] binds them. Enter and Space on a
+/// All work's keys, as [`bind_keys`] binds them. Enter and Space on a
 /// row or button run nothing of the window's (Play, a render): GPUI
 /// presses what has the keys as they come up.
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -70,9 +70,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// Binds the sidebar's keys, unless they are bound. Binding a keymap
+/// Binds All work's keys, unless they are bound. Binding a keymap
 /// clears every binding, so Settings calls this again when it changes one,
-/// and every sidebar as it opens.
+/// and All work as each window opens.
 pub fn bind_keys(cx: &mut App) {
     let bound = Keystroke::parse("shift-f10").is_ok_and(|keystroke| {
         cx.all_bindings_for_input(&[keystroke])
@@ -85,7 +85,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 impl SidebarView {
-    /// What takes the keys in the sidebar (in key context `context`, an
+    /// What takes the keys in All work (in key context `context`, an
     /// [`ITEM`]): Tab reaches it, a ring shows round it while it has them,
     /// and Enter or Space presses it.
     pub(super) fn keyed(element: Stateful<Div>, context: &'static str) -> Stateful<Div> {

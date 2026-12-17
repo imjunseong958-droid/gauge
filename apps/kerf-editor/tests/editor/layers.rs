@@ -46,15 +46,14 @@ fn layer(module: &str) -> Option<u8> {
         // Design tokens, icons, the motion clock.
         "theme" | "icons" | "motion" => 1,
         // Pure data: none of these names gpui.
-        "model" | "names" | "links" | "store" | "prefs" | "chip" | "changes" | "delivery"
-        | "folders" | "shortcuts" | "book" | "inspector" => 2,
+        "model" | "names" | "links" | "store" | "prefs" | "chip" | "changes" | "folders"
+        | "shortcuts" | "book" | "inspector" => 2,
         // The window's session, and the media pictures it keeps (`session.artwork`).
         "session" | "artwork" => 3,
         // The kit: generic; app-specific contexts, actions and lookups come in as parameters.
         "ui" | "input" | "selectable" | "chrome" => 4,
         // Feature views, and the command vocabulary they share.
-        "chat" | "commands" | "export" | "launcher" | "palette" | "settings" | "sidebar"
-        | "stage" => 5,
+        "chat" | "commands" | "launcher" | "palette" | "settings" | "sidebar" | "stage" => 5,
         // Assembly: key bindings and menus, the window, the application.
         "keymap" | "workspace" | "app" | "main" => 6,
         _ => return None,

@@ -22,6 +22,11 @@
 //! the newest turn that names it; an earlier one that named it says so in a
 //! line. Esc puts a menu of the conversation away first.
 //!
+//! A conversation not yet begun has nothing over its composer but the
+//! pack's line, and the composer stands in the middle of the room; as the
+//! conversation begins it comes down to the foot. What Kerf has put on the
+//! composer's box ([`pack`]) is there throughout.
+//!
 //! The composer's chips name the folder, the model (Claude Code's chosen
 //! there) and what Kerf does without asking, that one with its mode's icon
 //! and tone ([`permission_look`]). Where nothing can be asked (no
@@ -32,14 +37,15 @@
 mod asking;
 mod cards;
 mod composer;
+mod files;
 mod menus;
+pub mod pack;
 mod picture;
 mod prose;
 mod rim;
 mod script;
 mod spans;
 mod turns;
-mod welcome;
 mod working;
 
 pub use asking::{access_reason, join_queued, refusal, Queued, Refusal};
@@ -57,6 +63,7 @@ pub use editor_state::prefs::model_label;
 /// The conversation while what a proposal changed is watched: it falls
 /// back, so the picture holds the eye.
 pub use editor_ui::theme::motion::CHAT_BEHIND;
+pub use files::{file_meta, file_name, file_path, file_size, is_video, FileFacts};
 pub use menus::{
     model_choices, next_permissions, permission_look, permission_words, say_permissions, MODE_HOLD,
 };
@@ -73,7 +80,6 @@ pub use script::{
 };
 pub use spans::{spans, timecode_position, timecode_seconds, Span};
 pub use turns::{request_before, stamp_tip, work_length, worked_headline, COPIED_HOLD};
-pub use welcome::{recent_conversations, try_asking, WELCOME_COLUMN};
 pub use working::{work_clock, FOOTAGE_MOST, FOOTAGE_TILE};
 
 use cards::CardKeys;
@@ -156,6 +162,9 @@ pub struct ChatView {
     stopping: bool,
     /// The answer just copied, which says so for a moment.
     copied: Option<String>,
+    /// What is known of each file the conversation's turns made, by where
+    /// it is on disk ([`Self::follow_files`]).
+    files: HashMap<std::path::PathBuf, FileFacts>,
     menu: Option<Menu>,
     /// The open menu's rows, as the kit's menu (all but the context card's).
     kit_menu: Option<Entity<ui::Menu>>,
@@ -219,8 +228,18 @@ pub struct ChatView {
     /// goes on from it to fly from; and the tiles that have gone on.
     tiles: std::rc::Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
     taken: HashSet<String>,
-    /// Where the composer was last laid out.
+    /// Where the composer was last laid out, and its box.
     composer_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    box_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// How far up from the foot the composer stands: 1 over a conversation
+    /// not yet begun, 0 once it has. None until it is first drawn, so a
+    /// conversation opened under way never shows its composer coming down.
+    lifted: Option<Tween>,
+    /// When the last answer came, for the crane that calls as one does;
+    /// and when the conversation was last touched, for the one that
+    /// sleeps when it is left alone.
+    answered: Option<Instant>,
+    woke: Instant,
     /// The room kept over the composer for the picture, as tall as the
     /// window last asked ([`ChatView::set_dock`]), and where it was laid
     /// out: the window draws the stage there.
@@ -301,6 +320,7 @@ impl ChatView {
             queued: Queued::default(),
             stopping: false,
             copied: None,
+            files: HashMap::new(),
             menu: None,
             escape_took_menu: false,
             words_menu: None,
@@ -329,6 +349,10 @@ impl ChatView {
             tiles: Default::default(),
             taken: HashSet::new(),
             composer_at: Default::default(),
+            box_at: Default::default(),
+            lifted: None,
+            answered: None,
+            woke: Instant::now(),
             dock: 0.0,
             dock_at: Default::default(),
             focus_handle: cx.focus_handle(),
@@ -346,6 +370,7 @@ impl ChatView {
     fn follow_session(&mut self, cx: &mut Context<Self>) {
         self.refresh_placeholder(cx);
         self.follow_turn(cx);
+        self.follow_files(cx);
         self.fall_back(cx);
     }
 
@@ -430,10 +455,11 @@ impl ChatView {
             .with_transformation(Transformation::rotate(radians(std::f32::consts::PI * turn)))
     }
 
-    /// The conversation's list: a new one's welcome, its turns, the request
-    /// under way and what Kerf is doing, the open proposals no turn shows
-    /// yet (the pinned first), and the cards of what Kerf is asked to make.
-    fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    /// The conversation's list: its turns, the request under way and what
+    /// Kerf is doing, the open proposals no turn shows yet (the pinned
+    /// first), and the cards of what Kerf is asked to make; and whether
+    /// there is nothing in it yet, the conversation not begun.
+    fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> (gpui::Div, bool) {
         let session = self.session.read(cx);
         let turns = session
             .state
@@ -471,9 +497,6 @@ impl ChatView {
             .gap(px(22.0))
             .pt(px(24.0))
             .pb(px(24.0));
-        if nothing {
-            list = list.child(self.empty(cx));
-        }
         let cards = Cards {
             proposals: &proposals,
             holders: &holders,
@@ -505,7 +528,32 @@ impl ChatView {
                 list = list.child(self.proposal_card(proposal, pinned, window, cx));
             }
         }
-        list
+        (list, nothing)
+    }
+
+    /// How far up from the foot the composer stands now: all the way over
+    /// a conversation not yet begun (`start`), coming down over
+    /// `COMPOSER_SETTLE` as it begins.
+    fn lift(&mut self, start: bool, window: &Window) -> f32 {
+        let to = if start { 1.0 } else { 0.0 };
+        let lifted = self.lifted.get_or_insert_with(|| Tween::at(to));
+        if (lifted.target() - to).abs() > f32::EPSILON {
+            lifted.go(to, scene::COMPOSER_SETTLE);
+        }
+        lifted.sample(window)
+    }
+
+    /// Over a conversation not yet begun: the pack's line, standing clear
+    /// of what the pack has on the box and in the air over it.
+    fn opening(&self) -> impl IntoElement + use<> {
+        div()
+            .w_full()
+            .px(px(layout::LINE_MARGIN))
+            .pb(px(pack::LINE_OVER))
+            .child(pack::line())
+            .with_animation("opening", motion::animation(scene::RISE), |line, t| {
+                line.opacity(t)
+            })
     }
 
     /// The open proposals in pin order (`pins`) that no turn holds the
@@ -666,24 +714,43 @@ impl Render for ChatView {
         self.selections.borrow_mut().begin_frame();
         self.pictures.borrow_mut().clear();
         self.tiles.borrow_mut().clear();
-        let list = self.list(window, cx);
-        let composer = self.composer(window, cx);
+        let (list, nothing) = self.list(window, cx);
+        // A conversation not yet begun starts in the middle of the room,
+        // unless the picture has its room over the composer.
+        let start = nothing && self.dock <= 0.0;
+        let under = layout::START_UNDER * self.lift(start, window);
+        let composer = self.composer(start, window, cx);
         // While what a proposal changed plays, the conversation falls back
         // (`fall_back`, as the reel starts and ends).
         let opacity = self.behind.sample(window);
+
+        // The room over the composer and the room under it share what the
+        // composer leaves, so it comes down as the room under it closes.
+        let mut over = div().min_h_0().flex_basis(px(0.0)).flex().flex_col();
+        over.style().flex_grow = Some(1.0 - under);
+        let over = if nothing {
+            over.justify_end().child(self.opening())
+        } else {
+            over.child(self.scroller(list))
+        };
+        let mut room_under = div().min_h_0().flex_basis(px(0.0));
+        room_under.style().flex_grow = Some(under);
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .opacity(opacity)
-            .child(self.scroller(list))
+            .child(over)
             // Its fades: where an answer is cut at the top, and at the foot
             // while there is more below.
-            .child(ui::scroll_fade(&self.scroll, theme::surround()))
+            .when(!nothing, |chat| {
+                chat.child(ui::scroll_fade(&self.scroll, theme::surround()))
+            })
             // The picture's room, between the newest words and the composer.
             .child(self.dock_room())
             .child(self.composer_foot(composer))
+            .child(room_under)
             .children(self.words_menu.as_ref().map(|(menu, at)| {
                 deferred(
                     anchored()

@@ -8,6 +8,7 @@ mod launcher;
 mod layers;
 mod links;
 mod motion;
+mod pack;
 mod prefs;
 mod session;
 mod settings;

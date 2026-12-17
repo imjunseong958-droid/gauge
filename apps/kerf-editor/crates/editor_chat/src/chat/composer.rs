@@ -1,15 +1,17 @@
 //! The composer ([`ChatView::composer`]): Kerf's next steps and what the
 //! last check found failing over it, each filling it with its request;
-//! what waits to be asked ("Next: …"); the box; and under the words its
-//! chips (the folder, the playhead's time when it is not sent, the model,
-//! what Kerf does without asking), the context meter, and Send or Stop.
+//! what waits to be asked ("Next: …"); the box, the words in it over Add
+//! and Send or Stop, with what Kerf has put on it ([`super::pack`]); and
+//! under the box its chips (the folder, the playhead's time when it is not
+//! sent, the model, what Kerf does without asking) and the context meter.
 //! Where it was laid out is kept for what leaves from over it
 //! ([`over_composer`]).
 
 use super::menus::{
     fade_in, menu_frame, next_permissions, permission_look, permission_words, Menu,
 };
-use super::{ChatView, CyclePermissions, COMPOSER_CONTEXT};
+use super::{pack, ChatView, CyclePermissions, COMPOSER_CONTEXT};
+use editor_session::commands::RunCommand;
 use editor_state::model;
 use editor_state::prefs::{model_label, Provider};
 use editor_state::store::{ContextLevel, ContextUse};
@@ -24,7 +26,7 @@ use gpui::{
 };
 
 /// The most the composer's text grows to before it scrolls, in points.
-pub const COMPOSER_MOST: f32 = 110.0;
+pub const COMPOSER_MOST: f32 = 130.0;
 
 /// The widest the composer's folder chip grows before its name is cut.
 pub use editor_ui::theme::layout::COMPOSER_FOLDER_MOST as FOLDER_CHIP_MOST;
@@ -100,6 +102,7 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.woke = std::time::Instant::now();
         match event {
             InputEvent::Submit => self.send(window, cx),
             // Esc stops Kerf while it works; else leaves the box and
@@ -119,26 +122,58 @@ impl ChatView {
         }
     }
 
-    /// The composer: what to ask next over it (unless Kerf works), what
-    /// waits to be asked, the box with its words and Send, and under the
-    /// box the line that says where a request goes and how.
-    pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The composer: what to ask next (unless Kerf works) and what waits
+    /// to be asked, the box with its words and Send, and under the box the
+    /// line that says where a request goes and how.
+    ///
+    /// The box's top edge is the cranes' ground. In a conversation under
+    /// way they keep to its far end, and what there is to ask next stands
+    /// over the box beside them; over one not yet begun (`start`) they
+    /// have the whole edge, and it stands under the box instead.
+    pub(super) fn composer(
+        &self,
+        start: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut facts = self.composer_facts(window, cx);
         let next = std::mem::take(&mut facts.next);
         let queued = facts.queued.take();
+        let mut asides: Vec<AnyElement> = Vec::new();
+        if !next.is_empty() && !facts.busy {
+            asides.push(suggestions(next, cx).into_any_element());
+        }
+        // What waits for Kerf to finish: "Next: …" and Cancel.
+        if let Some(queued) = queued {
+            asides.push(queued_row(&queued, cx).into_any_element());
+        }
+        let rows = |asides: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::S8))
+                .children(asides)
+        };
+        let (over, under) = if start {
+            (None, (!asides.is_empty()).then(|| rows(asides)))
+        } else {
+            // The room the cranes take is kept whether or not anything
+            // stands beside them, so nothing over the composer is under them.
+            let beside = rows(asides)
+                .justify_end()
+                .min_h(px(pack::PERCH_ROOM - theme::space::S8))
+                .pr(px(pack::FAR_ROOM));
+            (Some(beside), None)
+        };
+        let on_box = self.pack_layer(start, window, cx).into_any_element();
         div()
             .flex()
             .flex_col()
             .gap(px(theme::space::S8))
-            .when(!next.is_empty() && !facts.busy, |column| {
-                column.child(suggestions(next, cx))
-            })
-            // What waits for Kerf to finish: "Next: …" and Cancel, over the box.
-            .when_some(queued, |column, queued| {
-                column.child(queued_row(&queued, cx))
-            })
-            .child(self.composer_box(&facts, cx))
+            .children(over)
+            .child(self.composer_box(&facts, on_box, cx))
             .child(self.composer_chips(facts, cx))
+            .children(under)
             .into_any_element()
     }
 
@@ -217,46 +252,69 @@ impl ChatView {
     }
 
     /// The box: Shift-Tab in it goes round what Kerf does without asking;
-    /// the words, and Send (with Stop while Kerf works) at their end, at
-    /// the foot of words of several lines.
-    fn composer_box(&self, facts: &ComposerFacts, cx: &Context<Self>) -> gpui::Div {
+    /// the words, and under them Add at the near end and Send (with Stop
+    /// while Kerf works) at the far one; and over it all `on_box`, what
+    /// Kerf has put on the box. A press anywhere in it gives the words the
+    /// keys.
+    fn composer_box(
+        &self,
+        facts: &ComposerFacts,
+        on_box: AnyElement,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
         let border = if facts.focused {
             theme::lineh()
         } else {
             theme::line2()
         };
+        let add = ui::icon_button("composer-add", Icon::Plus)
+            .size(SEND)
+            .tooltip("Add footage, sound or a folder")
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(RunCommand::new("file.import")), cx)
+            });
         div()
+            .relative()
             .key_context(COMPOSER_CONTEXT)
             .on_action(cx.listener(|this, _: &CyclePermissions, _, cx| {
                 let next = next_permissions(this.session.read(cx).prefs.permissions);
                 this.set_permissions(next, cx);
             }))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus_composer(window, cx)),
+            )
             .flex()
-            .items_end()
+            .flex_col()
             .gap(px(theme::space::S8))
-            .pl(px(theme::space::S16))
-            .pr(px(BOX_PAD))
-            .py(px(BOX_PAD))
+            .pt(px(theme::space::S16))
+            .pb(px(BOX_PAD))
             .rounded(px(theme::radius::COMPOSER))
             .bg(theme::card())
             .border_1()
             .border_color(border)
             .shadow(theme::lift(16.0))
             .child(
-                // One line of words stands on the middle of Send.
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .py(px((SEND - text::BODY.line) / 2.0))
+                    .px(px(theme::space::S16 + theme::space::S2))
                     .child(self.composer_field(facts.refused.clone())),
             )
-            .child(composer_actions(
-                facts.busy,
-                facts.stopping,
-                facts.empty,
-                facts.refused.clone(),
-                cx,
-            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .px(px(BOX_PAD))
+                    .child(add)
+                    .child(div().flex_1())
+                    .child(composer_actions(
+                        facts.busy,
+                        facts.stopping,
+                        facts.empty,
+                        facts.refused.clone(),
+                        cx,
+                    )),
+            )
+            .child(on_box)
     }
 
     /// The words being written; refused, a hover over them says why.
@@ -507,10 +565,7 @@ impl ChatView {
             .flex()
             .justify_center()
             .px(px(24.0))
-            // The line under the box is on the middle of the sidebar's foot.
-            .pb(px(
-                layout::INSET + (layout::SIDEBAR_FOOT - theme::height::H24) / 2.0
-            ))
+            .pb(px(layout::COMPOSER_FOOT))
             .child(
                 div()
                     .relative()
@@ -535,12 +590,15 @@ impl ChatView {
     }
 
     /// The top of the composer with what stands over it (Kerf's next steps,
-    /// Run QC, what waits to be asked), as last laid out: the window's
-    /// notices sit above it rather than over them.
+    /// Run QC, what waits to be asked, the cranes on its box), as last laid
+    /// out: the window's notices sit above it rather than over them.
     pub fn composer_top(&self) -> Option<f32> {
-        self.composer_at
+        let column = f32::from(self.composer_at.get()?.origin.y);
+        let perch = self
+            .box_at
             .get()
-            .map(|bounds| f32::from(bounds.origin.y))
+            .map(|bounds| f32::from(bounds.origin.y) - pack::PERCH_ROOM);
+        Some(perch.map_or(column, |perch| perch.min(column)))
     }
 }
 

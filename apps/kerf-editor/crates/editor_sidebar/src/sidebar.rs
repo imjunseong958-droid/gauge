@@ -1,29 +1,32 @@
-//! The sidebar: the project's conversations, the new one, a search over
-//! them, the archived ones folded at the end, and at its foot the account,
-//! which opens the app's menu, and Settings.
+//! All work: every conversation of the open folder and of the other
+//! folders worked on here, as one list on a sheet over the whole window,
+//! the latest first under the day each last changed. It took the
+//! sidebar's place, so nothing stands beside the conversation while one
+//! works: the toolbar's All work opens it, a row (or Esc, or its Back)
+//! puts it away. Search is at its top, with the keys as it opens; under
+//! it a tab for each folder, which the list keeps to when one is pressed,
+//! and New, which starts a conversation in the open folder. Settings is
+//! at its head.
 //!
 //! A conversation Kerf works in has a band of light passing over its title
 //! once each `TITLE_SHIMMER`, then resting; under Reduce Motion the title is
 //! simply in ink. Done while you looked elsewhere, waiting for you, or
-//! failed: a dot at the row's end, there at once. A conversation new to the
-//! list fades in where it is; archived conversations fade in where they
-//! are, one after another, as they unfold. A title is renamed where it is
-//! (Rename… in its menu, or F2), and deleting one asks first, over the
-//! window.
+//! failed: a dot at the row's end, there at once, and a word in its line.
+//! A conversation new to the sheet fades in where it is; archived
+//! conversations fade in where they are, one after another, as they join
+//! the list. A title is renamed where it is (Rename… in its menu, or F2),
+//! and deleting one asks first, over the window.
 //!
-//! The open folder's name opens the folders and the ways to another; each
-//! other folder has its own menu (Remove from Sidebar). The account at the
-//! foot says who chat runs on, and its menu has Sign Out while signed in to
-//! Kerf. The edge, pressed once, puts the sidebar away after a double-click's
-//! wait; pressed twice, its width goes back. Tab reaches the rows and
-//! buttons from the window, with a ring; Enter or Space presses them,
-//! Shift+F10 or the Menu key opens a row's menu, the arrows move in menus.
+//! A folder's tab, chosen, opens its menu: the open folder's has the
+//! folders and the ways to another; another's has its own (Remove from
+//! All Work). Tab reaches the rows and buttons from the window, with a
+//! ring; Enter or Space presses them, Shift+F10 or the Menu key opens a
+//! row's menu, the arrows move in menus.
 
 mod account;
 mod ages;
 mod app_menu;
 mod conversation_files;
-mod edge;
 mod entries;
 mod folders;
 mod keys;
@@ -32,10 +35,9 @@ mod menus;
 mod row;
 
 pub use account::{account_line, account_of};
-pub use ages::{parse_time, relative_time, relative_time_changes};
+pub use ages::{ago, day_words, local_day, parse_time, relative_time, relative_time_changes};
 pub use app_menu::{app_menu_items, app_rows, AppDoes, AppMenuInput, AppRow, ChooseKeymap};
 pub use conversation_files::{conversation_summary, folder_conversations, CONVERSATIONS};
-pub use edge::{is_second_press, EDGE_TIP};
 pub use entries::{
     folder_entries, menu_step, other_folder_entries, recent_folders, reveal_words, row_entries,
     Entry, MenuEntry,
@@ -46,11 +48,10 @@ pub use keys::{
     MenuDown, MenuUp, OpenMenu, RenameRow, Unfold, CONTEXT, FOLDER, FOLDER_KEYS, ITEM, MENU, ROW,
     ROW_KEYS,
 };
-pub use list::{matches, row_state, shown, More, RowState, SHOWN_AT_FIRST};
+pub use list::{matches, row_meta, row_state, shown, More, RowState, SHOWN_AT_FIRST};
 pub use menus::{menu_item, menu_panel, menu_separator};
 pub use row::{renamed, shimmer_step, TITLE_SHIMMER_STEPS};
 
-use edge::EdgePress;
 use editor_session::session::Session;
 use editor_state::model::ConversationSummary;
 use editor_state::store::Change;
@@ -59,32 +60,26 @@ use editor_ui::input::{InputEvent, TextInput};
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui::{self, icon_button};
 use gpui::{
-    div, prelude::*, px, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    MouseButton, Pixels, Point, Subscription, Task, Window,
+    div, prelude::*, px, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
+    Pixels, Point, Subscription, Task, Window,
 };
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Instant;
 
 pub enum SidebarEvent {
     Settings,
+    /// Back, or Esc with nothing typed in Search: the sheet goes.
     Hide,
     /// Delete this conversation, once the person has said so.
     Delete(String),
-    /// A field the sidebar had the keys in is done: the window takes them back.
+    /// A field the sheet had the keys in is done: the window takes them back.
     Done,
     /// One of its menus opened: the window puts its own away.
     MenuOpened,
-    /// The account was pressed (`from_keys`: with Enter, Space, Shift+F10
-    /// or the Menu key): the window opens the app's menu above it, or puts
-    /// it away when it is open.
-    AppMenu {
-        from_keys: bool,
-    },
-    /// A conversation was chosen, or New conversation: the window gives
-    /// the composer the keys, so what is typed next is the request.
+    /// A conversation was chosen, or New conversation: the window puts the
+    /// sheet away and gives the composer the keys, so what is typed next is
+    /// the request.
     Chosen,
     /// Another folder's conversation `id` (None: a new one) was chosen: the
     /// window has it opened in `folder`'s window once `OpenRecent`,
@@ -98,7 +93,7 @@ pub enum SidebarEvent {
 
 impl EventEmitter<SidebarEvent> for SidebarView {}
 
-/// Which of the sidebar's menus is open.
+/// Which of the sheet's menus is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarMenu {
     /// A conversation's, by its id.
@@ -137,40 +132,31 @@ pub struct SidebarView {
     give_back_on_key_up: Option<Option<FocusHandle>>,
     shimmer_since: Instant,
     search: Entity<TextInput>,
-    /// The Search row is a field.
-    searching: bool,
     query: String,
     rename: Entity<TextInput>,
     /// The conversation whose title is being edited.
     renaming: Option<String>,
     /// A long list shows all of itself.
     show_all: bool,
-    /// The other folders unfolded, and their conversations as read when
-    /// they were (None while they are being read, away from the window);
-    /// those of them showing all their conversations.
-    unfolded: HashMap<PathBuf, Option<Vec<ConversationSummary>>>,
-    others_shown_all: HashSet<PathBuf>,
+    /// The folder the list keeps to; None for every folder's.
+    tab: Option<PathBuf>,
+    /// The other folders' conversations as read when the sheet last came
+    /// over the window (None while they are being read, away from it).
+    read: HashMap<PathBuf, Option<Vec<ConversationSummary>>>,
+    /// How far east of UTC the person is, in seconds: the days the list
+    /// names are theirs.
+    zone_offset: i64,
     /// Every conversation the list has held, and whether it has been
     /// listed at all: what was there at first shows at once.
     seen: HashSet<String>,
     listed: bool,
     /// Conversations new to the list, and when they came.
     arrivals: HashMap<String, Instant>,
-    /// The sidebar is in the window: put away, its titles' light rests.
+    /// The sheet is over the window: put away, its titles' light rests.
     shown: bool,
-    /// The app's menu is open above the account, which stays held.
-    app_menu_open: bool,
     /// Draws the working titles' light again, a step at a time, while Kerf
-    /// works, the sidebar shows and motion is on ([`Self::follow_shimmer`]).
+    /// works, the sheet shows and motion is on ([`Self::follow_shimmer`]).
     shimmer_tick: Option<Task<()>>,
-    /// A press held on the edge; the last press on it let go where it was,
-    /// and the wait before that press puts the sidebar away (dropped when
-    /// a second press comes).
-    edge_press: Option<EdgePress>,
-    edge_clicked: Option<Instant>,
-    edge_hide: Option<Task<()>>,
-    /// Where the open folder's heading was laid out last, in the window.
-    heading_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Drawn again as a conversation's age in its tip ("4m") turns over.
     ages: editor_ui::motion::Redraw,
     _subscriptions: Vec<Subscription>,
@@ -179,9 +165,8 @@ pub struct SidebarView {
 impl SidebarView {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
-        let search = cx.new(|cx| TextInput::new(cx, "Search").with_style(text::SIDE));
+        let search = cx.new(|cx| TextInput::new(cx, "Search all work").with_style(text::READING));
         let rename = cx.new(|cx| TextInput::new(cx, "Conversation title").with_style(text::SIDE));
-        let search_focus = search.read(cx).focus_handle(cx);
         let rename_focus = rename.read(cx).focus_handle(cx);
         let menu_focus = cx.focus_handle();
         let subscriptions = vec![
@@ -220,16 +205,9 @@ impl SidebarView {
                         this.query = field.read(cx).text().trim().to_owned();
                         cx.notify();
                     }
-                    // Esc empties the field, then gives way to the Search row.
+                    // Esc empties the field, then puts the sheet away.
                     InputEvent::Cancel => this.search_escape(cx),
                     InputEvent::Submit => {}
-                }
-            }),
-            // Left empty, the field gives way to the Search row again.
-            cx.on_blur(&search_focus, window, |this, _, cx| {
-                if this.search.read(cx).text().trim().is_empty() {
-                    this.searching = false;
-                    cx.notify();
                 }
             }),
             cx.subscribe_in(
@@ -246,8 +224,8 @@ impl SidebarView {
                 this.finish_rename(true, false, cx)
             }),
             // Tab from the window itself (nothing in it holding the keys)
-            // comes into the sidebar; a field, a menu or what is over the
-            // window keeps its own Tab.
+            // comes into the sheet while it shows; a field, a menu or what
+            // is over the window keeps its own Tab.
             {
                 let this = cx.weak_entity();
                 let handle = window.window_handle();
@@ -292,84 +270,177 @@ impl SidebarView {
             give_back_on_key_up: None,
             shimmer_since: Instant::now(),
             search,
-            searching: false,
             query: String::new(),
             rename,
             renaming: None,
             show_all: false,
-            unfolded: HashMap::new(),
-            others_shown_all: HashSet::new(),
+            tab: None,
+            read: HashMap::new(),
+            zone_offset: 0,
             seen: HashSet::new(),
             listed: false,
             arrivals: HashMap::new(),
-            shown: true,
-            app_menu_open: false,
+            shown: false,
             shimmer_tick: None,
-            edge_press: None,
-            edge_clicked: None,
-            edge_hide: None,
-            heading_bounds: Rc::new(Cell::new(None)),
             ages: editor_ui::motion::Redraw::default(),
             _subscriptions: subscriptions,
         };
         sidebar.note_arrivals(false, cx);
-        sidebar.unfold_as_left(cx);
         sidebar.follow_shimmer(cx);
         sidebar
     }
 
-    /// The open folder's heading (the project's row) as last laid out, in
-    /// the window's coordinates: where a finished export's frame lands
-    /// (`Workspace::fly_export_home`).
-    pub fn project_row_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.heading_bounds.get()
-    }
-
-    /// Whether the sidebar is in the window; put away, it asks for no
-    /// frames of its own (its titles' light rests).
+    /// Whether the sheet is over the window; put away, it asks for no
+    /// frames of its own (its titles' light rests), takes its menus with
+    /// it, and what was typed in Search is let go.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         if self.shown != shown {
             self.shown = shown;
-            // Put away, it takes its menus with it.
             if !shown {
                 self.close_menus(cx);
+                if !self.query.is_empty() {
+                    self.search.update(cx, |field, cx| field.clear(cx));
+                    self.query.clear();
+                }
+            } else {
+                self.read_folders(cx);
             }
             self.follow_shimmer(cx);
             cx.notify();
         }
     }
 
-    /// The sidebar's head, as tall as the toolbar beside it: Hide sidebar.
+    /// How far east of UTC the person is, in seconds, as the window finds
+    /// it when the sheet opens.
+    pub fn set_zone_offset(&mut self, seconds: i64) {
+        self.zone_offset = seconds;
+    }
+
+    /// The keys go to Search, as the sheet opens: what is typed finds.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |field, cx| field.focus(window, cx));
+    }
+
+    /// The sheet's head, as tall as the toolbar it covers: Back, and
+    /// Settings at its end.
     fn head(window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
-        // The card stands `INSET` in from the window's top, and its head is
-        // as much shorter, so what is in it is on the toolbar's middle.
         div()
-            .h(px(layout::TOOLBAR - layout::INSET * 2.0))
+            .h(px(layout::TOOLBAR))
             .flex_none()
             .flex()
             .items_center()
-            // On macOS outside full screen the window buttons sit
-            // here, over the sidebar, so Hide sidebar starts
-            // past them, and the row's empty stretch moves and
+            // On macOS outside full screen the window buttons sit here, so
+            // Back starts past them, and the row's empty stretch moves and
             // zooms the window.
             .pl(px(editor_ui::chrome::title_bar_lead(window)))
             .pr(px(theme::space::S8))
-            .gap(px(theme::space::S4))
+            .gap(px(theme::space::S8))
             .child(
-                icon_button("hide-sidebar", Icon::Sidebar)
-                    .tooltip("Hide sidebar")
+                icon_button("hide-sidebar", Icon::ChevronLeft)
+                    .tooltip("Back to the conversation")
+                    .key(editor_state::shortcuts::shown_keys("Escape"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Hide))),
             )
             .child(editor_ui::chrome::title_bar_stretch(
                 div().flex_1().h_full(),
             ))
+            .child(
+                Self::keyed(div().id("settings"), ITEM)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(theme::space::S8))
+                    .h(px(theme::height::H32))
+                    .px(px(10.0))
+                    .rounded(px(theme::radius::CONTROL))
+                    .cursor_pointer()
+                    .hover(|button| button.bg(theme::raised()))
+                    .child(Icon::Gear.view(16.0, theme::ink2()))
+                    .child(ui::line("Settings", text::SIDE_NOTE, theme::ink2()))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Settings))),
+            )
+    }
+
+    /// Over the list, as wide as it: the sheet's name with Search at its
+    /// end; under them the folders' tabs, and at their end the archived
+    /// ones' switch (while the open folder has any) and New.
+    fn top(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let archived = self.archived_count(cx);
+        let search = div()
+            .flex_none()
+            .w(px(layout::SHEET_SEARCH_WIDE))
+            .h(px(layout::SHEET_SEARCH))
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S8))
+            .px(px(theme::space::S12))
+            .rounded(px(theme::radius::CONTROL))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::line2())
+            .child(Icon::Search.view(16.0, theme::ink3()))
+            .child(div().flex_1().min_w_0().child(self.search.clone()));
+        let new = Self::keyed(div().id("new-conversation"), ITEM)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(theme::space::S6))
+            .h(px(theme::height::H32))
+            .px(px(theme::space::S12))
+            .rounded(px(theme::radius::CONTROL))
+            .cursor_pointer()
+            .bg(theme::ink())
+            .hover(|button| button.bg(theme::ink2()))
+            .child(Icon::Plus.view(14.0, theme::surround()))
+            .child(ui::line("New", text::SIDE_NAME, theme::surround()))
+            .relative()
+            .child(ui::tip_zone(
+                "new-conversation-tip",
+                Some(ui::Tip::new("New conversation")),
+            ))
+            .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx)));
+        div().flex_none().w_full().flex().justify_center().child(
+            div()
+                .w_full()
+                .max_w(px(layout::SHEET_COLUMN))
+                .px(px(layout::SHEET_MARGIN))
+                .pt(px(theme::space::S12))
+                .pb(px(theme::space::S16))
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::S16))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(theme::space::S16))
+                        .pl(px(layout::SHEET_ROW_PAD))
+                        .child(
+                            ui::line("All work", text::SHEET_TITLE, theme::ink())
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(search),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(theme::space::S8))
+                        .child(div().flex_1().min_w_0().child(self.tabs(cx)))
+                        .when(archived > 0, |row| {
+                            row.child(self.archived_toggle(archived, cx))
+                        })
+                        .child(new),
+                ),
+        )
     }
 }
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The light over a working title rests under Reduce Motion, read as
-        // the sidebar draws.
+        // the sheet draws.
         self.follow_shimmer(cx);
         // A menu that had the keys has gone: they go back where they were,
         // once what closed it has run its course (a press elsewhere giving
@@ -382,60 +453,28 @@ impl Render for SidebarView {
         // A menu gone by a key still down holds the keys, unseen, until it
         // comes up; Enter and Space press nothing meanwhile.
         let key_down_after_choice = self.held_keys(window, cx);
-        let session = self.session.read(cx);
-        let project = session.project_name();
-        let project_path = session.project.clone();
-        let new_chosen = session.conversation.is_none();
-        // Who chat runs on, at the foot.
-        let (account_title, account_below) = account_of(session);
+        let top = self.top(cx);
         let list = self.conversations(cx);
-        let heading = self.folder_heading(project, cx);
-        let update = editor_launcher::settings::update_button("sidebar-update", project_path, cx);
-        let foot = self.foot(account_title, account_below, cx);
-        let edge = self.edge(cx);
 
-        // A card standing in the room, `INSET` in from the window's edges,
-        // not a band against its side.
-        let card = div()
+        div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(theme::radius::SHEET))
-            .bg(theme::sidebar())
-            .border_1()
-            .border_color(theme::line())
-            .shadow(theme::lift(16.0))
+            .bg(theme::surround())
+            // Nothing under the sheet is pressed or scrolled through it.
+            .occlude()
             .key_context(CONTEXT)
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
             .children(key_down_after_choice)
             .child(Self::head(window, cx))
-            .child(self.top_rows(new_chosen, cx))
-            .child(heading)
+            .child(top)
             .child(list)
-            // Over the list: a fade where a row is cut at its top, and at
-            // its foot while there is more.
-            .child(ui::scroll_fade(&self.list_scroll, theme::sidebar()))
-            .when_some(update, |sidebar, button| {
-                sidebar.child(
-                    div()
-                        .flex_none()
-                        .px(px(theme::space::S6))
-                        .py(px(theme::space::S6))
-                        .child(button),
-                )
-            })
-            .child(foot)
-            .on_mouse_down(MouseButton::Right, |_, _, _| {});
-        div()
-            .size_full()
-            .relative()
-            .pt(px(layout::INSET))
-            .pb(px(layout::INSET))
-            .pl(px(layout::INSET))
-            .child(card)
-            .child(edge)
+            // Over the rows: a fade where one is cut at the top, and at
+            // the foot while there is more.
+            .child(ui::scroll_fade(&self.list_scroll, theme::surround()))
+            .on_mouse_down(MouseButton::Right, |_, _, _| {})
     }
 }

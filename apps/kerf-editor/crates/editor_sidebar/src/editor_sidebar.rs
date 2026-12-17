@@ -1,3 +1,3 @@
-//! The sidebar.
+//! All work.
 
 pub mod sidebar;

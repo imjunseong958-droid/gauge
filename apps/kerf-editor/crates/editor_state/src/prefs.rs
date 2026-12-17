@@ -299,11 +299,15 @@ pub struct Prefs {
     pub update_skipped: String,
     /// The newest crash report the person has been told of, in ms since 1970.
     pub crashes_seen_ms: u64,
+    /// The sidebar's switch and width, from when there was one: nothing
+    /// reads them now (All work is a sheet over the window), and they are
+    /// kept so that a settings file an older Kerf also reads stays whole.
     pub sidebar_open: bool,
     pub sidebar_width: f32,
-    /// Which of the sidebar's folders were folded (true) or opened (false)
-    /// by hand, by folder ([`project_key`]); a folder not here is as the
-    /// sidebar has it.
+    /// Which of the other folders were folded (true) or opened (false) by
+    /// hand, by folder ([`project_key`]), from when each had its own list:
+    /// All work is one list now and reads none of it; kept as the switch
+    /// and width above are.
     pub sidebar_folded: BTreeMap<String, bool>,
     /// Projects opened, newest first.
     pub recent: Vec<PathBuf>,
@@ -688,8 +692,7 @@ impl Prefs {
     }
 
     /// Whether `folder`'s conversations were left folded (true) or unfolded
-    /// (false) by hand in the sidebar; None: never by hand, so as the
-    /// sidebar starts it.
+    /// (false) by hand; None: never by hand.
     pub fn folder_folded(&self, folder: &Path) -> Option<bool> {
         self.sidebar_folded.get(&project_key(folder)).copied()
     }
@@ -699,7 +702,7 @@ impl Prefs {
         self.sidebar_folded.insert(project_key(folder), folded);
     }
 
-    /// `folder` folded or unfolded by hand in the sidebar: kept, and the
+    /// `folder` folded or unfolded by hand on All work: kept, and the
     /// folds of folders no longer among the recent ones forgotten, so the
     /// map does not grow for ever.
     pub fn fold_by_hand(&mut self, folder: &Path, folded: bool) {

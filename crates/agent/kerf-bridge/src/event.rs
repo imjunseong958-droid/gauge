@@ -606,6 +606,11 @@ pub struct ConversationItem {
     /// The makings Kerf asked the person to run, each a card with Make.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<ConversationAsk>,
+    /// The files Kerf made in the turn for the person to take: the cut rendered whole, a
+    /// timeline for another editor, captions. Each is a path, from the project's folder
+    /// where it is inside it. Offer to open each and to show where it is; one may be gone.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// A making an agent asked for and the person has to say yes to: the media, how many

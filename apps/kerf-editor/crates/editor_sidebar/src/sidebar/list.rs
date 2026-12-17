@@ -1,22 +1,49 @@
-//! The project's conversations as the sidebar lists them: New
-//! conversation and Search over them, how each stands (the dot at its
-//! row's end), how many show ("Show N more"), the other folders, and the
-//! archived ones folded at the end; those new to the list fade in.
+//! The conversations as the sheet lists them: every folder's, or the one
+//! folder's the list keeps to, the latest first under the day each last
+//! changed; how each stands (the dot at its row's end, and its line); how
+//! many show ("Show N more"); the archived ones among them when asked for.
+//! Those new to the sheet fade in.
 
-use super::ages::now_seconds;
+use super::ages::{day_words, now_seconds, parse_time};
+use super::folders::others_of;
 use super::keys::ITEM;
 use super::{SidebarEvent, SidebarView};
+use editor_state::folders::same_folder;
 use editor_state::model::{
     Conversation, ConversationSummary, Proposal, Speaker, SummaryShow, TurnShow,
 };
-use editor_ui::icons::Icon;
-use editor_ui::theme::{self, motion as scene, text};
+use editor_ui::theme::{self, layout, motion as scene, text};
 use editor_ui::ui;
-use gpui::{div, prelude::*, px, Context, Div, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// How many of a long list show until "Show N more" is pressed.
-pub const SHOWN_AT_FIRST: usize = 6;
+pub const SHOWN_AT_FIRST: usize = 30;
+
+/// The line under a row's title: how long ago it changed (`age`, "Open
+/// now" for the open one), how it stands when that is worth saying,
+/// "Archived" for one put away, and the folder it is in.
+pub fn row_meta(age: &str, state: RowState, archived: bool, folder: &str) -> String {
+    let stands = match state {
+        RowState::Working => Some("Working"),
+        RowState::Review => Some("Needs review"),
+        RowState::Failed => Some("Failed"),
+        RowState::Done => Some("Answered"),
+        RowState::Idle => None,
+    };
+    [
+        Some(age),
+        stands,
+        archived.then_some("Archived"),
+        Some(folder),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|words| !words.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
 
 /// How a conversation stands, as the dot at its row's end says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,13 +157,30 @@ pub(super) fn more_words(more: More) -> String {
     }
 }
 
-/// A line in the list that says how it stands ("No conversations match").
+/// A line on the sheet that says how it stands ("No conversations match").
 fn list_note(words: &'static str) -> Div {
-    div().px(px(18.0)).py(px(theme::space::S6)).child(ui::label(
-        words,
-        text::SIDE_NOTE,
-        theme::ink3(),
-    ))
+    div()
+        .pt(px(theme::space::S16))
+        .px(px(layout::SHEET_ROW_PAD))
+        .child(ui::label(words, text::SIDE_NOTE, theme::ink3()))
+}
+
+/// The name of a day over what last changed then; the first has no room
+/// over it.
+fn day_heading(words: String, first: bool) -> Div {
+    div()
+        .when(!first, |heading| heading.pt(px(layout::SHEET_DAY)))
+        .pb(px(theme::space::S8))
+        .px(px(layout::SHEET_ROW_PAD))
+        .child(ui::line(words, text::SIDE_NOTE, theme::ink3()))
+}
+
+/// A conversation as the list holds it: the folder it is in when that is
+/// not the open one, and when it last changed.
+struct Listed {
+    folder: Option<PathBuf>,
+    conversation: ConversationSummary,
+    when: Option<i64>,
 }
 
 impl SidebarView {
@@ -165,98 +209,72 @@ impl SidebarView {
         }
     }
 
-    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.searching = true;
-        self.search.update(cx, |field, cx| field.focus(window, cx));
-        cx.notify();
-    }
-
-    /// Esc in Search empties it, then gives way to the Search row.
+    /// Esc in Search empties it, then puts the sheet away.
     pub(super) fn search_escape(&mut self, cx: &mut Context<Self>) {
         if self.search.read(cx).text().is_empty() {
-            self.searching = false;
-            cx.emit(SidebarEvent::Done);
-            cx.notify();
+            cx.emit(SidebarEvent::Hide);
         } else {
             self.search.update(cx, |field, cx| field.clear(cx));
         }
     }
 
-    /// New conversation, and Search under it.
-    pub(super) fn top_rows(
-        &self,
-        new_chosen: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        div()
-            .px(px(theme::space::S8))
-            .pb(px(theme::space::S8))
-            .flex()
-            .flex_col()
-            .gap(px(theme::space::S2))
-            .child(
-                Self::keyed(div().id("new-conversation"), ITEM)
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space::S8))
-                    .h(px(theme::height::H32))
-                    .px(px(10.0))
-                    .rounded(px(theme::radius::CONTROL))
-                    .cursor_pointer()
-                    .when(new_chosen, |row| row.bg(theme::on()))
-                    .when(!new_chosen, |row| row.hover(|row| row.bg(theme::raised())))
-                    .child(Icon::Plus.view(16.0, theme::ink()))
-                    .child(ui::line("New conversation", text::SIDE, theme::ink()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.session.update(cx, |session, cx| {
-                            session.open_conversation(None);
-                            cx.notify();
-                        });
-                        cx.emit(SidebarEvent::Chosen);
-                    })),
-            )
-            .child(self.search_row(cx))
+    /// A new conversation in the open folder, as New over the list starts
+    /// one: the sheet goes away to it.
+    pub(super) fn new_conversation(&mut self, cx: &mut Context<Self>) {
+        self.session.update(cx, |session, cx| {
+            session.open_conversation(None);
+            cx.notify();
+        });
+        cx.emit(SidebarEvent::Chosen);
     }
 
-    fn search_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let shell = div()
-            .flex()
-            .items_center()
-            .gap(px(theme::space::S8))
-            .h(px(theme::height::H32))
-            .px(px(10.0))
-            .rounded(px(theme::radius::CONTROL));
-        if self.searching || !self.query.is_empty() {
-            shell
-                .bg(theme::raised())
-                .child(Icon::Search.view(16.0, theme::ink3()))
-                .child(div().flex_1().min_w_0().child(self.search.clone()))
-                .into_any_element()
-        } else {
-            Self::keyed(shell.id("search-conversations"), ITEM)
-                .cursor_pointer()
-                .hover(|row| row.bg(theme::raised()))
-                .child(Icon::Search.view(16.0, theme::ink()))
-                .child(ui::line("Search", text::SIDE, theme::ink()))
-                .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)))
-                .into_any_element()
-        }
+    /// How many of the open folder's conversations are archived.
+    pub(super) fn archived_count(&self, cx: &Context<Self>) -> usize {
+        let conversations = &self.session.read(cx).state.conversations;
+        conversations.iter().filter(|c| c.archived).count()
     }
 
-    /// The conversations' list under the open folder's name: the open ones
-    /// (the first few, unless the rest were asked for), a note when there
-    /// are none or none match, the other folders while nothing is searched,
-    /// and the archived ones folded at the end. It is drawn again as the age
-    /// in a tip turns over.
+    /// The list: the conversations of every folder the sheet lists, or of
+    /// the one it keeps to, the latest first, each under the name of the
+    /// day it last changed (the first few of a long list, unless the rest
+    /// were asked for); a note when there are none or none match. It is
+    /// drawn again as an age on a row turns over.
     pub(super) fn conversations(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let session = self.session.read(cx);
+        let project = session.project_name();
+        let current = session.project.clone();
+        let others = others_of(session);
+        let kept = self.kept_to(current.as_deref(), &others);
+        let listed_of = |folder: Option<&PathBuf>| match (&kept, folder) {
+            (None, _) => true,
+            (Some(kept), None) => current
+                .as_deref()
+                .is_some_and(|current| same_folder(current, kept)),
+            (Some(kept), Some(folder)) => same_folder(folder, kept),
+        };
         let chosen = session.conversation.clone();
-        let conversations = session.state.conversations.clone();
         let query = self.query.clone();
-        let (open, archived): (Vec<_>, Vec<_>) = conversations
-            .into_iter()
-            .filter(|conversation| matches(conversation.label(), &query))
-            .partition(|c| !c.archived);
+        let found = |conversation: &&ConversationSummary| {
+            matches(conversation.label(), &query) && (!conversation.archived || self.archived_open)
+        };
+        let listed_as = |folder: Option<&PathBuf>, conversation: &ConversationSummary| Listed {
+            folder: folder.cloned(),
+            when: parse_time(&conversation.updated),
+            conversation: conversation.clone(),
+        };
+        let mut listed: Vec<Listed> = Vec::new();
+        if listed_of(None) {
+            let open = session.state.conversations.iter().filter(found);
+            listed.extend(open.map(|conversation| listed_as(None, conversation)));
+        }
+        for folder in others.iter().filter(|folder| listed_of(Some(folder))) {
+            let read = self.read.get(folder).and_then(Option::as_ref);
+            let theirs = read.into_iter().flatten().filter(found);
+            listed.extend(theirs.map(|conversation| listed_as(Some(folder), conversation)));
+        }
+        // The latest first; one whose time cannot be read, last.
+        listed.sort_by_key(|item| std::cmp::Reverse(item.when.unwrap_or(i64::MIN)));
+
         let busy = session.state.work.busy();
         let working_in = session.state.work.conversation.clone();
         let open_conversation = session.state.open_conversation.clone();
@@ -276,83 +294,77 @@ impl SidebarView {
                 &settled,
             )
         };
+        let open_at = listed.iter().position(|item| {
+            item.folder.is_none() && chosen.as_deref() == Some(item.conversation.id.as_str())
+        });
+        let (count, more) = shown(listed.len(), !query.is_empty(), self.show_all, open_at);
         let now = now_seconds();
-        let archived_shown = archived.iter().filter(|_| self.archived_open);
-        self.follow_ages(open.iter().chain(archived_shown), now, cx);
+        let shown_ones = listed.iter().take(count);
+        self.follow_ages(shown_ones.map(|item| &item.conversation), now, cx);
 
-        let open_at = open
-            .iter()
-            .position(|conversation| chosen.as_deref() == Some(conversation.id.as_str()));
-        let (count, more) = shown(open.len(), !query.is_empty(), self.show_all, open_at);
-        let rows: Vec<_> = open
-            .iter()
-            .take(count)
-            .enumerate()
-            .map(|(index, conversation)| {
-                let state = state_of(conversation);
-                self.row(conversation, index, state, now, cx)
-                    .into_any_element()
-            })
-            .collect();
-        let archived_rows: Vec<_> = if self.archived_open {
-            archived
-                .iter()
-                .enumerate()
-                .map(|(index, conversation)| {
-                    let state = state_of(conversation);
-                    self.row(conversation, index, state, now, cx)
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(count + 8);
+        let mut day: Option<String> = None;
+        for (index, item) in listed.iter().take(count).enumerate() {
+            let words = item
+                .when
+                .map(|when| day_words(when, now, self.zone_offset))
+                .unwrap_or_else(|| "Earlier".to_owned());
+            if day.as_ref() != Some(&words) {
+                rows.push(day_heading(words.clone(), day.is_none()).into_any_element());
+                day = Some(words);
+            }
+            rows.push(match &item.folder {
+                None => {
+                    let state = state_of(&item.conversation);
+                    self.row(&item.conversation, index, state, now, &project, cx)
                         .into_any_element()
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let archived_count = archived.len();
-        let nothing_found = !query.is_empty() && open.is_empty() && archived.is_empty();
-        let other_rows = self.other_folders(&query, cx);
+                }
+                Some(folder) => {
+                    Self::folder_row(index, folder, &item.conversation, now, cx).into_any_element()
+                }
+            });
+        }
+        let nothing = listed.is_empty();
+        let column = div()
+            .w_full()
+            .max_w(px(layout::SHEET_COLUMN))
+            .px(px(layout::SHEET_MARGIN))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .children(rows)
+            .when_some(more, |column, more| column.child(Self::show_more(more, cx)))
+            .when(nothing && query.is_empty(), |column| {
+                column.child(list_note("What you say to Kerf stays here."))
+            })
+            .when(nothing && !query.is_empty(), |column| {
+                column.child(list_note("No conversations match"))
+            })
+            // Room under the last row.
+            .child(div().flex_none().h(px(layout::SHEET_MARGIN)));
         div()
             .id("conversations")
             .track_scroll(&self.list_scroll)
             .flex_1()
             .min_h_0()
-            .pt(px(theme::space::S4))
+            .w_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(theme::space::S2))
-            .children(rows)
-            .when_some(more, |list, more| list.child(Self::show_more(more, cx)))
-            .when(open.is_empty() && query.is_empty(), |list| {
-                list.child(list_note("What you say to Kerf stays here."))
-            })
-            .when(nothing_found, |list| {
-                list.child(list_note("No conversations match"))
-            })
-            .when(!other_rows.is_empty(), |list| {
-                list.child(
-                    div()
-                        .px(px(18.0))
-                        .pt(px(18.0))
-                        .pb(px(theme::space::S4))
-                        .child(ui::label("Other folders", text::META, theme::ink3())),
-                )
-                .children(other_rows)
-            })
-            .when(archived_count > 0, |list| {
-                list.child(self.archived_toggle(archived_count, cx))
-                    .children(archived_rows)
-            })
+            .items_center()
+            .child(column)
     }
 
-    /// The row after a long list's first few: pressed, the rest show, or
-    /// go again.
+    /// The line after a long list's first rows: pressed, the rest show,
+    /// or go again.
     fn show_more(more: More, cx: &Context<Self>) -> impl IntoElement + use<> {
         Self::keyed(div().id("show-more"), ITEM)
             .flex()
             .items_center()
-            .h(px(theme::height::H28))
-            .px(px(10.0))
-            .mx(px(theme::space::S8))
+            .self_start()
+            .h(px(theme::height::H32))
+            .px(px(layout::SHEET_ROW_PAD))
+            .mt(px(theme::space::S8))
             .rounded(px(theme::radius::CONTROL))
             .cursor_pointer()
             .hover(|row| row.bg(theme::raised()))
@@ -363,32 +375,28 @@ impl SidebarView {
             }))
     }
 
-    /// "Archived · N" at the list's end: pressed, the archived ones unfold,
-    /// or fold.
-    fn archived_toggle(&self, count: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// "Archived · N" over the list: pressed, the archived ones join it
+    /// (each says so in its line), or leave it.
+    pub(super) fn archived_toggle(
+        &self,
+        count: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let open = self.archived_open;
         Self::keyed(div().id("archived"), ITEM)
-            .mt(px(10.0))
-            .mx(px(theme::space::S8))
+            .flex_none()
             .px(px(10.0))
-            .h(px(28.0))
+            .h(px(theme::height::H32))
             .flex()
             .items_center()
-            .gap(px(theme::space::S6))
             .rounded(px(theme::radius::CONTROL))
             .cursor_pointer()
-            .hover(|row| row.bg(theme::raised()))
-            .child(
-                if self.archived_open {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                }
-                .view(12.0, theme::ink3()),
-            )
+            .when(open, |toggle| toggle.bg(theme::raised()))
+            .hover(|toggle| toggle.bg(theme::raised()))
             .child(ui::line(
                 format!("Archived · {count}"),
                 text::SIDE_NOTE,
-                theme::ink3(),
+                if open { theme::ink() } else { theme::ink3() },
             ))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.archived_open = !this.archived_open;

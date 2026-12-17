@@ -1,4 +1,4 @@
-//! The sidebar's own menus as they show and answer: a conversation's (its
+//! All work's own menus as they show and answer: a conversation's (its
 //! ⋯, a right-click, Shift+F10 or the Menu key), the open folder's, and
 //! another folder's. Each fades in rising into place and holds the keys:
 //! the arrows and a letter move in it, Enter or Space chooses, Esc or a

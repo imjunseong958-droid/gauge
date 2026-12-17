@@ -1,6 +1,6 @@
 //! Another project in place of this window: opened from a folder (asked
 //! about first when it is no project yet), New Project's launcher, File ▸
-//! Open Recent, another folder's conversation in the sidebar; and media
+//! Open Recent, another folder's conversation on All work; and media
 //! brought in from files chosen or from a folder that becomes a project.
 
 use super::asked::Confirm;

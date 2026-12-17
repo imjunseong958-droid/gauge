@@ -789,7 +789,7 @@ impl EditorState {
                     }
                 }
                 // Only the chosen conversation shows: another window's turns
-                // in other conversations change the sidebar's list, not this.
+                // in other conversations change All work's list, not this.
                 if self.chosen.as_deref() == Some(id.as_str()) {
                     let prev_len = self
                         .open_conversation

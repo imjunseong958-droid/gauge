@@ -1,10 +1,11 @@
 //! `kerf-editor [project] [kerfd]`: Industrial Kerf's editor.
 //!
 //! The project may also come as `KERF_PROJECT_DIR` and kerfd as `KERFD_BIN`.
-//! Without a project the editor opens on the one last worked on, else the
-//! launcher. `--serve-mcp --dir <project>` serves the project's MCP tools on
-//! stdio instead of opening a window (Claude Code is given the editor
-//! itself as its MCP server).
+//! Without a project the editor opens on the one last worked on, else on a
+//! new untitled one it makes itself: either way on the conversation, never
+//! on a question. `--serve-mcp --dir <project>` serves the project's MCP
+//! tools on stdio instead of opening a window (Claude Code is given the
+//! editor itself as its MCP server).
 //!
 //! For captures and test runs: `--quit-after-ms <ms>` quits after that
 //! long; `--settings-dir <dir>` keeps the settings in a folder of their
@@ -12,8 +13,9 @@
 //! the first window at that size rather than edge to edge (the windows
 //! after it open as they would); `--render-preview` renders the project's
 //! preview once it is open. A smoke run (one that quits on its own, or
-//! asks for `--screenshot`) opens no project it was not given; neither it
-//! nor a preview says anything on its own at launch. `--screenshot <file>`
+//! asks for `--screenshot`) opens no project it was not given, and neither
+//! it nor a preview makes one: with no project they show the launcher, and
+//! say nothing on their own at launch. `--screenshot <file>`
 //! writes a PNG of the first window as the run quits (after
 //! `--quit-after-ms`, else half a second, once the window has drawn): read
 //! back from the X server on X11, by `screencapture` on macOS; on Wayland
@@ -303,6 +305,9 @@ fn main() {
         app::set_window_size(window_size, cx);
         match link {
             Some(link) => app::follow(&link, kerfd.clone(), cx),
+            // With nothing to open, a project is made to start on; a smoke
+            // run or a preview makes nothing on the machine it runs on.
+            None if project.is_none() && !quiet => app::open_untitled(kerfd.clone(), cx),
             None => app::open(project, kerfd.clone(), cx),
         }
         if render_preview {

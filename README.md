@@ -54,7 +54,7 @@ scripts/dev-fast.sh run -p kerf-editor
 Launch editor, terminal agent, or project CLI:
 
 ```bash
-kerf                                   # open desktop editor (last project or launcher)
+kerf                                   # open desktop editor (last project, else a new untitled one)
 kerf --dir ./my-project clip.mp4       # import media and open project
 kerf --terminal --dir ./my-project -p "trim clip to 2s and add a title"
 kerf proposals | kerf accept <id> | kerf reject <id>

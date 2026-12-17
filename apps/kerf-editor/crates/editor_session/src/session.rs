@@ -20,7 +20,7 @@ use editor_state::prefs::{Prefs, Provider};
 use editor_state::store::{Change, EditorState};
 use editor_ui::theme::motion;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, RenderImage, Task, Window};
-use kerf_bridge::event::{AgentUpdate, Export, ExportStatus, PreviewStatus, RenderQuality};
+use kerf_bridge::event::{AgentUpdate, Export, ExportStatus, PreviewStatus};
 use kerf_bridge::{
     AgentSettings, ChatProvider, Command, CommandName, ConversationsRequest, Event, Focus,
     FocusScope,
@@ -174,9 +174,6 @@ pub struct Session {
     /// Where the pointer last sent the picture while it moves, and when
     /// that frame is asked for exactly ([`PointerSeek`]).
     pointer: Option<PointerSeek>,
-    /// What the toolbar's Export renders in one press, as its menu was
-    /// last left in this window: the master or a draft.
-    pub export_quality: editor_state::delivery::Quality,
     /// The open proposal the window's keys and menus act on: the pinned
     /// card's, set by the window (`ChatView::proposal_target`) before it
     /// asks what can run. None takes the newest pending one.
@@ -551,7 +548,6 @@ impl Session {
                 looping: false,
                 wrapped: false,
                 pointer: None,
-                export_quality: editor_state::delivery::Quality::default(),
                 pinned_proposal: None,
                 activity: ActivityLog::default(),
                 artwork,
@@ -744,7 +740,7 @@ impl Session {
                     if self.state.connection == editor_state::store::Connection::Connected =>
                 {
                     // The jobs kerfd has, this window's or another's, finished
-                    // ones among them (the toolbar's Export).
+                    // ones among them: what the toolbar says renders.
                     self.send(Command::RenderQueue);
                     let pass = self.prefs.effective_viewer_pass();
                     if pass != kerf_bridge::Pass::Picture {
@@ -1428,40 +1424,6 @@ impl Session {
                 .unwrap_or_else(|| path.display().to_string());
             self.activity.push("import", &format!("Importing {name}"));
         }
-    }
-
-    /// Queues a render of `quality` as
-    /// [`editor_state::delivery::export_request`] makes it: a master or a
-    /// review copy goes into deliveries/, as ⌘E and the toolbar's Export
-    /// send them. False when it was not sent.
-    pub fn export(&mut self, quality: RenderQuality) -> bool {
-        let name = match &quality {
-            RenderQuality::Master => "Master",
-            RenderQuality::Review => "Draft",
-            RenderQuality::Full => "Full render",
-            RenderQuality::Preview => "Preview",
-            other @ RenderQuality::Other(_) => other.as_str(),
-        }
-        .to_owned();
-        let command = editor_state::delivery::export_request(self.project.as_deref(), quality);
-        let sent = self.send(command);
-        if sent {
-            self.activity
-                .push("export", &format!("Export started ({name})"));
-        }
-        sent
-    }
-
-    /// Renders the master or a review copy into the project's deliveries/
-    /// (Finish, ⌘E): [`Session::export`].
-    pub fn deliver(&mut self, quality: RenderQuality) {
-        self.export(quality);
-    }
-
-    pub fn cancel_export(&mut self, job: &str) {
-        self.send(Command::ExportCancel {
-            job_id: job.to_owned(),
-        });
     }
 
     /// Opens a conversation kept beside the project; None starts a new one.
@@ -2214,19 +2176,6 @@ impl Session {
                 self.state.notify(&error, true);
                 false
             }
-        }
-    }
-
-    /// File ▸ Export…: the registry's `file.export` at the quality chosen
-    /// in Export's menu, as File ▸ Export… names it (`full` for Master,
-    /// `preview` for Draft), rendered where kerfd puts it. The toolbar's
-    /// Export renders into deliveries/ instead ([`Session::export`]).
-    /// The workspace calls it for `file.export`.
-    pub fn export_file(&mut self) {
-        let quality = self.export_quality;
-        if self.request_command("file.export", json!({"quality": quality.file_wire()})) {
-            self.activity
-                .push("export", &format!("Export started ({})", quality.name()));
         }
     }
 

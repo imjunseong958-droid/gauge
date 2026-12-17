@@ -5,18 +5,18 @@ use kerf_bridge::{Focus, FocusScope};
 use kerf_editor::changes::{clip_changes, signed_frames, ClipChange};
 use kerf_editor::chat::{
     access_reason, card_picture_size, card_turns, change_rows, clock_time, colour_change,
-    cut_frames, describe_script_line, effect_label, file_rows, finishing, join_queued,
-    length_badge, media_stem, model_choices, model_label, next_permissions, permission_look,
-    permission_words, pin_order, previewing, recent_conversations, refusal, request_before,
-    rim_point, say_permissions, script_seconds, script_summary, script_words, settled_age,
-    settled_age_changes, settled_words, shown_frame, signed_seconds, spans, strays_note,
-    strip_plate, timecode_position, timecode_seconds, try_asking, work_clock, work_length,
-    worked_headline, world_rows, ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER,
-    CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
+    cut_frames, describe_script_line, effect_label, file_meta, file_name, file_path, file_rows,
+    file_size, finishing, is_video, join_queued, length_badge, media_stem, model_choices,
+    model_label, next_permissions, permission_look, permission_words, pin_order, previewing,
+    refusal, request_before, rim_point, say_permissions, script_seconds, script_summary,
+    script_words, settled_age, settled_age_changes, settled_words, shown_frame, signed_seconds,
+    spans, strays_note, strip_plate, timecode_position, timecode_seconds, work_clock, work_length,
+    worked_headline, world_rows, FileFacts, ProposalBook, Queued, Span, CARD_DONE,
+    CARD_MARKS_AFTER, CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
 };
 use kerf_editor::model::{
-    timecode, ConversationSummary, Proposal, ProposalFreshness, ProposalStatus, Snapshot,
-    SnapshotShow, Speaker, Timeline, TimelineShow, Turn,
+    timecode, Proposal, ProposalFreshness, ProposalStatus, Snapshot, SnapshotShow, Speaker,
+    Timeline, TimelineShow, Turn,
 };
 use kerf_editor::palette::unavailable;
 use kerf_editor::prefs::{Permissions, Provider};
@@ -315,6 +315,67 @@ fn a_finished_turn_says_how_long_it_worked_and_its_steps() {
 }
 
 #[test]
+fn a_file_kerf_made_says_its_name_where_it_is_and_how_large() {
+    // As the conversation keeps it: from the project's folder, or a place of its own.
+    let file = "deliveries/Night market_master.mov";
+    assert_eq!(file_name(file), "Night market_master.mov");
+    assert_eq!(
+        file_meta(file, FileFacts::There(148_200_000)),
+        "deliveries · 148 MB"
+    );
+    // Until it is read it says where, and once gone it says so and nothing else.
+    assert_eq!(file_meta(file, FileFacts::Reading), "deliveries");
+    assert_eq!(file_meta(file, FileFacts::Gone), "Moved or deleted");
+    // One beside the project file has no folder to name.
+    assert_eq!(file_meta("Cut.srt", FileFacts::There(640)), "640 bytes");
+    let project = std::path::Path::new("/work/Night market");
+    assert_eq!(
+        file_path(project, file),
+        project.join("deliveries").join("Night market_master.mov")
+    );
+    let elsewhere = if cfg!(windows) {
+        r"D:\Out\Cut.mov"
+    } else {
+        "/Volumes/Out/Cut.mov"
+    };
+    assert_eq!(
+        file_path(project, elsewhere),
+        std::path::PathBuf::from(elsewhere)
+    );
+    assert_eq!(
+        file_meta(elsewhere, FileFacts::There(2_400_000_000)),
+        "Out · 2.4 GB"
+    );
+    // What plays has the film; a timeline or captions have the hand-off's arrow.
+    assert!(is_video("deliveries/Cut_review.mp4") && is_video("Cut.MOV"));
+    assert!(
+        !is_video("deliveries/Cut.srt") && !is_video("deliveries/Cut.otio") && !is_video("Cut")
+    );
+}
+
+proptest! {
+    /// A size is said in the unit that keeps it under a thousand, in whole numbers until
+    /// gigabytes: a larger file never reads as a smaller one's unit.
+    #[test]
+    fn a_files_size_is_said_in_the_unit_that_fits_it(bytes in 0u64..40_000_000_000) {
+        let said = file_size(bytes);
+        let (number, unit) = said.split_once(' ').unwrap();
+        let number: f64 = number.parse().unwrap();
+        let unit_bytes = match unit {
+            "bytes" => 1.0,
+            "KB" => 1e3,
+            "MB" => 1e6,
+            "GB" => 1e9,
+            other => panic!("{other}"),
+        };
+        // What it says is the size, to within what its rounding leaves out.
+        let off = (number * unit_bytes - bytes as f64).abs();
+        prop_assert!(off <= unit_bytes * if unit == "GB" { 0.05 } else { 0.5 } + 1e-6, "{said} for {bytes}");
+        prop_assert!(number <= 1000.0 || unit == "GB", "{said} for {bytes}");
+    }
+}
+
+#[test]
 fn ask_again_sends_the_request_the_answer_was_to() {
     let turn = |kind: Speaker, text: &str| Turn {
         kind: kind.wire().into(),
@@ -603,34 +664,6 @@ fn a_proposal_from_outside_says_who_made_it() {
         strays_note(&[proposal(json!("Kerf")), proposal(json!("Kerf"))]),
         "2 proposals made outside this conversation."
     );
-}
-
-#[test]
-fn a_new_conversation_offers_the_latest_others_or_things_to_ask() {
-    let summary = |id: &str, updated: &str, archived: bool| ConversationSummary {
-        id: id.into(),
-        title: id.to_uppercase(),
-        updated: updated.into(),
-        archived,
-        ..ConversationSummary::default()
-    };
-    let all = [
-        summary("a", "2026-01-01", false),
-        summary("b", "2026-03-01", false),
-        summary("c", "2026-02-01", true),
-        summary("d", "2026-04-01", false),
-        summary("e", "2026-05-01", false),
-    ];
-    let recent: Vec<&str> = recent_conversations(&all, Some("e"), 3)
-        .into_iter()
-        .map(|summary| summary.id.as_str())
-        .collect();
-    assert_eq!(recent, ["d", "b", "a"]);
-    assert_eq!(
-        try_asking(&["Tighten".into(), " ".into()]),
-        [kerf_editor::store::NextStep::from("Tighten")]
-    );
-    assert_eq!(try_asking(&[]).len(), 3);
 }
 
 #[test]

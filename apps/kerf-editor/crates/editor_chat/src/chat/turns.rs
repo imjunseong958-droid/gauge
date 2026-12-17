@@ -1,8 +1,8 @@
 //! The conversation's turns: your request, set off on the right with the
 //! playhead time it was asked at; Kerf's answer with how long it worked
-//! ("Worked for …", which unfolds its steps), the card of what it proposed
-//! and the cards of what it asked to have made; and under each, Copy, or
-//! Ask again where it failed or was stopped.
+//! ("Worked for …", which unfolds its steps), the card of what it proposed,
+//! the cards of what it asked to have made and the files it made for you to
+//! take; and under each, Copy, or Ask again where it failed or was stopped.
 
 use super::working::{step_icon, thought_headline};
 use super::ChatView;
@@ -163,6 +163,10 @@ impl ChatView {
                     } else {
                         column = column.child(self.proposal_named(proposal, named));
                     }
+                }
+                // What it made for you to take, under what it said of it.
+                for (at, file) in turn.files.iter().enumerate() {
+                    column = column.child(self.file_row(&turn.id, at, file, cx));
                 }
                 let again = troubled
                     .then(|| request_before(turns, index))

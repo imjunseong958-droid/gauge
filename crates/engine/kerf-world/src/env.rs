@@ -39,6 +39,7 @@ use serde_json::{Map, Value};
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::sim_graph::{
     substep_flicks, Continua, CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec,
+    LoopConstraintSpec,
 };
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
@@ -302,6 +303,12 @@ pub struct EnvSpec {
     /// Optional 3D acoustic emitters (e.g. off-camera alarms, speakers, machines behind walls).
     #[serde(default)]
     pub acoustic_emitters: Vec<EnvAcousticEmitterSpec>,
+    /// Enable $C^1$-smooth analytical parabolic hydroelastic contact on articulated links.
+    #[serde(default)]
+    pub use_hydroelastic: bool,
+    /// Optional bilateral closed-loop KKT kinematic constraints (4-bar linkages, parallel grippers).
+    #[serde(default)]
+    pub loop_constraints: Vec<LoopConstraintSpec>,
 }
 
 fn default_foley_material() -> String {
@@ -809,6 +816,7 @@ impl SimEnv {
             base_skeleton.clone(),
             ArticulationConfig {
                 gravity: spec.gravity,
+                use_hydroelastic: spec.use_hydroelastic,
                 ..ArticulationConfig::default()
             },
         );
@@ -909,9 +917,13 @@ impl SimEnv {
             skel,
             ArticulationConfig {
                 gravity: self.spec.gravity,
+                use_hydroelastic: self.spec.use_hydroelastic,
                 ..ArticulationConfig::default()
             },
         );
+        for &lc in &self.spec.loop_constraints {
+            self.articulation.add_loop_constraint(lc.to_sim());
+        }
         self.articulation.base_pose = self.spec.base_pose;
         for i in 0..self.articulation.q.len() {
             let base_q = self.spec.initial_q.get(i).copied().unwrap_or(0.0);
@@ -3005,7 +3017,32 @@ mod tests {
             field_wrangle: None,
             field_params: [0.0; 8],
             acoustic_emitters: Vec::new(),
+            use_hydroelastic: false,
+            loop_constraints: Vec::new(),
         }
+    }
+
+    #[test]
+    fn sim_env_hydroelastic_and_closed_loop_kkt_integration() {
+        let mut spec = sample_env_spec();
+        spec.use_hydroelastic = true;
+        spec.loop_constraints = vec![LoopConstraintSpec::Ball {
+            link_a: 1,
+            local_a: [0.0, 0.0, 0.0],
+            link_b: None,
+            local_b: [0.0, 0.2, 0.0],
+            compliance: 0.0,
+        }];
+        let mut env = SimEnv::new(spec).expect("build hydroelastic KKT SimEnv");
+        let obs0 = env.reset(11, None).expect("reset hydroelastic KKT env");
+        assert!(env.articulation.config.use_hydroelastic);
+        assert_eq!(env.articulation.loop_constraints.len(), 1);
+        assert!(obs0.q.iter().all(|v| v.is_finite()));
+        let step_out = env
+            .step(&EnvAction { values: vec![0.25] })
+            .expect("step hydroelastic KKT env");
+        assert!(step_out.obs.q.iter().all(|v| v.is_finite()));
+        assert!(step_out.obs.qd.iter().all(|v| v.is_finite()));
     }
 
     #[test]

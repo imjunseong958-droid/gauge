@@ -39,12 +39,18 @@ use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
 use kerf_sim::world::{Collider, RigidBody};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{sim_gpu_backend, PointWrangleRequest, VbdSurfaceRequest};
+use crate::backend::{
+    build_cloth_optimizer_from_kmdl, check_fluid_budget, sim_gpu_backend, AvbdSurfaceConfig,
+    PointWrangleRequest, VbdSurfaceRequest,
+};
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
 
 mod coupled;
 pub(crate) use coupled::Continua;
+pub use coupled::{
+    CoupledClothSpec, CoupledRodSpec, FluidAdvectionSpec, FluidTurbulenceSpec, LoopConstraintSpec,
+};
 
 /// The flicks one of a frame's `substeps` takes at `fps`: the whole number of them nearest to
 /// it, and never none. Every solver that steps on the flick grid, and an environment's coupled
@@ -407,12 +413,18 @@ pub enum SimSolverSpec {
         /// (`vbd.wgsl`) with transparent fallback to CPU IPC when unavailable.
         #[serde(default)]
         use_gpu_vbd: bool,
+        #[serde(default)]
+        use_avbd: bool,
+        #[serde(default)]
+        use_planar_dat: bool,
+        #[serde(default)]
+        kmdl_path: Option<PathBuf>,
         #[serde(default = "default_vbd_iters")]
         vbd_iterations: u32,
     },
-    /// Eulerian 3D MAC staggered-grid Pyro/Smoke fluid solver with MacCormack advection,
-    /// Vorticity Confinement, Red–Black SOR Hodge–Helmholtz projection, sparse $8^3$ pruning,
-    /// `UsdVolVolume` export, and optional analytical RTE ACEScg multi-AOV EXR plate render.
+    /// Eulerian 3D MAC staggered-grid Pyro/Smoke fluid solver with MacCormack / Covector Flow-Map
+    /// advection, Vorticity Confinement / Wave-Packet SGS, Red–Black SOR / MG Hodge–Helmholtz
+    /// projection, sparse $8^3$ pruning, `UsdVolVolume` export, and optional EXR plate render.
     SmokeFluid {
         #[serde(default = "default_fluid_dims")]
         dims: [usize; 3],
@@ -451,6 +463,12 @@ pub enum SimSolverSpec {
         /// Optional uniform parameters `p0..p7` passed to `field_wrangle`.
         #[serde(default)]
         field_params: [f32; 8],
+        #[serde(default)]
+        advection: FluidAdvectionSpec,
+        #[serde(default)]
+        turbulence: FluidTurbulenceSpec,
+        #[serde(default)]
+        max_vram_bytes: Option<u64>,
     },
     /// Unified MLS-MPM / APIC continuum solver (Liquid, Neo-Hookean elastic, or Snow/Granular)
     /// seeded from any procedural `GeoGraphSpec`, reconstructing watertight Surface Nets `.usda`
@@ -735,51 +753,10 @@ pub struct CoupledFluidSpec {
     pub buoyancy_beta: f32,
     #[serde(default)]
     pub emitters: Vec<FluidEmitterSpec>,
-}
-
-/// Deformable DEC soft-surface / cloth substrate participating in [`SimSolverSpec::Coupled`]
-/// and [`crate::env::EnvSpec`].
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CoupledClothSpec {
-    pub graph: GeoGraphSpec,
-    #[serde(default = "default_stretch")]
-    pub stretch_stiffness: f64,
-    #[serde(default = "default_bend")]
-    pub bending_stiffness: f64,
-    #[serde(default = "default_cloth_area_density")]
-    pub area_density: f64,
-    #[serde(default = "default_cloth_linear_damping")]
-    pub linear_damping: f64,
     #[serde(default)]
-    pub pinned_vertices: Vec<usize>,
-    #[serde(default = "default_cloth_contact_margin")]
-    pub contact_margin: f64,
-}
-
-fn default_cloth_area_density() -> f64 {
-    1.0
-}
-
-fn default_cloth_linear_damping() -> f64 {
-    0.02
-}
-
-fn default_cloth_contact_margin() -> f64 {
-    0.015
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CoupledRodSpec {
-    #[serde(default = "default_rod_start")]
-    pub start: [f64; 3],
-    #[serde(default = "default_rod_end")]
-    pub end: [f64; 3],
-    #[serde(default = "default_rod_segments")]
-    pub segments: usize,
-    #[serde(default = "default_rod_radius")]
-    pub radius: f64,
+    pub advection: FluidAdvectionSpec,
     #[serde(default)]
-    pub pinned_nodes: Vec<usize>,
+    pub turbulence: FluidTurbulenceSpec,
 }
 
 fn default_pd_kp() -> f64 {
@@ -1277,6 +1254,9 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             pinned_vertices,
             obstacles,
             use_gpu_vbd,
+            use_avbd,
+            use_planar_dat,
+            kmdl_path,
             vbd_iterations,
         } => {
             let frames = (*frames).max(1);
@@ -1327,6 +1307,14 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 ccd_eta: 0.8,
             };
             let registry = kerf_oracle::global_oracle_registry();
+            let cloth_opt = build_cloth_optimizer_from_kmdl(
+                base_dir,
+                kmdl_path.as_deref(),
+                *use_planar_dat,
+                &spec,
+                &obs,
+                Arc::clone(&registry.physics),
+            )?;
             let opt_cfg = OptimizeConfig {
                 max_iters: 60,
                 grad_tol: 1e-4,
@@ -1373,7 +1361,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             {
                 *dst = src;
             }
-            let vbd_eligible = *use_gpu_vbd
+            let vbd_eligible = (*use_gpu_vbd || *use_avbd)
+                && kmdl_path.is_none()
                 && !*enable_self_collision
                 && plane_obs.len() == obs.len()
                 && plane_obs.len() <= 4
@@ -1390,13 +1379,17 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
 
             let mut max_speed = 0.0f64;
             let mut gpu_accelerated = false;
+            let avbd_cfg = AvbdSurfaceConfig::default();
             for _frame in 0..frames {
                 for _sub in 0..substeps {
                     if vbd_eligible
                         && let Some(backend) = sim_gpu_backend()
-                        && backend
-                            .step_surface_vbd(&spec, &mut state, &vbd_req)
-                            .is_some()
+                        && if *use_avbd {
+                            backend.step_surface_avbd(&spec, &mut state, &vbd_req, &avbd_cfg)
+                        } else {
+                            backend.step_surface_vbd(&spec, &mut state, &vbd_req)
+                        }
+                        .is_some()
                     {
                         gpu_accelerated = true;
                         continue;
@@ -1407,7 +1400,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         dt,
                         &obs,
                         ipc_cfg,
-                        registry.physics.as_ref(),
+                        cloth_opt.as_ref(),
                         &opt_cfg,
                         &ctx,
                     )
@@ -1508,7 +1501,11 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             render,
             field_wrangle,
             field_params,
+            advection,
+            turbulence,
+            max_vram_bytes,
         } => {
+            check_fluid_budget(*dims, *max_vram_bytes)?;
             let frames = (*frames).max(1);
             let fps = if fps.is_finite() && *fps > 0.0 {
                 *fps
@@ -1531,6 +1528,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 density_dissipation: *density_dissipation,
                 temperature_cooling: *temperature_cooling,
                 open_top: *open_top,
+                advection_scheme: advection.to_sim(),
+                turbulence_model: turbulence.to_sim(),
                 ..FluidConfig::default()
             };
             let mut grid = FluidGrid::new(cfg).map_err(EngineError::msg)?;
@@ -2919,6 +2918,96 @@ mod tests {
         assert!(
             phs_usda.contains("phs_usd"),
             "missing PHS surface mesh prim"
+        );
+    }
+
+    #[test]
+    fn phase5_smoke_fluid_covector_wave_packet_sgs_and_budget_guard() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "sota_plume",
+            "solver": "smoke_fluid",
+            "dims": [16, 16, 16],
+            "voxel_size": 0.1,
+            "origin": [-0.8, 0.0, -0.8],
+            "frames": 3,
+            "fps": 24.0,
+            "substeps": 1,
+            "advection": { "kind": "covector_flow_map", "reinit_interval": 2 },
+            "turbulence": { "kind": "wave_packet_sgs", "strength": 0.18, "viscosity": 0.0002 },
+            "emitters": [
+                { "center": [0.0, 0.3, 0.0], "radius": 0.25, "density_rate": 2.0, "temperature": 900.0 }
+            ]
+        }))
+        .expect("deserialize sota smoke_fluid request");
+        let rep = run_sim_request(&req, tmp.path()).expect("run sota smoke_fluid");
+        assert!(rep.max_speed.is_finite() && rep.max_speed > 0.0);
+        assert!(rep.active_volume_blocks.unwrap_or(0) > 0);
+
+        // Pre-flight ComputeBudget guard must reject an OOM-sized grid BEFORE allocating memory.
+        let oom_req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "oom_plume",
+            "solver": "smoke_fluid",
+            "dims": [512, 512, 512],
+            "max_vram_bytes": 67_108_864
+        }))
+        .expect("deserialize oom fluid request");
+        let err = run_sim_request(&oom_req, tmp.path())
+            .expect_err("512^3 grid must be rejected pre-flight under 64 MB budget")
+            .to_string();
+        assert!(
+            err.contains("BudgetVramExceeded") && err.contains("fix:"),
+            "expected structured preflight rejection with fix, got: {err}"
+        );
+    }
+
+    #[test]
+    fn phase5_ipc_cloth_kmdl_nedo_hot_swap_and_planar_dat() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cap = kerf_oracle::build_nedo_gnn_capsule(
+            "kerf.e2e.nedo_h16",
+            16,
+            kerf_oracle::NedoGnnHyper::default(),
+            0.02,
+            77,
+        )
+        .expect("build test nedo capsule");
+        let kmdl_bytes = cap.to_bytes().expect("serialize kmdl");
+        let kmdl_file = tmp.path().join("nedo_h16.kmdl");
+        std::fs::write(&kmdl_file, kmdl_bytes).expect("write kmdl");
+
+        let req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "nedo_cloth",
+            "solver": "ipc_cloth",
+            "graph": {
+                "nodes": [
+                    { "id": "g", "op": "seed_grid", "width": 0.5, "depth": 0.5, "rows": 2, "cols": 2 },
+                    { "id": "t", "op": "transform", "input": "g", "translate": [0.0, 0.08, 0.0] }
+                ],
+                "output": "t"
+            },
+            "frames": 2,
+            "fps": 24.0,
+            "substeps": 1,
+            "stretch_stiffness": 150.0,
+            "bending_stiffness": 0.0,
+            "pinned_vertices": [0, 2],
+            "use_planar_dat": true,
+            "kmdl_path": "nedo_h16.kmdl",
+            "obstacles": [
+                { "kind": "plane", "point": [0.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0] }
+            ]
+        }))
+        .expect("deserialize nedo cloth request");
+        let rep = run_sim_request(&req, tmp.path()).expect("run nedo + planar_dat cloth");
+        assert!(
+            rep.min_y > 0.0,
+            "expected 0 ground penetrations with NeDO + Planar-DAT, min_y={}",
+            rep.min_y
+        );
+        assert!(
+            rep.min_obstacle_clearance.unwrap_or(-1.0) > 0.0,
+            "expected positive obstacle clearance"
         );
     }
 }

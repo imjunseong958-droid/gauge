@@ -334,3 +334,110 @@ fn nedo_gnn_decode(@builtin(global_invocation_id) gid: vec3<u32>) {
     output_buf[base + 1u] = dv.y;
     output_buf[base + 2u] = dv.z;
 }
+
+// ============================================================================
+// Level-B Declarative OpGraph Kernels (multi-layer SSA execution in one submit)
+// ============================================================================
+
+// `output_buf[i] = input_a[i] + u.params.x * rhs[i]` (`u.dims.w != 0` => rhs == input_a).
+@compute @workgroup_size(64)
+fn opgraph_residual_add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if idx >= u.offsets.w {
+        return;
+    }
+    let a = input_a[idx];
+    let b = select(scratch[idx], a, u.dims.w != 0u);
+    output_buf[idx] = a + u.params.x * b;
+}
+
+// `output_buf[i] = input_a[i] * rhs[i]` (`u.dims.w != 0` => rhs == input_a).
+@compute @workgroup_size(64)
+fn opgraph_elem_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if idx >= u.offsets.w {
+        return;
+    }
+    let a = input_a[idx];
+    let b = select(scratch[idx], a, u.dims.w != 0u);
+    output_buf[idx] = a * b;
+}
+
+// `output_buf[i] = u.params.x * input_a[i] + u.params.y`.
+@compute @workgroup_size(64)
+fn opgraph_scale_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if idx >= u.offsets.w {
+        return;
+    }
+    output_buf[idx] = u.params.x * input_a[idx] + u.params.y;
+}
+
+// Per-row LayerNorm over trailing width `d = u.shape.y` (`rows = u.shape.x`),
+// with optional `gamma` (`offsets.z & 1`, offset `offsets.x`) and `beta` (`offsets.z & 2`,
+// offset `offsets.y`) read directly from the VRAM-resident .kmdl weight slab.
+@compute @workgroup_size(64)
+fn opgraph_layer_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    let rows = u.shape.x;
+    let d = u.shape.y;
+    if row >= rows || d == 0u {
+        return;
+    }
+    let base = row * d;
+    let inv_d = 1.0 / f32(d);
+    var sum = 0.0;
+    for (var i = 0u; i < d; i = i + 1u) {
+        sum += input_a[base + i];
+    }
+    let mean = sum * inv_d;
+    var var_acc = 0.0;
+    for (var i = 0u; i < d; i = i + 1u) {
+        let diff = input_a[base + i] - mean;
+        var_acc += diff * diff;
+    }
+    let inv_std = 1.0 / sqrt(var_acc * inv_d + u.params.x);
+    let has_gamma = (u.offsets.z & 1u) != 0u;
+    let has_beta = (u.offsets.z & 2u) != 0u;
+    let g_off = u.offsets.x;
+    let b_off = u.offsets.y;
+    for (var i = 0u; i < d; i = i + 1u) {
+        var val = (input_a[base + i] - mean) * inv_std;
+        if has_gamma {
+            val = val * weights_slab[g_off + i];
+        }
+        if has_beta {
+            val = val + weights_slab[b_off + i];
+        }
+        output_buf[base + i] = val;
+    }
+}
+
+// Single-pass 7-point 3D stencil `output_buf = wc * x + wf * sum_6nbr(x)`.
+@compute @workgroup_size(64)
+fn opgraph_stencil_3d_7pt(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = gid.x;
+    if id >= u.offsets.w {
+        return;
+    }
+    let nx = u.dims.x;
+    let ny = u.dims.y;
+    let nz = u.dims.z;
+    let slab = nx * ny;
+    let k = id / slab;
+    let rem = id - k * slab;
+    let j = rem / nx;
+    let i = rem - j * nx;
+    let w_off = u.offsets.x;
+    let wc = weights_slab[w_off];
+    let wf = weights_slab[w_off + 1u];
+    var nbr = 0.0;
+    if i > 0u { nbr += input_a[id - 1u]; }
+    if i + 1u < nx { nbr += input_a[id + 1u]; }
+    if j > 0u { nbr += input_a[id - nx]; }
+    if j + 1u < ny { nbr += input_a[id + nx]; }
+    if k > 0u { nbr += input_a[id - slab]; }
+    if k + 1u < nz { nbr += input_a[id + slab]; }
+    output_buf[id] = wc * input_a[id] + wf * nbr;
+}
+

@@ -26,6 +26,17 @@ pub struct StructuralEquilibriumReport {
     pub max_stress_ratio: f64,
     /// Total PCG iterations spent across all grounded clusters.
     pub pcg_iterations: usize,
+    /// Number of grounded components whose solve did not finish. Their stresses are unknown, so
+    /// none of their pieces is locked and none of their bonds is judged.
+    pub unresolved_clusters: usize,
+}
+
+/// Iterations a cluster of `m` pieces may take.
+///
+/// A bar `m` pieces long needs about `0.04 m^2`: its condition number grows as the fourth power
+/// of its length. The second bound is on time, near two seconds for one cluster.
+fn max_pcg_iterations(m: usize) -> usize {
+    (400 + m * m / 4).min(40_000_000 / m.max(1))
 }
 
 #[inline]
@@ -266,7 +277,8 @@ pub(super) fn connected_components(n_pieces: usize, bonds: &[GlueBond]) -> Vec<V
 ///
 /// Updates `static_cluster_locked` (`true` for pieces belonging to a structurally stable grounded
 /// cluster that should hold exact rest poses with zero self-weight sag) and breaks any overloaded
-/// bonds (appending deterministic [`BreakEvent`]s).
+/// bonds (appending deterministic [`BreakEvent`]s). A cluster whose solve does not finish is left
+/// to the glue constraints of the step: stresses read off too early are far too small.
 pub(super) fn solve_static_equilibrium(
     time: Time,
     config: &FractureSimConfig,
@@ -299,6 +311,7 @@ pub(super) fn solve_static_equilibrium(
         static_cluster_locked.fill(false);
         report.grounded_clusters = 0;
         report.max_stress_ratio = 0.0;
+        report.unresolved_clusters = 0;
 
         for comp in comps {
             // Only analyze clusters where all pieces are currently quasi-static (no active motion).
@@ -497,7 +510,8 @@ pub(super) fn solve_static_equilibrium(
             let mut p_dir = vec![[0.0f64; 6]; m];
             let mut ap = vec![[0.0f64; 6]; m];
 
-            if rhs_norm2 > 1e-24 {
+            let mut solved = rhs_norm2 <= 1e-24;
+            if !solved {
                 for li in 0..m {
                     z[li] = if pinned[li] {
                         [0.0; 6]
@@ -511,10 +525,9 @@ pub(super) fn solve_static_equilibrium(
                     .zip(z.iter())
                     .map(|(a, b)| (0..6).map(|k| a[k] * b[k]).sum::<f64>())
                     .sum();
-                let max_iters = (m * 12).clamp(64, 400);
                 let tol2 = 1e-10 * rhs_norm2;
 
-                for _ in 0..max_iters {
+                for _ in 0..max_pcg_iterations(m) {
                     report.pcg_iterations += 1;
                     matvec(&p_dir, &mut ap);
                     let pap: f64 = p_dir
@@ -538,6 +551,7 @@ pub(super) fn solve_static_equilibrium(
                         }
                     }
                     if r_norm2 <= tol2 {
+                        solved = true;
                         break;
                     }
                     let mut rz_new = 0.0;
@@ -561,6 +575,11 @@ pub(super) fn solve_static_equilibrium(
                     }
                     rz = rz_new;
                 }
+            }
+
+            if !solved {
+                report.unresolved_clusters += 1;
+                continue;
             }
 
             // Evaluate Mohr-Coulomb / Drucker-Prager combined bond stress ratios.

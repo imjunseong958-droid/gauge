@@ -988,6 +988,87 @@ mod tests {
         );
     }
 
+    /// `n` glued cubes in a row that only the first, pinned one holds up. Returns the world and the
+    /// stress at the wall, which statics alone gives exactly whatever the stiffness.
+    fn bracket(n: usize, glue_strength: f64) -> (FractureWorld, f64) {
+        let (side, density) = (0.2, 2400.0);
+        let mass = density * side * side * side;
+        let inv_inertia = 6.0 / (mass * side * side);
+        let half = side / 2.0;
+        let pieces = (0..n)
+            .map(|k| FracturePiece {
+                piece_id: k as i64,
+                pose: Se3::from_translation([k as f64 * side, 50.0, 0.0]),
+                vel: [0.0; 3],
+                omega: [0.0; 3],
+                mass,
+                inv_mass: if k == 0 { 0.0 } else { 1.0 / mass },
+                inv_inertia_local: [if k == 0 { 0.0 } else { inv_inertia }; 3],
+                bounding_radius: side,
+                local_vertices: vec![[-half; 3], [half; 3]],
+            })
+            .collect();
+        let config = FractureSimConfig {
+            density,
+            glue_strength,
+            ..Default::default()
+        };
+        let area = side * side;
+        let bonds = (1..n)
+            .map(|k| GlueBond {
+                body_a: k - 1,
+                body_b: k,
+                piece_a: k as i64 - 1,
+                piece_b: k as i64,
+                local_anchor_a: [half, 0.0, 0.0],
+                local_anchor_b: [-half, 0.0, 0.0],
+                rest_rel_rot: Quat::IDENTITY,
+                contact_area: area,
+                break_impulse: glue_strength * area,
+                intact: true,
+            })
+            .collect();
+        let hanging = (n - 1) as f64;
+        let shear = hanging * mass * -config.gravity[1];
+        let moment = shear * hanging * half;
+        let radius = (area / std::f64::consts::PI).sqrt();
+        let stress = shear / area + 4.0 * moment / (area * radius);
+        (FractureWorld::from_parts(config, pieces, bonds), stress)
+    }
+
+    #[test]
+    fn long_bracket_carries_its_whole_weight_to_the_wall() {
+        for n in [5, 60, 200, 400] {
+            let (_, stress) = bracket(n, 1.0);
+            let dt = DEFAULT_STEP_FLICKS as f64 / FLICKS_PER_SECOND as f64;
+
+            // Glue twice as strong as needed: it holds, and says it is half used.
+            let (mut world, _) = bracket(n, 2.0 * stress * dt);
+            let report = world.solve_static_equilibrium();
+            assert!(
+                (report.max_stress_ratio - 0.5).abs() < 1e-3,
+                "{n} blocks: the wall carries half of what its glue can, got {report:?}"
+            );
+            assert_eq!(report.locked_pieces, n, "{n} blocks: {report:?}");
+
+            // Glue half as strong as needed: it breaks at the wall.
+            let (mut world, _) = bracket(n, 0.5 * stress * dt);
+            let report = world.solve_static_equilibrium();
+            assert!(report.bonds_broken > 0, "{n} blocks: {report:?}");
+            assert!(!world.bonds[0].intact, "{n} blocks: {report:?}");
+        }
+    }
+
+    #[test]
+    fn cluster_whose_stresses_cannot_be_solved_is_not_called_stable() {
+        let (mut world, _) = bracket(5, 1.0);
+        world.config.youngs_modulus = f64::MAX;
+        let report = world.solve_static_equilibrium();
+        assert_eq!(report.unresolved_clusters, 1, "{report:?}");
+        assert_eq!(report.locked_pieces, 0, "{report:?}");
+        assert_eq!(report.bonds_broken, 0, "{report:?}");
+    }
+
     #[test]
     fn runtime_impact_fracture_conserves_mass_and_splits_shard() {
         let cube = seed_box([1.0, 1.0, 1.0], [1, 1, 1]).unwrap();

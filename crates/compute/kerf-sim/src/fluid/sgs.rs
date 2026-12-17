@@ -694,3 +694,146 @@ pub fn compute_stability_metrics(
         cfl_bkm: max_vorticity.max(max_vel_grad) * dt,
     }
 }
+
+impl super::FluidGrid {
+    /// Pushes the flow around the vortices it has, which the grid would otherwise smooth out.
+    pub(super) fn apply_vorticity_confinement(&mut self, dt: f32, eps: f32) {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let h = self.cfg.voxel_size;
+        let inv_2h = 0.5 / h;
+        let u = &self.u;
+        let v = &self.v;
+        let w = &self.w;
+        let slab = nx * ny;
+
+        self.curl_x
+            .par_chunks_mut(slab)
+            .zip(self.curl_y.par_chunks_mut(slab))
+            .zip(self.curl_z.par_chunks_mut(slab))
+            .zip(self.curl_mag.par_chunks_mut(slab))
+            .enumerate()
+            .for_each(|(k, (((cx, cy), cz), cm))| {
+                if k == 0 || k + 1 >= nz {
+                    cx.fill(0.0);
+                    cy.fill(0.0);
+                    cz.fill(0.0);
+                    cm.fill(0.0);
+                    return;
+                }
+                for j in 1..(ny - 1) {
+                    for i in 1..(nx - 1) {
+                        let u_yp =
+                            0.5 * (u[uidx(i, j + 1, k, nx, ny)] + u[uidx(i + 1, j + 1, k, nx, ny)]);
+                        let u_ym =
+                            0.5 * (u[uidx(i, j - 1, k, nx, ny)] + u[uidx(i + 1, j - 1, k, nx, ny)]);
+                        let u_zp =
+                            0.5 * (u[uidx(i, j, k + 1, nx, ny)] + u[uidx(i + 1, j, k + 1, nx, ny)]);
+                        let u_zm =
+                            0.5 * (u[uidx(i, j, k - 1, nx, ny)] + u[uidx(i + 1, j, k - 1, nx, ny)]);
+                        let v_xp =
+                            0.5 * (v[vidx(i + 1, j, k, nx, ny)] + v[vidx(i + 1, j + 1, k, nx, ny)]);
+                        let v_xm =
+                            0.5 * (v[vidx(i - 1, j, k, nx, ny)] + v[vidx(i - 1, j + 1, k, nx, ny)]);
+                        let v_zp =
+                            0.5 * (v[vidx(i, j, k + 1, nx, ny)] + v[vidx(i, j + 1, k + 1, nx, ny)]);
+                        let v_zm =
+                            0.5 * (v[vidx(i, j, k - 1, nx, ny)] + v[vidx(i, j + 1, k - 1, nx, ny)]);
+                        let w_xp =
+                            0.5 * (w[widx(i + 1, j, k, nx, ny)] + w[widx(i + 1, j, k + 1, nx, ny)]);
+                        let w_xm =
+                            0.5 * (w[widx(i - 1, j, k, nx, ny)] + w[widx(i - 1, j, k + 1, nx, ny)]);
+                        let w_yp =
+                            0.5 * (w[widx(i, j + 1, k, nx, ny)] + w[widx(i, j + 1, k + 1, nx, ny)]);
+                        let w_ym =
+                            0.5 * (w[widx(i, j - 1, k, nx, ny)] + w[widx(i, j - 1, k + 1, nx, ny)]);
+
+                        let ox = (w_yp - w_ym - (v_zp - v_zm)) * inv_2h;
+                        let oy = (u_zp - u_zm - (w_xp - w_xm)) * inv_2h;
+                        let oz = (v_xp - v_xm - (u_yp - u_ym)) * inv_2h;
+                        let local = i + nx * j;
+                        cx[local] = ox;
+                        cy[local] = oy;
+                        cz[local] = oz;
+                        cm[local] = (ox * ox + oy * oy + oz * oz).sqrt();
+                    }
+                }
+            });
+
+        // The force of a cell takes the place of its curl, which nothing else reads.
+        let eps_h_dt = eps * h * dt;
+        let cm = &self.curl_mag;
+        self.curl_x
+            .par_chunks_mut(slab)
+            .zip(self.curl_y.par_chunks_mut(slab))
+            .zip(self.curl_z.par_chunks_mut(slab))
+            .enumerate()
+            .take(nz - 1)
+            .skip(1)
+            .for_each(|(k, ((cx, cy), cz))| {
+                for j in 1..(ny - 1) {
+                    for i in 1..(nx - 1) {
+                        let local = i + nx * j;
+                        let id = k * slab + local;
+                        let gx = (cm[id + 1] - cm[id - 1]) * inv_2h;
+                        let gy = (cm[id + nx] - cm[id - nx]) * inv_2h;
+                        let gz = (cm[id + slab] - cm[id - slab]) * inv_2h;
+                        let len = (gx * gx + gy * gy + gz * gz).sqrt();
+                        let curl = [cx[local], cy[local], cz[local]];
+                        let force = if len < 1e-6 {
+                            [0.0; 3]
+                        } else {
+                            let n = [gx, gy, gz].map(|g| g * (1.0 / len));
+                            [
+                                (n[1] * curl[2] - n[2] * curl[1]) * eps_h_dt,
+                                (n[2] * curl[0] - n[0] * curl[2]) * eps_h_dt,
+                                (n[0] * curl[1] - n[1] * curl[0]) * eps_h_dt,
+                            ]
+                        };
+                        [cx[local], cy[local], cz[local]] = force;
+                    }
+                }
+            });
+
+        // Half of a cell's force goes to the face on either side of it.
+        let (fx, fy, fz) = (&self.curl_x, &self.curl_y, &self.curl_z);
+        let inside = 1..nz - 1;
+        rayon::join(
+            || {
+                let slabs = self.u.par_chunks_mut((nx + 1) * ny).enumerate();
+                slabs.take(nz - 1).skip(1).for_each(|(k, u)| {
+                    for j in 1..(ny - 1) {
+                        for i in 1..(nx - 1) {
+                            let half = 0.5 * fx[cidx(i, j, k, nx, ny)];
+                            u[i + (nx + 1) * j] += half;
+                            u[i + 1 + (nx + 1) * j] += half;
+                        }
+                    }
+                });
+            },
+            || {
+                let slabs = self.v.par_chunks_mut(nx * (ny + 1)).enumerate();
+                slabs.take(nz - 1).skip(1).for_each(|(k, v)| {
+                    for j in 1..(ny - 1) {
+                        for i in 1..(nx - 1) {
+                            let half = 0.5 * fy[cidx(i, j, k, nx, ny)];
+                            v[i + nx * j] += half;
+                            v[i + nx * (j + 1)] += half;
+                        }
+                    }
+                });
+            },
+        );
+        self.w.par_chunks_mut(slab).enumerate().for_each(|(k, w)| {
+            for cell in [k.wrapping_sub(1), k] {
+                if !inside.contains(&cell) {
+                    continue;
+                }
+                for j in 1..(ny - 1) {
+                    for i in 1..(nx - 1) {
+                        w[i + nx * j] += 0.5 * fz[cidx(i, j, cell, nx, ny)];
+                    }
+                }
+            }
+        });
+    }
+}

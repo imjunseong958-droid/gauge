@@ -15,12 +15,9 @@ use kerf_geom::bvh::try_unit3;
 use kerf_oracle::GeometricFilter;
 
 use super::{
-    add3, ccd_edge_edge_ca, ccd_point_plane, ccd_point_sphere, ccd_point_triangle_ca,
-    closest_point_on_triangle, closest_points_segment_segment, dot3, extract_unique_edges, len3,
-    mul3, sub3, FlatSpatialHash, IpcObstacle,
+    ccd_point_plane, ccd_point_sphere, ccd_point_triangle_ca, closest_point_on_triangle,
+    closest_points_segment_segment, dot3, len3, mul3, sub3, IpcObstacle, SelfPairs,
 };
-
-type SelfPairCandidates = (Vec<(usize, usize)>, Vec<(usize, usize)>);
 
 /// Tuning parameters for [`PlanarDatFilter`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,8 +74,7 @@ struct SeparatingPlane {
 /// exact Conservative Advancement CCD, ready for [`kerf_oracle::GuardedVariationalDriver`].
 #[derive(Clone, Debug)]
 pub struct PlanarDatFilter {
-    triangles: Vec<[u32; 3]>,
-    edges: Vec<[u32; 2]>,
+    pairs: SelfPairs,
     obstacles: Vec<IpcObstacle>,
     inv_mass_vert: Vec<f64>,
     cfg: PlanarDatConfig,
@@ -95,10 +91,8 @@ impl PlanarDatFilter {
     ) -> Self {
         let nv = inv_mass_dof.len() / 3;
         let inv_mass_vert: Vec<f64> = (0..nv).map(|v| inv_mass_dof[v * 3].max(0.0)).collect();
-        let edges = extract_unique_edges(&triangles);
         Self {
-            triangles,
-            edges,
+            pairs: SelfPairs::new(triangles, cfg.activation_dist.max(1e-5)),
             obstacles,
             inv_mass_vert,
             cfg,
@@ -136,152 +130,6 @@ impl PlanarDatFilter {
             slack,
             inv_denom: 1.0 / denom,
         })
-    }
-
-    fn adaptive_cell_size(&self, q: &[f64], dq: Option<&[f64]>, pad: f64) -> f64 {
-        let mut max_span = pad * 2.0;
-        let mut sum_edge = 0.0;
-        let mut cnt = 0usize;
-        for &[a, b] in self.edges.iter().take(256) {
-            let pa = Self::pos_at(q, a as usize);
-            let pb = Self::pos_at(q, b as usize);
-            sum_edge += len3(sub3(pb, pa));
-            cnt += 1;
-            if let Some(d) = dq {
-                max_span = max_span.max(len3(Self::pos_at(d, a as usize)));
-                max_span = max_span.max(len3(Self::pos_at(d, b as usize)));
-            }
-        }
-        let mean_edge = if cnt > 0 {
-            sum_edge / cnt as f64
-        } else {
-            pad * 2.0
-        };
-        (pad * 2.0)
-            .max(mean_edge * 1.5)
-            .max(max_span * 0.5)
-            .max(1e-3)
-    }
-
-    fn collect_self_candidates(
-        &self,
-        q: &[f64],
-        dq: Option<&[f64]>,
-        pad: f64,
-    ) -> SelfPairCandidates {
-        let nv = q.len() / 3;
-        if !self.cfg.enable_self_collision || self.triangles.is_empty() || nv == 0 {
-            return (Vec::new(), Vec::new());
-        }
-        let cell_size = self.adaptive_cell_size(q, dq, pad);
-
-        let mut tri_aabbs = Vec::with_capacity(self.triangles.len());
-        for &[i0, i1, i2] in &self.triangles {
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            for idx in [i0 as usize, i1 as usize, i2 as usize] {
-                let p = Self::pos_at(q, idx);
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-                if let Some(d) = dq {
-                    let p1 = add3(p, Self::pos_at(d, idx));
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(p1[k]);
-                        hi[k] = hi[k].max(p1[k]);
-                    }
-                }
-            }
-            tri_aabbs.push((
-                [lo[0] - pad, lo[1] - pad, lo[2] - pad],
-                [hi[0] + pad, hi[1] + pad, hi[2] + pad],
-            ));
-        }
-        let tri_hash = FlatSpatialHash::build(&tri_aabbs, cell_size);
-        let mut vt_pairs = Vec::new();
-        let mut hits = Vec::new();
-        for v in 0..nv {
-            let p0 = Self::pos_at(q, v);
-            let mut lo = p0;
-            let mut hi = p0;
-            if let Some(d) = dq {
-                let p1 = add3(p0, Self::pos_at(d, v));
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p1[k]);
-                    hi[k] = hi[k].max(p1[k]);
-                }
-            }
-            tri_hash.query_aabb(lo, hi, &mut hits);
-            let vu = v as u32;
-            for &ti in &hits {
-                let [i0, i1, i2] = self.triangles[ti];
-                if vu == i0 || vu == i1 || vu == i2 {
-                    continue;
-                }
-                let (tlo, thi) = tri_aabbs[ti];
-                if hi[0] >= tlo[0]
-                    && lo[0] <= thi[0]
-                    && hi[1] >= tlo[1]
-                    && lo[1] <= thi[1]
-                    && hi[2] >= tlo[2]
-                    && lo[2] <= thi[2]
-                {
-                    vt_pairs.push((v, ti));
-                }
-            }
-        }
-
-        let half_pad = 0.5 * pad;
-        let mut edge_aabbs = Vec::with_capacity(self.edges.len());
-        for &[a, b] in &self.edges {
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            for idx in [a as usize, b as usize] {
-                let p = Self::pos_at(q, idx);
-                for k in 0..3 {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
-                if let Some(d) = dq {
-                    let p1 = add3(p, Self::pos_at(d, idx));
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(p1[k]);
-                        hi[k] = hi[k].max(p1[k]);
-                    }
-                }
-            }
-            edge_aabbs.push((
-                [lo[0] - half_pad, lo[1] - half_pad, lo[2] - half_pad],
-                [hi[0] + half_pad, hi[1] + half_pad, hi[2] + half_pad],
-            ));
-        }
-        let edge_hash = FlatSpatialHash::build(&edge_aabbs, cell_size);
-        let mut ee_pairs = Vec::new();
-        for (ei, &(elo, ehi)) in edge_aabbs.iter().enumerate() {
-            let [a0, a1] = self.edges[ei];
-            edge_hash.query_aabb(elo, ehi, &mut hits);
-            for &ej in &hits {
-                if ej <= ei {
-                    continue;
-                }
-                let [b0, b1] = self.edges[ej];
-                if a0 == b0 || a0 == b1 || a1 == b0 || a1 == b1 {
-                    continue;
-                }
-                let (blo, bhi) = edge_aabbs[ej];
-                if ehi[0] >= blo[0]
-                    && elo[0] <= bhi[0]
-                    && ehi[1] >= blo[1]
-                    && elo[1] <= bhi[1]
-                    && ehi[2] >= blo[2]
-                    && elo[2] <= bhi[2]
-                {
-                    ee_pairs.push((ei, ej));
-                }
-            }
-        }
-        (vt_pairs, ee_pairs)
     }
 
     /// Filter `dq` in-place via Planar-DAT separating-plane projection + exact CCD clamp and
@@ -349,9 +197,13 @@ impl PlanarDatFilter {
         }
 
         // 2. Deformable VT + EE separating half-spaces over swept broadphase candidates.
-        let (vt_cands, ee_cands) = self.collect_self_candidates(q, Some(dq), d_act);
+        let (vt_cands, ee_cands) = if self.cfg.enable_self_collision {
+            self.pairs.near(q, Some(dq))
+        } else {
+            Default::default()
+        };
         for &(v, ti) in &vt_cands {
-            let [i0, i1, i2] = self.triangles[ti];
+            let [i0, i1, i2] = self.pairs.triangles[ti];
             let p = Self::pos_at(q, v);
             let a = Self::pos_at(q, i0 as usize);
             let b = Self::pos_at(q, i1 as usize);
@@ -377,8 +229,8 @@ impl PlanarDatFilter {
             }
         }
         for &(ei, ej) in &ee_cands {
-            let [a0, a1] = self.edges[ei];
-            let [b0, b1] = self.edges[ej];
+            let [a0, a1] = self.pairs.edges[ei];
+            let [b0, b1] = self.pairs.edges[ej];
             let (pa, pb, s, t) = closest_points_segment_segment(
                 Self::pos_at(q, a0 as usize),
                 Self::pos_at(q, a1 as usize),
@@ -457,54 +309,15 @@ impl PlanarDatFilter {
                     IpcObstacle::Sphere { center, radius } => {
                         ccd_point_sphere(p0, dp, center, radius, eta)
                     }
-                    IpcObstacle::Triangle { a, b, c } => {
-                        ccd_point_triangle_ca(p0, dp, a, [0.0; 3], b, [0.0; 3], c, [0.0; 3], eta)
-                    }
+                    IpcObstacle::Triangle { a, b, c } => ccd_point_triangle_ca(
+                        p0, dp, a, [0.0; 3], b, [0.0; 3], c, [0.0; 3], eta, alpha,
+                    ),
                 };
                 alpha = alpha.min(a_obs);
             }
         }
         if self.cfg.enable_self_collision && alpha > 0.0 {
-            let (vt_post, ee_post) = self.collect_self_candidates(q, Some(dq), d_act);
-            for (v, ti) in vt_post {
-                let [i0, i1, i2] = self.triangles[ti];
-                let a_vt = ccd_point_triangle_ca(
-                    Self::pos_at(q, v),
-                    Self::pos_at(dq, v),
-                    Self::pos_at(q, i0 as usize),
-                    Self::pos_at(dq, i0 as usize),
-                    Self::pos_at(q, i1 as usize),
-                    Self::pos_at(dq, i1 as usize),
-                    Self::pos_at(q, i2 as usize),
-                    Self::pos_at(dq, i2 as usize),
-                    eta,
-                );
-                alpha = alpha.min(a_vt);
-                if alpha <= 0.0 {
-                    break;
-                }
-            }
-            if alpha > 0.0 {
-                for (ei, ej) in ee_post {
-                    let [a0, a1] = self.edges[ei];
-                    let [b0, b1] = self.edges[ej];
-                    let a_ee = ccd_edge_edge_ca(
-                        Self::pos_at(q, a0 as usize),
-                        Self::pos_at(dq, a0 as usize),
-                        Self::pos_at(q, a1 as usize),
-                        Self::pos_at(dq, a1 as usize),
-                        Self::pos_at(q, b0 as usize),
-                        Self::pos_at(dq, b0 as usize),
-                        Self::pos_at(q, b1 as usize),
-                        Self::pos_at(dq, b1 as usize),
-                        eta,
-                    );
-                    alpha = alpha.min(a_ee);
-                    if alpha <= 0.0 {
-                        break;
-                    }
-                }
-            }
+            alpha = self.pairs.feasible_step(q, dq, eta, alpha);
         }
 
         PlanarDatReport {

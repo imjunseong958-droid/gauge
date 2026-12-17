@@ -34,8 +34,8 @@ pub use sgs::{
 };
 
 use advect::{
-    advect_one_scalar_maccormack, advect_velocities_maccormack, cidx, uidx, vidx, widx,
-    CovectorFlowMapState, MacVelMut, MacVelTmp, VelocityView,
+    advect_scalars_maccormack, advect_velocities_maccormack, cidx, uidx, vidx, widx,
+    CovectorFlowMapState, MacCormackPaths, MacVelMut, MacVelTmp, VelocityView,
 };
 use kerf_oracle::LinearPreconditionerSlot;
 use rayon::prelude::*;
@@ -167,6 +167,7 @@ pub struct FluidGrid {
     w_aux: Vec<f32>,
     s_tmp: Vec<f32>,
     s_aux: Vec<f32>,
+    paths: MacCormackPaths,
     div: Vec<f32>,
     pressure: Vec<f32>,
     curl_x: Vec<f32>,
@@ -234,6 +235,7 @@ impl FluidGrid {
             w_aux: vec![0.0; w_len],
             s_tmp: vec![0.0; cells],
             s_aux: vec![0.0; cells],
+            paths: MacCormackPaths::default(),
             div: vec![0.0; cells],
             pressure: vec![0.0; cells],
             curl_x: vec![0.0; cells],
@@ -856,7 +858,14 @@ impl FluidGrid {
                     v: &mut self.v_aux,
                     w: &mut self.w_aux,
                 };
-                advect_velocities_maccormack(dims, dt_h, &mut cur, &mut tmp, &mut aux);
+                advect_velocities_maccormack(
+                    dims,
+                    dt_h,
+                    &mut cur,
+                    &mut tmp,
+                    &mut aux,
+                    &mut self.paths,
+                );
             }
             AdvectionScheme::CovectorFlowMap { reinit_interval } => {
                 let cov = self
@@ -896,20 +905,24 @@ impl FluidGrid {
                 max_temp = t;
             }
         }
-        let mut max_speed_sq = 0.0f32;
-        for k in 0..self.nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let vx =
-                        0.5 * (self.u[uidx(i, j, k, nx, ny)] + self.u[uidx(i + 1, j, k, nx, ny)]);
-                    let vy =
-                        0.5 * (self.v[vidx(i, j, k, nx, ny)] + self.v[vidx(i, j + 1, k, nx, ny)]);
-                    let vz =
-                        0.5 * (self.w[widx(i, j, k, nx, ny)] + self.w[widx(i, j, k + 1, nx, ny)]);
-                    max_speed_sq = max_speed_sq.max(vx * vx + vy * vy + vz * vz);
+        let max_speed_sq = (0..self.nz)
+            .into_par_iter()
+            .map(|k| {
+                let mut most = 0.0f32;
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let [x, y, z] = [
+                            self.u[uidx(i, j, k, nx, ny)] + self.u[uidx(i + 1, j, k, nx, ny)],
+                            self.v[vidx(i, j, k, nx, ny)] + self.v[vidx(i, j + 1, k, nx, ny)],
+                            self.w[widx(i, j, k, nx, ny)] + self.w[widx(i, j, k + 1, nx, ny)],
+                        ]
+                        .map(|two| 0.5 * two);
+                        most = most.max(x * x + y * y + z * z);
+                    }
                 }
-            }
-        }
+                most
+            })
+            .reduce(|| 0.0, f32::max);
         FluidStepStats {
             max_divergence_before: max_div_before,
             max_divergence_after: final_div,
@@ -976,100 +989,6 @@ impl FluidGrid {
                     }
                 }
             });
-    }
-
-    fn apply_vorticity_confinement(&mut self, dt: f32, eps: f32) {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        let h = self.cfg.voxel_size;
-        let inv_2h = 0.5 / h;
-        let u = &self.u;
-        let v = &self.v;
-        let w = &self.w;
-        let slab = nx * ny;
-
-        self.curl_x
-            .par_chunks_mut(slab)
-            .zip(self.curl_y.par_chunks_mut(slab))
-            .zip(self.curl_z.par_chunks_mut(slab))
-            .zip(self.curl_mag.par_chunks_mut(slab))
-            .enumerate()
-            .for_each(|(k, (((cx, cy), cz), cm))| {
-                if k == 0 || k + 1 >= nz {
-                    cx.fill(0.0);
-                    cy.fill(0.0);
-                    cz.fill(0.0);
-                    cm.fill(0.0);
-                    return;
-                }
-                for j in 1..(ny - 1) {
-                    for i in 1..(nx - 1) {
-                        let u_yp =
-                            0.5 * (u[uidx(i, j + 1, k, nx, ny)] + u[uidx(i + 1, j + 1, k, nx, ny)]);
-                        let u_ym =
-                            0.5 * (u[uidx(i, j - 1, k, nx, ny)] + u[uidx(i + 1, j - 1, k, nx, ny)]);
-                        let u_zp =
-                            0.5 * (u[uidx(i, j, k + 1, nx, ny)] + u[uidx(i + 1, j, k + 1, nx, ny)]);
-                        let u_zm =
-                            0.5 * (u[uidx(i, j, k - 1, nx, ny)] + u[uidx(i + 1, j, k - 1, nx, ny)]);
-                        let v_xp =
-                            0.5 * (v[vidx(i + 1, j, k, nx, ny)] + v[vidx(i + 1, j + 1, k, nx, ny)]);
-                        let v_xm =
-                            0.5 * (v[vidx(i - 1, j, k, nx, ny)] + v[vidx(i - 1, j + 1, k, nx, ny)]);
-                        let v_zp =
-                            0.5 * (v[vidx(i, j, k + 1, nx, ny)] + v[vidx(i, j + 1, k + 1, nx, ny)]);
-                        let v_zm =
-                            0.5 * (v[vidx(i, j, k - 1, nx, ny)] + v[vidx(i, j + 1, k - 1, nx, ny)]);
-                        let w_xp =
-                            0.5 * (w[widx(i + 1, j, k, nx, ny)] + w[widx(i + 1, j, k + 1, nx, ny)]);
-                        let w_xm =
-                            0.5 * (w[widx(i - 1, j, k, nx, ny)] + w[widx(i - 1, j, k + 1, nx, ny)]);
-                        let w_yp =
-                            0.5 * (w[widx(i, j + 1, k, nx, ny)] + w[widx(i, j + 1, k + 1, nx, ny)]);
-                        let w_ym =
-                            0.5 * (w[widx(i, j - 1, k, nx, ny)] + w[widx(i, j - 1, k + 1, nx, ny)]);
-
-                        let ox = (w_yp - w_ym - (v_zp - v_zm)) * inv_2h;
-                        let oy = (u_zp - u_zm - (w_xp - w_xm)) * inv_2h;
-                        let oz = (v_xp - v_xm - (u_yp - u_ym)) * inv_2h;
-                        let local = i + nx * j;
-                        cx[local] = ox;
-                        cy[local] = oy;
-                        cz[local] = oz;
-                        cm[local] = (ox * ox + oy * oy + oz * oz).sqrt();
-                    }
-                }
-            });
-
-        let eps_h_dt = eps * h * dt;
-        let (cx, cy, cz, cm) = (&self.curl_x, &self.curl_y, &self.curl_z, &self.curl_mag);
-        for k in 1..(nz - 1) {
-            for j in 1..(ny - 1) {
-                for i in 1..(nx - 1) {
-                    let id = cidx(i, j, k, nx, ny);
-                    let gx =
-                        (cm[cidx(i + 1, j, k, nx, ny)] - cm[cidx(i - 1, j, k, nx, ny)]) * inv_2h;
-                    let gy =
-                        (cm[cidx(i, j + 1, k, nx, ny)] - cm[cidx(i, j - 1, k, nx, ny)]) * inv_2h;
-                    let gz =
-                        (cm[cidx(i, j, k + 1, nx, ny)] - cm[cidx(i, j, k - 1, nx, ny)]) * inv_2h;
-                    let len = (gx * gx + gy * gy + gz * gz).sqrt();
-                    if len < 1e-6 {
-                        continue;
-                    }
-                    let inv_len = 1.0 / len;
-                    let (nx_v, ny_v, nz_v) = (gx * inv_len, gy * inv_len, gz * inv_len);
-                    let fx = (ny_v * cz[id] - nz_v * cy[id]) * eps_h_dt;
-                    let fy = (nz_v * cx[id] - nx_v * cz[id]) * eps_h_dt;
-                    let fz = (nx_v * cy[id] - ny_v * cx[id]) * eps_h_dt;
-                    self.u[uidx(i, j, k, nx, ny)] += 0.5 * fx;
-                    self.u[uidx(i + 1, j, k, nx, ny)] += 0.5 * fx;
-                    self.v[vidx(i, j, k, nx, ny)] += 0.5 * fy;
-                    self.v[vidx(i, j + 1, k, nx, ny)] += 0.5 * fy;
-                    self.w[widx(i, j, k, nx, ny)] += 0.5 * fz;
-                    self.w[widx(i, j, k + 1, nx, ny)] += 0.5 * fz;
-                }
-            }
-        }
     }
 
     fn enforce_boundary_velocities(&mut self) {
@@ -1150,18 +1069,19 @@ impl FluidGrid {
 
         if self.cfg.use_mgpcg && nx >= 8 && ny >= 8 && nz >= 8 {
             let max_pcg = (self.cfg.pressure_iters / 4).clamp(6, 16);
-            self.mgpcg.solve(
-                open_top,
-                &self.div,
-                &mut self.pressure,
-                max_pcg,
-                1e-4,
-                precond,
-            );
+            // On a pool thread, so that each of the solver's many loops need not be handed over.
+            rayon::scope(|_| {
+                self.mgpcg.solve(
+                    open_top,
+                    &self.div,
+                    &mut self.pressure,
+                    max_pcg,
+                    1e-4,
+                    precond,
+                );
+            });
         } else {
-            for p in &mut self.pressure {
-                *p *= 0.85;
-            }
+            self.pressure.par_iter_mut().for_each(|p| *p *= 0.85);
             let div = &self.div;
             for _ in 0..self.cfg.pressure_iters {
                 sor_color_pass(
@@ -1222,15 +1142,17 @@ impl FluidGrid {
                 }
             });
 
-        for k in 1..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let p1 = pressure[cidx(i, j, k, nx, ny)];
-                    let p0 = pressure[cidx(i, j, k - 1, nx, ny)];
-                    self.w[widx(i, j, k, nx, ny)] -= grad_scale * (p1 - p0);
+        self.w
+            .par_chunks_mut(slab)
+            .enumerate()
+            .take(nz)
+            .skip(1)
+            .for_each(|(k, slab_w)| {
+                for (local, w) in slab_w.iter_mut().enumerate() {
+                    let id = k * slab + local;
+                    *w -= grad_scale * (pressure[id] - pressure[id - slab]);
                 }
-            }
-        }
+            });
 
         max_div_before
     }
@@ -1245,29 +1167,17 @@ impl FluidGrid {
             ny: self.ny,
             nz: self.nz,
         };
-        advect_one_scalar_maccormack(
-            &mut self.density,
+        advect_scalars_maccormack(
+            [
+                (&mut self.density, 0.0),
+                (&mut self.temperature, self.cfg.ambient_temp),
+                (&mut self.fuel, 0.0),
+            ],
             &mut self.s_tmp,
             &mut self.s_aux,
             vel,
             dt_h,
-            0.0,
-        );
-        advect_one_scalar_maccormack(
-            &mut self.temperature,
-            &mut self.s_tmp,
-            &mut self.s_aux,
-            vel,
-            dt_h,
-            self.cfg.ambient_temp,
-        );
-        advect_one_scalar_maccormack(
-            &mut self.fuel,
-            &mut self.s_tmp,
-            &mut self.s_aux,
-            vel,
-            dt_h,
-            0.0,
+            &mut self.paths,
         );
     }
 
@@ -1408,6 +1318,39 @@ mod tests {
             st_mg.max_divergence_after,
             st_sor.max_divergence_after
         );
+    }
+
+    #[test]
+    fn smoke_moves_the_same_on_any_number_of_threads() {
+        let run = |use_mgpcg, threads| {
+            let mut grid = FluidGrid::new(FluidConfig {
+                dims: [20, 24, 18],
+                use_mgpcg,
+                vorticity_confinement: 0.4,
+                ..Default::default()
+            })
+            .unwrap();
+            for (i, d) in grid.density.iter_mut().enumerate() {
+                *d = (i % 7) as f32 * 0.1;
+            }
+            for (i, t) in grid.temperature.iter_mut().enumerate() {
+                *t += (i % 11) as f32 * 9.0;
+            }
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                for _ in 0..4 {
+                    grid.step(&[], 1.0 / 30.0);
+                }
+            });
+            (grid.u, grid.v, grid.w, grid.density, grid.temperature)
+        };
+        for use_mgpcg in [true, false] {
+            let one = run(use_mgpcg, 1);
+            assert!(one.1.iter().any(|v| v.abs() > 1e-3), "it should move");
+            for threads in [2, 5] {
+                assert!(one == run(use_mgpcg, threads), "{use_mgpcg} {threads}");
+            }
+        }
     }
 
     #[test]

@@ -40,82 +40,65 @@ pub(super) fn widx(i: usize, j: usize, k: usize, nx: usize, ny: usize) -> usize 
     i + nx * (j + ny * k)
 }
 
-/// Trilinear sample + local min/max stencil bounds on a dense `[sx, sy, sz]` array.
-#[inline]
-pub(super) fn sample_trilinear_minmax(
-    data: &[f32],
-    sx: usize,
-    sy: usize,
-    sz: usize,
-    x: f32,
-    y: f32,
-    z: f32,
-) -> (f32, f32, f32) {
-    let cx = x.clamp(0.0, (sx - 1) as f32);
-    let cy = y.clamp(0.0, (sy - 1) as f32);
-    let cz = z.clamp(0.0, (sz - 1) as f32);
+/// The eight values of a dense `size` array around `p`, x fastest, and where `p` lies among them.
+#[inline(always)]
+fn around(data: &[f32], size: [usize; 3], p: [f32; 3]) -> ([f32; 8], [f32; 3]) {
+    let [sx, sy, sz] = size;
+    let cx = p[0].clamp(0.0, (sx - 1) as f32);
+    let cy = p[1].clamp(0.0, (sy - 1) as f32);
+    let cz = p[2].clamp(0.0, (sz - 1) as f32);
     let i0 = (cx.floor() as usize).min(sx - 1);
     let j0 = (cy.floor() as usize).min(sy - 1);
     let k0 = (cz.floor() as usize).min(sz - 1);
     let i1 = (i0 + 1).min(sx - 1);
     let j1 = (j0 + 1).min(sy - 1);
     let k1 = (k0 + 1).min(sz - 1);
-    let tx = cx - i0 as f32;
-    let ty = cy - j0 as f32;
-    let tz = cz - k0 as f32;
 
     let stride_z = sx * sy;
     let r00 = j0 * sx + k0 * stride_z;
     let r10 = j1 * sx + k0 * stride_z;
     let r01 = j0 * sx + k1 * stride_z;
     let r11 = j1 * sx + k1 * stride_z;
+    (
+        [
+            data[r00 + i0],
+            data[r00 + i1],
+            data[r10 + i0],
+            data[r10 + i1],
+            data[r01 + i0],
+            data[r01 + i1],
+            data[r11 + i0],
+            data[r11 + i1],
+        ],
+        [cx - i0 as f32, cy - j0 as f32, cz - k0 as f32],
+    )
+}
 
-    let c000 = data[r00 + i0];
-    let c100 = data[r00 + i1];
-    let c010 = data[r10 + i0];
-    let c110 = data[r10 + i1];
-    let c001 = data[r01 + i0];
-    let c101 = data[r01 + i1];
-    let c011 = data[r11 + i0];
-    let c111 = data[r11 + i1];
-
-    let lo = c000
-        .min(c100)
-        .min(c010)
-        .min(c110)
-        .min(c001)
-        .min(c101)
-        .min(c011)
-        .min(c111);
-    let hi = c000
-        .max(c100)
-        .max(c010)
-        .max(c110)
-        .max(c001)
-        .max(c101)
-        .max(c011)
-        .max(c111);
-
-    let c00 = c000 + (c100 - c000) * tx;
-    let c10 = c010 + (c110 - c010) * tx;
-    let c01 = c001 + (c101 - c001) * tx;
-    let c11 = c011 + (c111 - c011) * tx;
+#[inline(always)]
+fn blend(c: [f32; 8], [tx, ty, tz]: [f32; 3]) -> f32 {
+    let c00 = c[0] + (c[1] - c[0]) * tx;
+    let c10 = c[2] + (c[3] - c[2]) * tx;
+    let c01 = c[4] + (c[5] - c[4]) * tx;
+    let c11 = c[6] + (c[7] - c[6]) * tx;
     let c0 = c00 + (c10 - c00) * ty;
     let c1 = c01 + (c11 - c01) * ty;
-    (c0 + (c1 - c0) * tz, lo, hi)
+    c0 + (c1 - c0) * tz
+}
+
+/// Trilinear sample + local min/max stencil bounds on a dense `size` array.
+#[inline]
+fn sample_trilinear_minmax(data: &[f32], size: [usize; 3], p: [f32; 3]) -> (f32, f32, f32) {
+    let (c, t) = around(data, size, p);
+    let (lo, hi) = c[1..]
+        .iter()
+        .fold((c[0], c[0]), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    (blend(c, t), lo, hi)
 }
 
 #[inline]
-pub(super) fn sample_trilinear(
-    data: &[f32],
-    sx: usize,
-    sy: usize,
-    sz: usize,
-    x: f32,
-    y: f32,
-    z: f32,
-) -> f32 {
-    sample_trilinear_minmax(data, sx, sy, sz, x, y, z).0
+fn sample_trilinear(data: &[f32], size: [usize; 3], p: [f32; 3]) -> f32 {
+    let (c, t) = around(data, size, p);
+    blend(c, t)
 }
 
 #[derive(Clone, Copy)]
@@ -131,51 +114,26 @@ pub(super) struct VelocityView<'a> {
 impl VelocityView<'_> {
     #[inline]
     pub(super) fn sample(&self, gx: f32, gy: f32, gz: f32) -> [f32; 3] {
-        let (ux, _, _) = sample_trilinear_minmax(
-            self.u,
-            self.nx + 1,
-            self.ny,
-            self.nz,
-            gx,
-            gy - 0.5,
-            gz - 0.5,
-        );
-        let (vy, _, _) = sample_trilinear_minmax(
-            self.v,
-            self.nx,
-            self.ny + 1,
-            self.nz,
-            gx - 0.5,
-            gy,
-            gz - 0.5,
-        );
-        let (wz, _, _) = sample_trilinear_minmax(
-            self.w,
-            self.nx,
-            self.ny,
-            self.nz + 1,
-            gx - 0.5,
-            gy - 0.5,
-            gz,
-        );
-        [ux, vy, wz]
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        [
+            sample_trilinear(self.u, [nx + 1, ny, nz], [gx, gy - 0.5, gz - 0.5]),
+            sample_trilinear(self.v, [nx, ny + 1, nz], [gx - 0.5, gy, gz - 0.5]),
+            sample_trilinear(self.w, [nx, ny, nz + 1], [gx - 0.5, gy - 0.5, gz]),
+        ]
     }
 
     /// RK2 midpoint backtrace in grid-coordinate space.
     #[inline]
     pub(super) fn backtrace_rk2(&self, pos: [f32; 3], dt_over_h: f32) -> [f32; 3] {
-        let vel0 = self.sample(pos[0], pos[1], pos[2]);
-        let mid = [
-            pos[0] - 0.5 * dt_over_h * vel0[0],
-            pos[1] - 0.5 * dt_over_h * vel0[1],
-            pos[2] - 0.5 * dt_over_h * vel0[2],
-        ];
+        self.backtrace_from(pos, self.sample(pos[0], pos[1], pos[2]), dt_over_h)
+    }
+
+    /// The same where the velocity `vel0` at `pos` is known.
+    #[inline]
+    fn backtrace_from(&self, pos: [f32; 3], vel0: [f32; 3], dt_over_h: f32) -> [f32; 3] {
+        let mid = [0, 1, 2].map(|a| pos[a] - 0.5 * dt_over_h * vel0[a]);
         let vel_mid = self.sample(mid[0], mid[1], mid[2]);
-        [
-            pos[0] - dt_over_h * vel_mid[0],
-            pos[1] - dt_over_h * vel_mid[1],
-            pos[2] - dt_over_h * vel_mid[2],
-        ]
+        [0, 1, 2].map(|a| pos[a] - dt_over_h * vel_mid[a])
     }
 }
 
@@ -257,11 +215,12 @@ impl CovectorFlowMapState {
 
     #[inline]
     fn sample_phi(&self, gx: f32, gy: f32, gz: f32) -> [f32; 3] {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        let size = [self.nx, self.ny, self.nz];
+        let p = [gx - 0.5, gy - 0.5, gz - 0.5];
         [
-            sample_trilinear(&self.phi_x, nx, ny, nz, gx - 0.5, gy - 0.5, gz - 0.5),
-            sample_trilinear(&self.phi_y, nx, ny, nz, gx - 0.5, gy - 0.5, gz - 0.5),
-            sample_trilinear(&self.phi_z, nx, ny, nz, gx - 0.5, gy - 0.5, gz - 0.5),
+            sample_trilinear(&self.phi_x, size, p),
+            sample_trilinear(&self.phi_y, size, p),
+            sample_trilinear(&self.phi_z, size, p),
         ]
     }
 
@@ -310,9 +269,9 @@ impl CovectorFlowMapState {
                         let sy = (src[1] - 0.5).clamp(0.0, (ny - 1) as f32);
                         let sz = (src[2] - 0.5).clamp(0.0, (nz - 1) as f32);
                         let local = i + nx * j;
-                        px_out[local] = sample_trilinear(phi_x_prev, nx, ny, nz, sx, sy, sz);
-                        py_out[local] = sample_trilinear(phi_y_prev, nx, ny, nz, sx, sy, sz);
-                        pz_out[local] = sample_trilinear(phi_z_prev, nx, ny, nz, sx, sy, sz);
+                        px_out[local] = sample_trilinear(phi_x_prev, [nx, ny, nz], [sx, sy, sz]);
+                        py_out[local] = sample_trilinear(phi_y_prev, [nx, ny, nz], [sx, sy, sz]);
+                        pz_out[local] = sample_trilinear(phi_z_prev, [nx, ny, nz], [sx, sy, sz]);
                     }
                 }
             });
@@ -355,12 +314,8 @@ impl CovectorFlowMapState {
                         let pulled = dphi_dx[0] * u0[0] + dphi_dx[1] * u0[1] + dphi_dx[2] * u0[2];
                         let (_, lo, hi) = sample_trilinear_minmax(
                             &self.u_ref,
-                            nx + 1,
-                            ny,
-                            nz,
-                            p[0],
-                            p[1] - 0.5,
-                            p[2] - 0.5,
+                            [nx + 1, ny, nz],
+                            [p[0], p[1] - 0.5, p[2] - 0.5],
                         );
                         let margin = (hi - lo).abs() * 0.5 + 1e-4;
                         out[i + (nx + 1) * j] = pulled.clamp(lo - margin, hi + margin);
@@ -390,12 +345,8 @@ impl CovectorFlowMapState {
                         let pulled = dphi_dy[0] * u0[0] + dphi_dy[1] * u0[1] + dphi_dy[2] * u0[2];
                         let (_, lo, hi) = sample_trilinear_minmax(
                             &self.v_ref,
-                            nx,
-                            ny + 1,
-                            nz,
-                            p[0] - 0.5,
-                            p[1],
-                            p[2] - 0.5,
+                            [nx, ny + 1, nz],
+                            [p[0] - 0.5, p[1], p[2] - 0.5],
                         );
                         let margin = (hi - lo).abs() * 0.5 + 1e-4;
                         out[i + nx * j] = pulled.clamp(lo - margin, hi + margin);
@@ -425,12 +376,8 @@ impl CovectorFlowMapState {
                         let pulled = dphi_dz[0] * u0[0] + dphi_dz[1] * u0[1] + dphi_dz[2] * u0[2];
                         let (_, lo, hi) = sample_trilinear_minmax(
                             &self.w_ref,
-                            nx,
-                            ny,
-                            nz + 1,
-                            p[0] - 0.5,
-                            p[1] - 0.5,
-                            p[2],
+                            [nx, ny, nz + 1],
+                            [p[0] - 0.5, p[1] - 0.5, p[2]],
                         );
                         let margin = (hi - lo).abs() * 0.5 + 1e-4;
                         out[i + nx * j] = pulled.clamp(lo - margin, hi + margin);
@@ -445,6 +392,89 @@ impl CovectorFlowMapState {
     }
 }
 
+/// Where a field is sampled: at `size` points one cell apart, the first one at `first`.
+#[derive(Clone, Copy)]
+struct Points {
+    size: [usize; 3],
+    first: [f32; 3],
+}
+
+impl Points {
+    /// `p` counted in points from the first one.
+    #[inline]
+    fn local(&self, p: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|a| p[a] - self.first[a])
+    }
+}
+
+/// What a MacCormack step works out once for every field that is sampled at the same points.
+#[derive(Clone, Debug, Default)]
+pub(super) struct MacCormackPaths {
+    /// Where the flow was and will be a step before and after it is at each point.
+    ends: Vec<[[f32; 3]; 2]>,
+    /// The least and the greatest value of a field around the first of those.
+    bounds: Vec<[f32; 2]>,
+}
+
+impl MacCormackPaths {
+    fn trace(&mut self, points: Points, vel: VelocityView<'_>, dt_h: f32) {
+        let [sx, sy, sz] = points.size;
+        let len = sx * sy * sz;
+        if self.ends.len() < len {
+            self.ends.resize(len, [[0.0; 3]; 2]);
+            self.bounds.resize(len, [0.0; 2]);
+        }
+        let slabs = self.ends[..len].par_chunks_mut(sx * sy).enumerate();
+        slabs.for_each(|(k, ends)| {
+            for (id, ends) in ends.iter_mut().enumerate() {
+                let at = [id % sx, id / sx, k];
+                let pos = [0, 1, 2].map(|a| at[a] as f32 + points.first[a]);
+                let vel0 = vel.sample(pos[0], pos[1], pos[2]);
+                *ends = [dt_h, -dt_h].map(|dt_h| vel.backtrace_from(pos, vel0, dt_h));
+            }
+        });
+    }
+
+    /// Writes to `out` the field `from` a step later, and uses `hat` on the way.
+    fn carry(
+        &mut self,
+        points: Points,
+        from: &[f32],
+        hat: &mut [f32],
+        out: &mut [f32],
+        floor: f32,
+    ) {
+        let size = points.size;
+        let slab = size[0] * size[1];
+        let ends = &self.ends[..from.len()];
+        hat.par_chunks_mut(slab)
+            .zip(self.bounds.par_chunks_mut(slab))
+            .zip(ends.par_chunks(slab))
+            .for_each(|((hat, bounds), ends)| {
+                for ((hat, bounds), [before, _]) in hat.iter_mut().zip(bounds).zip(ends) {
+                    let (val, lo, hi) = sample_trilinear_minmax(from, size, points.local(*before));
+                    *hat = val;
+                    *bounds = [lo.max(floor), hi];
+                }
+            });
+        let hat = &*hat;
+        out.par_chunks_mut(slab)
+            .zip(self.bounds.par_chunks(slab))
+            .zip(ends.par_chunks(slab))
+            .enumerate()
+            .for_each(|(k, ((out, bounds), ends))| {
+                let start = k * slab;
+                for (i, ((out, [lo, hi]), [_, after])) in
+                    out.iter_mut().zip(bounds).zip(ends).enumerate()
+                {
+                    let back = sample_trilinear(hat, size, points.local(*after));
+                    let corr = hat[start + i] + 0.5 * (from[start + i] - back);
+                    *out = corr.clamp(*lo, *hi);
+                }
+            });
+    }
+}
+
 /// 2nd-order MacCormack advection of staggered `(u, v, w)` with local 8-voxel monotonicity clamping.
 pub(super) fn advect_velocities_maccormack(
     dims: [usize; 3],
@@ -452,256 +482,121 @@ pub(super) fn advect_velocities_maccormack(
     cur: &mut MacVelMut<'_>,
     tmp: &mut MacVelTmp<'_>,
     aux: &mut MacVelMut<'_>,
+    paths: &mut MacCormackPaths,
 ) {
-    let (u, v, w) = (&mut *cur.u, &mut *cur.v, &mut *cur.w);
-    let (u_tmp, v_tmp, w_tmp) = (&mut *tmp.u, &mut *tmp.v, &mut *tmp.w);
-    let (u_aux, v_aux, w_aux) = (&mut *aux.u, &mut *aux.v, &mut *aux.w);
     let [nx, ny, nz] = dims;
     let vel = VelocityView {
-        u: u.as_slice(),
-        v: v.as_slice(),
-        w: w.as_slice(),
+        u: cur.u.as_slice(),
+        v: cur.v.as_slice(),
+        w: cur.w.as_slice(),
         nx,
         ny,
         nz,
     };
-
-    let u_slab = (nx + 1) * ny;
-    u_tmp
-        .par_chunks_mut(u_slab)
-        .enumerate()
-        .for_each(|(k, out)| {
-            for j in 0..ny {
-                for i in 0..=nx {
-                    let pos = [i as f32, j as f32 + 0.5, k as f32 + 0.5];
-                    let src = vel.backtrace_rk2(pos, dt_h);
-                    let (val, _, _) = sample_trilinear_minmax(
-                        u,
-                        nx + 1,
-                        ny,
-                        nz,
-                        src[0],
-                        src[1] - 0.5,
-                        src[2] - 0.5,
-                    );
-                    out[i + (nx + 1) * j] = val;
-                }
-            }
-        });
-    let v_slab = nx * (ny + 1);
-    v_tmp
-        .par_chunks_mut(v_slab)
-        .enumerate()
-        .for_each(|(k, out)| {
-            for j in 0..=ny {
-                for i in 0..nx {
-                    let pos = [i as f32 + 0.5, j as f32, k as f32 + 0.5];
-                    let src = vel.backtrace_rk2(pos, dt_h);
-                    let (val, _, _) = sample_trilinear_minmax(
-                        v,
-                        nx,
-                        ny + 1,
-                        nz,
-                        src[0] - 0.5,
-                        src[1],
-                        src[2] - 0.5,
-                    );
-                    out[i + nx * j] = val;
-                }
-            }
-        });
-    let w_slab = nx * ny;
-    w_tmp
-        .par_chunks_mut(w_slab)
-        .enumerate()
-        .for_each(|(k, out)| {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let pos = [i as f32 + 0.5, j as f32 + 0.5, k as f32];
-                    let src = vel.backtrace_rk2(pos, dt_h);
-                    let (val, _, _) = sample_trilinear_minmax(
-                        w,
-                        nx,
-                        ny,
-                        nz + 1,
-                        src[0] - 0.5,
-                        src[1] - 0.5,
-                        src[2],
-                    );
-                    out[i + nx * j] = val;
-                }
-            }
-        });
-
-    let u_hat = &*u_tmp;
-    let v_hat = &*v_tmp;
-    let w_hat = &*w_tmp;
-
-    u_aux
-        .par_chunks_mut(u_slab)
-        .enumerate()
-        .for_each(|(k, out)| {
-            for j in 0..ny {
-                for i in 0..=nx {
-                    let pos = [i as f32, j as f32 + 0.5, k as f32 + 0.5];
-                    let src_fwd = vel.backtrace_rk2(pos, dt_h);
-                    let (_, lo, hi) = sample_trilinear_minmax(
-                        u,
-                        nx + 1,
-                        ny,
-                        nz,
-                        src_fwd[0],
-                        src_fwd[1] - 0.5,
-                        src_fwd[2] - 0.5,
-                    );
-                    let src_bwd = vel.backtrace_rk2(pos, -dt_h);
-                    let (phi_hh, _, _) = sample_trilinear_minmax(
-                        u_hat,
-                        nx + 1,
-                        ny,
-                        nz,
-                        src_bwd[0],
-                        src_bwd[1] - 0.5,
-                        src_bwd[2] - 0.5,
-                    );
-                    let id = uidx(i, j, k, nx, ny);
-                    let corr = u_hat[id] + 0.5 * (u[id] - phi_hh);
-                    out[i + (nx + 1) * j] = corr.clamp(lo, hi);
-                }
-            }
-        });
-    v_aux
-        .par_chunks_mut(v_slab)
-        .enumerate()
-        .for_each(|(k, out)| {
-            for j in 0..=ny {
-                for i in 0..nx {
-                    let pos = [i as f32 + 0.5, j as f32, k as f32 + 0.5];
-                    let src_fwd = vel.backtrace_rk2(pos, dt_h);
-                    let (_, lo, hi) = sample_trilinear_minmax(
-                        v,
-                        nx,
-                        ny + 1,
-                        nz,
-                        src_fwd[0] - 0.5,
-                        src_fwd[1],
-                        src_fwd[2] - 0.5,
-                    );
-                    let src_bwd = vel.backtrace_rk2(pos, -dt_h);
-                    let (phi_hh, _, _) = sample_trilinear_minmax(
-                        v_hat,
-                        nx,
-                        ny + 1,
-                        nz,
-                        src_bwd[0] - 0.5,
-                        src_bwd[1],
-                        src_bwd[2] - 0.5,
-                    );
-                    let id = vidx(i, j, k, nx, ny);
-                    let corr = v_hat[id] + 0.5 * (v[id] - phi_hh);
-                    out[i + nx * j] = corr.clamp(lo, hi);
-                }
-            }
-        });
-    w_aux
-        .par_chunks_mut(w_slab)
-        .enumerate()
-        .for_each(|(k, out)| {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let pos = [i as f32 + 0.5, j as f32 + 0.5, k as f32];
-                    let src_fwd = vel.backtrace_rk2(pos, dt_h);
-                    let (_, lo, hi) = sample_trilinear_minmax(
-                        w,
-                        nx,
-                        ny,
-                        nz + 1,
-                        src_fwd[0] - 0.5,
-                        src_fwd[1] - 0.5,
-                        src_fwd[2],
-                    );
-                    let src_bwd = vel.backtrace_rk2(pos, -dt_h);
-                    let (phi_hh, _, _) = sample_trilinear_minmax(
-                        w_hat,
-                        nx,
-                        ny,
-                        nz + 1,
-                        src_bwd[0] - 0.5,
-                        src_bwd[1] - 0.5,
-                        src_bwd[2],
-                    );
-                    let id = widx(i, j, k, nx, ny);
-                    let corr = w_hat[id] + 0.5 * (w[id] - phi_hh);
-                    out[i + nx * j] = corr.clamp(lo, hi);
-                }
-            }
-        });
-
-    std::mem::swap(u, u_aux);
-    std::mem::swap(v, v_aux);
-    std::mem::swap(w, w_aux);
+    let on = |size, first| Points { size, first };
+    let faces = [
+        (
+            on([nx + 1, ny, nz], [0.0, 0.5, 0.5]),
+            vel.u,
+            &mut *tmp.u,
+            &mut *aux.u,
+        ),
+        (
+            on([nx, ny + 1, nz], [0.5, 0.0, 0.5]),
+            vel.v,
+            &mut *tmp.v,
+            &mut *aux.v,
+        ),
+        (
+            on([nx, ny, nz + 1], [0.5, 0.5, 0.0]),
+            vel.w,
+            &mut *tmp.w,
+            &mut *aux.w,
+        ),
+    ];
+    for (points, from, hat, out) in faces {
+        paths.trace(points, vel, dt_h);
+        paths.carry(points, from, hat, out, f32::NEG_INFINITY);
+    }
+    std::mem::swap(cur.u, aux.u);
+    std::mem::swap(cur.v, aux.v);
+    std::mem::swap(cur.w, aux.w);
 }
 
-/// 2nd-order MacCormack advection of one cell-centered scalar field with monotonicity clamp.
-pub(super) fn advect_one_scalar_maccormack(
-    field: &mut Vec<f32>,
-    s_tmp: &mut [f32],
-    s_aux: &mut Vec<f32>,
+/// 2nd-order MacCormack advection of cell-centered scalar fields with monotonicity clamp, each with
+/// the least value that it may take.
+pub(super) fn advect_scalars_maccormack(
+    fields: [(&mut Vec<f32>, f32); 3],
+    hat: &mut [f32],
+    out: &mut Vec<f32>,
     vel: VelocityView<'_>,
     dt_h: f32,
-    min_floor: f32,
+    paths: &mut MacCormackPaths,
 ) {
-    let (nx, ny, nz) = (vel.nx, vel.ny, vel.nz);
-    let slab = nx * ny;
-    let src_field = field.as_slice();
-    s_tmp.par_chunks_mut(slab).enumerate().for_each(|(k, out)| {
-        for j in 0..ny {
-            for i in 0..nx {
-                let pos = [i as f32 + 0.5, j as f32 + 0.5, k as f32 + 0.5];
-                let src = vel.backtrace_rk2(pos, dt_h);
-                let (val, _, _) = sample_trilinear_minmax(
-                    src_field,
-                    nx,
-                    ny,
-                    nz,
-                    src[0] - 0.5,
-                    src[1] - 0.5,
-                    src[2] - 0.5,
-                );
-                out[i + nx * j] = val;
-            }
-        }
-    });
-    let hat = &*s_tmp;
-    s_aux.par_chunks_mut(slab).enumerate().for_each(|(k, out)| {
-        for j in 0..ny {
-            for i in 0..nx {
-                let pos = [i as f32 + 0.5, j as f32 + 0.5, k as f32 + 0.5];
-                let src_fwd = vel.backtrace_rk2(pos, dt_h);
-                let (_, lo, hi) = sample_trilinear_minmax(
-                    src_field,
-                    nx,
-                    ny,
-                    nz,
-                    src_fwd[0] - 0.5,
-                    src_fwd[1] - 0.5,
-                    src_fwd[2] - 0.5,
-                );
-                let src_bwd = vel.backtrace_rk2(pos, -dt_h);
-                let (phi_hh, _, _) = sample_trilinear_minmax(
-                    hat,
-                    nx,
-                    ny,
-                    nz,
-                    src_bwd[0] - 0.5,
-                    src_bwd[1] - 0.5,
-                    src_bwd[2] - 0.5,
-                );
-                let id = cidx(i, j, k, nx, ny);
-                let corr = hat[id] + 0.5 * (src_field[id] - phi_hh);
-                out[i + nx * j] = corr.clamp(lo.max(min_floor), hi);
-            }
-        }
-    });
-    std::mem::swap(field, s_aux);
+    let points = Points {
+        size: [vel.nx, vel.ny, vel.nz],
+        first: [0.5; 3],
+    };
+    paths.trace(points, vel, dt_h);
+    for (field, floor) in fields {
+        paths.carry(points, field, hat, out, floor);
+        std::mem::swap(field, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_paths_give_what_each_point_traced_alone_gives() {
+        let [nx, ny, nz] = [7, 6, 5];
+        let wave = |len: usize, step: f32| -> Vec<f32> {
+            (0..len).map(|i| 1.5 * (i as f32 * step).sin()).collect()
+        };
+        let (u, v, w) = (
+            wave((nx + 1) * ny * nz, 0.37),
+            wave(nx * (ny + 1) * nz, 0.53),
+            wave(nx * ny * (nz + 1), 0.71),
+        );
+        let vel = VelocityView {
+            u: &u,
+            v: &v,
+            w: &w,
+            nx,
+            ny,
+            nz,
+        };
+        let (dt_h, floor, size) = (0.8, -1.4, [nx, ny, nz]);
+        let fields = [0.9, 1.3, 2.1].map(|step| wave(nx * ny * nz, step));
+        let mut fields = fields.map(|f| f.iter().map(|v| v.max(floor)).collect::<Vec<f32>>());
+        let sample = |field: &[f32], p: [f32; 3]| {
+            sample_trilinear_minmax(field, size, [p[0] - 0.5, p[1] - 0.5, p[2] - 0.5])
+        };
+        let centers: Vec<[f32; 3]> = (0..nx * ny * nz)
+            .map(|id| [id % nx, id / nx % ny, id / (nx * ny)].map(|c| c as f32 + 0.5))
+            .collect();
+        let expected = fields.clone().map(|field| {
+            let before = centers.iter().map(|&p| vel.backtrace_rk2(p, dt_h));
+            let before: Vec<_> = before.map(|p| sample(&field, p)).collect();
+            let hat: Vec<f32> = before.iter().map(|s| s.0).collect();
+            let corrected = centers.iter().enumerate().map(|(id, &p)| {
+                let back = sample(&hat, vel.backtrace_rk2(p, -dt_h)).0;
+                let (_, lo, hi) = before[id];
+                (hat[id] + 0.5 * (field[id] - back)).clamp(lo.max(floor), hi)
+            });
+            corrected.collect::<Vec<f32>>()
+        });
+
+        let (mut hat, mut out) = (vec![0.0; nx * ny * nz], vec![0.0; nx * ny * nz]);
+        advect_scalars_maccormack(
+            fields.each_mut().map(|field| (field, floor)),
+            &mut hat,
+            &mut out,
+            vel,
+            dt_h,
+            &mut MacCormackPaths::default(),
+        );
+        assert_eq!(fields, expected);
+    }
 }

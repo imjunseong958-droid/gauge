@@ -487,7 +487,25 @@ pub fn gjk_epa_convex(
     pose_b: Se3,
     verts_b: &[[f64; 3]],
 ) -> Option<ConvexContact> {
+    gjk_epa_convex_again(pose_a, verts_a, pose_b, verts_b, &mut None)
+}
+
+/// [`gjk_epa_convex`] for a pair that is tested again after a small move. `apart` keeps the
+/// direction along which the hulls were last seen apart: while they still are, one look along it
+/// is the whole test.
+fn gjk_epa_convex_again(
+    pose_a: Se3,
+    verts_a: &[[f64; 3]],
+    pose_b: Se3,
+    verts_b: &[[f64; 3]],
+    apart: &mut Option<[f64; 3]>,
+) -> Option<ConvexContact> {
     if verts_a.len() < 4 || verts_b.len() < 4 {
+        return None;
+    }
+    let support = |dir| minkowski_support(pose_a, verts_a, pose_b, verts_b, dir);
+    let parts = |s: &SupportPt, dir| dot3(s.p, dir) < -1e-10;
+    if apart.is_some_and(|dir| parts(&support(dir), dir)) {
         return None;
     }
 
@@ -496,7 +514,7 @@ pub fn gjk_epa_convex(
     if dot3(dir, dir) < 1e-16 {
         dir = [1.0, 0.0, 0.0];
     }
-    let first = minkowski_support(pose_a, verts_a, pose_b, verts_b, dir);
+    let first = support(dir);
     let mut simplex = Vec::with_capacity(4);
     simplex.push(first);
     dir = mul3(first.p, -1.0);
@@ -510,8 +528,9 @@ pub fn gjk_epa_convex(
             hit = true;
             break;
         };
-        let s = minkowski_support(pose_a, verts_a, pose_b, verts_b, unit_dir);
-        if dot3(s.p, unit_dir) < -1e-10 {
+        let s = support(unit_dir);
+        if parts(&s, unit_dir) {
+            *apart = Some(unit_dir);
             return None;
         }
         // Check duplicate vertex stall.
@@ -704,9 +723,11 @@ pub(super) fn shard_contact(
     a: &super::FracturePiece,
     b: &super::FracturePiece,
     pad: f64,
+    apart: &mut Option<[f64; 3]>,
 ) -> Option<ConvexContact> {
-    if a.local_vertices.len() >= 4 && b.local_vertices.len() >= 4 {
-        return gjk_epa_convex(a.pose, &a.local_vertices, b.pose, &b.local_vertices);
+    let (va, vb) = (&a.local_vertices, &b.local_vertices);
+    if va.len() >= 4 && vb.len() >= 4 {
+        return gjk_epa_convex_again(a.pose, va, b.pose, vb, apart);
     }
     let delta = sub3(b.pose.trans, a.pose.trans);
     let dist = len3(delta);
@@ -870,6 +891,29 @@ mod tests {
             "expected rotated penetration 0.08, got {}",
             hit_rot.depth
         );
+    }
+
+    #[test]
+    fn a_remembered_direction_does_not_change_the_contact() {
+        let verts = unit_cube_verts(0.5);
+        let (mut apart, mut remembered, mut hits) = (None, 0, 0);
+        for i in 0..400 {
+            let t = f64::from(i) * 0.02;
+            // The second cube turns and swings in and out of the first.
+            let axis = [0.6, 0.0, 0.8];
+            let pose = Se3::new(
+                Quat::from_axis_angle(axis, 0.7 * t),
+                [1.3 + 0.5 * (1.1 * t).sin(), 0.3 * (0.9 * t).cos(), 0.1 * t],
+            );
+            let before = apart;
+            let again = gjk_epa_convex_again(Se3::IDENTITY, &verts, pose, &verts, &mut apart);
+            let new = gjk_epa_convex(Se3::IDENTITY, &verts, pose, &verts);
+            let parts = |c: ConvexContact| (c.point_a, c.point_b, c.normal, c.depth);
+            assert_eq!(again.map(parts), new.map(parts), "at step {i}");
+            hits += usize::from(new.is_some());
+            remembered += usize::from(new.is_none() && before.is_some() && before == apart);
+        }
+        assert!(hits > 50 && remembered > 100, "{hits} {remembered}");
     }
 
     #[test]

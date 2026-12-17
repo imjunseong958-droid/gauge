@@ -93,15 +93,9 @@ impl MgpcgWorkspace {
         external_precond: Option<&dyn LinearPreconditionerSlot>,
     ) {
         let dims = self.dims;
-        let n = rhs.len();
         p_sol.fill(0.0);
         self.r.copy_from_slice(rhs);
-        let rhs_norm = self
-            .r
-            .iter()
-            .map(|&v| f64::from(v) * f64::from(v))
-            .sum::<f64>()
-            .sqrt();
+        let rhs_norm = dot(&self.r, &self.r).sqrt();
         if rhs_norm <= 1e-12 {
             return;
         }
@@ -117,24 +111,14 @@ impl MgpcgWorkspace {
         );
         self.d.copy_from_slice(&self.z);
 
-        let mut rz: f64 = self
-            .r
-            .iter()
-            .zip(&self.z)
-            .map(|(&a, &b)| f64::from(a) * f64::from(b))
-            .sum();
+        let mut rz = dot(&self.r, &self.z);
         if !(rz.is_finite() && rz > 1e-30) {
             return;
         }
 
         for _ in 0..max_iters.max(1) {
             apply_poisson_3d(dims, open_top, &self.d, &mut self.ad);
-            let d_ad: f64 = self
-                .d
-                .iter()
-                .zip(&self.ad)
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum();
+            let d_ad = dot(&self.d, &self.ad);
             if !(d_ad.is_finite() && d_ad > 1e-30) {
                 break;
             }
@@ -142,13 +126,9 @@ impl MgpcgWorkspace {
             if !alpha.is_finite() {
                 break;
             }
-            let mut r_norm_sq = 0.0f64;
-            for i in 0..n {
-                p_sol[i] += alpha * self.d[i];
-                self.r[i] -= alpha * self.ad[i];
-                r_norm_sq += f64::from(self.r[i]) * f64::from(self.r[i]);
-            }
-            if r_norm_sq.sqrt() <= stop_norm {
+            update(p_sol, &self.d, |p, d| p + alpha * d);
+            update(&mut self.r, &self.ad, |r, ad| r - alpha * ad);
+            if dot(&self.r, &self.r).sqrt() <= stop_norm {
                 break;
             }
             apply_precond_step(
@@ -158,19 +138,12 @@ impl MgpcgWorkspace {
                 &mut self.z,
                 external_precond,
             );
-            let rz_new: f64 = self
-                .r
-                .iter()
-                .zip(&self.z)
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum();
+            let rz_new = dot(&self.r, &self.z);
             if !(rz_new.is_finite() && rz_new > 1e-30) {
                 break;
             }
             let beta = (rz_new / rz) as f32;
-            for i in 0..n {
-                self.d[i] = self.z[i] + beta * self.d[i];
-            }
+            update(&mut self.d, &self.z, |d, z| z + beta * d);
             rz = rz_new;
         }
     }
@@ -186,11 +159,7 @@ fn apply_precond_step(
     if let Some(slot) = external {
         z.fill(0.0);
         if slot.apply(spec, None, r, z).is_ok() {
-            let rz: f64 = r
-                .iter()
-                .zip(z.iter())
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum();
+            let rz = dot(r, z);
             if rz.is_finite() && rz > 1e-30 && z.iter().all(|v| v.is_finite()) {
                 return;
             }
@@ -265,49 +234,80 @@ impl LinearPreconditionerSlot for MgVcyclePreconditioner {
     }
 }
 
+/// Fewest cells worth handing to another thread.
+const PER_THREAD: usize = 4096;
+
+/// Sets each `x` to `to(x, y)`.
+fn update(xs: &mut [f32], ys: &[f32], to: impl Fn(f32, f32) -> f32 + Sync) {
+    let xs = xs.par_iter_mut().with_min_len(PER_THREAD);
+    xs.zip(ys).for_each(|(x, &y)| *x = to(*x, y));
+}
+
+/// The sum of the products. Where it is cut in two depends on its length alone, so it is the same on
+/// any number of threads.
+fn dot(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() <= PER_THREAD {
+        let products = a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b));
+        return products.sum();
+    }
+    let half = a.len() / 2;
+    let ((a0, a1), (b0, b1)) = (a.split_at(half), b.split_at(half));
+    let (first, second) = rayon::join(|| dot(a0, b0), || dot(a1, b1));
+    first + second
+}
+
+/// The layers of a grid, `slab` cells each, numbered and shared out among the threads.
+fn slabs(
+    cells: &mut [f32],
+    slab: usize,
+) -> impl IndexedParallelIterator<Item = (usize, &mut [f32])> {
+    cells
+        .par_chunks_mut(slab)
+        .with_min_len(PER_THREAD.div_ceil(slab))
+        .enumerate()
+}
+
 /// Apply 3D 7-point MAC discrete Poisson operator `(A x)[i,j,k] = deg*x - sum_nbr x` in parallel.
 pub(super) fn apply_poisson_3d(dims: [usize; 3], open_top: bool, x: &[f32], out: &mut [f32]) {
     let [nx, ny, nz] = dims;
     let slab = nx * ny;
-    out.par_chunks_mut(slab)
-        .enumerate()
-        .for_each(|(k, out_slab)| {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let local = i + nx * j;
-                    let id = k * slab + local;
-                    let mut sum = 0.0f32;
-                    let mut deg = 0.0f32;
-                    if i > 0 {
-                        sum += x[id - 1];
-                        deg += 1.0;
-                    }
-                    if i + 1 < nx {
-                        sum += x[id + 1];
-                        deg += 1.0;
-                    }
-                    if j > 0 {
-                        sum += x[id - nx];
-                        deg += 1.0;
-                    }
-                    if j + 1 < ny {
-                        sum += x[id + nx];
-                        deg += 1.0;
-                    } else if open_top {
-                        deg += 1.0;
-                    }
-                    if k > 0 {
-                        sum += x[id - slab];
-                        deg += 1.0;
-                    }
-                    if k + 1 < nz {
-                        sum += x[id + slab];
-                        deg += 1.0;
-                    }
-                    out_slab[local] = deg * x[id] - sum;
+    slabs(out, slab).for_each(|(k, out_slab)| {
+        for j in 0..ny {
+            for i in 0..nx {
+                let local = i + nx * j;
+                let id = k * slab + local;
+                let mut sum = 0.0f32;
+                let mut deg = 0.0f32;
+                if i > 0 {
+                    sum += x[id - 1];
+                    deg += 1.0;
                 }
+                if i + 1 < nx {
+                    sum += x[id + 1];
+                    deg += 1.0;
+                }
+                if j > 0 {
+                    sum += x[id - nx];
+                    deg += 1.0;
+                }
+                if j + 1 < ny {
+                    sum += x[id + nx];
+                    deg += 1.0;
+                } else if open_top {
+                    deg += 1.0;
+                }
+                if k > 0 {
+                    sum += x[id - slab];
+                    deg += 1.0;
+                }
+                if k + 1 < nz {
+                    sum += x[id + slab];
+                    deg += 1.0;
+                }
+                out_slab[local] = deg * x[id] - sum;
             }
-        });
+        }
+    });
 }
 
 fn rbgs_color_sweep(
@@ -320,53 +320,51 @@ fn rbgs_color_sweep(
 ) {
     let [nx, ny, nz] = dims;
     let slab = nx * ny;
-    dst.par_chunks_mut(slab)
-        .enumerate()
-        .for_each(|(k, out_slab)| {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let local = i + nx * j;
-                    let id = k * slab + local;
-                    if (i + j + k) & 1 != parity {
-                        out_slab[local] = src[id];
-                        continue;
-                    }
-                    let mut sum = 0.0f32;
-                    let mut deg = 0.0f32;
-                    if i > 0 {
-                        sum += src[id - 1];
-                        deg += 1.0;
-                    }
-                    if i + 1 < nx {
-                        sum += src[id + 1];
-                        deg += 1.0;
-                    }
-                    if j > 0 {
-                        sum += src[id - nx];
-                        deg += 1.0;
-                    }
-                    if j + 1 < ny {
-                        sum += src[id + nx];
-                        deg += 1.0;
-                    } else if open_top {
-                        deg += 1.0;
-                    }
-                    if k > 0 {
-                        sum += src[id - slab];
-                        deg += 1.0;
-                    }
-                    if k + 1 < nz {
-                        sum += src[id + slab];
-                        deg += 1.0;
-                    }
-                    out_slab[local] = if deg > 0.0 {
-                        (sum + rhs[id]) / deg
-                    } else {
-                        0.0
-                    };
+    slabs(dst, slab).for_each(|(k, out_slab)| {
+        for j in 0..ny {
+            for i in 0..nx {
+                let local = i + nx * j;
+                let id = k * slab + local;
+                if (i + j + k) & 1 != parity {
+                    out_slab[local] = src[id];
+                    continue;
                 }
+                let mut sum = 0.0f32;
+                let mut deg = 0.0f32;
+                if i > 0 {
+                    sum += src[id - 1];
+                    deg += 1.0;
+                }
+                if i + 1 < nx {
+                    sum += src[id + 1];
+                    deg += 1.0;
+                }
+                if j > 0 {
+                    sum += src[id - nx];
+                    deg += 1.0;
+                }
+                if j + 1 < ny {
+                    sum += src[id + nx];
+                    deg += 1.0;
+                } else if open_top {
+                    deg += 1.0;
+                }
+                if k > 0 {
+                    sum += src[id - slab];
+                    deg += 1.0;
+                }
+                if k + 1 < nz {
+                    sum += src[id + slab];
+                    deg += 1.0;
+                }
+                out_slab[local] = if deg > 0.0 {
+                    (sum + rhs[id]) / deg
+                } else {
+                    0.0
+                };
             }
-        });
+        }
+    });
 }
 
 fn mg_vcycle_levels(levels: &mut [MgLevelBufs], open_top: bool, rhs: &[f32], x: &mut [f32]) {
@@ -374,7 +372,6 @@ fn mg_vcycle_levels(levels: &mut [MgLevelBufs], open_top: bool, rhs: &[f32], x: 
     let lvl = &mut head[0];
     let dims = lvl.dims;
     let [nx, ny, nz] = dims;
-    let n = nx * ny * nz;
     let can_coarsen = !tail.is_empty() && !lvl.c_rhs.is_empty();
 
     if !can_coarsen {
@@ -393,44 +390,30 @@ fn mg_vcycle_levels(levels: &mut [MgLevelBufs], open_top: bool, rhs: &[f32], x: 
 
     // Fine residual r_fine = rhs - A x into lvl.tmp.
     apply_poisson_3d(dims, open_top, x, &mut lvl.tmp);
-    for i in 0..n {
-        lvl.tmp[i] = rhs[i] - lvl.tmp[i];
-    }
+    update(&mut lvl.tmp, rhs, |ax, b| b - ax);
 
     // 2x2x2 box restriction onto coarse level.
     let cnx = nx.div_ceil(2);
     let cny = ny.div_ceil(2);
     let cnz = nz.div_ceil(2);
-    for ck in 0..cnz {
+    let tmp = &lvl.tmp;
+    slabs(&mut lvl.c_rhs, cnx * cny).for_each(|(ck, c_rhs)| {
         for cj in 0..cny {
             for ci in 0..cnx {
                 let mut acc = 0.0f32;
                 let mut cnt = 0.0f32;
-                for dz in 0..2 {
-                    let fz = ck * 2 + dz;
-                    if fz >= nz {
-                        continue;
-                    }
-                    for dy in 0..2 {
-                        let fy = cj * 2 + dy;
-                        if fy >= ny {
-                            continue;
-                        }
-                        for dx in 0..2 {
-                            let fx = ci * 2 + dx;
-                            if fx >= nx {
-                                continue;
-                            }
-                            acc += lvl.tmp[cidx(fx, fy, fz, nx, ny)];
+                for fz in (ck * 2..ck * 2 + 2).take_while(|&z| z < nz) {
+                    for fy in (cj * 2..cj * 2 + 2).take_while(|&y| y < ny) {
+                        for fx in (ci * 2..ci * 2 + 2).take_while(|&x| x < nx) {
+                            acc += tmp[cidx(fx, fy, fz, nx, ny)];
                             cnt += 1.0;
                         }
                     }
                 }
-                lvl.c_rhs[cidx(ci, cj, ck, cnx, cny)] =
-                    if cnt > 0.0 { 4.0 * (acc / cnt) } else { 0.0 };
+                c_rhs[ci + cnx * cj] = if cnt > 0.0 { 4.0 * (acc / cnt) } else { 0.0 };
             }
         }
-    }
+    });
 
     lvl.c_x.fill(0.0);
     mg_vcycle_levels(tail, open_top, &lvl.c_rhs, &mut lvl.c_x);
@@ -438,7 +421,7 @@ fn mg_vcycle_levels(levels: &mut [MgLevelBufs], open_top: bool, rhs: &[f32], x: 
     // Prolongation (exact transpose of box restriction): x_fine += e_coarse.
     let slab = nx * ny;
     let c_x = &lvl.c_x;
-    x.par_chunks_mut(slab).enumerate().for_each(|(fk, x_slab)| {
+    slabs(x, slab).for_each(|(fk, x_slab)| {
         let ck = (fk / 2).min(cnz - 1);
         for fj in 0..ny {
             let cj = (fj / 2).min(cny - 1);

@@ -12,9 +12,10 @@
 //!   via `v_p = (1 - alpha) v_pic + alpha (v_p + v_pic - v_prev_pic)` with smooth boundary taper
 //!   near domain walls, preserving high-energy liquid splashes while keeping APIC affine `C_p`.
 
+use super::transfer::{Bands, Stencil, PER_THREAD};
 use super::{
     add_id_scaled, bspline_weights, det33, kirchhoff_stress, lame_params, mul33, mul33_t,
-    reconstruct_svd, svd33, MpmMaterial, MpmSolver, M3, ZERO3,
+    reconstruct_svd, svd33, MpmMaterial, MpmParticle, MpmSolver, M3, ZERO3,
 };
 use rayon::prelude::*;
 
@@ -37,15 +38,7 @@ pub enum MpmIntegrator {
 /// Precomputed per-particle stencil & SPD tangent elasticity parameters cached once per substep
 /// so inner matrix-free CG iterations perform zero SVDs, logs, or powers.
 struct ParticleTangent {
-    bx: isize,
-    by: isize,
-    bz: isize,
-    fx: f64,
-    fy: f64,
-    fz: f64,
-    wx: [f64; 3],
-    wy: [f64; 3],
-    wz: [f64; 3],
+    stencil: Stencil,
     vol0: f64,
     fft: M3,
     mu: f64,
@@ -122,6 +115,7 @@ fn project_wall_mask(
 /// Borrowed grid geometry & mass layout for matrix-free iMPM operator application.
 struct ImpmGrid<'a> {
     tangents: &'a [ParticleTangent],
+    bands: &'a Bands,
     active_nodes: &'a [usize],
     grid_mass: &'a [f64],
     dims: [usize; 3],
@@ -135,49 +129,7 @@ struct ImpmGrid<'a> {
 struct ImpmScratch {
     u_full: Vec<[f64; 3]>,
     ku_full: Vec<[f64; 3]>,
-}
-
-#[inline]
-fn for_each_stencil(
-    pt: &ParticleTangent,
-    dims: [usize; 3],
-    dx: f64,
-    mut f: impl FnMut(usize, f64, [f64; 3]),
-) {
-    let [nx, ny, nz] = dims;
-    let stride_y = nx;
-    let stride_z = nx * ny;
-    for (dz, &wzk) in pt.wz.iter().enumerate() {
-        let iz = pt.bz + dz as isize;
-        if iz < 0 || iz >= nz as isize {
-            continue;
-        }
-        let dpos_z = (dz as f64 - pt.fz) * dx;
-        let base_z = iz as usize * stride_z;
-        for (dy, &wyj) in pt.wy.iter().enumerate() {
-            let iy = pt.by + dy as isize;
-            if iy < 0 || iy >= ny as isize {
-                continue;
-            }
-            let dpos_y = (dy as f64 - pt.fy) * dx;
-            let w_yz = wyj * wzk;
-            let base_yz = base_z + iy as usize * stride_y;
-            for (dx_i, &wxi) in pt.wx.iter().enumerate() {
-                let ix = pt.bx + dx_i as isize;
-                if ix < 0 || ix >= nx as isize {
-                    continue;
-                }
-                let w = wxi * w_yz;
-                if w > 0.0 {
-                    f(
-                        base_yz + ix as usize,
-                        w,
-                        [(dx_i as f64 - pt.fx) * dx, dpos_y, dpos_z],
-                    );
-                }
-            }
-        }
-    }
+    stress: Vec<M3>,
 }
 
 /// Matrix-free SPD operator application `out = Pi (M + dt^2 K) Pi u` on active grid nodes.
@@ -187,7 +139,7 @@ fn apply_impm_operator(
     u_active: &[[f64; 3]],
     out_active: &mut [[f64; 3]],
 ) {
-    let [nx, ny, _nz] = grid.dims;
+    let [nx, ny, nz] = grid.dims;
     let stride_y = nx;
     let stride_z = nx * ny;
     let d_inv = 4.0 / (grid.dx * grid.dx);
@@ -200,27 +152,54 @@ fn apply_impm_operator(
         scratch.ku_full[idx] = [0.0; 3];
     }
 
-    for pt in grid.tangents {
-        let mut dl = ZERO3;
-        for_each_stencil(pt, grid.dims, grid.dx, |idx, w, dp| {
-            let u = scratch.u_full[idx];
-            let s = w * d_inv;
-            for r in 0..3 {
-                dl[r][0] += s * u[r] * dp[0];
-                dl[r][1] += s * u[r] * dp[1];
-                dl[r][2] += s * u[r] * dp[2];
-            }
-        });
-        let a_dl = eval_stress_tangent(pt, dl);
-        let k_scale = pt.vol0 * d_inv;
-        for_each_stencil(pt, grid.dims, grid.dx, |idx, w, dp| {
-            let sw = w * k_scale;
-            let dst = &mut scratch.ku_full[idx];
-            dst[0] += sw * (a_dl[0][0] * dp[0] + a_dl[0][1] * dp[1] + a_dl[0][2] * dp[2]);
-            dst[1] += sw * (a_dl[1][0] * dp[0] + a_dl[1][1] * dp[1] + a_dl[1][2] * dp[2]);
-            dst[2] += sw * (a_dl[2][0] * dp[0] + a_dl[2][1] * dp[1] + a_dl[2][2] * dp[2]);
-        });
-    }
+    let ImpmScratch {
+        u_full,
+        ku_full,
+        stress,
+    } = scratch;
+    let tangents = grid.tangents.par_iter().with_min_len(PER_THREAD);
+    tangents
+        .map(|pt| {
+            let mut dl = ZERO3;
+            let layers = 0..nz;
+            pt.stencil.each(
+                grid.dims,
+                grid.dx,
+                &layers,
+                #[inline(always)]
+                |n, w, dp| {
+                    let u = u_full[n];
+                    let s = w * d_inv;
+                    for r in 0..3 {
+                        dl[r][0] += s * u[r] * dp[0];
+                        dl[r][1] += s * u[r] * dp[1];
+                        dl[r][2] += s * u[r] * dp[2];
+                    }
+                },
+            );
+            eval_stress_tangent(pt, dl)
+        })
+        .collect_into_vec(stress);
+    let ku_bands = ku_full.par_chunks_mut(grid.bands.nodes());
+    grid.bands.fill(ku_bands, |ku, layers, inside| {
+        for &i in inside {
+            let (pt, a_dl) = (&grid.tangents[i as usize], stress[i as usize]);
+            let k_scale = pt.vol0 * d_inv;
+            pt.stencil.each(
+                grid.dims,
+                grid.dx,
+                layers,
+                #[inline(always)]
+                |n, w, dp| {
+                    let sw = w * k_scale;
+                    let dst = &mut ku[n];
+                    dst[0] += sw * (a_dl[0][0] * dp[0] + a_dl[0][1] * dp[1] + a_dl[0][2] * dp[2]);
+                    dst[1] += sw * (a_dl[1][0] * dp[0] + a_dl[1][1] * dp[1] + a_dl[1][2] * dp[2]);
+                    dst[2] += sw * (a_dl[2][0] * dp[0] + a_dl[2][1] * dp[1] + a_dl[2][2] * dp[2]);
+                },
+            );
+        }
+    });
 
     // 3. Combine `(M + dt^2 K) u` and project onto constrained boundary subspace `Pi`.
     for (slot, (&idx, &u)) in out_active
@@ -228,7 +207,7 @@ fn apply_impm_operator(
         .zip(grid.active_nodes.iter().zip(u_active.iter()))
     {
         let m = grid.grid_mass[idx];
-        let ku = scratch.ku_full[idx];
+        let ku = ku_full[idx];
         let mut um = u;
         project_wall_mask(&mut um, idx, stride_y, stride_z, grid.pad, grid.hi);
         let mut val = [
@@ -250,18 +229,9 @@ fn build_particle_tangents(solver: &MpmSolver, dt: f64) -> Vec<ParticleTangent> 
 
     solver
         .particles
-        .iter()
+        .par_iter()
+        .with_min_len(PER_THREAD)
         .map(|p| {
-            let gx = (p.pos[0] - origin[0]) * inv_dx;
-            let gy = (p.pos[1] - origin[1]) * inv_dx;
-            let gz = (p.pos[2] - origin[2]) * inv_dx;
-            let bx = (gx - 0.5).floor() as isize;
-            let by = (gy - 0.5).floor() as isize;
-            let bz = (gz - 0.5).floor() as isize;
-            let fx = gx - bx as f64;
-            let fy = gy - by as f64;
-            let fz = gz - bz as f64;
-
             let (fft, mu, lambda, alpha_psd, mode) = match material {
                 MpmMaterial::NeoHookean {
                     youngs_modulus,
@@ -307,15 +277,7 @@ fn build_particle_tangents(solver: &MpmSolver, dt: f64) -> Vec<ParticleTangent> 
             };
 
             ParticleTangent {
-                bx,
-                by,
-                bz,
-                fx,
-                fy,
-                fz,
-                wx: bspline_weights(fx),
-                wy: bspline_weights(fy),
-                wz: bspline_weights(fz),
+                stencil: Stencil::at(p.pos, origin, inv_dx),
                 vol0: p.vol0,
                 fft,
                 mu,
@@ -357,87 +319,63 @@ pub(super) fn substep_implicit_or_flip(
     let d_inv = 4.0 * inv_dx * inv_dx;
     let n_cells = solver.grid_mass.len();
 
-    // 1. Reset mass, pure-momentum (`prev`), and internal-stress-impulse (`grid_v`) accumulators.
-    solver.grid_mass.fill(0.0);
-    solver.grid_vx.fill(0.0);
-    solver.grid_vy.fill(0.0);
-    solver.grid_vz.fill(0.0);
+    // 1. Pure-momentum (`prev`) accumulators next to the mass and stress-impulse (`grid_v`) ones.
     let mut prev_vx = vec![0.0_f64; n_cells];
     let mut prev_vy = vec![0.0_f64; n_cells];
     let mut prev_vz = vec![0.0_f64; n_cells];
 
     // 2. Separated P2G: scatter pure APIC momentum into `prev_v*` and stress impulse `-dt V0 D^-1 tau`
     //    into `grid_v*` so both Narrow-Band FLIP and Implicit CG have exact pre-force velocities.
-    for p in &solver.particles {
-        let gx = (p.pos[0] - origin[0]) * inv_dx;
-        let gy = (p.pos[1] - origin[1]) * inv_dx;
-        let gz = (p.pos[2] - origin[2]) * inv_dx;
-        let bx = (gx - 0.5).floor() as isize;
-        let by = (gy - 0.5).floor() as isize;
-        let bz = (gz - 0.5).floor() as isize;
-        let fx = gx - bx as f64;
-        let fy = gy - by as f64;
-        let fz = gz - bz as f64;
-        let wx = bspline_weights(fx);
-        let wy = bspline_weights(fy);
-        let wz = bspline_weights(fz);
-
-        let tau = kirchhoff_stress(p, material);
-        let stress_scale = -dt * p.vol0 * d_inv;
-        let mv = [p.mass * p.vel[0], p.mass * p.vel[1], p.mass * p.vel[2]];
-
-        for (dz, &wzk) in wz.iter().enumerate() {
-            let iz = bz + dz as isize;
-            if iz < 0 || iz >= nz as isize {
-                continue;
+    let particles = &solver.particles;
+    let stresses: Vec<M3> = particles
+        .par_iter()
+        .with_min_len(PER_THREAD)
+        .map(|p| kirchhoff_stress(p, material))
+        .collect();
+    let stencil = |p: &MpmParticle| Stencil::at(p.pos, origin, inv_dx);
+    let dims = solver.config.dims;
+    let bands = Bands::new(dims, particles.iter().map(stencil));
+    let nodes = bands.nodes();
+    bands.fill(
+        solver
+            .grid_mass
+            .par_chunks_mut(nodes)
+            .zip(prev_vx.par_chunks_mut(nodes))
+            .zip(prev_vy.par_chunks_mut(nodes))
+            .zip(prev_vz.par_chunks_mut(nodes))
+            .zip(solver.grid_vx.par_chunks_mut(nodes))
+            .zip(solver.grid_vy.par_chunks_mut(nodes))
+            .zip(solver.grid_vz.par_chunks_mut(nodes)),
+        |((((((mass, px), py), pz), vx), vy), vz), layers, inside| {
+            for band in [&mut *mass, &mut *vx, &mut *vy, &mut *vz] {
+                band.fill(0.0);
             }
-            let dpos_z = (dz as f64 - fz) * dx;
-            let base_z = iz as usize * stride_z;
-            for (dy, &wyj) in wy.iter().enumerate() {
-                let iy = by + dy as isize;
-                if iy < 0 || iy >= ny as isize {
-                    continue;
-                }
-                let dpos_y = (dy as f64 - fy) * dx;
-                let w_yz = wyj * wzk;
-                let base_yz = base_z + iy as usize * stride_y;
-                for (dx_i, &wxi) in wx.iter().enumerate() {
-                    let ix = bx + dx_i as isize;
-                    if ix < 0 || ix >= nx as isize {
-                        continue;
-                    }
-                    let w = wxi * w_yz;
-                    if w <= 0.0 {
-                        continue;
-                    }
-                    let dpos_x = (dx_i as f64 - fx) * dx;
-                    let idx = base_yz + ix as usize;
-                    solver.grid_mass[idx] += w * p.mass;
-                    prev_vx[idx] += w
-                        * (mv[0]
-                            + p.mass
-                                * (p.c[0][0] * dpos_x + p.c[0][1] * dpos_y + p.c[0][2] * dpos_z));
-                    prev_vy[idx] += w
-                        * (mv[1]
-                            + p.mass
-                                * (p.c[1][0] * dpos_x + p.c[1][1] * dpos_y + p.c[1][2] * dpos_z));
-                    prev_vz[idx] += w
-                        * (mv[2]
-                            + p.mass
-                                * (p.c[2][0] * dpos_x + p.c[2][1] * dpos_y + p.c[2][2] * dpos_z));
-                    solver.grid_vx[idx] += w
-                        * stress_scale
-                        * (tau[0][0] * dpos_x + tau[0][1] * dpos_y + tau[0][2] * dpos_z);
-                    solver.grid_vy[idx] += w
-                        * stress_scale
-                        * (tau[1][0] * dpos_x + tau[1][1] * dpos_y + tau[1][2] * dpos_z);
-                    solver.grid_vz[idx] += w
-                        * stress_scale
-                        * (tau[2][0] * dpos_x + tau[2][1] * dpos_y + tau[2][2] * dpos_z);
-                }
+            for &i in inside {
+                let (p, tau) = (&particles[i as usize], stresses[i as usize]);
+                let (m, affine) = (p.mass, p.c);
+                let stress_scale = -dt * p.vol0 * d_inv;
+                let mv = p.vel.map(|v| p.mass * v);
+                let along = |m: &M3, r: usize, d: [f64; 3]| {
+                    m[r][0] * d[0] + m[r][1] * d[1] + m[r][2] * d[2]
+                };
+                stencil(p).each(
+                    dims,
+                    dx,
+                    layers,
+                    #[inline(always)]
+                    |n, w, d| {
+                        mass[n] += w * m;
+                        px[n] += w * (mv[0] + m * along(&affine, 0, d));
+                        py[n] += w * (mv[1] + m * along(&affine, 1, d));
+                        pz[n] += w * (mv[2] + m * along(&affine, 2, d));
+                        vx[n] += w * stress_scale * along(&tau, 0, d);
+                        vy[n] += w * stress_scale * along(&tau, 1, d);
+                        vz[n] += w * stress_scale * along(&tau, 2, d);
+                    },
+                );
             }
-        }
-    }
+        },
+    );
 
     // 3. Collect active nodes & normalize pre-force velocity `v_prev`.
     let mut active_nodes = Vec::new();
@@ -494,6 +432,7 @@ pub(super) fn substep_implicit_or_flip(
             // Computing `b = r0 - dt^2 K (Pi v^n)` directly stabilizes high-velocity impacts too!
             let impm_grid = ImpmGrid {
                 tangents: &tangents,
+                bands: &bands,
                 active_nodes: &active_nodes,
                 grid_mass: &solver.grid_mass,
                 dims: solver.config.dims,
@@ -505,6 +444,7 @@ pub(super) fn substep_implicit_or_flip(
             let mut impm_scratch = ImpmScratch {
                 u_full: vec![[0.0; 3]; n_cells],
                 ku_full: vec![[0.0; 3]; n_cells],
+                stress: Vec::new(),
             };
             let mut av_prev = vec![[0.0; 3]; n_act];
             apply_impm_operator(&impm_grid, &mut impm_scratch, &v_prev_act, &mut av_prev);
@@ -977,13 +917,16 @@ mod tests {
         let mut scratch = ImpmScratch {
             u_full: vec![[0.0; 3]; n_cells],
             ku_full: vec![[0.0; 3]; n_cells],
+            stress: Vec::new(),
         };
         let mut au = vec![[0.0; 3]; active.len()];
         let mut aw = vec![[0.0; 3]; active.len()];
         let pad = solver.config.boundary_pad;
         let hi = [nx - 1 - pad, ny - 1 - pad, nz - 1 - pad];
+        let bands = Bands::new(solver.config.dims, tangents.iter().map(|t| t.stencil));
         let grid = ImpmGrid {
             tangents: &tangents,
+            bands: &bands,
             active_nodes: &active,
             grid_mass: &solver.grid_mass,
             dims: solver.config.dims,

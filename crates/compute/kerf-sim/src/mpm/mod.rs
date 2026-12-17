@@ -21,12 +21,14 @@
 //!     to `.kvdb` and renderable in `kerf-compose`.
 
 mod implicit_flip;
+mod transfer;
 
 pub use implicit_flip::MpmIntegrator;
 
 use kerf_geom::geo::{GeoError, GeoTable};
 use kerf_geom::vdb::{SparseSdf, SparseVolume};
 use rayon::prelude::*;
+use transfer::{Bands, Stencil, PER_THREAD};
 
 type M3 = [[f64; 3]; 3];
 
@@ -397,9 +399,12 @@ impl MpmSolver {
         let substeps = self.compute_cfl_substeps(dt);
         let sub_dt = dt / substeps as f64;
 
-        for _ in 0..substeps {
-            self.substep_with_solids(sub_dt, &[], &mut [], &mut 0.0);
-        }
+        // On a pool thread, so that each of a substep's loops need not be handed over to the pool.
+        rayon::scope(|_| {
+            for _ in 0..substeps {
+                self.substep_with_solids(sub_dt, &[], &mut [], &mut 0.0);
+            }
+        });
 
         Ok(self.stats(substeps))
     }
@@ -498,138 +503,56 @@ impl MpmSolver {
         let friction = self.config.boundary_friction.clamp(0.0, 1.0);
         let damp = (-self.config.linear_damping.max(0.0) * dt).exp();
 
-        // 1. Reset reusable flat Eulerian grid buffers (zero allocations).
-        self.grid_mass.fill(0.0);
-        self.grid_vx.fill(0.0);
-        self.grid_vy.fill(0.0);
-        self.grid_vz.fill(0.0);
-
         let stride_y = nx;
         let stride_z = nx * ny;
         let d_inv = 4.0 * inv_dx * inv_dx;
 
-        // 2. Fused MLS-MPM + APIC Particle-to-Grid (P2G) scatter.
-        // For >= 1024 particles, scatter in Rayon-parallel chunks into per-chunk grid buffers and
-        // fold deterministically in chunk order (zero data races, zero unsafe, bit-deterministic).
-        let scatter_particle =
-            |p: &MpmParticle, gm: &mut [f64], gvx: &mut [f64], gvy: &mut [f64], gvz: &mut [f64]| {
-                let gx = (p.pos[0] - origin[0]) * inv_dx;
-                let gy = (p.pos[1] - origin[1]) * inv_dx;
-                let gz = (p.pos[2] - origin[2]) * inv_dx;
-                let bx = (gx - 0.5).floor() as isize;
-                let by = (gy - 0.5).floor() as isize;
-                let bz = (gz - 0.5).floor() as isize;
-                let fx = gx - bx as f64;
-                let fy = gy - by as f64;
-                let fz = gz - bz as f64;
-                let wx = bspline_weights(fx);
-                let wy = bspline_weights(fy);
-                let wz = bspline_weights(fz);
-
+        // 1. The stress and affine momentum that each particle adds to its nodes.
+        let loads: Vec<M3> = self
+            .particles
+            .par_iter()
+            .with_min_len(PER_THREAD)
+            .map(|p| {
                 let tau = kirchhoff_stress(p, material);
                 let stress_scale = -dt * p.vol0 * d_inv;
-                let q = [
-                    [
-                        stress_scale * tau[0][0] + p.mass * p.c[0][0],
-                        stress_scale * tau[0][1] + p.mass * p.c[0][1],
-                        stress_scale * tau[0][2] + p.mass * p.c[0][2],
-                    ],
-                    [
-                        stress_scale * tau[1][0] + p.mass * p.c[1][0],
-                        stress_scale * tau[1][1] + p.mass * p.c[1][1],
-                        stress_scale * tau[1][2] + p.mass * p.c[1][2],
-                    ],
-                    [
-                        stress_scale * tau[2][0] + p.mass * p.c[2][0],
-                        stress_scale * tau[2][1] + p.mass * p.c[2][1],
-                        stress_scale * tau[2][2] + p.mass * p.c[2][2],
-                    ],
-                ];
-                let mv = [p.mass * p.vel[0], p.mass * p.vel[1], p.mass * p.vel[2]];
+                [0, 1, 2].map(|r| [0, 1, 2].map(|c| stress_scale * tau[r][c] + p.mass * p.c[r][c]))
+            })
+            .collect();
 
-                for (dz, &wz_k) in wz.iter().enumerate() {
-                    let iz = bz + dz as isize;
-                    if iz < 0 || iz >= nz as isize {
-                        continue;
-                    }
-                    let dpos_z = (dz as f64 - fz) * dx;
-                    let base_z = iz as usize * stride_z;
-                    for (dy, &wy_j) in wy.iter().enumerate() {
-                        let iy = by + dy as isize;
-                        if iy < 0 || iy >= ny as isize {
-                            continue;
-                        }
-                        let dpos_y = (dy as f64 - fy) * dx;
-                        let w_yz = wy_j * wz_k;
-                        let base_yz = base_z + iy as usize * stride_y;
-                        for (dx_i, &wx_i) in wx.iter().enumerate() {
-                            let ix = bx + dx_i as isize;
-                            if ix < 0 || ix >= nx as isize {
-                                continue;
-                            }
-                            let w = wx_i * w_yz;
-                            if w <= 0.0 {
-                                continue;
-                            }
-                            let dpos_x = (dx_i as f64 - fx) * dx;
-                            let idx = base_yz + ix as usize;
-                            gm[idx] += w * p.mass;
-                            gvx[idx] += w
-                                * (mv[0] + q[0][0] * dpos_x + q[0][1] * dpos_y + q[0][2] * dpos_z);
-                            gvy[idx] += w
-                                * (mv[1] + q[1][0] * dpos_x + q[1][1] * dpos_y + q[1][2] * dpos_z);
-                            gvz[idx] += w
-                                * (mv[2] + q[2][0] * dpos_x + q[2][1] * dpos_y + q[2][2] * dpos_z);
-                        }
-                    }
+        // 2. Fused MLS-MPM + APIC Particle-to-Grid (P2G) scatter into the reused grid buffers.
+        let stencil = |p: &MpmParticle| Stencil::at(p.pos, origin, inv_dx);
+        let bands = Bands::new([nx, ny, nz], self.particles.iter().map(stencil));
+        let nodes = bands.nodes();
+        let particles = &self.particles;
+        bands.fill(
+            self.grid_mass
+                .par_chunks_mut(nodes)
+                .zip(self.grid_vx.par_chunks_mut(nodes))
+                .zip(self.grid_vy.par_chunks_mut(nodes))
+                .zip(self.grid_vz.par_chunks_mut(nodes)),
+            |(((mass, vx), vy), vz), layers, inside| {
+                for band in [&mut *mass, &mut *vx, &mut *vy, &mut *vz] {
+                    band.fill(0.0);
                 }
-            };
-
-        let n_cells = self.grid_mass.len();
-        if self.particles.len() >= 1024 && n_cells <= 262_144 {
-            struct PartialGrid {
-                mass: Vec<f64>,
-                vx: Vec<f64>,
-                vy: Vec<f64>,
-                vz: Vec<f64>,
-            }
-            let n_chunks = rayon::current_num_threads().clamp(2, 16);
-            let chunk_size = self.particles.len().div_ceil(n_chunks);
-            let partials: Vec<PartialGrid> = self
-                .particles
-                .par_chunks(chunk_size)
-                .map(|chunk| {
-                    let mut g = PartialGrid {
-                        mass: vec![0.0; n_cells],
-                        vx: vec![0.0; n_cells],
-                        vy: vec![0.0; n_cells],
-                        vz: vec![0.0; n_cells],
-                    };
-                    for p in chunk {
-                        scatter_particle(p, &mut g.mass, &mut g.vx, &mut g.vy, &mut g.vz);
-                    }
-                    g
-                })
-                .collect();
-            for g in partials {
-                for i in 0..n_cells {
-                    self.grid_mass[i] += g.mass[i];
-                    self.grid_vx[i] += g.vx[i];
-                    self.grid_vy[i] += g.vy[i];
-                    self.grid_vz[i] += g.vz[i];
+                for &i in inside {
+                    let (p, q) = (&particles[i as usize], loads[i as usize]);
+                    let m = p.mass;
+                    let mv = p.vel.map(|v| p.mass * v);
+                    stencil(p).each(
+                        [nx, ny, nz],
+                        dx,
+                        layers,
+                        #[inline(always)]
+                        |n, w, d| {
+                            mass[n] += w * m;
+                            vx[n] += w * (mv[0] + q[0][0] * d[0] + q[0][1] * d[1] + q[0][2] * d[2]);
+                            vy[n] += w * (mv[1] + q[1][0] * d[0] + q[1][1] * d[1] + q[1][2] * d[2]);
+                            vz[n] += w * (mv[2] + q[2][0] * d[0] + q[2][1] * d[1] + q[2][2] * d[2]);
+                        },
+                    );
                 }
-            }
-        } else {
-            for p in &self.particles {
-                scatter_particle(
-                    p,
-                    &mut self.grid_mass,
-                    &mut self.grid_vx,
-                    &mut self.grid_vy,
-                    &mut self.grid_vz,
-                );
-            }
-        }
+            },
+        );
 
         // 3. Parallel Eulerian Grid Momentum -> Velocity + Gravity + Wall Boundaries.
         let gx_dt = gravity[0] * dt;
@@ -1378,6 +1301,49 @@ mod tests {
             vol.active_block_count() > 0,
             "extracted SparseVolume must contain active density blocks"
         );
+    }
+
+    #[test]
+    fn mpm_moves_the_same_on_any_number_of_threads() {
+        let run = |integrator, threads| {
+            let mut s = MpmSolver::new(MpmConfig {
+                dims: [24; 3],
+                voxel_size: 0.05,
+                integrator,
+                ..Default::default()
+            })
+            .unwrap();
+            let h = 0.025;
+            for i in 0..14 * 14 * 14 {
+                let at = [i % 14, i / 14 % 14, i / 196].map(|c| f64::from(c) * h + 0.21);
+                s.add_particle(at, [0.4, -1.0, 0.2], 1000.0 * h * h * h, h * h * h)
+                    .unwrap();
+            }
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            pool.build().unwrap().install(|| {
+                for _ in 0..2 {
+                    s.step(1.0 / 60.0).unwrap();
+                }
+            });
+            let state = s.particles().iter().map(|p| (p.pos, p.vel, p.c, p.f));
+            state.collect::<Vec<_>>()
+        };
+        for integrator in [
+            MpmIntegrator::default(),
+            MpmIntegrator::ImplicitCg {
+                max_cg_iters: 8,
+                tol: 1e-4,
+            },
+        ] {
+            let one = run(integrator, 1);
+            assert!(
+                one.iter().any(|(_, vel, ..)| vel[1] != -1.0),
+                "it should move"
+            );
+            for threads in [2, 5] {
+                assert!(one == run(integrator, threads), "{integrator:?} {threads}");
+            }
+        }
     }
 
     #[test]

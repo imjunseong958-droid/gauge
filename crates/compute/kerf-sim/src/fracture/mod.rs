@@ -559,9 +559,10 @@ impl FractureWorld {
             if fi && fj {
                 continue;
             }
+            let mut apart = None;
             // Wake sleeping/locked cluster if an awake moving piece actually hits it.
             if ((fi && self.pieces[i].inv_mass > 0.0) || (fj && self.pieces[j].inv_mass > 0.0))
-                && shard_contact(&self.pieces[i], &self.pieces[j], 0.0).is_some()
+                && shard_contact(&self.pieces[i], &self.pieces[j], 0.0, &mut apart).is_some()
             {
                 if fi && self.pieces[i].inv_mass > 0.0 {
                     wake_seeds.push(i);
@@ -570,7 +571,7 @@ impl FractureWorld {
                     wake_seeds.push(j);
                 }
             }
-            active_pairs.push((i, j));
+            active_pairs.push((i, j, apart));
         }
         if !wake_seeds.is_empty() {
             self.wake_islands_containing(&wake_seeds);
@@ -678,8 +679,8 @@ impl FractureWorld {
             }
 
             // 3b. Exact 3D GJK/EPA shard-to-shard positional separation over BVH broadphase pairs.
-            for &(i, j) in &active_pairs {
-                if let Some(c) = shard_contact(&self.pieces[i], &self.pieces[j], 0.0) {
+            for &mut (i, j, ref mut apart) in &mut active_pairs {
+                if let Some(c) = shard_contact(&self.pieces[i], &self.pieces[j], 0.0, apart) {
                     let r_i = sub3(c.point_a, self.pieces[i].pose.trans);
                     let r_j = sub3(c.point_b, self.pieces[j].pose.trans);
                     let wi = effective_inv_mass(&self.pieces[i], r_i, c.normal);
@@ -765,8 +766,8 @@ impl FractureWorld {
         }
 
         // 4b. Velocity-level restitution & Coulomb friction for GJK/EPA colliding shard pairs.
-        for &(i, j) in &active_pairs {
-            if let Some(c) = shard_contact(&self.pieces[i], &self.pieces[j], 1e-4) {
+        for &mut (i, j, ref mut apart) in &mut active_pairs {
+            if let Some(c) = shard_contact(&self.pieces[i], &self.pieces[j], 1e-4, apart) {
                 if touching_support[i] || touching_support[j] {
                     touching_support[i] = true;
                     touching_support[j] = true;

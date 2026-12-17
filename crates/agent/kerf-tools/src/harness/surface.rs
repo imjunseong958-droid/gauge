@@ -85,7 +85,9 @@ const PRODUCE: &[(&str, &str, &[&str], &[&str])] = &[
     (
         "render",
         "render",
-        &["quality", "from", "to", "sequence", "proposal"],
+        &[
+            "quality", "codec", "name", "from", "to", "sequence", "proposal",
+        ],
         &[],
     ),
     (
@@ -261,7 +263,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 })
                 .collect();
             (
-                "Make a deliverable or a media: `op` `render` (draft/full video job), `handoff`, `export_kpb` (G-buffer `.kpb` or `.kpb2`), `make` (run a media's generation steps), `preview`, `job`, `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
+                "Make a deliverable or a media: `op` `render` (draft/full video job, or the `review`/`master` file into `deliveries/`), `handoff`, `export_kpb` (G-buffer `.kpb` or `.kpb2`), `make` (run a media's generation steps), `preview`, `job`, `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
                 ops_schema(&sources),
                 writes,
             )

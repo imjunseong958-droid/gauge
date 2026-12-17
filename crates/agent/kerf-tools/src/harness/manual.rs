@@ -216,14 +216,16 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth re
     },
     Topic {
         name: "handoff",
-        summary: "Exporting `.otio` and `.fcpxml` timelines via `produce(op=\"handoff\", handoff=...)` and `notCarried`.",
+        summary: "Exporting `.otio` and `.fcpxml` timelines and `.srt`/`.vtt` captions via `produce(op=\"handoff\", handoff=...)`, and `notCarried`.",
         body: "\
 # Timeline Handoff (`produce(op=\"handoff\", handoff=\"otio\"|\"fcpxml\")`)
 
 - Writes the whole sequence into `deliveries/` with no Python or FFmpeg: `otio` (OpenTimelineIO JSON for DaVinci Resolve & Premiere Pro) or `fcpxml` (FCPXML 1.9 for Final Cut Pro & DaVinci Resolve).
 - Always tell the user what `notCarried` and `check` report:
   - Generators, titles, and nested sequences arrive as gaps; captions, clip properties, masks, effects, links, and mix are omitted;
-  - Speed ramps export as overall speed and reverse as forward; non-dissolve transitions become dissolves (and in `fcpxml`, off-V1 transitions become cuts and tracks above V1 become connected clips); `otio` carries no frame size.",
+  - Speed ramps export as overall speed and reverse as forward; non-dissolve transitions become dissolves (and in `fcpxml`, off-V1 transitions become cuts and tracks above V1 become connected clips); `otio` carries no frame size.
+- `handoff=\"srt\"|\"vtt\"` writes the sequence's captions beside them, as subtitles a player or a platform reads; a sequence with none is refused.
+- The finished video is `produce(op=\"render\", quality=\"master\")` (ProRes 422 HQ) or `quality=\"review\"` (H.264 to send round), written into `deliveries/` under the sequence's name (`name` for another, `codec` for another codec); poll it with `job` and `wait`, then tell the person where the file is.",
     },
     Topic {
         name: "python",

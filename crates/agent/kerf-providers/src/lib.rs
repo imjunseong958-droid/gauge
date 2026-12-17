@@ -1752,6 +1752,23 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_says_what_was_handed_off_and_what_is_the_cut_itself() {
+        // A hand-off names its format; a render says whether it is the cut the person keeps.
+        let handed = summarize_tool_result(&json!({
+            "result": {"handoff": "srt", "output": "/project/deliveries/Cut.srt"},
+        }));
+        assert!(handed.handoff && !handed.deliverable);
+        assert_eq!(handed.artifact_paths, vec!["/project/deliveries/Cut.srt"]);
+        let rendered = summarize_tool_result(&json!({
+            "result": {"status": "completed", "deliverable": true, "output": "/project/deliveries/Cut.mov"},
+        }));
+        assert!(rendered.deliverable && !rendered.handoff);
+        // A key of that name that names no format hands nothing off.
+        let other = summarize_tool_result(&json!({"result": {"handoff": null}}));
+        assert!(!other.handoff);
+    }
+
+    #[test]
     fn agent_events_expose_bounded_tool_summaries_without_raw_payloads() {
         let targets = summarize_targets(&json!({
             "command": {

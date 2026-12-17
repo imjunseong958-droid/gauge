@@ -814,6 +814,126 @@ fn asked_through_claude_code(
     Some((answered["result"].clone(), kept))
 }
 
+/// What an agent made for the person to take is kept with its answer, said from the project's
+/// folder: the cut once its render is over, and a hand-off as it is written. A render that
+/// has only started, and a draft, leave nothing to take.
+#[cfg(unix)]
+#[test]
+fn what_an_agent_makes_for_the_person_to_take_is_kept_with_its_answer() {
+    let test = "api::what_an_agent_makes_for_the_person_to_take_is_kept_with_its_answer";
+    let named = std::env::temp_dir()
+        .join(format!("kq-files-{}", std::process::id()))
+        .join("claude");
+    if !alone(
+        test,
+        &[
+            ("KERF_CLAUDE_BIN", named.as_os_str()),
+            ("KERF_MCP_BIN", "kerf-mcp".as_ref()),
+        ],
+    ) {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new();
+    fs::write(
+        project.0.join("project.kerf"),
+        "kerf 1\nproject name=\"Files\"\n\
+         sequence s1 name=\"Cut\" rate=24 size=64x64 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip g1 gen=solid@1 at=0f dur=12f\n",
+    )
+    .unwrap();
+    let at = |file: &str| project.0.join(file).to_string_lossy().into_owned();
+    // What `produce` answers, in the order an agent would hear it.
+    let answers = [
+        json!({"job": "r1", "status": "running", "deliverable": true,
+            "output": at("deliveries/Cut_master.mov")}),
+        json!({"job": "r1", "status": "completed", "deliverable": true,
+            "output": at("deliveries/Cut_master.mov")}),
+        json!({"handoff": "srt", "sequence": "s1", "output": at("deliveries/Cut.srt")}),
+        json!({"job": "r2", "status": "completed", "deliverable": false,
+            "output": at("renders/draft.mp4")}),
+    ];
+    let claude = PathBuf::from(std::env::var_os("KERF_CLAUDE_BIN").unwrap());
+    let folder = Project(claude.parent().unwrap().to_owned());
+    fs::create_dir_all(&folder.0).unwrap();
+    let mut said = vec![
+        json!({"type": "system", "subtype": "init", "session_id": "stand-in", "mcp_servers": []}),
+    ];
+    for (index, answer) in answers.iter().enumerate() {
+        let id = format!("t{index}");
+        said.push(
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use",
+            "id": id, "name": "mcp__kerf__produce", "input": {"op": "render"}}]}}),
+        );
+        said.push(json!({"type": "user", "message": {"content": [{"type": "tool_result",
+            "tool_use_id": id,
+            "content": [{"type": "text", "text": json!({"ok": true, "result": answer}).to_string()}]}]}}));
+    }
+    said.push(
+        json!({"type": "result", "subtype": "success", "is_error": false,
+        "result": "The master is in deliveries."}),
+    );
+    let said: String = said.iter().map(|line| format!("{line}\n")).collect();
+    fs::write(folder.0.join("said.jsonl"), said).unwrap();
+    fs::write(&claude, REPLAYING_CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut bridge = Bridge::open(&project.0, &kerfd());
+    assert!(send(
+        &mut bridge,
+        &json!({"type": "agent", "text": "Give me the master", "provider": "claude-code"})
+    ));
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let kept = loop {
+        match poll(&mut bridge) {
+            Some(event)
+                if event["type"] == "conversation" && event["items"][1]["kind"] == "kerf" =>
+            {
+                break event["items"][1].clone();
+            }
+            Some(event) => events.push(event),
+            None => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the turn was not kept: {events:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert_eq!(
+        kept["files"],
+        json!(["deliveries/Cut_master.mov", "deliveries/Cut.srt"]),
+        "{kept}"
+    );
+    let steps: Vec<&str> = kept["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step.as_str())
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            "Rendering Cut_master.mov",
+            "Rendered Cut_master.mov",
+            "Exported Cut.srt",
+            "Rendered draft.mp4"
+        ],
+        "{kept}"
+    );
+    // The file of the conversation keeps them, for the next time it is opened.
+    let on_disk = fs::read_dir(project.0.join(".kerf").join("conversations"))
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.ok()?.path()).ok())
+        .collect::<String>();
+    assert!(on_disk.contains("deliveries/Cut_master.mov"), "{on_disk}");
+}
+
 /// An agent's ask reaches the editor in the parts kerf-mcp wrote its words from, in the
 /// conversation that keeps it: the editor shows those, and does
 /// not read them back out of words worded for the agent.

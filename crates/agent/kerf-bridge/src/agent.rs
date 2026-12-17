@@ -652,6 +652,10 @@ impl TurnEvents<'_> {
                 );
                 if let Some(turn) = self.turn.as_deref_mut() {
                     turn.step_with_ok(&text, ok);
+                    // What it made for the person to take is kept with the answer.
+                    if let Some(file) = steps::made_file(&name, ok, &summary) {
+                        turn.file(self.directory, file);
+                    }
                 }
                 // A script the person is asked to run: a button for it once the turn ends.
                 if ok

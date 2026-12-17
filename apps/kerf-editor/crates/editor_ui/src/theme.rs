@@ -602,6 +602,10 @@ pub mod layout {
     /// How far the line under the composer's box stands up from the
     /// window's foot.
     pub const COMPOSER_FOOT: f32 = 18.0;
+    /// A file a turn made, in the conversation: its row, and the widest it
+    /// is.
+    pub const FILE_ROW: f32 = 60.0;
+    pub const FILE_ROW_WIDE: f32 = 460.0;
     /// All work, the sheet over the window: its column at its widest, with
     /// how far what is in it keeps from the window's sides; a row's least
     /// height and how far its words are in from its ends; the room over a

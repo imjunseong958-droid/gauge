@@ -965,6 +965,118 @@ fn renders_are_waited_for_or_cancelled_before_the_process_exits() {
 }
 
 #[test]
+fn the_finished_file_goes_to_deliveries_under_the_sequences_name() {
+    let Some((directory, router)) = router() else {
+        return;
+    };
+    let deliveries = directory.path().join("deliveries");
+    // The cut, whole, as a copy to send round: what the person keeps, where
+    // deliveries are kept.
+    let review = ok(&router, "render", json!({"quality": "review"}));
+    assert_eq!(review["deliverable"], true, "{review}");
+    let output = PathBuf::from(review["output"].as_str().unwrap());
+    assert_eq!(output.parent(), Some(deliveries.as_path()), "{review}");
+    let stem = output.file_stem().unwrap().to_string_lossy().into_owned();
+    assert!(stem.ends_with("_review"), "{review}");
+    assert_eq!(output.extension().unwrap(), "mp4", "{review}");
+    router.finish_renders(false);
+    let status = ok(&router, "render", json!({"job": review["job"]}));
+    assert_eq!(status["status"], "completed", "{status}");
+    // Read again, it is still said to be what the person keeps.
+    assert_eq!(status["deliverable"], true, "{status}");
+    assert!(output.is_file(), "{status}");
+
+    // The master is ProRes in QuickTime unless a codec says otherwise, and
+    // takes the name it is given.
+    let master = ok(
+        &router,
+        "render",
+        json!({"quality": "master", "name": "Final"}),
+    );
+    assert_eq!(
+        PathBuf::from(master["output"].as_str().unwrap()),
+        deliveries.join("Final.mov"),
+        "{master}"
+    );
+    let small = ok(
+        &router,
+        "render",
+        json!({"quality": "master", "codec": "h264"}),
+    );
+    let small = PathBuf::from(small["output"].as_str().unwrap());
+    assert_eq!(small.parent(), Some(deliveries.as_path()));
+    assert_eq!(small.extension().unwrap(), "mp4");
+    assert!(small
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .ends_with("_master"));
+    router.finish_renders(true);
+
+    // A draft or a range is a check, and stays where kerfd puts it.
+    for arguments in [json!({}), json!({"quality": "master", "to": "30f"})] {
+        let check = ok(&router, "render", arguments.clone());
+        assert_eq!(check["deliverable"], false, "{arguments}: {check}");
+        let output = PathBuf::from(check["output"].as_str().unwrap());
+        assert_ne!(output.parent(), Some(deliveries.as_path()), "{check}");
+        let read = ok(&router, "render", json!({"job": check["job"]}));
+        assert_eq!(read["deliverable"], false, "{arguments}: {read}");
+    }
+    router.finish_renders(true);
+
+    // A quality or a codec there is none of is refused, and starts nothing.
+    for arguments in [
+        json!({"quality": "best"}),
+        json!({"quality": "master", "codec": "av1"}),
+    ] {
+        let refused = error(&router, "render", arguments.clone());
+        assert_eq!(
+            refused["code"], "INVALID_ARGUMENTS",
+            "{arguments}: {refused}"
+        );
+    }
+    assert_eq!(router.running_renders(), 0);
+}
+
+#[test]
+fn captions_are_handed_off_as_subtitles_beside_the_deliveries() {
+    let Some((directory, router)) = router() else {
+        return;
+    };
+    // A sequence with no captions has none to hand off.
+    let refused = error(&router, "render", json!({"handoff": "srt"}));
+    assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+    assert!(
+        refused["message"].as_str().unwrap().contains("no captions"),
+        "{refused}"
+    );
+    // With one, as a proposal would have it: the file says when and what.
+    let staged = ok(
+        &router,
+        "edit",
+        json!({"script": "track add S1 subtitle\ninsert caption=\"lanterns\" at=0f dur=30f on=S1 as=cap"}),
+    );
+    let proposal = staged["proposal"].as_str().unwrap();
+    for (format, starts) in [("srt", "1\n00:00:00,000 --> "), ("vtt", "WEBVTT")] {
+        let handed = ok(
+            &router,
+            "render",
+            json!({"handoff": format, "proposal": proposal}),
+        );
+        let output = PathBuf::from(handed["output"].as_str().unwrap());
+        assert_eq!(
+            output.parent(),
+            Some(directory.path().join("deliveries").as_path()),
+            "{handed}"
+        );
+        assert_eq!(output.extension().unwrap(), format, "{handed}");
+        let text = std::fs::read_to_string(&output).unwrap();
+        assert!(text.starts_with(starts), "{text}");
+        assert!(text.contains("lanterns"), "{text}");
+    }
+}
+
+#[test]
 fn a_host_is_asked_before_anything_begins_and_holds_what_it_gave_until_it_is_over() {
     use kerf_mcp::permissions::{Mode, Permissions};
     use kerf_mcp::{Begins, Held};

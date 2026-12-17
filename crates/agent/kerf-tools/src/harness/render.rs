@@ -11,7 +11,7 @@ use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassB
 use kerf_generate::api::posterior::PosteriorPolicy;
 use kerf_generate::live::LiveOptions;
 use kerf_model::Time;
-use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderRange, RenderStatus};
+use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderStatus};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -102,23 +102,13 @@ impl KerfMcpRouter {
     /// waits for it or cancels it before exiting (see `finish_renders`).
     fn render_start(
         &self,
-        draft: bool,
-        range: Option<RenderRange>,
-        proposal: Option<&str>,
-        sequence: Option<&str>,
+        options: kerf_runtime::StartRenderOptions,
     ) -> Result<(RenderJob, PathBuf), McpError> {
+        // A preview-quality render is a draft from proxies.
+        let draft = options.quality == RenderQuality::Preview;
         let (job, document, output) = self
             .runtime
-            .start_render_range(
-                if draft {
-                    RenderQuality::Preview
-                } else {
-                    RenderQuality::Full
-                },
-                range,
-                proposal,
-                sequence,
-            )
+            .start_render_with(&options)
             .map_err(McpError::from)?;
         // The host this runs in lets the render begin, or it is not begun: kerfd is told the
         // job is off.
@@ -190,13 +180,16 @@ impl KerfMcpRouter {
         sequence: Option<&str>,
         proposal: Option<&str>,
     ) -> Result<Value, McpError> {
+        if let "srt" | "vtt" = format {
+            return self.captions_file(format, sequence, proposal);
+        }
         let format = kerf_interchange::Format::ALL
             .into_iter()
             .find(|known| known.name() == format)
             .ok_or_else(|| {
                 McpError::new(
                     McpCode::InvalidArguments,
-                    format!("handoff `{format}` is not otio or fcpxml"),
+                    format!("handoff `{format}` is not otio, fcpxml, srt or vtt"),
                 )
             })?;
         let (revision, mut project) = self.project_at(proposal)?;
@@ -226,6 +219,50 @@ impl KerfMcpRouter {
             "revision": revision,
             "notCarried": listed(&written.report.losses),
             "check": listed(&written.report.warnings),
+        });
+        if let Some(proposal) = proposal {
+            result["proposal"] = json!(proposal);
+        }
+        Ok(result)
+    }
+
+    /// Write a sequence's captions, or what a pending proposal would make of
+    /// them, as subtitles (`srt` or `vtt`) in `deliveries/` under the
+    /// sequence's name. A sequence with no captions is refused.
+    fn captions_file(
+        &self,
+        format: &str,
+        sequence: Option<&str>,
+        proposal: Option<&str>,
+    ) -> Result<Value, McpError> {
+        let (revision, project) = self.project_at(proposal)?;
+        let sequence = program(&project, sequence)?;
+        let id = sequence.id.to_string();
+        let text = match format {
+            "srt" => kerf_lang::to_srt(sequence, None),
+            _ => kerf_lang::to_vtt(sequence, None),
+        };
+        if kerf_lang::to_srt(sequence, None).is_empty() {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("sequence `{id}` has no captions to export"),
+            ));
+        }
+        let folder = self.runtime.directory().join("deliveries");
+        let output = folder.join(format!("{}.{format}", file_stem(&sequence.name, &id)));
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&output, text))
+            .map_err(|error| {
+                McpError::new(
+                    McpCode::HandlerFailed,
+                    format!("{}: {error}", output.display()),
+                )
+            })?;
+        let mut result = json!({
+            "output": output,
+            "handoff": format,
+            "sequence": id,
+            "revision": revision,
         });
         if let Some(proposal) = proposal {
             result["proposal"] = json!(proposal);
@@ -689,12 +726,21 @@ impl KerfMcpRouter {
             } else {
                 self.runtime.render_job(job)?
             };
+            // Only the cut itself, whole and not a draft, is sent to the deliveries: a file
+            // there is what the person keeps, as the answer that started it said.
+            let deliveries = self.runtime.directory().join("deliveries");
+            let deliverable = job
+                .output_path
+                .as_deref()
+                .and_then(|output| std::path::Path::new(output).parent())
+                .is_some_and(|folder| same_folder(folder, &deliveries));
             return Ok(json!({
                 "job": job.job_id,
                 "status": job.status,
                 "progress": job.progress,
                 "output": job.output_path,
                 "error": job.error,
+                "deliverable": deliverable,
             }));
         }
         if input.cancel {
@@ -706,13 +752,28 @@ impl KerfMcpRouter {
         if input.wait {
             return Err(McpError::new(McpCode::InvalidArguments, "wait needs `job`"));
         }
-        let draft = match input.quality.as_deref() {
-            None | Some("draft") => true,
-            Some("full") => false,
+        let quality = match input.quality.as_deref() {
+            None | Some("draft") => RenderQuality::Preview,
+            Some("full") => RenderQuality::Full,
+            Some("review") => RenderQuality::Review,
+            Some("master") => RenderQuality::Master,
             Some(other) => {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    format!("quality `{other}` is not draft or full"),
+                    format!("quality `{other}` is not draft, full, review or master"),
+                ))
+            }
+        };
+        let draft = quality == RenderQuality::Preview;
+        let codec = match input.codec.as_deref() {
+            None => None,
+            Some(name @ ("h264" | "hevc" | "hevc_hdr" | "prores_hq")) => {
+                Some(kerf_runtime::RenderCodec::from_name(name))
+            }
+            Some(other) => {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    format!("codec `{other}` is not h264, hevc, hevc_hdr or prores_hq"),
                 ))
             }
         };
@@ -746,12 +807,25 @@ impl KerfMcpRouter {
         // The cut itself, whole and at full quality: what the person will
         // keep, not a check of a range, a draft, or a proposal.
         let deliverable = !draft && range.is_none() && input.proposal.is_none();
-        let (job, output) = self.render_start(
-            draft,
+        // What the person keeps goes where deliveries are kept, under a name
+        // they would know it by; a check stays where kerfd puts it.
+        let named = input.name.clone().or_else(|| {
+            let stem = file_stem(&sequence.name, sequence.id.as_ref());
+            deliverable.then(|| match quality {
+                RenderQuality::Master => format!("{stem}_master"),
+                RenderQuality::Review => format!("{stem}_review"),
+                _ => stem,
+            })
+        });
+        let (job, output) = self.render_start(kerf_runtime::StartRenderOptions {
+            quality,
             range,
-            input.proposal.as_deref(),
-            input.sequence.as_deref(),
-        )?;
+            proposal: input.proposal.clone(),
+            sequence: input.sequence.clone(),
+            codec,
+            output: deliverable.then(|| "deliveries/".to_owned()),
+            name: named,
+        })?;
         let mut result = json!({
             "job": job.job_id,
             "status": job.status,
@@ -765,6 +839,15 @@ impl KerfMcpRouter {
         }
         Ok(result)
     }
+}
+
+/// Whether two paths name one folder, however each was written.
+fn same_folder(one: &std::path::Path, other: &std::path::Path) -> bool {
+    one == other
+        || matches!(
+            (kerf_paths::canonicalize(one), kerf_paths::canonicalize(other)),
+            (Ok(one), Ok(other)) if one == other
+        )
 }
 
 /// A file name for a sequence's hand-off: its name without what a path or a

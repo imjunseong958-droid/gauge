@@ -37,6 +37,7 @@
 mod asking;
 mod cards;
 mod composer;
+mod files;
 mod menus;
 pub mod pack;
 mod picture;
@@ -62,6 +63,7 @@ pub use editor_state::prefs::model_label;
 /// The conversation while what a proposal changed is watched: it falls
 /// back, so the picture holds the eye.
 pub use editor_ui::theme::motion::CHAT_BEHIND;
+pub use files::{file_meta, file_name, file_path, file_size, is_video, FileFacts};
 pub use menus::{
     model_choices, next_permissions, permission_look, permission_words, say_permissions, MODE_HOLD,
 };
@@ -160,6 +162,9 @@ pub struct ChatView {
     stopping: bool,
     /// The answer just copied, which says so for a moment.
     copied: Option<String>,
+    /// What is known of each file the conversation's turns made, by where
+    /// it is on disk ([`Self::follow_files`]).
+    files: HashMap<std::path::PathBuf, FileFacts>,
     menu: Option<Menu>,
     /// The open menu's rows, as the kit's menu (all but the context card's).
     kit_menu: Option<Entity<ui::Menu>>,
@@ -315,6 +320,7 @@ impl ChatView {
             queued: Queued::default(),
             stopping: false,
             copied: None,
+            files: HashMap::new(),
             menu: None,
             escape_took_menu: false,
             words_menu: None,
@@ -364,6 +370,7 @@ impl ChatView {
     fn follow_session(&mut self, cx: &mut Context<Self>) {
         self.refresh_placeholder(cx);
         self.follow_turn(cx);
+        self.follow_files(cx);
         self.fall_back(cx);
     }
 

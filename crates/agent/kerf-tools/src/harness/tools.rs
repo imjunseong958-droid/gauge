@@ -22,7 +22,7 @@ const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text documen
 ## Tools (Code-First 3-Tool Surface)
 - `observe`: reads state, frames, G-buffers, numeric measures, catalog, manuals, and skills; changes nothing.
 - `python`: runs sandboxed Python with the bundled `kpy` SDK (`Project`, `Sequence`, `World`, `Scene3D`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) and automatically collects staged CAS `proposals` (`Project.submit()` / `World.submit()`; `help: \"python\"`).
-- `produce`: renders video, hands off `.otio`/`.fcpxml`, exports `.kpb`/`.kpb2`, saves `.kerfpreset`, and runs generation `make` steps.
+- `produce`: renders video (the finished file too: `render` `quality: \"master\"` or `\"review\"` into `deliveries/`, then `job` with `wait` and say where it is), hands off `.otio`/`.fcpxml` and `.srt`/`.vtt` captions, exports `.kpb`/`.kpb2`, saves `.kerfpreset`, and runs generation `make` steps.
 
 ## Authoring & manuals
 - Compute edits, curves, 3D `.glb` geometry, 4D `World` scenes, `Kernel`/`Transition` shaders, `.cube` LUTs, and Rust solver passes (`kpy.solve.*`) in Python via `python`, submitting atomically with `Project.submit()` / `World.submit()` (internal `kerf tx` / `kerf look` handles transactions and CAS attachments).
@@ -72,7 +72,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             },
         ),
         "render" => (
-            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, write a lossless `.kpb` G-buffer `bundle`, or export `.otio`/`.fcpxml` via `handoff` (`look(help=\"handoff\")`).",
+            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, write a lossless `.kpb` G-buffer `bundle`, or export `.otio`/`.fcpxml` and `.srt`/`.vtt` captions via `handoff` (`look(help=\"handoff\")`).",
             input_schema::<RenderInput>(),
             ToolAnnotations {
                 read_only_hint: Some(false),
@@ -959,9 +959,14 @@ pub(super) struct EditInput {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RenderInput {
-    /// `draft` (360p 15fps, default) or `full` (sequence resolution/rate).
-    #[schemars(extend("enum" = ["draft", "full"]))]
+    /// `draft` (360p 15fps, default), `full` (sequence resolution/rate), `review` (full-size H.264 to send round) or `master` (the finished file: ProRes 422 HQ). A whole sequence that is not a draft goes to `deliveries/`.
+    #[schemars(extend("enum" = ["draft", "full", "review", "master"]))]
     pub(super) quality: Option<String>,
+    /// In place of the quality's own codec.
+    #[schemars(extend("enum" = ["h264", "hevc", "hevc_hdr", "prores_hq"]))]
+    pub(super) codec: Option<String>,
+    /// The file's name, without its extension (default: the sequence's name).
+    pub(super) name: Option<String>,
     #[schemars(description = format!("Range start. {TIME} {ANCHORS}"))]
     pub(super) from: Option<String>,
     /// Range end.
@@ -978,8 +983,8 @@ pub(super) struct RenderInput {
     /// With `job`: wait until the render finishes (up to 20 min).
     #[serde(default)]
     pub(super) wait: bool,
-    /// Export timeline file (`otio` or `fcpxml`) to `deliveries/` instead of rendering; report `notCarried`.
-    #[schemars(extend("enum" = kerf_interchange::Format::ALL.map(kerf_interchange::Format::name)))]
+    /// Export timeline file (`otio` or `fcpxml`, reporting `notCarried`) or the captions (`srt` or `vtt`) to `deliveries/` instead of rendering.
+    #[schemars(extend("enum" = ["otio", "fcpxml", "srt", "vtt"]))]
     pub(super) handoff: Option<String>,
     /// Single-batch lossless `.kpb` G-buffer bundle instead of video rendering.
     pub(super) bundle: Option<BundleInput>,

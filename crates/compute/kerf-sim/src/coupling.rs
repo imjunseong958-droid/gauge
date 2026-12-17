@@ -535,9 +535,12 @@ impl CoupledMultiphysicsWorld {
             }
         }
         for (bi, body) in self.rigid_bodies.iter().enumerate() {
-            let geometry = match body.collider {
-                Collider::Sphere { radius } => SolidGeometry::Sphere { radius },
-                Collider::Box { half_extents } => SolidGeometry::Box { half_extents },
+            let geometry = match &body.collider {
+                Collider::Sphere { radius } => SolidGeometry::Sphere { radius: *radius },
+                Collider::Box { half_extents } => SolidGeometry::Box {
+                    half_extents: *half_extents,
+                },
+                Collider::SignedDistanceField(sdf) => SolidGeometry::SparseSdf(Arc::clone(sdf)),
                 _ => continue,
             };
             solids.push(DynamicSolid {

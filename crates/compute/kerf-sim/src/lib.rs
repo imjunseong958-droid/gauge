@@ -73,7 +73,7 @@ pub use ipc::{
     step_surface_ipc, IpcConfig, IpcObstacle, IpcSurfaceEnergy, PlanarDatConfig, PlanarDatFilter,
     PlanarDatReport,
 };
-pub use mpm::{MpmConfig, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
+pub use mpm::{MpmConfig, MpmIntegrator, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;
 pub use port_hamiltonian::{
     CoupledPhsWorld, CouplingPort, EnergyBalanceReport, PhsRigidBody, PortEndpoint,

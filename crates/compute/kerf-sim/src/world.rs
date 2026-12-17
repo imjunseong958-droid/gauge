@@ -131,6 +131,16 @@ pub enum Collider {
     /// Static triangle mesh collider shared cheaply via `Arc` (local coordinates transformed by
     /// `pose`; identity pose treats vertices directly as world coordinates).
     TriangleMesh(Arc<TriangleMeshCollider>),
+    /// Arbitrary convex polyhedron defined by COM-local vertices (`>= 4` points for 3D GJK+EPA).
+    ConvexHull {
+        vertices: Arc<[[f64; 3]]>,
+        bounding_radius: f64,
+    },
+    /// Hierarchical compound collider of child shapes placed at local `Se3` offsets.
+    Compound(Arc<[(Se3, Collider)]>),
+    /// Sparse $8^3$ narrow-band Signed Distance Field collider ([`kerf_geom::vdb::SparseSdf`])
+    /// supporting $O(1)$ trilinear distance + gradient contact queries against concave shapes.
+    SignedDistanceField(Arc<kerf_geom::vdb::SparseSdf>),
 }
 
 /// A rigid body evolving on $SE(3)$.
@@ -195,6 +205,99 @@ impl RigidBody {
         }
     }
 
+    /// Dynamic convex polyhedron collider using exact 3D GJK + EPA narrowphase.
+    pub fn dynamic_convex_hull(
+        pos: [f64; 3],
+        vel: [f64; 3],
+        vertices: Vec<[f64; 3]>,
+        mass: f64,
+    ) -> Self {
+        let m = mass.max(1e-6);
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        let mut max_r2 = 0.0_f64;
+        for &v in &vertices {
+            max_r2 = max_r2.max(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+        let bounding_radius = max_r2.sqrt().max(1e-4);
+        let h = if vertices.is_empty() {
+            [bounding_radius; 3]
+        } else {
+            [0, 1, 2].map(|k| (0.5 * (hi[k] - lo[k])).max(1e-4))
+        };
+        let ix = m * (h[1] * h[1] + h[2] * h[2]) / 3.0;
+        let iy = m * (h[0] * h[0] + h[2] * h[2]) / 3.0;
+        let iz = m * (h[0] * h[0] + h[1] * h[1]) / 3.0;
+        Self {
+            pose: Se3::from_translation(pos),
+            twist: Twist::linear(vel),
+            inv_mass: 1.0 / m,
+            inv_inertia: [1.0 / ix, 1.0 / iy, 1.0 / iz],
+            collider: Collider::ConvexHull {
+                vertices: Arc::from(vertices),
+                bounding_radius,
+            },
+            restitution: 0.35,
+            friction: 0.4,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            spawn_flicks: 0,
+        }
+    }
+
+    /// Dynamic compound rigid body assembled from child colliders at local `Se3` offsets.
+    pub fn dynamic_compound(
+        pos: [f64; 3],
+        vel: [f64; 3],
+        parts: Vec<(Se3, Collider)>,
+        mass: f64,
+    ) -> Self {
+        let m = mass.max(1e-6);
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for (se3, col) in &parts {
+            let r = match col {
+                Collider::Sphere { radius } => *radius,
+                Collider::Box { half_extents } => (half_extents[0] * half_extents[0]
+                    + half_extents[1] * half_extents[1]
+                    + half_extents[2] * half_extents[2])
+                    .sqrt(),
+                Collider::ConvexHull {
+                    bounding_radius, ..
+                } => *bounding_radius,
+                _ => 0.25,
+            };
+            for k in 0..3 {
+                lo[k] = lo[k].min(se3.trans[k] - r);
+                hi[k] = hi[k].max(se3.trans[k] + r);
+            }
+        }
+        let h = if parts.is_empty() {
+            [0.25; 3]
+        } else {
+            [0, 1, 2].map(|k| (0.5 * (hi[k] - lo[k])).max(1e-4))
+        };
+        let ix = m * (h[1] * h[1] + h[2] * h[2]) / 3.0;
+        let iy = m * (h[0] * h[0] + h[2] * h[2]) / 3.0;
+        let iz = m * (h[0] * h[0] + h[1] * h[1]) / 3.0;
+        Self {
+            pose: Se3::from_translation(pos),
+            twist: Twist::linear(vel),
+            inv_mass: 1.0 / m,
+            inv_inertia: [1.0 / ix, 1.0 / iy, 1.0 / iz],
+            collider: Collider::Compound(Arc::from(parts)),
+            restitution: 0.35,
+            friction: 0.4,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            spawn_flicks: 0,
+        }
+    }
+
     /// Immovable half-space plane `{ p : dot(p, normal) >= offset }`.
     pub fn static_plane(normal: [f64; 3], offset: f64) -> Self {
         let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
@@ -229,6 +332,26 @@ impl RigidBody {
             inv_mass: 0.0,
             inv_inertia: [0.0; 3],
             collider: Collider::TriangleMesh(Arc::new(TriangleMeshCollider::new(triangles))),
+            restitution,
+            friction,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            spawn_flicks: 0,
+        }
+    }
+
+    /// Immovable static narrow-band sparse SDF collider (arbitrary concave geometry).
+    pub fn static_sdf(
+        sdf: Arc<kerf_geom::vdb::SparseSdf>,
+        restitution: f64,
+        friction: f64,
+    ) -> Self {
+        Self {
+            pose: Se3::IDENTITY,
+            twist: Twist::ZERO,
+            inv_mass: 0.0,
+            inv_inertia: [0.0; 3],
+            collider: Collider::SignedDistanceField(sdf),
             restitution,
             friction,
             linear_damping: 0.0,

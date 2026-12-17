@@ -4,9 +4,14 @@
 
 use super::*;
 
+mod brick_pool;
 mod sparse;
 mod sparse_ref;
 
+pub use brick_pool::{
+    brick_pool_advect_scalar_cpu, brick_pool_jacobi_diffuse_cpu, SparseBrickPool,
+    BRICK_POOL_VOXELS, EMPTY_BRICK_SLOT,
+};
 pub use sparse_ref::{
     covector_advect_mac_cpu, init_identity_flow_map, init_wave_packet_sgs_state,
     sparse_advect_scalar_cpu, wave_packet_sgs_step_cpu, CovectorAdvectParams, MacVelocityOwned,
@@ -34,6 +39,7 @@ pub struct Kernels {
     advect_scalar_forward: wgpu::ComputePipeline,
     advect_scalar_maccormack_clamp: wgpu::ComputePipeline,
     sparse: sparse::SparseKernels,
+    brick_pool: brick_pool::BrickPoolKernels,
 }
 
 impl Kernels {
@@ -122,6 +128,7 @@ impl Kernels {
             advect_scalar_forward: make("advect_scalar_forward", &pl),
             advect_scalar_maccormack_clamp: make("advect_scalar_maccormack_clamp", &mc_pl),
             sparse: sparse::SparseKernels::new(device),
+            brick_pool: brick_pool::BrickPoolKernels::new(device),
         }
     }
 }

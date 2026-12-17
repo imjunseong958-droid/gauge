@@ -354,6 +354,51 @@ pub(super) fn sphere_vs_collider(
             });
             best
         }
+        Collider::SignedDistanceField(sdf) => {
+            let local = col_pose.inverse().apply_point(center);
+            let d = sdf.sample(local);
+            if d < radius {
+                let g = sdf.gradient(local);
+                let n_local = normalize_or(g, [0.0, 1.0, 0.0]);
+                let pt_local = sub3(local, mul3(n_local, d));
+                Some((
+                    col_pose.apply_point(pt_local),
+                    col_pose.rot.rotate_vec(n_local),
+                    radius - d,
+                ))
+            } else {
+                None
+            }
+        }
+        Collider::Compound(parts) => {
+            let mut best: Option<([f64; 3], [f64; 3], f64)> = None;
+            for (local_se3, child_col) in parts.iter() {
+                let child_pose = col_pose * *local_se3;
+                if let Some(hit) = sphere_vs_collider(center, radius, child_col, child_pose)
+                    && best.is_none_or(|b| hit.2 > b.2)
+                {
+                    best = Some(hit);
+                }
+            }
+            best
+        }
+        Collider::ConvexHull {
+            bounding_radius, ..
+        } => {
+            let delta = sub3(center, col_pose.trans);
+            let d = len3(delta);
+            let sum_r = radius + *bounding_radius;
+            if d < sum_r {
+                let n = normalize_or(delta, [0.0, 1.0, 0.0]);
+                Some((
+                    add3(col_pose.trans, mul3(n, *bounding_radius)),
+                    n,
+                    sum_r - d,
+                ))
+            } else {
+                None
+            }
+        }
     }
 }
 

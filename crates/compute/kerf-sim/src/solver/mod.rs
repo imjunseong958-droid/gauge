@@ -1,5 +1,8 @@
 //! Deterministic fixed-step Symplectic + XPBD variational solver on $SE(3)$.
 
+mod ccd;
+mod extended_contacts;
+
 use crate::world::{
     Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, TriangleMeshCollider,
     WorldSpec, WorldState, MAX_SIM_PARTICLES,
@@ -914,6 +917,15 @@ struct BodyAabb {
 
 #[inline]
 fn finite_aabb<S: SimScalar>(index: usize, body: &DynBody<'_, S>) -> Option<BodyAabb> {
+    finite_aabb_depth(index, body, 0)
+}
+
+#[inline]
+fn finite_aabb_depth<S: SimScalar>(
+    index: usize,
+    body: &DynBody<'_, S>,
+    depth: usize,
+) -> Option<BodyAabb> {
     let t = val3(body.trans);
     match body.collider {
         Collider::Sphere { radius } => Some(BodyAabb {
@@ -963,6 +975,9 @@ fn finite_aabb<S: SimScalar>(index: usize, body: &DynBody<'_, S>) -> Option<Body
             })
         }
         Collider::Plane { .. } => None,
+        Collider::ConvexHull { .. } | Collider::Compound(_) | Collider::SignedDistanceField(_) => {
+            extended_contacts::extended_finite_aabb(index, body, depth)
+        }
     }
 }
 
@@ -974,7 +989,17 @@ fn test_pair_into<S: SimScalar>(
     j: usize,
     out: &mut Vec<Contact<S>>,
 ) {
-    let (a, b) = (&bodies[i], &bodies[j]);
+    test_dyn_pair_into(&bodies[i], i, &bodies[j], j, 0, out);
+}
+
+fn test_dyn_pair_into<S: SimScalar>(
+    a: &DynBody<'_, S>,
+    i: usize,
+    b: &DynBody<'_, S>,
+    j: usize,
+    depth: usize,
+    out: &mut Vec<Contact<S>>,
+) {
     if !a.is_dynamic() && !b.is_dynamic() {
         return;
     }
@@ -1089,7 +1114,13 @@ fn test_pair_into<S: SimScalar>(
         (Collider::TriangleMesh(mesh), Collider::Box { half_extents }) => {
             box_vs_triangle_mesh(j, b, *half_extents, i, a, mesh, out);
         }
-        _ => {}
+        (Collider::Plane { .. }, Collider::Plane { .. })
+        | (Collider::Plane { .. }, Collider::TriangleMesh(_))
+        | (Collider::TriangleMesh(_), Collider::Plane { .. })
+        | (Collider::TriangleMesh(_), Collider::TriangleMesh(_)) => {}
+        _ => {
+            extended_contacts::test_extended_pair_into(a, i, b, j, depth, out);
+        }
     }
 }
 
@@ -1216,10 +1247,21 @@ fn box_vs_box_sat<S: SimScalar>(
         }
     }
 
-    // Estimate contact point as midpoint of the averaged support centroids along `best_axis`,
-    // avoiding off-center single-corner torque that topples stacked face-on-face boxes.
-    let support_centroid =
-        |body: &DynBody<'_, S>, axes: [Vec3<S>; 3], h: [f64; 3], dir: Vec3<S>| -> Vec3<S> {
+    // Compute overlapping support-patch centroid along the two tangent axes of `best_axis`, so a
+    // small box hitting a large wall/floor off-center receives exact zero-lever contact placement
+    // while overhanging stacks and corner contacts still produce accurate tipping torques.
+    let n_val = val3(best_axis);
+    let seed_t = if n_val[0].abs() < 0.9 {
+        vec3_from_f64([1.0, 0.0, 0.0])
+    } else {
+        vec3_from_f64([0.0, 1.0, 0.0])
+    };
+    let t1_raw = cross(best_axis, seed_t);
+    let t1 = scale(t1_raw, S::ONE / norm(t1_raw).max_f64(1e-12));
+    let t2 = cross(best_axis, t1);
+
+    let support_patch =
+        |body: &DynBody<'_, S>, axes: [Vec3<S>; 3], h: [f64; 3], dir: Vec3<S>| -> (S, S, S, S, S) {
             let mut best = f64::NEG_INFINITY;
             let mut corners = [[S::ZERO; 3]; 8];
             let mut projs = [0.0f64; 8];
@@ -1241,25 +1283,56 @@ fn box_vs_box_sat<S: SimScalar>(
                     }
                 }
             }
-            let min_h = h[0].min(h[1]).min(h[2]).max(1e-6);
-            let band = (1e-3 * min_h).max(1e-5);
-            let mut sum = [S::ZERO; 3];
+            let band = (1e-3 * h[0].min(h[1]).min(h[2]).max(1e-6)).max(1e-5);
+            let mut lo1 = S::from_f64(f64::INFINITY);
+            let mut hi1 = S::from_f64(f64::NEG_INFINITY);
+            let mut lo2 = S::from_f64(f64::INFINITY);
+            let mut hi2 = S::from_f64(f64::NEG_INFINITY);
+            let mut sum_n = S::ZERO;
             let mut count = 0.0;
             for k in 0..8 {
                 if projs[k] >= best - band {
-                    sum = add(sum, corners[k]);
+                    let u1 = dot(corners[k], t1);
+                    let u2 = dot(corners[k], t2);
+                    if u1.val() < lo1.val() {
+                        lo1 = u1;
+                    }
+                    if u1.val() > hi1.val() {
+                        hi1 = u1;
+                    }
+                    if u2.val() < lo2.val() {
+                        lo2 = u2;
+                    }
+                    if u2.val() > hi2.val() {
+                        hi2 = u2;
+                    }
+                    sum_n = sum_n + dot(corners[k], best_axis);
                     count += 1.0;
                 }
             }
             if count > 0.0 {
-                scale_f64(sum, 1.0 / count)
+                (sum_n.scale_f64(1.0 / count), lo1, hi1, lo2, hi2)
             } else {
-                body.trans
+                let u1 = dot(body.trans, t1);
+                let u2 = dot(body.trans, t2);
+                (dot(body.trans, best_axis), u1, u1, u2, u2)
             }
         };
-    let pa = support_centroid(a, axes_a, ha, scale_f64(best_axis, -1.0));
-    let pb = support_centroid(b, axes_b, hb, best_axis);
-    let point = scale_f64(add(pa, pb), 0.5);
+    let (na, a_lo1, a_hi1, a_lo2, a_hi2) = support_patch(a, axes_a, ha, scale_f64(best_axis, -1.0));
+    let (nb, b_lo1, b_hi1, b_lo2, b_hi2) = support_patch(b, axes_b, hb, best_axis);
+    let mid_overlap = |al: S, ah: S, bl: S, bh: S| -> S {
+        let lo = if al.val() >= bl.val() { al } else { bl };
+        let hi = if ah.val() <= bh.val() { ah } else { bh };
+        if lo.val() <= hi.val() {
+            (lo + hi).scale_f64(0.5)
+        } else {
+            (al + ah + bl + bh).scale_f64(0.25)
+        }
+    };
+    let c_n = (na + nb).scale_f64(0.5);
+    let c_1 = mid_overlap(a_lo1, a_hi1, b_lo1, b_hi1);
+    let c_2 = mid_overlap(a_lo2, a_hi2, b_lo2, b_hi2);
+    let point = add(add(scale(best_axis, c_n), scale(t1, c_1)), scale(t2, c_2));
     Some((best_axis, min_pen, point))
 }
 
@@ -1586,172 +1659,6 @@ fn project_constraints_at<S: SimScalar>(
     }
 }
 
-fn point_in_triangle_f64(
-    p: [f64; 3],
-    v0: [f64; 3],
-    v1: [f64; 3],
-    v2: [f64; 3],
-    unit_n: [f64; 3],
-) -> bool {
-    let e0 = sub(v1, v0);
-    let e1 = sub(v2, v1);
-    let e2 = sub(v0, v2);
-    let c0 = cross(e0, sub(p, v0));
-    let c1 = cross(e1, sub(p, v1));
-    let c2 = cross(e2, sub(p, v2));
-    let eps = -1e-9;
-    let s0 = dot(c0, unit_n);
-    let s1 = dot(c1, unit_n);
-    let s2 = dot(c2, unit_n);
-    (s0 >= eps && s1 >= eps && s2 >= eps) || (s0 <= -eps && s1 <= -eps && s2 <= -eps)
-}
-
-fn collide_particle(
-    p: &mut SimParticle,
-    prev_pos: [f64; 3],
-    pf: &ParticleFieldSpec,
-    bodies: &[DynBody<'_, f64>],
-    bounce: f64,
-    time_flicks: i64,
-) {
-    // Floor collision (Kerf +y is downward).
-    if let Some(floor_y) = pf.floor_y
-        && p.pos[1] > floor_y
-    {
-        p.pos[1] = floor_y;
-        if p.vel[1] > 0.0 {
-            p.vel[1] = -p.vel[1] * bounce;
-            p.vel[0] *= 1.0 - 0.15 * (1.0 - bounce);
-        }
-    }
-    // World rigid-body sphere/plane/box/triangle-mesh collisions (skipping dormant bodies).
-    for body in bodies {
-        if !body.is_active_at(time_flicks) {
-            continue;
-        }
-        match body.collider {
-            Collider::Plane { normal, offset } => {
-                let dist = dot(p.pos, *normal) - offset;
-                if dist < 0.0 {
-                    p.pos = sub(p.pos, scale(*normal, dist));
-                    let vn = dot(p.vel, *normal);
-                    if vn < 0.0 {
-                        p.vel = sub(p.vel, scale(*normal, (1.0 + bounce) * vn));
-                    }
-                }
-            }
-            Collider::Sphere { radius } => {
-                let delta = sub(p.pos, body.trans);
-                let dist = norm(delta);
-                if dist < *radius && dist > 1e-12 {
-                    let normal = scale(delta, 1.0 / dist);
-                    p.pos = add(body.trans, scale(normal, *radius));
-                    let vn = dot(p.vel, normal);
-                    if vn < 0.0 {
-                        p.vel = sub(p.vel, scale(normal, (1.0 + bounce) * vn));
-                    }
-                }
-            }
-            Collider::Box { half_extents } => {
-                let local = inverse_apply_point(body.trans, body.rot, p.pos);
-                let inside = local[0].abs() < half_extents[0]
-                    && local[1].abs() < half_extents[1]
-                    && local[2].abs() < half_extents[2];
-                if inside {
-                    let dx = half_extents[0] - local[0].abs();
-                    let dy = half_extents[1] - local[1].abs();
-                    let dz = half_extents[2] - local[2].abs();
-                    let mut out_local = local;
-                    let mut n_local = [0.0; 3];
-                    if dx <= dy && dx <= dz {
-                        let s = if local[0] >= 0.0 { 1.0 } else { -1.0 };
-                        out_local[0] = s * half_extents[0];
-                        n_local[0] = s;
-                    } else if dy <= dz {
-                        let s = if local[1] >= 0.0 { 1.0 } else { -1.0 };
-                        out_local[1] = s * half_extents[1];
-                        n_local[1] = s;
-                    } else {
-                        let s = if local[2] >= 0.0 { 1.0 } else { -1.0 };
-                        out_local[2] = s * half_extents[2];
-                        n_local[2] = s;
-                    }
-                    p.pos = apply_point(body.trans, body.rot, out_local);
-                    let normal = body.rot.rotate_vec(n_local);
-                    let vn = dot(p.vel, normal);
-                    if vn < 0.0 {
-                        p.vel = sub(p.vel, scale(normal, (1.0 + bounce) * vn));
-                    }
-                }
-            }
-            Collider::TriangleMesh(mesh) => {
-                if mesh.is_empty() {
-                    continue;
-                }
-                // Swept segment `prev_pos -> p.pos` vs BVH triangles so thin shells stop particles
-                // cleanly with zero tunneling.
-                let p0 = inverse_apply_point(body.trans, body.rot, prev_pos);
-                let p1 = inverse_apply_point(body.trans, body.rot, p.pos);
-                let eps = 1e-5;
-                let q_min = [
-                    p0[0].min(p1[0]) - eps,
-                    p0[1].min(p1[1]) - eps,
-                    p0[2].min(p1[2]) - eps,
-                ];
-                let q_max = [
-                    p0[0].max(p1[0]) + eps,
-                    p0[1].max(p1[1]) + eps,
-                    p0[2].max(p1[2]) + eps,
-                ];
-                let seg = sub(p1, p0);
-                let mut best_t = f64::INFINITY;
-                let mut best_hit = [0.0; 3];
-                let mut best_n = [0.0; 3];
-                mesh.query_aabb(q_min, q_max, |tri_idx| {
-                    let [v0, v1, v2] = mesh.triangles()[tri_idx];
-                    let nf = mesh.normals()[tri_idx];
-                    let d0 = dot(sub(p0, v0), nf);
-                    let d1 = dot(sub(p1, v0), nf);
-                    let denom = d0 - d1;
-                    if d0 * d1 <= 0.0 && denom.abs() > 1e-15 {
-                        let t = (d0 / denom).clamp(0.0, 1.0);
-                        if t < best_t {
-                            let hit = add(p0, scale(seg, t));
-                            if point_in_triangle_f64(hit, v0, v1, v2, nf) {
-                                best_t = t;
-                                best_hit = hit;
-                                best_n = if d0 >= 0.0 { nf } else { scale(nf, -1.0) };
-                            }
-                        }
-                    } else if d1.abs() <= 1e-6
-                        && d0.abs() <= 1e-6
-                        && best_t > 1.0
-                        && point_in_triangle_f64(p1, v0, v1, v2, nf)
-                    {
-                        let v_local = body.rot.inverse().rotate_vec(p.vel);
-                        best_t = 1.0;
-                        best_hit = p1;
-                        best_n = if dot(v_local, nf) > 0.0 {
-                            scale(nf, -1.0)
-                        } else {
-                            nf
-                        };
-                    }
-                });
-                if best_t.is_finite() {
-                    let out_local = add(best_hit, scale(best_n, 1e-5));
-                    p.pos = apply_point(body.trans, body.rot, out_local);
-                    let normal = body.rot.rotate_vec(best_n);
-                    let vn = dot(p.vel, normal);
-                    if vn < 0.0 {
-                        p.vel = sub(p.vel, scale(normal, (1.0 + bounce) * vn));
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct ParticleSubstep {
     t_prev: f64,
@@ -1797,7 +1704,7 @@ fn step_particles(
         p.pos[0] += p.vel[0] * h;
         p.pos[1] += p.vel[1] * h;
         p.pos[2] += p.vel[2] * h;
-        collide_particle(&mut p, prev_pos, pf, bodies, bounce, time_flicks);
+        ccd::collide_particle(&mut p, prev_pos, pf, bodies, bounce, time_flicks);
         particles[write] = p;
         write += 1;
     }
@@ -1850,7 +1757,7 @@ fn step_particles(
                 age,
                 life: pf.life,
             };
-            collide_particle(&mut p, prev_pos, pf, bodies, bounce, time_flicks);
+            ccd::collide_particle(&mut p, prev_pos, pf, bodies, bounce, time_flicks);
             particles.push(p);
         }
     }
@@ -2016,6 +1923,9 @@ fn step_substep<S: SimScalar>(
     // `H_SE = 0.5*(v + 0.5*g*h)^2 - g*y - const`).
     let pred_v: Vec<Vec3<S>> = bodies.iter().map(|b| b.v).collect();
     let pred_omega: Vec<Vec3<S>> = bodies.iter().map(|b| b.omega).collect();
+
+    // Conservative-Advancement Rigid Body CCD prevents fast projectiles from tunneling past thin walls.
+    ccd::apply_rigid_ccd(bodies, &prev_trans, &prev_rot, t_sub_flicks);
 
     // Build broadphase pairs ONCE for this substep with conservative dynamic AABB padding.
     build_substep_broadphase(bodies, &prev_trans_f64, t_sub_flicks, scratch, 1.0);

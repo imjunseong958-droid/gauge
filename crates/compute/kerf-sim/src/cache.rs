@@ -614,7 +614,11 @@ impl SurfaceTimeline {
                                 ));
                             }
                         }
-                        Collider::Box { .. } | Collider::TriangleMesh(_) => {
+                        Collider::Box { .. }
+                        | Collider::TriangleMesh(_)
+                        | Collider::ConvexHull { .. }
+                        | Collider::Compound(_)
+                        | Collider::SignedDistanceField(_) => {
                             residual_now.push(obs.clone());
                             if let Some(prev) = before.get(idx) {
                                 residual_before.push(prev.clone());
@@ -699,7 +703,11 @@ impl SurfaceTimeline {
                                 normal: rot_n,
                             });
                         }
-                        Collider::Box { .. } | Collider::TriangleMesh(_) => {
+                        Collider::Box { .. }
+                        | Collider::TriangleMesh(_)
+                        | Collider::ConvexHull { .. }
+                        | Collider::Compound(_)
+                        | Collider::SignedDistanceField(_) => {
                             residual_now.push(obs.clone());
                             if let Some(prev) = before.get(idx) {
                                 residual_before.push(prev.clone());

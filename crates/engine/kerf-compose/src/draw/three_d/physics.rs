@@ -705,6 +705,23 @@ pub(in crate::draw) fn build_sequence_world(
                         }
                     }
                 }
+                kerf_sim::Collider::ConvexHull {
+                    vertices,
+                    bounding_radius,
+                } => {
+                    5u8.hash(&mut hasher);
+                    vertices.len().hash(&mut hasher);
+                    bounding_radius.to_bits().hash(&mut hasher);
+                }
+                kerf_sim::Collider::Compound(parts) => {
+                    6u8.hash(&mut hasher);
+                    parts.len().hash(&mut hasher);
+                }
+                kerf_sim::Collider::SignedDistanceField(sdf) => {
+                    7u8.hash(&mut hasher);
+                    sdf.voxel_size().to_bits().hash(&mut hasher);
+                    sdf.dense_leaf_count().hash(&mut hasher);
+                }
             }
             if let Some((anchor, dist)) = pin_hash {
                 1u8.hash(&mut hasher);
@@ -1567,6 +1584,9 @@ impl SequenceAcousticScene {
                         entity_ids.push(eid);
                     }
                 }
+                kerf_sim::Collider::ConvexHull { .. }
+                | kerf_sim::Collider::Compound(_)
+                | kerf_sim::Collider::SignedDistanceField(_) => {}
             }
         }
 

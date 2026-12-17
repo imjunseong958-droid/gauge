@@ -39,9 +39,10 @@ pub mod vbd;
 pub mod volume;
 
 pub use fluid::{
-    covector_advect_mac_cpu, init_identity_flow_map, init_wave_packet_sgs_state,
-    sparse_advect_scalar_cpu, wave_packet_sgs_step_cpu, CovectorAdvectParams, GpuFluidSession,
-    MacVelocityOwned, MacVelocitySlice, SparseBrickGrid, WavePacketSgsDeltaStats,
+    brick_pool_advect_scalar_cpu, brick_pool_jacobi_diffuse_cpu, covector_advect_mac_cpu,
+    init_identity_flow_map, init_wave_packet_sgs_state, sparse_advect_scalar_cpu,
+    wave_packet_sgs_step_cpu, CovectorAdvectParams, GpuFluidSession, MacVelocityOwned,
+    MacVelocitySlice, SparseBrickGrid, SparseBrickPool, WavePacketSgsDeltaStats,
     WavePacketSgsGpuParams, SPARSE_BRICK_DIM,
 };
 pub use kerf_draw::{ColorEncoding, FrameBuffer};

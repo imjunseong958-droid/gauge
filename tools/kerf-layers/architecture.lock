@@ -1017,6 +1017,7 @@ module crates/compute/kerf-gpu-cl/src/lib.rs
 module crates/compute/kerf-gpu-cl/src/translate.rs pub lines=1808
 module crates/compute/kerf-gpu/src/depth.rs pub lines=2605
 module crates/compute/kerf-gpu/src/flow.rs lines=893
+module crates/compute/kerf-gpu/src/fluid/brick_pool.rs
 module crates/compute/kerf-gpu/src/fluid/mod.rs pub lines=1174
 module crates/compute/kerf-gpu/src/fluid/sparse.rs
 module crates/compute/kerf-gpu/src/fluid/sparse_ref.rs
@@ -1075,12 +1076,15 @@ module crates/compute/kerf-sim/src/fracture/narrowphase.rs
 module crates/compute/kerf-sim/src/ipc/mod.rs pub lines=854
 module crates/compute/kerf-sim/src/ipc/planar_dat.rs
 module crates/compute/kerf-sim/src/lib.rs
-module crates/compute/kerf-sim/src/mpm.rs pub lines=1179
+module crates/compute/kerf-sim/src/mpm/implicit_flip.rs
+module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=1109
 module crates/compute/kerf-sim/src/obstacle.rs
 module crates/compute/kerf-sim/src/port_hamiltonian.rs pub
 module crates/compute/kerf-sim/src/rod.rs pub
 module crates/compute/kerf-sim/src/sensors.rs pub
-module crates/compute/kerf-sim/src/solver.rs pub lines=2162
+module crates/compute/kerf-sim/src/solver/ccd.rs
+module crates/compute/kerf-sim/src/solver/extended_contacts.rs
+module crates/compute/kerf-sim/src/solver/mod.rs pub lines=2071
 module crates/compute/kerf-sim/src/stl.rs pub
 module crates/compute/kerf-sim/src/surface.rs pub lines=1726
 module crates/compute/kerf-sim/src/variational.rs pub

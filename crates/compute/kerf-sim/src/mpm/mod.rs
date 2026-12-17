@@ -20,6 +20,10 @@
 //!   - [`MpmSolver::extract_density_volume`] exports a Layer-0 [`SparseVolume`] directly writable
 //!     to `.kvdb` and renderable in `kerf-compose`.
 
+mod implicit_flip;
+
+pub use implicit_flip::MpmIntegrator;
+
 use kerf_geom::geo::{GeoError, GeoTable};
 use kerf_geom::vdb::{SparseSdf, SparseVolume};
 use rayon::prelude::*;
@@ -97,6 +101,10 @@ pub struct MpmConfig {
     pub cfl: f64,
     /// Maximum internal CFL substeps per `step(dt)` call.
     pub max_substeps: usize,
+    /// Explicit APIC (default) or Matrix-Free Implicit CG (`iMPM`) time integration.
+    pub integrator: MpmIntegrator,
+    /// Narrow-Band FLIP velocity blend ratio in `[0.0, 0.99]` (`0.0` = pure APIC, default).
+    pub flip_ratio: f64,
 }
 
 impl Default for MpmConfig {
@@ -112,6 +120,8 @@ impl Default for MpmConfig {
             linear_damping: 0.05,
             cfl: 0.4,
             max_substeps: 64,
+            integrator: MpmIntegrator::ExplicitApic,
+            flip_ratio: 0.0,
         }
     }
 }
@@ -364,7 +374,10 @@ impl MpmSolver {
             .iter()
             .map(|p| (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2]).sqrt())
             .fold(0.0_f64, f64::max);
-        let sound_speed = self.estimate_wave_speed();
+        let sound_speed = match self.config.integrator {
+            MpmIntegrator::ExplicitApic => self.estimate_wave_speed(),
+            MpmIntegrator::ImplicitCg { .. } => 0.0,
+        };
         let ref_speed = (max_v + sound_speed).max(1.0);
         let cfl_dt = (self.config.cfl.clamp(0.05, 0.9) * self.config.voxel_size) / ref_speed;
         ((dt / cfl_dt).ceil() as usize).clamp(1, self.config.max_substeps.max(1))
@@ -425,7 +438,10 @@ impl MpmSolver {
                     .sqrt()
             })
             .fold(0.0_f64, f64::max);
-        let sound_speed = self.estimate_wave_speed();
+        let sound_speed = match self.config.integrator {
+            MpmIntegrator::ExplicitApic => self.estimate_wave_speed(),
+            MpmIntegrator::ImplicitCg { .. } => 0.0,
+        };
         let ref_speed = (max_v.max(max_solid_v) + sound_speed).max(1.0);
         let cfl_dt = (self.config.cfl.clamp(0.05, 0.9) * self.config.voxel_size) / ref_speed;
         let substeps = ((dt / cfl_dt).ceil() as usize).clamp(1, self.config.max_substeps.max(1));
@@ -460,6 +476,18 @@ impl MpmSolver {
         reactions: &mut [crate::coupling::SolidReaction],
         momentum_residual_out: &mut f64,
     ) {
+        if self.config.flip_ratio > 0.0
+            || matches!(self.config.integrator, MpmIntegrator::ImplicitCg { .. })
+        {
+            implicit_flip::substep_implicit_or_flip(
+                self,
+                dt,
+                solids,
+                reactions,
+                momentum_residual_out,
+            );
+            return;
+        }
         let [nx, ny, nz] = self.config.dims;
         let dx = self.config.voxel_size;
         let inv_dx = 1.0 / dx;
@@ -657,102 +685,7 @@ impl MpmSolver {
 
         // 3b. AABB-culled Two-Way Dynamic Solid SDF Boundaries + exact Newton 3rd-law impulse &
         //     Robin added-mass accounting.
-        if !solids.is_empty() && reactions.len() == solids.len() {
-            let margin = 0.5 * dx;
-            let mut sum_dp_mpm = [0.0f64; 3];
-            let mut sum_dp_solid = [0.0f64; 3];
-            for (si, solid) in solids.iter().enumerate() {
-                let (ix0, ix1, iy0, iy1, iz0, iz1) =
-                    if let Some((wlo, whi)) = solid.world_aabb(margin + dx) {
-                        let lo_x = ((wlo[0] - origin[0]) * inv_dx).floor() as isize;
-                        let hi_x_b = ((whi[0] - origin[0]) * inv_dx).ceil() as isize;
-                        let lo_y = ((wlo[1] - origin[1]) * inv_dx).floor() as isize;
-                        let hi_y_b = ((whi[1] - origin[1]) * inv_dx).ceil() as isize;
-                        let lo_z = ((wlo[2] - origin[2]) * inv_dx).floor() as isize;
-                        let hi_z_b = ((whi[2] - origin[2]) * inv_dx).ceil() as isize;
-                        if hi_x_b < 0
-                            || lo_x >= nx as isize
-                            || hi_y_b < 0
-                            || lo_y >= ny as isize
-                            || hi_z_b < 0
-                            || lo_z >= nz as isize
-                        {
-                            continue;
-                        }
-                        (
-                            lo_x.max(0) as usize,
-                            hi_x_b.min((nx - 1) as isize) as usize,
-                            lo_y.max(0) as usize,
-                            hi_y_b.min((ny - 1) as isize) as usize,
-                            lo_z.max(0) as usize,
-                            hi_z_b.min((nz - 1) as isize) as usize,
-                        )
-                    } else {
-                        (0, nx - 1, 0, ny - 1, 0, nz - 1)
-                    };
-
-                for iz in iz0..=iz1 {
-                    let base_z = iz * stride_z;
-                    let wz = origin[2] + iz as f64 * dx;
-                    for iy in iy0..=iy1 {
-                        let base_yz = base_z + iy * stride_y;
-                        let wy = origin[1] + iy as f64 * dx;
-                        for ix in ix0..=ix1 {
-                            let idx = base_yz + ix;
-                            let m = self.grid_mass[idx];
-                            if m <= 1e-12 {
-                                continue;
-                            }
-                            let xg = [origin[0] + ix as f64 * dx, wy, wz];
-                            let sample = solid.query(xg);
-                            if sample.phi <= margin {
-                                let u = [self.grid_vx[idx], self.grid_vy[idx], self.grid_vz[idx]];
-                                let v_rel = [
-                                    u[0] - sample.surface_vel[0],
-                                    u[1] - sample.surface_vel[1],
-                                    u[2] - sample.surface_vel[2],
-                                ];
-                                let v_proj = crate::coupling::project_coulomb_velocity(
-                                    v_rel,
-                                    sample.normal,
-                                    solid.friction,
-                                );
-                                let u_new = [
-                                    sample.surface_vel[0] + v_proj[0],
-                                    sample.surface_vel[1] + v_proj[1],
-                                    sample.surface_vel[2] + v_proj[2],
-                                ];
-                                let dp_mpm = [
-                                    m * (u_new[0] - u[0]),
-                                    m * (u_new[1] - u[1]),
-                                    m * (u_new[2] - u[2]),
-                                ];
-                                let dp_solid = [-dp_mpm[0], -dp_mpm[1], -dp_mpm[2]];
-                                for k in 0..3 {
-                                    sum_dp_mpm[k] += dp_mpm[k];
-                                    sum_dp_solid[k] += dp_solid[k];
-                                }
-                                reactions[si].add_impulse_with_mass(
-                                    xg,
-                                    solid.pose.trans,
-                                    dp_solid,
-                                    m,
-                                );
-                                self.grid_vx[idx] = u_new[0];
-                                self.grid_vy[idx] = u_new[1];
-                                self.grid_vz[idx] = u_new[2];
-                            }
-                        }
-                    }
-                }
-            }
-            let res = [
-                sum_dp_mpm[0] + sum_dp_solid[0],
-                sum_dp_mpm[1] + sum_dp_solid[1],
-                sum_dp_mpm[2] + sum_dp_solid[2],
-            ];
-            *momentum_residual_out = (res[0] * res[0] + res[1] * res[1] + res[2] * res[2]).sqrt();
-        }
+        implicit_flip::apply_solid_boundaries(self, solids, reactions, momentum_residual_out);
 
         // 4. Parallel Grid-to-Particle (G2P) APIC gather, advection, and deformation/plasticity update.
         let grid_vx = &self.grid_vx;

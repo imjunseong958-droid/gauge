@@ -373,19 +373,24 @@ struct EpaFace {
     dist: f64,
 }
 
-fn make_epa_face(verts: &[SupportPt], i0: usize, i1: usize, i2: usize) -> Option<EpaFace> {
+fn make_epa_face(
+    verts: &[SupportPt],
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    interior: [f64; 3],
+) -> Option<EpaFace> {
     let a = verts[i0].p;
     let b = verts[i1].p;
     let c = verts[i2].p;
     let n_raw = cross3(sub3(b, a), sub3(c, a));
     let mut normal = try_unit(n_raw)?;
     let mut idx = [i0, i1, i2];
-    let mut dist = dot3(normal, a);
-    if dist < 0.0 {
+    if dot3(normal, sub3(a, interior)) < 0.0 {
         normal = mul3(normal, -1.0);
-        dist = -dist;
         idx.swap(1, 2);
     }
+    let dist = dot3(normal, a);
     Some(EpaFace { idx, normal, dist })
 }
 
@@ -535,10 +540,14 @@ pub fn gjk_epa_convex(
         return None;
     }
     let mut verts = simplex;
-    // Ensure consistent outward orientation for initial tetrahedron.
+    let interior = mul3(
+        add3(add3(verts[0].p, verts[1].p), add3(verts[2].p, verts[3].p)),
+        0.25,
+    );
+    // Ensure consistent outward CCW winding for all initial tetrahedron faces.
     let mut faces: Vec<EpaFace> = Vec::with_capacity(32);
     for [i0, i1, i2] in [[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]] {
-        if let Some(f) = make_epa_face(&verts, i0, i1, i2) {
+        if let Some(f) = make_epa_face(&verts, i0, i1, i2, interior) {
             faces.push(f);
         }
     }
@@ -595,7 +604,7 @@ pub fn gjk_epa_convex(
             break;
         }
         for (u, v) in horizon {
-            if let Some(nf) = make_epa_face(&verts, u, v, new_idx) {
+            if let Some(nf) = make_epa_face(&verts, u, v, new_idx, interior) {
                 kept.push(nf);
             }
         }

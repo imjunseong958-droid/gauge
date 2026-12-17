@@ -486,6 +486,43 @@ fn node_vs_collider(p: [f64; 3], radius: f64, col: &Collider) -> Option<([f64; 3
             });
             best
         }
+        Collider::SignedDistanceField(sdf) => {
+            let d = sdf.sample(p);
+            if d < radius {
+                let n = normalize_or(sdf.gradient(p), [0.0, 1.0, 0.0]);
+                Some((n, radius - d))
+            } else {
+                None
+            }
+        }
+        Collider::Compound(parts) => {
+            let mut best: Option<([f64; 3], f64)> = None;
+            for (se3, child) in parts.iter() {
+                let lp = se3.inverse().apply_point(p);
+                if let Some((ln, pen)) = node_vs_collider(lp, radius, child)
+                    && best.is_none_or(|b| pen > b.1)
+                {
+                    best = Some((se3.rot.rotate_vec(ln), pen));
+                }
+            }
+            best
+        }
+        Collider::ConvexHull {
+            bounding_radius, ..
+        } => {
+            let d = len3(p);
+            let sum = radius + *bounding_radius;
+            if d < sum {
+                let n = if d > 1e-10 {
+                    mul3(p, 1.0 / d)
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                Some((n, sum - d))
+            } else {
+                None
+            }
+        }
     }
 }
 

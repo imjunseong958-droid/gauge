@@ -12,9 +12,10 @@
 use std::time::Instant;
 
 use kerf_gpu::fluid::{
-    covector_advect_mac_cpu, init_identity_flow_map, init_wave_packet_sgs_state,
-    sparse_advect_scalar_cpu, wave_packet_sgs_step_cpu, CovectorAdvectParams, FluidAdvectParams,
-    MacVelocityOwned, MacVelocitySlice, SparseBrickGrid, WavePacketSgsGpuParams,
+    brick_pool_advect_scalar_cpu, brick_pool_jacobi_diffuse_cpu, covector_advect_mac_cpu,
+    init_identity_flow_map, init_wave_packet_sgs_state, sparse_advect_scalar_cpu,
+    wave_packet_sgs_step_cpu, CovectorAdvectParams, FluidAdvectParams, MacVelocityOwned,
+    MacVelocitySlice, SparseBrickGrid, SparseBrickPool, WavePacketSgsGpuParams,
 };
 
 #[inline]
@@ -324,5 +325,77 @@ fn run_d2_and_d3() {
         stats.sum_dw.abs(),
         stats.energy_after <= stats.energy_before + 1e-6,
         stats.passive_scale
+    );
+
+    run_d4_512_brick_pool();
+}
+
+fn run_d4_512_brick_pool() {
+    println!(
+        "=== [D-4] Phase 6 True 512^3 Compact SparseBrickPool (Zero Dense N^3 Allocation) ==="
+    );
+    let t_init = Instant::now();
+    let mut pool = SparseBrickPool::new([512, 512, 512], [0.0; 3], 0.01, 0.0);
+    // Seed a localized 48x64x48 plume in the center of a 512^3 virtual domain (134.2M voxels).
+    for z in 232..280u32 {
+        for y in 200..264u32 {
+            for x in 232..280u32 {
+                let dx = x as f32 - 256.0;
+                let dy = y as f32 - 232.0;
+                let dz = z as f32 - 256.0;
+                let r2 = dx * dx + dy * dy + dz * dz;
+                if r2 < 484.0 {
+                    pool.set_voxel(x, y, z, (-r2 / 180.0).exp());
+                }
+            }
+        }
+    }
+    let seed_ms = t_init.elapsed().as_secs_f64() * 1e3;
+    let active_before = pool.active_bricks().len();
+    let ratio_before = pool.memory_compression_ratio();
+
+    pool.dilate_halo(1);
+    let active_halo = pool.active_bricks().len();
+    let bd = pool.block_dims();
+    let total_bricks = bd[0] * bd[1] * bd[2];
+    let compact_mb = pool.pool_bytes() as f64 / (1024.0 * 1024.0);
+    let dense_mb = pool.dense_bytes_equivalent() as f64 / (1024.0 * 1024.0);
+
+    let view = pool.as_volume_view();
+    assert_eq!(view.dims, [512, 512, 512]);
+    assert_eq!(view.blocks_flat.len(), active_halo * 512);
+
+    let vel_flat = vec![[0.15f32, 0.45, -0.10, 0.0]; active_halo * 512];
+    let t_adv = Instant::now();
+    let advected =
+        brick_pool_advect_scalar_cpu(&pool, &vel_flat, 0.02, 0.01).expect("brick pool advect");
+    let adv_ms = t_adv.elapsed().as_secs_f64() * 1e3;
+
+    let t_diff = Instant::now();
+    let diffused = brick_pool_jacobi_diffuse_cpu(&pool, 0.12).expect("brick pool diffuse");
+    let diff_ms = t_diff.elapsed().as_secs_f64() * 1e3;
+
+    let mut pruned = pool.clone();
+    pruned.blocks_flat_mut().copy_from_slice(&advected);
+    pruned.prune_empty(1e-5);
+    let active_after_prune = pruned.active_bricks().len();
+
+    println!(
+        "  512^3 Pool: dense={:.1} MB vs compact={:.2} MB ({:.1}x compression; {:.1}x pre-halo) | active={}/{} bricks (halo={}, pruned={})",
+        dense_mb,
+        compact_mb,
+        dense_mb / compact_mb.max(1e-6),
+        ratio_before,
+        active_before,
+        total_bricks,
+        active_halo,
+        active_after_prune
+    );
+    println!(
+        "  512^3 Timings: seed={:.2} ms | RK2 advect={:.2} ms | Jacobi diffuse={:.2} ms (peak={:.4})",
+        seed_ms,
+        adv_ms,
+        diff_ms,
+        diffused.iter().copied().fold(0.0f32, f32::max)
     );
 }

@@ -127,7 +127,11 @@ impl SurfaceObstacle {
                 normal.iter().all(|v| v.is_finite()) && offset.is_finite()
             }
             Collider::Box { half_extents } => half_extents.iter().all(|v| v.is_finite()),
-            Collider::TriangleMesh(_) => true,
+            Collider::TriangleMesh(_) | Collider::SignedDistanceField(_) => true,
+            Collider::ConvexHull {
+                bounding_radius, ..
+            } => bounding_radius.is_finite() && *bounding_radius >= 0.0,
+            Collider::Compound(_) => true,
         };
         shape
             && self
@@ -176,7 +180,8 @@ impl SurfaceObstacle {
                     q[0].max(q[1]).max(q[2])
                 })
             }
-            Collider::TriangleMesh(_) => None,
+            Collider::SignedDistanceField(sdf) => Some(sdf.sample(l)),
+            Collider::TriangleMesh(_) | Collider::ConvexHull { .. } | Collider::Compound(_) => None,
         }
     }
 
@@ -272,6 +277,26 @@ impl SurfaceObstacle {
                 })
             }
             Collider::TriangleMesh(mesh) => mesh_exit(mesh, margin, from, l),
+            Collider::SignedDistanceField(sdf) => {
+                let d = sdf.sample(l);
+                let depth = margin - d;
+                if depth <= SKIN {
+                    return None;
+                }
+                let g = sdf.gradient(l);
+                let gl = dot(g, g).sqrt();
+                let normal = if gl > 1e-12 {
+                    scaled(g, 1.0 / gl)
+                } else {
+                    [0.0, -1.0, 0.0]
+                };
+                Some(Exit {
+                    point: add(l, scaled(normal, depth)),
+                    normal,
+                    depth,
+                })
+            }
+            Collider::ConvexHull { .. } | Collider::Compound(_) => None,
         }
     }
 
@@ -330,7 +355,14 @@ impl SurfaceObstacle {
                 }
                 [0, 1, 2].map(|k| l[k].signum() * outside[k] / far)
             }
-            Collider::TriangleMesh(_) => return None,
+            Collider::SignedDistanceField(sdf) => {
+                let g = sdf.gradient(l);
+                let gl = dot(g, g).sqrt();
+                (gl > 1e-12).then(|| scaled(g, 1.0 / gl))?
+            }
+            Collider::TriangleMesh(_) | Collider::ConvexHull { .. } | Collider::Compound(_) => {
+                return None;
+            }
         };
         Some(self.turned(normal))
     }

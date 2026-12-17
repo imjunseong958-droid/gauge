@@ -38,15 +38,20 @@ pub mod pyramid;
 pub mod vbd;
 pub mod volume;
 
-pub use fluid::GpuFluidSession;
+pub use fluid::{
+    covector_advect_mac_cpu, init_identity_flow_map, init_wave_packet_sgs_state,
+    sparse_advect_scalar_cpu, wave_packet_sgs_step_cpu, CovectorAdvectParams, GpuFluidSession,
+    MacVelocityOwned, MacVelocitySlice, SparseBrickGrid, WavePacketSgsDeltaStats,
+    WavePacketSgsGpuParams, SPARSE_BRICK_DIM,
+};
 pub use kerf_draw::{ColorEncoding, FrameBuffer};
 pub use mpm::{
     morton_3d, sort_mpm_particles_morton, step_mpm_batch_cpu, GpuMpmSession, GpuSolidReaction,
     GpuSolidSdf, MpmBatchParams, MpmBatchState, MpmGpuMaterial,
 };
 pub use oracle::{
-    run_opgraph_linear_cpu, run_stencil_precond_cpu, DeviceWeightCache, GpuCapsuleHandle,
-    OpGraphLinearParams,
+    run_nedo_gnn_step_cpu, run_opgraph_linear_cpu, run_stencil_precond_cpu, DeviceWeightCache,
+    GpuCapsuleHandle, OpGraphLinearParams,
 };
 pub use vbd::{
     step_surface_avbd_cpu, step_surface_vbd_cpu, AvbdParams, VbdMeshState, VbdStepParams,

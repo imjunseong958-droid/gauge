@@ -491,6 +491,7 @@ pub struct IpcSurfaceEnergy {
     cfg: IpcConfig,
     /// Optional fixed vertex mask (`true` = free, `false` = pinned/static).
     free: Vec<bool>,
+    topology: kerf_oracle::GraphTopologyOwned,
 }
 
 impl IpcSurfaceEnergy {
@@ -505,6 +506,15 @@ impl IpcSurfaceEnergy {
         let n = inv_mass.len() / 3;
         let free = (0..n).map(|i| inv_mass[i * 3] > 0.0).collect();
         let edges = extract_unique_edges(&triangles);
+        let h_diag = base.diagonal_hessian();
+        let mean_stiff = if n > 0 {
+            let sum: f64 = (0..n).map(|i| h_diag[i * 3]).sum();
+            (sum / (n as f64 * 4.0)) as f32
+        } else {
+            1.0
+        };
+        let topology =
+            kerf_oracle::GraphTopologyOwned::from_triangles(n, &triangles, &[], mean_stiff);
         Ok(Self {
             base,
             triangles,
@@ -512,6 +522,7 @@ impl IpcSurfaceEnergy {
             obstacles,
             cfg,
             free,
+            topology,
         })
     }
 
@@ -897,6 +908,10 @@ impl VariationalEnergy for IpcSurfaceEnergy {
         }
 
         alpha
+    }
+
+    fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
+        Some(self.topology.as_ref())
     }
 }
 

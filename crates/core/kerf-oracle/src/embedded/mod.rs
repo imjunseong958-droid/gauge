@@ -13,8 +13,9 @@
 
 mod variational;
 pub use variational::{
-    GeometricFilter, GraphTopologyRef, GuardedVariationalDriver, NoopGeometricFilter,
-    VariationalStepInput, VariationalStepSlot,
+    build_nedo_gnn_capsule, extract_nedo_node_features, CapsuleNedoGnnSlot, GeometricFilter,
+    GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver, NedoGnnHyper,
+    NoopGeometricFilter, VariationalStepInput, VariationalStepSlot, NEDO_NODE_FEATURES,
 };
 
 use crate::capsule::{
@@ -844,8 +845,23 @@ impl EmbeddedRegistry {
                     ));
                 }
             },
+            (EmbeddedSlotKind::VariationalStep, ModelArchitecture::NedoGnnV1) => {
+                match CapsuleNedoGnnSlot::new(Arc::clone(&arc)) {
+                    Ok(runner) => self.variational_step = Some(Arc::new(runner)),
+                    Err(err) => {
+                        return Err(OracleDiagnostic::reject(
+                            DiagnosticCode::InvalidCapsule,
+                            diag.path,
+                            err.to_string(),
+                            "provide valid NedoGnnV1 tensors (w_enc, b_enc, w_msg, w_upd, b_upd, w_dec, b_dec, hyper)",
+                            diag.estimated_vram_bytes,
+                            diag.estimated_step_us,
+                        ));
+                    }
+                }
+            }
             _ => {
-                // Other Level-A families (e.g. NedoGnnV1, ConservativeFluxSgsV1) store their
+                // Other Level-A families (e.g. ConservativeFluxSgsV1) store their
                 // validated capsule for GPU/Layer-1 kernel dispatch or custom slot binding.
             }
         }
@@ -1170,5 +1186,68 @@ mod tests {
         assert!(!err.ok);
         assert_eq!(err.code, DiagnosticCode::StorageBufferLimitExceeded);
         assert!(!err.fix.is_empty());
+    }
+
+    #[test]
+    fn nedo_gnn_capsule_hot_swap_420kb_budget_and_guarded_convergence() {
+        // 1. Verify full H=224 (~420 KB <= 454 KB) NedoGnnV1 capsule passes preflight & hot-swaps!
+        let cap_420k =
+            build_nedo_gnn_capsule("kerf.nedo.420kb", 224, NedoGnnHyper::default(), 0.02, 42)
+                .expect("build 420KB NeDO capsule");
+        let bytes = cap_420k.slab_bytes().len();
+        assert!(
+            (400 * 1024..=454 * 1024).contains(&bytes),
+            "H=224 NeDO slab expected in [400KB, 454KB], got {bytes} bytes"
+        );
+        let mut reg = EmbeddedRegistry::zero_model();
+        let diag = reg
+            .install_capsule(cap_420k)
+            .expect("420KB NeDO must pass preflight & auto-bind VariationalStepSlot");
+        assert!(diag.ok);
+        assert!(reg.variational_step.is_some());
+        assert_eq!(reg.variational_step.as_ref().unwrap().history_window(), 2);
+
+        // 2. Hot-swap to a compact H=16 capsule and verify GuardedVariationalDriver convergence
+        //    with pinned-DOF bit invariance and CSR topology.
+        let cap_small =
+            build_nedo_gnn_capsule("kerf.nedo.small", 16, NedoGnnHyper::default(), 0.05, 7)
+                .expect("build small NeDO capsule");
+        let diag2 = reg
+            .install_capsule(cap_small)
+            .expect("hot-swap to small NeDO");
+        assert!(diag2.ok);
+        let slot = Arc::clone(reg.variational_step.as_ref().unwrap());
+        let driver = GuardedVariationalDriver::with_default_fallback(slot, None);
+
+        let energy = QuadEnergy {
+            target: vec![5.0, 2.0, -3.0, 1.0, -1.5, 0.5],
+        };
+        let state = VariationalState {
+            q: vec![0.0; 6],
+            q_tilde: vec![0.0; 6],
+            inv_mass: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], // vertex 0 pinned, vertex 1 free
+            dt: 1.0,
+        };
+        let out = driver
+            .minimize(
+                &state,
+                &energy,
+                &OptimizeConfig {
+                    max_iters: 40,
+                    grad_tol: 1e-4,
+                    require_monotone_descent: true,
+                },
+                &OracleContext::default(),
+            )
+            .expect("guarded NeDO minimize");
+        assert!(out.final_energy < out.initial_energy);
+        assert_eq!(
+            &out.q[0..3],
+            &[0.0, 0.0, 0.0],
+            "pinned vertex must stay bit-invariant"
+        );
+        assert!((out.q[3] - 1.0).abs() < 1e-2);
+        assert!((out.q[4] + 1.5).abs() < 1e-2);
+        assert!((out.q[5] - 0.5).abs() < 1e-2);
     }
 }

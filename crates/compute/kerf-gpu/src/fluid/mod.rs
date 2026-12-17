@@ -4,9 +4,19 @@
 
 use super::*;
 
-pub(crate) const FLUID_WGSL: &str = include_str!("fluid.wgsl");
+mod sparse;
+mod sparse_ref;
 
-/// Lazily built 3D fluid compute pipelines (SOR + Geometric Multigrid V-Cycle + MacCormack Advection).
+pub use sparse_ref::{
+    covector_advect_mac_cpu, init_identity_flow_map, init_wave_packet_sgs_state,
+    sparse_advect_scalar_cpu, wave_packet_sgs_step_cpu, CovectorAdvectParams, MacVelocityOwned,
+    MacVelocitySlice, SparseBrickGrid, WavePacketSgsDeltaStats, WavePacketSgsGpuParams,
+    SPARSE_BRICK_DIM,
+};
+
+pub(crate) const FLUID_WGSL: &str = include_str!("../fluid.wgsl");
+
+/// Lazily built 3D fluid compute pipelines (SOR + Geometric Multigrid V-Cycle + MacCormack + Sparse 8^3).
 pub struct Kernels {
     layout: wgpu::BindGroupLayout,
     maccormack_layout: wgpu::BindGroupLayout,
@@ -23,6 +33,7 @@ pub struct Kernels {
     advect_scalar: wgpu::ComputePipeline,
     advect_scalar_forward: wgpu::ComputePipeline,
     advect_scalar_maccormack_clamp: wgpu::ComputePipeline,
+    sparse: sparse::SparseKernels,
 }
 
 impl Kernels {
@@ -110,6 +121,7 @@ impl Kernels {
             advect_scalar: make("advect_scalar", &pl),
             advect_scalar_forward: make("advect_scalar_forward", &pl),
             advect_scalar_maccormack_clamp: make("advect_scalar_maccormack_clamp", &mc_pl),
+            sparse: sparse::SparseKernels::new(device),
         }
     }
 }

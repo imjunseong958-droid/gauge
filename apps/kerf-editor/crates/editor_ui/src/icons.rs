@@ -7,7 +7,6 @@ use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
-    Sidebar,
     Panel,
     Play,
     Pause,
@@ -60,7 +59,6 @@ pub enum Icon {
 impl Icon {
     pub fn name(self) -> &'static str {
         match self {
-            Icon::Sidebar => "sidebar",
             Icon::Panel => "panel",
             Icon::Play => "play",
             Icon::Pause => "pause",
@@ -121,9 +119,6 @@ impl Icon {
     /// The drawing, as SVG.
     fn body(self) -> &'static str {
         match self {
-            Icon::Sidebar => {
-                r#"<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M6 2.75v10.5"/>"#
-            }
             Icon::Panel => {
                 r#"<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M10 2.75v10.5"/>"#
             }
@@ -233,8 +228,7 @@ impl Icon {
         )
     }
 
-    pub const ALL: [Icon; 42] = [
-        Icon::Sidebar,
+    pub const ALL: [Icon; 41] = [
         Icon::Panel,
         Icon::Play,
         Icon::Pause,

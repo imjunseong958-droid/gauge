@@ -1,14 +1,14 @@
-//! What the sidebar's menus hold: a conversation's (Rename…, Archive,
+//! What All work's menus hold: a conversation's (Rename…, Archive,
 //! Delete…), the open folder's (New Conversation, the folders, Open
 //! Folder…, New Project…, Show in Files, Copy Path) and another folder's
 //! (New Conversation, Open Project, Show in Files, Copy Path, Remove from
-//! Sidebar); and where the arrows go among them.
+//! All Work); and where the arrows go among them.
 
 use super::folders::folder_name;
 use editor_ui::icons::Icon;
 use std::path::{Path, PathBuf};
 
-/// What an item of one of the sidebar's menus does.
+/// What an item of one of All work's menus does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     /// A conversation's title becomes a field.
@@ -35,7 +35,7 @@ pub enum Entry {
     OpenConversation(PathBuf, String),
 }
 
-/// An item of one of the sidebar's menus, as it shows.
+/// An item of one of All work's menus, as it shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuEntry {
     pub entry: Entry,
@@ -170,8 +170,8 @@ pub fn folder_entries(recent: &[PathBuf], open: Option<&Path>) -> Vec<MenuEntry>
 }
 
 /// Another folder's menu: a new conversation in it (its project opened in
-/// place of this one), open it, show it, copy its path, or take it off the
-/// sidebar, its files left alone.
+/// place of this one), open it, show it, copy its path, or take it off
+/// All work, its files left alone.
 pub fn other_folder_entries(folder: &Path) -> Vec<MenuEntry> {
     vec![
         MenuEntry::new(
@@ -182,7 +182,7 @@ pub fn other_folder_entries(folder: &Path) -> Vec<MenuEntry> {
         MenuEntry::new(Entry::Open(folder.to_path_buf()), "Open Project"),
         MenuEntry::new(Entry::Reveal(folder.to_path_buf()), reveal_words()).separated(),
         MenuEntry::new(Entry::CopyPath(folder.to_path_buf()), "Copy Path"),
-        MenuEntry::new(Entry::Forget(folder.to_path_buf()), "Remove from Sidebar").separated(),
+        MenuEntry::new(Entry::Forget(folder.to_path_buf()), "Remove from All Work").separated(),
     ]
 }
 

@@ -9,7 +9,7 @@
 //! carried out by the frontend; the registry still owns their metadata and
 //! enabled state.
 
-use kerf_protocol::{ProjectionStatus, RenderQuality};
+use kerf_protocol::ProjectionStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -323,22 +323,6 @@ pub static COMMANDS: &[Command] = &[
         ),
         &["Ctrl+O"],
     ),
-    // The toolbar's Export with the quality chosen in its menu; ⌘E is
-    // Export Master.
-    params(
-        menu(command("file.export", "Export…", connected), Menu::File, 1),
-        r#"{"quality": "preview" | "full"}"#,
-    ),
-    // The finished file: the `master` quality, which the runtime renders as
-    // ProRes 422 HQ.
-    keys(
-        menu(
-            command("export.master", "Export Master", connected),
-            Menu::File,
-            1,
-        ),
-        &["Ctrl+E"],
-    ),
     menu(
         command("file.refresh", "Refresh Project", connected),
         Menu::File,
@@ -490,7 +474,7 @@ pub static COMMANDS: &[Command] = &[
     // The window's panes: the folders, and the panel beside the conversation.
     checkable(keys(
         frontend(menu(
-            command("view.sidebar", "Sidebar", always),
+            command("view.sidebar", "All Work", always),
             Menu::View,
             0,
         )),
@@ -580,7 +564,6 @@ pub static KEYMAPS: &[Keymap] = &[
         label: "Premiere Pro",
         overrides: &[
             ("file.import", &["Ctrl+I"]),
-            ("export.master", &["Ctrl+M"]),
             ("sequence.renderPreview", &["Return"]),
         ],
     },
@@ -684,14 +667,6 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<crate::Command
             path: params.require_string("path")?,
             media_only: false,
         },
-        "file.export" => BridgeCommand::Export(crate::queue::ExportRequest {
-            quality: match params.string("quality").as_deref() {
-                None | Some("preview") => RenderQuality::Preview,
-                Some("full") => RenderQuality::Full,
-                Some(other) => return Err(format!("unknown export quality `{other}`")),
-            },
-            ..crate::queue::ExportRequest::default()
-        }),
         "file.refresh" => BridgeCommand::Refresh,
         "edit.undo" => BridgeCommand::Undo { revision },
         "edit.redo" => BridgeCommand::Redo { revision },
@@ -700,10 +675,6 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<crate::Command
             start: None,
             duration: None,
         },
-        "export.master" => BridgeCommand::Export(crate::queue::ExportRequest {
-            quality: RenderQuality::Master,
-            ..crate::queue::ExportRequest::default()
-        }),
         "proposal.accept" | "proposal.reject" | "proposal.forward" => {
             let proposal_id = match params.string("proposal") {
                 Some(id) => id,

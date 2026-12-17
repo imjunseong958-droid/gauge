@@ -1,8 +1,9 @@
 //! The tokens the editor's data takes its defaults from: the faces the
-//! settings keep (with the families they stand for), the sidebar's and a
-//! track's first sizes, and how long a notice holds. The kit's theme
-//! (`editor_ui::theme`) gives them out among the rest; they are here so
-//! that the settings and the store, which name no gpui, can keep them.
+//! settings keep (with the families they stand for), a track's first size
+//! (and the width a sidebar once had), and how long a notice holds. The
+//! kit's theme (`editor_ui::theme`) gives them out among the rest; they are
+//! here so that the settings and the store, which name no gpui, can keep
+//! them.
 
 /// The bundled families (assets/fonts).
 pub const UI_FAMILY: &str = "IBM Plex Sans";

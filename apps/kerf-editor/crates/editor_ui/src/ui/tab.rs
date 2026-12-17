@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 /// Tab (`forward`) or Shift-Tab from what has the keys: on to the window's
 /// next tab stop, or back, passing over what is folded away to nothing
 /// ([`note_shown`]). Where what holds it binds Tab itself (the launcher's
-/// own stops, the sidebar's), it goes on to that instead. Inside a panel
+/// own stops, All work's), it goes on to that instead. Inside a panel
 /// open over the window ([`PANELS`](super::PANELS)) it goes round that
 /// panel only; with nothing there to go to, the keys stay where they were.
 /// A field, every control of the kit, and a panel itself ([`follow_tab`])
@@ -69,8 +69,8 @@ thread_local! {
 /// Has Tab and Shift-Tab go on from what has the keys where nothing binds
 /// them ([`tab_goes_on_from`]) as they do from a field or a control of the
 /// kit ([`tab_to`]): into a panel open over the window from the panel
-/// itself (Settings, Finish, a question, the export popover open with the
-/// keys on their own box), and on from a region's own box (the Media
+/// itself (Settings, Finish, a question open with the keys on their own
+/// box), and on from a region's own box (the Media
 /// band's) rather than stopping there. `window_context` is the key context
 /// of the window's own box, where it is left alone ([`tab_goes_on_from`]).
 /// Once is enough: `keymap::bind` calls it each time it binds a keymap.
@@ -106,7 +106,7 @@ pub fn follow_tab(window_context: &'static str, cx: &mut App) {
 /// Whether Tab (or Shift-Tab, not `forward`) from what holds the keys
 /// with `stack` goes on as from a control of the kit ([`follow_tab`]):
 /// nothing binds it there ([`tab_is_unbound`]), and it is not the window's
-/// own box (key context `window_context`), from where the sidebar takes it.
+/// own box (key context `window_context`), from where All work takes it.
 pub fn tab_goes_on_from(
     keymap: &Keymap,
     stack: &[KeyContext],
@@ -130,8 +130,8 @@ pub fn tab_is_unbound(keymap: &Keymap, stack: &[KeyContext], forward: bool) -> b
 
 /// Where a field or a control of the kit holding `focus` was laid out
 /// (`bounds`, inside what clips it now): folded away to nothing (in a box
-/// put away to no height, as the Media band is, or slid off the window, as
-/// the sidebar is), Tab passes it over ([`is_folded_away`]); scrolled out
+/// put away to no height, as the Media band is, or slid off the window),
+/// Tab passes it over ([`is_folded_away`]); scrolled out
 /// of sight in a list, it is still reached. The kit's controls and the
 /// field call this as they are laid out.
 pub fn note_shown(focus: &FocusHandle, bounds: Bounds<Pixels>, window: &Window) {
@@ -156,7 +156,7 @@ pub fn note_shown(focus: &FocusHandle, bounds: Bounds<Pixels>, window: &Window) 
 /// Whether a control laid out at `bounds` inside a clip of `mask`, in a
 /// window showing `window`, is folded away to nothing: it has no size, or
 /// nothing but the window clips it and it lies wholly outside it (a region
-/// slid off its edge, as the sidebar is). Scrolled wholly out of a list it
+/// slid off its edge). Scrolled wholly out of a list it
 /// is not: in GPUI 0.3 `Bounds::intersect` clamps disjoint clips to a
 /// zero-sized mask whose `mask != window`, so scrolled-off controls remain
 /// Tab stops.

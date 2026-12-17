@@ -1,6 +1,5 @@
-//! The app's menu, opened from the account at the sidebar's foot (or the
-//! toolbar's ⋯ while the sidebar is away), built as rows of data first:
-//! Settings…, Account…; Import…; View ▸ (Sidebar, Preview, Safe Zones,
+//! The app's menu, opened from the toolbar's ⋯, built as rows of data first:
+//! Settings…, Account…; Import…; View ▸ (All Work, Preview, Safe Zones,
 //! Viewer Zoom ▸, Keyboard ▸); the registry's menus where there is no menu
 //! bar; Sign Out while signed in. And the actions its rows dispatch that
 //! the window carries out.
@@ -161,7 +160,7 @@ fn command_row(input: &AppMenuInput, id: &str, words: Option<&str>) -> AppRow {
     }
 }
 
-/// The app's menu: Settings…; Import…; View ▸ (Sidebar, Preview, Safe
+/// The app's menu: Settings…; Import…; View ▸ (All Work, Preview, Safe
 /// Zones, Viewer Pass ▸, Viewer Zoom ▸, Keyboard ▸); where there is no menu bar, the
 /// registry's menus (File ▸ … Help ▸).
 pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
@@ -187,10 +186,10 @@ pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
     rows
 }
 
-/// View ▸: Sidebar, Preview, Safe Zones, Cue Pass, Interactions, Viewer Pass, Viewer Zoom, and Keyboard.
+/// View ▸: All Work, Preview, Safe Zones, Cue Pass, Interactions, Viewer Pass, Viewer Zoom, and Keyboard.
 fn view_rows(input: &AppMenuInput) -> Vec<AppRow> {
     let mut rows = vec![
-        command_row(input, "view.sidebar", Some("Sidebar")),
+        command_row(input, "view.sidebar", Some("All Work")),
         command_row(input, "view.picture", Some("Preview")),
     ];
     rows.push(command_row(input, "view.safeZones", Some("Safe Zones")).separated());

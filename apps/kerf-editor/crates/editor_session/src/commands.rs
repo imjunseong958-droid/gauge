@@ -32,7 +32,7 @@ pub const WORKSPACE: &str = "Workspace";
 gpui::actions!(kerf, [Escape, RevealPicture]);
 
 /// File ▸ Open Recent: open the project at `path` in place of this window
-/// (the window's own kerfd kept). The sidebar's other folders open the same way.
+/// (the window's own kerfd kept). All work's other folders open the same way.
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
 #[action(namespace = kerf, no_json)]
 pub struct OpenRecent {

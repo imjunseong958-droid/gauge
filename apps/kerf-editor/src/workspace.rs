@@ -1,11 +1,11 @@
-//! The editor's window: one room. The folders and conversations at the
-//! left, the conversation with Kerf beside them, and at the right a clean
-//! studio preview stage once there is a cut to show. What one goes into
-//! (Settings) is over the window, which dims.
+//! The editor's window: one room, and in it the conversation with Kerf
+//! alone, the picture coming up in its column once there is a cut to show.
+//! Every other conversation and folder is on All work, a sheet that comes
+//! over the whole window from the toolbar and goes as one is chosen. What
+//! one goes into (Settings) is over the window, which dims.
 //!
-//! Every region moves by a [`Tween`] of its own: the sidebar slides in from
-//! the window's edge, and the preview panel from the right with its left edge
-//! against the conversation's right as it narrows. State changes at once;
+//! Every region moves by a [`Tween`] of its own: All work fades in over the
+//! room, and the picture comes up over the composer. State changes at once;
 //! motion follows.
 //!
 //! Under the toolbar, bars say what stands in the way until it is dealt
@@ -32,15 +32,14 @@ mod run;
 mod title;
 mod toolbar;
 
-pub use app_menu::{app_menu_place, app_menu_room};
+pub use app_menu::{app_menu_left, app_menu_place, app_menu_room};
 pub use asked::{CloseConfirm, Confirm, ConfirmDefault};
 pub use bars::{
     bar_takes_error, conversation_error, first_line, kept_in_bar, notice_bottom, readable_error,
     standing_problem, StandingInput,
 };
 pub use flights::{
-    back_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in, lerp_bounds,
-    let_go_flight_at, FlightKind,
+    back_flight_at, grow_flight_at, grow_shows, lerp_bounds, let_go_flight_at, FlightKind,
 };
 pub use keys::{escape_goes, holds_keys_itself, settle_keys, EscapeAt, EscapeGoes, Holder, KeysGo};
 pub use panel::{dock_rest, dock_room, dock_top, picture_in, picture_within};
@@ -52,7 +51,7 @@ pub use run::frame_step;
 pub use title::{
     edited_ago, edited_ago_changes, edited_ago_changes_in, edited_ago_in, local_day, title_tip,
 };
-pub use toolbar::{running_words, toolbar_places, ToolbarPlaces};
+pub use toolbar::running_words;
 
 /// How long a stand-in holds and fades (kept here for the tests and views
 /// that name them so).
@@ -61,7 +60,6 @@ pub use editor_ui::theme::motion::{STAND_IN_MOST, STAND_IN_RELEASE};
 
 use bars::{ErrorBar, BAR};
 use editor_chat::chat::ChatView;
-use editor_launcher::export::ExportView;
 use editor_session::commands::WORKSPACE;
 use editor_session::session::Session;
 use editor_sidebar::sidebar::SidebarView;
@@ -77,12 +75,11 @@ use gpui::{
 };
 use panel::StageSlot;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 use title::under_title;
-use toolbar::export_popover;
 
 pub struct Workspace {
     session: Entity<Session>,
@@ -93,8 +90,9 @@ pub struct Workspace {
     /// window, and how many times one has been opened.
     modal: Option<(AnyView, u64)>,
     modals_opened: u64,
-    export: Option<(Entity<ExportView>, Subscription)>,
     focus_handle: FocusHandle,
+    /// All work is over the window (the view is still named for the
+    /// sidebar whose place it took), and how far it has come in.
     sidebar_open: bool,
     sidebar_shown: Tween,
     panel_open: bool,
@@ -102,14 +100,10 @@ pub struct Workspace {
     /// The person closed the panel: a cut arriving does not open it again
     /// until something asks for it.
     panel_by_hand: bool,
-    /// The window is too narrow for the sidebar (as it was last sized): it
-    /// gives way, whatever its switch says.
-    sidebar_gives_way: bool,
     /// The conversation's menu, from the chevron after its title.
     title_menu: Option<Entity<ui::Menu>>,
-    /// The app's menu while it is open, and whether it opened from the
-    /// sidebar's account (above it) rather than the toolbar's ⋯ (under it).
-    app_menu: Option<(Entity<ui::Menu>, bool)>,
+    /// The app's menu while it is open, under the toolbar's ⋯.
+    app_menu: Option<Entity<ui::Menu>>,
     /// How tall the app's menu was laid out, once it has been: where it
     /// sits in the room the window has for it follows.
     app_menu_tall: Rc<Cell<Option<f32>>>,
@@ -125,10 +119,8 @@ pub struct Workspace {
     window_title: String,
     /// Activity, from the title's menu: what the window and Kerf did.
     activity_open: bool,
-    /// The renders this window queued, by job: one that finishes flies home.
-    queued_here: HashSet<String>,
-    /// What travels over the window: a frame going home (Manual export),
-    /// the picture growing out of what it came from or going back into its card.
+    /// What travels over the window: the picture growing out of what it
+    /// came from or going back into its card.
     flights: Vec<Flight>,
     /// The picture growing out of what it came from, since when.
     grow: Option<Instant>,
@@ -152,11 +144,13 @@ pub struct Workspace {
     /// once this frame is drawn (a region that held them has folded away).
     focus_settled: bool,
     settle_soon: bool,
-    /// The toolbar's own Tab stops that are not the kit's: the title, and
-    /// Export's two parts.
+    /// The toolbar's own Tab stops that are not the kit's: All work and
+    /// the title.
+    all_work_focus: FocusHandle,
     title_stop: FocusHandle,
-    export_focus: FocusHandle,
-    export_options_focus: FocusHandle,
+    /// Where the toolbar's title starts, in the window: its menu and
+    /// Activity open under it.
+    title_at: Rc<Cell<f32>>,
     /// The first snapshot has settled the keys: in the composer when opening
     /// a fresh project without a cut.
     keys_found_their_place: bool,
@@ -177,10 +171,9 @@ pub struct Workspace {
 /// got to: worked out as the window draws, and never kept.
 struct Regions {
     window_height: f32,
-    sidebar_width: f32,
-    /// How far the sidebar has come in (none while it gives way).
-    sidebar: f32,
-    /// The main column, right of the sidebar.
+    /// How far All work has come in over the window.
+    sheet: f32,
+    /// The room: the whole window, from its left edge.
     main_left: f32,
     main_width: f32,
     /// The bars under the toolbar, and the room under them.
@@ -191,10 +184,7 @@ struct Regions {
     panel: f32,
     dock: Bounds<Pixels>,
     conversation_width: f32,
-    /// The toolbar is at the window's leading edge (the sidebar away).
-    leading: bool,
-    /// Where the toolbar's controls and their popups start.
-    places: ToolbarPlaces,
+    /// Where the toolbar's title starts: its menu and Activity open there.
     title_left: f32,
 }
 
@@ -203,8 +193,6 @@ impl Workspace {
         let sidebar = cx.new(|cx| SidebarView::new(session.clone(), window, cx));
         let chat = cx.new(|cx| ChatView::new(session.clone(), window, cx));
         let stage = cx.new(|cx| StageView::new(session.clone(), window, cx));
-        let sidebar_open = session.read(cx).prefs.sidebar_open;
-        sidebar.update(cx, |sidebar, cx| sidebar.set_shown(sidebar_open, cx));
         let title_field =
             cx.new(|cx| TextInput::new(cx, "Conversation title").with_style(text::TITLE));
         let title_focus = title_field.read(cx).focus_handle(cx);
@@ -220,7 +208,7 @@ impl Workspace {
         subscriptions.push(Self::escape_first(window, cx));
         subscriptions
             .push(cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()));
-        // The conversation and the sidebar keep what they drew until they
+        // The conversation and All work keep what they drew until they
         // say they changed (`still`): the window saying it changed says so
         // for them too, as what they draw of it (an update ready, a pane
         // opened) they do not follow.
@@ -238,14 +226,12 @@ impl Workspace {
             stage,
             modal: None,
             modals_opened: 0,
-            export: None,
             focus_handle,
-            sidebar_open,
-            sidebar_shown: Tween::at(if sidebar_open { 1.0 } else { 0.0 }),
+            sidebar_open: false,
+            sidebar_shown: Tween::at(0.0),
             panel_open: false,
             panel_shown: Tween::at(0.0),
             panel_by_hand: false,
-            sidebar_gives_way: false,
             title_menu: None,
             app_menu: None,
             app_menu_tall: Rc::new(Cell::new(None)),
@@ -257,7 +243,6 @@ impl Workspace {
             start_media: None,
             window_title: String::new(),
             activity_open: false,
-            queued_here: HashSet::new(),
             flights: Vec::new(),
             grow: None,
             called_off: Vec::new(),
@@ -266,9 +251,9 @@ impl Workspace {
             keys: (String::new(), HashMap::new()),
             focus_settled: false,
             settle_soon: false,
+            all_work_focus: cx.focus_handle().tab_stop(true),
             title_stop: cx.focus_handle().tab_stop(true),
-            export_focus: cx.focus_handle().tab_stop(true),
-            export_options_focus: cx.focus_handle().tab_stop(true),
+            title_at: Rc::new(Cell::new(0.0)),
             keys_found_their_place: false,
             working_in: None,
             revision_time: None,
@@ -277,10 +262,8 @@ impl Workspace {
             _subscriptions: subscriptions,
         };
         // What the window's first frame would otherwise have had to set: the
-        // sidebar given way in a window too narrow for it, the keys the
-        // toolbar's tips name, the picture brought in for a change being
-        // watched, and whether the picture shows, told to the session.
-        this.follow_window_width(window, cx);
+        // keys the toolbar's tips name, the picture brought in for a change
+        // being watched, and whether the picture shows, told to the session.
         this.refresh_keys(cx);
         this.follow_reel(cx);
         this.tell_picture_open(cx);
@@ -308,51 +291,34 @@ impl Workspace {
                 || (work.conversation.is_none() && session.conversation.as_deref() == Some(id)))
     }
 
-    fn set_sidebar(&mut self, open: bool, cx: &mut Context<Self>) {
+    /// Brings All work over the window, the keys in its Search, or puts it
+    /// away, the keys back in the composer: what is typed next is the
+    /// request.
+    fn set_sidebar(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open == open {
+            return;
+        }
         self.sidebar_open = open;
-        if let Some((menu, _)) = self.app_menu.take() {
-            self.sidebar
-                .update(cx, |sidebar, cx| sidebar.set_app_menu_open(false, cx));
-            // It closes when it is next drawn without the window.
-            drop(menu);
-        }
-        let shown = open && !self.sidebar_gives_way;
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_shown(shown, cx));
-        // Going is quicker than coming.
-        self.sidebar_shown.go(
-            if open { 1.0 } else { 0.0 },
+        self.close_menus(window, cx);
+        self.sidebar.update(cx, |sidebar, cx| {
             if open {
-                scene::PANEL
-            } else {
-                scene::SIDEBAR_AWAY
-            },
-        );
-        self.session.update(cx, |session, _| {
-            session.prefs.sidebar_open = open;
-            session.save_prefs();
+                // The days the list names are the person's own.
+                let zone = jiff::tz::TimeZone::system();
+                let offset = zone.to_offset(jiff::Timestamp::now()).seconds();
+                sidebar.set_zone_offset(i64::from(offset));
+            }
+            sidebar.set_shown(open, cx);
+            if open {
+                sidebar.focus_search(window, cx);
+            }
         });
-        cx.notify();
-    }
-
-    /// In a window too narrow for it, the sidebar gives way, and the
-    /// toolbar has its menu. Given way, it is put away: its titles' light
-    /// rests. Followed as the window is resized.
-    fn follow_window_width(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let gives_way = f32::from(window.viewport_size().width) < layout::SIDEBAR_WINDOW_LEAST;
-        if gives_way != self.sidebar_gives_way {
-            let shown = self.sidebar_open && !gives_way;
-            self.sidebar
-                .update(cx, |sidebar, cx| sidebar.set_shown(shown, cx));
+        self.sidebar_shown
+            .go(if open { 1.0 } else { 0.0 }, scene::FADE);
+        if !open && self.modal.is_none() {
+            self.chat
+                .update(cx, |chat, cx| chat.focus_composer(window, cx));
         }
-        self.sidebar_gives_way = gives_way;
-    }
-
-    fn sidebar_width(&self, session: &Session) -> f32 {
-        session
-            .prefs
-            .sidebar_width
-            .clamp(layout::SIDEBAR_LEAST, 900.0)
+        cx.notify();
     }
 
     /// Where the window's regions are this frame, with `bars` bars under
@@ -361,25 +327,18 @@ impl Workspace {
         let session = self.session.read(cx);
         let viewport = window.viewport_size();
         let (window_width, window_height) = (f32::from(viewport.width), f32::from(viewport.height));
-        let sidebar_width = self.sidebar_width(session);
-        let sidebar = if self.sidebar_gives_way {
-            0.0
-        } else {
-            self.sidebar_shown.sample(window)
-        };
+        let sheet = self.sidebar_shown.sample(window);
         let panel = self.panel_shown.sample(window);
-        let main_left = sidebar_width * sidebar;
-        let main_width = (window_width - main_left).max(0.0);
-        let leading = sidebar < 0.02;
+        let (main_left, main_width) = (0.0, window_width);
         let bars_height = BAR * bars as f32;
-        let update_foot = if sidebar <= 0.0 && foot_update {
+        let update_foot = if foot_update {
             editor_launcher::settings::UPDATE_STRIP_HEIGHT
         } else {
             0.0
         };
         let content_height = (window_height - layout::TOOLBAR - bars_height - update_foot).max(0.0);
-        // The conversation keeps the main column's whole width: the picture
-        // comes up inside it, over the composer.
+        // The conversation keeps the room's whole width: the picture comes
+        // up inside it, over the composer.
         let conversation_width = main_width;
         let dock = panel::dock_rest(
             self.chat.read(cx).dock_at(),
@@ -389,12 +348,9 @@ impl Workspace {
             window_height,
             content_height,
         );
-        // Where the title and ⋯ are, for their menus to open under them.
-        let places = toolbar_places(leading, editor_ui::chrome::window_buttons_room(window));
         Regions {
             window_height,
-            sidebar_width,
-            sidebar,
+            sheet,
             main_left,
             main_width,
             bars_height,
@@ -402,29 +358,24 @@ impl Workspace {
             panel,
             dock,
             conversation_width,
-            leading,
-            places,
-            title_left: main_left + places.title,
+            title_left: self.title_at.get(),
         }
     }
 
-    /// The sidebar, sliding in from the window's edge.
-    fn sidebar_slot(&self, regions: &Regions) -> impl IntoElement + use<> {
+    /// All work, fading in over the whole window and rising into place.
+    fn sheet_layer(&self, regions: &Regions) -> impl IntoElement + use<> {
         div()
             .absolute()
-            .top_0()
+            .top(px(scene::MENU_RISE * (1.0 - regions.sheet)))
             .bottom_0()
-            .left(px(-regions.sidebar_width * (1.0 - regions.sidebar)))
-            .w(px(regions.sidebar_width))
-            // Put away and at rest off the window's edge, its rows are
-            // no Tab stops.
-            .when(regions.sidebar <= 0.0, |away| away.invisible())
-            // Its edge (drag, press, double-click) is the sidebar's own.
+            .left_0()
+            .right_0()
+            .opacity(regions.sheet)
             .child(still(&self.sidebar))
     }
 
-    /// The main column, right of the sidebar: the toolbar, the bars under
-    /// it, and the conversation with the picture in its column.
+    /// The room: the toolbar, the bars under it, and the conversation with
+    /// the picture in its column.
     fn main_column(
         &self,
         regions: &Regions,
@@ -442,7 +393,9 @@ impl Workspace {
             .w(px(regions.main_width))
             .flex()
             .flex_col()
-            .child(self.toolbar(regions.leading, window, cx))
+            // Under All work at rest, nothing of the room is a Tab stop.
+            .when(regions.sheet >= 1.0, |room| room.invisible())
+            .child(self.toolbar(window, cx))
             .children(bars)
             .child(
                 div()
@@ -521,7 +474,7 @@ impl Render for Workspace {
         // The conversation keeps the picture's room over its composer.
         let room = panel::dock_room(regions.dock, regions.panel);
         self.chat.update(cx, |chat, cx| chat.set_dock(room, cx));
-        let update_foot = (regions.sidebar <= 0.0 && has_update)
+        let update_foot = has_update
             .then(|| {
                 let project_path = self.session.read(cx).project.clone();
                 editor_launcher::settings::update_button("workspace-update", project_path, cx)
@@ -545,20 +498,18 @@ impl Render for Workspace {
         .bg(theme::surround())
         .font(theme::ui_font(gpui::FontWeight::NORMAL))
         .text_color(theme::ink())
-        .child(self.sidebar_slot(&regions))
         .child(self.main_column(&regions, bars, update_foot, stage_shows, window, cx))
-        .when_some(
-            self.export.as_ref().map(|(export, _)| export.clone()),
-            |root, export| root.child(export_popover(export)),
-        )
+        .when(regions.sheet > 0.0, |root| {
+            root.child(self.sheet_layer(&regions))
+        })
         .when_some(self.title_menu.clone(), |root, menu| {
             root.child(under_title(regions.title_left, menu))
         })
         .when(self.activity_open, |root| {
             root.child(under_title(regions.title_left, self.activity_view(cx)))
         })
-        .when_some(self.app_menu.clone(), |root, (menu, from_account)| {
-            root.child(self.app_menu_layer(menu, from_account, &regions, window))
+        .when_some(self.app_menu.clone(), |root, menu| {
+            root.child(self.app_menu_layer(menu, &regions, window))
         })
         // What travels over the window: frames going home, the picture
         // growing or going back.
@@ -584,7 +535,7 @@ pub fn points(value: Pixels) -> f32 {
 
 /// `view` filling its place, drawn again only when it says it changed (or its place does):
 /// what it laid out and painted last is used again meanwhile. Playback draws the window
-/// many times a second, and the conversation and sidebar, which lay out all they hold,
+/// many times a second, and the conversation and All work, which lay out all they hold,
 /// change in few of them.
 fn still<V: Render>(view: &Entity<V>) -> gpui::ViewElement<AnyView> {
     AnyView::from(view.clone()).cached(StyleRefinement::default().size_full())

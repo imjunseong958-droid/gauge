@@ -1,15 +1,14 @@
-//! What travels over the window ([`Flight`]): a frame of the picture going
-//! home to the project's row (Manual export), the picture's stand-in growing
+//! What travels over the window ([`Flight`]): the picture's stand-in growing
 //! out of what it came from, the picture going back into its card, and what
 //! is let go as its landing goes. Where each is at a moment (the
 //! `*_flight_at` curves), where it lands as that is laid out now, and how it
 //! is drawn over everything ([`flown`]).
 
-use super::panel::{picture_in, picture_within, StageSlot};
+use super::panel::{picture_in, StageSlot};
 use super::{Regions, Workspace};
 use editor_ui::motion;
 use editor_ui::theme::motion::{STAND_IN_MOST, STAND_IN_RELEASE};
-use editor_ui::theme::{self, layout, motion as scene};
+use editor_ui::theme::{self, motion as scene};
 use gpui::{
     div, img, point, prelude::*, px, size, AnyElement, App, Bounds, Context, ObjectFit, Pixels,
     RenderImage, Window,
@@ -35,9 +34,6 @@ pub(super) struct Flight {
 /// What a flight is, which says how it goes and how it is drawn.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlightKind {
-    /// Manual export: a frame of the picture, fading as it goes
-    /// ([`export_flight_at`]).
-    Export,
     /// The picture's stand-in growing out of what it came from into the
     /// picture, whole on black ([`grow_flight_at`]); it lands where the
     /// picture is to be, and holds there while a picture is coming, until
@@ -61,7 +57,6 @@ impl FlightKind {
     /// None once it has gone.
     pub fn at(&self, elapsed: Duration) -> Option<(f32, f32)> {
         match self {
-            FlightKind::Export => export_flight_at(elapsed),
             FlightKind::Grow { released, .. } => grow_flight_at(
                 elapsed,
                 released.map(|at| elapsed.saturating_sub(at.elapsed())),
@@ -89,47 +84,6 @@ pub(super) struct Drawn {
 }
 
 impl Workspace {
-    /// Manual export: a frame of the picture flies from the stage to the
-    /// project's row in the sidebar, fading as it goes. Not under Reduce
-    /// Motion, while Kerf works, with no picture showing, or with the
-    /// sidebar away (the row is not there to land on).
-    pub(super) fn fly_export_home(&mut self, cx: &mut Context<Self>) {
-        if motion::reduced() || !self.sidebar_open || self.sidebar_gives_way || !self.panel_open {
-            return;
-        }
-        let session = self.session.read(cx);
-        if session.state.work.busy() {
-            return;
-        }
-        let Some(picture) = session.picture.as_ref() else {
-            return;
-        };
-        // From the picture where the stage placed it (else where it would
-        // be in its slot), to the project's row where the sidebar laid it.
-        let Some(from) = self.stage.read(cx).picture_bounds().or_else(|| {
-            self.stage_slot
-                .get()
-                .map(|slot| picture_within(slot.bounds, picture.width, picture.height))
-        }) else {
-            return;
-        };
-        let to = self
-            .sidebar
-            .read(cx)
-            .project_row_bounds()
-            .map(landing_in)
-            .unwrap_or_else(project_row);
-        self.flights.push(Flight {
-            image: picture.image.clone(),
-            frame: true,
-            from,
-            to,
-            started: Instant::now(),
-            kind: FlightKind::Export,
-        });
-        cx.notify();
-    }
-
     /// What flies this frame: each flight where it has got to and how
     /// clear, `to` following what it lands on (the picture where it is to
     /// be, a card where the conversation lays it). One that has landed and
@@ -150,7 +104,7 @@ impl Workspace {
             let to = match &flight.kind {
                 FlightKind::Grow { .. } => picture_home,
                 FlightKind::Back { proposal } => self.chat.read(cx).cut_picture_bounds(proposal),
-                FlightKind::Export | FlightKind::LetGo { .. } => None,
+                FlightKind::LetGo { .. } => None,
             }
             .unwrap_or(flight.to);
             let mut flight = Flight { to, ..flight };
@@ -503,27 +457,6 @@ pub(super) fn flown(drawn: Drawn) -> AnyElement {
         .into_any_element()
 }
 
-/// Where a manual export's frame is at `elapsed`: how far along (eased,
-/// 0..1) and how clear. It crosses over [`scene::FLIGHT`] fading from 0.9
-/// to 0.2, then fades out where it landed over [`scene::FLIGHT_LAND`].
-/// None once it has gone.
-pub fn export_flight_at(elapsed: Duration) -> Option<(f32, f32)> {
-    if elapsed >= scene::FLIGHT + scene::FLIGHT_LAND {
-        return None;
-    }
-    let flight = scene::FLIGHT.as_secs_f32();
-    let land = scene::FLIGHT_LAND.as_secs_f32();
-    let elapsed = elapsed.as_secs_f32();
-    let t = (elapsed / flight).clamp(0.0, 1.0);
-    let opacity = FLIGHT_FROM + (FLIGHT_TO - FLIGHT_FROM) * t;
-    let fading = ((elapsed - flight) / land).clamp(0.0, 1.0);
-    Some((motion::ease(t), opacity * (1.0 - fading)))
-}
-
-/// How clear a manual export's frame is as it leaves the picture and as it lands.
-const FLIGHT_FROM: f32 = 0.9;
-const FLIGHT_TO: f32 = 0.2;
-
 /// Where the picture's stand-in is at `elapsed` as the picture grows out
 /// of what it came from: how far along (eased, over [`scene::STAGE`]),
 /// whole, holding where it landed until it is let go (`released`, that
@@ -616,24 +549,4 @@ pub fn lerp_bounds(from: Bounds<Pixels>, to: Bounds<Pixels>, along: f32) -> Boun
             mix(from.size.height, to.size.height),
         ),
     )
-}
-
-/// Where a flight lands on `row` (the project's row in the sidebar): a
-/// small frame at the row's start, inside its height.
-pub fn landing_in(row: Bounds<Pixels>) -> Bounds<Pixels> {
-    let (left, top) = scene::LANDING_INSET;
-    let height = (f32::from(row.size.height) - top * 2.0).max(1.0);
-    let width = scene::LANDING_WIDTH.min(f32::from(row.size.width)).max(1.0);
-    Bounds::new(
-        point(row.origin.x + px(left), row.origin.y + px(top)),
-        size(px(width), px(height)),
-    )
-}
-
-/// Where a manual export's frame lands when the sidebar has not laid the
-/// project's row out yet: at its folder, under the toolbar, New
-/// conversation and Search.
-fn project_row() -> Bounds<Pixels> {
-    let top = layout::TOOLBAR + theme::height::H32 * 2.0 + 2.0 + 8.0 + 4.0;
-    Bounds::new(point(px(12.0), px(top)), size(px(44.0), px(26.0)))
 }

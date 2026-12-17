@@ -798,7 +798,7 @@ fn take_opening_links(project: &Path, cx: &mut App) -> Vec<editor_state::links::
 }
 
 /// Conversation ids queued for a project window that is opening asynchronously
-/// (e.g. clicking a conversation under another folder in the sidebar).
+/// (e.g. clicking a conversation under another folder on All work).
 #[derive(Default)]
 struct PendingConversations(Vec<(PathBuf, Option<String>)>);
 

@@ -25,10 +25,10 @@ use kerf_editor::ui::{
     modal_bounds, tip_anchor, tip_for, tip_height, tip_is_quick, tip_origin, Tip,
 };
 use kerf_editor::workspace::{
-    app_menu_place, app_menu_room, bar_takes_error, dock_rest, dock_room, dock_top,
+    app_menu_left, app_menu_place, app_menu_room, bar_takes_error, dock_rest, dock_room, dock_top,
     edited_ago_changes_in, edited_ago_in, first_line, frame_step, kept_in_bar, local_day,
     picture_in, picture_within, readable_error, running_words, standing_problem, title_tip,
-    toolbar_places, StandingInput, ToolbarPlaces,
+    StandingInput,
 };
 use kerf_editor::{commands, keymap, theme};
 use proptest::prelude::*;
@@ -737,7 +737,7 @@ fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
     assert_eq!(
         words,
         [
-            "Sidebar",
+            "All Work",
             "Preview",
             "Safe Zones",
             "Cue Pass",
@@ -749,10 +749,10 @@ fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
         ]
     );
     // The switches on are ticked, with their keys.
-    assert!(find(&view.rows, "Sidebar").checked);
+    assert!(find(&view.rows, "All Work").checked);
     assert!(!find(&view.rows, "Preview").checked);
     assert!(find(&view.rows, "Safe Zones").checked);
-    assert!(find(&view.rows, "Sidebar").key.is_some());
+    assert!(find(&view.rows, "All Work").key.is_some());
     // Every canonical pass is offered, and the active one is ticked.
     let pass_menu = find(&view.rows, "Viewer Pass");
     let pass_words: Vec<&str> = pass_menu
@@ -990,41 +990,45 @@ fn the_toolbar_says_what_renders_queued_exports_too() {
 
 #[test]
 fn the_app_menu_stays_inside_a_short_window_and_scrolls_when_it_cannot_fit() {
-    // Over the account, from just under the window's top to just over the
-    // account; under the ⋯, from the toolbar's foot to just over the
-    // window's.
-    assert_eq!(app_menu_room(true, 1000.0), (4.0, 1000.0 - 4.0 - 56.0));
-    assert_eq!(app_menu_room(false, 1000.0), (46.0, 1000.0 - 46.0 - 4.0));
-    // A menu that fits stands on the account, or hangs from the ⋯.
-    let (_, room) = app_menu_room(true, 1000.0);
-    assert_eq!(app_menu_place(true, room, 520.0), (room - 520.0, false));
-    assert_eq!(app_menu_place(false, room, 520.0), (0.0, false));
+    // Under the ⋯, from the toolbar's foot to just over the window's.
+    assert_eq!(app_menu_room(1000.0), (46.0, 1000.0 - 46.0 - 4.0));
+    // A menu that fits hangs from the ⋯.
+    let (_, room) = app_menu_room(1000.0);
+    assert_eq!(app_menu_place(room, 520.0), (0.0, false));
     // In the shortest window it cannot: it starts at the room's top and
-    // scrolls there, from the account or the ⋯.
-    for above_account in [true, false] {
-        let (_, room) = app_menu_room(above_account, 480.0);
-        assert!(room < 520.0);
-        assert_eq!(app_menu_place(above_account, room, 520.0), (0.0, true));
-    }
+    // scrolls there.
+    let (_, room) = app_menu_room(480.0);
+    assert!(room < 520.0);
+    assert_eq!(app_menu_place(room, 520.0), (0.0, true));
+}
+
+#[test]
+fn the_app_menu_ends_with_the_toolbar_and_stays_in_a_narrow_window() {
+    // Its right edge is the toolbar's end, 8 from the window's.
+    assert_eq!(app_menu_left(1440.0), 1440.0 - 248.0 - 8.0);
+    // A window narrower than the menu: it starts at the left edge's 8.
+    assert_eq!(app_menu_left(200.0), 8.0);
 }
 
 proptest! {
     #[test]
     fn the_app_menu_never_starts_outside_its_room(
-        above_account in any::<bool>(),
         window in 0.0f32..2000.0,
         tall in 0.0f32..1200.0,
+        width in 0.0f32..4000.0,
     ) {
-        let (top, room) = app_menu_room(above_account, window);
+        let (top, room) = app_menu_room(window);
         prop_assert!(top >= 0.0 && room >= 0.0);
         prop_assert!(top + room <= window.max(top));
-        let (down, scrolls) = app_menu_place(above_account, room, tall);
+        let (down, scrolls) = app_menu_place(room, tall);
         prop_assert!(down >= 0.0);
         prop_assert_eq!(scrolls, tall > room);
         if !scrolls {
             // All of it is in the room, every row in reach.
             prop_assert!(down + tall <= room + 1e-3);
         }
+        // And it starts inside the window, never left of its edge.
+        prop_assert!(app_menu_left(width) >= 8.0);
     }
 }
 
@@ -1199,51 +1203,15 @@ fn the_window_buttons_stand_on_the_toolbars_line() {
 }
 
 #[test]
-fn the_toolbars_menus_open_under_the_controls_past_the_window_buttons() {
-    // With no window buttons beside it (off macOS, full screen): where
-    // they always were, ⋯ at 40 and the title at 84.
-    let plain = toolbar_places(true, 0.0);
-    assert_eq!(
-        plain,
-        ToolbarPlaces {
-            lead: 8.0,
-            title: 84.0,
-            app_menu: 40.0
-        }
-    );
-    // Past the window buttons, the controls and the menus they open move
-    // on together.
-    let past = toolbar_places(true, layout::WINDOW_BUTTONS_ROOM);
-    let on = layout::WINDOW_BUTTONS_ROOM - 8.0;
-    assert_eq!(past.lead, layout::WINDOW_BUTTONS_ROOM);
-    assert_eq!(past.title, plain.title + on);
-    assert_eq!(past.app_menu, plain.app_menu + on);
-    // With the sidebar out the toolbar is not at the window's edge: no
-    // room, and the title first.
-    let beside = toolbar_places(false, layout::WINDOW_BUTTONS_ROOM);
-    assert_eq!((beside.lead, beside.title), (8.0, 16.0));
-    // The sidebar's top leaves the same room as the toolbar's.
-    assert_eq!(lead_past(layout::WINDOW_BUTTONS_ROOM), past.lead);
+fn a_bars_first_control_is_past_the_window_buttons() {
+    // With no window buttons beside it (off macOS, full screen): the bars'
+    // own 8. Past them, the toolbar's All work and the sheet's Back start
+    // where the buttons end.
     assert_eq!(lead_past(0.0), 8.0);
-}
-
-proptest! {
-    /// Whatever room the window buttons need, the toolbar's menus keep
-    /// their place under the controls that open them, and its first
-    /// control is past the buttons.
-    #[test]
-    fn the_toolbars_menus_follow_its_controls(room in 0.0f32..400.0, leading: bool) {
-        let places = toolbar_places(leading, room);
-        let plain = toolbar_places(leading, 0.0);
-        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
-        prop_assert!(near(places.title - places.lead, plain.title - plain.lead));
-        prop_assert!(near(places.app_menu - places.lead, plain.app_menu - plain.lead));
-        if leading {
-            prop_assert!(places.lead >= room && places.lead >= 8.0);
-        } else {
-            prop_assert_eq!(places, plain);
-        }
-    }
+    assert_eq!(
+        lead_past(layout::WINDOW_BUTTONS_ROOM),
+        layout::WINDOW_BUTTONS_ROOM
+    );
 }
 
 // ----------------------------------------------------- edited, how long ago

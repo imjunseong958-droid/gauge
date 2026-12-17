@@ -252,7 +252,6 @@ pub fn bind(keymap: &str, cx: &mut App) {
     editor_sidebar::sidebar::bind_keys(cx);
     // Esc puts away what is open over the window before the window's own Esc.
     editor_launcher::settings::bind_close(cx);
-    editor_launcher::export::bind_close(cx);
     let recent = editor_state::prefs::Prefs::load().recent;
     cx.set_menus(menus_with(keymap, &recent, None));
 }

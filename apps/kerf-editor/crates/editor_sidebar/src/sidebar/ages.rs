@@ -1,5 +1,5 @@
 //! A conversation's age, as its tip says it ("4m", "Mar 4"): read from the
-//! RFC 3339 time its file keeps, and the sidebar drawn again as the age
+//! RFC 3339 time its file keeps, and All work drawn again as the age
 //! turns over.
 
 use super::SidebarView;
@@ -85,12 +85,66 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// The day `seconds` (since 1970) falls on, in days since 1970, for someone
+/// `offset` seconds east of UTC.
+pub fn local_day(seconds: i64, offset: i64) -> i64 {
+    (seconds + offset).div_euclid(86_400)
+}
+
+/// The day `when` fell on, as the name over what changed then says it at
+/// `now` (both seconds since 1970) to someone `offset` seconds east of
+/// UTC: "Today", "Yesterday", then "Wednesday Dec 9" this year and
+/// "Dec 9, 2025" before. A time still to come is today's.
+pub fn day_words(when: i64, now: i64, offset: i64) -> String {
+    const WEEKDAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let today = local_day(now, offset);
+    let day = local_day(when.min(now), offset);
+    match today - day {
+        0 => return "Today".into(),
+        1 => return "Yesterday".into(),
+        _ => {}
+    }
+    let (year, month, date) = civil_from_days(day);
+    let (this_year, _, _) = civil_from_days(today);
+    let month = MONTHS[(month - 1).clamp(0, 11) as usize];
+    if year == this_year {
+        // 1970 began on a Thursday.
+        let weekday = WEEKDAYS[(day + 4).rem_euclid(7) as usize];
+        format!("{weekday} {month} {date}")
+    } else {
+        format!("{month} {date}, {year}")
+    }
+}
+
+/// [`relative_time`] as a row's line says it: "Just now", "4m ago", then
+/// the date as it is. It changes when [`relative_time`] does.
+pub fn ago(when: i64, now: i64) -> String {
+    let seconds = (now - when).max(0);
+    let said = relative_time(when, now);
+    if seconds < 60 {
+        "Just now".into()
+    } else if seconds < 7 * 86_400 {
+        format!("{said} ago")
+    } else {
+        said
+    }
+}
+
 /// How long ago `when` was at `now` (both seconds since 1970): "Now",
 /// "4m", "2h", "3d", then "Mar 4" this year and "Mar 2025" before.
 pub fn relative_time(when: i64, now: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let seconds = (now - when).max(0);
     if seconds < 60 {
         return "Now".into();
@@ -141,7 +195,7 @@ pub(super) fn now_seconds() -> i64 {
 }
 
 impl SidebarView {
-    /// Draws the sidebar again when the age a tip gives any of
+    /// Draws All work again when the age a tip gives any of
     /// `conversations` ([`relative_time`]) turns over.
     pub(super) fn follow_ages<'a>(
         &self,

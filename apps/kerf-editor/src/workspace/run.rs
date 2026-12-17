@@ -1,15 +1,13 @@
 //! The commands the window carries out: by the registry's id
-//! ([`Workspace::run_command`]), what it answers on its root (Export's
-//! choice, Esc, the app menu's choices, Open Recent, the palette, F2,
+//! ([`Workspace::run_command`]), what it answers on its root (Esc, the
+//! app menu's choices, Open Recent, the palette, F2,
 //! files dropped on it), and how each command stands here for the menus
 //! and the palette: greyed with why, or ticked.
 
 use super::Workspace;
-use editor_launcher::export::ExportChosen;
 use editor_launcher::settings::Page;
 use editor_session::commands::{ClearRecent, OpenRecent, RunCommand};
 use editor_sidebar::sidebar;
-use editor_state::delivery::Quality;
 use gpui::{prelude::*, App, Context, Div, KeyDownEvent, MouseDownEvent, Window};
 use kerf_bridge::Command;
 use std::collections::BTreeSet;
@@ -17,7 +15,7 @@ use std::path::PathBuf;
 
 impl Workspace {
     /// What the window answers on its root, `root`: the registry's commands
-    /// by id, Export's choice, Esc, the picture brought in, the app menu's
+    /// by id, Esc, the picture brought in, the app menu's
     /// choices, Open Recent, the palette; a press on what takes no keys; F2;
     /// files dropped on it.
     pub(super) fn actions(root: Div, cx: &Context<Self>) -> Div {
@@ -27,11 +25,9 @@ impl Workspace {
         Self::pointer_actions(root, cx)
     }
 
-    /// The registry's commands by id, Export's choice, Esc, and the picture
-    /// brought in.
+    /// The registry's commands by id, Esc, and the picture brought in.
     fn command_actions(root: Div, cx: &Context<Self>) -> Div {
         root.on_action(cx.listener(Self::run_command))
-            .on_action(cx.listener(|this, _: &ExportChosen, _, cx| this.export_chosen(cx)))
             .on_action(
                 cx.listener(|this, _: &editor_session::commands::Escape, window, cx| {
                     this.escape(window, cx)
@@ -253,7 +249,7 @@ impl Workspace {
         match id {
             "app.quit" => cx.quit(),
             "app.preferences" => self.show_settings(None, window, cx),
-            "view.sidebar" => self.set_sidebar(!self.sidebar_open, cx),
+            "view.sidebar" => self.set_sidebar(!self.sidebar_open, window, cx),
             "view.picture" => self.set_panel(!self.panel_open, cx),
             "window.assistant" | "ai.ask" => self
                 .chat
@@ -286,19 +282,12 @@ impl Workspace {
         true
     }
 
-    /// What the session does of command `id`: export, refresh, undo and
+    /// What the session does of command `id`: refresh, undo and
     /// redo, playback and its marks, the switches it keeps, Kerf's Stop.
     /// False when `id` is not one of these.
     fn run_on_session(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let session = self.session.clone();
         match id {
-            // The quality chosen in Export's menu, full size or a preview,
-            // where kerfd puts it; the toolbar's Export renders it into
-            // deliveries/ (`ExportChosen`).
-            "file.export" => session.update(cx, |session, _| session.export_file()),
-            "export.master" => session.update(cx, |session, _| {
-                session.deliver(Quality::Master.wire());
-            }),
             "file.refresh" => session.update(cx, |session, _| {
                 session.send(Command::Refresh);
             }),
@@ -369,24 +358,6 @@ impl Workspace {
             }
             _ => false,
         }
-    }
-
-    /// The toolbar's Export (its main part): renders the quality chosen in
-    /// its menu into deliveries/. While Kerf cannot export it says why, as
-    /// Export Master would.
-    fn export_chosen(&mut self, cx: &mut Context<Self>) {
-        if let Some(reason) = self.unavailable("export.master", cx) {
-            self.session.update(cx, |session, cx| {
-                session.state.notify(&reason, true);
-                cx.notify();
-            });
-            return;
-        }
-        self.session.update(cx, |session, cx| {
-            let quality = session.export_quality;
-            session.export(quality.wire());
-            cx.notify();
-        });
     }
 }
 

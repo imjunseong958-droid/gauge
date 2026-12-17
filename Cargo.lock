@@ -1764,7 +1764,6 @@ dependencies = [
 name = "editor_sidebar"
 version = "0.1.8"
 dependencies = [
- "editor_launcher",
  "editor_session",
  "editor_stage",
  "editor_state",

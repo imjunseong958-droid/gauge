@@ -2149,7 +2149,7 @@ fn prose_step_label(step: i32) -> String {
     }
 }
 
-/// Height of the compact bottom-edge update strip when the sidebar is away.
+/// Height of the compact bottom-edge update strip.
 pub const UPDATE_STRIP_HEIGHT: f32 = 40.0;
 
 /// The shared bottom-UI update button ("Restart to update <version>" once

@@ -194,7 +194,7 @@ pub fn download_progress_label(
     }
 }
 
-/// Global holder observed by the sidebar, workspace, launcher, and settings.
+/// Global holder observed by All work, workspace, launcher, and settings.
 #[derive(Clone, Debug, Default)]
 pub struct UpdateGlobal {
     pub status: UpdateStatus,

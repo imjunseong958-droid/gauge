@@ -1,6 +1,6 @@
 //! What the window hears and does about it: its session (a snapshot, the
 //! connection, Kerf's work, the bridge's errors and renders), its own views
-//! (the sidebar, the conversation, the title's field), and the window itself
+//! (All work, the conversation, the title's field), and the window itself
 //! (coming to the front, its size, its keys).
 
 use super::bars::{
@@ -15,7 +15,7 @@ use editor_state::store::Change;
 use editor_ui::input::{InputEvent, TextInput};
 use editor_ui::theme::motion as scene;
 use gpui::{Context, Entity, FocusHandle, Subscription, Window};
-use kerf_bridge::event::{AgentState, ConnectionStatus, Export, ExportStatus};
+use kerf_bridge::event::{AgentState, ConnectionStatus};
 use kerf_bridge::{Command, CommandName, ConversationsRequest, Event};
 
 impl Workspace {
@@ -41,7 +41,7 @@ impl Workspace {
         ]
     }
 
-    /// What the window hears from its own views: the sidebar, the
+    /// What the window hears from its own views: All work, the
     /// conversation, and the field the toolbar's title becomes.
     pub(super) fn follow_views(
         sidebar: &Entity<SidebarView>,
@@ -56,7 +56,7 @@ impl Workspace {
                 window,
                 |this, _, event: &SidebarEvent, window, cx| match event {
                     SidebarEvent::Settings => this.show_settings(None, window, cx),
-                    SidebarEvent::Hide => this.set_sidebar(false, cx),
+                    SidebarEvent::Hide => this.set_sidebar(false, window, cx),
                     SidebarEvent::Delete(id) => this.confirm_delete(id.clone(), window, cx),
                     SidebarEvent::Done => {
                         if this.modal.is_none() {
@@ -69,15 +69,8 @@ impl Workspace {
                         this.close_app_menu(window, cx);
                         cx.notify();
                     }
-                    SidebarEvent::AppMenu { from_keys } => {
-                        this.toggle_app_menu(true, *from_keys, window, cx)
-                    }
-                    SidebarEvent::Chosen => {
-                        if this.modal.is_none() {
-                            this.chat
-                                .update(cx, |chat, cx| chat.focus_composer(window, cx));
-                        }
-                    }
+                    // The sheet goes, and the composer has the keys.
+                    SidebarEvent::Chosen => this.set_sidebar(false, window, cx),
                     SidebarEvent::OpenConversationIn { folder, id } => {
                         open_conversation_in(folder.clone(), id.clone(), cx)
                     }
@@ -136,11 +129,6 @@ impl Workspace {
                         }
                     });
                 }
-            }),
-            // In a window too narrow for it, the sidebar gives way, as the
-            // window is resized.
-            cx.observe_window_bounds(window, |this, window, cx| {
-                this.follow_window_width(window, cx)
             }),
             // Leaving the title's field keeps what was typed.
             cx.on_blur(title_focus, window, |this, _, cx| {
@@ -346,30 +334,6 @@ impl Workspace {
             } if self.error.as_ref().is_some_and(|error| error.from_agent) => {
                 self.error = None;
                 cx.notify();
-            }
-            // A render this window queued is answered here first; once it
-            // is done, a frame of the picture goes home to the project.
-            // A captions file is no render, and names no job.
-            Event::Export(Export::Render(render)) => {
-                // A job id left out reads as empty: no job then.
-                let job = render.job_id.as_str();
-                if job.is_empty() {
-                    return;
-                }
-                match render.status {
-                    ExportStatus::Queued => {
-                        self.queued_here.insert(job.to_owned());
-                    }
-                    ExportStatus::Completed => {
-                        if self.queued_here.remove(job) {
-                            self.fly_export_home(cx);
-                        }
-                    }
-                    ExportStatus::Failed | ExportStatus::Cancelled => {
-                        self.queued_here.remove(job);
-                    }
-                    ExportStatus::Running => {}
-                }
             }
             _ => {}
         }

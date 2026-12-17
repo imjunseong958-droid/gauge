@@ -104,10 +104,14 @@ impl Workspace {
     }
 
     /// Esc in the window (outside a field and whatever is open over the
-    /// window): closes open menus, else stops the preview render its card
-    /// shows.
+    /// window): closes open menus, else puts All work away, else stops the
+    /// preview render its card shows.
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_menus(window, cx) {
+            return;
+        }
+        if self.sidebar_open {
+            self.set_sidebar(false, window, cx);
             return;
         }
         if self.render_card_shows(cx) {
@@ -116,11 +120,12 @@ impl Workspace {
     }
 
     /// Whether the preview render's card shows over the picture: the stage
-    /// draws it ([`StageView::render_card_shown`]) and the preview panel is in.
+    /// draws it ([`StageView::render_card_shown`]), the preview panel is in,
+    /// and All work is not over it.
     ///
     /// [`StageView::render_card_shown`]: editor_stage::stage::StageView::render_card_shown
     fn render_card_shows(&self, cx: &App) -> bool {
-        self.panel_open && self.stage.read(cx).render_card_shown(cx)
+        self.panel_open && !self.sidebar_open && self.stage.read(cx).render_card_shown(cx)
     }
 
     /// Where the keys are (`stack`, their key contexts) and what stands
@@ -136,7 +141,6 @@ impl Workspace {
                 || self.chat.read(cx).menu_open(),
             in_field: has(editor_ui::input::CONTEXT),
             in_dialog: self.modal.is_some()
-                || self.export.is_some()
                 || ui::panel_of(stack).is_some()
                 || has(editor_session::palette::CONTEXT)
                 || has(CONFIRM),
@@ -209,12 +213,12 @@ pub struct EscapeAt {
     /// submenu first).
     pub menu_has_keys: bool,
     /// One of the window's own menus is open (the title's, Activity, the
-    /// app's, the sidebar's), whether or not it has the keys.
+    /// app's, All work's), whether or not it has the keys.
     pub menu_open: bool,
     /// A field is being typed in: its own Esc goes first.
     pub in_field: bool,
     /// What one goes into is over the window, with the keys or not:
-    /// Settings, the palette, a question, Export's popover.
+    /// Settings, the palette, a question.
     pub in_dialog: bool,
     /// The preview render's card shows over the picture
     /// ([`render_card_shows`]): Esc stops a render only while its card is

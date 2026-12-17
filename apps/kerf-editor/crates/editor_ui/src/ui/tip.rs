@@ -240,7 +240,7 @@ pub fn tip_origin(
 
 /// What a tip stands by for a control at `control`, the pointer at
 /// `pointer`, in a window `window` big: the control; or, for one as tall as
-/// half the window or more (the sidebar's edge), the row of it the
+/// half the window or more (a list down the window), the row of it the
 /// pointer is on, so the tip shows by the pointer rather than off the
 /// window's foot.
 pub fn tip_anchor(

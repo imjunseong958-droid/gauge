@@ -1,15 +1,16 @@
 //! A conversation's row: its title (a band of light passing over it while
-//! Kerf works, or the field it is renamed in), the dot that says how it
-//! stands, its ⋯ and right-click menu, its keys, and how it fades in.
+//! Kerf works, or the field it is renamed in), under it when it last
+//! changed, how it stands and its folder, the dot that says how it stands,
+//! its ⋯ and right-click menu, its keys, and how it fades in.
 
-use super::ages::{parse_time, relative_time};
+use super::ages::{ago, parse_time};
 use super::keys::{DeleteRow, OpenMenu, RenameRow, ROW_KEYS};
-use super::list::{matches, RowState};
+use super::list::{matches, row_meta, RowState};
 use super::{SidebarEvent, SidebarMenu, SidebarView};
 use editor_state::model::{ConversationSummary, SummaryShow};
 use editor_ui::icons::Icon;
 use editor_ui::motion;
-use editor_ui::theme::{self, motion as scene, text};
+use editor_ui::theme::{self, layout, motion as scene, text};
 use editor_ui::ui::{self, icon_button};
 use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, AnimationExt, AnyElement, Context,
@@ -17,7 +18,7 @@ use gpui::{
 };
 
 /// How many times the light over a working title is drawn in a pass:
-/// 30 a second, smooth to the eye without the sidebar drawn every frame.
+/// 30 a second, smooth to the eye without the sheet drawn every frame.
 pub use editor_ui::theme::motion::TITLE_SHIMMER_STEPS;
 
 /// `phase` (0..1 of a pass) held to the step it is in.
@@ -46,10 +47,10 @@ fn row_dot(state: RowState) -> Option<Rgba> {
 }
 
 impl SidebarView {
-    /// The light over a working title steps on from one timer the sidebar
-    /// holds while Kerf works, the sidebar shows and motion is on: it draws
-    /// the sidebar again `TITLE_SHIMMER_STEPS` times a pass. Followed as the
-    /// session changes, as the sidebar is put away or comes back, and as it
+    /// The light over a working title steps on from one timer the sheet
+    /// holds while Kerf works, the sheet shows and motion is on: it draws
+    /// the sheet again `TITLE_SHIMMER_STEPS` times a pass. Followed as the
+    /// session changes, as the sheet is put away or comes back, and as it
     /// draws, which is when Reduce Motion is read (Settings turns it on or
     /// off with only the window drawn again to say so).
     pub(super) fn follow_shimmer(&mut self, cx: &mut Context<Self>) {
@@ -140,14 +141,17 @@ impl SidebarView {
         cx.notify();
     }
 
-    /// A conversation's row, `index` among those listed with it, standing
-    /// as `state` says, its tip saying how long ago it changed at `now`.
+    /// A conversation's row, the `index`th of the list, standing as
+    /// `state` says: its title, and under it how long ago it changed at
+    /// `now` ("Open now" for the one open), how it stands, and `folder`,
+    /// the open folder's name.
     pub(super) fn row(
         &self,
         conversation: &ConversationSummary,
         index: usize,
         state: RowState,
         now: i64,
+        folder: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let session = self.session.read(cx);
@@ -158,12 +162,15 @@ impl SidebarView {
         let menu_open = self.menu_is(&menu);
         let editing = self.renaming.as_deref() == Some(conversation.id.as_str());
         let title: SharedString = conversation.label().to_owned().into();
-        // The whole title, and when it last changed, a hover away.
-        let tip: SharedString = match parse_time(&conversation.updated) {
-            Some(when) => format!("{title} · {}", relative_time(when, now)).into(),
-            None => title.clone(),
+        let age = if chosen {
+            "Open now".to_owned()
+        } else {
+            parse_time(&conversation.updated)
+                .map(|when| ago(when, now))
+                .unwrap_or_default()
         };
-        let words = self.title_words(title, chosen, working, editing);
+        let meta = row_meta(&age, state, conversation.archived, folder);
+        let words = self.title_words(title.clone(), working, editing);
         let dot = row_dot(state);
 
         let row = Self::keyed(
@@ -172,56 +179,54 @@ impl SidebarView {
         )
         .group("row")
         .relative()
+        .w_full()
+        .min_h(px(layout::SHEET_ROW))
         .flex()
         .items_center()
-        .gap(px(theme::space::S8))
-        .h(px(theme::height::H32))
-        .px(px(10.0))
-        .mx(px(theme::space::S8))
+        .gap(px(theme::space::S12))
+        .px(px(layout::SHEET_ROW_PAD))
         .rounded(px(theme::radius::CONTROL))
         .cursor_pointer()
-        .when(chosen, |row| row.bg(theme::on()))
+        // The one open is lit, as the one under the pointer is.
+        .when(chosen || menu_open, |row| row.bg(theme::raised()))
         .when(!chosen, |row| row.hover(|row| row.bg(theme::raised())))
-        .child(words)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(words)
+                .child(ui::line(meta, text::SIDE_NOTE, theme::ink3())),
+        )
         .when_some(dot.filter(|_| !editing), |row, color| {
             row.child(ui::dot(color, 6.0))
         })
-        // The whole title and when it last changed, the kit's tip, under
-        // what the row holds (its ⋯ keeps its press).
+        // The whole title, the kit's tip, under what the row holds (its ⋯
+        // keeps its press).
         .child(ui::tip_zone(
             ElementId::Name(format!("conversation-tip-{id}").into()),
-            (!editing && !menu_open).then(|| ui::Tip::new(tip.clone())),
+            (!editing && !menu_open).then(|| ui::Tip::new(title.clone())),
         ))
         .when(!editing, |row| {
             row.child(Self::more_button(&id, &menu, menu_open, cx))
         });
         let row = Self::answering(row, &id, &menu, working, cx);
         let with_menu = div().relative().child(row).when(menu_open, |wrapper| {
-            // Over the rows after it, and past the list's edge.
-            wrapper.child(self.placed_menu(&menu, 30.0, 180.0, cx))
+            // Over the rows after it, under its ⋯.
+            wrapper.child(self.placed_menu(&menu, layout::SHEET_ROW - 12.0, 180.0, cx))
         });
         self.appearing(with_menu, conversation, index)
     }
 
-    /// A row's title: in ink while it is the one open, with a band of light
-    /// passing over it while Kerf works there (simply in ink under Reduce
-    /// Motion or while the sidebar is put away); being renamed, the field
-    /// in its place.
-    fn title_words(
-        &self,
-        title: SharedString,
-        chosen: bool,
-        working: bool,
-        editing: bool,
-    ) -> AnyElement {
-        let style = if chosen { text::SIDE_NAME } else { text::SIDE };
-        let mut words = ui::line(
-            title,
-            style,
-            if chosen { theme::ink() } else { theme::ink2() },
-        )
-        .flex_1()
-        .min_w_0();
+    /// A row's title, one line, with a band of light passing
+    /// over it while Kerf works there (simply in ink under Reduce Motion or
+    /// while the sheet is put away); being renamed, the field in its place.
+    fn title_words(&self, title: SharedString, working: bool, editing: bool) -> AnyElement {
+        let mut words = ui::line(title, text::SHEET_NAME, theme::ink())
+            .w_full()
+            .min_w_0();
         if working && !motion::reduced() && self.shown {
             // A band of light passing over the title, then resting; drawn
             // again TITLE_SHIMMER_STEPS times a pass, not every frame.
@@ -245,13 +250,11 @@ impl SidebarView {
                 );
                 words = words.relative();
             }
-        } else if working {
-            words = words.text_color(theme::ink());
         }
         if editing {
             // The field takes the title's place, its text where the title was.
             div()
-                .flex_1()
+                .w_full()
                 .min_w_0()
                 .h(px(26.0))
                 .flex()
@@ -298,7 +301,7 @@ impl SidebarView {
 
     /// What a conversation's row answers: a right-click opens its menu at
     /// the pointer, and Shift+F10 or the Menu key with the row holding the
-    /// keys opens it under the row; F2 renames it; Delete asks to delete it,
+    /// keys opens it under its ⋯; F2 renames it; Delete asks to delete it,
     /// not while Kerf works in it (`working`); a press opens it.
     fn answering(
         row: Stateful<Div>,
@@ -355,9 +358,9 @@ impl SidebarView {
             }))
     }
 
-    /// A row and its menu as they come into the list: an archived one fades
-    /// in where it is, one after another, as they unfold; one new to the
-    /// list fades in where it is; the rest are there at once.
+    /// A row and its menu as they come onto the sheet: an archived one
+    /// fades in where it is, one after another, as they join; one new to
+    /// the sheet fades in where it is; the rest are there at once.
     fn appearing(
         &self,
         with_menu: Div,

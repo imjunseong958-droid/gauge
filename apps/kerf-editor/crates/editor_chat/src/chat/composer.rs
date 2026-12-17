@@ -565,10 +565,7 @@ impl ChatView {
             .flex()
             .justify_center()
             .px(px(24.0))
-            // The line under the box is on the middle of the sidebar's foot.
-            .pb(px(
-                layout::INSET + (layout::SIDEBAR_FOOT - theme::height::H24) / 2.0
-            ))
+            .pb(px(layout::COMPOSER_FOOT))
             .child(
                 div()
                     .relative()

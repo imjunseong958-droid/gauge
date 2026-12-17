@@ -1,22 +1,24 @@
-//! The folders in the sidebar: the open folder's name over its
-//! conversations (pressed, the folders and the ways to another; where a
-//! finished export lands), and the other folders worked on here, each
-//! opening its project in place of this one, with its menu and its
-//! conversations unfolded under it as they were left.
+//! The folders on the sheet: a tab for each over the list (All, the open
+//! folder, and the others worked on here), which the list keeps to when
+//! one is pressed; a folder's menu from its tab; and the other folders'
+//! conversations, read from where their projects keep them, as rows of
+//! the list, each opening its project on it.
 
-use super::ages::{now_seconds, parse_time, relative_time};
+use super::ages::{ago, parse_time};
 use super::conversation_files::folder_conversations;
 use super::entries::Entry;
-use super::keys::{Fold, OpenMenu, Unfold, FOLDER_KEYS, ITEM};
-use super::list::{more_words, shown, More};
+use super::keys::{OpenMenu, ITEM};
+use super::list::{row_meta, RowState};
 use super::{SidebarMenu, SidebarView};
+use editor_session::session::Session;
+use editor_state::folders::same_folder;
 use editor_state::model::{ConversationSummary, SummaryShow};
 use editor_ui::icons::Icon;
-use editor_ui::theme::{self, text};
-use editor_ui::ui::{self, icon_button};
+use editor_ui::theme::{self, layout, text};
+use editor_ui::ui;
 use gpui::{
-    canvas, deferred, div, prelude::*, px, AnyElement, ClickEvent, Context, Div, ElementId,
-    MouseButton, MouseDownEvent, SharedString, Stateful,
+    deferred, div, prelude::*, px, AnyElement, Context, ElementId, MouseButton, MouseDownEvent,
+    SharedString, Stateful,
 };
 use std::path::{Path, PathBuf};
 
@@ -37,215 +39,124 @@ pub(super) fn folder_name(folder: &Path) -> String {
         .unwrap_or_else(|| folder.display().to_string())
 }
 
+/// How many other folders the sheet lists with the open one.
+const OTHERS_MOST: usize = 6;
+
+/// A tab's height, and the widest a folder's name is in one before it is cut.
+const TAB: f32 = theme::height::H32;
+const TAB_NAME_MOST: f32 = 220.0;
+
+/// The other folders worked on here that are still there, newest first.
+pub(super) fn others_of(session: &Session) -> Vec<PathBuf> {
+    let current = session.project.as_deref();
+    session
+        .prefs
+        .recent
+        .iter()
+        .filter(|folder| {
+            !current.is_some_and(|current| same_folder(current, folder)) && folder.is_dir()
+        })
+        .take(OTHERS_MOST)
+        .cloned()
+        .collect()
+}
+
 impl SidebarView {
-    /// The open folder's name over its conversations, a chevron after it:
-    /// pressed, the folders and the ways to another.
-    pub(super) fn folder_heading(
-        &self,
-        project: String,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let open = self.menu_is(&SidebarMenu::Folder);
-        let heading = Self::keyed(
-            ui::capture_trigger(
-                "folder-heading",
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.toggle_menu(SidebarMenu::Folder, false, window, cx)
-                }),
-            ),
-            ITEM,
-        )
-        .mx(px(theme::space::S8))
-        .mt(px(theme::space::S4))
-        .px(px(10.0))
-        .h(px(theme::height::H28))
-        .flex()
-        .items_center()
-        .gap(px(theme::space::S6))
-        .rounded(px(theme::radius::CONTROL))
-        .cursor_pointer()
-        .when(open, |heading| heading.bg(theme::raised()))
-        .hover(|heading| heading.bg(theme::raised()))
-        .child(Icon::Folder.view(14.0, theme::ink3()))
-        .child(ui::line(project, text::SIDE_NOTE, theme::ink3()).min_w_0())
-        .child(Icon::ChevronDown.view(12.0, theme::ink3()))
-        .relative()
-        .child(ui::tip_zone(
-            "folder-heading-tip",
-            (!open).then(|| ui::Tip::new("Folders")),
-        ))
-        .on_action(cx.listener(|this, _: &OpenMenu, window, cx| {
-            this.open_menu(SidebarMenu::Folder, true, window, cx)
-        }))
-        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-            if event.is_keyboard() {
-                this.toggle_menu(SidebarMenu::Folder, true, window, cx);
-            }
-        }));
-        let bounds = self.heading_bounds.clone();
-        div()
-            .relative()
-            .child(heading)
-            // Where the project's row is, for a finished export to land on.
-            .child(
-                canvas(
-                    move |placed, _, _| bounds.set(Some(placed)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .top(px(4.0))
-                .left(px(8.0))
-                .right(px(8.0))
-                .h(px(theme::height::H28)),
-            )
-            .when(open, |wrapper| {
-                wrapper.child(
-                    deferred(
-                        div()
-                            .absolute()
-                            .top(px(34.0))
-                            .left(px(8.0))
-                            .child(self.menu_view(&SidebarMenu::Folder, None, 240.0, cx)),
-                    )
-                    .with_priority(1),
-                )
-            })
+    /// The folder the list keeps to, of those the sheet lists (`current`,
+    /// the open one, and `others`); None for every folder, as when the one
+    /// it kept to is no longer listed.
+    pub(super) fn kept_to(&self, current: Option<&Path>, others: &[PathBuf]) -> Option<PathBuf> {
+        let tab = self.tab.as_deref()?;
+        current
+            .into_iter()
+            .chain(others.iter().map(PathBuf::as_path))
+            .find(|folder| same_folder(folder, tab))
+            .map(Path::to_path_buf)
     }
 
-    /// The other folders worked on here, newest first, at most six, while
-    /// nothing is searched (`query`).
-    pub(super) fn other_folders(&self, query: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// The tabs over the list: All, the open folder, then the others. One
+    /// pressed, the list keeps to that folder; a folder's tab, chosen, has
+    /// a chevron that opens its menu, as a right-click on it does.
+    pub(super) fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let session = self.session.read(cx);
         let current = session.project.clone();
-        let others: Vec<PathBuf> = session
-            .prefs
-            .recent
-            .iter()
-            .filter(|project| {
-                !current
-                    .as_deref()
-                    .is_some_and(|current| editor_state::folders::same_folder(current, project))
-                    && project.is_dir()
-            })
-            .take(6)
-            .cloned()
-            .collect();
-        if query.is_empty() {
-            others
-                .into_iter()
-                .enumerate()
-                .map(|(index, folder)| self.other_folder(index, folder, cx))
-                .collect()
-        } else {
-            Vec::new()
+        let project = session.project_name();
+        let others = others_of(session);
+        let kept = self.kept_to(current.as_deref(), &others);
+        let mut tabs = vec![self.tab_view(0, None, "All".into(), kept.is_none(), cx)];
+        let folders = current
+            .map(|folder| (folder, project, SidebarMenu::Folder))
+            .into_iter()
+            .chain(others.into_iter().map(|folder| {
+                let name = folder_name(&folder);
+                let menu = SidebarMenu::Other(folder.clone());
+                (folder, name, menu)
+            }));
+        for (at, (folder, name, menu)) in folders.enumerate() {
+            let chosen = kept
+                .as_deref()
+                .is_some_and(|kept| same_folder(kept, &folder));
+            tabs.push(self.tab_view(at + 1, Some((folder, menu)), name, chosen, cx));
         }
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme::space::S4))
+            .children(tabs)
     }
 
-    /// Another folder worked on here: pressed, it opens in place of this
-    /// project; its ⋯ or a right-click has its menu; its chevron (Right and
-    /// Left from the keys) unfolds and folds its conversations, read from
-    /// where its project keeps them, each opening its project on it.
-    fn other_folder(&self, index: usize, folder: PathBuf, cx: &mut Context<Self>) -> AnyElement {
-        let name = folder_name(&folder);
-        let menu = SidebarMenu::Other(folder.clone());
-        let menu_open = self.menu_is(&menu);
-        let unfolded = self.unfolded.get(&folder);
-        let chevron = Self::fold_chevron(index, &folder, unfolded.is_some(), cx);
-        let row = Self::keyed(
-            div().id(ElementId::Name(format!("folder-{index}").into())),
-            FOLDER_KEYS,
-        )
-        .group("folder-row")
-        .relative()
-        .flex()
-        .items_center()
-        .gap(px(theme::space::S6))
-        .h(px(theme::height::H28))
-        .pl(px(theme::space::S6))
-        .pr(px(10.0))
-        .mx(px(theme::space::S8))
-        .rounded(px(theme::radius::CONTROL))
-        .cursor_pointer()
-        .hover(|row| row.bg(theme::raised()))
-        .when(menu_open, |row| row.bg(theme::raised()))
-        .child(chevron)
-        .child(Icon::Folder.view(14.0, theme::ink3()))
-        .child(
-            ui::line(name, text::SIDE_NOTE, theme::ink2())
-                .flex_1()
-                .min_w_0(),
-        )
-        // Its path, the kit's tip, under its ⋯ and its chevron.
-        .child(ui::tip_zone(
-            ElementId::Name(format!("folder-tip-{index}").into()),
-            (!menu_open).then(|| ui::Tip::new(folder.display().to_string())),
-        ))
-        .child(Self::folder_more(index, &menu, menu_open, cx));
-        let row = Self::folder_answering(row, &folder, &menu, cx);
-        // Nothing under it until its conversations are read.
-        let conversations = unfolded
-            .and_then(Option::as_deref)
-            .map(|conversations| self.folder_conversation_rows(index, &folder, conversations, cx));
-        div()
+    /// One tab, the `at`th: every folder's (`folder` None) or one's, with
+    /// the menu it opens.
+    fn tab_view(
+        &self,
+        at: usize,
+        folder: Option<(PathBuf, SidebarMenu)>,
+        name: String,
+        chosen: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let menu = folder.as_ref().map(|(_, menu)| menu.clone());
+        let menu_open = menu.as_ref().is_some_and(|menu| self.menu_is(menu));
+        let keep = folder.as_ref().map(|(folder, _)| folder.clone());
+        let path = folder.map(|(folder, _)| folder.display().to_string());
+        let mut tab = Self::keyed(div().id(ElementId::Name(format!("tab-{at}").into())), ITEM)
             .relative()
             .flex()
-            .flex_col()
-            .gap(px(theme::space::S2))
-            .child(row)
-            .children(conversations)
-            .when(menu_open, |wrapper| {
-                wrapper.child(self.placed_menu(&menu, 28.0, 200.0, cx))
-            })
-            .into_any_element()
-    }
-
-    /// Another folder's chevron: pressed, its conversations unfold under
-    /// it, or fold; its own press is not the row's, which opens the folder.
-    fn fold_chevron(
-        index: usize,
-        folder: &Path,
-        unfolded: bool,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let fold = folder.to_path_buf();
-        div()
-            .id(ElementId::Name(format!("folder-fold-{index}").into()))
             .flex_none()
-            .size(px(16.0))
-            .flex()
             .items_center()
-            .justify_center()
-            .rounded(px(theme::radius::SMALL))
-            .hover(|chevron| chevron.bg(theme::hover2()))
+            .gap(px(theme::space::S4))
+            .h(px(TAB))
+            .px(px(10.0))
+            .rounded(px(theme::radius::CONTROL))
+            .cursor_pointer()
+            .when(chosen || menu_open, |tab| tab.bg(theme::raised()))
+            .when(!chosen, |tab| tab.hover(|tab| tab.bg(theme::raised())))
             .child(
-                if unfolded {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                }
-                .view(12.0, theme::ink3()),
+                ui::line(
+                    name,
+                    if chosen { text::SIDE_NAME } else { text::SIDE },
+                    if chosen { theme::ink() } else { theme::ink2() },
+                )
+                .max_w(px(TAB_NAME_MOST)),
             )
-            // Its own press folds and unfolds; the row's opens the folder.
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
+            // Its path, the kit's tip, under its chevron.
+            .child(ui::tip_zone(
+                ElementId::Name(format!("tab-tip-{at}").into()),
+                path.filter(|_| !menu_open).map(ui::Tip::new),
+            ))
             .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.fold(&fold, None, cx);
-            }))
-    }
-
-    /// Another folder's ⋯, seen while the pointer is over its row or its
-    /// menu is open: pressed, the menu opens, or closes.
-    fn folder_more(index: usize, menu: &SidebarMenu, menu_open: bool, cx: &Context<Self>) -> Div {
-        div()
-            .invisible()
-            .group_hover("folder-row", |more| more.visible())
-            .when(menu_open, |more| more.visible())
-            .child(
+                this.tab = keep.clone();
+                this.show_all = false;
+                cx.notify();
+            }));
+        let Some(menu) = menu else {
+            return tab.into_any_element();
+        };
+        if chosen {
+            tab = tab.child(
                 ui::capture_trigger(
-                    ElementId::Name(format!("folder-more-{index}").into()),
+                    ElementId::Name(format!("tab-menu-{at}").into()),
                     cx.listener({
                         let menu = menu.clone();
                         move |this, _: &MouseDownEvent, window, cx| {
@@ -253,27 +164,46 @@ impl SidebarView {
                         }
                     }),
                 )
-                .child(
-                    icon_button(
-                        ElementId::Name(format!("folder-more-button-{index}").into()),
-                        Icon::More,
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(18.0))
+                .rounded(px(theme::radius::SMALL))
+                .hover(|chevron| chevron.bg(theme::on()))
+                .child(Icon::ChevronDown.view(12.0, theme::ink3())),
+            );
+        }
+        let tab = Self::tab_answering(tab, &menu, cx);
+        div()
+            .relative()
+            .flex_none()
+            .child(tab)
+            .when(menu_open, |wrapper| {
+                wrapper.child(match self.menu_at {
+                    // At the pointer, where a right-click opened it.
+                    Some(_) => self.placed_menu(&menu, TAB + 2.0, 240.0, cx),
+                    None => deferred(
+                        div()
+                            .absolute()
+                            .top(px(TAB + 2.0))
+                            .left_0()
+                            .child(self.menu_view(&menu, None, 240.0, cx)),
                     )
-                    .size(20.0),
-                ),
-            )
+                    .with_priority(1)
+                    .into_any_element(),
+                })
+            })
+            .into_any_element()
     }
 
-    /// What another folder's row answers: a right-click opens its menu at
-    /// the pointer, Shift+F10 or the Menu key under the row; Right unfolds
-    /// its conversations and Left folds them; a press opens the folder in
-    /// a window of its own, in place of this one.
-    fn folder_answering(
-        row: Stateful<Div>,
-        folder: &Path,
+    /// What a folder's tab answers besides its press: a right-click opens
+    /// its menu at the pointer, Shift+F10 or the Menu key under the tab.
+    fn tab_answering(
+        tab: Stateful<gpui::Div>,
         menu: &SidebarMenu,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        row.on_mouse_down(
+    ) -> Stateful<gpui::Div> {
+        tab.on_mouse_down(
             MouseButton::Right,
             cx.listener({
                 let menu = menu.clone();
@@ -289,51 +219,13 @@ impl SidebarView {
             let menu = menu.clone();
             move |this, _: &OpenMenu, window, cx| this.open_menu(menu.clone(), true, window, cx)
         }))
-        .on_action(cx.listener({
-            let folder = folder.to_path_buf();
-            move |this, _: &Unfold, _, cx| this.fold(&folder, Some(false), cx)
-        }))
-        .on_action(cx.listener({
-            let folder = folder.to_path_buf();
-            move |this, _: &Fold, _, cx| this.fold(&folder, Some(true), cx)
-        }))
-        .on_click(cx.listener({
-            let folder = folder.to_path_buf();
-            move |this, _, window, cx| {
-                // Another folder opens in a window of its own, in place of this one.
-                this.run_entry(Entry::Open(folder.clone()), false, window, cx)
-            }
-        }))
     }
 
-    /// `folder`'s conversations, read again (unfolding it, `Some(false)`),
-    /// or put away (folding it, `Some(true)`); None: the other way. They
-    /// are read away from the window (a folder can keep many long
-    /// conversations), and show once they are, unless it was folded again.
-    ///
-    /// The fold is kept as it was left, so the next launch shows the
-    /// sidebar the same way: for the folders still listed only.
-    fn fold(&mut self, folder: &Path, fold: Option<bool>, cx: &mut Context<Self>) {
-        let folded = !self.unfolded.contains_key(folder);
-        let now_folded = fold.unwrap_or(!folded);
-        if now_folded {
-            self.unfolded.remove(folder);
-            self.others_shown_all.remove(folder);
-        } else {
-            self.unfold_reading(folder, cx);
-        }
-        self.session.update(cx, |session, _| {
-            session.prefs.fold_by_hand(folder, now_folded);
-            session.save_prefs();
-        });
-        cx.notify();
-    }
-
-    /// Unfolds `folder`, reading its conversations away from the window;
-    /// they show once they are read, unless it was folded again. What was
-    /// read before stays until the new reading is in.
-    fn unfold_reading(&mut self, folder: &Path, cx: &mut Context<Self>) {
-        self.unfolded.entry(folder.to_path_buf()).or_insert(None);
+    /// Reads `folder`'s conversations away from the window (a folder can
+    /// keep many long ones); they join the list once they are read. What
+    /// was read before stays until the new reading is in.
+    fn read_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        self.read.entry(folder.to_path_buf()).or_insert(None);
         let folder = folder.to_path_buf();
         let reading = cx.background_executor().spawn({
             let folder = folder.clone();
@@ -342,7 +234,7 @@ impl SidebarView {
         cx.spawn(async move |this, cx| {
             let read = reading.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(shown) = this.unfolded.get_mut(&folder) {
+                if let Some(shown) = this.read.get_mut(&folder) {
                     *shown = Some(read);
                     cx.notify();
                 }
@@ -351,142 +243,62 @@ impl SidebarView {
         .detach();
     }
 
-    /// The other folders left unfolded by hand, unfolded again as the
-    /// sidebar is built.
-    pub(super) fn unfold_as_left(&mut self, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let current = session.project.clone();
-        let unfolded: Vec<PathBuf> = session
-            .prefs
-            .recent
-            .iter()
-            .filter(|folder| {
-                !current
-                    .as_deref()
-                    .is_some_and(|current| editor_state::folders::same_folder(current, folder))
-                    && session.prefs.folder_folded(folder) == Some(false)
-                    && folder.is_dir()
-            })
-            .cloned()
-            .collect();
-        for folder in unfolded {
-            self.unfold_reading(&folder, cx);
+    /// The other folders' conversations, read as the sheet comes over the
+    /// window: again each time, as another window may have changed them.
+    /// What is kept of a folder no longer listed is let go.
+    pub(super) fn read_folders(&mut self, cx: &mut Context<Self>) {
+        let others = others_of(self.session.read(cx));
+        self.read
+            .retain(|folder, _| others.iter().any(|other| same_folder(other, folder)));
+        for folder in others {
+            self.read_folder(&folder, cx);
         }
     }
 
-    /// Another folder's conversations, unfolded under it: the latest first,
-    /// the first few unless the rest were asked for ("Show N more"), "No
-    /// conversations yet" with none. Each opens its project on it.
-    fn folder_conversation_rows(
-        &self,
-        index: usize,
-        folder: &Path,
-        conversations: &[ConversationSummary],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let now = now_seconds();
-        let show_all = self.others_shown_all.contains(folder);
-        let (count, more) = shown(conversations.len(), false, show_all, None);
-        self.follow_ages(conversations.iter().take(count), now, cx);
-        let mut list = div().flex().flex_col().gap(px(theme::space::S2));
-        if conversations.is_empty() {
-            list = list.child(div().pl(px(42.0)).py(px(theme::space::S4)).child(ui::label(
-                "No conversations yet",
-                text::SIDE_NOTE,
-                theme::ink3(),
-            )));
-        }
-        for (at, conversation) in conversations.iter().take(count).enumerate() {
-            list = list.child(Self::folder_conversation_row(
-                index,
-                at,
-                folder,
-                conversation,
-                now,
-                cx,
-            ));
-        }
-        if let Some(more) = more {
-            list = list.child(Self::folder_more_row(index, folder, more, cx));
-        }
-        list.into_any_element()
-    }
-
-    /// One of another folder's conversations (`at` among them, under the
-    /// folder at `index`): its title, and in its tip its title and age at
-    /// `now`; pressed, its project opens on it.
-    fn folder_conversation_row(
-        index: usize,
+    /// One of another folder's conversations, the `at`th row of the list:
+    /// its title, and under it its age at `now` and its folder's name;
+    /// pressed, its project opens on it.
+    pub(super) fn folder_row(
         at: usize,
         folder: &Path,
         conversation: &ConversationSummary,
         now: i64,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Stateful<gpui::Div> {
         let title: SharedString = conversation.label().to_owned().into();
-        let tip: SharedString = match parse_time(&conversation.updated) {
-            Some(when) => format!("{title} · {}", relative_time(when, now)).into(),
-            None => title.clone(),
-        };
+        let age = parse_time(&conversation.updated)
+            .map(|when| ago(when, now))
+            .unwrap_or_default();
+        let meta = row_meta(
+            &age,
+            RowState::Idle,
+            conversation.archived,
+            &folder_name(folder),
+        );
         let open = Entry::OpenConversation(folder.to_path_buf(), conversation.id.clone());
         Self::keyed(
-            div().id(ElementId::Name(
-                format!("folder-{index}-conversation-{at}").into(),
-            )),
+            div().id(ElementId::Name(format!("other-conversation-{at}").into())),
             ITEM,
         )
         .relative()
+        .w_full()
+        .min_h(px(layout::SHEET_ROW))
         .flex()
-        .items_center()
-        .h(px(theme::height::H28))
-        .pl(px(34.0))
-        .pr(px(10.0))
-        .mx(px(theme::space::S8))
+        .flex_col()
+        .justify_center()
+        .gap(px(2.0))
+        .px(px(layout::SHEET_ROW_PAD))
         .rounded(px(theme::radius::CONTROL))
         .cursor_pointer()
         .hover(|row| row.bg(theme::raised()))
-        .child(
-            ui::line(title, text::SIDE, theme::ink2())
-                .flex_1()
-                .min_w_0(),
-        )
+        .child(ui::line(title.clone(), text::SHEET_NAME, theme::ink()))
+        .child(ui::line(meta, text::SIDE_NOTE, theme::ink3()))
         .child(ui::tip_zone(
-            ElementId::Name(format!("folder-{index}-conversation-tip-{at}").into()),
-            Some(ui::Tip::new(tip)),
+            ElementId::Name(format!("other-conversation-tip-{at}").into()),
+            Some(ui::Tip::new(title)),
         ))
         .on_click(
             cx.listener(move |this, _, window, cx| this.run_entry(open.clone(), false, window, cx)),
         )
-    }
-
-    /// The row after another folder's first few conversations: pressed, the
-    /// rest show, or go again.
-    fn folder_more_row(
-        index: usize,
-        folder: &Path,
-        more: More,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let words = more_words(more);
-        let folder = folder.to_path_buf();
-        Self::keyed(
-            div().id(ElementId::Name(format!("folder-{index}-more").into())),
-            ITEM,
-        )
-        .flex()
-        .items_center()
-        .h(px(theme::height::H28))
-        .pl(px(34.0))
-        .mx(px(theme::space::S8))
-        .rounded(px(theme::radius::CONTROL))
-        .cursor_pointer()
-        .hover(|row| row.bg(theme::raised()))
-        .child(ui::line(words, text::SIDE_NOTE, theme::ink3()))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if !this.others_shown_all.remove(&folder) {
-                this.others_shown_all.insert(folder.clone());
-            }
-            cx.notify();
-        }))
     }
 }

@@ -215,7 +215,36 @@ fn activation_code(act: ActivationKind) -> u32 {
     }
 }
 
+/// Rows and columns of workgroups that cover `elements`, 64 to a group and at most `most` to a row:
+/// what `element` in `oracle_embedded.wgsl` counts through.
+fn rows_of_groups(elements: u32, most: u32) -> (u32, u32) {
+    let groups = elements.div_ceil(64).max(1);
+    let rows = groups.div_ceil(most.max(1));
+    (groups.div_ceil(rows), rows)
+}
+
 impl Gpu {
+    fn dispatch_elements(&self, pass: &mut wgpu::ComputePass<'_>, elements: u32) {
+        let most = self.device.limits().max_compute_workgroups_per_dimension;
+        let (columns, rows) = rows_of_groups(elements, most);
+        pass.dispatch_workgroups(columns, rows, 1);
+    }
+
+    /// Whether the device turned `what` down, which then runs on the CPU. Said once for each
+    /// `what`: the caller asks again every iteration.
+    fn turned_down(&self, what: &'static str, errors: [Option<wgpu::Error>; 2]) -> bool {
+        static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+        let Some(error) = errors.into_iter().flatten().next() else {
+            return self.failed.load(Ordering::Relaxed);
+        };
+        let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        if !said.contains(&what) {
+            said.push(what);
+            eprintln!("kerf-gpu: {what} runs on the CPU: {error}");
+        }
+        true
+    }
+
     fn oracle_kernels(&self) -> Option<&Kernels> {
         self.oracle
             .get_or_init(|| match self.build(Kernels::new) {
@@ -264,6 +293,7 @@ impl Gpu {
         let w_offset_words = u32::try_from(w_spec.byte_offset / 4).ok()?;
         let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
 
+        let elements = u32::try_from(total).ok()?;
         let out_bytes = (total as u64).checked_mul(4)?;
         let use_mask = u32::from(solid_mask.is_some());
         let mask_words: Vec<u32> = match solid_mask {
@@ -274,7 +304,7 @@ impl Gpu {
         let uni = OracleUniforms {
             dims: [nx as u32, ny as u32, nz as u32, use_mask],
             shape: [0, 0, 0, 0],
-            offsets: [w_offset_words, 0, 0, total as u32],
+            offsets: [w_offset_words, 0, 0, elements],
             params: [0.0; 4],
         };
 
@@ -352,7 +382,6 @@ impl Gpu {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             });
-            let groups = (total as u32).div_ceil(64);
             let mut enc = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -365,7 +394,7 @@ impl Gpu {
                 });
                 pass.set_pipeline(&kernels.stencil_half_a);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(groups, 1, 1);
+                self.dispatch_elements(&mut pass, elements);
             }
             {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -374,13 +403,13 @@ impl Gpu {
                 });
                 pass.set_pipeline(&kernels.stencil_half_b);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(groups, 1, 1);
+                self.dispatch_elements(&mut pass, elements);
             }
             enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, Some(out_bytes));
             let sub = self.queue.submit([enc.finish()]);
             let val_err = now(val_scope.pop());
             let oom_err = now(oom_scope.pop());
-            if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
+            if self.turned_down("a learned stencil", [val_err, oom_err]) {
                 return None;
             }
             (staging, sub)
@@ -436,6 +465,7 @@ impl Gpu {
         };
         let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
         let total = params.rows.checked_mul(d_out)?;
+        let elements = u32::try_from(total).ok()?;
         let out_bytes = (total as u64).checked_mul(4)?;
         let uni = OracleUniforms {
             dims: [0; 4],
@@ -445,7 +475,7 @@ impl Gpu {
                 d_out as u32,
                 activation_code(params.activation),
             ],
-            offsets: [w_off, b_off, has_bias, total as u32],
+            offsets: [w_off, b_off, has_bias, elements],
             params: [0.0; 4],
         };
 
@@ -535,13 +565,13 @@ impl Gpu {
                 });
                 pass.set_pipeline(&kernels.opgraph_linear_act);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups((total as u32).div_ceil(64), 1, 1);
+                self.dispatch_elements(&mut pass, elements);
             }
             enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, Some(out_bytes));
             let sub = self.queue.submit([enc.finish()]);
             let val_err = now(val_scope.pop());
             let oom_err = now(oom_scope.pop());
-            if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
+            if self.turned_down("a learned layer", [val_err, oom_err]) {
                 return None;
             }
             (staging, sub)
@@ -600,6 +630,8 @@ impl Gpu {
         };
 
         let nh = n_verts.checked_mul(hidden)?;
+        // The shader counts through three such blocks of `scratch` in a `u32`.
+        u32::try_from(nh.checked_mul(3)?).ok()?;
         let scratch_bytes = (nh.checked_mul(3)? as u64).checked_mul(4)?;
         let out_elems = n_verts.checked_mul(3)?;
         let out_bytes = (out_elems as u64).checked_mul(4)?;
@@ -695,19 +727,17 @@ impl Gpu {
                 mapped_at_creation: false,
             });
 
-            let nh_groups = (nh as u32).div_ceil(64);
-            let nv_groups = (n_verts as u32).div_ceil(64);
             let mut enc = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kerf-nedo-enc"),
                 });
-            for (label, pipe, groups) in [
-                ("kerf-nedo-encode", &kernels.nedo_encode, nh_groups),
-                ("kerf-nedo-msg-agg", &kernels.nedo_msg_agg, nh_groups),
-                ("kerf-nedo-msg-proj", &kernels.nedo_msg_proj, nh_groups),
-                ("kerf-nedo-upd-act", &kernels.nedo_upd_act, nh_groups),
-                ("kerf-nedo-decode", &kernels.nedo_decode, nv_groups),
+            for (label, pipe, elements) in [
+                ("kerf-nedo-encode", &kernels.nedo_encode, nh),
+                ("kerf-nedo-msg-agg", &kernels.nedo_msg_agg, nh),
+                ("kerf-nedo-msg-proj", &kernels.nedo_msg_proj, nh),
+                ("kerf-nedo-upd-act", &kernels.nedo_upd_act, nh),
+                ("kerf-nedo-decode", &kernels.nedo_decode, n_verts),
             ] {
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some(label),
@@ -715,13 +745,13 @@ impl Gpu {
                 });
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(groups, 1, 1);
+                self.dispatch_elements(&mut pass, elements as u32);
             }
             enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, Some(out_bytes));
             let sub = self.queue.submit([enc.finish()]);
             let val_err = now(val_scope.pop());
             let oom_err = now(oom_scope.pop());
-            if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
+            if self.turned_down("the neural descent step", [val_err, oom_err]) {
                 return None;
             }
             (staging, sub)
@@ -861,6 +891,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rows_of_groups_cover_every_element_within_the_limit() {
+        for most in [1, 7, 65_535] {
+            for elements in [1, 64, 65, 448, 449, 4_194_240, 4_194_241, 50_000_000] {
+                let (columns, rows) = rows_of_groups(elements, most);
+                assert!(columns <= most, "{elements} in rows of {most}");
+                assert!(u64::from(columns) * u64::from(rows) * 64 >= u64::from(elements));
+            }
+        }
+        assert_eq!(rows_of_groups(4_194_240, 65_535), (65_535, 1));
+        assert_eq!(rows_of_groups(4_194_241, 65_535), (32_768, 2));
+    }
+
+    /// More elements than one row of workgroups holds (65,535 of 64) must still run on the GPU,
+    /// the last of them included.
+    #[test]
+    fn a_mesh_past_one_row_of_workgroups_still_runs_on_the_gpu() {
+        let Some(gpu) = Gpu::new() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        let cap = kerf_oracle::build_nedo_gnn_capsule(
+            "kerf.gpu.test_nedo_wide",
+            64,
+            kerf_oracle::NedoGnnHyper::default(),
+            0.05,
+            11,
+        )
+        .expect("build nedo capsule");
+        // 65,792 vertices of 64 features: 65,792 workgroups.
+        let (nx, nz) = (257usize, 256usize);
+        let n = nx * nz;
+        let rest: Vec<[f64; 3]> = (0..n)
+            .map(|v| [(v % nx) as f64 * 0.05, 0.0, (v / nx) as f64 * 0.05])
+            .collect();
+        let mut tris = Vec::new();
+        for z in 0..nz - 1 {
+            for x in 0..nx - 1 {
+                let v = (z * nx + x) as u32;
+                let up = v + nx as u32;
+                tris.extend([[v, v + 1, up], [v + 1, up + 1, up]]);
+            }
+        }
+        let topo = kerf_oracle::GraphTopologyOwned::from_triangles(n, &tris, &rest, 250.0);
+        let wave = |i: usize, k: f32| (i as f32 * k).sin();
+        let q_tilde: Vec<f32> = rest.iter().flatten().map(|&c| c as f32).collect();
+        let q: Vec<f32> = (0..n * 3)
+            .map(|i| q_tilde[i] + 0.01 * wave(i, 0.37))
+            .collect();
+        let grad: Vec<f32> = (0..n * 3).map(|i| 5.0 * wave(i, 0.73)).collect();
+        let inv_mass = vec![1.0f32; n * 3];
+        let input = kerf_oracle::VariationalStepInput {
+            q: &q,
+            q_tilde: &q_tilde,
+            inv_mass: &inv_mass,
+            grad: &grad,
+            dt: 1.0 / 60.0,
+            iteration: 1,
+            topology: Some(topo.as_ref()),
+            grad_history: &[],
+            delta_history: &[],
+        };
+        let cpu = run_nedo_gnn_step_cpu(&cap, &input).expect("nedo cpu");
+        let gpu_out = gpu
+            .run_nedo_gnn_step(&cap, &ComputeBudget::default(), &input)
+            .expect("the GPU must take a mesh this large");
+        assert!(cpu[cpu.len() - 3..].iter().any(|v| v.abs() > 1e-6));
+        let off = gpu_out
+            .iter()
+            .zip(&cpu)
+            .map(|(g, c)| (g - c).abs())
+            .fold(0.0f32, f32::max);
+        assert!(off < 1e-4, "GPU and CPU part by {off}");
     }
 
     #[test]

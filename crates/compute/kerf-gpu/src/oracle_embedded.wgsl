@@ -20,6 +20,11 @@ struct OracleUniforms {
 @group(0) @binding(4) var<storage, read_write> scratch: array<f32>;
 @group(0) @binding(5) var<storage, read_write> output_buf: array<f32>;
 
+// A dimension of a dispatch holds at most 65535 workgroups, so a large one comes in rows of them.
+fn element(gid: vec3<u32>, groups: vec3<u32>) -> u32 {
+    return gid.y * groups.x * 64u + gid.x;
+}
+
 fn is_solid(id: u32) -> bool {
     if u.dims.w == 0u {
         return false;
@@ -47,8 +52,11 @@ fn apply_activation(x: f32, kind: u32) -> f32 {
 // Level-A Stage 1: Symmetric 7-point 3D stencil half-pass `scratch = S(input_a)`
 // reading `[w_center, w_face]` directly from the VRAM-resident .kmdl slab.
 @compute @workgroup_size(64)
-fn stencil_precond_half_a(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+fn stencil_precond_half_a(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let id = element(gid, groups);
     let total = u.offsets.w;
     if id >= total {
         return;
@@ -95,8 +103,11 @@ fn stencil_precond_half_a(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Level-A Stage 2: Adjoint half-pass `output_buf = S^T(scratch) = S^T S (input_a)`,
 // structurally guaranteeing Krylov symmetry and positive semi-definiteness in VRAM.
 @compute @workgroup_size(64)
-fn stencil_precond_half_b(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+fn stencil_precond_half_b(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let id = element(gid, groups);
     let total = u.offsets.w;
     if id >= total {
         return;
@@ -144,8 +155,11 @@ fn stencil_precond_half_b(@builtin(global_invocation_id) gid: vec3<u32>) {
 // `output_buf[row * d_out + o] = act(sum_i input_a[row * d_in + i] * W[o, i] + b[o])`
 // reading W and optional b directly from the VRAM-resident .kmdl weight slab.
 @compute @workgroup_size(64)
-fn opgraph_linear_act(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn opgraph_linear_act(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     let rows = u.shape.x;
     let d_in = u.shape.y;
     let d_out = u.shape.z;
@@ -185,8 +199,11 @@ fn opgraph_linear_act(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Pass 1: h0[v, c] = silu(b_enc[c] + dot(W_enc[c, :], feats[v, :]))
 @compute @workgroup_size(64)
-fn nedo_gnn_encode(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn nedo_gnn_encode(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     let n_verts = u.dims.x;
     let h = u.dims.y;
     let total = n_verts * h;
@@ -206,8 +223,11 @@ fn nedo_gnn_encode(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Pass 2: diff_agg[v, c] = stiffness-weighted neighbor difference average in scratch[nH..2nH]
 @compute @workgroup_size(64)
-fn nedo_gnn_msg_agg(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn nedo_gnn_msg_agg(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     let n_verts = u.dims.x;
     let h = u.dims.y;
     let nh = n_verts * h;
@@ -244,8 +264,11 @@ fn nedo_gnn_msg_agg(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Pass 3: msg_in[v, c] = h0[v, c] + dot(W_msg[c, :], diff_agg[v, :]) in scratch[2nH..3nH]
 @compute @workgroup_size(64)
-fn nedo_gnn_msg_proj(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn nedo_gnn_msg_proj(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     let n_verts = u.dims.x;
     let h = u.dims.y;
     let nh = n_verts * h;
@@ -265,8 +288,11 @@ fn nedo_gnn_msg_proj(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Pass 4: h1[v, c] = h0[v, c] + silu(b_upd[c] + dot(W_upd[c, :], msg_in[v, :])) into scratch[nH..2nH]
 @compute @workgroup_size(64)
-fn nedo_gnn_upd_act(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn nedo_gnn_upd_act(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     let n_verts = u.dims.x;
     let h = u.dims.y;
     let nh = n_verts * h;
@@ -286,8 +312,11 @@ fn nedo_gnn_upd_act(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Pass 5: 3D displacement decode + Jacobi-Newton residual skip + norm clamp into output_buf[0..3n]
 @compute @workgroup_size(64)
-fn nedo_gnn_decode(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let v = gid.x;
+fn nedo_gnn_decode(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let v = element(gid, groups);
     let n_verts = u.dims.x;
     if v >= n_verts {
         return;
@@ -341,8 +370,11 @@ fn nedo_gnn_decode(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // `output_buf[i] = input_a[i] + u.params.x * rhs[i]` (`u.dims.w != 0` => rhs == input_a).
 @compute @workgroup_size(64)
-fn opgraph_residual_add(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn opgraph_residual_add(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     if idx >= u.offsets.w {
         return;
     }
@@ -353,8 +385,11 @@ fn opgraph_residual_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // `output_buf[i] = input_a[i] * rhs[i]` (`u.dims.w != 0` => rhs == input_a).
 @compute @workgroup_size(64)
-fn opgraph_elem_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn opgraph_elem_mul(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     if idx >= u.offsets.w {
         return;
     }
@@ -365,8 +400,11 @@ fn opgraph_elem_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // `output_buf[i] = u.params.x * input_a[i] + u.params.y`.
 @compute @workgroup_size(64)
-fn opgraph_scale_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
+fn opgraph_scale_bias(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
     if idx >= u.offsets.w {
         return;
     }
@@ -377,8 +415,11 @@ fn opgraph_scale_bias(@builtin(global_invocation_id) gid: vec3<u32>) {
 // with optional `gamma` (`offsets.z & 1`, offset `offsets.x`) and `beta` (`offsets.z & 2`,
 // offset `offsets.y`) read directly from the VRAM-resident .kmdl weight slab.
 @compute @workgroup_size(64)
-fn opgraph_layer_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row = gid.x;
+fn opgraph_layer_norm(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let row = element(gid, groups);
     let rows = u.shape.x;
     let d = u.shape.y;
     if row >= rows || d == 0u {
@@ -415,8 +456,11 @@ fn opgraph_layer_norm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // Single-pass 7-point 3D stencil `output_buf = wc * x + wf * sum_6nbr(x)`.
 @compute @workgroup_size(64)
-fn opgraph_stencil_3d_7pt(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let id = gid.x;
+fn opgraph_stencil_3d_7pt(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let id = element(gid, groups);
     if id >= u.offsets.w {
         return;
     }

@@ -1017,7 +1017,9 @@ module crates/compute/kerf-gpu-cl/src/lib.rs
 module crates/compute/kerf-gpu-cl/src/translate.rs pub lines=1808
 module crates/compute/kerf-gpu/src/depth.rs pub lines=2605
 module crates/compute/kerf-gpu/src/flow.rs lines=893
-module crates/compute/kerf-gpu/src/fluid.rs pub lines=1174
+module crates/compute/kerf-gpu/src/fluid/mod.rs pub lines=1174
+module crates/compute/kerf-gpu/src/fluid/sparse.rs
+module crates/compute/kerf-gpu/src/fluid/sparse_ref.rs
 module crates/compute/kerf-gpu/src/focus.rs pub
 module crates/compute/kerf-gpu/src/kept.rs pub
 module crates/compute/kerf-gpu/src/lib.rs lines=3711

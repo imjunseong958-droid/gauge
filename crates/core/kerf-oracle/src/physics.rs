@@ -103,6 +103,12 @@ pub trait VariationalEnergy: Send + Sync {
     fn max_feasible_step(&self, _q: &[f64], _dq: &[f64]) -> f64 {
         1.0
     }
+
+    /// Optional sparse CSR constraint/mesh graph topology handed to embedded graph optimizers
+    /// (such as [`crate::CapsuleNedoGnnSlot`]) inside [`crate::GuardedVariationalDriver`].
+    fn graph_topology(&self) -> Option<crate::embedded::GraphTopologyRef<'_>> {
+        None
+    }
 }
 
 /// Stopping and safety controls for [`PhysicsOptimizer::minimize`].

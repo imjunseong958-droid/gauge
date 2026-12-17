@@ -44,12 +44,14 @@ pub use capsule::{
     TensorSchema, TensorSpec, KMDL_ALIGNMENT, KMDL_MAGIC,
 };
 pub use embedded::{
-    preflight_capsule, CapsuleOpGraphSlot, CapsuleStencilPreconditioner, ClosureMetrics,
-    ComputeBudget, ConservativeClosureGuard, DeviceBufferId, DiagnosticCode, EmbeddedExecMode,
-    EmbeddedManifest, EmbeddedRegistry, FieldTransformSlot, FluidFieldSpec, GeometricFilter,
+    build_nedo_gnn_capsule, extract_nedo_node_features, preflight_capsule, CapsuleNedoGnnSlot,
+    CapsuleOpGraphSlot, CapsuleStencilPreconditioner, ClosureMetrics, ComputeBudget,
+    ConservativeClosureGuard, DeviceBufferId, DiagnosticCode, EmbeddedExecMode, EmbeddedManifest,
+    EmbeddedRegistry, FieldTransformSlot, FluidFieldSpec, GeometricFilter, GraphTopologyOwned,
     GraphTopologyRef, GuardedVariationalDriver, LinearGridSpec, LinearPreconditionerSlot,
-    NoopGeometricFilter, OracleDiagnostic, SlotTelemetry, SlotTelemetrySnapshot,
+    NedoGnnHyper, NoopGeometricFilter, OracleDiagnostic, SlotTelemetry, SlotTelemetrySnapshot,
     SpdGuardedPreconditioner, SubgridClosureSlot, VariationalStepInput, VariationalStepSlot,
+    NEDO_NODE_FEATURES,
 };
 pub use physics::{
     solve_implicit_adjoint, AdjointConfig, AdjointSolution, BacktrackingGradientOptimizer,

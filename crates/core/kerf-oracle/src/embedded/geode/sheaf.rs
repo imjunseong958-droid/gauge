@@ -556,10 +556,15 @@ pub fn build_geode_amg_hierarchy(
     GeodeAmgHierarchy { levels }
 }
 
-pub(super) fn restrict_vec(vec_fine: &[[f32; 3]], coarse: &GeodeAmgLevel) -> Vec<[f32; 3]> {
-    let mut out = vec![[0.0f32; 3]; coarse.num_nodes];
+pub(super) fn restrict_vec_into(
+    vec_fine: &[[f32; 3]],
+    coarse: &GeodeAmgLevel,
+    out: &mut Vec<[f32; 3]>,
+) {
+    out.resize(coarse.num_nodes, [0.0f32; 3]);
+    out.fill([0.0f32; 3]);
     let (Some(f2c), Some(r_blocks)) = (&coarse.fine_to_coarse, &coarse.r_blocks) else {
-        return out;
+        return;
     };
     for (i, &vf) in vec_fine.iter().enumerate() {
         let c = f2c[i] as usize;
@@ -568,17 +573,32 @@ pub(super) fn restrict_vec(vec_fine: &[[f32; 3]], coarse: &GeodeAmgLevel) -> Vec
         out[c][1] += rv[1];
         out[c][2] += rv[2];
     }
+}
+
+pub(super) fn restrict_vec(vec_fine: &[[f32; 3]], coarse: &GeodeAmgLevel) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(coarse.num_nodes);
+    restrict_vec_into(vec_fine, coarse, &mut out);
     out
 }
 
-pub(super) fn prolongate_vec(vec_coarse: &[[f32; 3]], coarse: &GeodeAmgLevel) -> Vec<[f32; 3]> {
+pub(super) fn prolongate_add_into(
+    vec_coarse: &[[f32; 3]],
+    coarse: &GeodeAmgLevel,
+    gain: f32,
+    free_mask: &[bool],
+    dst: &mut [[f32; 3]],
+) {
     let (Some(f2c), Some(r_blocks)) = (&coarse.fine_to_coarse, &coarse.r_blocks) else {
-        return Vec::new();
+        return;
     };
-    f2c.iter()
-        .enumerate()
-        .map(|(i, &c)| mat3_t_mul_vec(&r_blocks[i], vec_coarse[c as usize]))
-        .collect()
+    for (i, &c) in f2c.iter().enumerate() {
+        if free_mask[i] {
+            let pf = mat3_t_mul_vec(&r_blocks[i], vec_coarse[c as usize]);
+            dst[i][0] += gain * pf[0];
+            dst[i][1] += gain * pf[1];
+            dst[i][2] += gain * pf[2];
+        }
+    }
 }
 
 pub(super) fn edge_degree_norm(edges: &[GeodeSheafEdge], num_nodes: usize) -> (Vec<f32>, Vec<f32>) {

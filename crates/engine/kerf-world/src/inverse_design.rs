@@ -25,9 +25,9 @@ use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
 use kerf_kernel::wrangle::{wrangle_param_jacobian, WrangleTarget};
 use kerf_media::error::{EngineError, Result};
 use kerf_oracle::{
-    solve_implicit_adjoint_preconditioned, AdjointConfig, CapsuleGeodeSlot, EmbeddedSlotKind,
-    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, ModelArchitecture, OptimizeConfig,
-    OracleContext, SpdOperator, VariationalEnergy, VariationalState, VariationalStepInput,
+    solve_implicit_adjoint_preconditioned, AdjointConfig, EnergyEvaluation, GraphTopologyOwned,
+    GraphTopologyRef, OptimizeConfig, OracleContext, VariationalEnergy, VariationalState,
+    VariationalStepInput, VariationalStepMemory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -643,9 +643,8 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
             let inv_mass = vec![1.0; 3 * n];
             let geode_op = kerf_oracle::global_oracle_registry()
                 .embedded
-                .capsule(EmbeddedSlotKind::VariationalStep)
-                .filter(|c| c.manifest.architecture == ModelArchitecture::Geode)
-                .and_then(|c| CapsuleGeodeSlot::new(std::sync::Arc::clone(c)).ok())
+                .variational_step
+                .as_ref()
                 .and_then(|slot| {
                     let q_f32: Vec<f32> = q_star.iter().map(|&v| v as f32).collect();
                     let im_f32: Vec<f32> = inv_mass.iter().map(|&v| v as f32).collect();
@@ -667,7 +666,9 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                         diag_hessian: h_f32.as_deref(),
                         fiber_kind: inner_energy.fiber_kinds(),
                     };
-                    slot.build_spd_operator(&inp).ok()
+                    let mut mem = VariationalStepMemory::default();
+                    slot.build_spd_operator_for_step(&inp, &mut mem)
+                        .and_then(std::result::Result::ok)
                 });
             match solve_implicit_adjoint_preconditioned(
                 &inv_mass,
@@ -676,7 +677,7 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                 &dloss_dq,
                 &dgrad_dtheta,
                 &AdjointConfig::default(),
-                geode_op.as_ref().map(|op| op as &dyn SpdOperator),
+                geode_op.as_deref(),
             ) {
                 Ok(adj) => adj.param_grad,
                 Err(_) => vec![0.0; k],

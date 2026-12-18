@@ -14,12 +14,14 @@
 mod geode;
 mod variational;
 pub use geode::{
-    build_geode_amg_hierarchy, build_geode_capsule, extract_geode_level_edge_features,
-    robust_scale, sym_sqrt_and_inv_sqrt_3x3, CapsuleGeodeSlot, GeodeAmgHierarchy, GeodeAmgLevel,
-    GeodeHyper, GeodeLinearOperator, GeodePreparedStep, GeodeSheafEdge, GeodeSheafGraph,
-    GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC,
-    GEODE_EDGE_SCALARS, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
-    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_NODE_SCALARS,
+    build_geode_amg_hierarchy, build_geode_capsule, check_geode_model_version,
+    extract_geode_level_edge_features, parse_geode_model_version, robust_scale,
+    sym_sqrt_and_inv_sqrt_3x3, CapsuleGeodeSlot, GeodeAmgHierarchy, GeodeAmgLevel, GeodeHyper,
+    GeodeLinearOperator, GeodePreparedStep, GeodeSheafEdge, GeodeSheafGraph, GEODE_EDGE_BENDING,
+    GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC, GEODE_EDGE_SCALARS,
+    GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_ANGULAR,
+    GEODE_FIBER_RIGID_LINEAR, GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_NODE_SCALARS,
+    GEODE_NONCOMMERCIAL_LICENSE,
 };
 pub use variational::{
     GeometricFilter, GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver,

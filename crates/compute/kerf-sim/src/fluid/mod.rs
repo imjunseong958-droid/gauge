@@ -676,9 +676,21 @@ impl FluidGrid {
         dt: f32,
         solids: &[crate::coupling::DynamicSolid],
     ) -> Vec<crate::coupling::SolidReaction> {
+        self.step_coupled_with_preconditioner(emitters, dt, solids, None)
+    }
+
+    /// Advance the fluid simulation by `dt` with bidirectional [`crate::coupling::DynamicSolid`]
+    /// coupling and an optional Plane 1 embedded [`LinearPreconditionerSlot`].
+    pub fn step_coupled_with_preconditioner(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        solids: &[crate::coupling::DynamicSolid],
+        precond: Option<&dyn LinearPreconditionerSlot>,
+    ) -> Vec<crate::coupling::SolidReaction> {
         let mut reactions = vec![crate::coupling::SolidReaction::default(); solids.len()];
         if solids.is_empty() {
-            let _ = self.step(emitters, dt);
+            let _ = self.step_with_preconditioner(emitters, dt, precond);
             return reactions;
         }
         let dt_clamped = dt.max(1e-5);
@@ -687,7 +699,7 @@ impl FluidGrid {
         self.apply_buoyancy(dt_clamped);
         self.apply_turbulence(dt_clamped);
         self.enforce_boundary_velocities();
-        let _ = self.project_pressure(dt_clamped, None);
+        let _ = self.project_pressure(dt_clamped, precond);
 
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         let h = self.cfg.voxel_size as f64;
@@ -803,7 +815,7 @@ impl FluidGrid {
 
         self.advect_velocities(dt_clamped);
         self.enforce_boundary_velocities();
-        let _ = self.project_pressure(dt_clamped, None);
+        let _ = self.project_pressure(dt_clamped, precond);
         self.advect_scalars_maccormack(dt_clamped);
         reactions
     }

@@ -51,8 +51,9 @@ pub use mpm::{
     GpuSolidSdf, MpmBatchParams, MpmBatchState, MpmGpuMaterial,
 };
 pub use oracle::{
-    run_geode_spd_operator_cpu, run_geode_step_cpu, run_opgraph_cpu, run_opgraph_linear_cpu,
-    run_stencil_precond_cpu, DeviceWeightCache, GpuCapsuleHandle, OpGraphLinearParams,
+    run_geode_spd_operator_cpu, run_geode_spd_operator_from_graph_cpu, run_geode_step_cpu,
+    run_opgraph_cpu, run_opgraph_linear_cpu, run_stencil_precond_cpu, DeviceWeightCache,
+    GpuCapsuleHandle, OpGraphLinearParams,
 };
 pub use vbd::{
     step_surface_avbd_cpu, step_surface_vbd_cpu, AvbdParams, VbdMeshState, VbdStepParams,

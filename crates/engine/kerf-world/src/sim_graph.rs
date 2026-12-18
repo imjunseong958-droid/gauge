@@ -1548,6 +1548,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut max_speed = 0.0f64;
             let mut last_centroid_y = origin[1] as f64;
             let mut gpu_accelerated = false;
+            let fluid_precond = kerf_oracle::global_oracle_registry()
+                .embedded
+                .linear_preconditioner
+                .filter(|p| p.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
             for frame in 0..frames {
                 for sub in 0..substeps {
                     if let Some(ref kernel) = field_kernel {
@@ -1560,7 +1564,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
-                        grid.step(&sim_emitters, dt)
+                        grid.step_with_preconditioner(&sim_emitters, dt, fluid_precond.as_deref())
                     };
                     max_speed = max_speed.max(st.max_speed as f64);
                     last_centroid_y = st.density_centroid_y as f64;
@@ -2565,6 +2569,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut total_dissipated = 0.0f64;
             let mut body_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
                 vec![Vec::with_capacity(frames); world.bodies.len()];
+            let phs_geode_slot = kerf_oracle::global_oracle_registry()
+                .embedded
+                .variational_step
+                .clone();
 
             for frame in 0..frames {
                 for (bi, b) in world.bodies.iter().enumerate() {
@@ -2586,9 +2594,15 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
                 }
                 if frame + 1 < frames {
+                    let phs_precond = phs_geode_slot.as_ref().and_then(|slot| {
+                        let graph = world.build_geode_sheaf_graph(dt);
+                        let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
+                        slot.build_spd_operator_from_graph(&graph, &g_zero)
+                            .and_then(std::result::Result::ok)
+                    });
                     for _sub in 0..substeps {
                         let rep = world
-                            .step(dt, 400, 1e-10)
+                            .step_with_preconditioner(dt, 400, 1e-10, phs_precond.as_deref())
                             .map_err(|e| EngineError::msg(format!("PHS step failed: {e}")))?;
                         max_balance_residual = max_balance_residual.max(rep.balance_residual);
                         total_dissipated += rep.dissipated;

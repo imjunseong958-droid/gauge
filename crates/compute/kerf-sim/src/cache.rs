@@ -978,6 +978,11 @@ pub struct CoupledSurfaceChannel {
     pub contact_margin: f64,
 }
 
+type CoupledCheckpoint = (
+    crate::coupling::CoupledMultiphysicsWorld,
+    Option<crate::coupling::CouplingStepReport>,
+);
+
 /// Checkpoint-backed deterministic timeline for a [`crate::coupling::CoupledMultiphysicsWorld`]
 /// (MPM, Eulerian fluid, Cosserat rods, Featherstone articulations, two-way rigid/cloth).
 struct CoupledWorldTimeline {
@@ -985,7 +990,7 @@ struct CoupledWorldTimeline {
     step_flicks: i64,
     checkpoint_stride: u64,
     max_checkpoints: usize,
-    checkpoints: BTreeMap<u64, crate::coupling::CoupledMultiphysicsWorld>,
+    checkpoints: BTreeMap<u64, CoupledCheckpoint>,
     order: VecDeque<u64>,
     replay_steps: u64,
 }
@@ -998,7 +1003,7 @@ impl CoupledWorldTimeline {
         max_checkpoints: usize,
     ) -> Self {
         let mut checkpoints = BTreeMap::new();
-        checkpoints.insert(0, world.clone());
+        checkpoints.insert(0, (world.clone(), None));
         Self {
             initial: world,
             step_flicks: step_flicks.max(1),
@@ -1014,30 +1019,31 @@ impl CoupledWorldTimeline {
         Time::from_flicks(self.step_flicks).seconds()
     }
 
-    fn state_at_step(&mut self, target_step: u64) -> crate::coupling::CoupledMultiphysicsWorld {
+    fn state_at_step(&mut self, target_step: u64) -> CoupledCheckpoint {
         if let Some(hit) = self.checkpoints.get(&target_step) {
             return hit.clone();
         }
-        let (&base_step, base_world) = self
+        let (base_step, mut world, mut last_report) = self
             .checkpoints
             .range(..=target_step)
             .next_back()
-            .unwrap_or((&0, &self.initial));
-        let mut world = base_world.clone();
+            .map(|(&s, (w, r))| (s, w.clone(), r.clone()))
+            .unwrap_or_else(|| (0, self.initial.clone(), None));
         let dt = self.dt_seconds();
         for step in (base_step + 1)..=target_step {
-            if world.step(dt).is_err() {
+            let Ok(report) = world.step(dt) else {
                 break;
-            }
+            };
+            last_report = Some(report);
             self.replay_steps += 1;
             if step.is_multiple_of(self.checkpoint_stride) {
-                self.insert_checkpoint(step, world.clone());
+                self.insert_checkpoint(step, (world.clone(), last_report.clone()));
             }
         }
-        world
+        (world, last_report)
     }
 
-    fn state_at(&mut self, at: Time) -> (u64, crate::coupling::CoupledMultiphysicsWorld) {
+    fn state_at(&mut self, at: Time) -> (u64, CoupledCheckpoint) {
         let flicks = at.flicks().max(0);
         let step = (flicks / self.step_flicks) as u64;
         (step, self.state_at_step(step))
@@ -1048,7 +1054,7 @@ impl CoupledWorldTimeline {
         if from_step == 0 {
             self.checkpoints.clear();
             self.order.clear();
-            self.checkpoints.insert(0, self.initial.clone());
+            self.checkpoints.insert(0, (self.initial.clone(), None));
             return;
         }
         let stale: Vec<u64> = self
@@ -1062,7 +1068,7 @@ impl CoupledWorldTimeline {
         self.order.retain(|&s| s < from_step);
     }
 
-    fn insert_checkpoint(&mut self, step: u64, world: crate::coupling::CoupledMultiphysicsWorld) {
+    fn insert_checkpoint(&mut self, step: u64, ckpt: CoupledCheckpoint) {
         if step == 0 || self.checkpoints.contains_key(&step) {
             return;
         }
@@ -1073,7 +1079,7 @@ impl CoupledWorldTimeline {
                 break;
             }
         }
-        self.checkpoints.insert(step, world);
+        self.checkpoints.insert(step, ckpt);
         self.order.push_back(step);
     }
 }
@@ -1276,7 +1282,7 @@ impl MultiphysicsTimeline {
         &mut self,
         at: Time,
     ) -> Option<crate::coupling::CoupledMultiphysicsWorld> {
-        self.coupled.as_mut().map(|c| c.state_at(at).1)
+        self.coupled.as_mut().map(|c| c.state_at(at).1 .0)
     }
 
     /// Synchronize and return the unified 6-buffer OpenCL/GPU-ready [`crate::arena::WorldArena`]
@@ -1284,9 +1290,20 @@ impl MultiphysicsTimeline {
     pub fn arena_at(&mut self, at: Time) -> &crate::arena::WorldArena {
         if let Some(coupled_tl) = self.coupled.as_mut() {
             let dt = coupled_tl.dt_seconds();
-            let (step, world) = coupled_tl.state_at(at);
-            self.arena
-                .sync_from_coupled(&world, dt, step as u32, at.seconds());
+            let (step, (world, report)) = coupled_tl.state_at(at);
+            if let Some(report) = report.as_ref() {
+                self.arena.sync_from_coupled_with_report(
+                    &world,
+                    report,
+                    dt,
+                    step as u32,
+                    at.seconds(),
+                );
+            } else {
+                self.arena.obs_out.clear();
+                self.arena
+                    .sync_from_coupled(&world, dt, step as u32, at.seconds());
+            }
         } else if let Some(rigid_tl) = self.rigid.as_mut() {
             let dt = rigid_tl.spec().dt_seconds();
             let state = rigid_tl.state_at(at);

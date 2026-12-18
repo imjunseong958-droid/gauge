@@ -1,12 +1,12 @@
 //! Exact global Symmetric Positive-Definite (SPD) GEODE Head-1 linear operator.
 
 use super::sheaf::{
-    dot3, mat3_mul_vec, prolongate_vec, restrict_vec, GeodeAmgHierarchy, GeodeAmgLevel,
-    GeodeSheafEdge,
+    dot3, mat3_mul_vec, prolongate_add_into, restrict_vec_into, GeodeAmgHierarchy, GeodeAmgLevel,
 };
 use crate::capsule::{EmbeddedSlotKind, ModelArchitecture, ModelCapsule};
 use crate::physics::SpdOperator;
 use crate::{OracleError, OracleResult};
+use std::cell::RefCell;
 
 #[inline]
 pub(super) fn silu_f32(x: f32) -> f32 {
@@ -95,6 +95,58 @@ pub const GEODE_EDGE_BENDING: u8 = 1;
 pub const GEODE_EDGE_CONTACT: u8 = 2;
 /// Canonical GEODE sheaf 1-cell kind (`edge_kind` one-hot channel `[10]`): Dirac port / glue bond / constraint coupling.
 pub const GEODE_EDGE_COUPLING: u8 = 3;
+
+/// Supported GEODE model major generation (`1.x`, e.g. `1.0`, `1.1`, `1.0.0`).
+///
+/// Minor bumps (`1.0` → `1.1`) preserve tensor/feature compatibility for updated weights;
+/// breaking feature or operator changes bump the major generation (`2.0`).
+pub const GEODE_MODEL_GENERATION: u32 = 1;
+
+/// Default model version tag written by [`build_geode_capsule`].
+pub const GEODE_MODEL_VERSION: &str = "1.0";
+
+/// Default noncommercial weight license recorded in GEODE `.kmdl` capsule metadata.
+pub const GEODE_NONCOMMERCIAL_LICENSE: &str = "PolyForm-Noncommercial-1.0.0";
+
+/// Parse a numeric model version (`major.minor` or `major.minor.patch`, e.g. `1.0`, `1.1`, `1.0.0`).
+pub fn parse_geode_model_version(version: &str) -> OracleResult<(u32, u32)> {
+    let trimmed = version.trim();
+    let mut parts = trimmed.split('.');
+    let major = parts
+        .next()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok());
+    let minor = parts
+        .next()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u32>().ok());
+    let patch_ok = match parts.next() {
+        None => true,
+        Some(p) => {
+            !p.is_empty()
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().is_ok()
+                && parts.next().is_none()
+        }
+    };
+    match (major, minor, patch_ok) {
+        (Some(maj), Some(min), true) => Ok((maj, min)),
+        _ => Err(OracleError::InvalidInput(format!(
+            "GEODE model version must use numeric major.minor[.patch] (e.g. 1.0, 1.1), got '{version}'"
+        ))),
+    }
+}
+
+/// Validate that a GEODE `.kmdl` capsule version matches [`GEODE_MODEL_GENERATION`] (`1.x`).
+pub fn check_geode_model_version(version: &str) -> OracleResult<(u32, u32)> {
+    let (maj, min) = parse_geode_model_version(version)?;
+    if maj != GEODE_MODEL_GENERATION {
+        return Err(OracleError::InvalidInput(format!(
+            "GEODE runtime supports model generation {GEODE_MODEL_GENERATION}.x (e.g. 1.0, 1.1), got '{version}'"
+        )));
+    }
+    Ok((maj, min))
+}
 
 /// Architectural hyperparameters stored in the 10-float `geode_hyper` tensor of a `Geode` `.kmdl`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,35 +303,33 @@ pub fn sym_sqrt_and_inv_sqrt_3x3(a: [f32; 9], eps: f32) -> ([f32; 9], [f32; 9]) 
     (d_sqrt, d_inv)
 }
 
-pub(super) fn apply_symmetric_sheaf_filter(
-    v: &[[f32; 3]],
-    edges: &[GeodeSheafEdge],
-    w_par: &[f32],
-    w_perp: &[f32],
-    inv_sqrt_deg: &[f32],
-    free_mask: &[bool],
+fn apply_symmetric_sheaf_filter_into(
+    cache: &GeodeLevelCache,
     use_aniso: bool,
-) -> Vec<[f32; 3]> {
+    v: &[[f32; 3]],
+    out: &mut Vec<[f32; 3]>,
+    lap: &mut Vec<[f32; 3]>,
+) {
+    let lvl = &cache.level;
     let n = v.len();
-    let mut v_free = vec![[0.0f32; 3]; n];
+    out.resize(n, [0.0f32; 3]);
     for i in 0..n {
-        if free_mask[i] {
-            v_free[i] = v[i];
-        }
+        out[i] = if lvl.free_mask[i] { v[i] } else { [0.0f32; 3] };
     }
-    if edges.is_empty() {
-        return v_free;
+    if lvl.edges.is_empty() {
+        return;
     }
-    let mut lap = vec![[0.0f32; 3]; n];
-    for (idx, e) in edges.iter().enumerate() {
+    lap.resize(n, [0.0f32; 3]);
+    lap.fill([0.0f32; 3]);
+    for (idx, e) in lvl.edges.iter().enumerate() {
         let (i, j) = (e.src as usize, e.dst as usize);
-        let (di, dj) = (inv_sqrt_deg[i], inv_sqrt_deg[j]);
+        let (di, dj) = (cache.inv_sqrt_deg[i], cache.inv_sqrt_deg[j]);
         let bv = [
-            v_free[i][0] * di - v_free[j][0] * dj,
-            v_free[i][1] * di - v_free[j][1] * dj,
-            v_free[i][2] * di - v_free[j][2] * dj,
+            out[i][0] * di - out[j][0] * dj,
+            out[i][1] * di - out[j][1] * dj,
+            out[i][2] * di - out[j][2] * dj,
         ];
-        let (wp, wt) = (w_par[idx], w_perp[idx]);
+        let (wp, wt) = (cache.edge_w_par[idx], cache.edge_w_perp[idx]);
         let mb = if use_aniso {
             let eh = e.edge_dir;
             let p = dot3(bv, eh);
@@ -300,44 +350,92 @@ pub(super) fn apply_symmetric_sheaf_filter(
         }
     }
     for i in 0..n {
-        if free_mask[i] {
-            let d = inv_sqrt_deg[i];
+        if lvl.free_mask[i] {
+            let d = cache.inv_sqrt_deg[i];
             for a in 0..3 {
-                v_free[i][a] -= lap[i][a] * d;
+                out[i][a] -= lap[i][a] * d;
             }
         }
     }
-    v_free
 }
 
-fn apply_local_spd(
+fn apply_local_spd_into(
+    cache: &GeodeLevelCache,
     v: &[[f32; 3]],
-    c0: &[f32],
-    c_rank: &[[f32; 4]],
-    u_basis: &[[[f32; 3]; 4]],
-    free_mask: &[bool],
-    rank_scale: f32,
-) -> Vec<[f32; 3]> {
+    is_smooth: bool,
+    out: &mut Vec<[f32; 3]>,
+) {
+    let c0 = if is_smooth {
+        &cache.c_smooth0
+    } else {
+        &cache.c_diag0
+    };
+    let rank_scale = if is_smooth { 0.5 } else { 1.0 };
     let n = v.len();
-    let mut out = vec![[0.0f32; 3]; n];
+    out.resize(n, [0.0f32; 3]);
     for i in 0..n {
-        if !free_mask[i] {
+        if !cache.level.free_mask[i] {
+            out[i] = [0.0f32; 3];
             continue;
         }
         let vi = v[i];
         let mut acc = [c0[i] * vi[0], c0[i] * vi[1], c0[i] * vi[2]];
-        if rank_scale > 0.0 {
-            for r in 0..4 {
-                let u = u_basis[i][r];
-                let coeff = rank_scale * c_rank[i][r] * dot3(u, vi);
-                acc[0] += coeff * u[0];
-                acc[1] += coeff * u[1];
-                acc[2] += coeff * u[2];
-            }
+        for r in 0..4 {
+            let u = cache.u_basis[i][r];
+            let coeff = rank_scale * cache.c_rank[i][r] * dot3(u, vi);
+            acc[0] += coeff * u[0];
+            acc[1] += coeff * u[1];
+            acc[2] += coeff * u[2];
         }
         out[i] = acc;
     }
-    out
+}
+
+#[derive(Default)]
+struct PolyScratch {
+    us: Vec<Vec<[f32; 3]>>,
+    w: Vec<[f32; 3]>,
+    tmp: Vec<[f32; 3]>,
+}
+
+#[derive(Default)]
+struct LevelApplyScratch {
+    v_phi: Vec<[f32; 3]>,
+    diag_out: Vec<[f32; 3]>,
+    sv: Vec<[f32; 3]>,
+    mid: Vec<[f32; 3]>,
+    lap: Vec<[f32; 3]>,
+    smooth_raw: Vec<[f32; 3]>,
+    coarse_in: Vec<[f32; 3]>,
+    coarse_out: Vec<[f32; 3]>,
+}
+
+#[derive(Default)]
+struct ApplyWorkScratch {
+    levels: Vec<LevelApplyScratch>,
+    poly: PolyScratch,
+}
+
+#[derive(Default)]
+struct GeodeApplyScratch {
+    r_tilde: Vec<[f32; 3]>,
+    z_tilde: Vec<[f32; 3]>,
+    work: ApplyWorkScratch,
+}
+
+thread_local! {
+    static GEODE_APPLY_SCRATCH: RefCell<GeodeApplyScratch> = RefCell::new(GeodeApplyScratch::default());
+}
+
+fn with_apply_scratch<R>(f: impl FnOnce(&mut GeodeApplyScratch) -> R) -> R {
+    GEODE_APPLY_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut local = GeodeApplyScratch::default();
+            f(&mut local)
+        }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -371,193 +469,193 @@ pub struct GeodeLinearOperator {
 impl GeodeLinearOperator {
     /// Apply the whitened SPD operator $\tilde{P}_\theta(\tilde{v})$.
     pub fn apply_whitened(&self, v_tilde: &[[f32; 3]]) -> Vec<[f32; 3]> {
-        self.apply_level(0, v_tilde)
+        if self.caches.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(v_tilde.len());
+        with_apply_scratch(|scratch| {
+            self.apply_whitened_into(v_tilde, &mut out, &mut scratch.work);
+        });
+        out
     }
 
-    fn apply_level(&self, lvl_idx: usize, v: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    fn apply_whitened_into(
+        &self,
+        v_tilde: &[[f32; 3]],
+        out: &mut Vec<[f32; 3]>,
+        work: &mut ApplyWorkScratch,
+    ) {
+        let n_lvls = self.caches.len();
+        if n_lvls == 0 {
+            out.clear();
+            return;
+        }
+        if work.levels.len() < n_lvls {
+            work.levels.resize_with(n_lvls, LevelApplyScratch::default);
+        }
+        self.apply_level_into(0, v_tilde, out, &mut work.levels[..n_lvls], &mut work.poly);
+    }
+
+    fn apply_level_into(
+        &self,
+        lvl_idx: usize,
+        v: &[[f32; 3]],
+        out: &mut Vec<[f32; 3]>,
+        levels: &mut [LevelApplyScratch],
+        poly: &mut PolyScratch,
+    ) {
+        let Some((ls, rest)) = levels.split_first_mut() else {
+            return;
+        };
         let cache = &self.caches[lvl_idx];
         let lvl = &cache.level;
         let n = lvl.num_nodes;
-        let mut v_free = vec![[0.0f32; 3]; n];
-        for i in 0..n {
-            if lvl.free_mask[i] {
-                v_free[i] = v[i];
-            }
-        }
         let use_phi = self.hyper.use_phi_gating && lvl.d_mass.is_some();
-        let (v_phi, diag_out) = if use_phi {
-            let mut vp = vec![[0.0f32; 3]; n];
-            let mut base = vec![[0.0f32; 3]; n];
-            let eps = self.hyper.spd_floor;
+        let eps = self.hyper.spd_floor;
+        ls.v_phi.resize(n, [0.0f32; 3]);
+        ls.diag_out.resize(n, [0.0f32; 3]);
+        if use_phi {
             let one_m = 1.0 - eps;
             for i in 0..n {
-                vp[i] = mat3_mul_vec(&lvl.phi_blocks[i], v_free[i]);
-                let mv = mat3_mul_vec(&lvl.m_tilde[i], v_free[i]);
-                base[i] = [
-                    eps * v_free[i][0] + one_m * mv[0],
-                    eps * v_free[i][1] + one_m * mv[1],
-                    eps * v_free[i][2] + one_m * mv[2],
+                let vf = if lvl.free_mask[i] { v[i] } else { [0.0f32; 3] };
+                ls.v_phi[i] = mat3_mul_vec(&lvl.phi_blocks[i], vf);
+                let mv = mat3_mul_vec(&lvl.m_tilde[i], vf);
+                ls.diag_out[i] = [
+                    eps * vf[0] + one_m * mv[0],
+                    eps * vf[1] + one_m * mv[1],
+                    eps * vf[2] + one_m * mv[2],
                 ];
             }
-            let d_phi = apply_local_spd(
-                &vp,
-                &cache.c_diag0,
-                &cache.c_rank,
-                &cache.u_basis,
-                &lvl.free_mask,
-                1.0,
-            );
+            apply_local_spd_into(cache, &ls.v_phi, false, &mut ls.mid);
             for i in 0..n {
-                let pd = mat3_mul_vec(&lvl.phi_blocks[i], d_phi[i]);
-                base[i][0] += pd[0];
-                base[i][1] += pd[1];
-                base[i][2] += pd[2];
+                let pd = mat3_mul_vec(&lvl.phi_blocks[i], ls.mid[i]);
+                ls.diag_out[i][0] += pd[0];
+                ls.diag_out[i][1] += pd[1];
+                ls.diag_out[i][2] += pd[2];
             }
-            (vp, base)
         } else {
-            let mut d_out = apply_local_spd(
-                &v_free,
-                &cache.c_diag0,
-                &cache.c_rank,
-                &cache.u_basis,
-                &lvl.free_mask,
-                1.0,
-            );
-            let eps = self.hyper.spd_floor;
+            for i in 0..n {
+                ls.v_phi[i] = if lvl.free_mask[i] { v[i] } else { [0.0f32; 3] };
+            }
+            apply_local_spd_into(cache, &ls.v_phi, false, &mut ls.diag_out);
             for i in 0..n {
                 for a in 0..3 {
-                    d_out[i][a] += eps * v_free[i][a];
+                    ls.diag_out[i][a] += eps * ls.v_phi[i][a];
                 }
             }
-            (v_free, d_out)
-        };
+        }
 
+        let aniso = self.hyper.use_anisotropic_edge;
         let is_coarsest = lvl_idx + 1 == self.caches.len();
-        let smooth_raw = if is_coarsest
+        if is_coarsest
             && self.hyper.num_levels > 1
             && !self.coarse_poly_alphas.is_empty()
             && !lvl.edges.is_empty()
         {
             let m_ord = self.coarse_poly_alphas.len();
-            let mut us: Vec<Vec<[f32; 3]>> = Vec::with_capacity(m_ord);
-            let mut u_cur = v_phi;
-            for _ in 0..m_ord {
-                u_cur = apply_symmetric_sheaf_filter(
-                    &u_cur,
-                    &lvl.edges,
-                    &cache.edge_w_par,
-                    &cache.edge_w_perp,
-                    &cache.inv_sqrt_deg,
-                    &lvl.free_mask,
-                    self.hyper.use_anisotropic_edge,
-                );
-                us.push(u_cur.clone());
+            if poly.us.len() < m_ord {
+                poly.us.resize_with(m_ord, Vec::new);
             }
-            let mut w_acc = vec![[0.0f32; 3]; n];
+            apply_symmetric_sheaf_filter_into(
+                cache,
+                aniso,
+                &ls.v_phi,
+                &mut poly.us[0],
+                &mut ls.lap,
+            );
+            for m in 1..m_ord {
+                let (prev, cur) = poly.us.split_at_mut(m);
+                apply_symmetric_sheaf_filter_into(
+                    cache,
+                    aniso,
+                    &prev[m - 1],
+                    &mut cur[0],
+                    &mut ls.lap,
+                );
+            }
+            poly.w.resize(n, [0.0f32; 3]);
+            poly.w.fill([0.0f32; 3]);
             for m in (0..m_ord).rev() {
                 let alpha = self.coarse_poly_alphas[m];
-                let ym = apply_local_spd(
-                    &us[m],
-                    &cache.c_smooth0,
-                    &cache.c_rank,
-                    &cache.u_basis,
-                    &lvl.free_mask,
-                    0.5,
-                );
+                apply_local_spd_into(cache, &poly.us[m], true, &mut poly.tmp);
                 for i in 0..n {
                     for a in 0..3 {
-                        w_acc[i][a] += alpha * ym[i][a];
+                        poly.w[i][a] += alpha * poly.tmp[i][a];
                     }
                 }
-                w_acc = apply_symmetric_sheaf_filter(
-                    &w_acc,
-                    &lvl.edges,
-                    &cache.edge_w_par,
-                    &cache.edge_w_perp,
-                    &cache.inv_sqrt_deg,
-                    &lvl.free_mask,
-                    self.hyper.use_anisotropic_edge,
+                apply_symmetric_sheaf_filter_into(
+                    cache,
+                    aniso,
+                    &poly.w,
+                    &mut ls.smooth_raw,
+                    &mut ls.lap,
                 );
+                std::mem::swap(&mut poly.w, &mut ls.smooth_raw);
             }
-            w_acc
+            std::mem::swap(&mut ls.smooth_raw, &mut poly.w);
         } else {
-            let sv = apply_symmetric_sheaf_filter(
-                &v_phi,
-                &lvl.edges,
-                &cache.edge_w_par,
-                &cache.edge_w_perp,
-                &cache.inv_sqrt_deg,
-                &lvl.free_mask,
-                self.hyper.use_anisotropic_edge,
-            );
-            let mut mid = apply_local_spd(
-                &sv,
-                &cache.c_smooth0,
-                &cache.c_rank,
-                &cache.u_basis,
-                &lvl.free_mask,
-                0.5,
-            );
+            apply_symmetric_sheaf_filter_into(cache, aniso, &ls.v_phi, &mut ls.sv, &mut ls.lap);
+            apply_local_spd_into(cache, &ls.sv, true, &mut ls.mid);
             if lvl_idx + 1 < self.caches.len() {
                 let next_lvl = &self.caches[lvl_idx + 1].level;
-                let vc = restrict_vec(&sv, next_lvl);
-                let uc = self.apply_level(lvl_idx + 1, &vc);
-                let pf = prolongate_vec(&uc, next_lvl);
-                let g = cache.coarse_gain;
-                for i in 0..n {
-                    if lvl.free_mask[i] {
-                        for a in 0..3 {
-                            mid[i][a] += g * pf[i][a];
-                        }
-                    }
-                }
+                restrict_vec_into(&ls.sv, next_lvl, &mut ls.coarse_in);
+                self.apply_level_into(lvl_idx + 1, &ls.coarse_in, &mut ls.coarse_out, rest, poly);
+                prolongate_add_into(
+                    &ls.coarse_out,
+                    next_lvl,
+                    cache.coarse_gain,
+                    &lvl.free_mask,
+                    &mut ls.mid,
+                );
             }
-            apply_symmetric_sheaf_filter(
-                &mid,
-                &lvl.edges,
-                &cache.edge_w_par,
-                &cache.edge_w_perp,
-                &cache.inv_sqrt_deg,
-                &lvl.free_mask,
-                self.hyper.use_anisotropic_edge,
-            )
-        };
+            apply_symmetric_sheaf_filter_into(
+                cache,
+                aniso,
+                &ls.mid,
+                &mut ls.smooth_raw,
+                &mut ls.lap,
+            );
+        }
 
-        let mut out = vec![[0.0f32; 3]; n];
+        out.resize(n, [0.0f32; 3]);
         for i in 0..n {
             if !lvl.free_mask[i] {
+                out[i] = [0.0f32; 3];
                 continue;
             }
             let s_out = if use_phi {
-                mat3_mul_vec(&lvl.phi_blocks[i], smooth_raw[i])
+                mat3_mul_vec(&lvl.phi_blocks[i], ls.smooth_raw[i])
             } else {
-                smooth_raw[i]
+                ls.smooth_raw[i]
             };
             out[i] = [
-                diag_out[i][0] + s_out[0],
-                diag_out[i][1] + s_out[1],
-                diag_out[i][2] + s_out[2],
+                ls.diag_out[i][0] + s_out[0],
+                ls.diag_out[i][1] + s_out[1],
+                ls.diag_out[i][2] + s_out[2],
             ];
         }
-        out
     }
 
     /// Apply exact physical SPD preconditioner $z = D^{-1/2} \tilde{P}_\theta(D^{-1/2} r)$.
     pub fn apply_physical_f32(&self, r_phys: &[[f32; 3]]) -> Vec<[f32; 3]> {
         let n = self.free_mask.len();
-        let mut r_tilde = vec![[0.0f32; 3]; n];
-        for i in 0..n.min(r_phys.len()) {
-            if self.free_mask[i] {
-                r_tilde[i] = mat3_mul_vec(&self.d_inv_sqrt[i], r_phys[i]);
-            }
-        }
-        let z_tilde = self.apply_whitened(&r_tilde);
         let mut z_phys = vec![[0.0f32; 3]; n];
-        for i in 0..n {
-            if self.free_mask[i] {
-                z_phys[i] = mat3_mul_vec(&self.d_inv_sqrt[i], z_tilde[i]);
+        with_apply_scratch(|scratch| {
+            scratch.r_tilde.resize(n, [0.0f32; 3]);
+            for i in 0..n {
+                scratch.r_tilde[i] = if self.free_mask[i] && i < r_phys.len() {
+                    mat3_mul_vec(&self.d_inv_sqrt[i], r_phys[i])
+                } else {
+                    [0.0f32; 3]
+                };
             }
-        }
+            self.apply_whitened_into(&scratch.r_tilde, &mut scratch.z_tilde, &mut scratch.work);
+            for i in 0..n {
+                if self.free_mask[i] {
+                    z_phys[i] = mat3_mul_vec(&self.d_inv_sqrt[i], scratch.z_tilde[i]);
+                }
+            }
+        });
         z_phys
     }
 }
@@ -570,16 +668,32 @@ impl SpdOperator for GeodeLinearOperator {
                 "GeodeLinearOperator dimension mismatch".to_owned(),
             ));
         }
-        let mut r3 = Vec::with_capacity(n);
-        for i in 0..n {
-            r3.push([r[i * 3] as f32, r[i * 3 + 1] as f32, r[i * 3 + 2] as f32]);
-        }
-        let z3 = self.apply_physical_f32(&r3);
-        for i in 0..n {
-            z_out[i * 3] = f64::from(z3[i][0]);
-            z_out[i * 3 + 1] = f64::from(z3[i][1]);
-            z_out[i * 3 + 2] = f64::from(z3[i][2]);
-        }
+        with_apply_scratch(|scratch| {
+            scratch.r_tilde.resize(n, [0.0f32; 3]);
+            for i in 0..n {
+                scratch.r_tilde[i] = if self.free_mask[i] {
+                    mat3_mul_vec(
+                        &self.d_inv_sqrt[i],
+                        [r[i * 3] as f32, r[i * 3 + 1] as f32, r[i * 3 + 2] as f32],
+                    )
+                } else {
+                    [0.0f32; 3]
+                };
+            }
+            self.apply_whitened_into(&scratch.r_tilde, &mut scratch.z_tilde, &mut scratch.work);
+            for i in 0..n {
+                if self.free_mask[i] {
+                    let z = mat3_mul_vec(&self.d_inv_sqrt[i], scratch.z_tilde[i]);
+                    z_out[i * 3] = f64::from(z[0]);
+                    z_out[i * 3 + 1] = f64::from(z[1]);
+                    z_out[i * 3 + 2] = f64::from(z[2]);
+                } else {
+                    z_out[i * 3] = 0.0;
+                    z_out[i * 3 + 1] = 0.0;
+                    z_out[i * 3 + 2] = 0.0;
+                }
+            }
+        });
         Ok(())
     }
 }
@@ -635,14 +749,15 @@ pub fn build_geode_capsule(
 
     let mut b = ModelCapsule::builder(
         model_id,
-        "1.0.0",
+        GEODE_MODEL_VERSION,
         EmbeddedSlotKind::VariationalStep,
         ModelArchitecture::Geode,
     )
     .with_estimated_step_us(if hn <= 64 { 80 } else { 160 })
     .with_max_storage_buffers(5)
     .with_meta("family", "GEODE")
-    .with_meta("equivariance", "O(3)/SO(3)-Weyl-SPD");
+    .with_meta("equivariance", "O(3)/SO(3)-Weyl-SPD")
+    .with_meta("license", GEODE_NONCOMMERCIAL_LICENSE);
     b = add_w(
         b,
         "edge_mlp.0.weight",

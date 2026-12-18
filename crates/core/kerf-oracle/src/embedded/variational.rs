@@ -1,7 +1,7 @@
 //! Slot 1: Embedded per-iteration variational descent step ([`VariationalStepSlot`]),
 //! per-iteration [`GeometricFilter`] (Planar-DAT / IPC CCD), and [`GuardedVariationalDriver`].
 
-use super::{SlotTelemetry, SlotTelemetrySnapshot};
+use super::{GeodeSheafGraph, SlotTelemetry, SlotTelemetrySnapshot};
 use crate::physics::{
     EnergyEvaluation, LbfgsPhysicsOptimizer, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer,
     SpdOperator, VariationalEnergy, VariationalState,
@@ -109,6 +109,17 @@ pub trait VariationalStepSlot: Send + Sync {
     ) -> Option<OracleResult<Box<dyn SpdOperator>>> {
         None
     }
+
+    /// Optionally build an exact global SPD preconditioner $P_\theta$ directly from a multiphysics
+    /// [`GeodeSheafGraph`] and per-node residual force/torque vectors `g_phys` (for
+    /// `CoupledPhsWorld`, `WorldArena`, and `FractureWorld`).
+    fn build_spd_operator_from_graph(
+        &self,
+        _graph: &GeodeSheafGraph,
+        _g_phys: &[[f32; 3]],
+    ) -> Option<OracleResult<Box<dyn SpdOperator>>> {
+        None
+    }
 }
 
 /// Execution mode for [`GuardedVariationalDriver`].
@@ -168,11 +179,8 @@ impl GuardedVariationalDriver {
         step_slot: Arc<dyn VariationalStepSlot>,
         geometric_filter: Option<Arc<dyn GeometricFilter>>,
     ) -> Self {
-        Self::new(
-            step_slot,
-            geometric_filter,
-            Arc::new(LbfgsPhysicsOptimizer::default()),
-        )
+        let fb = Arc::new(LbfgsPhysicsOptimizer::default());
+        Self::new(step_slot, geometric_filter, fb)
     }
 
     /// Select the execution mode (`PreconditionedLbfgs` by default, or `DirectStep`).
@@ -204,31 +212,28 @@ impl GuardedVariationalDriver {
         let d = q.len();
         let inv_mass = &state.inv_mass;
         let zero_pinned = |v: &mut [f64]| {
-            for (x, &w) in v.iter_mut().zip(inv_mass) {
-                if w <= 0.0 {
-                    *x = 0.0;
-                }
-            }
+            v.iter_mut()
+                .zip(inv_mass)
+                .filter(|(_, w)| **w <= 0.0)
+                .for_each(|(x, _)| *x = 0.0);
         };
         zero_pinned(&mut scratch.dq_f64);
-        let mut alpha = 1.0f64;
-        if let Some(filter) = &self.geometric_filter {
-            let fa = filter.filter_step(q, &mut scratch.dq_f64);
-            alpha = if fa.is_finite() && fa > 0.0 {
-                alpha.min(fa.min(1.0))
+        let clamp_unit = |x: f64| {
+            if x.is_finite() && x > 0.0 {
+                x.min(1.0)
             } else {
                 0.0
-            };
-        }
+            }
+        };
+        let mut alpha = match &self.geometric_filter {
+            Some(filter) => clamp_unit(filter.filter_step(q, &mut scratch.dq_f64)),
+            None => 1.0,
+        };
         zero_pinned(&mut scratch.dq_f64);
         if alpha > 0.0 {
-            let ccd = energy.max_feasible_step(q, &scratch.dq_f64);
-            alpha = if ccd.is_finite() && ccd > 0.0 {
-                alpha.min(ccd.min(1.0))
-            } else {
-                0.0
-            };
+            alpha = alpha.min(clamp_unit(energy.max_feasible_step(q, &scratch.dq_f64)));
         }
+        let mut bt_eval = None;
         let mut bt = alpha;
         for _ in 0..24 {
             if !(bt > 1e-12 && bt.is_finite()) {
@@ -246,11 +251,12 @@ impl GuardedVariationalDriver {
                 && trial.residual_grad.len() == d
                 && (!cfg.require_monotone_descent || trial.energy <= current_energy)
             {
-                return Some((bt, trial));
+                bt_eval = Some((bt, trial));
+                break;
             }
             bt *= 0.5;
         }
-        None
+        bt_eval
     }
 }
 
@@ -821,12 +827,10 @@ impl GraphTopologyOwned {
                 }
             }
         }
-        let (mut row_ptr, mut col_idx, mut edge_rest_len, mut stiff) = (
-            Vec::with_capacity(vertex_count + 1),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
+        let k_val = edge_stiffness.max(0.0);
+        let mut row_ptr = Vec::with_capacity(vertex_count + 1);
+        let (mut col_idx, mut edge_rest_len, mut edge_stiffness) =
+            (Vec::new(), Vec::new(), Vec::new());
         row_ptr.push(0);
         for (i, nbrs) in adj.iter_mut().enumerate() {
             nbrs.sort_unstable();
@@ -834,7 +838,7 @@ impl GraphTopologyOwned {
             for &j in nbrs.iter() {
                 col_idx.push(j);
                 edge_rest_len.push(edge_dist_f32(rest_pos, i, j as usize));
-                stiff.push(edge_stiffness.max(0.0));
+                edge_stiffness.push(k_val);
             }
             row_ptr.push(col_idx.len() as u32);
         }
@@ -842,9 +846,8 @@ impl GraphTopologyOwned {
             row_ptr,
             col_idx,
             edge_rest_len,
-            edge_stiffness: stiff,
-            edge_kind: Vec::new(),
-            transverse_stiffness_ratio: 0.05,
+            edge_stiffness,
+            ..Self::default()
         }
     }
 
@@ -872,8 +875,8 @@ impl GraphTopologyOwned {
             col_idx: col_idx.iter().map(|&c| c as u32).collect(),
             edge_rest_len,
             edge_stiffness,
-            edge_kind: Vec::new(),
             transverse_stiffness_ratio: 1.0,
+            ..Self::default()
         }
     }
 

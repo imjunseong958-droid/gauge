@@ -38,9 +38,9 @@ pub mod variational;
 pub mod world;
 
 pub use arena::{
-    ArenaEventKind, ArenaHeader, ArenaImpulseEvent, BodyKind, BodySoA, EventAndObsOut,
-    GridBrickPool, NodeKind, NodeSoA, SceneGeo, WorldArena, WorldArenaGeodeMap,
-    WORLD_ARENA_BUFFER_COUNT,
+    ArenaDispatchSummary, ArenaEventKind, ArenaHeader, ArenaImpulseEvent, ArenaSolverDomain,
+    BodyKind, BodySoA, EventAndObsOut, GeodeNodeRole, GridBrickPool, NodeKind, NodeSoA, SceneGeo,
+    WorldArena, WorldArenaActiveGeodeMap, WorldArenaGeodeMap, WORLD_ARENA_BUFFER_COUNT,
 };
 pub use articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,

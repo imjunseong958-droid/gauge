@@ -644,6 +644,16 @@ impl SimGpuBackend for WgpuSimBackend {
         kerf_gpu::shared()?.build_geode_spd_operator(capsule, budget, input, memory)
     }
 
+    fn build_geode_spd_operator_from_graph(
+        &self,
+        capsule: &kerf_oracle::ModelCapsule,
+        budget: &kerf_oracle::ComputeBudget,
+        graph: &kerf_oracle::GeodeSheafGraph,
+        g_phys: &[[f32; 3]],
+    ) -> Option<kerf_oracle::GeodeLinearOperator> {
+        kerf_gpu::shared()?.build_geode_spd_operator_from_graph(capsule, budget, graph, g_phys)
+    }
+
     fn run_opgraph_capsule(
         &self,
         capsule: &kerf_oracle::ModelCapsule,

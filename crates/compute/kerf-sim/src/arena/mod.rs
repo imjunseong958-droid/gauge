@@ -15,7 +15,10 @@
 //!    re-running physics.
 
 mod geode;
-pub use geode::WorldArenaGeodeMap;
+pub use geode::{
+    ArenaDispatchSummary, ArenaSolverDomain, GeodeNodeRole, WorldArenaActiveGeodeMap,
+    WorldArenaGeodeMap,
+};
 
 use kerf_geom::acoustics::AcousticMaterial;
 use kerf_geom::bvh::try_unit3;
@@ -787,6 +790,24 @@ impl WorldArena {
             step,
             time_sec,
         );
+    }
+
+    /// Synchronize the unified arena from a [`CoupledMultiphysicsWorld`] snapshot together with
+    /// the contact/continuum impulse events emitted by [`crate::coupling::CouplingStepReport`].
+    pub fn sync_from_coupled_with_report(
+        &mut self,
+        world: &CoupledMultiphysicsWorld,
+        report: &crate::coupling::CouplingStepReport,
+        dt: f64,
+        step: u32,
+        time_sec: f64,
+    ) {
+        self.obs_out.clear();
+        for &(mut ev) in &report.impulse_events {
+            ev.time_sec = time_sec;
+            self.obs_out.push(ev);
+        }
+        self.sync_from_coupled(world, dt, step, time_sec);
     }
 
     /// Synchronize the unified arena from a [`FractureWorld`], mapping every Voronoi shard into

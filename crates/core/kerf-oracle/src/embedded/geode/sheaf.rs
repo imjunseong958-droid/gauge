@@ -2,10 +2,8 @@
 //! hierarchy, normalized Sheaf smoother, and scale-invariant feature extraction for GEODE.
 
 use super::super::variational::VariationalStepInput;
-use super::operator::{
-    sym_sqrt_and_inv_sqrt_3x3, GEODE_EDGE_ELASTIC, GEODE_EDGE_SCALARS, GEODE_FIBER_DEFORMABLE,
-    GEODE_NODE_SCALARS,
-};
+use super::operator::sym_sqrt_and_inv_sqrt_3x3;
+use super::spec::{GEODE_EDGE_ELASTIC, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_SCALAR_FIELD};
 
 #[inline]
 pub(super) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -42,15 +40,6 @@ pub(super) fn mat3_mul_vec(a: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
         a[0] * v[0] + a[1] * v[1] + a[2] * v[2],
         a[3] * v[0] + a[4] * v[1] + a[5] * v[2],
         a[6] * v[0] + a[7] * v[1] + a[8] * v[2],
-    ]
-}
-
-#[inline]
-pub(super) fn mat3_t_mul_vec(a: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
-    [
-        a[0] * v[0] + a[3] * v[1] + a[6] * v[2],
-        a[1] * v[0] + a[4] * v[1] + a[7] * v[2],
-        a[2] * v[0] + a[5] * v[1] + a[8] * v[2],
     ]
 }
 
@@ -97,6 +86,10 @@ pub struct GeodeSheafGraph {
     pub d_mass: Option<Vec<[f32; 9]>>,
     pub stiff_ratio: Vec<f32>,
     pub edges: Vec<GeodeSheafEdge>,
+    /// Optional world-space 3D node positions for 6-DOF rigid-body coarse transfers.
+    pub node_pos: Option<Vec<[f32; 3]>>,
+    /// Optional per-node mask marking closed-Neumann Grade-0 fluid nodes requiring zero-mean projection.
+    pub nullspace_zero_mean: Option<Vec<bool>>,
 }
 
 impl GeodeSheafGraph {
@@ -252,6 +245,9 @@ impl GeodeSheafGraph {
             stiff_ratio[v] = (tr_s / tr_p).clamp(0.0, 1.0);
         }
 
+        let node_pos: Vec<[f32; 3]> = (0..n)
+            .map(|v| [input.q[v * 3], input.q[v * 3 + 1], input.q[v * 3 + 2]])
+            .collect();
         Self {
             num_nodes: n,
             fiber_kind,
@@ -260,6 +256,8 @@ impl GeodeSheafGraph {
             d_mass: Some(d_mass),
             stiff_ratio,
             edges,
+            node_pos: Some(node_pos),
+            nullspace_zero_mean: None,
         }
     }
 }
@@ -286,22 +284,36 @@ pub struct GeodeAmgLevel {
 #[derive(Clone, Debug)]
 pub struct GeodeAmgHierarchy {
     pub levels: Vec<GeodeAmgLevel>,
+    pub nullspace_zero_mean: Option<Vec<bool>>,
+}
+
+#[inline]
+fn mask_scalar_mat3(m: &mut [f32; 9], fk: u8) {
+    if fk == GEODE_FIBER_SCALAR_FIELD {
+        let m00 = m[0];
+        *m = [m00, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    }
 }
 
 fn compute_mass_and_phi(
     d_inv_sqrt: &[[f32; 9]],
     d_mass: Option<&[[f32; 9]]>,
+    fiber_kind: &[u8],
 ) -> (Vec<[f32; 9]>, Vec<[f32; 9]>) {
     let n = d_inv_sqrt.len();
     let Some(dm) = d_mass else {
-        return (vec![[0.0; 9]; n], vec![mat3_eye(); n]);
+        let mut phi = vec![mat3_eye(); n];
+        for i in 0..n {
+            mask_scalar_mat3(&mut phi[i], fiber_kind[i]);
+        }
+        return (vec![[0.0; 9]; n], phi);
     };
     let mut m_tilde = Vec::with_capacity(n);
     let mut phi = Vec::with_capacity(n);
     let eye = mat3_eye();
     for i in 0..n {
         let raw = mat3_mul(&d_inv_sqrt[i], &mat3_mul(&dm[i], &d_inv_sqrt[i]));
-        let sym = [
+        let mut sym = [
             raw[0],
             0.5 * (raw[1] + raw[3]),
             0.5 * (raw[2] + raw[6]),
@@ -312,10 +324,12 @@ fn compute_mass_and_phi(
             0.5 * (raw[5] + raw[7]),
             raw[8],
         ];
+        mask_scalar_mat3(&mut sym, fiber_kind[i]);
         let mut p = [0.0f32; 9];
         for c in 0..9 {
             p[c] = eye[c] - sym[c];
         }
+        mask_scalar_mat3(&mut p, fiber_kind[i]);
         m_tilde.push(sym);
         phi.push(p);
     }
@@ -395,12 +409,14 @@ pub fn build_geode_amg_hierarchy(
 ) -> GeodeAmgHierarchy {
     let mut d_sqrt0 = Vec::with_capacity(graph.num_nodes);
     let mut d_inv0 = Vec::with_capacity(graph.num_nodes);
-    for &dp in &graph.d_phys {
-        let (s, is) = sym_sqrt_and_inv_sqrt_3x3(dp, eps);
+    for (i, &dp) in graph.d_phys.iter().enumerate() {
+        let (mut s, mut is) = sym_sqrt_and_inv_sqrt_3x3(dp, eps);
+        mask_scalar_mat3(&mut s, graph.fiber_kind[i]);
+        mask_scalar_mat3(&mut is, graph.fiber_kind[i]);
         d_sqrt0.push(s);
         d_inv0.push(is);
     }
-    let (m0, phi0) = compute_mass_and_phi(&d_inv0, graph.d_mass.as_deref());
+    let (m0, phi0) = compute_mass_and_phi(&d_inv0, graph.d_mass.as_deref(), &graph.fiber_kind);
     let mut levels = vec![GeodeAmgLevel {
         num_nodes: graph.num_nodes,
         edges: graph.edges.clone(),
@@ -459,12 +475,14 @@ pub fn build_geode_amg_hierarchy(
         }
         let mut dc_sqrt = Vec::with_capacity(n_coarse);
         let mut dc_inv = Vec::with_capacity(n_coarse);
-        for &dp in &d_coarse {
-            let (s, is) = sym_sqrt_and_inv_sqrt_3x3(dp, eps);
+        for (c, &dp) in d_coarse.iter().enumerate() {
+            let (mut s, mut is) = sym_sqrt_and_inv_sqrt_3x3(dp, eps);
+            mask_scalar_mat3(&mut s, kind_c[c]);
+            mask_scalar_mat3(&mut is, kind_c[c]);
             dc_sqrt.push(s);
             dc_inv.push(is);
         }
-        let (mc, phic) = compute_mass_and_phi(&dc_inv, d_mass_c.as_deref());
+        let (mc, phic) = compute_mass_and_phi(&dc_inv, d_mass_c.as_deref(), &kind_c);
         let r_blocks: Vec<[f32; 9]> = (0..prev.num_nodes)
             .map(|i| mat3_mul(&dc_inv[f2c[i] as usize], &prev.d_sqrt[i]))
             .collect();
@@ -553,7 +571,10 @@ pub fn build_geode_amg_hierarchy(
             free_mask: free_c,
         });
     }
-    GeodeAmgHierarchy { levels }
+    GeodeAmgHierarchy {
+        levels,
+        nullspace_zero_mean: graph.nullspace_zero_mean.clone(),
+    }
 }
 
 pub(super) fn restrict_vec_into(
@@ -579,254 +600,4 @@ pub(super) fn restrict_vec(vec_fine: &[[f32; 3]], coarse: &GeodeAmgLevel) -> Vec
     let mut out = Vec::with_capacity(coarse.num_nodes);
     restrict_vec_into(vec_fine, coarse, &mut out);
     out
-}
-
-pub(super) fn prolongate_add_into(
-    vec_coarse: &[[f32; 3]],
-    coarse: &GeodeAmgLevel,
-    gain: f32,
-    free_mask: &[bool],
-    dst: &mut [[f32; 3]],
-) {
-    let (Some(f2c), Some(r_blocks)) = (&coarse.fine_to_coarse, &coarse.r_blocks) else {
-        return;
-    };
-    for (i, &c) in f2c.iter().enumerate() {
-        if free_mask[i] {
-            let pf = mat3_t_mul_vec(&r_blocks[i], vec_coarse[c as usize]);
-            dst[i][0] += gain * pf[0];
-            dst[i][1] += gain * pf[1];
-            dst[i][2] += gain * pf[2];
-        }
-    }
-}
-
-pub(super) fn edge_degree_norm(edges: &[GeodeSheafEdge], num_nodes: usize) -> (Vec<f32>, Vec<f32>) {
-    if edges.is_empty() {
-        return (Vec::new(), vec![1.0f32; num_nodes]);
-    }
-    let mut deg = vec![0.0f32; num_nodes];
-    for e in edges {
-        let w = e.stiffness.max(1e-12);
-        deg[e.src as usize] += w;
-        deg[e.dst as usize] += w;
-    }
-    let inv_sqrt_deg: Vec<f32> = deg
-        .iter()
-        .map(|&d| if d > 1e-12 { 1.0 / d.sqrt() } else { 1.0 })
-        .collect();
-    let edge_norm: Vec<f32> = edges
-        .iter()
-        .map(|e| {
-            e.stiffness.max(1e-12) * inv_sqrt_deg[e.src as usize] * inv_sqrt_deg[e.dst as usize]
-        })
-        .collect();
-    (edge_norm, inv_sqrt_deg)
-}
-
-pub(super) fn anisotropic_neighbor_summary(
-    v: &[[f32; 3]],
-    edges: &[GeodeSheafEdge],
-    inv_sqrt_deg: &[f32],
-    use_aniso: bool,
-) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
-    let n = v.len();
-    let mut out_par = vec![[0.0f32; 3]; n];
-    let mut out_perp = vec![[0.0f32; 3]; n];
-    if edges.is_empty() {
-        return (out_par, out_perp);
-    }
-    for e in edges {
-        let (i, j) = (e.src as usize, e.dst as usize);
-        let (di, dj) = (inv_sqrt_deg[i], inv_sqrt_deg[j]);
-        let diff = [
-            v[j][0] * dj - v[i][0] * di,
-            v[j][1] * dj - v[i][1] * di,
-            v[j][2] * dj - v[i][2] * di,
-        ];
-        let w = e.stiffness.max(1e-12);
-        let (dp, dt) = if use_aniso {
-            let eh = e.edge_dir;
-            let p = dot3(diff, eh);
-            (
-                [w * p * eh[0], w * p * eh[1], w * p * eh[2]],
-                [
-                    w * (diff[0] - p * eh[0]),
-                    w * (diff[1] - p * eh[1]),
-                    w * (diff[2] - p * eh[2]),
-                ],
-            )
-        } else {
-            ([w * diff[0], w * diff[1], w * diff[2]], [0.0; 3])
-        };
-        for a in 0..3 {
-            out_par[i][a] += dp[a];
-            out_par[j][a] -= dp[a];
-            out_perp[i][a] += dt[a];
-            out_perp[j][a] -= dt[a];
-        }
-    }
-    for i in 0..n {
-        let d = inv_sqrt_deg[i];
-        for a in 0..3 {
-            out_par[i][a] *= d;
-            out_perp[i][a] *= d;
-        }
-    }
-    (out_par, out_perp)
-}
-
-/// Extract exact 11-scalar endpoint-symmetric edge features for one AMG level (shared CPU/GPU).
-pub fn extract_geode_level_edge_features(
-    level: &GeodeAmgLevel,
-    g_tilde: &[[f32; 3]],
-    s_rob: f32,
-    lvl_frac: f32,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let (edge_norm, inv_sqrt_deg) = edge_degree_norm(&level.edges, level.num_nodes);
-    let mut feats = vec![0.0f32; level.edges.len() * GEODE_EDGE_SCALARS];
-    let eps_s = 1e-12 * s_rob;
-    for (idx, e) in level.edges.iter().enumerate() {
-        let gi = g_tilde[e.src as usize];
-        let gj = g_tilde[e.dst as usize];
-        let (gi_hat, gi_n) = safe_unit3(gi, 1e-12);
-        let (gj_hat, gj_n) = safe_unit3(gj, 1e-12);
-        let li = ((gi_n + eps_s) / s_rob).ln().clamp(-10.0, 10.0);
-        let lj = ((gj_n + eps_s) / s_rob).ln().clamp(-10.0, 10.0);
-        let cos_g = dot3(gi_hat, gj_hat).clamp(-1.0, 1.0);
-        let diff = [gj[0] - gi[0], gj[1] - gi[1], gj[2] - gi[2]];
-        let (diff_hat, _) = safe_unit3(diff, 1e-12);
-        let align_axis = dot3(diff_hat, e.edge_dir).abs().clamp(0.0, 1.0);
-        let base = idx * GEODE_EDGE_SCALARS;
-        feats[base] = edge_norm[idx].clamp(0.0, 2.0);
-        feats[base + 1] = e.strain.clamp(-5.0, 5.0);
-        feats[base + 2] = cos_g;
-        feats[base + 3] = align_axis;
-        feats[base + 4] = 0.5 * (li + lj);
-        feats[base + 5] = (li - lj).abs();
-        feats[base + 6] = lvl_frac;
-        feats[base + 7] = if e.edge_kind == 0 { 1.0 } else { 0.0 };
-        feats[base + 8] = if e.edge_kind == 1 { 1.0 } else { 0.0 };
-        feats[base + 9] = if e.edge_kind == 2 { 1.0 } else { 0.0 };
-        feats[base + 10] = if e.edge_kind == 3 { 1.0 } else { 0.0 };
-    }
-    (feats, edge_norm, inv_sqrt_deg)
-}
-
-pub(super) struct LevelVectors<'a> {
-    pub g: &'a [[f32; 3]],
-    pub s1: &'a [[f32; 3]],
-    pub s2: &'a [[f32; 3]],
-    pub y: &'a [[f32; 3]],
-    pub r_trunc: &'a [[f32; 3]],
-    pub trunc_ratio: &'a [f32],
-    pub s_rob: f32,
-}
-
-pub(super) struct NodeInputBatch {
-    pub packed: Vec<f32>,
-    pub u_basis: Vec<[[f32; 3]; 4]>,
-    pub has_trunc: Vec<f32>,
-    pub g_hats: Vec<[f32; 3]>,
-}
-
-pub(super) fn extract_level_node_inputs(
-    level: &GeodeAmgLevel,
-    vecs: &LevelVectors<'_>,
-    g_nbr: (&[[f32; 3]], &[[f32; 3]]),
-    mem_prev: Option<&[f32]>,
-    mem_dim: usize,
-    iteration: usize,
-    lvl_frac: f32,
-) -> NodeInputBatch {
-    let (g_nbr_par, g_nbr_perp) = g_nbr;
-    let n = level.num_nodes;
-    let in_dim = GEODE_NODE_SCALARS + mem_dim;
-    let mut packed = vec![0.0f32; n * in_dim];
-    let mut u_basis = vec![[[0.0f32; 3]; 4]; n];
-    let mut has_trunc = vec![0.0f32; n];
-    let mut g_hats = vec![[0.0f32; 3]; n];
-    let s_rob = vecs.s_rob;
-    let eps_s = 1e-12 * s_rob;
-    let iter_decay = 1.0 / (1.0 + 0.5 * iteration as f32);
-    let ss_eps = (1e-5 * s_rob) * (1e-5 * s_rob);
-
-    for i in 0..n {
-        let ht = if vecs.trunc_ratio[i] > 1e-4 {
-            1.0f32
-        } else {
-            0.0
-        };
-        has_trunc[i] = ht;
-        let rt_in = [
-            vecs.r_trunc[i][0] * ht,
-            vecs.r_trunc[i][1] * ht,
-            vecs.r_trunc[i][2] * ht,
-        ];
-        let tr_feat = vecs.trunc_ratio[i].clamp(0.0, 1.0) * ht;
-
-        let (g_hat, g_n) = safe_unit3(vecs.g[i], 1e-12);
-        let (s1_hat, s1_n) = safe_unit3(vecs.s1[i], 1e-12);
-        let (_s2_hat, s2_n) = safe_unit3(vecs.s2[i], 1e-12);
-        let (y_hat, y_n) = safe_unit3(vecs.y[i], 1e-12);
-        let (rt_hat, rt_n) = safe_unit3(rt_in, 1e-12);
-        let (gp_hat, gp_n) = safe_unit3(g_nbr_par[i], 1e-12);
-        let (gt_hat, gt_n) = safe_unit3(g_nbr_perp[i], 1e-12);
-
-        g_hats[i] = g_hat;
-        u_basis[i] = [s1_hat, y_hat, rt_hat, gp_hat];
-
-        let g_denom = g_n + 1e-4 * s_rob;
-        let s1_denom = s1_n + 1e-4 * s_rob;
-        let sy = dot3(vecs.s1[i], vecs.y[i]);
-        let ss = dot3(vecs.s1[i], vecs.s1[i]) + ss_eps;
-        let rayleigh = (sy / ss).clamp(-1e4, 1e4).asinh();
-
-        let dp = &level.d_phys[i];
-        let d_trace = (dp[0] + dp[4] + dp[8]).max(1e-12);
-        let d_frob = dp.iter().map(|&x| x * x).sum::<f32>().max(1e-24).sqrt();
-        let aniso = ((d_frob / d_trace) * 1.732_050_8 - 1.0).clamp(0.0, 2.0);
-
-        let fk = level.fiber_kind[i];
-        let is_rl = if fk == 1 { 1.0f32 } else { 0.0 };
-        let is_ra = if fk == 2 { 1.0f32 } else { 0.0 };
-        let is_rod = if fk == 3 { 1.0f32 } else { 0.0 };
-
-        let b = i * in_dim;
-        packed[b] = ((g_n + eps_s) / s_rob).ln().clamp(-10.0, 10.0);
-        packed[b + 1] = (s1_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        packed[b + 2] = (s2_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        packed[b + 3] = (y_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        packed[b + 4] = (rt_n / s1_denom).clamp(0.0, 1e4).ln_1p() * ht;
-        packed[b + 5] = (gp_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        packed[b + 6] = (gt_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        packed[b + 7] = dot3(g_hat, s1_hat).clamp(-1.0, 1.0);
-        packed[b + 8] = dot3(s1_hat, y_hat).clamp(-1.0, 1.0);
-        packed[b + 9] = dot3(g_hat, y_hat).clamp(-1.0, 1.0);
-        packed[b + 10] = dot3(g_hat, rt_hat).clamp(-1.0, 1.0) * ht;
-        packed[b + 11] = dot3(s1_hat, rt_hat).clamp(-1.0, 1.0) * ht;
-        packed[b + 12] = dot3(g_hat, gp_hat).clamp(-1.0, 1.0);
-        packed[b + 13] = dot3(g_hat, gt_hat).clamp(-1.0, 1.0);
-        packed[b + 14] = rayleigh;
-        packed[b + 15] = level.stiff_ratio[i].clamp(0.0, 1.0);
-        packed[b + 16] = aniso;
-        packed[b + 17] = tr_feat;
-        packed[b + 18] = iter_decay;
-        packed[b + 19] = lvl_frac;
-        packed[b + 20] = is_rl + 0.5 * is_rod;
-        packed[b + 21] = is_ra;
-        if mem_dim > 0
-            && let Some(mp) = mem_prev
-            && mp.len() == n * mem_dim
-        {
-            packed[b + GEODE_NODE_SCALARS..b + in_dim]
-                .copy_from_slice(&mp[i * mem_dim..(i + 1) * mem_dim]);
-        }
-    }
-    NodeInputBatch {
-        packed,
-        u_basis,
-        has_trunc,
-        g_hats,
-    }
 }

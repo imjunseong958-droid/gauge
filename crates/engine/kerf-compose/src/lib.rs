@@ -30,6 +30,7 @@ pub const GEODE_DEFAULT_FILENAMES: &[&str] = &[
     "geode.kmdl",
     "geode_pro.kmdl",
     "geode_core.kmdl",
+    "geode_spd_core.kmdl",
     "geode_nano.kmdl",
 ];
 
@@ -42,7 +43,7 @@ pub fn resolve_default_geode_kmdl_in(models_dir: &std::path::Path) -> Option<std
 }
 
 /// Locate an installed GEODE `.kmdl` capsule (`KERF_GEODE_KMDL`, or the first existing file in
-/// `~/.kerf/models/{geode,geode_pro,geode_core,geode_nano}.kmdl` via [`kerf_paths::user_dir`]).
+/// `~/.kerf/models/{geode,geode_pro,geode_core,geode_spd_core,geode_nano}.kmdl` via [`kerf_paths::user_dir`]).
 /// Returns `None` when explicitly disabled (`KERF_GEODE_KMDL=off`/`0`) or when no capsule file is
 /// present on disk.
 pub fn resolve_default_geode_kmdl() -> Option<std::path::PathBuf> {
@@ -733,6 +734,10 @@ mod geode_discovery_tests {
         let nano = dir.join("geode_nano.kmdl");
         std::fs::write(&nano, b"nano").unwrap();
         assert_eq!(resolve_default_geode_kmdl_in(&dir), Some(nano));
+
+        let spd_core = dir.join("geode_spd_core.kmdl");
+        std::fs::write(&spd_core, b"spd_core").unwrap();
+        assert_eq!(resolve_default_geode_kmdl_in(&dir), Some(spd_core));
 
         let core = dir.join("geode_core.kmdl");
         std::fs::write(&core, b"core").unwrap();

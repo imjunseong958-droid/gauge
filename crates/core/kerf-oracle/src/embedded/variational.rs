@@ -1,7 +1,7 @@
 //! Slot 1: Embedded per-iteration variational descent step ([`VariationalStepSlot`]),
 //! per-iteration [`GeometricFilter`] (Planar-DAT / IPC CCD), and [`GuardedVariationalDriver`].
 
-use super::{GeodeSheafGraph, SlotTelemetry, SlotTelemetrySnapshot};
+use super::{GeodeSgsReport, GeodeSheafGraph, SlotTelemetry, SlotTelemetrySnapshot};
 use crate::physics::{
     EnergyEvaluation, LbfgsPhysicsOptimizer, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer,
     SpdOperator, VariationalEnergy, VariationalState,
@@ -112,12 +112,25 @@ pub trait VariationalStepSlot: Send + Sync {
 
     /// Optionally build an exact global SPD preconditioner $P_\theta$ directly from a multiphysics
     /// [`GeodeSheafGraph`] and per-node residual force/torque vectors `g_phys` (for
-    /// `CoupledPhsWorld`, `WorldArena`, and `FractureWorld`).
+    /// `CoupledPhsWorld`, `WorldArena`, `FractureWorld`, `MpmSolver`, `CosseratRod`, and `FluidGrid`).
     fn build_spd_operator_from_graph(
         &self,
         _graph: &GeodeSheafGraph,
         _g_phys: &[[f32; 3]],
     ) -> Option<OracleResult<Box<dyn SpdOperator>>> {
+        None
+    }
+
+    /// Optionally apply Track 6 GENERIC conservative-flux subgrid-scale (SGS) turbulence closure
+    /// in-place on coarse 3D fluid brick velocities (`u_bricks`), preserving exact linear momentum
+    /// and discrete-time kinetic energy passivity. Returns `None` when the loaded slot has no SGS head.
+    fn apply_sgs_flux(
+        &self,
+        _u_bricks: &mut [[f32; 3]],
+        _edges: &[(u32, u32, [f32; 3], f32)],
+        _dt: f32,
+        _voxel_size: f32,
+    ) -> Option<GeodeSgsReport> {
         None
     }
 }
@@ -225,15 +238,13 @@ impl GuardedVariationalDriver {
                 0.0
             }
         };
-        let mut alpha = match &self.geometric_filter {
-            Some(filter) => clamp_unit(filter.filter_step(q, &mut scratch.dq_f64)),
-            None => 1.0,
-        };
+        let mut alpha = self.geometric_filter.as_deref().map_or(1.0, |filter| {
+            clamp_unit(filter.filter_step(q, &mut scratch.dq_f64))
+        });
         zero_pinned(&mut scratch.dq_f64);
         if alpha > 0.0 {
             alpha = alpha.min(clamp_unit(energy.max_feasible_step(q, &scratch.dq_f64)));
         }
-        let mut bt_eval = None;
         let mut bt = alpha;
         for _ in 0..24 {
             if !(bt > 1e-12 && bt.is_finite()) {
@@ -251,12 +262,11 @@ impl GuardedVariationalDriver {
                 && trial.residual_grad.len() == d
                 && (!cfg.require_monotone_descent || trial.energy <= current_energy)
             {
-                bt_eval = Some((bt, trial));
-                break;
+                return Some((bt, trial));
             }
             bt *= 0.5;
         }
-        bt_eval
+        None
     }
 }
 
@@ -721,12 +731,13 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                 };
                 if slot_ok {
                     for i in 0..d {
-                        scratch.dq_f64[i] = if state.inv_mass[i] > 0.0 {
+                        let v = if state.inv_mass[i] > 0.0 {
                             f64::from(scratch.dq_f32[i])
                         } else {
                             scratch.dq_f32[i] = 0.0;
                             0.0
                         };
+                        scratch.dq_f64[i] = v;
                     }
                     if let Some((bt, trial)) =
                         self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch)
@@ -740,12 +751,7 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
             }
 
             if !step_accepted {
-                let rem_state = VariationalState {
-                    q,
-                    q_tilde: state.q_tilde.clone(),
-                    inv_mass: state.inv_mass.clone(),
-                    dt: state.dt,
-                };
+                let rem_state = VariationalState { q, ..state.clone() };
                 let rem_cfg = OptimizeConfig {
                     max_iters: cfg.max_iters.saturating_sub(iters).max(1),
                     ..*cfg

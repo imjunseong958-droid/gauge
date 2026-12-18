@@ -491,8 +491,18 @@ impl FractureWorld {
         e
     }
 
-    /// Advance the fracture world by one deterministic fixed step (`config.step_flicks`).
+    /// Advance the fracture world by one deterministic fixed step (`config.step_flicks`), using
+    /// the process-wide [`kerf_oracle::global_oracle_registry`] to accelerate static structural
+    /// equilibrium via GEODE SPD-PCG whenever a `.kmdl` capsule is installed (with automatic
+    /// zero-model 6×6 Block-Jacobi fallback).
     pub fn step(&mut self) {
+        let reg = kerf_oracle::global_oracle_registry();
+        self.step_with_oracle(&reg);
+    }
+
+    /// Advance the fracture world by one deterministic fixed step against an explicit
+    /// [`kerf_oracle::OracleRegistry`].
+    pub fn step_with_oracle(&mut self, oracle_reg: &kerf_oracle::OracleRegistry) {
         self.sync_internal_buffers();
         let dt = self.config.step_flicks as f64 / FLICKS_PER_SECOND as f64;
         if !(dt.is_finite() && dt > 0.0) {
@@ -501,7 +511,20 @@ impl FractureWorld {
 
         // 0. Static structural equilibrium pass for grounded intact clusters (only when dirty).
         if self.config.enable_static_equilibrium && self.equilibrium_dirty {
-            self.solve_static_equilibrium();
+            if let Some(slot) = oracle_reg
+                .embedded
+                .variational_step
+                .as_deref()
+                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
+            {
+                let builder = |graph: &kerf_oracle::GeodeSheafGraph, g_phys: &[[f32; 3]]| {
+                    slot.build_spd_operator_from_graph(graph, g_phys)
+                        .and_then(Result::ok)
+                };
+                self.solve_static_equilibrium_with_preconditioner(Some(&builder));
+            } else {
+                self.solve_static_equilibrium();
+            }
         }
 
         let lin_damp = (-self.config.linear_damping.max(0.0) * dt).exp();
@@ -1131,5 +1154,30 @@ mod tests {
             rep_geode.max_stress_ratio,
             rep_default.max_stress_ratio
         );
+    }
+
+    #[test]
+    fn fracture_world_step_with_oracle_uses_geode_equilibrium_and_holds_bracket() {
+        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, OracleRegistry};
+        use std::sync::Arc;
+
+        let (_, stress) = bracket(6, 1.0);
+        let dt = DEFAULT_STEP_FLICKS as f64 / FLICKS_PER_SECOND as f64;
+        let (mut world, _) = bracket(6, 2.0 * stress * dt);
+        let mut reg = OracleRegistry::zero_model();
+        let cap =
+            build_geode_capsule("kerf.fracture.step_geode", GeodeHyper::nano(), true, 61).unwrap();
+        reg.embedded.variational_step =
+            Some(Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap()));
+
+        let bonds_before = world.intact_bond_count();
+        for _ in 0..8 {
+            world.step_with_oracle(&reg);
+        }
+        assert_eq!(world.intact_bond_count(), bonds_before);
+        assert!(world
+            .pieces
+            .iter()
+            .all(|p| p.pose.trans.iter().all(|v| v.is_finite())));
     }
 }

@@ -392,6 +392,17 @@ impl kerf_oracle::VariationalStepSlot for GpuAcceleratedGeodeSlot {
                 .map(|op| Box::new(op) as Box<dyn kerf_oracle::SpdOperator>),
         )
     }
+
+    fn apply_sgs_flux(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        dt: f32,
+        voxel_size: f32,
+    ) -> Option<kerf_oracle::GeodeSgsReport> {
+        self.cpu_fallback
+            .apply_sgs_flux(u_bricks, edges, dt, voxel_size)
+    }
 }
 
 /// Load and SHA-256-verify a pure-data `.kmdl` capsule from disk (100% zero-Python).
@@ -658,6 +669,8 @@ mod tests {
                 strain: 0.0,
                 edge_kind: kerf_oracle::GEODE_EDGE_COUPLING,
             }],
+            node_pos: None,
+            nullspace_zero_mean: None,
         };
         let g_zero = [[0.0f32; 3]; 2];
         let g_op = slot

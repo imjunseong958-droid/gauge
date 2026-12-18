@@ -16,23 +16,21 @@ use kerf_oracle::{
 
 use super::{ArenaEventKind, BodyKind, NodeKind, WorldArena};
 
-/// Canonical 3-domain physics operator partition over [`WorldArena`].
+/// Canonical 2-domain physics operator partition over [`WorldArena`].
 ///
-/// Reflects Kerf's actual mathematical operator & Plane 1 slot boundaries:
-/// - [`Self::DirectAnalytical`]: exact $O(1)$/$O(n)$ closed-form or explicit analytical dynamics
-///   where a neural preconditioner adds no mathematical value (Featherstone ABA internal joints,
-///   non-contact free-flight rigid bodies, static/kinematic obstacles, explicit MPM/sim particles,
-///   and 6×6 Block-Jacobi fracture equilibrium).
-/// - [`Self::GeodeGraph`]: Plane 1 Slot 1 sparse Lagrangian sheaf / variational SPD problems
-///   accelerated by GEODE `.kmdl` with deterministic L-BFGS / CG fallback (DEC cloth, Cosserat
-///   rods, Dirac coupling ports, plus any body promoted via active contact/coupling).
-/// - [`Self::EulerianGrid`]: Plane 1 Slots 2 & 3 structured 3D MAC / SparseBrickPool grid
-///   operators (3D Fluid MGPCG preconditioner + conservative SGS closure).
+/// Splits every physical degree of freedom cleanly with zero overlap:
+/// - [`Self::ZeroModel`]: exact $O(1)$/$O(n)$ closed-form or explicit analytical dynamics where a
+///   learned preconditioner adds no mathematical value (Featherstone ABA internal robot trees,
+///   free-flight non-contact SE(3) rigid bodies, static/kinematic obstacles, and explicit APIC-MPM
+///   particles).
+/// - [`Self::Geode`]: unified GEODE 2.0 Graded Hodge-Sheaf & GENERIC Flux Neural Operator covering
+///   every coupled, ill-conditioned, or multi-scale subsystem (DEC cloth, 1D Cosserat rods,
+///   contacting/coupled dynamic rigid bodies & fracture clusters, Coupled PHS Dirac ports,
+///   implicit iMPM, and Grade-0 coarse-brick 3D fluid/FSI/SGS grids).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArenaSolverDomain {
-    DirectAnalytical,
-    GeodeGraph,
-    EulerianGrid,
+    ZeroModel,
+    Geode,
 }
 
 /// Role of a node inside a GEODE Sheaf graph produced by [`WorldArena::to_geode_active_graph`].
@@ -47,24 +45,23 @@ pub enum GeodeNodeRole {
     ContactBoundary,
 }
 
-/// Inspectable per-domain entity and node counts for a [`WorldArena`] snapshot.
+/// Inspectable 2-domain entity and node counts for a [`WorldArena`] snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ArenaDispatchSummary {
-    pub direct_analytical_bodies: usize,
-    pub geode_interface_bodies: usize,
+    pub zero_model_bodies: usize,
+    pub geode_bodies: usize,
     pub articulation_aba_only_links: usize,
     pub articulation_contact_boundaries: usize,
-    pub direct_analytical_nodes: usize,
-    pub geode_variational_nodes: usize,
-    pub eulerian_grid_active: bool,
+    pub zero_model_nodes: usize,
+    pub geode_nodes: usize,
+    pub geode_fluid_grid_active: bool,
     pub active_contact_events: usize,
 }
 
 /// Compact active-domain index map produced by [`WorldArena::to_geode_active_graph`].
 ///
-/// Entries are `None` for entities owned exclusively by [`ArenaSolverDomain::DirectAnalytical`]
-/// or [`ArenaSolverDomain::EulerianGrid`] (e.g. idle Featherstone ABA links, free-flight
-/// non-contact rigids, and MPM/sim particles).
+/// Entries are `None` for entities owned exclusively by [`ArenaSolverDomain::ZeroModel`]
+/// (e.g. idle Featherstone ABA links, free-flight non-contact rigids, and explicit MPM particles).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorldArenaActiveGeodeMap {
     pub body_lin_node: Vec<Option<u32>>,
@@ -206,48 +203,42 @@ impl WorldArena {
         set
     }
 
-    /// Classify `BodySoA[body_idx]` into its canonical [`ArenaSolverDomain`].
-    ///
-    /// - Free-flight `Rigid`, idle `ArticulationLink`, non-contact `KinematicSolid`, and
-    ///   non-contact `FractureShard` stay in [`ArenaSolverDomain::DirectAnalytical`].
-    /// - Any body participating in an active contact event or explicit coupling port is promoted
-    ///   into [`ArenaSolverDomain::GeodeGraph`] (with role [`GeodeNodeRole::DynamicDof`] for
-    ///   dynamic rigids/shards or [`GeodeNodeRole::ContactBoundary`] for ABA links and kinematics).
+    /// Classify `BodySoA[body_idx]` into its canonical 2-domain [`ArenaSolverDomain`].
     pub fn body_solver_domain(
         &self,
         body_idx: usize,
         in_contact_or_coupling: bool,
     ) -> ArenaSolverDomain {
         if !in_contact_or_coupling || body_idx >= self.bodies.flags_owner.len() {
-            return ArenaSolverDomain::DirectAnalytical;
+            return ArenaSolverDomain::ZeroModel;
         }
-        ArenaSolverDomain::GeodeGraph
+        ArenaSolverDomain::Geode
     }
 
-    /// Classify `NodeSoA[node_idx]` into its canonical [`ArenaSolverDomain`].
+    /// Classify `NodeSoA[node_idx]` into its canonical 2-domain [`ArenaSolverDomain`].
     pub fn node_solver_domain(&self, node_idx: usize) -> ArenaSolverDomain {
         let Some(ko) = self.nodes.kind_owner.get(node_idx) else {
-            return ArenaSolverDomain::DirectAnalytical;
+            return ArenaSolverDomain::ZeroModel;
         };
         if ko[0] == NodeKind::ClothVertex as u32 || ko[0] == NodeKind::CosseratRodNode as u32 {
-            ArenaSolverDomain::GeodeGraph
+            ArenaSolverDomain::Geode
         } else {
-            // MPM particles and general sim particles stay on G2P2G analytical / GPU continuum lanes.
-            ArenaSolverDomain::DirectAnalytical
+            ArenaSolverDomain::ZeroModel
         }
     }
 
-    /// Canonical domain for this arena's Eulerian grid buffer (`GridBrickPool`).
+    /// Canonical domain for this arena's coarse-brick fluid/thermal/acoustic grid (`GridBrickPool`):
+    /// unified into [`ArenaSolverDomain::Geode`] via GEODE 2.0 Grade-0 coarse bricks & GENERIC SGS.
     pub const fn grid_solver_domain(&self) -> ArenaSolverDomain {
-        ArenaSolverDomain::EulerianGrid
+        ArenaSolverDomain::Geode
     }
 
     /// Summarize how all bodies, nodes, grids, and contact events in this [`WorldArena`] partition
-    /// across the 3 canonical solver domains.
+    /// across the 2 canonical solver domains (`ZeroModel` vs `Geode`).
     pub fn dispatch_summary(&self) -> ArenaDispatchSummary {
         let active_contacts = self.active_contact_entities();
         let mut s = ArenaDispatchSummary {
-            eulerian_grid_active: self.grid.dims != [0; 3] || self.grid.active_bricks > 0,
+            geode_fluid_grid_active: self.grid.dims != [0; 3] || self.grid.active_bricks > 0,
             active_contact_events: self
                 .obs_out
                 .events
@@ -269,14 +260,14 @@ impl WorldArena {
             let in_contact = active_contacts.contains(&fo[1]);
             let is_art = fo[0] == BodyKind::ArticulationLink as u32;
             match self.body_solver_domain(b, in_contact) {
-                ArenaSolverDomain::DirectAnalytical | ArenaSolverDomain::EulerianGrid => {
-                    s.direct_analytical_bodies += 1;
+                ArenaSolverDomain::ZeroModel => {
+                    s.zero_model_bodies += 1;
                     if is_art {
                         s.articulation_aba_only_links += 1;
                     }
                 }
-                ArenaSolverDomain::GeodeGraph => {
-                    s.geode_interface_bodies += 1;
+                ArenaSolverDomain::Geode => {
+                    s.geode_bodies += 1;
                     if is_art {
                         s.articulation_contact_boundaries += 1;
                     }
@@ -285,21 +276,50 @@ impl WorldArena {
         }
         for i in 0..self.nodes.len() {
             match self.node_solver_domain(i) {
-                ArenaSolverDomain::GeodeGraph => s.geode_variational_nodes += 1,
-                ArenaSolverDomain::DirectAnalytical | ArenaSolverDomain::EulerianGrid => {
-                    s.direct_analytical_nodes += 1;
-                }
+                ArenaSolverDomain::Geode => s.geode_nodes += 1,
+                ArenaSolverDomain::ZeroModel => s.zero_model_nodes += 1,
             }
         }
         s
     }
 
-    /// Project only active [`ArenaSolverDomain::GeodeGraph`] entities (intrinsic cloth/rod nodes
+    /// Build a live SPD preconditioner directly over the active [`ArenaSolverDomain::Geode`]
+    /// multiphysics Sheaf graph (`to_geode_active_graph`) whenever a non-ZeroModel GEODE capsule
+    /// is installed in `oracle_reg`.
+    pub fn build_geode_active_operator(
+        &self,
+        extra_edges: &[GeodeSheafEdge],
+        g_phys: &[[f32; 3]],
+        oracle_reg: &kerf_oracle::OracleRegistry,
+    ) -> Option<
+        kerf_oracle::OracleResult<(Box<dyn kerf_oracle::SpdOperator>, WorldArenaActiveGeodeMap)>,
+    > {
+        let slot = oracle_reg
+            .embedded
+            .variational_step
+            .as_deref()
+            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)?;
+        let (graph, map) = self.to_geode_active_graph(extra_edges);
+        if graph.num_nodes == 0 {
+            return None;
+        }
+        let g_slice: Vec<[f32; 3]> = if g_phys.len() == graph.num_nodes {
+            g_phys.to_vec()
+        } else {
+            vec![[0.0; 3]; graph.num_nodes]
+        };
+        Some(
+            slot.build_spd_operator_from_graph(&graph, &g_slice)?
+                .map(|op| (op, map)),
+        )
+    }
+
+    /// Project only active [`ArenaSolverDomain::Geode`] entities (intrinsic cloth/rod nodes
     /// plus bodies promoted via active contact events or `extra_edges`) into a compact
     /// [`GeodeSheafGraph`].
     ///
-    /// [`ArenaSolverDomain::DirectAnalytical`] entities (idle Featherstone ABA robot links,
-    /// free-flight non-contact rigids, non-contact kinematics, and MPM/sim particles) are omitted
+    /// [`ArenaSolverDomain::ZeroModel`] entities (idle Featherstone ABA robot links, free-flight
+    /// non-contact rigids, non-contact kinematics, and explicit MPM particles) are omitted
     /// completely. Contacting `ArticulationLink`s enter with [`GeodeNodeRole::ContactBoundary`]
     /// (`free_mask = false`) so Featherstone ABA retains joint-constraint authority.
     pub fn to_geode_active_graph(
@@ -334,20 +354,27 @@ impl WorldArena {
         let mut fiber_kind = Vec::new();
         let mut free_mask = Vec::new();
         let mut d_mass = Vec::new();
+        let mut node_pos = Vec::new();
 
         for b in 0..nb {
             let fo = self.bodies.flags_owner[b];
             let in_cc = active_contacts.contains(&fo[1]) || coupled_bodies[b];
-            if self.body_solver_domain(b, in_cc) != ArenaSolverDomain::GeodeGraph {
+            if self.body_solver_domain(b, in_cc) != ArenaSolverDomain::Geode {
                 continue;
             }
             let is_art = fo[0] == BodyKind::ArticulationLink as u32;
             let is_kin = fo[0] == BodyKind::KinematicSolid as u32;
+            let pos = [
+                self.bodies.pos_inv_mass[b][0],
+                self.bodies.pos_inv_mass[b][1],
+                self.bodies.pos_inv_mass[b][2],
+            ];
             let inv_m = self.bodies.pos_inv_mass[b][3];
             let body_dynamic = !is_art && !is_kin && inv_m.is_finite() && inv_m > 0.0;
 
             body_lin_node[b] = Some(fiber_kind.len() as u32);
             fiber_kind.push(GEODE_FIBER_RIGID_LINEAR);
+            node_pos.push(pos);
             if body_dynamic {
                 node_roles.push(GeodeNodeRole::DynamicDof);
                 free_mask.push(true);
@@ -361,6 +388,7 @@ impl WorldArena {
             if body_dynamic {
                 body_ang_node[b] = Some(fiber_kind.len() as u32);
                 fiber_kind.push(GEODE_FIBER_RIGID_ANGULAR);
+                node_pos.push(pos);
                 let inv_i = self.bodies.inv_inertia_shape[b];
                 let (ang_free, iw_block) = world_inertia_mass_block(
                     self.bodies.rot_quat[b],
@@ -379,7 +407,7 @@ impl WorldArena {
         }
 
         for i in 0..nn {
-            if self.node_solver_domain(i) != ArenaSolverDomain::GeodeGraph {
+            if self.node_solver_domain(i) != ArenaSolverDomain::Geode {
                 continue;
             }
             sim_node[i] = Some(fiber_kind.len() as u32);
@@ -389,6 +417,11 @@ impl WorldArena {
             } else {
                 GEODE_FIBER_DEFORMABLE
             });
+            node_pos.push([
+                self.nodes.pos_mass[i][0],
+                self.nodes.pos_mass[i][1],
+                self.nodes.pos_mass[i][2],
+            ]);
             let m = self.nodes.pos_mass[i][3];
             if m.is_finite() && m > 0.0 {
                 node_roles.push(GeodeNodeRole::DynamicDof);
@@ -461,7 +494,7 @@ impl WorldArena {
         }
         self.push_contact_event_edges(dt, &entity_to_body, &|b| body_lin_node[b], &mut raw_edges);
 
-        let graph = finalize_sheaf_graph(fiber_kind, free_mask, d_mass, raw_edges);
+        let graph = finalize_sheaf_graph(fiber_kind, free_mask, d_mass, node_pos, raw_edges);
         (
             graph,
             WorldArenaActiveGeodeMap {
@@ -568,11 +601,13 @@ impl WorldArena {
         let mut fiber_kind = Vec::with_capacity(num_nodes);
         let mut free_mask = Vec::with_capacity(num_nodes);
         let mut d_mass = Vec::with_capacity(num_nodes);
+        let mut node_pos = Vec::with_capacity(num_nodes);
 
         // 1. BodySoA linear DOFs (`0..nb`). Articulation links stay pinned (ABA-owned boundary).
         for (b, pos_im) in self.bodies.pos_inv_mass.iter().enumerate() {
             body_lin_node.push(b as u32);
             fiber_kind.push(GEODE_FIBER_RIGID_LINEAR);
+            node_pos.push([pos_im[0], pos_im[1], pos_im[2]]);
             let is_art = self.bodies.flags_owner[b][0] == BodyKind::ArticulationLink as u32;
             let inv_m = pos_im[3];
             if !is_art && inv_m.is_finite() && inv_m > 0.0 {
@@ -588,8 +623,10 @@ impl WorldArena {
         for b in 0..nb {
             body_ang_node.push((nb + b) as u32);
             fiber_kind.push(GEODE_FIBER_RIGID_ANGULAR);
+            let pos_im = self.bodies.pos_inv_mass[b];
+            node_pos.push([pos_im[0], pos_im[1], pos_im[2]]);
             let is_art = self.bodies.flags_owner[b][0] == BodyKind::ArticulationLink as u32;
-            let inv_m = self.bodies.pos_inv_mass[b][3];
+            let inv_m = pos_im[3];
             let body_dynamic = !is_art && inv_m.is_finite() && inv_m > 0.0;
             let inv_i = self.bodies.inv_inertia_shape[b];
             let (ang_free, iw_block) = world_inertia_mass_block(
@@ -602,7 +639,7 @@ impl WorldArena {
             d_mass.push(iw_block);
         }
 
-        // 3. NodeSoA continuum & rod nodes (`2*nb..2*nb+nn`). MPM/Sim particles stay analytical.
+        // 3. NodeSoA continuum & rod nodes (`2*nb..2*nb+nn`). Explicit MPM/Sim particles stay ZeroModel.
         for i in 0..nn {
             sim_node.push((nb * 2 + i) as u32);
             let kind_raw = self.nodes.kind_owner[i][0];
@@ -612,8 +649,10 @@ impl WorldArena {
                 GEODE_FIBER_DEFORMABLE
             };
             fiber_kind.push(fk);
-            let m = self.nodes.pos_mass[i][3];
-            let is_geode_node = self.node_solver_domain(i) == ArenaSolverDomain::GeodeGraph;
+            let pm = self.nodes.pos_mass[i];
+            node_pos.push([pm[0], pm[1], pm[2]]);
+            let m = pm[3];
+            let is_geode_node = self.node_solver_domain(i) == ArenaSolverDomain::Geode;
             if is_geode_node && m.is_finite() && m > 0.0 {
                 free_mask.push(true);
                 d_mass.push(mat3_diag(m * inv_dt2));
@@ -676,7 +715,7 @@ impl WorldArena {
             &mut raw_edges,
         );
 
-        let graph = finalize_sheaf_graph(fiber_kind, free_mask, d_mass, raw_edges);
+        let graph = finalize_sheaf_graph(fiber_kind, free_mask, d_mass, node_pos, raw_edges);
         let map = WorldArenaGeodeMap {
             body_lin_node,
             body_ang_node,
@@ -690,6 +729,7 @@ fn finalize_sheaf_graph(
     fiber_kind: Vec<u8>,
     free_mask: Vec<bool>,
     d_mass: Vec<[f32; 9]>,
+    node_pos: Vec<[f32; 3]>,
     mut raw_edges: Vec<GeodeSheafEdge>,
 ) -> GeodeSheafGraph {
     let num_nodes = fiber_kind.len();
@@ -785,6 +825,8 @@ fn finalize_sheaf_graph(
         d_mass: Some(d_mass),
         stiff_ratio,
         edges,
+        node_pos: Some(node_pos),
+        nullspace_zero_mean: None,
     }
 }
 
@@ -1111,14 +1153,14 @@ mod tests {
         arena.refresh_header(1.0 / 60.0, [0.0, -9.81, 0.0], 1, 0.016);
 
         let summary = arena.dispatch_summary();
-        assert_eq!(summary.direct_analytical_bodies, 2); // free rigid 0 + idle ABA link 2
-        assert_eq!(summary.geode_interface_bodies, 2); // contacting rigid 1 + contacting ABA link 3
+        assert_eq!(summary.zero_model_bodies, 2); // free rigid 0 + idle ABA link 2
+        assert_eq!(summary.geode_bodies, 2); // contacting rigid 1 + contacting ABA link 3
         assert_eq!(summary.articulation_aba_only_links, 1);
         assert_eq!(summary.articulation_contact_boundaries, 1);
-        assert_eq!(summary.geode_variational_nodes, 2); // 2 cloth verts
-        assert_eq!(summary.direct_analytical_nodes, 5); // 5 MPM particles
+        assert_eq!(summary.geode_nodes, 2); // 2 cloth verts
+        assert_eq!(summary.zero_model_nodes, 5); // 5 MPM particles
         assert_eq!(summary.active_contact_events, 1);
-        assert_eq!(arena.grid_solver_domain(), ArenaSolverDomain::EulerianGrid);
+        assert_eq!(arena.grid_solver_domain(), ArenaSolverDomain::Geode);
 
         let base_sim = (arena.bodies.len() * 2) as u32;
         let cloth_edge = GeodeSheafEdge {
@@ -1163,6 +1205,36 @@ mod tests {
                 .iter()
                 .any(|e| e.edge_kind == GEODE_EDGE_CONTACT),
             "ArticulationContact edge must survive active projection"
+        );
+
+        let mut reg = kerf_oracle::OracleRegistry::zero_model();
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.arena.active_geode",
+            kerf_oracle::GeodeHyper::nano(),
+            true,
+            103,
+        )
+        .unwrap();
+        reg.embedded.variational_step = Some(std::sync::Arc::new(
+            kerf_oracle::CapsuleGeodeSlot::new(std::sync::Arc::new(cap)).unwrap(),
+        ));
+        let g_phys: Vec<[f32; 3]> = (0..active_graph.num_nodes)
+            .map(|i| [(i as f32 + 1.0) * 0.25, -0.5, 0.1])
+            .collect();
+        let (op, built_map) = arena
+            .build_geode_active_operator(&[cloth_edge], &g_phys, &reg)
+            .expect("build_geode_active_operator must return live SPD operator")
+            .unwrap();
+        assert_eq!(built_map.node_roles.len(), active_graph.num_nodes);
+        let v: Vec<f64> = (0..active_graph.num_nodes * 3)
+            .map(|i| ((i as f64) * 0.7).sin())
+            .collect();
+        let mut mv = vec![0.0f64; v.len()];
+        op.apply_spd(&v, &mut mv).unwrap();
+        let quad: f64 = v.iter().zip(&mv).map(|(a, b)| a * b).sum();
+        assert!(
+            quad > 0.0 && quad.is_finite(),
+            "active operator must be SPD: {quad}"
         );
     }
 }

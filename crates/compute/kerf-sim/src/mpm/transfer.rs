@@ -158,3 +158,97 @@ impl Bands {
         });
     }
 }
+
+/// Build a Grade-1 deformable [`kerf_oracle::GeodeSheafGraph`] over active MPM grid nodes for
+/// matrix-free Implicit CG (`iMPM`) SPD preconditioning.
+pub(super) fn build_impm_geode_graph(
+    dims: [usize; 3],
+    dx: f64,
+    active_nodes: &[usize],
+    grid_mass: &[f64],
+    avg_mod: f32,
+    rhs: &[[f64; 3]],
+) -> (kerf_oracle::GeodeSheafGraph, Vec<[f32; 3]>) {
+    let [nx, ny, nz] = dims;
+    let n_act = active_nodes.len();
+    let stride_y = nx;
+    let stride_z = nx * ny;
+    let mut cell_to_act = vec![u32::MAX; nx * ny * nz];
+    let mut node_pos = Vec::with_capacity(n_act);
+    let mut d_mass = Vec::with_capacity(n_act);
+    for (k, &idx) in active_nodes.iter().enumerate() {
+        cell_to_act[idx] = k as u32;
+        let iz = idx / stride_z;
+        let rem = idx - iz * stride_z;
+        let iy = rem / stride_y;
+        let ix = rem - iy * stride_y;
+        node_pos.push([
+            (ix as f64 * dx) as f32,
+            (iy as f64 * dx) as f32,
+            (iz as f64 * dx) as f32,
+        ]);
+        let m = grid_mass[idx].max(1e-12) as f32;
+        d_mass.push([m, 0.0, 0.0, 0.0, m, 0.0, 0.0, 0.0, m]);
+    }
+    let mut edges = Vec::with_capacity(n_act * 3);
+    let mut d_stiff = vec![0.0f32; n_act];
+    for (k, &idx) in active_nodes.iter().enumerate() {
+        let iz = idx / stride_z;
+        let rem = idx - iz * stride_z;
+        let iy = rem / stride_y;
+        let ix = rem - iy * stride_y;
+        for (cond, n_idx, dir) in [
+            (ix + 1 < nx, idx + 1, [1.0f32, 0.0, 0.0]),
+            (iy + 1 < ny, idx + stride_y, [0.0, 1.0, 0.0]),
+            (iz + 1 < nz, idx + stride_z, [0.0, 0.0, 1.0]),
+        ] {
+            if cond {
+                let nb = cell_to_act[n_idx];
+                if nb != u32::MAX {
+                    let (u, v) = if (k as u32) < nb {
+                        (k as u32, nb)
+                    } else {
+                        (nb, k as u32)
+                    };
+                    edges.push(kerf_oracle::GeodeSheafEdge {
+                        src: u,
+                        dst: v,
+                        stiffness: avg_mod,
+                        rest_len: dx as f32,
+                        edge_dir: dir,
+                        strain: 0.0,
+                        edge_kind: kerf_oracle::GEODE_EDGE_ELASTIC,
+                    });
+                    d_stiff[u as usize] += avg_mod;
+                    d_stiff[v as usize] += avg_mod;
+                }
+            }
+        }
+    }
+    edges.sort_by_key(|e| (e.src, e.dst));
+    let mut d_phys = Vec::with_capacity(n_act);
+    let mut stiff_ratio = Vec::with_capacity(n_act);
+    for k in 0..n_act {
+        let p = (d_mass[k][0] + d_stiff[k]).max(1e-12);
+        d_phys.push([p, 0.0, 0.0, 0.0, p, 0.0, 0.0, 0.0, p]);
+        stiff_ratio.push((d_stiff[k] / p).clamp(0.0, 1.0));
+    }
+    let g_phys = rhs
+        .iter()
+        .map(|r| [-r[0] as f32, -r[1] as f32, -r[2] as f32])
+        .collect();
+    (
+        kerf_oracle::GeodeSheafGraph {
+            num_nodes: n_act,
+            fiber_kind: vec![kerf_oracle::GEODE_FIBER_DEFORMABLE; n_act],
+            free_mask: vec![true; n_act],
+            d_phys,
+            d_mass: Some(d_mass),
+            stiff_ratio,
+            edges,
+            node_pos: Some(node_pos),
+            nullspace_zero_mean: None,
+        },
+        g_phys,
+    )
+}

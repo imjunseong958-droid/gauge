@@ -213,11 +213,224 @@ impl CosseratRod {
         self.rest_lengths.iter().sum()
     }
 
-    /// Advance the Cosserat rod by `dt > 0` with zero heap allocations.
-    pub fn step(&mut self, dt: f64, colliders: &[Collider]) {
-        if !(dt.is_finite() && dt > 0.0) || self.positions.len() < 2 {
-            return;
+    /// Build a multiphysics [`kerf_oracle::GeodeSheafGraph`] and incremental-potential gradient
+    /// over this Cosserat rod (`n` centerline deformable nodes + `n_seg` Cosserat frame nodes).
+    pub fn to_geode_graph(
+        &self,
+        dt: f64,
+        pred_pos: &[[f64; 3]],
+        pred_rot: &[Quat],
+    ) -> (kerf_oracle::GeodeSheafGraph, Vec<[f32; 3]>) {
+        let n = self.positions.len();
+        let n_seg = self.orientations.len();
+        let total = n + n_seg;
+        let inv_dt2 = (1.0 / (dt * dt).max(1e-12)) as f32;
+        let eye = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let mut fiber_kind = Vec::with_capacity(total);
+        let mut free_mask = Vec::with_capacity(total);
+        let mut d_mass = Vec::with_capacity(total);
+        let mut node_pos = Vec::with_capacity(total);
+        let mut g_phys = vec![[0.0f32; 3]; total];
+        for i in 0..n {
+            fiber_kind.push(kerf_oracle::GEODE_FIBER_DEFORMABLE);
+            let w = self.inv_masses[i];
+            let free = w > 0.0;
+            free_mask.push(free);
+            let m = if free { inv_dt2 / (w as f32) } else { 1.0 };
+            d_mass.push([m, 0.0, 0.0, 0.0, m, 0.0, 0.0, 0.0, m]);
+            node_pos.push([
+                self.positions[i][0] as f32,
+                self.positions[i][1] as f32,
+                self.positions[i][2] as f32,
+            ]);
+            if free {
+                let d = sub3(self.positions[i], pred_pos[i]);
+                g_phys[i] = [m * d[0] as f32, m * d[1] as f32, m * d[2] as f32];
+            }
         }
+        for e in 0..n_seg {
+            fiber_kind.push(kerf_oracle::GEODE_FIBER_COSSERAT_ROD);
+            let wq = self.inv_inertias[e];
+            let free = wq > 0.0;
+            free_mask.push(free);
+            let j = if free { inv_dt2 / (wq as f32) } else { 1.0 };
+            d_mass.push([j, 0.0, 0.0, 0.0, j, 0.0, 0.0, 0.0, j]);
+            let mid = mul3(add3(self.positions[e], self.positions[e + 1]), 0.5);
+            node_pos.push([mid[0] as f32, mid[1] as f32, mid[2] as f32]);
+            if free {
+                let d_rot = (pred_rot[e].inverse() * self.orientations[e]).log();
+                g_phys[n + e] = [
+                    j * d_rot[0] as f32,
+                    j * d_rot[1] as f32,
+                    j * d_rot[2] as f32,
+                ];
+            }
+        }
+        let mut edges = Vec::with_capacity(n_seg * 4);
+        let mut d_stiff = vec![0.0f32; total];
+        for e in 0..n_seg {
+            let len = self.rest_lengths[e].max(1e-5);
+            let k_s = (1.0 / (self.config.stretch_compliance.max(1e-8) * len)) as f32;
+            let p_diff = sub3(self.positions[e + 1], self.positions[e]);
+            let d3 = self.orientations[e].rotate_vec([0.0, 0.0, 1.0]);
+            let c = sub3(mul3(p_diff, 1.0 / len), d3);
+            let f_s = mul3(c, f64::from(k_s) / len);
+            if free_mask[e] {
+                for a in 0..3 {
+                    g_phys[e][a] -= f_s[a] as f32;
+                }
+            }
+            if free_mask[e + 1] {
+                for a in 0..3 {
+                    g_phys[e + 1][a] += f_s[a] as f32;
+                }
+            }
+            if free_mask[n + e] {
+                let tau_s = mul3(cross3(d3, c), -f64::from(k_s));
+                for a in 0..3 {
+                    g_phys[n + e][a] += tau_s[a] as f32;
+                }
+            }
+            let dir = normalize_or(p_diff, [0.0, 0.0, 1.0]);
+            let dir32 = [dir[0] as f32, dir[1] as f32, dir[2] as f32];
+            edges.push(kerf_oracle::GeodeSheafEdge {
+                src: e as u32,
+                dst: (e + 1) as u32,
+                stiffness: k_s / (len as f32),
+                rest_len: len as f32,
+                edge_dir: dir32,
+                strain: ((len3(p_diff) - len) / len).clamp(-5.0, 5.0) as f32,
+                edge_kind: kerf_oracle::GEODE_EDGE_ELASTIC,
+            });
+            d_stiff[e] += k_s / (len as f32);
+            d_stiff[e + 1] += k_s / (len as f32);
+            for end in [e, e + 1] {
+                edges.push(kerf_oracle::GeodeSheafEdge {
+                    src: end as u32,
+                    dst: (n + e) as u32,
+                    stiffness: k_s,
+                    rest_len: (0.5 * len) as f32,
+                    edge_dir: dir32,
+                    strain: 0.0,
+                    edge_kind: kerf_oracle::GEODE_EDGE_COUPLING,
+                });
+                d_stiff[end] += k_s;
+                d_stiff[n + e] += k_s;
+            }
+        }
+        for e in 0..n_seg.saturating_sub(1) {
+            let l_bar = 0.5 * (self.rest_lengths[e] + self.rest_lengths[e + 1]);
+            let k_b = (1.0 / (self.config.bend_compliance.max(1e-8) * l_bar)) as f32;
+            let theta = (self.orientations[e].inverse() * self.orientations[e + 1]).log();
+            let err = sub3(theta, mul3(self.rest_darboux[e], l_bar));
+            if free_mask[n + e] {
+                for a in 0..3 {
+                    g_phys[n + e][a] -= k_b * err[a] as f32;
+                }
+            }
+            if free_mask[n + e + 1] {
+                for a in 0..3 {
+                    g_phys[n + e + 1][a] += k_b * err[a] as f32;
+                }
+            }
+            edges.push(kerf_oracle::GeodeSheafEdge {
+                src: (n + e) as u32,
+                dst: (n + e + 1) as u32,
+                stiffness: k_b,
+                rest_len: l_bar as f32,
+                edge_dir: [0.0, 0.0, 1.0],
+                strain: 0.0,
+                edge_kind: kerf_oracle::GEODE_EDGE_BENDING,
+            });
+            d_stiff[n + e] += k_b;
+            d_stiff[n + e + 1] += k_b;
+        }
+        edges.sort_by_key(|e| (e.src, e.dst));
+        let mut d_phys = vec![eye; total];
+        let mut stiff_ratio = vec![0.0f32; total];
+        for i in 0..total {
+            if free_mask[i] {
+                let p = (d_mass[i][0] + d_stiff[i]).max(1e-12);
+                d_phys[i] = [p, 0.0, 0.0, 0.0, p, 0.0, 0.0, 0.0, p];
+                stiff_ratio[i] = (d_stiff[i] / p).clamp(0.0, 1.0);
+            }
+        }
+        (
+            kerf_oracle::GeodeSheafGraph {
+                num_nodes: total,
+                fiber_kind,
+                free_mask,
+                d_phys,
+                d_mass: Some(d_mass),
+                stiff_ratio,
+                edges,
+                node_pos: Some(node_pos),
+                nullspace_zero_mean: None,
+            },
+            g_phys,
+        )
+    }
+
+    fn incremental_potential(&self, dt: f64, pred_pos: &[[f64; 3]], pred_rot: &[Quat]) -> f64 {
+        let inv_dt2 = 1.0 / (dt * dt).max(1e-12);
+        let mut energy = 0.0;
+        for i in 0..self.positions.len() {
+            if self.inv_masses[i] > 0.0 {
+                let d = sub3(self.positions[i], pred_pos[i]);
+                energy += 0.5 * (inv_dt2 / self.inv_masses[i]) * dot3(d, d);
+            }
+        }
+        for e in 0..self.orientations.len() {
+            if self.inv_inertias[e] > 0.0 {
+                let d = (pred_rot[e].inverse() * self.orientations[e]).log();
+                energy += 0.5 * (inv_dt2 / self.inv_inertias[e]) * dot3(d, d);
+            }
+            let len = self.rest_lengths[e].max(1e-5);
+            let k_s = 1.0 / (self.config.stretch_compliance.max(1e-8) * len);
+            let d3 = self.orientations[e].rotate_vec([0.0, 0.0, 1.0]);
+            let c = sub3(
+                mul3(sub3(self.positions[e + 1], self.positions[e]), 1.0 / len),
+                d3,
+            );
+            energy += 0.5 * k_s * dot3(c, c);
+        }
+        for e in 0..self.orientations.len().saturating_sub(1) {
+            let l_bar = 0.5 * (self.rest_lengths[e] + self.rest_lengths[e + 1]);
+            let k_b = 1.0 / (self.config.bend_compliance.max(1e-8) * l_bar);
+            let theta = (self.orientations[e].inverse() * self.orientations[e + 1]).log();
+            let err = sub3(theta, mul3(self.rest_darboux[e], l_bar));
+            energy += 0.5 * k_b * dot3(err, err);
+        }
+        energy
+    }
+
+    /// Advance the Cosserat rod by `dt > 0` with zero heap allocations (ZeroModel XPBD).
+    pub fn step(&mut self, dt: f64, colliders: &[Collider]) {
+        let _ = self.step_internal(dt, colliders, None);
+    }
+
+    /// Advance the Cosserat rod by `dt > 0` with a Lyapunov-energy-guarded GEODE SPD global
+    /// warm-start whenever a non-ZeroModel GEODE capsule is installed in `oracle_reg`, followed by
+    /// symmetric XPBD polish. Returns `true` if GEODE warm-start lowered the incremental potential.
+    pub fn step_with_oracle(
+        &mut self,
+        dt: f64,
+        colliders: &[Collider],
+        oracle_reg: &kerf_oracle::OracleRegistry,
+    ) -> bool {
+        self.step_internal(dt, colliders, Some(oracle_reg))
+    }
+
+    fn step_internal(
+        &mut self,
+        dt: f64,
+        colliders: &[Collider],
+        oracle_reg: Option<&kerf_oracle::OracleRegistry>,
+    ) -> bool {
+        if !(dt.is_finite() && dt > 0.0) || self.positions.len() < 2 {
+            return false;
+        }
+        let mut used_geode = false;
         let n = self.positions.len();
         let n_seg = self.orientations.len();
         let g = self.config.gravity;
@@ -244,6 +457,63 @@ impl CosseratRod {
                 self.ang_velocities[e] = w;
                 let dq = Quat::exp(mul3(w, dt));
                 self.orientations[e] = (self.orientations[e] * dq).normalized();
+            }
+        }
+
+        // 1b. Optional Lyapunov-energy-guarded GEODE SPD global warm-start.
+        if n_seg >= 2
+            && let Some(slot) = oracle_reg
+                .and_then(|r| r.embedded.variational_step.as_deref())
+                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
+        {
+            let pred_pos = self.positions.clone();
+            let pred_rot = self.orientations.clone();
+            let e0 = self.incremental_potential(dt, &pred_pos, &pred_rot);
+            let (graph, g_phys) = self.to_geode_graph(dt, &pred_pos, &pred_rot);
+            if let Some(Ok(op)) = slot.build_spd_operator_from_graph(&graph, &g_phys) {
+                let g_flat: Vec<f64> = g_phys
+                    .iter()
+                    .flat_map(|v| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])])
+                    .collect();
+                let mut z_flat = vec![0.0f64; g_flat.len()];
+                if op.apply_spd(&g_flat, &mut z_flat).is_ok()
+                    && z_flat.iter().all(|v| v.is_finite())
+                {
+                    let mut alpha = 1.0f64;
+                    for _ in 0..4 {
+                        for i in 0..n {
+                            if self.inv_masses[i] > 0.0 {
+                                self.positions[i] = [
+                                    pred_pos[i][0] - alpha * z_flat[i * 3],
+                                    pred_pos[i][1] - alpha * z_flat[i * 3 + 1],
+                                    pred_pos[i][2] - alpha * z_flat[i * 3 + 2],
+                                ];
+                            }
+                        }
+                        for e in 0..n_seg {
+                            if self.inv_inertias[e] > 0.0 {
+                                let b = (n + e) * 3;
+                                let d_ang = [
+                                    (-alpha * z_flat[b]).clamp(-0.5, 0.5),
+                                    (-alpha * z_flat[b + 1]).clamp(-0.5, 0.5),
+                                    (-alpha * z_flat[b + 2]).clamp(-0.5, 0.5),
+                                ];
+                                self.orientations[e] =
+                                    (pred_rot[e] * Quat::exp(d_ang)).normalized();
+                            }
+                        }
+                        let e_try = self.incremental_potential(dt, &pred_pos, &pred_rot);
+                        if e_try.is_finite() && e_try < e0 {
+                            used_geode = true;
+                            break;
+                        }
+                        alpha *= 0.5;
+                    }
+                    if !used_geode {
+                        self.positions = pred_pos;
+                        self.orientations = pred_rot;
+                    }
+                }
             }
         }
 
@@ -379,6 +649,7 @@ impl CosseratRod {
                 self.ang_velocities[e] = mul3(dq.log(), inv_dt);
             }
         }
+        used_geode
     }
 
     /// Export the current rod centerline as a polyline [`GeoTable`] carrying point attributes
@@ -706,5 +977,47 @@ mod tests {
                 "rod node inside box near +X face should exit to x >= 0.55, got {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn cosserat_rod_step_with_oracle_geode_warmstart_lowers_potential_and_stays_stable() {
+        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, OracleRegistry};
+        use std::sync::Arc;
+
+        let cfg = CosseratRodConfig {
+            gravity: [0.0, -9.81, 0.0],
+            stretch_compliance: 1e-5,
+            bend_compliance: 1e-3,
+            solver_iters: 12,
+            ..Default::default()
+        };
+        let mut rod = CosseratRod::straight([0.0, 1.0, 0.0], [1.0, 1.0, 0.0], 8, cfg);
+        rod.pin_node(0, None);
+        rod.pin_orientation(0, None);
+
+        let mut reg = OracleRegistry::zero_model();
+        let cap = build_geode_capsule("kerf.rod.geode", GeodeHyper::nano(), true, 89).unwrap();
+        reg.embedded.variational_step =
+            Some(Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap()));
+
+        let mut warmstarted = 0usize;
+        for _ in 0..30 {
+            if rod.step_with_oracle(1.0 / 120.0, &[], &reg) {
+                warmstarted += 1;
+            }
+        }
+        assert!(
+            warmstarted > 0,
+            "expected Lyapunov-guarded GEODE warm-start to lower Cosserat rod potential"
+        );
+        assert!(rod
+            .positions
+            .iter()
+            .all(|p| p.iter().all(|v| v.is_finite())));
+        let len_err = (rod.current_length() - rod.rest_length()).abs();
+        assert!(
+            len_err < 0.05,
+            "rod length drift too high under GEODE: {len_err}"
+        );
     }
 }

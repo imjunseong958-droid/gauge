@@ -2,35 +2,46 @@
 
 mod operator;
 mod sheaf;
+mod sheaf_ops;
+mod spec;
 
-pub use operator::{
-    build_geode_capsule, check_geode_model_version, parse_geode_model_version,
-    sym_sqrt_and_inv_sqrt_3x3, GeodeHyper, GeodeLinearOperator, GeodePreparedStep,
-    GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC,
-    GEODE_EDGE_SCALARS, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
-    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_MODEL_GENERATION,
-    GEODE_MODEL_VERSION, GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE,
-};
+pub use operator::{sym_sqrt_and_inv_sqrt_3x3, GeodeLinearOperator};
 pub use sheaf::{
-    build_geode_amg_hierarchy, extract_geode_level_edge_features, robust_scale, GeodeAmgHierarchy,
-    GeodeAmgLevel, GeodeSheafEdge, GeodeSheafGraph,
+    build_geode_amg_hierarchy, robust_scale, GeodeAmgHierarchy, GeodeAmgLevel, GeodeSheafEdge,
+    GeodeSheafGraph,
+};
+pub use sheaf_ops::extract_geode_level_edge_features;
+pub use spec::{
+    build_geode_capsule, check_geode_model_version, parse_geode_model_version, GeodeHyper,
+    GeodePreparedStep, GeodeSgsReport, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING,
+    GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_SCALARS, GEODE_EDGE_SCALARS_V1,
+    GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
+    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
+    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_NODE_SCALARS, GEODE_NODE_SCALARS_V1,
+    GEODE_NONCOMMERCIAL_LICENSE,
 };
 
 use super::variational::{VariationalStepInput, VariationalStepMemory, VariationalStepSlot};
 use crate::capsule::{ModelArchitecture, ModelCapsule};
 use crate::physics::SpdOperator;
 use crate::{OracleBackendKind, OracleDescriptor, OracleError, OracleResult};
-use operator::{dense_layer_silu, sigmoid_f32, softplus_f32, GeodeLevelCache};
-use sheaf::{
-    anisotropic_neighbor_summary, dot3, extract_level_node_inputs, mat3_mul_vec, restrict_vec,
-    LevelVectors,
+use operator::GeodeLevelCache;
+use sheaf::{dot3, mat3_mul_vec, restrict_vec};
+use sheaf_ops::{
+    anisotropic_neighbor_summary, apply_sgs_flux_cpu, extract_level_node_inputs, GeodeWeights,
+    LevelVectors, NodeExtractConfig,
 };
+use spec::softplus_f32;
 use std::sync::Arc;
+
+type GeodeEdgeWeights = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 struct UnpackLevelInputs<'a> {
     lvl_idx: usize,
     w_par: Vec<f32>,
     w_perp: Vec<f32>,
+    w_prol: Vec<f32>,
+    edge_k_norm: Vec<f32>,
     inv_sqrt_deg: Vec<f32>,
     node_heads: &'a [f32],
     u_basis: Vec<[[f32; 3]; 4]>,
@@ -39,34 +50,16 @@ struct UnpackLevelInputs<'a> {
     vecs: LevelVectors<'a>,
 }
 
-type GeodeGruWeights = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
-
-/// Level-A native GEODE (`ModelArchitecture::Geode`) variational step & SPD preconditioner slot.
+/// Level-A native GEODE (`ModelArchitecture::Geode`) variational step, SPD preconditioner,
+/// and Track 6 GENERIC conservative-flux SGS closure slot (supports both GEODE 2.0 and legacy 1.x).
 pub struct CapsuleGeodeSlot {
     capsule: Arc<ModelCapsule>,
     hyper: GeodeHyper,
-    e_w0: Vec<f32>,
-    e_b0: Vec<f32>,
-    e_w1: Vec<f32>,
-    e_b1: Vec<f32>,
-    e_w2: Vec<f32>,
-    e_b2: Vec<f32>,
-    n_w0: Vec<f32>,
-    n_b0: Vec<f32>,
-    n_w1: Vec<f32>,
-    n_b1: Vec<f32>,
-    spd_w: Vec<f32>,
-    spd_b: Vec<f32>,
-    mom_w: Vec<f32>,
-    mom_b: Vec<f32>,
-    coarse_gain_logits: Vec<f32>,
-    coarse_poly_logits: Vec<f32>,
-    /// Optional scalar GRU weights `(gate_w, gate_b, cand_w, cand_b)` when `mem_dim > 0`.
-    mem_gru: Option<GeodeGruWeights>,
+    weights: GeodeWeights,
 }
 
 impl CapsuleGeodeSlot {
-    /// Load and validate a `ModelArchitecture::Geode` `.kmdl` capsule (FP16 or FP32 weights).
+    /// Load and validate a `ModelArchitecture::Geode` `.kmdl` capsule (GEODE 1.x or 2.0, FP16/FP32).
     pub fn new(capsule: Arc<ModelCapsule>) -> OracleResult<Self> {
         if capsule.manifest.architecture != ModelArchitecture::Geode {
             return Err(OracleError::InvalidInput(format!(
@@ -74,94 +67,14 @@ impl CapsuleGeodeSlot {
                 capsule.manifest.architecture
             )));
         }
-        check_geode_model_version(&capsule.manifest.version)?;
+        let (maj_ver, _) = check_geode_model_version(&capsule.manifest.version)?;
         let hp = capsule.tensor_f32("geode_hyper")?;
-        if hp.len() < 8 {
-            return Err(OracleError::InvalidInput(
-                "geode_hyper tensor requires at least 8 floats".to_owned(),
-            ));
-        }
-        let hidden_node = hp[0].round().max(1.0) as usize;
-        let hidden_edge = hp[1].round().max(1.0) as usize;
-        let mem_dim = hp[2].round().max(0.0) as usize;
-        let num_levels = hp[3].round().max(1.0) as usize;
-        let coarse_poly_order = hp.get(8).copied().unwrap_or(5.0).round().max(0.0) as usize;
-        let use_phi_gating = hp.get(9).copied().unwrap_or(1.0) > 0.5;
-        if hidden_node > 512 || hidden_edge > 256 || mem_dim > 64 || num_levels > 8 {
-            return Err(OracleError::InvalidInput(
-                "GEODE hyperparameters out of safe bounds".to_owned(),
-            ));
-        }
-        let hyper = GeodeHyper {
-            hidden_node,
-            hidden_edge,
-            mem_dim,
-            num_levels,
-            spd_floor: hp[4].clamp(1e-4, 0.5),
-            edge_gain_max: hp[5].clamp(0.01, 0.49),
-            momentum_max_ratio: hp[6].clamp(0.0, 0.99),
-            use_anisotropic_edge: hp[7] > 0.5,
-            coarse_poly_order,
-            use_phi_gating,
-        };
-        let load = |name: &str, expected: usize| -> OracleResult<Vec<f32>> {
-            let v = capsule.tensor_f32(name)?;
-            if v.len() != expected {
-                return Err(OracleError::InvalidInput(format!(
-                    "GEODE tensor '{name}' len {} != expected {expected}",
-                    v.len()
-                )));
-            }
-            Ok(v)
-        };
-        let node_in = GEODE_NODE_SCALARS + mem_dim;
-        let e_w0 = load("edge_mlp.0.weight", hidden_edge * GEODE_EDGE_SCALARS)?;
-        let e_b0 = load("edge_mlp.0.bias", hidden_edge)?;
-        let e_w1 = load("edge_mlp.2.weight", hidden_edge * hidden_edge)?;
-        let e_b1 = load("edge_mlp.2.bias", hidden_edge)?;
-        let e_w2 = load("edge_mlp.4.weight", 2 * hidden_edge)?;
-        let e_b2 = load("edge_mlp.4.bias", 2)?;
-        let n_w0 = load("node_enc.0.weight", hidden_node * node_in)?;
-        let n_b0 = load("node_enc.0.bias", hidden_node)?;
-        let n_w1 = load("node_enc.2.weight", hidden_node * hidden_node)?;
-        let n_b1 = load("node_enc.2.bias", hidden_node)?;
-        let spd_w = load("spd_head.weight", 6 * hidden_node)?;
-        let spd_b = load("spd_head.bias", 6)?;
-        let mom_w = load("mom_head.weight", 3 * hidden_node)?;
-        let mom_b = load("mom_head.bias", 3)?;
-        let coarse_gain_logits = capsule.tensor_f32("coarse_gain_logits").unwrap_or_default();
-        let coarse_poly_logits = capsule.tensor_f32("coarse_poly_logits").unwrap_or_default();
-        let mem_gru = if mem_dim > 0 {
-            let mh = hidden_node + mem_dim;
-            Some((
-                load("mem_gate.weight", mem_dim * mh)?,
-                load("mem_gate.bias", mem_dim)?,
-                load("mem_cand.weight", mem_dim * mh)?,
-                load("mem_cand.bias", mem_dim)?,
-            ))
-        } else {
-            None
-        };
+        let mut hyper = GeodeHyper::from_hyper_tensor(&hp, maj_ver)?;
+        let weights = GeodeWeights::load(&capsule, &mut hyper)?;
         Ok(Self {
             capsule,
             hyper,
-            e_w0,
-            e_b0,
-            e_w1,
-            e_b1,
-            e_w2,
-            e_b2,
-            n_w0,
-            n_b0,
-            n_w1,
-            n_b1,
-            spd_w,
-            spd_b,
-            mom_w,
-            mom_b,
-            coarse_gain_logits,
-            coarse_poly_logits,
-            mem_gru,
+            weights,
         })
     }
 
@@ -170,70 +83,52 @@ impl CapsuleGeodeSlot {
         self.hyper
     }
 
-    fn eval_edge_mlp_cpu(&self, edge_feats: &[f32], num_edges: usize) -> (Vec<f32>, Vec<f32>) {
-        let he = self.hyper.hidden_edge;
-        let gain = self.hyper.edge_gain_max;
-        let mut h1 = vec![0.0f32; he];
-        let mut h2 = vec![0.0f32; he];
-        let mut raw = [0.0f32; 2];
-        let mut w_par = Vec::with_capacity(num_edges);
-        let mut w_perp = Vec::with_capacity(num_edges);
-        for e in 0..num_edges {
-            let x = &edge_feats[e * GEODE_EDGE_SCALARS..(e + 1) * GEODE_EDGE_SCALARS];
-            dense_layer_silu(
-                x,
-                &self.e_w0,
-                &self.e_b0,
-                GEODE_EDGE_SCALARS,
-                he,
-                true,
-                &mut h1,
-            );
-            dense_layer_silu(&h1, &self.e_w1, &self.e_b1, he, he, true, &mut h2);
-            dense_layer_silu(&h2, &self.e_w2, &self.e_b2, he, 2, false, &mut raw);
-            w_par.push(gain * sigmoid_f32(raw[0]));
-            w_perp.push(gain * sigmoid_f32(raw[1]));
-        }
-        (w_par, w_perp)
+    #[inline]
+    pub fn edge_out_dim(&self) -> usize {
+        self.weights.e_out_dim
+    }
+
+    #[inline]
+    pub fn spd_out_dim(&self) -> usize {
+        self.weights.spd_out_dim
+    }
+
+    #[inline]
+    pub fn has_momentum_head(&self) -> bool {
+        self.weights.mom_head.is_some()
+    }
+
+    #[inline]
+    pub fn has_sgs_flux_head(&self) -> bool {
+        self.weights.sgs_head.is_some()
+    }
+
+    /// Apply Track 6 GENERIC conservative-flux SGS closure in-place on coarse 3D fluid bricks.
+    pub fn apply_sgs_flux(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        dt: f32,
+        voxel_size: f32,
+    ) -> Option<GeodeSgsReport> {
+        let sgs = self.weights.sgs_head.as_ref()?;
+        Some(apply_sgs_flux_cpu(
+            sgs, u_bricks, edges, dt, voxel_size, 0.8,
+        ))
+    }
+
+    fn eval_edge_mlp_cpu(
+        &self,
+        edge_feats: &[f32],
+        num_edges: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        self.weights
+            .eval_edge_mlp_cpu(&self.hyper, edge_feats, num_edges)
     }
 
     fn eval_node_mlp_cpu(&self, node_inputs: &[f32], num_nodes: usize) -> Vec<f32> {
-        let hn = self.hyper.hidden_node;
-        let dm = self.hyper.mem_dim;
-        let in_dim = GEODE_NODE_SCALARS + dm;
-        let out_stride = 9 + dm;
-        let mut out = vec![0.0f32; num_nodes * out_stride];
-        let mut h1 = vec![0.0f32; hn];
-        let mut h2 = vec![0.0f32; hn];
-        let mut spd = [0.0f32; 6];
-        let mut mom = [0.0f32; 3];
-        let mut mh = vec![0.0f32; hn + dm];
-        let mut zg = vec![0.0f32; dm];
-        let mut hc = vec![0.0f32; dm];
-        for i in 0..num_nodes {
-            let x = &node_inputs[i * in_dim..(i + 1) * in_dim];
-            dense_layer_silu(x, &self.n_w0, &self.n_b0, in_dim, hn, true, &mut h1);
-            dense_layer_silu(&h1, &self.n_w1, &self.n_b1, hn, hn, true, &mut h2);
-            dense_layer_silu(&h2, &self.spd_w, &self.spd_b, hn, 6, false, &mut spd);
-            dense_layer_silu(&h2, &self.mom_w, &self.mom_b, hn, 3, false, &mut mom);
-            let o = i * out_stride;
-            out[o..o + 6].copy_from_slice(&spd);
-            out[o + 6..o + 9].copy_from_slice(&mom);
-            if dm > 0
-                && let Some((gw, gb, cw, cb)) = &self.mem_gru
-            {
-                let h_prev = &x[GEODE_NODE_SCALARS..in_dim];
-                mh[..hn].copy_from_slice(&h2);
-                mh[hn..].copy_from_slice(h_prev);
-                dense_layer_silu(&mh, gw, gb, hn + dm, dm, false, &mut zg);
-                dense_layer_silu(&mh, cw, cb, hn + dm, dm, false, &mut hc);
-                for m in 0..dm {
-                    let z = sigmoid_f32(zg[m]);
-                    out[o + 9 + m] = (1.0 - z) * h_prev[m] + z * hc[m].tanh();
-                }
-            }
-        }
-        out
+        self.weights
+            .eval_node_mlp_cpu(&self.hyper, node_inputs, num_nodes)
     }
 
     fn unpack_level_cache(
@@ -243,12 +138,13 @@ impl CapsuleGeodeSlot {
     ) -> (GeodeLevelCache, Vec<f32>) {
         let n = level.num_nodes;
         let dm = self.hyper.mem_dim;
-        let stride = 9 + dm;
+        let stride = 10 + dm;
         let mut c_diag0 = Vec::with_capacity(n);
         let mut c_smooth0 = Vec::with_capacity(n);
         let mut c_rank = Vec::with_capacity(n);
         let mut h_new = vec![0.0f32; n * dm];
-        let mut d_mom = (inp.lvl_idx == 0).then(|| vec![[0.0f32; 3]; n]);
+        let mut d_mom =
+            (inp.lvl_idx == 0 && self.weights.mom_head.is_some()).then(|| vec![[0.0f32; 3]; n]);
 
         for i in 0..n {
             let o = i * stride;
@@ -261,9 +157,9 @@ impl CapsuleGeodeSlot {
                 softplus_f32(inp.node_heads[o + 5]),
             ]);
             if let Some(dm_vec) = d_mom.as_mut() {
-                let b1 = 0.95 * inp.node_heads[o + 6].tanh();
-                let b2 = 0.50 * inp.node_heads[o + 7].tanh();
-                let b3 = 0.80 * inp.node_heads[o + 8].tanh();
+                let b1 = 0.95 * inp.node_heads[o + 7].tanh();
+                let b2 = 0.50 * inp.node_heads[o + 8].tanh();
+                let b3 = 0.80 * inp.node_heads[o + 9].tanh();
                 let g_raw_n = dot3(inp.vecs.g[i], inp.vecs.g[i]).sqrt();
                 let active = g_raw_n / (g_raw_n + 1e-8 * inp.vecs.s_rob);
                 let ht = inp.has_trunc[i];
@@ -285,10 +181,11 @@ impl CapsuleGeodeSlot {
                 ];
             }
             if dm > 0 {
-                h_new[i * dm..(i + 1) * dm].copy_from_slice(&inp.node_heads[o + 9..o + 9 + dm]);
+                h_new[i * dm..(i + 1) * dm].copy_from_slice(&inp.node_heads[o + 10..o + 10 + dm]);
             }
         }
         let coarse_gain = self
+            .weights
             .coarse_gain_logits
             .get(inp.lvl_idx)
             .copied()
@@ -299,6 +196,8 @@ impl CapsuleGeodeSlot {
                 level,
                 edge_w_par: inp.w_par,
                 edge_w_perp: inp.w_perp,
+                edge_w_prol: inp.w_prol,
+                edge_k_norm: inp.edge_k_norm,
                 c_diag0,
                 c_smooth0,
                 c_rank,
@@ -346,13 +245,21 @@ impl CapsuleGeodeSlot {
             tr_lvls.push(tr_c);
         }
 
-        let (edge_feats_0, _en0, inv_sqrt_deg_0) =
-            extract_geode_level_edge_features(&hierarchy.levels[0], &g_lvls[0], l0.s_rob, 0.0);
+        let (edge_feats_0, edge_k_norm_0, inv_sqrt_deg_0) = extract_geode_level_edge_features(
+            &hierarchy.levels[0],
+            &g_lvls[0],
+            l0.s_rob,
+            0.0,
+            self.hyper.edge_scalars,
+            self.hyper.use_true_sheaf,
+        );
         let (g_nbr_par_0, g_nbr_perp_0) = anisotropic_neighbor_summary(
             &g_lvls[0],
-            &hierarchy.levels[0].edges,
+            &hierarchy.levels[0],
+            &edge_k_norm_0,
             &inv_sqrt_deg_0,
             self.hyper.use_anisotropic_edge,
+            self.hyper.use_true_sheaf,
         );
         let vecs0 = LevelVectors {
             g: &g_lvls[0],
@@ -368,9 +275,12 @@ impl CapsuleGeodeSlot {
             &vecs0,
             (&g_nbr_par_0, &g_nbr_perp_0),
             memory.level_states.first().map(Vec::as_slice),
-            self.hyper.mem_dim,
-            l0.iteration,
-            0.0,
+            NodeExtractConfig {
+                node_scalars: self.hyper.node_scalars,
+                mem_dim: self.hyper.mem_dim,
+                iteration: l0.iteration,
+                lvl_frac: 0.0,
+            },
         );
         GeodePreparedStep {
             hierarchy,
@@ -383,6 +293,7 @@ impl CapsuleGeodeSlot {
             s_rob: l0.s_rob,
             iteration: l0.iteration,
             edge_feats_0,
+            edge_k_norm_0,
             inv_sqrt_deg_0,
             node_inputs_0: batch0.packed,
             u_basis_0: batch0.u_basis,
@@ -482,23 +393,26 @@ impl CapsuleGeodeSlot {
     }
 
     /// Assemble the exact SPD [`GeodeLinearOperator`] from pre-evaluated Level-0 EdgeMLP
-    /// `(w_par_0, w_perp_0)` and NodeMLP+GRU `node_heads_0` (shared by CPU & GPU SPD operator paths),
-    /// returning `(operator, g_tilde_0)` without evaluating a full V-cycle step.
+    /// `(w_par_0, w_perp_0, w_prol_0)` and NodeMLP+GRU `node_heads_0` (shared by CPU & GPU SPD
+    /// operator paths), returning `(operator, g_tilde_0)` without evaluating a full V-cycle step.
     pub fn finish_operator_with_level0(
         &self,
         prep: GeodePreparedStep,
-        w_par_0: Vec<f32>,
-        w_perp_0: Vec<f32>,
+        edge_weights_0: (Vec<f32>, Vec<f32>, Vec<f32>),
         node_heads_0: &[f32],
         memory: &mut VariationalStepMemory,
     ) -> OracleResult<(GeodeLinearOperator, Vec<[f32; 3]>)> {
+        let (w_par_0, w_perp_0, w_prol_0) = edge_weights_0;
         let n_lvls = prep.hierarchy.levels.len();
+        let nullspace_zero_mean = prep.hierarchy.nullspace_zero_mean;
         let mut levels_iter = prep.hierarchy.levels.into_iter();
         let Some(lvl0) = levels_iter.next() else {
             return Ok((
                 GeodeLinearOperator {
                     hyper: self.hyper,
                     free_mask: Vec::new(),
+                    fiber_kind: Vec::new(),
+                    nullspace_zero_mean,
                     d_inv_sqrt: Vec::new(),
                     coarse_poly_alphas: Vec::new(),
                     caches: Vec::new(),
@@ -507,6 +421,7 @@ impl CapsuleGeodeSlot {
             ));
         };
         let free_mask0 = lvl0.free_mask.clone();
+        let fiber_kind0 = lvl0.fiber_kind.clone();
         let d_inv_sqrt0 = lvl0.d_inv_sqrt.clone();
         let (cache0, mem0_new) = self.unpack_level_cache(
             lvl0,
@@ -514,6 +429,8 @@ impl CapsuleGeodeSlot {
                 lvl_idx: 0,
                 w_par: w_par_0,
                 w_perp: w_perp_0,
+                w_prol: w_prol_0,
+                edge_k_norm: prep.edge_k_norm_0,
                 inv_sqrt_deg: prep.inv_sqrt_deg_0,
                 node_heads: node_heads_0,
                 u_basis: prep.u_basis_0,
@@ -538,14 +455,22 @@ impl CapsuleGeodeSlot {
         for (offset, lvl) in levels_iter.enumerate() {
             let l = offset + 1;
             let lvl_frac = (l as f32) / (n_lvls.saturating_sub(1).max(1) as f32);
-            let (ef, _, inv_d) =
-                extract_geode_level_edge_features(&lvl, &prep.g_lvls[l], prep.s_rob, lvl_frac);
-            let (wp, wt) = self.eval_edge_mlp_cpu(&ef, lvl.edges.len());
+            let (ef, ekn, inv_d) = extract_geode_level_edge_features(
+                &lvl,
+                &prep.g_lvls[l],
+                prep.s_rob,
+                lvl_frac,
+                self.hyper.edge_scalars,
+                self.hyper.use_true_sheaf,
+            );
+            let (wp, wt, wpr) = self.eval_edge_mlp_cpu(&ef, lvl.edges.len());
             let (gp, gt) = anisotropic_neighbor_summary(
                 &prep.g_lvls[l],
-                &lvl.edges,
+                &lvl,
+                &ekn,
                 &inv_d,
                 self.hyper.use_anisotropic_edge,
+                self.hyper.use_true_sheaf,
             );
             let vecs_l = LevelVectors {
                 g: &prep.g_lvls[l],
@@ -561,9 +486,12 @@ impl CapsuleGeodeSlot {
                 &vecs_l,
                 (&gp, &gt),
                 memory.level_states.get(l).map(Vec::as_slice),
-                self.hyper.mem_dim,
-                prep.iteration,
-                lvl_frac,
+                NodeExtractConfig {
+                    node_scalars: self.hyper.node_scalars,
+                    mem_dim: self.hyper.mem_dim,
+                    iteration: prep.iteration,
+                    lvl_frac,
+                },
             );
             let nh = self.eval_node_mlp_cpu(&batch_l.packed, lvl.num_nodes);
             let (cl, mn) = self.unpack_level_cache(
@@ -572,6 +500,8 @@ impl CapsuleGeodeSlot {
                     lvl_idx: l,
                     w_par: wp,
                     w_perp: wt,
+                    w_prol: wpr,
+                    edge_k_norm: ekn,
                     inv_sqrt_deg: inv_d,
                     node_heads: &nh,
                     u_basis: batch_l.u_basis,
@@ -586,6 +516,7 @@ impl CapsuleGeodeSlot {
 
         memory.level_states = new_mems;
         let coarse_poly_alphas: Vec<f32> = self
+            .weights
             .coarse_poly_logits
             .iter()
             .copied()
@@ -596,6 +527,8 @@ impl CapsuleGeodeSlot {
             GeodeLinearOperator {
                 hyper: self.hyper,
                 free_mask: free_mask0,
+                fiber_kind: fiber_kind0,
+                nullspace_zero_mean,
                 d_inv_sqrt: d_inv_sqrt0,
                 coarse_poly_alphas,
                 caches,
@@ -605,18 +538,17 @@ impl CapsuleGeodeSlot {
     }
 
     /// Build the exact SPD [`GeodeLinearOperator`] and propose displacement `dq_out` from pre-evaluated
-    /// Level-0 EdgeMLP `(w_par_0, w_perp_0)` and NodeMLP+GRU `node_heads_0` (allowing GPU WGSL offload).
+    /// Level-0 EdgeMLP `(w_par_0, w_perp_0, w_prol_0)` and NodeMLP+GRU `node_heads_0` (GPU offload).
     pub fn finish_step_with_level0(
         &self,
         prep: GeodePreparedStep,
-        w_par_0: Vec<f32>,
-        w_perp_0: Vec<f32>,
+        edge_weights_0: (Vec<f32>, Vec<f32>, Vec<f32>),
         node_heads_0: &[f32],
         memory: &mut VariationalStepMemory,
         dq_out: &mut [f32],
     ) -> OracleResult<GeodeLinearOperator> {
         let (op, g_t) =
-            self.finish_operator_with_level0(prep, w_par_0, w_perp_0, node_heads_0, memory)?;
+            self.finish_operator_with_level0(prep, edge_weights_0, node_heads_0, memory)?;
         if op.caches.is_empty() {
             return Ok(op);
         }
@@ -647,14 +579,20 @@ impl CapsuleGeodeSlot {
             if op.free_mask[i] {
                 let dq = mat3_mul_vec(&op.d_inv_sqrt[i], d_tot[i]);
                 dq_out[b] = dq[0];
-                dq_out[b + 1] = dq[1];
-                dq_out[b + 2] = dq[2];
+                if op.fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD {
+                    dq_out[b + 1] = 0.0;
+                    dq_out[b + 2] = 0.0;
+                } else {
+                    dq_out[b + 1] = dq[1];
+                    dq_out[b + 2] = dq[2];
+                }
             } else {
                 dq_out[b] = 0.0;
                 dq_out[b + 1] = 0.0;
                 dq_out[b + 2] = 0.0;
             }
         }
+        op.project_zero_mean_flat(dq_out);
         Ok(op)
     }
 
@@ -668,11 +606,11 @@ impl CapsuleGeodeSlot {
         self.build_spd_operator_with_memory(input, &mut mem)
     }
 
-    fn eval_level0_cpu(&self, prep: &GeodePreparedStep) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn eval_level0_cpu(&self, prep: &GeodePreparedStep) -> (GeodeEdgeWeights, Vec<f32>) {
         let lvl0 = &prep.hierarchy.levels[0];
-        let (wp, wt) = self.eval_edge_mlp_cpu(&prep.edge_feats_0, lvl0.edges.len());
+        let ew = self.eval_edge_mlp_cpu(&prep.edge_feats_0, lvl0.edges.len());
         let nh = self.eval_node_mlp_cpu(&prep.node_inputs_0, lvl0.num_nodes);
-        (wp, wt, nh)
+        (ew, nh)
     }
 
     /// Build the exact global SPD preconditioner [`GeodeLinearOperator`] for `input` while updating
@@ -683,8 +621,8 @@ impl CapsuleGeodeSlot {
         memory: &mut VariationalStepMemory,
     ) -> OracleResult<GeodeLinearOperator> {
         let prep = self.prepare_step_from_input(input, memory)?;
-        let (wp, wt, nh) = self.eval_level0_cpu(&prep);
-        let (op, _) = self.finish_operator_with_level0(prep, wp, wt, &nh, memory)?;
+        let (ew, nh) = self.eval_level0_cpu(&prep);
+        let (op, _) = self.finish_operator_with_level0(prep, ew, &nh, memory)?;
         Ok(op)
     }
 
@@ -715,11 +653,36 @@ impl CapsuleGeodeSlot {
         let n = graph.num_nodes;
         let hierarchy = build_geode_amg_hierarchy(graph, self.hyper.num_levels, 1e-8);
         let lvl0 = &hierarchy.levels[0];
+        let zm_mean = graph.nullspace_zero_mean.as_ref().map(|zm| {
+            let (mut s, mut c) = (0.0f64, 0usize);
+            for i in 0..n.min(zm.len()) {
+                if zm[i] && lvl0.free_mask[i] {
+                    s += f64::from(g_phys[i][0]);
+                    c += 1;
+                }
+            }
+            if c > 0 {
+                (s / c as f64) as f32
+            } else {
+                0.0
+            }
+        });
         let mut g_tilde0 = vec![[0.0f32; 3]; n];
         let mut g_norms = Vec::with_capacity(n);
         for i in 0..n {
             if lvl0.free_mask[i] {
-                let gt = mat3_mul_vec(&lvl0.d_inv_sqrt[i], g_phys[i]);
+                let mut gp = g_phys[i];
+                if let (Some(mean), Some(zm)) = (zm_mean, graph.nullspace_zero_mean.as_ref())
+                    && i < zm.len()
+                    && zm[i]
+                {
+                    gp[0] -= mean;
+                }
+                if lvl0.fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD {
+                    gp[1] = 0.0;
+                    gp[2] = 0.0;
+                }
+                let gt = mat3_mul_vec(&lvl0.d_inv_sqrt[i], gp);
                 g_tilde0[i] = gt;
                 g_norms.push(dot3(gt, gt).sqrt());
             } else {
@@ -748,7 +711,7 @@ impl CapsuleGeodeSlot {
     /// Build the exact global SPD preconditioner [`GeodeLinearOperator`] directly from a
     /// multiphysics [`GeodeSheafGraph`] and per-node physical force/residual vectors `g_phys`
     /// (bypassing flat 3-DOF [`VariationalStepInput`] shims for `WorldArena`, `CoupledPhsWorld`,
-    /// and `FractureWorld`).
+    /// `FractureWorld`, `MpmSolver`, `CosseratRod`, and `FluidGrid`).
     pub fn build_spd_operator_from_graph(
         &self,
         graph: &GeodeSheafGraph,
@@ -759,15 +722,17 @@ impl CapsuleGeodeSlot {
             return Ok(GeodeLinearOperator {
                 hyper: self.hyper,
                 free_mask: Vec::new(),
+                fiber_kind: Vec::new(),
+                nullspace_zero_mean: graph.nullspace_zero_mean.clone(),
                 d_inv_sqrt: Vec::new(),
                 coarse_poly_alphas: Vec::new(),
                 caches: Vec::new(),
             });
         }
         let prep = self.prepare_step_from_graph(graph, g_phys)?;
-        let (wp, wt, nh) = self.eval_level0_cpu(&prep);
+        let (ew, nh) = self.eval_level0_cpu(&prep);
         let mut mem = VariationalStepMemory::default();
-        let (op, _) = self.finish_operator_with_level0(prep, wp, wt, &nh, &mut mem)?;
+        let (op, _) = self.finish_operator_with_level0(prep, ew, &nh, &mut mem)?;
         Ok(op)
     }
 }
@@ -826,8 +791,8 @@ impl VariationalStepSlot for CapsuleGeodeSlot {
             return Ok(());
         }
         let prep = self.prepare_step_from_input(input, memory)?;
-        let (wp, wt, nh) = self.eval_level0_cpu(&prep);
-        let _op = self.finish_step_with_level0(prep, wp, wt, &nh, memory, dq_out)?;
+        let (ew, nh) = self.eval_level0_cpu(&prep);
+        let _op = self.finish_step_with_level0(prep, ew, &nh, memory, dq_out)?;
         Ok(())
     }
 
@@ -851,6 +816,16 @@ impl VariationalStepSlot for CapsuleGeodeSlot {
             Self::build_spd_operator_from_graph(self, graph, g_phys)
                 .map(|op| Box::new(op) as Box<dyn SpdOperator>),
         )
+    }
+
+    fn apply_sgs_flux(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        dt: f32,
+        voxel_size: f32,
+    ) -> Option<GeodeSgsReport> {
+        Self::apply_sgs_flux(self, u_bricks, edges, dt, voxel_size)
     }
 }
 
@@ -1780,18 +1755,20 @@ mod tests {
     fn geode_model_version_convention_and_noncommercial_license_contract() {
         assert_eq!(parse_geode_model_version("1.0").unwrap(), (1, 0));
         assert_eq!(parse_geode_model_version("1.1").unwrap(), (1, 1));
-        assert_eq!(parse_geode_model_version("1.0.0").unwrap(), (1, 0));
-        assert_eq!(parse_geode_model_version("1.2.3").unwrap(), (1, 2));
+        assert_eq!(parse_geode_model_version("2.0.0").unwrap(), (2, 0));
+        assert_eq!(parse_geode_model_version("2.1.3").unwrap(), (2, 1));
         assert!(check_geode_model_version("1.0").is_ok());
         assert!(check_geode_model_version("1.1").is_ok());
-        assert!(check_geode_model_version("1.0.0").is_ok());
-        for bad in ["v1", "v1.0", "1", "", "2.0", "0.9", "1.x"] {
+        assert!(check_geode_model_version("2.0").is_ok());
+        assert!(check_geode_model_version("2.0.0").is_ok());
+        for bad in ["v1", "v2.0", "2", "", "3.0", "0.9", "2.x"] {
             assert!(
                 check_geode_model_version(bad).is_err(),
-                "version '{bad}' must be rejected by GEODE 1.x runtime"
+                "version '{bad}' must be rejected by GEODE 1.x/2.x runtime"
             );
         }
 
+        // GEODE 2.0 Nano, Track 5 SPD-Core (no momentum head / GRU), and legacy 1.x Nano all load cleanly.
         let cap = build_geode_capsule("kerf.geode.nano", GeodeHyper::nano(), true, 11).unwrap();
         assert_eq!(cap.manifest.version, GEODE_MODEL_VERSION);
         assert_eq!(
@@ -1799,13 +1776,22 @@ mod tests {
             Some(GEODE_NONCOMMERCIAL_LICENSE)
         );
         let slot = CapsuleGeodeSlot::new(Arc::new(cap.clone())).unwrap();
-        let mut cap_v11 = cap.clone();
-        cap_v11.manifest.version = "1.1".to_owned();
-        assert!(CapsuleGeodeSlot::new(Arc::new(cap_v11)).is_ok());
+        assert!(slot.has_momentum_head() && slot.has_sgs_flux_head());
 
-        let mut cap_v20 = cap.clone();
-        cap_v20.manifest.version = "2.0".to_owned();
-        assert!(CapsuleGeodeSlot::new(Arc::new(cap_v20)).is_err());
+        let cap_spd =
+            build_geode_capsule("kerf.geode.spd_core", GeodeHyper::spd_core(), true, 12).unwrap();
+        let slot_spd = CapsuleGeodeSlot::new(Arc::new(cap_spd)).unwrap();
+        assert!(!slot_spd.has_momentum_head() && slot_spd.has_sgs_flux_head());
+
+        let cap_v1 =
+            build_geode_capsule("kerf.geode.v1_nano", GeodeHyper::v1_nano(), true, 13).unwrap();
+        assert_eq!(cap_v1.manifest.version, "1.0");
+        let slot_v1 = CapsuleGeodeSlot::new(Arc::new(cap_v1)).unwrap();
+        assert!(!slot_v1.hyper().is_v2() && !slot_v1.has_sgs_flux_head());
+
+        let mut cap_v30 = cap.clone();
+        cap_v30.manifest.version = "3.0".to_owned();
+        assert!(CapsuleGeodeSlot::new(Arc::new(cap_v30)).is_err());
 
         let mut cap_legacy = cap;
         cap_legacy.manifest.version = "v1".to_owned();
@@ -1828,6 +1814,8 @@ mod tests {
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_COUPLING,
             }],
+            node_pos: Some(vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]]),
+            nullspace_zero_mean: None,
         };
         let g_phys = [[1.0f32, -0.5, 0.25], [-0.4, 0.8, -0.2]];
         let trait_ref: &dyn VariationalStepSlot = &slot;
@@ -1842,5 +1830,167 @@ mod tests {
         op_trait.apply_spd(&x, &mut y_t).unwrap();
         op_direct.apply_spd(&x, &mut y_d).unwrap();
         assert_eq!(y_t, y_d);
+    }
+
+    #[test]
+    fn geode_v2_grade0_neumann_fsi_spd_and_generic_sgs_passivity() {
+        let cap = if let Ok(path) = std::env::var("KERF_GEODE_KMDL") {
+            let bytes = std::fs::read(&path).expect("read KERF_GEODE_KMDL capsule");
+            ModelCapsule::from_bytes(&bytes).expect("verify real .kmdl SHA-256 and F16 slab")
+        } else {
+            build_geode_capsule("kerf.geode.v2_fluid", GeodeHyper::nano(), true, 77).unwrap()
+        };
+        let slot = CapsuleGeodeSlot::new(Arc::new(cap)).expect("load GEODE 2.0 capsule");
+
+        // 1. Grade-0 closed-Neumann fluid brick chain (4 scalar cells) coupled via Cross-Grade FSI to 2 solid nodes.
+        let n = 6usize;
+        let fiber_kind = vec![
+            GEODE_FIBER_SCALAR_FIELD,
+            GEODE_FIBER_SCALAR_FIELD,
+            GEODE_FIBER_SCALAR_FIELD,
+            GEODE_FIBER_SCALAR_FIELD,
+            GEODE_FIBER_DEFORMABLE,
+            GEODE_FIBER_DEFORMABLE,
+        ];
+        let d_phys = vec![
+            [4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 20.0],
+            [20.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 20.0],
+        ];
+        let edges = vec![
+            GeodeSheafEdge {
+                src: 0,
+                dst: 1,
+                stiffness: 2.0,
+                rest_len: 0.25,
+                edge_dir: [1.0, 0.0, 0.0],
+                strain: 0.0,
+                edge_kind: GEODE_EDGE_SCALAR_FLUX,
+            },
+            GeodeSheafEdge {
+                src: 1,
+                dst: 2,
+                stiffness: 2.0,
+                rest_len: 0.25,
+                edge_dir: [1.0, 0.0, 0.0],
+                strain: 0.0,
+                edge_kind: GEODE_EDGE_SCALAR_FLUX,
+            },
+            GeodeSheafEdge {
+                src: 2,
+                dst: 3,
+                stiffness: 2.0,
+                rest_len: 0.25,
+                edge_dir: [1.0, 0.0, 0.0],
+                strain: 0.0,
+                edge_kind: GEODE_EDGE_SCALAR_FLUX,
+            },
+            GeodeSheafEdge {
+                src: 3,
+                dst: 4,
+                stiffness: 8.0,
+                rest_len: 0.25,
+                edge_dir: [0.0, 1.0, 0.0],
+                strain: 0.0,
+                edge_kind: GEODE_EDGE_FSI_COUPLE,
+            },
+            GeodeSheafEdge {
+                src: 4,
+                dst: 5,
+                stiffness: 50.0,
+                rest_len: 0.25,
+                edge_dir: [1.0, 0.0, 0.0],
+                strain: 0.0,
+                edge_kind: GEODE_EDGE_ELASTIC,
+            },
+        ];
+        let graph = GeodeSheafGraph {
+            num_nodes: n,
+            fiber_kind,
+            free_mask: vec![true; n],
+            d_phys,
+            d_mass: None,
+            stiff_ratio: vec![1.0; n],
+            edges,
+            node_pos: None,
+            nullspace_zero_mean: Some(vec![true, true, true, true, false, false]),
+        };
+        let g_phys = [
+            [2.0f32, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [-1.5, 0.0, 0.0],
+            [0.3, -0.7, 0.4],
+            [-0.2, 0.5, -0.3],
+        ];
+        let op = slot
+            .build_spd_operator_from_graph(&graph, &g_phys)
+            .expect("build Grade-0 + Cross-Grade FSI SPD operator");
+
+        let mut u = vec![0.0f64; n * 3];
+        let mut v = vec![0.0f64; n * 3];
+        for i in 0..4 {
+            u[i * 3] = [1.2, -0.5, 0.3, -1.0][i];
+            v[i * 3] = [-0.7, 0.9, -0.4, 0.2][i];
+        }
+        for i in 4..6 {
+            for a in 0..3 {
+                u[i * 3 + a] = ((i * 3 + a) as f64 * 0.41).sin();
+                v[i * 3 + a] = ((i * 3 + a) as f64 * 0.73).cos();
+            }
+        }
+        let mut pu = vec![0.0f64; n * 3];
+        let mut pv = vec![0.0f64; n * 3];
+        op.apply_spd(&u, &mut pu).unwrap();
+        op.apply_spd(&v, &mut pv).unwrap();
+        // Grade-0 lanes 1 & 2 must be identically zero and mean over scalar nodes must be zero.
+        for i in 0..4 {
+            assert_eq!(pu[i * 3 + 1], 0.0);
+            assert_eq!(pu[i * 3 + 2], 0.0);
+        }
+        let scalar_mean: f64 = (0..4).map(|i| pu[i * 3]).sum::<f64>() / 4.0;
+        assert!(
+            scalar_mean.abs() < 1e-6,
+            "closed-Neumann scalar mean must vanish, got {scalar_mean}"
+        );
+        let upv: f64 = u.iter().zip(&pv).map(|(a, b)| a * b).sum();
+        let vpu: f64 = v.iter().zip(&pu).map(|(a, b)| a * b).sum();
+        let upu: f64 = u.iter().zip(&pu).map(|(a, b)| a * b).sum();
+        assert!(
+            (upv - vpu).abs() / (upv.abs().max(vpu.abs()).max(1e-12)) < 1e-5,
+            "Grade-0 + FSI operator must be symmetric: upv={upv} vpu={vpu}"
+        );
+        assert!(upu > 0.0, "Grade-0 + FSI operator must be strictly SPD");
+
+        // 2. Track 6 GENERIC conservative-flux SGS: exact momentum conservation & KE passivity.
+        let mut u_bricks = vec![
+            [3.0f32, -1.2, 0.5],
+            [-1.5, 2.4, -0.8],
+            [0.8, -0.6, 2.1],
+            [-2.3, -0.6, -1.8],
+        ];
+        let sgs_edges = vec![
+            (0u32, 1u32, [1.0f32, 0.0, 0.0], 0.25f32),
+            (1, 2, [0.0, 1.0, 0.0], 0.25),
+            (2, 3, [0.0, 0.0, 1.0], 0.25),
+            (0, 3, [1.0, 0.0, 0.0], 0.25),
+        ];
+        let rep = slot
+            .apply_sgs_flux(&mut u_bricks, &sgs_edges, 1.0 / 60.0, 0.25)
+            .expect("GEODE 2.0 slot exposes Track 6 SGS flux head");
+        assert!(
+            rep.momentum_drift < 1e-5,
+            "GENERIC SGS must conserve momentum identically, drift={}",
+            rep.momentum_drift
+        );
+        assert!(
+            rep.ke_after <= rep.ke_before + 1e-6,
+            "GENERIC SGS must be discrete-time energy passive: before={} after={}",
+            rep.ke_before,
+            rep.ke_after
+        );
     }
 }

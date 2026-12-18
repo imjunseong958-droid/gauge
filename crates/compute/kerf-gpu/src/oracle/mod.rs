@@ -1089,6 +1089,8 @@ mod tests {
             d_mass: Some(d_mass),
             stiff_ratio: vec![0.8; n],
             edges,
+            node_pos: None,
+            nullspace_zero_mean: None,
         };
         let g_phys: Vec<[f32; 3]> = (0..n)
             .map(|i| [((i as f32) * 0.4).sin(), ((i as f32) * 0.7).cos(), 0.2])

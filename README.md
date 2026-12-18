@@ -92,10 +92,10 @@ with no transcriber required).
 
 ## Models, providers, and generation
 
-Embedded GEODE physics capsules (`.kmdl`, model generation `1.x`, PolyForm Noncommercial 1.0.0)
-load automatically from `~/.kerf/models/` (`geode.kmdl`, `geode_pro.kmdl`, `geode_core.kmdl`, or
-`geode_nano.kmdl`, or the path in `KERF_GEODE_KMDL`; set `KERF_GEODE_KMDL=off` to force analytical
-fallback).
+Embedded GEODE physics capsules (`.kmdl`, model generation `1.x` / `2.x`, PolyForm Noncommercial 1.0.0)
+load automatically from `~/.kerf/models/` (`geode.kmdl`, `geode_pro.kmdl`, `geode_core.kmdl`,
+`geode_spd_core.kmdl`, or `geode_nano.kmdl`, or the path in `KERF_GEODE_KMDL`; set
+`KERF_GEODE_KMDL=off` to force analytical fallback).
 For built-in chat/terminal (not needed for `kerf-mcp`),
 connect an API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, with optional
 `--provider`, `--model`, `--base-url`) or use an installed local CLI (`Claude

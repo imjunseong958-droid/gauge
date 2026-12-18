@@ -1236,6 +1236,8 @@ module crates/core/kerf-oracle/src/capsule/op_graph.rs
 module crates/core/kerf-oracle/src/embedded/geode/mod.rs
 module crates/core/kerf-oracle/src/embedded/geode/operator.rs
 module crates/core/kerf-oracle/src/embedded/geode/sheaf.rs
+module crates/core/kerf-oracle/src/embedded/geode/sheaf_ops.rs
+module crates/core/kerf-oracle/src/embedded/geode/spec.rs
 module crates/core/kerf-oracle/src/embedded/mod.rs
 module crates/core/kerf-oracle/src/embedded/variational.rs
 module crates/core/kerf-oracle/src/lib.rs

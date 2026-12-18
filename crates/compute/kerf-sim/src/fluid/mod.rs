@@ -27,7 +27,10 @@ pub use kerf_geom::vdb::{
     SparseVolume as SparseVolumeGrid, EMPTY_VOLUME_BLOCK as EMPTY_BLOCK,
     LEAF_VOXELS as VOLUME_BLOCK_VOXELS,
 };
-pub use mgpcg::{MgVcyclePreconditioner, MgpcgWorkspace};
+pub use mgpcg::{
+    apply_geode_sgs_mac_velocities, select_fluid_preconditioner, GeodeCoarseBrickPreconditioner,
+    MgVcyclePreconditioner, MgpcgWorkspace,
+};
 pub use sgs::{
     compute_stability_metrics, FluidStabilityMetrics, TurbulenceModel, WavePacketSgsConfig,
     WavePacketSgsSlot, WavePacketSgsState,
@@ -569,54 +572,32 @@ impl FluidGrid {
         let dims = [self.nx, self.ny, self.nz];
         let max_div_before = self.compute_max_divergence();
         let mut used_gpu = false;
-
-        if let Some((nu, nv, nw)) = project_gpu(
-            dims,
-            self.cfg.voxel_size,
-            self.cfg.pressure_iters,
-            self.cfg.sor_omega,
-            self.cfg.open_top,
-            &self.u,
-            &self.v,
-            &self.w,
-        ) {
-            if nu.len() == self.u.len() && nv.len() == self.v.len() && nw.len() == self.w.len() {
-                self.u = nu;
-                self.v = nv;
-                self.w = nw;
+        let mut project_pass = |this: &mut Self| {
+            if let Some((nu, nv, nw)) = project_gpu(
+                dims,
+                this.cfg.voxel_size,
+                this.cfg.pressure_iters,
+                this.cfg.sor_omega,
+                this.cfg.open_top,
+                &this.u,
+                &this.v,
+                &this.w,
+            ) && nu.len() == this.u.len()
+                && nv.len() == this.v.len()
+                && nw.len() == this.w.len()
+            {
+                (this.u, this.v, this.w) = (nu, nv, nw);
                 used_gpu = true;
             } else {
-                let _ = self.project_pressure(dt, None);
+                let _ = this.project_pressure(dt, None);
             }
-        } else {
-            let _ = self.project_pressure(dt, None);
-        }
+        };
 
+        project_pass(self);
         let max_div_after = self.compute_max_divergence();
         self.advect_velocities(dt);
         self.enforce_boundary_velocities();
-
-        if let Some((nu, nv, nw)) = project_gpu(
-            dims,
-            self.cfg.voxel_size,
-            self.cfg.pressure_iters,
-            self.cfg.sor_omega,
-            self.cfg.open_top,
-            &self.u,
-            &self.v,
-            &self.w,
-        ) {
-            if nu.len() == self.u.len() && nv.len() == self.v.len() && nw.len() == self.w.len() {
-                self.u = nu;
-                self.v = nv;
-                self.w = nw;
-                used_gpu = true;
-            } else {
-                let _ = self.project_pressure(dt, None);
-            }
-        } else {
-            let _ = self.project_pressure(dt, None);
-        }
+        project_pass(self);
         let final_div = self.compute_max_divergence().min(max_div_after);
 
         let dens_gpu = advect_gpu(
@@ -818,6 +799,24 @@ impl FluidGrid {
         let _ = self.project_pressure(dt_clamped, precond);
         self.advect_scalars_maccormack(dt_clamped);
         reactions
+    }
+
+    /// Apply GEODE 2.0 Track 6 GENERIC conservative-flux SGS closure onto coarse 3D velocity bricks.
+    pub fn apply_geode_sgs_closure(
+        &mut self,
+        dt: f32,
+        slot: &dyn kerf_oracle::VariationalStepSlot,
+    ) -> Option<kerf_oracle::GeodeSgsReport> {
+        let dims = [self.nx, self.ny, self.nz];
+        apply_geode_sgs_mac_velocities(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            &mut self.u,
+            &mut self.v,
+            &mut self.w,
+            slot,
+        )
     }
 
     fn apply_turbulence(&mut self, dt: f32) {

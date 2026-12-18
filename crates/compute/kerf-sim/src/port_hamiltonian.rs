@@ -471,6 +471,8 @@ impl CoupledPhsWorld {
             d_mass: Some(d_mass),
             stiff_ratio,
             edges,
+            node_pos: None,
+            nullspace_zero_mean: None,
         }
     }
 

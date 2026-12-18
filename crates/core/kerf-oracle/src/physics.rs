@@ -116,6 +116,12 @@ pub trait VariationalEnergy: Send + Sync {
     fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
         None
     }
+
+    /// Optional per-node physical stalk type (`GEODE_FIBER_*`, length `q.len() / 3`) handed to
+    /// multiphysics sheaf solvers (such as [`crate::CapsuleGeodeSlot`]).
+    fn fiber_kinds(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// Stopping and safety controls for [`PhysicsOptimizer::minimize`].

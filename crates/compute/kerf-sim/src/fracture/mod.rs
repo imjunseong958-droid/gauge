@@ -28,7 +28,7 @@ use kerf_model::Time;
 
 use crate::world::DEFAULT_STEP_FLICKS;
 
-pub use equilibrium::StructuralEquilibriumReport;
+pub use equilibrium::{FracturePrecondBuilder, StructuralEquilibriumReport};
 use narrowphase::{
     angular_inv_inertia, apply_angular_correction, apply_positional_impulse,
     apply_velocity_impulse, effective_inv_mass, shard_contact,
@@ -333,17 +333,19 @@ impl FractureWorld {
     /// Explicitly run the sparse 6×6 block structural equilibrium analysis on all grounded static
     /// clusters, returning the stress/locking report.
     pub fn solve_static_equilibrium(&mut self) -> StructuralEquilibriumReport {
+        self.solve_static_equilibrium_with_preconditioner(None)
+    }
+
+    /// Run sparse 6×6 block structural equilibrium with an optional SPD preconditioner builder
+    /// (e.g. GEODE over the `2*m`-node linear+angular cluster graph), falling back automatically
+    /// to Block-Jacobi whenever `precond_builder` is `None` or returns a non-descent direction.
+    pub fn solve_static_equilibrium_with_preconditioner(
+        &mut self,
+        precond_builder: Option<equilibrium::FracturePrecondBuilder<'_>>,
+    ) -> StructuralEquilibriumReport {
         self.sync_internal_buffers();
         self.equilibrium_dirty = false;
-        equilibrium::solve_static_equilibrium(
-            self.time,
-            &self.config,
-            &self.pieces,
-            &mut self.bonds,
-            &self.planes,
-            &mut self.break_events,
-            &mut self.static_cluster_locked,
-        )
+        equilibrium::solve_static_equilibrium_with_preconditioner(self, precond_builder)
     }
 
     /// Whether `body_idx` is currently asleep or locked in a verified static equilibrium cluster.
@@ -1094,6 +1096,40 @@ mod tests {
         assert!(
             (new_mass - orig_mass).abs() < 1e-2,
             "runtime impact fracture must conserve total mass: orig={orig_mass}, new={new_mass}"
+        );
+    }
+
+    #[test]
+    fn fracture_equilibrium_with_geode_preconditioner_matches_default() {
+        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, SpdOperator};
+        use std::sync::Arc;
+
+        let (_, stress) = bracket(6, 1.0);
+        let dt = DEFAULT_STEP_FLICKS as f64 / FLICKS_PER_SECOND as f64;
+        let (mut world_default, _) = bracket(6, 2.0 * stress * dt);
+        let mut world_geode = world_default.clone();
+
+        let rep_default = world_default.solve_static_equilibrium();
+        let cap = build_geode_capsule("kerf.fracture.geode", GeodeHyper::nano(), true, 47).unwrap();
+        let slot = CapsuleGeodeSlot::new(Arc::new(cap)).unwrap();
+        let builder = |graph: &kerf_oracle::GeodeSheafGraph,
+                       g_phys: &[[f32; 3]]|
+         -> Option<Box<dyn SpdOperator>> {
+            slot.build_spd_operator_from_graph(graph, g_phys)
+                .ok()
+                .map(|op| Box::new(op) as Box<dyn SpdOperator>)
+        };
+        let rep_geode = world_geode.solve_static_equilibrium_with_preconditioner(Some(&builder));
+
+        assert_eq!(rep_geode.grounded_clusters, rep_default.grounded_clusters);
+        assert_eq!(rep_geode.locked_pieces, rep_default.locked_pieces);
+        assert_eq!(rep_geode.bonds_broken, rep_default.bonds_broken);
+        assert_eq!(rep_geode.unresolved_clusters, 0);
+        assert!(
+            (rep_geode.max_stress_ratio - rep_default.max_stress_ratio).abs() < 1e-5,
+            "GEODE-preconditioned fracture equilibrium diverged from default: geode={} default={}",
+            rep_geode.max_stress_ratio,
+            rep_default.max_stress_ratio
         );
     }
 }

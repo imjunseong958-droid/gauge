@@ -1,12 +1,255 @@
 //! Exact global Symmetric Positive-Definite (SPD) GEODE Head-1 linear operator.
 
 use super::sheaf::{
-    dot3, mat3_mul_vec, prolongate_vec, restrict_vec, GeodeAmgLevel, GeodeSheafEdge,
+    dot3, mat3_mul_vec, prolongate_vec, restrict_vec, GeodeAmgHierarchy, GeodeAmgLevel,
+    GeodeSheafEdge,
 };
-use super::{GeodeHyper, GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS};
 use crate::capsule::{EmbeddedSlotKind, ModelArchitecture, ModelCapsule};
 use crate::physics::SpdOperator;
 use crate::{OracleError, OracleResult};
+
+#[inline]
+pub(super) fn silu_f32(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+pub(super) fn sigmoid_f32(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+pub(super) fn softplus_f32(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+pub(super) fn dense_layer_silu(
+    x: &[f32],
+    w: &[f32],
+    b: &[f32],
+    d_in: usize,
+    d_out: usize,
+    act: bool,
+    out: &mut [f32],
+) {
+    let x_slice = &x[..d_in];
+    for (row, (&bo, slot)) in w
+        .chunks_exact(d_in)
+        .zip(b.iter().zip(out.iter_mut()))
+        .take(d_out)
+    {
+        let mut acc = bo;
+        for (&wi, &xi) in row.iter().zip(x_slice) {
+            acc += wi * xi;
+        }
+        *slot = if act { silu_f32(acc) } else { acc };
+    }
+}
+
+/// Prepared Level-0 inputs shared between CPU [`super::CapsuleGeodeSlot`] and GPU WGSL GEODE kernels.
+#[derive(Clone, Debug)]
+pub struct GeodePreparedStep {
+    pub hierarchy: GeodeAmgHierarchy,
+    pub g_lvls: Vec<Vec<[f32; 3]>>,
+    pub s1_lvls: Vec<Vec<[f32; 3]>>,
+    pub s2_lvls: Vec<Vec<[f32; 3]>>,
+    pub y_lvls: Vec<Vec<[f32; 3]>>,
+    pub rt_lvls: Vec<Vec<[f32; 3]>>,
+    pub tr_lvls: Vec<Vec<f32>>,
+    pub s_rob: f32,
+    pub iteration: usize,
+    pub edge_feats_0: Vec<f32>,
+    pub inv_sqrt_deg_0: Vec<f32>,
+    pub node_inputs_0: Vec<f32>,
+    pub u_basis_0: Vec<[[f32; 3]; 4]>,
+    pub has_trunc_0: Vec<f32>,
+    pub g_hats_0: Vec<[f32; 3]>,
+}
+
+/// Exact $O(3)$-invariant scalar node feature count for GEODE (`NodeMLP` input without memory).
+pub const GEODE_NODE_SCALARS: usize = 22;
+
+/// Exact $O(3)$-invariant, endpoint-symmetric scalar edge feature count for GEODE (`EdgeMLP`).
+pub const GEODE_EDGE_SCALARS: usize = 11;
+
+/// Canonical GEODE physical stalk kind (`fiber_kind`): deformable vertex / particle ($\mathbb{R}^3$ polar).
+pub const GEODE_FIBER_DEFORMABLE: u8 = 0;
+/// Canonical GEODE physical stalk kind (`fiber_kind`): rigid body center-of-mass translation ($\mathbb{R}^3$ polar).
+pub const GEODE_FIBER_RIGID_LINEAR: u8 = 1;
+/// Canonical GEODE physical stalk kind (`fiber_kind`): rigid body rotation ($\mathfrak{so}(3)$ axial).
+pub const GEODE_FIBER_RIGID_ANGULAR: u8 = 2;
+/// Canonical GEODE physical stalk kind (`fiber_kind`): Cosserat rod material frame ($\mathfrak{so}(3)$ axial).
+pub const GEODE_FIBER_COSSERAT_ROD: u8 = 3;
+
+/// Canonical GEODE sheaf 1-cell kind (`edge_kind` one-hot channel `[7]`): elastic membrane / stretch / tet.
+pub const GEODE_EDGE_ELASTIC: u8 = 0;
+/// Canonical GEODE sheaf 1-cell kind (`edge_kind` one-hot channel `[8]`): bending hinge / Cosserat Darboux.
+pub const GEODE_EDGE_BENDING: u8 = 1;
+/// Canonical GEODE sheaf 1-cell kind (`edge_kind` one-hot channel `[9]`): active rigid / self-collision contact.
+pub const GEODE_EDGE_CONTACT: u8 = 2;
+/// Canonical GEODE sheaf 1-cell kind (`edge_kind` one-hot channel `[10]`): Dirac port / glue bond / constraint coupling.
+pub const GEODE_EDGE_COUPLING: u8 = 3;
+
+/// Architectural hyperparameters stored in the 10-float `geode_hyper` tensor of a `Geode` `.kmdl`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeodeHyper {
+    pub hidden_node: usize,
+    pub hidden_edge: usize,
+    pub mem_dim: usize,
+    pub num_levels: usize,
+    pub spd_floor: f32,
+    pub edge_gain_max: f32,
+    pub momentum_max_ratio: f32,
+    pub use_anisotropic_edge: bool,
+    pub coarse_poly_order: usize,
+    pub use_phi_gating: bool,
+}
+
+impl GeodeHyper {
+    pub const fn nano() -> Self {
+        Self {
+            hidden_node: 32,
+            hidden_edge: 16,
+            mem_dim: 4,
+            num_levels: 3,
+            spd_floor: 0.05,
+            edge_gain_max: 0.45,
+            momentum_max_ratio: 0.75,
+            use_anisotropic_edge: true,
+            coarse_poly_order: 5,
+            use_phi_gating: true,
+        }
+    }
+
+    pub const fn core() -> Self {
+        Self {
+            hidden_node: 64,
+            hidden_edge: 24,
+            mem_dim: 8,
+            num_levels: 3,
+            spd_floor: 0.05,
+            edge_gain_max: 0.45,
+            momentum_max_ratio: 0.75,
+            use_anisotropic_edge: true,
+            coarse_poly_order: 5,
+            use_phi_gating: true,
+        }
+    }
+
+    pub const fn pro() -> Self {
+        Self {
+            hidden_node: 96,
+            hidden_edge: 32,
+            mem_dim: 16,
+            num_levels: 4,
+            spd_floor: 0.05,
+            edge_gain_max: 0.45,
+            momentum_max_ratio: 0.75,
+            use_anisotropic_edge: true,
+            coarse_poly_order: 5,
+            use_phi_gating: true,
+        }
+    }
+}
+
+impl Default for GeodeHyper {
+    fn default() -> Self {
+        Self::core()
+    }
+}
+
+/// Exact $O(3)$-equivariant symmetric square root and inverse square root $(A^{1/2}, A^{-1/2})$
+/// for a 3×3 symmetric positive-definite matrix using exact `f64` cyclic Jacobi eigendecomposition.
+pub fn sym_sqrt_and_inv_sqrt_3x3(a: [f32; 9], eps: f32) -> ([f32; 9], [f32; 9]) {
+    let mut m = [
+        [
+            f64::from(a[0]),
+            0.5 * f64::from(a[1] + a[3]),
+            0.5 * f64::from(a[2] + a[6]),
+        ],
+        [
+            0.5 * f64::from(a[1] + a[3]),
+            f64::from(a[4]),
+            0.5 * f64::from(a[5] + a[7]),
+        ],
+        [
+            0.5 * f64::from(a[2] + a[6]),
+            0.5 * f64::from(a[5] + a[7]),
+            f64::from(a[8]),
+        ],
+    ];
+    let mut q = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let scale = (m[0][0].abs() + m[1][1].abs() + m[2][2].abs()).max(1.0);
+    for _ in 0..12 {
+        let off = m[0][1].abs().max(m[0][2].abs()).max(m[1][2].abs());
+        if off <= 1e-15 * scale {
+            break;
+        }
+        for (p, r) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let apq = m[p][r];
+            if apq.abs() <= 1e-16 * scale {
+                continue;
+            }
+            let tau = (m[r][r] - m[p][p]) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            let app = m[p][p];
+            let arr = m[r][r];
+            m[p][p] = app - t * apq;
+            m[r][r] = arr + t * apq;
+            m[p][r] = 0.0;
+            m[r][p] = 0.0;
+            let k = 3 - p - r;
+            let apk = m[p][k];
+            let ark = m[r][k];
+            m[p][k] = c * apk - s * ark;
+            m[k][p] = m[p][k];
+            m[r][k] = s * apk + c * ark;
+            m[k][r] = m[r][k];
+            for row in &mut q {
+                let qp = row[p];
+                let qr = row[r];
+                row[p] = c * qp - s * qr;
+                row[r] = s * qp + c * qr;
+            }
+        }
+    }
+    let eps64 = f64::from(eps).max(1e-12);
+    let mut s_val = [0.0f64; 3];
+    let mut inv_val = [0.0f64; 3];
+    for k in 0..3 {
+        let lam = m[k][k].max(eps64);
+        s_val[k] = lam.sqrt();
+        inv_val[k] = 1.0 / s_val[k];
+    }
+    let mut d_sqrt = [0.0f32; 9];
+    let mut d_inv = [0.0f32; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut vs = 0.0f64;
+            let mut vi = 0.0f64;
+            for k in 0..3 {
+                let qij = q[i][k] * q[j][k];
+                vs += qij * s_val[k];
+                vi += qij * inv_val[k];
+            }
+            d_sqrt[i * 3 + j] = vs as f32;
+            d_inv[i * 3 + j] = vi as f32;
+        }
+    }
+    (d_sqrt, d_inv)
+}
 
 pub(super) fn apply_symmetric_sheaf_filter(
     v: &[[f32; 3]],

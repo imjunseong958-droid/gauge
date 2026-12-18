@@ -39,7 +39,8 @@ pub mod world;
 
 pub use arena::{
     ArenaEventKind, ArenaHeader, ArenaImpulseEvent, BodyKind, BodySoA, EventAndObsOut,
-    GridBrickPool, NodeKind, NodeSoA, SceneGeo, WorldArena, WORLD_ARENA_BUFFER_COUNT,
+    GridBrickPool, NodeKind, NodeSoA, SceneGeo, WorldArena, WorldArenaGeodeMap,
+    WORLD_ARENA_BUFFER_COUNT,
 };
 pub use articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,
@@ -64,8 +65,8 @@ pub use fluid::{
 };
 pub use fracture::{
     broadphase_aabb_pairs, compute_convex_aabb, gjk_epa_convex, polyhedral_mass_properties,
-    BreakEvent, ConvexContact, FracturePiece, FracturePlane, FractureSimConfig, FractureWorld,
-    GlueBond, PolyhedralInertia, StructuralEquilibriumReport,
+    BreakEvent, ConvexContact, FracturePiece, FracturePlane, FracturePrecondBuilder,
+    FractureSimConfig, FractureWorld, GlueBond, PolyhedralInertia, StructuralEquilibriumReport,
 };
 pub use ipc::{
     build_surface_ipc_problem, ccd_edge_edge_ca, ccd_point_plane, ccd_point_sphere,

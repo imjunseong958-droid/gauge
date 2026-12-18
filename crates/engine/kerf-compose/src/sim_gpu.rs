@@ -634,6 +634,16 @@ impl SimGpuBackend for WgpuSimBackend {
         kerf_gpu::shared()?.run_geode_step(capsule, budget, input, memory)
     }
 
+    fn build_geode_spd_operator(
+        &self,
+        capsule: &kerf_oracle::ModelCapsule,
+        budget: &kerf_oracle::ComputeBudget,
+        input: &kerf_oracle::VariationalStepInput<'_>,
+        memory: &mut kerf_oracle::VariationalStepMemory,
+    ) -> Option<kerf_oracle::GeodeLinearOperator> {
+        kerf_gpu::shared()?.build_geode_spd_operator(capsule, budget, input, memory)
+    }
+
     fn run_opgraph_capsule(
         &self,
         capsule: &kerf_oracle::ModelCapsule,
@@ -756,36 +766,23 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
             blackbody_t0: cfg.emission_threshold_kelvin,
             blackbody_scale: cfg.emission_scale,
         };
-        let rho_view = SparseVolumeView {
-            dims: [
-                density.dims[0] as u32,
-                density.dims[1] as u32,
-                density.dims[2] as u32,
-            ],
-            block_dims: [
-                density.block_dims[0] as u32,
-                density.block_dims[1] as u32,
-                density.block_dims[2] as u32,
-            ],
-            origin: density.origin,
-            voxel_size: density.voxel_size,
-            background: density.background,
-            block_index: &density.block_index,
-            blocks_flat: density.blocks.as_flattened(),
-        };
-        let temp_view = temperature.map(|tg| SparseVolumeView {
-            dims: [tg.dims[0] as u32, tg.dims[1] as u32, tg.dims[2] as u32],
-            block_dims: [
-                tg.block_dims[0] as u32,
-                tg.block_dims[1] as u32,
-                tg.block_dims[2] as u32,
-            ],
-            origin: tg.origin,
-            voxel_size: tg.voxel_size,
-            background: tg.background,
-            block_index: &tg.block_index,
-            blocks_flat: tg.blocks.as_flattened(),
-        });
+        fn vol_view(v: &kerf_geom::vdb::SparseVolume) -> SparseVolumeView<'_> {
+            SparseVolumeView {
+                dims: [v.dims[0] as u32, v.dims[1] as u32, v.dims[2] as u32],
+                block_dims: [
+                    v.block_dims[0] as u32,
+                    v.block_dims[1] as u32,
+                    v.block_dims[2] as u32,
+                ],
+                origin: v.origin,
+                voxel_size: v.voxel_size,
+                background: v.background,
+                block_index: &v.block_index,
+                blocks_flat: v.blocks.as_flattened(),
+            }
+        }
+        let rho_view = vol_view(density);
+        let temp_view = temperature.map(vol_view);
 
         let (rgba, aov) = gpu.raymarch_sparse_volume_acescg_aov(&params, rho_view, temp_view)?;
         let mut r_ch = Vec::with_capacity(npix);

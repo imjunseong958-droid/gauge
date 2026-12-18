@@ -1,4 +1,4 @@
-//! Runtime registry assembling zero-model defaults and optional neural oracles.
+//! Runtime registry assembling embedded/external model oracles with deterministic analytical fallbacks.
 
 use crate::audio::{AudioOracle, MusicSketchOracle, SilentAudioOracle};
 use crate::capsule::ModelCapsule;
@@ -72,8 +72,8 @@ pub struct OracleManifest {
 /// - **Plane 2 (`physics`, `render`, `audio`, `music`)**: whole-step / out-of-band solvers and
 ///   generative synthesis oracles (`PosteriorOracle`, `RenderOracle`, `MusicSketchOracle`).
 ///
-/// [`OracleRegistry::zero_model`] constructs a 100% deterministic, offline-capable default stack
-/// with zero external model dependencies.
+/// [`OracleRegistry::zero_model`] constructs an offline analytical baseline stack with no loaded
+/// `.kmdl` capsules or external models.
 #[derive(Clone)]
 pub struct OracleRegistry {
     pub physics: Arc<dyn PhysicsOptimizer>,
@@ -91,7 +91,8 @@ impl Default for OracleRegistry {
 }
 
 impl OracleRegistry {
-    /// Construct the deterministic zero-model default oracle stack (Plane 1 + Plane 2).
+    /// Construct the offline analytical baseline oracle stack (Plane 1 + Plane 2) with no loaded
+    /// model capsules.
     pub fn zero_model() -> Self {
         Self {
             physics: Arc::new(BacktrackingGradientOptimizer::default()),

@@ -12,12 +12,12 @@ Industrial Kerf is a native, code-first, agent-driven 4D spacetime simulation, e
 
 One unified spacetime engine — zero bolted-on sub-engines — structured so capabilities are composed on demand:
 
-- **Agent-First Code Surface (`kpy` Python SDK + 3-Tool MCP)**: `kpy` exists so autonomous agents and engineers control the entire 4D spacetime directly in concise Python — timeline cuts & stratified time-warps (`Project`, `Sequence`), Houdini-style procedural SOP/VDB/Wrangle geometry (`kpy.Geo`), multi-physics & inverse design (`kpy.sim`), closed-loop robotics environments & domain randomization (`kpy.env`), procedural SFX (`kpy.sfx`), lazy music/MIDI/plugin production (`kpy.music` + Sound Atlas progressive disclosure), E-Graph differentiable kernels (`Kernel`, `Transition`), zero-model Rust solvers (`kpy.solve`), and Posterior v2 (`.kpb2`) diffusion packets — all compiling into atomic CAS-backed transactions.
+- **Agent-First Code Surface (`kpy` Python SDK + 3-Tool MCP)**: `kpy` exists so autonomous agents and engineers control the entire 4D spacetime directly in concise Python — timeline cuts & stratified time-warps (`Project`, `Sequence`), Houdini-style procedural SOP/VDB/Wrangle geometry (`kpy.Geo`), multi-physics & inverse design (`kpy.sim`), closed-loop robotics environments & domain randomization (`kpy.env`), procedural SFX (`kpy.sfx`), lazy music/MIDI/plugin production (`kpy.music` + Sound Atlas progressive disclosure), E-Graph differentiable kernels (`Kernel`, `Transition`), native Rust vision/camera solvers (`kpy.solve`), and Posterior v2 (`.kpb2`) diffusion packets — all compiling into atomic CAS-backed transactions.
 - **Single Declarative IR & Film/Robotics Interchange (`project.kerf`, `.kerfpreset`, `.kerfpatch`, `.mid`, `.usda`, `.exr`, `.kvdb`, `kerfd`)**: `kerfd` owns revisions, proposals, diffs, and atomic undo over a single Merkle-hashed project IR (`kerf-model`) on an exact integer `Flicks` ($705{,}600{,}000\text{ Hz}$) clock unifying video frames, physics substeps, robot control ticks, audio samples, and rational `TempoMap` beat morphisms. Heavy payloads (meshes, sparse $8^3$ volumes, MIDI clips, plugin state snapshots) bind cleanly as content-addressed sidecars, keeping Git diffs and agent context compact.
 - **Unified 4D Spacetime Engine (Rust + WGSL/OpenCL/CPU)**:
   - **Physics & Multi-Physics Core (`kerf-sim` + `kerf-world` + `kerf-gpu`)**: Deterministic $SE(3)$ rigid bodies, Featherstone $O(n)$ ABA articulated robots (URDF/UsdSkel), Voronoi fracture + breakable XPBD glue, intersection-free IPC $C^2$ log-barrier + GPU graph-colored AVBD cloth, 1D Cosserat rods, GPU-resident fused G2P2G MLS-MPM/APIC continua (liquid/elastic/snow), Eulerian 3D MAC Pyro/Smoke fluid, and energy-preserving Port-Hamiltonian Dirac coupling — serving both single-world cinema ($B=1$) and closed-loop multimodal robot environments (RGB/Depth/Normals/Flow/IDs, LiDAR, 6-axis F/T, Tactile, IMU, Modal Foley).
   - **Unified Streaming Audio/MIDI DAG (`kerf-audio` + `kerf-plugin-host`)**: Sharp sound boundary inside **one** sample-accurate DAG mixer with aux sends and topological longest-path PDC — **procedural SFX and physics-synchronized modal foley** are synthesized natively in Rust (`audio.sfx`, `audio.foley`), while **external virtual instruments and effects (CLAP 1.2 via SHM-v2 worker pool + `.kerfpatch` vaults + `.vstpreset`/NKS Sound Atlas discovery)** power music (`audio.midi`, `audio.plugin`) directly on the shared timeline alongside decoded media, live playback, render, and audio-reactive visuals.
-  - **Unified Optics, Kernels & Open Neural/Diffusion Oracles (`kerf-compose` + `kerf-kernel` + `kerf-oracle` + `kerf-render`)**: Compiles the spacetime worldsheet once (`CompiledWorldsheet`) with 2D/4D DoD/RoI pruning, E-Graph-fused differentiable kernels across `Image`, `Surface`, `Geometry`, `Audio`, and `Field` domains, linear ACEScg multi-AOV rendering (`.exr`), and open Lyapunov/epistemic-guarded hooks for neural physics optimizers (`PhysicsOptimizer`), generative video/appearance diffusion (`PosteriorOracle` / `.kpb2`), and spatial/sketch acoustics (`AudioOracle`, `MusicSketchOracle`). FFmpeg/ffprobe act only as controlled sidecars for decode/encode/probe.
+  - **Unified Optics, Kernels & Neural/Diffusion Oracles (`kerf-compose` + `kerf-kernel` + `kerf-oracle` + `kerf-render`)**: Compiles the spacetime worldsheet once (`CompiledWorldsheet`) with 2D/4D DoD/RoI pruning, E-Graph-fused differentiable kernels across `Image`, `Surface`, `Geometry`, `Audio`, and `Field` domains, linear ACEScg multi-AOV rendering (`.exr`), native embedded GEODE (`.kmdl`) SPD physics operators guarded by analytical fallbacks (`PhysicsOptimizer`), generative video/appearance diffusion (`PosteriorOracle` / `.kpb2`), and spatial/sketch acoustics (`AudioOracle`, `MusicSketchOracle`). FFmpeg/ffprobe act only as controlled sidecars for decode/encode/probe.
 
 ## Build and run
 
@@ -90,9 +90,11 @@ native audio-capable MCP agents can inspect bounded raw audio clips directly via
 `observe` `measure` with `audio: true` (emitted as MCP `audio` content blocks,
 with no transcriber required).
 
-## Providers and generation
+## Models, providers, and generation
 
-Kerf ships no AI models. For built-in chat/terminal (not needed for `kerf-mcp`),
+Embedded GEODE physics capsules (`.kmdl`) load automatically from `~/.kerf/models/geode.kmdl`
+(or the path in `KERF_GEODE_KMDL`; set `KERF_GEODE_KMDL=off` to force analytical fallback).
+For built-in chat/terminal (not needed for `kerf-mcp`),
 connect an API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, with optional
 `--provider`, `--model`, `--base-url`) or use an installed local CLI (`Claude
 Code` or `Codex`) in **Settings → Chat**.

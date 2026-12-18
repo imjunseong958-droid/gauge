@@ -756,7 +756,8 @@ impl Default for EmbeddedRegistry {
 }
 
 impl EmbeddedRegistry {
-    /// Construct an empty, strictly zero-model Plane 1 vessel with default in-loop budgets.
+    /// Construct an empty analytical-only Plane 1 vessel with default in-loop budgets (before
+    /// installing `.kmdl` capsules).
     pub fn zero_model() -> Self {
         Self {
             budget: ComputeBudget::default(),

@@ -49,8 +49,9 @@ pub use render::encoder::{
 };
 
 /// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid),
-/// AOV rendering backends, and the default zero-model + 4D spatial audio [`kerf_oracle::OracleRegistry`]
-/// so every CLI, worker, MCP, editor, and `SimEnv` entry point shares ONE unified runtime.
+/// AOV rendering backends, and the unified physics (GEODE `.kmdl` + L-BFGS fallback) + 4D spatial
+/// audio [`kerf_oracle::OracleRegistry`] so every CLI, worker, MCP, editor, and `SimEnv` entry
+/// point shares ONE unified runtime.
 #[expect(
     clippy::disallowed_methods,
     reason = "the one place the engine's backends and oracles are installed"
@@ -63,13 +64,10 @@ pub fn init_unified_backends() {
     kerf_oracle::register_global_oracle_registry_if_unset(default_oracle_registry);
 }
 
-/// Construct the default unified [`kerf_oracle::OracleRegistry`] wired with deterministic
-/// Plane 1 embedded operators (MG V-cycle preconditioner + guarded Wave-Packet SGS) and Plane 2
-/// zero-model L-BFGS physics optimization + [`kerf_audio::SpatialFoleyAudioOracle`] spatial acoustics.
-///
-/// When the user has placed a validated GEODE capsule at `~/.kerf/models/geode.kmdl`
-/// (or pointed `KERF_GEODE_KMDL` at a `.kmdl` file), it is verified via SHA-256, installed into
-/// Plane 1 with GPU acceleration, and guarded by deterministic L-BFGS fallback.
+/// Construct the default unified [`kerf_oracle::OracleRegistry`] wired with Plane 1 embedded
+/// operators (GEODE `.kmdl` variational capsule when installed at `~/.kerf/models/geode.kmdl` or
+/// `KERF_GEODE_KMDL`, MG V-cycle preconditioner, and guarded Wave-Packet SGS) plus deterministic
+/// L-BFGS fallback and [`kerf_audio::SpatialFoleyAudioOracle`] spatial acoustics.
 pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {
     let mut embedded = kerf_world::backend::default_embedded_registry();
     let lbfgs: std::sync::Arc<dyn kerf_oracle::PhysicsOptimizer> =

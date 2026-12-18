@@ -161,9 +161,8 @@ pub struct MusicSketchResponse {
 
 /// Pluggable external music generation oracle (Audio-as-Query / Sketch Oracle).
 ///
-/// Mirrors [`crate::RenderOracle`]: Kerf stays strictly zero-model by default, and external
-/// audio/music generation models plug in here without pulling HTTP or model SDK code into the
-/// core engine.
+/// Mirrors [`crate::RenderOracle`]: external audio/music generation models plug in here
+/// without pulling HTTP or model SDK code into the core engine.
 pub trait MusicSketchOracle: Send + Sync {
     fn descriptor(&self) -> OracleDescriptor;
 

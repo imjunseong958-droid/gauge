@@ -12,7 +12,7 @@
 //! - [`IpcSurfaceEnergy`]: wraps [`crate::surface::SurfaceVariationalEnergy`] with rigid obstacle
 //!   barriers and spatial-hashed vertex-triangle self-collision barriers, implementing
 //!   [`kerf_oracle::VariationalEnergy`] (including [`VariationalEnergy::max_feasible_step`]) so
-//!   both deterministic zero-model optimizers and guarded GEODE optimizers stay strictly
+//!   both deterministic analytical optimizers and guarded GEODE optimizers stay strictly
 //!   intersection-free and Lyapunov-monotone.
 
 mod pairs;
@@ -404,7 +404,6 @@ pub struct IpcSurfaceEnergy {
     cfg: IpcConfig,
     /// Optional fixed vertex mask (`true` = free, `false` = pinned/static).
     free: Vec<bool>,
-    topology: kerf_oracle::GraphTopologyOwned,
 }
 
 impl IpcSurfaceEnergy {
@@ -418,22 +417,12 @@ impl IpcSurfaceEnergy {
         cfg.validate()?;
         let n = inv_mass.len() / 3;
         let free = (0..n).map(|i| inv_mass[i * 3] > 0.0).collect();
-        let h_diag = base.diagonal_hessian();
-        let mean_stiff = if n > 0 {
-            let sum: f64 = (0..n).map(|i| h_diag[i * 3]).sum();
-            (sum / (n as f64 * 4.0)) as f32
-        } else {
-            1.0
-        };
-        let topology =
-            kerf_oracle::GraphTopologyOwned::from_triangles(n, &triangles, &[], mean_stiff);
         Ok(Self {
             base,
             pairs: SelfPairs::new(triangles, cfg.d_hat),
             obstacles,
             cfg,
             free,
-            topology,
         })
     }
 
@@ -624,7 +613,7 @@ impl VariationalEnergy for IpcSurfaceEnergy {
     }
 
     fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
-        Some(self.topology.as_ref())
+        self.base.graph_topology()
     }
 
     fn diagonal_hessian(&self, q: &[f64]) -> Option<Vec<f64>> {
@@ -702,7 +691,7 @@ pub fn build_surface_ipc_problem(
 }
 
 /// Advance a deformable DEC surface by one IPC-protected variational tick using any pluggable
-/// [`PhysicsOptimizer`] (zero-model or guarded GEODE).
+/// [`PhysicsOptimizer`] (analytical or guarded GEODE).
 ///
 /// Guarantees strictly intersection-free positions ($d > 0$ against all obstacles and non-incident
 /// triangles when started from a feasible state) and monotone incremental-potential descent.
@@ -780,6 +769,20 @@ mod tests {
         };
         let (vstate, energy) =
             build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), vec![], cfg).unwrap();
+
+        // 0. Graph topology preserves true rest edge lengths and pure elastic stiffness (0 when stretch_k == 0).
+        let topo = energy
+            .graph_topology()
+            .expect("IpcSurfaceEnergy must expose graph topology");
+        assert!(
+            topo.edge_rest_len.iter().all(|&l| l > 0.1),
+            "expected true Euclidean rest lengths, got {:?}",
+            topo.edge_rest_len
+        );
+        assert!(
+            topo.edge_stiffness.iter().all(|&k| k == 0.0),
+            "zero stretch_stiffness must not leak inertial mass into edge stiffness"
+        );
 
         // 1. Finite-difference gradient check on EE barrier along Y.
         let eval0 = energy.evaluate(&vstate.q);

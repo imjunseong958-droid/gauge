@@ -419,6 +419,36 @@ impl GraphTopologyOwned {
         }
     }
 
+    /// Build a CSR graph from an existing CSR Laplacian (`row_ptr`, `col_idx`, per-edge `weights`),
+    /// rest vertex positions, and a uniform stiffness multiplier `scale`.
+    pub fn from_csr_weights(
+        row_ptr: &[usize],
+        col_idx: &[usize],
+        weights: &[f64],
+        rest_pos: &[[f64; 3]],
+        scale: f64,
+    ) -> Self {
+        let mut edge_rest_len = Vec::with_capacity(col_idx.len());
+        let mut edge_stiffness = Vec::with_capacity(col_idx.len());
+        for (i, row) in row_ptr.windows(2).enumerate() {
+            let pi = rest_pos.get(i).copied().unwrap_or([0.0; 3]);
+            for (local, &col) in col_idx[row[0]..row[1]].iter().enumerate() {
+                let pj = rest_pos.get(col).copied().unwrap_or([0.0; 3]);
+                let d = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
+                edge_rest_len.push(len.max(1e-6));
+                let w = weights.get(row[0] + local).copied().unwrap_or(1.0);
+                edge_stiffness.push((scale * w).max(0.0) as f32);
+            }
+        }
+        Self {
+            row_ptr: row_ptr.iter().map(|&r| r as u32).collect(),
+            col_idx: col_idx.iter().map(|&c| c as u32).collect(),
+            edge_rest_len,
+            edge_stiffness,
+        }
+    }
+
     #[inline]
     pub fn as_ref(&self) -> GraphTopologyRef<'_> {
         GraphTopologyRef {

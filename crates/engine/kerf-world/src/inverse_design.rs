@@ -25,8 +25,9 @@ use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
 use kerf_kernel::wrangle::{wrangle_param_jacobian, WrangleTarget};
 use kerf_media::error::{EngineError, Result};
 use kerf_oracle::{
-    solve_implicit_adjoint, AdjointConfig, EnergyEvaluation, OptimizeConfig, OracleContext,
-    VariationalEnergy, VariationalState,
+    solve_implicit_adjoint_preconditioned, AdjointConfig, CapsuleGeodeSlot, EmbeddedSlotKind,
+    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, ModelArchitecture, OptimizeConfig,
+    OracleContext, SpdOperator, VariationalEnergy, VariationalState, VariationalStepInput,
 };
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +157,77 @@ struct CoupledElasticEquilibrium<'a> {
     k_edge: f64,
     k_stretch: f64,
     k_bend: f64,
+    topology: GraphTopologyOwned,
+}
+
+impl<'a> CoupledElasticEquilibrium<'a> {
+    fn new(
+        rest: &'a [[f64; 3]],
+        edges: &'a [(usize, usize)],
+        dec_op: Option<&'a CotangentOperator>,
+        phys: &InversePhysicsSpec,
+    ) -> Self {
+        let k_anchor = phys.anchor_stiffness.max(1e-6);
+        let k_edge = phys.edge_stiffness.max(0.0);
+        let k_stretch = phys.stretch_stiffness.max(0.0);
+        let k_bend = phys.bending_stiffness.max(0.0);
+        let topology = if let Some(op) = dec_op
+            && k_stretch > 0.0
+        {
+            GraphTopologyOwned::from_csr_weights(
+                op.row_ptr(),
+                op.col_idx(),
+                op.positive_weights(),
+                rest,
+                k_stretch,
+            )
+        } else {
+            let n = rest.len();
+            let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for &(u, v) in edges {
+                if u < n && v < n && u != v {
+                    adj[u].push(v as u32);
+                    adj[v].push(u as u32);
+                }
+            }
+            let mut row_ptr = Vec::with_capacity(n + 1);
+            let mut col_idx = Vec::new();
+            let mut edge_rest_len = Vec::new();
+            let mut edge_stiffness = Vec::new();
+            row_ptr.push(0);
+            for (i, nbrs) in adj.iter_mut().enumerate() {
+                nbrs.sort_unstable();
+                nbrs.dedup();
+                let pi = rest[i];
+                for &j in nbrs.iter() {
+                    let pj = rest[j as usize];
+                    let d = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
+                    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
+                    col_idx.push(j);
+                    edge_rest_len.push(len.max(1e-6));
+                    edge_stiffness.push(k_edge as f32);
+                }
+                row_ptr.push(col_idx.len() as u32);
+            }
+            GraphTopologyOwned {
+                row_ptr,
+                col_idx,
+                edge_rest_len,
+                edge_stiffness,
+            }
+        };
+        Self {
+            rest,
+            edges,
+            dec_op,
+            gravity: phys.gravity,
+            k_anchor,
+            k_edge,
+            k_stretch,
+            k_bend,
+            topology,
+        }
+    }
 }
 
 impl CoupledElasticEquilibrium<'_> {
@@ -281,6 +353,40 @@ impl VariationalEnergy for CoupledElasticEquilibrium<'_> {
         }
         self.add_dec_linear_action(v, &mut hv, 1.0);
         hv
+    }
+
+    fn graph_topology(&self) -> Option<GraphTopologyRef<'_>> {
+        Some(self.topology.as_ref())
+    }
+
+    fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
+        let n = self.rest.len();
+        let mut diag = vec![self.k_anchor; n];
+        if self.k_edge > 0.0 {
+            for &(u, v) in self.edges {
+                if u < n && v < n {
+                    diag[u] += self.k_edge;
+                    diag[v] += self.k_edge;
+                }
+            }
+        }
+        if let Some(op) = self.dec_op {
+            if self.k_stretch > 0.0 {
+                for (d, &l) in diag.iter_mut().zip(op.diag_positive()) {
+                    *d += self.k_stretch * l;
+                }
+            }
+            if self.k_bend > 0.0 {
+                for (d, qd) in diag.iter_mut().zip(op.diag_bilaplacian_scaled()) {
+                    *d += self.k_bend * qd;
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(3 * n);
+        for d in diag {
+            out.extend_from_slice(&[d, d, d]);
+        }
+        Some(out)
     }
 }
 
@@ -421,16 +527,8 @@ impl WrangleInverseEnergy<'_> {
             for p in &deformed.positions {
                 q0.extend_from_slice(p);
             }
-            let inner_energy = CoupledElasticEquilibrium {
-                rest: &deformed.positions,
-                edges: self.edges,
-                dec_op: self.dec_op,
-                gravity: phys.gravity,
-                k_anchor: phys.anchor_stiffness.max(1e-6),
-                k_edge: phys.edge_stiffness.max(0.0),
-                k_stretch: phys.stretch_stiffness.max(0.0),
-                k_bend: phys.bending_stiffness.max(0.0),
-            };
+            let inner_energy =
+                CoupledElasticEquilibrium::new(&deformed.positions, self.edges, self.dec_op, phys);
             let state = VariationalState {
                 q: q0.clone(),
                 q_tilde: q0,
@@ -505,18 +603,8 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
             //   d(grad_q E)/d(theta_j) = -(k_anchor * I + k_edge * L_edge + k_stretch * L_+ + k_bend * Q) * J_j
             let k_anchor = phys.anchor_stiffness.max(1e-6);
             let k_edge = phys.edge_stiffness.max(0.0);
-            let k_stretch = phys.stretch_stiffness.max(0.0);
-            let k_bend = phys.bending_stiffness.max(0.0);
-            let inner_energy = CoupledElasticEquilibrium {
-                rest: &rest_geo.positions,
-                edges: self.edges,
-                dec_op: self.dec_op,
-                gravity: phys.gravity,
-                k_anchor,
-                k_edge,
-                k_stretch,
-                k_bend,
-            };
+            let inner_energy =
+                CoupledElasticEquilibrium::new(&rest_geo.positions, self.edges, self.dec_op, phys);
             let mut q_star = Vec::with_capacity(3 * n);
             for p in &active_positions {
                 q_star.extend_from_slice(p);
@@ -549,13 +637,41 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                 .collect();
 
             let inv_mass = vec![1.0; 3 * n];
-            match solve_implicit_adjoint(
+            let geode_op = kerf_oracle::global_oracle_registry()
+                .embedded
+                .capsule(EmbeddedSlotKind::VariationalStep)
+                .filter(|c| c.manifest.architecture == ModelArchitecture::Geode)
+                .and_then(|c| CapsuleGeodeSlot::new(std::sync::Arc::clone(c)).ok())
+                .and_then(|slot| {
+                    let q_f32: Vec<f32> = q_star.iter().map(|&v| v as f32).collect();
+                    let im_f32: Vec<f32> = inv_mass.iter().map(|&v| v as f32).collect();
+                    let g_f32: Vec<f32> = dloss_dq.iter().map(|&v| v as f32).collect();
+                    let h_f32: Option<Vec<f32>> = inner_energy
+                        .diagonal_hessian(&q_star)
+                        .map(|h| h.into_iter().map(|v| v as f32).collect());
+                    let inp = VariationalStepInput {
+                        q: &q_f32,
+                        q_tilde: &q_f32,
+                        inv_mass: &im_f32,
+                        grad: &g_f32,
+                        dt: 1.0,
+                        iteration: 0,
+                        topology: inner_energy.graph_topology(),
+                        grad_history: &[],
+                        delta_history: &[],
+                        proposed_delta_history: &[],
+                        diag_hessian: h_f32.as_deref(),
+                    };
+                    slot.build_spd_operator(&inp).ok()
+                });
+            match solve_implicit_adjoint_preconditioned(
                 &inv_mass,
                 &inner_energy,
                 &q_star,
                 &dloss_dq,
                 &dgrad_dtheta,
                 &AdjointConfig::default(),
+                geode_op.as_ref().map(|op| op as &dyn SpdOperator),
             ) {
                 Ok(adj) => adj.param_grad,
                 Err(_) => vec![0.0; k],

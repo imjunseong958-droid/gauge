@@ -792,7 +792,7 @@ impl VariationalStepSlot for CapsuleGeodeSlot {
     fn descriptor(&self) -> OracleDescriptor {
         OracleDescriptor {
             id: format!("kerf.kmdl.geode.{}", self.capsule.manifest.model_id),
-            name: format!("GEODE-v3({})", self.capsule.manifest.model_id),
+            name: format!("GEODE({})", self.capsule.manifest.model_id),
             kind: OracleBackendKind::LocalModel,
             deterministic: true,
             version: self.capsule.manifest.version.clone(),
@@ -1023,9 +1023,11 @@ mod tests {
             .zip(&dq_expected)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
+        let dq_norm = dq.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
         assert!(
-            max_o3_err < 1e-4,
-            "O(3) equivariance error too large: {max_o3_err}"
+            max_o3_err / dq_norm < 1e-5,
+            "O(3) equivariance relative error too large: abs={max_o3_err} rel={}",
+            max_o3_err / dq_norm
         );
 
         // 3. Exact global SPD symmetry & positivity of GeodeLinearOperator.

@@ -442,7 +442,13 @@ pub fn build_cloth_optimizer_from_kmdl(
                 full.display()
             ))
         })?;
-        (slot, fallback)
+        let analytical_fallback: Arc<dyn kerf_oracle::PhysicsOptimizer> =
+            if fallback.descriptor().kind == kerf_oracle::OracleBackendKind::Composite {
+                Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default())
+            } else {
+                fallback
+            };
+        (slot, analytical_fallback)
     } else if use_planar_dat
         && let Some(active_slot) = kerf_oracle::global_oracle_registry()
             .embedded
@@ -485,7 +491,8 @@ pub fn build_cloth_optimizer_from_kmdl(
 }
 
 /// Construct the default Plane 1 [`kerf_oracle::EmbeddedRegistry`] populated with Kerf's
-/// deterministic zero-model in-loop physics operators:
+/// deterministic analytical in-loop physics operators (which also serve as invariant-checked
+/// fallbacks when `.kmdl` capsules are installed):
 /// - [`kerf_sim::fluid::MgVcyclePreconditioner`] (also acts as automatic SPD fallback whenever a
 ///   `.kmdl` linear preconditioner capsule is hot-swapped in), and
 /// - [`kerf_sim::fluid::WavePacketSgsSlot`] wrapped in [`kerf_oracle::ConservativeClosureGuard`].

@@ -21,6 +21,54 @@ pub struct WorldVariationalEnergy {
     active: Vec<bool>,
     inv_h2: f64,
     constraints: Vec<Constraint>,
+    topology: kerf_oracle::GraphTopologyOwned,
+}
+
+fn build_world_constraint_topology(
+    nb: usize,
+    active: &[bool],
+    constraints: &[Constraint],
+) -> kerf_oracle::GraphTopologyOwned {
+    let mut adj: Vec<Vec<(u32, f32, f32)>> = vec![Vec::new(); nb];
+    for c in constraints {
+        if let Constraint::Distance {
+            a,
+            b,
+            rest_length,
+            compliance,
+        } = *c
+            && a < nb
+            && b < nb
+            && a != b
+            && active[a]
+            && active[b]
+        {
+            let k = (1.0 / compliance.max(MIN_COMPLIANCE)) as f32;
+            let rl = (rest_length as f32).max(1e-6);
+            adj[a].push((b as u32, rl, k));
+            adj[b].push((a as u32, rl, k));
+        }
+    }
+    let mut row_ptr = Vec::with_capacity(nb + 1);
+    let mut col_idx = Vec::new();
+    let mut edge_rest_len = Vec::new();
+    let mut edge_stiffness = Vec::new();
+    row_ptr.push(0);
+    for nbrs in &mut adj {
+        nbrs.sort_by_key(|x| x.0);
+        for &(j, rl, k) in nbrs.iter() {
+            col_idx.push(j);
+            edge_rest_len.push(rl);
+            edge_stiffness.push(k);
+        }
+        row_ptr.push(col_idx.len() as u32);
+    }
+    kerf_oracle::GraphTopologyOwned {
+        row_ptr,
+        col_idx,
+        edge_rest_len,
+        edge_stiffness,
+    }
 }
 
 impl WorldVariationalEnergy {
@@ -156,6 +204,47 @@ impl VariationalEnergy for WorldVariationalEnergy {
             residual_grad: grad,
         }
     }
+
+    fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
+        Some(self.topology.as_ref())
+    }
+
+    fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
+        let nb = self.mass.len();
+        let mut h = vec![0.0; nb * 3];
+        for i in 0..nb {
+            if self.mass[i] > 0.0 && self.active[i] {
+                let c = self.mass[i] * self.inv_h2;
+                h[i * 3..i * 3 + 3].fill(c);
+            }
+        }
+        for c in &self.constraints {
+            match *c {
+                Constraint::Distance {
+                    a, b, compliance, ..
+                } if a < nb && b < nb && self.active[a] && self.active[b] => {
+                    let k = 1.0 / compliance.max(MIN_COMPLIANCE);
+                    for idx in [a, b] {
+                        if self.mass[idx] > 0.0 {
+                            for axis in 0..3 {
+                                h[idx * 3 + axis] += k;
+                            }
+                        }
+                    }
+                }
+                Constraint::Pin {
+                    body, compliance, ..
+                } if body < nb && self.mass[body] > 0.0 && self.active[body] => {
+                    let k = 1.0 / compliance.max(MIN_COMPLIANCE);
+                    for axis in 0..3 {
+                        h[body * 3 + axis] += k;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(h)
+    }
 }
 
 /// Build the generalized coordinate [`VariationalState`] and analytical [`WorldVariationalEnergy`]
@@ -202,6 +291,7 @@ pub fn build_variational_problem(
         inv_mass,
         dt,
     };
+    let topology = build_world_constraint_topology(nb, &active, &spec.constraints);
     let energy = WorldVariationalEnergy {
         q_tilde,
         mass,
@@ -212,6 +302,7 @@ pub fn build_variational_problem(
             0.0
         },
         constraints: spec.constraints.clone(),
+        topology,
     };
     (var_state, energy)
 }
@@ -307,6 +398,16 @@ mod tests {
         };
         let state = spec.initial_state();
         let (var_state, energy) = build_variational_problem(&spec, &state, spec.dt_seconds());
+        let topo = energy
+            .graph_topology()
+            .expect("WorldVariationalEnergy must expose distance-constraint topology");
+        assert_eq!(topo.col_idx.len(), 4);
+        assert!(topo.edge_rest_len.iter().all(|&l| l >= 0.5));
+        let h_diag = energy
+            .diagonal_hessian(&var_state.q)
+            .expect("WorldVariationalEnergy must expose diagonal Hessian");
+        assert_eq!(h_diag[0..3], [0.0, 0.0, 0.0]);
+        assert!(h_diag[3] > 0.0 && h_diag[6] > 0.0);
         let eval = energy.evaluate(&var_state.q);
         let eps = 1e-6;
         for i in 3..var_state.q.len() {

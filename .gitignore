@@ -16,6 +16,8 @@
 *.m4a
 *.srt
 *.vtt
+*.kmdl
+*.kmdl.bin
 target/
 __pycache__/
 *.py[cod]

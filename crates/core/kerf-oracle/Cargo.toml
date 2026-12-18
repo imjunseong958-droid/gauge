@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Pluggable neural and zero-model oracle contracts for variational physics optimization (GEODE), neural rendering, and spatial audio"
+description = "Pluggable learned (GEODE) and analytical oracle contracts for variational physics optimization, neural rendering, and spatial audio"
 
 [features]
 default = ["render"]

@@ -23,9 +23,9 @@ pub use kerf_decode::footage::decode_video_frame_rgb8;
 pub use kerf_model::program::ComposeError;
 pub use worldsheet::{CausalSliceReport, CompiledWorldsheet, ProgramIdentity, SpacetimeWindow};
 
-/// Locate an optional user-installed GEODE `.kmdl` capsule (`KERF_GEODE_KMDL`, or
-/// `~/.kerf/models/geode.kmdl` via [`kerf_paths::user_dir`]). Returns `None` when
-/// disabled (`KERF_GEODE_KMDL=off`/`0`) or absent so Kerf remains strictly zero-model by default.
+/// Locate an installed GEODE `.kmdl` capsule (`KERF_GEODE_KMDL`, or
+/// `~/.kerf/models/geode.kmdl` via [`kerf_paths::user_dir`]). Returns `None` when explicitly
+/// disabled (`KERF_GEODE_KMDL=off`/`0`) or when no capsule file is present on disk.
 pub fn resolve_default_geode_kmdl() -> Option<std::path::PathBuf> {
     if let Some(val) = std::env::var_os("KERF_GEODE_KMDL") {
         let s = val.to_string_lossy();

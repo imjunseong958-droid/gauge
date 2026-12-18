@@ -1,8 +1,8 @@
 """`kpy` — Kerf Python authoring SDK for Industrial Kerf.
 
 Author timelines, procedural PBR `.glb` 3D scenes (`Scene3D`), 4D worlds (`World`),
-E-Graph-fused programmable kernels & transitions (`Kernel`, `Transition`), zero-model
-Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`) in standard
+E-Graph-fused programmable kernels & transitions (`Kernel`, `Transition`), native
+Rust vision/camera solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`) in standard
 Python, compiling deterministically into canonical `.kerf` IR executed by Kerf's native
 Rust/WGPU engine.
 """

@@ -1,7 +1,7 @@
-//! Two-plane pluggable neural and zero-model oracle vessel for Industrial Kerf's 4D spacetime engine.
+//! Two-plane pluggable learned and analytical oracle vessel for Industrial Kerf's 4D spacetime engine.
 //!
-//! Kerf's physics operates strictly **zero-model and zero-Python by default** — deterministic,
-//! offline, and exact. Learned accelerators and generative models plug in through two explicit planes:
+//! Kerf pairs native zero-Python embedded physics models (GEODE `.kmdl` capsules) with
+//! deterministic analytical fallbacks and mathematical invariant guards across two explicit planes:
 //!
 //! - **Plane 1 — Embedded In-Loop Vessel (`0.05–0.5 ms`, [`EmbeddedRegistry`], `.kmdl` [`ModelCapsule`])**:
 //!   - [`VariationalStepSlot`] + per-iteration [`GeometricFilter`] (Planar-DAT / CCD) inside [`GuardedVariationalDriver`],

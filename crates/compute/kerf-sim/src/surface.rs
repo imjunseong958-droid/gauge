@@ -294,6 +294,7 @@ pub struct SurfaceVariationalEnergy {
     stretch_stiffness: f64,
     bending_stiffness: f64,
     pins: Vec<SurfacePin>,
+    topology: kerf_oracle::GraphTopologyOwned,
 }
 
 /// Exact diagonal `(L_+ M^{-1} L_+)_{ii}` for Jacobi preconditioning of raw continuum bending.
@@ -549,6 +550,14 @@ impl VariationalEnergy for SurfaceVariationalEnergy {
             residual_grad: grad,
         }
     }
+
+    fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
+        Some(self.topology.as_ref())
+    }
+
+    fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
+        Some(self.diagonal_hessian())
+    }
 }
 
 /// Build the generalized coordinate [`VariationalState`] and DEC [`SurfaceVariationalEnergy`] for
@@ -648,6 +657,13 @@ pub fn build_surface_variational_problem(
         inv_mass,
         dt,
     };
+    let topology = kerf_oracle::GraphTopologyOwned::from_csr_weights(
+        spec.operator.row_ptr(),
+        spec.operator.col_idx(),
+        spec.operator.positive_weights(),
+        &spec.rest_positions,
+        spec.stretch_stiffness,
+    );
     let energy = SurfaceVariationalEnergy {
         operator: spec.operator.clone(),
         rest_positions: spec.rest_positions.clone(),
@@ -658,6 +674,7 @@ pub fn build_surface_variational_problem(
         stretch_stiffness: spec.stretch_stiffness,
         bending_stiffness: spec.bending_stiffness,
         pins: spec.pins.clone(),
+        topology,
     };
     Ok((var_state, energy))
 }

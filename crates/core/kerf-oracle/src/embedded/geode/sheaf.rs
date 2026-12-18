@@ -408,8 +408,12 @@ fn strength_of_connection_aggregate(
             scored.push((aff, u, v));
         }
     }
+    let max_aff = scored.iter().map(|s| s.0).fold(0.0f32, f32::max).max(1e-30);
+    let inv_bucket = 1.0e4 / max_aff;
     scored.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
+        let ba = (a.0 * inv_bucket).round() as u32;
+        let bb = (b.0 * inv_bucket).round() as u32;
+        bb.cmp(&ba)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });

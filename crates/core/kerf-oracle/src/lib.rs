@@ -39,24 +39,29 @@ pub use audio::{
     MusicSketchResponse, MusicSketchRole, SilentAudioOracle, SpatialAudioSource,
 };
 pub use capsule::{
-    ActivationKind, EmbeddedSlotKind, ModelArchitecture, ModelCapsule, ModelCapsuleBuilder,
-    ModelManifest, OpGraph, OpNode, TensorDType, TensorF32InputMap, TensorF32Map, TensorPort,
-    TensorSchema, TensorSpec, KMDL_ALIGNMENT, KMDL_MAGIC,
+    f16_to_f32, f32_to_f16, ActivationKind, EmbeddedSlotKind, ModelArchitecture, ModelCapsule,
+    ModelCapsuleBuilder, ModelManifest, OpGraph, OpNode, TensorDType, TensorF32InputMap,
+    TensorF32Map, TensorPort, TensorSchema, TensorSpec, KMDL_ALIGNMENT, KMDL_MAGIC,
 };
 pub use embedded::{
-    build_nedo_gnn_capsule, extract_nedo_node_features, preflight_capsule, CapsuleNedoGnnSlot,
-    CapsuleOpGraphSlot, CapsuleStencilPreconditioner, ClosureMetrics, ComputeBudget,
-    ConservativeClosureGuard, DeviceBufferId, DiagnosticCode, EmbeddedExecMode, EmbeddedManifest,
-    EmbeddedRegistry, FieldTransformSlot, FluidFieldSpec, GeometricFilter, GraphTopologyOwned,
-    GraphTopologyRef, GuardedVariationalDriver, LinearGridSpec, LinearPreconditionerSlot,
-    NedoGnnHyper, NoopGeometricFilter, OracleDiagnostic, SlotTelemetry, SlotTelemetrySnapshot,
-    SpdGuardedPreconditioner, SubgridClosureSlot, VariationalStepInput, VariationalStepSlot,
+    build_geode_amg_hierarchy, build_geode_v3_capsule, build_nedo_gnn_capsule,
+    extract_geode_level_edge_features, extract_nedo_node_features, preflight_capsule, robust_scale,
+    sym_sqrt_and_inv_sqrt_3x3, CapsuleGeodeSlot, CapsuleNedoGnnSlot, CapsuleOpGraphSlot,
+    CapsuleStencilPreconditioner, ClosureMetrics, ComputeBudget, ConservativeClosureGuard,
+    DeviceBufferId, DiagnosticCode, EmbeddedExecMode, EmbeddedManifest, EmbeddedRegistry,
+    FieldTransformSlot, FluidFieldSpec, GeodeAmgHierarchy, GeodeAmgLevel, GeodeHyper,
+    GeodeLinearOperator, GeodePreparedStep, GeodeSheafEdge, GeodeSheafGraph, GeometricFilter,
+    GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver, LinearGridSpec,
+    LinearPreconditionerSlot, NedoGnnHyper, NoopGeometricFilter, OracleDiagnostic, SlotTelemetry,
+    SlotTelemetrySnapshot, SpdGuardedPreconditioner, SubgridClosureSlot, VariationalStepInput,
+    VariationalStepMemory, VariationalStepSlot, GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS,
     NEDO_NODE_FEATURES,
 };
 pub use physics::{
-    solve_implicit_adjoint, AdjointConfig, AdjointSolution, BacktrackingGradientOptimizer,
-    EnergyEvaluation, LbfgsPhysicsOptimizer, MonotoneGuardedOptimizer, OptimizeConfig,
-    OptimizeOutcome, PhysicsOptimizer, VariationalEnergy, VariationalState,
+    solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, AdjointConfig, AdjointSolution,
+    BacktrackingGradientOptimizer, EnergyEvaluation, LbfgsPhysicsOptimizer,
+    MonotoneGuardedOptimizer, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer, SpdOperator,
+    VariationalEnergy, VariationalState,
 };
 pub use registry::{
     global_oracle_registry, register_global_oracle_registry,

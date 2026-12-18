@@ -66,12 +66,27 @@ pub fn init_unified_backends() {
 /// Construct the default unified [`kerf_oracle::OracleRegistry`] wired with deterministic
 /// Plane 1 embedded operators (MG V-cycle preconditioner + guarded Wave-Packet SGS) and Plane 2
 /// zero-model L-BFGS physics optimization + [`kerf_audio::SpatialFoleyAudioOracle`] spatial acoustics.
+///
+/// When the user has placed a validated GEODE v3 capsule at `~/.kerf/models/geode_core_v3.kmdl`
+/// (or pointed `KERF_GEODE_KMDL` at a `.kmdl` file), it is verified via SHA-256, installed into
+/// Plane 1 with GPU acceleration, and guarded by deterministic L-BFGS fallback.
 pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {
+    let mut embedded = kerf_world::backend::default_embedded_registry();
+    let lbfgs: std::sync::Arc<dyn kerf_oracle::PhysicsOptimizer> =
+        std::sync::Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default());
+    let mut physics = std::sync::Arc::clone(&lbfgs);
+    if let Some(kmdl_path) = kerf_compose::resolve_default_geode_kmdl()
+        && let Ok(capsule) = kerf_world::backend::load_kmdl_file(&kmdl_path)
+        && kerf_world::backend::install_kmdl_capsule(&mut embedded, capsule).is_ok()
+        && let Some(slot) = embedded.variational_step.clone()
+    {
+        physics = std::sync::Arc::new(kerf_oracle::GuardedVariationalDriver::new(
+            slot, None, lbfgs,
+        ));
+    }
     kerf_oracle::OracleRegistry::zero_model()
-        .with_embedded(kerf_world::backend::default_embedded_registry())
-        .with_physics(std::sync::Arc::new(
-            kerf_oracle::LbfgsPhysicsOptimizer::default(),
-        ))
+        .with_embedded(embedded)
+        .with_physics(physics)
         .with_audio(std::sync::Arc::new(
             kerf_audio::SpatialFoleyAudioOracle::new(),
         ))

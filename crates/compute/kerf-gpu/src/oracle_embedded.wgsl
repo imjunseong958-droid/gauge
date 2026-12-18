@@ -485,3 +485,218 @@ fn opgraph_stencil_3d_7pt(
     output_buf[id] = wc * input_a[id] + wf * nbr;
 }
 
+// ============================================================================
+// Level-A GEODE v3 (GeodeV3) Phi-Gated Spectral-Split SA-AMG Compute Kernels
+// ============================================================================
+// Shared 5-storage-buffer bind group (WebGPU / Vulkan / Metal / DX12 / OpenCL portable):
+//   u.dims    = (num_edges, hidden_edge, num_nodes, hidden_node)
+//   u.shape   = (mem_dim, node_in_offset_floats, edge_eh, node_nh)
+//   u.offsets = (node_out_offset_floats, 0, 0, 0)
+//   u.params  = (edge_gain_max, 0.0, 0.0, 0.0)
+//   input_a      : [edge_feats (E * 11) || node_inputs (N * (22 + mem_dim))]
+//   weights_slab : VRAM-resident .kmdl f32-unpacked weight slab (cached once per SHA-256)
+//   mask_buf     : 18 tensor f32-word offsets:
+//                  [0..6]   e_w0, e_b0, e_w1, e_b1, e_w2, e_b2
+//                  [6..10]  n_w0, n_b0, n_w1, n_b1
+//                  [10..14] spd_w, spd_b, mom_w, mom_b
+//                  [14..18] mem_gate_w, mem_gate_b, mem_cand_w, mem_cand_b
+//   scratch      : reusable [h1 || h2] ping-pong activation slab
+//   output_buf   : [w_par, w_perp interleaved (2 * E) || node_heads (N * (9 + mem_dim))]
+
+// GEODE Pass 1: EdgeMLP layer 1 (11 -> H_e, SiLU) into scratch[0 .. E*H_e]
+@compute @workgroup_size(64)
+fn geode_edge_l1(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
+    let eh = u.shape.z;
+    if idx >= eh {
+        return;
+    }
+    let he = u.dims.y;
+    let e = idx / he;
+    let c = idx - e * he;
+    let w_off = mask_buf[0u] + c * 11u;
+    let b_off = mask_buf[1u] + c;
+    let x_base = e * 11u;
+    var acc = weights_slab[b_off];
+    for (var i = 0u; i < 11u; i = i + 1u) {
+        acc += weights_slab[w_off + i] * input_a[x_base + i];
+    }
+    scratch[idx] = apply_activation(acc, 2u);
+}
+
+// GEODE Pass 2: EdgeMLP layer 2 (H_e -> H_e, SiLU) into scratch[E*H_e .. 2*E*H_e]
+@compute @workgroup_size(64)
+fn geode_edge_l2(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
+    let eh = u.shape.z;
+    if idx >= eh {
+        return;
+    }
+    let he = u.dims.y;
+    let e = idx / he;
+    let c = idx - e * he;
+    let w_off = mask_buf[2u] + c * he;
+    let b_off = mask_buf[3u] + c;
+    let h_base = e * he;
+    var acc = weights_slab[b_off];
+    for (var i = 0u; i < he; i = i + 1u) {
+        acc += weights_slab[w_off + i] * scratch[h_base + i];
+    }
+    scratch[eh + idx] = apply_activation(acc, 2u);
+}
+
+// GEODE Pass 3: EdgeMLP output (H_e -> 2, gain * sigmoid) into output_buf[0 .. 2*E]
+@compute @workgroup_size(64)
+fn geode_edge_out(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let e = element(gid, groups);
+    let num_edges = u.dims.x;
+    if e >= num_edges {
+        return;
+    }
+    let he = u.dims.y;
+    let eh = u.shape.z;
+    let h_base = eh + e * he;
+    let w_off = mask_buf[4u];
+    let b_off = mask_buf[5u];
+    var r0 = weights_slab[b_off];
+    var r1 = weights_slab[b_off + 1u];
+    for (var i = 0u; i < he; i = i + 1u) {
+        let hv = scratch[h_base + i];
+        r0 += weights_slab[w_off + i] * hv;
+        r1 += weights_slab[w_off + he + i] * hv;
+    }
+    let gain = u.params.x;
+    output_buf[e * 2u] = gain / (1.0 + exp(-r0));
+    output_buf[e * 2u + 1u] = gain / (1.0 + exp(-r1));
+}
+
+// GEODE Pass 4: NodeMLP layer 1 ((22 + mem_dim) -> H_n, SiLU) into scratch[0 .. N*H_n]
+@compute @workgroup_size(64)
+fn geode_node_l1(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
+    let nh = u.shape.w;
+    if idx >= nh {
+        return;
+    }
+    let hn = u.dims.w;
+    let in_dim = 22u + u.shape.x;
+    let v = idx / hn;
+    let c = idx - v * hn;
+    let x_base = u.shape.y + v * in_dim;
+    let w_off = mask_buf[6u] + c * in_dim;
+    let b_off = mask_buf[7u] + c;
+    var acc = weights_slab[b_off];
+    for (var i = 0u; i < in_dim; i = i + 1u) {
+        acc += weights_slab[w_off + i] * input_a[x_base + i];
+    }
+    scratch[idx] = apply_activation(acc, 2u);
+}
+
+// GEODE Pass 5: NodeMLP layer 2 (H_n -> H_n, SiLU) into scratch[N*H_n .. 2*N*H_n]
+@compute @workgroup_size(64)
+fn geode_node_l2(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let idx = element(gid, groups);
+    let nh = u.shape.w;
+    if idx >= nh {
+        return;
+    }
+    let hn = u.dims.w;
+    let v = idx / hn;
+    let c = idx - v * hn;
+    let h_base = v * hn;
+    let w_off = mask_buf[8u] + c * hn;
+    let b_off = mask_buf[9u] + c;
+    var acc = weights_slab[b_off];
+    for (var i = 0u; i < hn; i = i + 1u) {
+        acc += weights_slab[w_off + i] * scratch[h_base + i];
+    }
+    scratch[nh + idx] = apply_activation(acc, 2u);
+}
+
+// GEODE Pass 6: SPD head (6) + Momentum head (3) + scalar GRU memory (mem_dim)
+// into output_buf[node_out_offset + v * (9 + mem_dim) ..]
+@compute @workgroup_size(64)
+fn geode_node_heads(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let v = element(gid, groups);
+    let num_nodes = u.dims.z;
+    if v >= num_nodes {
+        return;
+    }
+    let hn = u.dims.w;
+    let dm = u.shape.x;
+    let nh = u.shape.w;
+    let h_base = nh + v * hn;
+    let out_stride = 9u + dm;
+    let out_base = u.offsets.x + v * out_stride;
+
+    let spd_w = mask_buf[10u];
+    let spd_b = mask_buf[11u];
+    for (var o = 0u; o < 6u; o = o + 1u) {
+        var acc = weights_slab[spd_b + o];
+        let wb = spd_w + o * hn;
+        for (var k = 0u; k < hn; k = k + 1u) {
+            acc += weights_slab[wb + k] * scratch[h_base + k];
+        }
+        output_buf[out_base + o] = acc;
+    }
+
+    let mom_w = mask_buf[12u];
+    let mom_b = mask_buf[13u];
+    for (var o = 0u; o < 3u; o = o + 1u) {
+        var acc = weights_slab[mom_b + o];
+        let wb = mom_w + o * hn;
+        for (var k = 0u; k < hn; k = k + 1u) {
+            acc += weights_slab[wb + k] * scratch[h_base + k];
+        }
+        output_buf[out_base + 6u + o] = acc;
+    }
+
+    if dm > 0u {
+        let in_dim = 22u + dm;
+        let hp_base = u.shape.y + v * in_dim + 22u;
+        let mh_dim = hn + dm;
+        let gw = mask_buf[14u];
+        let gb = mask_buf[15u];
+        let cw = mask_buf[16u];
+        let cb = mask_buf[17u];
+        for (var m = 0u; m < dm; m = m + 1u) {
+            var zg = weights_slab[gb + m];
+            var hc = weights_slab[cb + m];
+            let gwb = gw + m * mh_dim;
+            let cwb = cw + m * mh_dim;
+            for (var k = 0u; k < hn; k = k + 1u) {
+                let hv = scratch[h_base + k];
+                zg += weights_slab[gwb + k] * hv;
+                hc += weights_slab[cwb + k] * hv;
+            }
+            for (var k = 0u; k < dm; k = k + 1u) {
+                let pv = input_a[hp_base + k];
+                zg += weights_slab[gwb + hn + k] * pv;
+                hc += weights_slab[cwb + hn + k] * pv;
+            }
+            let z = 1.0 / (1.0 + exp(-zg));
+            let h_prev = input_a[hp_base + m];
+            output_buf[out_base + 9u + m] = (1.0 - z) * h_prev + z * tanh(hc);
+        }
+    }
+}
+
+

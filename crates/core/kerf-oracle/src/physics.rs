@@ -105,8 +105,15 @@ pub trait VariationalEnergy: Send + Sync {
     }
 
     /// Optional sparse CSR constraint/mesh graph topology handed to embedded graph optimizers
-    /// (such as [`crate::CapsuleNedoGnnSlot`]) inside [`crate::GuardedVariationalDriver`].
+    /// (such as [`crate::CapsuleGeodeSlot`] or [`crate::CapsuleNedoGnnSlot`]) inside
+    /// [`crate::GuardedVariationalDriver`].
     fn graph_topology(&self) -> Option<crate::embedded::GraphTopologyRef<'_>> {
+        None
+    }
+
+    /// Optional per-DOF diagonal Hessian entries $\operatorname{diag}(\nabla^2_{qq} E(q))$
+    /// handed to metric-aware solvers (such as [`crate::CapsuleGeodeSlot`]).
+    fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
         None
     }
 }
@@ -801,18 +808,14 @@ pub struct AdjointSolution {
     pub converged: bool,
 }
 
+/// Symmetric positive-definite (SPD) physical operator $z = P r$ usable as a Krylov preconditioner
+/// inside [`solve_implicit_adjoint_preconditioned`] (e.g. GEODE v3 Head-1 [`crate::GeodeLinearOperator`]).
+pub trait SpdOperator: Send + Sync {
+    fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> OracleResult<()>;
+}
+
 /// Solver-agnostic Implicit Function Theorem (IFT) adjoint sensitivity for any equilibrium
-/// $q^* = \arg\min_q E(q, \theta)$ found by any [`PhysicsOptimizer`] (including black-box neural
-/// NeDO solvers):
-///
-/// Differentiating the stationary condition $\nabla_q E(q^*(\theta), \theta) = 0$ on free DOFs
-/// yields $\frac{dq^*}{d\theta} = -(\nabla^2_{qq} E)^{-1} \nabla^2_{q\theta} E$, so for any
-/// downstream scalar loss $L(q^*)$ with gradient `dloss_dq`:
-/// 1. Solves the linear adjoint system $(\nabla^2_{qq} E(q^*) + \lambda I)\,w = \nabla_q L(q^*)$
-///    on free DOFs (`inv_mass[i] > 0`) via matrix-free Conjugate Gradient using
-///    [`VariationalEnergy::hessian_vec`].
-/// 2. Contracts each column of `dgrad_dtheta` ($\partial_{\theta_k} \nabla_q E(q^*, \theta)$) to
-///    return $\frac{dL}{d\theta_k} = - w^\top (\partial_{\theta_k} \nabla_q E)$.
+/// $q^* = \arg\min_q E(q, \theta)$ found by any [`PhysicsOptimizer`].
 pub fn solve_implicit_adjoint(
     inv_mass: &[f64],
     energy: &dyn VariationalEnergy,
@@ -821,36 +824,44 @@ pub fn solve_implicit_adjoint(
     dgrad_dtheta: &[Vec<f64>],
     cfg: &AdjointConfig,
 ) -> OracleResult<AdjointSolution> {
+    let run = solve_implicit_adjoint_preconditioned;
+    run(inv_mass, energy, q_star, dloss_dq, dgrad_dtheta, cfg, None)
+}
+
+/// Preconditioned Conjugate Gradient (PCG) IFT adjoint solver solving
+/// $(\nabla^2_{qq} E(q^*) + \lambda I)\,w = \nabla_q L(q^*)$ on free DOFs with an optional
+/// [`SpdOperator`] preconditioner (automatically falling back to unpreconditioned CG if $r^\top z \le 0$).
+pub fn solve_implicit_adjoint_preconditioned(
+    inv_mass: &[f64],
+    energy: &dyn VariationalEnergy,
+    q_star: &[f64],
+    dloss_dq: &[f64],
+    dgrad_dtheta: &[Vec<f64>],
+    cfg: &AdjointConfig,
+    preconditioner: Option<&dyn SpdOperator>,
+) -> OracleResult<AdjointSolution> {
     let d = q_star.len();
-    if inv_mass.len() != d || dloss_dq.len() != d {
+    let bad_dims =
+        inv_mass.len() != d || dloss_dq.len() != d || dgrad_dtheta.iter().any(|c| c.len() != d);
+    if bad_dims {
         return Err(OracleError::InvalidInput(
-            "solve_implicit_adjoint dimension mismatch".to_owned(),
+            "solve_implicit_adjoint dimension mismatch".into(),
         ));
     }
-    if !(cfg.cg_tol.is_finite() && cfg.cg_tol >= 0.0)
-        || !(cfg.tikhonov_damping.is_finite() && cfg.tikhonov_damping >= 0.0)
+    if !(cfg.cg_tol.is_finite()
+        && cfg.cg_tol >= 0.0
+        && cfg.tikhonov_damping.is_finite()
+        && cfg.tikhonov_damping >= 0.0)
     {
         return Err(OracleError::InvalidInput(
-            "invalid AdjointConfig parameters".to_owned(),
+            "invalid AdjointConfig parameters".into(),
         ));
     }
-    for (k, col) in dgrad_dtheta.iter().enumerate() {
-        if col.len() != d {
-            return Err(OracleError::InvalidInput(format!(
-                "dgrad_dtheta[{k}] length {} != {d}",
-                col.len()
-            )));
-        }
-    }
-
-    // Project RHS onto free DOFs (`inv_mass[i] > 0`).
-    let mut b = vec![0.0; d];
-    for i in 0..d {
-        if inv_mass[i] > 0.0 {
-            b[i] = dloss_dq[i];
-        }
-    }
-    let b_norm = b.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() };
+    let r0: Vec<f64> = (0..d)
+        .map(|i| if inv_mass[i] > 0.0 { dloss_dq[i] } else { 0.0 })
+        .collect();
+    let b_norm = dot(&r0, &r0).sqrt();
     if b_norm <= 1e-15 {
         return Ok(AdjointSolution {
             adjoint_w: vec![0.0; d],
@@ -860,56 +871,64 @@ pub fn solve_implicit_adjoint(
             converged: true,
         });
     }
-
-    let apply_h = |v: &[f64]| -> Vec<f64> {
-        let mut hv = energy.hessian_vec(q_star, v);
-        for i in 0..d {
-            if inv_mass[i] > 0.0 {
-                hv[i] = hv.get(i).copied().unwrap_or(0.0) + cfg.tikhonov_damping * v[i];
-            } else if i < hv.len() {
-                hv[i] = 0.0;
+    let apply_p = |r: &[f64], z: &mut [f64]| -> f64 {
+        if let Some(op) = preconditioner
+            && op.apply_spd(r, z).is_ok()
+        {
+            for (zi, &w) in z.iter_mut().zip(inv_mass) {
+                if w <= 0.0 {
+                    *zi = 0.0;
+                }
+            }
+            let rz = dot(r, z);
+            if rz > 1e-24 && rz.is_finite() && z.iter().all(|v| v.is_finite()) {
+                return rz;
             }
         }
-        hv
+        z.copy_from_slice(r);
+        dot(r, r)
     };
 
-    let mut w = vec![0.0; d];
-    let mut r = b;
-    let mut p = r.clone();
-    let mut rr: f64 = r.iter().map(|x| x * x).sum();
+    let (mut w, mut r, mut z) = (vec![0.0; d], r0, vec![0.0; d]);
+    let mut rz = apply_p(&r, &mut z);
+    let mut p = z.clone();
+    let mut rr = dot(&r, &r);
     let target = cfg.cg_tol * b_norm;
     let mut iters = 0usize;
 
     while iters < cfg.max_cg_iters && rr.sqrt() > target {
-        let ap = apply_h(&p);
-        let pap: f64 = p.iter().zip(&ap).map(|(&pi, &api)| pi * api).sum();
+        let mut ap = energy.hessian_vec(q_star, &p);
+        for i in 0..d {
+            ap[i] = if inv_mass[i] > 0.0 {
+                ap.get(i).copied().unwrap_or(0.0) + cfg.tikhonov_damping * p[i]
+            } else {
+                0.0
+            };
+        }
+        let pap = dot(&p, &ap);
         if !(pap > 1e-24 && pap.is_finite()) {
             break;
         }
-        let alpha = rr / pap;
+        let alpha = rz / pap;
         for i in 0..d {
             w[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
         }
-        let rr_new: f64 = r.iter().map(|x| x * x).sum();
+        rr = dot(&r, &r);
         iters += 1;
-        if rr_new.sqrt() <= target {
-            rr = rr_new;
+        if rr.sqrt() <= target {
             break;
         }
-        let beta = rr_new / rr;
+        let rz_new = apply_p(&r, &mut z);
+        let beta = rz_new / rz;
         for i in 0..d {
-            p[i] = r[i] + beta * p[i];
+            p[i] = z[i] + beta * p[i];
         }
-        rr = rr_new;
+        rz = rz_new;
     }
 
-    let param_grad: Vec<f64> = dgrad_dtheta
-        .iter()
-        .map(|col| -w.iter().zip(col).map(|(&wi, &gi)| wi * gi).sum::<f64>())
-        .collect();
+    let param_grad = dgrad_dtheta.iter().map(|col| -dot(&w, col)).collect();
     let res_norm = rr.sqrt();
-
     Ok(AdjointSolution {
         adjoint_w: w,
         param_grad,

@@ -626,6 +626,52 @@ impl VariationalEnergy for IpcSurfaceEnergy {
     fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
         Some(self.topology.as_ref())
     }
+
+    fn diagonal_hessian(&self, q: &[f64]) -> Option<Vec<f64>> {
+        let mut h_diag = self.base.diagonal_hessian();
+        let nv = q.len() / 3;
+        if h_diag.len() != q.len() || nv == 0 {
+            return None;
+        }
+        let d_hat = self.cfg.d_hat;
+        let kappa = self.cfg.kappa;
+        for v in 0..nv {
+            if !self.free.get(v).copied().unwrap_or(false) {
+                continue;
+            }
+            let p = Self::pos_at(q, v);
+            for obs in &self.obstacles {
+                let (d, n_opt) = match *obs {
+                    IpcObstacle::Plane { point, normal } => match try_unit3(normal) {
+                        Some(n) => (dot3(sub3(p, point), n), Some(n)),
+                        None => continue,
+                    },
+                    IpcObstacle::Sphere { center, radius } => {
+                        let diff = sub3(p, center);
+                        (len3(diff) - radius, try_unit3(diff))
+                    }
+                    IpcObstacle::Triangle { a, b, c } => {
+                        let (closest, _) = closest_point_on_triangle(p, a, b, c);
+                        let diff = sub3(p, closest);
+                        (len3(diff), try_unit3(diff))
+                    }
+                };
+                if d > 0.0
+                    && d < d_hat
+                    && let Some(n) = n_opt
+                {
+                    let (_, _, d2b) = ipc_barrier(d, d_hat);
+                    if d2b.is_finite() && d2b > 0.0 {
+                        let k_c = kappa * d2b;
+                        for a in 0..3 {
+                            h_diag[v * 3 + a] += k_c * n[a] * n[a];
+                        }
+                    }
+                }
+            }
+        }
+        Some(h_diag)
+    }
 }
 
 /// Build an IPC-protected variational problem `(VariationalState, IpcSurfaceEnergy)` from a

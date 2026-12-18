@@ -633,6 +633,16 @@ impl SimGpuBackend for WgpuSimBackend {
         kerf_gpu::shared()?.run_nedo_gnn_step(capsule, budget, input)
     }
 
+    fn run_geode_capsule_step(
+        &self,
+        capsule: &kerf_oracle::ModelCapsule,
+        budget: &kerf_oracle::ComputeBudget,
+        input: &kerf_oracle::VariationalStepInput<'_>,
+        memory: &mut kerf_oracle::VariationalStepMemory,
+    ) -> Option<Vec<f32>> {
+        kerf_gpu::shared()?.run_geode_v3_step(capsule, budget, input, memory)
+    }
+
     fn run_opgraph_capsule(
         &self,
         capsule: &kerf_oracle::ModelCapsule,

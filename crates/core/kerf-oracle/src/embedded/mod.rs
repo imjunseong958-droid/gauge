@@ -11,11 +11,19 @@
 //!   3. [`SubgridClosureSlot`] inside [`ConservativeClosureGuard`] (momentum + energy passivity),
 //!   4. [`FieldTransformSlot`] for single-pass learned field transforms ([`CapsuleOpGraphSlot`]).
 
+mod geode;
 mod variational;
+pub use geode::{
+    build_geode_amg_hierarchy, build_geode_v3_capsule, extract_geode_level_edge_features,
+    robust_scale, sym_sqrt_and_inv_sqrt_3x3, CapsuleGeodeSlot, GeodeAmgHierarchy, GeodeAmgLevel,
+    GeodeHyper, GeodeLinearOperator, GeodePreparedStep, GeodeSheafEdge, GeodeSheafGraph,
+    GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS,
+};
 pub use variational::{
     build_nedo_gnn_capsule, extract_nedo_node_features, CapsuleNedoGnnSlot, GeometricFilter,
     GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver, NedoGnnHyper,
-    NoopGeometricFilter, VariationalStepInput, VariationalStepSlot, NEDO_NODE_FEATURES,
+    NoopGeometricFilter, VariationalStepInput, VariationalStepMemory, VariationalStepSlot,
+    NEDO_NODE_FEATURES,
 };
 
 use crate::capsule::{
@@ -845,6 +853,21 @@ impl EmbeddedRegistry {
                     ));
                 }
             },
+            (EmbeddedSlotKind::VariationalStep, ModelArchitecture::GeodeV3) => {
+                match CapsuleGeodeSlot::new(Arc::clone(&arc)) {
+                    Ok(runner) => self.variational_step = Some(Arc::new(runner)),
+                    Err(err) => {
+                        return Err(OracleDiagnostic::reject(
+                            DiagnosticCode::InvalidCapsule,
+                            diag.path,
+                            err.to_string(),
+                            "provide valid GeodeV3 tensors (edge_mlp, node_enc, spd_head, mom_head, geode_hyper)",
+                            diag.estimated_vram_bytes,
+                            diag.estimated_step_us,
+                        ));
+                    }
+                }
+            }
             (EmbeddedSlotKind::VariationalStep, ModelArchitecture::NedoGnnV1) => {
                 match CapsuleNedoGnnSlot::new(Arc::clone(&arc)) {
                     Ok(runner) => self.variational_step = Some(Arc::new(runner)),

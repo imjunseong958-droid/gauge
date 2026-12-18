@@ -12,7 +12,9 @@ use kerf_oracle::{
 };
 use std::collections::VecDeque;
 
+mod geode;
 mod opgraph;
+pub use geode::run_geode_v3_step_cpu;
 pub use opgraph::run_opgraph_cpu;
 
 pub(crate) const ORACLE_EMBEDDED_WGSL: &str = include_str!("../oracle_embedded.wgsl");
@@ -33,6 +35,12 @@ pub struct Kernels {
     nedo_msg_proj: wgpu::ComputePipeline,
     nedo_upd_act: wgpu::ComputePipeline,
     nedo_decode: wgpu::ComputePipeline,
+    geode_edge_l1: wgpu::ComputePipeline,
+    geode_edge_l2: wgpu::ComputePipeline,
+    geode_edge_out: wgpu::ComputePipeline,
+    geode_node_l1: wgpu::ComputePipeline,
+    geode_node_l2: wgpu::ComputePipeline,
+    geode_node_heads: wgpu::ComputePipeline,
 }
 
 impl Kernels {
@@ -101,6 +109,12 @@ impl Kernels {
             nedo_msg_proj: make("nedo_gnn_msg_proj"),
             nedo_upd_act: make("nedo_gnn_upd_act"),
             nedo_decode: make("nedo_gnn_decode"),
+            geode_edge_l1: make("geode_edge_l1"),
+            geode_edge_l2: make("geode_edge_l2"),
+            geode_edge_out: make("geode_edge_out"),
+            geode_node_l1: make("geode_node_l1"),
+            geode_node_l2: make("geode_node_l2"),
+            geode_node_heads: make("geode_node_heads"),
         }
     }
 }
@@ -120,6 +134,7 @@ pub struct GpuCapsuleHandle {
     pub model_id: String,
     pub slab_bytes: u64,
     pub(crate) weight_buffer: wgpu::Buffer,
+    pub(crate) f32_offsets: HashMap<String, u32>,
 }
 
 /// SHA-256 content-addressed VRAM cache for `.kmdl` weight slabs with LRU budget eviction.
@@ -161,8 +176,17 @@ impl DeviceWeightCache {
             return Ok(Arc::clone(hit));
         }
 
-        let slab = capsule.slab_bytes();
-        let upload_bytes: &[u8] = if slab.is_empty() { &[0u8; 64] } else { slab };
+        let (upload_bytes, f32_offsets) =
+            geode::pack_gpu_weight_slab(capsule).ok_or_else(|| {
+                OracleDiagnostic::reject(
+                    DiagnosticCode::InvalidCapsule,
+                    format!("gpu.weight_cache.{}", capsule.manifest.model_id),
+                    "failed to pack .kmdl weight slab for GPU upload".to_owned(),
+                    "verify tensor offsets and F16/F32 encoding in the capsule",
+                    capsule.slab_bytes().len() as u64,
+                    capsule.manifest.estimated_step_us,
+                )
+            })?;
         let needed = upload_bytes.len() as u64;
         if needed > budget.max_vram_bytes {
             return Err(OracleDiagnostic::reject(
@@ -188,7 +212,7 @@ impl DeviceWeightCache {
 
         let weight_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kerf-kmdl-weight-slab"),
-            contents: upload_bytes,
+            contents: &upload_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
         let handle = Arc::new(GpuCapsuleHandle {
@@ -196,6 +220,7 @@ impl DeviceWeightCache {
             model_id: capsule.manifest.model_id.clone(),
             slab_bytes: needed,
             weight_buffer,
+            f32_offsets,
         });
         self.entries.insert(key, Arc::clone(&handle));
         self.lru.push_back(key);
@@ -830,8 +855,8 @@ mod tests {
         let count = written_for_opencl(ORACLE_EMBEDDED_WGSL)
             .expect("oracle_embedded.wgsl must translate to OpenCL C");
         assert_eq!(
-            count, 13,
-            "expected 13 compute kernels in oracle_embedded.wgsl (2 stencil + 6 OpGraph + 5 NeDO)"
+            count, 19,
+            "expected 19 compute kernels in oracle_embedded.wgsl (2 stencil + 6 OpGraph + 5 NeDO + 6 GEODE)"
         );
     }
 
@@ -875,6 +900,8 @@ mod tests {
             topology: Some(topo.as_ref()),
             grad_history: &[],
             delta_history: &[],
+            proposed_delta_history: &[],
+            diag_hessian: None,
         };
         let cpu = run_nedo_gnn_step_cpu(&cap, &input).expect("nedo cpu");
         assert_eq!(&cpu[0..3], &[0.0, 0.0, 0.0], "pinned vertex must stay 0");
@@ -889,6 +916,74 @@ mod tests {
                     (g - c).abs() < 1e-4,
                     "GPU vs CPU NeDO mismatch: gpu={g} cpu={c}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn geode_v3_wgsl_and_cpu_parity_with_f16_capsule() {
+        let cap = kerf_oracle::build_geode_v3_capsule(
+            "kerf.gpu.test_geode_v3",
+            kerf_oracle::GeodeHyper::core(),
+            true,
+            2026,
+        )
+        .expect("build f16 geode v3 capsule");
+        let tris = vec![[0u32, 1, 2], [1, 3, 2]];
+        let rest = vec![
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.5, 0.5, 0.0],
+        ];
+        let topo = kerf_oracle::GraphTopologyOwned::from_triangles(4, &tris, &rest, 500.0);
+        let q = [
+            0.0f32, 0.0, 0.0, 0.5, 0.05, 0.0, 0.0, 0.5, 0.02, 0.5, 0.45, -0.03,
+        ];
+        let q_tilde = [
+            0.0f32, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0,
+        ];
+        let inv_mass = [
+            0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+        ];
+        let grad = [
+            0.0f32, 0.0, 0.0, 12.0, -4.0, 2.0, -3.0, 8.0, 1.5, 6.0, -9.0, 4.0,
+        ];
+        let input = kerf_oracle::VariationalStepInput {
+            q: &q,
+            q_tilde: &q_tilde,
+            inv_mass: &inv_mass,
+            grad: &grad,
+            dt: 1.0 / 60.0,
+            iteration: 1,
+            topology: Some(topo.as_ref()),
+            grad_history: &[],
+            delta_history: &[],
+            proposed_delta_history: &[],
+            diag_hessian: None,
+        };
+        let mut mem_cpu = kerf_oracle::VariationalStepMemory::default();
+        let cpu = run_geode_v3_step_cpu(&cap, &input, &mut mem_cpu).expect("geode cpu");
+        assert_eq!(&cpu[0..3], &[0.0, 0.0, 0.0], "pinned vertex must stay 0");
+        assert!(cpu.iter().all(|v| v.is_finite()));
+        let descent: f64 = grad
+            .iter()
+            .zip(&cpu)
+            .map(|(&g, &dq)| f64::from(g) * f64::from(dq))
+            .sum();
+        assert!(descent < 0.0, "GEODE v3 must strictly descend: {descent}");
+
+        if let Some(gpu) = Gpu::new() {
+            let mut mem_gpu = kerf_oracle::VariationalStepMemory::default();
+            if let Some(gpu_out) =
+                gpu.run_geode_v3_step(&cap, &ComputeBudget::default(), &input, &mut mem_gpu)
+            {
+                for (g, c) in gpu_out.iter().zip(&cpu) {
+                    assert!(
+                        (g - c).abs() < 1e-4,
+                        "GPU vs CPU GEODE v3 mismatch: gpu={g} cpu={c}"
+                    );
+                }
             }
         }
     }
@@ -954,6 +1049,8 @@ mod tests {
             topology: Some(topo.as_ref()),
             grad_history: &[],
             delta_history: &[],
+            proposed_delta_history: &[],
+            diag_hessian: None,
         };
         let cpu = run_nedo_gnn_step_cpu(&cap, &input).expect("nedo cpu");
         let gpu_out = gpu

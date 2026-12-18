@@ -19,8 +19,8 @@ pub struct GraphTopologyRef<'a> {
     pub edge_stiffness: &'a [f32],
 }
 
-/// Single-iteration state, gradient, graph topology, and $k_{\text{his}}$ history window
-/// handed to an embedded [`VariationalStepSlot`].
+/// Single-iteration state, gradient, graph topology, $k_{\text{his}}$ history window, and
+/// optional Primal-Dual truncation history / diagonal Hessian handed to [`VariationalStepSlot`].
 pub struct VariationalStepInput<'a> {
     pub q: &'a [f32],
     pub q_tilde: &'a [f32],
@@ -31,6 +31,17 @@ pub struct VariationalStepInput<'a> {
     pub topology: Option<GraphTopologyRef<'a>>,
     pub grad_history: &'a [&'a [f32]],
     pub delta_history: &'a [&'a [f32]],
+    /// Pre-filter (pre-DAT/CCD) proposed displacements enabling Primal-Dual $r_{\text{trunc}}$ feedback.
+    pub proposed_delta_history: &'a [&'a [f32]],
+    /// Optional per-DOF diagonal Hessian $\operatorname{diag}(\nabla^2_{qq} E(q))$.
+    pub diag_hessian: Option<&'a [f32]>,
+}
+
+/// Caller-owned per-solve rolling scalar memory (e.g. GEODE v3 per-AMG-level GRU state) keeping
+/// [`VariationalStepSlot`] implementations lock-free, reentrant, and deterministic.
+#[derive(Clone, Debug, Default)]
+pub struct VariationalStepMemory {
+    pub level_states: Vec<Vec<f32>>,
 }
 
 /// Per-iteration geometric feasibility filter executed *inside* the iterative descent loop
@@ -52,7 +63,7 @@ impl GeometricFilter for NoopGeometricFilter {
     }
 }
 
-/// Slot 1: Embedded per-iteration variational descent proposer (NeDO / learned Newton / AVBD).
+/// Slot 1: Embedded per-iteration variational descent proposer (GEODE v3 / NeDO / learned Newton).
 pub trait VariationalStepSlot: Send + Sync {
     fn descriptor(&self) -> OracleDescriptor;
 
@@ -71,6 +82,16 @@ pub trait VariationalStepSlot: Send + Sync {
         input: &VariationalStepInput<'_>,
         dq_out: &mut [f32],
     ) -> OracleResult<()>;
+
+    /// Propose displacement `dq_out` while reading/updating caller-owned per-solve rolling memory.
+    fn propose_delta_with_memory(
+        &self,
+        input: &VariationalStepInput<'_>,
+        _memory: &mut VariationalStepMemory,
+        dq_out: &mut [f32],
+    ) -> OracleResult<()> {
+        self.propose_delta(input, dq_out)
+    }
 }
 
 /// Iterative driver wrapping a [`VariationalStepSlot`] with:
@@ -169,6 +190,8 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
         let k_his = self.step_slot.history_window().min(16);
         let mut grad_hist: VecDeque<Vec<f32>> = VecDeque::with_capacity(k_his);
         let mut delta_hist: VecDeque<Vec<f32>> = VecDeque::with_capacity(k_his);
+        let mut proposed_hist: VecDeque<Vec<f32>> = VecDeque::with_capacity(k_his);
+        let mut slot_memory = VariationalStepMemory::default();
         let mut iters = 0usize;
 
         while iters < cfg.max_iters {
@@ -200,6 +223,11 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
             }
             let gh_refs: Vec<&[f32]> = grad_hist.iter().map(Vec::as_slice).collect();
             let dh_refs: Vec<&[f32]> = delta_hist.iter().map(Vec::as_slice).collect();
+            let ph_refs: Vec<&[f32]> = proposed_hist.iter().map(Vec::as_slice).collect();
+            let diag_h_f32: Option<Vec<f32>> = energy
+                .diagonal_hessian(&q)
+                .filter(|h| h.len() == d)
+                .map(|h| h.into_iter().map(|v| v as f32).collect());
             let input = VariationalStepInput {
                 q: &q_f32,
                 q_tilde: &q_tilde_f32,
@@ -210,10 +238,16 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                 topology: energy.graph_topology(),
                 grad_history: &gh_refs,
                 delta_history: &dh_refs,
+                proposed_delta_history: &ph_refs,
+                diag_hessian: diag_h_f32.as_deref(),
             };
 
             dq_f32.fill(0.0);
-            let slot_ok = match self.step_slot.propose_delta(&input, &mut dq_f32) {
+            let slot_ok = match self.step_slot.propose_delta_with_memory(
+                &input,
+                &mut slot_memory,
+                &mut dq_f32,
+            ) {
                 Ok(()) => dq_f32.iter().all(|v| v.is_finite()),
                 Err(OracleError::Cancelled) => return Err(OracleError::Cancelled),
                 Err(_) => false,
@@ -225,6 +259,7 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                     dq_f64[i] = if state.inv_mass[i] > 0.0 {
                         f64::from(dq_f32[i])
                     } else {
+                        dq_f32[i] = 0.0;
                         0.0
                     };
                 }
@@ -254,7 +289,7 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                 }
                 // Backtrack to enforce strict Lyapunov energy descent E(q_trial) <= E(q).
                 let mut bt = alpha;
-                for _ in 0..10 {
+                for _ in 0..14 {
                     if !(bt > 1e-12 && bt.is_finite()) {
                         break;
                     }
@@ -274,9 +309,11 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                             if grad_hist.len() == k_his {
                                 grad_hist.pop_front();
                                 delta_hist.pop_front();
+                                proposed_hist.pop_front();
                             }
                             grad_hist.push_back(grad_f32.clone());
                             delta_hist.push_back(dq_f64.iter().map(|&v| (bt * v) as f32).collect());
+                            proposed_hist.push_back(dq_f32.clone());
                         }
                         q.copy_from_slice(&q_trial);
                         eval = trial;

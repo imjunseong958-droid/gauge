@@ -51,6 +51,8 @@ pub enum EmbeddedSlotKind {
 pub enum ModelArchitecture {
     /// Level-A: NeDO-style iterative graph/node descent step kernel.
     NedoGnnV1,
+    /// Level-A: GEODE v3 Phi-gated Spectral-Split Polynomial SA-AMG equivariant SPD solver.
+    GeodeV3,
     /// Level-A: Symmetric multi-stage 3D stencil preconditioner kernel.
     MultiStageStencilPrecondV1,
     /// Level-A: Conservative flux-form subgrid Reynolds stress kernel.
@@ -65,10 +67,15 @@ pub enum ModelArchitecture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TensorDType {
+    #[serde(alias = "F32")]
     F32,
+    #[serde(alias = "F16")]
     F16,
+    #[serde(alias = "BF16")]
     Bf16,
+    #[serde(alias = "I32")]
     I32,
+    #[serde(alias = "U32")]
     U32,
 }
 
@@ -80,6 +87,81 @@ impl TensorDType {
             Self::F16 | Self::Bf16 => 2,
         }
     }
+}
+
+/// Decode an IEEE-754 binary16 half-precision value into `f32`.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 113u32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        return f32::from_bits(sign | (e << 23) | (m << 13));
+    }
+    if exp == 31 {
+        if mant == 0 {
+            return f32::from_bits(sign | 0x7F80_0000);
+        }
+        return f32::from_bits(sign | 0x7FC0_0000 | (mant << 13));
+    }
+    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+/// Encode an `f32` value into IEEE-754 binary16 (round-to-nearest-even).
+#[inline]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        return sign | 0x7E00 | ((mant >> 13) as u16);
+    }
+    let new_exp = exp - 112;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half_bit = 1u32 << (shift - 1);
+        let rem_mask = (1u32 << shift) - 1;
+        let rem = full_mant & rem_mask;
+        let mut q = full_mant >> shift;
+        if rem > half_bit || (rem == half_bit && (q & 1) != 0) {
+            q += 1;
+        }
+        return sign | (q as u16);
+    }
+    let rem = mant & 0x1FFF;
+    let mut q = mant >> 13;
+    if rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0) {
+        q += 1;
+    }
+    if q == 0x0400 {
+        let ne = new_exp + 1;
+        if ne >= 31 {
+            return sign | 0x7C00;
+        }
+        return sign | ((ne as u16) << 10);
+    }
+    sign | ((new_exp as u16) << 10) | (q as u16)
 }
 
 /// Named tensor slice located inside [`ModelCapsule::slab_bytes`].
@@ -254,22 +336,31 @@ impl ModelCapsule {
             .ok_or_else(|| OracleError::InvalidInput("tensor slice out of slab bounds".to_owned()))
     }
 
-    /// Decode a named `F32` tensor into a host `Vec<f32>`.
+    /// Decode a named `F32` or `F16` tensor into a host `Vec<f32>`.
     pub fn tensor_f32(&self, name: &str) -> OracleResult<Vec<f32>> {
         let spec = self.tensor_spec(name)?;
-        if spec.dtype != TensorDType::F32 {
-            return Err(OracleError::InvalidInput(format!(
-                "tensor '{name}' has dtype {:?}, expected F32",
-                spec.dtype
-            )));
-        }
         let bytes = self.tensor_bytes(name)?;
-        let (chunks, _) = bytes.as_chunks::<4>();
-        let mut out = Vec::with_capacity(chunks.len());
-        for &chunk in chunks {
-            out.push(f32::from_le_bytes(chunk));
+        match spec.dtype {
+            TensorDType::F32 => {
+                let (chunks, _) = bytes.as_chunks::<4>();
+                let mut out = Vec::with_capacity(chunks.len());
+                for &chunk in chunks {
+                    out.push(f32::from_le_bytes(chunk));
+                }
+                Ok(out)
+            }
+            TensorDType::F16 => {
+                let (chunks, _) = bytes.as_chunks::<2>();
+                let mut out = Vec::with_capacity(chunks.len());
+                for &chunk in chunks {
+                    out.push(f16_to_f32(u16::from_le_bytes(chunk)));
+                }
+                Ok(out)
+            }
+            other => Err(OracleError::InvalidInput(format!(
+                "tensor '{name}' has dtype {other:?}, expected F32 or F16"
+            ))),
         }
-        Ok(out)
     }
 
     /// Serialize to a deterministic `.kmdl` v2 binary buffer.
@@ -389,6 +480,17 @@ fn validate_manifest_and_slab(manifest: &ModelManifest, slab: &[u8]) -> OracleRe
                     )));
                 }
             }
+        } else if spec.dtype == TensorDType::F16 {
+            let (chunks, _) = slice.as_chunks::<2>();
+            for &chunk in chunks {
+                let v = f16_to_f32(u16::from_le_bytes(chunk));
+                if !v.is_finite() {
+                    return Err(OracleError::InvalidInput(format!(
+                        "tensor '{}' contains non-finite f16 weight",
+                        spec.name
+                    )));
+                }
+            }
         }
     }
     if let Some(graph) = &manifest.op_graph {
@@ -456,6 +558,33 @@ impl ModelCapsuleBuilder {
             raw.extend_from_slice(&v.to_le_bytes());
         }
         self.push_aligned_tensor(name, TensorDType::F32, shape, &raw);
+        self
+    }
+
+    pub fn add_tensor_f16(
+        mut self,
+        name: impl Into<String>,
+        shape: Vec<u32>,
+        data: &[f32],
+    ) -> Self {
+        if self.build_error.is_some() {
+            return self;
+        }
+        let name = name.into();
+        if data.iter().any(|v| !v.is_finite()) {
+            self.build_error = Some(format!("tensor '{name}' contains non-finite f16 value"));
+            return self;
+        }
+        let mut raw = Vec::with_capacity(data.len() * 2);
+        for &v in data {
+            let bits = f32_to_f16(v);
+            if !f16_to_f32(bits).is_finite() {
+                self.build_error = Some(format!("tensor '{name}' overflows f16 range"));
+                return self;
+            }
+            raw.extend_from_slice(&bits.to_le_bytes());
+        }
+        self.push_aligned_tensor(name, TensorDType::F16, shape, &raw);
         self
     }
 

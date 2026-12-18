@@ -118,18 +118,7 @@ pub trait SimGpuBackend: Send + Sync {
         self.step_surface_vbd(spec, state, req)
     }
 
-    /// Execute one Level-A WGSL-NeDO (`ModelArchitecture::NedoGnnV1`) descent step on the GPU
-    /// using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
-    fn run_nedo_capsule_step(
-        &self,
-        _capsule: &kerf_oracle::ModelCapsule,
-        _budget: &kerf_oracle::ComputeBudget,
-        _input: &kerf_oracle::VariationalStepInput<'_>,
-    ) -> Option<Vec<f32>> {
-        None
-    }
-
-    /// Execute one Level-A GEODE v3 (`ModelArchitecture::GeodeV3`) descent step on the GPU
+    /// Execute one Level-A GEODE (`ModelArchitecture::Geode`) descent step on the GPU
     /// using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
     fn run_geode_capsule_step(
         &self,
@@ -257,61 +246,7 @@ pub fn aov_render_backend() -> Option<&'static Arc<dyn AovRenderBackend>> {
     AOV_RENDER_BACKEND.get()
 }
 
-/// GPU-accelerated Plane 1 [`kerf_oracle::VariationalStepSlot`] wrapping a validated `NedoGnnV1`
-/// `.kmdl` capsule: dispatches through [`SimGpuBackend::run_nedo_capsule_step`] in VRAM whenever
-/// a GPU device is present, and falls back deterministically to [`kerf_oracle::CapsuleNedoGnnSlot`]
-/// on CPU-only machines (`KERF_GPU=0`).
-pub struct GpuAcceleratedNedoSlot {
-    capsule: Arc<kerf_oracle::ModelCapsule>,
-    cpu_fallback: kerf_oracle::CapsuleNedoGnnSlot,
-    budget: kerf_oracle::ComputeBudget,
-}
-
-impl GpuAcceleratedNedoSlot {
-    pub fn new(
-        capsule: Arc<kerf_oracle::ModelCapsule>,
-        budget: kerf_oracle::ComputeBudget,
-    ) -> kerf_oracle::OracleResult<Self> {
-        let cpu_fallback = kerf_oracle::CapsuleNedoGnnSlot::new(Arc::clone(&capsule))?;
-        Ok(Self {
-            capsule,
-            cpu_fallback,
-            budget,
-        })
-    }
-}
-
-impl kerf_oracle::VariationalStepSlot for GpuAcceleratedNedoSlot {
-    fn descriptor(&self) -> kerf_oracle::OracleDescriptor {
-        self.cpu_fallback.descriptor()
-    }
-
-    fn capsule_digest(&self) -> Option<[u8; 32]> {
-        self.cpu_fallback.capsule_digest()
-    }
-
-    fn history_window(&self) -> usize {
-        self.cpu_fallback.history_window()
-    }
-
-    fn propose_delta(
-        &self,
-        input: &kerf_oracle::VariationalStepInput<'_>,
-        dq_out: &mut [f32],
-    ) -> kerf_oracle::OracleResult<()> {
-        if let Some(backend) = sim_gpu_backend()
-            && backend.has_gpu()
-            && let Some(gpu_dq) = backend.run_nedo_capsule_step(&self.capsule, &self.budget, input)
-            && gpu_dq.len() == dq_out.len()
-        {
-            dq_out.copy_from_slice(&gpu_dq);
-            return Ok(());
-        }
-        self.cpu_fallback.propose_delta(input, dq_out)
-    }
-}
-
-/// GPU-accelerated Plane 1 [`kerf_oracle::VariationalStepSlot`] wrapping a validated `GeodeV3`
+/// GPU-accelerated Plane 1 [`kerf_oracle::VariationalStepSlot`] wrapping a validated `Geode`
 /// `.kmdl` capsule: dispatches Level-0 EdgeMLP + NodeMLP + GRU through
 /// [`SimGpuBackend::run_geode_capsule_step`] in VRAM whenever a GPU device is present, and falls
 /// back deterministically to [`kerf_oracle::CapsuleGeodeSlot`] on CPU-only machines (`KERF_GPU=0`).
@@ -403,9 +338,8 @@ pub fn load_kmdl_file(
 }
 
 /// Pre-flight check, install, and auto-accelerate a `.kmdl` [`kerf_oracle::ModelCapsule`] into
-/// `reg`: `GeodeV3` and `NedoGnnV1` variational capsules are automatically wrapped in
-/// [`GpuAcceleratedGeodeSlot`] / [`GpuAcceleratedNedoSlot`] so plugging a capsule activates VRAM
-/// acceleration immediately whenever a GPU backend exists.
+/// `reg`: `Geode` variational capsules are automatically wrapped in [`GpuAcceleratedGeodeSlot`]
+/// so plugging a capsule activates VRAM acceleration immediately whenever a GPU backend exists.
 pub fn install_kmdl_capsule(
     reg: &mut kerf_oracle::EmbeddedRegistry,
     capsule: kerf_oracle::ModelCapsule,
@@ -419,22 +353,13 @@ pub fn install_kmdl_capsule(
             d.code, d.path, d.message, d.fix
         ))
     })?;
-    if slot_kind == kerf_oracle::EmbeddedSlotKind::VariationalStep {
-        match arch {
-            kerf_oracle::ModelArchitecture::GeodeV3 => {
-                let gpu_slot = GpuAcceleratedGeodeSlot::new(cap_arc, reg.budget).map_err(|e| {
-                    kerf_media::error::EngineError::msg(format!("wrapping GPU GEODE slot: {e}"))
-                })?;
-                reg.variational_step = Some(Arc::new(gpu_slot));
-            }
-            kerf_oracle::ModelArchitecture::NedoGnnV1 => {
-                let gpu_slot = GpuAcceleratedNedoSlot::new(cap_arc, reg.budget).map_err(|e| {
-                    kerf_media::error::EngineError::msg(format!("wrapping GPU NeDO slot: {e}"))
-                })?;
-                reg.variational_step = Some(Arc::new(gpu_slot));
-            }
-            _ => {}
-        }
+    if slot_kind == kerf_oracle::EmbeddedSlotKind::VariationalStep
+        && arch == kerf_oracle::ModelArchitecture::Geode
+    {
+        let gpu_slot = GpuAcceleratedGeodeSlot::new(cap_arc, reg.budget).map_err(|e| {
+            kerf_media::error::EngineError::msg(format!("wrapping GPU GEODE slot: {e}"))
+        })?;
+        reg.variational_step = Some(Arc::new(gpu_slot));
     }
     Ok(diag)
 }
@@ -490,10 +415,10 @@ pub fn check_fluid_budget(
     Ok(())
 }
 
-/// Build the cloth variational optimizer for `IpcCloth`: hot-swaps a `.kmdl` GEODE v3 or NeDO
-/// capsule via [`GpuAcceleratedGeodeSlot`] / [`GpuAcceleratedNedoSlot`] when `kmdl_path` is
-/// provided (or reuses an installed process-wide GEODE/NeDO slot when `use_planar_dat` is true),
-/// always preserving deterministic L-BFGS fallback inside [`kerf_oracle::GuardedVariationalDriver`].
+/// Build the cloth variational optimizer for `IpcCloth`: hot-swaps a `.kmdl` GEODE capsule via
+/// [`GpuAcceleratedGeodeSlot`] when `kmdl_path` is provided (or reuses an installed process-wide
+/// GEODE slot when `use_planar_dat` is true), always preserving deterministic L-BFGS fallback
+/// inside [`kerf_oracle::GuardedVariationalDriver`].
 pub fn build_cloth_optimizer_from_kmdl(
     base_dir: &std::path::Path,
     kmdl_path: Option<&std::path::Path>,

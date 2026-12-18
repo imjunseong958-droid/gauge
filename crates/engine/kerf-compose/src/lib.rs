@@ -23,8 +23,8 @@ pub use kerf_decode::footage::decode_video_frame_rgb8;
 pub use kerf_model::program::ComposeError;
 pub use worldsheet::{CausalSliceReport, CompiledWorldsheet, ProgramIdentity, SpacetimeWindow};
 
-/// Locate an optional user-installed GEODE v3 `.kmdl` capsule (`KERF_GEODE_KMDL`, or
-/// `~/.kerf/models/geode_core_v3.kmdl` via [`kerf_paths::user_dir`]). Returns `None` when
+/// Locate an optional user-installed GEODE `.kmdl` capsule (`KERF_GEODE_KMDL`, or
+/// `~/.kerf/models/geode.kmdl` via [`kerf_paths::user_dir`]). Returns `None` when
 /// disabled (`KERF_GEODE_KMDL=off`/`0`) or absent so Kerf remains strictly zero-model by default.
 pub fn resolve_default_geode_kmdl() -> Option<std::path::PathBuf> {
     if let Some(val) = std::env::var_os("KERF_GEODE_KMDL") {
@@ -36,7 +36,7 @@ pub fn resolve_default_geode_kmdl() -> Option<std::path::PathBuf> {
         return p.is_file().then_some(p);
     }
     kerf_paths::user_dir()
-        .map(|d| d.join("models").join("geode_core_v3.kmdl"))
+        .map(|d| d.join("models").join("geode.kmdl"))
         .filter(|p| p.is_file())
 }
 

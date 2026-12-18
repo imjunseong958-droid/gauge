@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 
 mod geode;
 mod opgraph;
-pub use geode::run_geode_v3_step_cpu;
+pub use geode::run_geode_step_cpu;
 pub use opgraph::run_opgraph_cpu;
 
 pub(crate) const ORACLE_EMBEDDED_WGSL: &str = include_str!("../oracle_embedded.wgsl");
@@ -30,11 +30,6 @@ pub struct Kernels {
     opgraph_scale_bias: wgpu::ComputePipeline,
     opgraph_layer_norm: wgpu::ComputePipeline,
     opgraph_stencil_3d_7pt: wgpu::ComputePipeline,
-    nedo_encode: wgpu::ComputePipeline,
-    nedo_msg_agg: wgpu::ComputePipeline,
-    nedo_msg_proj: wgpu::ComputePipeline,
-    nedo_upd_act: wgpu::ComputePipeline,
-    nedo_decode: wgpu::ComputePipeline,
     geode_edge_l1: wgpu::ComputePipeline,
     geode_edge_l2: wgpu::ComputePipeline,
     geode_edge_out: wgpu::ComputePipeline,
@@ -104,11 +99,6 @@ impl Kernels {
             opgraph_scale_bias: make("opgraph_scale_bias"),
             opgraph_layer_norm: make("opgraph_layer_norm"),
             opgraph_stencil_3d_7pt: make("opgraph_stencil_3d_7pt"),
-            nedo_encode: make("nedo_gnn_encode"),
-            nedo_msg_agg: make("nedo_gnn_msg_agg"),
-            nedo_msg_proj: make("nedo_gnn_msg_proj"),
-            nedo_upd_act: make("nedo_gnn_upd_act"),
-            nedo_decode: make("nedo_gnn_decode"),
             geode_edge_l1: make("geode_edge_l1"),
             geode_edge_l2: make("geode_edge_l2"),
             geode_edge_out: make("geode_edge_out"),
@@ -604,197 +594,6 @@ impl Gpu {
 
         self.map_f32_buffer(&staging, sub, total)
     }
-
-    /// Execute one Level-A WGSL-NeDO (`ModelArchitecture::NedoGnnV1`) graph descent step on the GPU
-    /// using its cached VRAM `.kmdl` weight slab in a single 5-pass command submission.
-    pub fn run_nedo_gnn_step(
-        &self,
-        capsule: &ModelCapsule,
-        budget: &ComputeBudget,
-        input: &kerf_oracle::VariationalStepInput<'_>,
-    ) -> Option<Vec<f32>> {
-        if self.failed.load(Ordering::Relaxed) || !input.q.len().is_multiple_of(3) {
-            return None;
-        }
-        let n_verts = input.q.len() / 3;
-        if n_verts == 0 {
-            return Some(Vec::new());
-        }
-        let kernels = self.oracle_kernels()?;
-        let enc_spec = capsule.tensor_spec("w_enc").ok()?;
-        let hidden = enc_spec.shape.first().copied()? as usize;
-        if hidden == 0 {
-            return None;
-        }
-        let off_words = |name: &str| -> Option<u32> {
-            u32::try_from(capsule.tensor_spec(name).ok()?.byte_offset / 4).ok()
-        };
-        let hyper = capsule.tensor_f32("hyper").ok()?;
-        if hyper.len() < 4 {
-            return None;
-        }
-        let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
-        let (feats, scales) = kerf_oracle::extract_nedo_node_features(input, hyper[2]);
-        let mut packed_in = Vec::with_capacity(feats.len() + scales.len());
-        packed_in.extend_from_slice(&feats);
-        packed_in.extend_from_slice(&scales);
-
-        let (use_csr, edge_count, csr_words) = match input.topology {
-            Some(topo) if topo.row_ptr.len() > n_verts => {
-                let nnz = topo.col_idx.len();
-                let mut words = Vec::with_capacity(n_verts + 1 + nnz * 2);
-                words.extend_from_slice(&topo.row_ptr[..=n_verts]);
-                words.extend_from_slice(topo.col_idx);
-                for e in 0..nnz {
-                    let s = topo.edge_stiffness.get(e).copied().unwrap_or(1.0);
-                    words.push(s.to_bits());
-                }
-                (1u32, nnz as u32, words)
-            }
-            _ => (0u32, 0u32, vec![0u32; 1]),
-        };
-
-        let nh = n_verts.checked_mul(hidden)?;
-        // The shader counts through three such blocks of `scratch` in a `u32`.
-        u32::try_from(nh.checked_mul(3)?).ok()?;
-        let scratch_bytes = (nh.checked_mul(3)? as u64).checked_mul(4)?;
-        let out_elems = n_verts.checked_mul(3)?;
-        let out_bytes = (out_elems as u64).checked_mul(4)?;
-        let uni = OracleUniforms {
-            dims: [n_verts as u32, hidden as u32, edge_count, use_csr],
-            shape: [
-                off_words("w_enc")?,
-                off_words("b_enc")?,
-                off_words("w_msg")?,
-                off_words("w_upd")?,
-            ],
-            offsets: [
-                off_words("b_upd")?,
-                off_words("w_dec")?,
-                off_words("b_dec")?,
-                nh as u32,
-            ],
-            params: [hyper[0], hyper[1], hyper[3], 0.0],
-        };
-
-        let (staging, sub) = {
-            let _lock = self.building.lock().unwrap_or_else(PoisonError::into_inner);
-            let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-
-            let u_buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-nedo-uni"),
-                    contents: bytemuck::bytes_of(&uni),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-            let in_buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-nedo-in"),
-                    contents: bytemuck::cast_slice(&packed_in),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let csr_buf = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("kerf-nedo-csr"),
-                    contents: bytemuck::cast_slice(&csr_words),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
-            let scratch_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kerf-nedo-scratch"),
-                size: scratch_bytes.max(16),
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kerf-nedo-out"),
-                size: out_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("kerf-nedo-bg"),
-                layout: &kernels.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: u_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: in_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: handle.weight_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: csr_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: scratch_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: out_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kerf-nedo-read"),
-                size: out_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-
-            let mut enc = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("kerf-nedo-enc"),
-                });
-            for (label, pipe, elements) in [
-                ("kerf-nedo-encode", &kernels.nedo_encode, nh),
-                ("kerf-nedo-msg-agg", &kernels.nedo_msg_agg, nh),
-                ("kerf-nedo-msg-proj", &kernels.nedo_msg_proj, nh),
-                ("kerf-nedo-upd-act", &kernels.nedo_upd_act, nh),
-                ("kerf-nedo-decode", &kernels.nedo_decode, n_verts),
-            ] {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(label),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &bg, &[]);
-                self.dispatch_elements(&mut pass, elements as u32);
-            }
-            enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, Some(out_bytes));
-            let sub = self.queue.submit([enc.finish()]);
-            let val_err = now(val_scope.pop());
-            let oom_err = now(oom_scope.pop());
-            if self.turned_down("the neural descent step", [val_err, oom_err]) {
-                return None;
-            }
-            (staging, sub)
-        };
-
-        self.map_f32_buffer(&staging, sub, out_elems)
-    }
-}
-
-/// Deterministic CPU parity reference matching the 5-pass WGSL-NeDO GPU pipeline.
-pub fn run_nedo_gnn_step_cpu(
-    capsule: &ModelCapsule,
-    input: &kerf_oracle::VariationalStepInput<'_>,
-) -> Option<Vec<f32>> {
-    let slot = kerf_oracle::CapsuleNedoGnnSlot::new(Arc::new(capsule.clone())).ok()?;
-    let mut out = vec![0.0f32; input.q.len()];
-    kerf_oracle::VariationalStepSlot::propose_delta(&slot, input, &mut out).ok()?;
-    Some(out)
 }
 
 /// Deterministic CPU parity reference for `stencil_precond_half_a` + `stencil_precond_half_b`.
@@ -855,80 +654,20 @@ mod tests {
         let count = written_for_opencl(ORACLE_EMBEDDED_WGSL)
             .expect("oracle_embedded.wgsl must translate to OpenCL C");
         assert_eq!(
-            count, 19,
-            "expected 19 compute kernels in oracle_embedded.wgsl (2 stencil + 6 OpGraph + 5 NeDO + 6 GEODE)"
+            count, 14,
+            "expected 14 compute kernels in oracle_embedded.wgsl (2 stencil + 6 OpGraph + 6 GEODE)"
         );
     }
 
     #[test]
-    fn nedo_gnn_wgsl_and_cpu_parity_with_csr_topology() {
-        let cap = kerf_oracle::build_nedo_gnn_capsule(
-            "kerf.gpu.test_nedo",
-            16,
-            kerf_oracle::NedoGnnHyper::default(),
-            0.15,
-            1337,
-        )
-        .expect("build nedo capsule");
-        let tris = vec![[0u32, 1, 2], [1, 3, 2]];
-        let rest = vec![
-            [0.0, 0.0, 0.0],
-            [0.5, 0.0, 0.0],
-            [0.0, 0.5, 0.0],
-            [0.5, 0.5, 0.0],
-        ];
-        let topo = kerf_oracle::GraphTopologyOwned::from_triangles(4, &tris, &rest, 250.0);
-        let q = [
-            0.0f32, 0.0, 0.0, 0.5, 0.05, 0.0, 0.0, 0.5, 0.02, 0.5, 0.45, -0.03,
-        ];
-        let q_tilde = [
-            0.0f32, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0,
-        ];
-        let inv_mass = [
-            0.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-        ];
-        let grad = [
-            0.0f32, 0.0, 0.0, 12.0, -4.0, 2.0, -3.0, 8.0, 1.5, 6.0, -9.0, 4.0,
-        ];
-        let input = kerf_oracle::VariationalStepInput {
-            q: &q,
-            q_tilde: &q_tilde,
-            inv_mass: &inv_mass,
-            grad: &grad,
-            dt: 1.0 / 60.0,
-            iteration: 1,
-            topology: Some(topo.as_ref()),
-            grad_history: &[],
-            delta_history: &[],
-            proposed_delta_history: &[],
-            diag_hessian: None,
-        };
-        let cpu = run_nedo_gnn_step_cpu(&cap, &input).expect("nedo cpu");
-        assert_eq!(&cpu[0..3], &[0.0, 0.0, 0.0], "pinned vertex must stay 0");
-        assert!(cpu.iter().all(|v| v.is_finite()));
-        assert!(cpu[3..].iter().any(|&v| v.abs() > 1e-6));
-
-        if let Some(gpu) = Gpu::new()
-            && let Some(gpu_out) = gpu.run_nedo_gnn_step(&cap, &ComputeBudget::default(), &input)
-        {
-            for (g, c) in gpu_out.iter().zip(&cpu) {
-                assert!(
-                    (g - c).abs() < 1e-4,
-                    "GPU vs CPU NeDO mismatch: gpu={g} cpu={c}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn geode_v3_wgsl_and_cpu_parity_with_f16_capsule() {
-        let cap = kerf_oracle::build_geode_v3_capsule(
-            "kerf.gpu.test_geode_v3",
+    fn geode_wgsl_and_cpu_parity_with_f16_capsule() {
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.gpu.test_geode",
             kerf_oracle::GeodeHyper::core(),
             true,
             2026,
         )
-        .expect("build f16 geode v3 capsule");
+        .expect("build f16 geode capsule");
         let tris = vec![[0u32, 1, 2], [1, 3, 2]];
         let rest = vec![
             [0.0, 0.0, 0.0],
@@ -963,7 +702,7 @@ mod tests {
             diag_hessian: None,
         };
         let mut mem_cpu = kerf_oracle::VariationalStepMemory::default();
-        let cpu = run_geode_v3_step_cpu(&cap, &input, &mut mem_cpu).expect("geode cpu");
+        let cpu = run_geode_step_cpu(&cap, &input, &mut mem_cpu).expect("geode cpu");
         assert_eq!(&cpu[0..3], &[0.0, 0.0, 0.0], "pinned vertex must stay 0");
         assert!(cpu.iter().all(|v| v.is_finite()));
         let descent: f64 = grad
@@ -971,17 +710,17 @@ mod tests {
             .zip(&cpu)
             .map(|(&g, &dq)| f64::from(g) * f64::from(dq))
             .sum();
-        assert!(descent < 0.0, "GEODE v3 must strictly descend: {descent}");
+        assert!(descent < 0.0, "GEODE must strictly descend: {descent}");
 
         if let Some(gpu) = Gpu::new() {
             let mut mem_gpu = kerf_oracle::VariationalStepMemory::default();
             if let Some(gpu_out) =
-                gpu.run_geode_v3_step(&cap, &ComputeBudget::default(), &input, &mut mem_gpu)
+                gpu.run_geode_step(&cap, &ComputeBudget::default(), &input, &mut mem_gpu)
             {
                 for (g, c) in gpu_out.iter().zip(&cpu) {
                     assert!(
                         (g - c).abs() < 1e-4,
-                        "GPU vs CPU GEODE v3 mismatch: gpu={g} cpu={c}"
+                        "GPU vs CPU GEODE mismatch: gpu={g} cpu={c}"
                     );
                 }
             }
@@ -1009,16 +748,15 @@ mod tests {
             eprintln!("no GPU: nothing to compare");
             return;
         };
-        let cap = kerf_oracle::build_nedo_gnn_capsule(
-            "kerf.gpu.test_nedo_wide",
-            64,
-            kerf_oracle::NedoGnnHyper::default(),
-            0.05,
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.gpu.test_geode_wide",
+            kerf_oracle::GeodeHyper::core(),
+            true,
             11,
         )
-        .expect("build nedo capsule");
-        // 65,792 vertices of 64 features: 65,792 workgroups.
-        let (nx, nz) = (257usize, 256usize);
+        .expect("build geode capsule");
+        // 215x215 grid => 137,816 undirected edges x 32 hidden = 4,410,112 elems (68,908 groups > 65,535).
+        let (nx, nz) = (215usize, 215usize);
         let n = nx * nz;
         let rest: Vec<[f64; 3]> = (0..n)
             .map(|v| [(v % nx) as f64 * 0.05, 0.0, (v / nx) as f64 * 0.05])
@@ -1052,9 +790,11 @@ mod tests {
             proposed_delta_history: &[],
             diag_hessian: None,
         };
-        let cpu = run_nedo_gnn_step_cpu(&cap, &input).expect("nedo cpu");
+        let mut mem_cpu = kerf_oracle::VariationalStepMemory::default();
+        let mut mem_gpu = kerf_oracle::VariationalStepMemory::default();
+        let cpu = run_geode_step_cpu(&cap, &input, &mut mem_cpu).expect("geode cpu");
         let gpu_out = gpu
-            .run_nedo_gnn_step(&cap, &ComputeBudget::default(), &input)
+            .run_geode_step(&cap, &ComputeBudget::default(), &input, &mut mem_gpu)
             .expect("the GPU must take a mesh this large");
         assert!(cpu[cpu.len() - 3..].iter().any(|v| v.abs() > 1e-6));
         let off = gpu_out

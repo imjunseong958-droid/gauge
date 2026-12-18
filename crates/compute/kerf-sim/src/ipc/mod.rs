@@ -12,7 +12,7 @@
 //! - [`IpcSurfaceEnergy`]: wraps [`crate::surface::SurfaceVariationalEnergy`] with rigid obstacle
 //!   barriers and spatial-hashed vertex-triangle self-collision barriers, implementing
 //!   [`kerf_oracle::VariationalEnergy`] (including [`VariationalEnergy::max_feasible_step`]) so
-//!   both deterministic zero-model optimizers and guarded NeDO neural optimizers stay strictly
+//!   both deterministic zero-model optimizers and guarded GEODE optimizers stay strictly
 //!   intersection-free and Lyapunov-monotone.
 
 mod pairs;
@@ -702,7 +702,7 @@ pub fn build_surface_ipc_problem(
 }
 
 /// Advance a deformable DEC surface by one IPC-protected variational tick using any pluggable
-/// [`PhysicsOptimizer`] (zero-model or guarded NeDO).
+/// [`PhysicsOptimizer`] (zero-model or guarded GEODE).
 ///
 /// Guarantees strictly intersection-free positions ($d > 0$ against all obstacles and non-incident
 /// triangles when started from a feasible state) and monotone incremental-potential descent.

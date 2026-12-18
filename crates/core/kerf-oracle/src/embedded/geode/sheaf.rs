@@ -1,5 +1,5 @@
 //! $O(3)$-equivariant 3×3 metric whitening, Cellular Sheaf graph, Strength-of-Connection AMG
-//! hierarchy, normalized Sheaf smoother, and scale-invariant feature extraction for GEODE v3.
+//! hierarchy, normalized Sheaf smoother, and scale-invariant feature extraction for GEODE.
 
 use super::super::variational::VariationalStepInput;
 use super::{GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS};

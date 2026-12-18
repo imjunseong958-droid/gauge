@@ -1,4 +1,4 @@
-//! Level-A GPU WGSL execution path for GEODE v3 (`ModelArchitecture::GeodeV3`).
+//! Level-A GPU WGSL execution path for GEODE (`ModelArchitecture::Geode`).
 //!
 //! Unpacks FP16 `.kmdl` capsules into a 64-byte-aligned `f32` VRAM weight slab ONCE per SHA-256
 //! digest (`DeviceWeightCache`), executes Level-0 EdgeMLP + NodeMLP + SPD/Mom heads + scalar GRU
@@ -71,9 +71,9 @@ pub(super) fn pack_gpu_weight_slab(
 }
 
 impl Gpu {
-    /// Execute one Level-A GEODE v3 (`ModelArchitecture::GeodeV3`) step offloading Level-0 EdgeMLP,
+    /// Execute one Level-A GEODE (`ModelArchitecture::Geode`) step offloading Level-0 EdgeMLP,
     /// NodeMLP, SPD/Mom heads, and scalar GRU to GPU VRAM in one command submission.
-    pub fn run_geode_v3_step(
+    pub fn run_geode_step(
         &self,
         capsule: &ModelCapsule,
         budget: &ComputeBudget,
@@ -268,7 +268,7 @@ impl Gpu {
             let sub = self.queue.submit([enc.finish()]);
             let val_err = now(val_scope.pop());
             let oom_err = now(oom_scope.pop());
-            if self.turned_down("the GEODE v3 descent step", [val_err, oom_err]) {
+            if self.turned_down("the GEODE descent step", [val_err, oom_err]) {
                 return None;
             }
             (staging, sub)
@@ -289,8 +289,8 @@ impl Gpu {
     }
 }
 
-/// Deterministic CPU parity reference matching [`Gpu::run_geode_v3_step`].
-pub fn run_geode_v3_step_cpu(
+/// Deterministic CPU parity reference matching [`Gpu::run_geode_step`].
+pub fn run_geode_step_cpu(
     capsule: &ModelCapsule,
     input: &VariationalStepInput<'_>,
     memory: &mut VariationalStepMemory,

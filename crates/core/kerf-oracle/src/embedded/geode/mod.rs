@@ -1,9 +1,9 @@
-//! Level-A native GEODE v3 (`ModelArchitecture::GeodeV3`) solver and exact SPD preconditioner.
+//! Level-A native GEODE (`ModelArchitecture::Geode`) solver and exact SPD preconditioner.
 
 mod operator;
 mod sheaf;
 
-pub use operator::{build_geode_v3_capsule, GeodeLinearOperator};
+pub use operator::{build_geode_capsule, GeodeLinearOperator};
 pub use sheaf::{
     build_geode_amg_hierarchy, extract_geode_level_edge_features, robust_scale,
     sym_sqrt_and_inv_sqrt_3x3, GeodeAmgHierarchy, GeodeAmgLevel, GeodeSheafEdge, GeodeSheafGraph,
@@ -19,13 +19,13 @@ use sheaf::{
 };
 use std::sync::Arc;
 
-/// Exact $O(3)$-invariant scalar node feature count for GEODE v3 (`NodeMLP` input without memory).
+/// Exact $O(3)$-invariant scalar node feature count for GEODE (`NodeMLP` input without memory).
 pub const GEODE_NODE_SCALARS: usize = 22;
 
-/// Exact $O(3)$-invariant, endpoint-symmetric scalar edge feature count for GEODE v3 (`EdgeMLP`).
+/// Exact $O(3)$-invariant, endpoint-symmetric scalar edge feature count for GEODE (`EdgeMLP`).
 pub const GEODE_EDGE_SCALARS: usize = 11;
 
-/// Architectural hyperparameters stored in the 10-float `geode_hyper` tensor of a `GeodeV3` `.kmdl`.
+/// Architectural hyperparameters stored in the 10-float `geode_hyper` tensor of a `Geode` `.kmdl`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GeodeHyper {
     pub hidden_node: usize,
@@ -165,7 +165,7 @@ struct UnpackLevelInputs<'a> {
     vecs: LevelVectors<'a>,
 }
 
-/// Level-A native GEODE v3 (`ModelArchitecture::GeodeV3`) variational step & SPD preconditioner slot.
+/// Level-A native GEODE (`ModelArchitecture::Geode`) variational step & SPD preconditioner slot.
 pub struct CapsuleGeodeSlot {
     capsule: Arc<ModelCapsule>,
     hyper: GeodeHyper,
@@ -192,11 +192,11 @@ pub struct CapsuleGeodeSlot {
 }
 
 impl CapsuleGeodeSlot {
-    /// Load and validate a `ModelArchitecture::GeodeV3` `.kmdl` capsule (FP16 or FP32 weights).
+    /// Load and validate a `ModelArchitecture::Geode` `.kmdl` capsule (FP16 or FP32 weights).
     pub fn new(capsule: Arc<ModelCapsule>) -> OracleResult<Self> {
-        if capsule.manifest.architecture != ModelArchitecture::GeodeV3 {
+        if capsule.manifest.architecture != ModelArchitecture::Geode {
             return Err(OracleError::InvalidInput(format!(
-                "CapsuleGeodeSlot requires GeodeV3 architecture, got {:?}",
+                "CapsuleGeodeSlot requires Geode architecture, got {:?}",
                 capsule.manifest.architecture
             )));
         }
@@ -473,7 +473,7 @@ impl CapsuleGeodeSlot {
         let d = input.q.len();
         if !d.is_multiple_of(3) {
             return Err(OracleError::InvalidInput(
-                "GeodeV3 requires 3D vertex DOFs (len % 3 == 0)".to_owned(),
+                "Geode requires 3D vertex DOFs (len % 3 == 0)".to_owned(),
             ));
         }
         let graph = GeodeSheafGraph::from_step_input(input);
@@ -849,8 +849,8 @@ mod tests {
     };
 
     #[test]
-    fn geode_v3_f16_kmdl_roundtrip_budget_and_uppercase_alias_compat() {
-        let cap = build_geode_v3_capsule("kerf.geode.core.v3", GeodeHyper::core(), true, 42)
+    fn geode_f16_kmdl_roundtrip_budget_and_legacy_alias_compat() {
+        let cap = build_geode_capsule("kerf.geode.core", GeodeHyper::core(), true, 42)
             .expect("build Core FP16 GEODE capsule");
         let bytes = cap.to_bytes().expect("serialize kmdl");
         assert!(
@@ -867,7 +867,7 @@ mod tests {
         tampered[last] ^= 0x01;
         assert!(ModelCapsule::from_bytes(&tampered).is_err());
 
-        // Legacy uppercase dtype aliases ("F16"/"F32") must deserialize cleanly.
+        // Legacy architecture ("geode_v3") and uppercase dtype ("F16") aliases must deserialize cleanly.
         let legacy_json = r#"{
             "model_id": "kerf.geode.legacy_alias",
             "version": "0.3.0",
@@ -878,23 +878,23 @@ mod tests {
             "max_storage_buffers": 5
         }"#;
         let parsed: crate::ModelManifest =
-            serde_json::from_str(legacy_json).expect("uppercase F16 alias parses");
-        assert_eq!(parsed.architecture, ModelArchitecture::GeodeV3);
+            serde_json::from_str(legacy_json).expect("legacy geode_v3 & F16 alias parses");
+        assert_eq!(parsed.architecture, ModelArchitecture::Geode);
         assert_eq!(parsed.tensors[0].dtype, crate::TensorDType::F16);
 
         // Preflight and hot-swap through EmbeddedRegistry.
         let mut reg = EmbeddedRegistry::zero_model();
         let diag = reg
             .install_capsule(decoded)
-            .expect("GeodeV3 must pass preflight & auto-bind VariationalStepSlot");
+            .expect("Geode must pass preflight & auto-bind VariationalStepSlot");
         assert!(diag.ok);
         assert!(reg.variational_step.is_some());
         assert_eq!(reg.variational_step.as_ref().unwrap().history_window(), 2);
     }
 
     #[test]
-    fn geode_v3_exact_o3_equivariance_global_spd_scale_and_fixed_point() {
-        let cap = build_geode_v3_capsule("kerf.geode.invariants", GeodeHyper::core(), true, 123)
+    fn geode_exact_o3_equivariance_global_spd_scale_and_fixed_point() {
+        let cap = build_geode_capsule("kerf.geode.invariants", GeodeHyper::core(), true, 123)
             .expect("build GEODE capsule");
         let slot = CapsuleGeodeSlot::new(Arc::new(cap)).expect("load GEODE slot");
 
@@ -1088,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn geode_v3_preconditioned_ift_adjoint_matches_cg_and_accelerates_convergence() {
+    fn geode_preconditioned_ift_adjoint_matches_cg_and_accelerates_convergence() {
         // Ill-conditioned 24-vertex (69 free DOF) coupled chain with 10^4x stiffness contrast.
         struct AnisoChainEnergy {
             n: usize,
@@ -1214,7 +1214,7 @@ mod tests {
         let dloss_dq: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.41).cos()).collect();
         let dgrad_dtheta = vec![vec![1.0f64; n * 3]];
 
-        let cap = build_geode_v3_capsule("kerf.geode.adjoint", GeodeHyper::nano(), true, 9)
+        let cap = build_geode_capsule("kerf.geode.adjoint", GeodeHyper::nano(), true, 9)
             .expect("build nano GEODE capsule");
         let slot = CapsuleGeodeSlot::new(Arc::new(cap)).expect("load GEODE slot");
         let q_f32: Vec<f32> = q_star.iter().map(|&v| v as f32).collect();

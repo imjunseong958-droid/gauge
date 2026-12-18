@@ -35,7 +35,7 @@ const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbeddedSlotKind {
-    /// Iterative incremental-potential descent step (e.g. NeDO GNN + Planar-DAT/CCD guard).
+    /// Iterative incremental-potential descent step (e.g. GEODE + Planar-DAT/CCD guard).
     VariationalStep,
     /// Symmetric positive-definite Krylov preconditioner (e.g. MGPCG / FEM / contact PCG).
     LinearPreconditioner,
@@ -49,10 +49,9 @@ pub enum EmbeddedSlotKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelArchitecture {
-    /// Level-A: NeDO-style iterative graph/node descent step kernel.
-    NedoGnnV1,
-    /// Level-A: GEODE v3 Phi-gated Spectral-Split Polynomial SA-AMG equivariant SPD solver.
-    GeodeV3,
+    /// Level-A: GEODE Phi-gated Spectral-Split Polynomial SA-AMG equivariant SPD solver.
+    #[serde(alias = "geode_v3")]
+    Geode,
     /// Level-A: Symmetric multi-stage 3D stencil preconditioner kernel.
     MultiStageStencilPrecondV1,
     /// Level-A: Conservative flux-form subgrid Reynolds stress kernel.
@@ -723,7 +722,7 @@ mod tests {
             "kerf.test.nan",
             "0.1.0",
             EmbeddedSlotKind::VariationalStep,
-            ModelArchitecture::NedoGnnV1,
+            ModelArchitecture::Geode,
         )
         .add_tensor_f32("bad", vec![2], &[1.0, f32::NAN])
         .build();

@@ -1,15 +1,16 @@
-//! Variational physics optimization oracle contract (NeDO-compatible).
+//! Variational physics optimization oracle contract (GEODE-compatible).
 //!
 //! Implicit variational integrators advance a mechanical state by minimizing the incremental
 //! potential
 //! $$E(q) = \frac{1}{2 h^2} \|M^{1/2}(q - \tilde{q})\|_2^2 + U_{\text{int}}(q) + U_{\text{contact}}(q)$$
 //! until the force residual vanishes ($\nabla E(q^*) = 0$).
 //!
-//! Neural Descent Optimizers (e.g. NeDO — learned iterative energy minimizers) accelerate stiff
-//! nonlinear equilibria by proposing low-energy updates $q^{(k+1)}$ directly from the state and
-//! residual gradient, while [`MonotoneGuardedOptimizer`] enforces the strict Lyapunov invariant
-//! $E(q_{\text{out}}) \le E(q_0)$ and pinned-DOF invariance with automatic deterministic fallback
-//! whenever a neural step fails to descend, mutates pinned DOFs, or produces non-finite values.
+//! Learned variational operators (e.g. GEODE — gauge-equivariant SPD equilibrium solvers)
+//! accelerate stiff nonlinear equilibria by proposing low-energy updates $q^{(k+1)}$ directly from
+//! the state and residual gradient, while [`MonotoneGuardedOptimizer`] enforces the strict
+//! Lyapunov invariant $E(q_{\text{out}}) \le E(q_0)$ and pinned-DOF invariance with automatic
+//! deterministic fallback whenever a learned step fails to descend, mutates pinned DOFs, or
+//! produces non-finite values.
 
 use crate::{OracleBackendKind, OracleContext, OracleDescriptor, OracleError, OracleResult};
 use serde::{Deserialize, Serialize};
@@ -105,8 +106,7 @@ pub trait VariationalEnergy: Send + Sync {
     }
 
     /// Optional sparse CSR constraint/mesh graph topology handed to embedded graph optimizers
-    /// (such as [`crate::CapsuleGeodeSlot`] or [`crate::CapsuleNedoGnnSlot`]) inside
-    /// [`crate::GuardedVariationalDriver`].
+    /// (such as [`crate::CapsuleGeodeSlot`]) inside [`crate::GuardedVariationalDriver`].
     fn graph_topology(&self) -> Option<crate::embedded::GraphTopologyRef<'_>> {
         None
     }
@@ -154,8 +154,7 @@ pub struct OptimizeOutcome {
 /// Pluggable solver that finds $\arg\min_q E(q)$ where $\nabla E(q^*) = 0$.
 ///
 /// Implemented by deterministic analytical solvers (e.g. [`BacktrackingGradientOptimizer`] or
-/// XPBD/Newton solvers in `kerf-sim`) and by future neural descent accelerators (NeDO-class
-/// WGSL/ONNX GNN step predictors).
+/// XPBD/Newton solvers in `kerf-sim`) and by learned variational operators (such as GEODE).
 pub trait PhysicsOptimizer: Send + Sync {
     fn descriptor(&self) -> OracleDescriptor;
 
@@ -667,7 +666,7 @@ impl PhysicsOptimizer for LbfgsPhysicsOptimizer {
     }
 }
 
-/// Wraps a fast neural/learned [`PhysicsOptimizer`] (such as a NeDO-class energy minimizer)
+/// Wraps a fast learned [`PhysicsOptimizer`] (such as GEODE)
 /// with a deterministic analytical fallback and verifies:
 /// 1. Cooperative cancellation is propagated immediately (never swallowed by fallback).
 /// 2. All coordinates are finite and have the exact expected dimension.
@@ -809,7 +808,7 @@ pub struct AdjointSolution {
 }
 
 /// Symmetric positive-definite (SPD) physical operator $z = P r$ usable as a Krylov preconditioner
-/// inside [`solve_implicit_adjoint_preconditioned`] (e.g. GEODE v3 Head-1 [`crate::GeodeLinearOperator`]).
+/// inside [`solve_implicit_adjoint_preconditioned`] (e.g. GEODE Head-1 [`crate::GeodeLinearOperator`]).
 pub trait SpdOperator: Send + Sync {
     fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> OracleResult<()>;
 }

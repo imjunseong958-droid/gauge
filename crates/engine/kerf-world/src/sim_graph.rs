@@ -2962,68 +2962,18 @@ mod tests {
     }
 
     #[test]
-    fn phase5_ipc_cloth_kmdl_nedo_hot_swap_and_planar_dat() {
+    fn geode_ipc_cloth_f16_kmdl_hot_swap_and_planar_dat() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cap = kerf_oracle::build_nedo_gnn_capsule(
-            "kerf.e2e.nedo_h16",
-            16,
-            kerf_oracle::NedoGnnHyper::default(),
-            0.02,
-            77,
-        )
-        .expect("build test nedo capsule");
-        let kmdl_bytes = cap.to_bytes().expect("serialize kmdl");
-        let kmdl_file = tmp.path().join("nedo_h16.kmdl");
-        std::fs::write(&kmdl_file, kmdl_bytes).expect("write kmdl");
-
-        let req: SimRequest = serde_json::from_value(serde_json::json!({
-            "name": "nedo_cloth",
-            "solver": "ipc_cloth",
-            "graph": {
-                "nodes": [
-                    { "id": "g", "op": "seed_grid", "width": 0.5, "depth": 0.5, "rows": 2, "cols": 2 },
-                    { "id": "t", "op": "transform", "input": "g", "translate": [0.0, 0.08, 0.0] }
-                ],
-                "output": "t"
-            },
-            "frames": 2,
-            "fps": 24.0,
-            "substeps": 1,
-            "stretch_stiffness": 150.0,
-            "bending_stiffness": 0.0,
-            "pinned_vertices": [0, 2],
-            "use_planar_dat": true,
-            "kmdl_path": "nedo_h16.kmdl",
-            "obstacles": [
-                { "kind": "plane", "point": [0.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0] }
-            ]
-        }))
-        .expect("deserialize nedo cloth request");
-        let rep = run_sim_request(&req, tmp.path()).expect("run nedo + planar_dat cloth");
-        assert!(
-            rep.min_y > 0.0,
-            "expected 0 ground penetrations with NeDO + Planar-DAT, min_y={}",
-            rep.min_y
-        );
-        assert!(
-            rep.min_obstacle_clearance.unwrap_or(-1.0) > 0.0,
-            "expected positive obstacle clearance"
-        );
-    }
-
-    #[test]
-    fn geode_v3_ipc_cloth_f16_kmdl_hot_swap_and_planar_dat() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let cap = kerf_oracle::build_geode_v3_capsule(
-            "kerf.e2e.geode_core_v3",
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.e2e.geode",
             kerf_oracle::GeodeHyper::core(),
             true,
             2026,
         )
-        .expect("build FP16 GEODE v3 capsule");
+        .expect("build FP16 GEODE capsule");
         let kmdl_bytes = cap.to_bytes().expect("serialize kmdl");
         assert!(kmdl_bytes.len() < 26 * 1024);
-        let kmdl_file = tmp.path().join("geode_core_v3.kmdl");
+        let kmdl_file = tmp.path().join("geode.kmdl");
         std::fs::write(&kmdl_file, kmdl_bytes).expect("write kmdl");
 
         let req: SimRequest = serde_json::from_value(serde_json::json!({
@@ -3043,16 +2993,16 @@ mod tests {
             "bending_stiffness": 0.0,
             "pinned_vertices": [0, 2],
             "use_planar_dat": true,
-            "kmdl_path": "geode_core_v3.kmdl",
+            "kmdl_path": "geode.kmdl",
             "obstacles": [
                 { "kind": "plane", "point": [0.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0] }
             ]
         }))
         .expect("deserialize geode cloth request");
-        let rep = run_sim_request(&req, tmp.path()).expect("run GEODE v3 + planar_dat cloth");
+        let rep = run_sim_request(&req, tmp.path()).expect("run GEODE + planar_dat cloth");
         assert!(
             rep.min_y > 0.0,
-            "expected 0 ground penetrations with GEODE v3 + Planar-DAT, min_y={}",
+            "expected 0 ground penetrations with GEODE + Planar-DAT, min_y={}",
             rep.min_y
         );
         assert!(

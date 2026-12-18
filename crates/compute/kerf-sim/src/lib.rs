@@ -10,7 +10,7 @@
 //! - [`director`]: inverse goal-constraint shooting solver (exact 1-pass `Jet64<3>` AD) and
 //!   smooth $SE(3)$ tracking-camera planner for agent-directed scenes.
 //! - [`variational`]: incremental-potential formulation bridging `WorldSpec` to pluggable
-//!   [`kerf_oracle::PhysicsOptimizer`] solvers (including NeDO-compatible guarded minimizers).
+//!   [`kerf_oracle::PhysicsOptimizer`] solvers (including GEODE-compatible guarded minimizers).
 //! - [`surface`]: Discrete Exterior Calculus (DEC) variational soft-surface stretch/bi-Laplacian
 //!   bending and implicit heat-flow smoothing built on [`kerf_geom::dec::CotangentOperator`].
 //! - `obstacle`: one-way contact of a soft surface with rigid shapes ([`SurfaceObstacle`]), a

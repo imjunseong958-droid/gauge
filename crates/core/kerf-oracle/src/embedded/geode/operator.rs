@@ -1,4 +1,4 @@
-//! Exact global Symmetric Positive-Definite (SPD) GEODE v3 Head-1 linear operator.
+//! Exact global Symmetric Positive-Definite (SPD) GEODE Head-1 linear operator.
 
 use super::sheaf::{
     dot3, mat3_mul_vec, prolongate_vec, restrict_vec, GeodeAmgLevel, GeodeSheafEdge,
@@ -111,7 +111,7 @@ pub(super) struct GeodeLevelCache {
     pub d_mom: Option<Vec<[f32; 3]>>,
 }
 
-/// Frozen, exact global Symmetric Positive-Definite (SPD) GEODE v3 Head-1 operator.
+/// Frozen, exact global Symmetric Positive-Definite (SPD) GEODE Head-1 operator.
 ///
 /// Structurally satisfies $\langle u, P_\theta v \rangle = \langle v, P_\theta u \rangle$ and
 /// $\langle v, P_\theta v \rangle \ge \epsilon_{\min} \|D^{-1/2} v\|^2 > 0$ for every weight
@@ -341,9 +341,9 @@ impl SpdOperator for GeodeLinearOperator {
     }
 }
 
-/// Deterministic pure-Rust builder for a calibrated `ModelArchitecture::GeodeV3` `.kmdl` capsule
+/// Deterministic pure-Rust builder for a calibrated `ModelArchitecture::Geode` `.kmdl` capsule
 /// initialized to the $\Phi$-gated Spectral-Split SA-AMG polynomial equilibrium baseline.
-pub fn build_geode_v3_capsule(
+pub fn build_geode_capsule(
     model_id: impl Into<String>,
     hyper: GeodeHyper,
     f16_weights: bool,
@@ -392,9 +392,9 @@ pub fn build_geode_v3_capsule(
 
     let mut b = ModelCapsule::builder(
         model_id,
-        "0.3.0",
+        "1.0.0",
         EmbeddedSlotKind::VariationalStep,
-        ModelArchitecture::GeodeV3,
+        ModelArchitecture::Geode,
     )
     .with_estimated_step_us(if hn <= 64 { 80 } else { 160 })
     .with_max_storage_buffers(5)

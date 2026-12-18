@@ -67,7 +67,7 @@ pub fn init_unified_backends() {
 /// Plane 1 embedded operators (MG V-cycle preconditioner + guarded Wave-Packet SGS) and Plane 2
 /// zero-model L-BFGS physics optimization + [`kerf_audio::SpatialFoleyAudioOracle`] spatial acoustics.
 ///
-/// When the user has placed a validated GEODE v3 capsule at `~/.kerf/models/geode_core_v3.kmdl`
+/// When the user has placed a validated GEODE capsule at `~/.kerf/models/geode.kmdl`
 /// (or pointed `KERF_GEODE_KMDL` at a `.kmdl` file), it is verified via SHA-256, installed into
 /// Plane 1 with GPU acceleration, and guarded by deterministic L-BFGS fallback.
 pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {

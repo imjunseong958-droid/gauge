@@ -115,49 +115,12 @@ impl SolidGeometry {
                 height,
                 bottom_thickness,
             } => {
-                let phi = cup_sdf(p, *outer_radius, *inner_radius, *height, *bottom_thickness);
-                // Central-difference gradient for smooth exact normal on walls, rim, and interior.
+                let f = |q| cup_sdf(q, *outer_radius, *inner_radius, *height, *bottom_thickness);
                 let eps = 1e-4;
-                let gx = cup_sdf(
-                    [p[0] + eps, p[1], p[2]],
-                    *outer_radius,
-                    *inner_radius,
-                    *height,
-                    *bottom_thickness,
-                ) - cup_sdf(
-                    [p[0] - eps, p[1], p[2]],
-                    *outer_radius,
-                    *inner_radius,
-                    *height,
-                    *bottom_thickness,
-                );
-                let gy = cup_sdf(
-                    [p[0], p[1] + eps, p[2]],
-                    *outer_radius,
-                    *inner_radius,
-                    *height,
-                    *bottom_thickness,
-                ) - cup_sdf(
-                    [p[0], p[1] - eps, p[2]],
-                    *outer_radius,
-                    *inner_radius,
-                    *height,
-                    *bottom_thickness,
-                );
-                let gz = cup_sdf(
-                    [p[0], p[1], p[2] + eps],
-                    *outer_radius,
-                    *inner_radius,
-                    *height,
-                    *bottom_thickness,
-                ) - cup_sdf(
-                    [p[0], p[1], p[2] - eps],
-                    *outer_radius,
-                    *inner_radius,
-                    *height,
-                    *bottom_thickness,
-                );
-                (phi, normalize_or([gx, gy, gz], [0.0, 1.0, 0.0]))
+                let gx = f([p[0] + eps, p[1], p[2]]) - f([p[0] - eps, p[1], p[2]]);
+                let gy = f([p[0], p[1] + eps, p[2]]) - f([p[0], p[1] - eps, p[2]]);
+                let gz = f([p[0], p[1], p[2] + eps]) - f([p[0], p[1], p[2] - eps]);
+                (f(p), normalize_or([gx, gy, gz], [0.0, 1.0, 0.0]))
             }
             Self::SparseSdf(sdf) => {
                 let phi = sdf.sample(p);
@@ -350,6 +313,14 @@ pub struct CouplingStepReport {
     pub reactions: Vec<(SolidOwner, SolidReaction)>,
     /// Unified impulse events emitted during this step for direct Modal Foley synthesis.
     pub impulse_events: Vec<crate::arena::ArenaImpulseEvent>,
+    /// Whether this step advanced deformable cloth through the active GEODE variational oracle.
+    pub cloth_used_geode: bool,
+    /// Whether this step accelerated 3D fluid pressure/SGS through GEODE Grade-0 coarse bricks.
+    pub fluid_used_geode: bool,
+    /// Whether any Cosserat rod received a Lyapunov-monotone GEODE SPD global warm-start.
+    pub rods_used_geode: bool,
+    /// Whether implicit iMPM (`MpmIntegrator::ImplicitCg`) used a GEODE SPD preconditioner.
+    pub mpm_used_geode: bool,
 }
 
 /// Project relative velocity `v_rel` onto the unilateral separating Coulomb friction cone for
@@ -556,9 +527,48 @@ impl CoupledMultiphysicsWorld {
         solids
     }
 
-    /// Advance all active physical subsystems by one coupled step `dt > 0`, enforcing two-way
-    /// boundary conditions and returning Newton 3rd-law impulse & conservation telemetry.
+    /// Canonical 1-based [`crate::arena::WorldArena`] `entity_id` matching
+    /// [`crate::arena::WorldArena::sync_from_coupled`] for `owner`.
+    pub fn arena_entity_id(&self, owner: SolidOwner) -> u32 {
+        match owner {
+            SolidOwner::RigidBody(bi) => (bi + 1) as u32,
+            SolidOwner::ArticulationLink { articulation, link } => {
+                let before: usize = self
+                    .articulations
+                    .iter()
+                    .take(articulation)
+                    .map(|a| a.skeleton.joints.len())
+                    .sum();
+                (self.rigid_bodies.len() + before + link + 1) as u32
+            }
+            SolidOwner::Kinematic(ki) => {
+                let art_links: usize = self
+                    .articulations
+                    .iter()
+                    .map(|a| a.skeleton.joints.len())
+                    .sum();
+                (self.rigid_bodies.len() + art_links + ki + 1) as u32
+            }
+        }
+    }
+
+    /// Advance all active physical subsystems by one coupled step `dt > 0` using the process-wide
+    /// [`kerf_oracle::global_oracle_registry`].
     pub fn step(&mut self, dt: f64) -> Result<CouplingStepReport, String> {
+        let oracle_reg = kerf_oracle::global_oracle_registry();
+        self.step_with_oracle(dt, &oracle_reg)
+    }
+
+    /// Advance all active physical subsystems by one coupled step `dt > 0` against an explicit
+    /// [`kerf_oracle::OracleRegistry`], routing each subsystem across the canonical 2-domain
+    /// contract (`ZeroModel` for ABA/explicit-APIC/free-SE(3) vs `Geode` for cloth, Cosserat rods,
+    /// implicit iMPM, and Grade-0 coarse-brick 3D fluid pressure + GENERIC SGS) and returning
+    /// Newton 3rd-law impulse & conservation telemetry.
+    pub fn step_with_oracle(
+        &mut self,
+        dt: f64,
+        oracle_reg: &kerf_oracle::OracleRegistry,
+    ) -> Result<CouplingStepReport, String> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err("coupled multiphysics step dt must be finite and > 0".to_owned());
         }
@@ -568,70 +578,115 @@ impl CoupledMultiphysicsWorld {
         let solids = self.build_dynamic_solids();
         let mut total_reactions = vec![SolidReaction::default(); solids.len()];
         let mut report = CouplingStepReport::default();
+        let geode_slot = oracle_reg
+            .embedded
+            .variational_step
+            .as_ref()
+            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
+        let fluid_precond = crate::fluid::select_fluid_preconditioner(oracle_reg);
 
-        // 1. MPM <-> DynamicSolids two-way coupling
+        // 1. MPM <-> DynamicSolids two-way coupling (ZeroModel explicit APIC, or Geode for ImplicitCg)
         if let Some(mpm) = &mut self.mpm {
-            let (mpm_reactions, residual) = mpm
-                .step_coupled(dt, &solids)
+            let (mpm_reactions, residual, used_geode) = mpm
+                .step_coupled_with_oracle(dt, &solids, Some(oracle_reg))
                 .map_err(|e| format!("coupled MPM step failed: {e}"))?;
-            report.mpm_momentum_residual = residual;
-            for (acc, r) in total_reactions.iter_mut().zip(mpm_reactions.iter()) {
-                acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
-                acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
-                acc.contact_samples += r.contact_samples;
-                acc.added_mass += r.added_mass;
-                report.mpm_to_solid_impulse_norm += len3(r.linear_impulse);
-            }
+            (report.mpm_momentum_residual, report.mpm_used_geode) = (residual, used_geode);
+            report.mpm_to_solid_impulse_norm +=
+                accumulate_reactions(&mut total_reactions, &mpm_reactions);
         }
 
-        // 2. FluidGrid (Pyro/Smoke/Blast) <-> DynamicSolids two-way coupling
+        // 2. FluidGrid (Domain 2 GEODE Grade-0 coarse-brick SPD + Track 6 GENERIC SGS) <-> DynamicSolids
         if let Some(fluid) = &mut self.fluid {
-            let fluid_reactions = fluid.step_coupled(&self.fluid_emitters, dt as f32, &solids);
-            for (acc, r) in total_reactions.iter_mut().zip(fluid_reactions.iter()) {
-                acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
-                acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
-                acc.contact_samples += r.contact_samples;
-                acc.added_mass += r.added_mass;
-                report.fluid_to_solid_impulse_norm += len3(r.linear_impulse);
+            if let Some(slot) = geode_slot {
+                let _ = fluid.apply_geode_sgs_closure(dt as f32, slot.as_ref());
             }
+            report.fluid_used_geode = fluid_precond.is_some();
+            let fluid_reactions = fluid.step_coupled_with_preconditioner(
+                &self.fluid_emitters,
+                dt as f32,
+                &solids,
+                fluid_precond.as_deref(),
+            );
+            report.fluid_to_solid_impulse_norm +=
+                accumulate_reactions(&mut total_reactions, &fluid_reactions);
         }
 
-        // 3. Soft-surface / Cloth <-> DynamicSolids two-way coupling via unconditionally stable VBD.
+        // 3. Soft-surface / Cloth (Domain 2 GEODE variational IPC with VBD fallback) <-> DynamicSolids
         if let Some((spec, state)) = &mut self.cloth {
-            let mut vbd_spec = spec.clone();
-            vbd_spec.gravity = self.gravity;
-            let _ = crate::surface::solve_surface_vbd(
-                &vbd_spec,
-                state,
-                dt,
-                &[],
-                crate::surface::VbdConfig {
+            let mut cloth_spec = spec.clone();
+            cloth_spec.gravity = self.gravity;
+            let mut stepped_ipc = false;
+            if let Some(slot) = oracle_reg.embedded.variational_step.as_ref() {
+                let ipc_planes: Vec<crate::ipc::IpcObstacle> = self
+                    .static_colliders
+                    .iter()
+                    .filter_map(|c| match *c {
+                        Collider::Plane { normal, offset } => {
+                            let n = normalize_or(normal, [0.0, 1.0, 0.0]);
+                            Some(crate::ipc::IpcObstacle::Plane {
+                                point: mul3(n, offset),
+                                normal: n,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let ipc_cfg = crate::ipc::IpcConfig {
+                    d_hat: self.cloth_contact_margin.max(1e-3),
+                    kappa: 250.0,
+                    enable_self_collision: false,
+                    ccd_eta: 0.85,
+                };
+                let opt_cfg = kerf_oracle::OptimizeConfig {
+                    max_iters: 24,
+                    grad_tol: 1e-4,
+                    require_monotone_descent: true,
+                };
+                let fallback_driver = (oracle_reg.physics.descriptor().kind
+                    == kerf_oracle::OracleBackendKind::ZeroModel)
+                    .then(|| {
+                        kerf_oracle::GuardedVariationalDriver::new(
+                            Arc::clone(slot),
+                            None,
+                            Arc::clone(&oracle_reg.physics),
+                        )
+                    });
+                let optimizer: &dyn kerf_oracle::PhysicsOptimizer = fallback_driver
+                    .as_ref()
+                    .map_or(oracle_reg.physics.as_ref(), |d| d);
+                if let Ok((next, outcome)) = crate::ipc::step_surface_ipc(
+                    &cloth_spec,
+                    state,
+                    dt,
+                    &ipc_planes,
+                    ipc_cfg,
+                    optimizer,
+                    &opt_cfg,
+                    &kerf_oracle::OracleContext::default(),
+                ) {
+                    (*state, stepped_ipc, report.cloth_used_geode) =
+                        (next, true, !outcome.fallback_used);
+                }
+            }
+            if !stepped_ipc {
+                let vbd = crate::surface::VbdConfig {
                     iterations: 6,
                     ..Default::default()
-                },
-            );
+                };
+                let _ = crate::surface::solve_surface_vbd(&cloth_spec, state, dt, &[], vbd);
+            }
             let cloth_reactions =
                 couple_cloth_with_solids(spec, state, &solids, dt, self.cloth_contact_margin);
-            for (acc, r) in total_reactions.iter_mut().zip(cloth_reactions.iter()) {
-                acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
-                acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
-                acc.contact_samples += r.contact_samples;
-                acc.added_mass += r.added_mass;
-                report.cloth_to_solid_impulse_norm += len3(r.linear_impulse);
-            }
+            report.cloth_to_solid_impulse_norm +=
+                accumulate_reactions(&mut total_reactions, &cloth_reactions);
         }
 
-        // 4. 1D Cosserat Rods <-> DynamicSolids two-way coupling
+        // 4. 1D Cosserat Rods (Domain 2 GEODE SPD warm-start + XPBD polish) <-> DynamicSolids
         for rod in &mut self.rods {
-            rod.step(dt, &self.static_colliders);
+            report.rods_used_geode |= rod.step_with_oracle(dt, &self.static_colliders, oracle_reg);
             let rod_reactions = couple_rod_with_solids(rod, &solids, dt);
-            for (acc, r) in total_reactions.iter_mut().zip(rod_reactions.iter()) {
-                acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
-                acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
-                acc.contact_samples += r.contact_samples;
-                acc.added_mass += r.added_mass;
-                report.rod_to_solid_impulse_norm += len3(r.linear_impulse);
-            }
+            report.rod_to_solid_impulse_norm +=
+                accumulate_reactions(&mut total_reactions, &rod_reactions);
         }
 
         // 5. Route accumulated reaction wrenches/impulses back into Articulations & RigidBodies
@@ -649,16 +704,13 @@ impl CoupledMultiphysicsWorld {
             let imp_mag = len3(reaction.linear_impulse);
             if imp_mag > 1e-6 {
                 let n_dir = mul3(reaction.linear_impulse, 1.0 / imp_mag);
-                let (body_a, kind) = match solid.owner {
-                    SolidOwner::ArticulationLink { link, .. } => (
-                        link as u32,
-                        crate::arena::ArenaEventKind::ArticulationContact,
-                    ),
-                    SolidOwner::RigidBody(bi) => {
-                        (bi as u32, crate::arena::ArenaEventKind::ContinuumImpact)
+                let body_a = self.arena_entity_id(solid.owner);
+                let kind = match solid.owner {
+                    SolidOwner::ArticulationLink { .. } => {
+                        crate::arena::ArenaEventKind::ArticulationContact
                     }
-                    SolidOwner::Kinematic(ki) => {
-                        (ki as u32, crate::arena::ArenaEventKind::ContinuumImpact)
+                    SolidOwner::RigidBody(_) | SolidOwner::Kinematic(_) => {
+                        crate::arena::ArenaEventKind::ContinuumImpact
                     }
                 };
                 report.impulse_events.push(crate::arena::ArenaImpulseEvent {
@@ -722,26 +774,13 @@ impl CoupledMultiphysicsWorld {
 
                         let ang_local =
                             body.pose.rot.inverse().rotate_vec(reaction.angular_impulse);
-                        let dw_local = [
-                            ang_local[0]
-                                / (if body.inv_inertia[0] > 0.0 {
-                                    1.0 / body.inv_inertia[0] + i_added
-                                } else {
-                                    f64::INFINITY
-                                }),
-                            ang_local[1]
-                                / (if body.inv_inertia[1] > 0.0 {
-                                    1.0 / body.inv_inertia[1] + i_added
-                                } else {
-                                    f64::INFINITY
-                                }),
-                            ang_local[2]
-                                / (if body.inv_inertia[2] > 0.0 {
-                                    1.0 / body.inv_inertia[2] + i_added
-                                } else {
-                                    f64::INFINITY
-                                }),
-                        ];
+                        let dw_local = std::array::from_fn(|k| {
+                            if body.inv_inertia[k] > 0.0 {
+                                ang_local[k] / (1.0 / body.inv_inertia[k] + i_added)
+                            } else {
+                                0.0
+                            }
+                        });
                         body.twist.omega =
                             add3(body.twist.omega, body.pose.rot.rotate_vec(dw_local));
                     }
@@ -788,6 +827,19 @@ impl CoupledMultiphysicsWorld {
 
         Ok(report)
     }
+}
+
+/// Accumulate per-solid subsystem reactions into `total` and return summed linear impulse norm.
+fn accumulate_reactions(total: &mut [SolidReaction], delta: &[SolidReaction]) -> f64 {
+    let mut norm_sum = 0.0;
+    for (acc, r) in total.iter_mut().zip(delta.iter()) {
+        acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
+        acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
+        acc.contact_samples += r.contact_samples;
+        acc.added_mass += r.added_mass;
+        norm_sum += len3(r.linear_impulse);
+    }
+    norm_sum
 }
 
 /// Resolve pairwise elastic/frictional contacts between dynamic & static rigid spheres/boxes.
@@ -1363,5 +1415,231 @@ mod tests {
                 "Robin impedance must bound lightweight articulation link velocity: qd={qd}"
             );
         }
+    }
+
+    #[test]
+    fn coupled_step_routes_three_domains_and_syncs_arena_contact_boundaries() {
+        use crate::arena::{ArenaSolverDomain, GeodeNodeRole, WorldArena};
+        use kerf_oracle::{
+            build_geode_capsule, CapsuleGeodeSlot, EmbeddedRegistry, GeodeHyper,
+            GuardedVariationalDriver, LbfgsPhysicsOptimizer, OracleRegistry,
+        };
+
+        let make_world = || {
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            let n = 2usize;
+            for iz in 0..=n {
+                for ix in 0..=n {
+                    let x = (ix as f64 / n as f64 - 0.5) * 0.35;
+                    let z = (iz as f64 / n as f64 - 0.5) * 0.35;
+                    verts.push([x, 0.38, z]);
+                }
+            }
+            let s = n + 1;
+            for iz in 0..n {
+                for ix in 0..n {
+                    let a = (iz * s + ix) as u32;
+                    let b = a + 1;
+                    let c = a + s as u32;
+                    let d = c + 1;
+                    tris.push([a, c, b]);
+                    tris.push([b, c, d]);
+                }
+            }
+            let mut cloth_spec =
+                SurfaceMeshSpec::try_new(verts, tris, crate::world::DEFAULT_STEP_FLICKS).unwrap();
+            cloth_spec.area_density = 0.5;
+            cloth_spec.stretch_stiffness = 50.0;
+            cloth_spec.bending_stiffness = 1.0;
+            let mut cloth_state = cloth_spec.initial_state();
+            for v in &mut cloth_state.velocities {
+                v[1] = -2.5;
+            }
+            // Free rigid body well away from cloth (stays purely ZeroModel).
+            let free_rigid = RigidBody::dynamic_sphere([1.5, 1.0, 0.0], [0.0; 3], 0.1, 1.0);
+            // Articulated robot link placed right under the falling cloth (ZeroModel ABA
+            // that receives two-way Robin contact impulse and becomes a Geode ContactBoundary).
+            let mut skel = Skeleton::new("contact_arm");
+            skel.add_joint(JointSpec {
+                name: "end_effector".into(),
+                parent: None,
+                rest_local: Se3::from_translation([0.0, 0.30, 0.0]),
+                joint_type: JointType::Prismatic {
+                    axis: [0.0, 1.0, 0.0],
+                },
+                limits: None,
+                inertia: LinkInertia::from_sphere(1.0, 0.12),
+                collider: Some(LinkCollider {
+                    shape: LinkShape::Sphere { radius: 0.12 },
+                    local_pose: Se3::IDENTITY,
+                    friction: 0.4,
+                    restitution: 0.0,
+                }),
+            })
+            .unwrap();
+            let art = ArticulationState::new(skel, ArticulationConfig::default());
+
+            // Small MPM block (ZeroModel explicit continuum particles — never GEODE nodes).
+            let mut mpm = MpmSolver::new(MpmConfig {
+                dims: [8, 8, 8],
+                voxel_size: 0.15,
+                origin: [-2.0, 0.0, -0.6],
+                gravity: [0.0, -9.81, 0.0],
+                ..MpmConfig::default()
+            })
+            .unwrap();
+            let mut cube = seed_box([0.2, 0.2, 0.2], [1, 1, 1]).unwrap();
+            for p in &mut cube.positions {
+                p[0] -= 1.4;
+                p[1] += 0.5;
+            }
+            mpm.seed_from_geo(&cube, 0.08, 1000.0, [0.0; 3]).unwrap();
+
+            // Small Eulerian fluid grid (unified Geode Grade-0 coarse-brick domain).
+            let fluid = FluidGrid::new(FluidConfig {
+                dims: [6, 6, 6],
+                voxel_size: 0.2,
+                origin: [2.0, 0.0, -0.6],
+                ..FluidConfig::default()
+            })
+            .unwrap();
+
+            CoupledMultiphysicsWorld {
+                articulations: vec![art],
+                rigid_bodies: vec![free_rigid],
+                mpm: Some(mpm),
+                fluid: Some(fluid),
+                cloth: Some((cloth_spec, cloth_state)),
+                gravity: [0.0, -9.81, 0.0],
+                cloth_contact_margin: 0.02,
+                ..Default::default()
+            }
+        };
+
+        // 1. Zero-model path: cloth uses built-in VBD fallback and fluid uses built-in MGPCG.
+        let mut world_zm = make_world();
+        let rep_zm = world_zm
+            .step_with_oracle(1.0 / 120.0, &OracleRegistry::zero_model())
+            .unwrap();
+        assert!(
+            !rep_zm.cloth_used_geode && !rep_zm.fluid_used_geode,
+            "zero-model registry must keep cloth on VBD and fluid on ZeroModel MGPCG"
+        );
+        assert!(rep_zm.cloth_to_solid_impulse_norm > 1e-4);
+
+        // 2. Installed GEODE 2.0 capsule path: cloth AND 3D fluid route through Domain 2 GEODE
+        //    (`cloth_used_geode && fluid_used_geode`), while ABA robot & explicit MPM stay ZeroModel.
+        let cap = Arc::new(
+            build_geode_capsule("kerf.geode.test", GeodeHyper::nano(), false, 0x6E0D_2026).unwrap(),
+        );
+        let slot: Arc<dyn kerf_oracle::VariationalStepSlot> =
+            Arc::new(CapsuleGeodeSlot::new(cap).unwrap());
+        let lbfgs: Arc<dyn kerf_oracle::PhysicsOptimizer> =
+            Arc::new(LbfgsPhysicsOptimizer::default());
+        let geode_driver: Arc<dyn kerf_oracle::PhysicsOptimizer> = Arc::new(
+            GuardedVariationalDriver::new(Arc::clone(&slot), None, lbfgs),
+        );
+        let mut embedded = EmbeddedRegistry::zero_model();
+        embedded.variational_step = Some(slot);
+        let geode_reg = OracleRegistry::zero_model()
+            .with_embedded(embedded)
+            .with_physics(geode_driver);
+
+        let mut world_geode = make_world();
+        let dt = 1.0 / 120.0;
+        let rep_geode = world_geode.step_with_oracle(dt, &geode_reg).unwrap();
+        assert!(
+            rep_geode.cloth_used_geode,
+            "installed GEODE capsule must route coupled cloth through Plane 1 variational solver"
+        );
+        assert!(
+            rep_geode.fluid_used_geode,
+            "installed GEODE 2.0 capsule must route 3D fluid through Grade-0 coarse-brick SPD preconditioner"
+        );
+        assert!(
+            rep_geode.cloth_to_solid_impulse_norm > 1e-4,
+            "two-way cloth -> robot reaction impulse must remain active under GEODE step"
+        );
+        assert!(
+            !rep_geode.impulse_events.is_empty(),
+            "robot-cloth contact must emit ArenaImpulseEvents with canonical entity_ids"
+        );
+
+        // 3. Sync into WorldArena with step report and verify contradiction-free 2-domain contract.
+        let mut arena = WorldArena::default();
+        arena.sync_from_coupled_with_report(&world_geode, &rep_geode, dt, 1, dt);
+        let summary = arena.dispatch_summary();
+        assert_eq!(
+            summary.zero_model_bodies, 1,
+            "uncontacted free rigid stays ZeroModel"
+        );
+        assert_eq!(
+            summary.geode_bodies, 1,
+            "only the contacted ABA robot link (matching arena_entity_id) enters Geode as ContactBoundary"
+        );
+        assert_eq!(summary.articulation_contact_boundaries, 1);
+        assert_eq!(summary.articulation_aba_only_links, 0);
+        assert_eq!(summary.geode_nodes, 9, "3x3 cloth vertices");
+        assert!(
+            summary.zero_model_nodes > 0,
+            "explicit MPM particles stay ZeroModel (never promoted to GEODE nodes)"
+        );
+        assert!(summary.geode_fluid_grid_active);
+        assert_eq!(arena.grid_solver_domain(), ArenaSolverDomain::Geode);
+
+        // Live active-domain operator builder executes directly on the synced arena.
+        let (active_op, active_map_live) = arena
+            .build_geode_active_operator(&[], &[], &geode_reg)
+            .expect("GEODE active operator must build on active arena")
+            .expect("GEODE active operator build succeeds");
+        assert_eq!(active_map_live.node_roles.len(), 10);
+        let probe = vec![0.25f64; 30];
+        let mut out_probe = vec![0.0f64; 30];
+        active_op.apply_spd(&probe, &mut out_probe).unwrap();
+        assert!(
+            probe
+                .iter()
+                .zip(&out_probe)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+                > 0.0,
+            "active arena GEODE operator must be strictly SPD"
+        );
+
+        let (graph, map) = arena.to_geode_active_graph(&[]);
+        // 9 cloth DynamicDof nodes + 1 pinned linear ContactBoundary node for the contacted ABA
+        // link (no wasted angular node for a pinned boundary).
+        assert_eq!(graph.num_nodes, summary.geode_nodes + summary.geode_bodies);
+        assert_eq!(
+            map.node_roles
+                .iter()
+                .filter(|&&r| r == GeodeNodeRole::DynamicDof)
+                .count(),
+            9
+        );
+        assert_eq!(
+            map.node_roles
+                .iter()
+                .filter(|&&r| r == GeodeNodeRole::ContactBoundary)
+                .count(),
+            1
+        );
+        // Verify the contacted entity_id matches `arena_entity_id(ArticulationLink { 0, 0 })`.
+        let expected_art_eid = world_geode.arena_entity_id(SolidOwner::ArticulationLink {
+            articulation: 0,
+            link: 0,
+        });
+        assert_eq!(arena.obs_out.events[0].body_a, expected_art_eid);
+        // Body 0 is free_rigid (omitted from active GEODE graph); Body 1 is the contacted ABA link.
+        assert!(map.body_lin_node[0].is_none());
+        let art_lin = map.body_lin_node[1].expect("contacted ABA link must map into active graph");
+        assert!(map.body_ang_node[1].is_none());
+        assert_eq!(arena.bodies.flags_owner[1][1], expected_art_eid);
+        assert_eq!(
+            map.node_roles[art_lin as usize],
+            GeodeNodeRole::ContactBoundary
+        );
+        assert!(!graph.free_mask[art_lin as usize]);
     }
 }

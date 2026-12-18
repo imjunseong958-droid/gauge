@@ -142,6 +142,18 @@ pub trait SimGpuBackend: Send + Sync {
         None
     }
 
+    /// Assemble a Level-A GEODE SPD preconditioner directly from a multiphysics [`kerf_oracle::GeodeSheafGraph`]
+    /// on the GPU using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
+    fn build_geode_spd_operator_from_graph(
+        &self,
+        _capsule: &kerf_oracle::ModelCapsule,
+        _budget: &kerf_oracle::ComputeBudget,
+        _graph: &kerf_oracle::GeodeSheafGraph,
+        _g_phys: &[[f32; 3]],
+    ) -> Option<kerf_oracle::GeodeLinearOperator> {
+        None
+    }
+
     /// Execute a full multi-layer Level-B [`kerf_oracle::OpGraph`] `.kmdl` capsule on the GPU in
     /// one command submission against its SHA-256 VRAM-cached weight slab.
     fn run_opgraph_capsule(
@@ -355,6 +367,41 @@ impl kerf_oracle::VariationalStepSlot for GpuAcceleratedGeodeSlot {
             return Some(Ok(Box::new(gpu_op)));
         }
         self.cpu_fallback.build_spd_operator_for_step(input, memory)
+    }
+
+    fn build_spd_operator_from_graph(
+        &self,
+        graph: &kerf_oracle::GeodeSheafGraph,
+        g_phys: &[[f32; 3]],
+    ) -> Option<kerf_oracle::OracleResult<Box<dyn kerf_oracle::SpdOperator>>> {
+        if graph.num_nodes >= GEODE_GPU_MIN_NODES
+            && let Some(backend) = sim_gpu_backend()
+            && backend.has_gpu()
+            && let Some(gpu_op) = backend.build_geode_spd_operator_from_graph(
+                &self.capsule,
+                &self.budget,
+                graph,
+                g_phys,
+            )
+        {
+            return Some(Ok(Box::new(gpu_op)));
+        }
+        Some(
+            self.cpu_fallback
+                .build_spd_operator_from_graph(graph, g_phys)
+                .map(|op| Box::new(op) as Box<dyn kerf_oracle::SpdOperator>),
+        )
+    }
+
+    fn apply_sgs_flux(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        dt: f32,
+        voxel_size: f32,
+    ) -> Option<kerf_oracle::GeodeSgsReport> {
+        self.cpu_fallback
+            .apply_sgs_flux(u_bricks, edges, dt, voxel_size)
     }
 }
 
@@ -601,5 +648,39 @@ mod tests {
         op.apply_spd(&x, &mut y).unwrap();
         let xy: f64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
         assert!(xy > 0.0 && xy.is_finite());
+
+        // Multiphysics graph SPD path through VariationalStepSlot trait also succeeds cleanly.
+        let graph = kerf_oracle::GeodeSheafGraph {
+            num_nodes: 2,
+            fiber_kind: vec![
+                kerf_oracle::GEODE_FIBER_RIGID_LINEAR,
+                kerf_oracle::GEODE_FIBER_DEFORMABLE,
+            ],
+            free_mask: vec![true, true],
+            d_phys: vec![[3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 3.0]; 2],
+            d_mass: Some(vec![[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]; 2]),
+            stiff_ratio: vec![0.66, 0.66],
+            edges: vec![kerf_oracle::GeodeSheafEdge {
+                src: 0,
+                dst: 1,
+                stiffness: 50.0,
+                rest_len: 0.4,
+                edge_dir: [1.0, 0.0, 0.0],
+                strain: 0.0,
+                edge_kind: kerf_oracle::GEODE_EDGE_COUPLING,
+            }],
+            node_pos: None,
+            nullspace_zero_mean: None,
+        };
+        let g_zero = [[0.0f32; 3]; 2];
+        let g_op = slot
+            .build_spd_operator_from_graph(&graph, &g_zero)
+            .expect("GpuAcceleratedGeodeSlot must implement build_spd_operator_from_graph")
+            .expect("graph SPD operator build succeeds");
+        let gx = [0.5f64, -0.3, 0.2, -0.1, 0.4, -0.6];
+        let mut gy = [0.0f64; 6];
+        g_op.apply_spd(&gx, &mut gy).unwrap();
+        let gxy: f64 = gx.iter().zip(&gy).map(|(a, b)| a * b).sum();
+        assert!(gxy > 0.0 && gxy.is_finite());
     }
 }

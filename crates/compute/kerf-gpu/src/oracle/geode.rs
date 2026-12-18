@@ -8,8 +8,9 @@
 
 use super::*;
 use kerf_oracle::{
-    CapsuleGeodeSlot, ComputeBudget, GeodeLinearOperator, GeodePreparedStep, ModelCapsule,
-    TensorDType, VariationalStepInput, VariationalStepMemory, VariationalStepSlot, KMDL_ALIGNMENT,
+    CapsuleGeodeSlot, ComputeBudget, GeodeLinearOperator, GeodePreparedStep, GeodeSheafGraph,
+    ModelCapsule, TensorDType, VariationalStepInput, VariationalStepMemory, VariationalStepSlot,
+    KMDL_ALIGNMENT,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -278,8 +279,10 @@ pub(super) fn build_geode_handle_cache(
     offset_table[9] = off("node_enc.2.bias")?;
     offset_table[10] = off("spd_head.weight")?;
     offset_table[11] = off("spd_head.bias")?;
-    offset_table[12] = off("mom_head.weight")?;
-    offset_table[13] = off("mom_head.bias")?;
+    if slot.has_momentum_head() {
+        offset_table[12] = off("mom_head.weight")?;
+        offset_table[13] = off("mom_head.bias")?;
+    }
     if hyper.mem_dim > 0 {
         offset_table[14] = off("mem_gate.weight")?;
         offset_table[15] = off("mem_gate.bias")?;
@@ -299,32 +302,23 @@ struct GeodeLevel0Gpu {
     prep: GeodePreparedStep,
     w_par: Vec<f32>,
     w_perp: Vec<f32>,
+    w_prol: Vec<f32>,
     node_heads: Vec<f32>,
 }
 
 impl Gpu {
-    /// Shared Level-0 GEODE GPU pass computing `(w_par_0, w_perp_0, node_heads_0)` in one
-    /// pooled command submission with zero per-step capsule cloning or steady-state buffer allocs.
-    fn run_geode_level0_gpu(
+    /// Shared Level-0 GEODE GPU pass computing `(w_par_0, w_perp_0, node_heads_0)` from a prepared
+    /// step in one pooled command submission with zero steady-state buffer allocations.
+    fn run_geode_prepared_level0_gpu(
         &self,
-        capsule: &ModelCapsule,
-        budget: &ComputeBudget,
-        input: &VariationalStepInput<'_>,
-        memory: &mut VariationalStepMemory,
+        handle: &GpuCapsuleHandle,
+        slot: Arc<CapsuleGeodeSlot>,
+        prep: GeodePreparedStep,
     ) -> Option<GeodeLevel0Gpu> {
-        if self.failed.load(Ordering::Relaxed)
-            || input.q.is_empty()
-            || !input.q.len().is_multiple_of(3)
-        {
-            return None;
-        }
         let kernels = self.oracle_kernels()?;
-        let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
-        let slot = Arc::clone(handle.geode_slot.as_ref()?);
         let off_buf = handle.geode_offsets_buffer.as_ref()?;
         let hyper = slot.hyper();
 
-        let prep = slot.prepare_step_from_input(input, memory).ok()?;
         let n_edges = prep.hierarchy.levels[0].edges.len();
         let n_nodes = prep.hierarchy.levels[0].num_nodes;
         let he = hyper.hidden_edge;
@@ -336,8 +330,8 @@ impl Gpu {
         let scratch_floats = edge_eh.max(node_nh).checked_mul(2)?.max(4);
         u32::try_from(scratch_floats).ok()?;
         let node_in_off = prep.edge_feats_0.len();
-        let node_out_off = n_edges.checked_mul(2)?;
-        let out_stride = 9usize.checked_add(dm)?;
+        let node_out_off = n_edges.checked_mul(3)?;
+        let out_stride = 10usize.checked_add(dm)?;
         let out_elems = node_out_off.checked_add(n_nodes.checked_mul(out_stride)?)?;
         u32::try_from(out_elems).ok()?;
 
@@ -355,6 +349,9 @@ impl Gpu {
         let in_bytes = (packed_in.len() as u64).checked_mul(4)?;
         let scratch_bytes = (scratch_floats as u64).checked_mul(4)?;
         let out_bytes = (out_elems.max(1) as u64).checked_mul(4)?;
+        let flags = u32::from(slot.edge_out_dim() >= 3 && hyper.use_smoothed_prolongation)
+            | (u32::from(slot.spd_out_dim() >= 7) << 1)
+            | (u32::from(slot.has_momentum_head()) << 2);
         let uni = OracleUniforms {
             dims: [n_edges as u32, he as u32, n_nodes as u32, hn as u32],
             shape: [
@@ -363,8 +360,13 @@ impl Gpu {
                 u32::try_from(edge_eh).ok()?,
                 u32::try_from(node_nh).ok()?,
             ],
-            offsets: [u32::try_from(node_out_off).ok()?, 0, 0, 0],
-            params: [hyper.edge_gain_max, 0.0, 0.0, 0.0],
+            offsets: [
+                u32::try_from(node_out_off).ok()?,
+                hyper.edge_scalars as u32,
+                hyper.node_scalars as u32,
+                flags,
+            ],
+            params: [hyper.edge_gain_max, hyper.prol_gain_max, 0.0, 0.0],
         };
 
         // Lock ordering: `geode_scratch` -> `building` (released before poll/map) -> unmap -> drop.
@@ -396,7 +398,7 @@ impl Gpu {
                 self.queue
                     .write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(&packed_in));
                 let Some(bg) =
-                    scratch.bind_group_for(&self.device, &kernels.layout, &handle, off_buf)
+                    scratch.bind_group_for(&self.device, &kernels.layout, handle, off_buf)
                 else {
                     let _ = now(val_scope.pop());
                     let _ = now(oom_scope.pop());
@@ -470,9 +472,11 @@ impl Gpu {
 
         let mut w_par = Vec::with_capacity(n_edges);
         let mut w_perp = Vec::with_capacity(n_edges);
+        let mut w_prol = Vec::with_capacity(n_edges);
         for e in 0..n_edges {
-            w_par.push(raw_out[e * 2]);
-            w_perp.push(raw_out[e * 2 + 1]);
+            w_par.push(raw_out[e * 3]);
+            w_perp.push(raw_out[e * 3 + 1]);
+            w_prol.push(raw_out[e * 3 + 2]);
         }
         let node_heads = raw_out[node_out_off..].to_vec();
         Some(GeodeLevel0Gpu {
@@ -480,8 +484,28 @@ impl Gpu {
             prep,
             w_par,
             w_perp,
+            w_prol,
             node_heads,
         })
+    }
+
+    fn run_geode_level0_gpu(
+        &self,
+        capsule: &ModelCapsule,
+        budget: &ComputeBudget,
+        input: &VariationalStepInput<'_>,
+        memory: &mut VariationalStepMemory,
+    ) -> Option<GeodeLevel0Gpu> {
+        if self.failed.load(Ordering::Relaxed)
+            || input.q.is_empty()
+            || !input.q.len().is_multiple_of(3)
+        {
+            return None;
+        }
+        let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
+        let slot = Arc::clone(handle.geode_slot.as_ref()?);
+        let prep = slot.prepare_step_from_input(input, memory).ok()?;
+        self.run_geode_prepared_level0_gpu(&handle, slot, prep)
     }
 
     /// Execute one Level-A GEODE (`ModelArchitecture::Geode`) step offloading Level-0 EdgeMLP,
@@ -504,8 +528,7 @@ impl Gpu {
         lvl0.slot
             .finish_step_with_level0(
                 lvl0.prep,
-                lvl0.w_par,
-                lvl0.w_perp,
+                (lvl0.w_par, lvl0.w_perp, lvl0.w_prol),
                 &lvl0.node_heads,
                 memory,
                 &mut dq_out,
@@ -539,10 +562,42 @@ impl Gpu {
             .slot
             .finish_operator_with_level0(
                 lvl0.prep,
-                lvl0.w_par,
-                lvl0.w_perp,
+                (lvl0.w_par, lvl0.w_perp, lvl0.w_prol),
                 &lvl0.node_heads,
                 memory,
+            )
+            .ok()?;
+        Some(op)
+    }
+
+    /// Assemble the exact global SPD preconditioner [`GeodeLinearOperator`] directly from a
+    /// multiphysics [`GeodeSheafGraph`] and per-node residual forces `g_phys`, offloading Level-0
+    /// EdgeMLP + NodeMLP + GRU to GPU VRAM in one pooled command submission.
+    pub fn build_geode_spd_operator_from_graph(
+        &self,
+        capsule: &ModelCapsule,
+        budget: &ComputeBudget,
+        graph: &GeodeSheafGraph,
+        g_phys: &[[f32; 3]],
+    ) -> Option<GeodeLinearOperator> {
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
+        let slot = Arc::clone(handle.geode_slot.as_ref()?);
+        if graph.num_nodes == 0 {
+            return slot.build_spd_operator_from_graph(graph, g_phys).ok();
+        }
+        let prep = slot.prepare_step_from_graph(graph, g_phys).ok()?;
+        let lvl0 = self.run_geode_prepared_level0_gpu(&handle, slot, prep)?;
+        let mut mem = VariationalStepMemory::default();
+        let (op, _) = lvl0
+            .slot
+            .finish_operator_with_level0(
+                lvl0.prep,
+                (lvl0.w_par, lvl0.w_perp, lvl0.w_prol),
+                &lvl0.node_heads,
+                &mut mem,
             )
             .ok()?;
         Some(op)
@@ -581,4 +636,14 @@ pub fn run_geode_spd_operator_cpu(
 ) -> Option<GeodeLinearOperator> {
     let slot = CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
     slot.build_spd_operator_with_memory(input, memory).ok()
+}
+
+/// Deterministic CPU parity reference matching [`Gpu::build_geode_spd_operator_from_graph`].
+pub fn run_geode_spd_operator_from_graph_cpu(
+    capsule: &ModelCapsule,
+    graph: &GeodeSheafGraph,
+    g_phys: &[[f32; 3]],
+) -> Option<GeodeLinearOperator> {
+    let slot = CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
+    slot.build_spd_operator_from_graph(graph, g_phys).ok()
 }

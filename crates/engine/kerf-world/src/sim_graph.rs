@@ -1545,9 +1545,15 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 })
                 .collect();
 
-            let mut max_speed = 0.0f64;
-            let mut last_centroid_y = origin[1] as f64;
-            let mut gpu_accelerated = false;
+            let (mut max_speed, mut last_centroid_y, mut gpu_accelerated) =
+                (0.0f64, origin[1] as f64, false);
+            let oracle_reg = kerf_oracle::global_oracle_registry();
+            let fluid_precond = kerf_sim::fluid::select_fluid_preconditioner(&oracle_reg);
+            let geode_sgs_slot = oracle_reg
+                .embedded
+                .variational_step
+                .as_ref()
+                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
             for frame in 0..frames {
                 for sub in 0..substeps {
                     if let Some(ref kernel) = field_kernel {
@@ -1560,7 +1566,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
-                        grid.step(&sim_emitters, dt)
+                        if let Some(slot) = geode_sgs_slot {
+                            let _ = grid.apply_geode_sgs_closure(dt, slot.as_ref());
+                        }
+                        grid.step_with_preconditioner(&sim_emitters, dt, fluid_precond.as_deref())
                     };
                     max_speed = max_speed.max(st.max_speed as f64);
                     last_centroid_y = st.density_centroid_y as f64;
@@ -1646,11 +1655,6 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 frames,
                 fps,
                 piece_count: active_blocks,
-                initial_bonds: 0,
-                intact_bonds: 0,
-                broken_bonds: 0,
-                break_events: Vec::new(),
-                min_obstacle_clearance: None,
                 min_y: lo[1] as f64,
                 max_speed,
                 final_positions: vec![[center_x, last_centroid_y, center_z]],
@@ -1661,7 +1665,6 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 active_volume_blocks: Some(active_blocks),
                 volume_stats,
                 gpu_accelerated,
-                momentum_residual: None,
                 ..SimReport::default()
             })
         }
@@ -2048,6 +2051,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 });
             }
 
+            let oracle_reg = kerf_oracle::global_oracle_registry();
             let mut max_speed = 0.0f64;
             let mut min_y = f64::INFINITY;
             for f in 0..frames {
@@ -2060,7 +2064,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 }
                 if f + 1 < frames {
                     for _ in 0..substeps {
-                        rod.step(dt, &colliders);
+                        let _ = rod.step_with_oracle(dt, &colliders, &oracle_reg);
                     }
                 }
             }
@@ -2091,20 +2095,11 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 piece_count: rod.positions.len(),
                 initial_bonds: rod.orientations.len(),
                 intact_bonds: rod.orientations.len(),
-                broken_bonds: 0,
-                break_events: Vec::new(),
-                min_obstacle_clearance: None,
                 min_y,
                 max_speed,
                 final_positions: rod.positions,
                 usd_out,
                 usd_bytes,
-                exr_out: None,
-                exr_bytes: None,
-                active_volume_blocks: None,
-                volume_stats: None,
-                gpu_accelerated: false,
-                momentum_residual: None,
                 ..SimReport::default()
             })
         }
@@ -2565,6 +2560,10 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut total_dissipated = 0.0f64;
             let mut body_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
                 vec![Vec::with_capacity(frames); world.bodies.len()];
+            let phs_geode_slot = kerf_oracle::global_oracle_registry()
+                .embedded
+                .variational_step
+                .clone();
 
             for frame in 0..frames {
                 for (bi, b) in world.bodies.iter().enumerate() {
@@ -2586,9 +2585,15 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
                 }
                 if frame + 1 < frames {
+                    let phs_precond = phs_geode_slot.as_ref().and_then(|slot| {
+                        let graph = world.build_geode_sheaf_graph(dt);
+                        let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
+                        slot.build_spd_operator_from_graph(&graph, &g_zero)
+                            .and_then(std::result::Result::ok)
+                    });
                     for _sub in 0..substeps {
                         let rep = world
-                            .step(dt, 400, 1e-10)
+                            .step_with_preconditioner(dt, 400, 1e-10, phs_precond.as_deref())
                             .map_err(|e| EngineError::msg(format!("PHS step failed: {e}")))?;
                         max_balance_residual = max_balance_residual.max(rep.balance_residual);
                         total_dissipated += rep.dissipated;

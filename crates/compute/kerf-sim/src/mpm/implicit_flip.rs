@@ -12,7 +12,7 @@
 //!   via `v_p = (1 - alpha) v_pic + alpha (v_p + v_pic - v_prev_pic)` with smooth boundary taper
 //!   near domain walls, preserving high-energy liquid splashes while keeping APIC affine `C_p`.
 
-use super::transfer::{Bands, Stencil, PER_THREAD};
+use super::transfer::{build_impm_geode_graph, Bands, Stencil, PER_THREAD};
 use super::{
     add_id_scaled, bspline_weights, det33, kirchhoff_stress, lame_params, mul33, mul33_t,
     reconstruct_svd, svd33, MpmMaterial, MpmParticle, MpmSolver, M3, ZERO3,
@@ -290,14 +290,16 @@ fn build_particle_tangents(solver: &MpmSolver, dt: f64) -> Vec<ParticleTangent> 
 }
 
 /// Execute one MPM substep using matrix-free Implicit CG (`iMPM`) and/or Narrow-Band FLIP-APIC
-/// velocity transfer.
+/// velocity transfer, returning `true` when `ImplicitCg` used a GEODE SPD preconditioner.
 pub(super) fn substep_implicit_or_flip(
     solver: &mut MpmSolver,
     dt: f64,
     solids: &[crate::coupling::DynamicSolid],
     reactions: &mut [crate::coupling::SolidReaction],
     momentum_residual_out: &mut f64,
-) {
+    oracle_reg: Option<&kerf_oracle::OracleRegistry>,
+) -> bool {
+    let mut used_geode = false;
     let [nx, ny, nz] = solver.config.dims;
     let dx = solver.config.voxel_size;
     let inv_dx = 1.0 / dx;
@@ -459,7 +461,38 @@ pub(super) fn substep_implicit_or_flip(
                 }
             }
 
-            let dv = solve_impm_cg(&impm_grid, &mut impm_scratch, rhs, max_cg_iters, tol, None);
+            let geode_op = if n_act >= 8
+                && let Some(slot) = oracle_reg
+                    .and_then(|r| r.embedded.variational_step.as_deref())
+                    .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
+            {
+                let sum: f64 = tangents
+                    .iter()
+                    .map(|t| (2.0 * t.mu + t.lambda).max(0.0) * t.vol0)
+                    .sum();
+                let avg_mod = ((sum / n_act as f64) * (dt * dt / (dx * dx).max(1e-12))) as f32;
+                let (graph, g_phys) = build_impm_geode_graph(
+                    impm_grid.dims,
+                    dx,
+                    &active_nodes,
+                    &solver.grid_mass,
+                    avg_mod.max(1e-4),
+                    &rhs,
+                );
+                slot.build_spd_operator_from_graph(&graph, &g_phys)
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            used_geode = geode_op.is_some();
+            let dv = solve_impm_cg(
+                &impm_grid,
+                &mut impm_scratch,
+                rhs,
+                max_cg_iters,
+                tol,
+                geode_op.as_deref(),
+            );
 
             for (k, &idx) in active_nodes.iter().enumerate() {
                 solver.grid_vx[idx] = (prev_vx[idx] + dv[k][0]) * damp;
@@ -655,6 +688,7 @@ pub(super) fn substep_implicit_or_flip(
             }
         }
     });
+    used_geode
 }
 
 /// Shared AABB-culled two-way dynamic solid SDF boundary projection with exact Newton 3rd-law
@@ -727,35 +761,26 @@ pub(super) fn apply_solid_boundaries(
                             solver.grid_vy[idx],
                             solver.grid_vz[idx],
                         ];
-                        let v_rel = [
-                            u[0] - sample.surface_vel[0],
-                            u[1] - sample.surface_vel[1],
-                            u[2] - sample.surface_vel[2],
-                        ];
+                        let v_rel = [0, 1, 2].map(|k| u[k] - sample.surface_vel[k]);
                         let v_proj = crate::coupling::project_coulomb_velocity(
                             v_rel,
                             sample.normal,
                             solid.friction,
                         );
-                        let u_new = [
-                            sample.surface_vel[0] + v_proj[0],
-                            sample.surface_vel[1] + v_proj[1],
-                            sample.surface_vel[2] + v_proj[2],
-                        ];
-                        let dp_mpm = [
-                            m * (u_new[0] - u[0]),
-                            m * (u_new[1] - u[1]),
-                            m * (u_new[2] - u[2]),
-                        ];
-                        let dp_solid = [-dp_mpm[0], -dp_mpm[1], -dp_mpm[2]];
+                        let u_new = [0, 1, 2].map(|k| sample.surface_vel[k] + v_proj[k]);
+                        let mut dp_solid = [0.0; 3];
                         for k in 0..3 {
-                            sum_dp_mpm[k] += dp_mpm[k];
-                            sum_dp_solid[k] += dp_solid[k];
+                            let dp = m * (u_new[k] - u[k]);
+                            dp_solid[k] = -dp;
+                            sum_dp_mpm[k] += dp;
+                            sum_dp_solid[k] -= dp;
                         }
                         reactions[si].add_impulse_with_mass(xg, solid.pose.trans, dp_solid, m);
-                        solver.grid_vx[idx] = u_new[0];
-                        solver.grid_vy[idx] = u_new[1];
-                        solver.grid_vz[idx] = u_new[2];
+                        (
+                            solver.grid_vx[idx],
+                            solver.grid_vy[idx],
+                            solver.grid_vz[idx],
+                        ) = (u_new[0], u_new[1], u_new[2]);
                     }
                 }
             }
@@ -787,8 +812,8 @@ fn solve_impm_cg(
     let mut dv = vec![[0.0; 3]; n_act];
     let mut r = rhs;
     let mut z = vec![[0.0; 3]; n_act];
-    let mut r_flat = vec![0.0_f64; if precond.is_some() { n_act * 3 } else { 0 }];
-    let mut z_flat = vec![0.0_f64; if precond.is_some() { n_act * 3 } else { 0 }];
+    let n_flat = if precond.is_some() { n_act * 3 } else { 0 };
+    let (mut r_flat, mut z_flat) = (vec![0.0_f64; n_flat], vec![0.0_f64; n_flat]);
     let mut apply_precond = |r_in: &[[f64; 3]], z_out: &mut [[f64; 3]]| -> f64 {
         if let Some(op) = precond {
             for k in 0..n_act {
@@ -1142,6 +1167,50 @@ mod tests {
         assert!(
             ke_flip > ke_apic * 1.15,
             "Narrow-Band FLIP should retain noticeably higher splash kinetic energy than APIC: flip={ke_flip:.6}, apic={ke_apic:.6}"
+        );
+    }
+
+    #[test]
+    fn mpm_implicit_cg_step_coupled_with_oracle_activates_geode_preconditioner() {
+        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, OracleRegistry};
+        use std::sync::Arc;
+
+        let mut solver = MpmSolver::new(MpmConfig {
+            dims: [12, 12, 12],
+            voxel_size: 0.08,
+            origin: [-0.48, 0.0, -0.48],
+            material: MpmMaterial::NeoHookean {
+                youngs_modulus: 2.0e5,
+                poisson_ratio: 0.35,
+            },
+            integrator: MpmIntegrator::ImplicitCg {
+                max_cg_iters: 24,
+                tol: 1e-4,
+            },
+            ..MpmConfig::default()
+        })
+        .unwrap();
+        seed_cube(&mut solver, [0.0, 0.34, 0.0], 0.08, 3, [0.0, -0.8, 0.0]);
+
+        let mut reg = OracleRegistry::zero_model();
+        let cap = build_geode_capsule("kerf.impm.geode", GeodeHyper::nano(), true, 73).unwrap();
+        reg.embedded.variational_step =
+            Some(Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap()));
+
+        let mut any_geode = false;
+        for _ in 0..4 {
+            let (_, mom_res, used_geode) = solver
+                .step_coupled_with_oracle(1.0 / 60.0, &[], Some(&reg))
+                .unwrap();
+            any_geode |= used_geode;
+            let st = solver.stats(1);
+            assert!(mom_res.is_finite());
+            assert!(st.max_speed.is_finite() && st.max_speed < 25.0);
+            assert!(st.center_of_mass[1].is_finite() && st.center_of_mass[1] > 0.05);
+        }
+        assert!(
+            any_geode,
+            "iMPM ImplicitCg must activate GEODE SPD preconditioner"
         );
     }
 }

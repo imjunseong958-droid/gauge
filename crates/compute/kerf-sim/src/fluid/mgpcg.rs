@@ -7,13 +7,14 @@
 //! [`MgpcgWorkspace`] while accepting an optional [`LinearPreconditionerSlot`] (e.g. a GPU-resident
 //! `.kmdl` neural preconditioner wrapped in [`kerf_oracle::SpdGuardedPreconditioner`]).
 
-use super::advect::cidx;
+use super::advect::{cidx, uidx, vidx, widx};
 use kerf_oracle::{
-    LinearGridSpec, LinearPreconditionerSlot, OracleBackendKind, OracleDescriptor, OracleError,
-    OracleResult,
+    GeodeSgsReport, GeodeSheafEdge, GeodeSheafGraph, LinearGridSpec, LinearPreconditionerSlot,
+    OracleBackendKind, OracleDescriptor, OracleError, OracleRegistry, OracleResult, SpdOperator,
+    VariationalStepSlot, GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_SCALAR_FIELD,
 };
 use rayon::prelude::*;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 struct MgLevelBufs {
@@ -436,5 +437,515 @@ fn mg_vcycle_levels(levels: &mut [MgLevelBufs], open_top: bool, rhs: &[f32], x: 
     for _ in 0..2 {
         rbgs_color_sweep(dims, open_top, rhs, x, &mut lvl.tmp, 1);
         rbgs_color_sweep(dims, open_top, rhs, &lvl.tmp, x, 0);
+    }
+}
+
+#[inline]
+fn adaptive_brick_dim(dims: [usize; 3]) -> usize {
+    let min_d = dims[0].min(dims[1]).min(dims[2]);
+    if min_d >= 24 {
+        8
+    } else if min_d >= 12 {
+        4
+    } else if min_d >= 4 {
+        2
+    } else {
+        1
+    }
+}
+
+type CachedBrickOp = ([usize; 3], bool, Arc<dyn SpdOperator>);
+
+/// Unified GEODE 2.0 Grade-0 coarse-brick 3D fluid SPD preconditioner implementing
+/// [`LinearPreconditionerSlot`]:
+/// $$M_{\text{GEODE}} = \omega D^{-1} + (I - \omega D^{-1} A)\,R^\top P_\theta\,R\,(I - \omega A D^{-1}).$$
+///
+/// Provably symmetric and strictly positive definite on both open-top (Dirichlet) and closed-box
+/// (Neumann zero-mean $\Pi_0$) 3D MAC pressure systems, unifying fluid pressure solves inside
+/// Domain 2 (`ArenaSolverDomain::Geode`) using the exact same GEODE 2.0 `.kmdl` capsule.
+pub struct GeodeCoarseBrickPreconditioner {
+    slot: Arc<dyn VariationalStepSlot>,
+    cached_op: Mutex<Option<CachedBrickOp>>,
+}
+
+impl GeodeCoarseBrickPreconditioner {
+    pub fn new(slot: Arc<dyn VariationalStepSlot>) -> Self {
+        Self {
+            slot,
+            cached_op: Mutex::new(None),
+        }
+    }
+}
+
+impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
+    fn descriptor(&self) -> OracleDescriptor {
+        let base = self.slot.descriptor();
+        OracleDescriptor {
+            id: format!("{}.grade0_brick", base.id),
+            name: format!("GEODE Grade-0 Brick Fluid Preconditioner ({})", base.name),
+            kind: base.kind,
+            deterministic: base.deterministic,
+            version: base.version,
+        }
+    }
+
+    fn capsule_digest(&self) -> Option<[u8; 32]> {
+        self.slot.capsule_digest()
+    }
+
+    fn apply(
+        &self,
+        spec: &LinearGridSpec,
+        _solid_mask: Option<&[u8]>,
+        residual: &[f32],
+        out_z: &mut [f32],
+    ) -> OracleResult<()> {
+        let [nx, ny, nz] = spec.dims;
+        let n = nx
+            .checked_mul(ny)
+            .and_then(|v| v.checked_mul(nz))
+            .ok_or_else(|| OracleError::InvalidInput("grid dims overflow".to_owned()))?;
+        if residual.len() != n || out_z.len() != n {
+            return Err(OracleError::InvalidInput(
+                "GEODE fluid preconditioner slice length mismatch".to_owned(),
+            ));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+
+        // Exact fine Poisson diagonal D_ii (1..=6) and fine Jacobi action D^{-1} r.
+        let mut inv_d = vec![0.0f32; n];
+        let mut d_inv_r = vec![0.0f32; n];
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let id = cidx(i, j, k, nx, ny);
+                    let mut deg = 0.0f32;
+                    if i > 0 {
+                        deg += 1.0;
+                    }
+                    if i + 1 < nx {
+                        deg += 1.0;
+                    }
+                    if j > 0 {
+                        deg += 1.0;
+                    }
+                    if j + 1 < ny || spec.open_top {
+                        deg += 1.0;
+                    }
+                    if k > 0 {
+                        deg += 1.0;
+                    }
+                    if k + 1 < nz {
+                        deg += 1.0;
+                    }
+                    let inv = if deg > 0.0 { 1.0 / deg } else { 0.0 };
+                    inv_d[id] = inv;
+                    d_inv_r[id] = residual[id] * inv;
+                }
+            }
+        }
+
+        let omega = 0.65f32;
+        let mut a_dinv_r = vec![0.0f32; n];
+        apply_poisson_3d(spec.dims, spec.open_top, &d_inv_r, &mut a_dinv_r);
+        let mut w_fine = vec![0.0f32; n];
+        for id in 0..n {
+            w_fine[id] = residual[id] - omega * a_dinv_r[id];
+        }
+
+        // Coarsen onto adaptive Grade-0 bricks (up to 8^3) via exact box restriction R.
+        let b = adaptive_brick_dim(spec.dims);
+        let (bx, by, bz) = (nx.div_ceil(b), ny.div_ceil(b), nz.div_ceil(b));
+        let nb = bx * by * bz;
+        let mut r_c = vec![0.0f64; nb];
+        for k in 0..nz {
+            let ck = k / b;
+            for j in 0..ny {
+                let cj = j / b;
+                for i in 0..nx {
+                    let ci = i / b;
+                    let cid = cidx(ci, cj, ck, bx, by);
+                    r_c[cid] += f64::from(w_fine[cidx(i, j, k, nx, ny)]);
+                }
+            }
+        }
+
+        // Build or reuse the geometry-conditioned Grade-0 coarse brick SPD operator so M is
+        // strictly linear and symmetric across all PCG iterations and frames.
+        let cached = self.cached_op.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(d, o, _)| *d == spec.dims && *o == spec.open_top)
+                .map(|(_, _, op)| Arc::clone(op))
+        });
+        let op: Arc<dyn SpdOperator> = if let Some(op) = cached {
+            op
+        } else {
+            let mut edges = Vec::with_capacity(nb * 3);
+            let mut diag_c = vec![0.0f32; nb];
+            let mut node_pos = Vec::with_capacity(nb);
+            let brick_span = |c: usize, dim: usize| -> usize { ((c + 1) * b).min(dim) - c * b };
+            for ck in 0..bz {
+                let sz = brick_span(ck, nz);
+                for cj in 0..by {
+                    let sy = brick_span(cj, ny);
+                    for ci in 0..bx {
+                        let sx = brick_span(ci, nx);
+                        let u = cidx(ci, cj, ck, bx, by);
+                        node_pos.push([
+                            (ci * b) as f32 + 0.5 * sx as f32,
+                            (cj * b) as f32 + 0.5 * sy as f32,
+                            (ck * b) as f32 + 0.5 * sz as f32,
+                        ]);
+                        if ci + 1 < bx {
+                            let v = cidx(ci + 1, cj, ck, bx, by);
+                            let k_e = ((sy * sz) as f32 / b as f32).max(1e-3);
+                            edges.push(GeodeSheafEdge {
+                                src: u as u32,
+                                dst: v as u32,
+                                stiffness: k_e,
+                                rest_len: b as f32,
+                                edge_dir: [1.0, 0.0, 0.0],
+                                strain: 0.0,
+                                edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                            });
+                            diag_c[u] += k_e;
+                            diag_c[v] += k_e;
+                        }
+                        if cj + 1 < by {
+                            let v = cidx(ci, cj + 1, ck, bx, by);
+                            let k_e = ((sx * sz) as f32 / b as f32).max(1e-3);
+                            edges.push(GeodeSheafEdge {
+                                src: u as u32,
+                                dst: v as u32,
+                                stiffness: k_e,
+                                rest_len: b as f32,
+                                edge_dir: [0.0, 1.0, 0.0],
+                                strain: 0.0,
+                                edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                            });
+                            diag_c[u] += k_e;
+                            diag_c[v] += k_e;
+                        } else if spec.open_top {
+                            diag_c[u] += ((sx * sz) as f32 / b as f32).max(1e-3);
+                        }
+                        if ck + 1 < bz {
+                            let v = cidx(ci, cj, ck + 1, bx, by);
+                            let k_e = ((sx * sy) as f32 / b as f32).max(1e-3);
+                            edges.push(GeodeSheafEdge {
+                                src: u as u32,
+                                dst: v as u32,
+                                stiffness: k_e,
+                                rest_len: b as f32,
+                                edge_dir: [0.0, 0.0, 1.0],
+                                strain: 0.0,
+                                edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                            });
+                            diag_c[u] += k_e;
+                            diag_c[v] += k_e;
+                        }
+                    }
+                }
+            }
+            edges.sort_by_key(|e| (e.src, e.dst));
+            let d_phys = diag_c
+                .iter()
+                .map(|&d| [d.max(1e-4), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                .collect();
+            let g_phys = vec![[0.0f32; 3]; nb];
+            let graph = GeodeSheafGraph {
+                num_nodes: nb,
+                fiber_kind: vec![GEODE_FIBER_SCALAR_FIELD; nb],
+                free_mask: vec![true; nb],
+                d_phys,
+                d_mass: None,
+                stiff_ratio: vec![1.0; nb],
+                edges,
+                node_pos: Some(node_pos),
+                nullspace_zero_mean: (!spec.open_top).then(|| vec![true; nb]),
+            };
+            let built: Arc<dyn SpdOperator> = Arc::from(
+                self.slot
+                    .build_spd_operator_from_graph(&graph, &g_phys)
+                    .ok_or_else(|| {
+                        OracleError::Backend(
+                            "VariationalStepSlot does not expose graph SPD operator".to_owned(),
+                        )
+                    })??,
+            );
+            if let Ok(mut guard) = self.cached_op.lock() {
+                *guard = Some((spec.dims, spec.open_top, Arc::clone(&built)));
+            }
+            built
+        };
+        let mut r_c_3d = vec![0.0f64; nb * 3];
+        for c in 0..nb {
+            r_c_3d[c * 3] = r_c[c];
+        }
+        let mut z_c_3d = vec![0.0f64; nb * 3];
+        op.apply_spd(&r_c_3d, &mut z_c_3d)?;
+
+        // Prolongate p_f = R^T z_c and finish symmetric M = w D^{-1} + T^T R^T P_theta R T.
+        let mut p_f = vec![0.0f32; n];
+        for k in 0..nz {
+            let ck = k / b;
+            for j in 0..ny {
+                let cj = j / b;
+                for i in 0..nx {
+                    let ci = i / b;
+                    p_f[cidx(i, j, k, nx, ny)] = z_c_3d[cidx(ci, cj, ck, bx, by) * 3] as f32;
+                }
+            }
+        }
+        let mut a_pf = vec![0.0f32; n];
+        apply_poisson_3d(spec.dims, spec.open_top, &p_f, &mut a_pf);
+        for id in 0..n {
+            out_z[id] = omega * d_inv_r[id] + (p_f[id] - omega * inv_d[id] * a_pf[id]);
+        }
+        Ok(())
+    }
+}
+
+/// Select the active 3D fluid pressure preconditioner from `oracle_reg`:
+/// 1. Explicit non-ZeroModel Slot 2 (`linear_preconditioner`) if installed,
+/// 2. Otherwise unified Domain 2 GEODE 2.0 Grade-0 coarse-brick preconditioner wrapping Slot 1
+///    (`variational_step`) whenever a non-ZeroModel GEODE capsule is loaded,
+/// 3. Otherwise `None` (built-in deterministic ZeroModel Geometric Multigrid V-cycle).
+pub fn select_fluid_preconditioner(
+    oracle_reg: &OracleRegistry,
+) -> Option<Arc<dyn LinearPreconditionerSlot>> {
+    if let Some(p) = oracle_reg
+        .embedded
+        .linear_preconditioner
+        .as_ref()
+        .filter(|p| p.descriptor().kind != OracleBackendKind::ZeroModel)
+    {
+        return Some(Arc::clone(p));
+    }
+    oracle_reg
+        .embedded
+        .variational_step
+        .as_ref()
+        .filter(|s| s.descriptor().kind != OracleBackendKind::ZeroModel)
+        .map(|slot| {
+            Arc::new(GeodeCoarseBrickPreconditioner::new(Arc::clone(slot)))
+                as Arc<dyn LinearPreconditionerSlot>
+        })
+}
+
+/// Apply GEODE 2.0 Track 6 GENERIC conservative-flux SGS closure onto coarse 3D MAC velocity
+/// bricks and inject the momentum-conserving, energy-passive delta back onto interior MAC faces.
+pub fn apply_geode_sgs_mac_velocities(
+    dims: [usize; 3],
+    voxel_size: f32,
+    dt: f32,
+    u: &mut [f32],
+    v: &mut [f32],
+    w: &mut [f32],
+    slot: &dyn VariationalStepSlot,
+) -> Option<GeodeSgsReport> {
+    let [nx, ny, nz] = dims;
+    if nx < 2 || ny < 2 || nz < 2 || !(dt.is_finite() && dt > 0.0) {
+        return None;
+    }
+    let b = adaptive_brick_dim(dims);
+    let (bx, by, bz) = (nx.div_ceil(b), ny.div_ceil(b), nz.div_ceil(b));
+    let nb = bx * by * bz;
+    let mut u_bricks = vec![[0.0f32; 3]; nb];
+    let mut counts = vec![0.0f32; nb];
+    for k in 0..nz {
+        let ck = k / b;
+        for j in 0..ny {
+            let cj = j / b;
+            for i in 0..nx {
+                let ci = i / b;
+                let cid = cidx(ci, cj, ck, bx, by);
+                let uc = 0.5 * (u[uidx(i, j, k, nx, ny)] + u[uidx(i + 1, j, k, nx, ny)]);
+                let vc = 0.5 * (v[vidx(i, j, k, nx, ny)] + v[vidx(i, j + 1, k, nx, ny)]);
+                let wc = 0.5 * (w[widx(i, j, k, nx, ny)] + w[widx(i, j, k + 1, nx, ny)]);
+                u_bricks[cid][0] += uc;
+                u_bricks[cid][1] += vc;
+                u_bricks[cid][2] += wc;
+                counts[cid] += 1.0;
+            }
+        }
+    }
+    for cid in 0..nb {
+        let inv = 1.0 / counts[cid].max(1.0);
+        u_bricks[cid][0] *= inv;
+        u_bricks[cid][1] *= inv;
+        u_bricks[cid][2] *= inv;
+    }
+    let brick_h = (b as f32) * voxel_size.max(1e-5);
+    let mut edges = Vec::with_capacity(nb * 3);
+    for ck in 0..bz {
+        for cj in 0..by {
+            for ci in 0..bx {
+                let id = cidx(ci, cj, ck, bx, by) as u32;
+                if ci + 1 < bx {
+                    edges.push((
+                        id,
+                        cidx(ci + 1, cj, ck, bx, by) as u32,
+                        [1.0, 0.0, 0.0],
+                        brick_h,
+                    ));
+                }
+                if cj + 1 < by {
+                    edges.push((
+                        id,
+                        cidx(ci, cj + 1, ck, bx, by) as u32,
+                        [0.0, 1.0, 0.0],
+                        brick_h,
+                    ));
+                }
+                if ck + 1 < bz {
+                    edges.push((
+                        id,
+                        cidx(ci, cj, ck + 1, bx, by) as u32,
+                        [0.0, 0.0, 1.0],
+                        brick_h,
+                    ));
+                }
+            }
+        }
+    }
+    let u_orig = u_bricks.clone();
+    let rep = slot.apply_sgs_flux(&mut u_bricks, &edges, dt, brick_h)?;
+    if rep.ke_after > rep.ke_before + 1e-5 {
+        return None;
+    }
+    let du_brick: Vec<[f32; 3]> = u_bricks
+        .iter()
+        .zip(&u_orig)
+        .map(|(n_v, o_v)| [n_v[0] - o_v[0], n_v[1] - o_v[1], n_v[2] - o_v[2]])
+        .collect();
+    for k in 0..nz {
+        let ck = k / b;
+        for j in 0..ny {
+            let cj = j / b;
+            for i in 1..nx {
+                let c0 = cidx((i - 1) / b, cj, ck, bx, by);
+                let c1 = cidx(i / b, cj, ck, bx, by);
+                u[uidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][0] + du_brick[c1][0]);
+            }
+        }
+    }
+    for k in 0..nz {
+        let ck = k / b;
+        for j in 1..ny {
+            for i in 0..nx {
+                let c0 = cidx(i / b, (j - 1) / b, ck, bx, by);
+                let c1 = cidx(i / b, j / b, ck, bx, by);
+                v[vidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][1] + du_brick[c1][1]);
+            }
+        }
+    }
+    for k in 1..nz {
+        for j in 0..ny {
+            let cj = j / b;
+            for i in 0..nx {
+                let c0 = cidx(i / b, cj, (k - 1) / b, bx, by);
+                let c1 = cidx(i / b, cj, k / b, bx, by);
+                w[widx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][2] + du_brick[c1][2]);
+            }
+        }
+    }
+    Some(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fluid::{FluidConfig, FluidEmitter, FluidGrid};
+    use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper};
+
+    #[test]
+    fn geode_coarse_brick_preconditioner_is_exact_linear_spd_open_and_closed_neumann() {
+        let cap =
+            build_geode_capsule("kerf.fluid.geode_v2", GeodeHyper::nano(), true, 131).unwrap();
+        let slot: Arc<dyn VariationalStepSlot> =
+            Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap());
+        let mut reg = OracleRegistry::zero_model();
+        assert!(select_fluid_preconditioner(&reg).is_none());
+        reg.embedded.variational_step = Some(Arc::clone(&slot));
+        let precond =
+            select_fluid_preconditioner(&reg).expect("GEODE selects Grade-0 brick precond");
+
+        for open_top in [true, false] {
+            let spec = LinearGridSpec {
+                dims: [8, 8, 8],
+                open_top,
+            };
+            let n = 8 * 8 * 8;
+            let mut u: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.73).sin()).collect();
+            let mut v: Vec<f32> = (0..n).map(|i| ((i as f32) * 1.19).cos()).collect();
+            if !open_top {
+                let mu = u.iter().sum::<f32>() / n as f32;
+                let mv = v.iter().sum::<f32>() / n as f32;
+                for x in &mut u {
+                    *x -= mu;
+                }
+                for x in &mut v {
+                    *x -= mv;
+                }
+            }
+            let (mut mu_v, mut mv_v) = (vec![0.0f32; n], vec![0.0f32; n]);
+            precond.apply(&spec, None, &u, &mut mu_v).unwrap();
+            precond.apply(&spec, None, &v, &mut mv_v).unwrap();
+
+            let u_mv: f64 = u
+                .iter()
+                .zip(&mv_v)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let v_mu: f64 = v
+                .iter()
+                .zip(&mu_v)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let u_mu: f64 = u
+                .iter()
+                .zip(&mu_v)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum();
+            let rel_sym = (u_mv - v_mu).abs() / (u_mv.abs().max(v_mu.abs()).max(1e-12));
+            assert!(
+                rel_sym < 1e-5,
+                "open_top={open_top}: GeodeCoarseBrickPreconditioner not symmetric: rel={rel_sym:.3e}"
+            );
+            assert!(
+                u_mu > 0.0 && u_mu.is_finite(),
+                "open_top={open_top}: GeodeCoarseBrickPreconditioner not positive definite: u^T M u = {u_mu}"
+            );
+        }
+
+        // End-to-end FluidGrid step with GEODE Grade-0 preconditioner + GENERIC SGS closure.
+        let mut grid = FluidGrid::new(FluidConfig {
+            dims: [12, 12, 12],
+            voxel_size: 0.1,
+            open_top: false,
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        let emitter = FluidEmitter {
+            center: [0.0, 0.3, 0.0],
+            radius: 0.2,
+            density_rate: 2.0,
+            temperature: 4.0,
+            fuel_rate: 0.0,
+            velocity: [0.4, 1.5, -0.3],
+        };
+        let st = grid.step_with_preconditioner(&[emitter], 1.0 / 60.0, Some(precond.as_ref()));
+        assert!(st.max_speed.is_finite() && st.max_divergence_after < 1e-2);
+        let sgs = grid
+            .apply_geode_sgs_closure(1.0 / 60.0, slot.as_ref())
+            .expect("GEODE 2.0 Nano SGS closure must run on MAC grid");
+        assert!(
+            sgs.ke_after <= sgs.ke_before + 1e-5,
+            "GENERIC SGS must be energy-passive: before={} after={}",
+            sgs.ke_before,
+            sgs.ke_after
+        );
     }
 }

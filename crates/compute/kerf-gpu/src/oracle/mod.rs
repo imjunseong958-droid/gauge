@@ -15,7 +15,9 @@ use std::collections::VecDeque;
 mod geode;
 mod opgraph;
 pub(crate) use geode::GeodeGpuScratch;
-pub use geode::{run_geode_spd_operator_cpu, run_geode_step_cpu};
+pub use geode::{
+    run_geode_spd_operator_cpu, run_geode_spd_operator_from_graph_cpu, run_geode_step_cpu,
+};
 pub use opgraph::run_opgraph_cpu;
 
 pub(crate) const ORACLE_EMBEDDED_WGSL: &str = include_str!("../oracle_embedded.wgsl");
@@ -1019,6 +1021,107 @@ mod tests {
         let (y_expected, _) = y_slot.get("y").unwrap();
         for (a, b) in y_gpu_ref.iter().zip(y_expected) {
             assert!((a - b).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn geode_graph_spd_operator_gpu_and_cpu_parity() {
+        use kerf_oracle::{
+            GeodeSheafEdge, GeodeSheafGraph, SpdOperator, GEODE_EDGE_COUPLING,
+            GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_LINEAR,
+        };
+
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.gpu.test_geode_graph",
+            kerf_oracle::GeodeHyper::nano(),
+            true,
+            2029,
+        )
+        .expect("build nano capsule");
+        let n = 64usize;
+        let fiber_kind: Vec<u8> = (0..n)
+            .map(|i| {
+                if i < 4 {
+                    GEODE_FIBER_RIGID_LINEAR
+                } else {
+                    GEODE_FIBER_DEFORMABLE
+                }
+            })
+            .collect();
+        let d_mass: Vec<[f32; 9]> = (0..n)
+            .map(|i| {
+                let m = 1.0 + (i as f32) * 0.05;
+                [m, 0.0, 0.0, 0.0, m, 0.0, 0.0, 0.0, m]
+            })
+            .collect();
+        let d_phys: Vec<[f32; 9]> = d_mass
+            .iter()
+            .map(|m| {
+                [
+                    m[0] + 10.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    m[4] + 10.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    m[8] + 10.0,
+                ]
+            })
+            .collect();
+        let edges: Vec<GeodeSheafEdge> = (0..n - 1)
+            .map(|i| GeodeSheafEdge {
+                src: i as u32,
+                dst: (i + 1) as u32,
+                stiffness: 100.0,
+                rest_len: 0.25,
+                edge_dir: [1.0, 0.0, 0.0],
+                strain: 0.01,
+                edge_kind: GEODE_EDGE_COUPLING,
+            })
+            .collect();
+        let graph = GeodeSheafGraph {
+            num_nodes: n,
+            fiber_kind,
+            free_mask: vec![true; n],
+            d_phys,
+            d_mass: Some(d_mass),
+            stiff_ratio: vec![0.8; n],
+            edges,
+            node_pos: None,
+            nullspace_zero_mean: None,
+        };
+        let g_phys: Vec<[f32; 3]> = (0..n)
+            .map(|i| [((i as f32) * 0.4).sin(), ((i as f32) * 0.7).cos(), 0.2])
+            .collect();
+
+        let cpu_op =
+            run_geode_spd_operator_from_graph_cpu(&cap, &graph, &g_phys).expect("cpu graph spd op");
+        let x: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.23).sin()).collect();
+        let mut y_cpu = vec![0.0; n * 3];
+        cpu_op.apply_spd(&x, &mut y_cpu).unwrap();
+
+        if let Some(gpu) = Gpu::new() {
+            let gpu_op = gpu
+                .build_geode_spd_operator_from_graph(
+                    &cap,
+                    &ComputeBudget::default(),
+                    &graph,
+                    &g_phys,
+                )
+                .expect("gpu graph spd op");
+            let mut y_gpu = vec![0.0; n * 3];
+            gpu_op.apply_spd(&x, &mut y_gpu).unwrap();
+            let max_err = y_gpu
+                .iter()
+                .zip(&y_cpu)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_err < 1e-5,
+                "GPU vs CPU graph SPD operator mismatch: {max_err:.3e}"
+            );
         }
     }
 }

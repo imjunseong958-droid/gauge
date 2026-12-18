@@ -285,11 +285,7 @@ fn build_cluster_geode_graph(
             pieces[comp[la]].pose.trans,
         ))
         .max(0.02) as f32;
-        let dir = [
-            s * e.frame[0][0] as f32,
-            s * e.frame[0][1] as f32,
-            s * e.frame[0][2] as f32,
-        ];
+        let dir = e.frame[0].map(|v| s * v as f32);
         let k_lin = ((e.k_loc[0] + e.k_loc[1] + e.k_loc[2]) / 3.0).max(1e-6) as f32;
         let k_ang = ((e.k_loc[3] + e.k_loc[4] + e.k_loc[5]) / 3.0).max(1e-6) as f32;
         for (off, k) in [(0, k_lin), (m, k_ang)] {
@@ -305,6 +301,11 @@ fn build_cluster_geode_graph(
         }
     }
     edges.sort_by_key(|e| (e.src, e.dst));
+    let node_pos = comp
+        .iter()
+        .chain(comp)
+        .map(|&gi| pieces[gi].pose.trans.map(|v| v as f32))
+        .collect();
     GeodeSheafGraph {
         num_nodes: 2 * m,
         fiber_kind,
@@ -313,6 +314,8 @@ fn build_cluster_geode_graph(
         d_mass: None,
         stiff_ratio,
         edges,
+        node_pos: Some(node_pos),
+        nullspace_zero_mean: None,
     }
 }
 

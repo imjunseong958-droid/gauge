@@ -38,9 +38,9 @@ pub mod variational;
 pub mod world;
 
 pub use arena::{
-    ArenaEventKind, ArenaHeader, ArenaImpulseEvent, BodyKind, BodySoA, EventAndObsOut,
-    GridBrickPool, NodeKind, NodeSoA, SceneGeo, WorldArena, WorldArenaGeodeMap,
-    WORLD_ARENA_BUFFER_COUNT,
+    ArenaDispatchSummary, ArenaEventKind, ArenaHeader, ArenaImpulseEvent, ArenaSolverDomain,
+    BodyKind, BodySoA, EventAndObsOut, GeodeNodeRole, GridBrickPool, NodeKind, NodeSoA, SceneGeo,
+    WorldArena, WorldArenaActiveGeodeMap, WorldArenaGeodeMap, WORLD_ARENA_BUFFER_COUNT,
 };
 pub use articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,
@@ -59,7 +59,8 @@ pub use coupling::{
 };
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{
-    AdvectionScheme, FluidConfig, FluidEmitter, FluidGrid, FluidStabilityMetrics, FluidStepStats,
+    apply_geode_sgs_mac_velocities, select_fluid_preconditioner, AdvectionScheme, FluidConfig,
+    FluidEmitter, FluidGrid, FluidStabilityMetrics, FluidStepStats, GeodeCoarseBrickPreconditioner,
     MgVcyclePreconditioner, MgpcgWorkspace, SparseVolumeGrid, TurbulenceModel, WavePacketSgsConfig,
     WavePacketSgsSlot, EMPTY_BLOCK, VOLUME_BLOCK_DIM, VOLUME_BLOCK_VOXELS,
 };

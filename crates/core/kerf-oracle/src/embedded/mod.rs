@@ -11,11 +11,17 @@
 //!   3. [`SubgridClosureSlot`] inside [`ConservativeClosureGuard`] (momentum + energy passivity),
 //!   4. [`FieldTransformSlot`] for single-pass learned field transforms ([`CapsuleOpGraphSlot`]).
 
+mod geode;
 mod variational;
+pub use geode::{
+    build_geode_amg_hierarchy, build_geode_capsule, extract_geode_level_edge_features,
+    robust_scale, sym_sqrt_and_inv_sqrt_3x3, CapsuleGeodeSlot, GeodeAmgHierarchy, GeodeAmgLevel,
+    GeodeHyper, GeodeLinearOperator, GeodePreparedStep, GeodeSheafEdge, GeodeSheafGraph,
+    GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS,
+};
 pub use variational::{
-    build_nedo_gnn_capsule, extract_nedo_node_features, CapsuleNedoGnnSlot, GeometricFilter,
-    GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver, NedoGnnHyper,
-    NoopGeometricFilter, VariationalStepInput, VariationalStepSlot, NEDO_NODE_FEATURES,
+    GeometricFilter, GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver,
+    NoopGeometricFilter, VariationalStepInput, VariationalStepMemory, VariationalStepSlot,
 };
 
 use crate::capsule::{
@@ -845,15 +851,15 @@ impl EmbeddedRegistry {
                     ));
                 }
             },
-            (EmbeddedSlotKind::VariationalStep, ModelArchitecture::NedoGnnV1) => {
-                match CapsuleNedoGnnSlot::new(Arc::clone(&arc)) {
+            (EmbeddedSlotKind::VariationalStep, ModelArchitecture::Geode) => {
+                match CapsuleGeodeSlot::new(Arc::clone(&arc)) {
                     Ok(runner) => self.variational_step = Some(Arc::new(runner)),
                     Err(err) => {
                         return Err(OracleDiagnostic::reject(
                             DiagnosticCode::InvalidCapsule,
                             diag.path,
                             err.to_string(),
-                            "provide valid NedoGnnV1 tensors (w_enc, b_enc, w_msg, w_upd, b_upd, w_dec, b_dec, hyper)",
+                            "provide valid Geode tensors (edge_mlp, node_enc, spd_head, mom_head, geode_hyper)",
                             diag.estimated_vram_bytes,
                             diag.estimated_step_us,
                         ));
@@ -1189,32 +1195,28 @@ mod tests {
     }
 
     #[test]
-    fn nedo_gnn_capsule_hot_swap_420kb_budget_and_guarded_convergence() {
-        // 1. Verify full H=224 (~420 KB <= 454 KB) NedoGnnV1 capsule passes preflight & hot-swaps!
-        let cap_420k =
-            build_nedo_gnn_capsule("kerf.nedo.420kb", 224, NedoGnnHyper::default(), 0.02, 42)
-                .expect("build 420KB NeDO capsule");
-        let bytes = cap_420k.slab_bytes().len();
+    fn geode_capsule_hot_swap_20kb_budget_and_guarded_convergence() {
+        // 1. Verify full GEODE Core FP16 (~20 KB <= 26 KB) capsule passes preflight & hot-swaps!
+        let cap_core = build_geode_capsule("kerf.geode.core", GeodeHyper::core(), true, 42)
+            .expect("build FP16 GEODE capsule");
+        let bytes = cap_core.slab_bytes().len();
         assert!(
-            (400 * 1024..=454 * 1024).contains(&bytes),
-            "H=224 NeDO slab expected in [400KB, 454KB], got {bytes} bytes"
+            (15 * 1024..=24 * 1024).contains(&bytes),
+            "GEODE FP16 slab expected in [15KB, 24KB], got {bytes} bytes"
         );
         let mut reg = EmbeddedRegistry::zero_model();
         let diag = reg
-            .install_capsule(cap_420k)
-            .expect("420KB NeDO must pass preflight & auto-bind VariationalStepSlot");
+            .install_capsule(cap_core)
+            .expect("GEODE must pass preflight & auto-bind VariationalStepSlot");
         assert!(diag.ok);
         assert!(reg.variational_step.is_some());
         assert_eq!(reg.variational_step.as_ref().unwrap().history_window(), 2);
 
-        // 2. Hot-swap to a compact H=16 capsule and verify GuardedVariationalDriver convergence
-        //    with pinned-DOF bit invariance and CSR topology.
-        let cap_small =
-            build_nedo_gnn_capsule("kerf.nedo.small", 16, NedoGnnHyper::default(), 0.05, 7)
-                .expect("build small NeDO capsule");
-        let diag2 = reg
-            .install_capsule(cap_small)
-            .expect("hot-swap to small NeDO");
+        // 2. Hot-swap to a second GEODE capsule and verify GuardedVariationalDriver convergence
+        //    with pinned-DOF bit invariance.
+        let cap_alt = build_geode_capsule("kerf.geode.alt", GeodeHyper::core(), true, 7)
+            .expect("build alt GEODE capsule");
+        let diag2 = reg.install_capsule(cap_alt).expect("hot-swap to alt GEODE");
         assert!(diag2.ok);
         let slot = Arc::clone(reg.variational_step.as_ref().unwrap());
         let driver = GuardedVariationalDriver::with_default_fallback(slot, None);
@@ -1239,7 +1241,7 @@ mod tests {
                 },
                 &OracleContext::default(),
             )
-            .expect("guarded NeDO minimize");
+            .expect("guarded GEODE minimize");
         assert!(out.final_energy < out.initial_energy);
         assert_eq!(
             &out.q[0..3],

@@ -1,6 +1,6 @@
 //! Variational incremental-potential formulation of [`WorldSpec`] constraints, bridging
 //! `kerf-sim` directly to pluggable [`kerf_oracle::PhysicsOptimizer`] solvers (including
-//! NeDO-compatible neural descent optimizers guarded by [`kerf_oracle::MonotoneGuardedOptimizer`]).
+//! GEODE-compatible learned variational optimizers guarded by [`kerf_oracle::MonotoneGuardedOptimizer`]).
 
 use crate::world::{Constraint, WorldSpec, WorldState};
 use kerf_model::Time;
@@ -218,7 +218,7 @@ pub fn build_variational_problem(
 
 /// Advance `state` by one fixed tick (`spec.step_flicks`) by minimizing its variational
 /// incremental potential through any pluggable [`PhysicsOptimizer`] (deterministic analytical
-/// solver or a NeDO-class neural descent oracle wrapped in `MonotoneGuardedOptimizer`).
+/// solver or a GEODE learned variational operator wrapped in `MonotoneGuardedOptimizer`).
 pub fn step_world_variational(
     spec: &WorldSpec,
     state: &mut WorldState,

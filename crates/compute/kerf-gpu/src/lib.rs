@@ -51,7 +51,7 @@ pub use mpm::{
     GpuSolidSdf, MpmBatchParams, MpmBatchState, MpmGpuMaterial,
 };
 pub use oracle::{
-    run_nedo_gnn_step_cpu, run_opgraph_cpu, run_opgraph_linear_cpu, run_stencil_precond_cpu,
+    run_geode_step_cpu, run_opgraph_cpu, run_opgraph_linear_cpu, run_stencil_precond_cpu,
     DeviceWeightCache, GpuCapsuleHandle, OpGraphLinearParams,
 };
 pub use vbd::{

@@ -9,7 +9,7 @@
 //!    contacting vertices slide tangentially instead of blocking the entire mesh, and
 //! 3. Applying an exact Conservative Advancement CCD safety clamp $\alpha \in (0, 1]$ so every
 //!    filtered step is strictly intersection-free regardless of how `dq` was proposed (analytical
-//!    L-BFGS/Newton or neural NeDO).
+//!    L-BFGS/Newton or learned GEODE).
 
 use kerf_geom::bvh::try_unit3;
 use kerf_oracle::GeometricFilter;

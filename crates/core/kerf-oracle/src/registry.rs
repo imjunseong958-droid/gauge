@@ -126,7 +126,7 @@ impl OracleRegistry {
         self
     }
 
-    /// Install an in-loop [`VariationalStepSlot`] (e.g. NeDO) with an optional per-iteration
+    /// Install an in-loop [`VariationalStepSlot`] (e.g. GEODE) with an optional per-iteration
     /// [`GeometricFilter`] (Planar-DAT / CCD) and wire it into [`Self::physics`] through
     /// [`GuardedVariationalDriver`] using the current analytical solver as fallback.
     pub fn with_embedded_variational_step(

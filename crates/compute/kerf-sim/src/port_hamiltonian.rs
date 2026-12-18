@@ -22,7 +22,10 @@
 
 use crate::surface::{SurfaceMeshSpec, SurfaceState};
 use kerf_model::Time;
-use kerf_oracle::{OracleError, OracleResult};
+use kerf_oracle::{
+    GeodeSheafEdge, GeodeSheafGraph, OracleError, OracleResult, SpdOperator, GEODE_EDGE_COUPLING,
+    GEODE_EDGE_ELASTIC, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_LINEAR,
+};
 
 /// Endpoint of a power-conserving Dirac coupling port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +230,250 @@ impl CoupledPhsWorld {
         }
     }
 
+    /// Project the midpoint Port-Hamiltonian SPD operator
+    /// $A = M + \tfrac{h}{2} R + \tfrac{h^2}{4} K_{\mathrm{coupled}}$ into a [`GeodeSheafGraph`]
+    /// so a GEODE SPD preconditioner can accelerate [`Self::step_with_preconditioner`].
+    pub fn build_geode_sheaf_graph(&self, dt: f64) -> GeodeSheafGraph {
+        const EYE: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let diag3 = |s: f32| [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s];
+        let safe_unit = |d: [f64; 3]| -> ([f32; 3], f32) {
+            let n2 = dot3(d, d);
+            if n2.is_finite() && n2 > 1e-24 {
+                let l = n2.sqrt();
+                (
+                    [(d[0] / l) as f32, (d[1] / l) as f32, (d[2] / l) as f32],
+                    l as f32,
+                )
+            } else {
+                ([1.0, 0.0, 0.0], 0.0)
+            }
+        };
+
+        let dt = if dt.is_finite() {
+            dt.max(1e-6)
+        } else {
+            1.0 / 60.0
+        };
+        let nb = self.bodies.len();
+        let nv = self.surface_spec.rest_positions().len();
+        let n_nodes = nb + nv;
+        let op = self.surface_spec.operator();
+        let area_mass = op.mass();
+
+        let mut fiber_kind = Vec::with_capacity(n_nodes);
+        let mut free_mask = Vec::with_capacity(n_nodes);
+        let mut d_mass = Vec::with_capacity(n_nodes);
+        let mut d_stiff = vec![[0.0f32; 9]; n_nodes];
+
+        for b in &self.bodies {
+            fiber_kind.push(GEODE_FIBER_RIGID_LINEAR);
+            if b.mass > 0.0 {
+                free_mask.push(true);
+                let dm = (b.mass + 0.5 * dt * b.damping.max(0.0)).max(1e-12) as f32;
+                d_mass.push(diag3(dm));
+            } else {
+                free_mask.push(false);
+                d_mass.push(EYE);
+            }
+        }
+        for (i, &am) in area_mass.iter().enumerate().take(nv) {
+            fiber_kind.push(GEODE_FIBER_DEFORMABLE);
+            let m = self.surface_spec.area_density * am;
+            let pinned = self.surface_spec.pinned.get(i).copied().unwrap_or(false);
+            if !pinned && m > 0.0 {
+                free_mask.push(true);
+                let dm = (m * (1.0 + 0.5 * dt * self.surface_rayleigh_damping.max(0.0))).max(1e-12)
+                    as f32;
+                d_mass.push(diag3(dm));
+            } else {
+                free_mask.push(false);
+                d_mass.push(EYE);
+            }
+        }
+
+        let ks = self.surface_spec.stretch_stiffness.max(0.0);
+        let kb = self.surface_spec.bending_stiffness.max(0.0);
+        let rest_pos = self.surface_spec.rest_positions();
+        let row_ptr = op.row_ptr();
+        let col_idx = op.col_idx();
+        let pos_w = op.positive_weights();
+        let mut raw_edges: Vec<GeodeSheafEdge> =
+            Vec::with_capacity(col_idx.len() / 2 + self.ports.len());
+
+        if ks > 0.0 {
+            let scale = 0.25 * dt * dt * ks;
+            for u in 0..nv {
+                let r0 = row_ptr[u];
+                let r1 = row_ptr[u + 1];
+                for idx in r0..r1 {
+                    let v = col_idx[idx];
+                    if v <= u || v >= nv {
+                        continue;
+                    }
+                    let w = pos_w[idx];
+                    if !(w.is_finite() && w > 0.0) {
+                        continue;
+                    }
+                    let k = (scale * w) as f32;
+                    if !(k.is_finite() && k > 0.0) {
+                        continue;
+                    }
+                    let (dir, cur_len) = safe_unit(sub3(
+                        self.surface_state.positions[v],
+                        self.surface_state.positions[u],
+                    ));
+                    let rest_len = dot3(
+                        sub3(rest_pos[v], rest_pos[u]),
+                        sub3(rest_pos[v], rest_pos[u]),
+                    )
+                    .sqrt() as f32;
+                    let strain = if rest_len > 1e-6 {
+                        ((cur_len - rest_len) / rest_len).clamp(-5.0, 5.0)
+                    } else {
+                        0.0
+                    };
+                    let su = (nb + u) as u32;
+                    let sv = (nb + v) as u32;
+                    raw_edges.push(GeodeSheafEdge {
+                        src: su,
+                        dst: sv,
+                        stiffness: k,
+                        rest_len: rest_len.max(1e-6),
+                        edge_dir: dir,
+                        strain,
+                        edge_kind: GEODE_EDGE_ELASTIC,
+                    });
+                }
+            }
+        }
+        if kb > 0.0 {
+            let dbilap = op.diag_bilaplacian_scaled();
+            let scale = 0.25 * dt * dt * kb;
+            for (i, &d) in dbilap.iter().enumerate() {
+                let idx = nb + i;
+                if free_mask[idx] && d > 0.0 {
+                    let add = (scale * d) as f32;
+                    d_stiff[idx][0] += add;
+                    d_stiff[idx][4] += add;
+                    d_stiff[idx][8] += add;
+                }
+            }
+        }
+
+        for p in &self.ports {
+            let ia = self.endpoint_dof(p.a);
+            let ib = self.endpoint_dof(p.b);
+            if ia == ib || ia >= n_nodes || ib >= n_nodes {
+                continue;
+            }
+            let k = (0.5 * dt * p.damping + 0.25 * dt * dt * p.stiffness) as f32;
+            if !(k.is_finite() && k > 0.0) {
+                continue;
+            }
+            let (u, v, sign) = if ia < ib {
+                (ia as u32, ib as u32, 1.0f64)
+            } else {
+                (ib as u32, ia as u32, -1.0f64)
+            };
+            let diff = mul3(sub3(self.endpoint_pos(p.b), self.endpoint_pos(p.a)), sign);
+            let (dir, cur_len) = safe_unit(diff);
+            let rest_len = dot3(p.rest_offset, p.rest_offset).sqrt() as f32;
+            let strain = if rest_len > 1e-6 {
+                ((cur_len - rest_len) / rest_len).clamp(-5.0, 5.0)
+            } else {
+                0.0
+            };
+            raw_edges.push(GeodeSheafEdge {
+                src: u,
+                dst: v,
+                stiffness: k,
+                rest_len: rest_len.max(1e-6),
+                edge_dir: dir,
+                strain,
+                edge_kind: GEODE_EDGE_COUPLING,
+            });
+        }
+
+        raw_edges.sort_by_key(|e| (e.src, e.dst));
+        let mut edges = Vec::with_capacity(raw_edges.len());
+        let mut idx = 0usize;
+        while idx < raw_edges.len() {
+            let first = raw_edges[idx];
+            let key = (first.src, first.dst);
+            let mut k_sum = first.stiffness;
+            let mut rl_sum = first.stiffness * first.rest_len;
+            let mut dir_sum = [
+                first.stiffness * first.edge_dir[0],
+                first.stiffness * first.edge_dir[1],
+                first.stiffness * first.edge_dir[2],
+            ];
+            let mut strain_sum = first.stiffness * first.strain;
+            let mut kind = first.edge_kind;
+            idx += 1;
+            while idx < raw_edges.len() && (raw_edges[idx].src, raw_edges[idx].dst) == key {
+                let e = raw_edges[idx];
+                k_sum += e.stiffness;
+                rl_sum += e.stiffness * e.rest_len;
+                dir_sum[0] += e.stiffness * e.edge_dir[0];
+                dir_sum[1] += e.stiffness * e.edge_dir[1];
+                dir_sum[2] += e.stiffness * e.edge_dir[2];
+                strain_sum += e.stiffness * e.strain;
+                kind = kind.max(e.edge_kind);
+                idx += 1;
+            }
+            let wn = k_sum.max(1e-12);
+            let (edge_dir, _) = safe_unit([
+                f64::from(dir_sum[0]),
+                f64::from(dir_sum[1]),
+                f64::from(dir_sum[2]),
+            ]);
+            edges.push(GeodeSheafEdge {
+                src: key.0,
+                dst: key.1,
+                stiffness: wn,
+                rest_len: rl_sum / wn,
+                edge_dir,
+                strain: (strain_sum / wn).clamp(-5.0, 5.0),
+                edge_kind: kind,
+            });
+        }
+
+        // Both DEC cotangent surface edges and linear Dirac ports are exact isotropic k * I_3.
+        for e in &edges {
+            for node_idx in [e.src as usize, e.dst as usize] {
+                if free_mask[node_idx] {
+                    d_stiff[node_idx][0] += e.stiffness;
+                    d_stiff[node_idx][4] += e.stiffness;
+                    d_stiff[node_idx][8] += e.stiffness;
+                }
+            }
+        }
+
+        let mut d_phys = vec![EYE; n_nodes];
+        let mut stiff_ratio = vec![0.0f32; n_nodes];
+        for i in 0..n_nodes {
+            if !free_mask[i] {
+                continue;
+            }
+            for c in 0..9 {
+                d_phys[i][c] = d_mass[i][c] + d_stiff[i][c];
+            }
+            let tr_s = d_stiff[i][0] + d_stiff[i][4] + d_stiff[i][8];
+            let tr_p = (d_phys[i][0] + d_phys[i][4] + d_phys[i][8]).max(1e-12);
+            stiff_ratio[i] = (tr_s / tr_p).clamp(0.0, 1.0);
+        }
+
+        GeodeSheafGraph {
+            num_nodes: n_nodes,
+            fiber_kind,
+            free_mask,
+            d_phys,
+            d_mass: Some(d_mass),
+            stiff_ratio,
+            edges,
+        }
+    }
+
     /// Advance the coupled Port-Hamiltonian system by one symplectic Implicit Midpoint tick of
     /// duration `dt > 0`, returning an exact [`EnergyBalanceReport`].
     pub fn step(
@@ -234,6 +481,20 @@ impl CoupledPhsWorld {
         dt: f64,
         max_cg_iters: usize,
         cg_tol: f64,
+    ) -> OracleResult<EnergyBalanceReport> {
+        self.step_with_preconditioner(dt, max_cg_iters, cg_tol, None)
+    }
+
+    /// Advance the coupled Port-Hamiltonian system by one symplectic Implicit Midpoint tick of
+    /// duration `dt > 0` using an optional SPD preconditioner `precond` (e.g., a GEODE
+    /// [`kerf_oracle::GeodeLinearOperator`] built from [`Self::build_geode_sheaf_graph`]),
+    /// automatically falling back to Jacobi if `r · z <= 0` or non-finite.
+    pub fn step_with_preconditioner(
+        &mut self,
+        dt: f64,
+        max_cg_iters: usize,
+        cg_tol: f64,
+        precond: Option<&dyn SpdOperator>,
     ) -> OracleResult<EnergyBalanceReport> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(OracleError::InvalidInput(
@@ -439,6 +700,48 @@ impl CoupledPhsWorld {
             Ok(out)
         };
 
+        // Preconditioner z = Pi_free * P * r with automatic Jacobi fallback if r.z <= 0 or non-finite.
+        let mut r_flat = vec![0.0f64; if precond.is_some() { n_nodes * 3 } else { 0 }];
+        let mut z_flat = vec![0.0f64; if precond.is_some() { n_nodes * 3 } else { 0 }];
+        let mut apply_precond = |r_in: &[[f64; 3]], z_out: &mut [[f64; 3]]| -> f64 {
+            if let Some(op_spd) = precond {
+                for i in 0..n_nodes {
+                    if free[i] {
+                        r_flat[i * 3..i * 3 + 3].copy_from_slice(&r_in[i]);
+                    } else {
+                        r_flat[i * 3..i * 3 + 3].fill(0.0);
+                    }
+                }
+                if op_spd.apply_spd(&r_flat, &mut z_flat).is_ok()
+                    && z_flat.iter().all(|v| v.is_finite())
+                {
+                    let mut rz_p = 0.0f64;
+                    for i in 0..n_nodes {
+                        if free[i] {
+                            let zi = [z_flat[i * 3], z_flat[i * 3 + 1], z_flat[i * 3 + 2]];
+                            z_out[i] = zi;
+                            rz_p += dot3(r_in[i], zi);
+                        } else {
+                            z_out[i] = [0.0; 3];
+                        }
+                    }
+                    if rz_p.is_finite() && rz_p > 0.0 {
+                        return rz_p;
+                    }
+                }
+            }
+            let mut rz_j = 0.0f64;
+            for i in 0..n_nodes {
+                z_out[i] = if free[i] {
+                    mul3(r_in[i], inv_diag[i])
+                } else {
+                    [0.0; 3]
+                };
+                rz_j += dot3(r_in[i], z_out[i]);
+            }
+            rz_j
+        };
+
         // Preconditioned Conjugate Gradient for midpoint velocity v_bar.
         let mut v_bar = v0.clone();
         for i in 0..n_nodes {
@@ -456,9 +759,9 @@ impl CoupledPhsWorld {
                 }
             })
             .collect();
-        let mut z: Vec<[f64; 3]> = (0..n_nodes).map(|i| mul3(r[i], inv_diag[i])).collect();
+        let mut z = vec![[0.0; 3]; n_nodes];
+        let mut rz = apply_precond(&r, &mut z);
         let mut p = z.clone();
-        let mut rz: f64 = r.iter().zip(&z).map(|(&ri, &zi)| dot3(ri, zi)).sum();
         let rhs_norm = rhs.iter().map(|&bi| dot3(bi, bi)).sum::<f64>().sqrt();
         let tol_abs = cg_tol * rhs_norm.max(1.0);
         let mut iters = 0usize;
@@ -478,10 +781,9 @@ impl CoupledPhsWorld {
                 if free[i] {
                     v_bar[i] = add3(v_bar[i], mul3(p[i], alpha));
                     r[i] = sub3(r[i], mul3(ap[i], alpha));
-                    z[i] = mul3(r[i], inv_diag[i]);
                 }
             }
-            let rz_new: f64 = r.iter().zip(&z).map(|(&ri, &zi)| dot3(ri, zi)).sum();
+            let rz_new = apply_precond(&r, &mut z);
             iters += 1;
             let beta = if rz.abs() > 1e-30 { rz_new / rz } else { 0.0 };
             for i in 0..n_nodes {
@@ -546,5 +848,131 @@ impl CoupledPhsWorld {
             cg_iters: iters,
             converged,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper};
+
+    use super::*;
+    use crate::world::DEFAULT_STEP_FLICKS;
+
+    fn make_stiff_coupled_world() -> CoupledPhsWorld {
+        let side = 6usize;
+        let spacing = 0.2f64;
+        let mut rest = Vec::with_capacity(side * side);
+        for r in 0..side {
+            for c in 0..side {
+                rest.push([c as f64 * spacing, 0.0, r as f64 * spacing]);
+            }
+        }
+        let mut tris = Vec::new();
+        for r in 0..side - 1 {
+            for c in 0..side - 1 {
+                let a = (r * side + c) as u32;
+                let b = a + 1;
+                let d = a + side as u32;
+                let e = d + 1;
+                tris.push([a, b, e]);
+                tris.push([a, e, d]);
+            }
+        }
+        let mut spec = SurfaceMeshSpec::try_new(rest.clone(), tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 1.0e4;
+        spec.bending_stiffness = 0.0;
+        spec.area_density = 1.0;
+        spec.gravity = [0.0; 3];
+        // Pin first corner so system is grounded without singular drift.
+        spec.pinned[0] = true;
+
+        let mut state = spec.initial_state();
+        for (i, v) in state.velocities.iter_mut().enumerate() {
+            if !spec.pinned[i] {
+                *v = [0.0, -0.5 * ((i as f64) * 0.3).sin(), 0.2];
+            }
+        }
+        let bodies = vec![
+            PhsRigidBody {
+                position: [0.5, 0.3, 0.5],
+                velocity: [0.2, -0.8, 0.1],
+                mass: 2.0,
+                damping: 0.0,
+            },
+            PhsRigidBody {
+                position: [0.9, 0.3, 0.9],
+                velocity: [-0.3, 0.6, -0.2],
+                mass: 1.5,
+                damping: 0.0,
+            },
+        ];
+        let ports = vec![
+            CouplingPort {
+                a: PortEndpoint::RigidBody(0),
+                b: PortEndpoint::SurfaceVertex(2 * side + 2),
+                rest_offset: sub3(bodies[0].position, rest[2 * side + 2]),
+                stiffness: 1.0e5,
+                damping: 0.0,
+            },
+            CouplingPort {
+                a: PortEndpoint::RigidBody(1),
+                b: PortEndpoint::SurfaceVertex(4 * side + 4),
+                rest_offset: sub3(bodies[1].position, rest[4 * side + 4]),
+                stiffness: 1.0e5,
+                damping: 0.0,
+            },
+        ];
+        CoupledPhsWorld::new(bodies, spec, state, ports).unwrap()
+    }
+
+    #[test]
+    fn coupled_phs_geode_spd_pcg_conserves_energy_and_cuts_iterations() {
+        let dt = 1.0 / 60.0;
+        let max_iters = 400;
+        let tol = 1e-12;
+
+        let mut world_jac = make_stiff_coupled_world();
+        let mut world_geo = world_jac.clone();
+
+        let rep_jac = world_jac.step(dt, max_iters, tol).unwrap();
+        assert!(rep_jac.converged, "Jacobi PCG failed to converge");
+
+        let graph = world_geo.build_geode_sheaf_graph(dt);
+        assert_eq!(graph.num_nodes, 2 + 36);
+        assert_eq!(graph.fiber_kind[0], GEODE_FIBER_RIGID_LINEAR);
+        assert_eq!(graph.fiber_kind[2], GEODE_FIBER_DEFORMABLE);
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == GEODE_EDGE_COUPLING));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.edge_kind == GEODE_EDGE_ELASTIC));
+
+        let cap = build_geode_capsule("kerf.phs.geode", GeodeHyper::nano(), true, 41).unwrap();
+        let slot = CapsuleGeodeSlot::new(Arc::new(cap)).unwrap();
+        let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
+        let op = slot
+            .build_spd_operator_from_graph(&graph, &g_zero)
+            .expect("build PHS GEODE SPD operator");
+
+        let rep_geo = world_geo
+            .step_with_preconditioner(dt, max_iters, tol, Some(&op))
+            .unwrap();
+        assert!(rep_geo.converged, "GEODE PCG failed to converge");
+        assert!(
+            rep_geo.balance_residual < 1e-11,
+            "GEODE SPD-PCG broke symplectic energy conservation: |dH| = {:.3e}",
+            rep_geo.balance_residual
+        );
+        assert!(
+            rep_geo.cg_iters < rep_jac.cg_iters,
+            "GEODE SPD-PCG ({} iters) must use fewer iterations than Jacobi PCG ({} iters)",
+            rep_geo.cg_iters,
+            rep_jac.cg_iters
+        );
     }
 }

@@ -538,8 +538,15 @@ impl Gpu {
         submission: Option<wgpu::SubmissionIndex>,
         expected_floats: usize,
     ) -> Option<Vec<f32>> {
+        if expected_floats == 0 {
+            return Some(Vec::new());
+        }
         let expected_bytes = expected_floats.checked_mul(4)?;
-        let slice = staging.slice(..);
+        let expected_u64 = u64::try_from(expected_bytes).ok()?;
+        if expected_u64 > staging.size() {
+            return None;
+        }
+        let slice = staging.slice(..expected_u64);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -549,15 +556,17 @@ impl Gpu {
             timeout: Some(FRAME_TIMEOUT),
         });
         if waited.is_err() || !matches!(rx.recv_timeout(FRAME_TIMEOUT), Ok(Ok(()))) {
+            staging.unmap();
             return None;
         }
-        let mapped = match slice.get_mapped_range() {
-            Ok(m) => m,
-            Err(_) => {
-                staging.unmap();
-                return None;
+        struct UnmapGuard<'a>(&'a wgpu::Buffer);
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                self.0.unmap();
             }
-        };
+        }
+        let _unmap = UnmapGuard(staging);
+        let mapped = slice.get_mapped_range().ok()?;
         let out = if mapped.len() == expected_bytes {
             let mut buf = vec![0.0f32; expected_floats];
             bytemuck::cast_slice_mut::<f32, u8>(&mut buf).copy_from_slice(&mapped);
@@ -566,7 +575,6 @@ impl Gpu {
             None
         };
         drop(mapped);
-        staging.unmap();
         if self.failed.load(Ordering::Relaxed) {
             return None;
         }

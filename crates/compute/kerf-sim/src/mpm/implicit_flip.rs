@@ -459,56 +459,7 @@ pub(super) fn substep_implicit_or_flip(
                 }
             }
 
-            // Jacobi-preconditioned Conjugate Gradient (`P = M`) for `(M + dt^2 K) dv = rhs`.
-            let mut dv = vec![[0.0; 3]; n_act];
-            let mut r = rhs;
-            let mut z = vec![[0.0; 3]; n_act];
-            let mut rz = 0.0_f64;
-            for (k, &idx) in active_nodes.iter().enumerate() {
-                let inv_m = 1.0 / solver.grid_mass[idx];
-                for c in 0..3 {
-                    z[k][c] = r[k][c] * inv_m;
-                    rz += r[k][c] * z[k][c];
-                }
-            }
-            let r0_norm = rz.max(0.0).sqrt();
-            let tol_sq = (tol.clamp(1e-10, 1e-1) * r0_norm).powi(2);
-            let mut p = z.clone();
-            let mut ap = vec![[0.0; 3]; n_act];
-
-            if rz > 1e-24 {
-                for _ in 0..max_cg_iters.clamp(1, 128) {
-                    apply_impm_operator(&impm_grid, &mut impm_scratch, &p, &mut ap);
-                    let mut p_ap = 0.0_f64;
-                    for k in 0..n_act {
-                        p_ap += p[k][0] * ap[k][0] + p[k][1] * ap[k][1] + p[k][2] * ap[k][2];
-                    }
-                    if p_ap <= 1e-24 || !p_ap.is_finite() {
-                        break;
-                    }
-                    let alpha = rz / p_ap;
-                    let mut rz_new = 0.0_f64;
-                    for (k, &idx) in active_nodes.iter().enumerate() {
-                        let inv_m = 1.0 / solver.grid_mass[idx];
-                        for c in 0..3 {
-                            dv[k][c] += alpha * p[k][c];
-                            r[k][c] -= alpha * ap[k][c];
-                            z[k][c] = r[k][c] * inv_m;
-                            rz_new += r[k][c] * z[k][c];
-                        }
-                    }
-                    if rz_new <= tol_sq || !rz_new.is_finite() {
-                        break;
-                    }
-                    let beta = rz_new / rz;
-                    for k in 0..n_act {
-                        for c in 0..3 {
-                            p[k][c] = z[k][c] + beta * p[k][c];
-                        }
-                    }
-                    rz = rz_new;
-                }
-            }
+            let dv = solve_impm_cg(&impm_grid, &mut impm_scratch, rhs, max_cg_iters, tol, None);
 
             for (k, &idx) in active_nodes.iter().enumerate() {
                 solver.grid_vx[idx] = (prev_vx[idx] + dv[k][0]) * damp;
@@ -818,6 +769,100 @@ pub(super) fn apply_solid_boundaries(
     *momentum_residual_out = (res[0] * res[0] + res[1] * res[1] + res[2] * res[2]).sqrt();
 }
 
+/// Matrix-free Preconditioned Conjugate Gradient for `(M + dt^2 K) dv = rhs` on active grid nodes.
+///
+/// Uses diagonal mass Jacobi (`P = M^{-1}`) when `precond` is `None` (zero extra allocation), or
+/// applies the caller-supplied [`kerf_oracle::SpdOperator`] with automatic Jacobi fallback.
+fn solve_impm_cg(
+    impm_grid: &ImpmGrid<'_>,
+    impm_scratch: &mut ImpmScratch,
+    rhs: Vec<[f64; 3]>,
+    max_cg_iters: usize,
+    tol: f64,
+    precond: Option<&dyn kerf_oracle::SpdOperator>,
+) -> Vec<[f64; 3]> {
+    let n_act = impm_grid.active_nodes.len();
+    let stride_y = impm_grid.dims[0];
+    let stride_z = impm_grid.dims[0] * impm_grid.dims[1];
+    let mut dv = vec![[0.0; 3]; n_act];
+    let mut r = rhs;
+    let mut z = vec![[0.0; 3]; n_act];
+    let mut r_flat = vec![0.0_f64; if precond.is_some() { n_act * 3 } else { 0 }];
+    let mut z_flat = vec![0.0_f64; if precond.is_some() { n_act * 3 } else { 0 }];
+    let mut apply_precond = |r_in: &[[f64; 3]], z_out: &mut [[f64; 3]]| -> f64 {
+        if let Some(op) = precond {
+            for k in 0..n_act {
+                r_flat[k * 3..k * 3 + 3].copy_from_slice(&r_in[k]);
+            }
+            if op.apply_spd(&r_flat, &mut z_flat).is_ok() && z_flat.iter().all(|v| v.is_finite()) {
+                let mut rz_p = 0.0_f64;
+                for (k, &idx) in impm_grid.active_nodes.iter().enumerate() {
+                    let mut zk = [z_flat[k * 3], z_flat[k * 3 + 1], z_flat[k * 3 + 2]];
+                    project_wall_mask(
+                        &mut zk,
+                        idx,
+                        stride_y,
+                        stride_z,
+                        impm_grid.pad,
+                        impm_grid.hi,
+                    );
+                    z_out[k] = zk;
+                    rz_p += r_in[k][0] * zk[0] + r_in[k][1] * zk[1] + r_in[k][2] * zk[2];
+                }
+                if rz_p.is_finite() && rz_p > 0.0 {
+                    return rz_p;
+                }
+            }
+        }
+        let mut rz_j = 0.0_f64;
+        for (k, &idx) in impm_grid.active_nodes.iter().enumerate() {
+            let inv_m = 1.0 / impm_grid.grid_mass[idx];
+            for c in 0..3 {
+                z_out[k][c] = r_in[k][c] * inv_m;
+                rz_j += r_in[k][c] * z_out[k][c];
+            }
+        }
+        rz_j
+    };
+
+    let mut rz = apply_precond(&r, &mut z);
+    let r0_norm = rz.max(0.0).sqrt();
+    let tol_sq = (tol.clamp(1e-10, 1e-1) * r0_norm).powi(2);
+    let mut p = z.clone();
+    let mut ap = vec![[0.0; 3]; n_act];
+    if rz > 1e-24 {
+        for _ in 0..max_cg_iters.clamp(1, 128) {
+            apply_impm_operator(impm_grid, impm_scratch, &p, &mut ap);
+            let mut p_ap = 0.0_f64;
+            for k in 0..n_act {
+                p_ap += p[k][0] * ap[k][0] + p[k][1] * ap[k][1] + p[k][2] * ap[k][2];
+            }
+            if p_ap <= 1e-24 || !p_ap.is_finite() {
+                break;
+            }
+            let alpha = rz / p_ap;
+            for k in 0..n_act {
+                for c in 0..3 {
+                    dv[k][c] += alpha * p[k][c];
+                    r[k][c] -= alpha * ap[k][c];
+                }
+            }
+            let rz_new = apply_precond(&r, &mut z);
+            if rz_new <= tol_sq || !rz_new.is_finite() {
+                break;
+            }
+            let beta = rz_new / rz;
+            for k in 0..n_act {
+                for c in 0..3 {
+                    p[k][c] = z[k][c] + beta * p[k][c];
+                }
+            }
+            rz = rz_new;
+        }
+    }
+    dv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,6 +999,62 @@ mod tests {
         assert!(
             u_au > 0.0,
             "iMPM operator must be strictly SPD: u^T A u={u_au}"
+        );
+
+        // Verify optional SpdOperator hook in solve_impm_cg matches Jacobi-PCG to < 1e-5 on a
+        // well-posed converged backward-Euler system (dt = 1/300 s, wall-projected RHS).
+        let grid_solve = ImpmGrid {
+            dt: 1.0 / 300.0,
+            ..grid
+        };
+        let mut rhs_solve = vec![[0.0; 3]; active.len()];
+        for (k, &idx) in active.iter().enumerate() {
+            let m = solver.grid_mass[idx];
+            let mut r = [m * u[k][0], m * u[k][1], m * u[k][2]];
+            project_wall_mask(&mut r, idx, nx, nx * ny, pad, hi);
+            rhs_solve[k] = r;
+        }
+        struct WeightedMassSpd {
+            inv_m: Vec<f64>,
+        }
+        impl kerf_oracle::SpdOperator for WeightedMassSpd {
+            fn apply_spd(&self, x: &[f64], y: &mut [f64]) -> kerf_oracle::OracleResult<()> {
+                for (k, &im) in self.inv_m.iter().enumerate() {
+                    let s = im * (0.8 + 0.4 * ((k % 3) as f64) * 0.5);
+                    for c in 0..3 {
+                        y[k * 3 + c] = x[k * 3 + c] * s;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let spd = WeightedMassSpd {
+            inv_m: active
+                .iter()
+                .map(|&idx| 1.0 / solver.grid_mass[idx])
+                .collect(),
+        };
+        let dv_jac = solve_impm_cg(
+            &grid_solve,
+            &mut scratch,
+            rhs_solve.clone(),
+            128,
+            1e-9,
+            None,
+        );
+        let dv_spd = solve_impm_cg(&grid_solve, &mut scratch, rhs_solve, 128, 1e-9, Some(&spd));
+        let mut diff2 = 0.0;
+        let mut norm2 = 0.0;
+        for (a, b) in dv_jac.iter().zip(&dv_spd) {
+            for c in 0..3 {
+                diff2 += (a[c] - b[c]).powi(2);
+                norm2 += a[c] * a[c];
+            }
+        }
+        let rel = diff2.sqrt() / norm2.sqrt().max(1e-12);
+        assert!(
+            rel < 1e-5,
+            "solve_impm_cg SPD preconditioner parity mismatch: rel_err={rel}"
         );
     }
 

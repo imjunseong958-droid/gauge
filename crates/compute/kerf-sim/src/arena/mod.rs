@@ -14,6 +14,9 @@
 //!    `EventAndObsOut` streams solver contact & fracture impulses directly into Modal Foley without
 //!    re-running physics.
 
+mod geode;
+pub use geode::WorldArenaGeodeMap;
+
 use kerf_geom::acoustics::AcousticMaterial;
 use kerf_geom::bvh::try_unit3;
 use kerf_geom::lie::Se3;

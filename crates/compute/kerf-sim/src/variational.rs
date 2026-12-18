@@ -6,7 +6,8 @@ use crate::world::{Constraint, WorldSpec, WorldState};
 use kerf_model::Time;
 use kerf_oracle::{
     EnergyEvaluation, OptimizeConfig, OptimizeOutcome, OracleContext, OracleError, OracleResult,
-    PhysicsOptimizer, VariationalEnergy, VariationalState,
+    PhysicsOptimizer, VariationalEnergy, VariationalState, GEODE_EDGE_COUPLING,
+    GEODE_FIBER_RIGID_LINEAR,
 };
 
 /// Minimum compliance clamp preventing singular stiffness $1/\alpha$ in continuous optimization.
@@ -19,6 +20,7 @@ pub struct WorldVariationalEnergy {
     q_tilde: Vec<f64>,
     mass: Vec<f64>,
     active: Vec<bool>,
+    fiber_kinds: Vec<u8>,
     inv_h2: f64,
     constraints: Vec<Constraint>,
     topology: kerf_oracle::GraphTopologyOwned,
@@ -63,11 +65,14 @@ fn build_world_constraint_topology(
         }
         row_ptr.push(col_idx.len() as u32);
     }
+    let edge_kind = vec![GEODE_EDGE_COUPLING; col_idx.len()];
     kerf_oracle::GraphTopologyOwned {
         row_ptr,
         col_idx,
         edge_rest_len,
         edge_stiffness,
+        edge_kind,
+        transverse_stiffness_ratio: 0.05,
     }
 }
 
@@ -209,6 +214,10 @@ impl VariationalEnergy for WorldVariationalEnergy {
         Some(self.topology.as_ref())
     }
 
+    fn fiber_kinds(&self) -> Option<&[u8]> {
+        Some(&self.fiber_kinds)
+    }
+
     fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
         let nb = self.mass.len();
         let mut h = vec![0.0; nb * 3];
@@ -296,6 +305,7 @@ pub fn build_variational_problem(
         q_tilde,
         mass,
         active,
+        fiber_kinds: vec![GEODE_FIBER_RIGID_LINEAR; nb],
         inv_h2: if dt.is_finite() && dt > 0.0 {
             1.0 / (dt * dt)
         } else {
@@ -403,6 +413,12 @@ mod tests {
             .expect("WorldVariationalEnergy must expose distance-constraint topology");
         assert_eq!(topo.col_idx.len(), 4);
         assert!(topo.edge_rest_len.iter().all(|&l| l >= 0.5));
+        assert_eq!(topo.edge_kind, Some(&[GEODE_EDGE_COUPLING; 4][..]));
+        assert!((topo.transverse_stiffness_ratio - 0.05).abs() < 1e-6);
+        assert_eq!(
+            energy.fiber_kinds(),
+            Some(&[GEODE_FIBER_RIGID_LINEAR; 3][..])
+        );
         let h_diag = energy
             .diagonal_hessian(&var_state.q)
             .expect("WorldVariationalEnergy must expose diagonal Hessian");

@@ -130,6 +130,18 @@ pub trait SimGpuBackend: Send + Sync {
         None
     }
 
+    /// Assemble a Level-A GEODE SPD preconditioner operator (`GeodeLinearOperator`) on the GPU
+    /// using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
+    fn build_geode_spd_operator(
+        &self,
+        _capsule: &kerf_oracle::ModelCapsule,
+        _budget: &kerf_oracle::ComputeBudget,
+        _input: &kerf_oracle::VariationalStepInput<'_>,
+        _memory: &mut kerf_oracle::VariationalStepMemory,
+    ) -> Option<kerf_oracle::GeodeLinearOperator> {
+        None
+    }
+
     /// Execute a full multi-layer Level-B [`kerf_oracle::OpGraph`] `.kmdl` capsule on the GPU in
     /// one command submission against its SHA-256 VRAM-cached weight slab.
     fn run_opgraph_capsule(
@@ -246,10 +258,16 @@ pub fn aov_render_backend() -> Option<&'static Arc<dyn AovRenderBackend>> {
     AOV_RENDER_BACKEND.get()
 }
 
+/// Minimum node count (`input.q.len() / 3`) at which [`GpuAcceleratedGeodeSlot`] dispatches
+/// Level-0 GEODE MLPs to GPU VRAM; smaller meshes stay on CPU to avoid command-buffer + readback
+/// synchronization overhead.
+pub const GEODE_GPU_MIN_NODES: usize = 384;
+
 /// GPU-accelerated Plane 1 [`kerf_oracle::VariationalStepSlot`] wrapping a validated `Geode`
 /// `.kmdl` capsule: dispatches Level-0 EdgeMLP + NodeMLP + GRU through
-/// [`SimGpuBackend::run_geode_capsule_step`] in VRAM whenever a GPU device is present, and falls
-/// back deterministically to [`kerf_oracle::CapsuleGeodeSlot`] on CPU-only machines (`KERF_GPU=0`).
+/// [`SimGpuBackend::run_geode_capsule_step`] / [`SimGpuBackend::build_geode_spd_operator`] in VRAM
+/// when `num_nodes >= GEODE_GPU_MIN_NODES` and a GPU device is present, and runs deterministically
+/// via [`kerf_oracle::CapsuleGeodeSlot`] on small meshes or CPU-only machines (`KERF_GPU=0`).
 pub struct GpuAcceleratedGeodeSlot {
     capsule: Arc<kerf_oracle::ModelCapsule>,
     cpu_fallback: kerf_oracle::CapsuleGeodeSlot,
@@ -257,6 +275,8 @@ pub struct GpuAcceleratedGeodeSlot {
 }
 
 impl GpuAcceleratedGeodeSlot {
+    pub const GEODE_GPU_MIN_NODES: usize = GEODE_GPU_MIN_NODES;
+
     pub fn new(
         capsule: Arc<kerf_oracle::ModelCapsule>,
         budget: kerf_oracle::ComputeBudget,
@@ -305,7 +325,9 @@ impl kerf_oracle::VariationalStepSlot for GpuAcceleratedGeodeSlot {
         memory: &mut kerf_oracle::VariationalStepMemory,
         dq_out: &mut [f32],
     ) -> kerf_oracle::OracleResult<()> {
-        if let Some(backend) = sim_gpu_backend()
+        let num_nodes = input.q.len() / 3;
+        if num_nodes >= GEODE_GPU_MIN_NODES
+            && let Some(backend) = sim_gpu_backend()
             && backend.has_gpu()
             && let Some(gpu_dq) =
                 backend.run_geode_capsule_step(&self.capsule, &self.budget, input, memory)
@@ -316,6 +338,23 @@ impl kerf_oracle::VariationalStepSlot for GpuAcceleratedGeodeSlot {
         }
         self.cpu_fallback
             .propose_delta_with_memory(input, memory, dq_out)
+    }
+
+    fn build_spd_operator_for_step(
+        &self,
+        input: &kerf_oracle::VariationalStepInput<'_>,
+        memory: &mut kerf_oracle::VariationalStepMemory,
+    ) -> Option<kerf_oracle::OracleResult<Box<dyn kerf_oracle::SpdOperator>>> {
+        let num_nodes = input.q.len() / 3;
+        if num_nodes >= GEODE_GPU_MIN_NODES
+            && let Some(backend) = sim_gpu_backend()
+            && backend.has_gpu()
+            && let Some(gpu_op) =
+                backend.build_geode_spd_operator(&self.capsule, &self.budget, input, memory)
+        {
+            return Some(Ok(Box::new(gpu_op)));
+        }
+        self.cpu_fallback.build_spd_operator_for_step(input, memory)
     }
 }
 
@@ -503,4 +542,64 @@ pub fn default_embedded_registry() -> kerf_oracle::EmbeddedRegistry {
         Arc::new(kerf_sim::fluid::WavePacketSgsSlot::default()),
     )));
     reg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_oracle::{
+        build_geode_capsule, ComputeBudget, GeodeHyper, VariationalStepInput,
+        VariationalStepMemory, VariationalStepSlot,
+    };
+
+    #[test]
+    fn gpu_accelerated_geode_slot_routes_small_mesh_to_cpu_and_builds_spd_op() {
+        assert_eq!(GEODE_GPU_MIN_NODES, 384);
+        assert_eq!(GpuAcceleratedGeodeSlot::GEODE_GPU_MIN_NODES, 384);
+        let cap = Arc::new(
+            build_geode_capsule("kerf.world.geode_slot", GeodeHyper::nano(), true, 53).unwrap(),
+        );
+        let slot = GpuAcceleratedGeodeSlot::new(cap, ComputeBudget::default()).unwrap();
+
+        // 100v < GEODE_GPU_MIN_NODES (384) must run deterministically on CPU for both step and SPD op.
+        let n = 100usize;
+        let q: Vec<f32> = (0..n * 3).map(|i| (i as f32) * 0.01).collect();
+        let inv_mass = vec![1.0f32; n * 3];
+        let grad: Vec<f32> = (0..n * 3).map(|i| ((i as f32) * 0.3).sin()).collect();
+        let inp = VariationalStepInput {
+            q: &q,
+            q_tilde: &q,
+            inv_mass: &inv_mass,
+            grad: &grad,
+            dt: 1.0 / 60.0,
+            iteration: 0,
+            topology: None,
+            grad_history: &[],
+            delta_history: &[],
+            proposed_delta_history: &[],
+            diag_hessian: None,
+            fiber_kind: None,
+        };
+        let mut mem_slot = VariationalStepMemory::default();
+        let mut mem_cpu = VariationalStepMemory::default();
+        let mut dq_slot = vec![0.0f32; n * 3];
+        let mut dq_cpu = vec![0.0f32; n * 3];
+        slot.propose_delta_with_memory(&inp, &mut mem_slot, &mut dq_slot)
+            .unwrap();
+        slot.cpu_slot()
+            .propose_delta_with_memory(&inp, &mut mem_cpu, &mut dq_cpu)
+            .unwrap();
+        assert_eq!(dq_slot, dq_cpu);
+
+        let mut mem_op = VariationalStepMemory::default();
+        let op = slot
+            .build_spd_operator_for_step(&inp, &mut mem_op)
+            .expect("GpuAcceleratedGeodeSlot must implement build_spd_operator_for_step")
+            .expect("SPD operator build succeeds");
+        let x: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.17).cos()).collect();
+        let mut y = vec![0.0f64; n * 3];
+        op.apply_spd(&x, &mut y).unwrap();
+        let xy: f64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+        assert!(xy > 0.0 && xy.is_finite());
+    }
 }

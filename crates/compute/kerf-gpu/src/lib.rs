@@ -51,8 +51,8 @@ pub use mpm::{
     GpuSolidSdf, MpmBatchParams, MpmBatchState, MpmGpuMaterial,
 };
 pub use oracle::{
-    run_geode_step_cpu, run_opgraph_cpu, run_opgraph_linear_cpu, run_stencil_precond_cpu,
-    DeviceWeightCache, GpuCapsuleHandle, OpGraphLinearParams,
+    run_geode_spd_operator_cpu, run_geode_step_cpu, run_opgraph_cpu, run_opgraph_linear_cpu,
+    run_stencil_precond_cpu, DeviceWeightCache, GpuCapsuleHandle, OpGraphLinearParams,
 };
 pub use vbd::{
     step_surface_avbd_cpu, step_surface_vbd_cpu, AvbdParams, VbdMeshState, VbdStepParams,
@@ -149,6 +149,7 @@ pub struct Gpu {
     vbd: OnceLock<Option<vbd::Kernels>>,
     oracle: OnceLock<Option<oracle::Kernels>>,
     oracle_weights: Mutex<oracle::DeviceWeightCache>,
+    geode_scratch: Mutex<Option<oracle::GeodeGpuScratch>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
     point_kernels: Mutex<HashMap<(u64, u64), PointKernelPipe>>,
@@ -1103,6 +1104,7 @@ impl Gpu {
             vbd: OnceLock::new(),
             oracle: OnceLock::new(),
             oracle_weights: Mutex::default(),
+            geode_scratch: Mutex::new(None),
             mask: OnceLock::new(),
             point_kernels: Mutex::new(HashMap::new()),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),

@@ -52,8 +52,11 @@ pub use embedded::{
     GeodeHyper, GeodeLinearOperator, GeodePreparedStep, GeodeSheafEdge, GeodeSheafGraph,
     GeometricFilter, GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver,
     LinearGridSpec, LinearPreconditionerSlot, NoopGeometricFilter, OracleDiagnostic, SlotTelemetry,
-    SlotTelemetrySnapshot, SpdGuardedPreconditioner, SubgridClosureSlot, VariationalStepInput,
-    VariationalStepMemory, VariationalStepSlot, GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS,
+    SlotTelemetrySnapshot, SpdGuardedPreconditioner, SubgridClosureSlot, VariationalDriverMode,
+    VariationalStepInput, VariationalStepMemory, VariationalStepSlot, GEODE_EDGE_BENDING,
+    GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC, GEODE_EDGE_SCALARS,
+    GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_ANGULAR,
+    GEODE_FIBER_RIGID_LINEAR, GEODE_NODE_SCALARS,
 };
 pub use physics::{
     solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, AdjointConfig, AdjointSolution,

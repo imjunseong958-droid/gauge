@@ -9,11 +9,21 @@
 //! torsional structural overload (e.g. unsupported overhangs) and emitting deterministic breaks.
 
 use kerf_geom::bvh::try_unit3;
-use kerf_model::Time;
+use kerf_oracle::{
+    GeodeSheafEdge, GeodeSheafGraph, SpdOperator, GEODE_EDGE_COUPLING, GEODE_FIBER_RIGID_ANGULAR,
+    GEODE_FIBER_RIGID_LINEAR,
+};
 
-use super::{BreakEvent, FracturePiece, FracturePlane, FractureSimConfig, GlueBond};
+use super::{
+    add3, cross3, dot3, len3, mul3, sub3, BreakEvent, FracturePiece, FracturePlane, GlueBond,
+};
 
-/// Diagnostics returned by [`solve_static_equilibrium`].
+/// Optional callback constructing an SPD preconditioner (e.g., GEODE) over a grounded cluster's
+/// `2*m`-node linear+angular [`GeodeSheafGraph`] and residual force/torque vector.
+pub type FracturePrecondBuilder<'a> =
+    &'a dyn Fn(&GeodeSheafGraph, &[[f32; 3]]) -> Option<Box<dyn SpdOperator>>;
+
+/// Diagnostics returned by [`super::FractureWorld::solve_static_equilibrium`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StructuralEquilibriumReport {
     /// Number of grounded connected components analyzed.
@@ -37,40 +47,6 @@ pub struct StructuralEquilibriumReport {
 /// of its length. The second bound is on time, near two seconds for one cluster.
 fn max_pcg_iterations(m: usize) -> usize {
     (400 + m * m / 4).min(40_000_000 / m.max(1))
-}
-
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn len3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
 }
 
 /// Orthonormal frame `(e1 = unit_dir, e2, e3)` aligned with bond axis.
@@ -273,21 +249,87 @@ pub(super) fn connected_components(n_pieces: usize, bonds: &[GlueBond]) -> Vec<V
     comps
 }
 
-/// Solve sparse 6×6 block static structural equilibrium over all grounded static clusters.
-///
-/// Updates `static_cluster_locked` (`true` for pieces belonging to a structurally stable grounded
-/// cluster that should hold exact rest poses with zero self-weight sag) and breaks any overloaded
-/// bonds (appending deterministic [`BreakEvent`]s). A cluster whose solve does not finish is left
-/// to the glue constraints of the step: stresses read off too early are far too small.
-pub(super) fn solve_static_equilibrium(
-    time: Time,
-    config: &FractureSimConfig,
+fn build_cluster_geode_graph(
+    comp: &[usize],
     pieces: &[FracturePiece],
-    bonds: &mut [GlueBond],
-    planes: &[FracturePlane],
-    break_events: &mut Vec<BreakEvent>,
-    static_cluster_locked: &mut [bool],
+    elems: &[BeamElem],
+    pinned: &[bool],
+    diag: &[[[f64; 6]; 6]],
+) -> GeodeSheafGraph {
+    let m = comp.len();
+    let mut fiber_kind = vec![GEODE_FIBER_RIGID_LINEAR; m];
+    fiber_kind.resize(2 * m, GEODE_FIBER_RIGID_ANGULAR);
+    let free_mask: Vec<bool> = (0..2 * m).map(|i| !pinned[i % m]).collect();
+    let mut d_phys = vec![[1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]; 2 * m];
+    let mut stiff_ratio = vec![0.0f32; 2 * m];
+    let block3 = |mat: &[[f64; 6]; 6], o: usize| -> [f32; 9] {
+        std::array::from_fn(|k| {
+            (0.5 * (mat[o + k / 3][o + k % 3] + mat[o + k % 3][o + k / 3])) as f32
+        })
+    };
+    for li in 0..m {
+        if !pinned[li] {
+            (d_phys[li], d_phys[m + li]) = (block3(&diag[li], 0), block3(&diag[li], 3));
+            (stiff_ratio[li], stiff_ratio[m + li]) = (1.0, 1.0);
+        }
+    }
+    let mut edges = Vec::with_capacity(elems.len() * 2);
+    for e in elems {
+        let (la, lb, s) = if e.la < e.lb {
+            (e.la, e.lb, 1.0f32)
+        } else {
+            (e.lb, e.la, -1.0f32)
+        };
+        let rl = len3(sub3(
+            pieces[comp[lb]].pose.trans,
+            pieces[comp[la]].pose.trans,
+        ))
+        .max(0.02) as f32;
+        let dir = [
+            s * e.frame[0][0] as f32,
+            s * e.frame[0][1] as f32,
+            s * e.frame[0][2] as f32,
+        ];
+        let k_lin = ((e.k_loc[0] + e.k_loc[1] + e.k_loc[2]) / 3.0).max(1e-6) as f32;
+        let k_ang = ((e.k_loc[3] + e.k_loc[4] + e.k_loc[5]) / 3.0).max(1e-6) as f32;
+        for (off, k) in [(0, k_lin), (m, k_ang)] {
+            edges.push(GeodeSheafEdge {
+                src: (off + la) as u32,
+                dst: (off + lb) as u32,
+                stiffness: k,
+                rest_len: rl,
+                edge_dir: dir,
+                strain: 0.0,
+                edge_kind: GEODE_EDGE_COUPLING,
+            });
+        }
+    }
+    edges.sort_by_key(|e| (e.src, e.dst));
+    GeodeSheafGraph {
+        num_nodes: 2 * m,
+        fiber_kind,
+        free_mask,
+        d_phys,
+        d_mass: None,
+        stiff_ratio,
+        edges,
+    }
+}
+
+/// Solve sparse 6×6 block static structural equilibrium over all grounded static clusters,
+/// optionally accelerating the cluster PCG solve with `precond_builder` (automatically falling
+/// back to exact 6×6 Block-Jacobi whenever `precond_builder` is `None` or returns non-descent).
+pub(super) fn solve_static_equilibrium_with_preconditioner(
+    world: &mut super::FractureWorld,
+    precond_builder: Option<FracturePrecondBuilder<'_>>,
 ) -> StructuralEquilibriumReport {
+    let (time, config, pieces, planes) = (world.time, &world.config, &world.pieces, &world.planes);
+    let (bonds, break_events, static_cluster_locked) = (
+        &mut world.bonds,
+        &mut world.break_events,
+        &mut world.static_cluster_locked,
+    );
+
     let n = pieces.len();
     static_cluster_locked.fill(false);
     let mut report = StructuralEquilibriumReport::default();
@@ -450,6 +492,15 @@ pub(super) fn solve_static_equilibrium(
             }
 
             let chol: Vec<[[f64; 6]; 6]> = diag.iter().map(|&d| cholesky_6x6(d)).collect();
+            let custom_op = precond_builder.and_then(|builder| {
+                let graph = build_cluster_geode_graph(&comp, pieces, &elems, &pinned, &diag);
+                let mut g = vec![[0.0f32; 3]; 2 * m];
+                for li in 0..m {
+                    g[li] = [-rhs[li][0] as f32, -rhs[li][1] as f32, -rhs[li][2] as f32];
+                    g[m + li] = [-rhs[li][3] as f32, -rhs[li][4] as f32, -rhs[li][5] as f32];
+                }
+                builder(&graph, &g)
+            });
 
             // Matrix-free matvec y = K * x.
             let matvec = |x: &[[f64; 6]], y: &mut [[f64; 6]]| {
@@ -458,16 +509,8 @@ pub(super) fn solve_static_equilibrium(
                 }
                 for elem in &elems {
                     let strain = beam_strain(elem, x[elem.la], x[elem.lb]);
-                    let s_loc = [
-                        elem.k_loc[0] * strain[0],
-                        elem.k_loc[1] * strain[1],
-                        elem.k_loc[2] * strain[2],
-                        elem.k_loc[3] * strain[3],
-                        elem.k_loc[4] * strain[4],
-                        elem.k_loc[5] * strain[5],
-                    ];
-                    let mut fa = [0.0; 6];
-                    let mut fb = [0.0; 6];
+                    let s_loc = std::array::from_fn(|k| elem.k_loc[k] * strain[k]);
+                    let (mut fa, mut fb) = ([0.0; 6], [0.0; 6]);
                     beam_scatter_forces(elem, s_loc, &mut fa, &mut fb);
                     for k in 0..6 {
                         y[elem.la][k] += fa[k];
@@ -481,8 +524,7 @@ pub(super) fn solve_static_equilibrium(
                     }
                     let k_sup = k_gnd / (ground_supports[li].len().max(1) as f64);
                     let u = x[li];
-                    let dx = [u[0], u[1], u[2]];
-                    let dt_v = [u[3], u[4], u[5]];
+                    let (dx, dt_v) = ([u[0], u[1], u[2]], [u[3], u[4], u[5]]);
                     for &(r_c, n_c) in &ground_supports[li] {
                         let disp = add3(dx, cross3(dt_v, r_c));
                         let dn = dot3(disp, n_c);
@@ -497,7 +539,7 @@ pub(super) fn solve_static_equilibrium(
                 }
             };
 
-            // Block-Jacobi Preconditioned Conjugate Gradient solve K u = rhs.
+            // Preconditioned Conjugate Gradient solve K u = rhs (custom SPD op or 6x6 Block-Jacobi).
             let mut u = vec![[0.0f64; 6]; m];
             let mut r = rhs.clone();
             for li in 0..m {
@@ -506,25 +548,59 @@ pub(super) fn solve_static_equilibrium(
                 }
             }
             let rhs_norm2: f64 = r.iter().flat_map(|v| v.iter()).map(|&v| v * v).sum();
-            let mut z = vec![[0.0f64; 6]; m];
-            let mut p_dir = vec![[0.0f64; 6]; m];
-            let mut ap = vec![[0.0f64; 6]; m];
+            let (mut z, mut p_dir, mut ap) =
+                (vec![[0.0; 6]; m], vec![[0.0; 6]; m], vec![[0.0; 6]; m]);
+            let flat_len = if custom_op.is_some() { 6 * m } else { 0 };
+            let (mut r_flat, mut z_flat) = (vec![0.0; flat_len], vec![0.0; flat_len]);
+            let mut apply_precond = |r_in: &[[f64; 6]], z_out: &mut [[f64; 6]]| -> f64 {
+                if let Some(op) = custom_op.as_deref() {
+                    for li in 0..m {
+                        let (l0, a0) = (li * 3, (m + li) * 3);
+                        let src = if pinned[li] { [0.0; 6] } else { r_in[li] };
+                        r_flat[l0..l0 + 3].copy_from_slice(&src[0..3]);
+                        r_flat[a0..a0 + 3].copy_from_slice(&src[3..6]);
+                    }
+                    if op.apply_spd(&r_flat, &mut z_flat).is_ok()
+                        && z_flat.iter().all(|v| v.is_finite())
+                    {
+                        let mut rz_p = 0.0;
+                        for li in 0..m {
+                            z_out[li] = if pinned[li] {
+                                [0.0; 6]
+                            } else {
+                                let (l0, a0) = (li * 3, (m + li) * 3);
+                                [
+                                    z_flat[l0],
+                                    z_flat[l0 + 1],
+                                    z_flat[l0 + 2],
+                                    z_flat[a0],
+                                    z_flat[a0 + 1],
+                                    z_flat[a0 + 2],
+                                ]
+                            };
+                            rz_p += (0..6).map(|k| r_in[li][k] * z_out[li][k]).sum::<f64>();
+                        }
+                        if rz_p.is_finite() && rz_p > 0.0 {
+                            return rz_p;
+                        }
+                    }
+                }
+                let mut rz_j = 0.0;
+                for li in 0..m {
+                    z_out[li] = if pinned[li] {
+                        [0.0; 6]
+                    } else {
+                        cholesky_solve_6x6(&chol[li], r_in[li])
+                    };
+                    rz_j += (0..6).map(|k| r_in[li][k] * z_out[li][k]).sum::<f64>();
+                }
+                rz_j
+            };
 
             let mut solved = rhs_norm2 <= 1e-24;
             if !solved {
-                for li in 0..m {
-                    z[li] = if pinned[li] {
-                        [0.0; 6]
-                    } else {
-                        cholesky_solve_6x6(&chol[li], r[li])
-                    };
-                    p_dir[li] = z[li];
-                }
-                let mut rz: f64 = r
-                    .iter()
-                    .zip(z.iter())
-                    .map(|(a, b)| (0..6).map(|k| a[k] * b[k]).sum::<f64>())
-                    .sum();
+                let mut rz = apply_precond(&r, &mut z);
+                p_dir.copy_from_slice(&z);
                 let tol2 = 1e-10 * rhs_norm2;
 
                 for _ in 0..max_pcg_iterations(m) {
@@ -554,16 +630,7 @@ pub(super) fn solve_static_equilibrium(
                         solved = true;
                         break;
                     }
-                    let mut rz_new = 0.0;
-                    for li in 0..m {
-                        if pinned[li] {
-                            continue;
-                        }
-                        z[li] = cholesky_solve_6x6(&chol[li], r[li]);
-                        for k in 0..6 {
-                            rz_new += r[li][k] * z[li][k];
-                        }
-                    }
+                    let rz_new = apply_precond(&r, &mut z);
                     if !(rz_new.is_finite() && rz.abs() > 1e-30) {
                         break;
                     }

@@ -616,6 +616,10 @@ impl VariationalEnergy for IpcSurfaceEnergy {
         self.base.graph_topology()
     }
 
+    fn fiber_kinds(&self) -> Option<&[u8]> {
+        self.base.fiber_kinds()
+    }
+
     fn diagonal_hessian(&self, q: &[f64]) -> Option<Vec<f64>> {
         let mut h_diag = self.base.diagonal_hessian();
         let nv = q.len() / 3;
@@ -657,6 +661,56 @@ impl VariationalEnergy for IpcSurfaceEnergy {
                         }
                     }
                 }
+            }
+        }
+
+        if self.cfg.enable_self_collision {
+            let mut add_pair = |verts: [u32; 4], shares: [f64; 4], diff: [f64; 3]| {
+                let d = len3(diff);
+                if d > 0.0
+                    && d < d_hat
+                    && let Some(n) = try_unit3(diff)
+                {
+                    let (_, _, d2b) = ipc_barrier(d, d_hat);
+                    if d2b.is_finite() && d2b > 0.0 {
+                        let k_c = kappa * d2b;
+                        for (vi, w) in verts.into_iter().zip(shares) {
+                            let v = vi as usize;
+                            if w != 0.0 && self.free.get(v).copied().unwrap_or(false) {
+                                let k_w2 = k_c * w * w;
+                                for a in 0..3 {
+                                    h_diag[v * 3 + a] += k_w2 * n[a] * n[a];
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let (vt_pairs, ee_pairs) = self.pairs.near(q, None);
+            for (v, t) in vt_pairs {
+                let [a, b, c] = self.pairs.triangles[t];
+                let p = Self::pos_at(q, v);
+                let (closest, bary) = closest_point_on_triangle(
+                    p,
+                    Self::pos_at(q, a as usize),
+                    Self::pos_at(q, b as usize),
+                    Self::pos_at(q, c as usize),
+                );
+                add_pair(
+                    [v as u32, a, b, c],
+                    [1.0, bary[0], bary[1], bary[2]],
+                    sub3(p, closest),
+                );
+            }
+            for (e, f) in ee_pairs {
+                let ([a, b], [c, d_v]) = (self.pairs.edges[e], self.pairs.edges[f]);
+                let (on_e, on_f, s, t) = closest_points_segment_segment(
+                    Self::pos_at(q, a as usize),
+                    Self::pos_at(q, b as usize),
+                    Self::pos_at(q, c as usize),
+                    Self::pos_at(q, d_v as usize),
+                );
+                add_pair([a, b, c, d_v], [1.0 - s, s, 1.0 - t, t], sub3(on_e, on_f));
             }
         }
         Some(h_diag)
@@ -977,6 +1031,147 @@ mod tests {
         assert!(
             upper_min_y > lower_max_y,
             "stacked cloth layers interpenetrated: lower_max={lower_max_y}, upper_min={upper_min_y}"
+        );
+    }
+
+    #[test]
+    fn ipc_diagonal_hessian_captures_vt_and_ee_self_collision_curvature() {
+        // Two closely stacked non-adjacent triangles separated by y = 0.012 (< d_hat = 0.04):
+        // triangle 1 has a vertex directly over triangle 0's interior (active VT) AND skew
+        // crossing edges (active EE).
+        let pos = vec![
+            [-0.25, 0.0, -0.25],
+            [0.25, 0.0, -0.25],
+            [0.0, 0.0, 0.30],
+            [0.0, 0.012, -0.05],
+            [0.22, 0.012, 0.15],
+            [-0.22, 0.012, 0.15],
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 10.0;
+        spec.bending_stiffness = 0.0;
+        spec.gravity = [0.0; 3];
+        let state = spec.initial_state();
+        let cfg = IpcConfig {
+            d_hat: 0.04,
+            kappa: 500.0,
+            enable_self_collision: true,
+            ccd_eta: 0.8,
+        };
+        let (vstate, energy) =
+            build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), vec![], cfg).unwrap();
+
+        let h_base = energy.base.diagonal_hessian();
+        let h_ipc = energy
+            .diagonal_hessian(&vstate.q)
+            .expect("IpcSurfaceEnergy must return diagonal_hessian");
+        assert_eq!(h_ipc.len(), vstate.q.len());
+        assert!(h_ipc.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // Along contact normal (Y axis), projected SPD barrier diagonal matches exact d^2E/dy^2!
+        let eps = 1e-6;
+        let e0 = energy.evaluate(&vstate.q).energy;
+        let mut captured_any = false;
+        for v in 0..6 {
+            let idx = v * 3 + 1;
+            let mut qp = vstate.q.clone();
+            let mut qm = vstate.q.clone();
+            qp[idx] += eps;
+            qm[idx] -= eps;
+            let fd_d2 = (energy.evaluate(&qp).energy - 2.0 * e0 + energy.evaluate(&qm).energy)
+                / (eps * eps);
+            assert!(
+                h_ipc[idx] > h_base[idx] + 1.0,
+                "vertex {v} must capture positive VT/EE barrier curvature: ipc={} base={}",
+                h_ipc[idx],
+                h_base[idx]
+            );
+            let rel_err = (h_ipc[idx] - fd_d2).abs() / fd_d2.abs().max(1.0);
+            assert!(
+                rel_err < 2e-2,
+                "vertex {v} Y-axis diagonal Hessian mismatch: ana={} fd={fd_d2} rel={rel_err}",
+                h_ipc[idx]
+            );
+            captured_any = true;
+        }
+        assert!(captured_any);
+    }
+
+    #[test]
+    fn planar_dat_ipc_zero_penetration_under_geode_preconditioned_lbfgs() {
+        use kerf_oracle::{
+            build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, GuardedVariationalDriver,
+            VariationalDriverMode,
+        };
+        use std::sync::Arc;
+
+        let pos = vec![
+            [0.0, 0.025, 0.0],
+            [0.4, 0.025, 0.0],
+            [0.0, 0.025, 0.4],
+            [0.0, 0.055, 0.0],
+            [0.4, 0.055, 0.0],
+            [0.0, 0.055, 0.4],
+        ];
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris.clone(), DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 5.0e3;
+        spec.bending_stiffness = 0.0;
+        spec.gravity = [0.0, -9.81, 0.0];
+        let state = spec.initial_state();
+        let obs = vec![IpcObstacle::Plane {
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        }];
+        let ipc_cfg = IpcConfig {
+            d_hat: 0.02,
+            kappa: 300.0,
+            enable_self_collision: true,
+            ccd_eta: 0.85,
+        };
+        let (vstate, energy) =
+            build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), obs.clone(), ipc_cfg)
+                .unwrap();
+        let filter = Arc::new(PlanarDatFilter::new(
+            tris,
+            obs,
+            &vstate.inv_mass,
+            PlanarDatConfig::default(),
+        ));
+        let cap = build_geode_capsule("kerf.ipc.plbfgs", GeodeHyper::nano(), true, 31).unwrap();
+        let slot = Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap());
+        let driver = GuardedVariationalDriver::with_default_fallback(slot, Some(filter));
+        assert!(matches!(
+            driver.mode(),
+            VariationalDriverMode::PreconditionedLbfgs { .. }
+        ));
+
+        let outcome = driver
+            .minimize(
+                &vstate,
+                &energy,
+                &OptimizeConfig {
+                    max_iters: 24,
+                    grad_tol: 1e-6,
+                    require_monotone_descent: true,
+                },
+                &OracleContext::default(),
+            )
+            .unwrap();
+        assert!(outcome.final_energy <= outcome.initial_energy + 1e-9);
+        for v in 0..6 {
+            let y = outcome.q[v * 3 + 1];
+            assert!(
+                y > 0.0,
+                "vertex {v} penetrated floor under GEODE PreconditionedLbfgs: y={y}"
+            );
+        }
+        let lower_max_y = outcome.q[1].max(outcome.q[4]).max(outcome.q[7]);
+        let upper_min_y = outcome.q[10].min(outcome.q[13]).min(outcome.q[16]);
+        assert!(
+            upper_min_y > lower_max_y,
+            "stacked cloth layers interpenetrated under GEODE PreconditionedLbfgs: lower={lower_max_y}, upper={upper_min_y}"
         );
     }
 }

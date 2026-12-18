@@ -2,8 +2,10 @@
 //! hierarchy, normalized Sheaf smoother, and scale-invariant feature extraction for GEODE.
 
 use super::super::variational::VariationalStepInput;
-use super::{GEODE_EDGE_SCALARS, GEODE_NODE_SCALARS};
-use std::collections::BTreeMap;
+use super::operator::{
+    sym_sqrt_and_inv_sqrt_3x3, GEODE_EDGE_ELASTIC, GEODE_EDGE_SCALARS, GEODE_FIBER_DEFORMABLE,
+    GEODE_NODE_SCALARS,
+};
 
 #[inline]
 pub(super) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -50,93 +52,6 @@ pub(super) fn mat3_t_mul_vec(a: &[f32; 9], v: [f32; 3]) -> [f32; 3] {
         a[1] * v[0] + a[4] * v[1] + a[7] * v[2],
         a[2] * v[0] + a[5] * v[1] + a[8] * v[2],
     ]
-}
-
-/// Exact $O(3)$-equivariant symmetric square root and inverse square root $(A^{1/2}, A^{-1/2})$
-/// for a 3×3 symmetric positive-definite matrix using exact `f64` cyclic Jacobi eigendecomposition.
-pub fn sym_sqrt_and_inv_sqrt_3x3(a: [f32; 9], eps: f32) -> ([f32; 9], [f32; 9]) {
-    let mut m = [
-        [
-            f64::from(a[0]),
-            0.5 * f64::from(a[1] + a[3]),
-            0.5 * f64::from(a[2] + a[6]),
-        ],
-        [
-            0.5 * f64::from(a[1] + a[3]),
-            f64::from(a[4]),
-            0.5 * f64::from(a[5] + a[7]),
-        ],
-        [
-            0.5 * f64::from(a[2] + a[6]),
-            0.5 * f64::from(a[5] + a[7]),
-            f64::from(a[8]),
-        ],
-    ];
-    let mut q = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let scale = (m[0][0].abs() + m[1][1].abs() + m[2][2].abs()).max(1.0);
-    for _ in 0..12 {
-        let off = m[0][1].abs().max(m[0][2].abs()).max(m[1][2].abs());
-        if off <= 1e-15 * scale {
-            break;
-        }
-        for (p, r) in [(0usize, 1usize), (0, 2), (1, 2)] {
-            let apq = m[p][r];
-            if apq.abs() <= 1e-16 * scale {
-                continue;
-            }
-            let tau = (m[r][r] - m[p][p]) / (2.0 * apq);
-            let t = if tau >= 0.0 {
-                1.0 / (tau + (1.0 + tau * tau).sqrt())
-            } else {
-                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-            };
-            let c = 1.0 / (1.0 + t * t).sqrt();
-            let s = t * c;
-            let app = m[p][p];
-            let arr = m[r][r];
-            m[p][p] = app - t * apq;
-            m[r][r] = arr + t * apq;
-            m[p][r] = 0.0;
-            m[r][p] = 0.0;
-            let k = 3 - p - r;
-            let apk = m[p][k];
-            let ark = m[r][k];
-            m[p][k] = c * apk - s * ark;
-            m[k][p] = m[p][k];
-            m[r][k] = s * apk + c * ark;
-            m[k][r] = m[r][k];
-            for row in &mut q {
-                let qp = row[p];
-                let qr = row[r];
-                row[p] = c * qp - s * qr;
-                row[r] = s * qp + c * qr;
-            }
-        }
-    }
-    let eps64 = f64::from(eps).max(1e-12);
-    let mut s_val = [0.0f64; 3];
-    let mut inv_val = [0.0f64; 3];
-    for k in 0..3 {
-        let lam = m[k][k].max(eps64);
-        s_val[k] = lam.sqrt();
-        inv_val[k] = 1.0 / s_val[k];
-    }
-    let mut d_sqrt = [0.0f32; 9];
-    let mut d_inv = [0.0f32; 9];
-    for i in 0..3 {
-        for j in 0..3 {
-            let mut vs = 0.0f64;
-            let mut vi = 0.0f64;
-            for k in 0..3 {
-                let qij = q[i][k] * q[j][k];
-                vs += qij * s_val[k];
-                vi += qij * inv_val[k];
-            }
-            d_sqrt[i * 3 + j] = vs as f32;
-            d_inv[i * 3 + j] = vi as f32;
-        }
-    }
-    (d_sqrt, d_inv)
 }
 
 /// Degree-1 homogeneous robust scale (lower median of active positive norms, matching `torch.median`).
@@ -193,6 +108,10 @@ impl GeodeSheafGraph {
         let mut free_mask = vec![false; n];
         let mut d_mass = vec![mat3_eye(); n];
         let mut d_stiff = vec![[0.0f32; 9]; n];
+        let fiber_kind = match input.fiber_kind {
+            Some(fk) if fk.len() == n => fk.to_vec(),
+            _ => vec![GEODE_FIBER_DEFORMABLE; n],
+        };
 
         for v in 0..n {
             let base = v * 3;
@@ -209,8 +128,11 @@ impl GeodeSheafGraph {
             }
         }
 
-        let mut edge_map: BTreeMap<(u32, u32), (f32, f32, u32)> = BTreeMap::new();
+        let mut raw_edges: Vec<((u32, u32), f32, f32, u8)> = Vec::new();
+        let mut transverse_ratio = 0.05f32;
         if let Some(topo) = input.topology {
+            transverse_ratio = topo.transverse_stiffness_ratio.clamp(0.0, 1.0);
+            raw_edges.reserve(topo.col_idx.len());
             let rows = topo.row_ptr.len().saturating_sub(1).min(n);
             for i in 0..rows {
                 let r0 = topo.row_ptr[i] as usize;
@@ -230,17 +152,34 @@ impl GeodeSheafGraph {
                     };
                     let k = topo.edge_stiffness.get(e).copied().unwrap_or(1.0).max(0.0);
                     let rl = topo.edge_rest_len.get(e).copied().unwrap_or(0.0).max(0.0);
-                    let entry = edge_map.entry((u, v)).or_insert((0.0, 0.0, 0));
-                    entry.0 += k;
-                    entry.1 += rl;
-                    entry.2 += 1;
+                    let ek = topo
+                        .edge_kind
+                        .and_then(|kinds| kinds.get(e).copied())
+                        .unwrap_or(GEODE_EDGE_ELASTIC);
+                    raw_edges.push(((u, v), k, rl, ek));
                 }
             }
         }
+        // Stable sort on (u, v) preserves insertion order of equal keys for bitwise-identical sums.
+        raw_edges.sort_by_key(|x| x.0);
 
-        let mut edges = Vec::with_capacity(edge_map.len());
-        for ((u, v), (k_sum, rl_sum, cnt)) in edge_map {
-            let inv_c = 1.0 / (cnt.max(1) as f32);
+        let mut edges = Vec::with_capacity(raw_edges.len() / 2 + 1);
+        let mut idx = 0usize;
+        while idx < raw_edges.len() {
+            let (u, v) = raw_edges[idx].0;
+            let mut k_sum = raw_edges[idx].1;
+            let mut rl_sum = raw_edges[idx].2;
+            let mut ek = raw_edges[idx].3;
+            let mut cnt = 1u32;
+            idx += 1;
+            while idx < raw_edges.len() && raw_edges[idx].0 == (u, v) {
+                k_sum += raw_edges[idx].1;
+                rl_sum += raw_edges[idx].2;
+                ek = ek.max(raw_edges[idx].3);
+                cnt += 1;
+                idx += 1;
+            }
+            let inv_c = 1.0 / (cnt as f32);
             let k = (k_sum * inv_c).max(1e-12);
             let rl = rl_sum * inv_c;
             let bu = (u as usize) * 3;
@@ -259,10 +198,10 @@ impl GeodeSheafGraph {
                 rest_len: rl,
                 edge_dir: e_hat,
                 strain: strain.clamp(-5.0, 5.0),
-                edge_kind: 0,
+                edge_kind: ek,
             });
             let k_par = k;
-            let k_perp = 0.05 * k;
+            let k_perp = transverse_ratio * k;
             let dk = k_par - k_perp;
             let block = [
                 k_perp + dk * e_hat[0] * e_hat[0],
@@ -275,10 +214,10 @@ impl GeodeSheafGraph {
                 dk * e_hat[2] * e_hat[1],
                 k_perp + dk * e_hat[2] * e_hat[2],
             ];
-            for idx in [u as usize, v as usize] {
-                if free_mask[idx] {
+            for node_idx in [u as usize, v as usize] {
+                if free_mask[node_idx] {
                     for c in 0..9 {
-                        d_stiff[idx][c] += block[c];
+                        d_stiff[node_idx][c] += block[c];
                     }
                 }
             }
@@ -315,7 +254,7 @@ impl GeodeSheafGraph {
 
         Self {
             num_nodes: n,
-            fiber_kind: vec![0u8; n],
+            fiber_kind,
             free_mask,
             d_phys,
             d_mass: Some(d_mass),
@@ -398,7 +337,8 @@ fn strength_of_connection_aggregate(
         if u == v || u >= num_nodes || v >= num_nodes || !(free_mask[u] && free_mask[v]) {
             continue;
         }
-        if matches!(fiber_kind[u], 2 | 3) != matches!(fiber_kind[v], 2 | 3) {
+        // Keep every coarse aggregate stalk-pure (never mix deformable, rigid lin/ang, or rod).
+        if fiber_kind[u] != fiber_kind[v] {
             continue;
         }
         let du = (d_phys[u][0] + d_phys[u][4] + d_phys[u][8]).max(1e-12);
@@ -529,14 +469,15 @@ pub fn build_geode_amg_hierarchy(
             .map(|i| mat3_mul(&dc_inv[f2c[i] as usize], &prev.d_sqrt[i]))
             .collect();
 
-        struct CoarseEdgeAcc {
-            ks: f32,
-            ls: f32,
-            dir: [f32; 3],
-            strain: f32,
+        struct InterEdge {
+            key: (u32, u32),
+            stiffness: f32,
+            weighted_len: f32,
+            weighted_dir: [f32; 3],
+            weighted_strain: f32,
             kind: u8,
         }
-        let mut cmap: BTreeMap<(u32, u32), CoarseEdgeAcc> = BTreeMap::new();
+        let mut inter: Vec<InterEdge> = Vec::with_capacity(prev.edges.len());
         for e in &prev.edges {
             let (cs, cd) = (f2c[e.src as usize], f2c[e.dst as usize]);
             if cs == cd {
@@ -548,37 +489,53 @@ pub fn build_geode_amg_hierarchy(
                 (cd, cs, -1.0f32)
             };
             let k = e.stiffness;
-            let entry = cmap.entry((u, v)).or_insert(CoarseEdgeAcc {
-                ks: 0.0,
-                ls: 0.0,
-                dir: [0.0; 3],
-                strain: 0.0,
+            inter.push(InterEdge {
+                key: (u, v),
+                stiffness: k,
+                weighted_len: k * e.rest_len,
+                weighted_dir: [
+                    k * sign * e.edge_dir[0],
+                    k * sign * e.edge_dir[1],
+                    k * sign * e.edge_dir[2],
+                ],
+                weighted_strain: k * e.strain,
                 kind: e.edge_kind,
             });
-            entry.ks += k;
-            entry.ls += k * e.rest_len;
-            entry.dir[0] += k * sign * e.edge_dir[0];
-            entry.dir[1] += k * sign * e.edge_dir[1];
-            entry.dir[2] += k * sign * e.edge_dir[2];
-            entry.strain += k * e.strain;
-            entry.kind = e.edge_kind;
         }
-        let coarse_edges: Vec<GeodeSheafEdge> = cmap
-            .into_iter()
-            .map(|((u, v), acc)| {
-                let wn = acc.ks.max(1e-12);
-                let (dir_u, _) = safe_unit3(acc.dir, 1e-8);
-                GeodeSheafEdge {
-                    src: u,
-                    dst: v,
-                    stiffness: acc.ks,
-                    rest_len: acc.ls / wn,
-                    edge_dir: dir_u,
-                    strain: acc.strain / wn,
-                    edge_kind: acc.kind,
-                }
-            })
-            .collect();
+        inter.sort_by_key(|x| x.key);
+
+        let mut coarse_edges = Vec::with_capacity(inter.len());
+        let mut i = 0usize;
+        while i < inter.len() {
+            let (u, v) = inter[i].key;
+            let mut ks = inter[i].stiffness;
+            let mut ls = inter[i].weighted_len;
+            let mut dir = inter[i].weighted_dir;
+            let mut strain = inter[i].weighted_strain;
+            let mut kind = inter[i].kind;
+            i += 1;
+            while i < inter.len() && inter[i].key == (u, v) {
+                ks += inter[i].stiffness;
+                ls += inter[i].weighted_len;
+                dir[0] += inter[i].weighted_dir[0];
+                dir[1] += inter[i].weighted_dir[1];
+                dir[2] += inter[i].weighted_dir[2];
+                strain += inter[i].weighted_strain;
+                kind = kind.max(inter[i].kind);
+                i += 1;
+            }
+            let wn = ks.max(1e-12);
+            let (dir_u, _) = safe_unit3(dir, 1e-8);
+            coarse_edges.push(GeodeSheafEdge {
+                src: u,
+                dst: v,
+                stiffness: ks,
+                rest_len: ls / wn,
+                edge_dir: dir_u,
+                strain: strain / wn,
+                edge_kind: kind,
+            });
+        }
 
         levels.push(GeodeAmgLevel {
             num_nodes: n_coarse,

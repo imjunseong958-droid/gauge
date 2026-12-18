@@ -1058,7 +1058,8 @@ module crates/compute/kerf-raster/src/pyramid.rs pub
 module crates/compute/kerf-raster/src/transfer.rs pub
 module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
-module crates/compute/kerf-sim/src/arena.rs pub lines=837
+module crates/compute/kerf-sim/src/arena/geode.rs
+module crates/compute/kerf-sim/src/arena/mod.rs pub lines=837
 module crates/compute/kerf-sim/src/articulation/hydroelastic.rs
 module crates/compute/kerf-sim/src/articulation/kkt.rs
 module crates/compute/kerf-sim/src/articulation/mod.rs pub lines=930

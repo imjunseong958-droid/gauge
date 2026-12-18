@@ -214,6 +214,10 @@ impl<'a> CoupledElasticEquilibrium<'a> {
                 col_idx,
                 edge_rest_len,
                 edge_stiffness,
+                edge_kind: Vec::new(),
+                // Linear quadratic edge springs 0.5 * k_edge * ||(q_u - q_v) - (X_u - X_v)||^2
+                // have exact isotropic stiffness k_edge * I_3.
+                transverse_stiffness_ratio: 1.0,
             }
         };
         Self {
@@ -661,6 +665,7 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                         delta_history: &[],
                         proposed_delta_history: &[],
                         diag_hessian: h_f32.as_deref(),
+                        fiber_kind: inner_energy.fiber_kinds(),
                     };
                     slot.build_spd_operator(&inp).ok()
                 });

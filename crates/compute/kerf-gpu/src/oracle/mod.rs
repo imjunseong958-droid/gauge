@@ -14,7 +14,8 @@ use std::collections::VecDeque;
 
 mod geode;
 mod opgraph;
-pub use geode::run_geode_step_cpu;
+pub(crate) use geode::GeodeGpuScratch;
+pub use geode::{run_geode_spd_operator_cpu, run_geode_step_cpu};
 pub use opgraph::run_opgraph_cpu;
 
 pub(crate) const ORACLE_EMBEDDED_WGSL: &str = include_str!("../oracle_embedded.wgsl");
@@ -124,7 +125,8 @@ pub struct GpuCapsuleHandle {
     pub model_id: String,
     pub slab_bytes: u64,
     pub(crate) weight_buffer: wgpu::Buffer,
-    pub(crate) f32_offsets: HashMap<String, u32>,
+    pub(crate) geode_slot: Option<Arc<kerf_oracle::CapsuleGeodeSlot>>,
+    pub(crate) geode_offsets_buffer: Option<wgpu::Buffer>,
 }
 
 /// SHA-256 content-addressed VRAM cache for `.kmdl` weight slabs with LRU budget eviction.
@@ -205,12 +207,22 @@ impl DeviceWeightCache {
             contents: &upload_bytes,
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let (geode_slot, geode_offsets_buffer) =
+            if capsule.manifest.architecture == kerf_oracle::ModelArchitecture::Geode {
+                match geode::build_geode_handle_cache(device, capsule, &f32_offsets) {
+                    Some((slot, off_buf)) => (Some(slot), Some(off_buf)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
         let handle = Arc::new(GpuCapsuleHandle {
             digest_sha256: key,
             model_id: capsule.manifest.model_id.clone(),
             slab_bytes: needed,
             weight_buffer,
-            f32_offsets,
+            geode_slot,
+            geode_offsets_buffer,
         });
         self.entries.insert(key, Arc::clone(&handle));
         self.lru.push_back(key);
@@ -700,6 +712,7 @@ mod tests {
             delta_history: &[],
             proposed_delta_history: &[],
             diag_hessian: None,
+            fiber_kind: None,
         };
         let mut mem_cpu = kerf_oracle::VariationalStepMemory::default();
         let cpu = run_geode_step_cpu(&cap, &input, &mut mem_cpu).expect("geode cpu");
@@ -723,6 +736,136 @@ mod tests {
                         "GPU vs CPU GEODE mismatch: gpu={g} cpu={c}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn geode_gpu_parity_zero_steady_state_allocs_and_spd_operator_across_sizes() {
+        use kerf_oracle::SpdOperator;
+
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.gpu.test_geode_pool",
+            kerf_oracle::GeodeHyper::core(),
+            true,
+            2027,
+        )
+        .expect("build f16 geode capsule");
+        let budget = ComputeBudget::default();
+        let gpu = Gpu::new();
+
+        // Sweep 100v (10x10), 400v (20x20), and 1600v (40x40) meshes.
+        for side in [10usize, 20, 40] {
+            let n = side * side;
+            let rest: Vec<[f64; 3]> = (0..n)
+                .map(|v| [(v % side) as f64 * 0.05, 0.0, (v / side) as f64 * 0.05])
+                .collect();
+            let mut tris = Vec::new();
+            for z in 0..side - 1 {
+                for x in 0..side - 1 {
+                    let v = (z * side + x) as u32;
+                    let up = v + side as u32;
+                    tris.extend([[v, v + 1, up], [v + 1, up + 1, up]]);
+                }
+            }
+            let topo = kerf_oracle::GraphTopologyOwned::from_triangles(n, &tris, &rest, 400.0);
+            let q_tilde: Vec<f32> = rest.iter().flatten().map(|&c| c as f32).collect();
+            let q: Vec<f32> = (0..n * 3)
+                .map(|i| q_tilde[i] + 0.01 * ((i as f32) * 0.37).sin())
+                .collect();
+            let grad: Vec<f32> = (0..n * 3)
+                .map(|i| 4.0 * ((i as f32) * 0.61).cos())
+                .collect();
+            let inv_mass = vec![1.0f32; n * 3];
+            let input = kerf_oracle::VariationalStepInput {
+                q: &q,
+                q_tilde: &q_tilde,
+                inv_mass: &inv_mass,
+                grad: &grad,
+                dt: 1.0 / 60.0,
+                iteration: 1,
+                topology: Some(topo.as_ref()),
+                grad_history: &[],
+                delta_history: &[],
+                proposed_delta_history: &[],
+                diag_hessian: None,
+                fiber_kind: None,
+            };
+
+            let mut mem_cpu_step = kerf_oracle::VariationalStepMemory::default();
+            let cpu_dq = run_geode_step_cpu(&cap, &input, &mut mem_cpu_step).expect("cpu step");
+            let mut mem_cpu_op = kerf_oracle::VariationalStepMemory::default();
+            let cpu_op =
+                run_geode_spd_operator_cpu(&cap, &input, &mut mem_cpu_op).expect("cpu spd op");
+
+            if let Some(gpu) = gpu.as_ref() {
+                // Warmup step on this mesh size (may grow high-water scratch buffers once).
+                let mut mem_gpu_step = kerf_oracle::VariationalStepMemory::default();
+                let gpu_dq = gpu
+                    .run_geode_step(&cap, &budget, &input, &mut mem_gpu_step)
+                    .expect("gpu step");
+                let max_step_err = gpu_dq
+                    .iter()
+                    .zip(&cpu_dq)
+                    .map(|(g, c)| (g - c).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_step_err < 1e-6,
+                    "GEODE step GPU vs CPU parity exceeded 1e-6 on {n}v: {max_step_err:.3e}"
+                );
+
+                // Steady-state calls on same size must perform 0 buffer allocs, 0 bind-group builds,
+                // and 0 weight-cache misses (0 CapsuleGeodeSlot::new calls).
+                let stats_before = gpu.geode_scratch_stats().expect("scratch initialized");
+                let misses_before = gpu
+                    .oracle_weights
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stats()
+                    .2;
+
+                let mut mem_gpu_step2 = kerf_oracle::VariationalStepMemory::default();
+                let gpu_dq2 = gpu
+                    .run_geode_step(&cap, &budget, &input, &mut mem_gpu_step2)
+                    .expect("steady-state gpu step");
+                assert_eq!(gpu_dq, gpu_dq2);
+
+                let mut mem_gpu_op = kerf_oracle::VariationalStepMemory::default();
+                let gpu_op = gpu
+                    .build_geode_spd_operator(&cap, &budget, &input, &mut mem_gpu_op)
+                    .expect("gpu spd op");
+
+                let stats_after = gpu.geode_scratch_stats().expect("scratch present");
+                let misses_after = gpu
+                    .oracle_weights
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .stats()
+                    .2;
+                assert_eq!(
+                    stats_after, stats_before,
+                    "steady-state GEODE GPU steps must allocate 0 buffers and 0 bind groups on {n}v: before={stats_before:?} after={stats_after:?}"
+                );
+                assert_eq!(
+                    misses_after, misses_before,
+                    "steady-state GEODE GPU steps must reuse cached CapsuleGeodeSlot (0 cache misses)"
+                );
+
+                // Verify GPU-built SPD operator matches CPU-built SPD operator to < 1e-6.
+                let x: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.29).sin()).collect();
+                let mut y_cpu = vec![0.0; n * 3];
+                let mut y_gpu = vec![0.0; n * 3];
+                cpu_op.apply_spd(&x, &mut y_cpu).unwrap();
+                gpu_op.apply_spd(&x, &mut y_gpu).unwrap();
+                let max_op_err = y_gpu
+                    .iter()
+                    .zip(&y_cpu)
+                    .map(|(g, c)| (g - c).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(
+                    max_op_err < 1e-6,
+                    "GEODE SPD operator GPU vs CPU parity exceeded 1e-6 on {n}v: {max_op_err:.3e}"
+                );
             }
         }
     }
@@ -789,6 +932,7 @@ mod tests {
             delta_history: &[],
             proposed_delta_history: &[],
             diag_hessian: None,
+            fiber_kind: None,
         };
         let mut mem_cpu = kerf_oracle::VariationalStepMemory::default();
         let mut mem_gpu = kerf_oracle::VariationalStepMemory::default();

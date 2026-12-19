@@ -1,9 +1,11 @@
 # Kerf's icon
 
-`industrial-kerf.svg` is the icon, and the only place it is drawn: a Minkowski
-spacetime light cone sliced by a tilted Lorentz simultaneity hyperplane, coloured
-after a red-crowned crane (sumi ink black, cinnabar red crown, pale feather mist on
-a snow-white tile). Everything else here is made from it by `tools/kerf-icon`:
+`industrial-kerf.svg` is the icon, and the only place it is drawn: the Penrose
+diagram of Minkowski spacetime, all of it folded into one diamond (the mark of a
+keyframe, too), cut along a moving observer's simultaneity slice, coloured as
+lacquerware after a red-crowned crane (the future in vermilion over the past in ink
+black, the black inlaid with gold, on a snow-white tile). Everything else here is
+made from it by `tools/kerf-icon`:
 
 ```sh
 cargo run -p kerf-icon            # writes the files below again

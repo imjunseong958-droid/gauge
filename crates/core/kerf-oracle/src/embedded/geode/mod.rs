@@ -1,4 +1,9 @@
 //! Level-A native GEODE (`ModelArchitecture::Geode`) solver and exact SPD preconditioner.
+//!
+//! **Model-Centric Evolution Policy**: GEODE (`imjunseong958-droid/geode`) is the architectural
+//! source of truth. Never freeze or constrain GEODE to preserve legacy Kerf runtime compatibility;
+//! whenever the model architecture evolves, Kerf (`kerf-oracle`, `kerf-gpu`, `kerf-sim`) adapts
+//! forward to restore and maintain compatibility with the model.
 
 mod operator;
 mod sheaf;

@@ -1,4 +1,10 @@
 //! GEODE 1.x / 2.0 protocol constants, version contract, hyperparameters, and capsule builder.
+//!
+//! **Model-Centric Compatibility Contract**: Everything in this file (feature counts, fiber/edge
+//! grades, `geode_hyper` layout, tensor schema, and `GEODE_MODEL_GENERATION`) follows the upstream
+//! `geode` model — NEVER the reverse. Breaking changes here when GEODE evolves alongside the
+//! physics engine are expected; always update this spec and its downstream `kerf-oracle` /
+//! `kerf-gpu` / `kerf-sim` mirrors forward to match the new model rather than constraining GEODE.
 
 use super::sheaf::GeodeAmgHierarchy;
 use crate::capsule::{EmbeddedSlotKind, ModelArchitecture, ModelCapsule};
@@ -256,6 +262,10 @@ pub fn parse_geode_model_version(version: &str) -> OracleResult<(u32, u32)> {
 }
 
 /// Validate that a GEODE `.kmdl` capsule version is supported (`1.x` legacy or `2.x` GEODE 2.0).
+///
+/// Model-centric policy: when upstream `geode` advances to a new major generation, bump
+/// `GEODE_MODEL_GENERATION` and update Kerf's runtime/WGSL mirrors forward rather than holding
+/// the model back.
 pub fn check_geode_model_version(version: &str) -> OracleResult<(u32, u32)> {
     let (maj, min) = parse_geode_model_version(version)?;
     if maj != 1 && maj != GEODE_MODEL_GENERATION {

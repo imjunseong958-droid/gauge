@@ -5,6 +5,11 @@
 //! reuses a high-water GPU scratch buffer pool & cached `BindGroup` (zero steady-state buffer or
 //! bind-group allocations), and exposes both [`Gpu::run_geode_step`] and
 //! [`Gpu::build_geode_spd_operator`] over one shared 6-pass GPU command submission.
+//!
+//! **Model-Centric Evolution Policy**: This GPU runner and `oracle_embedded.wgsl` track upstream
+//! `geode` architecture changes. When GEODE adds new heads, feature widths, stalk grades, or
+//! passes that break this mirror, adapt this Rust/WGSL code forward to the model — never pin or
+//! restrict GEODE to fit existing GPU kernels.
 
 use super::*;
 use kerf_oracle::{

@@ -282,6 +282,7 @@ pub(crate) struct GalerkinCoarseEdges {
     pub j_dst: Option<Vec<f32>>,
     pub precomputed_w_gal: Option<Vec<f32>>,
     pub k_deg_c_inter64: Vec<f64>,
+    pub d_intra64: Option<Vec<f64>>,
 }
 
 pub(crate) struct CoarsenEdgeCtx<'a> {
@@ -299,8 +300,8 @@ pub(crate) struct CoarsenEdgeCtx<'a> {
     pub use_galerkin_coarse: bool,
 }
 
-/// Coarsen inter-cluster edges and assemble Track 12 Galerkin Steiner edge tensors `W_gal_c`
-/// and exact coarse sheaf diagonal `K_deg_c_inter64` (matching `geode/sheaf.py:1882-2196`).
+/// Coarsen inter-cluster edges and assemble Track 12 Galerkin Steiner edge tensors `W_gal_c`,
+/// exact inter-cluster diagonal `K_deg_c_inter64`, and exact intra-cluster self-energy `D_intra`.
 pub(crate) fn coarsen_edges_galerkin(
     prev: &AmgLevel,
     ctx: &CoarsenEdgeCtx<'_>,
@@ -344,8 +345,10 @@ pub(crate) fn coarsen_edges_galerkin(
     } else {
         None
     };
+    let prev_use_j_all = use_true_sheaf && prev.j_src.is_some() && prev.j_dst.is_some();
 
-    // Collect inter-cluster fine edges
+    // Collect inter-cluster fine edges and accumulate exact intra-cluster Galerkin self-energy
+    // D_intra[c] = sum_{e=(u,v): c(u)=c(v)=c} (J_u B_u - J_v B_v)^T W_e (J_u B_u - J_v B_v).
     struct InterItem {
         u: u32,
         v: u32,
@@ -357,9 +360,65 @@ pub(crate) fn coarsen_edges_galerkin(
     let mut inter: Vec<InterItem> = Vec::new();
     let mut mid_org = [0.0f64; 3];
     let mut mid_cnt = 0usize;
+    let want_intra = use_galerkin_coarse && c_dof == 6 && b_tr64.is_some() && w_gal_src.is_some();
+    let mut d_intra64 = if want_intra {
+        vec![0.0f64; n_c * 36]
+    } else {
+        Vec::new()
+    };
+    let mut has_intra = false;
+    let b_stride_in = d_f * 6;
     for (ei, e) in prev.edges.iter().enumerate() {
         let (cu, cv) = (f2c[e.src as usize], f2c[e.dst as usize]);
         if cu == cv {
+            if want_intra && let (Some(b64), Some(ws)) = (b_tr64, w_gal_src) {
+                let (uf, vf) = (e.src as usize, e.dst as usize);
+                let bu = &b64[uf * b_stride_in..(uf + 1) * b_stride_in];
+                let bv = &b64[vf * b_stride_in..(vf + 1) * b_stride_in];
+                let mut g = [0.0f64; 36]; // d_f x 6
+                if prev_use_j_all {
+                    let js = &prev.j_src.as_deref().unwrap()[ei * dd_f..(ei + 1) * dd_f];
+                    let jd = &prev.j_dst.as_deref().unwrap()[ei * dd_f..(ei + 1) * dd_f];
+                    for r in 0..d_f {
+                        for col in 0..6 {
+                            let mut acc = 0.0f64;
+                            for k in 0..d_f {
+                                acc += f64::from(js[r * d_f + k]) * bu[k * 6 + col]
+                                    - f64::from(jd[r * d_f + k]) * bv[k * 6 + col];
+                            }
+                            g[r * 6 + col] = acc;
+                        }
+                    }
+                } else {
+                    for k in 0..b_stride_in {
+                        g[k] = bu[k] - bv[k];
+                    }
+                }
+                let wf = &ws[ei * dd_f..(ei + 1) * dd_f];
+                let mut wg = [0.0f64; 36]; // d_f x 6
+                for r in 0..d_f {
+                    for col in 0..6 {
+                        let mut acc = 0.0f64;
+                        for k in 0..d_f {
+                            acc += f64::from(wf[r * d_f + k]) * g[k * 6 + col];
+                        }
+                        wg[r * 6 + col] = acc;
+                    }
+                }
+                let dst = &mut d_intra64[cu as usize * 36..(cu as usize + 1) * 36];
+                for r in 0..6 {
+                    for col in 0..6 {
+                        let mut acc = 0.0f64;
+                        for k in 0..d_f {
+                            acc += g[k * 6 + r] * wg[k * 6 + col];
+                        }
+                        dst[r * 6 + col] += acc;
+                        if acc.abs() > 1e-18 {
+                            has_intra = true;
+                        }
+                    }
+                }
+            }
             continue;
         }
         let (u, v, flip) = if cu < cv {
@@ -398,6 +457,7 @@ pub(crate) fn coarsen_edges_galerkin(
             mid64,
         });
     }
+    let d_intra_out = has_intra.then_some(d_intra64);
     if inter.is_empty() {
         return GalerkinCoarseEdges {
             edges: Vec::new(),
@@ -405,6 +465,7 @@ pub(crate) fn coarsen_edges_galerkin(
             j_dst: None,
             precomputed_w_gal: None,
             k_deg_c_inter64,
+            d_intra64: d_intra_out,
         };
     }
     if mid_cnt > 0 {
@@ -496,6 +557,7 @@ pub(crate) fn coarsen_edges_galerkin(
             edge_kind: ek,
             iso_ratio: iso_acc / w,
             edge_aniso: aniso_acc / w,
+            rot_aniso: [1.0, 1.0],
             edge_mid: ce_mid64.map(|m| [m[0] as f32, m[1] as f32, m[2] as f32]),
         });
     }
@@ -515,7 +577,7 @@ pub(crate) fn coarsen_edges_galerkin(
         (None, None)
     };
 
-    let prev_use_j = use_true_sheaf && prev.j_src.is_some() && prev.j_dst.is_some();
+    let prev_use_j = prev_use_j_all;
     let mut precomputed_w_gal = None;
     if use_galerkin_coarse && let Some(ws) = w_gal_src {
         if use_aniso_tensor_sheaf {
@@ -720,5 +782,6 @@ pub(crate) fn coarsen_edges_galerkin(
         j_dst,
         precomputed_w_gal,
         k_deg_c_inter64,
+        d_intra64: d_intra_out,
     }
 }

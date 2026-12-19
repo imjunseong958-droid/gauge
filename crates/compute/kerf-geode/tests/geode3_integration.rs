@@ -1630,3 +1630,339 @@ fn python_geode4_cross_language_parity() {
         "Stage-1 momentum/DAT/GRU parity mismatch: iter0={s1_rel0:.3e}, iter1={s1_rel1:.3e}"
     );
 }
+
+#[test]
+fn geode_native_6dof_steiner_cantilever_beats_block_jacobi() {
+    use kerf_geom::lie::{Quat, Se3};
+    use kerf_model::time::FLICKS_PER_SECOND;
+    use kerf_sim::fracture::{FracturePiece, FractureSimConfig, FractureWorld, GlueBond};
+
+    let n = 48usize;
+    let (side, density) = (0.2, 2400.0);
+    let mass = density * side * side * side;
+    let inv_inertia = 6.0 / (mass * side * side);
+    let half = side / 2.0;
+    let pieces: Vec<FracturePiece> = (0..n)
+        .map(|k| FracturePiece {
+            piece_id: k as i64,
+            pose: Se3::from_translation([k as f64 * side, 50.0, 0.0]),
+            vel: [0.0; 3],
+            omega: [0.0; 3],
+            mass,
+            inv_mass: if k == 0 { 0.0 } else { 1.0 / mass },
+            inv_inertia_local: [if k == 0 { 0.0 } else { inv_inertia }; 3],
+            bounding_radius: side,
+            local_vertices: vec![[-half; 3], [half; 3]],
+        })
+        .collect();
+    let mut cfg = FractureSimConfig {
+        density,
+        ..Default::default()
+    };
+    let area = side * side;
+    let hanging = (n - 1) as f64;
+    let shear = hanging * mass * -cfg.gravity[1];
+    let moment = shear * hanging * half;
+    let radius = (area / std::f64::consts::PI).sqrt();
+    let stress = shear / area + 4.0 * moment / (area * radius);
+    let dt = DEFAULT_STEP_FLICKS as f64 / FLICKS_PER_SECOND as f64;
+    cfg.glue_strength = 2.0 * stress * dt;
+    let bonds: Vec<GlueBond> = (1..n)
+        .map(|k| GlueBond {
+            body_a: k - 1,
+            body_b: k,
+            piece_a: k as i64 - 1,
+            piece_b: k as i64,
+            local_anchor_a: [half, 0.0, 0.0],
+            local_anchor_b: [-half, 0.0, 0.0],
+            rest_rel_rot: Quat::IDENTITY,
+            contact_area: area,
+            break_impulse: cfg.glue_strength * area,
+            intact: true,
+        })
+        .collect();
+
+    let mut w_bj = FractureWorld::from_parts(cfg, pieces.clone(), bonds.clone());
+    let mut w_geo = FractureWorld::from_parts(cfg, pieces, bonds);
+    let rep_bj = w_bj.solve_static_equilibrium();
+
+    let cap = build_geode_capsule("kerf.geode.core", GeodeConfig::core(), true, 42).unwrap();
+    let rt = GeodeRuntime::from_capsule(Arc::new(cap)).unwrap();
+    let builder = |g: &PhysicsGraph, f: &[[f32; 3]]| -> Option<Box<dyn SpdOperator>> {
+        Some(Box::new(rt.build_operator_from_graph(g, f, None)))
+    };
+    let rep_geo = w_geo.solve_static_equilibrium_with_preconditioner(Some(&builder));
+
+    assert_eq!(rep_bj.unresolved_clusters, 0);
+    assert_eq!(
+        rep_geo.unresolved_clusters, 0,
+        "GEODE 6-DOF cantilever must resolve cleanly"
+    );
+    assert!(
+        rep_geo.pcg_iterations < rep_bj.pcg_iterations,
+        "GEODE ({} iters) must beat 6x6 Block-Jacobi ({} iters) on 48-shard cantilever",
+        rep_geo.pcg_iterations,
+        rep_bj.pcg_iterations,
+    );
+    assert!(
+        (rep_geo.max_stress_ratio - rep_bj.max_stress_ratio).abs() < 1e-6,
+        "Stress parity mismatch: bj={}, geo={}",
+        rep_bj.max_stress_ratio,
+        rep_geo.max_stress_ratio,
+    );
+}
+
+#[test]
+fn geode_stiff_cloth_adjoint_pcg_beats_cg_by_over_3x() {
+    use kerf_sim::accel::{
+        solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, AdjointConfig,
+    };
+
+    let grid_n = 8usize;
+    let mut pos = Vec::new();
+    let mut tris = Vec::new();
+    let step = 0.6 / (grid_n as f64);
+    let vpl = (grid_n + 1) * (grid_n + 1);
+    for (layer, y0) in [0.028f64, 0.062f64].into_iter().enumerate() {
+        let base = (layer * vpl) as u32;
+        for iz in 0..=grid_n {
+            for ix in 0..=grid_n {
+                pos.push([ix as f64 * step, y0, iz as f64 * step]);
+            }
+        }
+        let stride = (grid_n + 1) as u32;
+        for iz in 0..grid_n as u32 {
+            for ix in 0..grid_n as u32 {
+                let a = base + iz * stride + ix;
+                tris.push([a, a + 1, a + stride]);
+                tris.push([a + 1, a + stride + 1, a + stride]);
+            }
+        }
+    }
+    let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+    spec.stretch_stiffness = 1.0e5;
+    spec.bending_stiffness = 0.0;
+    spec.pinned[0] = true;
+    spec.pinned[grid_n] = true;
+    let state = spec.initial_state();
+    let (vstate, energy) = build_surface_ipc_problem(
+        &spec,
+        &state,
+        spec.dt_seconds(),
+        vec![IpcObstacle::Plane {
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        }],
+        IpcConfig::default(),
+    )
+    .unwrap();
+    let d = vstate.q.len();
+    let dloss_dq: Vec<f64> = (0..d)
+        .map(|i| {
+            if vstate.inv_mass[i] > 0.0 {
+                ((i as f64) * 0.37).sin()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let adj_cfg = AdjointConfig {
+        max_cg_iters: 200,
+        cg_tol: 1e-6,
+        ..AdjointConfig::default()
+    };
+    let adj_cg = solve_implicit_adjoint(
+        &vstate.inv_mass,
+        &energy,
+        &vstate.q,
+        &dloss_dq,
+        std::slice::from_ref(&dloss_dq),
+        &adj_cfg,
+    )
+    .unwrap();
+
+    let cap = build_geode_capsule("kerf.geode.core", GeodeConfig::core(), true, 42).unwrap();
+    let rt = GeodeRuntime::from_capsule(Arc::new(cap)).unwrap();
+    let q_f32: Vec<f32> = vstate.q.iter().map(|&v| v as f32).collect();
+    let qt_f32: Vec<f32> = vstate.q_tilde.iter().map(|&v| v as f32).collect();
+    let im_f32: Vec<f32> = vstate.inv_mass.iter().map(|&v| v as f32).collect();
+    let g_f32: Vec<f32> = dloss_dq.iter().map(|&v| v as f32).collect();
+    let h_f32: Option<Vec<f32>> = energy
+        .diagonal_hessian(&vstate.q)
+        .map(|hv| hv.into_iter().map(|v| v as f32).collect());
+    let mut mem = VariationalStepMemory::default();
+    let op = rt
+        .build_mesh_preconditioner(
+            &MeshStepProblem {
+                q: &q_f32,
+                q_tilde: &qt_f32,
+                inv_mass: &im_f32,
+                grad: &g_f32,
+                dt: vstate.dt as f32,
+                iteration: 0,
+                topology: energy.graph_topology(),
+                grad_history: &[],
+                delta_history: &[],
+                proposed_delta_history: &[],
+                diag_hessian: h_f32.as_deref(),
+                node_kind: energy.node_kinds(),
+            },
+            &mut mem,
+        )
+        .unwrap()
+        .unwrap();
+    let adj_pcg = solve_implicit_adjoint_preconditioned(
+        &vstate.inv_mass,
+        &energy,
+        &vstate.q,
+        &dloss_dq,
+        std::slice::from_ref(&dloss_dq),
+        &adj_cfg,
+        Some(op.as_ref()),
+    )
+    .unwrap();
+    assert!(adj_pcg.converged);
+    assert!(
+        adj_pcg.cg_iters * 3 <= adj_cg.cg_iters,
+        "Expected >= 3x iteration reduction on stiff cloth: CG={} vs GEODE={}",
+        adj_cg.cg_iters,
+        adj_pcg.cg_iters,
+    );
+    let g_rel = (adj_pcg.param_grad[0] - adj_cg.param_grad[0]).abs()
+        / adj_cg.param_grad[0].abs().max(1e-12);
+    assert!(g_rel < 1e-6, "Adjoint gradient mismatch: {g_rel:.2e}");
+}
+
+#[test]
+fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection() {
+    use kerf_geom::lie::Quat;
+    use kerf_sim::arena::WorldArena;
+    use kerf_sim::coupling::CoupledMultiphysicsWorld;
+    use kerf_sim::{CosseratRod, CosseratRodConfig, RigidBody};
+
+    let cap = build_geode_capsule("kerf.geode.core", GeodeConfig::core(), true, 42).unwrap();
+    let rt = GeodeRuntime::from_capsule(Arc::new(cap)).unwrap();
+
+    // 1. WorldArena must populate d_rigid6 alongside rigid_pairs so Track 7A 6-DOF fusion activates.
+    let mut coupled = CoupledMultiphysicsWorld::default();
+    for b in 0..4usize {
+        let mut rb =
+            RigidBody::dynamic_box([b as f64 * 0.4, 0.5, 0.0], [0.0; 3], [0.2, 0.15, 0.1], 2.0);
+        rb.pose.rot = Quat::from_axis_angle([0.3, 0.8, 0.5], b as f64 * 0.4).normalized();
+        coupled.rigid_bodies.push(rb);
+    }
+    let mut arena = WorldArena::new();
+    arena.sync_from_coupled(&coupled, 1.0 / 60.0, 1, 1.0 / 60.0);
+    let (graph, _) = arena.to_geode_sheaf_graph(&[]);
+    assert_eq!(graph.rigid_pairs.as_ref().map(Vec::len), Some(4));
+    assert_eq!(graph.d_rigid6.as_ref().map(Vec::len), Some(4));
+    let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
+    let op = rt.build_operator_from_graph(&graph, &g_zero, None);
+    let dof = graph.num_nodes * 3;
+    let u: Vec<f64> = (0..dof).map(|i| ((i as f64) * 0.31).sin()).collect();
+    let v: Vec<f64> = (0..dof).map(|i| ((i as f64) * 0.53).cos()).collect();
+    let (mut pu, mut pv) = (vec![0.0; dof], vec![0.0; dof]);
+    op.apply_spd(&u, &mut pu).unwrap();
+    op.apply_spd(&v, &mut pv).unwrap();
+    let u_pv: f64 = u.iter().zip(&pv).map(|(a, b)| a * b).sum();
+    let v_pu: f64 = v.iter().zip(&pu).map(|(a, b)| a * b).sum();
+    let sym_err = (u_pv - v_pu).abs() / u_pv.abs().max(v_pu.abs()).max(1e-12);
+    assert!(
+        sym_err < 1e-6,
+        "WorldArena fused operator symmetry error: {sym_err:.2e}"
+    );
+
+    // 2. CosseratRod::to_physics_graph must preserve exact O(3) improper reflection parity:
+    // polar nodes transform by R = diag(-1, 1, 1), axial CosseratRod nodes transform by det(R) R = -R.
+    let mut rod = CosseratRod::straight(
+        [0.0, 0.5, 0.0],
+        [0.8, 0.9, 0.2],
+        6,
+        CosseratRodConfig::default(),
+    );
+    rod.pin_node(0, None);
+    rod.pin_orientation(0, None);
+    let pred_p = rod.positions.clone();
+    let pred_r = rod.orientations.clone();
+    let (g1, f1) = rod.to_physics_graph(1.0 / 120.0, &pred_p, &pred_r);
+    // Reflect graph under improper reflection R = diag(-1, 1, 1) (det(R) = -1):
+    let r_diag = [-1.0f32, 1.0, 1.0];
+    let mut g2 = g1.clone();
+    for m in &mut g2.d_phys {
+        for r in 0..3 {
+            for c in 0..3 {
+                m[r * 3 + c] *= r_diag[r] * r_diag[c];
+            }
+        }
+    }
+    if let Some(de) = g2.d_ext.as_mut() {
+        for m in de {
+            for r in 0..3 {
+                for c in 0..3 {
+                    m[r * 3 + c] *= r_diag[r] * r_diag[c];
+                }
+            }
+        }
+    }
+    if let Some(pos) = g2.node_pos.as_mut() {
+        for p in pos {
+            p[0] = -p[0];
+        }
+    }
+    for e in &mut g2.edges {
+        e.edge_dir[0] = -e.edge_dir[0];
+    }
+    let f2: Vec<[f32; 3]> = f1
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let parity = if g1.node_kind[i] == PhysicsNodeKind::CosseratRod {
+                -1.0f32
+            } else {
+                1.0f32
+            };
+            [parity * (-f[0]), parity * f[1], parity * f[2]]
+        })
+        .collect();
+    let op1 = rt.build_operator_from_graph(&g1, &f1, None);
+    let op2 = rt.build_operator_from_graph(&g2, &f2, None);
+    let n = g1.num_nodes;
+    let x1: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.43).sin()).collect();
+    let mut x2 = vec![0.0; n * 3];
+    for i in 0..n {
+        let parity = if g1.node_kind[i] == PhysicsNodeKind::CosseratRod {
+            -1.0
+        } else {
+            1.0
+        };
+        x2[i * 3] = parity * (-x1[i * 3]);
+        x2[i * 3 + 1] = parity * x1[i * 3 + 1];
+        x2[i * 3 + 2] = parity * x1[i * 3 + 2];
+    }
+    let (mut y1, mut y2) = (vec![0.0; n * 3], vec![0.0; n * 3]);
+    op1.apply_spd(&x1, &mut y1).unwrap();
+    op2.apply_spd(&x2, &mut y2).unwrap();
+    let (mut err2, mut norm2) = (0.0f64, 0.0f64);
+    for i in 0..n {
+        let parity = if g1.node_kind[i] == PhysicsNodeKind::CosseratRod {
+            -1.0
+        } else {
+            1.0
+        };
+        let exp = [
+            parity * (-y1[i * 3]),
+            parity * y1[i * 3 + 1],
+            parity * y1[i * 3 + 2],
+        ];
+        for a in 0..3 {
+            let d = exp[a] - y2[i * 3 + a];
+            err2 += d * d;
+            norm2 += exp[a] * exp[a];
+        }
+    }
+    let eq_err = (err2 / norm2.max(1e-24)).sqrt();
+    assert!(
+        eq_err < 1e-5,
+        "CosseratRod improper O(3) reflection equivariance violated: eq_err={eq_err:.2e}"
+    );
+}

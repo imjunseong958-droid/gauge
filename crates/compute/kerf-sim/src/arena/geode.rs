@@ -627,9 +627,7 @@ impl WorldArena {
         }
 
         let mut graph = finalize_sheaf_graph(node_kind, free_mask, d_mass, node_pos, raw_edges);
-        if !rigid_pairs.is_empty() {
-            graph.rigid_pairs = Some(rigid_pairs);
-        }
+        attach_rigid_pairs_6dof(&mut graph, rigid_pairs);
         (
             graph,
             WorldArenaActiveGeodeMap {
@@ -857,9 +855,7 @@ impl WorldArena {
         );
 
         let mut graph = finalize_sheaf_graph(node_kind, free_mask, d_mass, node_pos, raw_edges);
-        if !rigid_pairs.is_empty() {
-            graph.rigid_pairs = Some(rigid_pairs);
-        }
+        attach_rigid_pairs_6dof(&mut graph, rigid_pairs);
         let map = WorldArenaGeodeMap {
             body_lin_node,
             body_ang_node,
@@ -867,6 +863,28 @@ impl WorldArena {
         };
         (graph, map)
     }
+}
+
+fn attach_rigid_pairs_6dof(graph: &mut PhysicsGraph, rigid_pairs: Vec<[u32; 2]>) {
+    if rigid_pairs.is_empty() {
+        return;
+    }
+    let d_rigid6: Vec<[f32; 36]> = rigid_pairs
+        .iter()
+        .map(|&[li, ai]| {
+            let (dl, da) = (graph.d_phys[li as usize], graph.d_phys[ai as usize]);
+            let mut blk = [0.0f32; 36];
+            for r in 0..3 {
+                for c in 0..3 {
+                    blk[r * 6 + c] = dl[r * 3 + c];
+                    blk[(r + 3) * 6 + (c + 3)] = da[r * 3 + c];
+                }
+            }
+            blk
+        })
+        .collect();
+    graph.rigid_pairs = Some(rigid_pairs);
+    graph.d_rigid6 = Some(d_rigid6);
 }
 
 #[cfg(test)]

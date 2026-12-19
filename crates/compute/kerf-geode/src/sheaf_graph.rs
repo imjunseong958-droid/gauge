@@ -2,13 +2,13 @@
 
 use crate::generated::{
     GEODE_EDGE_CONTACT, GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_SCALAR_FLUX,
-    GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_6DOF, GEODE_FIBER_SCALAR_FIELD,
+    GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_6DOF,
+    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_SCALAR_FIELD,
 };
 use crate::math::{
     anderson_duffin_parallel_sum_d, dot3, mat3_eye, mat_d_mul_into, reconstruct_sym_f64,
     safe_unit3, sym_jacobi, sym_psd_spectral_radius_bound_d, sym_psd_sqrt_d,
 };
-use crate::sheaf_gauge::build_level0_6dof_gauge_maps;
 use crate::sheaf_rg::AmgLevel;
 use kerf_sim::accel::{MeshStepProblem, PhysicsGraph};
 
@@ -24,11 +24,13 @@ pub(crate) struct InternalEdge {
     pub edge_kind: u8,
     pub iso_ratio: f32,
     pub edge_aniso: f32,
+    /// Optional `[k_tors / k_rot, k_bend / k_rot]` rotational anisotropy ratios (`[1.0, 1.0]` = isotropic).
+    pub rot_aniso: [f32; 2],
     pub edge_mid: Option<[f32; 3]>,
 }
 
 /// Exact Steiner-congruent pack/unpack map $E = \operatorname{diag}(I_3, r_{\text{gyr}}^{-1} I_3)$
-/// embedding split 3-DOF rigid graphs into native 6-DOF $SE(3)$ gauge space.
+/// embedding split 3-DOF rigid graphs or native 6-DOF physical graphs into dimensionless 6-DOF $SE(3)$ gauge space.
 #[derive(Clone, Debug)]
 pub(crate) struct SheafGaugeMap {
     pub num_ext_nodes: usize,
@@ -38,6 +40,7 @@ pub(crate) struct SheafGaugeMap {
     pub ext_fiber_kind: Vec<u8>,
     pub ext_free_mask: Vec<bool>,
     pub ext_ang_scale: Vec<f32>,
+    pub is_native_6dof: bool,
 }
 
 impl SheafGaugeMap {
@@ -218,13 +221,14 @@ impl InternalGraph {
                 edge_kind: ek,
                 iso_ratio,
                 edge_aniso: (1.0 - iso_ratio).clamp(0.0, 1.0),
+                rot_aniso: [1.0, 1.0],
                 edge_mid: Some([
                     0.5 * (problem.q[bu] + problem.q[bv]),
                     0.5 * (problem.q[bu + 1] + problem.q[bv + 1]),
                     0.5 * (problem.q[bu + 2] + problem.q[bv + 2]),
                 ]),
             });
-            let (k_perp, dk) = (transverse_ratio * k, k * (1.0 - transverse_ratio));
+            let (k_perp, dk) = (iso_ratio * k, k * (1.0 - iso_ratio));
             let block = [
                 k_perp + dk * e_hat[0] * e_hat[0],
                 dk * e_hat[0] * e_hat[1],
@@ -309,24 +313,37 @@ impl InternalGraph {
         }
     }
 
-    pub fn from_physics_graph(graph: &PhysicsGraph, use_true_sheaf: bool) -> Self {
+    pub fn from_physics_graph(graph: &PhysicsGraph, _use_true_sheaf: bool) -> Self {
         let n = graph.num_nodes;
         let fiber_kind: Vec<u8> = graph.node_kind.iter().map(|k| k.as_u8()).collect();
         let edges: Vec<InternalEdge> = graph
             .edges
             .iter()
-            .map(|e| InternalEdge {
-                src: e.src,
-                dst: e.dst,
-                stiffness: e.stiffness,
-                stiffness_rot: e.stiffness_rot,
-                rest_len: e.rest_len,
-                edge_dir: e.edge_dir,
-                strain: e.strain,
-                edge_kind: e.kind.as_u8(),
-                iso_ratio: e.iso_ratio,
-                edge_aniso: (1.0 - e.aniso[0]).clamp(0.0, 1.0),
-                edge_mid: e.midpoint,
+            .map(|e| {
+                let rot_aniso = if e.stiffness_rot > 0.0
+                    && e.aniso[1].is_finite()
+                    && e.aniso[2].is_finite()
+                    && e.aniso[1] > 0.0
+                    && e.aniso[2] > 0.0
+                {
+                    [e.aniso[1].clamp(0.05, 4.0), e.aniso[2].clamp(0.05, 4.0)]
+                } else {
+                    [1.0, 1.0]
+                };
+                InternalEdge {
+                    src: e.src,
+                    dst: e.dst,
+                    stiffness: e.stiffness,
+                    stiffness_rot: e.stiffness_rot,
+                    rest_len: e.rest_len,
+                    edge_dir: e.edge_dir,
+                    strain: e.strain,
+                    edge_kind: e.kind.as_u8(),
+                    iso_ratio: e.iso_ratio,
+                    edge_aniso: (1.0 - e.aniso[0]).clamp(0.0, 1.0),
+                    rot_aniso,
+                    edge_mid: e.midpoint,
+                }
             })
             .collect();
 
@@ -350,24 +367,6 @@ impl InternalGraph {
                     }
                 }
             }
-            let mut node_rad = vec![0.0f32; n];
-            for i in 0..n {
-                if fiber_kind[i] == GEODE_FIBER_RIGID_6DOF {
-                    let b = &d_phys[i * 36..(i + 1) * 36];
-                    let tr_lin = (b[0] + b[7] + b[14]).max(1e-12);
-                    let tr_ang = (b[21] + b[28] + b[35]).max(0.0);
-                    node_rad[i] = (tr_ang / tr_lin).max(1e-10).sqrt();
-                }
-            }
-            let (j_src, j_dst) = if use_true_sheaf
-                && let Some(pos) = graph.node_pos.as_deref()
-                && !edges.is_empty()
-            {
-                let (js, jd) = build_level0_6dof_gauge_maps(&edges, pos, &node_rad, &fiber_kind);
-                (Some(js), Some(jd))
-            } else {
-                (None, None)
-            };
             let d_ext_6 = graph.d_ext.as_ref().filter(|de| de.len() == n).map(|de| {
                 let mut out = vec![0.0f32; n * 36];
                 for (i, blk) in de.iter().enumerate() {
@@ -380,6 +379,8 @@ impl InternalGraph {
                 }
                 out
             });
+            // Native 6-DOF Steiner congruence scaling E = diag(I_3, r_gyr^{-1} I_3) and Level-0
+            // SE(3) restriction maps (j_src, j_dst) are applied uniformly in `fuse_rigid_pairs_to_6dof_gauge`.
             return Self {
                 num_nodes: n,
                 dof_dim: 6,
@@ -391,12 +392,12 @@ impl InternalGraph {
                 d_ext: d_ext_6,
                 stiff_ratio: graph.stiff_ratio.clone(),
                 edges,
-                j_src,
-                j_dst,
+                j_src: None,
+                j_dst: None,
                 rigid_pairs: None,
                 d_rigid6: None,
                 node_pos: graph.node_pos.clone(),
-                node_radius: Some(node_rad),
+                node_radius: None,
                 nullspace_zero_mean: graph.nullspace_zero_mean.clone(),
                 external_6dof: true,
             };
@@ -545,9 +546,10 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             && e.edge_kind != GEODE_EDGE_SCALAR_FLUX
             && e.edge_kind != GEODE_EDGE_FSI_COUPLE;
         let w_raw = &mut w_raw_all[ei * dd..(ei + 1) * dd];
+        let mut eh = [0.0f32; 3];
         if has_dir {
             let inv_n = e_nsq.max(1e-12).sqrt().recip();
-            let eh = [
+            eh = [
                 e.edge_dir[0] * inv_n,
                 e.edge_dir[1] * inv_n,
                 e.edge_dir[2] * inv_n,
@@ -564,8 +566,20 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             }
         }
         if d == 6 {
-            for a in 3..6 {
-                w_raw[a * 6 + a] = k_e;
+            let [r_tors, r_bend] = e.rot_aniso;
+            let iso_rot = (r_tors - r_bend).abs() < 1e-4 && (r_bend - 1.0).abs() < 1e-4;
+            if has_dir && !iso_rot {
+                let (kb, dr) = (k_e * r_bend, k_e * (r_tors - r_bend));
+                for r in 0..3 {
+                    for c in 0..3 {
+                        w_raw[(r + 3) * 6 + (c + 3)] =
+                            dr * eh[r] * eh[c] + if r == c { kb } else { 0.0 };
+                    }
+                }
+            } else {
+                for a in 3..6 {
+                    w_raw[a * 6 + a] = k_e * r_bend;
+                }
             }
         }
 
@@ -598,7 +612,9 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
                     c_bar[r * d + c] = 0.5 * (s + st);
                 }
             }
-            let is_iso_eye = !has_dir || iso >= 0.999;
+            let rot_is_eye = d == 3
+                || ((e.rot_aniso[0] - 1.0).abs() < 1e-4 && (e.rot_aniso[1] - 1.0).abs() < 1e-4);
+            let is_iso_eye = (!has_dir || iso >= 0.999) && rot_is_eye;
             let res =
                 anderson_duffin_parallel_sum_d(w_raw, &c_bar[..dd], d, 1e-12, is_iso_eye, k_e);
             wt.copy_from_slice(&res[..dd]);
@@ -625,6 +641,7 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
         }
     }
 
+    let has_nodal_metric = level.d_mass.is_some() || level.d_ext.is_some();
     let mut rho_v = vec![0.0f32; n];
     let (mut tmp, mut dkd, mut gq) = ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
     for v in 0..n {
@@ -637,10 +654,17 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
         mat_d_mul_into(qi, &tmp[..dd], d, &mut gq[..dd]);
         let mut rv = sym_psd_spectral_radius_bound_d(&gq[..dd], d);
 
-        if !is_gal {
+        if !is_gal && has_nodal_metric {
             let phi_blk = &level.phi_blocks[v * dd..(v + 1) * dd];
             let mut phi_is = [0.0f32; 36];
-            if d == 3 {
+            if crate::math::is_diag_f32(phi_blk, d) {
+                for k in 0..d {
+                    let v_k = f64::from(phi_blk[k * d + k]);
+                    if v_k > 1e-3 {
+                        phi_is[k * d + k] = (1.0 / v_k.sqrt()) as f32;
+                    }
+                }
+            } else if d == 3 {
                 let (eigs, q) = sym_jacobi::<3>(phi_blk);
                 let mut ev = [0.0f64; 3];
                 for k in 0..3 {
@@ -726,4 +750,52 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
     level.edge_w_sqrt_hat = w_sqrt_hat;
     level.edge_k_eff_ratio = k_eff_ratio;
     level.edge_k_norm = k_norm;
+}
+
+/// Near-Nullspace Fiber Selection: keep pure scalar fields and 2-level Kronecker-isotropic 3-DOF
+/// Laplacians in 3-DOF coarse space, while lifting anisotropic/shell/rotational/3+-level graphs to 6-DOF.
+pub(crate) fn level_needs_6dof_coarse(lvl: &AmgLevel) -> bool {
+    let all_scalar = lvl
+        .fiber_kind
+        .iter()
+        .all(|&fk| fk == GEODE_FIBER_SCALAR_FIELD);
+    if all_scalar {
+        return false;
+    }
+    if lvl.free_mask.iter().filter(|&&f| f).count() > 200 {
+        return true;
+    }
+    if lvl
+        .d_ext
+        .as_deref()
+        .is_some_and(|de| de.iter().any(|&x| x > 0.0))
+    {
+        return true;
+    }
+    if lvl.edges.iter().any(|e| {
+        e.edge_kind != GEODE_EDGE_SCALAR_FLUX
+            && e.edge_kind != GEODE_EDGE_FSI_COUPLE
+            && e.iso_ratio < 0.95
+    }) {
+        return true;
+    }
+    if lvl.fiber_kind.iter().any(|&fk| {
+        matches!(
+            fk,
+            GEODE_FIBER_RIGID_6DOF | GEODE_FIBER_RIGID_ANGULAR | GEODE_FIBER_COSSERAT_ROD
+        )
+    }) {
+        return true;
+    }
+    lvl.dof_dim == 3
+        && (0..lvl.num_nodes).any(|i| {
+            lvl.free_mask[i] && lvl.fiber_kind[i] != GEODE_FIBER_SCALAR_FIELD && {
+                let b = &lvl.d_phys[i * 9..i * 9 + 9];
+                let t = (b[0] + b[4] + b[8]) / 3.0;
+                let off2 = 2.0 * (b[1] * b[1] + b[2] * b[2] + b[5] * b[5]);
+                let dev2 = (b[0] - t).powi(2) + (b[4] - t).powi(2) + (b[8] - t).powi(2) + off2;
+                let f2 = b[0] * b[0] + b[4] * b[4] + b[8] * b[8] + off2;
+                f2 > 1e-24 && dev2 > 0.01 * f2
+            }
+        })
 }

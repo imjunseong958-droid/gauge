@@ -1465,6 +1465,8 @@ impl SimEnv {
                         MpmMaterial::Liquid { .. } => [0.22f32, 0.54, 0.86],
                         MpmMaterial::Snow { .. } => [0.92f32, 0.94, 0.97],
                         MpmMaterial::NeoHookean { .. } => [0.82f32, 0.34, 0.48],
+                        MpmMaterial::Sand { .. } => [0.84f32, 0.72, 0.46],
+                        MpmMaterial::Metal { .. } => [0.74f32, 0.76, 0.80],
                     };
                     let mat = match mpm.config().material {
                         MpmMaterial::Liquid { .. } => kerf_geom::acoustics::AcousticMaterial::GLASS,

@@ -309,6 +309,10 @@ pub struct CouplingStepReport {
     pub cloth_to_solid_impulse_norm: f64,
     /// Total reaction impulse magnitude transferred from Cosserat rods to solids (N·s).
     pub rod_to_solid_impulse_norm: f64,
+    /// Total reaction impulse magnitude transferred from 3D Tet FEM bodies to solids (N·s).
+    pub tet_to_solid_impulse_norm: f64,
+    /// Number of newly fractured Voronoi glue bonds broken during this step.
+    pub fracture_breaks_this_step: usize,
     /// Per-solid accumulated reaction wrenches (`owner`, `SolidReaction`) for sensor readout.
     pub reactions: Vec<(SolidOwner, SolidReaction)>,
     /// Unified impulse events emitted during this step for direct Modal Foley synthesis.
@@ -321,6 +325,8 @@ pub struct CouplingStepReport {
     pub rods_used_geode: bool,
     /// Whether implicit iMPM (`MpmIntegrator::ImplicitCg`) used a GEODE SPD preconditioner.
     pub mpm_used_geode: bool,
+    /// Whether any 3D Tet FEM body activated a GEODE 2.0 6-DOF preconditioner.
+    pub tet_used_geode: bool,
 }
 
 /// Project relative velocity `v_rel` onto the unilateral separating Coulomb friction cone for
@@ -433,7 +439,8 @@ pub fn couple_rod_with_solids(
 }
 
 /// Unified two-way multiphysics orchestrator coupling articulations, rigid bodies, MPM,
-/// Eulerian fluid/pyro, deformable cloth, and 1D Cosserat rods through a single dynamic SDF field.
+/// Eulerian fluid/pyro, deformable cloth, 3D Tet FEM bodies, 1D Cosserat rods, and RBD fracture
+/// through a single dynamic SDF field.
 #[derive(Clone, Debug)]
 pub struct CoupledMultiphysicsWorld {
     pub articulations: Vec<ArticulationState>,
@@ -445,7 +452,9 @@ pub struct CoupledMultiphysicsWorld {
     pub fluid: Option<FluidGrid>,
     pub fluid_emitters: Vec<FluidEmitter>,
     pub cloth: Option<(SurfaceMeshSpec, SurfaceState)>,
+    pub tet_bodies: Vec<(crate::tet::TetMeshSpec, crate::tet::TetState)>,
     pub rods: Vec<CosseratRod>,
+    pub fracture: Option<crate::fracture::FractureWorld>,
     pub gravity: [f64; 3],
     pub cloth_contact_margin: f64,
     /// Enable triangle-level IPC self-collision for the coupled cloth surface.
@@ -463,7 +472,9 @@ impl Default for CoupledMultiphysicsWorld {
             fluid: None,
             fluid_emitters: Vec::new(),
             cloth: None,
+            tet_bodies: Vec::new(),
             rods: Vec::new(),
+            fracture: None,
             gravity: [0.0, -9.81, 0.0],
             cloth_contact_margin: 0.015,
             cloth_self_collision: false,
@@ -628,6 +639,7 @@ impl CoupledMultiphysicsWorld {
                 kappa: 250.0,
                 enable_self_collision: self.cloth_self_collision,
                 ccd_eta: 0.85,
+                ..Default::default()
             };
             let opt_cfg = kerf_oracle::OptimizeConfig {
                 max_iters: 24,
@@ -702,6 +714,79 @@ impl CoupledMultiphysicsWorld {
                 accumulate_reactions(&mut total_reactions, &rod_reactions);
         }
 
+        // 4b. 3D Volumetric Stable Neo-Hookean Tet FEM (GEODE 6-DOF / L-BFGS) <-> DynamicSolids
+        if !self.tet_bodies.is_empty() {
+            let tet_planes: Vec<crate::ipc::IpcObstacle> = self
+                .static_colliders
+                .iter()
+                .filter_map(|c| match *c {
+                    Collider::Plane { normal, offset } => {
+                        let n = normalize_or(normal, [0.0, 1.0, 0.0]);
+                        Some(crate::ipc::IpcObstacle::Plane {
+                            point: mul3(n, offset),
+                            normal: n,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            let tet_ipc = (!tet_planes.is_empty()).then_some(crate::ipc::IpcConfig {
+                d_hat: self.cloth_contact_margin.max(1e-3),
+                kappa: 500.0,
+                enable_self_collision: false,
+                ccd_eta: 0.85,
+                ..Default::default()
+            });
+            let tet_opt = kerf_oracle::OptimizeConfig {
+                max_iters: 24,
+                grad_tol: 1e-4,
+                require_monotone_descent: true,
+            };
+            for (spec, state) in &mut self.tet_bodies {
+                let mut tspec = spec.clone();
+                tspec.gravity = self.gravity;
+                if let Ok((_, used)) = crate::tet::step_tet_fem_with_oracle(
+                    &tspec,
+                    state,
+                    dt,
+                    &tet_planes,
+                    tet_ipc,
+                    oracle_reg,
+                    &tet_opt,
+                ) {
+                    report.tet_used_geode |= used;
+                }
+                let tr = crate::tet::couple_tet_with_solids(
+                    spec,
+                    state,
+                    &solids,
+                    dt,
+                    self.cloth_contact_margin,
+                );
+                report.tet_to_solid_impulse_norm += accumulate_reactions(&mut total_reactions, &tr);
+            }
+        }
+
+        // 4c. Voronoi RBD Fracture World (6x6 GEODE structural equilibrium + GJK/EPA) -> BreakEvents
+        if let Some(fw) = &mut self.fracture {
+            let prev_breaks = fw.break_events.len();
+            fw.step_with_oracle(oracle_reg);
+            let new_breaks = &fw.break_events[prev_breaks..];
+            report.fracture_breaks_this_step = new_breaks.len();
+            for ev in new_breaks {
+                report.impulse_events.push(crate::arena::ArenaImpulseEvent {
+                    time_sec: ev.time.seconds(),
+                    pos: ev.anchor,
+                    normal: [0.0, 1.0, 0.0],
+                    impulse_ns: ev.impulse,
+                    body_a: (ev.piece_a.max(0) + 1) as u32,
+                    body_b: (ev.piece_b.max(0) + 1) as u32,
+                    material_tag: 0,
+                    kind: crate::arena::ArenaEventKind::FractureBreak,
+                });
+            }
+        }
+
         // 5. Route accumulated reaction wrenches/impulses back into Articulations & RigidBodies
         //    with Scattering / Wave-Variable Robin Impedance Stabilization (Anderson & Spong 1989;
         //    Causin-Gerbeau-Nobile 2005).
@@ -733,19 +818,7 @@ impl CoupledMultiphysicsWorld {
                     kind,
                 });
             }
-            let r_char = match solid.geometry {
-                SolidGeometry::Sphere { radius } => radius.max(0.02),
-                SolidGeometry::Box { half_extents } => {
-                    ((half_extents[0] + half_extents[1] + half_extents[2]) / 3.0).max(0.02)
-                }
-                SolidGeometry::Capsule { radius, length } => (radius + 0.5 * length).max(0.02),
-                SolidGeometry::Cup {
-                    outer_radius,
-                    height,
-                    ..
-                } => outer_radius.max(0.5 * height).max(0.02),
-                SolidGeometry::SparseSdf(_) => 0.1,
-            };
+            let r_char = solid_char_radius(&solid.geometry);
             let m_added = reaction.added_mass.max(0.0);
             let i_added = 0.4 * m_added * r_char * r_char;
 
@@ -813,91 +886,25 @@ impl CoupledMultiphysicsWorld {
     }
 }
 
-/// Step a slice of [`RigidBody`]s against `static_colliders` using Kerf's full XPBD rigid-body
-/// solver (`crate::solver::step_world`) instead of ad-hoc Euler/sphere approximations, returning
-/// all emitted contact impact and sliding-friction [`crate::arena::ArenaImpulseEvent`]s.
-pub fn step_rigid_bodies_xpbd(
-    bodies: &mut [RigidBody],
-    static_colliders: &[Collider],
-    gravity: [f64; 3],
-    dt: f64,
-    substeps: u32,
-) -> Vec<crate::arena::ArenaImpulseEvent> {
-    if bodies.is_empty() || !(dt.is_finite() && dt > 0.0) {
-        return Vec::new();
-    }
-    let dyn_count = bodies.len();
-    let mut all_bodies = Vec::with_capacity(dyn_count + static_colliders.len());
-    all_bodies.extend_from_slice(bodies);
-    for col in static_colliders {
-        all_bodies.push(RigidBody {
-            pose: Se3::IDENTITY,
-            twist: Twist::ZERO,
-            inv_mass: 0.0,
-            inv_inertia: [0.0; 3],
-            collider: col.clone(),
-            restitution: 0.2,
-            friction: 0.6,
-            linear_damping: 0.0,
-            angular_damping: 0.0,
-            spawn_flicks: 0,
-        });
-    }
-    let step_flicks = ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
-    let spec = crate::world::WorldSpec {
-        gravity,
-        substeps: substeps.max(1),
-        step_flicks,
-        bodies: Vec::new(),
-        constraints: Vec::new(),
-        particles: None,
-    };
-    let mut state = crate::world::WorldState {
-        step: 0,
-        time: kerf_model::Time::ZERO,
-        bodies: all_bodies,
-        particles: Vec::new(),
-        next_particle_id: 0,
-        contact_impulses: Vec::new(),
-    };
-    crate::solver::step_world(&spec, &mut state);
-    bodies.clone_from_slice(&state.bodies[..dyn_count]);
-    state.contact_impulses
-}
-
-/// Accumulate per-solid subsystem reactions into `total` and return summed linear impulse norm.
-fn accumulate_reactions(total: &mut [SolidReaction], delta: &[SolidReaction]) -> f64 {
-    let mut norm_sum = 0.0;
-    for (acc, r) in total.iter_mut().zip(delta.iter()) {
-        acc.linear_impulse = add3(acc.linear_impulse, r.linear_impulse);
-        acc.angular_impulse = add3(acc.angular_impulse, r.angular_impulse);
-        acc.contact_samples += r.contact_samples;
-        acc.added_mass += r.added_mass;
-        norm_sum += len3(r.linear_impulse);
-    }
-    norm_sum
-}
+pub use crate::obstacle::step_rigid_bodies_xpbd;
+use crate::obstacle::{accumulate_reactions, solid_char_radius};
 
 #[inline]
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-
 #[inline]
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-
 #[inline]
 fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
-
 #[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
@@ -906,12 +913,10 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[0] * b[1] - a[1] * b[0],
     ]
 }
-
 #[inline]
 fn len3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
-
 #[inline]
 fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let l = len3(v);
@@ -1615,5 +1620,53 @@ mod tests {
             GeodeNodeRole::ContactBoundary
         );
         assert!(!graph.free_mask[art_lin as usize]);
+    }
+
+    #[test]
+    fn coupled_multiphysics_world_steps_tet_fem_and_fracture_and_syncs_arena() {
+        use crate::arena::WorldArena;
+        use crate::fracture::{FractureSimConfig, FractureWorld};
+        use crate::tet::TetMeshSpec;
+        use crate::world::DEFAULT_STEP_FLICKS;
+
+        let tet = TetMeshSpec::box_grid(
+            [2, 2, 2],
+            [0.4, 0.4, 0.4],
+            [-0.2, 0.3, -0.2],
+            DEFAULT_STEP_FLICKS,
+        )
+        .unwrap();
+        let tet_state = tet.initial_state();
+
+        let wall_geo = seed_box([0.5, 0.5, 0.2], [1, 1, 1]).unwrap();
+        let sites = vec![[-0.15, 0.0, 0.0], [0.15, 0.0, 0.0]];
+        let frac = kerf_geom::sop::voronoi_fracture(&wall_geo, &sites, "inside").unwrap();
+        let fracture = FractureWorld::from_fracture_result(
+            &frac,
+            FractureSimConfig {
+                glue_strength: 1e-2,
+                ..FractureSimConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut world = CoupledMultiphysicsWorld {
+            tet_bodies: vec![(tet, tet_state)],
+            fracture: Some(fracture),
+            ..Default::default()
+        };
+        let _rep = world.step(1.0 / 120.0).unwrap();
+        assert!(world.tet_bodies[0]
+            .1
+            .positions
+            .iter()
+            .all(|p| p.iter().all(|v| v.is_finite())));
+        let mut arena = WorldArena::default();
+        arena.sync_from_coupled(&world, 1.0 / 120.0, 1, 1.0 / 120.0);
+        assert_eq!(arena.nodes.len(), world.tet_bodies[0].1.positions.len());
+        assert_eq!(
+            arena.bodies.len(),
+            world.fracture.as_ref().unwrap().pieces.len()
+        );
     }
 }

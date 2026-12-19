@@ -322,6 +322,7 @@ fn bench_a4_planar_dat() {
                 kappa: 300.0,
                 enable_self_collision: true,
                 ccd_eta: 0.85,
+                ..IpcConfig::default()
             },
         )
         .expect("ipc problem");

@@ -84,7 +84,28 @@ struct OrphanEdge {
     rest: V3,
 }
 
-/// Everything the co-rotational energy needs from the rest mesh.
+/// One triangle's rest 2D inverse edge matrix $D_m^{-1}$ and rest area for 2D Stable Neo-Hookean.
+#[derive(Clone, Copy, Debug)]
+struct NeoTriRest {
+    v: [usize; 3],
+    /// Inverse of $[\bar e_1, \bar e_2] \in \mathbb{R}^{2\times 2}$ in the triangle rest plane.
+    dm_inv: [[f64; 2]; 2],
+    area: f64,
+}
+
+/// One interior mesh edge hinge `(e0, e1)` with opposite vertices `(o0, o1)` for discrete shells
+/// dihedral bending $\frac{k_b}{2} w_h (\theta - \bar\theta)^2$ (Grinspun et al. 2003).
+#[derive(Clone, Copy, Debug)]
+struct HingeRest {
+    e0: usize,
+    e1: usize,
+    o0: usize,
+    o1: usize,
+    rest_angle: f64,
+    weight: f64,
+}
+
+/// Everything the co-rotational and 2D Stable Neo-Hookean energies need from the rest mesh.
 #[derive(Clone, Debug)]
 pub(crate) struct CorotRest {
     tris: Vec<TriRest>,
@@ -93,6 +114,8 @@ pub(crate) struct CorotRest {
     rest_lap: Vec<V3>,
     /// $\|(L_+ X)_i\|$.
     rest_lap_len: Vec<f64>,
+    neo_tris: Vec<NeoTriRest>,
+    hinges: Vec<HingeRest>,
 }
 
 /// Elastic energy and its unmasked gradient at one configuration.
@@ -120,6 +143,10 @@ impl CorotRest {
 
         let mut share = vec![0u32; cols.len()];
         let mut framed: Vec<([usize; 3], [usize; 3], [V3; 2])> = Vec::new();
+        let mut neo_tris = Vec::with_capacity(triangles.len());
+        type EdgeOppList = Vec<(usize, f64, bool)>;
+        let mut edge_adj: std::collections::BTreeMap<(usize, usize), EdgeOppList> =
+            std::collections::BTreeMap::new();
         for tri in triangles {
             let v = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
             if v.iter().any(|&i| i >= n) || v[0] == v[1] || v[1] == v[2] || v[2] == v[0] {
@@ -128,12 +155,39 @@ impl CorotRest {
             let e01 = sub(rest[v[1]], rest[v[0]]);
             let e02 = sub(rest[v[2]], rest[v[0]]);
             let normal = cross(e01, e02);
+            let area = 0.5 * dot(normal, normal).sqrt();
             let (Some(b1), Some(nrm)) = (unit(e01, 0.0), unit(normal, 0.0)) else {
                 continue;
             };
             let Some(b2) = unit(cross(nrm, b1), 0.0) else {
                 continue;
             };
+            let dm00 = dot(e01, b1);
+            let dm10 = dot(e01, b2);
+            let dm01 = dot(e02, b1);
+            let dm11 = dot(e02, b2);
+            let det = dm00 * dm11 - dm01 * dm10;
+            if det.abs() > 1e-18 && area > 1e-18 {
+                let inv_det = 1.0 / det;
+                neo_tris.push(NeoTriRest {
+                    v,
+                    dm_inv: [
+                        [dm11 * inv_det, -dm01 * inv_det],
+                        [-dm10 * inv_det, dm00 * inv_det],
+                    ],
+                    area,
+                });
+                for k in 0..3 {
+                    let a = v[k];
+                    let b = v[(k + 1) % 3];
+                    let opp = v[(k + 2) % 3];
+                    let (lo, hi, forward) = if a < b { (a, b, true) } else { (b, a, false) };
+                    edge_adj
+                        .entry((lo, hi))
+                        .or_default()
+                        .push((opp, area, forward));
+                }
+            }
             let mut slots = [0usize; 3];
             let mut found = true;
             for k in 0..3 {
@@ -150,6 +204,34 @@ impl CorotRest {
                 share[s] += 1;
             }
             framed.push((v, slots, [b1, b2]));
+        }
+
+        let mut hinges = Vec::new();
+        for ((lo, hi), inc) in edge_adj {
+            if inc.len() != 2 {
+                continue;
+            }
+            let (o0, a0, o1, a1) = if inc[0].2 && !inc[1].2 {
+                (inc[0].0, inc[0].1, inc[1].0, inc[1].1)
+            } else if !inc[0].2 && inc[1].2 {
+                (inc[1].0, inc[1].1, inc[0].0, inc[0].1)
+            } else {
+                (inc[0].0, inc[0].1, inc[1].0, inc[1].1)
+            };
+            let e = sub(rest[hi], rest[lo]);
+            let e2_len = dot(e, e);
+            let denom = a0 + a1;
+            if e2_len > 1e-18 && denom > 1e-18 {
+                let rest_angle = dihedral_angle(rest[lo], rest[hi], rest[o0], rest[o1]);
+                hinges.push(HingeRest {
+                    e0: lo,
+                    e1: hi,
+                    o0,
+                    o1,
+                    rest_angle,
+                    weight: (3.0 * e2_len / denom).min(1e6),
+                });
+            }
         }
 
         let mut tris = Vec::with_capacity(framed.len());
@@ -210,6 +292,8 @@ impl CorotRest {
             orphans,
             rest_lap,
             rest_lap_len,
+            neo_tris,
+            hinges,
         })
     }
 
@@ -308,6 +392,165 @@ impl CorotRest {
             self.rest_lap[i]
         }
     }
+
+    /// Exact $SO(3)$-invariant 2D Stable Neo-Hookean membrane energy
+    /// $\Psi_{2D}(F) = \frac{\mu}{2}(\|F\|_F^2 - 2) - \mu(J - 1) + \frac{\lambda}{2}(J - 1)^2$
+    /// (with $J = \sqrt{\|f_1 \times f_2\|^2 + \varepsilon^2}$) plus Grinspun discrete dihedral
+    /// hinge bending $\frac{k_b}{2} \sum_h w_h (\theta_h - \bar\theta_h)^2$, returning energy and
+    /// unmasked analytical gradient.
+    pub(crate) fn stable_neohookean(
+        &self,
+        stretch: f64,
+        bending: f64,
+        poisson_ratio: f64,
+        q: &[f64],
+    ) -> CorotElastic {
+        let n = self.rest_lap.len();
+        let at = |i: usize| -> V3 { [q[i * 3], q[i * 3 + 1], q[i * 3 + 2]] };
+        let mut grad = vec![0.0f64; n * 3];
+        let mut energy = 0.0f64;
+
+        if stretch > 0.0 {
+            let nu = poisson_ratio.clamp(0.0, 0.48);
+            let mu = stretch;
+            let lambda = stretch * (2.0 * nu / (1.0 - 2.0 * nu).max(0.04));
+            const J_EPS2: f64 = 1e-24;
+            for tri in &self.neo_tris {
+                let x0 = at(tri.v[0]);
+                let x1 = at(tri.v[1]);
+                let x2 = at(tri.v[2]);
+                let e1 = sub(x1, x0);
+                let e2 = sub(x2, x0);
+                let d = tri.dm_inv;
+                let f1 = mix(e1, d[0][0], e2, d[1][0]);
+                let f2 = mix(e1, d[0][1], e2, d[1][1]);
+                let ic = dot(f1, f1) + dot(f2, f2);
+                let c = cross(f1, f2);
+                let j = (dot(c, c) + J_EPS2).sqrt();
+                let jm1 = j - 1.0;
+                energy += tri.area * (0.5 * mu * (ic - 2.0) - mu * jm1 + 0.5 * lambda * jm1 * jm1);
+
+                let coeff_j = (lambda * jm1 - mu) / j;
+                let p1 = mix(f1, mu, cross(f2, c), coeff_j);
+                let p2 = mix(f2, mu, cross(c, f1), coeff_j);
+                let g1 = scaled(mix(p1, d[0][0], p2, d[0][1]), tri.area);
+                let g2 = scaled(mix(p1, d[1][0], p2, d[1][1]), tri.area);
+                let (i0, i1, i2) = (tri.v[0] * 3, tri.v[1] * 3, tri.v[2] * 3);
+                for a in 0..3 {
+                    grad[i1 + a] += g1[a];
+                    grad[i2 + a] += g2[a];
+                    grad[i0 + a] -= g1[a] + g2[a];
+                }
+            }
+        }
+
+        if bending > 0.0 {
+            for h in &self.hinges {
+                let pe0 = at(h.e0);
+                let pe1 = at(h.e1);
+                let po0 = at(h.o0);
+                let po1 = at(h.o1);
+                let e = sub(pe1, pe0);
+                let e_len2 = dot(e, e);
+                let e_len = e_len2.sqrt();
+                if e_len <= 1e-12 {
+                    continue;
+                }
+                let n0 = cross(e, sub(po0, pe0));
+                let n1 = cross(sub(po1, pe0), e);
+                let n0_sq = dot(n0, n0);
+                let n1_sq = dot(n1, n1);
+                if n0_sq <= 1e-24 || n1_sq <= 1e-24 {
+                    continue;
+                }
+                let inv_n0 = 1.0 / n0_sq.sqrt();
+                let inv_n1 = 1.0 / n1_sq.sqrt();
+                let u0 = scaled(n0, inv_n0);
+                let u1 = scaled(n1, inv_n1);
+                let e_hat = scaled(e, 1.0 / e_len);
+                let theta = dot(cross(u0, u1), e_hat).atan2(dot(u0, u1));
+                let mut diff = theta - h.rest_angle;
+                if diff > std::f64::consts::PI {
+                    diff -= std::f64::consts::TAU;
+                } else if diff < -std::f64::consts::PI {
+                    diff += std::f64::consts::TAU;
+                }
+                let kw = bending * h.weight;
+                energy += 0.5 * kw * diff * diff;
+                let s = kw * diff;
+                let g_o0 = scaled(n0, -e_len / n0_sq);
+                let g_o1 = scaled(n1, -e_len / n1_sq);
+                let g_e0 = mix(
+                    n0,
+                    dot(sub(pe1, po0), e) / (e_len * n0_sq),
+                    n1,
+                    dot(sub(pe1, po1), e) / (e_len * n1_sq),
+                );
+                let g_e1 = mix(
+                    n0,
+                    dot(sub(po0, pe0), e) / (e_len * n0_sq),
+                    n1,
+                    dot(sub(po1, pe0), e) / (e_len * n1_sq),
+                );
+                for (vi, gv) in [(h.e0, g_e0), (h.e1, g_e1), (h.o0, g_o0), (h.o1, g_o1)] {
+                    let b = vi * 3;
+                    for a in 0..3 {
+                        grad[b + a] += s * gv[a];
+                    }
+                }
+            }
+        }
+
+        CorotElastic { energy, grad }
+    }
+
+    /// Positive SPD-projected diagonal Hessian contribution of [`Self::stable_neohookean`].
+    pub(crate) fn stable_neohookean_diag(
+        &self,
+        stretch: f64,
+        bending: f64,
+        poisson_ratio: f64,
+        out_per_vertex: &mut [f64],
+    ) {
+        if stretch > 0.0 {
+            let nu = poisson_ratio.clamp(0.0, 0.48);
+            let k_eff = stretch * (1.0 + 2.0 * nu / (1.0 - 2.0 * nu).max(0.04));
+            for tri in &self.neo_tris {
+                let d = tri.dm_inv;
+                let w1 = d[0][0] * d[0][0] + d[0][1] * d[0][1];
+                let w2 = d[1][0] * d[1][0] + d[1][1] * d[1][1];
+                let d0x = d[0][0] + d[1][0];
+                let d0y = d[0][1] + d[1][1];
+                let w0 = d0x * d0x + d0y * d0y;
+                let scale = tri.area * k_eff;
+                out_per_vertex[tri.v[0]] += scale * w0;
+                out_per_vertex[tri.v[1]] += scale * w1;
+                out_per_vertex[tri.v[2]] += scale * w2;
+            }
+        }
+        if bending > 0.0 {
+            for h in &self.hinges {
+                let k = bending * h.weight;
+                for vi in [h.e0, h.e1, h.o0, h.o1] {
+                    out_per_vertex[vi] += k;
+                }
+            }
+        }
+    }
+}
+
+fn dihedral_angle(pe0: V3, pe1: V3, po0: V3, po1: V3) -> f64 {
+    let e = sub(pe1, pe0);
+    let Some(e_hat) = unit(e, 1e-12) else {
+        return 0.0;
+    };
+    let Some(u0) = unit(cross(e, sub(po0, pe0)), 1e-12) else {
+        return 0.0;
+    };
+    let Some(u1) = unit(cross(sub(po1, pe0), e), 1e-12) else {
+        return 0.0;
+    };
+    dot(cross(u0, u1), e_hat).atan2(dot(u0, u1))
 }
 
 /// The image of the rest tangent frame under the rotation that fits the triangle's edges `e`
@@ -379,4 +622,58 @@ fn project_triangle(tri: &TriRest, e: &[V3; 3]) -> [V3; 2] {
         });
 
     [mix(u1, v1[0], u2, v2[0]), mix(u1, v1[1], u2, v2[1])]
+}
+
+/// Cyclic Jacobi eigendecomposition of a small symmetric $m\times m$ matrix `a`, returning
+/// `(eigenvalues, eigenvectors_columns)`.
+pub(crate) fn jacobi_sym_eig(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut v = vec![0.0f64; m * m];
+    for i in 0..m {
+        v[i * m + i] = 1.0;
+    }
+    for _ in 0..40 {
+        let mut max_off = 0.0f64;
+        for p in 0..m {
+            for q in (p + 1)..m {
+                let apq = a[p * m + q];
+                max_off = max_off.max(apq.abs());
+                if apq.abs() <= 1e-14 {
+                    continue;
+                }
+                let app = a[p * m + p];
+                let aqq = a[q * m + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                a[p * m + p] = app - t * apq;
+                a[q * m + q] = aqq + t * apq;
+                a[p * m + q] = 0.0;
+                a[q * m + p] = 0.0;
+                for r in 0..m {
+                    if r != p && r != q {
+                        let arp = a[r * m + p];
+                        let arq = a[r * m + q];
+                        a[r * m + p] = c * arp - s * arq;
+                        a[p * m + r] = a[r * m + p];
+                        a[r * m + q] = s * arp + c * arq;
+                        a[q * m + r] = a[r * m + q];
+                    }
+                    let vrp = v[r * m + p];
+                    let vrq = v[r * m + q];
+                    v[r * m + p] = c * vrp - s * vrq;
+                    v[r * m + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if max_off <= 1e-13 {
+            break;
+        }
+    }
+    let evals = (0..m).map(|i| a[i * m + i]).collect();
+    (evals, v)
 }

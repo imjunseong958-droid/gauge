@@ -20,6 +20,7 @@
 
 mod advect;
 mod mgpcg;
+mod multiphase;
 mod sgs;
 
 pub use advect::{apply_geode_sgs_mac_velocities, select_fluid_preconditioner, AdvectionScheme};
@@ -28,6 +29,7 @@ pub use kerf_geom::vdb::{
     LEAF_VOXELS as VOLUME_BLOCK_VOXELS,
 };
 pub use mgpcg::{GeodeCoarseBrickPreconditioner, MgVcyclePreconditioner, MgpcgWorkspace};
+pub use multiphase::{FluidGpuHooks, MultiphaseConfig, MultiphaseState};
 pub use sgs::{
     compute_stability_metrics, FluidStabilityMetrics, TurbulenceModel, WavePacketSgsConfig,
     WavePacketSgsSlot, WavePacketSgsState,
@@ -178,6 +180,7 @@ pub struct FluidGrid {
     mgpcg: MgpcgWorkspace,
     covector: Option<CovectorFlowMapState>,
     wp_sgs: Option<WavePacketSgsState>,
+    multiphase: Option<MultiphaseState>,
 }
 
 impl FluidGrid {
@@ -246,8 +249,39 @@ impl FluidGrid {
             mgpcg: MgpcgWorkspace::new([nx, ny, nz]),
             covector,
             wp_sgs,
+            multiphase: None,
             cfg,
         })
+    }
+
+    /// Enable two-phase variable-density level-set liquid simulation ($\phi < 0$ heavy, $\phi > 0$ light).
+    pub fn enable_multiphase(
+        &mut self,
+        cfg: MultiphaseConfig,
+        phi_init: Vec<f32>,
+    ) -> Result<(), String> {
+        self.multiphase = Some(MultiphaseState::new(
+            self.dims(),
+            self.cfg.voxel_size,
+            cfg,
+            phi_init,
+        )?);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn multiphase(&self) -> Option<&MultiphaseState> {
+        self.multiphase.as_ref()
+    }
+
+    #[inline]
+    pub fn phi_slice(&self) -> Option<&[f32]> {
+        self.multiphase.as_ref().map(|m| m.phi.as_slice())
+    }
+
+    #[inline]
+    pub fn pressure_slice(&self) -> &[f32] {
+        &self.pressure
     }
 
     #[inline]
@@ -534,15 +568,45 @@ impl FluidGrid {
         self.apply_emitters(emitters, dt);
         self.apply_combustion_and_cooling(dt);
         self.apply_buoyancy(dt);
+        if let Some(mp) = self.multiphase.as_mut() {
+            mp.apply_forces(
+                [self.nx, self.ny, self.nz],
+                self.cfg.voxel_size,
+                dt,
+                &mut self.u,
+                &mut self.v,
+                &mut self.w,
+            );
+        }
         self.apply_turbulence_or_sgs(dt, sgs_slot);
         self.enforce_boundary_velocities();
         let max_div_before = self.project_pressure(dt, precond);
+        let p_force = if self.multiphase.is_some() {
+            Some(self.pressure.clone())
+        } else {
+            None
+        };
         let max_div_after = self.compute_max_divergence();
         self.advect_velocities(dt);
         self.enforce_boundary_velocities();
         let _ = self.project_pressure(dt, precond);
+        if let Some(p1) = p_force {
+            for (dst, src) in self.pressure.iter_mut().zip(p1) {
+                *dst += src;
+            }
+        }
         let final_div = self.compute_max_divergence().min(max_div_after);
         self.advect_scalars_maccormack(dt);
+        if let Some(mp) = self.multiphase.as_mut() {
+            mp.advect_and_reinit(
+                [self.nx, self.ny, self.nz],
+                self.cfg.voxel_size,
+                dt,
+                &self.u,
+                &self.v,
+                &self.w,
+            );
+        }
         self.collect_stats(max_div_before, final_div)
     }
 
@@ -597,8 +661,8 @@ impl FluidGrid {
         emitters: &[FluidEmitter],
         dt: f32,
         sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
-        mut project_gpu: P,
-        mut advect_gpu: A,
+        project_gpu: P,
+        advect_gpu: A,
     ) -> (FluidStepStats, bool)
     where
         P: FnMut(
@@ -613,85 +677,28 @@ impl FluidGrid {
         ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
         A: FnMut([usize; 3], f32, f32, f32, &[f32], &[f32], &[f32], &[f32]) -> Option<Vec<f32>>,
     {
-        let dt = dt.max(1e-5);
-        self.apply_emitters(emitters, dt);
-        self.apply_combustion_and_cooling(dt);
-        self.apply_buoyancy(dt);
-        self.apply_turbulence_or_sgs(dt, sgs_slot);
-        self.enforce_boundary_velocities();
-
-        let dims = [self.nx, self.ny, self.nz];
-        let max_div_before = self.compute_max_divergence();
-        let mut used_gpu = false;
-        let mut project_pass = |this: &mut Self| {
-            if let Some((nu, nv, nw)) = project_gpu(
-                dims,
-                this.cfg.voxel_size,
-                this.cfg.pressure_iters,
-                this.cfg.sor_omega,
-                this.cfg.open_top,
-                &this.u,
-                &this.v,
-                &this.w,
-            ) && nu.len() == this.u.len()
-                && nv.len() == this.v.len()
-                && nw.len() == this.w.len()
-            {
-                (this.u, this.v, this.w) = (nu, nv, nw);
-                used_gpu = true;
-            } else {
-                let _ = this.project_pressure(dt, None);
-            }
-        };
-
-        project_pass(self);
-        let max_div_after = self.compute_max_divergence();
-        self.advect_velocities(dt);
-        self.enforce_boundary_velocities();
-        project_pass(self);
-        let final_div = self.compute_max_divergence().min(max_div_after);
-
-        let dens_gpu = advect_gpu(
-            dims,
-            self.cfg.voxel_size,
+        self.step_with_gpu_full(
+            emitters,
             dt,
-            0.0,
-            &self.u,
-            &self.v,
-            &self.w,
-            &self.density,
-        );
-        let temp_gpu = advect_gpu(
-            dims,
-            self.cfg.voxel_size,
-            dt,
-            0.0,
-            &self.u,
-            &self.v,
-            &self.w,
-            &self.temperature,
-        );
-        let fuel_gpu = advect_gpu(
-            dims,
-            self.cfg.voxel_size,
-            dt,
-            0.0,
-            &self.u,
-            &self.v,
-            &self.w,
-            &self.fuel,
-        );
-        if let (Some(nd), Some(nt), Some(nf)) = (dens_gpu, temp_gpu, fuel_gpu)
-            && nd.len() == self.density.len()
-            && nt.len() == self.temperature.len()
-            && nf.len() == self.fuel.len()
-        {
-            (self.density, self.temperature, self.fuel, used_gpu) = (nd, nt, nf, true);
-        } else {
-            self.advect_scalars_maccormack(dt);
-        }
-
-        (self.collect_stats(max_div_before, final_div), used_gpu)
+            sgs_slot,
+            FluidGpuHooks {
+                project: project_gpu,
+                advect_scalar: advect_gpu,
+                covector: |_: [usize; 3],
+                           _: f32,
+                           _: f32,
+                           _: (&[f32], &[f32], &[f32]),
+                           _: (&[f32], &[f32], &[f32]),
+                           _: &mut [f32]| None,
+                wave_packet_sgs: |_: [usize; 3],
+                                  _: f32,
+                                  _: f32,
+                                  _: WavePacketSgsConfig,
+                                  _: (&mut Vec<f32>, &mut Vec<f32>, &mut Vec<f32>),
+                                  _: &mut [f32],
+                                  _: &[f32]| false,
+            },
+        )
     }
 
     /// Advance the fluid simulation by `dt` while bidirectionally coupling with moving
@@ -754,6 +761,16 @@ impl FluidGrid {
         self.apply_emitters(emitters, dt_clamped);
         self.apply_combustion_and_cooling(dt_clamped);
         self.apply_buoyancy(dt_clamped);
+        if let Some(mp) = self.multiphase.as_mut() {
+            mp.apply_forces(
+                [self.nx, self.ny, self.nz],
+                self.cfg.voxel_size,
+                dt_clamped,
+                &mut self.u,
+                &mut self.v,
+                &mut self.w,
+            );
+        }
         self.apply_turbulence_or_sgs(dt_clamped, sgs_slot);
         self.enforce_boundary_velocities();
         let _ = self.project_pressure(dt_clamped, precond);
@@ -824,7 +841,13 @@ impl FluidGrid {
                                 * (self.w[widx(i, j, k, nx, ny)]
                                     + self.w[widx(i, j, k + 1, nx, ny)])
                                     as f64;
-                            let cell_mass = (1.2 + self.density[cid].max(0.0) as f64) * h3;
+                            let rho_cell = self
+                                .multiphase
+                                .as_ref()
+                                .map_or(1.2 + self.density[cid].max(0.0) as f64, |mp| {
+                                    f64::from(mp.rho[cid])
+                                });
+                            let cell_mass = rho_cell * h3;
                             let rel = [
                                 u_cell - sample.surface_vel[0],
                                 v_cell - sample.surface_vel[1],
@@ -872,6 +895,16 @@ impl FluidGrid {
         self.enforce_boundary_velocities();
         let _ = self.project_pressure(dt_clamped, precond);
         self.advect_scalars_maccormack(dt_clamped);
+        if let Some(mp) = self.multiphase.as_mut() {
+            mp.advect_and_reinit(
+                [self.nx, self.ny, self.nz],
+                self.cfg.voxel_size,
+                dt_clamped,
+                &self.u,
+                &self.v,
+                &self.w,
+            );
+        }
         reactions
     }
 
@@ -1113,9 +1146,19 @@ impl FluidGrid {
     fn project_pressure(&mut self, dt: f32, precond: Option<&dyn LinearPreconditionerSlot>) -> f32 {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         let h = self.cfg.voxel_size;
+        let open_top = self.cfg.open_top;
+        if let Some(mp) = &self.multiphase {
+            return mp.project_variable_density_pressure(
+                [nx, ny, nz],
+                h,
+                dt,
+                open_top,
+                (&mut self.u, &mut self.v, &mut self.w),
+                &mut self.pressure,
+            );
+        }
         let inv_h = 1.0 / h;
         let rhs_scale = h / dt;
-        let open_top = self.cfg.open_top;
         let omega = self.cfg.sor_omega.clamp(1.0, 1.92);
         let (u, v, w) = (&self.u, &self.v, &self.w);
         let slab = nx * ny;
@@ -1177,55 +1220,7 @@ impl FluidGrid {
             }
         }
 
-        let grad_scale = dt / h;
-        let pressure = &self.pressure;
-
-        let u_slab = (nx + 1) * ny;
-        self.u
-            .par_chunks_mut(u_slab)
-            .enumerate()
-            .for_each(|(k, slab_u)| {
-                for j in 0..ny {
-                    for i in 1..nx {
-                        let p1 = pressure[cidx(i, j, k, nx, ny)];
-                        let p0 = pressure[cidx(i - 1, j, k, nx, ny)];
-                        slab_u[i + (nx + 1) * j] -= grad_scale * (p1 - p0);
-                    }
-                }
-            });
-
-        let v_slab = nx * (ny + 1);
-        self.v
-            .par_chunks_mut(v_slab)
-            .enumerate()
-            .for_each(|(k, slab_v)| {
-                for j in 1..ny {
-                    for i in 0..nx {
-                        let p1 = pressure[cidx(i, j, k, nx, ny)];
-                        let p0 = pressure[cidx(i, j - 1, k, nx, ny)];
-                        slab_v[i + nx * j] -= grad_scale * (p1 - p0);
-                    }
-                }
-                if open_top {
-                    for i in 0..nx {
-                        let p0 = pressure[cidx(i, ny - 1, k, nx, ny)];
-                        slab_v[i + nx * ny] -= grad_scale * (0.0 - p0);
-                    }
-                }
-            });
-
-        self.w
-            .par_chunks_mut(slab)
-            .enumerate()
-            .take(nz)
-            .skip(1)
-            .for_each(|(k, slab_w)| {
-                for (local, w) in slab_w.iter_mut().enumerate() {
-                    let id = k * slab + local;
-                    *w -= grad_scale * (pressure[id] - pressure[id - slab]);
-                }
-            });
-
+        self.subtract_pressure_gradient(dt);
         max_div_before
     }
 
@@ -1251,31 +1246,6 @@ impl FluidGrid {
             dt_h,
             &mut self.paths,
         );
-    }
-
-    /// Extract sparse $8^3$ smoke density and temperature (Kelvin) volumes for volumetric rendering
-    /// and `.kvdb`/USD export using [`kerf_geom::vdb::SparseVolume`].
-    pub fn extract_sparse_volumes(
-        &self,
-        density_threshold: f32,
-    ) -> (SparseVolumeGrid, SparseVolumeGrid) {
-        let density = SparseVolumeGrid::from_dense(
-            [self.nx, self.ny, self.nz],
-            self.cfg.voxel_size,
-            self.cfg.origin,
-            &self.density,
-            0.0,
-            density_threshold.max(1e-5),
-        );
-        let temperature = SparseVolumeGrid::from_dense(
-            [self.nx, self.ny, self.nz],
-            self.cfg.voxel_size,
-            self.cfg.origin,
-            &self.temperature,
-            self.cfg.ambient_temp,
-            1.0,
-        );
-        (density, temperature)
     }
 }
 

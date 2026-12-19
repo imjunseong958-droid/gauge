@@ -282,7 +282,8 @@ impl SceneRequest {
                     | crate::sim_graph::SimSolverSpec::Articulation { .. }
                     | crate::sim_graph::SimSolverSpec::CosseratRod { .. }
                     | crate::sim_graph::SimSolverSpec::Coupled { .. }
-                    | crate::sim_graph::SimSolverSpec::PortHamiltonian { .. } => {}
+                    | crate::sim_graph::SimSolverSpec::PortHamiltonian { .. }
+                    | crate::sim_graph::SimSolverSpec::TetFem(_) => {}
                 }
             }
             Self::InverseDesign(spec) => push_opt(&mut out, spec.usd_out.as_ref()),

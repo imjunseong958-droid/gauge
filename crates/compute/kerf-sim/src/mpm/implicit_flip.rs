@@ -232,7 +232,7 @@ fn build_particle_tangents(solver: &MpmSolver, dt: f64) -> Vec<ParticleTangent> 
         .par_iter()
         .with_min_len(PER_THREAD)
         .map(|p| {
-            let (fft, mu, lambda, alpha_psd, mode) = match material {
+            let (fft, mu, lambda, alpha_psd, mode) = match p.effective_material(material) {
                 MpmMaterial::NeoHookean {
                     youngs_modulus,
                     poisson_ratio,
@@ -263,6 +263,19 @@ fn build_particle_tangents(solver: &MpmSolver, dt: f64) -> Vec<ParticleTangent> 
                         .clamp(-10.0, 6.0)
                         .exp();
                     (ZERO3, mu0 * h, lambda0 * h, 0.0, TangentMode::SymLinear)
+                }
+                MpmMaterial::Sand {
+                    youngs_modulus,
+                    poisson_ratio,
+                    ..
+                }
+                | MpmMaterial::Metal {
+                    youngs_modulus,
+                    poisson_ratio,
+                    ..
+                } => {
+                    let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
+                    (ZERO3, mu, lambda, 0.0, TangentMode::SymLinear)
                 }
                 MpmMaterial::Liquid {
                     bulk_modulus,
@@ -332,7 +345,7 @@ pub(super) fn substep_implicit_or_flip(
     let stresses: Vec<M3> = particles
         .par_iter()
         .with_min_len(PER_THREAD)
-        .map(|p| kirchhoff_stress(p, material))
+        .map(|p| kirchhoff_stress(p, p.effective_material(material)))
         .collect();
     let stencil = |p: &MpmParticle| Stencil::at(p.pos, origin, inv_dx);
     let dims = solver.config.dims;

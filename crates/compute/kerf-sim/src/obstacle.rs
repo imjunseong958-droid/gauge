@@ -857,3 +857,88 @@ pub(crate) fn project_obstacles(
         state.velocities[i] = scaled(moved, 1.0 / dt);
     }
 }
+
+/// Step a slice of [`crate::world::RigidBody`]s against `static_colliders` using Kerf's full XPBD
+/// rigid-body solver (`crate::solver::step_world`), returning all emitted contact impact and
+/// sliding-friction [`crate::arena::ArenaImpulseEvent`]s.
+pub fn step_rigid_bodies_xpbd(
+    bodies: &mut [crate::world::RigidBody],
+    static_colliders: &[crate::world::Collider],
+    gravity: [f64; 3],
+    dt: f64,
+    substeps: u32,
+) -> Vec<crate::arena::ArenaImpulseEvent> {
+    if bodies.is_empty() || !(dt.is_finite() && dt > 0.0) {
+        return Vec::new();
+    }
+    let dyn_count = bodies.len();
+    let mut all_bodies = Vec::with_capacity(dyn_count + static_colliders.len());
+    all_bodies.extend_from_slice(bodies);
+    for col in static_colliders {
+        all_bodies.push(crate::world::RigidBody {
+            pose: kerf_geom::lie::Se3::IDENTITY,
+            twist: kerf_geom::lie::Twist::ZERO,
+            inv_mass: 0.0,
+            inv_inertia: [0.0; 3],
+            collider: col.clone(),
+            restitution: 0.2,
+            friction: 0.6,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            spawn_flicks: 0,
+        });
+    }
+    let step_flicks = ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
+    let spec = crate::world::WorldSpec {
+        gravity,
+        substeps: substeps.max(1),
+        step_flicks,
+        bodies: Vec::new(),
+        constraints: Vec::new(),
+        particles: None,
+    };
+    let mut state = crate::world::WorldState {
+        step: 0,
+        time: kerf_model::Time::ZERO,
+        bodies: all_bodies,
+        particles: Vec::new(),
+        next_particle_id: 0,
+        contact_impulses: Vec::new(),
+    };
+    crate::solver::step_world(&spec, &mut state);
+    bodies.clone_from_slice(&state.bodies[..dyn_count]);
+    state.contact_impulses
+}
+
+pub(crate) fn accumulate_reactions(
+    total: &mut [crate::coupling::SolidReaction],
+    delta: &[crate::coupling::SolidReaction],
+) -> f64 {
+    let mut norm_sum = 0.0;
+    for (acc, r) in total.iter_mut().zip(delta.iter()) {
+        acc.linear_impulse = add(acc.linear_impulse, r.linear_impulse);
+        acc.angular_impulse = add(acc.angular_impulse, r.angular_impulse);
+        acc.contact_samples += r.contact_samples;
+        acc.added_mass += r.added_mass;
+        norm_sum += dot(r.linear_impulse, r.linear_impulse).sqrt();
+    }
+    norm_sum
+}
+
+pub(crate) fn solid_char_radius(geom: &crate::coupling::SolidGeometry) -> f64 {
+    match *geom {
+        crate::coupling::SolidGeometry::Sphere { radius } => radius.max(0.02),
+        crate::coupling::SolidGeometry::Box { half_extents } => {
+            ((half_extents[0] + half_extents[1] + half_extents[2]) / 3.0).max(0.02)
+        }
+        crate::coupling::SolidGeometry::Capsule { radius, length } => {
+            (radius + 0.5 * length).max(0.02)
+        }
+        crate::coupling::SolidGeometry::Cup {
+            outer_radius,
+            height,
+            ..
+        } => outer_radius.max(0.5 * height).max(0.02),
+        crate::coupling::SolidGeometry::SparseSdf(_) => 0.1,
+    }
+}

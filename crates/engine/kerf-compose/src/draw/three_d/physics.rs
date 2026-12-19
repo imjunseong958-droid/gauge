@@ -1154,6 +1154,7 @@ pub(in crate::draw) fn build_sequence_physics(
                         kappa: 400.0,
                         enable_self_collision: false,
                         ccd_eta: 0.8,
+                        ..IpcConfig::default()
                     }));
                 }
                 2 => {

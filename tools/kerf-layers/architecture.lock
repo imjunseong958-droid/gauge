@@ -1059,7 +1059,8 @@ module crates/compute/kerf-raster/src/transfer.rs pub
 module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
 module crates/compute/kerf-sim/src/arena/geode.rs
-module crates/compute/kerf-sim/src/arena/mod.rs pub lines=837
+module crates/compute/kerf-sim/src/arena/mod.rs pub
+module crates/compute/kerf-sim/src/arena/sync.rs
 module crates/compute/kerf-sim/src/articulation/hydroelastic.rs
 module crates/compute/kerf-sim/src/articulation/kkt.rs
 module crates/compute/kerf-sim/src/articulation/mod.rs pub lines=930
@@ -1070,17 +1071,19 @@ module crates/compute/kerf-sim/src/coupling.rs pub
 module crates/compute/kerf-sim/src/director.rs pub
 module crates/compute/kerf-sim/src/fluid/advect.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
-module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1110
+module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1105
+module crates/compute/kerf-sim/src/fluid/multiphase.rs
 module crates/compute/kerf-sim/src/fluid/sgs.rs
 module crates/compute/kerf-sim/src/fracture/equilibrium.rs
 module crates/compute/kerf-sim/src/fracture/mod.rs pub
 module crates/compute/kerf-sim/src/fracture/narrowphase.rs
+module crates/compute/kerf-sim/src/ipc/friction.rs
 module crates/compute/kerf-sim/src/ipc/mod.rs pub
 module crates/compute/kerf-sim/src/ipc/pairs.rs
 module crates/compute/kerf-sim/src/ipc/planar_dat.rs
 module crates/compute/kerf-sim/src/lib.rs
 module crates/compute/kerf-sim/src/mpm/implicit_flip.rs
-module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=924
+module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=842
 module crates/compute/kerf-sim/src/mpm/transfer.rs
 module crates/compute/kerf-sim/src/obstacle.rs
 module crates/compute/kerf-sim/src/port_hamiltonian.rs pub
@@ -1090,7 +1093,8 @@ module crates/compute/kerf-sim/src/solver/ccd.rs
 module crates/compute/kerf-sim/src/solver/extended_contacts.rs
 module crates/compute/kerf-sim/src/solver/mod.rs pub lines=2071
 module crates/compute/kerf-sim/src/stl.rs pub
-module crates/compute/kerf-sim/src/surface.rs pub lines=1726
+module crates/compute/kerf-sim/src/surface.rs pub lines=1725
+module crates/compute/kerf-sim/src/tet.rs
 module crates/compute/kerf-sim/src/variational.rs pub
 module crates/compute/kerf-sim/src/world.rs pub
 module crates/compute/kerf-track/src/camera.rs pub
@@ -1311,7 +1315,8 @@ module crates/engine/kerf-compose/src/draw/three_d/world.rs
 module crates/engine/kerf-compose/src/draw/titles.rs
 module crates/engine/kerf-compose/src/frames.rs
 module crates/engine/kerf-compose/src/lib.rs
-module crates/engine/kerf-compose/src/sim_gpu.rs pub lines=1212
+module crates/engine/kerf-compose/src/sim_gpu/aov.rs
+module crates/engine/kerf-compose/src/sim_gpu/mod.rs pub lines=909
 module crates/engine/kerf-compose/src/worldsheet.rs
 module crates/engine/kerf-decode/src/footage.rs pub lines=1032
 module crates/engine/kerf-decode/src/lib.rs
@@ -1409,7 +1414,7 @@ module crates/engine/kerf-world/src/scene_glb/json.rs pub
 module crates/engine/kerf-world/src/scene_glb/shapes.rs pub
 module crates/engine/kerf-world/src/scene_glb/textures.rs pub
 module crates/engine/kerf-world/src/sensors_foley.rs pub
-module crates/engine/kerf-world/src/sim_graph.rs pub lines=2475
+module crates/engine/kerf-world/src/sim_graph.rs pub lines=2408
 module crates/engine/kerf-world/src/sim_graph/coupled.rs
 module crates/engine/kerf-world/src/volume.rs pub
 module tools/kerf-icon/src/lib.rs

@@ -39,6 +39,8 @@ pub struct CosseratRodConfig {
     pub friction: f64,
     /// XPBD Gauss-Seidel iterations per step.
     pub solver_iters: usize,
+    /// Enable spatial-hashed segment-segment rod-rod self-collision projection (default `true`).
+    pub enable_self_collision: bool,
 }
 
 impl Default for CosseratRodConfig {
@@ -54,6 +56,7 @@ impl Default for CosseratRodConfig {
             angular_damping: 0.5,
             friction: 0.5,
             solver_iters: 12,
+            enable_self_collision: true,
         }
     }
 }
@@ -646,6 +649,11 @@ impl CosseratRod {
                     }
                 }
             }
+
+            // 2d. Spatial-hashed segment-segment rod-rod self-collision projection (|e1 - e2| > 1).
+            if self.config.enable_self_collision && n_seg >= 3 {
+                self.project_self_collisions();
+            }
         }
 
         // 3. Recover consistent velocities from XPBD position/orientation deltas.
@@ -810,8 +818,7 @@ fn node_vs_collider(p: [f64; 3], radius: f64, col: &Collider) -> Option<([f64; 3
 }
 
 fn quat_align_z(dir: [f64; 3]) -> Quat {
-    let t = normalize_or(dir, [0.0, 0.0, 1.0]);
-    quat_between_unit_vecs([0.0, 0.0, 1.0], t)
+    quat_between_unit_vecs([0.0, 0.0, 1.0], normalize_or(dir, [0.0, 0.0, 1.0]))
 }
 
 fn quat_between_unit_vecs(a: [f64; 3], b: [f64; 3]) -> Quat {
@@ -820,37 +827,51 @@ fn quat_between_unit_vecs(a: [f64; 3], b: [f64; 3]) -> Quat {
         return Quat::IDENTITY;
     }
     if c < -1.0 + 1e-12 {
-        let ortho = if a[0].abs() < 0.9 {
-            cross3(a, [1.0, 0.0, 0.0])
-        } else {
-            cross3(a, [0.0, 1.0, 0.0])
-        };
+        let ortho = cross3(
+            a,
+            if a[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            },
+        );
         return Quat::from_axis_angle(ortho, std::f64::consts::PI);
     }
     let v = cross3(a, b);
     Quat::new(1.0 + c, v[0], v[1], v[2]).normalized()
 }
 
+impl CosseratRod {
+    /// Spatial-hashed segment-segment self-collision projection (`|e1 - e2| > 1`) with radius
+    /// separation `2 * radius` and tangential Coulomb friction.
+    fn project_self_collisions(&mut self) {
+        crate::ipc::project_rod_self_collisions(
+            &mut self.positions,
+            &self.prev_positions,
+            &self.inv_masses,
+            self.orientations.len(),
+            self.config.radius,
+            self.config.friction,
+        );
+    }
+}
+
 #[inline]
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-
 #[inline]
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-
 #[inline]
 fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
     [a[0] * s, a[1] * s, a[2] * s]
 }
-
 #[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-
 #[inline]
 fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
@@ -859,19 +880,17 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[0] * b[1] - a[1] * b[0],
     ]
 }
-
 #[inline]
 fn len3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
-
 #[inline]
-fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+fn normalize_or(v: [f64; 3], fb: [f64; 3]) -> [f64; 3] {
     let l = len3(v);
     if l > 1e-12 && l.is_finite() {
-        [v[0] / l, v[1] / l, v[2] / l]
+        mul3(v, 1.0 / l)
     } else {
-        fallback
+        fb
     }
 }
 
@@ -944,7 +963,6 @@ mod tests {
         );
         rod.pin_node(0, None);
         rod.pin_node(8, None);
-        // Apply a 90-degree twist at the clamped root frame.
         let twist_q = Quat::from_axis_angle([0.0, 0.0, 1.0], std::f64::consts::FRAC_PI_2);
         rod.pin_orientation(0, Some(twist_q));
 
@@ -952,7 +970,6 @@ mod tests {
             rod.step(1.0 / 240.0, &[]);
         }
         let d1_end = rod.orientations.last().unwrap().rotate_vec([1.0, 0.0, 0.0]);
-        // Free end should have twisted substantially toward +Y.
         assert!(
             d1_end[1] > 0.6,
             "expected twist propagation along rod, got d1_end={d1_end:?}"
@@ -1030,6 +1047,43 @@ mod tests {
         assert!(
             len_err < 0.05,
             "rod length drift too high under GEODE: {len_err}"
+        );
+    }
+
+    #[test]
+    fn cosserat_rod_self_collision_separates_crossing_strands() {
+        let mut rod = CosseratRod::straight(
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            4,
+            CosseratRodConfig {
+                gravity: [0.0; 3],
+                radius: 0.08,
+                stretch_compliance: 10.0,
+                bend_compliance: 10.0,
+                solver_iters: 12,
+                enable_self_collision: true,
+                ..Default::default()
+            },
+        );
+        // Fold segment 3 (nodes 3..4) right across segment 0 (nodes 0..1) at distance 0.02 < 2*radius=0.16.
+        rod.positions[0] = [0.0, 0.0, 0.0];
+        rod.positions[1] = [0.4, 0.0, 0.0];
+        rod.positions[2] = [0.5, 0.3, 0.0];
+        rod.positions[3] = [0.2, 0.02, -0.2];
+        rod.positions[4] = [0.2, 0.02, 0.2];
+        rod.prev_positions = rod.positions.clone();
+        rod.step(1.0 / 120.0, &[]);
+        let (pa, pb, _, _) = crate::ipc::closest_points_segment_segment(
+            rod.positions[0],
+            rod.positions[1],
+            rod.positions[3],
+            rod.positions[4],
+        );
+        let sep = len3(sub3(pa, pb));
+        assert!(
+            sep > 0.12,
+            "rod-rod self-collision should push crossing segments apart toward 2*radius=0.16, got {sep}"
         );
     }
 }

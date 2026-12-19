@@ -9,11 +9,12 @@
 use std::collections::{HashMap, HashSet};
 
 use kerf_oracle::{
-    GeodeSheafEdge, GeodeSheafGraph, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING,
-    GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_ANGULAR,
-    GEODE_FIBER_RIGID_LINEAR,
+    GeodeSheafEdge, GeodeSheafGraph, GEODE_EDGE_CONTACT, GEODE_EDGE_FSI_COUPLE,
+    GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
+    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
 };
 
+use super::sync::finalize_sheaf_graph;
 use super::{ArenaEventKind, BodyKind, NodeKind, WorldArena};
 
 /// Canonical 2-domain physics operator partition over [`WorldArena`].
@@ -72,7 +73,7 @@ pub struct WorldArenaActiveGeodeMap {
     pub node_roles: Vec<GeodeNodeRole>,
 }
 
-const MAT3_EYE: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+pub(super) const MAT3_EYE: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
 /// Bidirectional index map between [`WorldArena`] SoA slots and [`GeodeSheafGraph`] nodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +92,7 @@ fn mat3_diag(s: f32) -> [f32; 9] {
 }
 
 #[inline]
-fn safe_unit3(v: [f32; 3], fallback: [f32; 3]) -> ([f32; 3], f32) {
+pub(super) fn safe_unit3(v: [f32; 3], fallback: [f32; 3]) -> ([f32; 3], f32) {
     let n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
     if n2.is_finite() && n2 > 1e-16 {
         let len = n2.sqrt();
@@ -346,6 +347,57 @@ impl WorldArena {
                 }
             }
         }
+        let [gnx, gny, gnz] = [
+            self.grid.dims[0] as usize,
+            self.grid.dims[1] as usize,
+            self.grid.dims[2] as usize,
+        ];
+        let (bnx, bny, bnz) = (gnx.div_ceil(4), gny.div_ceil(4), gnz.div_ceil(4));
+        let brick_h = 4.0 * self.grid.voxel_size.max(1e-4);
+        let brick_rad = 0.87 * brick_h;
+        let active_bricks_raw: Vec<(usize, usize, usize, [f32; 3], f32)> = if gnx > 0
+            && gny > 0
+            && gnz > 0
+            && self.grid.voxel_size > 0.0
+            && self.grid.cell_summary.len() == bnx * bny * bnz
+            && self.grid.active_bricks > 0
+        {
+            (0..bnz)
+                .flat_map(|bz| {
+                    (0..bny).flat_map(move |by| {
+                        (0..bnx).filter_map(move |bx| {
+                            let bm = self.grid.cell_summary[bx + bnx * (by + bny * bz)][3];
+                            (bm > 0.0).then(|| {
+                                (
+                                    bx,
+                                    by,
+                                    bz,
+                                    [
+                                        self.grid.origin[0] + (bx as f32 + 0.5) * brick_h,
+                                        self.grid.origin[1] + (by as f32 + 0.5) * brick_h,
+                                        self.grid.origin[2] + (bz as f32 + 0.5) * brick_h,
+                                    ],
+                                    bm,
+                                )
+                            })
+                        })
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for b in 0..nb {
+            let (p, r2) = (
+                self.bodies.pos_inv_mass[b],
+                (self.bodies.extents_radius[b][3].max(0.05) + brick_rad).powi(2),
+            );
+            if active_bricks_raw.iter().any(|&(_, _, _, bc, _)| {
+                (p[0] - bc[0]).powi(2) + (p[1] - bc[1]).powi(2) + (p[2] - bc[2]).powi(2) <= r2
+            }) {
+                coupled_bodies[b] = true;
+            }
+        }
 
         let mut body_lin_node = vec![None; nb];
         let mut body_ang_node = vec![None; nb];
@@ -358,20 +410,20 @@ impl WorldArena {
 
         for b in 0..nb {
             let fo = self.bodies.flags_owner[b];
-            let in_cc = active_contacts.contains(&fo[1]) || coupled_bodies[b];
-            if self.body_solver_domain(b, in_cc) != ArenaSolverDomain::Geode {
+            if self.body_solver_domain(b, active_contacts.contains(&fo[1]) || coupled_bodies[b])
+                != ArenaSolverDomain::Geode
+            {
                 continue;
             }
-            let is_art = fo[0] == BodyKind::ArticulationLink as u32;
-            let is_kin = fo[0] == BodyKind::KinematicSolid as u32;
-            let pos = [
-                self.bodies.pos_inv_mass[b][0],
-                self.bodies.pos_inv_mass[b][1],
-                self.bodies.pos_inv_mass[b][2],
-            ];
-            let inv_m = self.bodies.pos_inv_mass[b][3];
-            let body_dynamic = !is_art && !is_kin && inv_m.is_finite() && inv_m > 0.0;
-
+            let (is_art, is_kin) = (
+                fo[0] == BodyKind::ArticulationLink as u32,
+                fo[0] == BodyKind::KinematicSolid as u32,
+            );
+            let (pm, inv_m) = (self.bodies.pos_inv_mass[b], self.bodies.pos_inv_mass[b][3]);
+            let (pos, body_dynamic) = (
+                [pm[0], pm[1], pm[2]],
+                !is_art && !is_kin && inv_m.is_finite() && inv_m > 0.0,
+            );
             body_lin_node[b] = Some(fiber_kind.len() as u32);
             fiber_kind.push(GEODE_FIBER_RIGID_LINEAR);
             node_pos.push(pos);
@@ -379,13 +431,6 @@ impl WorldArena {
                 node_roles.push(GeodeNodeRole::DynamicDof);
                 free_mask.push(true);
                 d_mass.push(mat3_diag(inv_dt2 / inv_m));
-            } else {
-                node_roles.push(GeodeNodeRole::ContactBoundary);
-                free_mask.push(false);
-                d_mass.push(MAT3_EYE);
-            }
-
-            if body_dynamic {
                 body_ang_node[b] = Some(fiber_kind.len() as u32);
                 fiber_kind.push(GEODE_FIBER_RIGID_ANGULAR);
                 node_pos.push(pos);
@@ -403,6 +448,10 @@ impl WorldArena {
                 });
                 free_mask.push(ang_free);
                 d_mass.push(iw_block);
+            } else {
+                node_roles.push(GeodeNodeRole::ContactBoundary);
+                free_mask.push(false);
+                d_mass.push(MAT3_EYE);
             }
         }
 
@@ -411,22 +460,19 @@ impl WorldArena {
                 continue;
             }
             sim_node[i] = Some(fiber_kind.len() as u32);
-            let kind_raw = self.nodes.kind_owner[i][0];
-            fiber_kind.push(if kind_raw == NodeKind::CosseratRodNode as u32 {
-                GEODE_FIBER_COSSERAT_ROD
-            } else {
-                GEODE_FIBER_DEFORMABLE
-            });
-            node_pos.push([
-                self.nodes.pos_mass[i][0],
-                self.nodes.pos_mass[i][1],
-                self.nodes.pos_mass[i][2],
-            ]);
-            let m = self.nodes.pos_mass[i][3];
-            if m.is_finite() && m > 0.0 {
+            fiber_kind.push(
+                if self.nodes.kind_owner[i][0] == NodeKind::CosseratRodNode as u32 {
+                    GEODE_FIBER_COSSERAT_ROD
+                } else {
+                    GEODE_FIBER_DEFORMABLE
+                },
+            );
+            let pm = self.nodes.pos_mass[i];
+            node_pos.push([pm[0], pm[1], pm[2]]);
+            if pm[3].is_finite() && pm[3] > 0.0 {
                 node_roles.push(GeodeNodeRole::DynamicDof);
                 free_mask.push(true);
-                d_mass.push(mat3_diag(m * inv_dt2));
+                d_mass.push(mat3_diag(pm[3] * inv_dt2));
             } else {
                 node_roles.push(GeodeNodeRole::ContactBoundary);
                 free_mask.push(false);
@@ -446,12 +492,10 @@ impl WorldArena {
                 None
             }
         };
-
         let mut entity_to_body: HashMap<u32, usize> = HashMap::with_capacity(nb);
         for (b, fo) in self.bodies.flags_owner.iter().enumerate() {
             entity_to_body.entry(fo[1]).or_insert(b);
         }
-
         let mut raw_edges: Vec<GeodeSheafEdge> =
             Vec::with_capacity(extra_edges.len() + self.obs_out.events.len());
         for &e in extra_edges {
@@ -494,6 +538,85 @@ impl WorldArena {
             });
         }
         self.push_contact_event_edges(dt, &entity_to_body, &|b| body_lin_node[b], &mut raw_edges);
+
+        if !active_bricks_raw.is_empty() {
+            let mut brick_node = vec![None::<u32>; bnx * bny * bnz];
+            let mut b_nids = Vec::with_capacity(active_bricks_raw.len());
+            for &(bx, by, bz, bc, bm) in &active_bricks_raw {
+                let nid = fiber_kind.len() as u32;
+                brick_node[bx + bnx * (by + bny * bz)] = Some(nid);
+                fiber_kind.push(GEODE_FIBER_SCALAR_FIELD);
+                free_mask.push(true);
+                node_roles.push(GeodeNodeRole::DynamicDof);
+                d_mass.push(mat3_diag((bm * inv_dt2).clamp(1e-3, 1e8)));
+                node_pos.push(bc);
+                b_nids.push(nid);
+            }
+            let push_fsi =
+                |raw_edges: &mut Vec<GeodeSheafEdge>, a: u32, b: u32, dp: [f32; 3], k: f32| {
+                    let (dir, dist) = safe_unit3(dp, [0.0, 1.0, 0.0]);
+                    raw_edges.push(GeodeSheafEdge {
+                        src: a.min(b),
+                        dst: a.max(b),
+                        stiffness: k,
+                        rest_len: dist.max(1e-3),
+                        edge_dir: if a < b {
+                            dir
+                        } else {
+                            [-dir[0], -dir[1], -dir[2]]
+                        },
+                        strain: 0.0,
+                        edge_kind: GEODE_EDGE_FSI_COUPLE,
+                        iso_ratio: 0.0,
+                    });
+                };
+            for (&(bx, by, bz, bc, bm), &nid) in active_bricks_raw.iter().zip(&b_nids) {
+                let k_fsi = (bm * inv_dt2).clamp(1.0, 1e6);
+                for (dx, dy, dz, axis) in [
+                    (1usize, 0, 0, [1.0, 0.0, 0.0]),
+                    (0, 1, 0, [0.0, 1.0, 0.0]),
+                    (0, 0, 1, [0.0, 0.0, 1.0]),
+                ] {
+                    if bx + dx < bnx
+                        && by + dy < bny
+                        && bz + dz < bnz
+                        && let Some(nbr) =
+                            brick_node[(bx + dx) + bnx * ((by + dy) + bny * (bz + dz))]
+                    {
+                        raw_edges.push(GeodeSheafEdge {
+                            src: nid.min(nbr),
+                            dst: nid.max(nbr),
+                            stiffness: k_fsi,
+                            rest_len: brick_h,
+                            edge_dir: axis,
+                            strain: 0.0,
+                            edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                            iso_ratio: 1.0,
+                        });
+                    }
+                }
+                for (b, &bn_opt) in body_lin_node.iter().enumerate() {
+                    if let Some(bn) = bn_opt {
+                        let p = self.bodies.pos_inv_mass[b];
+                        let dp = [bc[0] - p[0], bc[1] - p[1], bc[2] - p[2]];
+                        let r = self.bodies.extents_radius[b][3].max(0.05) + brick_rad;
+                        if dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2] <= r * r {
+                            push_fsi(&mut raw_edges, bn, nid, dp, k_fsi);
+                        }
+                    }
+                }
+                let r_sim2 = (1.25 * brick_h).powi(2);
+                for (i, &sn_opt) in sim_node.iter().enumerate() {
+                    if let Some(sn) = sn_opt {
+                        let p = self.nodes.pos_mass[i];
+                        let dp = [bc[0] - p[0], bc[1] - p[1], bc[2] - p[2]];
+                        if dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2] <= r_sim2 {
+                            push_fsi(&mut raw_edges, sn, nid, dp, k_fsi);
+                        }
+                    }
+                }
+            }
+        }
 
         let graph = finalize_sheaf_graph(fiber_kind, free_mask, d_mass, node_pos, raw_edges);
         (
@@ -725,116 +848,6 @@ impl WorldArena {
             sim_node,
         };
         (graph, map)
-    }
-}
-
-fn finalize_sheaf_graph(
-    fiber_kind: Vec<u8>,
-    free_mask: Vec<bool>,
-    d_mass: Vec<[f32; 9]>,
-    node_pos: Vec<[f32; 3]>,
-    mut raw_edges: Vec<GeodeSheafEdge>,
-) -> GeodeSheafGraph {
-    let num_nodes = fiber_kind.len();
-    raw_edges.sort_by_key(|e| (e.src, e.dst));
-    let mut edges = Vec::with_capacity(raw_edges.len());
-    let mut idx = 0usize;
-    while idx < raw_edges.len() {
-        let first = raw_edges[idx];
-        let key = (first.src, first.dst);
-        let mut k_sum = first.stiffness;
-        let mut rl_sum = first.stiffness * first.rest_len;
-        let mut dir_sum = [
-            first.stiffness * first.edge_dir[0],
-            first.stiffness * first.edge_dir[1],
-            first.stiffness * first.edge_dir[2],
-        ];
-        let mut strain_sum = first.stiffness * first.strain;
-        let mut iso_sum = first.stiffness * first.iso_ratio;
-        let mut kind = first.edge_kind;
-        idx += 1;
-        while idx < raw_edges.len() && (raw_edges[idx].src, raw_edges[idx].dst) == key {
-            let e = raw_edges[idx];
-            k_sum += e.stiffness;
-            rl_sum += e.stiffness * e.rest_len;
-            dir_sum[0] += e.stiffness * e.edge_dir[0];
-            dir_sum[1] += e.stiffness * e.edge_dir[1];
-            dir_sum[2] += e.stiffness * e.edge_dir[2];
-            strain_sum += e.stiffness * e.strain;
-            iso_sum += e.stiffness * e.iso_ratio;
-            kind = kind.max(e.edge_kind);
-            idx += 1;
-        }
-        let wn = k_sum.max(1e-12);
-        let (edge_dir, _) = safe_unit3(dir_sum, first.edge_dir);
-        edges.push(GeodeSheafEdge {
-            src: key.0,
-            dst: key.1,
-            stiffness: wn,
-            rest_len: rl_sum / wn,
-            edge_dir,
-            strain: (strain_sum / wn).clamp(-5.0, 5.0),
-            edge_kind: kind,
-            iso_ratio: (iso_sum / wn).clamp(0.0, 1.0),
-        });
-    }
-
-    let mut d_stiff = vec![[0.0f32; 9]; num_nodes];
-    for e in &edges {
-        let k_par = e.stiffness;
-        let k_perp = if e.edge_kind == GEODE_EDGE_COUPLING {
-            k_par
-        } else {
-            0.05 * k_par
-        };
-        let dk = k_par - k_perp;
-        let n = e.edge_dir;
-        let block = [
-            k_perp + dk * n[0] * n[0],
-            dk * n[0] * n[1],
-            dk * n[0] * n[2],
-            dk * n[1] * n[0],
-            k_perp + dk * n[1] * n[1],
-            dk * n[1] * n[2],
-            dk * n[2] * n[0],
-            dk * n[2] * n[1],
-            k_perp + dk * n[2] * n[2],
-        ];
-        for node_idx in [e.src as usize, e.dst as usize] {
-            if free_mask[node_idx] {
-                for c in 0..9 {
-                    d_stiff[node_idx][c] += block[c];
-                }
-            }
-        }
-    }
-
-    let mut d_phys = vec![MAT3_EYE; num_nodes];
-    let mut stiff_ratio = vec![0.0f32; num_nodes];
-    for v in 0..num_nodes {
-        if !free_mask[v] {
-            continue;
-        }
-        for c in 0..9 {
-            d_phys[v][c] = d_mass[v][c] + d_stiff[v][c];
-        }
-        let tr_s = d_stiff[v][0] + d_stiff[v][4] + d_stiff[v][8];
-        let tr_p = (d_phys[v][0] + d_phys[v][4] + d_phys[v][8]).max(1e-12);
-        stiff_ratio[v] = (tr_s / tr_p).clamp(0.0, 1.0);
-    }
-
-    GeodeSheafGraph {
-        num_nodes,
-        fiber_kind,
-        free_mask,
-        d_phys,
-        d_mass: Some(d_mass),
-        stiff_ratio,
-        edges,
-        rigid_pairs: None,
-        d_rigid6: None,
-        node_pos: Some(node_pos),
-        nullspace_zero_mean: None,
     }
 }
 
@@ -1246,6 +1259,80 @@ mod tests {
         assert!(
             quad > 0.0 && quad.is_finite(),
             "active operator must be SPD: {quad}"
+        );
+    }
+
+    #[test]
+    fn world_arena_active_geode_emits_cross_grade_fsi_couple_edges_and_builds_spd_op() {
+        use crate::fluid::{FluidConfig, FluidEmitter, FluidGrid};
+        let mut world = CoupledMultiphysicsWorld::default();
+        world.rigid_bodies.push(RigidBody::dynamic_box(
+            [0.0, 0.25, 0.0],
+            [0.0; 3],
+            [0.12, 0.12, 0.12],
+            2.0,
+        ));
+        let mut fluid = FluidGrid::new(FluidConfig {
+            dims: [8, 8, 8],
+            voxel_size: 0.1,
+            origin: [-0.4, 0.0, -0.4],
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        let em = [FluidEmitter {
+            center: [0.0, 0.25, 0.0],
+            radius: 0.25,
+            density_rate: 8.0,
+            temperature: 600.0,
+            fuel_rate: 0.0,
+            velocity: [0.0, 1.5, 0.0],
+        }];
+        fluid.step(&em, 0.02);
+        world.fluid = Some(fluid);
+
+        let mut arena = WorldArena::new();
+        arena.sync_from_coupled(&world, 1.0 / 60.0, 1, 1.0 / 60.0);
+        let (graph, _) = arena.to_geode_active_graph(&[]);
+        assert!(
+            graph.fiber_kind.contains(&GEODE_FIBER_SCALAR_FIELD),
+            "active graph must contain Grade-0 fluid brick nodes"
+        );
+        assert!(
+            graph.fiber_kind.contains(&GEODE_FIBER_RIGID_LINEAR),
+            "fluid-immersed rigid body must be promoted to Grade-1"
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.edge_kind == GEODE_EDGE_FSI_COUPLE),
+            "active graph must emit Cross-Grade GEODE_EDGE_FSI_COUPLE edges"
+        );
+
+        let mut reg = kerf_oracle::OracleRegistry::zero_model();
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.arena.fsi_geode",
+            kerf_oracle::GeodeHyper::nano(),
+            true,
+            107,
+        )
+        .unwrap();
+        reg.embedded.variational_step = Some(std::sync::Arc::new(
+            kerf_oracle::CapsuleGeodeSlot::new(std::sync::Arc::new(cap)).unwrap(),
+        ));
+        let (op, _) = arena
+            .build_geode_active_operator(&[], &[], &reg)
+            .expect("FSI operator built")
+            .unwrap();
+        let x: Vec<f64> = (0..graph.num_nodes * 3)
+            .map(|i| ((i as f64) * 0.37).cos())
+            .collect();
+        let mut y = vec![0.0f64; x.len()];
+        op.apply_spd(&x, &mut y).unwrap();
+        let q: f64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
+        assert!(
+            q > 0.0 && q.is_finite(),
+            "Cross-Grade FSI operator must be SPD: {q}"
         );
     }
 }

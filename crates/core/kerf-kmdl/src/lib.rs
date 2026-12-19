@@ -705,13 +705,13 @@ mod tests {
     #[test]
     fn parses_legacy_architecture_alias_and_ignores_extra_fields() {
         let arch_only: KmdlManifest = serde_json::from_str(
-            r#"{"model_id":"kerf.legacy","version":"4.0.0","architecture":"geode","slot":"variational_step","tensors":[]}"#,
+            r#"{"model_id":"kerf.legacy","version":"0001","architecture":"geode","slot":"variational_step","tensors":[]}"#,
         )
         .expect("architecture-only manifest");
         assert_eq!(arch_only.family, "geode");
 
         let both_keys: KmdlManifest = serde_json::from_str(
-            r#"{"model_id":"kerf.py","version":"4.0.0","family":"geode","architecture":"geode","slot":"variational_step","tensors":[]}"#,
+            r#"{"model_id":"kerf.py","version":"0001","family":"geode","architecture":"geode","slot":"variational_step","tensors":[]}"#,
         )
         .expect("family+architecture manifest matching geode/kmdl.py");
         assert_eq!(both_keys.family, "geode");

@@ -1,4 +1,4 @@
-//! GEODE 4.0 weight unpacking, JSON config + `geode_hyper[32]` loading, activation helpers,
+//! GEODE 0001 weight unpacking, JSON config + `geode_hyper[32]` loading, activation helpers,
 //! and deterministic synthetic `.kmdl` capsule builder for tests and benchmarks.
 
 use crate::generated::{
@@ -81,7 +81,7 @@ pub(crate) struct GeodeSgsWeights {
     pub hidden: usize,
 }
 
-/// Unpacked `f32` weights for a validated GEODE 4.0 `.kmdl` archive.
+/// Unpacked `f32` weights for a validated GEODE 0001 `.kmdl` archive.
 #[derive(Clone, Debug)]
 pub struct GeodeWeights {
     pub model_id: String,
@@ -116,46 +116,32 @@ pub struct GeodeWeights {
     pub(crate) sgs_flux: Option<GeodeSgsWeights>,
 }
 
-/// Parse a numeric `major.minor[.patch]` version tag.
-pub fn parse_geode_version(version: &str) -> Result<(u32, u32), String> {
+/// Parse a 4-digit zero-padded sequential GEODE revision tag (`0001`, `0002`, ..., `9999`).
+pub fn parse_geode_version(version: &str) -> Result<u32, String> {
     let trimmed = version.trim();
-    let mut parts = trimmed.split('.');
-    let major = parts
-        .next()
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<u32>().ok());
-    let minor = parts
-        .next()
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse::<u32>().ok());
-    let patch_ok = match parts.next() {
-        None => true,
-        Some(p) => {
-            !p.is_empty()
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && p.parse::<u32>().is_ok()
-                && parts.next().is_none()
-        }
-    };
-    match (major, minor, patch_ok) {
-        (Some(maj), Some(min), true) => Ok((maj, min)),
-        _ => Err(format!(
-            "GEODE version must use numeric major.minor[.patch], got '{version}'"
-        )),
+    if trimmed.len() == 4
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(rev) = trimmed.parse::<u32>()
+        && rev >= 1
+    {
+        return Ok(rev);
     }
+    Err(format!(
+        "GEODE version must be a 4-digit zero-padded revision starting at 0001, got '{version}'"
+    ))
 }
 
 fn check_len(name: &str, got: usize, expected: usize) -> Result<(), String> {
     if got != expected {
         return Err(format!(
-            "GEODE 4.0 tensor '{name}' length mismatch: got {got}, expected {expected}"
+            "GEODE {GEODE_MODEL_VERSION} tensor '{name}' length mismatch: got {got}, expected {expected}"
         ));
     }
     Ok(())
 }
 
 impl GeodeWeights {
-    /// Validate and unpack a GEODE 4.0 [`ModelCapsule`] under the single-active-generation policy.
+    /// Validate and unpack a GEODE [`ModelCapsule`] under the single-active-revision policy.
     pub fn from_capsule(capsule: &ModelCapsule) -> Result<Self, String> {
         let m = &capsule.manifest;
         if !m.family.is_empty() && !m.family.eq_ignore_ascii_case(GEODE_MODEL_FAMILY) {
@@ -164,17 +150,17 @@ impl GeodeWeights {
                 m.family
             ));
         }
-        let (maj, _) = parse_geode_version(&m.version)?;
-        if maj != GEODE_MODEL_GENERATION {
+        let rev = parse_geode_version(&m.version)?;
+        if rev != GEODE_MODEL_GENERATION {
             return Err(format!(
-                "GEODE single-generation runtime requires {GEODE_MODEL_GENERATION}.x capsules, got '{}' (re-export with GEODE {GEODE_MODEL_VERSION})",
+                "GEODE single-generation runtime requires version {GEODE_MODEL_VERSION} capsules, got '{}' (re-export with GEODE {GEODE_MODEL_VERSION})",
                 m.version
             ));
         }
 
         let cfg: GeodeConfig = if let Some(parsed) = capsule
             .config_as::<GeodeConfig>()
-            .map_err(|e| format!("parsing GEODE 4.0 manifest.config JSON: {e}"))?
+            .map_err(|e| format!("parsing GEODE {GEODE_MODEL_VERSION} manifest.config JSON: {e}"))?
         {
             parsed
         } else {
@@ -418,7 +404,7 @@ impl DetPrng {
     }
 }
 
-/// Build a deterministic, verified GEODE 4.0 `.kmdl` capsule (initialized near the textbook
+/// Build a deterministic, verified GEODE 0001 `.kmdl` capsule (initialized near the textbook
 /// Gamblet Galerkin V-cycle matching `GeodeSolver._init_near_optimal_vcycle`) with both JSON
 /// `manifest.config` and `geode_hyper[32]` tensors.
 pub fn build_geode_capsule(
@@ -437,7 +423,7 @@ pub fn build_geode_capsule(
     let mut builder = ModelCapsule::builder(model_id, GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY)
         .with_config(&cfg)
         .with_metadata("family", "GEODE")
-        .with_metadata("generation", GEODE_MODEL_GENERATION.to_string())
+        .with_metadata("generation", GEODE_MODEL_VERSION)
         .with_metadata("license", GEODE_NONCOMMERCIAL_LICENSE)
         .with_metadata("weight_dtype", if use_f16 { "f16" } else { "f32" });
 

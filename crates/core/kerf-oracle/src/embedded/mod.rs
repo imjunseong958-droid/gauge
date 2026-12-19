@@ -882,6 +882,23 @@ impl EmbeddedRegistry {
         Ok(diag)
     }
 
+    /// Preflight and install a pre-built variational capsule + slot (e.g. `GpuAcceleratedGeodeSlot`)
+    /// in one pass without cloning the capsule or constructing `CapsuleGeodeSlot` twice.
+    pub fn install_prebuilt_variational_capsule(
+        &mut self,
+        capsule: Arc<ModelCapsule>,
+        slot: Arc<dyn VariationalStepSlot>,
+    ) -> Result<OracleDiagnostic, OracleDiagnostic> {
+        let diag = preflight_capsule(&capsule, &self.budget, None);
+        if !diag.ok {
+            return Err(diag);
+        }
+        let kind = capsule.manifest.slot;
+        self.variational_step = Some(slot);
+        self.capsules.insert(kind, capsule);
+        Ok(diag)
+    }
+
     pub fn manifest(&self) -> EmbeddedManifest {
         let mut capsule_digests = BTreeMap::new();
         for (&slot, cap) in &self.capsules {

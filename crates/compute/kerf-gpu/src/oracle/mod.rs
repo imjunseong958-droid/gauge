@@ -127,8 +127,18 @@ pub struct GpuCapsuleHandle {
     pub model_id: String,
     pub slab_bytes: u64,
     pub(crate) weight_buffer: wgpu::Buffer,
+    pub(crate) f32_offsets: HashMap<String, u32>,
     pub(crate) geode_slot: Option<Arc<kerf_oracle::CapsuleGeodeSlot>>,
     pub(crate) geode_offsets_buffer: Option<wgpu::Buffer>,
+}
+
+impl GpuCapsuleHandle {
+    /// Return the `f32`-word offset of `name` inside the uploaded VRAM `weight_buffer`
+    /// (accounting for transparent F16 -> F32 slab unpacking at upload time).
+    #[inline]
+    pub(crate) fn word_offset(&self, name: &str) -> Option<u32> {
+        self.f32_offsets.get(name).copied()
+    }
 }
 
 /// SHA-256 content-addressed VRAM cache for `.kmdl` weight slabs with LRU budget eviction.
@@ -223,6 +233,7 @@ impl DeviceWeightCache {
             model_id: capsule.manifest.model_id.clone(),
             slab_bytes: needed,
             weight_buffer,
+            f32_offsets,
             geode_slot,
             geode_offsets_buffer,
         });
@@ -318,9 +329,8 @@ impl Gpu {
         if total == 0 || residual.len() != total {
             return None;
         }
-        let w_spec = capsule.tensor_spec("stencil_weights").ok()?;
-        let w_offset_words = u32::try_from(w_spec.byte_offset / 4).ok()?;
         let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
+        let w_offset_words = handle.word_offset("stencil_weights")?;
 
         let elements = u32::try_from(total).ok()?;
         let out_bytes = (total as u64).checked_mul(4)?;
@@ -484,15 +494,12 @@ impl Gpu {
         {
             return None;
         }
-        let w_off = u32::try_from(w_spec.byte_offset / 4).ok()?;
+        let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
+        let w_off = handle.word_offset(params.weight_name)?;
         let (b_off, has_bias) = match params.bias_name {
-            Some(bn) => {
-                let bs = capsule.tensor_spec(bn).ok()?;
-                (u32::try_from(bs.byte_offset / 4).ok()?, 1u32)
-            }
+            Some(bn) => (handle.word_offset(bn)?, 1u32),
             None => (0u32, 0u32),
         };
-        let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
         let total = params.rows.checked_mul(d_out)?;
         let elements = u32::try_from(total).ok()?;
         let out_bytes = (total as u64).checked_mul(4)?;
@@ -1079,6 +1086,7 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.01,
                 edge_kind: GEODE_EDGE_COUPLING,
+                iso_ratio: 0.5,
             })
             .collect();
         let graph = GeodeSheafGraph {
@@ -1089,6 +1097,8 @@ mod tests {
             d_mass: Some(d_mass),
             stiff_ratio: vec![0.8; n],
             edges,
+            rigid_pairs: None,
+            d_rigid6: None,
             node_pos: None,
             nullspace_zero_mean: None,
         };

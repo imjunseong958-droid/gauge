@@ -20,6 +20,39 @@ use super::{
 };
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 
+/// Declarative time-integration scheme for MPM solvers (`explicit_apic` or `implicit_cg`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MpmIntegratorSpec {
+    #[default]
+    ExplicitApic,
+    ImplicitCg {
+        #[serde(default = "default_mpm_cg_iters")]
+        max_cg_iters: usize,
+        #[serde(default = "default_mpm_cg_tol")]
+        tol: f64,
+    },
+}
+
+fn default_mpm_cg_iters() -> usize {
+    32
+}
+fn default_mpm_cg_tol() -> f64 {
+    1e-4
+}
+
+impl MpmIntegratorSpec {
+    pub fn to_sim(self) -> kerf_sim::MpmIntegrator {
+        match self {
+            Self::ExplicitApic => kerf_sim::MpmIntegrator::ExplicitApic,
+            Self::ImplicitCg { max_cg_iters, tol } => kerf_sim::MpmIntegrator::ImplicitCg {
+                max_cg_iters: max_cg_iters.max(1),
+                tol: tol.max(1e-10),
+            },
+        }
+    }
+}
+
 /// Deformable DEC soft-surface / cloth substrate participating in [`super::SimSolverSpec::Coupled`]
 /// and [`crate::env::EnvSpec`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -254,6 +287,8 @@ impl Continua<'_> {
                 origin: ms.origin,
                 gravity,
                 material: MpmMaterial::from(&ms.material),
+                integrator: ms.integrator.to_sim(),
+                flip_ratio: ms.flip_ratio.clamp(0.0, 1.0),
                 ..MpmConfig::default()
             })
             .map_err(|e| EngineError::msg(format!("initializing {whose} mpm: {e}")))?;

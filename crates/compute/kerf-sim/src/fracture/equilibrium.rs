@@ -267,10 +267,16 @@ fn build_cluster_geode_graph(
             (0.5 * (mat[o + k / 3][o + k % 3] + mat[o + k % 3][o + k / 3])) as f32
         })
     };
+    let (mut rigid_pairs, mut d_rigid6) = (Vec::new(), Vec::new());
     for li in 0..m {
         if !pinned[li] {
             (d_phys[li], d_phys[m + li]) = (block3(&diag[li], 0), block3(&diag[li], 3));
             (stiff_ratio[li], stiff_ratio[m + li]) = (1.0, 1.0);
+            rigid_pairs.push([li as u32, (m + li) as u32]);
+            d_rigid6.push(std::array::from_fn(|k| {
+                let (r, c) = (k / 6, k % 6);
+                (0.5 * (diag[li][r][c] + diag[li][c][r])) as f32
+            }));
         }
     }
     let mut edges = Vec::with_capacity(elems.len() * 2);
@@ -297,6 +303,7 @@ fn build_cluster_geode_graph(
                 edge_dir: dir,
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_COUPLING,
+                iso_ratio: 0.5,
             });
         }
     }
@@ -314,6 +321,8 @@ fn build_cluster_geode_graph(
         d_mass: None,
         stiff_ratio,
         edges,
+        rigid_pairs: (!rigid_pairs.is_empty()).then_some(rigid_pairs),
+        d_rigid6: (!d_rigid6.is_empty()).then_some(d_rigid6),
         node_pos: Some(node_pos),
         nullspace_zero_mean: None,
     }
@@ -754,11 +763,7 @@ pub(super) fn shatter_piece_voronoi(
         }
     }
     let span = sub3(hi, lo);
-    let impact_clamped = [
-        impact_local[0].clamp(lo[0], hi[0]),
-        impact_local[1].clamp(lo[1], hi[1]),
-        impact_local[2].clamp(lo[2], hi[2]),
-    ];
+    let impact_clamped = [0, 1, 2].map(|k| impact_local[k].clamp(lo[k], hi[k]));
 
     let mut sites = Vec::with_capacity(sub_sites);
     let golden_angle = 2.399_963_229_728_653_5_f64;
@@ -768,16 +773,10 @@ pub(super) fn shatter_piece_voronoi(
         let theta = golden_angle * i as f64;
         let z = 1.0 - 2.0 * t;
         let xy = (1.0 - z * z).max(0.0).sqrt();
-        let offset = [
-            xy * theta.cos() * rad * span[0].max(1e-3),
-            z * rad * span[1].max(1e-3),
-            xy * theta.sin() * rad * span[2].max(1e-3),
-        ];
-        sites.push([
-            (impact_clamped[0] + offset[0]).clamp(lo[0] + 1e-4, hi[0] - 1e-4),
-            (impact_clamped[1] + offset[1]).clamp(lo[1] + 1e-4, hi[1] - 1e-4),
-            (impact_clamped[2] + offset[2]).clamp(lo[2] + 1e-4, hi[2] - 1e-4),
-        ]);
+        let dir = [xy * theta.cos(), z, xy * theta.sin()];
+        sites.push([0, 1, 2].map(|k| {
+            (impact_clamped[k] + dir[k] * rad * span[k].max(1e-3)).clamp(lo[k] + 1e-4, hi[k] - 1e-4)
+        }));
     }
 
     let frac = voronoi_fracture(shard_geo_local, &sites, "inside").ok()?;
@@ -813,23 +812,16 @@ pub(super) fn shatter_piece_voronoi(
             world.next_piece_id += 1;
             id
         };
+        let is_dyn = parent.inv_mass > 0.0;
         let new_piece = FracturePiece {
             piece_id,
             pose: Se3::new(parent.pose.rot, world_com),
             vel: sub_vel,
             omega: parent.omega,
             mass: props.mass,
-            inv_mass: if parent.inv_mass > 0.0 {
-                1.0 / props.mass
-            } else {
-                0.0
-            },
-            inv_inertia_local: if parent.inv_mass > 0.0 {
-                [
-                    1.0 / props.inertia_diag[0],
-                    1.0 / props.inertia_diag[1],
-                    1.0 / props.inertia_diag[2],
-                ]
+            inv_mass: if is_dyn { 1.0 / props.mass } else { 0.0 },
+            inv_inertia_local: if is_dyn {
+                props.inertia_diag.map(|x| 1.0 / x)
             } else {
                 [0.0; 3]
             },

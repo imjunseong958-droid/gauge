@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use kerf_geom::lie::{Quat, Se3, Twist};
+use kerf_geom::lie::{Se3, Twist};
 use kerf_geom::skel::LinkShape;
 use kerf_geom::vdb::SparseSdf;
 
@@ -448,6 +448,8 @@ pub struct CoupledMultiphysicsWorld {
     pub rods: Vec<CosseratRod>,
     pub gravity: [f64; 3],
     pub cloth_contact_margin: f64,
+    /// Enable triangle-level IPC self-collision for the coupled cloth surface.
+    pub cloth_self_collision: bool,
 }
 
 impl Default for CoupledMultiphysicsWorld {
@@ -464,6 +466,7 @@ impl Default for CoupledMultiphysicsWorld {
             rods: Vec::new(),
             gravity: [0.0, -9.81, 0.0],
             cloth_contact_margin: 0.015,
+            cloth_self_collision: false,
         }
     }
 }
@@ -578,12 +581,6 @@ impl CoupledMultiphysicsWorld {
         let solids = self.build_dynamic_solids();
         let mut total_reactions = vec![SolidReaction::default(); solids.len()];
         let mut report = CouplingStepReport::default();
-        let geode_slot = oracle_reg
-            .embedded
-            .variational_step
-            .as_ref()
-            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
-        let fluid_precond = crate::fluid::select_fluid_preconditioner(oracle_reg);
 
         // 1. MPM <-> DynamicSolids two-way coupling (ZeroModel explicit APIC, or Geode for ImplicitCg)
         if let Some(mpm) = &mut self.mpm {
@@ -595,85 +592,101 @@ impl CoupledMultiphysicsWorld {
                 accumulate_reactions(&mut total_reactions, &mpm_reactions);
         }
 
-        // 2. FluidGrid (Domain 2 GEODE Grade-0 coarse-brick SPD + Track 6 GENERIC SGS) <-> DynamicSolids
+        // 2. FluidGrid (cached Grade-0 GEODE SPD + mutually-exclusive Track 6 SGS) <-> DynamicSolids
         if let Some(fluid) = &mut self.fluid {
-            if let Some(slot) = geode_slot {
-                let _ = fluid.apply_geode_sgs_closure(dt as f32, slot.as_ref());
-            }
-            report.fluid_used_geode = fluid_precond.is_some();
-            let fluid_reactions = fluid.step_coupled_with_preconditioner(
+            let (fluid_reactions, used_geode) = fluid.step_coupled_with_oracle(
                 &self.fluid_emitters,
                 dt as f32,
                 &solids,
-                fluid_precond.as_deref(),
+                oracle_reg,
             );
+            report.fluid_used_geode = used_geode;
             report.fluid_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &fluid_reactions);
         }
 
-        // 3. Soft-surface / Cloth (Domain 2 GEODE variational IPC with VBD fallback) <-> DynamicSolids
+        // 3. Soft-surface / Cloth (GEODE + PlanarDatFilter IPC with deterministic L-BFGS IPC fallback)
         if let Some((spec, state)) = &mut self.cloth {
             let mut cloth_spec = spec.clone();
             cloth_spec.gravity = self.gravity;
-            let mut stepped_ipc = false;
-            if let Some(slot) = oracle_reg.embedded.variational_step.as_ref() {
-                let ipc_planes: Vec<crate::ipc::IpcObstacle> = self
-                    .static_colliders
-                    .iter()
-                    .filter_map(|c| match *c {
-                        Collider::Plane { normal, offset } => {
-                            let n = normalize_or(normal, [0.0, 1.0, 0.0]);
-                            Some(crate::ipc::IpcObstacle::Plane {
-                                point: mul3(n, offset),
-                                normal: n,
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let ipc_cfg = crate::ipc::IpcConfig {
-                    d_hat: self.cloth_contact_margin.max(1e-3),
-                    kappa: 250.0,
-                    enable_self_collision: false,
-                    ccd_eta: 0.85,
-                };
-                let opt_cfg = kerf_oracle::OptimizeConfig {
-                    max_iters: 24,
-                    grad_tol: 1e-4,
-                    require_monotone_descent: true,
-                };
-                let fallback_driver = (oracle_reg.physics.descriptor().kind
-                    == kerf_oracle::OracleBackendKind::ZeroModel)
-                    .then(|| {
-                        kerf_oracle::GuardedVariationalDriver::new(
-                            Arc::clone(slot),
-                            None,
-                            Arc::clone(&oracle_reg.physics),
-                        )
-                    });
-                let optimizer: &dyn kerf_oracle::PhysicsOptimizer = fallback_driver
-                    .as_ref()
-                    .map_or(oracle_reg.physics.as_ref(), |d| d);
-                if let Ok((next, outcome)) = crate::ipc::step_surface_ipc(
+            let ipc_planes: Vec<crate::ipc::IpcObstacle> = self
+                .static_colliders
+                .iter()
+                .filter_map(|c| match *c {
+                    Collider::Plane { normal, offset } => {
+                        let n = normalize_or(normal, [0.0, 1.0, 0.0]);
+                        Some(crate::ipc::IpcObstacle::Plane {
+                            point: mul3(n, offset),
+                            normal: n,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            let ipc_cfg = crate::ipc::IpcConfig {
+                d_hat: self.cloth_contact_margin.max(1e-3),
+                kappa: 250.0,
+                enable_self_collision: self.cloth_self_collision,
+                ccd_eta: 0.85,
+            };
+            let opt_cfg = kerf_oracle::OptimizeConfig {
+                max_iters: 24,
+                grad_tol: 1e-4,
+                require_monotone_descent: true,
+            };
+            let ctx = kerf_oracle::OracleContext::default();
+            let lbfgs_fb = Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default());
+            let geode_driver = oracle_reg
+                .embedded
+                .variational_step
+                .as_ref()
+                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
+                .map(|slot| {
+                    let fb: Arc<dyn kerf_oracle::PhysicsOptimizer> =
+                        if oracle_reg.physics.descriptor().kind
+                            == kerf_oracle::OracleBackendKind::ZeroModel
+                        {
+                            Arc::clone(&oracle_reg.physics)
+                        } else {
+                            Arc::clone(&lbfgs_fb) as Arc<dyn kerf_oracle::PhysicsOptimizer>
+                        };
+                    crate::ipc::build_surface_ipc_driver(
+                        &cloth_spec,
+                        &ipc_planes,
+                        Arc::clone(slot),
+                        fb,
+                        true,
+                    )
+                });
+            let active_opt: &dyn kerf_oracle::PhysicsOptimizer = match geode_driver.as_ref() {
+                Some(d) => d,
+                None => lbfgs_fb.as_ref(),
+            };
+            let step_res = crate::ipc::step_surface_ipc(
+                &cloth_spec,
+                state,
+                dt,
+                &ipc_planes,
+                ipc_cfg,
+                active_opt,
+                &opt_cfg,
+                &ctx,
+            )
+            .or_else(|_| {
+                crate::ipc::step_surface_ipc(
                     &cloth_spec,
                     state,
                     dt,
                     &ipc_planes,
                     ipc_cfg,
-                    optimizer,
+                    lbfgs_fb.as_ref(),
                     &opt_cfg,
-                    &kerf_oracle::OracleContext::default(),
-                ) {
-                    (*state, stepped_ipc, report.cloth_used_geode) =
-                        (next, true, !outcome.fallback_used);
-                }
-            }
-            if !stepped_ipc {
-                let vbd = crate::surface::VbdConfig {
-                    iterations: 6,
-                    ..Default::default()
-                };
-                let _ = crate::surface::solve_surface_vbd(&cloth_spec, state, dt, &[], vbd);
+                    &ctx,
+                )
+            });
+            if let Ok((next, outcome)) = step_res {
+                *state = next;
+                report.cloth_used_geode = geode_driver.is_some() && !outcome.fallback_used;
             }
             let cloth_reactions =
                 couple_cloth_with_solids(spec, state, &solids, dt, self.cloth_contact_margin);
@@ -691,11 +704,7 @@ impl CoupledMultiphysicsWorld {
 
         // 5. Route accumulated reaction wrenches/impulses back into Articulations & RigidBodies
         //    with Scattering / Wave-Variable Robin Impedance Stabilization (Anderson & Spong 1989;
-        //    Causin-Gerbeau-Nobile 2005):
-        //    - Characteristic Robin impedance `Z = m_added / dt`, damping effective impulse transfer
-        //      by `m_solid / (m_solid + m_added)` for BOTH `RigidBody` and `ArticulationLink`.
-        //    - Reduces identically to raw Newton impulse when `m_added == 0`, while strictly
-        //      preventing added-mass energy blowup when `m_added >> m_solid`.
+        //    Causin-Gerbeau-Nobile 2005).
         for (si, (solid, reaction)) in solids.iter().zip(total_reactions.iter()).enumerate() {
             report.reactions.push((solid.owner, *reaction));
             if reaction.contact_samples == 0 {
@@ -749,8 +758,6 @@ impl CoupledMultiphysicsWorld {
                             .get(link)
                             .map_or(1.0, |j| j.inertia.mass.max(1e-3));
                         let i_link = (0.4 * m_link * r_char * r_char).max(1e-5);
-                        // Robin / wave-variable scattering gain: `alpha = m_link / (m_link + m_added)`
-                        // in `(0, 1]`, guaranteeing strictly passive added-mass attenuation.
                         let alpha_lin = m_link / (m_link + m_added);
                         let alpha_ang = i_link / (i_link + i_added);
                         let lin_stab = mul3(reaction.linear_impulse, alpha_lin);
@@ -768,8 +775,7 @@ impl CoupledMultiphysicsWorld {
                         && body.is_dynamic()
                     {
                         let m_solid = 1.0 / body.inv_mass;
-                        let m_eff = m_solid + m_added;
-                        let inv_m_eff = 1.0 / m_eff;
+                        let inv_m_eff = 1.0 / (m_solid + m_added);
                         body.twist.v = add3(body.twist.v, mul3(reaction.linear_impulse, inv_m_eff));
 
                         let ang_local =
@@ -789,44 +795,74 @@ impl CoupledMultiphysicsWorld {
             }
         }
 
-        // 6. Step articulations & dynamic rigid bodies under gravity, static colliders, and
-        //    dynamic rigid-rigid contact pairs.
+        // 6. Step articulations & dynamic rigid bodies via full XPBD `step_world` (exact OBB/
+        //    Capsule/Convex/Mesh contact manifolds, Coulomb friction, rotational inertia & events).
         for art in &mut self.articulations {
             art.step(dt, &self.static_colliders, &mut self.rigid_bodies);
         }
-        let g = self.gravity;
-        for body in &mut self.rigid_bodies {
-            if !body.is_dynamic() {
-                continue;
-            }
-            body.twist.v = add3(body.twist.v, mul3(g, dt));
-            body.pose.trans = add3(body.pose.trans, mul3(body.twist.v, dt));
-            let dq = Quat::exp(mul3(body.twist.omega, dt));
-            body.pose.rot = (dq * body.pose.rot).normalized();
-            for col in &self.static_colliders {
-                if let Collider::Plane { normal, offset } = col {
-                    let n = normalize_or(*normal, [0.0, 1.0, 0.0]);
-                    let r = match body.collider {
-                        Collider::Sphere { radius } => radius,
-                        Collider::Box { half_extents } => half_extents[1],
-                        _ => 0.05,
-                    };
-                    let dist = dot3(body.pose.trans, n) - *offset;
-                    if dist < r {
-                        body.pose.trans = add3(body.pose.trans, mul3(n, r - dist));
-                        let vn = dot3(body.twist.v, n);
-                        if vn < 0.0 {
-                            body.twist.v =
-                                sub3(body.twist.v, mul3(n, (1.0 + body.restitution) * vn));
-                        }
-                    }
-                }
-            }
-        }
-        resolve_rigid_rigid_contacts(&mut self.rigid_bodies);
+        let rigid_events = step_rigid_bodies_xpbd(
+            &mut self.rigid_bodies,
+            &self.static_colliders,
+            self.gravity,
+            dt,
+            2,
+        );
+        report.impulse_events.extend(rigid_events);
 
         Ok(report)
     }
+}
+
+/// Step a slice of [`RigidBody`]s against `static_colliders` using Kerf's full XPBD rigid-body
+/// solver (`crate::solver::step_world`) instead of ad-hoc Euler/sphere approximations, returning
+/// all emitted contact impact and sliding-friction [`crate::arena::ArenaImpulseEvent`]s.
+pub fn step_rigid_bodies_xpbd(
+    bodies: &mut [RigidBody],
+    static_colliders: &[Collider],
+    gravity: [f64; 3],
+    dt: f64,
+    substeps: u32,
+) -> Vec<crate::arena::ArenaImpulseEvent> {
+    if bodies.is_empty() || !(dt.is_finite() && dt > 0.0) {
+        return Vec::new();
+    }
+    let dyn_count = bodies.len();
+    let mut all_bodies = Vec::with_capacity(dyn_count + static_colliders.len());
+    all_bodies.extend_from_slice(bodies);
+    for col in static_colliders {
+        all_bodies.push(RigidBody {
+            pose: Se3::IDENTITY,
+            twist: Twist::ZERO,
+            inv_mass: 0.0,
+            inv_inertia: [0.0; 3],
+            collider: col.clone(),
+            restitution: 0.2,
+            friction: 0.6,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            spawn_flicks: 0,
+        });
+    }
+    let step_flicks = ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
+    let spec = crate::world::WorldSpec {
+        gravity,
+        substeps: substeps.max(1),
+        step_flicks,
+        bodies: Vec::new(),
+        constraints: Vec::new(),
+        particles: None,
+    };
+    let mut state = crate::world::WorldState {
+        step: 0,
+        time: kerf_model::Time::ZERO,
+        bodies: all_bodies,
+        particles: Vec::new(),
+        next_particle_id: 0,
+        contact_impulses: Vec::new(),
+    };
+    crate::solver::step_world(&spec, &mut state);
+    bodies.clone_from_slice(&state.bodies[..dyn_count]);
+    state.contact_impulses
 }
 
 /// Accumulate per-solid subsystem reactions into `total` and return summed linear impulse norm.
@@ -840,68 +876,6 @@ fn accumulate_reactions(total: &mut [SolidReaction], delta: &[SolidReaction]) ->
         norm_sum += len3(r.linear_impulse);
     }
     norm_sum
-}
-
-/// Resolve pairwise elastic/frictional contacts between dynamic & static rigid spheres/boxes.
-fn resolve_rigid_rigid_contacts(bodies: &mut [RigidBody]) {
-    let n = bodies.len();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let inv_mi = if bodies[i].is_dynamic() {
-                bodies[i].inv_mass
-            } else {
-                0.0
-            };
-            let inv_mj = if bodies[j].is_dynamic() {
-                bodies[j].inv_mass
-            } else {
-                0.0
-            };
-            let inv_m_sum = inv_mi + inv_mj;
-            if inv_m_sum <= 0.0 {
-                continue;
-            }
-            let r_of = |c: &Collider| match *c {
-                Collider::Sphere { radius } => radius,
-                Collider::Box { half_extents } => {
-                    (half_extents[0] * half_extents[0]
-                        + half_extents[1] * half_extents[1]
-                        + half_extents[2] * half_extents[2])
-                        .sqrt()
-                        * 0.65
-                }
-                _ => 0.0,
-            };
-            let ri = r_of(&bodies[i].collider);
-            let rj = r_of(&bodies[j].collider);
-            if ri <= 0.0 || rj <= 0.0 {
-                continue;
-            }
-            let diff = sub3(bodies[j].pose.trans, bodies[i].pose.trans);
-            let dist = len3(diff);
-            let min_dist = ri + rj;
-            if dist < min_dist {
-                let normal = normalize_or(diff, [0.0, 1.0, 0.0]);
-                let pen = min_dist - dist;
-                let corr = mul3(normal, pen / inv_m_sum);
-                bodies[i].pose.trans = sub3(bodies[i].pose.trans, mul3(corr, inv_mi));
-                bodies[j].pose.trans = add3(bodies[j].pose.trans, mul3(corr, inv_mj));
-
-                let v_rel = sub3(bodies[j].twist.v, bodies[i].twist.v);
-                let vn = dot3(v_rel, normal);
-                if vn < 0.0 {
-                    let e = bodies[i]
-                        .restitution
-                        .min(bodies[j].restitution)
-                        .clamp(0.0, 1.0);
-                    let j_imp = -(1.0 + e) * vn / inv_m_sum;
-                    let imp = mul3(normal, j_imp);
-                    bodies[i].twist.v = sub3(bodies[i].twist.v, mul3(imp, inv_mi));
-                    bodies[j].twist.v = add3(bodies[j].twist.v, mul3(imp, inv_mj));
-                }
-            }
-        }
-    }
 }
 
 #[inline]

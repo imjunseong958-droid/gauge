@@ -430,24 +430,29 @@ pub fn install_kmdl_capsule(
     reg: &mut kerf_oracle::EmbeddedRegistry,
     capsule: kerf_oracle::ModelCapsule,
 ) -> kerf_media::error::Result<kerf_oracle::OracleDiagnostic> {
-    let slot_kind = capsule.manifest.slot;
-    let arch = capsule.manifest.architecture;
-    let cap_arc = Arc::new(capsule.clone());
-    let diag = reg.install_capsule(capsule).map_err(|d| {
+    if capsule.manifest.slot == kerf_oracle::EmbeddedSlotKind::VariationalStep
+        && capsule.manifest.architecture == kerf_oracle::ModelArchitecture::Geode
+    {
+        let cap_arc = Arc::new(capsule);
+        let gpu_slot =
+            GpuAcceleratedGeodeSlot::new(Arc::clone(&cap_arc), reg.budget).map_err(|e| {
+                kerf_media::error::EngineError::msg(format!("wrapping GPU GEODE slot: {e}"))
+            })?;
+        return reg
+            .install_prebuilt_variational_capsule(cap_arc, Arc::new(gpu_slot))
+            .map_err(|d| {
+                kerf_media::error::EngineError::msg(format!(
+                    "kmdl preflight rejected [code={:?} path={}]: {} (fix: {})",
+                    d.code, d.path, d.message, d.fix
+                ))
+            });
+    }
+    reg.install_capsule(capsule).map_err(|d| {
         kerf_media::error::EngineError::msg(format!(
             "kmdl preflight rejected [code={:?} path={}]: {} (fix: {})",
             d.code, d.path, d.message, d.fix
         ))
-    })?;
-    if slot_kind == kerf_oracle::EmbeddedSlotKind::VariationalStep
-        && arch == kerf_oracle::ModelArchitecture::Geode
-    {
-        let gpu_slot = GpuAcceleratedGeodeSlot::new(cap_arc, reg.budget).map_err(|e| {
-            kerf_media::error::EngineError::msg(format!("wrapping GPU GEODE slot: {e}"))
-        })?;
-        reg.variational_step = Some(Arc::new(gpu_slot));
-    }
-    Ok(diag)
+    })
 }
 
 /// Pre-flight memory budget guard checked before allocating a 3D MAC fluid grid, preventing OOM
@@ -549,30 +554,12 @@ pub fn build_cloth_optimizer_from_kmdl(
     } else {
         return Ok(fallback);
     };
-    let filter: Option<Arc<dyn kerf_oracle::GeometricFilter>> = if use_planar_dat {
-        let masses = spec.operator().mass();
-        let mut inv_mass = Vec::with_capacity(masses.len() * 3);
-        for (i, &a) in masses.iter().enumerate() {
-            let im = if spec.pinned.get(i).copied().unwrap_or(false) {
-                0.0
-            } else {
-                1.0 / (spec.area_density * a).max(1e-9)
-            };
-            inv_mass.extend_from_slice(&[im, im, im]);
-        }
-        Some(Arc::new(kerf_sim::ipc::PlanarDatFilter::new(
-            spec.triangles().to_vec(),
-            obs.to_vec(),
-            &inv_mass,
-            kerf_sim::ipc::PlanarDatConfig::default(),
-        )))
-    } else {
-        None
-    };
-    Ok(Arc::new(kerf_oracle::GuardedVariationalDriver::new(
+    Ok(Arc::new(kerf_sim::ipc::build_surface_ipc_driver(
+        spec,
+        obs,
         slot,
-        filter,
         driver_fallback,
+        use_planar_dat,
     )))
 }
 
@@ -668,7 +655,10 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.0,
                 edge_kind: kerf_oracle::GEODE_EDGE_COUPLING,
+                iso_ratio: 0.5,
             }],
+            rigid_pairs: None,
+            d_rigid6: None,
             node_pos: None,
             nullspace_zero_mean: None,
         };

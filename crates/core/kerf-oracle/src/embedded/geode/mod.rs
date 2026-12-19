@@ -2,23 +2,25 @@
 
 mod operator;
 mod sheaf;
+mod sheaf_6dof;
 mod sheaf_ops;
 mod spec;
 
-pub use operator::{sym_sqrt_and_inv_sqrt_3x3, GeodeLinearOperator};
+pub use operator::GeodeLinearOperator;
 pub use sheaf::{
-    build_geode_amg_hierarchy, robust_scale, GeodeAmgHierarchy, GeodeAmgLevel, GeodeSheafEdge,
-    GeodeSheafGraph,
+    build_geode_amg_hierarchy, build_geode_amg_hierarchy_with_opts, robust_scale,
+    GeodeAmgHierarchy, GeodeAmgLevel, GeodeSheafEdge, GeodeSheafGraph,
 };
+pub use sheaf_6dof::sym_sqrt_and_inv_sqrt_3x3;
 pub use sheaf_ops::extract_geode_level_edge_features;
 pub use spec::{
     build_geode_capsule, check_geode_model_version, parse_geode_model_version, GeodeHyper,
-    GeodePreparedStep, GeodeSgsReport, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING,
-    GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_SCALARS, GEODE_EDGE_SCALARS_V1,
-    GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
-    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
-    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_NODE_SCALARS, GEODE_NODE_SCALARS_V1,
-    GEODE_NONCOMMERCIAL_LICENSE,
+    GeodePreparedStep, GeodeSgsReport, GraphTopologyOwned, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT,
+    GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_SCALARS,
+    GEODE_EDGE_SCALARS_V1, GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_COSSERAT_ROD,
+    GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR,
+    GEODE_FIBER_SCALAR_FIELD, GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_NODE_SCALARS,
+    GEODE_NODE_SCALARS_V1, GEODE_NONCOMMERCIAL_LICENSE,
 };
 
 use super::variational::{VariationalStepInput, VariationalStepMemory, VariationalStepSlot};
@@ -26,15 +28,24 @@ use crate::capsule::{ModelArchitecture, ModelCapsule};
 use crate::physics::SpdOperator;
 use crate::{OracleBackendKind, OracleDescriptor, OracleError, OracleResult};
 use operator::GeodeLevelCache;
-use sheaf::{dot3, mat3_mul_vec, restrict_vec};
+use sheaf::{dot3, mat3_mul_vec, mat_d_mul_vec6_f32, restrict_vec};
 use sheaf_ops::{
-    anisotropic_neighbor_summary, apply_sgs_flux_cpu, extract_level_node_inputs, GeodeWeights,
-    LevelVectors, NodeExtractConfig,
+    anisotropic_neighbor_summary, extract_geode_level_edge_features_6, extract_level_node_inputs,
+    GeodeWeights, LevelVectors, NodeExtractConfig,
 };
-use spec::softplus_f32;
+use spec::{apply_sgs_flux_cpu, softplus_f32};
 use std::sync::Arc;
 
 type GeodeEdgeWeights = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+#[inline]
+fn pad3_to6(v: [f32; 3]) -> [f32; 6] {
+    [v[0], v[1], v[2], 0.0, 0.0, 0.0]
+}
+
+fn mat3_from_slice(s: &[f32]) -> [f32; 9] {
+    [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]]
+}
 
 struct UnpackLevelInputs<'a> {
     lvl_idx: usize,
@@ -44,9 +55,9 @@ struct UnpackLevelInputs<'a> {
     edge_k_norm: Vec<f32>,
     inv_sqrt_deg: Vec<f32>,
     node_heads: &'a [f32],
-    u_basis: Vec<[[f32; 3]; 4]>,
+    u_basis: Vec<[[f32; 6]; 4]>,
     has_trunc: &'a [f32],
-    g_hats: &'a [[f32; 3]],
+    g_hats: &'a [[f32; 6]],
     vecs: LevelVectors<'a>,
 }
 
@@ -82,22 +93,18 @@ impl CapsuleGeodeSlot {
     pub fn hyper(&self) -> GeodeHyper {
         self.hyper
     }
-
     #[inline]
     pub fn edge_out_dim(&self) -> usize {
         self.weights.e_out_dim
     }
-
     #[inline]
     pub fn spd_out_dim(&self) -> usize {
         self.weights.spd_out_dim
     }
-
     #[inline]
     pub fn has_momentum_head(&self) -> bool {
         self.weights.mom_head.is_some()
     }
-
     #[inline]
     pub fn has_sgs_flux_head(&self) -> bool {
         self.weights.sgs_head.is_some()
@@ -117,11 +124,7 @@ impl CapsuleGeodeSlot {
         ))
     }
 
-    fn eval_edge_mlp_cpu(
-        &self,
-        edge_feats: &[f32],
-        num_edges: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    fn eval_edge_mlp_cpu(&self, edge_feats: &[f32], num_edges: usize) -> GeodeEdgeWeights {
         self.weights
             .eval_edge_mlp_cpu(&self.hyper, edge_feats, num_edges)
     }
@@ -136,19 +139,21 @@ impl CapsuleGeodeSlot {
         level: GeodeAmgLevel,
         inp: UnpackLevelInputs<'_>,
     ) -> (GeodeLevelCache, Vec<f32>) {
-        let n = level.num_nodes;
-        let dm = self.hyper.mem_dim;
+        let (n, dm) = (level.num_nodes, self.hyper.mem_dim);
         let stride = 10 + dm;
-        let mut c_diag0 = Vec::with_capacity(n);
-        let mut c_smooth0 = Vec::with_capacity(n);
-        let mut c_rank = Vec::with_capacity(n);
+        let (mut c_diag0_pol, mut c_diag0_rot, mut c_smooth0, mut c_rank) = (
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        );
         let mut h_new = vec![0.0f32; n * dm];
         let mut d_mom =
             (inp.lvl_idx == 0 && self.weights.mom_head.is_some()).then(|| vec![[0.0f32; 3]; n]);
 
         for i in 0..n {
             let o = i * stride;
-            c_diag0.push(softplus_f32(inp.node_heads[o]) + 1e-4);
+            c_diag0_pol.push(softplus_f32(inp.node_heads[o]) + 1e-4);
             c_smooth0.push(softplus_f32(inp.node_heads[o + 1]));
             c_rank.push([
                 softplus_f32(inp.node_heads[o + 2]),
@@ -156,11 +161,16 @@ impl CapsuleGeodeSlot {
                 softplus_f32(inp.node_heads[o + 4]) * inp.has_trunc[i],
                 softplus_f32(inp.node_heads[o + 5]),
             ]);
+            c_diag0_rot.push(softplus_f32(inp.node_heads[o + 6]) + 1e-4);
             if let Some(dm_vec) = d_mom.as_mut() {
-                let b1 = 0.95 * inp.node_heads[o + 7].tanh();
-                let b2 = 0.50 * inp.node_heads[o + 8].tanh();
-                let b3 = 0.80 * inp.node_heads[o + 9].tanh();
-                let g_raw_n = dot3(inp.vecs.g[i], inp.vecs.g[i]).sqrt();
+                let (b1, b2, b3) = (
+                    0.95 * inp.node_heads[o + 7].tanh(),
+                    0.50 * inp.node_heads[o + 8].tanh(),
+                    0.80 * inp.node_heads[o + 9].tanh(),
+                );
+                let gi = [inp.vecs.g[i][0], inp.vecs.g[i][1], inp.vecs.g[i][2]];
+                let gh = [inp.g_hats[i][0], inp.g_hats[i][1], inp.g_hats[i][2]];
+                let g_raw_n = dot3(gi, gi).sqrt();
                 let active = g_raw_n / (g_raw_n + 1e-8 * inp.vecs.s_rob);
                 let ht = inp.has_trunc[i];
                 let rt = [
@@ -168,17 +178,12 @@ impl CapsuleGeodeSlot {
                     inp.vecs.r_trunc[i][1] * ht,
                     inp.vecs.r_trunc[i][2] * ht,
                 ];
-                let proj = dot3(rt, inp.g_hats[i]);
-                let rt_perp = [
-                    rt[0] - proj * inp.g_hats[i][0],
-                    rt[1] - proj * inp.g_hats[i][1],
-                    rt[2] - proj * inp.g_hats[i][2],
-                ];
-                dm_vec[i] = [
-                    active * (b1 * inp.vecs.s1[i][0] + b2 * inp.vecs.s2[i][0] + b3 * rt_perp[0]),
-                    active * (b1 * inp.vecs.s1[i][1] + b2 * inp.vecs.s2[i][1] + b3 * rt_perp[1]),
-                    active * (b1 * inp.vecs.s1[i][2] + b2 * inp.vecs.s2[i][2] + b3 * rt_perp[2]),
-                ];
+                let proj = dot3(rt, gh);
+                for a in 0..3 {
+                    let rt_perp = rt[a] - proj * gh[a];
+                    dm_vec[i][a] =
+                        active * (b1 * inp.vecs.s1[i][a] + b2 * inp.vecs.s2[i][a] + b3 * rt_perp);
+                }
             }
             if dm > 0 {
                 h_new[i * dm..(i + 1) * dm].copy_from_slice(&inp.node_heads[o + 10..o + 10 + dm]);
@@ -198,7 +203,8 @@ impl CapsuleGeodeSlot {
                 edge_w_perp: inp.w_perp,
                 edge_w_prol: inp.w_prol,
                 edge_k_norm: inp.edge_k_norm,
-                c_diag0,
+                c_diag0_pol,
+                c_diag0_rot,
                 c_smooth0,
                 c_rank,
                 u_basis: inp.u_basis,
@@ -210,29 +216,35 @@ impl CapsuleGeodeSlot {
         )
     }
 
-    fn prepare_step_from_hierarchy(
+    pub(super) fn prepare_step_from_hierarchy(
         &self,
         hierarchy: GeodeAmgHierarchy,
         l0: Level0History,
+        rigid_pairs: Option<Vec<[u32; 2]>>,
+        r6_inv_sqrt: Option<Vec<[f32; 36]>>,
         memory: &VariationalStepMemory,
     ) -> GeodePreparedStep {
-        let mut g_lvls = vec![l0.g];
-        let mut s1_lvls = vec![l0.s1];
-        let mut s2_lvls = vec![l0.s2];
-        let mut y_lvls = vec![l0.y];
-        let mut rt_lvls = vec![l0.rt];
-        let mut tr_lvls = vec![l0.tr];
-
+        let (mut g_lvls, mut s1_lvls, mut s2_lvls, mut y_lvls, mut rt_lvls, mut tr_lvls) = (
+            vec![l0.g],
+            vec![l0.s1],
+            vec![l0.s2],
+            vec![l0.y],
+            vec![l0.rt],
+            vec![l0.tr],
+        );
         for lvl in hierarchy.levels.iter().skip(1) {
-            let Some(prev_g_l) = g_lvls.last() else { break };
-            g_lvls.push(restrict_vec(prev_g_l, lvl));
-            for lvls in [&mut s1_lvls, &mut s2_lvls, &mut y_lvls, &mut rt_lvls] {
+            for lvls in [
+                &mut g_lvls,
+                &mut s1_lvls,
+                &mut s2_lvls,
+                &mut y_lvls,
+                &mut rt_lvls,
+            ] {
                 if let Some(p) = lvls.last() {
                     lvls.push(restrict_vec(p, lvl));
                 }
             }
-            let mut tr_c = vec![0.0f32; lvl.num_nodes];
-            let mut cnt = vec![0.0f32; lvl.num_nodes];
+            let (mut tr_c, mut cnt) = (vec![0.0f32; lvl.num_nodes], vec![0.0f32; lvl.num_nodes]);
             if let (Some(f2c), Some(prev_tr)) = (&lvl.fine_to_coarse, tr_lvls.last()) {
                 for (i, &c) in f2c.iter().enumerate() {
                     tr_c[c as usize] += prev_tr[i];
@@ -244,8 +256,7 @@ impl CapsuleGeodeSlot {
             }
             tr_lvls.push(tr_c);
         }
-
-        let (edge_feats_0, edge_k_norm_0, inv_sqrt_deg_0) = extract_geode_level_edge_features(
+        let (edge_feats_0, edge_k_norm_0, inv_sqrt_deg_0) = extract_geode_level_edge_features_6(
             &hierarchy.levels[0],
             &g_lvls[0],
             l0.s_rob,
@@ -290,6 +301,8 @@ impl CapsuleGeodeSlot {
             y_lvls,
             rt_lvls,
             tr_lvls,
+            rigid_pairs,
+            r6_inv_sqrt,
             s_rob: l0.s_rob,
             iteration: l0.iteration,
             edge_feats_0,
@@ -316,16 +329,22 @@ impl CapsuleGeodeSlot {
         }
         let graph = GeodeSheafGraph::from_step_input(input);
         let n = graph.num_nodes;
-        let hierarchy = build_geode_amg_hierarchy(&graph, self.hyper.num_levels, 1e-8);
+        let hierarchy = build_geode_amg_hierarchy_with_opts(
+            &graph,
+            self.hyper.num_levels,
+            1e-8,
+            self.hyper.use_6dof_coarse,
+            self.hyper.use_true_sheaf,
+        );
         let lvl0 = &hierarchy.levels[0];
-
-        let mut g_tilde0 = vec![[0.0f32; 3]; n];
-        let mut s1_0 = vec![[0.0f32; 3]; n];
-        let mut s2_0 = vec![[0.0f32; 3]; n];
-        let mut y_0 = vec![[0.0f32; 3]; n];
-        let mut rt_0 = vec![[0.0f32; 3]; n];
-        let mut tr_0 = vec![0.0f32; n];
-
+        let (mut g_tilde0, mut s1_0, mut s2_0, mut y_0, mut rt_0, mut tr_0) = (
+            vec![[0.0f32; 6]; n],
+            vec![[0.0f32; 6]; n],
+            vec![[0.0f32; 6]; n],
+            vec![[0.0f32; 6]; n],
+            vec![[0.0f32; 6]; n],
+            vec![0.0f32; n],
+        );
         let prev_g = input.grad_history.last().copied();
         let prev_d1 = input.delta_history.last().copied();
         let prev_d2 = input
@@ -334,7 +353,6 @@ impl CapsuleGeodeSlot {
             .checked_sub(2)
             .and_then(|k| input.delta_history.get(k).copied());
         let prev_prop = input.proposed_delta_history.last().copied();
-
         let mut g_norms = Vec::with_capacity(n);
         for i in 0..n {
             if !lvl0.free_mask[i] {
@@ -342,37 +360,38 @@ impl CapsuleGeodeSlot {
                 continue;
             }
             let b = i * 3;
-            let gp = [input.grad[b], input.grad[b + 1], input.grad[b + 2]];
-            let gt = mat3_mul_vec(&lvl0.d_inv_sqrt[i], gp);
-            g_tilde0[i] = gt;
+            let (di, ds) = (
+                mat3_from_slice(lvl0.block(&lvl0.d_inv_sqrt, i)),
+                mat3_from_slice(lvl0.block(&lvl0.d_sqrt, i)),
+            );
+            let gt = mat3_mul_vec(&di, [input.grad[b], input.grad[b + 1], input.grad[b + 2]]);
+            g_tilde0[i] = pad3_to6(gt);
             g_norms.push(dot3(gt, gt).sqrt());
-
             if let Some(pg) = prev_g
                 && pg.len() == d
             {
-                let pgt = mat3_mul_vec(&lvl0.d_inv_sqrt[i], [pg[b], pg[b + 1], pg[b + 2]]);
-                y_0[i] = [gt[0] - pgt[0], gt[1] - pgt[1], gt[2] - pgt[2]];
+                let pgt = mat3_mul_vec(&di, [pg[b], pg[b + 1], pg[b + 2]]);
+                y_0[i] = pad3_to6([gt[0] - pgt[0], gt[1] - pgt[1], gt[2] - pgt[2]]);
             }
             if let Some(pd1) = prev_d1
                 && pd1.len() == d
             {
                 let d1 = [pd1[b], pd1[b + 1], pd1[b + 2]];
-                s1_0[i] = mat3_mul_vec(&lvl0.d_sqrt[i], d1);
+                s1_0[i] = pad3_to6(mat3_mul_vec(&ds, d1));
                 if let Some(pp) = prev_prop
                     && pp.len() == d
                 {
                     let dp = [pp[b], pp[b + 1], pp[b + 2]];
                     let r_phys = [dp[0] - d1[0], dp[1] - d1[1], dp[2] - d1[2]];
-                    rt_0[i] = mat3_mul_vec(&lvl0.d_sqrt[i], r_phys);
-                    let pn = dot3(dp, dp).sqrt();
-                    let tn = dot3(r_phys, r_phys).sqrt();
-                    tr_0[i] = (tn / (pn + 1e-12)).clamp(0.0, 1.0);
+                    rt_0[i] = pad3_to6(mat3_mul_vec(&ds, r_phys));
+                    tr_0[i] = (dot3(r_phys, r_phys).sqrt() / (dot3(dp, dp).sqrt() + 1e-12))
+                        .clamp(0.0, 1.0);
                 }
             }
             if let Some(pd2) = prev_d2
                 && pd2.len() == d
             {
-                s2_0[i] = mat3_mul_vec(&lvl0.d_sqrt[i], [pd2[b], pd2[b + 1], pd2[b + 2]]);
+                s2_0[i] = pad3_to6(mat3_mul_vec(&ds, [pd2[b], pd2[b + 1], pd2[b + 2]]));
             }
         }
         let s_rob = robust_scale(&g_norms, 1e-12);
@@ -388,17 +407,17 @@ impl CapsuleGeodeSlot {
                 s_rob,
                 iteration: input.iteration,
             },
+            None,
+            None,
             memory,
         ))
     }
 
-    /// Assemble the exact SPD [`GeodeLinearOperator`] from pre-evaluated Level-0 EdgeMLP
-    /// `(w_par_0, w_perp_0, w_prol_0)` and NodeMLP+GRU `node_heads_0` (shared by CPU & GPU SPD
-    /// operator paths), returning `(operator, g_tilde_0)` without evaluating a full V-cycle step.
+    /// Assemble the exact SPD [`GeodeLinearOperator`] from pre-evaluated Level-0 EdgeMLP & NodeMLP.
     pub fn finish_operator_with_level0(
         &self,
         prep: GeodePreparedStep,
-        edge_weights_0: (Vec<f32>, Vec<f32>, Vec<f32>),
+        edge_weights_0: GeodeEdgeWeights,
         node_heads_0: &[f32],
         memory: &mut VariationalStepMemory,
     ) -> OracleResult<(GeodeLinearOperator, Vec<[f32; 3]>)> {
@@ -414,15 +433,18 @@ impl CapsuleGeodeSlot {
                     fiber_kind: Vec::new(),
                     nullspace_zero_mean,
                     d_inv_sqrt: Vec::new(),
+                    rigid_pairs: prep.rigid_pairs,
+                    r6_inv_sqrt: prep.r6_inv_sqrt,
                     coarse_poly_alphas: Vec::new(),
                     caches: Vec::new(),
                 },
                 Vec::new(),
             ));
         };
-        let free_mask0 = lvl0.free_mask.clone();
-        let fiber_kind0 = lvl0.fiber_kind.clone();
-        let d_inv_sqrt0 = lvl0.d_inv_sqrt.clone();
+        let (free_mask0, fiber_kind0) = (lvl0.free_mask.clone(), lvl0.fiber_kind.clone());
+        let d_inv_sqrt0: Vec<[f32; 9]> = (0..lvl0.num_nodes)
+            .map(|i| mat3_from_slice(lvl0.block(&lvl0.d_inv_sqrt, i)))
+            .collect();
         let (cache0, mem0_new) = self.unpack_level_cache(
             lvl0,
             UnpackLevelInputs {
@@ -447,15 +469,14 @@ impl CapsuleGeodeSlot {
                 },
             },
         );
-        let mut caches = Vec::with_capacity(n_lvls);
-        let mut new_mems = Vec::with_capacity(n_lvls);
+        let (mut caches, mut new_mems) = (Vec::with_capacity(n_lvls), Vec::with_capacity(n_lvls));
         caches.push(cache0);
         new_mems.push(mem0_new);
 
         for (offset, lvl) in levels_iter.enumerate() {
             let l = offset + 1;
             let lvl_frac = (l as f32) / (n_lvls.saturating_sub(1).max(1) as f32);
-            let (ef, ekn, inv_d) = extract_geode_level_edge_features(
+            let (ef, ekn, inv_d) = extract_geode_level_edge_features_6(
                 &lvl,
                 &prep.g_lvls[l],
                 prep.s_rob,
@@ -522,7 +543,14 @@ impl CapsuleGeodeSlot {
             .copied()
             .map(softplus_f32)
             .collect();
-        let g_t0 = prep.g_lvls.into_iter().next().unwrap_or_default();
+        let g_t0: Vec<[f32; 3]> = prep
+            .g_lvls
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|g| [g[0], g[1], g[2]])
+            .collect();
         Ok((
             GeodeLinearOperator {
                 hyper: self.hyper,
@@ -530,6 +558,8 @@ impl CapsuleGeodeSlot {
                 fiber_kind: fiber_kind0,
                 nullspace_zero_mean,
                 d_inv_sqrt: d_inv_sqrt0,
+                rigid_pairs: prep.rigid_pairs,
+                r6_inv_sqrt: prep.r6_inv_sqrt,
                 coarse_poly_alphas,
                 caches,
             },
@@ -537,12 +567,11 @@ impl CapsuleGeodeSlot {
         ))
     }
 
-    /// Build the exact SPD [`GeodeLinearOperator`] and propose displacement `dq_out` from pre-evaluated
-    /// Level-0 EdgeMLP `(w_par_0, w_perp_0, w_prol_0)` and NodeMLP+GRU `node_heads_0` (GPU offload).
+    /// Build the exact SPD [`GeodeLinearOperator`] and propose displacement `dq_out` from pre-evaluated Level-0 MLPs.
     pub fn finish_step_with_level0(
         &self,
         prep: GeodePreparedStep,
-        edge_weights_0: (Vec<f32>, Vec<f32>, Vec<f32>),
+        edge_weights_0: GeodeEdgeWeights,
         node_heads_0: &[f32],
         memory: &mut VariationalStepMemory,
         dq_out: &mut [f32],
@@ -556,8 +585,7 @@ impl CapsuleGeodeSlot {
         let n = g_t.len();
         let mut d_tot: Vec<[f32; 3]> = p_g.iter().map(|v| [-v[0], -v[1], -v[2]]).collect();
         if let Some(dm) = &op.caches[0].d_mom {
-            let mut g_pg = 0.0f64;
-            let mut g_dm = 0.0f64;
+            let (mut g_pg, mut g_dm) = (0.0f64, 0.0f64);
             for i in 0..n {
                 g_pg += f64::from(dot3(g_t[i], p_g[i]));
                 g_dm += f64::from(dot3(g_t[i], dm[i]));
@@ -579,25 +607,42 @@ impl CapsuleGeodeSlot {
             if op.free_mask[i] {
                 let dq = mat3_mul_vec(&op.d_inv_sqrt[i], d_tot[i]);
                 dq_out[b] = dq[0];
-                if op.fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD {
-                    dq_out[b + 1] = 0.0;
-                    dq_out[b + 2] = 0.0;
+                let (d1, d2) = if op.fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD {
+                    (0.0, 0.0)
                 } else {
-                    dq_out[b + 1] = dq[1];
-                    dq_out[b + 2] = dq[2];
-                }
+                    (dq[1], dq[2])
+                };
+                (dq_out[b + 1], dq_out[b + 2]) = (d1, d2);
             } else {
-                dq_out[b] = 0.0;
-                dq_out[b + 1] = 0.0;
-                dq_out[b + 2] = 0.0;
+                dq_out[b..b + 3].fill(0.0);
+            }
+        }
+        if let (Some(pairs), Some(r6_list)) = (op.rigid_pairs.as_deref(), op.r6_inv_sqrt.as_deref())
+        {
+            for (&[li, ai], r6) in pairs.iter().zip(r6_list) {
+                let (l, a) = (li as usize, ai as usize);
+                if l < n && a < n && op.free_mask[l] && op.free_mask[a] {
+                    let y6 = mat_d_mul_vec6_f32(
+                        r6,
+                        6,
+                        [
+                            d_tot[l][0],
+                            d_tot[l][1],
+                            d_tot[l][2],
+                            d_tot[a][0],
+                            d_tot[a][1],
+                            d_tot[a][2],
+                        ],
+                    );
+                    dq_out[l * 3..l * 3 + 3].copy_from_slice(&y6[0..3]);
+                    dq_out[a * 3..a * 3 + 3].copy_from_slice(&y6[3..6]);
+                }
             }
         }
         op.project_zero_mean_flat(dq_out);
         Ok(op)
     }
 
-    /// Build the exact global SPD preconditioner [`GeodeLinearOperator`] for `input` (usable in
-    /// [`crate::solve_implicit_adjoint_preconditioned`] and Preconditioned L-BFGS / Newton-PCG).
     pub fn build_spd_operator(
         &self,
         input: &VariationalStepInput<'_>,
@@ -606,15 +651,14 @@ impl CapsuleGeodeSlot {
         self.build_spd_operator_with_memory(input, &mut mem)
     }
 
-    fn eval_level0_cpu(&self, prep: &GeodePreparedStep) -> (GeodeEdgeWeights, Vec<f32>) {
+    pub(super) fn eval_level0_cpu(&self, prep: &GeodePreparedStep) -> (GeodeEdgeWeights, Vec<f32>) {
         let lvl0 = &prep.hierarchy.levels[0];
-        let ew = self.eval_edge_mlp_cpu(&prep.edge_feats_0, lvl0.edges.len());
-        let nh = self.eval_node_mlp_cpu(&prep.node_inputs_0, lvl0.num_nodes);
-        (ew, nh)
+        (
+            self.eval_edge_mlp_cpu(&prep.edge_feats_0, lvl0.edges.len()),
+            self.eval_node_mlp_cpu(&prep.node_inputs_0, lvl0.num_nodes),
+        )
     }
 
-    /// Build the exact global SPD preconditioner [`GeodeLinearOperator`] for `input` while updating
-    /// caller-owned rolling memory.
     pub fn build_spd_operator_with_memory(
         &self,
         input: &VariationalStepInput<'_>,
@@ -626,7 +670,10 @@ impl CapsuleGeodeSlot {
         Ok(op)
     }
 
-    fn validate_graph_dims(graph: &GeodeSheafGraph, g_phys: &[[f32; 3]]) -> OracleResult<()> {
+    pub(super) fn validate_graph_dims(
+        graph: &GeodeSheafGraph,
+        g_phys: &[[f32; 3]],
+    ) -> OracleResult<()> {
         let n = graph.num_nodes;
         if g_phys.len() == n
             && graph.fiber_kind.len() == n
@@ -641,111 +688,17 @@ impl CapsuleGeodeSlot {
             ))
         }
     }
-
-    /// Prepare AMG hierarchy and Level-0 inputs directly from a multiphysics [`GeodeSheafGraph`]
-    /// and per-node residual force vectors `g_phys` (shared by CPU & GPU multiphysics SPD paths).
-    pub fn prepare_step_from_graph(
-        &self,
-        graph: &GeodeSheafGraph,
-        g_phys: &[[f32; 3]],
-    ) -> OracleResult<GeodePreparedStep> {
-        Self::validate_graph_dims(graph, g_phys)?;
-        let n = graph.num_nodes;
-        let hierarchy = build_geode_amg_hierarchy(graph, self.hyper.num_levels, 1e-8);
-        let lvl0 = &hierarchy.levels[0];
-        let zm_mean = graph.nullspace_zero_mean.as_ref().map(|zm| {
-            let (mut s, mut c) = (0.0f64, 0usize);
-            for i in 0..n.min(zm.len()) {
-                if zm[i] && lvl0.free_mask[i] {
-                    s += f64::from(g_phys[i][0]);
-                    c += 1;
-                }
-            }
-            if c > 0 {
-                (s / c as f64) as f32
-            } else {
-                0.0
-            }
-        });
-        let mut g_tilde0 = vec![[0.0f32; 3]; n];
-        let mut g_norms = Vec::with_capacity(n);
-        for i in 0..n {
-            if lvl0.free_mask[i] {
-                let mut gp = g_phys[i];
-                if let (Some(mean), Some(zm)) = (zm_mean, graph.nullspace_zero_mean.as_ref())
-                    && i < zm.len()
-                    && zm[i]
-                {
-                    gp[0] -= mean;
-                }
-                if lvl0.fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD {
-                    gp[1] = 0.0;
-                    gp[2] = 0.0;
-                }
-                let gt = mat3_mul_vec(&lvl0.d_inv_sqrt[i], gp);
-                g_tilde0[i] = gt;
-                g_norms.push(dot3(gt, gt).sqrt());
-            } else {
-                g_norms.push(0.0);
-            }
-        }
-        let s_rob = robust_scale(&g_norms, 1e-12);
-        let mem = VariationalStepMemory::default();
-        let zeros = vec![[0.0; 3]; n];
-        Ok(self.prepare_step_from_hierarchy(
-            hierarchy,
-            Level0History {
-                g: g_tilde0,
-                s1: zeros.clone(),
-                s2: zeros.clone(),
-                y: zeros.clone(),
-                rt: zeros,
-                tr: vec![0.0; n],
-                s_rob,
-                iteration: 0,
-            },
-            &mem,
-        ))
-    }
-
-    /// Build the exact global SPD preconditioner [`GeodeLinearOperator`] directly from a
-    /// multiphysics [`GeodeSheafGraph`] and per-node physical force/residual vectors `g_phys`
-    /// (bypassing flat 3-DOF [`VariationalStepInput`] shims for `WorldArena`, `CoupledPhsWorld`,
-    /// `FractureWorld`, `MpmSolver`, `CosseratRod`, and `FluidGrid`).
-    pub fn build_spd_operator_from_graph(
-        &self,
-        graph: &GeodeSheafGraph,
-        g_phys: &[[f32; 3]],
-    ) -> OracleResult<GeodeLinearOperator> {
-        Self::validate_graph_dims(graph, g_phys)?;
-        if graph.num_nodes == 0 {
-            return Ok(GeodeLinearOperator {
-                hyper: self.hyper,
-                free_mask: Vec::new(),
-                fiber_kind: Vec::new(),
-                nullspace_zero_mean: graph.nullspace_zero_mean.clone(),
-                d_inv_sqrt: Vec::new(),
-                coarse_poly_alphas: Vec::new(),
-                caches: Vec::new(),
-            });
-        }
-        let prep = self.prepare_step_from_graph(graph, g_phys)?;
-        let (ew, nh) = self.eval_level0_cpu(&prep);
-        let mut mem = VariationalStepMemory::default();
-        let (op, _) = self.finish_operator_with_level0(prep, ew, &nh, &mut mem)?;
-        Ok(op)
-    }
 }
 
-struct Level0History {
-    g: Vec<[f32; 3]>,
-    s1: Vec<[f32; 3]>,
-    s2: Vec<[f32; 3]>,
-    y: Vec<[f32; 3]>,
-    rt: Vec<[f32; 3]>,
-    tr: Vec<f32>,
-    s_rob: f32,
-    iteration: usize,
+pub(super) struct Level0History {
+    pub(super) g: Vec<[f32; 6]>,
+    pub(super) s1: Vec<[f32; 6]>,
+    pub(super) s2: Vec<[f32; 6]>,
+    pub(super) y: Vec<[f32; 6]>,
+    pub(super) rt: Vec<[f32; 6]>,
+    pub(super) tr: Vec<f32>,
+    pub(super) s_rob: f32,
+    pub(super) iteration: usize,
 }
 
 impl VariationalStepSlot for CapsuleGeodeSlot {
@@ -1813,7 +1766,10 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_COUPLING,
+                iso_ratio: 0.5,
             }],
+            rigid_pairs: None,
+            d_rigid6: None,
             node_pos: Some(vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]]),
             nullspace_zero_mean: None,
         };
@@ -1869,6 +1825,7 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                iso_ratio: 1.0,
             },
             GeodeSheafEdge {
                 src: 1,
@@ -1878,6 +1835,7 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                iso_ratio: 1.0,
             },
             GeodeSheafEdge {
                 src: 2,
@@ -1887,6 +1845,7 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                iso_ratio: 1.0,
             },
             GeodeSheafEdge {
                 src: 3,
@@ -1896,6 +1855,7 @@ mod tests {
                 edge_dir: [0.0, 1.0, 0.0],
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_FSI_COUPLE,
+                iso_ratio: 0.5,
             },
             GeodeSheafEdge {
                 src: 4,
@@ -1905,6 +1865,7 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_ELASTIC,
+                iso_ratio: 1.0,
             },
         ];
         let graph = GeodeSheafGraph {
@@ -1915,6 +1876,8 @@ mod tests {
             d_mass: None,
             stiff_ratio: vec![1.0; n],
             edges,
+            rigid_pairs: None,
+            d_rigid6: None,
             node_pos: None,
             nullspace_zero_mean: Some(vec![true, true, true, true, false, false]),
         };
@@ -1991,6 +1954,268 @@ mod tests {
             "GENERIC SGS must be discrete-time energy passive: before={} after={}",
             rep.ke_before,
             rep.ke_after
+        );
+    }
+
+    #[test]
+    fn geode_v2_track1_6dof_coarse_rigid_nullspace_rrt_and_fsi_flip() {
+        // 3D free-floating bar (6 x 2 x 2 = 24 nodes): coarse levels MUST use 6-DOF stalks,
+        // satisfy R R^T == P_active, and preserve any rigid-body mode S_1(D^{1/2} u_rigid) == D^{1/2} u_rigid!
+        let (nx, ny, nz) = (6usize, 2usize, 2usize);
+        let n = nx * ny * nz;
+        let idx = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
+        let mut node_pos = Vec::with_capacity(n);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    node_pos.push([x as f32 * 0.4, y as f32 * 0.4, z as f32 * 0.4]);
+                }
+            }
+        }
+        let mut edges = Vec::new();
+        let mut d_phys = vec![[10.0f32, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 9.0]; n];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let u = idx(x, y, z);
+                    for (dx, dy, dz) in [
+                        (1, 0, 0),
+                        (0, 1, 0),
+                        (0, 0, 1),
+                        (1, 1, 0),
+                        (1, 0, 1),
+                        (0, 1, 1),
+                        (1, 1, 1),
+                    ] {
+                        if x + dx < nx && y + dy < ny && z + dz < nz {
+                            let v = idx(x + dx, y + dy, z + dz);
+                            let d = [
+                                node_pos[v][0] - node_pos[u][0],
+                                node_pos[v][1] - node_pos[u][1],
+                                node_pos[v][2] - node_pos[u][2],
+                            ];
+                            let (dir, len) = sheaf::safe_unit3(d, 1e-8);
+                            let k = 200.0 / len.max(1e-4);
+                            for node in [u, v] {
+                                for r in 0..3 {
+                                    for col in 0..3 {
+                                        let a = if r == col { 0.8 } else { 0.0 };
+                                        d_phys[node][r * 3 + col] +=
+                                            k * (0.2 * dir[r] * dir[col] + a);
+                                    }
+                                }
+                            }
+                            edges.push(GeodeSheafEdge {
+                                src: u as u32,
+                                dst: v as u32,
+                                stiffness: k,
+                                rest_len: len,
+                                edge_dir: dir,
+                                strain: 0.0,
+                                edge_kind: GEODE_EDGE_ELASTIC,
+                                iso_ratio: 0.8,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let graph = GeodeSheafGraph {
+            num_nodes: n,
+            fiber_kind: vec![GEODE_FIBER_DEFORMABLE; n],
+            free_mask: vec![true; n],
+            d_phys,
+            d_mass: Some(vec![[5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5.0]; n]),
+            stiff_ratio: vec![0.95; n],
+            edges,
+            rigid_pairs: None,
+            d_rigid6: None,
+            node_pos: Some(node_pos),
+            nullspace_zero_mean: None,
+        };
+
+        let hier = build_geode_amg_hierarchy_with_opts(&graph, 3, 1e-8, true, true);
+        assert!(hier.levels.len() >= 2);
+        assert_eq!(hier.levels[0].dof_dim, 3);
+        assert_eq!(hier.levels[1].dof_dim, 6);
+
+        // Verify exact R R^T == P_active per coarse aggregate on every coarse level.
+        for lvl in hier.levels.iter().skip(1) {
+            let f2c = lvl.fine_to_coarse.as_ref().unwrap();
+            let rb = lvl.r_blocks.as_ref().unwrap();
+            let (d, df) = (lvl.dof_dim, lvl.r_fine_dof);
+            let mut rrt = vec![0.0f64; lvl.num_nodes * d * d];
+            for (i, &c) in f2c.iter().enumerate() {
+                let c = c as usize;
+                let r_i = &rb[i * d * df..(i + 1) * d * df];
+                for r in 0..d {
+                    for col in 0..d {
+                        let mut acc = 0.0f64;
+                        for k in 0..df {
+                            acc += f64::from(r_i[r * df + k]) * f64::from(r_i[col * df + k]);
+                        }
+                        rrt[c * d * d + r * d + col] += acc;
+                    }
+                }
+            }
+            for (got, &exp) in rrt.iter().zip(&lvl.p_active) {
+                assert!(
+                    (got - f64::from(exp)).abs() < 1e-4,
+                    "R R^T mismatch: got={got} expected={exp}"
+                );
+            }
+        }
+
+        // Verify coarse 6-DOF Sheaf smoother preserves ANY global rigid-body motion with eigenvalue 1.0!
+        let cap = build_geode_capsule("kerf.geode.track1", GeodeHyper::nano(), false, 19).unwrap();
+        let slot = CapsuleGeodeSlot::new(Arc::new(cap)).unwrap();
+        let g_phys: Vec<[f32; 3]> = (0..n)
+            .map(|i| [((i as f32) * 0.3).sin(), ((i as f32) * 0.7).cos(), 0.2])
+            .collect();
+        let op = slot.build_spd_operator_from_graph(&graph, &g_phys).unwrap();
+        let c1 = &op.caches[1];
+        let lvl1 = &c1.level;
+        assert_eq!(lvl1.dof_dim, 6);
+        // Verify independent rotational c_diag0_rot head is wired on 6-DOF coarse levels.
+        assert!(
+            c1.c_diag0_rot
+                .iter()
+                .zip(&c1.c_diag0_pol)
+                .any(|(r, p)| (r - p).abs() > 1e-6),
+            "v2 7-output spd_head should produce distinct c_diag0_rot and c_diag0_pol"
+        );
+        let p_c = lvl1.node_pos.as_ref().unwrap();
+        let l_c = lvl1.coarse_radius.as_ref().unwrap();
+        let t0 = [0.3f64, -0.7, 1.1];
+        let w0 = [-0.5f64, 0.2, 0.9];
+        let mut v_rigid = Vec::with_capacity(lvl1.num_nodes);
+        for i in 0..lvl1.num_nodes {
+            let p = [
+                f64::from(p_c[i][0]),
+                f64::from(p_c[i][1]),
+                f64::from(p_c[i][2]),
+            ];
+            let u_pol = [
+                t0[0] + w0[1] * p[2] - w0[2] * p[1],
+                t0[1] + w0[2] * p[0] - w0[0] * p[2],
+                t0[2] + w0[0] * p[1] - w0[1] * p[0],
+            ];
+            let lc = f64::from(l_c[i]);
+            let u6 = [
+                u_pol[0],
+                u_pol[1],
+                u_pol[2],
+                lc * w0[0],
+                lc * w0[1],
+                lc * w0[2],
+            ];
+            let ds = lvl1.block(&lvl1.d_sqrt, i);
+            let mut vw = [0.0f64; 6];
+            for r in 0..6 {
+                for col in 0..6 {
+                    vw[r] += f64::from(ds[r * 6 + col]) * u6[col];
+                }
+            }
+            v_rigid.push(vw);
+        }
+        let mut sv = Vec::new();
+        let mut lap = Vec::new();
+        operator::apply_symmetric_sheaf_filter_into(
+            c1,
+            (&c1.edge_w_par, &c1.edge_w_perp),
+            (true, true),
+            &v_rigid,
+            &mut sv,
+            &mut lap,
+        );
+        let max_drift = v_rigid
+            .iter()
+            .zip(&sv)
+            .flat_map(|(a, b)| (0..6).map(move |k| (a[k] - b[k]).abs()))
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_drift < 1e-4,
+            "Coarse 6-DOF rigid-body nullspace drift too high: {max_drift:.3e}"
+        );
+
+        // Verify global SPD symmetry & positivity with 6-DOF coarse + rigid_pairs 6x6 whitening!
+        let mut r6_graph = graph.clone();
+        r6_graph.fiber_kind[0] = GEODE_FIBER_RIGID_LINEAR;
+        r6_graph.fiber_kind[1] = GEODE_FIBER_RIGID_ANGULAR;
+        let mut d6 = [0.0f32; 36];
+        for a in 0..6 {
+            d6[a * 6 + a] = 40.0 + (a as f32) * 5.0;
+        }
+        d6[4] = 4.0;
+        d6[24] = 4.0;
+        r6_graph.rigid_pairs = Some(vec![[0, 1]]);
+        r6_graph.d_rigid6 = Some(vec![d6]);
+        let op6 = slot
+            .build_spd_operator_from_graph(&r6_graph, &g_phys)
+            .unwrap();
+        let u: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.29).sin()).collect();
+        let v: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.61).cos()).collect();
+        let (mut pu, mut pv) = (vec![0.0; n * 3], vec![0.0; n * 3]);
+        op6.apply_spd(&u, &mut pu).unwrap();
+        op6.apply_spd(&v, &mut pv).unwrap();
+        let upv: f64 = u.iter().zip(&pv).map(|(a, b)| a * b).sum();
+        let vpu: f64 = v.iter().zip(&pu).map(|(a, b)| a * b).sum();
+        let upu: f64 = u.iter().zip(&pu).map(|(a, b)| a * b).sum();
+        assert!((upv - vpu).abs() / upv.abs().max(1e-12) < 1e-5);
+        assert!(upu > 0.0);
+
+        // Verify Cross-Grade FSI edge flip invariance: (scalar->solid, +n) == (solid->scalar, -n).
+        let mk_fsi = |flip: bool| {
+            let (src, dst, dir) = if flip {
+                (1u32, 0u32, [0.0, -1.0, 0.0])
+            } else {
+                (0u32, 1u32, [0.0, 1.0, 0.0])
+            };
+            GeodeSheafGraph {
+                num_nodes: 2,
+                fiber_kind: vec![GEODE_FIBER_SCALAR_FIELD, GEODE_FIBER_DEFORMABLE],
+                free_mask: vec![true, true],
+                d_phys: vec![
+                    [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    [20.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0, 0.0, 20.0],
+                ],
+                d_mass: None,
+                stiff_ratio: vec![1.0, 1.0],
+                edges: vec![GeodeSheafEdge {
+                    src,
+                    dst,
+                    stiffness: 12.0,
+                    rest_len: 0.2,
+                    edge_dir: dir,
+                    strain: 0.0,
+                    edge_kind: GEODE_EDGE_FSI_COUPLE,
+                    iso_ratio: 0.5,
+                }],
+                rigid_pairs: None,
+                d_rigid6: None,
+                node_pos: Some(vec![[0.0, 0.0, 0.0], [0.0, 0.2, 0.0]]),
+                nullspace_zero_mean: None,
+            }
+        };
+        let gf = [[1.5f32, 0.0, 0.0], [0.2, -0.8, 0.4]];
+        let op_a = slot
+            .build_spd_operator_from_graph(&mk_fsi(false), &gf)
+            .unwrap();
+        let op_b = slot
+            .build_spd_operator_from_graph(&mk_fsi(true), &gf)
+            .unwrap();
+        let probe = [1.0f64, 0.0, 0.0, 0.3, -0.7, 0.5];
+        let (mut ya, mut yb) = ([0.0; 6], [0.0; 6]);
+        op_a.apply_spd(&probe, &mut ya).unwrap();
+        op_b.apply_spd(&probe, &mut yb).unwrap();
+        let fsi_diff = ya
+            .iter()
+            .zip(&yb)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            fsi_diff < 1e-6,
+            "Cross-Grade FSI operator must be invariant under edge reversal, diff={fsi_diff:.3e}"
         );
     }
 }

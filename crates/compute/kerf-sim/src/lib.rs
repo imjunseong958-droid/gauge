@@ -54,8 +54,9 @@ pub use cache::{
     SurfaceStepDrive, SurfaceTimeline, SurfaceVbdHook, WorldTimeline,
 };
 pub use coupling::{
-    couple_cloth_with_solids, couple_rod_with_solids, CoupledMultiphysicsWorld, CouplingStepReport,
-    DynamicSolid, SolidGeometry, SolidOwner, SolidReaction, SolidSample,
+    couple_cloth_with_solids, couple_rod_with_solids, step_rigid_bodies_xpbd,
+    CoupledMultiphysicsWorld, CouplingStepReport, DynamicSolid, SolidGeometry, SolidOwner,
+    SolidReaction, SolidSample,
 };
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{
@@ -70,10 +71,10 @@ pub use fracture::{
     FractureSimConfig, FractureWorld, GlueBond, PolyhedralInertia, StructuralEquilibriumReport,
 };
 pub use ipc::{
-    build_surface_ipc_problem, ccd_edge_edge_ca, ccd_point_plane, ccd_point_sphere,
-    ccd_point_triangle_ca, closest_point_on_triangle, closest_points_segment_segment, ipc_barrier,
-    step_surface_ipc, IpcConfig, IpcObstacle, IpcSurfaceEnergy, PlanarDatConfig, PlanarDatFilter,
-    PlanarDatReport,
+    build_surface_ipc_driver, build_surface_ipc_problem, ccd_edge_edge_ca, ccd_point_plane,
+    ccd_point_sphere, ccd_point_triangle_ca, closest_point_on_triangle,
+    closest_points_segment_segment, ipc_barrier, step_surface_ipc, IpcConfig, IpcObstacle,
+    IpcSurfaceEnergy, PlanarDatConfig, PlanarDatFilter, PlanarDatReport,
 };
 pub use mpm::{MpmConfig, MpmIntegrator, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;

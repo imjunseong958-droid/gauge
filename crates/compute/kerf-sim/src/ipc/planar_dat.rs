@@ -333,3 +333,61 @@ impl GeometricFilter for PlanarDatFilter {
         self.filter_with_report(q, dq).ccd_alpha
     }
 }
+
+/// Build a [`kerf_oracle::GuardedVariationalDriver`] for a [`crate::surface::SurfaceMeshSpec`]
+/// with optional [`PlanarDatFilter`] (consistent across `coupling`, `cache`, and `backend`).
+pub fn build_surface_ipc_driver(
+    spec: &crate::surface::SurfaceMeshSpec,
+    obs: &[IpcObstacle],
+    slot: std::sync::Arc<dyn kerf_oracle::VariationalStepSlot>,
+    fallback: std::sync::Arc<dyn kerf_oracle::PhysicsOptimizer>,
+    use_planar_dat: bool,
+) -> kerf_oracle::GuardedVariationalDriver {
+    let filter: Option<std::sync::Arc<dyn GeometricFilter>> = use_planar_dat.then(|| {
+        let masses = spec.operator().mass();
+        let mut inv_mass = Vec::with_capacity(masses.len() * 3);
+        for (i, &a) in masses.iter().enumerate() {
+            let im = if spec.pinned.get(i).copied().unwrap_or(false) {
+                0.0
+            } else {
+                1.0 / (spec.area_density * a).max(1e-9)
+            };
+            inv_mass.extend_from_slice(&[im, im, im]);
+        }
+        std::sync::Arc::new(PlanarDatFilter::new(
+            spec.triangles().to_vec(),
+            obs.to_vec(),
+            &inv_mass,
+            PlanarDatConfig::default(),
+        )) as std::sync::Arc<dyn GeometricFilter>
+    });
+    kerf_oracle::GuardedVariationalDriver::new(slot, filter, fallback)
+}
+
+/// Build a [`kerf_oracle::GuardedVariationalDriver`] from an [`kerf_oracle::OracleRegistry`]
+/// when a non-ZeroModel `variational_step` slot is installed (returns `None` in pure ZeroModel).
+pub fn build_surface_ipc_driver_from_registry(
+    spec: &crate::surface::SurfaceMeshSpec,
+    obs: &[IpcObstacle],
+    registry: &kerf_oracle::OracleRegistry,
+    use_planar_dat: bool,
+) -> Option<kerf_oracle::GuardedVariationalDriver> {
+    let slot = registry
+        .embedded
+        .variational_step
+        .as_ref()
+        .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)?;
+    let fb: std::sync::Arc<dyn kerf_oracle::PhysicsOptimizer> =
+        if registry.physics.descriptor().kind == kerf_oracle::OracleBackendKind::ZeroModel {
+            std::sync::Arc::clone(&registry.physics)
+        } else {
+            std::sync::Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default())
+        };
+    Some(build_surface_ipc_driver(
+        spec,
+        obs,
+        std::sync::Arc::clone(slot),
+        fb,
+        use_planar_dat,
+    ))
+}

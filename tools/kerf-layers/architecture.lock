@@ -1070,7 +1070,7 @@ module crates/compute/kerf-sim/src/coupling.rs pub
 module crates/compute/kerf-sim/src/director.rs pub
 module crates/compute/kerf-sim/src/fluid/advect.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
-module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1129
+module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1110
 module crates/compute/kerf-sim/src/fluid/sgs.rs
 module crates/compute/kerf-sim/src/fracture/equilibrium.rs
 module crates/compute/kerf-sim/src/fracture/mod.rs pub
@@ -1080,7 +1080,7 @@ module crates/compute/kerf-sim/src/ipc/pairs.rs
 module crates/compute/kerf-sim/src/ipc/planar_dat.rs
 module crates/compute/kerf-sim/src/lib.rs
 module crates/compute/kerf-sim/src/mpm/implicit_flip.rs
-module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=1036
+module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=924
 module crates/compute/kerf-sim/src/mpm/transfer.rs
 module crates/compute/kerf-sim/src/obstacle.rs
 module crates/compute/kerf-sim/src/port_hamiltonian.rs pub
@@ -1236,6 +1236,7 @@ module crates/core/kerf-oracle/src/capsule/op_graph.rs
 module crates/core/kerf-oracle/src/embedded/geode/mod.rs
 module crates/core/kerf-oracle/src/embedded/geode/operator.rs
 module crates/core/kerf-oracle/src/embedded/geode/sheaf.rs
+module crates/core/kerf-oracle/src/embedded/geode/sheaf_6dof.rs
 module crates/core/kerf-oracle/src/embedded/geode/sheaf_ops.rs
 module crates/core/kerf-oracle/src/embedded/geode/spec.rs
 module crates/core/kerf-oracle/src/embedded/mod.rs
@@ -1387,7 +1388,7 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2576
+module crates/engine/kerf-world/src/env.rs pub lines=2562
 module crates/engine/kerf-world/src/geo_graph.rs pub
 module crates/engine/kerf-world/src/inverse_design.rs pub
 module crates/engine/kerf-world/src/lib.rs

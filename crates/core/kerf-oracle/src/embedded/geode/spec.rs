@@ -52,21 +52,23 @@ pub(super) fn dense_layer_silu(
 #[derive(Clone, Debug)]
 pub struct GeodePreparedStep {
     pub hierarchy: GeodeAmgHierarchy,
-    pub g_lvls: Vec<Vec<[f32; 3]>>,
-    pub s1_lvls: Vec<Vec<[f32; 3]>>,
-    pub s2_lvls: Vec<Vec<[f32; 3]>>,
-    pub y_lvls: Vec<Vec<[f32; 3]>>,
-    pub rt_lvls: Vec<Vec<[f32; 3]>>,
+    pub g_lvls: Vec<Vec<[f32; 6]>>,
+    pub s1_lvls: Vec<Vec<[f32; 6]>>,
+    pub s2_lvls: Vec<Vec<[f32; 6]>>,
+    pub y_lvls: Vec<Vec<[f32; 6]>>,
+    pub rt_lvls: Vec<Vec<[f32; 6]>>,
     pub tr_lvls: Vec<Vec<f32>>,
+    pub rigid_pairs: Option<Vec<[u32; 2]>>,
+    pub r6_inv_sqrt: Option<Vec<[f32; 36]>>,
     pub s_rob: f32,
     pub iteration: usize,
     pub edge_feats_0: Vec<f32>,
     pub edge_k_norm_0: Vec<f32>,
     pub inv_sqrt_deg_0: Vec<f32>,
     pub node_inputs_0: Vec<f32>,
-    pub u_basis_0: Vec<[[f32; 3]; 4]>,
+    pub u_basis_0: Vec<[[f32; 6]; 4]>,
     pub has_trunc_0: Vec<f32>,
-    pub g_hats_0: Vec<[f32; 3]>,
+    pub g_hats_0: Vec<[f32; 6]>,
 }
 
 /// Telemetry returned by Track 6 GENERIC conservative-flux SGS closure (`apply_sgs_flux`).
@@ -77,6 +79,108 @@ pub struct GeodeSgsReport {
     pub momentum_drift: f32,
     pub max_shear_dt: f32,
     pub bkm_triggered: bool,
+}
+
+pub(super) struct GeodeSgsWeights {
+    pub w0: Vec<f32>,
+    pub b0: Vec<f32>,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub hidden: usize,
+}
+
+/// Apply Track 6 GENERIC conservative-flux SGS closure in-place on coarse 3D fluid brick velocities.
+pub(super) fn apply_sgs_flux_cpu(
+    sgs: &GeodeSgsWeights,
+    u_bricks: &mut [[f32; 3]],
+    edges: &[(u32, u32, [f32; 3], f32)],
+    dt: f32,
+    voxel_size: f32,
+    bkm_limit: f32,
+) -> GeodeSgsReport {
+    use super::sheaf::{dot3, robust_scale, safe_unit3};
+    let n = u_bricks.len();
+    let ke_before = 0.5
+        * u_bricks
+            .iter()
+            .map(|u| f64::from(dot3(*u, *u)))
+            .sum::<f64>() as f32;
+    if n == 0 || edges.is_empty() || dt <= 0.0 {
+        return GeodeSgsReport {
+            ke_before,
+            ke_after: ke_before,
+            momentum_drift: 0.0,
+            max_shear_dt: 0.0,
+            bkm_triggered: false,
+        };
+    }
+    let u_norms: Vec<f32> = u_bricks.iter().map(|u| dot3(*u, *u).sqrt()).collect();
+    let u_scale = robust_scale(&u_norms, 1e-6);
+    let min_h = voxel_size.max(1e-5);
+    let mut h1 = vec![0.0f32; sgs.hidden];
+    let mut raw_out = [0.0f32; 1];
+    let mut c_raw = Vec::with_capacity(edges.len());
+    let mut deg_c = vec![0.0f32; n];
+    let mut max_shear_dt = 0.0f32;
+    for &(src, dst, dir, rest_len) in edges {
+        let (u, v) = (src as usize, dst as usize);
+        if u >= n || v >= n || u == v {
+            c_raw.push(0.0);
+            continue;
+        }
+        let du = [
+            u_bricks[v][0] - u_bricks[u][0],
+            u_bricks[v][1] - u_bricks[u][1],
+            u_bricks[v][2] - u_bricks[u][2],
+        ];
+        let du_norm = (dot3(du, du) + 1e-12).sqrt();
+        let shear_dt = (du_norm / rest_len.max(min_h)) * dt;
+        max_shear_dt = max_shear_dt.max(shear_dt);
+        let (du_hat, _) = safe_unit3(du, 1e-12);
+        let div_align = dot3(du_hat, dir).abs().clamp(0.0, 1.0);
+        let shear_align = (1.0 - div_align * div_align).max(0.0).sqrt();
+        let log_du = ((du_norm + 1e-8 * u_scale) / u_scale).ln().clamp(-8.0, 8.0);
+        let feats = [
+            log_du,
+            shear_dt.clamp(0.0, 1e3).ln_1p(),
+            div_align,
+            shear_align,
+        ];
+        dense_layer_silu(&feats, &sgs.w0, &sgs.b0, 4, sgs.hidden, true, &mut h1);
+        dense_layer_silu(&h1, &sgs.w1, &sgs.b1, sgs.hidden, 1, false, &mut raw_out);
+        let c = softplus_f32(raw_out[0]) * shear_dt.clamp(0.0, 10.0);
+        c_raw.push(c);
+        deg_c[u] += c;
+        deg_c[v] += c;
+    }
+    let mut delta = vec![[0.0f32; 3]; n];
+    for (idx, &(src, dst, _, _)) in edges.iter().enumerate() {
+        let (u, v) = (src as usize, dst as usize);
+        if u >= n || v >= n || u == v {
+            continue;
+        }
+        let c_safe = c_raw[idx] * (0.95 / deg_c[u].max(deg_c[v]).max(0.95));
+        for a in 0..3 {
+            let f = c_safe * (u_bricks[v][a] - u_bricks[u][a]);
+            delta[u][a] += f;
+            delta[v][a] -= f;
+        }
+    }
+    let (mut mom, mut ke_after) = ([0.0f64; 3], 0.0f64);
+    for i in 0..n {
+        for a in 0..3 {
+            mom[a] += f64::from(delta[i][a]);
+            u_bricks[i][a] += delta[i][a];
+            ke_after += f64::from(u_bricks[i][a]) * f64::from(u_bricks[i][a]);
+        }
+    }
+    GeodeSgsReport {
+        ke_before,
+        ke_after: (0.5 * ke_after) as f32,
+        momentum_drift: (mom[0] * mom[0] + mom[1] * mom[1] + mom[2] * mom[2]).sqrt() as f32,
+        max_shear_dt,
+        bkm_triggered: max_shear_dt > bkm_limit,
+    }
 }
 
 /// Legacy GEODE 1.x scalar node feature count (supported for backward-compatible `.kmdl` loading).
@@ -513,4 +617,134 @@ pub fn build_geode_capsule(
     }
     b.add_tensor_f32("geode_hyper", vec![hyper_vec.len() as u32], &hyper_vec)
         .build()
+}
+
+/// Owned CSR mesh/constraint adjacency graph backing [`super::super::variational::GraphTopologyRef`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphTopologyOwned {
+    pub row_ptr: Vec<u32>,
+    pub col_idx: Vec<u32>,
+    pub edge_rest_len: Vec<f32>,
+    pub edge_stiffness: Vec<f32>,
+    /// Optional per-CSR-entry edge kind (`GEODE_EDGE_*`; empty means all elastic).
+    pub edge_kind: Vec<u8>,
+    /// Transverse-to-axial stiffness ratio $k_\perp / k_\parallel \in [0, 1]$.
+    pub transverse_stiffness_ratio: f32,
+}
+
+impl Default for GraphTopologyOwned {
+    fn default() -> Self {
+        Self {
+            row_ptr: Vec::new(),
+            col_idx: Vec::new(),
+            edge_rest_len: Vec::new(),
+            edge_stiffness: Vec::new(),
+            edge_kind: Vec::new(),
+            transverse_stiffness_ratio: 0.05,
+        }
+    }
+}
+
+#[inline]
+fn edge_dist_f32(rest_pos: &[[f64; 3]], i: usize, j: usize) -> f32 {
+    let pi = rest_pos.get(i).copied().unwrap_or([0.0; 3]);
+    let pj = rest_pos.get(j).copied().unwrap_or([0.0; 3]);
+    let (dx, dy, dz) = (pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]);
+    ((dx * dx + dy * dy + dz * dz).sqrt() as f32).max(1e-6)
+}
+
+impl GraphTopologyOwned {
+    /// Build a symmetric CSR graph from triangle indices, rest vertex positions, and uniform
+    /// axial spring stiffness scale (`transverse_stiffness_ratio = 0.05`).
+    pub fn from_triangles(
+        vertex_count: usize,
+        triangles: &[[u32; 3]],
+        rest_pos: &[[f64; 3]],
+        edge_stiffness: f32,
+    ) -> Self {
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); vertex_count];
+        for &[i0, i1, i2] in triangles {
+            for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+                if (a as usize) < vertex_count && (b as usize) < vertex_count && a != b {
+                    adj[a as usize].push(b);
+                    adj[b as usize].push(a);
+                }
+            }
+        }
+        let k_val = edge_stiffness.max(0.0);
+        let mut row_ptr = Vec::with_capacity(vertex_count + 1);
+        let (mut col_idx, mut edge_rest_len, mut edge_stiffness) =
+            (Vec::new(), Vec::new(), Vec::new());
+        row_ptr.push(0);
+        for (i, nbrs) in adj.iter_mut().enumerate() {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+            for &j in nbrs.iter() {
+                col_idx.push(j);
+                edge_rest_len.push(edge_dist_f32(rest_pos, i, j as usize));
+                edge_stiffness.push(k_val);
+            }
+            row_ptr.push(col_idx.len() as u32);
+        }
+        Self {
+            row_ptr,
+            col_idx,
+            edge_rest_len,
+            edge_stiffness,
+            ..Self::default()
+        }
+    }
+
+    /// Build a CSR graph from an existing isotropic DEC CSR Laplacian (`row_ptr`, `col_idx`,
+    /// per-edge `weights`), rest vertex positions, and a uniform stiffness multiplier `scale`
+    /// (`transverse_stiffness_ratio = 1.0`).
+    pub fn from_csr_weights(
+        row_ptr: &[usize],
+        col_idx: &[usize],
+        weights: &[f64],
+        rest_pos: &[[f64; 3]],
+        scale: f64,
+    ) -> Self {
+        let mut edge_rest_len = Vec::with_capacity(col_idx.len());
+        let mut edge_stiffness = Vec::with_capacity(col_idx.len());
+        for (i, row) in row_ptr.windows(2).enumerate() {
+            for (local, &col) in col_idx[row[0]..row[1]].iter().enumerate() {
+                edge_rest_len.push(edge_dist_f32(rest_pos, i, col));
+                let w = weights.get(row[0] + local).copied().unwrap_or(1.0);
+                edge_stiffness.push((scale * w).max(0.0) as f32);
+            }
+        }
+        Self {
+            row_ptr: row_ptr.iter().map(|&r| r as u32).collect(),
+            col_idx: col_idx.iter().map(|&c| c as u32).collect(),
+            edge_rest_len,
+            edge_stiffness,
+            transverse_stiffness_ratio: 1.0,
+            ..Self::default()
+        }
+    }
+
+    /// Attach per-CSR-entry edge kinds (`GEODE_EDGE_*`).
+    pub fn with_edge_kind(mut self, edge_kind: Vec<u8>) -> Self {
+        self.edge_kind = edge_kind;
+        self
+    }
+
+    /// Override the transverse-to-axial stiffness ratio $k_\perp / k_\parallel \in [0, 1]$.
+    pub fn with_transverse_ratio(mut self, ratio: f32) -> Self {
+        self.transverse_stiffness_ratio = ratio.clamp(0.0, 1.0);
+        self
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> super::super::variational::GraphTopologyRef<'_> {
+        super::super::variational::GraphTopologyRef {
+            row_ptr: &self.row_ptr,
+            col_idx: &self.col_idx,
+            edge_rest_len: &self.edge_rest_len,
+            edge_stiffness: &self.edge_stiffness,
+            edge_kind: (!self.edge_kind.is_empty()).then_some(self.edge_kind.as_slice()),
+            transverse_stiffness_ratio: self.transverse_stiffness_ratio,
+        }
+    }
 }

@@ -603,21 +603,15 @@ impl MpmSolver {
                 let ix = rem - iy * stride_y;
 
                 // Separating wall contact with Coulomb-like tangential friction.
-                if (ix <= pad && ux < 0.0) || (ix >= hi_x && ux > 0.0) {
-                    ux = 0.0;
-                    uy *= 1.0 - friction;
-                    uz *= 1.0 - friction;
-                }
-                if (iy <= pad && uy < 0.0) || (iy >= hi_y && uy > 0.0) {
-                    uy = 0.0;
-                    ux *= 1.0 - friction;
-                    uz *= 1.0 - friction;
-                }
-                if (iz <= pad && uz < 0.0) || (iz >= hi_z && uz > 0.0) {
-                    uz = 0.0;
-                    ux *= 1.0 - friction;
-                    uy *= 1.0 - friction;
-                }
+                transfer::apply_domain_wall_velocity(
+                    &mut ux,
+                    &mut uy,
+                    &mut uz,
+                    [ix, iy, iz],
+                    pad,
+                    [hi_x, hi_y, hi_z],
+                    friction,
+                );
                 *vx = ux;
                 *vy = uy;
                 *vz = uz;
@@ -628,137 +622,7 @@ impl MpmSolver {
         implicit_flip::apply_solid_boundaries(self, solids, reactions, momentum_residual_out);
 
         // 4. Parallel Grid-to-Particle (G2P) APIC gather, advection, and deformation/plasticity update.
-        let grid_vx = &self.grid_vx;
-        let grid_vy = &self.grid_vy;
-        let grid_vz = &self.grid_vz;
-        let min_pos = [
-            origin[0] + (pad as f64 + 0.5) * dx,
-            origin[1] + (pad as f64 + 0.5) * dx,
-            origin[2] + (pad as f64 + 0.5) * dx,
-        ];
-        let max_pos = [
-            origin[0] + (hi_x as f64 - 0.5) * dx,
-            origin[1] + (hi_y as f64 - 0.5) * dx,
-            origin[2] + (hi_z as f64 - 0.5) * dx,
-        ];
-
-        self.particles.par_iter_mut().for_each(|p| {
-            let gx = (p.pos[0] - origin[0]) * inv_dx;
-            let gy = (p.pos[1] - origin[1]) * inv_dx;
-            let gz = (p.pos[2] - origin[2]) * inv_dx;
-            let bx = (gx - 0.5).floor() as isize;
-            let by = (gy - 0.5).floor() as isize;
-            let bz = (gz - 0.5).floor() as isize;
-            let fx = gx - bx as f64;
-            let fy = gy - by as f64;
-            let fz = gz - bz as f64;
-            let wx = bspline_weights(fx);
-            let wy = bspline_weights(fy);
-            let wz = bspline_weights(fz);
-
-            let mut new_v = [0.0; 3];
-            let mut new_c = ZERO3;
-
-            for (dz, &wz_k) in wz.iter().enumerate() {
-                let iz = bz + dz as isize;
-                if iz < 0 || iz >= nz as isize {
-                    continue;
-                }
-                let dpos_z = (dz as f64 - fz) * dx;
-                let base_z = iz as usize * stride_z;
-                for (dy, &wy_j) in wy.iter().enumerate() {
-                    let iy = by + dy as isize;
-                    if iy < 0 || iy >= ny as isize {
-                        continue;
-                    }
-                    let dpos_y = (dy as f64 - fy) * dx;
-                    let w_yz = wy_j * wz_k;
-                    let base_yz = base_z + iy as usize * stride_y;
-                    for (dx_i, &wx_i) in wx.iter().enumerate() {
-                        let ix = bx + dx_i as isize;
-                        if ix < 0 || ix >= nx as isize {
-                            continue;
-                        }
-                        let w = wx_i * w_yz;
-                        if w <= 0.0 {
-                            continue;
-                        }
-                        let dpos_x = (dx_i as f64 - fx) * dx;
-                        let idx = base_yz + ix as usize;
-                        let gv = [grid_vx[idx], grid_vy[idx], grid_vz[idx]];
-                        new_v[0] += w * gv[0];
-                        new_v[1] += w * gv[1];
-                        new_v[2] += w * gv[2];
-                        let scale = w * d_inv;
-                        for r in 0..3 {
-                            new_c[r][0] += scale * gv[r] * dpos_x;
-                            new_c[r][1] += scale * gv[r] * dpos_y;
-                            new_c[r][2] += scale * gv[r] * dpos_z;
-                        }
-                    }
-                }
-            }
-
-            p.vel = new_v;
-            p.c = new_c;
-            for k in 0..3 {
-                let next_x = p.pos[k] + dt * new_v[k];
-                if next_x < min_pos[k] {
-                    p.pos[k] = min_pos[k];
-                    if p.vel[k] < 0.0 {
-                        p.vel[k] = 0.0;
-                    }
-                } else if next_x > max_pos[k] {
-                    p.pos[k] = max_pos[k];
-                    if p.vel[k] > 0.0 {
-                        p.vel[k] = 0.0;
-                    }
-                } else {
-                    p.pos[k] = next_x;
-                }
-            }
-
-            // Update deformation gradient F_p and plastic state according to constitutive model.
-            match material {
-                MpmMaterial::Liquid { .. } => {
-                    let tr_c = new_c[0][0] + new_c[1][1] + new_c[2][2];
-                    p.jp = (p.jp * (1.0 + dt * tr_c)).clamp(0.25, 4.0);
-                }
-                MpmMaterial::NeoHookean { .. } => {
-                    let inc = add_id_scaled(new_c, dt);
-                    p.f = mul33(inc, p.f);
-                    // Guard against singular inversion under extreme impulses.
-                    let j = det33(p.f);
-                    if !j.is_finite() || j < 0.15 {
-                        let (u, mut s, v) = svd33(p.f);
-                        for sv in &mut s {
-                            *sv = sv.clamp(0.55, 2.5);
-                        }
-                        p.f = reconstruct_svd(u, s, v);
-                    }
-                }
-                MpmMaterial::Snow {
-                    critical_compression,
-                    critical_stretch,
-                    ..
-                } => {
-                    let inc = add_id_scaled(new_c, dt);
-                    let f_trial = mul33(inc, p.f);
-                    let (u, s, v) = svd33(f_trial);
-                    let lo = (1.0 - critical_compression.clamp(1e-3, 0.45)).max(0.2);
-                    let hi = 1.0 + critical_stretch.clamp(1e-3, 0.5);
-                    let mut clamped = [0.0; 3];
-                    let mut ratio = 1.0;
-                    for k in 0..3 {
-                        let sk = s[k].max(1e-5);
-                        clamped[k] = sk.clamp(lo, hi);
-                        ratio *= sk / clamped[k];
-                    }
-                    p.f = reconstruct_svd(u, clamped, v);
-                    p.jp = (p.jp * ratio).clamp(0.1, 20.0);
-                }
-            }
-        });
+        transfer::g2p_and_update_particles(self, dt, pad, [hi_x, hi_y, hi_z], None, 0.0);
         false
     }
 

@@ -22,23 +22,21 @@ mod advect;
 mod mgpcg;
 mod sgs;
 
-pub use advect::AdvectionScheme;
+pub use advect::{apply_geode_sgs_mac_velocities, select_fluid_preconditioner, AdvectionScheme};
 pub use kerf_geom::vdb::{
     SparseVolume as SparseVolumeGrid, EMPTY_VOLUME_BLOCK as EMPTY_BLOCK,
     LEAF_VOXELS as VOLUME_BLOCK_VOXELS,
 };
-pub use mgpcg::{
-    apply_geode_sgs_mac_velocities, select_fluid_preconditioner, GeodeCoarseBrickPreconditioner,
-    MgVcyclePreconditioner, MgpcgWorkspace,
-};
+pub use mgpcg::{GeodeCoarseBrickPreconditioner, MgVcyclePreconditioner, MgpcgWorkspace};
 pub use sgs::{
     compute_stability_metrics, FluidStabilityMetrics, TurbulenceModel, WavePacketSgsConfig,
     WavePacketSgsSlot, WavePacketSgsState,
 };
 
 use advect::{
-    advect_scalars_maccormack, advect_velocities_maccormack, cidx, uidx, vidx, widx,
-    CovectorFlowMapState, MacCormackPaths, MacVelMut, MacVelTmp, VelocityView,
+    advect_scalars_maccormack, advect_velocities_maccormack, cidx, compute_max_divergence_raw,
+    enforce_boundary_velocities_raw, sor_color_pass, uidx, vidx, widx, CovectorFlowMapState,
+    MacCormackPaths, MacVelMut, MacVelTmp, VelocityView,
 };
 use kerf_oracle::LinearPreconditionerSlot;
 use rayon::prelude::*;
@@ -504,11 +502,39 @@ impl FluidGrid {
         dt: f32,
         precond: Option<&dyn LinearPreconditionerSlot>,
     ) -> FluidStepStats {
+        self.step_with_preconditioner_and_sgs(emitters, dt, precond, None)
+    }
+
+    /// Advance the fluid simulation by `dt` using `oracle_reg`: GEODE Track 6 GENERIC SGS
+    /// replaces built-in `VorticityConfinement`/`WavePacketSgs` (preventing double turbulence)
+    /// and reuses the cached Grade-0 coarse-brick SPD preconditioner when active.
+    pub fn step_with_oracle(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        oracle_reg: &kerf_oracle::OracleRegistry,
+    ) -> FluidStepStats {
+        let precond = select_fluid_preconditioner(oracle_reg);
+        let sgs = oracle_reg
+            .embedded
+            .variational_step
+            .as_deref()
+            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
+        self.step_with_preconditioner_and_sgs(emitters, dt, precond.as_deref(), sgs)
+    }
+
+    fn step_with_preconditioner_and_sgs(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        precond: Option<&dyn LinearPreconditionerSlot>,
+        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
+    ) -> FluidStepStats {
         let dt = dt.max(1e-5);
         self.apply_emitters(emitters, dt);
         self.apply_combustion_and_cooling(dt);
         self.apply_buoyancy(dt);
-        self.apply_turbulence(dt);
+        self.apply_turbulence_or_sgs(dt, sgs_slot);
         self.enforce_boundary_velocities();
         let max_div_before = self.project_pressure(dt, precond);
         let max_div_after = self.compute_max_divergence();
@@ -517,7 +543,6 @@ impl FluidGrid {
         let _ = self.project_pressure(dt, precond);
         let final_div = self.compute_max_divergence().min(max_div_after);
         self.advect_scalars_maccormack(dt);
-
         self.collect_stats(max_div_before, final_div)
     }
 
@@ -546,6 +571,32 @@ impl FluidGrid {
         &mut self,
         emitters: &[FluidEmitter],
         dt: f32,
+        project_gpu: P,
+        advect_gpu: A,
+    ) -> (FluidStepStats, bool)
+    where
+        P: FnMut(
+            [usize; 3],
+            f32,
+            usize,
+            f32,
+            bool,
+            &[f32],
+            &[f32],
+            &[f32],
+        ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+        A: FnMut([usize; 3], f32, f32, f32, &[f32], &[f32], &[f32], &[f32]) -> Option<Vec<f32>>,
+    {
+        self.step_with_gpu_hooks_and_sgs(emitters, dt, None, project_gpu, advect_gpu)
+    }
+
+    /// GPU-hooked fluid step that applies GEODE Track 6 GENERIC SGS closure exclusively in place
+    /// of built-in turbulence whenever `sgs_slot` is active.
+    pub fn step_with_gpu_hooks_and_sgs<P, A>(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
         mut project_gpu: P,
         mut advect_gpu: A,
     ) -> (FluidStepStats, bool)
@@ -566,7 +617,7 @@ impl FluidGrid {
         self.apply_emitters(emitters, dt);
         self.apply_combustion_and_cooling(dt);
         self.apply_buoyancy(dt);
-        self.apply_turbulence(dt);
+        self.apply_turbulence_or_sgs(dt, sgs_slot);
         self.enforce_boundary_velocities();
 
         let dims = [self.nx, self.ny, self.nz];
@@ -630,18 +681,12 @@ impl FluidGrid {
             &self.w,
             &self.fuel,
         );
-        if let (Some(nd), Some(nt), Some(nf)) = (dens_gpu, temp_gpu, fuel_gpu) {
-            if nd.len() == self.density.len()
-                && nt.len() == self.temperature.len()
-                && nf.len() == self.fuel.len()
-            {
-                self.density = nd;
-                self.temperature = nt;
-                self.fuel = nf;
-                used_gpu = true;
-            } else {
-                self.advect_scalars_maccormack(dt);
-            }
+        if let (Some(nd), Some(nt), Some(nf)) = (dens_gpu, temp_gpu, fuel_gpu)
+            && nd.len() == self.density.len()
+            && nt.len() == self.temperature.len()
+            && nf.len() == self.fuel.len()
+        {
+            (self.density, self.temperature, self.fuel, used_gpu) = (nd, nt, nf, true);
         } else {
             self.advect_scalars_maccormack(dt);
         }
@@ -661,6 +706,26 @@ impl FluidGrid {
     }
 
     /// Advance the fluid simulation by `dt` with bidirectional [`crate::coupling::DynamicSolid`]
+    /// coupling using `oracle_reg` (mutually exclusive GEODE SGS + cached Grade-0 preconditioner).
+    /// Returns `(reactions, used_geode)`.
+    pub fn step_coupled_with_oracle(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        solids: &[crate::coupling::DynamicSolid],
+        oracle_reg: &kerf_oracle::OracleRegistry,
+    ) -> (Vec<crate::coupling::SolidReaction>, bool) {
+        let precond = select_fluid_preconditioner(oracle_reg);
+        let sgs = oracle_reg
+            .embedded
+            .variational_step
+            .as_deref()
+            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
+        let reactions = self.step_coupled_internal(emitters, dt, solids, precond.as_deref(), sgs);
+        (reactions, precond.is_some())
+    }
+
+    /// Advance the fluid simulation by `dt` with bidirectional [`crate::coupling::DynamicSolid`]
     /// coupling and an optional Plane 1 embedded [`LinearPreconditionerSlot`].
     pub fn step_coupled_with_preconditioner(
         &mut self,
@@ -669,16 +734,27 @@ impl FluidGrid {
         solids: &[crate::coupling::DynamicSolid],
         precond: Option<&dyn LinearPreconditionerSlot>,
     ) -> Vec<crate::coupling::SolidReaction> {
+        self.step_coupled_internal(emitters, dt, solids, precond, None)
+    }
+
+    fn step_coupled_internal(
+        &mut self,
+        emitters: &[FluidEmitter],
+        dt: f32,
+        solids: &[crate::coupling::DynamicSolid],
+        precond: Option<&dyn LinearPreconditionerSlot>,
+        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
+    ) -> Vec<crate::coupling::SolidReaction> {
         let mut reactions = vec![crate::coupling::SolidReaction::default(); solids.len()];
         if solids.is_empty() {
-            let _ = self.step_with_preconditioner(emitters, dt, precond);
+            let _ = self.step_with_preconditioner_and_sgs(emitters, dt, precond, sgs_slot);
             return reactions;
         }
         let dt_clamped = dt.max(1e-5);
         self.apply_emitters(emitters, dt_clamped);
         self.apply_combustion_and_cooling(dt_clamped);
         self.apply_buoyancy(dt_clamped);
-        self.apply_turbulence(dt_clamped);
+        self.apply_turbulence_or_sgs(dt_clamped, sgs_slot);
         self.enforce_boundary_velocities();
         let _ = self.project_pressure(dt_clamped, precond);
 
@@ -748,8 +824,7 @@ impl FluidGrid {
                                 * (self.w[widx(i, j, k, nx, ny)]
                                     + self.w[widx(i, j, k + 1, nx, ny)])
                                     as f64;
-                            let rho_eff = 1.2 + self.density[cid].max(0.0) as f64;
-                            let cell_mass = rho_eff * h3;
+                            let cell_mass = (1.2 + self.density[cid].max(0.0) as f64) * h3;
                             let rel = [
                                 u_cell - sample.surface_vel[0],
                                 v_cell - sample.surface_vel[1],
@@ -770,22 +845,21 @@ impl FluidGrid {
                                 -rel[1] * coupling_frac,
                                 -rel[2] * coupling_frac,
                             ];
-                            let dux = (0.5 * du[0]) as f32;
-                            let duy = (0.5 * du[1]) as f32;
-                            let duz = (0.5 * du[2]) as f32;
+                            let (dux, duy, duz) = (
+                                (0.5 * du[0]) as f32,
+                                (0.5 * du[1]) as f32,
+                                (0.5 * du[2]) as f32,
+                            );
                             self.u[uidx(i, j, k, nx, ny)] += dux;
                             self.u[uidx(i + 1, j, k, nx, ny)] += dux;
                             self.v[vidx(i, j, k, nx, ny)] += duy;
                             self.v[vidx(i, j + 1, k, nx, ny)] += duy;
                             self.w[widx(i, j, k, nx, ny)] += duz;
                             self.w[widx(i, j, k + 1, nx, ny)] += duz;
-
-                            let imp_on_solid =
-                                [-cell_mass * du[0], -cell_mass * du[1], -cell_mass * du[2]];
                             reactions[si].add_impulse_with_mass(
                                 p_world,
                                 solid.pose.trans,
-                                imp_on_solid,
+                                [-cell_mass * du[0], -cell_mass * du[1], -cell_mass * du[2]],
                                 cell_mass * coupling_frac,
                             );
                         }
@@ -819,6 +893,19 @@ impl FluidGrid {
         )
     }
 
+    fn apply_turbulence_or_sgs(
+        &mut self,
+        dt: f32,
+        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
+    ) {
+        if let Some(slot) = sgs_slot
+            && self.apply_geode_sgs_closure(dt, slot).is_some()
+        {
+            return;
+        }
+        self.apply_turbulence(dt);
+    }
+
     fn apply_turbulence(&mut self, dt: f32) {
         let model = match self.cfg.turbulence_model {
             Some(m) => m,
@@ -830,7 +917,7 @@ impl FluidGrid {
         match model {
             TurbulenceModel::None => {}
             TurbulenceModel::VorticityConfinement(eps) if eps > 0.0 => {
-                self.apply_vorticity_confinement(dt, eps);
+                self.apply_vorticity_confinement(dt, eps)
             }
             TurbulenceModel::VorticityConfinement(_) => {}
             TurbulenceModel::WavePacketSgs(cfg) => {
@@ -1003,50 +1090,24 @@ impl FluidGrid {
     }
 
     fn enforce_boundary_velocities(&mut self) {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        for k in 0..nz {
-            for j in 0..ny {
-                self.u[uidx(0, j, k, nx, ny)] = 0.0;
-                self.u[uidx(nx, j, k, nx, ny)] = 0.0;
-            }
-        }
-        for k in 0..nz {
-            for i in 0..nx {
-                self.v[vidx(i, 0, k, nx, ny)] = 0.0;
-                if !self.cfg.open_top {
-                    self.v[vidx(i, ny, k, nx, ny)] = 0.0;
-                }
-            }
-        }
-        for j in 0..ny {
-            for i in 0..nx {
-                self.w[widx(i, j, 0, nx, ny)] = 0.0;
-                self.w[widx(i, j, nz, nx, ny)] = 0.0;
-            }
-        }
+        enforce_boundary_velocities_raw(
+            [self.nx, self.ny, self.nz],
+            self.cfg.open_top,
+            &mut self.u,
+            &mut self.v,
+            &mut self.w,
+        );
     }
 
     /// Compute discrete $\max |\nabla\cdot\mathbf{u}|$ across all fluid cells.
     pub fn compute_max_divergence(&self) -> f32 {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        let inv_h = 1.0 / self.cfg.voxel_size;
-        (0..nz)
-            .into_par_iter()
-            .map(|k| {
-                let mut local_max = 0.0f32;
-                for j in 0..ny {
-                    for i in 0..nx {
-                        let d = ((self.u[uidx(i + 1, j, k, nx, ny)]
-                            - self.u[uidx(i, j, k, nx, ny)])
-                            + (self.v[vidx(i, j + 1, k, nx, ny)] - self.v[vidx(i, j, k, nx, ny)])
-                            + (self.w[widx(i, j, k + 1, nx, ny)] - self.w[widx(i, j, k, nx, ny)]))
-                            * inv_h;
-                        local_max = local_max.max(d.abs());
-                    }
-                }
-                local_max
-            })
-            .reduce(|| 0.0f32, f32::max)
+        compute_max_divergence_raw(
+            [self.nx, self.ny, self.nz],
+            self.cfg.voxel_size,
+            &self.u,
+            &self.v,
+            &self.w,
+        )
     }
 
     fn project_pressure(&mut self, dt: f32, precond: Option<&dyn LinearPreconditionerSlot>) -> f32 {
@@ -1216,64 +1277,6 @@ impl FluidGrid {
         );
         (density, temperature)
     }
-}
-
-fn sor_color_pass(
-    dims: [usize; 3],
-    open_top: bool,
-    omega: f32,
-    div: &[f32],
-    p_read: &[f32],
-    p_write: &mut [f32],
-    parity: usize,
-) {
-    let [nx, ny, nz] = dims;
-    let slab = nx * ny;
-    p_write
-        .par_chunks_mut(slab)
-        .enumerate()
-        .for_each(|(k, out_slab)| {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let local = i + nx * j;
-                    let id = k * slab + local;
-                    if (i + j + k) & 1 != parity {
-                        out_slab[local] = p_read[id];
-                        continue;
-                    }
-                    let mut sum = 0.0f32;
-                    let mut deg = 0.0f32;
-                    if i > 0 {
-                        sum += p_read[id - 1];
-                        deg += 1.0;
-                    }
-                    if i + 1 < nx {
-                        sum += p_read[id + 1];
-                        deg += 1.0;
-                    }
-                    if j > 0 {
-                        sum += p_read[id - nx];
-                        deg += 1.0;
-                    }
-                    if j + 1 < ny {
-                        sum += p_read[id + nx];
-                        deg += 1.0;
-                    } else if open_top {
-                        deg += 1.0;
-                    }
-                    if k > 0 {
-                        sum += p_read[id - slab];
-                        deg += 1.0;
-                    }
-                    if k + 1 < nz {
-                        sum += p_read[id + slab];
-                        deg += 1.0;
-                    }
-                    let gs = (sum + div[id]) / deg;
-                    out_slab[local] = p_read[id] + omega * (gs - p_read[id]);
-                }
-            }
-        });
 }
 
 #[cfg(test)]

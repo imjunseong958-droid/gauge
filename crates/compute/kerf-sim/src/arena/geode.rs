@@ -490,6 +490,7 @@ impl WorldArena {
                     0.0
                 },
                 edge_kind: e.edge_kind,
+                iso_ratio: e.iso_ratio.clamp(0.0, 1.0),
             });
         }
         self.push_contact_event_edges(dt, &entity_to_body, &|b| body_lin_node[b], &mut raw_edges);
@@ -569,6 +570,7 @@ impl WorldArena {
                 edge_dir: dir,
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_CONTACT,
+                iso_ratio: 0.05,
             });
         }
     }
@@ -706,6 +708,7 @@ impl WorldArena {
                     0.0
                 },
                 edge_kind: e.edge_kind,
+                iso_ratio: e.iso_ratio.clamp(0.0, 1.0),
             });
         }
         self.push_contact_event_edges(
@@ -747,6 +750,7 @@ fn finalize_sheaf_graph(
             first.stiffness * first.edge_dir[2],
         ];
         let mut strain_sum = first.stiffness * first.strain;
+        let mut iso_sum = first.stiffness * first.iso_ratio;
         let mut kind = first.edge_kind;
         idx += 1;
         while idx < raw_edges.len() && (raw_edges[idx].src, raw_edges[idx].dst) == key {
@@ -757,6 +761,7 @@ fn finalize_sheaf_graph(
             dir_sum[1] += e.stiffness * e.edge_dir[1];
             dir_sum[2] += e.stiffness * e.edge_dir[2];
             strain_sum += e.stiffness * e.strain;
+            iso_sum += e.stiffness * e.iso_ratio;
             kind = kind.max(e.edge_kind);
             idx += 1;
         }
@@ -770,6 +775,7 @@ fn finalize_sheaf_graph(
             edge_dir,
             strain: (strain_sum / wn).clamp(-5.0, 5.0),
             edge_kind: kind,
+            iso_ratio: (iso_sum / wn).clamp(0.0, 1.0),
         });
     }
 
@@ -825,6 +831,8 @@ fn finalize_sheaf_graph(
         d_mass: Some(d_mass),
         stiff_ratio,
         edges,
+        rigid_pairs: None,
+        d_rigid6: None,
         node_pos: Some(node_pos),
         nullspace_zero_mean: None,
     }
@@ -971,6 +979,7 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.02,
                 edge_kind: GEODE_EDGE_ELASTIC,
+                iso_ratio: 1.0,
             },
             GeodeSheafEdge {
                 src: base_sim + 3,
@@ -980,6 +989,7 @@ mod tests {
                 edge_dir: [1.0, 0.0, 0.0],
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_ELASTIC,
+                iso_ratio: 0.05,
             },
         ];
 
@@ -1171,6 +1181,7 @@ mod tests {
             edge_dir: [1.0, 0.0, 0.0],
             strain: 0.0,
             edge_kind: GEODE_EDGE_ELASTIC,
+            iso_ratio: 1.0,
         };
         let (active_graph, active_map) = arena.to_geode_active_graph(&[cloth_edge]);
         // Only contacting Rigid(1) [lin+ang=2] + contacting ABA Link(3) [lin=1, ContactBoundary] + 2 cloth verts = 5 nodes!

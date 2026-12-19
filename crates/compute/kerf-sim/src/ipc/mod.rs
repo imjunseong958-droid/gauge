@@ -31,7 +31,10 @@ use crate::surface::{
 };
 
 use pairs::{SelfPairs, PER_THREAD};
-pub use planar_dat::{PlanarDatConfig, PlanarDatFilter, PlanarDatReport};
+pub use planar_dat::{
+    build_surface_ipc_driver, build_surface_ipc_driver_from_registry, PlanarDatConfig,
+    PlanarDatFilter, PlanarDatReport,
+};
 
 /// Exact $C^2$ IPC barrier potential value and derivatives `(b, db_dd, d2b_dd2)` for separation
 /// distance `d` and activation threshold `d_hat > 0`.

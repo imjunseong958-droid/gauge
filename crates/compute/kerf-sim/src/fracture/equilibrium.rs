@@ -267,24 +267,22 @@ fn build_cluster_geode_graph(
             (0.5 * (mat[o + k / 3][o + k % 3] + mat[o + k % 3][o + k / 3])) as f32
         })
     };
+    let (mut rigid_pairs, mut d_rigid6) = (Vec::new(), Vec::new());
     for li in 0..m {
         if !pinned[li] {
             (d_phys[li], d_phys[m + li]) = (block3(&diag[li], 0), block3(&diag[li], 3));
             (stiff_ratio[li], stiff_ratio[m + li]) = (1.0, 1.0);
+            rigid_pairs.push([li as u32, (m + li) as u32]);
+            d_rigid6.push(std::array::from_fn(|k| {
+                let (r, c) = (k / 6, k % 6);
+                (0.5 * (diag[li][r][c] + diag[li][c][r])) as f32
+            }));
         }
     }
     let mut edges = Vec::with_capacity(elems.len() * 2);
     for e in elems {
-        let (la, lb, s) = if e.la < e.lb {
-            (e.la, e.lb, 1.0f32)
-        } else {
-            (e.lb, e.la, -1.0f32)
-        };
-        let rl = len3(sub3(
-            pieces[comp[lb]].pose.trans,
-            pieces[comp[la]].pose.trans,
-        ))
-        .max(0.02) as f32;
+        let (la, lb, s) = if e.la < e.lb { (e.la, e.lb, 1.0f32) } else { (e.lb, e.la, -1.0f32) };
+        let rl = len3(sub3(pieces[comp[lb]].pose.trans, pieces[comp[la]].pose.trans)).max(0.02) as f32;
         let dir = e.frame[0].map(|v| s * v as f32);
         let k_lin = ((e.k_loc[0] + e.k_loc[1] + e.k_loc[2]) / 3.0).max(1e-6) as f32;
         let k_ang = ((e.k_loc[3] + e.k_loc[4] + e.k_loc[5]) / 3.0).max(1e-6) as f32;
@@ -297,15 +295,12 @@ fn build_cluster_geode_graph(
                 edge_dir: dir,
                 strain: 0.0,
                 edge_kind: GEODE_EDGE_COUPLING,
+                iso_ratio: 0.5,
             });
         }
     }
     edges.sort_by_key(|e| (e.src, e.dst));
-    let node_pos = comp
-        .iter()
-        .chain(comp)
-        .map(|&gi| pieces[gi].pose.trans.map(|v| v as f32))
-        .collect();
+    let node_pos = comp.iter().chain(comp).map(|&gi| pieces[gi].pose.trans.map(|v| v as f32)).collect();
     GeodeSheafGraph {
         num_nodes: 2 * m,
         fiber_kind,
@@ -314,6 +309,8 @@ fn build_cluster_geode_graph(
         d_mass: None,
         stiff_ratio,
         edges,
+        rigid_pairs: (!rigid_pairs.is_empty()).then_some(rigid_pairs),
+        d_rigid6: (!d_rigid6.is_empty()).then_some(d_rigid6),
         node_pos: Some(node_pos),
         nullspace_zero_mean: None,
     }

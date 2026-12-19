@@ -567,6 +567,7 @@ fn main() {
             edge_dir: [1.0, 0.0, 0.0],
             strain: 0.02,
             edge_kind: GEODE_EDGE_COUPLING,
+            iso_ratio: 0.5,
         });
     }
     let (graph, _) = arena.to_geode_sheaf_graph(&extra_edges);

@@ -1129,33 +1129,8 @@ impl SimEnv {
                     kernel.apply_to_rigids(&mut self.props, field_params, t_sec, dt);
                 }
 
-                // Semi-implicit Euler integration + ground-plane contact for dynamic props.
-                for body in &mut self.props {
-                    if !body.is_dynamic() {
-                        continue;
-                    }
-                    body.twist.v = add3(body.twist.v, mul3(g, dt));
-                    body.pose.trans = add3(body.pose.trans, mul3(body.twist.v, dt));
-                    let dq = Quat::exp(mul3(body.twist.omega, dt));
-                    body.pose.rot = (dq * body.pose.rot).normalized();
-
-                    let min_extent = match body.collider {
-                        Collider::Sphere { radius } => radius,
-                        Collider::Box { half_extents } => half_extents[1],
-                        _ => 0.05,
-                    };
-                    let floor_y = self.spec.ground_y + min_extent;
-                    if body.pose.trans[1] < floor_y {
-                        body.pose.trans[1] = floor_y;
-                        if body.twist.v[1] < 0.0 {
-                            body.twist.v[1] *= -body.restitution;
-                        }
-                        let damp = (1.0 - body.friction * dt * 8.0).clamp(0.0, 1.0);
-                        body.twist.v[0] *= damp;
-                        body.twist.v[2] *= damp;
-                        body.twist.omega = mul3(body.twist.omega, damp);
-                    }
-                }
+                // Full XPBD rigid-body contact + Coulomb friction + rotational dynamics for props.
+                let _ = kerf_sim::step_rigid_bodies_xpbd(&mut self.props, &ground, g, dt, 2);
             }
         }
 
@@ -1741,7 +1716,7 @@ impl SimEnv {
         let active: &dyn kerf_oracle::AudioOracle = match oracle {
             Some(o) => o,
             None => {
-                if reg.audio.descriptor().id != "kerf.zero_model.silent_audio" {
+                if !reg.audio.is_silent_stub() {
                     reg.audio.as_ref()
                 } else {
                     fallback_oracle = kerf_audio::SpatialFoleyAudioOracle::new();
@@ -2924,7 +2899,7 @@ fn look_at_yup(eye: [f64; 3], target: [f64; 3]) -> Se3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim_graph::MpmMaterialSpec;
+    use crate::sim_graph::{MpmIntegratorSpec, MpmMaterialSpec};
     use kerf_generate_api::kpb2::{self, Kind, Kpb2Manifest};
 
     const TEST_ARM_URDF: &str = r#"<?xml version="1.0"?>
@@ -3213,6 +3188,8 @@ mod tests {
             particle_spacing: 0.06,
             density: 1000.0,
             initial_velocity: [0.0; 3],
+            integrator: crate::sim_graph::MpmIntegratorSpec::ExplicitApic,
+            flip_ratio: 0.0,
         });
         spec.rods = vec![CoupledRodSpec {
             start: [0.0, 0.6, 0.2],
@@ -3418,6 +3395,8 @@ mod tests {
             particle_spacing: 0.07,
             density: 1000.0,
             initial_velocity: [0.0; 3],
+            integrator: MpmIntegratorSpec::ExplicitApic,
+            flip_ratio: 0.0,
         });
         spec.rods = vec![CoupledRodSpec {
             start: [-0.35, 0.65, 0.35],

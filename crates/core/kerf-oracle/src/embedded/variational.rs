@@ -212,7 +212,7 @@ impl GuardedVariationalDriver {
     }
 
     /// Filter `scratch.dq_f64` through pinned-DOF zeroing, Planar-DAT, IPC CCD, and monotone
-    /// Lyapunov backtracking. Returns `(accepted_scale, trial_eval)` on acceptance.
+    /// Lyapunov backtracking. Returns `(accepted_scale, trunc_frac, trial_eval)` on acceptance.
     fn try_guarded_step(
         &self,
         q: &[f64],
@@ -221,27 +221,34 @@ impl GuardedVariationalDriver {
         current_energy: f64,
         cfg: &OptimizeConfig,
         scratch: &mut StepScratch,
-    ) -> Option<(f64, EnergyEvaluation)> {
-        let d = q.len();
-        let inv_mass = &state.inv_mass;
+    ) -> Option<(f64, f64, EnergyEvaluation)> {
+        let (d, inv_mass) = (q.len(), &state.inv_mass);
         let zero_pinned = |v: &mut [f64]| {
-            v.iter_mut()
-                .zip(inv_mass)
-                .filter(|(_, w)| **w <= 0.0)
-                .for_each(|(x, _)| *x = 0.0);
-        };
-        zero_pinned(&mut scratch.dq_f64);
-        let clamp_unit = |x: f64| {
-            if x.is_finite() && x > 0.0 {
-                x.min(1.0)
-            } else {
-                0.0
+            for (x, &w) in v.iter_mut().zip(inv_mass) {
+                if w <= 0.0 {
+                    *x = 0.0;
+                }
             }
         };
-        let mut alpha = self.geometric_filter.as_deref().map_or(1.0, |filter| {
-            clamp_unit(filter.filter_step(q, &mut scratch.dq_f64))
-        });
         zero_pinned(&mut scratch.dq_f64);
+        let raw_norm = dot_f64(&scratch.dq_f64, &scratch.dq_f64).sqrt();
+        let clamp_unit = |x: f64| if x.is_finite() && x > 0.0 { x.min(1.0) } else { 0.0 };
+        let mut alpha = self
+            .geometric_filter
+            .as_deref()
+            .map_or(1.0, |f| clamp_unit(f.filter_step(q, &mut scratch.dq_f64)));
+        zero_pinned(&mut scratch.dq_f64);
+        let trunc_frac = if self.geometric_filter.is_some() && raw_norm > 1e-12 {
+            let diff_sq: f64 = scratch
+                .dq_f64
+                .iter()
+                .zip(&scratch.dq_f32)
+                .map(|(&f, &r)| (alpha * f - f64::from(r)).powi(2))
+                .sum();
+            (diff_sq.sqrt() / raw_norm).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if alpha > 0.0 {
             alpha = alpha.min(clamp_unit(energy.max_feasible_step(q, &scratch.dq_f64)));
         }
@@ -251,18 +258,14 @@ impl GuardedVariationalDriver {
                 break;
             }
             for i in 0..d {
-                scratch.q_trial[i] = if inv_mass[i] > 0.0 {
-                    q[i] + bt * scratch.dq_f64[i]
-                } else {
-                    q[i]
-                };
+                scratch.q_trial[i] = if inv_mass[i] > 0.0 { q[i] + bt * scratch.dq_f64[i] } else { q[i] };
             }
             let trial = energy.evaluate(&scratch.q_trial);
             if trial.energy.is_finite()
                 && trial.residual_grad.len() == d
                 && (!cfg.require_monotone_descent || trial.energy <= current_energy)
             {
-                return Some((bt, trial));
+                return Some((bt, trunc_frac, trial));
             }
             bt *= 0.5;
         }
@@ -626,20 +629,10 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
 
                 let mut switched_to_direct = false;
                 if need_sched || shifted {
-                    let diag_h_f32: Option<Vec<f32>> = cur_diag_h
-                        .as_ref()
-                        .map(|h| h.iter().map(|&v| v as f32).collect());
-                    match scratch.with_input(
-                        &q,
-                        state.dt as f32,
-                        iters,
-                        energy,
-                        diag_h_f32.as_deref(),
-                        |inp, _| {
-                            self.step_slot
-                                .build_spd_operator_for_step(inp, &mut slot_memory)
-                        },
-                    ) {
+                    let diag_h_f32: Option<Vec<f32>> = cur_diag_h.as_ref().map(|h| h.iter().map(|&v| v as f32).collect());
+                    match scratch.with_input(&q, state.dt as f32, iters, energy, diag_h_f32.as_deref(), |inp, _| {
+                        self.step_slot.build_spd_operator_for_step(inp, &mut slot_memory)
+                    }) {
                         None => switched_to_direct = true,
                         Some(Ok(op)) => {
                             pb.op = Some(op);
@@ -659,45 +652,34 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                     let mut accepted = None;
                     for attempt in 0..=usize::from(had_history) {
                         let ok = if attempt == 0 {
-                            pb.compute_direction(
-                                &scratch.g_free,
-                                &state.inv_mass,
-                                &mut scratch.dq_f64,
-                            )
+                            pb.compute_direction(&scratch.g_free, &state.inv_mass, &mut scratch.dq_f64)
                         } else {
                             pb.clear_history();
-                            pb.compute_pure_precond_descent(
-                                &scratch.g_free,
-                                &state.inv_mass,
-                                &mut scratch.dq_f64,
-                            )
+                            pb.compute_pure_precond_descent(&scratch.g_free, &state.inv_mass, &mut scratch.dq_f64)
                         };
                         if ok {
                             for i in 0..d {
                                 scratch.dq_f32[i] = scratch.dq_f64[i] as f32;
                             }
-                            accepted = self.try_guarded_step(
-                                &q,
-                                state,
-                                energy,
-                                eval.energy,
-                                cfg,
-                                &mut scratch,
-                            );
+                            accepted = self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch);
                             if accepted.is_some() {
                                 break;
                             }
                         }
                     }
-                    if let Some((bt, trial)) = accepted {
-                        let (mut s_k, mut y_k) = (vec![0.0f64; d], vec![0.0f64; d]);
-                        for i in 0..d {
-                            if state.inv_mass[i] > 0.0 {
-                                s_k[i] = scratch.q_trial[i] - q[i];
-                                y_k[i] = trial.residual_grad[i] - scratch.g_free[i];
+                    if let Some((bt, trunc_frac, trial)) = accepted {
+                        if trunc_frac > 0.5 {
+                            pb.clear_history();
+                        } else if trunc_frac <= 0.15 {
+                            let (mut s_k, mut y_k) = (vec![0.0f64; d], vec![0.0f64; d]);
+                            for i in 0..d {
+                                if state.inv_mass[i] > 0.0 {
+                                    s_k[i] = scratch.q_trial[i] - q[i];
+                                    y_k[i] = trial.residual_grad[i] - scratch.g_free[i];
+                                }
                             }
+                            pb.push_secant(s_k, y_k);
                         }
-                        pb.push_secant(s_k, y_k);
                         pb.last_backtracked = bt < 0.99;
                         scratch.push_history(bt);
                         q.copy_from_slice(&scratch.q_trial);
@@ -708,22 +690,11 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
             }
 
             if plbfgs.is_none() {
-                let diag_h_f32: Option<Vec<f32>> = energy
-                    .diagonal_hessian(&q)
-                    .filter(|h| h.len() == d)
-                    .map(|h| h.into_iter().map(|v| v as f32).collect());
+                let diag_h_f32: Option<Vec<f32>> = energy.diagonal_hessian(&q).filter(|h| h.len() == d).map(|h| h.into_iter().map(|v| v as f32).collect());
                 scratch.dq_f32.fill(0.0);
-                let res = scratch.with_input(
-                    &q,
-                    state.dt as f32,
-                    iters,
-                    energy,
-                    diag_h_f32.as_deref(),
-                    |inp, dq_out| {
-                        self.step_slot
-                            .propose_delta_with_memory(inp, &mut slot_memory, dq_out)
-                    },
-                );
+                let res = scratch.with_input(&q, state.dt as f32, iters, energy, diag_h_f32.as_deref(), |inp, dq_out| {
+                    self.step_slot.propose_delta_with_memory(inp, &mut slot_memory, dq_out)
+                });
                 let slot_ok = match res {
                     Ok(()) => scratch.dq_f32.iter().all(|v| v.is_finite()),
                     Err(OracleError::Cancelled) => return Err(OracleError::Cancelled),
@@ -731,17 +702,14 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                 };
                 if slot_ok {
                     for i in 0..d {
-                        let v = if state.inv_mass[i] > 0.0 {
+                        scratch.dq_f64[i] = if state.inv_mass[i] > 0.0 {
                             f64::from(scratch.dq_f32[i])
                         } else {
                             scratch.dq_f32[i] = 0.0;
                             0.0
                         };
-                        scratch.dq_f64[i] = v;
                     }
-                    if let Some((bt, trial)) =
-                        self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch)
-                    {
+                    if let Some((bt, _, trial)) = self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch) {
                         scratch.push_history(bt);
                         q.copy_from_slice(&scratch.q_trial);
                         eval = trial;

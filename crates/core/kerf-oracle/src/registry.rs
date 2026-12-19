@@ -160,12 +160,31 @@ impl OracleRegistry {
         self
     }
 
-    /// Validate and hot-swap a pure-data `.kmdl` [`ModelCapsule`] into Plane 1.
+    /// Validate and hot-swap a pure-data `.kmdl` [`ModelCapsule`] into Plane 1, automatically
+    /// re-wiring [`Self::physics`] through [`GuardedVariationalDriver`] when a `VariationalStep`
+    /// capsule is installed.
     pub fn install_capsule(
         &mut self,
         capsule: ModelCapsule,
     ) -> Result<OracleDiagnostic, OracleDiagnostic> {
-        self.embedded.install_capsule(capsule)
+        let slot_kind = capsule.manifest.slot;
+        let diag = self.embedded.install_capsule(capsule)?;
+        if slot_kind == crate::EmbeddedSlotKind::VariationalStep
+            && let Some(slot) = self.embedded.variational_step.clone()
+        {
+            let fallback: Arc<dyn PhysicsOptimizer> =
+                if self.physics.descriptor().kind == crate::OracleBackendKind::ZeroModel {
+                    Arc::clone(&self.physics)
+                } else {
+                    Arc::new(crate::LbfgsPhysicsOptimizer::default())
+                };
+            self.physics = Arc::new(GuardedVariationalDriver::new(
+                slot,
+                self.embedded.geometric_filter.clone(),
+                fallback,
+            ));
+        }
+        Ok(diag)
     }
 
     #[cfg(feature = "render")]
@@ -634,5 +653,12 @@ mod tests {
             d1, d2,
             "swapping .kmdl tensor weights must invalidate manifest_digest via SHA-256"
         );
+
+        // Installing a GEODE VariationalStep capsule must automatically re-wire `reg.physics`.
+        assert_eq!(reg.physics.descriptor().kind, crate::OracleBackendKind::ZeroModel);
+        let geode_cap = crate::build_geode_capsule("kerf.geode.hot", crate::GeodeHyper::nano(), true, 7)
+            .expect("build nano geode");
+        reg.install_capsule(geode_cap).expect("install geode");
+        assert_eq!(reg.physics.descriptor().kind, crate::OracleBackendKind::Composite);
     }
 }

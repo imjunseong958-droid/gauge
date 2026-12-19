@@ -342,6 +342,7 @@ impl CoupledPhsWorld {
                         edge_dir: dir,
                         strain,
                         edge_kind: GEODE_EDGE_ELASTIC,
+                        iso_ratio: 1.0,
                     });
                 }
             }
@@ -391,6 +392,7 @@ impl CoupledPhsWorld {
                 edge_dir: dir,
                 strain,
                 edge_kind: GEODE_EDGE_COUPLING,
+                iso_ratio: 1.0,
             });
         }
 
@@ -408,6 +410,7 @@ impl CoupledPhsWorld {
                 first.stiffness * first.edge_dir[2],
             ];
             let mut strain_sum = first.stiffness * first.strain;
+            let mut iso_sum = first.stiffness * first.iso_ratio;
             let mut kind = first.edge_kind;
             idx += 1;
             while idx < raw_edges.len() && (raw_edges[idx].src, raw_edges[idx].dst) == key {
@@ -418,6 +421,7 @@ impl CoupledPhsWorld {
                 dir_sum[1] += e.stiffness * e.edge_dir[1];
                 dir_sum[2] += e.stiffness * e.edge_dir[2];
                 strain_sum += e.stiffness * e.strain;
+                iso_sum += e.stiffness * e.iso_ratio;
                 kind = kind.max(e.edge_kind);
                 idx += 1;
             }
@@ -435,6 +439,7 @@ impl CoupledPhsWorld {
                 edge_dir,
                 strain: (strain_sum / wn).clamp(-5.0, 5.0),
                 edge_kind: kind,
+                iso_ratio: (iso_sum / wn).clamp(0.0, 1.0),
             });
         }
 
@@ -463,6 +468,8 @@ impl CoupledPhsWorld {
             stiff_ratio[i] = (tr_s / tr_p).clamp(0.0, 1.0);
         }
 
+        // Linearized DEC membrane + Dirac ports (`L_+ ⊗ I_3`) have a pure 3-DOF translation
+        // near-nullspace (not 6-DOF rigid rotation), so omit `node_pos` to keep 3-DOF SA-AMG.
         GeodeSheafGraph {
             num_nodes: n_nodes,
             fiber_kind,
@@ -471,6 +478,8 @@ impl CoupledPhsWorld {
             d_mass: Some(d_mass),
             stiff_ratio,
             edges,
+            rigid_pairs: None,
+            d_rigid6: None,
             node_pos: None,
             nullspace_zero_mean: None,
         }

@@ -54,6 +54,12 @@ pub struct AcousticFrame {
 pub trait AudioOracle: Send + Sync {
     fn descriptor(&self) -> OracleDescriptor;
 
+    /// Returns `true` only for the silent no-op stub (`SilentAudioOracle`), letting callers
+    /// substitute an audible analytical spatial acoustics renderer without matching descriptor IDs.
+    fn is_silent_stub(&self) -> bool {
+        false
+    }
+
     fn render_spatial_audio(
         &self,
         req: &AcousticFrameRequest,
@@ -74,6 +80,10 @@ impl AudioOracle for SilentAudioOracle {
             deterministic: true,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
+    }
+
+    fn is_silent_stub(&self) -> bool {
+        true
     }
 
     fn render_spatial_audio(

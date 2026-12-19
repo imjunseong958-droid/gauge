@@ -102,6 +102,9 @@ fn pack_mpm_batch(
         return None;
     }
     let cfg = solver.config();
+    if !matches!(cfg.integrator, kerf_sim::MpmIntegrator::ExplicitApic) || cfg.flip_ratio > 0.0 {
+        return None;
+    }
     let gpu_mat = convert_mpm_material(cfg.material);
     let substeps = solver.compute_cfl_substeps(dt);
     let sub_dt = (dt / substeps as f64) as f32;
@@ -191,12 +194,14 @@ pub fn step_mpm_batch_solvers_gpu(solvers: &mut [MpmSolver], dt: f64) -> Option<
     if p_per_env == 0 {
         return None;
     }
-    // Verify homogeneous grid geometry, material, and particle count per env.
+    // Verify homogeneous ExplicitApic (non-FLIP) grid geometry, material, and particle count.
     let ref_mat = convert_mpm_material(ref_cfg.material);
     let mut max_substeps = 1usize;
     for s in solvers.iter() {
         let c = s.config();
-        if s.particles().len() != p_per_env
+        if !matches!(c.integrator, kerf_sim::MpmIntegrator::ExplicitApic)
+            || c.flip_ratio > 0.0
+            || s.particles().len() != p_per_env
             || c.dims != ref_cfg.dims
             || c.origin != ref_cfg.origin
             || c.voxel_size != ref_cfg.voxel_size
@@ -337,40 +342,25 @@ pub fn step_fluid_grid_gpu(
     dt: f32,
 ) -> Option<FluidStepStats> {
     let gpu = kerf_gpu::shared()?;
-    let (stats, used_gpu) = grid.step_with_gpu_hooks(
+    let reg = kerf_oracle::global_oracle_registry();
+    let sgs = reg.embedded.variational_step.as_deref().filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
+    let (stats, used_gpu) = grid.step_with_gpu_hooks_and_sgs(
         emitters,
         dt,
+        sgs,
         |dims, voxel_size, sor_iters, omega, open_top, u, v, w| {
             gpu.fluid_project_mac_3d(
-                FluidProjectParams {
-                    dims: [dims[0] as u32, dims[1] as u32, dims[2] as u32],
-                    voxel_size,
-                    sor_iters: sor_iters as u32,
-                    omega,
-                    open_top,
-                },
-                u,
-                v,
-                w,
+                FluidProjectParams { dims: [dims[0] as u32, dims[1] as u32, dims[2] as u32], voxel_size, sor_iters: sor_iters as u32, omega, open_top },
+                u, v, w,
             )
         },
         |dims, voxel_size, sub_dt, dissipation, u, v, w, scalar| {
             let u_dims = [dims[0] as u32, dims[1] as u32, dims[2] as u32];
-            let adv_p = FluidAdvectParams {
-                dims: u_dims,
-                voxel_size,
-                dt: sub_dt,
-                dissipation,
-            };
+            let adv_p = FluidAdvectParams { dims: u_dims, voxel_size, dt: sub_dt, dissipation };
             if dims[0] >= 16 && dims[1] >= 16 && dims[2] >= 16 {
                 let bricks = SparseBrickGrid::from_scalar_field(u_dims, scalar, 1e-4, 1);
                 if bricks.skipped_fraction() >= 0.40 {
-                    return gpu.fluid_sparse_advect_scalar_3d(
-                        adv_p,
-                        &bricks,
-                        MacVelocitySlice { u, v, w },
-                        scalar,
-                    );
+                    return gpu.fluid_sparse_advect_scalar_3d(adv_p, &bricks, MacVelocitySlice { u, v, w }, scalar);
                 }
             }
             gpu.fluid_advect_scalar_3d(adv_p, u, v, w, scalar)

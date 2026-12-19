@@ -6,7 +6,7 @@
 //! intermediate host readbacks and 100% OpenCL-C portability.
 
 use super::super::*;
-use super::{activation_code, OracleUniforms};
+use super::{activation_code, GpuCapsuleHandle, OracleUniforms};
 use kerf_oracle::{ComputeBudget, ModelCapsule, OpNode, TensorF32InputMap, TensorF32Map};
 use std::collections::BTreeMap;
 
@@ -30,13 +30,17 @@ enum OpPipeKind {
     Stencil3d7pt,
 }
 
-fn off_words(capsule: &ModelCapsule, name: &str) -> Option<u32> {
-    u32::try_from(capsule.tensor_spec(name).ok()?.byte_offset / 4).ok()
+fn off_words(handle: &GpuCapsuleHandle, name: &str) -> Option<u32> {
+    handle.word_offset(name)
 }
 
 type OpGraphPlan = (BTreeMap<String, Vec<usize>>, Vec<NodeDispatch>);
 
-fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Option<OpGraphPlan> {
+fn plan_opgraph(
+    capsule: &ModelCapsule,
+    handle: &GpuCapsuleHandle,
+    inputs: &TensorF32InputMap<'_>,
+) -> Option<OpGraphPlan> {
     let graph = capsule.manifest.op_graph.as_ref()?;
     let mut shapes: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for req in &graph.inputs {
@@ -75,7 +79,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                 let mut out_shape = in_shape;
                 *out_shape.last_mut()? = d_out;
                 let (b_off, has_bias) = match bias {
-                    Some(bn) => (off_words(capsule, bn)?, 1u32),
+                    Some(bn) => (off_words(handle, bn)?, 1u32),
                     None => (0u32, 0u32),
                 };
                 plan.push(NodeDispatch {
@@ -90,7 +94,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                             activation_code(*activation),
                         ],
                         offsets: [
-                            off_words(capsule, weight)?,
+                            off_words(handle, weight)?,
                             b_off,
                             has_bias,
                             u32::try_from(total).ok()?,
@@ -194,11 +198,11 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                 }
                 let rows = total / d;
                 let (g_off, g_bit) = match gamma {
-                    Some(gn) => (off_words(capsule, gn)?, 1u32),
+                    Some(gn) => (off_words(handle, gn)?, 1u32),
                     None => (0u32, 0u32),
                 };
                 let (b_off, b_bit) = match beta {
-                    Some(bn) => (off_words(capsule, bn)?, 2u32),
+                    Some(bn) => (off_words(handle, bn)?, 2u32),
                     None => (0u32, 0u32),
                 };
                 plan.push(NodeDispatch {
@@ -240,7 +244,7 @@ fn plan_opgraph(capsule: &ModelCapsule, inputs: &TensorF32InputMap<'_>) -> Optio
                         ],
                         shape: [0; 4],
                         offsets: [
-                            off_words(capsule, weight)?,
+                            off_words(handle, weight)?,
                             0,
                             0,
                             u32::try_from(total).ok()?,
@@ -272,9 +276,9 @@ impl Gpu {
             return None;
         }
         let graph = capsule.manifest.op_graph.as_ref()?;
-        let (shapes, plan) = plan_opgraph(capsule, inputs)?;
         let kernels = self.oracle_kernels()?;
         let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
+        let (shapes, plan) = plan_opgraph(capsule, &handle, inputs)?;
 
         let (readbacks, sub) = {
             let _lock = self.building.lock().unwrap_or_else(PoisonError::into_inner);

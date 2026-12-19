@@ -301,6 +301,7 @@ impl CosseratRod {
                 edge_dir: dir32,
                 strain: ((len3(p_diff) - len) / len).clamp(-5.0, 5.0) as f32,
                 edge_kind: kerf_oracle::GEODE_EDGE_ELASTIC,
+                iso_ratio: 0.05,
             });
             d_stiff[e] += k_s / (len as f32);
             d_stiff[e + 1] += k_s / (len as f32);
@@ -313,6 +314,7 @@ impl CosseratRod {
                     edge_dir: dir32,
                     strain: 0.0,
                     edge_kind: kerf_oracle::GEODE_EDGE_COUPLING,
+                    iso_ratio: 0.5,
                 });
                 d_stiff[end] += k_s;
                 d_stiff[n + e] += k_s;
@@ -321,29 +323,34 @@ impl CosseratRod {
         for e in 0..n_seg.saturating_sub(1) {
             let l_bar = 0.5 * (self.rest_lengths[e] + self.rest_lengths[e + 1]);
             let k_b = (1.0 / (self.config.bend_compliance.max(1e-8) * l_bar)) as f32;
+            let k_t = (1.0 / (self.config.twist_compliance.max(1e-8) * l_bar)) as f32;
             let theta = (self.orientations[e].inverse() * self.orientations[e + 1]).log();
             let err = sub3(theta, mul3(self.rest_darboux[e], l_bar));
+            let k_lanes = [k_b, k_b, k_t];
             if free_mask[n + e] {
                 for a in 0..3 {
-                    g_phys[n + e][a] -= k_b * err[a] as f32;
+                    g_phys[n + e][a] -= k_lanes[a] * err[a] as f32;
                 }
             }
             if free_mask[n + e + 1] {
                 for a in 0..3 {
-                    g_phys[n + e + 1][a] += k_b * err[a] as f32;
+                    g_phys[n + e + 1][a] += k_lanes[a] * err[a] as f32;
                 }
             }
+            let k_eff = k_b.max(k_t);
+            let iso = (k_b.min(k_t) / k_eff.max(1e-12)).clamp(0.05, 1.0);
             edges.push(kerf_oracle::GeodeSheafEdge {
                 src: (n + e) as u32,
                 dst: (n + e + 1) as u32,
-                stiffness: k_b,
+                stiffness: k_eff,
                 rest_len: l_bar as f32,
                 edge_dir: [0.0, 0.0, 1.0],
                 strain: 0.0,
                 edge_kind: kerf_oracle::GEODE_EDGE_BENDING,
+                iso_ratio: iso,
             });
-            d_stiff[n + e] += k_b;
-            d_stiff[n + e + 1] += k_b;
+            d_stiff[n + e] += k_eff;
+            d_stiff[n + e + 1] += k_eff;
         }
         edges.sort_by_key(|e| (e.src, e.dst));
         let mut d_phys = vec![eye; total];
@@ -364,6 +371,8 @@ impl CosseratRod {
                 d_mass: Some(d_mass),
                 stiff_ratio,
                 edges,
+                rigid_pairs: None,
+                d_rigid6: None,
                 node_pos: Some(node_pos),
                 nullspace_zero_mean: None,
             },
@@ -397,16 +406,19 @@ impl CosseratRod {
         for e in 0..self.orientations.len().saturating_sub(1) {
             let l_bar = 0.5 * (self.rest_lengths[e] + self.rest_lengths[e + 1]);
             let k_b = 1.0 / (self.config.bend_compliance.max(1e-8) * l_bar);
+            let k_t = 1.0 / (self.config.twist_compliance.max(1e-8) * l_bar);
             let theta = (self.orientations[e].inverse() * self.orientations[e + 1]).log();
             let err = sub3(theta, mul3(self.rest_darboux[e], l_bar));
-            energy += 0.5 * k_b * dot3(err, err);
+            energy += 0.5 * (k_b * (err[0] * err[0] + err[1] * err[1]) + k_t * err[2] * err[2]);
         }
         energy
     }
 
-    /// Advance the Cosserat rod by `dt > 0` with zero heap allocations (ZeroModel XPBD).
+    /// Advance the Cosserat rod by `dt > 0`, automatically consulting the global oracle registry
+    /// for a GEODE SPD warm-start when installed (with pure ZeroModel XPBD when none is loaded).
     pub fn step(&mut self, dt: f64, colliders: &[Collider]) {
-        let _ = self.step_internal(dt, colliders, None);
+        let reg = kerf_oracle::global_oracle_registry();
+        let _ = self.step_internal(dt, colliders, Some(&reg));
     }
 
     /// Advance the Cosserat rod by `dt > 0` with a Lyapunov-energy-guarded GEODE SPD global

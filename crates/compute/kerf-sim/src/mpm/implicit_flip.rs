@@ -14,8 +14,8 @@
 
 use super::transfer::{build_impm_geode_graph, Bands, Stencil, PER_THREAD};
 use super::{
-    add_id_scaled, bspline_weights, det33, kirchhoff_stress, lame_params, mul33, mul33_t,
-    reconstruct_svd, svd33, MpmMaterial, MpmParticle, MpmSolver, M3, ZERO3,
+    det33, kirchhoff_stress, lame_params, mul33, mul33_t, svd33, MpmMaterial, MpmParticle,
+    MpmSolver, M3, ZERO3,
 };
 use rayon::prelude::*;
 
@@ -466,17 +466,25 @@ pub(super) fn substep_implicit_or_flip(
                     .and_then(|r| r.embedded.variational_step.as_deref())
                     .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
             {
-                let sum: f64 = tangents
+                let mut grid_stiff = vec![0.0f64; n_cells];
+                let scale = dt * dt / (dx * dx).max(1e-12);
+                let all_layers = 0..nz;
+                for pt in &tangents {
+                    let k_p = (2.0 * pt.mu + pt.lambda).max(0.0) * pt.vol0 * scale;
+                    pt.stencil.each(impm_grid.dims, dx, &all_layers, |n, w, _| {
+                        grid_stiff[n] += w * k_p;
+                    });
+                }
+                let node_stiff: Vec<f32> = active_nodes
                     .iter()
-                    .map(|t| (2.0 * t.mu + t.lambda).max(0.0) * t.vol0)
-                    .sum();
-                let avg_mod = ((sum / n_act as f64) * (dt * dt / (dx * dx).max(1e-12))) as f32;
+                    .map(|&idx| (grid_stiff[idx] as f32).max(1e-4))
+                    .collect();
                 let (graph, g_phys) = build_impm_geode_graph(
                     impm_grid.dims,
                     dx,
                     &active_nodes,
                     &solver.grid_mass,
-                    avg_mod.max(1e-4),
+                    &node_stiff,
                     &rhs,
                 );
                 slot.build_spd_operator_from_graph(&graph, &g_phys)
@@ -502,192 +510,35 @@ pub(super) fn substep_implicit_or_flip(
         }
     }
 
-    // 5. Separating domain wall contact + Coulomb tangential friction.
+    // 5. Separating domain wall contact + Coulomb tangential friction (shared with explicit path).
     for &idx in &active_nodes {
         let iz = idx / stride_z;
         let rem = idx - iz * stride_z;
         let iy = rem / stride_y;
         let ix = rem - iy * stride_y;
-        let mut ux = solver.grid_vx[idx];
-        let mut uy = solver.grid_vy[idx];
-        let mut uz = solver.grid_vz[idx];
-        if (ix <= pad && ux < 0.0) || (ix >= hi[0] && ux > 0.0) {
-            ux = 0.0;
-            uy *= 1.0 - friction;
-            uz *= 1.0 - friction;
-        }
-        if (iy <= pad && uy < 0.0) || (iy >= hi[1] && uy > 0.0) {
-            uy = 0.0;
-            ux *= 1.0 - friction;
-            uz *= 1.0 - friction;
-        }
-        if (iz <= pad && uz < 0.0) || (iz >= hi[2] && uz > 0.0) {
-            uz = 0.0;
-            ux *= 1.0 - friction;
-            uy *= 1.0 - friction;
-        }
-        solver.grid_vx[idx] = ux;
-        solver.grid_vy[idx] = uy;
-        solver.grid_vz[idx] = uz;
+        super::transfer::apply_domain_wall_velocity(
+            &mut solver.grid_vx[idx],
+            &mut solver.grid_vy[idx],
+            &mut solver.grid_vz[idx],
+            [ix, iy, iz],
+            pad,
+            hi,
+            friction,
+        );
     }
 
     // 5b. Two-way dynamic solid SDF coupling (shared with explicit path).
     apply_solid_boundaries(solver, solids, reactions, momentum_residual_out);
 
     // 6. Parallel G2P with Narrow-Band FLIP-APIC velocity blending, PIC advection, & F update.
-    let grid_vx = &solver.grid_vx;
-    let grid_vy = &solver.grid_vy;
-    let grid_vz = &solver.grid_vz;
-    let min_pos = [
-        origin[0] + (pad as f64 + 0.5) * dx,
-        origin[1] + (pad as f64 + 0.5) * dx,
-        origin[2] + (pad as f64 + 0.5) * dx,
-    ];
-    let max_pos = [
-        origin[0] + (hi[0] as f64 - 0.5) * dx,
-        origin[1] + (hi[1] as f64 - 0.5) * dx,
-        origin[2] + (hi[2] as f64 - 0.5) * dx,
-    ];
-
-    solver.particles.par_iter_mut().for_each(|p| {
-        let gx = (p.pos[0] - origin[0]) * inv_dx;
-        let gy = (p.pos[1] - origin[1]) * inv_dx;
-        let gz = (p.pos[2] - origin[2]) * inv_dx;
-        let bx = (gx - 0.5).floor() as isize;
-        let by = (gy - 0.5).floor() as isize;
-        let bz = (gz - 0.5).floor() as isize;
-        let fx = gx - bx as f64;
-        let fy = gy - by as f64;
-        let fz = gz - bz as f64;
-        let wx = bspline_weights(fx);
-        let wy = bspline_weights(fy);
-        let wz = bspline_weights(fz);
-
-        let mut v_pic = [0.0; 3];
-        let mut v_prev_pic = [0.0; 3];
-        let mut new_c = ZERO3;
-
-        for (dz, &wzk) in wz.iter().enumerate() {
-            let iz = bz + dz as isize;
-            if iz < 0 || iz >= nz as isize {
-                continue;
-            }
-            let dpos_z = (dz as f64 - fz) * dx;
-            let base_z = iz as usize * stride_z;
-            for (dy, &wyj) in wy.iter().enumerate() {
-                let iy = by + dy as isize;
-                if iy < 0 || iy >= ny as isize {
-                    continue;
-                }
-                let dpos_y = (dy as f64 - fy) * dx;
-                let w_yz = wyj * wzk;
-                let base_yz = base_z + iy as usize * stride_y;
-                for (dx_i, &wxi) in wx.iter().enumerate() {
-                    let ix = bx + dx_i as isize;
-                    if ix < 0 || ix >= nx as isize {
-                        continue;
-                    }
-                    let w = wxi * w_yz;
-                    if w <= 0.0 {
-                        continue;
-                    }
-                    let dpos_x = (dx_i as f64 - fx) * dx;
-                    let idx = base_yz + ix as usize;
-                    let gv = [grid_vx[idx], grid_vy[idx], grid_vz[idx]];
-                    v_pic[0] += w * gv[0];
-                    v_pic[1] += w * gv[1];
-                    v_pic[2] += w * gv[2];
-                    if flip_ratio > 0.0 {
-                        v_prev_pic[0] += w * prev_vx[idx];
-                        v_prev_pic[1] += w * prev_vy[idx];
-                        v_prev_pic[2] += w * prev_vz[idx];
-                    }
-                    let s = w * d_inv;
-                    for r in 0..3 {
-                        new_c[r][0] += s * gv[r] * dpos_x;
-                        new_c[r][1] += s * gv[r] * dpos_y;
-                        new_c[r][2] += s * gv[r] * dpos_z;
-                    }
-                }
-            }
-        }
-
-        // Narrow-band FLIP taper near solid domain boundaries prevents wall-jitter while
-        // keeping full low-dissipation FLIP momentum in interior & splashing zones.
-        let new_vel = if flip_ratio > 0.0 {
-            let wall_dist = (0..3)
-                .map(|k| (p.pos[k] - min_pos[k]).min(max_pos[k] - p.pos[k]))
-                .fold(f64::INFINITY, f64::min);
-            let band_factor = (wall_dist / dx).clamp(0.0, 1.0);
-            let alpha = flip_ratio * band_factor;
-            [
-                (1.0 - alpha) * v_pic[0] + alpha * (p.vel[0] + v_pic[0] - v_prev_pic[0]),
-                (1.0 - alpha) * v_pic[1] + alpha * (p.vel[1] + v_pic[1] - v_prev_pic[1]),
-                (1.0 - alpha) * v_pic[2] + alpha * (p.vel[2] + v_pic[2] - v_prev_pic[2]),
-            ]
-        } else {
-            v_pic
-        };
-
-        p.vel = new_vel;
-        p.c = new_c;
-        for k in 0..3 {
-            // Smooth PIC advection prevents particle clumping while FLIP preserves kinetic energy.
-            let next_x = p.pos[k] + dt * v_pic[k];
-            if next_x < min_pos[k] {
-                p.pos[k] = min_pos[k];
-                if p.vel[k] < 0.0 {
-                    p.vel[k] = 0.0;
-                }
-            } else if next_x > max_pos[k] {
-                p.pos[k] = max_pos[k];
-                if p.vel[k] > 0.0 {
-                    p.vel[k] = 0.0;
-                }
-            } else {
-                p.pos[k] = next_x;
-            }
-        }
-
-        match material {
-            MpmMaterial::Liquid { .. } => {
-                let tr_c = new_c[0][0] + new_c[1][1] + new_c[2][2];
-                p.jp = (p.jp * (1.0 + dt * tr_c)).clamp(0.25, 4.0);
-            }
-            MpmMaterial::NeoHookean { .. } => {
-                let inc = add_id_scaled(new_c, dt);
-                p.f = mul33(inc, p.f);
-                let j = det33(p.f);
-                if !j.is_finite() || j < 0.15 {
-                    let (u, mut s, v) = svd33(p.f);
-                    for sv in &mut s {
-                        *sv = sv.clamp(0.55, 2.5);
-                    }
-                    p.f = reconstruct_svd(u, s, v);
-                }
-            }
-            MpmMaterial::Snow {
-                critical_compression,
-                critical_stretch,
-                ..
-            } => {
-                let inc = add_id_scaled(new_c, dt);
-                let f_trial = mul33(inc, p.f);
-                let (u, s, v) = svd33(f_trial);
-                let lo = (1.0 - critical_compression.clamp(1e-3, 0.45)).max(0.2);
-                let hi = 1.0 + critical_stretch.clamp(1e-3, 0.5);
-                let mut clamped = [0.0; 3];
-                let mut ratio = 1.0;
-                for k in 0..3 {
-                    let sk = s[k].max(1e-5);
-                    clamped[k] = sk.clamp(lo, hi);
-                    ratio *= sk / clamped[k];
-                }
-                p.f = reconstruct_svd(u, clamped, v);
-                p.jp = (p.jp * ratio).clamp(0.1, 20.0);
-            }
-        }
-    });
+    super::transfer::g2p_and_update_particles(
+        solver,
+        dt,
+        pad,
+        hi,
+        (flip_ratio > 0.0).then_some((&prev_vx, &prev_vy, &prev_vz)),
+        flip_ratio,
+    );
     used_geode
 }
 
@@ -891,7 +742,7 @@ fn solve_impm_cg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mpm::{MpmConfig, MpmMaterial, MpmSolver};
+    use crate::mpm::{bspline_weights, MpmConfig, MpmMaterial, MpmSolver};
 
     fn seed_cube(solver: &mut MpmSolver, center: [f64; 3], half: f64, n: usize, vel: [f64; 3]) {
         let step = (2.0 * half) / n as f64;

@@ -511,6 +511,12 @@ pub enum SimSolverSpec {
         /// Optional uniform parameters `p0..p7` passed to `field_wrangle`.
         #[serde(default)]
         field_params: [f32; 8],
+        /// Time integration scheme (`explicit_apic` default, or `implicit_cg` with GEODE SPD PCG).
+        #[serde(default)]
+        integrator: MpmIntegratorSpec,
+        /// Narrow-band FLIP-APIC velocity blend ratio in `[0.0, 1.0]` (`0.0` = pure APIC).
+        #[serde(default)]
+        flip_ratio: f64,
     },
     /// Unified $O(n)$ Featherstone ABA multi-body articulation & Active Ragdoll solver driven by
     /// either an inline [`kerf_geom::skel::Skeleton`] or URDF XML, exporting OpenUSD `UsdSkel`
@@ -722,6 +728,8 @@ pub enum CoupledShapeSpec {
     },
 }
 
+pub use coupled::MpmIntegratorSpec;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CoupledMpmSpec {
     pub graph: GeoGraphSpec,
@@ -739,6 +747,10 @@ pub struct CoupledMpmSpec {
     pub density: f64,
     #[serde(default)]
     pub initial_velocity: [f64; 3],
+    #[serde(default)]
+    pub integrator: MpmIntegratorSpec,
+    #[serde(default)]
+    pub flip_ratio: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1363,6 +1375,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             }
             let vbd_eligible = (*use_gpu_vbd || *use_avbd)
                 && kmdl_path.is_none()
+                && cloth_opt.descriptor().kind == kerf_oracle::OracleBackendKind::ZeroModel
                 && !*enable_self_collision
                 && plane_obs.len() == obs.len()
                 && plane_obs.len() <= 4
@@ -1548,12 +1561,6 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let (mut max_speed, mut last_centroid_y, mut gpu_accelerated) =
                 (0.0f64, origin[1] as f64, false);
             let oracle_reg = kerf_oracle::global_oracle_registry();
-            let fluid_precond = kerf_sim::fluid::select_fluid_preconditioner(&oracle_reg);
-            let geode_sgs_slot = oracle_reg
-                .embedded
-                .variational_step
-                .as_ref()
-                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
             for frame in 0..frames {
                 for sub in 0..substeps {
                     if let Some(ref kernel) = field_kernel {
@@ -1566,10 +1573,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
-                        if let Some(slot) = geode_sgs_slot {
-                            let _ = grid.apply_geode_sgs_closure(dt, slot.as_ref());
-                        }
-                        grid.step_with_preconditioner(&sim_emitters, dt, fluid_precond.as_deref())
+                        grid.step_with_oracle(&sim_emitters, dt, &oracle_reg)
                     };
                     max_speed = max_speed.max(st.max_speed as f64);
                     last_centroid_y = st.density_centroid_y as f64;
@@ -1686,6 +1690,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             kvdb_out,
             field_wrangle,
             field_params,
+            integrator,
+            flip_ratio,
         } => {
             let frames = (*frames).max(1);
             let fps = if fps.is_finite() && *fps > 0.0 {
@@ -1708,6 +1714,8 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 gravity: *gravity,
                 material: MpmMaterial::from(material),
                 boundary_friction: *boundary_friction,
+                integrator: integrator.to_sim(),
+                flip_ratio: flip_ratio.clamp(0.0, 1.0),
                 ..MpmConfig::default()
             })
             .map_err(|e| EngineError::msg(format!("initializing mpm solver: {e}")))?;

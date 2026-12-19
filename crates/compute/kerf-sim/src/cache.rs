@@ -731,34 +731,18 @@ impl SurfaceTimeline {
                     grad_tol: self.grad_tol.max(1e-4),
                     require_monotone_descent: true,
                 };
-                match step_surface_ipc(
-                    &self.spec,
-                    state,
-                    dt,
-                    &ipc_obs,
-                    ipc_cfg,
-                    registry.physics.as_ref(),
-                    &opt_cfg,
-                    &OracleContext::default(),
-                ) {
+                let dat_driver = crate::ipc::build_surface_ipc_driver_from_registry(&self.spec, &ipc_obs, &registry, true);
+                let active_opt: &dyn kerf_oracle::PhysicsOptimizer = dat_driver.as_ref().map_or(registry.physics.as_ref(), |d| d);
+                match step_surface_ipc(&self.spec, state, dt, &ipc_obs, ipc_cfg, active_opt, &opt_cfg, &OracleContext::default()) {
                     Ok((next, _)) => {
                         *state = next;
                         if !residual_now.is_empty() {
-                            project_obstacles(
-                                &self.spec,
-                                &old,
-                                state,
-                                &residual_now,
-                                &residual_before,
-                            );
+                            project_obstacles(&self.spec, &old, state, &residual_now, &residual_before);
                         }
                         true
                     }
                     Err(_) => {
-                        // Safe deterministic fallback if initial geometry already starts interpenetrated.
-                        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
-                            .is_err()
-                        {
+                        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol).is_err() {
                             return false;
                         }
                         project_obstacles(&self.spec, &old, state, now, before);

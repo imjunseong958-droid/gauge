@@ -4,7 +4,7 @@
   Minkowski spacetime, all of it folded into one diamond (the mark of a keyframe,
   too), cut along a moving observer's simultaneity slice. The cut is the kerf. It
   is coloured as lacquerware after a red-crowned crane: the future in vermilion
-  over the past in ink black, the black inlaid with gold, on a snow-white tile.
+  over the past in ink black, on a snow-white tile.
   tools/kerf-icon renders it to the PNG, .ico and .icns files beside it
   (cargo run -p kerf-icon), and its test fails when they no longer match this file.
 
@@ -77,9 +77,9 @@
       <stop offset="1" stop-color="#7d8399" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="lip" gradientUnits="userSpaceOnUse" x1="128" y1="512" x2="896" y2="512">
-      <stop offset="0" stop-color="#f3d9a2" stop-opacity="0.25"/>
-      <stop offset="0.5" stop-color="#f6dfae" stop-opacity="0.85"/>
-      <stop offset="1" stop-color="#e2bd7a" stop-opacity="0.6"/>
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.1"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.36"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.24"/>
     </linearGradient>
     <filter id="lift" x="-20%" y="-20%" width="140%" height="150%">
       <feGaussianBlur in="SourceAlpha" stdDeviation="22"/>
@@ -95,11 +95,11 @@
     <!-- Both halves float a little over it. -->
     <use href="#halves" filter="url(#lift)"/>
 
-    <!-- The past: black lacquer, its earlier slices inlaid. -->
+    <!-- The past: black lacquer, its earlier slices engraved. -->
     <use href="#future" transform="rotate(180 512 512)" fill="url(#ink)"/>
     <g clip-path="url(#in-past)">
       <rect x="64" y="64" width="896" height="896" fill="url(#gloss)"/>
-      <use href="#slices" transform="rotate(180 512 512)" stroke="#d2ad66" stroke-opacity="0.7" stroke-width="4"/>
+      <use href="#slices" transform="rotate(180 512 512)" stroke="#ffffff" stroke-opacity="0.11" stroke-width="5"/>
     </g>
 
     <!-- The future: vermilion lacquer. -->
@@ -109,7 +109,7 @@
       <use href="#slices" stroke="#560412" stroke-opacity="0.36" stroke-width="5"/>
     </g>
 
-    <!-- Lit and shaded edges of both halves; the past half's lit lip along the cut is the inlay's colour. -->
+    <!-- Lit and shaded edges of both halves. -->
     <g mask="url(#lit)">
       <g clip-path="url(#in-future)"><rect x="64" y="64" width="896" height="896" fill="#ffe3d2" opacity="0.4"/></g>
       <g clip-path="url(#in-past)"><rect x="64" y="64" width="896" height="896" fill="url(#lip)"/></g>

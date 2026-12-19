@@ -254,14 +254,46 @@ fn assemble_coarsest_chol(
             }
 
             if fu != usize::MAX {
-                add_block(&mut a_mat, fu, fu, &j_wu[..dd], &j_wu[..dd], &w_eff[..dd], 1.0);
+                add_block(
+                    &mut a_mat,
+                    fu,
+                    fu,
+                    &j_wu[..dd],
+                    &j_wu[..dd],
+                    &w_eff[..dd],
+                    1.0,
+                );
             }
             if fv != usize::MAX {
-                add_block(&mut a_mat, fv, fv, &j_wv[..dd], &j_wv[..dd], &w_eff[..dd], 1.0);
+                add_block(
+                    &mut a_mat,
+                    fv,
+                    fv,
+                    &j_wv[..dd],
+                    &j_wv[..dd],
+                    &w_eff[..dd],
+                    1.0,
+                );
             }
             if fu != usize::MAX && fv != usize::MAX {
-                add_block(&mut a_mat, fu, fv, &j_wu[..dd], &j_wv[..dd], &w_eff[..dd], -1.0);
-                add_block(&mut a_mat, fv, fu, &j_wv[..dd], &j_wu[..dd], &w_eff[..dd], -1.0);
+                add_block(
+                    &mut a_mat,
+                    fu,
+                    fv,
+                    &j_wu[..dd],
+                    &j_wv[..dd],
+                    &w_eff[..dd],
+                    -1.0,
+                );
+                add_block(
+                    &mut a_mat,
+                    fv,
+                    fu,
+                    &j_wv[..dd],
+                    &j_wu[..dd],
+                    &w_eff[..dd],
+                    -1.0,
+                );
             }
         }
     }
@@ -396,9 +428,8 @@ pub(crate) fn finish_operator_with_level0(
         let n_feats = extract_node_features_15(&lvl, lvl_frac, n0);
         let raw_spd = eval_spd_heads_cpu(weights, &n_feats, lvl.num_nodes);
         let dec = decode_spd_heads(weights, &raw_spd, lvl.num_nodes);
-        let (chol, fidx) = maybe_build_coarsest_chol(
-            weights, &lvl, l, n_lvls, &w_par, &w_perp, &w_rot,
-        );
+        let (chol, fidx) =
+            maybe_build_coarsest_chol(weights, &lvl, l, n_lvls, &w_par, &w_perp, &w_rot);
         caches.push(LevelOpCache {
             level: lvl,
             edge_w_par: w_par,

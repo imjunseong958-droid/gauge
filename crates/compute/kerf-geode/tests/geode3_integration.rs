@@ -877,7 +877,17 @@ fn track12_galerkin_vcycle_collinear_rank5_rod_and_coarsest_cholesky() {
     let mut edges = Vec::new();
     for i in 0..n {
         let deg = if i == 0 || i + 1 == n { 1.0f32 } else { 2.0f32 };
-        d_phys.push([deg * 1.0e4 + 1.0, 0.0, 0.0, 0.0, deg * 100.0 + 1.0, 0.0, 0.0, 0.0, deg * 100.0 + 1.0]);
+        d_phys.push([
+            deg * 1.0e4 + 1.0,
+            0.0,
+            0.0,
+            0.0,
+            deg * 100.0 + 1.0,
+            0.0,
+            0.0,
+            0.0,
+            deg * 100.0 + 1.0,
+        ]);
         node_pos.push([i as f32 * 0.1, 0.0, 0.0]);
         if i + 1 < n {
             edges.push(PhysicsEdge::new(
@@ -960,7 +970,9 @@ fn track13_residual_free_spd_invariance_and_stage1_momentum_gru() {
         .collect();
     let op_zero = rt.build_operator_from_graph(&graph, &g_zero, None);
     let op_huge = rt.build_operator_from_graph(&graph, &g_huge, Some(&g_huge));
-    let probe: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.41 + 0.3).sin()).collect();
+    let probe: Vec<f64> = (0..n * 3)
+        .map(|i| ((i as f64) * 0.41 + 0.3).sin())
+        .collect();
     let (mut z0, mut z1) = (vec![0.0; n * 3], vec![0.0; n * 3]);
     op_zero.apply_spd(&probe, &mut z0).unwrap();
     op_huge.apply_spd(&probe, &mut z1).unwrap();
@@ -1037,7 +1049,11 @@ fn track10_wkb_wavevector_sgs_improper_o3_reflection_equivariance() {
     let u_init: Vec<[f32; 3]> = (0..n)
         .map(|i| {
             let f = i as f32;
-            [1.4 * (f * 0.7).sin(), -0.9 * (f * 0.5).cos(), 0.6 * (f - 3.5)]
+            [
+                1.4 * (f * 0.7).sin(),
+                -0.9 * (f * 0.5).cos(),
+                0.6 * (f - 3.5),
+            ]
         })
         .collect();
     let k_wave: Vec<[f32; 3]> = (0..n)
@@ -1083,7 +1099,13 @@ fn track10_wkb_wavevector_sgs_improper_o3_reflection_equivariance() {
     let k_diff: f32 = u_no_k
         .iter()
         .zip(&u_with_k)
-        .flat_map(|(a, b)| [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), (a[2] - b[2]).abs()])
+        .flat_map(|(a, b)| {
+            [
+                (a[0] - b[0]).abs(),
+                (a[1] - b[1]).abs(),
+                (a[2] - b[2]).abs(),
+            ]
+        })
         .fold(0.0, f32::max);
     assert!(
         k_diff > 1e-6,
@@ -1243,7 +1265,13 @@ fn python_geode4_cross_language_parity() {
         })
         .collect();
     let k_wave: Vec<[f32; 3]> = (0..n_sgs)
-        .map(|i| [0.8 * (i as f32 + 0.3).cos(), 1.1 * (i as f32 + 0.3).sin(), 0.5])
+        .map(|i| {
+            [
+                0.8 * (i as f32 + 0.3).cos(),
+                1.1 * (i as f32 + 0.3).sin(),
+                0.5,
+            ]
+        })
         .collect();
     let sgs_edges: Vec<(u32, u32, [f32; 3], f32)> = (0..(n_sgs - 1))
         .map(|i| (i as u32, (i + 1) as u32, [1.0, 0.0, 0.0], 0.25))
@@ -1281,7 +1309,13 @@ fn python_geode4_cross_language_parity() {
     let sgs_max_diff: f32 = u_sgs
         .iter()
         .zip(&u_py)
-        .flat_map(|(a, b)| [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), (a[2] - b[2]).abs()])
+        .flat_map(|(a, b)| {
+            [
+                (a[0] - b[0]).abs(),
+                (a[1] - b[1]).abs(),
+                (a[2] - b[2]).abs(),
+            ]
+        })
         .fold(0.0, f32::max);
     let e_diff = (f64::from(rep.sgs_energy_after) - e_py_sum).abs();
     eprintln!("[PARITY Case 2 WKB SGS] u_max_diff={sgs_max_diff:.3e} e_sum_diff={e_diff:.3e}");
@@ -1397,7 +1431,11 @@ fn python_geode4_cross_language_parity() {
     let mut rod_dp = Vec::with_capacity(n_rod);
     let mut rod_edges = Vec::with_capacity(n_rod - 1);
     for i in 0..n_rod {
-        let deg = if i == 0 || i + 1 == n_rod { 1.0f32 } else { 2.0f32 };
+        let deg = if i == 0 || i + 1 == n_rod {
+            1.0f32
+        } else {
+            2.0f32
+        };
         rod_pos.push([i as f32 * 0.1, 0.0, 0.0]);
         rod_dp.push([
             deg * 1.0e4 + 1.0,
@@ -1459,7 +1497,12 @@ fn python_geode4_cross_language_parity() {
         .map(|(a, b)| (a - b) * (a - b))
         .sum::<f64>()
         .sqrt();
-    let rod_den: f64 = rod_z_py.iter().map(|b| b * b).sum::<f64>().sqrt().max(1e-12);
+    let rod_den: f64 = rod_z_py
+        .iter()
+        .map(|b| b * b)
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-12);
     let rod_rel = rod_num / rod_den;
     eprintln!(
         "[PARITY Case 4 Collinear Rod Rank-5] levels={} rel_err={rod_rel:.3e}",
@@ -1506,7 +1549,12 @@ fn python_geode4_cross_language_parity() {
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32))
+            .flat_map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap() as f32)
+            })
             .collect()
     };
     let g0 = read_flat_f32("stage1_g0");
@@ -1574,10 +1622,11 @@ fn python_geode4_cross_language_parity() {
     };
     let s1_rel0 = rel_f32(&dq0_rs, &dq0_py);
     let s1_rel1 = rel_f32(&dq1_rs, &dq1_py);
-    eprintln!("[PARITY Case 5 Stage-1 Mom+DAT+GRU] iter0_rel={s1_rel0:.3e} iter1_rel={s1_rel1:.3e}");
+    eprintln!(
+        "[PARITY Case 5 Stage-1 Mom+DAT+GRU] iter0_rel={s1_rel0:.3e} iter1_rel={s1_rel1:.3e}"
+    );
     assert!(
         s1_rel0 < 1e-4 && s1_rel1 < 1e-4,
         "Stage-1 momentum/DAT/GRU parity mismatch: iter0={s1_rel0:.3e}, iter1={s1_rel1:.3e}"
     );
 }
-

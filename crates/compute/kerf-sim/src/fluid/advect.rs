@@ -701,7 +701,9 @@ pub fn apply_subgrid_closure_mac_velocities(
     accel: &dyn crate::accel::PhysicsAccelerator,
     state: &mut Option<Box<dyn crate::accel::SubgridClosureState>>,
 ) -> Option<crate::accel::SubgridClosureReport> {
-    apply_subgrid_closure_mac_velocities_with_wavevector(dims, voxel_size, dt, vel, None, accel, state)
+    apply_subgrid_closure_mac_velocities_with_wavevector(
+        dims, voxel_size, dt, vel, None, accel, state,
+    )
 }
 
 /// Apply an accelerated WKB-aligned subgrid turbulence closure onto coarse 3D MAC velocity bricks

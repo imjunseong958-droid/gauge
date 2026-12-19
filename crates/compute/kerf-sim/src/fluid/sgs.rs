@@ -9,9 +9,7 @@
 //!   with zero energy blowups.
 //! - Composes directly with [`crate::fluid::FluidGrid`] and [`crate::accel::ClosureMetrics`].
 
-use super::advect::{
-    apply_subgrid_closure_mac_velocities_with_wavevector, cidx, uidx, vidx, widx,
-};
+use super::advect::{apply_subgrid_closure_mac_velocities_with_wavevector, cidx, uidx, vidx, widx};
 use crate::accel::{ClosureMetrics, PhysicsAccelerator, SubgridClosureReport};
 use rayon::prelude::*;
 
@@ -46,9 +44,21 @@ impl MacGradCtx<'_> {
         let w_yp = 0.5 * (w[widx(i, j + 1, k, nx, ny)] + w[widx(i, j + 1, k + 1, nx, ny)]);
         let w_ym = 0.5 * (w[widx(i, j - 1, k, nx, ny)] + w[widx(i, j - 1, k + 1, nx, ny)]);
         [
-            [du_dx, (u_yp - u_ym) * self.inv_2h, (u_zp - u_zm) * self.inv_2h],
-            [(v_xp - v_xm) * self.inv_2h, dv_dy, (v_zp - v_zm) * self.inv_2h],
-            [(w_xp - w_xm) * self.inv_2h, (w_yp - w_ym) * self.inv_2h, dw_dz],
+            [
+                du_dx,
+                (u_yp - u_ym) * self.inv_2h,
+                (u_zp - u_zm) * self.inv_2h,
+            ],
+            [
+                (v_xp - v_xm) * self.inv_2h,
+                dv_dy,
+                (v_zp - v_zm) * self.inv_2h,
+            ],
+            [
+                (w_xp - w_xm) * self.inv_2h,
+                (w_yp - w_ym) * self.inv_2h,
+                dw_dz,
+            ],
         ]
     }
 }
@@ -135,14 +145,7 @@ impl WavePacketSgsState {
 
     /// Evolve only the WKB eikonal wavevectors $\dot{\mathbf{k}} = -(\nabla \mathbf{u})^\top \mathbf{k}$
     /// without mutating MAC velocities, feeding anisotropic subgrid orientation to GEODE Track 10.
-    pub fn evolve_wavevectors_eikonal(
-        &mut self,
-        h: f32,
-        dt: f32,
-        u: &[f32],
-        v: &[f32],
-        w: &[f32],
-    ) {
+    pub fn evolve_wavevectors_eikonal(&mut self, h: f32, dt: f32, u: &[f32], v: &[f32], w: &[f32]) {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         if nx < 3 || ny < 3 || nz < 3 || !(h > 0.0 && dt > 0.0) {
             return;
@@ -812,14 +815,21 @@ impl super::FluidGrid {
     ) -> Option<SubgridClosureReport> {
         let dims = [self.nx, self.ny, self.nz];
         if self.wp_sgs.is_none()
-            && matches!(self.cfg.turbulence_model, Some(TurbulenceModel::WavePacketSgs(_)))
+            && matches!(
+                self.cfg.turbulence_model,
+                Some(TurbulenceModel::WavePacketSgs(_))
+            )
         {
             self.wp_sgs = Some(WavePacketSgsState::new(dims));
         }
         let k_wave = self.wp_sgs.as_mut().map(|wp| {
             wp.evolve_wavevectors_eikonal(self.cfg.voxel_size, dt, &self.u, &self.v, &self.w);
             let b = super::brick_precond::adaptive_brick_dim(dims);
-            let b_dims = [self.nx.div_ceil(b), self.ny.div_ceil(b), self.nz.div_ceil(b)];
+            let b_dims = [
+                self.nx.div_ceil(b),
+                self.ny.div_ceil(b),
+                self.nz.div_ceil(b),
+            ];
             wp.sample_brick_wavevectors(b, b_dims)
         });
         apply_subgrid_closure_mac_velocities_with_wavevector(

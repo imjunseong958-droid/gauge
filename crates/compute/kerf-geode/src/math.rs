@@ -696,8 +696,13 @@ fn fill_mass_phi_block<const D: usize, const DD: usize>(
     out: &mut CommutingMassPhi,
 ) {
     let (eigs, q) = sym_jacobi_f64::<D>(s_mat);
-    let (mut mu, mut pe, mut ps, mut pinv, mut qi) =
-        ([0.0f64; D], [0.0f64; D], [0.0f64; D], [0.0f64; D], [0.0f64; D]);
+    let (mut mu, mut pe, mut ps, mut pinv, mut qi) = (
+        [0.0f64; D],
+        [0.0f64; D],
+        [0.0f64; D],
+        [0.0f64; D],
+        [0.0f64; D],
+    );
     for k in 0..D {
         if eigs[k] > 0.5 {
             mu[k] = (eigs[k] - 1.0).clamp(0.0, 1.0);

@@ -306,7 +306,10 @@ fn build_coarse_level_6dof(
             pr0[1] - p_c_rel[c][1],
             pr0[2] - p_c_rel[c][2],
         ];
-        let cr = prev.coarse_radius.as_deref().map_or(0.0, |r| f64::from(r[i]));
+        let cr = prev
+            .coarse_radius
+            .as_deref()
+            .map_or(0.0, |r| f64::from(r[i]));
         let cr2 = cr * cr;
         rad_sq_c[c] += r_rel[0] * r_rel[0] + r_rel[1] * r_rel[1] + r_rel[2] * r_rel[2] + cr2;
         scene_rad_sq += pr0[0] * pr0[0] + pr0[1] * pr0[1] + pr0[2] * pr0[2] + cr2;
@@ -340,7 +343,13 @@ fn build_coarse_level_6dof(
                 }
                 if l_c64[c] > 0.0 {
                     let inv_l = 1.0 / l_c64[c];
-                    set_neg_skew_f64(dst, 6, 0, 3, [rel[0] * inv_l, rel[1] * inv_l, rel[2] * inv_l]);
+                    set_neg_skew_f64(
+                        dst,
+                        6,
+                        0,
+                        3,
+                        [rel[0] * inv_l, rel[1] * inv_l, rel[2] * inv_l],
+                    );
                 }
             } else if is_axial_fiber(fk) {
                 for a in 0..3 {
@@ -355,8 +364,17 @@ fn build_coarse_level_6dof(
             }
             if l_c64[c] > 0.0 {
                 let inv_l = 1.0 / l_c64[c];
-                set_neg_skew_f64(dst, 6, 0, 3, [rel[0] * inv_l, rel[1] * inv_l, rel[2] * inv_l]);
-                let prev_l = prev.coarse_radius.as_deref().map_or(0.0, |r| f64::from(r[i]));
+                set_neg_skew_f64(
+                    dst,
+                    6,
+                    0,
+                    3,
+                    [rel[0] * inv_l, rel[1] * inv_l, rel[2] * inv_l],
+                );
+                let prev_l = prev
+                    .coarse_radius
+                    .as_deref()
+                    .map_or(0.0, |r| f64::from(r[i]));
                 let ratio = prev_l * inv_l;
                 for a in 3..6 {
                     dst[a * 6 + a] = ratio;

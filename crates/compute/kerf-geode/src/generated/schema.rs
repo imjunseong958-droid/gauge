@@ -380,10 +380,22 @@ impl GeodeConfig {
             self.min_coarse_nodes as f32,
             self.sgs_rev_max_angle,
             self.omega_max,
-            if self.use_aniso_tensor_sheaf { 1.0 } else { 0.0 },
+            if self.use_aniso_tensor_sheaf {
+                1.0
+            } else {
+                0.0
+            },
             if self.use_galerkin_coarse { 1.0 } else { 0.0 },
-            if self.use_multiplicative_vcycle { 1.0 } else { 0.0 },
-            if self.use_coarsest_direct_solve { 1.0 } else { 0.0 },
+            if self.use_multiplicative_vcycle {
+                1.0
+            } else {
+                0.0
+            },
+            if self.use_coarsest_direct_solve {
+                1.0
+            } else {
+                0.0
+            },
             if self.use_residual_free_spd { 1.0 } else { 0.0 },
         ]
     }

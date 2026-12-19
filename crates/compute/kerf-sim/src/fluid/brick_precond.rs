@@ -1027,7 +1027,10 @@ mod tests {
                 for ci in 0..bx {
                     let id = cidx(ci, cj, ck, bx, by);
                     if cj + 1 == by {
-                        assert!(d_ext[id][0] > 0.0, "top brick {id} must have positive d_ext");
+                        assert!(
+                            d_ext[id][0] > 0.0,
+                            "top brick {id} must have positive d_ext"
+                        );
                         assert!(
                             g_open.stiff_ratio[id] < 1.0,
                             "top brick {id} must reflect boundary grounding in stiff_ratio"
@@ -1066,7 +1069,9 @@ mod tests {
             ) -> Option<crate::accel::SubgridClosureReport> {
                 if let Some(kw) = k_wave
                     && kw.len() == u_bricks.len()
-                    && kw.iter().any(|k| k[0] * k[0] + k[1] * k[1] + k[2] * k[2] > 0.0)
+                    && kw
+                        .iter()
+                        .any(|k| k[0] * k[0] + k[1] * k[1] + k[2] * k[2] > 0.0)
                 {
                     self.0.store(true, Ordering::SeqCst);
                 }

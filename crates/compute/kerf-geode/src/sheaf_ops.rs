@@ -9,9 +9,7 @@ use crate::generated::{
     GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_RG_GAIN_SCALARS,
     GEODE_SPD_OUT_CHANNELS,
 };
-use crate::math::{
-    dot3, dot6, mat_d_mul_into, mat_d_mul_vec6, mat_d_t_mul_vec6, safe_unit6,
-};
+use crate::math::{dot3, dot6, mat_d_mul_into, mat_d_mul_vec6, mat_d_t_mul_vec6, safe_unit6};
 use crate::sheaf_rg::AmgLevel;
 use crate::weights::{dense_layer_silu, sigmoid_f32, softplus_f32, GeodeWeights};
 use rayon::prelude::*;
@@ -27,7 +25,13 @@ pub(crate) fn compute_inv_sqrt_deg(level: &AmgLevel) -> Vec<f32> {
         deg[e.dst as usize] += w;
     }
     deg.into_iter()
-        .map(|d| if d > 1e-12 { d.max(1e-12).recip().sqrt() } else { 1.0 })
+        .map(|d| {
+            if d > 1e-12 {
+                d.max(1e-12).recip().sqrt()
+            } else {
+                1.0
+            }
+        })
         .collect()
 }
 
@@ -277,9 +281,21 @@ pub(crate) fn extract_edge_features_15(level: &AmgLevel, lvl_frac: f32) -> Vec<f
         dst[9] = if ek == GEODE_EDGE_BENDING { 1.0 } else { 0.0 };
         dst[10] = if ek == GEODE_EDGE_CONTACT { 1.0 } else { 0.0 };
         dst[11] = if ek == GEODE_EDGE_COUPLING { 1.0 } else { 0.0 };
-        dst[12] = if ek == GEODE_EDGE_SCALAR_FLUX { 1.0 } else { 0.0 };
-        dst[13] = if ek == GEODE_EDGE_FSI_COUPLE { 1.0 } else { 0.0 };
-        dst[14] = if ek == GEODE_EDGE_TIMOSHENKO_6DOF { 1.0 } else { 0.0 };
+        dst[12] = if ek == GEODE_EDGE_SCALAR_FLUX {
+            1.0
+        } else {
+            0.0
+        };
+        dst[13] = if ek == GEODE_EDGE_FSI_COUPLE {
+            1.0
+        } else {
+            0.0
+        };
+        dst[14] = if ek == GEODE_EDGE_TIMOSHENKO_6DOF {
+            1.0
+        } else {
+            0.0
+        };
     }
     out
 }
@@ -306,7 +322,15 @@ pub(crate) fn eval_edge_mlp_cpu(
         let mut h2 = vec![0.0f32; he];
         let mut raw = [0.0f32; GEODE_EDGE_OUT_CHANNELS];
         let f_in = &feats[e * GEODE_EDGE_SCALARS..(e + 1) * GEODE_EDGE_SCALARS];
-        dense_layer_silu(f_in, &w.edge_w0, &w.edge_b0, GEODE_EDGE_SCALARS, he, true, &mut h1);
+        dense_layer_silu(
+            f_in,
+            &w.edge_w0,
+            &w.edge_b0,
+            GEODE_EDGE_SCALARS,
+            he,
+            true,
+            &mut h1,
+        );
         dense_layer_silu(&h1, &w.edge_w1, &w.edge_b1, he, he, true, &mut h2);
         dense_layer_silu(
             &h2,
@@ -408,7 +432,11 @@ pub(crate) fn extract_node_features_15(
         let d_act_dim = d_act_dim.max(1.0);
         let d_trace = d_trace.max(1e-30);
         // Symmetric D_inv_sqrt => tr(D_inv_sqrt^2) = ||D_inv_sqrt||_F^2.
-        let d_pinv_trace = di.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().max(0.0) as f32;
+        let d_pinv_trace = di
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .max(0.0) as f32;
         let d_frob = d_act[..dd]
             .iter()
             .map(|&x| f64::from(x) * f64::from(x))
@@ -439,11 +467,31 @@ pub(crate) fn extract_node_features_15(
         };
 
         let fk = level.fiber_kind[i];
-        let is_rigid_lin = if fk == GEODE_FIBER_RIGID_LINEAR { 1.0 } else { 0.0 };
-        let is_rigid_ang = if fk == GEODE_FIBER_RIGID_ANGULAR { 1.0 } else { 0.0 };
-        let is_rod_frame = if fk == GEODE_FIBER_COSSERAT_ROD { 1.0 } else { 0.0 };
-        let is_scalar = if fk == GEODE_FIBER_SCALAR_FIELD { 1.0 } else { 0.0 };
-        let is_rigid_6dof = if fk == GEODE_FIBER_RIGID_6DOF { 1.0 } else { 0.0 };
+        let is_rigid_lin = if fk == GEODE_FIBER_RIGID_LINEAR {
+            1.0
+        } else {
+            0.0
+        };
+        let is_rigid_ang = if fk == GEODE_FIBER_RIGID_ANGULAR {
+            1.0
+        } else {
+            0.0
+        };
+        let is_rod_frame = if fk == GEODE_FIBER_COSSERAT_ROD {
+            1.0
+        } else {
+            0.0
+        };
+        let is_scalar = if fk == GEODE_FIBER_SCALAR_FIELD {
+            1.0
+        } else {
+            0.0
+        };
+        let is_rigid_6dof = if fk == GEODE_FIBER_RIGID_6DOF {
+            1.0
+        } else {
+            0.0
+        };
 
         let dst = &mut out[i * GEODE_NODE_SCALARS..(i + 1) * GEODE_NODE_SCALARS];
         dst[0] = level.stiff_ratio[i].clamp(0.0, 1.0);
@@ -477,7 +525,15 @@ pub(crate) fn eval_spd_heads_cpu(
         let mut h1 = vec![0.0f32; hn];
         let mut h2 = vec![0.0f32; hn];
         let x = &node_feats[v * GEODE_NODE_SCALARS..(v + 1) * GEODE_NODE_SCALARS];
-        dense_layer_silu(x, &w.node_w0, &w.node_b0, GEODE_NODE_SCALARS, hn, true, &mut h1);
+        dense_layer_silu(
+            x,
+            &w.node_w0,
+            &w.node_b0,
+            GEODE_NODE_SCALARS,
+            hn,
+            true,
+            &mut h1,
+        );
         dense_layer_silu(&h1, &w.node_w1, &w.node_b1, hn, hn, true, &mut h2);
         dense_layer_silu(
             &h2,
@@ -544,9 +600,7 @@ pub(crate) fn extract_mom_inputs_18(
     let eps_u = 1e-10 * sig.s_rob;
     let ss_floor = (1e-5 * sig.s_rob) * (1e-5 * sig.s_rob);
     let iter_decay = 1.0 / (1.0 + 0.5 * sig.iteration as f32);
-    let valid_mem = sig
-        .mem_prev
-        .filter(|m| dm > 0 && m.len() == n0 * dm);
+    let valid_mem = sig.mem_prev.filter(|m| dm > 0 && m.len() == n0 * dm);
 
     for i in 0..n0 {
         let tr = sig.tr_ratio[i];
@@ -716,12 +770,7 @@ pub(crate) fn compute_rg_coarse_gain(
             .sum::<f64>()
             .max(1e-30);
         let gal_amp_log = ((tr_sum / tr_gal).clamp(1.0, 1e6)).ln() as f32 / 5.0;
-        let inp = [
-            lvl_frac,
-            ratio_log,
-            mean_stiff.clamp(0.0, 1.0),
-            gal_amp_log,
-        ];
+        let inp = [lvl_frac, ratio_log, mean_stiff.clamp(0.0, 1.0), gal_amp_log];
         let mut h = vec![0.0f32; rg.hidden];
         let mut out = [0.0f32; 1];
         dense_layer_silu(

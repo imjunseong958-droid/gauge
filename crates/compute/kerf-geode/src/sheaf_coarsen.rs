@@ -83,7 +83,11 @@ pub(crate) fn notay_luby_aggregate(
     let (mut ku, mut kv) = ([0.0f32; 36], [0.0f32; 36]);
     for (ei, e) in edges.iter().enumerate() {
         let (u, v) = (e.src as usize, e.dst as usize);
-        if u == v || !prev.free_mask[u] || !prev.free_mask[v] || prev.fiber_kind[u] != prev.fiber_kind[v] {
+        if u == v
+            || !prev.free_mask[u]
+            || !prev.free_mask[v]
+            || prev.fiber_kind[u] != prev.fiber_kind[v]
+        {
             continue;
         }
         let aff = if use_tensor_aff {
@@ -439,8 +443,7 @@ pub(crate) fn coarsen_edges_galerkin(
             if let Some(m) = item.mid64 {
                 let wm = if let Some(ws) = w_gal_src {
                     let b = &ws[item.ei * dd_f..(item.ei + 1) * dd_f];
-                    (f64::from(b[0]) + f64::from(b[d_f + 1]) + f64::from(b[2 * d_f + 2]))
-                        .max(1e-30)
+                    (f64::from(b[0]) + f64::from(b[d_f + 1]) + f64::from(b[2 * d_f + 2])).max(1e-30)
                 } else {
                     f64::from(k).max(1e-30)
                 };
@@ -514,9 +517,7 @@ pub(crate) fn coarsen_edges_galerkin(
 
     let prev_use_j = use_true_sheaf && prev.j_src.is_some() && prev.j_dst.is_some();
     let mut precomputed_w_gal = None;
-    if use_galerkin_coarse
-        && let Some(ws) = w_gal_src
-    {
+    if use_galerkin_coarse && let Some(ws) = w_gal_src {
         if use_aniso_tensor_sheaf {
             let n_ce = edges.len();
             let mut w_gal_c64 = vec![0.0f64; n_ce * c_dd];
@@ -584,8 +585,10 @@ pub(crate) fn coarsen_edges_galerkin(
                         && let Some(b64) = b_tr64
                     {
                         let (ju_sc, jv_sc) = if prev_use_j {
-                            let pjs = &prev.j_src.as_deref().unwrap()[item.ei * 36..(item.ei + 1) * 36];
-                            let pjd = &prev.j_dst.as_deref().unwrap()[item.ei * 36..(item.ei + 1) * 36];
+                            let pjs =
+                                &prev.j_src.as_deref().unwrap()[item.ei * 36..(item.ei + 1) * 36];
+                            let pjd =
+                                &prev.j_dst.as_deref().unwrap()[item.ei * 36..(item.ei + 1) * 36];
                             (rot_scale_of_3x3(pjs), rot_scale_of_3x3(pjd))
                         } else {
                             (1.0, 1.0)
@@ -670,9 +673,7 @@ pub(crate) fn coarsen_edges_galerkin(
                 }
                 for (node_f, j_opt) in [(uf, prev.j_src.as_deref()), (vf, prev.j_dst.as_deref())] {
                     let c_idx = f2c[node_f] as usize;
-                    if prev_use_j
-                        && let Some(js) = j_opt
-                    {
+                    if prev_use_j && let Some(js) = j_opt {
                         for k in 0..dd_f {
                             jf64[k] = f64::from(js[item.ei * dd_f + k]);
                         }

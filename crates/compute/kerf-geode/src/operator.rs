@@ -215,7 +215,12 @@ impl GeodeLinearOperator {
             .collect()
     }
 
-    fn apply_a_hat(&self, cache: &LevelOpCache, x: &[[f32; 6]], include_mass: bool) -> Vec<[f32; 6]> {
+    fn apply_a_hat(
+        &self,
+        cache: &LevelOpCache,
+        x: &[[f32; 6]],
+        include_mass: bool,
+    ) -> Vec<[f32; 6]> {
         let cfg = &self.weights.cfg;
         apply_surrogate_sheaf_op(
             x,

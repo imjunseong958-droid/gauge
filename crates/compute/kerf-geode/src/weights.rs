@@ -231,11 +231,7 @@ impl GeodeWeights {
                 if hm == 0 {
                     return Err("mom_enc.0.bias cannot be empty".to_owned());
                 }
-                check_len(
-                    "mom_enc.0.weight",
-                    ew.len(),
-                    hm * (GEODE_MOM_SCALARS + dm),
-                )?;
+                check_len("mom_enc.0.weight", ew.len(), hm * (GEODE_MOM_SCALARS + dm))?;
                 let mw = load("mom_head.weight")?;
                 let mb = load("mom_head.bias")?;
                 check_len("mom_head.weight", mw.len(), GEODE_MOM_OUT_CHANNELS * hm)?;

@@ -622,7 +622,10 @@ mod tests {
             .zip(&ppu)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
-        assert!(idem_err < 1e-8, "project_tangent not idempotent: {idem_err:.3e}");
+        assert!(
+            idem_err < 1e-8,
+            "project_tangent not idempotent: {idem_err:.3e}"
+        );
 
         // 3. Exact Euclidean symmetry: <u, Pi v> == <Pi u, v> (required for P-LBFGS secant SPD).
         let u_pv: f64 = u.iter().zip(&pv).map(|(a, b)| a * b).sum();

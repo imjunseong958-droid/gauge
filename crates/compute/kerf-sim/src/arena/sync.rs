@@ -1,9 +1,9 @@
 //! WorldArena synchronization from CoupledMultiphysicsWorld, FractureWorld, and rigid WorldSpec,
 //! plus unified GeodeSheafGraph edge deduplication and diagonal-block assembly.
 
+use crate::accel::{PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind};
 use kerf_geom::acoustics::AcousticMaterial;
 use kerf_geom::bvh::try_unit3;
-use kerf_oracle::{GeodeSheafEdge, GeodeSheafGraph, GEODE_EDGE_COUPLING};
 
 use crate::coupling::{CoupledMultiphysicsWorld, SolidGeometry};
 use crate::fracture::FractureWorld;
@@ -629,13 +629,13 @@ impl WorldArena {
 }
 
 pub(super) fn finalize_sheaf_graph(
-    fiber_kind: Vec<u8>,
+    node_kind: Vec<PhysicsNodeKind>,
     free_mask: Vec<bool>,
     d_mass: Vec<[f32; 9]>,
     node_pos: Vec<[f32; 3]>,
-    mut raw_edges: Vec<GeodeSheafEdge>,
-) -> GeodeSheafGraph {
-    let num_nodes = fiber_kind.len();
+    mut raw_edges: Vec<PhysicsEdge>,
+) -> PhysicsGraph {
+    let num_nodes = node_kind.len();
     raw_edges.sort_by_key(|e| (e.src, e.dst));
     let mut edges = Vec::with_capacity(raw_edges.len());
     let mut idx = 0usize;
@@ -643,6 +643,7 @@ pub(super) fn finalize_sheaf_graph(
         let first = raw_edges[idx];
         let key = (first.src, first.dst);
         let mut k_sum = first.stiffness;
+        let mut k_rot_sum = first.stiffness_rot;
         let mut rl_sum = first.stiffness * first.rest_len;
         let mut dir_sum = [
             first.stiffness * first.edge_dir[0],
@@ -651,38 +652,48 @@ pub(super) fn finalize_sheaf_graph(
         ];
         let mut strain_sum = first.stiffness * first.strain;
         let mut iso_sum = first.stiffness * first.iso_ratio;
-        let mut kind = first.edge_kind;
+        let mut kind = first.kind;
+        let midpoint = first.midpoint;
         idx += 1;
         while idx < raw_edges.len() && (raw_edges[idx].src, raw_edges[idx].dst) == key {
             let e = raw_edges[idx];
             k_sum += e.stiffness;
+            k_rot_sum += e.stiffness_rot;
             rl_sum += e.stiffness * e.rest_len;
             dir_sum[0] += e.stiffness * e.edge_dir[0];
             dir_sum[1] += e.stiffness * e.edge_dir[1];
             dir_sum[2] += e.stiffness * e.edge_dir[2];
             strain_sum += e.stiffness * e.strain;
             iso_sum += e.stiffness * e.iso_ratio;
-            kind = kind.max(e.edge_kind);
+            if e.kind.as_u8() > kind.as_u8() {
+                kind = e.kind;
+            }
             idx += 1;
         }
         let wn = k_sum.max(1e-12);
         let (edge_dir, _) = safe_unit3(dir_sum, first.edge_dir);
-        edges.push(GeodeSheafEdge {
+        let iso = (iso_sum / wn).clamp(0.0, 1.0);
+        edges.push(PhysicsEdge {
             src: key.0,
             dst: key.1,
             stiffness: wn,
+            stiffness_rot: k_rot_sum,
             rest_len: rl_sum / wn,
             edge_dir,
             strain: (strain_sum / wn).clamp(-5.0, 5.0),
-            edge_kind: kind,
-            iso_ratio: (iso_sum / wn).clamp(0.0, 1.0),
+            kind,
+            iso_ratio: iso,
+            aniso: [iso, 1.0, 1.0],
+            midpoint,
         });
     }
 
     let mut d_stiff = vec![[0.0f32; 9]; num_nodes];
     for e in &edges {
         let k_par = e.stiffness;
-        let k_perp = if e.edge_kind == GEODE_EDGE_COUPLING {
+        let k_perp = if e.kind == PhysicsCouplingKind::Coupling
+            || e.kind == PhysicsCouplingKind::Timoshenko6Dof
+        {
             k_par
         } else {
             0.05 * k_par
@@ -723,11 +734,12 @@ pub(super) fn finalize_sheaf_graph(
         stiff_ratio[v] = (tr_s / tr_p).clamp(0.0, 1.0);
     }
 
-    GeodeSheafGraph {
+    PhysicsGraph {
         num_nodes,
-        fiber_kind,
+        node_kind,
         free_mask,
         d_phys,
+        d_phys6: None,
         d_mass: Some(d_mass),
         stiff_ratio,
         edges,
@@ -735,5 +747,6 @@ pub(super) fn finalize_sheaf_graph(
         d_rigid6: None,
         node_pos: Some(node_pos),
         nullspace_zero_mean: None,
+        dof_layout_6dof: false,
     }
 }

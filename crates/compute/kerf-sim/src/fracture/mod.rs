@@ -492,17 +492,16 @@ impl FractureWorld {
     }
 
     /// Advance the fracture world by one deterministic fixed step (`config.step_flicks`), using
-    /// the process-wide [`kerf_oracle::global_oracle_registry`] to accelerate static structural
-    /// equilibrium via GEODE SPD-PCG whenever a `.kmdl` capsule is installed (with automatic
-    /// zero-model 6×6 Block-Jacobi fallback).
+    /// the process-wide [`crate::accel::physics_accelerator`] to accelerate static structural
+    /// equilibrium whenever active (with automatic zero-model 6×6 Block-Jacobi fallback).
     pub fn step(&mut self) {
-        let reg = kerf_oracle::global_oracle_registry();
-        self.step_with_oracle(&reg);
+        let accel = crate::accel::physics_accelerator();
+        self.step_with_accelerator(accel.as_ref());
     }
 
     /// Advance the fracture world by one deterministic fixed step against an explicit
-    /// [`kerf_oracle::OracleRegistry`].
-    pub fn step_with_oracle(&mut self, oracle_reg: &kerf_oracle::OracleRegistry) {
+    /// [`crate::accel::PhysicsAccelerator`].
+    pub fn step_with_accelerator(&mut self, accel: &dyn crate::accel::PhysicsAccelerator) {
         self.sync_internal_buffers();
         let dt = self.config.step_flicks as f64 / FLICKS_PER_SECOND as f64;
         if !(dt.is_finite() && dt > 0.0) {
@@ -511,14 +510,10 @@ impl FractureWorld {
 
         // 0. Static structural equilibrium pass for grounded intact clusters (only when dirty).
         if self.config.enable_static_equilibrium && self.equilibrium_dirty {
-            if let Some(slot) = oracle_reg
-                .embedded
-                .variational_step
-                .as_deref()
-                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
-            {
-                let builder = |graph: &kerf_oracle::GeodeSheafGraph, g_phys: &[[f32; 3]]| {
-                    slot.build_spd_operator_from_graph(graph, g_phys)
+            if accel.is_active() {
+                let builder = |graph: &crate::accel::PhysicsGraph, g_phys: &[[f32; 3]]| {
+                    accel
+                        .build_graph_preconditioner(graph, g_phys, None)
                         .and_then(Result::ok)
                 };
                 self.solve_static_equilibrium_with_preconditioner(Some(&builder));
@@ -1123,59 +1118,90 @@ mod tests {
     }
 
     #[test]
-    fn fracture_equilibrium_with_geode_preconditioner_matches_default() {
-        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, SpdOperator};
-        use std::sync::Arc;
+    fn fracture_equilibrium_with_spd_preconditioner_matches_default() {
+        use crate::accel::{
+            PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
+            SpdOperator,
+        };
+
+        struct Diag6Spd(Vec<f64>);
+        impl SpdOperator for Diag6Spd {
+            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
+                    *z = ri * di;
+                }
+                Ok(())
+            }
+        }
+
+        struct MockFractureAccel;
+        impl PhysicsAccelerator for MockFractureAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.fracture.diag6".into(),
+                    name: "MockFractureDiag6".into(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0.1.0".into(),
+                }
+            }
+            fn build_graph_preconditioner(
+                &self,
+                graph: &PhysicsGraph,
+                _g_phys: &[[f32; 3]],
+                _g_ang: Option<&[[f32; 3]]>,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                let mut inv_d = Vec::with_capacity(graph.num_nodes * 6);
+                if let Some(d6) = &graph.d_phys6 {
+                    for mat in d6 {
+                        for k in 0..6 {
+                            let diag = f64::from(mat[k * 6 + k]).max(1e-6);
+                            inv_d.push(1.0 / diag);
+                        }
+                    }
+                } else {
+                    for mat in &graph.d_phys {
+                        for k in 0..3 {
+                            let diag = f64::from(mat[k * 3 + k]).max(1e-6);
+                            inv_d.push(1.0 / diag);
+                        }
+                    }
+                }
+                Some(Ok(Box::new(Diag6Spd(inv_d))))
+            }
+        }
 
         let (_, stress) = bracket(6, 1.0);
         let dt = DEFAULT_STEP_FLICKS as f64 / FLICKS_PER_SECOND as f64;
         let (mut world_default, _) = bracket(6, 2.0 * stress * dt);
-        let mut world_geode = world_default.clone();
+        let mut world_accel = world_default.clone();
 
         let rep_default = world_default.solve_static_equilibrium();
-        let cap = build_geode_capsule("kerf.fracture.geode", GeodeHyper::nano(), true, 47).unwrap();
-        let slot = CapsuleGeodeSlot::new(Arc::new(cap)).unwrap();
-        let builder = |graph: &kerf_oracle::GeodeSheafGraph,
-                       g_phys: &[[f32; 3]]|
-         -> Option<Box<dyn SpdOperator>> {
-            slot.build_spd_operator_from_graph(graph, g_phys)
-                .ok()
-                .map(|op| Box::new(op) as Box<dyn SpdOperator>)
+        let accel = MockFractureAccel;
+        let builder = |graph: &PhysicsGraph, g_phys: &[[f32; 3]]| -> Option<Box<dyn SpdOperator>> {
+            accel
+                .build_graph_preconditioner(graph, g_phys, None)
+                .and_then(Result::ok)
         };
-        let rep_geode = world_geode.solve_static_equilibrium_with_preconditioner(Some(&builder));
+        let rep_accel = world_accel.solve_static_equilibrium_with_preconditioner(Some(&builder));
 
-        assert_eq!(rep_geode.grounded_clusters, rep_default.grounded_clusters);
-        assert_eq!(rep_geode.locked_pieces, rep_default.locked_pieces);
-        assert_eq!(rep_geode.bonds_broken, rep_default.bonds_broken);
-        assert_eq!(rep_geode.unresolved_clusters, 0);
+        assert_eq!(rep_accel.grounded_clusters, rep_default.grounded_clusters);
+        assert_eq!(rep_accel.locked_pieces, rep_default.locked_pieces);
+        assert_eq!(rep_accel.bonds_broken, rep_default.bonds_broken);
+        assert_eq!(rep_accel.unresolved_clusters, 0);
         assert!(
-            (rep_geode.max_stress_ratio - rep_default.max_stress_ratio).abs() < 1e-5,
-            "GEODE-preconditioned fracture equilibrium diverged from default: geode={} default={}",
-            rep_geode.max_stress_ratio,
+            (rep_accel.max_stress_ratio - rep_default.max_stress_ratio).abs() < 1e-5,
+            "preconditioned fracture equilibrium diverged: accel={} default={}",
+            rep_accel.max_stress_ratio,
             rep_default.max_stress_ratio
         );
-    }
 
-    #[test]
-    fn fracture_world_step_with_oracle_uses_geode_equilibrium_and_holds_bracket() {
-        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, OracleRegistry};
-        use std::sync::Arc;
-
-        let (_, stress) = bracket(6, 1.0);
-        let dt = DEFAULT_STEP_FLICKS as f64 / FLICKS_PER_SECOND as f64;
-        let (mut world, _) = bracket(6, 2.0 * stress * dt);
-        let mut reg = OracleRegistry::zero_model();
-        let cap =
-            build_geode_capsule("kerf.fracture.step_geode", GeodeHyper::nano(), true, 61).unwrap();
-        reg.embedded.variational_step =
-            Some(Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap()));
-
-        let bonds_before = world.intact_bond_count();
+        let bonds_before = world_accel.intact_bond_count();
         for _ in 0..8 {
-            world.step_with_oracle(&reg);
+            world_accel.step_with_accelerator(&accel);
         }
-        assert_eq!(world.intact_bond_count(), bonds_before);
-        assert!(world
+        assert_eq!(world_accel.intact_bond_count(), bonds_before);
+        assert!(world_accel
             .pieces
             .iter()
             .all(|p| p.pose.trans.iter().all(|v| v.is_finite())));

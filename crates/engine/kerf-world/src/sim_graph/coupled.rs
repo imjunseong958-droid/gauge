@@ -449,8 +449,9 @@ pub(crate) fn run_tet_fem_sim(
     base_dir: &std::path::Path,
 ) -> Result<super::SimReport> {
     use kerf_interchange::usd::{UsdMesh, UsdPrim, UsdStage};
+    use kerf_sim::accel::{physics_accelerator, OptimizeConfig};
     use kerf_sim::ipc::{IpcConfig, IpcObstacle};
-    use kerf_sim::{step_tet_fem_with_oracle, TetMeshSpec};
+    use kerf_sim::{step_tet_fem_with_accelerator, TetMeshSpec};
 
     let frames = spec_in.frames.max(1);
     let fps = if spec_in.fps.is_finite() && spec_in.fps > 0.0 {
@@ -488,13 +489,14 @@ pub(crate) fn run_tet_fem_sim(
         enable_self_collision: false,
         ..IpcConfig::default()
     });
-    let reg = kerf_oracle::global_oracle_registry();
-    let opt_cfg = kerf_oracle::OptimizeConfig::default();
+    let accel = physics_accelerator();
+    let opt_cfg = OptimizeConfig::default();
     let mut max_speed = 0.0f64;
     for _ in 0..frames {
         for _ in 0..substeps {
-            let _ =
-                step_tet_fem_with_oracle(&tet, &mut state, dt, &obstacles, ipc_cfg, &reg, &opt_cfg);
+            let _ = step_tet_fem_with_accelerator(
+                &tet, &mut state, dt, &obstacles, ipc_cfg, &accel, &opt_cfg,
+            );
         }
         for v in &state.velocities {
             let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();

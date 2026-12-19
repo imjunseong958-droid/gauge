@@ -11,15 +11,15 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::accel::{
+    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer, OptimizeConfig,
+    OptimizeOutcome, PhysicsAccelerator, PhysicsCouplingKind, PhysicsOptimizer,
+    PreconditionedVariationalDriver, SimSolveError, SimSolveResult, SolveContext,
+    SolverBackendKind, VariationalEnergy, VariationalState,
+};
 use kerf_geom::bvh::try_unit3;
 use kerf_geom::geo::{GeoError, GeoTable};
 use kerf_model::Time;
-use kerf_oracle::{
-    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, GuardedVariationalDriver,
-    LbfgsPhysicsOptimizer, OptimizeConfig, OptimizeOutcome, OracleBackendKind, OracleContext,
-    OracleError, OracleRegistry, OracleResult, PhysicsOptimizer, VariationalEnergy,
-    VariationalState, GEODE_EDGE_ELASTIC,
-};
 
 use crate::coupling::{project_coulomb_velocity, DynamicSolid, SolidReaction};
 use crate::ipc::{
@@ -119,15 +119,15 @@ impl TetMeshSpec {
         rest_positions: Vec<V3>,
         mut tets: Vec<[u32; 4]>,
         step_flicks: i64,
-    ) -> OracleResult<Self> {
+    ) -> SimSolveResult<Self> {
         let n = rest_positions.len();
         if n < 4 || tets.is_empty() || step_flicks <= 0 {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "TetMeshSpec requires >= 4 vertices, >= 1 tet, and step_flicks > 0".to_owned(),
             ));
         }
         if !rest_positions.iter().flatten().all(|v| v.is_finite()) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "TetMeshSpec rest_positions contains non-finite values".to_owned(),
             ));
         }
@@ -141,7 +141,7 @@ impl TetMeshSpec {
                 tet[3] as usize,
             ];
             if v.iter().any(|&i| i >= n) {
-                return Err(OracleError::InvalidInput(
+                return Err(SimSolveError::InvalidInput(
                     "TetMeshSpec tet vertex index out of range".to_owned(),
                 ));
             }
@@ -157,7 +157,7 @@ impl TetMeshSpec {
             let e2 = sub3(rest_positions[v[2]], rest_positions[v[0]]);
             let e3 = sub3(rest_positions[v[3]], rest_positions[v[0]]);
             let Some((det, dm_inv)) = inv3_cols([e1, e2, e3]) else {
-                return Err(OracleError::InvalidInput(
+                return Err(SimSolveError::InvalidInput(
                     "TetMeshSpec contains degenerate zero-volume tetrahedron".to_owned(),
                 ));
             };
@@ -194,10 +194,10 @@ impl TetMeshSpec {
         size: V3,
         origin: V3,
         step_flicks: i64,
-    ) -> OracleResult<Self> {
+    ) -> SimSolveResult<Self> {
         let [nx, ny, nz] = dims;
         if nx == 0 || ny == 0 || nz == 0 || size.iter().any(|&s| !s.is_finite() || s <= 0.0) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "TetMeshSpec::box_grid requires positive dims and size".to_owned(),
             ));
         }
@@ -313,24 +313,24 @@ impl TetMeshSpec {
         Ok(geo)
     }
 
-    pub fn validate(&self) -> OracleResult<()> {
+    pub fn validate(&self) -> SimSolveResult<()> {
         if !(self.density.is_finite() && self.density > 0.0) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "TetMeshSpec density must be > 0".to_owned(),
             ));
         }
         if !(self.youngs_modulus.is_finite() && self.youngs_modulus >= 0.0) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "TetMeshSpec youngs_modulus must be >= 0".to_owned(),
             ));
         }
         if !(self.poisson_ratio.is_finite() && (0.0..0.495).contains(&self.poisson_ratio)) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "TetMeshSpec poisson_ratio must be in [0, 0.495)".to_owned(),
             ));
         }
         if self.pinned.len() != self.rest_positions.len() {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "TetMeshSpec pinned len mismatch".to_owned(),
             ));
         }
@@ -363,7 +363,7 @@ impl TetVariationalEnergy {
         dt: f64,
         obstacles: Vec<IpcObstacle>,
         ipc_cfg: Option<IpcConfig>,
-    ) -> OracleResult<(VariationalState, Self)> {
+    ) -> SimSolveResult<(VariationalState, Self)> {
         spec.validate()?;
         if let Some(ref cfg) = ipc_cfg {
             cfg.validate()?;
@@ -373,7 +373,7 @@ impl TetVariationalEnergy {
             || state.velocities.len() != n
             || !(dt.is_finite() && dt > 0.0)
         {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "invalid TetState or dt".to_owned(),
             ));
         }
@@ -457,7 +457,7 @@ impl TetVariationalEnergy {
                 col_idx.push(v);
                 edge_stiffness.push(k);
                 edge_rest_len.push(rl);
-                edge_kind.push(GEODE_EDGE_ELASTIC);
+                edge_kind.push(PhysicsCouplingKind::Elastic.as_u8());
             }
             row_ptr.push(col_idx.len() as u32);
         }
@@ -769,8 +769,8 @@ pub fn step_tet_fem(
     ipc: Option<(&[IpcObstacle], IpcConfig)>,
     optimizer: &dyn PhysicsOptimizer,
     opt_cfg: &OptimizeConfig,
-    ctx: &OracleContext,
-) -> OracleResult<OptimizeOutcome> {
+    ctx: &SolveContext,
+) -> SimSolveResult<OptimizeOutcome> {
     let (obstacles, ipc_cfg) = match ipc {
         Some((obs, cfg)) => (obs.to_vec(), Some(cfg)),
         None => (Vec::new(), None),
@@ -794,30 +794,25 @@ pub fn step_tet_fem(
     Ok(outcome)
 }
 
-/// Advance a 3D volumetric [`TetMeshSpec`] through `oracle_reg`, routing through GEODE 2.0
-/// 6-DOF SA-AMG preconditioned L-BFGS when installed and falling back to deterministic L-BFGS.
-pub fn step_tet_fem_with_oracle(
+/// Advance a 3D volumetric [`TetMeshSpec`] through an optional [`PhysicsAccelerator`],
+/// routing through Preconditioned L-BFGS when active and falling back to deterministic L-BFGS.
+pub fn step_tet_fem_with_accelerator(
     spec: &TetMeshSpec,
     state: &mut TetState,
     dt: f64,
     obstacles: &[IpcObstacle],
     ipc_cfg: Option<IpcConfig>,
-    oracle_reg: &OracleRegistry,
+    accel: &Arc<dyn PhysicsAccelerator>,
     opt_cfg: &OptimizeConfig,
-) -> OracleResult<(OptimizeOutcome, bool)> {
-    let ctx = OracleContext::default();
+) -> SimSolveResult<(OptimizeOutcome, bool)> {
+    let ctx = SolveContext::default();
     let lbfgs = Arc::new(LbfgsPhysicsOptimizer::default());
     let ipc = ipc_cfg.map(|cfg| (obstacles, cfg));
-    if let Some(slot) = oracle_reg
-        .embedded
-        .variational_step
-        .as_ref()
-        .filter(|s| s.descriptor().kind != OracleBackendKind::ZeroModel)
-    {
-        let driver = GuardedVariationalDriver::new(Arc::clone(slot), None, lbfgs);
+    if accel.is_active() {
+        let driver = PreconditionedVariationalDriver::new(Arc::clone(accel), None, lbfgs);
         let outcome = step_tet_fem(spec, state, dt, ipc, &driver, opt_cfg, &ctx)?;
-        let used_geode = outcome.source.kind != OracleBackendKind::ZeroModel;
-        Ok((outcome, used_geode))
+        let used_accel = outcome.source.kind != SolverBackendKind::ZeroModel;
+        Ok((outcome, used_accel))
     } else {
         let outcome = step_tet_fem(spec, state, dt, ipc, lbfgs.as_ref(), opt_cfg, &ctx)?;
         Ok((outcome, false))
@@ -866,8 +861,50 @@ pub fn couple_tet_with_solids(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::{MeshStepProblem, SolverDescriptor, SpdOperator, VariationalStepMemory};
     use crate::world::DEFAULT_STEP_FLICKS;
     use kerf_geom::lie::Quat;
+
+    struct DiagMeshSpd(Vec<f64>);
+    impl SpdOperator for DiagMeshSpd {
+        fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+            for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
+                *z = ri * di;
+            }
+            Ok(())
+        }
+    }
+
+    struct MockDiagAccel;
+    impl PhysicsAccelerator for MockDiagAccel {
+        fn descriptor(&self) -> SolverDescriptor {
+            SolverDescriptor {
+                id: "test.mock_diag_accel".into(),
+                name: "MockDiagAccel".into(),
+                kind: SolverBackendKind::EmbeddedAccelerator,
+                deterministic: true,
+                version: "0.1.0".into(),
+            }
+        }
+        fn build_mesh_preconditioner(
+            &self,
+            problem: &MeshStepProblem<'_>,
+            _memory: &mut VariationalStepMemory,
+        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+            let inv_diag: Vec<f64> = if let Some(dh) = problem.diag_hessian {
+                dh.iter()
+                    .map(|&v| if v > 1e-6 { 1.0 / f64::from(v) } else { 1.0 })
+                    .collect()
+            } else {
+                problem
+                    .inv_mass
+                    .iter()
+                    .map(|&im| (f64::from(im) * f64::from(problem.dt * problem.dt)).max(1e-6))
+                    .collect()
+            };
+            Some(Ok(Box::new(DiagMeshSpd(inv_diag))))
+        }
+    }
 
     #[test]
     fn stable_neohookean_tet_fem_is_so3_invariant_and_matches_fd_gradient() {
@@ -885,7 +922,6 @@ mod tests {
         let (vstate, energy) =
             TetVariationalEnergy::build(&spec, &state, spec.dt_seconds(), vec![], None).unwrap();
 
-        // 1. Pure rigid SO(3) rotation + translation stores zero elastic energy and zero elastic gradient.
         let rot = Quat::from_axis_angle([0.3, 0.8, -0.5], 1.15);
         let mut q_rot = Vec::with_capacity(vstate.q.len());
         for &p in spec.rest_positions() {
@@ -907,7 +943,6 @@ mod tests {
             ev_r.energy
         );
 
-        // 2. Finite-difference gradient check under large nonlinear shear/compression.
         let mut q_def = vstate.q.clone();
         for i in 0..spec.rest_positions().len() {
             let p = spec.rest_positions()[i];
@@ -931,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn tet_fem_bounces_on_ipc_floor_and_accepts_geode_6dof_preconditioner() {
+    fn tet_fem_bounces_on_ipc_floor_and_accepts_preconditioned_accelerator() {
         let mut spec = TetMeshSpec::box_grid(
             [2, 2, 2],
             [0.3, 0.3, 0.3],
@@ -953,41 +988,33 @@ mod tests {
             ccd_eta: 0.85,
             ..IpcConfig::default()
         });
-        let cap = kerf_oracle::build_geode_capsule(
-            "kerf.tet.geode2",
-            kerf_oracle::GeodeHyper::nano(),
-            true,
-            17,
-        )
-        .unwrap();
-        let mut reg = OracleRegistry::zero_model();
-        reg.install_capsule(cap).unwrap();
+        let accel: Arc<dyn PhysicsAccelerator> = Arc::new(MockDiagAccel);
         let opt_cfg = OptimizeConfig {
             max_iters: 24,
             grad_tol: 1e-4,
             require_monotone_descent: true,
         };
-        let mut saw_geode = false;
+        let mut saw_accel = false;
         for _ in 0..8 {
-            let (out, used) = step_tet_fem_with_oracle(
+            let (out, used) = step_tet_fem_with_accelerator(
                 &spec,
                 &mut state,
                 spec.dt_seconds(),
                 &obs,
                 ipc_cfg,
-                &reg,
+                &accel,
                 &opt_cfg,
             )
             .unwrap();
             assert!(out.final_energy <= out.initial_energy + 1e-9);
-            saw_geode |= used;
+            saw_accel |= used;
             for p in &state.positions {
                 assert!(p[1] > 0.0, "tet vertex penetrated IPC floor: y={}", p[1]);
             }
         }
         assert!(
-            saw_geode,
-            "Tet FEM must activate GEODE 2.0 6-DOF preconditioner when installed"
+            saw_accel,
+            "Tet FEM must activate PhysicsAccelerator preconditioner when installed"
         );
         let geo = spec.to_geo_table(&state).unwrap();
         assert!(geo.prim_count() > 0 && geo.point_count() == state.positions.len());

@@ -1,6 +1,10 @@
 //! Temporal checkpoint caches ([`WorldTimeline`], [`SurfaceTimeline`]) enabling bit-identical
 //! random-access scrubbing and causal edit invalidation over stateful physics simulations.
 
+use crate::accel::{
+    default_physics_optimizer, physics_accelerator, OptimizeConfig, PhysicsOptimizer,
+    SimSolveError, SimSolveResult, SolveContext,
+};
 use crate::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
 use crate::obstacle::{project_obstacles, SurfaceObstacle};
 use crate::solver::{interpolate_state, step_world};
@@ -10,7 +14,6 @@ use crate::surface::{
 use crate::world::{Collider, WorldSpec, WorldState};
 use kerf_model::Recent;
 use kerf_model::{Time, TimeWarp};
-use kerf_oracle::{OptimizeConfig, OracleContext, OracleError, OracleResult};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -338,11 +341,11 @@ impl SurfaceTimeline {
         spawn_flicks: i64,
         checkpoint_stride: u64,
         max_checkpoints: usize,
-    ) -> OracleResult<Self> {
+    ) -> SimSolveResult<Self> {
         spec.validate()?;
         let n = spec.rest_positions().len();
         if initial_state.positions.len() != n || initial_state.velocities.len() != n {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "surface initial state lengths ({}, {}) != vertex count {n}",
                 initial_state.positions.len(),
                 initial_state.velocities.len()
@@ -355,7 +358,7 @@ impl SurfaceTimeline {
             .flatten()
             .all(|v| v.is_finite())
         {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "surface initial state contains non-finite coordinates or velocities".to_owned(),
             ));
         }
@@ -408,9 +411,9 @@ impl SurfaceTimeline {
     /// holds for every later tick. Each tick projects the vertices out of them after its solve
     /// (see [`SurfaceObstacle`]); the surface does not push them back. The table must be set
     /// before the first seek. An empty table leaves the surface unobstructed, bit for bit.
-    pub fn with_obstacles(mut self, obstacles: Vec<Vec<SurfaceObstacle>>) -> OracleResult<Self> {
+    pub fn with_obstacles(mut self, obstacles: Vec<Vec<SurfaceObstacle>>) -> SimSolveResult<Self> {
         if !obstacles.iter().flatten().all(SurfaceObstacle::is_valid) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "a surface obstacle is not finite or has a negative coefficient".to_owned(),
             ));
         }
@@ -446,14 +449,14 @@ impl SurfaceTimeline {
 
     /// Give the obstacles at the end of the next tick that has none yet, which is tick
     /// [`Self::obstacle_ticks`]. Only after [`Self::with_streamed_obstacles`].
-    pub fn push_obstacles(&mut self, obstacles: Vec<SurfaceObstacle>) -> OracleResult<()> {
+    pub fn push_obstacles(&mut self, obstacles: Vec<SurfaceObstacle>) -> SimSolveResult<()> {
         if !self.obstacles_streamed {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "the surface timeline does not take its obstacles tick by tick".to_owned(),
             ));
         }
         if !obstacles.iter().all(SurfaceObstacle::is_valid) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "a surface obstacle is not finite or has a negative coefficient".to_owned(),
             ));
         }
@@ -481,9 +484,9 @@ impl SurfaceTimeline {
     /// `k` to step `k + 1` reads, and the last entry holds for every later tick. The states stay
     /// a function of the spec, the initial state and this table alone, so the table must be set
     /// before the first seek. An empty table leaves the spec's constants in force.
-    pub fn with_drive(mut self, drive: Vec<SurfaceStepDrive>) -> OracleResult<Self> {
+    pub fn with_drive(mut self, drive: Vec<SurfaceStepDrive>) -> SimSolveResult<Self> {
         if let Some(at) = drive.iter().position(|entry| !entry.is_valid()) {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "surface drive entry {at} is not finite or has a negative coefficient"
             )));
         }
@@ -702,17 +705,18 @@ impl SurfaceTimeline {
                     return true;
                 }
                 let dt = Time::from_flicks(self.spec.step_flicks.max(1)).seconds();
-                let registry = kerf_oracle::global_oracle_registry();
+                let accel = physics_accelerator();
                 let opt_cfg = OptimizeConfig {
                     max_iters: self.max_iters.clamp(16, 64),
                     grad_tol: self.grad_tol.max(1e-4),
                     require_monotone_descent: true,
                 };
-                let dat_driver = crate::ipc::build_surface_ipc_driver_from_registry(
-                    &self.spec, &ipc_obs, &registry, true,
+                let dat_driver = crate::ipc::build_surface_ipc_driver_with_accelerator(
+                    &self.spec, &ipc_obs, &accel, true,
                 );
-                let active_opt: &dyn kerf_oracle::PhysicsOptimizer =
-                    dat_driver.as_ref().map_or(registry.physics.as_ref(), |d| d);
+                let default_opt = default_physics_optimizer(Some(&accel));
+                let active_opt: &dyn PhysicsOptimizer =
+                    dat_driver.as_ref().map_or(default_opt.as_ref(), |d| d);
                 match step_surface_ipc(
                     &self.spec,
                     state,
@@ -721,7 +725,7 @@ impl SurfaceTimeline {
                     ipc_cfg,
                     active_opt,
                     &opt_cfg,
-                    &OracleContext::default(),
+                    &SolveContext::default(),
                 ) {
                     Ok((next, _)) => {
                         *state = next;

@@ -1,0 +1,385 @@
+//! First-party GEODE 3.0 Physics Accelerator (`kerf-geode`).
+//!
+//! Owns GEODE's entire vertical slice — code-generated schema & WGSL kernels from `geode/spec.py`,
+//! Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 7B 4-channel anisotropic EdgeMLP,
+//! Track 8 Adaptive Wilsonian RG hierarchy (`L <= 8`), Track 9 2-block SPD Saddle-Point operator,
+//! Track 10 Metriplectic $(L, M, e_{\text{sgs}})$ SGS closure, and optional GPU VRAM execution —
+//! implementing [`kerf_sim::accel::PhysicsAccelerator`] while keeping `kerf-sim` 100% pure
+//! `ZeroModel`.
+
+mod generated;
+#[cfg(feature = "gpu")]
+mod gpu;
+mod math;
+mod operator;
+mod prepare;
+mod sgs;
+mod sheaf_coarsen;
+mod sheaf_gauge;
+mod sheaf_graph;
+mod sheaf_ops;
+mod sheaf_rg;
+mod weights;
+
+pub use generated::{
+    GeodeConfig, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_MLP_WGSL, GEODE_MODEL_FAMILY,
+    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE,
+    GEODE_RG_GAIN_SCALARS, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS, GEODE_SPD_OUT_CHANNELS,
+    GPU_TENSOR_SLOTS, GPU_TENSOR_SLOT_COUNT,
+};
+#[cfg(feature = "gpu")]
+pub use gpu::GEODE_GPU_MIN_NODES;
+pub use operator::{GeodeLinearOperator, GeodeSaddlePointOperator};
+pub use sgs::GeodeMetriplecticState;
+pub use weights::{build_geode_capsule, parse_geode_version, GeodeWeights};
+
+use kerf_kmdl::ModelCapsule;
+use kerf_sim::accel::{
+    MeshStepProblem, PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsGraph,
+    SaddlePreconditioner, SaddleProblem, SimSolveError, SimSolveResult, SolverBackendKind,
+    SolverDescriptor, SpdOperator, SubgridClosureReport, SubgridClosureState,
+    VariationalStepMemory, ZeroModelAccelerator,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Ordered GEODE capsule filenames searched inside `~/.kerf/models/`.
+///
+/// An explicit `geode.kmdl` wins first, followed by higher-capacity capsules down to `geode_nano.kmdl`.
+pub const GEODE_DEFAULT_FILENAMES: &[&str] = &[
+    "geode.kmdl",
+    "geode_pro.kmdl",
+    "geode_core.kmdl",
+    "geode_spd_core.kmdl",
+    "geode_nano.kmdl",
+];
+
+/// Locate the highest-priority GEODE `.kmdl` capsule inside `models_dir`.
+pub fn resolve_default_geode_kmdl_in(models_dir: &Path) -> Option<PathBuf> {
+    GEODE_DEFAULT_FILENAMES
+        .iter()
+        .map(|name| models_dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Locate an installed GEODE `.kmdl` capsule (`KERF_GEODE_KMDL`, or the first existing file in
+/// `~/.kerf/models/{geode,geode_pro,geode_core,geode_spd_core,geode_nano}.kmdl` via
+/// [`kerf_paths::user_dir`]). Returns `None` when disabled (`KERF_GEODE_KMDL=off`/`0`) or absent.
+pub fn resolve_default_geode_kmdl() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("KERF_GEODE_KMDL") {
+        let s = val.to_string_lossy();
+        if s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0" {
+            return None;
+        }
+        let p = PathBuf::from(val);
+        return p.is_file().then_some(p);
+    }
+    kerf_paths::user_dir().and_then(|d| resolve_default_geode_kmdl_in(&d.join("models")))
+}
+
+/// Standalone GEODE 3.0 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
+/// automatic GPU VRAM offload for large graphs (`num_nodes >= GEODE_GPU_MIN_NODES`) and exact
+/// deterministic CPU fallback.
+pub struct GeodeRuntime {
+    weights: Arc<GeodeWeights>,
+    #[cfg(feature = "gpu")]
+    gpu: gpu::GeodeGpuRunner,
+}
+
+impl GeodeRuntime {
+    /// Construct a validated GEODE 3.0 runtime from a verified [`ModelCapsule`].
+    pub fn from_capsule(capsule: Arc<ModelCapsule>) -> Result<Self, String> {
+        let weights = Arc::new(GeodeWeights::from_capsule(&capsule)?);
+        Ok(Self {
+            weights,
+            #[cfg(feature = "gpu")]
+            gpu: gpu::GeodeGpuRunner::new(capsule),
+        })
+    }
+
+    /// Read, SHA-256-verify, and instantiate a GEODE 3.0 `.kmdl` capsule from disk.
+    pub fn load_file(path: &Path) -> Result<Self, String> {
+        let capsule = ModelCapsule::from_file(path).map_err(|e| e.to_string())?;
+        Self::from_capsule(Arc::new(capsule))
+    }
+
+    #[inline]
+    pub fn weights(&self) -> &GeodeWeights {
+        &self.weights
+    }
+
+    #[inline]
+    pub fn config(&self) -> GeodeConfig {
+        self.weights.cfg
+    }
+
+    /// Build a concrete [`GeodeLinearOperator`] over `graph` (automatically offloading Level-0
+    /// MLPs to GPU VRAM when `graph.num_nodes >= GEODE_GPU_MIN_NODES` and a GPU is active).
+    pub fn build_operator_from_graph(
+        &self,
+        graph: &PhysicsGraph,
+        g_phys: &[[f32; 3]],
+        g_ang: Option<&[[f32; 3]]>,
+    ) -> GeodeLinearOperator {
+        let prep = prepare::prepare_from_physics_graph(&self.weights, graph, g_phys, g_ang);
+        #[cfg(feature = "gpu")]
+        if prep.hierarchy.levels[0].num_nodes >= gpu::GEODE_GPU_MIN_NODES
+            && let Some((edge_w, node_h)) = self.gpu.run_level0(&self.weights, &prep)
+        {
+            return prepare::finish_operator_with_level0(
+                &self.weights,
+                prep,
+                edge_w,
+                &node_h,
+                None,
+            )
+            .0;
+        }
+        prepare::build_operator_cpu(&self.weights, prep, None)
+    }
+
+    /// Build a concrete [`GeodeLinearOperator`] for a mesh variational step.
+    pub fn build_operator_from_mesh(
+        &self,
+        problem: &MeshStepProblem<'_>,
+        memory: &mut VariationalStepMemory,
+    ) -> GeodeLinearOperator {
+        let prep = prepare::prepare_from_mesh_step(&self.weights, problem, memory);
+        #[cfg(feature = "gpu")]
+        if prep.hierarchy.levels[0].num_nodes >= gpu::GEODE_GPU_MIN_NODES
+            && let Some((edge_w, node_h)) = self.gpu.run_level0(&self.weights, &prep)
+        {
+            return prepare::finish_operator_with_level0(
+                &self.weights,
+                prep,
+                edge_w,
+                &node_h,
+                Some(memory),
+            )
+            .0;
+        }
+        prepare::build_operator_cpu(&self.weights, prep, Some(memory))
+    }
+
+    /// Build a Track 9 [`GeodeSaddlePointOperator`] sharing this runtime's weights across both
+    /// primal and dual graphs.
+    pub fn build_saddle_operator(&self, problem: &SaddleProblem<'_>) -> GeodeSaddlePointOperator {
+        let op_primal = self.build_operator_from_graph(
+            problem.primal_graph,
+            problem.primal_residual,
+            problem.primal_ang_residual,
+        );
+        let op_dual = self.build_operator_from_graph(
+            problem.dual_graph,
+            problem.dual_residual,
+            problem.dual_ang_residual,
+        );
+        GeodeSaddlePointOperator::new(op_primal, op_dual, problem.dual_graph.num_nodes)
+    }
+}
+
+impl PhysicsAccelerator for GeodeRuntime {
+    fn descriptor(&self) -> SolverDescriptor {
+        SolverDescriptor {
+            id: self.weights.model_id.clone(),
+            name: format!("GEODE {} ({})", self.weights.version, self.weights.model_id),
+            kind: SolverBackendKind::EmbeddedAccelerator,
+            deterministic: true,
+            version: self.weights.version.clone(),
+        }
+    }
+
+    fn digest(&self) -> Option<[u8; 32]> {
+        Some(self.weights.digest_sha256)
+    }
+
+    fn history_window(&self) -> usize {
+        2
+    }
+
+    fn build_mesh_preconditioner(
+        &self,
+        problem: &MeshStepProblem<'_>,
+        memory: &mut VariationalStepMemory,
+    ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+        if problem.q.is_empty() || !problem.q.len().is_multiple_of(3) {
+            return Some(Err(SimSolveError::InvalidInput(
+                "GEODE mesh step requires non-empty 3*N coordinates".to_owned(),
+            )));
+        }
+        let op = self.build_operator_from_mesh(problem, memory);
+        Some(Ok(Box::new(op)))
+    }
+
+    fn propose_mesh_delta(
+        &self,
+        problem: &MeshStepProblem<'_>,
+        memory: &mut VariationalStepMemory,
+        dq_out: &mut [f32],
+    ) -> Option<SimSolveResult<()>> {
+        if problem.q.is_empty() || !problem.q.len().is_multiple_of(3) {
+            return Some(Err(SimSolveError::InvalidInput(
+                "GEODE mesh step requires non-empty 3*N coordinates".to_owned(),
+            )));
+        }
+        let prep = prepare::prepare_from_mesh_step(&self.weights, problem, memory);
+        #[cfg(feature = "gpu")]
+        if prep.hierarchy.levels[0].num_nodes >= gpu::GEODE_GPU_MIN_NODES
+            && let Some((edge_w, node_h)) = self.gpu.run_level0(&self.weights, &prep)
+        {
+            return Some(prepare::finish_step_with_level0(
+                &self.weights,
+                prep,
+                edge_w,
+                &node_h,
+                memory,
+                dq_out,
+            ));
+        }
+        let n_edges = prep.hierarchy.levels[0].edges.len();
+        let n_nodes = prep.hierarchy.levels[0].num_nodes;
+        let edge_w = sheaf_ops::eval_edge_mlp_cpu(&self.weights, &prep.edge_feats_0, n_edges);
+        let node_h = sheaf_ops::eval_node_heads_cpu(&self.weights, &prep.node_inputs_0, n_nodes);
+        Some(prepare::finish_step_with_level0(
+            &self.weights,
+            prep,
+            edge_w,
+            &node_h,
+            memory,
+            dq_out,
+        ))
+    }
+
+    fn build_graph_preconditioner(
+        &self,
+        graph: &PhysicsGraph,
+        g_phys: &[[f32; 3]],
+        g_ang: Option<&[[f32; 3]]>,
+    ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+        let op = self.build_operator_from_graph(graph, g_phys, g_ang);
+        Some(Ok(Box::new(op)))
+    }
+
+    fn build_saddle_preconditioner(
+        &self,
+        problem: &SaddleProblem<'_>,
+    ) -> Option<SimSolveResult<Box<dyn SaddlePreconditioner>>> {
+        let op = self.build_saddle_operator(problem);
+        Some(Ok(Box::new(op)))
+    }
+
+    fn create_subgrid_closure_state(
+        &self,
+        num_bricks: usize,
+    ) -> Option<Box<dyn SubgridClosureState>> {
+        self.weights.has_sgs_flux_head().then(|| {
+            Box::new(GeodeMetriplecticState::new(num_bricks)) as Box<dyn SubgridClosureState>
+        })
+    }
+
+    fn apply_subgrid_closure(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        dt: f32,
+        voxel_size: f32,
+        state: Option<&mut dyn SubgridClosureState>,
+    ) -> Option<SubgridClosureReport> {
+        let sgs_w = self.weights.sgs_flux.as_ref()?;
+        if !self.weights.cfg.use_sgs_flux_head {
+            return None;
+        }
+        let params = sgs::MetriplecticParams {
+            dt,
+            use_metriplectic: self.weights.cfg.use_metriplectic_sgs,
+            rev_max_angle: self.weights.cfg.sgs_rev_max_angle,
+        };
+        #[cfg(feature = "gpu")]
+        let mut state = state;
+        #[cfg(feature = "gpu")]
+        if edges.len() >= gpu::GEODE_GPU_MIN_NODES {
+            let mut e_snap = vec![0.0f32; u_bricks.len()];
+            if let Some(st) = state
+                .as_deref_mut()
+                .and_then(|s| s.as_any_mut().downcast_mut::<GeodeMetriplecticState>())
+            {
+                for (dst, &val) in e_snap.iter_mut().zip(&st.e_sgs) {
+                    *dst = val.max(0.0);
+                }
+            }
+            let prep = sgs::extract_sgs_edge_features(u_bricks, edges, &e_snap, dt, voxel_size);
+            if let Some(raw) = self
+                .gpu
+                .run_sgs_head(&prep.feats, edges.len(), sgs_w.hidden)
+            {
+                return Some(sgs::apply_metriplectic_from_raw(
+                    u_bricks, edges, &prep, &raw, params, state,
+                ));
+            }
+        }
+        Some(sgs::apply_metriplectic_sgs_cpu(
+            sgs_w, u_bricks, edges, voxel_size, params, state,
+        ))
+    }
+}
+
+/// Loader installed in `kerf_engine::init_unified_backends()` to load per-clip `.kmdl` GEODE
+/// overrides without coupling `kerf-world` to `kerf-geode`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GeodeLoader;
+
+impl PhysicsAcceleratorLoader for GeodeLoader {
+    fn load_from_path(&self, path: &Path) -> Result<Arc<dyn PhysicsAccelerator>, String> {
+        let rt = GeodeRuntime::load_file(path)?;
+        Ok(Arc::new(rt))
+    }
+}
+
+/// Discover and load the default GEODE 3.0 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
+/// `~/.kerf/models/`), falling back cleanly to [`ZeroModelAccelerator`] when absent or invalid.
+pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
+    if let Some(path) = resolve_default_geode_kmdl() {
+        match GeodeRuntime::load_file(&path) {
+            Ok(rt) => return Arc::new(rt),
+            Err(err) => {
+                eprintln!(
+                    "[kerf-geode] failed to load GEODE 3.0 capsule `{}` ({err}); using ZeroModel physics",
+                    path.display()
+                );
+            }
+        }
+    }
+    Arc::new(ZeroModelAccelerator)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_default_geode_kmdl_in_follows_priority_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        assert_eq!(resolve_default_geode_kmdl_in(dir), None);
+
+        let nano = dir.join("geode_nano.kmdl");
+        std::fs::write(&nano, b"nano").unwrap();
+        assert_eq!(resolve_default_geode_kmdl_in(dir), Some(nano));
+
+        let spd_core = dir.join("geode_spd_core.kmdl");
+        std::fs::write(&spd_core, b"spd_core").unwrap();
+        assert_eq!(resolve_default_geode_kmdl_in(dir), Some(spd_core));
+
+        let core = dir.join("geode_core.kmdl");
+        std::fs::write(&core, b"core").unwrap();
+        assert_eq!(resolve_default_geode_kmdl_in(dir), Some(core));
+
+        let pro = dir.join("geode_pro.kmdl");
+        std::fs::write(&pro, b"pro").unwrap();
+        assert_eq!(resolve_default_geode_kmdl_in(dir), Some(pro));
+
+        let explicit = dir.join("geode.kmdl");
+        std::fs::write(&explicit, b"explicit").unwrap();
+        assert_eq!(resolve_default_geode_kmdl_in(dir), Some(explicit));
+    }
+}

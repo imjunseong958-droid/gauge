@@ -1,0 +1,30 @@
+[package]
+name = "kerf-geode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "First-party GEODE 3.0 physics accelerator (CPU + WGSL GPU) implementing kerf-sim::accel::PhysicsAccelerator"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:kerf-gpu", "dep:bytemuck"]
+
+[dependencies]
+bytemuck = { version = "1", optional = true }
+kerf-gpu = { path = "../kerf-gpu", optional = true }
+kerf-kmdl = { path = "../../core/kerf-kmdl" }
+kerf-paths = { path = "../../core/kerf-paths" }
+kerf-sim = { path = "../kerf-sim" }
+rayon.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+kerf-geom = { path = "../../core/kerf-geom" }
+kerf-gpu-cl = { path = "../kerf-gpu-cl" }
+kerf-model = { path = "../../core/kerf-model" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

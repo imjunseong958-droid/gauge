@@ -6,12 +6,12 @@
 //!    for any Houdini-style Geometry Wrangle program over parameters `p0..p7` with zero
 //!    finite-difference truncation error.
 //! 2. **Optional Inner Variational Equilibrium + Implicit Function Theorem Adjoint
-//!    (`kerf-oracle::solve_implicit_adjoint`)**:
+//!    (`kerf-sim::accel::solve_implicit_adjoint_preconditioned`)**:
 //!    When `gravity_load` / `anchor_stiffness` is configured, each candidate rest shape $X(\theta)$
 //!    settles under an elastic spring-gravity equilibrium $q^*(\theta) = \arg\min_q E(q; X(\theta))$
 //!    and exact outer gradients flow through the equilibrium via
 //!    $$\frac{d\mathcal{L}}{d\theta_k} = -w^\top \frac{\partial \nabla_q E}{\partial \theta_k}, \qquad H(q^*)\,w = \nabla_q \mathcal{L}.$$
-//! 3. **Quasi-Newton L-BFGS Outer Optimizer (`kerf-oracle::LbfgsPhysicsOptimizer`)**:
+//! 3. **Quasi-Newton L-BFGS Outer Optimizer (`kerf-sim::accel::LbfgsPhysicsOptimizer`)**:
 //!    Minimizes smooth geometric/physical objectives (target centroid, target RMS extent/scale,
 //!    and target per-vertex landmarks) to recover procedural Wrangle parameters $\theta^*$ in a
 //!    handful of iterations, optionally baking the optimized `.usda` asset.
@@ -24,10 +24,10 @@ use kerf_interchange::usd::{write_usda, UsdMaterial, UsdMesh, UsdPrim, UsdStage}
 use kerf_kernel::program::{CompiledProgram, ProgramUniforms, StageParams};
 use kerf_kernel::wrangle::{wrangle_param_jacobian, WrangleTarget};
 use kerf_media::error::{EngineError, Result};
-use kerf_oracle::{
-    solve_implicit_adjoint_preconditioned, AdjointConfig, EnergyEvaluation, GraphTopologyOwned,
-    GraphTopologyRef, OptimizeConfig, OracleContext, VariationalEnergy, VariationalState,
-    VariationalStepInput, VariationalStepMemory,
+use kerf_sim::accel::{
+    default_physics_optimizer, physics_accelerator, solve_implicit_adjoint_preconditioned,
+    AdjointConfig, EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, MeshStepProblem,
+    OptimizeConfig, SolveContext, VariationalEnergy, VariationalState, VariationalStepMemory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -539,9 +539,8 @@ impl WrangleInverseEnergy<'_> {
                 inv_mass: vec![1.0; 3 * n],
                 dt: 0.25,
             };
-            let registry = kerf_oracle::global_oracle_registry();
-            let out = registry
-                .physics
+            let opt = default_physics_optimizer(None);
+            let out = opt
                 .minimize(
                     &state,
                     &inner_energy,
@@ -550,7 +549,7 @@ impl WrangleInverseEnergy<'_> {
                         grad_tol: 1e-10,
                         require_monotone_descent: true,
                     },
-                    &OracleContext::default(),
+                    &SolveContext::default(),
                 )
                 .map_err(|e| e.to_string())?;
             let eq_pos: Vec<[f64; 3]> = out
@@ -641,18 +640,17 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                 .collect();
 
             let inv_mass = vec![1.0; 3 * n];
-            let geode_op = kerf_oracle::global_oracle_registry()
-                .embedded
-                .variational_step
-                .as_ref()
-                .and_then(|slot| {
+            let accel = physics_accelerator();
+            let precond_op = accel
+                .is_active()
+                .then(|| {
                     let q_f32: Vec<f32> = q_star.iter().map(|&v| v as f32).collect();
                     let im_f32: Vec<f32> = inv_mass.iter().map(|&v| v as f32).collect();
                     let g_f32: Vec<f32> = dloss_dq.iter().map(|&v| v as f32).collect();
                     let h_f32: Option<Vec<f32>> = inner_energy
                         .diagonal_hessian(&q_star)
                         .map(|h| h.into_iter().map(|v| v as f32).collect());
-                    let inp = VariationalStepInput {
+                    let prob = MeshStepProblem {
                         q: &q_f32,
                         q_tilde: &q_f32,
                         inv_mass: &im_f32,
@@ -664,12 +662,14 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                         delta_history: &[],
                         proposed_delta_history: &[],
                         diag_hessian: h_f32.as_deref(),
-                        fiber_kind: inner_energy.fiber_kinds(),
+                        node_kind: inner_energy.node_kinds(),
                     };
                     let mut mem = VariationalStepMemory::default();
-                    slot.build_spd_operator_for_step(&inp, &mut mem)
+                    accel
+                        .build_mesh_preconditioner(&prob, &mut mem)
                         .and_then(std::result::Result::ok)
-                });
+                })
+                .flatten();
             match solve_implicit_adjoint_preconditioned(
                 &inv_mass,
                 &inner_energy,
@@ -677,7 +677,7 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                 &dloss_dq,
                 &dgrad_dtheta,
                 &AdjointConfig::default(),
-                geode_op.as_deref(),
+                precond_op.as_deref(),
             ) {
                 Ok(adj) => adj.param_grad,
                 Err(_) => vec![0.0; k],
@@ -786,9 +786,8 @@ pub fn run_inverse_design(
         dt: 0.5,
     };
 
-    let registry = kerf_oracle::global_oracle_registry();
-    let outcome = registry
-        .physics
+    let opt = default_physics_optimizer(None);
+    let outcome = opt
         .minimize(
             &state,
             &outer_energy,
@@ -797,7 +796,7 @@ pub fn run_inverse_design(
                 grad_tol: req.grad_tol.max(1e-12),
                 require_monotone_descent: true,
             },
-            &OracleContext::default(),
+            &SolveContext::default(),
         )
         .map_err(|e| EngineError::msg(format!("inverse_design L-BFGS failed: {e}")))?;
 
@@ -966,57 +965,68 @@ mod tests {
     #[test]
     #[expect(
         clippy::disallowed_methods,
-        reason = "swaps the process's oracles for an adversarial proposer and puts them back, which is what this tests the solve against"
+        reason = "swaps the process's physics accelerator for an adversarial proposer and restores it to test monotone-descent guarding"
     )]
-    fn inverse_design_routes_through_global_oracle_registry_with_monotone_guard() {
+    fn inverse_design_routes_through_physics_accelerator_with_monotone_guard() {
+        use kerf_sim::accel::{
+            register_physics_accelerator, PhysicsAccelerator, SimSolveResult, SolverBackendKind,
+            SolverDescriptor, SpdOperator,
+        };
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        struct AdversarialNeuralProposer {
+        struct SabotagedSpd;
+        impl SpdOperator for SabotagedSpd {
+            fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
+                // Return NaN / non-SPD output: PreconditionedVariationalDriver MUST reject and fall back.
+                for (zi, &ri) in z.iter_mut().zip(r) {
+                    *zi = f64::NAN * ri;
+                }
+                Ok(())
+            }
+        }
+
+        struct AdversarialAccelerator {
             calls: Arc<AtomicUsize>,
         }
 
-        impl kerf_oracle::PhysicsOptimizer for AdversarialNeuralProposer {
-            fn descriptor(&self) -> kerf_oracle::OracleDescriptor {
-                kerf_oracle::OracleDescriptor {
-                    id: "test.adversarial_neural_proposer".to_owned(),
-                    name: "Adversarial Neural Proposer".to_owned(),
-                    kind: kerf_oracle::OracleBackendKind::LocalModel,
+        impl PhysicsAccelerator for AdversarialAccelerator {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.adversarial_accelerator".to_owned(),
+                    name: "Adversarial Accelerator".to_owned(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
                     version: "0.0.1".to_owned(),
                 }
             }
 
-            fn minimize(
+            fn build_mesh_preconditioner(
                 &self,
-                state: &VariationalState,
-                _energy: &dyn VariationalEnergy,
-                _cfg: &OptimizeConfig,
-                _ctx: &OracleContext,
-            ) -> kerf_oracle::OracleResult<kerf_oracle::OptimizeOutcome> {
+                _problem: &MeshStepProblem<'_>,
+                _memory: &mut VariationalStepMemory,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                // Return NaN / sabotaged state: MonotoneGuardedOptimizer MUST reject and fall back.
-                Ok(kerf_oracle::OptimizeOutcome {
-                    q: vec![f64::NAN; state.q.len()],
-                    initial_energy: 0.0,
-                    final_energy: f64::NAN,
-                    grad_norm: f64::NAN,
-                    iterations: 1,
-                    converged: true,
-                    fallback_used: false,
-                    source: self.descriptor(),
-                })
+                Some(Ok(Box::new(SabotagedSpd)))
+            }
+
+            fn propose_mesh_delta(
+                &self,
+                _problem: &MeshStepProblem<'_>,
+                _memory: &mut VariationalStepMemory,
+                dq_out: &mut [f32],
+            ) -> Option<SimSolveResult<()>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                dq_out.fill(f32::NAN);
+                Some(Ok(()))
             }
         }
 
-        let prev = kerf_oracle::global_oracle_registry();
+        let prev = physics_accelerator();
         let calls = Arc::new(AtomicUsize::new(0));
-        let guarded = kerf_oracle::OracleRegistry::zero_model()
-            .with_physics(Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default()))
-            .with_guarded_physics(Arc::new(AdversarialNeuralProposer {
-                calls: Arc::clone(&calls),
-            }));
-        kerf_oracle::register_global_oracle_registry(guarded);
+        register_physics_accelerator(Arc::new(AdversarialAccelerator {
+            calls: Arc::clone(&calls),
+        }));
 
         let graph: GeoGraphSpec = serde_json::from_value(json!({
             "nodes": [
@@ -1042,16 +1052,16 @@ mod tests {
         };
         let tmp = tempfile::tempdir().unwrap();
         let rep = run_inverse_design(&req, tmp.path());
-        kerf_oracle::register_global_oracle_registry(prev);
+        register_physics_accelerator(prev);
 
-        let rep = rep.expect("guarded inverse_design must survive adversarial proposer");
+        let rep = rep.expect("guarded inverse_design must survive adversarial accelerator");
         assert!(
             calls.load(Ordering::SeqCst) >= 1,
-            "live inverse_design must invoke global_oracle_registry().physics"
+            "live inverse_design must invoke registered physics_accelerator()"
         );
         assert!(
             rep.converged && rep.final_loss < 1e-8,
-            "MonotoneGuardedOptimizer fallback must still converge: loss={}",
+            "PreconditionedVariationalDriver fallback must still converge: loss={}",
             rep.final_loss
         );
     }

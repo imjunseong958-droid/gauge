@@ -12,7 +12,6 @@ kerf-geom = { path = "../../core/kerf-geom" }
 kerf-kernel = { path = "../kerf-kernel" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-model = { path = "../../core/kerf-model" }
-kerf-oracle = { path = "../../core/kerf-oracle" }
 kerf-sidecar = { path = "../../core/kerf-sidecar" }
 log.workspace = true
 rayon.workspace = true

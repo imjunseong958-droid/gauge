@@ -23,41 +23,6 @@ pub use kerf_decode::footage::decode_video_frame_rgb8;
 pub use kerf_model::program::ComposeError;
 pub use worldsheet::{CausalSliceReport, CompiledWorldsheet, ProgramIdentity, SpacetimeWindow};
 
-/// Ordered GEODE capsule filenames searched inside `~/.kerf/models/`.
-///
-/// An explicit `geode.kmdl` wins first, followed by higher-capacity capsules down to `geode_nano.kmdl`.
-pub const GEODE_DEFAULT_FILENAMES: &[&str] = &[
-    "geode.kmdl",
-    "geode_pro.kmdl",
-    "geode_core.kmdl",
-    "geode_spd_core.kmdl",
-    "geode_nano.kmdl",
-];
-
-/// Locate the highest-priority GEODE `.kmdl` capsule inside `models_dir`.
-pub fn resolve_default_geode_kmdl_in(models_dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    GEODE_DEFAULT_FILENAMES
-        .iter()
-        .map(|name| models_dir.join(name))
-        .find(|p| p.is_file())
-}
-
-/// Locate an installed GEODE `.kmdl` capsule (`KERF_GEODE_KMDL`, or the first existing file in
-/// `~/.kerf/models/{geode,geode_pro,geode_core,geode_spd_core,geode_nano}.kmdl` via [`kerf_paths::user_dir`]).
-/// Returns `None` when explicitly disabled (`KERF_GEODE_KMDL=off`/`0`) or when no capsule file is
-/// present on disk.
-pub fn resolve_default_geode_kmdl() -> Option<std::path::PathBuf> {
-    if let Some(val) = std::env::var_os("KERF_GEODE_KMDL") {
-        let s = val.to_string_lossy();
-        if s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0" {
-            return None;
-        }
-        let p = std::path::PathBuf::from(val);
-        return p.is_file().then_some(p);
-    }
-    kerf_paths::user_dir().and_then(|d| resolve_default_geode_kmdl_in(&d.join("models")))
-}
-
 /// Where frames are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Accel {
@@ -713,44 +678,5 @@ fn one_sequence(options: &[ComposeOptions]) -> Result<(), ComposeError> {
             ))
         }
         _ => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod geode_discovery_tests {
-    use super::*;
-
-    #[test]
-    fn resolve_default_geode_kmdl_in_follows_priority_order() {
-        let dir = std::env::temp_dir().join(format!(
-            "kerf_compose_geode_discovery_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        assert_eq!(resolve_default_geode_kmdl_in(&dir), None);
-
-        let nano = dir.join("geode_nano.kmdl");
-        std::fs::write(&nano, b"nano").unwrap();
-        assert_eq!(resolve_default_geode_kmdl_in(&dir), Some(nano));
-
-        let spd_core = dir.join("geode_spd_core.kmdl");
-        std::fs::write(&spd_core, b"spd_core").unwrap();
-        assert_eq!(resolve_default_geode_kmdl_in(&dir), Some(spd_core));
-
-        let core = dir.join("geode_core.kmdl");
-        std::fs::write(&core, b"core").unwrap();
-        assert_eq!(resolve_default_geode_kmdl_in(&dir), Some(core));
-
-        let pro = dir.join("geode_pro.kmdl");
-        std::fs::write(&pro, b"pro").unwrap();
-        assert_eq!(resolve_default_geode_kmdl_in(&dir), Some(pro));
-
-        let explicit = dir.join("geode.kmdl");
-        std::fs::write(&explicit, b"explicit").unwrap();
-        assert_eq!(resolve_default_geode_kmdl_in(&dir), Some(explicit));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1214,9 +1214,8 @@ pub(crate) fn name(
     encoded: &[String],
 ) -> std::result::Result<String, String> {
     let mut hash = Sha256::new();
-    let oracle_digest = kerf_oracle::global_oracle_registry().manifest_digest();
     hash.update(format!(
-        "mixed\n{MIXER}\n{DECODE}\n{program:?}\nscene={:?}\noracle={oracle_digest:016x}\n{from} {frames}\n{encoded:?}\n{BLOCK} {BEFORE} {}\n",
+        "mixed\n{MIXER}\n{DECODE}\n{program:?}\nscene={:?}\n{from} {frames}\n{encoded:?}\n{BLOCK} {BEFORE} {}\n",
         program.scene_digest(),
         block_filters(0)
     ));

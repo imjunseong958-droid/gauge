@@ -89,7 +89,10 @@ pub use source::{Decoded, Library, Reader};
 pub use spatial::{
     AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
 };
-pub use spatial_oracle::SpatialFoleyAudioOracle;
+pub use spatial_oracle::{
+    AcousticFrame, AcousticFrameRequest, AudioBackendKind, AudioContext, AudioDescriptor,
+    AudioError, AudioOracle, AudioResult, SpatialAudioSource, SpatialFoleyAudioOracle,
+};
 pub use studio::{
     run_studio_request, AcousticWallSpec, AudioStudioRequest, ContactSheetCandidateSpec,
     FxStageSpec,

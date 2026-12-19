@@ -24,11 +24,12 @@ anyhow = { workspace = true, optional = true }
 clap = { workspace = true, features = ["derive"], optional = true }
 kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-compose = { path = "../kerf-compose" }
+kerf-geode = { path = "../../compute/kerf-geode" }
 kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
-kerf-oracle = { path = "../../core/kerf-oracle" }
 kerf-recipe = { path = "../kerf-recipe" }
 kerf-render = { path = "../kerf-render" }
+kerf-sim = { path = "../../compute/kerf-sim" }
 kerf-solve = { path = "../kerf-solve" }
 kerf-world = { path = "../kerf-world" }
 mimalloc = { workspace = true, optional = true }

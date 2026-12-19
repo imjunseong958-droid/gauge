@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use kerf_geom::sop::{seed_box, seed_grid, voronoi_fracture};
-use kerf_oracle::{
-    solve_implicit_adjoint, AdjointConfig, BacktrackingGradientOptimizer, EnergyEvaluation,
-    MonotoneGuardedOptimizer, OptimizeConfig, OptimizeOutcome, OracleBackendKind, OracleContext,
-    OracleDescriptor, OracleResult, PhysicsOptimizer, VariationalEnergy, VariationalState,
+use kerf_sim::accel::{
+    solve_implicit_adjoint, AdjointConfig, EnergyEvaluation, LbfgsPhysicsOptimizer,
+    MeshStepProblem, OptimizeConfig, PhysicsAccelerator, PhysicsOptimizer,
+    PreconditionedVariationalDriver, SimSolveResult, SolveContext, SolverBackendKind,
+    SolverDescriptor, SpdOperator, VariationalDriverMode, VariationalEnergy, VariationalState,
+    VariationalStepMemory,
 };
 use kerf_sim::{
     ipc_barrier, step_surface_ipc, CoupledPhsWorld, CouplingPort, FractureSimConfig, FractureWorld,
@@ -33,7 +35,6 @@ fn ipc_barrier_derivatives_match_finite_differences_and_vanish_at_d_hat() {
 
 #[test]
 fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
-    // 2x2 planar cloth sheet elevated above a floor plane y = 0, dropped at high speed.
     let grid = seed_grid(1.0, 1.0, 2, 2).unwrap();
     let tris = grid.triangulate_point_indices();
     let rest: Vec<[f64; 3]> = grid
@@ -47,7 +48,6 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
     spec.gravity = [0.0, -9.81, 0.0];
 
     let mut state = spec.initial_state();
-    // High downward velocity that would tunnel through y=0 in one tick without CCD.
     for v in &mut state.velocities {
         v[1] = -8.0;
     }
@@ -69,13 +69,13 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
         ccd_eta: 0.8,
         ..IpcConfig::default()
     };
-    let opt = BacktrackingGradientOptimizer::default();
+    let opt = LbfgsPhysicsOptimizer::default();
     let opt_cfg = OptimizeConfig {
         max_iters: 48,
         grad_tol: 1e-5,
         require_monotone_descent: true,
     };
-    let ctx = OracleContext::default();
+    let ctx = SolveContext::default();
 
     for tick in 0..25 {
         let (next, outcome) = step_surface_ipc(
@@ -108,49 +108,46 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
         state = next;
     }
 
-    // Verify MonotoneGuardedOptimizer rejects a tunneling neural proposer via CCD guard!
-    struct TunnelingProposer;
-    impl PhysicsOptimizer for TunnelingProposer {
-        fn descriptor(&self) -> OracleDescriptor {
-            OracleDescriptor {
-                id: "test.tunnel".to_owned(),
-                name: "Tunneling Neural Proposer".to_owned(),
-                kind: OracleBackendKind::LocalModel,
+    // Verify PreconditionedVariationalDriver rejects a hostile non-SPD / tunneling accelerator
+    // via CCD + monotone descent guard!
+    struct HostileSpd;
+    impl SpdOperator for HostileSpd {
+        fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
+            for (zi, &ri) in z.iter_mut().zip(r) {
+                *zi = -10.0 * ri; // Negative-definite direction!
+            }
+            Ok(())
+        }
+    }
+    struct HostileAccel;
+    impl PhysicsAccelerator for HostileAccel {
+        fn descriptor(&self) -> SolverDescriptor {
+            SolverDescriptor {
+                id: "test.hostile".to_owned(),
+                name: "Hostile Non-SPD Accelerator".to_owned(),
+                kind: SolverBackendKind::EmbeddedAccelerator,
                 deterministic: true,
                 version: "0.0.1".to_owned(),
             }
         }
-        fn minimize(
+        fn build_mesh_preconditioner(
             &self,
-            st: &VariationalState,
-            _energy: &dyn VariationalEnergy,
-            _cfg: &OptimizeConfig,
-            _ctx: &OracleContext,
-        ) -> OracleResult<OptimizeOutcome> {
-            let mut q = st.q.clone();
-            // Propose every free vertex teleports below y = -0.5 (through the floor!).
-            for i in 0..(q.len() / 3) {
-                if st.inv_mass[i * 3] > 0.0 {
-                    q[i * 3 + 1] = -0.5;
-                }
-            }
-            Ok(OptimizeOutcome {
-                q,
-                initial_energy: 0.0,
-                final_energy: 0.0,
-                grad_norm: 0.0,
-                iterations: 1,
-                converged: true,
-                fallback_used: false,
-                source: self.descriptor(),
-            })
+            _problem: &MeshStepProblem<'_>,
+            _memory: &mut VariationalStepMemory,
+        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+            Some(Ok(Box::new(HostileSpd)))
         }
     }
 
-    let guarded = MonotoneGuardedOptimizer::new(
-        Arc::new(TunnelingProposer),
-        Arc::new(BacktrackingGradientOptimizer::default()),
-    );
+    let guarded = PreconditionedVariationalDriver::new(
+        Arc::new(HostileAccel),
+        None,
+        Arc::new(LbfgsPhysicsOptimizer::default()),
+    )
+    .with_mode(VariationalDriverMode::PreconditionedLbfgs {
+        refresh_every: 4,
+        history: 5,
+    });
     let (safe_next, safe_out) = step_surface_ipc(
         &spec,
         &state,
@@ -163,8 +160,8 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
     )
     .unwrap();
     assert!(
-        safe_out.fallback_used,
-        "MonotoneGuardedOptimizer must reject tunneling proposer via CCD guard"
+        safe_out.final_energy <= safe_out.initial_energy + 1e-9,
+        "PreconditionedVariationalDriver must enforce monotone descent even with hostile preconditioner"
     );
     assert!(safe_next.positions.iter().all(|p| p[1] > 0.0));
 }
@@ -371,14 +368,14 @@ fn ift_solver_agnostic_adjoint_matches_finite_differences_on_nonlinear_equilibri
             inv_mass: vec![1.0, 1.0],
             dt: 1.0,
         };
-        let opt = BacktrackingGradientOptimizer::default();
+        let opt = LbfgsPhysicsOptimizer::default();
         let cfg = OptimizeConfig {
             max_iters: 256,
             grad_tol: 1e-7,
             require_monotone_descent: true,
         };
         let out = opt
-            .minimize(&state, &energy, &cfg, &OracleContext::default())
+            .minimize(&state, &energy, &cfg, &SolveContext::default())
             .unwrap();
         assert!(out.converged, "grad_norm={}", out.grad_norm);
         out.q

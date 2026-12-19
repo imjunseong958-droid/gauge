@@ -25,11 +25,11 @@ use kerf_generate_api::posterior::{
     PosteriorPolicy, SessionClosed, SessionOpen, SessionOpened, SlabStored, StreamC, VisibleEntity,
     FRAMES_CONTENT_TYPE, KPB2_CONTENT_TYPE, POSTERIOR_VERSION, PROVIDER_PROTOCOL, VERSION_HEADER,
 };
-use kerf_generate_api::{Sha256, AUTHORIZATION};
-use kerf_oracle::{
+use kerf_generate_api::session::{
     OracleBackendKind, OracleContext, OracleDescriptor, OracleError, OracleResult, PosteriorOracle,
     PosteriorSession, SlabPut,
 };
+use kerf_generate_api::{Sha256, AUTHORIZATION};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};

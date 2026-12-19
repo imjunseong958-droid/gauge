@@ -3647,7 +3647,6 @@ dependencies = [
  "kerf-kernel",
  "kerf-lang",
  "kerf-model",
- "kerf-oracle",
  "kerf-sidecar",
  "log",
  "rayon",
@@ -3762,7 +3761,6 @@ dependencies = [
  "kerf-lang",
  "kerf-model",
  "kerf-motion",
- "kerf-oracle",
  "kerf-paths",
  "kerf-raster",
  "kerf-sim",
@@ -3840,14 +3838,15 @@ dependencies = [
  "kerf-color",
  "kerf-compose",
  "kerf-generate-api",
+ "kerf-geode",
  "kerf-lang",
  "kerf-media",
  "kerf-model",
- "kerf-oracle",
  "kerf-playback",
  "kerf-recipe",
  "kerf-render",
  "kerf-sidecar",
+ "kerf-sim",
  "kerf-solve",
  "kerf-world",
  "mimalloc",
@@ -3865,7 +3864,6 @@ dependencies = [
  "kerf-generate-api",
  "kerf-lang",
  "kerf-model",
- "kerf-oracle",
  "kerf-paths",
  "kerf-secrets",
  "kerf-sidecar",
@@ -3893,6 +3891,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-geode"
+version = "0.1.8"
+dependencies = [
+ "bytemuck",
+ "kerf-geom",
+ "kerf-gpu",
+ "kerf-gpu-cl",
+ "kerf-kmdl",
+ "kerf-model",
+ "kerf-paths",
+ "kerf-sim",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "kerf-geom"
 version = "0.1.8"
 dependencies = [
@@ -3909,7 +3925,6 @@ dependencies = [
  "kerf-color",
  "kerf-draw",
  "kerf-gpu-cl",
- "kerf-oracle",
  "kerf-raster",
  "pollster 1.0.3",
  "rayon",
@@ -3955,6 +3970,16 @@ version = "0.1.8"
 dependencies = [
  "kerf-geom",
  "rayon",
+]
+
+[[package]]
+name = "kerf-kmdl"
+version = "0.1.8"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4062,21 +4087,6 @@ dependencies = [
  "kurbo",
  "linesweeper",
  "rayon",
-]
-
-[[package]]
-name = "kerf-oracle"
-version = "0.1.8"
-dependencies = [
- "kerf-generate-api",
- "kerf-geom",
- "kerf-lang",
- "kerf-model",
- "kerf-sidecar",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4201,7 +4211,6 @@ dependencies = [
  "kerf-lang",
  "kerf-media",
  "kerf-model",
- "kerf-oracle",
  "kerf-paths",
  "kerf-protocol",
  "kerf-sidecar",
@@ -4286,7 +4295,6 @@ version = "0.1.8"
 dependencies = [
  "kerf-geom",
  "kerf-model",
- "kerf-oracle",
  "proptest",
  "rayon",
  "serde",
@@ -4389,7 +4397,6 @@ dependencies = [
  "kerf-kernel",
  "kerf-media",
  "kerf-model",
- "kerf-oracle",
  "kerf-raster",
  "kerf-sim",
  "png",

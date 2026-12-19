@@ -1555,7 +1555,7 @@ impl SimEnv {
         camera_idx: usize,
     ) -> (
         kerf_geom::acoustics::AcousticListener,
-        Vec<(kerf_oracle::SpatialAudioSource, Option<u32>)>,
+        Vec<(kerf_audio::SpatialAudioSource, Option<u32>)>,
     ) {
         let cam_poses = self.resolved_camera_poses();
         let listener_pose = cam_poses.get(camera_idx).copied().unwrap_or(Se3::IDENTITY);
@@ -1577,7 +1577,7 @@ impl SimEnv {
         // 1. Explicit 3D acoustic emitters (alarms, speakers, off-camera machines behind walls).
         for em in &self.spec.acoustic_emitters {
             sources.push((
-                kerf_oracle::SpatialAudioSource {
+                kerf_audio::SpatialAudioSource {
                     id: em.id.clone(),
                     position: em.position,
                     velocity: em.velocity,
@@ -1603,7 +1603,7 @@ impl SimEnv {
                 .map_or_else(|| format!("prop_{i}"), |p| p.name.clone());
             let eid = self.prop_ids.get(i).copied().unwrap_or(1000 + i as u32);
             sources.push((
-                kerf_oracle::SpatialAudioSource {
+                kerf_audio::SpatialAudioSource {
                     id: name,
                     position: body.pose.trans,
                     velocity: body.twist.v,
@@ -1621,7 +1621,7 @@ impl SimEnv {
             let speed = len3(vel);
             let ee_eid = 2 + self.articulation.link_poses().len().saturating_sub(1) as u32;
             sources.push((
-                kerf_oracle::SpatialAudioSource {
+                kerf_audio::SpatialAudioSource {
                     id: format!("{}_ee", self.spec.name),
                     position: ee.trans,
                     velocity: vel,
@@ -1669,7 +1669,7 @@ impl SimEnv {
             .collect()
     }
 
-    /// Build a 4D [`kerf_oracle::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
+    /// Build a 4D [`kerf_audio::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
     /// listener pose and the scene's shared [`TriangleBvh`] acoustic transfers (wall occlusion,
     /// early reflections, Eyring reverb) to every emitter, dynamic prop, and robot end-effector.
     pub fn spatial_audio_request(
@@ -1677,7 +1677,7 @@ impl SimEnv {
         camera_idx: usize,
         sample_rate: u32,
         num_samples: usize,
-    ) -> kerf_oracle::AcousticFrameRequest {
+    ) -> kerf_audio::AcousticFrameRequest {
         let mesh = self.cached_acoustic_bvh_mesh();
         let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
         if !mesh.materials.is_empty() {
@@ -1706,7 +1706,7 @@ impl SimEnv {
             ));
             sources.push(src);
         }
-        kerf_oracle::AcousticFrameRequest {
+        kerf_audio::AcousticFrameRequest {
             time_secs: self.time_sec,
             sample_rate: sample_rate.max(8_000),
             num_samples,
@@ -1726,26 +1726,21 @@ impl SimEnv {
         camera_idx: usize,
         sample_rate: u32,
         num_samples: usize,
-        oracle: Option<&dyn kerf_oracle::AudioOracle>,
-    ) -> Result<kerf_oracle::AcousticFrame> {
+        oracle: Option<&dyn kerf_audio::AudioOracle>,
+    ) -> Result<kerf_audio::AcousticFrame> {
         let req = self.spatial_audio_request(camera_idx, sample_rate, num_samples);
-        let ctx = kerf_oracle::OracleContext::default();
-        let reg = kerf_oracle::global_oracle_registry();
+        let ctx = kerf_audio::AudioContext::default();
         let fallback_oracle;
-        let active: &dyn kerf_oracle::AudioOracle = match oracle {
+        let active: &dyn kerf_audio::AudioOracle = match oracle {
             Some(o) => o,
             None => {
-                if !reg.audio.is_silent_stub() {
-                    reg.audio.as_ref()
-                } else {
-                    fallback_oracle = kerf_audio::SpatialFoleyAudioOracle::new();
-                    &fallback_oracle
-                }
+                fallback_oracle = kerf_audio::SpatialFoleyAudioOracle::new();
+                &fallback_oracle
             }
         };
         active
             .render_spatial_audio(&req, &ctx)
-            .map_err(|e| EngineError::msg(format!("spatial audio oracle failed: {e}")))
+            .map_err(|e| EngineError::msg(format!("spatial audio renderer failed: {e}")))
     }
 
     /// Resolve world-space camera poses (applying mount link transform + domain randomization jitter).
@@ -2391,7 +2386,7 @@ impl VecSimEnv {
         camera_idx: usize,
         sample_rate: u32,
         num_samples: usize,
-    ) -> Result<Vec<kerf_oracle::AcousticFrame>> {
+    ) -> Result<Vec<kerf_audio::AcousticFrame>> {
         self.envs
             .par_iter()
             .map(|env| env.render_spatial_audio(camera_idx, sample_rate, num_samples, None))

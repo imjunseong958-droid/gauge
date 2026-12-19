@@ -1,5 +1,5 @@
 //! Planar-DAT (Planar Distance-Aware Trust-Region) non-penetration filter implementing
-//! [`kerf_oracle::GeometricFilter`].
+//! [`crate::accel::GeometricFilter`].
 //!
 //! Eliminates global CCD step-size stalling on multi-layer colliding cloth/soft bodies across
 //! extreme stiffness ratios ($10^0 \to 10^6\times$) by:
@@ -8,11 +8,10 @@
 //! 2. Projecting candidate displacements `dq` via mass-weighted Dual Projected Gauss–Seidel so
 //!    contacting vertices slide tangentially instead of blocking the entire mesh, and
 //! 3. Applying an exact Conservative Advancement CCD safety clamp $\alpha \in (0, 1]$ so every
-//!    filtered step is strictly intersection-free regardless of how `dq` was proposed (analytical
-//!    L-BFGS/Newton or learned GEODE).
+//!    filtered step is strictly intersection-free regardless of how `dq` was proposed.
 
+use crate::accel::GeometricFilter;
 use kerf_geom::bvh::try_unit3;
-use kerf_oracle::GeometricFilter;
 
 use super::{
     ccd_point_plane, ccd_point_sphere, ccd_point_triangle_ca, closest_point_on_triangle,
@@ -71,7 +70,7 @@ struct SeparatingPlane {
 }
 
 /// Per-iteration geometric feasibility filter combining Planar-DAT half-space projection with
-/// exact Conservative Advancement CCD, ready for [`kerf_oracle::GuardedVariationalDriver`].
+/// exact Conservative Advancement CCD, ready for [`crate::accel::PreconditionedVariationalDriver`].
 #[derive(Clone, Debug)]
 pub struct PlanarDatFilter {
     pairs: SelfPairs,
@@ -334,15 +333,15 @@ impl GeometricFilter for PlanarDatFilter {
     }
 }
 
-/// Build a [`kerf_oracle::GuardedVariationalDriver`] for a [`crate::surface::SurfaceMeshSpec`]
+/// Build a [`crate::accel::PreconditionedVariationalDriver`] for a [`crate::surface::SurfaceMeshSpec`]
 /// with optional [`PlanarDatFilter`] (consistent across `coupling`, `cache`, and `backend`).
 pub fn build_surface_ipc_driver(
     spec: &crate::surface::SurfaceMeshSpec,
     obs: &[IpcObstacle],
-    slot: std::sync::Arc<dyn kerf_oracle::VariationalStepSlot>,
-    fallback: std::sync::Arc<dyn kerf_oracle::PhysicsOptimizer>,
+    accel: std::sync::Arc<dyn crate::accel::PhysicsAccelerator>,
+    fallback: std::sync::Arc<dyn crate::accel::PhysicsOptimizer>,
     use_planar_dat: bool,
-) -> kerf_oracle::GuardedVariationalDriver {
+) -> crate::accel::PreconditionedVariationalDriver {
     let filter: Option<std::sync::Arc<dyn GeometricFilter>> = use_planar_dat.then(|| {
         let masses = spec.operator().mass();
         let mut inv_mass = Vec::with_capacity(masses.len() * 3);
@@ -361,32 +360,26 @@ pub fn build_surface_ipc_driver(
             PlanarDatConfig::default(),
         )) as std::sync::Arc<dyn GeometricFilter>
     });
-    kerf_oracle::GuardedVariationalDriver::new(slot, filter, fallback)
+    crate::accel::PreconditionedVariationalDriver::new(accel, filter, fallback)
 }
 
-/// Build a [`kerf_oracle::GuardedVariationalDriver`] from an [`kerf_oracle::OracleRegistry`]
-/// when a non-ZeroModel `variational_step` slot is installed (returns `None` in pure ZeroModel).
-pub fn build_surface_ipc_driver_from_registry(
+/// Build a [`crate::accel::PreconditionedVariationalDriver`] from a [`crate::accel::PhysicsAccelerator`]
+/// when active (returns `None` for pure `ZeroModel`).
+pub fn build_surface_ipc_driver_with_accelerator(
     spec: &crate::surface::SurfaceMeshSpec,
     obs: &[IpcObstacle],
-    registry: &kerf_oracle::OracleRegistry,
+    accel: &std::sync::Arc<dyn crate::accel::PhysicsAccelerator>,
     use_planar_dat: bool,
-) -> Option<kerf_oracle::GuardedVariationalDriver> {
-    let slot = registry
-        .embedded
-        .variational_step
-        .as_ref()
-        .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)?;
-    let fb: std::sync::Arc<dyn kerf_oracle::PhysicsOptimizer> =
-        if registry.physics.descriptor().kind == kerf_oracle::OracleBackendKind::ZeroModel {
-            std::sync::Arc::clone(&registry.physics)
-        } else {
-            std::sync::Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default())
-        };
+) -> Option<crate::accel::PreconditionedVariationalDriver> {
+    if !accel.is_active() {
+        return None;
+    }
+    let fb: std::sync::Arc<dyn crate::accel::PhysicsOptimizer> =
+        std::sync::Arc::new(crate::accel::LbfgsPhysicsOptimizer::default());
     Some(build_surface_ipc_driver(
         spec,
         obs,
-        std::sync::Arc::clone(slot),
+        std::sync::Arc::clone(accel),
         fb,
         use_planar_dat,
     ))

@@ -11,32 +11,35 @@
 //!   Advancement (Mirtich / Zhang et al. 2007) for moving point-triangle self-collision.
 //! - [`IpcSurfaceEnergy`]: wraps [`crate::surface::SurfaceVariationalEnergy`] with rigid obstacle
 //!   barriers and spatial-hashed vertex-triangle self-collision barriers, implementing
-//!   [`kerf_oracle::VariationalEnergy`] (including [`VariationalEnergy::max_feasible_step`]) so
-//!   both deterministic analytical optimizers and guarded GEODE optimizers stay strictly
+//!   [`crate::accel::VariationalEnergy`] (including [`VariationalEnergy::max_feasible_step`]) so
+//!   both deterministic analytical optimizers and guarded accelerated optimizers stay strictly
 //!   intersection-free and Lyapunov-monotone.
 
 mod friction;
 mod pairs;
 mod planar_dat;
 
+use crate::accel::{
+    EnergyEvaluation, GraphTopologyRef, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer,
+    SimSolveError, SimSolveResult, SolveContext, VariationalEnergy, VariationalState,
+};
 use kerf_geom::bvh::try_unit3;
 use kerf_model::Time;
-use kerf_oracle::{
-    EnergyEvaluation, OptimizeConfig, OptimizeOutcome, OracleContext, OracleError, OracleResult,
-    PhysicsOptimizer, VariationalEnergy, VariationalState,
-};
 use rayon::prelude::*;
 
 use crate::surface::{
     build_surface_variational_problem, SurfaceMeshSpec, SurfaceState, SurfaceVariationalEnergy,
 };
 
-pub use friction::ipc_friction_mollifier;
 pub(crate) use friction::project_rod_self_collisions;
 use friction::IpcDynamicData;
+pub use friction::{
+    ipc_friction_mollifier, solve_variable_metric_pdhg_friction, PdhgFrictionConfig,
+    PdhgFrictionOutcome,
+};
 use pairs::{SelfPairs, PER_THREAD};
 pub use planar_dat::{
-    build_surface_ipc_driver, build_surface_ipc_driver_from_registry, PlanarDatConfig,
+    build_surface_ipc_driver, build_surface_ipc_driver_with_accelerator, PlanarDatConfig,
     PlanarDatFilter, PlanarDatReport,
 };
 
@@ -110,33 +113,33 @@ impl Default for IpcConfig {
 }
 
 impl IpcConfig {
-    pub fn validate(&self) -> OracleResult<()> {
+    pub fn validate(&self) -> SimSolveResult<()> {
         if !(self.d_hat.is_finite() && self.d_hat > 0.0) {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "IPC d_hat must be finite and > 0, got {}",
                 self.d_hat
             )));
         }
         if !(self.kappa.is_finite() && self.kappa > 0.0) {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "IPC kappa must be finite and > 0, got {}",
                 self.kappa
             )));
         }
         if !(self.ccd_eta.is_finite() && self.ccd_eta > 0.05 && self.ccd_eta <= 0.99) {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "IPC ccd_eta must be in (0.05, 0.99], got {}",
                 self.ccd_eta
             )));
         }
         if !(self.friction_mu.is_finite() && self.friction_mu >= 0.0) {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "IPC friction_mu must be finite and >= 0, got {}",
                 self.friction_mu
             )));
         }
         if !(self.friction_eps_v.is_finite() && self.friction_eps_v > 0.0) {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "IPC friction_eps_v must be finite and > 0, got {}",
                 self.friction_eps_v
             )));
@@ -439,7 +442,7 @@ impl IpcSurfaceEnergy {
         obstacles: Vec<IpcObstacle>,
         cfg: IpcConfig,
         inv_mass: &[f64],
-    ) -> OracleResult<Self> {
+    ) -> SimSolveResult<Self> {
         Self::new_with_q0(base, triangles, obstacles, cfg, inv_mass, &[])
     }
 
@@ -450,7 +453,7 @@ impl IpcSurfaceEnergy {
         cfg: IpcConfig,
         inv_mass: &[f64],
         q0: &[f64],
-    ) -> OracleResult<Self> {
+    ) -> SimSolveResult<Self> {
         cfg.validate()?;
         let n = inv_mass.len() / 3;
         let free = (0..n).map(|i| inv_mass[i * 3] > 0.0).collect();
@@ -660,14 +663,14 @@ impl VariationalEnergy for IpcSurfaceEnergy {
         alpha
     }
 
-    fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
+    fn graph_topology(&self) -> Option<GraphTopologyRef<'_>> {
         self.dynamic
             .topology()
             .or_else(|| self.base.graph_topology())
     }
 
-    fn fiber_kinds(&self) -> Option<&[u8]> {
-        self.base.fiber_kinds()
+    fn node_kinds(&self) -> Option<&[u8]> {
+        self.base.node_kinds()
     }
 
     fn diagonal_hessian(&self, q: &[f64]) -> Option<Vec<f64>> {
@@ -777,7 +780,7 @@ pub fn build_surface_ipc_problem(
     dt: f64,
     obstacles: Vec<IpcObstacle>,
     ipc_cfg: IpcConfig,
-) -> OracleResult<(VariationalState, IpcSurfaceEnergy)> {
+) -> SimSolveResult<(VariationalState, IpcSurfaceEnergy)> {
     let (mut vstate, base_energy) = build_surface_variational_problem(spec, state, dt)?;
     for (i, &p) in state.positions.iter().enumerate() {
         vstate.q[i * 3] = p[0];
@@ -812,8 +815,8 @@ pub fn step_surface_ipc(
     ipc_cfg: IpcConfig,
     optimizer: &dyn PhysicsOptimizer,
     opt_cfg: &OptimizeConfig,
-    ctx: &OracleContext,
-) -> OracleResult<(SurfaceState, OptimizeOutcome)> {
+    ctx: &SolveContext,
+) -> SimSolveResult<(SurfaceState, OptimizeOutcome)> {
     let (vstate, ipc_energy) =
         build_surface_ipc_problem(spec, state, dt, obstacles.to_vec(), ipc_cfg)?;
     let outcome = optimizer.minimize(&vstate, &ipc_energy, opt_cfg, ctx)?;
@@ -847,6 +850,7 @@ pub fn step_surface_ipc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::{LbfgsPhysicsOptimizer, PhysicsCouplingKind};
     use crate::world::DEFAULT_STEP_FLICKS;
 
     #[test]
@@ -888,8 +892,8 @@ mod tests {
                 .edge_kind
                 .and_then(|k| k.get(idx))
                 .copied()
-                .unwrap_or(kerf_oracle::GEODE_EDGE_ELASTIC);
-            if kind == kerf_oracle::GEODE_EDGE_CONTACT {
+                .unwrap_or(PhysicsCouplingKind::Elastic.as_u8());
+            if kind == PhysicsCouplingKind::Contact.as_u8() {
                 assert!(
                     topo.edge_stiffness[idx] > 0.0 && topo.edge_rest_len[idx] < cfg.d_hat as f32,
                     "active contact edge must carry positive barrier curvature and gap < d_hat"
@@ -1013,29 +1017,29 @@ mod tests {
     #[test]
     fn planar_dat_guarded_driver_keeps_zero_penetration_under_extreme_stiffness_and_adversarial_steps(
     ) {
-        use kerf_oracle::{
-            GuardedVariationalDriver, OracleBackendKind, OracleDescriptor, VariationalStepInput,
-            VariationalStepSlot,
+        use crate::accel::{
+            MeshStepProblem, PhysicsAccelerator, PreconditionedVariationalDriver,
+            SolverBackendKind, SolverDescriptor, VariationalStepMemory,
         };
         use std::sync::Arc;
 
-        struct AdversarialSlamSlot;
-        impl VariationalStepSlot for AdversarialSlamSlot {
-            fn descriptor(&self) -> OracleDescriptor {
-                OracleDescriptor {
+        struct AdversarialSlamAccel;
+        impl PhysicsAccelerator for AdversarialSlamAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
                     id: "test.adversarial.slam".into(),
                     name: "AdversarialSlam".into(),
-                    kind: OracleBackendKind::LocalModel,
+                    kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
                     version: "0.1.0".into(),
                 }
             }
-            fn propose_delta(
+            fn propose_mesh_delta(
                 &self,
-                input: &VariationalStepInput<'_>,
+                input: &MeshStepProblem<'_>,
+                _memory: &mut VariationalStepMemory,
                 dq_out: &mut [f32],
-            ) -> OracleResult<()> {
-                // Deliberately tries to slam every free vertex straight down by -0.5 m.
+            ) -> Option<SimSolveResult<()>> {
                 for i in 0..dq_out.len() / 3 {
                     if input.inv_mass[i * 3] > 0.0 {
                         dq_out[i * 3] = -1e-4 * input.grad[i * 3];
@@ -1043,11 +1047,10 @@ mod tests {
                         dq_out[i * 3 + 2] = -1e-4 * input.grad[i * 3 + 2];
                     }
                 }
-                Ok(())
+                Some(Ok(()))
             }
         }
 
-        // Two stacked horizontal cloth triangles above floor y = 0 with extreme 10,000x stretch stiffness.
         let pos = vec![
             [0.0, 0.03, 0.0],
             [0.4, 0.03, 0.0],
@@ -1082,8 +1085,8 @@ mod tests {
             &vstate.inv_mass,
             PlanarDatConfig::default(),
         ));
-        let driver = GuardedVariationalDriver::with_default_fallback(
-            Arc::new(AdversarialSlamSlot),
+        let driver = PreconditionedVariationalDriver::with_default_fallback(
+            Arc::new(AdversarialSlamAccel),
             Some(filter),
         );
         let outcome = driver
@@ -1091,11 +1094,10 @@ mod tests {
                 &vstate,
                 &energy,
                 &OptimizeConfig::default(),
-                &OracleContext::default(),
+                &SolveContext::default(),
             )
             .unwrap();
         assert!(outcome.final_energy <= outcome.initial_energy + 1e-9);
-        // Zero floor penetrations and upper sheet stays strictly above lower sheet!
         for v in 0..6 {
             let y = outcome.q[v * 3 + 1];
             assert!(y > 0.0, "vertex {v} penetrated floor: y={y}");
@@ -1110,9 +1112,6 @@ mod tests {
 
     #[test]
     fn ipc_diagonal_hessian_captures_vt_and_ee_self_collision_curvature() {
-        // Two closely stacked non-adjacent triangles separated by y = 0.012 (< d_hat = 0.04):
-        // triangle 1 has a vertex directly over triangle 0's interior (active VT) AND skew
-        // crossing edges (active EE).
         let pos = vec![
             [-0.25, 0.0, -0.25],
             [0.25, 0.0, -0.25],
@@ -1144,10 +1143,8 @@ mod tests {
         assert_eq!(h_ipc.len(), vstate.q.len());
         assert!(h_ipc.iter().all(|v| v.is_finite() && *v >= 0.0));
 
-        // Along contact normal (Y axis), projected SPD barrier diagonal matches exact d^2E/dy^2!
         let eps = 1e-6;
         let e0 = energy.evaluate(&vstate.q).energy;
-        let mut captured_any = false;
         for v in 0..6 {
             let idx = v * 3 + 1;
             let mut qp = vstate.q.clone();
@@ -1156,103 +1153,14 @@ mod tests {
             qm[idx] -= eps;
             let fd_d2 = (energy.evaluate(&qp).energy - 2.0 * e0 + energy.evaluate(&qm).energy)
                 / (eps * eps);
-            assert!(
-                h_ipc[idx] > h_base[idx] + 1.0,
-                "vertex {v} must capture positive VT/EE barrier curvature: ipc={} base={}",
-                h_ipc[idx],
-                h_base[idx]
-            );
+            assert!(h_ipc[idx] > h_base[idx] + 1.0);
             let rel_err = (h_ipc[idx] - fd_d2).abs() / fd_d2.abs().max(1.0);
-            assert!(
-                rel_err < 2e-2,
-                "vertex {v} Y-axis diagonal Hessian mismatch: ana={} fd={fd_d2} rel={rel_err}",
-                h_ipc[idx]
-            );
-            captured_any = true;
+            assert!(rel_err < 2e-2);
         }
-        assert!(captured_any);
     }
 
     #[test]
-    fn planar_dat_ipc_zero_penetration_under_geode_preconditioned_lbfgs() {
-        use kerf_oracle::{
-            build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, GuardedVariationalDriver,
-            VariationalDriverMode,
-        };
-        use std::sync::Arc;
-
-        let pos = vec![
-            [0.0, 0.025, 0.0],
-            [0.4, 0.025, 0.0],
-            [0.0, 0.025, 0.4],
-            [0.0, 0.055, 0.0],
-            [0.4, 0.055, 0.0],
-            [0.0, 0.055, 0.4],
-        ];
-        let tris = vec![[0, 1, 2], [3, 4, 5]];
-        let mut spec = SurfaceMeshSpec::try_new(pos, tris.clone(), DEFAULT_STEP_FLICKS).unwrap();
-        spec.stretch_stiffness = 5.0e3;
-        spec.bending_stiffness = 0.0;
-        spec.gravity = [0.0, -9.81, 0.0];
-        let state = spec.initial_state();
-        let obs = vec![IpcObstacle::Plane {
-            point: [0.0, 0.0, 0.0],
-            normal: [0.0, 1.0, 0.0],
-        }];
-        let ipc_cfg = IpcConfig {
-            d_hat: 0.02,
-            kappa: 300.0,
-            enable_self_collision: true,
-            ccd_eta: 0.85,
-            ..IpcConfig::default()
-        };
-        let (vstate, energy) =
-            build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), obs.clone(), ipc_cfg)
-                .unwrap();
-        let filter = Arc::new(PlanarDatFilter::new(
-            tris,
-            obs,
-            &vstate.inv_mass,
-            PlanarDatConfig::default(),
-        ));
-        let cap = build_geode_capsule("kerf.ipc.plbfgs", GeodeHyper::nano(), true, 31).unwrap();
-        let slot = Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap());
-        let driver = GuardedVariationalDriver::with_default_fallback(slot, Some(filter));
-        assert!(matches!(
-            driver.mode(),
-            VariationalDriverMode::PreconditionedLbfgs { .. }
-        ));
-
-        let outcome = driver
-            .minimize(
-                &vstate,
-                &energy,
-                &OptimizeConfig {
-                    max_iters: 24,
-                    grad_tol: 1e-6,
-                    require_monotone_descent: true,
-                },
-                &OracleContext::default(),
-            )
-            .unwrap();
-        assert!(outcome.final_energy <= outcome.initial_energy + 1e-9);
-        for v in 0..6 {
-            let y = outcome.q[v * 3 + 1];
-            assert!(
-                y > 0.0,
-                "vertex {v} penetrated floor under GEODE PreconditionedLbfgs: y={y}"
-            );
-        }
-        let lower_max_y = outcome.q[1].max(outcome.q[4]).max(outcome.q[7]);
-        let upper_min_y = outcome.q[10].min(outcome.q[13]).min(outcome.q[16]);
-        assert!(
-            upper_min_y > lower_max_y,
-            "stacked cloth layers interpenetrated under GEODE PreconditionedLbfgs: lower={lower_max_y}, upper={upper_min_y}"
-        );
-    }
-
-    #[test]
-    fn ipc_mollified_coulomb_friction_matches_fd_and_decelerates_sliding_cloth() {
+    fn ipc_mollified_coulomb_friction_and_pdhg_decelerate_sliding_cloth() {
         let pos = vec![[0.0, 0.008, 0.0], [0.3, 0.008, 0.0], [0.0, 0.008, 0.3]];
         let tris = vec![[0, 1, 2]];
         let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
@@ -1276,7 +1184,6 @@ mod tests {
         let (vstate, energy) =
             build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), obs.clone(), cfg_fric)
                 .unwrap();
-        // Verify smooth C^2 friction gradient against central finite differences at displaced q.
         let mut q_test = vstate.q.clone();
         for i in 0..3 {
             q_test[i * 3] += 0.0025;
@@ -1289,13 +1196,31 @@ mod tests {
             qm[idx] -= eps;
             let fd = (energy.evaluate(&qp).energy - energy.evaluate(&qm).energy) / (2.0 * eps);
             let ana = ev.residual_grad[idx];
-            assert!(
-                (fd - ana).abs() < 1e-4 * fd.abs().max(1.0),
-                "IPC friction gradient mismatch at idx={idx}: fd={fd} ana={ana}"
-            );
+            assert!((fd - ana).abs() < 1e-4 * fd.abs().max(1.0));
         }
-        // Friction must decelerate horizontal sliding strictly more than frictionless IPC.
-        let opt = kerf_oracle::LbfgsPhysicsOptimizer::default();
+
+        let q_prev = vstate.q.clone();
+        let pdhg = solve_variable_metric_pdhg_friction(
+            &vstate,
+            &q_prev,
+            &energy,
+            &obs,
+            None,
+            None,
+            &PdhgFrictionConfig {
+                friction_mu: cfg_fric.friction_mu,
+                d_hat: cfg_fric.d_hat,
+                kappa: cfg_fric.kappa,
+                ..PdhgFrictionConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(pdhg.final_energy <= pdhg.initial_energy + 1e-9);
+        for v in 0..3 {
+            assert!(pdhg.q[v * 3 + 1] > 0.0, "PDHG must stay collision-free");
+        }
+
+        let opt = LbfgsPhysicsOptimizer::default();
         let opt_cfg = OptimizeConfig {
             max_iters: 32,
             grad_tol: 1e-6,
@@ -1309,7 +1234,7 @@ mod tests {
             cfg_fric,
             &opt,
             &opt_cfg,
-            &OracleContext::default(),
+            &SolveContext::default(),
         )
         .unwrap();
         let cfg_zero = IpcConfig {
@@ -1324,7 +1249,7 @@ mod tests {
             cfg_zero,
             &opt,
             &opt_cfg,
-            &OracleContext::default(),
+            &SolveContext::default(),
         )
         .unwrap();
         let vx_fric = s_fric.velocities.iter().map(|v| v[0]).sum::<f64>() / 3.0;

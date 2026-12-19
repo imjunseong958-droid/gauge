@@ -5,7 +5,7 @@
 use kerf_generate::posterior::{client, probe, PosteriorClient, ProbeOptions};
 use kerf_generate::settings::{Protocol, Settings};
 use kerf_generate::Generator;
-use kerf_oracle::{OracleContext, PosteriorOracle};
+use kerf_generate_api::session::{OracleContext, PosteriorOracle};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -428,11 +428,11 @@ struct InProcessSession<'a> {
 }
 
 impl PosteriorOracle for InProcess {
-    fn descriptor(&self) -> kerf_oracle::OracleDescriptor {
-        kerf_oracle::OracleDescriptor {
+    fn descriptor(&self) -> kerf_generate_api::session::OracleDescriptor {
+        kerf_generate_api::session::OracleDescriptor {
             id: "in-process".into(),
             name: "in process".into(),
-            kind: kerf_oracle::OracleBackendKind::LocalModel,
+            kind: kerf_generate_api::session::OracleBackendKind::LocalModel,
             deterministic: true,
             version: "2".into(),
         }
@@ -441,7 +441,7 @@ impl PosteriorOracle for InProcess {
     fn capabilities(
         &self,
         _: &OracleContext,
-    ) -> kerf_oracle::OracleResult<kerf_generate_api::posterior::Capabilities> {
+    ) -> kerf_generate_api::session::OracleResult<kerf_generate_api::posterior::Capabilities> {
         let contract: Value = serde_json::from_str(include_str!(
             "../../../../../services/kerf-gen/tests/contract_v2.json"
         ))
@@ -460,7 +460,7 @@ impl PosteriorOracle for InProcess {
         &self,
         bytes: &[u8],
         _: &OracleContext,
-    ) -> kerf_oracle::OracleResult<kerf_oracle::SlabPut> {
+    ) -> kerf_generate_api::session::OracleResult<kerf_generate_api::session::SlabPut> {
         let sha256 = kerf_generate_api::kpb2::sha256(bytes);
         let mut wire = self.wire.lock().unwrap();
         let sent = !wire.slabs.contains_key(&sha256);
@@ -468,14 +468,16 @@ impl PosteriorOracle for InProcess {
             wire.puts += 1;
             wire.slabs.insert(sha256.clone(), bytes.to_vec());
         }
-        Ok(kerf_oracle::SlabPut { sha256, sent })
+        Ok(kerf_generate_api::session::SlabPut { sha256, sent })
     }
 
     fn open_session(
         &self,
         open: &kerf_generate_api::posterior::SessionOpen,
         _: &OracleContext,
-    ) -> kerf_oracle::OracleResult<Box<dyn kerf_oracle::PosteriorSession + '_>> {
+    ) -> kerf_generate_api::session::OracleResult<
+        Box<dyn kerf_generate_api::session::PosteriorSession + '_>,
+    > {
         let mut wire = self.wire.lock().unwrap();
         wire.opened += 1;
         // A session is opened with references whose slabs were sent, as a server refuses
@@ -501,14 +503,14 @@ impl PosteriorOracle for InProcess {
         _: &[u8],
         _: Option<&str>,
         _: &OracleContext,
-    ) -> kerf_oracle::OracleResult<Vec<u8>> {
-        Err(kerf_oracle::OracleError::Unavailable(
+    ) -> kerf_generate_api::session::OracleResult<Vec<u8>> {
+        Err(kerf_generate_api::session::OracleError::Unavailable(
             "no batch here".into(),
         ))
     }
 }
 
-impl kerf_oracle::PosteriorSession for InProcessSession<'_> {
+impl kerf_generate_api::session::PosteriorSession for InProcessSession<'_> {
     fn id(&self) -> &str {
         "in-process"
     }
@@ -521,12 +523,14 @@ impl kerf_oracle::PosteriorSession for InProcessSession<'_> {
         &mut self,
         frames: &[kerf_generate_api::kpb2::FrameRequest],
         _: &OracleContext,
-    ) -> kerf_oracle::OracleResult<Vec<kerf_generate_api::kpb2::FrameResponse>> {
+    ) -> kerf_generate_api::session::OracleResult<Vec<kerf_generate_api::kpb2::FrameResponse>> {
         use kerf_generate_api::kpb2::{self, Kind, RequestManifest, ResponseManifest};
         let mut wire = self.model.wire.lock().unwrap();
         wire.chunks += 1;
         if self.model.refuse.contains(&wire.chunks) {
-            return Err(kerf_oracle::OracleError::Backend("503 busy".into()));
+            return Err(kerf_generate_api::session::OracleError::Backend(
+                "503 busy".into(),
+            ));
         }
         if Some(wire.chunks) == self.model.lose {
             wire.slabs.clear();
@@ -599,7 +603,7 @@ impl kerf_oracle::PosteriorSession for InProcessSession<'_> {
     fn close(
         self: Box<Self>,
         _: &OracleContext,
-    ) -> kerf_oracle::OracleResult<kerf_generate_api::posterior::SessionClosed> {
+    ) -> kerf_generate_api::session::OracleResult<kerf_generate_api::posterior::SessionClosed> {
         self.model.wire.lock().unwrap().closed += 1;
         Ok(kerf_generate_api::posterior::SessionClosed {
             closed: "in-process".into(),

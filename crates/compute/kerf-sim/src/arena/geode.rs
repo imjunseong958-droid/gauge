@@ -1,10 +1,12 @@
-//! Bridge projecting [`WorldArena`] SoA multiphysics state into a [`kerf_oracle::GeodeSheafGraph`].
+//! Bridge projecting [`WorldArena`] SoA multiphysics state into a [`PhysicsGraph`].
 //!
-//! Maps 6-DOF rigid/fracture/articulation bodies (translational `GEODE_FIBER_RIGID_LINEAR` +
-//! world-rotated symmetric 3×3 rotational inertia `GEODE_FIBER_RIGID_ANGULAR`), deformable
-//! continuum vertices (`GEODE_FIBER_DEFORMABLE`), Cosserat rod nodes (`GEODE_FIBER_COSSERAT_ROD`),
-//! caller-supplied structural edges, and active contact impulse events (`GEODE_EDGE_CONTACT`)
-//! into one unified cellular-sheaf graph ready for [`kerf_oracle::CapsuleGeodeSlot::build_spd_operator_from_graph`].
+//! Maps 6-DOF rigid/fracture/articulation bodies (translational [`PhysicsNodeKind::RigidLinear`] +
+//! world-rotated symmetric 3×3 rotational inertia [`PhysicsNodeKind::RigidAngular`] with Track 7A
+//! `rigid_pairs` for 6-DOF Steiner fusion), deformable continuum vertices
+//! ([`PhysicsNodeKind::Deformable`]), Cosserat rod nodes ([`PhysicsNodeKind::CosseratRod`]),
+//! caller-supplied structural edges, and active contact impulse events
+//! ([`PhysicsCouplingKind::Contact`]) into one unified graph ready for
+//! [`PhysicsAccelerator::build_graph_preconditioner`].
 //!
 //! **Model-Centric Evolution Policy**: This bridge is strictly model-driven. As Kerf's physics
 //! engine and upstream `geode` co-evolve (e.g. new stalk grades, 6-DOF native stalks, saddle-point
@@ -13,10 +15,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kerf_oracle::{
-    GeodeSheafEdge, GeodeSheafGraph, GEODE_EDGE_CONTACT, GEODE_EDGE_FSI_COUPLE,
-    GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
-    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
+use crate::accel::{
+    PhysicsAccelerator, PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind,
+    SimSolveResult, SolverBackendKind, SpdOperator,
 };
 
 use super::sync::finalize_sheaf_graph;
@@ -290,21 +291,16 @@ impl WorldArena {
     }
 
     /// Build a live SPD preconditioner directly over the active [`ArenaSolverDomain::Geode`]
-    /// multiphysics Sheaf graph (`to_geode_active_graph`) whenever a non-ZeroModel GEODE capsule
-    /// is installed in `oracle_reg`.
+    /// multiphysics graph (`to_geode_active_graph`) whenever a non-ZeroModel `accel` is supplied.
     pub fn build_geode_active_operator(
         &self,
-        extra_edges: &[GeodeSheafEdge],
+        extra_edges: &[PhysicsEdge],
         g_phys: &[[f32; 3]],
-        oracle_reg: &kerf_oracle::OracleRegistry,
-    ) -> Option<
-        kerf_oracle::OracleResult<(Box<dyn kerf_oracle::SpdOperator>, WorldArenaActiveGeodeMap)>,
-    > {
-        let slot = oracle_reg
-            .embedded
-            .variational_step
-            .as_deref()
-            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)?;
+        accel: &dyn PhysicsAccelerator,
+    ) -> Option<SimSolveResult<(Box<dyn SpdOperator>, WorldArenaActiveGeodeMap)>> {
+        if accel.descriptor().kind == SolverBackendKind::ZeroModel {
+            return None;
+        }
         let (graph, map) = self.to_geode_active_graph(extra_edges);
         if graph.num_nodes == 0 {
             return None;
@@ -315,23 +311,19 @@ impl WorldArena {
             vec![[0.0; 3]; graph.num_nodes]
         };
         Some(
-            slot.build_spd_operator_from_graph(&graph, &g_slice)?
+            accel
+                .build_graph_preconditioner(&graph, &g_slice, None)?
                 .map(|op| (op, map)),
         )
     }
 
     /// Project only active [`ArenaSolverDomain::Geode`] entities (intrinsic cloth/rod nodes
     /// plus bodies promoted via active contact events or `extra_edges`) into a compact
-    /// [`GeodeSheafGraph`].
-    ///
-    /// [`ArenaSolverDomain::ZeroModel`] entities (idle Featherstone ABA robot links, free-flight
-    /// non-contact rigids, non-contact kinematics, and explicit MPM particles) are omitted
-    /// completely. Contacting `ArticulationLink`s enter with [`GeodeNodeRole::ContactBoundary`]
-    /// (`free_mask = false`) so Featherstone ABA retains joint-constraint authority.
+    /// [`PhysicsGraph`] with Track 7A `rigid_pairs` for dynamic 6-DOF bodies.
     pub fn to_geode_active_graph(
         &self,
-        extra_edges: &[GeodeSheafEdge],
-    ) -> (GeodeSheafGraph, WorldArenaActiveGeodeMap) {
+        extra_edges: &[PhysicsEdge],
+    ) -> (PhysicsGraph, WorldArenaActiveGeodeMap) {
         let dt = if self.header.dt.is_finite() {
             self.header.dt.max(1e-6)
         } else {
@@ -408,10 +400,11 @@ impl WorldArena {
         let mut body_ang_node = vec![None; nb];
         let mut sim_node = vec![None; nn];
         let mut node_roles = Vec::new();
-        let mut fiber_kind = Vec::new();
+        let mut node_kind = Vec::new();
         let mut free_mask = Vec::new();
         let mut d_mass = Vec::new();
         let mut node_pos = Vec::new();
+        let mut rigid_pairs = Vec::new();
 
         for b in 0..nb {
             let fo = self.bodies.flags_owner[b];
@@ -429,15 +422,17 @@ impl WorldArena {
                 [pm[0], pm[1], pm[2]],
                 !is_art && !is_kin && inv_m.is_finite() && inv_m > 0.0,
             );
-            body_lin_node[b] = Some(fiber_kind.len() as u32);
-            fiber_kind.push(GEODE_FIBER_RIGID_LINEAR);
+            let lin_id = node_kind.len() as u32;
+            body_lin_node[b] = Some(lin_id);
+            node_kind.push(PhysicsNodeKind::RigidLinear);
             node_pos.push(pos);
             if body_dynamic {
                 node_roles.push(GeodeNodeRole::DynamicDof);
                 free_mask.push(true);
                 d_mass.push(mat3_diag(inv_dt2 / inv_m));
-                body_ang_node[b] = Some(fiber_kind.len() as u32);
-                fiber_kind.push(GEODE_FIBER_RIGID_ANGULAR);
+                let ang_id = node_kind.len() as u32;
+                body_ang_node[b] = Some(ang_id);
+                node_kind.push(PhysicsNodeKind::RigidAngular);
                 node_pos.push(pos);
                 let inv_i = self.bodies.inv_inertia_shape[b];
                 let (ang_free, iw_block) = world_inertia_mass_block(
@@ -446,6 +441,9 @@ impl WorldArena {
                     true,
                     inv_dt2,
                 );
+                if ang_free {
+                    rigid_pairs.push([lin_id, ang_id]);
+                }
                 node_roles.push(if ang_free {
                     GeodeNodeRole::DynamicDof
                 } else {
@@ -464,12 +462,12 @@ impl WorldArena {
             if self.node_solver_domain(i) != ArenaSolverDomain::Geode {
                 continue;
             }
-            sim_node[i] = Some(fiber_kind.len() as u32);
-            fiber_kind.push(
+            sim_node[i] = Some(node_kind.len() as u32);
+            node_kind.push(
                 if self.nodes.kind_owner[i][0] == NodeKind::CosseratRodNode as u32 {
-                    GEODE_FIBER_COSSERAT_ROD
+                    PhysicsNodeKind::CosseratRod
                 } else {
-                    GEODE_FIBER_DEFORMABLE
+                    PhysicsNodeKind::Deformable
                 },
             );
             let pm = self.nodes.pos_mass[i];
@@ -501,7 +499,7 @@ impl WorldArena {
         for (b, fo) in self.bodies.flags_owner.iter().enumerate() {
             entity_to_body.entry(fo[1]).or_insert(b);
         }
-        let mut raw_edges: Vec<GeodeSheafEdge> =
+        let mut raw_edges: Vec<PhysicsEdge> =
             Vec::with_capacity(extra_edges.len() + self.obs_out.events.len());
         for &e in extra_edges {
             let (Some(ms), Some(md)) = (remap(e.src), remap(e.dst)) else {
@@ -523,10 +521,15 @@ impl WorldArena {
                 ],
                 [1.0, 0.0, 0.0],
             );
-            raw_edges.push(GeodeSheafEdge {
+            raw_edges.push(PhysicsEdge {
                 src: u,
                 dst: v,
                 stiffness: e.stiffness,
+                stiffness_rot: if e.stiffness_rot.is_finite() {
+                    e.stiffness_rot.max(0.0)
+                } else {
+                    0.0
+                },
                 rest_len: if e.rest_len.is_finite() {
                     e.rest_len.max(0.0)
                 } else {
@@ -538,8 +541,10 @@ impl WorldArena {
                 } else {
                     0.0
                 },
-                edge_kind: e.edge_kind,
+                kind: e.kind,
                 iso_ratio: e.iso_ratio.clamp(0.0, 1.0),
+                aniso: e.aniso,
+                midpoint: e.midpoint,
             });
         }
         self.push_contact_event_edges(dt, &entity_to_body, &|b| body_lin_node[b], &mut raw_edges);
@@ -548,9 +553,9 @@ impl WorldArena {
             let mut brick_node = vec![None::<u32>; bnx * bny * bnz];
             let mut b_nids = Vec::with_capacity(active_bricks_raw.len());
             for &(bx, by, bz, bc, bm) in &active_bricks_raw {
-                let nid = fiber_kind.len() as u32;
+                let nid = node_kind.len() as u32;
                 brick_node[bx + bnx * (by + bny * bz)] = Some(nid);
-                fiber_kind.push(GEODE_FIBER_SCALAR_FIELD);
+                node_kind.push(PhysicsNodeKind::ScalarField);
                 free_mask.push(true);
                 node_roles.push(GeodeNodeRole::DynamicDof);
                 d_mass.push(mat3_diag((bm * inv_dt2).clamp(1e-3, 1e8)));
@@ -558,22 +563,21 @@ impl WorldArena {
                 b_nids.push(nid);
             }
             let push_fsi =
-                |raw_edges: &mut Vec<GeodeSheafEdge>, a: u32, b: u32, dp: [f32; 3], k: f32| {
+                |raw_edges: &mut Vec<PhysicsEdge>, a: u32, b: u32, dp: [f32; 3], k: f32| {
                     let (dir, dist) = safe_unit3(dp, [0.0, 1.0, 0.0]);
-                    raw_edges.push(GeodeSheafEdge {
-                        src: a.min(b),
-                        dst: a.max(b),
-                        stiffness: k,
-                        rest_len: dist.max(1e-3),
-                        edge_dir: if a < b {
+                    raw_edges.push(PhysicsEdge::new(
+                        [a.min(b), a.max(b)],
+                        k,
+                        dist.max(1e-3),
+                        if a < b {
                             dir
                         } else {
                             [-dir[0], -dir[1], -dir[2]]
                         },
-                        strain: 0.0,
-                        edge_kind: GEODE_EDGE_FSI_COUPLE,
-                        iso_ratio: 0.0,
-                    });
+                        0.0,
+                        PhysicsCouplingKind::FsiCouple,
+                        0.0,
+                    ));
                 };
             for (&(bx, by, bz, bc, bm), &nid) in active_bricks_raw.iter().zip(&b_nids) {
                 let k_fsi = (bm * inv_dt2).clamp(1.0, 1e6);
@@ -588,16 +592,15 @@ impl WorldArena {
                         && let Some(nbr) =
                             brick_node[(bx + dx) + bnx * ((by + dy) + bny * (bz + dz))]
                     {
-                        raw_edges.push(GeodeSheafEdge {
-                            src: nid.min(nbr),
-                            dst: nid.max(nbr),
-                            stiffness: k_fsi,
-                            rest_len: brick_h,
-                            edge_dir: axis,
-                            strain: 0.0,
-                            edge_kind: GEODE_EDGE_SCALAR_FLUX,
-                            iso_ratio: 1.0,
-                        });
+                        raw_edges.push(PhysicsEdge::new(
+                            [nid.min(nbr), nid.max(nbr)],
+                            k_fsi,
+                            brick_h,
+                            axis,
+                            0.0,
+                            PhysicsCouplingKind::ScalarFlux,
+                            1.0,
+                        ));
                     }
                 }
                 for (b, &bn_opt) in body_lin_node.iter().enumerate() {
@@ -623,7 +626,10 @@ impl WorldArena {
             }
         }
 
-        let graph = finalize_sheaf_graph(fiber_kind, free_mask, d_mass, node_pos, raw_edges);
+        let mut graph = finalize_sheaf_graph(node_kind, free_mask, d_mass, node_pos, raw_edges);
+        if !rigid_pairs.is_empty() {
+            graph.rigid_pairs = Some(rigid_pairs);
+        }
         (
             graph,
             WorldArenaActiveGeodeMap {
@@ -640,7 +646,7 @@ impl WorldArena {
         dt: f32,
         entity_to_body: &HashMap<u32, usize>,
         body_node: &dyn Fn(usize) -> Option<u32>,
-        raw_edges: &mut Vec<GeodeSheafEdge>,
+        raw_edges: &mut Vec<PhysicsEdge>,
     ) {
         for ev in &self.obs_out.events {
             if !matches!(
@@ -690,29 +696,26 @@ impl WorldArena {
                 ],
                 [0.0, 1.0, 0.0],
             );
-            raw_edges.push(GeodeSheafEdge {
-                src: u,
-                dst: v,
-                stiffness: k,
-                rest_len: dist.max(1e-4),
-                edge_dir: dir,
-                strain: 0.0,
-                edge_kind: GEODE_EDGE_CONTACT,
-                iso_ratio: 0.05,
-            });
+            let mut edge = PhysicsEdge::new(
+                [u, v],
+                k,
+                dist.max(1e-4),
+                dir,
+                0.0,
+                PhysicsCouplingKind::Contact,
+                0.05,
+            );
+            edge.midpoint = Some([ev.pos[0] as f32, ev.pos[1] as f32, ev.pos[2] as f32]);
+            raw_edges.push(edge);
         }
     }
 
     /// Project the unified [`WorldArena`] SoA state, caller-supplied structural/elastic/coupling
-    /// edges, and active contact impulse events into a [`GeodeSheafGraph`] and its node index map.
-    ///
-    /// Preserves the canonical `2*nb + nn` layout while keeping `BodyKind::ArticulationLink`
-    /// (Featherstone ABA-owned) and `NodeKind::MpmParticle`/`SimParticle` (continuum-owned)
-    /// masked (`free_mask = false`) so GEODE respects solver ownership boundaries.
+    /// edges, and active contact impulse events into a [`PhysicsGraph`] and its node index map.
     pub fn to_geode_sheaf_graph(
         &self,
-        extra_edges: &[GeodeSheafEdge],
-    ) -> (GeodeSheafGraph, WorldArenaGeodeMap) {
+        extra_edges: &[PhysicsEdge],
+    ) -> (PhysicsGraph, WorldArenaGeodeMap) {
         let dt = if self.header.dt.is_finite() {
             self.header.dt.max(1e-6)
         } else {
@@ -728,15 +731,15 @@ impl WorldArena {
         let mut body_ang_node = Vec::with_capacity(nb);
         let mut sim_node = Vec::with_capacity(nn);
 
-        let mut fiber_kind = Vec::with_capacity(num_nodes);
+        let mut node_kind = Vec::with_capacity(num_nodes);
         let mut free_mask = Vec::with_capacity(num_nodes);
         let mut d_mass = Vec::with_capacity(num_nodes);
         let mut node_pos = Vec::with_capacity(num_nodes);
+        let mut rigid_pairs = Vec::new();
 
-        // 1. BodySoA linear DOFs (`0..nb`). Articulation links stay pinned (ABA-owned boundary).
         for (b, pos_im) in self.bodies.pos_inv_mass.iter().enumerate() {
             body_lin_node.push(b as u32);
-            fiber_kind.push(GEODE_FIBER_RIGID_LINEAR);
+            node_kind.push(PhysicsNodeKind::RigidLinear);
             node_pos.push([pos_im[0], pos_im[1], pos_im[2]]);
             let is_art = self.bodies.flags_owner[b][0] == BodyKind::ArticulationLink as u32;
             let inv_m = pos_im[3];
@@ -749,10 +752,9 @@ impl WorldArena {
             }
         }
 
-        // 2. BodySoA angular DOFs (`nb..2*nb`) with exact world-rotated inertia R I_loc R^T / dt^2.
         for b in 0..nb {
             body_ang_node.push((nb + b) as u32);
-            fiber_kind.push(GEODE_FIBER_RIGID_ANGULAR);
+            node_kind.push(PhysicsNodeKind::RigidAngular);
             let pos_im = self.bodies.pos_inv_mass[b];
             node_pos.push([pos_im[0], pos_im[1], pos_im[2]]);
             let is_art = self.bodies.flags_owner[b][0] == BodyKind::ArticulationLink as u32;
@@ -765,20 +767,21 @@ impl WorldArena {
                 body_dynamic,
                 inv_dt2,
             );
+            if body_dynamic && ang_free {
+                rigid_pairs.push([b as u32, (nb + b) as u32]);
+            }
             free_mask.push(ang_free);
             d_mass.push(iw_block);
         }
 
-        // 3. NodeSoA continuum & rod nodes (`2*nb..2*nb+nn`). Explicit MPM/Sim particles stay ZeroModel.
         for i in 0..nn {
             sim_node.push((nb * 2 + i) as u32);
             let kind_raw = self.nodes.kind_owner[i][0];
-            let fk = if kind_raw == NodeKind::CosseratRodNode as u32 {
-                GEODE_FIBER_COSSERAT_ROD
+            node_kind.push(if kind_raw == NodeKind::CosseratRodNode as u32 {
+                PhysicsNodeKind::CosseratRod
             } else {
-                GEODE_FIBER_DEFORMABLE
-            };
-            fiber_kind.push(fk);
+                PhysicsNodeKind::Deformable
+            });
             let pm = self.nodes.pos_mass[i];
             node_pos.push([pm[0], pm[1], pm[2]]);
             let m = pm[3];
@@ -797,7 +800,7 @@ impl WorldArena {
             entity_to_body.entry(fo[1]).or_insert(b);
         }
 
-        let mut raw_edges: Vec<GeodeSheafEdge> =
+        let mut raw_edges: Vec<PhysicsEdge> =
             Vec::with_capacity(extra_edges.len() + self.obs_out.events.len());
         for &e in extra_edges {
             let (s, d) = (e.src as usize, e.dst as usize);
@@ -820,10 +823,15 @@ impl WorldArena {
                 ],
                 [1.0, 0.0, 0.0],
             );
-            raw_edges.push(GeodeSheafEdge {
+            raw_edges.push(PhysicsEdge {
                 src: u,
                 dst: v,
                 stiffness: e.stiffness,
+                stiffness_rot: if e.stiffness_rot.is_finite() {
+                    e.stiffness_rot.max(0.0)
+                } else {
+                    0.0
+                },
                 rest_len: if e.rest_len.is_finite() {
                     e.rest_len.max(0.0)
                 } else {
@@ -835,8 +843,10 @@ impl WorldArena {
                 } else {
                     0.0
                 },
-                edge_kind: e.edge_kind,
+                kind: e.kind,
                 iso_ratio: e.iso_ratio.clamp(0.0, 1.0),
+                aniso: e.aniso,
+                midpoint: e.midpoint,
             });
         }
         self.push_contact_event_edges(
@@ -846,7 +856,10 @@ impl WorldArena {
             &mut raw_edges,
         );
 
-        let graph = finalize_sheaf_graph(fiber_kind, free_mask, d_mass, node_pos, raw_edges);
+        let mut graph = finalize_sheaf_graph(node_kind, free_mask, d_mass, node_pos, raw_edges);
+        if !rigid_pairs.is_empty() {
+            graph.rigid_pairs = Some(rigid_pairs);
+        }
         let map = WorldArenaGeodeMap {
             body_lin_node,
             body_ang_node,
@@ -858,28 +871,58 @@ impl WorldArena {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use kerf_geom::lie::{Quat, Se3};
-    use kerf_oracle::{
-        build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, GeodeSheafEdge, SpdOperator,
-        GEODE_EDGE_CONTACT, GEODE_EDGE_ELASTIC, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
-        GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR,
-    };
 
     use super::*;
+    use crate::accel::{SolverBackendKind, SolverDescriptor};
     use crate::arena::{ArenaEventKind, ArenaImpulseEvent, BodyKind};
     use crate::coupling::CoupledMultiphysicsWorld;
     use crate::rod::{CosseratRod, CosseratRodConfig};
     use crate::surface::SurfaceMeshSpec;
     use crate::world::{RigidBody, DEFAULT_STEP_FLICKS};
 
+    struct DiagGraphSpd(Vec<f64>);
+    impl SpdOperator for DiagGraphSpd {
+        fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
+            for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
+                *zi = ri * di;
+            }
+            Ok(())
+        }
+    }
+
+    struct MockArenaAccel;
+    impl PhysicsAccelerator for MockArenaAccel {
+        fn descriptor(&self) -> SolverDescriptor {
+            SolverDescriptor {
+                id: "test.arena.diag".into(),
+                name: "MockArenaDiag".into(),
+                kind: SolverBackendKind::EmbeddedAccelerator,
+                deterministic: true,
+                version: "0.1.0".into(),
+            }
+        }
+        fn build_graph_preconditioner(
+            &self,
+            graph: &PhysicsGraph,
+            _g_phys: &[[f32; 3]],
+            _g_ang: Option<&[[f32; 3]]>,
+        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+            let mut inv = Vec::with_capacity(graph.num_nodes * 3);
+            for d in &graph.d_phys {
+                for &diag in &[d[0], d[4], d[8]] {
+                    inv.push(1.0 / f64::from(diag.max(1e-6)));
+                }
+            }
+            Some(Ok(Box::new(DiagGraphSpd(inv))))
+        }
+    }
+
     #[test]
     fn world_arena_rotated_nonspherical_inertia_is_exact_symmetric_spd() {
         let mut arena = WorldArena::new();
-        // Arbitrary non-axis-aligned unit rotation quaternion + non-spherical principal inertias.
         let rot = Quat::from_axis_angle([0.3, -0.7, 0.6], 1.15);
-        let inv_inertia = [0.5f32, 0.125, 2.0]; // I_loc = diag(2.0, 8.0, 0.5)
+        let inv_inertia = [0.5f32, 0.125, 2.0];
         let dt = 0.02f32;
         let inv_dt2 = 1.0 / (dt * dt);
 
@@ -905,28 +948,25 @@ mod tests {
         assert_eq!(graph.num_nodes, 2);
         assert_eq!(map.body_lin_node, vec![0]);
         assert_eq!(map.body_ang_node, vec![1]);
-        assert_eq!(graph.fiber_kind[0], GEODE_FIBER_RIGID_LINEAR);
-        assert_eq!(graph.fiber_kind[1], GEODE_FIBER_RIGID_ANGULAR);
+        assert_eq!(graph.node_kind[0], PhysicsNodeKind::RigidLinear);
+        assert_eq!(graph.node_kind[1], PhysicsNodeKind::RigidAngular);
+        assert_eq!(graph.rigid_pairs.as_deref(), Some(&[[0, 1]][..]));
         assert!(graph.free_mask[0] && graph.free_mask[1]);
 
         let iw = graph.d_mass.as_ref().unwrap()[1];
-        // Symmetry: |I_w[r,c] - I_w[c,r]| == 0.
         assert!((iw[1] - iw[3]).abs() < 1e-6);
         assert!((iw[2] - iw[6]).abs() < 1e-6);
         assert!((iw[5] - iw[7]).abs() < 1e-6);
-        // Non-trivial off-diagonals confirm rotation R I_loc R^T was applied.
         assert!(
             iw[1].abs() + iw[2].abs() + iw[5].abs() > 1e-2 * inv_dt2,
             "rotated non-spherical inertia must have non-zero off-diagonals: {iw:?}"
         );
-        // Trace invariance: tr(R I_loc R^T / dt^2) == (2 + 8 + 0.5) / dt^2.
         let tr = iw[0] + iw[4] + iw[8];
         let expected_tr = (2.0 + 8.0 + 0.5) * inv_dt2;
         assert!(
             (tr - expected_tr).abs() / expected_tr < 1e-5,
             "trace mismatch: got {tr}, expected {expected_tr}"
         );
-        // Positive definiteness across arbitrary test directions.
         for v in [
             [1.0f32, 0.0, 0.0],
             [0.0, 1.0, 0.0],
@@ -945,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn world_arena_mixed_multiphysics_builds_exact_spd_geode_operator() {
+    fn world_arena_mixed_multiphysics_builds_exact_spd_operator() {
         let mut coupled = CoupledMultiphysicsWorld::default();
         let mut b0 =
             RigidBody::dynamic_box([0.0, 1.0, 0.0], [0.5, -1.0, 0.0], [0.4, 0.2, 0.1], 3.0);
@@ -972,7 +1012,6 @@ mod tests {
         let mut arena = WorldArena::new();
         arena.sync_from_coupled(&coupled, 1.0 / 60.0, 1, 1.0 / 60.0);
 
-        // Emit an active RigidContact impulse between the two rigid bodies (entity IDs 1 and 2).
         let eid0 = arena.bodies.flags_owner[0][1];
         let eid1 = arena.bodies.flags_owner[1][1];
         arena.obs_out.push(ArenaImpulseEvent {
@@ -986,101 +1025,85 @@ mod tests {
             kind: ArenaEventKind::RigidContact,
         });
 
-        // Add caller elastic cloth edges and rod segment edges using the node layout (`2*nb + i`).
         let base_sim = (arena.bodies.len() * 2) as u32;
         let extra = vec![
-            GeodeSheafEdge {
-                src: base_sim,
-                dst: base_sim + 1,
-                stiffness: 800.0,
-                rest_len: 0.5,
-                edge_dir: [1.0, 0.0, 0.0],
-                strain: 0.02,
-                edge_kind: GEODE_EDGE_ELASTIC,
-                iso_ratio: 1.0,
-            },
-            GeodeSheafEdge {
-                src: base_sim + 3,
-                dst: base_sim + 4,
-                stiffness: 1500.0,
-                rest_len: 0.133,
-                edge_dir: [1.0, 0.0, 0.0],
-                strain: 0.0,
-                edge_kind: GEODE_EDGE_ELASTIC,
-                iso_ratio: 0.05,
-            },
+            PhysicsEdge::new(
+                [base_sim, base_sim + 1],
+                800.0,
+                0.5,
+                [1.0, 0.0, 0.0],
+                0.02,
+                PhysicsCouplingKind::Elastic,
+                1.0,
+            ),
+            PhysicsEdge::new(
+                [base_sim + 3, base_sim + 4],
+                1500.0,
+                0.133,
+                [1.0, 0.0, 0.0],
+                0.0,
+                PhysicsCouplingKind::Elastic,
+                0.05,
+            ),
         ];
 
         let (graph, map) = arena.to_geode_sheaf_graph(&extra);
-        // 2 bodies -> 4 rigid nodes (2 lin + 2 ang), 3 cloth verts + 4 rod nodes = 7 sim nodes => 11 total.
         assert_eq!(graph.num_nodes, 11);
         assert_eq!(map.body_lin_node.len(), 2);
         assert_eq!(map.body_ang_node.len(), 2);
         assert_eq!(map.sim_node.len(), 7);
         assert_eq!(
-            graph.fiber_kind[map.body_lin_node[0] as usize],
-            GEODE_FIBER_RIGID_LINEAR
+            graph.node_kind[map.body_lin_node[0] as usize],
+            PhysicsNodeKind::RigidLinear
         );
         assert_eq!(
-            graph.fiber_kind[map.body_ang_node[0] as usize],
-            GEODE_FIBER_RIGID_ANGULAR
+            graph.node_kind[map.body_ang_node[0] as usize],
+            PhysicsNodeKind::RigidAngular
         );
         assert_eq!(
-            graph.fiber_kind[map.sim_node[0] as usize],
-            GEODE_FIBER_DEFORMABLE
+            graph.node_kind[map.sim_node[0] as usize],
+            PhysicsNodeKind::Deformable
         );
         assert_eq!(
-            graph.fiber_kind[map.sim_node[3] as usize],
-            GEODE_FIBER_COSSERAT_ROD
+            graph.node_kind[map.sim_node[3] as usize],
+            PhysicsNodeKind::CosseratRod
         );
-
-        // Contact event between bodies 0 & 1 must be projected as GEODE_EDGE_CONTACT.
         assert!(
             graph.edges.iter().any(|e| {
                 e.src == map.body_lin_node[0]
                     && e.dst == map.body_lin_node[1]
-                    && e.edge_kind == GEODE_EDGE_CONTACT
+                    && e.kind == PhysicsCouplingKind::Contact
                     && e.stiffness > 0.0
             }),
-            "expected projected GEODE_EDGE_CONTACT edge between bodies 0 and 1"
+            "expected projected Contact edge between bodies 0 and 1"
         );
 
-        let cap = build_geode_capsule("kerf.sim.arena_geode", GeodeHyper::nano(), true, 23)
-            .expect("build nano GEODE capsule");
-        let slot = CapsuleGeodeSlot::new(Arc::new(cap)).expect("load GEODE slot");
         let g_phys: Vec<[f32; 3]> = (0..graph.num_nodes)
             .map(|i| [(i as f32 * 0.3).sin(), (i as f32 * 0.7).cos(), 0.25])
             .collect();
-        let op = slot
-            .build_spd_operator_from_graph(&graph, &g_phys)
-            .expect("build SPD op from WorldArena graph");
+        let op = MockArenaAccel
+            .build_graph_preconditioner(&graph, &g_phys, None)
+            .expect("build SPD op from WorldArena graph")
+            .unwrap();
 
         let dim = graph.num_nodes * 3;
         let x: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.47).sin()).collect();
         let y: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.83).cos()).collect();
-        let mut px = vec![0.0; dim];
-        let mut py = vec![0.0; dim];
+        let (mut px, mut py) = (vec![0.0; dim], vec![0.0; dim]);
         op.apply_spd(&x, &mut px).unwrap();
         op.apply_spd(&y, &mut py).unwrap();
 
         let xpy: f64 = x.iter().zip(&py).map(|(a, b)| a * b).sum();
         let ypx: f64 = y.iter().zip(&px).map(|(a, b)| a * b).sum();
         let sym_err = (xpy - ypx).abs() / xpy.abs().max(ypx.abs()).max(1e-12);
-        assert!(
-            sym_err < 1e-6,
-            "WorldArena GEODE operator symmetry error {sym_err}"
-        );
+        assert!(sym_err < 1e-6, "operator symmetry error {sym_err}");
         let xpx: f64 = x.iter().zip(&px).map(|(a, b)| a * b).sum();
-        assert!(
-            xpx > 0.0,
-            "WorldArena GEODE operator must be SPD: x^T P x = {xpx}"
-        );
+        assert!(xpx > 0.0, "operator must be SPD: x^T P x = {xpx}");
     }
 
     #[test]
     fn world_arena_three_lane_dispatch_separates_aba_mpm_contact_and_geode_variational() {
         let mut arena = WorldArena::new();
-        // Body 0: free-flight Rigid (no contact) -> AnalyticalOnly
         arena.bodies.push_body(
             Se3::from_translation([0.0, 2.0, 0.0]),
             0.5,
@@ -1097,7 +1120,6 @@ mod tests {
             0,
             0,
         );
-        // Body 1: Rigid in active ArticulationContact -> AnalyticalWithGeodeContact (free)
         arena.bodies.push_body(
             Se3::from_translation([1.0, 1.0, 0.0]),
             0.5,
@@ -1114,7 +1136,6 @@ mod tests {
             0,
             1,
         );
-        // Body 2: idle ArticulationLink (no contact) -> AnalyticalOnly (Featherstone ABA)
         arena.bodies.push_body(
             Se3::from_translation([1.0, 1.8, 0.0]),
             1.0,
@@ -1131,7 +1152,6 @@ mod tests {
             0,
             0,
         );
-        // Body 3: contacting ArticulationLink -> AnalyticalWithGeodeContact (pinned ABA boundary)
         arena.bodies.push_body(
             Se3::from_translation([1.0, 1.2, 0.0]),
             1.0,
@@ -1148,7 +1168,6 @@ mod tests {
             0,
             1,
         );
-        // Node 0..2: ClothVertex -> GeodeVariational
         for i in 0..2u32 {
             arena.nodes.pos_mass.push([i as f32 * 0.2, 0.5, 0.0, 0.1]);
             arena.nodes.vel_param.push([0.0; 4]);
@@ -1158,7 +1177,6 @@ mod tests {
                 .kind_owner
                 .push([NodeKind::ClothVertex as u32, 300, 0, i]);
         }
-        // Node 2..7: 5 MPM particles -> AnalyticalOnly (excluded from GEODE active graph!)
         for i in 0..5u32 {
             arena.nodes.pos_mass.push([0.0, 0.1 * i as f32, 0.0, 0.05]);
             arena.nodes.vel_param.push([0.0; 4]);
@@ -1181,29 +1199,26 @@ mod tests {
         arena.refresh_header(1.0 / 60.0, [0.0, -9.81, 0.0], 1, 0.016);
 
         let summary = arena.dispatch_summary();
-        assert_eq!(summary.zero_model_bodies, 2); // free rigid 0 + idle ABA link 2
-        assert_eq!(summary.geode_bodies, 2); // contacting rigid 1 + contacting ABA link 3
+        assert_eq!(summary.zero_model_bodies, 2);
+        assert_eq!(summary.geode_bodies, 2);
         assert_eq!(summary.articulation_aba_only_links, 1);
         assert_eq!(summary.articulation_contact_boundaries, 1);
-        assert_eq!(summary.geode_nodes, 2); // 2 cloth verts
-        assert_eq!(summary.zero_model_nodes, 5); // 5 MPM particles
+        assert_eq!(summary.geode_nodes, 2);
+        assert_eq!(summary.zero_model_nodes, 5);
         assert_eq!(summary.active_contact_events, 1);
         assert_eq!(arena.grid_solver_domain(), ArenaSolverDomain::Geode);
 
         let base_sim = (arena.bodies.len() * 2) as u32;
-        let cloth_edge = GeodeSheafEdge {
-            src: base_sim,
-            dst: base_sim + 1,
-            stiffness: 500.0,
-            rest_len: 0.2,
-            edge_dir: [1.0, 0.0, 0.0],
-            strain: 0.0,
-            edge_kind: GEODE_EDGE_ELASTIC,
-            iso_ratio: 1.0,
-        };
+        let cloth_edge = PhysicsEdge::new(
+            [base_sim, base_sim + 1],
+            500.0,
+            0.2,
+            [1.0, 0.0, 0.0],
+            0.0,
+            PhysicsCouplingKind::Elastic,
+            1.0,
+        );
         let (active_graph, active_map) = arena.to_geode_active_graph(&[cloth_edge]);
-        // Only contacting Rigid(1) [lin+ang=2] + contacting ABA Link(3) [lin=1, ContactBoundary] + 2 cloth verts = 5 nodes!
-        // Free rigid 0, idle ABA link 2, and all 5 MPM particles are completely omitted.
         assert_eq!(active_graph.num_nodes, 5);
         assert_eq!(active_map.node_roles.len(), 5);
         assert!(active_map.body_lin_node[0].is_none());
@@ -1232,26 +1247,15 @@ mod tests {
             active_graph
                 .edges
                 .iter()
-                .any(|e| e.edge_kind == GEODE_EDGE_CONTACT),
+                .any(|e| e.kind == PhysicsCouplingKind::Contact),
             "ArticulationContact edge must survive active projection"
         );
 
-        let mut reg = kerf_oracle::OracleRegistry::zero_model();
-        let cap = kerf_oracle::build_geode_capsule(
-            "kerf.arena.active_geode",
-            kerf_oracle::GeodeHyper::nano(),
-            true,
-            103,
-        )
-        .unwrap();
-        reg.embedded.variational_step = Some(std::sync::Arc::new(
-            kerf_oracle::CapsuleGeodeSlot::new(std::sync::Arc::new(cap)).unwrap(),
-        ));
         let g_phys: Vec<[f32; 3]> = (0..active_graph.num_nodes)
             .map(|i| [(i as f32 + 1.0) * 0.25, -0.5, 0.1])
             .collect();
         let (op, built_map) = arena
-            .build_geode_active_operator(&[cloth_edge], &g_phys, &reg)
+            .build_geode_active_operator(&[cloth_edge], &g_phys, &MockArenaAccel)
             .expect("build_geode_active_operator must return live SPD operator")
             .unwrap();
         assert_eq!(built_map.node_roles.len(), active_graph.num_nodes);
@@ -1299,34 +1303,23 @@ mod tests {
         arena.sync_from_coupled(&world, 1.0 / 60.0, 1, 1.0 / 60.0);
         let (graph, _) = arena.to_geode_active_graph(&[]);
         assert!(
-            graph.fiber_kind.contains(&GEODE_FIBER_SCALAR_FIELD),
+            graph.node_kind.contains(&PhysicsNodeKind::ScalarField),
             "active graph must contain Grade-0 fluid brick nodes"
         );
         assert!(
-            graph.fiber_kind.contains(&GEODE_FIBER_RIGID_LINEAR),
+            graph.node_kind.contains(&PhysicsNodeKind::RigidLinear),
             "fluid-immersed rigid body must be promoted to Grade-1"
         );
         assert!(
             graph
                 .edges
                 .iter()
-                .any(|e| e.edge_kind == GEODE_EDGE_FSI_COUPLE),
-            "active graph must emit Cross-Grade GEODE_EDGE_FSI_COUPLE edges"
+                .any(|e| e.kind == PhysicsCouplingKind::FsiCouple),
+            "active graph must emit Cross-Grade FsiCouple edges"
         );
 
-        let mut reg = kerf_oracle::OracleRegistry::zero_model();
-        let cap = kerf_oracle::build_geode_capsule(
-            "kerf.arena.fsi_geode",
-            kerf_oracle::GeodeHyper::nano(),
-            true,
-            107,
-        )
-        .unwrap();
-        reg.embedded.variational_step = Some(std::sync::Arc::new(
-            kerf_oracle::CapsuleGeodeSlot::new(std::sync::Arc::new(cap)).unwrap(),
-        ));
         let (op, _) = arena
-            .build_geode_active_operator(&[], &[], &reg)
+            .build_geode_active_operator(&[], &[], &MockArenaAccel)
             .expect("FSI operator built")
             .unwrap();
         let x: Vec<f64> = (0..graph.num_nodes * 3)

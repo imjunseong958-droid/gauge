@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    # core (Layer 0: pure IR, 4D math, color, text, paths, protocol, secrets, sidecar, generate-api, oracle, interchange, collab)
+    # core (Layer 0: pure IR, 4D math, color, text, paths, protocol, secrets, sidecar, generate-api, kmdl, interchange, collab)
     "crates/core/kerf-model",
     "crates/core/kerf-paths",
     "crates/core/kerf-protocol",
@@ -11,16 +11,17 @@ members = [
     "crates/core/kerf-sidecar",
     "crates/core/kerf-secrets",
     "crates/core/kerf-generate-api",
-    "crates/core/kerf-oracle",
+    "crates/core/kerf-kmdl",
     "crates/core/kerf-interchange",
     "crates/core/kerf-collab",
-    # compute (Layer 1: CPU/GPU kernels, rasterizers, physics, tracking, motion, scopes)
+    # compute (Layer 1: CPU/GPU kernels, rasterizers, physics, GEODE, tracking, motion, scopes)
     "crates/compute/kerf-kernel",
     "crates/compute/kerf-raster",
     "crates/compute/kerf-draw",
     "crates/compute/kerf-gpu-cl",
     "crates/compute/kerf-sim",
     "crates/compute/kerf-gpu",
+    "crates/compute/kerf-geode",
     "crates/compute/kerf-motion",
     "crates/compute/kerf-track",
     "crates/compute/kerf-scopes",

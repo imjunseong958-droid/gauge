@@ -3,7 +3,8 @@
 //!
 //! Four tiers live under `crates/`:
 //! - `core` (layer 0): pure 4D spacetime primitives, model, DSL, geometry, color, interchange,
-//!   collab, protocol, paths, secrets, sidecar, text, generation API, and oracle contracts.
+//!   collab, protocol, paths, secrets, sidecar, text, generation API, and schema-free `.kmdl`
+//!   capsules (`kerf-kmdl`).
 //! - `compute` (layer 1): low-level GPU/CPU/OpenCL kernels, rasterizer, draw, physics (`Base`),
 //!   and isolated media domains (`motion`, `vfx`, `color`, `audio`) that may not depend on each
 //!   other.
@@ -76,6 +77,13 @@ pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
     ),
     (
         "kerf-motion",
+        ComputeSlot::Domain {
+            domain: "motion",
+            rank: 1,
+        },
+    ),
+    (
+        "kerf-geode",
         ComputeSlot::Domain {
             domain: "motion",
             rank: 1,

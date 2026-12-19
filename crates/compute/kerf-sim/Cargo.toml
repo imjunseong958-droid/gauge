@@ -9,7 +9,6 @@ description = "Deterministic flicks-quantized XPBD world simulation, temporal ch
 [dependencies]
 kerf-geom = { path = "../../core/kerf-geom" }
 kerf-model = { path = "../../core/kerf-model" }
-kerf-oracle = { path = "../../core/kerf-oracle", default-features = false }
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 

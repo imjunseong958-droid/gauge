@@ -455,12 +455,12 @@ impl MpmSolver {
         let substeps = self.compute_cfl_substeps(dt);
         let sub_dt = dt / substeps as f64;
 
-        let reg = matches!(self.config.integrator, MpmIntegrator::ImplicitCg { .. })
-            .then(kerf_oracle::global_oracle_registry);
+        let accel = matches!(self.config.integrator, MpmIntegrator::ImplicitCg { .. })
+            .then(crate::accel::physics_accelerator);
         // On a pool thread, so that each of a substep's loops need not be handed over to the pool.
         rayon::scope(|_| {
             for _ in 0..substeps {
-                self.substep_with_solids(sub_dt, &[], &mut [], &mut 0.0, reg.as_ref());
+                self.substep_with_solids(sub_dt, &[], &mut [], &mut 0.0, accel.as_deref());
             }
         });
 
@@ -468,25 +468,26 @@ impl MpmSolver {
     }
 
     /// Advance the MPM continuum simulation by `dt` seconds while two-way coupling against moving
-    /// [`crate::coupling::DynamicSolid`] boundaries using the global oracle registry.
+    /// [`crate::coupling::DynamicSolid`] boundaries using the process-wide physics accelerator.
     pub fn step_coupled(
         &mut self,
         dt: f64,
         solids: &[crate::coupling::DynamicSolid],
     ) -> Result<(Vec<crate::coupling::SolidReaction>, f64), GeoError> {
-        let reg = matches!(self.config.integrator, MpmIntegrator::ImplicitCg { .. })
-            .then(kerf_oracle::global_oracle_registry);
-        let (reactions, res, _) = self.step_coupled_with_oracle(dt, solids, reg.as_ref())?;
+        let accel = matches!(self.config.integrator, MpmIntegrator::ImplicitCg { .. })
+            .then(crate::accel::physics_accelerator);
+        let (reactions, res, _) =
+            self.step_coupled_with_accelerator(dt, solids, accel.as_deref())?;
         Ok((reactions, res))
     }
 
-    /// Advance the MPM continuum simulation against an explicit [`kerf_oracle::OracleRegistry`],
-    /// returning `(per_solid_reactions, momentum_residual, used_geode)`.
-    pub fn step_coupled_with_oracle(
+    /// Advance the MPM continuum simulation against an explicit [`crate::accel::PhysicsAccelerator`],
+    /// returning `(per_solid_reactions, momentum_residual, used_accel)`.
+    pub fn step_coupled_with_accelerator(
         &mut self,
         dt: f64,
         solids: &[crate::coupling::DynamicSolid],
-        oracle_reg: Option<&kerf_oracle::OracleRegistry>,
+        accel: Option<&dyn crate::accel::PhysicsAccelerator>,
     ) -> Result<(Vec<crate::coupling::SolidReaction>, f64, bool), GeoError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(GeoError::InvalidParameter {
@@ -523,14 +524,14 @@ impl MpmSolver {
         let sub_dt = dt / substeps as f64;
 
         let mut max_residual = 0.0f64;
-        let mut used_geode = false;
+        let mut used_accel = false;
         for _ in 0..substeps {
             let mut sub_res = 0.0;
-            used_geode |=
-                self.substep_with_solids(sub_dt, solids, &mut reactions, &mut sub_res, oracle_reg);
+            used_accel |=
+                self.substep_with_solids(sub_dt, solids, &mut reactions, &mut sub_res, accel);
             max_residual = max_residual.max(sub_res);
         }
-        Ok((reactions, max_residual, used_geode))
+        Ok((reactions, max_residual, used_accel))
     }
 
     fn estimate_wave_speed(&self) -> f64 {
@@ -560,7 +561,7 @@ impl MpmSolver {
         solids: &[crate::coupling::DynamicSolid],
         reactions: &mut [crate::coupling::SolidReaction],
         momentum_residual_out: &mut f64,
-        oracle_reg: Option<&kerf_oracle::OracleRegistry>,
+        accel: Option<&dyn crate::accel::PhysicsAccelerator>,
     ) -> bool {
         if self.config.flip_ratio > 0.0
             || matches!(self.config.integrator, MpmIntegrator::ImplicitCg { .. })
@@ -571,7 +572,7 @@ impl MpmSolver {
                 solids,
                 reactions,
                 momentum_residual_out,
-                oracle_reg,
+                accel,
             );
         }
         let [nx, ny, nz] = self.config.dims;

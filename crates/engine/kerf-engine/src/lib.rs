@@ -2,14 +2,13 @@
 //!
 //! Each subsystem lives in its own focused crate under `crates/engine/`
 //! (`kerf-media`, `kerf-decode`, `kerf-world`, `kerf-compose`, `kerf-render`,
-//! `kerf-recipe`, `kerf-solve`), alongside core oracle contracts (`kerf-oracle`),
+//! `kerf-recipe`, `kerf-solve`), alongside compute crates (`kerf-sim`, `kerf-geode`, `kerf-audio`),
 //! and is re-exported here for a single coherent API. (Live hardware audio/video playback
 //! stays in `kerf-playback` so headless CLI/MCP builds never pull audio drivers.)
 
 pub use kerf_audio as audio;
 pub use kerf_compose as compose;
 pub use kerf_media::{error, media, process};
-pub use kerf_oracle as oracle;
 pub use kerf_recipe as recipe;
 pub use kerf_render as render;
 pub use kerf_world as world;
@@ -48,54 +47,26 @@ pub use render::encoder::{
     EncoderCapability, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions, VideoCodec,
 };
 
+/// Snapshot manifest of the process-wide installed physics accelerator (`ZeroModel` or GEODE 3.0).
+pub fn physics_accelerator_manifest() -> kerf_sim::accel::SolverManifest {
+    kerf_sim::accel::physics_accelerator_manifest()
+}
+
 /// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid),
-/// AOV rendering backends, and the unified physics (GEODE `.kmdl` + L-BFGS fallback) + 4D spatial
-/// audio [`kerf_oracle::OracleRegistry`] so every CLI, worker, MCP, editor, and `SimEnv` entry
-/// point shares ONE unified runtime.
+/// AOV rendering backends, and the first-party physics accelerator (`kerf-geode` GEODE 3.0 `.kmdl`
+/// or pure `ZeroModel` fallback) so every CLI, worker, MCP, editor, and `SimEnv` entry point
+/// shares ONE unified runtime.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the one place the engine's backends and oracles are installed"
+    reason = "the one place the engine's backends and accelerators are installed"
 )]
 pub fn init_unified_backends() {
     kerf_world::backend::register_sim_gpu_backend(kerf_compose::sim_gpu::wgpu_sim_backend());
     kerf_world::backend::register_aov_render_backend(
         kerf_compose::sim_gpu::wgpu_aov_render_backend(),
     );
-    kerf_oracle::register_global_oracle_registry_if_unset(default_oracle_registry);
-}
-
-/// Construct the default unified [`kerf_oracle::OracleRegistry`] wired with Plane 1 embedded
-/// operators (GEODE `.kmdl` variational capsule when installed under `~/.kerf/models/` or
-/// `KERF_GEODE_KMDL`, MG V-cycle preconditioner, and guarded Wave-Packet SGS) plus deterministic
-/// L-BFGS fallback and [`kerf_audio::SpatialFoleyAudioOracle`] spatial acoustics.
-pub fn default_oracle_registry() -> kerf_oracle::OracleRegistry {
-    let mut embedded = kerf_world::backend::default_embedded_registry();
-    let lbfgs: std::sync::Arc<dyn kerf_oracle::PhysicsOptimizer> =
-        std::sync::Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default());
-    let mut physics = std::sync::Arc::clone(&lbfgs);
-    if let Some(kmdl_path) = kerf_compose::resolve_default_geode_kmdl() {
-        match kerf_world::backend::load_kmdl_file(&kmdl_path)
-            .and_then(|cap| kerf_world::backend::install_kmdl_capsule(&mut embedded, cap))
-        {
-            Ok(_) => {
-                if let Some(slot) = embedded.variational_step.clone() {
-                    physics = std::sync::Arc::new(kerf_oracle::GuardedVariationalDriver::new(
-                        slot, None, lbfgs,
-                    ));
-                }
-            }
-            Err(err) => {
-                eprintln!(
-                    "[kerf-oracle] failed to load GEODE capsule `{}` ({err}); using analytical L-BFGS fallback",
-                    kmdl_path.display()
-                );
-            }
-        }
-    }
-    kerf_oracle::OracleRegistry::zero_model()
-        .with_embedded(embedded)
-        .with_physics(physics)
-        .with_audio(std::sync::Arc::new(
-            kerf_audio::SpatialFoleyAudioOracle::new(),
-        ))
+    kerf_sim::accel::register_physics_accelerator_loader(std::sync::Arc::new(
+        kerf_geode::GeodeLoader,
+    ));
+    kerf_sim::accel::register_physics_accelerator(kerf_geode::init_default_physics_accelerator());
 }

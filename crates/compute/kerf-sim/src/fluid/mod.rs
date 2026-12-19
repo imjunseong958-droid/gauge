@@ -14,33 +14,39 @@
 //!   kinetic-energy passivity clamping (verified in Suite B-2 to cut 3D FFT Kolmogorov spectral
 //!   error by 83.5% vs Vorticity Confinement with zero energy blowups).
 //! - **Zero-Alloc Geometric Multigrid PCG ([`MgpcgWorkspace`])**: pre-allocated V-cycle hierarchy
-//!   with optional [`kerf_oracle::LinearPreconditionerSlot`] hook.
+//!   with optional [`LinearGridPreconditioner`] hook.
 //! - **BKM / Vortex-Stretching Adaptive Substepping ([`FluidGrid::step_adaptive`])**: bounds
 //!   substeps by both velocity CFL and Beale–Kato–Majda shear rate $\max(\|\boldsymbol{\omega}\|_\infty, \|\nabla \mathbf{u}\|_F)\Delta t$.
 
 mod advect;
+mod brick_precond;
 mod mgpcg;
 mod multiphase;
 mod sgs;
 
-pub use advect::{apply_geode_sgs_mac_velocities, select_fluid_preconditioner, AdvectionScheme};
+pub use advect::{apply_subgrid_closure_mac_velocities, AdvectionScheme};
+pub use brick_precond::CoarseBrickPreconditioner;
 pub use kerf_geom::vdb::{
     SparseVolume as SparseVolumeGrid, EMPTY_VOLUME_BLOCK as EMPTY_BLOCK,
     LEAF_VOXELS as VOLUME_BLOCK_VOXELS,
 };
-pub use mgpcg::{GeodeCoarseBrickPreconditioner, MgVcyclePreconditioner, MgpcgWorkspace};
+pub use mgpcg::{MgVcyclePreconditioner, MgpcgWorkspace};
 pub use multiphase::{FluidGpuHooks, MultiphaseConfig, MultiphaseState};
 pub use sgs::{
     compute_stability_metrics, FluidStabilityMetrics, TurbulenceModel, WavePacketSgsConfig,
-    WavePacketSgsSlot, WavePacketSgsState,
+    WavePacketSgsState,
 };
 
+use crate::accel::{
+    LinearGridPreconditioner, PhysicsAccelerator, SolverBackendKind, SubgridClosureState,
+};
+use crate::arena::ArenaSolverDomain;
 use advect::{
     advect_scalars_maccormack, advect_velocities_maccormack, cidx, compute_max_divergence_raw,
     enforce_boundary_velocities_raw, sor_color_pass, uidx, vidx, widx, CovectorFlowMapState,
     MacCormackPaths, MacVelMut, MacVelTmp, VelocityView,
 };
-use kerf_oracle::LinearPreconditionerSlot;
+use brick_precond::BrickPrecondCache;
 use rayon::prelude::*;
 
 /// Side length of one sparse volume block ($8^3 = 512$ voxels).
@@ -178,8 +184,10 @@ pub struct FluidGrid {
     curl_z: Vec<f32>,
     curl_mag: Vec<f32>,
     mgpcg: MgpcgWorkspace,
+    brick_cache: BrickPrecondCache,
     covector: Option<CovectorFlowMapState>,
     wp_sgs: Option<WavePacketSgsState>,
+    closure_state: Option<Box<dyn SubgridClosureState>>,
     multiphase: Option<MultiphaseState>,
 }
 
@@ -247,11 +255,27 @@ impl FluidGrid {
             curl_z: vec![0.0; cells],
             curl_mag: vec![0.0; cells],
             mgpcg: MgpcgWorkspace::new([nx, ny, nz]),
+            brick_cache: BrickPrecondCache::default(),
             covector,
             wp_sgs,
+            closure_state: None,
             multiphase: None,
             cfg,
         })
+    }
+
+    /// Canonical 2-domain classification for pressure projection on this [`FluidGrid`]:
+    /// - Uniform-density regular grids without obstacles/FSI stay [`ArenaSolverDomain::ZeroModel`]
+    ///   (pure Geometric Multigrid V-cycle, never over-routed through a learned preconditioner).
+    /// - Variable-density multiphase grids (e.g. 1000:1 water/air) or obstacle/FSI-coupled grids
+    ///   route to [`ArenaSolverDomain::Geode`].
+    #[inline]
+    pub fn pressure_solver_domain(&self, has_obstacles_or_fsi: bool) -> ArenaSolverDomain {
+        if self.multiphase.is_some() || has_obstacles_or_fsi {
+            ArenaSolverDomain::Geode
+        } else {
+            ArenaSolverDomain::ZeroModel
+        }
     }
 
     /// Enable two-phase variable-density level-set liquid simulation ($\phi < 0$ heavy, $\phi > 0$ light).
@@ -528,41 +552,40 @@ impl FluidGrid {
         self.step_with_preconditioner(emitters, dt, None)
     }
 
-    /// Advance the fluid simulation by `dt`, using an optional Plane 1 embedded
-    /// [`kerf_oracle::LinearPreconditionerSlot`] inside MGPCG pressure projection.
+    /// Advance the fluid simulation by `dt`, using an optional [`LinearGridPreconditioner`] inside
+    /// MGPCG pressure projection.
     pub fn step_with_preconditioner(
         &mut self,
         emitters: &[FluidEmitter],
         dt: f32,
-        precond: Option<&dyn LinearPreconditionerSlot>,
+        precond: Option<&dyn LinearGridPreconditioner>,
     ) -> FluidStepStats {
-        self.step_with_preconditioner_and_sgs(emitters, dt, precond, None)
+        self.step_with_preconditioner_and_accel(emitters, dt, precond, None)
     }
 
-    /// Advance the fluid simulation by `dt` using `oracle_reg`: GEODE Track 6 GENERIC SGS
-    /// replaces built-in `VorticityConfinement`/`WavePacketSgs` (preventing double turbulence)
-    /// and reuses the cached Grade-0 coarse-brick SPD preconditioner when active.
-    pub fn step_with_oracle(
+    /// Advance the fluid simulation by `dt` using `accel`:
+    /// - Uniform-density regular grids without obstacles/FSI remain on ZeroModel Geometric
+    ///   Multigrid V-cycle for pressure projection (`pressure_solver_domain(false) == ZeroModel`).
+    /// - Multiphase 1000:1 variable-density grids route pressure projection through `accel`'s
+    ///   $\rho^{-1}$-weighted Grade-0 coarse-brick SPD preconditioner.
+    /// - Non-ZeroModel subgrid closures (e.g. Track 10 Metriplectic `(L, M, e_sgs)`) replace
+    ///   built-in turbulence cleanly using `self.closure_state`.
+    pub fn step_with_accelerator(
         &mut self,
         emitters: &[FluidEmitter],
         dt: f32,
-        oracle_reg: &kerf_oracle::OracleRegistry,
+        accel: &dyn PhysicsAccelerator,
     ) -> FluidStepStats {
-        let precond = select_fluid_preconditioner(oracle_reg);
-        let sgs = oracle_reg
-            .embedded
-            .variational_step
-            .as_deref()
-            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
-        self.step_with_preconditioner_and_sgs(emitters, dt, precond.as_deref(), sgs)
+        let active = (accel.descriptor().kind != SolverBackendKind::ZeroModel).then_some(accel);
+        self.step_with_preconditioner_and_accel(emitters, dt, None, active)
     }
 
-    fn step_with_preconditioner_and_sgs(
+    fn step_with_preconditioner_and_accel(
         &mut self,
         emitters: &[FluidEmitter],
         dt: f32,
-        precond: Option<&dyn LinearPreconditionerSlot>,
-        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
+        precond: Option<&dyn LinearGridPreconditioner>,
+        accel: Option<&dyn PhysicsAccelerator>,
     ) -> FluidStepStats {
         let dt = dt.max(1e-5);
         self.apply_emitters(emitters, dt);
@@ -578,9 +601,9 @@ impl FluidGrid {
                 &mut self.w,
             );
         }
-        self.apply_turbulence_or_sgs(dt, sgs_slot);
+        self.apply_turbulence_or_sgs(dt, accel);
         self.enforce_boundary_velocities();
-        let max_div_before = self.project_pressure(dt, precond);
+        let max_div_before = self.project_pressure(dt, precond, accel);
         let p_force = if self.multiphase.is_some() {
             Some(self.pressure.clone())
         } else {
@@ -589,7 +612,7 @@ impl FluidGrid {
         let max_div_after = self.compute_max_divergence();
         self.advect_velocities(dt);
         self.enforce_boundary_velocities();
-        let _ = self.project_pressure(dt, precond);
+        let _ = self.project_pressure(dt, precond, accel);
         if let Some(p1) = p_force {
             for (dst, src) in self.pressure.iter_mut().zip(p1) {
                 *dst += src;
@@ -651,16 +674,16 @@ impl FluidGrid {
         ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
         A: FnMut([usize; 3], f32, f32, f32, &[f32], &[f32], &[f32], &[f32]) -> Option<Vec<f32>>,
     {
-        self.step_with_gpu_hooks_and_sgs(emitters, dt, None, project_gpu, advect_gpu)
+        self.step_with_gpu_hooks_and_accel(emitters, dt, None, project_gpu, advect_gpu)
     }
 
-    /// GPU-hooked fluid step that applies GEODE Track 6 GENERIC SGS closure exclusively in place
-    /// of built-in turbulence whenever `sgs_slot` is active.
-    pub fn step_with_gpu_hooks_and_sgs<P, A>(
+    /// GPU-hooked fluid step that applies an embedded subgrid closure in place of built-in
+    /// turbulence whenever `accel` is active.
+    pub fn step_with_gpu_hooks_and_accel<P, A>(
         &mut self,
         emitters: &[FluidEmitter],
         dt: f32,
-        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
+        accel: Option<&dyn PhysicsAccelerator>,
         project_gpu: P,
         advect_gpu: A,
     ) -> (FluidStepStats, bool)
@@ -680,7 +703,7 @@ impl FluidGrid {
         self.step_with_gpu_full(
             emitters,
             dt,
-            sgs_slot,
+            accel,
             FluidGpuHooks {
                 project: project_gpu,
                 advect_scalar: advect_gpu,
@@ -713,35 +736,34 @@ impl FluidGrid {
     }
 
     /// Advance the fluid simulation by `dt` with bidirectional [`crate::coupling::DynamicSolid`]
-    /// coupling using `oracle_reg` (mutually exclusive GEODE SGS + cached Grade-0 preconditioner).
-    /// Returns `(reactions, used_geode)`.
-    pub fn step_coupled_with_oracle(
+    /// coupling using `accel`. Honors the 2-domain guard: uniform obstacle-free grids stay
+    /// `ZeroModel` (pure GMG V-cycle); obstacle/FSI or multiphase grids use the cached per-grid
+    /// Grade-0 coarse-brick SPD preconditioner. Returns `(reactions, used_accelerator)`.
+    pub fn step_coupled_with_accelerator(
         &mut self,
         emitters: &[FluidEmitter],
         dt: f32,
         solids: &[crate::coupling::DynamicSolid],
-        oracle_reg: &kerf_oracle::OracleRegistry,
+        accel: &dyn PhysicsAccelerator,
     ) -> (Vec<crate::coupling::SolidReaction>, bool) {
-        let precond = select_fluid_preconditioner(oracle_reg);
-        let sgs = oracle_reg
-            .embedded
-            .variational_step
-            .as_deref()
-            .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
-        let reactions = self.step_coupled_internal(emitters, dt, solids, precond.as_deref(), sgs);
-        (reactions, precond.is_some())
+        let active = (accel.descriptor().kind != SolverBackendKind::ZeroModel).then_some(accel);
+        let use_brick_precond = active.is_some()
+            && self.pressure_solver_domain(!solids.is_empty()) == ArenaSolverDomain::Geode;
+        let reactions =
+            self.step_coupled_internal(emitters, dt, solids, None, active, use_brick_precond);
+        (reactions, use_brick_precond)
     }
 
     /// Advance the fluid simulation by `dt` with bidirectional [`crate::coupling::DynamicSolid`]
-    /// coupling and an optional Plane 1 embedded [`LinearPreconditionerSlot`].
+    /// coupling and an optional [`LinearGridPreconditioner`].
     pub fn step_coupled_with_preconditioner(
         &mut self,
         emitters: &[FluidEmitter],
         dt: f32,
         solids: &[crate::coupling::DynamicSolid],
-        precond: Option<&dyn LinearPreconditionerSlot>,
+        precond: Option<&dyn LinearGridPreconditioner>,
     ) -> Vec<crate::coupling::SolidReaction> {
-        self.step_coupled_internal(emitters, dt, solids, precond, None)
+        self.step_coupled_internal(emitters, dt, solids, precond, None, false)
     }
 
     fn step_coupled_internal(
@@ -749,12 +771,13 @@ impl FluidGrid {
         emitters: &[FluidEmitter],
         dt: f32,
         solids: &[crate::coupling::DynamicSolid],
-        precond: Option<&dyn LinearPreconditionerSlot>,
-        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
+        precond: Option<&dyn LinearGridPreconditioner>,
+        accel: Option<&dyn PhysicsAccelerator>,
+        use_brick_precond: bool,
     ) -> Vec<crate::coupling::SolidReaction> {
         let mut reactions = vec![crate::coupling::SolidReaction::default(); solids.len()];
         if solids.is_empty() {
-            let _ = self.step_with_preconditioner_and_sgs(emitters, dt, precond, sgs_slot);
+            let _ = self.step_with_preconditioner_and_accel(emitters, dt, precond, accel);
             return reactions;
         }
         let dt_clamped = dt.max(1e-5);
@@ -771,9 +794,9 @@ impl FluidGrid {
                 &mut self.w,
             );
         }
-        self.apply_turbulence_or_sgs(dt_clamped, sgs_slot);
+        self.apply_turbulence_or_sgs(dt_clamped, accel);
         self.enforce_boundary_velocities();
-        let _ = self.project_pressure(dt_clamped, precond);
+        let _ = self.project_pressure_with_mode(dt_clamped, precond, accel, use_brick_precond);
 
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         let h = self.cfg.voxel_size as f64;
@@ -893,7 +916,7 @@ impl FluidGrid {
 
         self.advect_velocities(dt_clamped);
         self.enforce_boundary_velocities();
-        let _ = self.project_pressure(dt_clamped, precond);
+        let _ = self.project_pressure_with_mode(dt_clamped, precond, accel, use_brick_precond);
         self.advect_scalars_maccormack(dt_clamped);
         if let Some(mp) = self.multiphase.as_mut() {
             mp.advect_and_reinit(
@@ -906,67 +929,6 @@ impl FluidGrid {
             );
         }
         reactions
-    }
-
-    /// Apply GEODE 2.0 Track 6 GENERIC conservative-flux SGS closure onto coarse 3D velocity bricks.
-    pub fn apply_geode_sgs_closure(
-        &mut self,
-        dt: f32,
-        slot: &dyn kerf_oracle::VariationalStepSlot,
-    ) -> Option<kerf_oracle::GeodeSgsReport> {
-        let dims = [self.nx, self.ny, self.nz];
-        apply_geode_sgs_mac_velocities(
-            dims,
-            self.cfg.voxel_size,
-            dt,
-            &mut self.u,
-            &mut self.v,
-            &mut self.w,
-            slot,
-        )
-    }
-
-    fn apply_turbulence_or_sgs(
-        &mut self,
-        dt: f32,
-        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
-    ) {
-        if let Some(slot) = sgs_slot
-            && self.apply_geode_sgs_closure(dt, slot).is_some()
-        {
-            return;
-        }
-        self.apply_turbulence(dt);
-    }
-
-    fn apply_turbulence(&mut self, dt: f32) {
-        let model = match self.cfg.turbulence_model {
-            Some(m) => m,
-            None if self.cfg.vorticity_confinement > 0.0 => {
-                TurbulenceModel::VorticityConfinement(self.cfg.vorticity_confinement)
-            }
-            None => TurbulenceModel::None,
-        };
-        match model {
-            TurbulenceModel::None => {}
-            TurbulenceModel::VorticityConfinement(eps) if eps > 0.0 => {
-                self.apply_vorticity_confinement(dt, eps)
-            }
-            TurbulenceModel::VorticityConfinement(_) => {}
-            TurbulenceModel::WavePacketSgs(cfg) => {
-                let state = self
-                    .wp_sgs
-                    .get_or_insert_with(|| WavePacketSgsState::new([self.nx, self.ny, self.nz]));
-                let _ = state.apply(
-                    cfg,
-                    self.cfg.voxel_size,
-                    dt,
-                    &mut self.u,
-                    &mut self.v,
-                    &mut self.w,
-                );
-            }
-        }
     }
 
     fn advect_velocities(&mut self, dt: f32) {
@@ -1143,19 +1105,39 @@ impl FluidGrid {
         )
     }
 
-    fn project_pressure(&mut self, dt: f32, precond: Option<&dyn LinearPreconditionerSlot>) -> f32 {
+    pub(super) fn project_pressure(
+        &mut self,
+        dt: f32,
+        precond: Option<&dyn LinearGridPreconditioner>,
+        accel: Option<&dyn PhysicsAccelerator>,
+    ) -> f32 {
+        self.project_pressure_with_mode(dt, precond, accel, false)
+    }
+
+    fn project_pressure_with_mode(
+        &mut self,
+        dt: f32,
+        precond: Option<&dyn LinearGridPreconditioner>,
+        accel: Option<&dyn PhysicsAccelerator>,
+        use_brick_precond: bool,
+    ) -> f32 {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         let h = self.cfg.voxel_size;
         let open_top = self.cfg.open_top;
         if let Some(mp) = &self.multiphase {
-            return mp.project_variable_density_pressure(
-                [nx, ny, nz],
-                h,
-                dt,
-                open_top,
-                (&mut self.u, &mut self.v, &mut self.w),
-                &mut self.pressure,
-            );
+            return mp
+                .project_variable_density_pressure_with_accelerator(
+                    crate::accel::LinearGridSpec {
+                        dims: [nx, ny, nz],
+                        open_top,
+                    },
+                    h,
+                    dt,
+                    (&mut self.u, &mut self.v, &mut self.w),
+                    &mut self.pressure,
+                    accel,
+                )
+                .0;
         }
         let inv_h = 1.0 / h;
         let rhs_scale = h / dt;
@@ -1184,16 +1166,19 @@ impl FluidGrid {
 
         if self.cfg.use_mgpcg && nx >= 8 && ny >= 8 && nz >= 8 {
             let max_pcg = (self.cfg.pressure_iters / 4).clamp(6, 16);
-            // On a pool thread, so that each of the solver's many loops need not be handed over.
+            let borrowed = if precond.is_none() && use_brick_precond {
+                accel.map(|a| self.brick_cache.as_preconditioner(a))
+            } else {
+                None
+            };
+            let ext: Option<&dyn LinearGridPreconditioner> = precond.or_else(|| {
+                borrowed
+                    .as_ref()
+                    .map(|b| b as &dyn LinearGridPreconditioner)
+            });
             rayon::scope(|_| {
-                self.mgpcg.solve(
-                    open_top,
-                    &self.div,
-                    &mut self.pressure,
-                    max_pcg,
-                    1e-4,
-                    precond,
-                );
+                self.mgpcg
+                    .solve(open_top, &self.div, &mut self.pressure, max_pcg, 1e-4, ext);
             });
         } else {
             self.pressure.par_iter_mut().for_each(|p| *p *= 0.85);
@@ -1252,11 +1237,8 @@ impl FluidGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kerf_oracle::{
-        CapsuleStencilPreconditioner, ConservativeClosureGuard, EmbeddedSlotKind, FluidFieldSpec,
-        ModelArchitecture, ModelCapsule, SpdGuardedPreconditioner, SubgridClosureSlot,
-    };
-    use std::sync::Arc;
+    use crate::accel::{LinearGridSpec, SimSolveResult, SolverDescriptor};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn mgpcg_reduces_divergence_orders_of_magnitude_better_than_sor() {
@@ -1395,15 +1377,11 @@ mod tests {
 
     #[test]
     fn covector_flow_map_and_wave_packet_sgs_preserve_conservation_and_stability() {
-        // 1. Exact momentum conservation and strict energy passivity of WavePacketSgsSlot.
-        let slot = Arc::new(WavePacketSgsSlot::default());
-        let guarded = ConservativeClosureGuard::new(slot);
         let dims = [12, 12, 12];
         let [nx, ny, nz] = dims;
         let mut u = vec![0.0f32; (nx + 1) * ny * nz];
         let mut v = vec![0.0f32; nx * (ny + 1) * nz];
         let mut w = vec![0.0f32; nx * ny * (nz + 1)];
-        // Seed a smooth interior swirling vortex away from domain walls.
         for k in 2..(nz - 2) {
             for j in 2..(ny - 2) {
                 for i in 2..(nx - 2) {
@@ -1417,14 +1395,15 @@ mod tests {
                 }
             }
         }
-        let fspec = FluidFieldSpec {
-            dims,
-            voxel_size: 0.1,
-            viscosity: 2e-4,
-        };
-        let m = guarded
-            .apply_closure(&fspec, 0.02, &mut u, &mut v, &mut w)
-            .expect("WavePacketSgs applies cleanly");
+        let mut wp = WavePacketSgsState::new(dims);
+        let m = wp.apply(
+            WavePacketSgsConfig::default(),
+            0.1,
+            0.02,
+            &mut u,
+            &mut v,
+            &mut w,
+        );
         assert!(
             m.kinetic_energy_after <= m.kinetic_energy_before + 1e-6,
             "WavePacketSgs must never inflate kinetic energy: before={} after={}",
@@ -1438,9 +1417,7 @@ mod tests {
             max_mom_res < 1e-4,
             "WavePacketSgs flux form must conserve linear momentum, residual={max_mom_res}"
         );
-        assert_eq!(guarded.telemetry().fallbacks, 0);
 
-        // 2. FluidGrid running CovectorFlowMap + WavePacketSgs + BKM adaptive substepping.
         let mut grid = FluidGrid::new(FluidConfig {
             dims: [16, 16, 16],
             voxel_size: 0.1,
@@ -1470,22 +1447,31 @@ mod tests {
     }
 
     #[test]
-    fn fluid_poisson_integrates_kmdl_spd_guarded_preconditioner() {
-        let cap = Arc::new(
-            ModelCapsule::builder(
-                "kerf.test.fluid_stencil",
-                "1.0.0",
-                EmbeddedSlotKind::LinearPreconditioner,
-                ModelArchitecture::MultiStageStencilPrecondV1,
-            )
-            .add_tensor_f32("stencil_weights", vec![2], &[0.45, 0.07])
-            .build()
-            .expect("stencil capsule"),
-        );
-        let primary = Arc::new(CapsuleStencilPreconditioner::new(cap).expect("runner"));
-        let fallback = Arc::new(MgVcyclePreconditioner::new());
-        let guarded = SpdGuardedPreconditioner::new(primary, fallback);
+    fn uniform_fluid_stays_zero_model_gmg_while_custom_linear_preconditioner_hooks_cleanly() {
+        struct CountingVcycle {
+            inner: MgVcyclePreconditioner,
+            calls: AtomicUsize,
+        }
+        impl LinearGridPreconditioner for CountingVcycle {
+            fn descriptor(&self) -> SolverDescriptor {
+                self.inner.descriptor()
+            }
+            fn apply(
+                &self,
+                spec: &LinearGridSpec,
+                solid_mask: Option<&[u8]>,
+                residual: &[f32],
+                out_z: &mut [f32],
+            ) -> SimSolveResult<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.apply(spec, solid_mask, residual, out_z)
+            }
+        }
 
+        let precond = CountingVcycle {
+            inner: MgVcyclePreconditioner::new(),
+            calls: AtomicUsize::new(0),
+        };
         let mut grid = FluidGrid::new(FluidConfig {
             dims: [12, 12, 12],
             voxel_size: 0.1,
@@ -1494,6 +1480,13 @@ mod tests {
             ..FluidConfig::default()
         })
         .expect("grid");
+        // Uniform single-phase obstacle-free grid stays ZeroModel (pure GMG V-cycle).
+        assert_eq!(
+            grid.pressure_solver_domain(false),
+            ArenaSolverDomain::ZeroModel
+        );
+        assert_eq!(grid.pressure_solver_domain(true), ArenaSolverDomain::Geode);
+
         let emitter = FluidEmitter {
             center: [0.0, 0.4, 0.0],
             radius: 0.25,
@@ -1502,12 +1495,11 @@ mod tests {
             fuel_rate: 0.2,
             velocity: [0.0, 2.0, 0.0],
         };
-        let stats = grid.step_with_preconditioner(&[emitter], 1.0 / 30.0, Some(&guarded));
+        let stats = grid.step_with_preconditioner(&[emitter], 1.0 / 30.0, Some(&precond));
         assert!(
             stats.max_divergence_after < stats.max_divergence_before * 0.25,
-            "SPD-guarded .kmdl preconditioner must suppress divergence: {stats:?}"
+            "custom LinearGridPreconditioner must suppress divergence: {stats:?}"
         );
-        assert!(guarded.telemetry().calls > 0);
-        assert_eq!(guarded.telemetry().fallbacks, 0);
+        assert!(precond.calls.load(Ordering::Relaxed) > 0);
     }
 }

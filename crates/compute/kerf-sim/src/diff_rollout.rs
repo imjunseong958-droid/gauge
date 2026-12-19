@@ -4,8 +4,8 @@
 //!    [`backprop_surface_rollout`], [`rollout_tet_checkpointed`], [`backprop_tet_rollout`]):
 //!    propagates terminal and per-step state losses backward across $T$ implicit backward-Euler
 //!    steps using solver-agnostic Implicit Function Theorem (IFT) adjoint solves via
-//!    [`kerf_oracle::solve_implicit_adjoint_preconditioned`] (compatible with GEODE 2.0 SPD
-//!    preconditioners and both L-BFGS / GEODE forward solvers), yielding exact gradients
+//!    [`crate::accel::solve_implicit_adjoint_preconditioned`] (compatible with SPD
+//!    preconditioners and both L-BFGS / accelerated forward solvers), yielding exact gradients
 //!    $\partial\mathcal{L}/\partial(k_s, k_b, q_0, v_0)$ for cloth shells and
 //!    $\partial\mathcal{L}/\partial(E, q_0, v_0)$ for 3D volumetric Stable Neo-Hookean Tet FEM.
 //! 2. **Articulated Robotics Multi-Step Adjoint Control Sensitivity**
@@ -14,9 +14,9 @@
 //!    gradients $\partial\mathcal{L}/\partial\tau_{0..T-1}$ and initial-state sensitivities
 //!    $(\partial\mathcal{L}/\partial q_0, \partial\mathcal{L}/\partial \dot{q}_0)$.
 
-use kerf_oracle::{
+use crate::accel::{
     solve_implicit_adjoint_preconditioned, AdjointConfig, LbfgsPhysicsOptimizer, OptimizeConfig,
-    OracleContext, OracleError, OracleResult, PhysicsOptimizer, SpdOperator, VariationalEnergy,
+    PhysicsOptimizer, SimSolveError, SimSolveResult, SolveContext, SpdOperator, VariationalEnergy,
 };
 
 use crate::articulation::ArticulationState;
@@ -99,14 +99,14 @@ pub fn rollout_surface_checkpointed(
     steps: usize,
     optimizer: Option<&dyn PhysicsOptimizer>,
     opt_cfg: &OptimizeConfig,
-) -> OracleResult<SurfaceRolloutTrajectory> {
+) -> SimSolveResult<SurfaceRolloutTrajectory> {
     let mut step_spec = spec.clone();
     step_spec.step_flicks =
         ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
     let exact_dt = step_spec.dt_seconds();
     let default_opt = LbfgsPhysicsOptimizer::default();
     let opt = optimizer.unwrap_or(&default_opt);
-    let ctx = OracleContext::default();
+    let ctx = SolveContext::default();
     let mut states = Vec::with_capacity(steps + 1);
     states.push(initial.clone());
     let mut cur = initial.clone();
@@ -128,12 +128,12 @@ pub fn backprop_surface_rollout(
     step_grads: &StepStateLossGrads,
     adj_cfg: &AdjointConfig,
     preconditioner: Option<&dyn SpdOperator>,
-) -> OracleResult<SurfaceRolloutAdjoint> {
+) -> SimSolveResult<SurfaceRolloutAdjoint> {
     let steps = traj.states.len().saturating_sub(1);
     let n = spec.rest_positions().len();
     let d = n * 3;
     if steps == 0 || step_grads.dloss_dq.len() != steps || step_grads.dloss_dv.len() != steps {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "surface backprop trajectory / step_grads length mismatch".into(),
         ));
     }
@@ -267,10 +267,10 @@ pub fn rollout_tet_checkpointed(
     steps: usize,
     optimizer: Option<&dyn PhysicsOptimizer>,
     opt_cfg: &OptimizeConfig,
-) -> OracleResult<TetRolloutTrajectory> {
+) -> SimSolveResult<TetRolloutTrajectory> {
     let default_opt = LbfgsPhysicsOptimizer::default();
     let opt = optimizer.unwrap_or(&default_opt);
-    let ctx = OracleContext::default();
+    let ctx = SolveContext::default();
     let mut states = Vec::with_capacity(steps + 1);
     states.push(initial.clone());
     let mut cur = initial.clone();
@@ -289,12 +289,12 @@ pub fn backprop_tet_rollout(
     step_grads: &StepStateLossGrads,
     adj_cfg: &AdjointConfig,
     preconditioner: Option<&dyn SpdOperator>,
-) -> OracleResult<TetRolloutAdjoint> {
+) -> SimSolveResult<TetRolloutAdjoint> {
     let steps = traj.states.len().saturating_sub(1);
     let n = spec.rest_positions().len();
     let d = n * 3;
     if steps == 0 || step_grads.dloss_dq.len() != steps || step_grads.dloss_dv.len() != steps {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "tet backprop trajectory / step_grads length mismatch".into(),
         ));
     }
@@ -409,16 +409,16 @@ pub fn diff_articulation_torque_rollout(
     colliders: &[Collider],
     dloss_dq: &[Vec<f64>],
     dloss_dqd: &[Vec<f64>],
-) -> OracleResult<ArticulationAdjointResult> {
+) -> SimSolveResult<ArticulationAdjointResult> {
     let steps = tau_traj.len();
     let n_dof = initial.q.len();
     if steps == 0 || dloss_dq.len() != steps || dloss_dqd.len() != steps {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "articulation adjoint rollout length mismatch".into(),
         ));
     }
     if !(dt.is_finite() && dt > 0.0) {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "articulation adjoint dt must be positive".into(),
         ));
     }
@@ -428,7 +428,7 @@ pub fn diff_articulation_torque_rollout(
     checkpoints.push(initial.clone());
     for tau in tau_traj {
         if tau.len() != n_dof {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "articulation tau vector length != dof count".into(),
             ));
         }

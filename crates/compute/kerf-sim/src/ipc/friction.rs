@@ -1,10 +1,14 @@
-//! Smooth $C^2$ IPC mollified Coulomb friction (Li et al. 2020) and dynamic contact-edge
-//! (`GEODE_EDGE_CONTACT`) topology augmentation for [`super::IpcSurfaceEnergy`].
+//! Smooth $C^2$ IPC mollified Coulomb friction (Li et al. 2020), dynamic contact-edge
+//! (`PhysicsCouplingKind::Contact`) topology augmentation, and Track 9 Variable-Metric PDHG
+//! friction with exact `ZeroModel` Coulomb cone projection.
 
 use std::collections::BTreeMap;
 
+use crate::accel::{
+    apply_spd_guarded, GeometricFilter, GraphTopologyOwned, GraphTopologyRef, PhysicsCouplingKind,
+    SimSolveError, SimSolveResult, SpdOperator, VariationalEnergy, VariationalState,
+};
 use kerf_geom::bvh::try_unit3;
-use kerf_oracle::{GraphTopologyOwned, GraphTopologyRef, GEODE_EDGE_CONTACT, GEODE_EDGE_ELASTIC};
 
 use super::pairs::SelfPairs;
 use super::{
@@ -330,10 +334,11 @@ fn merge_contact_topology(
                 .edge_kind
                 .and_then(|k| k.get(idx))
                 .copied()
-                .unwrap_or(GEODE_EDGE_ELASTIC);
+                .unwrap_or(PhysicsCouplingKind::Elastic.as_u8());
             rows[u].insert(v, (k, rl, kind));
         }
     }
+    let contact_kind = PhysicsCouplingKind::Contact.as_u8();
     for &(u, v, k_c, rl) in contact_edges {
         let (ui, vi) = (u as usize, v as usize);
         if ui >= n || vi >= n || ui == vi {
@@ -344,9 +349,9 @@ fn merge_contact_topology(
                 .entry(b)
                 .and_modify(|e| {
                     e.0 += k_c;
-                    e.2 = GEODE_EDGE_CONTACT;
+                    e.2 = contact_kind;
                 })
-                .or_insert((k_c, rl, GEODE_EDGE_CONTACT));
+                .or_insert((k_c, rl, contact_kind));
         }
     }
     let mut row_ptr = Vec::with_capacity(n + 1);
@@ -372,6 +377,240 @@ fn merge_contact_topology(
         edge_kind,
         transverse_stiffness_ratio: base.transverse_stiffness_ratio,
     }
+}
+
+/// Configuration for Track 9 Variable-Metric PDHG (Chambolle–Pock) friction with exact `ZeroModel`
+/// Coulomb cone projection (`||y_t|| <= mu * f_n`) and Lyapunov backtracking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PdhgFrictionConfig {
+    pub max_iters: usize,
+    pub grad_tol: f64,
+    pub dual_sigma: f64,
+    pub theta_extrap: f64,
+    pub friction_mu: f64,
+    pub d_hat: f64,
+    pub kappa: f64,
+}
+
+impl Default for PdhgFrictionConfig {
+    fn default() -> Self {
+        Self {
+            max_iters: 16,
+            grad_tol: 1e-6,
+            dual_sigma: 0.25,
+            theta_extrap: 0.5,
+            friction_mu: 0.4,
+            d_hat: 0.02,
+            kappa: 300.0,
+        }
+    }
+}
+
+/// Result returned by [`solve_variable_metric_pdhg_friction`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdhgFrictionOutcome {
+    pub q: Vec<f64>,
+    pub dual_friction: Vec<f64>,
+    pub initial_energy: f64,
+    pub final_energy: f64,
+    pub grad_norm: f64,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// Track 9 Variable-Metric PDHG (Chambolle–Pock) frictional equilibrium solver pairing an SPD
+/// multiscale metric `precond` with exact `ZeroModel` Coulomb cone projection (`||y_t|| <= mu * f_n`),
+/// optional `GeometricFilter` (Planar-DAT), IPC CCD clamping, and monotone Lyapunov backtracking.
+pub fn solve_variable_metric_pdhg_friction(
+    state: &VariationalState,
+    q_prev: &[f64],
+    energy: &dyn VariationalEnergy,
+    obstacles: &[IpcObstacle],
+    precond: Option<&dyn SpdOperator>,
+    filter: Option<&dyn GeometricFilter>,
+    cfg: &PdhgFrictionConfig,
+) -> SimSolveResult<PdhgFrictionOutcome> {
+    let d = state.q.len();
+    if d == 0 || !d.is_multiple_of(3) || q_prev.len() != d || state.inv_mass.len() != d {
+        return Err(SimSolveError::InvalidInput(
+            "PDHG friction input vector length mismatch".to_owned(),
+        ));
+    }
+    let mut q = state.q.clone();
+    let mut eval = energy.evaluate(&q);
+    if !eval.energy.is_finite() || eval.residual_grad.len() != d {
+        return Err(SimSolveError::InvalidInput(
+            "non-finite initial energy in PDHG friction".to_owned(),
+        ));
+    }
+    let initial_energy = eval.energy;
+    let nv = d / 3;
+    let free: Vec<bool> = state.inv_mass.iter().map(|&w| w > 0.0).collect();
+    let mut y_dual = vec![0.0f64; d];
+    let mut g_eff = vec![0.0f64; d];
+    let mut p_g = vec![0.0f64; d];
+    let mut dq = vec![0.0f64; d];
+    let mut q_trial = vec![0.0f64; d];
+    let mut iters = 0usize;
+
+    let apply_metric = |g: &[f64], out: &mut [f64]| {
+        if let Some(op) = precond
+            && apply_spd_guarded(op, g, out, Some(&free))
+        {
+            return;
+        }
+        let scale = (state.dt * state.dt).clamp(1e-10, 1.0);
+        for i in 0..d {
+            out[i] = if free[i] {
+                scale * state.inv_mass[i] * g[i]
+            } else {
+                0.0
+            };
+        }
+    };
+
+    for k in 0..cfg.max_iters.max(1) {
+        if eval.free_grad_norm(&state.inv_mass) <= cfg.grad_tol {
+            iters = k;
+            break;
+        }
+        for i in 0..d {
+            g_eff[i] = if free[i] {
+                eval.residual_grad[i] + 0.25 * y_dual[i]
+            } else {
+                0.0
+            };
+        }
+        apply_metric(&g_eff, &mut p_g);
+        let mut g_dot_dq = 0.0f64;
+        for i in 0..d {
+            dq[i] = if free[i] { -p_g[i] } else { 0.0 };
+            g_dot_dq += eval.residual_grad[i] * dq[i];
+        }
+        if !(g_dot_dq.is_finite() && g_dot_dq < 0.0) {
+            y_dual.fill(0.0);
+            for i in 0..d {
+                g_eff[i] = if free[i] { eval.residual_grad[i] } else { 0.0 };
+            }
+            apply_metric(&g_eff, &mut p_g);
+            for i in 0..d {
+                dq[i] = if free[i] { -p_g[i] } else { 0.0 };
+            }
+        }
+        let mut alpha = filter
+            .map_or(1.0, |f| f.filter_step(&q, &mut dq))
+            .clamp(0.0, 1.0);
+        for i in 0..d {
+            if !free[i] {
+                dq[i] = 0.0;
+            }
+        }
+        if alpha > 0.0 {
+            let ccd = energy.max_feasible_step(&q, &dq);
+            alpha = if ccd.is_finite() && ccd > 0.0 {
+                alpha.min(ccd.min(1.0))
+            } else {
+                0.0
+            };
+        }
+
+        let mut accepted = false;
+        let mut bt = alpha;
+        for _ in 0..16 {
+            if !(bt > 1e-12 && bt.is_finite()) {
+                break;
+            }
+            for i in 0..d {
+                q_trial[i] = if free[i] { q[i] + bt * dq[i] } else { q[i] };
+            }
+            let trial = energy.evaluate(&q_trial);
+            if trial.energy.is_finite()
+                && trial.residual_grad.len() == d
+                && trial.energy <= eval.energy + 1e-9
+            {
+                q.copy_from_slice(&q_trial);
+                eval = trial;
+                accepted = true;
+                break;
+            }
+            bt *= 0.5;
+        }
+        iters = k + 1;
+
+        if !accepted {
+            y_dual.fill(0.0);
+            break;
+        }
+        if cfg.friction_mu > 0.0 && !obstacles.is_empty() {
+            let d_hat = cfg.d_hat.max(1e-6);
+            for v in 0..nv {
+                let b = v * 3;
+                if !(free[b] || free[b + 1] || free[b + 2]) {
+                    continue;
+                }
+                let p = [q[b], q[b + 1], q[b + 2]];
+                let dx_ext = [
+                    (q[b] - q_prev[b]) + cfg.theta_extrap * bt * dq[b],
+                    (q[b + 1] - q_prev[b + 1]) + cfg.theta_extrap * bt * dq[b + 1],
+                    (q[b + 2] - q_prev[b + 2]) + cfg.theta_extrap * bt * dq[b + 2],
+                ];
+                let y_old = [y_dual[b], y_dual[b + 1], y_dual[b + 2]];
+                let mut y_acc = [0.0f64; 3];
+                for obs in obstacles {
+                    let (dist, n_opt) = match *obs {
+                        IpcObstacle::Plane { point, normal } => match try_unit3(normal) {
+                            Some(n) => (dot3(sub3(p, point), n), Some(n)),
+                            None => continue,
+                        },
+                        IpcObstacle::Sphere { center, radius } => {
+                            let diff = sub3(p, center);
+                            (len3(diff) - radius, try_unit3(diff))
+                        }
+                        IpcObstacle::Triangle { a, b: tb, c } => {
+                            let (closest, _) = closest_point_on_triangle(p, a, tb, c);
+                            let diff = sub3(p, closest);
+                            (len3(diff), try_unit3(diff))
+                        }
+                    };
+                    let pen = (d_hat - dist).max(0.0);
+                    if pen > 0.0
+                        && let Some(n) = n_opt
+                    {
+                        let fn_mag = 3.0 * (cfg.kappa / d_hat) * pen * pen;
+                        let dx_n = dot3(dx_ext, n);
+                        let dx_t = sub3(dx_ext, mul3(n, dx_n));
+                        let mut y_cand = [
+                            y_old[0] + cfg.dual_sigma * dx_t[0],
+                            y_old[1] + cfg.dual_sigma * dx_t[1],
+                            y_old[2] + cfg.dual_sigma * dx_t[2],
+                        ];
+                        let yn = dot3(y_cand, n);
+                        y_cand = sub3(y_cand, mul3(n, yn));
+                        let y_len = len3(y_cand).max(1e-12);
+                        let bound = (cfg.friction_mu * fn_mag).max(0.0);
+                        let scale = if y_len > bound { bound / y_len } else { 1.0 };
+                        y_acc[0] += y_cand[0] * scale;
+                        y_acc[1] += y_cand[1] * scale;
+                        y_acc[2] += y_cand[2] * scale;
+                    }
+                }
+                for a in 0..3 {
+                    y_dual[b + a] = if free[b + a] { y_acc[a] } else { 0.0 };
+                }
+            }
+        }
+    }
+
+    let grad_norm = eval.free_grad_norm(&state.inv_mass);
+    Ok(PdhgFrictionOutcome {
+        q,
+        dual_friction: y_dual,
+        initial_energy,
+        final_energy: eval.energy,
+        grad_norm,
+        iterations: iters,
+        converged: grad_norm <= cfg.grad_tol,
+    })
 }
 
 /// Spatial-hashed segment-segment self-collision projection (`|e1 - e2| > 1`) with radius

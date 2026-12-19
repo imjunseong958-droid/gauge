@@ -1,14 +1,13 @@
 //! Variational incremental-potential formulation of [`WorldSpec`] constraints, bridging
-//! `kerf-sim` directly to pluggable [`kerf_oracle::PhysicsOptimizer`] solvers (including
-//! GEODE-compatible learned variational optimizers guarded by [`kerf_oracle::MonotoneGuardedOptimizer`]).
+//! `kerf-sim` directly to pluggable [`crate::accel::PhysicsOptimizer`] solvers.
 
+use crate::accel::{
+    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, OptimizeConfig, OptimizeOutcome,
+    PhysicsCouplingKind, PhysicsNodeKind, PhysicsOptimizer, SimSolveError, SimSolveResult,
+    SolveContext, VariationalEnergy, VariationalState,
+};
 use crate::world::{Constraint, WorldSpec, WorldState};
 use kerf_model::Time;
-use kerf_oracle::{
-    EnergyEvaluation, OptimizeConfig, OptimizeOutcome, OracleContext, OracleError, OracleResult,
-    PhysicsOptimizer, VariationalEnergy, VariationalState, GEODE_EDGE_COUPLING,
-    GEODE_FIBER_RIGID_LINEAR,
-};
 
 /// Minimum compliance clamp preventing singular stiffness $1/\alpha$ in continuous optimization.
 const MIN_COMPLIANCE: f64 = 1e-6;
@@ -20,17 +19,17 @@ pub struct WorldVariationalEnergy {
     q_tilde: Vec<f64>,
     mass: Vec<f64>,
     active: Vec<bool>,
-    fiber_kinds: Vec<u8>,
+    node_kinds: Vec<u8>,
     inv_h2: f64,
     constraints: Vec<Constraint>,
-    topology: kerf_oracle::GraphTopologyOwned,
+    topology: GraphTopologyOwned,
 }
 
 fn build_world_constraint_topology(
     nb: usize,
     active: &[bool],
     constraints: &[Constraint],
-) -> kerf_oracle::GraphTopologyOwned {
+) -> GraphTopologyOwned {
     let mut adj: Vec<Vec<(u32, f32, f32)>> = vec![Vec::new(); nb];
     for c in constraints {
         if let Constraint::Distance {
@@ -65,8 +64,8 @@ fn build_world_constraint_topology(
         }
         row_ptr.push(col_idx.len() as u32);
     }
-    let edge_kind = vec![GEODE_EDGE_COUPLING; col_idx.len()];
-    kerf_oracle::GraphTopologyOwned {
+    let edge_kind = vec![PhysicsCouplingKind::Coupling.as_u8(); col_idx.len()];
+    GraphTopologyOwned {
         row_ptr,
         col_idx,
         edge_rest_len,
@@ -210,12 +209,12 @@ impl VariationalEnergy for WorldVariationalEnergy {
         }
     }
 
-    fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
+    fn graph_topology(&self) -> Option<GraphTopologyRef<'_>> {
         Some(self.topology.as_ref())
     }
 
-    fn fiber_kinds(&self) -> Option<&[u8]> {
-        Some(&self.fiber_kinds)
+    fn node_kinds(&self) -> Option<&[u8]> {
+        Some(&self.node_kinds)
     }
 
     fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
@@ -305,7 +304,7 @@ pub fn build_variational_problem(
         q_tilde,
         mass,
         active,
-        fiber_kinds: vec![GEODE_FIBER_RIGID_LINEAR; nb],
+        node_kinds: vec![PhysicsNodeKind::RigidLinear.as_u8(); nb],
         inv_h2: if dt.is_finite() && dt > 0.0 {
             1.0 / (dt * dt)
         } else {
@@ -318,18 +317,17 @@ pub fn build_variational_problem(
 }
 
 /// Advance `state` by one fixed tick (`spec.step_flicks`) by minimizing its variational
-/// incremental potential through any pluggable [`PhysicsOptimizer`] (deterministic analytical
-/// solver or a GEODE learned variational operator wrapped in `MonotoneGuardedOptimizer`).
+/// incremental potential through any pluggable [`PhysicsOptimizer`].
 pub fn step_world_variational(
     spec: &WorldSpec,
     state: &mut WorldState,
     optimizer: &dyn PhysicsOptimizer,
     cfg: &OptimizeConfig,
-    ctx: &OracleContext,
-) -> OracleResult<OptimizeOutcome> {
+    ctx: &SolveContext,
+) -> SimSolveResult<OptimizeOutcome> {
     let dt = spec.dt_seconds();
     if !(dt.is_finite() && dt > 0.0) {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "world spec dt_seconds must be finite and positive".to_owned(),
         ));
     }
@@ -339,7 +337,7 @@ pub fn step_world_variational(
 
     let expected_len = state.bodies.len() * 3;
     if outcome.q.len() != expected_len || !outcome.q.iter().all(|v| v.is_finite()) {
-        return Err(OracleError::Backend(format!(
+        return Err(SimSolveError::Backend(format!(
             "physics optimizer returned invalid coordinate vector (len {}, expected {expected_len})",
             outcome.q.len()
         )));
@@ -368,8 +366,8 @@ pub fn step_world_variational(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::LbfgsPhysicsOptimizer;
     use crate::world::{RigidBody, DEFAULT_STEP_FLICKS};
-    use kerf_oracle::{BacktrackingGradientOptimizer, OracleRegistry};
 
     #[test]
     fn variational_energy_gradient_matches_central_finite_differences() {
@@ -413,11 +411,14 @@ mod tests {
             .expect("WorldVariationalEnergy must expose distance-constraint topology");
         assert_eq!(topo.col_idx.len(), 4);
         assert!(topo.edge_rest_len.iter().all(|&l| l >= 0.5));
-        assert_eq!(topo.edge_kind, Some(&[GEODE_EDGE_COUPLING; 4][..]));
+        assert_eq!(
+            topo.edge_kind,
+            Some(&[PhysicsCouplingKind::Coupling.as_u8(); 4][..])
+        );
         assert!((topo.transverse_stiffness_ratio - 0.05).abs() < 1e-6);
         assert_eq!(
-            energy.fiber_kinds(),
-            Some(&[GEODE_FIBER_RIGID_LINEAR; 3][..])
+            energy.node_kinds(),
+            Some(&[PhysicsNodeKind::RigidLinear.as_u8(); 3][..])
         );
         let h_diag = energy
             .diagonal_hessian(&var_state.q)
@@ -439,7 +440,6 @@ mod tests {
             );
         }
 
-        // Verify continuous limit at coincident points (no drop-to-zero energy hole).
         let collapsed = vec![0.0; var_state.q.len()];
         let e_collapsed = energy.evaluate(&collapsed).energy;
         let expected_min = 0.5 * (1.0 / 0.05) * 0.5 * 0.5 + 0.5 * (1.0 / 0.04) * 0.6 * 0.6;
@@ -450,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn step_world_variational_converges_monotonically_via_oracle_registry() {
+    fn step_world_variational_converges_monotonically() {
         let mut anchor = RigidBody::dynamic_sphere([0.0, 0.0, 0.0], [0.0; 3], 0.1, 1.0);
         anchor.inv_mass = 0.0;
         anchor.inv_inertia = [0.0; 3];
@@ -469,24 +469,21 @@ mod tests {
             particles: None,
         };
         let mut state = spec.initial_state();
-        let reg = OracleRegistry::zero_model();
+        let opt = LbfgsPhysicsOptimizer::default();
         let cfg = OptimizeConfig {
             max_iters: 128,
             grad_tol: 1e-5,
             require_monotone_descent: true,
         };
-        let ctx = OracleContext::default();
-        let out = step_world_variational(&spec, &mut state, reg.physics.as_ref(), &cfg, &ctx)
+        let ctx = SolveContext::default();
+        let out = step_world_variational(&spec, &mut state, &opt, &cfg, &ctx)
             .expect("variational tick succeeds");
         assert!(out.converged);
         assert!(out.final_energy < out.initial_energy);
         assert_eq!(state.bodies[0].pose.trans, [0.0, 0.0, 0.0]);
-        // Ball was pulled inward from x = 1.2 toward rest_length = 0.8.
         assert!(state.bodies[1].pose.trans[0] < 1.2);
         assert!(state.bodies[1].pose.trans[0] > 0.75);
 
-        // Also confirm BacktrackingGradientOptimizer directly works identically.
-        let opt = BacktrackingGradientOptimizer::default();
         let out2 = step_world_variational(&spec, &mut state, &opt, &cfg, &ctx)
             .expect("second variational tick succeeds");
         assert!(out2.final_energy <= out2.initial_energy);

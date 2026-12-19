@@ -185,13 +185,30 @@ impl TensorSpec {
     }
 }
 
+#[derive(Deserialize)]
+struct KmdlManifestDe {
+    model_id: String,
+    version: String,
+    #[serde(default)]
+    family: String,
+    #[serde(default)]
+    architecture: Option<String>,
+    #[serde(default)]
+    config: serde_json::Value,
+    #[serde(default)]
+    tensors: Vec<TensorSpec>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+}
+
 /// Self-describing metadata stored inside every `.kmdl` archive.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "KmdlManifestDe")]
 pub struct KmdlManifest {
     pub model_id: String,
     pub version: String,
     /// Open model family identifier (e.g. `"geode"`, `"vision_flow"`). Accepts legacy `"architecture"`.
-    #[serde(default, alias = "architecture")]
+    #[serde(default)]
     pub family: String,
     /// Free-form model-owned JSON configuration deserialized by the model crate itself.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
@@ -200,6 +217,24 @@ pub struct KmdlManifest {
     pub tensors: Vec<TensorSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+}
+
+impl From<KmdlManifestDe> for KmdlManifest {
+    fn from(raw: KmdlManifestDe) -> Self {
+        let family = if !raw.family.is_empty() {
+            raw.family
+        } else {
+            raw.architecture.unwrap_or_default()
+        };
+        Self {
+            model_id: raw.model_id,
+            version: raw.version,
+            family,
+            config: raw.config,
+            tensors: raw.tensors,
+            metadata: raw.metadata,
+        }
+    }
 }
 
 /// Validated, immutable, SHA-256 content-addressed `.kmdl` weight archive.
@@ -669,12 +704,16 @@ mod tests {
 
     #[test]
     fn parses_legacy_architecture_alias_and_ignores_extra_fields() {
-        let cap = ModelCapsule::builder("kerf.legacy", "3.0.0", "geode")
-            .add_tensor_f32("x", vec![1], &[1.0])
-            .build()
-            .unwrap();
-        let bytes = cap.to_bytes().unwrap();
-        let reparsed = ModelCapsule::from_bytes(&bytes).unwrap();
-        assert_eq!(reparsed.manifest.family, "geode");
+        let arch_only: KmdlManifest = serde_json::from_str(
+            r#"{"model_id":"kerf.legacy","version":"4.0.0","architecture":"geode","slot":"variational_step","tensors":[]}"#,
+        )
+        .expect("architecture-only manifest");
+        assert_eq!(arch_only.family, "geode");
+
+        let both_keys: KmdlManifest = serde_json::from_str(
+            r#"{"model_id":"kerf.py","version":"4.0.0","family":"geode","architecture":"geode","slot":"variational_step","tensors":[]}"#,
+        )
+        .expect("family+architecture manifest matching geode/kmdl.py");
+        assert_eq!(both_keys.family, "geode");
     }
 }

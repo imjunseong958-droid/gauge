@@ -46,7 +46,7 @@ impl SubgridClosureState for GeodeMetriplecticState {
     }
 }
 
-/// Extracted 6-scalar edge feature tensor and global velocity scale for Track 10 SGS evaluation
+/// Extracted 8-scalar edge feature tensor and global velocity scale for Track 10 SGS evaluation
 /// (shared identically between CPU MLP and `geode_sgs_edge_coeffs` WGSL compute pass).
 pub(crate) struct PreparedSgsFeatures {
     pub feats: Vec<f32>,
@@ -59,6 +59,7 @@ pub(crate) fn extract_sgs_edge_features(
     u_bricks: &[[f32; 3]],
     edges: &[(u32, u32, [f32; 3], f32)],
     e_old: &[f32],
+    k_wave: Option<&[[f32; 3]]>,
     dt: f32,
     voxel_size: f32,
 ) -> PreparedSgsFeatures {
@@ -67,6 +68,7 @@ pub(crate) fn extract_sgs_edge_features(
     let u_scale = robust_scale(&u_norms, 1e-6);
     let u_sq_scale = (u_scale * u_scale).max(1e-12);
     let min_h = voxel_size.max(1e-5);
+    let valid_k = k_wave.filter(|kw| kw.len() >= n);
 
     let mut feats = vec![0.0f32; edges.len() * GEODE_SGS_SCALARS];
     let mut shear_dt_vec = vec![0.0f32; edges.len()];
@@ -94,6 +96,24 @@ pub(crate) fn extract_sgs_edge_features(
         let e_mean_norm = (0.5 * (ei_val + ej_val) / u_sq_scale).clamp(0.0, 1e3);
         let e_diff_norm =
             ((ei_val - ej_val).abs() / (ei_val + ej_val + 1e-6 * u_sq_scale)).clamp(0.0, 1.0);
+        let (wkb_edge_align, wkb_du_align) = if let Some(kw) = valid_k {
+            let k_avg = [
+                0.5 * (kw[u][0] + kw[v][0]),
+                0.5 * (kw[u][1] + kw[v][1]),
+                0.5 * (kw[u][2] + kw[v][2]),
+            ];
+            let (k_hat, k_n) = safe_unit3(k_avg, 1e-12);
+            if k_n > 1e-10 {
+                (
+                    dot3(k_hat, dir).abs().clamp(0.0, 1.0),
+                    dot3(k_hat, du_hat).abs().clamp(0.0, 1.0),
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
         let base = ei * GEODE_SGS_SCALARS;
         feats[base] = log_du;
         feats[base + 1] = sdt.clamp(0.0, 1e3).ln_1p();
@@ -101,6 +121,8 @@ pub(crate) fn extract_sgs_edge_features(
         feats[base + 3] = shear_align;
         feats[base + 4] = e_mean_norm.ln_1p();
         feats[base + 5] = e_diff_norm;
+        feats[base + 6] = wkb_edge_align;
+        feats[base + 7] = wkb_du_align;
     }
     PreparedSgsFeatures {
         feats,
@@ -400,11 +422,12 @@ pub(crate) fn apply_metriplectic_from_raw(
     }
 }
 
-/// CPU entry point for Track 10 Metriplectic SGS closure.
+/// CPU entry point for Track 10 WKB-aligned Metriplectic SGS closure.
 pub(crate) fn apply_metriplectic_sgs_cpu(
     sgs: &GeodeSgsWeights,
     u_bricks: &mut [[f32; 3]],
     edges: &[(u32, u32, [f32; 3], f32)],
+    k_wave: Option<&[[f32; 3]]>,
     voxel_size: f32,
     params: MetriplecticParams,
     mut state: Option<&mut dyn SubgridClosureState>,
@@ -418,7 +441,8 @@ pub(crate) fn apply_metriplectic_sgs_cpu(
             *dst = val.max(0.0);
         }
     }
-    let prep = extract_sgs_edge_features(u_bricks, edges, &e_snapshot, params.dt, voxel_size);
+    let prep =
+        extract_sgs_edge_features(u_bricks, edges, &e_snapshot, k_wave, params.dt, voxel_size);
     let raw = eval_sgs_head_cpu(sgs, &prep.feats, edges.len());
     apply_metriplectic_from_raw(u_bricks, edges, &prep, &raw, params, state)
 }

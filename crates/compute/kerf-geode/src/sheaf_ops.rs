@@ -1,528 +1,329 @@
-//! Parity-graded $O(3)$-invariant Sheaf operators, 17-scalar edge features, 26-scalar node
-//! features, Track 7B 4-channel EdgeMLP (`w_par`, `w_perp`, `w_rot`, `w_prol`), and Track 8
-//! continuous RG gain MLP (`3 -> 8 -> 1`).
+//! Track 11/12/13 Surrogate Sheaf Operator, Residual-Free Feature Extraction, CPU MLP
+//! Evaluation, Stage-1 Momentum/DAT/GRU Head, and Continuous RG Coarse Gain (`geode/model.py`).
 
 use crate::generated::{
     GeodeConfig, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC,
     GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_EDGE_SCALAR_FLUX,
     GEODE_EDGE_TIMOSHENKO_6DOF, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_RIGID_6DOF,
     GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
-    GEODE_NODE_SCALARS, GEODE_RG_GAIN_SCALARS,
+    GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_RG_GAIN_SCALARS,
+    GEODE_SPD_OUT_CHANNELS,
 };
-use crate::math::{
-    dot3, dot6, fiber_parity_group, mat_d_mul_into, mat_d_mul_vec6, mat_d_t_mul_vec6, safe_unit3,
-    safe_unit6, sym_psd_spectral_radius_bound_d,
-};
+use crate::math::{dot3, dot6, mat_d_mul_into, mat_d_mul_vec6, mat_d_t_mul_vec6, safe_unit6};
 use crate::sheaf_rg::AmgLevel;
 use crate::weights::{dense_layer_silu, sigmoid_f32, softplus_f32, GeodeWeights};
 use rayon::prelude::*;
 
-const PAR_MIN: usize = 512;
+const PAR_MIN: usize = 256;
 
-#[inline]
-fn apply_j_vec(j_slab: Option<&[f32]>, ei: usize, d: usize, v: [f32; 6]) -> [f32; 6] {
-    match j_slab {
-        Some(j) => mat_d_mul_vec6(&j[ei * d * d..(ei + 1) * d * d], d, v),
-        None => v,
-    }
-}
-
-#[inline]
-fn apply_jt_vec(j_slab: Option<&[f32]>, ei: usize, d: usize, v: [f32; 6]) -> [f32; 6] {
-    match j_slab {
-        Some(j) => mat_d_t_mul_vec6(&j[ei * d * d..(ei + 1) * d * d], d, v),
-        None => v,
-    }
-}
-
-/// Compute `(edge_k_norm, edge_norm_scale, inv_sqrt_deg)` with Schatten-64 spectral bound $\lambda \le 2$.
-pub(crate) fn compute_sheaf_edge_normalization(
-    level: &AmgLevel,
-    use_true_sheaf: bool,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let n = level.num_nodes;
-    let d = level.dof_dim;
-    let dd = d * d;
-    if level.edges.is_empty() {
-        return (Vec::new(), Vec::new(), vec![1.0; n]);
-    }
-    let mut deg_s = vec![0.0f32; n];
+/// Compute scalar fallback inverse-square-root stiffness degree (`use_true_sheaf = false` ablation).
+pub(crate) fn compute_inv_sqrt_deg(level: &AmgLevel) -> Vec<f32> {
+    let mut deg = vec![0.0f32; level.num_nodes];
     for e in &level.edges {
         let w = e.stiffness.max(1e-12);
-        deg_s[e.src as usize] += w;
-        deg_s[e.dst as usize] += w;
+        deg[e.src as usize] += w;
+        deg[e.dst as usize] += w;
     }
-    let inv_sqrt_deg: Vec<f32> = deg_s
-        .iter()
-        .map(|&ds| if ds > 1e-12 { ds.sqrt().recip() } else { 1.0 })
-        .collect();
-    let edge_norm_scale: Vec<f32> = level
-        .edges
-        .iter()
-        .map(|e| {
-            e.stiffness.max(1e-12) * inv_sqrt_deg[e.src as usize] * inv_sqrt_deg[e.dst as usize]
-        })
-        .collect();
-
-    if !use_true_sheaf {
-        let w: Vec<f32> = level.edges.iter().map(|e| e.stiffness.max(1e-12)).collect();
-        return (w, edge_norm_scale, inv_sqrt_deg);
-    }
-
-    let mut k_deg = vec![0.0f32; n * dd];
-    for (ei, e) in level.edges.iter().enumerate() {
-        let w = e.stiffness.max(1e-12);
-        let add_jtj = |k_deg: &mut [f32], node: usize, j_slab: Option<&[f32]>| {
-            let dst = &mut k_deg[node * dd..(node + 1) * dd];
-            match j_slab {
-                Some(js) => {
-                    let j = &js[ei * dd..(ei + 1) * dd];
-                    for r in 0..d {
-                        for c in 0..d {
-                            let mut acc = 0.0f32;
-                            for k in 0..d {
-                                acc += j[k * d + r] * j[k * d + c];
-                            }
-                            dst[r * d + c] += w * acc;
-                        }
-                    }
-                }
-                None => {
-                    for a in 0..d {
-                        dst[a * d + a] += w;
-                    }
-                }
-            }
-        };
-        add_jtj(&mut k_deg, e.src as usize, level.j_src.as_deref());
-        add_jtj(&mut k_deg, e.dst as usize, level.j_dst.as_deref());
-    }
-
-    let mut rho = vec![1e-12f32; n];
-    let mut tmp = [0.0f32; 36];
-    let mut b_v = [0.0f32; 36];
-    for i in 0..n {
-        let di = level.block(&level.d_inv_sqrt, i);
-        let kd = &k_deg[i * dd..(i + 1) * dd];
-        mat_d_mul_into(kd, di, d, &mut tmp[..dd]);
-        mat_d_mul_into(di, &tmp[..dd], d, &mut b_v[..dd]);
-        rho[i] = sym_psd_spectral_radius_bound_d(&b_v[..dd], d).max(1e-12);
-    }
-    let edge_k_norm: Vec<f32> = level
-        .edges
-        .iter()
-        .map(|e| {
-            let re = rho[e.src as usize].max(rho[e.dst as usize]).max(1e-12);
-            e.stiffness.max(1e-12) / re
-        })
-        .collect();
-    (edge_k_norm, edge_norm_scale, inv_sqrt_deg)
-}
-
-/// 1-hop normalized axial (`par`) and transverse (`perp`) neighbor vector summaries.
-pub(crate) fn anisotropic_neighbor_summary(
-    v: &[[f32; 6]],
-    level: &AmgLevel,
-    edge_k_norm: &[f32],
-    inv_sqrt_deg: &[f32],
-    use_aniso: bool,
-    use_true_sheaf: bool,
-) -> (Vec<[f32; 6]>, Vec<[f32; 6]>) {
-    let n = level.num_nodes;
-    let d = level.dof_dim;
-    if level.edges.is_empty() {
-        return (vec![[0.0; 6]; n], vec![[0.0; 6]; n]);
-    }
-    let u_in: Vec<[f32; 6]> = (0..n)
-        .map(|i| {
-            if use_true_sheaf {
-                mat_d_mul_vec6(level.block(&level.d_inv_sqrt, i), d, v[i])
+    deg.into_iter()
+        .map(|d| {
+            if d > 1e-12 {
+                d.max(1e-12).recip().sqrt()
             } else {
-                let s = inv_sqrt_deg[i];
-                let mut o = [0.0f32; 6];
-                for a in 0..d {
-                    o[a] = v[i][a] * s;
-                }
-                o
+                1.0
             }
         })
-        .collect();
-
-    let mut raw_par = vec![[0.0f32; 6]; n];
-    let mut raw_perp = vec![[0.0f32; 6]; n];
-    for (ei, e) in level.edges.iter().enumerate() {
-        let (su, sv) = (e.src as usize, e.dst as usize);
-        let vi = apply_j_vec(level.j_src.as_deref(), ei, d, u_in[su]);
-        let vj = apply_j_vec(level.j_dst.as_deref(), ei, d, u_in[sv]);
-        let mut diff = [0.0f32; 6];
-        for a in 0..d {
-            diff[a] = vj[a] - vi[a];
-        }
-        let w = if use_true_sheaf {
-            edge_k_norm[ei]
-        } else {
-            e.stiffness.max(1e-12)
-        };
-        let is_spatial = e.edge_kind != GEODE_EDGE_SCALAR_FLUX
-            && e.edge_kind != GEODE_EDGE_FSI_COUPLE
-            && dot3(e.edge_dir, e.edge_dir) > 0.25;
-        let (mut dp, mut dt) = ([0.0f32; 6], [0.0f32; 6]);
-        if use_aniso && is_spatial {
-            let proj = dot3([diff[0], diff[1], diff[2]], e.edge_dir);
-            for a in 0..3 {
-                let p = proj * e.edge_dir[a];
-                dp[a] = w * p;
-                dt[a] = w * (diff[a] - p);
-            }
-            if d > 3 {
-                for a in 3..d {
-                    dt[a] = w * diff[a];
-                }
-            }
-        } else {
-            for a in 0..d {
-                dp[a] = w * diff[a];
-            }
-        }
-        let ps = apply_jt_vec(level.j_src.as_deref(), ei, d, dp);
-        let pd = apply_jt_vec(level.j_dst.as_deref(), ei, d, dp);
-        let ts = apply_jt_vec(level.j_src.as_deref(), ei, d, dt);
-        let td = apply_jt_vec(level.j_dst.as_deref(), ei, d, dt);
-        for a in 0..d {
-            raw_par[su][a] += ps[a];
-            raw_par[sv][a] -= pd[a];
-            raw_perp[su][a] += ts[a];
-            raw_perp[sv][a] -= td[a];
-        }
-    }
-
-    let mut out_par = vec![[0.0f32; 6]; n];
-    let mut out_perp = vec![[0.0f32; 6]; n];
-    for i in 0..n {
-        if use_true_sheaf {
-            let di = level.block(&level.d_inv_sqrt, i);
-            out_par[i] = mat_d_mul_vec6(di, d, raw_par[i]);
-            out_perp[i] = mat_d_mul_vec6(di, d, raw_perp[i]);
-        } else {
-            let s = inv_sqrt_deg[i];
-            for a in 0..d {
-                out_par[i][a] = raw_par[i][a] * s;
-                out_perp[i][a] = raw_perp[i][a] * s;
-            }
-        }
-    }
-    (out_par, out_perp)
+        .collect()
 }
 
-/// Edge weights passed into [`apply_symmetric_sheaf_filter`].
-pub(crate) struct SheafFilterWeights<'a> {
+pub(crate) struct SurrogateOpWeights<'a> {
     pub w_par: &'a [f32],
     pub w_perp: &'a [f32],
     pub w_rot: &'a [f32],
-    pub edge_k_norm: &'a [f32],
     pub inv_sqrt_deg: &'a [f32],
     pub use_aniso: bool,
     pub use_true_sheaf: bool,
+    pub include_mass: bool,
 }
 
-/// Exact symmetric normalized Cellular Sheaf smoother $S_l = P_{\text{act}} - \hat{L}_F$ with
-/// Track 7B independent `(w_par, w_perp, w_rot)` channels.
-pub(crate) fn apply_symmetric_sheaf_filter(
+#[inline]
+fn apply_edge_metric(
+    y: [f32; 6],
+    d: usize,
+    e_hat: [f32; 3],
+    is_spatial: bool,
+    use_aniso: bool,
+    w: [f32; 3],
+) -> [f32; 6] {
+    let [wp, wt, wr] = w;
+    let mut my = [0.0f32; 6];
+    if use_aniso && is_spatial {
+        let par = y[0] * e_hat[0] + y[1] * e_hat[1] + y[2] * e_hat[2];
+        for a in 0..3 {
+            let y_par = par * e_hat[a];
+            let y_perp = y[a] - y_par;
+            my[a] = wp * y_par + wt * y_perp;
+        }
+    } else {
+        for a in 0..3 {
+            my[a] = wp * y[a];
+        }
+    }
+    if d == 6 {
+        for a in 3..6 {
+            my[a] = wr * y[a];
+        }
+    }
+    my
+}
+
+/// Apply exact symmetric normalized surrogate sheaf operator $\hat{A}_l(\theta)$ (or
+/// $\hat{L}_l(\theta)$ when `include_mass == false`), mirroring `_apply_surrogate_sheaf_op`.
+///
+/// With Track 11 Anderson–Duffin edge tensors $\hat{W}_e^{1/2}$:
+/// $$\hat{L}_l(\theta) = D_l^{+1/2} \delta^\top \hat{W}^{1/2} M_e(\theta) \hat{W}^{1/2} \delta D_l^{+1/2},$$
+/// guaranteeing $0 \le \hat{A}_l(\theta) \le 2 P_{\text{active}}$ unconditionally for all $w_* \in [0, 1]$.
+pub(crate) fn apply_surrogate_sheaf_op(
     v: &[[f32; 6]],
     level: &AmgLevel,
-    w: &SheafFilterWeights<'_>,
+    w: &SurrogateOpWeights<'_>,
 ) -> Vec<[f32; 6]> {
     let n = level.num_nodes;
     let d = level.dof_dim;
-    let v_free: Vec<[f32; 6]> = (0..n)
-        .map(|i| {
-            if !level.free_mask[i] {
-                [0.0; 6]
-            } else {
-                mat_d_mul_vec6(level.block(&level.p_active, i), d, v[i])
-            }
-        })
-        .collect();
+    let dd = d * d;
+    let mut v_act = vec![[0.0f32; 6]; n];
+    let mut out = vec![[0.0f32; 6]; n];
+    for i in 0..n {
+        if !level.free_mask[i] {
+            continue;
+        }
+        v_act[i] = mat_d_mul_vec6(level.block(&level.p_active, i), d, v[i]);
+        if w.include_mass {
+            out[i] = mat_d_mul_vec6(level.block(&level.m_tilde, i), d, v_act[i]);
+        }
+    }
     if level.edges.is_empty() {
-        return v_free;
+        return out;
     }
 
-    let u_in: Vec<[f32; 6]> = (0..n)
-        .map(|i| {
-            if w.use_true_sheaf {
-                mat_d_mul_vec6(level.block(&level.d_inv_sqrt, i), d, v_free[i])
-            } else {
-                let s = w.inv_sqrt_deg[i];
-                let mut o = [0.0f32; 6];
-                for a in 0..d {
-                    o[a] = v_free[i][a] * s;
-                }
-                o
-            }
-        })
-        .collect();
+    let use_j = w.use_true_sheaf && level.j_src.is_some() && level.j_dst.is_some();
+    let use_sheaf_path = w.use_true_sheaf && level.edge_w_sqrt_hat.len() == level.edges.len() * dd;
 
-    let mut lap_raw = vec![[0.0f32; 6]; n];
-    for (ei, e) in level.edges.iter().enumerate() {
-        let (su, sv) = (e.src as usize, e.dst as usize);
-        let vi = apply_j_vec(level.j_src.as_deref(), ei, d, u_in[su]);
-        let vj = apply_j_vec(level.j_dst.as_deref(), ei, d, u_in[sv]);
-        let mut bv = [0.0f32; 6];
-        for a in 0..d {
-            bv[a] = vi[a] - vj[a];
-        }
-        let is_spatial = e.edge_kind != GEODE_EDGE_SCALAR_FLUX
-            && e.edge_kind != GEODE_EDGE_FSI_COUPLE
-            && dot3(e.edge_dir, e.edge_dir) > 0.25;
-        let wp = w.w_par[ei];
-        let wt = w.w_perp[ei];
-        let wr = w.w_rot[ei];
-        let mut mb = [0.0f32; 6];
-        if w.use_aniso && is_spatial {
-            let proj = dot3([bv[0], bv[1], bv[2]], e.edge_dir);
-            for a in 0..3 {
-                let bp = proj * e.edge_dir[a];
-                mb[a] = wp * bp + wt * (bv[a] - bp);
-            }
-            if d > 3 {
-                for a in 3..d {
-                    mb[a] = wr * bv[a];
-                }
-            }
-        } else {
-            for a in 0..3.min(d) {
-                mb[a] = wp * bv[a];
-            }
-            if d > 3 {
-                for a in 3..d {
-                    mb[a] = wr * bv[a];
-                }
-            }
-        }
-        let k_scale = if w.use_true_sheaf {
-            w.edge_k_norm[ei]
-        } else {
-            e.stiffness.max(1e-12)
-        };
-        for x in mb.iter_mut().take(d) {
-            *x *= k_scale;
-        }
-        let ls = apply_jt_vec(level.j_src.as_deref(), ei, d, mb);
-        let ld = apply_jt_vec(level.j_dst.as_deref(), ei, d, mb);
-        for a in 0..d {
-            lap_raw[su][a] += ls[a];
-            lap_raw[sv][a] -= ld[a];
-        }
-    }
-
-    (0..n)
-        .map(|i| {
-            if !level.free_mask[i] {
-                return [0.0; 6];
-            }
-            let lap = if w.use_true_sheaf {
-                mat_d_mul_vec6(level.block(&level.d_inv_sqrt, i), d, lap_raw[i])
+    if use_sheaf_path {
+        let u_phys: Vec<[f32; 6]> = (0..n)
+            .map(|i| mat_d_mul_vec6(level.block(&level.d_inv_sqrt, i), d, v_act[i]))
+            .collect();
+        let mut lap_raw = vec![[0.0f32; 6]; n];
+        for (ei, e) in level.edges.iter().enumerate() {
+            let (u, v_i) = (e.src as usize, e.dst as usize);
+            let (su, sv) = if use_j {
+                let js = &level.j_src.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
+                let jd = &level.j_dst.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
+                (
+                    mat_d_mul_vec6(js, d, u_phys[u]),
+                    mat_d_mul_vec6(jd, d, u_phys[v_i]),
+                )
             } else {
-                let s = w.inv_sqrt_deg[i];
-                let mut o = [0.0f32; 6];
-                for a in 0..d {
-                    o[a] = lap_raw[i][a] * s;
-                }
-                o
+                (u_phys[u], u_phys[v_i])
             };
-            let mut diff = [0.0f32; 6];
+            let mut b_v = [0.0f32; 6];
             for a in 0..d {
-                diff[a] = v_free[i][a] - lap[a];
+                b_v[a] = su[a] - sv[a];
             }
-            mat_d_mul_vec6(level.block(&level.p_active, i), d, diff)
-        })
-        .collect()
+            let w_sh = &level.edge_w_sqrt_hat[ei * dd..(ei + 1) * dd];
+            let y_e = mat_d_mul_vec6(w_sh, d, b_v);
+            let is_spatial = e.edge_kind != GEODE_EDGE_SCALAR_FLUX
+                && e.edge_kind != GEODE_EDGE_FSI_COUPLE
+                && dot3(e.edge_dir, e.edge_dir) > 0.25;
+            let my_e = apply_edge_metric(
+                y_e,
+                d,
+                e.edge_dir,
+                is_spatial,
+                w.use_aniso,
+                [w.w_par[ei], w.w_perp[ei], w.w_rot[ei]],
+            );
+            let z_e = mat_d_mul_vec6(w_sh, d, my_e);
+            if use_j {
+                let js = &level.j_src.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
+                let jd = &level.j_dst.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
+                let cu = mat_d_t_mul_vec6(js, d, z_e);
+                let cv = mat_d_t_mul_vec6(jd, d, z_e);
+                for a in 0..d {
+                    lap_raw[u][a] += cu[a];
+                    lap_raw[v_i][a] -= cv[a];
+                }
+            } else {
+                for a in 0..d {
+                    lap_raw[u][a] += z_e[a];
+                    lap_raw[v_i][a] -= z_e[a];
+                }
+            }
+        }
+        for i in 0..n {
+            if !level.free_mask[i] {
+                out[i] = [0.0; 6];
+                continue;
+            }
+            let lap_i = mat_d_mul_vec6(level.block(&level.d_inv_sqrt, i), d, lap_raw[i]);
+            let mut sum = [0.0f32; 6];
+            for a in 0..d {
+                sum[a] = out[i][a] + lap_i[a];
+            }
+            out[i] = mat_d_mul_vec6(level.block(&level.p_active, i), d, sum);
+        }
+    } else {
+        // Track 2 ablation: normalized graph Laplacian scaled by 0.5 so M_tilde + 0.5 L_norm <= 2 P_active.
+        let v_sc: Vec<[f32; 6]> = (0..n)
+            .map(|i| {
+                let s = w.inv_sqrt_deg[i];
+                [
+                    v_act[i][0] * s,
+                    v_act[i][1] * s,
+                    v_act[i][2] * s,
+                    v_act[i][3] * s,
+                    v_act[i][4] * s,
+                    v_act[i][5] * s,
+                ]
+            })
+            .collect();
+        let mut lap_raw = vec![[0.0f32; 6]; n];
+        for (ei, e) in level.edges.iter().enumerate() {
+            let (u, v_i) = (e.src as usize, e.dst as usize);
+            let mut b_v = [0.0f32; 6];
+            for a in 0..d {
+                b_v[a] = v_sc[u][a] - v_sc[v_i][a];
+            }
+            let is_spatial = e.edge_kind != GEODE_EDGE_SCALAR_FLUX
+                && e.edge_kind != GEODE_EDGE_FSI_COUPLE
+                && dot3(e.edge_dir, e.edge_dir) > 0.25;
+            let my_e = apply_edge_metric(
+                b_v,
+                d,
+                e.edge_dir,
+                is_spatial,
+                w.use_aniso,
+                [w.w_par[ei], w.w_perp[ei], w.w_rot[ei]],
+            );
+            let scale = 0.5 * e.stiffness.max(1e-12);
+            for a in 0..d {
+                let c = scale * my_e[a];
+                lap_raw[u][a] += c;
+                lap_raw[v_i][a] -= c;
+            }
+        }
+        for i in 0..n {
+            if !level.free_mask[i] {
+                out[i] = [0.0; 6];
+                continue;
+            }
+            let s = w.inv_sqrt_deg[i];
+            let mut sum = [0.0f32; 6];
+            for a in 0..d {
+                sum[a] = out[i][a] + lap_raw[i][a] * s;
+            }
+            out[i] = mat_d_mul_vec6(level.block(&level.p_active, i), d, sum);
+        }
+    }
+    out
 }
 
-/// Apply node-local parity-graded rank-4 SPD metric on 3-DOF or 6-DOF stalks.
-pub(crate) fn apply_local_spd(
-    v: &[[f32; 6]],
-    level: &AmgLevel,
-    c0_pol: &[f32],
-    c0_rot: &[f32],
-    c_rank: &[[f32; 4]],
-    u_basis: &[[[f32; 6]; 4]],
-    rank_scale: f32,
-) -> Vec<[f32; 6]> {
+/// Compute active block `P_active * D * P_active` trace for each node.
+fn active_block_traces(level: &AmgLevel, slab: &[f32]) -> Vec<f32> {
     let d = level.dof_dim;
+    let dd = d * d;
+    let mut tmp = [0.0f32; 36];
+    let mut d_act = [0.0f32; 36];
     (0..level.num_nodes)
         .map(|i| {
-            if !level.free_mask[i] {
-                return [0.0; 6];
+            let pa = level.block(&level.p_active, i);
+            let db = level.block(slab, i);
+            mat_d_mul_into(db, pa, d, &mut tmp[..dd]);
+            mat_d_mul_into(pa, &tmp[..dd], d, &mut d_act[..dd]);
+            let mut tr = 0.0f32;
+            for a in 0..d {
+                tr += d_act[a * d + a];
             }
-            let vi = v[i];
-            let mut out = [0.0f32; 6];
-            for a in 0..3.min(d) {
-                out[a] = c0_pol[i] * vi[a];
-            }
-            if d == 6 {
-                for a in 3..6 {
-                    out[a] = c0_rot[i] * vi[a];
-                }
-            }
-            if rank_scale > 0.0 {
-                for k in 0..4 {
-                    let ck = rank_scale * c_rank[i][k];
-                    if ck > 0.0 {
-                        let uk = u_basis[i][k];
-                        let dot = if d == 6 {
-                            dot6(uk, vi)
-                        } else {
-                            uk[0] * vi[0] + uk[1] * vi[1] + uk[2] * vi[2]
-                        };
-                        let w = ck * dot;
-                        for a in 0..d {
-                            out[a] += w * uk[a];
-                        }
-                    }
-                }
-            }
-            mat_d_mul_vec6(level.block(&level.p_active, i), d, out)
+            tr.max(1e-30)
         })
         .collect()
 }
 
-/// Extract exact 17-scalar GEODE 3.0 parity-graded edge features (matching `geode/model.py:846`).
-pub(crate) fn extract_edge_features_17(
-    level: &AmgLevel,
-    g_tilde: &[[f32; 6]],
-    edge_norm_scale: &[f32],
-    s_rob: f32,
-    lvl_frac: f32,
-) -> Vec<f32> {
-    let ne = level.edges.len();
-    let d = level.dof_dim;
-    let eps_u = 1e-10 * s_rob;
-    let eps_l = 1e-12 * s_rob;
-    let mut feats = vec![0.0f32; ne * GEODE_EDGE_SCALARS];
-    let fill = |ei: usize, dst: &mut [f32]| {
-        let e = level.edges[ei];
-        let (su, sv) = (e.src as usize, e.dst as usize);
-        let (gi, gj) = (g_tilde[su], g_tilde[sv]);
-        let (gi_hat, gi_n) = if d == 6 {
-            safe_unit6(gi, eps_u)
-        } else {
-            let (u, n) = safe_unit3([gi[0], gi[1], gi[2]], eps_u);
-            ([u[0], u[1], u[2], 0.0, 0.0, 0.0], n)
-        };
-        let (gj_hat, gj_n) = if d == 6 {
-            safe_unit6(gj, eps_u)
-        } else {
-            let (u, n) = safe_unit3([gj[0], gj[1], gj[2]], eps_u);
-            ([u[0], u[1], u[2], 0.0, 0.0, 0.0], n)
-        };
-        let li = ((gi_n + eps_l) / s_rob).ln().clamp(-10.0, 10.0);
-        let lj = ((gj_n + eps_l) / s_rob).ln().clamp(-10.0, 10.0);
-
-        let p_src = fiber_parity_group(level.fiber_kind[su]);
-        let p_dst = fiber_parity_group(level.fiber_kind[sv]);
-        let same_p = p_src == p_dst;
-        let either_sc = p_src == 0 || p_dst == 0;
-        let raw_cos = dot6(gi_hat, gj_hat).clamp(-1.0, 1.0);
-        let cos_g = if d == 6 {
-            if either_sc && !same_p {
-                0.0
-            } else {
-                raw_cos
-            }
-        } else if same_p {
-            raw_cos
-        } else if either_sc {
-            0.0
-        } else {
-            raw_cos.abs()
-        };
-
+/// Track 11/13 strictly residual-free 15-scalar symmetric $O(3)$-invariant edge features
+/// (`GEODE_EDGE_SCALARS = 15`), mirroring `GeodeSolver._extract_level_edge_weights`.
+pub(crate) fn extract_edge_features_15(level: &AmgLevel, lvl_frac: f32) -> Vec<f32> {
+    let n_edges = level.edges.len();
+    if n_edges == 0 {
+        return Vec::new();
+    }
+    let tr_d = active_block_traces(level, &level.d_phys);
+    let mut out = vec![0.0f32; n_edges * GEODE_EDGE_SCALARS];
+    for (ei, e) in level.edges.iter().enumerate() {
+        let (u, v) = (e.src as usize, e.dst as usize);
+        let k_norm_f = level.edge_k_norm[ei].clamp(0.0, 2.0);
+        let k_eff_f = level.edge_k_eff_ratio[ei].clamp(0.0, 1.0);
+        let log_d_contrast = (tr_d[u] / tr_d[v]).ln().abs().clamp(0.0, 14.0) / 14.0;
+        let l2 = e.rest_len.max(1e-4).powi(2);
+        let rot_ratio_raw =
+            (e.stiffness_rot.max(0.0) / (e.stiffness.max(1e-12) * l2)).clamp(0.0, 1e3);
+        let rot_stiff_feat = rot_ratio_raw.ln_1p() / 7.0;
         let ek = e.edge_kind;
-        let is_sc_flux = ek == GEODE_EDGE_SCALAR_FLUX;
-        let is_fsi = ek == GEODE_EDGE_FSI_COUPLE;
-        let align_axis = if is_sc_flux {
-            0.0
-        } else if is_fsi {
-            let g_pol = if p_src == 0 {
-                [gj[0], gj[1], gj[2]]
-            } else {
-                [gi[0], gi[1], gi[2]]
-            };
-            let (gh, _) = safe_unit3(g_pol, eps_u);
-            dot3(gh, e.edge_dir).abs().clamp(0.0, 1.0)
-        } else {
-            let dp = [gj[0] - gi[0], gj[1] - gi[1], gj[2] - gi[2]];
-            let (dh, _) = safe_unit3(dp, eps_u);
-            dot3(dh, e.edge_dir).abs().clamp(0.0, 1.0)
-        };
 
-        let rot_stiff_feat = if e.stiffness_rot > 0.0 {
-            let rl = e.rest_len.max(1e-4);
-            let ratio = (e.stiffness_rot / (e.stiffness.max(1e-12) * rl * rl)).clamp(0.0, 1e3);
-            ratio.ln_1p() / 7.0
-        } else {
-            0.0
-        };
-
-        dst[0] = edge_norm_scale[ei].clamp(0.0, 2.0);
-        dst[1] = e.strain.clamp(-5.0, 5.0);
-        dst[2] = cos_g;
-        dst[3] = align_axis;
-        dst[4] = 0.5 * (li + lj);
-        dst[5] = (li - lj).abs();
-        dst[6] = lvl_frac;
-        dst[7] = e.iso_ratio.clamp(0.0, 1.0);
+        let dst = &mut out[ei * GEODE_EDGE_SCALARS..(ei + 1) * GEODE_EDGE_SCALARS];
+        dst[0] = k_norm_f;
+        dst[1] = k_eff_f;
+        dst[2] = e.strain.clamp(-5.0, 5.0);
+        dst[3] = log_d_contrast;
+        dst[4] = lvl_frac;
+        dst[5] = e.iso_ratio.clamp(0.0, 1.0);
+        dst[6] = rot_stiff_feat;
+        dst[7] = e.edge_aniso.clamp(0.0, 1.0);
         dst[8] = if ek == GEODE_EDGE_ELASTIC { 1.0 } else { 0.0 };
         dst[9] = if ek == GEODE_EDGE_BENDING { 1.0 } else { 0.0 };
         dst[10] = if ek == GEODE_EDGE_CONTACT { 1.0 } else { 0.0 };
         dst[11] = if ek == GEODE_EDGE_COUPLING { 1.0 } else { 0.0 };
-        dst[12] = if is_sc_flux { 1.0 } else { 0.0 };
-        dst[13] = if is_fsi { 1.0 } else { 0.0 };
+        dst[12] = if ek == GEODE_EDGE_SCALAR_FLUX {
+            1.0
+        } else {
+            0.0
+        };
+        dst[13] = if ek == GEODE_EDGE_FSI_COUPLE {
+            1.0
+        } else {
+            0.0
+        };
         dst[14] = if ek == GEODE_EDGE_TIMOSHENKO_6DOF {
             1.0
         } else {
             0.0
         };
-        dst[15] = rot_stiff_feat;
-        dst[16] = e.edge_aniso.clamp(0.0, 1.0);
-    };
-    if ne >= PAR_MIN {
-        feats
-            .par_chunks_exact_mut(GEODE_EDGE_SCALARS)
-            .enumerate()
-            .for_each(|(ei, dst)| fill(ei, dst));
-    } else {
-        for (ei, dst) in feats
-            .as_chunks_mut::<GEODE_EDGE_SCALARS>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            fill(ei, dst);
-        }
     }
-    feats
+    out
 }
 
-/// Evaluate GEODE 3.0 4-channel EdgeMLP on CPU returning `(w_par, w_perp, w_rot, w_prol)`.
+/// Evaluate GEODE 4.0 4-channel EdgeMLP (`15 -> H_e -> H_e -> 4`) on CPU.
 pub(crate) fn eval_edge_mlp_cpu(
     w: &GeodeWeights,
-    edge_feats: &[f32],
+    feats: &[f32],
     num_edges: usize,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let he = w.cfg.hidden_edge;
-    let gain = w.cfg.edge_gain_max;
+    let gain = if w.cfg.use_multiplicative_vcycle {
+        1.0
+    } else {
+        w.cfg.edge_gain_max
+    };
     let pgain = w.cfg.prol_gain_max;
-    let use_w_rot = w.cfg.use_anisotropic_rot_weight;
-    let use_prol = w.cfg.use_smoothed_prolongation;
+    let use_aniso = w.cfg.use_anisotropic_edge;
+    let use_rot = w.cfg.use_anisotropic_rot_weight;
+    let use_prol = w.cfg.use_smoothed_prolongation && pgain > 0.0;
+
     let eval_one = |e: usize| -> [f32; 4] {
         let mut h1 = vec![0.0f32; he];
         let mut h2 = vec![0.0f32; he];
         let mut raw = [0.0f32; GEODE_EDGE_OUT_CHANNELS];
-        let f_sl = &edge_feats[e * GEODE_EDGE_SCALARS..(e + 1) * GEODE_EDGE_SCALARS];
+        let f_in = &feats[e * GEODE_EDGE_SCALARS..(e + 1) * GEODE_EDGE_SCALARS];
         dense_layer_silu(
-            f_sl,
+            f_in,
             &w.edge_w0,
             &w.edge_b0,
             GEODE_EDGE_SCALARS,
@@ -541,31 +342,34 @@ pub(crate) fn eval_edge_mlp_cpu(
             &mut raw,
         );
         let wp = gain * sigmoid_f32(raw[0]);
-        let wt = gain * sigmoid_f32(raw[1]);
-        let wr = if use_w_rot {
+        let wt = if use_aniso {
+            gain * sigmoid_f32(raw[1])
+        } else {
+            wp
+        };
+        let wr = if use_rot {
             gain * sigmoid_f32(raw[2])
         } else {
             wt
         };
-        let wpr = if use_prol && pgain > 0.0 {
+        let wpr = if use_prol {
             pgain * sigmoid_f32(raw[3])
         } else {
             0.0
         };
         [wp, wt, wr, wpr]
     };
-    let all: Vec<[f32; 4]> = if num_edges >= PAR_MIN {
+
+    let rows: Vec<[f32; 4]> = if num_edges >= PAR_MIN {
         (0..num_edges).into_par_iter().map(eval_one).collect()
     } else {
         (0..num_edges).map(eval_one).collect()
     };
-    let (mut w_par, mut w_perp, mut w_rot, mut w_prol) = (
-        Vec::with_capacity(num_edges),
-        Vec::with_capacity(num_edges),
-        Vec::with_capacity(num_edges),
-        Vec::with_capacity(num_edges),
-    );
-    for r in all {
+    let mut w_par = Vec::with_capacity(num_edges);
+    let mut w_perp = Vec::with_capacity(num_edges);
+    let mut w_rot = Vec::with_capacity(num_edges);
+    let mut w_prol = Vec::with_capacity(num_edges);
+    for r in rows {
         w_par.push(r[0]);
         w_perp.push(r[1]);
         w_rot.push(r[2]);
@@ -574,218 +378,361 @@ pub(crate) fn eval_edge_mlp_cpu(
     (w_par, w_perp, w_rot, w_prol)
 }
 
-/// Per-level history vectors handed to [`extract_node_inputs_26`].
-pub(crate) struct LevelNodeSignals<'a> {
+/// Track 12/13 strictly residual-free 15-scalar multiscale node features (`GEODE_NODE_SCALARS = 15`),
+/// mirroring `GeodeSolver._build_level_cache`.
+pub(crate) fn extract_node_features_15(
+    level: &AmgLevel,
+    lvl_frac: f32,
+    n_level0: usize,
+) -> Vec<f32> {
+    let n = level.num_nodes;
+    let d = level.dof_dim;
+    let dd = d * d;
+
+    let mut deg_cnt = vec![0.0f32; n];
+    let mut mean_k_norm = vec![0.0f32; n];
+    let mut mean_k_eff = vec![0.0f32; n];
+    let mut free_nbr_cnt = vec![0.0f32; n];
+    let has_edges = !level.edges.is_empty();
+    for (ei, e) in level.edges.iter().enumerate() {
+        let (u, v) = (e.src as usize, e.dst as usize);
+        deg_cnt[u] += 1.0;
+        deg_cnt[v] += 1.0;
+        mean_k_norm[u] += level.edge_k_norm[ei];
+        mean_k_norm[v] += level.edge_k_norm[ei];
+        mean_k_eff[u] += level.edge_k_eff_ratio[ei];
+        mean_k_eff[v] += level.edge_k_eff_ratio[ei];
+        if level.free_mask[v] {
+            free_nbr_cnt[u] += 1.0;
+        }
+        if level.free_mask[u] {
+            free_nbr_cnt[v] += 1.0;
+        }
+    }
+
+    let tr_sum = active_block_traces(level, &level.d_sum);
+    let rg_scale_val = ((n_level0 as f32 / n.max(1) as f32).max(1.0)).ln() / 10.0;
+
+    let mut out = vec![0.0f32; n * GEODE_NODE_SCALARS];
+    let mut tmp = [0.0f32; 36];
+    let mut d_act = [0.0f32; 36];
+    for i in 0..n {
+        let pa = level.block(&level.p_active, i);
+        let dp = level.block(&level.d_phys, i);
+        let di = level.block(&level.d_inv_sqrt, i);
+        mat_d_mul_into(dp, pa, d, &mut tmp[..dd]);
+        mat_d_mul_into(pa, &tmp[..dd], d, &mut d_act[..dd]);
+
+        let mut d_act_dim = 0.0f32;
+        let mut d_trace = 0.0f32;
+        for a in 0..d {
+            d_act_dim += pa[a * d + a];
+            d_trace += d_act[a * d + a];
+        }
+        let d_act_dim = d_act_dim.max(1.0);
+        let d_trace = d_trace.max(1e-30);
+        // Symmetric D_inv_sqrt => tr(D_inv_sqrt^2) = ||D_inv_sqrt||_F^2.
+        let d_pinv_trace = di
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .max(0.0) as f32;
+        let d_frob = d_act[..dd]
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .max(1e-60)
+            .sqrt() as f32;
+        let aniso = ((d_frob / d_trace) * d_act_dim.sqrt() - 1.0).clamp(0.0, 2.5);
+        let cond_proxy = (d_trace * d_pinv_trace / (d_act_dim * d_act_dim)).max(1.0);
+        let log_cond_d = cond_proxy.ln().clamp(0.0, 14.0) / 14.0;
+
+        let deg_safe = deg_cnt[i].max(1.0);
+        let (mk_norm, mk_eff, free_frac) = if has_edges {
+            (
+                (mean_k_norm[i] / deg_safe).clamp(0.0, 2.0),
+                (mean_k_eff[i] / deg_safe).clamp(0.0, 1.0),
+                (free_nbr_cnt[i] / deg_safe).clamp(0.0, 1.0),
+            )
+        } else {
+            (0.0, 0.0, 1.0)
+        };
+        let log_deg = deg_cnt[i].ln_1p().clamp(0.0, 6.0) / 3.0;
+        let gal_amp = ((tr_sum[i] / d_trace).clamp(1.0, 1e6)).ln() / 10.0;
+        let rot_energy_frac = if d == 6 {
+            ((d_act[3 * 6 + 3] + d_act[4 * 6 + 4] + d_act[5 * 6 + 5]).max(0.0) / d_trace)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let fk = level.fiber_kind[i];
+        let is_rigid_lin = if fk == GEODE_FIBER_RIGID_LINEAR {
+            1.0
+        } else {
+            0.0
+        };
+        let is_rigid_ang = if fk == GEODE_FIBER_RIGID_ANGULAR {
+            1.0
+        } else {
+            0.0
+        };
+        let is_rod_frame = if fk == GEODE_FIBER_COSSERAT_ROD {
+            1.0
+        } else {
+            0.0
+        };
+        let is_scalar = if fk == GEODE_FIBER_SCALAR_FIELD {
+            1.0
+        } else {
+            0.0
+        };
+        let is_rigid_6dof = if fk == GEODE_FIBER_RIGID_6DOF {
+            1.0
+        } else {
+            0.0
+        };
+
+        let dst = &mut out[i * GEODE_NODE_SCALARS..(i + 1) * GEODE_NODE_SCALARS];
+        dst[0] = level.stiff_ratio[i].clamp(0.0, 1.0);
+        dst[1] = aniso;
+        dst[2] = log_cond_d;
+        dst[3] = mk_norm;
+        dst[4] = mk_eff;
+        dst[5] = log_deg;
+        dst[6] = gal_amp;
+        dst[7] = lvl_frac;
+        dst[8] = rg_scale_val;
+        dst[9] = rot_energy_frac;
+        dst[10] = is_rigid_lin + 0.5 * is_rod_frame;
+        dst[11] = is_rigid_ang;
+        dst[12] = is_scalar;
+        dst[13] = is_rigid_6dof;
+        dst[14] = free_frac;
+    }
+    out
+}
+
+/// Evaluate Track 13 residual-free NodeMLP + SPD Head (`15 -> H_n -> H_n -> 5`) on CPU.
+pub(crate) fn eval_spd_heads_cpu(
+    w: &GeodeWeights,
+    node_feats: &[f32],
+    num_nodes: usize,
+) -> Vec<f32> {
+    let hn = w.cfg.hidden_node;
+    let mut out = vec![0.0f32; num_nodes * GEODE_SPD_OUT_CHANNELS];
+    let eval_row = |v: usize, dst: &mut [f32]| {
+        let mut h1 = vec![0.0f32; hn];
+        let mut h2 = vec![0.0f32; hn];
+        let x = &node_feats[v * GEODE_NODE_SCALARS..(v + 1) * GEODE_NODE_SCALARS];
+        dense_layer_silu(
+            x,
+            &w.node_w0,
+            &w.node_b0,
+            GEODE_NODE_SCALARS,
+            hn,
+            true,
+            &mut h1,
+        );
+        dense_layer_silu(&h1, &w.node_w1, &w.node_b1, hn, hn, true, &mut h2);
+        dense_layer_silu(
+            &h2,
+            &w.spd_w,
+            &w.spd_b,
+            hn,
+            GEODE_SPD_OUT_CHANNELS,
+            false,
+            dst,
+        );
+    };
+    if num_nodes >= PAR_MIN {
+        out.par_chunks_exact_mut(GEODE_SPD_OUT_CHANNELS)
+            .enumerate()
+            .for_each(|(v, dst)| eval_row(v, dst));
+    } else {
+        for (v, dst) in out
+            .as_chunks_mut::<GEODE_SPD_OUT_CHANNELS>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            eval_row(v, dst);
+        }
+    }
+    out
+}
+
+pub(crate) struct Stage1MomSignals<'a> {
     pub g_tilde: &'a [[f32; 6]],
+    pub p_g: &'a [[f32; 6]],
     pub s1_tilde: &'a [[f32; 6]],
     pub s2_tilde: &'a [[f32; 6]],
     pub y_tilde: &'a [[f32; 6]],
     pub rt_tilde: &'a [[f32; 6]],
     pub tr_ratio: &'a [f32],
-    pub g_nbr_par: &'a [[f32; 6]],
-    pub g_nbr_perp: &'a [[f32; 6]],
     pub mem_prev: Option<&'a [f32]>,
     pub s_rob: f32,
     pub iteration: usize,
-    pub lvl_frac: f32,
-    pub n_level0: usize,
 }
 
-pub(crate) struct ExtractedNodeData {
+pub(crate) struct ExtractedMomInputs {
     pub inputs: Vec<f32>,
-    pub u_basis: Vec<[[f32; 6]; 4]>,
-    pub has_trunc: Vec<f32>,
     pub g_hats: Vec<[f32; 6]>,
+    pub has_trunc: Vec<f32>,
 }
 
-/// Extract exact 26-scalar (+ `mem_dim`) GEODE 3.0 node inputs, rank-4 unit basis, and truncation flags.
-pub(crate) fn extract_node_inputs_26(
-    level: &AmgLevel,
+/// Extract Stage-1 Level-0 `(18 + mem_dim)` $O(3)$-invariant momentum/DAT/GRU inputs,
+/// mirroring `GeodeSolver._compute_stage1_momentum`.
+pub(crate) fn extract_mom_inputs_18(
+    lvl0: &AmgLevel,
     cfg: &GeodeConfig,
-    sig: &LevelNodeSignals<'_>,
-) -> ExtractedNodeData {
-    let n = level.num_nodes;
-    let d = level.dof_dim;
-    let dm = cfg.effective_mem_dim();
-    let in_dim = GEODE_NODE_SCALARS + dm;
+    dm: usize,
+    sig: &Stage1MomSignals<'_>,
+) -> ExtractedMomInputs {
+    let n0 = lvl0.num_nodes;
+    let d0 = lvl0.dof_dim;
+    let in_dim = GEODE_MOM_SCALARS + dm;
+    let mut inputs = vec![0.0f32; n0 * in_dim];
+    let mut g_hats = vec![[0.0f32; 6]; n0];
+    let mut has_trunc = vec![0.0f32; n0];
+
     let eps_s = 1e-12 * sig.s_rob;
     let eps_u = 1e-10 * sig.s_rob;
+    let ss_floor = (1e-5 * sig.s_rob) * (1e-5 * sig.s_rob);
     let iter_decay = 1.0 / (1.0 + 0.5 * sig.iteration as f32);
-    let rg_scale = ((sig.n_level0 as f32 / n.max(1) as f32).max(1.0)).ln() / 10.0;
-    let sqrt_d = (d as f32).sqrt();
+    let valid_mem = sig.mem_prev.filter(|m| dm > 0 && m.len() == n0 * dm);
 
-    let mut inputs = vec![0.0f32; n * in_dim];
-    let mut u_basis = vec![[[0.0f32; 6]; 4]; n];
-    let mut has_trunc = vec![0.0f32; n];
-    let mut g_hats = vec![[0.0f32; 6]; n];
-
-    let unit_d = |v: [f32; 6]| -> ([f32; 6], f32) {
-        if d == 6 {
-            safe_unit6(v, eps_u)
-        } else {
-            let (u, nm) = safe_unit3([v[0], v[1], v[2]], eps_u);
-            ([u[0], u[1], u[2], 0.0, 0.0, 0.0], nm)
-        }
-    };
-
-    for i in 0..n {
-        let ht = if sig.tr_ratio[i] > 1e-4 { 1.0f32 } else { 0.0 };
+    for i in 0..n0 {
+        let tr = sig.tr_ratio[i];
+        let ht = if tr > 1e-4 { 1.0f32 } else { 0.0f32 };
         has_trunc[i] = ht;
         let rt_in = if cfg.use_r_trunc_feedback && ht > 0.0 {
             sig.rt_tilde[i]
         } else {
             [0.0; 6]
         };
-        let tr_feat = if cfg.use_r_trunc_feedback && ht > 0.0 {
-            sig.tr_ratio[i].clamp(0.0, 1.0)
+        let tr_feat = if cfg.use_r_trunc_feedback {
+            tr.clamp(0.0, 1.0) * ht
         } else {
             0.0
         };
 
-        let (g_hat, g_n) = unit_d(sig.g_tilde[i]);
-        let (s1_hat, s1_n) = unit_d(sig.s1_tilde[i]);
-        let (_, s2_n) = unit_d(sig.s2_tilde[i]);
-        let (y_hat, y_n) = unit_d(sig.y_tilde[i]);
-        let (rt_hat, rt_n) = unit_d(rt_in);
-        let (gp_hat, gp_n) = unit_d(sig.g_nbr_par[i]);
-        let (gt_hat, gt_n) = unit_d(sig.g_nbr_perp[i]);
-
+        let (g_hat, g_n) = safe_unit6(sig.g_tilde[i], eps_u);
+        let (s1_hat, s1_n) = safe_unit6(sig.s1_tilde[i], eps_u);
+        let (_s2_hat, s2_n) = safe_unit6(sig.s2_tilde[i], eps_u);
+        let (y_hat, y_n) = safe_unit6(sig.y_tilde[i], eps_u);
+        let (rt_hat, rt_n) = safe_unit6(rt_in, eps_u);
+        let (pg_hat, pg_n) = safe_unit6(sig.p_g[i], eps_u);
         g_hats[i] = g_hat;
-        u_basis[i] = [s1_hat, y_hat, rt_hat, gp_hat];
 
-        let g_den = g_n + 1e-4 * sig.s_rob;
-        let s1_den = s1_n + 1e-4 * sig.s_rob;
+        let g_denom = g_n + 1e-4 * sig.s_rob;
+        let s1_denom = s1_n + 1e-4 * sig.s_rob;
+
         let sy = dot6(sig.s1_tilde[i], sig.y_tilde[i]);
-        let ss = dot6(sig.s1_tilde[i], sig.s1_tilde[i]) + (1e-5 * sig.s_rob).powi(2);
+        let ss = dot6(sig.s1_tilde[i], sig.s1_tilde[i]) + ss_floor;
         let rayleigh = (sy / ss).clamp(-1e4, 1e4).asinh();
 
-        let blk = level.block(&level.d_phys, i);
-        let mut tr = 0.0f32;
-        for k in 0..d {
-            tr += blk[k * d + k];
-        }
-        let frob = blk.iter().map(|&x| x * x).sum::<f32>().max(1e-24).sqrt();
-        let aniso = ((frob / tr.max(1e-12)) * sqrt_d - 1.0).clamp(0.0, 2.5);
-
-        let fk = level.fiber_kind[i];
-        let is_rl = if fk == GEODE_FIBER_RIGID_LINEAR {
-            1.0
-        } else {
-            0.0
-        };
-        let is_ra = if fk == GEODE_FIBER_RIGID_ANGULAR {
-            1.0
-        } else {
-            0.0
-        };
-        let is_rod = if fk == GEODE_FIBER_COSSERAT_ROD {
-            1.0
-        } else {
-            0.0
-        };
-        let is_sc = if fk == GEODE_FIBER_SCALAR_FIELD {
-            1.0
-        } else {
-            0.0
-        };
-        let is_r6 = if fk == GEODE_FIBER_RIGID_6DOF {
-            1.0
-        } else {
-            0.0
-        };
-        let rot_ratio = if d == 6 {
+        let rot_ratio = if d0 == 6 {
             let g = sig.g_tilde[i];
-            let pn = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-            let an = (g[3] * g[3] + g[4] * g[4] + g[5] * g[5]).sqrt();
-            (an / (pn + an + eps_s)).clamp(0.0, 1.0)
+            let pol_n = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+            let ax_n = (g[3] * g[3] + g[4] * g[4] + g[5] * g[5]).sqrt();
+            (ax_n / (pol_n + ax_n + eps_s)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fk = lvl0.fiber_kind[i];
+        let kind_tag = if fk == GEODE_FIBER_RIGID_6DOF {
+            1.0
+        } else if fk == GEODE_FIBER_SCALAR_FIELD {
+            0.5
         } else {
             0.0
         };
 
         let dst = &mut inputs[i * in_dim..(i + 1) * in_dim];
         dst[0] = ((g_n + eps_s) / sig.s_rob).ln().clamp(-10.0, 10.0);
-        dst[1] = (s1_n / g_den).clamp(0.0, 1e4).ln_1p();
-        dst[2] = (s2_n / g_den).clamp(0.0, 1e4).ln_1p();
-        dst[3] = (y_n / g_den).clamp(0.0, 1e4).ln_1p();
-        dst[4] = (rt_n / s1_den).clamp(0.0, 1e4).ln_1p() * ht;
-        dst[5] = (gp_n / g_den).clamp(0.0, 1e4).ln_1p();
-        dst[6] = (gt_n / g_den).clamp(0.0, 1e4).ln_1p();
-        dst[7] = dot6(g_hat, s1_hat).clamp(-1.0, 1.0);
-        dst[8] = dot6(s1_hat, y_hat).clamp(-1.0, 1.0);
-        dst[9] = dot6(g_hat, y_hat).clamp(-1.0, 1.0);
-        dst[10] = dot6(g_hat, rt_hat).clamp(-1.0, 1.0) * ht;
-        dst[11] = dot6(s1_hat, rt_hat).clamp(-1.0, 1.0) * ht;
-        dst[12] = dot6(g_hat, gp_hat).clamp(-1.0, 1.0);
-        dst[13] = dot6(g_hat, gt_hat).clamp(-1.0, 1.0);
-        dst[14] = rayleigh;
-        dst[15] = level.stiff_ratio[i].clamp(0.0, 1.0);
-        dst[16] = aniso;
-        dst[17] = tr_feat;
-        dst[18] = iter_decay;
-        dst[19] = sig.lvl_frac;
-        dst[20] = is_rl + 0.5 * is_rod;
-        dst[21] = is_ra;
-        dst[22] = is_sc;
-        dst[23] = rot_ratio;
-        dst[24] = is_r6;
-        dst[25] = rg_scale;
-        if dm > 0
-            && let Some(mp) = sig.mem_prev
-            && mp.len() == n * dm
-        {
-            dst[GEODE_NODE_SCALARS..in_dim].copy_from_slice(&mp[i * dm..(i + 1) * dm]);
+        dst[1] = (s1_n / g_denom).clamp(0.0, 1e4).ln_1p();
+        dst[2] = (s2_n / g_denom).clamp(0.0, 1e4).ln_1p();
+        dst[3] = (y_n / g_denom).clamp(0.0, 1e4).ln_1p();
+        dst[4] = (rt_n / s1_denom).clamp(0.0, 1e4).ln_1p() * ht;
+        dst[5] = (pg_n / g_denom).clamp(0.0, 1e4).ln_1p();
+        dst[6] = dot6(g_hat, s1_hat).clamp(-1.0, 1.0);
+        dst[7] = dot6(s1_hat, y_hat).clamp(-1.0, 1.0);
+        dst[8] = dot6(g_hat, y_hat).clamp(-1.0, 1.0);
+        dst[9] = dot6(g_hat, rt_hat).clamp(-1.0, 1.0) * ht;
+        dst[10] = dot6(s1_hat, rt_hat).clamp(-1.0, 1.0) * ht;
+        dst[11] = dot6(pg_hat, s1_hat).clamp(-1.0, 1.0);
+        dst[12] = rayleigh;
+        dst[13] = tr_feat;
+        dst[14] = iter_decay;
+        dst[15] = lvl0.stiff_ratio[i].clamp(0.0, 1.0);
+        dst[16] = rot_ratio;
+        dst[17] = kind_tag;
+        if let Some(mprev) = valid_mem {
+            dst[GEODE_MOM_SCALARS..in_dim].copy_from_slice(&mprev[i * dm..(i + 1) * dm]);
         }
     }
-    ExtractedNodeData {
+    ExtractedMomInputs {
         inputs,
-        u_basis,
-        has_trunc,
         g_hats,
+        has_trunc,
     }
 }
 
-/// Evaluate NodeMLP + SPD head (7) + Momentum head (3) + scalar GRU memory (`dm`) on CPU.
-/// Returns flat `[spd(7) || mom(3) || mem_new(dm)]` per node matching `geode_node_heads` in WGSL.
-pub(crate) fn eval_node_heads_cpu(
+/// Evaluate Stage-1 Level-0 Momentum / DAT / Scalar GRU branch (`(18+dm) -> H_m -> (3+dm)`) on CPU.
+pub(crate) fn eval_mom_heads_cpu(
     w: &GeodeWeights,
-    node_inputs: &[f32],
+    mom_inputs: &[f32],
     num_nodes: usize,
 ) -> Vec<f32> {
-    let hn = w.cfg.hidden_node;
-    let dm = w.cfg.effective_mem_dim();
-    let in_dim = GEODE_NODE_SCALARS + dm;
-    let out_stride = 10 + dm;
+    let dm = w.effective_mom_mem_dim();
+    let hm = w.mom_hidden;
+    let in_dim = GEODE_MOM_SCALARS + dm;
+    let out_stride = GEODE_MOM_OUT_CHANNELS + dm;
     let mut out = vec![0.0f32; num_nodes * out_stride];
+    let (Some(enc_w), Some(enc_b)) = (&w.mom_enc_w, &w.mom_enc_b) else {
+        return out;
+    };
+    if hm == 0 {
+        return out;
+    }
+
     let eval_row = |v: usize, dst: &mut [f32]| {
-        let mut h1 = vec![0.0f32; hn];
-        let mut h2 = vec![0.0f32; hn];
-        let x = &node_inputs[v * in_dim..(v + 1) * in_dim];
-        dense_layer_silu(x, &w.node_w0, &w.node_b0, in_dim, hn, true, &mut h1);
-        dense_layer_silu(&h1, &w.node_w1, &w.node_b1, hn, hn, true, &mut h2);
-        dense_layer_silu(&h2, &w.spd_w, &w.spd_b, hn, 7, false, &mut dst[0..7]);
+        let mut h_mom = vec![0.0f32; hm];
+        let x = &mom_inputs[v * in_dim..(v + 1) * in_dim];
+        dense_layer_silu(x, enc_w, enc_b, in_dim, hm, true, &mut h_mom);
         if let (Some(mw), Some(mb)) = (&w.mom_w, &w.mom_b)
             && w.cfg.use_momentum_head
         {
-            dense_layer_silu(&h2, mw, mb, hn, 3, false, &mut dst[7..10]);
+            dense_layer_silu(
+                &h_mom,
+                mw,
+                mb,
+                hm,
+                GEODE_MOM_OUT_CHANNELS,
+                false,
+                &mut dst[0..GEODE_MOM_OUT_CHANNELS],
+            );
         }
         if dm > 0
             && let (Some(gw), Some(gb), Some(cw), Some(cb)) =
                 (&w.mem_gate_w, &w.mem_gate_b, &w.mem_cand_w, &w.mem_cand_b)
         {
-            let h_prev = &x[GEODE_NODE_SCALARS..in_dim];
-            let mut mh = Vec::with_capacity(hn + dm);
-            mh.extend_from_slice(&h2);
+            let h_prev = &x[GEODE_MOM_SCALARS..in_dim];
+            let mut mh = Vec::with_capacity(hm + dm);
+            mh.extend_from_slice(&h_mom);
             mh.extend_from_slice(h_prev);
             let mut zg = vec![0.0f32; dm];
             let mut hc = vec![0.0f32; dm];
-            dense_layer_silu(&mh, gw, gb, hn + dm, dm, false, &mut zg);
-            dense_layer_silu(&mh, cw, cb, hn + dm, dm, false, &mut hc);
+            dense_layer_silu(&mh, gw, gb, hm + dm, dm, false, &mut zg);
+            dense_layer_silu(&mh, cw, cb, hm + dm, dm, false, &mut hc);
             for m in 0..dm {
                 let z = sigmoid_f32(zg[m]);
-                dst[10 + m] = (1.0 - z) * h_prev[m] + z * hc[m].tanh();
+                dst[GEODE_MOM_OUT_CHANNELS + m] = (1.0 - z) * h_prev[m] + z * hc[m].tanh();
             }
         }
     };
+
     if num_nodes >= PAR_MIN {
         out.par_chunks_exact_mut(out_stride)
             .enumerate()
@@ -798,21 +745,32 @@ pub(crate) fn eval_node_heads_cpu(
     out
 }
 
-/// Track 8 continuous scale-invariant RG coarse gain $\gamma_{l+1} > 0$.
+/// Track 8/12 continuous scale-invariant RG coarse gain $\gamma_{l+1} > 0$ (`4 -> 8 -> 1`).
 pub(crate) fn compute_rg_coarse_gain(
     w: &GeodeWeights,
     lvl_idx: usize,
     lvl_frac: f32,
     n_fine: usize,
-    n_coarse: usize,
+    next_level: &AmgLevel,
     mean_stiff: f32,
 ) -> f32 {
     if !w.cfg.use_multigrid {
         return 0.0;
     }
     if let Some(rg) = &w.rg_gain {
-        let ratio_log = ((n_fine as f32 / n_coarse.max(1) as f32).max(1.0)).ln() / 3.0;
-        let inp = [lvl_frac, ratio_log, mean_stiff.clamp(0.0, 1.0)];
+        let ratio_log = ((n_fine as f32 / next_level.num_nodes.max(1) as f32).max(1.0)).ln() / 3.0;
+        let tr_sum: f64 = active_block_traces(next_level, &next_level.d_sum)
+            .into_iter()
+            .map(f64::from)
+            .sum::<f64>()
+            .max(1e-30);
+        let tr_gal: f64 = active_block_traces(next_level, &next_level.d_phys)
+            .into_iter()
+            .map(f64::from)
+            .sum::<f64>()
+            .max(1e-30);
+        let gal_amp_log = ((tr_sum / tr_gal).clamp(1.0, 1e6)).ln() as f32 / 5.0;
+        let inp = [lvl_frac, ratio_log, mean_stiff.clamp(0.0, 1.0), gal_amp_log];
         let mut h = vec![0.0f32; rg.hidden];
         let mut out = [0.0f32; 1];
         dense_layer_silu(

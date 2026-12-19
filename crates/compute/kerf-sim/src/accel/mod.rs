@@ -406,6 +406,9 @@ pub struct PhysicsGraph {
     pub d_phys6: Option<Vec<[f32; 36]>>,
     /// Optional pure mass-inertia diagonal block $M / h^2$.
     pub d_mass: Option<Vec<[f32; 9]>>,
+    /// Optional non-edge nodal grounding diagonal block (open-top Dirichlet fluid faces,
+    /// Schur-complement $C + \operatorname{diag}(B D_A^{-1} B^\top)$, or external barriers).
+    pub d_ext: Option<Vec<[f32; 9]>>,
     /// Per-node stiffness dominance ratio $\operatorname{tr}(K) / \operatorname{tr}(D) \in [0, 1]$.
     pub stiff_ratio: Vec<f32>,
     pub edges: Vec<PhysicsEdge>,
@@ -673,6 +676,11 @@ pub trait PhysicsOptimizer: Send + Sync {
 /// (e.g. Planar-DAT projection and Continuous Collision Detection clamping).
 pub trait GeometricFilter: Send + Sync {
     fn filter_step(&self, q: &[f64], dq: &mut [f64]) -> f64;
+
+    /// Project a vector `vec` (displacement `s_k` or gradient difference `y_k`) orthogonally onto
+    /// the local tangent space of active tight contact constraints at configuration `q` so
+    /// Active-Manifold P-LBFGS retains tangential curvature across sliding contact steps.
+    fn project_tangent(&self, _q: &[f64], _vec: &mut [f64]) {}
 }
 
 /// Pass-through geometric filter for unconstrained potentials.
@@ -761,6 +769,20 @@ pub trait PhysicsAccelerator: Send + Sync {
         _state: Option<&mut dyn SubgridClosureState>,
     ) -> Option<SubgridClosureReport> {
         None
+    }
+
+    /// Mode 2 (Track 10 / GEODE 4.0): Apply WKB-aligned Metriplectic SGS closure with optional
+    /// per-brick eikonal wavevectors `k_wave` supplied by ZeroModel's `WavePacketSgsState`.
+    fn apply_subgrid_closure_with_wavevector(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        _k_wave: Option<&[[f32; 3]]>,
+        dt: f32,
+        voxel_size: f32,
+        state: Option<&mut dyn SubgridClosureState>,
+    ) -> Option<SubgridClosureReport> {
+        self.apply_subgrid_closure(u_bricks, edges, dt, voxel_size, state)
     }
 }
 

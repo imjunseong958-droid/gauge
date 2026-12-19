@@ -9,9 +9,59 @@
 //!   with zero energy blowups.
 //! - Composes directly with [`crate::fluid::FluidGrid`] and [`crate::accel::ClosureMetrics`].
 
-use super::advect::{apply_subgrid_closure_mac_velocities, cidx, uidx, vidx, widx};
+use super::advect::{apply_subgrid_closure_mac_velocities_with_wavevector, cidx, uidx, vidx, widx};
 use crate::accel::{ClosureMetrics, PhysicsAccelerator, SubgridClosureReport};
 use rayon::prelude::*;
+
+#[derive(Clone, Copy)]
+struct MacGradCtx<'a> {
+    u: &'a [f32],
+    v: &'a [f32],
+    w: &'a [f32],
+    nx: usize,
+    ny: usize,
+    inv_h: f32,
+    inv_2h: f32,
+}
+
+impl MacGradCtx<'_> {
+    #[inline]
+    fn cell_grad(&self, i: usize, j: usize, k: usize) -> [[f32; 3]; 3] {
+        let (u, v, w, nx, ny) = (self.u, self.v, self.w, self.nx, self.ny);
+        let du_dx = (u[uidx(i + 1, j, k, nx, ny)] - u[uidx(i, j, k, nx, ny)]) * self.inv_h;
+        let dv_dy = (v[vidx(i, j + 1, k, nx, ny)] - v[vidx(i, j, k, nx, ny)]) * self.inv_h;
+        let dw_dz = (w[widx(i, j, k + 1, nx, ny)] - w[widx(i, j, k, nx, ny)]) * self.inv_h;
+        let u_yp = 0.5 * (u[uidx(i, j + 1, k, nx, ny)] + u[uidx(i + 1, j + 1, k, nx, ny)]);
+        let u_ym = 0.5 * (u[uidx(i, j - 1, k, nx, ny)] + u[uidx(i + 1, j - 1, k, nx, ny)]);
+        let u_zp = 0.5 * (u[uidx(i, j, k + 1, nx, ny)] + u[uidx(i + 1, j, k + 1, nx, ny)]);
+        let u_zm = 0.5 * (u[uidx(i, j, k - 1, nx, ny)] + u[uidx(i + 1, j, k - 1, nx, ny)]);
+        let v_xp = 0.5 * (v[vidx(i + 1, j, k, nx, ny)] + v[vidx(i + 1, j + 1, k, nx, ny)]);
+        let v_xm = 0.5 * (v[vidx(i - 1, j, k, nx, ny)] + v[vidx(i - 1, j + 1, k, nx, ny)]);
+        let v_zp = 0.5 * (v[vidx(i, j, k + 1, nx, ny)] + v[vidx(i, j + 1, k + 1, nx, ny)]);
+        let v_zm = 0.5 * (v[vidx(i, j, k - 1, nx, ny)] + v[vidx(i, j + 1, k - 1, nx, ny)]);
+        let w_xp = 0.5 * (w[widx(i + 1, j, k, nx, ny)] + w[widx(i + 1, j, k + 1, nx, ny)]);
+        let w_xm = 0.5 * (w[widx(i - 1, j, k, nx, ny)] + w[widx(i - 1, j, k + 1, nx, ny)]);
+        let w_yp = 0.5 * (w[widx(i, j + 1, k, nx, ny)] + w[widx(i, j + 1, k + 1, nx, ny)]);
+        let w_ym = 0.5 * (w[widx(i, j - 1, k, nx, ny)] + w[widx(i, j - 1, k + 1, nx, ny)]);
+        [
+            [
+                du_dx,
+                (u_yp - u_ym) * self.inv_2h,
+                (u_zp - u_zm) * self.inv_2h,
+            ],
+            [
+                (v_xp - v_xm) * self.inv_2h,
+                dv_dy,
+                (v_zp - v_zm) * self.inv_2h,
+            ],
+            [
+                (w_xp - w_xm) * self.inv_2h,
+                (w_yp - w_ym) * self.inv_2h,
+                dw_dz,
+            ],
+        ]
+    }
+}
 
 /// Turbulence subgrid-scale model selector for [`super::FluidConfig`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +143,81 @@ impl WavePacketSgsState {
         }
     }
 
+    /// Evolve only the WKB eikonal wavevectors $\dot{\mathbf{k}} = -(\nabla \mathbf{u})^\top \mathbf{k}$
+    /// without mutating MAC velocities, feeding anisotropic subgrid orientation to GEODE Track 10.
+    pub fn evolve_wavevectors_eikonal(&mut self, h: f32, dt: f32, u: &[f32], v: &[f32], w: &[f32]) {
+        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
+        if nx < 3 || ny < 3 || nz < 3 || !(h > 0.0 && dt > 0.0) {
+            return;
+        }
+        let slab = nx * ny;
+        let k_min = std::f32::consts::PI / (4.0 * h);
+        let k_max = std::f32::consts::PI / h;
+        let ctx = MacGradCtx {
+            u,
+            v,
+            w,
+            nx,
+            ny,
+            inv_h: 1.0 / h,
+            inv_2h: 0.5 / h,
+        };
+        self.kx
+            .par_chunks_mut(slab)
+            .zip(self.ky.par_chunks_mut(slab))
+            .zip(self.kz.par_chunks_mut(slab))
+            .enumerate()
+            .for_each(|(k, ((kxs, kys), kzs))| {
+                if k == 0 || k + 1 >= nz {
+                    return;
+                }
+                for j in 1..(ny - 1) {
+                    for i in 1..(nx - 1) {
+                        let local = i + nx * j;
+                        let g = ctx.cell_grad(i, j, k);
+                        let (mut kx, mut ky, mut kz) = (kxs[local], kys[local], kzs[local]);
+                        kx -= dt * (g[0][0] * kx + g[1][0] * ky + g[2][0] * kz);
+                        ky -= dt * (g[0][1] * kx + g[1][1] * ky + g[2][1] * kz);
+                        kz -= dt * (g[0][2] * kx + g[1][2] * ky + g[2][2] * kz);
+                        let kmag = (kx * kx + ky * ky + kz * kz).sqrt();
+                        if kmag < 1e-6 {
+                            (kxs[local], kys[local], kzs[local]) = (k_min, 0.0, 0.0);
+                        } else {
+                            let s = kmag.clamp(k_min, k_max) / kmag;
+                            (kxs[local], kys[local], kzs[local]) = (kx * s, ky * s, kz * s);
+                        }
+                    }
+                }
+            });
+    }
+
+    /// Coarsen cell-centered WKB wavevectors onto `[bx, by, bz]` coarse bricks (energy-weighted
+    /// when `e_sgs > 0`, uniform brick mean otherwise) for GEODE Track 10 WKB alignment features.
+    pub fn sample_brick_wavevectors(&self, b: usize, b_dims: [usize; 3]) -> Vec<[f32; 3]> {
+        let [bx, by, bz] = b_dims;
+        let nb = bx * by * bz;
+        let mut out = vec![[0.0f32; 3]; nb];
+        let mut w_sum = vec![0.0f32; nb];
+        for k in 0..self.nz {
+            for j in 0..self.ny {
+                for i in 0..self.nx {
+                    let id = cidx(i, j, k, self.nx, self.ny);
+                    let cid = cidx(i / b, j / b, k / b, bx, by);
+                    let wt = self.e_sgs[id].max(0.0) + 1e-6;
+                    out[cid][0] += wt * self.kx[id];
+                    out[cid][1] += wt * self.ky[id];
+                    out[cid][2] += wt * self.kz[id];
+                    w_sum[cid] += wt;
+                }
+            }
+        }
+        for (kv, &w) in out.iter_mut().zip(&w_sum) {
+            let inv = 1.0 / w.max(1e-12);
+            (kv[0], kv[1], kv[2]) = (kv[0] * inv, kv[1] * inv, kv[2] * inv);
+        }
+        out
+    }
+
     pub(super) fn pack_gpu_state(&self) -> Vec<f32> {
         let n = self.kx.len();
         let mut out = Vec::with_capacity(n * 4);
@@ -138,9 +263,15 @@ impl WavePacketSgsState {
 
         // Pass 1: Eikonal wavevector shearing dk/dt = -(grad u)^T k, vortex-stretching production,
         // viscous cutoff exp(-2 nu |k|^2 dt), and traceless symmetric stress tau_ij = e_sgs * (k_hat_i k_hat_j - 1/3 delta_ij).
-        let u_ro = &*u;
-        let v_ro = &*v;
-        let w_ro = &*w;
+        let ctx = MacGradCtx {
+            u: &*u,
+            v: &*v,
+            w: &*w,
+            nx,
+            ny,
+            inv_h,
+            inv_2h,
+        };
 
         self.kx
             .par_chunks_mut(slab)
@@ -168,61 +299,10 @@ impl WavePacketSgsState {
                     for j in 1..(ny - 1) {
                         for i in 1..(nx - 1) {
                             let local = i + nx * j;
-                            // Cell-centered velocity gradient tensor G_ab = d u_a / d x_b.
-                            let du_dx = (u_ro[uidx(i + 1, j, k, nx, ny)]
-                                - u_ro[uidx(i, j, k, nx, ny)])
-                                * inv_h;
-                            let dv_dy = (v_ro[vidx(i, j + 1, k, nx, ny)]
-                                - v_ro[vidx(i, j, k, nx, ny)])
-                                * inv_h;
-                            let dw_dz = (w_ro[widx(i, j, k + 1, nx, ny)]
-                                - w_ro[widx(i, j, k, nx, ny)])
-                                * inv_h;
-
-                            let u_yp = 0.5
-                                * (u_ro[uidx(i, j + 1, k, nx, ny)]
-                                    + u_ro[uidx(i + 1, j + 1, k, nx, ny)]);
-                            let u_ym = 0.5
-                                * (u_ro[uidx(i, j - 1, k, nx, ny)]
-                                    + u_ro[uidx(i + 1, j - 1, k, nx, ny)]);
-                            let u_zp = 0.5
-                                * (u_ro[uidx(i, j, k + 1, nx, ny)]
-                                    + u_ro[uidx(i + 1, j, k + 1, nx, ny)]);
-                            let u_zm = 0.5
-                                * (u_ro[uidx(i, j, k - 1, nx, ny)]
-                                    + u_ro[uidx(i + 1, j, k - 1, nx, ny)]);
-                            let du_dy = (u_yp - u_ym) * inv_2h;
-                            let du_dz = (u_zp - u_zm) * inv_2h;
-
-                            let v_xp = 0.5
-                                * (v_ro[vidx(i + 1, j, k, nx, ny)]
-                                    + v_ro[vidx(i + 1, j + 1, k, nx, ny)]);
-                            let v_xm = 0.5
-                                * (v_ro[vidx(i - 1, j, k, nx, ny)]
-                                    + v_ro[vidx(i - 1, j + 1, k, nx, ny)]);
-                            let v_zp = 0.5
-                                * (v_ro[vidx(i, j, k + 1, nx, ny)]
-                                    + v_ro[vidx(i, j + 1, k + 1, nx, ny)]);
-                            let v_zm = 0.5
-                                * (v_ro[vidx(i, j, k - 1, nx, ny)]
-                                    + v_ro[vidx(i, j + 1, k - 1, nx, ny)]);
-                            let dv_dx = (v_xp - v_xm) * inv_2h;
-                            let dv_dz = (v_zp - v_zm) * inv_2h;
-
-                            let w_xp = 0.5
-                                * (w_ro[widx(i + 1, j, k, nx, ny)]
-                                    + w_ro[widx(i + 1, j, k + 1, nx, ny)]);
-                            let w_xm = 0.5
-                                * (w_ro[widx(i - 1, j, k, nx, ny)]
-                                    + w_ro[widx(i - 1, j, k + 1, nx, ny)]);
-                            let w_yp = 0.5
-                                * (w_ro[widx(i, j + 1, k, nx, ny)]
-                                    + w_ro[widx(i, j + 1, k + 1, nx, ny)]);
-                            let w_ym = 0.5
-                                * (w_ro[widx(i, j - 1, k, nx, ny)]
-                                    + w_ro[widx(i, j - 1, k + 1, nx, ny)]);
-                            let dw_dx = (w_xp - w_xm) * inv_2h;
-                            let dw_dy = (w_yp - w_ym) * inv_2h;
+                            let g = ctx.cell_grad(i, j, k);
+                            let [du_dx, du_dy, du_dz] = g[0];
+                            let [dv_dx, dv_dy, dv_dz] = g[1];
+                            let [dw_dx, dw_dy, dw_dz] = g[2];
 
                             // Eikonal evolution: k <- k - dt * (grad u)^T k.
                             let mut kx = kxs[local];
@@ -539,7 +619,15 @@ pub fn compute_stability_metrics(
 ) -> FluidStabilityMetrics {
     let [nx, ny, nz] = dims;
     let inv_h = 1.0 / h;
-    let inv_2h = 0.5 / h;
+    let ctx = MacGradCtx {
+        u,
+        v,
+        w,
+        nx,
+        ny,
+        inv_h,
+        inv_2h: 0.5 / h,
+    };
 
     let (max_spd_sq, max_vort_sq, max_grad_sq) = (0..nz)
         .into_par_iter()
@@ -555,60 +643,21 @@ pub fn compute_stability_metrics(
                     s2 = s2.max(uc * uc + vc * vc + wc * wc);
 
                     if i > 0 && i + 1 < nx && j > 0 && j + 1 < ny && k > 0 && k + 1 < nz {
-                        let du_dx =
-                            (u[uidx(i + 1, j, k, nx, ny)] - u[uidx(i, j, k, nx, ny)]) * inv_h;
-                        let dv_dy =
-                            (v[vidx(i, j + 1, k, nx, ny)] - v[vidx(i, j, k, nx, ny)]) * inv_h;
-                        let dw_dz =
-                            (w[widx(i, j, k + 1, nx, ny)] - w[widx(i, j, k, nx, ny)]) * inv_h;
-
-                        let u_yp =
-                            0.5 * (u[uidx(i, j + 1, k, nx, ny)] + u[uidx(i + 1, j + 1, k, nx, ny)]);
-                        let u_ym =
-                            0.5 * (u[uidx(i, j - 1, k, nx, ny)] + u[uidx(i + 1, j - 1, k, nx, ny)]);
-                        let u_zp =
-                            0.5 * (u[uidx(i, j, k + 1, nx, ny)] + u[uidx(i + 1, j, k + 1, nx, ny)]);
-                        let u_zm =
-                            0.5 * (u[uidx(i, j, k - 1, nx, ny)] + u[uidx(i + 1, j, k - 1, nx, ny)]);
-                        let du_dy = (u_yp - u_ym) * inv_2h;
-                        let du_dz = (u_zp - u_zm) * inv_2h;
-
-                        let v_xp =
-                            0.5 * (v[vidx(i + 1, j, k, nx, ny)] + v[vidx(i + 1, j + 1, k, nx, ny)]);
-                        let v_xm =
-                            0.5 * (v[vidx(i - 1, j, k, nx, ny)] + v[vidx(i - 1, j + 1, k, nx, ny)]);
-                        let v_zp =
-                            0.5 * (v[vidx(i, j, k + 1, nx, ny)] + v[vidx(i, j + 1, k + 1, nx, ny)]);
-                        let v_zm =
-                            0.5 * (v[vidx(i, j, k - 1, nx, ny)] + v[vidx(i, j + 1, k - 1, nx, ny)]);
-                        let dv_dx = (v_xp - v_xm) * inv_2h;
-                        let dv_dz = (v_zp - v_zm) * inv_2h;
-
-                        let w_xp =
-                            0.5 * (w[widx(i + 1, j, k, nx, ny)] + w[widx(i + 1, j, k + 1, nx, ny)]);
-                        let w_xm =
-                            0.5 * (w[widx(i - 1, j, k, nx, ny)] + w[widx(i - 1, j, k + 1, nx, ny)]);
-                        let w_yp =
-                            0.5 * (w[widx(i, j + 1, k, nx, ny)] + w[widx(i, j + 1, k + 1, nx, ny)]);
-                        let w_ym =
-                            0.5 * (w[widx(i, j - 1, k, nx, ny)] + w[widx(i, j - 1, k + 1, nx, ny)]);
-                        let dw_dx = (w_xp - w_xm) * inv_2h;
-                        let dw_dy = (w_yp - w_ym) * inv_2h;
-
-                        let ox = dw_dy - dv_dz;
-                        let oy = du_dz - dw_dx;
-                        let oz = dv_dx - du_dy;
+                        let g = ctx.cell_grad(i, j, k);
+                        let ox = g[2][1] - g[1][2];
+                        let oy = g[0][2] - g[2][0];
+                        let oz = g[1][0] - g[0][1];
                         w2 = w2.max(ox * ox + oy * oy + oz * oz);
                         g2 = g2.max(
-                            du_dx * du_dx
-                                + du_dy * du_dy
-                                + du_dz * du_dz
-                                + dv_dx * dv_dx
-                                + dv_dy * dv_dy
-                                + dv_dz * dv_dz
-                                + dw_dx * dw_dx
-                                + dw_dy * dw_dy
-                                + dw_dz * dw_dz,
+                            g[0][0] * g[0][0]
+                                + g[0][1] * g[0][1]
+                                + g[0][2] * g[0][2]
+                                + g[1][0] * g[1][0]
+                                + g[1][1] * g[1][1]
+                                + g[1][2] * g[1][2]
+                                + g[2][0] * g[2][0]
+                                + g[2][1] * g[2][1]
+                                + g[2][2] * g[2][2],
                         );
                     }
                 }
@@ -638,9 +687,15 @@ impl super::FluidGrid {
         let (nx, ny, nz) = (self.nx, self.ny, self.nz);
         let h = self.cfg.voxel_size;
         let inv_2h = 0.5 / h;
-        let u = &self.u;
-        let v = &self.v;
-        let w = &self.w;
+        let ctx = MacGradCtx {
+            u: &self.u,
+            v: &self.v,
+            w: &self.w,
+            nx,
+            ny,
+            inv_h: 1.0 / h,
+            inv_2h,
+        };
         let slab = nx * ny;
 
         self.curl_x
@@ -659,34 +714,10 @@ impl super::FluidGrid {
                 }
                 for j in 1..(ny - 1) {
                     for i in 1..(nx - 1) {
-                        let u_yp =
-                            0.5 * (u[uidx(i, j + 1, k, nx, ny)] + u[uidx(i + 1, j + 1, k, nx, ny)]);
-                        let u_ym =
-                            0.5 * (u[uidx(i, j - 1, k, nx, ny)] + u[uidx(i + 1, j - 1, k, nx, ny)]);
-                        let u_zp =
-                            0.5 * (u[uidx(i, j, k + 1, nx, ny)] + u[uidx(i + 1, j, k + 1, nx, ny)]);
-                        let u_zm =
-                            0.5 * (u[uidx(i, j, k - 1, nx, ny)] + u[uidx(i + 1, j, k - 1, nx, ny)]);
-                        let v_xp =
-                            0.5 * (v[vidx(i + 1, j, k, nx, ny)] + v[vidx(i + 1, j + 1, k, nx, ny)]);
-                        let v_xm =
-                            0.5 * (v[vidx(i - 1, j, k, nx, ny)] + v[vidx(i - 1, j + 1, k, nx, ny)]);
-                        let v_zp =
-                            0.5 * (v[vidx(i, j, k + 1, nx, ny)] + v[vidx(i, j + 1, k + 1, nx, ny)]);
-                        let v_zm =
-                            0.5 * (v[vidx(i, j, k - 1, nx, ny)] + v[vidx(i, j + 1, k - 1, nx, ny)]);
-                        let w_xp =
-                            0.5 * (w[widx(i + 1, j, k, nx, ny)] + w[widx(i + 1, j, k + 1, nx, ny)]);
-                        let w_xm =
-                            0.5 * (w[widx(i - 1, j, k, nx, ny)] + w[widx(i - 1, j, k + 1, nx, ny)]);
-                        let w_yp =
-                            0.5 * (w[widx(i, j + 1, k, nx, ny)] + w[widx(i, j + 1, k + 1, nx, ny)]);
-                        let w_ym =
-                            0.5 * (w[widx(i, j - 1, k, nx, ny)] + w[widx(i, j - 1, k + 1, nx, ny)]);
-
-                        let ox = (w_yp - w_ym - (v_zp - v_zm)) * inv_2h;
-                        let oy = (u_zp - u_zm - (w_xp - w_xm)) * inv_2h;
-                        let oz = (v_xp - v_xm - (u_yp - u_ym)) * inv_2h;
+                        let g = ctx.cell_grad(i, j, k);
+                        let ox = g[2][1] - g[1][2];
+                        let oy = g[0][2] - g[2][0];
+                        let oz = g[1][0] - g[0][1];
                         let local = i + nx * j;
                         cx[local] = ox;
                         cy[local] = oy;
@@ -775,18 +806,38 @@ impl super::FluidGrid {
     }
 
     /// Apply accelerated subgrid turbulence closure (e.g. Track 10 Metriplectic `(L, M, e_sgs)`)
-    /// onto coarse 3D velocity bricks, persisting non-Markovian reservoir state in `self.closure_state`.
+    /// onto coarse 3D velocity bricks, persisting non-Markovian reservoir state in `self.closure_state`
+    /// and bridging ZeroModel WKB wavevectors `k_wave` when [`TurbulenceModel::WavePacketSgs`] is active.
     pub fn apply_subgrid_closure(
         &mut self,
         dt: f32,
         accel: &dyn PhysicsAccelerator,
     ) -> Option<SubgridClosureReport> {
         let dims = [self.nx, self.ny, self.nz];
-        apply_subgrid_closure_mac_velocities(
+        if self.wp_sgs.is_none()
+            && matches!(
+                self.cfg.turbulence_model,
+                Some(TurbulenceModel::WavePacketSgs(_))
+            )
+        {
+            self.wp_sgs = Some(WavePacketSgsState::new(dims));
+        }
+        let k_wave = self.wp_sgs.as_mut().map(|wp| {
+            wp.evolve_wavevectors_eikonal(self.cfg.voxel_size, dt, &self.u, &self.v, &self.w);
+            let b = super::brick_precond::adaptive_brick_dim(dims);
+            let b_dims = [
+                self.nx.div_ceil(b),
+                self.ny.div_ceil(b),
+                self.nz.div_ceil(b),
+            ];
+            wp.sample_brick_wavevectors(b, b_dims)
+        });
+        apply_subgrid_closure_mac_velocities_with_wavevector(
             dims,
             self.cfg.voxel_size,
             dt,
             (&mut self.u, &mut self.v, &mut self.w),
+            k_wave.as_deref(),
             accel,
             &mut self.closure_state,
         )

@@ -60,22 +60,16 @@ impl CoupledPhsWorld {
                     .to_owned(),
             ));
         }
-        let primal_graph = self.build_physics_graph(dt);
-        let zeros_u = vec![[0.0f32; 3]; n_nodes];
-        let zeros_p = vec![[0.0f32; 3]; n_p];
-        let saddle_op = accel
-            .build_saddle_preconditioner(&SaddleProblem {
-                primal_graph: &primal_graph,
-                dual_graph: &fsi.dual_graph,
-                primal_residual: &zeros_u,
-                primal_ang_residual: None,
-                dual_residual: &zeros_p,
-                dual_ang_residual: None,
-            })
-            .and_then(Result::ok);
-
-        // Diagonal Schur complement fallback D_S = diag(C) + diag(B D_A^{-1} B^T).
-        let mut diag_s: Vec<f64> = fsi.dual_diag_c.iter().map(|&c| c.max(0.0)).collect();
+        // Exact diagonal Schur complement D_S = diag(C) + diag(L_p) + diag(B D_A^{-1} B^T),
+        // decomposed into non-edge Schur grounding `schur_nodal` (passed via `d_ext`) and
+        // interior dual edge conductance so `P_S` sees the true added-mass grounding spectrum.
+        let mut schur_nodal: Vec<f64> = fsi.dual_diag_c.iter().map(|&c| c.max(0.0)).collect();
+        for &(pi, ni, flux) in &fsi.b_entries {
+            if pi < n_p && ni < n_nodes && sys.free[ni] {
+                schur_nodal[pi] += dot3(flux, flux) * sys.inv_diag[ni];
+            }
+        }
+        let mut diag_s = schur_nodal.clone();
         for e in &fsi.dual_graph.edges {
             let (u, v) = (e.src as usize, e.dst as usize);
             if u < n_p && v < n_p && e.stiffness > 0.0 {
@@ -83,15 +77,50 @@ impl CoupledPhsWorld {
                 diag_s[v] += f64::from(e.stiffness);
             }
         }
-        for &(pi, ni, flux) in &fsi.b_entries {
-            if pi < n_p && ni < n_nodes && sys.free[ni] {
-                diag_s[pi] += dot3(flux, flux) * sys.inv_diag[ni];
-            }
-        }
         let inv_diag_s: Vec<f64> = diag_s
             .iter()
             .map(|&d| if d > 1e-12 { 1.0 / d } else { 1.0 })
             .collect();
+
+        let mut dual_graph_schur = fsi.dual_graph.clone();
+        let mut d_ext_p = dual_graph_schur
+            .d_ext
+            .take()
+            .filter(|v| v.len() == n_p)
+            .unwrap_or_else(|| vec![[0.0f32; 9]; n_p]);
+        let mut has_ext = false;
+        for pi in 0..n_p {
+            let is_free = dual_graph_schur.free_mask.get(pi).copied().unwrap_or(true);
+            if !is_free {
+                continue;
+            }
+            let sn = schur_nodal[pi].max(0.0) as f32;
+            let ds = diag_s[pi].max(1e-8) as f32;
+            d_ext_p[pi][0] = d_ext_p[pi][0].max(sn);
+            has_ext |= d_ext_p[pi][0] > 0.0;
+            if let Some(dp) = dual_graph_schur.d_phys.get_mut(pi) {
+                dp[0] = dp[0].max(ds);
+                let total_d = dp[0].max(1e-8);
+                if let Some(sr) = dual_graph_schur.stiff_ratio.get_mut(pi) {
+                    *sr = ((total_d - d_ext_p[pi][0]).max(0.0) / total_d).clamp(0.0, 1.0);
+                }
+            }
+        }
+        dual_graph_schur.d_ext = has_ext.then_some(d_ext_p);
+
+        let primal_graph = self.build_physics_graph(dt);
+        let zeros_u = vec![[0.0f32; 3]; n_nodes];
+        let zeros_p = vec![[0.0f32; 3]; n_p];
+        let saddle_op = accel
+            .build_saddle_preconditioner(&SaddleProblem {
+                primal_graph: &primal_graph,
+                dual_graph: &dual_graph_schur,
+                primal_residual: &zeros_u,
+                primal_ang_residual: None,
+                dual_residual: &zeros_p,
+                dual_ang_residual: None,
+            })
+            .and_then(Result::ok);
 
         let mut rhs_u = vec![0.0f64; n_u];
         for i in 0..n_nodes {

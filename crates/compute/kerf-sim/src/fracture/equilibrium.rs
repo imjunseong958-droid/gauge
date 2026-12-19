@@ -323,6 +323,7 @@ fn build_cluster_physics_graph(
         d_phys,
         d_phys6: Some(d_phys6),
         d_mass: None,
+        d_ext: None,
         stiff_ratio,
         edges,
         rigid_pairs: None,

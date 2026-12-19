@@ -550,7 +550,9 @@ impl VariationalEnergy for TetVariationalEnergy {
                 let cof = [cross3(f[1], f[2]), cross3(f[2], f[0]), cross3(f[0], f[1])];
                 let j = dot3(f[0], cof[0]);
                 let jm1 = j - 1.0;
-                energy += el.rest_vol * (0.5 * mu * (ic - 3.0) - mu * jm1 + 0.5 * lam * jm1 * jm1);
+                // Factored form keeps `(ic - 3.0) - 2*jm1` exact near rest before scaling by `mu`.
+                energy +=
+                    el.rest_vol * (0.5 * mu * ((ic - 3.0) - 2.0 * jm1) + 0.5 * lam * jm1 * jm1);
 
                 let c_j = lam * jm1 - mu;
                 let mut p = [[0.0f64; 3]; 3];

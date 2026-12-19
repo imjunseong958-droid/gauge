@@ -249,6 +249,7 @@ pub(super) fn build_impm_physics_graph(
             d_phys,
             d_phys6: None,
             d_mass: Some(d_mass),
+            d_ext: None,
             stiff_ratio,
             edges,
             rigid_pairs: None,

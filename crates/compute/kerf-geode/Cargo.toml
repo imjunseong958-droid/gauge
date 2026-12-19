@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "First-party GEODE 3.0 physics accelerator (CPU + WGSL GPU) implementing kerf-sim::accel::PhysicsAccelerator"
+description = "First-party GEODE 4.0 physics accelerator (CPU + WGSL GPU) implementing kerf-sim::accel::PhysicsAccelerator"
 
 [features]
 default = ["gpu"]

@@ -1,10 +1,10 @@
-//! Track 8 Notay Double-Pairwise Luby aggregation and coarse 6-DOF / FSI edge restriction maps.
+//! Track 8/12 anisotropy-aware Ruge–Stüben Notay Double-Pairwise Luby aggregation and
+//! Galerkin Steiner edge-tensor coarsening (`geode/sheaf.py`).
 
-use crate::generated::{GEODE_FIBER_RIGID_6DOF, GEODE_FIBER_SCALAR_FIELD};
-use crate::math::{
-    is_axial_fiber, is_polar_fiber, mat3_eye, neg_n_cross_skew, safe_unit3, set_neg_skew_into,
-};
-use crate::sheaf_graph::InternalEdge;
+use crate::generated::{GEODE_EDGE_CONTACT, GEODE_EDGE_FSI_COUPLE};
+use crate::math::{dot3, is_axial_fiber, mat_d_mul_into, mat_d_mul_into_f64, safe_unit3};
+use crate::sheaf_gauge::{build_coarse_3dof_fsi_maps, build_coarse_6dof_edge_maps};
+use crate::sheaf_graph::{frob_inner, j_t_w_j, InternalEdge};
 use crate::sheaf_rg::AmgLevel;
 
 fn hash_undirected_20bit(u: u32, v: u32) -> u64 {
@@ -21,7 +21,21 @@ fn hash_undirected_20bit(u: u32, v: u32) -> u64 {
     (x ^ (x >> 13)) & 0xF_FFFF
 }
 
-fn edge_affinity(e: &InternalEdge, d_trace: &[f32]) -> f32 {
+fn j_t_w_j_f64(j: &[f64], w: &[f64], d: usize, out: &mut [f64]) {
+    let mut wj = [0.0f64; 36];
+    mat_d_mul_into_f64(w, j, d, &mut wj[..d * d]);
+    for r in 0..d {
+        for c in 0..d {
+            let mut acc = 0.0f64;
+            for k in 0..d {
+                acc += j[k * d + r] * wj[k * d + c];
+            }
+            out[r * d + c] = acc;
+        }
+    }
+}
+
+fn scalar_edge_affinity(e: &InternalEdge, d_trace: &[f32]) -> f32 {
     let k_par = e.stiffness.max(0.0);
     let k_perp = k_par * e.iso_ratio.clamp(0.0, 1.0);
     let k_rot_scaled = if e.stiffness_rot > 0.0 {
@@ -36,27 +50,81 @@ fn edge_affinity(e: &InternalEdge, d_trace: &[f32]) -> f32 {
     k_eff / denom
 }
 
-/// Track 8 Notay Double-Pairwise Luby heavy-edge aggregation (matches `_parallel_heavy_edge_aggregate`).
+/// Track 8/12 Notay Double-Pairwise Luby heavy-edge aggregation with Track 11 anisotropy-aware
+/// endpoint affinity and Ruge–Stüben strong-connection threshold (`strong_theta = 0.05`).
 pub(crate) fn notay_luby_aggregate(
-    num_nodes: usize,
-    edges: &[InternalEdge],
+    prev: &AmgLevel,
     d_trace: &[f32],
-    fiber_kind: &[u8],
-    free_mask: &[bool],
+    use_aniso_tensor_sheaf: bool,
+    use_true_sheaf: bool,
     max_cluster_size: usize,
 ) -> (Vec<u32>, usize) {
+    let num_nodes = prev.num_nodes;
+    let edges = &prev.edges;
     if edges.is_empty() || num_nodes <= 1 {
         return ((0..num_nodes as u32).collect(), num_nodes);
     }
-    let mut valid: Vec<(usize, usize, f32)> = Vec::with_capacity(edges.len());
-    let mut max_aff = 0.0f32;
-    for e in edges {
+
+    let d = prev.dof_dim;
+    let dd = d * d;
+    let use_tensor_aff = use_aniso_tensor_sheaf && prev.edge_w_tilde.len() == edges.len() * dd;
+    let use_j = use_true_sheaf && prev.j_src.is_some() && prev.j_dst.is_some();
+    let mut d_pinv = Vec::new();
+    if use_tensor_aff {
+        d_pinv.resize(num_nodes * dd, 0.0f32);
+        for v in 0..num_nodes {
+            let di = &prev.d_inv_sqrt[v * dd..(v + 1) * dd];
+            mat_d_mul_into(di, di, d, &mut d_pinv[v * dd..(v + 1) * dd]);
+        }
+    }
+
+    let mut raw_aff = vec![0.0f32; edges.len()];
+    let mut m_aff = vec![0.0f32; num_nodes];
+    let (mut ku, mut kv) = ([0.0f32; 36], [0.0f32; 36]);
+    for (ei, e) in edges.iter().enumerate() {
         let (u, v) = (e.src as usize, e.dst as usize);
-        if u == v || !free_mask[u] || !free_mask[v] || fiber_kind[u] != fiber_kind[v] {
+        if u == v
+            || !prev.free_mask[u]
+            || !prev.free_mask[v]
+            || prev.fiber_kind[u] != prev.fiber_kind[v]
+        {
             continue;
         }
-        let aff = edge_affinity(e, d_trace);
+        let aff = if use_tensor_aff {
+            let wt = &prev.edge_w_tilde[ei * dd..(ei + 1) * dd];
+            if use_j {
+                let js = &prev.j_src.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
+                let jd = &prev.j_dst.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
+                j_t_w_j(js, wt, d, &mut ku[..dd]);
+                j_t_w_j(jd, wt, d, &mut kv[..dd]);
+            } else {
+                ku[..dd].copy_from_slice(wt);
+                kv[..dd].copy_from_slice(wt);
+            }
+            let tr_u = frob_inner(&d_pinv[u * dd..(u + 1) * dd], &ku[..dd], dd).max(0.0);
+            let tr_v = frob_inner(&d_pinv[v * dd..(v + 1) * dd], &kv[..dd], dd).max(0.0);
+            (tr_u * tr_v).max(0.0).sqrt()
+        } else {
+            scalar_edge_affinity(e, d_trace)
+        };
         if aff > 0.0 && aff.is_finite() {
+            raw_aff[ei] = aff;
+            m_aff[u] = m_aff[u].max(aff);
+            m_aff[v] = m_aff[v].max(aff);
+        }
+    }
+
+    const STRONG_THETA: f32 = 0.05;
+    let mut valid: Vec<(usize, usize, f32)> = Vec::with_capacity(edges.len());
+    let mut max_aff = 0.0f32;
+    for (ei, e) in edges.iter().enumerate() {
+        let aff = raw_aff[ei];
+        if aff <= 0.0 {
+            continue;
+        }
+        let (u, v) = (e.src as usize, e.dst as usize);
+        let thr = STRONG_THETA * m_aff[u].max(m_aff[v]);
+        if aff >= thr {
             max_aff = max_aff.max(aff);
             valid.push((u, v, aff));
         }
@@ -64,6 +132,7 @@ pub(crate) fn notay_luby_aggregate(
     if valid.is_empty() {
         return ((0..num_nodes as u32).collect(), num_nodes);
     }
+
     let inv_max = 1.0e4 / max_aff.max(1e-30);
     let scored: Vec<(usize, usize, u64, u64)> = valid
         .into_iter()
@@ -207,169 +276,88 @@ pub(crate) fn notay_luby_aggregate(
     (f2c, n_coarse as usize)
 }
 
-pub(crate) fn build_coarse_6dof_edge_maps(
-    edges: &[InternalEdge],
-    p_c: &[[f32; 3]],
-    l_c: &[f32],
-    kind_c: &[u8],
-) -> (Vec<f32>, Vec<f32>) {
-    let ne = edges.len();
-    let mut j_src = vec![0.0f32; ne * 36];
-    let mut j_dst = vec![0.0f32; ne * 36];
-    let rot_weight = 0.5f32;
-    for (ei, e) in edges.iter().enumerate() {
-        let (u, v) = (e.src as usize, e.dst as usize);
-        let (ku, kv) = (kind_c[u], kind_c[v]);
-        let upol = is_polar_fiber(ku) || ku == GEODE_FIBER_RIGID_6DOF;
-        let vpol = is_polar_fiber(kv) || kv == GEODE_FIBER_RIGID_6DOF;
-        let (uax, vax) = (is_axial_fiber(ku), is_axial_fiber(kv));
-        let (usc, vsc) = (
-            ku == GEODE_FIBER_SCALAR_FIELD,
-            kv == GEODE_FIBER_SCALAR_FIELD,
-        );
-        let js = &mut j_src[ei * 36..(ei + 1) * 36];
-        let jd = &mut j_dst[ei * 36..(ei + 1) * 36];
-        let mid = e.edge_mid.unwrap_or([
-            0.5 * (p_c[u][0] + p_c[v][0]),
-            0.5 * (p_c[u][1] + p_c[v][1]),
-            0.5 * (p_c[u][2] + p_c[v][2]),
-        ]);
-        if upol && vpol {
-            for a in 0..3 {
-                js[a * 6 + a] = 1.0;
-                jd[a * 6 + a] = 1.0;
-            }
-            let (lu, lv) = (l_c[u], l_c[v]);
-            if lu > 0.0 && lv > 0.0 {
-                let l_bar = (lu * lv).sqrt();
-                let ru = [
-                    (mid[0] - p_c[u][0]) / lu,
-                    (mid[1] - p_c[u][1]) / lu,
-                    (mid[2] - p_c[u][2]) / lu,
-                ];
-                let rv = [
-                    (mid[0] - p_c[v][0]) / lv,
-                    (mid[1] - p_c[v][1]) / lv,
-                    (mid[2] - p_c[v][2]) / lv,
-                ];
-                set_neg_skew_into(js, 6, 0, 3, ru);
-                set_neg_skew_into(jd, 6, 0, 3, rv);
-                let (su, sv) = (rot_weight * l_bar / lu, rot_weight * l_bar / lv);
-                for a in 3..6 {
-                    js[a * 6 + a] = su;
-                    jd[a * 6 + a] = sv;
-                }
-            } else if lv > 0.0 {
-                let rv = [
-                    (p_c[u][0] - p_c[v][0]) / lv,
-                    (p_c[u][1] - p_c[v][1]) / lv,
-                    (p_c[u][2] - p_c[v][2]) / lv,
-                ];
-                set_neg_skew_into(jd, 6, 0, 3, rv);
-            } else if lu > 0.0 {
-                let ru = [
-                    (p_c[v][0] - p_c[u][0]) / lu,
-                    (p_c[v][1] - p_c[u][1]) / lu,
-                    (p_c[v][2] - p_c[u][2]) / lu,
-                ];
-                set_neg_skew_into(js, 6, 0, 3, ru);
-            }
-        } else if uax && vax {
-            for a in 3..6 {
-                js[a * 6 + a] = 1.0;
-                jd[a * 6 + a] = 1.0;
-            }
-        } else if usc && vsc {
-            js[0] = 1.0;
-            jd[0] = 1.0;
-        } else if usc && vpol {
-            js[0] = 1.0;
-            jd[0] = e.edge_dir[0];
-            jd[1] = e.edge_dir[1];
-            jd[2] = e.edge_dir[2];
-            if l_c[v] > 0.0 {
-                let rv = [
-                    (mid[0] - p_c[v][0]) / l_c[v],
-                    (mid[1] - p_c[v][1]) / l_c[v],
-                    (mid[2] - p_c[v][2]) / l_c[v],
-                ];
-                let nc = neg_n_cross_skew(e.edge_dir, rv);
-                jd[3] = nc[0];
-                jd[4] = nc[1];
-                jd[5] = nc[2];
-            }
-        } else if upol && vsc {
-            let neg_n = [-e.edge_dir[0], -e.edge_dir[1], -e.edge_dir[2]];
-            js[0] = neg_n[0];
-            js[1] = neg_n[1];
-            js[2] = neg_n[2];
-            jd[0] = 1.0;
-            if l_c[u] > 0.0 {
-                let ru = [
-                    (mid[0] - p_c[u][0]) / l_c[u],
-                    (mid[1] - p_c[u][1]) / l_c[u],
-                    (mid[2] - p_c[u][2]) / l_c[u],
-                ];
-                let nc = neg_n_cross_skew(neg_n, ru);
-                js[3] = nc[0];
-                js[4] = nc[1];
-                js[5] = nc[2];
-            }
-        }
-    }
-    (j_src, j_dst)
+pub(crate) struct GalerkinCoarseEdges {
+    pub edges: Vec<InternalEdge>,
+    pub j_src: Option<Vec<f32>>,
+    pub j_dst: Option<Vec<f32>>,
+    pub precomputed_w_gal: Option<Vec<f32>>,
+    pub k_deg_c_inter64: Vec<f64>,
 }
 
-pub(crate) fn build_coarse_3dof_fsi_maps(
-    edges: &[InternalEdge],
-    kind_c: &[u8],
-) -> Option<(Vec<f32>, Vec<f32>)> {
-    let has_cross = edges.iter().any(|e| {
-        (kind_c[e.src as usize] == GEODE_FIBER_SCALAR_FIELD)
-            ^ (kind_c[e.dst as usize] == GEODE_FIBER_SCALAR_FIELD)
-    });
-    if !has_cross {
-        return None;
-    }
-    let ne = edges.len();
-    let mut j_src = vec![0.0f32; ne * 9];
-    let mut j_dst = vec![0.0f32; ne * 9];
-    for (ei, e) in edges.iter().enumerate() {
-        let (su, sv) = (
-            kind_c[e.src as usize] == GEODE_FIBER_SCALAR_FIELD,
-            kind_c[e.dst as usize] == GEODE_FIBER_SCALAR_FIELD,
-        );
-        let js = &mut j_src[ei * 9..(ei + 1) * 9];
-        let jd = &mut j_dst[ei * 9..(ei + 1) * 9];
-        if su && sv {
-            js[0] = 1.0;
-            jd[0] = 1.0;
-        } else if su && !sv {
-            js[0] = 1.0;
-            jd[0] = e.edge_dir[0];
-            jd[1] = e.edge_dir[1];
-            jd[2] = e.edge_dir[2];
-        } else if !su && sv {
-            js[0] = -e.edge_dir[0];
-            js[1] = -e.edge_dir[1];
-            js[2] = -e.edge_dir[2];
-            jd[0] = 1.0;
-        } else {
-            js.copy_from_slice(&mat3_eye());
-            jd.copy_from_slice(&mat3_eye());
-        }
-    }
-    Some((j_src, j_dst))
+pub(crate) struct CoarsenEdgeCtx<'a> {
+    pub f2c: &'a [u32],
+    pub n_c: usize,
+    pub c_dof: usize,
+    pub b_tr64: Option<&'a [f64]>,
+    pub p_c: Option<&'a [[f32; 3]]>,
+    pub l_c: Option<&'a [f32]>,
+    pub kind_c: &'a [u8],
+    pub p_active_c: &'a [f32],
+    pub free_mask_c: &'a [bool],
+    pub use_true_sheaf: bool,
+    pub use_aniso_tensor_sheaf: bool,
+    pub use_galerkin_coarse: bool,
 }
 
-pub(crate) fn coarsen_edges(
+/// Coarsen inter-cluster edges and assemble Track 12 Galerkin Steiner edge tensors `W_gal_c`
+/// and exact coarse sheaf diagonal `K_deg_c_inter64` (matching `geode/sheaf.py:1882-2196`).
+pub(crate) fn coarsen_edges_galerkin(
     prev: &AmgLevel,
-    f2c: &[u32],
-    pos_prev: Option<&[[f32; 3]]>,
-) -> Vec<InternalEdge> {
-    type InterClusterEdge = ((u32, u32), InternalEdge, Option<[f32; 3]>);
-    let mut inter: Vec<InterClusterEdge> = Vec::new();
-    for &e in &prev.edges {
+    ctx: &CoarsenEdgeCtx<'_>,
+) -> GalerkinCoarseEdges {
+    let (
+        f2c,
+        n_c,
+        c_dof,
+        b_tr64,
+        p_c,
+        l_c,
+        kind_c,
+        p_active_c,
+        free_mask_c,
+        use_true_sheaf,
+        use_aniso_tensor_sheaf,
+        use_galerkin_coarse,
+    ) = (
+        ctx.f2c,
+        ctx.n_c,
+        ctx.c_dof,
+        ctx.b_tr64,
+        ctx.p_c,
+        ctx.l_c,
+        ctx.kind_c,
+        ctx.p_active_c,
+        ctx.free_mask_c,
+        ctx.use_true_sheaf,
+        ctx.use_aniso_tensor_sheaf,
+        ctx.use_galerkin_coarse,
+    );
+    let c_dd = c_dof * c_dof;
+    let d_f = prev.dof_dim;
+    let dd_f = d_f * d_f;
+    let mut k_deg_c_inter64 = vec![0.0f64; n_c * c_dd];
+
+    let w_gal_src: Option<&[f32]> = if !prev.edge_w_hat.is_empty() {
+        Some(&prev.edge_w_hat)
+    } else if !prev.edge_w_tilde.is_empty() {
+        Some(&prev.edge_w_tilde)
+    } else {
+        None
+    };
+
+    // Collect inter-cluster fine edges
+    struct InterItem {
+        u: u32,
+        v: u32,
+        ei: usize,
+        dir: [f32; 3],
+        mid64: Option<[f64; 3]>,
+    }
+    let pos_prev = prev.node_pos.as_deref();
+    let mut inter: Vec<InterItem> = Vec::new();
+    let mut mid_org = [0.0f64; 3];
+    let mut mid_cnt = 0usize;
+    for (ei, e) in prev.edges.iter().enumerate() {
         let (cu, cv) = (f2c[e.src as usize], f2c[e.dst as usize]);
         if cu == cv {
             continue;
@@ -379,35 +367,69 @@ pub(crate) fn coarsen_edges(
         } else {
             (cv, cu, -1.0f32)
         };
-        let mut e2 = e;
-        e2.edge_dir = [
-            e.edge_dir[0] * flip,
-            e.edge_dir[1] * flip,
-            e.edge_dir[2] * flip,
-        ];
-        let mid = e.edge_mid.or_else(|| {
-            pos_prev.map(|p| {
-                let (a, b) = (e.src as usize, e.dst as usize);
-                [
-                    0.5 * (p[a][0] + p[b][0]),
-                    0.5 * (p[a][1] + p[b][1]),
-                    0.5 * (p[a][2] + p[b][2]),
-                ]
-            })
+        let mid64 = e
+            .edge_mid
+            .map(|m| [f64::from(m[0]), f64::from(m[1]), f64::from(m[2])])
+            .or_else(|| {
+                pos_prev.map(|p| {
+                    let (a, b) = (e.src as usize, e.dst as usize);
+                    [
+                        0.5 * (f64::from(p[a][0]) + f64::from(p[b][0])),
+                        0.5 * (f64::from(p[a][1]) + f64::from(p[b][1])),
+                        0.5 * (f64::from(p[a][2]) + f64::from(p[b][2])),
+                    ]
+                })
+            });
+        if let Some(m) = mid64 {
+            for a in 0..3 {
+                mid_org[a] += m[a];
+            }
+            mid_cnt += 1;
+        }
+        inter.push(InterItem {
+            u,
+            v,
+            ei,
+            dir: [
+                e.edge_dir[0] * flip,
+                e.edge_dir[1] * flip,
+                e.edge_dir[2] * flip,
+            ],
+            mid64,
         });
-        inter.push(((u, v), e2, mid));
     }
-    inter.sort_by_key(|x| x.0);
-    let mut out = Vec::new();
+    if inter.is_empty() {
+        return GalerkinCoarseEdges {
+            edges: Vec::new(),
+            j_src: None,
+            j_dst: None,
+            precomputed_w_gal: None,
+            k_deg_c_inter64,
+        };
+    }
+    if mid_cnt > 0 {
+        let inv_m = 1.0 / (mid_cnt as f64);
+        for v in &mut mid_org {
+            *v *= inv_m;
+        }
+    }
+    inter.sort_by_key(|x| (x.u, x.v));
+
+    let mut edges = Vec::new();
+    let mut ce_mid64_list: Vec<Option<[f64; 3]>> = Vec::new();
+    let mut inter_to_ce = vec![0usize; inter.len()];
     let mut idx = 0usize;
     while idx < inter.len() {
-        let (u, v) = inter[idx].0;
+        let (u, v) = (inter[idx].u, inter[idx].v);
+        let ce_idx = edges.len();
         let (mut k_sum, mut kr_sum, mut l_acc, mut s_acc, mut iso_acc, mut aniso_acc) =
             (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
-        let (mut dir_acc, mut mid_acc, mut mid_w) = ([0.0f32; 3], [0.0f32; 3], 0.0f32);
+        let (mut dir_acc, mut mid_rel, mut mid_w) = ([0.0f32; 3], [0.0f64; 3], 0.0f64);
         let mut ek = 0u8;
-        while idx < inter.len() && inter[idx].0 == (u, v) {
-            let (_, e, mid) = inter[idx];
+        while idx < inter.len() && inter[idx].u == u && inter[idx].v == v {
+            inter_to_ce[idx] = ce_idx;
+            let item = &inter[idx];
+            let e = &prev.edges[item.ei];
             let k = e.stiffness.max(1e-12);
             k_sum += k;
             kr_sum += e.stiffness_rot;
@@ -416,36 +438,287 @@ pub(crate) fn coarsen_edges(
             iso_acc += k * e.iso_ratio;
             aniso_acc += k * e.edge_aniso;
             for a in 0..3 {
-                dir_acc[a] += k * e.edge_dir[a];
+                dir_acc[a] += k * item.dir[a];
             }
-            if let Some(m) = mid {
+            if let Some(m) = item.mid64 {
+                let wm = if let Some(ws) = w_gal_src {
+                    let b = &ws[item.ei * dd_f..(item.ei + 1) * dd_f];
+                    (f64::from(b[0]) + f64::from(b[d_f + 1]) + f64::from(b[2 * d_f + 2])).max(1e-30)
+                } else {
+                    f64::from(k).max(1e-30)
+                };
                 for a in 0..3 {
-                    mid_acc[a] += k * m[a];
+                    mid_rel[a] += wm * (m[a] - mid_org[a]);
                 }
-                mid_w += k;
+                mid_w += wm;
             }
             ek = ek.max(e.edge_kind);
             idx += 1;
         }
         let w = k_sum.max(1e-12);
+        let fine_avg_l = l_acc / w;
+        let ce_l = if let Some(pc) = p_c {
+            let dp = [
+                pc[v as usize][0] - pc[u as usize][0],
+                pc[v as usize][1] - pc[u as usize][1],
+                pc[v as usize][2] - pc[u as usize][2],
+            ];
+            let dist_c = dot3(dp, dp).sqrt();
+            if dist_c > 1e-6 * fine_avg_l.max(1e-8)
+                && ek != GEODE_EDGE_FSI_COUPLE
+                && ek != GEODE_EDGE_CONTACT
+            {
+                dist_c
+            } else {
+                fine_avg_l
+            }
+        } else {
+            fine_avg_l
+        };
         let (dir, _) = safe_unit3(dir_acc, 1e-8);
-        out.push(InternalEdge {
+        let ce_mid64 = (mid_w > 0.0).then(|| {
+            let inv_w = 1.0 / mid_w.max(1e-30);
+            [
+                mid_rel[0] * inv_w + mid_org[0],
+                mid_rel[1] * inv_w + mid_org[1],
+                mid_rel[2] * inv_w + mid_org[2],
+            ]
+        });
+        ce_mid64_list.push(ce_mid64);
+        edges.push(InternalEdge {
             src: u,
             dst: v,
             stiffness: k_sum,
             stiffness_rot: kr_sum,
-            rest_len: l_acc / w,
+            rest_len: ce_l,
             edge_dir: dir,
             strain: s_acc / w,
             edge_kind: ek,
             iso_ratio: iso_acc / w,
             edge_aniso: aniso_acc / w,
-            edge_mid: (mid_w > 1e-12).then_some([
-                mid_acc[0] / mid_w,
-                mid_acc[1] / mid_w,
-                mid_acc[2] / mid_w,
-            ]),
+            edge_mid: ce_mid64.map(|m| [m[0] as f32, m[1] as f32, m[2] as f32]),
         });
     }
-    out
+
+    let (j_src, j_dst) = if c_dof == 6
+        && use_true_sheaf
+        && let (Some(pc), Some(lc)) = (p_c, l_c)
+    {
+        let (js, jd) = build_coarse_6dof_edge_maps(&edges, pc, lc, kind_c, p_active_c, free_mask_c);
+        (Some(js), Some(jd))
+    } else if c_dof == 3 && use_true_sheaf {
+        match build_coarse_3dof_fsi_maps(&edges, kind_c) {
+            Some((js, jd)) => (Some(js), Some(jd)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let prev_use_j = use_true_sheaf && prev.j_src.is_some() && prev.j_dst.is_some();
+    let mut precomputed_w_gal = None;
+    if use_galerkin_coarse && let Some(ws) = w_gal_src {
+        if use_aniso_tensor_sheaf {
+            let n_ce = edges.len();
+            let mut w_gal_c64 = vec![0.0f64; n_ce * c_dd];
+            let rot_scale_of_3x3 = |blk6: &[f32]| -> f64 {
+                let mut tr = 0.0f64;
+                let mut f2 = 0.0f64;
+                for r in 0..3 {
+                    tr += f64::from(blk6[(r + 3) * 6 + (r + 3)]);
+                    for c in 0..3 {
+                        let v = f64::from(blk6[(r + 3) * 6 + (c + 3)]);
+                        f2 += v * v;
+                    }
+                }
+                if tr > 1e-12 {
+                    f2 / tr
+                } else {
+                    0.0
+                }
+            };
+            let (mut s_uc_ce, mut s_vc_ce) = (vec![0.0f64; n_ce], vec![0.0f64; n_ce]);
+            if c_dof == 6
+                && let (Some(js_c), Some(jd_c)) = (j_src.as_deref(), j_dst.as_deref())
+            {
+                for ce in 0..n_ce {
+                    s_uc_ce[ce] = rot_scale_of_3x3(&js_c[ce * 36..(ce + 1) * 36]);
+                    s_vc_ce[ce] = rot_scale_of_3x3(&jd_c[ce * 36..(ce + 1) * 36]);
+                }
+            }
+
+            for (pos_i, item) in inter.iter().enumerate() {
+                let ce = inter_to_ce[pos_i];
+                let w_f = &ws[item.ei * dd_f..(item.ei + 1) * dd_f];
+                let dst = &mut w_gal_c64[ce * c_dd..(ce + 1) * c_dd];
+                if c_dof == 3 {
+                    for k in 0..9 {
+                        dst[k] += f64::from(w_f[k]);
+                    }
+                    continue;
+                }
+                let e_f = &prev.edges[item.ei];
+                let (uf, vf) = (e_f.src as usize, e_f.dst as usize);
+                let both_ax =
+                    is_axial_fiber(prev.fiber_kind[uf]) && is_axial_fiber(prev.fiber_kind[vf]);
+                if both_ax {
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            let val = if d_f == 3 {
+                                f64::from(w_f[r * 3 + c])
+                            } else {
+                                f64::from(w_f[(r + 3) * 6 + (c + 3)])
+                            };
+                            dst[(r + 3) * 6 + (c + 3)] += val;
+                        }
+                    }
+                    continue;
+                }
+                for r in 0..3 {
+                    for c in 0..3 {
+                        dst[r * 6 + c] += f64::from(w_f[r * d_f + c]);
+                    }
+                }
+                let (s_uc, s_vc) = (s_uc_ce[ce], s_vc_ce[ce]);
+                if s_uc > 1e-8 && s_vc > 1e-8 {
+                    if d_f == 6
+                        && let Some(b64) = b_tr64
+                    {
+                        let (ju_sc, jv_sc) = if prev_use_j {
+                            let pjs =
+                                &prev.j_src.as_deref().unwrap()[item.ei * 36..(item.ei + 1) * 36];
+                            let pjd =
+                                &prev.j_dst.as_deref().unwrap()[item.ei * 36..(item.ei + 1) * 36];
+                            (rot_scale_of_3x3(pjs), rot_scale_of_3x3(pjd))
+                        } else {
+                            (1.0, 1.0)
+                        };
+                        let s_uf = (ju_sc * b64[uf * 36 + 3 * 6 + 3]).abs();
+                        let s_vf = (jv_sc * b64[vf * 36 + 3 * 6 + 3]).abs();
+                        let rot_sc =
+                            (0.5 * ((s_uf / s_uc).powi(2) + (s_vf / s_vc).powi(2))).clamp(0.0, 4.0);
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                dst[(r + 3) * 6 + (c + 3)] +=
+                                    rot_sc * f64::from(w_f[(r + 3) * 6 + (c + 3)]);
+                            }
+                        }
+                    }
+                    if let (Some(lc), Some(m_f), Some(m_c)) = (l_c, item.mid64, ce_mid64_list[ce]) {
+                        let l_eff = (f64::from(lc[edges[ce].src as usize]) * s_uc).max(1e-12);
+                        let dr = [
+                            (m_f[0] - m_c[0]) / l_eff,
+                            (m_f[1] - m_c[1]) / l_eff,
+                            (m_f[2] - m_c[2]) / l_eff,
+                        ];
+                        let s_dr = [0.0, -dr[2], dr[1], dr[2], 0.0, -dr[0], -dr[1], dr[0], 0.0];
+                        let mut w_pol = [0.0f64; 9];
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                w_pol[r * 3 + c] = f64::from(w_f[r * d_f + c]);
+                            }
+                        }
+                        let mut w_st = [0.0f64; 9];
+                        j_t_w_j_f64(&s_dr, &w_pol, 3, &mut w_st);
+                        for r in 0..3 {
+                            for c in 0..3 {
+                                dst[(r + 3) * 6 + (c + 3)] += w_st[r * 3 + c];
+                            }
+                        }
+                    }
+                }
+            }
+            let mut w_gal_f32 = vec![0.0f32; n_ce * c_dd];
+            let (mut ku_s, mut kv_s) = ([0.0f64; 36], [0.0f64; 36]);
+            let (mut jsc64, mut jdc64) = ([0.0f64; 36], [0.0f64; 36]);
+            for (ce, e) in edges.iter().enumerate() {
+                let blk = &mut w_gal_c64[ce * c_dd..(ce + 1) * c_dd];
+                for r in 0..c_dof {
+                    for c in r..c_dof {
+                        let sym = 0.5 * (blk[r * c_dof + c] + blk[c * c_dof + r]);
+                        blk[r * c_dof + c] = sym;
+                        blk[c * c_dof + r] = sym;
+                    }
+                }
+                for k in 0..c_dd {
+                    w_gal_f32[ce * c_dd + k] = blk[k] as f32;
+                }
+                if let (Some(js_c), Some(jd_c)) = (j_src.as_deref(), j_dst.as_deref()) {
+                    for k in 0..c_dd {
+                        jsc64[k] = f64::from(js_c[ce * c_dd + k]);
+                        jdc64[k] = f64::from(jd_c[ce * c_dd + k]);
+                    }
+                    j_t_w_j_f64(&jsc64[..c_dd], blk, c_dof, &mut ku_s[..c_dd]);
+                    j_t_w_j_f64(&jdc64[..c_dd], blk, c_dof, &mut kv_s[..c_dd]);
+                } else {
+                    ku_s[..c_dd].copy_from_slice(blk);
+                    kv_s[..c_dd].copy_from_slice(blk);
+                }
+                let (su, sv) = (e.src as usize, e.dst as usize);
+                for k in 0..c_dd {
+                    k_deg_c_inter64[su * c_dd + k] += ku_s[k];
+                    k_deg_c_inter64[sv * c_dd + k] += kv_s[k];
+                }
+            }
+            precomputed_w_gal = Some(w_gal_f32);
+        } else {
+            // Non-anisotropic Galerkin ablation: accumulate B^T J^T W J B directly
+            let (mut w64, mut kf, mut jf64) = ([0.0f64; 36], [0.0f64; 36], [0.0f64; 36]);
+            let b_stride = d_f * c_dof;
+            for item in &inter {
+                let e_f = &prev.edges[item.ei];
+                let (uf, vf) = (e_f.src as usize, e_f.dst as usize);
+                for k in 0..dd_f {
+                    w64[k] = f64::from(ws[item.ei * dd_f + k]);
+                }
+                for (node_f, j_opt) in [(uf, prev.j_src.as_deref()), (vf, prev.j_dst.as_deref())] {
+                    let c_idx = f2c[node_f] as usize;
+                    if prev_use_j && let Some(js) = j_opt {
+                        for k in 0..dd_f {
+                            jf64[k] = f64::from(js[item.ei * dd_f + k]);
+                        }
+                        j_t_w_j_f64(&jf64[..dd_f], &w64[..dd_f], d_f, &mut kf[..dd_f]);
+                    } else {
+                        kf[..dd_f].copy_from_slice(&w64[..dd_f]);
+                    }
+                    if let Some(b64) = b_tr64 {
+                        let bi = &b64[node_f * b_stride..(node_f + 1) * b_stride];
+                        let mut kb = [0.0f64; 36];
+                        for r in 0..d_f {
+                            for col in 0..c_dof {
+                                let mut acc = 0.0f64;
+                                for k in 0..d_f {
+                                    acc += kf[r * d_f + k] * bi[k * c_dof + col];
+                                }
+                                kb[r * c_dof + col] = acc;
+                            }
+                        }
+                        let dst = &mut k_deg_c_inter64[c_idx * c_dd..(c_idx + 1) * c_dd];
+                        for r in 0..c_dof {
+                            for col in 0..c_dof {
+                                let mut acc = 0.0f64;
+                                for k in 0..d_f {
+                                    acc += bi[k * c_dof + r] * kb[k * c_dof + col];
+                                }
+                                dst[r * c_dof + col] += acc;
+                            }
+                        }
+                    } else {
+                        let dst = &mut k_deg_c_inter64[c_idx * c_dd..(c_idx + 1) * c_dd];
+                        for k in 0..c_dd {
+                            dst[k] += kf[k];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    GalerkinCoarseEdges {
+        edges,
+        j_src,
+        j_dst,
+        precomputed_w_gal,
+        k_deg_c_inter64,
+    }
 }

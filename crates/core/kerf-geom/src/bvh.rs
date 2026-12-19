@@ -70,22 +70,53 @@ fn max_abs3(v: [f64; 3]) -> f64 {
 }
 
 #[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+pub(crate) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ]
+}
+
+#[inline]
+pub(crate) fn len3(a: [f64; 3]) -> f64 {
+    dot3(a, a).sqrt()
+}
+
+#[inline]
+pub(crate) fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    len3(sub3(a, b))
+}
+
+#[inline]
+pub(crate) fn point_segment_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
+    let ab = sub3(b, a);
+    let ab2 = dot3(ab, ab);
+    if ab2 <= 1e-15 {
+        return dist3(p, a);
+    }
+    let t = (dot3(sub3(p, a), ab) / ab2).clamp(0.0, 1.0);
+    dist3(p, add3(a, mul3(ab, t)))
 }
 
 /// Scale-invariant unit vector helper safe for both near-`f64::MAX` and subnormal inputs.
@@ -834,6 +865,45 @@ pub fn golden_angle_cone_ray(
     let idx = k.min(count - 1);
     let alpha = half_angle_rad.clamp(0.0, std::f64::consts::PI);
     golden_angle_cone_ray_in_basis(idx, count, alpha, t1, t2, unit_axis)
+}
+
+/// Solve symmetric positive-definite linear system $A x = b$ ($n \times n$, row-major) via
+/// Cholesky factorization $A = L L^\top$. Returns `None` if not numerically SPD.
+pub(crate) fn solve_spd_cholesky(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    let mut l = vec![0.0f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[i * n + j];
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-18 {
+                    return None;
+                }
+                l[i * n + j] = sum.sqrt();
+            } else {
+                l[i * n + j] = sum / l[j * n + j];
+            }
+        }
+    }
+    let mut y = vec![0.0f64; n];
+    for i in 0..n {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i * n + k] * y[k];
+        }
+        y[i] = sum / l[i * n + i];
+    }
+    let mut x = vec![0.0f64; n];
+    for i in (0..n).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..n {
+            sum -= l[k * n + i] * x[k];
+        }
+        x[i] = sum / l[i * n + i];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
 #[cfg(test)]

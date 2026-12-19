@@ -22,6 +22,7 @@ pub mod avoid;
 pub mod cache;
 mod corot;
 pub mod coupling;
+mod diff_rollout;
 pub mod director;
 pub mod fluid;
 pub mod fracture;
@@ -45,9 +46,9 @@ pub use arena::{
 };
 pub use articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,
-    ArticulationConfig, ArticulationContactPatch, ArticulationState, HydroelasticParams,
-    HydroelasticPatch, JointActuator, LoopClosureConstraint, LoopConstraintKind, SpatialMat,
-    SpatialVec,
+    ArticulationConfig, ArticulationContactPatch, ArticulationState, HillMuscleSpec,
+    HydroelasticParams, HydroelasticPatch, JointActuator, LoopClosureConstraint,
+    LoopConstraintKind, SpatialMat, SpatialVec, TendonSpec, TendonWaypoint,
 };
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::{
@@ -58,6 +59,12 @@ pub use coupling::{
     couple_cloth_with_solids, couple_rod_with_solids, step_rigid_bodies_xpbd,
     CoupledMultiphysicsWorld, CouplingStepReport, DynamicSolid, SolidGeometry, SolidOwner,
     SolidReaction, SolidSample,
+};
+pub use diff_rollout::{
+    backprop_surface_rollout, backprop_tet_rollout, diff_articulation_torque_rollout,
+    rollout_surface_checkpointed, rollout_tet_checkpointed, ArticulationAdjointResult,
+    StepStateLossGrads, SurfaceRolloutAdjoint, SurfaceRolloutTrajectory, TetRolloutAdjoint,
+    TetRolloutTrajectory,
 };
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{

@@ -546,6 +546,7 @@ mod tests {
                 friction: 0.7,
                 restitution: 0.05,
             }),
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         ArticulationState::new(skel, ArticulationConfig::default())

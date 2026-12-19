@@ -205,7 +205,7 @@ impl MultimodalSensorRig {
         let lidars = if self.spec.lidars.is_empty() {
             Vec::new()
         } else {
-            let mesh = env.build_acoustic_bvh_mesh();
+            let mesh = env.cached_acoustic_bvh_mesh();
             self.spec
                 .lidars
                 .iter()
@@ -268,7 +268,7 @@ impl MultimodalSensorRig {
         camera_idx: usize,
         duration_sec: f64,
     ) -> Vec<u8> {
-        let mesh = env.build_acoustic_bvh_mesh();
+        let mesh = env.cached_acoustic_bvh_mesh();
         let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
         if !mesh.materials.is_empty() {
             scene.tri_materials = Some(&mesh.materials);
@@ -501,6 +501,288 @@ pub fn synthesize_surface_modal_foley(
     listener: FoleyListener,
 ) -> Vec<f32> {
     synthesize_custom_modal_foley(impacts, duration_sec, listener)
+}
+
+/// Step-indexed shared [`crate::env::AcousticBvhMesh`] cache shared across LiDAR, CPU AOV
+/// raycasting, spatial foley, and 4D acoustics so ONE BVH build serves all observers per step.
+#[derive(Default, Debug)]
+pub(crate) struct StepBvhCache {
+    slot: std::sync::Mutex<Option<(usize, std::sync::Arc<crate::env::AcousticBvhMesh>)>>,
+    builds: std::sync::atomic::AtomicU64,
+}
+
+impl Clone for StepBvhCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl StepBvhCache {
+    pub(crate) fn get_or_build(
+        &self,
+        step_index: usize,
+        build: impl FnOnce() -> crate::env::AcousticBvhMesh,
+    ) -> std::sync::Arc<crate::env::AcousticBvhMesh> {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_step, ref mesh)) = *guard
+            && cached_step == step_index
+        {
+            return std::sync::Arc::clone(mesh);
+        }
+        let mesh = std::sync::Arc::new(build());
+        self.builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *guard = Some((step_index, std::sync::Arc::clone(&mesh)));
+        mesh
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    pub(crate) fn build_count(&self) -> u64 {
+        self.builds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn build_env_dynamic_solids(env: &SimEnv) -> Vec<kerf_sim::DynamicSolid> {
+    use kerf_geom::skel::LinkShape;
+    use kerf_sim::coupling::{DynamicSolid, SolidGeometry, SolidOwner};
+    use kerf_sim::world::Collider;
+
+    let mut solids = Vec::new();
+    for (li, j) in env.articulation.skeleton.joints.iter().enumerate() {
+        let pose = env.articulation.link_poses()[li];
+        let twist = env.articulation.link_twists()[li];
+        for col in j.all_colliders() {
+            let geometry = match col.shape {
+                LinkShape::Sphere { radius } => SolidGeometry::Sphere { radius },
+                LinkShape::Box { half_extents } => SolidGeometry::Box { half_extents },
+                LinkShape::Capsule { radius, length } => SolidGeometry::Capsule { radius, length },
+            };
+            solids.push(DynamicSolid {
+                owner: SolidOwner::ArticulationLink {
+                    articulation: 0,
+                    link: li,
+                },
+                geometry,
+                pose: pose.compose(&col.local_pose),
+                twist,
+                friction: col.friction,
+                drag_coeff: 1.0,
+            });
+        }
+    }
+    for (pi, body) in env.props.iter().enumerate() {
+        let geom = match body.collider {
+            Collider::Sphere { radius } => Some(SolidGeometry::Sphere { radius }),
+            Collider::Box { half_extents } => Some(SolidGeometry::Box { half_extents }),
+            _ => None,
+        };
+        if let Some(geometry) = geom {
+            solids.push(DynamicSolid {
+                owner: SolidOwner::RigidBody(pi),
+                geometry,
+                pose: body.pose,
+                twist: body.twist,
+                friction: body.friction,
+                drag_coeff: 1.0,
+            });
+        }
+    }
+    solids
+}
+
+fn inject_solid_reactions_into_env(
+    env: &mut SimEnv,
+    solids: &[kerf_sim::DynamicSolid],
+    reactions: &[kerf_sim::SolidReaction],
+    dt: f64,
+) {
+    use kerf_sim::coupling::SolidOwner;
+    if dt <= 0.0 {
+        return;
+    }
+    for (solid, r) in solids.iter().zip(reactions.iter()) {
+        if r.contact_samples == 0 {
+            continue;
+        }
+        let m_added = r.added_mass.max(0.0);
+        match solid.owner {
+            SolidOwner::ArticulationLink { link, .. } => {
+                if let Some(j) = env.articulation.skeleton.joints.get(link) {
+                    let m_link = j.inertia.mass.max(1e-3);
+                    let alpha = m_link / (m_link + m_added);
+                    let f = [0, 1, 2].map(|k| r.linear_impulse[k] * alpha / dt);
+                    let t = [0, 1, 2].map(|k| r.angular_impulse[k] * alpha / dt);
+                    env.articulation
+                        .add_external_wrench_world(link, [t[0], t[1], t[2], f[0], f[1], f[2]]);
+                }
+            }
+            SolidOwner::RigidBody(bi) => {
+                if let Some(b) = env.props.get_mut(bi)
+                    && b.is_dynamic()
+                {
+                    let inv_m_eff = 1.0 / (1.0 / b.inv_mass + m_added);
+                    for k in 0..3 {
+                        b.twist.v[k] += r.linear_impulse[k] * inv_m_eff;
+                    }
+                }
+            }
+            SolidOwner::Kinematic(_) => {}
+        }
+    }
+}
+
+/// Dispatch two-way solid-coupled batched GPU MPM across all $B$ environments in ONE GPU batch
+/// submission, injecting Robin-stabilized reaction wrenches back into each env's articulation/props.
+pub(crate) fn step_vec_env_mpm_coupled_batch(
+    envs: &mut [SimEnv],
+    actions: &[crate::env::EnvAction],
+    mut step_coupled: impl FnMut(
+        &mut [kerf_sim::mpm::MpmSolver],
+        f64,
+        &[Vec<kerf_sim::DynamicSolid>],
+    ) -> Option<Vec<Vec<kerf_sim::SolidReaction>>>,
+    mut step_solvers: impl FnMut(&mut [kerf_sim::mpm::MpmSolver], f64) -> bool,
+) -> Option<kerf_media::error::Result<Vec<crate::env::EnvStepResult>>> {
+    use rayon::prelude::*;
+
+    if envs.len() <= 1 {
+        return None;
+    }
+    let can_batch = envs.iter().all(|e| {
+        e.field_kernel.is_none()
+            && e.multiphysics.as_ref().is_some_and(|w| {
+                w.mpm.is_some()
+                    && w.fluid.is_none()
+                    && w.cloth.is_none()
+                    && w.rods.is_empty()
+                    && w.tet_bodies.is_empty()
+                    && w.fracture.is_none()
+            })
+    });
+    if !can_batch {
+        return None;
+    }
+    let fps = if envs[0].spec.fps.is_finite() && envs[0].spec.fps > 0.0 {
+        envs[0].spec.fps
+    } else {
+        24.0
+    };
+    let substeps = envs[0].spec.substeps.max(1);
+    let same_clock = envs.iter().all(|e| {
+        (e.spec.fps - envs[0].spec.fps).abs() < 1e-9 && e.spec.substeps == envs[0].spec.substeps
+    });
+    if !same_clock {
+        return None;
+    }
+    let dt = (1.0 / fps) / (substeps as f64);
+    let mut mpm_batch: Vec<kerf_sim::mpm::MpmSolver> = envs
+        .iter_mut()
+        .filter_map(|e| e.multiphysics.as_mut().and_then(|w| w.mpm.take()))
+        .collect();
+    if mpm_batch.len() != envs.len() {
+        for (env, mpm) in envs.iter_mut().zip(mpm_batch) {
+            if let Some(ref mut w) = env.multiphysics {
+                w.mpm = Some(mpm);
+            }
+        }
+        return None;
+    }
+
+    let solids_per_env: Vec<Vec<kerf_sim::DynamicSolid>> =
+        envs.iter().map(build_env_dynamic_solids).collect();
+    let any_solids = solids_per_env.iter().any(|s| !s.is_empty());
+    let mut accum_reactions: Vec<Vec<kerf_sim::SolidReaction>> = solids_per_env
+        .iter()
+        .map(|s| vec![kerf_sim::SolidReaction::default(); s.len()])
+        .collect();
+    let mut all_ok = true;
+    for _ in 0..substeps {
+        if any_solids {
+            if let Some(per_env_r) = step_coupled(&mut mpm_batch, dt, &solids_per_env) {
+                for (acc_env, r_env) in accum_reactions.iter_mut().zip(per_env_r.iter()) {
+                    for (a, r) in acc_env.iter_mut().zip(r_env.iter()) {
+                        for k in 0..3 {
+                            a.linear_impulse[k] += r.linear_impulse[k];
+                            a.angular_impulse[k] += r.angular_impulse[k];
+                        }
+                        a.contact_samples += r.contact_samples;
+                        a.added_mass += r.added_mass;
+                    }
+                }
+            } else {
+                all_ok = false;
+                break;
+            }
+        } else if !step_solvers(&mut mpm_batch, dt) {
+            all_ok = false;
+            break;
+        }
+    }
+    if !all_ok {
+        for (env, mpm) in envs.iter_mut().zip(mpm_batch) {
+            if let Some(ref mut w) = env.multiphysics {
+                w.mpm = Some(mpm);
+            }
+        }
+        return None;
+    }
+
+    let dt_frame = 1.0 / fps;
+    for ((env, solids), reactions) in envs
+        .iter_mut()
+        .zip(solids_per_env.iter())
+        .zip(accum_reactions.iter())
+    {
+        inject_solid_reactions_into_env(env, solids, reactions, dt_frame);
+    }
+
+    let default_action = crate::env::EnvAction::default();
+    let results: kerf_media::error::Result<Vec<crate::env::EnvStepResult>> = envs
+        .par_iter_mut()
+        .enumerate()
+        .map(|(i, env)| env.step(actions.get(i).unwrap_or(&default_action)))
+        .collect();
+    for (env, mpm) in envs.iter_mut().zip(mpm_batch) {
+        if let Some(ref mut w) = env.multiphysics {
+            w.mpm = Some(mpm);
+        }
+    }
+    match results {
+        Ok(mut res) => {
+            for (env, r) in envs.iter().zip(res.iter_mut()) {
+                r.obs = env.build_observation(None);
+            }
+            Some(Ok(res))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Synchronize one [`SimEnv`] snapshot into a unified 6-buffer [`kerf_sim::WorldArena`].
+pub(crate) fn sync_env_arena_snapshot(env: &SimEnv) -> kerf_sim::WorldArena {
+    let mut arena = kerf_sim::WorldArena::new();
+    let dt = if env.spec.fps.is_finite() && env.spec.fps > 0.0 {
+        1.0 / env.spec.fps
+    } else {
+        1.0 / 24.0
+    };
+    let mut coupled = env.multiphysics.clone().unwrap_or_default();
+    coupled.gravity = env.spec.gravity;
+    coupled.articulations.clear();
+    coupled.articulations.push(env.articulation.clone());
+    coupled.rigid_bodies = env.props.clone();
+    arena.sync_from_coupled(&coupled, dt, env.step_index as u32, env.time_sec);
+    arena
 }
 
 #[cfg(test)]

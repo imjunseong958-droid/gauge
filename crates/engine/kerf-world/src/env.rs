@@ -30,7 +30,7 @@ use kerf_interchange::urdf::read_urdf;
 use kerf_media::error::{EngineError, Result};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::coupling::CoupledMultiphysicsWorld;
-use kerf_sim::mpm::{MpmMaterial, MpmSolver};
+use kerf_sim::mpm::MpmMaterial;
 use kerf_sim::world::{Collider, RigidBody};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -757,7 +757,9 @@ pub struct SimEnv {
     pub multiphysics: Option<CoupledMultiphysicsWorld>,
     last_momentum_residual: f64,
     /// Optional compiled `KernelDomain::Field` external spacetime force field.
-    field_kernel: Option<crate::sim_graph::CompiledFieldKernel>,
+    pub(crate) field_kernel: Option<crate::sim_graph::CompiledFieldKernel>,
+    /// Step-indexed shared `UnifiedLBVH` cache across LiDAR, CPU AOVs, and 4D acoustics.
+    bvh_cache: crate::sensors_foley::StepBvhCache,
 }
 
 impl SimEnv {
@@ -844,6 +846,7 @@ impl SimEnv {
             multiphysics: None,
             last_momentum_residual: 0.0,
             field_kernel,
+            bvh_cache: crate::sensors_foley::StepBvhCache::default(),
             spec,
             base_skeleton,
             rest_robot_geo,
@@ -956,6 +959,7 @@ impl SimEnv {
 
         self.step_index = 0;
         self.time_sec = 0.0;
+        self.bvh_cache.invalidate();
         self.stiffness_scale = stiffness_scale;
         self.light_dir = light_dir;
         self.light_intensity = light_intensity;
@@ -1136,6 +1140,7 @@ impl SimEnv {
 
         self.step_index += 1;
         self.time_sec = self.step_index as f64 * dt_frame;
+        self.bvh_cache.invalidate();
 
         let min_prop_y = self
             .props
@@ -1533,6 +1538,18 @@ impl SimEnv {
         }
     }
 
+    /// Return the step-cached [`AcousticBvhMesh`] (building ONE `UnifiedLBVH` per step and
+    /// sharing it across LiDAR, CPU AOV raycasting, spatial foley, and 4D acoustics).
+    pub fn cached_acoustic_bvh_mesh(&self) -> std::sync::Arc<AcousticBvhMesh> {
+        self.bvh_cache
+            .get_or_build(self.step_index, || self.build_acoustic_bvh_mesh())
+    }
+
+    /// Total number of [`UnifiedLBVH`] builds performed by [`Self::cached_acoustic_bvh_mesh`].
+    pub fn bvh_cache_builds(&self) -> u64 {
+        self.bvh_cache.build_count()
+    }
+
     fn resolved_acoustic_sources_and_listener(
         &self,
         camera_idx: usize,
@@ -1624,7 +1641,7 @@ impl SimEnv {
         &self,
         camera_idx: usize,
     ) -> Vec<kerf_geom::acoustics::AcousticTransfer> {
-        let mesh = self.build_acoustic_bvh_mesh();
+        let mesh = self.cached_acoustic_bvh_mesh();
         let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
         if !mesh.materials.is_empty() {
             scene.tri_materials = Some(&mesh.materials);
@@ -1661,7 +1678,7 @@ impl SimEnv {
         sample_rate: u32,
         num_samples: usize,
     ) -> kerf_oracle::AcousticFrameRequest {
-        let mesh = self.build_acoustic_bvh_mesh();
+        let mesh = self.cached_acoustic_bvh_mesh();
         let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
         if !mesh.materials.is_empty() {
             scene.tri_materials = Some(&mesh.materials);
@@ -1773,7 +1790,7 @@ impl SimEnv {
             ..
         } = soup;
 
-        let mut bvh: Option<UnifiedLBVH> = None;
+        let mut cached_bvh: Option<std::sync::Arc<AcousticBvhMesh>> = None;
         let cam_poses = self.resolved_camera_poses();
         let light_dir = self.light_dir;
         let light_col = [
@@ -1904,8 +1921,9 @@ impl SimEnv {
                     gpu_out.entity_id,
                 )
             } else {
-                let bvh_ref =
-                    bvh.get_or_insert_with(|| UnifiedLBVH::build_lbvh(&positions, &triangles));
+                let bvh_ref = &cached_bvh
+                    .get_or_insert_with(|| self.cached_acoustic_bvh_mesh())
+                    .bvh;
 
                 let mut rgb = vec![0.0f32; n_px * 3];
                 let mut depth = vec![f32::INFINITY; n_px];
@@ -2175,7 +2193,7 @@ impl SimEnv {
         p_world
     }
 
-    fn build_observation(&self, rendered: Option<&[CameraAovFrame]>) -> EnvObservation {
+    pub(crate) fn build_observation(&self, rendered: Option<&[CameraAovFrame]>) -> EnvObservation {
         let link_poses: Vec<Pose6D> = self
             .articulation
             .link_poses()
@@ -2328,81 +2346,26 @@ impl VecSimEnv {
     ///
     /// When `B > 1`, a [`crate::backend::SimGpuBackend`] is registered, and every environment runs
     /// an active MPM continuum without custom per-particle CPU wrangles, all $B$ MPM solvers are
-    /// dispatched in ONE batched GPU submission via [`crate::backend::SimGpuBackend::step_mpm_batch_solvers`]
-    /// while articulations/props/sensors step in parallel.
+    /// dispatched in ONE two-way solid-coupled GPU batch via
+    /// [`crate::backend::SimGpuBackend::step_mpm_batch_coupled`] while articulations, props, and
+    /// sensors step in parallel.
     pub fn step_all(&mut self, actions: &[EnvAction]) -> Result<Vec<EnvStepResult>> {
-        let default_action = EnvAction::default();
-        let can_batch_mpm = self.envs.len() > 1
-            && crate::backend::sim_gpu_backend().is_some()
-            && self.envs.iter().all(|e| {
-                e.field_kernel.is_none()
-                    && e.props.is_empty()
-                    && e.multiphysics.as_ref().is_some_and(|w| {
-                        w.mpm.is_some()
-                            && w.fluid.is_none()
-                            && w.cloth.is_none()
-                            && w.rods.is_empty()
-                    })
-            });
-        if can_batch_mpm && let Some(backend) = crate::backend::sim_gpu_backend() {
-            let fps = if self.envs[0].spec.fps.is_finite() && self.envs[0].spec.fps > 0.0 {
-                self.envs[0].spec.fps
-            } else {
-                24.0
-            };
-            let substeps = self.envs[0].spec.substeps.max(1);
-            let dt = (1.0 / fps) / (substeps as f64);
-            let same_clock = self.envs.iter().all(|e| {
-                (e.spec.fps - self.envs[0].spec.fps).abs() < 1e-9
-                    && e.spec.substeps == self.envs[0].spec.substeps
-            });
-            if same_clock {
-                let mut mpm_batch: Vec<MpmSolver> = self
-                    .envs
-                    .iter_mut()
-                    .filter_map(|e| e.multiphysics.as_mut().and_then(|w| w.mpm.take()))
-                    .collect();
-                if mpm_batch.len() == self.envs.len() {
-                    let mut all_ok = true;
-                    for _ in 0..substeps {
-                        if backend.step_mpm_batch_solvers(&mut mpm_batch, dt).is_none() {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    if all_ok {
-                        // Step articulation/metrics/sensors in parallel while MPM is already stepped.
-                        let results: Result<Vec<EnvStepResult>> = self
-                            .envs
-                            .par_iter_mut()
-                            .enumerate()
-                            .map(|(i, env)| {
-                                let act = actions.get(i).unwrap_or(&default_action);
-                                env.step(act)
-                            })
-                            .collect();
-                        for (env, mpm) in self.envs.iter_mut().zip(mpm_batch) {
-                            if let Some(ref mut w) = env.multiphysics {
-                                w.mpm = Some(mpm);
-                            }
-                        }
-                        if let Ok(mut res) = results {
-                            for (env, r) in self.envs.iter().zip(res.iter_mut()) {
-                                r.obs = env.build_observation(None);
-                            }
-                            return Ok(res);
-                        }
-                        return results;
-                    }
-                }
-                // Restore MPM solvers before falling back to standard coupled CPU/per-env stepping.
-                for (env, mpm) in self.envs.iter_mut().zip(mpm_batch) {
-                    if let Some(ref mut w) = env.multiphysics {
-                        w.mpm = Some(mpm);
-                    }
-                }
-            }
+        if self.envs.len() > 1
+            && let Some(backend) = crate::backend::sim_gpu_backend()
+            && let Some(res) = crate::sensors_foley::step_vec_env_mpm_coupled_batch(
+                &mut self.envs,
+                actions,
+                |batch, dt, solids| {
+                    backend
+                        .step_mpm_batch_coupled(batch, dt, solids)
+                        .map(|(r, _)| r)
+                },
+                |batch, dt| backend.step_mpm_batch_solvers(batch, dt).is_some(),
+            )
+        {
+            return res;
         }
+        let default_action = EnvAction::default();
         self.envs
             .par_iter_mut()
             .enumerate()
@@ -2410,6 +2373,15 @@ impl VecSimEnv {
                 let act = actions.get(i).unwrap_or(&default_action);
                 env.step(act)
             })
+            .collect()
+    }
+
+    /// Synchronize all $B$ environments into unified 6-buffer [`kerf_sim::WorldArena`]s in
+    /// parallel so downstream GPU/diffusion/logging consumers read one homogeneous state layout.
+    pub fn step_arenas_batched(&self) -> Vec<kerf_sim::WorldArena> {
+        self.envs
+            .par_iter()
+            .map(crate::sensors_foley::sync_env_arena_snapshot)
             .collect()
     }
 
@@ -3450,5 +3422,51 @@ mod tests {
         let manifest: Kpb2Manifest = parsed.manifest_as().expect("valid Kpb2Manifest");
         assert!(!manifest.stream_c[0].entities.is_empty());
         assert!(manifest.stream_c[0].audio_window.is_some());
+    }
+
+    #[test]
+    fn shared_step_bvh_cache_and_batched_arenas() {
+        let mut spec = sample_env_spec();
+        spec.substeps = 2;
+        spec.cameras[0].width = 16;
+        spec.cameras[0].height = 12;
+
+        let mut env = SimEnv::new(spec.clone()).unwrap();
+        assert_eq!(env.bvh_cache_builds(), 0);
+        let _m1 = env.cached_acoustic_bvh_mesh();
+        let _tr = env.solve_acoustic_transfers(0);
+        let _req = env.spatial_audio_request(0, 48_000, 256);
+        let _aovs = env.render_multiview_aovs().unwrap();
+        assert_eq!(
+            env.bvh_cache_builds(),
+            1,
+            "all observers in the same step must share ONE cached UnifiedLBVH build"
+        );
+
+        env.step(&EnvAction { values: vec![0.15] }).unwrap();
+        let _m2 = env.cached_acoustic_bvh_mesh();
+        let _tr2 = env.solve_acoustic_transfers(0);
+        assert_eq!(
+            env.bvh_cache_builds(),
+            2,
+            "advancing step must invalidate cache once and reuse across observers"
+        );
+
+        let mut vec_env = VecSimEnv::new(spec, 3).unwrap();
+        let _ = vec_env
+            .step_all(&[
+                EnvAction { values: vec![0.1] },
+                EnvAction { values: vec![-0.1] },
+                EnvAction { values: vec![0.2] },
+            ])
+            .unwrap();
+        let arenas = vec_env.step_arenas_batched();
+        assert_eq!(arenas.len(), 3);
+        for arena in &arenas {
+            assert!(
+                arena.bodies.len() >= 2,
+                "each synced WorldArena must contain articulation links and dynamic props"
+            );
+        }
     }
 }

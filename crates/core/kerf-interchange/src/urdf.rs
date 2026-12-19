@@ -20,6 +20,34 @@ use kerf_geom::sop::{merge, seed_box, seed_sphere, seed_tube};
 
 use crate::{InterchangeCode, InterchangeError};
 
+/// Mesh asset reference parsed from URDF `<mesh filename="..." scale="..."/>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UrdfMeshRef {
+    pub link_name: String,
+    pub is_collision: bool,
+    pub filename: String,
+    pub scale: [f64; 3],
+    pub origin: Se3,
+}
+
+/// Mimic joint coupling (`q_child = multiplier * q_target + offset`) parsed from `<mimic>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UrdfMimicSpec {
+    pub joint_name: String,
+    pub target_joint: String,
+    pub multiplier: f64,
+    pub offset: f64,
+}
+
+/// Actuator transmission metadata parsed from `<transmission>` (`gear_ratio` = mechanicalReduction).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UrdfTransmission {
+    pub name: String,
+    pub joint_name: String,
+    pub gear_ratio: f64,
+    pub armature: f64,
+}
+
 /// Parsed URDF robot combining its unified [`Skeleton`] (kinematics + inertia + colliders) and
 /// assembled rest-pose visual [`GeoTable`] bound via `"joint_index"`.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +57,12 @@ pub struct UrdfRobot {
     /// Rest-pose visual geometry of all links merged into one [`GeoTable`], carrying point
     /// attribute `"joint_index"` (`Int`) and primitive attribute `"link_index"` (`Int`).
     pub visual_geo: GeoTable,
+    /// External `<mesh>` references preserved from visual/collision elements.
+    pub mesh_refs: Vec<UrdfMeshRef>,
+    /// Coupled `<mimic>` joint relationships.
+    pub mimic_joints: Vec<UrdfMimicSpec>,
+    /// Actuator `<transmission>` gear ratios and reflected armature.
+    pub transmissions: Vec<UrdfTransmission>,
 }
 
 #[derive(Clone, Debug)]
@@ -43,6 +77,7 @@ enum RawShape {
     Box([f64; 3]),
     Cylinder { radius: f64, length: f64 },
     Sphere { radius: f64 },
+    Mesh { filename: String, scale: [f64; 3] },
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +85,7 @@ struct RawLink {
     name: String,
     inertia: LinkInertia,
     visuals: Vec<RawVisual>,
-    collider: Option<LinkCollider>,
+    colliders: Vec<LinkCollider>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,11 +98,14 @@ struct RawJoint {
     limits: Option<JointLimits>,
 }
 
-fn err_invalid(msg: impl Into<String>) -> InterchangeError {
+pub(crate) fn err_invalid(msg: impl Into<String>) -> InterchangeError {
     InterchangeError::new(InterchangeCode::InputInvalid, msg)
 }
 
-fn parse_vec3_attr(raw: Option<&str>, default: [f64; 3]) -> Result<[f64; 3], InterchangeError> {
+pub(crate) fn parse_vec3_attr(
+    raw: Option<&str>,
+    default: [f64; 3],
+) -> Result<[f64; 3], InterchangeError> {
     let Some(text) = raw else {
         return Ok(default);
     };
@@ -75,25 +113,25 @@ fn parse_vec3_attr(raw: Option<&str>, default: [f64; 3]) -> Result<[f64; 3], Int
         .split_whitespace()
         .map(|tok| {
             tok.parse::<f64>()
-                .map_err(|e| err_invalid(format!("invalid float `{tok}` in URDF vector: {e}")))
+                .map_err(|e| err_invalid(format!("invalid float `{tok}` in XML vector: {e}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
     if parts.len() != 3 {
         return Err(err_invalid(format!(
-            "expected 3 floats in URDF vector `{text}`, got {}",
+            "expected 3 floats in XML vector `{text}`, got {}",
             parts.len()
         )));
     }
     Ok([parts[0], parts[1], parts[2]])
 }
 
-fn parse_f64_attr(raw: Option<&str>, default: f64) -> Result<f64, InterchangeError> {
+pub(crate) fn parse_f64_attr(raw: Option<&str>, default: f64) -> Result<f64, InterchangeError> {
     let Some(text) = raw else {
         return Ok(default);
     };
     text.trim()
         .parse::<f64>()
-        .map_err(|e| err_invalid(format!("invalid float `{text}` in URDF attribute: {e}")))
+        .map_err(|e| err_invalid(format!("invalid float `{text}` in XML attribute: {e}")))
 }
 
 /// Convert URDF `<origin xyz="..." rpy="...">` into [`Se3`].
@@ -129,6 +167,11 @@ fn parse_geometry(node: roxmltree::Node<'_, '_>) -> Result<Option<RawShape>, Int
             "sphere" => {
                 let radius = parse_f64_attr(child.attribute("radius"), 0.05)?;
                 return Ok(Some(RawShape::Sphere { radius }));
+            }
+            "mesh" => {
+                let filename = child.attribute("filename").unwrap_or("").to_owned();
+                let scale = parse_vec3_attr(child.attribute("scale"), [1.0, 1.0, 1.0])?;
+                return Ok(Some(RawShape::Mesh { filename, scale }));
             }
             _ => {}
         }
@@ -181,7 +224,7 @@ fn parse_inertial(node: roxmltree::Node<'_, '_>) -> Result<LinkInertia, Intercha
 }
 
 fn shape_to_geo(shape: &RawShape) -> Result<GeoTable, InterchangeError> {
-    let geo = match *shape {
+    let geo = match shape {
         RawShape::Box(size) => seed_box(
             [size[0].max(1e-4), size[1].max(1e-4), size[2].max(1e-4)],
             [1, 1, 1],
@@ -206,12 +249,20 @@ fn shape_to_geo(shape: &RawShape) -> Result<GeoTable, InterchangeError> {
             return Ok(tube);
         }
         RawShape::Sphere { radius } => seed_sphere(radius.max(1e-4), 2),
+        RawShape::Mesh { scale, .. } => seed_box(
+            [
+                (0.1 * scale[0].abs()).max(1e-4),
+                (0.1 * scale[1].abs()).max(1e-4),
+                (0.1 * scale[2].abs()).max(1e-4),
+            ],
+            [1, 1, 1],
+        ),
     };
     geo.map_err(|e| err_invalid(format!("URDF primitive geometry error: {e}")))
 }
 
 fn shape_to_collider(shape: &RawShape, origin: Se3) -> LinkCollider {
-    let link_shape = match *shape {
+    let link_shape = match shape {
         RawShape::Box(size) => LinkShape::Box {
             half_extents: [
                 0.5 * size[0].max(1e-4),
@@ -225,6 +276,13 @@ fn shape_to_collider(shape: &RawShape, origin: Se3) -> LinkCollider {
         },
         RawShape::Sphere { radius } => LinkShape::Sphere {
             radius: radius.max(1e-4),
+        },
+        RawShape::Mesh { scale, .. } => LinkShape::Box {
+            half_extents: [
+                (0.05 * scale[0].abs()).max(1e-4),
+                (0.05 * scale[1].abs()).max(1e-4),
+                (0.05 * scale[2].abs()).max(1e-4),
+            ],
         },
     };
     LinkCollider {
@@ -251,6 +309,9 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
     let mut links: BTreeMap<String, RawLink> = BTreeMap::new();
     let mut link_order: Vec<String> = Vec::new();
     let mut joints: Vec<RawJoint> = Vec::new();
+    let mut mesh_refs: Vec<UrdfMeshRef> = Vec::new();
+    let mut mimic_joints: Vec<UrdfMimicSpec> = Vec::new();
+    let mut transmissions: Vec<UrdfTransmission> = Vec::new();
 
     for child in root.children().filter(|c| c.is_element()) {
         match child.tag_name().name() {
@@ -261,7 +322,7 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                     .to_owned();
                 let mut inertia = LinkInertia::default();
                 let mut visuals = Vec::new();
-                let mut collider = None;
+                let mut colliders = Vec::new();
 
                 for sub in child.children().filter(|c| c.is_element()) {
                     match sub.tag_name().name() {
@@ -287,6 +348,15 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                                 sub.children().find(|c| c.has_tag_name("geometry"))
                                 && let Some(shape) = parse_geometry(geom_node)?
                             {
+                                if let RawShape::Mesh { filename, scale } = &shape {
+                                    mesh_refs.push(UrdfMeshRef {
+                                        link_name: name.clone(),
+                                        is_collision: false,
+                                        filename: filename.clone(),
+                                        scale: *scale,
+                                        origin,
+                                    });
+                                }
                                 visuals.push(RawVisual {
                                     origin,
                                     shape,
@@ -294,14 +364,23 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                                 });
                             }
                         }
-                        "collision" if collider.is_none() => {
+                        "collision" => {
                             let origin =
                                 parse_origin(sub.children().find(|c| c.has_tag_name("origin")))?;
                             if let Some(geom_node) =
                                 sub.children().find(|c| c.has_tag_name("geometry"))
                                 && let Some(shape) = parse_geometry(geom_node)?
                             {
-                                collider = Some(shape_to_collider(&shape, origin));
+                                if let RawShape::Mesh { filename, scale } = &shape {
+                                    mesh_refs.push(UrdfMeshRef {
+                                        link_name: name.clone(),
+                                        is_collision: true,
+                                        filename: filename.clone(),
+                                        scale: *scale,
+                                        origin,
+                                    });
+                                }
+                                colliders.push(shape_to_collider(&shape, origin));
                             }
                         }
                         _ => {}
@@ -309,10 +388,10 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                 }
 
                 // Fallback: derive collider from first visual if no `<collision>` tag is given.
-                if collider.is_none()
+                if colliders.is_empty()
                     && let Some(first_vis) = visuals.first()
                 {
-                    collider = Some(shape_to_collider(&first_vis.shape, first_vis.origin));
+                    colliders.push(shape_to_collider(&first_vis.shape, first_vis.origin));
                 }
 
                 link_order.push(name.clone());
@@ -322,7 +401,7 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                         name,
                         inertia,
                         visuals,
-                        collider,
+                        colliders,
                     },
                 );
             }
@@ -361,6 +440,8 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                     "continuous" => JointType::Continuous { axis },
                     "prismatic" => JointType::Prismatic { axis },
                     "spherical" | "ball" => JointType::Spherical,
+                    "planar" => JointType::Planar { normal: axis },
+                    "floating" | "free" => JointType::Free,
                     other => {
                         return Err(err_invalid(format!(
                             "unsupported URDF joint type `{other}` on joint `{name}`"
@@ -388,6 +469,16 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                     entry.damping = damping;
                     entry.friction = friction;
                 }
+                if let Some(mimic_node) = child.children().find(|c| c.has_tag_name("mimic"))
+                    && let Some(target_joint) = mimic_node.attribute("joint")
+                {
+                    mimic_joints.push(UrdfMimicSpec {
+                        joint_name: name.clone(),
+                        target_joint: target_joint.to_owned(),
+                        multiplier: parse_f64_attr(mimic_node.attribute("multiplier"), 1.0)?,
+                        offset: parse_f64_attr(mimic_node.attribute("offset"), 0.0)?,
+                    });
+                }
                 joints.push(RawJoint {
                     name,
                     parent_link,
@@ -396,6 +487,36 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                     joint_type,
                     limits,
                 });
+            }
+            "transmission" => {
+                let tx_name = child.attribute("name").unwrap_or("transmission").to_owned();
+                let joint_name = child
+                    .children()
+                    .find(|c| c.has_tag_name("joint"))
+                    .and_then(|j| j.attribute("name"))
+                    .unwrap_or("")
+                    .to_owned();
+                let act = child.children().find(|c| c.has_tag_name("actuator"));
+                let gear_ratio = act
+                    .and_then(|a| a.children().find(|c| c.has_tag_name("mechanicalReduction")))
+                    .and_then(|n| n.text())
+                    .map(|t| parse_f64_attr(Some(t), 1.0))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                let armature = act
+                    .and_then(|a| a.children().find(|c| c.has_tag_name("armature")))
+                    .and_then(|n| n.text())
+                    .map(|t| parse_f64_attr(Some(t), 0.0))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                if !joint_name.is_empty() {
+                    transmissions.push(UrdfTransmission {
+                        name: tx_name,
+                        joint_name,
+                        gear_ratio,
+                        armature,
+                    });
+                }
             }
             _ => {}
         }
@@ -469,6 +590,13 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                 )
             };
 
+        let first_col = raw_link.colliders.first().copied();
+        let extra_colliders = if raw_link.colliders.len() > 1 {
+            raw_link.colliders[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+
         let idx = skel
             .add_joint(JointSpec {
                 name: joint_name,
@@ -477,7 +605,8 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
                 joint_type,
                 limits,
                 inertia: raw_link.inertia,
-                collider: raw_link.collider,
+                collider: first_col,
+                extra_colliders,
             })
             .map_err(|e| err_invalid(format!("failed to build URDF skeleton: {e}")))?;
 
@@ -538,6 +667,9 @@ pub fn read_urdf(xml: &str) -> Result<UrdfRobot, InterchangeError> {
         name: robot_name,
         skeleton: skel,
         visual_geo,
+        mesh_refs,
+        mimic_joints,
+        transmissions,
     })
 }
 
@@ -643,5 +775,46 @@ mod tests {
             .map(|p| p[1])
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(max_y > 1.3, "expected arm rotated to +Y, got max_y={max_y}");
+    }
+
+    #[test]
+    fn urdf_supports_floating_planar_multicollision_mesh_mimic_transmission() {
+        let xml = r#"<robot name="mobile_manip">
+  <link name="world"/>
+  <link name="chassis">
+    <collision><geometry><box size="0.5 0.3 0.2"/></geometry></collision>
+    <collision><origin xyz="0.25 0 0"/><geometry><sphere radius="0.08"/></geometry></collision>
+    <visual><geometry><mesh filename="package://bot/chassis.obj" scale="1 1 1"/></geometry></visual>
+  </link>
+  <link name="slider"/>
+  <link name="finger_l"/>
+  <link name="finger_r"/>
+  <joint name="base_free" type="floating"><parent link="world"/><child link="chassis"/></joint>
+  <joint name="tray" type="planar"><parent link="chassis"/><child link="slider"/><axis xyz="0 1 0"/></joint>
+  <joint name="grip_l" type="prismatic"><parent link="slider"/><child link="finger_l"/><axis xyz="1 0 0"/></joint>
+  <joint name="grip_r" type="prismatic">
+    <parent link="slider"/><child link="finger_r"/><axis xyz="1 0 0"/>
+    <mimic joint="grip_l" multiplier="-1.0" offset="0.0"/>
+  </joint>
+  <transmission name="grip_tx">
+    <joint name="grip_l"/>
+    <actuator name="grip_motor"><mechanicalReduction>12.5</mechanicalReduction><armature>0.03</armature></actuator>
+  </transmission>
+</robot>"#;
+        let r = read_urdf(xml).unwrap();
+        assert_eq!(r.skeleton.dof_count(), 6 + 3 + 1 + 1);
+        assert_eq!(r.skeleton.joints[1].joint_type, JointType::Free);
+        assert_eq!(r.skeleton.joints[1].extra_colliders.len(), 1);
+        assert!(matches!(
+            r.skeleton.joints[2].joint_type,
+            JointType::Planar { .. }
+        ));
+        assert_eq!(r.mesh_refs.len(), 1);
+        assert_eq!(r.mesh_refs[0].filename, "package://bot/chassis.obj");
+        assert_eq!(r.mimic_joints.len(), 1);
+        assert!((r.mimic_joints[0].multiplier + 1.0).abs() < 1e-12);
+        assert_eq!(r.transmissions.len(), 1);
+        assert!((r.transmissions[0].gear_ratio - 12.5).abs() < 1e-12);
+        assert!((r.transmissions[0].armature - 0.03).abs() < 1e-12);
     }
 }

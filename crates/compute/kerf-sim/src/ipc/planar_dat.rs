@@ -325,11 +325,177 @@ impl PlanarDatFilter {
             ccd_alpha: alpha.clamp(0.0, 1.0),
         }
     }
+
+    /// Project `vec` (secant displacement `s_k` or gradient difference `y_k`) orthogonally onto
+    /// the Euclidean tangent manifold $\bigcap_{p \in \mathcal{A}(q)} \ker(J_p)$ of tight active
+    /// contact planes at `q` using bilateral Kaczmarz sweeps over free vertices.
+    ///
+    /// Using free-vertex indicator weights ensures the limit projector satisfies
+    /// $\Pi_{\mathcal{T}}^\top = \Pi_{\mathcal{T}} = \Pi_{\mathcal{T}}^2$ in the Euclidean inner
+    /// product used by P-LBFGS, removing normal contact reaction jumps from `y_k` while preserving
+    /// tangential curvature positivity $\tilde{s}_k^\top \tilde{y}_k > 0$.
+    pub fn project_active_tangent(&self, q: &[f64], vec: &mut [f64]) {
+        let nv = q.len() / 3;
+        if vec.len() != q.len() || nv == 0 {
+            return;
+        }
+        let d_act = self.cfg.activation_dist.max(1e-5);
+        let gap_ret = self.cfg.gap_retention.clamp(0.05, 0.5);
+        let d_tight = (1.5 * gap_ret * d_act).max(1e-4).min(d_act);
+        let mut planes: Vec<SeparatingPlane> = Vec::new();
+        let make_eucl_plane = |verts: [usize; 4],
+                               coeffs: [f64; 4],
+                               count: usize,
+                               normal: [f64; 3]|
+         -> Option<SeparatingPlane> {
+            let mut denom = 0.0;
+            for k in 0..count {
+                if self.inv_mass_vert.get(verts[k]).copied().unwrap_or(0.0) > 0.0 {
+                    denom += coeffs[k] * coeffs[k];
+                }
+            }
+            (denom > 1e-18).then_some(SeparatingPlane {
+                verts,
+                coeffs,
+                count,
+                normal,
+                slack: 0.0,
+                inv_denom: 1.0 / denom,
+            })
+        };
+
+        for v in 0..nv {
+            if self.inv_mass_vert.get(v).copied().unwrap_or(0.0) <= 0.0 {
+                continue;
+            }
+            let p = Self::pos_at(q, v);
+            for obs in &self.obstacles {
+                match *obs {
+                    IpcObstacle::Plane { point, normal } => {
+                        if let Some(n) = try_unit3(normal)
+                            && dot3(sub3(p, point), n) <= d_tight
+                            && let Some(pl) =
+                                make_eucl_plane([v, 0, 0, 0], [1.0, 0.0, 0.0, 0.0], 1, n)
+                        {
+                            planes.push(pl);
+                        }
+                    }
+                    IpcObstacle::Sphere { center, radius } => {
+                        let diff = sub3(p, center);
+                        if len3(diff) - radius <= d_tight
+                            && let Some(n) = try_unit3(diff)
+                            && let Some(pl) =
+                                make_eucl_plane([v, 0, 0, 0], [1.0, 0.0, 0.0, 0.0], 1, n)
+                        {
+                            planes.push(pl);
+                        }
+                    }
+                    IpcObstacle::Triangle { a, b, c } => {
+                        let (closest, _) = closest_point_on_triangle(p, a, b, c);
+                        let diff = sub3(p, closest);
+                        if len3(diff) <= d_tight
+                            && let Some(n) = try_unit3(diff)
+                            && let Some(pl) =
+                                make_eucl_plane([v, 0, 0, 0], [1.0, 0.0, 0.0, 0.0], 1, n)
+                        {
+                            planes.push(pl);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.cfg.enable_self_collision {
+            let (vt_cands, ee_cands) = self.pairs.near(q, None);
+            for &(v, ti) in &vt_cands {
+                let [i0, i1, i2] = self.pairs.triangles[ti];
+                let p = Self::pos_at(q, v);
+                let (closest, bary) = closest_point_on_triangle(
+                    p,
+                    Self::pos_at(q, i0 as usize),
+                    Self::pos_at(q, i1 as usize),
+                    Self::pos_at(q, i2 as usize),
+                );
+                let diff = sub3(p, closest);
+                if len3(diff) <= d_tight
+                    && let Some(n) = try_unit3(diff)
+                    && let Some(pl) = make_eucl_plane(
+                        [v, i0 as usize, i1 as usize, i2 as usize],
+                        [1.0, -bary[0], -bary[1], -bary[2]],
+                        4,
+                        n,
+                    )
+                {
+                    planes.push(pl);
+                }
+            }
+            for &(ei, ej) in &ee_cands {
+                let [a0, a1] = self.pairs.edges[ei];
+                let [b0, b1] = self.pairs.edges[ej];
+                let (pa, pb, s, t) = closest_points_segment_segment(
+                    Self::pos_at(q, a0 as usize),
+                    Self::pos_at(q, a1 as usize),
+                    Self::pos_at(q, b0 as usize),
+                    Self::pos_at(q, b1 as usize),
+                );
+                let diff = sub3(pa, pb);
+                if len3(diff) <= d_tight
+                    && let Some(n) = try_unit3(diff)
+                    && let Some(pl) = make_eucl_plane(
+                        [a0 as usize, a1 as usize, b0 as usize, b1 as usize],
+                        [1.0 - s, s, -(1.0 - t), -t],
+                        4,
+                        n,
+                    )
+                {
+                    planes.push(pl);
+                }
+            }
+        }
+
+        if planes.is_empty() {
+            return;
+        }
+        let iters = self.cfg.projection_iters.max(1);
+        for _ in 0..iters {
+            let mut max_abs = 0.0f64;
+            for pl in &planes {
+                let mut val = 0.0;
+                for k in 0..pl.count {
+                    let v = pl.verts[k];
+                    if self.inv_mass_vert.get(v).copied().unwrap_or(0.0) > 0.0 {
+                        val += pl.coeffs[k] * dot3(Self::pos_at(vec, v), pl.normal);
+                    }
+                }
+                let av = val.abs();
+                if av > 1e-12 {
+                    max_abs = max_abs.max(av);
+                    let lam = -val * pl.inv_denom;
+                    for k in 0..pl.count {
+                        let v = pl.verts[k];
+                        if self.inv_mass_vert.get(v).copied().unwrap_or(0.0) > 0.0 {
+                            let step = mul3(pl.normal, lam * pl.coeffs[k]);
+                            vec[v * 3] += step[0];
+                            vec[v * 3 + 1] += step[1];
+                            vec[v * 3 + 2] += step[2];
+                        }
+                    }
+                }
+            }
+            if max_abs <= 1e-10 {
+                break;
+            }
+        }
+    }
 }
 
 impl GeometricFilter for PlanarDatFilter {
     fn filter_step(&self, q: &[f64], dq: &mut [f64]) -> f64 {
         self.filter_with_report(q, dq).ccd_alpha
+    }
+
+    fn project_tangent(&self, q: &[f64], vec: &mut [f64]) {
+        self.project_active_tangent(q, vec);
     }
 }
 
@@ -383,4 +549,88 @@ pub fn build_surface_ipc_driver_with_accelerator(
         fb,
         use_planar_dat,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_active_tangent_is_symmetric_idempotent_and_eliminates_normal_reactions() {
+        // Two triangles: triangle 0 lies on y = 0, vertex 3 hovers tightly above triangle 0
+        // and above a y = 0 floor obstacle (vertex 0 is pinned).
+        let tris = vec![[0, 1, 2], [3, 4, 5]];
+        let q = vec![
+            0.0, 0.0, 0.0, // v0 (pinned)
+            1.0, 0.0, 0.0, // v1
+            0.0, 0.0, 1.0, // v2
+            0.25, 0.002, 0.25, // v3 (tight above tri 0 and floor y = 0)
+            1.25, 0.5, 0.25, // v4 (far)
+            0.25, 0.5, 1.25, // v5 (far)
+        ];
+        // Heterogeneous masses to verify Euclidean-orthogonal projection symmetry.
+        let inv_mass = vec![
+            0.0, 0.0, 0.0, // v0 pinned
+            1.0, 1.0, 1.0, // v1
+            0.25, 0.25, 0.25, // v2
+            2.0, 2.0, 2.0, // v3
+            1.0, 1.0, 1.0, // v4
+            1.0, 1.0, 1.0, // v5
+        ];
+        let obs = vec![IpcObstacle::Plane {
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        }];
+        let filter = PlanarDatFilter::new(tris, obs, &inv_mass, PlanarDatConfig::default());
+
+        let mut u = vec![
+            5.0, -3.0, 2.0, // pinned v0 (must stay untouched by filter, caller zeroes pinned)
+            0.4, -0.8, 0.3, // v1
+            -0.2, 0.6, 0.5, // v2
+            1.2, -2.5, -0.7, // v3
+            0.1, -0.4, 0.2, // v4
+            -0.3, 0.2, -0.1, // v5
+        ];
+        let v = vec![
+            0.0, 0.0, 0.0, // v0
+            -0.5, 1.1, 0.2, // v1
+            0.7, -0.4, -0.3, // v2
+            -0.8, 1.7, 0.9, // v3
+            0.3, 0.2, -0.5, // v4
+            0.4, -0.6, 0.1, // v5
+        ];
+        u[0] = 0.0;
+        u[1] = 0.0;
+        u[2] = 0.0;
+
+        let mut pu = u.clone();
+        let mut pv = v.clone();
+        filter.project_tangent(&q, &mut pu);
+        filter.project_tangent(&q, &mut pv);
+
+        // 1. Pinned vertex unchanged and normal component at v3 eliminated while tangential x/z preserved.
+        assert_eq!(&pu[0..3], &[0.0, 0.0, 0.0]);
+        assert!(pu[3 * 3 + 1].abs() < 1e-8, "v3 normal leaked: {}", pu[10]);
+        assert!((pu[3 * 3] - u[3 * 3]).abs() < 1e-12);
+        assert!((pu[3 * 3 + 2] - u[3 * 3 + 2]).abs() < 1e-12);
+
+        // 2. Idempotence: Pi^2 u == Pi u.
+        let mut ppu = pu.clone();
+        filter.project_tangent(&q, &mut ppu);
+        let idem_err: f64 = pu
+            .iter()
+            .zip(&ppu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        assert!(idem_err < 1e-8, "project_tangent not idempotent: {idem_err:.3e}");
+
+        // 3. Exact Euclidean symmetry: <u, Pi v> == <Pi u, v> (required for P-LBFGS secant SPD).
+        let u_pv: f64 = u.iter().zip(&pv).map(|(a, b)| a * b).sum();
+        let pu_v: f64 = pu.iter().zip(&v).map(|(a, b)| a * b).sum();
+        let sym_err = (u_pv - pu_v).abs() / u_pv.abs().max(pu_v.abs()).max(1e-12);
+        assert!(
+            sym_err < 1e-7,
+            "project_tangent not Euclidean-symmetric: {sym_err:.3e} ({u_pv} vs {pu_v})"
+        );
+    }
 }

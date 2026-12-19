@@ -701,6 +701,20 @@ pub fn apply_subgrid_closure_mac_velocities(
     accel: &dyn crate::accel::PhysicsAccelerator,
     state: &mut Option<Box<dyn crate::accel::SubgridClosureState>>,
 ) -> Option<crate::accel::SubgridClosureReport> {
+    apply_subgrid_closure_mac_velocities_with_wavevector(dims, voxel_size, dt, vel, None, accel, state)
+}
+
+/// Apply an accelerated WKB-aligned subgrid turbulence closure onto coarse 3D MAC velocity bricks
+/// with optional per-brick eikonal wavevectors `k_wave` from [`super::WavePacketSgsState`].
+pub fn apply_subgrid_closure_mac_velocities_with_wavevector(
+    dims: [usize; 3],
+    voxel_size: f32,
+    dt: f32,
+    vel: (&mut [f32], &mut [f32], &mut [f32]),
+    k_wave: Option<&[[f32; 3]]>,
+    accel: &dyn crate::accel::PhysicsAccelerator,
+    state: &mut Option<Box<dyn crate::accel::SubgridClosureState>>,
+) -> Option<crate::accel::SubgridClosureReport> {
     let (u, v, w) = vel;
     let [nx, ny, nz] = dims;
     if nx < 2 || ny < 2 || nz < 2 || !(dt.is_finite() && dt > 0.0) {
@@ -762,9 +776,10 @@ pub fn apply_subgrid_closure_mac_velocities(
     if state.is_none() {
         *state = accel.create_subgrid_closure_state(nb);
     }
-    let rep = accel.apply_subgrid_closure(
+    let rep = accel.apply_subgrid_closure_with_wavevector(
         &mut u_bricks,
         &edges,
+        k_wave,
         dt,
         brick_h,
         state

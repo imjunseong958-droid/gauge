@@ -1,9 +1,11 @@
-//! First-party GEODE 3.0 Physics Accelerator (`kerf-geode`).
+//! First-party GEODE 4.0 Physics Accelerator (`kerf-geode`).
 //!
-//! Owns GEODE's entire vertical slice — code-generated schema & WGSL kernels from `geode/spec.py`,
-//! Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 7B 4-channel anisotropic EdgeMLP,
-//! Track 8 Adaptive Wilsonian RG hierarchy (`L <= 8`), Track 9 2-block SPD Saddle-Point operator,
-//! Track 10 Metriplectic $(L, M, e_{\text{sgs}})$ SGS closure, and optional GPU VRAM execution —
+//! Owns GEODE's entire vertical slice — code-generated schema & 8-kernel WGSL MLP shaders from
+//! `geode/spec.py`, Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 8 Adaptive Wilsonian
+//! RG hierarchy (`L <= 8`), Track 9 2-block SPD Saddle-Point operator, Track 10 WKB-aligned
+//! Metriplectic $(L, M, e_{\text{sgs}})$ SGS closure, Track 11 Anderson–Duffin anisotropic edge
+//! sheaf, Track 12 Galerkin Steiner V-cycle + FP64 coarsest Cholesky, Track 13 residual-free
+//! Head-1 SPD split + Stage-1 Level-0 momentum/DAT/GRU head, and optional GPU VRAM execution —
 //! implementing [`kerf_sim::accel::PhysicsAccelerator`] while keeping `kerf-sim` 100% pure
 //! `ZeroModel`.
 
@@ -22,10 +24,11 @@ mod sheaf_rg;
 mod weights;
 
 pub use generated::{
-    GeodeConfig, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_MLP_WGSL, GEODE_MODEL_FAMILY,
-    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE,
-    GEODE_RG_GAIN_SCALARS, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS, GEODE_SPD_OUT_CHANNELS,
-    GPU_TENSOR_SLOTS, GPU_TENSOR_SLOT_COUNT,
+    GeodeConfig, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_HYPER_LEN, GEODE_MLP_WGSL,
+    GEODE_MODEL_FAMILY, GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_MOM_OUT_CHANNELS,
+    GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE, GEODE_RG_GAIN_SCALARS,
+    GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS, GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS,
+    GPU_TENSOR_SLOT_COUNT,
 };
 #[cfg(feature = "gpu")]
 pub use gpu::GEODE_GPU_MIN_NODES;
@@ -77,7 +80,7 @@ pub fn resolve_default_geode_kmdl() -> Option<PathBuf> {
     kerf_paths::user_dir().and_then(|d| resolve_default_geode_kmdl_in(&d.join("models")))
 }
 
-/// Standalone GEODE 3.0 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
+/// Standalone GEODE 4.0 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
 /// automatic GPU VRAM offload for large graphs (`num_nodes >= GEODE_GPU_MIN_NODES`) and exact
 /// deterministic CPU fallback.
 pub struct GeodeRuntime {
@@ -87,7 +90,7 @@ pub struct GeodeRuntime {
 }
 
 impl GeodeRuntime {
-    /// Construct a validated GEODE 3.0 runtime from a verified [`ModelCapsule`].
+    /// Construct a validated GEODE 4.0 runtime from a verified [`ModelCapsule`].
     pub fn from_capsule(capsule: Arc<ModelCapsule>) -> Result<Self, String> {
         let weights = Arc::new(GeodeWeights::from_capsule(&capsule)?);
         Ok(Self {
@@ -97,7 +100,7 @@ impl GeodeRuntime {
         })
     }
 
-    /// Read, SHA-256-verify, and instantiate a GEODE 3.0 `.kmdl` capsule from disk.
+    /// Read, SHA-256-verify, and instantiate a GEODE 4.0 `.kmdl` capsule from disk.
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let capsule = ModelCapsule::from_file(path).map_err(|e| e.to_string())?;
         Self::from_capsule(Arc::new(capsule))
@@ -113,52 +116,38 @@ impl GeodeRuntime {
         self.weights.cfg
     }
 
-    /// Build a concrete [`GeodeLinearOperator`] over `graph` (automatically offloading Level-0
-    /// MLPs to GPU VRAM when `graph.num_nodes >= GEODE_GPU_MIN_NODES` and a GPU is active).
+    fn finish_prepared_operator(&self, prep: prepare::GeodePreparedOp) -> GeodeLinearOperator {
+        #[cfg(feature = "gpu")]
+        if prep.hierarchy.levels[0].num_nodes >= gpu::GEODE_GPU_MIN_NODES
+            && let Some((edge_w, spd_raw)) = self.gpu.run_level0(&self.weights, &prep)
+        {
+            return prepare::finish_operator_with_level0(&self.weights, prep, edge_w, &spd_raw);
+        }
+        prepare::build_operator_cpu(&self.weights, prep)
+    }
+
+    /// Build a strictly residual-free concrete [`GeodeLinearOperator`] over `graph` (Track 13:
+    /// `_g_phys` and `_g_ang` are intentionally unused so `P_theta(G)` is bit-exact invariant to
+    /// the RHS across PCG, MINRES, P-LBFGS, and B7 IFT adjoint solves).
     pub fn build_operator_from_graph(
         &self,
         graph: &PhysicsGraph,
-        g_phys: &[[f32; 3]],
-        g_ang: Option<&[[f32; 3]]>,
+        _g_phys: &[[f32; 3]],
+        _g_ang: Option<&[[f32; 3]]>,
     ) -> GeodeLinearOperator {
-        let prep = prepare::prepare_from_physics_graph(&self.weights, graph, g_phys, g_ang);
-        #[cfg(feature = "gpu")]
-        if prep.hierarchy.levels[0].num_nodes >= gpu::GEODE_GPU_MIN_NODES
-            && let Some((edge_w, node_h)) = self.gpu.run_level0(&self.weights, &prep)
-        {
-            return prepare::finish_operator_with_level0(
-                &self.weights,
-                prep,
-                edge_w,
-                &node_h,
-                None,
-            )
-            .0;
-        }
-        prepare::build_operator_cpu(&self.weights, prep, None)
+        let prep = prepare::prepare_operator_from_physics_graph(&self.weights, graph);
+        self.finish_prepared_operator(prep)
     }
 
-    /// Build a concrete [`GeodeLinearOperator`] for a mesh variational step.
+    /// Build a strictly residual-free concrete [`GeodeLinearOperator`] for a mesh variational step
+    /// (Track 13: never reads gradients or mutates `_memory`).
     pub fn build_operator_from_mesh(
         &self,
         problem: &MeshStepProblem<'_>,
-        memory: &mut VariationalStepMemory,
+        _memory: &mut VariationalStepMemory,
     ) -> GeodeLinearOperator {
-        let prep = prepare::prepare_from_mesh_step(&self.weights, problem, memory);
-        #[cfg(feature = "gpu")]
-        if prep.hierarchy.levels[0].num_nodes >= gpu::GEODE_GPU_MIN_NODES
-            && let Some((edge_w, node_h)) = self.gpu.run_level0(&self.weights, &prep)
-        {
-            return prepare::finish_operator_with_level0(
-                &self.weights,
-                prep,
-                edge_w,
-                &node_h,
-                Some(memory),
-            )
-            .0;
-        }
-        prepare::build_operator_cpu(&self.weights, prep, Some(memory))
+        let prep = prepare::prepare_operator_from_mesh_step(&self.weights, problem);
+        self.finish_prepared_operator(prep)
     }
 
     /// Build a Track 9 [`GeodeSaddlePointOperator`] sharing this runtime's weights across both
@@ -175,6 +164,55 @@ impl GeodeRuntime {
             problem.dual_ang_residual,
         );
         GeodeSaddlePointOperator::new(op_primal, op_dual, problem.dual_graph.num_nodes)
+    }
+
+    /// Apply Track 10 WKB-aligned Metriplectic `(L, M, e_sgs)` closure with optional per-brick
+    /// wavevector `k_wave` (used both by `apply_subgrid_closure` and the ZeroModel WKB bridge).
+    pub fn apply_subgrid_closure_with_wkb(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        k_wave: Option<&[[f32; 3]]>,
+        dt: f32,
+        voxel_size: f32,
+        state: Option<&mut dyn SubgridClosureState>,
+    ) -> Option<SubgridClosureReport> {
+        let sgs_w = self.weights.sgs_flux.as_ref()?;
+        if !self.weights.cfg.use_sgs_flux_head {
+            return None;
+        }
+        let params = sgs::MetriplecticParams {
+            dt,
+            use_metriplectic: self.weights.cfg.use_metriplectic_sgs,
+            rev_max_angle: self.weights.cfg.sgs_rev_max_angle,
+        };
+        #[cfg(feature = "gpu")]
+        let mut state = state;
+        #[cfg(feature = "gpu")]
+        if edges.len() >= gpu::GEODE_GPU_MIN_NODES {
+            let mut e_snap = vec![0.0f32; u_bricks.len()];
+            if let Some(st) = state
+                .as_deref_mut()
+                .and_then(|s| s.as_any_mut().downcast_mut::<GeodeMetriplecticState>())
+            {
+                for (dst, &val) in e_snap.iter_mut().zip(&st.e_sgs) {
+                    *dst = val.max(0.0);
+                }
+            }
+            let prep =
+                sgs::extract_sgs_edge_features(u_bricks, edges, &e_snap, k_wave, dt, voxel_size);
+            if let Some(raw) = self
+                .gpu
+                .run_sgs_head(&prep.feats, edges.len(), sgs_w.hidden)
+            {
+                return Some(sgs::apply_metriplectic_from_raw(
+                    u_bricks, edges, &prep, &raw, params, state,
+                ));
+            }
+        }
+        Some(sgs::apply_metriplectic_sgs_cpu(
+            sgs_w, u_bricks, edges, k_wave, voxel_size, params, state,
+        ))
     }
 }
 
@@ -222,30 +260,20 @@ impl PhysicsAccelerator for GeodeRuntime {
                 "GEODE mesh step requires non-empty 3*N coordinates".to_owned(),
             )));
         }
-        let prep = prepare::prepare_from_mesh_step(&self.weights, problem, memory);
-        #[cfg(feature = "gpu")]
-        if prep.hierarchy.levels[0].num_nodes >= gpu::GEODE_GPU_MIN_NODES
-            && let Some((edge_w, node_h)) = self.gpu.run_level0(&self.weights, &prep)
-        {
-            return Some(prepare::finish_step_with_level0(
-                &self.weights,
-                prep,
-                edge_w,
-                &node_h,
-                memory,
-                dq_out,
-            ));
-        }
-        let n_edges = prep.hierarchy.levels[0].edges.len();
-        let n_nodes = prep.hierarchy.levels[0].num_nodes;
-        let edge_w = sheaf_ops::eval_edge_mlp_cpu(&self.weights, &prep.edge_feats_0, n_edges);
-        let node_h = sheaf_ops::eval_node_heads_cpu(&self.weights, &prep.node_inputs_0, n_nodes);
-        Some(prepare::finish_step_with_level0(
+        let op = self.build_operator_from_mesh(problem, memory);
+        Some(prepare::apply_stage1_momentum_step(
             &self.weights,
-            prep,
-            edge_w,
-            &node_h,
+            &op,
+            problem,
             memory,
+            |mom_inputs, n0| {
+                #[cfg(feature = "gpu")]
+                if n0 >= gpu::GEODE_GPU_MIN_NODES {
+                    return self.gpu.run_mom_head(&self.weights, mom_inputs, n0);
+                }
+                let _ = (mom_inputs, n0);
+                None
+            },
             dq_out,
         ))
     }
@@ -285,41 +313,19 @@ impl PhysicsAccelerator for GeodeRuntime {
         voxel_size: f32,
         state: Option<&mut dyn SubgridClosureState>,
     ) -> Option<SubgridClosureReport> {
-        let sgs_w = self.weights.sgs_flux.as_ref()?;
-        if !self.weights.cfg.use_sgs_flux_head {
-            return None;
-        }
-        let params = sgs::MetriplecticParams {
-            dt,
-            use_metriplectic: self.weights.cfg.use_metriplectic_sgs,
-            rev_max_angle: self.weights.cfg.sgs_rev_max_angle,
-        };
-        #[cfg(feature = "gpu")]
-        let mut state = state;
-        #[cfg(feature = "gpu")]
-        if edges.len() >= gpu::GEODE_GPU_MIN_NODES {
-            let mut e_snap = vec![0.0f32; u_bricks.len()];
-            if let Some(st) = state
-                .as_deref_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<GeodeMetriplecticState>())
-            {
-                for (dst, &val) in e_snap.iter_mut().zip(&st.e_sgs) {
-                    *dst = val.max(0.0);
-                }
-            }
-            let prep = sgs::extract_sgs_edge_features(u_bricks, edges, &e_snap, dt, voxel_size);
-            if let Some(raw) = self
-                .gpu
-                .run_sgs_head(&prep.feats, edges.len(), sgs_w.hidden)
-            {
-                return Some(sgs::apply_metriplectic_from_raw(
-                    u_bricks, edges, &prep, &raw, params, state,
-                ));
-            }
-        }
-        Some(sgs::apply_metriplectic_sgs_cpu(
-            sgs_w, u_bricks, edges, voxel_size, params, state,
-        ))
+        self.apply_subgrid_closure_with_wkb(u_bricks, edges, None, dt, voxel_size, state)
+    }
+
+    fn apply_subgrid_closure_with_wavevector(
+        &self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        k_wave: Option<&[[f32; 3]]>,
+        dt: f32,
+        voxel_size: f32,
+        state: Option<&mut dyn SubgridClosureState>,
+    ) -> Option<SubgridClosureReport> {
+        self.apply_subgrid_closure_with_wkb(u_bricks, edges, k_wave, dt, voxel_size, state)
     }
 }
 
@@ -335,7 +341,7 @@ impl PhysicsAcceleratorLoader for GeodeLoader {
     }
 }
 
-/// Discover and load the default GEODE 3.0 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
+/// Discover and load the default GEODE 4.0 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
 /// `~/.kerf/models/`), falling back cleanly to [`ZeroModelAccelerator`] when absent or invalid.
 pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
     if let Some(path) = resolve_default_geode_kmdl() {
@@ -343,7 +349,7 @@ pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
             Ok(rt) => return Arc::new(rt),
             Err(err) => {
                 eprintln!(
-                    "[kerf-geode] failed to load GEODE 3.0 capsule `{}` ({err}); using ZeroModel physics",
+                    "[kerf-geode] failed to load GEODE 4.0 capsule `{}` ({err}); using ZeroModel physics",
                     path.display()
                 );
             }

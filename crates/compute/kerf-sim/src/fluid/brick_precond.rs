@@ -221,6 +221,7 @@ pub(super) fn build_fluid_brick_graph(
             diag_c[v] += k_e;
         }
     };
+    let mut ext_c = vec![0.0f32; nb];
     for ck in 0..bz {
         let sz = brick_span(ck, nz);
         for cj in 0..by {
@@ -251,7 +252,9 @@ pub(super) fn build_fluid_brick_graph(
                         [0.0, 1.0, 0.0],
                     );
                 } else if open_top {
-                    diag_c[u] += face_conductance(ci, cj, ck, 1);
+                    let g_top = face_conductance(ci, cj, ck, 1);
+                    diag_c[u] += g_top;
+                    ext_c[u] += g_top;
                 }
                 if ck + 1 < bz {
                     push_edge(
@@ -278,6 +281,25 @@ pub(super) fn build_fluid_brick_graph(
             m
         })
         .collect();
+    let has_ext = open_top && ext_c.iter().any(|&v| v > 0.0);
+    let d_ext = has_ext.then(|| {
+        ext_c
+            .iter()
+            .zip(&free_mask)
+            .map(|(&e, &f)| {
+                let mut m = [0.0f32; 9];
+                if f {
+                    m[0] = e.max(0.0);
+                }
+                m
+            })
+            .collect()
+    });
+    let stiff_ratio: Vec<f32> = diag_c
+        .iter()
+        .zip(&ext_c)
+        .map(|(&d, &e)| ((d - e).max(0.0) / d.max(1e-8)).clamp(0.0, 1.0))
+        .collect();
     let graph = PhysicsGraph {
         num_nodes: nb,
         node_kind: vec![PhysicsNodeKind::ScalarField; nb],
@@ -285,7 +307,8 @@ pub(super) fn build_fluid_brick_graph(
         d_phys,
         d_phys6: None,
         d_mass: None,
-        stiff_ratio: vec![1.0; nb],
+        d_ext,
+        stiff_ratio,
         edges,
         rigid_pairs: None,
         d_rigid6: None,
@@ -988,6 +1011,92 @@ mod tests {
             "subgrid closure must be energy-passive: before={} after={}",
             sgs.ke_before,
             sgs.ke_after
+        );
+    }
+
+    #[test]
+    fn open_top_brick_graph_populates_d_ext_and_wkb_sgs_bridges_k_wave() {
+        let (g_open, _b, [bx, by, bz]) = build_fluid_brick_graph([8, 8, 8], true, None, None);
+        let d_ext = g_open
+            .d_ext
+            .as_ref()
+            .expect("open_top fluid graph must populate d_ext");
+        assert_eq!(d_ext.len(), bx * by * bz);
+        for ck in 0..bz {
+            for cj in 0..by {
+                for ci in 0..bx {
+                    let id = cidx(ci, cj, ck, bx, by);
+                    if cj + 1 == by {
+                        assert!(d_ext[id][0] > 0.0, "top brick {id} must have positive d_ext");
+                        assert!(
+                            g_open.stiff_ratio[id] < 1.0,
+                            "top brick {id} must reflect boundary grounding in stiff_ratio"
+                        );
+                    } else {
+                        assert_eq!(d_ext[id][0], 0.0);
+                    }
+                }
+            }
+        }
+        let (g_closed, _, _) = build_fluid_brick_graph([8, 8, 8], false, None, None);
+        assert!(g_closed.d_ext.is_none());
+        assert!(g_closed.nullspace_zero_mean.is_some());
+
+        // Verify FluidGrid with WavePacketSgs delivers non-None, non-zero k_wave into the hook.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct WaveSpyAccel(AtomicBool);
+        impl PhysicsAccelerator for WaveSpyAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.wkb_spy".to_owned(),
+                    name: "WKB Spy".to_owned(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0.1".to_owned(),
+                }
+            }
+            fn apply_subgrid_closure_with_wavevector(
+                &self,
+                u_bricks: &mut [[f32; 3]],
+                _edges: &[(u32, u32, [f32; 3], f32)],
+                k_wave: Option<&[[f32; 3]]>,
+                _dt: f32,
+                _voxel_size: f32,
+                _state: Option<&mut dyn crate::accel::SubgridClosureState>,
+            ) -> Option<crate::accel::SubgridClosureReport> {
+                if let Some(kw) = k_wave
+                    && kw.len() == u_bricks.len()
+                    && kw.iter().any(|k| k[0] * k[0] + k[1] * k[1] + k[2] * k[2] > 0.0)
+                {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+                let ke = 0.5
+                    * u_bricks
+                        .iter()
+                        .map(|u| u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
+                        .sum::<f32>();
+                Some(crate::accel::SubgridClosureReport {
+                    ke_before: ke,
+                    ke_after: ke,
+                    ..Default::default()
+                })
+            }
+        }
+        let mut grid = FluidGrid::new(FluidConfig {
+            dims: [8, 8, 8],
+            voxel_size: 0.1,
+            turbulence_model: Some(crate::fluid::TurbulenceModel::WavePacketSgs(
+                crate::fluid::WavePacketSgsConfig::default(),
+            )),
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        let spy = WaveSpyAccel(AtomicBool::new(false));
+        grid.apply_subgrid_closure(1.0 / 60.0, &spy)
+            .expect("spy closure ran");
+        assert!(
+            spy.0.load(Ordering::SeqCst),
+            "FluidGrid must bridge WavePacketSgsState k_wave into apply_subgrid_closure_with_wavevector"
         );
     }
 }

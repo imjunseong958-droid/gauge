@@ -553,10 +553,10 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
                         }
                     }
                     if let Some((bt, trunc_frac, trial)) = accepted {
-                        if trunc_frac > 0.5 {
+                        if trunc_frac > 0.85 {
                             pb.clear_history();
-                        } else if trunc_frac <= 0.15 {
-                            let s_k: Vec<f64> = (0..d)
+                        } else {
+                            let mut s_k: Vec<f64> = (0..d)
                                 .map(|i| {
                                     if state.inv_mass[i] > 0.0 {
                                         scratch.q_trial[i] - q[i]
@@ -565,7 +565,7 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
                                     }
                                 })
                                 .collect();
-                            let y_k: Vec<f64> = (0..d)
+                            let mut y_k: Vec<f64> = (0..d)
                                 .map(|i| {
                                     if state.inv_mass[i] > 0.0 {
                                         trial.residual_grad[i] - scratch.g_free[i]
@@ -574,6 +574,18 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
                                     }
                                 })
                                 .collect();
+                            if trunc_frac > 0.0
+                                && let Some(filter) = self.geometric_filter.as_deref()
+                            {
+                                filter.project_tangent(&scratch.q_trial, &mut s_k);
+                                filter.project_tangent(&scratch.q_trial, &mut y_k);
+                                for i in 0..d {
+                                    if state.inv_mass[i] <= 0.0 {
+                                        s_k[i] = 0.0;
+                                        y_k[i] = 0.0;
+                                    }
+                                }
+                            }
                             pb.push_secant(s_k, y_k);
                         }
                         pb.last_backtracked = bt < 0.99;

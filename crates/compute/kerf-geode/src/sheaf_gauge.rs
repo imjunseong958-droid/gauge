@@ -5,7 +5,7 @@ use crate::generated::{
     GEODE_FIBER_SCALAR_FIELD,
 };
 use crate::math::{
-    is_axial_fiber, is_polar_fiber, neg_n_cross_skew, safe_unit3, set_neg_skew_into,
+    is_axial_fiber, is_polar_fiber, mat3_eye, neg_n_cross_skew, safe_unit3, set_neg_skew_into,
 };
 use crate::sheaf_graph::{InternalEdge, InternalGraph, SheafGaugeMap};
 
@@ -230,11 +230,11 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
         }
     }
 
-    let mut d_mass_g = graph.d_mass.as_ref().map(|dm| {
+    let map_block3_to_6 = |src_slab: &[f32]| -> Vec<f32> {
         let mut out = vec![0.0f32; n_g * 36];
         for i in 0..n_ext {
             let g = ext_to_gauge[i] as usize;
-            let src = &dm[i * 9..(i + 1) * 9];
+            let src = &src_slab[i * 9..(i + 1) * 9];
             let dst = &mut out[g * 36..(g + 1) * 36];
             let off = if ext_is_upper[i] { 3 } else { 0 };
             for r in 0..3 {
@@ -244,7 +244,9 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
             }
         }
         out
-    });
+    };
+    let mut d_mass_g = graph.d_mass.as_deref().map(&map_block3_to_6);
+    let mut d_ext_g = graph.d_ext.as_deref().map(&map_block3_to_6);
 
     let mut stiff_g: Vec<f32> = keep_ids.iter().map(|&i| graph.stiff_ratio[i]).collect();
     for &[li, ai] in pairs {
@@ -289,6 +291,14 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
             for r in 0..6 {
                 for c in 0..6 {
                     m[r * 6 + c] *= s[r] * s[c];
+                }
+            }
+        }
+        if let Some(de) = d_ext_g.as_mut() {
+            let e = &mut de[g * 36..(g + 1) * 36];
+            for r in 0..6 {
+                for c in 0..6 {
+                    e[r * 6 + c] *= s[r] * s[c];
                 }
             }
         }
@@ -448,6 +458,7 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
         lane_free_mask: Some(lane_free),
         d_phys: d_phys_g,
         d_mass: d_mass_g,
+        d_ext: d_ext_g,
         stiff_ratio: stiff_g,
         edges: edges_g,
         j_src,
@@ -460,4 +471,203 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
         external_6dof: false,
     };
     (fused, Some(gauge_map))
+}
+
+/// Build exact kinematic 6×6 Cellular Sheaf restriction maps `(J_src, J_dst)` on coarse edges,
+/// with Track 12 collinear rank-5 line projection preserving `ker(delta) = se(3)`.
+pub(crate) fn build_coarse_6dof_edge_maps(
+    edges: &[InternalEdge],
+    p_c: &[[f32; 3]],
+    l_c: &[f32],
+    kind_c: &[u8],
+    p_active_c: &[f32],
+    free_mask_c: &[bool],
+) -> (Vec<f32>, Vec<f32>) {
+    let nc = p_c.len();
+    let ne = edges.len();
+    let mut j_src = vec![0.0f32; ne * 36];
+    let mut j_dst = vec![0.0f32; ne * 36];
+    let rot_weight = 0.5f32;
+
+    let mut is_collinear = vec![false; nc];
+    let mut is_full6 = vec![true; nc];
+    if p_active_c.len() == nc * 36 {
+        for c in 0..nc {
+            let p = &p_active_c[c * 36..(c + 1) * 36];
+            let rot_rank = p[3 * 6 + 3] + p[4 * 6 + 4] + p[5 * 6 + 5];
+            is_collinear[c] = free_mask_c[c] && l_c[c] > 0.0 && rot_rank > 1.5 && rot_rank < 2.5;
+            is_full6[c] = !free_mask_c[c] || rot_rank >= 2.5;
+        }
+    }
+
+    for (ei, e) in edges.iter().enumerate() {
+        let (u, v) = (e.src as usize, e.dst as usize);
+        let (ku, kv) = (kind_c[u], kind_c[v]);
+        let upol = is_polar_fiber(ku) || ku == GEODE_FIBER_RIGID_6DOF;
+        let vpol = is_polar_fiber(kv) || kv == GEODE_FIBER_RIGID_6DOF;
+        let (uax, vax) = (is_axial_fiber(ku), is_axial_fiber(kv));
+        let (usc, vsc) = (
+            ku == GEODE_FIBER_SCALAR_FIELD,
+            kv == GEODE_FIBER_SCALAR_FIELD,
+        );
+        let js = &mut j_src[ei * 36..(ei + 1) * 36];
+        let jd = &mut j_dst[ei * 36..(ei + 1) * 36];
+        let mid = e.edge_mid.unwrap_or([
+            0.5 * (p_c[u][0] + p_c[v][0]),
+            0.5 * (p_c[u][1] + p_c[v][1]),
+            0.5 * (p_c[u][2] + p_c[v][2]),
+        ]);
+        if upol && vpol {
+            for a in 0..3 {
+                js[a * 6 + a] = 1.0;
+                jd[a * 6 + a] = 1.0;
+            }
+            let (lu, lv) = (l_c[u], l_c[v]);
+            if lu > 0.0 && lv > 0.0 {
+                let l_bar = (lu * lv).sqrt();
+                let mut q_pt = mid;
+                let mut p_rot_e = mat3_eye();
+                let proj_line = |node: usize, q_out: &mut [f32; 3], pr_out: &mut [f32; 9]| {
+                    let pn = &p_active_c[node * 36..(node + 1) * 36];
+                    let rel = [
+                        mid[0] - p_c[node][0],
+                        mid[1] - p_c[node][1],
+                        mid[2] - p_c[node][2],
+                    ];
+                    for r in 0..3 {
+                        let mut q_r = 0.0f32;
+                        for c in 0..3 {
+                            let prc = pn[(r + 3) * 6 + (c + 3)];
+                            pr_out[r * 3 + c] = prc;
+                            let qrc = if r == c { 1.0 - prc } else { -prc };
+                            q_r += qrc * rel[c];
+                        }
+                        q_out[r] = p_c[node][r] + q_r;
+                    }
+                };
+                if is_collinear[u] && is_full6[v] {
+                    proj_line(u, &mut q_pt, &mut p_rot_e);
+                } else if is_full6[u] && is_collinear[v] {
+                    proj_line(v, &mut q_pt, &mut p_rot_e);
+                }
+                let ru = [
+                    (q_pt[0] - p_c[u][0]) / lu,
+                    (q_pt[1] - p_c[u][1]) / lu,
+                    (q_pt[2] - p_c[u][2]) / lu,
+                ];
+                let rv = [
+                    (q_pt[0] - p_c[v][0]) / lv,
+                    (q_pt[1] - p_c[v][1]) / lv,
+                    (q_pt[2] - p_c[v][2]) / lv,
+                ];
+                set_neg_skew_into(js, 6, 0, 3, ru);
+                set_neg_skew_into(jd, 6, 0, 3, rv);
+                let (su, sv) = (rot_weight * l_bar / lu, rot_weight * l_bar / lv);
+                for r in 0..3 {
+                    for c in 0..3 {
+                        js[(r + 3) * 6 + (c + 3)] = su * p_rot_e[r * 3 + c];
+                        jd[(r + 3) * 6 + (c + 3)] = sv * p_rot_e[r * 3 + c];
+                    }
+                }
+            } else if lv > 0.0 {
+                let rv = [
+                    (p_c[u][0] - p_c[v][0]) / lv,
+                    (p_c[u][1] - p_c[v][1]) / lv,
+                    (p_c[u][2] - p_c[v][2]) / lv,
+                ];
+                set_neg_skew_into(jd, 6, 0, 3, rv);
+            } else if lu > 0.0 {
+                let ru = [
+                    (p_c[v][0] - p_c[u][0]) / lu,
+                    (p_c[v][1] - p_c[u][1]) / lu,
+                    (p_c[v][2] - p_c[u][2]) / lu,
+                ];
+                set_neg_skew_into(js, 6, 0, 3, ru);
+            }
+        } else if uax && vax {
+            for a in 3..6 {
+                js[a * 6 + a] = 1.0;
+                jd[a * 6 + a] = 1.0;
+            }
+        } else if usc && vsc {
+            js[0] = 1.0;
+            jd[0] = 1.0;
+        } else if usc && vpol {
+            js[0] = 1.0;
+            jd[0] = e.edge_dir[0];
+            jd[1] = e.edge_dir[1];
+            jd[2] = e.edge_dir[2];
+            if l_c[v] > 0.0 {
+                let rv = [
+                    (mid[0] - p_c[v][0]) / l_c[v],
+                    (mid[1] - p_c[v][1]) / l_c[v],
+                    (mid[2] - p_c[v][2]) / l_c[v],
+                ];
+                let nc = neg_n_cross_skew(e.edge_dir, rv);
+                jd[3] = nc[0];
+                jd[4] = nc[1];
+                jd[5] = nc[2];
+            }
+        } else if upol && vsc {
+            let neg_n = [-e.edge_dir[0], -e.edge_dir[1], -e.edge_dir[2]];
+            js[0] = neg_n[0];
+            js[1] = neg_n[1];
+            js[2] = neg_n[2];
+            jd[0] = 1.0;
+            if l_c[u] > 0.0 {
+                let ru = [
+                    (mid[0] - p_c[u][0]) / l_c[u],
+                    (mid[1] - p_c[u][1]) / l_c[u],
+                    (mid[2] - p_c[u][2]) / l_c[u],
+                ];
+                let nc = neg_n_cross_skew(neg_n, ru);
+                js[3] = nc[0];
+                js[4] = nc[1];
+                js[5] = nc[2];
+            }
+        }
+    }
+    (j_src, j_dst)
+}
+
+pub(crate) fn build_coarse_3dof_fsi_maps(
+    edges: &[InternalEdge],
+    kind_c: &[u8],
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let has_cross = edges.iter().any(|e| {
+        (kind_c[e.src as usize] == GEODE_FIBER_SCALAR_FIELD)
+            ^ (kind_c[e.dst as usize] == GEODE_FIBER_SCALAR_FIELD)
+    });
+    if !has_cross {
+        return None;
+    }
+    let ne = edges.len();
+    let mut j_src = vec![0.0f32; ne * 9];
+    let mut j_dst = vec![0.0f32; ne * 9];
+    for (ei, e) in edges.iter().enumerate() {
+        let (su, sv) = (
+            kind_c[e.src as usize] == GEODE_FIBER_SCALAR_FIELD,
+            kind_c[e.dst as usize] == GEODE_FIBER_SCALAR_FIELD,
+        );
+        let js = &mut j_src[ei * 9..(ei + 1) * 9];
+        let jd = &mut j_dst[ei * 9..(ei + 1) * 9];
+        if su && sv {
+            js[0] = 1.0;
+            jd[0] = 1.0;
+        } else if su && !sv {
+            js[0] = 1.0;
+            jd[0] = e.edge_dir[0];
+            jd[1] = e.edge_dir[1];
+            jd[2] = e.edge_dir[2];
+        } else if !su && sv {
+            js[0] = -e.edge_dir[0];
+            js[1] = -e.edge_dir[1];
+            js[2] = -e.edge_dir[2];
+            jd[0] = 1.0;
+        } else {
+            js.copy_from_slice(&mat3_eye());
+            jd.copy_from_slice(&mat3_eye());
+        }
+    }
+    Some((j_src, j_dst))
 }

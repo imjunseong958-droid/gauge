@@ -1,16 +1,16 @@
-//! Optional GPU WGSL runtime for GEODE 3.0 (`feature = "gpu"`), running directly on `kerf-gpu`'s
+//! Optional GPU WGSL runtime for GEODE 4.0 (`feature = "gpu"`), running directly on `kerf-gpu`'s
 //! generic device, `DeviceSlabCache`, and checked compute submission primitives.
 //!
-//! Compiles the code-generated `generated/geode_mlp.wgsl` (7 kernels, strictly $\le 5$ storage
+//! Compiles the code-generated `generated/geode_mlp.wgsl` (8 kernels, strictly $\le 5$ storage
 //! buffers per bind group for WebGPU / Vulkan / Metal / DX12 / OpenCL portability) lazily once
 //! per process, unpacks FP16 `.kmdl` capsules once per SHA-256 digest into VRAM, and reuses a
 //! high-water scratch pool + cached `BindGroup` for zero steady-state allocations.
 
 use crate::generated::{
-    GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_MLP_WGSL, GEODE_NODE_SCALARS,
-    GEODE_SGS_OUT_CHANNELS, GPU_TENSOR_SLOTS, GPU_TENSOR_SLOT_COUNT,
+    GEODE_EDGE_OUT_CHANNELS, GEODE_MLP_WGSL, GEODE_MOM_OUT_CHANNELS, GEODE_SGS_OUT_CHANNELS,
+    GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS, GPU_TENSOR_SLOT_COUNT,
 };
-use crate::prepare::GeodePreparedStep;
+use crate::prepare::GeodePreparedOp;
 use crate::weights::GeodeWeights;
 use kerf_gpu::wgpu;
 use kerf_gpu::wgpu::util::DeviceExt;
@@ -18,7 +18,7 @@ use kerf_gpu::{CachedDeviceSlab, Gpu};
 use kerf_kmdl::ModelCapsule;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// Minimum node/edge count at which GEODE 3.0 offloads Level-0 MLPs to GPU VRAM; smaller systems
+/// Minimum node/edge count at which GEODE 4.0 offloads Level-0 MLPs to GPU VRAM; smaller systems
 /// run deterministically on CPU to avoid command-buffer + readback overhead.
 pub const GEODE_GPU_MIN_NODES: usize = 384;
 
@@ -41,6 +41,7 @@ struct GeodePipelines {
     node_l1: wgpu::ComputePipeline,
     node_l2: wgpu::ComputePipeline,
     node_heads: wgpu::ComputePipeline,
+    mom_heads: wgpu::ComputePipeline,
     sgs_edge_coeffs: wgpu::ComputePipeline,
 }
 
@@ -103,6 +104,7 @@ impl GeodePipelines {
             node_l1: make("geode_node_l1"),
             node_l2: make("geode_node_l2"),
             node_heads: make("geode_node_heads"),
+            mom_heads: make("geode_mom_heads"),
             sgs_edge_coeffs: make("geode_sgs_edge_coeffs"),
         }
     }
@@ -337,12 +339,12 @@ impl GeodeGpuRunner {
             .as_ref()
     }
 
-    /// Execute Level-0 EdgeMLP (4 channels) + NodeMLP + SPD/Mom heads + scalar GRU in one pooled
-    /// GPU submission. Returns `((w_par, w_perp, w_rot, w_prol), node_heads)` on success.
+    /// Execute residual-free Level-0 EdgeMLP (4 channels) + NodeMLP + SPD head (5 channels) in
+    /// one pooled GPU submission. Returns `((w_par, w_perp, w_rot, w_prol), spd_raw)` on success.
     pub fn run_level0(
         &self,
         weights: &GeodeWeights,
-        prep: &GeodePreparedStep,
+        prep: &GeodePreparedOp,
     ) -> Option<Level0GpuOutputs> {
         let gpu = kerf_gpu::shared()?;
         if gpu.is_failed() {
@@ -353,7 +355,7 @@ impl GeodeGpuRunner {
         let cfg = &weights.cfg;
         let n_edges = prep.hierarchy.levels[0].edges.len();
         let n_nodes = prep.hierarchy.levels[0].num_nodes;
-        let (he, hn, dm) = (cfg.hidden_edge, cfg.hidden_node, cfg.effective_mem_dim());
+        let (he, hn) = (cfg.hidden_edge, cfg.hidden_node);
 
         let edge_eh = n_edges.checked_mul(he)?;
         let node_nh = n_nodes.checked_mul(hn)?;
@@ -361,17 +363,16 @@ impl GeodeGpuRunner {
         u32::try_from(scratch_floats).ok()?;
         let node_in_off = prep.edge_feats_0.len();
         let node_out_off = n_edges.checked_mul(GEODE_EDGE_OUT_CHANNELS)?;
-        let out_stride = 10usize.checked_add(dm)?;
-        let out_elems = node_out_off.checked_add(n_nodes.checked_mul(out_stride)?)?;
+        let out_elems = node_out_off.checked_add(n_nodes.checked_mul(GEODE_SPD_OUT_CHANNELS)?)?;
         u32::try_from(out_elems).ok()?;
 
         let mut packed_in = Vec::with_capacity(
             prep.edge_feats_0
                 .len()
-                .saturating_add(prep.node_inputs_0.len()),
+                .saturating_add(prep.node_feats_0.len()),
         );
         packed_in.extend_from_slice(&prep.edge_feats_0);
-        packed_in.extend_from_slice(&prep.node_inputs_0);
+        packed_in.extend_from_slice(&prep.node_feats_0);
         if packed_in.is_empty() {
             packed_in.push(0.0);
         }
@@ -379,23 +380,22 @@ impl GeodeGpuRunner {
         let scratch_bytes = (scratch_floats as u64).checked_mul(4)?;
         let out_bytes = (out_elems.max(1) as u64).checked_mul(4)?;
         let flags = u32::from(cfg.use_anisotropic_rot_weight)
-            | (u32::from(cfg.use_smoothed_prolongation) << 1)
-            | (u32::from(weights.has_momentum_head()) << 2);
+            | (u32::from(cfg.use_smoothed_prolongation) << 1);
+        let gain_ceil = if cfg.use_multiplicative_vcycle {
+            1.0
+        } else {
+            cfg.edge_gain_max
+        };
         let uni = GeodeUniforms {
             dims: [n_edges as u32, he as u32, n_nodes as u32, hn as u32],
             shape: [
-                dm as u32,
+                0,
                 u32::try_from(node_in_off).ok()?,
                 u32::try_from(edge_eh).ok()?,
                 u32::try_from(node_nh).ok()?,
             ],
-            offsets: [
-                u32::try_from(node_out_off).ok()?,
-                GEODE_EDGE_SCALARS as u32,
-                GEODE_NODE_SCALARS as u32,
-                flags,
-            ],
-            params: [cfg.edge_gain_max, cfg.prol_gain_max, 0.0, 0.0],
+            offsets: [u32::try_from(node_out_off).ok()?, 0, 0, flags],
+            params: [gain_ceil, cfg.prol_gain_max, 0.0, 0.0],
         };
 
         let mut guard = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
@@ -412,7 +412,7 @@ impl GeodeGpuRunner {
             )),
         };
 
-        let sub = gpu.submit_checked("GEODE 3.0 Level-0 MLPs", |device, queue| {
+        let sub = gpu.submit_checked("GEODE 4.0 Level-0 SPD MLPs", |device, queue| {
             queue.write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
             queue.write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(&packed_in));
             let bg = scratch.bind_group_for(device, &pipes.layout, &up.slab, &up.offsets_buf)?;
@@ -467,16 +467,102 @@ impl GeodeGpuRunner {
         let mut w_prol = Vec::with_capacity(n_edges);
         for e in 0..n_edges {
             let b = e * GEODE_EDGE_OUT_CHANNELS;
-            w_par.push(raw_out[b]);
-            w_perp.push(raw_out[b + 1]);
-            w_rot.push(raw_out[b + 2]);
+            let wp = raw_out[b];
+            let wt = if cfg.use_anisotropic_edge {
+                raw_out[b + 1]
+            } else {
+                wp
+            };
+            let wr = if cfg.use_anisotropic_rot_weight {
+                raw_out[b + 2]
+            } else {
+                wt
+            };
+            w_par.push(wp);
+            w_perp.push(wt);
+            w_rot.push(wr);
             w_prol.push(raw_out[b + 3]);
         }
-        let node_heads = raw_out[node_out_off..].to_vec();
-        Some(((w_par, w_perp, w_rot, w_prol), node_heads))
+        let spd_raw = raw_out[node_out_off..].to_vec();
+        Some(((w_par, w_perp, w_rot, w_prol), spd_raw))
     }
 
-    /// Execute Track 10 Metriplectic SGS 6->H->3 MLP on GPU VRAM.
+    /// Execute Track 13 Stage-1 Level-0 Momentum / DAT / Scalar GRU branch (`(18+dm) -> H_m -> (3+dm)`).
+    pub fn run_mom_head(
+        &self,
+        weights: &GeodeWeights,
+        mom_inputs: &[f32],
+        num_nodes: usize,
+    ) -> Option<Vec<f32>> {
+        if !weights.has_momentum_head() || weights.mom_hidden == 0 || num_nodes == 0 {
+            return None;
+        }
+        let gpu = kerf_gpu::shared()?;
+        if gpu.is_failed() {
+            return None;
+        }
+        let pipes = shared_pipelines(gpu)?;
+        let up = self.ensure_uploaded(gpu)?;
+        let dm = weights.effective_mom_mem_dim();
+        let hm = weights.mom_hidden;
+        let out_stride = GEODE_MOM_OUT_CHANNELS.checked_add(dm)?;
+        let out_elems = num_nodes.checked_mul(out_stride)?;
+        let scratch_floats = num_nodes.checked_mul(hm)?.max(4);
+        u32::try_from(scratch_floats).ok()?;
+        u32::try_from(out_elems).ok()?;
+        let in_bytes = (mom_inputs.len().max(1) as u64).checked_mul(4)?;
+        let scratch_bytes = (scratch_floats as u64).checked_mul(4)?;
+        let out_bytes = (out_elems.max(1) as u64).checked_mul(4)?;
+        let uni = GeodeUniforms {
+            dims: [0, 0, num_nodes as u32, 0],
+            shape: [dm as u32, 0, 0, 0],
+            offsets: [0, hm as u32, 0, 1u32 << 2],
+            params: [0.0; 4],
+        };
+        let mut guard = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        let scratch = match guard.as_mut() {
+            Some(s) => {
+                s.ensure_capacity(gpu.device(), in_bytes, scratch_bytes, out_bytes);
+                s
+            }
+            None => guard.insert(GeodeScratch::new(
+                gpu.device(),
+                in_bytes,
+                scratch_bytes,
+                out_bytes,
+            )),
+        };
+        let sub = gpu.submit_checked("GEODE 4.0 Stage-1 Momentum/GRU MLP", |device, queue| {
+            queue.write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
+            queue.write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(mom_inputs));
+            let bg = scratch.bind_group_for(device, &pipes.layout, &up.slab, &up.offsets_buf)?;
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kerf-geode-mom-enc"),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("geode-mom-heads"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipes.mom_heads);
+                pass.set_bind_group(0, bg, &[]);
+                gpu.dispatch_elements_64(&mut pass, num_nodes as u32);
+            }
+            enc.copy_buffer_to_buffer(&scratch.out_buf, 0, &scratch.staging, 0, Some(out_bytes));
+            Some(enc.finish())
+        });
+        let Some(sub) = sub else {
+            *guard = None;
+            return None;
+        };
+        let res = gpu.read_f32_buffer(&scratch.staging, sub.0, out_elems);
+        if res.is_none() {
+            *guard = None;
+        }
+        res
+    }
+
+    /// Execute Track 10 WKB-aligned Metriplectic SGS 8->H->3 MLP on GPU VRAM.
     pub fn run_sgs_head(&self, feats: &[f32], num_edges: usize, hidden: usize) -> Option<Vec<f32>> {
         let gpu = kerf_gpu::shared()?;
         if gpu.is_failed() || num_edges == 0 {
@@ -501,7 +587,7 @@ impl GeodeGpuRunner {
             }
             None => guard.insert(GeodeScratch::new(gpu.device(), in_bytes, 64, out_bytes)),
         };
-        let sub = gpu.submit_checked("GEODE 3.0 Metriplectic SGS MLP", |device, queue| {
+        let sub = gpu.submit_checked("GEODE 4.0 Metriplectic SGS MLP", |device, queue| {
             queue.write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
             queue.write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(feats));
             let bg = scratch.bind_group_for(device, &pipes.layout, &up.slab, &up.offsets_buf)?;
@@ -541,8 +627,8 @@ mod tests {
         let count = kerf_gpu_cl::write_out_all(GEODE_MLP_WGSL)
             .expect("geode_mlp.wgsl must translate cleanly to OpenCL C");
         assert_eq!(
-            count, 7,
-            "expected 7 compute kernels in generated geode_mlp.wgsl (6 Level-0 MLP + 1 SGS)"
+            count, 8,
+            "expected 8 compute kernels in generated geode_mlp.wgsl (6 Level-0 SPD + 1 Mom/GRU + 1 SGS)"
         );
     }
 }

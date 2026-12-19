@@ -1,10 +1,10 @@
-//! GEODE 3.0 weight unpacking, JSON config + legacy `geode_hyper[26]` loading, activation helpers,
+//! GEODE 4.0 weight unpacking, JSON config + `geode_hyper[32]` loading, activation helpers,
 //! and deterministic synthetic `.kmdl` capsule builder for tests and benchmarks.
 
 use crate::generated::{
-    GeodeConfig, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_MODEL_FAMILY,
-    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_MOM_OUT_CHANNELS, GEODE_NODE_SCALARS,
-    GEODE_NONCOMMERCIAL_LICENSE, GEODE_RG_GAIN_HIDDEN, GEODE_RG_GAIN_SCALARS,
+    GeodeConfig, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_HYPER_LEN, GEODE_MODEL_FAMILY,
+    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS,
+    GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE, GEODE_RG_GAIN_HIDDEN, GEODE_RG_GAIN_SCALARS,
     GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS, GEODE_SPD_OUT_CHANNELS,
 };
 use kerf_kmdl::{ModelCapsule, TensorDType};
@@ -53,7 +53,7 @@ pub(crate) fn dense_layer_silu(
     }
 }
 
-/// Track 8 continuous scale-invariant RG coarse-gain MLP (`3 -> 8 -> 1`, 41 parameters).
+/// Track 8/12 continuous scale-invariant RG coarse-gain MLP (`4 -> 8 -> 1`, 49 parameters).
 #[derive(Clone, Debug)]
 pub(crate) struct GeodeRgGainWeights {
     pub w0: Vec<f32>,
@@ -63,7 +63,7 @@ pub(crate) struct GeodeRgGainWeights {
     pub hidden: usize,
 }
 
-/// Track 10 Metriplectic / GENERIC `(L, M, e_sgs)` wave-packet SGS closure head (`6 -> H -> 3`).
+/// Track 10 Metriplectic / GENERIC `(L, M, e_sgs)` wave-packet SGS closure head (`8 -> H -> 3`).
 #[derive(Clone, Debug)]
 pub(crate) struct GeodeSgsWeights {
     pub w0: Vec<f32>,
@@ -73,7 +73,7 @@ pub(crate) struct GeodeSgsWeights {
     pub hidden: usize,
 }
 
-/// Unpacked `f32` weights for a validated GEODE 3.0 `.kmdl` archive.
+/// Unpacked `f32` weights for a validated GEODE 4.0 `.kmdl` archive.
 #[derive(Clone, Debug)]
 pub struct GeodeWeights {
     pub model_id: String,
@@ -92,12 +92,16 @@ pub struct GeodeWeights {
     pub node_b1: Vec<f32>,
     pub spd_w: Vec<f32>,
     pub spd_b: Vec<f32>,
+    pub mom_enc_w: Option<Vec<f32>>,
+    pub mom_enc_b: Option<Vec<f32>>,
+    pub mom_hidden: usize,
     pub mom_w: Option<Vec<f32>>,
     pub mom_b: Option<Vec<f32>>,
     pub mem_gate_w: Option<Vec<f32>>,
     pub mem_gate_b: Option<Vec<f32>>,
     pub mem_cand_w: Option<Vec<f32>>,
     pub mem_cand_b: Option<Vec<f32>>,
+    pub coarsest_reg_logit: f32,
     pub(crate) rg_gain: Option<GeodeRgGainWeights>,
     pub coarse_gain_logits: Vec<f32>,
     pub coarse_poly_logits: Vec<f32>,
@@ -136,14 +140,14 @@ pub fn parse_geode_version(version: &str) -> Result<(u32, u32), String> {
 fn check_len(name: &str, got: usize, expected: usize) -> Result<(), String> {
     if got != expected {
         return Err(format!(
-            "GEODE 3.0 tensor '{name}' length mismatch: got {got}, expected {expected}"
+            "GEODE 4.0 tensor '{name}' length mismatch: got {got}, expected {expected}"
         ));
     }
     Ok(())
 }
 
 impl GeodeWeights {
-    /// Validate and unpack a GEODE 3.0 [`ModelCapsule`] under the single-active-generation policy.
+    /// Validate and unpack a GEODE 4.0 [`ModelCapsule`] under the single-active-generation policy.
     pub fn from_capsule(capsule: &ModelCapsule) -> Result<Self, String> {
         let m = &capsule.manifest;
         if !m.family.is_empty() && !m.family.eq_ignore_ascii_case(GEODE_MODEL_FAMILY) {
@@ -162,17 +166,22 @@ impl GeodeWeights {
 
         let cfg: GeodeConfig = if let Some(parsed) = capsule
             .config_as::<GeodeConfig>()
-            .map_err(|e| format!("parsing GEODE 3.0 manifest.config JSON: {e}"))?
+            .map_err(|e| format!("parsing GEODE 4.0 manifest.config JSON: {e}"))?
         {
             parsed
         } else {
             let hp = capsule
                 .tensor_f32("geode_hyper")
                 .map_err(|e| format!("missing manifest.config and geode_hyper tensor: {e}"))?;
-            GeodeConfig::from_geode3_hyper_tensor(&hp)?
+            GeodeConfig::from_geode4_hyper_tensor(&hp)?
         };
 
-        let (hn, he, dm) = (cfg.hidden_node, cfg.hidden_edge, cfg.effective_mem_dim());
+        let (hn, he) = (cfg.hidden_node, cfg.hidden_edge);
+        let dm = if cfg.use_momentum_head {
+            cfg.effective_mem_dim()
+        } else {
+            0
+        };
         if hn == 0 || he == 0 {
             return Err("GEODE hidden_node and hidden_edge must be > 0".to_owned());
         }
@@ -200,42 +209,63 @@ impl GeodeWeights {
         )?;
         check_len("edge_mlp.4.bias", edge_b2.len(), GEODE_EDGE_OUT_CHANNELS)?;
 
-        let node_in = GEODE_NODE_SCALARS + dm;
+        // Track 13: residual-free NodeMLP takes strictly GEODE_NODE_SCALARS (= 15) inputs.
         let node_w0 = load("node_enc.0.weight")?;
         let node_b0 = load("node_enc.0.bias")?;
         let node_w1 = load("node_enc.2.weight")?;
         let node_b1 = load("node_enc.2.bias")?;
         let spd_w = load("spd_head.weight")?;
         let spd_b = load("spd_head.bias")?;
-        check_len("node_enc.0.weight", node_w0.len(), hn * node_in)?;
+        check_len("node_enc.0.weight", node_w0.len(), hn * GEODE_NODE_SCALARS)?;
         check_len("node_enc.0.bias", node_b0.len(), hn)?;
         check_len("node_enc.2.weight", node_w1.len(), hn * hn)?;
         check_len("node_enc.2.bias", node_b1.len(), hn)?;
         check_len("spd_head.weight", spd_w.len(), GEODE_SPD_OUT_CHANNELS * hn)?;
         check_len("spd_head.bias", spd_b.len(), GEODE_SPD_OUT_CHANNELS)?;
 
-        let (mom_w, mom_b) = if cfg.use_momentum_head && has("mom_head.weight") {
-            let w = load("mom_head.weight")?;
-            let b = load("mom_head.bias")?;
-            check_len("mom_head.weight", w.len(), GEODE_MOM_OUT_CHANNELS * hn)?;
-            check_len("mom_head.bias", b.len(), GEODE_MOM_OUT_CHANNELS)?;
-            (Some(w), Some(b))
-        } else {
-            (None, None)
-        };
+        let (mom_enc_w, mom_enc_b, mom_hidden, mom_w, mom_b) =
+            if cfg.use_momentum_head && has("mom_enc.0.weight") && has("mom_head.weight") {
+                let ew = load("mom_enc.0.weight")?;
+                let eb = load("mom_enc.0.bias")?;
+                let hm = eb.len();
+                if hm == 0 {
+                    return Err("mom_enc.0.bias cannot be empty".to_owned());
+                }
+                check_len(
+                    "mom_enc.0.weight",
+                    ew.len(),
+                    hm * (GEODE_MOM_SCALARS + dm),
+                )?;
+                let mw = load("mom_head.weight")?;
+                let mb = load("mom_head.bias")?;
+                check_len("mom_head.weight", mw.len(), GEODE_MOM_OUT_CHANNELS * hm)?;
+                check_len("mom_head.bias", mb.len(), GEODE_MOM_OUT_CHANNELS)?;
+                (Some(ew), Some(eb), hm, Some(mw), Some(mb))
+            } else {
+                (None, None, 0, None, None)
+            };
 
-        let (mem_gate_w, mem_gate_b, mem_cand_w, mem_cand_b) = if dm > 0 {
-            let gw = load("mem_gate.weight")?;
-            let gb = load("mem_gate.bias")?;
-            let cw = load("mem_cand.weight")?;
-            let cb = load("mem_cand.bias")?;
-            check_len("mem_gate.weight", gw.len(), dm * (hn + dm))?;
-            check_len("mem_gate.bias", gb.len(), dm)?;
-            check_len("mem_cand.weight", cw.len(), dm * (hn + dm))?;
-            check_len("mem_cand.bias", cb.len(), dm)?;
-            (Some(gw), Some(gb), Some(cw), Some(cb))
+        let (mem_gate_w, mem_gate_b, mem_cand_w, mem_cand_b) =
+            if dm > 0 && mom_hidden > 0 && has("mem_gate.weight") {
+                let gw = load("mem_gate.weight")?;
+                let gb = load("mem_gate.bias")?;
+                let cw = load("mem_cand.weight")?;
+                let cb = load("mem_cand.bias")?;
+                check_len("mem_gate.weight", gw.len(), dm * (mom_hidden + dm))?;
+                check_len("mem_gate.bias", gb.len(), dm)?;
+                check_len("mem_cand.weight", cw.len(), dm * (mom_hidden + dm))?;
+                check_len("mem_cand.bias", cb.len(), dm)?;
+                (Some(gw), Some(gb), Some(cw), Some(cb))
+            } else {
+                (None, None, None, None)
+            };
+
+        let coarsest_reg_logit = if has("coarsest_reg_logit") {
+            let v = load("coarsest_reg_logit")?;
+            check_len("coarsest_reg_logit", v.len(), 1)?;
+            v[0]
         } else {
-            (None, None, None, None)
+            -4.5
         };
 
         let rg_gain = if cfg.use_continuous_rg_gain && has("rg_gain_mlp.0.weight") {
@@ -325,12 +355,16 @@ impl GeodeWeights {
             node_b1,
             spd_w,
             spd_b,
+            mom_enc_w,
+            mom_enc_b,
+            mom_hidden,
             mom_w,
             mom_b,
             mem_gate_w,
             mem_gate_b,
             mem_cand_w,
             mem_cand_b,
+            coarsest_reg_logit,
             rg_gain,
             coarse_gain_logits,
             coarse_poly_logits,
@@ -339,8 +373,22 @@ impl GeodeWeights {
     }
 
     #[inline]
+    pub fn effective_mom_mem_dim(&self) -> usize {
+        if self.has_momentum_head() && self.mem_gate_w.is_some() && self.mem_cand_w.is_some() {
+            self.cfg.effective_mem_dim()
+        } else {
+            0
+        }
+    }
+
+    #[inline]
     pub fn has_momentum_head(&self) -> bool {
-        self.cfg.use_momentum_head && self.mom_w.is_some() && self.mom_b.is_some()
+        self.cfg.use_momentum_head
+            && self.mom_hidden > 0
+            && self.mom_enc_w.is_some()
+            && self.mom_enc_b.is_some()
+            && self.mom_w.is_some()
+            && self.mom_b.is_some()
     }
 
     #[inline]
@@ -366,16 +414,21 @@ impl DetPrng {
     }
 }
 
-/// Build a deterministic, verified GEODE 3.0 `.kmdl` capsule (initialized near spectral Jacobi
-/// matching `GeodeSolver._init_near_spectral_jacobi`) with both JSON `manifest.config` and
-/// `geode_hyper[26]` tensors.
+/// Build a deterministic, verified GEODE 4.0 `.kmdl` capsule (initialized near the textbook
+/// Gamblet Galerkin V-cycle matching `GeodeSolver._init_near_optimal_vcycle`) with both JSON
+/// `manifest.config` and `geode_hyper[32]` tensors.
 pub fn build_geode_capsule(
     model_id: &str,
     cfg: GeodeConfig,
     use_f16: bool,
     seed: u64,
 ) -> Result<ModelCapsule, String> {
-    let (hn, he, dm) = (cfg.hidden_node, cfg.hidden_edge, cfg.effective_mem_dim());
+    let (hn, he) = (cfg.hidden_node, cfg.hidden_edge);
+    let dm = if cfg.use_momentum_head {
+        cfg.effective_mem_dim()
+    } else {
+        0
+    };
     let mut rng = DetPrng(seed ^ 0x9e37_79b9_7f4a_7c15);
     let mut builder = ModelCapsule::builder(model_id, GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY)
         .with_config(&cfg)
@@ -412,23 +465,22 @@ pub fn build_geode_capsule(
         builder,
         "edge_mlp.4.weight",
         vec![GEODE_EDGE_OUT_CHANNELS as u32, he as u32],
-        &rng.vec(GEODE_EDGE_OUT_CHANNELS * he, 0.02),
+        &vec![0.0; GEODE_EDGE_OUT_CHANNELS * he],
     );
     builder = push(
         builder,
         "edge_mlp.4.bias",
         vec![GEODE_EDGE_OUT_CHANNELS as u32],
-        &[0.70, 0.70, 0.45, -0.40],
+        &[1.8, 1.8, 1.5, -0.5],
     );
 
-    let node_in = GEODE_NODE_SCALARS + dm;
-    let s_n0 = (2.0 / node_in as f32).sqrt() * 0.25;
+    let s_n0 = (2.0 / GEODE_NODE_SCALARS as f32).sqrt() * 0.25;
     let s_nh = (2.0 / hn.max(1) as f32).sqrt() * 0.25;
     builder = push(
         builder,
         "node_enc.0.weight",
-        vec![hn as u32, node_in as u32],
-        &rng.vec(hn * node_in, s_n0),
+        vec![hn as u32, GEODE_NODE_SCALARS as u32],
+        &rng.vec(hn * GEODE_NODE_SCALARS, s_n0),
     );
     builder = push(builder, "node_enc.0.bias", vec![hn as u32], &vec![0.0; hn]);
     builder = push(
@@ -442,29 +494,15 @@ pub fn build_geode_capsule(
         builder,
         "spd_head.weight",
         vec![GEODE_SPD_OUT_CHANNELS as u32, hn as u32],
-        &rng.vec(GEODE_SPD_OUT_CHANNELS * hn, 0.02),
+        &rng.vec(GEODE_SPD_OUT_CHANNELS * hn, 0.01),
     );
     builder = push(
         builder,
         "spd_head.bias",
         vec![GEODE_SPD_OUT_CHANNELS as u32],
-        &[-0.45, -0.35, -3.0, -3.0, -3.5, -3.0, -0.45],
+        &[0.90, 0.85, 2.20, 0.38, 0.38],
     );
-
-    if cfg.use_momentum_head {
-        builder = push(
-            builder,
-            "mom_head.weight",
-            vec![GEODE_MOM_OUT_CHANNELS as u32, hn as u32],
-            &rng.vec(GEODE_MOM_OUT_CHANNELS * hn, 0.02),
-        );
-        builder = push(
-            builder,
-            "mom_head.bias",
-            vec![GEODE_MOM_OUT_CHANNELS as u32],
-            &[0.0; GEODE_MOM_OUT_CHANNELS],
-        );
-    }
+    builder = push(builder, "coarsest_reg_logit", vec![1], &[-4.5]);
 
     if cfg.use_multigrid && cfg.use_continuous_rg_gain {
         builder = push(
@@ -483,16 +521,16 @@ pub fn build_geode_capsule(
             builder,
             "rg_gain_mlp.2.weight",
             vec![1, GEODE_RG_GAIN_HIDDEN as u32],
-            &rng.vec(GEODE_RG_GAIN_HIDDEN, 0.02),
+            &[0.0; GEODE_RG_GAIN_HIDDEN],
         );
-        builder = push(builder, "rg_gain_mlp.2.bias", vec![1], &[0.30]);
+        builder = push(builder, "rg_gain_mlp.2.bias", vec![1], &[0.54]);
     } else if cfg.use_multigrid {
         let n_cg = cfg.max_levels.max(cfg.num_levels).saturating_sub(1).max(1);
         builder = push(
             builder,
             "coarse_gain_logits",
             vec![n_cg as u32],
-            &vec![0.30; n_cg],
+            &vec![0.54; n_cg],
         );
     }
 
@@ -508,22 +546,46 @@ pub fn build_geode_capsule(
         );
     }
 
-    if dm > 0 {
-        let mh = hn + dm;
+    if cfg.use_momentum_head {
+        let hm = he.max(16);
+        let mom_in = GEODE_MOM_SCALARS + dm;
+        let s_m0 = (2.0 / mom_in as f32).sqrt() * 0.25;
         builder = push(
             builder,
-            "mem_gate.weight",
-            vec![dm as u32, mh as u32],
-            &rng.vec(dm * mh, 0.08),
+            "mom_enc.0.weight",
+            vec![hm as u32, mom_in as u32],
+            &rng.vec(hm * mom_in, s_m0),
         );
-        builder = push(builder, "mem_gate.bias", vec![dm as u32], &vec![-0.5; dm]);
+        builder = push(builder, "mom_enc.0.bias", vec![hm as u32], &vec![0.0; hm]);
         builder = push(
             builder,
-            "mem_cand.weight",
-            vec![dm as u32, mh as u32],
-            &rng.vec(dm * mh, 0.08),
+            "mom_head.weight",
+            vec![GEODE_MOM_OUT_CHANNELS as u32, hm as u32],
+            &vec![0.0; GEODE_MOM_OUT_CHANNELS * hm],
         );
-        builder = push(builder, "mem_cand.bias", vec![dm as u32], &vec![0.0; dm]);
+        builder = push(
+            builder,
+            "mom_head.bias",
+            vec![GEODE_MOM_OUT_CHANNELS as u32],
+            &[0.0; GEODE_MOM_OUT_CHANNELS],
+        );
+        if dm > 0 {
+            let mh = hm + dm;
+            builder = push(
+                builder,
+                "mem_gate.weight",
+                vec![dm as u32, mh as u32],
+                &rng.vec(dm * mh, 0.08),
+            );
+            builder = push(builder, "mem_gate.bias", vec![dm as u32], &vec![-0.5; dm]);
+            builder = push(
+                builder,
+                "mem_cand.weight",
+                vec![dm as u32, mh as u32],
+                &rng.vec(dm * mh, 0.08),
+            );
+            builder = push(builder, "mem_cand.bias", vec![dm as u32], &vec![0.0; dm]);
+        }
     }
 
     if cfg.use_sgs_flux_head {
@@ -554,8 +616,8 @@ pub fn build_geode_capsule(
         );
     }
 
-    let hyper_arr = cfg.to_geode3_hyper_tensor();
-    builder = builder.add_tensor_f32("geode_hyper", vec![26], &hyper_arr);
+    let hyper_arr = cfg.to_geode4_hyper_tensor();
+    builder = builder.add_tensor_f32("geode_hyper", vec![GEODE_HYPER_LEN as u32], &hyper_arr);
     let capsule = builder.build().map_err(|e| e.to_string())?;
     debug_assert!(capsule
         .manifest

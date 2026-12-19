@@ -464,6 +464,7 @@ impl CoupledPhsWorld {
             d_phys,
             d_phys6: None,
             d_mass: Some(d_mass),
+            d_ext: None,
             stiff_ratio,
             edges,
             rigid_pairs: None,
@@ -1093,6 +1094,19 @@ mod tests {
                     .iter()
                     .map(|d| 1.0 / f64::from(d[0].max(1e-6)))
                     .collect();
+                let d_ext = problem
+                    .dual_graph
+                    .d_ext
+                    .as_ref()
+                    .expect("step_monolithic_fsi must pass Schur grounding d_ext");
+                assert_eq!(d_ext.len(), problem.dual_graph.num_nodes);
+                for (i, blk) in d_ext.iter().enumerate() {
+                    assert!(
+                        blk[0] > 0.5,
+                        "node {i} Schur d_ext[0]={} must exceed dual_diag_c=0.5 via B D_A^-1 B^T",
+                        blk[0]
+                    );
+                }
                 Some(Ok(Box::new(DiagSaddlePrecond { inv_u, inv_p })))
             }
         }
@@ -1110,6 +1124,7 @@ mod tests {
             ],
             d_phys6: None,
             d_mass: None,
+            d_ext: None,
             stiff_ratio: vec![1.0; 2],
             edges: vec![PhysicsEdge::new(
                 [0, 1],

@@ -424,11 +424,19 @@ impl CorotRest {
                 let d = tri.dm_inv;
                 let f1 = mix(e1, d[0][0], e2, d[1][0]);
                 let f2 = mix(e1, d[0][1], e2, d[1][1]);
-                let ic = dot(f1, f1) + dot(f2, f2);
+                let a = dot(f1, f1);
+                let c_len2 = dot(f2, f2);
+                let b = dot(f1, f2);
+                let ic = a + c_len2;
                 let c = cross(f1, f2);
                 let j = (dot(c, c) + J_EPS2).sqrt();
                 let jm1 = j - 1.0;
-                energy += tri.area * (0.5 * mu * (ic - 2.0) - mu * jm1 + 0.5 * lambda * jm1 * jm1);
+                // Exact algebraic identity: ic - 2*j = (ic^2 - 4*j^2)/(ic + 2*j)
+                // = ((||f1||^2 - ||f2||^2)^2 + 4*(f1.f2)^2 - 4*J_EPS2)/(ic + 2*j),
+                // eliminating catastrophic cancellation near isometric rest (sigma1 ~= sigma2 ~= 1).
+                let amc = a - c_len2;
+                let ic_minus_2j = (amc * amc + 4.0 * b * b - 4.0 * J_EPS2) / (ic + 2.0 * j);
+                energy += tri.area * (0.5 * mu * ic_minus_2j + 0.5 * lambda * jm1 * jm1);
 
                 let coeff_j = (lambda * jm1 - mu) / j;
                 let p1 = mix(f1, mu, cross(f2, c), coeff_j);
@@ -676,4 +684,48 @@ pub(crate) fn jacobi_sym_eig(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) 
     }
     let evals = (0..m).map(|i| a[i * m + i]).collect();
     (evals, v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_neohookean_2d_is_cancellation_free_and_matches_fd_gradient() {
+        let rest = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let tris = vec![[0u32, 1, 2]];
+        let dec_op = CotangentOperator::try_build(&rest, &tris, Default::default()).unwrap();
+        let corot = CorotRest::build(&rest, &tris, &dec_op).unwrap();
+
+        // 1. Pure isotropic tiny stretch (1 + 1e-8) with nu = 0 (lambda = 0):
+        //    shear energy 0.5 * mu * (ic - 2j) must stay ~0 with zero catastrophic cancellation.
+        let eps = 1e-8;
+        let q_iso = vec![0.0, 0.0, 0.0, 1.0 + eps, 0.0, 0.0, 0.0, 1.0 + eps, 0.0];
+        let e_iso = corot.stable_neohookean(1.0e5, 0.0, 0.0, &q_iso).energy;
+        assert!(
+            e_iso.abs() < 1e-16,
+            "pure isotropic stretch with nu=0 leaked shear energy: {e_iso:.3e}"
+        );
+
+        // 2. Finite-difference gradient parity at finite shear + area stretch.
+        let q = vec![0.02, -0.01, 0.03, 1.15, 0.08, -0.02, 0.06, 0.94, 0.05];
+        let base = corot.stable_neohookean(2.5e3, 0.0, 0.3, &q);
+        let h = 1e-7;
+        for i in 0..9 {
+            let mut qp = q.clone();
+            let mut qm = q.clone();
+            qp[i] += h;
+            qm[i] -= h;
+            let ep = corot.stable_neohookean(2.5e3, 0.0, 0.3, &qp).energy;
+            let em = corot.stable_neohookean(2.5e3, 0.0, 0.3, &qm).energy;
+            let fd = (ep - em) / (2.0 * h);
+            let err = (base.grad[i] - fd).abs() / base.grad[i].abs().max(fd.abs()).max(1.0);
+            assert!(
+                err < 1e-6,
+                "2D Stable Neo-Hookean grad[{i}] mismatch: analytic={} fd={} rel={err:.3e}",
+                base.grad[i],
+                fd
+            );
+        }
+    }
 }

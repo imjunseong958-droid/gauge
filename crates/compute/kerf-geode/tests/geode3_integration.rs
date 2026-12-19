@@ -1,17 +1,19 @@
-//! End-to-end GEODE 3.0 integration tests covering:
-//! - JSON `manifest.config` & legacy `geode_hyper[26]` fallback, FP16/FP32 round-trip, v2 rejection
+//! End-to-end GEODE 4.0 integration tests covering:
+//! - JSON `manifest.config` & legacy `geode_hyper[32]` fallback, FP16/FP32 round-trip, v2/v3 rejection
 //! - Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle & split rigid-pair fusion
 //! - Track 7B 4-channel anisotropic EdgeMLP & Cosserat rod rotational stiffness
-//! - Track 8 Adaptive Wilsonian RG hierarchy (`L > 3` up to `max_levels = 8`) & continuous `rg_gain_mlp`
-//! - Track 9 Monolithic FSI 2-block SPD Saddle-Point preconditioner with `CoupledPhsWorld::step_monolithic_fsi`
-//! - Track 10 Metriplectic `(L, M, e_sgs)` SGS closure: momentum conservation, total energy passivity,
-//!   non-zero reversible gyroscopic flux, and persistent `GeodeMetriplecticState` backscatter
-//! - 2-domain (`ZeroModel` vs `GEODE 3.0`) fluid pressure guard, cloth IPC + Planar-DAT,
-//!   and optional GPU↔CPU parity when a wgpu adapter is available.
+//! - Track 8 Adaptive Wilsonian RG hierarchy (`L > 3` up to `max_levels = 8`) & continuous 4-scalar `rg_gain_mlp`
+//! - Track 9 Monolithic FSI 2-block SPD Saddle-Point preconditioner with Schur `d_ext` grounding
+//! - Track 10 WKB-aligned Metriplectic `(L, M, e_sgs)` SGS closure: momentum conservation, total
+//!   energy passivity, improper $O(3)$ reflection equivariance, and `WavePacketSgsState` bridge
+//! - Track 11 Anderson–Duffin anisotropic edge sheaf & non-edge nodal grounding `d_ext`
+//! - Track 12 Galerkin Steiner V-cycle + FP64 coarsest Cholesky + collinear rank-5 line projection
+//! - Track 13 Bit-exact residual-free Head-1 SPD split & Stage-1 Level-0 momentum/DAT/GRU head
+//! - 2-domain (`ZeroModel` vs `GEODE 4.0`) fluid pressure guard and cloth IPC + Active-Manifold P-LBFGS.
 
 use kerf_geode::{
     build_geode_capsule, GeodeConfig, GeodeMetriplecticState, GeodeRuntime, GeodeWeights,
-    GEODE_MODEL_FAMILY,
+    GEODE_HYPER_LEN, GEODE_MODEL_FAMILY, GEODE_MODEL_VERSION,
 };
 use kerf_kmdl::ModelCapsule;
 use kerf_sim::accel::{
@@ -77,7 +79,7 @@ fn assert_spd_operator(op: &dyn SpdOperator, dim: usize, label: &str) {
 }
 
 #[test]
-fn kmdl_json_config_legacy_hyper_fallback_and_v2_rejection() {
+fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
     let cfg = GeodeConfig::core();
     let cap_f16 = build_geode_capsule("geode.test.f16", cfg, true, 101).expect("f16 capsule");
     let raw = cap_f16.to_bytes().expect("serialize");
@@ -87,17 +89,21 @@ fn kmdl_json_config_legacy_hyper_fallback_and_v2_rejection() {
     assert_eq!(w_json.cfg.max_levels, cfg.max_levels);
     assert!(w_json.cfg.use_native_6dof_gauge);
     assert!(w_json.cfg.use_metriplectic_sgs);
+    assert!(w_json.cfg.use_aniso_tensor_sheaf);
+    assert!(w_json.cfg.use_galerkin_coarse);
+    assert!(w_json.cfg.use_multiplicative_vcycle);
+    assert!(w_json.cfg.use_coarsest_direct_solve);
 
-    // Strip JSON config and verify exact fallback to legacy geode_hyper[26] tensor.
+    // Strip JSON config and verify exact fallback to geode_hyper[32] tensor.
     let mut legacy_builder =
-        ModelCapsule::builder("geode.test.legacy", "3.0.0", GEODE_MODEL_FAMILY);
+        ModelCapsule::builder("geode.test.hyper", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY);
     for spec in &reloaded.manifest.tensors {
         let vals = reloaded.tensor_f32(&spec.name).expect("read f32");
         legacy_builder = legacy_builder.add_tensor_f32(&spec.name, spec.shape.clone(), &vals);
     }
-    let legacy_cap = legacy_builder.build().expect("build legacy capsule");
+    let legacy_cap = legacy_builder.build().expect("build hyper-only capsule");
     assert!(legacy_cap.manifest.config.is_null());
-    let w_legacy = GeodeWeights::from_capsule(&legacy_cap).expect("fallback to geode_hyper[26]");
+    let w_legacy = GeodeWeights::from_capsule(&legacy_cap).expect("fallback to geode_hyper[32]");
     assert_eq!(w_legacy.cfg.hidden_node, cfg.hidden_node);
     assert_eq!(w_legacy.cfg.hidden_edge, cfg.hidden_edge);
     assert_eq!(
@@ -105,18 +111,32 @@ fn kmdl_json_config_legacy_hyper_fallback_and_v2_rejection() {
         cfg.use_continuous_rg_gain
     );
     assert_eq!(w_legacy.cfg.use_metriplectic_sgs, cfg.use_metriplectic_sgs);
-
-    // Single-generation policy must reject v2.x capsules cleanly.
-    let v2_cap = ModelCapsule::builder("geode.legacy.v2", "2.6.0", GEODE_MODEL_FAMILY)
-        .with_config(&cfg)
-        .add_tensor_f32("geode_hyper", vec![26], &cfg.to_geode3_hyper_tensor())
-        .build()
-        .expect("v2 capsule");
-    let err = GeodeWeights::from_capsule(&v2_cap).expect_err("v2 must be rejected");
-    assert!(
-        err.contains("single-generation") && err.contains("3.x"),
-        "unexpected v2 error: {err}"
+    assert_eq!(
+        w_legacy.cfg.use_multiplicative_vcycle,
+        cfg.use_multiplicative_vcycle
     );
+    assert_eq!(
+        w_legacy.cfg.use_coarsest_direct_solve,
+        cfg.use_coarsest_direct_solve
+    );
+
+    // Single-generation policy must reject v3.x and v2.x capsules cleanly.
+    for old_ver in ["3.0.0", "2.6.0"] {
+        let old_cap = ModelCapsule::builder("geode.legacy", old_ver, GEODE_MODEL_FAMILY)
+            .with_config(&cfg)
+            .add_tensor_f32(
+                "geode_hyper",
+                vec![GEODE_HYPER_LEN as u32],
+                &cfg.to_geode4_hyper_tensor(),
+            )
+            .build()
+            .expect("old capsule");
+        let err = GeodeWeights::from_capsule(&old_cap).expect_err("prior gen must be rejected");
+        assert!(
+            err.contains("single-generation") && err.contains("4.x"),
+            "unexpected rejection for {old_ver}: {err}"
+        );
+    }
 }
 
 #[test]
@@ -170,6 +190,7 @@ fn track7a_split_rigid_pair_and_native_6dof_fracture_and_cosserat_rod_spd() {
         d_phys,
         d_phys6: None,
         d_mass: None,
+        d_ext: None,
         stiff_ratio: vec![0.85; 2 * nb],
         edges,
         rigid_pairs: Some(rigid_pairs),
@@ -208,6 +229,7 @@ fn track7a_split_rigid_pair_and_native_6dof_fracture_and_cosserat_rod_spd() {
         d_phys: vec![diag3(200.0); n6],
         d_phys6: Some(vec![diag6(200.0, 15.0); n6]),
         d_mass: None,
+        d_ext: None,
         stiff_ratio: vec![0.9; n6],
         edges: rod_edges,
         rigid_pairs: None,
@@ -280,6 +302,7 @@ fn track8_adaptive_rg_depth_scales_past_3_levels_with_closed_neumann_multiphase(
         d_phys,
         d_phys6: None,
         d_mass: None,
+        d_ext: None,
         stiff_ratio: vec![1.0; n],
         edges,
         rigid_pairs: None,
@@ -391,6 +414,7 @@ fn track9_monolithic_fsi_saddle_point_minres_with_geode_preconditioner() {
         d_phys: vec![diag3(10.0); n_p],
         d_phys6: None,
         d_mass: None,
+        d_ext: None,
         stiff_ratio: vec![1.0; n_p],
         edges: (0..(n_p - 1))
             .map(|i| {
@@ -734,3 +758,826 @@ fn fluid_grid_two_domain_guard_and_cloth_ipc_with_geode_runtime() {
         .expect("mesh precond Ok");
     assert_spd_operator(op.as_ref(), vstate.q.len(), "ClothMeshPrecond");
 }
+
+#[test]
+fn track11_anderson_duffin_anisotropic_cloth_and_d_ext_grounding() {
+    let cap = build_geode_capsule("geode.t11", GeodeConfig::core(), true, 1111).expect("capsule");
+    let rt = GeodeRuntime::from_capsule(Arc::new(cap)).expect("runtime");
+
+    // 6x6 planar anisotropic cloth/shell (1e5 in-plane stretch vs 1.0 out-of-plane compliance).
+    let side = 6usize;
+    let n = side * side;
+    let mut d_phys = Vec::with_capacity(n);
+    let mut d_mass = Vec::with_capacity(n);
+    let mut d_ext = Vec::with_capacity(n);
+    let mut node_pos = Vec::with_capacity(n);
+    let mut edges = Vec::new();
+    for iy in 0..side {
+        for ix in 0..side {
+            let idx = iy * side + ix;
+            node_pos.push([ix as f32 * 0.1, 0.0, iy as f32 * 0.1]);
+            // Anisotropic diagonal: huge in-plane (x,z) stiffness, tiny out-of-plane (y) mass/bend.
+            d_phys.push([4.0e5, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 4.0e5]);
+            d_mass.push(diag3(1.0));
+            // External contact/grounding penalty on the front row (iy == 0).
+            d_ext.push(if iy == 0 {
+                [0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0; 9]
+            });
+            if ix + 1 < side {
+                edges.push(PhysicsEdge::new(
+                    [idx as u32, (idx + 1) as u32],
+                    1.0e5,
+                    0.1,
+                    [1.0, 0.0, 0.0],
+                    0.0,
+                    PhysicsCouplingKind::Elastic,
+                    1e-5,
+                ));
+            }
+            if iy + 1 < side {
+                edges.push(PhysicsEdge::new(
+                    [idx as u32, (idx + side) as u32],
+                    1.0e5,
+                    0.1,
+                    [0.0, 0.0, 1.0],
+                    0.0,
+                    PhysicsCouplingKind::Elastic,
+                    1e-5,
+                ));
+            }
+        }
+    }
+    let free_mask: Vec<bool> = (0..n).map(|i| i != 0 && i != side - 1).collect();
+    let g_zero = vec![[0.0f32; 3]; n];
+    let graph_no_ext = PhysicsGraph {
+        num_nodes: n,
+        node_kind: vec![PhysicsNodeKind::Deformable; n],
+        free_mask: free_mask.clone(),
+        d_phys: d_phys.clone(),
+        d_phys6: None,
+        d_mass: Some(d_mass.clone()),
+        d_ext: None,
+        stiff_ratio: vec![0.99; n],
+        edges: edges.clone(),
+        rigid_pairs: None,
+        d_rigid6: None,
+        node_pos: Some(node_pos.clone()),
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let mut graph_with_ext = graph_no_ext.clone();
+    graph_with_ext.d_ext = Some(d_ext);
+
+    let op_no_ext = rt.build_operator_from_graph(&graph_no_ext, &g_zero, None);
+    let op_with_ext = rt.build_operator_from_graph(&graph_with_ext, &g_zero, None);
+    assert_spd_operator(&op_no_ext, n * 3, "Track11-AnisoCloth-NoExt");
+    assert_spd_operator(&op_with_ext, n * 3, "Track11-AnisoCloth-WithExt");
+
+    // Out-of-plane probe on grounded front row must respond measurably to d_ext.
+    let mut probe = vec![0.0; n * 3];
+    for ix in 1..(side - 1) {
+        probe[ix * 3 + 1] = 1.0;
+    }
+    let (mut z0, mut z1) = (vec![0.0; n * 3], vec![0.0; n * 3]);
+    op_no_ext.apply_spd(&probe, &mut z0).unwrap();
+    op_with_ext.apply_spd(&probe, &mut z1).unwrap();
+    let diff: f64 = z0
+        .iter()
+        .zip(&z1)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(
+        diff > 1e-6,
+        "non-edge grounding d_ext must alter operator response on grounded DOFs (diff={diff:.3e})"
+    );
+}
+
+#[test]
+fn track12_galerkin_vcycle_collinear_rank5_rod_and_coarsest_cholesky() {
+    let mut cfg_v = GeodeConfig::core();
+    cfg_v.max_levels = 8;
+    cfg_v.min_coarse_nodes = 4;
+    cfg_v.use_multiplicative_vcycle = true;
+    cfg_v.use_coarsest_direct_solve = true;
+    let cap_v = build_geode_capsule("geode.t12.vcycle", cfg_v, false, 1212).expect("vcycle cap");
+    let rt_v = GeodeRuntime::from_capsule(Arc::new(cap_v)).expect("vcycle rt");
+
+    let mut cfg_add = cfg_v;
+    cfg_add.use_multiplicative_vcycle = false;
+    let cap_add =
+        build_geode_capsule("geode.t12.additive", cfg_add, false, 1212).expect("additive cap");
+    let rt_add = GeodeRuntime::from_capsule(Arc::new(cap_add)).expect("additive rt");
+
+    // Strictly collinear 1D chain along x-axis (exercises rank-5 collinear line projection + coarsest Cholesky).
+    let n = 24usize;
+    let mut d_phys = Vec::with_capacity(n);
+    let mut node_pos = Vec::with_capacity(n);
+    let mut edges = Vec::new();
+    for i in 0..n {
+        let deg = if i == 0 || i + 1 == n { 1.0f32 } else { 2.0f32 };
+        d_phys.push([deg * 1.0e4 + 1.0, 0.0, 0.0, 0.0, deg * 100.0 + 1.0, 0.0, 0.0, 0.0, deg * 100.0 + 1.0]);
+        node_pos.push([i as f32 * 0.1, 0.0, 0.0]);
+        if i + 1 < n {
+            edges.push(PhysicsEdge::new(
+                [i as u32, (i + 1) as u32],
+                1.0e4,
+                0.1,
+                [1.0, 0.0, 0.0],
+                0.0,
+                PhysicsCouplingKind::Elastic,
+                0.01,
+            ));
+        }
+    }
+    let graph = PhysicsGraph {
+        num_nodes: n,
+        node_kind: vec![PhysicsNodeKind::Deformable; n],
+        free_mask: (0..n).map(|i| i > 0).collect(),
+        d_phys,
+        d_phys6: None,
+        d_mass: Some(vec![diag3(1.0); n]),
+        d_ext: None,
+        stiff_ratio: vec![0.99; n],
+        edges,
+        rigid_pairs: None,
+        d_rigid6: None,
+        node_pos: Some(node_pos),
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let g = vec![[0.0f32; 3]; n];
+    let op_v = rt_v.build_operator_from_graph(&graph, &g, None);
+    let op_add = rt_add.build_operator_from_graph(&graph, &g, None);
+    assert!(
+        op_v.num_levels() >= 3,
+        "expected multi-level Galerkin hierarchy on 24-node collinear rod, got {}",
+        op_v.num_levels()
+    );
+    assert_spd_operator(&op_v, n * 3, "Track12-CollinearRod-VcycleChol");
+    assert_spd_operator(&op_add, n * 3, "Track12-CollinearRod-Additive");
+}
+
+#[test]
+fn track13_residual_free_spd_invariance_and_stage1_momentum_gru() {
+    let cap = build_geode_capsule("geode.t13", GeodeConfig::core(), false, 1313).expect("capsule");
+    let rt = GeodeRuntime::from_capsule(Arc::new(cap)).expect("runtime");
+
+    // 1. Bit-exact RHS invariance of Head-1 SPD preconditioner P_theta(G).
+    let n = 10usize;
+    let graph = PhysicsGraph {
+        num_nodes: n,
+        node_kind: vec![PhysicsNodeKind::Deformable; n],
+        free_mask: (0..n).map(|i| i > 0).collect(),
+        d_phys: vec![diag3(500.0); n],
+        d_phys6: None,
+        d_mass: Some(vec![diag3(5.0); n]),
+        d_ext: None,
+        stiff_ratio: vec![0.99; n],
+        edges: (0..(n - 1))
+            .map(|i| {
+                PhysicsEdge::new(
+                    [i as u32, (i + 1) as u32],
+                    250.0,
+                    0.2,
+                    [1.0, 0.0, 0.0],
+                    0.0,
+                    PhysicsCouplingKind::Elastic,
+                    0.2,
+                )
+            })
+            .collect(),
+        rigid_pairs: None,
+        d_rigid6: None,
+        node_pos: Some((0..n).map(|i| [i as f32 * 0.2, 0.0, 0.0]).collect()),
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let g_zero = vec![[0.0f32; 3]; n];
+    let g_huge: Vec<[f32; 3]> = (0..n)
+        .map(|i| [1.0e5 * (i as f32 + 1.0), -3.0e4, 7.0e4])
+        .collect();
+    let op_zero = rt.build_operator_from_graph(&graph, &g_zero, None);
+    let op_huge = rt.build_operator_from_graph(&graph, &g_huge, Some(&g_huge));
+    let probe: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.41 + 0.3).sin()).collect();
+    let (mut z0, mut z1) = (vec![0.0; n * 3], vec![0.0; n * 3]);
+    op_zero.apply_spd(&probe, &mut z0).unwrap();
+    op_huge.apply_spd(&probe, &mut z1).unwrap();
+    assert_eq!(
+        z0, z1,
+        "Track 13 Head-1 SPD preconditioner must be bit-exact invariant to RHS g_phys/g_ang"
+    );
+
+    // 2. build_mesh_preconditioner does NOT mutate VariationalStepMemory, while propose_mesh_delta
+    //    updates Stage-1 Level-0 scalar GRU memory and proposes a strictly descending step.
+    let q: Vec<f32> = (0..n).flat_map(|i| [i as f32 * 0.2, 0.0, 0.0]).collect();
+    let qt = q.clone();
+    let inv_mass: Vec<f32> = (0..n)
+        .flat_map(|i| if i == 0 { [0.0; 3] } else { [1.0; 3] })
+        .collect();
+    let grad: Vec<f32> = (0..n * 3)
+        .map(|i| if i < 3 { 0.0 } else { ((i as f32) * 0.5).sin() })
+        .collect();
+    let diag_h = vec![200.0f32; n * 3];
+    let prob = MeshStepProblem {
+        q: &q,
+        q_tilde: &qt,
+        inv_mass: &inv_mass,
+        grad: &grad,
+        dt: 1.0 / 60.0,
+        iteration: 1,
+        topology: None,
+        grad_history: &[],
+        delta_history: &[],
+        proposed_delta_history: &[],
+        diag_hessian: Some(&diag_h),
+        node_kind: None,
+    };
+    let mut mem = VariationalStepMemory::default();
+    let _op = rt
+        .build_mesh_preconditioner(&prob, &mut mem)
+        .expect("Some")
+        .expect("Ok");
+    assert!(
+        mem.level_states.is_empty(),
+        "build_mesh_preconditioner must not mutate VariationalStepMemory"
+    );
+
+    let mut dq = vec![0.0f32; n * 3];
+    rt.propose_mesh_delta(&prob, &mut mem, &mut dq)
+        .expect("Some")
+        .expect("Ok");
+    assert_eq!(
+        mem.level_states.len(),
+        1,
+        "Stage-1 propose_mesh_delta should populate Level-0 scalar GRU memory"
+    );
+    assert_eq!(mem.level_states[0].len(), n * rt.config().mem_dim);
+    let g_dot_dq: f64 = grad
+        .iter()
+        .zip(&dq)
+        .map(|(&g, &d)| f64::from(g) * f64::from(d))
+        .sum();
+    assert!(
+        g_dot_dq < 0.0,
+        "propose_mesh_delta must produce a strictly descending direction (g^T dq = {g_dot_dq:.3e})"
+    );
+}
+
+#[test]
+fn track10_wkb_wavevector_sgs_improper_o3_reflection_equivariance() {
+    let mut cfg = GeodeConfig::core();
+    cfg.use_sgs_flux_head = true;
+    cfg.use_metriplectic_sgs = true;
+    let cap = build_geode_capsule("geode.t10.wkb", cfg, false, 1040).expect("capsule");
+    let rt = GeodeRuntime::from_capsule(Arc::new(cap)).expect("runtime");
+
+    let n = 8usize;
+    let u_init: Vec<[f32; 3]> = (0..n)
+        .map(|i| {
+            let f = i as f32;
+            [1.4 * (f * 0.7).sin(), -0.9 * (f * 0.5).cos(), 0.6 * (f - 3.5)]
+        })
+        .collect();
+    let k_wave: Vec<[f32; 3]> = (0..n)
+        .map(|i| {
+            let f = i as f32 + 0.3;
+            [0.8 * f.cos(), 1.1 * f.sin(), 0.5]
+        })
+        .collect();
+    let edges: Vec<(u32, u32, [f32; 3], f32)> = (0..(n - 1))
+        .map(|i| (i as u32, (i + 1) as u32, [1.0, 0.0, 0.0], 0.25))
+        .collect();
+
+    // 1. Compare k_wave = None vs k_wave = Some(&k_wave) -> must respond cleanly to WKB alignment.
+    let mut u_no_k = u_init.clone();
+    let mut st_no_k = rt.create_subgrid_closure_state(n).unwrap();
+    let rep_no_k = rt
+        .apply_subgrid_closure_with_wavevector(
+            &mut u_no_k,
+            &edges,
+            None,
+            1.0 / 60.0,
+            0.25,
+            Some(st_no_k.as_mut()),
+        )
+        .unwrap();
+    let mut u_with_k = u_init.clone();
+    let mut st_with_k = rt.create_subgrid_closure_state(n).unwrap();
+    let rep_with_k = rt
+        .apply_subgrid_closure_with_wavevector(
+            &mut u_with_k,
+            &edges,
+            Some(&k_wave),
+            1.0 / 60.0,
+            0.25,
+            Some(st_with_k.as_mut()),
+        )
+        .unwrap();
+    assert!(rep_no_k.momentum_drift < 1e-4 && rep_with_k.momentum_drift < 1e-4);
+    assert!(
+        rep_with_k.ke_after + rep_with_k.sgs_energy_after
+            <= rep_with_k.ke_before + rep_with_k.sgs_energy_before + 1e-4
+    );
+    let k_diff: f32 = u_no_k
+        .iter()
+        .zip(&u_with_k)
+        .flat_map(|(a, b)| [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), (a[2] - b[2]).abs()])
+        .fold(0.0, f32::max);
+    assert!(
+        k_diff > 1e-6,
+        "8-scalar Track 10 SGS head must respond measurably to WKB k_wave (diff={k_diff:.3e})"
+    );
+
+    // 2. Improper O(3) reflection Q = diag(-1, 1, 1) (det Q = -1) equivariance:
+    //    Q(SGS(u, e, k)) == SGS(Q u, Q e, Q k).
+    let refl = |v: [f32; 3]| [-v[0], v[1], v[2]];
+    let mut u_ref: Vec<[f32; 3]> = u_init.iter().copied().map(refl).collect();
+    let k_ref: Vec<[f32; 3]> = k_wave.iter().copied().map(refl).collect();
+    let edges_ref: Vec<(u32, u32, [f32; 3], f32)> = edges
+        .iter()
+        .map(|&(u, v, d, rl)| (u, v, refl(d), rl))
+        .collect();
+    let mut st_ref = rt.create_subgrid_closure_state(n).unwrap();
+    let _ = rt
+        .apply_subgrid_closure_with_wavevector(
+            &mut u_ref,
+            &edges_ref,
+            Some(&k_ref),
+            1.0 / 60.0,
+            0.25,
+            Some(st_ref.as_mut()),
+        )
+        .unwrap();
+    let max_o3_err: f32 = u_with_k
+        .iter()
+        .zip(&u_ref)
+        .map(|(&a, &b)| {
+            let qa = refl(a);
+            (qa[0] - b[0])
+                .abs()
+                .max((qa[1] - b[1]).abs())
+                .max((qa[2] - b[2]).abs())
+        })
+        .fold(0.0, f32::max);
+    assert!(
+        max_o3_err < 1e-5,
+        "WKB Track 10 Metriplectic SGS violated improper O(3) reflection equivariance: {max_o3_err:.3e}"
+    );
+}
+
+#[test]
+#[ignore = "requires KERF_GEODE_PARITY_JSON exported from the Python geode reference repository"]
+fn python_geode4_cross_language_parity() {
+    let json_path = std::env::var("KERF_GEODE_PARITY_JSON")
+        .expect("set KERF_GEODE_PARITY_JSON to run cross-language parity");
+    let raw = std::fs::read_to_string(&json_path).expect("read parity json");
+    let val: serde_json::Value = serde_json::from_str(&raw).expect("parse parity json");
+
+    let kmdl_path = std::path::PathBuf::from(val["kmdl_path"].as_str().expect("kmdl_path"));
+    let rt = GeodeRuntime::load_file(&kmdl_path).expect("load Python-exported GEODE 4.0 .kmdl");
+
+    // Case 1: 4x4 anisotropic cloth + d_mass + d_ext + multi-level Galerkin V-cycle + coarsest Cholesky.
+    let side = 4usize;
+    let n = side * side;
+    let mut node_pos = Vec::with_capacity(n);
+    let mut d_phys = Vec::with_capacity(n);
+    let mut d_mass = Vec::with_capacity(n);
+    let mut d_ext = Vec::with_capacity(n);
+    let mut edges = Vec::new();
+    for iy in 0..side {
+        for ix in 0..side {
+            let idx = iy * side + ix;
+            node_pos.push([ix as f32 * 0.1, 0.0, iy as f32 * 0.1]);
+            d_phys.push([4.0e4, 0.0, 0.0, 0.0, 12.0, 0.0, 0.0, 0.0, 4.0e4]);
+            d_mass.push(diag3(1.0));
+            d_ext.push(if iy == 0 {
+                [0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0]
+            } else {
+                [0.0; 9]
+            });
+            if ix + 1 < side {
+                edges.push(PhysicsEdge::new(
+                    [idx as u32, (idx + 1) as u32],
+                    1.0e4,
+                    0.1,
+                    [1.0, 0.0, 0.0],
+                    0.0,
+                    PhysicsCouplingKind::Elastic,
+                    1e-4,
+                ));
+            }
+            if iy + 1 < side {
+                edges.push(PhysicsEdge::new(
+                    [idx as u32, (idx + side) as u32],
+                    1.0e4,
+                    0.1,
+                    [0.0, 0.0, 1.0],
+                    0.0,
+                    PhysicsCouplingKind::Elastic,
+                    1e-4,
+                ));
+            }
+        }
+    }
+    let free_mask: Vec<bool> = (0..n).map(|i| i != 0 && i != side - 1).collect();
+    let graph = PhysicsGraph {
+        num_nodes: n,
+        node_kind: vec![PhysicsNodeKind::Deformable; n],
+        free_mask,
+        d_phys,
+        d_phys6: None,
+        d_mass: Some(d_mass),
+        d_ext: Some(d_ext),
+        stiff_ratio: vec![0.99; n],
+        edges,
+        rigid_pairs: None,
+        d_rigid6: None,
+        node_pos: Some(node_pos),
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let g_zero = vec![[0.0f32; 3]; n];
+    let op = rt.build_operator_from_graph(&graph, &g_zero, None);
+    let r_vec: Vec<f64> = val["r_vec"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()))
+        .collect();
+    let z_py: Vec<f64> = val["z_vec"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()))
+        .collect();
+    let mut z_rs = vec![0.0f64; n * 3];
+    op.apply_spd(&r_vec, &mut z_rs).unwrap();
+    let cloth_num: f64 = z_rs
+        .iter()
+        .zip(&z_py)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt();
+    let cloth_den: f64 = z_py.iter().map(|b| b * b).sum::<f64>().sqrt().max(1e-12);
+    let cloth_rel = cloth_num / cloth_den;
+    eprintln!(
+        "[PARITY Case 1 Cloth V-Cycle] levels={} rel_err={cloth_rel:.3e}",
+        op.num_levels()
+    );
+    assert!(
+        cloth_rel < 1e-4,
+        "Cloth V-cycle Python/Rust parity mismatch: rel_err={cloth_rel:.3e}"
+    );
+
+    // Case 2: Track 10 WKB SGS with non-zero k_wave.
+    let n_sgs = 8usize;
+    let mut u_sgs: Vec<[f32; 3]> = (0..n_sgs)
+        .map(|i| {
+            [
+                1.4 * ((i as f32) * 0.7).sin(),
+                -0.9 * ((i as f32) * 0.5).cos(),
+                0.6 * ((i as f32) - 3.5),
+            ]
+        })
+        .collect();
+    let k_wave: Vec<[f32; 3]> = (0..n_sgs)
+        .map(|i| [0.8 * (i as f32 + 0.3).cos(), 1.1 * (i as f32 + 0.3).sin(), 0.5])
+        .collect();
+    let sgs_edges: Vec<(u32, u32, [f32; 3], f32)> = (0..(n_sgs - 1))
+        .map(|i| (i as u32, (i + 1) as u32, [1.0, 0.0, 0.0], 0.25))
+        .collect();
+    let mut st = rt.create_subgrid_closure_state(n_sgs).unwrap();
+    let rep = rt
+        .apply_subgrid_closure_with_wavevector(
+            &mut u_sgs,
+            &sgs_edges,
+            Some(&k_wave),
+            1.0 / 60.0,
+            0.25,
+            Some(st.as_mut()),
+        )
+        .unwrap();
+    let u_py: Vec<[f32; 3]> = val["u_sgs_new"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let a = row.as_array().unwrap();
+            [
+                a[0].as_f64().unwrap() as f32,
+                a[1].as_f64().unwrap() as f32,
+                a[2].as_f64().unwrap() as f32,
+            ]
+        })
+        .collect();
+    let e_py_sum: f64 = val["e_sgs_new"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .sum();
+    let sgs_max_diff: f32 = u_sgs
+        .iter()
+        .zip(&u_py)
+        .flat_map(|(a, b)| [(a[0] - b[0]).abs(), (a[1] - b[1]).abs(), (a[2] - b[2]).abs()])
+        .fold(0.0, f32::max);
+    let e_diff = (f64::from(rep.sgs_energy_after) - e_py_sum).abs();
+    eprintln!("[PARITY Case 2 WKB SGS] u_max_diff={sgs_max_diff:.3e} e_sum_diff={e_diff:.3e}");
+    assert!(
+        sgs_max_diff < 1e-5 && e_diff < 1e-5,
+        "Track 10 WKB SGS parity mismatch: u_max_diff={sgs_max_diff:.3e}, e_diff={e_diff:.3e}"
+    );
+
+    // Case 3: Track 7A Native 6-DOF rigid pair + deformable coupling + Steiner d_ext.
+    let n_r = 4usize;
+    let r_dp = vec![
+        diag3(120.0),
+        [18.0, 0.0, 0.0, 0.0, 22.0, 0.0, 0.0, 0.0, 20.0],
+        diag3(250.0),
+        diag3(250.0),
+    ];
+    let r_dm = vec![
+        diag3(20.0),
+        [4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 4.5],
+        diag3(10.0),
+        diag3(10.0),
+    ];
+    let r_dext = vec![diag3(5.0), diag3(2.0), [0.0; 9], [0.0; 9]];
+    let mut d_rigid6 = [0.0f32; 36];
+    for r in 0..3 {
+        for c in 0..3 {
+            d_rigid6[r * 6 + c] = r_dp[0][r * 3 + c];
+            d_rigid6[(r + 3) * 6 + (c + 3)] = r_dp[1][r * 3 + c];
+        }
+    }
+    d_rigid6[5] = 4.0;
+    d_rigid6[5 * 6] = 4.0;
+    let r_graph = PhysicsGraph {
+        num_nodes: n_r,
+        node_kind: vec![
+            PhysicsNodeKind::RigidLinear,
+            PhysicsNodeKind::RigidAngular,
+            PhysicsNodeKind::Deformable,
+            PhysicsNodeKind::Deformable,
+        ],
+        free_mask: vec![true, true, true, false],
+        d_phys: r_dp,
+        d_phys6: None,
+        d_mass: Some(r_dm),
+        d_ext: Some(r_dext),
+        stiff_ratio: vec![0.83, 0.78, 0.96, 0.96],
+        edges: vec![
+            PhysicsEdge::new(
+                [0, 2],
+                100.0,
+                0.31622776,
+                [0.9486833, 0.31622776, 0.0],
+                0.0,
+                PhysicsCouplingKind::Coupling,
+                0.5,
+            ),
+            PhysicsEdge::new(
+                [2, 3],
+                150.0,
+                0.3,
+                [1.0, 0.0, 0.0],
+                0.0,
+                PhysicsCouplingKind::Elastic,
+                0.5,
+            ),
+        ],
+        rigid_pairs: Some(vec![[0, 1]]),
+        d_rigid6: Some(vec![d_rigid6]),
+        node_pos: Some(vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.3, 0.1, 0.0],
+            [0.6, 0.1, 0.0],
+        ]),
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let r_op = rt.build_operator_from_graph(&r_graph, &vec![[0.0; 3]; n_r], None);
+    let r_probe: Vec<f64> = val["rigid_probe"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()))
+        .collect();
+    let r_z_py: Vec<f64> = val["rigid_z"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()))
+        .collect();
+    let mut r_z_rs = vec![0.0f64; n_r * 3];
+    r_op.apply_spd(&r_probe, &mut r_z_rs).unwrap();
+    let rigid_num: f64 = r_z_rs
+        .iter()
+        .zip(&r_z_py)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt();
+    let rigid_den: f64 = r_z_py.iter().map(|b| b * b).sum::<f64>().sqrt().max(1e-12);
+    let rigid_rel = rigid_num / rigid_den;
+    eprintln!(
+        "[PARITY Case 3 6-DOF Rigid+Deform] levels={} rel_err={rigid_rel:.3e}",
+        r_op.num_levels()
+    );
+    assert!(
+        rigid_rel < 1e-4,
+        "6-DOF rigid pair Python/Rust parity mismatch: rel_err={rigid_rel:.3e}"
+    );
+
+    // Case 4: Track 12 strictly collinear 24-node rod along x-axis (rank-5 projection + V-cycle).
+    let n_rod = 24usize;
+    let mut rod_pos = Vec::with_capacity(n_rod);
+    let mut rod_dp = Vec::with_capacity(n_rod);
+    let mut rod_edges = Vec::with_capacity(n_rod - 1);
+    for i in 0..n_rod {
+        let deg = if i == 0 || i + 1 == n_rod { 1.0f32 } else { 2.0f32 };
+        rod_pos.push([i as f32 * 0.1, 0.0, 0.0]);
+        rod_dp.push([
+            deg * 1.0e4 + 1.0,
+            0.0,
+            0.0,
+            0.0,
+            deg * 100.0 + 1.0,
+            0.0,
+            0.0,
+            0.0,
+            deg * 100.0 + 1.0,
+        ]);
+        if i + 1 < n_rod {
+            rod_edges.push(PhysicsEdge::new(
+                [i as u32, (i + 1) as u32],
+                1.0e4,
+                0.1,
+                [1.0, 0.0, 0.0],
+                0.0,
+                PhysicsCouplingKind::Elastic,
+                0.01,
+            ));
+        }
+    }
+    let rod_graph = PhysicsGraph {
+        num_nodes: n_rod,
+        node_kind: vec![PhysicsNodeKind::Deformable; n_rod],
+        free_mask: (0..n_rod).map(|i| i > 0).collect(),
+        d_phys: rod_dp,
+        d_phys6: None,
+        d_mass: Some(vec![diag3(1.0); n_rod]),
+        d_ext: None,
+        stiff_ratio: vec![0.999; n_rod],
+        edges: rod_edges,
+        rigid_pairs: None,
+        d_rigid6: None,
+        node_pos: Some(rod_pos),
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let rod_op = rt.build_operator_from_graph(&rod_graph, &vec![[0.0; 3]; n_rod], None);
+    let rod_probe: Vec<f64> = val["rod_probe"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()))
+        .collect();
+    let rod_z_py: Vec<f64> = val["rod_z"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()))
+        .collect();
+    let mut rod_z_rs = vec![0.0f64; n_rod * 3];
+    rod_op.apply_spd(&rod_probe, &mut rod_z_rs).unwrap();
+    let rod_num: f64 = rod_z_rs
+        .iter()
+        .zip(&rod_z_py)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt();
+    let rod_den: f64 = rod_z_py.iter().map(|b| b * b).sum::<f64>().sqrt().max(1e-12);
+    let rod_rel = rod_num / rod_den;
+    eprintln!(
+        "[PARITY Case 4 Collinear Rod Rank-5] levels={} rel_err={rod_rel:.3e}",
+        rod_op.num_levels()
+    );
+    assert!(
+        rod_rel < 1e-4,
+        "Collinear 24-node rod Python/Rust parity mismatch: rel_err={rod_rel:.3e}"
+    );
+
+    // Case 5: Track 13 Stage-1 momentum + DAT truncation + scalar GRU across 2 iterations.
+    let n_m = 6usize;
+    let q_m: Vec<f32> = (0..n_m).flat_map(|i| [i as f32 * 0.1, 0.0, 0.0]).collect();
+    let inv_mass_m: Vec<f32> = (0..n_m)
+        .flat_map(|i| if i == 0 { [0.0; 3] } else { [1.0; 3] })
+        .collect();
+    let mut row_ptr = vec![0u32; n_m + 1];
+    let mut col_idx = Vec::new();
+    let mut edge_stiffness = Vec::new();
+    let mut edge_rest_len = Vec::new();
+    for i in 0..n_m {
+        if i > 0 {
+            col_idx.push((i - 1) as u32);
+            edge_stiffness.push(500.0);
+            edge_rest_len.push(0.1);
+        }
+        if i + 1 < n_m {
+            col_idx.push((i + 1) as u32);
+            edge_stiffness.push(500.0);
+            edge_rest_len.push(0.1);
+        }
+        row_ptr[i + 1] = col_idx.len() as u32;
+    }
+    let topo = kerf_sim::accel::GraphTopologyRef {
+        row_ptr: &row_ptr,
+        col_idx: &col_idx,
+        edge_stiffness: &edge_stiffness,
+        edge_rest_len: &edge_rest_len,
+        edge_kind: None,
+        transverse_stiffness_ratio: 0.05,
+    };
+    let read_flat_f32 = |key: &str| -> Vec<f32> {
+        val[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap().iter().map(|x| x.as_f64().unwrap() as f32))
+            .collect()
+    };
+    let g0 = read_flat_f32("stage1_g0");
+    let dq0_py = read_flat_f32("stage1_dq0");
+    let dq0_app = read_flat_f32("stage1_dq0_applied");
+    let g1 = read_flat_f32("stage1_g1");
+    let dq1_py = read_flat_f32("stage1_dq1");
+    let mut mem = VariationalStepMemory::default();
+    let mut dq0_rs = vec![0.0f32; n_m * 3];
+    rt.propose_mesh_delta(
+        &MeshStepProblem {
+            q: &q_m,
+            q_tilde: &q_m,
+            inv_mass: &inv_mass_m,
+            grad: &g0,
+            dt: 0.1,
+            iteration: 0,
+            topology: Some(topo),
+            grad_history: &[],
+            delta_history: &[],
+            proposed_delta_history: &[],
+            diag_hessian: None,
+            node_kind: None,
+        },
+        &mut mem,
+        &mut dq0_rs,
+    )
+    .expect("step 0")
+    .expect("step 0 ok");
+    let mut dq1_rs = vec![0.0f32; n_m * 3];
+    rt.propose_mesh_delta(
+        &MeshStepProblem {
+            q: &q_m,
+            q_tilde: &q_m,
+            inv_mass: &inv_mass_m,
+            grad: &g1,
+            dt: 0.1,
+            iteration: 1,
+            topology: Some(topo),
+            grad_history: &[&g0],
+            delta_history: &[&dq0_app],
+            proposed_delta_history: &[&dq0_rs],
+            diag_hessian: None,
+            node_kind: None,
+        },
+        &mut mem,
+        &mut dq1_rs,
+    )
+    .expect("step 1")
+    .expect("step 1 ok");
+    let rel_f32 = |a: &[f32], b: &[f32]| -> f64 {
+        let num = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let den = b
+            .iter()
+            .map(|&y| f64::from(y).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            .max(1e-12);
+        num / den
+    };
+    let s1_rel0 = rel_f32(&dq0_rs, &dq0_py);
+    let s1_rel1 = rel_f32(&dq1_rs, &dq1_py);
+    eprintln!("[PARITY Case 5 Stage-1 Mom+DAT+GRU] iter0_rel={s1_rel0:.3e} iter1_rel={s1_rel1:.3e}");
+    assert!(
+        s1_rel0 < 1e-4 && s1_rel1 < 1e-4,
+        "Stage-1 momentum/DAT/GRU parity mismatch: iter0={s1_rel0:.3e}, iter1={s1_rel1:.3e}"
+    );
+}
+

@@ -761,7 +761,7 @@ fn fill_mass_phi_block<const D: usize, const DD: usize>(
                 out.m_tilde[idx] = mu as f32;
                 out.phi[idx] = pe as f32;
                 out.phi_sqrt[idx] = pe.sqrt() as f32;
-                out.phi_inv_safe[idx] = (1.0 / pe.max(1e-8)) as f32;
+                out.phi_inv_safe[idx] = if pe > 1e-8 { (1.0 / pe) as f32 } else { 0.0 };
                 out.q_inv_sqrt[idx] = (1.0 / (1.0 - 0.5 * mu).max(0.25).sqrt()) as f32;
             }
         }
@@ -780,7 +780,7 @@ fn fill_mass_phi_block<const D: usize, const DD: usize>(
             mu[k] = (eigs[k] - 1.0).clamp(0.0, 1.0);
             pe[k] = (1.0 - mu[k]).max(0.0);
             ps[k] = pe[k].sqrt();
-            pinv[k] = 1.0 / pe[k].max(1e-8);
+            pinv[k] = if pe[k] > 1e-8 { 1.0 / pe[k] } else { 0.0 };
             qi[k] = 1.0 / (1.0 - 0.5 * mu[k]).max(0.25).sqrt();
         }
     }

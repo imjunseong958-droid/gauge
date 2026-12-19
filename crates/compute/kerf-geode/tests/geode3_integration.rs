@@ -120,8 +120,24 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
         cfg.use_coarsest_direct_solve
     );
 
-    // Single-generation policy must reject v3.x and v2.x capsules cleanly.
-    for old_ver in ["3.0.0", "2.6.0"] {
+    // Single-revision policy must reject other 4-digit revisions cleanly.
+    let next_cap = ModelCapsule::builder("geode.next", "0002", GEODE_MODEL_FAMILY)
+        .with_config(&cfg)
+        .add_tensor_f32(
+            "geode_hyper",
+            vec![GEODE_HYPER_LEN as u32],
+            &cfg.to_geode4_hyper_tensor(),
+        )
+        .build()
+        .expect("next capsule");
+    let err = GeodeWeights::from_capsule(&next_cap).expect_err("non-active revision rejected");
+    assert!(
+        err.contains("single-generation") && err.contains(GEODE_MODEL_VERSION),
+        "unexpected rejection for 0002: {err}"
+    );
+
+    // Legacy semver and non-4-digit version tags must also be rejected cleanly.
+    for old_ver in ["4.0.0", "3.0.0", "2.6.0", "0000", "1"] {
         let old_cap = ModelCapsule::builder("geode.legacy", old_ver, GEODE_MODEL_FAMILY)
             .with_config(&cfg)
             .add_tensor_f32(
@@ -131,9 +147,9 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
             )
             .build()
             .expect("old capsule");
-        let err = GeodeWeights::from_capsule(&old_cap).expect_err("prior gen must be rejected");
+        let err = GeodeWeights::from_capsule(&old_cap).expect_err("legacy tag must be rejected");
         assert!(
-            err.contains("single-generation") && err.contains("4.x"),
+            err.contains("4-digit"),
             "unexpected rejection for {old_ver}: {err}"
         );
     }

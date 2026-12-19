@@ -1,4 +1,4 @@
-//! GEODE 4.0 Exact Global SPD Galerkin Symmetric Multiplicative V-Cycle Operator
+//! GEODE 0001 Exact Global SPD Galerkin Symmetric Multiplicative V-Cycle Operator
 //! (`GeodeLinearOperator`) and Track 9 2-Block SPD Saddle-Point Preconditioner
 //! (`GeodeSaddlePointOperator`).
 //!
@@ -770,7 +770,7 @@ impl SpdOperator for GeodeLinearOperator {
 }
 
 /// Track 9 Exact 2-Block SPD Schur-Complement Saddle-Point Preconditioner sharing ONE residual-free
-/// GEODE 4.0 weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
+/// GEODE 0001 weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
 pub struct GeodeSaddlePointOperator {
     pub op_primal: GeodeLinearOperator,
     pub op_dual: GeodeLinearOperator,

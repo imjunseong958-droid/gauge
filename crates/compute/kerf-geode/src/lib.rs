@@ -1,4 +1,4 @@
-//! First-party GEODE 4.0 Physics Accelerator (`kerf-geode`).
+//! First-party GEODE 0001 Physics Accelerator (`kerf-geode`).
 //!
 //! Owns GEODE's entire vertical slice — code-generated schema & 8-kernel WGSL MLP shaders from
 //! `geode/spec.py`, Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 8 Adaptive Wilsonian
@@ -80,7 +80,7 @@ pub fn resolve_default_geode_kmdl() -> Option<PathBuf> {
     kerf_paths::user_dir().and_then(|d| resolve_default_geode_kmdl_in(&d.join("models")))
 }
 
-/// Standalone GEODE 4.0 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
+/// Standalone GEODE 0001 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
 /// automatic GPU VRAM offload for large graphs (`num_nodes >= GEODE_GPU_MIN_NODES`) and exact
 /// deterministic CPU fallback.
 pub struct GeodeRuntime {
@@ -90,7 +90,7 @@ pub struct GeodeRuntime {
 }
 
 impl GeodeRuntime {
-    /// Construct a validated GEODE 4.0 runtime from a verified [`ModelCapsule`].
+    /// Construct a validated GEODE 0001 runtime from a verified [`ModelCapsule`].
     pub fn from_capsule(capsule: Arc<ModelCapsule>) -> Result<Self, String> {
         let weights = Arc::new(GeodeWeights::from_capsule(&capsule)?);
         Ok(Self {
@@ -100,7 +100,7 @@ impl GeodeRuntime {
         })
     }
 
-    /// Read, SHA-256-verify, and instantiate a GEODE 4.0 `.kmdl` capsule from disk.
+    /// Read, SHA-256-verify, and instantiate a GEODE 0001 `.kmdl` capsule from disk.
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let capsule = ModelCapsule::from_file(path).map_err(|e| e.to_string())?;
         Self::from_capsule(Arc::new(capsule))
@@ -341,7 +341,7 @@ impl PhysicsAcceleratorLoader for GeodeLoader {
     }
 }
 
-/// Discover and load the default GEODE 4.0 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
+/// Discover and load the default GEODE 0001 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
 /// `~/.kerf/models/`), falling back cleanly to [`ZeroModelAccelerator`] when absent or invalid.
 pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
     if let Some(path) = resolve_default_geode_kmdl() {
@@ -349,7 +349,7 @@ pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
             Ok(rt) => return Arc::new(rt),
             Err(err) => {
                 eprintln!(
-                    "[kerf-geode] failed to load GEODE 4.0 capsule `{}` ({err}); using ZeroModel physics",
+                    "[kerf-geode] failed to load GEODE 0001 capsule `{}` ({err}); using ZeroModel physics",
                     path.display()
                 );
             }
@@ -387,5 +387,112 @@ mod tests {
         let explicit = dir.join("geode.kmdl");
         std::fs::write(&explicit, b"explicit").unwrap();
         assert_eq!(resolve_default_geode_kmdl_in(dir), Some(explicit));
+    }
+
+    #[test]
+    fn planar_axial_zero_out_of_plane_stiffness_coarsens_and_computes_exact_d_intra() {
+        use crate::generated::{GEODE_EDGE_ELASTIC, GEODE_FIBER_DEFORMABLE};
+        use crate::sheaf_graph::{InternalEdge, InternalGraph};
+        use crate::sheaf_rg::build_amg_hierarchy;
+
+        let n_side = 4usize;
+        let n = n_side * n_side;
+        let mut pos = Vec::with_capacity(n);
+        for r in 0..n_side {
+            for c in 0..n_side {
+                pos.push([c as f32 * 0.25, 0.0, r as f32 * 0.25]);
+            }
+        }
+        let make_hier = |iso_val: f32| {
+            let k_val = 1.0e5f32;
+            let mut d_phys = vec![0.0f32; n * 9];
+            let mut d_mass = vec![0.0f32; n * 9];
+            for i in 0..n {
+                for a in 0..3 {
+                    d_phys[i * 9 + a * 3 + a] = 1.0;
+                    d_mass[i * 9 + a * 3 + a] = 1.0;
+                }
+            }
+            let mut edges = Vec::new();
+            for r in 0..n_side {
+                for c in 0..n_side {
+                    let u = r * n_side + c;
+                    for (v, eh) in [
+                        (c + 1 < n_side).then_some((u + 1, [1.0f32, 0.0, 0.0])),
+                        (r + 1 < n_side).then_some((u + n_side, [0.0f32, 0.0, 1.0])),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        for r0 in 0..3 {
+                            for c0 in 0..3 {
+                                let delta = if r0 == c0 { iso_val } else { 0.0 };
+                                let blk = k_val * ((1.0 - iso_val) * eh[r0] * eh[c0] + delta);
+                                d_phys[u * 9 + r0 * 3 + c0] += blk;
+                                d_phys[v * 9 + r0 * 3 + c0] += blk;
+                            }
+                        }
+                        edges.push(InternalEdge {
+                            src: u as u32,
+                            dst: v as u32,
+                            stiffness: k_val,
+                            stiffness_rot: 0.0,
+                            rest_len: 0.25,
+                            edge_dir: eh,
+                            strain: 0.0,
+                            edge_kind: GEODE_EDGE_ELASTIC,
+                            iso_ratio: iso_val,
+                            edge_aniso: 1.0 - iso_val,
+                            rot_aniso: [1.0, 1.0],
+                            edge_mid: None,
+                        });
+                    }
+                }
+            }
+            let g = InternalGraph {
+                num_nodes: n,
+                dof_dim: 3,
+                external_6dof: false,
+                fiber_kind: vec![GEODE_FIBER_DEFORMABLE; n],
+                free_mask: vec![true; n],
+                lane_free_mask: None,
+                d_phys,
+                d_mass: Some(d_mass),
+                d_ext: None,
+                stiff_ratio: vec![0.9999; n],
+                edges,
+                node_pos: Some(pos.clone()),
+                node_radius: None,
+                j_src: None,
+                j_dst: None,
+                rigid_pairs: None,
+                d_rigid6: None,
+                nullspace_zero_mean: None,
+            };
+            let mut cfg = GeodeConfig::core();
+            cfg.min_coarse_nodes = 4;
+            build_amg_hierarchy(&g, &cfg)
+        };
+
+        let h_fem = make_hier(0.5);
+        let h_ax = make_hier(0.0);
+        let h_iso = make_hier(1.0);
+        assert!(h_fem.levels.len() >= 2 && h_ax.levels.len() >= 2 && h_iso.levels.len() >= 2);
+        assert_eq!(h_fem.levels[1].dof_dim, 6);
+        assert_eq!(h_ax.levels[1].dof_dim, 6);
+        assert_eq!(h_iso.levels[1].dof_dim, 3);
+        let rot_trace = |de: &[f32], nc: usize| -> f32 {
+            (0..nc)
+                .map(|c| de[c * 36 + 3 * 6 + 3] + de[c * 36 + 4 * 6 + 4] + de[c * 36 + 5 * 6 + 5])
+                .sum()
+        };
+        let de_fem = h_fem.levels[1]
+            .d_ext
+            .as_deref()
+            .expect("expected D_intra on iso=0.5");
+        assert!(rot_trace(de_fem, h_fem.levels[1].num_nodes) > 1.0e3);
+        if let Some(de_ax) = h_ax.levels[1].d_ext.as_deref() {
+            assert!(rot_trace(de_ax, h_ax.levels[1].num_nodes) < 1.0e-5);
+        }
     }
 }

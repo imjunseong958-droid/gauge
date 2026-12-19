@@ -895,7 +895,7 @@ mod tests {
         let mut spec_no_inertia = spec.clone();
         spec_no_inertia.density = 1e-12;
         let state_rot = TetState {
-            positions: q_rot.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+            positions: q_rot.as_chunks::<3>().0.to_vec(),
             ..state.clone()
         };
         let (vs_r, en_r) =

@@ -1260,9 +1260,7 @@ mod tests {
         spec.bending_stiffness = 0.0;
         spec.gravity = [0.0, -9.81, 0.0];
         let mut state = spec.initial_state();
-        for v in &mut state.velocities {
-            *v = [1.5, 0.0, 0.0];
-        }
+        state.velocities.fill([1.5, 0.0, 0.0]);
         let obs = vec![IpcObstacle::Plane {
             point: [0.0, 0.0, 0.0],
             normal: [0.0, 1.0, 0.0],

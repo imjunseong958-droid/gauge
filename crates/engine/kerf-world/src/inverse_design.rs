@@ -173,6 +173,7 @@ impl<'a> CoupledElasticEquilibrium<'a> {
         let k_bend = phys.bending_stiffness.max(0.0);
         let topology = if let Some(op) = dec_op
             && k_stretch > 0.0
+            && k_edge <= 0.0
         {
             GraphTopologyOwned::from_csr_weights(
                 op.row_ptr(),
@@ -183,11 +184,28 @@ impl<'a> CoupledElasticEquilibrium<'a> {
             )
         } else {
             let n = rest.len();
-            let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
-            for &(u, v) in edges {
-                if u < n && v < n && u != v {
-                    adj[u].push(v as u32);
-                    adj[v].push(u as u32);
+            let mut adj: Vec<std::collections::BTreeMap<u32, f64>> =
+                vec![std::collections::BTreeMap::new(); n];
+            if k_edge > 0.0 {
+                for &(u, v) in edges {
+                    if u < n && v < n && u != v {
+                        *adj[u].entry(v as u32).or_insert(0.0) += k_edge;
+                        *adj[v].entry(u as u32).or_insert(0.0) += k_edge;
+                    }
+                }
+            }
+            if let Some(op) = dec_op
+                && k_stretch > 0.0
+            {
+                let (rp, ci, pw) = (op.row_ptr(), op.col_idx(), op.positive_weights());
+                for i in 0..n.min(rp.len().saturating_sub(1)) {
+                    for idx in rp[i]..rp[i + 1] {
+                        let j = ci[idx];
+                        let w = k_stretch * pw[idx];
+                        if j < n && j != i && w > 0.0 && w.is_finite() {
+                            *adj[i].entry(j as u32).or_insert(0.0) += w;
+                        }
+                    }
                 }
             }
             let mut row_ptr = Vec::with_capacity(n + 1);
@@ -195,17 +213,15 @@ impl<'a> CoupledElasticEquilibrium<'a> {
             let mut edge_rest_len = Vec::new();
             let mut edge_stiffness = Vec::new();
             row_ptr.push(0);
-            for (i, nbrs) in adj.iter_mut().enumerate() {
-                nbrs.sort_unstable();
-                nbrs.dedup();
+            for (i, nbrs) in adj.into_iter().enumerate() {
                 let pi = rest[i];
-                for &j in nbrs.iter() {
+                for (j, w) in nbrs {
                     let pj = rest[j as usize];
                     let d = [pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]];
                     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() as f32;
                     col_idx.push(j);
                     edge_rest_len.push(len.max(1e-6));
-                    edge_stiffness.push(k_edge as f32);
+                    edge_stiffness.push(w as f32);
                 }
                 row_ptr.push(col_idx.len() as u32);
             }
@@ -215,8 +231,7 @@ impl<'a> CoupledElasticEquilibrium<'a> {
                 edge_rest_len,
                 edge_stiffness,
                 edge_kind: Vec::new(),
-                // Linear quadratic edge springs 0.5 * k_edge * ||(q_u - q_v) - (X_u - X_v)||^2
-                // have exact isotropic stiffness k_edge * I_3.
+                // Quadratic edge springs and DEC cotangent stretching are isotropic in R^3.
                 transverse_stiffness_ratio: 1.0,
             }
         };
@@ -533,11 +548,12 @@ impl WrangleInverseEnergy<'_> {
             }
             let inner_energy =
                 CoupledElasticEquilibrium::new(&deformed.positions, self.edges, self.dec_op, phys);
+            let inv_k_anchor = 1.0 / phys.anchor_stiffness.max(1e-6);
             let state = VariationalState {
                 q: q0.clone(),
                 q_tilde: q0,
-                inv_mass: vec![1.0; 3 * n],
-                dt: 0.25,
+                inv_mass: vec![inv_k_anchor; 3 * n],
+                dt: 1.0,
             };
             let opt = default_physics_optimizer(None);
             let out = opt
@@ -639,7 +655,7 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                 })
                 .collect();
 
-            let inv_mass = vec![1.0; 3 * n];
+            let inv_mass = vec![1.0 / k_anchor; 3 * n];
             let accel = physics_accelerator();
             let precond_op = accel
                 .is_active()

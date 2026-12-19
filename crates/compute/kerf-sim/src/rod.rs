@@ -271,8 +271,9 @@ impl CosseratRod {
                 ];
             }
         }
-        let mut edges = Vec::with_capacity(n_seg * 4);
+        let mut edges = Vec::with_capacity(n_seg * 2);
         let mut d_stiff = vec![0.0f32; total];
+        let mut d_ext = vec![[0.0f32; 9]; total];
         for e in 0..n_seg {
             let len = self.rest_lengths[e].max(1e-5);
             let k_s = (1.0 / (self.config.stretch_compliance.max(1e-8) * len)) as f32;
@@ -298,29 +299,28 @@ impl CosseratRod {
             }
             let dir = normalize_or(p_diff, [0.0, 0.0, 1.0]);
             let dir32 = [dir[0] as f32, dir[1] as f32, dir[2] as f32];
+            let k_pos = k_s / ((len * len) as f32);
             edges.push(PhysicsEdge::new(
                 [e as u32, (e + 1) as u32],
-                k_s / (len as f32),
+                k_pos,
                 len as f32,
                 dir32,
                 ((len3(p_diff) - len) / len).clamp(-5.0, 5.0) as f32,
                 PhysicsCouplingKind::Elastic,
-                0.05,
+                1.0,
             ));
-            d_stiff[e] += k_s / (len as f32);
-            d_stiff[e + 1] += k_s / (len as f32);
-            for end in [e, e + 1] {
-                edges.push(PhysicsEdge::new(
-                    [end as u32, (n + e) as u32],
-                    k_s,
-                    (0.5 * len) as f32,
-                    dir32,
-                    0.0,
-                    PhysicsCouplingKind::Coupling,
-                    0.5,
-                ));
-                d_stiff[end] += k_s;
-                d_stiff[n + e] += k_s;
+            d_stiff[e] += k_pos;
+            d_stiff[e + 1] += k_pos;
+            // Exact O(3)-equivariant on-site director Hessian k_s (I - d3 d3^T) on the axial
+            // frame node (no un-gauged polar<->axial edges that would break reflection parity).
+            if free_mask[n + e] {
+                let d3f = [d3[0] as f32, d3[1] as f32, d3[2] as f32];
+                for r in 0..3 {
+                    for col in 0..3 {
+                        let eye_rc = if r == col { 1.0 } else { 0.0 };
+                        d_ext[n + e][r * 3 + col] += k_s * (eye_rc - d3f[r] * d3f[col]);
+                    }
+                }
             }
         }
         for e in 0..n_seg.saturating_sub(1) {
@@ -366,9 +366,13 @@ impl CosseratRod {
         let mut stiff_ratio = vec![0.0f32; total];
         for i in 0..total {
             if free_mask[i] {
-                let p = (d_mass[i][0] + d_stiff[i]).max(1e-12);
-                d_phys[i] = [p, 0.0, 0.0, 0.0, p, 0.0, 0.0, 0.0, p];
-                stiff_ratio[i] = (d_stiff[i] / p).clamp(0.0, 1.0);
+                for k in 0..9 {
+                    let s_diag = if k % 4 == 0 { d_stiff[i] } else { 0.0 };
+                    d_phys[i][k] = d_mass[i][k] + s_diag + d_ext[i][k];
+                }
+                let tr_s = 3.0 * d_stiff[i] + d_ext[i][0] + d_ext[i][4] + d_ext[i][8];
+                let tr_p = (d_phys[i][0] + d_phys[i][4] + d_phys[i][8]).max(1e-12);
+                stiff_ratio[i] = (tr_s / tr_p).clamp(0.0, 1.0);
             }
         }
         (
@@ -379,7 +383,7 @@ impl CosseratRod {
                 d_phys,
                 d_phys6: None,
                 d_mass: Some(d_mass),
-                d_ext: None,
+                d_ext: Some(d_ext),
                 stiff_ratio,
                 edges,
                 rigid_pairs: None,

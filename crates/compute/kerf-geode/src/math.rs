@@ -68,16 +68,37 @@ pub(crate) fn mat_d_mul_vec6(m: &[f32], d: usize, v: [f32; 6]) -> [f32; 6] {
 }
 
 #[inline]
-pub(crate) fn mat_d_t_mul_vec6(m: &[f32], d: usize, v: [f32; 6]) -> [f32; 6] {
-    let mut out = [0.0f32; 6];
+pub(crate) fn is_diag_f32(a: &[f32], d: usize) -> bool {
+    let mut max_d = 0.0f32;
+    for i in 0..d {
+        max_d = max_d.max(a[i * d + i].abs());
+    }
+    let tol = 1e-6 * max_d.max(1e-30);
     for r in 0..d {
-        let vr = v[r];
-        let row = &m[r * d..r * d + d];
-        for c in 0..d {
-            out[c] += row[c] * vr;
+        for c in (r + 1)..d {
+            if a[r * d + c].abs() > tol || a[c * d + r].abs() > tol {
+                return false;
+            }
         }
     }
-    out
+    true
+}
+
+#[inline]
+fn is_diag_f64(a: &[f64], d: usize) -> bool {
+    let mut max_d = 0.0f64;
+    for i in 0..d {
+        max_d = max_d.max(a[i * d + i].abs());
+    }
+    let tol = 1e-12 * max_d.max(1e-300);
+    for r in 0..d {
+        for c in (r + 1)..d {
+            if a[r * d + c].abs() > tol || a[c * d + r].abs() > tol {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn mat_d_mul_into(a: &[f32], b: &[f32], d: usize, out: &mut [f32]) {
@@ -374,6 +395,20 @@ pub(crate) fn sym_pinv_sqrt_6x6(
 /// (matching `geode/math_utils.py::sym_psd_sqrt`).
 pub(crate) fn sym_psd_sqrt_d(a: &[f32], d: usize, rel_tol: f64) -> [f32; 36] {
     let mut out = [0.0f32; 36];
+    if is_diag_f32(a, d) {
+        let mut lam_max = 0.0f64;
+        for k in 0..d {
+            lam_max = lam_max.max(f64::from(a[k * d + k]));
+        }
+        let thresh = rel_tol * lam_max;
+        for k in 0..d {
+            let v = f64::from(a[k * d + k]);
+            if v > thresh && v > 0.0 {
+                out[k * d + k] = v.sqrt() as f32;
+            }
+        }
+        return out;
+    }
     if d == 3 {
         let (eigs, q) = sym_jacobi::<3>(a);
         let lam_max = eigs.iter().copied().fold(0.0f64, f64::max);
@@ -408,6 +443,22 @@ fn anderson_duffin_impl<const D: usize, const DD: usize>(
     is_a_scalar_eye: bool,
     a_scalar: f32,
 ) -> [f32; DD] {
+    if is_a_scalar_eye && is_diag_f32(b, D) {
+        let mut b_max = 0.0f64;
+        for k in 0..D {
+            b_max = b_max.max(f64::from(b[k * D + k]));
+        }
+        let b_thresh = rel_tol * b_max;
+        let w64 = f64::from(a_scalar).max(0.0);
+        let mut out = [0.0f32; DD];
+        for k in 0..D {
+            let bk = f64::from(b[k * D + k]);
+            if bk > b_thresh && bk > 0.0 {
+                out[k * D + k] = (w64 / (1.0 + w64 * bk)) as f32;
+            }
+        }
+        return out;
+    }
     let (eig_b, ub) = sym_jacobi::<D>(b);
     let b_max = eig_b.iter().copied().fold(0.0f64, f64::max);
     let b_thresh = rel_tol * b_max;
@@ -501,29 +552,34 @@ pub(crate) fn cholesky_factor_f64(a: &[f64], n: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-/// Solve $L L^\top x = b$ using a dense FP64 lower-triangular Cholesky factor `l`.
-pub(crate) fn cholesky_solve_f64(l: &[f64], b: &[f64], n: usize) -> Vec<f64> {
-    let mut y = vec![0.0f64; n];
+/// Solve $L L^\top x = b$ in-place (`x` starts as `b` and is overwritten with the solution).
+pub(crate) fn cholesky_solve_f64_in_place(l: &[f64], x: &mut [f64], n: usize) {
     for i in 0..n {
-        let mut sum = b[i];
-        for k in 0..i {
-            sum -= l[i * n + k] * y[k];
+        let mut sum = x[i];
+        let row = &l[i * n..i * n + i];
+        for (k, &lik) in row.iter().enumerate() {
+            sum -= lik * x[k];
         }
-        y[i] = sum / l[i * n + i];
+        x[i] = sum / l[i * n + i];
     }
-    let mut x = vec![0.0f64; n];
     for i in (0..n).rev() {
-        let mut sum = y[i];
+        let mut sum = x[i];
         for k in (i + 1)..n {
             sum -= l[k * n + i] * x[k];
         }
         x[i] = sum / l[i * n + i];
     }
-    x
 }
 
 /// Eigensolver-free $O(d)$-invariant Schatten-64 upper bound on $\|B\|_2$ (matches `geode/math_utils.py`).
 pub(crate) fn sym_psd_spectral_radius_bound_d(b: &[f32], d: usize) -> f32 {
+    if is_diag_f32(b, d) {
+        let mut max_d = 0.0f32;
+        for k in 0..d {
+            max_d = max_d.max(b[k * d + k].abs());
+        }
+        return max_d * (1.0 + 1e-5);
+    }
     let mut bs = [0.0f64; 36];
     let mut max_abs = 0.0f64;
     for r in 0..d {
@@ -695,6 +751,22 @@ fn fill_mass_phi_block<const D: usize, const DD: usize>(
     base: usize,
     out: &mut CommutingMassPhi,
 ) {
+    if is_diag_f64(s_mat, D) {
+        for k in 0..D {
+            let ev = s_mat[k * D + k];
+            if ev > 0.5 {
+                let mu = (ev - 1.0).clamp(0.0, 1.0);
+                let pe = (1.0 - mu).max(0.0);
+                let idx = base + k * D + k;
+                out.m_tilde[idx] = mu as f32;
+                out.phi[idx] = pe as f32;
+                out.phi_sqrt[idx] = pe.sqrt() as f32;
+                out.phi_inv_safe[idx] = (1.0 / pe.max(1e-8)) as f32;
+                out.q_inv_sqrt[idx] = (1.0 / (1.0 - 0.5 * mu).max(0.25).sqrt()) as f32;
+            }
+        }
+        return;
+    }
     let (eigs, q) = sym_jacobi_f64::<D>(s_mat);
     let (mut mu, mut pe, mut ps, mut pinv, mut qi) = (
         [0.0f64; D],

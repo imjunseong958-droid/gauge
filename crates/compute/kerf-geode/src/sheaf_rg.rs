@@ -19,7 +19,8 @@ use crate::math::{
 use crate::sheaf_coarsen::{coarsen_edges_galerkin, notay_luby_aggregate, CoarsenEdgeCtx};
 use crate::sheaf_gauge::fuse_rigid_pairs_to_6dof_gauge;
 use crate::sheaf_graph::{
-    compute_anisotropic_sheaf_edge_tensors, InternalEdge, InternalGraph, SheafGaugeMap,
+    compute_anisotropic_sheaf_edge_tensors, level_needs_6dof_coarse, InternalEdge, InternalGraph,
+    SheafGaugeMap,
 };
 
 #[derive(Clone, Debug)]
@@ -54,6 +55,7 @@ pub(crate) struct AmgLevel {
     pub fiber_kind: Vec<u8>,
     pub stiff_ratio: Vec<f32>,
     pub free_mask: Vec<bool>,
+    pub nullspace_zero_mean: Option<Vec<bool>>,
 }
 
 impl AmgLevel {
@@ -83,6 +85,11 @@ pub(crate) fn build_amg_hierarchy(graph: &InternalGraph, cfg: &GeodeConfig) -> A
     let mut d_sqrt0 = vec![0.0f32; n0 * dd0];
     let mut d_inv0 = vec![0.0f32; n0 * dd0];
     let mut p_act0 = vec![0.0f32; n0 * dd0];
+    let proj32 = |m: &[f32], p: &[f32], d: usize, out: &mut [f32]| {
+        let mut t = [0.0f32; 36];
+        mat_d_mul_into(m, p, d, &mut t[..d * d]);
+        mat_d_mul_into(p, &t[..d * d], d, out);
+    };
     for i in 0..n0 {
         let base = i * dd0;
         let lf = work.lane_free_mask.as_ref().map(|m| m[i]);
@@ -92,25 +99,14 @@ pub(crate) fn build_amg_hierarchy(graph: &InternalGraph, cfg: &GeodeConfig) -> A
             let mut blk = [0.0f32; 9];
             blk.copy_from_slice(&work.d_phys[base..base + 9]);
             let (s, inv) = sym_sqrt_and_inv_sqrt_3x3(blk, 1e-8);
-            let (mut t1, mut s_m, mut i_m) = ([0.0f32; 9], [0.0f32; 9], [0.0f32; 9]);
-            mat_d_mul_into(&s, &p, 3, &mut t1);
-            mat_d_mul_into(&p, &t1, 3, &mut s_m);
-            mat_d_mul_into(&inv, &p, 3, &mut t1);
-            mat_d_mul_into(&p, &t1, 3, &mut i_m);
-            d_sqrt0[base..base + 9].copy_from_slice(&s_m);
-            d_inv0[base..base + 9].copy_from_slice(&i_m);
+            proj32(&s, &p, 3, &mut d_sqrt0[base..base + 9]);
+            proj32(&inv, &p, 3, &mut d_inv0[base..base + 9]);
         } else {
-            let (mut t1, mut dm) = ([0.0f32; 36], [0.0f32; 36]);
-            mat_d_mul_into(&work.d_phys[base..base + 36], &p, 6, &mut t1);
-            mat_d_mul_into(&p, &t1, 6, &mut dm);
+            let mut dm = [0.0f32; 36];
+            proj32(&work.d_phys[base..base + 36], &p, 6, &mut dm);
             let (s, inv, _) = sym_pinv_sqrt_6x6(&dm, 1e-6, 1e-8);
-            let (mut s_m, mut i_m) = ([0.0f32; 36], [0.0f32; 36]);
-            mat_d_mul_into(&s, &p, 6, &mut t1);
-            mat_d_mul_into(&p, &t1, 6, &mut s_m);
-            mat_d_mul_into(&inv, &p, 6, &mut t1);
-            mat_d_mul_into(&p, &t1, 6, &mut i_m);
-            d_sqrt0[base..base + 36].copy_from_slice(&s_m);
-            d_inv0[base..base + 36].copy_from_slice(&i_m);
+            proj32(&s, &p, 6, &mut d_sqrt0[base..base + 36]);
+            proj32(&inv, &p, 6, &mut d_inv0[base..base + 36]);
         }
     }
     let nodal0 = combine_nodal_metric(work.d_mass.as_deref(), work.d_ext.as_deref());
@@ -147,6 +143,7 @@ pub(crate) fn build_amg_hierarchy(graph: &InternalGraph, cfg: &GeodeConfig) -> A
         fiber_kind: work.fiber_kind,
         stiff_ratio: work.stiff_ratio,
         free_mask: work.free_mask,
+        nullspace_zero_mean: work.nullspace_zero_mean,
     };
     compute_anisotropic_sheaf_edge_tensors(
         &mut lvl0,
@@ -156,7 +153,10 @@ pub(crate) fn build_amg_hierarchy(graph: &InternalGraph, cfg: &GeodeConfig) -> A
     );
     let mut levels = vec![lvl0];
 
-    let do_6dof = (cfg.use_6dof_coarse && levels[0].node_pos.is_some()) || d0 == 6;
+    let do_6dof = (cfg.use_6dof_coarse
+        && levels[0].node_pos.is_some()
+        && level_needs_6dof_coarse(&levels[0]))
+        || d0 == 6;
     let target_levels = if !cfg.use_multigrid {
         1
     } else if cfg.adaptive_levels {
@@ -454,27 +454,20 @@ fn build_coarse_level_6dof(
     }
 
     let mut d_sum64 = accum_bt_m_b_64(&prev.d_phys, true);
-    let (mut tmp64, mut masked64) = ([0.0f64; 36], [0.0f64; 36]);
     let mut d_sum = vec![0.0f32; n_c * 36];
     for c in 0..n_c {
-        let p = &pc_act64[c * 36..(c + 1) * 36];
-        let ds = &mut d_sum64[c * 36..(c + 1) * 36];
-        mat_d_mul_into_f64(ds, p, 6, &mut tmp64);
-        mat_d_mul_into_f64(p, &tmp64, 6, &mut masked64);
-        for r in 0..6 {
-            for col in 0..6 {
-                let s = 0.5 * (masked64[r * 6 + col] + masked64[col * 6 + r]);
-                ds[r * 6 + col] = s;
-                d_sum[c * 36 + r * 6 + col] = s as f32;
-            }
+        let s = proj_sym_f64::<6, 36>(
+            &d_sum64[c * 36..(c + 1) * 36],
+            &pc_act64[c * 36..(c + 1) * 36],
+        );
+        d_sum64[c * 36..(c + 1) * 36].copy_from_slice(&s);
+        for k in 0..36 {
+            d_sum[c * 36 + k] = s[k] as f32;
         }
     }
     let d_mass_c64 = prev.d_mass.as_deref().map(|dm| accum_bt_m_b_64(dm, true));
-    let d_ext_c64 = prev.d_ext.as_deref().map(|de| accum_bt_m_b_64(de, true));
+    let mut d_ext_c64 = prev.d_ext.as_deref().map(|de| accum_bt_m_b_64(de, true));
     let d_mass_c = d_mass_c64
-        .as_ref()
-        .map(|v| v.iter().map(|&x| x as f32).collect::<Vec<_>>());
-    let d_ext_c = d_ext_c64
         .as_ref()
         .map(|v| v.iter().map(|&x| x as f32).collect::<Vec<_>>());
 
@@ -496,6 +489,24 @@ fn build_coarse_level_6dof(
         },
     );
 
+    if let Some(d_intra) = coarse_e.d_intra64.as_deref()
+        && d_intra.iter().any(|&x| x.abs() > 0.0)
+    {
+        let de_buf = d_ext_c64.get_or_insert_with(|| vec![0.0f64; n_c * 36]);
+        for c in 0..n_c {
+            let s = proj_sym_f64::<6, 36>(
+                &d_intra[c * 36..(c + 1) * 36],
+                &pc_act64[c * 36..(c + 1) * 36],
+            );
+            for k in 0..36 {
+                de_buf[c * 36 + k] += s[k];
+            }
+        }
+    }
+    let d_ext_c = d_ext_c64
+        .as_ref()
+        .map(|v| v.iter().map(|&x| x as f32).collect::<Vec<_>>());
+
     let mut d_coarse = vec![0.0f32; n_c * 36];
     let mut dc_sqrt = vec![0.0f32; n_c * 36];
     let mut dc_inv = vec![0.0f32; n_c * 36];
@@ -504,7 +515,7 @@ fn build_coarse_level_6dof(
         let mut blk = [0.0f64; 36];
         if cfg.use_galerkin_coarse {
             for k in 0..36 {
-                let mut v = coarse_e.k_deg_c_inter64[c * 36 + k] + 1e-4 * d_sum64[c * 36 + k];
+                let mut v = coarse_e.k_deg_c_inter64[c * 36 + k] + 1e-8 * d_sum64[c * 36 + k];
                 if let Some(dm) = d_mass_c64.as_ref() {
                     v += dm[c * 36 + k];
                 }
@@ -513,13 +524,7 @@ fn build_coarse_level_6dof(
                 }
                 blk[k] = v;
             }
-            mat_d_mul_into_f64(&blk, p, 6, &mut tmp64);
-            mat_d_mul_into_f64(p, &tmp64, 6, &mut masked64);
-            for r in 0..6 {
-                for col in 0..6 {
-                    blk[r * 6 + col] = 0.5 * (masked64[r * 6 + col] + masked64[col * 6 + r]);
-                }
-            }
+            blk = proj_sym_f64::<6, 36>(&blk, p);
         } else {
             blk.copy_from_slice(&d_sum64[c * 36..(c + 1) * 36]);
         }
@@ -530,32 +535,20 @@ fn build_coarse_level_6dof(
             continue;
         }
         let (s64, inv64, _) = sym_pinv_sqrt_f64::<6, 36>(&blk, 1e-12, 1e-30);
-        mat_d_mul_into_f64(&s64, p, 6, &mut tmp64);
-        mat_d_mul_into_f64(p, &tmp64, 6, &mut masked64);
+        let (s_m, i_m) = (
+            proj_sym_f64::<6, 36>(&s64, p),
+            proj_sym_f64::<6, 36>(&inv64, p),
+        );
         for k in 0..36 {
-            dc_sqrt[c * 36 + k] = masked64[k] as f32;
-        }
-        mat_d_mul_into_f64(&inv64, p, 6, &mut tmp64);
-        mat_d_mul_into_f64(p, &tmp64, 6, &mut masked64);
-        for k in 0..36 {
-            dc_inv[c * 36 + k] = masked64[k] as f32;
+            dc_sqrt[c * 36 + k] = s_m[k] as f32;
+            dc_inv[c * 36 + k] = i_m[k] as f32;
         }
     }
 
     let nodal_c = combine_nodal_metric(d_mass_c.as_deref(), d_ext_c.as_deref());
     let mp_c = compute_mass_and_phi(n_c, 6, &dc_inv, nodal_c.as_deref(), &pc_act);
     if cfg.use_galerkin_coarse {
-        for c in 0..n_c {
-            let tr_m: f32 = (0..6)
-                .map(|a| mp_c.m_tilde[c * 36 + a * 6 + a])
-                .sum::<f32>()
-                .max(0.0);
-            let tr_p: f32 = (0..6)
-                .map(|a| pc_act[c * 36 + a * 6 + a])
-                .sum::<f32>()
-                .max(1e-8);
-            stiff_c[c] = (1.0 - tr_m / tr_p).clamp(0.0, 1.0);
-        }
+        update_stiff_from_m_tilde(&mut stiff_c, &mp_c.m_tilde, &pc_act, 6);
     }
 
     let r_stride = 6 * d_f;
@@ -618,6 +611,7 @@ fn build_coarse_level_6dof(
         fiber_kind: kind_c.to_vec(),
         stiff_ratio: stiff_c,
         free_mask: free_c.to_vec(),
+        nullspace_zero_mean: coarsen_zero_mean(prev.nullspace_zero_mean.as_deref(), f2c, n_c),
     };
     compute_anisotropic_sheaf_edge_tensors(
         &mut lvl,
@@ -706,77 +700,44 @@ fn build_coarse_level_3dof(
     let mut dc_sqrt = vec![0.0f32; n_c * 9];
     let mut dc_inv = vec![0.0f32; n_c * 9];
     for c in 0..n_c {
-        let mut p64 = [0.0f64; 9];
-        for k in 0..9 {
-            p64[k] = f64::from(pc_act[c * 9 + k]);
-        }
-        let mut blk64 = [0.0f64; 9];
+        let p64 = std::array::from_fn::<f64, 9, _>(|k| f64::from(pc_act[c * 9 + k]));
+        let mut blk64 = std::array::from_fn::<f64, 9, _>(|k| {
+            if cfg.use_galerkin_coarse {
+                coarse_e.k_deg_c_inter64[c * 9 + k]
+                    + 1e-8 * f64::from(d_sum[c * 9 + k])
+                    + d_mass_c
+                        .as_deref()
+                        .map_or(0.0, |dm| f64::from(dm[c * 9 + k]))
+                    + d_ext_c
+                        .as_deref()
+                        .map_or(0.0, |de| f64::from(de[c * 9 + k]))
+            } else {
+                f64::from(d_sum[c * 9 + k])
+            }
+        });
         if cfg.use_galerkin_coarse {
-            let (mut tmp64, mut masked64) = ([0.0f64; 9], [0.0f64; 9]);
+            blk64 = proj_sym_f64::<3, 9>(&blk64, &p64);
+        }
+        for k in 0..9 {
+            d_coarse[c * 9 + k] = blk64[k] as f32;
+        }
+        if free_c[c] {
+            let (s64, inv64, _) = sym_pinv_sqrt_f64::<3, 9>(&blk64, 1e-12, 1e-30);
+            let (s_m, i_m) = (
+                proj_sym_f64::<3, 9>(&s64, &p64),
+                proj_sym_f64::<3, 9>(&inv64, &p64),
+            );
             for k in 0..9 {
-                let mut v =
-                    coarse_e.k_deg_c_inter64[c * 9 + k] + 1e-4 * f64::from(d_sum[c * 9 + k]);
-                if let Some(dm) = d_mass_c.as_deref() {
-                    v += f64::from(dm[c * 9 + k]);
-                }
-                if let Some(de) = d_ext_c.as_deref() {
-                    v += f64::from(de[c * 9 + k]);
-                }
-                blk64[k] = v;
+                dc_sqrt[c * 9 + k] = s_m[k] as f32;
+                dc_inv[c * 9 + k] = i_m[k] as f32;
             }
-            mat_d_mul_into_f64(&blk64, &p64, 3, &mut tmp64);
-            mat_d_mul_into_f64(&p64, &tmp64, 3, &mut masked64);
-            for r in 0..3 {
-                for col in 0..3 {
-                    blk64[r * 3 + col] = 0.5 * (masked64[r * 3 + col] + masked64[col * 3 + r]);
-                }
-            }
-            for k in 0..9 {
-                d_coarse[c * 9 + k] = blk64[k] as f32;
-            }
-            if free_c[c] {
-                let (s64, inv64, _) = sym_pinv_sqrt_f64::<3, 9>(&blk64, 1e-12, 1e-30);
-                mat_d_mul_into_f64(&s64, &p64, 3, &mut tmp64);
-                mat_d_mul_into_f64(&p64, &tmp64, 3, &mut masked64);
-                for k in 0..9 {
-                    dc_sqrt[c * 9 + k] = masked64[k] as f32;
-                }
-                mat_d_mul_into_f64(&inv64, &p64, 3, &mut tmp64);
-                mat_d_mul_into_f64(&p64, &tmp64, 3, &mut masked64);
-                for k in 0..9 {
-                    dc_inv[c * 9 + k] = masked64[k] as f32;
-                }
-            }
-        } else {
-            let mut blk = [0.0f32; 9];
-            blk.copy_from_slice(&d_sum[c * 9..(c + 1) * 9]);
-            d_coarse[c * 9..(c + 1) * 9].copy_from_slice(&blk);
-            let p = &pc_act[c * 9..(c + 1) * 9];
-            let (s, inv) = sym_sqrt_and_inv_sqrt_3x3(blk, 1e-8);
-            let (mut t1, mut s_m, mut i_m) = ([0.0f32; 9], [0.0f32; 9], [0.0f32; 9]);
-            mat_d_mul_into(&s, p, 3, &mut t1);
-            mat_d_mul_into(p, &t1, 3, &mut s_m);
-            mat_d_mul_into(&inv, p, 3, &mut t1);
-            mat_d_mul_into(p, &t1, 3, &mut i_m);
-            dc_sqrt[c * 9..(c + 1) * 9].copy_from_slice(&s_m);
-            dc_inv[c * 9..(c + 1) * 9].copy_from_slice(&i_m);
         }
     }
 
     let nodal_c = combine_nodal_metric(d_mass_c.as_deref(), d_ext_c.as_deref());
     let mp_c = compute_mass_and_phi(n_c, 3, &dc_inv, nodal_c.as_deref(), &pc_act);
     if cfg.use_galerkin_coarse {
-        for c in 0..n_c {
-            let tr_m: f32 = (0..3)
-                .map(|a| mp_c.m_tilde[c * 9 + a * 3 + a])
-                .sum::<f32>()
-                .max(0.0);
-            let tr_p: f32 = (0..3)
-                .map(|a| pc_act[c * 9 + a * 3 + a])
-                .sum::<f32>()
-                .max(1e-8);
-            stiff_c[c] = (1.0 - tr_m / tr_p).clamp(0.0, 1.0);
-        }
+        update_stiff_from_m_tilde(&mut stiff_c, &mp_c.m_tilde, &pc_act, 3);
     }
 
     let mut r_blocks = vec![0.0f32; n_f * 9];
@@ -821,6 +782,7 @@ fn build_coarse_level_3dof(
         fiber_kind: kind_c.to_vec(),
         stiff_ratio: stiff_c,
         free_mask: free_c.to_vec(),
+        nullspace_zero_mean: coarsen_zero_mean(prev.nullspace_zero_mean.as_deref(), f2c, n_c),
     };
     compute_anisotropic_sheaf_edge_tensors(
         &mut lvl,
@@ -829,4 +791,43 @@ fn build_coarse_level_3dof(
         coarse_e.precomputed_w_gal.as_deref(),
     );
     lvl
+}
+
+fn proj_sym_f64<const D: usize, const DD: usize>(m: &[f64], p: &[f64]) -> [f64; DD] {
+    let (mut t, mut out) = ([0.0f64; DD], [0.0f64; DD]);
+    mat_d_mul_into_f64(m, p, D, &mut t);
+    mat_d_mul_into_f64(p, &t, D, &mut out);
+    for r in 0..D {
+        for c in (r + 1)..D {
+            let s = 0.5 * (out[r * D + c] + out[c * D + r]);
+            out[r * D + c] = s;
+            out[c * D + r] = s;
+        }
+    }
+    out
+}
+
+fn update_stiff_from_m_tilde(stiff_c: &mut [f32], m_tilde: &[f32], p_act: &[f32], d: usize) {
+    let dd = d * d;
+    for (c, s) in stiff_c.iter_mut().enumerate() {
+        let tr_m: f32 = (0..d)
+            .map(|a| m_tilde[c * dd + a * d + a])
+            .sum::<f32>()
+            .max(0.0);
+        let tr_p: f32 = (0..d)
+            .map(|a| p_act[c * dd + a * d + a])
+            .sum::<f32>()
+            .max(1e-8);
+        *s = (1.0 - tr_m / tr_p).clamp(0.0, 1.0);
+    }
+}
+
+fn coarsen_zero_mean(prev: Option<&[bool]>, f2c: &[u32], n_c: usize) -> Option<Vec<bool>> {
+    prev.map(|zm| {
+        let mut out = vec![true; n_c];
+        for (i, &c) in f2c.iter().enumerate() {
+            out[c as usize] &= zm[i];
+        }
+        out
+    })
 }

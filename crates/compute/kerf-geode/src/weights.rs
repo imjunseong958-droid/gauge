@@ -39,14 +39,22 @@ pub(crate) fn dense_layer_silu(
     act: bool,
     out: &mut [f32],
 ) {
-    let x_slice = &x[..d_in];
+    let (x_chunks, x_rem) = x[..d_in].as_chunks::<4>();
     for (row, (&bo, slot)) in w
         .chunks_exact(d_in)
         .zip(b.iter().zip(out.iter_mut()))
         .take(d_out)
     {
-        let mut acc = bo;
-        for (&wi, &xi) in row.iter().zip(x_slice) {
+        let (r_chunks, r_rem) = row.as_chunks::<4>();
+        let (mut a0, mut a1, mut a2, mut a3) = (bo, 0.0f32, 0.0f32, 0.0f32);
+        for (rc, xc) in r_chunks.iter().zip(x_chunks) {
+            a0 += rc[0] * xc[0];
+            a1 += rc[1] * xc[1];
+            a2 += rc[2] * xc[2];
+            a3 += rc[3] * xc[3];
+        }
+        let mut acc = (a0 + a1) + (a2 + a3);
+        for (&wi, &xi) in r_rem.iter().zip(x_rem) {
             acc += wi * xi;
         }
         *slot = if act { silu_f32(acc) } else { acc };

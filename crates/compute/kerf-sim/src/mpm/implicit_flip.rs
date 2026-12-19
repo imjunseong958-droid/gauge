@@ -474,7 +474,7 @@ pub(super) fn substep_implicit_or_flip(
                 }
             }
 
-            let accel_op = if n_act >= 8
+            let accel_op = if n_act >= 24
                 && let Some(acc) = accel.filter(|a| a.is_active())
             {
                 let mut grid_stiff = vec![0.0f64; n_cells];

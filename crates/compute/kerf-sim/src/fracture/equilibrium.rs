@@ -252,6 +252,7 @@ fn build_cluster_physics_graph(
     elems: &[BeamElem],
     pinned: &[bool],
     diag: &[[[f64; 6]; 6]],
+    ground_diag: Option<Vec<[f32; 9]>>,
 ) -> PhysicsGraph {
     let m = comp.len();
     let node_kind = vec![PhysicsNodeKind::Rigid6Dof; m];
@@ -287,7 +288,6 @@ fn build_cluster_physics_graph(
         let dir = e.frame[0].map(|v| s * v as f32);
         let k_axial = e.k_loc[0].max(1e-6) as f32;
         let k_shear = (0.5 * (e.k_loc[1] + e.k_loc[2])).max(1e-6) as f32;
-        let k_lin = ((e.k_loc[0] + e.k_loc[1] + e.k_loc[2]) / 3.0).max(1e-6) as f32;
         let k_torsion = e.k_loc[3].max(1e-6) as f32;
         let k_bend = (0.5 * (e.k_loc[4] + e.k_loc[5])).max(1e-6) as f32;
         let k_rot = ((e.k_loc[3] + e.k_loc[4] + e.k_loc[5]) / 3.0).max(1e-6) as f32;
@@ -296,7 +296,7 @@ fn build_cluster_physics_graph(
         edges.push(PhysicsEdge {
             src: la as u32,
             dst: lb as u32,
-            stiffness: k_lin,
+            stiffness: k_axial,
             stiffness_rot: k_rot,
             rest_len: rl,
             edge_dir: dir,
@@ -323,7 +323,7 @@ fn build_cluster_physics_graph(
         d_phys,
         d_phys6: Some(d_phys6),
         d_mass: None,
-        d_ext: None,
+        d_ext: ground_diag,
         stiff_ratio,
         edges,
         rigid_pairs: None,
@@ -468,6 +468,8 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
 
             // Assemble nodal 6x6 diagonal blocks + ground foundation springs + gravity RHS.
             let mut diag = vec![[[0.0f64; 6]; 6]; m];
+            let mut ground_diag = vec![[0.0f32; 9]; m];
+            let mut has_ground_ext = false;
             let mut rhs = vec![[0.0f64; 6]; m];
             let k_gnd = e_mod * 0.25;
 
@@ -495,6 +497,7 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
                 // Elastic foundation springs at ground contact points (normal + frictional shear).
                 let k_sup = k_gnd / (ground_supports[li].len().max(1) as f64);
                 for &(r_c, n_c) in &ground_supports[li] {
+                    has_ground_ext = true;
                     let frame = bond_frame(n_c);
                     let ks = [k_sup, 0.5 * k_sup, 0.5 * k_sup];
                     for (ax, &e_a) in frame.iter().enumerate() {
@@ -502,7 +505,11 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
                         let row = [e_a[0], e_a[1], e_a[2], rxe[0], rxe[1], rxe[2]];
                         for i in 0..6 {
                             for j in 0..6 {
-                                diag[li][i][j] += ks[ax] * row[i] * row[j];
+                                let v = ks[ax] * row[i] * row[j];
+                                diag[li][i][j] += v;
+                                if i < 3 && j < 3 {
+                                    ground_diag[li][i * 3 + j] += v as f32;
+                                }
                             }
                         }
                     }
@@ -511,7 +518,14 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
 
             let chol: Vec<[[f64; 6]; 6]> = diag.iter().map(|&d| cholesky_6x6(d)).collect();
             let custom_op = precond_builder.and_then(|builder| {
-                let graph = build_cluster_physics_graph(&comp, pieces, &elems, &pinned, &diag);
+                let graph = build_cluster_physics_graph(
+                    &comp,
+                    pieces,
+                    &elems,
+                    &pinned,
+                    &diag,
+                    has_ground_ext.then_some(ground_diag),
+                );
                 let g: Vec<[f32; 3]> = (0..m)
                     .map(|li| [-rhs[li][0] as f32, -rhs[li][1] as f32, -rhs[li][2] as f32])
                     .collect();

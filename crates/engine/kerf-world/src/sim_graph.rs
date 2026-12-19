@@ -2484,6 +2484,15 @@ fn run_sim_request_with_loader(
             let mut body_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
                 vec![Vec::with_capacity(frames); world.bodies.len()];
             let phs_accel = physics_accelerator();
+            let phs_precond = (frames > 1 && phs_accel.is_active())
+                .then(|| {
+                    let graph = world.build_physics_graph(dt);
+                    let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
+                    phs_accel
+                        .build_graph_preconditioner(&graph, &g_zero, None)
+                        .and_then(std::result::Result::ok)
+                })
+                .flatten();
 
             for frame in 0..frames {
                 for (bi, b) in world.bodies.iter().enumerate() {
@@ -2505,16 +2514,6 @@ fn run_sim_request_with_loader(
                     max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
                 }
                 if frame + 1 < frames {
-                    let phs_precond = phs_accel
-                        .is_active()
-                        .then(|| {
-                            let graph = world.build_physics_graph(dt);
-                            let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
-                            phs_accel
-                                .build_graph_preconditioner(&graph, &g_zero, None)
-                                .and_then(std::result::Result::ok)
-                        })
-                        .flatten();
                     for _sub in 0..substeps {
                         let rep = world
                             .step_with_preconditioner(dt, 400, 1e-10, phs_precond.as_deref())

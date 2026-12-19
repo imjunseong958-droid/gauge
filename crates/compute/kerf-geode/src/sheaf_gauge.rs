@@ -137,16 +137,97 @@ pub(crate) fn build_level0_6dof_gauge_maps(
     (j_src, j_dst)
 }
 
-/// Track 7A: Fuse split `(RigidLinear, RigidAngular)` pairs into native Level-0 `Rigid6Dof` stalks
-/// with exact Steiner congruence scaling $E = \operatorname{diag}(I_3, r_{\text{gyr}}^{-1} I_3)$.
+/// Track 7A: Normalize both split `(RigidLinear, RigidAngular)` pairs and native `dof_dim == 6`
+/// `Rigid6Dof` stalks into dimensionless Steiner-congruent $SE(3)$ gauge space
+/// ($E = \operatorname{diag}(I_3, r_{\text{gyr}}^{-1} I_3)$) with exact Level-0 `(J_src, J_dst)`.
 pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
     graph: &InternalGraph,
     use_true_sheaf: bool,
 ) -> (InternalGraph, Option<SheafGaugeMap>) {
+    if graph.dof_dim == 6 {
+        let has_r6 = graph.fiber_kind.contains(&GEODE_FIBER_RIGID_6DOF);
+        if !has_r6 {
+            return (graph.clone(), None);
+        }
+        let n = graph.num_nodes;
+        let mut rad_g = graph.node_radius.clone().unwrap_or_else(|| vec![0.0f32; n]);
+        let mut d_phys = graph.d_phys.clone();
+        let mut d_mass = graph.d_mass.clone();
+        let mut d_ext = graph.d_ext.clone();
+        let mut ang_scale = vec![1.0f32; n];
+        for i in 0..n {
+            if graph.fiber_kind[i] != GEODE_FIBER_RIGID_6DOF {
+                continue;
+            }
+            let r_gyr = if rad_g[i] > 1e-8 {
+                rad_g[i].max(1e-6)
+            } else {
+                let dm_opt = d_mass.as_deref().map(|m| &m[i * 36..(i + 1) * 36]);
+                let use_m = dm_opt.is_some_and(|b| {
+                    (b[0] + b[7] + b[14]) > 1e-12 && (b[21] + b[28] + b[35]) > 1e-12
+                });
+                let b = if use_m {
+                    dm_opt.unwrap()
+                } else {
+                    &d_phys[i * 36..(i + 1) * 36]
+                };
+                let tr_lin = (b[0] + b[7] + b[14]).max(1e-12);
+                let tr_ang = (b[21] + b[28] + b[35]).max(0.0);
+                (tr_ang / tr_lin).max(1e-10).sqrt().max(1e-6)
+            };
+            rad_g[i] = r_gyr;
+            ang_scale[i] = r_gyr;
+            let inv_r = 1.0 / r_gyr;
+            let s = [1.0, 1.0, 1.0, inv_r, inv_r, inv_r];
+            let scale_blk = |blk: &mut [f32]| {
+                for r in 0..6 {
+                    for c in 0..6 {
+                        blk[r * 6 + c] *= s[r] * s[c];
+                    }
+                }
+            };
+            scale_blk(&mut d_phys[i * 36..(i + 1) * 36]);
+            if let Some(dm) = d_mass.as_mut() {
+                scale_blk(&mut dm[i * 36..(i + 1) * 36]);
+            }
+            if let Some(de) = d_ext.as_mut() {
+                scale_blk(&mut de[i * 36..(i + 1) * 36]);
+            }
+        }
+        let (j_src, j_dst) = if use_true_sheaf
+            && graph.j_src.is_none()
+            && !graph.edges.is_empty()
+            && let Some(pos) = graph.node_pos.as_deref()
+        {
+            let (js, jd) =
+                build_level0_6dof_gauge_maps(&graph.edges, pos, &rad_g, &graph.fiber_kind);
+            (Some(js), Some(jd))
+        } else {
+            (graph.j_src.clone(), graph.j_dst.clone())
+        };
+        let gauge_map = SheafGaugeMap {
+            num_ext_nodes: n,
+            num_gauge_nodes: n,
+            ext_to_gauge: (0..n as u32).collect(),
+            ext_is_upper: vec![false; n],
+            ext_fiber_kind: graph.fiber_kind.clone(),
+            ext_free_mask: graph.free_mask.clone(),
+            ext_ang_scale: ang_scale,
+            is_native_6dof: true,
+        };
+        let mut scaled = graph.clone();
+        scaled.d_phys = d_phys;
+        scaled.d_mass = d_mass;
+        scaled.d_ext = d_ext;
+        scaled.j_src = j_src;
+        scaled.j_dst = j_dst;
+        scaled.node_radius = Some(rad_g);
+        return (scaled, Some(gauge_map));
+    }
     let (Some(pairs), Some(dr6)) = (&graph.rigid_pairs, &graph.d_rigid6) else {
         return (graph.clone(), None);
     };
-    if graph.dof_dim == 6 || pairs.is_empty() || dr6.len() != pairs.len() {
+    if pairs.is_empty() || dr6.len() != pairs.len() {
         return (graph.clone(), None);
     }
     let n_ext = graph.num_nodes;
@@ -272,9 +353,13 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
             continue;
         }
         let g = ext_to_gauge[l] as usize;
-        let src_blk = d_mass_g.as_deref().unwrap_or(&d_phys_g)[g * 36..(g + 1) * 36].to_vec();
-        let tr_lin = (src_blk[0] + src_blk[7] + src_blk[14]).max(1e-12);
-        let tr_ang = (src_blk[21] + src_blk[28] + src_blk[35]).max(0.0);
+        let (tr_lin, tr_ang) = {
+            let src_blk = &d_mass_g.as_deref().unwrap_or(&d_phys_g)[g * 36..(g + 1) * 36];
+            (
+                (src_blk[0] + src_blk[7] + src_blk[14]).max(1e-12),
+                (src_blk[21] + src_blk[28] + src_blk[35]).max(0.0),
+            )
+        };
         let r_gyr = (tr_ang / tr_lin).max(1e-10).sqrt().max(1e-6);
         rad_g[g] = r_gyr;
         ext_ang_scale[a] = r_gyr;
@@ -312,6 +397,7 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
         ext_fiber_kind: graph.fiber_kind.clone(),
         ext_free_mask: graph.free_mask.clone(),
         ext_ang_scale,
+        is_native_6dof: false,
     };
 
     // Remap and coalesce inter-gauge edges
@@ -436,6 +522,7 @@ pub(crate) fn fuse_rigid_pairs_to_6dof_gauge(
             edge_kind: ek,
             iso_ratio: iso_acc / w_safe,
             edge_aniso: aniso_acc / w_safe,
+            rot_aniso: [1.0, 1.0],
             edge_mid,
         });
     }

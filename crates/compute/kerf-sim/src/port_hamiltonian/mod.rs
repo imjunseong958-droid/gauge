@@ -340,15 +340,18 @@ impl CoupledPhsWorld {
                 }
             }
         }
+        let mut d_ext = vec![[0.0f32; 9]; n_nodes];
+        let mut has_ext = false;
         if kb > 0.0 {
             let scale = 0.25 * dt * dt * kb;
             for (i, &d) in op.diag_bilaplacian_scaled().iter().enumerate() {
                 let idx = nb + i;
                 if free_mask[idx] && d > 0.0 {
                     let add = (scale * d) as f32;
-                    d_stiff[idx][0] += add;
-                    d_stiff[idx][4] += add;
-                    d_stiff[idx][8] += add;
+                    d_ext[idx][0] += add;
+                    d_ext[idx][4] += add;
+                    d_ext[idx][8] += add;
+                    has_ext = true;
                 }
             }
         }
@@ -450,11 +453,28 @@ impl CoupledPhsWorld {
                 continue;
             }
             for c in 0..9 {
-                d_phys[i][c] = d_mass[i][c] + d_stiff[i][c];
+                d_phys[i][c] = d_mass[i][c] + d_stiff[i][c] + d_ext[i][c];
             }
-            let tr_s = d_stiff[i][0] + d_stiff[i][4] + d_stiff[i][8];
+            let tr_s = d_stiff[i][0]
+                + d_stiff[i][4]
+                + d_stiff[i][8]
+                + d_ext[i][0]
+                + d_ext[i][4]
+                + d_ext[i][8];
             let tr_p = (d_phys[i][0] + d_phys[i][4] + d_phys[i][8]).max(1e-12);
             stiff_ratio[i] = (tr_s / tr_p).clamp(0.0, 1.0);
+        }
+
+        let mut node_pos = Vec::with_capacity(n_nodes);
+        for b in &self.bodies {
+            node_pos.push([
+                b.position[0] as f32,
+                b.position[1] as f32,
+                b.position[2] as f32,
+            ]);
+        }
+        for p in self.surface_state.positions.iter().take(nv) {
+            node_pos.push([p[0] as f32, p[1] as f32, p[2] as f32]);
         }
 
         PhysicsGraph {
@@ -464,12 +484,12 @@ impl CoupledPhsWorld {
             d_phys,
             d_phys6: None,
             d_mass: Some(d_mass),
-            d_ext: None,
+            d_ext: has_ext.then_some(d_ext),
             stiff_ratio,
             edges,
             rigid_pairs: None,
             d_rigid6: None,
-            node_pos: None,
+            node_pos: Some(node_pos),
             nullspace_zero_mean: None,
             dof_layout_6dof: false,
         }

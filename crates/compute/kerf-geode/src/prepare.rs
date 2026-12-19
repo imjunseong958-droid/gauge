@@ -11,6 +11,7 @@ use crate::math::{
 use crate::operator::{GeodeLinearOperator, LevelOpCache};
 use crate::sheaf_graph::InternalGraph;
 use crate::sheaf_ops::{
+    build_fused_s0_blocks, build_fused_sheaf_blocks, build_fused_smoother_blocks,
     compute_inv_sqrt_deg, compute_rg_coarse_gain, eval_edge_mlp_cpu, eval_mom_heads_cpu,
     eval_spd_heads_cpu, extract_edge_features_15, extract_mom_inputs_18, extract_node_features_15,
     Stage1MomSignals, SurrogateOpWeights,
@@ -298,6 +299,32 @@ fn assemble_coarsest_chol(
         }
     }
 
+    // Exact rank-1 constant-mode pinning for closed-Neumann scalar domains (nullspace_zero_mean):
+    // pins ker(L_hat) = span(D^{1/2} 1) to eigenvalue 1.0 without altering ANY physical zero-mean mode!
+    if let Some(zm) = level.nullspace_zero_mean.as_deref() {
+        let mut zm_entries: Vec<(usize, f64)> = Vec::new();
+        let mut norm_sq = 0.0f64;
+        let mut max_m = 0.0f32;
+        for (fi, &node) in free_idx.iter().enumerate() {
+            if zm.get(node).copied().unwrap_or(false)
+                && level.fiber_kind[node] == crate::generated::GEODE_FIBER_SCALAR_FIELD
+            {
+                let v = f64::from(level.block(&level.d_sqrt, node)[0]);
+                zm_entries.push((fi * d, v));
+                norm_sq += v * v;
+                max_m = max_m.max(level.block(&level.m_tilde, node)[0].abs());
+            }
+        }
+        if !zm_entries.is_empty() && max_m < 1e-8 && norm_sq > 1e-24 {
+            let inv_nsq = 1.0 / norm_sq;
+            for &(r, vr) in &zm_entries {
+                for &(c, vc) in &zm_entries {
+                    a_mat[r * m_f + c] += vr * vc * inv_nsq;
+                }
+            }
+        }
+    }
+
     for r in 0..m_f {
         for c in (r + 1)..m_f {
             let sym = 0.5 * (a_mat[r * m_f + c] + a_mat[c * m_f + r]);
@@ -305,7 +332,12 @@ fn assemble_coarsest_chol(
             a_mat[c * m_f + r] = sym;
         }
     }
-    cholesky_factor_f64(&a_mat, m_f)
+    cholesky_factor_f64(&a_mat, m_f).or_else(|| {
+        for i in 0..m_f {
+            a_mat[i * m_f + i] += 1e-6;
+        }
+        cholesky_factor_f64(&a_mat, m_f)
+    })
 }
 
 fn maybe_build_coarsest_chol(
@@ -331,7 +363,7 @@ fn maybe_build_coarsest_chol(
     if free_idx.is_empty() || free_idx.len() * lvl.dof_dim > 96 {
         return (None, None);
     }
-    let eps_l = 1e-4 + 0.10 * f64::from(sigmoid_f32(weights.coarsest_reg_logit));
+    let eps_l = 1e-10 + 1e-7 * f64::from(sigmoid_f32(weights.coarsest_reg_logit));
     let w = SurrogateOpWeights {
         w_par,
         w_perp,
@@ -344,6 +376,125 @@ fn maybe_build_coarsest_chol(
     match assemble_coarsest_chol(lvl, &free_idx, &w, eps_l) {
         Some(chol) => (Some(chol), Some(free_idx)),
         None => (None, None),
+    }
+}
+
+struct LevelBuildInputs<'a> {
+    lvl_idx: usize,
+    n_lvls: usize,
+    w_par: &'a [f32],
+    w_perp: &'a [f32],
+    w_rot: &'a [f32],
+    w_prol: &'a [f32],
+    inv_d: &'a [f32],
+    coarse_gain: f32,
+}
+
+fn build_level_op_cache(
+    weights: &GeodeWeights,
+    lvl: AmgLevel,
+    dec: DecodedSpdHeads,
+    inp: LevelBuildInputs<'_>,
+) -> LevelOpCache {
+    let cfg = &weights.cfg;
+    let is_coarsest = (inp.lvl_idx + 1 == inp.n_lvls) || !cfg.use_multigrid;
+    let (chol, fidx) = maybe_build_coarsest_chol(
+        weights,
+        &lvl,
+        inp.lvl_idx,
+        inp.n_lvls,
+        inp.w_par,
+        inp.w_perp,
+        inp.w_rot,
+    );
+    let s0_fused = if inp.lvl_idx == 0 {
+        build_fused_s0_blocks(&lvl, &dec.scale_pol, &dec.scale_rot)
+    } else {
+        Vec::new()
+    };
+    let need_ops = !(is_coarsest && chol.is_some());
+    let edge_pairs: Vec<(u32, u32)> = if need_ops {
+        lvl.edges.iter().map(|e| (e.src, e.dst)).collect()
+    } else {
+        Vec::new()
+    };
+    let w_fused = if need_ops {
+        build_fused_smoother_blocks(
+            &lvl,
+            &dec.omega_pol,
+            &dec.omega_rot,
+            &dec.omega_mass,
+            cfg.use_phi_gating,
+        )
+    } else {
+        Vec::new()
+    };
+    let (a_diag, a_off) = if need_ops {
+        build_fused_sheaf_blocks(
+            &lvl,
+            &SurrogateOpWeights {
+                w_par: inp.w_par,
+                w_perp: inp.w_perp,
+                w_rot: inp.w_rot,
+                inv_sqrt_deg: inp.inv_d,
+                use_aniso: cfg.use_anisotropic_edge,
+                use_true_sheaf: cfg.use_true_sheaf,
+                include_mass: true,
+            },
+            false,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let l_diag = if need_ops && !cfg.use_multiplicative_vcycle && !is_coarsest {
+        build_fused_sheaf_blocks(
+            &lvl,
+            &SurrogateOpWeights {
+                w_par: inp.w_par,
+                w_perp: inp.w_perp,
+                w_rot: inp.w_rot,
+                inv_sqrt_deg: inp.inv_d,
+                use_aniso: cfg.use_anisotropic_edge,
+                use_true_sheaf: cfg.use_true_sheaf,
+                include_mass: false,
+            },
+            false,
+        )
+        .0
+    } else {
+        Vec::new()
+    };
+    let (prol_diag, prol_off) =
+        if !is_coarsest && cfg.use_smoothed_prolongation && !lvl.edges.is_empty() {
+            build_fused_sheaf_blocks(
+                &lvl,
+                &SurrogateOpWeights {
+                    w_par: inp.w_prol,
+                    w_perp: inp.w_prol,
+                    w_rot: inp.w_prol,
+                    inv_sqrt_deg: inp.inv_d,
+                    use_aniso: false,
+                    use_true_sheaf: cfg.use_true_sheaf,
+                    include_mass: false,
+                },
+                true,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    LevelOpCache {
+        level: lvl,
+        edge_pairs,
+        w_fused,
+        s0_fused,
+        a_diag,
+        a_off,
+        l_diag,
+        prol_diag,
+        prol_off,
+        coarse_gain: inp.coarse_gain,
+        coarsest_chol: chol,
+        coarsest_free_idx: fidx,
     }
 }
 
@@ -393,31 +544,21 @@ pub(crate) fn finish_operator_with_level0(
     let mut lvl_iter = levels.into_iter();
     let lvl0 = lvl_iter.next().unwrap();
     let dec0 = decode_spd_heads(weights, lvl0_spd_raw, n0);
-    let (chol0, fidx0) = maybe_build_coarsest_chol(
+    caches.push(build_level_op_cache(
         weights,
-        &lvl0,
-        0,
-        n_lvls,
-        &lvl0_edge_w.0,
-        &lvl0_edge_w.1,
-        &lvl0_edge_w.2,
-    );
-    caches.push(LevelOpCache {
-        level: lvl0,
-        edge_w_par: lvl0_edge_w.0,
-        edge_w_perp: lvl0_edge_w.1,
-        edge_w_rot: lvl0_edge_w.2,
-        edge_w_prol: lvl0_edge_w.3,
-        inv_sqrt_deg: prep.inv_sqrt_deg_0,
-        omega_pol: dec0.omega_pol,
-        omega_rot: dec0.omega_rot,
-        omega_mass: dec0.omega_mass,
-        scale_pol: dec0.scale_pol,
-        scale_rot: dec0.scale_rot,
-        coarse_gain: coarse_gains[0],
-        coarsest_chol: chol0,
-        coarsest_free_idx: fidx0,
-    });
+        lvl0,
+        dec0,
+        LevelBuildInputs {
+            lvl_idx: 0,
+            n_lvls,
+            w_par: &lvl0_edge_w.0,
+            w_perp: &lvl0_edge_w.1,
+            w_rot: &lvl0_edge_w.2,
+            w_prol: &lvl0_edge_w.3,
+            inv_d: &prep.inv_sqrt_deg_0,
+            coarse_gain: coarse_gains[0],
+        },
+    ));
 
     for (idx_off, lvl) in lvl_iter.enumerate() {
         let l = idx_off + 1;
@@ -428,24 +569,21 @@ pub(crate) fn finish_operator_with_level0(
         let n_feats = extract_node_features_15(&lvl, lvl_frac, n0);
         let raw_spd = eval_spd_heads_cpu(weights, &n_feats, lvl.num_nodes);
         let dec = decode_spd_heads(weights, &raw_spd, lvl.num_nodes);
-        let (chol, fidx) =
-            maybe_build_coarsest_chol(weights, &lvl, l, n_lvls, &w_par, &w_perp, &w_rot);
-        caches.push(LevelOpCache {
-            level: lvl,
-            edge_w_par: w_par,
-            edge_w_perp: w_perp,
-            edge_w_rot: w_rot,
-            edge_w_prol: w_prol,
-            inv_sqrt_deg: inv_d,
-            omega_pol: dec.omega_pol,
-            omega_rot: dec.omega_rot,
-            omega_mass: dec.omega_mass,
-            scale_pol: dec.scale_pol,
-            scale_rot: dec.scale_rot,
-            coarse_gain: coarse_gains[l],
-            coarsest_chol: chol,
-            coarsest_free_idx: fidx,
-        });
+        caches.push(build_level_op_cache(
+            weights,
+            lvl,
+            dec,
+            LevelBuildInputs {
+                lvl_idx: l,
+                n_lvls,
+                w_par: &w_par,
+                w_perp: &w_perp,
+                w_rot: &w_rot,
+                w_prol: &w_prol,
+                inv_d: &inv_d,
+                coarse_gain: coarse_gains[l],
+            },
+        ));
     }
 
     GeodeLinearOperator {

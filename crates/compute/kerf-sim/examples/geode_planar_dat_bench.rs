@@ -260,6 +260,7 @@ fn main() {
         kappa: 350.0,
         enable_self_collision: true,
         ccd_eta: 0.85,
+        ..IpcConfig::default()
     };
     let opt_cfg = OptimizeConfig {
         max_iters: 40,

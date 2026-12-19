@@ -15,9 +15,6 @@ use std::collections::VecDeque;
 mod geode;
 mod opgraph;
 pub(crate) use geode::GeodeGpuScratch;
-pub use geode::{
-    run_geode_spd_operator_cpu, run_geode_spd_operator_from_graph_cpu, run_geode_step_cpu,
-};
 pub use opgraph::run_opgraph_cpu;
 
 pub(crate) const ORACLE_EMBEDDED_WGSL: &str = include_str!("../oracle_embedded.wgsl");
@@ -39,6 +36,7 @@ pub struct Kernels {
     geode_node_l1: wgpu::ComputePipeline,
     geode_node_l2: wgpu::ComputePipeline,
     geode_node_heads: wgpu::ComputePipeline,
+    geode_sgs_edge_coeffs: wgpu::ComputePipeline,
 }
 
 impl Kernels {
@@ -108,6 +106,7 @@ impl Kernels {
             geode_node_l1: make("geode_node_l1"),
             geode_node_l2: make("geode_node_l2"),
             geode_node_heads: make("geode_node_heads"),
+            geode_sgs_edge_coeffs: make("geode_sgs_edge_coeffs"),
         }
     }
 }
@@ -664,6 +663,51 @@ pub fn run_opgraph_linear_cpu(
     Some(out)
 }
 
+/// Deterministic CPU parity reference matching [`Gpu::apply_geode_sgs_flux`].
+pub fn apply_geode_sgs_flux_cpu(
+    capsule: &ModelCapsule,
+    u_bricks: &mut [[f32; 3]],
+    edges: &[(u32, u32, [f32; 3], f32)],
+    dt: f32,
+    voxel_size: f32,
+) -> Option<kerf_oracle::GeodeSgsReport> {
+    let slot = kerf_oracle::CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
+    slot.apply_sgs_flux(u_bricks, edges, dt, voxel_size)
+}
+
+/// Deterministic CPU parity reference matching [`Gpu::run_geode_step`].
+pub fn run_geode_step_cpu(
+    capsule: &ModelCapsule,
+    input: &kerf_oracle::VariationalStepInput<'_>,
+    memory: &mut kerf_oracle::VariationalStepMemory,
+) -> Option<Vec<f32>> {
+    let slot = kerf_oracle::CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
+    let mut out = vec![0.0f32; input.q.len()];
+    kerf_oracle::VariationalStepSlot::propose_delta_with_memory(&slot, input, memory, &mut out)
+        .ok()?;
+    Some(out)
+}
+
+/// Deterministic CPU parity reference matching [`Gpu::build_geode_spd_operator`].
+pub fn run_geode_spd_operator_cpu(
+    capsule: &ModelCapsule,
+    input: &kerf_oracle::VariationalStepInput<'_>,
+    memory: &mut kerf_oracle::VariationalStepMemory,
+) -> Option<kerf_oracle::GeodeLinearOperator> {
+    let slot = kerf_oracle::CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
+    slot.build_spd_operator_with_memory(input, memory).ok()
+}
+
+/// Deterministic CPU parity reference matching [`Gpu::build_geode_spd_operator_from_graph`].
+pub fn run_geode_spd_operator_from_graph_cpu(
+    capsule: &ModelCapsule,
+    graph: &kerf_oracle::GeodeSheafGraph,
+    g_phys: &[[f32; 3]],
+) -> Option<kerf_oracle::GeodeLinearOperator> {
+    let slot = kerf_oracle::CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
+    slot.build_spd_operator_from_graph(graph, g_phys).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,8 +719,8 @@ mod tests {
         let count = written_for_opencl(ORACLE_EMBEDDED_WGSL)
             .expect("oracle_embedded.wgsl must translate to OpenCL C");
         assert_eq!(
-            count, 14,
-            "expected 14 compute kernels in oracle_embedded.wgsl (2 stencil + 6 OpGraph + 6 GEODE)"
+            count, 15,
+            "expected 15 compute kernels in oracle_embedded.wgsl (2 stencil + 6 OpGraph + 7 GEODE)"
         );
     }
 
@@ -1131,6 +1175,67 @@ mod tests {
             assert!(
                 max_err < 1e-5,
                 "GPU vs CPU graph SPD operator mismatch: {max_err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn geode_sgs_flux_gpu_matches_cpu_and_conserves_momentum() {
+        let cap = kerf_oracle::build_geode_capsule(
+            "kerf.gpu.test_geode_sgs",
+            kerf_oracle::GeodeHyper::nano(),
+            true,
+            2033,
+        )
+        .expect("build nano capsule");
+        let n = 27usize;
+        let u_init: Vec<[f32; 3]> = (0..n)
+            .map(|i| {
+                let f = i as f32;
+                [
+                    (f * 0.7).sin() * 2.0,
+                    (f * 0.5).cos() * 1.5,
+                    ((f + 1.0) * 0.3).sin(),
+                ]
+            })
+            .collect();
+        let mut edges = Vec::new();
+        for i in 0..n - 1 {
+            edges.push((i as u32, (i + 1) as u32, [1.0, 0.0, 0.0], 0.25f32));
+        }
+        let mut u_cpu = u_init.clone();
+        let rep_cpu = apply_geode_sgs_flux_cpu(&cap, &mut u_cpu, &edges, 0.016, 0.0625)
+            .expect("cpu sgs flux");
+        assert!(rep_cpu.momentum_drift < 1e-4);
+        assert!(rep_cpu.ke_after <= rep_cpu.ke_before + 1e-4);
+        if let Some(gpu) = Gpu::new() {
+            let mut u_gpu = u_init;
+            let rep_gpu = gpu
+                .apply_geode_sgs_flux(
+                    &cap,
+                    &ComputeBudget::default(),
+                    &mut u_gpu,
+                    &edges,
+                    0.016,
+                    0.0625,
+                )
+                .expect("gpu sgs flux");
+            assert!(rep_gpu.momentum_drift < 1e-4);
+            assert!(rep_gpu.ke_after <= rep_gpu.ke_before + 1e-4);
+            let max_diff = u_gpu
+                .iter()
+                .zip(&u_cpu)
+                .flat_map(|(a, b)| {
+                    [
+                        (a[0] - b[0]).abs(),
+                        (a[1] - b[1]).abs(),
+                        (a[2] - b[2]).abs(),
+                    ]
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-5,
+                "GPU vs CPU GEODE SGS flux mismatch: {max_diff:.3e}"
             );
         }
     }

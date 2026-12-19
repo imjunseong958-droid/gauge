@@ -67,6 +67,7 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
         kappa: 2.0e3,
         enable_self_collision: true,
         ccd_eta: 0.8,
+        ..IpcConfig::default()
     };
     let opt = BacktrackingGradientOptimizer::default();
     let opt_cfg = OptimizeConfig {

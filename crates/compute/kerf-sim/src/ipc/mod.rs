@@ -15,6 +15,7 @@
 //!   both deterministic analytical optimizers and guarded GEODE optimizers stay strictly
 //!   intersection-free and Lyapunov-monotone.
 
+mod friction;
 mod pairs;
 mod planar_dat;
 
@@ -30,6 +31,9 @@ use crate::surface::{
     build_surface_variational_problem, SurfaceMeshSpec, SurfaceState, SurfaceVariationalEnergy,
 };
 
+pub use friction::ipc_friction_mollifier;
+pub(crate) use friction::project_rod_self_collisions;
+use friction::IpcDynamicData;
 use pairs::{SelfPairs, PER_THREAD};
 pub use planar_dat::{
     build_surface_ipc_driver, build_surface_ipc_driver_from_registry, PlanarDatConfig,
@@ -75,7 +79,7 @@ pub enum IpcObstacle {
     },
 }
 
-/// Configuration for IPC barrier stiffness, activation radius, and CCD safety factor.
+/// Configuration for IPC barrier stiffness, activation radius, friction, and CCD safety factor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct IpcConfig {
     /// Barrier activation distance $\hat{d} > 0$ (in world units).
@@ -86,6 +90,10 @@ pub struct IpcConfig {
     pub enable_self_collision: bool,
     /// Conservative Advancement CCD safety fraction $\eta \in (0.1, 0.95]$ (default `0.8`).
     pub ccd_eta: f64,
+    /// Coulomb friction coefficient $\mu \ge 0$ (`0.0` = frictionless, default).
+    pub friction_mu: f64,
+    /// Mollified friction slip threshold $\varepsilon_v > 0$ (meters per step, default `1e-3`).
+    pub friction_eps_v: f64,
 }
 
 impl Default for IpcConfig {
@@ -95,6 +103,8 @@ impl Default for IpcConfig {
             kappa: 1.0e3,
             enable_self_collision: true,
             ccd_eta: 0.8,
+            friction_mu: 0.0,
+            friction_eps_v: 1.0e-3,
         }
     }
 }
@@ -117,6 +127,18 @@ impl IpcConfig {
             return Err(OracleError::InvalidInput(format!(
                 "IPC ccd_eta must be in (0.05, 0.99], got {}",
                 self.ccd_eta
+            )));
+        }
+        if !(self.friction_mu.is_finite() && self.friction_mu >= 0.0) {
+            return Err(OracleError::InvalidInput(format!(
+                "IPC friction_mu must be finite and >= 0, got {}",
+                self.friction_mu
+            )));
+        }
+        if !(self.friction_eps_v.is_finite() && self.friction_eps_v > 0.0) {
+            return Err(OracleError::InvalidInput(format!(
+                "IPC friction_eps_v must be finite and > 0, got {}",
+                self.friction_eps_v
             )));
         }
         Ok(())
@@ -407,6 +429,7 @@ pub struct IpcSurfaceEnergy {
     cfg: IpcConfig,
     /// Optional fixed vertex mask (`true` = free, `false` = pinned/static).
     free: Vec<bool>,
+    dynamic: IpcDynamicData,
 }
 
 impl IpcSurfaceEnergy {
@@ -417,15 +440,29 @@ impl IpcSurfaceEnergy {
         cfg: IpcConfig,
         inv_mass: &[f64],
     ) -> OracleResult<Self> {
+        Self::new_with_q0(base, triangles, obstacles, cfg, inv_mass, &[])
+    }
+
+    pub fn new_with_q0(
+        base: SurfaceVariationalEnergy,
+        triangles: Vec<[u32; 3]>,
+        obstacles: Vec<IpcObstacle>,
+        cfg: IpcConfig,
+        inv_mass: &[f64],
+        q0: &[f64],
+    ) -> OracleResult<Self> {
         cfg.validate()?;
         let n = inv_mass.len() / 3;
         let free = (0..n).map(|i| inv_mass[i * 3] > 0.0).collect();
+        let pairs = SelfPairs::new(triangles, cfg.d_hat);
+        let dynamic = IpcDynamicData::build(base.graph_topology(), q0, &pairs, &obstacles, &cfg);
         Ok(Self {
             base,
-            pairs: SelfPairs::new(triangles, cfg.d_hat),
+            pairs,
             obstacles,
             cfg,
             free,
+            dynamic,
         })
     }
 
@@ -511,62 +548,70 @@ impl VariationalEnergy for IpcSurfaceEnergy {
         }
 
         // 2. Deformable Vertex-Triangle (VT) & Edge-Edge (EE) self-collision barriers.
-        if !self.cfg.enable_self_collision {
-            return eval;
-        }
-        let press = |verts: [u32; 4], shares: [f64; 4], diff: [f64; 3]| {
-            let d = len3(diff);
-            (d < d_hat).then(|| {
-                let (b, db, _) = ipc_barrier(d, d_hat);
-                let force = try_unit3(diff).map(|n| mul3(n, kappa * db));
-                (b, force, verts, shares)
-            })
-        };
-        let (vt, ee) = self.pairs.near(q, None);
-        let vt = vt
-            .par_iter()
-            .with_min_len(PER_THREAD)
-            .filter_map(|&(v, t)| {
-                let [a, b, c] = self.pairs.triangles[t];
-                let p = Self::pos_at(q, v);
-                let (closest, bary) = closest_point_on_triangle(
-                    p,
-                    Self::pos_at(q, a as usize),
-                    Self::pos_at(q, b as usize),
-                    Self::pos_at(q, c as usize),
-                );
-                let shares = [1.0, -bary[0], -bary[1], -bary[2]];
-                press([v as u32, a, b, c], shares, sub3(p, closest))
-            });
-        let ee = ee
-            .par_iter()
-            .with_min_len(PER_THREAD)
-            .filter_map(|&(e, f)| {
-                let ([a, b], [c, d]) = (self.pairs.edges[e], self.pairs.edges[f]);
-                let (on_e, on_f, s, t) = closest_points_segment_segment(
-                    Self::pos_at(q, a as usize),
-                    Self::pos_at(q, b as usize),
-                    Self::pos_at(q, c as usize),
-                    Self::pos_at(q, d as usize),
-                );
-                let shares = [1.0 - s, s, -(1.0 - t), -t];
-                press([a, b, c, d], shares, sub3(on_e, on_f))
-            });
-        // Added up in the order of the pairs, so that the sum is the same on any number of threads.
-        let pressing: Vec<_> = vt.chain(ee).collect();
-        for (b, force, verts, shares) in pressing {
-            if !b.is_finite() {
-                eval.energy = f64::INFINITY;
-                return eval;
-            }
-            eval.energy += kappa * b;
-            if let Some(force) = force {
-                for (v, share) in verts.into_iter().zip(shares) {
-                    self.add_grad(&mut eval.residual_grad, v as usize, mul3(force, share));
+        if self.cfg.enable_self_collision {
+            let press = |verts: [u32; 4], shares: [f64; 4], diff: [f64; 3]| {
+                let d = len3(diff);
+                (d < d_hat).then(|| {
+                    let (b, db, _) = ipc_barrier(d, d_hat);
+                    let force = try_unit3(diff).map(|n| mul3(n, kappa * db));
+                    (b, force, verts, shares)
+                })
+            };
+            let (vt, ee) = self.pairs.near(q, None);
+            let vt = vt
+                .par_iter()
+                .with_min_len(PER_THREAD)
+                .filter_map(|&(v, t)| {
+                    let [a, b, c] = self.pairs.triangles[t];
+                    let p = Self::pos_at(q, v);
+                    let (closest, bary) = closest_point_on_triangle(
+                        p,
+                        Self::pos_at(q, a as usize),
+                        Self::pos_at(q, b as usize),
+                        Self::pos_at(q, c as usize),
+                    );
+                    press(
+                        [v as u32, a, b, c],
+                        [1.0, -bary[0], -bary[1], -bary[2]],
+                        sub3(p, closest),
+                    )
+                });
+            let ee = ee
+                .par_iter()
+                .with_min_len(PER_THREAD)
+                .filter_map(|&(e, f)| {
+                    let ([a, b], [c, d]) = (self.pairs.edges[e], self.pairs.edges[f]);
+                    let (on_e, on_f, s, t) = closest_points_segment_segment(
+                        Self::pos_at(q, a as usize),
+                        Self::pos_at(q, b as usize),
+                        Self::pos_at(q, c as usize),
+                        Self::pos_at(q, d as usize),
+                    );
+                    press([a, b, c, d], [1.0 - s, s, -(1.0 - t), -t], sub3(on_e, on_f))
+                });
+            let pressing: Vec<_> = vt.chain(ee).collect();
+            for (b, force, verts, shares) in pressing {
+                if !b.is_finite() {
+                    eval.energy = f64::INFINITY;
+                    return eval;
+                }
+                eval.energy += kappa * b;
+                if let Some(force) = force {
+                    for (v, share) in verts.into_iter().zip(shares) {
+                        self.add_grad(&mut eval.residual_grad, v as usize, mul3(force, share));
+                    }
                 }
             }
         }
 
+        // 3. Smooth C^2 lagged mollified Coulomb friction.
+        self.dynamic.eval_friction(
+            q,
+            &self.cfg,
+            &self.free,
+            &mut eval.energy,
+            &mut eval.residual_grad,
+        );
         eval
     }
 
@@ -616,7 +661,9 @@ impl VariationalEnergy for IpcSurfaceEnergy {
     }
 
     fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
-        self.base.graph_topology()
+        self.dynamic
+            .topology()
+            .or_else(|| self.base.graph_topology())
     }
 
     fn fiber_kinds(&self) -> Option<&[u8]> {
@@ -716,6 +763,8 @@ impl VariationalEnergy for IpcSurfaceEnergy {
                 add_pair([a, b, c, d_v], [1.0 - s, s, 1.0 - t, t], sub3(on_e, on_f));
             }
         }
+        self.dynamic
+            .add_friction_diag(q, &self.cfg, &self.free, &mut h_diag);
         Some(h_diag)
     }
 }
@@ -730,19 +779,18 @@ pub fn build_surface_ipc_problem(
     ipc_cfg: IpcConfig,
 ) -> OracleResult<(VariationalState, IpcSurfaceEnergy)> {
     let (mut vstate, base_energy) = build_surface_variational_problem(spec, state, dt)?;
-    // IPC requires starting from a strictly collision-free iterate (x_n), NOT the unconstrained
-    // inertial prediction q_tilde (which may already penetrate obstacles or self-intersect).
     for (i, &p) in state.positions.iter().enumerate() {
         vstate.q[i * 3] = p[0];
         vstate.q[i * 3 + 1] = p[1];
         vstate.q[i * 3 + 2] = p[2];
     }
-    let ipc_energy = IpcSurfaceEnergy::new(
+    let ipc_energy = IpcSurfaceEnergy::new_with_q0(
         base_energy,
         spec.triangles().to_vec(),
         obstacles,
         ipc_cfg,
         &vstate.inv_mass,
+        &vstate.q,
     )?;
     Ok((vstate, ipc_energy))
 }
@@ -823,23 +871,44 @@ mod tests {
             kappa: 200.0,
             enable_self_collision: true,
             ccd_eta: 0.8,
+            ..IpcConfig::default()
         };
         let (vstate, energy) =
             build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), vec![], cfg).unwrap();
 
-        // 0. Graph topology preserves true rest edge lengths and pure elastic stiffness (0 when stretch_k == 0).
+        // 0. Graph topology preserves true rest edge lengths & zero elastic stiffness on elastic
+        //    edges while injecting active `GEODE_EDGE_CONTACT` edges for close VT/EE pairs.
         let topo = energy
             .graph_topology()
             .expect("IpcSurfaceEnergy must expose graph topology");
-        assert!(
-            topo.edge_rest_len.iter().all(|&l| l > 0.1),
-            "expected true Euclidean rest lengths, got {:?}",
-            topo.edge_rest_len
-        );
-        assert!(
-            topo.edge_stiffness.iter().all(|&k| k == 0.0),
-            "zero stretch_stiffness must not leak inertial mass into edge stiffness"
-        );
+        let mut elastic_edges = 0usize;
+        let mut contact_edges = 0usize;
+        for idx in 0..topo.col_idx.len() {
+            let kind = topo
+                .edge_kind
+                .and_then(|k| k.get(idx))
+                .copied()
+                .unwrap_or(kerf_oracle::GEODE_EDGE_ELASTIC);
+            if kind == kerf_oracle::GEODE_EDGE_CONTACT {
+                assert!(
+                    topo.edge_stiffness[idx] > 0.0 && topo.edge_rest_len[idx] < cfg.d_hat as f32,
+                    "active contact edge must carry positive barrier curvature and gap < d_hat"
+                );
+                contact_edges += 1;
+            } else {
+                assert!(
+                    topo.edge_rest_len[idx] > 0.1,
+                    "expected true Euclidean rest length on elastic edge, got {}",
+                    topo.edge_rest_len[idx]
+                );
+                assert_eq!(
+                    topo.edge_stiffness[idx], 0.0,
+                    "zero stretch_stiffness must not leak inertial mass into elastic edge stiffness"
+                );
+                elastic_edges += 1;
+            }
+        }
+        assert!(elastic_edges > 0 && contact_edges > 0);
 
         // 1. Finite-difference gradient check on EE barrier along Y.
         let eval0 = energy.evaluate(&vstate.q);
@@ -893,6 +962,7 @@ mod tests {
             kappa: 100.0,
             enable_self_collision: true,
             ccd_eta: 0.8,
+            ..IpcConfig::default()
         };
         let (vstate, energy) =
             build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), vec![], cfg).unwrap();
@@ -1001,6 +1071,7 @@ mod tests {
             kappa: 250.0,
             enable_self_collision: true,
             ccd_eta: 0.85,
+            ..IpcConfig::default()
         };
         let (vstate, energy) =
             build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), obs.clone(), ipc_cfg)
@@ -1061,6 +1132,7 @@ mod tests {
             kappa: 500.0,
             enable_self_collision: true,
             ccd_eta: 0.8,
+            ..IpcConfig::default()
         };
         let (vstate, energy) =
             build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), vec![], cfg).unwrap();
@@ -1132,6 +1204,7 @@ mod tests {
             kappa: 300.0,
             enable_self_collision: true,
             ccd_eta: 0.85,
+            ..IpcConfig::default()
         };
         let (vstate, energy) =
             build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), obs.clone(), ipc_cfg)
@@ -1175,6 +1248,90 @@ mod tests {
         assert!(
             upper_min_y > lower_max_y,
             "stacked cloth layers interpenetrated under GEODE PreconditionedLbfgs: lower={lower_max_y}, upper={upper_min_y}"
+        );
+    }
+
+    #[test]
+    fn ipc_mollified_coulomb_friction_matches_fd_and_decelerates_sliding_cloth() {
+        let pos = vec![[0.0, 0.008, 0.0], [0.3, 0.008, 0.0], [0.0, 0.008, 0.3]];
+        let tris = vec![[0, 1, 2]];
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 50.0;
+        spec.bending_stiffness = 0.0;
+        spec.gravity = [0.0, -9.81, 0.0];
+        let mut state = spec.initial_state();
+        state.velocities.fill([1.5, 0.0, 0.0]);
+        let obs = vec![IpcObstacle::Plane {
+            point: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+        }];
+        let cfg_fric = IpcConfig {
+            d_hat: 0.02,
+            kappa: 400.0,
+            enable_self_collision: false,
+            ccd_eta: 0.85,
+            friction_mu: 0.6,
+            friction_eps_v: 1e-3,
+        };
+        let (vstate, energy) =
+            build_surface_ipc_problem(&spec, &state, spec.dt_seconds(), obs.clone(), cfg_fric)
+                .unwrap();
+        // Verify smooth C^2 friction gradient against central finite differences at displaced q.
+        let mut q_test = vstate.q.clone();
+        for i in 0..3 {
+            q_test[i * 3] += 0.0025;
+        }
+        let ev = energy.evaluate(&q_test);
+        let eps = 1e-6;
+        for idx in [0usize, 2, 3, 6] {
+            let (mut qp, mut qm) = (q_test.clone(), q_test.clone());
+            qp[idx] += eps;
+            qm[idx] -= eps;
+            let fd = (energy.evaluate(&qp).energy - energy.evaluate(&qm).energy) / (2.0 * eps);
+            let ana = ev.residual_grad[idx];
+            assert!(
+                (fd - ana).abs() < 1e-4 * fd.abs().max(1.0),
+                "IPC friction gradient mismatch at idx={idx}: fd={fd} ana={ana}"
+            );
+        }
+        // Friction must decelerate horizontal sliding strictly more than frictionless IPC.
+        let opt = kerf_oracle::LbfgsPhysicsOptimizer::default();
+        let opt_cfg = OptimizeConfig {
+            max_iters: 32,
+            grad_tol: 1e-6,
+            require_monotone_descent: true,
+        };
+        let (s_fric, _) = step_surface_ipc(
+            &spec,
+            &state,
+            spec.dt_seconds(),
+            &obs,
+            cfg_fric,
+            &opt,
+            &opt_cfg,
+            &OracleContext::default(),
+        )
+        .unwrap();
+        let cfg_zero = IpcConfig {
+            friction_mu: 0.0,
+            ..cfg_fric
+        };
+        let (s_free, _) = step_surface_ipc(
+            &spec,
+            &state,
+            spec.dt_seconds(),
+            &obs,
+            cfg_zero,
+            &opt,
+            &opt_cfg,
+            &OracleContext::default(),
+        )
+        .unwrap();
+        let vx_fric = s_fric.velocities.iter().map(|v| v[0]).sum::<f64>() / 3.0;
+        let vx_free = s_free.velocities.iter().map(|v| v[0]).sum::<f64>() / 3.0;
+        assert!(
+            vx_fric < vx_free - 1e-2,
+            "IPC Coulomb friction must decelerate sliding cloth: vx_fric={vx_fric}, vx_free={vx_free}"
         );
     }
 }

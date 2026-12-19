@@ -548,4 +548,40 @@ fn geode_node_heads(
     }
 }
 
+// GEODE Track 6 GENERIC SGS edge diffusivity MLP (4 -> H_sgs SiLU -> 1 Softplus * clamp(shear_dt, 0, 10))
+@compute @workgroup_size(64)
+fn geode_sgs_edge_coeffs(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let e = element(gid, groups);
+    let num_edges = u.dims.x;
+    if e >= num_edges {
+        return;
+    }
+    let h_sgs = u.dims.y;
+    let base = e * 5u;
+    let f0 = input_a[base];
+    let f1 = input_a[base + 1u];
+    let f2 = input_a[base + 2u];
+    let f3 = input_a[base + 3u];
+    let shear_dt = input_a[base + 4u];
+    let w0_off = mask_buf[18u];
+    let b0_off = mask_buf[19u];
+    let w1_off = mask_buf[20u];
+    let b1_off = mask_buf[21u];
+    var acc = weights_slab[b1_off];
+    for (var c = 0u; c < h_sgs; c = c + 1u) {
+        let row = w0_off + c * 4u;
+        let z = weights_slab[b0_off + c]
+            + weights_slab[row] * f0
+            + weights_slab[row + 1u] * f1
+            + weights_slab[row + 2u] * f2
+            + weights_slab[row + 3u] * f3;
+        acc += weights_slab[w1_off + c] * apply_activation(z, 2u);
+    }
+    let sp = select(log(1.0 + exp(acc)), acc, acc > 20.0);
+    output_buf[e] = sp * shear_dt;
+}
+
 

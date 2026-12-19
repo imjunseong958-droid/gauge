@@ -213,6 +213,40 @@ impl CovectorFlowMapState {
         self.initialized = true;
     }
 
+    pub(super) fn prepare_gpu_phi(
+        &mut self,
+        u: &[f32],
+        v: &[f32],
+        w: &[f32],
+        reinit_interval: usize,
+    ) -> Vec<f32> {
+        if !self.initialized || self.steps_since_reinit >= reinit_interval.max(1) {
+            self.reset(u, v, w);
+        }
+        let n = self.phi_x.len();
+        let mut out = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            out.push(self.phi_x[i]);
+            out.push(self.phi_y[i]);
+            out.push(self.phi_z[i]);
+        }
+        out
+    }
+
+    pub(super) fn ref_velocity_slices(&self) -> (&[f32], &[f32], &[f32]) {
+        (&self.u_ref, &self.v_ref, &self.w_ref)
+    }
+
+    pub(super) fn commit_gpu_phi(&mut self, packed: &[f32]) {
+        let n = self.phi_x.len().min(packed.len() / 3);
+        for i in 0..n {
+            self.phi_x[i] = packed[i * 3];
+            self.phi_y[i] = packed[i * 3 + 1];
+            self.phi_z[i] = packed[i * 3 + 2];
+        }
+        self.steps_since_reinit += 1;
+    }
+
     #[inline]
     fn sample_phi(&self, gx: f32, gy: f32, gz: f32) -> [f32; 3] {
         let size = [self.nx, self.ny, self.nz];

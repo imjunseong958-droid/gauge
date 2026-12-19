@@ -98,6 +98,28 @@ impl WavePacketSgsState {
         }
     }
 
+    pub(super) fn pack_gpu_state(&self) -> Vec<f32> {
+        let n = self.kx.len();
+        let mut out = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            out.push(self.kx[i]);
+            out.push(self.ky[i]);
+            out.push(self.kz[i]);
+            out.push(self.e_sgs[i]);
+        }
+        out
+    }
+
+    pub(super) fn unpack_gpu_state(&mut self, packed: &[f32]) {
+        let n = self.kx.len().min(packed.len() / 4);
+        for i in 0..n {
+            self.kx[i] = packed[i * 4];
+            self.ky[i] = packed[i * 4 + 1];
+            self.kz[i] = packed[i * 4 + 2];
+            self.e_sgs[i] = packed[i * 4 + 3];
+        }
+    }
+
     /// Evolve subgrid WKB wavevectors & energy, compute conservative face-flux Reynolds stress
     /// divergence $\nabla_h \cdot \boldsymbol{\tau}_{\text{SGS}}$, and apply with exact energy
     /// passivity clamping onto staggered MAC velocities `(u, v, w)`.

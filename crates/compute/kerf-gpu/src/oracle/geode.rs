@@ -9,8 +9,7 @@
 use super::*;
 use kerf_oracle::{
     CapsuleGeodeSlot, ComputeBudget, GeodeLinearOperator, GeodePreparedStep, GeodeSheafGraph,
-    ModelCapsule, TensorDType, VariationalStepInput, VariationalStepMemory, VariationalStepSlot,
-    KMDL_ALIGNMENT,
+    ModelCapsule, TensorDType, VariationalStepInput, VariationalStepMemory, KMDL_ALIGNMENT,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -256,8 +255,8 @@ pub(super) fn pack_gpu_weight_slab(
     Some((slab, offsets))
 }
 
-/// Build the cached [`CapsuleGeodeSlot`] and static 18-word VRAM tensor offset buffer ONCE per
-/// uploaded GEODE `.kmdl` capsule digest.
+/// Build the cached [`CapsuleGeodeSlot`] and static 22-word VRAM tensor offset buffer ONCE per
+/// uploaded GEODE `.kmdl` capsule digest (including Track 6 `sgs_flux_head` when present).
 pub(super) fn build_geode_handle_cache(
     device: &wgpu::Device,
     capsule: &ModelCapsule,
@@ -266,7 +265,7 @@ pub(super) fn build_geode_handle_cache(
     let slot = Arc::new(CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?);
     let hyper = slot.hyper();
     let off = |name: &str| -> Option<u32> { f32_offsets.get(name).copied() };
-    let mut offset_table = [0u32; 18];
+    let mut offset_table = [0u32; 22];
     offset_table[0] = off("edge_mlp.0.weight")?;
     offset_table[1] = off("edge_mlp.0.bias")?;
     offset_table[2] = off("edge_mlp.2.weight")?;
@@ -288,6 +287,12 @@ pub(super) fn build_geode_handle_cache(
         offset_table[15] = off("mem_gate.bias")?;
         offset_table[16] = off("mem_cand.weight")?;
         offset_table[17] = off("mem_cand.bias")?;
+    }
+    if slot.has_sgs_flux_head() {
+        offset_table[18] = off("sgs_flux_head.0.weight")?;
+        offset_table[19] = off("sgs_flux_head.0.bias")?;
+        offset_table[20] = off("sgs_flux_head.2.weight")?;
+        offset_table[21] = off("sgs_flux_head.2.bias")?;
     }
     let off_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("kerf-geode-offs"),
@@ -603,6 +608,219 @@ impl Gpu {
         Some(op)
     }
 
+    /// Execute GEODE 2.0 Track 6 GENERIC conservative SGS flux closure (`sgs_flux_head`) on GPU.
+    pub fn apply_geode_sgs_flux(
+        &self,
+        capsule: &ModelCapsule,
+        budget: &ComputeBudget,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        dt: f32,
+        voxel_size: f32,
+    ) -> Option<kerf_oracle::GeodeSgsReport> {
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let handle = self.ensure_oracle_capsule(capsule, budget).ok()?;
+        let slot = Arc::clone(handle.geode_slot.as_ref()?);
+        if !slot.has_sgs_flux_head() {
+            return None;
+        }
+        let n = u_bricks.len();
+        let ke_before = 0.5
+            * u_bricks
+                .iter()
+                .map(|u| {
+                    f64::from(u[0]).powi(2) + f64::from(u[1]).powi(2) + f64::from(u[2]).powi(2)
+                })
+                .sum::<f64>() as f32;
+        if n == 0 || edges.is_empty() || dt <= 0.0 {
+            return Some(kerf_oracle::GeodeSgsReport {
+                ke_before,
+                ke_after: ke_before,
+                momentum_drift: 0.0,
+                max_shear_dt: 0.0,
+                bkm_triggered: false,
+            });
+        }
+        let kernels = self.oracle_kernels()?;
+        let off_buf = handle.geode_offsets_buffer.as_ref()?;
+        let h_sgs = capsule.tensor_f32("sgs_flux_head.0.bias").ok()?.len();
+        if h_sgs == 0 {
+            return None;
+        }
+        let mut norms: Vec<f32> = u_bricks
+            .iter()
+            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .collect();
+        let u_scale = if norms.is_empty() {
+            1e-6f32
+        } else {
+            norms.sort_by(|a, b| a.total_cmp(b));
+            norms[norms.len() / 2].max(1e-6)
+        };
+        let min_h = voxel_size.max(1e-5);
+        let n_edges = edges.len();
+        let mut packed_in = Vec::with_capacity(n_edges * 5);
+        let mut valid_edge = Vec::with_capacity(n_edges);
+        let mut max_shear_dt = 0.0f32;
+        for &(src, dst, dir, rest_len) in edges {
+            let (u, v) = (src as usize, dst as usize);
+            if u >= n || v >= n || u == v {
+                packed_in.extend_from_slice(&[0.0; 5]);
+                valid_edge.push(false);
+                continue;
+            }
+            let du = [
+                u_bricks[v][0] - u_bricks[u][0],
+                u_bricks[v][1] - u_bricks[u][1],
+                u_bricks[v][2] - u_bricks[u][2],
+            ];
+            let du2 = du[0] * du[0] + du[1] * du[1] + du[2] * du[2];
+            let du_norm = (du2 + 1e-12).sqrt();
+            let shear_dt = (du_norm / rest_len.max(min_h)) * dt;
+            max_shear_dt = max_shear_dt.max(shear_dt);
+            let du_hat = if du2 > 1e-24 {
+                let inv = 1.0 / du2.sqrt();
+                [du[0] * inv, du[1] * inv, du[2] * inv]
+            } else {
+                [0.0; 3]
+            };
+            let div_align = (du_hat[0] * dir[0] + du_hat[1] * dir[1] + du_hat[2] * dir[2])
+                .abs()
+                .clamp(0.0, 1.0);
+            let shear_align = (1.0 - div_align * div_align).max(0.0).sqrt();
+            let log_du = ((du_norm + 1e-8 * u_scale) / u_scale).ln().clamp(-8.0, 8.0);
+            packed_in.extend_from_slice(&[
+                log_du,
+                shear_dt.clamp(0.0, 1e3).ln_1p(),
+                div_align,
+                shear_align,
+                shear_dt.clamp(0.0, 10.0),
+            ]);
+            valid_edge.push(true);
+        }
+        let (in_bytes, out_bytes) = (
+            (packed_in.len() as u64).checked_mul(4)?,
+            (n_edges as u64).checked_mul(4)?,
+        );
+        let uni = OracleUniforms {
+            dims: [u32::try_from(n_edges).ok()?, h_sgs as u32, 0, 0],
+            shape: [0; 4],
+            offsets: [0; 4],
+            params: [0.0; 4],
+        };
+        let mut pool_guard = self
+            .geode_scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let c_raw = {
+            let scratch = match pool_guard.as_mut() {
+                Some(s) => {
+                    s.ensure_capacity(&self.device, in_bytes, 64, out_bytes);
+                    s
+                }
+                None => {
+                    pool_guard.insert(GeodeGpuScratch::new(&self.device, in_bytes, 64, out_bytes))
+                }
+            };
+            let sub = {
+                let _lock = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+                let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+                self.queue
+                    .write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
+                self.queue
+                    .write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(&packed_in));
+                let Some(bg) =
+                    scratch.bind_group_for(&self.device, &kernels.layout, &handle, off_buf)
+                else {
+                    let _ = (now(val_scope.pop()), now(oom_scope.pop()));
+                    return None;
+                };
+                let mut enc = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kerf-geode-sgs-enc"),
+                    });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("kerf-geode-sgs-edges"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&kernels.geode_sgs_edge_coeffs);
+                    pass.set_bind_group(0, bg, &[]);
+                    self.dispatch_elements(&mut pass, n_edges as u32);
+                }
+                enc.copy_buffer_to_buffer(
+                    &scratch.out_buf,
+                    0,
+                    &scratch.staging,
+                    0,
+                    Some(out_bytes),
+                );
+                let sub = self.queue.submit([enc.finish()]);
+                if self.turned_down(
+                    "the GEODE SGS flux step",
+                    [now(val_scope.pop()), now(oom_scope.pop())],
+                ) {
+                    None
+                } else {
+                    Some(sub)
+                }
+            };
+            let Some(sub) = sub else {
+                *pool_guard = None;
+                return None;
+            };
+            match self.map_f32_buffer(&scratch.staging, sub, n_edges) {
+                Some(data) => data,
+                None => {
+                    *pool_guard = None;
+                    return None;
+                }
+            }
+        };
+        drop(pool_guard);
+        let mut deg_c = vec![0.0f32; n];
+        for (idx, &(src, dst, _, _)) in edges.iter().enumerate() {
+            if valid_edge[idx] {
+                let c = c_raw[idx].max(0.0);
+                deg_c[src as usize] += c;
+                deg_c[dst as usize] += c;
+            }
+        }
+        let mut delta = vec![[0.0f32; 3]; n];
+        for (idx, &(src, dst, _, _)) in edges.iter().enumerate() {
+            if !valid_edge[idx] {
+                continue;
+            }
+            let (u, v) = (src as usize, dst as usize);
+            let c_safe = c_raw[idx].max(0.0) * (0.95 / deg_c[u].max(deg_c[v]).max(0.95));
+            for a in 0..3 {
+                let f = c_safe * (u_bricks[v][a] - u_bricks[u][a]);
+                delta[u][a] += f;
+                delta[v][a] -= f;
+            }
+        }
+        let (mut mom, mut ke_after) = ([0.0f64; 3], 0.0f64);
+        for i in 0..n {
+            for a in 0..3 {
+                mom[a] += f64::from(delta[i][a]);
+                u_bricks[i][a] += delta[i][a];
+                ke_after += f64::from(u_bricks[i][a]) * f64::from(u_bricks[i][a]);
+            }
+        }
+        Some(kerf_oracle::GeodeSgsReport {
+            ke_before,
+            ke_after: (0.5 * ke_after) as f32,
+            momentum_drift: (mom[0] * mom[0] + mom[1] * mom[1] + mom[2] * mom[2]).sqrt() as f32,
+            max_shear_dt,
+            bkm_triggered: max_shear_dt > 0.8,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn geode_scratch_stats(&self) -> Option<(u64, u64)> {
         let guard = self
@@ -613,37 +831,4 @@ impl Gpu {
             .as_ref()
             .map(|s| (s.buffer_allocs, s.bind_group_builds))
     }
-}
-
-/// Deterministic CPU parity reference matching [`Gpu::run_geode_step`].
-pub fn run_geode_step_cpu(
-    capsule: &ModelCapsule,
-    input: &VariationalStepInput<'_>,
-    memory: &mut VariationalStepMemory,
-) -> Option<Vec<f32>> {
-    let slot = CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
-    let mut out = vec![0.0f32; input.q.len()];
-    slot.propose_delta_with_memory(input, memory, &mut out)
-        .ok()?;
-    Some(out)
-}
-
-/// Deterministic CPU parity reference matching [`Gpu::build_geode_spd_operator`].
-pub fn run_geode_spd_operator_cpu(
-    capsule: &ModelCapsule,
-    input: &VariationalStepInput<'_>,
-    memory: &mut VariationalStepMemory,
-) -> Option<GeodeLinearOperator> {
-    let slot = CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
-    slot.build_spd_operator_with_memory(input, memory).ok()
-}
-
-/// Deterministic CPU parity reference matching [`Gpu::build_geode_spd_operator_from_graph`].
-pub fn run_geode_spd_operator_from_graph_cpu(
-    capsule: &ModelCapsule,
-    graph: &GeodeSheafGraph,
-    g_phys: &[[f32; 3]],
-) -> Option<GeodeLinearOperator> {
-    let slot = CapsuleGeodeSlot::new(Arc::new(capsule.clone())).ok()?;
-    slot.build_spd_operator_from_graph(graph, g_phys).ok()
 }

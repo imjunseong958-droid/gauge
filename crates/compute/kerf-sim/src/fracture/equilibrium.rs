@@ -274,12 +274,11 @@ fn build_cluster_geode_graph(
             (stiff_ratio[li], stiff_ratio[m + li]) = (1.0, 1.0);
             rigid_pairs.push([li as u32, (m + li) as u32]);
             d_rigid6.push(std::array::from_fn(|k| {
-                let (r, c) = (k / 6, k % 6);
-                (0.5 * (diag[li][r][c] + diag[li][c][r])) as f32
+                (0.5 * (diag[li][k / 6][k % 6] + diag[li][k % 6][k / 6])) as f32
             }));
         }
     }
-    let mut edges = Vec::with_capacity(elems.len() * 2);
+    let mut edges = Vec::with_capacity(elems.len() * 4);
     for e in elems {
         let (la, lb, s) = if e.la < e.lb {
             (e.la, e.lb, 1.0f32)
@@ -294,17 +293,24 @@ fn build_cluster_geode_graph(
         let dir = e.frame[0].map(|v| s * v as f32);
         let k_lin = ((e.k_loc[0] + e.k_loc[1] + e.k_loc[2]) / 3.0).max(1e-6) as f32;
         let k_ang = ((e.k_loc[3] + e.k_loc[4] + e.k_loc[5]) / 3.0).max(1e-6) as f32;
-        for (off, k) in [(0, k_lin), (m, k_ang)] {
-            edges.push(GeodeSheafEdge {
-                src: (off + la) as u32,
-                dst: (off + lb) as u32,
-                stiffness: k,
-                rest_len: rl,
-                edge_dir: dir,
-                strain: 0.0,
-                edge_kind: GEODE_EDGE_COUPLING,
-                iso_ratio: 0.5,
-            });
+        for (src, dst, k) in [
+            (la, lb, k_lin),
+            (m + la, m + lb, k_ang),
+            (e.la, m + e.lb, (k_lin * len3(e.r_b) as f32)),
+            (e.lb, m + e.la, (k_lin * len3(e.r_a) as f32)),
+        ] {
+            if k > 1e-6 {
+                edges.push(GeodeSheafEdge {
+                    src: src as u32,
+                    dst: dst as u32,
+                    stiffness: k,
+                    rest_len: rl,
+                    edge_dir: dir,
+                    strain: 0.0,
+                    edge_kind: GEODE_EDGE_COUPLING,
+                    iso_ratio: 0.5,
+                });
+            }
         }
     }
     edges.sort_by_key(|e| (e.src, e.dst));

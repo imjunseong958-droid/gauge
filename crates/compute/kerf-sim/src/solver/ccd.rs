@@ -277,7 +277,81 @@ fn swept_toi_vs_static<S: SimScalar>(
     }
 }
 
-/// Execute Conservative-Advancement Rigid Body CCD right after symplectic prediction.
+/// Swept dynamic-dynamic Time-of-Impact `(toi, pair_thick)` in body `b`'s moving frame using
+/// relative displacement `p1_rel = p0_a + (disp_a - disp_b)`.
+fn swept_toi_dynamic_pair<S: SimScalar>(
+    a: &DynBody<'_, S>,
+    p0_a: [f64; 3],
+    disp_a: [f64; 3],
+    b: &DynBody<'_, S>,
+    p0_b: [f64; 3],
+    disp_b: [f64; 3],
+) -> Option<(f64, f64)> {
+    let rel_disp = sub(disp_a, disp_b);
+    let rel_len = norm(rel_disp);
+    let r_a = collider_min_extent(a.collider, 0);
+    let r_b = collider_min_extent(b.collider, 0);
+    if rel_len <= 0.4 * r_a.min(r_b) || !rel_len.is_finite() {
+        return None;
+    }
+    let p1_rel = add(p0_a, rel_disp);
+    match b.collider {
+        Collider::Box { half_extents } => {
+            let b_pose = Se3::new(b.rot.to_quat(), p0_b);
+            let b_inv = b_pose.inverse();
+            let lp0 = b_inv.apply_point(p0_a);
+            let lp1 = b_inv.apply_point(p1_rel);
+            let [bx, by, bz] = b_pose.rot.to_basis();
+            let inflated = [
+                half_extents[0] + body_support_radius(a, bx, 0),
+                half_extents[1] + body_support_radius(a, by, 0),
+                half_extents[2] + body_support_radius(a, bz, 0),
+            ];
+            let toi = segment_aabb_toi(lp0, lp1, inflated)?;
+            Some((toi, r_a.min(r_b)))
+        }
+        Collider::Sphere { radius } => {
+            let r_sum = *radius + body_support_radius(a, scale(rel_disp, 1.0 / rel_len), 0);
+            let m = sub(p0_a, p0_b);
+            let qa = dot(rel_disp, rel_disp);
+            let qb = dot(m, rel_disp);
+            let qc = dot(m, m) - r_sum * r_sum;
+            if qc <= 0.0 || qb >= 0.0 || qa <= 1e-18 {
+                return None;
+            }
+            let disc = qb * qb - qa * qc;
+            if disc < 0.0 {
+                return None;
+            }
+            let t = (-qb - disc.sqrt()) / qa;
+            (0.0..=1.0).contains(&t).then_some((t, r_a.min(*radius)))
+        }
+        Collider::ConvexHull {
+            bounding_radius, ..
+        } => {
+            let r_sum = *bounding_radius + r_a;
+            let m = sub(p0_a, p0_b);
+            let qa = dot(rel_disp, rel_disp);
+            let qb = dot(m, rel_disp);
+            let qc = dot(m, m) - r_sum * r_sum;
+            if qc <= 0.0 || qb >= 0.0 || qa <= 1e-18 {
+                return None;
+            }
+            let disc = qb * qb - qa * qc;
+            if disc < 0.0 {
+                return None;
+            }
+            let t = (-qb - disc.sqrt()) / qa;
+            (0.0..=1.0)
+                .contains(&t)
+                .then_some((t, r_a.min(*bounding_radius)))
+        }
+        _ => None,
+    }
+}
+
+/// Execute Conservative-Advancement Rigid Body CCD (dynamic-vs-static and fast dynamic-vs-dynamic)
+/// right after symplectic prediction.
 pub(super) fn apply_rigid_ccd<S: SimScalar>(
     bodies: &mut [DynBody<'_, S>],
     prev_trans: &[Vec3<S>],
@@ -285,6 +359,8 @@ pub(super) fn apply_rigid_ccd<S: SimScalar>(
     t_sub_flicks: i64,
 ) {
     let nb = bodies.len();
+    let mut t_clamps = vec![1.0f64; nb];
+
     for i in 0..nb {
         if !bodies[i].is_dynamic() || !bodies[i].is_active_at(t_sub_flicks) {
             continue;
@@ -311,10 +387,44 @@ pub(super) fn apply_rigid_ccd<S: SimScalar>(
         }
 
         if let Some((toi, obs_thick)) = min_hit {
-            // Advance slightly past exact grazing (`<= 25%` of obstacle half-thickness) so XPBD
-            // narrowphase immediately sees a clean front-face contact & applies exact restitution.
             let embed = (0.04 * r_min).min(0.25 * obs_thick).min(2e-3);
-            let t_clamp = (toi + embed / disp_len).min(1.0);
+            t_clamps[i] = t_clamps[i].min((toi + embed / disp_len).min(1.0));
+        }
+    }
+
+    // Dynamic-dynamic swept pair TOI clamping prevents fast projectiles from tunneling dynamic walls.
+    for i in 0..nb {
+        if !bodies[i].is_dynamic() || !bodies[i].is_active_at(t_sub_flicks) {
+            continue;
+        }
+        let p0_i = val3(prev_trans[i]);
+        let d_i = sub(val3(bodies[i].trans), p0_i);
+        let r_i = collider_min_extent(bodies[i].collider, 0);
+        for j in (i + 1)..nb {
+            if !bodies[j].is_dynamic() || !bodies[j].is_active_at(t_sub_flicks) {
+                continue;
+            }
+            let p0_j = val3(prev_trans[j]);
+            let d_j = sub(val3(bodies[j].trans), p0_j);
+            let r_j = collider_min_extent(bodies[j].collider, 0);
+            let rel_len = norm(sub(d_i, d_j));
+            if rel_len <= 0.4 * r_i.min(r_j) || !rel_len.is_finite() {
+                continue;
+            }
+            let hit = swept_toi_dynamic_pair(&bodies[i], p0_i, d_i, &bodies[j], p0_j, d_j)
+                .or_else(|| swept_toi_dynamic_pair(&bodies[j], p0_j, d_j, &bodies[i], p0_i, d_i));
+            if let Some((toi, thick)) = hit {
+                let embed = (0.04 * thick).min(2e-3);
+                let tc = (toi + embed / rel_len).min(1.0);
+                t_clamps[i] = t_clamps[i].min(tc);
+                t_clamps[j] = t_clamps[j].min(tc);
+            }
+        }
+    }
+
+    for i in 0..nb {
+        let t_clamp = t_clamps[i];
+        if t_clamp < 1.0 {
             let disp_s = sub(bodies[i].trans, prev_trans[i]);
             bodies[i].trans = add(prev_trans[i], scale_f64(disp_s, t_clamp));
             let dq = bodies[i].rot.mul(prev_rot[i].inverse());
@@ -578,6 +688,37 @@ mod tests {
         assert!(
             state.bodies[1].twist.v[0] < -100.0,
             "sphere should rebound off thin mesh, vx={}",
+            state.bodies[1].twist.v[0]
+        );
+    }
+
+    #[test]
+    fn rigid_ccd_prevents_high_speed_dynamic_dynamic_tunneling() {
+        let mut left = RigidBody::dynamic_sphere([-0.4, 0.0, 0.0], [180.0, 0.0, 0.0], 0.05, 1.0);
+        left.restitution = 0.85;
+        let mut right =
+            RigidBody::dynamic_box([0.4, 0.0, 0.0], [-180.0, 0.0, 0.0], [0.05, 0.4, 0.4], 1.0);
+        right.restitution = 0.85;
+        let spec = WorldSpec {
+            gravity: [0.0, 0.0, 0.0],
+            substeps: 4,
+            bodies: vec![left, right],
+            ..Default::default()
+        };
+        let mut state = spec.initial_state();
+        for _ in 0..8 {
+            step_world(&spec, &mut state);
+            assert!(
+                state.bodies[0].pose.trans[0] < state.bodies[1].pose.trans[0],
+                "fast dynamic sphere tunneled through dynamic box: x_left={}, x_right={}",
+                state.bodies[0].pose.trans[0],
+                state.bodies[1].pose.trans[0]
+            );
+        }
+        assert!(
+            state.bodies[0].twist.v[0] < 0.0 && state.bodies[1].twist.v[0] > 0.0,
+            "dynamic pair should exchange momentum and rebound: vx0={}, vx1={}",
+            state.bodies[0].twist.v[0],
             state.bodies[1].twist.v[0]
         );
     }

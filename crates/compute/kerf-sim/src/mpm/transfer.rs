@@ -397,8 +397,32 @@ pub(super) fn g2p_and_update_particles(
                 p.pos[k] = next_x;
             }
         }
-        update_particle_constitutive(p, material, new_c, dt);
+        update_particle_constitutive(p, p.effective_material(material), new_c, dt);
     });
+}
+
+/// Hencky logarithmic-strain Kirchhoff stress $\tau = U \operatorname{diag}(2\mu\epsilon + \lambda\operatorname{tr}\epsilon) U^\top$
+/// shared by Drucker–Prager [`super::MpmMaterial::Sand`] and Von Mises [`super::MpmMaterial::Metal`].
+#[inline]
+pub(super) fn hencky_kirchhoff_stress(
+    f: super::M3,
+    youngs_modulus: f64,
+    poisson_ratio: f64,
+) -> super::M3 {
+    let (mu, lambda) = super::lame_params(youngs_modulus, poisson_ratio);
+    let (u, s, _v) = super::svd33(f);
+    let eps = s.map(|sv| sv.max(1e-4).ln());
+    let tr = eps[0] + eps[1] + eps[2];
+    let diag = eps.map(|e| 2.0 * mu * e + lambda * tr);
+    let mut tau = super::ZERO3;
+    for r in 0..3 {
+        for c in 0..3 {
+            tau[r][c] = u[r][0] * diag[0] * u[c][0]
+                + u[r][1] * diag[1] * u[c][1]
+                + u[r][2] * diag[2] * u[c][2];
+        }
+    }
+    tau
 }
 
 #[inline]
@@ -442,5 +466,207 @@ fn update_particle_constitutive(
             p.f = super::reconstruct_svd(u, clamped, v);
             p.jp = (p.jp * ratio).clamp(0.1, 20.0);
         }
+        super::MpmMaterial::Sand {
+            youngs_modulus,
+            poisson_ratio,
+            friction_angle_deg,
+            cohesion,
+        } => {
+            // Klar et al. (SIGGRAPH 2016) Drucker–Prager cone projection in Hencky log-strain space.
+            let f_trial = super::mul33(super::add_id_scaled(new_c, dt), p.f);
+            let (u, s, v) = super::svd33(f_trial);
+            let (mu, lambda) = super::lame_params(youngs_modulus, poisson_ratio);
+            let e = s.map(|sv| sv.clamp(1e-4, 1e2).ln());
+            let tr = e[0] + e[1] + e[2];
+            let bulk3 = (3.0 * lambda + 2.0 * mu).max(1e-6);
+            let e_coh = cohesion.max(0.0) / bulk3;
+            let tr_eff = tr - e_coh;
+            let e_hat = e.map(|ek| ek - tr / 3.0);
+            let e_hat_norm =
+                (e_hat[0] * e_hat[0] + e_hat[1] * e_hat[1] + e_hat[2] * e_hat[2]).sqrt();
+            let sin_phi = friction_angle_deg.clamp(5.0, 60.0).to_radians().sin();
+            let alpha = (2.0_f64 / 3.0).sqrt() * (2.0 * sin_phi / (3.0 - sin_phi));
+            let e_proj = if tr_eff > 0.0 || e_hat_norm <= 1e-12 {
+                // Cone apex: release tension/excessive dilation back to cohesion tip.
+                [e_coh / 3.0; 3]
+            } else {
+                let dg = e_hat_norm + (bulk3 / (2.0 * mu).max(1e-6)) * alpha * tr_eff;
+                if dg <= 0.0 {
+                    e
+                } else {
+                    let scale = 1.0 - dg / e_hat_norm;
+                    [0, 1, 2].map(|k| tr / 3.0 + e_hat[k] * scale)
+                }
+            };
+            let s_proj = e_proj.map(|ek| ek.clamp(-3.0, 2.0).exp());
+            p.f = super::reconstruct_svd(u, s_proj, v);
+        }
+        super::MpmMaterial::Metal {
+            youngs_modulus,
+            poisson_ratio,
+            yield_stress,
+            hardening,
+        } => {
+            // Von Mises (J2) deviatoric return mapping with isotropic linear work hardening.
+            let f_trial = super::mul33(super::add_id_scaled(new_c, dt), p.f);
+            let (u, s, v) = super::svd33(f_trial);
+            let (mu, _) = super::lame_params(youngs_modulus, poisson_ratio);
+            let e = s.map(|sv| sv.clamp(1e-4, 1e2).ln());
+            let tr = e[0] + e[1] + e[2];
+            let e_hat = e.map(|ek| ek - tr / 3.0);
+            let e_hat_norm =
+                (e_hat[0] * e_hat[0] + e_hat[1] * e_hat[1] + e_hat[2] * e_hat[2]).sqrt();
+            let eq_p = (p.jp - 1.0).max(0.0);
+            let sy = yield_stress.max(1.0) + hardening.max(0.0) * eq_p;
+            let f_yield = 2.0 * mu * e_hat_norm - (2.0_f64 / 3.0).sqrt() * sy;
+            let e_proj = if f_yield > 0.0 && e_hat_norm > 1e-12 {
+                let dg = f_yield / (2.0 * mu + (2.0 / 3.0) * hardening.max(0.0)).max(1e-6);
+                let shrink = (1.0 - dg / e_hat_norm).max(0.0);
+                p.jp = (p.jp + (2.0_f64 / 3.0).sqrt() * dg).clamp(1.0, 20.0);
+                [0, 1, 2].map(|k| tr / 3.0 + e_hat[k] * shrink)
+            } else {
+                e
+            };
+            let s_proj = e_proj.map(|ek| ek.clamp(-3.0, 2.0).exp());
+            p.f = reconstruct_svd(u, s_proj, v);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn reconstruct_svd(u: super::M3, s: [f64; 3], v: super::M3) -> super::M3 {
+    let mut us = super::ZERO3;
+    for i in 0..3 {
+        for k in 0..3 {
+            us[i][k] = u[i][k] * s[k];
+        }
+    }
+    super::mul33_t(us, v)
+}
+
+/// Deterministic 3×3 rotation-convention SVD (`A = U * diag(S) * V^T`, `det(U) = det(V) = +1`)
+/// via cyclic Jacobi eigendecomposition of symmetric `A^T A` + orthonormal completion.
+pub(super) fn svd33(a: super::M3) -> (super::M3, [f64; 3], super::M3) {
+    let mut ata = super::mul33_ta(a, a);
+    let mut v = super::ID3;
+    for _ in 0..8 {
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            let apq = ata[p][q];
+            if apq.abs() < 1e-14 {
+                continue;
+            }
+            let tau = (ata[q][q] - ata[p][p]) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            let (app, aqq) = (ata[p][p], ata[q][q]);
+            ata[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+            ata[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+            (ata[p][q], ata[q][p]) = (0.0, 0.0);
+            let r = 3 - p - q;
+            let (arp, arq) = (ata[r][p], ata[r][q]);
+            ata[r][p] = c * arp - s * arq;
+            ata[p][r] = ata[r][p];
+            ata[r][q] = s * arp + c * arq;
+            ata[q][r] = ata[r][q];
+            for row in &mut v {
+                let (vp, vq) = (row[p], row[q]);
+                (row[p], row[q]) = (c * vp - s * vq, s * vp + c * vq);
+            }
+        }
+    }
+    let mut order = [0usize, 1, 2];
+    let evals = [ata[0][0], ata[1][1], ata[2][2]];
+    if evals[order[0]] < evals[order[1]] {
+        order.swap(0, 1);
+    }
+    if evals[order[1]] < evals[order[2]] {
+        order.swap(1, 2);
+    }
+    if evals[order[0]] < evals[order[1]] {
+        order.swap(0, 1);
+    }
+    let (mut v_sorted, mut s) = (super::ZERO3, [0.0; 3]);
+    for (col, &src) in order.iter().enumerate() {
+        s[col] = evals[src].max(0.0).sqrt();
+        for row in 0..3 {
+            v_sorted[row][col] = v[row][src];
+        }
+    }
+    if super::det33(v_sorted) < 0.0 {
+        for row in &mut v_sorted {
+            row[2] = -row[2];
+        }
+    }
+    let av = super::mul33(a, v_sorted);
+    let (mut u, mut col_ok) = (super::ID3, [false; 3]);
+    for col in 0..3 {
+        let len =
+            (av[0][col] * av[0][col] + av[1][col] * av[1][col] + av[2][col] * av[2][col]).sqrt();
+        if len > 1e-10 {
+            for row in 0..3 {
+                u[row][col] = av[row][col] / len;
+            }
+            s[col] = len;
+            col_ok[col] = true;
+        }
+    }
+    if !col_ok[0] {
+        u = super::ID3;
+    } else if !col_ok[1] {
+        let u0 = [u[0][0], u[1][0], u[2][0]];
+        let seed = if u0[0].abs() < 0.8 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let u1 = normalize3(cross3(u0, seed));
+        let u2 = cross3(u0, u1);
+        for r in 0..3 {
+            (u[r][1], u[r][2]) = (u1[r], u2[r]);
+        }
+    } else if !col_ok[2] {
+        let u0 = [u[0][0], u[1][0], u[2][0]];
+        let u1_raw = [u[0][1], u[1][1], u[2][1]];
+        let dot01 = u0[0] * u1_raw[0] + u0[1] * u1_raw[1] + u0[2] * u1_raw[2];
+        let u1 = normalize3([
+            u1_raw[0] - dot01 * u0[0],
+            u1_raw[1] - dot01 * u0[1],
+            u1_raw[2] - dot01 * u0[2],
+        ]);
+        let u2 = cross3(u0, u1);
+        for r in 0..3 {
+            (u[r][1], u[r][2]) = (u1[r], u2[r]);
+        }
+    }
+    if super::det33(u) < 0.0 {
+        for row in &mut u {
+            row[2] = -row[2];
+        }
+        s[2] = -s[2];
+    }
+    (u, s, v_sorted)
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3(a: [f64; 3]) -> [f64; 3] {
+    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+    if l > 1e-12 {
+        [a[0] / l, a[1] / l, a[2] / l]
+    } else {
+        [1.0, 0.0, 0.0]
     }
 }

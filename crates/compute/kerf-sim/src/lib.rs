@@ -34,6 +34,7 @@ pub mod sensors;
 pub mod solver;
 pub mod stl;
 pub mod surface;
+mod tet;
 pub mod variational;
 pub mod world;
 
@@ -62,8 +63,9 @@ pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, 
 pub use fluid::{
     apply_geode_sgs_mac_velocities, select_fluid_preconditioner, AdvectionScheme, FluidConfig,
     FluidEmitter, FluidGrid, FluidStabilityMetrics, FluidStepStats, GeodeCoarseBrickPreconditioner,
-    MgVcyclePreconditioner, MgpcgWorkspace, SparseVolumeGrid, TurbulenceModel, WavePacketSgsConfig,
-    WavePacketSgsSlot, EMPTY_BLOCK, VOLUME_BLOCK_DIM, VOLUME_BLOCK_VOXELS,
+    MgVcyclePreconditioner, MgpcgWorkspace, MultiphaseConfig, MultiphaseState, SparseVolumeGrid,
+    TurbulenceModel, WavePacketSgsConfig, WavePacketSgsSlot, EMPTY_BLOCK, VOLUME_BLOCK_DIM,
+    VOLUME_BLOCK_VOXELS,
 };
 pub use fracture::{
     broadphase_aabb_pairs, compute_convex_aabb, gjk_epa_convex, polyhedral_mass_properties,
@@ -73,8 +75,8 @@ pub use fracture::{
 pub use ipc::{
     build_surface_ipc_driver, build_surface_ipc_problem, ccd_edge_edge_ca, ccd_point_plane,
     ccd_point_sphere, ccd_point_triangle_ca, closest_point_on_triangle,
-    closest_points_segment_segment, ipc_barrier, step_surface_ipc, IpcConfig, IpcObstacle,
-    IpcSurfaceEnergy, PlanarDatConfig, PlanarDatFilter, PlanarDatReport,
+    closest_points_segment_segment, ipc_barrier, ipc_friction_mollifier, step_surface_ipc,
+    IpcConfig, IpcObstacle, IpcSurfaceEnergy, PlanarDatConfig, PlanarDatFilter, PlanarDatReport,
 };
 pub use mpm::{MpmConfig, MpmIntegrator, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;
@@ -97,6 +99,10 @@ pub use surface::{
     solve_surface_vbd, step_surface_variational, SurfaceElasticModel, SurfaceMeshSpec,
     SurfaceModalBasis, SurfacePin, SurfaceState, SurfaceVariationalEnergy, VbdConfig,
     VertexColoring, DEFAULT_COROTATIONAL_ITERATIONS, MIN_SURFACE_COMPLIANCE,
+};
+pub use tet::{
+    couple_tet_with_solids, step_tet_fem, step_tet_fem_with_oracle, TetMeshSpec, TetState,
+    TetVariationalEnergy,
 };
 pub use variational::{build_variational_problem, step_world_variational, WorldVariationalEnergy};
 pub use world::{

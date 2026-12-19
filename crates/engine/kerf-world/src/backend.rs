@@ -91,6 +91,29 @@ pub trait SimGpuBackend: Send + Sync {
         None
     }
 
+    /// Single-environment GPU MPM step with two-way analytic solid SDF coupling (`Sphere`/`Box`/`Capsule`).
+    fn step_mpm_coupled(
+        &self,
+        _solver: &mut MpmSolver,
+        _dt: f64,
+        _solids: &[kerf_sim::coupling::DynamicSolid],
+    ) -> Option<(Vec<kerf_sim::coupling::SolidReaction>, MpmStepStats)> {
+        None
+    }
+
+    /// Batched multi-environment GPU MPM step with per-environment two-way analytic solid SDF coupling.
+    fn step_mpm_batch_coupled(
+        &self,
+        _solvers: &mut [MpmSolver],
+        _dt: f64,
+        _per_env_solids: &[Vec<kerf_sim::coupling::DynamicSolid>],
+    ) -> Option<(
+        Vec<Vec<kerf_sim::coupling::SolidReaction>>,
+        Vec<MpmStepStats>,
+    )> {
+        None
+    }
+
     /// Offload 3D MAC Fluid pressure projection and sparse/MacCormack scalar advection onto GPU.
     fn step_fluid(
         &self,
@@ -151,6 +174,19 @@ pub trait SimGpuBackend: Send + Sync {
         _graph: &kerf_oracle::GeodeSheafGraph,
         _g_phys: &[[f32; 3]],
     ) -> Option<kerf_oracle::GeodeLinearOperator> {
+        None
+    }
+
+    /// Execute Track 6 GENERIC conservative SGS flux closure (`sgs_flux_head`) on the GPU.
+    fn apply_geode_sgs_flux(
+        &self,
+        _capsule: &kerf_oracle::ModelCapsule,
+        _budget: &kerf_oracle::ComputeBudget,
+        _u_bricks: &mut [[f32; 3]],
+        _edges: &[(u32, u32, [f32; 3], f32)],
+        _dt: f32,
+        _voxel_size: f32,
+    ) -> Option<kerf_oracle::GeodeSgsReport> {
         None
     }
 
@@ -400,6 +436,20 @@ impl kerf_oracle::VariationalStepSlot for GpuAcceleratedGeodeSlot {
         dt: f32,
         voxel_size: f32,
     ) -> Option<kerf_oracle::GeodeSgsReport> {
+        if edges.len() >= GEODE_GPU_MIN_NODES
+            && let Some(backend) = sim_gpu_backend()
+            && backend.has_gpu()
+            && let Some(rep) = backend.apply_geode_sgs_flux(
+                &self.capsule,
+                &self.budget,
+                u_bricks,
+                edges,
+                dt,
+                voxel_size,
+            )
+        {
+            return Some(rep);
+        }
         self.cpu_fallback
             .apply_sgs_flux(u_bricks, edges, dt, voxel_size)
     }

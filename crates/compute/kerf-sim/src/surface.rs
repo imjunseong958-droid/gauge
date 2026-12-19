@@ -60,8 +60,8 @@ pub struct SurfacePin {
 /// Local/global iterations a [`SurfaceElasticModel::Corotational`] step runs unless told otherwise.
 pub const DEFAULT_COROTATIONAL_ITERATIONS: u32 = 2;
 
-/// How [`solve_surface_step_pcg`] measures stretch and bending against the rest shape.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How surface elasticity measures stretch and bending against the rest shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum SurfaceElasticModel {
     /// Quadratic in the displacement from the rest pose. Exact for small motion, and it resists
     /// rigid rotation as if it were strain.
@@ -71,6 +71,10 @@ pub enum SurfaceElasticModel {
     /// Laplacian vector with its rest length, so a rigid motion of the whole surface stores no
     /// energy. `iterations` local/global rounds run per tick, and `0` counts as `1`.
     Corotational { iterations: u32 },
+    /// Exact $SO(3)$-invariant 2D Stable Neo-Hookean triangular membrane
+    /// ($\frac{\mu}{2}(I_C - 2) - \mu(J - 1) + \frac{\lambda}{2}(J - 1)^2$) plus Grinspun
+    /// discrete dihedral hinge bending.
+    StableNeoHookean { poisson_ratio: f64 },
 }
 
 impl SurfaceElasticModel {
@@ -78,6 +82,9 @@ impl SurfaceElasticModel {
     pub const COROTATIONAL: Self = Self::Corotational {
         iterations: DEFAULT_COROTATIONAL_ITERATIONS,
     };
+
+    /// 2D Stable Neo-Hookean membrane + discrete hinge bending with standard cloth $\nu = 0.3$.
+    pub const STABLE_NEO_HOOKEAN: Self = Self::StableNeoHookean { poisson_ratio: 0.3 };
 }
 
 /// Specification of a DEC variational soft-surface mesh.
@@ -286,6 +293,8 @@ impl SurfaceMeshSpec {
 #[derive(Clone, Debug)]
 pub struct SurfaceVariationalEnergy {
     operator: CotangentOperator,
+    corot: CorotRest,
+    elastic: SurfaceElasticModel,
     rest_positions: Vec<[f64; 3]>,
     q_tilde: Vec<f64>,
     mass: Vec<f64>,
@@ -318,16 +327,33 @@ fn diag_bilaplacian_raw(op: &CotangentOperator) -> Vec<f64> {
 }
 
 impl SurfaceVariationalEnergy {
-    /// Exact diagonal of the energy Hessian $\nabla^2 E(x)$ for Jacobi preconditioning (identical
-    /// across all three axes of each vertex; `0.0` on pinned or isolated vertices).
+    /// Positive SPD diagonal of the energy Hessian $\nabla^2 E(x)$ for Jacobi/GEODE preconditioning
+    /// (`0.0` on pinned or isolated vertices).
     pub fn diagonal_hessian(&self) -> Vec<f64> {
         let n = self.rest_positions.len();
-        let diag_l = self.operator.diag_positive();
-        let diag_q = if self.bending_stiffness > 0.0 {
-            diag_bilaplacian_raw(&self.operator)
-        } else {
-            vec![0.0; n]
-        };
+        let mut elastic_diag = vec![0.0f64; n];
+        match self.elastic {
+            SurfaceElasticModel::Linearized | SurfaceElasticModel::Corotational { .. } => {
+                let diag_l = self.operator.diag_positive();
+                let diag_q = if self.bending_stiffness > 0.0 {
+                    diag_bilaplacian_raw(&self.operator)
+                } else {
+                    vec![0.0; n]
+                };
+                for i in 0..n {
+                    elastic_diag[i] =
+                        self.stretch_stiffness * diag_l[i] + self.bending_stiffness * diag_q[i];
+                }
+            }
+            SurfaceElasticModel::StableNeoHookean { poisson_ratio } => {
+                self.corot.stable_neohookean_diag(
+                    self.stretch_stiffness,
+                    self.bending_stiffness,
+                    poisson_ratio,
+                    &mut elastic_diag,
+                );
+            }
+        }
         let mut pin_diag = vec![0.0f64; n];
         for pin in &self.pins {
             if pin.vertex < n && self.free[pin.vertex] {
@@ -339,10 +365,7 @@ impl SurfaceVariationalEnergy {
             if !self.free[i] {
                 continue;
             }
-            let h_ii = self.mass[i] * self.inv_h2
-                + self.stretch_stiffness * diag_l[i]
-                + self.bending_stiffness * diag_q[i]
-                + pin_diag[i];
+            let h_ii = self.mass[i] * self.inv_h2 + elastic_diag[i] + pin_diag[i];
             let base = i * 3;
             out[base] = h_ii;
             out[base + 1] = h_ii;
@@ -351,8 +374,7 @@ impl SurfaceVariationalEnergy {
         out
     }
 
-    /// Evaluate the elastic potential alone (membrane stretch + continuum bi-Laplacian bending)
-    /// at positions `positions`.
+    /// Evaluate the elastic potential alone (according to `self.elastic`) at `positions`.
     pub fn elastic_energy(&self, positions: &[[f64; 3]]) -> Result<f64, DecError> {
         let n = self.rest_positions.len();
         if positions.len() != n {
@@ -370,31 +392,58 @@ impl SurfaceVariationalEnergy {
         if self.stretch_stiffness == 0.0 && self.bending_stiffness == 0.0 {
             return Ok(0.0);
         }
-        let mut dx = vec![0.0f64; n];
-        let mut l_dx = if self.bending_stiffness > 0.0 {
-            vec![0.0f64; n]
-        } else {
-            Vec::new()
-        };
-        let inv_m = self.operator.inv_mass();
-        let mut total = 0.0f64;
-        for axis in 0..3 {
-            for i in 0..n {
-                dx[i] = positions[i][axis] - self.rest_positions[i][axis];
-            }
-            if self.stretch_stiffness > 0.0 {
-                // Use difference-form Dirichlet energy for guaranteed non-negativity.
-                total += self.stretch_stiffness * self.operator.dirichlet_energy_positive(&dx)?;
-            }
-            if self.bending_stiffness > 0.0 {
-                self.operator.apply_positive(&dx, &mut l_dx)?;
-                let mut eb = 0.0f64;
-                for i in 0..n {
-                    eb += 0.5 * l_dx[i] * (l_dx[i] * inv_m[i]);
+        let total = match self.elastic {
+            SurfaceElasticModel::Linearized => {
+                let mut dx = vec![0.0f64; n];
+                let mut l_dx = if self.bending_stiffness > 0.0 {
+                    vec![0.0f64; n]
+                } else {
+                    Vec::new()
+                };
+                let inv_m = self.operator.inv_mass();
+                let mut sum = 0.0f64;
+                for axis in 0..3 {
+                    for i in 0..n {
+                        dx[i] = positions[i][axis] - self.rest_positions[i][axis];
+                    }
+                    if self.stretch_stiffness > 0.0 {
+                        sum += self.stretch_stiffness
+                            * self.operator.dirichlet_energy_positive(&dx)?;
+                    }
+                    if self.bending_stiffness > 0.0 {
+                        self.operator.apply_positive(&dx, &mut l_dx)?;
+                        let mut eb = 0.0f64;
+                        for i in 0..n {
+                            eb += 0.5 * l_dx[i] * (l_dx[i] * inv_m[i]);
+                        }
+                        sum += self.bending_stiffness * eb;
+                    }
                 }
-                total += self.bending_stiffness * eb;
+                sum
             }
-        }
+            SurfaceElasticModel::Corotational { .. } => {
+                let q: Vec<f64> = positions.iter().flatten().copied().collect();
+                self.corot
+                    .elastic(
+                        &self.operator,
+                        self.stretch_stiffness,
+                        self.bending_stiffness,
+                        &q,
+                    )?
+                    .energy
+            }
+            SurfaceElasticModel::StableNeoHookean { poisson_ratio } => {
+                let q: Vec<f64> = positions.iter().flatten().copied().collect();
+                self.corot
+                    .stable_neohookean(
+                        self.stretch_stiffness,
+                        self.bending_stiffness,
+                        poisson_ratio,
+                        &q,
+                    )
+                    .energy
+            }
+        };
         if !total.is_finite() {
             return Err(DecError::InvalidSolverInput {
                 reason: "elastic energy overflowed finite f64",
@@ -472,56 +521,85 @@ impl VariationalEnergy for SurfaceVariationalEnergy {
             }
         }
 
-        // 2. DEC membrane stretch (`L_+`) and continuum bi-Laplacian bending (`L_+ M^-1 L_+`),
-        //    reusing `l_dx = L_+ dx` across stretch gradient, bending energy, and bending gradient
-        //    (3 CSR passes per axis instead of 5).
         if self.stretch_stiffness > 0.0 || self.bending_stiffness > 0.0 {
-            let mut dx = vec![0.0f64; n];
-            let mut l_dx = vec![0.0f64; n];
-            let mut m_inv_ldx = if self.bending_stiffness > 0.0 {
-                vec![0.0f64; n]
-            } else {
-                Vec::new()
-            };
-            let mut q_dx = if self.bending_stiffness > 0.0 {
-                vec![0.0f64; n]
-            } else {
-                Vec::new()
-            };
-            let inv_m = self.operator.inv_mass();
-
-            for axis in 0..3 {
-                for i in 0..n {
-                    dx[i] = q[i * 3 + axis] - self.rest_positions[i][axis];
-                }
-                if self.operator.apply_positive(&dx, &mut l_dx).is_err() {
-                    return reject();
-                }
-                if self.stretch_stiffness > 0.0 {
-                    let Ok(es) = self.operator.dirichlet_energy_positive(&dx) else {
-                        return reject();
+            match self.elastic {
+                SurfaceElasticModel::Linearized => {
+                    let (mut dx, mut l_dx) = (vec![0.0f64; n], vec![0.0f64; n]);
+                    let has_b = self.bending_stiffness > 0.0;
+                    let (mut m_inv_ldx, mut q_dx) = if has_b {
+                        (vec![0.0; n], vec![0.0; n])
+                    } else {
+                        (Vec::new(), Vec::new())
                     };
-                    energy += self.stretch_stiffness * es;
-                    for i in 0..n {
-                        if self.free[i] {
-                            grad[i * 3 + axis] += self.stretch_stiffness * l_dx[i];
+                    let inv_m = self.operator.inv_mass();
+                    for axis in 0..3 {
+                        for i in 0..n {
+                            dx[i] = q[i * 3 + axis] - self.rest_positions[i][axis];
+                        }
+                        if self.operator.apply_positive(&dx, &mut l_dx).is_err() {
+                            return reject();
+                        }
+                        if self.stretch_stiffness > 0.0 {
+                            let Ok(es) = self.operator.dirichlet_energy_positive(&dx) else {
+                                return reject();
+                            };
+                            energy += self.stretch_stiffness * es;
+                            for i in 0..n {
+                                if self.free[i] {
+                                    grad[i * 3 + axis] += self.stretch_stiffness * l_dx[i];
+                                }
+                            }
+                        }
+                        if has_b {
+                            let mut eb = 0.0f64;
+                            for i in 0..n {
+                                let s = l_dx[i] * inv_m[i];
+                                eb += 0.5 * l_dx[i] * s;
+                                m_inv_ldx[i] = s;
+                            }
+                            if self.operator.apply_positive(&m_inv_ldx, &mut q_dx).is_err() {
+                                return reject();
+                            }
+                            energy += self.bending_stiffness * eb;
+                            for i in 0..n {
+                                if self.free[i] {
+                                    grad[i * 3 + axis] += self.bending_stiffness * q_dx[i];
+                                }
+                            }
                         }
                     }
                 }
-                if self.bending_stiffness > 0.0 {
-                    let mut eb = 0.0f64;
-                    for i in 0..n {
-                        let s = l_dx[i] * inv_m[i];
-                        eb += 0.5 * l_dx[i] * s;
-                        m_inv_ldx[i] = s;
-                    }
-                    if self.operator.apply_positive(&m_inv_ldx, &mut q_dx).is_err() {
-                        return reject();
-                    }
-                    energy += self.bending_stiffness * eb;
-                    for i in 0..n {
-                        if self.free[i] {
-                            grad[i * 3 + axis] += self.bending_stiffness * q_dx[i];
+                SurfaceElasticModel::Corotational { .. }
+                | SurfaceElasticModel::StableNeoHookean { .. } => {
+                    let el = match self.elastic {
+                        SurfaceElasticModel::Corotational { .. } => {
+                            let Ok(el) = self.corot.elastic(
+                                &self.operator,
+                                self.stretch_stiffness,
+                                self.bending_stiffness,
+                                q,
+                            ) else {
+                                return reject();
+                            };
+                            el
+                        }
+                        SurfaceElasticModel::StableNeoHookean { poisson_ratio } => {
+                            self.corot.stable_neohookean(
+                                self.stretch_stiffness,
+                                self.bending_stiffness,
+                                poisson_ratio,
+                                q,
+                            )
+                        }
+                        SurfaceElasticModel::Linearized => return reject(),
+                    };
+                    energy += el.energy;
+                    for (i, &is_free) in self.free.iter().enumerate().take(n) {
+                        if is_free {
+                            let b = i * 3;
+                            for k in 0..3 {
+                                grad[b + k] += el.grad[b + k];
+                            }
                         }
                     }
                 }
@@ -533,8 +611,10 @@ impl VariationalEnergy for SurfaceVariationalEnergy {
             if pin.vertex >= n || !self.free[pin.vertex] {
                 continue;
             }
-            let k = 1.0 / pin.compliance.max(MIN_SURFACE_COMPLIANCE);
-            let base = pin.vertex * 3;
+            let (k, base) = (
+                1.0 / pin.compliance.max(MIN_SURFACE_COMPLIANCE),
+                pin.vertex * 3,
+            );
             for axis in 0..3 {
                 let diff = q[base + axis] - pin.target[axis];
                 energy += 0.5 * k * diff * diff;
@@ -666,6 +746,8 @@ pub fn build_surface_variational_problem(
     );
     let energy = SurfaceVariationalEnergy {
         operator: spec.operator.clone(),
+        corot: spec.corot.clone(),
+        elastic: spec.elastic,
         rest_positions: spec.rest_positions.clone(),
         q_tilde,
         mass,
@@ -771,67 +853,6 @@ fn scaled_l2_norm(v: &[f64]) -> f64 {
     let inv = 1.0 / scale;
     let sum_sq: f64 = v.iter().map(|&x| (x * inv).powi(2)).sum();
     scale * sum_sq.sqrt()
-}
-
-/// The incremental potential of [`SurfaceElasticModel::Corotational`] at `q` and its gradient:
-/// the inertial and soft-pin terms of [`SurfaceVariationalEnergy`] with the co-rotational stretch
-/// and bending in place of the linearized ones. Fixed vertices have zero gradient.
-fn corot_evaluate(
-    corot: &CorotRest,
-    energy: &SurfaceVariationalEnergy,
-    q: &[f64],
-) -> EnergyEvaluation {
-    let n = energy.rest_positions.len();
-    let d = n * 3;
-    let reject = || EnergyEvaluation {
-        energy: f64::INFINITY,
-        residual_grad: vec![0.0; d],
-    };
-    if q.len() != d || !q.iter().all(|v| v.is_finite()) {
-        return reject();
-    }
-    let Ok(elastic) = corot.elastic(
-        &energy.operator,
-        energy.stretch_stiffness,
-        energy.bending_stiffness,
-        q,
-    ) else {
-        return reject();
-    };
-    let mut total = elastic.energy;
-    let mut grad = elastic.grad;
-    for i in 0..n {
-        let base = i * 3;
-        if !energy.free[i] {
-            grad[base..base + 3].fill(0.0);
-            continue;
-        }
-        let coeff = energy.mass[i] * energy.inv_h2;
-        for axis in 0..3 {
-            let diff = q[base + axis] - energy.q_tilde[base + axis];
-            total += 0.5 * coeff * diff * diff;
-            grad[base + axis] += coeff * diff;
-        }
-    }
-    for pin in &energy.pins {
-        if pin.vertex >= n || !energy.free[pin.vertex] {
-            continue;
-        }
-        let k = 1.0 / pin.compliance.max(MIN_SURFACE_COMPLIANCE);
-        let base = pin.vertex * 3;
-        for axis in 0..3 {
-            let diff = q[base + axis] - pin.target[axis];
-            total += 0.5 * k * diff * diff;
-            grad[base + axis] += k * diff;
-        }
-    }
-    if !total.is_finite() || !grad.iter().all(|g| g.is_finite()) {
-        return reject();
-    }
-    EnergyEvaluation {
-        energy: total,
-        residual_grad: grad,
-    }
 }
 
 /// Work vectors of [`pcg_axis`], one entry per vertex.
@@ -1010,11 +1031,19 @@ pub fn solve_surface_step_pcg(
     let rounds = match spec.elastic {
         SurfaceElasticModel::Linearized => None,
         SurfaceElasticModel::Corotational { iterations } => Some(iterations.max(1)),
+        SurfaceElasticModel::StableNeoHookean { .. } => {
+            let opt = kerf_oracle::LbfgsPhysicsOptimizer::default();
+            let cfg = OptimizeConfig {
+                max_iters: max_iters.max(1),
+                grad_tol,
+                require_monotone_descent: true,
+            };
+            let outcome = opt.minimize(&var_state, &energy, &cfg, &OracleContext::default())?;
+            commit_surface_step(spec, state, &energy.free, &outcome.q, dt)?;
+            return Ok(outcome);
+        }
     };
-    let eval0 = match rounds {
-        None => energy.evaluate(&var_state.q),
-        Some(_) => corot_evaluate(&spec.corot, &energy, &var_state.q),
-    };
+    let eval0 = energy.evaluate(&var_state.q);
     if !eval0.energy.is_finite() {
         return Err(OracleError::InvalidInput(
             "initial surface variational energy is non-finite".to_owned(),
@@ -1114,7 +1143,7 @@ pub fn solve_surface_step_pcg(
                     }
                 }
             }
-            let eval_next = corot_evaluate(&spec.corot, &energy, &q_sol);
+            let eval_next = energy.evaluate(&q_sol);
             if !(eval_next.energy.is_finite() && eval_next.energy <= eval_cur.energy) {
                 break;
             }
@@ -1748,59 +1777,7 @@ fn solve_shifted_laplacian_pcg(
     x
 }
 
-/// Cyclic Jacobi eigendecomposition of a small symmetric $m\times m$ matrix `a`, returning
-/// `(eigenvalues, eigenvectors_columns)`.
-fn jacobi_sym_eig(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut v = vec![0.0f64; m * m];
-    for i in 0..m {
-        v[i * m + i] = 1.0;
-    }
-    for _ in 0..40 {
-        let mut max_off = 0.0f64;
-        for p in 0..m {
-            for q in (p + 1)..m {
-                let apq = a[p * m + q];
-                max_off = max_off.max(apq.abs());
-                if apq.abs() <= 1e-14 {
-                    continue;
-                }
-                let app = a[p * m + p];
-                let aqq = a[q * m + q];
-                let tau = (aqq - app) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                a[p * m + p] = app - t * apq;
-                a[q * m + q] = aqq + t * apq;
-                a[p * m + q] = 0.0;
-                a[q * m + p] = 0.0;
-                for r in 0..m {
-                    if r != p && r != q {
-                        let arp = a[r * m + p];
-                        let arq = a[r * m + q];
-                        a[r * m + p] = c * arp - s * arq;
-                        a[p * m + r] = a[r * m + p];
-                        a[r * m + q] = s * arp + c * arq;
-                        a[q * m + r] = a[r * m + q];
-                    }
-                    let vrp = v[r * m + p];
-                    let vrq = v[r * m + q];
-                    v[r * m + p] = c * vrp - s * vrq;
-                    v[r * m + q] = s * vrp + c * vrq;
-                }
-            }
-        }
-        if max_off <= 1e-13 {
-            break;
-        }
-    }
-    let evals = (0..m).map(|i| a[i * m + i]).collect();
-    (evals, v)
-}
+use crate::corot::jacobi_sym_eig;
 
 impl SurfaceMeshSpec {
     /// Extract the lowest `num_modes` non-trivial physical acoustic eigenmodes of this mesh's DEC
@@ -2708,6 +2685,57 @@ mod tests {
         assert!(
             corner_gains.is_empty(),
             "pinned boundary vertex has zero modal excitation"
+        );
+    }
+
+    #[test]
+    fn stable_neohookean_cloth_is_so3_invariant_and_matches_fd_gradient() {
+        let (pos, tris) = grid_mesh(3, 3, 1.0);
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.stretch_stiffness = 40.0;
+        spec.bending_stiffness = 2.5;
+        spec.elastic = SurfaceElasticModel::STABLE_NEO_HOOKEAN;
+
+        // 1. Exact SO(3) rigid-rotation invariance (zero energy & zero gradient under pure rotation).
+        let rot = kerf_geom::lie::Quat::from_axis_angle([0.3, 0.8, -0.5], 1.15);
+        let rot_pos: Vec<[f64; 3]> = spec
+            .rest_positions()
+            .iter()
+            .map(|&p| rot.rotate_vec(p))
+            .collect();
+        let (_, energy_rest) =
+            build_surface_variational_problem(&spec, &spec.initial_state(), spec.dt_seconds())
+                .unwrap();
+        let e_rot = energy_rest.elastic_energy(&rot_pos).unwrap();
+        assert!(
+            e_rot.abs() < 1e-10,
+            "StableNeoHookean + hinge bending must be SO(3) invariant, got e={e_rot}"
+        );
+
+        // 2. Central finite-difference gradient parity on a stretched + folded configuration.
+        let mut state = spec.initial_state();
+        for (i, p) in state.positions.iter_mut().enumerate() {
+            p[0] *= 1.15;
+            p[1] += 0.12 * ((i as f64) * 0.9).sin();
+            p[2] *= 0.92;
+        }
+        let (var_state, energy) =
+            build_surface_variational_problem(&spec, &state, spec.dt_seconds()).unwrap();
+        let base = energy.evaluate(&var_state.q);
+        let eps = 1e-6;
+        let mut max_rel = 0.0f64;
+        for dof in 0..var_state.q.len() {
+            let mut qp = var_state.q.clone();
+            let mut qm = var_state.q.clone();
+            qp[dof] += eps;
+            qm[dof] -= eps;
+            let fd = (energy.evaluate(&qp).energy - energy.evaluate(&qm).energy) / (2.0 * eps);
+            let rel = (base.residual_grad[dof] - fd).abs() / fd.abs().max(1.0);
+            max_rel = max_rel.max(rel);
+        }
+        assert!(
+            max_rel < 1e-4,
+            "StableNeoHookean FD gradient mismatch: max_rel={max_rel}"
         );
     }
 }

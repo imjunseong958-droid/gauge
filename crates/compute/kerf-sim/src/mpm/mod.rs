@@ -28,7 +28,7 @@ pub use implicit_flip::MpmIntegrator;
 use kerf_geom::geo::{GeoError, GeoTable};
 use kerf_geom::vdb::{SparseSdf, SparseVolume};
 use rayon::prelude::*;
-use transfer::{Bands, Stencil, PER_THREAD};
+use transfer::{reconstruct_svd, svd33, Bands, Stencil, PER_THREAD};
 
 type M3 = [[f64; 3]; 3];
 
@@ -66,6 +66,26 @@ pub enum MpmMaterial {
         /// Critical stretch $\theta_s \in (0, 0.2)$ (upper singular-value clamp $1 + \theta_s$).
         critical_stretch: f64,
         /// Exponential hardening coefficient $\xi \ge 0$.
+        hardening: f64,
+    },
+    /// Granular sand / soil (Klar et al., SIGGRAPH 2016) using Hencky log-strain Drucker–Prager
+    /// yield-cone return mapping with friction angle and optional cohesion.
+    Sand {
+        youngs_modulus: f64,
+        poisson_ratio: f64,
+        /// Internal friction angle $\phi$ in degrees (typically `25.0..=45.0`).
+        friction_angle_deg: f64,
+        /// Cohesion tensile strength $c \ge 0$ (Pa; `0.0` = dry cohesionless sand).
+        cohesion: f64,
+    },
+    /// Ductile elasto-plastic metal using Hencky log-strain Von Mises ($J_2$) deviatoric return
+    /// mapping with isotropic linear work hardening.
+    Metal {
+        youngs_modulus: f64,
+        poisson_ratio: f64,
+        /// Initial uniaxial yield stress $\sigma_y > 0$ (Pa).
+        yield_stress: f64,
+        /// Isotropic linear hardening modulus $H \ge 0$ (Pa).
         hardening: f64,
     },
 }
@@ -139,12 +159,21 @@ pub struct MpmParticle {
     pub c: M3,
     /// Elastic deformation gradient $F_p$.
     pub f: M3,
-    /// Determinant / plastic volume ratio $J_p$ (for Liquid: $\det F$; for Snow: $\det F_{\text{plastic}}$).
+    /// Determinant / plastic scalar state (`Liquid`: $\det F$; `Snow`: $\det F_p$; `Metal`: $1 + \bar\varepsilon_p$).
     pub jp: f64,
     /// Particle mass $m_p > 0$.
     pub mass: f64,
     /// Rest volume $V_p^0 > 0$.
     pub vol0: f64,
+    /// Optional per-particle constitutive model overriding `MpmConfig::material` for multi-material scenes.
+    pub material_override: Option<MpmMaterial>,
+}
+
+impl MpmParticle {
+    #[inline]
+    pub fn effective_material(&self, default: MpmMaterial) -> MpmMaterial {
+        self.material_override.unwrap_or(default)
+    }
 }
 
 /// Per-step diagnostic metrics returned by [`MpmSolver::step`].
@@ -249,6 +278,18 @@ impl MpmSolver {
         mass: f64,
         vol0: f64,
     ) -> Result<(), GeoError> {
+        self.add_particle_with_material(pos, vel, mass, vol0, None)
+    }
+
+    /// Push a single material point with an optional per-particle constitutive material override.
+    pub fn add_particle_with_material(
+        &mut self,
+        pos: [f64; 3],
+        vel: [f64; 3],
+        mass: f64,
+        vol0: f64,
+        material_override: Option<MpmMaterial>,
+    ) -> Result<(), GeoError> {
         if !pos.iter().all(|v| v.is_finite())
             || !vel.iter().all(|v| v.is_finite())
             || !mass.is_finite()
@@ -270,6 +311,7 @@ impl MpmSolver {
             jp: 1.0,
             mass,
             vol0,
+            material_override,
         });
         Ok(())
     }
@@ -282,6 +324,19 @@ impl MpmSolver {
         particle_spacing: f64,
         density: f64,
         initial_velocity: [f64; 3],
+    ) -> Result<usize, GeoError> {
+        self.seed_from_geo_with_material(geo, particle_spacing, density, initial_velocity, None)
+    }
+
+    /// Seed material points filling `geo` with an optional per-particle constitutive override for
+    /// unified multi-material MPM (e.g., sand, metal, snow, and liquid sharing one grid).
+    pub fn seed_from_geo_with_material(
+        &mut self,
+        geo: &GeoTable,
+        particle_spacing: f64,
+        density: f64,
+        initial_velocity: [f64; 3],
+        material_override: Option<MpmMaterial>,
     ) -> Result<usize, GeoError> {
         if !particle_spacing.is_finite() || particle_spacing <= 0.0 {
             return Err(GeoError::InvalidParameter {
@@ -357,6 +412,7 @@ impl MpmSolver {
                             jp: 1.0,
                             mass,
                             vol0,
+                            material_override,
                         });
                     }
                 }
@@ -482,11 +538,19 @@ impl MpmSolver {
             .particles
             .first()
             .map_or(1000.0, |p| (p.mass / p.vol0).max(1.0));
-        let modulus = match self.config.material {
+        let mat_modulus = |m: MpmMaterial| match m {
             MpmMaterial::Liquid { bulk_modulus, .. } => bulk_modulus.abs().max(1.0),
             MpmMaterial::NeoHookean { youngs_modulus, .. }
-            | MpmMaterial::Snow { youngs_modulus, .. } => youngs_modulus.abs().max(1.0),
+            | MpmMaterial::Snow { youngs_modulus, .. }
+            | MpmMaterial::Sand { youngs_modulus, .. }
+            | MpmMaterial::Metal { youngs_modulus, .. } => youngs_modulus.abs().max(1.0),
         };
+        let mut modulus = mat_modulus(self.config.material);
+        for p in &self.particles {
+            if let Some(m) = p.material_override {
+                modulus = modulus.max(mat_modulus(m));
+            }
+        }
         (modulus / avg_rho).sqrt().max(1.0)
     }
 
@@ -530,7 +594,7 @@ impl MpmSolver {
             .par_iter()
             .with_min_len(PER_THREAD)
             .map(|p| {
-                let tau = kirchhoff_stress(p, material);
+                let tau = kirchhoff_stress(p, p.effective_material(material));
                 let stress_scale = -dt * p.vol0 * d_inv;
                 [0, 1, 2].map(|r| [0, 1, 2].map(|c| stress_scale * tau[r][c] + p.mass * p.c[r][c]))
             })
@@ -854,6 +918,16 @@ fn kirchhoff_stress(p: &MpmParticle, material: MpmMaterial) -> M3 {
             }
             tau
         }
+        MpmMaterial::Sand {
+            youngs_modulus,
+            poisson_ratio,
+            ..
+        }
+        | MpmMaterial::Metal {
+            youngs_modulus,
+            poisson_ratio,
+            ..
+        } => transfer::hencky_kirchhoff_stress(p.f, youngs_modulus, poisson_ratio),
     }
 }
 
@@ -929,165 +1003,6 @@ fn det33(m: M3) -> f64 {
     m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
         - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-}
-
-#[inline]
-fn reconstruct_svd(u: M3, s: [f64; 3], v: M3) -> M3 {
-    let mut us = ZERO3;
-    for i in 0..3 {
-        for k in 0..3 {
-            us[i][k] = u[i][k] * s[k];
-        }
-    }
-    mul33_t(us, v)
-}
-
-/// Deterministic 3×3 rotation-convention SVD (`A = U * diag(S) * V^T`, `det(U) = det(V) = +1`)
-/// via cyclic Jacobi eigendecomposition of symmetric `A^T A` + orthonormal completion.
-fn svd33(a: M3) -> (M3, [f64; 3], M3) {
-    let mut ata = mul33_ta(a, a);
-    let mut v = ID3;
-
-    // 8 sweeps of cyclic Jacobi diagonalization of 3×3 symmetric A^T A (converges to ~1e-15).
-    for _ in 0..8 {
-        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
-            let apq = ata[p][q];
-            if apq.abs() < 1e-14 {
-                continue;
-            }
-            let tau = (ata[q][q] - ata[p][p]) / (2.0 * apq);
-            let t = if tau >= 0.0 {
-                1.0 / (tau + (1.0 + tau * tau).sqrt())
-            } else {
-                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-            };
-            let c = 1.0 / (1.0 + t * t).sqrt();
-            let s = t * c;
-
-            let app = ata[p][p];
-            let aqq = ata[q][q];
-            ata[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
-            ata[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
-            ata[p][q] = 0.0;
-            ata[q][p] = 0.0;
-            let r = 3 - p - q;
-            let arp = ata[r][p];
-            let arq = ata[r][q];
-            ata[r][p] = c * arp - s * arq;
-            ata[p][r] = ata[r][p];
-            ata[r][q] = s * arp + c * arq;
-            ata[q][r] = ata[r][q];
-
-            for row in &mut v {
-                let vp = row[p];
-                let vq = row[q];
-                row[p] = c * vp - s * vq;
-                row[q] = s * vp + c * vq;
-            }
-        }
-    }
-
-    // Sort eigenvalues descending so singular values are ordered.
-    let mut order = [0usize, 1, 2];
-    let evals = [ata[0][0], ata[1][1], ata[2][2]];
-    if evals[order[0]] < evals[order[1]] {
-        order.swap(0, 1);
-    }
-    if evals[order[1]] < evals[order[2]] {
-        order.swap(1, 2);
-    }
-    if evals[order[0]] < evals[order[1]] {
-        order.swap(0, 1);
-    }
-    let mut v_sorted = ZERO3;
-    let mut s = [0.0; 3];
-    for (col, &src) in order.iter().enumerate() {
-        s[col] = evals[src].max(0.0).sqrt();
-        for row in 0..3 {
-            v_sorted[row][col] = v[row][src];
-        }
-    }
-    if det33(v_sorted) < 0.0 {
-        for row in &mut v_sorted {
-            row[2] = -row[2];
-        }
-    }
-
-    let av = mul33(a, v_sorted);
-    let mut u = ID3;
-    let mut col_ok = [false; 3];
-    for col in 0..3 {
-        let len =
-            (av[0][col] * av[0][col] + av[1][col] * av[1][col] + av[2][col] * av[2][col]).sqrt();
-        if len > 1e-10 {
-            for row in 0..3 {
-                u[row][col] = av[row][col] / len;
-            }
-            s[col] = len;
-            col_ok[col] = true;
-        }
-    }
-
-    // Orthonormal completion for any rank-deficient columns.
-    if !col_ok[0] {
-        u = ID3;
-    } else if !col_ok[1] {
-        let u0 = [u[0][0], u[1][0], u[2][0]];
-        let seed = if u0[0].abs() < 0.8 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 1.0, 0.0]
-        };
-        let u1 = normalize3(cross3(u0, seed));
-        let u2 = cross3(u0, u1);
-        for r in 0..3 {
-            u[r][1] = u1[r];
-            u[r][2] = u2[r];
-        }
-    } else if !col_ok[2] {
-        let u0 = [u[0][0], u[1][0], u[2][0]];
-        let u1_raw = [u[0][1], u[1][1], u[2][1]];
-        let dot01 = u0[0] * u1_raw[0] + u0[1] * u1_raw[1] + u0[2] * u1_raw[2];
-        let u1 = normalize3([
-            u1_raw[0] - dot01 * u0[0],
-            u1_raw[1] - dot01 * u0[1],
-            u1_raw[2] - dot01 * u0[2],
-        ]);
-        let u2 = cross3(u0, u1);
-        for r in 0..3 {
-            u[r][1] = u1[r];
-            u[r][2] = u2[r];
-        }
-    }
-
-    // Enforce rotation convention det(U) = +1 by flipping sign of smallest singular value if needed.
-    if det33(u) < 0.0 {
-        for row in &mut u {
-            row[2] = -row[2];
-        }
-        s[2] = -s[2];
-    }
-
-    (u, s, v_sorted)
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn normalize3(a: [f64; 3]) -> [f64; 3] {
-    let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    if l > 1e-12 {
-        [a[0] / l, a[1] / l, a[2] / l]
-    } else {
-        [1.0, 0.0, 0.0]
-    }
 }
 
 #[cfg(test)]
@@ -1280,5 +1195,97 @@ mod tests {
         );
         // Elastic Neo-Hookean maintains finite, positive det(F).
         assert!(elastic.particles().iter().all(|p| det33(p.f) > 0.1));
+    }
+
+    #[test]
+    fn mpm_sand_metal_and_multimaterial_override_behave_physically() {
+        let mut sand = MpmSolver::new(MpmConfig {
+            dims: [16, 16, 16],
+            voxel_size: 0.1,
+            origin: [-0.8, 0.0, -0.8],
+            gravity: [0.0, -9.81, 0.0],
+            material: MpmMaterial::Sand {
+                youngs_modulus: 4000.0,
+                poisson_ratio: 0.25,
+                friction_angle_deg: 32.0,
+                cohesion: 0.0,
+            },
+            boundary_friction: 0.6,
+            ..MpmConfig::default()
+        })
+        .unwrap();
+        let cube = transform(
+            &seed_box([0.3, 0.3, 0.3], [1, 1, 1]).unwrap(),
+            [0.0, 0.55, 0.0],
+            [0.0; 3],
+            [1.0; 3],
+        )
+        .unwrap();
+        assert!(
+            sand.seed_from_geo(&cube, 0.08, 1600.0, [0.0, -1.0, 0.0])
+                .unwrap()
+                > 16
+        );
+        for _ in 0..8 {
+            sand.step(1.0 / 60.0).unwrap();
+        }
+        assert!(sand
+            .particles()
+            .iter()
+            .all(|p| p.pos.iter().all(|v| v.is_finite())));
+        assert!(sand.particles().iter().all(|p| det33(p.f) > 0.05));
+
+        let metal_mat = MpmMaterial::Metal {
+            youngs_modulus: 6000.0,
+            poisson_ratio: 0.3,
+            yield_stress: 120.0,
+            hardening: 200.0,
+        };
+        let mut mixed = MpmSolver::new(MpmConfig {
+            dims: [16, 16, 16],
+            voxel_size: 0.1,
+            origin: [-0.8, 0.0, -0.8],
+            gravity: [0.0, -9.81, 0.0],
+            material: MpmMaterial::Liquid {
+                bulk_modulus: 300.0,
+                gamma: 3.0,
+                viscosity: 0.04,
+            },
+            boundary_friction: 0.4,
+            ..MpmConfig::default()
+        })
+        .unwrap();
+        let n_metal = mixed
+            .seed_from_geo_with_material(&cube, 0.08, 2500.0, [0.0, -3.5, 0.0], Some(metal_mat))
+            .unwrap();
+        let n_liq = mixed
+            .seed_from_geo(
+                &transform(
+                    &seed_box([0.25, 0.25, 0.25], [1, 1, 1]).unwrap(),
+                    [0.0, 0.95, 0.0],
+                    [0.0; 3],
+                    [1.0; 3],
+                )
+                .unwrap(),
+                0.08,
+                1000.0,
+                [0.0, -1.0, 0.0],
+            )
+            .unwrap();
+        assert!(n_metal > 10 && n_liq > 10);
+        for _ in 0..10 {
+            mixed.step(1.0 / 60.0).unwrap();
+        }
+        let hardened = mixed.particles()[..n_metal]
+            .iter()
+            .any(|p| p.jp > 1.0 + 1e-4);
+        assert!(
+            hardened,
+            "impacted von Mises metal particles must accumulate plastic strain (jp > 1)"
+        );
+        assert!(mixed
+            .particles()
+            .iter()
+            .all(|p| p.vel.iter().all(|v| v.is_finite())));
     }
 }

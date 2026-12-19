@@ -50,6 +50,7 @@ mod coupled;
 pub(crate) use coupled::Continua;
 pub use coupled::{
     CoupledClothSpec, CoupledRodSpec, FluidAdvectionSpec, FluidTurbulenceSpec, LoopConstraintSpec,
+    TetFemSpec,
 };
 
 /// The flicks one of a frame's `substeps` takes at `fps`: the whole number of them nearest to
@@ -636,6 +637,8 @@ pub enum SimSolverSpec {
         #[serde(default = "default_gravity")]
         gravity: [f64; 3],
     },
+    /// 3D volumetric Stable Neo-Hookean tetrahedral FEM continuum solver with optional IPC contact.
+    TetFem(TetFemSpec),
 }
 
 fn default_vbd_iters() -> u32 {
@@ -808,83 +811,7 @@ fn default_rod_twist() -> f64 {
     4e-3
 }
 
-/// Declarative continuum material model for `SimSolverSpec::Mpm`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum MpmMaterialSpec {
-    Liquid {
-        #[serde(default = "default_mpm_bulk")]
-        bulk_modulus: f64,
-        #[serde(default = "default_mpm_gamma")]
-        gamma: f64,
-        #[serde(default = "default_mpm_viscosity")]
-        viscosity: f64,
-    },
-    NeoHookean {
-        #[serde(default = "default_mpm_youngs")]
-        youngs_modulus: f64,
-        #[serde(default = "default_mpm_poisson")]
-        poisson_ratio: f64,
-    },
-    Snow {
-        #[serde(default = "default_mpm_youngs")]
-        youngs_modulus: f64,
-        #[serde(default = "default_mpm_poisson")]
-        poisson_ratio: f64,
-        #[serde(default = "default_mpm_theta_c")]
-        critical_compression: f64,
-        #[serde(default = "default_mpm_theta_s")]
-        critical_stretch: f64,
-        #[serde(default = "default_mpm_hardening")]
-        hardening: f64,
-    },
-}
-
-impl Default for MpmMaterialSpec {
-    fn default() -> Self {
-        Self::Liquid {
-            bulk_modulus: default_mpm_bulk(),
-            gamma: default_mpm_gamma(),
-            viscosity: default_mpm_viscosity(),
-        }
-    }
-}
-
-impl From<&MpmMaterialSpec> for MpmMaterial {
-    fn from(spec: &MpmMaterialSpec) -> Self {
-        match *spec {
-            MpmMaterialSpec::Liquid {
-                bulk_modulus,
-                gamma,
-                viscosity,
-            } => Self::Liquid {
-                bulk_modulus,
-                gamma,
-                viscosity,
-            },
-            MpmMaterialSpec::NeoHookean {
-                youngs_modulus,
-                poisson_ratio,
-            } => Self::NeoHookean {
-                youngs_modulus,
-                poisson_ratio,
-            },
-            MpmMaterialSpec::Snow {
-                youngs_modulus,
-                poisson_ratio,
-                critical_compression,
-                critical_stretch,
-                hardening,
-            } => Self::Snow {
-                youngs_modulus,
-                poisson_ratio,
-                critical_compression,
-                critical_stretch,
-                hardening,
-            },
-        }
-    }
-}
+pub use coupled::MpmMaterialSpec;
 
 fn default_mpm_dims() -> [usize; 3] {
     [24, 24, 24]
@@ -908,38 +835,6 @@ fn default_mpm_density() -> f64 {
 
 fn default_mpm_friction() -> f64 {
     0.25
-}
-
-fn default_mpm_bulk() -> f64 {
-    400.0
-}
-
-fn default_mpm_gamma() -> f64 {
-    3.0
-}
-
-fn default_mpm_viscosity() -> f64 {
-    0.04
-}
-
-fn default_mpm_youngs() -> f64 {
-    5000.0
-}
-
-fn default_mpm_poisson() -> f64 {
-    0.25
-}
-
-fn default_mpm_theta_c() -> f64 {
-    0.025
-}
-
-fn default_mpm_theta_s() -> f64 {
-    0.0075
-}
-
-fn default_mpm_hardening() -> f64 {
-    10.0
 }
 
 fn default_fluid_dims() -> [usize; 3] {
@@ -1317,6 +1212,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 kappa: *kappa,
                 enable_self_collision: *enable_self_collision,
                 ccd_eta: 0.8,
+                ..IpcConfig::default()
             };
             let registry = kerf_oracle::global_oracle_registry();
             let cloth_opt = build_cloth_optimizer_from_kmdl(
@@ -1811,13 +1707,21 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         MpmMaterialSpec::Liquid { .. } => [0.12, 0.45, 0.82],
                         MpmMaterialSpec::NeoHookean { .. } => [0.85, 0.25, 0.35],
                         MpmMaterialSpec::Snow { .. } => [0.92, 0.95, 0.98],
+                        MpmMaterialSpec::Sand { .. } => [0.84, 0.72, 0.46],
+                        MpmMaterialSpec::Metal { .. } => [0.74, 0.76, 0.80],
                     },
                     roughness: match material {
                         MpmMaterialSpec::Liquid { .. } => 0.08,
                         MpmMaterialSpec::NeoHookean { .. } => 0.3,
                         MpmMaterialSpec::Snow { .. } => 0.78,
+                        MpmMaterialSpec::Sand { .. } => 0.85,
+                        MpmMaterialSpec::Metal { .. } => 0.25,
                     },
-                    metallic: 0.0,
+                    metallic: if matches!(material, MpmMaterialSpec::Metal { .. }) {
+                        0.85
+                    } else {
+                        0.0
+                    },
                     ..UsdMaterial::default()
                 });
                 let mut mesh = UsdMesh::from_geo(&req.name, surface_geo);
@@ -2664,6 +2568,9 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 dissipated_energy: Some(total_dissipated),
                 ..SimReport::default()
             })
+        }
+        SimSolverSpec::TetFem(spec) => {
+            coupled::run_tet_fem_sim(spec, &req.name, req.usd_out.as_deref(), base_dir)
         }
     }
 }

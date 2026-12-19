@@ -306,6 +306,11 @@ fn opgraph_stencil_3d_7pt(
 // ============================================================================
 // Level-A GEODE (Geode 1.x / 2.0) Phi-Gated Spectral-Split SA-AMG Compute Kernels
 // ============================================================================
+// MODEL-CENTRIC COMPATIBILITY POLICY:
+//   Upstream `geode` is the source of truth. Whenever GEODE's architecture evolves
+//   (feature counts, head layouts, stalk/edge grades, or compute passes), update
+//   these WGSL kernels and `kerf-gpu/src/oracle/geode.rs` forward to match — never
+//   freeze or downgrade GEODE to stay compatible with this shader.
 // Shared 5-storage-buffer bind group (WebGPU / Vulkan / Metal / DX12 / OpenCL portable):
 //   u.dims    = (num_edges, hidden_edge, num_nodes, hidden_node)
 //   u.shape   = (mem_dim, node_in_offset_floats, edge_eh, node_nh)

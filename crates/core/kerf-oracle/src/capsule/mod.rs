@@ -49,7 +49,8 @@ pub enum EmbeddedSlotKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelArchitecture {
-    /// Level-A: GEODE Phi-gated Spectral-Split Polynomial SA-AMG equivariant SPD solver.
+    /// Level-A: GEODE equivariant neural physics operator (model-centric: Kerf runtime, `.kmdl`
+    /// loader, and WGSL kernels adapt forward whenever the upstream `geode` model evolves).
     #[serde(alias = "geode_v3")]
     Geode,
     /// Level-A: Symmetric multi-stage 3D stencil preconditioner kernel.

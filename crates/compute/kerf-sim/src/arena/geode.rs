@@ -5,6 +5,11 @@
 //! continuum vertices (`GEODE_FIBER_DEFORMABLE`), Cosserat rod nodes (`GEODE_FIBER_COSSERAT_ROD`),
 //! caller-supplied structural edges, and active contact impulse events (`GEODE_EDGE_CONTACT`)
 //! into one unified cellular-sheaf graph ready for [`kerf_oracle::CapsuleGeodeSlot::build_spd_operator_from_graph`].
+//!
+//! **Model-Centric Evolution Policy**: This bridge is strictly model-driven. As Kerf's physics
+//! engine and upstream `geode` co-evolve (e.g. new stalk grades, 6-DOF native stalks, saddle-point
+//! blocks, or edge tensors), adapt this projection forward to match GEODE — never constrain GEODE
+//! to stay compatible with legacy `WorldArena` graph layouts.
 
 use std::collections::{HashMap, HashSet};
 

@@ -243,12 +243,7 @@ fn plan_opgraph(
                             0,
                         ],
                         shape: [0; 4],
-                        offsets: [
-                            off_words(handle, weight)?,
-                            0,
-                            0,
-                            u32::try_from(total).ok()?,
-                        ],
+                        offsets: [off_words(handle, weight)?, 0, 0, u32::try_from(total).ok()?],
                         params: [0.0; 4],
                     },
                     in_a: in_name.clone(),

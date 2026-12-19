@@ -140,7 +140,12 @@ pub(super) fn apply_sgs_flux_cpu(
         let div_align = dot3(du_hat, dir).abs().clamp(0.0, 1.0);
         let shear_align = (1.0 - div_align * div_align).max(0.0).sqrt();
         let log_du = ((du_norm + 1e-8 * u_scale) / u_scale).ln().clamp(-8.0, 8.0);
-        let feats = [log_du, shear_dt.clamp(0.0, 1e3).ln_1p(), div_align, shear_align];
+        let feats = [
+            log_du,
+            shear_dt.clamp(0.0, 1e3).ln_1p(),
+            div_align,
+            shear_align,
+        ];
         dense_layer_silu(&feats, &sgs.w0, &sgs.b0, 4, sgs.hidden, true, &mut h1);
         dense_layer_silu(&h1, &sgs.w1, &sgs.b1, sgs.hidden, 1, false, &mut raw_out);
         let c = softplus_f32(raw_out[0]) * shear_dt.clamp(0.0, 10.0);
@@ -612,4 +617,134 @@ pub fn build_geode_capsule(
     }
     b.add_tensor_f32("geode_hyper", vec![hyper_vec.len() as u32], &hyper_vec)
         .build()
+}
+
+/// Owned CSR mesh/constraint adjacency graph backing [`super::super::variational::GraphTopologyRef`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphTopologyOwned {
+    pub row_ptr: Vec<u32>,
+    pub col_idx: Vec<u32>,
+    pub edge_rest_len: Vec<f32>,
+    pub edge_stiffness: Vec<f32>,
+    /// Optional per-CSR-entry edge kind (`GEODE_EDGE_*`; empty means all elastic).
+    pub edge_kind: Vec<u8>,
+    /// Transverse-to-axial stiffness ratio $k_\perp / k_\parallel \in [0, 1]$.
+    pub transverse_stiffness_ratio: f32,
+}
+
+impl Default for GraphTopologyOwned {
+    fn default() -> Self {
+        Self {
+            row_ptr: Vec::new(),
+            col_idx: Vec::new(),
+            edge_rest_len: Vec::new(),
+            edge_stiffness: Vec::new(),
+            edge_kind: Vec::new(),
+            transverse_stiffness_ratio: 0.05,
+        }
+    }
+}
+
+#[inline]
+fn edge_dist_f32(rest_pos: &[[f64; 3]], i: usize, j: usize) -> f32 {
+    let pi = rest_pos.get(i).copied().unwrap_or([0.0; 3]);
+    let pj = rest_pos.get(j).copied().unwrap_or([0.0; 3]);
+    let (dx, dy, dz) = (pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]);
+    ((dx * dx + dy * dy + dz * dz).sqrt() as f32).max(1e-6)
+}
+
+impl GraphTopologyOwned {
+    /// Build a symmetric CSR graph from triangle indices, rest vertex positions, and uniform
+    /// axial spring stiffness scale (`transverse_stiffness_ratio = 0.05`).
+    pub fn from_triangles(
+        vertex_count: usize,
+        triangles: &[[u32; 3]],
+        rest_pos: &[[f64; 3]],
+        edge_stiffness: f32,
+    ) -> Self {
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); vertex_count];
+        for &[i0, i1, i2] in triangles {
+            for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+                if (a as usize) < vertex_count && (b as usize) < vertex_count && a != b {
+                    adj[a as usize].push(b);
+                    adj[b as usize].push(a);
+                }
+            }
+        }
+        let k_val = edge_stiffness.max(0.0);
+        let mut row_ptr = Vec::with_capacity(vertex_count + 1);
+        let (mut col_idx, mut edge_rest_len, mut edge_stiffness) =
+            (Vec::new(), Vec::new(), Vec::new());
+        row_ptr.push(0);
+        for (i, nbrs) in adj.iter_mut().enumerate() {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+            for &j in nbrs.iter() {
+                col_idx.push(j);
+                edge_rest_len.push(edge_dist_f32(rest_pos, i, j as usize));
+                edge_stiffness.push(k_val);
+            }
+            row_ptr.push(col_idx.len() as u32);
+        }
+        Self {
+            row_ptr,
+            col_idx,
+            edge_rest_len,
+            edge_stiffness,
+            ..Self::default()
+        }
+    }
+
+    /// Build a CSR graph from an existing isotropic DEC CSR Laplacian (`row_ptr`, `col_idx`,
+    /// per-edge `weights`), rest vertex positions, and a uniform stiffness multiplier `scale`
+    /// (`transverse_stiffness_ratio = 1.0`).
+    pub fn from_csr_weights(
+        row_ptr: &[usize],
+        col_idx: &[usize],
+        weights: &[f64],
+        rest_pos: &[[f64; 3]],
+        scale: f64,
+    ) -> Self {
+        let mut edge_rest_len = Vec::with_capacity(col_idx.len());
+        let mut edge_stiffness = Vec::with_capacity(col_idx.len());
+        for (i, row) in row_ptr.windows(2).enumerate() {
+            for (local, &col) in col_idx[row[0]..row[1]].iter().enumerate() {
+                edge_rest_len.push(edge_dist_f32(rest_pos, i, col));
+                let w = weights.get(row[0] + local).copied().unwrap_or(1.0);
+                edge_stiffness.push((scale * w).max(0.0) as f32);
+            }
+        }
+        Self {
+            row_ptr: row_ptr.iter().map(|&r| r as u32).collect(),
+            col_idx: col_idx.iter().map(|&c| c as u32).collect(),
+            edge_rest_len,
+            edge_stiffness,
+            transverse_stiffness_ratio: 1.0,
+            ..Self::default()
+        }
+    }
+
+    /// Attach per-CSR-entry edge kinds (`GEODE_EDGE_*`).
+    pub fn with_edge_kind(mut self, edge_kind: Vec<u8>) -> Self {
+        self.edge_kind = edge_kind;
+        self
+    }
+
+    /// Override the transverse-to-axial stiffness ratio $k_\perp / k_\parallel \in [0, 1]$.
+    pub fn with_transverse_ratio(mut self, ratio: f32) -> Self {
+        self.transverse_stiffness_ratio = ratio.clamp(0.0, 1.0);
+        self
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> super::super::variational::GraphTopologyRef<'_> {
+        super::super::variational::GraphTopologyRef {
+            row_ptr: &self.row_ptr,
+            col_idx: &self.col_idx,
+            edge_rest_len: &self.edge_rest_len,
+            edge_stiffness: &self.edge_stiffness,
+            edge_kind: (!self.edge_kind.is_empty()).then_some(self.edge_kind.as_slice()),
+            transverse_stiffness_ratio: self.transverse_stiffness_ratio,
+        }
+    }
 }

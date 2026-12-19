@@ -434,9 +434,10 @@ pub fn install_kmdl_capsule(
         && capsule.manifest.architecture == kerf_oracle::ModelArchitecture::Geode
     {
         let cap_arc = Arc::new(capsule);
-        let gpu_slot = GpuAcceleratedGeodeSlot::new(Arc::clone(&cap_arc), reg.budget).map_err(|e| {
-            kerf_media::error::EngineError::msg(format!("wrapping GPU GEODE slot: {e}"))
-        })?;
+        let gpu_slot =
+            GpuAcceleratedGeodeSlot::new(Arc::clone(&cap_arc), reg.budget).map_err(|e| {
+                kerf_media::error::EngineError::msg(format!("wrapping GPU GEODE slot: {e}"))
+            })?;
         return reg
             .install_prebuilt_variational_capsule(cap_arc, Arc::new(gpu_slot))
             .map_err(|d| {

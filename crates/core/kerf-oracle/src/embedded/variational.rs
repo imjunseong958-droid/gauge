@@ -232,7 +232,13 @@ impl GuardedVariationalDriver {
         };
         zero_pinned(&mut scratch.dq_f64);
         let raw_norm = dot_f64(&scratch.dq_f64, &scratch.dq_f64).sqrt();
-        let clamp_unit = |x: f64| if x.is_finite() && x > 0.0 { x.min(1.0) } else { 0.0 };
+        let clamp_unit = |x: f64| {
+            if x.is_finite() && x > 0.0 {
+                x.min(1.0)
+            } else {
+                0.0
+            }
+        };
         let mut alpha = self
             .geometric_filter
             .as_deref()
@@ -258,7 +264,11 @@ impl GuardedVariationalDriver {
                 break;
             }
             for i in 0..d {
-                scratch.q_trial[i] = if inv_mass[i] > 0.0 { q[i] + bt * scratch.dq_f64[i] } else { q[i] };
+                scratch.q_trial[i] = if inv_mass[i] > 0.0 {
+                    q[i] + bt * scratch.dq_f64[i]
+                } else {
+                    q[i]
+                };
             }
             let trial = energy.evaluate(&scratch.q_trial);
             if trial.energy.is_finite()
@@ -594,17 +604,7 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
             }
             let grad_norm = free_grad_sq.sqrt();
             if grad_norm <= cfg.grad_tol {
-                self.telemetry.record(false);
-                return Ok(OptimizeOutcome {
-                    q,
-                    initial_energy,
-                    final_energy: eval.energy,
-                    grad_norm,
-                    iterations: iters,
-                    converged: true,
-                    fallback_used: false,
-                    source: self.descriptor(),
-                });
+                break;
             }
 
             let mut step_accepted = false;
@@ -629,10 +629,20 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
 
                 let mut switched_to_direct = false;
                 if need_sched || shifted {
-                    let diag_h_f32: Option<Vec<f32>> = cur_diag_h.as_ref().map(|h| h.iter().map(|&v| v as f32).collect());
-                    match scratch.with_input(&q, state.dt as f32, iters, energy, diag_h_f32.as_deref(), |inp, _| {
-                        self.step_slot.build_spd_operator_for_step(inp, &mut slot_memory)
-                    }) {
+                    let diag_h_f32: Option<Vec<f32>> = cur_diag_h
+                        .as_ref()
+                        .map(|h| h.iter().map(|&v| v as f32).collect());
+                    match scratch.with_input(
+                        &q,
+                        state.dt as f32,
+                        iters,
+                        energy,
+                        diag_h_f32.as_deref(),
+                        |inp, _| {
+                            self.step_slot
+                                .build_spd_operator_for_step(inp, &mut slot_memory)
+                        },
+                    ) {
                         None => switched_to_direct = true,
                         Some(Ok(op)) => {
                             pb.op = Some(op);
@@ -652,16 +662,31 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                     let mut accepted = None;
                     for attempt in 0..=usize::from(had_history) {
                         let ok = if attempt == 0 {
-                            pb.compute_direction(&scratch.g_free, &state.inv_mass, &mut scratch.dq_f64)
+                            pb.compute_direction(
+                                &scratch.g_free,
+                                &state.inv_mass,
+                                &mut scratch.dq_f64,
+                            )
                         } else {
                             pb.clear_history();
-                            pb.compute_pure_precond_descent(&scratch.g_free, &state.inv_mass, &mut scratch.dq_f64)
+                            pb.compute_pure_precond_descent(
+                                &scratch.g_free,
+                                &state.inv_mass,
+                                &mut scratch.dq_f64,
+                            )
                         };
                         if ok {
-                            for i in 0..d {
-                                scratch.dq_f32[i] = scratch.dq_f64[i] as f32;
+                            for (dst, &src) in scratch.dq_f32.iter_mut().zip(&scratch.dq_f64) {
+                                *dst = src as f32;
                             }
-                            accepted = self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch);
+                            accepted = self.try_guarded_step(
+                                &q,
+                                state,
+                                energy,
+                                eval.energy,
+                                cfg,
+                                &mut scratch,
+                            );
                             if accepted.is_some() {
                                 break;
                             }
@@ -671,13 +696,24 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                         if trunc_frac > 0.5 {
                             pb.clear_history();
                         } else if trunc_frac <= 0.15 {
-                            let (mut s_k, mut y_k) = (vec![0.0f64; d], vec![0.0f64; d]);
-                            for i in 0..d {
-                                if state.inv_mass[i] > 0.0 {
-                                    s_k[i] = scratch.q_trial[i] - q[i];
-                                    y_k[i] = trial.residual_grad[i] - scratch.g_free[i];
-                                }
-                            }
+                            let s_k: Vec<f64> = (0..d)
+                                .map(|i| {
+                                    if state.inv_mass[i] > 0.0 {
+                                        scratch.q_trial[i] - q[i]
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                                .collect();
+                            let y_k: Vec<f64> = (0..d)
+                                .map(|i| {
+                                    if state.inv_mass[i] > 0.0 {
+                                        trial.residual_grad[i] - scratch.g_free[i]
+                                    } else {
+                                        0.0
+                                    }
+                                })
+                                .collect();
                             pb.push_secant(s_k, y_k);
                         }
                         pb.last_backtracked = bt < 0.99;
@@ -690,11 +726,22 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
             }
 
             if plbfgs.is_none() {
-                let diag_h_f32: Option<Vec<f32>> = energy.diagonal_hessian(&q).filter(|h| h.len() == d).map(|h| h.into_iter().map(|v| v as f32).collect());
+                let diag_h_f32: Option<Vec<f32>> = energy
+                    .diagonal_hessian(&q)
+                    .filter(|h| h.len() == d)
+                    .map(|h| h.into_iter().map(|v| v as f32).collect());
                 scratch.dq_f32.fill(0.0);
-                let res = scratch.with_input(&q, state.dt as f32, iters, energy, diag_h_f32.as_deref(), |inp, dq_out| {
-                    self.step_slot.propose_delta_with_memory(inp, &mut slot_memory, dq_out)
-                });
+                let res = scratch.with_input(
+                    &q,
+                    state.dt as f32,
+                    iters,
+                    energy,
+                    diag_h_f32.as_deref(),
+                    |inp, dq_out| {
+                        self.step_slot
+                            .propose_delta_with_memory(inp, &mut slot_memory, dq_out)
+                    },
+                );
                 let slot_ok = match res {
                     Ok(()) => scratch.dq_f32.iter().all(|v| v.is_finite()),
                     Err(OracleError::Cancelled) => return Err(OracleError::Cancelled),
@@ -702,14 +749,16 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
                 };
                 if slot_ok {
                     for i in 0..d {
-                        scratch.dq_f64[i] = if state.inv_mass[i] > 0.0 {
-                            f64::from(scratch.dq_f32[i])
+                        if state.inv_mass[i] > 0.0 {
+                            scratch.dq_f64[i] = f64::from(scratch.dq_f32[i]);
                         } else {
                             scratch.dq_f32[i] = 0.0;
-                            0.0
-                        };
+                            scratch.dq_f64[i] = 0.0;
+                        }
                     }
-                    if let Some((bt, _, trial)) = self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch) {
+                    if let Some((bt, _, trial)) =
+                        self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch)
+                    {
                         scratch.push_history(bt);
                         q.copy_from_slice(&scratch.q_trial);
                         eval = trial;
@@ -749,132 +798,4 @@ impl PhysicsOptimizer for GuardedVariationalDriver {
     }
 }
 
-/// Owned CSR mesh/constraint adjacency graph backing [`GraphTopologyRef`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct GraphTopologyOwned {
-    pub row_ptr: Vec<u32>,
-    pub col_idx: Vec<u32>,
-    pub edge_rest_len: Vec<f32>,
-    pub edge_stiffness: Vec<f32>,
-    /// Optional per-CSR-entry edge kind (`GEODE_EDGE_*`; empty means all elastic).
-    pub edge_kind: Vec<u8>,
-    /// Transverse-to-axial stiffness ratio $k_\perp / k_\parallel \in [0, 1]$.
-    pub transverse_stiffness_ratio: f32,
-}
-
-impl Default for GraphTopologyOwned {
-    fn default() -> Self {
-        Self {
-            row_ptr: Vec::new(),
-            col_idx: Vec::new(),
-            edge_rest_len: Vec::new(),
-            edge_stiffness: Vec::new(),
-            edge_kind: Vec::new(),
-            transverse_stiffness_ratio: 0.05,
-        }
-    }
-}
-
-#[inline]
-fn edge_dist_f32(rest_pos: &[[f64; 3]], i: usize, j: usize) -> f32 {
-    let pi = rest_pos.get(i).copied().unwrap_or([0.0; 3]);
-    let pj = rest_pos.get(j).copied().unwrap_or([0.0; 3]);
-    let (dx, dy, dz) = (pj[0] - pi[0], pj[1] - pi[1], pj[2] - pi[2]);
-    ((dx * dx + dy * dy + dz * dz).sqrt() as f32).max(1e-6)
-}
-
-impl GraphTopologyOwned {
-    /// Build a symmetric CSR graph from triangle indices, rest vertex positions, and uniform
-    /// axial spring stiffness scale (`transverse_stiffness_ratio = 0.05`).
-    pub fn from_triangles(
-        vertex_count: usize,
-        triangles: &[[u32; 3]],
-        rest_pos: &[[f64; 3]],
-        edge_stiffness: f32,
-    ) -> Self {
-        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); vertex_count];
-        for &[i0, i1, i2] in triangles {
-            for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
-                if (a as usize) < vertex_count && (b as usize) < vertex_count && a != b {
-                    adj[a as usize].push(b);
-                    adj[b as usize].push(a);
-                }
-            }
-        }
-        let k_val = edge_stiffness.max(0.0);
-        let mut row_ptr = Vec::with_capacity(vertex_count + 1);
-        let (mut col_idx, mut edge_rest_len, mut edge_stiffness) =
-            (Vec::new(), Vec::new(), Vec::new());
-        row_ptr.push(0);
-        for (i, nbrs) in adj.iter_mut().enumerate() {
-            nbrs.sort_unstable();
-            nbrs.dedup();
-            for &j in nbrs.iter() {
-                col_idx.push(j);
-                edge_rest_len.push(edge_dist_f32(rest_pos, i, j as usize));
-                edge_stiffness.push(k_val);
-            }
-            row_ptr.push(col_idx.len() as u32);
-        }
-        Self {
-            row_ptr,
-            col_idx,
-            edge_rest_len,
-            edge_stiffness,
-            ..Self::default()
-        }
-    }
-
-    /// Build a CSR graph from an existing isotropic DEC CSR Laplacian (`row_ptr`, `col_idx`,
-    /// per-edge `weights`), rest vertex positions, and a uniform stiffness multiplier `scale`
-    /// (`transverse_stiffness_ratio = 1.0`).
-    pub fn from_csr_weights(
-        row_ptr: &[usize],
-        col_idx: &[usize],
-        weights: &[f64],
-        rest_pos: &[[f64; 3]],
-        scale: f64,
-    ) -> Self {
-        let mut edge_rest_len = Vec::with_capacity(col_idx.len());
-        let mut edge_stiffness = Vec::with_capacity(col_idx.len());
-        for (i, row) in row_ptr.windows(2).enumerate() {
-            for (local, &col) in col_idx[row[0]..row[1]].iter().enumerate() {
-                edge_rest_len.push(edge_dist_f32(rest_pos, i, col));
-                let w = weights.get(row[0] + local).copied().unwrap_or(1.0);
-                edge_stiffness.push((scale * w).max(0.0) as f32);
-            }
-        }
-        Self {
-            row_ptr: row_ptr.iter().map(|&r| r as u32).collect(),
-            col_idx: col_idx.iter().map(|&c| c as u32).collect(),
-            edge_rest_len,
-            edge_stiffness,
-            transverse_stiffness_ratio: 1.0,
-            ..Self::default()
-        }
-    }
-
-    /// Attach per-CSR-entry edge kinds (`GEODE_EDGE_*`).
-    pub fn with_edge_kind(mut self, edge_kind: Vec<u8>) -> Self {
-        self.edge_kind = edge_kind;
-        self
-    }
-
-    /// Override the transverse-to-axial stiffness ratio $k_\perp / k_\parallel \in [0, 1]$.
-    pub fn with_transverse_ratio(mut self, ratio: f32) -> Self {
-        self.transverse_stiffness_ratio = ratio.clamp(0.0, 1.0);
-        self
-    }
-
-    #[inline]
-    pub fn as_ref(&self) -> GraphTopologyRef<'_> {
-        GraphTopologyRef {
-            row_ptr: &self.row_ptr,
-            col_idx: &self.col_idx,
-            edge_rest_len: &self.edge_rest_len,
-            edge_stiffness: &self.edge_stiffness,
-            edge_kind: (!self.edge_kind.is_empty()).then_some(self.edge_kind.as_slice()),
-            transverse_stiffness_ratio: self.transverse_stiffness_ratio,
-        }
-    }
-}
+pub use super::geode::GraphTopologyOwned;

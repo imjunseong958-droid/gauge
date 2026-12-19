@@ -594,8 +594,12 @@ impl CoupledMultiphysicsWorld {
 
         // 2. FluidGrid (cached Grade-0 GEODE SPD + mutually-exclusive Track 6 SGS) <-> DynamicSolids
         if let Some(fluid) = &mut self.fluid {
-            let (fluid_reactions, used_geode) =
-                fluid.step_coupled_with_oracle(&self.fluid_emitters, dt as f32, &solids, oracle_reg);
+            let (fluid_reactions, used_geode) = fluid.step_coupled_with_oracle(
+                &self.fluid_emitters,
+                dt as f32,
+                &solids,
+                oracle_reg,
+            );
             report.fluid_used_geode = used_geode;
             report.fluid_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &fluid_reactions);
@@ -646,7 +650,13 @@ impl CoupledMultiphysicsWorld {
                         } else {
                             Arc::clone(&lbfgs_fb) as Arc<dyn kerf_oracle::PhysicsOptimizer>
                         };
-                    crate::ipc::build_surface_ipc_driver(&cloth_spec, &ipc_planes, Arc::clone(slot), fb, true)
+                    crate::ipc::build_surface_ipc_driver(
+                        &cloth_spec,
+                        &ipc_planes,
+                        Arc::clone(slot),
+                        fb,
+                        true,
+                    )
                 });
             let active_opt: &dyn kerf_oracle::PhysicsOptimizer = match geode_driver.as_ref() {
                 Some(d) => d,
@@ -729,7 +739,11 @@ impl CoupledMultiphysicsWorld {
                     ((half_extents[0] + half_extents[1] + half_extents[2]) / 3.0).max(0.02)
                 }
                 SolidGeometry::Capsule { radius, length } => (radius + 0.5 * length).max(0.02),
-                SolidGeometry::Cup { outer_radius, height, .. } => outer_radius.max(0.5 * height).max(0.02),
+                SolidGeometry::Cup {
+                    outer_radius,
+                    height,
+                    ..
+                } => outer_radius.max(0.5 * height).max(0.02),
                 SolidGeometry::SparseSdf(_) => 0.1,
             };
             let m_added = reaction.added_mass.max(0.0);
@@ -829,8 +843,7 @@ pub fn step_rigid_bodies_xpbd(
             spawn_flicks: 0,
         });
     }
-    let step_flicks =
-        ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
+    let step_flicks = ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
     let spec = crate::world::WorldSpec {
         gravity,
         substeps: substeps.max(1),

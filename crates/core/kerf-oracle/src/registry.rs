@@ -655,10 +655,17 @@ mod tests {
         );
 
         // Installing a GEODE VariationalStep capsule must automatically re-wire `reg.physics`.
-        assert_eq!(reg.physics.descriptor().kind, crate::OracleBackendKind::ZeroModel);
-        let geode_cap = crate::build_geode_capsule("kerf.geode.hot", crate::GeodeHyper::nano(), true, 7)
-            .expect("build nano geode");
+        assert_eq!(
+            reg.physics.descriptor().kind,
+            crate::OracleBackendKind::ZeroModel
+        );
+        let geode_cap =
+            crate::build_geode_capsule("kerf.geode.hot", crate::GeodeHyper::nano(), true, 7)
+                .expect("build nano geode");
         reg.install_capsule(geode_cap).expect("install geode");
-        assert_eq!(reg.physics.descriptor().kind, crate::OracleBackendKind::Composite);
+        assert_eq!(
+            reg.physics.descriptor().kind,
+            crate::OracleBackendKind::Composite
+        );
     }
 }

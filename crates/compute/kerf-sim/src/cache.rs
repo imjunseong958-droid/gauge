@@ -668,36 +668,13 @@ impl SurfaceTimeline {
                             });
                         }
                         Collider::Plane { normal, offset } => {
-                            let rot_n = [
-                                obs.rot[0][0] * normal[0]
-                                    + obs.rot[0][1] * normal[1]
-                                    + obs.rot[0][2] * normal[2],
-                                obs.rot[1][0] * normal[0]
-                                    + obs.rot[1][1] * normal[1]
-                                    + obs.rot[1][2] * normal[2],
-                                obs.rot[2][0] * normal[0]
-                                    + obs.rot[2][1] * normal[1]
-                                    + obs.rot[2][2] * normal[2],
-                            ];
-                            let local_p =
-                                [normal[0] * offset, normal[1] * offset, normal[2] * offset];
-                            let world_p = [
-                                obs.rot[0][0] * local_p[0]
-                                    + obs.rot[0][1] * local_p[1]
-                                    + obs.rot[0][2] * local_p[2]
-                                    + obs.trans[0]
-                                    + rot_n[0] * obs.margin,
-                                obs.rot[1][0] * local_p[0]
-                                    + obs.rot[1][1] * local_p[1]
-                                    + obs.rot[1][2] * local_p[2]
-                                    + obs.trans[1]
-                                    + rot_n[1] * obs.margin,
-                                obs.rot[2][0] * local_p[0]
-                                    + obs.rot[2][1] * local_p[1]
-                                    + obs.rot[2][2] * local_p[2]
-                                    + obs.trans[2]
-                                    + rot_n[2] * obs.margin,
-                            ];
+                            let rot_n = [0, 1, 2].map(|r| {
+                                obs.rot[r][0] * normal[0]
+                                    + obs.rot[r][1] * normal[1]
+                                    + obs.rot[r][2] * normal[2]
+                            });
+                            let world_p =
+                                [0, 1, 2].map(|r| rot_n[r] * (*offset + obs.margin) + obs.trans[r]);
                             ipc_obs.push(IpcObstacle::Plane {
                                 point: world_p,
                                 normal: rot_n,
@@ -731,18 +708,38 @@ impl SurfaceTimeline {
                     grad_tol: self.grad_tol.max(1e-4),
                     require_monotone_descent: true,
                 };
-                let dat_driver = crate::ipc::build_surface_ipc_driver_from_registry(&self.spec, &ipc_obs, &registry, true);
-                let active_opt: &dyn kerf_oracle::PhysicsOptimizer = dat_driver.as_ref().map_or(registry.physics.as_ref(), |d| d);
-                match step_surface_ipc(&self.spec, state, dt, &ipc_obs, ipc_cfg, active_opt, &opt_cfg, &OracleContext::default()) {
+                let dat_driver = crate::ipc::build_surface_ipc_driver_from_registry(
+                    &self.spec, &ipc_obs, &registry, true,
+                );
+                let active_opt: &dyn kerf_oracle::PhysicsOptimizer =
+                    dat_driver.as_ref().map_or(registry.physics.as_ref(), |d| d);
+                match step_surface_ipc(
+                    &self.spec,
+                    state,
+                    dt,
+                    &ipc_obs,
+                    ipc_cfg,
+                    active_opt,
+                    &opt_cfg,
+                    &OracleContext::default(),
+                ) {
                     Ok((next, _)) => {
                         *state = next;
                         if !residual_now.is_empty() {
-                            project_obstacles(&self.spec, &old, state, &residual_now, &residual_before);
+                            project_obstacles(
+                                &self.spec,
+                                &old,
+                                state,
+                                &residual_now,
+                                &residual_before,
+                            );
                         }
                         true
                     }
                     Err(_) => {
-                        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol).is_err() {
+                        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
+                            .is_err()
+                        {
                             return false;
                         }
                         project_obstacles(&self.spec, &old, state, now, before);

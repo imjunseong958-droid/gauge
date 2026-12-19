@@ -7,11 +7,11 @@
 //! [`MgpcgWorkspace`] while accepting an optional [`LinearPreconditionerSlot`] (e.g. a GPU-resident
 //! `.kmdl` neural preconditioner wrapped in [`kerf_oracle::SpdGuardedPreconditioner`]).
 
-use super::advect::{cidx, uidx, vidx, widx};
+use super::advect::cidx;
 use kerf_oracle::{
-    GeodeSgsReport, GeodeSheafEdge, GeodeSheafGraph, LinearGridSpec, LinearPreconditionerSlot,
-    OracleBackendKind, OracleDescriptor, OracleError, OracleRegistry, OracleResult, SpdOperator,
-    VariationalStepSlot, GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_SCALAR_FIELD,
+    GeodeSheafEdge, GeodeSheafGraph, LinearGridSpec, LinearPreconditionerSlot, OracleBackendKind,
+    OracleDescriptor, OracleError, OracleResult, SpdOperator, VariationalStepSlot,
+    GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_SCALAR_FIELD,
 };
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
@@ -441,7 +441,7 @@ fn mg_vcycle_levels(levels: &mut [MgLevelBufs], open_top: bool, rhs: &[f32], x: 
 }
 
 #[inline]
-fn adaptive_brick_dim(dims: [usize; 3]) -> usize {
+pub(super) fn adaptive_brick_dim(dims: [usize; 3]) -> usize {
     let min_d = dims[0].min(dims[1]).min(dims[2]);
     if min_d >= 24 {
         8
@@ -497,14 +497,28 @@ fn apply_poisson_masked(dims: [usize; 3], open_top: bool, mask: &[u8], x: &[f32]
                         nb += x[nid];
                     }
                 };
-                if i > 0 { add_nb(cidx(i - 1, j, k, nx, ny)); }
-                if i + 1 < nx { add_nb(cidx(i + 1, j, k, nx, ny)); }
-                if j > 0 { add_nb(cidx(i, j - 1, k, nx, ny)); }
-                if j + 1 < ny { add_nb(cidx(i, j + 1, k, nx, ny)); }
-                if k > 0 { add_nb(cidx(i, j, k - 1, nx, ny)); }
-                if k + 1 < nz { add_nb(cidx(i, j, k + 1, nx, ny)); }
+                if i > 0 {
+                    add_nb(cidx(i - 1, j, k, nx, ny));
+                }
+                if i + 1 < nx {
+                    add_nb(cidx(i + 1, j, k, nx, ny));
+                }
+                if j > 0 {
+                    add_nb(cidx(i, j - 1, k, nx, ny));
+                }
+                if j + 1 < ny {
+                    add_nb(cidx(i, j + 1, k, nx, ny));
+                }
+                if k > 0 {
+                    add_nb(cidx(i, j, k - 1, nx, ny));
+                }
+                if k + 1 < nz {
+                    add_nb(cidx(i, j, k + 1, nx, ny));
+                }
                 drop(add_nb);
-                if j + 1 == ny && open_top { diag += 1.0; }
+                if j + 1 == ny && open_top {
+                    diag += 1.0;
+                }
                 out[id] = diag * xc - nb;
             }
         }
@@ -590,12 +604,26 @@ impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
                         continue;
                     }
                     let mut deg = 0.0f32;
-                    if i > 0 && is_fluid(cidx(i - 1, j, k, nx, ny)) { deg += 1.0; }
-                    if i + 1 < nx && is_fluid(cidx(i + 1, j, k, nx, ny)) { deg += 1.0; }
-                    if j > 0 && is_fluid(cidx(i, j - 1, k, nx, ny)) { deg += 1.0; }
-                    if (j + 1 < ny && is_fluid(cidx(i, j + 1, k, nx, ny))) || (j + 1 == ny && spec.open_top) { deg += 1.0; }
-                    if k > 0 && is_fluid(cidx(i, j, k - 1, nx, ny)) { deg += 1.0; }
-                    if k + 1 < nz && is_fluid(cidx(i, j, k + 1, nx, ny)) { deg += 1.0; }
+                    if i > 0 && is_fluid(cidx(i - 1, j, k, nx, ny)) {
+                        deg += 1.0;
+                    }
+                    if i + 1 < nx && is_fluid(cidx(i + 1, j, k, nx, ny)) {
+                        deg += 1.0;
+                    }
+                    if j > 0 && is_fluid(cidx(i, j - 1, k, nx, ny)) {
+                        deg += 1.0;
+                    }
+                    if (j + 1 < ny && is_fluid(cidx(i, j + 1, k, nx, ny)))
+                        || (j + 1 == ny && spec.open_top)
+                    {
+                        deg += 1.0;
+                    }
+                    if k > 0 && is_fluid(cidx(i, j, k - 1, nx, ny)) {
+                        deg += 1.0;
+                    }
+                    if k + 1 < nz && is_fluid(cidx(i, j, k + 1, nx, ny)) {
+                        deg += 1.0;
+                    }
                     let inv = if deg > 0.0 { 1.0 / deg } else { 0.0 };
                     st.inv_d[id] = inv;
                     st.d_inv_r[id] = residual[id] * inv;
@@ -620,7 +648,11 @@ impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
             None => apply_poisson_3d(spec.dims, spec.open_top, d_inv_r, a_tmp),
         }
         for id in 0..n {
-            w_fine[id] = if is_fluid(id) { residual[id] - omega * a_tmp[id] } else { 0.0 };
+            w_fine[id] = if is_fluid(id) {
+                residual[id] - omega * a_tmp[id]
+            } else {
+                0.0
+            };
         }
 
         let b = adaptive_brick_dim(spec.dims);
@@ -661,34 +693,50 @@ impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
                     }
                 }
             }
-            let open_faces_x = |ci: usize, cj: usize, ck: usize| -> f32 {
-                let (i0, i1) = ((ci + 1) * b - 1, (ci + 1) * b);
-                let (mut open, y0, y1, z0, z1) = (0u32, cj * b, ((cj + 1) * b).min(ny), ck * b, ((ck + 1) * b).min(nz));
-                for k in z0..z1 { for j in y0..y1 { if is_fluid(cidx(i0, j, k, nx, ny)) && is_fluid(cidx(i1, j, k, nx, ny)) { open += 1; } } }
-                open as f32 / b as f32
-            };
-            let open_faces_y = |ci: usize, cj: usize, ck: usize| -> f32 {
-                let (j0, j1) = ((cj + 1) * b - 1, (cj + 1) * b);
-                let (mut open, x0, x1, z0, z1) = (0u32, ci * b, ((ci + 1) * b).min(nx), ck * b, ((ck + 1) * b).min(nz));
-                for k in z0..z1 { for i in x0..x1 { if is_fluid(cidx(i, j0, k, nx, ny)) && (j1 == ny || is_fluid(cidx(i, j1, k, nx, ny))) { open += 1; } } }
-                open as f32 / b as f32
-            };
-            let open_faces_z = |ci: usize, cj: usize, ck: usize| -> f32 {
-                let (k0, k1) = ((ck + 1) * b - 1, (ck + 1) * b);
-                let (mut open, x0, x1, y0, y1) = (0u32, ci * b, ((ci + 1) * b).min(nx), cj * b, ((cj + 1) * b).min(ny));
-                for j in y0..y1 { for i in x0..x1 { if is_fluid(cidx(i, j, k0, nx, ny)) && is_fluid(cidx(i, j, k1, nx, ny)) { open += 1; } } }
-                open as f32 / b as f32
-            };
-            let mut push_edge = |diag_c: &mut [f32], u: usize, v: usize, k_e: f32, dir: [f32; 3]| {
-                if k_e > 0.0 {
-                    edges.push(GeodeSheafEdge {
-                        src: u as u32, dst: v as u32, stiffness: k_e, rest_len: b as f32,
-                        edge_dir: dir, strain: 0.0, edge_kind: GEODE_EDGE_SCALAR_FLUX, iso_ratio: 1.0,
-                    });
-                    diag_c[u] += k_e;
-                    diag_c[v] += k_e;
+            let open_faces = |ci: usize, cj: usize, ck: usize, axis: usize| -> f32 {
+                let lim = [nx, ny, nz];
+                let lo = [ci * b, cj * b, ck * b];
+                let hi = [
+                    ((ci + 1) * b).min(nx),
+                    ((cj + 1) * b).min(ny),
+                    ((ck + 1) * b).min(nz),
+                ];
+                let (c0, c1) = (lo[axis] + b - 1, lo[axis] + b);
+                let mut open = 0u32;
+                let a1 = (axis + 1) % 3;
+                let a2 = (axis + 2) % 3;
+                for v2 in lo[a2]..hi[a2] {
+                    for v1 in lo[a1]..hi[a1] {
+                        let (mut p0, mut p1) = ([0; 3], [0; 3]);
+                        (p0[axis], p0[a1], p0[a2]) = (c0, v1, v2);
+                        (p1[axis], p1[a1], p1[a2]) = (c1, v1, v2);
+                        if is_fluid(cidx(p0[0], p0[1], p0[2], nx, ny))
+                            && ((axis == 1 && c1 == lim[1])
+                                || is_fluid(cidx(p1[0], p1[1], p1[2], nx, ny)))
+                        {
+                            open += 1;
+                        }
+                    }
                 }
+                open as f32 / b as f32
             };
+            let mut push_edge =
+                |diag_c: &mut [f32], u: usize, v: usize, k_e: f32, dir: [f32; 3]| {
+                    if k_e > 0.0 {
+                        edges.push(GeodeSheafEdge {
+                            src: u as u32,
+                            dst: v as u32,
+                            stiffness: k_e,
+                            rest_len: b as f32,
+                            edge_dir: dir,
+                            strain: 0.0,
+                            edge_kind: GEODE_EDGE_SCALAR_FLUX,
+                            iso_ratio: 1.0,
+                        });
+                        diag_c[u] += k_e;
+                        diag_c[v] += k_e;
+                    }
+                };
             for ck in 0..bz {
                 let sz = brick_span(ck, nz);
                 for cj in 0..by {
@@ -701,13 +749,35 @@ impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
                             (cj * b) as f32 + 0.5 * sy as f32,
                             (ck * b) as f32 + 0.5 * sz as f32,
                         ]);
-                        if ci + 1 < bx { push_edge(&mut diag_c, u, cidx(ci + 1, cj, ck, bx, by), open_faces_x(ci, cj, ck), [1.0, 0.0, 0.0]); }
-                        if cj + 1 < by {
-                            push_edge(&mut diag_c, u, cidx(ci, cj + 1, ck, bx, by), open_faces_y(ci, cj, ck), [0.0, 1.0, 0.0]);
-                        } else if spec.open_top {
-                            diag_c[u] += open_faces_y(ci, cj, ck);
+                        if ci + 1 < bx {
+                            push_edge(
+                                &mut diag_c,
+                                u,
+                                cidx(ci + 1, cj, ck, bx, by),
+                                open_faces(ci, cj, ck, 0),
+                                [1.0, 0.0, 0.0],
+                            );
                         }
-                        if ck + 1 < bz { push_edge(&mut diag_c, u, cidx(ci, cj, ck + 1, bx, by), open_faces_z(ci, cj, ck), [0.0, 0.0, 1.0]); }
+                        if cj + 1 < by {
+                            push_edge(
+                                &mut diag_c,
+                                u,
+                                cidx(ci, cj + 1, ck, bx, by),
+                                open_faces(ci, cj, ck, 1),
+                                [0.0, 1.0, 0.0],
+                            );
+                        } else if spec.open_top {
+                            diag_c[u] += open_faces(ci, cj, ck, 1);
+                        }
+                        if ck + 1 < bz {
+                            push_edge(
+                                &mut diag_c,
+                                u,
+                                cidx(ci, cj, ck + 1, bx, by),
+                                open_faces(ci, cj, ck, 2),
+                                [0.0, 0.0, 1.0],
+                            );
+                        }
                     }
                 }
             }
@@ -716,7 +786,13 @@ impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
             let d_phys = diag_c
                 .iter()
                 .zip(&free_mask)
-                .map(|(&d, &f)| [if f { d.max(1e-4) } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                .map(|(&d, &f)| {
+                    let mut m = [0.0f32; 9];
+                    if f {
+                        m[0] = d.max(1e-4);
+                    }
+                    m
+                })
                 .collect();
             let g_phys = vec![[0.0f32; 3]; nb];
             let graph = GeodeSheafGraph {
@@ -735,21 +811,31 @@ impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
             let built: Arc<dyn SpdOperator> = Arc::from(
                 self.slot
                     .build_spd_operator_from_graph(&graph, &g_phys)
-                    .ok_or_else(|| OracleError::Backend("VariationalStepSlot does not expose graph SPD operator".to_owned()))??,
+                    .ok_or_else(|| {
+                        OracleError::Backend(
+                            "VariationalStepSlot does not expose graph SPD operator".to_owned(),
+                        )
+                    })??,
             );
             *cached_op = Some((spec.dims, spec.open_top, mask_hash, Arc::clone(&built)));
             built
         };
         r_c_3d.resize(nb * 3, 0.0);
         r_c_3d.fill(0.0);
-        for c in 0..nb { r_c_3d[c * 3] = r_c[c]; }
+        for c in 0..nb {
+            r_c_3d[c * 3] = r_c[c];
+        }
         z_c_3d.resize(nb * 3, 0.0);
         op.apply_spd(r_c_3d, z_c_3d)?;
         for k in 0..nz {
             for j in 0..ny {
                 for i in 0..nx {
                     let id = cidx(i, j, k, nx, ny);
-                    p_f[id] = if is_fluid(id) { z_c_3d[cidx(i / b, j / b, k / b, bx, by) * 3] as f32 } else { 0.0 };
+                    p_f[id] = if is_fluid(id) {
+                        z_c_3d[cidx(i / b, j / b, k / b, bx, by) * 3] as f32
+                    } else {
+                        0.0
+                    };
                 }
             }
         }
@@ -758,121 +844,22 @@ impl LinearPreconditionerSlot for GeodeCoarseBrickPreconditioner {
             None => apply_poisson_3d(spec.dims, spec.open_top, p_f, a_tmp),
         }
         for id in 0..n {
-            out_z[id] = if is_fluid(id) { omega * d_inv_r[id] + (p_f[id] - omega * inv_d[id] * a_tmp[id]) } else { 0.0 };
+            out_z[id] = if is_fluid(id) {
+                omega * d_inv_r[id] + (p_f[id] - omega * inv_d[id] * a_tmp[id])
+            } else {
+                0.0
+            };
         }
         Ok(())
     }
 }
 
-/// Select the active 3D fluid pressure preconditioner from `oracle_reg`, reusing a cached
-/// [`GeodeCoarseBrickPreconditioner`] across frames while `oracle_reg.manifest_digest()` is unchanged.
-pub fn select_fluid_preconditioner(
-    oracle_reg: &OracleRegistry,
-) -> Option<Arc<dyn LinearPreconditionerSlot>> {
-    if let Some(p) = oracle_reg.embedded.linear_preconditioner.as_ref().filter(|p| p.descriptor().kind != OracleBackendKind::ZeroModel) {
-        return Some(Arc::clone(p));
-    }
-    let slot = oracle_reg.embedded.variational_step.as_ref().filter(|s| s.descriptor().kind != OracleBackendKind::ZeroModel)?;
-    type CachedPrecondEntry = (u64, usize, Arc<dyn LinearPreconditionerSlot>);
-    static CACHE: std::sync::OnceLock<Mutex<Option<CachedPrecondEntry>>> = std::sync::OnceLock::new();
-    let (digest, ptr) = (oracle_reg.manifest_digest(), Arc::as_ptr(slot) as *const () as usize);
-    let mut guard = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((d, p, cached)) = guard.as_ref() && *d == digest && *p == ptr {
-        return Some(Arc::clone(cached));
-    }
-    let built: Arc<dyn LinearPreconditionerSlot> = Arc::new(GeodeCoarseBrickPreconditioner::new(Arc::clone(slot)));
-    *guard = Some((digest, ptr, Arc::clone(&built)));
-    Some(built)
-}
-
-/// Apply GEODE 2.0 Track 6 GENERIC conservative-flux SGS closure onto coarse 3D MAC velocity
-/// bricks and inject the momentum-conserving, energy-passive delta back onto interior MAC faces.
-pub fn apply_geode_sgs_mac_velocities(
-    dims: [usize; 3],
-    voxel_size: f32,
-    dt: f32,
-    u: &mut [f32],
-    v: &mut [f32],
-    w: &mut [f32],
-    slot: &dyn VariationalStepSlot,
-) -> Option<GeodeSgsReport> {
-    let [nx, ny, nz] = dims;
-    if nx < 2 || ny < 2 || nz < 2 || !(dt.is_finite() && dt > 0.0) {
-        return None;
-    }
-    let b = adaptive_brick_dim(dims);
-    let (bx, by, bz) = (nx.div_ceil(b), ny.div_ceil(b), nz.div_ceil(b));
-    let nb = bx * by * bz;
-    let (mut u_bricks, mut counts) = (vec![[0.0f32; 3]; nb], vec![0.0f32; nb]);
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let cid = cidx(i / b, j / b, k / b, bx, by);
-                u_bricks[cid][0] += 0.5 * (u[uidx(i, j, k, nx, ny)] + u[uidx(i + 1, j, k, nx, ny)]);
-                u_bricks[cid][1] += 0.5 * (v[vidx(i, j, k, nx, ny)] + v[vidx(i, j + 1, k, nx, ny)]);
-                u_bricks[cid][2] += 0.5 * (w[widx(i, j, k, nx, ny)] + w[widx(i, j, k + 1, nx, ny)]);
-                counts[cid] += 1.0;
-            }
-        }
-    }
-    for (ub, &c) in u_bricks.iter_mut().zip(&counts) {
-        let inv = 1.0 / c.max(1.0);
-        (ub[0], ub[1], ub[2]) = (ub[0] * inv, ub[1] * inv, ub[2] * inv);
-    }
-    let brick_h = (b as f32) * voxel_size.max(1e-5);
-    let mut edges = Vec::with_capacity(nb * 3);
-    for ck in 0..bz {
-        for cj in 0..by {
-            for ci in 0..bx {
-                let id = cidx(ci, cj, ck, bx, by) as u32;
-                if ci + 1 < bx { edges.push((id, cidx(ci + 1, cj, ck, bx, by) as u32, [1.0, 0.0, 0.0], brick_h)); }
-                if cj + 1 < by { edges.push((id, cidx(ci, cj + 1, ck, bx, by) as u32, [0.0, 1.0, 0.0], brick_h)); }
-                if ck + 1 < bz { edges.push((id, cidx(ci, cj, ck + 1, bx, by) as u32, [0.0, 0.0, 1.0], brick_h)); }
-            }
-        }
-    }
-    let u_orig = u_bricks.clone();
-    let rep = slot.apply_sgs_flux(&mut u_bricks, &edges, dt, brick_h)?;
-    if rep.ke_after > rep.ke_before + 1e-5 {
-        return None;
-    }
-    let du_brick: Vec<[f32; 3]> = u_bricks
-        .iter()
-        .zip(&u_orig)
-        .map(|(n_v, o_v)| [n_v[0] - o_v[0], n_v[1] - o_v[1], n_v[2] - o_v[2]])
-        .collect();
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 1..nx {
-                let (c0, c1) = (cidx((i - 1) / b, j / b, k / b, bx, by), cidx(i / b, j / b, k / b, bx, by));
-                u[uidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][0] + du_brick[c1][0]);
-            }
-        }
-    }
-    for k in 0..nz {
-        for j in 1..ny {
-            for i in 0..nx {
-                let (c0, c1) = (cidx(i / b, (j - 1) / b, k / b, bx, by), cidx(i / b, j / b, k / b, bx, by));
-                v[vidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][1] + du_brick[c1][1]);
-            }
-        }
-    }
-    for k in 1..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let (c0, c1) = (cidx(i / b, j / b, (k - 1) / b, bx, by), cidx(i / b, j / b, k / b, bx, by));
-                w[widx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][2] + du_brick[c1][2]);
-            }
-        }
-    }
-    Some(rep)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::advect::select_fluid_preconditioner;
     use super::*;
     use crate::fluid::{FluidConfig, FluidEmitter, FluidGrid};
-    use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper};
+    use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, OracleRegistry};
 
     #[test]
     fn geode_coarse_brick_preconditioner_is_exact_linear_spd_open_and_closed_neumann() {
@@ -907,22 +894,56 @@ mod tests {
             }
         }
         let u_m: Vec<f32> = (0..nm)
-            .map(|i| if mask[i] == 0 { ((i as f32) * 0.53).sin() } else { 99.0 })
+            .map(|i| {
+                if mask[i] == 0 {
+                    ((i as f32) * 0.53).sin()
+                } else {
+                    99.0
+                }
+            })
             .collect();
         let v_m: Vec<f32> = (0..nm)
-            .map(|i| if mask[i] == 0 { ((i as f32) * 1.07).cos() } else { -42.0 })
+            .map(|i| {
+                if mask[i] == 0 {
+                    ((i as f32) * 1.07).cos()
+                } else {
+                    -42.0
+                }
+            })
             .collect();
         let (mut mu_m, mut mv_m) = (vec![0.0f32; nm], vec![0.0f32; nm]);
-        precond.apply(&spec_m, Some(&mask), &u_m, &mut mu_m).unwrap();
-        precond.apply(&spec_m, Some(&mask), &v_m, &mut mv_m).unwrap();
+        precond
+            .apply(&spec_m, Some(&mask), &u_m, &mut mu_m)
+            .unwrap();
+        precond
+            .apply(&spec_m, Some(&mask), &v_m, &mut mv_m)
+            .unwrap();
         for i in 0..nm {
             if mask[i] != 0 {
                 assert_eq!(mu_m[i], 0.0, "solid cell must output 0");
             }
         }
-        let umv: f64 = u_m.iter().zip(&mv_m).enumerate().filter(|&(i, _)| mask[i] == 0).map(|(_, (&a, &b))| f64::from(a) * f64::from(b)).sum();
-        let vmu: f64 = v_m.iter().zip(&mu_m).enumerate().filter(|&(i, _)| mask[i] == 0).map(|(_, (&a, &b))| f64::from(a) * f64::from(b)).sum();
-        let umu: f64 = u_m.iter().zip(&mu_m).enumerate().filter(|&(i, _)| mask[i] == 0).map(|(_, (&a, &b))| f64::from(a) * f64::from(b)).sum();
+        let umv: f64 = u_m
+            .iter()
+            .zip(&mv_m)
+            .enumerate()
+            .filter(|&(i, _)| mask[i] == 0)
+            .map(|(_, (&a, &b))| f64::from(a) * f64::from(b))
+            .sum();
+        let vmu: f64 = v_m
+            .iter()
+            .zip(&mu_m)
+            .enumerate()
+            .filter(|&(i, _)| mask[i] == 0)
+            .map(|(_, (&a, &b))| f64::from(a) * f64::from(b))
+            .sum();
+        let umu: f64 = u_m
+            .iter()
+            .zip(&mu_m)
+            .enumerate()
+            .filter(|&(i, _)| mask[i] == 0)
+            .map(|(_, (&a, &b))| f64::from(a) * f64::from(b))
+            .sum();
         assert!((umv - vmu).abs() / umv.abs().max(1e-12) < 1e-5);
         assert!(umu > 0.0);
 

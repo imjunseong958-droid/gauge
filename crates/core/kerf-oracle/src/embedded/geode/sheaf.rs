@@ -214,15 +214,24 @@ impl GeodeSheafGraph {
             raw_edges.reserve(topo.col_idx.len());
             for i in 0..topo.row_ptr.len().saturating_sub(1).min(n) {
                 for e in (topo.row_ptr[i] as usize)..(topo.row_ptr[i + 1] as usize) {
-                    let Some(&j_u32) = topo.col_idx.get(e) else { continue };
+                    let Some(&j_u32) = topo.col_idx.get(e) else {
+                        continue;
+                    };
                     let j = j_u32 as usize;
                     if j >= n || i == j {
                         continue;
                     }
-                    let (u, v) = if i < j { (i as u32, j_u32) } else { (j_u32, i as u32) };
+                    let (u, v) = if i < j {
+                        (i as u32, j_u32)
+                    } else {
+                        (j_u32, i as u32)
+                    };
                     let k = topo.edge_stiffness.get(e).copied().unwrap_or(1.0).max(0.0);
                     let rl = topo.edge_rest_len.get(e).copied().unwrap_or(0.0).max(0.0);
-                    let ek = topo.edge_kind.and_then(|ks| ks.get(e).copied()).unwrap_or(GEODE_EDGE_ELASTIC);
+                    let ek = topo
+                        .edge_kind
+                        .and_then(|ks| ks.get(e).copied())
+                        .unwrap_or(GEODE_EDGE_ELASTIC);
                     raw_edges.push(((u, v), k, rl, ek));
                 }
             }
@@ -232,7 +241,8 @@ impl GeodeSheafGraph {
         let mut idx = 0usize;
         while idx < raw_edges.len() {
             let (u, v) = raw_edges[idx].0;
-            let (mut k_sum, mut rl_sum, mut ek, mut cnt) = (raw_edges[idx].1, raw_edges[idx].2, raw_edges[idx].3, 1u32);
+            let (mut k_sum, mut rl_sum, mut ek, mut cnt) =
+                (raw_edges[idx].1, raw_edges[idx].2, raw_edges[idx].3, 1u32);
             idx += 1;
             while idx < raw_edges.len() && raw_edges[idx].0 == (u, v) {
                 k_sum += raw_edges[idx].1;
@@ -245,7 +255,11 @@ impl GeodeSheafGraph {
             let k = (k_sum * inv_c).max(1e-12);
             let rl = rl_sum * inv_c;
             let (bu, bv) = ((u as usize) * 3, (v as usize) * 3);
-            let diff = [input.q[bv] - input.q[bu], input.q[bv + 1] - input.q[bu + 1], input.q[bv + 2] - input.q[bu + 2]];
+            let diff = [
+                input.q[bv] - input.q[bu],
+                input.q[bv + 1] - input.q[bu + 1],
+                input.q[bv + 2] - input.q[bu + 2],
+            ];
             let (e_hat, len) = safe_unit3(diff, 1e-8);
             let strain = if rl > 1e-6 { (len - rl) / rl } else { 0.0 };
             let iso_ratio = match ek {
@@ -266,9 +280,15 @@ impl GeodeSheafGraph {
             });
             let (k_perp, dk) = (transverse_ratio * k, k * (1.0 - transverse_ratio));
             let block = [
-                k_perp + dk * e_hat[0] * e_hat[0], dk * e_hat[0] * e_hat[1], dk * e_hat[0] * e_hat[2],
-                dk * e_hat[1] * e_hat[0], k_perp + dk * e_hat[1] * e_hat[1], dk * e_hat[1] * e_hat[2],
-                dk * e_hat[2] * e_hat[0], dk * e_hat[2] * e_hat[1], k_perp + dk * e_hat[2] * e_hat[2],
+                k_perp + dk * e_hat[0] * e_hat[0],
+                dk * e_hat[0] * e_hat[1],
+                dk * e_hat[0] * e_hat[2],
+                dk * e_hat[1] * e_hat[0],
+                k_perp + dk * e_hat[1] * e_hat[1],
+                dk * e_hat[1] * e_hat[2],
+                dk * e_hat[2] * e_hat[0],
+                dk * e_hat[2] * e_hat[1],
+                k_perp + dk * e_hat[2] * e_hat[2],
             ];
             for node_idx in [u as usize, v as usize] {
                 if free_mask[node_idx] {
@@ -304,7 +324,9 @@ impl GeodeSheafGraph {
             let tr_p = (d_phys[v][0] + d_phys[v][4] + d_phys[v][8]).max(1e-12);
             stiff_ratio[v] = (tr_s / tr_p).clamp(0.0, 1.0);
         }
-        let node_pos = (0..n).map(|v| [input.q[v * 3], input.q[v * 3 + 1], input.q[v * 3 + 2]]).collect();
+        let node_pos = (0..n)
+            .map(|v| [input.q[v * 3], input.q[v * 3 + 1], input.q[v * 3 + 2]])
+            .collect();
         Self {
             num_nodes: n,
             fiber_kind,
@@ -376,7 +398,11 @@ fn compute_mass_and_phi_d(
     let (mut t1, mut t2, mut t3) = ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
     for i in 0..num_nodes {
         let off = i * dd;
-        let (di, dmi, pi) = (&d_inv_sqrt[off..off + dd], &dm[off..off + dd], &p_active[off..off + dd]);
+        let (di, dmi, pi) = (
+            &d_inv_sqrt[off..off + dd],
+            &dm[off..off + dd],
+            &p_active[off..off + dd],
+        );
         mat_d_mul_into(dmi, di, d, &mut t1[..dd]);
         mat_d_mul_into(di, &t1[..dd], d, &mut t2[..dd]);
         mat_d_mul_into(&t2[..dd], pi, d, &mut t1[..dd]);
@@ -410,12 +436,20 @@ fn strength_of_connection_aggregate(
 ) -> (Vec<u32>, usize) {
     let dd = dof_dim * dof_dim;
     let trace_of = |u: usize| -> f32 {
-        (0..dof_dim).map(|k| d_phys[u * dd + k * dof_dim + k]).sum::<f32>().max(1e-12)
+        (0..dof_dim)
+            .map(|k| d_phys[u * dd + k * dof_dim + k])
+            .sum::<f32>()
+            .max(1e-12)
     };
     let mut scored: Vec<(f32, usize, usize)> = Vec::with_capacity(edges.len());
     for e in edges {
         let (u, v) = (e.src as usize, e.dst as usize);
-        if u == v || u >= num_nodes || v >= num_nodes || !(free_mask[u] && free_mask[v]) || fiber_kind[u] != fiber_kind[v] {
+        if u == v
+            || u >= num_nodes
+            || v >= num_nodes
+            || !(free_mask[u] && free_mask[v])
+            || fiber_kind[u] != fiber_kind[v]
+        {
             continue;
         }
         let aff = e.stiffness / ((trace_of(u) * trace_of(v)).sqrt() + 1e-12);
@@ -453,7 +487,10 @@ fn strength_of_connection_aggregate(
             cluster_size.push(1);
         }
     }
-    (cluster_id.into_iter().map(|c| c as u32).collect(), cluster_size.len())
+    (
+        cluster_id.into_iter().map(|c| c as u32).collect(),
+        cluster_size.len(),
+    )
 }
 
 fn coalesce_coarse_edges(
@@ -477,17 +514,29 @@ fn coalesce_coarse_edges(
         if cs == cd {
             continue;
         }
-        let (u, v, sign) = if cs < cd { (cs, cd, 1.0f32) } else { (cd, cs, -1.0f32) };
+        let (u, v, sign) = if cs < cd {
+            (cs, cd, 1.0f32)
+        } else {
+            (cd, cs, -1.0f32)
+        };
         let k = e.stiffness;
         let mid = prev_pos.map_or([0.0; 3], |pp| {
             let (ps, pd) = (pp[e.src as usize], pp[e.dst as usize]);
-            [0.5 * (ps[0] + pd[0]), 0.5 * (ps[1] + pd[1]), 0.5 * (ps[2] + pd[2])]
+            [
+                0.5 * (ps[0] + pd[0]),
+                0.5 * (ps[1] + pd[1]),
+                0.5 * (ps[2] + pd[2]),
+            ]
         });
         inter.push(InterEdge {
             key: (u, v),
             stiffness: k,
             w_len: k * e.rest_len,
-            w_dir: [k * sign * e.edge_dir[0], k * sign * e.edge_dir[1], k * sign * e.edge_dir[2]],
+            w_dir: [
+                k * sign * e.edge_dir[0],
+                k * sign * e.edge_dir[1],
+                k * sign * e.edge_dir[2],
+            ],
             w_strain: k * e.strain,
             w_iso: k * e.iso_ratio,
             w_mid: [k * mid[0], k * mid[1], k * mid[2]],
@@ -495,11 +544,21 @@ fn coalesce_coarse_edges(
         });
     }
     inter.sort_by_key(|x| x.key);
-    let (mut edges, mut mids, mut i) = (Vec::with_capacity(inter.len()), Vec::with_capacity(inter.len()), 0usize);
+    let (mut edges, mut mids, mut i) = (
+        Vec::with_capacity(inter.len()),
+        Vec::with_capacity(inter.len()),
+        0usize,
+    );
     while i < inter.len() {
         let (u, v) = inter[i].key;
         let (mut ks, mut ls, mut dir, mut strain, mut iso, mut mid, mut kind) = (
-            inter[i].stiffness, inter[i].w_len, inter[i].w_dir, inter[i].w_strain, inter[i].w_iso, inter[i].w_mid, inter[i].kind,
+            inter[i].stiffness,
+            inter[i].w_len,
+            inter[i].w_dir,
+            inter[i].w_strain,
+            inter[i].w_iso,
+            inter[i].w_mid,
+            inter[i].kind,
         );
         i += 1;
         while i < inter.len() && inter[i].key == (u, v) {
@@ -563,7 +622,11 @@ pub fn build_geode_amg_hierarchy_with_opts(
         d_inv0.extend_from_slice(&mat3_mul(&p, &mat3_mul(&is, &p)));
         p_act0.extend_from_slice(&p);
     }
-    let d_mass0 = graph.d_mass.as_ref().map(|dm| dm.iter().flat_map(|b| b.iter().copied()).collect::<Vec<_>>());
+    let d_mass0 = graph.d_mass.as_ref().map(|dm| {
+        dm.iter()
+            .flat_map(|b| b.iter().copied())
+            .collect::<Vec<_>>()
+    });
     let (m0, phi0) = compute_mass_and_phi_d(&d_inv0, d_mass0.as_deref(), &p_act0, n0, 3);
     let mut levels = vec![GeodeAmgLevel {
         num_nodes: n0,
@@ -626,7 +689,17 @@ pub fn build_geode_amg_hierarchy_with_opts(
         let (c_dof, d_coarse, d_mass_c, dc_sqrt, dc_inv, pc_act, r_blocks, p_c_opt, l_c_opt) =
             if do_6dof && prev.node_pos.is_some() {
                 let b6 = coarsen_level_6dof(prev, &f2c, n_coarse, &kind_c, &free_c, eps);
-                (6, b6.d_coarse, b6.d_mass_c, b6.dc_sqrt, b6.dc_inv, b6.pc_act, b6.r_blocks, Some(b6.p_c), Some(b6.l_c))
+                (
+                    6,
+                    b6.d_coarse,
+                    b6.d_mass_c,
+                    b6.dc_sqrt,
+                    b6.dc_inv,
+                    b6.pc_act,
+                    b6.r_blocks,
+                    Some(b6.p_c),
+                    Some(b6.l_c),
+                )
             } else {
                 let mut d_coarse = vec![0.0f32; n_coarse * 9];
                 let mut d_mass_c = prev.d_mass.as_ref().map(|_| vec![0.0f32; n_coarse * 9]);
@@ -644,7 +717,9 @@ pub fn build_geode_amg_hierarchy_with_opts(
                 let p_c_opt = prev.node_pos.as_deref().map(|prev_pos| {
                     let (mut w_sum, mut pc) = (vec![0.0f32; n_coarse], vec![[0.0f32; 3]; n_coarse]);
                     for i in 0..prev.num_nodes {
-                        let w = (prev.d_phys[i * 9] + prev.d_phys[i * 9 + 4] + prev.d_phys[i * 9 + 8]).max(1e-12);
+                        let w =
+                            (prev.d_phys[i * 9] + prev.d_phys[i * 9 + 4] + prev.d_phys[i * 9 + 8])
+                                .max(1e-12);
                         let c = f2c[i] as usize;
                         w_sum[c] += w;
                         for a in 0..3 {
@@ -659,7 +734,11 @@ pub fn build_geode_amg_hierarchy_with_opts(
                     }
                     pc
                 });
-                let (mut dc_sqrt, mut dc_inv, mut pc_act) = (vec![0.0f32; n_coarse * 9], vec![0.0f32; n_coarse * 9], vec![0.0f32; n_coarse * 9]);
+                let (mut dc_sqrt, mut dc_inv, mut pc_act) = (
+                    vec![0.0f32; n_coarse * 9],
+                    vec![0.0f32; n_coarse * 9],
+                    vec![0.0f32; n_coarse * 9],
+                );
                 for c in 0..n_coarse {
                     let mut dp = [0.0f32; 9];
                     dp.copy_from_slice(&d_coarse[c * 9..(c + 1) * 9]);
@@ -677,20 +756,25 @@ pub fn build_geode_amg_hierarchy_with_opts(
                     b.copy_from_slice(&prev.d_sqrt[i * 9..(i + 1) * 9]);
                     r_blocks[i * 9..(i + 1) * 9].copy_from_slice(&mat3_mul(&a, &b));
                 }
-                (3, d_coarse, d_mass_c, dc_sqrt, dc_inv, pc_act, r_blocks, p_c_opt, None)
+                (
+                    3, d_coarse, d_mass_c, dc_sqrt, dc_inv, pc_act, r_blocks, p_c_opt, None,
+                )
             };
 
-        let (mc, phic) = compute_mass_and_phi_d(&dc_inv, d_mass_c.as_deref(), &pc_act, n_coarse, c_dof);
+        let (mc, phic) =
+            compute_mass_and_phi_d(&dc_inv, d_mass_c.as_deref(), &pc_act, n_coarse, c_dof);
         let (coarse_edges, ce_mids) = coalesce_coarse_edges(prev, &f2c);
         let (j_src_c, j_dst_c) = if c_dof == 6 && use_true_sheaf {
             if let (Some(pc), Some(lc)) = (p_c_opt.as_deref(), l_c_opt.as_deref()) {
-                let (js, jd) = build_coarse_6dof_edge_maps(&coarse_edges, &ce_mids, pc, lc, &kind_c);
+                let (js, jd) =
+                    build_coarse_6dof_edge_maps(&coarse_edges, &ce_mids, pc, lc, &kind_c);
                 (Some(js), Some(jd))
             } else {
                 (None, None)
             }
         } else if c_dof == 3 && use_true_sheaf {
-            build_coarse_3dof_fsi_maps(&coarse_edges, &kind_c).map_or((None, None), |(js, jd)| (Some(js), Some(jd)))
+            build_coarse_3dof_fsi_maps(&coarse_edges, &kind_c)
+                .map_or((None, None), |(js, jd)| (Some(js), Some(jd)))
         } else {
             (None, None)
         };

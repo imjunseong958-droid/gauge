@@ -2,9 +2,7 @@
 //! decompositions, dimensionless rigid transfer basis $B_i$, Galerkin 6×6 coarsening, and
 //! kinematic 6×6 / 3×3 Cellular Sheaf edge restriction maps $(J_{\text{src}}, J_{\text{dst}})$.
 
-use super::sheaf::{
-    dot3, is_axial_fiber, is_polar_fiber, mat3_eye, GeodeAmgLevel, GeodeSheafEdge,
-};
+use super::sheaf::{dot3, is_axial_fiber, is_polar_fiber, mat3_eye, GeodeAmgLevel, GeodeSheafEdge};
 use super::spec::GEODE_FIBER_SCALAR_FIELD;
 
 /// Exact `f64` cyclic Jacobi eigendecomposition for symmetric `D×D` (`D = 3` or `6`) blocks.
@@ -419,7 +417,10 @@ pub(super) fn build_coarse_6dof_edge_maps(
         let jd = &mut j_dst[idx * 36..(idx + 1) * 36];
         let (u_pol, v_pol) = (is_polar_fiber(ku), is_polar_fiber(kv));
         let (u_ax, v_ax) = (is_axial_fiber(ku), is_axial_fiber(kv));
-        let (u_sc, v_sc) = (ku == GEODE_FIBER_SCALAR_FIELD, kv == GEODE_FIBER_SCALAR_FIELD);
+        let (u_sc, v_sc) = (
+            ku == GEODE_FIBER_SCALAR_FIELD,
+            kv == GEODE_FIBER_SCALAR_FIELD,
+        );
 
         if u_pol && v_pol {
             for a in 0..3 {
@@ -508,4 +509,138 @@ pub(super) fn build_coarse_3dof_fsi_maps(
         }
     }
     Some((j_src, j_dst))
+}
+
+impl super::CapsuleGeodeSlot {
+    /// Prepare AMG hierarchy and Level-0 inputs directly from a multiphysics [`GeodeSheafGraph`].
+    pub fn prepare_step_from_graph(
+        &self,
+        graph: &super::GeodeSheafGraph,
+        g_phys: &[[f32; 3]],
+    ) -> crate::OracleResult<super::GeodePreparedStep> {
+        use super::sheaf::{
+            build_geode_amg_hierarchy_with_opts, dot3, mat3_mul_vec, mat_d_mul_vec6_f32,
+            robust_scale,
+        };
+        use super::{mat3_from_slice, pad3_to6, Level0History};
+        use crate::embedded::VariationalStepMemory;
+
+        Self::validate_graph_dims(graph, g_phys)?;
+        let n = graph.num_nodes;
+        let hierarchy = build_geode_amg_hierarchy_with_opts(
+            graph,
+            self.hyper.num_levels,
+            1e-8,
+            self.hyper.use_6dof_coarse,
+            self.hyper.use_true_sheaf,
+        );
+        let lvl0 = &hierarchy.levels[0];
+        let (rigid_pairs, r6_inv_sqrt) = match (graph.rigid_pairs.as_ref(), graph.d_rigid6.as_ref())
+        {
+            (Some(pairs), Some(d6)) if !pairs.is_empty() && pairs.len() == d6.len() => {
+                let r6_inv: Vec<[f32; 36]> = d6
+                    .iter()
+                    .map(|blk| sym_sqrt_and_inv_sqrt_6x6(blk, 1e-8).1)
+                    .collect();
+                (Some(pairs.clone()), Some(r6_inv))
+            }
+            _ => (None, None),
+        };
+        let zm_mean = graph.nullspace_zero_mean.as_ref().map(|zm| {
+            let (s, c) = (0..n.min(zm.len()))
+                .filter(|&i| zm[i] && lvl0.free_mask[i])
+                .fold((0.0f64, 0usize), |(s, c), i| {
+                    (s + f64::from(g_phys[i][0]), c + 1)
+                });
+            if c > 0 {
+                (s / c as f64) as f32
+            } else {
+                0.0
+            }
+        });
+        let mut g_tilde0 = vec![[0.0f32; 6]; n];
+        for i in 0..n {
+            if lvl0.free_mask[i] {
+                let mut gp = g_phys[i];
+                if let (Some(mean), Some(zm)) = (zm_mean, graph.nullspace_zero_mean.as_ref())
+                    && i < zm.len()
+                    && zm[i]
+                {
+                    gp[0] -= mean;
+                }
+                if lvl0.fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD {
+                    (gp[1], gp[2]) = (0.0, 0.0);
+                }
+                g_tilde0[i] = pad3_to6(mat3_mul_vec(
+                    &mat3_from_slice(lvl0.block(&lvl0.d_inv_sqrt, i)),
+                    gp,
+                ));
+            }
+        }
+        if let (Some(pairs), Some(r6_list)) = (rigid_pairs.as_deref(), r6_inv_sqrt.as_deref()) {
+            for (&[li, ai], r6) in pairs.iter().zip(r6_list) {
+                let (l, a) = (li as usize, ai as usize);
+                if l < n && a < n && lvl0.free_mask[l] && lvl0.free_mask[a] {
+                    let (gl, ga) = (g_phys[l], g_phys[a]);
+                    let gt6 = mat_d_mul_vec6_f32(
+                        r6.as_slice(),
+                        6,
+                        [gl[0], gl[1], gl[2], ga[0], ga[1], ga[2]],
+                    );
+                    g_tilde0[l] = pad3_to6([gt6[0], gt6[1], gt6[2]]);
+                    g_tilde0[a] = pad3_to6([gt6[3], gt6[4], gt6[5]]);
+                }
+            }
+        }
+        let g_norms: Vec<f32> = g_tilde0
+            .iter()
+            .map(|gt| dot3([gt[0], gt[1], gt[2]], [gt[0], gt[1], gt[2]]).sqrt())
+            .collect();
+        let s_rob = robust_scale(&g_norms, 1e-12);
+        let mem = VariationalStepMemory::default();
+        let zeros = vec![[0.0f32; 6]; n];
+        Ok(self.prepare_step_from_hierarchy(
+            hierarchy,
+            Level0History {
+                g: g_tilde0,
+                s1: zeros.clone(),
+                s2: zeros.clone(),
+                y: zeros.clone(),
+                rt: zeros,
+                tr: vec![0.0; n],
+                s_rob,
+                iteration: 0,
+            },
+            rigid_pairs,
+            r6_inv_sqrt,
+            &mem,
+        ))
+    }
+
+    /// Build the exact global SPD preconditioner [`super::GeodeLinearOperator`] directly from a multiphysics [`super::GeodeSheafGraph`].
+    pub fn build_spd_operator_from_graph(
+        &self,
+        graph: &super::GeodeSheafGraph,
+        g_phys: &[[f32; 3]],
+    ) -> crate::OracleResult<super::GeodeLinearOperator> {
+        Self::validate_graph_dims(graph, g_phys)?;
+        if graph.num_nodes == 0 {
+            return Ok(super::GeodeLinearOperator {
+                hyper: self.hyper,
+                free_mask: Vec::new(),
+                fiber_kind: Vec::new(),
+                nullspace_zero_mean: graph.nullspace_zero_mean.clone(),
+                d_inv_sqrt: Vec::new(),
+                rigid_pairs: None,
+                r6_inv_sqrt: None,
+                coarse_poly_alphas: Vec::new(),
+                caches: Vec::new(),
+            });
+        }
+        let prep = self.prepare_step_from_graph(graph, g_phys)?;
+        let (ew, nh) = self.eval_level0_cpu(&prep);
+        let mut mem = crate::embedded::VariationalStepMemory::default();
+        let (op, _) = self.finish_operator_with_level0(prep, ew, &nh, &mut mem)?;
+        Ok(op)
+    }
 }

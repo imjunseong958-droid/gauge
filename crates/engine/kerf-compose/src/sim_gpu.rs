@@ -343,24 +343,46 @@ pub fn step_fluid_grid_gpu(
 ) -> Option<FluidStepStats> {
     let gpu = kerf_gpu::shared()?;
     let reg = kerf_oracle::global_oracle_registry();
-    let sgs = reg.embedded.variational_step.as_deref().filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
+    let sgs = reg
+        .embedded
+        .variational_step
+        .as_deref()
+        .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
     let (stats, used_gpu) = grid.step_with_gpu_hooks_and_sgs(
         emitters,
         dt,
         sgs,
         |dims, voxel_size, sor_iters, omega, open_top, u, v, w| {
             gpu.fluid_project_mac_3d(
-                FluidProjectParams { dims: [dims[0] as u32, dims[1] as u32, dims[2] as u32], voxel_size, sor_iters: sor_iters as u32, omega, open_top },
-                u, v, w,
+                FluidProjectParams {
+                    dims: [dims[0] as u32, dims[1] as u32, dims[2] as u32],
+                    voxel_size,
+                    sor_iters: sor_iters as u32,
+                    omega,
+                    open_top,
+                },
+                u,
+                v,
+                w,
             )
         },
         |dims, voxel_size, sub_dt, dissipation, u, v, w, scalar| {
             let u_dims = [dims[0] as u32, dims[1] as u32, dims[2] as u32];
-            let adv_p = FluidAdvectParams { dims: u_dims, voxel_size, dt: sub_dt, dissipation };
+            let adv_p = FluidAdvectParams {
+                dims: u_dims,
+                voxel_size,
+                dt: sub_dt,
+                dissipation,
+            };
             if dims[0] >= 16 && dims[1] >= 16 && dims[2] >= 16 {
                 let bricks = SparseBrickGrid::from_scalar_field(u_dims, scalar, 1e-4, 1);
                 if bricks.skipped_fraction() >= 0.40 {
-                    return gpu.fluid_sparse_advect_scalar_3d(adv_p, &bricks, MacVelocitySlice { u, v, w }, scalar);
+                    return gpu.fluid_sparse_advect_scalar_3d(
+                        adv_p,
+                        &bricks,
+                        MacVelocitySlice { u, v, w },
+                        scalar,
+                    );
                 }
             }
             gpu.fluid_advect_scalar_3d(adv_p, u, v, w, scalar)
@@ -1265,68 +1287,43 @@ fn shade_env_surface_aovs(
                 } else {
                     [0.24f32, 0.26, 0.29]
                 };
-                let ndl = env_dot3(nw, light_dir).max(0.0) as f32;
-                let half_v = env_norm3(
-                    [
-                        light_dir[0] - dir_world[0],
-                        light_dir[1] - dir_world[1],
-                        light_dir[2] - dir_world[2],
-                    ],
-                    light_dir,
-                );
-                let spec = env_dot3(nw, half_v).max(0.0).powf(24.0) as f32 * 0.25;
-                for k in 0..3 {
-                    rgb[3 * idx + k] = col[k] * (amb[k] + ndl * light_col[k]) + spec * light_col[k];
-                }
+                let shade = |nw: [f64; 3], col: [f32; 3]| {
+                    let ndl = env_dot3(nw, light_dir).max(0.0) as f32;
+                    let half_v =
+                        env_norm3([0, 1, 2].map(|k| light_dir[k] - dir_world[k]), light_dir);
+                    let spec = env_dot3(nw, half_v).max(0.0).powf(24.0) as f32 * 0.25;
+                    [0, 1, 2].map(|k| col[k] * (amb[k] + ndl * light_col[k]) + spec * light_col[k])
+                };
+                let lit = shade(nw, col);
                 let n_cam = env_norm3(pose.rot.inverse().rotate_vec(nw), [0.0, 0.0, -1.0]);
                 depth[idx] = z_g as f32;
-                world_xyz[3 * idx] = p_g[0] as f32;
-                world_xyz[3 * idx + 1] = p_g[1] as f32;
-                world_xyz[3 * idx + 2] = p_g[2] as f32;
-                normals_cam[3 * idx] = n_cam[0] as f32;
-                normals_cam[3 * idx + 1] = n_cam[1] as f32;
-                normals_cam[3 * idx + 2] = n_cam[2] as f32;
                 entity_id[idx] = 1;
-
+                for k in 0..3 {
+                    rgb[3 * idx + k] = lit[k];
+                    world_xyz[3 * idx + k] = p_g[k] as f32;
+                    normals_cam[3 * idx + k] = n_cam[k] as f32;
+                }
                 let p_prev_cam = prev_inv.apply_point(p_g);
                 if p_prev_cam[2] > 1e-4 {
-                    let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
-                    let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
-                    motion_bwd[2 * idx] = (prev_x - (px as f64 + 0.5)) as f32;
-                    motion_bwd[2 * idx + 1] = (prev_y - (py as f64 + 0.5)) as f32;
+                    motion_bwd[2 * idx] =
+                        (cx + fx * (p_prev_cam[0] / p_prev_cam[2]) - (px as f64 + 0.5)) as f32;
+                    motion_bwd[2 * idx + 1] =
+                        (cy + fy * (p_prev_cam[1] / p_prev_cam[2]) - (py as f64 + 0.5)) as f32;
                 }
             } else if let Some(src_ti) = mesh_hit {
                 let n_cam = sp.normal;
-                let nw = env_norm3(
-                    pose.rot.rotate_vec([
-                        f64::from(n_cam[0]),
-                        f64::from(n_cam[1]),
-                        f64::from(n_cam[2]),
-                    ]),
-                    [0.0, 1.0, 0.0],
-                );
-                let col = req.tri_colors[src_ti];
+                let nw = env_norm3(pose.rot.rotate_vec(n_cam.map(f64::from)), [0.0, 1.0, 0.0]);
                 let ndl = env_dot3(nw, light_dir).max(0.0) as f32;
-                let half_v = env_norm3(
-                    [
-                        light_dir[0] - dir_world[0],
-                        light_dir[1] - dir_world[1],
-                        light_dir[2] - dir_world[2],
-                    ],
-                    light_dir,
-                );
+                let half_v = env_norm3([0, 1, 2].map(|k| light_dir[k] - dir_world[k]), light_dir);
                 let spec = env_dot3(nw, half_v).max(0.0).powf(24.0) as f32 * 0.25;
+                let col = req.tri_colors[src_ti];
+                depth[idx] = sp.depth.max(0.0);
+                entity_id[idx] = req.tri_entity_ids[src_ti];
                 for k in 0..3 {
                     rgb[3 * idx + k] = col[k] * (amb[k] + ndl * light_col[k]) + spec * light_col[k];
+                    world_xyz[3 * idx + k] = sp.world[k];
+                    normals_cam[3 * idx + k] = n_cam[k];
                 }
-                depth[idx] = sp.depth.max(0.0);
-                world_xyz[3 * idx] = sp.world[0];
-                world_xyz[3 * idx + 1] = sp.world[1];
-                world_xyz[3 * idx + 2] = sp.world[2];
-                normals_cam[3 * idx] = n_cam[0];
-                normals_cam[3 * idx + 1] = n_cam[1];
-                normals_cam[3 * idx + 2] = n_cam[2];
-                entity_id[idx] = req.tri_entity_ids[src_ti];
                 if let Some([mx, my]) = sp.motion {
                     motion_bwd[2 * idx] = mx;
                     motion_bwd[2 * idx + 1] = my;

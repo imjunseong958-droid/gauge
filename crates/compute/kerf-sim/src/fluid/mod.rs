@@ -22,23 +22,21 @@ mod advect;
 mod mgpcg;
 mod sgs;
 
-pub use advect::AdvectionScheme;
+pub use advect::{apply_geode_sgs_mac_velocities, select_fluid_preconditioner, AdvectionScheme};
 pub use kerf_geom::vdb::{
     SparseVolume as SparseVolumeGrid, EMPTY_VOLUME_BLOCK as EMPTY_BLOCK,
     LEAF_VOXELS as VOLUME_BLOCK_VOXELS,
 };
-pub use mgpcg::{
-    apply_geode_sgs_mac_velocities, select_fluid_preconditioner, GeodeCoarseBrickPreconditioner,
-    MgVcyclePreconditioner, MgpcgWorkspace,
-};
+pub use mgpcg::{GeodeCoarseBrickPreconditioner, MgVcyclePreconditioner, MgpcgWorkspace};
 pub use sgs::{
     compute_stability_metrics, FluidStabilityMetrics, TurbulenceModel, WavePacketSgsConfig,
     WavePacketSgsSlot, WavePacketSgsState,
 };
 
 use advect::{
-    advect_scalars_maccormack, advect_velocities_maccormack, cidx, uidx, vidx, widx,
-    CovectorFlowMapState, MacCormackPaths, MacVelMut, MacVelTmp, VelocityView,
+    advect_scalars_maccormack, advect_velocities_maccormack, cidx, compute_max_divergence_raw,
+    enforce_boundary_velocities_raw, sor_color_pass, uidx, vidx, widx, CovectorFlowMapState,
+    MacCormackPaths, MacVelMut, MacVelTmp, VelocityView,
 };
 use kerf_oracle::LinearPreconditionerSlot;
 use rayon::prelude::*;
@@ -577,7 +575,16 @@ impl FluidGrid {
         advect_gpu: A,
     ) -> (FluidStepStats, bool)
     where
-        P: FnMut([usize; 3], f32, usize, f32, bool, &[f32], &[f32], &[f32]) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+        P: FnMut(
+            [usize; 3],
+            f32,
+            usize,
+            f32,
+            bool,
+            &[f32],
+            &[f32],
+            &[f32],
+        ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
         A: FnMut([usize; 3], f32, f32, f32, &[f32], &[f32], &[f32], &[f32]) -> Option<Vec<f32>>,
     {
         self.step_with_gpu_hooks_and_sgs(emitters, dt, None, project_gpu, advect_gpu)
@@ -594,7 +601,16 @@ impl FluidGrid {
         mut advect_gpu: A,
     ) -> (FluidStepStats, bool)
     where
-        P: FnMut([usize; 3], f32, usize, f32, bool, &[f32], &[f32], &[f32]) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+        P: FnMut(
+            [usize; 3],
+            f32,
+            usize,
+            f32,
+            bool,
+            &[f32],
+            &[f32],
+            &[f32],
+        ) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
         A: FnMut([usize; 3], f32, f32, f32, &[f32], &[f32], &[f32], &[f32]) -> Option<Vec<f32>>,
     {
         let dt = dt.max(1e-5);
@@ -609,8 +625,14 @@ impl FluidGrid {
         let mut used_gpu = false;
         let mut project_pass = |this: &mut Self| {
             if let Some((nu, nv, nw)) = project_gpu(
-                dims, this.cfg.voxel_size, this.cfg.pressure_iters, this.cfg.sor_omega,
-                this.cfg.open_top, &this.u, &this.v, &this.w,
+                dims,
+                this.cfg.voxel_size,
+                this.cfg.pressure_iters,
+                this.cfg.sor_omega,
+                this.cfg.open_top,
+                &this.u,
+                &this.v,
+                &this.w,
             ) && nu.len() == this.u.len()
                 && nv.len() == this.v.len()
                 && nw.len() == this.w.len()
@@ -629,9 +651,36 @@ impl FluidGrid {
         project_pass(self);
         let final_div = self.compute_max_divergence().min(max_div_after);
 
-        let dens_gpu = advect_gpu(dims, self.cfg.voxel_size, dt, 0.0, &self.u, &self.v, &self.w, &self.density);
-        let temp_gpu = advect_gpu(dims, self.cfg.voxel_size, dt, 0.0, &self.u, &self.v, &self.w, &self.temperature);
-        let fuel_gpu = advect_gpu(dims, self.cfg.voxel_size, dt, 0.0, &self.u, &self.v, &self.w, &self.fuel);
+        let dens_gpu = advect_gpu(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            0.0,
+            &self.u,
+            &self.v,
+            &self.w,
+            &self.density,
+        );
+        let temp_gpu = advect_gpu(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            0.0,
+            &self.u,
+            &self.v,
+            &self.w,
+            &self.temperature,
+        );
+        let fuel_gpu = advect_gpu(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            0.0,
+            &self.u,
+            &self.v,
+            &self.w,
+            &self.fuel,
+        );
         if let (Some(nd), Some(nt), Some(nf)) = (dens_gpu, temp_gpu, fuel_gpu)
             && nd.len() == self.density.len()
             && nt.len() == self.temperature.len()
@@ -725,19 +774,32 @@ impl FluidGrid {
                 let hy = ((whi[1] - org[1] as f64) * inv_h).ceil() as isize;
                 let lz = ((wlo[2] - org[2] as f64) * inv_h).floor() as isize;
                 let hz = ((whi[2] - org[2] as f64) * inv_h).ceil() as isize;
-                if hx < 1 || lx >= nx.saturating_sub(1) as isize
-                    || hy < 1 || ly >= ny.saturating_sub(1) as isize
-                    || hz < 1 || lz >= nz.saturating_sub(1) as isize
+                if hx < 1
+                    || lx >= nx.saturating_sub(1) as isize
+                    || hy < 1
+                    || ly >= ny.saturating_sub(1) as isize
+                    || hz < 1
+                    || lz >= nz.saturating_sub(1) as isize
                 {
                     continue;
                 }
                 (
-                    lx.max(1) as usize, hx.min(nx.saturating_sub(2) as isize) as usize,
-                    ly.max(1) as usize, hy.min(ny.saturating_sub(2) as isize) as usize,
-                    lz.max(1) as usize, hz.min(nz.saturating_sub(2) as isize) as usize,
+                    lx.max(1) as usize,
+                    hx.min(nx.saturating_sub(2) as isize) as usize,
+                    ly.max(1) as usize,
+                    hy.min(ny.saturating_sub(2) as isize) as usize,
+                    lz.max(1) as usize,
+                    hz.min(nz.saturating_sub(2) as isize) as usize,
                 )
             } else {
-                (1, nx.saturating_sub(2), 1, ny.saturating_sub(2), 1, nz.saturating_sub(2))
+                (
+                    1,
+                    nx.saturating_sub(2),
+                    1,
+                    ny.saturating_sub(2),
+                    1,
+                    nz.saturating_sub(2),
+                )
             };
 
             for k in k0..=k1 {
@@ -750,12 +812,26 @@ impl FluidGrid {
                         let sample = solid.query(p_world);
                         if sample.phi <= shell {
                             let cid = cidx(i, j, k, nx, ny);
-                            let u_cell = 0.5 * (self.u[uidx(i, j, k, nx, ny)] + self.u[uidx(i + 1, j, k, nx, ny)]) as f64;
-                            let v_cell = 0.5 * (self.v[vidx(i, j, k, nx, ny)] + self.v[vidx(i, j + 1, k, nx, ny)]) as f64;
-                            let w_cell = 0.5 * (self.w[widx(i, j, k, nx, ny)] + self.w[widx(i, j, k + 1, nx, ny)]) as f64;
+                            let u_cell = 0.5
+                                * (self.u[uidx(i, j, k, nx, ny)]
+                                    + self.u[uidx(i + 1, j, k, nx, ny)])
+                                    as f64;
+                            let v_cell = 0.5
+                                * (self.v[vidx(i, j, k, nx, ny)]
+                                    + self.v[vidx(i, j + 1, k, nx, ny)])
+                                    as f64;
+                            let w_cell = 0.5
+                                * (self.w[widx(i, j, k, nx, ny)]
+                                    + self.w[widx(i, j, k + 1, nx, ny)])
+                                    as f64;
                             let cell_mass = (1.2 + self.density[cid].max(0.0) as f64) * h3;
-                            let rel = [u_cell - sample.surface_vel[0], v_cell - sample.surface_vel[1], w_cell - sample.surface_vel[2]];
-                            let rel_speed = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
+                            let rel = [
+                                u_cell - sample.surface_vel[0],
+                                v_cell - sample.surface_vel[1],
+                                w_cell - sample.surface_vel[2],
+                            ];
+                            let rel_speed =
+                                (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
                             let coupling_frac = if sample.phi <= 0.0 {
                                 0.65
                             } else {
@@ -764,8 +840,16 @@ impl FluidGrid {
                             if coupling_frac <= 1e-9 {
                                 continue;
                             }
-                            let du = [-rel[0] * coupling_frac, -rel[1] * coupling_frac, -rel[2] * coupling_frac];
-                            let (dux, duy, duz) = ((0.5 * du[0]) as f32, (0.5 * du[1]) as f32, (0.5 * du[2]) as f32);
+                            let du = [
+                                -rel[0] * coupling_frac,
+                                -rel[1] * coupling_frac,
+                                -rel[2] * coupling_frac,
+                            ];
+                            let (dux, duy, duz) = (
+                                (0.5 * du[0]) as f32,
+                                (0.5 * du[1]) as f32,
+                                (0.5 * du[2]) as f32,
+                            );
                             self.u[uidx(i, j, k, nx, ny)] += dux;
                             self.u[uidx(i + 1, j, k, nx, ny)] += dux;
                             self.v[vidx(i, j, k, nx, ny)] += duy;
@@ -773,7 +857,8 @@ impl FluidGrid {
                             self.w[widx(i, j, k, nx, ny)] += duz;
                             self.w[widx(i, j, k + 1, nx, ny)] += duz;
                             reactions[si].add_impulse_with_mass(
-                                p_world, solid.pose.trans,
+                                p_world,
+                                solid.pose.trans,
                                 [-cell_mass * du[0], -cell_mass * du[1], -cell_mass * du[2]],
                                 cell_mass * coupling_frac,
                             );
@@ -797,7 +882,15 @@ impl FluidGrid {
         slot: &dyn kerf_oracle::VariationalStepSlot,
     ) -> Option<kerf_oracle::GeodeSgsReport> {
         let dims = [self.nx, self.ny, self.nz];
-        apply_geode_sgs_mac_velocities(dims, self.cfg.voxel_size, dt, &mut self.u, &mut self.v, &mut self.w, slot)
+        apply_geode_sgs_mac_velocities(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            &mut self.u,
+            &mut self.v,
+            &mut self.w,
+            slot,
+        )
     }
 
     fn apply_turbulence_or_sgs(
@@ -823,13 +916,22 @@ impl FluidGrid {
         };
         match model {
             TurbulenceModel::None => {}
-            TurbulenceModel::VorticityConfinement(eps) if eps > 0.0 => self.apply_vorticity_confinement(dt, eps),
+            TurbulenceModel::VorticityConfinement(eps) if eps > 0.0 => {
+                self.apply_vorticity_confinement(dt, eps)
+            }
             TurbulenceModel::VorticityConfinement(_) => {}
             TurbulenceModel::WavePacketSgs(cfg) => {
                 let state = self
                     .wp_sgs
                     .get_or_insert_with(|| WavePacketSgsState::new([self.nx, self.ny, self.nz]));
-                let _ = state.apply(cfg, self.cfg.voxel_size, dt, &mut self.u, &mut self.v, &mut self.w);
+                let _ = state.apply(
+                    cfg,
+                    self.cfg.voxel_size,
+                    dt,
+                    &mut self.u,
+                    &mut self.v,
+                    &mut self.w,
+                );
             }
         }
     }
@@ -988,50 +1090,24 @@ impl FluidGrid {
     }
 
     fn enforce_boundary_velocities(&mut self) {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        for k in 0..nz {
-            for j in 0..ny {
-                self.u[uidx(0, j, k, nx, ny)] = 0.0;
-                self.u[uidx(nx, j, k, nx, ny)] = 0.0;
-            }
-        }
-        for k in 0..nz {
-            for i in 0..nx {
-                self.v[vidx(i, 0, k, nx, ny)] = 0.0;
-                if !self.cfg.open_top {
-                    self.v[vidx(i, ny, k, nx, ny)] = 0.0;
-                }
-            }
-        }
-        for j in 0..ny {
-            for i in 0..nx {
-                self.w[widx(i, j, 0, nx, ny)] = 0.0;
-                self.w[widx(i, j, nz, nx, ny)] = 0.0;
-            }
-        }
+        enforce_boundary_velocities_raw(
+            [self.nx, self.ny, self.nz],
+            self.cfg.open_top,
+            &mut self.u,
+            &mut self.v,
+            &mut self.w,
+        );
     }
 
     /// Compute discrete $\max |\nabla\cdot\mathbf{u}|$ across all fluid cells.
     pub fn compute_max_divergence(&self) -> f32 {
-        let (nx, ny, nz) = (self.nx, self.ny, self.nz);
-        let inv_h = 1.0 / self.cfg.voxel_size;
-        (0..nz)
-            .into_par_iter()
-            .map(|k| {
-                let mut local_max = 0.0f32;
-                for j in 0..ny {
-                    for i in 0..nx {
-                        let d = ((self.u[uidx(i + 1, j, k, nx, ny)]
-                            - self.u[uidx(i, j, k, nx, ny)])
-                            + (self.v[vidx(i, j + 1, k, nx, ny)] - self.v[vidx(i, j, k, nx, ny)])
-                            + (self.w[widx(i, j, k + 1, nx, ny)] - self.w[widx(i, j, k, nx, ny)]))
-                            * inv_h;
-                        local_max = local_max.max(d.abs());
-                    }
-                }
-                local_max
-            })
-            .reduce(|| 0.0f32, f32::max)
+        compute_max_divergence_raw(
+            [self.nx, self.ny, self.nz],
+            self.cfg.voxel_size,
+            &self.u,
+            &self.v,
+            &self.w,
+        )
     }
 
     fn project_pressure(&mut self, dt: f32, precond: Option<&dyn LinearPreconditionerSlot>) -> f32 {
@@ -1201,64 +1277,6 @@ impl FluidGrid {
         );
         (density, temperature)
     }
-}
-
-fn sor_color_pass(
-    dims: [usize; 3],
-    open_top: bool,
-    omega: f32,
-    div: &[f32],
-    p_read: &[f32],
-    p_write: &mut [f32],
-    parity: usize,
-) {
-    let [nx, ny, nz] = dims;
-    let slab = nx * ny;
-    p_write
-        .par_chunks_mut(slab)
-        .enumerate()
-        .for_each(|(k, out_slab)| {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let local = i + nx * j;
-                    let id = k * slab + local;
-                    if (i + j + k) & 1 != parity {
-                        out_slab[local] = p_read[id];
-                        continue;
-                    }
-                    let mut sum = 0.0f32;
-                    let mut deg = 0.0f32;
-                    if i > 0 {
-                        sum += p_read[id - 1];
-                        deg += 1.0;
-                    }
-                    if i + 1 < nx {
-                        sum += p_read[id + 1];
-                        deg += 1.0;
-                    }
-                    if j > 0 {
-                        sum += p_read[id - nx];
-                        deg += 1.0;
-                    }
-                    if j + 1 < ny {
-                        sum += p_read[id + nx];
-                        deg += 1.0;
-                    } else if open_top {
-                        deg += 1.0;
-                    }
-                    if k > 0 {
-                        sum += p_read[id - slab];
-                        deg += 1.0;
-                    }
-                    if k + 1 < nz {
-                        sum += p_read[id + slab];
-                        deg += 1.0;
-                    }
-                    let gs = (sum + div[id]) / deg;
-                    out_slab[local] = p_read[id] + omega * (gs - p_read[id]);
-                }
-            }
-        });
 }
 
 #[cfg(test)]

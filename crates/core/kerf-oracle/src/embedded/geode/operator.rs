@@ -140,7 +140,10 @@ pub(super) fn apply_symmetric_sheaf_filter_into(
                 mat_d_mul_f64(lvl.block(&lvl.d_inv_sqrt, j), d, out[j]),
             )
         } else {
-            let (di, dj) = (f64::from(cache.inv_sqrt_deg[i]), f64::from(cache.inv_sqrt_deg[j]));
+            let (di, dj) = (
+                f64::from(cache.inv_sqrt_deg[i]),
+                f64::from(cache.inv_sqrt_deg[j]),
+            );
             let (mut a, mut b) = ([0.0; 6], [0.0; 6]);
             for k in 0..d {
                 (a[k], b[k]) = (out[i][k] * di, out[j][k] * dj);
@@ -148,9 +151,16 @@ pub(super) fn apply_symmetric_sheaf_filter_into(
             (a, b)
         };
         let (wp, wt) = (f64::from(w_par_slice[idx]), f64::from(w_perp_slice[idx]));
-        let w = f64::from(if use_true_sheaf { cache.edge_k_norm[idx] } else { e.stiffness.max(1e-12) });
+        let w = f64::from(if use_true_sheaf {
+            cache.edge_k_norm[idx]
+        } else {
+            e.stiffness.max(1e-12)
+        });
         if let Some((j_src, j_dst)) = j_maps {
-            let (js, jd) = (&j_src[idx * dd..(idx + 1) * dd], &j_dst[idx * dd..(idx + 1) * dd]);
+            let (js, jd) = (
+                &j_src[idx * dd..(idx + 1) * dd],
+                &j_dst[idx * dd..(idx + 1) * dd],
+            );
             let (ji, jj) = (mat_d_mul_f64(js, d, ui), mat_d_mul_f64(jd, d, uj));
             let mut bv = [0.0f64; 6];
             for k in 0..d {
@@ -161,7 +171,11 @@ pub(super) fn apply_symmetric_sheaf_filter_into(
                 && dot3(e.edge_dir, e.edge_dir) > 0.25;
             let mut w_mb = [0.0f64; 6];
             if use_aniso && is_spatial {
-                let eh = [f64::from(e.edge_dir[0]), f64::from(e.edge_dir[1]), f64::from(e.edge_dir[2])];
+                let eh = [
+                    f64::from(e.edge_dir[0]),
+                    f64::from(e.edge_dir[1]),
+                    f64::from(e.edge_dir[2]),
+                ];
                 let p = bv[0] * eh[0] + bv[1] * eh[1] + bv[2] * eh[2];
                 for a in 0..3 {
                     let b_par = p * eh[a];
@@ -187,7 +201,11 @@ pub(super) fn apply_symmetric_sheaf_filter_into(
         if e.edge_kind == GEODE_EDGE_FSI_COUPLE {
             let src_sc = lvl.fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD;
             let sign = if src_sc { 1.0f64 } else { -1.0f64 };
-            let ne = [sign * f64::from(e.edge_dir[0]), sign * f64::from(e.edge_dir[1]), sign * f64::from(e.edge_dir[2])];
+            let ne = [
+                sign * f64::from(e.edge_dir[0]),
+                sign * f64::from(e.edge_dir[1]),
+                sign * f64::from(e.edge_dir[2]),
+            ];
             let diff0 = if src_sc {
                 ui[0] - dot3_f64(ne, [uj[0], uj[1], uj[2]])
             } else {
@@ -208,9 +226,14 @@ pub(super) fn apply_symmetric_sheaf_filter_into(
             continue;
         }
         let bv = [ui[0] - uj[0], ui[1] - uj[1], ui[2] - uj[2]];
-        let is_spatial = e.edge_kind != GEODE_EDGE_SCALAR_FLUX && dot3(e.edge_dir, e.edge_dir) > 0.25;
+        let is_spatial =
+            e.edge_kind != GEODE_EDGE_SCALAR_FLUX && dot3(e.edge_dir, e.edge_dir) > 0.25;
         let mb = if use_aniso && is_spatial {
-            let eh = [f64::from(e.edge_dir[0]), f64::from(e.edge_dir[1]), f64::from(e.edge_dir[2])];
+            let eh = [
+                f64::from(e.edge_dir[0]),
+                f64::from(e.edge_dir[1]),
+                f64::from(e.edge_dir[2]),
+            ];
             let p = dot3_f64(bv, eh);
             let b_par = [p * eh[0], p * eh[1], p * eh[2]];
             [
@@ -257,7 +280,11 @@ fn apply_local_spd_into(
     out: &mut Vec<[f64; 6]>,
 ) {
     let lvl = &cache.level;
-    let (d, rank_scale, n) = (lvl.dof_dim, if is_smooth { 0.5f64 } else { 1.0f64 }, v.len());
+    let (d, rank_scale, n) = (
+        lvl.dof_dim,
+        if is_smooth { 0.5f64 } else { 1.0f64 },
+        v.len(),
+    );
     out.resize(n, [0.0; 6]);
     for i in 0..n {
         if !lvl.free_mask[i] {
@@ -270,7 +297,10 @@ fn apply_local_spd_into(
             let cs = f64::from(cache.c_smooth0[i]);
             (cs, cs)
         } else {
-            (f64::from(cache.c_diag0_pol[i]), f64::from(cache.c_diag0_rot[i]))
+            (
+                f64::from(cache.c_diag0_pol[i]),
+                f64::from(cache.c_diag0_rot[i]),
+            )
         };
         let mut acc = [c_pol * vi[0], c_pol * vi[1], c_pol * vi[2], 0.0, 0.0, 0.0];
         if d == 6 {
@@ -279,8 +309,12 @@ fn apply_local_spd_into(
         for r in 0..4 {
             let ur = cache.u_basis[i][r];
             let u = [
-                f64::from(ur[0]), f64::from(ur[1]), f64::from(ur[2]),
-                f64::from(ur[3]), f64::from(ur[4]), f64::from(ur[5]),
+                f64::from(ur[0]),
+                f64::from(ur[1]),
+                f64::from(ur[2]),
+                f64::from(ur[3]),
+                f64::from(ur[4]),
+                f64::from(ur[5]),
             ];
             let coeff = rank_scale * f64::from(cache.c_rank[i][r]) * dot6_f64(u, vi);
             for k in 0..d {
@@ -383,7 +417,14 @@ impl GeodeLinearOperator {
         with_apply_scratch(|scratch| {
             scratch.r_tilde.resize(v_tilde.len(), [0.0; 6]);
             for (dst, src) in scratch.r_tilde.iter_mut().zip(v_tilde) {
-                *dst = [f64::from(src[0]), f64::from(src[1]), f64::from(src[2]), 0.0, 0.0, 0.0];
+                *dst = [
+                    f64::from(src[0]),
+                    f64::from(src[1]),
+                    f64::from(src[2]),
+                    0.0,
+                    0.0,
+                    0.0,
+                ];
             }
             self.apply_whitened_into(&scratch.r_tilde, &mut scratch.z_tilde, &mut scratch.work);
             for (dst, src) in out.iter_mut().zip(&scratch.z_tilde) {
@@ -475,10 +516,24 @@ impl GeodeLinearOperator {
             if poly.us.len() < m_ord {
                 poly.us.resize_with(m_ord, Vec::new);
             }
-            apply_symmetric_sheaf_filter_into(cache, we, (aniso, true_sheaf), &ls.v_phi, &mut poly.us[0], &mut ls.lap);
+            apply_symmetric_sheaf_filter_into(
+                cache,
+                we,
+                (aniso, true_sheaf),
+                &ls.v_phi,
+                &mut poly.us[0],
+                &mut ls.lap,
+            );
             for m in 1..m_ord {
                 let (prev, cur) = poly.us.split_at_mut(m);
-                apply_symmetric_sheaf_filter_into(cache, we, (aniso, true_sheaf), &prev[m - 1], &mut cur[0], &mut ls.lap);
+                apply_symmetric_sheaf_filter_into(
+                    cache,
+                    we,
+                    (aniso, true_sheaf),
+                    &prev[m - 1],
+                    &mut cur[0],
+                    &mut ls.lap,
+                );
             }
             poly.w.resize(n, [0.0; 6]);
             poly.w.fill([0.0; 6]);
@@ -490,25 +545,65 @@ impl GeodeLinearOperator {
                         poly.w[i][k] += alpha * poly.tmp[i][k];
                     }
                 }
-                apply_symmetric_sheaf_filter_into(cache, we, (aniso, true_sheaf), &poly.w, &mut ls.smooth_raw, &mut ls.lap);
+                apply_symmetric_sheaf_filter_into(
+                    cache,
+                    we,
+                    (aniso, true_sheaf),
+                    &poly.w,
+                    &mut ls.smooth_raw,
+                    &mut ls.lap,
+                );
                 std::mem::swap(&mut poly.w, &mut ls.smooth_raw);
             }
             std::mem::swap(&mut ls.smooth_raw, &mut poly.w);
         } else {
-            apply_symmetric_sheaf_filter_into(cache, we, (aniso, true_sheaf), &ls.v_phi, &mut ls.sv, &mut ls.lap);
+            apply_symmetric_sheaf_filter_into(
+                cache,
+                we,
+                (aniso, true_sheaf),
+                &ls.v_phi,
+                &mut ls.sv,
+                &mut ls.lap,
+            );
             apply_local_spd_into(cache, &ls.sv, true, &mut ls.mid);
             if lvl_idx + 1 < self.caches.len() {
                 let next_lvl = &self.caches[lvl_idx + 1].level;
                 let c_gain = f64::from(cache.coarse_gain);
                 if self.hyper.use_smoothed_prolongation && !lvl.edges.is_empty() {
                     let wp = (&cache.edge_w_prol[..], &cache.edge_w_prol[..]);
-                    apply_symmetric_sheaf_filter_into(cache, wp, (false, true_sheaf), &ls.sv, &mut ls.prol_tmp, &mut ls.lap);
+                    apply_symmetric_sheaf_filter_into(
+                        cache,
+                        wp,
+                        (false, true_sheaf),
+                        &ls.sv,
+                        &mut ls.prol_tmp,
+                        &mut ls.lap,
+                    );
                     restrict_vec_f64_into(&ls.prol_tmp, next_lvl, &mut ls.coarse_in);
-                    self.apply_level_into(lvl_idx + 1, &ls.coarse_in, &mut ls.coarse_out, rest, poly);
+                    self.apply_level_into(
+                        lvl_idx + 1,
+                        &ls.coarse_in,
+                        &mut ls.coarse_out,
+                        rest,
+                        poly,
+                    );
                     ls.prol_tmp.resize(n, [0.0; 6]);
                     ls.prol_tmp.fill([0.0; 6]);
-                    prolongate_add_f64_into(&ls.coarse_out, next_lvl, 1.0, &lvl.free_mask, &mut ls.prol_tmp);
-                    apply_symmetric_sheaf_filter_into(cache, wp, (false, true_sheaf), &ls.prol_tmp, &mut ls.prol_out, &mut ls.lap);
+                    prolongate_add_f64_into(
+                        &ls.coarse_out,
+                        next_lvl,
+                        1.0,
+                        &lvl.free_mask,
+                        &mut ls.prol_tmp,
+                    );
+                    apply_symmetric_sheaf_filter_into(
+                        cache,
+                        wp,
+                        (false, true_sheaf),
+                        &ls.prol_tmp,
+                        &mut ls.prol_out,
+                        &mut ls.lap,
+                    );
                     for i in 0..n {
                         if lvl.free_mask[i] {
                             for k in 0..d {
@@ -518,11 +613,30 @@ impl GeodeLinearOperator {
                     }
                 } else {
                     restrict_vec_f64_into(&ls.sv, next_lvl, &mut ls.coarse_in);
-                    self.apply_level_into(lvl_idx + 1, &ls.coarse_in, &mut ls.coarse_out, rest, poly);
-                    prolongate_add_f64_into(&ls.coarse_out, next_lvl, c_gain, &lvl.free_mask, &mut ls.mid);
+                    self.apply_level_into(
+                        lvl_idx + 1,
+                        &ls.coarse_in,
+                        &mut ls.coarse_out,
+                        rest,
+                        poly,
+                    );
+                    prolongate_add_f64_into(
+                        &ls.coarse_out,
+                        next_lvl,
+                        c_gain,
+                        &lvl.free_mask,
+                        &mut ls.mid,
+                    );
                 }
             }
-            apply_symmetric_sheaf_filter_into(cache, we, (aniso, true_sheaf), &ls.mid, &mut ls.smooth_raw, &mut ls.lap);
+            apply_symmetric_sheaf_filter_into(
+                cache,
+                we,
+                (aniso, true_sheaf),
+                &ls.mid,
+                &mut ls.smooth_raw,
+                &mut ls.lap,
+            );
         }
 
         out.resize(n, [0.0; 6]);
@@ -597,13 +711,19 @@ impl GeodeLinearOperator {
                 scratch.r_tilde[i] = [0.0; 6];
             }
         }
-        if let (Some(pairs), Some(r6_list)) = (self.rigid_pairs.as_deref(), self.r6_inv_sqrt.as_deref()) {
+        if let (Some(pairs), Some(r6_list)) =
+            (self.rigid_pairs.as_deref(), self.r6_inv_sqrt.as_deref())
+        {
             for (&[li, ai], r6) in pairs.iter().zip(r6_list) {
                 let (l, a) = (li as usize, ai as usize);
                 if l < n && a < n && self.free_mask[l] && self.free_mask[a] {
                     let x6 = [
-                        scratch.r_proj[l][0], scratch.r_proj[l][1], scratch.r_proj[l][2],
-                        scratch.r_proj[a][0], scratch.r_proj[a][1], scratch.r_proj[a][2],
+                        scratch.r_proj[l][0],
+                        scratch.r_proj[l][1],
+                        scratch.r_proj[l][2],
+                        scratch.r_proj[a][0],
+                        scratch.r_proj[a][1],
+                        scratch.r_proj[a][2],
                     ];
                     let y6 = mat_d_mul_f64(r6, 6, x6);
                     scratch.r_tilde[l] = [y6[0], y6[1], y6[2], 0.0, 0.0, 0.0];
@@ -620,34 +740,33 @@ impl GeodeLinearOperator {
                 [0.0; 3]
             };
         }
-        if let (Some(pairs), Some(r6_list)) = (self.rigid_pairs.as_deref(), self.r6_inv_sqrt.as_deref()) {
+        if let (Some(pairs), Some(r6_list)) =
+            (self.rigid_pairs.as_deref(), self.r6_inv_sqrt.as_deref())
+        {
             for (&[li, ai], r6) in pairs.iter().zip(r6_list) {
                 let (l, a) = (li as usize, ai as usize);
                 if l < n && a < n && self.free_mask[l] && self.free_mask[a] {
-                    let x6 = [
-                        scratch.z_tilde[l][0], scratch.z_tilde[l][1], scratch.z_tilde[l][2],
-                        scratch.z_tilde[a][0], scratch.z_tilde[a][1], scratch.z_tilde[a][2],
-                    ];
-                    let y6 = mat_d_mul_f64(r6, 6, x6);
-                    scratch.r_proj[l] = mask_stalk3_f64([y6[0], y6[1], y6[2]], true, self.fiber_kind[l]);
-                    scratch.r_proj[a] = mask_stalk3_f64([y6[3], y6[4], y6[5]], true, self.fiber_kind[a]);
+                    let (zl, za) = (scratch.z_tilde[l], scratch.z_tilde[a]);
+                    let y6 = mat_d_mul_f64(r6, 6, [zl[0], zl[1], zl[2], za[0], za[1], za[2]]);
+                    scratch.r_proj[l] =
+                        mask_stalk3_f64([y6[0], y6[1], y6[2]], true, self.fiber_kind[l]);
+                    scratch.r_proj[a] =
+                        mask_stalk3_f64([y6[3], y6[4], y6[5]], true, self.fiber_kind[a]);
                 }
             }
         }
         if let Some(zm) = &self.nullspace_zero_mean {
-            let (mut s, mut c) = (0.0f64, 0usize);
-            for i in 0..n.min(zm.len()) {
-                if zm[i] && self.free_mask[i] {
-                    s += scratch.r_proj[i][0];
-                    c += 1;
-                }
-            }
+            let active = |i: usize| zm[i] && self.free_mask[i];
+            let m_len = n.min(zm.len());
+            let (s, c) = (0..m_len)
+                .filter(|&i| active(i))
+                .fold((0.0f64, 0usize), |(s, c), i| {
+                    (s + scratch.r_proj[i][0], c + 1)
+                });
             if c > 0 {
-                let m = s / c as f64;
-                for i in 0..n.min(zm.len()) {
-                    if zm[i] && self.free_mask[i] {
-                        scratch.r_proj[i][0] -= m;
-                    }
+                let mean = s / c as f64;
+                for i in (0..m_len).filter(|&i| active(i)) {
+                    scratch.r_proj[i][0] -= mean;
                 }
             }
         }
@@ -660,12 +779,12 @@ impl GeodeLinearOperator {
         with_apply_scratch(|scratch| {
             scratch.r_proj.resize(n, [0.0; 3]);
             scratch.r_proj.fill([0.0; 3]);
-            for i in 0..n.min(r_phys.len()) {
-                scratch.r_proj[i] = [f64::from(r_phys[i][0]), f64::from(r_phys[i][1]), f64::from(r_phys[i][2])];
+            for (dst, &src) in scratch.r_proj.iter_mut().zip(r_phys) {
+                *dst = src.map(f64::from);
             }
             self.apply_physical_core(scratch);
-            for i in 0..n {
-                z_phys[i] = [scratch.r_proj[i][0] as f32, scratch.r_proj[i][1] as f32, scratch.r_proj[i][2] as f32];
+            for (dst, &src) in z_phys.iter_mut().zip(&scratch.r_proj) {
+                *dst = src.map(|v| v as f32);
             }
         });
         z_phys
@@ -676,17 +795,18 @@ impl SpdOperator for GeodeLinearOperator {
     fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> OracleResult<()> {
         let n = self.free_mask.len();
         if r.len() != n * 3 || z_out.len() != n * 3 {
-            return Err(OracleError::InvalidInput("GeodeLinearOperator dimension mismatch".to_owned()));
+            return Err(OracleError::InvalidInput(
+                "GeodeLinearOperator dimension mismatch".to_owned(),
+            ));
         }
         with_apply_scratch(|scratch| {
             scratch.r_proj.resize(n, [0.0; 3]);
-            for i in 0..n {
-                scratch.r_proj[i] = [r[i * 3], r[i * 3 + 1], r[i * 3 + 2]];
+            for (i, dst) in scratch.r_proj.iter_mut().enumerate() {
+                *dst = [r[i * 3], r[i * 3 + 1], r[i * 3 + 2]];
             }
             self.apply_physical_core(scratch);
-            for i in 0..n {
-                (z_out[i * 3], z_out[i * 3 + 1], z_out[i * 3 + 2]) =
-                    (scratch.r_proj[i][0], scratch.r_proj[i][1], scratch.r_proj[i][2]);
+            for (i, &src) in scratch.r_proj.iter().enumerate() {
+                z_out[i * 3..i * 3 + 3].copy_from_slice(&src);
             }
         });
         Ok(())

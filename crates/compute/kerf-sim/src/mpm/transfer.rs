@@ -314,30 +314,48 @@ pub(super) fn g2p_and_update_particles(
         let gx = (p.pos[0] - origin[0]) * inv_dx;
         let gy = (p.pos[1] - origin[1]) * inv_dx;
         let gz = (p.pos[2] - origin[2]) * inv_dx;
-        let (bx, by, bz) = ((gx - 0.5).floor() as isize, (gy - 0.5).floor() as isize, (gz - 0.5).floor() as isize);
+        let (bx, by, bz) = (
+            (gx - 0.5).floor() as isize,
+            (gy - 0.5).floor() as isize,
+            (gz - 0.5).floor() as isize,
+        );
         let (fx, fy, fz) = (gx - bx as f64, gy - by as f64, gz - bz as f64);
-        let (wx, wy, wz) = (bspline_weights(fx), bspline_weights(fy), bspline_weights(fz));
+        let (wx, wy, wz) = (
+            bspline_weights(fx),
+            bspline_weights(fy),
+            bspline_weights(fz),
+        );
         let (mut v_pic, mut v_prev_pic, mut new_c) = ([0.0; 3], [0.0; 3], super::ZERO3);
         for (dz, &wzk) in wz.iter().enumerate() {
             let iz = bz + dz as isize;
-            if iz < 0 || iz >= nz as isize { continue; }
+            if iz < 0 || iz >= nz as isize {
+                continue;
+            }
             let dpos_z = (dz as f64 - fz) * dx;
             let base_z = iz as usize * stride_z;
             for (dy, &wyj) in wy.iter().enumerate() {
                 let iy = by + dy as isize;
-                if iy < 0 || iy >= ny as isize { continue; }
+                if iy < 0 || iy >= ny as isize {
+                    continue;
+                }
                 let dpos_y = (dy as f64 - fy) * dx;
                 let w_yz = wyj * wzk;
                 let base_yz = base_z + iy as usize * stride_y;
                 for (dx_i, &wxi) in wx.iter().enumerate() {
                     let ix = bx + dx_i as isize;
-                    if ix < 0 || ix >= nx as isize { continue; }
+                    if ix < 0 || ix >= nx as isize {
+                        continue;
+                    }
                     let w = wxi * w_yz;
-                    if w <= 0.0 { continue; }
+                    if w <= 0.0 {
+                        continue;
+                    }
                     let dpos_x = (dx_i as f64 - fx) * dx;
                     let idx = base_yz + ix as usize;
                     let gv = [grid_vx[idx], grid_vy[idx], grid_vz[idx]];
-                    for a in 0..3 { v_pic[a] += w * gv[a]; }
+                    for a in 0..3 {
+                        v_pic[a] += w * gv[a];
+                    }
                     if let Some((pvx, pvy, pvz)) = prev_grid_vel {
                         v_prev_pic[0] += w * pvx[idx];
                         v_prev_pic[1] += w * pvy[idx];
@@ -353,9 +371,12 @@ pub(super) fn g2p_and_update_particles(
             }
         }
         p.vel = if prev_grid_vel.is_some() && flip_ratio > 0.0 {
-            let wall_dist = (0..3).map(|k| (p.pos[k] - min_pos[k]).min(max_pos[k] - p.pos[k])).fold(f64::INFINITY, f64::min);
+            let wall_dist = (0..3)
+                .map(|k| (p.pos[k] - min_pos[k]).min(max_pos[k] - p.pos[k]))
+                .fold(f64::INFINITY, f64::min);
             let alpha = flip_ratio * (wall_dist / dx).clamp(0.0, 1.0);
-            [0, 1, 2].map(|k| (1.0 - alpha) * v_pic[k] + alpha * (p.vel[k] + v_pic[k] - v_prev_pic[k]))
+            [0, 1, 2]
+                .map(|k| (1.0 - alpha) * v_pic[k] + alpha * (p.vel[k] + v_pic[k] - v_prev_pic[k]))
         } else {
             v_pic
         };
@@ -364,10 +385,14 @@ pub(super) fn g2p_and_update_particles(
             let next_x = p.pos[k] + dt * v_pic[k];
             if next_x < min_pos[k] {
                 p.pos[k] = min_pos[k];
-                if p.vel[k] < 0.0 { p.vel[k] = 0.0; }
+                if p.vel[k] < 0.0 {
+                    p.vel[k] = 0.0;
+                }
             } else if next_x > max_pos[k] {
                 p.pos[k] = max_pos[k];
-                if p.vel[k] > 0.0 { p.vel[k] = 0.0; }
+                if p.vel[k] > 0.0 {
+                    p.vel[k] = 0.0;
+                }
             } else {
                 p.pos[k] = next_x;
             }
@@ -377,7 +402,12 @@ pub(super) fn g2p_and_update_particles(
 }
 
 #[inline]
-fn update_particle_constitutive(p: &mut super::MpmParticle, material: super::MpmMaterial, new_c: super::M3, dt: f64) {
+fn update_particle_constitutive(
+    p: &mut super::MpmParticle,
+    material: super::MpmMaterial,
+    new_c: super::M3,
+    dt: f64,
+) {
     match material {
         super::MpmMaterial::Liquid { .. } => {
             let tr_c = new_c[0][0] + new_c[1][1] + new_c[2][2];
@@ -388,11 +418,17 @@ fn update_particle_constitutive(p: &mut super::MpmParticle, material: super::Mpm
             let j = super::det33(p.f);
             if !j.is_finite() || j < 0.15 {
                 let (u, mut s, v) = super::svd33(p.f);
-                for sv in &mut s { *sv = sv.clamp(0.55, 2.5); }
+                for sv in &mut s {
+                    *sv = sv.clamp(0.55, 2.5);
+                }
                 p.f = super::reconstruct_svd(u, s, v);
             }
         }
-        super::MpmMaterial::Snow { critical_compression, critical_stretch, .. } => {
+        super::MpmMaterial::Snow {
+            critical_compression,
+            critical_stretch,
+            ..
+        } => {
             let f_trial = super::mul33(super::add_id_scaled(new_c, dt), p.f);
             let (u, s, v) = super::svd33(f_trial);
             let lo = (1.0 - critical_compression.clamp(1e-3, 0.45)).max(0.2);

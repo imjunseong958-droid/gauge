@@ -544,6 +544,274 @@ pub(super) fn advect_scalars_maccormack(
     }
 }
 
+pub(super) fn enforce_boundary_velocities_raw(
+    dims: [usize; 3],
+    open_top: bool,
+    u: &mut [f32],
+    v: &mut [f32],
+    w: &mut [f32],
+) {
+    let [nx, ny, nz] = dims;
+    for k in 0..nz {
+        for j in 0..ny {
+            u[uidx(0, j, k, nx, ny)] = 0.0;
+            u[uidx(nx, j, k, nx, ny)] = 0.0;
+        }
+        for i in 0..nx {
+            v[vidx(i, 0, k, nx, ny)] = 0.0;
+            if !open_top {
+                v[vidx(i, ny, k, nx, ny)] = 0.0;
+            }
+        }
+    }
+    for j in 0..ny {
+        for i in 0..nx {
+            w[widx(i, j, 0, nx, ny)] = 0.0;
+            w[widx(i, j, nz, nx, ny)] = 0.0;
+        }
+    }
+}
+
+pub(super) fn compute_max_divergence_raw(
+    dims: [usize; 3],
+    voxel_size: f32,
+    u: &[f32],
+    v: &[f32],
+    w: &[f32],
+) -> f32 {
+    let [nx, ny, nz] = dims;
+    let inv_h = 1.0 / voxel_size;
+    (0..nz)
+        .into_par_iter()
+        .map(|k| {
+            let mut local_max = 0.0f32;
+            for j in 0..ny {
+                for i in 0..nx {
+                    let d = ((u[uidx(i + 1, j, k, nx, ny)] - u[uidx(i, j, k, nx, ny)])
+                        + (v[vidx(i, j + 1, k, nx, ny)] - v[vidx(i, j, k, nx, ny)])
+                        + (w[widx(i, j, k + 1, nx, ny)] - w[widx(i, j, k, nx, ny)]))
+                        * inv_h;
+                    local_max = local_max.max(d.abs());
+                }
+            }
+            local_max
+        })
+        .reduce(|| 0.0f32, f32::max)
+}
+
+pub(super) fn sor_color_pass(
+    dims: [usize; 3],
+    open_top: bool,
+    omega: f32,
+    div: &[f32],
+    p_read: &[f32],
+    p_write: &mut [f32],
+    parity: usize,
+) {
+    let [nx, ny, nz] = dims;
+    let slab = nx * ny;
+    p_write
+        .par_chunks_mut(slab)
+        .enumerate()
+        .for_each(|(k, out_slab)| {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let local = i + nx * j;
+                    let id = k * slab + local;
+                    if (i + j + k) & 1 != parity {
+                        out_slab[local] = p_read[id];
+                        continue;
+                    }
+                    let (mut sum, mut deg) = (0.0f32, 0.0f32);
+                    if i > 0 {
+                        sum += p_read[id - 1];
+                        deg += 1.0;
+                    }
+                    if i + 1 < nx {
+                        sum += p_read[id + 1];
+                        deg += 1.0;
+                    }
+                    if j > 0 {
+                        sum += p_read[id - nx];
+                        deg += 1.0;
+                    }
+                    if j + 1 < ny {
+                        sum += p_read[id + nx];
+                        deg += 1.0;
+                    } else if open_top {
+                        deg += 1.0;
+                    }
+                    if k > 0 {
+                        sum += p_read[id - slab];
+                        deg += 1.0;
+                    }
+                    if k + 1 < nz {
+                        sum += p_read[id + slab];
+                        deg += 1.0;
+                    }
+                    let gs = (sum + div[id]) / deg;
+                    out_slab[local] = p_read[id] + omega * (gs - p_read[id]);
+                }
+            }
+        });
+}
+
+/// Select the active 3D fluid pressure preconditioner from `oracle_reg`, reusing a cached
+/// [`super::GeodeCoarseBrickPreconditioner`] across frames while `oracle_reg.manifest_digest()` is unchanged.
+pub fn select_fluid_preconditioner(
+    oracle_reg: &kerf_oracle::OracleRegistry,
+) -> Option<std::sync::Arc<dyn kerf_oracle::LinearPreconditionerSlot>> {
+    use kerf_oracle::{LinearPreconditionerSlot, OracleBackendKind};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    if let Some(p) = oracle_reg
+        .embedded
+        .linear_preconditioner
+        .as_ref()
+        .filter(|p| p.descriptor().kind != OracleBackendKind::ZeroModel)
+    {
+        return Some(Arc::clone(p));
+    }
+    let slot = oracle_reg
+        .embedded
+        .variational_step
+        .as_ref()
+        .filter(|s| s.descriptor().kind != OracleBackendKind::ZeroModel)?;
+    type CachedPrecondEntry = (u64, usize, Arc<dyn LinearPreconditionerSlot>);
+    static CACHE: OnceLock<Mutex<Option<CachedPrecondEntry>>> = OnceLock::new();
+    let (digest, ptr) = (
+        oracle_reg.manifest_digest(),
+        Arc::as_ptr(slot) as *const () as usize,
+    );
+    let mut guard = CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((d, p, cached)) = guard.as_ref()
+        && *d == digest
+        && *p == ptr
+    {
+        return Some(Arc::clone(cached));
+    }
+    let built: Arc<dyn LinearPreconditionerSlot> =
+        Arc::new(super::GeodeCoarseBrickPreconditioner::new(Arc::clone(slot)));
+    *guard = Some((digest, ptr, Arc::clone(&built)));
+    Some(built)
+}
+
+/// Apply GEODE 2.0 Track 6 GENERIC conservative-flux SGS closure onto coarse 3D MAC velocity
+/// bricks and inject the momentum-conserving, energy-passive delta back onto interior MAC faces.
+pub fn apply_geode_sgs_mac_velocities(
+    dims: [usize; 3],
+    voxel_size: f32,
+    dt: f32,
+    u: &mut [f32],
+    v: &mut [f32],
+    w: &mut [f32],
+    slot: &dyn kerf_oracle::VariationalStepSlot,
+) -> Option<kerf_oracle::GeodeSgsReport> {
+    let [nx, ny, nz] = dims;
+    if nx < 2 || ny < 2 || nz < 2 || !(dt.is_finite() && dt > 0.0) {
+        return None;
+    }
+    let b = super::mgpcg::adaptive_brick_dim(dims);
+    let (bx, by, bz) = (nx.div_ceil(b), ny.div_ceil(b), nz.div_ceil(b));
+    let nb = bx * by * bz;
+    let (mut u_bricks, mut counts) = (vec![[0.0f32; 3]; nb], vec![0.0f32; nb]);
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let cid = cidx(i / b, j / b, k / b, bx, by);
+                u_bricks[cid][0] += 0.5 * (u[uidx(i, j, k, nx, ny)] + u[uidx(i + 1, j, k, nx, ny)]);
+                u_bricks[cid][1] += 0.5 * (v[vidx(i, j, k, nx, ny)] + v[vidx(i, j + 1, k, nx, ny)]);
+                u_bricks[cid][2] += 0.5 * (w[widx(i, j, k, nx, ny)] + w[widx(i, j, k + 1, nx, ny)]);
+                counts[cid] += 1.0;
+            }
+        }
+    }
+    for (ub, &c) in u_bricks.iter_mut().zip(&counts) {
+        let inv = 1.0 / c.max(1.0);
+        (ub[0], ub[1], ub[2]) = (ub[0] * inv, ub[1] * inv, ub[2] * inv);
+    }
+    let brick_h = (b as f32) * voxel_size.max(1e-5);
+    let mut edges = Vec::with_capacity(nb * 3);
+    for ck in 0..bz {
+        for cj in 0..by {
+            for ci in 0..bx {
+                let id = cidx(ci, cj, ck, bx, by) as u32;
+                if ci + 1 < bx {
+                    edges.push((
+                        id,
+                        cidx(ci + 1, cj, ck, bx, by) as u32,
+                        [1.0, 0.0, 0.0],
+                        brick_h,
+                    ));
+                }
+                if cj + 1 < by {
+                    edges.push((
+                        id,
+                        cidx(ci, cj + 1, ck, bx, by) as u32,
+                        [0.0, 1.0, 0.0],
+                        brick_h,
+                    ));
+                }
+                if ck + 1 < bz {
+                    edges.push((
+                        id,
+                        cidx(ci, cj, ck + 1, bx, by) as u32,
+                        [0.0, 0.0, 1.0],
+                        brick_h,
+                    ));
+                }
+            }
+        }
+    }
+    let u_orig = u_bricks.clone();
+    let rep = slot.apply_sgs_flux(&mut u_bricks, &edges, dt, brick_h)?;
+    if rep.ke_after > rep.ke_before + 1e-5 {
+        return None;
+    }
+    let du_brick: Vec<[f32; 3]> = u_bricks
+        .iter()
+        .zip(&u_orig)
+        .map(|(n_v, o_v)| [n_v[0] - o_v[0], n_v[1] - o_v[1], n_v[2] - o_v[2]])
+        .collect();
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 1..nx {
+                let (c0, c1) = (
+                    cidx((i - 1) / b, j / b, k / b, bx, by),
+                    cidx(i / b, j / b, k / b, bx, by),
+                );
+                u[uidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][0] + du_brick[c1][0]);
+            }
+        }
+    }
+    for k in 0..nz {
+        for j in 1..ny {
+            for i in 0..nx {
+                let (c0, c1) = (
+                    cidx(i / b, (j - 1) / b, k / b, bx, by),
+                    cidx(i / b, j / b, k / b, bx, by),
+                );
+                v[vidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][1] + du_brick[c1][1]);
+            }
+        }
+    }
+    for k in 1..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let (c0, c1) = (
+                    cidx(i / b, j / b, (k - 1) / b, bx, by),
+                    cidx(i / b, j / b, k / b, bx, by),
+                );
+                w[widx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][2] + du_brick[c1][2]);
+            }
+        }
+    }
+    Some(rep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

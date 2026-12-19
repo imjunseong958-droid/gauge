@@ -7,16 +7,11 @@
 //! - Conserves linear momentum in discrete flux form ($\sum \Delta \mathbf{p} = 0$ to `f32`
 //!   machine roundoff) and enforces kinetic-energy passivity ($E_{\text{after}} \le E_{\text{before}}$)
 //!   with zero energy blowups.
-//! - Implements [`kerf_oracle::SubgridClosureSlot`] so it composes natively with Kerf's Plane 1
-//!   embedded oracle vessel.
+//! - Composes directly with [`crate::fluid::FluidGrid`] and [`crate::accel::ClosureMetrics`].
 
-use super::advect::{cidx, uidx, vidx, widx};
-use kerf_oracle::{
-    ClosureMetrics, FluidFieldSpec, OracleBackendKind, OracleDescriptor, OracleError, OracleResult,
-    SubgridClosureSlot,
-};
+use super::advect::{apply_subgrid_closure_mac_velocities, cidx, uidx, vidx, widx};
+use crate::accel::{ClosureMetrics, PhysicsAccelerator, SubgridClosureReport};
 use rayon::prelude::*;
-use std::sync::Mutex;
 
 /// Turbulence subgrid-scale model selector for [`super::FluidConfig`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -518,86 +513,6 @@ impl WavePacketSgsState {
     }
 }
 
-/// Pluggable [`SubgridClosureSlot`] wrapper around [`WavePacketSgsState`] for registration inside
-/// [`kerf_oracle::EmbeddedRegistry`].
-pub struct WavePacketSgsSlot {
-    cfg: WavePacketSgsConfig,
-    state: Mutex<Option<WavePacketSgsState>>,
-}
-
-impl WavePacketSgsSlot {
-    pub fn new(cfg: WavePacketSgsConfig) -> Self {
-        Self {
-            cfg,
-            state: Mutex::new(None),
-        }
-    }
-}
-
-impl Default for WavePacketSgsSlot {
-    fn default() -> Self {
-        Self::new(WavePacketSgsConfig::default())
-    }
-}
-
-impl SubgridClosureSlot for WavePacketSgsSlot {
-    fn descriptor(&self) -> OracleDescriptor {
-        OracleDescriptor {
-            id: "kerf.zero_model.wave_packet_sgs".to_owned(),
-            name: "Wave-Packet Reynolds Stress SGS (NS-1)".to_owned(),
-            kind: OracleBackendKind::ZeroModel,
-            deterministic: true,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        }
-    }
-
-    fn apply_closure(
-        &self,
-        spec: &FluidFieldSpec,
-        dt: f32,
-        u: &mut [f32],
-        v: &mut [f32],
-        w: &mut [f32],
-    ) -> OracleResult<ClosureMetrics> {
-        let [nx, ny, nz] = spec.dims;
-        if nx < 3 || ny < 3 || nz < 3 || !(spec.voxel_size.is_finite() && spec.voxel_size > 0.0) {
-            return Err(OracleError::InvalidInput(
-                "invalid fluid grid spec for WavePacketSgsSlot".to_owned(),
-            ));
-        }
-        if u.len() != (nx + 1) * ny * nz
-            || v.len() != nx * (ny + 1) * nz
-            || w.len() != nx * ny * (nz + 1)
-        {
-            return Err(OracleError::InvalidInput(
-                "staggered velocity slice lengths mismatch grid dims".to_owned(),
-            ));
-        }
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let needs_alloc = guard
-            .as_ref()
-            .is_none_or(|s| s.nx != nx || s.ny != ny || s.nz != nz);
-        if needs_alloc {
-            *guard = Some(WavePacketSgsState::new(spec.dims));
-        }
-        let cfg = WavePacketSgsConfig {
-            viscosity: if spec.viscosity > 0.0 {
-                spec.viscosity
-            } else {
-                self.cfg.viscosity
-            },
-            ..self.cfg
-        };
-        let state = guard.as_mut().ok_or_else(|| {
-            OracleError::Backend("failed to initialize WavePacketSgsState".to_owned())
-        })?;
-        Ok(state.apply(cfg, spec.voxel_size, dt, u, v, w))
-    }
-}
-
 /// Instantaneous velocity-CFL and Beale–Kato–Majda (BKM) vortex-stretching stability metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FluidStabilityMetrics {
@@ -857,5 +772,66 @@ impl super::FluidGrid {
                 }
             }
         });
+    }
+
+    /// Apply accelerated subgrid turbulence closure (e.g. Track 10 Metriplectic `(L, M, e_sgs)`)
+    /// onto coarse 3D velocity bricks, persisting non-Markovian reservoir state in `self.closure_state`.
+    pub fn apply_subgrid_closure(
+        &mut self,
+        dt: f32,
+        accel: &dyn PhysicsAccelerator,
+    ) -> Option<SubgridClosureReport> {
+        let dims = [self.nx, self.ny, self.nz];
+        apply_subgrid_closure_mac_velocities(
+            dims,
+            self.cfg.voxel_size,
+            dt,
+            (&mut self.u, &mut self.v, &mut self.w),
+            accel,
+            &mut self.closure_state,
+        )
+    }
+
+    pub(super) fn apply_turbulence_or_sgs(
+        &mut self,
+        dt: f32,
+        accel: Option<&dyn PhysicsAccelerator>,
+    ) {
+        if let Some(acc) = accel
+            && self.apply_subgrid_closure(dt, acc).is_some()
+        {
+            return;
+        }
+        self.apply_turbulence(dt);
+    }
+
+    pub(super) fn apply_turbulence(&mut self, dt: f32) {
+        let model = match self.cfg.turbulence_model {
+            Some(m) => m,
+            None if self.cfg.vorticity_confinement > 0.0 => {
+                TurbulenceModel::VorticityConfinement(self.cfg.vorticity_confinement)
+            }
+            None => TurbulenceModel::None,
+        };
+        match model {
+            TurbulenceModel::None => {}
+            TurbulenceModel::VorticityConfinement(eps) if eps > 0.0 => {
+                self.apply_vorticity_confinement(dt, eps)
+            }
+            TurbulenceModel::VorticityConfinement(_) => {}
+            TurbulenceModel::WavePacketSgs(cfg) => {
+                let state = self
+                    .wp_sgs
+                    .get_or_insert_with(|| WavePacketSgsState::new([self.nx, self.ny, self.nz]));
+                let _ = state.apply(
+                    cfg,
+                    self.cfg.voxel_size,
+                    dt,
+                    &mut self.u,
+                    &mut self.v,
+                    &mut self.w,
+                );
+            }
+        }
     }
 }

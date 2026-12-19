@@ -6,7 +6,7 @@
 //! draws it (`kerf_render::kpb2::Packets::request`), clock included. Its continuity is the
 //! engine's twice over. The packet's own clock says whether the frame follows on from the one
 //! drawn before it or is a cut, the shot being the camera the picture is seen through, as in
-//! training. The document's clock ([`kerf_oracle::stream_clock`]) says what the packet cannot
+//! training. The document's clock ([`kerf_generate_api::stream_clock`]) says what the packet cannot
 //! see: a drag's frame, the same frame asked for again, or a frame of another revision of the
 //! document, and where it says the frame is a seek, a drag's or a redo after an edit, the frame
 //! is sent as that. Then the session sends it as the model can take it
@@ -27,15 +27,17 @@ use kerf_generate_api::kpb2::{
     self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketData, TensorOut,
 };
 use kerf_generate_api::posterior::{Continuity, PairedRef, SessionOpen, StreamC};
-use kerf_generate_api::session::{Delivery, Outcome, Placement, SlabLedger, StreamState};
+use kerf_generate_api::session::{
+    stream_clock, Delivery, OracleError, Outcome, Placement, PosteriorOracle, PosteriorSession,
+    SlabLedger, StreamState,
+};
 use kerf_generate_api::Sha256;
 use kerf_model::{FrameAsk, Id, Project};
-use kerf_oracle::{stream_clock, OracleError, PosteriorOracle, PosteriorSession};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-pub use kerf_oracle::OracleContext;
+pub use kerf_generate_api::session::OracleContext;
 
 /// A frame a playhead asks for: the sequence's frame, the document's revision it is asked of
 /// (any number that changes when the document does), and whether a drag asks for it.

@@ -15,7 +15,6 @@ kerf-interchange = { path = "../../core/kerf-interchange" }
 kerf-kernel = { path = "../../compute/kerf-kernel" }
 kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
-kerf-oracle = { path = "../../core/kerf-oracle" }
 kerf-raster = { path = "../../compute/kerf-raster" }
 kerf-sim = { path = "../../compute/kerf-sim" }
 png = "0.18"

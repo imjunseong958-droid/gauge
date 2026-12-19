@@ -502,12 +502,8 @@ pub fn step_fluid_grid_gpu(
     dt: f32,
 ) -> Option<FluidStepStats> {
     let gpu = kerf_gpu::shared()?;
-    let reg = kerf_oracle::global_oracle_registry();
-    let sgs = reg
-        .embedded
-        .variational_step
-        .as_deref()
-        .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel);
+    let accel = kerf_sim::accel::physics_accelerator();
+    let sgs = accel.is_active().then_some(accel.as_ref());
     let (stats, used_gpu) = grid.step_with_gpu_full(
         emitters,
         dt,
@@ -896,57 +892,6 @@ impl SimGpuBackend for WgpuSimBackend {
         avbd: &AvbdSurfaceConfig,
     ) -> Option<()> {
         step_surface_vbd_gpu_inner(spec, state, req, Some(avbd))
-    }
-
-    fn run_geode_capsule_step(
-        &self,
-        capsule: &kerf_oracle::ModelCapsule,
-        budget: &kerf_oracle::ComputeBudget,
-        input: &kerf_oracle::VariationalStepInput<'_>,
-        memory: &mut kerf_oracle::VariationalStepMemory,
-    ) -> Option<Vec<f32>> {
-        kerf_gpu::shared()?.run_geode_step(capsule, budget, input, memory)
-    }
-
-    fn build_geode_spd_operator(
-        &self,
-        capsule: &kerf_oracle::ModelCapsule,
-        budget: &kerf_oracle::ComputeBudget,
-        input: &kerf_oracle::VariationalStepInput<'_>,
-        memory: &mut kerf_oracle::VariationalStepMemory,
-    ) -> Option<kerf_oracle::GeodeLinearOperator> {
-        kerf_gpu::shared()?.build_geode_spd_operator(capsule, budget, input, memory)
-    }
-
-    fn build_geode_spd_operator_from_graph(
-        &self,
-        capsule: &kerf_oracle::ModelCapsule,
-        budget: &kerf_oracle::ComputeBudget,
-        graph: &kerf_oracle::GeodeSheafGraph,
-        g_phys: &[[f32; 3]],
-    ) -> Option<kerf_oracle::GeodeLinearOperator> {
-        kerf_gpu::shared()?.build_geode_spd_operator_from_graph(capsule, budget, graph, g_phys)
-    }
-
-    fn apply_geode_sgs_flux(
-        &self,
-        capsule: &kerf_oracle::ModelCapsule,
-        budget: &kerf_oracle::ComputeBudget,
-        u_bricks: &mut [[f32; 3]],
-        edges: &[(u32, u32, [f32; 3], f32)],
-        dt: f32,
-        voxel_size: f32,
-    ) -> Option<kerf_oracle::GeodeSgsReport> {
-        kerf_gpu::shared()?.apply_geode_sgs_flux(capsule, budget, u_bricks, edges, dt, voxel_size)
-    }
-
-    fn run_opgraph_capsule(
-        &self,
-        capsule: &kerf_oracle::ModelCapsule,
-        budget: &kerf_oracle::ComputeBudget,
-        inputs: &kerf_oracle::TensorF32InputMap<'_>,
-    ) -> Option<kerf_oracle::TensorF32Map> {
-        kerf_gpu::shared()?.run_opgraph(capsule, budget, inputs)
     }
 
     fn has_gpu(&self) -> bool {

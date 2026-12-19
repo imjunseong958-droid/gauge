@@ -32,9 +32,9 @@ pub mod focus;
 pub mod kept;
 pub mod motion;
 pub mod mpm;
-mod oracle;
 pub mod pass;
 pub mod pyramid;
+mod slab_cache;
 pub mod vbd;
 pub mod volume;
 
@@ -50,11 +50,7 @@ pub use mpm::{
     morton_3d, sort_mpm_particles_morton, step_mpm_batch_cpu, GpuMpmSession, GpuSolidReaction,
     GpuSolidSdf, MpmBatchParams, MpmBatchState, MpmGpuMaterial,
 };
-pub use oracle::{
-    apply_geode_sgs_flux_cpu, run_geode_spd_operator_cpu, run_geode_spd_operator_from_graph_cpu,
-    run_geode_step_cpu, run_opgraph_cpu, run_opgraph_linear_cpu, run_stencil_precond_cpu,
-    DeviceWeightCache, GpuCapsuleHandle, OpGraphLinearParams,
-};
+pub use slab_cache::{workgroup_grid_64, CachedDeviceSlab, CheckedSubmission, DeviceSlabCache};
 pub use vbd::{
     step_surface_avbd_cpu, step_surface_vbd_cpu, AvbdParams, VbdMeshState, VbdStepParams,
 };
@@ -148,9 +144,7 @@ pub struct Gpu {
     fluid_sessions: Mutex<std::collections::VecDeque<fluid::CachedFluidSession>>,
     mpm: OnceLock<Option<mpm::Kernels>>,
     vbd: OnceLock<Option<vbd::Kernels>>,
-    oracle: OnceLock<Option<oracle::Kernels>>,
-    oracle_weights: Mutex<oracle::DeviceWeightCache>,
-    geode_scratch: Mutex<Option<oracle::GeodeGpuScratch>>,
+    slab_cache: Mutex<slab_cache::DeviceSlabCache>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
     point_kernels: Mutex<HashMap<(u64, u64), PointKernelPipe>>,
@@ -1103,9 +1097,7 @@ impl Gpu {
             fluid_sessions: Mutex::new(std::collections::VecDeque::new()),
             mpm: OnceLock::new(),
             vbd: OnceLock::new(),
-            oracle: OnceLock::new(),
-            oracle_weights: Mutex::default(),
-            geode_scratch: Mutex::new(None),
+            slab_cache: Mutex::default(),
             mask: OnceLock::new(),
             point_kernels: Mutex::new(HashMap::new()),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
@@ -4276,7 +4268,6 @@ mod tests {
             ("fluid", fluid::FLUID_WGSL),
             ("mpm", mpm::MPM_WGSL),
             ("vbd", vbd::VBD_WGSL),
-            ("oracle_embedded", oracle::ORACLE_EMBEDDED_WGSL),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");

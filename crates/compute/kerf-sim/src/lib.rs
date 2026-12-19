@@ -10,12 +10,13 @@
 //! - [`director`]: inverse goal-constraint shooting solver (exact 1-pass `Jet64<3>` AD) and
 //!   smooth $SE(3)$ tracking-camera planner for agent-directed scenes.
 //! - [`variational`]: incremental-potential formulation bridging `WorldSpec` to pluggable
-//!   [`kerf_oracle::PhysicsOptimizer`] solvers (including GEODE-compatible guarded minimizers).
+//!   [`accel::PhysicsOptimizer`] solvers (including guarded accelerated minimizers).
 //! - [`surface`]: Discrete Exterior Calculus (DEC) variational soft-surface stretch/bi-Laplacian
 //!   bending and implicit heat-flow smoothing built on [`kerf_geom::dec::CotangentOperator`].
 //! - `obstacle`: one-way contact of a soft surface with rigid shapes ([`SurfaceObstacle`]), a
 //!   position projection after each surface tick.
 
+pub mod accel;
 pub mod arena;
 pub mod articulation;
 pub mod avoid;
@@ -39,6 +40,22 @@ mod tet;
 pub mod variational;
 pub mod world;
 
+pub use accel::{
+    apply_spd_guarded, default_physics_optimizer, load_physics_accelerator_override,
+    physics_accelerator, physics_accelerator_digest, physics_accelerator_manifest,
+    register_physics_accelerator, register_physics_accelerator_loader, solve_implicit_adjoint,
+    solve_implicit_adjoint_preconditioned, solve_preconditioned_minres,
+    verify_metriplectic_closure_passivity, AdjointConfig, AdjointSolution, ClosureMetrics,
+    GeometricFilter, GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer,
+    LinearGridPreconditioner, LinearGridSpec, MeshStepProblem, MinresConfig, MinresSolution,
+    NoopGeometricFilter, OptimizeConfig, OptimizeOutcome, PhysicsAccelerator,
+    PhysicsAcceleratorLoader, PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind,
+    PhysicsOptimizer, PreconditionedVariationalDriver, SaddlePreconditioner, SaddleProblem,
+    SimSolveError, SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot, SolveContext,
+    SolverBackendKind, SolverDescriptor, SolverManifest, SpdOperator, SubgridClosureReport,
+    SubgridClosureState, VariationalDriverMode, VariationalEnergy, VariationalState,
+    VariationalStepMemory, ZeroModelAccelerator,
+};
 pub use arena::{
     ArenaDispatchSummary, ArenaEventKind, ArenaHeader, ArenaImpulseEvent, ArenaSolverDomain,
     BodyKind, BodySoA, EventAndObsOut, GeodeNodeRole, GridBrickPool, NodeKind, NodeSoA, SceneGeo,
@@ -68,11 +85,10 @@ pub use diff_rollout::{
 };
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{
-    apply_geode_sgs_mac_velocities, select_fluid_preconditioner, AdvectionScheme, FluidConfig,
-    FluidEmitter, FluidGrid, FluidStabilityMetrics, FluidStepStats, GeodeCoarseBrickPreconditioner,
-    MgVcyclePreconditioner, MgpcgWorkspace, MultiphaseConfig, MultiphaseState, SparseVolumeGrid,
-    TurbulenceModel, WavePacketSgsConfig, WavePacketSgsSlot, EMPTY_BLOCK, VOLUME_BLOCK_DIM,
-    VOLUME_BLOCK_VOXELS,
+    apply_subgrid_closure_mac_velocities, AdvectionScheme, CoarseBrickPreconditioner, FluidConfig,
+    FluidEmitter, FluidGrid, FluidStabilityMetrics, FluidStepStats, MgVcyclePreconditioner,
+    MgpcgWorkspace, MultiphaseConfig, MultiphaseState, SparseVolumeGrid, TurbulenceModel,
+    WavePacketSgsConfig, EMPTY_BLOCK, VOLUME_BLOCK_DIM, VOLUME_BLOCK_VOXELS,
 };
 pub use fracture::{
     broadphase_aabb_pairs, compute_convex_aabb, gjk_epa_convex, polyhedral_mass_properties,
@@ -80,15 +96,18 @@ pub use fracture::{
     FractureSimConfig, FractureWorld, GlueBond, PolyhedralInertia, StructuralEquilibriumReport,
 };
 pub use ipc::{
-    build_surface_ipc_driver, build_surface_ipc_problem, ccd_edge_edge_ca, ccd_point_plane,
-    ccd_point_sphere, ccd_point_triangle_ca, closest_point_on_triangle,
-    closest_points_segment_segment, ipc_barrier, ipc_friction_mollifier, step_surface_ipc,
-    IpcConfig, IpcObstacle, IpcSurfaceEnergy, PlanarDatConfig, PlanarDatFilter, PlanarDatReport,
+    build_surface_ipc_driver, build_surface_ipc_driver_with_accelerator, build_surface_ipc_problem,
+    ccd_edge_edge_ca, ccd_point_plane, ccd_point_sphere, ccd_point_triangle_ca,
+    closest_point_on_triangle, closest_points_segment_segment, ipc_barrier, ipc_friction_mollifier,
+    solve_variable_metric_pdhg_friction, step_surface_ipc, IpcConfig, IpcObstacle,
+    IpcSurfaceEnergy, PdhgFrictionConfig, PdhgFrictionOutcome, PlanarDatConfig, PlanarDatFilter,
+    PlanarDatReport,
 };
 pub use mpm::{MpmConfig, MpmIntegrator, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;
 pub use port_hamiltonian::{
-    CoupledPhsWorld, CouplingPort, EnergyBalanceReport, PhsRigidBody, PortEndpoint,
+    CoupledPhsWorld, CouplingPort, EnergyBalanceReport, MonolithicFsiReport, PhsRigidBody,
+    PortEndpoint,
 };
 pub use rod::{CosseratRod, CosseratRodConfig};
 pub use sensors::{
@@ -108,7 +127,7 @@ pub use surface::{
     VertexColoring, DEFAULT_COROTATIONAL_ITERATIONS, MIN_SURFACE_COMPLIANCE,
 };
 pub use tet::{
-    couple_tet_with_solids, step_tet_fem, step_tet_fem_with_oracle, TetMeshSpec, TetState,
+    couple_tet_with_solids, step_tet_fem, step_tet_fem_with_accelerator, TetMeshSpec, TetState,
     TetVariationalEnergy,
 };
 pub use variational::{build_variational_problem, step_world_variational, WorldVariationalEnergy};

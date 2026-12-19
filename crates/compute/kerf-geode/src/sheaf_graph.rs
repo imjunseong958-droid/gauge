@@ -1,0 +1,404 @@
+//! Unified Level-0 internal graph (`InternalGraph`) and Steiner congruence map (`SheafGaugeMap`).
+
+use crate::generated::{
+    GEODE_EDGE_CONTACT, GEODE_EDGE_ELASTIC, GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_DEFORMABLE,
+    GEODE_FIBER_RIGID_6DOF, GEODE_FIBER_SCALAR_FIELD,
+};
+use crate::math::{mat3_eye, safe_unit3};
+use crate::sheaf_gauge::build_level0_6dof_gauge_maps;
+use kerf_sim::accel::{MeshStepProblem, PhysicsGraph};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InternalEdge {
+    pub src: u32,
+    pub dst: u32,
+    pub stiffness: f32,
+    pub stiffness_rot: f32,
+    pub rest_len: f32,
+    pub edge_dir: [f32; 3],
+    pub strain: f32,
+    pub edge_kind: u8,
+    pub iso_ratio: f32,
+    pub edge_aniso: f32,
+    pub edge_mid: Option<[f32; 3]>,
+}
+
+/// Exact Steiner-congruent pack/unpack map $E = \operatorname{diag}(I_3, r_{\text{gyr}}^{-1} I_3)$
+/// embedding split 3-DOF rigid graphs into native 6-DOF $SE(3)$ gauge space.
+#[derive(Clone, Debug)]
+pub(crate) struct SheafGaugeMap {
+    pub num_ext_nodes: usize,
+    pub num_gauge_nodes: usize,
+    pub ext_to_gauge: Vec<u32>,
+    pub ext_is_upper: Vec<bool>,
+    pub ext_fiber_kind: Vec<u8>,
+    pub ext_free_mask: Vec<bool>,
+    pub ext_ang_scale: Vec<f32>,
+}
+
+impl SheafGaugeMap {
+    /// Covector map `E f_ext`: `(N_ext, 3)` -> `(N_gauge, 6)` with uniform Force units.
+    pub fn pack_force(&self, f_ext: &[[f32; 3]]) -> Vec<[f32; 6]> {
+        let mut out = vec![[0.0f32; 6]; self.num_gauge_nodes];
+        for i in 0..self.num_ext_nodes.min(f_ext.len()) {
+            let g = self.ext_to_gauge[i] as usize;
+            if self.ext_is_upper[i] {
+                let inv_r = 1.0 / self.ext_ang_scale[i].max(1e-8);
+                out[g][3] = f_ext[i][0] * inv_r;
+                out[g][4] = f_ext[i][1] * inv_r;
+                out[g][5] = f_ext[i][2] * inv_r;
+            } else {
+                out[g][0] = f_ext[i][0];
+                out[g][1] = f_ext[i][1];
+                out[g][2] = f_ext[i][2];
+            }
+        }
+        out
+    }
+
+    /// Exact transpose adjoint `E^T dq_gauge`: `(N_gauge, 6)` -> `(N_ext, 3)`.
+    pub fn unpack_disp(&self, dq_gauge: &[[f32; 6]]) -> Vec<[f32; 3]> {
+        let mut out = vec![[0.0f32; 3]; self.num_ext_nodes];
+        for i in 0..self.num_ext_nodes {
+            if !self.ext_free_mask[i] {
+                continue;
+            }
+            let g = self.ext_to_gauge[i] as usize;
+            if self.ext_is_upper[i] {
+                let inv_r = 1.0 / self.ext_ang_scale[i].max(1e-8);
+                out[i] = [
+                    dq_gauge[g][3] * inv_r,
+                    dq_gauge[g][4] * inv_r,
+                    dq_gauge[g][5] * inv_r,
+                ];
+            } else if self.ext_fiber_kind[i] == GEODE_FIBER_SCALAR_FIELD {
+                out[i] = [dq_gauge[g][0], 0.0, 0.0];
+            } else {
+                out[i] = [dq_gauge[g][0], dq_gauge[g][1], dq_gauge[g][2]];
+            }
+        }
+        out
+    }
+}
+
+/// Level-0 graph representation unified across 3-DOF and native 6-DOF stalks.
+#[derive(Clone, Debug)]
+pub(crate) struct InternalGraph {
+    pub num_nodes: usize,
+    pub dof_dim: usize,
+    pub fiber_kind: Vec<u8>,
+    pub free_mask: Vec<bool>,
+    pub lane_free_mask: Option<Vec<[bool; 6]>>,
+    /// Flat row-major `N * d * d` SPD diagonal blocks (`d = 3` or `6`).
+    pub d_phys: Vec<f32>,
+    /// Optional flat row-major `N * d * d` mass-inertia blocks.
+    pub d_mass: Option<Vec<f32>>,
+    pub stiff_ratio: Vec<f32>,
+    pub edges: Vec<InternalEdge>,
+    pub j_src: Option<Vec<f32>>,
+    pub j_dst: Option<Vec<f32>>,
+    pub rigid_pairs: Option<Vec<[u32; 2]>>,
+    pub d_rigid6: Option<Vec<[f32; 36]>>,
+    pub node_pos: Option<Vec<[f32; 3]>>,
+    pub node_radius: Option<Vec<f32>>,
+    pub nullspace_zero_mean: Option<Vec<bool>>,
+    /// Whether external vectors passed to `SpdOperator::apply_spd` have 6 DOFs/node.
+    pub external_6dof: bool,
+}
+
+impl InternalGraph {
+    pub fn from_mesh_step(problem: &MeshStepProblem<'_>) -> Self {
+        let n = problem.q.len() / 3;
+        let dt2 = (problem.dt * problem.dt).max(1e-12);
+        let mut free_mask = vec![false; n];
+        let mut d_mass = vec![0.0f32; n * 9];
+        let mut d_stiff = vec![0.0f32; n * 9];
+        let fiber_kind = match problem.node_kind {
+            Some(fk) if fk.len() == n => fk.to_vec(),
+            _ => vec![GEODE_FIBER_DEFORMABLE; n],
+        };
+        for v in 0..n {
+            let b = v * 3;
+            let wx = problem.inv_mass.get(b).copied().unwrap_or(0.0);
+            let wy = problem.inv_mass.get(b + 1).copied().unwrap_or(wx);
+            let wz = problem.inv_mass.get(b + 2).copied().unwrap_or(wx);
+            free_mask[v] = wx > 0.0 || wy > 0.0 || wz > 0.0;
+            let dst = &mut d_mass[v * 9..(v + 1) * 9];
+            if free_mask[v] {
+                let mx = if wx > 0.0 { 1.0 / (wx * dt2) } else { 1.0 };
+                let my = if wy > 0.0 { 1.0 / (wy * dt2) } else { mx };
+                let mz = if wz > 0.0 { 1.0 / (wz * dt2) } else { mx };
+                dst[0] = mx;
+                dst[4] = my;
+                dst[8] = mz;
+            } else {
+                dst[0] = 1.0;
+                dst[4] = 1.0;
+                dst[8] = 1.0;
+            }
+        }
+        let mut raw_edges: Vec<((u32, u32), f32, f32, u8)> = Vec::new();
+        let mut transverse_ratio = 0.05f32;
+        if let Some(topo) = problem.topology {
+            transverse_ratio = topo.transverse_stiffness_ratio.clamp(0.0, 1.0);
+            raw_edges.reserve(topo.col_idx.len());
+            for i in 0..topo.row_ptr.len().saturating_sub(1).min(n) {
+                for e in (topo.row_ptr[i] as usize)..(topo.row_ptr[i + 1] as usize) {
+                    let Some(&j_u32) = topo.col_idx.get(e) else {
+                        continue;
+                    };
+                    let j = j_u32 as usize;
+                    if j >= n || i == j {
+                        continue;
+                    }
+                    let (u, v) = if i < j {
+                        (i as u32, j_u32)
+                    } else {
+                        (j_u32, i as u32)
+                    };
+                    let k = topo.edge_stiffness.get(e).copied().unwrap_or(1.0).max(0.0);
+                    let rl = topo.edge_rest_len.get(e).copied().unwrap_or(0.0).max(0.0);
+                    let ek = topo
+                        .edge_kind
+                        .and_then(|ks| ks.get(e).copied())
+                        .unwrap_or(GEODE_EDGE_ELASTIC);
+                    raw_edges.push(((u, v), k, rl, ek));
+                }
+            }
+        }
+        raw_edges.sort_by_key(|x| x.0);
+        let mut edges = Vec::with_capacity(raw_edges.len() / 2 + 1);
+        let mut idx = 0usize;
+        while idx < raw_edges.len() {
+            let (u, v) = raw_edges[idx].0;
+            let (mut k_sum, mut rl_sum, mut ek, mut cnt) =
+                (raw_edges[idx].1, raw_edges[idx].2, raw_edges[idx].3, 1u32);
+            idx += 1;
+            while idx < raw_edges.len() && raw_edges[idx].0 == (u, v) {
+                k_sum += raw_edges[idx].1;
+                rl_sum += raw_edges[idx].2;
+                ek = ek.max(raw_edges[idx].3);
+                cnt += 1;
+                idx += 1;
+            }
+            let inv_c = 1.0 / (cnt as f32);
+            let k = (k_sum * inv_c).max(1e-12);
+            let rl = rl_sum * inv_c;
+            let (bu, bv) = ((u as usize) * 3, (v as usize) * 3);
+            let diff = [
+                problem.q[bv] - problem.q[bu],
+                problem.q[bv + 1] - problem.q[bu + 1],
+                problem.q[bv + 2] - problem.q[bu + 2],
+            ];
+            let (e_hat, len) = safe_unit3(diff, 1e-8);
+            let strain = if rl > 1e-6 { (len - rl) / rl } else { 0.0 };
+            let iso_ratio = match ek {
+                GEODE_EDGE_SCALAR_FLUX => 1.0,
+                GEODE_EDGE_CONTACT => 0.05,
+                GEODE_EDGE_ELASTIC => transverse_ratio,
+                _ => 0.5,
+            };
+            edges.push(InternalEdge {
+                src: u,
+                dst: v,
+                stiffness: k,
+                stiffness_rot: 0.0,
+                rest_len: rl,
+                edge_dir: e_hat,
+                strain: strain.clamp(-5.0, 5.0),
+                edge_kind: ek,
+                iso_ratio,
+                edge_aniso: (1.0 - iso_ratio).clamp(0.0, 1.0),
+                edge_mid: Some([
+                    0.5 * (problem.q[bu] + problem.q[bv]),
+                    0.5 * (problem.q[bu + 1] + problem.q[bv + 1]),
+                    0.5 * (problem.q[bu + 2] + problem.q[bv + 2]),
+                ]),
+            });
+            let (k_perp, dk) = (transverse_ratio * k, k * (1.0 - transverse_ratio));
+            let block = [
+                k_perp + dk * e_hat[0] * e_hat[0],
+                dk * e_hat[0] * e_hat[1],
+                dk * e_hat[0] * e_hat[2],
+                dk * e_hat[1] * e_hat[0],
+                k_perp + dk * e_hat[1] * e_hat[1],
+                dk * e_hat[1] * e_hat[2],
+                dk * e_hat[2] * e_hat[0],
+                dk * e_hat[2] * e_hat[1],
+                k_perp + dk * e_hat[2] * e_hat[2],
+            ];
+            for node_idx in [u as usize, v as usize] {
+                if free_mask[node_idx] {
+                    let dst = &mut d_stiff[node_idx * 9..(node_idx + 1) * 9];
+                    for c in 0..9 {
+                        dst[c] += block[c];
+                    }
+                }
+            }
+        }
+        if let Some(h_diag) = problem.diag_hessian
+            && h_diag.len() == n * 3
+        {
+            for v in 0..n {
+                if free_mask[v] {
+                    for a in 0..3 {
+                        let di = v * 9 + a * 4;
+                        let cur = d_mass[di] + d_stiff[di];
+                        d_stiff[di] += (h_diag[v * 3 + a] - cur).max(0.0);
+                    }
+                }
+            }
+        }
+        let mut d_phys = vec![0.0f32; n * 9];
+        let mut stiff_ratio = vec![0.0f32; n];
+        for v in 0..n {
+            let base = v * 9;
+            if !free_mask[v] {
+                d_phys[base] = 1.0;
+                d_phys[base + 4] = 1.0;
+                d_phys[base + 8] = 1.0;
+                continue;
+            }
+            for c in 0..9 {
+                d_phys[base + c] = d_mass[base + c] + d_stiff[base + c];
+            }
+            let tr_s = d_stiff[base] + d_stiff[base + 4] + d_stiff[base + 8];
+            let tr_p = (d_phys[base] + d_phys[base + 4] + d_phys[base + 8]).max(1e-12);
+            stiff_ratio[v] = (tr_s / tr_p).clamp(0.0, 1.0);
+        }
+        let node_pos = (0..n)
+            .map(|v| [problem.q[v * 3], problem.q[v * 3 + 1], problem.q[v * 3 + 2]])
+            .collect();
+        Self {
+            num_nodes: n,
+            dof_dim: 3,
+            fiber_kind,
+            free_mask,
+            lane_free_mask: None,
+            d_phys,
+            d_mass: Some(d_mass),
+            stiff_ratio,
+            edges,
+            j_src: None,
+            j_dst: None,
+            rigid_pairs: None,
+            d_rigid6: None,
+            node_pos: Some(node_pos),
+            node_radius: None,
+            nullspace_zero_mean: None,
+            external_6dof: false,
+        }
+    }
+
+    pub fn from_physics_graph(graph: &PhysicsGraph, use_true_sheaf: bool) -> Self {
+        let n = graph.num_nodes;
+        let fiber_kind: Vec<u8> = graph.node_kind.iter().map(|k| k.as_u8()).collect();
+        let edges: Vec<InternalEdge> = graph
+            .edges
+            .iter()
+            .map(|e| InternalEdge {
+                src: e.src,
+                dst: e.dst,
+                stiffness: e.stiffness,
+                stiffness_rot: e.stiffness_rot,
+                rest_len: e.rest_len,
+                edge_dir: e.edge_dir,
+                strain: e.strain,
+                edge_kind: e.kind.as_u8(),
+                iso_ratio: e.iso_ratio,
+                edge_aniso: (1.0 - e.aniso[0]).clamp(0.0, 1.0),
+                edge_mid: e.midpoint,
+            })
+            .collect();
+
+        if graph.dof_layout_6dof {
+            let mut d_phys = vec![0.0f32; n * 36];
+            if let Some(d6) = &graph.d_phys6
+                && d6.len() == n
+            {
+                for (i, blk) in d6.iter().enumerate() {
+                    d_phys[i * 36..(i + 1) * 36].copy_from_slice(blk);
+                }
+            } else {
+                for i in 0..n {
+                    let b = graph.d_phys.get(i).copied().unwrap_or_else(mat3_eye);
+                    let dst = &mut d_phys[i * 36..(i + 1) * 36];
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            dst[r * 6 + c] = b[r * 3 + c];
+                            dst[(r + 3) * 6 + (c + 3)] = b[r * 3 + c];
+                        }
+                    }
+                }
+            }
+            let mut node_rad = vec![0.0f32; n];
+            for i in 0..n {
+                if fiber_kind[i] == GEODE_FIBER_RIGID_6DOF {
+                    let b = &d_phys[i * 36..(i + 1) * 36];
+                    let tr_lin = (b[0] + b[7] + b[14]).max(1e-12);
+                    let tr_ang = (b[21] + b[28] + b[35]).max(0.0);
+                    node_rad[i] = (tr_ang / tr_lin).max(1e-10).sqrt();
+                }
+            }
+            let (j_src, j_dst) = if use_true_sheaf
+                && let Some(pos) = graph.node_pos.as_deref()
+                && !edges.is_empty()
+            {
+                let (js, jd) = build_level0_6dof_gauge_maps(&edges, pos, &node_rad, &fiber_kind);
+                (Some(js), Some(jd))
+            } else {
+                (None, None)
+            };
+            return Self {
+                num_nodes: n,
+                dof_dim: 6,
+                fiber_kind,
+                free_mask: graph.free_mask.clone(),
+                lane_free_mask: None,
+                d_phys,
+                d_mass: None,
+                stiff_ratio: graph.stiff_ratio.clone(),
+                edges,
+                j_src,
+                j_dst,
+                rigid_pairs: None,
+                d_rigid6: None,
+                node_pos: graph.node_pos.clone(),
+                node_radius: Some(node_rad),
+                nullspace_zero_mean: graph.nullspace_zero_mean.clone(),
+                external_6dof: true,
+            };
+        }
+
+        let mut d_phys = Vec::with_capacity(n * 9);
+        for blk in &graph.d_phys {
+            d_phys.extend_from_slice(blk);
+        }
+        let d_mass = graph.d_mass.as_ref().map(|dm| {
+            let mut out = Vec::with_capacity(dm.len() * 9);
+            for blk in dm {
+                out.extend_from_slice(blk);
+            }
+            out
+        });
+        Self {
+            num_nodes: n,
+            dof_dim: 3,
+            fiber_kind,
+            free_mask: graph.free_mask.clone(),
+            lane_free_mask: None,
+            d_phys,
+            d_mass,
+            stiff_ratio: graph.stiff_ratio.clone(),
+            edges,
+            j_src: None,
+            j_dst: None,
+            rigid_pairs: graph.rigid_pairs.clone(),
+            d_rigid6: graph.d_rigid6.clone(),
+            node_pos: graph.node_pos.clone(),
+            node_radius: None,
+            nullspace_zero_mean: graph.nullspace_zero_mean.clone(),
+            external_6dof: false,
+        }
+    }
+}

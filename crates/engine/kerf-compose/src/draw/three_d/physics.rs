@@ -1216,9 +1216,7 @@ pub(in crate::draw) fn build_sequence_physics(
                     .is_some()
                     .hash(&mut hasher);
             } else if cloth_contact_kind == 1 {
-                kerf_oracle::global_oracle_registry()
-                    .manifest_digest()
-                    .hash(&mut hasher);
+                kerf_sim::accel::physics_accelerator_digest_u64().hash(&mut hasher);
             }
             spawn_flicks.hash(&mut hasher);
             rest_pts.len().hash(&mut hasher);

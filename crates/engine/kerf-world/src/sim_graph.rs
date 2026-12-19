@@ -26,7 +26,9 @@ use kerf_kernel::program::{
 use kerf_media::error::{EngineError, Result};
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
-use kerf_oracle::{OptimizeConfig, OracleContext};
+use kerf_sim::accel::{
+    default_physics_optimizer, physics_accelerator, OptimizeConfig, SolveContext, SolverBackendKind,
+};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
 use kerf_sim::coupling::{CoupledMultiphysicsWorld, DynamicSolid, SolidGeometry, SolidOwner};
 use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
@@ -40,8 +42,8 @@ use kerf_sim::world::{Collider, RigidBody};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{
-    build_cloth_optimizer_from_kmdl, check_fluid_budget, sim_gpu_backend, AvbdSurfaceConfig,
-    PointWrangleRequest, VbdSurfaceRequest,
+    build_cloth_optimizer_from_kmdl_with_loader, check_fluid_budget, sim_gpu_backend,
+    AvbdSurfaceConfig, PointWrangleRequest, VbdSurfaceRequest,
 };
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderStats};
@@ -968,6 +970,14 @@ fn shift_geo_to_local(geo: &GeoTable, origin: [f64; 3]) -> GeoTable {
 
 /// Execute a declarative DOP [`SimRequest`] (`kerf scene`, `op: "sim"`).
 pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
+    run_sim_request_with_loader(req, base_dir, None)
+}
+
+fn run_sim_request_with_loader(
+    req: &SimRequest,
+    base_dir: &Path,
+    loader: Option<&dyn kerf_sim::accel::PhysicsAcceleratorLoader>,
+) -> Result<SimReport> {
     match &req.solver {
         SimSolverSpec::RbdFracture {
             graph,
@@ -1214,21 +1224,22 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 ccd_eta: 0.8,
                 ..IpcConfig::default()
             };
-            let registry = kerf_oracle::global_oracle_registry();
-            let cloth_opt = build_cloth_optimizer_from_kmdl(
+            let fallback_opt = default_physics_optimizer(None);
+            let cloth_opt = build_cloth_optimizer_from_kmdl_with_loader(
                 base_dir,
                 kmdl_path.as_deref(),
                 *use_planar_dat,
                 &spec,
                 &obs,
-                Arc::clone(&registry.physics),
+                fallback_opt,
+                loader,
             )?;
             let opt_cfg = OptimizeConfig {
                 max_iters: 60,
                 grad_tol: 1e-4,
                 ..OptimizeConfig::default()
             };
-            let ctx = OracleContext::default();
+            let ctx = SolveContext::default();
 
             let mut state = SurfaceState {
                 time: Time::ZERO,
@@ -1271,7 +1282,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             }
             let vbd_eligible = (*use_gpu_vbd || *use_avbd)
                 && kmdl_path.is_none()
-                && cloth_opt.descriptor().kind == kerf_oracle::OracleBackendKind::ZeroModel
+                && cloth_opt.descriptor().kind == SolverBackendKind::ZeroModel
                 && !*enable_self_collision
                 && plane_obs.len() == obs.len()
                 && plane_obs.len() <= 4
@@ -1456,7 +1467,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
 
             let (mut max_speed, mut last_centroid_y, mut gpu_accelerated) =
                 (0.0f64, origin[1] as f64, false);
-            let oracle_reg = kerf_oracle::global_oracle_registry();
+            let accel = physics_accelerator();
             for frame in 0..frames {
                 for sub in 0..substeps {
                     if let Some(ref kernel) = field_kernel {
@@ -1469,7 +1480,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                         gpu_accelerated = true;
                         gpu_st
                     } else {
-                        grid.step_with_oracle(&sim_emitters, dt, &oracle_reg)
+                        grid.step_with_accelerator(&sim_emitters, dt, accel.as_ref())
                     };
                     max_speed = max_speed.max(st.max_speed as f64);
                     last_centroid_y = st.density_centroid_y as f64;
@@ -1963,7 +1974,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 });
             }
 
-            let oracle_reg = kerf_oracle::global_oracle_registry();
+            let accel = physics_accelerator();
             let mut max_speed = 0.0f64;
             let mut min_y = f64::INFINITY;
             for f in 0..frames {
@@ -1976,7 +1987,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                 }
                 if f + 1 < frames {
                     for _ in 0..substeps {
-                        let _ = rod.step_with_oracle(dt, &colliders, &oracle_reg);
+                        let _ = rod.step_with_accelerator(dt, &colliders, accel.as_ref());
                     }
                 }
             }
@@ -2472,10 +2483,7 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
             let mut total_dissipated = 0.0f64;
             let mut body_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
                 vec![Vec::with_capacity(frames); world.bodies.len()];
-            let phs_geode_slot = kerf_oracle::global_oracle_registry()
-                .embedded
-                .variational_step
-                .clone();
+            let phs_accel = physics_accelerator();
 
             for frame in 0..frames {
                 for (bi, b) in world.bodies.iter().enumerate() {
@@ -2497,12 +2505,16 @@ pub fn run_sim_request(req: &SimRequest, base_dir: &Path) -> Result<SimReport> {
                     max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
                 }
                 if frame + 1 < frames {
-                    let phs_precond = phs_geode_slot.as_ref().and_then(|slot| {
-                        let graph = world.build_geode_sheaf_graph(dt);
-                        let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
-                        slot.build_spd_operator_from_graph(&graph, &g_zero)
-                            .and_then(std::result::Result::ok)
-                    });
+                    let phs_precond = phs_accel
+                        .is_active()
+                        .then(|| {
+                            let graph = world.build_physics_graph(dt);
+                            let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
+                            phs_accel
+                                .build_graph_preconditioner(&graph, &g_zero, None)
+                                .and_then(std::result::Result::ok)
+                        })
+                        .flatten();
                     for _sub in 0..substeps {
                         let rep = world
                             .step_with_preconditioner(dt, 400, 1e-10, phs_precond.as_deref())
@@ -2882,22 +2894,80 @@ mod tests {
     }
 
     #[test]
-    fn geode_ipc_cloth_f16_kmdl_hot_swap_and_planar_dat() {
+    fn physics_accelerator_hot_swap_and_planar_dat() {
+        use kerf_sim::accel::{
+            MeshStepProblem, PhysicsAccelerator, PhysicsAcceleratorLoader, SimSolveResult,
+            SolverDescriptor, SpdOperator, VariationalStepMemory,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DiagMeshSpd(Vec<f64>);
+        impl SpdOperator for DiagMeshSpd {
+            fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
+                for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
+                    *zi = ri * di;
+                }
+                Ok(())
+            }
+        }
+        struct MockClothAccel;
+        impl PhysicsAccelerator for MockClothAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.mock_cloth_accel".to_owned(),
+                    name: "Mock Cloth SPD Accelerator".to_owned(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0.1.0".to_owned(),
+                }
+            }
+            fn build_mesh_preconditioner(
+                &self,
+                problem: &MeshStepProblem<'_>,
+                _memory: &mut VariationalStepMemory,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                let diag: Vec<f64> = problem
+                    .inv_mass
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &im)| {
+                        if im <= 0.0 {
+                            0.0
+                        } else {
+                            let h = problem
+                                .diag_hessian
+                                .and_then(|d| d.get(i).copied())
+                                .unwrap_or(1.0 / im)
+                                .max(1e-3);
+                            1.0 / f64::from(h)
+                        }
+                    })
+                    .collect();
+                Some(Ok(Box::new(DiagMeshSpd(diag))))
+            }
+        }
+        struct MockLoader(Arc<AtomicUsize>);
+        impl PhysicsAcceleratorLoader for MockLoader {
+            fn load_from_path(
+                &self,
+                path: &Path,
+            ) -> std::result::Result<Arc<dyn PhysicsAccelerator>, String> {
+                if !path.is_file() {
+                    return Err(format!("missing {}", path.display()));
+                }
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(MockClothAccel))
+            }
+        }
+
+        let loads = Arc::new(AtomicUsize::new(0));
+        let mock_loader = MockLoader(Arc::clone(&loads));
         let tmp = tempfile::tempdir().expect("tempdir");
-        let cap = kerf_oracle::build_geode_capsule(
-            "kerf.e2e.geode",
-            kerf_oracle::GeodeHyper::core(),
-            true,
-            2026,
-        )
-        .expect("build FP16 GEODE capsule");
-        let kmdl_bytes = cap.to_bytes().expect("serialize kmdl");
-        assert!(kmdl_bytes.len() < 26 * 1024);
-        let kmdl_file = tmp.path().join("geode.kmdl");
-        std::fs::write(&kmdl_file, kmdl_bytes).expect("write kmdl");
+        let kmdl_file = tmp.path().join("mock_accel.kmdl");
+        std::fs::write(&kmdl_file, b"KMDL").expect("write mock file");
 
         let req: SimRequest = serde_json::from_value(serde_json::json!({
-            "name": "geode_cloth",
+            "name": "accel_cloth",
             "solver": "ipc_cloth",
             "graph": {
                 "nodes": [
@@ -2913,16 +2983,18 @@ mod tests {
             "bending_stiffness": 0.0,
             "pinned_vertices": [0, 2],
             "use_planar_dat": true,
-            "kmdl_path": "geode.kmdl",
+            "kmdl_path": "mock_accel.kmdl",
             "obstacles": [
                 { "kind": "plane", "point": [0.0, 0.0, 0.0], "normal": [0.0, 1.0, 0.0] }
             ]
         }))
-        .expect("deserialize geode cloth request");
-        let rep = run_sim_request(&req, tmp.path()).expect("run GEODE + planar_dat cloth");
+        .expect("deserialize accel cloth request");
+        let rep = run_sim_request_with_loader(&req, tmp.path(), Some(&mock_loader))
+            .expect("run accel + planar_dat cloth");
+        assert!(loads.load(Ordering::SeqCst) >= 1, "loader must be invoked");
         assert!(
             rep.min_y > 0.0,
-            "expected 0 ground penetrations with GEODE + Planar-DAT, min_y={}",
+            "expected 0 ground penetrations with accelerator + Planar-DAT, min_y={}",
             rep.min_y
         );
         assert!(

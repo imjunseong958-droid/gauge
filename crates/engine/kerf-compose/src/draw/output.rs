@@ -867,9 +867,7 @@ impl Drawing {
             .hash(hash);
         if let Some(digest) = plan.physics_digest {
             digest.hash(hash);
-            kerf_oracle::global_oracle_registry()
-                .manifest_digest()
-                .hash(hash);
+            kerf_sim::accel::physics_accelerator_digest_u64().hash(hash);
             at.flicks().hash(hash);
         }
         if let Some(warp) = plan.warp.as_ref() {

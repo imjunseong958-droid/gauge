@@ -1,4 +1,4 @@
-//! Zero-model deterministic 4D spatial acoustics implementation of [`kerf_oracle::AudioOracle`]
+//! Zero-model deterministic 4D spatial acoustics implementation of [`AudioOracle`]
 //! powered by [`kerf_geom::acoustics::AcousticTransfer`] and [`crate::spatial::AcousticTransferNode`].
 //!
 //! Renders arbitrary dry mono signals (`req.dry_signals`) or phase-continuous multi-mode harmonic
@@ -11,19 +11,128 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use kerf_geom::acoustics::{
     solve_retarded_direct_path, AcousticEmitter, AcousticListener, AcousticTransfer,
     LateReverbEstimate, SPEED_OF_SOUND_MPS,
 };
-use kerf_oracle::{
-    AcousticFrame, AcousticFrameRequest, AudioOracle, OracleBackendKind, OracleContext,
-    OracleDescriptor, OracleError, OracleResult,
-};
+use kerf_geom::lie::Se3;
+use serde::{Deserialize, Serialize};
 
 use crate::spatial::{AcousticTransferNode, SpatialTransferConfig};
 
-/// Deterministic zero-model 4D spatial acoustics oracle coupling [`kerf_oracle::SpatialAudioSource`]
+/// Execution provenance of a 4D spatial audio renderer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBackendKind {
+    ZeroModel,
+    LocalModel,
+    Composite,
+}
+
+/// Self-describing metadata for 4D spatial audio rendering provenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioDescriptor {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioBackendKind,
+    pub deterministic: bool,
+    pub version: String,
+}
+
+/// Shared execution context passed to 4D spatial audio calls.
+#[derive(Clone, Debug, Default)]
+pub struct AudioContext {
+    pub seed: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub budget_ms: Option<u64>,
+}
+
+impl AudioContext {
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Error returned by 4D spatial audio synthesis/spatialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioError {
+    Cancelled,
+    InvalidInput(String),
+    Backend(String),
+}
+
+impl std::fmt::Display for AudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("spatial audio rendering cancelled"),
+            Self::InvalidInput(msg) => write!(f, "invalid spatial audio input: {msg}"),
+            Self::Backend(msg) => write!(f, "spatial audio backend error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AudioError {}
+
+pub type AudioResult<T> = Result<T, AudioError>;
+
+/// A sound-emitting 4D scene entity positioned in Kerf world coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpatialAudioSource {
+    pub id: String,
+    pub position: [f64; 3],
+    pub velocity: [f64; 3],
+    pub gain: f32,
+    pub directivity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq_hz: Option<f64>,
+}
+
+/// Request to synthesize or spatialize one acoustic audio block at `time_secs`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcousticFrameRequest {
+    pub time_secs: f64,
+    pub sample_rate: u32,
+    pub num_samples: usize,
+    pub listener_pose: Se3,
+    #[serde(default)]
+    pub listener_velocity: [f64; 3],
+    pub sources: Vec<SpatialAudioSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transfers: Vec<AcousticTransfer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dry_signals: Vec<Vec<f32>>,
+}
+
+/// Rendered interleaved PCM float32 audio block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcousticFrame {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub interleaved_f32: Vec<f32>,
+    pub source: AudioDescriptor,
+}
+
+/// 4D spatial acoustics renderer contract.
+pub trait AudioOracle: Send + Sync {
+    fn descriptor(&self) -> AudioDescriptor;
+
+    fn render_spatial_audio(
+        &self,
+        req: &AcousticFrameRequest,
+        ctx: &AudioContext,
+    ) -> AudioResult<AcousticFrame>;
+}
+
+/// Deterministic zero-model 4D spatial acoustics renderer coupling [`SpatialAudioSource`]
 /// kinematics and BVH [`AcousticTransfer`] packets to the listener's `Se3` frame
 /// (`+X` right, `+Y` down, `+Z` forward).
 #[derive(Clone, Debug)]
@@ -97,7 +206,7 @@ impl SpatialFoleyAudioOracle {
         &self,
         req: &AcousticFrameRequest,
         src_idx: usize,
-        src: &kerf_oracle::SpatialAudioSource,
+        src: &SpatialAudioSource,
     ) -> AcousticTransfer {
         if let Some(t) = req
             .transfers
@@ -133,11 +242,11 @@ impl SpatialFoleyAudioOracle {
 }
 
 impl AudioOracle for SpatialFoleyAudioOracle {
-    fn descriptor(&self) -> OracleDescriptor {
-        OracleDescriptor {
+    fn descriptor(&self) -> AudioDescriptor {
+        AudioDescriptor {
             id: "kerf.audio.spatial_4d".to_owned(),
-            name: "Kerf Zero-Model 4D Spatial Acoustics Oracle".to_owned(),
-            kind: OracleBackendKind::ZeroModel,
+            name: "Kerf Zero-Model 4D Spatial Acoustics Renderer".to_owned(),
+            kind: AudioBackendKind::ZeroModel,
             deterministic: true,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         }
@@ -146,13 +255,13 @@ impl AudioOracle for SpatialFoleyAudioOracle {
     fn render_spatial_audio(
         &self,
         req: &AcousticFrameRequest,
-        ctx: &OracleContext,
-    ) -> OracleResult<AcousticFrame> {
+        ctx: &AudioContext,
+    ) -> AudioResult<AcousticFrame> {
         if ctx.is_cancelled() {
-            return Err(OracleError::Cancelled);
+            return Err(AudioError::Cancelled);
         }
         if req.sample_rate == 0 {
-            return Err(OracleError::InvalidInput(
+            return Err(AudioError::InvalidInput(
                 "sample_rate must be positive".to_owned(),
             ));
         }
@@ -160,7 +269,7 @@ impl AudioOracle for SpatialFoleyAudioOracle {
         let len = req
             .num_samples
             .checked_mul(usize::from(channels))
-            .ok_or_else(|| OracleError::InvalidInput("audio buffer length overflow".to_owned()))?;
+            .ok_or_else(|| AudioError::InvalidInput("audio buffer length overflow".to_owned()))?;
         let mut out = vec![0.0f32; len];
         let sr_f = f64::from(req.sample_rate);
         let inv_sr = 1.0 / sr_f;
@@ -277,7 +386,6 @@ mod tests {
     use kerf_geom::acoustics::{solve_acoustic_transfer, AcousticMaterial, AcousticScene};
     use kerf_geom::bvh::TriangleBvh;
     use kerf_geom::lie::Se3;
-    use kerf_oracle::SpatialAudioSource;
 
     fn channel_rms(interleaved: &[f32]) -> (f32, f32) {
         let n = (interleaved.len() / 2).max(1) as f32;
@@ -293,7 +401,7 @@ mod tests {
     #[test]
     fn spatial_audio_oracle_couples_se3_pose_panning_and_distance_attenuation() {
         let oracle = SpatialFoleyAudioOracle::new().with_source_freq("bell", 440.0);
-        let ctx = OracleContext::default();
+        let ctx = AudioContext::default();
 
         // Source placed to listener's right (+X = 2.0 m, +Z = 1.0 m).
         let req_right = AcousticFrameRequest {
@@ -344,14 +452,14 @@ mod tests {
         ctx.request_cancel();
         assert!(matches!(
             oracle.render_spatial_audio(&req_far, &ctx),
-            Err(OracleError::Cancelled)
+            Err(AudioError::Cancelled)
         ));
     }
 
     #[test]
     fn spatial_oracle_applies_bvh_wall_occlusion_and_spatializes_arbitrary_dry_signals() {
         let oracle = SpatialFoleyAudioOracle::new().with_source_freq("siren", 600.0);
-        let ctx = OracleContext::default();
+        let ctx = AudioContext::default();
 
         // Concrete wall at z = 0 between emitter (z = -2) and listener (z = +2).
         let wall_pos = vec![

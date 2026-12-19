@@ -159,16 +159,17 @@ impl Bands {
     }
 }
 
-/// Build a Grade-1 deformable [`kerf_oracle::GeodeSheafGraph`] over active MPM grid nodes for
+/// Build a Grade-1 deformable [`crate::accel::PhysicsGraph`] over active MPM grid nodes for
 /// matrix-free Implicit CG (`iMPM`) SPD preconditioning using per-node heterogeneous stiffness.
-pub(super) fn build_impm_geode_graph(
+pub(super) fn build_impm_physics_graph(
     dims: [usize; 3],
     dx: f64,
     active_nodes: &[usize],
     grid_mass: &[f64],
     node_stiff: &[f32],
     rhs: &[[f64; 3]],
-) -> (kerf_oracle::GeodeSheafGraph, Vec<[f32; 3]>) {
+) -> (crate::accel::PhysicsGraph, Vec<[f32; 3]>) {
+    use crate::accel::{PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind};
     let [nx, ny, nz] = dims;
     let n_act = active_nodes.len();
     let stride_y = nx;
@@ -212,18 +213,16 @@ pub(super) fn build_impm_geode_graph(
                     };
                     let ku = node_stiff[u as usize].max(1e-6);
                     let kv = node_stiff[v as usize].max(1e-6);
-                    // Harmonic mean preserves exact series conductance across heterogeneous interfaces.
                     let k_e = (2.0 * ku * kv / (ku + kv)).max(1e-6);
-                    edges.push(kerf_oracle::GeodeSheafEdge {
-                        src: u,
-                        dst: v,
-                        stiffness: k_e,
-                        rest_len: dx as f32,
-                        edge_dir: dir,
-                        strain: 0.0,
-                        edge_kind: kerf_oracle::GEODE_EDGE_ELASTIC,
-                        iso_ratio: 1.0,
-                    });
+                    edges.push(PhysicsEdge::new(
+                        [u, v],
+                        k_e,
+                        dx as f32,
+                        dir,
+                        0.0,
+                        PhysicsCouplingKind::Elastic,
+                        1.0,
+                    ));
                     d_stiff[u as usize] += k_e;
                     d_stiff[v as usize] += k_e;
                 }
@@ -243,11 +242,12 @@ pub(super) fn build_impm_geode_graph(
         .map(|r| [-r[0] as f32, -r[1] as f32, -r[2] as f32])
         .collect();
     (
-        kerf_oracle::GeodeSheafGraph {
+        PhysicsGraph {
             num_nodes: n_act,
-            fiber_kind: vec![kerf_oracle::GEODE_FIBER_DEFORMABLE; n_act],
+            node_kind: vec![PhysicsNodeKind::Deformable; n_act],
             free_mask: vec![true; n_act],
             d_phys,
+            d_phys6: None,
             d_mass: Some(d_mass),
             stiff_ratio,
             edges,
@@ -255,6 +255,7 @@ pub(super) fn build_impm_geode_graph(
             d_rigid6: None,
             node_pos: Some(node_pos),
             nullspace_zero_mean: None,
+            dof_layout_6dof: false,
         },
         g_phys,
     )

@@ -216,26 +216,28 @@ impl CosseratRod {
         self.rest_lengths.iter().sum()
     }
 
-    /// Build a multiphysics [`kerf_oracle::GeodeSheafGraph`] and incremental-potential gradient
-    /// over this Cosserat rod (`n` centerline deformable nodes + `n_seg` Cosserat frame nodes).
-    pub fn to_geode_graph(
+    /// Build a multiphysics [`crate::accel::PhysicsGraph`] and incremental-potential gradient
+    /// over this Cosserat rod (`n` centerline deformable nodes + `n_seg` Cosserat frame nodes),
+    /// populating `stiffness_rot` and `aniso` for anisotropic bending/twist preconditioning.
+    pub fn to_physics_graph(
         &self,
         dt: f64,
         pred_pos: &[[f64; 3]],
         pred_rot: &[Quat],
-    ) -> (kerf_oracle::GeodeSheafGraph, Vec<[f32; 3]>) {
+    ) -> (crate::accel::PhysicsGraph, Vec<[f32; 3]>) {
+        use crate::accel::{PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind};
         let n = self.positions.len();
         let n_seg = self.orientations.len();
         let total = n + n_seg;
         let inv_dt2 = (1.0 / (dt * dt).max(1e-12)) as f32;
         let eye = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        let mut fiber_kind = Vec::with_capacity(total);
+        let mut node_kind = Vec::with_capacity(total);
         let mut free_mask = Vec::with_capacity(total);
         let mut d_mass = Vec::with_capacity(total);
         let mut node_pos = Vec::with_capacity(total);
         let mut g_phys = vec![[0.0f32; 3]; total];
         for i in 0..n {
-            fiber_kind.push(kerf_oracle::GEODE_FIBER_DEFORMABLE);
+            node_kind.push(PhysicsNodeKind::Deformable);
             let w = self.inv_masses[i];
             let free = w > 0.0;
             free_mask.push(free);
@@ -252,7 +254,7 @@ impl CosseratRod {
             }
         }
         for e in 0..n_seg {
-            fiber_kind.push(kerf_oracle::GEODE_FIBER_COSSERAT_ROD);
+            node_kind.push(PhysicsNodeKind::CosseratRod);
             let wq = self.inv_inertias[e];
             let free = wq > 0.0;
             free_mask.push(free);
@@ -296,29 +298,27 @@ impl CosseratRod {
             }
             let dir = normalize_or(p_diff, [0.0, 0.0, 1.0]);
             let dir32 = [dir[0] as f32, dir[1] as f32, dir[2] as f32];
-            edges.push(kerf_oracle::GeodeSheafEdge {
-                src: e as u32,
-                dst: (e + 1) as u32,
-                stiffness: k_s / (len as f32),
-                rest_len: len as f32,
-                edge_dir: dir32,
-                strain: ((len3(p_diff) - len) / len).clamp(-5.0, 5.0) as f32,
-                edge_kind: kerf_oracle::GEODE_EDGE_ELASTIC,
-                iso_ratio: 0.05,
-            });
+            edges.push(PhysicsEdge::new(
+                [e as u32, (e + 1) as u32],
+                k_s / (len as f32),
+                len as f32,
+                dir32,
+                ((len3(p_diff) - len) / len).clamp(-5.0, 5.0) as f32,
+                PhysicsCouplingKind::Elastic,
+                0.05,
+            ));
             d_stiff[e] += k_s / (len as f32);
             d_stiff[e + 1] += k_s / (len as f32);
             for end in [e, e + 1] {
-                edges.push(kerf_oracle::GeodeSheafEdge {
-                    src: end as u32,
-                    dst: (n + e) as u32,
-                    stiffness: k_s,
-                    rest_len: (0.5 * len) as f32,
-                    edge_dir: dir32,
-                    strain: 0.0,
-                    edge_kind: kerf_oracle::GEODE_EDGE_COUPLING,
-                    iso_ratio: 0.5,
-                });
+                edges.push(PhysicsEdge::new(
+                    [end as u32, (n + e) as u32],
+                    k_s,
+                    (0.5 * len) as f32,
+                    dir32,
+                    0.0,
+                    PhysicsCouplingKind::Coupling,
+                    0.5,
+                ));
                 d_stiff[end] += k_s;
                 d_stiff[n + e] += k_s;
             }
@@ -342,16 +342,22 @@ impl CosseratRod {
             }
             let k_eff = k_b.max(k_t);
             let iso = (k_b.min(k_t) / k_eff.max(1e-12)).clamp(0.05, 1.0);
-            edges.push(kerf_oracle::GeodeSheafEdge {
-                src: (n + e) as u32,
-                dst: (n + e + 1) as u32,
-                stiffness: k_eff,
-                rest_len: l_bar as f32,
-                edge_dir: [0.0, 0.0, 1.0],
-                strain: 0.0,
-                edge_kind: kerf_oracle::GEODE_EDGE_BENDING,
-                iso_ratio: iso,
-            });
+            let mut edge = PhysicsEdge::new(
+                [(n + e) as u32, (n + e + 1) as u32],
+                k_eff,
+                l_bar as f32,
+                [0.0, 0.0, 1.0],
+                0.0,
+                PhysicsCouplingKind::Bending,
+                iso,
+            );
+            edge.stiffness_rot = k_eff;
+            edge.aniso = [
+                iso,
+                (k_t / k_eff.max(1e-12)).clamp(0.05, 2.0),
+                (k_b / k_eff.max(1e-12)).clamp(0.05, 2.0),
+            ];
+            edges.push(edge);
             d_stiff[n + e] += k_eff;
             d_stiff[n + e + 1] += k_eff;
         }
@@ -366,11 +372,12 @@ impl CosseratRod {
             }
         }
         (
-            kerf_oracle::GeodeSheafGraph {
+            PhysicsGraph {
                 num_nodes: total,
-                fiber_kind,
+                node_kind,
                 free_mask,
                 d_phys,
+                d_phys6: None,
                 d_mass: Some(d_mass),
                 stiff_ratio,
                 edges,
@@ -378,6 +385,7 @@ impl CosseratRod {
                 d_rigid6: None,
                 node_pos: Some(node_pos),
                 nullspace_zero_mean: None,
+                dof_layout_6dof: false,
             },
             g_phys,
         )
@@ -417,35 +425,34 @@ impl CosseratRod {
         energy
     }
 
-    /// Advance the Cosserat rod by `dt > 0`, automatically consulting the global oracle registry
-    /// for a GEODE SPD warm-start when installed (with pure ZeroModel XPBD when none is loaded).
+    /// Advance the Cosserat rod by `dt > 0`, automatically consulting the process-wide
+    /// [`crate::accel::physics_accelerator`] for an SPD warm-start when active.
     pub fn step(&mut self, dt: f64, colliders: &[Collider]) {
-        let reg = kerf_oracle::global_oracle_registry();
-        let _ = self.step_internal(dt, colliders, Some(&reg));
+        let accel = crate::accel::physics_accelerator();
+        let _ = self.step_internal(dt, colliders, Some(accel.as_ref()));
     }
 
-    /// Advance the Cosserat rod by `dt > 0` with a Lyapunov-energy-guarded GEODE SPD global
-    /// warm-start whenever a non-ZeroModel GEODE capsule is installed in `oracle_reg`, followed by
-    /// symmetric XPBD polish. Returns `true` if GEODE warm-start lowered the incremental potential.
-    pub fn step_with_oracle(
+    /// Advance the Cosserat rod by `dt > 0` with a Lyapunov-energy-guarded SPD global warm-start
+    /// whenever `accel` is active, followed by symmetric XPBD polish.
+    pub fn step_with_accelerator(
         &mut self,
         dt: f64,
         colliders: &[Collider],
-        oracle_reg: &kerf_oracle::OracleRegistry,
+        accel: &dyn crate::accel::PhysicsAccelerator,
     ) -> bool {
-        self.step_internal(dt, colliders, Some(oracle_reg))
+        self.step_internal(dt, colliders, Some(accel))
     }
 
     fn step_internal(
         &mut self,
         dt: f64,
         colliders: &[Collider],
-        oracle_reg: Option<&kerf_oracle::OracleRegistry>,
+        accel: Option<&dyn crate::accel::PhysicsAccelerator>,
     ) -> bool {
         if !(dt.is_finite() && dt > 0.0) || self.positions.len() < 2 {
             return false;
         }
-        let mut used_geode = false;
+        let mut used_accel = false;
         let n = self.positions.len();
         let n_seg = self.orientations.len();
         let g = self.config.gravity;
@@ -475,17 +482,15 @@ impl CosseratRod {
             }
         }
 
-        // 1b. Optional Lyapunov-energy-guarded GEODE SPD global warm-start.
+        // 1b. Optional Lyapunov-energy-guarded SPD global warm-start.
         if n_seg >= 2
-            && let Some(slot) = oracle_reg
-                .and_then(|r| r.embedded.variational_step.as_deref())
-                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
+            && let Some(acc) = accel.filter(|a| a.is_active())
         {
             let pred_pos = self.positions.clone();
             let pred_rot = self.orientations.clone();
             let e0 = self.incremental_potential(dt, &pred_pos, &pred_rot);
-            let (graph, g_phys) = self.to_geode_graph(dt, &pred_pos, &pred_rot);
-            if let Some(Ok(op)) = slot.build_spd_operator_from_graph(&graph, &g_phys) {
+            let (graph, g_phys) = self.to_physics_graph(dt, &pred_pos, &pred_rot);
+            if let Some(Ok(op)) = acc.build_graph_preconditioner(&graph, &g_phys, None) {
                 let g_flat: Vec<f64> = g_phys
                     .iter()
                     .flat_map(|v| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])])
@@ -519,12 +524,12 @@ impl CosseratRod {
                         }
                         let e_try = self.incremental_potential(dt, &pred_pos, &pred_rot);
                         if e_try.is_finite() && e_try < e0 {
-                            used_geode = true;
+                            used_accel = true;
                             break;
                         }
                         alpha *= 0.5;
                     }
-                    if !used_geode {
+                    if !used_accel {
                         self.positions = pred_pos;
                         self.orientations = pred_rot;
                     }
@@ -669,7 +674,7 @@ impl CosseratRod {
                 self.ang_velocities[e] = mul3(dq.log(), inv_dt);
             }
         }
-        used_geode
+        used_accel
     }
 
     /// Export the current rod centerline as a polyline [`GeoTable`] carrying point attributes
@@ -1009,9 +1014,52 @@ mod tests {
     }
 
     #[test]
-    fn cosserat_rod_step_with_oracle_geode_warmstart_lowers_potential_and_stays_stable() {
-        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, OracleRegistry};
-        use std::sync::Arc;
+    fn cosserat_rod_step_with_accelerator_warmstart_lowers_potential_and_stays_stable() {
+        use crate::accel::{
+            PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
+            SpdOperator,
+        };
+
+        struct Diag3Spd(Vec<f64>);
+        impl SpdOperator for Diag3Spd {
+            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
+                    *z = ri * di;
+                }
+                Ok(())
+            }
+        }
+
+        struct MockRodAccel;
+        impl PhysicsAccelerator for MockRodAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.rod.diag3".into(),
+                    name: "MockRodDiag3".into(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0.1.0".into(),
+                }
+            }
+            fn build_graph_preconditioner(
+                &self,
+                graph: &PhysicsGraph,
+                _g_phys: &[[f32; 3]],
+                _g_ang: Option<&[[f32; 3]]>,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                let mut inv = Vec::with_capacity(graph.num_nodes * 3);
+                for (mat, &free) in graph.d_phys.iter().zip(&graph.free_mask) {
+                    for a in 0..3 {
+                        inv.push(if free {
+                            1.0 / f64::from(mat[a * 3 + a]).max(1e-6)
+                        } else {
+                            0.0
+                        });
+                    }
+                }
+                Some(Ok(Box::new(Diag3Spd(inv))))
+            }
+        }
 
         let cfg = CosseratRodConfig {
             gravity: [0.0, -9.81, 0.0],
@@ -1024,20 +1072,16 @@ mod tests {
         rod.pin_node(0, None);
         rod.pin_orientation(0, None);
 
-        let mut reg = OracleRegistry::zero_model();
-        let cap = build_geode_capsule("kerf.rod.geode", GeodeHyper::nano(), true, 89).unwrap();
-        reg.embedded.variational_step =
-            Some(Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap()));
-
+        let accel = MockRodAccel;
         let mut warmstarted = 0usize;
         for _ in 0..30 {
-            if rod.step_with_oracle(1.0 / 120.0, &[], &reg) {
+            if rod.step_with_accelerator(1.0 / 120.0, &[], &accel) {
                 warmstarted += 1;
             }
         }
         assert!(
             warmstarted > 0,
-            "expected Lyapunov-guarded GEODE warm-start to lower Cosserat rod potential"
+            "expected Lyapunov-guarded SPD warm-start to lower Cosserat rod potential"
         );
         assert!(rod
             .positions
@@ -1046,7 +1090,7 @@ mod tests {
         let len_err = (rod.current_length() - rod.rest_length()).abs();
         assert!(
             len_err < 0.05,
-            "rod length drift too high under GEODE: {len_err}"
+            "rod length drift too high under SPD warm-start: {len_err}"
         );
     }
 

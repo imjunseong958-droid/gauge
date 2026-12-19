@@ -690,65 +690,23 @@ pub(super) fn sor_color_pass(
         });
 }
 
-/// Select the active 3D fluid pressure preconditioner from `oracle_reg`, reusing a cached
-/// [`super::GeodeCoarseBrickPreconditioner`] across frames while `oracle_reg.manifest_digest()` is unchanged.
-pub fn select_fluid_preconditioner(
-    oracle_reg: &kerf_oracle::OracleRegistry,
-) -> Option<std::sync::Arc<dyn kerf_oracle::LinearPreconditionerSlot>> {
-    use kerf_oracle::{LinearPreconditionerSlot, OracleBackendKind};
-    use std::sync::{Arc, Mutex, OnceLock};
-
-    if let Some(p) = oracle_reg
-        .embedded
-        .linear_preconditioner
-        .as_ref()
-        .filter(|p| p.descriptor().kind != OracleBackendKind::ZeroModel)
-    {
-        return Some(Arc::clone(p));
-    }
-    let slot = oracle_reg
-        .embedded
-        .variational_step
-        .as_ref()
-        .filter(|s| s.descriptor().kind != OracleBackendKind::ZeroModel)?;
-    type CachedPrecondEntry = (u64, usize, Arc<dyn LinearPreconditionerSlot>);
-    static CACHE: OnceLock<Mutex<Option<CachedPrecondEntry>>> = OnceLock::new();
-    let (digest, ptr) = (
-        oracle_reg.manifest_digest(),
-        Arc::as_ptr(slot) as *const () as usize,
-    );
-    let mut guard = CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((d, p, cached)) = guard.as_ref()
-        && *d == digest
-        && *p == ptr
-    {
-        return Some(Arc::clone(cached));
-    }
-    let built: Arc<dyn LinearPreconditionerSlot> =
-        Arc::new(super::GeodeCoarseBrickPreconditioner::new(Arc::clone(slot)));
-    *guard = Some((digest, ptr, Arc::clone(&built)));
-    Some(built)
-}
-
-/// Apply GEODE 2.0 Track 6 GENERIC conservative-flux SGS closure onto coarse 3D MAC velocity
-/// bricks and inject the momentum-conserving, energy-passive delta back onto interior MAC faces.
-pub fn apply_geode_sgs_mac_velocities(
+/// Apply an accelerated subgrid turbulence closure (e.g. Track 10 Metriplectic `(L, M, e_sgs)`)
+/// onto coarse 3D MAC velocity bricks, validate total-energy passivity (`ke + e_sgs`), and inject
+/// the momentum-conserving delta back onto interior MAC faces.
+pub fn apply_subgrid_closure_mac_velocities(
     dims: [usize; 3],
     voxel_size: f32,
     dt: f32,
-    u: &mut [f32],
-    v: &mut [f32],
-    w: &mut [f32],
-    slot: &dyn kerf_oracle::VariationalStepSlot,
-) -> Option<kerf_oracle::GeodeSgsReport> {
+    vel: (&mut [f32], &mut [f32], &mut [f32]),
+    accel: &dyn crate::accel::PhysicsAccelerator,
+    state: &mut Option<Box<dyn crate::accel::SubgridClosureState>>,
+) -> Option<crate::accel::SubgridClosureReport> {
+    let (u, v, w) = vel;
     let [nx, ny, nz] = dims;
     if nx < 2 || ny < 2 || nz < 2 || !(dt.is_finite() && dt > 0.0) {
         return None;
     }
-    let b = super::mgpcg::adaptive_brick_dim(dims);
+    let b = super::brick_precond::adaptive_brick_dim(dims);
     let (bx, by, bz) = (nx.div_ceil(b), ny.div_ceil(b), nz.div_ceil(b));
     let nb = bx * by * bz;
     let (mut u_bricks, mut counts) = (vec![[0.0f32; 3]; nb], vec![0.0f32; nb]);
@@ -801,8 +759,23 @@ pub fn apply_geode_sgs_mac_velocities(
         }
     }
     let u_orig = u_bricks.clone();
-    let rep = slot.apply_sgs_flux(&mut u_bricks, &edges, dt, brick_h)?;
-    if rep.ke_after > rep.ke_before + 1e-5 {
+    if state.is_none() {
+        *state = accel.create_subgrid_closure_state(nb);
+    }
+    let rep = accel.apply_subgrid_closure(
+        &mut u_bricks,
+        &edges,
+        dt,
+        brick_h,
+        state
+            .as_mut()
+            .map(|b| &mut **b as &mut dyn crate::accel::SubgridClosureState),
+    )?;
+    if !crate::accel::verify_metriplectic_closure_passivity(&rep, 1e-4, 1e-3)
+        || u_bricks
+            .iter()
+            .any(|v| !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite())
+    {
         return None;
     }
     let du_brick: Vec<[f32; 3]> = u_bricks

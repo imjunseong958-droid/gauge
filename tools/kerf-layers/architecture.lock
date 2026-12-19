@@ -46,6 +46,7 @@ crate crates/agent/kerf-skills
 crate crates/agent/kerf-tools
 crate crates/compute/kerf-audio
 crate crates/compute/kerf-draw
+crate crates/compute/kerf-geode
 crate crates/compute/kerf-gpu
 crate crates/compute/kerf-gpu-cl
 crate crates/compute/kerf-kernel
@@ -59,9 +60,9 @@ crate crates/core/kerf-color
 crate crates/core/kerf-generate-api
 crate crates/core/kerf-geom
 crate crates/core/kerf-interchange
+crate crates/core/kerf-kmdl
 crate crates/core/kerf-lang
 crate crates/core/kerf-model
-crate crates/core/kerf-oracle
 crate crates/core/kerf-paths
 crate crates/core/kerf-protocol
 crate crates/core/kerf-secrets
@@ -109,7 +110,6 @@ wire kerf-audio -> kerf-geom
 wire kerf-audio -> kerf-kernel
 wire kerf-audio -> kerf-lang
 wire kerf-audio -> kerf-model
-wire kerf-audio -> kerf-oracle
 wire kerf-audio -> kerf-sidecar
 wire kerf-bridge -> kerf-cloud
 wire kerf-bridge -> kerf-collab
@@ -142,7 +142,6 @@ wire kerf-compose -> kerf-kernel
 wire kerf-compose -> kerf-lang dev
 wire kerf-compose -> kerf-model
 wire kerf-compose -> kerf-motion
-wire kerf-compose -> kerf-oracle
 wire kerf-compose -> kerf-paths
 wire kerf-compose -> kerf-raster
 wire kerf-compose -> kerf-sim
@@ -162,31 +161,37 @@ wire kerf-engine -> kerf-audio
 wire kerf-engine -> kerf-color dev
 wire kerf-engine -> kerf-compose
 wire kerf-engine -> kerf-generate-api dev
+wire kerf-engine -> kerf-geode
 wire kerf-engine -> kerf-lang dev
 wire kerf-engine -> kerf-media
 wire kerf-engine -> kerf-model
-wire kerf-engine -> kerf-oracle
 wire kerf-engine -> kerf-playback dev
 wire kerf-engine -> kerf-recipe
 wire kerf-engine -> kerf-render
 wire kerf-engine -> kerf-sidecar dev
+wire kerf-engine -> kerf-sim
 wire kerf-engine -> kerf-solve
 wire kerf-engine -> kerf-world
 wire kerf-generate -> kerf-engine dev
 wire kerf-generate -> kerf-generate-api
 wire kerf-generate -> kerf-lang dev
 wire kerf-generate -> kerf-model
-wire kerf-generate -> kerf-oracle
 wire kerf-generate -> kerf-paths
 wire kerf-generate -> kerf-secrets
 wire kerf-generate -> kerf-sidecar
 wire kerf-generate-api -> kerf-model
 wire kerf-generate-api -> kerf-protocol
 wire kerf-generate-api -> kerf-sidecar
+wire kerf-geode -> kerf-geom dev
+wire kerf-geode -> kerf-gpu
+wire kerf-geode -> kerf-gpu-cl dev
+wire kerf-geode -> kerf-kmdl
+wire kerf-geode -> kerf-model dev
+wire kerf-geode -> kerf-paths
+wire kerf-geode -> kerf-sim
 wire kerf-gpu -> kerf-color
 wire kerf-gpu -> kerf-draw
 wire kerf-gpu -> kerf-gpu-cl
-wire kerf-gpu -> kerf-oracle
 wire kerf-gpu -> kerf-raster
 wire kerf-gpu-cl -> kerf-paths
 wire kerf-interchange -> kerf-color
@@ -223,11 +228,6 @@ wire kerf-model -> kerf-geom
 wire kerf-motion -> kerf-draw
 wire kerf-motion -> kerf-model
 wire kerf-motion -> kerf-sim
-wire kerf-oracle -> kerf-generate-api
-wire kerf-oracle -> kerf-geom
-wire kerf-oracle -> kerf-lang dev
-wire kerf-oracle -> kerf-model
-wire kerf-oracle -> kerf-sidecar
 wire kerf-playback -> kerf-audio
 wire kerf-playback -> kerf-compose
 wire kerf-playback -> kerf-draw
@@ -263,7 +263,6 @@ wire kerf-render -> kerf-interchange
 wire kerf-render -> kerf-lang
 wire kerf-render -> kerf-media
 wire kerf-render -> kerf-model
-wire kerf-render -> kerf-oracle
 wire kerf-render -> kerf-paths
 wire kerf-render -> kerf-protocol
 wire kerf-render -> kerf-sidecar
@@ -285,7 +284,6 @@ wire kerf-shots -> kerf-runtime dev
 wire kerf-shots -> kerf-track
 wire kerf-sim -> kerf-geom
 wire kerf-sim -> kerf-model
-wire kerf-sim -> kerf-oracle
 wire kerf-solve -> kerf-color
 wire kerf-solve -> kerf-compose
 wire kerf-solve -> kerf-geom
@@ -327,7 +325,6 @@ wire kerf-world -> kerf-interchange
 wire kerf-world -> kerf-kernel
 wire kerf-world -> kerf-media
 wire kerf-world -> kerf-model
-wire kerf-world -> kerf-oracle
 wire kerf-world -> kerf-raster
 wire kerf-world -> kerf-sim
 
@@ -433,6 +430,7 @@ door kerf-compose -> kerf_raster::pyramid
 door kerf-compose -> kerf_raster::transfer
 door kerf-compose -> kerf_raster::zbuf
 door kerf-compose -> kerf_sim
+door kerf-compose -> kerf_sim::accel
 door kerf-compose -> kerf_sim::fluid
 door kerf-compose -> kerf_sim::mpm
 door kerf-compose -> kerf_sim::surface
@@ -447,6 +445,7 @@ door kerf-draw -> kerf_raster::transfer
 door kerf-engine -> kerf_audio
 door kerf-engine -> kerf_compose
 door kerf-engine -> kerf_compose::sim_gpu
+door kerf-engine -> kerf_geode
 door kerf-engine -> kerf_media::encoder
 door kerf-engine -> kerf_media::error
 door kerf-engine -> kerf_media::ffmpeg_encode
@@ -455,6 +454,7 @@ door kerf-engine -> kerf_media::process
 door kerf-engine -> kerf_recipe
 door kerf-engine -> kerf_render
 door kerf-engine -> kerf_render::still
+door kerf-engine -> kerf_sim::accel
 door kerf-engine -> kerf_solve::adjoint_fit
 door kerf-engine -> kerf_solve::cage_fit
 door kerf-engine -> kerf_solve::camera_track
@@ -483,6 +483,8 @@ door kerf-engine -> kerf_world::backend
 door kerf-engine -> kerf_world::picture
 door kerf-engine -> kerf_world::projection
 door kerf-engine -> kerf_world::scene_glb
+door kerf-geode -> kerf_gpu
+door kerf-geode -> kerf_sim::accel
 door kerf-gpu -> kerf_draw
 door kerf-gpu -> kerf_gpu_cl
 door kerf-gpu -> kerf_raster
@@ -650,6 +652,7 @@ door kerf-world -> kerf_media::error
 door kerf-world -> kerf_raster::ewa
 door kerf-world -> kerf_raster::zbuf
 door kerf-world -> kerf_sim
+door kerf-world -> kerf_sim::accel
 door kerf-world -> kerf_sim::articulation
 door kerf-world -> kerf_sim::coupling
 door kerf-world -> kerf_sim::fluid
@@ -1010,6 +1013,20 @@ module crates/compute/kerf-draw/src/lib.rs
 module crates/compute/kerf-draw/src/mask.rs pub
 module crates/compute/kerf-draw/src/source.rs pub
 module crates/compute/kerf-draw/src/text.rs pub
+module crates/compute/kerf-geode/src/generated/mod.rs
+module crates/compute/kerf-geode/src/generated/schema.rs
+module crates/compute/kerf-geode/src/gpu.rs
+module crates/compute/kerf-geode/src/lib.rs
+module crates/compute/kerf-geode/src/math.rs
+module crates/compute/kerf-geode/src/operator.rs
+module crates/compute/kerf-geode/src/prepare.rs
+module crates/compute/kerf-geode/src/sgs.rs
+module crates/compute/kerf-geode/src/sheaf_coarsen.rs
+module crates/compute/kerf-geode/src/sheaf_gauge.rs
+module crates/compute/kerf-geode/src/sheaf_graph.rs
+module crates/compute/kerf-geode/src/sheaf_ops.rs
+module crates/compute/kerf-geode/src/sheaf_rg.rs
+module crates/compute/kerf-geode/src/weights.rs
 module crates/compute/kerf-gpu-cl/src/backend.rs lines=1983
 module crates/compute/kerf-gpu-cl/src/cl.rs
 module crates/compute/kerf-gpu-cl/src/format.rs pub
@@ -1026,11 +1043,9 @@ module crates/compute/kerf-gpu/src/kept.rs pub
 module crates/compute/kerf-gpu/src/lib.rs lines=3711
 module crates/compute/kerf-gpu/src/motion.rs pub
 module crates/compute/kerf-gpu/src/mpm.rs pub lines=1299
-module crates/compute/kerf-gpu/src/oracle/geode.rs
-module crates/compute/kerf-gpu/src/oracle/mod.rs
-module crates/compute/kerf-gpu/src/oracle/opgraph.rs
 module crates/compute/kerf-gpu/src/pass.rs pub
 module crates/compute/kerf-gpu/src/pyramid.rs pub
+module crates/compute/kerf-gpu/src/slab_cache.rs
 module crates/compute/kerf-gpu/src/vbd.rs pub
 module crates/compute/kerf-gpu/src/volume.rs pub
 module crates/compute/kerf-kernel/src/autograde.rs pub
@@ -1058,6 +1073,10 @@ module crates/compute/kerf-raster/src/pyramid.rs pub
 module crates/compute/kerf-raster/src/transfer.rs pub
 module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
+module crates/compute/kerf-sim/src/accel/driver.rs
+module crates/compute/kerf-sim/src/accel/lbfgs.rs
+module crates/compute/kerf-sim/src/accel/minres.rs
+module crates/compute/kerf-sim/src/accel/mod.rs pub
 module crates/compute/kerf-sim/src/arena/geode.rs
 module crates/compute/kerf-sim/src/arena/mod.rs pub
 module crates/compute/kerf-sim/src/arena/sync.rs
@@ -1072,8 +1091,9 @@ module crates/compute/kerf-sim/src/coupling.rs pub
 module crates/compute/kerf-sim/src/diff_rollout.rs
 module crates/compute/kerf-sim/src/director.rs pub
 module crates/compute/kerf-sim/src/fluid/advect.rs
+module crates/compute/kerf-sim/src/fluid/brick_precond.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
-module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1105
+module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1083
 module crates/compute/kerf-sim/src/fluid/multiphase.rs
 module crates/compute/kerf-sim/src/fluid/sgs.rs
 module crates/compute/kerf-sim/src/fracture/equilibrium.rs
@@ -1088,7 +1108,8 @@ module crates/compute/kerf-sim/src/mpm/implicit_flip.rs
 module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=842
 module crates/compute/kerf-sim/src/mpm/transfer.rs
 module crates/compute/kerf-sim/src/obstacle.rs
-module crates/compute/kerf-sim/src/port_hamiltonian.rs pub
+module crates/compute/kerf-sim/src/port_hamiltonian/fsi.rs
+module crates/compute/kerf-sim/src/port_hamiltonian/mod.rs pub
 module crates/compute/kerf-sim/src/rod.rs pub
 module crates/compute/kerf-sim/src/sensors.rs pub
 module crates/compute/kerf-sim/src/solver/ccd.rs
@@ -1183,6 +1204,7 @@ module crates/core/kerf-interchange/src/otio_json.rs pub
 module crates/core/kerf-interchange/src/urdf.rs pub
 module crates/core/kerf-interchange/src/usd.rs pub lines=2209
 module crates/core/kerf-interchange/src/usd_physics.rs
+module crates/core/kerf-kmdl/src/lib.rs
 module crates/core/kerf-lang/src/captions.rs
 module crates/core/kerf-lang/src/diff.rs
 module crates/core/kerf-lang/src/doc.rs lines=2381
@@ -1238,21 +1260,6 @@ module crates/core/kerf-model/src/time_warp.rs pub
 module crates/core/kerf-model/src/validate.rs pub lines=1921
 module crates/core/kerf-model/src/value.rs pub
 module crates/core/kerf-model/src/world.rs pub
-module crates/core/kerf-oracle/src/audio.rs pub
-module crates/core/kerf-oracle/src/capsule/mod.rs
-module crates/core/kerf-oracle/src/capsule/op_graph.rs
-module crates/core/kerf-oracle/src/embedded/geode/mod.rs
-module crates/core/kerf-oracle/src/embedded/geode/operator.rs
-module crates/core/kerf-oracle/src/embedded/geode/sheaf.rs
-module crates/core/kerf-oracle/src/embedded/geode/sheaf_6dof.rs
-module crates/core/kerf-oracle/src/embedded/geode/sheaf_ops.rs
-module crates/core/kerf-oracle/src/embedded/geode/spec.rs
-module crates/core/kerf-oracle/src/embedded/mod.rs
-module crates/core/kerf-oracle/src/embedded/variational.rs
-module crates/core/kerf-oracle/src/lib.rs
-module crates/core/kerf-oracle/src/physics.rs pub
-module crates/core/kerf-oracle/src/registry.rs pub
-module crates/core/kerf-oracle/src/render.rs pub
 module crates/core/kerf-paths/src/canonical.rs
 module crates/core/kerf-paths/src/kept.rs
 module crates/core/kerf-paths/src/lib.rs
@@ -1320,7 +1327,7 @@ module crates/engine/kerf-compose/src/draw/titles.rs
 module crates/engine/kerf-compose/src/frames.rs
 module crates/engine/kerf-compose/src/lib.rs
 module crates/engine/kerf-compose/src/sim_gpu/aov.rs
-module crates/engine/kerf-compose/src/sim_gpu/mod.rs pub lines=909
+module crates/engine/kerf-compose/src/sim_gpu/mod.rs pub lines=859
 module crates/engine/kerf-compose/src/worldsheet.rs
 module crates/engine/kerf-decode/src/footage.rs pub lines=1032
 module crates/engine/kerf-decode/src/lib.rs
@@ -1369,7 +1376,7 @@ module crates/engine/kerf-render/src/kept_sound.rs
 module crates/engine/kerf-render/src/kpb2.rs pub lines=1776
 module crates/engine/kerf-render/src/kpb2/tests.rs
 module crates/engine/kerf-render/src/lib.rs lines=2368
-module crates/engine/kerf-render/src/mixed.rs lines=988
+module crates/engine/kerf-render/src/mixed.rs lines=987
 module crates/engine/kerf-render/src/sections.rs pub
 module crates/engine/kerf-render/src/still.rs pub lines=1771
 module crates/engine/kerf-solve/src/adjoint_fit.rs pub lines=3092
@@ -1397,7 +1404,7 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2528
+module crates/engine/kerf-world/src/env.rs pub lines=2523
 module crates/engine/kerf-world/src/geo_graph.rs pub
 module crates/engine/kerf-world/src/inverse_design.rs pub
 module crates/engine/kerf-world/src/lib.rs
@@ -1471,8 +1478,8 @@ guard clippy::allow_attributes warn
 guard clippy::allow_attributes_without_reason warn
 guard clippy::dbg_macro warn
 guard clippy::todo warn
-guard disallowed-methods::kerf_oracle::registry::register_global_oracle_registry on
-guard disallowed-methods::kerf_oracle::registry::register_global_oracle_registry_if_unset on
+guard disallowed-methods::kerf_sim::accel::register_physics_accelerator on
+guard disallowed-methods::kerf_sim::accel::register_physics_accelerator_loader on
 guard disallowed-methods::kerf_world::backend::register_aov_render_backend on
 guard disallowed-methods::kerf_world::backend::register_sim_gpu_backend on
 guard disallowed-methods::std::fs::canonicalize on

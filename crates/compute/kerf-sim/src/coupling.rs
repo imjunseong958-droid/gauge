@@ -567,21 +567,20 @@ impl CoupledMultiphysicsWorld {
     }
 
     /// Advance all active physical subsystems by one coupled step `dt > 0` using the process-wide
-    /// [`kerf_oracle::global_oracle_registry`].
+    /// [`crate::accel::physics_accelerator`].
     pub fn step(&mut self, dt: f64) -> Result<CouplingStepReport, String> {
-        let oracle_reg = kerf_oracle::global_oracle_registry();
-        self.step_with_oracle(dt, &oracle_reg)
+        let accel = crate::accel::physics_accelerator();
+        self.step_with_accelerator(dt, &accel)
     }
 
     /// Advance all active physical subsystems by one coupled step `dt > 0` against an explicit
-    /// [`kerf_oracle::OracleRegistry`], routing each subsystem across the canonical 2-domain
-    /// contract (`ZeroModel` for ABA/explicit-APIC/free-SE(3) vs `Geode` for cloth, Cosserat rods,
-    /// implicit iMPM, and Grade-0 coarse-brick 3D fluid pressure + GENERIC SGS) and returning
-    /// Newton 3rd-law impulse & conservation telemetry.
-    pub fn step_with_oracle(
+    /// [`crate::accel::PhysicsAccelerator`], routing each subsystem across the canonical 2-domain
+    /// contract (`ZeroModel` for ABA/explicit-APIC/free-SE(3)/uniform-GMG vs `Geode` for cloth,
+    /// Cosserat rods, implicit iMPM, multiphase/cut-cell fluid, and Metriplectic SGS).
+    pub fn step_with_accelerator(
         &mut self,
         dt: f64,
-        oracle_reg: &kerf_oracle::OracleRegistry,
+        accel: &Arc<dyn crate::accel::PhysicsAccelerator>,
     ) -> Result<CouplingStepReport, String> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err("coupled multiphysics step dt must be finite and > 0".to_owned());
@@ -596,27 +595,27 @@ impl CoupledMultiphysicsWorld {
         // 1. MPM <-> DynamicSolids two-way coupling (ZeroModel explicit APIC, or Geode for ImplicitCg)
         if let Some(mpm) = &mut self.mpm {
             let (mpm_reactions, residual, used_geode) = mpm
-                .step_coupled_with_oracle(dt, &solids, Some(oracle_reg))
+                .step_coupled_with_accelerator(dt, &solids, Some(accel.as_ref()))
                 .map_err(|e| format!("coupled MPM step failed: {e}"))?;
             (report.mpm_momentum_residual, report.mpm_used_geode) = (residual, used_geode);
             report.mpm_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &mpm_reactions);
         }
 
-        // 2. FluidGrid (cached Grade-0 GEODE SPD + mutually-exclusive Track 6 SGS) <-> DynamicSolids
+        // 2. FluidGrid (2-domain pressure routing + Track 10 Metriplectic SGS) <-> DynamicSolids
         if let Some(fluid) = &mut self.fluid {
-            let (fluid_reactions, used_geode) = fluid.step_coupled_with_oracle(
+            let (fluid_reactions, used_geode) = fluid.step_coupled_with_accelerator(
                 &self.fluid_emitters,
                 dt as f32,
                 &solids,
-                oracle_reg,
+                accel.as_ref(),
             );
             report.fluid_used_geode = used_geode;
             report.fluid_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &fluid_reactions);
         }
 
-        // 3. Soft-surface / Cloth (GEODE + PlanarDatFilter IPC with deterministic L-BFGS IPC fallback)
+        // 3. Soft-surface / Cloth (Preconditioned L-BFGS + PlanarDatFilter IPC with L-BFGS fallback)
         if let Some((spec, state)) = &mut self.cloth {
             let mut cloth_spec = spec.clone();
             cloth_spec.gravity = self.gravity;
@@ -641,36 +640,23 @@ impl CoupledMultiphysicsWorld {
                 ccd_eta: 0.85,
                 ..Default::default()
             };
-            let opt_cfg = kerf_oracle::OptimizeConfig {
+            let opt_cfg = crate::accel::OptimizeConfig {
                 max_iters: 24,
                 grad_tol: 1e-4,
                 require_monotone_descent: true,
             };
-            let ctx = kerf_oracle::OracleContext::default();
-            let lbfgs_fb = Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default());
-            let geode_driver = oracle_reg
-                .embedded
-                .variational_step
-                .as_ref()
-                .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
-                .map(|slot| {
-                    let fb: Arc<dyn kerf_oracle::PhysicsOptimizer> =
-                        if oracle_reg.physics.descriptor().kind
-                            == kerf_oracle::OracleBackendKind::ZeroModel
-                        {
-                            Arc::clone(&oracle_reg.physics)
-                        } else {
-                            Arc::clone(&lbfgs_fb) as Arc<dyn kerf_oracle::PhysicsOptimizer>
-                        };
-                    crate::ipc::build_surface_ipc_driver(
-                        &cloth_spec,
-                        &ipc_planes,
-                        Arc::clone(slot),
-                        fb,
-                        true,
-                    )
-                });
-            let active_opt: &dyn kerf_oracle::PhysicsOptimizer = match geode_driver.as_ref() {
+            let ctx = crate::accel::SolveContext::default();
+            let lbfgs_fb = Arc::new(crate::accel::LbfgsPhysicsOptimizer::default());
+            let geode_driver = accel.is_active().then(|| {
+                crate::ipc::build_surface_ipc_driver(
+                    &cloth_spec,
+                    &ipc_planes,
+                    Arc::clone(accel),
+                    Arc::clone(&lbfgs_fb) as Arc<dyn crate::accel::PhysicsOptimizer>,
+                    true,
+                )
+            });
+            let active_opt: &dyn crate::accel::PhysicsOptimizer = match geode_driver.as_ref() {
                 Some(d) => d,
                 None => lbfgs_fb.as_ref(),
             };
@@ -706,15 +692,16 @@ impl CoupledMultiphysicsWorld {
                 accumulate_reactions(&mut total_reactions, &cloth_reactions);
         }
 
-        // 4. 1D Cosserat Rods (Domain 2 GEODE SPD warm-start + XPBD polish) <-> DynamicSolids
+        // 4. 1D Cosserat Rods (Domain 2 SPD warm-start + XPBD polish) <-> DynamicSolids
         for rod in &mut self.rods {
-            report.rods_used_geode |= rod.step_with_oracle(dt, &self.static_colliders, oracle_reg);
+            report.rods_used_geode |=
+                rod.step_with_accelerator(dt, &self.static_colliders, accel.as_ref());
             let rod_reactions = couple_rod_with_solids(rod, &solids, dt);
             report.rod_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &rod_reactions);
         }
 
-        // 4b. 3D Volumetric Stable Neo-Hookean Tet FEM (GEODE 6-DOF / L-BFGS) <-> DynamicSolids
+        // 4b. 3D Volumetric Stable Neo-Hookean Tet FEM <-> DynamicSolids
         if !self.tet_bodies.is_empty() {
             let tet_planes: Vec<crate::ipc::IpcObstacle> = self
                 .static_colliders
@@ -737,7 +724,7 @@ impl CoupledMultiphysicsWorld {
                 ccd_eta: 0.85,
                 ..Default::default()
             });
-            let tet_opt = kerf_oracle::OptimizeConfig {
+            let tet_opt = crate::accel::OptimizeConfig {
                 max_iters: 24,
                 grad_tol: 1e-4,
                 require_monotone_descent: true,
@@ -745,13 +732,13 @@ impl CoupledMultiphysicsWorld {
             for (spec, state) in &mut self.tet_bodies {
                 let mut tspec = spec.clone();
                 tspec.gravity = self.gravity;
-                if let Ok((_, used)) = crate::tet::step_tet_fem_with_oracle(
+                if let Ok((_, used)) = crate::tet::step_tet_fem_with_accelerator(
                     &tspec,
                     state,
                     dt,
                     &tet_planes,
                     tet_ipc,
-                    oracle_reg,
+                    accel,
                     &tet_opt,
                 ) {
                     report.tet_used_geode |= used;
@@ -767,10 +754,10 @@ impl CoupledMultiphysicsWorld {
             }
         }
 
-        // 4c. Voronoi RBD Fracture World (6x6 GEODE structural equilibrium + GJK/EPA) -> BreakEvents
+        // 4c. Voronoi RBD Fracture World (Native 6-DOF structural equilibrium + GJK/EPA)
         if let Some(fw) = &mut self.fracture {
             let prev_breaks = fw.break_events.len();
-            fw.step_with_oracle(oracle_reg);
+            fw.step_with_accelerator(accel.as_ref());
             let new_breaks = &fw.break_events[prev_breaks..];
             report.fracture_breaks_this_step = new_breaks.len();
             for ev in new_breaks {
@@ -1400,11 +1387,63 @@ mod tests {
 
     #[test]
     fn coupled_step_routes_three_domains_and_syncs_arena_contact_boundaries() {
-        use crate::arena::{ArenaSolverDomain, GeodeNodeRole, WorldArena};
-        use kerf_oracle::{
-            build_geode_capsule, CapsuleGeodeSlot, EmbeddedRegistry, GeodeHyper,
-            GuardedVariationalDriver, LbfgsPhysicsOptimizer, OracleRegistry,
+        use crate::accel::{
+            MeshStepProblem, PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind,
+            SolverDescriptor, SpdOperator, VariationalStepMemory, ZeroModelAccelerator,
         };
+        use crate::arena::{ArenaSolverDomain, GeodeNodeRole, WorldArena};
+
+        struct DiagSpd(Vec<f64>);
+        impl SpdOperator for DiagSpd {
+            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
+                    *z = ri * di;
+                }
+                Ok(())
+            }
+        }
+        struct MockCoupledAccel;
+        impl PhysicsAccelerator for MockCoupledAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.coupled.diag".into(),
+                    name: "MockCoupledDiag".into(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0.1.0".into(),
+                }
+            }
+            fn build_mesh_preconditioner(
+                &self,
+                problem: &MeshStepProblem<'_>,
+                _memory: &mut VariationalStepMemory,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                let inv: Vec<f64> = problem
+                    .inv_mass
+                    .iter()
+                    .map(|&im| (f64::from(im) * f64::from(problem.dt * problem.dt)).max(1e-6))
+                    .collect();
+                Some(Ok(Box::new(DiagSpd(inv))))
+            }
+            fn build_graph_preconditioner(
+                &self,
+                graph: &PhysicsGraph,
+                _g_phys: &[[f32; 3]],
+                _g_ang: Option<&[[f32; 3]]>,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                let mut inv = Vec::with_capacity(graph.num_nodes * 3);
+                for (m, &free) in graph.d_phys.iter().zip(&graph.free_mask) {
+                    for a in 0..3 {
+                        inv.push(if free {
+                            1.0 / f64::from(m[a * 3 + a]).max(1e-6)
+                        } else {
+                            0.0
+                        });
+                    }
+                }
+                Some(Ok(Box::new(DiagSpd(inv))))
+            }
+        }
 
         let make_world = || {
             let mut verts = Vec::new();
@@ -1501,47 +1540,32 @@ mod tests {
 
         // 1. Zero-model path: cloth uses built-in VBD fallback and fluid uses built-in MGPCG.
         let mut world_zm = make_world();
-        let rep_zm = world_zm
-            .step_with_oracle(1.0 / 120.0, &OracleRegistry::zero_model())
-            .unwrap();
+        let zero: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
+        let rep_zm = world_zm.step_with_accelerator(1.0 / 120.0, &zero).unwrap();
         assert!(
             !rep_zm.cloth_used_geode && !rep_zm.fluid_used_geode,
-            "zero-model registry must keep cloth on VBD and fluid on ZeroModel MGPCG"
+            "zero-model accelerator must keep cloth on VBD and fluid on ZeroModel MGPCG"
         );
         assert!(rep_zm.cloth_to_solid_impulse_norm > 1e-4);
 
-        // 2. Installed GEODE 2.0 capsule path: cloth AND 3D fluid route through Domain 2 GEODE
+        // 2. Installed accelerator path: cloth AND obstacle-coupled 3D fluid route through Domain 2
         //    (`cloth_used_geode && fluid_used_geode`), while ABA robot & explicit MPM stay ZeroModel.
-        let cap = Arc::new(
-            build_geode_capsule("kerf.geode.test", GeodeHyper::nano(), false, 0x6E0D_2026).unwrap(),
-        );
-        let slot: Arc<dyn kerf_oracle::VariationalStepSlot> =
-            Arc::new(CapsuleGeodeSlot::new(cap).unwrap());
-        let lbfgs: Arc<dyn kerf_oracle::PhysicsOptimizer> =
-            Arc::new(LbfgsPhysicsOptimizer::default());
-        let geode_driver: Arc<dyn kerf_oracle::PhysicsOptimizer> = Arc::new(
-            GuardedVariationalDriver::new(Arc::clone(&slot), None, lbfgs),
-        );
-        let mut embedded = EmbeddedRegistry::zero_model();
-        embedded.variational_step = Some(slot);
-        let geode_reg = OracleRegistry::zero_model()
-            .with_embedded(embedded)
-            .with_physics(geode_driver);
+        let accel: Arc<dyn PhysicsAccelerator> = Arc::new(MockCoupledAccel);
 
         let mut world_geode = make_world();
         let dt = 1.0 / 120.0;
-        let rep_geode = world_geode.step_with_oracle(dt, &geode_reg).unwrap();
+        let rep_geode = world_geode.step_with_accelerator(dt, &accel).unwrap();
         assert!(
             rep_geode.cloth_used_geode,
-            "installed GEODE capsule must route coupled cloth through Plane 1 variational solver"
+            "installed accelerator must route coupled cloth through variational solver"
         );
         assert!(
             rep_geode.fluid_used_geode,
-            "installed GEODE 2.0 capsule must route 3D fluid through Grade-0 coarse-brick SPD preconditioner"
+            "installed accelerator must route obstacle-coupled 3D fluid through coarse-brick SPD preconditioner"
         );
         assert!(
             rep_geode.cloth_to_solid_impulse_norm > 1e-4,
-            "two-way cloth -> robot reaction impulse must remain active under GEODE step"
+            "two-way cloth -> robot reaction impulse must remain active under accelerated step"
         );
         assert!(
             !rep_geode.impulse_events.is_empty(),
@@ -1572,9 +1596,9 @@ mod tests {
 
         // Live active-domain operator builder executes directly on the synced arena.
         let (active_op, active_map_live) = arena
-            .build_geode_active_operator(&[], &[], &geode_reg)
-            .expect("GEODE active operator must build on active arena")
-            .expect("GEODE active operator build succeeds");
+            .build_geode_active_operator(&[], &[], accel.as_ref())
+            .expect("active operator must build on active arena")
+            .expect("active operator build succeeds");
         assert_eq!(active_map_live.node_roles.len(), 10);
         let probe = vec![0.25f64; 30];
         let mut out_probe = vec![0.0f64; 30];
@@ -1586,7 +1610,7 @@ mod tests {
                 .map(|(a, b)| a * b)
                 .sum::<f64>()
                 > 0.0,
-            "active arena GEODE operator must be strictly SPD"
+            "active arena operator must be strictly SPD"
         );
 
         let (graph, map) = arena.to_geode_active_graph(&[]);

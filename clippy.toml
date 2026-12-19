@@ -26,8 +26,8 @@ disallowed-methods = [
     { path = "std::process::Command::status", reason = "a plain child outlives cancellation, and its own children outlive it; run it as a sidecar" },
     { path = "kerf_world::backend::register_sim_gpu_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
     { path = "kerf_world::backend::register_aov_render_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
-    { path = "kerf_oracle::registry::register_global_oracle_registry", reason = "the oracles are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
-    { path = "kerf_oracle::registry::register_global_oracle_registry_if_unset", reason = "the oracles are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_sim::accel::register_physics_accelerator", reason = "the physics accelerator is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_sim::accel::register_physics_accelerator_loader", reason = "the physics accelerator loader is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
 ]
 
 # Some crates deny unwrap, expect and panics, and turn those lints on themselves. Their tests may use them.

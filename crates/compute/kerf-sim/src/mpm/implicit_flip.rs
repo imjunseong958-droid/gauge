@@ -12,7 +12,7 @@
 //!   via `v_p = (1 - alpha) v_pic + alpha (v_p + v_pic - v_prev_pic)` with smooth boundary taper
 //!   near domain walls, preserving high-energy liquid splashes while keeping APIC affine `C_p`.
 
-use super::transfer::{build_impm_geode_graph, Bands, Stencil, PER_THREAD};
+use super::transfer::{build_impm_physics_graph, Bands, Stencil, PER_THREAD};
 use super::{
     det33, kirchhoff_stress, lame_params, mul33, mul33_t, svd33, MpmMaterial, MpmParticle,
     MpmSolver, M3, ZERO3,
@@ -310,9 +310,9 @@ pub(super) fn substep_implicit_or_flip(
     solids: &[crate::coupling::DynamicSolid],
     reactions: &mut [crate::coupling::SolidReaction],
     momentum_residual_out: &mut f64,
-    oracle_reg: Option<&kerf_oracle::OracleRegistry>,
+    accel: Option<&dyn crate::accel::PhysicsAccelerator>,
 ) -> bool {
-    let mut used_geode = false;
+    let mut used_accel = false;
     let [nx, ny, nz] = solver.config.dims;
     let dx = solver.config.voxel_size;
     let inv_dx = 1.0 / dx;
@@ -474,10 +474,8 @@ pub(super) fn substep_implicit_or_flip(
                 }
             }
 
-            let geode_op = if n_act >= 8
-                && let Some(slot) = oracle_reg
-                    .and_then(|r| r.embedded.variational_step.as_deref())
-                    .filter(|s| s.descriptor().kind != kerf_oracle::OracleBackendKind::ZeroModel)
+            let accel_op = if n_act >= 8
+                && let Some(acc) = accel.filter(|a| a.is_active())
             {
                 let mut grid_stiff = vec![0.0f64; n_cells];
                 let scale = dt * dt / (dx * dx).max(1e-12);
@@ -492,7 +490,7 @@ pub(super) fn substep_implicit_or_flip(
                     .iter()
                     .map(|&idx| (grid_stiff[idx] as f32).max(1e-4))
                     .collect();
-                let (graph, g_phys) = build_impm_geode_graph(
+                let (graph, g_phys) = build_impm_physics_graph(
                     impm_grid.dims,
                     dx,
                     &active_nodes,
@@ -500,19 +498,19 @@ pub(super) fn substep_implicit_or_flip(
                     &node_stiff,
                     &rhs,
                 );
-                slot.build_spd_operator_from_graph(&graph, &g_phys)
+                acc.build_graph_preconditioner(&graph, &g_phys, None)
                     .and_then(Result::ok)
             } else {
                 None
             };
-            used_geode = geode_op.is_some();
+            used_accel = accel_op.is_some();
             let dv = solve_impm_cg(
                 &impm_grid,
                 &mut impm_scratch,
                 rhs,
                 max_cg_iters,
                 tol,
-                geode_op.as_deref(),
+                accel_op.as_deref(),
             );
 
             for (k, &idx) in active_nodes.iter().enumerate() {
@@ -552,7 +550,7 @@ pub(super) fn substep_implicit_or_flip(
         (flip_ratio > 0.0).then_some((&prev_vx, &prev_vy, &prev_vz)),
         flip_ratio,
     );
-    used_geode
+    used_accel
 }
 
 /// Shared AABB-culled two-way dynamic solid SDF boundary projection with exact Newton 3rd-law
@@ -661,14 +659,14 @@ pub(super) fn apply_solid_boundaries(
 /// Matrix-free Preconditioned Conjugate Gradient for `(M + dt^2 K) dv = rhs` on active grid nodes.
 ///
 /// Uses diagonal mass Jacobi (`P = M^{-1}`) when `precond` is `None` (zero extra allocation), or
-/// applies the caller-supplied [`kerf_oracle::SpdOperator`] with automatic Jacobi fallback.
+/// applies the caller-supplied [`crate::accel::SpdOperator`] with automatic Jacobi fallback.
 fn solve_impm_cg(
     impm_grid: &ImpmGrid<'_>,
     impm_scratch: &mut ImpmScratch,
     rhs: Vec<[f64; 3]>,
     max_cg_iters: usize,
     tol: f64,
-    precond: Option<&dyn kerf_oracle::SpdOperator>,
+    precond: Option<&dyn crate::accel::SpdOperator>,
 ) -> Vec<[f64; 3]> {
     let n_act = impm_grid.active_nodes.len();
     let stride_y = impm_grid.dims[0];
@@ -906,8 +904,8 @@ mod tests {
         struct WeightedMassSpd {
             inv_m: Vec<f64>,
         }
-        impl kerf_oracle::SpdOperator for WeightedMassSpd {
-            fn apply_spd(&self, x: &[f64], y: &mut [f64]) -> kerf_oracle::OracleResult<()> {
+        impl crate::accel::SpdOperator for WeightedMassSpd {
+            fn apply_spd(&self, x: &[f64], y: &mut [f64]) -> crate::accel::SimSolveResult<()> {
                 for (k, &im) in self.inv_m.iter().enumerate() {
                     let s = im * (0.8 + 0.4 * ((k % 3) as f64) * 0.5);
                     for c in 0..3 {
@@ -1035,9 +1033,47 @@ mod tests {
     }
 
     #[test]
-    fn mpm_implicit_cg_step_coupled_with_oracle_activates_geode_preconditioner() {
-        use kerf_oracle::{build_geode_capsule, CapsuleGeodeSlot, GeodeHyper, OracleRegistry};
-        use std::sync::Arc;
+    fn mpm_implicit_cg_step_coupled_with_accelerator_activates_preconditioner() {
+        use crate::accel::{
+            PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
+            SpdOperator,
+        };
+
+        struct DiagGraphSpd(Vec<f64>);
+        impl SpdOperator for DiagGraphSpd {
+            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
+                    *z = ri * di;
+                }
+                Ok(())
+            }
+        }
+        struct MockImpmAccel;
+        impl PhysicsAccelerator for MockImpmAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.impm.diag".into(),
+                    name: "MockImpmDiag".into(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0.1.0".into(),
+                }
+            }
+            fn build_graph_preconditioner(
+                &self,
+                graph: &PhysicsGraph,
+                _g_phys: &[[f32; 3]],
+                _g_ang: Option<&[[f32; 3]]>,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                let mut inv = Vec::with_capacity(graph.num_nodes * 3);
+                for d in &graph.d_phys {
+                    for &diag in &[d[0], d[4], d[8]] {
+                        inv.push(1.0 / f64::from(diag.max(1e-6)));
+                    }
+                }
+                Some(Ok(Box::new(DiagGraphSpd(inv))))
+            }
+        }
 
         let mut solver = MpmSolver::new(MpmConfig {
             dims: [12, 12, 12],
@@ -1056,25 +1092,21 @@ mod tests {
         .unwrap();
         seed_cube(&mut solver, [0.0, 0.34, 0.0], 0.08, 3, [0.0, -0.8, 0.0]);
 
-        let mut reg = OracleRegistry::zero_model();
-        let cap = build_geode_capsule("kerf.impm.geode", GeodeHyper::nano(), true, 73).unwrap();
-        reg.embedded.variational_step =
-            Some(Arc::new(CapsuleGeodeSlot::new(Arc::new(cap)).unwrap()));
-
-        let mut any_geode = false;
+        let accel = MockImpmAccel;
+        let mut any_accel = false;
         for _ in 0..4 {
-            let (_, mom_res, used_geode) = solver
-                .step_coupled_with_oracle(1.0 / 60.0, &[], Some(&reg))
+            let (_, mom_res, used_accel) = solver
+                .step_coupled_with_accelerator(1.0 / 60.0, &[], Some(&accel))
                 .unwrap();
-            any_geode |= used_geode;
+            any_accel |= used_accel;
             let st = solver.stats(1);
             assert!(mom_res.is_finite());
             assert!(st.max_speed.is_finite() && st.max_speed < 25.0);
             assert!(st.center_of_mass[1].is_finite() && st.center_of_mass[1] > 0.05);
         }
         assert!(
-            any_geode,
-            "iMPM ImplicitCg must activate GEODE SPD preconditioner"
+            any_accel,
+            "iMPM ImplicitCg must activate PhysicsAccelerator SPD preconditioner"
         );
     }
 }

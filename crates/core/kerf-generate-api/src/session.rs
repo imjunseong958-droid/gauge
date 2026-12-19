@@ -288,3 +288,154 @@ impl StreamState {
         self.waiting.len()
     }
 }
+
+/// Execution provenance of a Posterior v2 render model backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OracleBackendKind {
+    ZeroModel,
+    LocalModel,
+    RemoteApi,
+    Composite,
+}
+
+/// Self-describing metadata for provenance and inspection.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OracleDescriptor {
+    pub id: String,
+    pub name: String,
+    pub kind: OracleBackendKind,
+    pub deterministic: bool,
+    pub version: String,
+}
+
+/// Shared execution context passed to Posterior v2 oracle calls.
+#[derive(Clone, Debug, Default)]
+pub struct OracleContext {
+    pub seed: u64,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub budget_ms: Option<u64>,
+    pub work_dir: Option<std::path::PathBuf>,
+}
+
+impl OracleContext {
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn request_cancel(&self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Uniform error contract for Posterior v2 render oracle calls.
+#[derive(Debug, thiserror::Error)]
+pub enum OracleError {
+    #[error("oracle unavailable: {0}")]
+    Unavailable(String),
+    #[error("oracle execution cancelled")]
+    Cancelled,
+    #[error("invalid oracle input: {0}")]
+    InvalidInput(String),
+    #[error("oracle failed to converge: {0}")]
+    ConvergenceFailed(String),
+    #[error("oracle backend error: {0}")]
+    Backend(String),
+}
+
+pub type OracleResult<T> = Result<T, OracleError>;
+
+/// A slab the model's side holds, and whether its bytes were sent for it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabPut {
+    pub sha256: Sha256,
+    /// False where the model's side held it already, and no bytes were sent.
+    pub sent: bool,
+}
+
+/// A render model that makes frames from what the engine draws, spoken to in Posterior v2
+/// ([`crate::posterior`]): whichever model it is, the engine hands it the same packets and reads
+/// back the same tensors, so another model plugs in with no change here.
+pub trait PosteriorOracle: Send + Sync {
+    fn descriptor(&self) -> OracleDescriptor;
+
+    /// The models it serves, their modes and chunk sizes, and the tensors each reads.
+    fn capabilities(&self, ctx: &OracleContext) -> OracleResult<crate::posterior::Capabilities>;
+
+    /// Have the model's side hold `bytes` as a slab, sent only where it does not already.
+    fn put_slab(&self, bytes: &[u8], ctx: &OracleContext) -> OracleResult<SlabPut>;
+
+    /// A session of `open`'s model, at its size, its paired references sent as slabs first.
+    fn open_session(
+        &self,
+        open: &crate::posterior::SessionOpen,
+        ctx: &OracleContext,
+    ) -> OracleResult<Box<dyn PosteriorSession + '_>>;
+
+    /// What the model makes of a `.kpb2` file, as a `.kpb2` file: by `model`, or the one it
+    /// serves where it serves one.
+    fn posterior(
+        &self,
+        kpb2: &[u8],
+        model: Option<&str>,
+        ctx: &OracleContext,
+    ) -> OracleResult<Vec<u8>>;
+}
+
+/// An open session of a [`PosteriorOracle`]: frames in, frames out, in order.
+pub trait PosteriorSession: Send {
+    fn id(&self) -> &str;
+
+    fn chunk_frames(&self) -> u32;
+
+    fn step(
+        &mut self,
+        frames: &[FrameRequest],
+        ctx: &OracleContext,
+    ) -> OracleResult<Vec<FrameResponse>>;
+
+    fn stream(
+        &mut self,
+        frames: &[FrameRequest],
+        ctx: &OracleContext,
+        made: &mut dyn FnMut(FrameResponse),
+    ) -> OracleResult<Option<String>> {
+        self.step(frames, ctx)?.into_iter().for_each(made);
+        Ok(None)
+    }
+
+    fn close(self: Box<Self>, ctx: &OracleContext)
+        -> OracleResult<crate::posterior::SessionClosed>;
+}
+
+/// The Stream C clock of frame `current` of `project` in a session whose last frame was
+/// `previous`: its time, the time to the next frame, the shot it is of and how fast that plays,
+/// and the step it is from the last ([`kerf_model::continuity`]).
+pub fn stream_clock(
+    previous: Option<&kerf_model::FrameAsk>,
+    current: &kerf_model::FrameAsk,
+    project: &kerf_model::Project,
+) -> crate::posterior::Clock {
+    let reading = kerf_model::continuity(previous, current, project);
+    crate::posterior::Clock {
+        time_flicks: current.time.flicks(),
+        dt_flicks: reading.dt.flicks(),
+        speed_ratio: reading.speed_ratio,
+        shot_id: reading
+            .shot
+            .as_ref()
+            .unwrap_or(&current.sequence)
+            .to_string(),
+        continuity: match reading.continuity {
+            kerf_model::Continuity::Continuous => Continuity::Continuous,
+            kerf_model::Continuity::Cut => Continuity::Cut,
+            kerf_model::Continuity::Seek => Continuity::Seek,
+            kerf_model::Continuity::EditDelta => Continuity::EditDelta,
+            kerf_model::Continuity::DragPreview => Continuity::DragPreview,
+        },
+        transition_alpha: None,
+    }
+}

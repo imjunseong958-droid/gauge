@@ -1009,7 +1009,7 @@ fn handle_ping(router: &KerfMcpRouter) -> Value {
     let (ws_hits, ws_misses) = kerf_compose::CompiledWorldsheet::cache_stats();
     let (pf_hits, pf_misses) = crate::harness::preview_frame_cache_stats();
     let (sf_hits, sf_misses) = crate::harness::source_frame_cache_stats();
-    let oracles = kerf_engine::oracle::global_oracle_registry().manifest();
+    let oracles = kerf_engine::physics_accelerator_manifest();
     json!({
         "pong": true,
         "pid": std::process::id(),
@@ -1129,7 +1129,7 @@ fn handle_observe(
     {
         obj.insert(
             "oracles".into(),
-            serde_json::to_value(kerf_engine::oracle::global_oracle_registry().manifest())
+            serde_json::to_value(kerf_engine::physics_accelerator_manifest())
                 .unwrap_or(Value::Null),
         );
     }

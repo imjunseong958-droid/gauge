@@ -20,7 +20,7 @@
 //! [`solve_surface_step_pcg`] solves every tick directly via Jacobi-preconditioned Conjugate
 //! Gradient (avoiding line-search stalls on stiff or tiny-scale meshes), while
 //! [`step_surface_variational`] bridges the exact same energy into any pluggable
-//! [`kerf_oracle::PhysicsOptimizer`].
+//! [`crate::accel::PhysicsOptimizer`].
 //!
 //! [`SurfaceElasticModel::Corotational`] makes both terms invariant under every rigid motion. It
 //! alternates a local step, which fits one rotation to each triangle and one rest-length
@@ -33,14 +33,14 @@
 //! total-mass center of mass, obeys the coordinate-wise discrete maximum principle, and
 //! monotonically reduces Dirichlet energy.
 
+use crate::accel::{
+    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer, OptimizeConfig,
+    OptimizeOutcome, PhysicsOptimizer, SimSolveError, SimSolveResult, SolveContext,
+    SolverBackendKind, SolverDescriptor, VariationalEnergy, VariationalState,
+};
 use crate::corot::CorotRest;
 use kerf_geom::dec::{CotangentConfig, CotangentOperator, DecError};
 use kerf_model::Time;
-use kerf_oracle::{
-    EnergyEvaluation, OptimizeConfig, OptimizeOutcome, OracleBackendKind, OracleContext,
-    OracleDescriptor, OracleError, OracleResult, PhysicsOptimizer, VariationalEnergy,
-    VariationalState,
-};
 
 /// Minimum compliance clamp preventing singular pin stiffness $1 / \alpha$ (`compliance == 0.0`
 /// evaluates with $k = 10^6$).
@@ -212,69 +212,69 @@ impl SurfaceMeshSpec {
     }
 
     /// Validate all scalar parameters, rest coordinates, pin indices, and dimensions before stepping.
-    pub fn validate(&self) -> OracleResult<()> {
+    pub fn validate(&self) -> SimSolveResult<()> {
         let n = self.rest_positions.len();
         if self.operator.vertex_count() != n {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "DEC operator vertex count {} != rest_positions len {n}",
                 self.operator.vertex_count()
             )));
         }
         if !self.rest_positions.iter().flatten().all(|v| v.is_finite()) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "rest_positions contains non-finite coordinates".to_owned(),
             ));
         }
         if self.pinned.len() != n {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "pinned mask length {} != vertex count {n}",
                 self.pinned.len()
             )));
         }
         if !(self.area_density.is_finite() && self.area_density > 0.0) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "area_density must be finite and positive".to_owned(),
             ));
         }
         if !(self.stretch_stiffness.is_finite() && self.stretch_stiffness >= 0.0) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "stretch_stiffness must be finite and non-negative".to_owned(),
             ));
         }
         if !(self.bending_stiffness.is_finite() && self.bending_stiffness >= 0.0) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "bending_stiffness must be finite and non-negative".to_owned(),
             ));
         }
         if !(self.linear_damping.is_finite() && self.linear_damping >= 0.0) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "linear_damping must be finite and non-negative".to_owned(),
             ));
         }
         if !self.gravity.iter().all(|g| g.is_finite()) {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "gravity must be finite".to_owned(),
             ));
         }
         if self.step_flicks <= 0 {
-            return Err(OracleError::InvalidInput(
+            return Err(SimSolveError::InvalidInput(
                 "step_flicks must be positive".to_owned(),
             ));
         }
         for (idx, pin) in self.pins.iter().enumerate() {
             if pin.vertex >= n {
-                return Err(OracleError::InvalidInput(format!(
+                return Err(SimSolveError::InvalidInput(format!(
                     "surface pin {idx} references vertex {} >= {n}",
                     pin.vertex
                 )));
             }
             if !pin.target.iter().all(|v| v.is_finite()) {
-                return Err(OracleError::InvalidInput(format!(
+                return Err(SimSolveError::InvalidInput(format!(
                     "surface pin {idx} target must be finite"
                 )));
             }
             if !(pin.compliance.is_finite() && pin.compliance >= 0.0) {
-                return Err(OracleError::InvalidInput(format!(
+                return Err(SimSolveError::InvalidInput(format!(
                     "surface pin {idx} compliance must be finite and non-negative"
                 )));
             }
@@ -303,7 +303,7 @@ pub struct SurfaceVariationalEnergy {
     stretch_stiffness: f64,
     bending_stiffness: f64,
     pins: Vec<SurfacePin>,
-    topology: kerf_oracle::GraphTopologyOwned,
+    topology: GraphTopologyOwned,
 }
 
 /// Exact diagonal `(L_+ M^{-1} L_+)_{ii}` for Jacobi preconditioning of raw continuum bending.
@@ -631,7 +631,7 @@ impl VariationalEnergy for SurfaceVariationalEnergy {
         }
     }
 
-    fn graph_topology(&self) -> Option<kerf_oracle::GraphTopologyRef<'_>> {
+    fn graph_topology(&self) -> Option<GraphTopologyRef<'_>> {
         Some(self.topology.as_ref())
     }
 
@@ -646,24 +646,24 @@ pub fn build_surface_variational_problem(
     spec: &SurfaceMeshSpec,
     state: &SurfaceState,
     dt: f64,
-) -> OracleResult<(VariationalState, SurfaceVariationalEnergy)> {
+) -> SimSolveResult<(VariationalState, SurfaceVariationalEnergy)> {
     spec.validate()?;
     let n = spec.rest_positions.len();
     if state.positions.len() != n || state.velocities.len() != n {
-        return Err(OracleError::InvalidInput(format!(
+        return Err(SimSolveError::InvalidInput(format!(
             "surface state lengths ({}, {}) != vertex count {n}",
             state.positions.len(),
             state.velocities.len()
         )));
     }
     if !(dt.is_finite() && dt > 0.0) {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "surface variational dt must be finite and positive".to_owned(),
         ));
     }
     let inv_h2 = 1.0 / (dt * dt);
     if !(inv_h2.is_finite() && inv_h2 > 0.0) {
-        return Err(OracleError::InvalidInput(format!(
+        return Err(SimSolveError::InvalidInput(format!(
             "surface variational dt ({dt}) causes 1/dt^2 overflow or underflow"
         )));
     }
@@ -674,7 +674,7 @@ pub fn build_surface_variational_problem(
         .flatten()
         .all(|v| v.is_finite())
     {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "surface state contains non-finite coordinates or velocities".to_owned(),
         ));
     }
@@ -696,7 +696,7 @@ pub fn build_surface_variational_problem(
             let coeff = m * inv_h2;
             if !(m.is_finite() && m > 0.0 && inv_m.is_finite() && coeff.is_finite() && coeff > 0.0)
             {
-                return Err(OracleError::InvalidInput(format!(
+                return Err(SimSolveError::InvalidInput(format!(
                     "vertex {i} inertial mass/stiffness out of finite f64 range"
                 )));
             }
@@ -717,7 +717,7 @@ pub fn build_surface_variational_problem(
                 let v_pred = (v[axis] + spec.gravity[axis] * dt) * damp;
                 let pred = p[axis] + v_pred * dt;
                 if !pred.is_finite() {
-                    return Err(OracleError::InvalidInput(format!(
+                    return Err(SimSolveError::InvalidInput(format!(
                         "vertex {i} predicted coordinate overflowed finite f64"
                     )));
                 }
@@ -737,7 +737,7 @@ pub fn build_surface_variational_problem(
         inv_mass,
         dt,
     };
-    let topology = kerf_oracle::GraphTopologyOwned::from_csr_weights(
+    let topology = GraphTopologyOwned::from_csr_weights(
         spec.operator.row_ptr(),
         spec.operator.col_idx(),
         spec.operator.positive_weights(),
@@ -767,11 +767,11 @@ fn commit_surface_step(
     free: &[bool],
     q_new: &[f64],
     dt: f64,
-) -> OracleResult<()> {
+) -> SimSolveResult<()> {
     let n = spec.rest_positions.len();
     let expected_len = n * 3;
     if q_new.len() != expected_len || !q_new.iter().all(|v| v.is_finite()) {
-        return Err(OracleError::Backend(format!(
+        return Err(SimSolveError::Backend(format!(
             "physics optimizer returned invalid surface coordinates (len {}, expected {expected_len})",
             q_new.len()
         )));
@@ -779,12 +779,12 @@ fn commit_surface_step(
     let next_step = state
         .step
         .checked_add(1)
-        .ok_or_else(|| OracleError::InvalidInput("surface step counter overflowed".to_owned()))?;
+        .ok_or_else(|| SimSolveError::InvalidInput("surface step counter overflowed".to_owned()))?;
     let next_flicks = i64::try_from(next_step)
         .ok()
         .and_then(|s| s.checked_mul(spec.step_flicks))
         .ok_or_else(|| {
-            OracleError::InvalidInput("surface simulation time overflowed i64 flicks".to_owned())
+            SimSolveError::InvalidInput("surface simulation time overflowed i64 flicks".to_owned())
         })?;
 
     let mut next_pos = state.positions.clone();
@@ -803,7 +803,7 @@ fn commit_surface_step(
             (p_new[2] - p_old[2]) / dt,
         ];
         if !v_new.iter().all(|v| v.is_finite()) {
-            return Err(OracleError::InvalidInput(format!(
+            return Err(SimSolveError::InvalidInput(format!(
                 "vertex {i} updated velocity overflowed finite f64"
             )));
         }
@@ -825,8 +825,8 @@ pub fn step_surface_variational(
     state: &mut SurfaceState,
     optimizer: &dyn PhysicsOptimizer,
     cfg: &OptimizeConfig,
-    ctx: &OracleContext,
-) -> OracleResult<OptimizeOutcome> {
+    ctx: &SolveContext,
+) -> SimSolveResult<OptimizeOutcome> {
     let dt = spec.dt_seconds();
     let (var_state, energy) = build_surface_variational_problem(spec, state, dt)?;
     let outcome = optimizer.minimize(&var_state, &energy, cfg, ctx)?;
@@ -894,7 +894,7 @@ fn pcg_axis(
     axis_tol: f64,
     max_iters: usize,
     w: &mut PcgScratch,
-) -> OracleResult<Option<usize>> {
+) -> SimSolveResult<Option<usize>> {
     let n = energy.rest_positions.len();
     let mut iters = 0usize;
     let mut rz = 0.0f64;
@@ -928,7 +928,7 @@ fn pcg_axis(
                 &mut w.q_d,
                 &mut w.ap,
             )
-            .map_err(|e| OracleError::Backend(e.to_string()))?;
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
         let mut p_ap = 0.0f64;
         for i in 0..n {
             if energy.free[i] {
@@ -1018,9 +1018,9 @@ pub fn solve_surface_step_pcg(
     state: &mut SurfaceState,
     max_iters: usize,
     grad_tol: f64,
-) -> OracleResult<OptimizeOutcome> {
+) -> SimSolveResult<OptimizeOutcome> {
     if !(grad_tol.is_finite() && grad_tol >= 0.0) {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "grad_tol must be finite and non-negative".to_owned(),
         ));
     }
@@ -1032,35 +1032,35 @@ pub fn solve_surface_step_pcg(
         SurfaceElasticModel::Linearized => None,
         SurfaceElasticModel::Corotational { iterations } => Some(iterations.max(1)),
         SurfaceElasticModel::StableNeoHookean { .. } => {
-            let opt = kerf_oracle::LbfgsPhysicsOptimizer::default();
+            let opt = LbfgsPhysicsOptimizer::default();
             let cfg = OptimizeConfig {
                 max_iters: max_iters.max(1),
                 grad_tol,
                 require_monotone_descent: true,
             };
-            let outcome = opt.minimize(&var_state, &energy, &cfg, &OracleContext::default())?;
+            let outcome = opt.minimize(&var_state, &energy, &cfg, &SolveContext::default())?;
             commit_surface_step(spec, state, &energy.free, &outcome.q, dt)?;
             return Ok(outcome);
         }
     };
     let eval0 = energy.evaluate(&var_state.q);
     if !eval0.energy.is_finite() {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "initial surface variational energy is non-finite".to_owned(),
         ));
     }
     let source = match rounds {
-        None => OracleDescriptor {
+        None => SolverDescriptor {
             id: "kerf.zero_model.dec_surface_pcg".to_owned(),
             name: "DEC Surface Jacobi-PCG Variational Solver".to_owned(),
-            kind: OracleBackendKind::ZeroModel,
+            kind: SolverBackendKind::ZeroModel,
             deterministic: true,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         },
-        Some(_) => OracleDescriptor {
+        Some(_) => SolverDescriptor {
             id: "kerf.zero_model.dec_surface_corot_pd".to_owned(),
             name: "DEC Surface Co-rotational Projective Dynamics Solver".to_owned(),
-            kind: OracleBackendKind::ZeroModel,
+            kind: SolverBackendKind::ZeroModel,
             deterministic: true,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         },
@@ -1079,7 +1079,7 @@ pub fn solve_surface_step_pcg(
             let d = diag_h[i * 3];
             let inv_d = 1.0 / d;
             if !(d.is_finite() && d > 0.0 && inv_d.is_finite() && inv_d > 0.0) {
-                return Err(OracleError::InvalidInput(format!(
+                return Err(SimSolveError::InvalidInput(format!(
                     "vertex {i} diagonal Hessian ({d}) is invalid"
                 )));
             }
@@ -1369,18 +1369,18 @@ pub fn solve_surface_vbd(
     dt: f64,
     obstacles: &[crate::ipc::IpcObstacle],
     cfg: VbdConfig,
-) -> OracleResult<f64> {
+) -> SimSolveResult<f64> {
     use rayon::prelude::*;
 
     spec.validate()?;
     if !(dt.is_finite() && dt > 0.0) {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "VBD dt must be finite and > 0".to_owned(),
         ));
     }
     let n = spec.rest_positions.len();
     if state.positions.len() != n || state.velocities.len() != n {
-        return Err(OracleError::InvalidInput(
+        return Err(SimSolveError::InvalidInput(
             "surface state length mismatch".to_owned(),
         ));
     }
@@ -2003,7 +2003,6 @@ impl SurfaceMeshSpec {
 mod tests {
     use super::*;
     use crate::world::DEFAULT_STEP_FLICKS;
-    use kerf_oracle::{BacktrackingGradientOptimizer, OracleRegistry};
     use proptest::prelude::*;
 
     fn grid_mesh(nx: usize, ny: usize, scale: f64) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
@@ -2128,15 +2127,15 @@ mod tests {
         let corner_rest: Vec<[f64; 3]> =
             [0, 3, 12, 15].iter().map(|&i| state.positions[i]).collect();
 
-        // 1. Generic `PhysicsOptimizer` path via `OracleRegistry::zero_model()` strictly descends.
-        let reg = OracleRegistry::zero_model();
+        // 1. Generic `PhysicsOptimizer` path via deterministic `LbfgsPhysicsOptimizer` strictly descends.
+        let opt = LbfgsPhysicsOptimizer::default();
         let cfg = OptimizeConfig {
             max_iters: 256,
             grad_tol: 1e-5,
             require_monotone_descent: true,
         };
-        let ctx = OracleContext::default();
-        let out = step_surface_variational(&spec, &mut state, reg.physics.as_ref(), &cfg, &ctx)
+        let ctx = SolveContext::default();
+        let out = step_surface_variational(&spec, &mut state, &opt, &cfg, &ctx)
             .expect("variational surface tick succeeds");
         assert!(
             out.final_energy < out.initial_energy,
@@ -2149,9 +2148,8 @@ mod tests {
             assert_eq!(state.velocities[corner], [0.0; 3]);
         }
 
-        // 2. Deterministic replay via explicit BacktrackingGradientOptimizer.
+        // 2. Deterministic replay via explicit LbfgsPhysicsOptimizer.
         let mut state_clone = state.clone();
-        let opt = BacktrackingGradientOptimizer::default();
         let out_a = step_surface_variational(&spec, &mut state, &opt, &cfg, &ctx).unwrap();
         let out_b = step_surface_variational(&spec, &mut state_clone, &opt, &cfg, &ctx).unwrap();
         assert_eq!(state, state_clone, "stepping must be bit-deterministic");

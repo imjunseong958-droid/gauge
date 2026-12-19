@@ -54,7 +54,7 @@ impl ProgramIdentity {
             sequence: merkle.sequence(sequence).map_or(merkle.root, |s| s.root),
             catalog: catalog_digest(catalog),
             files: file_stamps_digest_in_dir(project, catalog, base_dir),
-            oracles: kerf_oracle::global_oracle_registry().manifest_digest(),
+            oracles: kerf_sim::accel::physics_accelerator_digest_u64(),
         }
     }
 }

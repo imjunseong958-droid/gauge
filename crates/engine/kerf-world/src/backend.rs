@@ -141,66 +141,6 @@ pub trait SimGpuBackend: Send + Sync {
         self.step_surface_vbd(spec, state, req)
     }
 
-    /// Execute one Level-A GEODE (`ModelArchitecture::Geode`) descent step on the GPU
-    /// using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
-    fn run_geode_capsule_step(
-        &self,
-        _capsule: &kerf_oracle::ModelCapsule,
-        _budget: &kerf_oracle::ComputeBudget,
-        _input: &kerf_oracle::VariationalStepInput<'_>,
-        _memory: &mut kerf_oracle::VariationalStepMemory,
-    ) -> Option<Vec<f32>> {
-        None
-    }
-
-    /// Assemble a Level-A GEODE SPD preconditioner operator (`GeodeLinearOperator`) on the GPU
-    /// using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
-    fn build_geode_spd_operator(
-        &self,
-        _capsule: &kerf_oracle::ModelCapsule,
-        _budget: &kerf_oracle::ComputeBudget,
-        _input: &kerf_oracle::VariationalStepInput<'_>,
-        _memory: &mut kerf_oracle::VariationalStepMemory,
-    ) -> Option<kerf_oracle::GeodeLinearOperator> {
-        None
-    }
-
-    /// Assemble a Level-A GEODE SPD preconditioner directly from a multiphysics [`kerf_oracle::GeodeSheafGraph`]
-    /// on the GPU using the capsule's SHA-256 VRAM-cached `.kmdl` weight slab.
-    fn build_geode_spd_operator_from_graph(
-        &self,
-        _capsule: &kerf_oracle::ModelCapsule,
-        _budget: &kerf_oracle::ComputeBudget,
-        _graph: &kerf_oracle::GeodeSheafGraph,
-        _g_phys: &[[f32; 3]],
-    ) -> Option<kerf_oracle::GeodeLinearOperator> {
-        None
-    }
-
-    /// Execute Track 6 GENERIC conservative SGS flux closure (`sgs_flux_head`) on the GPU.
-    fn apply_geode_sgs_flux(
-        &self,
-        _capsule: &kerf_oracle::ModelCapsule,
-        _budget: &kerf_oracle::ComputeBudget,
-        _u_bricks: &mut [[f32; 3]],
-        _edges: &[(u32, u32, [f32; 3], f32)],
-        _dt: f32,
-        _voxel_size: f32,
-    ) -> Option<kerf_oracle::GeodeSgsReport> {
-        None
-    }
-
-    /// Execute a full multi-layer Level-B [`kerf_oracle::OpGraph`] `.kmdl` capsule on the GPU in
-    /// one command submission against its SHA-256 VRAM-cached weight slab.
-    fn run_opgraph_capsule(
-        &self,
-        _capsule: &kerf_oracle::ModelCapsule,
-        _budget: &kerf_oracle::ComputeBudget,
-        _inputs: &kerf_oracle::TensorF32InputMap<'_>,
-    ) -> Option<kerf_oracle::TensorF32Map> {
-        None
-    }
-
     /// Cheap O(1) check whether a usable GPU compute device is active behind this backend,
     /// avoiding unnecessary host point packing on CPU-only machines.
     fn has_gpu(&self) -> bool {
@@ -306,421 +246,116 @@ pub fn aov_render_backend() -> Option<&'static Arc<dyn AovRenderBackend>> {
     AOV_RENDER_BACKEND.get()
 }
 
-/// Minimum node count (`input.q.len() / 3`) at which [`GpuAcceleratedGeodeSlot`] dispatches
-/// Level-0 GEODE MLPs to GPU VRAM; smaller meshes stay on CPU to avoid command-buffer + readback
-/// synchronization overhead.
-pub const GEODE_GPU_MIN_NODES: usize = 384;
+/// Default VRAM budget (512 MiB) enforced pre-flight before allocating a 3D MAC fluid grid.
+pub const DEFAULT_FLUID_MAX_VRAM_BYTES: u64 = 512 * 1024 * 1024;
 
-/// GPU-accelerated Plane 1 [`kerf_oracle::VariationalStepSlot`] wrapping a validated `Geode`
-/// `.kmdl` capsule: dispatches Level-0 EdgeMLP + NodeMLP + GRU through
-/// [`SimGpuBackend::run_geode_capsule_step`] / [`SimGpuBackend::build_geode_spd_operator`] in VRAM
-/// when `num_nodes >= GEODE_GPU_MIN_NODES` and a GPU device is present, and runs deterministically
-/// via [`kerf_oracle::CapsuleGeodeSlot`] on small meshes or CPU-only machines (`KERF_GPU=0`).
-pub struct GpuAcceleratedGeodeSlot {
-    capsule: Arc<kerf_oracle::ModelCapsule>,
-    cpu_fallback: kerf_oracle::CapsuleGeodeSlot,
-    budget: kerf_oracle::ComputeBudget,
-}
-
-impl GpuAcceleratedGeodeSlot {
-    pub const GEODE_GPU_MIN_NODES: usize = GEODE_GPU_MIN_NODES;
-
-    pub fn new(
-        capsule: Arc<kerf_oracle::ModelCapsule>,
-        budget: kerf_oracle::ComputeBudget,
-    ) -> kerf_oracle::OracleResult<Self> {
-        let cpu_fallback = kerf_oracle::CapsuleGeodeSlot::new(Arc::clone(&capsule))?;
-        Ok(Self {
-            capsule,
-            cpu_fallback,
-            budget,
-        })
-    }
-
-    /// Expose the underlying CPU [`kerf_oracle::CapsuleGeodeSlot`] for exact SPD preconditioner
-    /// construction (`build_spd_operator` for IFT adjoint PCG).
-    #[inline]
-    pub fn cpu_slot(&self) -> &kerf_oracle::CapsuleGeodeSlot {
-        &self.cpu_fallback
-    }
-}
-
-impl kerf_oracle::VariationalStepSlot for GpuAcceleratedGeodeSlot {
-    fn descriptor(&self) -> kerf_oracle::OracleDescriptor {
-        self.cpu_fallback.descriptor()
-    }
-
-    fn capsule_digest(&self) -> Option<[u8; 32]> {
-        self.cpu_fallback.capsule_digest()
-    }
-
-    fn history_window(&self) -> usize {
-        self.cpu_fallback.history_window()
-    }
-
-    fn propose_delta(
-        &self,
-        input: &kerf_oracle::VariationalStepInput<'_>,
-        dq_out: &mut [f32],
-    ) -> kerf_oracle::OracleResult<()> {
-        let mut mem = kerf_oracle::VariationalStepMemory::default();
-        self.propose_delta_with_memory(input, &mut mem, dq_out)
-    }
-
-    fn propose_delta_with_memory(
-        &self,
-        input: &kerf_oracle::VariationalStepInput<'_>,
-        memory: &mut kerf_oracle::VariationalStepMemory,
-        dq_out: &mut [f32],
-    ) -> kerf_oracle::OracleResult<()> {
-        let num_nodes = input.q.len() / 3;
-        if num_nodes >= GEODE_GPU_MIN_NODES
-            && let Some(backend) = sim_gpu_backend()
-            && backend.has_gpu()
-            && let Some(gpu_dq) =
-                backend.run_geode_capsule_step(&self.capsule, &self.budget, input, memory)
-            && gpu_dq.len() == dq_out.len()
-        {
-            dq_out.copy_from_slice(&gpu_dq);
-            return Ok(());
-        }
-        self.cpu_fallback
-            .propose_delta_with_memory(input, memory, dq_out)
-    }
-
-    fn build_spd_operator_for_step(
-        &self,
-        input: &kerf_oracle::VariationalStepInput<'_>,
-        memory: &mut kerf_oracle::VariationalStepMemory,
-    ) -> Option<kerf_oracle::OracleResult<Box<dyn kerf_oracle::SpdOperator>>> {
-        let num_nodes = input.q.len() / 3;
-        if num_nodes >= GEODE_GPU_MIN_NODES
-            && let Some(backend) = sim_gpu_backend()
-            && backend.has_gpu()
-            && let Some(gpu_op) =
-                backend.build_geode_spd_operator(&self.capsule, &self.budget, input, memory)
-        {
-            return Some(Ok(Box::new(gpu_op)));
-        }
-        self.cpu_fallback.build_spd_operator_for_step(input, memory)
-    }
-
-    fn build_spd_operator_from_graph(
-        &self,
-        graph: &kerf_oracle::GeodeSheafGraph,
-        g_phys: &[[f32; 3]],
-    ) -> Option<kerf_oracle::OracleResult<Box<dyn kerf_oracle::SpdOperator>>> {
-        if graph.num_nodes >= GEODE_GPU_MIN_NODES
-            && let Some(backend) = sim_gpu_backend()
-            && backend.has_gpu()
-            && let Some(gpu_op) = backend.build_geode_spd_operator_from_graph(
-                &self.capsule,
-                &self.budget,
-                graph,
-                g_phys,
-            )
-        {
-            return Some(Ok(Box::new(gpu_op)));
-        }
-        Some(
-            self.cpu_fallback
-                .build_spd_operator_from_graph(graph, g_phys)
-                .map(|op| Box::new(op) as Box<dyn kerf_oracle::SpdOperator>),
-        )
-    }
-
-    fn apply_sgs_flux(
-        &self,
-        u_bricks: &mut [[f32; 3]],
-        edges: &[(u32, u32, [f32; 3], f32)],
-        dt: f32,
-        voxel_size: f32,
-    ) -> Option<kerf_oracle::GeodeSgsReport> {
-        if edges.len() >= GEODE_GPU_MIN_NODES
-            && let Some(backend) = sim_gpu_backend()
-            && backend.has_gpu()
-            && let Some(rep) = backend.apply_geode_sgs_flux(
-                &self.capsule,
-                &self.budget,
-                u_bricks,
-                edges,
-                dt,
-                voxel_size,
-            )
-        {
-            return Some(rep);
-        }
-        self.cpu_fallback
-            .apply_sgs_flux(u_bricks, edges, dt, voxel_size)
-    }
-}
-
-/// Load and SHA-256-verify a pure-data `.kmdl` capsule from disk (100% zero-Python).
-pub fn load_kmdl_file(
-    path: &std::path::Path,
-) -> kerf_media::error::Result<kerf_oracle::ModelCapsule> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        kerf_media::error::EngineError::msg(format!(
-            "reading .kmdl capsule `{}`: {e}",
-            path.display()
-        ))
-    })?;
-    kerf_oracle::ModelCapsule::from_bytes(&bytes).map_err(|e| {
-        kerf_media::error::EngineError::msg(format!(
-            "validating .kmdl capsule `{}`: {e}",
-            path.display()
-        ))
-    })
-}
-
-/// Pre-flight check, install, and auto-accelerate a `.kmdl` [`kerf_oracle::ModelCapsule`] into
-/// `reg`: `Geode` variational capsules are automatically wrapped in [`GpuAcceleratedGeodeSlot`]
-/// so plugging a capsule activates VRAM acceleration immediately whenever a GPU backend exists.
-pub fn install_kmdl_capsule(
-    reg: &mut kerf_oracle::EmbeddedRegistry,
-    capsule: kerf_oracle::ModelCapsule,
-) -> kerf_media::error::Result<kerf_oracle::OracleDiagnostic> {
-    if capsule.manifest.slot == kerf_oracle::EmbeddedSlotKind::VariationalStep
-        && capsule.manifest.architecture == kerf_oracle::ModelArchitecture::Geode
-    {
-        let cap_arc = Arc::new(capsule);
-        let gpu_slot =
-            GpuAcceleratedGeodeSlot::new(Arc::clone(&cap_arc), reg.budget).map_err(|e| {
-                kerf_media::error::EngineError::msg(format!("wrapping GPU GEODE slot: {e}"))
-            })?;
-        return reg
-            .install_prebuilt_variational_capsule(cap_arc, Arc::new(gpu_slot))
-            .map_err(|d| {
-                kerf_media::error::EngineError::msg(format!(
-                    "kmdl preflight rejected [code={:?} path={}]: {} (fix: {})",
-                    d.code, d.path, d.message, d.fix
-                ))
-            });
-    }
-    reg.install_capsule(capsule).map_err(|d| {
-        kerf_media::error::EngineError::msg(format!(
-            "kmdl preflight rejected [code={:?} path={}]: {} (fix: {})",
-            d.code, d.path, d.message, d.fix
-        ))
-    })
-}
-
-/// Pre-flight memory budget guard checked before allocating a 3D MAC fluid grid, preventing OOM
-/// crashes with a structured [`kerf_oracle::OracleDiagnostic`] (`{ok, code, path, message, fix}`).
-pub fn preflight_fluid_grid_budget(
-    dims: [usize; 3],
-    budget: &kerf_oracle::ComputeBudget,
-) -> kerf_oracle::OracleDiagnostic {
-    let cells = dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) as u64;
-    // MAC velocity faces + pressure + rhs + scalars + flow-map/SGS scratch (~64 bytes/voxel).
-    let est_bytes = cells.saturating_mul(64);
-    let est_us = (cells / 16).max(50);
-    let path = format!("sim.fluid.grid_{}x{}x{}", dims[0], dims[1], dims[2]);
-    if est_bytes > budget.max_vram_bytes {
-        return kerf_oracle::OracleDiagnostic::reject(
-            kerf_oracle::DiagnosticCode::BudgetVramExceeded,
-            path,
-            format!(
-                "fluid grid {}x{}x{} estimates {} MB, exceeding budget {} MB",
-                dims[0],
-                dims[1],
-                dims[2],
-                est_bytes / (1024 * 1024),
-                budget.max_vram_bytes / (1024 * 1024)
-            ),
-            "reduce dims or raise ComputeBudget.max_vram_bytes before allocating the fluid grid",
-            est_bytes,
-            est_us,
-        );
-    }
-    kerf_oracle::OracleDiagnostic::ok(path, est_bytes, est_us)
-}
-
-/// Enforce [`preflight_fluid_grid_budget`] before allocating a 3D MAC fluid grid, returning a
-/// structured actionable error string when `dims` exceeds `budget`.
+/// Enforce a pre-flight memory budget guard before allocating a 3D MAC fluid grid, returning an
+/// actionable error when `dims` exceeds `max_vram_bytes`.
 pub fn check_fluid_budget(
     dims: [usize; 3],
     max_vram_bytes: Option<u64>,
 ) -> kerf_media::error::Result<()> {
-    let mut budget = kerf_oracle::ComputeBudget::default();
-    if let Some(cap) = max_vram_bytes {
-        budget.max_vram_bytes = cap;
-    }
-    let diag = preflight_fluid_grid_budget(dims, &budget);
-    if !diag.ok {
+    let cap = max_vram_bytes.unwrap_or(DEFAULT_FLUID_MAX_VRAM_BYTES);
+    let cells = dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) as u64;
+    // MAC velocity faces + pressure + rhs + scalars + flow-map/SGS scratch (~64 bytes/voxel).
+    let est_bytes = cells.saturating_mul(64);
+    if est_bytes > cap {
         return Err(kerf_media::error::EngineError::msg(format!(
-            "preflight rejected [code={:?} path={}]: {} (fix: {})",
-            diag.code, diag.path, diag.message, diag.fix
+            "preflight rejected [code=BudgetVramExceeded path=sim.fluid.grid_{}x{}x{}]: \
+             fluid grid {}x{}x{} estimates {} MB, exceeding budget {} MB \
+             (fix: reduce dims or raise max_vram_bytes before allocating the fluid grid)",
+            dims[0],
+            dims[1],
+            dims[2],
+            dims[0],
+            dims[1],
+            dims[2],
+            est_bytes / (1024 * 1024),
+            cap / (1024 * 1024)
         )));
     }
     Ok(())
 }
 
-/// Build the cloth variational optimizer for `IpcCloth`: hot-swaps a `.kmdl` GEODE capsule via
-/// [`GpuAcceleratedGeodeSlot`] when `kmdl_path` is provided (or reuses an installed process-wide
-/// GEODE slot when `use_planar_dat` is true), always preserving deterministic L-BFGS fallback
-/// inside [`kerf_oracle::GuardedVariationalDriver`].
+/// Build the cloth variational optimizer for `IpcCloth`: hot-swaps a per-clip `.kmdl` accelerator
+/// override through [`kerf_sim::accel::load_physics_accelerator_override`] when `kmdl_path` is
+/// provided (or reuses the active process-wide [`kerf_sim::accel::PhysicsAccelerator`] when
+/// `use_planar_dat` is true), always preserving deterministic L-BFGS fallback inside
+/// [`kerf_sim::accel::PreconditionedVariationalDriver`].
 pub fn build_cloth_optimizer_from_kmdl(
     base_dir: &std::path::Path,
     kmdl_path: Option<&std::path::Path>,
     use_planar_dat: bool,
     spec: &SurfaceMeshSpec,
     obs: &[kerf_sim::ipc::IpcObstacle],
-    fallback: Arc<dyn kerf_oracle::PhysicsOptimizer>,
-) -> kerf_media::error::Result<Arc<dyn kerf_oracle::PhysicsOptimizer>> {
-    let (slot, driver_fallback) = if let Some(rel) = kmdl_path {
+    fallback: Arc<dyn kerf_sim::accel::PhysicsOptimizer>,
+) -> kerf_media::error::Result<Arc<dyn kerf_sim::accel::PhysicsOptimizer>> {
+    build_cloth_optimizer_from_kmdl_with_loader(
+        base_dir,
+        kmdl_path,
+        use_planar_dat,
+        spec,
+        obs,
+        fallback,
+        None,
+    )
+}
+
+pub(crate) fn build_cloth_optimizer_from_kmdl_with_loader(
+    base_dir: &std::path::Path,
+    kmdl_path: Option<&std::path::Path>,
+    use_planar_dat: bool,
+    spec: &SurfaceMeshSpec,
+    obs: &[kerf_sim::ipc::IpcObstacle],
+    fallback: Arc<dyn kerf_sim::accel::PhysicsOptimizer>,
+    loader: Option<&dyn kerf_sim::accel::PhysicsAcceleratorLoader>,
+) -> kerf_media::error::Result<Arc<dyn kerf_sim::accel::PhysicsOptimizer>> {
+    use kerf_sim::accel::{
+        load_physics_accelerator_override, physics_accelerator, LbfgsPhysicsOptimizer,
+        PhysicsOptimizer, SolverBackendKind,
+    };
+
+    let (accel, driver_fallback) = if let Some(rel) = kmdl_path {
         let full = if rel.is_absolute() {
             rel.to_path_buf()
         } else {
             base_dir.join(rel)
         };
-        let capsule = load_kmdl_file(&full)?;
-        let mut reg = default_embedded_registry();
-        install_kmdl_capsule(&mut reg, capsule)?;
-        let slot = reg.variational_step.ok_or_else(|| {
+        let loaded = match loader {
+            Some(l) => l.load_from_path(&full),
+            None => load_physics_accelerator_override(&full),
+        }
+        .map_err(|e| {
             kerf_media::error::EngineError::msg(format!(
-                "kmdl capsule `{}` did not populate VariationalStepSlot",
+                "loading physics accelerator `{}`: {e}",
                 full.display()
             ))
         })?;
-        let analytical_fallback: Arc<dyn kerf_oracle::PhysicsOptimizer> =
-            if fallback.descriptor().kind == kerf_oracle::OracleBackendKind::Composite {
-                Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default())
+        let analytical_fallback: Arc<dyn PhysicsOptimizer> =
+            if fallback.descriptor().kind == SolverBackendKind::Composite {
+                Arc::new(LbfgsPhysicsOptimizer::default())
             } else {
                 fallback
             };
-        (slot, analytical_fallback)
-    } else if use_planar_dat
-        && let Some(active_slot) = kerf_oracle::global_oracle_registry()
-            .embedded
-            .variational_step
-            .clone()
-    {
-        (
-            active_slot,
-            Arc::new(kerf_oracle::LbfgsPhysicsOptimizer::default())
-                as Arc<dyn kerf_oracle::PhysicsOptimizer>,
-        )
+        (loaded, analytical_fallback)
+    } else if use_planar_dat {
+        let active = physics_accelerator();
+        if active.is_active() {
+            (
+                active,
+                Arc::new(LbfgsPhysicsOptimizer::default()) as Arc<dyn PhysicsOptimizer>,
+            )
+        } else {
+            return Ok(fallback);
+        }
     } else {
         return Ok(fallback);
     };
     Ok(Arc::new(kerf_sim::ipc::build_surface_ipc_driver(
         spec,
         obs,
-        slot,
+        accel,
         driver_fallback,
         use_planar_dat,
     )))
-}
-
-/// Construct the default Plane 1 [`kerf_oracle::EmbeddedRegistry`] populated with Kerf's
-/// deterministic analytical in-loop physics operators (which also serve as invariant-checked
-/// fallbacks when `.kmdl` capsules are installed):
-/// - [`kerf_sim::fluid::MgVcyclePreconditioner`] (also acts as automatic SPD fallback whenever a
-///   `.kmdl` linear preconditioner capsule is hot-swapped in), and
-/// - [`kerf_sim::fluid::WavePacketSgsSlot`] wrapped in [`kerf_oracle::ConservativeClosureGuard`].
-pub fn default_embedded_registry() -> kerf_oracle::EmbeddedRegistry {
-    let mut reg = kerf_oracle::EmbeddedRegistry::zero_model();
-    reg.linear_preconditioner = Some(Arc::new(kerf_sim::fluid::MgVcyclePreconditioner::new()));
-    reg.subgrid_closure = Some(Arc::new(kerf_oracle::ConservativeClosureGuard::new(
-        Arc::new(kerf_sim::fluid::WavePacketSgsSlot::default()),
-    )));
-    reg
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use kerf_oracle::{
-        build_geode_capsule, ComputeBudget, GeodeHyper, VariationalStepInput,
-        VariationalStepMemory, VariationalStepSlot,
-    };
-
-    #[test]
-    fn gpu_accelerated_geode_slot_routes_small_mesh_to_cpu_and_builds_spd_op() {
-        assert_eq!(GEODE_GPU_MIN_NODES, 384);
-        assert_eq!(GpuAcceleratedGeodeSlot::GEODE_GPU_MIN_NODES, 384);
-        let cap = Arc::new(
-            build_geode_capsule("kerf.world.geode_slot", GeodeHyper::nano(), true, 53).unwrap(),
-        );
-        let slot = GpuAcceleratedGeodeSlot::new(cap, ComputeBudget::default()).unwrap();
-
-        // 100v < GEODE_GPU_MIN_NODES (384) must run deterministically on CPU for both step and SPD op.
-        let n = 100usize;
-        let q: Vec<f32> = (0..n * 3).map(|i| (i as f32) * 0.01).collect();
-        let inv_mass = vec![1.0f32; n * 3];
-        let grad: Vec<f32> = (0..n * 3).map(|i| ((i as f32) * 0.3).sin()).collect();
-        let inp = VariationalStepInput {
-            q: &q,
-            q_tilde: &q,
-            inv_mass: &inv_mass,
-            grad: &grad,
-            dt: 1.0 / 60.0,
-            iteration: 0,
-            topology: None,
-            grad_history: &[],
-            delta_history: &[],
-            proposed_delta_history: &[],
-            diag_hessian: None,
-            fiber_kind: None,
-        };
-        let mut mem_slot = VariationalStepMemory::default();
-        let mut mem_cpu = VariationalStepMemory::default();
-        let mut dq_slot = vec![0.0f32; n * 3];
-        let mut dq_cpu = vec![0.0f32; n * 3];
-        slot.propose_delta_with_memory(&inp, &mut mem_slot, &mut dq_slot)
-            .unwrap();
-        slot.cpu_slot()
-            .propose_delta_with_memory(&inp, &mut mem_cpu, &mut dq_cpu)
-            .unwrap();
-        assert_eq!(dq_slot, dq_cpu);
-
-        let mut mem_op = VariationalStepMemory::default();
-        let op = slot
-            .build_spd_operator_for_step(&inp, &mut mem_op)
-            .expect("GpuAcceleratedGeodeSlot must implement build_spd_operator_for_step")
-            .expect("SPD operator build succeeds");
-        let x: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.17).cos()).collect();
-        let mut y = vec![0.0f64; n * 3];
-        op.apply_spd(&x, &mut y).unwrap();
-        let xy: f64 = x.iter().zip(&y).map(|(a, b)| a * b).sum();
-        assert!(xy > 0.0 && xy.is_finite());
-
-        // Multiphysics graph SPD path through VariationalStepSlot trait also succeeds cleanly.
-        let graph = kerf_oracle::GeodeSheafGraph {
-            num_nodes: 2,
-            fiber_kind: vec![
-                kerf_oracle::GEODE_FIBER_RIGID_LINEAR,
-                kerf_oracle::GEODE_FIBER_DEFORMABLE,
-            ],
-            free_mask: vec![true, true],
-            d_phys: vec![[3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 3.0]; 2],
-            d_mass: Some(vec![[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]; 2]),
-            stiff_ratio: vec![0.66, 0.66],
-            edges: vec![kerf_oracle::GeodeSheafEdge {
-                src: 0,
-                dst: 1,
-                stiffness: 50.0,
-                rest_len: 0.4,
-                edge_dir: [1.0, 0.0, 0.0],
-                strain: 0.0,
-                edge_kind: kerf_oracle::GEODE_EDGE_COUPLING,
-                iso_ratio: 0.5,
-            }],
-            rigid_pairs: None,
-            d_rigid6: None,
-            node_pos: None,
-            nullspace_zero_mean: None,
-        };
-        let g_zero = [[0.0f32; 3]; 2];
-        let g_op = slot
-            .build_spd_operator_from_graph(&graph, &g_zero)
-            .expect("GpuAcceleratedGeodeSlot must implement build_spd_operator_from_graph")
-            .expect("graph SPD operator build succeeds");
-        let gx = [0.5f64, -0.3, 0.2, -0.1, 0.4, -0.6];
-        let mut gy = [0.0f64; 6];
-        g_op.apply_spd(&gx, &mut gy).unwrap();
-        let gxy: f64 = gx.iter().zip(&gy).map(|(a, b)| a * b).sum();
-        assert!(gxy > 0.0 && gxy.is_finite());
-    }
 }

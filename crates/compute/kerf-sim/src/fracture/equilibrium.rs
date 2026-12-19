@@ -8,20 +8,17 @@
 //! detecting genuine tensile, bending, shear (with Mohr–Coulomb compression strengthening), and
 //! torsional structural overload (e.g. unsupported overhangs) and emitting deterministic breaks.
 
+use crate::accel::{PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind, SpdOperator};
 use kerf_geom::bvh::try_unit3;
-use kerf_oracle::{
-    GeodeSheafEdge, GeodeSheafGraph, SpdOperator, GEODE_EDGE_COUPLING, GEODE_FIBER_RIGID_ANGULAR,
-    GEODE_FIBER_RIGID_LINEAR,
-};
 
 use super::{
     add3, cross3, dot3, len3, mul3, sub3, BreakEvent, FracturePiece, FracturePlane, GlueBond,
 };
 
-/// Optional callback constructing an SPD preconditioner (e.g., GEODE) over a grounded cluster's
-/// `2*m`-node linear+angular [`GeodeSheafGraph`] and residual force/torque vector.
+/// Optional callback constructing an SPD preconditioner over a grounded cluster's
+/// native `m`-node 6-DOF [`PhysicsGraph`] and translational residual force vector.
 pub type FracturePrecondBuilder<'a> =
-    &'a dyn Fn(&GeodeSheafGraph, &[[f32; 3]]) -> Option<Box<dyn SpdOperator>>;
+    &'a dyn Fn(&PhysicsGraph, &[[f32; 3]]) -> Option<Box<dyn SpdOperator>>;
 
 /// Diagnostics returned by [`super::FractureWorld::solve_static_equilibrium`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -249,88 +246,90 @@ pub(super) fn connected_components(n_pieces: usize, bonds: &[GlueBond]) -> Vec<V
     comps
 }
 
-fn build_cluster_geode_graph(
+fn build_cluster_physics_graph(
     comp: &[usize],
     pieces: &[FracturePiece],
     elems: &[BeamElem],
     pinned: &[bool],
     diag: &[[[f64; 6]; 6]],
-) -> GeodeSheafGraph {
+) -> PhysicsGraph {
     let m = comp.len();
-    let mut fiber_kind = vec![GEODE_FIBER_RIGID_LINEAR; m];
-    fiber_kind.resize(2 * m, GEODE_FIBER_RIGID_ANGULAR);
-    let free_mask: Vec<bool> = (0..2 * m).map(|i| !pinned[i % m]).collect();
-    let mut d_phys = vec![[1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]; 2 * m];
-    let mut stiff_ratio = vec![0.0f32; 2 * m];
-    let block3 = |mat: &[[f64; 6]; 6], o: usize| -> [f32; 9] {
-        std::array::from_fn(|k| {
-            (0.5 * (mat[o + k / 3][o + k % 3] + mat[o + k % 3][o + k / 3])) as f32
-        })
-    };
-    let (mut rigid_pairs, mut d_rigid6) = (Vec::new(), Vec::new());
+    let node_kind = vec![PhysicsNodeKind::Rigid6Dof; m];
+    let free_mask: Vec<bool> = (0..m).map(|i| !pinned[i]).collect();
+    let mut d_phys = vec![[1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]; m];
+    let mut d_phys6 = vec![[0.0f32; 36]; m];
+    let mut stiff_ratio = vec![0.0f32; m];
     for li in 0..m {
         if !pinned[li] {
-            (d_phys[li], d_phys[m + li]) = (block3(&diag[li], 0), block3(&diag[li], 3));
-            (stiff_ratio[li], stiff_ratio[m + li]) = (1.0, 1.0);
-            rigid_pairs.push([li as u32, (m + li) as u32]);
-            d_rigid6.push(std::array::from_fn(|k| {
+            d_phys[li] = std::array::from_fn(|k| {
+                (0.5 * (diag[li][k / 3][k % 3] + diag[li][k % 3][k / 3])) as f32
+            });
+            d_phys6[li] = std::array::from_fn(|k| {
                 (0.5 * (diag[li][k / 6][k % 6] + diag[li][k % 6][k / 6])) as f32
-            }));
+            });
+            stiff_ratio[li] = 1.0;
+        } else {
+            for a in 0..6 {
+                d_phys6[li][a * 6 + a] = 1.0;
+            }
         }
     }
-    let mut edges = Vec::with_capacity(elems.len() * 4);
+    let mut edges = Vec::with_capacity(elems.len());
     for e in elems {
         let (la, lb, s) = if e.la < e.lb {
             (e.la, e.lb, 1.0f32)
         } else {
             (e.lb, e.la, -1.0f32)
         };
-        let rl = len3(sub3(
-            pieces[comp[lb]].pose.trans,
-            pieces[comp[la]].pose.trans,
-        ))
-        .max(0.02) as f32;
+        let pa = pieces[comp[la]].pose.trans;
+        let pb = pieces[comp[lb]].pose.trans;
+        let rl = len3(sub3(pb, pa)).max(0.02) as f32;
         let dir = e.frame[0].map(|v| s * v as f32);
+        let k_axial = e.k_loc[0].max(1e-6) as f32;
+        let k_shear = (0.5 * (e.k_loc[1] + e.k_loc[2])).max(1e-6) as f32;
         let k_lin = ((e.k_loc[0] + e.k_loc[1] + e.k_loc[2]) / 3.0).max(1e-6) as f32;
-        let k_ang = ((e.k_loc[3] + e.k_loc[4] + e.k_loc[5]) / 3.0).max(1e-6) as f32;
-        for (src, dst, k) in [
-            (la, lb, k_lin),
-            (m + la, m + lb, k_ang),
-            (e.la, m + e.lb, (k_lin * len3(e.r_b) as f32)),
-            (e.lb, m + e.la, (k_lin * len3(e.r_a) as f32)),
-        ] {
-            if k > 1e-6 {
-                edges.push(GeodeSheafEdge {
-                    src: src as u32,
-                    dst: dst as u32,
-                    stiffness: k,
-                    rest_len: rl,
-                    edge_dir: dir,
-                    strain: 0.0,
-                    edge_kind: GEODE_EDGE_COUPLING,
-                    iso_ratio: 0.5,
-                });
-            }
-        }
+        let k_torsion = e.k_loc[3].max(1e-6) as f32;
+        let k_bend = (0.5 * (e.k_loc[4] + e.k_loc[5])).max(1e-6) as f32;
+        let k_rot = ((e.k_loc[3] + e.k_loc[4] + e.k_loc[5]) / 3.0).max(1e-6) as f32;
+        let bond_pt = add3(pieces[comp[e.la]].pose.trans, e.r_a);
+        let midpoint = Some([bond_pt[0] as f32, bond_pt[1] as f32, bond_pt[2] as f32]);
+        edges.push(PhysicsEdge {
+            src: la as u32,
+            dst: lb as u32,
+            stiffness: k_lin,
+            stiffness_rot: k_rot,
+            rest_len: rl,
+            edge_dir: dir,
+            strain: 0.0,
+            kind: PhysicsCouplingKind::Timoshenko6Dof,
+            iso_ratio: (k_shear / k_axial).clamp(0.05, 1.0),
+            aniso: [
+                (k_shear / k_axial).clamp(0.05, 2.0),
+                (k_torsion / k_rot).clamp(0.05, 2.0),
+                (k_bend / k_rot).clamp(0.05, 2.0),
+            ],
+            midpoint,
+        });
     }
     edges.sort_by_key(|e| (e.src, e.dst));
     let node_pos = comp
         .iter()
-        .chain(comp)
         .map(|&gi| pieces[gi].pose.trans.map(|v| v as f32))
         .collect();
-    GeodeSheafGraph {
-        num_nodes: 2 * m,
-        fiber_kind,
+    PhysicsGraph {
+        num_nodes: m,
+        node_kind,
         free_mask,
         d_phys,
+        d_phys6: Some(d_phys6),
         d_mass: None,
         stiff_ratio,
         edges,
-        rigid_pairs: (!rigid_pairs.is_empty()).then_some(rigid_pairs),
-        d_rigid6: (!d_rigid6.is_empty()).then_some(d_rigid6),
+        rigid_pairs: None,
+        d_rigid6: None,
         node_pos: Some(node_pos),
         nullspace_zero_mean: None,
+        dof_layout_6dof: true,
     }
 }
 
@@ -511,12 +510,10 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
 
             let chol: Vec<[[f64; 6]; 6]> = diag.iter().map(|&d| cholesky_6x6(d)).collect();
             let custom_op = precond_builder.and_then(|builder| {
-                let graph = build_cluster_geode_graph(&comp, pieces, &elems, &pinned, &diag);
-                let mut g = vec![[0.0f32; 3]; 2 * m];
-                for li in 0..m {
-                    g[li] = [-rhs[li][0] as f32, -rhs[li][1] as f32, -rhs[li][2] as f32];
-                    g[m + li] = [-rhs[li][3] as f32, -rhs[li][4] as f32, -rhs[li][5] as f32];
-                }
+                let graph = build_cluster_physics_graph(&comp, pieces, &elems, &pinned, &diag);
+                let g: Vec<[f32; 3]> = (0..m)
+                    .map(|li| [-rhs[li][0] as f32, -rhs[li][1] as f32, -rhs[li][2] as f32])
+                    .collect();
                 builder(&graph, &g)
             });
 
@@ -573,10 +570,9 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
             let mut apply_precond = |r_in: &[[f64; 6]], z_out: &mut [[f64; 6]]| -> f64 {
                 if let Some(op) = custom_op.as_deref() {
                     for li in 0..m {
-                        let (l0, a0) = (li * 3, (m + li) * 3);
+                        let base = li * 6;
                         let src = if pinned[li] { [0.0; 6] } else { r_in[li] };
-                        r_flat[l0..l0 + 3].copy_from_slice(&src[0..3]);
-                        r_flat[a0..a0 + 3].copy_from_slice(&src[3..6]);
+                        r_flat[base..base + 6].copy_from_slice(&src);
                     }
                     if op.apply_spd(&r_flat, &mut z_flat).is_ok()
                         && z_flat.iter().all(|v| v.is_finite())
@@ -586,15 +582,8 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
                             z_out[li] = if pinned[li] {
                                 [0.0; 6]
                             } else {
-                                let (l0, a0) = (li * 3, (m + li) * 3);
-                                [
-                                    z_flat[l0],
-                                    z_flat[l0 + 1],
-                                    z_flat[l0 + 2],
-                                    z_flat[a0],
-                                    z_flat[a0 + 1],
-                                    z_flat[a0 + 2],
-                                ]
+                                let base = li * 6;
+                                std::array::from_fn(|k| z_flat[base + k])
                             };
                             rz_p += (0..6).map(|k| r_in[li][k] * z_out[li][k]).sum::<f64>();
                         }

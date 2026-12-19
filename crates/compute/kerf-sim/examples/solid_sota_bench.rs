@@ -16,9 +16,10 @@ use std::time::Instant;
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::skel::{JointSpec, JointType, LinkInertia, Skeleton};
 use kerf_geom::sop::{seed_box, voronoi_fracture};
-use kerf_oracle::{
-    GuardedVariationalDriver, OptimizeConfig, OracleBackendKind, OracleContext, OracleDescriptor,
-    OracleResult, PhysicsOptimizer, VariationalStepInput, VariationalStepSlot,
+use kerf_sim::accel::{
+    MeshStepProblem, OptimizeConfig, PhysicsAccelerator, PhysicsOptimizer,
+    PreconditionedVariationalDriver, SimSolveResult, SolveContext, SolverBackendKind,
+    SolverDescriptor, SpdOperator, VariationalStepMemory,
 };
 use kerf_sim::articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, ArticulationConfig, ArticulationState,
@@ -266,30 +267,38 @@ fn bench_a3_kkt_and_hydroelastic() {
     );
 }
 
-struct SteepDescentSlot;
-impl VariationalStepSlot for SteepDescentSlot {
-    fn descriptor(&self) -> OracleDescriptor {
-        OracleDescriptor {
-            id: "bench.steep.slot".into(),
-            name: "SteepDescentSlot".into(),
-            kind: OracleBackendKind::LocalModel,
+struct DiagScaleSpd(Vec<f64>);
+impl SpdOperator for DiagScaleSpd {
+    fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
+        for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
+            *zi = ri * di;
+        }
+        Ok(())
+    }
+}
+
+struct SteepDescentAccel;
+impl PhysicsAccelerator for SteepDescentAccel {
+    fn descriptor(&self) -> SolverDescriptor {
+        SolverDescriptor {
+            id: "bench.steep.accel".into(),
+            name: "SteepDescentAccel".into(),
+            kind: SolverBackendKind::EmbeddedAccelerator,
             deterministic: true,
             version: "0.1.0".into(),
         }
     }
-    fn propose_delta(
+    fn build_mesh_preconditioner(
         &self,
-        input: &VariationalStepInput<'_>,
-        dq_out: &mut [f32],
-    ) -> OracleResult<()> {
-        for i in 0..dq_out.len() / 3 {
-            if input.inv_mass[i * 3] > 0.0 {
-                dq_out[i * 3] = -2e-4 * input.grad[i * 3];
-                dq_out[i * 3 + 1] = -0.35;
-                dq_out[i * 3 + 2] = -2e-4 * input.grad[i * 3 + 2];
-            }
-        }
-        Ok(())
+        problem: &MeshStepProblem<'_>,
+        _memory: &mut VariationalStepMemory,
+    ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+        let diag = problem
+            .inv_mass
+            .iter()
+            .map(|&im| if im > 0.0 { 2e-4 } else { 0.0 })
+            .collect();
+        Some(Ok(Box::new(DiagScaleSpd(diag))))
     }
 }
 
@@ -335,8 +344,8 @@ fn bench_a4_planar_dat() {
             &vstate.inv_mass,
             PlanarDatConfig::default(),
         ));
-        let driver = GuardedVariationalDriver::with_default_fallback(
-            Arc::new(SteepDescentSlot),
+        let driver = PreconditionedVariationalDriver::with_default_fallback(
+            Arc::new(SteepDescentAccel),
             Some(filter),
         );
         let t0 = Instant::now();
@@ -345,7 +354,7 @@ fn bench_a4_planar_dat() {
                 &vstate,
                 &energy,
                 &OptimizeConfig::default(),
-                &OracleContext::default(),
+                &SolveContext::default(),
             )
             .expect("minimize");
         let ms = t0.elapsed().as_secs_f64() * 1e3;

@@ -261,6 +261,32 @@ impl MultiphaseState {
         vel: (&mut [f32], &mut [f32], &mut [f32]),
         pressure: &mut [f32],
     ) -> f32 {
+        self.project_variable_density_pressure_with_accelerator(
+            crate::accel::LinearGridSpec { dims, open_top },
+            h,
+            dt,
+            vel,
+            pressure,
+            None,
+        )
+        .0
+    }
+
+    /// Solve the variable-density 1000:1 SPD Poisson system
+    /// $\nabla\cdot(\rho^{-1}\nabla p) = \frac{1}{\Delta t}\nabla\cdot\mathbf{u}$
+    /// with an optional [`crate::accel::PhysicsAccelerator`] Grade-0 $\rho^{-1}$-weighted
+    /// coarse-brick SPD preconditioner (falling back automatically to diagonal Jacobi when
+    /// `accel` is `None`, `ZeroModel`, or fails the Krylov SPD check). Returns `(max_div, used_accel)`.
+    pub fn project_variable_density_pressure_with_accelerator(
+        &self,
+        spec: crate::accel::LinearGridSpec,
+        h: f32,
+        dt: f32,
+        vel: (&mut [f32], &mut [f32], &mut [f32]),
+        pressure: &mut [f32],
+        accel: Option<&dyn crate::accel::PhysicsAccelerator>,
+    ) -> (f32, bool) {
+        let (dims, open_top) = (spec.dims, spec.open_top);
         let (u, v, w) = vel;
         let [nx, ny, nz] = dims;
         let n = nx * ny * nz;
@@ -352,16 +378,14 @@ impl MultiphaseState {
             }
         };
 
+        let mut brick_precond = super::brick_precond::MultiphaseBrickPreconditioner::new(
+            dims, open_top, &self.rho, accel,
+        );
         let mut x = vec![0.0f64; n];
         let mut r = rhs;
         let mut z = vec![0.0f64; n];
-        let mut rz = 0.0f64;
-        let mut r0_sq = 0.0f64;
-        for c in 0..n {
-            z[c] = r[c] / diag[c];
-            rz += r[c] * z[c];
-            r0_sq += r[c] * r[c];
-        }
+        let r0_sq: f64 = r.iter().map(|v| v * v).sum();
+        let mut rz = brick_precond.apply(&diag, &r, &mut z, &apply_a);
         let mut p_dir = z.clone();
         let mut ap = vec![0.0f64; n];
         let tol_sq = (1e-7 * r0_sq.sqrt()).powi(2).max(1e-24);
@@ -382,11 +406,7 @@ impl MultiphaseState {
                 if r_sq <= tol_sq {
                     break;
                 }
-                let mut rz_new = 0.0f64;
-                for c in 0..n {
-                    z[c] = r[c] / diag[c];
-                    rz_new += r[c] * z[c];
-                }
+                let rz_new = brick_precond.apply(&diag, &r, &mut z, &apply_a);
                 let beta = if rz.abs() > 1e-24 { rz_new / rz } else { 0.0 };
                 for c in 0..n {
                     p_dir[c] = z[c] + beta * p_dir[c];
@@ -394,6 +414,7 @@ impl MultiphaseState {
                 rz = rz_new;
             }
         }
+        let used_accel = brick_precond.used_accel;
         for (dst, &val) in pressure.iter_mut().zip(&x) {
             *dst = val as f32;
         }
@@ -438,7 +459,7 @@ impl MultiphaseState {
                 }
             }
         }
-        max_div
+        (max_div, used_accel)
     }
 
     /// Semi-Lagrangian trilinear advection of $\phi$ followed by Sussman signed-distance reinitialization.
@@ -552,12 +573,12 @@ pub struct FluidGpuHooks<P, A, C, S> {
 impl super::FluidGrid {
     /// Full GPU-accelerated fluid step supporting GPU pressure projection, sparse/MacCormack scalar
     /// advection, GPU Covector Flow-Map 1-form advection, and GPU Wave-Packet SGS (mutually
-    /// exclusive with GEODE Track 6 SGS).
+    /// exclusive with embedded subgrid closure).
     pub fn step_with_gpu_full<P, A, C, S>(
         &mut self,
         emitters: &[super::FluidEmitter],
         dt: f32,
-        sgs_slot: Option<&dyn kerf_oracle::VariationalStepSlot>,
+        accel: Option<&dyn crate::accel::PhysicsAccelerator>,
         mut hooks: FluidGpuHooks<P, A, C, S>,
     ) -> (super::FluidStepStats, bool)
     where
@@ -605,8 +626,9 @@ impl super::FluidGrid {
             );
         }
         let mut used_gpu = false;
-        if let Some(slot) = sgs_slot
-            && self.apply_geode_sgs_closure(dt, slot).is_some()
+        if let Some(acc) = accel
+            && acc.descriptor().kind != crate::accel::SolverBackendKind::ZeroModel
+            && self.apply_subgrid_closure(dt, acc).is_some()
         {
         } else if let Some(super::TurbulenceModel::WavePacketSgs(wp_cfg)) =
             self.cfg.turbulence_model
@@ -660,7 +682,7 @@ impl super::FluidGrid {
                 (this.u, this.v, this.w) = (nu, nv, nw);
                 true
             } else {
-                let _ = this.project_pressure(dt, None);
+                let _ = this.project_pressure(dt, None, accel);
                 false
             }
         };
@@ -831,6 +853,10 @@ impl super::FluidGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::{
+        PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
+        SpdOperator,
+    };
     use crate::fluid::{FluidConfig, FluidGrid};
 
     #[test]
@@ -893,6 +919,76 @@ mod tests {
         assert!(
             (vol1 - vol0).abs() / vol0 < 0.08,
             "droplet volume drifted: {vol0} -> {vol1}"
+        );
+    }
+
+    #[test]
+    fn multiphase_1000_to_1_uses_rho_weighted_brick_preconditioner() {
+        struct DiagBrickSpd(Vec<f64>);
+        impl SpdOperator for DiagBrickSpd {
+            fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
+                for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
+                    *zi = ri * di;
+                }
+                Ok(())
+            }
+        }
+        struct MockMpAccel;
+        impl PhysicsAccelerator for MockMpAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.mp.brick".into(),
+                    name: "MockMpBrick".into(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0.1.0".into(),
+                }
+            }
+            fn build_graph_preconditioner(
+                &self,
+                graph: &PhysicsGraph,
+                _g_phys: &[[f32; 3]],
+                _g_ang: Option<&[[f32; 3]]>,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                let mut inv = vec![0.0; graph.num_nodes * 3];
+                for (i, d) in graph.d_phys.iter().enumerate() {
+                    if graph.free_mask[i] {
+                        inv[i * 3] = 1.0 / f64::from(d[0].max(1e-8));
+                    }
+                }
+                Some(Ok(Box::new(DiagBrickSpd(inv))))
+            }
+        }
+
+        let dims = [12, 12, 12];
+        let h = 0.05f32;
+        let mut grid = FluidGrid::new(FluidConfig {
+            dims,
+            voxel_size: h,
+            origin: [-0.3, -0.3, -0.3],
+            open_top: false,
+            vorticity_confinement: 0.0,
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        let mut phi = vec![0.0f32; 12 * 12 * 12];
+        for k in 0..12 {
+            for j in 0..12 {
+                for i in 0..12 {
+                    phi[cidx(i, j, k, 12, 12)] = (j as f32 - 5.5) * h;
+                }
+            }
+        }
+        grid.enable_multiphase(MultiphaseConfig::default(), phi)
+            .unwrap();
+        assert_eq!(
+            grid.pressure_solver_domain(false),
+            crate::arena::ArenaSolverDomain::Geode
+        );
+        let st = grid.step_with_accelerator(&[], 0.005, &MockMpAccel);
+        assert!(
+            st.max_divergence_after.is_finite() && st.max_divergence_after < 5e-2,
+            "1000:1 multiphase brick-preconditioned step diverged: {st:?}"
         );
     }
 }

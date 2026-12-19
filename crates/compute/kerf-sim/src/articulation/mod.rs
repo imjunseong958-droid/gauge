@@ -12,6 +12,7 @@
 //! - Pre-allocated [`ArticulationWorkspace`] guaranteeing **zero heap allocations per step** on
 //!   open-chain articulations.
 
+mod bio_actuators;
 mod hydroelastic;
 mod kkt;
 
@@ -20,6 +21,7 @@ use kerf_geom::skel::{JointType, LinkInertia, Skeleton};
 
 use crate::world::{Collider, RigidBody};
 
+pub use bio_actuators::{HillMuscleSpec, TendonSpec, TendonWaypoint};
 pub use hydroelastic::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,
     HydroelasticParams, HydroelasticPatch,
@@ -153,6 +155,12 @@ pub struct JointActuator {
     pub target_qd: f64,
     pub feedforward_tau: f64,
     pub max_effort: f64,
+    /// Rotor reflected inertia / armature ($I_{\text{arm}} \ge 0$, added as $I_{\text{arm}} g^2$ to ABA $D_i$).
+    pub armature: f64,
+    /// Transmission gear ratio $g$ scaling motor feedforward torque and reflected armature (`1.0` default).
+    pub gear_ratio: f64,
+    /// Enable implicit PD diagonal stabilization ($D_i \leftarrow D_i + \Delta t k_d + \Delta t^2 k_p$).
+    pub implicit_pd: bool,
 }
 
 impl Default for JointActuator {
@@ -164,6 +172,9 @@ impl Default for JointActuator {
             target_qd: 0.0,
             feedforward_tau: 0.0,
             max_effort: 0.0,
+            armature: 0.0,
+            gear_ratio: 1.0,
+            implicit_pd: false,
         }
     }
 }
@@ -197,6 +208,8 @@ pub struct ArticulationConfig {
     pub hydroelastic_modulus: f64,
     /// Hunt–Crossley nonlinear hydroelastic dissipation $d_{\text{hc}}$ (s/m).
     pub hunt_crossley_damping: f64,
+    /// Enable non-adjacent link-link self-collision across each link's full collider set.
+    pub enable_self_collision: bool,
 }
 
 impl Default for ArticulationConfig {
@@ -212,6 +225,7 @@ impl Default for ArticulationConfig {
             use_hydroelastic: false,
             hydroelastic_modulus: 2.0e6,
             hunt_crossley_damping: 0.5,
+            enable_self_collision: false,
         }
     }
 }
@@ -223,16 +237,18 @@ pub(super) struct ArticulationWorkspace {
     link_inertias: Vec<SpatialMat>,
     pub(super) x_parent: Vec<SpatialXform>,
     v: Vec<SpatialVec>,
-    c: Vec<SpatialVec>,
-    ia: Vec<SpatialMat>,
-    pa: Vec<SpatialVec>,
+    pub(super) c: Vec<SpatialVec>,
+    pub(super) ia: Vec<SpatialMat>,
+    pub(super) pa: Vec<SpatialVec>,
     pub(super) u_cols: Vec<[SpatialVec; 3]>,
     pub(super) d_inv: Vec<[[f64; 3]; 3]>,
-    u_rhs: Vec<[f64; 3]>,
+    pub(super) u_rhs: Vec<[f64; 3]>,
+    pub(super) d_inv6: Vec<SpatialMat>,
+    pub(super) u_rhs6: Vec<SpatialVec>,
     pub(super) a: Vec<SpatialVec>,
     ext_wrenches_link: Vec<SpatialVec>,
     user_ext_wrenches_world: Vec<SpatialVec>,
-    tau_total: Vec<f64>,
+    pub(super) tau_total: Vec<f64>,
     pub(super) qdd: Vec<f64>,
     pub(super) link_poses: Vec<Se3>,
     pub(super) link_twists: Vec<Twist>,
@@ -263,6 +279,8 @@ impl ArticulationWorkspace {
             u_cols: vec![[[0.0; 6]; 3]; n_links],
             d_inv: vec![[[0.0; 3]; 3]; n_links],
             u_rhs: vec![[0.0; 3]; n_links],
+            d_inv6: vec![[[0.0; 6]; 6]; n_links],
+            u_rhs6: vec![[0.0; 6]; n_links],
             a: vec![[0.0; 6]; n_links],
             ext_wrenches_link: vec![[0.0; 6]; n_links],
             user_ext_wrenches_world: vec![[0.0; 6]; n_links],
@@ -287,6 +305,10 @@ pub struct ArticulationState {
     pub base_pose: Se3,
     /// Optional bilateral closed-loop kinematic constraints enforced via operational-space KKT.
     pub loop_constraints: Vec<LoopClosureConstraint>,
+    /// Optional spatial cable tendons routed across link waypoints.
+    pub tendons: Vec<TendonSpec>,
+    /// Optional Hill-type musculotendon units with activation dynamics.
+    pub muscles: Vec<HillMuscleSpec>,
     pub(super) ws: ArticulationWorkspace,
 }
 
@@ -303,6 +325,8 @@ impl ArticulationState {
             actuators: vec![JointActuator::default(); n_dof],
             base_pose: Se3::IDENTITY,
             loop_constraints: Vec::new(),
+            tendons: Vec::new(),
+            muscles: Vec::new(),
             ws,
         };
         state.refresh_kinematics();
@@ -444,8 +468,8 @@ impl ArticulationState {
         }
         self.refresh_kinematics();
         self.compute_contacts(colliders, bodies, dt);
-        self.compute_actuation_and_limits();
-        self.run_aba_forward_dynamics();
+        self.compute_actuation_and_limits(dt);
+        self.run_aba_forward_dynamics(dt);
         if !self.loop_constraints.is_empty() {
             kkt::solve_loop_kkt(self, dt);
         }
@@ -522,6 +546,16 @@ impl ArticulationState {
                     self.q[off + 1] = w_next[1];
                     self.q[off + 2] = w_next[2];
                 }
+                JointType::Planar { .. } | JointType::Free => {
+                    let n = j.joint_type.dof_count();
+                    bio_actuators::integrate_planar_or_free(
+                        j.joint_type,
+                        dt,
+                        &mut self.q[off..off + n],
+                        &mut self.qd[off..off + n],
+                        &self.ws.qdd[off..off + n],
+                    );
+                }
             }
         }
 
@@ -532,12 +566,12 @@ impl ArticulationState {
     fn compute_contacts(&mut self, colliders: &[Collider], bodies: &mut [RigidBody], dt: f64) {
         self.ws.contacts.clear();
         let n_links = self.skeleton.joints.len();
+        let mut wrenches_world = self.ws.user_ext_wrenches_world.clone();
+
         for i in 0..n_links {
-            let mut wrench_world = self.ws.user_ext_wrenches_world[i];
             let pose = self.ws.link_poses[i];
             let twist = self.ws.link_twists[i];
-
-            if let Some(link_col) = self.skeleton.joints[i].collider {
+            for link_col in self.skeleton.joints[i].all_colliders() {
                 let col_pose = pose.compose(&link_col.local_pose);
                 let (pts, count, radius) = hydroelastic::link_contact_spheres(&link_col, col_pose);
 
@@ -568,12 +602,10 @@ impl ArticulationState {
                             let total_f = add3(fn_vec, ft_vec);
                             let r = sub3(contact_pt, pose.trans);
                             let tau = add3(cross3(r, total_f), tors_tau);
-                            wrench_world[0] += tau[0];
-                            wrench_world[1] += tau[1];
-                            wrench_world[2] += tau[2];
-                            wrench_world[3] += total_f[0];
-                            wrench_world[4] += total_f[1];
-                            wrench_world[5] += total_f[2];
+                            for k in 0..3 {
+                                wrenches_world[i][k] += tau[k];
+                                wrenches_world[i][k + 3] += total_f[k];
+                            }
                             self.ws.contacts.push(ArticulationContactPatch {
                                 link_index: i,
                                 world_point: contact_pt,
@@ -618,12 +650,10 @@ impl ArticulationState {
                             let total_f = add3(fn_vec, ft_vec);
                             let r_l = sub3(contact_pt, pose.trans);
                             let tau_l = add3(cross3(r_l, total_f), tors_tau);
-                            wrench_world[0] += tau_l[0];
-                            wrench_world[1] += tau_l[1];
-                            wrench_world[2] += tau_l[2];
-                            wrench_world[3] += total_f[0];
-                            wrench_world[4] += total_f[1];
-                            wrench_world[5] += total_f[2];
+                            for k in 0..3 {
+                                wrenches_world[i][k] += tau_l[k];
+                                wrenches_world[i][k + 3] += total_f[k];
+                            }
 
                             if body.is_dynamic() {
                                 let imp = mul3(total_f, -dt);
@@ -653,17 +683,31 @@ impl ArticulationState {
                     }
                 }
             }
+        }
 
-            let inv_rot = pose.rot.inverse();
-            let t_local = inv_rot.rotate_vec([wrench_world[0], wrench_world[1], wrench_world[2]]);
-            let f_local = inv_rot.rotate_vec([wrench_world[3], wrench_world[4], wrench_world[5]]);
+        bio_actuators::accumulate_self_collisions(
+            &self.skeleton,
+            &self.config,
+            &self.ws.link_poses,
+            &self.ws.link_twists,
+            &mut wrenches_world,
+            &mut self.ws.contacts,
+        );
+        if !self.tendons.is_empty() || !self.muscles.is_empty() {
+            bio_actuators::apply_tendons_and_muscles(self, dt, &mut wrenches_world);
+        }
+
+        for (i, w_world) in wrenches_world.iter().enumerate() {
+            let inv_rot = self.ws.link_poses[i].rot.inverse();
+            let t_local = inv_rot.rotate_vec([w_world[0], w_world[1], w_world[2]]);
+            let f_local = inv_rot.rotate_vec([w_world[3], w_world[4], w_world[5]]);
             self.ws.ext_wrenches_link[i] = [
                 t_local[0], t_local[1], t_local[2], f_local[0], f_local[1], f_local[2],
             ];
         }
     }
 
-    fn compute_actuation_and_limits(&mut self) {
+    fn compute_actuation_and_limits(&mut self, dt: f64) {
         let n_links = self.skeleton.joints.len();
         for i in 0..n_links {
             let j = &self.skeleton.joints[i];
@@ -674,10 +718,15 @@ impl ArticulationState {
                 let act = self.actuators[idx];
                 let q = self.q[idx];
                 let qd = self.qd[idx];
-
-                let mut tau_cmd = act.kp * (act.target_q - q)
+                let q_eff = if act.implicit_pd { q + dt * qd } else { q };
+                let gear = if act.gear_ratio.is_finite() && act.gear_ratio.abs() > 1e-12 {
+                    act.gear_ratio
+                } else {
+                    1.0
+                };
+                let mut tau_cmd = act.kp * (act.target_q - q_eff)
                     + act.kd * (act.target_qd - qd)
-                    + act.feedforward_tau;
+                    + act.feedforward_tau * gear;
                 let cap = if act.max_effort > 0.0 {
                     act.max_effort
                 } else if let Some(lim) = j.limits
@@ -712,7 +761,7 @@ impl ArticulationState {
         }
     }
 
-    fn run_aba_forward_dynamics(&mut self) {
+    fn run_aba_forward_dynamics(&mut self, dt: f64) {
         let n_links = self.skeleton.joints.len();
         let g = self.config.gravity;
         let g_base = self.base_pose.rot.inverse().rotate_vec(g);
@@ -748,7 +797,8 @@ impl ArticulationState {
                 | JointType::Prismatic { .. } => {
                     let s = joint_subspace_1dof(j.joint_type);
                     let u_vec = mat6_vec(&ia_i, s);
-                    let d = dot6(s, u_vec).max(1e-9);
+                    let d_imp = bio_actuators::dof_implicit_diag(&self.actuators[off], dt);
+                    let d = (dot6(s, u_vec) + d_imp).max(1e-9);
                     let d_inv = 1.0 / d;
                     let u_rhs = self.ws.tau_total[off] - dot6(s, pa_i);
                     self.ws.u_cols[i][0] = u_vec;
@@ -770,48 +820,25 @@ impl ArticulationState {
                     (i_a, p_a)
                 }
                 JointType::Spherical => {
-                    let mut u_cols = [[0.0; 6]; 3];
-                    let mut d_mat = [[0.0; 3]; 3];
-                    let mut u_rhs = [0.0; 3];
-                    for k in 0..3 {
-                        for r in 0..6 {
-                            u_cols[k][r] = ia_i[r][k];
-                        }
-                        for c_k in 0..3 {
-                            d_mat[k][c_k] = ia_i[k][c_k];
-                        }
-                        d_mat[k][k] += 1e-9;
-                        u_rhs[k] = self.ws.tau_total[off + k] - pa_i[k];
-                    }
-                    let d_inv = invert_3x3(d_mat);
-                    self.ws.u_cols[i] = u_cols;
-                    self.ws.d_inv[i] = d_inv;
-                    self.ws.u_rhs[i] = u_rhs;
-
-                    let mut w_mat = [[0.0; 3]; 6];
-                    for r in 0..6 {
-                        for c_k in 0..3 {
-                            w_mat[r][c_k] = u_cols[0][r] * d_inv[0][c_k]
-                                + u_cols[1][r] * d_inv[1][c_k]
-                                + u_cols[2][r] * d_inv[2][c_k];
-                        }
-                    }
-                    let mut i_a = ia_i;
-                    for r in 0..6 {
-                        for col in 0..6 {
-                            i_a[r][col] -= w_mat[r][0] * u_cols[0][col]
-                                + w_mat[r][1] * u_cols[1][col]
-                                + w_mat[r][2] * u_cols[2][col];
-                        }
-                    }
-                    let ia_c = mat6_vec(&i_a, self.ws.c[i]);
-                    let mut p_a = add6(pa_i, ia_c);
-                    for r in 0..6 {
-                        p_a[r] += w_mat[r][0] * u_rhs[0]
-                            + w_mat[r][1] * u_rhs[1]
-                            + w_mat[r][2] * u_rhs[2];
-                    }
-                    (i_a, p_a)
+                    let s_cols = [
+                        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                    ];
+                    let d_imp = [0, 1, 2]
+                        .map(|k| bio_actuators::dof_implicit_diag(&self.actuators[off + k], dt));
+                    bio_actuators::aba_pass2_3dof(&mut self.ws, i, off, s_cols, d_imp)
+                }
+                JointType::Planar { normal } => {
+                    let s_cols = bio_actuators::planar_subspace(normal);
+                    let d_imp = [0, 1, 2]
+                        .map(|k| bio_actuators::dof_implicit_diag(&self.actuators[off + k], dt));
+                    bio_actuators::aba_pass2_3dof(&mut self.ws, i, off, s_cols, d_imp)
+                }
+                JointType::Free => {
+                    let d_imp = [0, 1, 2, 3, 4, 5]
+                        .map(|k| bio_actuators::dof_implicit_diag(&self.actuators[off + k], dt));
+                    bio_actuators::aba_pass2_free6(&mut self.ws, i, off, d_imp)
                 }
             };
 
@@ -863,6 +890,10 @@ impl ArticulationState {
                     }
                     a_out
                 }
+                JointType::Planar { normal } => {
+                    bio_actuators::aba_pass3_planar(&mut self.ws, i, off, normal, a_prime)
+                }
+                JointType::Free => bio_actuators::aba_pass3_free6(&mut self.ws, i, off, a_prime),
             };
             self.ws.a[i] = a_i;
 
@@ -888,71 +919,13 @@ pub(super) fn joint_subspace_1dof(jt: JointType) -> SpatialVec {
             let u = normalize_or(axis, [0.0, 0.0, 1.0]);
             [0.0, 0.0, 0.0, u[0], u[1], u[2]]
         }
-        JointType::Fixed | JointType::Spherical => [0.0; 6],
-    }
-}
-
-#[inline]
-fn joint_velocity_spatial(jt: JointType, qd: &[f64]) -> SpatialVec {
-    match jt {
-        JointType::Fixed => [0.0; 6],
-        JointType::Revolute { .. } | JointType::Continuous { .. } | JointType::Prismatic { .. } => {
-            scale6(joint_subspace_1dof(jt), qd.first().copied().unwrap_or(0.0))
+        JointType::Fixed | JointType::Spherical | JointType::Planar { .. } | JointType::Free => {
+            [0.0; 6]
         }
-        JointType::Spherical => [
-            qd.first().copied().unwrap_or(0.0),
-            qd.get(1).copied().unwrap_or(0.0),
-            qd.get(2).copied().unwrap_or(0.0),
-            0.0,
-            0.0,
-            0.0,
-        ],
     }
 }
 
-#[inline]
-pub(super) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-pub(super) fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-pub(super) fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-pub(super) fn len3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-#[inline]
-pub(super) fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
-    let l = len3(v);
-    if l > 1e-12 && l.is_finite() {
-        [v[0] / l, v[1] / l, v[2] / l]
-    } else {
-        fallback
-    }
-}
+use bio_actuators::{add3, cross3, dot3, joint_velocity_spatial, len3, mul3, normalize_or, sub3};
 
 #[inline]
 fn skew3(v: [f64; 3]) -> [[f64; 3]; 3] {
@@ -978,7 +951,7 @@ fn mat3_t_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 }
 
 #[inline]
-fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+pub(super) fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
     let c01 = m[1][2] * m[2][0] - m[1][0] * m[2][2];
     let c02 = m[1][0] * m[2][1] - m[1][1] * m[2][0];
@@ -1035,7 +1008,7 @@ pub(super) fn dot6(a: SpatialVec, b: SpatialVec) -> f64 {
 }
 
 #[inline]
-fn mat6_vec(m: &SpatialMat, v: SpatialVec) -> SpatialVec {
+pub(super) fn mat6_vec(m: &SpatialMat, v: SpatialVec) -> SpatialVec {
     let mut out = [0.0; 6];
     for r in 0..6 {
         out[r] = m[r][0] * v[0]
@@ -1069,6 +1042,7 @@ mod tests {
                 inertia: [[1e-4, 0.0, 0.0], [0.0, 1e-4, 0.0], [0.0, 0.0, 1e-4]],
             },
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel.add_joint(JointSpec {
@@ -1090,6 +1064,7 @@ mod tests {
                 friction: 0.5,
                 restitution: 0.1,
             }),
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel
@@ -1137,6 +1112,7 @@ mod tests {
             }),
             inertia: LinkInertia::from_box(1.5, [1.0, 0.1, 0.1], [0.5, 0.0, 0.0]),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
 
@@ -1213,6 +1189,7 @@ mod tests {
             }),
             inertia: LinkInertia::from_sphere(1.0, 0.2),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         let mut state = ArticulationState::new(
@@ -1328,6 +1305,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::from_box(1.0, [0.08, 1.0, 0.08], [0.0, 0.5, 0.0]),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         // Link 1: coupler hinged at crank tip (0,1,0), extends along +X to (1,1,0).
@@ -1341,6 +1319,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::from_box(1.0, [1.0, 0.08, 0.08], [0.5, 0.0, 0.0]),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         // Link 2: rocker hinged at ground pivot (1,0,0), extends along +Y to (1,1,0).
@@ -1354,6 +1333,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::from_box(1.0, [0.08, 1.0, 0.08], [0.0, 0.5, 0.0]),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
 
@@ -1384,6 +1364,208 @@ mod tests {
             state.q[0].abs() > 0.2 && (state.q[0] - state.q[2]).abs() < 0.02,
             "parallel 4-bar crank & rocker must swing together: q={:?}",
             state.q
+        );
+    }
+
+    #[test]
+    fn free_floating_base_and_planar_aba_obey_newton_euler_dynamics() {
+        let mut skel = Skeleton::new("free_and_planar");
+        skel.add_joint(JointSpec {
+            name: "base".into(),
+            joint_type: JointType::Free,
+            inertia: LinkInertia::from_sphere(2.0, 0.2),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut st = ArticulationState::new(skel, ArticulationConfig::default());
+        st.q[4] = 2.0;
+        st.qd[1] = 3.0; // spinning around Y while falling under gravity -9.81
+        st.refresh_kinematics();
+        let mut bodies = [];
+        let dt = 1.0 / 240.0;
+        for _ in 0..120 {
+            st.step(dt, &[], &mut bodies);
+        }
+        // After t = 0.5 s: y = 2.0 - 0.5 * 9.81 * 0.25 ~= 0.77375, wy ~= 3.0
+        let expected_y = 2.0 - 0.5 * 9.81 * 0.25;
+        assert!(
+            (st.link_poses()[0].trans[1] - expected_y).abs() < 0.03,
+            "free fall y mismatch: got {}, expected {}",
+            st.link_poses()[0].trans[1],
+            expected_y
+        );
+        assert!(
+            (st.qd[1] - 3.0).abs() < 1e-4,
+            "spin conservation failed: {}",
+            st.qd[1]
+        );
+
+        let mut pskel = Skeleton::new("planar_bot");
+        pskel
+            .add_joint(JointSpec {
+                name: "base".into(),
+                joint_type: JointType::Planar {
+                    normal: [0.0, 1.0, 0.0],
+                },
+                inertia: LinkInertia::from_box(1.5, [0.4, 0.2, 0.4], [0.0; 3]),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut pst = ArticulationState::new(pskel, ArticulationConfig::default());
+        pst.actuators[1].feedforward_tau = 3.0; // push along e1 in plane (a = 2 m/s^2)
+        for _ in 0..60 {
+            pst.step(1.0 / 60.0, &[], &mut bodies);
+        }
+        assert!(
+            pst.link_poses()[0].trans[1].abs() < 1e-12,
+            "planar joint must stay strictly in horizontal plane"
+        );
+        assert!(
+            pst.q[1] > 0.8 && pst.q[1] < 1.2,
+            "planar displacement mismatch: {}",
+            pst.q[1]
+        );
+    }
+
+    #[test]
+    fn implicit_pd_armature_tendon_hill_muscle_and_self_collision() {
+        let mut skel = Skeleton::new("bio_arm");
+        skel.add_joint(JointSpec {
+            name: "base".into(),
+            joint_type: JointType::Fixed,
+            inertia: LinkInertia::from_sphere(5.0, 0.1),
+            collider: Some(LinkCollider {
+                shape: LinkShape::Sphere { radius: 0.12 },
+                local_pose: Se3::IDENTITY,
+                friction: 0.5,
+                restitution: 0.1,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        skel.add_joint(JointSpec {
+            name: "hinge".into(),
+            parent: Some(0),
+            rest_local: Se3::from_translation([0.5, 0.0, 0.0]),
+            joint_type: JointType::Revolute {
+                axis: [0.0, 0.0, 1.0],
+            },
+            inertia: LinkInertia::from_box(1.0, [0.6, 0.08, 0.08], [0.3, 0.0, 0.0]),
+            ..Default::default()
+        })
+        .unwrap();
+        skel.add_joint(JointSpec {
+            name: "tip".into(),
+            parent: Some(1),
+            rest_local: Se3::from_translation([0.5, 0.0, 0.0]),
+            joint_type: JointType::Revolute {
+                axis: [0.0, 0.0, 1.0],
+            },
+            inertia: LinkInertia::from_sphere(0.5, 0.1),
+            collider: Some(LinkCollider {
+                shape: LinkShape::Sphere { radius: 0.12 },
+                local_pose: Se3::IDENTITY,
+                friction: 0.5,
+                restitution: 0.1,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Implicit PD stays unconditionally stable at extreme stiffness kp=1e5, dt=1/60!
+        let mut st = ArticulationState::new(
+            skel.clone(),
+            ArticulationConfig {
+                gravity: [0.0; 3],
+                ..Default::default()
+            },
+        );
+        st.actuators[0] = JointActuator {
+            kp: 1.0e5,
+            kd: 500.0,
+            target_q: 0.5,
+            armature: 0.05,
+            gear_ratio: 2.0,
+            implicit_pd: true,
+            ..Default::default()
+        };
+        let mut bodies = [];
+        for _ in 0..60 {
+            st.step(1.0 / 60.0, &[], &mut bodies);
+        }
+        assert!(
+            st.q[0].is_finite() && (st.q[0] - 0.5).abs() < 0.05,
+            "implicit PD failed: q={:?}",
+            st.q
+        );
+
+        // 2. Spatial cable tendon + Hill muscle flex the arm cleanly.
+        let mut bio = ArticulationState::new(
+            skel.clone(),
+            ArticulationConfig {
+                gravity: [0.0; 3],
+                ..Default::default()
+            },
+        );
+        bio.tendons.push(TendonSpec {
+            name: "bicep_cable".into(),
+            waypoints: vec![
+                TendonWaypoint {
+                    link_index: 0,
+                    local_pos: [0.0, 0.25, 0.0],
+                },
+                TendonWaypoint {
+                    link_index: 1,
+                    local_pos: [0.4, 0.05, 0.0],
+                },
+            ],
+            rest_length: 0.3,
+            stiffness: 150.0,
+            damping: 2.0,
+            tension: 10.0,
+        });
+        let mut muscle = HillMuscleSpec::new(
+            "forearm_flexor",
+            vec![
+                TendonWaypoint {
+                    link_index: 1,
+                    local_pos: [0.1, 0.15, 0.0],
+                },
+                TendonWaypoint {
+                    link_index: 2,
+                    local_pos: [0.1, 0.05, 0.0],
+                },
+            ],
+            0.55,
+            80.0,
+        );
+        muscle.excitation = 1.0;
+        bio.muscles.push(muscle);
+        for _ in 0..40 {
+            bio.step(1.0 / 120.0, &[], &mut bodies);
+        }
+        assert!(
+            bio.q[0] > 0.05 && bio.muscles[0].activation > 0.5,
+            "bio actuation failed: q={:?}, a={}",
+            bio.q,
+            bio.muscles[0].activation
+        );
+
+        // 3. Self-collision pushes non-adjacent tip away from base when folded into overlap.
+        let mut sc = ArticulationState::new(
+            skel,
+            ArticulationConfig {
+                gravity: [0.0; 3],
+                enable_self_collision: true,
+                ..Default::default()
+            },
+        );
+        sc.q = vec![std::f64::consts::PI - 0.1, 0.0]; // folds tip into overlap with base!
+        sc.refresh_kinematics();
+        sc.step(1.0 / 120.0, &[], &mut bodies);
+        assert!(
+            !sc.contacts().is_empty(),
+            "self-collision should detect non-adjacent base/tip overlap"
         );
     }
 }

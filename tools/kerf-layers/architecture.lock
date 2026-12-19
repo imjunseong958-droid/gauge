@@ -1061,13 +1061,15 @@ module crates/compute/kerf-scopes/src/lib.rs
 module crates/compute/kerf-sim/src/arena/geode.rs
 module crates/compute/kerf-sim/src/arena/mod.rs pub
 module crates/compute/kerf-sim/src/arena/sync.rs
+module crates/compute/kerf-sim/src/articulation/bio_actuators.rs
 module crates/compute/kerf-sim/src/articulation/hydroelastic.rs
 module crates/compute/kerf-sim/src/articulation/kkt.rs
-module crates/compute/kerf-sim/src/articulation/mod.rs pub lines=930
+module crates/compute/kerf-sim/src/articulation/mod.rs pub lines=908
 module crates/compute/kerf-sim/src/avoid.rs pub
 module crates/compute/kerf-sim/src/cache.rs pub lines=1191
 module crates/compute/kerf-sim/src/corot.rs
 module crates/compute/kerf-sim/src/coupling.rs pub
+module crates/compute/kerf-sim/src/diff_rollout.rs
 module crates/compute/kerf-sim/src/director.rs pub
 module crates/compute/kerf-sim/src/fluid/advect.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
@@ -1175,10 +1177,12 @@ module crates/core/kerf-interchange/src/exr.rs pub
 module crates/core/kerf-interchange/src/fcpxml.rs pub
 module crates/core/kerf-interchange/src/kvdb.rs pub
 module crates/core/kerf-interchange/src/lib.rs
+module crates/core/kerf-interchange/src/mjcf.rs
 module crates/core/kerf-interchange/src/otio.rs pub
 module crates/core/kerf-interchange/src/otio_json.rs pub
 module crates/core/kerf-interchange/src/urdf.rs pub
 module crates/core/kerf-interchange/src/usd.rs pub lines=2209
+module crates/core/kerf-interchange/src/usd_physics.rs
 module crates/core/kerf-lang/src/captions.rs
 module crates/core/kerf-lang/src/diff.rs
 module crates/core/kerf-lang/src/doc.rs lines=2381
@@ -1393,7 +1397,7 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2562
+module crates/engine/kerf-world/src/env.rs pub lines=2528
 module crates/engine/kerf-world/src/geo_graph.rs pub
 module crates/engine/kerf-world/src/inverse_design.rs pub
 module crates/engine/kerf-world/src/lib.rs

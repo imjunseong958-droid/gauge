@@ -127,10 +127,11 @@ impl LinkInertia {
 }
 
 /// Kinematic degree-of-freedom type for a joint in a [`Skeleton`].
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JointType {
     /// 0-DOF rigid attachment.
+    #[default]
     Fixed,
     /// 1-DOF hinge rotation about `axis` (with optional finite limits).
     Revolute { axis: [f64; 3] },
@@ -140,16 +141,29 @@ pub enum JointType {
     Prismatic { axis: [f64; 3] },
     /// 3-DOF ball-and-socket rotation in $SO(3)$ (exponential coordinates `[wx, wy, wz]`).
     Spherical,
+    /// 3-DOF planar motion in the plane orthogonal to `normal`: `[theta, tx, ty]` in the
+    /// right-handed basis `(n, e1, e2) = JointType::planar_basis(normal)`.
+    Planar { normal: [f64; 3] },
+    /// 6-DOF floating base in $SE(3)$: `[wx, wy, wz, px, py, pz]` (rotation `exp(w)`, translation `p`).
+    Free,
 }
 
 impl JointType {
+    /// Right-handed orthonormal basis `(normal, e1, e2)` for a [`Self::Planar`] joint.
+    #[inline]
+    pub fn planar_basis(normal: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let (e1, e2, n) = crate::bvh::orthonormal_basis_duff(normal);
+        (n, e1, e2)
+    }
+
     /// Number of generalized coordinates $n_i$ owned by this joint.
     #[inline]
     pub const fn dof_count(self) -> usize {
         match self {
             Self::Fixed => 0,
             Self::Revolute { .. } | Self::Continuous { .. } | Self::Prismatic { .. } => 1,
-            Self::Spherical => 3,
+            Self::Spherical | Self::Planar { .. } => 3,
+            Self::Free => 6,
         }
     }
 
@@ -158,31 +172,33 @@ impl JointType {
     pub fn unit_axis(self) -> Option<[f64; 3]> {
         let raw = match self {
             Self::Revolute { axis } | Self::Continuous { axis } | Self::Prismatic { axis } => axis,
-            Self::Fixed | Self::Spherical => return None,
+            Self::Fixed | Self::Spherical | Self::Planar { .. } | Self::Free => return None,
         };
         Some(normalize_or(raw, [0.0, 0.0, 1.0]))
     }
 
     /// Local joint motion transform $X_J(q_i) \in SE(3)$ for generalized coordinate slice `q_slice`.
     pub fn local_motion(self, q_slice: &[f64]) -> Se3 {
+        let q = |i: usize| q_slice.get(i).copied().unwrap_or(0.0);
         match self {
             Self::Fixed => Se3::IDENTITY,
             Self::Revolute { axis } | Self::Continuous { axis } => {
-                let angle = q_slice.first().copied().unwrap_or(0.0);
                 let u = normalize_or(axis, [0.0, 0.0, 1.0]);
-                Se3::new(Quat::from_axis_angle(u, angle), [0.0; 3])
+                Se3::new(Quat::from_axis_angle(u, q(0)), [0.0; 3])
             }
             Self::Prismatic { axis } => {
-                let dist = q_slice.first().copied().unwrap_or(0.0);
                 let u = normalize_or(axis, [0.0, 0.0, 1.0]);
-                Se3::from_translation([u[0] * dist, u[1] * dist, u[2] * dist])
+                Se3::from_translation(mul3(u, q(0)))
             }
-            Self::Spherical => {
-                let wx = q_slice.first().copied().unwrap_or(0.0);
-                let wy = q_slice.get(1).copied().unwrap_or(0.0);
-                let wz = q_slice.get(2).copied().unwrap_or(0.0);
-                Se3::new(Quat::exp([wx, wy, wz]), [0.0; 3])
+            Self::Spherical => Se3::new(Quat::exp([q(0), q(1), q(2)]), [0.0; 3]),
+            Self::Planar { normal } => {
+                let (n, e1, e2) = Self::planar_basis(normal);
+                Se3::new(
+                    Quat::from_axis_angle(n, q(0)),
+                    add3(mul3(e1, q(1)), mul3(e2, q(2))),
+                )
             }
+            Self::Free => Se3::new(Quat::exp([q(0), q(1), q(2)]), [q(3), q(4), q(5)]),
         }
     }
 }
@@ -222,7 +238,7 @@ impl Default for JointLimits {
 }
 
 /// One joint/link node in a unified [`Skeleton`] tree.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JointSpec {
     pub name: String,
     /// Parent joint index (`None` for root links). Must satisfy `parent < self_index`.
@@ -237,6 +253,19 @@ pub struct JointSpec {
     pub inertia: LinkInertia,
     #[serde(default)]
     pub collider: Option<LinkCollider>,
+    /// Additional compound link colliders (e.g. multi-`<collision>` URDF or multi-`<geom>` MJCF links).
+    #[serde(default)]
+    pub extra_colliders: Vec<LinkCollider>,
+}
+
+impl JointSpec {
+    /// Iterate over every collider attached to this link (`collider` followed by `extra_colliders`).
+    #[inline]
+    pub fn all_colliders(&self) -> impl Iterator<Item = LinkCollider> + '_ {
+        self.collider
+            .into_iter()
+            .chain(self.extra_colliders.iter().copied())
+    }
 }
 
 /// Unified $SE(3)$ kinematic & dynamic tree shared by KineFX/`UsdSkel` rigging and URDF/ABA robotics.
@@ -382,7 +411,10 @@ impl Skeleton {
                             }
                         }
                     }
-                    JointType::Fixed | JointType::Continuous { .. } => {}
+                    JointType::Fixed
+                    | JointType::Continuous { .. }
+                    | JointType::Planar { .. }
+                    | JointType::Free => {}
                 }
             }
             off += n;
@@ -704,6 +736,37 @@ impl Skeleton {
                     let delta = dot3(sub3(pts[k + 1], poses[child_idx].trans), axis_world);
                     q[off] += delta;
                 }
+                JointType::Planar { normal } => {
+                    let (n_loc, e1, e2) = JointType::planar_basis(normal);
+                    let parent_rot = joint.parent.map(|p| poses[p].rot).unwrap_or(Quat::IDENTITY);
+                    let base_rot = parent_rot * joint.rest_local.rot;
+                    let n_w = base_rot.rotate_vec(n_loc);
+                    let c_perp = sub3(cur_u, mul3(n_w, dot3(cur_u, n_w)));
+                    let d_perp = sub3(dst_u, mul3(n_w, dot3(dst_u, n_w)));
+                    if len3(c_perp) > 1e-8 && len3(d_perp) > 1e-8 {
+                        let (cu, du) = (normalize_or(c_perp, e1), normalize_or(d_perp, e1));
+                        q[off] += dot3(cross3(cu, du), n_w).atan2(dot3(cu, du).clamp(-1.0, 1.0));
+                    }
+                    let dp = base_rot
+                        .inverse()
+                        .rotate_vec(sub3(pts[k + 1], poses[child_idx].trans));
+                    q[off + 1] += dot3(dp, e1);
+                    q[off + 2] += dot3(dp, e2);
+                }
+                JointType::Free => {
+                    let parent_rot = joint.parent.map(|p| poses[p].rot).unwrap_or(Quat::IDENTITY);
+                    let base_rot = parent_rot * joint.rest_local.rot;
+                    let w = (base_rot.inverse() * (dq_world * poses[j_idx].rot))
+                        .normalized()
+                        .log();
+                    let dp = base_rot
+                        .inverse()
+                        .rotate_vec(sub3(pts[k + 1], poses[child_idx].trans));
+                    q[off..off + 3].copy_from_slice(&w);
+                    for a in 0..3 {
+                        q[off + 3 + a] += dp[a];
+                    }
+                }
                 JointType::Fixed => {}
             }
             self.clamp_q(q);
@@ -852,12 +915,30 @@ impl Skeleton {
                             cols.push((off, w_axis, [0.0; 3]));
                         }
                         JointType::Spherical => {
-                            // Local exponential coordinates perturb the joint frame along its 3
-                            // body axes rotated into world coordinates (exact to first order).
                             let basis = j_pose.rot.to_basis();
                             for (k, w_axis) in basis.into_iter().enumerate() {
-                                let lin = cross3(w_axis, r_vec);
-                                cols.push((off + k, lin, w_axis));
+                                cols.push((off + k, cross3(w_axis, r_vec), w_axis));
+                            }
+                        }
+                        JointType::Planar { normal } => {
+                            let (n_loc, e1, e2) = JointType::planar_basis(normal);
+                            let base_rot = j.parent.map(|p| poses[p].rot).unwrap_or(Quat::IDENTITY)
+                                * j.rest_local.rot;
+                            let w_n = base_rot.rotate_vec(n_loc);
+                            cols.push((off, cross3(w_n, r_vec), w_n));
+                            cols.push((off + 1, base_rot.rotate_vec(e1), [0.0; 3]));
+                            cols.push((off + 2, base_rot.rotate_vec(e2), [0.0; 3]));
+                        }
+                        JointType::Free => {
+                            let rot_basis = j_pose.rot.to_basis();
+                            let base_rot = j.parent.map(|p| poses[p].rot).unwrap_or(Quat::IDENTITY)
+                                * j.rest_local.rot;
+                            let tr_basis = base_rot.to_basis();
+                            for (k, w_axis) in rot_basis.into_iter().enumerate() {
+                                cols.push((off + k, cross3(w_axis, r_vec), w_axis));
+                            }
+                            for (k, t_axis) in tr_basis.into_iter().enumerate() {
+                                cols.push((off + 3 + k, t_axis, [0.0; 3]));
                             }
                         }
                     }
@@ -991,6 +1072,24 @@ pub fn retarget_pose(
                 let dst_local_t = dst_rest[di].rot.inverse().rotate_vec(world_t);
                 dst_q[d_off] = dot3(dst_local_t, u) * translation_scale;
             }
+            JointType::Planar { normal } => {
+                let (n_loc, e1, e2) = JointType::planar_basis(normal);
+                let w = r_dst_motion.log();
+                let world_t = src_rest[si].rot.rotate_vec(x_src_motion.trans);
+                let dst_local_t = dst_rest[di].rot.inverse().rotate_vec(world_t);
+                dst_q[d_off] = dot3(w, n_loc);
+                dst_q[d_off + 1] = dot3(dst_local_t, e1) * translation_scale;
+                dst_q[d_off + 2] = dot3(dst_local_t, e2) * translation_scale;
+            }
+            JointType::Free => {
+                let w = r_dst_motion.log();
+                let world_t = src_rest[si].rot.rotate_vec(x_src_motion.trans);
+                let dst_local_t = dst_rest[di].rot.inverse().rotate_vec(world_t);
+                dst_q[d_off..d_off + 3].copy_from_slice(&w);
+                for a in 0..3 {
+                    dst_q[d_off + 3 + a] = dst_local_t[a] * translation_scale;
+                }
+            }
         }
     }
 
@@ -998,45 +1097,13 @@ pub fn retarget_pose(
     Ok(dst_q)
 }
 
-/// Solve symmetric positive-definite linear system $A x = b$ ($n \times n$, row-major) via
-/// Cholesky factorization $A = L L^\top$. Returns `None` if not numerically SPD.
-fn solve_spd_cholesky(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut l = vec![0.0f64; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if !sum.is_finite() || sum <= 1e-18 {
-                    return None;
-                }
-                l[i * n + j] = sum.sqrt();
-            } else {
-                l[i * n + j] = sum / l[j * n + j];
-            }
-        }
-    }
-    // Forward substitution L y = b
-    let mut y = vec![0.0f64; n];
-    for i in 0..n {
-        let mut sum = b[i];
-        for k in 0..i {
-            sum -= l[i * n + k] * y[k];
-        }
-        y[i] = sum / l[i * n + i];
-    }
-    // Backward substitution L^T x = y
-    let mut x = vec![0.0f64; n];
-    for i in (0..n).rev() {
-        let mut sum = y[i];
-        for k in (i + 1)..n {
-            sum -= l[k * n + i] * x[k];
-        }
-        x[i] = sum / l[i * n + i];
-    }
-    x.iter().all(|v| v.is_finite()).then_some(x)
+use crate::bvh::{
+    add3, cross3, dist3, dot3, len3, mul3, point_segment_dist, solve_spd_cholesky, sub3, try_unit3,
+};
+
+#[inline]
+fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    try_unit3(v).unwrap_or(fallback)
 }
 
 /// Shortest-arc unit quaternion rotating unit vector `a` onto unit vector `b`.
@@ -1046,75 +1113,18 @@ fn quat_between_unit_vecs(a: [f64; 3], b: [f64; 3]) -> Quat {
         return Quat::IDENTITY;
     }
     if c < -1.0 + 1e-12 {
-        // 180-degree turn about any orthogonal axis.
-        let ortho = if a[0].abs() < 0.9 {
-            cross3(a, [1.0, 0.0, 0.0])
-        } else {
-            cross3(a, [0.0, 1.0, 0.0])
-        };
+        let ortho = cross3(
+            a,
+            if a[0].abs() < 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            },
+        );
         return Quat::from_axis_angle(ortho, std::f64::consts::PI);
     }
     let v = cross3(a, b);
     Quat::new(1.0 + c, v[0], v[1], v[2]).normalized()
-}
-
-fn point_segment_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> f64 {
-    let ab = sub3(b, a);
-    let ab2 = dot3(ab, ab);
-    if ab2 <= 1e-15 {
-        return dist3(p, a);
-    }
-    let t = (dot3(sub3(p, a), ab) / ab2).clamp(0.0, 1.0);
-    dist3(p, add3(a, mul3(ab, t)))
-}
-
-#[inline]
-fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-#[inline]
-fn mul3(a: [f64; 3], s: f64) -> [f64; 3] {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-#[inline]
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-#[inline]
-fn len3(a: [f64; 3]) -> f64 {
-    dot3(a, a).sqrt()
-}
-
-#[inline]
-fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    len3(sub3(a, b))
-}
-
-#[inline]
-fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
-    let l = len3(v);
-    if l > 1e-12 && l.is_finite() {
-        [v[0] / l, v[1] / l, v[2] / l]
-    } else {
-        fallback
-    }
 }
 
 #[cfg(test)]
@@ -1139,6 +1149,7 @@ mod tests {
             }),
             inertia: LinkInertia::from_box(1.0, [1.0, 0.1, 0.1], [0.5, 0.0, 0.0]),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel.add_joint(JointSpec {
@@ -1155,6 +1166,7 @@ mod tests {
             }),
             inertia: LinkInertia::from_box(0.8, [1.0, 0.1, 0.1], [0.5, 0.0, 0.0]),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel.add_joint(JointSpec {
@@ -1171,6 +1183,7 @@ mod tests {
             }),
             inertia: LinkInertia::from_box(0.4, [0.5, 0.08, 0.08], [0.25, 0.0, 0.0]),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel.add_joint(JointSpec {
@@ -1181,6 +1194,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::from_sphere(0.05, 0.03),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel
@@ -1234,6 +1248,7 @@ mod tests {
                 limits: None,
                 inertia: LinkInertia::default(),
                 collider: None,
+                extra_colliders: Vec::new(),
             })
             .unwrap();
         }
@@ -1258,6 +1273,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::default(),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel.add_joint(JointSpec {
@@ -1270,6 +1286,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::default(),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
 
@@ -1304,6 +1321,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::default(),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
 
@@ -1319,6 +1337,7 @@ mod tests {
             limits: None,
             inertia: LinkInertia::default(),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
 
@@ -1334,5 +1353,71 @@ mod tests {
         )
         .unwrap();
         assert!((q_dst[0] - 0.75).abs() < 1e-9, "got {}", q_dst[0]);
+    }
+
+    #[test]
+    fn free_and_planar_joints_fk_ik_and_retarget() {
+        let mut skel = Skeleton::new("floating_bot");
+        skel.add_joint(JointSpec {
+            name: "base".into(),
+            joint_type: JointType::Free,
+            ..Default::default()
+        })
+        .unwrap();
+        skel.add_joint(JointSpec {
+            name: "carriage".into(),
+            parent: Some(0),
+            rest_local: Se3::from_translation([0.0, 0.5, 0.0]),
+            joint_type: JointType::Planar {
+                normal: [0.0, 1.0, 0.0],
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(skel.dof_count(), 9);
+        let target_pose = Se3::new(
+            Quat::from_axis_angle([0.0, 1.0, 0.0], 0.4),
+            [1.2, 0.8, -0.5],
+        );
+        let mut q = skel.zero_q();
+        let rep = skel
+            .solve_ik_dls(
+                &[IkTarget {
+                    joint: 1,
+                    target_pose,
+                    position_weight: 1.0,
+                    rotation_weight: 1.0,
+                }],
+                &mut q,
+                40,
+                0.05,
+                1e-5,
+            )
+            .unwrap();
+        assert!(
+            rep.converged,
+            "DLS IK should converge on Free+Planar: {rep:?}"
+        );
+        let poses = skel.forward_kinematics(&q);
+        assert!(dist3(poses[1].trans, target_pose.trans) < 1e-4);
+        let ret = retarget_pose(
+            &skel,
+            &q,
+            &skel,
+            &[
+                RetargetPair {
+                    source_joint: "base".into(),
+                    target_joint: "base".into(),
+                },
+                RetargetPair {
+                    source_joint: "carriage".into(),
+                    target_joint: "carriage".into(),
+                },
+            ],
+            1.0,
+        )
+        .unwrap();
+        let ret_poses = skel.forward_kinematics(&ret);
+        assert!(dist3(ret_poses[1].trans, poses[1].trans) < 1e-6);
     }
 }

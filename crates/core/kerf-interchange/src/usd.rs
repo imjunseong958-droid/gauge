@@ -21,6 +21,10 @@ use std::fmt::Write as _;
 
 use kerf_geom::geo::{AttrColumn, AttrValue, GeoTable, PrimKind};
 
+pub use crate::usd_physics::{
+    read_usd_physics_stage, skeleton_to_usd_physics, usd_physics_to_skeleton,
+    write_usd_physics_stage, UsdPhysicsBody, UsdPhysicsJoint, UsdPhysicsJointKind, UsdPhysicsScene,
+};
 use crate::{InterchangeCode, InterchangeError};
 
 /// Stage vertical axis (`upAxis` metadata).
@@ -361,6 +365,7 @@ impl UsdSkeleton {
                 limits: None,
                 inertia: kerf_geom::skel::LinkInertia::default(),
                 collider: None,
+                extra_colliders: Vec::new(),
             });
             path_to_idx.insert(joint_path.clone(), i);
         }
@@ -2465,6 +2470,7 @@ mod skel_tests {
             limits: None,
             inertia: LinkInertia::default(),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         skel.add_joint(JointSpec {
@@ -2477,6 +2483,7 @@ mod skel_tests {
             limits: None,
             inertia: LinkInertia::default(),
             collider: None,
+            extra_colliders: Vec::new(),
         })
         .unwrap();
 

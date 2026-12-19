@@ -9,10 +9,17 @@
 pub mod exr;
 pub mod fcpxml;
 pub mod kvdb;
+mod mjcf;
 pub mod otio;
 pub mod otio_json;
 pub mod urdf;
 pub mod usd;
+mod usd_physics;
+
+pub use mjcf::{
+    read_mjcf, read_mjcf_file, MjcfActuator, MjcfActuatorKind, MjcfModel, MjcfPlane,
+    MjcfSpatialTendon,
+};
 
 use kerf_model::Project;
 use serde::{Deserialize, Serialize};

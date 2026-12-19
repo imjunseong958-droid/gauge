@@ -1104,6 +1104,7 @@ mod tests {
                 friction: 0.8,
                 restitution: 0.1,
             }),
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         let mut art = ArticulationState::new(
@@ -1377,6 +1378,7 @@ mod tests {
                 friction: 0.3,
                 restitution: 0.0,
             }),
+            extra_colliders: Vec::new(),
         })
         .unwrap();
         let art = ArticulationState::new(skel, ArticulationConfig::default());
@@ -1455,6 +1457,7 @@ mod tests {
                     friction: 0.4,
                     restitution: 0.0,
                 }),
+                extra_colliders: Vec::new(),
             })
             .unwrap();
             let art = ArticulationState::new(skel, ArticulationConfig::default());

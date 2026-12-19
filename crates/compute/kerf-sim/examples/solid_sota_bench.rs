@@ -188,6 +188,7 @@ fn bench_a3_kkt_and_hydroelastic() {
         limits: None,
         inertia: LinkInertia::from_box(1.0, [0.08, 1.0, 0.08], [0.0, 0.5, 0.0]),
         collider: None,
+        extra_colliders: Vec::new(),
     })
     .unwrap();
     skel.add_joint(JointSpec {
@@ -200,6 +201,7 @@ fn bench_a3_kkt_and_hydroelastic() {
         limits: None,
         inertia: LinkInertia::from_box(1.0, [1.0, 0.08, 0.08], [0.5, 0.0, 0.0]),
         collider: None,
+        extra_colliders: Vec::new(),
     })
     .unwrap();
     skel.add_joint(JointSpec {
@@ -212,6 +214,7 @@ fn bench_a3_kkt_and_hydroelastic() {
         limits: None,
         inertia: LinkInertia::from_box(1.0, [0.08, 1.0, 0.08], [0.0, 0.5, 0.0]),
         collider: None,
+        extra_colliders: Vec::new(),
     })
     .unwrap();
 

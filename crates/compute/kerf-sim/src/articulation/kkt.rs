@@ -264,6 +264,7 @@ fn run_aba_unit_probe(
     }
 
     // Pass 2 (leaves -> root): bias recursion only (no 6x6 inertia transforms!).
+    let mut u_rhs6_buf = vec![[0.0; 6]; n_links];
     for i in (0..n_links).rev() {
         let j = &state.skeleton.joints[i];
         let pa_i = pa_buf[i];
@@ -283,8 +284,18 @@ fn run_aba_unit_probe(
                 }
                 out
             }
-            JointType::Spherical => {
-                let u_rhs = [-pa_i[0], -pa_i[1], -pa_i[2]];
+            JointType::Spherical | JointType::Planar { .. } => {
+                let u_rhs = match j.joint_type {
+                    JointType::Planar { normal } => {
+                        let s_cols = super::bio_actuators::planar_subspace(normal);
+                        [
+                            -dot6(s_cols[0], pa_i),
+                            -dot6(s_cols[1], pa_i),
+                            -dot6(s_cols[2], pa_i),
+                        ]
+                    }
+                    _ => [-pa_i[0], -pa_i[1], -pa_i[2]],
+                };
                 u_rhs_buf[i] = u_rhs;
                 let d_inv_u = mat3_vec(state.ws.d_inv[i], u_rhs);
                 let u_cols = state.ws.u_cols[i];
@@ -295,6 +306,13 @@ fn run_aba_unit_probe(
                         + u_cols[2][r] * d_inv_u[2];
                 }
                 out
+            }
+            JointType::Free => {
+                let u_rhs = [-pa_i[0], -pa_i[1], -pa_i[2], -pa_i[3], -pa_i[4], -pa_i[5]];
+                u_rhs6_buf[i] = u_rhs;
+                let d_inv_u = super::mat6_vec(&state.ws.d_inv6[i], u_rhs);
+                let ia_du = super::mat6_vec(&state.ws.ia[i], d_inv_u);
+                add6(pa_i, ia_du)
             }
         };
         if let Some(parent) = j.parent {
@@ -333,6 +351,36 @@ fn run_aba_unit_probe(
                 let dqdd = mat3_vec(state.ws.d_inv[i], rhs);
                 let mut a_out = a_prime;
                 for k in 0..3 {
+                    let val = if dqdd[k].is_finite() { dqdd[k] } else { 0.0 };
+                    dqdd_out[off + k] = val;
+                    a_out[k] += val;
+                }
+                a_out
+            }
+            JointType::Planar { normal } => {
+                let s_cols = super::bio_actuators::planar_subspace(normal);
+                let mut rhs = [0.0; 3];
+                for k in 0..3 {
+                    rhs[k] = u_rhs_buf[i][k] - dot6(state.ws.u_cols[i][k], a_prime);
+                }
+                let dqdd = mat3_vec(state.ws.d_inv[i], rhs);
+                let mut a_out = a_prime;
+                for k in 0..3 {
+                    let val = if dqdd[k].is_finite() { dqdd[k] } else { 0.0 };
+                    dqdd_out[off + k] = val;
+                    a_out = add6(a_out, scale6(s_cols[k], val));
+                }
+                a_out
+            }
+            JointType::Free => {
+                let ia_ap = super::mat6_vec(&state.ws.ia[i], a_prime);
+                let mut rhs = [0.0; 6];
+                for k in 0..6 {
+                    rhs[k] = u_rhs6_buf[i][k] - ia_ap[k];
+                }
+                let dqdd = super::mat6_vec(&state.ws.d_inv6[i], rhs);
+                let mut a_out = a_prime;
+                for k in 0..6 {
                     let val = if dqdd[k].is_finite() { dqdd[k] } else { 0.0 };
                     dqdd_out[off + k] = val;
                     a_out[k] += val;

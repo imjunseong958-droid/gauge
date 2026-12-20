@@ -86,7 +86,7 @@ pub(crate) fn agent_worker(
         );
         shared.agent.begin_turn();
         // The turn in its conversation: the person's request first, and the
-        // open proposals, to find the one this turn stages.
+        // proposals there are, to find the one this turn makes.
         let mut kept = request
             .turn
             .as_ref()
@@ -94,7 +94,7 @@ pub(crate) fn agent_worker(
                 let client = RuntimeClient::new(&directory).ok()?;
                 let before = client
                     .get_state()
-                    .map(|state| conversations::open_proposals(&state))
+                    .map(|state| conversations::known_proposals(&state))
                     .unwrap_or_default();
                 match conversations::Turn::begin(&store, conversation.as_deref(), prompt, *at, &tx)
                 {
@@ -220,7 +220,7 @@ pub(crate) fn agent_worker(
             let proposal = client
                 .get_state()
                 .ok()
-                .and_then(|state| conversations::staged_proposal(&before, &state));
+                .and_then(|state| conversations::made_proposal(&before, &state.proposals));
             if let Err(err) = turn.finish(&store, outcome, proposal, provider_session, &tx) {
                 error(&tx, format!("Kerf's reply was not kept: {err}"));
             }

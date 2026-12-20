@@ -8,7 +8,7 @@
 //! sidebar, opens one, archives it or deletes it; an agent turn names the
 //! conversation it belongs to, or starts a new one with its first words as the
 //! title. Nothing here touches the document: a turn's edits are proposals
-//! kerfd keeps, and an item only names the proposal its turn staged.
+//! kerfd keeps, and an item only names the proposal its turn made.
 
 use crate::emit;
 use crate::event::{ConversationSummary, ErrorEvent, Event};
@@ -84,7 +84,7 @@ pub(crate) struct Item {
     pub error: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
-    /// The proposal the turn staged.
+    /// The proposal the turn made: staged, or accepted at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<String>,
     /// The makings Kerf asked the person to run, each a card with Make.
@@ -670,7 +670,7 @@ impl Turn {
         self.stopped = true;
     }
 
-    /// Write Kerf's answer, or the failure, with the proposal the turn staged.
+    /// Write Kerf's answer, or the failure, with the proposal the turn made.
     pub(crate) fn finish(
         mut self,
         store: &Store,
@@ -743,29 +743,37 @@ impl Turn {
     }
 }
 
-/// The ids of the open proposals in `state`, before a turn runs.
-pub(crate) fn open_proposals(
+/// The ids of the proposals in `state`, open or settled, before a turn runs.
+pub(crate) fn known_proposals(
     state: &kerf_runtime::StateSnapshot,
 ) -> std::collections::HashSet<String> {
     state
         .proposals
         .iter()
-        .filter(|entry| entry.is_pending())
         .map(|entry| entry.proposal_id.clone())
         .collect()
 }
 
-/// The proposal a turn staged: the newest open one that was not open
-/// before it (a revise opens a new id too).
-pub(crate) fn staged_proposal(
+/// The proposal a turn made: the newest open one that was not there before
+/// it (a revise opens a new id too), else the last it had accepted at once
+/// (`apply`, where the person lets an agent's edits be accepted), so that
+/// the conversation shows what it changed either way.
+pub(crate) fn made_proposal(
     before: &std::collections::HashSet<String>,
-    after: &kerf_runtime::StateSnapshot,
+    after: &[kerf_runtime::ProposalEntry],
 ) -> Option<String> {
-    after
-        .proposals
-        .iter()
-        .filter(|entry| entry.is_pending())
-        .find(|entry| !before.contains(&entry.proposal_id))
+    let new = || {
+        after
+            .iter()
+            .filter(|entry| !before.contains(&entry.proposal_id))
+    };
+    new()
+        .find(|entry| entry.is_pending())
+        .or_else(|| {
+            new()
+                .filter(|entry| entry.applied_revision.is_some())
+                .max_by_key(|entry| entry.applied_revision)
+        })
         .map(|entry| entry.proposal_id.clone())
 }
 
@@ -787,5 +795,33 @@ mod tests {
         let serialized = serde_json::to_value(&parsed).expect("serialize");
         assert_eq!(serialized["providerSession"], "codex:thread-123");
         assert!(serialized.get("claudeSession").is_none());
+    }
+
+    #[test]
+    fn a_turn_names_the_proposal_it_staged_or_else_the_last_it_accepted() {
+        use kerf_runtime::{ProposalEntry, ProposalStatus};
+        let entry = |id: &str, status, applied| ProposalEntry {
+            proposal_id: id.to_owned(),
+            status,
+            applied_revision: applied,
+            ..ProposalEntry::default()
+        };
+        let before: std::collections::HashSet<String> =
+            ["old-open".to_owned(), "old-accepted".to_owned()].into();
+        let old = [
+            entry("old-open", ProposalStatus::Pending, None),
+            entry("old-accepted", ProposalStatus::Accepted, Some(3)),
+        ];
+        // A turn that made none names none, whatever was there before it.
+        assert_eq!(made_proposal(&before, &old), None);
+        // What it accepted at once is named: the last of them.
+        let mut after = old.to_vec();
+        after.push(entry("applied-1", ProposalStatus::Accepted, Some(4)));
+        after.push(entry("applied-2", ProposalStatus::Accepted, Some(5)));
+        after.push(entry("rejected", ProposalStatus::Rejected, None));
+        assert_eq!(made_proposal(&before, &after).as_deref(), Some("applied-2"));
+        // One left open for the person is named before those.
+        after.push(entry("staged", ProposalStatus::Pending, None));
+        assert_eq!(made_proposal(&before, &after).as_deref(), Some("staged"));
     }
 }

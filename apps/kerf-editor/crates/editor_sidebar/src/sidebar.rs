@@ -39,10 +39,10 @@ pub use ages::{ago, day_words, local_day, parse_time, relative_time, relative_ti
 pub use app_menu::{app_menu_items, app_rows, AppDoes, AppMenuInput, AppRow, ChooseKeymap};
 pub use conversation_files::{conversation_summary, folder_conversations, CONVERSATIONS};
 pub use entries::{
-    folder_entries, menu_step, other_folder_entries, recent_folders, reveal_words, row_entries,
-    Entry, MenuEntry,
+    chat_entries, folder_entries, menu_step, other_folder_entries, recent_folders, reveal_words,
+    row_entries, Entry, MenuEntry,
 };
-pub use folders::forget_folder;
+pub use folders::{chat_named, forget_folder};
 pub use keys::{
     bind_keys, key_bindings, DeleteRow, FocusNext, FocusPrevious, Fold, MenuChoose, MenuClose,
     MenuDown, MenuUp, OpenMenu, RenameRow, Unfold, CONTEXT, FOLDER, FOLDER_KEYS, ITEM, MENU, ROW,
@@ -77,9 +77,9 @@ pub enum SidebarEvent {
     Done,
     /// One of its menus opened: the window puts its own away.
     MenuOpened,
-    /// A conversation was chosen, or New conversation: the window puts the
-    /// sheet away and gives the composer the keys, so what is typed next is
-    /// the request.
+    /// A conversation was chosen, or a new one in a folder: the window puts
+    /// the sheet away and gives the composer the keys, so what is typed
+    /// next is the request.
     Chosen,
     /// Another folder's conversation `id` (None: a new one) was chosen: the
     /// window has it opened in `folder`'s window once `OpenRecent`,
@@ -88,6 +88,15 @@ pub enum SidebarEvent {
     OpenConversationIn {
         folder: PathBuf,
         id: Option<String>,
+    },
+    /// New: a chat of its own, in a place of its own, which the window
+    /// opens in its own place.
+    NewChat,
+    /// Delete the chat titled `title` whose folder is `folder` (one this
+    /// window is not on), with that folder, once the person has said so.
+    DeleteChat {
+        folder: PathBuf,
+        title: String,
     },
 }
 
@@ -102,6 +111,14 @@ pub enum SidebarMenu {
     Folder,
     /// Another folder's, by its path.
     Other(PathBuf),
+    /// Another chat's: its folder, its conversation's id and title, and
+    /// whether it still waits for a folder of its own.
+    Chat {
+        folder: PathBuf,
+        id: String,
+        title: String,
+        waits: bool,
+    },
 }
 
 pub struct SidebarView {
@@ -143,6 +160,16 @@ pub struct SidebarView {
     /// The other folders' conversations as read when the sheet last came
     /// over the window (None while they are being read, away from it).
     read: HashMap<PathBuf, Option<Vec<ConversationSummary>>>,
+    /// The chats that have a place of their own (`editor_state::folders`),
+    /// but for the one this window is on, as found when the sheet last
+    /// came over the window; every chat's folder, however written, so that
+    /// none is listed as a folder too; whether the open project is a chat,
+    /// and one that still waits for its folder; and the project they were
+    /// found for.
+    chats: Vec<editor_state::folders::Chat>,
+    chat_folders: HashSet<PathBuf>,
+    open_chat: Option<bool>,
+    read_for: Option<PathBuf>,
     /// How far east of UTC the person is, in seconds: the days the list
     /// names are theirs.
     zone_offset: i64,
@@ -189,8 +216,13 @@ impl SidebarView {
             // there reaches the window under it.
             menus::letters_in_menu(menu_focus.clone(), cx),
             // The light over a working title follows Kerf's work.
-            cx.observe(&session, |this, _, cx| {
+            // And the chats are found again once the project is another
+            // folder (a chat given its own).
+            cx.observe(&session, |this, session, cx| {
                 this.follow_shimmer(cx);
+                if this.shown && session.read(cx).project != this.read_for {
+                    this.read_folders(cx);
+                }
                 cx.notify();
             }),
             cx.subscribe(&session, |this, _, change: &Change, cx| {
@@ -276,6 +308,10 @@ impl SidebarView {
             show_all: false,
             tab: None,
             read: HashMap::new(),
+            chats: Vec::new(),
+            chat_folders: HashSet::new(),
+            open_chat: None,
+            read_for: None,
             zone_offset: 0,
             seen: HashSet::new(),
             listed: false,
@@ -308,6 +344,13 @@ impl SidebarView {
             self.follow_shimmer(cx);
             cx.notify();
         }
+    }
+
+    /// Finds the chats and reads the other folders' conversations again:
+    /// one of them was taken away.
+    pub fn read_again(&mut self, cx: &mut Context<Self>) {
+        self.read_folders(cx);
+        cx.notify();
     }
 
     /// How far east of UTC the person is, in seconds, as the window finds
@@ -396,9 +439,9 @@ impl SidebarView {
             .relative()
             .child(ui::tip_zone(
                 "new-conversation-tip",
-                Some(ui::Tip::new("New conversation")),
+                Some(ui::Tip::new("New chat")),
             ))
-            .on_click(cx.listener(|this, _, _, cx| this.new_conversation(cx)));
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewChat)));
         div().flex_none().w_full().flex().justify_center().child(
             div()
                 .w_full()

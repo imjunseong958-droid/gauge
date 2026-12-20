@@ -121,8 +121,9 @@ fn default_videos() -> PathBuf {
 }
 
 /// Where new projects go: beside the last one opened, else a Kerf folder
-/// among the person's videos.
-pub(super) fn default_location(prefs: &Prefs) -> PathBuf {
+/// among the person's videos. A chat's folder goes there too, once it has
+/// made something.
+pub fn default_location(prefs: &Prefs) -> PathBuf {
     if let Some(folder) = prefs
         .recent
         .iter()

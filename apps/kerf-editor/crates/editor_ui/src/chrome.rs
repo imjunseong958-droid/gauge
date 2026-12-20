@@ -78,13 +78,33 @@ pub fn drag_window(window: &Window) {
     let _ = window;
 }
 
+/// Whether [`trash`] has a Trash to move things to here.
+pub const HAS_TRASH: bool = cfg!(target_os = "macos");
+
+/// Moves the file or folder at `path` to the system's Trash, from where it
+/// can be put back. Where the editor does not reach one (anywhere but
+/// macOS, so far) it is refused and `path` stays as it is: nothing is ever
+/// removed for good in its place.
+pub fn trash(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return macos::trash(path);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "there is no Trash to move it to here",
+        ))
+    }
+}
+
 /// AppKit, through its safe bindings.
 #[cfg(target_os = "macos")]
 pub mod macos {
     use objc2::rc::Retained;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSView, NSWindow};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use std::path::Path;
@@ -129,6 +149,15 @@ pub mod macos {
         if let Some(ns_window) = ns_window(window) {
             ns_window.performWindowDragWithEvent(&event);
         }
+    }
+
+    /// Moves `path` to the Trash of the volume it is on, as the Finder
+    /// does: it can be put back from there.
+    pub fn trash(path: &Path) -> std::io::Result<()> {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|error| std::io::Error::other(error.localizedDescription().to_string()))
     }
 
     /// The window server's number for `window`'s NSWindow (what

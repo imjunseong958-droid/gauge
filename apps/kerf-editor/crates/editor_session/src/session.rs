@@ -1144,10 +1144,13 @@ impl Session {
         self.state.snapshot.revision
     }
 
-    /// The project's name: its document's, else its folder's.
+    /// The project's name: its document's, else its folder's (as for one
+    /// nobody named).
     pub fn project_name(&self) -> String {
+        // A chat's project is called Untitled as it starts and is not
+        // named again: it is known by the folder it is given.
         let name = &self.state.snapshot.timeline.name;
-        if !name.trim().is_empty() {
+        if !name.trim().is_empty() && name != editor_state::folders::UNTITLED {
             return name.clone();
         }
         self.project
@@ -1411,6 +1414,69 @@ impl Session {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
             self.activity.push("import", &format!("Importing {name}"));
+        }
+    }
+
+    /// Whether the project holds anything made: an edit taken, a proposal
+    /// staged, or a file Kerf made for the person in the conversation open.
+    /// A project just started, and one only talked in, holds none.
+    pub fn made_work(&self) -> bool {
+        let snapshot = &self.state.snapshot;
+        let files = self
+            .state
+            .open_conversation
+            .as_ref()
+            .is_some_and(|open| open.items.iter().any(|turn| !turn.files.is_empty()));
+        snapshot.revision > 0 || !snapshot.proposals.is_empty() || files
+    }
+
+    /// Whether nothing is under way that the project's folder could not be
+    /// moved under: kerfd is reached, Kerf is not working, nothing plays,
+    /// and no render waits or runs.
+    pub fn at_rest(&self) -> bool {
+        use editor_state::model::RenderStatus;
+        let rendering =
+            self.state.renders.iter().any(|render| {
+                matches!(render.status, RenderStatus::Queued | RenderStatus::Running)
+            });
+        self.bridge.is_some()
+            && self.state.connection == editor_state::store::Connection::Connected
+            && !self.state.work.busy()
+            && !self.state.playing
+            && self.reel.is_none()
+            && !rendering
+    }
+
+    /// Lets go of the project's folder, as closing the window does: the
+    /// bridge closes, and what was drawn stays as it is until the session
+    /// goes on somewhere ([`Session::bind`]). For moving the folder.
+    pub fn release(&mut self) {
+        self._pump = None;
+        self.bridge = None;
+        self.wake = None;
+        self.state.wake = None;
+        self.state.connection = editor_state::store::Connection::Connecting;
+    }
+
+    /// Goes on in `project` after [`Session::release`]: the folder let go
+    /// of, where it is now. What was drawn stays until kerfd answers from
+    /// there, and the conversation open is opened there again.
+    pub fn bind(&mut self, project: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let kerfd = self.kerfd.clone().unwrap_or_else(discover_kerfd);
+        let bridge = kerf_bridge::Bridge::open(&project, &kerfd);
+        let wake = bridge.wake();
+        self._pump = Some(Self::pump(wake.clone(), window, cx));
+        self.artwork = crate::artwork::Artwork::new(Some(project.clone()));
+        let ring = wake.clone();
+        self.artwork.wake_with(move || ring.ring());
+        self.state.wake = Some(wake.clone());
+        self.wake = Some(wake);
+        self.bridge = Some(bridge);
+        self.project = Some(project);
+        self.state.connection = editor_state::store::Connection::Connecting;
+        self.send(Command::Conversations(ConversationsRequest::List));
+        if let Some(id) = self.conversation.clone() {
+            self.send(Command::Conversations(ConversationsRequest::Open { id }));
         }
     }
 

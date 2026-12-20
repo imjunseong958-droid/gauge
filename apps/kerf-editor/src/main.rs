@@ -230,6 +230,8 @@ fn main() {
     let link = (arguments.project.is_none() && !later.is_empty()).then(|| later.remove(0));
     // Without a project, the one last worked on; not in a smoke run, whose
     // picture is the same on every machine and opens nothing of the person's.
+    // Where that was a chat, the editor starts on a new chat instead: the
+    // earlier ones are in All work.
     let project = arguments.project.or_else(|| {
         (link.is_none() && !smoke)
             .then(|| {
@@ -237,6 +239,7 @@ fn main() {
                     .recent
                     .iter()
                     .find(|project| project.join("project.kerf").is_file())
+                    .filter(|project| !app::is_chat(project))
                     .cloned()
             })
             .flatten()
@@ -305,8 +308,8 @@ fn main() {
         app::set_window_size(window_size, cx);
         match link {
             Some(link) => app::follow(&link, kerfd.clone(), cx),
-            // With nothing to open, a project is made to start on; a smoke
-            // run or a preview makes nothing on the machine it runs on.
+            // With nothing to open, a chat is started; a smoke run or a
+            // preview makes nothing on the machine it runs on.
             None if project.is_none() && !quiet => app::open_untitled(kerfd.clone(), cx),
             None => app::open(project, kerfd.clone(), cx),
         }

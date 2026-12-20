@@ -1,6 +1,6 @@
 //! The project launcher: what New Project… opens, and what the editor
-//! starts on when the project it would make itself cannot be made
-//! ([`untitled_plan`]). Kerf's mark and one question, the ways to begin
+//! starts on when the chat it would start itself cannot be made
+//! ([`chat_plan`], [`untitled_plan`]). Kerf's mark and one question, the ways to begin
 //! (New Project or Open Folder…), and recent projects with staggered
 //! entrance motion. Settings opens over it as over a project's window.
 //!
@@ -21,7 +21,7 @@ pub use keys::{
     NextControl, Press, PreviousControl,
 };
 pub(crate) use plan::home_relative;
-pub use plan::{details_problem, Plan};
+pub use plan::{default_location, details_problem, Plan};
 pub(crate) use recent::ago;
 
 use crate::settings::{Page, SettingsEvent, SettingsView};
@@ -41,7 +41,7 @@ use gpui::{
     Subscription, Task, Window,
 };
 use keys::{bind_keys, Stop};
-use plan::{default_location, folder_of, untitled};
+use plan::{folder_of, untitled};
 use recent::Recent;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -123,14 +123,28 @@ fn kept_rate(prefs: &Prefs) -> &'static str {
         .unwrap_or("30")
 }
 
-/// The project the editor makes when it starts with none to open, so that
-/// it starts on a conversation and not on a question: the first free
-/// Untitled where new projects go, in the format and rate last chosen.
+/// The project the editor makes to start on where a new chat's place
+/// cannot be kept beside the settings ([`chat_plan`]), so that it still
+/// starts on a conversation and not on a question: the first free Untitled
+/// where new projects go, in the format and rate last chosen.
 pub fn untitled_plan(prefs: &Prefs, kerfd: Option<PathBuf>) -> Plan {
     let location = default_location(prefs);
     Plan {
         name: untitled(&location),
         location,
+        template: kept_format(prefs).wire().to_owned(),
+        rate: kept_rate(prefs).to_owned(),
+        kerfd,
+    }
+}
+
+/// The project a new chat works in until it has made something: called
+/// Untitled, in the chat's `entry` (`editor_state::folders`), in the format
+/// and rate last chosen. Nothing is made among the person's projects.
+pub fn chat_plan(prefs: &Prefs, entry: PathBuf, kerfd: Option<PathBuf>) -> Plan {
+    Plan {
+        name: editor_state::folders::UNTITLED.to_owned(),
+        location: entry,
         template: kept_format(prefs).wire().to_owned(),
         rate: kept_rate(prefs).to_owned(),
         kerfd,

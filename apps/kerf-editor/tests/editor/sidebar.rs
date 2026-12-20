@@ -5,10 +5,11 @@ use kerf_editor::model::{Conversation, Proposal, ProposalStatus, Speaker, Summar
 use kerf_editor::prefs::Provider;
 use kerf_editor::sidebar;
 use kerf_editor::sidebar::{
-    account_line, ago, app_rows, conversation_summary, day_words, folder_conversations,
-    folder_entries, forget_folder, local_day, matches, menu_step, other_folder_entries,
-    recent_folders, relative_time_changes, renamed, reveal_words, row_entries, row_meta, row_state,
-    shown, Entry, MenuEntry, More, RowState, CONVERSATIONS, SHOWN_AT_FIRST,
+    account_line, ago, app_rows, chat_entries, chat_named, conversation_summary, day_words,
+    folder_conversations, folder_entries, forget_folder, local_day, matches, menu_step,
+    other_folder_entries, recent_folders, relative_time_changes, renamed, reveal_words,
+    row_entries, row_meta, row_state, shown, Entry, MenuEntry, More, RowState, CONVERSATIONS,
+    SHOWN_AT_FIRST,
 };
 use kerf_editor::workspace::conversation_error;
 use proptest::prelude::*;
@@ -160,6 +161,59 @@ fn another_folder_can_be_taken_off_all_work_and_its_files_stay() {
         vec![kept]
     );
     assert!(folder.is_dir());
+}
+
+#[test]
+fn another_chats_menu_deletes_it_with_its_folder() {
+    let folder = PathBuf::from("/projects/Cafe intro");
+    // One with a folder of its own: open it, find the folder, delete it.
+    // Its folder goes to the Trash, so only where there is one.
+    let entries = chat_entries(&folder, "c-1", "Cafe intro", false);
+    let words: Vec<&str> = entries.iter().map(|entry| entry.words.as_str()).collect();
+    let mut expected = vec!["Open", reveal_words(), "Copy Path"];
+    if kerf_editor::chrome::HAS_TRASH {
+        expected.push("Delete…");
+    }
+    assert_eq!(words, expected);
+    assert_eq!(
+        entries[0].entry,
+        Entry::OpenConversation(folder.clone(), "c-1".into())
+    );
+    if kerf_editor::chrome::HAS_TRASH {
+        let delete = entries.last().unwrap();
+        assert_eq!(
+            delete.entry,
+            Entry::DeleteChat(folder.clone(), "Cafe intro".into())
+        );
+        assert!(delete.danger && delete.separated && !delete.disabled);
+    }
+    // One that has made nothing has no folder to show or copy, and is
+    // deleted anywhere: its place is no folder of the person's.
+    let waiting = PathBuf::from("/settings/chats/c1/Untitled");
+    let entries = chat_entries(&waiting, "c-2", "Hello", true);
+    let words: Vec<&str> = entries.iter().map(|entry| entry.words.as_str()).collect();
+    assert_eq!(words, ["Open", "Delete…"]);
+    assert_eq!(
+        entries[1].entry,
+        Entry::DeleteChat(waiting.clone(), "Hello".into())
+    );
+}
+
+#[test]
+fn a_chats_row_names_its_folder_only_where_the_title_does_not() {
+    let folder = PathBuf::from("/projects/Cafe intro");
+    // Named by its title, or by it and a number: nothing to add.
+    assert_eq!(chat_named(&folder, "Cafe intro?"), "");
+    assert_eq!(
+        chat_named(&PathBuf::from("/projects/Cafe intro 2"), "Cafe intro"),
+        ""
+    );
+    // Its title changed since, or a folder of another name: said.
+    assert_eq!(chat_named(&folder, "Autumn menu"), "Cafe intro");
+    assert_eq!(
+        chat_named(&PathBuf::from("/projects/Cafe intro two"), "Cafe intro"),
+        "Cafe intro two"
+    );
 }
 
 fn entries(disabled: &[bool]) -> Vec<MenuEntry> {

@@ -1,4 +1,4 @@
-//! GEODE 0001 weight unpacking, JSON config + `geode_hyper[32]` loading, activation helpers,
+//! GEODE 0002 weight unpacking, JSON config + `geode_hyper[32]` loading, activation helpers,
 //! and deterministic synthetic `.kmdl` capsule builder for tests and benchmarks.
 
 use crate::generated::{
@@ -81,7 +81,7 @@ pub(crate) struct GeodeSgsWeights {
     pub hidden: usize,
 }
 
-/// Unpacked `f32` weights for a validated GEODE 0001 `.kmdl` archive.
+/// Unpacked `f32` weights for a validated GEODE 0002 `.kmdl` archive.
 #[derive(Clone, Debug)]
 pub struct GeodeWeights {
     pub model_id: String,
@@ -404,7 +404,7 @@ impl DetPrng {
     }
 }
 
-/// Build a deterministic, verified GEODE 0001 `.kmdl` capsule (initialized near the textbook
+/// Build a deterministic, verified GEODE 0002 `.kmdl` capsule (initialized near the textbook
 /// Gamblet Galerkin V-cycle matching `GeodeSolver._init_near_optimal_vcycle`) with both JSON
 /// `manifest.config` and `geode_hyper[32]` tensors.
 pub fn build_geode_capsule(
@@ -490,7 +490,7 @@ pub fn build_geode_capsule(
         builder,
         "spd_head.bias",
         vec![GEODE_SPD_OUT_CHANNELS as u32],
-        &[0.90, 0.85, 2.20, 0.38, 0.38],
+        &[0.90, 0.85, 2.20, 0.0, 0.0],
     );
     builder = push(builder, "coarsest_reg_logit", vec![1], &[-4.5]);
 
@@ -513,14 +513,14 @@ pub fn build_geode_capsule(
             vec![1, GEODE_RG_GAIN_HIDDEN as u32],
             &[0.0; GEODE_RG_GAIN_HIDDEN],
         );
-        builder = push(builder, "rg_gain_mlp.2.bias", vec![1], &[0.54]);
+        builder = push(builder, "rg_gain_mlp.2.bias", vec![1], &[0.0]);
     } else if cfg.use_multigrid {
         let n_cg = cfg.max_levels.max(cfg.num_levels).saturating_sub(1).max(1);
         builder = push(
             builder,
             "coarse_gain_logits",
             vec![n_cg as u32],
-            &vec![0.54; n_cg],
+            &vec![0.0; n_cg],
         );
     }
 

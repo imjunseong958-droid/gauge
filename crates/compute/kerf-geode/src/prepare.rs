@@ -2,7 +2,8 @@
 //! and dedicated Stage-1 Level-0 momentum / DAT / scalar GRU step proposal.
 
 use crate::generated::{
-    GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_SCALAR_FLUX, GEODE_MOM_OUT_CHANNELS, GEODE_SPD_OUT_CHANNELS,
+    GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_EDGE_FSI_COUPLE,
+    GEODE_EDGE_SCALAR_FLUX, GEODE_MOM_OUT_CHANNELS, GEODE_SCALE_DELTA_MAX, GEODE_SPD_OUT_CHANNELS,
 };
 use crate::math::{
     cholesky_factor_f64, dot3, dot6, mat_d_mul_into_f64, mat_d_mul_vec6, robust_scale,
@@ -17,7 +18,7 @@ use crate::sheaf_ops::{
     Stage1MomSignals, SurrogateOpWeights,
 };
 use crate::sheaf_rg::{build_amg_hierarchy, AmgHierarchy, AmgLevel};
-use crate::weights::{sigmoid_f32, softplus_f32, GeodeWeights};
+use crate::weights::{sigmoid_f32, GeodeWeights};
 use kerf_sim::accel::{
     MeshStepProblem, PhysicsGraph, SimSolveError, SimSolveResult, VariationalStepMemory,
 };
@@ -111,8 +112,8 @@ fn decode_spd_heads(weights: &GeodeWeights, raw_spd: &[f32], num_nodes: usize) -
         omega_pol.push(omega_min + omega_span * sigmoid_f32(row[0]));
         omega_rot.push(omega_min + omega_span * sigmoid_f32(row[1]));
         omega_mass.push(omega_min + omega_span * sigmoid_f32(row[2]));
-        scale_pol.push(0.1 + softplus_f32(row[3]));
-        scale_rot.push(0.1 + softplus_f32(row[4]));
+        scale_pol.push((GEODE_SCALE_DELTA_MAX * row[3].tanh()).exp());
+        scale_rot.push((GEODE_SCALE_DELTA_MAX * row[4].tanh()).exp());
     }
     DecodedSpdHeads {
         omega_pol,
@@ -363,7 +364,8 @@ fn maybe_build_coarsest_chol(
     if free_idx.is_empty() || free_idx.len() * lvl.dof_dim > 96 {
         return (None, None);
     }
-    let eps_l = 1e-10 + 1e-7 * f64::from(sigmoid_f32(weights.coarsest_reg_logit));
+    let eps_l = GEODE_COARSEST_REG_FLOOR
+        + GEODE_COARSEST_REG_SPAN * f64::from(sigmoid_f32(weights.coarsest_reg_logit));
     let w = SurrogateOpWeights {
         w_par,
         w_perp,

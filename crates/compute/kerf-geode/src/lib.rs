@@ -1,11 +1,12 @@
-//! First-party GEODE 0001 Physics Accelerator (`kerf-geode`).
+//! First-party GEODE 0002 Physics Accelerator (`kerf-geode`).
 //!
 //! Owns GEODE's entire vertical slice — code-generated schema & 8-kernel WGSL MLP shaders from
 //! `geode/spec.py`, Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 8 Adaptive Wilsonian
 //! RG hierarchy (`L <= 8`), Track 9 2-block SPD Saddle-Point operator, Track 10 WKB-aligned
 //! Metriplectic $(L, M, e_{\text{sgs}})$ SGS closure, Track 11 Anderson–Duffin anisotropic edge
 //! sheaf, Track 12 Galerkin Steiner V-cycle + FP64 coarsest Cholesky, Track 13 residual-free
-//! Head-1 SPD split + Stage-1 Level-0 momentum/DAT/GRU head, and optional GPU VRAM execution —
+//! Head-1 SPD split + Stage-1 Level-0 momentum/DAT/GRU head, Track 15 RG fixed-point bounded
+//! perturbation & Tikhonov–Morozov coarsest regularization, and optional GPU VRAM execution —
 //! implementing [`kerf_sim::accel::PhysicsAccelerator`] while keeping `kerf-sim` 100% pure
 //! `ZeroModel`.
 
@@ -24,11 +25,12 @@ mod sheaf_rg;
 mod weights;
 
 pub use generated::{
-    GeodeConfig, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_HYPER_LEN, GEODE_MLP_WGSL,
-    GEODE_MODEL_FAMILY, GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_MOM_OUT_CHANNELS,
-    GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE, GEODE_RG_GAIN_SCALARS,
-    GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS, GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS,
-    GPU_TENSOR_SLOT_COUNT,
+    GeodeConfig, GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_EDGE_OUT_CHANNELS,
+    GEODE_EDGE_SCALARS, GEODE_HYPER_LEN, GEODE_MLP_WGSL, GEODE_MODEL_FAMILY,
+    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS,
+    GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE, GEODE_RG_GAIN_DELTA_MAX,
+    GEODE_RG_GAIN_SCALARS, GEODE_SCALE_DELTA_MAX, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS,
+    GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS, GPU_TENSOR_SLOT_COUNT,
 };
 #[cfg(feature = "gpu")]
 pub use gpu::GEODE_GPU_MIN_NODES;
@@ -80,7 +82,7 @@ pub fn resolve_default_geode_kmdl() -> Option<PathBuf> {
     kerf_paths::user_dir().and_then(|d| resolve_default_geode_kmdl_in(&d.join("models")))
 }
 
-/// Standalone GEODE 0001 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
+/// Standalone GEODE 0002 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
 /// automatic GPU VRAM offload for large graphs (`num_nodes >= GEODE_GPU_MIN_NODES`) and exact
 /// deterministic CPU fallback.
 pub struct GeodeRuntime {
@@ -90,7 +92,7 @@ pub struct GeodeRuntime {
 }
 
 impl GeodeRuntime {
-    /// Construct a validated GEODE 0001 runtime from a verified [`ModelCapsule`].
+    /// Construct a validated GEODE 0002 runtime from a verified [`ModelCapsule`].
     pub fn from_capsule(capsule: Arc<ModelCapsule>) -> Result<Self, String> {
         let weights = Arc::new(GeodeWeights::from_capsule(&capsule)?);
         Ok(Self {
@@ -100,7 +102,7 @@ impl GeodeRuntime {
         })
     }
 
-    /// Read, SHA-256-verify, and instantiate a GEODE 0001 `.kmdl` capsule from disk.
+    /// Read, SHA-256-verify, and instantiate a GEODE 0002 `.kmdl` capsule from disk.
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let capsule = ModelCapsule::from_file(path).map_err(|e| e.to_string())?;
         Self::from_capsule(Arc::new(capsule))
@@ -341,7 +343,7 @@ impl PhysicsAcceleratorLoader for GeodeLoader {
     }
 }
 
-/// Discover and load the default GEODE 0001 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
+/// Discover and load the default GEODE 0002 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
 /// `~/.kerf/models/`), falling back cleanly to [`ZeroModelAccelerator`] when absent or invalid.
 pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
     if let Some(path) = resolve_default_geode_kmdl() {
@@ -349,7 +351,7 @@ pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
             Ok(rt) => return Arc::new(rt),
             Err(err) => {
                 eprintln!(
-                    "[kerf-geode] failed to load GEODE 0001 capsule `{}` ({err}); using ZeroModel physics",
+                    "[kerf-geode] failed to load GEODE {GEODE_MODEL_VERSION} capsule `{}` ({err}); using ZeroModel physics",
                     path.display()
                 );
             }

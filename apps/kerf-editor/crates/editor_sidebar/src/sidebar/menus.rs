@@ -6,7 +6,7 @@
 //! pieces the window's own small menus are drawn with.
 
 use super::entries::{
-    folder_entries, menu_step, other_folder_entries, row_entries, Entry, MenuEntry,
+    chat_entries, folder_entries, menu_step, other_folder_entries, row_entries, Entry, MenuEntry,
 };
 use super::folders::forget_folder;
 use super::keys::{MenuChoose, MenuClose, MenuDown, MenuUp, ITEM, MENU};
@@ -250,6 +250,12 @@ impl SidebarView {
                 folder_entries(&session.prefs.recent, session.project.as_deref())
             }
             SidebarMenu::Other(folder) => other_folder_entries(folder),
+            SidebarMenu::Chat {
+                folder,
+                id,
+                title,
+                waits,
+            } => chat_entries(folder, id, title, *waits),
         }
     }
 
@@ -370,6 +376,7 @@ impl SidebarView {
             }
             Entry::NewConversation(folder) => self.open_in(folder, None, window, cx),
             Entry::OpenConversation(folder, id) => self.open_in(folder, Some(id), window, cx),
+            Entry::DeleteChat(folder, title) => cx.emit(SidebarEvent::DeleteChat { folder, title }),
         }
         if self.menu_focus.is_focused(window) {
             if from_keys {

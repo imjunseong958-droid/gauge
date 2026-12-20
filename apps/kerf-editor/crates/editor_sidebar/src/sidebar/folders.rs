@@ -2,7 +2,9 @@
 //! folder, and the others worked on here), which the list keeps to when
 //! one is pressed; a folder's menu from its tab; and the other folders'
 //! conversations, read from where their projects keep them, as rows of
-//! the list, each opening its project on it.
+//! the list, each opening its project on it. A chat has a folder to
+//! itself (`editor_state::folders`), so it has no tab: every chat is a row
+//! of the list, with a menu of its own.
 
 use super::ages::{ago, parse_time};
 use super::conversation_files::folder_conversations;
@@ -11,7 +13,7 @@ use super::keys::{OpenMenu, ITEM};
 use super::list::{row_meta, RowState};
 use super::{SidebarMenu, SidebarView};
 use editor_session::session::Session;
-use editor_state::folders::same_folder;
+use editor_state::folders::{one_way, same_folder};
 use editor_state::model::{ConversationSummary, SummaryShow};
 use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
@@ -20,6 +22,7 @@ use gpui::{
     deferred, div, prelude::*, px, AnyElement, Context, ElementId, MouseButton, MouseDownEvent,
     SharedString, Stateful,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The recent folders with `folder` taken off, however written.
@@ -39,6 +42,23 @@ pub(super) fn folder_name(folder: &Path) -> String {
         .unwrap_or_else(|| folder.display().to_string())
 }
 
+/// What a chat's row says of its folder: its name where that is not the
+/// title over again (a chat's folder is named by its title, which may
+/// have been changed since), else nothing.
+pub fn chat_named(folder: &Path, title: &str) -> String {
+    let name = folder_name(folder);
+    let from_title = editor_state::folders::chat_folder_name(title);
+    let numbered = name
+        .strip_prefix(&from_title)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .is_some_and(|number| number.parse::<u32>().is_ok());
+    if name == from_title || numbered {
+        String::new()
+    } else {
+        name
+    }
+}
+
 /// How many other folders the sheet lists with the open one.
 const OTHERS_MOST: usize = 6;
 
@@ -47,14 +67,18 @@ const TAB: f32 = theme::height::H32;
 const TAB_NAME_MOST: f32 = 220.0;
 
 /// The other folders worked on here that are still there, newest first.
-pub(super) fn others_of(session: &Session) -> Vec<PathBuf> {
+/// A chat's folder (one of `chats`, each written one way) is not one: it
+/// is listed as a chat.
+pub(super) fn others_of(session: &Session, chats: &HashSet<PathBuf>) -> Vec<PathBuf> {
     let current = session.project.as_deref();
     session
         .prefs
         .recent
         .iter()
         .filter(|folder| {
-            !current.is_some_and(|current| same_folder(current, folder)) && folder.is_dir()
+            !current.is_some_and(|current| same_folder(current, folder))
+                && folder.is_dir()
+                && !chats.contains(&one_way(folder))
         })
         .take(OTHERS_MOST)
         .cloned()
@@ -77,12 +101,17 @@ impl SidebarView {
     /// The tabs over the list: All, the open folder, then the others. One
     /// pressed, the list keeps to that folder; a folder's tab, chosen, has
     /// a chevron that opens its menu, as a right-click on it does.
-    pub(super) fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn tabs(&self, cx: &mut Context<Self>) -> gpui::Div {
         let session = self.session.read(cx);
-        let current = session.project.clone();
+        // A chat's folder has no tab, the open one's neither.
+        let current = session.project.clone().filter(|_| self.open_chat.is_none());
         let project = session.project_name();
-        let others = others_of(session);
+        let others = others_of(session, &self.chat_folders);
         let kept = self.kept_to(current.as_deref(), &others);
+        // With no folder to keep to, there is nothing to choose among.
+        if current.is_none() && others.is_empty() {
+            return div();
+        }
         let mut tabs = vec![self.tab_view(0, None, "All".into(), kept.is_none(), cx)];
         let folders = current
             .map(|folder| (folder, project, SidebarMenu::Folder))
@@ -243,62 +272,116 @@ impl SidebarView {
         .detach();
     }
 
-    /// The other folders' conversations, read as the sheet comes over the
-    /// window: again each time, as another window may have changed them.
-    /// What is kept of a folder no longer listed is let go.
+    /// The chats found, and the other folders' conversations and theirs
+    /// read, as the sheet comes over the window: again each time, as
+    /// another window may have changed them. What is kept of a folder no
+    /// longer listed is let go.
     pub(super) fn read_folders(&mut self, cx: &mut Context<Self>) {
-        let others = others_of(self.session.read(cx));
-        self.read
-            .retain(|folder, _| others.iter().any(|other| same_folder(other, folder)));
-        for folder in others {
-            self.read_folder(&folder, cx);
+        let current = self.session.read(cx).project.clone();
+        let open = current.as_deref().map(one_way);
+        let all = editor_state::folders::chats_home()
+            .map(|home| editor_state::folders::chats(&home))
+            .unwrap_or_default();
+        self.chat_folders.clear();
+        self.open_chat = None;
+        self.chats.clear();
+        for chat in all {
+            let written = one_way(&chat.folder);
+            if open.as_ref() == Some(&written) {
+                self.open_chat = Some(chat.waits);
+            } else {
+                self.chats.push(chat);
+            }
+            self.chat_folders.insert(written);
+        }
+        self.read_for = current;
+        let mut folders = others_of(self.session.read(cx), &self.chat_folders);
+        folders.extend(self.chats.iter().map(|chat| chat.folder.clone()));
+        let listed: HashSet<&PathBuf> = folders.iter().collect();
+        self.read.retain(|folder, _| listed.contains(folder));
+        for folder in &folders {
+            self.read_folder(folder, cx);
         }
     }
 
     /// One of another folder's conversations, the `at`th row of the list:
     /// its title, and under it its age at `now` and its folder's name;
-    /// pressed, its project opens on it.
+    /// pressed, its project opens on it. A chat's (`chat`: whether it
+    /// still waits for a folder of its own, which then has no name to
+    /// say) has its menu besides: its ⋯, a right-click, Shift+F10 or the
+    /// Menu key.
     pub(super) fn folder_row(
+        &self,
         at: usize,
         folder: &Path,
         conversation: &ConversationSummary,
+        chat: Option<bool>,
         now: i64,
-        cx: &Context<Self>,
-    ) -> Stateful<gpui::Div> {
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let title: SharedString = conversation.label().to_owned().into();
         let age = parse_time(&conversation.updated)
             .map(|when| ago(when, now))
             .unwrap_or_default();
-        let meta = row_meta(
-            &age,
-            RowState::Idle,
-            conversation.archived,
-            &folder_name(folder),
-        );
+        let named = match chat {
+            Some(true) => String::new(),
+            Some(false) => chat_named(folder, conversation.label()),
+            None => folder_name(folder),
+        };
+        let meta = row_meta(&age, RowState::Idle, conversation.archived, &named);
         let open = Entry::OpenConversation(folder.to_path_buf(), conversation.id.clone());
-        Self::keyed(
+        let menu = chat.map(|waits| SidebarMenu::Chat {
+            folder: folder.to_path_buf(),
+            id: conversation.id.clone(),
+            title: title.to_string(),
+            waits,
+        });
+        let menu_open = menu.as_ref().is_some_and(|menu| self.menu_is(menu));
+        let row = Self::keyed(
             div().id(ElementId::Name(format!("other-conversation-{at}").into())),
             ITEM,
         )
+        .group("row")
         .relative()
         .w_full()
         .min_h(px(layout::SHEET_ROW))
         .flex()
-        .flex_col()
-        .justify_center()
-        .gap(px(2.0))
+        .items_center()
+        .gap(px(theme::space::S12))
         .px(px(layout::SHEET_ROW_PAD))
         .rounded(px(theme::radius::CONTROL))
         .cursor_pointer()
+        .when(menu_open, |row| row.bg(theme::raised()))
         .hover(|row| row.bg(theme::raised()))
-        .child(ui::line(title.clone(), text::SHEET_NAME, theme::ink()))
-        .child(ui::line(meta, text::SIDE_NOTE, theme::ink3()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(ui::line(title.clone(), text::SHEET_NAME, theme::ink()))
+                .child(ui::line(meta, text::SIDE_NOTE, theme::ink3())),
+        )
         .child(ui::tip_zone(
             ElementId::Name(format!("other-conversation-tip-{at}").into()),
-            Some(ui::Tip::new(title)),
+            (!menu_open).then(|| ui::Tip::new(title)),
         ))
         .on_click(
             cx.listener(move |this, _, window, cx| this.run_entry(open.clone(), false, window, cx)),
-        )
+        );
+        let Some(menu) = menu else {
+            return row.into_any_element();
+        };
+        let more = Self::more_button(&format!("chat-{at}"), &menu, menu_open, cx);
+        let row = Self::tab_answering(row.child(more), &menu, cx);
+        div()
+            .relative()
+            .child(row)
+            .when(menu_open, |wrapper| {
+                // Over the rows after it, under its ⋯.
+                wrapper.child(self.placed_menu(&menu, layout::SHEET_ROW - 12.0, 200.0, cx))
+            })
+            .into_any_element()
     }
 }

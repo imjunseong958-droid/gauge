@@ -1,5 +1,5 @@
 //! What All work's menus hold: a conversation's (Rename…, Archive,
-//! Delete…), the open folder's (New Conversation, the folders, Open
+//! Delete…), another chat's (Open, its folder, Delete…), the open folder's (New Conversation, the folders, Open
 //! Folder…, New Project…, Show in Files, Copy Path) and another folder's
 //! (New Conversation, Open Project, Show in Files, Copy Path, Remove from
 //! All Work); and where the arrows go among them.
@@ -33,6 +33,9 @@ pub enum Entry {
     /// One of another folder's conversations, by its id, in its project
     /// opened in place of this one.
     OpenConversation(PathBuf, String),
+    /// Another chat, by its folder and title, deleted with that folder,
+    /// once the person has said so.
+    DeleteChat(PathBuf, String),
 }
 
 /// An item of one of All work's menus, as it shows.
@@ -96,6 +99,40 @@ pub fn row_entries(id: &str, archived: bool, working: bool) -> Vec<MenuEntry> {
                 .separated()
         },
     ]
+}
+
+/// Another chat's menu: Open, its folder in the file manager once it has
+/// one of its own (`waits`: not yet), and Delete…, which takes its folder
+/// with it: to the Trash, so only where there is one to move it to
+/// (`editor_ui::chrome::HAS_TRASH`); a chat that waits has no folder of the
+/// person's, and is deleted anywhere.
+pub fn chat_entries(folder: &Path, id: &str, title: &str, waits: bool) -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry::new(
+        Entry::OpenConversation(folder.to_path_buf(), id.to_owned()),
+        "Open",
+    )];
+    if !waits {
+        entries.push(MenuEntry::new(
+            Entry::Reveal(folder.to_path_buf()),
+            reveal_words(),
+        ));
+        entries.push(MenuEntry::new(
+            Entry::CopyPath(folder.to_path_buf()),
+            "Copy Path",
+        ));
+    }
+    if waits || editor_ui::chrome::HAS_TRASH {
+        entries.push(MenuEntry {
+            danger: true,
+            ..MenuEntry::new(
+                Entry::DeleteChat(folder.to_path_buf(), title.to_owned()),
+                "Delete…",
+            )
+            .icon(Icon::Trash)
+            .separated()
+        });
+    }
+    entries
 }
 
 /// What the system's file manager is called here.

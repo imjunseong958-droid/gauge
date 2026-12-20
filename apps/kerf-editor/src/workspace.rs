@@ -102,6 +102,17 @@ pub struct Workspace {
     panel_shown: Tween,
     card_shown: Tween,
     card_for: Option<String>,
+    /// The chat this window is on has no folder of its own yet: its entry
+    /// among the chats (`editor_state::folders`). Once it has made
+    /// something and rests (`work_rested`: since when), its place is moved
+    /// among the person's projects (`folder_moving` while it is), unless
+    /// that was refused once (`folder_refused`). `folder_look`: it is
+    /// looked at again shortly.
+    chat_entry: Option<PathBuf>,
+    work_rested: Option<Instant>,
+    folder_look: bool,
+    folder_moving: bool,
+    folder_refused: bool,
     /// The conversation's menu, from the chevron after its title.
     title_menu: Option<Entity<ui::Menu>>,
     /// The app's menu while it is open, under the toolbar's ⋯.
@@ -234,6 +245,11 @@ impl Workspace {
             panel_shown: Tween::at(0.0),
             card_shown: Tween::at(0.0),
             card_for: None,
+            chat_entry: None,
+            work_rested: None,
+            folder_look: false,
+            folder_moving: false,
+            folder_refused: false,
             title_menu: None,
             app_menu: None,
             app_menu_tall: Rc::new(Cell::new(None)),
@@ -268,6 +284,7 @@ impl Workspace {
         this.refresh_keys(cx);
         this.follow_reel(cx);
         this.tell_picture_open(cx);
+        this.chat_entry = this.waiting_entry(cx);
         this
     }
 

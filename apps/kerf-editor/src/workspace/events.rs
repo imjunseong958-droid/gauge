@@ -35,6 +35,10 @@ impl Workspace {
                 this.follow_conversation(cx);
                 cx.notify()
             }),
+            // A chat that has made something gets its folder once it rests.
+            cx.observe_in(session, window, |this, _, window, cx| {
+                this.keep_chat_folder(window, cx)
+            }),
             cx.subscribe_in(session, window, Self::session_changed),
             cx.subscribe(session, |this, _, event: &BridgeEvent, cx| {
                 this.bridge_event(&event.0, cx)
@@ -72,6 +76,10 @@ impl Workspace {
                     }
                     // The sheet goes, and the composer has the keys.
                     SidebarEvent::Chosen => this.set_sidebar(false, window, cx),
+                    SidebarEvent::NewChat => this.new_chat(window, cx),
+                    SidebarEvent::DeleteChat { folder, title } => {
+                        this.confirm_delete_chat(folder.clone(), title.clone(), window, cx)
+                    }
                     SidebarEvent::OpenConversationIn { folder, id } => {
                         open_conversation_in(folder.clone(), id.clone(), cx)
                     }

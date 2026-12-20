@@ -292,30 +292,57 @@ impl StageView {
     }
 }
 
-/// The point `share` (0..1) of the way round `bounds`, clockwise from its top left.
-fn round_point(bounds: Bounds<Pixels>, share: f32) -> Point<Pixels> {
+/// The point `share` (0..1) of the way round `bounds` with corners of
+/// `radius`, clockwise from where its top edge leaves its top left corner.
+fn round_point(bounds: Bounds<Pixels>, radius: f32, share: f32) -> Point<Pixels> {
+    use std::f32::consts::{FRAC_PI_2, PI};
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
-    let perimeter = 2.0 * (width + height);
+    let radius = radius.clamp(0.0, width.min(height) / 2.0);
+    let (across, down) = (width - 2.0 * radius, height - 2.0 * radius);
+    let turn = FRAC_PI_2 * radius;
+    let perimeter = 2.0 * (across + down) + 4.0 * turn;
     let mut along = share.rem_euclid(1.0) * perimeter;
-    let origin = bounds.origin;
-    if along < width {
-        return point(origin.x + px(along), origin.y);
+    let at = |x: f32, y: f32| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+    // `along` a corner's arc about its centre, from `from` radians.
+    let arc = |x: f32, y: f32, from: f32, along: f32| {
+        let angle = from + along / radius.max(f32::EPSILON);
+        at(x + radius * angle.cos(), y + radius * angle.sin())
+    };
+    if along < across {
+        return at(radius + along, 0.0);
     }
-    along -= width;
-    if along < height {
-        return point(origin.x + px(width), origin.y + px(along));
+    along -= across;
+    if along < turn {
+        return arc(width - radius, radius, -FRAC_PI_2, along);
     }
-    along -= height;
-    if along < width {
-        return point(origin.x + px(width - along), origin.y + px(height));
+    along -= turn;
+    if along < down {
+        return at(width, radius + along);
     }
-    along -= width;
-    point(origin.x, origin.y + px(height - along))
+    along -= down;
+    if along < turn {
+        return arc(width - radius, height - radius, 0.0, along);
+    }
+    along -= turn;
+    if along < across {
+        return at(width - radius - along, height);
+    }
+    along -= across;
+    if along < turn {
+        return arc(radius, height - radius, FRAC_PI_2, along);
+    }
+    along -= turn;
+    if along < down {
+        return at(0.0, height - radius - along);
+    }
+    along -= down;
+    arc(radius, radius, PI, along)
 }
 
-/// The light round the picture: the rest of the ring faint, and a head with
-/// a tail running round once each `EDGE_TURN`.
+/// The light round the picture, just inside its edge (the picture is its
+/// card, which shows nothing outside it): the rest of the ring faint, and a
+/// head with a tail running round once each `EDGE_TURN`.
 pub(super) fn paint_edge_light(
     window: &mut Window,
     placement: Placement,
@@ -323,17 +350,18 @@ pub(super) fn paint_edge_light(
     opacity: f32,
     since: Instant,
 ) {
-    let out = px(scene::EDGE_GAP + scene::EDGE_WIDTH / 2.0);
+    let inset = px(scene::EDGE_WIDTH / 2.0);
     let ring = Bounds::new(
         point(
-            placement.picture.origin.x - out,
-            placement.picture.origin.y - out,
+            placement.picture.origin.x + inset,
+            placement.picture.origin.y + inset,
         ),
         size(
-            placement.picture.size.width + out * 2.0,
-            placement.picture.size.height + out * 2.0,
+            placement.picture.size.width - inset * 2.0,
+            placement.picture.size.height - inset * 2.0,
         ),
     );
+    let radius = f32::from(placement.picture_radius - inset).max(0.0);
     // Quiet under the light; whole and steady under Reduce Motion, where
     // no light runs to say that something works.
     let still = motion::reduced();
@@ -343,8 +371,8 @@ pub(super) fn paint_edge_light(
         scene::EDGE_REST
     };
     window.paint_quad(quad(
-        ring,
-        Corners::all(placement.picture_radius + out),
+        placement.picture,
+        Corners::all(placement.picture_radius),
         theme::with_alpha(color, 0.0),
         px(scene::EDGE_WIDTH),
         theme::with_alpha(color, rest * opacity),
@@ -360,15 +388,10 @@ pub(super) fn paint_edge_light(
         let to = head - scene::EDGE_TAIL * (1.0 - (piece + 1) as f32 / pieces as f32);
         let strength = (piece + 1) as f32 / pieces as f32;
         let mut path = PathBuilder::stroke(px(scene::EDGE_WIDTH));
-        path.move_to(round_point(ring, from));
-        // A piece that turns a corner goes by it.
-        let corner_from = (from.rem_euclid(1.0) * 4.0).floor();
-        let corner_to = (to.rem_euclid(1.0) * 4.0).floor();
-        if corner_from != corner_to {
-            let middle = (from + to) / 2.0;
-            path.line_to(round_point(ring, middle));
-        }
-        path.line_to(round_point(ring, to));
+        path.move_to(round_point(ring, radius, from));
+        // By its middle, so that a piece on a corner goes round it.
+        path.line_to(round_point(ring, radius, (from + to) / 2.0));
+        path.line_to(round_point(ring, radius, to));
         if let Ok(path) = path.build() {
             window.paint_path(path, theme::with_alpha(color, opacity * strength));
         }

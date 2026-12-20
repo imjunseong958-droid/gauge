@@ -1,14 +1,16 @@
-//! The stage: a clean, neutral video preview monitor with its transport
-//! underneath. No timeline lies under the picture: time is moved through on
-//! the picture itself, or by the transport's keys.
+//! The stage: the picture and nothing round it, with its transport over
+//! its foot while it rests or the pointer moves over it (playing untouched,
+//! the picture is alone). No timeline lies under the picture: time is moved
+//! through on the transport's bar, or by its keys.
 //!
 //! Nothing colours the picture: the room around it stays neutral. While
-//! something works a light runs round just outside the picture's edge (blue
+//! something works a light runs round just inside the picture's edge (blue
 //! for Kerf, amber for rendering, amber winning) and a quiet chip at its top
 //! left says what runs. Under Reduce Motion the ring is still.
 //!
-//! A click on the picture plays or pauses; moving the pointer across it skims
-//! the program and leaving it restores the playhead's frame.
+//! A click on the picture plays or pauses. A pointer only passing over it
+//! changes nothing: the picture once showed the program under the pointer,
+//! and a picture that moved without being asked read as one out of hand.
 
 mod activity;
 mod caption;
@@ -16,7 +18,6 @@ pub mod hud;
 mod picture;
 mod preview;
 mod reel;
-mod skim;
 mod stand_in;
 mod transport;
 
@@ -28,10 +29,9 @@ pub use picture::{
 };
 pub use preview::{preview_chip_words, preview_offer, previewed_version, PreviewOffer};
 pub use reel::{base64_decode, compare_at};
-pub use skim::{Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use transport::{
-    meter_bar_fill, next_volume_step, now_showing, transport_reasons, transport_reasons_typed,
+    meter_bar_fill, next_volume_step, seek_share, transport_reasons, transport_reasons_typed,
     transport_tip, volume_button_label, TRANSPORT,
 };
 
@@ -39,14 +39,14 @@ use activity::{Hue, Said};
 use editor_session::session::{BridgeEvent, Session};
 use editor_state::store::Change;
 use editor_ui::motion::{self, Tween};
-use editor_ui::theme;
+use editor_ui::theme::{self, layout, motion as scene};
 use editor_ui::ui;
 use gpui::{
     div, point, prelude::*, px, App, Bounds, Context, Div, Entity, FocusHandle, Global, KeyContext,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, RenderImage, Subscription, Task, Window,
 };
 use kerf_bridge::Event;
-use picture::{place, to_pt, FramePicture, Painting, Placement, ScaledPicture};
+use picture::{place, FramePicture, Painting, Placement, ScaledPicture};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -90,7 +90,7 @@ pub struct StageView {
     session: Entity<Session>,
     focus_handle: FocusHandle,
     area: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The picture as last placed, in the window: what a press and skim hit.
+    /// The picture as last placed, in the window: what a press hits.
     picture: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The viewer's zoom: 0 fits the frame to the picture; else the share
     /// of its own pixels it is drawn at.
@@ -102,10 +102,21 @@ pub struct StageView {
     last_hue: Hue,
     edge: Tween,
     edge_since: Instant,
-    /// The time the pointer shows across the picture, while it skims.
-    skim: Option<f64>,
-    /// The playhead while kerfd may still answer the skim's seeks.
-    kept: Option<Kept>,
+    /// The transport's bar as last laid out, in the window, and whether a
+    /// press on it is held: the playhead goes along with the pointer then.
+    seek_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    seeking: bool,
+    /// The transport over the picture's foot: whether the pointer is over
+    /// the picture, when it last moved there and whether that was on the
+    /// transport, how much of the transport shows, where it was last laid
+    /// out, in the window (a press there is the transport's), and the
+    /// timer that draws it gone once the pointer has rested.
+    pointer_over: bool,
+    pointer_moved: Instant,
+    pointer_on_transport: bool,
+    controls: Tween,
+    transport_at: Rc<Cell<Option<Bounds<Pixels>>>>,
+    rests: motion::Redraw,
     /// What the chip over the picture said last, kept while it fades out.
     said: Option<Said>,
     /// Ticks the chip's clock once a second while a making runs and
@@ -170,8 +181,6 @@ impl StageView {
             cx.subscribe(&session, |this, session, change: &Change, cx| {
                 this.session_change(&session, change, cx)
             }),
-            // A key that moves the playhead while the pointer skims ends the skim.
-            cx.observe_keystrokes(|this, _, _, cx| this.follow_playhead(cx)),
         ];
         Self {
             session,
@@ -184,8 +193,14 @@ impl StageView {
             last_hue: Hue::Kerf,
             edge: Tween::at(0.0),
             edge_since: Instant::now(),
-            skim: None,
-            kept: None,
+            seek_at: Rc::new(Cell::new(None)),
+            seeking: false,
+            pointer_over: false,
+            pointer_moved: Instant::now(),
+            pointer_on_transport: false,
+            controls: Tween::at(1.0),
+            transport_at: Rc::new(Cell::new(None)),
+            rests: motion::Redraw::default(),
             said: None,
             clock: None,
             book: Rc::default(),
@@ -229,11 +244,6 @@ impl StageView {
                     cx.notify();
                 }
             }
-            Event::Clock { position, .. } => {
-                if position.is_finite() {
-                    self.hear_clock(*position, cx);
-                }
-            }
             Event::EffectPreview(preview) => self.hear_compare(preview, cx),
             _ => {}
         }
@@ -247,23 +257,10 @@ impl StageView {
     ) {
         let state = &session.read(cx).state;
         match change {
-            Change::Playback if state.playing && self.kept.is_some() => {
-                let kept = self.kept.take();
-                if self.skim.take().is_some()
-                    && let Some(kept) = kept
-                {
-                    session.update(cx, |session, cx| {
-                        session.seek(kept.playhead(), false);
-                        cx.notify();
-                    });
-                }
-                cx.notify();
-            }
             Change::Connection
                 if state.connection != editor_state::store::Connection::Connected =>
             {
-                self.skim = None;
-                self.kept = None;
+                self.seeking = false;
                 if let Some(old) = self.scaled.borrow_mut().take() {
                     self.retired.borrow_mut().push(old.image);
                 }
@@ -275,8 +272,17 @@ impl StageView {
 
     /// Click on the picture closes an open zoom menu first, else toggles
     /// play/pause without stealing focus or raising an error toast when
-    /// playback is unavailable.
+    /// playback is unavailable. A press on the transport over the picture's
+    /// foot is the transport's.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let on_transport = self.controls.target() > 0.5
+            && self
+                .transport_at
+                .get()
+                .is_some_and(|transport| transport.contains(&event.position));
+        if on_transport {
+            return;
+        }
         if self.zoom_menu.take().is_some() {
             window.prevent_default();
             cx.notify();
@@ -289,19 +295,25 @@ impl StageView {
             return;
         }
         window.prevent_default();
-        self.end_skim(cx);
         self.session.update(cx, |session, cx| {
             session.toggle_playback();
             cx.notify();
         });
     }
 
-    /// Moving the pointer over the picture skims the program while paused.
-    fn hover(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(picture) = self.picture.get() else {
-            return;
-        };
-        self.skim_to(picture, to_pt(event.position), cx);
+    /// The pointer moved over the picture: the transport stays, or comes
+    /// back where it had gone.
+    fn pointer_moves(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_moved = Instant::now();
+        let on_transport = self
+            .transport_at
+            .get()
+            .is_some_and(|transport| transport.contains(&event.position));
+        let came_or_left = on_transport != self.pointer_on_transport;
+        self.pointer_on_transport = on_transport;
+        if came_or_left || self.controls.target() < 0.5 {
+            cx.notify();
+        }
     }
 
     fn follow(&mut self, cx: &mut Context<Self>) -> Option<Said> {
@@ -325,6 +337,7 @@ impl StageView {
         let Some(placed) = placed else {
             return overlays;
         };
+        let lift = over.lift;
         let picture = placed.picture;
         let card_says =
             over.preview_card.is_some() && self.session.read(cx).state.makings.is_empty();
@@ -340,7 +353,7 @@ impl StageView {
                 over.stand_in
                     .map(|words| stand_in::words_over(words, picture)),
             )
-            .child(self.on_frame(picture, over.aspect, over.frame_size, window, cx));
+            .child(self.on_frame(picture, over.aspect, over.frame_size, lift, window, cx));
         if let Some((title, detail, progress)) = over.preview_card {
             overlays = overlays.child(preview::PreviewCard {
                 card: picture,
@@ -402,6 +415,8 @@ struct Over {
     frame_size: (u32, u32),
     preview_card: Option<(String, String, f64)>,
     mode_badge: Option<String>,
+    /// How much of the picture's foot the transport has now.
+    lift: f32,
 }
 
 impl Render for StageView {
@@ -425,7 +440,7 @@ impl Render for StageView {
         let interactions_on = session.prefs.interactions_overlay;
         let interactions = if interactions_on {
             let fps = session.timeline().rate().max(1.0);
-            let at = self.skim.unwrap_or(session.state.position);
+            let at = session.state.position;
             picture::active_interactions(&session.interactions, at, (2.0 / fps).max(0.12))
         } else {
             Vec::new()
@@ -450,6 +465,23 @@ impl Render for StageView {
         let stand_in = self.standing_in(framed, !posters.is_empty(), cx);
         let mut context = KeyContext::default();
         context.add(CONTEXT);
+
+        // The transport shows over the picture's foot while the picture
+        // rests, the pointer moves over it or is on the transport, the
+        // playhead is held or the zoom's menu is open; playing with the
+        // pointer away or at rest, the picture is alone.
+        let playing = self.session.read(cx).state.playing;
+        let rested = self.pointer_moved + scene::TRANSPORT_REST;
+        let stirred = self.pointer_over && (self.pointer_on_transport || Instant::now() < rested);
+        if playing && stirred && !self.pointer_on_transport {
+            self.rests.at(rested, cx);
+        }
+        let shows = !playing || stirred || self.seeking || self.zoom_menu.is_some();
+        let to = if shows { 1.0 } else { 0.0 };
+        if (self.controls.target() - to).abs() > f32::EPSILON {
+            self.controls.go(to, scene::FADE);
+        }
+        let controls = self.controls.sample(window);
 
         let scale = window.scale_factor();
         let placed = self.area.get().map(|area| {
@@ -489,42 +521,43 @@ impl Render for StageView {
                 frame_size,
                 preview_card: self.preview_card(cx),
                 mode_badge,
+                lift: layout::TRANSPORT * controls,
             },
             window,
             cx,
         );
+        let width = self
+            .area
+            .get()
+            .map_or(layout::TRANSPORT_ROOMY, |area| f32::from(area.size.width));
 
         div()
+            .id("stage")
             .size_full()
-            .flex()
-            .flex_col()
+            .relative()
             .bg(theme::surround())
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.pointer_over = *over;
+                this.pointer_moved = Instant::now();
+                this.pointer_on_transport &= *over;
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(Self::pointer_moves))
             .child(
                 div()
                     .id("stage-picture")
                     .track_focus(&self.focus_handle)
                     .key_context(context)
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
                     .relative()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
-                    .on_mouse_move(cx.listener(Self::hover))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if !*hovered {
-                            this.end_skim(cx);
-                        }
-                    }))
                     .child(stage)
                     .child(overlays),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    // One surface with the picture's card: no line between
-                    // the picture and what says where it is.
-                    .child(self.transport(cx)),
-            )
+            // Nothing stands round the picture: what moves the playhead is
+            // over its foot, and goes while it plays untouched.
+            .when(controls > 0.001, |stage| {
+                stage.child(self.transport(width, controls, cx))
+            })
     }
 }

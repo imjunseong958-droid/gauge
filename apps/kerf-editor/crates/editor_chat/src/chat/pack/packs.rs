@@ -38,7 +38,7 @@ const SCARF_HERS: &[Dab] = &[
 
 pub const WINTER: Pack = Pack {
     name: "Winter",
-    line: "동지 지나 열흘이면 해가 노루 꼬리만큼 길어진다",
+    line: "What are we making today?",
     wear: [SCARF, SCARF_HERS],
     edge: Some(snow),
     ends: [
@@ -83,7 +83,7 @@ const BLOSSOM: &[Dab] = &[
 
 pub const SPRING: Pack = Pack {
     name: "Spring",
-    line: "우수 경칩에 대동강 물이 풀린다",
+    line: "Start with a rough cut.",
     wear: [BLOSSOM, &[]],
     edge: Some(petals),
     ends: [
@@ -124,7 +124,7 @@ const LEAF: &[Dab] = &[
 
 pub const SUMMER: Pack = Pack {
     name: "Summer",
-    line: "처서가 지나면 모기도 입이 비뚤어진다",
+    line: "Let's tighten the edit.",
     wear: [LEAF, LEAF],
     edge: Some(rain),
     ends: [
@@ -155,7 +155,7 @@ const PERSIMMON: &[Dab] = &[
 
 pub const AUTUMN: Pack = Pack {
     name: "Autumn",
-    line: "가을비는 장인 구레나룻 밑에서도 피한다",
+    line: "What should we cut first?",
     wear: [PERSIMMON, &[]],
     edge: Some(leaves),
     ends: [
@@ -185,7 +185,7 @@ const HAT_HERS: &[Dab] = &[
 /// Not a season: a pack is whatever Kerf thinks of.
 pub const PARTY: Pack = Pack {
     name: "Party",
-    line: "소문난 잔치에 먹을 것 없다",
+    line: "Ready when you are.",
     wear: [HAT, HAT_HERS],
     edge: Some(confetti),
     ends: [
@@ -201,7 +201,7 @@ pub const PARTY: Pack = Pack {
 /// Between packs: the line and the cranes, as they are.
 pub const BETWEEN: Pack = Pack {
     name: "Between packs",
-    line: "가는 날이 장날이다",
+    line: "Back to the edit.",
     wear: [&[], &[]],
     edge: None,
     ends: [&[], &[]],

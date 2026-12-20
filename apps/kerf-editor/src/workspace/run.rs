@@ -293,11 +293,9 @@ impl Workspace {
             }),
             "edit.undo" => session.update(cx, |session, _| session.undo()),
             "edit.redo" => session.update(cx, |session, _| session.redo()),
-            "playback.toggle" => {
-                // A skim ends first, so kerfd is back at the playhead before it plays.
-                self.stage.update(cx, |stage, cx| stage.end_skim(cx));
-                session.update(cx, |session, _| session.toggle_playback());
-            }
+            "playback.toggle" => session.update(cx, |session, _| {
+                session.toggle_playback();
+            }),
             "playback.goToStart" => session.update(cx, |session, _| session.seek(0.0, false)),
             "playback.goToEnd" => session.update(cx, |session, _| {
                 let end = session.state.program_length();
@@ -363,7 +361,7 @@ impl Workspace {
 
 /// One frame on from `position`, or `frames` back, on the frame grid at
 /// `rate` frames a second: the playhead rounded to its frame first (after a
-/// skim or the clock it can sit between frames), never before the start.
+/// drag or the clock it can sit between frames), never before the start.
 pub fn frame_step(position: f64, rate: f64, frames: i64) -> f64 {
     let rate = if rate.is_finite() && rate > 0.0 {
         rate

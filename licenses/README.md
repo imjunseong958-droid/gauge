@@ -32,7 +32,6 @@ compiles them in, and every package carries the licenses in its `fonts` folder.
 | `IBMPlexSans-Regular.ttf`, `IBMPlexSans-Medium.ttf`, `IBMPlexSansKR-Regular.ttf`, `IBMPlexSansKR-Medium.ttf`, `IBMPlexMono-Regular.ttf`, `IBMPlexMono-Medium.ttf` | IBM Corp. | https://github.com/IBM/plex (`packages/plex-sans`, `packages/plex-sans-kr` (`ttf/hinted`), `packages/plex-mono`, each under `fonts/complete/ttf`); license in `IBMPlex-LICENSE.txt` | OFL-1.1 |
 | `NotoSerif-Regular.ttf` | The Noto Project Authors | https://github.com/notofonts/latin-greek-cyrillic | OFL-1.1 |
 | `NanumMyeongjo-Regular.ttf` | NHN Corporation | https://github.com/google/fonts/tree/main/ofl/nanummyeongjo | OFL-1.1 |
-| `SongMyung-Regular.ttf` | The SongMyung Project Authors | https://github.com/google/fonts/tree/main/ofl/songmyung | OFL-1.1 |
 
 ## The photographs in the icon
 

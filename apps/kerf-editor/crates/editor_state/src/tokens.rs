@@ -14,8 +14,6 @@ pub const PRETENDARD_FAMILY: &str = "Pretendard";
 pub const PLEX_HANGUL_FAMILY: &str = "IBM Plex Sans KR";
 pub const SERIF_FAMILY: &str = "Noto Serif";
 pub const SERIF_HANGUL_FAMILY: &str = "NanumMyeongjo";
-/// The face of the one line over a new conversation's composer.
-pub const LINE_FAMILY: &str = "Song Myung";
 
 /// The faces the interface can be set in (Settings ▸ Appearance ▸
 /// Interface font), each with the mono it brings. `Serif` is the one face

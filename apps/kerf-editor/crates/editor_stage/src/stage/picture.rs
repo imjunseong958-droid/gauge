@@ -1,6 +1,6 @@
-//! Where the picture sits on the stage and how it is painted: framed in a
-//! neutral studio mat (1:1 snapped to device pixels), drawn whole at its own
-//! shape or at the viewer's zoom, with the side of a change reel wiping away,
+//! Where the picture sits on the stage and how it is painted: filling its
+//! card (1:1 snapped to device pixels), drawn whole at its own shape or at
+//! the viewer's zoom, with the side of a change reel wiping away,
 //! the Before still sweeping over it, optional safe zones, and the activity
 //! light round its edge.
 
@@ -9,10 +9,10 @@ use super::reel::paint_compare;
 use super::StageView;
 use editor_session::session::Session;
 use editor_state::model::TimelineShow;
-use editor_ui::theme::{self, layout, over_picture, radius};
+use editor_ui::theme::{self, over_picture, radius};
 use gpui::{
     canvas, fill, point, prelude::*, px, quad, size, BorderStyle, Bounds, ContentMask, Context,
-    Corners, Pixels, Point, RenderImage, Rgba, Window,
+    Corners, Pixels, RenderImage, Rgba, Window,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,9 +25,6 @@ pub(super) const TITLE_SAFE: f32 = 0.05;
 const SAFE_TICK: f32 = 16.0;
 /// Points across the cross at the picture's centre.
 const SAFE_CROSS: f32 = 12.0;
-
-/// A point in the stage's coordinate space.
-pub(super) type Pt = (f64, f64);
 
 /// Width over height of what `session`'s picture shows: the sequence's
 /// format; a first cut proposed on an empty program brings its own; with
@@ -105,13 +102,11 @@ pub fn snap_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 }
 
 pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement {
-    // The picture fills its card but for a slim rim, its corners inside the
-    // card's own.
-    let margin = px(layout::PICTURE_RIM);
+    // The picture is its card: it fills it, its corners the card's own.
     let mat = px(0.0);
     let room = size(
-        (area.size.width - margin * 2.0).max(px(40.0)),
-        (area.size.height - margin * 2.0).max(px(40.0)),
+        area.size.width.max(px(40.0)),
+        area.size.height.max(px(40.0)),
     );
     let inner = size(room.width - mat * 2.0, room.height - mat * 2.0);
     let (width, height) = if f32::from(inner.width) / f32::from(inner.height) > aspect {
@@ -136,7 +131,7 @@ pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement 
             picture.size.height + mat * 2.0,
         ),
     );
-    let picture_radius = px((radius::PANEL - layout::PICTURE_RIM).max(0.0));
+    let picture_radius = px(radius::PANEL);
     let frame_radius = picture_radius + mat;
     Placement {
         frame,
@@ -197,14 +192,6 @@ pub fn zoomed(card: Bounds<Pixels>, frame: (u32, u32), zoom: f32, scale: f32) ->
         ),
         shown,
     )
-}
-
-pub(super) fn to_pt(at: Point<Pixels>) -> Pt {
-    (f64::from(f32::from(at.x)), f64::from(f32::from(at.y)))
-}
-
-pub(super) fn to_point((x, y): Pt) -> Point<Pixels> {
-    point(px(x as f32), px(y as f32))
 }
 
 // ------------------------------------------------------------------ canvas
@@ -311,8 +298,8 @@ impl StageView {
     }
 
     /// The canvas the picture is painted on, filling the stage. As it is
-    /// laid out it keeps where the stage and the picture are for skimming
-    /// and flights; pictures let go of since it last drew leave the
+    /// laid out it keeps where the stage and the picture are for a press
+    /// and for flights; pictures let go of since it last drew leave the
     /// atlas then, as nothing drawn from now on shows them.
     pub(super) fn picture_canvas(
         &self,

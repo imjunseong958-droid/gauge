@@ -49,13 +49,6 @@ pub fn popup_hover() -> Rgba {
 pub fn ink() -> Rgba {
     rgb(0xece6da)
 }
-/// The line over a new conversation's composer: above its cut, and below.
-pub fn line_over() -> Rgba {
-    rgb(0xf4f1ea)
-}
-pub fn line_under() -> Rgba {
-    rgb(0xa29e96)
-}
 /// Secondary text, icon default.
 pub fn ink2() -> Rgba {
     rgb(0xada79b)
@@ -327,15 +320,15 @@ pub mod text {
     use super::{style, TypeStyle};
     pub const BODY: TypeStyle = style(13.0, 20.0, false, false);
     pub const BODY_NAME: TypeStyle = style(13.0, 20.0, true, false);
-    pub const SIDE: TypeStyle = style(15.0, 20.0, false, false);
-    pub const SIDE_NAME: TypeStyle = style(15.0, 20.0, true, false);
-    pub const SIDE_NOTE: TypeStyle = style(14.0, 20.0, false, false);
-    pub const DISPLAY: TypeStyle = style(34.0, 44.0, true, false);
-    pub const READING: TypeStyle = style(16.0, 26.0, false, false);
-    pub const TITLE: TypeStyle = style(14.0, 20.0, true, false);
+    pub const SIDE: TypeStyle = style(14.0, 20.0, false, false);
+    pub const SIDE_NAME: TypeStyle = style(14.0, 20.0, true, false);
+    pub const SIDE_NOTE: TypeStyle = style(13.0, 20.0, false, false);
+    pub const DISPLAY: TypeStyle = style(28.0, 36.0, true, false);
+    pub const READING: TypeStyle = style(15.0, 24.0, false, false);
+    pub const TITLE: TypeStyle = style(13.0, 20.0, true, false);
     /// All work's name over its list, and a conversation's name in it.
-    pub const SHEET_TITLE: TypeStyle = style(28.0, 36.0, true, false);
-    pub const SHEET_NAME: TypeStyle = style(16.0, 22.0, false, false);
+    pub const SHEET_TITLE: TypeStyle = style(24.0, 32.0, true, false);
+    pub const SHEET_NAME: TypeStyle = style(15.0, 22.0, false, false);
     pub const CONTROL: TypeStyle = style(12.0, 16.0, false, false);
     pub const CONTROL_STRONG: TypeStyle = style(12.0, 16.0, true, false);
     pub const META: TypeStyle = style(11.0, 16.0, false, false);
@@ -343,20 +336,20 @@ pub mod text {
     pub const TIMECODE: TypeStyle = style(12.0, 16.0, false, true);
     pub const TIMECODE_STRONG: TypeStyle = style(12.0, 16.0, true, true);
     pub const MONO_SMALL: TypeStyle = style(11.0, 16.0, false, true);
-    pub const CAPTION: TypeStyle = style(15.0, 20.0, false, false);
-    pub const MENU_ITEM: TypeStyle = style(14.0, 20.0, false, false);
-    pub const MENU_QUIET: TypeStyle = style(13.0, 18.0, false, false);
+    pub const CAPTION: TypeStyle = style(14.0, 20.0, false, false);
+    pub const MENU_ITEM: TypeStyle = style(13.0, 20.0, false, false);
+    pub const MENU_QUIET: TypeStyle = style(12.0, 18.0, false, false);
     /// The line over a new conversation's composer, at its largest: set
     /// smaller where the column is too narrow for it on one line, never
     /// under `LINE_LEAST` points.
-    pub const LINE: TypeStyle = style(36.0, 48.0, false, false);
+    pub const LINE: TypeStyle = style(26.0, 34.0, true, false);
     pub const LINE_LEAST: f32 = 13.0;
 }
 
 // The faces and their families: the settings keep a face, so they are defined
 // with the settings in editor_state, which names no gpui.
 pub use editor_state::tokens::{
-    system_family, Face, ReadingFace, INTER_FAMILY, JETBRAINS_FAMILY, LINE_FAMILY, MONO_FAMILY,
+    system_family, Face, ReadingFace, INTER_FAMILY, JETBRAINS_FAMILY, MONO_FAMILY,
     PLEX_HANGUL_FAMILY, PRETENDARD_FAMILY, SERIF_FAMILY, SERIF_HANGUL_FAMILY, UI_FAMILY,
 };
 
@@ -404,6 +397,9 @@ pub mod motion {
     pub const HOVER: Duration = ms(120);
     /// Popovers and fades.
     pub const FADE: Duration = ms(160);
+    /// How long the transport stays over a playing picture once the pointer
+    /// over it has come to rest.
+    pub const TRANSPORT_REST: Duration = ms(2500);
     /// The segmented control's fill, a switch's knob.
     pub const SEGMENT: Duration = ms(200);
     /// The window's regions moving to a new arrangement (the stage growing).
@@ -472,8 +468,8 @@ pub mod motion {
     pub use editor_state::tokens::motion::{
         NOTICE_BRIEF_HOLD, NOTICE_ERROR_HOLD, NOTICE_HOLD, NOTICE_LONG_HOLD, NOTICE_SHORT_HOLD,
     };
-    /// How long the pointer rests, skimming the picture or the lanes or
-    /// dragging the playhead, before the frame under it is asked for exactly.
+    /// How long the pointer rests, dragging the playhead, before the frame
+    /// under it is asked for exactly.
     pub const SCRUB_SETTLE: Duration = ms(50);
     /// Points Settings' pages come up.
     pub const PAGE_RISE: f32 = 16.0;
@@ -481,10 +477,8 @@ pub mod motion {
     pub const APPEAR_RISE: f32 = 10.0;
     /// The light's tail, a share of the way round.
     pub const EDGE_TAIL: f32 = 0.22;
-    /// Points the light is wide, outside the picture's edge.
+    /// Points the light is wide, inside the picture's edge.
     pub const EDGE_WIDTH: f32 = 2.0;
-    /// And how far out from it.
-    pub const EDGE_GAP: f32 = 1.0;
     /// The rest of the ring, under the light, as a share of it.
     pub const EDGE_REST: f32 = 0.28;
     /// The ring under Reduce Motion, whole and steady, with no light running.
@@ -551,23 +545,18 @@ pub mod motion {
     /// title is drawn: it moves in steps, not every frame.
     pub const TITLE_SHIMMER_STEPS: u32 = 66;
 
-    /// What stands on the chat box moves in beats, a picture to a beat
-    /// (`editor_chat`'s pack): a beat of the cranes' walk, and of what
-    /// falls onto the box; of their shifting from leg to leg in a
-    /// conversation under way; of a peck while Kerf works; of the call as
-    /// an answer comes; of sleep.
+    /// What stands on a new conversation's chat box changes its picture
+    /// in beats (`editor_chat`'s pack): a beat of the cranes' walk.
     pub const PERCH_BEAT: Duration = ms(230);
-    pub const PERCH_IDLE_BEAT: Duration = ms(400);
-    pub const PERCH_WORK_BEAT: Duration = ms(260);
-    pub const PERCH_READY_BEAT: Duration = ms(300);
-    pub const PERCH_REST_BEAT: Duration = ms(700);
+    /// Where a crane walks to, and what falls onto the box, is placed anew
+    /// this often: under a frame of any screen, so each frame the window
+    /// draws has it a little further on.
+    pub const PERCH_FRAME: Duration = ms(8);
     /// How often a crane blinks, and how long its eye is shut.
     pub const PERCH_BLINK: Duration = ms(4600);
     pub const PERCH_BLINK_SHUT: Duration = ms(184);
     /// How long after her mate a crane blinks, so the two never blink as one.
     pub const PERCH_BLINK_APART: Duration = ms(1900);
-    /// How long the box is left alone before a crane sleeps.
-    pub const PERCH_SLEEPS_AFTER: Duration = ms(480_000);
     /// A new conversation's composer coming down to the window's foot as
     /// the conversation begins.
     pub const COMPOSER_SETTLE: Duration = ms(520);
@@ -621,26 +610,30 @@ pub mod layout {
     /// A new conversation's composer stands this share of the room left
     /// over up from the window's foot, its line over it.
     pub const START_UNDER: f32 = 0.47;
-    /// The line's cut: how far it leans from level (degrees, rising
-    /// towards the far end), how far down the words it crosses, and how
-    /// thick it is, as shares of the words' height along the lean.
-    pub const LINE_CUT_TILT: f32 = 1.1;
-    pub const LINE_CUT_AT: f32 = 0.53;
-    pub const LINE_CUT_GAP: f32 = 0.035;
     /// The least kept each side of the line.
     pub const LINE_MARGIN: f32 = 32.0;
-    pub const TRANSPORT: f32 = 56.0;
-    /// The transport's round Play, and the line beside it that stands where
-    /// a timeline's playhead would.
-    pub const TRANSPORT_PLAY: f32 = 36.0;
-    pub const TRANSPORT_SLIT: (f32, f32) = (2.0, 24.0);
-    /// The rim of the card left round the picture.
-    pub const PICTURE_RIM: f32 = 6.0;
-    /// The picture in the conversation's column: the air between it and
-    /// the composer, and the most of the conversation's height it takes.
+    /// The transport over the foot of the picture, and the shade under it
+    /// that its controls read on, which goes up into the picture to nothing.
+    pub const TRANSPORT: f32 = 52.0;
+    pub const TRANSPORT_SHADE: f32 = 104.0;
+    /// A picture narrower than this has room for Play, the time and the
+    /// sound only.
+    pub const TRANSPORT_ROOMY: f32 = 420.0;
+    /// The transport's Play; and its bar, which says how far through the
+    /// program the playhead is: the room a press on it has, how thick it
+    /// is drawn, and the knob the pointer takes along it.
+    pub const TRANSPORT_PLAY: f32 = 30.0;
+    pub const TRANSPORT_SEEK: f32 = 14.0;
+    pub const TRANSPORT_SEEK_BAR: f32 = 3.0;
+    pub const TRANSPORT_SEEK_KNOB: f32 = 11.0;
+    /// The picture at the top of the conversation's column: the air
+    /// between it and the toolbar, the most of the room's height it takes
+    /// and the least it is given; and the least of that height left to
+    /// the conversation under it, which is what the room is for.
     pub const DOCK_GAP: f32 = 12.0;
-    pub const DOCK_MOST: f32 = 0.62;
-    pub const DOCK_LEAST: f32 = 200.0;
+    pub const DOCK_MOST: f32 = 0.40;
+    pub const DOCK_LEAST: f32 = 160.0;
+    pub const CONVERSATION_LEAST: f32 = 180.0;
     /// The widest why a rendered preview is needed is said before the
     /// stage's Render preview button; the rest in its tip.
     pub const PREVIEW_REASON_MOST: f32 = 320.0;
@@ -779,21 +772,6 @@ pub fn prose_font(weight: FontWeight) -> gpui::Font {
     font(reading_face().family(face()), weight, false)
 }
 
-/// The font of the line over a new conversation's composer: the one
-/// brushed face, with what it lacks from the serif Hangul.
-pub fn line_font() -> gpui::Font {
-    gpui::Font {
-        family: LINE_FAMILY.into(),
-        features: gpui::FontFeatures::default(),
-        fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
-            SERIF_HANGUL_FAMILY.to_owned(),
-            PRETENDARD_FAMILY.to_owned(),
-        ])),
-        weight: FontWeight::NORMAL,
-        style: gpui::FontStyle::Normal,
-    }
-}
-
 pub fn mono_font(weight: FontWeight) -> gpui::Font {
     font(face().mono(), weight, true)
 }
@@ -886,7 +864,6 @@ pub fn bundled_fonts() -> Vec<std::borrow::Cow<'static, [u8]>> {
         "Pretendard-Medium.ttf",
         "NotoSerif-Regular.ttf",
         "NanumMyeongjo-Regular.ttf",
-        "SongMyung-Regular.ttf",
     ]
 }
 
@@ -918,6 +895,23 @@ pub mod over_picture {
     /// The neutral studio frame surrounding the picture.
     pub fn bezel() -> Rgba {
         rgb(0x09090b)
+    }
+    /// The shade the transport's controls read on, at the picture's foot
+    /// (black, 72%); words that say less there (white, 70%); and the
+    /// transport's bar where the playhead has not been (white, 30%).
+    pub fn shade() -> Rgba {
+        rgba(0x000000b8)
+    }
+    pub fn quiet_ink() -> Rgba {
+        rgba(0xffffffb3)
+    }
+    pub fn rail() -> Rgba {
+        rgba(0xffffff4d)
+    }
+    /// What a control over the picture is filled with under the pointer
+    /// (white, 16%).
+    pub fn hover() -> Rgba {
+        rgba(0xffffff29)
     }
     /// The ground under the caption at the playhead, and its words.
     pub fn caption_ground() -> Rgba {

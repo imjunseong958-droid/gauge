@@ -1,4 +1,4 @@
-//! The picture: the studio preview monitor, transport, skimming, and stand-ins.
+//! The picture: the studio preview monitor, its transport and bar, and stand-ins.
 
 use crate::support::event;
 use gpui::{point, px, size, Bounds};
@@ -9,10 +9,10 @@ use kerf_editor::chip;
 use kerf_editor::model::{Snapshot, SnapshotShow, Timeline};
 use kerf_editor::session::{fitted_size, resample_bgra};
 use kerf_editor::stage::{
-    base64_decode, hud, kerf_cutting, meter_bar_fill, next_volume_step, now_showing, placed_clips,
+    base64_decode, hud, kerf_cutting, meter_bar_fill, next_volume_step, placed_clips,
     poster_source, preview_chip_words, preview_offer, previewed_version, releases_cover,
-    snap_bounds, transport_reasons, transport_reasons_typed, transport_tip, volume_button_label,
-    wide, zoom_words, zoomed, Heard, Kept, PreviewOffer, TRANSPORT, WIDE_FROM, ZOOMS,
+    seek_share, snap_bounds, transport_reasons, transport_reasons_typed, transport_tip,
+    volume_button_label, wide, zoom_words, zoomed, PreviewOffer, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -79,67 +79,30 @@ proptest! {
     }
 }
 
-// ------------------------------------------------------------ skimming
-
-#[test]
-fn clocks_that_answer_the_skim_leave_the_playhead() {
-    let mut kept = Kept::new(0.0);
-    kept.show(4.75);
-    kept.show(5.25);
-    assert_eq!(kept.hear(4.75), Heard::Shown);
-    assert_eq!(kept.hear(5.25), Heard::Shown);
-    assert_eq!(kept.hear(0.0), Heard::Playhead);
-    assert_eq!(kept.playhead(), 0.0);
-}
-
-#[test]
-fn kerfd_answers_in_order_so_older_times_are_let_go() {
-    let mut kept = Kept::new(0.0);
-    for time in [1.0, 2.0, 3.0] {
-        kept.show(time);
-    }
-    assert_eq!(kept.hear(2.0), Heard::Shown);
-    // Sent before the one answered: never answered after it.
-    assert_eq!(kept.hear(1.0), Heard::Elsewhere);
-    assert_eq!(kept.hear(3.0), Heard::Shown);
-}
-
-#[test]
-fn a_key_that_moves_the_playhead_is_kept_from_there() {
-    let mut kept = Kept::new(0.0);
-    kept.show(4.75);
-    let frame = 1.0 / 24.0;
-    assert!(kept.holds(0.0));
-    assert!(!kept.holds(frame));
-    kept.moved_to(frame);
-    assert!(kept.holds(frame));
-    // A late answer to the skim still does not move it.
-    assert_eq!(kept.hear(4.75), Heard::Shown);
-    assert_eq!(kept.hear(frame), Heard::Playhead);
-}
+// ------------------------------------------------------------ the bar
 
 proptest! {
+    /// A pointer along the transport's bar is that far through the
+    /// program: none of it before the bar, all of it past its end, and
+    /// further along is never earlier.
     #[test]
-    fn every_time_shown_is_heard_as_shown_in_order(
-        playhead in 0.0f64..60.0,
-        times in prop::collection::vec(0.0f64..60.0, 1..40),
+    fn the_bar_takes_the_playhead_where_the_pointer_is(
+        left in 0.0f32..900.0, width in 40.0f32..1200.0, x in -200.0f32..2400.0, on in 0.0f32..40.0,
     ) {
-        let times: Vec<f64> = times
-            .into_iter()
-            .filter(|time| (time - playhead).abs() > 0.01)
-            .collect();
-        let mut kept = Kept::new(playhead);
-        for time in &times {
-            kept.show(*time);
-        }
-        // kerfd answers the newest of a run of seeks at least.
-        if let Some(last) = times.last() {
-            prop_assert_eq!(kept.hear(*last), Heard::Shown);
-        }
-        prop_assert_eq!(kept.hear(playhead), Heard::Playhead);
-        prop_assert!(kept.holds(playhead));
-        prop_assert_eq!(kept.playhead(), playhead);
+        let share = seek_share(x, left, width);
+        prop_assert!((0.0..=1.0).contains(&share));
+        prop_assert_eq!(seek_share(left - on, left, width), 0.0);
+        prop_assert_eq!(seek_share(left + width + on, left, width), 1.0);
+        prop_assert!(seek_share(x + on, left, width) >= share);
+        let middle = seek_share(left + width / 2.0, left, width);
+        prop_assert!((middle - 0.5).abs() < 1e-4);
     }
+}
+
+#[test]
+fn a_bar_not_laid_out_takes_the_playhead_nowhere() {
+    assert_eq!(seek_share(120.0, 40.0, 0.0), 0.0);
+    assert_eq!(seek_share(120.0, 40.0, f32::NAN), 0.0);
 }
 
 // ------------------------------------------------------------ making chips
@@ -789,35 +752,6 @@ fn typed_transport_reasons_match_json_and_scale_cache_is_deterministic() {
     let cache_hit = resample_bgra(&rgba, sw, sh, 48, 32).expect("cache hit");
     assert_eq!(baseline, after_eviction);
     assert_eq!(baseline, cache_hit);
-}
-
-// ------------------------------------------------------------ what shows now
-
-/// Under the picture, where a timeline's playhead stood: which clip shows
-/// at the playhead, out of how many, and what it goes by.
-#[test]
-fn the_transport_names_the_clip_at_the_playhead() {
-    let cut: Timeline = serde_json::from_value(serde_json::json!({
-        "tracks": [
-            { "id": "A1", "type": "audio", "clips": [
-                { "id": "a", "timelineStart": 0.0, "duration": 12.0, "name": "Music" } ] },
-            { "id": "V1", "type": "video", "clips": [
-                { "id": "c2", "timelineStart": 4.0, "duration": 4.0 },
-                { "id": "c1", "timelineStart": 0.0, "duration": 4.0, "name": "First sight of the sea" },
-                { "id": "c3", "timelineStart": 8.0, "duration": 4.0, "name": "  " } ] }
-        ]
-    }))
-    .expect("a timeline");
-    assert_eq!(
-        now_showing(&cut, 0.0),
-        Some((1, 3, "First sight of the sea".to_owned()))
-    );
-    assert_eq!(now_showing(&cut, 3.99).map(|shown| shown.0), Some(1));
-    // A clip with no name of its own goes by its place.
-    assert_eq!(now_showing(&cut, 4.0), Some((2, 3, "Clip 2".to_owned())));
-    assert_eq!(now_showing(&cut, 99.0), Some((3, 3, "Clip 3".to_owned())));
-    assert_eq!(now_showing(&cut, -1.0).map(|shown| shown.0), Some(1));
-    assert_eq!(now_showing(&Timeline::default(), 0.0), None);
 }
 
 #[test]

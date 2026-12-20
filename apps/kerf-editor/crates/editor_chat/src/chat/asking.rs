@@ -337,14 +337,9 @@ impl ChatView {
     pub(super) fn turn_ended(&mut self, cx: &mut Context<Self>) {
         let stopped = std::mem::take(&mut self.stopping);
         self.clock = None;
-        // The crane on the composer calls for an answer, not for a turn
-        // stopped or failed.
-        let failed = matches!(
-            self.session.read(cx).state.work.state.as_str(),
-            "aborted" | "failed"
-        );
-        self.woke = std::time::Instant::now();
-        self.answered = (!stopped && !failed).then_some(self.woke);
+        // What was unfolded of the turn under way is not unfolded of the next.
+        self.folds
+            .retain(|fold, _| !fold.starts_with(super::working::LIVE_FOLD_OF));
         let about = self.queued.about().cloned();
         let Some((text, at)) = self.queued.take() else {
             cx.notify();

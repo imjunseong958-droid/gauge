@@ -1,6 +1,8 @@
 //! The picture in the conversation: the studio video monitor (`StageView`)
-//! comes up in the conversation's column, over the composer, as an answer
-//! does ([`dock_rest`]); no panel opens beside the conversation.
+//! comes down at the top of the conversation's column, under the toolbar
+//! ([`dock_rest`]), and the conversation has the room between it and the
+//! composer; no panel opens beside the conversation. Over the composer it
+//! took the room the words were to be read in.
 //! Where the stage puts the picture in its slot ([`picture_in`]).
 
 use super::{Regions, Workspace};
@@ -98,22 +100,19 @@ impl Workspace {
             .w(px(width))
             .h(px((height * regions.panel).max(0.0)))
             .relative()
+            // The card is the picture and nothing round it: its corners
+            // and its shadow, the deepest in the room.
             .rounded(px(theme::radius::PANEL))
             .overflow_hidden()
-            .border_1()
-            .border_color(theme::line())
-            // The monitor is what the room is for: the deepest shadow in it.
             .shadow(theme::lift(24.0))
             .opacity(stage_shows.min(regions.panel.clamp(0.0, 1.0)))
             .child(
-                // Inside the card's line, which the stage's foot would
-                // otherwise paint over.
                 div()
                     .absolute()
-                    .top(px(1.0))
-                    .left(px(1.0))
-                    .w(px((width - 2.0).max(0.0)))
-                    .h(px((height - 2.0).max(0.0)))
+                    .top_0()
+                    .left_0()
+                    .w(px(width))
+                    .h(px(height))
                     .child(self.stage.clone())
                     // Where the stage is, for a frame to fly from,
                     // and where the panel was as it was laid out.
@@ -132,8 +131,7 @@ impl Workspace {
 }
 
 /// Where the stage puts a `width` × `height` picture within `slot` (the
-/// stage, its transport under it): in its room, inset as the
-/// stage insets its studio mat, at its own aspect, centred.
+/// stage): as large as it goes in there at its own aspect, centred.
 pub fn picture_within(slot: Bounds<Pixels>, width: u32, height: u32) -> Bounds<Pixels> {
     let aspect = if width == 0 || height == 0 {
         16.0 / 9.0
@@ -145,10 +143,9 @@ pub fn picture_within(slot: Bounds<Pixels>, width: u32, height: u32) -> Bounds<P
 
 /// [`picture_within`] for a picture `aspect` wide to its height.
 pub fn picture_in(slot: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
-    let area_height = (f32::from(slot.size.height) - STAGE_FOOT).max(1.0);
-    let inset = STAGE_MARGIN + STAGE_MAT;
-    let room_width = (f32::from(slot.size.width) - inset * 2.0).max(1.0);
-    let room_height = (area_height - inset * 2.0).max(1.0);
+    let area_height = f32::from(slot.size.height).max(1.0);
+    let room_width = f32::from(slot.size.width).max(1.0);
+    let room_height = area_height;
     let aspect = if aspect.is_finite() && aspect > 0.0 {
         aspect
     } else {
@@ -168,41 +165,32 @@ pub fn picture_in(slot: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
     )
 }
 
-/// The stage's air round its studio frame, and the frame's neutral mat
-/// (matching `editor_stage::stage::picture::place`).
-const STAGE_MARGIN: f32 = layout::PICTURE_RIM;
-const STAGE_MAT: f32 = 0.0;
-
-/// What stands under the picture in the stage: its transport.
-const STAGE_FOOT: f32 = layout::TRANSPORT;
-
-/// Where the picture's card rests in the window: in the conversation's
-/// column where the conversation last kept its room (`room`: its foot is
-/// the composer's top), else in the middle of the main column over where
-/// the composer stands; as tall as a picture `aspect` wide to its height
-/// needs with the transport under it, at most `DOCK_MOST` of the
-/// conversation's height.
+/// Where the picture's card rests in the window: at the top of the
+/// conversation's column where the conversation last kept its room
+/// (`room`: its top is the room's, under the toolbar and its bars), else
+/// in the middle of the main column under `content_top`. The card is the
+/// picture and no more: `aspect` wide to its height, as wide as the column
+/// where that is at most `DOCK_MOST` of the room's height
+/// (`content_height`) and leaves the conversation `CONVERSATION_LEAST`
+/// over its composer, else as tall as that and in the middle of the
+/// column.
 pub fn dock_rest(
     room: Option<Bounds<Pixels>>,
     aspect: f32,
     main_left: f32,
     main_width: f32,
-    window_height: f32,
+    content_top: f32,
     content_height: f32,
 ) -> Bounds<Pixels> {
-    let (left, width, foot) = match room {
+    let (left, width, top) = match room {
         Some(room) => (
             f32::from(room.origin.x),
             f32::from(room.size.width),
-            f32::from(room.origin.y + room.size.height),
+            f32::from(room.origin.y),
         ),
         None => {
             let width = (main_width - 48.0).clamp(1.0, layout::CONVERSATION_COLUMN);
-            (
-                main_left + (main_width - width) / 2.0,
-                width,
-                window_height - COMPOSER_ROOM,
-            )
+            (main_left + (main_width - width) / 2.0, width, content_top)
         }
     };
     let width = width.max(1.0);
@@ -211,29 +199,33 @@ pub fn dock_rest(
     } else {
         16.0 / 9.0
     };
-    let inset = (STAGE_MARGIN + STAGE_MAT) * 2.0;
-    let wanted = (width - inset).max(1.0) / aspect + inset + STAGE_FOOT;
-    let most = (content_height * layout::DOCK_MOST).max(layout::DOCK_LEAST);
-    let height = wanted.min(most);
+    let most = (content_height * layout::DOCK_MOST)
+        .min(content_height - layout::DOCK_GAP * 2.0 - COMPOSER_ROOM - layout::CONVERSATION_LEAST)
+        .max(layout::DOCK_LEAST);
+    let height = (width / aspect).min(most);
+    let shown = (height * aspect).min(width);
     Bounds::new(
-        point(px(left), px(foot - layout::DOCK_GAP - height)),
-        size(px(width), px(height)),
+        point(px(left + (width - shown) / 2.0), px(top + layout::DOCK_GAP)),
+        size(px(shown), px(height)),
     )
 }
 
-/// The room the conversation keeps over its composer for a card resting
-/// at `dock` that has come up `shown` of the way: the card and the air
-/// under it.
+/// The room the conversation keeps at the top of its column for a card
+/// resting at `dock` that has come down `shown` of the way: the air over
+/// the card, the card, and the air between it and the conversation's
+/// words.
 pub fn dock_room(dock: Bounds<Pixels>, shown: f32) -> f32 {
-    (f32::from(dock.size.height) + layout::DOCK_GAP) * shown.clamp(0.0, 1.0)
+    (f32::from(dock.size.height) + layout::DOCK_GAP * 2.0) * shown.clamp(0.0, 1.0)
 }
 
 /// Where the top of a card resting at `dock` is in the window once it has
-/// come up `shown` of the way from the composer's top.
+/// come down `shown` of the way from under the toolbar: all the way its
+/// foot is as much of the gap over the foot of the room kept for it
+/// ([`dock_room`]) as its top is under the room's top.
 pub fn dock_top(dock: Bounds<Pixels>, shown: f32) -> f32 {
-    f32::from(dock.origin.y + dock.size.height) + layout::DOCK_GAP - dock_room(dock, shown)
+    f32::from(dock.origin.y) - layout::DOCK_GAP * (1.0 - shown.clamp(0.0, 1.0))
 }
 
-/// Where the composer's top stands above the window's foot before the
-/// conversation has been laid out.
-const COMPOSER_ROOM: f32 = 132.0;
+/// The room a composer of one line takes at the window's foot: its box,
+/// the chips under it, and the air under those.
+const COMPOSER_ROOM: f32 = 150.0;

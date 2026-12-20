@@ -22,18 +22,18 @@ use std::time::{Duration, Instant};
 impl Workspace {
     /// The toolbar's title: the open conversation's name (the field it
     /// becomes while it is renamed there), pressed for its menu and its tip
-    /// saying when the project was edited; after it, what stands in the way,
-    /// in red, else the project.
+    /// saying which project it is in and when that was edited; after it,
+    /// only what stands in the way, in red. The project's name is not said
+    /// again beside it: a new project's is "Untitled", which read as the
+    /// conversation having no title when it had one.
     pub(super) fn title_row(
         &self,
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let session = self.session.read(cx);
-        let project = session.project_name();
-        // The title is the open conversation's name, the project after it;
-        // with none open, "New conversation" (or the first line of the
-        // request under way).
+        // The title is the open conversation's name; with none open, "New
+        // conversation" (or the first line of the request under way).
         let conversation = session.conversation.as_ref().and_then(|id| {
             session
                 .state
@@ -52,10 +52,9 @@ impl Workspace {
                 })
         });
         let title = conversation.unwrap_or_else(|| session.state.conversation_title());
-        let subtitle: Option<(String, Rgba)> = match self.standing_problem(session, cx) {
-            Some(problem) => Some((problem, theme::neg())),
-            None => Some((project.clone(), theme::ink3())),
-        };
+        let subtitle: Option<(String, Rgba)> = self
+            .standing_problem(session, cx)
+            .map(|problem| (problem, theme::neg()));
         // The title's tip: the project and its sequence after a
         // conversation's name, when it was edited and at which revision.
         let now = now_seconds();

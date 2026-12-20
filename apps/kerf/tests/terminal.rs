@@ -4890,7 +4890,8 @@ fn the_terminal_agent_decides_only_its_own_proposals_and_stages_as_an_agent() {
         tool_call(
             "call_2",
             "tx",
-            serde_json::json!({"baseRevision": 0, "ops": [{"op": "delete", "clips": ["c1"]}]}),
+            // Staged by name: with no mode it would be accepted, as `auto` allows.
+            serde_json::json!({"baseRevision": 0, "mode": "stage", "ops": [{"op": "delete", "clips": ["c1"]}]}),
         ),
     ]);
     std::fs::write(directory.join("agent.json"), r#"{"permissions": "auto"}"#).unwrap();

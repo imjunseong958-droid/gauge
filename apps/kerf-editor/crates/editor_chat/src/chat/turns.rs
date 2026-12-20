@@ -3,6 +3,9 @@
 //! ("Worked for …", which unfolds what it thought and its steps), the card of what it proposed,
 //! the cards of what it asked to have made and the files it made for you to
 //! take; and under each, Copy, or Ask again where it failed or was stopped.
+//! What the last of Kerf's turns did is kept over the composer too, as a bar
+//! that opens on its steps and files ([`ChatView::work_bar`]), where the
+//! conversation has no picture's card there.
 
 use super::working::{step_icon, thought_headline};
 use super::ChatView;
@@ -11,11 +14,11 @@ use editor_state::model::{self, Proposal, Speaker, Turn, TurnShow};
 use editor_ui::icons::Icon;
 use editor_ui::motion;
 use editor_ui::selectable;
-use editor_ui::theme::{self, motion as scene, text};
+use editor_ui::theme::{self, layout, motion as scene, text};
 use editor_ui::ui;
 use gpui::{
-    div, prelude::*, px, AnimationExt, AnyElement, ClipboardItem, Context, ElementId, SharedString,
-    Window,
+    canvas, div, prelude::*, px, radians, AnimationExt, AnyElement, ClipboardItem, Context,
+    ElementId, SharedString, Transformation, Window,
 };
 use std::collections::HashMap;
 
@@ -364,29 +367,7 @@ impl ChatView {
             );
         }
         if !turn.steps.is_empty() {
-            how = how.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(theme::space::S4))
-                    .pl(px(10.0))
-                    .border_l_1()
-                    .border_color(theme::line())
-                    .children(turn.steps.iter().enumerate().map(|(step_index, step)| {
-                        let failed = turn.failed_steps.contains(&step_index);
-                        let (icon, icon_color, ink) = if failed {
-                            (Icon::Close, theme::neg(), theme::neg())
-                        } else {
-                            (step_icon(step), theme::ink3(), theme::ink2())
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(theme::space::S6))
-                            .child(icon.view(12.0, icon_color))
-                            .child(ui::line(step.clone(), text::CONTROL, ink))
-                    })),
-            );
+            how = how.child(steps_column(turn));
         }
         column.child(how.with_animation(
             ElementId::Name(format!("{key}-open").into()),
@@ -394,6 +375,181 @@ impl ChatView {
             |how, t| how.opacity(t),
         ))
     }
+
+    /// What Kerf did last, kept over the composer: one line that says how
+    /// long its last turn worked, in how many steps, and how many files it
+    /// made, which opens upward on the steps and the files when pressed.
+    /// None while a turn runs here (the working line says it), and where
+    /// the last turn took no step and made no file.
+    pub(super) fn work_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let session = self.session.read(cx);
+        let here = session.state.work.conversation == session.conversation;
+        if here && session.state.work.busy() {
+            return None;
+        }
+        let turn = session
+            .state
+            .open_conversation
+            .as_ref()?
+            .items
+            .iter()
+            .rev()
+            .find(|turn| turn.speaker() == Speaker::Kerf)?
+            .clone();
+        if turn.steps.is_empty() && turn.files.is_empty() {
+            return None;
+        }
+        let key = format!("result-{}", turn.id);
+        let open = self.is_open(&key);
+        let turned = self
+            .folds
+            .get(&key)
+            .map_or(0.0, |tween| tween.sample(window));
+        let words = work_bar_words(turn.seconds, turn.steps.len(), turn.files.len());
+        let failed = turn.failed_steps.len();
+        let toggle = key.clone();
+        let head = div()
+            .id(ElementId::Name(key.clone().into()))
+            .h(px(layout::RESULT_BAR - 2.0))
+            .px(px(theme::space::S8))
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S8))
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(layout::RESULT_THUMB))
+                    .rounded(px(theme::radius::SMALL))
+                    .bg(theme::raised())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::Check.view(14.0, theme::ink2())),
+            )
+            .child(ui::line(words, text::CONTROL_STRONG, theme::ink()).min_w_0())
+            .when(failed > 0, |head| {
+                head.child(ui::label(
+                    format!("· {failed} failed"),
+                    text::CONTROL,
+                    theme::neg(),
+                ))
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::ChevronUp
+                            .view(16.0, theme::ink2())
+                            .with_transformation(Transformation::rotate(radians(
+                                std::f32::consts::PI * turned,
+                            ))),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx)));
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(theme::radius::PANEL))
+            .bg(theme::card())
+            .border_1()
+            .border_color(theme::line2())
+            .overflow_hidden();
+        if open {
+            let mut how = div()
+                .id(ElementId::Name(format!("{key}-how").into()))
+                .max_h(px(layout::RESULT_WORK_MOST))
+                .overflow_y_scroll()
+                .p(px(theme::space::S12))
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::S8));
+            if !turn.steps.is_empty() {
+                how = how.child(steps_column(&turn));
+            }
+            let rows = format!("bar-{}", turn.id);
+            for (at, file) in turn.files.iter().enumerate() {
+                how = how.child(self.file_row(&rows, at, file, cx));
+            }
+            card = card.child(how.with_animation(
+                ElementId::Name(format!("{key}-open").into()),
+                motion::animation(scene::FADE),
+                |how, t| how.opacity(t),
+            ));
+            card = card.child(div().flex_none().h(px(1.0)).bg(theme::line()));
+        }
+        let at = self.work_at.clone();
+        Some(
+            div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .justify_center()
+                .px(px(24.0))
+                .pt(px(layout::DOCK_GAP))
+                .pb(px(layout::DOCK_UNDER))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .max_w(px(layout::CONVERSATION_COLUMN))
+                        .child(card.child(head))
+                        .child(
+                            canvas(move |bounds, _, _| at.set(Some(bounds)), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// "Worked for 41s · 3 steps · 2 files": what the bar over the composer
+/// says of Kerf's last turn.
+pub fn work_bar_words(seconds: Option<f64>, steps: usize, files: usize) -> String {
+    let worked = worked_headline(seconds, steps);
+    match files {
+        0 => worked,
+        1 => format!("{worked} · 1 file"),
+        many => format!("{worked} · {many} files"),
+    }
+}
+
+/// The steps `turn` took, one line each, a failed one marked.
+fn steps_column(turn: &Turn) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(theme::space::S4))
+        .pl(px(10.0))
+        .border_l_1()
+        .border_color(theme::line())
+        .children(turn.steps.iter().enumerate().map(|(step_index, step)| {
+            let failed = turn.failed_steps.contains(&step_index);
+            let (icon, icon_color, ink) = if failed {
+                (Icon::Close, theme::neg(), theme::neg())
+            } else {
+                (step_icon(step), theme::ink3(), theme::ink2())
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S6))
+                .child(icon.view(12.0, icon_color))
+                .child(ui::line(step.clone(), text::CONTROL, ink))
+        }))
 }
 
 /// What a finished turn kept of its reasoning, where it kept any.

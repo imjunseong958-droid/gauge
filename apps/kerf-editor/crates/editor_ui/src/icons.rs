@@ -18,6 +18,7 @@ pub enum Icon {
     Media,
     Close,
     ChevronDown,
+    ChevronUp,
     ChevronRight,
     ChevronLeft,
     Undo,
@@ -70,6 +71,7 @@ impl Icon {
             Icon::Media => "media",
             Icon::Close => "close",
             Icon::ChevronDown => "chevron-down",
+            Icon::ChevronUp => "chevron-up",
             Icon::ChevronRight => "chevron-right",
             Icon::ChevronLeft => "chevron-left",
             Icon::Undo => "undo",
@@ -142,6 +144,7 @@ impl Icon {
             }
             Icon::Close => r#"<path d="M4 4l8 8M12 4l-8 8"/>"#,
             Icon::ChevronDown => r#"<path d="M4 6l4 4 4-4"/>"#,
+            Icon::ChevronUp => r#"<path d="M4 10l4-4 4 4"/>"#,
             Icon::ChevronRight => r#"<path d="M6 4l4 4-4 4"/>"#,
             Icon::ChevronLeft => r#"<path d="M10 4L6 8l4 4"/>"#,
             Icon::Undo => {
@@ -228,7 +231,7 @@ impl Icon {
         )
     }
 
-    pub const ALL: [Icon; 41] = [
+    pub const ALL: [Icon; 42] = [
         Icon::Panel,
         Icon::Play,
         Icon::Pause,
@@ -240,6 +243,7 @@ impl Icon {
         Icon::Media,
         Icon::Close,
         Icon::ChevronDown,
+        Icon::ChevronUp,
         Icon::ChevronRight,
         Icon::ChevronLeft,
         Icon::Undo,

@@ -1372,7 +1372,9 @@ fn collect_shown_images(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| raw_path.to_owned())
         } else {
-            shown(project, &real)
+            // `real` has its links followed, so it is named against the root that has too:
+            // the project as it was given may reach the same folder through a link.
+            shown(proj_root.as_deref().unwrap_or(project), &real)
         };
         let mut item = json!({ "path": display_path });
         if let Some(label) = entry.get("label").and_then(Value::as_str)

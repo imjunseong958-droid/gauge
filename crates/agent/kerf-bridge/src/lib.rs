@@ -135,6 +135,7 @@ pub use kerf_providers::{Focus, FocusScope, OpenAiApiMode};
 pub use paperwork::CaptionsRequest;
 pub use previews::{PreviewEffect, Request as EffectPreviewsRequest};
 pub use queue::ExportRequest;
+pub use runtime::let_go;
 pub use serve::{hello, serve, serve_stdio, Ended};
 pub use standalone::{
     about, commands_catalog, commands_resolve_typed, commands_run, commands_states,

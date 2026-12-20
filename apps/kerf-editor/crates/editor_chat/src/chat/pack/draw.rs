@@ -101,7 +101,7 @@ pub(in super::super) fn line() -> impl IntoElement {
             let shape = |size: f32, window: &mut Window| {
                 let run = TextRun {
                     len: words.len(),
-                    font: theme::ui_font(text::LINE.weight),
+                    font: theme::line_font(),
                     color: theme::ink().into(),
                     background_color: None,
                     underline: None,

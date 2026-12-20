@@ -274,7 +274,12 @@ impl SidebarView {
 
     /// The row's ⋯, seen while the pointer is over the row or its menu is
     /// open: pressed, the menu opens, or closes.
-    fn more_button(id: &str, menu: &SidebarMenu, menu_open: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn more_button(
+        id: &str,
+        menu: &SidebarMenu,
+        menu_open: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         div()
             .invisible()
             .group_hover("row", |more| more.visible())

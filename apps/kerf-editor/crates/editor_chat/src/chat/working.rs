@@ -562,7 +562,6 @@ impl ChatView {
         if started != self.turn_seen {
             self.turn_seen = started;
             self.footage = None;
-            self.taken.clear();
             let timeline = session.timeline();
             self.footage_wanted = started.is_some()
                 && !motion::reduced()
@@ -736,16 +735,12 @@ impl ChatView {
             let delay = scene::POP_STAGGER.as_secs_f32() * index as f32;
             let pop = scene::POP.as_secs_f32();
             let whole = Duration::from_secs_f32(delay + pop);
-            // Gone on from here to become a clip, its place stays.
-            let taken = self.taken.contains(id);
-            let (tiles, key) = (self.tiles.clone(), id.clone());
             Some(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(theme::space::S4))
                     .w(px(FOOTAGE_TILE.0))
-                    .when(taken, |tile| tile.invisible())
                     .child(
                         div()
                             .relative()
@@ -754,18 +749,7 @@ impl ChatView {
                             .rounded(px(theme::radius::SMALL))
                             .overflow_hidden()
                             .bg(theme::well())
-                            .child(poster_layer(poster, theme::radius::SMALL))
-                            // Where it is, for what goes on from it.
-                            .child(
-                                gpui::canvas(
-                                    move |bounds, _, _| {
-                                        tiles.borrow_mut().insert(key.clone(), bounds);
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            ),
+                            .child(poster_layer(poster, theme::radius::SMALL)),
                     )
                     .child(ui::line(name, text::META, theme::ink2()))
                     .with_animation(
@@ -788,24 +772,6 @@ impl ChatView {
                 .children(tiles)
                 .into_any_element(),
         )
-    }
-
-    /// Where media `source`'s footage tile shows in the window, as last
-    /// laid out, while it is in sight and has not gone on.
-    pub fn footage_tile_bounds(&self, source: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
-        if self.taken.contains(source) {
-            return None;
-        }
-        let bounds = self.tiles.borrow().get(source).copied()?;
-        self.in_sight(bounds).then_some(bounds)
-    }
-
-    /// Footage `source` has gone on from its tile (to become a clip): its
-    /// place stays, empty, until the sheet goes.
-    pub fn take_footage(&mut self, source: &str, cx: &mut Context<Self>) {
-        if self.taken.insert(source.to_owned()) {
-            cx.notify();
-        }
     }
 }
 

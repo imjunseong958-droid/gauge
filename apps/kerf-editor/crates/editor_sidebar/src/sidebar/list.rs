@@ -5,7 +5,7 @@
 //! Those new to the sheet fade in.
 
 use super::ages::{day_words, now_seconds, parse_time};
-use super::folders::others_of;
+use super::folders::{chat_named, others_of};
 use super::keys::ITEM;
 use super::{SidebarEvent, SidebarView};
 use editor_state::folders::same_folder;
@@ -179,6 +179,8 @@ fn day_heading(words: String, first: bool) -> Div {
 /// not the open one, and when it last changed.
 struct Listed {
     folder: Option<PathBuf>,
+    /// It is another chat's: whether that one still waits for its folder.
+    chat: Option<bool>,
     conversation: ConversationSummary,
     when: Option<i64>,
 }
@@ -218,16 +220,6 @@ impl SidebarView {
         }
     }
 
-    /// A new conversation in the open folder, as New over the list starts
-    /// one: the sheet goes away to it.
-    pub(super) fn new_conversation(&mut self, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| {
-            session.open_conversation(None);
-            cx.notify();
-        });
-        cx.emit(SidebarEvent::Chosen);
-    }
-
     /// How many of the open folder's conversations are archived.
     pub(super) fn archived_count(&self, cx: &Context<Self>) -> usize {
         let conversations = &self.session.read(cx).state.conversations;
@@ -243,7 +235,7 @@ impl SidebarView {
         let session = self.session.read(cx);
         let project = session.project_name();
         let current = session.project.clone();
-        let others = others_of(session);
+        let others = others_of(session, &self.chat_folders);
         let kept = self.kept_to(current.as_deref(), &others);
         let listed_of = |folder: Option<&PathBuf>| match (&kept, folder) {
             (None, _) => true,
@@ -259,6 +251,7 @@ impl SidebarView {
         };
         let listed_as = |folder: Option<&PathBuf>, conversation: &ConversationSummary| Listed {
             folder: folder.cloned(),
+            chat: None,
             when: parse_time(&conversation.updated),
             conversation: conversation.clone(),
         };
@@ -271,6 +264,15 @@ impl SidebarView {
             let read = self.read.get(folder).and_then(Option::as_ref);
             let theirs = read.into_iter().flatten().filter(found);
             listed.extend(theirs.map(|conversation| listed_as(Some(folder), conversation)));
+        }
+        // Every other chat, with all work; a folder kept to has none of them.
+        for chat in self.chats.iter().filter(|_| kept.is_none()) {
+            let read = self.read.get(&chat.folder).and_then(Option::as_ref);
+            let theirs = read.into_iter().flatten().filter(found);
+            listed.extend(theirs.map(|conversation| Listed {
+                chat: Some(chat.waits),
+                ..listed_as(Some(&chat.folder), conversation)
+            }));
         }
         // The latest first; one whose time cannot be read, last.
         listed.sort_by_key(|item| std::cmp::Reverse(item.when.unwrap_or(i64::MIN)));
@@ -316,11 +318,20 @@ impl SidebarView {
             rows.push(match &item.folder {
                 None => {
                     let state = state_of(&item.conversation);
-                    self.row(&item.conversation, index, state, now, &project, cx)
+                    // A chat's row says its folder only where its title
+                    // does not; one that waits for its folder has none.
+                    let folder = match (self.open_chat, current.as_deref()) {
+                        (Some(true), _) => String::new(),
+                        (Some(false), Some(folder)) => {
+                            chat_named(folder, item.conversation.label())
+                        }
+                        _ => project.clone(),
+                    };
+                    self.row(&item.conversation, index, state, now, &folder, cx)
                         .into_any_element()
                 }
                 Some(folder) => {
-                    Self::folder_row(index, folder, &item.conversation, now, cx).into_any_element()
+                    self.folder_row(index, folder, &item.conversation, item.chat, now, cx)
                 }
             });
         }

@@ -143,17 +143,84 @@ impl Workspace {
         else {
             return;
         };
+        // The only conversation of a chat's own folder takes the folder
+        // with it, where there is a Trash for it to go to (the place of a
+        // chat that made nothing is simply removed); any other leaves its
+        // project as it is.
+        let chat = {
+            let session = self.session.read(cx);
+            let alone = session.state.conversations.len() == 1;
+            let project = session.project.clone();
+            project
+                .filter(|_| alone)
+                .zip(editor_state::folders::chats_home())
+                .and_then(|(project, home)| editor_state::folders::chat_of(&home, &project))
+                .filter(|chat| chat.waits || editor_ui::chrome::HAS_TRASH)
+        };
+        let words = super::projects::delete_words(chat.as_ref());
         let session = self.session.clone();
+        let this = cx.weak_entity();
         let confirm = cx.new(|cx| {
             Confirm::new(
                 cx,
                 format!("Delete “{title}”?"),
-                Some("Its messages are removed from this project. This can't be undone."),
+                Some(words.as_str()),
                 "Delete",
                 true,
                 false,
-                move |_, cx| {
-                    session.update(cx, |session, _| session.delete_conversation(&id));
+                move |window, cx| match chat.clone() {
+                    Some(chat) => {
+                        let _ = this.update(cx, |this, cx| this.delete_chat(chat, window, cx));
+                    }
+                    None => session.update(cx, |session, _| session.delete_conversation(&id)),
+                },
+            )
+        });
+        self.open_modal(confirm, window, cx);
+    }
+
+    /// Asks, over the window, before deleting the chat whose folder is
+    /// `folder` (one this window is not on), with that folder.
+    pub(super) fn confirm_delete_chat(
+        &mut self,
+        folder: std::path::PathBuf,
+        title: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal.is_some() {
+            return;
+        }
+        let Some(chat) = editor_state::folders::chats_home()
+            .and_then(|home| editor_state::folders::chat_of(&home, &folder))
+        else {
+            return;
+        };
+        let words = super::projects::delete_words(Some(&chat));
+        let sidebar = self.sidebar.downgrade();
+        let this = cx.weak_entity();
+        let confirm = cx.new(|cx| {
+            Confirm::new(
+                cx,
+                format!("Delete “{title}”?"),
+                Some(words.as_str()),
+                "Delete",
+                true,
+                false,
+                move |window, cx| {
+                    let chat = chat.clone();
+                    let sidebar = sidebar.clone();
+                    let _ = this.update(cx, |this, cx| this.forget_recent(&chat.folder, cx));
+                    let taken =
+                        cx.background_spawn(async move { super::projects::take_chat_away(&chat) });
+                    window
+                        .spawn(cx, async move |cx| {
+                            if let Err(error) = taken.await {
+                                log::error!("a chat was not taken away: {error}");
+                            }
+                            let _ = sidebar.update(cx, |sidebar, cx| sidebar.read_again(cx));
+                        })
+                        .detach();
                 },
             )
         });

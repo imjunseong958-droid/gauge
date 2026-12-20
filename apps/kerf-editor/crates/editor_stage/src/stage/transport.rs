@@ -16,9 +16,9 @@ use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui::{self, icon_button};
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, prelude::*, px, relative, App, Context,
-    DismissEvent, DispatchPhase, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Window,
+    canvas, div, linear_color_stop, linear_gradient, prelude::*, px, relative, AnyElement, App,
+    Context, DismissEvent, DispatchPhase, Div, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Stateful, Window,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -47,6 +47,13 @@ const SEEKS: &str = "playback.goToStart";
 
 /// How far over the foot of the zoom's button its menu opens.
 const ZOOM_MENU_OVER: f32 = 28.0;
+
+/// The command that opens the stage from its bar into the picture, and
+/// closes it into the bar again.
+const OPENS: &str = "view.picture";
+
+/// What opens and closes the stage, in the bar and over the picture.
+const FORM_BUTTON: f32 = 28.0;
 
 /// How far through the program a pointer at `x` is on a bar that starts at
 /// `left` and is `width` wide: none before it, all of it past its end.
@@ -271,6 +278,142 @@ impl StageView {
                             .child(self.audio_controls(roomy, cx)),
                     ),
             )
+    }
+
+    /// The stage closed: one line with the `picture` small at its left
+    /// (`aspect` wide to its height), Play, the time, the bar that moves
+    /// through the program, and what opens the picture. A press on the
+    /// small picture or on the time opens it too. A program with no
+    /// picture in it (sound alone) has a sound's mark in the picture's
+    /// place and nothing to open: its bar is the whole of its player.
+    pub(super) fn result_bar(
+        &self,
+        picture: AnyElement,
+        aspect: f32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let keys = self.keys.1.clone();
+        let reasons = self
+            .transport_asked
+            .as_ref()
+            .map(|(_, reasons)| reasons.clone())
+            .unwrap_or_default();
+        let session = self.session.read(cx);
+        let fps = session.timeline().rate();
+        let position = model::timecode(session.state.position, fps);
+        let length = model::timecode(session.state.program_length(), fps);
+        let playing = session.state.playing;
+        let pictured = session
+            .timeline()
+            .tracks
+            .iter()
+            .any(|track| track.kind == model::TrackKind::Video && !track.clips.is_empty())
+            || session.state.snapshot.proposal_timeline.is_some();
+        let seek = self.seek_bar(reasons.get(SEEKS).cloned(), cx);
+        let tall = layout::RESULT_THUMB;
+        let wide = (tall * aspect).clamp(tall * 0.6, tall * 2.4);
+        let time = div()
+            .id("result-time")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S4))
+            .child(ui::label(position, text::TIMECODE_STRONG, theme::ink()))
+            .child(ui::label("/", text::TIMECODE, theme::ink3()))
+            .child(ui::label(length, text::TIMECODE, theme::ink3()));
+        let row = div()
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S8))
+            .px(px(theme::space::S8));
+        if !pictured {
+            return row
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(tall))
+                        .rounded(px(theme::radius::SMALL))
+                        .bg(theme::raised())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::Audio.view(14.0, theme::ink2())),
+                )
+                .child(play_button(playing, &keys, &reasons))
+                .child(time)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pr(px(theme::space::S4))
+                        .child(seek),
+                );
+        }
+        row.child(opens(
+            div()
+                .id("result-picture")
+                .flex_none()
+                .relative()
+                .w(px(wide))
+                .h(px(tall))
+                .rounded(px(theme::radius::SMALL))
+                .overflow_hidden()
+                .bg(theme::surround())
+                .child(picture),
+        ))
+        .child(play_button(playing, &keys, &reasons))
+        .child(opens(time))
+        .child(div().flex_1().min_w_0().child(seek))
+        .child(ui::tip_on(
+            opens(
+                div()
+                    .id("result-open")
+                    .flex_none()
+                    .size(px(FORM_BUTTON))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|button| button.bg(theme::hover2()))
+                    .child(Icon::ChevronUp.view(16.0, theme::ink2())),
+            ),
+            Some(ui::Tip::new("Open picture").maybe_key(keys.get(OPENS).cloned())),
+        ))
+    }
+
+    /// What closes the open picture into its bar: at the picture's top
+    /// right, `shown` as much as the transport is. Where it was laid out
+    /// is kept, as a press there is not the picture's.
+    pub(super) fn close_button(&self, shown: f32) -> impl IntoElement + use<> {
+        let at = self.close_at.clone();
+        let key = self.keys.1.get(OPENS).cloned();
+        div()
+            .absolute()
+            .top(px(theme::space::S8))
+            .right(px(theme::space::S8))
+            .opacity(shown)
+            .child(ui::tip_on(
+                opens(
+                    div()
+                        .id("stage-close")
+                        .relative()
+                        .size(px(FORM_BUTTON))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme::over_picture::shade())
+                        .hover(|button| button.bg(theme::over_picture::tag()))
+                        .child(Icon::ChevronDown.view(16.0, theme::over_picture::tag_ink()))
+                        .child(
+                            canvas(move |bounds, _, _| at.set(Some(bounds)), |_, _, _, _| {})
+                                .absolute()
+                                .inset_0(),
+                        ),
+                ),
+                Some(ui::Tip::new("Close picture").maybe_key(key)),
+            ))
     }
 
     /// The transport's bar: how far through the program the playhead is,
@@ -624,6 +767,17 @@ impl StageView {
                 .child(menu.clone()),
         )
     }
+}
+
+/// `element` opens the stage into the picture, or closes it into its
+/// bar, when it is pressed.
+fn opens(element: Stateful<Div>) -> Stateful<Div> {
+    element.cursor_pointer().on_click(|_, window, cx| {
+        window.dispatch_action(
+            Box::new(editor_session::commands::RunCommand::new(OPENS)),
+            cx,
+        );
+    })
 }
 
 /// Play (Pause while `playing`): white over the picture's foot. It runs its

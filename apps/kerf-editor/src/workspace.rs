@@ -42,7 +42,7 @@ pub use flights::{
     back_flight_at, grow_flight_at, grow_shows, lerp_bounds, let_go_flight_at, FlightKind,
 };
 pub use keys::{escape_goes, holds_keys_itself, settle_keys, EscapeAt, EscapeGoes, Holder, KeysGo};
-pub use panel::{dock_rest, dock_room, dock_top, picture_in, picture_within};
+pub use panel::{dock_bar, dock_card, dock_rest, dock_room, picture_in, picture_within};
 pub use projects::{
     folder_media, open_conversation_in, open_folder, open_folder_in, open_folder_with,
     window_title, FOLDER_MEDIA,
@@ -73,7 +73,6 @@ use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Bounds, Context, Entity, FocusHandle, Focusable,
     Pixels, StyleRefinement, Subscription, Window,
 };
-use panel::StageSlot;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -95,11 +94,25 @@ pub struct Workspace {
     /// sidebar whose place it took), and how far it has come in.
     sidebar_open: bool,
     sidebar_shown: Tween,
+    /// The picture's card over the composer is open (the picture, not its
+    /// bar), and how far it has opened; how much of the card there is at
+    /// all (none in a conversation Kerf has made no picture in); and the
+    /// conversation it was last kept for.
     panel_open: bool,
     panel_shown: Tween,
-    /// The person closed the panel: a cut arriving does not open it again
-    /// until something asks for it.
-    panel_by_hand: bool,
+    card_shown: Tween,
+    card_for: Option<String>,
+    /// The chat this window is on has no folder of its own yet: its entry
+    /// among the chats (`editor_state::folders`). Once it has made
+    /// something and rests (`work_rested`: since when), its place is moved
+    /// among the person's projects (`folder_moving` while it is), unless
+    /// that was refused once (`folder_refused`). `folder_look`: it is
+    /// looked at again shortly.
+    chat_entry: Option<PathBuf>,
+    work_rested: Option<Instant>,
+    folder_look: bool,
+    folder_moving: bool,
+    folder_refused: bool,
     /// The conversation's menu, from the chevron after its title.
     title_menu: Option<Entity<ui::Menu>>,
     /// The app's menu while it is open, under the toolbar's ⋯.
@@ -132,10 +145,6 @@ pub struct Workspace {
     /// picture went before it had grown, since when: the stage is not drawn
     /// meanwhile.
     going_back: Option<Instant>,
-    /// Where the stage was laid out last, in the window (None: it was not),
-    /// and where the panel's left edge was drawn then and was to come to
-    /// rest: kept as the stage is laid out.
-    stage_slot: Rc<Cell<Option<StageSlot>>>,
     /// Each command's keys in the keymap they were read for, as the system
     /// writes them, for the toolbar's tooltips.
     keys: (String, HashMap<String, Vec<String>>),
@@ -179,10 +188,13 @@ struct Regions {
     /// The bars under the toolbar, and the room under them.
     bars_height: f32,
     content_height: f32,
-    /// How far the picture has come down in the conversation's column, and
-    /// where it rests there: at its top, as wide as the column.
+    /// The picture's card over the composer: how much of it there is, how
+    /// far it has opened from its bar, where it rests once open, and where
+    /// it is now.
+    card_shows: f32,
     panel: f32,
     dock: Bounds<Pixels>,
+    card: Bounds<Pixels>,
     conversation_width: f32,
     /// Where the toolbar's title starts: its menu and Activity open there.
     title_left: f32,
@@ -231,7 +243,13 @@ impl Workspace {
             sidebar_shown: Tween::at(0.0),
             panel_open: false,
             panel_shown: Tween::at(0.0),
-            panel_by_hand: false,
+            card_shown: Tween::at(0.0),
+            card_for: None,
+            chat_entry: None,
+            work_rested: None,
+            folder_look: false,
+            folder_moving: false,
+            folder_refused: false,
             title_menu: None,
             app_menu: None,
             app_menu_tall: Rc::new(Cell::new(None)),
@@ -247,7 +265,6 @@ impl Workspace {
             grow: None,
             called_off: Vec::new(),
             going_back: None,
-            stage_slot: Rc::new(Cell::new(None)),
             keys: (String::new(), HashMap::new()),
             focus_settled: false,
             settle_soon: false,
@@ -267,6 +284,7 @@ impl Workspace {
         this.refresh_keys(cx);
         this.follow_reel(cx);
         this.tell_picture_open(cx);
+        this.chat_entry = this.waiting_entry(cx);
         this
     }
 
@@ -337,17 +355,20 @@ impl Workspace {
             0.0
         };
         let content_height = (window_height - layout::TOOLBAR - bars_height - update_foot).max(0.0);
-        // The conversation keeps the room's whole width: the picture comes
-        // down inside it, at the top of its column.
+        // The conversation keeps the room's whole width: the picture's
+        // card stands inside it, over its composer.
         let conversation_width = main_width;
+        let room = self.chat.read(cx).dock_at();
+        let content_top = layout::TOOLBAR + bars_height;
         let dock = panel::dock_rest(
-            self.chat.read(cx).dock_at(),
+            room,
             editor_stage::stage::shown_aspect(session),
             main_left,
             main_width,
-            layout::TOOLBAR + bars_height,
+            content_top,
             content_height,
         );
+        let bar = panel::dock_bar(room, main_left, main_width, content_top, content_height);
         Regions {
             window_height,
             sheet,
@@ -355,8 +376,10 @@ impl Workspace {
             main_width,
             bars_height,
             content_height,
+            card_shows: self.card_shown.sample(window),
             panel,
             dock,
+            card: panel::dock_card(bar, dock, panel),
             conversation_width,
             title_left: self.title_at.get(),
         }
@@ -381,7 +404,6 @@ impl Workspace {
         regions: &Regions,
         bars: Vec<AnyElement>,
         update_foot: Option<AnyElement>,
-        stage_shows: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -411,18 +433,18 @@ impl Workspace {
                             .w(px(regions.conversation_width))
                             .child(still(&self.chat)),
                     )
-                    .when(regions.panel > 0.001, |content| {
-                        // The picture comes down at the top of the conversation's
-                        // column, from under the toolbar, in the room the
-                        // conversation keeps for it.
-                        let top = panel::dock_top(regions.dock, regions.panel);
+                    .when(regions.card_shows > 0.001, |content| {
+                        // The picture's card stands over the composer, in
+                        // the room the conversation keeps for it there.
+                        let top = f32::from(regions.card.origin.y);
                         content.child(
                             div()
                                 .absolute()
                                 .top(px(top - layout::TOOLBAR - regions.bars_height))
-                                .left(px(f32::from(regions.dock.origin.x) - regions.main_left))
+                                .left(px(f32::from(regions.card.origin.x) - regions.main_left))
                                 .occlude()
-                                .child(self.panel(regions, top, stage_shows)),
+                                .opacity(regions.card_shows)
+                                .child(self.panel(regions)),
                         )
                     }),
             )
@@ -451,9 +473,6 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Where the stage was laid out last frame, if it was: this frame
-        // lays it out again, or not.
-        let stage_drawn = self.stage_slot.take();
         // A region folded away gave back the keys it held: they settle now
         // that it is laid out as it is.
         if std::mem::take(&mut self.settle_soon) {
@@ -470,10 +489,13 @@ impl Render for Workspace {
         let has_update =
             editor_session::session::update_banner(&editor_session::session::update_status(cx))
                 .is_some();
+        self.keep_card(cx);
         let regions = self.regions(bars.len(), has_update, window, cx);
-        // The conversation keeps the picture's room over its composer.
-        let room = panel::dock_room(regions.dock, regions.panel);
-        self.chat.update(cx, |chat, cx| chat.set_dock(room, cx));
+        // The conversation keeps the card's room over its composer.
+        let room = panel::dock_room(regions.card) * regions.card_shows;
+        let kept = self.card_shown.target() > 0.5;
+        self.chat
+            .update(cx, |chat, cx| chat.set_dock(room, kept, cx));
         let update_foot = has_update
             .then(|| {
                 let project_path = self.session.read(cx).project.clone();
@@ -482,11 +504,15 @@ impl Render for Workspace {
             .flatten();
         // Where the picture will be once the panel has come to rest, for
         // what grows into it.
-        let picture_home = self.picture_home(stage_drawn, &regions, cx);
+        let picture_home = self.picture_home(&regions, cx);
         let flights = self.flights_now(Some(picture_home), window, cx);
         // While the picture grows the stage is not drawn until its
         // stand-in lands; going back into its card, the stage is not drawn.
         let stage_shows = self.panel_shows();
+        // The stage is the card's bar while it is closed, its picture open.
+        self.stage.update(cx, |stage, cx| {
+            stage.set_form(regions.panel, stage_shows, cx);
+        });
 
         Self::actions(
             div().key_context(WORKSPACE).track_focus(&self.focus_handle),
@@ -498,7 +524,7 @@ impl Render for Workspace {
         .bg(theme::surround())
         .font(theme::ui_font(gpui::FontWeight::NORMAL))
         .text_color(theme::ink())
-        .child(self.main_column(&regions, bars, update_foot, stage_shows, window, cx))
+        .child(self.main_column(&regions, bars, update_foot, window, cx))
         .when(regions.sheet > 0.0, |root| {
             root.child(self.sheet_layer(&regions))
         })

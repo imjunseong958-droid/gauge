@@ -32,7 +32,12 @@ impl Workspace {
             cx.observe(session, |this, _, cx| {
                 this.refresh_keys(cx);
                 this.follow_reel(cx);
+                this.follow_conversation(cx);
                 cx.notify()
+            }),
+            // A chat that has made something gets its folder once it rests.
+            cx.observe_in(session, window, |this, _, window, cx| {
+                this.keep_chat_folder(window, cx)
             }),
             cx.subscribe_in(session, window, Self::session_changed),
             cx.subscribe(session, |this, _, event: &BridgeEvent, cx| {
@@ -71,6 +76,10 @@ impl Workspace {
                     }
                     // The sheet goes, and the composer has the keys.
                     SidebarEvent::Chosen => this.set_sidebar(false, window, cx),
+                    SidebarEvent::NewChat => this.new_chat(window, cx),
+                    SidebarEvent::DeleteChat { folder, title } => {
+                        this.confirm_delete_chat(folder.clone(), title.clone(), window, cx)
+                    }
                     SidebarEvent::OpenConversationIn { folder, id } => {
                         open_conversation_in(folder.clone(), id.clone(), cx)
                     }
@@ -165,16 +174,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if *change == Change::Snapshot {
-            // Picture arrives: a project with clips on its timeline opens the
-            // preview stage, growing as the conversation gives way.
-            let has_clips = self.session.read(cx).timeline().has_clips()
-                || self
-                    .session
-                    .read(cx)
-                    .state
-                    .snapshot
-                    .proposal_timeline
-                    .is_some();
             // The window's title follows the project and its sequence.
             let title = {
                 let session = self.session.read(cx);
@@ -184,20 +183,16 @@ impl Workspace {
                 window.set_window_title(&title);
                 self.window_title = title;
             }
-            if has_clips && !self.panel_open && !self.panel_by_hand {
-                // The picture grows out of what it came from.
-                self.grow_for_cut(cx);
-                window.refresh();
-                self.settle_focus(window, cx);
-            }
-            // The first snapshot puts the keys in the composer on a fresh
-            // project without a cut, unless something holds them already.
+            // A picture that arrives has its bar over the composer, and
+            // opens when it is asked for: the conversation keeps its room.
+            // The first snapshot puts the keys in the composer unless the
+            // picture is open or something holds them already.
             if !self.keys_found_their_place && self.modal.is_none() {
                 self.keys_found_their_place = true;
                 let free = window
                     .focused(cx)
                     .is_none_or(|focused| focused == self.focus_handle);
-                if !has_clips && free {
+                if !self.panel_open && free {
                     self.chat
                         .update(cx, |chat, cx| chat.focus_composer(window, cx));
                 }

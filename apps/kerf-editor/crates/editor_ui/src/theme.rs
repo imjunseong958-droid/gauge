@@ -320,15 +320,15 @@ pub mod text {
     use super::{style, TypeStyle};
     pub const BODY: TypeStyle = style(13.0, 20.0, false, false);
     pub const BODY_NAME: TypeStyle = style(13.0, 20.0, true, false);
-    pub const SIDE: TypeStyle = style(14.0, 20.0, false, false);
-    pub const SIDE_NAME: TypeStyle = style(14.0, 20.0, true, false);
-    pub const SIDE_NOTE: TypeStyle = style(13.0, 20.0, false, false);
-    pub const DISPLAY: TypeStyle = style(28.0, 36.0, true, false);
-    pub const READING: TypeStyle = style(15.0, 24.0, false, false);
+    pub const SIDE: TypeStyle = style(13.0, 20.0, false, false);
+    pub const SIDE_NAME: TypeStyle = style(13.0, 20.0, true, false);
+    pub const SIDE_NOTE: TypeStyle = style(12.0, 18.0, false, false);
+    pub const DISPLAY: TypeStyle = style(26.0, 34.0, true, false);
+    pub const READING: TypeStyle = style(14.0, 22.0, false, false);
     pub const TITLE: TypeStyle = style(13.0, 20.0, true, false);
     /// All work's name over its list, and a conversation's name in it.
-    pub const SHEET_TITLE: TypeStyle = style(24.0, 32.0, true, false);
-    pub const SHEET_NAME: TypeStyle = style(15.0, 22.0, false, false);
+    pub const SHEET_TITLE: TypeStyle = style(22.0, 30.0, true, false);
+    pub const SHEET_NAME: TypeStyle = style(14.0, 20.0, false, false);
     pub const CONTROL: TypeStyle = style(12.0, 16.0, false, false);
     pub const CONTROL_STRONG: TypeStyle = style(12.0, 16.0, true, false);
     pub const META: TypeStyle = style(11.0, 16.0, false, false);
@@ -336,13 +336,13 @@ pub mod text {
     pub const TIMECODE: TypeStyle = style(12.0, 16.0, false, true);
     pub const TIMECODE_STRONG: TypeStyle = style(12.0, 16.0, true, true);
     pub const MONO_SMALL: TypeStyle = style(11.0, 16.0, false, true);
-    pub const CAPTION: TypeStyle = style(14.0, 20.0, false, false);
+    pub const CAPTION: TypeStyle = style(13.0, 18.0, false, false);
     pub const MENU_ITEM: TypeStyle = style(13.0, 20.0, false, false);
     pub const MENU_QUIET: TypeStyle = style(12.0, 18.0, false, false);
     /// The line over a new conversation's composer, at its largest: set
     /// smaller where the column is too narrow for it on one line, never
     /// under `LINE_LEAST` points.
-    pub const LINE: TypeStyle = style(26.0, 34.0, true, false);
+    pub const LINE: TypeStyle = style(40.0, 52.0, false, false);
     pub const LINE_LEAST: f32 = 13.0;
 }
 
@@ -626,11 +626,19 @@ pub mod layout {
     pub const TRANSPORT_SEEK: f32 = 14.0;
     pub const TRANSPORT_SEEK_BAR: f32 = 3.0;
     pub const TRANSPORT_SEEK_KNOB: f32 = 11.0;
-    /// The picture at the top of the conversation's column: the air
-    /// between it and the toolbar, the most of the room's height it takes
-    /// and the least it is given; and the least of that height left to
-    /// the conversation under it, which is what the room is for.
+    /// The picture's card over the composer: the air between it and the
+    /// conversation's words and the air under it; closed, a bar this tall
+    /// with the picture's thumbnail in it; open, the most of the room's
+    /// height it takes and the least it is given; and the least of that
+    /// height left to the conversation over it, which is what the room is
+    /// for.
     pub const DOCK_GAP: f32 = 12.0;
+    pub const DOCK_UNDER: f32 = 8.0;
+    pub const RESULT_BAR: f32 = 44.0;
+    pub const RESULT_THUMB: f32 = 28.0;
+    /// The most the bar of what Kerf did last opens to, its steps and
+    /// files scrolling in it.
+    pub const RESULT_WORK_MOST: f32 = 220.0;
     pub const DOCK_MOST: f32 = 0.40;
     pub const DOCK_LEAST: f32 = 160.0;
     pub const CONVERSATION_LEAST: f32 = 180.0;
@@ -761,6 +769,12 @@ pub fn set_faces(ui: Face, reading: ReadingFace, prose_step: i32) {
 /// Points added to what is said in the conversation.
 pub fn prose_step() -> f32 {
     PROSE_STEP.load(std::sync::atomic::Ordering::Relaxed) as f32
+}
+
+/// The font of the line over a new conversation's composer: the serif,
+/// whatever face the interface is set in, as a title page is.
+pub fn line_font() -> gpui::Font {
+    font(SERIF_FAMILY, FontWeight::NORMAL, false)
 }
 
 /// The interface's font: the chosen face, with Hangul from its partner.

@@ -29,8 +29,11 @@
 //! it comes down to the foot, and the line and the pack go: a conversation
 //! under way has only the work in it.
 //!
-//! The picture's room is at the top of the column, under the toolbar, and
-//! the conversation has what is between it and the composer.
+//! Over the composer is what the conversation has made: the room of the
+//! picture's card where Kerf made or changed a picture in it (the window
+//! draws the stage there, a bar that opens into the picture), else the
+//! bar of what Kerf's last turn did ([`ChatView::work_bar`]). The
+//! conversation has what is over that.
 //!
 //! The composer's chips name the folder, the model (Claude Code's chosen
 //! there) and what Kerf does without asking, that one with its mode's icon
@@ -84,7 +87,9 @@ pub use script::{
     media_stem, script_seconds, script_summary, script_words, signed_seconds, world_rows,
 };
 pub use spans::{spans, timecode_position, timecode_seconds, Span};
-pub use turns::{request_before, stamp_tip, work_length, worked_headline, COPIED_HOLD};
+pub use turns::{
+    request_before, stamp_tip, work_bar_words, work_length, worked_headline, COPIED_HOLD,
+};
 pub use working::{mark_light, work_clock, FOOTAGE_MOST, FOOTAGE_TILE};
 
 use cards::CardKeys;
@@ -229,10 +234,9 @@ pub struct ChatView {
     behind: Tween,
     /// What is chosen of the requests' and answers' words.
     selections: selectable::Shared,
-    /// Where each footage tile was last laid out, by its media, for what
-    /// goes on from it to fly from; and the tiles that have gone on.
-    tiles: std::rc::Rc<std::cell::RefCell<HashMap<String, gpui::Bounds<gpui::Pixels>>>>,
-    taken: HashSet<String>,
+    /// Kerf had made or changed a picture in the conversation as it was
+    /// last drawn: the window keeps the picture's bar over its composer.
+    made: bool,
     /// Where the composer was last laid out, and its box.
     composer_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     box_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
@@ -243,10 +247,14 @@ pub struct ChatView {
     /// How much of the pack and its line shows: 1 over a conversation not
     /// yet begun, 0 once it has. None until it is first drawn.
     fresh: Option<Tween>,
-    /// The room kept at the top of the column for the picture, as tall as
-    /// the window last asked ([`ChatView::set_dock`]), and where it was
-    /// laid out: the window draws the stage there.
+    /// The room kept over the composer for the picture's card, as tall as
+    /// the window last asked ([`ChatView::set_dock`]), whether the card is
+    /// kept there or is going, and where the room was laid out: the window
+    /// draws the stage there. And where the bar of what Kerf did last was
+    /// laid out, where there is that instead.
     dock: f32,
+    docked: bool,
+    work_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     dock_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     focus_handle: FocusHandle,
     /// Drawn again as a settled card's age ("· 4 min") turns over.
@@ -349,13 +357,14 @@ impl ChatView {
             started_at: Instant::now(),
             behind: Tween::at(1.0),
             selections,
-            tiles: Default::default(),
-            taken: HashSet::new(),
+            made: false,
             composer_at: Default::default(),
             box_at: Default::default(),
             lifted: None,
             fresh: None,
             dock: 0.0,
+            docked: false,
+            work_at: Default::default(),
             dock_at: Default::default(),
             focus_handle: cx.focus_handle(),
             ages: editor_ui::motion::Redraw::default(),
@@ -459,9 +468,12 @@ impl ChatView {
 
     /// The conversation's list: its turns, the request under way and what
     /// Kerf is doing, the open proposals no turn shows yet (the pinned
-    /// first), and the cards of what Kerf is asked to make; and whether
-    /// there is nothing in it yet, the conversation not begun.
-    fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> (gpui::Div, bool) {
+    /// first), and the cards of what Kerf is asked to make; whether there
+    /// is nothing in it yet, the conversation not begun; and whether Kerf
+    /// has made or changed a picture in it (one of its turns names a
+    /// proposal, one is open that no turn shows yet, or the turn under way
+    /// here has a cut).
+    fn list(&self, window: &mut Window, cx: &mut Context<Self>) -> (gpui::Div, bool, bool) {
         let session = self.session.read(cx);
         let turns = session
             .state
@@ -492,6 +504,9 @@ impl ChatView {
         // A turn under way elsewhere leaves a new conversation as it is.
         let live_here = showing_this && (busy || request.is_some());
         let nothing = !loading && turns.is_empty() && !live_here && loose.is_empty();
+        let made = !loose.is_empty()
+            || turns.iter().any(|turn| turn.proposal.is_some())
+            || (live_here && session.state.snapshot.proposal_timeline.is_some());
 
         let mut list = div()
             .flex()
@@ -530,7 +545,7 @@ impl ChatView {
                 list = list.child(self.proposal_card(proposal, pinned, window, cx));
             }
         }
-        (list, nothing)
+        (list, nothing, made)
     }
 
     /// How far up from the foot the composer stands now: all the way over
@@ -541,10 +556,17 @@ impl ChatView {
     }
 
     /// How much of the pack and its line shows now: all of it over a
-    /// conversation with nothing in it yet (`nothing`), going over
-    /// `COMPOSER_SETTLE` as it begins.
-    fn fresh(&mut self, nothing: bool, window: &Window) -> f32 {
-        settle(&mut self.fresh, nothing, window)
+    /// conversation not yet begun (`start`), going over `COMPOSER_SETTLE`
+    /// as it begins.
+    fn fresh(&mut self, start: bool, window: &Window) -> f32 {
+        settle(&mut self.fresh, start, window)
+    }
+
+    /// Whether Kerf had made or changed a picture in the conversation as
+    /// it was last drawn. A conversation it has made none in shows none:
+    /// the project's picture is not its work.
+    pub fn made_picture(&self) -> bool {
+        self.made
     }
 
     /// Over a conversation not yet begun: the pack's line, `shown` of it,
@@ -588,21 +610,26 @@ impl ChatView {
             .collect()
     }
 
-    /// Keeps `height` of room at the top of the column for the picture.
-    pub fn set_dock(&mut self, height: f32, cx: &mut Context<Self>) {
-        if (self.dock - height).abs() > 0.01 {
+    /// Keeps `height` of room over the composer for the picture's card,
+    /// which is `kept` there or is going.
+    pub fn set_dock(&mut self, height: f32, kept: bool, cx: &mut Context<Self>) {
+        // Under half a point there is no room: where a card's going ends a
+        // hair short of nothing, no sliver is left to stand for it.
+        let height = if height < 0.5 { 0.0 } else { height };
+        if (self.dock - height).abs() > 0.01 || self.docked != kept {
             self.dock = height;
+            self.docked = kept;
             cx.notify();
         }
     }
 
     /// Where the picture's room was last laid out, in the window: as wide
-    /// as the conversation's column, its top under the toolbar.
+    /// as the conversation's column, its foot on the composer's.
     pub fn dock_at(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.dock_at.get()
     }
 
-    /// The picture's room in the conversation's column: empty, for the
+    /// The room of the picture's card over the composer: empty, for the
     /// window to draw the stage over.
     fn dock_room(&self) -> impl IntoElement + use<> {
         let at = self.dock_at.clone();
@@ -730,16 +757,28 @@ impl Render for ChatView {
         // What is laid out this frame says again where it is.
         self.selections.borrow_mut().begin_frame();
         self.pictures.borrow_mut().clear();
-        self.tiles.borrow_mut().clear();
-        let (list, nothing) = self.list(window, cx);
+        let (list, nothing, made) = self.list(window, cx);
+        if self.made != made {
+            // The window lays its picture's card out by this.
+            self.made = made;
+            window.refresh();
+        }
         // A conversation not yet begun starts in the middle of the room,
-        // unless the picture has its room over it.
-        let start = nothing && self.dock <= 0.0;
+        // unless the picture is open over its composer.
+        let start = nothing && !self.docked;
         let under = layout::START_UNDER * self.lift(start, window);
-        // The pack and its line are a new conversation's: they go as it
-        // begins.
-        let fresh = self.fresh(nothing, window);
-        let composer = self.composer(nothing, fresh, window, cx);
+        // The pack and its line are the start's: they go as the
+        // conversation begins.
+        let fresh = self.fresh(start, window);
+        let composer = self.composer(start, fresh, window, cx);
+        // What Kerf did last has its bar over the composer where no
+        // picture's card stands there.
+        self.work_at.set(None);
+        let work = if self.docked || self.dock > 0.0 || nothing {
+            None
+        } else {
+            self.work_bar(window, cx)
+        };
         // While what a proposal changed plays, the conversation falls back
         // (`fall_back`, as the reel starts and ends).
         let opacity = self.behind.sample(window);
@@ -778,15 +817,16 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .opacity(opacity)
-            // The picture's room, under the toolbar: the conversation is
-            // between it and the composer.
-            .child(self.dock_room())
             .child(over)
             // Its fades: where an answer is cut at the top, and at the foot
             // while there is more below.
             .when(!nothing, |chat| {
                 chat.child(ui::scroll_fade(&self.scroll, theme::surround()))
             })
+            // The room of the picture's card, between the conversation and
+            // the composer.
+            .child(self.dock_room())
+            .children(work)
             .child(self.composer_foot(composer))
             .child(room_under)
             .children(self.words_menu.as_ref().map(|(menu, at)| {

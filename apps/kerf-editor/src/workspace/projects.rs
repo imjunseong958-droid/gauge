@@ -1,15 +1,250 @@
 //! Another project in place of this window: opened from a folder (asked
 //! about first when it is no project yet), New Project's launcher, File ▸
-//! Open Recent, another folder's conversation on All work; and media
-//! brought in from files chosen or from a folder that becomes a project.
+//! Open Recent, another folder's conversation on All work; media brought
+//! in from files chosen or from a folder that becomes a project; and a
+//! chat's own folder (`editor_state::folders`): a new chat in this
+//! window's place, the folder it is given once it has made something, and
+//! the chat taken away with it.
 
 use super::asked::Confirm;
 use super::Workspace;
 use editor_session::session::Session;
+use editor_state::folders;
 use gpui::{prelude::*, App, Context, PathPromptOptions, Window, WindowBounds};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long a chat that has made something rests before its place is moved
+/// among the person's projects: what its turn wrote last is kept by then.
+const FOLDER_SETTLE: Duration = Duration::from_millis(700);
+
+/// How long kerfd is waited for to leave a folder about to be moved or
+/// taken away.
+const LEAVE_PATIENCE: Duration = Duration::from_secs(8);
+
+/// A chat's own folder, or the place it waits in, taken away with it:
+/// kerfd leaves it first; it goes to the Trash where there is one (else
+/// only a waiting place, no folder of the person's, is removed, and a
+/// folder is refused); and its entry among the chats is forgotten. An
+/// error says what stayed.
+pub fn take_chat_away(chat: &folders::Chat) -> std::io::Result<()> {
+    kerf_bridge::let_go(&chat.folder, LEAVE_PATIENCE);
+    if editor_ui::chrome::HAS_TRASH || !chat.waits {
+        editor_ui::chrome::trash(&chat.folder)?;
+    }
+    folders::forget_chat(&chat.entry)
+}
+
+/// What Delete says it does to the chat titled by the question over it
+/// (None: a conversation whose project stays): where it goes, and its
+/// folder named where it has one of its own.
+pub fn delete_words(chat: Option<&folders::Chat>) -> String {
+    match chat {
+        Some(chat) if chat.waits && editor_ui::chrome::HAS_TRASH => {
+            "Its messages move to the Trash.".to_owned()
+        }
+        Some(chat) if chat.waits => "Its messages are removed. This can't be undone.".to_owned(),
+        Some(chat) => {
+            let name = chat
+                .folder
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| chat.folder.display().to_string());
+            format!(
+                "Its folder “{name}”, with the project and everything in it, moves to the Trash."
+            )
+        }
+        None => "Its messages are removed from this project. This can't be undone.".to_owned(),
+    }
+}
 
 impl Workspace {
+    /// The entry of the chat this window is on, while it has no folder of
+    /// its own yet.
+    pub(super) fn waiting_entry(&self, cx: &App) -> Option<PathBuf> {
+        let project = self.session.read(cx).project.clone()?;
+        folders::waiting_entry(&folders::chats_home()?, &project)
+    }
+
+    /// New: a chat of its own, which will have a folder of its own. A chat
+    /// that has not begun and has made nothing is the new one already;
+    /// else one is opened in this window's place ([`crate::app::open_chat`]).
+    pub(super) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        let unused = self.chat_entry.is_some()
+            && session.state.conversations.is_empty()
+            && !session.made_work()
+            && !session.state.work.busy();
+        if unused {
+            self.session.update(cx, |session, cx| {
+                session.open_conversation(None);
+                cx.notify();
+            });
+            self.set_sidebar(false, window, cx);
+            return;
+        }
+        let kerfd = session.kerfd().map(Path::to_path_buf);
+        let place = Some(window.window_bounds());
+        crate::app::open_chat(kerfd, place, Some(window.window_handle()), cx);
+    }
+
+    /// A chat that has made something gets a folder of its own, once it
+    /// rests: its place is moved among the person's projects under its
+    /// name. Talk alone makes none.
+    pub(super) fn keep_chat_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_entry.is_none() || self.folder_moving || self.folder_refused {
+            return;
+        }
+        let ready = {
+            let session = self.session.read(cx);
+            session.made_work() && session.at_rest()
+        };
+        if !ready {
+            self.work_rested = None;
+            return;
+        }
+        let rested = self.work_rested.get_or_insert_with(Instant::now).elapsed();
+        if rested >= FOLDER_SETTLE {
+            self.give_folder(window, cx);
+        } else if !self.folder_look {
+            self.folder_look = true;
+            let wait = FOLDER_SETTLE - rested;
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.folder_look = false;
+                    this.keep_chat_folder(window, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Moves the chat's place among the person's projects, named by the
+    /// conversation: the session lets go of it, kerfd leaves it, it is
+    /// moved whole, and the session goes on there.
+    fn give_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.chat_entry.clone() else {
+            return;
+        };
+        let (from, to) = {
+            let session = self.session.read(cx);
+            let Some(from) = session.project.clone() else {
+                return;
+            };
+            // The conversation's title as it is kept (one with none makes
+            // an Untitled folder), else the first one's.
+            let kept = &session.state.conversations;
+            let chosen = session.conversation.as_deref();
+            let title = kept
+                .iter()
+                .find(|conversation| Some(conversation.id.as_str()) == chosen)
+                .or_else(|| kept.first())
+                .map(|conversation| conversation.title.clone())
+                .unwrap_or_default();
+            let location = editor_launcher::launcher::default_location(&session.prefs);
+            (from, folders::chat_folder(&location, &title))
+        };
+        self.folder_moving = true;
+        self.session.update(cx, |session, cx| {
+            session.release();
+            cx.notify();
+        });
+        let (source, target) = (from.clone(), to.clone());
+        let moved = cx.background_spawn(async move {
+            if !kerf_bridge::let_go(&source, LEAVE_PATIENCE) {
+                return Err(std::io::Error::other("kerfd is still at work in it"));
+            }
+            folders::move_folder(&source, &target)?;
+            if let Err(error) = folders::chat_went(&entry, &target) {
+                log::warn!("where a chat's folder went was not kept: {error}");
+            }
+            Ok(())
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let moved = moved.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.folder_given(from, to, moved, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// The chat's place was moved to `to`, or could not be and is still
+    /// `from`: the session goes on where it is. A move refused is said
+    /// once and not tried again in this window.
+    fn folder_given(
+        &mut self,
+        from: PathBuf,
+        to: PathBuf,
+        moved: std::io::Result<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder_moving = false;
+        self.work_rested = None;
+        let place = if moved.is_ok() { to } else { from };
+        self.session.update(cx, |session, cx| {
+            session.bind(place.clone(), window, cx);
+            match &moved {
+                Ok(()) => {
+                    session.prefs.refresh();
+                    session.prefs.opened(&place);
+                    session.prefs.save();
+                }
+                Err(error) => {
+                    log::error!("a chat's folder could not be made: {error}");
+                    session.state.notify(
+                        &format!("This work could not be given a folder of its own: {error}"),
+                        true,
+                    );
+                }
+            }
+            cx.notify();
+        });
+        if moved.is_ok() {
+            self.chat_entry = None;
+            crate::app::project_moved(&place, window, cx);
+        } else {
+            self.folder_refused = true;
+        }
+        cx.notify();
+    }
+
+    /// Takes `folder`, a chat's being taken away, off the recent projects.
+    pub(super) fn forget_recent(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let project = self.session.update(cx, |session, _| {
+            session.prefs.refresh();
+            session.prefs.recent =
+                editor_sidebar::sidebar::forget_folder(&session.prefs.recent, folder);
+            session.save_prefs();
+            session.project.clone()
+        });
+        editor_session::commands::refresh_menus(project.as_deref(), cx);
+    }
+
+    /// Deletes the chat this window is on, with its folder: a new chat
+    /// takes the window's place, and the old one is taken away once
+    /// nothing holds it.
+    pub(super) fn delete_chat(
+        &mut self,
+        chat: folders::Chat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.update(cx, |session, _| session.release());
+        self.forget_recent(&chat.folder, cx);
+        cx.background_spawn(async move {
+            if let Err(error) = take_chat_away(&chat) {
+                log::error!("{} was not taken away: {error}", chat.folder.display());
+            }
+        })
+        .detach();
+        let kerfd = self.session.read(cx).kerfd().map(Path::to_path_buf);
+        let place = Some(window.window_bounds());
+        crate::app::open_chat(kerfd, place, Some(window.window_handle()), cx);
+    }
+
     /// File ▸ Import Media…: the files chosen come into the project's media.
     /// No chooser to ask (no portal), or a name kerfd cannot be sent, says so.
     pub(super) fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {

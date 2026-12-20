@@ -3,6 +3,10 @@
 //! the picture is alone). No timeline lies under the picture: time is moved
 //! through on the transport's bar, or by its keys.
 //!
+//! Closed, the stage is a bar one line tall instead ([`StageView::set_form`]):
+//! the picture small at its left, Play, the time and the same bar to move
+//! through it, and what opens it into the picture again.
+//!
 //! Nothing colours the picture: the room around it stays neutral. While
 //! something works a light runs round just inside the picture's edge (blue
 //! for Kerf, amber for rendering, amber winning) and a quiet chip at its top
@@ -117,6 +121,12 @@ pub struct StageView {
     controls: Tween,
     transport_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     rests: motion::Redraw,
+    /// How far the stage has opened from its bar (0) into the picture (1),
+    /// how much of the picture is drawn then (less while it flies in or
+    /// out), and where what closes it was laid out, in the window.
+    open: f32,
+    shows: f32,
+    close_at: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// What the chip over the picture said last, kept while it fades out.
     said: Option<Said>,
     /// Ticks the chip's clock once a second while a making runs and
@@ -201,6 +211,9 @@ impl StageView {
             controls: Tween::at(1.0),
             transport_at: Rc::new(Cell::new(None)),
             rests: motion::Redraw::default(),
+            open: 0.0,
+            shows: 1.0,
+            close_at: Rc::new(Cell::new(None)),
             said: None,
             clock: None,
             book: Rc::default(),
@@ -275,12 +288,12 @@ impl StageView {
     /// playback is unavailable. A press on the transport over the picture's
     /// foot is the transport's.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let on_transport = self.controls.target() > 0.5
-            && self
-                .transport_at
-                .get()
-                .is_some_and(|transport| transport.contains(&event.position));
-        if on_transport {
+        let on_controls = self.controls.target() > 0.5
+            && [self.transport_at.get(), self.close_at.get()]
+                .into_iter()
+                .flatten()
+                .any(|control| control.contains(&event.position));
+        if on_controls {
             return;
         }
         if self.zoom_menu.take().is_some() {
@@ -299,6 +312,17 @@ impl StageView {
             session.toggle_playback();
             cx.notify();
         });
+    }
+
+    /// The window says which form the stage has: `open` of the way from
+    /// its bar to the picture, of which `shows` is drawn once it is open.
+    pub fn set_form(&mut self, open: f32, shows: f32, cx: &mut Context<Self>) {
+        let (open, shows) = (open.clamp(0.0, 1.0), shows.clamp(0.0, 1.0));
+        if (self.open - open).abs() > 0.001 || (self.shows - shows).abs() > 0.001 {
+            self.open = open;
+            self.shows = shows;
+            cx.notify();
+        }
     }
 
     /// The pointer moved over the picture: the transport stays, or comes
@@ -502,12 +526,26 @@ impl Render for StageView {
                 compare,
                 safe_zones,
                 interactions,
-                edge,
+                // The bar's small picture has no light round it.
+                edge: if self.open < 0.5 { 0.0 } else { edge },
                 hue_color: self.last_hue.color(),
                 since: self.edge_since,
             },
             cx,
         );
+        // Closed, the stage is its bar; the two change places half way.
+        if self.open < 0.5 {
+            return div()
+                .id("stage")
+                .size_full()
+                .relative()
+                .rounded(px(theme::radius::PANEL))
+                .bg(theme::card())
+                .border_1()
+                .border_color(theme::line2())
+                .opacity(1.0 - self.open * 2.0)
+                .child(self.result_bar(stage.into_any_element(), aspect, cx));
+        }
         let overlays = self.over_picture(
             placed,
             Over {
@@ -536,6 +574,7 @@ impl Render for StageView {
             .size_full()
             .relative()
             .bg(theme::surround())
+            .opacity((self.open * 2.0 - 1.0) * self.shows)
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 this.pointer_over = *over;
                 this.pointer_moved = Instant::now();
@@ -557,7 +596,9 @@ impl Render for StageView {
             // Nothing stands round the picture: what moves the playhead is
             // over its foot, and goes while it plays untouched.
             .when(controls > 0.001, |stage| {
-                stage.child(self.transport(width, controls, cx))
+                stage
+                    .child(self.transport(width, controls, cx))
+                    .child(self.close_button(controls))
             })
     }
 }

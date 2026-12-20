@@ -4,7 +4,7 @@
 //! `*_flight_at` curves), where it lands as that is laid out now, and how it
 //! is drawn over everything ([`flown`]).
 
-use super::panel::{picture_in, StageSlot};
+use super::panel::picture_in;
 use super::{Regions, Workspace};
 use editor_ui::motion;
 use editor_ui::theme::motion::{STAND_IN_MOST, STAND_IN_RELEASE};
@@ -176,33 +176,14 @@ impl Workspace {
         }
     }
 
-    /// Where the picture is to be once the panel has come to rest: where
-    /// the stage placed it last frame (`stage`, as it was laid out then),
-    /// moved by as far as the panel had still to come, else where the stage
-    /// would place it in its slot as `regions` lay the window out now.
-    pub(super) fn picture_home(
-        &self,
-        stage: Option<StageSlot>,
-        regions: &Regions,
-        cx: &App,
-    ) -> Bounds<Pixels> {
-        let session = self.session.read(cx);
-        let placed = stage.and_then(|drawn| {
-            self.stage
-                .read(cx)
-                .picture_bounds()
-                .map(|picture| (picture, drawn.panel_top))
-        });
-        match placed {
-            Some((picture, (drawn, rest))) => Bounds::new(
-                point(picture.origin.x, picture.origin.y + px(rest - drawn)),
-                picture.size,
-            ),
-            None => picture_in(
-                self.picture_slot(regions),
-                editor_stage::stage::shown_aspect(session),
-            ),
-        }
+    /// Where the picture is to be once its card has opened: where the
+    /// stage places it in the card at rest, as `regions` lay the window
+    /// out now.
+    pub(super) fn picture_home(&self, regions: &Regions, cx: &App) -> Bounds<Pixels> {
+        picture_in(
+            self.picture_slot(regions),
+            editor_stage::stage::shown_aspect(self.session.read(cx)),
+        )
     }
 
     /// The picture comes in growing out of `origin` (a cut's card, a
@@ -270,39 +251,6 @@ impl Workspace {
         });
         self.grow_picture(origin, poster, cx);
         window.refresh();
-    }
-
-    /// A cut arrived with the panel closed: the picture grows out of what
-    /// its first clip came from, its card where it shows, else its
-    /// footage's tile (which it takes), else over the composer.
-    pub(super) fn grow_for_cut(&mut self, cx: &mut Context<Self>) {
-        let session = self.session.read(cx);
-        let cut = session.live_cut();
-        let first = cut
-            .map(|(_, cut)| cut)
-            .into_iter()
-            .chain(std::iter::once(session.timeline()))
-            .find_map(first_picture_source);
-        let card = cut.and_then(|(proposal, _)| {
-            let chat = self.chat.read(cx);
-            chat.cut_picture_bounds(&proposal.proposal_id)
-                .map(|bounds| (bounds, chat.cut_poster(&proposal.proposal_id, cx)))
-        });
-        let (origin, poster) = match (card, first) {
-            (Some((bounds, poster)), _) => (Some(bounds), poster),
-            (None, Some(source)) => {
-                let poster = session.artwork.poster(&source);
-                let tile = self.chat.read(cx).footage_tile_bounds(&source);
-                let origin = tile.or_else(|| self.chat.read(cx).over_composer());
-                if tile.is_some() {
-                    self.chat
-                        .update(cx, |chat, cx| chat.take_footage(&source, cx));
-                }
-                (origin, poster)
-            }
-            (None, None) => (None, None),
-        };
-        self.grow_picture(origin, poster, cx);
     }
 
     /// The picture is put away while its cut's card is in sight: it goes
@@ -518,22 +466,6 @@ fn travel_then_fade(elapsed: Duration, travel: Duration, land: Duration) -> Opti
 pub fn grow_shows(elapsed: Duration) -> f32 {
     let t = (elapsed.as_secs_f32() - scene::STAGE.as_secs_f32()) / scene::FLIGHT_LAND.as_secs_f32();
     motion::ease(t.clamp(0.0, 1.0))
-}
-
-/// The footage played by the first clip of `timeline`'s first picture track:
-/// what the picture grows out of.
-fn first_picture_source(timeline: &editor_state::model::Timeline) -> Option<String> {
-    timeline
-        .tracks
-        .iter()
-        .filter(|track| track.kind == editor_state::model::TrackKind::Video)
-        .find_map(|track| {
-            let clip = track
-                .clips
-                .iter()
-                .min_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start))?;
-            clip.source_id.clone()
-        })
 }
 
 /// The rect `along` (0..1) of the way from `from` to `to`.

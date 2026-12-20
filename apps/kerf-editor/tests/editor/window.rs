@@ -25,10 +25,10 @@ use kerf_editor::ui::{
     modal_bounds, tip_anchor, tip_for, tip_height, tip_is_quick, tip_origin, Tip,
 };
 use kerf_editor::workspace::{
-    app_menu_left, app_menu_place, app_menu_room, bar_takes_error, dock_rest, dock_room, dock_top,
-    edited_ago_changes_in, edited_ago_in, first_line, frame_step, kept_in_bar, local_day,
-    picture_in, picture_within, readable_error, running_words, standing_problem, title_tip,
-    StandingInput,
+    app_menu_left, app_menu_place, app_menu_room, bar_takes_error, dock_bar, dock_card, dock_rest,
+    dock_room, edited_ago_changes_in, edited_ago_in, first_line, frame_step, kept_in_bar,
+    local_day, picture_in, picture_within, readable_error, running_words, standing_problem,
+    title_tip, StandingInput,
 };
 use kerf_editor::{commands, keymap, theme};
 use proptest::prelude::*;
@@ -201,42 +201,48 @@ proptest! {
 }
 
 proptest! {
-    /// The picture's card is the picture and no more: its shape, in the
-    /// middle of the conversation's column and never wider, its top a gap
-    /// under the room's; it comes down from nothing, takes at most its
-    /// share of the room, and leaves the conversation its own under it.
+    /// The picture's card stands on the foot of the room the conversation
+    /// keeps over its composer. Closed it is a bar one line tall, as wide
+    /// as the column; open it is the picture and no more (its shape, in
+    /// the middle of the column and never wider), at most its share of the
+    /// room; and between the two its foot does not move.
     #[test]
-    fn the_picture_comes_down_at_the_top_of_the_conversations_column(
-        left in 0.0f32..900.0, width in 240.0f32..720.0, top in 48.0f32..200.0,
-        aspect in 0.4f32..2.5, content in 400.0f32..1400.0, shown in 0.0f32..1.0,
+    fn the_pictures_card_opens_from_a_bar_over_the_composer(
+        left in 0.0f32..900.0, width in 240.0f32..720.0, top in 200.0f32..900.0,
+        kept in 0.0f32..400.0, aspect in 0.4f32..2.5, content in 400.0f32..1400.0,
+        open in 0.0f32..1.0,
     ) {
-        let room = rect(left, top, width, 10.0);
+        let room = rect(left, top, width, kept);
+        let foot = top + kept;
+        let bar = dock_bar(Some(room), 0.0, 2000.0, 48.0, content);
+        prop_assert_eq!(bar.left(), room.left());
+        prop_assert_eq!(bar.size.width, room.size.width);
+        prop_assert!((f32::from(bar.size.height) - layout::RESULT_BAR).abs() < 0.01);
+        prop_assert!((f32::from(bar.bottom()) - (foot - layout::DOCK_UNDER)).abs() < 0.01);
+
         let dock = dock_rest(Some(room), aspect, 0.0, 2000.0, 48.0, content);
         prop_assert!(dock.left() >= room.left() && dock.right() <= room.right() + px(0.01));
         let (before, after) = (dock.left() - room.left(), room.right() - dock.right());
         prop_assert!(f32::from(before - after).abs() < 0.01);
         let shape = f32::from(dock.size.width) / f32::from(dock.size.height);
         prop_assert!((shape - aspect).abs() / aspect < 0.01);
-        prop_assert!((f32::from(dock.top()) - (top + layout::DOCK_GAP)).abs() < 0.01);
+        prop_assert!((f32::from(dock.bottom()) - f32::from(bar.bottom())).abs() < 0.01);
         let most = (content * layout::DOCK_MOST).max(layout::DOCK_LEAST);
         prop_assert!(f32::from(dock.size.height) <= most + 0.01);
-        // Under it the conversation has more of the room than it does.
-        prop_assert!(
-            f32::from(dock.size.height) <= layout::DOCK_LEAST
-                || content - dock_room(dock, 1.0) > f32::from(dock.size.height)
-        );
-        // The stage's picture fills the card: nothing stands round it.
+        // The stage's picture fills the open card: nothing stands round it.
         let placed = picture_in(dock, aspect);
         prop_assert!(f32::from(placed.size.width - dock.size.width).abs() < 0.5);
         prop_assert!(f32::from(placed.size.height - dock.size.height).abs() < 0.5);
-        // Coming down, its top goes from the room's top to where it rests,
-        // and the conversation gives up just the room it has taken: the
-        // card, and as much of the gap under it as over it.
-        prop_assert!((dock_top(dock, 0.0) - top).abs() < 0.01);
-        prop_assert!((dock_top(dock, 1.0) - f32::from(dock.top())).abs() < 0.01);
-        let foot = dock_top(dock, shown) + f32::from(dock.size.height) * shown;
-        let under = layout::DOCK_GAP * shown;
-        prop_assert!((foot + under - (top + dock_room(dock, shown))).abs() < 0.01);
+
+        // Opening, the card goes from the bar to the box on the one foot,
+        // and the conversation gives up the card and the air round it.
+        prop_assert_eq!(dock_card(bar, dock, 0.0), bar);
+        prop_assert_eq!(dock_card(bar, dock, 1.0), dock);
+        let card = dock_card(bar, dock, open);
+        prop_assert!((f32::from(card.bottom()) - f32::from(bar.bottom())).abs() < 0.01);
+        let room_kept = dock_room(card);
+        let air = layout::DOCK_GAP + layout::DOCK_UNDER;
+        prop_assert!((room_kept - (f32::from(card.size.height) + air)).abs() < 0.01);
     }
 }
 
@@ -246,10 +252,14 @@ fn the_picture_has_a_place_before_the_conversation_is_laid_out() {
     assert!(f32::from(dock.size.width) <= layout::CONVERSATION_COLUMN);
     let middle = f32::from(dock.left() + dock.size.width / 2.0);
     assert!((middle - (280.0 + 1320.0 / 2.0)).abs() < 0.01);
-    assert!((f32::from(dock.top()) - (48.0 + layout::DOCK_GAP)).abs() < 0.01);
-    // A short window still leaves the conversation its room.
+    let bar = dock_bar(None, 280.0, 1320.0, 48.0, 952.0);
+    assert_eq!(f32::from(bar.size.width), layout::CONVERSATION_COLUMN);
+    assert_eq!(dock.bottom(), bar.bottom());
+    // Closed, the conversation gives the card little more than a line.
+    assert!(dock_room(bar) < 80.0);
+    // Open in a short window, it still leaves the conversation its room.
     let short = dock_rest(None, 16.0 / 9.0, 0.0, 1320.0, 48.0, 560.0);
-    assert!(560.0 - dock_room(short, 1.0) >= 150.0 + layout::CONVERSATION_LEAST);
+    assert!(560.0 - dock_room(short) >= 150.0 + layout::CONVERSATION_LEAST);
 }
 
 #[test]

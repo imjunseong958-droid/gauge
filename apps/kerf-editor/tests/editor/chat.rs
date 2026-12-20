@@ -10,9 +10,9 @@ use kerf_editor::chat::{
     model_label, next_permissions, permission_look, permission_words, pin_order, previewing,
     refusal, request_before, rim_point, say_permissions, script_seconds, script_summary,
     script_words, settled_age, settled_age_changes, settled_words, shown_frame, signed_seconds,
-    spans, strays_note, strip_plate, timecode_position, timecode_seconds, work_clock, work_length,
-    worked_headline, world_rows, FileFacts, ProposalBook, Queued, Span, CARD_DONE,
-    CARD_MARKS_AFTER, CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
+    spans, strays_note, strip_plate, timecode_position, timecode_seconds, work_bar_words,
+    work_clock, work_length, worked_headline, world_rows, FileFacts, ProposalBook, Queued, Span,
+    CARD_DONE, CARD_MARKS_AFTER, CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
 };
 use kerf_editor::model::{
     timecode, Proposal, ProposalFreshness, ProposalStatus, Snapshot, SnapshotShow, Speaker,
@@ -312,6 +312,16 @@ fn a_finished_turn_says_how_long_it_worked_and_its_steps() {
     assert_eq!(worked_headline(Some(3.0), 0), "Worked for 3s");
     // Never less than a second: no turn reads as taking no time.
     assert_eq!(worked_headline(None, 0), "Worked for 1s");
+}
+
+#[test]
+fn the_bar_over_the_composer_says_what_the_last_turn_did() {
+    assert_eq!(work_bar_words(Some(41.0), 3, 0), "Worked for 41s · 3 steps");
+    assert_eq!(
+        work_bar_words(Some(41.0), 3, 1),
+        "Worked for 41s · 3 steps · 1 file"
+    );
+    assert_eq!(work_bar_words(Some(9.0), 0, 2), "Worked for 9s · 2 files");
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Opening the editor's windows: a project in a window of its own (with
-//! none to open, a new untitled one, [`open_untitled`]), or the launcher;
+//! none to open, a new chat, [`open_untitled`]), or the launcher;
 //! following kerf:// links to them; and what Kerf says on its own at launch
 //! (a crash since the last notice, a newer release).
 //!
@@ -713,6 +713,22 @@ struct Opened(Vec<OpenProject>);
 
 impl Global for Opened {}
 
+/// The project in `window` is now the folder `to`: the folder it was
+/// opened on was moved there (a chat's place, once it made something).
+/// The window is found by it from now on, and represents its file.
+pub fn project_moved(to: &Path, window: &Window, cx: &mut App) {
+    represent_project(window, to);
+    let id = window.window_handle().window_id();
+    let opened = cx.default_global::<Opened>();
+    if let Some(open) = opened
+        .0
+        .iter_mut()
+        .find(|open| open.window.window_id() == id)
+    {
+        open.project = to.to_path_buf();
+    }
+}
+
 /// The window open on `project`, if one is (and still there).
 fn find_open(project: &Path, cx: &mut App) -> Option<OpenProject> {
     let live: Vec<_> = cx
@@ -821,6 +837,24 @@ fn take_pending_conversation(folder: &Path, cx: &mut App) -> Option<Option<Strin
     Some(pending.0.remove(at).1)
 }
 
+/// The conversation of the chat whose folder is `project` (the one last
+/// changed, were there several); None for a folder that is no chat's, and
+/// for a chat nothing was said in yet.
+fn chat_conversation(project: &Path) -> Option<Option<String>> {
+    let home = editor_state::folders::chats_home()?;
+    editor_state::folders::chat_of(&home, project)?;
+    editor_sidebar::sidebar::folder_conversations(project)
+        .into_iter()
+        .max_by(|a, b| a.updated.cmp(&b.updated))
+        .map(|conversation| Some(conversation.id))
+}
+
+/// Whether `project` is the folder of a chat (`editor_state::folders`).
+pub fn is_chat(project: &Path) -> bool {
+    editor_state::folders::chats_home()
+        .is_some_and(|home| editor_state::folders::chat_of(&home, project).is_some())
+}
+
 /// Whether `--render-preview` was requested before the first project window
 /// finished opening.
 #[derive(Default)]
@@ -835,15 +869,79 @@ pub fn open(project: Option<PathBuf>, kerfd: Option<PathBuf>, cx: &mut App) {
     open_at(project, kerfd, None, None, false, cx);
 }
 
-/// What the editor starts on with no project to open: a new untitled one
-/// ([`untitled_plan`]), made without asking, so that the first thing there
-/// is the conversation. Where it cannot be made, the launcher says why and
-/// asks where to begin instead.
+/// What the editor starts on with no project to open: a chat
+/// ([`open_chat`]), so that the first thing there is the conversation.
 pub fn open_untitled(kerfd: Option<PathBuf>, cx: &mut App) {
+    open_chat(kerfd, None, None, cx);
+}
+
+/// A name for a new chat's entry: the second it was started in.
+fn chat_stamp() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or_default();
+    format!("c{seconds}")
+}
+
+/// A chat started and never spoken in, in no window: the next one opened
+/// is that one, so that chats nobody used do not gather.
+fn unused_chat(home: &Path, cx: &mut App) -> Option<PathBuf> {
+    let waiting = editor_state::folders::chats(home)
+        .into_iter()
+        .rev()
+        .filter(|chat| chat.waits && !editor_state::folders::needs_start(&chat.folder));
+    for chat in waiting {
+        if find_open(&chat.folder, cx).is_none()
+            && editor_sidebar::sidebar::folder_conversations(&chat.folder).is_empty()
+        {
+            return Some(chat.folder);
+        }
+    }
+    None
+}
+
+/// Opens a new chat: a project of its own, made without asking, in a place
+/// beside the settings (`editor_state::folders`), which is given a folder
+/// among the person's projects only once the chat has made something. In
+/// `place` and instead of the window `replaced`, when New in a window asked
+/// for it: that window stays until the chat's is there. Where the place
+/// cannot be made, `replaced` stays and says why; with no window, the
+/// project the editor used to start on is made among the person's
+/// projects ([`untitled_plan`]), else the launcher says why and asks where
+/// to begin.
+pub fn open_chat(
+    kerfd: Option<PathBuf>,
+    place: Option<WindowBounds>,
+    replaced: Option<gpui::AnyWindowHandle>,
+    cx: &mut App,
+) {
     let kerfd = kerfd.or_else(|| started_kerfd(cx));
-    let plan = untitled_plan(&Prefs::load(), kerfd.clone());
+    let home = editor_state::folders::chats_home();
+    if let Some(unused) = home.as_deref().and_then(|home| unused_chat(home, cx)) {
+        open_in_place_starting(unused, false, kerfd, place, cx);
+        close(replaced, cx);
+        return;
+    }
+    let prefs = Prefs::load();
+    let entry = home.map(|home| editor_state::folders::start_chat(&home, &chat_stamp()));
+    let plan = match entry {
+        Some(Ok(entry)) => editor_launcher::launcher::chat_plan(&prefs, entry, kerfd.clone()),
+        Some(Err(error)) if replaced.is_some() => {
+            say_in(
+                replaced,
+                format!("A new chat could not be started: {error}"),
+                cx,
+            );
+            return;
+        }
+        _ => untitled_plan(&prefs, kerfd.clone()),
+    };
     if let Some(problem) = details_problem(&plan.name, &plan.location) {
-        open_launcher(Some(problem), kerfd, cx);
+        match replaced {
+            Some(_) => say_in(replaced, problem, cx),
+            None => open_launcher(Some(problem), kerfd, cx),
+        }
         return;
     }
     let task = kerf_bridge::Task::start(plan.request());
@@ -871,14 +969,41 @@ pub fn open_untitled(kerfd: Option<PathBuf>, cx: &mut App) {
             match made {
                 Ok(created) => {
                     warn_when_open(&created.path, created.warnings, cx);
-                    open_in_place_starting(created.path, true, kerfd, None, cx);
+                    open_in_place_starting(created.path, true, kerfd, place, cx);
+                    close(replaced, cx);
                 }
+                Err(problem) if replaced.is_some() => say_in(replaced, problem, cx),
                 Err(problem) => open_launcher(Some(problem), kerfd, cx),
             }
             finish_window_open(cx);
         });
     })
     .detach();
+}
+
+/// Closes the window another has taken the place of: once what asked
+/// for it has returned, as it may have asked from that window itself.
+fn close(replaced: Option<gpui::AnyWindowHandle>, cx: &mut App) {
+    if let Some(replaced) = replaced {
+        cx.defer(move |cx| {
+            let _ = replaced.update(cx, |_, window, _| window.remove_window());
+        });
+    }
+}
+
+/// Says `problem` in the window `asked`, which stays: what it asked for
+/// could not be done.
+fn say_in(asked: Option<gpui::AnyWindowHandle>, problem: String, cx: &mut App) {
+    log::error!("{problem}");
+    let Some(workspace) = asked.and_then(|asked| asked.downcast::<Workspace>()) else {
+        return;
+    };
+    let _ = workspace.update(cx, |workspace, _, cx| {
+        workspace.session().clone().update(cx, |session, cx| {
+            session.state.notify(&problem, true);
+            cx.notify();
+        });
+    });
 }
 
 /// [`open`], in the place of a window `place` gives (its bounds, as
@@ -975,8 +1100,14 @@ fn open_at(
     }
     let warnings = take_warnings(&project, cx);
     let mut prefs = Prefs::load();
-    prefs.opened(&project);
-    prefs.save();
+    // A chat that has no folder of its own yet is no project of the
+    // person's to list among the recent ones.
+    let waits = editor_state::folders::chats_home()
+        .is_some_and(|home| editor_state::folders::waiting_entry(&home, &project).is_some());
+    if !waits {
+        prefs.opened(&project);
+        prefs.save();
+    }
     let title = project
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -990,7 +1121,10 @@ fn open_at(
         represent_project(window, &project);
         let session = Session::open(Some(project.clone()), kerfd, prefs, window, cx);
         let links = take_opening_links(&project, cx);
-        let pending_conversation = take_pending_conversation(&project, cx);
+        // A chat's folder opens on its conversation, however it was
+        // opened: a new one there would be a second chat on its work.
+        let pending_conversation =
+            take_pending_conversation(&project, cx).or_else(|| chat_conversation(&project));
         if !links.is_empty() || pending_conversation.is_some() {
             session.update(cx, |session, _| {
                 for link in links {

@@ -104,10 +104,7 @@ pub fn snap_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement {
     // The picture is its card: it fills it, its corners the card's own.
     let mat = px(0.0);
-    let room = size(
-        area.size.width.max(px(40.0)),
-        area.size.height.max(px(40.0)),
-    );
+    let room = size(area.size.width.max(px(8.0)), area.size.height.max(px(8.0)));
     let inner = size(room.width - mat * 2.0, room.height - mat * 2.0);
     let (width, height) = if f32::from(inner.width) / f32::from(inner.height) > aspect {
         (inner.height * aspect, inner.height)
@@ -131,7 +128,9 @@ pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement 
             picture.size.height + mat * 2.0,
         ),
     );
-    let picture_radius = px(radius::PANEL);
+    // The card's own corners, less on a picture too small for them (the
+    // one in the closed stage's bar).
+    let picture_radius = px(radius::PANEL.min(f32::from(room.height) / 5.0));
     let frame_radius = picture_radius + mat;
     Placement {
         frame,

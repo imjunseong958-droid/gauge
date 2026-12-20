@@ -586,23 +586,28 @@ impl ChatView {
             )
     }
 
-    /// Where what comes from the conversation with no tile of its own
-    /// leaves from: a poster's room over the composer's middle.
-    pub fn over_composer(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
-        self.composer_at.get().map(over_composer)
-    }
-
-    /// The top of the composer with what stands over it (Kerf's next steps,
-    /// Run QC, what waits to be asked, the cranes on a new conversation's
-    /// box), as last laid out: the window's notices sit above it rather
-    /// than over them.
+    /// The top of the composer with what stands over it (the picture's
+    /// card or the bar of what Kerf did last, Kerf's next steps, Run QC, what waits to be asked, the cranes
+    /// on a new conversation's box), as last laid out: the window's
+    /// notices sit above it rather than over them.
     pub fn composer_top(&self) -> Option<f32> {
         let column = f32::from(self.composer_at.get()?.origin.y);
         let perch = self
             .box_at
             .get()
             .map(|bounds| f32::from(bounds.origin.y) - pack::PERCH_ROOM);
-        Some(perch.map_or(column, |perch| perch.min(column)))
+        let card = self
+            .dock_at
+            .get()
+            .filter(|_| self.dock > 0.0)
+            .map(|room| f32::from(room.origin.y));
+        let work = self.work_at.get().map(|bar| f32::from(bar.origin.y));
+        Some(
+            [perch, card, work]
+                .into_iter()
+                .flatten()
+                .fold(column, f32::min),
+        )
     }
 }
 

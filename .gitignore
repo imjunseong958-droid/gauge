@@ -17,6 +17,7 @@
 *.srt
 *.vtt
 *.kmdl
+!crates/compute/kerf-geode/models/geode_nano.kmdl
 *.kmdl.bin
 target/
 __pycache__/

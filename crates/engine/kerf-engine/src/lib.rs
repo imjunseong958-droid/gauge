@@ -47,15 +47,15 @@ pub use render::encoder::{
     EncoderCapability, EncoderSelection, HardwareEncoderFamily, SelectEncoderOptions, VideoCodec,
 };
 
-/// Snapshot manifest of the process-wide installed physics accelerator (`ZeroModel` or GEODE 4.0).
+/// Snapshot manifest of the process-wide installed physics accelerator (`ZeroModel` or GEODE 0002).
 pub fn physics_accelerator_manifest() -> kerf_sim::accel::SolverManifest {
     kerf_sim::accel::physics_accelerator_manifest()
 }
 
 /// Register unified GPU simulation (`GpuMpmSession`, Graph-Colored VBD cloth, 3D MAC Fluid),
-/// AOV rendering backends, and the first-party physics accelerator (`kerf-geode` GEODE 4.0 `.kmdl`
-/// or pure `ZeroModel` fallback) so every CLI, worker, MCP, editor, and `SimEnv` entry point
-/// shares ONE unified runtime.
+/// AOV rendering backends, and the first-party physics accelerator (`kerf-geode` GEODE 0002 `.kmdl`
+/// — external override or built-in Nano default, with `KERF_GEODE_KMDL=off` `ZeroModel` fallback)
+/// so every CLI, worker, MCP, editor, and `SimEnv` entry point shares ONE unified runtime.
 #[expect(
     clippy::disallowed_methods,
     reason = "the one place the engine's backends and accelerators are installed"

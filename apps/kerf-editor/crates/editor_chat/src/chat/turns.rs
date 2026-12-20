@@ -1,6 +1,6 @@
 //! The conversation's turns: your request, set off on the right with the
 //! playhead time it was asked at; Kerf's answer with how long it worked
-//! ("Worked for …", which unfolds its steps), the card of what it proposed,
+//! ("Worked for …", which unfolds what it thought and its steps), the card of what it proposed,
 //! the cards of what it asked to have made and the files it made for you to
 //! take; and under each, Copy, or Ask again where it failed or was stopped.
 
@@ -116,21 +116,7 @@ impl ChatView {
             }
             Speaker::Kerf => {
                 let mut column = div().flex().flex_col().gap(px(10.0)).group(group.clone());
-                if let Some(thinking) = turn
-                    .thinking
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-                {
-                    column = column.child(self.thought_fold(
-                        &turn.id,
-                        thinking,
-                        turn.thought_seconds,
-                        window,
-                        cx,
-                    ));
-                }
-                if !turn.steps.is_empty() || turn.seconds.is_some() {
+                if thought(turn).is_some() || !turn.steps.is_empty() || turn.seconds.is_some() {
                     column = column.child(self.worked(turn, window, cx));
                 }
                 let troubled = turn.error || turn.stopped;
@@ -301,115 +287,84 @@ impl ChatView {
             )
     }
 
-    /// Saved reasoning for a completed turn, collapsed to "Thought for …" by default.
-    fn thought_fold(
-        &self,
-        turn_id: &str,
-        thinking: &str,
-        seconds: Option<f64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let key = format!("think-{turn_id}");
-        let open = self.is_open(&key);
-        let toggle = key.clone();
-        let mut column = div().flex().flex_col().gap(px(theme::space::S6)).child(
-            div()
-                .id(ElementId::Name(key.clone().into()))
-                .flex()
-                .items_center()
-                .gap(px(theme::space::S6))
-                .cursor_pointer()
-                .hover(|row| row.text_color(theme::ink2()))
-                .child(Icon::Sparkle.view(11.0, theme::ink3()))
-                .child(ui::label(
-                    thought_headline(seconds),
-                    text::META,
-                    theme::ink3(),
-                ))
-                .child(self.chevron(&key, theme::ink3(), window))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx))),
-        );
-        if open {
-            column = column.child(
-                div()
-                    .pl(px(10.0))
-                    .py(px(2.0))
-                    .border_l_1()
-                    .border_color(theme::line())
-                    .child(
-                        theme::type_style(div(), text::CONTROL)
-                            .text_color(theme::ink3())
-                            .child(selectable::selectable(
-                                &self.selections,
-                                ElementId::Name(format!("{key}-body").into()),
-                                key.clone(),
-                                0,
-                                thinking.to_owned(),
-                            )),
-                    )
-                    .with_animation(
-                        ElementId::Name(format!("{key}-open").into()),
-                        motion::animation(scene::FADE),
-                        |body, t| body.opacity(t),
-                    ),
-            );
-        }
-        column
-    }
-
-    /// "Worked for …", which unfolds the steps the turn took with true
-    /// succeeded vs failed status icons.
+    /// The line over a finished answer, which unfolds how the turn went: what
+    /// it thought, then the steps it took with true succeeded vs failed
+    /// icons. It says how long the turn worked and in how many steps; a turn
+    /// that is kept with no length says how long it thought.
     fn worked(&self, turn: &Turn, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let key = format!("steps-{}", turn.id);
         let open = self.is_open(&key);
+        let thinking = thought(turn);
         let failed_count = turn.failed_steps.len();
+        let words = if turn.steps.is_empty() && turn.seconds.is_none() {
+            thought_headline(turn.thought_seconds)
+        } else {
+            worked_headline(turn.seconds, turn.steps.len())
+        };
         let headline = div()
             .flex()
             .items_center()
             .gap(px(theme::space::S6))
             .child(Icon::Clock.view(12.0, theme::ink3()))
-            .child(ui::label(
-                worked_headline(turn.seconds, turn.steps.len()),
-                text::META,
-                theme::ink3(),
-            ))
+            .child(ui::label(words, text::CONTROL, theme::ink3()))
             .when(failed_count > 0, |row| {
                 row.child(ui::label(
                     format!("· {failed_count} failed"),
-                    text::META,
+                    text::CONTROL,
                     theme::neg(),
                 ))
             });
-        let hairline = || div().h(px(1.0)).flex_1().bg(theme::line());
         let mut column = div().flex().flex_col().gap(px(theme::space::S8));
-        if turn.steps.is_empty() {
-            return column.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space::S8))
-                    .child(headline)
-                    .child(hairline()),
-            );
+        if turn.steps.is_empty() && thinking.is_none() {
+            return column.child(headline);
         }
         let toggle = key.clone();
         column = column.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(theme::space::S8))
-                .child(
-                    headline
-                        .id(ElementId::Name(key.clone().into()))
-                        .cursor_pointer()
-                        .child(self.chevron(&key, theme::ink3(), window))
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx))),
-                )
-                .child(hairline()),
+            div().flex().child(
+                headline
+                    .id(ElementId::Name(key.clone().into()))
+                    .cursor_pointer()
+                    .hover(|row| row.text_color(theme::ink2()))
+                    .child(self.chevron(&key, theme::ink3(), window))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_fold(&toggle, cx))),
+            ),
         );
-        if open {
-            column = column.child(
+        if !open {
+            return column;
+        }
+        let mut how = div().flex().flex_col().gap(px(theme::space::S8));
+        if let Some(thinking) = thinking {
+            how = how.child(
+                div()
+                    .pl(px(10.0))
+                    .py(px(2.0))
+                    .border_l_1()
+                    .border_color(theme::line())
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::space::S4))
+                    .when(!turn.steps.is_empty(), |block| {
+                        block.child(ui::label(
+                            thought_headline(turn.thought_seconds),
+                            text::META,
+                            theme::ink3(),
+                        ))
+                    })
+                    .child(
+                        theme::type_style(div(), text::CONTROL)
+                            .text_color(theme::ink3())
+                            .child(selectable::selectable(
+                                &self.selections,
+                                ElementId::Name(format!("think-{}-body", turn.id).into()),
+                                format!("think-{}", turn.id),
+                                0,
+                                thinking.to_owned(),
+                            )),
+                    ),
+            );
+        }
+        if !turn.steps.is_empty() {
+            how = how.child(
                 div()
                     .flex()
                     .flex_col()
@@ -430,16 +385,23 @@ impl ChatView {
                             .gap(px(theme::space::S6))
                             .child(icon.view(12.0, icon_color))
                             .child(ui::line(step.clone(), text::CONTROL, ink))
-                    }))
-                    .with_animation(
-                        ElementId::Name(format!("{key}-open").into()),
-                        motion::animation(scene::FADE),
-                        |steps, t| steps.opacity(t),
-                    ),
+                    })),
             );
         }
-        column
+        column.child(how.with_animation(
+            ElementId::Name(format!("{key}-open").into()),
+            motion::animation(scene::FADE),
+            |how, t| how.opacity(t),
+        ))
     }
+}
+
+/// What a finished turn kept of its reasoning, where it kept any.
+fn thought(turn: &Turn) -> Option<&str> {
+    turn.thinking
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 /// A turn coming in over `APPEAR`, on the one curve, once it has waited

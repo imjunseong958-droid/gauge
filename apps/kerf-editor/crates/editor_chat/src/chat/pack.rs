@@ -1,6 +1,8 @@
-//! What Kerf puts on the chat box: a [`Pack`]. The room behind the window
-//! is the person's own; the box is Kerf's, and is dressed again whenever
-//! Kerf publishes another pack: a season, or anything else it thinks of.
+//! What Kerf puts on the chat box of a conversation not yet begun: a
+//! [`Pack`]. The room behind the window is the person's own; the box is
+//! Kerf's, and is dressed again whenever Kerf publishes another pack: a
+//! season, or anything else it thinks of. As the conversation begins the
+//! pack goes, and the box is plain for the work.
 //!
 //! A pack fills six places and may leave any of them empty: the line over
 //! the box, what the two cranes wear, what lies along the top edge, what
@@ -11,10 +13,11 @@
 //! Everything a pack draws keeps to one standard, so that a scarf made
 //! next year sits on this year's bird. A picture is cells on a grid, a
 //! letter to a colour ([`ink`]); a cell is [`CELL`] points wherever it is
-//! drawn, never scaled, and nothing is drawn or moved between cells. A
-//! crane's picture is [`GRID`] cells and the bird stands on its last row.
-//! What moves does so in whole beats and whole cells: pictures swap,
-//! nothing slides.
+//! drawn, never scaled. A crane's picture is [`GRID`] cells and the bird
+//! stands on its last row. A crane's pictures swap on the beat; the way it
+//! walks, and what falls, is gone along a little each frame. Both moved a
+//! whole cell on the beat once, and the box ticking four times a second
+//! read as the window hanging.
 
 mod crane;
 mod draw;
@@ -22,10 +25,10 @@ mod packs;
 mod scene;
 mod trim;
 
-pub use crane::{Bird, Frame, Leg, Move, Pose, Stance, AT_NECK, IN_BEAK, OVER_HEAD};
+pub use crane::{Bird, Leg, Move, Pose, Stance, AT_NECK, IN_BEAK, OVER_HEAD};
 pub(super) use draw::line;
 pub use packs::{ALL, AUTUMN, BETWEEN, PARTY, SPRING, SUMMER, WINTER};
-pub use scene::{ready_takes, scene, Blot, Perch, Scene};
+pub use scene::{scene, Blot, Scene};
 pub use trim::{edge_cells, Edge, Fall, Fleck};
 
 use gpui::Rgba;
@@ -46,10 +49,8 @@ pub const SKY: i32 = 22;
 /// How far over the box the line stands: clear of the air things fall
 /// through.
 pub const LINE_OVER: f32 = SKY as f32 * CELL + 6.0;
-/// The room a crane takes over the box, and, in a conversation under way,
-/// how much of the far end of the edge the pair keeps to itself.
+/// The room a crane takes over the box.
 pub const PERCH_ROOM: f32 = GRID.1 as f32 * CELL;
-pub const FAR_ROOM: f32 = 160.0;
 /// The most letters the line has: more would not stay on one line at
 /// its least size in the narrowest window, and the line is one line always.
 pub const LINE_MOST: usize = 26;
@@ -65,12 +66,11 @@ pub type Map = &'static [&'static str];
 #[derive(Clone, Copy, Debug)]
 pub struct Pack {
     pub name: &'static str,
-    /// Over the box, while the conversation is new: one line, at most
-    /// [`LINE_MOST`] letters.
+    /// Over the box: one line, at most [`LINE_MOST`] letters.
     pub line: &'static str,
     /// On the cranes: what he wears, and what she does. It goes in one of
     /// the three places a bird keeps for it ([`OVER_HEAD`], [`AT_NECK`],
-    /// [`IN_BEAK`]) and shows while the bird stands or walks.
+    /// [`IN_BEAK`]).
     pub wear: [&'static [Dab]; 2],
     /// Along the top edge.
     pub edge: Option<Edge>,
@@ -78,7 +78,7 @@ pub struct Pack {
     pub ends: [Map; 2],
     /// In the far corner, inside the box.
     pub corner: &'static [Fleck],
-    /// Falling onto the box, while the conversation is new.
+    /// Falling onto the box.
     pub fall: Option<Fall>,
 }
 

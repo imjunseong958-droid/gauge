@@ -3,12 +3,13 @@
 //!
 //! Your request and Kerf's answer fade in where they are; the list keeps to
 //! the latest unless you scrolled away. While Kerf works, under your request
-//! a chronological live timeline streams reasoning ("Thinking", auto-collapsing
-//! to "Thought for …"), grouped tool calls with semantic icons, interleaved
-//! prose, and inline mid-turn follow-up steers, with a compact shimmering footer
-//! (`WORK_SHIMMER`, still under Reduce Motion). Done, reasoning folds to
-//! "Thought for …" and steps fold to "Worked for …", unfolding with true
-//! succeeded/failed icons and chevron turning over `FADE`.
+//! one line says what it is at ("Thinking", the step it is on, "Writing") and
+//! for how long, its letters brightening in a wave (`WORK_SHIMMER`, still
+//! under Reduce Motion), with the words it is writing under it; the line
+//! unfolds the turn so far, its reasoning, steps and what it said between
+//! them. Done, the line is "Worked for …" over the answer, which unfolds what
+//! it thought and its steps with true succeeded/failed icons, the chevron
+//! turning over `FADE`.
 //!
 //! What Kerf writes reads as written: bold, code, lists, blockquotes, rules,
 //! and the timecodes it names as links that move the playhead there. Under a
@@ -23,9 +24,13 @@
 //! line. Esc puts a menu of the conversation away first.
 //!
 //! A conversation not yet begun has nothing over its composer but the
-//! pack's line, and the composer stands in the middle of the room; as the
-//! conversation begins it comes down to the foot. What Kerf has put on the
-//! composer's box ([`pack`]) is there throughout.
+//! pack's line, what Kerf has put on the composer's box ([`pack`]), and the
+//! composer stands in the middle of the room; as the conversation begins
+//! it comes down to the foot, and the line and the pack go: a conversation
+//! under way has only the work in it.
+//!
+//! The picture's room is at the top of the column, under the toolbar, and
+//! the conversation has what is between it and the composer.
 //!
 //! The composer's chips name the folder, the model (Claude Code's chosen
 //! there) and what Kerf does without asking, that one with its mode's icon
@@ -80,7 +85,7 @@ pub use script::{
 };
 pub use spans::{spans, timecode_position, timecode_seconds, Span};
 pub use turns::{request_before, stamp_tip, work_length, worked_headline, COPIED_HOLD};
-pub use working::{work_clock, FOOTAGE_MOST, FOOTAGE_TILE};
+pub use working::{mark_light, work_clock, FOOTAGE_MOST, FOOTAGE_TILE};
 
 use cards::CardKeys;
 use menus::Menu;
@@ -235,14 +240,12 @@ pub struct ChatView {
     /// not yet begun, 0 once it has. None until it is first drawn, so a
     /// conversation opened under way never shows its composer coming down.
     lifted: Option<Tween>,
-    /// When the last answer came, for the crane that calls as one does;
-    /// and when the conversation was last touched, for the one that
-    /// sleeps when it is left alone.
-    answered: Option<Instant>,
-    woke: Instant,
-    /// The room kept over the composer for the picture, as tall as the
-    /// window last asked ([`ChatView::set_dock`]), and where it was laid
-    /// out: the window draws the stage there.
+    /// How much of the pack and its line shows: 1 over a conversation not
+    /// yet begun, 0 once it has. None until it is first drawn.
+    fresh: Option<Tween>,
+    /// The room kept at the top of the column for the picture, as tall as
+    /// the window last asked ([`ChatView::set_dock`]), and where it was
+    /// laid out: the window draws the stage there.
     dock: f32,
     dock_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     focus_handle: FocusHandle,
@@ -351,8 +354,7 @@ impl ChatView {
             composer_at: Default::default(),
             box_at: Default::default(),
             lifted: None,
-            answered: None,
-            woke: Instant::now(),
+            fresh: None,
             dock: 0.0,
             dock_at: Default::default(),
             focus_handle: cx.focus_handle(),
@@ -535,25 +537,30 @@ impl ChatView {
     /// a conversation not yet begun (`start`), coming down over
     /// `COMPOSER_SETTLE` as it begins.
     fn lift(&mut self, start: bool, window: &Window) -> f32 {
-        let to = if start { 1.0 } else { 0.0 };
-        let lifted = self.lifted.get_or_insert_with(|| Tween::at(to));
-        if (lifted.target() - to).abs() > f32::EPSILON {
-            lifted.go(to, scene::COMPOSER_SETTLE);
-        }
-        lifted.sample(window)
+        settle(&mut self.lifted, start, window)
     }
 
-    /// Over a conversation not yet begun: the pack's line, standing clear
-    /// of what the pack has on the box and in the air over it.
-    fn opening(&self) -> impl IntoElement + use<> {
+    /// How much of the pack and its line shows now: all of it over a
+    /// conversation with nothing in it yet (`nothing`), going over
+    /// `COMPOSER_SETTLE` as it begins.
+    fn fresh(&mut self, nothing: bool, window: &Window) -> f32 {
+        settle(&mut self.fresh, nothing, window)
+    }
+
+    /// Over a conversation not yet begun: the pack's line, `shown` of it,
+    /// standing clear of what the pack has on the box and in the air over
+    /// it.
+    fn opening(&self, shown: f32) -> impl IntoElement + use<> {
         div()
             .w_full()
             .px(px(layout::LINE_MARGIN))
             .pb(px(pack::LINE_OVER))
-            .child(pack::line())
-            .with_animation("opening", motion::animation(scene::RISE), |line, t| {
-                line.opacity(t)
-            })
+            .opacity(shown)
+            .child(div().w_full().child(pack::line()).with_animation(
+                "opening",
+                motion::animation(scene::RISE),
+                |line, t| line.opacity(t),
+            ))
     }
 
     /// The open proposals in pin order (`pins`) that no turn holds the
@@ -581,8 +588,7 @@ impl ChatView {
             .collect()
     }
 
-    /// Keeps `height` of room over the composer for the picture, which
-    /// comes up there as an answer does.
+    /// Keeps `height` of room at the top of the column for the picture.
     pub fn set_dock(&mut self, height: f32, cx: &mut Context<Self>) {
         if (self.dock - height).abs() > 0.01 {
             self.dock = height;
@@ -591,7 +597,7 @@ impl ChatView {
     }
 
     /// Where the picture's room was last laid out, in the window: as wide
-    /// as the conversation's column, its foot on the composer's top.
+    /// as the conversation's column, its top under the toolbar.
     pub fn dock_at(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
         self.dock_at.get()
     }
@@ -639,6 +645,17 @@ impl ChatView {
                 ),
             )
     }
+}
+
+/// Where `tween` has got to on its way to 1 (`on`) or 0: it starts where
+/// it is to be, and goes over `COMPOSER_SETTLE` when that changes.
+fn settle(tween: &mut Option<Tween>, on: bool, window: &Window) -> f32 {
+    let to = if on { 1.0 } else { 0.0 };
+    let tween = tween.get_or_insert_with(|| Tween::at(to));
+    if (tween.target() - to).abs() > f32::EPSILON {
+        tween.go(to, scene::COMPOSER_SETTLE);
+    }
+    tween.sample(window)
 }
 
 /// ⌘C (Ctrl+C) copies the words chosen in the conversation (`chosen`),
@@ -716,23 +733,43 @@ impl Render for ChatView {
         self.tiles.borrow_mut().clear();
         let (list, nothing) = self.list(window, cx);
         // A conversation not yet begun starts in the middle of the room,
-        // unless the picture has its room over the composer.
+        // unless the picture has its room over it.
         let start = nothing && self.dock <= 0.0;
         let under = layout::START_UNDER * self.lift(start, window);
-        let composer = self.composer(start, window, cx);
+        // The pack and its line are a new conversation's: they go as it
+        // begins.
+        let fresh = self.fresh(nothing, window);
+        let composer = self.composer(nothing, fresh, window, cx);
         // While what a proposal changed plays, the conversation falls back
         // (`fall_back`, as the reel starts and ends).
         let opacity = self.behind.sample(window);
 
         // The room over the composer and the room under it share what the
         // composer leaves, so it comes down as the room under it closes.
-        let mut over = div().min_h_0().flex_basis(px(0.0)).flex().flex_col();
+        // What is over the composer keeps to its room: under a picture in
+        // a short window the line is cut rather than set on the picture.
+        let mut over = div()
+            .relative()
+            .min_h_0()
+            .flex_basis(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden();
         over.style().flex_grow = Some(1.0 - under);
-        let over = if nothing {
-            over.justify_end().child(self.opening())
-        } else {
-            over.child(self.scroller(list))
-        };
+        let over = over
+            .when(!nothing, |over| over.child(self.scroller(list)))
+            // The line stands at the room's foot, and goes where it stood
+            // as the first words come.
+            .when(fresh > 0.0, |over| {
+                over.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .child(self.opening(fresh)),
+                )
+            });
         let mut room_under = div().min_h_0().flex_basis(px(0.0));
         room_under.style().flex_grow = Some(under);
 
@@ -741,14 +778,15 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .opacity(opacity)
+            // The picture's room, under the toolbar: the conversation is
+            // between it and the composer.
+            .child(self.dock_room())
             .child(over)
             // Its fades: where an answer is cut at the top, and at the foot
             // while there is more below.
             .when(!nothing, |chat| {
                 chat.child(ui::scroll_fade(&self.scroll, theme::surround()))
             })
-            // The picture's room, between the newest words and the composer.
-            .child(self.dock_room())
             .child(self.composer_foot(composer))
             .child(room_under)
             .children(self.words_menu.as_ref().map(|(menu, at)| {

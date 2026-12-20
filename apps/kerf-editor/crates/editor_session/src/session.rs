@@ -1018,7 +1018,7 @@ impl Session {
             self.drop_picture(window, cx);
         }
         self.state.caption.clear();
-        // The program the pointer was skimming is no longer the one shown.
+        // The program the pointer was dragged through is no longer the one shown.
         self.pointer = None;
     }
 
@@ -1103,7 +1103,7 @@ impl Session {
             return false;
         }
         // A seek or playback from anywhere but the pointer takes the
-        // picture from it ([`Session::skim`]).
+        // picture from it.
         if matches!(
             kind,
             CommandName::Seek | CommandName::Play | CommandName::Pause
@@ -1275,18 +1275,6 @@ impl Session {
                 settle: None,
             });
         }
-    }
-
-    /// The pointer skims the picture or the lanes to `seconds`, the
-    /// playhead staying where it is: kerfd shows the program there, roughly
-    /// while the pointer moves and exactly once it rests
-    /// ([`SCRUB_SETTLE`]). Nothing while kerfd is not connected.
-    pub fn skim(&mut self, seconds: f64) {
-        if !self.connected() || !seconds.is_finite() {
-            return;
-        }
-        let seconds = seconds.clamp(0.0, self.state.program_length().max(0.0));
-        self.pointer_seek(seconds);
     }
 
     /// Where the pointer has sent the picture while it moves, and when
@@ -2428,8 +2416,8 @@ pub const LOOP_SLACK: f64 = 0.1;
 /// at once.
 pub const SCRUB_AHEAD: f64 = 0.4;
 
-/// Where the pointer sent the picture while it moves (skimming the picture
-/// or the lanes, dragging the playhead), and when the frame there is asked
+/// Where the pointer sent the picture while it moves (dragging the
+/// playhead), and when the frame there is asked
 /// for exactly: [`SCRUB_SETTLE`] after its last rough seek, None once that
 /// seek has gone (or the seek was exact). Until the frame there comes, a
 /// frame farther from it than the one shown is not shown

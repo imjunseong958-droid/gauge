@@ -201,39 +201,55 @@ proptest! {
 }
 
 proptest! {
-    /// The picture's card stays in the conversation's column, its foot a
-    /// gap over the composer's top however far it has come up; it comes
-    /// up from nothing and takes at most its share of the conversation.
+    /// The picture's card is the picture and no more: its shape, in the
+    /// middle of the conversation's column and never wider, its top a gap
+    /// under the room's; it comes down from nothing, takes at most its
+    /// share of the room, and leaves the conversation its own under it.
     #[test]
-    fn the_picture_comes_up_in_the_conversations_column_over_the_composer(
-        left in 0.0f32..900.0, width in 240.0f32..720.0, foot in 500.0f32..1400.0,
+    fn the_picture_comes_down_at_the_top_of_the_conversations_column(
+        left in 0.0f32..900.0, width in 240.0f32..720.0, top in 48.0f32..200.0,
         aspect in 0.4f32..2.5, content in 400.0f32..1400.0, shown in 0.0f32..1.0,
     ) {
-        let room = rect(left, foot - 10.0, width, 10.0);
-        let dock = dock_rest(Some(room), aspect, 0.0, 2000.0, 1500.0, content);
-        prop_assert_eq!(dock.left(), room.left());
-        prop_assert_eq!(dock.size.width, room.size.width);
-        prop_assert!((f32::from(dock.bottom()) - (foot - layout::DOCK_GAP)).abs() < 0.01);
+        let room = rect(left, top, width, 10.0);
+        let dock = dock_rest(Some(room), aspect, 0.0, 2000.0, 48.0, content);
+        prop_assert!(dock.left() >= room.left() && dock.right() <= room.right() + px(0.01));
+        let (before, after) = (dock.left() - room.left(), room.right() - dock.right());
+        prop_assert!(f32::from(before - after).abs() < 0.01);
+        let shape = f32::from(dock.size.width) / f32::from(dock.size.height);
+        prop_assert!((shape - aspect).abs() / aspect < 0.01);
+        prop_assert!((f32::from(dock.top()) - (top + layout::DOCK_GAP)).abs() < 0.01);
         let most = (content * layout::DOCK_MOST).max(layout::DOCK_LEAST);
         prop_assert!(f32::from(dock.size.height) <= most + 0.01);
-        // The stage places the picture inside the card at its own shape.
+        // Under it the conversation has more of the room than it does.
+        prop_assert!(
+            f32::from(dock.size.height) <= layout::DOCK_LEAST
+                || content - dock_room(dock, 1.0) > f32::from(dock.size.height)
+        );
+        // The stage's picture fills the card: nothing stands round it.
         let placed = picture_in(dock, aspect);
-        prop_assert!(placed.top() >= dock.top() && placed.bottom() <= dock.bottom());
-        // Coming up, its top goes from the composer's top to where it rests,
-        // and the conversation keeps just that room.
-        prop_assert!((dock_top(dock, 0.0) - foot).abs() < 0.01);
+        prop_assert!(f32::from(placed.size.width - dock.size.width).abs() < 0.5);
+        prop_assert!(f32::from(placed.size.height - dock.size.height).abs() < 0.5);
+        // Coming down, its top goes from the room's top to where it rests,
+        // and the conversation gives up just the room it has taken: the
+        // card, and as much of the gap under it as over it.
+        prop_assert!((dock_top(dock, 0.0) - top).abs() < 0.01);
         prop_assert!((dock_top(dock, 1.0) - f32::from(dock.top())).abs() < 0.01);
-        prop_assert!((dock_top(dock, shown) + dock_room(dock, shown) - foot).abs() < 0.01);
+        let foot = dock_top(dock, shown) + f32::from(dock.size.height) * shown;
+        let under = layout::DOCK_GAP * shown;
+        prop_assert!((foot + under - (top + dock_room(dock, shown))).abs() < 0.01);
     }
 }
 
 #[test]
 fn the_picture_has_a_place_before_the_conversation_is_laid_out() {
-    let dock = dock_rest(None, 16.0 / 9.0, 280.0, 1320.0, 1000.0, 952.0);
-    assert_eq!(f32::from(dock.size.width), layout::CONVERSATION_COLUMN);
+    let dock = dock_rest(None, 16.0 / 9.0, 280.0, 1320.0, 48.0, 952.0);
+    assert!(f32::from(dock.size.width) <= layout::CONVERSATION_COLUMN);
     let middle = f32::from(dock.left() + dock.size.width / 2.0);
     assert!((middle - (280.0 + 1320.0 / 2.0)).abs() < 0.01);
-    assert!(f32::from(dock.bottom()) < 1000.0);
+    assert!((f32::from(dock.top()) - (48.0 + layout::DOCK_GAP)).abs() < 0.01);
+    // A short window still leaves the conversation its room.
+    let short = dock_rest(None, 16.0 / 9.0, 0.0, 1320.0, 48.0, 560.0);
+    assert!(560.0 - dock_room(short, 1.0) >= 150.0 + layout::CONVERSATION_LEAST);
 }
 
 #[test]

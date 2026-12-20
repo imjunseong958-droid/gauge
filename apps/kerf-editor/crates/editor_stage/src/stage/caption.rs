@@ -18,13 +18,16 @@ impl StageView {
     /// stage's own points): centred, its foot on title safe. On a wide
     /// picture it is one line cut at title safe; on a vertical, square or
     /// near-square one ([`wide`]) it wraps within title safe, balanced: the
-    /// narrowest width that keeps the lines the widest needs.
+    /// narrowest width that keeps the lines the widest needs. Its foot is
+    /// `lift` over the picture's where that is higher than title safe: over
+    /// the transport while that shows.
     fn caption_box(
         &self,
         window: &Window,
         picture: Bounds<Pixels>,
         vertical: bool,
         words: SharedString,
+        lift: f32,
     ) -> Bounds<Pixels> {
         let style = text::CAPTION;
         let (w, h) = (
@@ -99,7 +102,7 @@ impl StageView {
         Bounds::new(
             point(
                 picture.origin.x + px(((w - f32::from(shown.width)) / 2.0).round()),
-                picture.origin.y + px(h - ty) - shown.height,
+                picture.origin.y + px(h - ty.max(lift)) - shown.height,
             ),
             shown,
         )
@@ -107,12 +110,14 @@ impl StageView {
 
     /// The caption over the frame as drawn over `card` (the picture, in the
     /// stage's own points), kept inside the picture: zoomed in, the frame is
-    /// bigger than the picture, and it goes with its edges.
+    /// bigger than the picture, and it goes with its edges. `lift` is how
+    /// much of the picture's foot the transport has now.
     pub(super) fn on_frame(
         &self,
         card: Bounds<Pixels>,
         aspect: f32,
         frame_size: (u32, u32),
+        lift: f32,
         window: &mut Window,
         cx: &App,
     ) -> Div {
@@ -141,7 +146,7 @@ impl StageView {
             .join(" ")
             .into();
         if !words.is_empty() {
-            let shown = self.caption_box(window, picture, !wide(aspect), words.clone());
+            let shown = self.caption_box(window, picture, !wide(aspect), words.clone(), lift);
             on_frame = on_frame.child(
                 div()
                     .absolute()

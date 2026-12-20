@@ -1146,7 +1146,7 @@ fn handle_tx(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<V
     let mode = params
         .get("mode")
         .and_then(Value::as_str)
-        .unwrap_or("stage")
+        .unwrap_or("apply")
         .to_owned();
     if mode == "check" || mode == "validate" {
         let has_ops = params
@@ -2083,7 +2083,7 @@ fn handle_preset(
                 let mode = params
                     .get("mode")
                     .and_then(Value::as_str)
-                    .unwrap_or("stage");
+                    .unwrap_or("apply");
                 let mut tx_op = json!({"op": "apply-preset", "preset": file});
                 for key in ["bindings", "texts", "params", "sequence"] {
                     if let Some(val) = params.get(key)

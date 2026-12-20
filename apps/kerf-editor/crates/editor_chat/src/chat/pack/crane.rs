@@ -1,5 +1,5 @@
-//! The two cranes that live on the chat box: how each is drawn standing,
-//! stepping, working and resting ([`Pose`]), and how they move along the
+//! The two cranes that stand on a new conversation's chat box: how each is
+//! drawn standing and stepping ([`Pose`]), and how they move along the
 //! box's top edge, which is their ground ([`Move`]).
 //!
 //! He fills 16 by 13 cells; she is a cell shorter in the leg and narrower
@@ -7,7 +7,7 @@
 //! sits over the body, so a bird is about as wide as it is tall and stands
 //! steady.
 
-use super::{Dab, Map, STEP};
+use super::{Map, STEP};
 use std::time::Duration;
 
 /// Where on a bird's picture a pack may draw, as (column, row, cells
@@ -34,14 +34,6 @@ pub enum Pose {
     /// Hers.
     WaitHers,
     StepHers,
-    /// Head down, at work.
-    Work,
-    /// Between two pecks: the head a little up.
-    Peck,
-    /// Done: head back, beak open.
-    Ready,
-    /// Asleep, head under the wing.
-    Rest,
 }
 
 impl Pose {
@@ -105,81 +97,8 @@ impl Pose {
                 ".....LL..L......",
                 "........LLL.....",
             ],
-            Pose::Work => &[
-                "...WWWWWWKK.....",
-                "..WWWWWWWWKKK...",
-                ".KWWWWWWWWW.KK..",
-                "KKKKWWWWWW.RWWW.",
-                "KK....L..L.RWEW.",
-                "......L..L..WWW.",
-                "......L..L...B..",
-                ".....LL.LL...B..",
-            ],
-            Pose::Peck => &[
-                "...WWWWWWKK.....",
-                "..WWWWWWWWKKKK..",
-                ".KWWWWWWWWW.RWWW",
-                "KKKKWWWWWW..RWEW",
-                "KK....L..L...WWB",
-                "......L..L.....B",
-                "......L..L......",
-                ".....LL.LL......",
-            ],
-            Pose::Ready => &[
-                "..........B.B...",
-                "..........BB....",
-                "........RWWW....",
-                "..K.....RWEW....",
-                ".KWW.....KK.....",
-                ".WWWWWWWKKW.....",
-                "..WWWWWWWWWW....",
-                ".KWWWWWWWWWW....",
-                "KKKKWWWWWWW.....",
-                "KK....L..L......",
-                "......L.LL......",
-                "......L.........",
-                ".....LLL........",
-            ],
-            Pose::Rest => &[
-                "....RRR.........",
-                "...WWWWW........",
-                ".BBWEEWWWWW.....",
-                "..WWWWWWWWWW....",
-                ".KWWWWWWWWWW....",
-                "KKKKWWWWWWW.....",
-                "KK....L..L......",
-                "......L.LL......",
-                "......L.........",
-                ".....LLL........",
-            ],
         }
     }
-
-    /// Whether what a pack gives the bird to wear fits: the head is where
-    /// it is when standing.
-    pub fn wears(self) -> bool {
-        matches!(
-            self,
-            Pose::Wait | Pose::Step | Pose::WaitHers | Pose::StepHers
-        )
-    }
-
-    /// Whether the eye is where a blink closes it.
-    pub fn blinks(self) -> bool {
-        self.wears()
-    }
-}
-
-/// One picture of a move: a pose, and what is drawn with it (the Zs of
-/// sleep), placed as a pack's wear is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Frame {
-    pub pose: Pose,
-    pub with: &'static [Dab],
-}
-
-const fn frame(pose: Pose) -> Frame {
-    Frame { pose, with: &[] }
 }
 
 /// A stretch of a move.
@@ -191,7 +110,8 @@ pub enum Leg {
     /// towards the near): two beats standing.
     Turn(i32),
     /// Walks to so many cells from where the bird rests, a step a beat,
-    /// facing the way it goes.
+    /// facing the way it goes. Its legs change on the beat; the bird itself
+    /// comes the step's way over the whole of it ([`Stance::comes`]).
     Walk(i32),
 }
 
@@ -200,8 +120,13 @@ pub enum Leg {
 pub struct Stance {
     /// Which of the move's pictures.
     pub frame: usize,
-    /// Cells from where the bird rests, towards the far end.
+    /// Cells from where the bird rests, towards the far end: where it
+    /// stands as the beat ends.
     pub x: i32,
+    /// Cells it comes over the beat to stand there: a step of a walk, none
+    /// while it holds. The beat before left it `x - comes`, so a walk is
+    /// one unbroken way.
+    pub comes: i32,
     /// 1 facing the far end, -1 the near.
     pub facing: i32,
     /// Beats until it stands another way.
@@ -212,7 +137,7 @@ pub struct Stance {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Move {
     pub beat: Duration,
-    pub frames: &'static [Frame],
+    pub frames: &'static [Pose],
     /// The way the bird faces as the move starts.
     pub facing: i32,
     pub legs: &'static [Leg],
@@ -248,6 +173,7 @@ impl Move {
                         return Stance {
                             frame,
                             x,
+                            comes: 0,
                             facing,
                             holds: beats - left,
                         };
@@ -260,6 +186,7 @@ impl Move {
                         return Stance {
                             frame: 0,
                             x,
+                            comes: 0,
                             facing,
                             holds: 2 - left,
                         };
@@ -275,6 +202,7 @@ impl Move {
                         return Stance {
                             frame: (step % 2) as usize,
                             x: x + facing * STEP * step,
+                            comes: facing * STEP,
                             facing,
                             holds: 1,
                         };
@@ -287,6 +215,7 @@ impl Move {
         Stance {
             frame: 0,
             x,
+            comes: 0,
             facing,
             holds: 1,
         }
@@ -306,21 +235,8 @@ fn steps(from: i32, to: i32) -> u32 {
     (to - from).unsigned_abs() / STEP as u32
 }
 
-const STANDS: &[Frame] = &[frame(Pose::Wait), frame(Pose::Step)];
-const STANDS_HERS: &[Frame] = &[frame(Pose::WaitHers), frame(Pose::StepHers)];
-const PECKS: &[Frame] = &[frame(Pose::Work), frame(Pose::Peck)];
-const CALLS: &[Frame] = &[frame(Pose::Ready), frame(Pose::Wait)];
-const SLEEPS: &[Frame] = &[
-    frame(Pose::Rest),
-    Frame {
-        pose: Pose::Rest,
-        with: SLEEP,
-    },
-    Frame {
-        pose: Pose::Rest,
-        with: DEEP_SLEEP,
-    },
-];
+const STANDS: &[Pose] = &[Pose::Wait, Pose::Step];
+const STANDS_HERS: &[Pose] = &[Pose::WaitHers, Pose::StepHers];
 
 /// Where each rests on a box with room, in cells from the middle of its
 /// top edge, and on a narrow one.
@@ -429,105 +345,7 @@ impl Bird {
             legs,
         }
     }
-
-    /// In a conversation under way they keep to the far end, facing each
-    /// other, shifting from one leg to the other now and then.
-    pub fn idle(self) -> Move {
-        use Leg::Hold;
-        match self {
-            Bird::He => Move {
-                beat: IDLE_BEAT,
-                frames: STANDS,
-                facing: 1,
-                legs: &[Hold(0, 22), Hold(1, 14), Hold(0, 6)],
-            },
-            Bird::She => Move {
-                beat: IDLE_BEAT,
-                frames: STANDS_HERS,
-                facing: -1,
-                legs: &[Hold(0, 9), Hold(1, 17), Hold(0, 20)],
-            },
-        }
-    }
-
-    /// While Kerf works he pecks at the box; she keeps her watch.
-    pub fn work(self) -> Move {
-        use Leg::Hold;
-        match self {
-            Bird::He => Move {
-                beat: WORK_BEAT,
-                frames: PECKS,
-                facing: 1,
-                legs: &[
-                    Hold(0, 1),
-                    Hold(1, 1),
-                    Hold(0, 1),
-                    Hold(1, 1),
-                    Hold(0, 1),
-                    Hold(1, 5),
-                ],
-            },
-            Bird::She => self.idle(),
-        }
-    }
-
-    /// As an answer comes he throws his head back and calls, once
-    /// ([`Move::beats`] of it), and stands again.
-    pub fn ready(self) -> Move {
-        use Leg::Hold;
-        match self {
-            Bird::He => Move {
-                beat: READY_BEAT,
-                frames: CALLS,
-                facing: 1,
-                legs: &[Hold(0, 3), Hold(1, 1), Hold(0, 3), Hold(1, 6)],
-            },
-            Bird::She => self.idle(),
-        }
-    }
-
-    /// Left alone long enough he sleeps, head under his wing.
-    pub fn rest(self) -> Move {
-        use Leg::Hold;
-        match self {
-            Bird::He => Move {
-                beat: REST_BEAT,
-                frames: SLEEPS,
-                facing: 1,
-                legs: &[Hold(0, 2), Hold(1, 2), Hold(2, 3)],
-            },
-            Bird::She => self.idle(),
-        }
-    }
 }
 
-/// A small z over a sleeping bird, and a larger one over that.
-const SLEEP: &[Dab] = &[
-    (0, 9, 'Z'),
-    (0, 10, 'Z'),
-    (1, 10, 'Z'),
-    (2, 10, 'Z'),
-    (2, 11, 'Z'),
-];
-const DEEP_SLEEP: &[Dab] = &[
-    (0, 9, 'Z'),
-    (0, 10, 'Z'),
-    (1, 10, 'Z'),
-    (2, 10, 'Z'),
-    (2, 11, 'Z'),
-    (-3, 12, 'Z'),
-    (-3, 13, 'Z'),
-    (-3, 14, 'Z'),
-    (-2, 13, 'Z'),
-    (-1, 12, 'Z'),
-    (-1, 13, 'Z'),
-    (-1, 14, 'Z'),
-];
-
-/// A beat of a walk; of the shifting in a conversation under way; of a
-/// peck; of the call; of sleep.
+/// A beat of a walk.
 pub const BEAT: Duration = editor_ui::theme::motion::PERCH_BEAT;
-pub const IDLE_BEAT: Duration = editor_ui::theme::motion::PERCH_IDLE_BEAT;
-pub const WORK_BEAT: Duration = editor_ui::theme::motion::PERCH_WORK_BEAT;
-pub const READY_BEAT: Duration = editor_ui::theme::motion::PERCH_READY_BEAT;
-pub const REST_BEAT: Duration = editor_ui::theme::motion::PERCH_REST_BEAT;

@@ -198,14 +198,18 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
 
 // On the types below that derive `JsonSchema`, a doc comment is what an agent is shown.
 
-/// `stage` (default), `apply` (stage, then accept), or act on this agent's own `proposal`.
+/// `apply` (default: accepted where the person allows, else staged), `stage` (always left
+/// for review), or act on this agent's own `proposal`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TxMode {
-    /// Stage `ops` as a new proposal for review.
-    #[default]
+    /// Stage `ops` as a new proposal and leave it for the person's review, whatever they
+    /// allow: for one they asked to see first, or one of several to choose between.
     Stage,
     /// Stage `ops`, then accept where the person allows; else it waits, staged.
+    // The default: a person who chose `accept-edits` or `auto` chose not to accept each edit
+    // by hand, and a default that only staged left them doing just that.
+    #[default]
     Apply,
     /// Replace open `proposal` with `ops`, written on the project, as its next version.
     Revise,

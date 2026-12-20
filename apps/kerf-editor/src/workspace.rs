@@ -179,8 +179,8 @@ struct Regions {
     /// The bars under the toolbar, and the room under them.
     bars_height: f32,
     content_height: f32,
-    /// How far the picture has come up in the conversation's column, and
-    /// where it rests there: over the composer, as wide as the column.
+    /// How far the picture has come down in the conversation's column, and
+    /// where it rests there: at its top, as wide as the column.
     panel: f32,
     dock: Bounds<Pixels>,
     conversation_width: f32,
@@ -338,14 +338,14 @@ impl Workspace {
         };
         let content_height = (window_height - layout::TOOLBAR - bars_height - update_foot).max(0.0);
         // The conversation keeps the room's whole width: the picture comes
-        // up inside it, over the composer.
+        // down inside it, at the top of its column.
         let conversation_width = main_width;
         let dock = panel::dock_rest(
             self.chat.read(cx).dock_at(),
             editor_stage::stage::shown_aspect(session),
             main_left,
             main_width,
-            window_height,
+            layout::TOOLBAR + bars_height,
             content_height,
         );
         Regions {
@@ -412,8 +412,8 @@ impl Workspace {
                             .child(still(&self.chat)),
                     )
                     .when(regions.panel > 0.001, |content| {
-                        // The picture comes up in the conversation's column as an
-                        // answer does: from the composer's top, in the room the
+                        // The picture comes down at the top of the conversation's
+                        // column, from under the toolbar, in the room the
                         // conversation keeps for it.
                         let top = panel::dock_top(regions.dock, regions.panel);
                         content.child(

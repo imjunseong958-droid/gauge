@@ -102,7 +102,6 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.woke = std::time::Instant::now();
         match event {
             InputEvent::Submit => self.send(window, cx),
             // Esc stops Kerf while it works; else leaves the box and
@@ -126,13 +125,15 @@ impl ChatView {
     /// to be asked, the box with its words and Send, and under the box the
     /// line that says where a request goes and how.
     ///
-    /// The box's top edge is the cranes' ground. In a conversation under
-    /// way they keep to its far end, and what there is to ask next stands
-    /// over the box beside them; over one not yet begun (`start`) they
-    /// have the whole edge, and it stands under the box instead.
+    /// Over a conversation with nothing in it yet (`nothing`) the box's
+    /// top edge is the cranes' ground, so what there is to ask next stands
+    /// under the box; in one under way it stands over it. `pack` of what
+    /// Kerf has put on the box shows: none once the conversation is under
+    /// way.
     pub(super) fn composer(
         &self,
-        start: bool,
+        nothing: bool,
+        pack: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -154,18 +155,20 @@ impl ChatView {
                 .gap(px(theme::space::S8))
                 .children(asides)
         };
-        let (over, under) = if start {
-            (None, (!asides.is_empty()).then(|| rows(asides)))
+        let asides = (!asides.is_empty()).then(|| rows(asides));
+        let (over, under) = if nothing {
+            (None, asides)
         } else {
-            // The room the cranes take is kept whether or not anything
-            // stands beside them, so nothing over the composer is under them.
-            let beside = rows(asides)
-                .justify_end()
-                .min_h(px(pack::PERCH_ROOM - theme::space::S8))
-                .pr(px(pack::FAR_ROOM));
-            (Some(beside), None)
+            (asides, None)
         };
-        let on_box = self.pack_layer(start, window, cx).into_any_element();
+        let on_box = if pack > 0.0 {
+            Some(self.pack_layer(pack, window, cx).into_any_element())
+        } else {
+            // Nothing is on the box: it is laid out anew for the pack that
+            // next comes, and nothing over it is kept clear of.
+            self.box_at.set(None);
+            None
+        };
         div()
             .flex()
             .flex_col()
@@ -254,12 +257,12 @@ impl ChatView {
     /// The box: Shift-Tab in it goes round what Kerf does without asking;
     /// the words, and under them Add at the near end and Send (with Stop
     /// while Kerf works) at the far one; and over it all `on_box`, what
-    /// Kerf has put on the box. A press anywhere in it gives the words the
-    /// keys.
+    /// Kerf has put on the box, if anything. A press anywhere in it gives
+    /// the words the keys.
     fn composer_box(
         &self,
         facts: &ComposerFacts,
-        on_box: AnyElement,
+        on_box: Option<AnyElement>,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let border = if facts.focused {
@@ -314,7 +317,7 @@ impl ChatView {
                         cx,
                     )),
             )
-            .child(on_box)
+            .children(on_box)
     }
 
     /// The words being written; refused, a hover over them says why.
@@ -590,8 +593,9 @@ impl ChatView {
     }
 
     /// The top of the composer with what stands over it (Kerf's next steps,
-    /// Run QC, what waits to be asked, the cranes on its box), as last laid
-    /// out: the window's notices sit above it rather than over them.
+    /// Run QC, what waits to be asked, the cranes on a new conversation's
+    /// box), as last laid out: the window's notices sit above it rather
+    /// than over them.
     pub fn composer_top(&self) -> Option<f32> {
         let column = f32::from(self.composer_at.get()?.origin.y);
         let perch = self

@@ -234,7 +234,7 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth re
 # Python authoring with the `kpy` SDK
 
 Kerf exposes a code-first 3-tool surface: `observe` (read), `python` (compute/solve/stage via `kpy`), and `produce` (render/export/make).
-Use the **`python` tool** with the **`kpy` SDK** (Blender `bpy`-style Kerf Python) for timeline edits, procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, authored 4D worlds (`World`), programmable shaders (`Kernel`/`Transition`) & `.cube` LUTs, Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`). Pass the source as `python(script=..., name=...)`: it runs in an OS-sandboxed subprocess (isolated `TMPDIR`, credential scrubbing, Unix `rlimit` CPU/fsize/fd caps) inside the project folder, and the result carries `stdout`/`stderr`, `exit`, `wrote`, `sandbox`, and automatically collected `proposals` + `casAttachments` staged via `Project.submit()` / `World.submit()`. Reuse `name` to revise a script; `python(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat, or by switching the chat to Auto.
+Use the **`python` tool** with the **`kpy` SDK** (Blender `bpy`-style Kerf Python) for timeline edits, procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, authored 4D worlds (`World`), programmable shaders (`Kernel`/`Transition`) & `.cube` LUTs, Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`). Pass the source as `python(script=..., name=...)`: it runs in an OS-sandboxed subprocess (isolated `TMPDIR`, credential scrubbing, Unix `rlimit` CPU/fsize/fd caps) inside the project folder, and the result carries `stdout`/`stderr`, `exit`, `wrote`, `sandbox`, and automatically collected `proposals` + `casAttachments` submitted via `Project.submit()` / `World.submit()`. Reuse `name` to revise a script; `python(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat, or by switching the chat to Auto.
 
 ```python
 import kpy
@@ -254,8 +254,9 @@ c1.fx(Kernel.color_matrix([[1.08, 0.02, 0.0], [0.0, 1.0, 0.0], [0.0, -0.02, 0.94
 c1.fx(Kernel.dsl(\"let g = 1.0 + p0 * audio.y; vec4(color.rgb * g, color.a)\", p0=0.4))
 compile_check(Kernel.dsl(\"vec4(color.rgb * 1.1, color.a)\"))  # optional pre-flight check
 
-# Preferred: submit atomically as ONE kerfd transaction (`kerf tx`)
-receipt = proj.submit(mode=\"stage\")
+# Preferred: submit atomically as ONE kerfd transaction (`kerf tx`): accepted at once where
+# the person allows an agent's edits, else staged for their review
+receipt = proj.submit()
 ```
 
 - **Dual-layer compute rule**: compute geometry, physics, curves, matrices, beat keyframes, and procedural Kernel DSL expressions in Python (`NumPy` + `Scene3D`, `World`, `Kernel`, `Transition`); execute every pixel on Rust/WGSL via `kernel.fx@1` and `kernel.transition@1`. `proj.check()` and `compile_check(...)` compile-check all inline DSL `code` against the real Rust compiler.
@@ -365,8 +366,8 @@ Measures temporal instability over `from`–`to` (default full sequence, up to `
 The one way to change the project. `baseRevision` (or `base_revision`) is the revision `observe` `state` said; a transaction on another is refused (`REVISION_CONFLICT`): read again and write it there.
 
 ## Modes
-- `stage` (default): `ops` and `attachments` become one proposal for review. The ops run in order, each on what the ones before it made; one refused (`ops[i]` names it), nothing is staged or written.
-- `apply`: `stage`, then `accept` under the same leave; where it is not given, the proposal waits, staged, and `detail.notAccepted` says why.
+- `apply` (default): `ops` and `attachments` become one proposal, accepted at once where the person lets an agent's edits through (their mode is `accept-edits` or `auto`); where they do not, it waits, staged, and `detail.notAccepted` says why. The ops run in order, each on what the ones before it made; one refused (`ops[i]` names it), nothing is staged or written.
+- `stage`: the same proposal, left for the person's review whatever they allow: for one they asked to see first, or one of several to choose between.
 - `revise` / `extend` (`proposal`): its next version, `ops` written on the project (`revise`) or after what it does (`extend`, which keeps the files it writes, and adds the cast lines of both).
 - `forward` (`proposal`): a stale proposal brought onto the project as it is now. It then waits for the person: an agent does not accept it.
 - `accept` (`proposal`): where the person lets an agent's edits be accepted (else `PERMISSIONS`). One accepted transaction is one journal record and one undo, its files included. Refused (`PROPOSAL_STALE`) where a file it writes changed since it was staged.

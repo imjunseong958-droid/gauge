@@ -3373,9 +3373,10 @@ class OneTransaction(WorldCase):
         proj.sequence("s1", rate=24, size=(160, 90)).mesh(
             "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
         )
-        dropped = proj.submit(kerfd=kerfd_bin)["proposal"]
+        # Staged by name: in `auto` a submit that names no mode is accepted at once.
+        dropped = proj.submit(mode="stage", kerfd=kerfd_bin)["proposal"]
         proj.submit(mode="reject", proposal=dropped, kerfd=kerfd_bin)
-        kept = proj.submit(kerfd=kerfd_bin)["proposal"]
+        kept = proj.submit(mode="stage", kerfd=kerfd_bin)["proposal"]
         before = proj.observe(kerfd=kerfd_bin)["revision"]
         proj.submit(mode="accept", proposal=kept, kerfd=kerfd_bin)
         after = proj.observe(include=["document"], kerfd=kerfd_bin)

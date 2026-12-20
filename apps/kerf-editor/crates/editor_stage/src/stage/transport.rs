@@ -1,9 +1,12 @@
-//! The transport under the picture: a round Play (its command, its key in
-//! its tip, greyed with why while it cannot run), a line where a timeline's
-//! playhead would stand with what the picture shows now beside it, the
-//! tabular timecode, Loop, the viewer's zoom menu, audio monitor mute/VU
-//! meter, and preview status when relevant. Going to the start or end and
-//! stepping a frame keep their commands and keys ([`TRANSPORT`]).
+//! The transport over the foot of the picture, on a shade that goes up
+//! into the picture to nothing: a bar that says how far through the program
+//! the playhead is and takes it where it is pressed or dragged; and under
+//! the bar Play (its command, its key in its tip, greyed with why while it
+//! cannot run), the tabular timecode, preview status when relevant, Loop,
+//! the viewer's zoom menu, and the audio monitor's mute and VU meter. It
+//! shows while the picture rests or the pointer is over it, and goes while
+//! it plays untouched. Going to the start or end and stepping a frame keep
+//! their commands and keys ([`TRANSPORT`]).
 
 use super::picture::{zoom_words, ZOOMS};
 use super::StageView;
@@ -12,7 +15,11 @@ use editor_state::store::Connection;
 use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui::{self, icon_button};
-use gpui::{div, prelude::*, px, App, Context, DismissEvent, Div, Window};
+use gpui::{
+    canvas, div, linear_color_stop, linear_gradient, prelude::*, px, relative, App, Context,
+    DismissEvent, DispatchPhase, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Window,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -33,6 +40,23 @@ pub const TRANSPORT: [(&str, &str, Icon); 5] = [
 /// The transport's other commands whose keys its tips say: Loop and the
 /// viewer's zoom.
 const TRANSPORT_MORE: [&str; 2] = ["playback.loop", "viewer.zoom"];
+
+/// The command whose leave the bar goes by: where the playhead cannot be
+/// sent to the start, it cannot be sent anywhere.
+const SEEKS: &str = "playback.goToStart";
+
+/// How far over the foot of the zoom's button its menu opens.
+const ZOOM_MENU_OVER: f32 = 28.0;
+
+/// How far through the program a pointer at `x` is on a bar that starts at
+/// `left` and is `width` wide: none before it, all of it past its end.
+pub fn seek_share(x: f32, left: f32, width: f32) -> f64 {
+    // A bar with no width, or none that is a number, has no place on it.
+    if width.is_nan() || width <= 0.0 {
+        return 0.0;
+    }
+    f64::from(((x - left) / width).clamp(0.0, 1.0))
+}
 
 /// Converts a peak meter reading in dBFS (`-60..=0`) to a normalized `0.0..=1.0` bar fill.
 pub fn meter_bar_fill(db: f64) -> f32 {
@@ -145,8 +169,16 @@ impl StageView {
         changed
     }
 
-    /// The clean studio transport strip under the picture.
-    pub(super) fn transport(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    /// The transport over the picture's foot, `shown` of the way in: its
+    /// shade, its bar, and under that its controls in one row. A picture
+    /// `width` across that is under `TRANSPORT_ROOMY` keeps Play, the time
+    /// and the sound only.
+    pub(super) fn transport(
+        &self,
+        width: f32,
+        shown: f32,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let keys = self.keys.1.clone();
         let reasons = self
             .transport_asked
@@ -160,67 +192,217 @@ impl StageView {
         let playing = session.state.playing;
         let (mark_in, mark_out, looping) = session.marks();
         let marked = mark_in.is_some() || mark_out.is_some();
-        let preview_control = self.preview_control(cx);
-        let showing = now_showing(session.timeline(), session.state.position);
-        let (name, place) = match showing {
-            Some((index, count, name)) => (name, format!("{index} of {count}")),
-            None => (
-                session.project_name(),
-                "Nothing on the timeline yet".to_owned(),
-            ),
-        };
-        let (slit_width, slit_height) = layout::TRANSPORT_SLIT;
+        let roomy = width >= layout::TRANSPORT_ROOMY;
+        let preview_control = roomy.then(|| self.preview_control(cx)).flatten();
+        let seek = self.seek_bar(reasons.get(SEEKS).cloned(), cx);
+        let at = self.transport_at.clone();
+        let shade = theme::over_picture::shade();
         div()
-            .h(px(layout::TRANSPORT))
-            .flex_none()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(layout::TRANSPORT_SHADE))
+            // The picture's own corners at its foot.
+            .rounded_b(px(theme::radius::PANEL))
+            .opacity(shown)
             .flex()
-            .items_center()
-            .gap(px(theme::space::S12))
-            .pl(px(theme::space::S12))
-            .pr(px(theme::space::S8))
-            .child(play_button(playing, &keys, &reasons))
-            // Where a timeline's playhead would stand: one line, and beside
-            // it what the picture shows now.
+            .flex_col()
+            .justify_end()
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(theme::with_alpha(shade, 0.0), 0.0),
+                linear_color_stop(shade, 1.0),
+            ))
             .child(
                 div()
+                    .relative()
+                    .h(px(layout::TRANSPORT))
                     .flex_none()
-                    .w(px(slit_width))
-                    .h(px(slit_height))
-                    .rounded(px(slit_width / 2.0))
-                    .bg(theme::marker::orange()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
                     .flex_col()
+                    // Where a press is the transport's, not the picture's.
                     .child(
-                        ui::label(name, text::TITLE, theme::ink())
-                            .truncate()
-                            .min_w_0(),
+                        canvas(move |bounds, _, _| at.set(Some(bounds)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
                     )
-                    .child(ui::label(place, text::CONTROL, theme::ink3())),
+                    .child(seek)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(theme::space::S8))
+                            .px(px(theme::space::S8))
+                            .pb(px(theme::space::S4))
+                            .child(play_button(playing, &keys, &reasons))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(theme::space::S4))
+                                    .child(ui::label(
+                                        position,
+                                        text::TIMECODE_STRONG,
+                                        theme::over_picture::tag_ink(),
+                                    ))
+                                    .when(roomy, |time| {
+                                        time.child(ui::label(
+                                            "/",
+                                            text::TIMECODE,
+                                            theme::over_picture::quiet_ink(),
+                                        ))
+                                        .child(ui::label(
+                                            length,
+                                            text::TIMECODE,
+                                            theme::over_picture::quiet_ink(),
+                                        ))
+                                    }),
+                            )
+                            .child(div().flex_1().min_w_0())
+                            .children(preview_control)
+                            .when(roomy, |row| {
+                                row.child(loop_button(looping, marked, &keys, cx))
+                                    .child(self.zoom_button(&keys, cx))
+                            })
+                            .child(self.audio_controls(roomy, cx)),
+                    ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space::S4))
-                    .pr(px(theme::space::S4))
-                    .child(ui::label(position, text::TIMECODE_STRONG, theme::ink()))
-                    .child(ui::label("/", text::TIMECODE, theme::ink3()))
-                    .child(ui::label(length, text::TIMECODE, theme::ink3())),
-            )
-            .children(preview_control)
-            .child(loop_button(looping, marked, &keys, cx))
-            .child(self.zoom_button(&keys, cx))
-            .child(self.audio_controls(cx))
     }
 
-    /// Live stereo VU meter (`Event::Meter`) + monitor mute/volume controls (`Command::Volume`).
-    fn audio_controls(&self, cx: &Context<Self>) -> Div {
+    /// The transport's bar: how far through the program the playhead is,
+    /// filled from its start. A press on it takes the playhead there, and
+    /// held, along with the pointer wherever in the window that goes, the
+    /// picture roughly while it moves and exactly once it rests. `held`:
+    /// why the playhead cannot be moved now, when it cannot.
+    fn seek_bar(&self, held: Option<String>, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let session = self.session.read(cx);
+        let length = session.state.program_length();
+        let through = if length > 0.0 {
+            (session.state.position / length).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let can = held.is_none() && length > 0.0;
+        let seeking = self.seeking;
+        let knob = layout::TRANSPORT_SEEK_KNOB;
+        let at = self.seek_at.clone();
+        let stage = cx.entity().downgrade();
+        let bar = div()
+            .id("transport-seek")
+            .group("transport-seek")
+            .relative()
+            .flex_none()
+            .h(px(layout::TRANSPORT_SEEK))
+            .mx(px(theme::space::S12))
+            .flex()
+            .items_center()
+            .when(!can, |bar| bar.opacity(0.4))
+            .when(can, |bar| {
+                bar.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::seek_press))
+            })
+            .child(
+                div()
+                    .w_full()
+                    .h(px(layout::TRANSPORT_SEEK_BAR))
+                    .rounded_full()
+                    .bg(theme::over_picture::rail())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(through))
+                            .bg(theme::over_picture::tag_ink()),
+                    ),
+            )
+            // The knob shows under the pointer and while it is held.
+            .when(can, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .top(px((layout::TRANSPORT_SEEK - knob) / 2.0))
+                        .left(relative(through))
+                        .ml(px(-knob / 2.0))
+                        .size(px(knob))
+                        .rounded_full()
+                        .bg(theme::over_picture::tag_ink())
+                        .opacity(if seeking { 1.0 } else { 0.0 })
+                        .group_hover("transport-seek", |knob| knob.opacity(1.0)),
+                )
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| at.set(Some(bounds)),
+                    move |_, _, window, _| {
+                        if !seeking {
+                            return;
+                        }
+                        // Held, the pointer is followed wherever it goes.
+                        let moved = stage.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let held = event.pressed_button == Some(MouseButton::Left);
+                            let _ = moved.update(cx, |stage, cx| {
+                                stage.seek_to(event.position.x, held, cx);
+                            });
+                        });
+                        let let_go = stage.clone();
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                                return;
+                            }
+                            let _ = let_go.update(cx, |stage, cx| {
+                                stage.seek_to(event.position.x, false, cx);
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        ui::tip_on(
+            bar,
+            held.map(|why| ui::Tip::new(transport_tip("Seek", Some(&why)))),
+        )
+    }
+
+    /// A press on the bar: the playhead goes there, and along with the
+    /// pointer until it is let go.
+    fn seek_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.prevent_default();
+        self.seek_to(event.position.x, true, cx);
+    }
+
+    /// Takes the playhead to where `x` is along the bar. `held`: the press
+    /// is still down, and the picture follows roughly; let go, it is the
+    /// frame there exactly.
+    fn seek_to(&mut self, x: Pixels, held: bool, cx: &mut Context<Self>) {
+        self.seeking = held;
+        cx.notify();
+        let Some(bar) = self.seek_at.get() else {
+            return;
+        };
+        let through = seek_share(
+            f32::from(x),
+            f32::from(bar.left()),
+            f32::from(bar.size.width),
+        );
+        self.session.update(cx, |session, cx| {
+            let length = session.state.program_length();
+            session.seek(through * length, held);
+            cx.notify();
+        });
+    }
+
+    /// Live stereo VU meter (`Event::Meter`) + monitor mute/volume controls
+    /// (`Command::Volume`); the mute alone where the picture is not `roomy`.
+    fn audio_controls(&self, roomy: bool, cx: &Context<Self>) -> Div {
         let session = self.session.read(cx);
         let connected = session.state.connection == Connection::Connected;
         let volume = session.volume;
@@ -342,7 +524,7 @@ impl StageView {
             .items_center()
             .gap(px(theme::space::S2))
             .child(mute_btn)
-            .child(vu_meter)
+            .when(roomy, |audio| audio.child(vu_meter))
     }
 
     /// The viewer's zoom ("Fit", "50%"), which opens its menu over it.
@@ -367,12 +549,16 @@ impl StageView {
                 .rounded(px(theme::radius::CONTROL))
                 .cursor_pointer()
                 .text_color(if self.zoom_menu.is_some() || self.zoom > 0.0 {
-                    theme::ink()
+                    theme::over_picture::tag_ink()
                 } else {
-                    theme::ink3()
+                    theme::over_picture::quiet_ink()
                 })
                 .when(self.zoom_menu.is_some(), |button| button.bg(theme::on()))
-                .hover(|style| style.bg(theme::raised()).text_color(theme::ink()))
+                .hover(|style| {
+                    style
+                        .bg(theme::over_picture::hover())
+                        .text_color(theme::over_picture::tag_ink())
+                })
                 .child(zoom_words(self.zoom)),
                 self.zoom_menu.is_none().then(|| {
                     ui::Tip::new("Viewer zoom").maybe_key(keys.get("viewer.zoom").cloned())
@@ -433,40 +619,16 @@ impl StageView {
         Some(
             div()
                 .absolute()
-                .bottom(px(layout::TRANSPORT - 4.0))
+                .bottom(px(ZOOM_MENU_OVER))
                 .right(px(0.0))
                 .child(menu.clone()),
         )
     }
 }
 
-/// What the picture shows at `at` seconds into `cut`: which of the clips
-/// on its first picture track that has any (counted from 1, in time
-/// order), how many there are, and what that clip goes by (its name, else
-/// "Clip 3"). Before the first clip, the first; past the last, the last.
-/// None with no picture clip.
-pub fn now_showing(cut: &model::Timeline, at: f64) -> Option<(usize, usize, String)> {
-    let track = cut
-        .tracks
-        .iter()
-        .find(|track| track.kind == model::TrackKind::Video && !track.clips.is_empty())?;
-    let mut clips: Vec<_> = track.clips.iter().collect();
-    clips.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
-    let index = clips
-        .iter()
-        .rposition(|clip| clip.timeline_start <= at)
-        .unwrap_or(0);
-    let name = clips[index]
-        .name
-        .clone()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| format!("Clip {}", index + 1));
-    Some((index + 1, clips.len(), name))
-}
-
-/// Play (Pause while `playing`): round, the one bright thing under the
-/// picture. It runs its command, its key (`keys`) in its tip, greyed with
-/// why while it cannot run (`reasons`).
+/// Play (Pause while `playing`): white over the picture's foot. It runs its
+/// command, its key (`keys`) in its tip, greyed with why while it cannot
+/// run (`reasons`).
 fn play_button(
     playing: bool,
     keys: &HashMap<String, String>,
@@ -493,12 +655,11 @@ fn play_button(
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::ink())
             .when(greyed, |button| button.opacity(0.4))
             .when(!greyed, |button| {
                 button
                     .cursor_pointer()
-                    .hover(|button| button.opacity(0.88))
+                    .hover(|button| button.bg(theme::over_picture::hover()))
                     .on_click(|_, window, cx| {
                         window.dispatch_action(
                             Box::new(editor_session::commands::RunCommand::new(ID)),
@@ -506,7 +667,7 @@ fn play_button(
                         );
                     })
             })
-            .child(icon.view(14.0, theme::surround())),
+            .child(icon.view(16.0, theme::over_picture::tag_ink())),
         Some(tip),
     )
 }

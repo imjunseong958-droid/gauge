@@ -50,7 +50,7 @@ fn load_or_build_capsule() -> (ModelCapsule, String) {
         return (cap, format!("file:{path}"));
     }
     let cap = build_geode_capsule("kerf.geode.core", GeodeConfig::core(), true, 42)
-        .expect("GEODE 0001 FP16 capsule");
+        .expect("GEODE 0002 FP16 capsule");
     (cap, "synthetic:GeodeConfig::core(seed=42)".to_owned())
 }
 
@@ -213,7 +213,7 @@ fn mat3_mul_v(r: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 }
 
 fn main() {
-    println!("=== [C-1] .kmdl GEODE 0001 Capsule Budget, Hot-Swap & Invariants ===");
+    println!("=== [C-1] .kmdl GEODE 0002 Capsule Budget, Hot-Swap & Invariants ===");
     let t0 = Instant::now();
     let (cap, source) = load_or_build_capsule();
     let load_ms = t0.elapsed().as_secs_f64() * 1e3;

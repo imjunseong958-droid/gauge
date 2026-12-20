@@ -13,7 +13,8 @@
 
 use kerf_geode::{
     build_geode_capsule, GeodeConfig, GeodeMetriplecticState, GeodeRuntime, GeodeWeights,
-    GEODE_HYPER_LEN, GEODE_MODEL_FAMILY, GEODE_MODEL_VERSION,
+    GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_HYPER_LEN, GEODE_MODEL_FAMILY,
+    GEODE_MODEL_VERSION, GEODE_RG_GAIN_DELTA_MAX, GEODE_SCALE_DELTA_MAX,
 };
 use kerf_kmdl::ModelCapsule;
 use kerf_sim::accel::{
@@ -120,21 +121,23 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
         cfg.use_coarsest_direct_solve
     );
 
-    // Single-revision policy must reject other 4-digit revisions cleanly.
-    let next_cap = ModelCapsule::builder("geode.next", "0002", GEODE_MODEL_FAMILY)
-        .with_config(&cfg)
-        .add_tensor_f32(
-            "geode_hyper",
-            vec![GEODE_HYPER_LEN as u32],
-            &cfg.to_geode4_hyper_tensor(),
-        )
-        .build()
-        .expect("next capsule");
-    let err = GeodeWeights::from_capsule(&next_cap).expect_err("non-active revision rejected");
-    assert!(
-        err.contains("single-generation") && err.contains(GEODE_MODEL_VERSION),
-        "unexpected rejection for 0002: {err}"
-    );
+    // Single-revision policy must reject prior (`0001`) and future (`0003`) 4-digit revisions cleanly.
+    for other_ver in ["0001", "0003"] {
+        let other_cap = ModelCapsule::builder("geode.other", other_ver, GEODE_MODEL_FAMILY)
+            .with_config(&cfg)
+            .add_tensor_f32(
+                "geode_hyper",
+                vec![GEODE_HYPER_LEN as u32],
+                &cfg.to_geode4_hyper_tensor(),
+            )
+            .build()
+            .expect("other revision capsule");
+        let err = GeodeWeights::from_capsule(&other_cap).expect_err("non-active revision rejected");
+        assert!(
+            err.contains("single-generation") && err.contains(GEODE_MODEL_VERSION),
+            "unexpected rejection for {other_ver}: {err}"
+        );
+    }
 
     // Legacy semver and non-4-digit version tags must also be rejected cleanly.
     for old_ver in ["4.0.0", "3.0.0", "2.6.0", "0000", "1"] {
@@ -1980,5 +1983,100 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
     assert!(
         eq_err < 1e-5,
         "CosseratRod improper O(3) reflection equivariance violated: eq_err={eq_err:.2e}"
+    );
+}
+
+#[test]
+fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
+    assert_eq!(GEODE_MODEL_VERSION, "0002");
+    assert!((GEODE_RG_GAIN_DELTA_MAX - 0.25).abs() < 1e-6);
+    assert!((GEODE_SCALE_DELTA_MAX - 0.35).abs() < 1e-6);
+    assert!((GEODE_COARSEST_REG_FLOOR - 1e-7).abs() < 1e-12);
+    assert!((GEODE_COARSEST_REG_SPAN - 1e-5).abs() < 1e-10);
+
+    // Clone a GEODE 0002 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
+    // to extreme +/-100 saturation; operator must stay finite, bounded, and strictly SPD.
+    let cfg = GeodeConfig::nano();
+    let base = build_geode_capsule("geode.t15.base", cfg, false, 15).expect("base capsule");
+    let mut b_pos = ModelCapsule::builder("geode.t15.pos", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY)
+        .with_config(&cfg);
+    let mut b_neg = ModelCapsule::builder("geode.t15.neg", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY)
+        .with_config(&cfg);
+    for spec in &base.manifest.tensors {
+        let mut vals = base.tensor_f32(&spec.name).expect("read f32");
+        let mut vals_neg = vals.clone();
+        if spec.name == "rg_gain_mlp.2.bias" || spec.name == "coarsest_reg_logit" {
+            vals.fill(100.0);
+            vals_neg.fill(-100.0);
+        } else if spec.name == "spd_head.bias" {
+            vals[3] = 100.0;
+            vals[4] = 100.0;
+            vals_neg[3] = -100.0;
+            vals_neg[4] = -100.0;
+        }
+        b_pos = b_pos.add_tensor_f32(&spec.name, spec.shape.clone(), &vals);
+        b_neg = b_neg.add_tensor_f32(&spec.name, spec.shape.clone(), &vals_neg);
+    }
+    let rt_pos = GeodeRuntime::from_capsule(Arc::new(b_pos.build().expect("pos"))).expect("rt pos");
+    let rt_neg = GeodeRuntime::from_capsule(Arc::new(b_neg.build().expect("neg"))).expect("rt neg");
+
+    let n = 16usize;
+    let mut edges = Vec::new();
+    for i in 0..(n - 1) {
+        edges.push(PhysicsEdge {
+            src: i as u32,
+            dst: (i + 1) as u32,
+            stiffness: 1.0e5,
+            stiffness_rot: 0.0,
+            rest_len: 0.25,
+            edge_dir: [1.0, 0.0, 0.0],
+            strain: 0.0,
+            kind: PhysicsCouplingKind::Elastic,
+            iso_ratio: 0.25,
+            aniso: [0.0; 3],
+            midpoint: None,
+        });
+    }
+    let graph = PhysicsGraph {
+        num_nodes: n,
+        node_kind: vec![PhysicsNodeKind::Deformable; n],
+        free_mask: (0..n).map(|i| i > 0).collect(),
+        d_phys: vec![diag3(2.0e5); n],
+        d_phys6: None,
+        d_mass: Some(vec![diag3(1.0); n]),
+        d_ext: None,
+        stiff_ratio: vec![0.99; n],
+        node_pos: Some((0..n).map(|i| [i as f32 * 0.25, 0.0, 0.0]).collect()),
+        edges,
+        rigid_pairs: None,
+        d_rigid6: None,
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let g_zero = vec![[0.0f32; 3]; n];
+    let op_pos = rt_pos.build_operator_from_graph(&graph, &g_zero, None);
+    let op_neg = rt_neg.build_operator_from_graph(&graph, &g_zero, None);
+    assert_spd_operator(&op_pos, n * 3, "track15 +100 saturated");
+    assert_spd_operator(&op_neg, n * 3, "track15 -100 saturated");
+
+    // Verify bounded ratio between +100 and -100 saturated operators (cannot collapse or explode).
+    let probe: Vec<f64> = (0..n * 3)
+        .map(|i| {
+            if i < 3 {
+                0.0
+            } else {
+                ((i as f64) * 0.29).sin()
+            }
+        })
+        .collect();
+    let (mut y_pos, mut y_neg) = (vec![0.0; n * 3], vec![0.0; n * 3]);
+    op_pos.apply_spd(&probe, &mut y_pos).unwrap();
+    op_neg.apply_spd(&probe, &mut y_neg).unwrap();
+    let q_pos: f64 = probe.iter().zip(&y_pos).map(|(a, b)| a * b).sum();
+    let q_neg: f64 = probe.iter().zip(&y_neg).map(|(a, b)| a * b).sum();
+    let ratio = q_pos / q_neg.max(1e-24);
+    assert!(
+        (1.0..=12.0).contains(&ratio),
+        "expected bounded saturation ratio in [1, 12], got {ratio:.3} (q_pos={q_pos:.3e}, q_neg={q_neg:.3e})"
     );
 }

@@ -6,12 +6,12 @@ use crate::generated::{
     GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_EDGE_SCALAR_FLUX,
     GEODE_EDGE_TIMOSHENKO_6DOF, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_RIGID_6DOF,
     GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
-    GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_RG_GAIN_SCALARS,
-    GEODE_SPD_OUT_CHANNELS,
+    GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_RG_GAIN_DELTA_MAX,
+    GEODE_RG_GAIN_SCALARS, GEODE_SPD_OUT_CHANNELS,
 };
 use crate::math::{dot3, dot6, mat_d_mul_into, safe_unit6};
 use crate::sheaf_rg::AmgLevel;
-use crate::weights::{dense_layer_silu, sigmoid_f32, softplus_f32, GeodeWeights};
+use crate::weights::{dense_layer_silu, sigmoid_f32, GeodeWeights};
 use rayon::prelude::*;
 
 const PAR_MIN: usize = 256;
@@ -347,7 +347,7 @@ pub(crate) fn extract_edge_features_15(level: &AmgLevel, lvl_frac: f32) -> Vec<f
     out
 }
 
-/// Evaluate GEODE 0001 4-channel EdgeMLP (`15 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
+/// Evaluate GEODE 0002 4-channel EdgeMLP (`15 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
 pub(crate) fn eval_edge_mlp_cpu(
     w: &GeodeWeights,
     feats: &[f32],
@@ -840,11 +840,11 @@ pub(crate) fn compute_rg_coarse_gain(
             &mut h,
         );
         dense_layer_silu(&h, &rg.w1, &rg.b1, rg.hidden, 1, false, &mut out);
-        return softplus_f32(out[0]);
+        return (GEODE_RG_GAIN_DELTA_MAX * out[0].tanh()).exp();
     }
     if !w.coarse_gain_logits.is_empty() {
         let idx = lvl_idx.min(w.coarse_gain_logits.len() - 1);
-        return softplus_f32(w.coarse_gain_logits[idx]);
+        return (GEODE_RG_GAIN_DELTA_MAX * w.coarse_gain_logits[idx].tanh()).exp();
     }
     0.0
 }

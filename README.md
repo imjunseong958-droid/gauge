@@ -17,7 +17,7 @@ One unified spacetime engine — zero bolted-on sub-engines — structured so ca
 - **Unified 4D Spacetime Engine (Rust + WGSL/OpenCL/CPU)**:
   - **Physics & Multi-Physics Core (`kerf-sim` + `kerf-world` + `kerf-gpu`)**: Deterministic $SE(3)$ rigid bodies, Featherstone $O(n)$ ABA articulated robots (URDF/UsdSkel), Voronoi fracture + breakable XPBD glue, intersection-free IPC $C^2$ log-barrier + GPU graph-colored AVBD cloth, 1D Cosserat rods, GPU-resident fused G2P2G MLS-MPM/APIC continua (liquid/elastic/snow), Eulerian 3D MAC Pyro/Smoke fluid, and energy-preserving Port-Hamiltonian Dirac coupling — serving both single-world cinema ($B=1$) and closed-loop multimodal robot environments (RGB/Depth/Normals/Flow/IDs, LiDAR, 6-axis F/T, Tactile, IMU, Modal Foley).
   - **Unified Streaming Audio/MIDI DAG (`kerf-audio` + `kerf-plugin-host`)**: Sharp sound boundary inside **one** sample-accurate DAG mixer with aux sends and topological longest-path PDC — **procedural SFX and physics-synchronized modal foley** are synthesized natively in Rust (`audio.sfx`, `audio.foley`), while **external virtual instruments and effects (CLAP 1.2 via SHM-v2 worker pool + `.kerfpatch` vaults + `.vstpreset`/NKS Sound Atlas discovery)** power music (`audio.midi`, `audio.plugin`) directly on the shared timeline alongside decoded media, live playback, render, and audio-reactive visuals.
-  - **Unified Optics, Kernels, Embedded Physics Accelerators & Generative/Audio Oracles (`kerf-compose` + `kerf-kernel` + `kerf-kmdl` + `kerf-geode` + `kerf-generate-api` + `kerf-render`)**: Compiles the spacetime worldsheet once (`CompiledWorldsheet`) with 2D/4D DoD/RoI pruning, E-Graph-fused differentiable kernels across `Image`, `Surface`, `Geometry`, `Audio`, and `Field` domains, linear ACEScg multi-AOV rendering (`.exr`), schema-free `.kmdl` weight capsules (`kerf-kmdl`), first-party embedded GEODE `0001` SPD/Metriplectic physics acceleration (`kerf-geode`) guarded by `kerf-sim::accel` analytical invariants (`PhysicsAccelerator` / `PhysicsOptimizer`), generative video/appearance diffusion (`PosteriorOracle` / `.kpb2` in `kerf-generate-api`), and spatial acoustics (`AudioOracle` in `kerf-audio`). FFmpeg/ffprobe act only as controlled sidecars for decode/encode/probe.
+  - **Unified Optics, Kernels, Embedded Physics Accelerators & Generative/Audio Oracles (`kerf-compose` + `kerf-kernel` + `kerf-kmdl` + `kerf-geode` + `kerf-generate-api` + `kerf-render`)**: Compiles the spacetime worldsheet once (`CompiledWorldsheet`) with 2D/4D DoD/RoI pruning, E-Graph-fused differentiable kernels across `Image`, `Surface`, `Geometry`, `Audio`, and `Field` domains, linear ACEScg multi-AOV rendering (`.exr`), schema-free `.kmdl` weight capsules (`kerf-kmdl`), first-party embedded GEODE `0002` SPD/Metriplectic physics acceleration (`kerf-geode`) guarded by `kerf-sim::accel` analytical invariants (`PhysicsAccelerator` / `PhysicsOptimizer`), generative video/appearance diffusion (`PosteriorOracle` / `.kpb2` in `kerf-generate-api`), and spatial acoustics (`AudioOracle` in `kerf-audio`). FFmpeg/ffprobe act only as controlled sidecars for decode/encode/probe.
 
 ## Build and run
 
@@ -92,8 +92,8 @@ with no transcriber required).
 
 ## Models, providers, and generation
 
-Embedded GEODE physics capsules (`.kmdl`, active revision **`0001`**, PolyForm Noncommercial 1.0.0)
-use 4-digit zero-padded sequential versioning starting at `0001` (`0001` → `0002` → `0003` → …,
+Embedded GEODE physics capsules (`.kmdl`, active revision **`0002`**, PolyForm Noncommercial 1.0.0)
+use 4-digit zero-padded sequential versioning starting at `0001` (`0001` → **`0002`** → `0003` → …,
 incremented by `+1` on every GEODE update and synced from `geode/spec.py` via
 `python3 -m geode.export_rust_mirror`). Capsules load automatically from `~/.kerf/models/`
 (`geode.kmdl`, `geode_pro.kmdl`, `geode_core.kmdl`, `geode_spd_core.kmdl`, or `geode_nano.kmdl`,

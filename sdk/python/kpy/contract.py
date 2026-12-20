@@ -13,7 +13,7 @@ import json
 import subprocess
 from typing import Any
 
-__version__ = "0.1.8"
+__version__ = "0.1.9"
 """This package's version: the version of the Kerf it ships in."""
 
 CLI_CONTRACT = 2

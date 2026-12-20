@@ -61,7 +61,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
 # Nothing here goes to crates.io: every crate takes `publish.workspace = true`.

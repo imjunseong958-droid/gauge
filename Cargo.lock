@@ -1716,7 +1716,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "editor_chat"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "editor_session",
  "editor_sidebar",
@@ -1729,7 +1729,7 @@ dependencies = [
 
 [[package]]
 name = "editor_launcher"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "editor_session",
  "editor_state",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "editor_session"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "async-channel",
  "editor_state",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "editor_sidebar"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "editor_session",
  "editor_stage",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "editor_stage"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "editor_session",
  "editor_state",
@@ -1789,7 +1789,7 @@ dependencies = [
 
 [[package]]
 name = "editor_state"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "idna",
  "kerf-bridge",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "editor_ui"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "editor_state",
  "gpui",
@@ -3640,7 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-audio"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "kerf-geom",
@@ -3656,7 +3656,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-bridge"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "async-channel",
  "base64",
@@ -3688,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-cli"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -3713,7 +3713,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-cloud"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "kerf-paths",
@@ -3725,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-collab"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-lang",
  "kerf-model",
@@ -3739,14 +3739,14 @@ dependencies = [
 
 [[package]]
 name = "kerf-color"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "kerf-compose"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ffmpeg-next",
  "kerf-audio",
@@ -3776,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-decode"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "ffmpeg-next",
  "kerf-color",
@@ -3790,7 +3790,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-draw"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-color",
  "kerf-geom",
@@ -3802,7 +3802,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-editor"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "editor_chat",
  "editor_launcher",
@@ -3830,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-engine"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-generate"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "kerf-engine",
@@ -3877,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-generate-api"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "kerf-model",
@@ -3892,7 +3892,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-geode"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytemuck",
  "kerf-geom",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-geom"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "proptest",
  "serde",
@@ -3919,7 +3919,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-gpu"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytemuck",
  "kerf-color",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-gpu-cl"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "kerf-paths",
@@ -3945,14 +3945,14 @@ dependencies = [
 
 [[package]]
 name = "kerf-icon"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "resvg 0.51.0",
 ]
 
 [[package]]
 name = "kerf-interchange"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-color",
  "kerf-geom",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-kernel"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-geom",
  "rayon",
@@ -3974,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-kmdl"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -3984,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-lang"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "kerf-model",
@@ -3995,7 +3995,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-layers"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "proc-macro2",
  "toml 1.2.3+spec-1.1.0",
@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-mcp"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-mcp-server",
  "kerf-paths",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-mcp-server"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "hex",
@@ -4048,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-media"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "kerf-generate-api",
@@ -4069,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-model"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-color",
  "kerf-geom",
@@ -4079,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-motion"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-draw",
  "kerf-model",
@@ -4091,11 +4091,11 @@ dependencies = [
 
 [[package]]
 name = "kerf-paths"
-version = "0.1.8"
+version = "0.1.9"
 
 [[package]]
 name = "kerf-playback"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "cpal",
  "ffmpeg-next",
@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-plugin-host"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "kerf-audio",
@@ -4126,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-protocol"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-model",
  "kerf-paths",
@@ -4137,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-providers"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "encoding_rs",
@@ -4154,7 +4154,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-qc"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-compose",
  "kerf-engine",
@@ -4170,7 +4170,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-raster"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-color",
  "kerf-geom",
@@ -4179,7 +4179,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-recipe"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "kerf-compose",
@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-render"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "hex",
  "image",
@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-runtime"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "env_filter",
  "env_logger",
@@ -4249,7 +4249,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-scopes"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-color",
  "serde",
@@ -4257,14 +4257,14 @@ dependencies = [
 
 [[package]]
 name = "kerf-secrets"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "keyring",
 ]
 
 [[package]]
 name = "kerf-shots"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-draw",
  "kerf-engine",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-sidecar"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "libc",
  "log",
@@ -4291,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-sim"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-geom",
  "kerf-model",
@@ -4302,14 +4302,14 @@ dependencies = [
 
 [[package]]
 name = "kerf-skills"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "kerf-solve"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-color",
  "kerf-compose",
@@ -4329,7 +4329,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-text"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "harfrust 0.16.2",
  "png",
@@ -4342,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-tools"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "hex",
@@ -4377,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-track"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-draw",
  "kerf-geom",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "kerf-world"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-audio",
  "kerf-color",
@@ -4408,7 +4408,7 @@ dependencies = [
 
 [[package]]
 name = "kerfd"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "kerf-collab",
  "kerf-engine",

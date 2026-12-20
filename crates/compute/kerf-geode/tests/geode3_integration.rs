@@ -2080,3 +2080,78 @@ fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
         "expected bounded saturation ratio in [1, 12], got {ratio:.3} (q_pos={q_pos:.3e}, q_neg={q_neg:.3e})"
     );
 }
+
+#[test]
+fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
+    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0002 Nano runtime");
+    let n = 16usize;
+    let mut edges = Vec::new();
+    for i in 0..(n - 1) {
+        edges.push(PhysicsEdge {
+            src: i as u32,
+            dst: (i + 1) as u32,
+            stiffness: 1.0e5,
+            stiffness_rot: 0.0,
+            rest_len: 0.25,
+            edge_dir: [1.0, 0.0, 0.0],
+            strain: 0.0,
+            kind: PhysicsCouplingKind::Elastic,
+            iso_ratio: 0.25,
+            aniso: [0.0; 3],
+            midpoint: None,
+        });
+    }
+    let graph = PhysicsGraph {
+        num_nodes: n,
+        node_kind: vec![PhysicsNodeKind::Deformable; n],
+        free_mask: (0..n).map(|i| i > 0).collect(),
+        d_phys: vec![diag3(2.0e5); n],
+        d_phys6: None,
+        d_mass: Some(vec![diag3(1.0); n]),
+        d_ext: None,
+        stiff_ratio: vec![0.99; n],
+        node_pos: Some((0..n).map(|i| [i as f32 * 0.25, 0.0, 0.0]).collect()),
+        edges,
+        rigid_pairs: None,
+        d_rigid6: None,
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    let g_zero = vec![[0.0f32; 3]; n];
+    let op = rt.build_operator_from_graph(&graph, &g_zero, None);
+    assert_spd_operator(&op, n * 3, "embedded GEODE 0002 Nano");
+
+    // Verify Track 10 Metriplectic SGS momentum conservation and total energy passivity on real weights.
+    let mut u_bricks: Vec<[f32; 3]> = (0..n)
+        .map(|i| {
+            let t = i as f32 * 0.37;
+            [t.sin(), (t * 1.3).cos(), (t * 0.7).sin() * 0.5]
+        })
+        .collect();
+    let sgs_edges: Vec<(u32, u32, [f32; 3], f32)> = (0..(n - 1))
+        .map(|i| (i as u32, (i + 1) as u32, [1.0, 0.0, 0.0], 0.2f32))
+        .collect();
+    let mut sgs_state = GeodeMetriplecticState::new(n);
+    sgs_state.e_sgs.fill(0.05);
+    let rep = rt
+        .apply_subgrid_closure(
+            &mut u_bricks,
+            &sgs_edges,
+            1.0 / 60.0,
+            0.2,
+            Some(&mut sgs_state),
+        )
+        .expect("embedded Nano SGS");
+    assert!(
+        rep.momentum_drift < 1e-5,
+        "momentum drift too high: {}",
+        rep.momentum_drift
+    );
+    let e_before = rep.ke_before + rep.sgs_energy_before;
+    let e_after = rep.ke_after + rep.sgs_energy_after;
+    assert!(
+        e_after <= e_before + 1e-5,
+        "total energy passivity violated: {e_after} > {e_before}"
+    );
+    assert!(sgs_state.e_sgs.iter().all(|&e| e >= -1e-7 && e.is_finite()));
+}

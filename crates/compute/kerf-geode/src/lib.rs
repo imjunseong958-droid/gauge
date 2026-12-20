@@ -45,8 +45,22 @@ use kerf_sim::accel::{
     SolverDescriptor, SpdOperator, SubgridClosureReport, SubgridClosureState,
     VariationalStepMemory, ZeroModelAccelerator,
 };
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Built-in trained GEODE 0002 Nano `.kmdl` capsule (3,070 FP16 parameters, 11.5 KB) compiled
+/// directly into `kerf-geode`.
+///
+/// Activated automatically by [`init_default_physics_accelerator`] whenever no external capsule
+/// (such as a higher-capacity `Core`/`Pro` `.kmdl`) is configured via `KERF_GEODE_KMDL` or
+/// `~/.kerf/models/`, unless explicitly disabled (`KERF_GEODE_KMDL=off` / `0`).
+pub const EMBEDDED_GEODE_NANO_KMDL: &[u8] = include_bytes!("../models/geode_nano.kmdl");
+
+/// Parse and SHA-256-verify the built-in GEODE 0002 Nano [`ModelCapsule`].
+pub fn embedded_nano_capsule() -> Result<ModelCapsule, String> {
+    ModelCapsule::from_bytes(EMBEDDED_GEODE_NANO_KMDL).map_err(|e| e.to_string())
+}
 
 /// Ordered GEODE capsule filenames searched inside `~/.kerf/models/`.
 ///
@@ -105,6 +119,12 @@ impl GeodeRuntime {
     /// Read, SHA-256-verify, and instantiate a GEODE 0002 `.kmdl` capsule from disk.
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let capsule = ModelCapsule::from_file(path).map_err(|e| e.to_string())?;
+        Self::from_capsule(Arc::new(capsule))
+    }
+
+    /// SHA-256-verify and instantiate the built-in GEODE 0002 Nano runtime.
+    pub fn embedded_nano() -> Result<Self, String> {
+        let capsule = embedded_nano_capsule()?;
         Self::from_capsule(Arc::new(capsule))
     }
 
@@ -343,26 +363,121 @@ impl PhysicsAcceleratorLoader for GeodeLoader {
     }
 }
 
-/// Discover and load the default GEODE 0002 `.kmdl` capsule (if present under `KERF_GEODE_KMDL` or
-/// `~/.kerf/models/`), falling back cleanly to [`ZeroModelAccelerator`] when absent or invalid.
-pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
-    if let Some(path) = resolve_default_geode_kmdl() {
+fn is_geode_disabled_env(val: &OsStr) -> bool {
+    let s = val.to_string_lossy();
+    s.is_empty() || s.eq_ignore_ascii_case("off") || s == "0"
+}
+
+fn init_default_physics_accelerator_with(
+    env_override: Option<&OsStr>,
+    models_dir: Option<&Path>,
+) -> Arc<dyn PhysicsAccelerator> {
+    if let Some(val) = env_override {
+        if is_geode_disabled_env(val) {
+            return Arc::new(ZeroModelAccelerator);
+        }
+        let path = Path::new(val);
+        match GeodeRuntime::load_file(path) {
+            Ok(rt) => return Arc::new(rt),
+            Err(err) => {
+                eprintln!(
+                    "[kerf-geode] failed to load KERF_GEODE_KMDL `{}` ({err}); falling back to embedded GEODE {GEODE_MODEL_VERSION} Nano",
+                    path.display()
+                );
+            }
+        }
+    } else if let Some(path) = models_dir.and_then(resolve_default_geode_kmdl_in) {
         match GeodeRuntime::load_file(&path) {
             Ok(rt) => return Arc::new(rt),
             Err(err) => {
                 eprintln!(
-                    "[kerf-geode] failed to load GEODE {GEODE_MODEL_VERSION} capsule `{}` ({err}); using ZeroModel physics",
+                    "[kerf-geode] failed to load GEODE {GEODE_MODEL_VERSION} capsule `{}` ({err}); falling back to embedded GEODE {GEODE_MODEL_VERSION} Nano",
                     path.display()
                 );
             }
         }
     }
-    Arc::new(ZeroModelAccelerator)
+    match GeodeRuntime::embedded_nano() {
+        Ok(rt) => Arc::new(rt),
+        Err(err) => {
+            eprintln!(
+                "[kerf-geode] failed to load embedded GEODE {GEODE_MODEL_VERSION} Nano ({err}); using ZeroModel physics"
+            );
+            Arc::new(ZeroModelAccelerator)
+        }
+    }
+}
+
+/// Discover and load the default GEODE 0002 `.kmdl` capsule:
+/// 1. `KERF_GEODE_KMDL=off`/`0`/empty forces pure analytical [`ZeroModelAccelerator`].
+/// 2. Explicit `KERF_GEODE_KMDL=<path>` or installed external capsules in `~/.kerf/models/`
+///    (`geode.kmdl`, `geode_pro.kmdl`, `geode_core.kmdl`, `geode_spd_core.kmdl`, `geode_nano.kmdl`)
+///    override the built-in weights.
+/// 3. Otherwise loads the built-in GEODE 0002 Nano capsule ([`EMBEDDED_GEODE_NANO_KMDL`]), falling
+///    back cleanly to [`ZeroModelAccelerator`] if validation ever fails.
+pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
+    let env_val = std::env::var_os("KERF_GEODE_KMDL");
+    let models_dir = kerf_paths::user_dir().map(|d| d.join("models"));
+    init_default_physics_accelerator_with(env_val.as_deref(), models_dir.as_deref())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_nano_capsule_verifies_and_overrides_follow_precedence() {
+        let cap = embedded_nano_capsule().expect("embedded GEODE 0002 Nano verifies SHA-256");
+        assert_eq!(cap.manifest.model_id, "kerf.geode.nano");
+        assert_eq!(cap.manifest.version, GEODE_MODEL_VERSION);
+        assert_eq!(cap.manifest.family, GEODE_MODEL_FAMILY);
+
+        let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0002 Nano runtime loads");
+        assert_eq!(rt.config().hidden_node, 32);
+        assert_eq!(rt.config().hidden_edge, 16);
+        assert_eq!(rt.config().mem_dim, 4);
+        assert_eq!(rt.descriptor().kind, SolverBackendKind::EmbeddedAccelerator);
+        assert_eq!(rt.descriptor().id, "kerf.geode.nano");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+
+        // 1. Empty models dir + unset env -> activates embedded GEODE 0002 Nano.
+        let acc_default = init_default_physics_accelerator_with(None, Some(dir));
+        assert_eq!(
+            acc_default.descriptor().kind,
+            SolverBackendKind::EmbeddedAccelerator
+        );
+        assert_eq!(acc_default.descriptor().id, "kerf.geode.nano");
+
+        // 2. KERF_GEODE_KMDL=off / 0 / "" -> forces pure analytical ZeroModel fallback.
+        for off in ["off", "OFF", "0", ""] {
+            let acc_off = init_default_physics_accelerator_with(Some(OsStr::new(off)), Some(dir));
+            assert_eq!(acc_off.descriptor().kind, SolverBackendKind::ZeroModel);
+        }
+
+        // 3. Corrupt capsule in models_dir -> falls back gracefully to embedded Nano.
+        let bad_core = dir.join("geode_core.kmdl");
+        std::fs::write(&bad_core, b"corrupt").unwrap();
+        let acc_fallback = init_default_physics_accelerator_with(None, Some(dir));
+        assert_eq!(acc_fallback.descriptor().id, "kerf.geode.nano");
+
+        // 4. Valid higher-capacity Core capsule in models_dir -> overrides embedded Nano.
+        let core_cap = build_geode_capsule("kerf.geode.core", GeodeConfig::core(), true, 42)
+            .expect("core capsule");
+        std::fs::write(&bad_core, core_cap.to_bytes().expect("bytes")).unwrap();
+        let acc_core = init_default_physics_accelerator_with(None, Some(dir));
+        assert_eq!(acc_core.descriptor().id, "kerf.geode.core");
+
+        // 5. Explicit env override takes precedence over models_dir.
+        let explicit_path = dir.join("custom_pro.kmdl");
+        let pro_cap = build_geode_capsule("kerf.geode.pro", GeodeConfig::pro(), true, 99)
+            .expect("pro capsule");
+        std::fs::write(&explicit_path, pro_cap.to_bytes().expect("bytes")).unwrap();
+        let acc_explicit =
+            init_default_physics_accelerator_with(Some(explicit_path.as_os_str()), Some(dir));
+        assert_eq!(acc_explicit.descriptor().id, "kerf.geode.pro");
+    }
 
     #[test]
     fn resolve_default_geode_kmdl_in_follows_priority_order() {

@@ -1,7 +1,7 @@
 //! GEODE Suite C architectural benchmark & runtime verification harness.
 //!
-//! Loads a real `.kmdl` capsule from `KERF_GEODE_KMDL` (or falls back to a deterministic
-//! pure-Rust baseline capsule when unset) and measures every Kerf GEODE architectural path:
+//! Loads a real `.kmdl` capsule from `KERF_GEODE_KMDL` (or defaults to the built-in trained
+//! embedded GEODE `0002` Nano capsule when unset) and measures every Kerf GEODE architectural path:
 //! - C-1: Capsule budget, SHA-256 verification, hot-swap latency, exact SPD symmetry, and $O(3)$
 //!   equivariance on the loaded weights.
 //! - C-2: Multi-layer colliding `IpcCloth` across $10^4\times$ stiffness (`10 -> 1e5`):
@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use kerf_geode::{build_geode_capsule, GeodeConfig, GeodeRuntime};
+use kerf_geode::{build_geode_capsule, embedded_nano_capsule, GeodeConfig, GeodeRuntime};
 use kerf_geom::lie::{Quat, Se3};
 use kerf_kmdl::ModelCapsule;
 use kerf_model::time::FLICKS_PER_SECOND;
@@ -49,9 +49,8 @@ fn load_or_build_capsule() -> (ModelCapsule, String) {
             .unwrap_or_else(|e| panic!("failed validating KERF_GEODE_KMDL={path}: {e}"));
         return (cap, format!("file:{path}"));
     }
-    let cap = build_geode_capsule("kerf.geode.core", GeodeConfig::core(), true, 42)
-        .expect("GEODE 0002 FP16 capsule");
-    (cap, "synthetic:GeodeConfig::core(seed=42)".to_owned())
+    let cap = embedded_nano_capsule().expect("embedded GEODE 0002 Nano FP16 capsule");
+    (cap, "embedded:geode_nano.kmdl".to_owned())
 }
 
 fn build_two_layer_cloth(grid_n: usize, stretch_k: f64) -> (SurfaceMeshSpec, Vec<[u32; 3]>) {

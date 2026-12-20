@@ -14,6 +14,7 @@
 mod driver;
 mod lbfgs;
 mod minres;
+mod transport;
 
 pub use driver::{PreconditionedVariationalDriver, VariationalDriverMode};
 pub use lbfgs::{
@@ -21,6 +22,12 @@ pub use lbfgs::{
     LbfgsPhysicsOptimizer,
 };
 pub use minres::{solve_preconditioned_minres, MinresConfig, MinresSolution};
+pub use transport::{
+    solve_fgmres_dsa, solve_mesh_sss, solve_radiative_adjoint_ift, solve_spd_scalar_pcg,
+    solve_tet_sss, solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_grid, DsaPrecondMode,
+    FgmresDsaResult, MeshSssConfig, MeshSssResult, RadiativeAdjointResult, ScalarPcgResult,
+    ScalarSpdPreconditioner, SparseSpdScalarSystem, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+};
 
 use serde::{Deserialize, Serialize};
 use std::any::Any;

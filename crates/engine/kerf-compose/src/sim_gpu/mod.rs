@@ -1084,6 +1084,7 @@ mod tests {
             triangles: &triangles,
             tri_normals: &tri_normals,
             tri_colors: &tri_colors,
+            tri_surface_materials: None,
             tri_entity_ids: &tri_entity_ids,
             ground_y: 0.0,
             light_dir: env_norm3([0.45, 0.82, 0.35], [0.0, 1.0, 0.0]),

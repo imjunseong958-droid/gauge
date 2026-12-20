@@ -132,6 +132,24 @@ pub struct VolumeRenderConfig {
     /// Shadow march samples toward the key light per lit micro-step.
     #[serde(default = "default_shadow_steps")]
     pub shadow_steps: usize,
+    /// Enable 3D Volumetric Radiance Cascades + GEODE DSA multiple scattering and fire-to-smoke
+    /// illumination (replaces flat unshadowed ambient fill).
+    #[serde(default)]
+    pub multi_scatter: bool,
+    /// Maximum axis dimension of the 3D Volumetric RC-DSA grid (rounded to multiples of 4).
+    #[serde(default = "default_ms_grid_dim")]
+    pub multi_scatter_grid_dim: usize,
+    /// Maximum outer RC-DSA sweeps for volumetric multiple scattering.
+    #[serde(default = "default_ms_max_sweeps")]
+    pub multi_scatter_max_sweeps: usize,
+}
+
+fn default_ms_grid_dim() -> usize {
+    16
+}
+
+fn default_ms_max_sweeps() -> usize {
+    10
 }
 
 impl Default for VolumeRenderConfig {
@@ -153,6 +171,9 @@ impl Default for VolumeRenderConfig {
             emission_threshold_kelvin: default_ignition_kelvin(),
             step_ratio: default_step_ratio(),
             shadow_steps: default_shadow_steps(),
+            multi_scatter: false,
+            multi_scatter_grid_dim: default_ms_grid_dim(),
+            multi_scatter_max_sweeps: default_ms_max_sweeps(),
         }
     }
 }
@@ -311,8 +332,9 @@ pub fn render_sparse_volume_exr(
     temperature: Option<&SparseVolume>,
     cfg: &VolumeRenderConfig,
 ) -> (ExrImage, VolumeRenderStats) {
-    if let Some(rendered) = crate::backend::aov_render_backend()
-        .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
+    if !cfg.multi_scatter
+        && let Some(rendered) = crate::backend::aov_render_backend()
+            .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
     {
         return rendered;
     }
@@ -358,6 +380,39 @@ pub fn render_sparse_volume_exr_cpu(
 
     let (lo, hi) = density.world_bounds();
     let micro_step = (density.voxel_size * cfg.step_ratio.clamp(0.2, 2.0)).max(1e-4);
+
+    // Optional 3D Volumetric Radiance Cascades + GEODE DSA multi-scattering fluence field.
+    let multi_field = cfg.multi_scatter.then(|| {
+        let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
+            extinction: cfg.extinction,
+            smoke_albedo: cfg.smoke_albedo,
+            phase_g: cfg.phase_g,
+            light_dir,
+            light_radiance: cfg.light_color_acescg,
+            sky_ambient: cfg.ambient_color_acescg,
+            ground_ambient: [
+                cfg.ambient_color_acescg[0] * 0.35,
+                cfg.ambient_color_acescg[1] * 0.35,
+                cfg.ambient_color_acescg[2] * 0.35,
+            ],
+            max_grid_dim: cfg.multi_scatter_grid_dim.clamp(8, 32),
+            max_sweeps: cfg.multi_scatter_max_sweeps.clamp(2, 24),
+            ..kerf_sim::accel::VolumetricRcDsaConfig::default()
+        };
+        let emit_cb = temperature.map(|tg| {
+            let thresh = cfg.emission_threshold_kelvin;
+            let scale = cfg.emission_scale;
+            move |wp: [f32; 3]| blackbody_emission_acescg(tg.sample_world(wp), thresh, scale)
+        });
+        kerf_sim::accel::solve_volumetric_rc_dsa(
+            density,
+            emit_cb
+                .as_ref()
+                .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
+            &dsa_cfg,
+            None,
+        )
+    });
 
     // Parallel scanline evaluation: each pixel produces [r, g, b, a, depth, optical_density, emission].
     let rows: Vec<Vec<[f32; 7]>> = (0..h as usize)
@@ -441,9 +496,13 @@ pub fn render_sparse_volume_exr_cpu(
 
                                 // In-scattered light integrated analytically across the segment.
                                 let scatter_weight = transmittance * absorbed;
+                                let indirect_in = multi_field
+                                    .as_ref()
+                                    .map(|mf| mf.sample_fluence_trilinear(pos))
+                                    .unwrap_or(cfg.ambient_color_acescg);
                                 for c in 0..3 {
                                     let li = cfg.light_color_acescg[c] * shadow_t * phase
-                                        + cfg.ambient_color_acescg[c];
+                                        + indirect_in[c];
                                     rad[c] += scatter_weight * cfg.smoke_albedo[c] * li;
                                     rad[c] += transmittance * emit[c] * seg;
                                 }
@@ -579,6 +638,65 @@ mod tests {
         assert!(
             (off_axis_z - center_z).abs() < 0.25,
             "planar Camera-Z must stay near center_z={center_z} on flat slab, got off_axis_z={off_axis_z}"
+        );
+    }
+
+    #[test]
+    fn multi_scatter_rc_dsa_propagates_firelight_into_cold_smoke() {
+        let mut rho_dense = vec![0.0f32; 16 * 16 * 16];
+        let mut temp_dense = vec![300.0f32; 16 * 16 * 16];
+        for iz in 2..14 {
+            for iy in 2..14 {
+                for ix in 2..14 {
+                    let id = ix + 16 * (iy + 16 * iz);
+                    rho_dense[id] = 2.0;
+                    // Hot fire core ONLY on the left half (ix in 3..6), cold smoke on right half!
+                    if (3..6).contains(&ix) && (6..10).contains(&iy) && (6..10).contains(&iz) {
+                        temp_dense[id] = 2400.0;
+                    }
+                }
+            }
+        }
+        let rho = SparseVolume::from_dense([16, 16, 16], 0.1, [-0.8; 3], &rho_dense, 0.0, 1e-3);
+        let temp = SparseVolume::from_dense([16, 16, 16], 0.1, [-0.8; 3], &temp_dense, 300.0, 1.0);
+        let base_cfg = VolumeRenderConfig {
+            width: 24,
+            height: 24,
+            camera_pos: [0.0, 0.0, 2.2],
+            camera_target: [0.0, 0.0, 0.0],
+            light_color_acescg: [0.0; 3],
+            ambient_color_acescg: [0.0; 3],
+            smoke_albedo: [0.95, 0.95, 0.95],
+            extinction: 4.0,
+            emission_scale: 4.0,
+            shadow_steps: 4,
+            multi_scatter: false,
+            multi_scatter_grid_dim: 8,
+            multi_scatter_max_sweeps: 8,
+            ..Default::default()
+        };
+        let (single_exr, _) = render_sparse_volume_exr_cpu(&rho, Some(&temp), &base_cfg);
+        let mut ms_cfg = base_cfg;
+        ms_cfg.multi_scatter = true;
+        let (multi_exr, _) = render_sparse_volume_exr_cpu(&rho, Some(&temp), &ms_cfg);
+
+        // Cold smoke region on the right half (px >= 14): zero in single-scatter (no light/ambient),
+        // warmly illuminated by firelight in multi-scatter Volumetric RC-DSA!
+        let r_single = single_exr.channels.get("R").unwrap();
+        let r_multi = multi_exr.channels.get("R").unwrap();
+        let right_single: f32 = (6..18)
+            .flat_map(|py| (14..20).map(move |px| r_single[py * 24 + px]))
+            .sum();
+        let right_multi: f32 = (6..18)
+            .flat_map(|py| (14..20).map(move |px| r_multi[py * 24 + px]))
+            .sum();
+        assert!(
+            right_single < 1e-4,
+            "single-scatter cold smoke should be dark, got {right_single}"
+        );
+        assert!(
+            right_multi > 0.05,
+            "multi-scatter RC-DSA must illuminate adjacent cold smoke from fire core, got {right_multi}"
         );
     }
 }

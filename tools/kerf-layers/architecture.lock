@@ -782,11 +782,13 @@ edge kerf-solve unheard -> transcription
 edge kerf-solve world_frames -> camera_track
 edge kerf-solve world_segment -> camera_track
 edge kerf-solve world_segment -> interior_flow
+edge kerf-world backend -> transport
 edge kerf-world backend -> volume
 edge kerf-world env -> backend
 edge kerf-world env -> geo_graph
 edge kerf-world env -> sensors_foley
 edge kerf-world env -> sim_graph
+edge kerf-world env -> transport
 edge kerf-world env -> volume
 edge kerf-world geo_graph -> backend
 edge kerf-world geo_graph -> scene_glb
@@ -1077,6 +1079,9 @@ module crates/compute/kerf-sim/src/accel/driver.rs
 module crates/compute/kerf-sim/src/accel/lbfgs.rs
 module crates/compute/kerf-sim/src/accel/minres.rs
 module crates/compute/kerf-sim/src/accel/mod.rs pub
+module crates/compute/kerf-sim/src/accel/transport.rs
+module crates/compute/kerf-sim/src/accel/transport/sss.rs
+module crates/compute/kerf-sim/src/accel/transport/volumetric.rs
 module crates/compute/kerf-sim/src/arena/geode.rs
 module crates/compute/kerf-sim/src/arena/mod.rs pub
 module crates/compute/kerf-sim/src/arena/sync.rs
@@ -1171,6 +1176,7 @@ module crates/core/kerf-generate-api/src/lib.rs::serves pub
 module crates/core/kerf-generate-api/src/posterior.rs pub
 module crates/core/kerf-generate-api/src/posterior.rs::path pub
 module crates/core/kerf-generate-api/src/posterior.rs::transport pub
+module crates/core/kerf-generate-api/src/posterior/catalog.rs
 module crates/core/kerf-generate-api/src/session.rs pub
 module crates/core/kerf-geom/src/acoustics.rs pub lines=977
 module crates/core/kerf-geom/src/bvh.rs pub
@@ -1427,6 +1433,9 @@ module crates/engine/kerf-world/src/scene_glb/textures.rs pub
 module crates/engine/kerf-world/src/sensors_foley.rs pub
 module crates/engine/kerf-world/src/sim_graph.rs pub lines=2408
 module crates/engine/kerf-world/src/sim_graph/coupled.rs
+module crates/engine/kerf-world/src/transport.rs
+module crates/engine/kerf-world/src/transport/rc_gi.rs
+module crates/engine/kerf-world/src/transport/secondary.rs
 module crates/engine/kerf-world/src/volume.rs pub
 module tools/kerf-icon/src/lib.rs
 module tools/kerf-icon/src/main.rs

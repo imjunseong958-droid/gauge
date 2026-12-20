@@ -220,6 +220,25 @@ class InterimPosteriorTest(unittest.TestCase):
         names = [m["name"] for m in caps["models"]]
         self.assertEqual(names[0], "kerf-reference")
         self.assertIn("kerf-interim", names)
+        interim = next(m for m in caps["models"] if m["name"] == "kerf-interim")
+        for tensor_name in ("indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance"):
+            self.assertIn(tensor_name, interim["optional"])
+
+    def test_optional_stream_a_radiative_transport_tensors_accepted(self):
+        w, h = 4, 4
+        pixels = w * h
+        direct = [0.4, 0.35, 0.3] * pixels
+        tensors = _pack_frame_tensors(w, h, direct)
+        for name in ("indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance"):
+            tensors[name] = (
+                {"name": name, "dtype": "f16", "shape": [1, h, w, 3]},
+                kpb2.pack("f16", [0.05, 0.04, 0.03] * pixels),
+            )
+        model = posterior_v2.MODELS["kerf-interim"]()
+        state = model.new_state()
+        outputs, rms, _ = model.step(state, _stream_c(), "cut", (w, h), tensors)
+        self.assertIsNone(rms)
+        self.assertEqual(outputs[0]["name"], "hdr_linear_rgb")
 
 
 if __name__ == "__main__":

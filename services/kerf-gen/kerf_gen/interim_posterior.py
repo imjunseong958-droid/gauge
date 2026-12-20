@@ -164,6 +164,10 @@ class InterimPosteriorModel:
         "max_size": [2048, 2048],
         "required": ["direct_radiance"],
         "optional": [
+            "indirect_diffuse",
+            "indirect_specular",
+            "volume_radiance",
+            "sss_radiance",
             "footage_rgb",
             "footage_alpha",
             "precision",

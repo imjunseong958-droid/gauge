@@ -840,6 +840,11 @@ mod tests {
                 friction: 0.5,
                 restitution: 0.2,
                 acoustic_material: "concrete".into(),
+                roughness: 0.45,
+                metallic: 0.0,
+                transmission: 0.0,
+                ior: 1.5,
+                sss_mfp: [0.0; 3],
             }],
             ground_y: 0.0,
             gravity: [0.0, -9.81, 0.0],
@@ -865,6 +870,7 @@ mod tests {
             acoustic_emitters: Vec::new(),
             use_hydroelastic: false,
             loop_constraints: Vec::new(),
+            transport: crate::transport::TransportConfig::default(),
         };
 
         let mut env = SimEnv::new(spec).unwrap();

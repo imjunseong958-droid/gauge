@@ -1498,6 +1498,11 @@ pub struct CanonicalSequenceFrame<'a> {
     pub entity_id: &'a [u32],
     /// Structured per-frame Stream C world state (camera, clock, lighting, entities, audio window).
     pub stream_c: StreamC,
+    /// Optional decomposed Stream A linear radiance passes `[H * W * 3]` (encoded as `f16`).
+    pub indirect_diffuse: Option<&'a [f32]>,
+    pub indirect_specular: Option<&'a [f32]>,
+    pub volume_radiance: Option<&'a [f32]>,
+    pub sss_radiance: Option<&'a [f32]>,
 }
 
 /// Canonical Posterior v2 `.kpb2` sequence writer shared across interactive simulation rollouts
@@ -1514,23 +1519,53 @@ pub fn encode_canonical_sequence_kpb2(
     }
     let t = u32::try_from(frames.len())
         .map_err(|_| Kpb2Error::Manifest("frame count exceeds u32::MAX".to_owned()))?;
-    let w = frames[0].width;
-    let h = frames[0].height;
+    let (w, h) = (frames[0].width, frames[0].height);
     let n_px = (w as usize)
         .checked_mul(h as usize)
         .ok_or_else(|| Kpb2Error::Manifest("frame resolution overflow".to_owned()))?;
-    let total_px = (frames.len())
+    let total_px = frames
+        .len()
         .checked_mul(n_px)
         .ok_or_else(|| Kpb2Error::Manifest("sequence pixel count overflow".to_owned()))?;
 
-    let mut rgb_f16 = Vec::with_capacity(total_px * 3 * 2);
+    let mut rgb_f16 = Vec::with_capacity(total_px * 6);
     let mut depth_f32 = Vec::with_capacity(total_px * 4);
-    let mut world_f32 = Vec::with_capacity(total_px * 3 * 4);
-    let mut canonical_f32 = Vec::with_capacity(total_px * 3 * 4);
-    let mut norm_f16 = Vec::with_capacity(total_px * 3 * 2);
-    let mut flow_f16 = Vec::with_capacity(total_px * 2 * 2);
+    let mut world_f32 = Vec::with_capacity(total_px * 12);
+    let mut canonical_f32 = Vec::with_capacity(total_px * 12);
+    let mut norm_f16 = Vec::with_capacity(total_px * 6);
+    let mut flow_f16 = Vec::with_capacity(total_px * 4);
     let mut id_u32 = Vec::with_capacity(total_px * 4);
+    let opt_names = [
+        "indirect_diffuse",
+        "indirect_specular",
+        "volume_radiance",
+        "sss_radiance",
+    ];
+    fn opt_of<'a>(f: &CanonicalSequenceFrame<'a>) -> [Option<&'a [f32]>; 4] {
+        [
+            f.indirect_diffuse,
+            f.indirect_specular,
+            f.volume_radiance,
+            f.sss_radiance,
+        ]
+    }
+    let mut opt_bufs: [Option<Vec<u8>>; 4] = std::array::from_fn(|k| {
+        frames
+            .iter()
+            .all(|f| opt_of(f)[k].is_some())
+            .then(|| Vec::with_capacity(total_px * 6))
+    });
     let mut stream_c = Vec::with_capacity(frames.len());
+    let pack_f16 = |dst: &mut Vec<u8>, src: &[f32]| {
+        for &v in src {
+            dst.extend_from_slice(&crate::posterior::f16_from_f32(v).to_le_bytes());
+        }
+    };
+    let pack_f32 = |dst: &mut Vec<u8>, src: &[f32]| {
+        for &v in src {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+    };
 
     for (fi, f) in frames.iter().enumerate() {
         if f.width != w || f.height != h {
@@ -1551,74 +1586,48 @@ pub fn encode_canonical_sequence_kpb2(
                 "frame {fi} AOV buffer lengths do not match {w}x{h}"
             )));
         }
-        for &v in f.direct_radiance {
-            rgb_f16.extend_from_slice(&crate::posterior::f16_from_f32(v).to_le_bytes());
-        }
-        for &v in f.depth {
-            depth_f32.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in f.world_xyz {
-            world_f32.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in f.canonical_xyz {
-            canonical_f32.extend_from_slice(&v.to_le_bytes());
-        }
-        for &v in f.normals_cam {
-            norm_f16.extend_from_slice(&crate::posterior::f16_from_f32(v).to_le_bytes());
-        }
-        for &v in f.motion_bwd {
-            flow_f16.extend_from_slice(&crate::posterior::f16_from_f32(v).to_le_bytes());
-        }
+        pack_f16(&mut rgb_f16, f.direct_radiance);
+        pack_f32(&mut depth_f32, f.depth);
+        pack_f32(&mut world_f32, f.world_xyz);
+        pack_f32(&mut canonical_f32, f.canonical_xyz);
+        pack_f16(&mut norm_f16, f.normals_cam);
+        pack_f16(&mut flow_f16, f.motion_bwd);
         for &id in f.entity_id {
             id_u32.extend_from_slice(&id.to_le_bytes());
+        }
+        for (slot, slice) in opt_bufs.iter_mut().zip(opt_of(f)) {
+            if let (Some(dst), Some(src)) = (slot.as_mut(), slice) {
+                if src.len() != n_px * 3 {
+                    return Err(Kpb2Error::Manifest(format!(
+                        "frame {fi} optional transport buffer length does not match {w}x{h}"
+                    )));
+                }
+                pack_f16(dst, src);
+            }
         }
         stream_c.push(f.stream_c.clone());
     }
 
-    let tensors = [
-        TensorOut {
-            name: "direct_radiance",
-            dtype: Dtype::F16,
-            shape: [t, h, w, 3],
-            data: Data::Inline(&rgb_f16),
-        },
-        TensorOut {
-            name: "depth",
-            dtype: Dtype::F32,
-            shape: [t, h, w, 1],
-            data: Data::Inline(&depth_f32),
-        },
-        TensorOut {
-            name: "world_xyz",
-            dtype: Dtype::F32,
-            shape: [t, h, w, 3],
-            data: Data::Inline(&world_f32),
-        },
-        TensorOut {
-            name: "canonical_xyz",
-            dtype: Dtype::F32,
-            shape: [t, h, w, 3],
-            data: Data::Inline(&canonical_f32),
-        },
-        TensorOut {
-            name: "normals_cam",
-            dtype: Dtype::F16,
-            shape: [t, h, w, 3],
-            data: Data::Inline(&norm_f16),
-        },
-        TensorOut {
-            name: "motion_bwd",
-            dtype: Dtype::F16,
-            shape: [t, h, w, 2],
-            data: Data::Inline(&flow_f16),
-        },
-        TensorOut {
-            name: "entity_id",
-            dtype: Dtype::U32,
-            shape: [t, h, w, 1],
-            data: Data::Inline(&id_u32),
-        },
+    let mk = |name, dtype, ch, bytes| TensorOut {
+        name,
+        dtype,
+        shape: [t, h, w, ch],
+        data: Data::Inline(bytes),
+    };
+    let mut tensors = vec![
+        mk("direct_radiance", Dtype::F16, 3, &rgb_f16),
+        mk("depth", Dtype::F32, 1, &depth_f32),
+        mk("world_xyz", Dtype::F32, 3, &world_f32),
+        mk("canonical_xyz", Dtype::F32, 3, &canonical_f32),
+        mk("normals_cam", Dtype::F16, 3, &norm_f16),
+        mk("motion_bwd", Dtype::F16, 2, &flow_f16),
+        mk("entity_id", Dtype::U32, 1, &id_u32),
     ];
+    for (name, buf) in opt_names.into_iter().zip(&opt_bufs) {
+        if let Some(bytes) = buf {
+            tensors.push(mk(name, Dtype::F16, 3, bytes));
+        }
+    }
 
     let kpb2_manifest = Kpb2Manifest {
         frames: t,

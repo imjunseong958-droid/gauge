@@ -3035,7 +3035,7 @@ class World:
         sequence: str = "main",
         name: str = "sovereign_world",
         track_prefix: str = "W",
-        mode: str = "stage",
+        mode: str = "apply",
         base_revision: int | None = None,
         proposal: str | None = None,
         ops: Iterable[dict[str, Any]] = (),

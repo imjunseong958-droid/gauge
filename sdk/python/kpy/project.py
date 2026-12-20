@@ -3054,7 +3054,7 @@ class Project:
         self,
         ops: Iterable[dict[str, Any]] = (),
         *,
-        mode: str = "stage",
+        mode: str = "apply",
         base_revision: int | None = None,
         proposal: str | None = None,
         attachments: Iterable[dict[str, Any]] = (),
@@ -3071,7 +3071,9 @@ class Project:
         of the agent's `tx` tool, so all of it is one proposal, accepted, rejected and undone
         as one.
 
-        `mode` is `stage` (a new proposal, the default) or `apply`; or, of the open `proposal`,
+        `mode` is `apply` (the default: a new proposal, accepted at once where the person lets
+        an agent's edits through, and else left staged for their review) or `stage` (a new
+        proposal always left for review); or, of the open `proposal`,
         `revise` (it is replaced by what this sends, written on the project), `extend` (this is
         added after what it does), `forward`, `accept`, `reject`, `undo` or `redo`.
 
@@ -3091,8 +3093,8 @@ class Project:
         written on, read with `observe()` when not given; a project that moved on since refuses
         it (`REVISION_CONFLICT`).
 
-        Where an agent's script runs, the transaction is that agent's: staged as its proposal
-        and decided only as the agent's own `tx` would decide it. Returns `tx`'s answer.
+        Where an agent's script runs, the transaction is that agent's: its proposal, and
+        decided only as the agent's own `tx` would decide it. Returns `tx`'s answer.
         """
         writes = mode in ("stage", "apply", "revise", "extend")
         compiles = compile_project and writes
@@ -3423,7 +3425,7 @@ class Project:
         texts: dict[str, str] | None = None,
         params: dict[str, Any] | None = None,
         sequence: str | None = None,
-        mode: str = "stage",
+        mode: str = "apply",
         base_revision: int | None = None,
         kerfd: str | Path | None = None,
         kerf_bin: str | Path | None = None,

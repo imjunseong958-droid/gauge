@@ -21,7 +21,7 @@ const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text documen
 
 ## Tools (Code-First 3-Tool Surface)
 - `observe`: reads state, frames, G-buffers, numeric measures, catalog, manuals, and skills; changes nothing.
-- `python`: runs sandboxed Python with the bundled `kpy` SDK (`Project`, `Sequence`, `World`, `Scene3D`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) and automatically collects staged CAS `proposals` (`Project.submit()` / `World.submit()`; `help: \"python\"`).
+- `python`: runs sandboxed Python with the bundled `kpy` SDK (`Project`, `Sequence`, `World`, `Scene3D`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) and automatically collects the CAS `proposals` it submits (`Project.submit()` / `World.submit()`: accepted where the person allows, else staged; `help: \"python\"`).
 - `produce`: renders video (the finished file too: `render` `quality: \"master\"` or `\"review\"` into `deliveries/`, then `job` with `wait` and say where it is), hands off `.otio`/`.fcpxml` and `.srt`/`.vtt` captions, exports `.kpb`/`.kpb2`, saves `.kerfpreset`, and runs generation `make` steps.
 
 ## Authoring & manuals
@@ -81,7 +81,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             },
         ),
         "tx" => (
-            "Change the project: one atomic transaction on `baseRevision`, staged as one proposal for review (`apply`: also accepted where the person allows). Other modes act on this agent's own proposal or last step. Returns `{proposal, status, revision, targets, detail}` (diff, checks, `snapped`, previews; `help: \"tx\"`).",
+            "Change the project: one atomic transaction on `baseRevision`, made one proposal: accepted at once where the person allows an agent's edits, else staged for their review (`stage`: always left for review). Other modes act on this agent's own proposal or last step. Returns `{proposal, status, revision, targets, detail}` (diff, checks, `snapped`, previews; `help: \"tx\"`).",
             input_schema::<super::tx::TransactionEnvelope>(),
             ToolAnnotations {
                 read_only_hint: Some(false),

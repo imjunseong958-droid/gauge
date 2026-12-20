@@ -11299,7 +11299,7 @@ fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
     let own = ok(
         &ours,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["back"]}]}),
+        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "delete", "clips": ["back"]}]}),
     );
     let own = own["proposal"].as_str().unwrap().to_owned();
     leave(&theirs, Mode::AcceptEdits);
@@ -11379,8 +11379,9 @@ fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
     assert_eq!(redone["status"], "redone", "{redone}");
 }
 
-/// `apply` stages and accepts where the person lets an agent's edits be accepted; where they
-/// keep them for review, it stages and says why it waits. `base_revision` reads as
+/// `apply`, which a transaction that names no mode is, stages and accepts where the person
+/// lets an agent's edits be accepted; where they keep them for review, it stages and says why
+/// it waits. `stage` is left for review whatever they allow. `base_revision` reads as
 /// `baseRevision`.
 #[test]
 fn apply_accepts_where_the_person_lets_it_and_else_waits_staged() {
@@ -11411,6 +11412,22 @@ fn apply_accepts_where_the_person_lets_it_and_else_waits_staged() {
                "ops": [{"op": "delete", "clips": ["crate"]}]}),
     );
     assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+    // Naming no mode is `apply`: a person who lets edits through accepts none by hand.
+    let unnamed = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision + 1, "ops": [{"op": "delete", "clips": ["crate"]}]}),
+    );
+    assert_eq!(unnamed["status"], "accepted", "{unnamed}");
+    assert_eq!(unnamed["revision"], revision + 2, "{unnamed}");
+    // `stage` is kept for their review even so.
+    let kept = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision + 2, "mode": "stage", "ops": [{"op": "delete", "clips": ["floor"]}]}),
+    );
+    assert_eq!(kept["status"], "awaiting_review", "{kept}");
+    assert_eq!(revision_of(&router), revision + 2);
 }
 
 /// A transaction writes the cast file and files under the project's asset folders, and
@@ -11764,7 +11781,7 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
     let staged = ok(
         &first_router,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "delete", "clips": ["card"]}]}),
     );
     let theirs = staged["proposal"].as_str().unwrap().to_owned();
     assert_eq!(staged["detail"]["author"], "Cursor", "{staged}");
@@ -11799,7 +11816,7 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
     let own = ok(
         &second_router,
         "tx",
-        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["back"]}]}),
+        json!({"baseRevision": revision, "mode": "stage", "ops": [{"op": "delete", "clips": ["back"]}]}),
     );
     assert_eq!(
         own["detail"]["author"], "Cursor",

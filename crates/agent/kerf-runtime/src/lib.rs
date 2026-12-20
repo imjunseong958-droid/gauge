@@ -63,6 +63,7 @@ pub use projection::{
     pose_keys, pose_names, script_sets, CATALOG_MACROS,
 };
 pub use render::{render_cancel_path, run_render_job};
+pub use store::directory_owned;
 pub use timeline::{timeline_view_for, timeline_view_for_with_catalog};
 
 use kerf_model::{Catalog, Project};

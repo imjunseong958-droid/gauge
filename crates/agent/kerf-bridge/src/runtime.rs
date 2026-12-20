@@ -18,6 +18,33 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// How often [`let_go`] looks whether kerfd has left.
+const LEFT_POLL: Duration = Duration::from_millis(40);
+
+/// Has the kerfd of `directory` leave, and waits up to `patience` for it to have left: true
+/// once none owns the folder, which may then be moved or taken away whole. Nothing of the
+/// caller's may be holding it (its [`crate::Bridge`] is closed first).
+///
+/// On Unix its socket is taken away, which kerfd takes as being orphaned at its next look,
+/// within a second. A kerfd reached by a named pipe has no socket to take away, and leaves a
+/// few seconds after the last lease on it closed.
+pub fn let_go(directory: &Path, patience: Duration) -> bool {
+    #[cfg(unix)]
+    if let Ok(client) = RuntimeClient::new(directory)
+        && let Some(socket) = client.endpoint().as_path()
+    {
+        let _ = std::fs::remove_file(socket);
+    }
+    let until = Instant::now() + patience;
+    while kerf_runtime::directory_owned(directory) {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(LEFT_POLL);
+    }
+    true
+}
+
 /// What the runtime worker published last: the snapshot as JSON, to publish again only what
 /// changed; the state it was of; what the open proposals make of its document, each worked
 /// out once; and the project as it is, its media paths resolved, as the viewer plays it.

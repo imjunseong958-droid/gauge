@@ -79,6 +79,27 @@ impl Drop for RuntimeLock {
     }
 }
 
+/// Whether a runtime owns `directory` now: its lock there is held. A
+/// directory no runtime has run in, or one that is gone, is owned by none.
+/// For a host that moves a project's folder, which waits for its kerfd to
+/// have left first.
+pub fn directory_owned(directory: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.join(LOCK_FILE))
+    else {
+        return false;
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 /// One undoable edit: how it reads, and the project on the other side of
 /// it (before the edit in `past`, after it in `future`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -899,5 +920,24 @@ pub(crate) fn sync_parent_dir(directory: &Path) {
     // few platforms.  The file itself is always synced before its rename.
     if let Ok(file) = File::open(directory) {
         let _ = file.sync_all();
+    }
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::{directory_owned, RuntimeLock};
+
+    #[test]
+    fn a_directory_is_owned_while_a_runtime_holds_its_lock() {
+        let folder = tempfile::tempdir().unwrap();
+        // No runtime has run here, and asking leaves nothing behind that one would trip on.
+        assert!(!directory_owned(folder.path()));
+        let lock = RuntimeLock::acquire(folder.path()).unwrap();
+        assert!(directory_owned(folder.path()));
+        drop(lock);
+        assert!(!directory_owned(folder.path()));
+        // Asking did not keep the lock: the next runtime takes it.
+        let _lock = RuntimeLock::acquire(folder.path()).unwrap();
+        assert!(!directory_owned(&folder.path().join("gone")));
     }
 }

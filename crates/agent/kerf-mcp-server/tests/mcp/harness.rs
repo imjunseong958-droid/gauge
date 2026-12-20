@@ -6913,8 +6913,10 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                         vec![use_tool(
                             "call_stage_proxy",
                             "tx",
+                            // Staged by name, to be accepted in the next turn.
                             json!({
                                 "baseRevision": state["revision"],
+                                "mode": "stage",
                                 "attachments": attachments,
                                 "ops": ab["patch"],
                             }),
@@ -6983,6 +6985,7 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                             "tx",
                             json!({
                                 "baseRevision": accepted["revision"],
+                                "mode": "stage",
                                 "ops": [{"op": "script", "script": final_script}],
                             }),
                         )],

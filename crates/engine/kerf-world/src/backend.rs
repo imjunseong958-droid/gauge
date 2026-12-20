@@ -15,6 +15,7 @@ use kerf_sim::fluid::{FluidEmitter, FluidGrid, FluidStepStats};
 use kerf_sim::mpm::{MpmSolver, MpmStepStats};
 use kerf_sim::surface::{SurfaceMeshSpec, SurfaceState};
 
+pub use crate::transport::{ground_albedo_at, shade_direct_pbr, DirectLightEnv, SurfaceMaterial};
 use crate::volume::{VolumeRenderConfig, VolumeRenderStats};
 
 /// Persistent GPU-resident MLS-MPM simulation session eliminating per-frame host↔device particle
@@ -183,6 +184,7 @@ pub struct MeshAovSceneRequest<'a> {
     pub triangles: &'a [[u32; 3]],
     pub tri_normals: &'a [[f64; 3]],
     pub tri_colors: &'a [[f32; 3]],
+    pub tri_surface_materials: Option<&'a [crate::transport::SurfaceMaterial]>,
     pub tri_entity_ids: &'a [u32],
     pub ground_y: f64,
     pub light_dir: [f64; 3],

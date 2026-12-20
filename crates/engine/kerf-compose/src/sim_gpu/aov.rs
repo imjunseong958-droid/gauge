@@ -527,22 +527,11 @@ pub(super) fn shade_env_surface_aovs(
     let (fx, cx, cy) = (fy, 0.5 * (w as f64), 0.5 * (h as f64));
     let (orig, light_dir, light_col, amb) =
         (pose.trans, req.light_dir, req.light_color, req.ambient);
+    let light_env =
+        kerf_world::backend::DirectLightEnv::from_key_and_ambient(light_dir, light_col, amb);
     let (mut rgb, mut depth) = (vec![0.0f32; n_px * 3], vec![f32::INFINITY; n_px]);
     let (mut normals_cam, mut motion_bwd) = (vec![0.0f32; n_px * 3], vec![0.0f32; n_px * 2]);
     let (mut world_xyz, mut entity_id) = (vec![f32::NAN; n_px * 3], vec![0u32; n_px]);
-    let shade = |nw: [f64; 3], dir_w: [f64; 3], col: [f32; 3]| -> [f32; 3] {
-        let ndl = env_dot3(nw, light_dir).max(0.0) as f32;
-        let hv = env_norm3(
-            [
-                light_dir[0] - dir_w[0],
-                light_dir[1] - dir_w[1],
-                light_dir[2] - dir_w[2],
-            ],
-            light_dir,
-        );
-        let spec = env_dot3(nw, hv).max(0.0).powf(24.0) as f32 * 0.25;
-        [0, 1, 2].map(|k| col[k] * (amb[k] + ndl * light_col[k]) + spec * light_col[k])
-    };
 
     for py in 0..h {
         for px in 0..w {
@@ -574,6 +563,7 @@ pub(super) fn shade_env_surface_aovs(
                 })
                 .flatten();
 
+            let view_world = [-dir_world[0], -dir_world[1], -dir_world[2]];
             if let Some((t_g, z_g)) = ground_hit {
                 let p_g = [0, 1, 2].map(|k| orig[k] + dir_world[k] * t_g);
                 let nw = if dir_world[1] < 0.0 {
@@ -581,13 +571,13 @@ pub(super) fn shade_env_surface_aovs(
                 } else {
                     [0.0, -1.0, 0.0]
                 };
-                let chk = ((p_g[0].floor() as i64) + (p_g[2].floor() as i64)) & 1;
-                let col = if chk == 0 {
-                    [0.32f32, 0.34, 0.37]
-                } else {
-                    [0.24f32, 0.26, 0.29]
-                };
-                let lit = shade(nw, dir_world, col);
+                let mut mat = kerf_world::backend::SurfaceMaterial::from_albedo(
+                    kerf_world::backend::ground_albedo_at(p_g),
+                );
+                mat.roughness = 0.78;
+                let lit = kerf_world::backend::shade_direct_pbr(
+                    nw, view_world, &mat, &light_env, 1.0, true,
+                );
                 let n_cam = env_norm3(pose.rot.inverse().rotate_vec(nw), [0.0, 0.0, -1.0]);
                 depth[idx] = z_g as f32;
                 entity_id[idx] = 1;
@@ -606,7 +596,15 @@ pub(super) fn shade_env_surface_aovs(
             } else if let Some(src_ti) = mesh_hit {
                 let n_cam = sp.normal;
                 let nw = env_norm3(pose.rot.rotate_vec(n_cam.map(f64::from)), [0.0, 1.0, 0.0]);
-                let lit = shade(nw, dir_world, req.tri_colors[src_ti]);
+                let mat = req
+                    .tri_surface_materials
+                    .and_then(|m| m.get(src_ti).copied())
+                    .unwrap_or_else(|| {
+                        kerf_world::backend::SurfaceMaterial::from_albedo(req.tri_colors[src_ti])
+                    });
+                let lit = kerf_world::backend::shade_direct_pbr(
+                    nw, view_world, &mat, &light_env, 1.0, true,
+                );
                 depth[idx] = sp.depth.max(0.0);
                 entity_id[idx] = req.tri_entity_ids[src_ti];
                 for k in 0..3 {

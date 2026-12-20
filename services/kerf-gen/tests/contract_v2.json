@@ -81,6 +81,30 @@
         "stream": "photometric"
       },
       {
+        "channels": 3,
+        "dtype": "f16",
+        "name": "indirect_diffuse",
+        "stream": "photometric"
+      },
+      {
+        "channels": 3,
+        "dtype": "f16",
+        "name": "indirect_specular",
+        "stream": "photometric"
+      },
+      {
+        "channels": 3,
+        "dtype": "f16",
+        "name": "volume_radiance",
+        "stream": "photometric"
+      },
+      {
+        "channels": 3,
+        "dtype": "f16",
+        "name": "sss_radiance",
+        "stream": "photometric"
+      },
+      {
         "channels": 1,
         "dtype": "f32",
         "name": "depth",
@@ -264,6 +288,42 @@
       "required": false,
       "stream": "photometric",
       "unit": "linear Rec.709 radiance"
+    },
+    {
+      "about": "multi-bounce indirect diffuse irradiance times diffuse reflectance (3D Split Radiance Cascades GI)",
+      "channels": 3,
+      "dtype": "f16",
+      "name": "indirect_diffuse",
+      "required": false,
+      "stream": "photometric",
+      "unit": "linear Rec.709 radiance, scene-referred"
+    },
+    {
+      "about": "1-to-2 bounce glossy reflection and Fresnel/Snell transmission radiance",
+      "channels": 3,
+      "dtype": "f16",
+      "name": "indirect_specular",
+      "required": false,
+      "stream": "photometric",
+      "unit": "linear Rec.709 radiance, scene-referred"
+    },
+    {
+      "about": "participating-media multi-scattered and incandescent volumetric radiance (Volumetric RC-DSA)",
+      "channels": 3,
+      "dtype": "f16",
+      "name": "volume_radiance",
+      "required": false,
+      "stream": "photometric",
+      "unit": "linear Rec.709 radiance, scene-referred"
+    },
+    {
+      "about": "3D surface/volumetric subsurface scattering radiance (Screened-Poisson SPD)",
+      "channels": 3,
+      "dtype": "f16",
+      "name": "sss_radiance",
+      "required": false,
+      "stream": "photometric",
+      "unit": "linear Rec.709 radiance, scene-referred"
     },
     {
       "about": "distance of the surface seen",

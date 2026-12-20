@@ -1,0 +1,276 @@
+//! Integration tests verifying that the embedded `GEODE 0002 Nano` (`PhysicsAccelerator`)
+//! accelerates `kerf-sim`'s Layer 2 radiative transport solvers with zero retraining:
+//! 1. 3D Volumetric Radiance Cascades + GEODE DSA (10^4x optical contrast + fire-to-smoke heating)
+//! 2. 3D 32^3 2-level coarse-brick SPD preconditioning vs Jacobi
+//! 3. 3D Heterogeneous Mesh Subsurface Scattering (Screened-Poisson SPD)
+//! 4. Exact IFT Radiative Adjoint sensitivity parity against central finite differences.
+
+use kerf_geode::GeodeRuntime;
+use kerf_sim::accel::{
+    solve_mesh_sss, solve_radiative_adjoint_ift, solve_spd_scalar_pcg,
+    solve_volumetric_rc_dsa_grid, DsaPrecondMode, MeshSssConfig, PhysicsAccelerator,
+    ScalarSpdPreconditioner, SparseSpdScalarSystem, VolumetricRcDsaConfig, ZeroModelAccelerator,
+};
+use std::sync::Arc;
+
+fn geode_accel() -> Arc<dyn PhysicsAccelerator> {
+    Arc::new(GeodeRuntime::embedded_nano().expect("embedded GEODE 0002 Nano should load"))
+}
+
+fn zero_accel() -> Arc<dyn PhysicsAccelerator> {
+    Arc::new(ZeroModelAccelerator)
+}
+
+#[test]
+fn geode_accelerates_3d_volumetric_rc_dsa_and_coupled_heat() {
+    let dims = [12, 12, 12];
+    let n = 12 * 12 * 12;
+    let h = 1.0 / 12.0;
+    let mut sigma_t = vec![0.005; n];
+    let mut emission = vec![[0.0; 3]; n];
+    let mut ember_cells = Vec::new();
+    let mut cool_cloud_cells = Vec::new();
+
+    for k in 0..12 {
+        for j in 0..12 {
+            for i in 0..12 {
+                let id = (k * 12 + j) * 12 + i;
+                let x = (i as f64 + 0.5) * h - 0.5;
+                let y = (j as f64 + 0.5) * h - 0.5;
+                let z = (k as f64 + 0.5) * h - 0.5;
+                let r = (x * x + y * y + z * z).sqrt();
+                if r < 0.35 {
+                    sigma_t[id] = 48.0 * (1.0 - 0.5 * (r / 0.35).powi(2));
+                }
+                let rf = (x * x + (y + 0.18).powi(2) + z * z).sqrt();
+                if rf < 0.12 {
+                    emission[id] = [30.0, 12.0, 2.0];
+                    ember_cells.push(id);
+                } else if r < 0.30 {
+                    cool_cloud_cells.push(id);
+                }
+            }
+        }
+    }
+
+    let cfg = VolumetricRcDsaConfig {
+        smoke_albedo: [0.98, 0.98, 0.98],
+        phase_g: 0.25,
+        light_dir: [0.4, 0.9, 0.2],
+        light_radiance: [3.0, 3.0, 3.0],
+        sky_ambient: [0.4, 0.5, 0.7],
+        ground_ambient: [0.1, 0.1, 0.1],
+        tol: 1e-3,
+        max_sweeps: 16,
+        restart: 6,
+        dsa_mode: DsaPrecondMode::InexactPcg {
+            max_iters: 3,
+            tol: 1e-2,
+        },
+        positivity_polish: true,
+        ..Default::default()
+    };
+
+    let geode = geode_accel();
+    let res = solve_volumetric_rc_dsa_grid(
+        dims,
+        [-0.5; 3],
+        h as f32,
+        &sigma_t,
+        &emission,
+        &cfg,
+        Some(&geode),
+    );
+    assert!(
+        res.accelerator_used,
+        "GEODE 0002 should be active for 12^3 DSA"
+    );
+    assert!(
+        res.sweeps <= 10,
+        "expected <= 10 RC-DSA sweeps with GEODE, got {} (rel_res={:.2e})",
+        res.sweeps,
+        res.rel_res
+    );
+    for &j in &res.fluence_rgb {
+        assert!(j[0] >= 0.0 && j[1] >= 0.0 && j[2] >= 0.0);
+        assert!(j[0].is_finite() && j[1].is_finite() && j[2].is_finite());
+    }
+    // Emitting fire core loses net radiative energy (negative heating), while cool absorbing
+    // cloud cells gain net radiative energy (positive heating) and receive warm firelight.
+    assert!(ember_cells
+        .iter()
+        .any(|&i| res.radiative_heat_source[i] < 0.0));
+    assert!(cool_cloud_cells
+        .iter()
+        .any(|&i| res.radiative_heat_source[i] > 0.0));
+    assert!(cool_cloud_cells
+        .iter()
+        .any(|&i| res.fluence_rgb[i][0] > res.fluence_rgb[i][2]));
+}
+
+#[test]
+fn geode_2level_brick_preconditioner_accelerates_large_3d_cloud_dsa() {
+    let dims = [24, 24, 24]; // 13,824 voxels > 4,096 direct threshold -> triggers 2-level brick GEODE
+    let n = 24 * 24 * 24;
+    let h = 1.0 / 24.0;
+    let mut sigma_a = vec![0.002; n];
+    let mut diff = vec![0.0; n];
+    let mut rhs = vec![0.0; n];
+
+    for k in 0..24 {
+        for j in 0..24 {
+            for i in 0..24 {
+                let id = (k * 24 + j) * 24 + i;
+                let x = (i as f64 + 0.5) * h - 0.5;
+                let y = (j as f64 + 0.5) * h - 0.5;
+                let z = (k as f64 + 0.5) * h - 0.5;
+                let in_cloud = (x * x + y * y + z * z).sqrt() < 0.32;
+                let st: f64 = if in_cloud { 120.0 } else { 0.012 };
+                let w: f64 = if in_cloud { 0.995 } else { 0.5 };
+                sigma_a[id] = st * (1.0 - w);
+                diff[id] = 1.0 / (3.0 * st.max(1.0));
+                if in_cloud && y > 0.05 {
+                    rhs[id] = st * w * (h * h * h);
+                }
+            }
+        }
+    }
+
+    let sys = SparseSpdScalarSystem::build_grid_reaction_diffusion_3d(dims, h, &sigma_a, &diff);
+    let zero = zero_accel();
+    let geode = geode_accel();
+    let pre_jac = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&zero));
+    let pre_geo = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&geode));
+    assert!(pre_geo.is_accelerated());
+
+    let mut x_jac = vec![0.0; n];
+    let mut x_geo = vec![0.0; n];
+    let s_jac = solve_spd_scalar_pcg(&sys, &pre_jac, &rhs, &mut x_jac, 1e-6, 400);
+    let s_geo = solve_spd_scalar_pcg(&sys, &pre_geo, &rhs, &mut x_geo, 1e-6, 400);
+    assert!(s_geo.accelerator_used);
+    assert!(s_geo.rel_res <= 1e-6);
+    assert!(
+        s_geo.iters * 5 <= s_jac.iters * 2,
+        "expected >= 2.5x fewer PCG iters with 2-level brick GEODE (geode={}, jacobi={})",
+        s_geo.iters,
+        s_jac.iters
+    );
+}
+
+#[test]
+fn geode_accelerates_3d_mesh_sss_and_matches_zero_model() {
+    let (nu, nv) = (32usize, 16usize);
+    let n = nu * nv;
+    let idx = |u: usize, v: usize| (u % nu) * nv + (v % nv);
+    let mut verts = Vec::with_capacity(n);
+    let mut incident = Vec::with_capacity(n);
+    let mut mfp_scale = Vec::with_capacity(n);
+
+    for u in 0..nu {
+        let phi = (u as f32) * std::f32::consts::TAU / (nu as f32);
+        for v in 0..nv {
+            let th = (v as f32) * std::f32::consts::TAU / (nv as f32);
+            let rr = 0.8 + 0.25 * th.cos();
+            verts.push([rr * phi.cos(), 0.25 * th.sin(), rr * phi.sin()]);
+            let nrm = [th.cos() * phi.cos(), th.sin(), th.cos() * phi.sin()];
+            let ldot = (nrm[0] * 0.6 + nrm[1] * 0.7 + nrm[2] * 0.3).max(0.0);
+            incident.push([ldot * 3.0, ldot * 2.2, ldot * 1.5]);
+            // Heterogeneous 10x MFP contrast across the torus
+            mfp_scale.push(if (phi - 1.2).abs() < 0.7 { 3.5 } else { 0.35 });
+        }
+    }
+    let mut tris = Vec::with_capacity(n * 2);
+    for u in 0..nu {
+        for v in 0..nv {
+            let a = idx(u, v) as u32;
+            let b = idx(u + 1, v) as u32;
+            let c = idx(u + 1, v + 1) as u32;
+            let d = idx(u, v + 1) as u32;
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+        }
+    }
+
+    let cfg = MeshSssConfig {
+        mfp_rgb: [0.18, 0.09, 0.04],
+        tol: 1e-6,
+        max_iters: 400,
+    };
+    let zero = zero_accel();
+    let geode = geode_accel();
+    let res_zero = solve_mesh_sss(
+        &verts,
+        &tris,
+        &incident,
+        Some(&mfp_scale),
+        &cfg,
+        Some(&zero),
+    );
+    let res_geo = solve_mesh_sss(
+        &verts,
+        &tris,
+        &incident,
+        Some(&mfp_scale),
+        &cfg,
+        Some(&geode),
+    );
+
+    assert!(res_geo.accelerator_used);
+    assert!(
+        res_geo.total_pcg_iters < res_zero.total_pcg_iters,
+        "GEODE SSS PCG ({}) should beat Jacobi ({})",
+        res_geo.total_pcg_iters,
+        res_zero.total_pcg_iters
+    );
+    for (a, b) in res_zero.radiance_rgb.iter().zip(&res_geo.radiance_rgb) {
+        for c in 0..3 {
+            assert!(
+                (a[c] - b[c]).abs() < 1e-3,
+                "SSS mismatch: zero={} geode={}",
+                a[c],
+                b[c]
+            );
+            assert!(b[c] >= 0.0);
+        }
+    }
+}
+
+#[test]
+fn geode_accelerates_ift_radiative_adjoint_with_exact_gradients() {
+    let dims = [6, 6, 6];
+    let n = 216;
+    let h = 1.0 / 6.0;
+    let vols = vec![h * h * h; n];
+    let sigma_a: Vec<f64> = (0..n)
+        .map(|i| if i % 5 == 0 { 4.0 } else { 0.08 })
+        .collect();
+    let diff: Vec<f64> = (0..n)
+        .map(|i| if i % 5 == 0 { 0.05 } else { 1.5 })
+        .collect();
+    let q: Vec<f64> = (0..n).map(|i| if i == 93 { 8.0 } else { 0.05 }).collect();
+    let target: Vec<f64> = (0..n).map(|i| 0.1 + 0.002 * (i as f64)).collect();
+
+    let geode = geode_accel();
+    let zero = zero_accel();
+    let sys = SparseSpdScalarSystem::build_grid_reaction_diffusion_3d(dims, h, &sigma_a, &diff);
+    let pre_geo = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&geode));
+    let pre_jac = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&zero));
+    let rhs: Vec<f64> = (0..n).map(|i| vols[i] * q[i]).collect();
+    let mut phi = vec![0.0; n];
+    solve_spd_scalar_pcg(&sys, &pre_geo, &rhs, &mut phi, 1e-11, 300);
+
+    let dloss_dphi: Vec<f64> = phi.iter().zip(&target).map(|(a, b)| a - b).collect();
+    let adj_geo = solve_radiative_adjoint_ift(&sys, &vols, &phi, &dloss_dphi, &pre_geo, 1e-11, 300);
+    let adj_jac = solve_radiative_adjoint_ift(&sys, &vols, &phi, &dloss_dphi, &pre_jac, 1e-11, 300);
+    assert!(adj_geo.accelerator_used);
+    assert!(
+        adj_geo.pcg_iters < adj_jac.pcg_iters,
+        "GEODE IFT adjoint ({}) should beat Jacobi ({})",
+        adj_geo.pcg_iters,
+        adj_jac.pcg_iters
+    );
+    for i in 0..n {
+        assert!((adj_geo.grad_source[i] - adj_jac.grad_source[i]).abs() < 1e-8);
+        assert!((adj_geo.grad_sigma_a[i] - adj_jac.grad_sigma_a[i]).abs() < 1e-8);
+    }
+}

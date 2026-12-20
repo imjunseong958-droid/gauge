@@ -155,6 +155,29 @@ pub struct EnvPropSpec {
     /// Acoustic surface material preset (`concrete`, `wood`, `glass`, `metal`, `drywall`, `fabric`, `anechoic`).
     #[serde(default = "default_foley_material")]
     pub acoustic_material: String,
+    /// GGX microfacet perceptual roughness (`[0.04, 1.0]`, defaults to `0.45`).
+    #[serde(default = "default_prop_roughness")]
+    pub roughness: f32,
+    /// Metallic blend factor (`0.0` dielectric, `1.0` conductor).
+    #[serde(default)]
+    pub metallic: f32,
+    /// Dielectric transmission weight (`0.0` opaque, `1.0` transmissive glass/water).
+    #[serde(default)]
+    pub transmission: f32,
+    /// Index of refraction (defaults to `1.5`).
+    #[serde(default = "default_prop_ior")]
+    pub ior: f32,
+    /// Per-channel RGB subsurface scattering mean free path in metres (zero disables SSS).
+    #[serde(default)]
+    pub sss_mfp: [f32; 3],
+}
+
+fn default_prop_roughness() -> f32 {
+    0.45
+}
+
+fn default_prop_ior() -> f32 {
+    1.5
 }
 
 /// Optional 3D acoustic emitter placed inside a [`SimEnv`] (e.g. alarm, machine hum, speaker)
@@ -309,6 +332,9 @@ pub struct EnvSpec {
     /// Optional bilateral closed-loop KKT kinematic constraints (4-bar linkages, parallel grippers).
     #[serde(default)]
     pub loop_constraints: Vec<LoopConstraintSpec>,
+    /// Unified Layer-1 radiative transport settings (PBR, BVH shadows, Split RC GI, specular, SSS, volumes).
+    #[serde(default)]
+    pub transport: crate::transport::TransportConfig,
 }
 
 fn default_foley_material() -> String {
@@ -491,6 +517,11 @@ pub struct CameraAovFrame {
     pub visible_entities: Vec<VisibleEntity>,
     /// 3D acoustic sources active during this frame for Posterior v2 `StreamC::audio_window`.
     pub audio_sources: Vec<AudioSource>,
+    /// Optional decomposed Stream A linear radiance passes (`len == w * h * 3`).
+    pub indirect_diffuse: Option<Vec<f32>>,
+    pub indirect_specular: Option<Vec<f32>>,
+    pub volume_radiance: Option<Vec<f32>>,
+    pub sss_radiance: Option<Vec<f32>>,
 }
 
 impl CameraAovFrame {
@@ -700,6 +731,10 @@ pub fn encode_episode_kpb2(
                     policy: PosteriorPolicy::default(),
                     extra: Map::new(),
                 },
+                indirect_diffuse: f.indirect_diffuse.as_deref(),
+                indirect_specular: f.indirect_specular.as_deref(),
+                volume_radiance: f.volume_radiance.as_deref(),
+                sss_radiance: f.sss_radiance.as_deref(),
             }
         })
         .collect();
@@ -1325,6 +1360,10 @@ impl SimEnv {
                 soup.tri_entity_ids.push(2 + ji);
                 soup.tri_materials
                     .push(kerf_geom::acoustics::AcousticMaterial::METAL);
+                let mut sm = crate::transport::SurfaceMaterial::from_albedo(rgb);
+                sm.roughness = 0.32;
+                sm.metallic = 0.65;
+                soup.tri_surface_materials.push(sm);
             }
         }
 
@@ -1343,12 +1382,20 @@ impl SimEnv {
                 .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
                 .unwrap_or([0.75, 0.35, 0.22]);
             let eid = self.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32);
-            let mat = self
-                .spec
-                .props
-                .get(pi)
+            let prop_spec = self.spec.props.get(pi);
+            let mat = prop_spec
                 .map(|p| kerf_geom::acoustics::AcousticMaterial::from_name(&p.acoustic_material))
                 .unwrap_or(kerf_geom::acoustics::AcousticMaterial::CONCRETE);
+            let surf_mat = prop_spec
+                .map(|p| crate::transport::SurfaceMaterial {
+                    albedo: rgb,
+                    roughness: p.roughness,
+                    metallic: p.metallic,
+                    transmission: p.transmission,
+                    ior: p.ior,
+                    sss_mfp: p.sss_mfp,
+                })
+                .unwrap_or_else(|| crate::transport::SurfaceMaterial::from_albedo(rgb));
             for tri in mesh.triangulate_point_indices() {
                 let p0 = soup.positions[base_pt as usize + tri[0] as usize];
                 let p1 = soup.positions[base_pt as usize + tri[1] as usize];
@@ -1360,6 +1407,7 @@ impl SimEnv {
                 soup.tri_colors.push(rgb);
                 soup.tri_entity_ids.push(eid);
                 soup.tri_materials.push(mat);
+                soup.tri_surface_materials.push(surf_mat);
             }
         }
 
@@ -1379,6 +1427,9 @@ impl SimEnv {
                     soup.prev_positions.push(sub3(p, mul3(v, dt_frame)));
                     soup.rest_positions.push(rest.get(vi).copied().unwrap_or(p));
                 }
+                let mut cloth_mat =
+                    crate::transport::SurfaceMaterial::from_albedo([0.82, 0.76, 0.68]);
+                cloth_mat.roughness = 0.85;
                 for &tri in spec.triangles() {
                     let p0 = soup.positions[base_pt as usize + tri[0] as usize];
                     let p1 = soup.positions[base_pt as usize + tri[1] as usize];
@@ -1391,6 +1442,7 @@ impl SimEnv {
                     soup.tri_entity_ids.push(7000);
                     soup.tri_materials
                         .push(kerf_geom::acoustics::AcousticMaterial::FABRIC);
+                    soup.tri_surface_materials.push(cloth_mat);
                 }
             }
 
@@ -1399,6 +1451,8 @@ impl SimEnv {
                 let rad = rod.config.radius.max(0.008);
                 let eid = 7500 + ri as u32;
                 let color = [0.88f32, 0.62, 0.24];
+                let mut rod_mat = crate::transport::SurfaceMaterial::from_albedo(color);
+                rod_mat.roughness = 0.55;
                 for seg in 0..rod.positions.len().saturating_sub(1) {
                     let a = rod.positions[seg];
                     let b = rod.positions[seg + 1];
@@ -1455,6 +1509,7 @@ impl SimEnv {
                             soup.tri_entity_ids.push(eid);
                             soup.tri_materials
                                 .push(kerf_geom::acoustics::AcousticMaterial::FABRIC);
+                            soup.tri_surface_materials.push(rod_mat);
                         }
                     }
                 }
@@ -1477,6 +1532,25 @@ impl SimEnv {
                         MpmMaterial::Liquid { .. } => kerf_geom::acoustics::AcousticMaterial::GLASS,
                         _ => kerf_geom::acoustics::AcousticMaterial::WOOD,
                     };
+                    let mut mpm_surf = crate::transport::SurfaceMaterial::from_albedo(color);
+                    match mpm.config().material {
+                        MpmMaterial::Liquid { .. } => {
+                            mpm_surf.roughness = 0.08;
+                            mpm_surf.transmission = 0.75;
+                            mpm_surf.ior = 1.333;
+                        }
+                        MpmMaterial::Metal { .. } => {
+                            mpm_surf.roughness = 0.22;
+                            mpm_surf.metallic = 0.9;
+                        }
+                        MpmMaterial::Snow { .. } => {
+                            mpm_surf.roughness = 0.85;
+                            mpm_surf.sss_mfp = [0.025, 0.028, 0.032];
+                        }
+                        _ => {
+                            mpm_surf.roughness = 0.55;
+                        }
+                    }
                     const OCT_VERTS: [[f64; 3]; 6] = [
                         [1.0, 0.0, 0.0],
                         [-1.0, 0.0, 0.0],
@@ -1516,6 +1590,7 @@ impl SimEnv {
                             soup.tri_colors.push(color);
                             soup.tri_entity_ids.push(8000);
                             soup.tri_materials.push(mat);
+                            soup.tri_surface_materials.push(mpm_surf);
                         }
                     }
                 }
@@ -1781,6 +1856,7 @@ impl SimEnv {
             triangles,
             tri_normals,
             tri_colors,
+            tri_surface_materials,
             tri_entity_ids,
             ..
         } = soup;
@@ -1798,6 +1874,13 @@ impl SimEnv {
             self.spec.ambient[1] as f32,
             self.spec.ambient[2] as f32,
         ];
+        let light_env =
+            crate::transport::DirectLightEnv::from_key_and_ambient(light_dir, light_col, amb);
+        let tcfg = self.spec.transport;
+        let needs_ray_transport = tcfg.enable_shadows
+            || tcfg.enable_split_rc_gi
+            || tcfg.enable_indirect_specular
+            || tcfg.enable_sss;
 
         // Collect Posterior v2 StreamC entity velocities once for all cameras in this frame.
         let mut visible_entities: Vec<VisibleEntity> =
@@ -1858,6 +1941,7 @@ impl SimEnv {
                 triangles: &triangles,
                 tri_normals: &tri_normals,
                 tri_colors: &tri_colors,
+                tri_surface_materials: Some(&tri_surface_materials),
                 tri_entity_ids: &tri_entity_ids,
                 ground_y: self.spec.ground_y,
                 light_dir,
@@ -1880,8 +1964,12 @@ impl SimEnv {
                 mut world_xyz,
                 mut canonical_xyz,
                 mut entity_id,
-            ) = if let Some(gpu_out) = crate::backend::aov_render_backend()
-                .and_then(|backend| backend.render_scene_mesh_aovs(&mesh_req))
+                indirect_diffuse,
+                indirect_specular,
+                sss_radiance,
+            ) = if !needs_ray_transport
+                && let Some(gpu_out) = crate::backend::aov_render_backend()
+                    .and_then(|backend| backend.render_scene_mesh_aovs(&mesh_req))
             {
                 let mut canonical = vec![f32::NAN; n_px * 3];
                 let mut normals = gpu_out.normals_cam;
@@ -1914,151 +2002,61 @@ impl SimEnv {
                     gpu_out.world_xyz,
                     canonical,
                     gpu_out.entity_id,
+                    None,
+                    None,
+                    None,
                 )
             } else {
                 let bvh_ref = &cached_bvh
                     .get_or_insert_with(|| self.cached_acoustic_bvh_mesh())
                     .bvh;
-
-                let mut rgb = vec![0.0f32; n_px * 3];
-                let mut depth = vec![f32::INFINITY; n_px];
-                let mut normals_cam = vec![f32::NAN; n_px * 3];
-                let mut motion_bwd = vec![f32::NAN; n_px * 2];
-                let mut world_xyz = vec![f32::NAN; n_px * 3];
-                let mut canonical_xyz = vec![f32::NAN; n_px * 3];
-                let mut entity_id = vec![0u32; n_px];
-
-                for py in 0..h {
-                    for px in 0..w {
-                        let idx = (py as usize) * (w as usize) + (px as usize);
-                        let u = (px as f64 + 0.5 - cx) / fx;
-                        let v = (py as f64 + 0.5 - cy) / fy;
-                        let dir_cam = normalize_or([u, v, 1.0], [0.0, 0.0, 1.0]);
-                        let dir_world = pose.rot.rotate_vec(dir_cam);
-                        let orig = pose.trans;
-
-                        let mut best_t = f64::INFINITY;
-                        let mut hit_n_world = [0.0, 1.0, 0.0];
-                        let mut hit_col = [0.0f32; 3];
-                        let mut hit_id = 0u32;
-                        let mut hit_prev_world = [0.0; 3];
-                        let mut hit_canonical = [0.0; 3];
-
-                        // Intersect scene meshes via UnifiedLBVH.
-                        if let Some(hit) = bvh_ref.first_hit(orig, dir_world, 1e-4, 1e5) {
-                            best_t = hit.t;
-                            let ti = hit.tri_index as usize;
-                            let tri = triangles[ti];
-                            let [b0, b1, b2] = hit.bary;
-                            let pp0 = prev_positions[tri[0] as usize];
-                            let pp1 = prev_positions[tri[1] as usize];
-                            let pp2 = prev_positions[tri[2] as usize];
-                            hit_prev_world = [
-                                b0 * pp0[0] + b1 * pp1[0] + b2 * pp2[0],
-                                b0 * pp0[1] + b1 * pp1[1] + b2 * pp2[1],
-                                b0 * pp0[2] + b1 * pp1[2] + b2 * pp2[2],
-                            ];
-                            let rp0 = rest_positions[tri[0] as usize];
-                            let rp1 = rest_positions[tri[1] as usize];
-                            let rp2 = rest_positions[tri[2] as usize];
-                            hit_canonical = [
-                                b0 * rp0[0] + b1 * rp1[0] + b2 * rp2[0],
-                                b0 * rp0[1] + b1 * rp1[1] + b2 * rp2[1],
-                                b0 * rp0[2] + b1 * rp1[2] + b2 * rp2[2],
-                            ];
-                            let mut nw = tri_normals[ti];
-                            if dot3(nw, dir_world) > 0.0 {
-                                nw = [-nw[0], -nw[1], -nw[2]];
-                            }
-                            hit_n_world = nw;
-                            hit_col = tri_colors[ti];
-                            hit_id = tri_entity_ids[ti];
-                        }
-
-                        // Intersect analytical ground plane y = ground_y.
-                        if dir_world[1].abs() > 1e-9 {
-                            let t_g = (self.spec.ground_y - orig[1]) / dir_world[1];
-                            if t_g > 1e-4 && t_g < best_t {
-                                best_t = t_g;
-                                let p_g = add3(orig, mul3(dir_world, t_g));
-                                hit_prev_world = p_g;
-                                hit_canonical = p_g;
-                                hit_n_world = if dir_world[1] < 0.0 {
-                                    [0.0, 1.0, 0.0]
-                                } else {
-                                    [0.0, -1.0, 0.0]
-                                };
-                                // Subtle procedural checkerboard floor cue for optical flow & visual depth.
-                                let chk = ((p_g[0].floor() as i64) + (p_g[2].floor() as i64)) & 1;
-                                hit_col = if chk == 0 {
-                                    [0.32, 0.34, 0.37]
-                                } else {
-                                    [0.24, 0.26, 0.29]
-                                };
-                                hit_id = 1;
-                            }
-                        }
-
-                        if hit_id != 0 {
-                            let p_world = add3(orig, mul3(dir_world, best_t));
-                            let p_cam = pose.inverse().apply_point(p_world);
-                            let n_cam = normalize_or(
-                                pose.rot.inverse().rotate_vec(hit_n_world),
-                                [0.0, 0.0, -1.0],
-                            );
-                            // Lambertian + Blinn-Phong shading in linear scene-referred radiance.
-                            let ndl = dot3(hit_n_world, light_dir).max(0.0) as f32;
-                            let half_v = normalize_or(sub3(light_dir, dir_world), light_dir);
-                            let spec = dot3(hit_n_world, half_v).max(0.0).powf(24.0) as f32 * 0.25;
-                            for k in 0..3 {
-                                rgb[3 * idx + k] = hit_col[k] * (amb[k] + ndl * light_col[k])
-                                    + spec * light_col[k];
-                            }
-                            depth[idx] = p_cam[2].max(0.0) as f32;
-                            world_xyz[3 * idx] = p_world[0] as f32;
-                            world_xyz[3 * idx + 1] = p_world[1] as f32;
-                            world_xyz[3 * idx + 2] = p_world[2] as f32;
-                            canonical_xyz[3 * idx] = hit_canonical[0] as f32;
-                            canonical_xyz[3 * idx + 1] = hit_canonical[1] as f32;
-                            canonical_xyz[3 * idx + 2] = hit_canonical[2] as f32;
-                            normals_cam[3 * idx] = n_cam[0] as f32;
-                            normals_cam[3 * idx + 1] = n_cam[1] as f32;
-                            normals_cam[3 * idx + 2] = n_cam[2] as f32;
-                            entity_id[idx] = hit_id;
-
-                            // Exact backward optical flow: project previous world point into previous camera.
-                            let p_prev_cam = prev_inv.apply_point(hit_prev_world);
-                            if p_prev_cam[2] > 1e-4 {
-                                let prev_x = cx + fx * (p_prev_cam[0] / p_prev_cam[2]);
-                                let prev_y = cy + fy * (p_prev_cam[1] / p_prev_cam[2]);
-                                motion_bwd[2 * idx] = (prev_x - (px as f64 + 0.5)) as f32;
-                                motion_bwd[2 * idx + 1] = (prev_y - (py as f64 + 0.5)) as f32;
-                            } else {
-                                motion_bwd[2 * idx] = 0.0;
-                                motion_bwd[2 * idx + 1] = 0.0;
-                            }
-                        } else {
-                            // Sky gradient background (entity_id = 0, depth = +inf, geom AOVs = NaN).
-                            let sky_t = (py as f32 / h as f32).clamp(0.0, 1.0);
-                            rgb[3 * idx] = 0.08 + 0.07 * sky_t;
-                            rgb[3 * idx + 1] = 0.11 + 0.08 * sky_t;
-                            rgb[3 * idx + 2] = 0.16 + 0.10 * sky_t;
-                        }
-                    }
-                }
+                let out = crate::transport::render_scene_transport_aovs(
+                    &crate::transport::SceneTransportInput {
+                        width: w,
+                        height: h,
+                        fov_y_deg: cam.fov_y_deg,
+                        pose,
+                        prev_pose,
+                        bvh: bvh_ref,
+                        positions: &positions,
+                        prev_positions: &prev_positions,
+                        rest_positions: &rest_positions,
+                        triangles: &triangles,
+                        tri_normals: &tri_normals,
+                        tri_materials: &tri_surface_materials,
+                        tri_entity_ids: &tri_entity_ids,
+                        ground_y: self.spec.ground_y,
+                        light_env,
+                        config: tcfg,
+                    },
+                );
+                let (ind_d, ind_s, sss_r) = if tcfg.emit_decomposed_aovs {
+                    (
+                        Some(out.indirect_diffuse),
+                        Some(out.indirect_specular),
+                        Some(out.sss_radiance),
+                    )
+                } else {
+                    (None, None, None)
+                };
                 (
-                    rgb,
-                    depth,
-                    normals_cam,
-                    motion_bwd,
-                    world_xyz,
-                    canonical_xyz,
-                    entity_id,
+                    out.rgb,
+                    out.depth,
+                    out.normals_cam,
+                    out.motion_bwd,
+                    out.world_xyz,
+                    out.canonical_xyz,
+                    out.entity_id,
+                    ind_d,
+                    ind_s,
+                    sss_r,
                 )
             };
 
+            let mut volume_radiance: Option<Vec<f32>> = None;
+
             // Z-composite unified sparse volumetric fluid/smoke/fire radiance over the camera AOV
-            // frame using the same GPU/CPU DDA raymarcher (`render_sparse_volume_exr`, Camera-Z).
+            // frame using the same GPU/CPU DDA + Volumetric RC-DSA raymarcher (`render_sparse_volume_exr`).
             if let Some((ref rho, ref temp)) = fluid_volumes {
                 let cam_fwd = pose.rot.rotate_vec([0.0, 0.0, 1.0]);
                 let cam_up = pose.rot.rotate_vec([0.0, -1.0, 0.0]);
@@ -2087,6 +2085,7 @@ impl SimEnv {
                     light_color_acescg: light_col,
                     ambient_color_acescg: amb,
                     shadow_steps: 8,
+                    multi_scatter: tcfg.enable_multi_scatter_volume,
                     ..crate::volume::VolumeRenderConfig::default()
                 };
                 let (vol_exr, _) = crate::volume::render_sparse_volume_exr(rho, Some(temp), &vcfg);
@@ -2097,6 +2096,7 @@ impl SimEnv {
                     vol_exr.channels.get("A"),
                     vol_exr.channels.get("depth.Z"),
                 ) {
+                    let mut vol_buf = tcfg.emit_decomposed_aovs.then(|| vec![0.0f32; n_px * 3]);
                     for idx in 0..n_px {
                         let alpha = va[idx].clamp(0.0, 1.0);
                         let has_rad = vr[idx] > 1e-4 || vg[idx] > 1e-4 || vb[idx] > 1e-4;
@@ -2107,6 +2107,11 @@ impl SimEnv {
                             rgb[3 * idx] = vr[idx] + rgb[3 * idx] * inv_a;
                             rgb[3 * idx + 1] = vg[idx] + rgb[3 * idx + 1] * inv_a;
                             rgb[3 * idx + 2] = vb[idx] + rgb[3 * idx + 2] * inv_a;
+                            if let Some(ref mut vb_out) = vol_buf {
+                                vb_out[3 * idx] = vr[idx];
+                                vb_out[3 * idx + 1] = vg[idx];
+                                vb_out[3 * idx + 2] = vb[idx];
+                            }
                             if alpha > 0.5 && visible {
                                 depth[idx] = vz_i;
                                 entity_id[idx] = 9000; // fluid volume entity class
@@ -2138,6 +2143,7 @@ impl SimEnv {
                             }
                         }
                     }
+                    volume_radiance = vol_buf;
                 }
             }
 
@@ -2168,6 +2174,10 @@ impl SimEnv {
                 entity_id,
                 visible_entities: visible_entities.clone(),
                 audio_sources,
+                indirect_diffuse,
+                indirect_specular,
+                volume_radiance,
+                sss_radiance,
             });
         }
         Ok(frames)
@@ -2270,6 +2280,7 @@ struct SceneMeshSoup {
     triangles: Vec<[u32; 3]>,
     tri_normals: Vec<[f64; 3]>,
     tri_colors: Vec<[f32; 3]>,
+    tri_surface_materials: Vec<crate::transport::SurfaceMaterial>,
     tri_entity_ids: Vec<u32>,
     tri_materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
 }
@@ -2909,6 +2920,11 @@ mod tests {
                 friction: 0.5,
                 restitution: 0.2,
                 acoustic_material: "concrete".into(),
+                roughness: 0.45,
+                metallic: 0.0,
+                transmission: 0.0,
+                ior: 1.5,
+                sss_mfp: [0.0; 3],
             }],
             ground_y: 0.0,
             gravity: [0.0, -9.81, 0.0],
@@ -2963,6 +2979,7 @@ mod tests {
             acoustic_emitters: Vec::new(),
             use_hydroelastic: false,
             loop_constraints: Vec::new(),
+            transport: crate::transport::TransportConfig::default(),
         }
     }
 
@@ -3274,6 +3291,11 @@ mod tests {
             friction: 0.5,
             restitution: 0.1,
             acoustic_material: "concrete".into(),
+            roughness: 0.75,
+            metallic: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            sss_mfp: [0.0; 3],
         });
 
         let mut env_clear = SimEnv::new(clear_spec).unwrap();
@@ -3463,5 +3485,177 @@ mod tests {
                 "each synced WorldArena must contain articulation links and dynamic props"
             );
         }
+    }
+
+    #[test]
+    fn unified_radiative_transport_shadows_gi_specular_sss_and_kpb2_stream_a() {
+        let mut spec = sample_env_spec();
+        spec.base_pose = Se3::from_translation([0.0, 0.0, -6.0]);
+        spec.sensors = crate::sensors_foley::SensorSuiteSpec::default();
+        spec.light_dir = [0.25, 0.95, 0.2];
+        spec.light_color = [2.4, 2.4, 2.4];
+        spec.ambient = [0.08, 0.08, 0.10];
+        spec.cameras = vec![EnvCameraSpec {
+            name: "main".into(),
+            width: 32,
+            height: 24,
+            fov_y_deg: 55.0,
+            eye: [0.0, 0.9, 2.4],
+            target: [0.0, 0.45, 0.0],
+            mount_link: None,
+            mount_offset: Se3::IDENTITY,
+        }];
+        spec.props = vec![
+            // Bright red bounce wall casting a BVH shadow and red GI bleed onto floor & neighbor.
+            EnvPropSpec {
+                name: "red_wall".into(),
+                entity_id: 1001,
+                shape: PropShapeSpec::Box {
+                    half_extents: [0.35, 0.45, 0.15],
+                },
+                mass: 0.0,
+                initial_pos: [-0.65, 0.45, 0.0],
+                color: [0.95, 0.05, 0.05],
+                friction: 0.5,
+                restitution: 0.2,
+                acoustic_material: "concrete".into(),
+                roughness: 0.85,
+                metallic: 0.0,
+                transmission: 0.0,
+                ior: 1.5,
+                sss_mfp: [0.0; 3],
+            },
+            // Chrome/glass glossy prop verifying 1-2 bounce indirect_specular + transmission.
+            EnvPropSpec {
+                name: "chrome_cube".into(),
+                entity_id: 1002,
+                shape: PropShapeSpec::Box {
+                    half_extents: [0.22, 0.22, 0.22],
+                },
+                mass: 0.0,
+                initial_pos: [0.0, 0.22, 0.0],
+                color: [0.9, 0.92, 0.95],
+                friction: 0.4,
+                restitution: 0.2,
+                acoustic_material: "metal".into(),
+                roughness: 0.08,
+                metallic: 0.95,
+                transmission: 0.0,
+                ior: 1.5,
+                sss_mfp: [0.0; 3],
+            },
+            // Translucent wax/jade prop verifying 3D Mesh Screened-Poisson SSS.
+            EnvPropSpec {
+                name: "wax_sphere".into(),
+                entity_id: 1003,
+                shape: PropShapeSpec::Sphere { radius: 0.24 },
+                mass: 0.0,
+                initial_pos: [0.68, 0.24, 0.0],
+                color: [0.92, 0.72, 0.58],
+                friction: 0.5,
+                restitution: 0.2,
+                acoustic_material: "wood".into(),
+                roughness: 0.45,
+                metallic: 0.0,
+                transmission: 0.0,
+                ior: 1.4,
+                sss_mfp: [0.16, 0.07, 0.03],
+            },
+        ];
+
+        // 1. Compare shadowed vs unshadowed floor luminance directly under the red wall.
+        let mut spec_noshadow = spec.clone();
+        spec_noshadow.transport.enable_shadows = false;
+        spec_noshadow.transport.enable_split_rc_gi = false;
+        let mut env_noshadow = SimEnv::new(spec_noshadow).unwrap();
+        env_noshadow.reset(0, None).unwrap();
+        let f_noshadow = env_noshadow.render_multiview_aovs().unwrap();
+
+        let mut env = SimEnv::new(spec.clone()).unwrap();
+        env.reset(0, None).unwrap();
+        let rand_sampled = SampledRandomization {
+            seed: 0,
+            mass_scale: 1.0,
+            friction_scale: 1.0,
+            stiffness_scale: 1.0,
+            light_dir: spec.light_dir,
+            light_intensity: 1.0,
+            camera_offsets: vec![[0.0; 3]],
+        };
+        let f1 = env.render_multiview_aovs().unwrap();
+        let f2 = env.render_multiview_aovs().unwrap();
+
+        // Single-shot Split RC GI + PBR transport must be bit-for-bit deterministic.
+        assert_eq!(f1[0].rgb, f2[0].rgb);
+        assert_eq!(f1[0].indirect_diffuse, f2[0].indirect_diffuse);
+        assert_eq!(f1[0].indirect_specular, f2[0].indirect_specular);
+        assert_eq!(f1[0].sss_radiance, f2[0].sss_radiance);
+
+        // Floor pixels exist and BVH shadows darken occluded regions relative to unshadowed.
+        let n_px = (f1[0].width as usize) * (f1[0].height as usize);
+        let floor_sum = |frame: &CameraAovFrame| -> f64 {
+            (0..n_px)
+                .filter(|&i| frame.entity_id[i] == 1)
+                .map(|i| f64::from(frame.rgb[3 * i] + frame.rgb[3 * i + 1] + frame.rgb[3 * i + 2]))
+                .sum()
+        };
+        assert!(
+            floor_sum(&f1[0]) < floor_sum(&f_noshadow[0]),
+            "BVH shadows must darken occluded floor pixels"
+        );
+
+        // Split RC GI emits non-zero indirect_diffuse with red tint near the bright red wall.
+        let ind_d = f1[0]
+            .indirect_diffuse
+            .as_ref()
+            .expect("indirect_diffuse AOV");
+        let max_ind_d = ind_d.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            max_ind_d > 0.01,
+            "expected non-zero Split RC GI indirect_diffuse, got {max_ind_d}"
+        );
+
+        // Chrome cube emits non-zero indirect_specular reflections.
+        let ind_s = f1[0]
+            .indirect_specular
+            .as_ref()
+            .expect("indirect_specular AOV");
+        let chrome_spec_max = (0..n_px)
+            .filter(|&i| f1[0].entity_id[i] == 1002)
+            .map(|i| ind_s[3 * i].max(ind_s[3 * i + 1]).max(ind_s[3 * i + 2]))
+            .fold(0.0f32, f32::max);
+        assert!(
+            chrome_spec_max > 0.02,
+            "chrome cube must emit non-zero indirect_specular, got {chrome_spec_max}"
+        );
+
+        // Wax sphere emits smooth positive sss_radiance with warmer red than blue.
+        let sss_r = f1[0].sss_radiance.as_ref().expect("sss_radiance AOV");
+        let mut sss_red = 0.0f32;
+        let mut sss_blue = 0.0f32;
+        for i in 0..n_px {
+            if f1[0].entity_id[i] == 1003 {
+                sss_red += sss_r[3 * i];
+                sss_blue += sss_r[3 * i + 2];
+            }
+        }
+        assert!(
+            sss_red > sss_blue && sss_blue > 0.0,
+            "wax sphere must emit warm positive sss_radiance (R={sss_red}, B={sss_blue})"
+        );
+
+        // Encode into Posterior v2 `.kpb2` and verify all Stream A transport tensors round-trip.
+        let kpb2_bytes = encode_episode_kpb2(&f1, spec.fps, 0, &rand_sampled, &spec.diffusion)
+            .expect("kpb2 encoding should succeed");
+        let parsed = kerf_generate_api::kpb2::Container::parse(
+            &kpb2_bytes,
+            kerf_generate_api::kpb2::Kind::File,
+        )
+        .expect("valid kpb2 file");
+        parsed.verify_hashes().expect("valid hashes");
+        assert!(parsed.tensor("direct_radiance").is_some());
+        assert!(parsed.tensor("indirect_diffuse").is_some());
+        assert!(parsed.tensor("indirect_specular").is_some());
+        assert!(parsed.tensor("sss_radiance").is_some());
     }
 }

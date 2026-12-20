@@ -12,4 +12,10 @@ mod resample;
 pub mod scene_glb;
 pub mod sensors_foley;
 pub mod sim_graph;
+mod transport;
 pub mod volume;
+
+pub use transport::{
+    DirectLightEnv, GiSceneRef, SceneTransportInput, SceneTransportOutput, SplitRadianceCascades3D,
+    SurfaceMaterial, TransportConfig,
+};

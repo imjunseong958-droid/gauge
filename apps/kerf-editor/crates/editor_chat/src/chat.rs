@@ -613,6 +613,9 @@ impl ChatView {
     /// Keeps `height` of room over the composer for the picture's card,
     /// which is `kept` there or is going.
     pub fn set_dock(&mut self, height: f32, kept: bool, cx: &mut Context<Self>) {
+        // Under half a point there is no room: where a card's going ends a
+        // hair short of nothing, no sliver is left to stand for it.
+        let height = if height < 0.5 { 0.0 } else { height };
         if (self.dock - height).abs() > 0.01 || self.docked != kept {
             self.dock = height;
             self.docked = kept;

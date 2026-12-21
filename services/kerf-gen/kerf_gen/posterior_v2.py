@@ -171,12 +171,12 @@ class ReferenceModel:
 
 
 from .interim_posterior import InterimPosteriorModel
-from .kerf_bridge import KerfBridgePosterior
 
+# Built-in zero-torch Posterior v2 models. The custom neural residual posterior (GLINT)
+# lives in its own standalone repository (`imjunseong958-droid/glint`) and speaks `/v2`.
 MODELS = {
     ReferenceModel.NAME: ReferenceModel,
     InterimPosteriorModel.NAME: InterimPosteriorModel,
-    KerfBridgePosterior.NAME: KerfBridgePosterior,
 }
 
 

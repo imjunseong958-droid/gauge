@@ -1,11 +1,11 @@
-"""Measurements of reference pictures and videos: a frame's foreground, DriveBlox instance
+"""Measurements of reference pictures and videos: a frame's foreground, instance reference
 crops, and a video's beats and cuts.
 
 What is worked out of a picture here is worked out by the engine; this module hands it the
 pixels (`numpy` + `PIL`) and reads what comes back:
 1. What of a frame is not the colour of its border, as a mask (`kerf picture`, op `mask`).
-2. Clean DriveBlox instance reference crops for `InstanceMemoryBank` registration (`kerf
-   picture`, op `crop`).
+2. Clean square-padded instance reference crops for multi-view conditioning (`kerf picture`,
+   op `crop`).
 3. A video's beats, onsets, cuts and white flashes (`kerf index`).
 """
 
@@ -167,7 +167,7 @@ def extract_instance_crop(
     size: int = 256,
     pad_frac: float = 0.08,
 ) -> Any:
-    """Tight-crop and square-pad an instance for DriveBlox `InstanceMemoryBank` registration:
+    """Tight-crop and square-pad an instance reference image for multi-view conditioning:
     what `mask` covers of the frame with a margin of `pad_frac`, as large as fits a square of
     `size` pixels (1 to 8192), on the colour of its own border. Cut by the engine
     (`kerf picture`)."""

@@ -144,6 +144,113 @@ pub(super) fn trace_segment_3d_rgb(
     };
 
     let mut t_cur = t_enter;
+
+    if let Some(cb) = clumping {
+        // Track 19: Semigroup-invariant 2-point Generalized Gauss-Laguerre quadrature for
+        // correlated Gamma(k = 1/beta, scale = beta) optical-depth fluctuations.
+        // Nodes: lam_pm = 1 + beta +- sqrt(beta * (1 + beta)) > 0 (exact through 3rd moment),
+        // computed via lam_m = (1 + beta) / (1 + beta + disc) to prevent cancellation.
+        // Integrating two correlated Beer-Lambert channels along the ray is strictly invariant
+        // under arbitrary voxel subdivision and satisfies exact white-furnace conservation.
+        let mut l_m = [0.0f64; 3];
+        let mut l_p = [0.0f64; 3];
+        let mut b_m = 1.0f64;
+        let mut b_p = 1.0f64;
+        let mut tau_sum = 0.0f64;
+        let mut beta_tau_sum = 0.0f64;
+
+        let combine = |l_m: [f64; 3],
+                       l_p: [f64; 3],
+                       b_m: f64,
+                       b_p: f64,
+                       tau_sum: f64,
+                       beta_tau_sum: f64|
+         -> ([f64; 3], f64) {
+            let beta_bar = if tau_sum > 1e-12 {
+                (beta_tau_sum / tau_sum).clamp(0.0, 2.0)
+            } else {
+                0.0
+            };
+            let ratio = (beta_bar / (1.0 + beta_bar)).sqrt();
+            let w_m = 0.5 + 0.5 * ratio;
+            let w_p = 0.5 - 0.5 * ratio;
+            (
+                [
+                    w_m * l_m[0] + w_p * l_p[0],
+                    w_m * l_m[1] + w_p * l_p[1],
+                    w_m * l_m[2] + w_p * l_p[2],
+                ],
+                w_m * b_m + w_p * b_p,
+            )
+        };
+
+        while t_cur < t_exit - 1e-12 {
+            let t_next = tmx.min(tmy).min(tmz).min(t_exit);
+            let ds_world = (t_next - t_cur).max(0.0) * h;
+            if ds_world > 0.0 {
+                let cid = ((iz as usize) * ny + (iy as usize)) * nx + (ix as usize);
+                let st = sigma_t[cid];
+                let dtau = st * ds_world;
+                let beta = f64::from(cb[cid].clamp(0.0, 2.0));
+                tau_sum += dtau;
+                beta_tau_sum += beta * dtau;
+                let disc = (beta * (1.0 + beta)).sqrt();
+                let lam_p = 1.0 + beta + disc;
+                let lam_m = (1.0 + beta) / lam_p;
+
+                let dt_m = lam_m * dtau;
+                let dt_p = lam_p * dtau;
+                let bs_m = (-dt_m).exp();
+                let bs_p = (-dt_p).exp();
+                if accum_rgb {
+                    let src = total_src[cid];
+                    let (coeff_m, coeff_p) = if st > 1e-12 {
+                        (-(-dt_m).exp_m1() / st, -(-dt_p).exp_m1() / st)
+                    } else {
+                        (ds_world, ds_world)
+                    };
+                    let fm = b_m * coeff_m;
+                    let fp = b_p * coeff_p;
+                    l_m[0] += fm * src[0];
+                    l_m[1] += fm * src[1];
+                    l_m[2] += fm * src[2];
+                    l_p[0] += fp * src[0];
+                    l_p[1] += fp * src[1];
+                    l_p[2] += fp * src[2];
+                }
+                b_m *= bs_m;
+                b_p *= bs_p;
+                if b_m < 1e-12 && b_p < 1e-12 {
+                    let (l_out, _) = combine(l_m, l_p, 0.0, 0.0, tau_sum, beta_tau_sum);
+                    return (l_out, 0.0, false);
+                }
+            }
+            t_cur = t_next;
+            if tmx <= tmy && tmx <= tmz {
+                ix += sx;
+                tmx += tdx;
+            } else if tmy <= tmz {
+                iy += sy;
+                tmy += tdy;
+            } else {
+                iz += sz;
+                tmz += tdz;
+            }
+            if ix < 0
+                || ix >= nx as isize
+                || iy < 0
+                || iy >= ny as isize
+                || iz < 0
+                || iz >= nz as isize
+            {
+                let (l_out, b_out) = combine(l_m, l_p, b_m, b_p, tau_sum, beta_tau_sum);
+                return (l_out, b_out, true);
+            }
+        }
+        let (l_out, b_out) = combine(l_m, l_p, b_m, b_p, tau_sum, beta_tau_sum);
+        return (l_out, b_out, exited);
+    }
+
     let mut l_acc = [0.0f64; 3];
     let mut b_acc = 1.0;
 
@@ -154,19 +261,13 @@ pub(super) fn trace_segment_3d_rgb(
             let cid = ((iz as usize) * ny + (iy as usize)) * nx + (ix as usize);
             let st = sigma_t[cid];
             let dtau = st * ds_world;
-            let beta = clumping.map_or(0.0, |cb| f64::from(cb[cid].clamp(0.0, 2.0)));
-            let (coeff, bs) = if dtau > 1e-5 {
-                let b = if beta > 1e-4 {
-                    (1.0 + beta * dtau).powf(-1.0 / beta)
-                } else {
-                    (-dtau).exp()
-                };
-                ((1.0 - b) / st, b)
-            } else {
-                let b = (1.0 - dtau + 0.5 * (1.0 + beta) * dtau * dtau).clamp(0.0, 1.0);
-                (ds_world * (1.0 - 0.5 * (1.0 + beta) * dtau).max(0.0), b)
-            };
+            let bs = (-dtau).exp();
             if accum_rgb {
+                let coeff = if st > 1e-12 {
+                    -(-dtau).exp_m1() / st
+                } else {
+                    ds_world
+                };
                 let src = total_src[cid];
                 let f = b_acc * coeff;
                 l_acc[0] += f * src[0];

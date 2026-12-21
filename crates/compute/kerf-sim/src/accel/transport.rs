@@ -19,8 +19,9 @@ pub use sss::{
     RadiativeAdjointResult,
 };
 pub use volumetric::{
-    solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped,
-    DsaPrecondMode, VolumetricGridInput, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+    solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_clumped, solve_volumetric_rc_dsa_grid,
+    solve_volumetric_rc_dsa_grid_clumped, DsaPrecondMode, VolumetricGridInput,
+    VolumetricRcDsaConfig, VolumetricRcDsaResult,
 };
 
 use super::{

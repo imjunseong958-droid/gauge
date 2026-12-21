@@ -7,7 +7,13 @@ impl FluidGrid {
     /// Two-way Radiation-Hydrodynamics (RHD) thermal feedback: deposit net radiative heating rate
     /// $-\nabla\cdot\mathbf{F}_{\text{rad}} = 4\pi(\sigma_a J - Q)$ from a solved
     /// [`crate::accel::VolumetricRcDsaResult`] into `self.temperature` so sunlit smoke / hot plumes
-    /// drive buoyant convection. Returns total Kelvin-volume heat deposited.
+    /// drive buoyant convection.
+    ///
+    /// Uses Fleck–Cummings semi-implicit thermal linearization on radiative cooling ($q_{\text{rad}} < 0$),
+    /// $\Delta T = \frac{(\Delta t / C_v) q_{\text{rad}}}{1 + 4 \Delta t |q_{\text{rad}}| / (C_v T)}$,
+    /// preserving the exact explicit small-$\Delta t$ limit while guaranteeing unconditional
+    /// positivity and no stiff overshoot in optically thick incandescent fire.
+    /// Returns total Kelvin-volume heat deposited.
     pub fn apply_radiative_heating(
         &mut self,
         rad: &crate::accel::VolumetricRcDsaResult,
@@ -33,7 +39,14 @@ impl FluidGrid {
                     let q_rad = rad.sample_heat_source_trilinear([wx, wy, wz]);
                     if q_rad.is_finite() && q_rad.abs() > 1e-9 {
                         let before = self.temperature[id];
-                        let after = (before + q_rad * scale).clamp(t_min, 6000.0);
+                        let dq = q_rad * scale;
+                        let delta = if dq < 0.0 {
+                            let t_ref = before.max(t_min);
+                            dq / (1.0 + 4.0 * (-dq) / t_ref)
+                        } else {
+                            dq
+                        };
+                        let after = (before + delta).clamp(t_min, 6000.0);
                         self.temperature[id] = after;
                         deposited += f64::from(after - before);
                     }
@@ -49,6 +62,30 @@ impl FluidGrid {
         self.closure_state
             .as_deref()
             .and_then(|st| st.optical_clumping_field())
+    }
+
+    /// Sample the coarse-brick Track 19 optical clumping parameter $\beta(\mathbf{x}) \in [0, 2]$
+    /// at a world-space coordinate `p` (returns `0.0` if no SGS clumping field is active).
+    #[inline]
+    pub fn sample_clumping_beta_world(&self, p: [f32; 3]) -> f32 {
+        let Some(beta_bricks) = self.optical_clumping_field() else {
+            return 0.0;
+        };
+        let b = super::brick_precond::adaptive_brick_dim([self.nx, self.ny, self.nz]).max(1);
+        let bx = self.nx.div_ceil(b).max(1);
+        let by = self.ny.div_ceil(b).max(1);
+        let bz = self.nz.div_ceil(b).max(1);
+        if beta_bricks.len() != bx * by * bz {
+            return 0.0;
+        }
+        let brick_w = (self.cfg.voxel_size * b as f32).max(1e-5);
+        let bi = (((p[0] - self.cfg.origin[0]) / brick_w).floor() as isize)
+            .clamp(0, bx as isize - 1) as usize;
+        let bj = (((p[1] - self.cfg.origin[1]) / brick_w).floor() as isize)
+            .clamp(0, by as isize - 1) as usize;
+        let bk = (((p[2] - self.cfg.origin[2]) / brick_w).floor() as isize)
+            .clamp(0, bz as isize - 1) as usize;
+        beta_bricks[(bk * by + bj) * bx + bi].clamp(0.0, 2.0)
     }
 
     /// Resample the coarse-brick Track 19 optical clumping field $\beta(\mathbf{x})$ onto an
@@ -68,26 +105,57 @@ impl FluidGrid {
         if beta_bricks.len() != bx * by * bz {
             return None;
         }
-        let brick_w = (self.cfg.voxel_size * b as f32).max(1e-5);
         let [gx, gy, gz] = dims;
         let mut out = vec![0.0f32; gx * gy * gz];
         for k in 0..gz {
             let wz = origin[2] + (k as f32 + 0.5) * voxel_size;
-            let bk = (((wz - self.cfg.origin[2]) / brick_w).floor() as isize)
-                .clamp(0, bz as isize - 1) as usize;
             for j in 0..gy {
                 let wy = origin[1] + (j as f32 + 0.5) * voxel_size;
-                let bj = (((wy - self.cfg.origin[1]) / brick_w).floor() as isize)
-                    .clamp(0, by as isize - 1) as usize;
                 for i in 0..gx {
                     let wx = origin[0] + (i as f32 + 0.5) * voxel_size;
-                    let bi = (((wx - self.cfg.origin[0]) / brick_w).floor() as isize)
-                        .clamp(0, bx as isize - 1) as usize;
-                    out[(k * gy + j) * gx + i] =
-                        beta_bricks[(bk * by + bj) * bx + bi].clamp(0.0, 2.0);
+                    out[(k * gy + j) * gx + i] = self.sample_clumping_beta_world([wx, wy, wz]);
                 }
             }
         }
         Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FluidConfig, FluidGrid};
+    use crate::accel::VolumetricRcDsaResult;
+
+    #[test]
+    fn fleck_cummings_semi_implicit_cooling_prevents_stiff_undershoot() {
+        let mut fluid = FluidGrid::new(FluidConfig {
+            dims: [4, 4, 4],
+            voxel_size: 0.25,
+            origin: [0.0; 3],
+            ambient_temp: 300.0,
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        fluid.temperature.fill(2000.0);
+        // Extreme stiff blackbody cooling rate (-1e6 K/s): explicit Euler would hit t_min in 1 step.
+        let rad = VolumetricRcDsaResult {
+            dims: [4, 4, 4],
+            origin: [0.0; 3],
+            voxel_size: 0.25,
+            fluence_rgb: vec![[0.0; 3]; 64],
+            radiative_heat_source: vec![-1.0e6; 64],
+            sweeps: 1,
+            rel_res: 0.0,
+            accelerator_used: false,
+        };
+        let deposited = fluid.apply_radiative_heating(&rad, 0.05, 1.0);
+        assert!(deposited < 0.0, "cooling must remove thermal energy");
+        for &t in &fluid.temperature {
+            // Fleck-Cummings strictly bounds cooling per step to < 25% of T (T_new > 1500 K).
+            assert!(
+                t > 1500.0 && t < 1600.0,
+                "Fleck-Cummings must damp stiff cooling without overshoot: got T={t}"
+            );
+        }
     }
 }

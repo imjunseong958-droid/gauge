@@ -1,9 +1,8 @@
 """Standard Python authoring API compiling cleanly to canonical `.kerf` IR + CLI execution.
 
 Lets frontier VLMs author timelines, 3D PBR meshes, lighting rigs, cameras, transitions,
-subtitles, and DriveBlox Instance Memory registrations in 100% standard Python (`for` loops,
-functions, math, `Scene3D`, `World`) while keeping `project.kerf` flat,
-deterministic, SHA-256 cacheable, and Git-mergeable.
+and subtitles in 100% standard Python (`for` loops, functions, math, `Scene3D`, `World`)
+while keeping `project.kerf` flat, deterministic, SHA-256 cacheable, and Git-mergeable.
 """
 
 from __future__ import annotations
@@ -32,7 +31,6 @@ from . import _worker as _ipc_worker
 from . import contract as _contract
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
-_SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EXPR_CHARS_RE = re.compile(r"^[0-9A-Za-z_+\-*/.,%() \t]+$")
 _EXPR_ADJ_WORDS_RE = re.compile(r"[0-9A-Za-z_%]\s+[0-9A-Za-z_]")
 _EXPR_OP_OR_CALL_RE = re.compile(r"[+\-*/]|[A-Za-z_][A-Za-z0-9_]*\(")
@@ -3448,72 +3446,3 @@ class Project:
             kerfd=kerfd,
             kerf_bin=kerf_bin,
         )
-
-    @staticmethod
-    def register_instance(
-        bank: str,
-        clip_id: str,
-        image: str | Path | bytes | object,
-        *,
-        id_rgb: tuple[int, int, int] | None = None,
-        area_px: int = 0,
-        kerf_gen_url: str | None = None,
-        token: str | None = None,
-    ) -> dict[str, Any]:
-        """Register an instance visual crop into `kerf-gen`'s DriveBlox `InstanceMemoryBank`."""
-        import urllib.error
-        import urllib.parse
-        import urllib.request
-
-        if kerf_gen_url is None:
-            kerf_gen_url = os.environ.get("KERF_GEN_URL", "http://127.0.0.1:8190")
-        bank_clean = str(bank).strip()
-        if not _SAFE_BANK_RE.match(bank_clean) or bank_clean in (".", ".."):
-            raise ValueError(
-                f"invalid DriveBlox memory bank name `{bank}` (expected [A-Za-z0-9][A-Za-z0-9._-]{{0,63}})"
-            )
-        parsed = urllib.parse.urlparse(kerf_gen_url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"kerf_gen_url must be an http(s):// URL, got `{kerf_gen_url}`")
-        if isinstance(image, (str, Path)):
-            raw = Path(image).read_bytes()
-        elif isinstance(image, (bytes, bytearray)):
-            raw = bytes(image)
-        else:
-            buf = io.BytesIO()
-            image.save(buf, format="PNG")  # type: ignore[attr-defined]
-            raw = buf.getvalue()
-        payload: dict[str, Any] = {
-            "clip_id": clip_id,
-            "image_b64": base64.b64encode(raw).decode("ascii"),
-            "area_px": int(area_px),
-        }
-        if id_rgb is not None:
-            payload["id_rgb"] = [int(id_rgb[0]), int(id_rgb[1]), int(id_rgb[2])]
-        body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        target_url = f"{kerf_gen_url.rstrip('/')}/v1/memory/{urllib.parse.quote(bank_clean, safe='')}"
-        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
-
-        class _NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-                raise urllib.error.HTTPError(
-                    req.full_url, code, f"refused redirect to {newurl}", headers, fp
-                )
-
-        opener = urllib.request.OpenerDirector()
-        opener.add_handler(urllib.request.ProxyHandler({}))
-        opener.add_handler(urllib.request.HTTPHandler())
-        opener.add_handler(urllib.request.HTTPSHandler())
-        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
-        opener.add_handler(_NoRedirect())
-        try:
-            with opener.open(req, timeout=30) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            err_body = err.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"POST {target_url} failed with HTTP {err.code}: {err_body}"
-            ) from err

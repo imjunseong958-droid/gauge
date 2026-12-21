@@ -7,7 +7,7 @@
 //! [`kerf_generate_api::Generator`] and knows nothing of either.
 //!
 //! A model is named by its name alone where one provider has it, and as `<provider>/<model>`
-//! where two do (`model=pod/wan-vace`).
+//! where two do (`model=pod/glint`).
 //!
 //! A server that says `"protocol": "posterior-v2"` is a render model's, which makes frames as
 //! the engine draws them: it is spoken to in Posterior v2 ([`posterior`]), with the same keys,

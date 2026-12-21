@@ -90,7 +90,7 @@ fn samples() -> Value {
         "request": request,
         "info": ApiInfo {
             api: kerf_generate_api::API_VERSION,
-            serves: [serves::PREVIEW, serves::CHECKPOINTS, serves::MEMORY].map(String::from).to_vec(),
+            serves: [serves::PREVIEW].map(String::from).to_vec(),
         },
         "created": Created { id: "0123abcd".into() },
         "preview": preview,
@@ -114,8 +114,6 @@ fn samples() -> Value {
             asked("GET", path::MODELS),
             asked("POST", path::GENERATIONS),
             asked("POST", path::PREVIEW),
-            asked("GET", path::CHECKPOINTS),
-            asked("GET", path::MEMORY),
         ],
         // The paths that name something, each with a name no server has: it answers that it
         // has no such thing, which is not that it has no such path.
@@ -123,10 +121,6 @@ fn samples() -> Value {
             asked("GET", &path::file(&sha('a'))),
             asked("GET", &path::generation("0123abcd")),
             asked("POST", &path::cancel("0123abcd")),
-            asked("GET", &path::checkpoint("main")),
-            asked("GET", &path::memory_bank("cast")),
-            asked("POST", &path::memory_bank("cast")),
-            asked("DELETE", &path::memory_bank("cast")),
         ],
     })
 }

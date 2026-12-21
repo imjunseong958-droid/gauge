@@ -60,20 +60,6 @@ pub mod path {
     pub const GENERATIONS: &str = "/v1/generations";
     /// `POST`: a synchronous low-latency preview request.
     pub const PREVIEW: &str = "/v1/preview";
-    /// `GET`: recorded 4D trajectory checkpoints across branches.
-    pub const CHECKPOINTS: &str = "/v1/checkpoints";
-    /// `GET`: DriveBlox instance memory banks.
-    pub const MEMORY: &str = "/v1/memory";
-
-    /// `GET`: recorded 4D trajectory checkpoints for a named branch.
-    pub fn checkpoint(branch: &str) -> String {
-        format!("{CHECKPOINTS}/{branch}")
-    }
-
-    /// `GET`, `POST`, `DELETE`: a named DriveBlox instance memory bank.
-    pub fn memory_bank(bank: &str) -> String {
-        format!("{MEMORY}/{bank}")
-    }
 
     /// `HEAD`, `PUT` and `GET`: the file of this SHA-256.
     pub fn file(sha256: &super::Sha256) -> String {
@@ -604,10 +590,6 @@ pub struct ApiInfo {
 pub mod serves {
     /// `POST /v1/preview`.
     pub const PREVIEW: &str = "preview";
-    /// `GET /v1/checkpoints`.
-    pub const CHECKPOINTS: &str = "checkpoints";
-    /// `/v1/memory`.
-    pub const MEMORY: &str = "memory";
 }
 
 /// What `POST /v1/generations` answers: the request's id.

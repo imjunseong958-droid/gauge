@@ -24,12 +24,10 @@ class Stopped(Exception):
 
 
 # A model's name, as a `generate` line and `--model` name it, and its module.
+# Custom neural posteriors (GLINT) run in their own Posterior v2 service (`imjunseong958-droid/glint`).
 KNOWN = {
     "fake": "fake",
-    "interim": "interim_renderer",
     "proxy-vfx": "proxy_vfx",
-    "solar-renderer": "solar_renderer",
-    "wan-vace": "wan_vace",
 }
 
 

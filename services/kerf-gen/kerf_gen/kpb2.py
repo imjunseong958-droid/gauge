@@ -484,7 +484,15 @@ def verify_cross_time_holdout(container):
     if not isinstance(targets, list) or not targets:
         raise Kpb2Error("the holdout names no target frames")
     # What carries an observation into a frame: none of it may be where a target frame's pixel
-    # has no observation, whatever the source tensor says.
+    # has no observation, whatever the source tensor says. When a simulation container marks
+    # `direct_radiance` as a separate Layer-1 physical shading base, still verify its dtype/shape
+    # while enforcing strict zero on the four observation carriers wherever unobserved.
+    extra = manifest.get("extra")
+    holdout_extra = extra.get("holdout") if isinstance(extra, dict) else None
+    direct_is_layer1_base = (
+        isinstance(holdout_extra, dict)
+        and holdout_extra.get("direct_radiance_is_layer1_base") is True
+    )
     carriers = []
     for name in ("direct_radiance", "footage_rgb", "footage_alpha", "precision", "anisotropy"):
         entry = container.entry(name)
@@ -493,6 +501,8 @@ def verify_cross_time_holdout(container):
         spec = SPEC[name]
         if entry["dtype"] != spec["dtype"] or entry["shape"] != [frames, height, width, spec["channels"]]:
             raise Kpb2Error(f"`{name}` is not {spec['dtype']}×{spec['channels']} of the frames")
+        if name == "direct_radiance" and direct_is_layer1_base:
+            continue
         carriers.append((name, spec["channels"], container.values(name)))
     pixels = width * height
     report = {"targets": 0, "observed": 0, "unobserved": 0}

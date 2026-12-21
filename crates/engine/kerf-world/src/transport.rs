@@ -372,12 +372,14 @@ pub struct SceneTransportInput<'a> {
 #[derive(Clone, Debug)]
 pub struct SceneTransportOutput {
     pub rgb: Vec<f32>,
+    pub direct_rgb: Vec<f32>,
     pub depth: Vec<f32>,
     pub normals_cam: Vec<f32>,
     pub motion_bwd: Vec<f32>,
     pub world_xyz: Vec<f32>,
     pub canonical_xyz: Vec<f32>,
     pub entity_id: Vec<u32>,
+    pub pbr: Vec<f32>,
     pub indirect_diffuse: Vec<f32>,
     pub indirect_specular: Vec<f32>,
     pub sss_radiance: Vec<f32>,
@@ -407,6 +409,8 @@ struct PrimaryPixel {
 #[derive(Clone, Copy)]
 struct ShadedPixel {
     beauty: [f32; 3],
+    direct: [f32; 3],
+    pbr: [f32; 4],
     indirect_diffuse: [f32; 3],
     indirect_specular: [f32; 3],
     sss_radiance: [f32; 3],
@@ -619,6 +623,8 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
                 ];
                 return ShadedPixel {
                     beauty: sky,
+                    direct: sky,
+                    pbr: [f32::NAN; 4],
                     indirect_diffuse: [0.0; 3],
                     indirect_specular: [0.0; 3],
                     sss_radiance: [0.0; 3],
@@ -675,21 +681,28 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
                     [0.0; 3]
                 };
 
-            let (beauty, out_ind_diff, out_sss) = if hit.mat.has_sss()
+            let (beauty, direct, out_ind_diff, out_sss) = if hit.mat.has_sss()
                 && let Some(ti) = hit.tri_index
                 && let Some(sss_rgb) =
                     sample_sss_triangle(&sss_vertex_rad, input.triangles[ti as usize], hit.bary)
             {
                 let total = [0, 1, 2].map(|c| dir_spec[c] + sss_rgb[c] + ind_spec[c]);
-                (total, [0.0; 3], sss_rgb)
+                (total, dir_spec, [0.0; 3], sss_rgb)
             } else {
-                let total =
-                    [0, 1, 2].map(|c| dir_diff[c] + dir_spec[c] + ind_diff[c] + ind_spec[c]);
-                (total, ind_diff, [0.0; 3])
+                let dir_tot = [0, 1, 2].map(|c| dir_diff[c] + dir_spec[c]);
+                let total = [0, 1, 2].map(|c| dir_tot[c] + ind_diff[c] + ind_spec[c]);
+                (total, dir_tot, ind_diff, [0.0; 3])
             };
 
             ShadedPixel {
                 beauty,
+                direct,
+                pbr: [
+                    hit.mat.roughness.clamp(0.0, 1.0),
+                    hit.mat.metallic.clamp(0.0, 1.0),
+                    shadow.clamp(0.0, 1.0),
+                    0.0,
+                ],
                 indirect_diffuse: out_ind_diff,
                 indirect_specular: ind_spec,
                 sss_radiance: out_sss,
@@ -698,26 +711,32 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
         .collect();
 
     let mut rgb = vec![0.0f32; n_px * 3];
+    let mut direct_rgb = vec![0.0f32; n_px * 3];
+    let mut pbr = vec![f32::NAN; n_px * 4];
     let mut indirect_diffuse = vec![0.0f32; n_px * 3];
     let mut indirect_specular = vec![0.0f32; n_px * 3];
     let mut sss_radiance = vec![0.0f32; n_px * 3];
     for (idx, sp) in shaded.into_iter().enumerate() {
         for c in 0..3 {
             rgb[3 * idx + c] = sp.beauty[c];
+            direct_rgb[3 * idx + c] = sp.direct[c];
             indirect_diffuse[3 * idx + c] = sp.indirect_diffuse[c];
             indirect_specular[3 * idx + c] = sp.indirect_specular[c];
             sss_radiance[3 * idx + c] = sp.sss_radiance[c];
         }
+        pbr[4 * idx..4 * idx + 4].copy_from_slice(&sp.pbr);
     }
 
     SceneTransportOutput {
         rgb,
+        direct_rgb,
         depth,
         normals_cam,
         motion_bwd,
         world_xyz,
         canonical_xyz,
         entity_id,
+        pbr,
         indirect_diffuse,
         indirect_specular,
         sss_radiance,

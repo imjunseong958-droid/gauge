@@ -790,6 +790,7 @@ edge kerf-world env -> sensors_foley
 edge kerf-world env -> sim_graph
 edge kerf-world env -> transport
 edge kerf-world env -> volume
+edge kerf-world env::kpb2_export -> env::holdout
 edge kerf-world geo_graph -> backend
 edge kerf-world geo_graph -> scene_glb
 edge kerf-world inverse_design -> geo_graph
@@ -1171,7 +1172,8 @@ module crates/core/kerf-color/src/lut.rs pub
 module crates/core/kerf-color/src/spaces.rs pub
 module crates/core/kerf-color/src/transform.rs pub
 module crates/core/kerf-generate-api/src/host.rs pub
-module crates/core/kerf-generate-api/src/kpb2.rs pub lines=1417
+module crates/core/kerf-generate-api/src/kpb2.rs pub lines=1293
+module crates/core/kerf-generate-api/src/kpb2/canonical_seq.rs
 module crates/core/kerf-generate-api/src/lib.rs
 module crates/core/kerf-generate-api/src/lib.rs::in_order
 module crates/core/kerf-generate-api/src/lib.rs::path pub
@@ -1415,7 +1417,9 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2523
+module crates/engine/kerf-world/src/env.rs pub lines=2171
+module crates/engine/kerf-world/src/env/holdout.rs
+module crates/engine/kerf-world/src/env/kpb2_export.rs
 module crates/engine/kerf-world/src/geo_graph.rs pub
 module crates/engine/kerf-world/src/inverse_design.rs pub
 module crates/engine/kerf-world/src/lib.rs

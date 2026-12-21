@@ -2,11 +2,11 @@
 //! and dedicated Stage-1 Level-0 momentum / DAT / scalar GRU step proposal.
 
 use crate::generated::{
-    GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_EDGE_FSI_COUPLE,
-    GEODE_EDGE_SCALAR_FLUX, GEODE_MOM_OUT_CHANNELS, GEODE_SCALE_DELTA_MAX, GEODE_SPD_OUT_CHANNELS,
+    GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_MOM_OUT_CHANNELS,
+    GEODE_SCALE_DELTA_MAX, GEODE_SPD_OUT_CHANNELS,
 };
 use crate::math::{
-    cholesky_factor_f64, dot3, dot6, mat_d_mul_into_f64, mat_d_mul_vec6, robust_scale,
+    cholesky_factor_f64, dot6, mat_d_mul_into_f64, mat_d_mul_vec6, robust_scale,
     sym_sqrt_and_inv_sqrt_6x6,
 };
 use crate::operator::{GeodeLinearOperator, LevelOpCache};
@@ -14,8 +14,8 @@ use crate::sheaf_graph::InternalGraph;
 use crate::sheaf_ops::{
     build_fused_s0_blocks, build_fused_sheaf_blocks, build_fused_smoother_blocks,
     compute_inv_sqrt_deg, compute_rg_coarse_gain, eval_edge_mlp_cpu, eval_mom_heads_cpu,
-    eval_spd_heads_cpu, extract_edge_features_15, extract_mom_inputs_18, extract_node_features_15,
-    Stage1MomSignals, SurrogateOpWeights,
+    eval_spd_heads_cpu, extract_edge_features_17, extract_mom_inputs_18, extract_node_features_15,
+    is_directional_vector_edge, Stage1MomSignals, SurrogateOpWeights,
 };
 use crate::sheaf_rg::{build_amg_hierarchy, AmgHierarchy, AmgLevel};
 use crate::weights::{sigmoid_f32, GeodeWeights};
@@ -60,7 +60,7 @@ pub(crate) fn prepare_operator_from_internal_graph(
     };
 
     let inv_sqrt_deg_0 = compute_inv_sqrt_deg(lvl0);
-    let edge_feats_0 = extract_edge_features_15(lvl0, 0.0);
+    let edge_feats_0 = extract_edge_features_17(lvl0, 0.0);
     let node_feats_0 = extract_node_features_15(lvl0, 0.0, n0);
 
     GeodePreparedOp {
@@ -196,9 +196,7 @@ fn assemble_coarsest_chol(
                 w_sh[k] = f64::from(level.edge_w_sqrt_hat[ei * dd + k]);
             }
             m_e.fill(0.0);
-            let is_spatial = e.edge_kind != GEODE_EDGE_SCALAR_FLUX
-                && e.edge_kind != GEODE_EDGE_FSI_COUPLE
-                && dot3(e.edge_dir, e.edge_dir) > 0.25;
+            let is_spatial = is_directional_vector_edge(level, e);
             let (wp, wt, wr) = (
                 f64::from(w.w_par[ei]),
                 f64::from(w.w_perp[ei]),
@@ -513,6 +511,7 @@ pub(crate) fn finish_operator_with_level0(
         return GeodeLinearOperator {
             weights: Arc::clone(weights),
             caches: Vec::new(),
+            scalar_fast: None,
             gauge_map: prep.hierarchy.gauge_map,
             rigid_pairs: prep.rigid_pairs,
             r6_inv_sqrt: prep.r6_inv_sqrt,
@@ -566,7 +565,7 @@ pub(crate) fn finish_operator_with_level0(
         let l = idx_off + 1;
         let lvl_frac = l as f32 / (n_lvls.saturating_sub(1).max(1) as f32);
         let inv_d = compute_inv_sqrt_deg(&lvl);
-        let e_feats = extract_edge_features_15(&lvl, lvl_frac);
+        let e_feats = extract_edge_features_17(&lvl, lvl_frac);
         let (w_par, w_perp, w_rot, w_prol) = eval_edge_mlp_cpu(weights, &e_feats, lvl.edges.len());
         let n_feats = extract_node_features_15(&lvl, lvl_frac, n0);
         let raw_spd = eval_spd_heads_cpu(weights, &n_feats, lvl.num_nodes);
@@ -588,9 +587,19 @@ pub(crate) fn finish_operator_with_level0(
         ));
     }
 
+    let scalar_fast = if prep.hierarchy.gauge_map.is_none()
+        && prep.rigid_pairs.is_none()
+        && !prep.external_6dof
+    {
+        crate::operator::ScalarFastOperator::try_from_caches(&caches)
+    } else {
+        None
+    };
+
     GeodeLinearOperator {
         weights: Arc::clone(weights),
         caches,
+        scalar_fast,
         gauge_map: prep.hierarchy.gauge_map,
         rigid_pairs: prep.rigid_pairs,
         r6_inv_sqrt: prep.r6_inv_sqrt,

@@ -8,22 +8,25 @@
 //! - **Step C**: Energy-budgeted transverse shear backscatter ($e_{\text{sgs}} \to u$) clamped by
 //!   exact closed-form quadratic root so $E_{\text{tot}}^{n+1} \le E_{\text{tot}}^n$ identically.
 
-use crate::generated::{GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS};
+use crate::generated::{GEODE_SGS_CLUMPING_MAX, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS};
 use crate::math::{cross3, dot3, robust_scale, safe_unit3, so3_exp};
 use crate::weights::{dense_layer_silu, sigmoid_f32, softplus_f32, GeodeSgsWeights};
 use kerf_sim::accel::{SubgridClosureReport, SubgridClosureState};
 use std::any::Any;
 
-/// Existential per-grid Metriplectic subgrid turbulent kinetic energy reservoir $e_{\text{sgs}} \ge 0$.
+/// Existential per-grid Metriplectic subgrid turbulent kinetic energy reservoir $e_{\text{sgs}} \ge 0$
+/// and Track 19 non-exponential optical clumping parameter $\beta \in [0, 2]$.
 #[derive(Clone, Debug, Default)]
 pub struct GeodeMetriplecticState {
     pub e_sgs: Vec<f32>,
+    pub clumping_beta: Vec<f32>,
 }
 
 impl GeodeMetriplecticState {
     pub fn new(num_bricks: usize) -> Self {
         Self {
             e_sgs: vec![0.0; num_bricks],
+            clumping_beta: vec![0.0; num_bricks],
         }
     }
 }
@@ -35,10 +38,15 @@ impl SubgridClosureState for GeodeMetriplecticState {
 
     fn reset(&mut self) {
         self.e_sgs.fill(0.0);
+        self.clumping_beta.fill(0.0);
     }
 
     fn total_subgrid_energy(&self) -> f32 {
         self.e_sgs.iter().copied().sum()
+    }
+
+    fn optical_clumping_field(&self) -> Option<&[f32]> {
+        (!self.clumping_beta.is_empty()).then_some(self.clumping_beta.as_slice())
     }
 
     fn clone_box(&self) -> Box<dyn SubgridClosureState> {
@@ -192,10 +200,13 @@ pub(crate) fn apply_metriplectic_from_raw(
 
     let mut state_ref = state.and_then(|s| s.as_any_mut().downcast_mut::<GeodeMetriplecticState>());
     let track_reservoir = state_ref.is_some();
-    if let Some(st) = state_ref.as_deref_mut()
-        && st.e_sgs.len() != n
-    {
-        st.e_sgs.resize(n, 0.0);
+    if let Some(st) = state_ref.as_deref_mut() {
+        if st.e_sgs.len() != n {
+            st.e_sgs.resize(n, 0.0);
+        }
+        if st.clumping_beta.len() != n {
+            st.clumping_beta.resize(n, 0.0);
+        }
     }
     let e_old: Vec<f32> = match state_ref.as_deref() {
         Some(st) => st.e_sgs.iter().map(|&v| v.max(0.0)).collect(),
@@ -204,6 +215,9 @@ pub(crate) fn apply_metriplectic_from_raw(
     let e_sgs_before: f64 = e_old.iter().map(|&v| f64::from(v)).sum();
 
     if n == 0 || edges.is_empty() || dt <= 0.0 {
+        if let Some(st) = state_ref {
+            st.clumping_beta.fill(0.0);
+        }
         return SubgridClosureReport {
             ke_before: ke_before as f32,
             ke_after: ke_before as f32,
@@ -220,6 +234,34 @@ pub(crate) fn apply_metriplectic_from_raw(
     let u_orig = u_bricks.to_vec();
     let u_scale = prep.u_scale;
     let u_sq_scale = (u_scale * u_scale).max(1e-12);
+
+    // Track 19 — Non-exponential optical clumping parameter beta in [0, GEODE_SGS_CLUMPING_MAX].
+    // Exact zero at e_sgs == 0 (laminar flow -> standard Beer-Lambert law).
+    let mut clumping_beta = vec![0.0f32; n];
+    if GEODE_SGS_OUT_CHANNELS >= 4 {
+        let mut beta_sum = vec![0.0f32; n];
+        let mut beta_deg = vec![0.0f32; n];
+        for (ei, &(src, dst, _, _)) in edges.iter().enumerate() {
+            let (u, v) = (src as usize, dst as usize);
+            if u >= n || v >= n || u == v {
+                continue;
+            }
+            let e_mean_norm = (0.5 * (e_old[u] + e_old[v]) / u_sq_scale).clamp(0.0, 1e3);
+            let turb_gate = e_mean_norm / (e_mean_norm + 0.05);
+            let b_edge = GEODE_SGS_CLUMPING_MAX
+                * sigmoid_f32(raw[ei * GEODE_SGS_OUT_CHANNELS + 3])
+                * turb_gate;
+            beta_sum[u] += b_edge;
+            beta_sum[v] += b_edge;
+            beta_deg[u] += 1.0;
+            beta_deg[v] += 1.0;
+        }
+        for i in 0..n {
+            if e_old[i] > 0.0 && beta_deg[i] > 0.0 {
+                clumping_beta[i] = (beta_sum[i] / beta_deg[i]).clamp(0.0, GEODE_SGS_CLUMPING_MAX);
+            }
+        }
+    }
 
     // Step A — Reversible Gyroscopic Vortex-Tilting Poisson Bracket L = -L^T
     let mut u_rev = u_orig.clone();
@@ -408,6 +450,7 @@ pub(crate) fn apply_metriplectic_from_raw(
         for (dst, &val) in st.e_sgs.iter_mut().zip(&e_new) {
             *dst = val as f32;
         }
+        st.clumping_beta.copy_from_slice(&clumping_beta);
     }
     SubgridClosureReport {
         ke_before: ke_before as f32,

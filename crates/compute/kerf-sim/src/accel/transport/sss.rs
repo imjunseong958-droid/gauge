@@ -105,6 +105,8 @@ impl SparseSpdScalarSystem {
                 ext: vec![0.0; n],
                 edges,
                 node_pos: vertices.to_vec(),
+                coupling_kind: super::PhysicsCouplingKind::RadiativeAniso,
+                edge_iso_ratio: None,
             },
             area,
         )
@@ -199,6 +201,8 @@ impl SparseSpdScalarSystem {
                 ext: vec![0.0; n],
                 edges,
                 node_pos: vertices.to_vec(),
+                coupling_kind: super::PhysicsCouplingKind::RadiativeAniso,
+                edge_iso_ratio: None,
             },
             vol,
         )

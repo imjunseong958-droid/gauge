@@ -1021,6 +1021,7 @@ module crates/compute/kerf-geode/src/gpu.rs
 module crates/compute/kerf-geode/src/lib.rs
 module crates/compute/kerf-geode/src/math.rs
 module crates/compute/kerf-geode/src/operator.rs
+module crates/compute/kerf-geode/src/operator/scalar.rs
 module crates/compute/kerf-geode/src/prepare.rs
 module crates/compute/kerf-geode/src/sgs.rs
 module crates/compute/kerf-geode/src/sheaf_coarsen.rs
@@ -1080,8 +1081,10 @@ module crates/compute/kerf-sim/src/accel/lbfgs.rs
 module crates/compute/kerf-sim/src/accel/minres.rs
 module crates/compute/kerf-sim/src/accel/mod.rs pub
 module crates/compute/kerf-sim/src/accel/transport.rs
+module crates/compute/kerf-sim/src/accel/transport/acoustics.rs
 module crates/compute/kerf-sim/src/accel/transport/sss.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric.rs
+module crates/compute/kerf-sim/src/accel/transport/volumetric/sweep.rs
 module crates/compute/kerf-sim/src/arena/geode.rs
 module crates/compute/kerf-sim/src/arena/mod.rs pub
 module crates/compute/kerf-sim/src/arena/sync.rs
@@ -1100,6 +1103,7 @@ module crates/compute/kerf-sim/src/fluid/brick_precond.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
 module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1083
 module crates/compute/kerf-sim/src/fluid/multiphase.rs
+module crates/compute/kerf-sim/src/fluid/rhd.rs
 module crates/compute/kerf-sim/src/fluid/sgs.rs
 module crates/compute/kerf-sim/src/fracture/equilibrium.rs
 module crates/compute/kerf-sim/src/fracture/mod.rs pub
@@ -1179,6 +1183,7 @@ module crates/core/kerf-generate-api/src/posterior.rs::transport pub
 module crates/core/kerf-generate-api/src/posterior/catalog.rs
 module crates/core/kerf-generate-api/src/session.rs pub
 module crates/core/kerf-geom/src/acoustics.rs pub lines=977
+module crates/core/kerf-geom/src/acoustics/cascade.rs
 module crates/core/kerf-geom/src/bvh.rs pub
 module crates/core/kerf-geom/src/bvh/tree.rs
 module crates/core/kerf-geom/src/dec.rs pub lines=944

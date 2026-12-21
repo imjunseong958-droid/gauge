@@ -1,9 +1,9 @@
 //! Unified Level-0 internal graph (`InternalGraph`) and Steiner congruence map (`SheafGaugeMap`).
 
 use crate::generated::{
-    GEODE_EDGE_CONTACT, GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_SCALAR_FLUX,
-    GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_6DOF,
-    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_SCALAR_FIELD,
+    GEODE_EDGE_ACOUSTIC_FLUX, GEODE_EDGE_CONTACT, GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE,
+    GEODE_EDGE_SCALAR_FLUX, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE,
+    GEODE_FIBER_RIGID_6DOF, GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_SCALAR_FIELD,
 };
 use crate::math::{
     anderson_duffin_parallel_sum_d, dot3, mat3_eye, mat_d_mul_into, reconstruct_sym_f64,
@@ -205,7 +205,7 @@ impl InternalGraph {
             let (e_hat, len) = safe_unit3(diff, 1e-8);
             let strain = if rl > 1e-6 { (len - rl) / rl } else { 0.0 };
             let iso_ratio = match ek {
-                GEODE_EDGE_SCALAR_FLUX => 1.0,
+                GEODE_EDGE_SCALAR_FLUX | GEODE_EDGE_ACOUSTIC_FLUX => 1.0,
                 GEODE_EDGE_CONTACT => 0.05,
                 GEODE_EDGE_ELASTIC => transverse_ratio,
                 _ => 0.5,
@@ -542,8 +542,12 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
         let k_e = e.stiffness.max(0.0);
         let iso = e.iso_ratio.clamp(0.0, 1.0);
         let e_nsq = dot3(e.edge_dir, e.edge_dir);
+        let is_scalar_end = level.fiber_kind[su] == GEODE_FIBER_SCALAR_FIELD
+            || level.fiber_kind[sv] == GEODE_FIBER_SCALAR_FIELD;
         let has_dir = e_nsq > 1e-10
+            && !is_scalar_end
             && e.edge_kind != GEODE_EDGE_SCALAR_FLUX
+            && e.edge_kind != GEODE_EDGE_ACOUSTIC_FLUX
             && e.edge_kind != GEODE_EDGE_FSI_COUPLE;
         let w_raw = &mut w_raw_all[ei * dd..(ei + 1) * dd];
         let mut eh = [0.0f32; 3];
@@ -773,7 +777,11 @@ pub(crate) fn level_needs_6dof_coarse(lvl: &AmgLevel) -> bool {
         return true;
     }
     if lvl.edges.iter().any(|e| {
-        e.edge_kind != GEODE_EDGE_SCALAR_FLUX
+        let is_scalar_end = lvl.fiber_kind[e.src as usize] == GEODE_FIBER_SCALAR_FIELD
+            || lvl.fiber_kind[e.dst as usize] == GEODE_FIBER_SCALAR_FIELD;
+        !is_scalar_end
+            && e.edge_kind != GEODE_EDGE_SCALAR_FLUX
+            && e.edge_kind != GEODE_EDGE_ACOUSTIC_FLUX
             && e.edge_kind != GEODE_EDGE_FSI_COUPLE
             && e.iso_ratio < 0.95
     }) {

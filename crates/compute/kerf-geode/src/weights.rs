@@ -602,7 +602,7 @@ pub fn build_geode_capsule(
             builder,
             "sgs_flux_head.2.bias",
             vec![GEODE_SGS_OUT_CHANNELS as u32],
-            &[-2.2, 0.0, -2.5],
+            &[-2.2, 0.0, -2.5, -1.5],
         );
     }
 

@@ -121,8 +121,8 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
         cfg.use_coarsest_direct_solve
     );
 
-    // Single-revision policy must reject prior (`0001`) and future (`0003`) 4-digit revisions cleanly.
-    for other_ver in ["0001", "0003"] {
+    // Single-revision policy must reject prior (`0001`, `0002`) and future (`0004`) 4-digit revisions cleanly.
+    for other_ver in ["0001", "0002", "0004"] {
         let other_cap = ModelCapsule::builder("geode.other", other_ver, GEODE_MODEL_FAMILY)
             .with_config(&cfg)
             .add_tensor_f32(
@@ -1988,13 +1988,13 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
 
 #[test]
 fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
-    assert_eq!(GEODE_MODEL_VERSION, "0002");
+    assert_eq!(GEODE_MODEL_VERSION, "0003");
     assert!((GEODE_RG_GAIN_DELTA_MAX - 0.25).abs() < 1e-6);
     assert!((GEODE_SCALE_DELTA_MAX - 0.35).abs() < 1e-6);
     assert!((GEODE_COARSEST_REG_FLOOR - 1e-7).abs() < 1e-12);
     assert!((GEODE_COARSEST_REG_SPAN - 1e-5).abs() < 1e-10);
 
-    // Clone a GEODE 0002 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
+    // Clone a GEODE 0003 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
     // to extreme +/-100 saturation; operator must stay finite, bounded, and strictly SPD.
     let cfg = GeodeConfig::nano();
     let base = build_geode_capsule("geode.t15.base", cfg, false, 15).expect("base capsule");
@@ -2083,7 +2083,8 @@ fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
 
 #[test]
 fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
-    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0002 Nano runtime");
+    use kerf_sim::accel::SubgridClosureState;
+    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0003 Nano runtime");
     let n = 16usize;
     let mut edges = Vec::new();
     for i in 0..(n - 1) {
@@ -2119,9 +2120,9 @@ fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
     };
     let g_zero = vec![[0.0f32; 3]; n];
     let op = rt.build_operator_from_graph(&graph, &g_zero, None);
-    assert_spd_operator(&op, n * 3, "embedded GEODE 0002 Nano");
+    assert_spd_operator(&op, n * 3, "embedded GEODE 0003 Nano");
 
-    // Verify Track 10 Metriplectic SGS momentum conservation and total energy passivity on real weights.
+    // Verify Track 10/19 Metriplectic SGS momentum conservation, energy passivity, and clumping_beta.
     let mut u_bricks: Vec<[f32; 3]> = (0..n)
         .map(|i| {
             let t = i as f32 * 0.37;
@@ -2132,6 +2133,23 @@ fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
         .map(|i| (i as u32, (i + 1) as u32, [1.0, 0.0, 0.0], 0.2f32))
         .collect();
     let mut sgs_state = GeodeMetriplecticState::new(n);
+    // Laminar limit: e_sgs == 0 => clumping_beta == 0 everywhere
+    let mut u_lam = u_bricks.clone();
+    let _ = rt
+        .apply_subgrid_closure(
+            &mut u_lam,
+            &sgs_edges,
+            1.0 / 60.0,
+            0.2,
+            Some(&mut sgs_state),
+        )
+        .expect("laminar SGS");
+    let beta_lam = sgs_state
+        .optical_clumping_field()
+        .expect("clumping_beta populated");
+    assert!(beta_lam.iter().all(|&b| b == 0.0));
+
+    // Turbulent regime: e_sgs > 0 => clumping_beta in (0, 2]
     sgs_state.e_sgs.fill(0.05);
     let rep = rt
         .apply_subgrid_closure(
@@ -2154,4 +2172,108 @@ fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
         "total energy passivity violated: {e_after} > {e_before}"
     );
     assert!(sgs_state.e_sgs.iter().all(|&e| e >= -1e-7 && e.is_finite()));
+    let beta_turb = sgs_state
+        .optical_clumping_field()
+        .expect("turbulent clumping_beta");
+    assert!(beta_turb.iter().all(|&b| (0.0..=2.0).contains(&b)));
+    assert!(beta_turb.iter().any(|&b| b > 1e-4));
+}
+
+#[test]
+fn track21_grade0_1dof_fast_path_and_unstructured_sss_above_4096() {
+    use kerf_sim::accel::{
+        solve_spd_scalar_pcg, PhysicsAccelerator, ScalarSpdPreconditioner, SparseSpdScalarSystem,
+    };
+
+    let rt: Arc<dyn PhysicsAccelerator> =
+        Arc::new(GeodeRuntime::embedded_nano().expect("GEODE 0003 Nano"));
+
+    // 1. Exact agreement between native 1-DOF and 3-DOF lane-0 calls on RadiativeAniso & AcousticFlux
+    for kind in [
+        PhysicsCouplingKind::RadiativeAniso,
+        PhysicsCouplingKind::AcousticFlux,
+    ] {
+        let dims = [6, 5, 5];
+        let n = 6 * 5 * 5;
+        let sigma_a = vec![0.25; n];
+        let diff_axes: Vec<[f64; 3]> = (0..n)
+            .map(|i| {
+                let f = 1.0 + 3.0 * ((i % 6) as f64 / 5.0);
+                [f, 0.35 * f, 0.35 * f]
+            })
+            .collect();
+        let sys = SparseSpdScalarSystem::build_grid_anisotropic_reaction_diffusion_3d(
+            dims, 0.2, &sigma_a, &diff_axes, 0.5, kind,
+        );
+        let pg = sys.to_physics_graph();
+        let op = rt
+            .build_graph_preconditioner(&pg, &[], None)
+            .expect("some")
+            .expect("ok");
+
+        let r1: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.31).sin() + 0.2).collect();
+        let mut z1 = vec![0.0; n];
+        op.apply_spd(&r1, &mut z1).expect("native 1-DOF apply_spd");
+
+        let mut r3 = vec![0.0; n * 3];
+        let mut z3 = vec![0.0; n * 3];
+        for i in 0..n {
+            r3[3 * i] = r1[i];
+        }
+        op.apply_spd(&r3, &mut z3).expect("3-DOF lane-0 apply_spd");
+        for i in 0..n {
+            assert!(
+                (z1[i] - z3[3 * i]).abs() < 1e-12,
+                "1-DOF vs 3-DOF mismatch at {i}: {} vs {}",
+                z1[i],
+                z3[3 * i]
+            );
+            assert_eq!(z3[3 * i + 1], 0.0);
+            assert_eq!(z3[3 * i + 2], 0.0);
+        }
+
+        let pre = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&rt));
+        assert!(pre.is_accelerated());
+        let mut x = vec![0.0; n];
+        let res = solve_spd_scalar_pcg(&sys, &pre, &r1, &mut x, 1e-6, 80);
+        assert!(res.accelerator_used);
+        assert!(res.rel_res < 1e-5, "PCG did not converge: {:?}", res);
+    }
+
+    // 2. Unstructured mesh with N = 4225 (> old 4096 cap!) must stay accelerated via Adaptive RG
+    let g = 65usize; // 65 * 65 = 4225 vertices (> 4096)
+    let mut verts = Vec::with_capacity(g * g);
+    for j in 0..g {
+        for i in 0..g {
+            verts.push([i as f32 * 0.05, j as f32 * 0.05, 0.0]);
+        }
+    }
+    let mut tris = Vec::with_capacity((g - 1) * (g - 1) * 2);
+    for j in 0..(g - 1) {
+        for i in 0..(g - 1) {
+            let a = (j * g + i) as u32;
+            let b = a + 1;
+            let c = a + g as u32;
+            let d = c + 1;
+            tris.push([a, b, d]);
+            tris.push([a, d, c]);
+        }
+    }
+    let (sys_sss, _) = SparseSpdScalarSystem::build_mesh_screened_poisson(
+        &verts,
+        &tris,
+        &vec![1.0; g * g],
+        &vec![0.04; g * g],
+    );
+    let pre_sss = ScalarSpdPreconditioner::build(&sys_sss, None, Some(&rt));
+    assert!(
+        pre_sss.is_accelerated(),
+        "unstructured mesh with N={} (> 4096) must use GEODE Adaptive RG, not Jacobi fallback",
+        sys_sss.n
+    );
+    let rhs = vec![1.0; sys_sss.n];
+    let mut sol = vec![0.0; sys_sss.n];
+    let pcg = solve_spd_scalar_pcg(&sys_sss, &pre_sss, &rhs, &mut sol, 1e-5, 60);
+    assert!(pcg.accelerator_used);
+    assert!(pcg.rel_res < 1e-4, "large SSS PCG failed: {:?}", pcg);
 }

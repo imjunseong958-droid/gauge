@@ -353,7 +353,41 @@ pub(super) fn draw_volume(
     };
     let is_depth_pass = matches!(shade, Shade::Near);
 
-    // GPU fast path: offload full 3D sparse DDA raymarching + Z-depth onto `kerf-gpu` when available.
+    // Cinema 3D multi-scattering RC-DSA fluence (GEODE 0003 accelerated when installed):
+    // enabled on Picture pass when explicitly requested (`multi_scatter > 0`) or when a pyro
+    // temperature grid is present so firelight illuminates surrounding smoke on both GPU and CPU.
+    let want_multi_scatter = !is_depth_pass
+        && flat_id.is_none()
+        && match param(&plan.clip, "multi_scatter") {
+            Param::Static(Value::Number(v)) => v > 0.0,
+            _ => temperature.is_some(),
+        };
+    let multi_field = want_multi_scatter.then(|| {
+        let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
+            extinction,
+            smoke_albedo,
+            phase_g,
+            light_dir: light_dir_vol,
+            light_radiance: key_color,
+            sky_ambient: ambient,
+            ground_ambient: [ambient[0] * 0.35, ambient[1] * 0.35, ambient[2] * 0.35],
+            max_grid_dim: 12,
+            max_sweeps: 8,
+            ..kerf_sim::accel::VolumetricRcDsaConfig::default()
+        };
+        let emit_cb = temperature
+            .map(|tg| move |wp: [f32; 3]| blackbody_linear_rec709(tg.sample_world(wp), 850.0, 1.8));
+        kerf_sim::accel::solve_volumetric_rc_dsa(
+            density,
+            emit_cb
+                .as_ref()
+                .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
+            &dsa_cfg,
+            None,
+        )
+    });
+
+    // GPU fast path: offload full 3D sparse DDA raymarching + Z-depth (+ RC-DSA fluence) onto `kerf-gpu`.
     if let Some(gpu) = gpu
         && let (Ok(wu), Ok(hu)) = (u32::try_from(w), u32::try_from(h))
     {
@@ -444,7 +478,16 @@ pub(super) fn draw_volume(
             block_index: &tg.block_index,
             blocks_flat: tg.blocks.as_flattened(),
         });
-        if let Some((gpu_px, gpu_depth)) = gpu.raymarch_sparse_volume(&params, rho_view, temp_view)
+        let fluence_view = multi_field
+            .as_ref()
+            .map(|mf| kerf_gpu::volume::DenseFluenceView {
+                dims: [mf.dims[0] as u32, mf.dims[1] as u32, mf.dims[2] as u32],
+                origin: mf.origin,
+                voxel_size: mf.voxel_size,
+                fluence_rgb: &mf.fluence_rgb,
+            });
+        if let Some((gpu_px, gpu_depth)) =
+            gpu.raymarch_sparse_volume_with_fluence(&params, rho_view, temp_view, fluence_view)
         {
             let mut x0 = w;
             let mut y0 = h;
@@ -579,8 +622,12 @@ pub(super) fn draw_volume(
                                 } else {
                                     1.0
                                 };
+                                let indirect_in = multi_field
+                                    .as_ref()
+                                    .map(|mf| mf.sample_fluence_trilinear(pos))
+                                    .unwrap_or(ambient);
                                 for c in 0..3 {
-                                    let li = key_color[c] * sh * phase + ambient[c];
+                                    let li = key_color[c] * sh * phase + indirect_in[c];
                                     rad[c] +=
                                         sw * smoke_albedo[c] * li + transmittance * emit[c] * seg;
                                 }

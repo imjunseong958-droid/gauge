@@ -2,19 +2,36 @@
 //! Evaluation, Stage-1 Momentum/DAT/GRU Head, and Continuous RG Coarse Gain (`geode/model.py`).
 
 use crate::generated::{
-    GeodeConfig, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC,
-    GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_SCALARS, GEODE_EDGE_SCALAR_FLUX,
+    GeodeConfig, GEODE_EDGE_ACOUSTIC_FLUX, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT,
+    GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_OUT_CHANNELS,
+    GEODE_EDGE_RADIATIVE_ANISO, GEODE_EDGE_SCALARS, GEODE_EDGE_SCALAR_FLUX,
     GEODE_EDGE_TIMOSHENKO_6DOF, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_RIGID_6DOF,
     GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
     GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_RG_GAIN_DELTA_MAX,
     GEODE_RG_GAIN_SCALARS, GEODE_SPD_OUT_CHANNELS,
 };
 use crate::math::{dot3, dot6, mat_d_mul_into, safe_unit6};
+use crate::sheaf_graph::InternalEdge;
 use crate::sheaf_rg::AmgLevel;
 use crate::weights::{dense_layer_silu, sigmoid_f32, GeodeWeights};
 use rayon::prelude::*;
 
 const PAR_MIN: usize = 256;
+
+/// Exact $O(3)$-equivariant directional splitting mask matching `geode/model.py::_is_directional_vector_edge`.
+/// Excludes Grade-0 scalar endpoints and scalar/acoustic/FSI edges while enabling 3×3 directional
+/// Eddington splitting on Grade-1 polar `GEODE_EDGE_RADIATIVE_ANISO` edges.
+#[inline]
+pub(crate) fn is_directional_vector_edge(level: &AmgLevel, e: &InternalEdge) -> bool {
+    let scalar_end = level.fiber_kind[e.src as usize] == GEODE_FIBER_SCALAR_FIELD
+        || level.fiber_kind[e.dst as usize] == GEODE_FIBER_SCALAR_FIELD;
+    !scalar_end
+        && !matches!(
+            e.edge_kind,
+            GEODE_EDGE_SCALAR_FLUX | GEODE_EDGE_ACOUSTIC_FLUX | GEODE_EDGE_FSI_COUPLE
+        )
+        && dot3(e.edge_dir, e.edge_dir) > 0.25
+}
 
 /// Compute scalar fallback inverse-square-root stiffness degree (`use_true_sheaf = false` ablation).
 pub(crate) fn compute_inv_sqrt_deg(level: &AmgLevel) -> Vec<f32> {
@@ -127,9 +144,7 @@ pub(crate) fn build_fused_sheaf_blocks(
             continue;
         }
         m_e[..dd].fill(0.0);
-        let is_spatial = e.edge_kind != GEODE_EDGE_SCALAR_FLUX
-            && e.edge_kind != GEODE_EDGE_FSI_COUPLE
-            && dot3(e.edge_dir, e.edge_dir) > 0.25;
+        let is_spatial = is_directional_vector_edge(level, e);
         let (wp, wt, wr) = (w.w_par[ei], w.w_perp[ei], w.w_rot[ei]);
         if w.use_aniso && is_spatial {
             let eh = e.edge_dir;
@@ -159,38 +174,34 @@ pub(crate) fn build_fused_sheaf_blocks(
                 w_eff[k] = scale * m_e[k];
             }
         }
-        if fu {
-            let qu_base = &q_node[u * dd..(u + 1) * dd];
-            if use_j {
-                let js = &level.j_src.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
-                mat_d_mul_into(js, qu_base, d, &mut q_u[..dd]);
+        let mut prep_q = |node: usize, j_opt: Option<&[f32]>, dst_q: &mut [f32]| {
+            let base = &q_node[node * dd..(node + 1) * dd];
+            if let Some(j_all) = j_opt {
+                mat_d_mul_into(&j_all[ei * dd..(ei + 1) * dd], base, d, dst_q);
             } else {
-                q_u[..dd].copy_from_slice(qu_base);
+                dst_q.copy_from_slice(base);
             }
             accum_qt_w_q(
-                &q_u[..dd],
-                &q_u[..dd],
+                dst_q,
+                dst_q,
                 &w_eff[..dd],
                 d,
                 sign,
-                &mut diag[u * dd..(u + 1) * dd],
+                &mut diag[node * dd..(node + 1) * dd],
+            );
+        };
+        if fu {
+            prep_q(
+                u,
+                use_j.then_some(level.j_src.as_deref()).flatten(),
+                &mut q_u[..dd],
             );
         }
         if fv {
-            let qv_base = &q_node[v * dd..(v + 1) * dd];
-            if use_j {
-                let jd = &level.j_dst.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
-                mat_d_mul_into(jd, qv_base, d, &mut q_v[..dd]);
-            } else {
-                q_v[..dd].copy_from_slice(qv_base);
-            }
-            accum_qt_w_q(
-                &q_v[..dd],
-                &q_v[..dd],
-                &w_eff[..dd],
-                d,
-                sign,
-                &mut diag[v * dd..(v + 1) * dd],
+            prep_q(
+                v,
+                use_j.then_some(level.j_dst.as_deref()).flatten(),
+                &mut q_v[..dd],
             );
         }
         if fu && fv {
@@ -307,9 +318,9 @@ fn active_block_traces(level: &AmgLevel, slab: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Track 11/13 strictly residual-free 15-scalar symmetric $O(3)$-invariant edge features
-/// (`GEODE_EDGE_SCALARS = 15`), mirroring `GeodeSolver._extract_level_edge_weights`.
-pub(crate) fn extract_edge_features_15(level: &AmgLevel, lvl_frac: f32) -> Vec<f32> {
+/// Track 11/13/16/23 strictly residual-free 17-scalar symmetric $O(3)$-invariant edge features
+/// (`GEODE_EDGE_SCALARS = 17`), mirroring `GeodeSolver._extract_level_edge_weights`.
+pub(crate) fn extract_edge_features_17(level: &AmgLevel, lvl_frac: f32) -> Vec<f32> {
     let n_edges = level.edges.len();
     if n_edges == 0 {
         return Vec::new();
@@ -343,11 +354,13 @@ pub(crate) fn extract_edge_features_15(level: &AmgLevel, lvl_frac: f32) -> Vec<f
         dst[12] = f32::from(ek == GEODE_EDGE_SCALAR_FLUX);
         dst[13] = f32::from(ek == GEODE_EDGE_FSI_COUPLE);
         dst[14] = f32::from(ek == GEODE_EDGE_TIMOSHENKO_6DOF);
+        dst[15] = f32::from(ek == GEODE_EDGE_RADIATIVE_ANISO);
+        dst[16] = f32::from(ek == GEODE_EDGE_ACOUSTIC_FLUX);
     }
     out
 }
 
-/// Evaluate GEODE 0002 4-channel EdgeMLP (`15 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
+/// Evaluate GEODE 0003 4-channel EdgeMLP (`17 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
 pub(crate) fn eval_edge_mlp_cpu(
     w: &GeodeWeights,
     feats: &[f32],

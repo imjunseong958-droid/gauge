@@ -16,6 +16,11 @@
 //! - **Late Reverb**: Cauchy–Crofton / Santaló mean free path ($\bar{\ell} = 4V/S$) + Eyring
 //!   per-band $RT_{60}$ estimation from actual scene geometry and surface absorption.
 
+mod cascade;
+pub use cascade::{
+    solve_acoustic_radiance_cascade, AcousticCascadeResponse, AcousticRadianceCascadeConfig,
+};
+
 use serde::{Deserialize, Serialize};
 
 use crate::bvh::{try_unit3, TriangleBvh, GOLDEN_ANGLE};

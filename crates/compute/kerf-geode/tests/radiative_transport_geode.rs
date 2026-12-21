@@ -274,3 +274,124 @@ fn geode_accelerates_ift_radiative_adjoint_with_exact_gradients() {
         assert!((adj_geo.grad_sigma_a[i] - adj_jac.grad_sigma_a[i]).abs() < 1e-8);
     }
 }
+
+#[test]
+fn geode_0003_accelerates_track23_multiroom_acoustic_diffusion() {
+    use kerf_sim::accel::{
+        solve_multiroom_acoustic_diffusion, AcousticDiffusionConfig, AcousticRoomGrid,
+    };
+
+    let dims = [16, 8, 8];
+    let [nx, ny, nz] = dims;
+    let n = nx * ny * nz;
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+
+    // Two coupled halls split by an acoustic partition at i = 8 with a central doorway.
+    let mut trans = vec![1.0f32; n];
+    for k in 0..nz {
+        for j in 0..ny {
+            let doorway = (2..6).contains(&j) && (2..6).contains(&k);
+            trans[idx(8, j, k)] = if doorway { 1.0 } else { 1e-3 };
+        }
+    }
+    let mut src = vec![[0.0; 3]; n];
+    src[idx(3, 4, 4)] = [1.5, 1.2, 0.9];
+
+    let grid = AcousticRoomGrid {
+        dims,
+        origin: [0.0; 3],
+        voxel_size: 0.5,
+        per_cell_transmission: &trans,
+        source_power_bands: &src,
+        prev_energy_bands: None,
+    };
+    let cfg = AcousticDiffusionConfig {
+        tol: 1e-6,
+        max_iters: 300,
+        ..Default::default()
+    };
+    let zero = zero_accel();
+    let geode = geode_accel();
+    let r_zero = solve_multiroom_acoustic_diffusion(&grid, &cfg, Some(&zero));
+    let r_geo = solve_multiroom_acoustic_diffusion(&grid, &cfg, Some(&geode));
+
+    assert!(r_geo.accelerator_used);
+    assert!(r_geo.max_rel_res < 1e-5);
+    assert!(
+        r_geo.total_pcg_iters * 2 <= r_zero.total_pcg_iters,
+        "GEODE 0003 acoustic diffusion ({}) should cut PCG iters by >=2x vs Jacobi ({})",
+        r_geo.total_pcg_iters,
+        r_zero.total_pcg_iters
+    );
+    for (a, b) in r_zero
+        .energy_density_bands
+        .iter()
+        .zip(&r_geo.energy_density_bands)
+    {
+        for band in 0..3 {
+            assert!((a[band] - b[band]).abs() <= 1e-4 * (1.0 + a[band].abs()));
+        }
+    }
+}
+
+#[test]
+fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
+    use kerf_sim::accel::{solve_volumetric_rc_dsa_grid_clumped, VolumetricGridInput};
+    use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
+
+    let mut fluid = FluidGrid::new(FluidConfig {
+        dims: [16, 16, 16],
+        voxel_size: 0.125,
+        origin: [-1.0, -1.0, -1.0],
+        ..FluidConfig::default()
+    })
+    .unwrap();
+    let emitter = FluidEmitter {
+        center: [0.0, -0.4, 0.0],
+        radius: 0.35,
+        density_rate: 8.0,
+        temperature: 900.0,
+        fuel_rate: 0.0,
+        velocity: [0.0, 2.5, 0.0],
+    };
+    let geode_rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0003 Nano");
+    for _ in 0..3 {
+        fluid.step_with_accelerator(std::slice::from_ref(&emitter), 0.02, &geode_rt);
+    }
+
+    // Track 19: verify Metriplectic SGS populated a valid optical clumping field in [0, 2].
+    let beta_grid = fluid
+        .sample_clumping_beta_grid([8, 8, 8], [-1.0; 3], 0.25)
+        .expect("GEODE 0003 fluid step should attach Track 19 clumping field");
+    assert_eq!(beta_grid.len(), 512);
+    assert!(beta_grid
+        .iter()
+        .all(|&b| b.is_finite() && (0.0..=2.0).contains(&b)));
+
+    let sigma_t = vec![8.0f64; 512];
+    let emission = vec![[0.0; 3]; 512];
+    let cfg = VolumetricRcDsaConfig {
+        smoke_albedo: [0.75, 0.75, 0.75],
+        light_radiance: [12.0, 11.0, 10.0],
+        ..Default::default()
+    };
+    let geode = geode_accel();
+    let rad = solve_volumetric_rc_dsa_grid_clumped(
+        &VolumetricGridInput {
+            dims: [8, 8, 8],
+            origin: [-1.0; 3],
+            voxel_size: 0.25,
+            sigma_t: &sigma_t,
+            emission_rgb: &emission,
+            clumping_beta: Some(&beta_grid),
+        },
+        &cfg,
+        Some(&geode),
+    );
+    assert!(rad.accelerator_used);
+    let heat_deposited = fluid.apply_radiative_heating(&rad, 0.05, 1.0);
+    assert!(
+        heat_deposited > 0.0,
+        "sunlit absorbing smoke should deposit positive radiative heating into FluidGrid: {heat_deposited}"
+    );
+}

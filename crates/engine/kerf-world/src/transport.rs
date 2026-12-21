@@ -33,6 +33,14 @@ pub struct GiSceneRef<'a> {
 
 pub(super) trait GiIrradianceLookup: Sync {
     fn lookup_irradiance(&self, p: [f64; 3], n: [f64; 3], env: &DirectLightEnv) -> [f32; 3];
+    fn lookup_glossy_ggx(
+        &self,
+        p: [f64; 3],
+        n: [f64; 3],
+        view: [f64; 3],
+        roughness: f32,
+        env: &DirectLightEnv,
+    ) -> [f32; 3];
 }
 
 /// Physically-based optical surface material shared across `SimEnv` CPU/GPU AOV rendering,

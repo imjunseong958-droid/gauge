@@ -1150,6 +1150,19 @@ impl SimEnv {
                     }
                 }
             }
+            if step_err.is_none()
+                && self.spec.transport.enable_multi_scatter_volume
+                && let Some(ref mut fluid) = world.fluid
+            {
+                let _ = crate::volume::apply_fluid_rhd_step(
+                    fluid,
+                    self.light_dir,
+                    self.spec.light_color,
+                    self.light_intensity,
+                    self.spec.ambient,
+                    dt_frame,
+                );
+            }
             if let Some(art_back) = world.articulations.pop() {
                 self.articulation = art_back;
             }
@@ -1710,12 +1723,14 @@ impl SimEnv {
         (listener, sources)
     }
 
-    /// Solve 4D BVH [`kerf_geom::acoustics::AcousticTransfer`] packets (occlusion, low-pass cutoff,
-    /// Doppler, early reflections, Eyring RT60) for every acoustic source heard by `camera_idx`.
-    pub fn solve_acoustic_transfers(
+    fn solve_acoustic_frame_transfers(
         &self,
         camera_idx: usize,
-    ) -> Vec<kerf_geom::acoustics::AcousticTransfer> {
+    ) -> (
+        kerf_geom::acoustics::AcousticListener,
+        Vec<kerf_audio::SpatialAudioSource>,
+        Vec<kerf_geom::acoustics::AcousticTransfer>,
+    ) {
         let mesh = self.cached_acoustic_bvh_mesh();
         let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
         if !mesh.materials.is_empty() {
@@ -1726,43 +1741,10 @@ impl SimEnv {
         }
         scene.ground_y = Some(self.spec.ground_y);
 
-        let (listener, sources) = self.resolved_acoustic_sources_and_listener(camera_idx);
-        sources
-            .iter()
-            .map(|(src, ignore_eid)| {
-                let emitter = kerf_geom::acoustics::AcousticEmitter {
-                    id: src.id.clone(),
-                    position: src.position,
-                    velocity: src.velocity,
-                    forward: [0.0, 0.0, 1.0],
-                    directivity: f64::from(src.directivity),
-                    gain: f64::from(src.gain),
-                    entity_id: *ignore_eid,
-                };
-                kerf_geom::acoustics::solve_acoustic_transfer(&scene, &emitter, &listener)
-            })
-            .collect()
-    }
-
-    /// Build a 4D [`kerf_audio::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
-    /// listener pose and the scene's shared [`TriangleBvh`] acoustic transfers (wall occlusion,
-    /// early reflections, Eyring reverb) to every emitter, dynamic prop, and robot end-effector.
-    pub fn spatial_audio_request(
-        &self,
-        camera_idx: usize,
-        sample_rate: u32,
-        num_samples: usize,
-    ) -> kerf_audio::AcousticFrameRequest {
-        let mesh = self.cached_acoustic_bvh_mesh();
-        let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
-        if !mesh.materials.is_empty() {
-            scene.tri_materials = Some(&mesh.materials);
-        }
-        if !mesh.entity_ids.is_empty() {
-            scene.tri_entity_ids = Some(&mesh.entity_ids);
-        }
-        scene.ground_y = Some(self.spec.ground_y);
-
+        let arc_cfg = kerf_geom::acoustics::AcousticRadianceCascadeConfig {
+            max_taps: 8,
+            ..Default::default()
+        };
         let (listener, raw_sources) = self.resolved_acoustic_sources_and_listener(camera_idx);
         let mut sources = Vec::with_capacity(raw_sources.len());
         let mut transfers = Vec::with_capacity(raw_sources.len());
@@ -1776,11 +1758,51 @@ impl SimEnv {
                 gain: f64::from(src.gain),
                 entity_id: ignore_eid,
             };
-            transfers.push(kerf_geom::acoustics::solve_acoustic_transfer(
-                &scene, &emitter, &listener,
-            ));
+            let mut tr = kerf_geom::acoustics::solve_acoustic_transfer(&scene, &emitter, &listener);
+            if !mesh.normals.is_empty() {
+                let arc = kerf_geom::acoustics::solve_acoustic_radiance_cascade(
+                    &scene, &emitter, listener, &arc_cfg,
+                );
+                for tap in arc.early_taps {
+                    if tr.early_reflections.len() >= 24 {
+                        break;
+                    }
+                    if !tr
+                        .early_reflections
+                        .iter()
+                        .any(|e| (e.delay_sec - tap.delay_sec).abs() < 1.5e-3)
+                    {
+                        tr.early_reflections.push(tap);
+                    }
+                }
+                tr.early_reflections
+                    .sort_by(|a, b| a.delay_sec.total_cmp(&b.delay_sec));
+            }
+            transfers.push(tr);
             sources.push(src);
         }
+        (listener, sources, transfers)
+    }
+
+    /// Solve 4D BVH [`kerf_geom::acoustics::AcousticTransfer`] packets (occlusion, low-pass cutoff,
+    /// Doppler, deterministic ARC early reflections, Eyring RT60) for every source heard by `camera_idx`.
+    pub fn solve_acoustic_transfers(
+        &self,
+        camera_idx: usize,
+    ) -> Vec<kerf_geom::acoustics::AcousticTransfer> {
+        self.solve_acoustic_frame_transfers(camera_idx).2
+    }
+
+    /// Build a 4D [`kerf_audio::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
+    /// listener pose and the scene's shared [`TriangleBvh`] + Track 23 ARC acoustic transfers
+    /// to every emitter, dynamic prop, and robot end-effector.
+    pub fn spatial_audio_request(
+        &self,
+        camera_idx: usize,
+        sample_rate: u32,
+        num_samples: usize,
+    ) -> kerf_audio::AcousticFrameRequest {
+        let (listener, sources, transfers) = self.solve_acoustic_frame_transfers(camera_idx);
         kerf_audio::AcousticFrameRequest {
             time_secs: self.time_sec,
             sample_rate: sample_rate.max(8_000),
@@ -2058,37 +2080,21 @@ impl SimEnv {
             // Z-composite unified sparse volumetric fluid/smoke/fire radiance over the camera AOV
             // frame using the same GPU/CPU DDA + Volumetric RC-DSA raymarcher (`render_sparse_volume_exr`).
             if let Some((ref rho, ref temp)) = fluid_volumes {
-                let cam_fwd = pose.rot.rotate_vec([0.0, 0.0, 1.0]);
-                let cam_up = pose.rot.rotate_vec([0.0, -1.0, 0.0]);
-                let cam_pos = [
-                    pose.trans[0] as f32,
-                    pose.trans[1] as f32,
-                    pose.trans[2] as f32,
-                ];
-                let cam_target = [
-                    (pose.trans[0] + cam_fwd[0]) as f32,
-                    (pose.trans[1] + cam_fwd[1]) as f32,
-                    (pose.trans[2] + cam_fwd[2]) as f32,
-                ];
-                let vcfg = crate::volume::VolumeRenderConfig {
-                    width: w,
-                    height: h,
-                    camera_pos: cam_pos,
-                    camera_target: cam_target,
-                    camera_up: [cam_up[0] as f32, cam_up[1] as f32, cam_up[2] as f32],
-                    fov_deg: cam.fov_y_deg as f32,
-                    light_dir: [
-                        light_dir[0] as f32,
-                        light_dir[1] as f32,
-                        light_dir[2] as f32,
-                    ],
-                    light_color_acescg: light_col,
-                    ambient_color_acescg: amb,
-                    shadow_steps: 8,
-                    multi_scatter: tcfg.enable_multi_scatter_volume,
-                    ..crate::volume::VolumeRenderConfig::default()
-                };
-                let (vol_exr, _) = crate::volume::render_sparse_volume_exr(rho, Some(temp), &vcfg);
+                let vol_exr = crate::volume::render_camera_fluid_volume(
+                    &crate::volume::EnvFluidVolumeInput {
+                        rho,
+                        temp,
+                        fluid: self.multiphysics.as_ref().and_then(|mp| mp.fluid.as_ref()),
+                        width: w,
+                        height: h,
+                        pose,
+                        fov_y_deg: cam.fov_y_deg,
+                        light_dir,
+                        light_col,
+                        ambient: amb,
+                        multi_scatter: tcfg.enable_multi_scatter_volume,
+                    },
+                );
                 if let (Some(vr), Some(vg), Some(vb), Some(va), Some(vz)) = (
                     vol_exr.channels.get("R"),
                     vol_exr.channels.get("G"),
@@ -3657,5 +3663,64 @@ mod tests {
         assert!(parsed.tensor("indirect_diffuse").is_some());
         assert!(parsed.tensor("indirect_specular").is_some());
         assert!(parsed.tensor("sss_radiance").is_some());
+    }
+
+    #[test]
+    fn sim_env_two_way_rhd_heats_sunlit_smoke_plume() {
+        let mut lit_spec = sample_env_spec();
+        lit_spec.sensors = crate::sensors_foley::SensorSuiteSpec::default();
+        lit_spec.substeps = 1;
+        lit_spec.light_dir = [0.2, 0.95, 0.2];
+        lit_spec.light_color = [18.0, 17.0, 16.0];
+        lit_spec.ambient = [0.5, 0.5, 0.5];
+        lit_spec.transport.enable_multi_scatter_volume = true;
+        lit_spec.fluid = Some(CoupledFluidSpec {
+            dims: [12, 12, 12],
+            voxel_size: 0.15,
+            origin: [-0.9, 0.0, -0.9],
+            buoyancy_beta: 0.25,
+            emitters: vec![crate::sim_graph::FluidEmitterSpec {
+                center: [0.0, 0.5, 0.0],
+                radius: 0.35,
+                density_rate: 12.0,
+                temperature: 300.0,
+                fuel_rate: 0.0,
+                velocity: [0.0, 0.1, 0.0],
+            }],
+            advection: crate::sim_graph::FluidAdvectionSpec::default(),
+            turbulence: crate::sim_graph::FluidTurbulenceSpec::default(),
+        });
+
+        let mut dark_spec = lit_spec.clone();
+        dark_spec.light_color = [0.0, 0.0, 0.0];
+        dark_spec.ambient = [0.0, 0.0, 0.0];
+
+        let mut env_lit = SimEnv::new(lit_spec).unwrap();
+        let mut env_dark = SimEnv::new(dark_spec).unwrap();
+        let act = EnvAction { values: vec![0.0] };
+        for _ in 0..3 {
+            env_lit.step(&act).unwrap();
+            env_dark.step(&act).unwrap();
+        }
+        let lit_temps = env_lit
+            .multiphysics
+            .as_ref()
+            .and_then(|mp| mp.fluid.as_ref())
+            .expect("lit fluid")
+            .temperature_slice();
+        let dark_temps = env_dark
+            .multiphysics
+            .as_ref()
+            .and_then(|mp| mp.fluid.as_ref())
+            .expect("dark fluid")
+            .temperature_slice();
+        let t_lit: f64 = lit_temps.iter().map(|&t| f64::from(t)).sum();
+        let t_dark: f64 = dark_temps.iter().map(|&t| f64::from(t)).sum();
+        let max_lit = lit_temps.iter().copied().fold(0.0f32, f32::max);
+        let max_dark = dark_temps.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            t_lit > t_dark + 0.25 && max_lit > max_dark + 1e-3,
+            "two-way RHD must heat sunlit smoke above dark control: sum {t_lit:.2} vs {t_dark:.2}, max {max_lit:.4} vs {max_dark:.4}"
+        );
     }
 }

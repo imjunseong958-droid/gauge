@@ -25,10 +25,11 @@ pub use minres::{solve_preconditioned_minres, MinresConfig, MinresSolution};
 pub use transport::{
     solve_fgmres_dsa, solve_mesh_sss, solve_multiroom_acoustic_diffusion,
     solve_radiative_adjoint_ift, solve_spd_scalar_pcg, solve_tet_sss, solve_volumetric_rc_dsa,
-    solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped, AcousticDiffusionConfig,
-    AcousticDiffusionResult, AcousticRoomGrid, DsaPrecondMode, FgmresDsaResult, MeshSssConfig,
-    MeshSssResult, RadiativeAdjointResult, ScalarPcgResult, ScalarSpdPreconditioner,
-    SparseSpdScalarSystem, VolumetricGridInput, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+    solve_volumetric_rc_dsa_clumped, solve_volumetric_rc_dsa_grid,
+    solve_volumetric_rc_dsa_grid_clumped, AcousticDiffusionConfig, AcousticDiffusionResult,
+    AcousticRoomGrid, DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult,
+    RadiativeAdjointResult, ScalarPcgResult, ScalarSpdPreconditioner, SparseSpdScalarSystem,
+    VolumetricGridInput, VolumetricRcDsaConfig, VolumetricRcDsaResult,
 };
 
 use serde::{Deserialize, Serialize};

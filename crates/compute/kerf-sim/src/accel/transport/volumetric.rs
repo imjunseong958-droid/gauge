@@ -241,6 +241,18 @@ pub fn solve_volumetric_rc_dsa(
     cfg: &VolumetricRcDsaConfig,
     accel: Option<&Arc<dyn PhysicsAccelerator>>,
 ) -> VolumetricRcDsaResult {
+    solve_volumetric_rc_dsa_clumped(density, emission_fn, None, cfg, accel)
+}
+
+/// Solve 3D multi-scattering Volumetric Radiance Cascades + GEODE DSA over a sparse [`SparseVolume`]
+/// with optional Track 19 non-exponential optical clumping field $\beta(\mathbf{x}) \in [0, 2]$.
+pub fn solve_volumetric_rc_dsa_clumped(
+    density: &SparseVolume,
+    emission_fn: Option<&(dyn Fn([f32; 3]) -> [f32; 3] + Sync)>,
+    clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
+    cfg: &VolumetricRcDsaConfig,
+    accel: Option<&Arc<dyn PhysicsAccelerator>>,
+) -> VolumetricRcDsaResult {
     if density.blocks.is_empty() || density.dims.contains(&0) {
         return VolumetricRcDsaResult::empty();
     }
@@ -300,6 +312,7 @@ pub fn solve_volumetric_rc_dsa(
     let n = nx * ny * nz;
     let mut sigma_t = vec![0.0f64; n];
     let mut emission_rgb = vec![[0.0f64; 3]; n];
+    let mut clumping_buf = clumping_fn.map(|_| vec![0.0f32; n]);
     let ext_scale = f64::from(cfg.extinction.max(0.0));
 
     for k in 0..nz {
@@ -320,6 +333,14 @@ pub fn solve_volumetric_rc_dsa(
                         f64::from(e[2].max(0.0)),
                     ];
                 }
+                if let (Some(cfn), Some(cb)) = (clumping_fn, clumping_buf.as_mut()) {
+                    let b = cfn(wp);
+                    cb[id] = if b.is_finite() {
+                        b.clamp(0.0, 2.0)
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
     }
@@ -331,7 +352,7 @@ pub fn solve_volumetric_rc_dsa(
             voxel_size: h,
             sigma_t: &sigma_t,
             emission_rgb: &emission_rgb,
-            clumping_beta: None,
+            clumping_beta: clumping_buf.as_deref(),
         },
         cfg,
         accel,
@@ -375,8 +396,8 @@ pub fn solve_volumetric_rc_dsa_grid(
 }
 
 /// Core 3D Volumetric RC-DSA solver with optional Track 19 per-cell non-exponential Gamma clumping
-/// parameter $\beta_i \in [0, 2]$ (from `GEODE 0003` Metriplectic SGS) where segment transmittance
-/// follows $T_\Gamma(\Delta\tau, \beta) = (1 + \beta\Delta\tau)^{-1/\beta}$.
+/// parameter $\beta_i \in [0, 2]$ (from `GEODE 0003` Metriplectic SGS), integrated via
+/// semigroup-invariant 2-point Generalized Gauss–Laguerre quadrature over correlated optical depth.
 pub fn solve_volumetric_rc_dsa_grid_clumped(
     input: &VolumetricGridInput<'_>,
     cfg: &VolumetricRcDsaConfig,
@@ -809,5 +830,96 @@ mod tests {
             sum_clump > sum_beer * 1.05,
             "clumped cloud should transmit more light (Jensen): clump={sum_clump:.4} vs beer={sum_beer:.4}"
         );
+    }
+
+    #[test]
+    fn gamma_clumping_gauss_laguerre_is_semigroup_invariant_under_refinement() {
+        // Uniform slab of physical thickness L = 2.0, sigma_t = 2.5 (tau = 5.0), beta = 1.2.
+        // Subdividing along X into 4, 16, and 64 voxels MUST yield identical transmittance & radiance.
+        let l_phys = 2.0f64;
+        let sigma = 2.5f64;
+        let beta = 1.2f32;
+        let src_val = [1.5f64, 0.8, 0.3];
+
+        let mut results = Vec::new();
+        for &nx in &[4usize, 16, 64] {
+            let h = l_phys / (nx as f64);
+            let field = Rc3dField {
+                dims: [nx, 1, 1],
+                h,
+                sigma_t: &vec![sigma; nx],
+                clumping: Some(&vec![beta; nx]),
+                total_src: &vec![src_val; nx],
+            };
+            let (l, b, exited) =
+                trace_segment_3d_rgb(&field, [0.0, 0.5, 0.5], [nx as f64, 0.5, 0.5], true);
+            assert!(exited);
+            results.push((l, b));
+        }
+
+        // Compare against closed-form 2-point Generalized Gauss-Laguerre quadrature.
+        let bf = f64::from(beta);
+        let tau = sigma * l_phys;
+        let disc = (bf * (1.0 + bf)).sqrt();
+        let lam_p = 1.0 + bf + disc;
+        let lam_m = (1.0 + bf) / lam_p;
+        let ratio = (bf / (1.0 + bf)).sqrt();
+        let w_m = 0.5 + 0.5 * ratio;
+        let w_p = 0.5 - 0.5 * ratio;
+        let expected_b = w_m * (-lam_m * tau).exp() + w_p * (-lam_p * tau).exp();
+        let beer = (-tau).exp();
+        assert!(
+            expected_b > beer * 5.0,
+            "GL2 clumping should strongly exceed Beer-Lambert"
+        );
+
+        let (l_ref, b_ref) = results[0];
+        assert!(
+            (b_ref - expected_b).abs() < 1e-12,
+            "transmittance mismatch vs analytical GL2: got {b_ref}, expected {expected_b}"
+        );
+        for &(l, b) in &results[1..] {
+            assert!(
+                (b - b_ref).abs() < 1e-12,
+                "semigroup violation under mesh refinement: b={b} vs ref={b_ref}"
+            );
+            for c in 0..3 {
+                assert!(
+                    (l[c] - l_ref[c]).abs() < 1e-12,
+                    "radiance semigroup violation on ch {c}: {} vs {}",
+                    l[c],
+                    l_ref[c]
+                );
+            }
+        }
+
+        // Exact white-furnace conservation with spatially varying sigma_t(x) AND beta(x):
+        // Q(x) = sigma_t(x) * J_env => L + b * J_env == J_env identically.
+        let j_env = [1.0, 0.65, 0.4];
+        let nx = 16usize;
+        let sigma_var: Vec<f64> = (0..nx).map(|i| 0.5 + 0.4 * (i as f64)).collect();
+        let beta_var: Vec<f32> = (0..nx).map(|i| ((i % 5) as f32) * 0.45).collect();
+        let src_wf: Vec<[f64; 3]> = sigma_var
+            .iter()
+            .map(|&s| [s * j_env[0], s * j_env[1], s * j_env[2]])
+            .collect();
+        let field_wf = Rc3dField {
+            dims: [nx, 1, 1],
+            h: 0.15,
+            sigma_t: &sigma_var,
+            clumping: Some(&beta_var),
+            total_src: &src_wf,
+        };
+        let (l_wf, b_wf, exited) =
+            trace_segment_3d_rgb(&field_wf, [0.0, 0.5, 0.5], [nx as f64, 0.5, 0.5], true);
+        assert!(exited);
+        for c in 0..3 {
+            let total = l_wf[c] + b_wf * j_env[c];
+            assert!(
+                (total - j_env[c]).abs() < 1e-12,
+                "inhomogeneous clumped white-furnace failed on ch {c}: {total} vs {}",
+                j_env[c]
+            );
+        }
     }
 }

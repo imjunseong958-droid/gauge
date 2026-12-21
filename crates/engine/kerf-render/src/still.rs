@@ -1054,8 +1054,8 @@ pub struct MultipassBundleSpec<'a> {
     /// frames starting at `Time::ZERO` spaced by `1 / fps`.
     pub still_at: Option<Time>,
     /// When `true` and the sequence contains 2D/media footage alongside 3D `gen=mesh` clips,
-    /// also packs a `"bg"` pass rendered with `gen=mesh` clips stripped so `wan-vace` can run
-    /// RG-decoupled 3D-masked background-preserving editing directly from one `.kpb` bundle.
+    /// also packs a `"bg"` pass rendered with `gen=mesh` clips stripped for
+    /// 3D-masked background-preserving editing directly from one `.kpb` bundle.
     pub include_clean_bg: bool,
     /// When `true` and `frame_count >= 3`, runs zero-model $\mathrm{PGL}(3)$ clean-plate
     /// reconstruction + anisotropic harmonic PDE fill on the background frames (guided by the

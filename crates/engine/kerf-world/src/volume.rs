@@ -332,12 +332,24 @@ pub fn render_sparse_volume_exr(
     temperature: Option<&SparseVolume>,
     cfg: &VolumeRenderConfig,
 ) -> (ExrImage, VolumeRenderStats) {
-    if let Some(rendered) = crate::backend::aov_render_backend()
-        .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
+    render_sparse_volume_exr_with_clumping(density, temperature, None, cfg)
+}
+
+/// Render sparse $8^3$ `density` and optional `temperature` volumes with optional Track 19
+/// non-exponential optical clumping field $\beta(\mathbf{x}) \in [0, 2]$ into a linear ACEScg EXR.
+pub fn render_sparse_volume_exr_with_clumping(
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
+    clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
+    cfg: &VolumeRenderConfig,
+) -> (ExrImage, VolumeRenderStats) {
+    if clumping_fn.is_none()
+        && let Some(rendered) = crate::backend::aov_render_backend()
+            .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
     {
         return rendered;
     }
-    render_sparse_volume_exr_cpu(density, temperature, cfg)
+    render_sparse_volume_exr_cpu_with_clumping(density, temperature, clumping_fn, cfg)
 }
 
 /// Deterministic Rayon-parallel CPU Amanatides–Woo 3D DDA volumetric raymarcher producing a
@@ -345,6 +357,16 @@ pub fn render_sparse_volume_exr(
 pub fn render_sparse_volume_exr_cpu(
     density: &SparseVolume,
     temperature: Option<&SparseVolume>,
+    cfg: &VolumeRenderConfig,
+) -> (ExrImage, VolumeRenderStats) {
+    render_sparse_volume_exr_cpu_with_clumping(density, temperature, None, cfg)
+}
+
+/// CPU Amanatides–Woo 3D DDA volumetric raymarcher with optional Track 19 optical clumping field.
+pub fn render_sparse_volume_exr_cpu_with_clumping(
+    density: &SparseVolume,
+    temperature: Option<&SparseVolume>,
+    clumping_fn: Option<&(dyn Fn([f32; 3]) -> f32 + Sync)>,
     cfg: &VolumeRenderConfig,
 ) -> (ExrImage, VolumeRenderStats) {
     let w = cfg.width.max(1);
@@ -380,7 +402,8 @@ pub fn render_sparse_volume_exr_cpu(
     let (lo, hi) = density.world_bounds();
     let micro_step = (density.voxel_size * cfg.step_ratio.clamp(0.2, 2.0)).max(1e-4);
 
-    // Optional 3D Volumetric Radiance Cascades + GEODE DSA multi-scattering fluence field.
+    // Optional 3D Volumetric Radiance Cascades + GEODE DSA multi-scattering fluence field
+    // (automatically incorporates Track 19 non-exponential clumping when provided).
     let multi_field = cfg.multi_scatter.then(|| {
         let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
             extinction: cfg.extinction,
@@ -403,11 +426,12 @@ pub fn render_sparse_volume_exr_cpu(
             let scale = cfg.emission_scale;
             move |wp: [f32; 3]| blackbody_emission_acescg(tg.sample_world(wp), thresh, scale)
         });
-        kerf_sim::accel::solve_volumetric_rc_dsa(
+        kerf_sim::accel::solve_volumetric_rc_dsa_clumped(
             density,
             emit_cb
                 .as_ref()
                 .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
+            clumping_fn,
             &dsa_cfg,
             None,
         )
@@ -598,6 +622,124 @@ pub fn render_sparse_volume_exr_cpu(
         peak_radiance_acescg: peak_radiance,
     };
     (img, stats)
+}
+
+/// Borrowed camera & lighting view for rendering a `SimEnv`'s coupled fluid volume.
+pub(crate) struct EnvFluidVolumeInput<'a> {
+    pub rho: &'a SparseVolume,
+    pub temp: &'a SparseVolume,
+    pub fluid: Option<&'a kerf_sim::fluid::FluidGrid>,
+    pub width: u32,
+    pub height: u32,
+    pub pose: kerf_geom::lie::Se3,
+    pub fov_y_deg: f64,
+    pub light_dir: [f64; 3],
+    pub light_col: [f32; 3],
+    pub ambient: [f32; 3],
+    pub multi_scatter: bool,
+}
+
+/// Render a `SimEnv` camera's coupled fluid volume with Track 19 non-exponential clumping when active.
+pub(crate) fn render_camera_fluid_volume(input: &EnvFluidVolumeInput<'_>) -> ExrImage {
+    let cam_fwd = input.pose.rot.rotate_vec([0.0, 0.0, 1.0]);
+    let cam_up = input.pose.rot.rotate_vec([0.0, -1.0, 0.0]);
+    let vcfg = VolumeRenderConfig {
+        width: input.width,
+        height: input.height,
+        camera_pos: [
+            input.pose.trans[0] as f32,
+            input.pose.trans[1] as f32,
+            input.pose.trans[2] as f32,
+        ],
+        camera_target: [
+            (input.pose.trans[0] + cam_fwd[0]) as f32,
+            (input.pose.trans[1] + cam_fwd[1]) as f32,
+            (input.pose.trans[2] + cam_fwd[2]) as f32,
+        ],
+        camera_up: [cam_up[0] as f32, cam_up[1] as f32, cam_up[2] as f32],
+        fov_deg: input.fov_y_deg as f32,
+        light_dir: [
+            input.light_dir[0] as f32,
+            input.light_dir[1] as f32,
+            input.light_dir[2] as f32,
+        ],
+        light_color_acescg: input.light_col,
+        ambient_color_acescg: input.ambient,
+        shadow_steps: 8,
+        multi_scatter: input.multi_scatter,
+        ..VolumeRenderConfig::default()
+    };
+    let clump_cb = input
+        .fluid
+        .filter(|f| f.optical_clumping_field().is_some())
+        .map(|f| move |wp: [f32; 3]| f.sample_clumping_beta_world(wp));
+    render_sparse_volume_exr_with_clumping(
+        input.rho,
+        Some(input.temp),
+        clump_cb
+            .as_ref()
+            .map(|cb| cb as &(dyn Fn([f32; 3]) -> f32 + Sync)),
+        &vcfg,
+    )
+    .0
+}
+
+/// Two-way Radiation-Hydrodynamics (RHD) frame-step coupling: solve 3D Volumetric Radiance
+/// Cascades + GEODE DSA (with Track 19 non-exponential clumping when active) over `fluid`'s
+/// current smoke/fire fields and deposit Fleck–Cummings semi-implicit radiative heating back into
+/// `fluid.temperature` to drive buoyant convection. Returns total Kelvin-volume heat deposited.
+pub(crate) fn apply_fluid_rhd_step(
+    fluid: &mut kerf_sim::fluid::FluidGrid,
+    light_dir: [f64; 3],
+    light_color: [f64; 3],
+    light_intensity: f64,
+    ambient: [f64; 3],
+    dt: f64,
+) -> f32 {
+    let dt = dt as f32;
+    if dt <= 0.0 {
+        return 0.0;
+    }
+    let (rho, temp) = fluid.extract_sparse_volumes(1e-3);
+    if rho.active_block_count() == 0 && temp.active_block_count() == 0 {
+        return 0.0;
+    }
+    let vdef = VolumeRenderConfig::default();
+    let amb = [ambient[0] as f32, ambient[1] as f32, ambient[2] as f32];
+    let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
+        extinction: vdef.extinction,
+        smoke_albedo: vdef.smoke_albedo,
+        phase_g: vdef.phase_g,
+        light_dir: norm3([
+            light_dir[0] as f32,
+            light_dir[1] as f32,
+            light_dir[2] as f32,
+        ]),
+        light_radiance: [
+            (light_color[0] * light_intensity) as f32,
+            (light_color[1] * light_intensity) as f32,
+            (light_color[2] * light_intensity) as f32,
+        ],
+        sky_ambient: amb,
+        ground_ambient: [amb[0] * 0.35, amb[1] * 0.35, amb[2] * 0.35],
+        max_grid_dim: 12,
+        max_sweeps: 6,
+        ..kerf_sim::accel::VolumetricRcDsaConfig::default()
+    };
+    let thresh = vdef.emission_threshold_kelvin;
+    let escale = vdef.emission_scale;
+    let emit_cb = |wp: [f32; 3]| blackbody_emission_acescg(temp.sample_world(wp), thresh, escale);
+    let has_clumping = fluid.optical_clumping_field().is_some();
+    let clump_cb = |wp: [f32; 3]| fluid.sample_clumping_beta_world(wp);
+    let rad = kerf_sim::accel::solve_volumetric_rc_dsa_clumped(
+        &rho,
+        Some(&emit_cb),
+        has_clumping.then_some(&clump_cb as &(dyn Fn([f32; 3]) -> f32 + Sync)),
+        &dsa_cfg,
+        None,
+    );
+    // Volumetric air-smoke heat capacity scaling (~1200 J/(m^3*K) in normalized radiance units).
+    fluid.apply_radiative_heating(&rad, dt, 12.0)
 }
 
 #[cfg(test)]

@@ -89,24 +89,21 @@ fn a_model_is_found_by_its_name_or_with_its_providers_where_two_have_it() {
     };
     let catalog = Catalog {
         models: vec![
-            model("pod", "wan-vace"),
-            model("farm", "wan-vace"),
+            model("pod", "glint"),
+            model("farm", "glint"),
             model("pod", "still"),
         ],
         ..Catalog::default()
     };
     assert_eq!(catalog.find("still").unwrap().provider, "pod");
-    assert_eq!(catalog.find("farm/wan-vace").unwrap().provider, "farm");
-    let shared = catalog.find("wan-vace").unwrap_err().to_string();
-    assert!(
-        shared.contains("`pod/wan-vace` or `farm/wan-vace`"),
-        "{shared}"
-    );
+    assert_eq!(catalog.find("farm/glint").unwrap().provider, "farm");
+    let shared = catalog.find("glint").unwrap_err().to_string();
+    assert!(shared.contains("`pod/glint` or `farm/glint`"), "{shared}");
     assert!(matches!(
         catalog.find("dawn"),
         Err(GenerateError::NoModel { name, .. }) if name == "dawn"
     ));
-    assert_eq!(catalog.names(), ["pod/wan-vace", "farm/wan-vace", "still"]);
+    assert_eq!(catalog.names(), ["pod/glint", "farm/glint", "still"]);
 }
 
 #[test]

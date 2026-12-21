@@ -1661,30 +1661,6 @@ class World:
         )
         return self
 
-    def register_instance(
-        self,
-        obj: WorldObject | str,
-        *,
-        bank: str,
-        image: str | Path | bytes | object,
-        id_rgb: tuple[int, int, int] | None = None,
-        area_px: int = 0,
-        kerf_gen_url: str | None = None,
-        token: str | None = None,
-    ) -> dict[str, Any]:
-        """Register a world object, with a picture of it (`image`), into `kerf-gen`'s DriveBlox
-        `InstanceMemoryBank`."""
-        target = obj if isinstance(obj, WorldObject) else self.obj(str(obj))
-        return Project.register_instance(
-            bank,
-            target.id,
-            image,
-            id_rgb=id_rgb,
-            area_px=area_px,
-            kerf_gen_url=kerf_gen_url,
-            token=token,
-        )
-
     def relight(self, preset: str = "studio", *, shadow: float = 0.45, intensity: float = 1.0) -> World:
         """Put a light rig (`studio`, `dramatic`, `sunset`, `neon`, `daylight`) in place of the
         world's lights.

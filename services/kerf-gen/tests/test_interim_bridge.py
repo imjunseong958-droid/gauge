@@ -1,12 +1,8 @@
-"""Unit and property tests for the pre-custom-model interim renderer and Metric-Nyquist posterior."""
-import json
+"""Unit and property tests for the training-free Metric-Nyquist Posterior v2 (`kerf-interim`)."""
 import math
-import os
-import tempfile
 import unittest
 
-from kerf_gen import interim_posterior, kpb2, models, posterior_v2
-from kerf_gen.models import interim_renderer
+from kerf_gen import interim_posterior, kpb2, posterior_v2
 
 
 def _stream_c(
@@ -66,69 +62,6 @@ def _pack_frame_tensors(width, height, direct, footage=None, alpha=None, precisi
             kpb2.pack("f16", anisotropy),
         )
     return tensors
-
-
-class InterimRendererTest(unittest.TestCase):
-    def test_region_and_move_color_tag_prompt_binding(self):
-        compiled, bindings = interim_renderer.bind_region_prompts(
-            "rainy neon street at dusk",
-            regions=[
-                {"name": "hero_car", "prompt": "a vintage red coupe", "mask": "m1"},
-                {"name": "pedestrian", "prompt": "a person holding an umbrella", "mask": "m2"},
-            ],
-            moves=[
-                {"name": "hero_car", "places": [[0.2, 0.5, 0.2, 0.2]]},
-                {"name": "drone", "places": [[0.7, 0.3, 0.1, 0.1]]},
-            ],
-        )
-        self.assertIn("rainy neon street at dusk", compiled)
-        self.assertIn("[red] a vintage red coupe", compiled)
-        self.assertIn("[cyan] a person holding an umbrella", compiled)
-        self.assertIn("[amber] drone", compiled)
-        self.assertEqual(len(bindings), 3)
-
-    def test_dilated_edit_mask_union_covers_before_and_after_clamped(self):
-        boxes = interim_renderer.compute_edit_mask_boxes(
-            moves=[{"name": "car", "places": [[0.5, 0.5, 0.2, 0.2], [0.95, 0.5, 0.1, 0.2]]}],
-            before_moves=[{"name": "car", "places": [[0.3, 0.5, 0.2, 0.2], None]}],
-            dilation=0.05,
-        )
-        self.assertEqual(len(boxes), 2)
-        # Frame 0 union spans [0.2, 0.4, 0.6, 0.6], dilated by 0.05 -> [0.15, 0.35, 0.65, 0.65].
-        self.assertEqual(boxes[0], [0.15, 0.35, 0.65, 0.65])
-        # Frame 1 spans [0.90, 0.40, 1.00, 0.60], dilated and clamped to 1.0 on right edge.
-        self.assertEqual(boxes[1], [0.85, 0.35, 1.0, 0.65])
-
-    def test_offline_fallback_generates_png_and_manifest_sidecar(self):
-        mod = models.load("interim")
-        self.assertEqual(mod.NAME, "interim")
-        folder = tempfile.mkdtemp()
-        out = os.path.join(folder, "still.png")
-        events = []
-        mod.generate(
-            {
-                "prompt": "studio scene",
-                "regions": [{"name": "box", "prompt": "a wooden crate", "mask": None}],
-                "moves": [{"name": "box", "places": [[0.5, 0.5, 0.25, 0.25]]}],
-                "guides": {},
-                "size": [128, 72],
-                "seconds": 1.0,
-                "more": {"backend": "offline"},
-            },
-            out,
-            lambda p, line: events.append((p, line)),
-            lambda: False,
-        )
-        with open(out, "rb") as handle:
-            self.assertEqual(handle.read(4)[1:4], b"PNG")
-        sidecar_path = f"{out}.prompt.json"
-        self.assertTrue(os.path.isfile(sidecar_path))
-        with open(sidecar_path, encoding="utf-8") as handle:
-            manifest = json.load(handle)
-        self.assertEqual(manifest["schema"], "kerf-interim-conditioning/v1")
-        self.assertIn("[red] a wooden crate", manifest["compiled_prompt"])
-        self.assertEqual(manifest["resolved_backend"], "offline_cue_fallback")
-        self.assertEqual(events[-1][0], 1.0)
 
 
 class InterimPosteriorTest(unittest.TestCase):

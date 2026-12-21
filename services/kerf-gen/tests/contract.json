@@ -8,9 +8,7 @@
   "info": {
     "api": 1,
     "serves": [
-      "preview",
-      "checkpoints",
-      "memory"
+      "preview"
     ]
   },
   "models": {
@@ -52,14 +50,6 @@
     {
       "method": "POST",
       "path": "/v1/preview"
-    },
-    {
-      "method": "GET",
-      "path": "/v1/checkpoints"
-    },
-    {
-      "method": "GET",
-      "path": "/v1/memory"
     }
   ],
   "paths_named": [
@@ -74,22 +64,6 @@
     {
       "method": "POST",
       "path": "/v1/generations/0123abcd/cancel"
-    },
-    {
-      "method": "GET",
-      "path": "/v1/checkpoints/main"
-    },
-    {
-      "method": "GET",
-      "path": "/v1/memory/cast"
-    },
-    {
-      "method": "POST",
-      "path": "/v1/memory/cast"
-    },
-    {
-      "method": "DELETE",
-      "path": "/v1/memory/cast"
     }
   ],
   "preview": {

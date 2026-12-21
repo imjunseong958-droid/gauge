@@ -30,9 +30,7 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 FILE_PATH = re.compile(r"^/v1/files/([^/]+)$")
 GENERATION_PATH = re.compile(r"^/v1/generations/([0-9a-f]+)$")
 CANCEL_PATH = re.compile(r"^/v1/generations/([0-9a-f]+)/cancel$")
-CHECKPOINT_PATH = re.compile(r"^/v1/checkpoints(?:/([^/]+))?$")
-MEMORY_PATH = re.compile(r"^/v1/memory(?:/([A-Za-z0-9][A-Za-z0-9._-]{0,63}))?$")
-# Cap JSON request bodies (including base64 DriveBlox memory crops) to prevent OOM DoS.
+# Cap JSON request bodies to prevent OOM DoS.
 MAX_JSON_BYTES = 16 * 1024 * 1024
 # Cap PUT file uploads to prevent disk exhaustion on malformed/abusive Content-Length headers.
 MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
@@ -49,7 +47,7 @@ OUT_NAME = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
 def api_info():
     """What `GET /v1` answers: the API version it speaks, and what it serves beyond models,
     files and generations."""
-    return {"api": API_VERSION, "serves": ["preview", "checkpoints", "memory"]}
+    return {"api": API_VERSION, "serves": ["preview"]}
 
 
 def created(job_id):
@@ -337,34 +335,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, api_info())
         if self.path == "/v1/models":
             return self.answer(200, listing(self.models))
-        found = CHECKPOINT_PATH.match(self.path)
-        if found:
-            raw_branch = found.group(1)
-            branch = urllib.parse.unquote(raw_branch) if raw_branch is not None else None
-            merged = {}
-            for name, model in sorted(self.models.items()):
-                if hasattr(model, "list_checkpoints"):
-                    merged[name] = model.list_checkpoints(branch)
-            return self.answer(200, {"branch": branch, "models": merged})
-        found = MEMORY_PATH.match(self.path)
-        if found:
-            bank = found.group(1)
-            if bank in (".", ".."):
-                return self.refuse(400, "invalid memory bank name")
-            mem_model = next(
-                (m for m in self.models.values() if hasattr(m, "list_memory_banks")),
-                None,
-            )
-            if mem_model is None:
-                if bank:
-                    return self.refuse(404, f"no memory bank `{bank}`")
-                return self.answer(200, {"banks": {}})
-            if bank:
-                info = mem_model.get_memory_bank(bank)
-                if info is None:
-                    return self.refuse(404, f"no memory bank `{bank}`")
-                return self.answer(200, info)
-            return self.answer(200, mem_model.list_memory_banks())
         found = FILE_PATH.match(self.path)
         if found:
             return self.send_file(found.group(1))
@@ -460,31 +430,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if why:
                 return self.refuse(400, why)
             return self.run_preview(request)
-        found = MEMORY_PATH.match(self.path)
-        if found and found.group(1):
-            bank = found.group(1)
-            if bank in (".", ".."):
-                self.drain()
-                return self.refuse(400, "invalid memory bank name")
-            try:
-                payload = self.body_json()
-            except _PayloadTooLarge as err:
-                return self.refuse(413, str(err))
-            except ValueError:
-                return self.refuse(400, "a memory registration is JSON")
-            if not isinstance(payload, dict):
-                return self.refuse(400, "a memory registration is a JSON object")
-            mem_model = next(
-                (m for m in self.models.values() if hasattr(m, "register_memory_instance")),
-                None,
-            )
-            if mem_model is None:
-                return self.refuse(501, "no loaded model supports instance memory")
-            try:
-                entry = mem_model.register_memory_instance(bank, payload)
-            except Exception as err:
-                return self.refuse(400, str(err))
-            return self.answer(201, {"bank": bank, "instance": entry})
         found = CANCEL_PATH.match(self.path)
         if found:
             self.drain()
@@ -502,18 +447,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.is_posterior():
             return posterior_v2.handle(self, self.posterior)
         self.drain()
-        found = MEMORY_PATH.match(self.path)
-        if found and found.group(1):
-            bank = found.group(1)
-            if bank in (".", ".."):
-                return self.refuse(400, "invalid memory bank name")
-            mem_model = next(
-                (m for m in self.models.values() if hasattr(m, "delete_memory_bank")),
-                None,
-            )
-            if mem_model is None or not mem_model.delete_memory_bank(bank):
-                return self.refuse(404, f"no memory bank `{bank}`")
-            return self.answer(200, {"deleted": bank})
         self.refuse(404, "no such path in the Kerf generation API, version 1")
 
     def _client_disconnected(self):

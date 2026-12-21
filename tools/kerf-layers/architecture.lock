@@ -1008,6 +1008,14 @@ module crates/compute/kerf-audio/src/spatial.rs pub
 module crates/compute/kerf-audio/src/spatial_oracle.rs pub
 module crates/compute/kerf-audio/src/stretch.rs
 module crates/compute/kerf-audio/src/studio.rs pub lines=912
+module crates/compute/kerf-audio/src/synth/circuit.rs
+module crates/compute/kerf-audio/src/synth/continuous.rs
+module crates/compute/kerf-audio/src/synth/dsp.rs
+module crates/compute/kerf-audio/src/synth/mod.rs pub
+module crates/compute/kerf-audio/src/synth/mod.rs::recipes pub
+module crates/compute/kerf-audio/src/synth/modal.rs
+module crates/compute/kerf-audio/src/synth/poly.rs
+module crates/compute/kerf-audio/src/synth/score.rs
 module crates/compute/kerf-draw/src/blend.rs pub
 module crates/compute/kerf-draw/src/color.rs pub
 module crates/compute/kerf-draw/src/effect.rs pub

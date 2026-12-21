@@ -38,6 +38,7 @@ pub mod spatial;
 pub mod spatial_oracle;
 mod stretch;
 pub mod studio;
+pub mod synth;
 
 pub use atlas::{
     apply_stiff_macros, build_audio_contact_sheet, erb_w1_slices, extract_fingerprint,

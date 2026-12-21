@@ -201,8 +201,48 @@ class InterimPosteriorModel:
             return kpb2.unpack(entry["dtype"], data)
 
         direct = floats("direct_radiance", 3)
+        ind_diffuse = floats("indirect_diffuse", 3)
+        ind_specular = floats("indirect_specular", 3)
+        vol_rad = floats("volume_radiance", 3)
+        sss_rad = floats("sss_radiance", 3)
+        decomposed = [
+            (name, buf)
+            for name, buf in (
+                ("indirect_diffuse", ind_diffuse),
+                ("indirect_specular", ind_specular),
+                ("volume_radiance", vol_rad),
+                ("sss_radiance", sss_rad),
+            )
+            if buf is not None
+        ]
+        stream_a_passes = [name for name, _ in decomposed]
+
+        policy = stream_c.get("policy") or {}
+        mode = str(policy.get("mode", "forward"))
+        direct_is_beauty = bool(policy.get("direct_radiance_is_beauty", False))
+        harmonize_delta_on_observed = bool(policy.get("harmonize_delta_on_observed", False))
+
+        # Compose full physical radiance L_phys and Differential RC delta from all 4 Stream A passes.
+        indirect_delta = None
+        mean_indirect_energy = 0.0
+        if decomposed:
+            indirect_delta = [0.0] * (pixels * 3)
+            for _, buf in decomposed:
+                for i, val in enumerate(buf):
+                    if math.isfinite(val):
+                        indirect_delta[i] += val
+            mean_indirect_energy = sum(abs(v) for v in indirect_delta) / max(1, len(indirect_delta))
+
         ext_candidate = _external_candidate(stream_c, width, height, tensors["direct_radiance"][1])
-        candidate = ext_candidate if ext_candidate is not None else direct
+        if ext_candidate is not None:
+            candidate = ext_candidate
+        elif indirect_delta is not None and not direct_is_beauty:
+            candidate = [
+                (direct[i] if math.isfinite(direct[i]) else 0.0) + indirect_delta[i]
+                for i in range(pixels * 3)
+            ]
+        else:
+            candidate = direct
 
         footage = floats("footage_rgb", 3)
         alpha = floats("footage_alpha", 1)
@@ -210,9 +250,11 @@ class InterimPosteriorModel:
         anisotropy = floats("anisotropy", 3)
         footage_bytes = bytes(tensors["footage_rgb"][1]) if footage is not None else None
 
-        policy = stream_c.get("policy") or {}
         threshold = policy.get("preserve_observed_min_precision")
         use_nyquist = bool(policy.get("use_metric_nyquist_gating", True))
+        # Differential Radiance Cascades Harmonize: apply decomposed bounce/volume/SSS delta onto
+        # real footage surfaces when `mode == "harmonize"` and decomposed passes are available.
+        diff_rc_harmonize = mode == "harmonize" and footage is not None and indirect_delta is not None
         # Prior precision tau controls Kalman crossover K = Lambda / (Lambda + tau).
         tau = 1.0
 
@@ -260,6 +302,7 @@ class InterimPosteriorModel:
                     and precision is not None
                     and prec >= threshold
                     and not sub_nyquist
+                    and not (diff_rc_harmonize and harmonize_delta_on_observed)
                 )
 
                 if preserved:
@@ -310,6 +353,13 @@ class InterimPosteriorModel:
                             (1.0 - k_eff) * candidate[at3 + ch] + k_eff * footage[at3 + ch]
                             for ch in range(3)
                         )
+                    if diff_rc_harmonize and k_eff > 0.0:
+                        # Add deterministic Differential Radiance Cascade bounce/volume/SSS delta
+                        # onto real footage surfaces weighted by footage coverage `k_eff`.
+                        fused = tuple(
+                            max(0.0, fused[ch] + k_eff * indirect_delta[at3 + ch])
+                            for ch in range(3)
+                        )
 
                 if temporal_alpha > 0.0:
                     # Only blend temporally on unobserved / low-precision residual weight so observed
@@ -356,6 +406,9 @@ class InterimPosteriorModel:
                 "preserved_pixels": observed,
                 "nyquist_gated_pixels": nyquist_gated_pixels,
                 "external_prior": ext_candidate is not None,
+                "stream_a_passes": stream_a_passes,
+                "differential_rc_harmonize": diff_rc_harmonize,
+                "mean_indirect_energy": round(mean_indirect_energy, 6),
             }
         }
         return outputs, rms, said

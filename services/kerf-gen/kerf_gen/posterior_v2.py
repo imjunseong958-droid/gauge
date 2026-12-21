@@ -171,10 +171,12 @@ class ReferenceModel:
 
 
 from .interim_posterior import InterimPosteriorModel
+from .kerf_bridge import KerfBridgePosterior
 
 MODELS = {
     ReferenceModel.NAME: ReferenceModel,
     InterimPosteriorModel.NAME: InterimPosteriorModel,
+    KerfBridgePosterior.NAME: KerfBridgePosterior,
 }
 
 

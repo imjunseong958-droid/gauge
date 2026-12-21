@@ -1,12 +1,13 @@
-//! First-party GEODE 0002 Physics Accelerator (`kerf-geode`).
+//! First-party GEODE 0003 Physics Accelerator (`kerf-geode`).
 //!
 //! Owns GEODE's entire vertical slice — code-generated schema & 8-kernel WGSL MLP shaders from
 //! `geode/spec.py`, Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 8 Adaptive Wilsonian
-//! RG hierarchy (`L <= 8`), Track 9 2-block SPD Saddle-Point operator, Track 10 WKB-aligned
-//! Metriplectic $(L, M, e_{\text{sgs}})$ SGS closure, Track 11 Anderson–Duffin anisotropic edge
-//! sheaf, Track 12 Galerkin Steiner V-cycle + FP64 coarsest Cholesky, Track 13 residual-free
-//! Head-1 SPD split + Stage-1 Level-0 momentum/DAT/GRU head, Track 15 RG fixed-point bounded
-//! perturbation & Tikhonov–Morozov coarsest regularization, and optional GPU VRAM execution —
+//! RG hierarchy (`L <= 8`), Track 9/20 2-block SPD Saddle-Point operator (FSI & RHD $P_1$/VEF),
+//! Track 10/19 WKB-aligned Metriplectic $(L, M, e_{\text{sgs}}, \beta_{\text{clump}})$ SGS
+//! closure, Track 11 Anderson–Duffin anisotropic edge sheaf, Track 12 Galerkin Steiner V-cycle +
+//! FP64 coarsest Cholesky, Track 13 residual-free Head-1 SPD split + Stage-1 Level-0 momentum/DAT/
+//! GRU head, Track 15 RG fixed-point bounded perturbation, Tracks 16/18/21/23 radiative VEF,
+//! curved SSS, native 1-DOF Grade-0 scalar V-cycle fast path, and multi-room acoustic diffusion —
 //! implementing [`kerf_sim::accel::PhysicsAccelerator`] while keeping `kerf-sim` 100% pure
 //! `ZeroModel`.
 
@@ -25,12 +26,13 @@ mod sheaf_rg;
 mod weights;
 
 pub use generated::{
-    GeodeConfig, GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_EDGE_OUT_CHANNELS,
-    GEODE_EDGE_SCALARS, GEODE_HYPER_LEN, GEODE_MLP_WGSL, GEODE_MODEL_FAMILY,
-    GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS,
-    GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE, GEODE_RG_GAIN_DELTA_MAX,
-    GEODE_RG_GAIN_SCALARS, GEODE_SCALE_DELTA_MAX, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS,
-    GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS, GPU_TENSOR_SLOT_COUNT,
+    GeodeConfig, GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_EDGE_ACOUSTIC_FLUX,
+    GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_RADIATIVE_ANISO, GEODE_EDGE_SCALARS, GEODE_HYPER_LEN,
+    GEODE_MLP_WGSL, GEODE_MODEL_FAMILY, GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION,
+    GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE,
+    GEODE_RG_GAIN_DELTA_MAX, GEODE_RG_GAIN_SCALARS, GEODE_SCALE_DELTA_MAX, GEODE_SGS_CLUMPING_MAX,
+    GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS, GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS,
+    GPU_TENSOR_SLOT_COUNT,
 };
 #[cfg(feature = "gpu")]
 pub use gpu::GEODE_GPU_MIN_NODES;
@@ -49,7 +51,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Built-in trained GEODE 0002 Nano `.kmdl` capsule (3,070 FP16 parameters, 11.5 KB) compiled
+/// Built-in trained GEODE 0003 Nano `.kmdl` capsule (3,111 FP16 parameters, 11.6 KB) compiled
 /// directly into `kerf-geode`.
 ///
 /// Activated automatically by [`init_default_physics_accelerator`] whenever no external capsule
@@ -57,7 +59,7 @@ use std::sync::Arc;
 /// `~/.kerf/models/`, unless explicitly disabled (`KERF_GEODE_KMDL=off` / `0`).
 pub const EMBEDDED_GEODE_NANO_KMDL: &[u8] = include_bytes!("../models/geode_nano.kmdl");
 
-/// Parse and SHA-256-verify the built-in GEODE 0002 Nano [`ModelCapsule`].
+/// Parse and SHA-256-verify the built-in GEODE 0003 Nano [`ModelCapsule`].
 pub fn embedded_nano_capsule() -> Result<ModelCapsule, String> {
     ModelCapsule::from_bytes(EMBEDDED_GEODE_NANO_KMDL).map_err(|e| e.to_string())
 }

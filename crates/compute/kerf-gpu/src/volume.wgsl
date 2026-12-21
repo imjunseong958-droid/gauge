@@ -42,6 +42,10 @@ struct VolumeUniforms {
     albedo: vec4<f32>,
     // flat_id_color.xyz, temp_background
     flat_id: vec4<f32>,
+    // fnx, fny, fnz, has_fluence (0/1)
+    dims_fluence: vec4<u32>,
+    // fluence_origin.xyz, fluence_voxel_size
+    fluence_origin_vox: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VolumeUniforms;
@@ -52,6 +56,7 @@ struct VolumeUniforms {
 @group(0) @binding(5) var<storage, read_write> out_rgba: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> out_depth: array<f32>;
 @group(0) @binding(7) var<storage, read_write> out_aov: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> fluence_grid: array<vec4<f32>>;
 
 const EMPTY_BLOCK: u32 = 0xffffffffu;
 const DEPTH_INF: f32 = 1e30;
@@ -183,6 +188,47 @@ fn is_temp_block_active(bx: u32, by: u32, bz: u32) -> bool {
     }
     let idx = bx + u.dims_temp.w * (by + u.blocks_temp.x * bz);
     return temp_index[idx] != EMPTY_BLOCK;
+}
+
+fn sample_fluence(pos: vec3<f32>) -> vec3<f32> {
+    if u.dims_fluence.w == 0u || u.dims_fluence.x == 0u || u.dims_fluence.y == 0u || u.dims_fluence.z == 0u {
+        return u.ambient_t0.xyz;
+    }
+    let inv_h = 1.0 / max(u.fluence_origin_vox.w, 1e-6);
+    let gx = (pos.x - u.fluence_origin_vox.x) * inv_h - 0.5;
+    let gy = (pos.y - u.fluence_origin_vox.y) * inv_h - 0.5;
+    let gz = (pos.z - u.fluence_origin_vox.z) * inv_h - 0.5;
+    let nx = i32(u.dims_fluence.x);
+    let ny = i32(u.dims_fluence.y);
+    let nz = i32(u.dims_fluence.z);
+    let x0 = clamp(i32(floor(gx)), 0, nx - 1);
+    let y0 = clamp(i32(floor(gy)), 0, ny - 1);
+    let z0 = clamp(i32(floor(gz)), 0, nz - 1);
+    let x1 = clamp(x0 + 1, 0, nx - 1);
+    let y1 = clamp(y0 + 1, 0, ny - 1);
+    let z1 = clamp(z0 + 1, 0, nz - 1);
+    let tx = clamp(gx - f32(x0), 0.0, 1.0);
+    let ty = clamp(gy - f32(y0), 0.0, 1.0);
+    let tz = clamp(gz - f32(z0), 0.0, 1.0);
+    let unx = u.dims_fluence.x;
+    let uny = u.dims_fluence.y;
+
+    let c000 = fluence_grid[(u32(z0) * uny + u32(y0)) * unx + u32(x0)].xyz;
+    let c100 = fluence_grid[(u32(z0) * uny + u32(y0)) * unx + u32(x1)].xyz;
+    let c010 = fluence_grid[(u32(z0) * uny + u32(y1)) * unx + u32(x0)].xyz;
+    let c110 = fluence_grid[(u32(z0) * uny + u32(y1)) * unx + u32(x1)].xyz;
+    let c001 = fluence_grid[(u32(z1) * uny + u32(y0)) * unx + u32(x0)].xyz;
+    let c101 = fluence_grid[(u32(z1) * uny + u32(y0)) * unx + u32(x1)].xyz;
+    let c011 = fluence_grid[(u32(z1) * uny + u32(y1)) * unx + u32(x0)].xyz;
+    let c111 = fluence_grid[(u32(z1) * uny + u32(y1)) * unx + u32(x1)].xyz;
+
+    let c00 = c000 + (c100 - c000) * tx;
+    let c10 = c010 + (c110 - c010) * tx;
+    let c01 = c001 + (c101 - c001) * tx;
+    let c11 = c011 + (c111 - c011) * tx;
+    let c0 = c00 + (c10 - c00) * ty;
+    let c1 = c01 + (c11 - c01) * ty;
+    return c0 + (c1 - c0) * tz;
 }
 
 fn intersect_aabb(ro: vec3<f32>, inv_d: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
@@ -441,7 +487,8 @@ fn raymarch_sparse_volume(@builtin(global_invocation_id) gid: vec3<u32>) {
                         if rho > 1e-5 {
                             sh = shadow_transmittance(pos, light_dir, inv_light, bmin, bmax, extinction);
                         }
-                        let li = u.key_color.xyz * (sh * phase) + u.ambient_t0.xyz;
+                        let indirect_in = sample_fluence(pos);
+                        let li = u.key_color.xyz * (sh * phase) + indirect_in;
                         rad += u.albedo.xyz * li * sw + emit * (transmittance * seg);
                     }
                     if shade_mode == 3u {

@@ -45,29 +45,38 @@ pub(super) fn trace_indirect_specular_and_transmission(
 
     let mut out = [0.0f32; 3];
 
-    // Glossy / mirror reflection lobe.
-    if metallic > 0.02 || rough < 0.75 || trans > 0.01 {
+    // Glossy / mirror reflection lobe: use RCPG GGX product integration over the 32 Split RC
+    // octahedral bins for rough/glossy lobes, smoothly blended with sharp mirror tracing when smooth.
+    if metallic > 0.02 || rough < 0.85 || trans > 0.01 {
         let refl_dir = normalize_or(sub3(in_dir, mul3(n, 2.0 * dot3(in_dir, n))), n);
-        let refl_rad = if rough < 0.65 || trans > 0.01 {
-            trace_specular_ray(
-                scene,
-                gi,
-                add3(p, mul3(n, 2e-4)),
-                refl_dir,
-                ignore_tri,
-                bounces_left - 1,
-            )
-        } else if let Some(gi_c) = gi {
-            gi_c.lookup_irradiance(p, refl_dir, &scene.light_env)
+        let glossy_rc = gi.map(|gi_c| gi_c.lookup_glossy_ggx(p, n, view, rough, &scene.light_env));
+        let mirror_weight = if trans > 0.01 {
+            (1.0 - rough).clamp(0.0, 1.0)
+        } else if rough < 0.45 {
+            ((0.45 - rough) / 0.27).clamp(0.0, 1.0)
         } else {
-            eval_sky_env(refl_dir, &scene.light_env)
+            0.0
         };
-        let sharpness = (1.0 - rough).clamp(0.0, 1.0);
-        let env_blend = if let Some(gi_c) = gi {
-            let diffuse_env = gi_c.lookup_irradiance(p, n, &scene.light_env);
-            [0, 1, 2].map(|c| refl_rad[c] * sharpness + diffuse_env[c] * (1.0 - sharpness))
+        let env_blend = if mirror_weight > 1e-4 || glossy_rc.is_none() {
+            let refl_rad = if rough < 0.65 || trans > 0.01 {
+                trace_specular_ray(
+                    scene,
+                    gi,
+                    add3(p, mul3(n, 2e-4)),
+                    refl_dir,
+                    ignore_tri,
+                    bounces_left - 1,
+                )
+            } else {
+                eval_sky_env(refl_dir, &scene.light_env)
+            };
+            if let Some(rc_g) = glossy_rc {
+                [0, 1, 2].map(|c| refl_rad[c] * mirror_weight + rc_g[c] * (1.0 - mirror_weight))
+            } else {
+                refl_rad
+            }
         } else {
-            refl_rad
+            glossy_rc.unwrap_or_else(|| eval_sky_env(refl_dir, &scene.light_env))
         };
         for c in 0..3 {
             out[c] += spec_weight[c] * env_blend[c];

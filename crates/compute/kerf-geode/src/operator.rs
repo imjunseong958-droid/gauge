@@ -8,6 +8,10 @@
 //! with exact FP64 free-node Cholesky direct solve at the coarsest level ($N_{\text{free}} d \le 96$)
 //! and Level-0 outer congruence $S_0 B_0 S_0$.
 
+mod scalar;
+
+pub(crate) use scalar::ScalarFastOperator;
+
 use crate::math::{cholesky_solve_f64_in_place, mat_d_mul_vec6};
 use crate::sheaf_graph::SheafGaugeMap;
 use crate::sheaf_rg::AmgLevel;
@@ -236,6 +240,7 @@ fn prolongate_into(v_coarse: &[[f32; 6]], lvl_coarse: &AmgLevel, out: &mut [[f32
 pub struct GeodeLinearOperator {
     pub(crate) weights: Arc<GeodeWeights>,
     pub(crate) caches: Vec<LevelOpCache>,
+    pub(crate) scalar_fast: Option<ScalarFastOperator>,
     pub(crate) gauge_map: Option<SheafGaugeMap>,
     pub(crate) rigid_pairs: Option<Vec<[u32; 2]>>,
     pub(crate) r6_inv_sqrt: Option<Vec<[f32; 36]>>,
@@ -689,18 +694,46 @@ impl GeodeLinearOperator {
 impl SpdOperator for GeodeLinearOperator {
     fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
         let expected = self.external_dof_count();
-        if r.len() != expected || z_out.len() != expected {
+        if r.len() != z_out.len() {
+            return Err(SimSolveError::InvalidInput(format!(
+                "GeodeLinearOperator slice length mismatch: r={}, z_out={}",
+                r.len(),
+                z_out.len()
+            )));
+        }
+        if expected == 0 && r.is_empty() {
+            return Ok(());
+        }
+        let lvl0 = &self.caches[0].level;
+        let n0 = lvl0.num_nodes;
+        if let Some(sf) = &self.scalar_fast {
+            let stride = if r.len() == n0 {
+                1
+            } else if r.len() == expected {
+                3
+            } else {
+                return Err(SimSolveError::InvalidInput(format!(
+                    "GeodeLinearOperator Grade-0 slice length mismatch: got {}, expected {n0} or {expected}",
+                    r.len()
+                )));
+            };
+            sf.apply_physical_strided(
+                &self.weights,
+                self.nullspace_zero_mean.as_deref(),
+                &lvl0.free_mask,
+                r,
+                z_out,
+                stride,
+            );
+            return Ok(());
+        }
+        if r.len() != expected {
             return Err(SimSolveError::InvalidInput(format!(
                 "GeodeLinearOperator slice length mismatch: got ({}, {}), expected {expected}",
                 r.len(),
                 z_out.len()
             )));
         }
-        if expected == 0 {
-            return Ok(());
-        }
-        let lvl0 = &self.caches[0].level;
-        let n0 = lvl0.num_nodes;
         if self.external_6dof {
             let ang_scale = self
                 .gauge_map
@@ -769,8 +802,8 @@ impl SpdOperator for GeodeLinearOperator {
     }
 }
 
-/// Track 9 Exact 2-Block SPD Schur-Complement Saddle-Point Preconditioner sharing ONE residual-free
-/// GEODE 0002 weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
+/// Track 9/20 Exact 2-Block SPD Schur-Complement Saddle-Point Preconditioner sharing ONE
+/// residual-free GEODE 0003 weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
 pub struct GeodeSaddlePointOperator {
     pub op_primal: GeodeLinearOperator,
     pub op_dual: GeodeLinearOperator,
@@ -802,6 +835,7 @@ impl SaddlePreconditioner for GeodeSaddlePointOperator {
         self.op_primal.apply_spd(r_u, z_u)?;
         if r_p.len() == self.dual_scalar_nodes
             && z_p.len() == self.dual_scalar_nodes
+            && self.op_dual.scalar_fast.is_none()
             && self.op_dual.external_dof_count() == self.dual_scalar_nodes * 3
         {
             let mut r_pad = vec![0.0f64; self.dual_scalar_nodes * 3];

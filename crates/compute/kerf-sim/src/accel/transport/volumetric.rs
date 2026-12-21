@@ -57,6 +57,18 @@ pub struct VolumetricRcDsaConfig {
     pub dsa_mode: DsaPrecondMode,
     /// Perform one final `ZeroModel` RC polish sweep on `max(J, 0)` guaranteeing strict $J \ge 0$.
     pub positivity_polish: bool,
+    /// Apply the Osborne–Sannikov Trilinear Fix (merge-then-interpolate across upper probe corners)
+    /// to suppress parallax ringing around bright optically thick sources.
+    #[serde(default = "default_true")]
+    pub bilinear_fix: bool,
+    /// Enable Track 16 Levermore $M_1$ Variable Eddington Factor directional diffusivity tensor
+    /// (`PhysicsCouplingKind::RadiativeAniso`) in the DSA operator.
+    #[serde(default = "default_true")]
+    pub use_vef_anisotropy: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for VolumetricRcDsaConfig {
@@ -75,6 +87,8 @@ impl Default for VolumetricRcDsaConfig {
             restart: 6,
             dsa_mode: DsaPrecondMode::default(),
             positivity_polish: true,
+            bilinear_fix: true,
+            use_vef_anisotropy: true,
         }
     }
 }
@@ -181,6 +195,44 @@ impl VolumetricRcDsaResult {
     }
 }
 
+/// Exact 3D angular-integrated discrete cell-centered moment-consistent diffusivity factor
+/// $\Phi_{\text{3D}}(\tau_h) = 3 \int_0^1 \mu^2 \Phi_{\text{1D}}(\tau_h/\mu)\,d\mu$
+/// where $\Phi_{\text{1D}}(\tau) = ((\tau/2)/\sinh(\tau/2))^2 \cosh(\tau/2)$, evaluated by
+/// 4-point Gauss–Legendre quadrature over $\mu \in (0, 1]$ to eliminate thick-cell RC-DSA stalling.
+#[inline]
+pub(crate) fn phi_cell_factor_3d(tau_h: f64) -> f64 {
+    const GL_MU: [f64; 4] = [
+        0.069_431_844_202_973_71,
+        0.330_009_478_207_571_87,
+        0.669_990_521_792_428_1,
+        0.930_568_155_797_026_3,
+    ];
+    const GL_W: [f64; 4] = [
+        0.173_927_422_568_726_93,
+        0.326_072_577_431_273_07,
+        0.326_072_577_431_273_07,
+        0.173_927_422_568_726_93,
+    ];
+    let t = tau_h.max(0.0);
+    if t <= 1e-4 {
+        return 1.0;
+    }
+    let mut sum = 0.0;
+    for (&mu, &w) in GL_MU.iter().zip(&GL_W) {
+        let x = 0.5 * t / mu;
+        let phi1d = if x <= 1e-4 {
+            1.0 + (x * x) / 6.0
+        } else if x >= 40.0 {
+            0.0
+        } else {
+            let r = x / x.sinh();
+            r * r * x.cosh()
+        };
+        sum += w * (mu * mu) * phi1d;
+    }
+    (3.0 * sum).clamp(1e-12, 1.2)
+}
+
 /// Solve 3D multi-scattering Volumetric Radiance Cascades + GEODE DSA directly over a sparse
 /// $8^3$-blocked [`SparseVolume`], resampling its active domain to a multiple-of-4 uniform grid.
 pub fn solve_volumetric_rc_dsa(
@@ -272,7 +324,30 @@ pub fn solve_volumetric_rc_dsa(
         }
     }
 
-    solve_volumetric_rc_dsa_grid(dims, origin, h, &sigma_t, &emission_rgb, cfg, accel)
+    solve_volumetric_rc_dsa_grid_clumped(
+        &VolumetricGridInput {
+            dims,
+            origin,
+            voxel_size: h,
+            sigma_t: &sigma_t,
+            emission_rgb: &emission_rgb,
+            clumping_beta: None,
+        },
+        cfg,
+        accel,
+    )
+}
+
+/// Borrowed 3D dense grid fields for [`solve_volumetric_rc_dsa_grid_clumped`].
+#[derive(Clone, Copy, Debug)]
+pub struct VolumetricGridInput<'a> {
+    pub dims: [usize; 3],
+    pub origin: [f32; 3],
+    pub voxel_size: f32,
+    pub sigma_t: &'a [f64],
+    pub emission_rgb: &'a [[f64; 3]],
+    /// Optional Track 19 per-cell non-exponential Gamma clumping $\beta_i \in [0, 2]$.
+    pub clumping_beta: Option<&'a [f32]>,
 }
 
 /// Core 3D Volumetric RC-DSA solver over a dense uniform grid (`dims` must each be multiples of 4).
@@ -285,11 +360,39 @@ pub fn solve_volumetric_rc_dsa_grid(
     cfg: &VolumetricRcDsaConfig,
     accel: Option<&Arc<dyn PhysicsAccelerator>>,
 ) -> VolumetricRcDsaResult {
+    solve_volumetric_rc_dsa_grid_clumped(
+        &VolumetricGridInput {
+            dims,
+            origin,
+            voxel_size,
+            sigma_t,
+            emission_rgb,
+            clumping_beta: None,
+        },
+        cfg,
+        accel,
+    )
+}
+
+/// Core 3D Volumetric RC-DSA solver with optional Track 19 per-cell non-exponential Gamma clumping
+/// parameter $\beta_i \in [0, 2]$ (from `GEODE 0003` Metriplectic SGS) where segment transmittance
+/// follows $T_\Gamma(\Delta\tau, \beta) = (1 + \beta\Delta\tau)^{-1/\beta}$.
+pub fn solve_volumetric_rc_dsa_grid_clumped(
+    input: &VolumetricGridInput<'_>,
+    cfg: &VolumetricRcDsaConfig,
+    accel: Option<&Arc<dyn PhysicsAccelerator>>,
+) -> VolumetricRcDsaResult {
+    let dims = input.dims;
+    let origin = input.origin;
+    let voxel_size = input.voxel_size;
+    let sigma_t = input.sigma_t;
+    let emission_rgb = input.emission_rgb;
     let [nx, ny, nz] = dims;
     let n = nx * ny * nz;
     if n == 0 || sigma_t.len() != n || emission_rgb.len() != n {
         return VolumetricRcDsaResult::empty();
     }
+    let clumping = input.clumping_beta.filter(|b| b.len() == n);
     let h = f64::from(voxel_size.max(1e-6));
     let cell_vol = h * h * h;
     let void_floor = 1.0 / ((nx.max(ny).max(nz) as f64) * h).max(1e-6);
@@ -324,6 +427,13 @@ pub fn solve_volumetric_rc_dsa_grid(
     };
 
     let max_reach = ((nx * nx + ny * ny + nz * nz) as f64).sqrt() + 2.0;
+    let shadow_field = Rc3dField {
+        dims,
+        h,
+        sigma_t,
+        clumping,
+        total_src: &[],
+    };
     let q_ext: Vec<[f64; 3]> = (0..n)
         .into_par_iter()
         .map(|id| {
@@ -339,7 +449,7 @@ pub fn solve_volumetric_rc_dsa_grid(
                     p0[1] + max_reach * l_dir[1],
                     p0[2] + max_reach * l_dir[2],
                 ];
-                let (_, trans, _) = trace_segment_3d_rgb(dims, h, sigma_t, &[], p0, p1, false);
+                let (_, trans, _) = trace_segment_3d_rgb(&shadow_field, p0, p1, false);
                 for c in 0..3 {
                     q[c] += sigma_t[id] * albedo[c] * key_iso[c] * trans;
                 }
@@ -358,7 +468,14 @@ pub fn solve_volumetric_rc_dsa_grid(
                 src[i][c] = st * albedo[c] * j_flat[c * n + i] + ext;
             }
         }
-        let j_rgb = rc3d_sweep_rgb(dims, h, sigma_t, &src, &dir_levels, env_cfg, inc_ext);
+        let field = Rc3dField {
+            dims,
+            h,
+            sigma_t,
+            clumping,
+            total_src: &src,
+        };
+        let j_rgb = rc3d_sweep_rgb(&field, &dir_levels, env_cfg, inc_ext, cfg.bilinear_fix);
         let mut out = vec![0.0; 3 * n];
         for i in 0..n {
             out[i] = j_rgb[i][0];
@@ -370,14 +487,74 @@ pub fn solve_volumetric_rc_dsa_grid(
 
     let j0 = sweep_rgb(&vec![0.0; 3 * n], true);
 
+    // Track 16: estimate Levermore M1 Variable Eddington Factor directional tensor axes from j0,
+    // bounded by the asymptotic Case/Milne streaming cap so optically thick diffusive interiors
+    // (varpi -> 1, tau_h >> 1) stay isotropic while voids/edges/beams get full VEF anisotropy.
+    let w_mean = (albedo[0] + albedo[1] + albedo[2]) / 3.0;
+    let vef_weights: Vec<[f64; 3]> = if cfg.use_vef_anisotropy {
+        let j_luma: Vec<f64> = (0..n)
+            .map(|i| (j0[i] + j0[n + i] + j0[2 * n + i]).max(0.0) / 3.0)
+            .collect();
+        (0..n)
+            .map(|id| {
+                let (ix, iy, iz) = (id % nx, (id / nx) % ny, id / (nx * ny));
+                let gx = (j_luma[(iz * ny + iy) * nx + (ix + 1).min(nx - 1)]
+                    - j_luma[(iz * ny + iy) * nx + ix.saturating_sub(1)])
+                    / (2.0 * h);
+                let gy = (j_luma[(iz * ny + (iy + 1).min(ny - 1)) * nx + ix]
+                    - j_luma[(iz * ny + iy.saturating_sub(1)) * nx + ix])
+                    / (2.0 * h);
+                let gz = (j_luma[((iz + 1).min(nz - 1) * ny + iy) * nx + ix]
+                    - j_luma[(iz.saturating_sub(1) * ny + iy) * nx + ix])
+                    / (2.0 * h);
+                let gnorm = (gx * gx + gy * gy + gz * gz).sqrt();
+                let st_eff = sigma_t[id].max(void_floor);
+                let stream_cap = (3.0 * (1.0 - w_mean).max(0.0))
+                    .sqrt()
+                    .max((-st_eff * h).exp())
+                    .clamp(0.0, 0.92);
+                let f_mag = (gnorm / (3.0 * st_eff * j_luma[id].max(1e-9))).clamp(0.0, stream_cap);
+                let chi = (3.0 + 4.0 * f_mag * f_mag)
+                    / (5.0 + 2.0 * (4.0 - 3.0 * f_mag * f_mag).max(0.0).sqrt());
+                let iso_w = 1.5 * (1.0 - chi);
+                let dir_w = 1.5 * (3.0 * chi - 1.0);
+                let f_hat = if gnorm > 1e-12 {
+                    [gx / gnorm, gy / gnorm, gz / gnorm]
+                } else {
+                    l_dir
+                };
+                [
+                    (iso_w + dir_w * f_hat[0] * f_hat[0]).clamp(0.25, 2.5),
+                    (iso_w + dir_w * f_hat[1] * f_hat[1]).clamp(0.25, 2.5),
+                    (iso_w + dir_w * f_hat[2] * f_hat[2]).clamp(0.25, 2.5),
+                ]
+            })
+            .collect()
+    } else {
+        vec![[1.0; 3]; n]
+    };
+
     let is_gray = (albedo[0] - albedo[1]).abs() < 1e-4 && (albedo[1] - albedo[2]).abs() < 1e-4;
     let build_ch_dsa = |w_ch: f64| -> (SparseSpdScalarSystem, ScalarSpdPreconditioner) {
         let sigma_a: Vec<f64> = sigma_t.iter().map(|&st| st * (1.0 - w_ch)).collect();
-        let diff: Vec<f64> = sigma_t
-            .iter()
-            .map(|&st| 1.0 / (3.0 * (st * (1.0 - g_aniso * w_ch)).max(void_floor)))
+        let diff_axes: Vec<[f64; 3]> = (0..n)
+            .map(|i| {
+                let st_tr = (sigma_t[i] * (1.0 - g_aniso * w_ch)).max(void_floor);
+                // Exact 3D angular-integrated Phi_3D(tau_h) eliminates thick-cell DSA stalling.
+                let phi = phi_cell_factor_3d(st_tr * h);
+                let d0 = phi / (3.0 * st_tr);
+                let vw = vef_weights[i];
+                [d0 * vw[0], d0 * vw[1], d0 * vw[2]]
+            })
             .collect();
-        let sys = SparseSpdScalarSystem::build_grid_reaction_diffusion_3d(dims, h, &sigma_a, &diff);
+        let kind = if cfg.use_vef_anisotropy {
+            super::PhysicsCouplingKind::RadiativeAniso
+        } else {
+            super::PhysicsCouplingKind::ScalarFlux
+        };
+        let sys = SparseSpdScalarSystem::build_grid_anisotropic_reaction_diffusion_3d(
+            dims, h, &sigma_a, &diff_axes, 0.5, kind,
+        );
         let pre = ScalarSpdPreconditioner::build(&sys, Some(dims), accel);
         (sys, pre)
     };
@@ -478,364 +655,10 @@ pub fn solve_volumetric_rc_dsa_grid(
     }
 }
 
-#[derive(Clone, Copy)]
-struct Rc3dEnv {
-    sky: [f64; 3],
-    ground: [f64; 3],
-}
-
-fn build_rc3d_direction_levels() -> [Vec<[f64; 3]>; 3] {
-    fn emit_quad(u0: f64, v0: f64, span: f64, depth: usize, s: [f64; 3], out: &mut Vec<[f64; 3]>) {
-        if depth == 0 {
-            let cos_t = u0 + 0.5 * span;
-            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-            let phi = (v0 + 0.5 * span) * (0.5 * std::f64::consts::PI);
-            out.push([
-                s[0] * sin_t * phi.cos(),
-                s[1] * cos_t,
-                s[2] * sin_t * phi.sin(),
-            ]);
-        } else {
-            let hs = 0.5 * span;
-            emit_quad(u0, v0, hs, depth - 1, s, out);
-            emit_quad(u0 + hs, v0, hs, depth - 1, s, out);
-            emit_quad(u0, v0 + hs, hs, depth - 1, s, out);
-            emit_quad(u0 + hs, v0 + hs, hs, depth - 1, s, out);
-        }
-    }
-    let build = |level: usize| {
-        let mut dirs = Vec::with_capacity(8 << (2 * level));
-        for oct in 0..8usize {
-            let s = [
-                if (oct & 1) != 0 { 1.0 } else { -1.0 },
-                if (oct & 2) != 0 { 1.0 } else { -1.0 },
-                if (oct & 4) != 0 { 1.0 } else { -1.0 },
-            ];
-            emit_quad(0.0, 0.0, 1.0, level, s, &mut dirs);
-        }
-        dirs
-    };
-    [build(0), build(1), build(2)]
-}
-
-#[inline]
-fn trace_segment_3d_rgb(
-    dims: [usize; 3],
-    h: f64,
-    sigma_t: &[f64],
-    total_src: &[[f64; 3]],
-    p0: [f64; 3],
-    p1: [f64; 3],
-    accum_rgb: bool,
-) -> ([f64; 3], f64, bool) {
-    let [nx, ny, nz] = dims;
-    let v = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-    let seg = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if seg <= 1e-12 {
-        return ([0.0; 3], 1.0, false);
-    }
-    let d = [v[0] / seg, v[1] / seg, v[2] / seg];
-    let lim = [nx as f64, ny as f64, nz as f64];
-
-    let mut t_enter = 0.0;
-    let mut t_exit = seg;
-    let mut exited = false;
-    for a in 0..3 {
-        if d[a].abs() < 1e-14 {
-            if p0[a] < 0.0 || p0[a] > lim[a] {
-                return ([0.0; 3], 1.0, true);
-            }
-            continue;
-        }
-        let inv = 1.0 / d[a];
-        let (t0, t1) = (-p0[a] * inv, (lim[a] - p0[a]) * inv);
-        let (tmin, tmax) = if t0 < t1 { (t0, t1) } else { (t1, t0) };
-        if tmin > t_enter {
-            t_enter = tmin;
-        }
-        if tmax < t_exit {
-            t_exit = tmax;
-            exited = true;
-        }
-        if t_enter > t_exit {
-            return ([0.0; 3], 1.0, true);
-        }
-    }
-    if t_exit <= t_enter + 1e-12 {
-        return ([0.0; 3], 1.0, exited);
-    }
-
-    let s0 = t_enter + (1e-9_f64).min(0.25 * (t_exit - t_enter));
-    let mut ix = ((p0[0] + d[0] * s0).floor() as isize).clamp(0, nx as isize - 1);
-    let mut iy = ((p0[1] + d[1] * s0).floor() as isize).clamp(0, ny as isize - 1);
-    let mut iz = ((p0[2] + d[2] * s0).floor() as isize).clamp(0, nz as isize - 1);
-    let (sx, sy, sz): (isize, isize, isize) = (
-        if d[0] > 0.0 { 1 } else { -1 },
-        if d[1] > 0.0 { 1 } else { -1 },
-        if d[2] > 0.0 { 1 } else { -1 },
-    );
-    let (tdx, tdy, tdz) = (
-        if d[0].abs() > 1e-14 {
-            1.0 / d[0].abs()
-        } else {
-            f64::INFINITY
-        },
-        if d[1].abs() > 1e-14 {
-            1.0 / d[1].abs()
-        } else {
-            f64::INFINITY
-        },
-        if d[2].abs() > 1e-14 {
-            1.0 / d[2].abs()
-        } else {
-            f64::INFINITY
-        },
-    );
-    let mut tmx = if d[0].abs() > 1e-14 {
-        ((if d[0] > 0.0 { ix + 1 } else { ix }) as f64 - p0[0]) / d[0]
-    } else {
-        f64::INFINITY
-    };
-    let mut tmy = if d[1].abs() > 1e-14 {
-        ((if d[1] > 0.0 { iy + 1 } else { iy }) as f64 - p0[1]) / d[1]
-    } else {
-        f64::INFINITY
-    };
-    let mut tmz = if d[2].abs() > 1e-14 {
-        ((if d[2] > 0.0 { iz + 1 } else { iz }) as f64 - p0[2]) / d[2]
-    } else {
-        f64::INFINITY
-    };
-
-    let mut t_cur = t_enter;
-    let mut l_acc = [0.0f64; 3];
-    let mut b_acc = 1.0;
-
-    while t_cur < t_exit - 1e-12 {
-        let t_next = tmx.min(tmy).min(tmz).min(t_exit);
-        let ds_world = (t_next - t_cur).max(0.0) * h;
-        if ds_world > 0.0 {
-            let cid = ((iz as usize) * ny + (iy as usize)) * nx + (ix as usize);
-            let st = sigma_t[cid];
-            let dtau = st * ds_world;
-            let (coeff, bs) = if dtau > 1e-5 {
-                let b = (-dtau).exp();
-                ((1.0 - b) / st, b)
-            } else {
-                let b = (1.0 - dtau + 0.5 * dtau * dtau).max(0.0);
-                (ds_world * (1.0 - 0.5 * dtau), b)
-            };
-            if accum_rgb {
-                let src = total_src[cid];
-                let f = b_acc * coeff;
-                l_acc[0] += f * src[0];
-                l_acc[1] += f * src[1];
-                l_acc[2] += f * src[2];
-            }
-            b_acc *= bs;
-            if b_acc < 1e-12 {
-                return (l_acc, 0.0, false);
-            }
-        }
-        t_cur = t_next;
-        if tmx <= tmy && tmx <= tmz {
-            ix += sx;
-            tmx += tdx;
-        } else if tmy <= tmz {
-            iy += sy;
-            tmy += tdy;
-        } else {
-            iz += sz;
-            tmz += tdz;
-        }
-        if ix < 0 || ix >= nx as isize || iy < 0 || iy >= ny as isize || iz < 0 || iz >= nz as isize
-        {
-            return (l_acc, b_acc, true);
-        }
-    }
-    (l_acc, b_acc, exited)
-}
-
-fn rc3d_sweep_rgb(
-    dims: [usize; 3],
-    h: f64,
-    sigma_t: &[f64],
-    total_src: &[[f64; 3]],
-    dir_levels: &[Vec<[f64; 3]>; 3],
-    env_cfg: Rc3dEnv,
-    include_env: bool,
-) -> Vec<[f64; 3]> {
-    let [nx, ny, nz] = dims;
-    let t_starts = [0.0, 1.5, 6.0];
-    let max_reach = ((nx * nx + ny * ny + nz * nz) as f64).sqrt() + 2.0;
-
-    let mut upper_l: Vec<[f64; 3]> = Vec::new();
-    let mut upper_b: Vec<f64> = Vec::new();
-    let mut upper_dims = [0usize; 3];
-    let mut upper_a = 0usize;
-    let mut upper_sp = 0.0;
-    let mut upper_t = 0.0;
-
-    let env_for = |d: [f64; 3]| -> [f64; 3] {
-        if !include_env {
-            [0.0; 3]
-        } else if d[1] >= 0.0 {
-            env_cfg.sky
-        } else {
-            env_cfg.ground
-        }
-    };
-
-    for c in (0..3usize).rev() {
-        let sp = (1usize << c) as f64;
-        let pd = [nx >> c, ny >> c, nz >> c];
-        let np = pd[0] * pd[1] * pd[2];
-        let a_n = dir_levels[c].len();
-        let t0 = t_starts[c];
-        let mut cur_l = vec![[0.0; 3]; np * a_n];
-        let mut cur_b = vec![0.0; np * a_n];
-
-        if c == 2 {
-            let dirs = &dir_levels[2];
-            cur_l
-                .par_chunks_mut(a_n)
-                .zip(cur_b.par_chunks_mut(a_n))
-                .enumerate()
-                .for_each(|(pid, (l_row, b_row))| {
-                    let orig = [
-                        ((pid % pd[0]) as f64 + 0.5) * sp,
-                        (((pid / pd[0]) % pd[1]) as f64 + 0.5) * sp,
-                        ((pid / (pd[0] * pd[1])) as f64 + 0.5) * sp,
-                    ];
-                    for a in 0..a_n {
-                        let d = dirs[a];
-                        let p0 = [
-                            orig[0] + t0 * d[0],
-                            orig[1] + t0 * d[1],
-                            orig[2] + t0 * d[2],
-                        ];
-                        let p1 = [
-                            orig[0] + max_reach * d[0],
-                            orig[1] + max_reach * d[1],
-                            orig[2] + max_reach * d[2],
-                        ];
-                        let (mut l_seg, b_seg, exited) =
-                            trace_segment_3d_rgb(dims, h, sigma_t, total_src, p0, p1, true);
-                        if exited && b_seg > 0.0 {
-                            let env = env_for(d);
-                            for ch in 0..3 {
-                                l_seg[ch] += b_seg * env[ch];
-                            }
-                        }
-                        l_row[a] = l_seg;
-                        b_row[a] = b_seg;
-                    }
-                });
-        } else {
-            let child_dirs = &dir_levels[c + 1];
-            cur_l
-                .par_chunks_mut(a_n)
-                .zip(cur_b.par_chunks_mut(a_n))
-                .enumerate()
-                .for_each(|(pid, (l_row, b_row))| {
-                    let orig = [
-                        ((pid % pd[0]) as f64 + 0.5) * sp,
-                        (((pid / pd[0]) % pd[1]) as f64 + 0.5) * sp,
-                        ((pid / (pd[0] * pd[1])) as f64 + 0.5) * sp,
-                    ];
-                    let (ux_f, uy_f, uz_f) = (
-                        orig[0] / upper_sp - 0.5,
-                        orig[1] / upper_sp - 0.5,
-                        orig[2] / upper_sp - 0.5,
-                    );
-                    let ux0 = (ux_f.floor() as isize).clamp(0, upper_dims[0] as isize - 1);
-                    let uy0 = (uy_f.floor() as isize).clamp(0, upper_dims[1] as isize - 1);
-                    let uz0 = (uz_f.floor() as isize).clamp(0, upper_dims[2] as isize - 1);
-                    let ux1 = (ux0 + 1).clamp(0, upper_dims[0] as isize - 1);
-                    let uy1 = (uy0 + 1).clamp(0, upper_dims[1] as isize - 1);
-                    let uz1 = (uz0 + 1).clamp(0, upper_dims[2] as isize - 1);
-                    let fx = (ux_f - ux0 as f64).clamp(0.0, 1.0);
-                    let fy = (uy_f - uy0 as f64).clamp(0.0, 1.0);
-                    let fz = (uz_f - uz0 as f64).clamp(0.0, 1.0);
-                    let xs = [(ux0 as usize, 1.0 - fx), (ux1 as usize, fx)];
-                    let ys = [(uy0 as usize, 1.0 - fy), (uy1 as usize, fy)];
-                    let zs = [(uz0 as usize, 1.0 - fz), (uz1 as usize, fz)];
-
-                    for a in 0..a_n {
-                        let mut l_avg = [0.0; 3];
-                        let mut b_avg = 0.0;
-                        for k in 0..4usize {
-                            let ca = a * 4 + k;
-                            let d = child_dirs[ca];
-                            let p0 = [
-                                orig[0] + t0 * d[0],
-                                orig[1] + t0 * d[1],
-                                orig[2] + t0 * d[2],
-                            ];
-                            let p1 = [
-                                orig[0] + upper_t * d[0],
-                                orig[1] + upper_t * d[1],
-                                orig[2] + upper_t * d[2],
-                            ];
-                            let (l_seg, b_seg, exited) =
-                                trace_segment_3d_rgb(dims, h, sigma_t, total_src, p0, p1, true);
-                            let (l_far, b_far) = if exited {
-                                (env_for(d), 0.0)
-                            } else {
-                                let mut lf = [0.0; 3];
-                                let mut bf = 0.0;
-                                for &(iz_u, wz) in &zs {
-                                    for &(iy_u, wy) in &ys {
-                                        for &(ix_u, wx) in &xs {
-                                            let w = wx * wy * wz;
-                                            let uid = ((iz_u * upper_dims[1] + iy_u)
-                                                * upper_dims[0]
-                                                + ix_u)
-                                                * upper_a
-                                                + ca;
-                                            lf[0] += w * upper_l[uid][0];
-                                            lf[1] += w * upper_l[uid][1];
-                                            lf[2] += w * upper_l[uid][2];
-                                            bf += w * upper_b[uid];
-                                        }
-                                    }
-                                }
-                                (lf, bf)
-                            };
-                            for ch in 0..3 {
-                                l_avg[ch] += 0.25 * (l_seg[ch] + b_seg * l_far[ch]);
-                            }
-                            b_avg += 0.25 * b_seg * b_far;
-                        }
-                        l_row[a] = l_avg;
-                        b_row[a] = b_avg;
-                    }
-                });
-        }
-        upper_l = cur_l;
-        upper_b = cur_b;
-        upper_dims = pd;
-        upper_a = a_n;
-        upper_sp = sp;
-        upper_t = t0;
-    }
-
-    let n = nx * ny * nz;
-    let a0 = dir_levels[0].len();
-    let inv_a0 = 1.0 / (a0 as f64);
-    (0..n)
-        .map(|pid| {
-            let mut s = [0.0; 3];
-            for a in 0..a0 {
-                let v = upper_l[pid * a0 + a];
-                s[0] += v[0];
-                s[1] += v[1];
-                s[2] += v[2];
-            }
-            [s[0] * inv_a0, s[1] * inv_a0, s[2] * inv_a0]
-        })
-        .collect()
-}
+mod sweep;
+use sweep::{
+    build_rc3d_direction_levels, rc3d_sweep_rgb, trace_segment_3d_rgb, Rc3dEnv, Rc3dField,
+};
 
 #[inline]
 fn normalize3_f64(a: [f64; 3]) -> [f64; 3] {
@@ -880,7 +703,7 @@ mod tests {
         );
         assert!(
             res.sweeps <= 10,
-            "expected fast DSA convergence, got {}",
+            "expected fast Phi-DSA convergence, got {}",
             res.sweeps
         );
         for (i, &j) in res.fluence_rgb.iter().enumerate() {
@@ -889,5 +712,102 @@ mod tests {
             assert!((j[2] - 0.5).abs() < 1e-4, "voxel {i} B={}", j[2]);
             assert!(res.radiative_heat_source[i].abs() < 1e-5);
         }
+
+        // Track 19: Non-exponential Gamma clumping ALSO preserves exact white-furnace conservation!
+        let beta = vec![0.8f32; n];
+        let res_c = solve_volumetric_rc_dsa_grid_clumped(
+            &VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: 0.125,
+                sigma_t: &sigma_t,
+                emission_rgb: &emission,
+                clumping_beta: Some(&beta),
+            },
+            &cfg,
+            Some(&zero),
+        );
+        for (i, &j) in res_c.fluence_rgb.iter().enumerate() {
+            assert!((j[0] - 1.0).abs() < 1e-4, "clumped voxel {i} R={}", j[0]);
+            assert!((j[1] - 0.75).abs() < 1e-4, "clumped voxel {i} G={}", j[1]);
+        }
+    }
+
+    #[test]
+    fn phi_cell_dsa_converges_fast_in_thick_cell_limit_and_clumping_obeys_jensen() {
+        let dims = [8, 8, 8];
+        let n = 8 * 8 * 8;
+        // Optically thick per-cell regime: tau_h = 80 * 0.5 = 40 >> 1!
+        let sigma_t = vec![80.0; n];
+        let mut emission = vec![[0.0; 3]; n];
+        emission[(4 * 8 + 4) * 8 + 4] = [10.0, 10.0, 10.0];
+        let cfg = VolumetricRcDsaConfig {
+            smoke_albedo: [0.99, 0.99, 0.99],
+            phase_g: 0.0,
+            light_radiance: [0.0; 3],
+            sky_ambient: [0.0; 3],
+            ground_ambient: [0.0; 3],
+            tol: 1e-5,
+            max_sweeps: 12,
+            ..Default::default()
+        };
+        let zero: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
+        let res = solve_volumetric_rc_dsa_grid(
+            dims,
+            [0.0; 3],
+            0.5,
+            &sigma_t,
+            &emission,
+            &cfg,
+            Some(&zero),
+        );
+        assert!(
+            res.sweeps <= 6 && res.rel_res < 1e-4,
+            "thick-cell Phi-DSA should converge rapidly: sweeps={}, rel_res={:.3e}",
+            res.sweeps,
+            res.rel_res
+        );
+
+        // Jensen's inequality: clumped cloud transmits more directional sunlight than Beer-Lambert.
+        let cfg_sun = VolumetricRcDsaConfig {
+            smoke_albedo: [0.7, 0.7, 0.7],
+            light_radiance: [10.0, 10.0, 10.0],
+            sky_ambient: [0.0; 3],
+            ground_ambient: [0.0; 3],
+            ..Default::default()
+        };
+        let sigma_cloud = vec![6.0; n];
+        let zero_em = vec![[0.0; 3]; n];
+        let r_beer = solve_volumetric_rc_dsa_grid_clumped(
+            &VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: 0.25,
+                sigma_t: &sigma_cloud,
+                emission_rgb: &zero_em,
+                clumping_beta: None,
+            },
+            &cfg_sun,
+            Some(&zero),
+        );
+        let beta = vec![1.2f32; n];
+        let r_clump = solve_volumetric_rc_dsa_grid_clumped(
+            &VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: 0.25,
+                sigma_t: &sigma_cloud,
+                emission_rgb: &zero_em,
+                clumping_beta: Some(&beta),
+            },
+            &cfg_sun,
+            Some(&zero),
+        );
+        let sum_beer: f64 = r_beer.fluence_rgb.iter().map(|v| f64::from(v[0])).sum();
+        let sum_clump: f64 = r_clump.fluence_rgb.iter().map(|v| f64::from(v[0])).sum();
+        assert!(
+            sum_clump > sum_beer * 1.05,
+            "clumped cloud should transmit more light (Jensen): clump={sum_clump:.4} vs beer={sum_beer:.4}"
+        );
     }
 }

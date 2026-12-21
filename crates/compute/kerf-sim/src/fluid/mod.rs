@@ -22,6 +22,7 @@ mod advect;
 mod brick_precond;
 mod mgpcg;
 mod multiphase;
+mod rhd;
 mod sgs;
 
 pub use advect::{apply_subgrid_closure_mac_velocities, AdvectionScheme};

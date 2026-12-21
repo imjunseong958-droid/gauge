@@ -56,6 +56,7 @@ impl Kernels {
                 storage_rw(5),
                 storage_rw(6),
                 storage_rw(7),
+                storage_ro(8),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -89,6 +90,17 @@ pub struct SparseVolumeView<'a> {
     pub background: f32,
     pub block_index: &'a [u32],
     pub blocks_flat: &'a [f32],
+}
+
+/// Optional solved 3D multi-scattering RC-DSA fluence field $J(\mathbf{x})$ uploaded to the GPU
+/// volume raymarcher to replace flat unshadowed ambient fill.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseFluenceView<'a> {
+    pub dims: [u32; 3],
+    pub origin: [f32; 3],
+    pub voxel_size: f32,
+    /// Per-voxel linear RGB mean intensity `[r, g, b]` in `z * ny * nx + y * nx + x` order.
+    pub fluence_rgb: &'a [[f32; 3]],
 }
 
 /// Output shading pass mode for [`Gpu::raymarch_sparse_volume`].
@@ -131,7 +143,7 @@ pub struct VolumeRaymarchParams {
     pub blackbody_scale: f32,
 }
 
-/// GPU uniform layout matching `struct VolumeUniforms` in `volume.wgsl` (19 × 16 = 304 bytes).
+/// GPU uniform layout matching `struct VolumeUniforms` in `volume.wgsl` (21 × 16 = 336 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct VolumeUniforms {
@@ -154,6 +166,8 @@ struct VolumeUniforms {
     ambient_t0: [f32; 4],
     albedo: [f32; 4],
     flat_id: [f32; 4],
+    dims_fluence: [u32; 4],
+    fluence_origin_vox: [f32; 4],
 }
 
 type VolumeRaymarchOutput = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
@@ -180,7 +194,20 @@ impl Gpu {
         density: SparseVolumeView<'_>,
         temperature: Option<SparseVolumeView<'_>>,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
-        let (rgba, depth, _) = self.raymarch_sparse_volume_inner(params, density, temperature)?;
+        self.raymarch_sparse_volume_with_fluence(params, density, temperature, None)
+    }
+
+    /// Raymarch a sparse $8^3$ density (+ optional temperature + optional RC-DSA multi-scattering
+    /// fluence grid) on the GPU.
+    pub fn raymarch_sparse_volume_with_fluence(
+        &self,
+        params: &VolumeRaymarchParams,
+        density: SparseVolumeView<'_>,
+        temperature: Option<SparseVolumeView<'_>>,
+        fluence: Option<DenseFluenceView<'_>>,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        let (rgba, depth, _) =
+            self.raymarch_sparse_volume_inner(params, density, temperature, fluence)?;
         Some((rgba, depth))
     }
 
@@ -193,9 +220,22 @@ impl Gpu {
         density: SparseVolumeView<'_>,
         temperature: Option<SparseVolumeView<'_>>,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.raymarch_sparse_volume_acescg_aov_with_fluence(params, density, temperature, None)
+    }
+
+    /// Raymarch a sparse $8^3$ volume on the GPU in Academy ACEScg 7-channel EXR AOV mode with
+    /// an optional RC-DSA multi-scattering fluence field $J(\mathbf{x})$.
+    pub fn raymarch_sparse_volume_acescg_aov_with_fluence(
+        &self,
+        params: &VolumeRaymarchParams,
+        density: SparseVolumeView<'_>,
+        temperature: Option<SparseVolumeView<'_>>,
+        fluence: Option<DenseFluenceView<'_>>,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
         let mut p = *params;
         p.shade_mode = VolumeShadeMode::AcesCgExr;
-        let (rgba, _, aov) = self.raymarch_sparse_volume_inner(&p, density, temperature)?;
+        let (rgba, _, aov) =
+            self.raymarch_sparse_volume_inner(&p, density, temperature, fluence)?;
         Some((rgba, aov?))
     }
 
@@ -204,6 +244,7 @@ impl Gpu {
         params: &VolumeRaymarchParams,
         density: SparseVolumeView<'_>,
         temperature: Option<SparseVolumeView<'_>>,
+        fluence: Option<DenseFluenceView<'_>>,
     ) -> Option<VolumeRaymarchOutput> {
         if self.failed.load(Ordering::Relaxed) || params.width == 0 || params.height == 0 {
             return None;
@@ -258,6 +299,32 @@ impl Gpu {
                 )
             };
 
+        let (has_fluence, fl_dims, fl_orig, fl_vox, fl_rgba): (
+            u32,
+            [u32; 3],
+            [f32; 3],
+            f32,
+            Vec<[f32; 4]>,
+        ) = if let Some(fl) = fluence
+            && !fl.fluence_rgb.is_empty()
+            && fl.dims[0] > 0
+            && fl.dims[1] > 0
+            && fl.dims[2] > 0
+            && fl.fluence_rgb.len()
+                == (fl.dims[0] as usize)
+                    .saturating_mul(fl.dims[1] as usize)
+                    .saturating_mul(fl.dims[2] as usize)
+        {
+            let packed = fl
+                .fluence_rgb
+                .iter()
+                .map(|c| [c[0], c[1], c[2], 0.0])
+                .collect();
+            (1u32, fl.dims, fl.origin, fl.voxel_size, packed)
+        } else {
+            (0u32, [1, 1, 1], [0.0; 3], 1.0, vec![[0.0; 4]])
+        };
+
         let limits = self.device.limits();
         let max_buf = limits
             .max_storage_buffer_binding_size
@@ -270,6 +337,7 @@ impl Gpu {
         check_slice_bytes(rho_blk.len(), 4)?;
         check_slice_bytes(temp_idx.len(), 4)?;
         check_slice_bytes(temp_blk.len(), 4)?;
+        check_slice_bytes(fl_rgba.len(), 16)?;
         if rgba_bytes > max_buf || depth_bytes > max_buf || aov_bytes > max_buf {
             return None;
         }
@@ -369,6 +437,8 @@ impl Gpu {
                 params.flat_id[2],
                 temperature.map_or(0.0, |t| t.background),
             ],
+            dims_fluence: [fl_dims[0], fl_dims[1], fl_dims[2], has_fluence],
+            fluence_origin_vox: [fl_orig[0], fl_orig[1], fl_orig[2], fl_vox],
         };
 
         let (staging_rgba, staging_depth, staging_aov, submission) = {
@@ -409,6 +479,13 @@ impl Gpu {
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("kerf-volume-temp-blk"),
                     contents: bytemuck::cast_slice(temp_blk),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let fluence_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kerf-volume-fluence"),
+                    contents: bytemuck::cast_slice(&fl_rgba),
                     usage: wgpu::BufferUsages::STORAGE,
                 });
             let out_rgba_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -485,6 +562,10 @@ impl Gpu {
                     wgpu::BindGroupEntry {
                         binding: 7,
                         resource: out_aov_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: fluence_buf.as_entire_binding(),
                     },
                 ],
             });

@@ -6,16 +6,21 @@
 //! installed by `kerf_engine::init_unified_backends()`) with exact $r^\top z > 0$ SPD guarding and
 //! deterministic Jacobi fallback.
 
+mod acoustics;
 mod sss;
 mod volumetric;
 
+pub use acoustics::{
+    solve_multiroom_acoustic_diffusion, AcousticDiffusionConfig, AcousticDiffusionResult,
+    AcousticRoomGrid,
+};
 pub use sss::{
     solve_mesh_sss, solve_radiative_adjoint_ift, solve_tet_sss, MeshSssConfig, MeshSssResult,
     RadiativeAdjointResult,
 };
 pub use volumetric::{
-    solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_grid, DsaPrecondMode, VolumetricRcDsaConfig,
-    VolumetricRcDsaResult,
+    solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped,
+    DsaPrecondMode, VolumetricGridInput, VolumetricRcDsaConfig, VolumetricRcDsaResult,
 };
 
 use super::{
@@ -25,8 +30,11 @@ use super::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Direct Grade-0 preconditioner node threshold before switching to 2-level coarse-brick V-cycle.
-const DIRECT_GRAPH_MAX_NODES: usize = 4096;
+/// Direct Grade-0 preconditioner node threshold for structured 3D grids before switching to
+/// 2-level coarse-brick V-cycle. Unstructured meshes (e.g. Mesh/Tet SSS with `grid_dims == None`)
+/// dispatch directly into GEODE's $O(N)$ Track 8 Adaptive RG hierarchy up to `UNSTRUCTURED_MAX_NODES`.
+const DIRECT_GRAPH_MAX_NODES: usize = 16_384;
+const UNSTRUCTURED_MAX_NODES: usize = 131_072;
 
 /// Symmetric positive-definite sparse scalar system in undirected edge + diagonal form:
 /// $(A x)_i = d_i x_i - \sum_{(i,j)} w_{ij} x_j$ with $d_i = m_i + e_i + \sum_{j \sim i} w_{ij}$.
@@ -39,6 +47,10 @@ pub struct SparseSpdScalarSystem {
     /// Undirected edges `(u, v, conductance_w, rest_len, unit_dir)` with `u < v` and `w > 0`.
     pub edges: Vec<(u32, u32, f64, f32, [f32; 3])>,
     pub node_pos: Vec<[f32; 3]>,
+    /// Canonical GEODE 0003 edge coupling kind (`ScalarFlux`, `RadiativeAniso`, or `AcousticFlux`).
+    pub coupling_kind: PhysicsCouplingKind,
+    /// Optional per-edge isotropy ratio $\rho_{\perp/\parallel} \in [0, 1]$ for anisotropic VEF edges.
+    pub edge_iso_ratio: Option<Vec<f32>>,
 }
 
 impl SparseSpdScalarSystem {
@@ -59,17 +71,16 @@ impl SparseSpdScalarSystem {
         let mut edges: Vec<PhysicsEdge> = self
             .edges
             .iter()
-            .filter(|e| e.2 > 0.0 && e.2.is_finite())
-            .map(|&(u, v, w, len, dir)| {
-                PhysicsEdge::new(
-                    [u, v],
-                    w as f32,
-                    len,
-                    dir,
-                    0.0,
-                    PhysicsCouplingKind::ScalarFlux,
-                    1.0,
-                )
+            .enumerate()
+            .filter(|(_, e)| e.2 > 0.0 && e.2.is_finite())
+            .map(|(ei, &(u, v, w, len, dir))| {
+                let iso = self
+                    .edge_iso_ratio
+                    .as_ref()
+                    .and_then(|v| v.get(ei).copied())
+                    .unwrap_or(1.0)
+                    .clamp(0.05, 1.0);
+                PhysicsEdge::new([u, v], w as f32, len, dir, 0.0, self.coupling_kind, iso)
             })
             .collect();
         edges.sort_by_key(|e| (e.src, e.dst));
@@ -124,16 +135,40 @@ impl SparseSpdScalarSystem {
         sigma_a: &[f64],
         diff: &[f64],
     ) -> Self {
+        let diff_axes: Vec<[f64; 3]> = diff.iter().map(|&d| [d, d, d]).collect();
+        Self::build_grid_anisotropic_reaction_diffusion_3d(
+            dims,
+            h,
+            sigma_a,
+            &diff_axes,
+            0.5,
+            PhysicsCouplingKind::ScalarFlux,
+        )
+    }
+
+    /// Build 3D anisotropic finite-volume reaction-diffusion SPD operator with directional face
+    /// diffusivities `diff_axes[cell] = [D_x, D_y, D_z]` (e.g. Track 16 Variable Eddington Factor
+    /// radiative DSA or Track 23 multi-room acoustic energy diffusion across walls & apertures).
+    pub fn build_grid_anisotropic_reaction_diffusion_3d(
+        dims: [usize; 3],
+        h: f64,
+        sigma_a: &[f64],
+        diff_axes: &[[f64; 3]],
+        boundary_alpha: f64,
+        coupling_kind: PhysicsCouplingKind,
+    ) -> Self {
         let [nx, ny, nz] = dims;
         let n = nx * ny * nz;
         let cell_vol = h * h * h;
-        let alpha_3d = 0.5;
+        let alpha_3d = boundary_alpha.max(0.0);
         let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
 
         let mut diag = vec![0.0; n];
         let mut mass = vec![0.0; n];
         let mut ext = vec![0.0; n];
         let mut edges = Vec::with_capacity(n * 3);
+        let mut edge_iso = Vec::with_capacity(n * 3);
+        let mut has_aniso = false;
         let mut node_pos = Vec::with_capacity(n);
 
         for k in 0..nz {
@@ -153,7 +188,7 @@ impl SparseSpdScalarSystem {
         }
 
         let bnd_cond = |d_val: f64| -> f64 {
-            if d_val <= 1e-18 {
+            if d_val <= 1e-18 || alpha_3d <= 1e-18 {
                 0.0
             } else {
                 alpha_3d * h * h / (1.0 + alpha_3d * h / (2.0 * d_val))
@@ -169,9 +204,10 @@ impl SparseSpdScalarSystem {
             for j in 0..ny {
                 for i in 0..nx {
                     let u = idx(i, j, k);
-                    let d0 = diff[u].max(0.0);
+                    let du = diff_axes[u];
                     let coords = [i, j, k];
                     for (axis, &(step, dir)) in axes.iter().enumerate() {
+                        let d0 = du[axis].max(0.0);
                         if coords[axis] == 0 {
                             let g = bnd_cond(d0);
                             ext[u] += g;
@@ -179,10 +215,25 @@ impl SparseSpdScalarSystem {
                         }
                         if coords[axis] + 1 < dims[axis] {
                             let v = idx(i + step[0], j + step[1], k + step[2]);
-                            let d1 = diff[v].max(0.0);
+                            let dv = diff_axes[v];
+                            let d1 = dv[axis].max(0.0);
                             if d0 + d1 > 1e-18 {
                                 let w = (2.0 * d0 * d1 / (d0 + d1)) * h;
                                 edges.push((u as u32, v as u32, w, h as f32, dir));
+                                let d_mean = 0.5 * (d0 + d1);
+                                let d_min_ax = (0.5 * (du[0] + dv[0]))
+                                    .min(0.5 * (du[1] + dv[1]))
+                                    .min(0.5 * (du[2] + dv[2]))
+                                    .max(0.0);
+                                let iso = if d_mean > 1e-18 {
+                                    (d_min_ax / d_mean).clamp(0.05, 1.0) as f32
+                                } else {
+                                    1.0
+                                };
+                                if iso < 0.99 {
+                                    has_aniso = true;
+                                }
+                                edge_iso.push(iso);
                                 diag[u] += w;
                                 diag[v] += w;
                             }
@@ -202,6 +253,8 @@ impl SparseSpdScalarSystem {
             ext,
             edges,
             node_pos,
+            coupling_kind,
+            edge_iso_ratio: has_aniso.then_some(edge_iso),
         }
     }
 }
@@ -220,8 +273,8 @@ enum ScalarPrecondBackend {
 }
 
 /// Guarded SPD scalar preconditioner bridging `ZeroModel` Jacobi and [`PhysicsAccelerator`]
-/// (direct Grade-0 operator for $N \le 4096$, 2-level symmetric multiplicative coarse-brick
-/// V-cycle for larger 3D grids).
+/// (Track 21 native 1-DOF Grade-0 Adaptive-RG operator for all unstructured meshes and 3D grids
+/// up to `DIRECT_GRAPH_MAX_NODES`, and 2-level coarse-brick V-cycle for ultra-large 3D grids).
 pub struct ScalarSpdPreconditioner {
     inv_diag: Vec<f64>,
     backend: ScalarPrecondBackend,
@@ -248,7 +301,13 @@ impl ScalarSpdPreconditioner {
             };
         }
 
-        if system.n <= DIRECT_GRAPH_MAX_NODES {
+        let direct_limit = if grid_dims.is_some() {
+            DIRECT_GRAPH_MAX_NODES
+        } else {
+            UNSTRUCTURED_MAX_NODES
+        };
+
+        if system.n <= direct_limit {
             let pg = system.to_physics_graph();
             if let Some(Ok(op)) = candidate.build_graph_preconditioner(&pg, &[], None) {
                 return Self {
@@ -302,6 +361,11 @@ impl ScalarSpdPreconditioner {
                 false
             }
             ScalarPrecondBackend::DirectOp(op) => {
+                // Track 21: native 1-DOF Grade-0 fast path (zero 3x padding allocation).
+                if apply_spd_guarded(op.as_ref(), r, z, None) {
+                    return true;
+                }
+                // Compatibility fallback for external 3-DOF lane-0 SpdOperators.
                 let mut r3 = vec![0.0f64; n * 3];
                 let mut z3 = vec![0.0f64; n * 3];
                 for i in 0..n {
@@ -337,7 +401,7 @@ impl ScalarSpdPreconditioner {
                 }
                 let mut az0 = vec![0.0; n];
                 system.apply(&z0, &mut az0);
-                let mut r_c3 = vec![0.0; n_coarse * 3];
+                let mut r_c = vec![0.0; *n_coarse];
                 for k in 0..nz {
                     let ck = k / b;
                     for j in 0..ny {
@@ -345,14 +409,24 @@ impl ScalarSpdPreconditioner {
                         for i in 0..nx {
                             let u = (k * ny + j) * nx + i;
                             let cu = (ck * by + cj) * bx + (i / b);
-                            r_c3[3 * cu] += r[u] - az0[u];
+                            r_c[cu] += r[u] - az0[u];
                         }
                     }
                 }
-                let mut z_c3 = vec![0.0; n_coarse * 3];
-                if !apply_spd_guarded(coarse_op.as_ref(), &r_c3, &mut z_c3, None) {
-                    self.apply_jacobi(r, z);
-                    return false;
+                let mut z_c = vec![0.0; *n_coarse];
+                if !apply_spd_guarded(coarse_op.as_ref(), &r_c, &mut z_c, None) {
+                    let mut r_c3 = vec![0.0; n_coarse * 3];
+                    let mut z_c3 = vec![0.0; n_coarse * 3];
+                    for i in 0..*n_coarse {
+                        r_c3[3 * i] = r_c[i];
+                    }
+                    if !apply_spd_guarded(coarse_op.as_ref(), &r_c3, &mut z_c3, None) {
+                        self.apply_jacobi(r, z);
+                        return false;
+                    }
+                    for i in 0..*n_coarse {
+                        z_c[i] = z_c3[3 * i];
+                    }
                 }
                 let mut p_f = vec![0.0; n];
                 for k in 0..nz {
@@ -362,7 +436,7 @@ impl ScalarSpdPreconditioner {
                         for i in 0..nx {
                             let u = (k * ny + j) * nx + i;
                             let cu = (ck * by + cj) * bx + (i / b);
-                            p_f[u] = z_c3[3 * cu];
+                            p_f[u] = z_c[cu];
                         }
                     }
                 }
@@ -469,6 +543,8 @@ fn coarsen_brick_3d(
             ext: c_ext,
             edges: c_edges,
             node_pos: c_pos,
+            coupling_kind: fine.coupling_kind,
+            edge_iso_ratio: None,
         },
         [bx, by, bz],
     )

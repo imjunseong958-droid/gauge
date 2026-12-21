@@ -99,7 +99,58 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         let rho_view = vol_view(density);
         let temp_view = temperature.map(vol_view);
 
-        let (rgba, aov) = gpu.raymarch_sparse_volume_acescg_aov(&params, rho_view, temp_view)?;
+        let multi_field = cfg.multi_scatter.then(|| {
+            let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
+                extinction: cfg.extinction,
+                smoke_albedo: cfg.smoke_albedo,
+                phase_g: cfg.phase_g,
+                light_dir: norm3_f32(cfg.light_dir),
+                light_radiance: cfg.light_color_acescg,
+                sky_ambient: cfg.ambient_color_acescg,
+                ground_ambient: [
+                    cfg.ambient_color_acescg[0] * 0.35,
+                    cfg.ambient_color_acescg[1] * 0.35,
+                    cfg.ambient_color_acescg[2] * 0.35,
+                ],
+                max_grid_dim: cfg.multi_scatter_grid_dim.clamp(8, 32),
+                max_sweeps: cfg.multi_scatter_max_sweeps.clamp(2, 24),
+                ..kerf_sim::accel::VolumetricRcDsaConfig::default()
+            };
+            let emit_cb = temperature.map(|tg| {
+                let thresh = cfg.emission_threshold_kelvin;
+                let scale = cfg.emission_scale;
+                move |wp: [f32; 3]| {
+                    kerf_world::volume::blackbody_emission_acescg(
+                        tg.sample_world(wp),
+                        thresh,
+                        scale,
+                    )
+                }
+            });
+            kerf_sim::accel::solve_volumetric_rc_dsa(
+                density,
+                emit_cb
+                    .as_ref()
+                    .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
+                &dsa_cfg,
+                None,
+            )
+        });
+        let fluence_view = multi_field
+            .as_ref()
+            .map(|mf| kerf_gpu::volume::DenseFluenceView {
+                dims: [mf.dims[0] as u32, mf.dims[1] as u32, mf.dims[2] as u32],
+                origin: mf.origin,
+                voxel_size: mf.voxel_size,
+                fluence_rgb: &mf.fluence_rgb,
+            });
+
+        let (rgba, aov) = gpu.raymarch_sparse_volume_acescg_aov_with_fluence(
+            &params,
+            rho_view,
+            temp_view,
+            fluence_view,
+        )?;
         let mut r_ch = Vec::with_capacity(npix);
         let mut g_ch = Vec::with_capacity(npix);
         let mut b_ch = Vec::with_capacity(npix);

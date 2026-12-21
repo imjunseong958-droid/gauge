@@ -224,7 +224,7 @@ class InterimPosteriorTest(unittest.TestCase):
         for tensor_name in ("indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance"):
             self.assertIn(tensor_name, interim["optional"])
 
-    def test_optional_stream_a_radiative_transport_tensors_accepted(self):
+    def test_optional_stream_a_radiative_transport_tensors_actively_composed(self):
         w, h = 4, 4
         pixels = w * h
         direct = [0.4, 0.35, 0.3] * pixels
@@ -236,9 +236,47 @@ class InterimPosteriorTest(unittest.TestCase):
             )
         model = posterior_v2.MODELS["kerf-interim"]()
         state = model.new_state()
-        outputs, rms, _ = model.step(state, _stream_c(), "cut", (w, h), tensors)
+        outputs, rms, said = model.step(state, _stream_c(), "cut", (w, h), tensors)
         self.assertIsNone(rms)
         self.assertEqual(outputs[0]["name"], "hdr_linear_rgb")
+        self.assertEqual(
+            said["interim"]["stream_a_passes"],
+            ["indirect_diffuse", "indirect_specular", "volume_radiance", "sss_radiance"],
+        )
+        rgb = kpb2.unpack("f16", outputs[0]["data"])
+        # Expected L_phys = direct (0.4, 0.35, 0.3) + 4 * (0.05, 0.04, 0.03) = (0.6, 0.51, 0.42).
+        self.assertAlmostEqual(rgb[0], 0.6, delta=0.01)
+        self.assertAlmostEqual(rgb[1], 0.51, delta=0.01)
+        self.assertAlmostEqual(rgb[2], 0.42, delta=0.01)
+
+    def test_differential_radiance_cascades_harmonize_adds_indirect_delta_to_footage(self):
+        w, h = 4, 4
+        pixels = w * h
+        direct = [0.1, 0.1, 0.1] * pixels
+        footage = [0.4, 0.4, 0.4] * pixels
+        alpha = [1.0] * pixels
+        precision = [9.0] * pixels  # K = 9 / (9 + 1) = 0.9, below lock threshold 100
+        anisotropy = [1.0, 0.0, 1.0] * pixels
+        tensors = _pack_frame_tensors(w, h, direct, footage, alpha, precision, anisotropy)
+        # Warm bounce + fire volume delta from an inserted CG object onto real plate
+        tensors["indirect_diffuse"] = (
+            {"name": "indirect_diffuse", "dtype": "f16", "shape": [1, h, w, 3]},
+            kpb2.pack("f16", [0.3, 0.05, 0.0] * pixels),
+        )
+        tensors["volume_radiance"] = (
+            {"name": "volume_radiance", "dtype": "f16", "shape": [1, h, w, 3]},
+            kpb2.pack("f16", [0.1, 0.05, 0.0] * pixels),
+        )
+        model = posterior_v2.MODELS["kerf-interim"]()
+        state = model.new_state()
+        outputs, _, said = model.step(
+            state, _stream_c(mode="harmonize", threshold=100.0), "cut", (w, h), tensors
+        )
+        self.assertTrue(said["interim"]["differential_rc_harmonize"])
+        rgb = kpb2.unpack("f16", outputs[0]["data"])
+        # Red channel gains strong warm bounce + volume delta over neutral grey footage (0.4).
+        self.assertGreater(rgb[0], 0.72)
+        self.assertGreater(rgb[0] - rgb[2], 0.30)
 
 
 if __name__ == "__main__":

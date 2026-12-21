@@ -332,9 +332,8 @@ pub fn render_sparse_volume_exr(
     temperature: Option<&SparseVolume>,
     cfg: &VolumeRenderConfig,
 ) -> (ExrImage, VolumeRenderStats) {
-    if !cfg.multi_scatter
-        && let Some(rendered) = crate::backend::aov_render_backend()
-            .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
+    if let Some(rendered) = crate::backend::aov_render_backend()
+        .and_then(|backend| backend.render_sparse_volume_exr(density, temperature, cfg))
     {
         return rendered;
     }

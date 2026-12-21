@@ -117,7 +117,9 @@ impl SplitRadianceCascades3D {
                 })
                 .collect();
 
-            // Level 1: 32 directions per mid probe, each splitting into 4 level-2 rays over [t1, t2].
+            // Level 1: 32 directions per mid probe, each splitting into 4 level-2 rays over [t1, t2]
+            // using the Osborne–Sannikov Trilinear Fix (trace to each upper corner endpoint and
+            // merge BEFORE trilinear blending to eliminate parallax ringing and light leaking).
             let dirs1 = &dir_levels[1];
             let l1_data: Vec<(Vec<[f32; 3]>, Vec<f32>)> = list1
                 .par_iter()
@@ -132,19 +134,23 @@ impl SplitRadianceCascades3D {
                         for sub in 0..4usize {
                             let ca = a * 4 + sub;
                             let d = dirs2[ca];
-                            let (r_seg, hit) =
-                                trace_gi_segment(&trace_ctx, orig, d, (t1, t2), false);
-                            let (r_far, v_far) = if hit {
-                                ([0.0; 3], 0.0)
-                            } else {
-                                sample_coarse_dir(&l2_data, &stencil2, ca, || {
-                                    eval_sky_env(d, &scene.light_env)
-                                })
-                            };
+                            let p0 = add3(orig, mul3(d, t1));
+                            let (r_sub, v_sub) = merge_trilinear_fix(
+                                &trace_ctx,
+                                MergeRay {
+                                    p0,
+                                    d,
+                                    t_upper: t2,
+                                    fallback_len: t2 - t1,
+                                    dir_idx: ca,
+                                },
+                                &stencil2,
+                                &l2_data,
+                            );
                             for c in 0..3 {
-                                r_acc[c] += 0.25 * (r_seg[c] + if hit { 0.0 } else { r_far[c] });
+                                r_acc[c] += 0.25 * r_sub[c];
                             }
-                            v_acc += 0.25 * if hit { 0.0 } else { v_far };
+                            v_acc += 0.25 * v_sub;
                         }
                         rad[a] = r_acc;
                         vis[a] = v_acc;
@@ -153,8 +159,8 @@ impl SplitRadianceCascades3D {
                 })
                 .collect();
 
-            // Level 0: store all 32 merged directions per active normal-sided probe (each traced
-            // over [0.02 * cell0, t1] and merged with trilinear level-1 radiance!).
+            // Level 0: store all 32 merged directions per active normal-sided probe using the
+            // Osborne–Sannikov Trilinear Fix across the enclosing level-1 corners.
             let l0_rows: Vec<(ProbeKey, Vec<[f32; 3]>)> = list0
                 .par_iter()
                 .map(|&k| {
@@ -163,16 +169,20 @@ impl SplitRadianceCascades3D {
                     let mut rad = vec![[0.0f32; 3]; dirs1.len()];
                     let t_min = (0.02 * cell0).max(1e-4);
                     for (ca, &d) in dirs1.iter().enumerate() {
-                        let (r_seg, hit) =
-                            trace_gi_segment(&trace_ctx, orig, d, (t_min, t1), false);
-                        if hit {
-                            rad[ca] = r_seg;
-                        } else {
-                            let (r_far, _) = sample_coarse_dir(&l1_data, &stencil1, ca, || {
-                                eval_sky_env(d, &scene.light_env)
-                            });
-                            rad[ca] = r_far;
-                        }
+                        let p0 = add3(orig, mul3(d, t_min));
+                        let (r_merged, _) = merge_trilinear_fix(
+                            &trace_ctx,
+                            MergeRay {
+                                p0,
+                                d,
+                                t_upper: t1,
+                                fallback_len: t1 - t_min,
+                                dir_idx: ca,
+                            },
+                            &stencil1,
+                            &l1_data,
+                        );
+                        rad[ca] = r_merged;
                     }
                     (k, rad)
                 })
@@ -193,11 +203,40 @@ impl SplitRadianceCascades3D {
     pub fn sample_irradiance(&self, p: [f64; 3], n: [f64; 3], env: &DirectLightEnv) -> [f32; 3] {
         sample_irradiance_from_map(&self.level0, &self.dirs_l1, self.cell0, p, n, env)
     }
+
+    /// Radiance Cascades Path Guiding (RCPG): integrate the variance-filtered GGX microfacet lobe
+    /// directly against all 32 equal-area octahedral radiance bins stored per level-0 probe,
+    /// normalized for exact white-furnace conservation ($L \equiv 1 \implies E_{\text{ggx}} \equiv 1$).
+    pub fn sample_glossy_ggx(
+        &self,
+        p: [f64; 3],
+        n: [f64; 3],
+        view: [f64; 3],
+        roughness: f32,
+        env: &DirectLightEnv,
+    ) -> [f32; 3] {
+        let v = normalize_or(view, n);
+        let r = roughness.clamp(0.04, 1.0);
+        sample_level0_weighted(&self.level0, self.cell0, p, n, env, |rad_bins| {
+            integrate_ggx_lobe(rad_bins, &self.dirs_l1, n, v, r)
+        })
+    }
 }
 
 impl GiIrradianceLookup for SplitRadianceCascades3D {
     fn lookup_irradiance(&self, p: [f64; 3], n: [f64; 3], env: &DirectLightEnv) -> [f32; 3] {
         self.sample_irradiance(p, n, env)
+    }
+
+    fn lookup_glossy_ggx(
+        &self,
+        p: [f64; 3],
+        n: [f64; 3],
+        view: [f64; 3],
+        roughness: f32,
+        env: &DirectLightEnv,
+    ) -> [f32; 3] {
+        self.sample_glossy_ggx(p, n, view, roughness, env)
     }
 }
 
@@ -208,6 +247,19 @@ fn sample_irradiance_from_map(
     p: [f64; 3],
     n: [f64; 3],
     env: &DirectLightEnv,
+) -> [f32; 3] {
+    sample_level0_weighted(level0, cell0, p, n, env, |rad_bins| {
+        integrate_cosine_hemisphere(rad_bins, dirs, n)
+    })
+}
+
+fn sample_level0_weighted<F: Fn(&[[f32; 3]]) -> [f32; 3]>(
+    level0: &HashMap<ProbeKey, Vec<[f32; 3]>>,
+    cell0: f64,
+    p: [f64; 3],
+    n: [f64; 3],
+    env: &DirectLightEnv,
+    eval_probe: F,
 ) -> [f32; 3] {
     if level0.is_empty() {
         let up = (0.5 * n[1] + 0.5).clamp(0.0, 1.0) as f32;
@@ -242,7 +294,7 @@ fn sample_irradiance_from_map(
                 if let Some(rad_bins) = level0.get(&k) {
                     let w = wx * wy * wz;
                     if w > 1e-6 {
-                        let e = integrate_cosine_hemisphere(rad_bins, dirs, n);
+                        let e = eval_probe(rad_bins);
                         irrad_sum[0] += w * e[0];
                         irrad_sum[1] += w * e[1];
                         irrad_sum[2] += w * e[2];
@@ -279,6 +331,54 @@ fn integrate_cosine_hemisphere(rad_bins: &[[f32; 3]], dirs: &[[f64; 3]], n: [f64
         [sum[0] * inv, sum[1] * inv, sum[2] * inv]
     } else {
         [0.0; 3]
+    }
+}
+
+/// Variance-filtered GGX microfacet product integration over the 32 equal-area octahedral bins.
+///
+/// The bin angular footprint floor ($\alpha_{\text{bin}} = 0.22$) prevents sub-bin aliasing on
+/// low-roughness surfaces while normalization $\sum_i \hat{w}_i = 1$ enforces exact white-furnace
+/// energy conservation across every roughness and viewing angle.
+#[inline]
+fn integrate_ggx_lobe(
+    rad_bins: &[[f32; 3]],
+    dirs: &[[f64; 3]],
+    n: [f64; 3],
+    view: [f64; 3],
+    roughness: f32,
+) -> [f32; 3] {
+    const ALPHA_BIN_FLOOR: f32 = 0.22;
+    let alpha = roughness * roughness;
+    let alpha_eff = (alpha * alpha + ALPHA_BIN_FLOOR * ALPHA_BIN_FLOOR)
+        .sqrt()
+        .min(1.0);
+    let a2 = alpha_eff * alpha_eff;
+
+    let mut sum = [0.0f32; 3];
+    let mut w_sum = 0.0f32;
+    for (r, &d) in rad_bins.iter().zip(dirs) {
+        let nl = dot3(n, d) as f32;
+        if nl <= 1e-5 {
+            continue;
+        }
+        let h = normalize_or(add3(view, d), n);
+        let nh = (dot3(n, h) as f32).max(0.0);
+        let denom = nh * nh * (a2 - 1.0) + 1.0;
+        let d_ggx = a2 / (denom * denom).max(1e-7);
+        let g1_l = (2.0 * nl) / (nl + (a2 + (1.0 - a2) * nl * nl).sqrt()).max(1e-5);
+        let w = d_ggx * g1_l * nl;
+        if w > 0.0 {
+            sum[0] += w * r[0];
+            sum[1] += w * r[1];
+            sum[2] += w * r[2];
+            w_sum += w;
+        }
+    }
+    if w_sum > 1e-7 {
+        let inv = 1.0 / w_sum;
+        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+    } else {
+        integrate_cosine_hemisphere(rad_bins, dirs, n)
     }
 }
 
@@ -429,12 +529,19 @@ fn build_coarse_probe_set(
     (list, map)
 }
 
+#[derive(Clone, Copy)]
+struct StencilCorner {
+    idx: Option<usize>,
+    center: [f64; 3],
+    weight: f32,
+}
+
 fn trilinear_probe_stencil(
     p: [f64; 3],
     cell: f64,
     side: u8,
     keys: &HashMap<ProbeKey, usize>,
-) -> [(Option<usize>, f32); 8] {
+) -> [StencilCorner; 8] {
     let fx = p[0] / cell - 0.5;
     let fy = p[1] / cell - 0.5;
     let fz = p[2] / cell - 0.5;
@@ -444,7 +551,11 @@ fn trilinear_probe_stencil(
     let tx = (fx - f64::from(bx)).clamp(0.0, 1.0) as f32;
     let ty = (fy - f64::from(by)).clamp(0.0, 1.0) as f32;
     let tz = (fz - f64::from(bz)).clamp(0.0, 1.0) as f32;
-    let mut out = [(None, 0.0f32); 8];
+    let mut out = [StencilCorner {
+        idx: None,
+        center: [0.0; 3],
+        weight: 0.0,
+    }; 8];
     let mut slot = 0;
     for dz in 0..=1 {
         let wz = if dz == 0 { 1.0 - tz } else { tz };
@@ -458,7 +569,11 @@ fn trilinear_probe_stencil(
                     iz: bz + dz,
                     side,
                 };
-                out[slot] = (keys.get(&k).copied(), wx * wy * wz);
+                out[slot] = StencilCorner {
+                    idx: keys.get(&k).copied(),
+                    center: probe_center(k, cell),
+                    weight: wx * wy * wz,
+                };
                 slot += 1;
             }
         }
@@ -466,32 +581,69 @@ fn trilinear_probe_stencil(
     out
 }
 
-fn sample_coarse_dir<F: FnOnce() -> [f32; 3]>(
-    coarse: &[(Vec<[f32; 3]>, Vec<f32>)],
-    stencil: &[(Option<usize>, f32); 8],
+#[derive(Clone, Copy)]
+struct MergeRay {
+    p0: [f64; 3],
+    d: [f64; 3],
+    t_upper: f64,
+    fallback_len: f64,
     dir_idx: usize,
-    fallback: F,
+}
+
+/// Osborne–Sannikov Trilinear Fix merge: for each active upper corner in `stencil`, trace the
+/// near segment directly from `ray.p0` to that corner's far ray start `corner.center + t_upper * d`
+/// and composite with that corner's coarse radiance BEFORE trilinear averaging.
+fn merge_trilinear_fix(
+    ctx: &GiTraceCtx<'_>,
+    ray: MergeRay,
+    stencil: &[StencilCorner; 8],
+    coarse: &[(Vec<[f32; 3]>, Vec<f32>)],
 ) -> ([f32; 3], f32) {
-    let mut r = [0.0f32; 3];
-    let mut v = 0.0f32;
+    let MergeRay {
+        p0,
+        d,
+        t_upper,
+        fallback_len,
+        dir_idx,
+    } = ray;
+    let mut r_sum = [0.0f32; 3];
+    let mut v_sum = 0.0f32;
     let mut w_sum = 0.0f32;
-    for &(idx_opt, w) in stencil {
-        if let Some(idx) = idx_opt
-            && w > 1e-6
-        {
-            let cr = coarse[idx].0[dir_idx];
-            r[0] += w * cr[0];
-            r[1] += w * cr[1];
-            r[2] += w * cr[2];
-            v += w * coarse[idx].1[dir_idx];
-            w_sum += w;
+    for corner in stencil {
+        if corner.weight <= 1e-6 {
+            continue;
         }
+        let p1 = add3(corner.center, mul3(d, t_upper));
+        let seg = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let seg_len = dot3(seg, seg).sqrt();
+        let (seg_dir, len) = if seg_len > 1e-6 {
+            (mul3(seg, 1.0 / seg_len), seg_len)
+        } else {
+            (d, fallback_len.max(1e-4))
+        };
+        let (r_seg, hit) = trace_gi_segment(ctx, p0, seg_dir, (1e-4, len), false);
+        let (r_c, v_c) = if hit {
+            (r_seg, 0.0)
+        } else if let Some(idx) = corner.idx {
+            (coarse[idx].0[dir_idx], coarse[idx].1[dir_idx])
+        } else {
+            (eval_sky_env(seg_dir, &ctx.scene.light_env), 1.0)
+        };
+        r_sum[0] += corner.weight * r_c[0];
+        r_sum[1] += corner.weight * r_c[1];
+        r_sum[2] += corner.weight * r_c[2];
+        v_sum += corner.weight * v_c;
+        w_sum += corner.weight;
     }
     if w_sum > 1e-6 {
         let inv = 1.0 / w_sum;
-        ([r[0] * inv, r[1] * inv, r[2] * inv], v * inv)
+        (
+            [r_sum[0] * inv, r_sum[1] * inv, r_sum[2] * inv],
+            v_sum * inv,
+        )
     } else {
-        (fallback(), 1.0)
+        let (r_seg, hit) = trace_gi_segment(ctx, p0, d, (1e-4, fallback_len.max(2e-4)), true);
+        (r_seg, if hit { 0.0 } else { 1.0 })
     }
 }
 
@@ -559,4 +711,101 @@ fn build_nested_octa_dirs() -> [Vec<[f64; 3]>; 3] {
         dirs
     };
     [build(0), build(1), build(2)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_geom::bvh::TriangleBvh;
+
+    #[test]
+    fn rcpg_ggx_lobe_preserves_white_furnace_and_directional_gloss() {
+        let dirs = build_nested_octa_dirs()[1].clone();
+        let white = vec![[1.0f32, 0.8, 0.5]; dirs.len()];
+        let n = [0.0, 1.0, 0.0];
+        for rough in [0.12f32, 0.35, 0.65, 0.95] {
+            for view in [
+                [0.0, 1.0, 0.0],
+                normalize_or([0.7, 0.7, 0.0], n),
+                normalize_or([0.92, 0.25, 0.3], n),
+            ] {
+                let g = integrate_ggx_lobe(&white, &dirs, n, view, rough);
+                assert!((g[0] - 1.0).abs() < 1e-5, "white furnace R={}", g[0]);
+                assert!((g[1] - 0.8).abs() < 1e-5, "white furnace G={}", g[1]);
+                assert!((g[2] - 0.5).abs() < 1e-5, "white furnace B={}", g[2]);
+            }
+        }
+
+        // Directional glossy test: bright red wall in +X/+Y reflection direction, cool blue in -X/+Y.
+        let env_bins: Vec<[f32; 3]> = dirs
+            .iter()
+            .map(|&d| {
+                if d[0] > 0.35 && d[1] > 0.0 {
+                    [4.0, 0.2, 0.1]
+                } else {
+                    [0.1, 0.2, 1.0]
+                }
+            })
+            .collect();
+        // Viewing from -X/+Y -> mirror reflection points toward +X/+Y (bright red wall).
+        let view_toward_red = normalize_or([-0.7, 0.7, 0.0], n);
+        let diff = integrate_cosine_hemisphere(&env_bins, &dirs, n);
+        let gloss_sharp = integrate_ggx_lobe(&env_bins, &dirs, n, view_toward_red, 0.22);
+        let gloss_rough = integrate_ggx_lobe(&env_bins, &dirs, n, view_toward_red, 0.90);
+        assert!(
+            gloss_sharp[0] > diff[0] * 1.4 && gloss_sharp[0] > gloss_rough[0] * 1.25,
+            "RCPG GGX should focus strongly on the specular lobe: sharp={:?} rough={:?} diff={:?}",
+            gloss_sharp,
+            gloss_rough,
+            diff
+        );
+    }
+
+    #[test]
+    fn split_rc_trilinear_fix_preserves_uniform_sky_and_captures_color_bleed() {
+        let positions = vec![
+            [1.0, 0.0, -2.0],
+            [1.0, 0.0, 2.0],
+            [1.0, 2.0, 2.0],
+            [1.0, 2.0, -2.0],
+        ];
+        let tris = vec![[0u32, 1, 2], [0, 2, 3]];
+        let bvh = TriangleBvh::build(&positions, &tris);
+        let tri_normals = vec![[-1.0, 0.0, 0.0]; 2];
+        let mut red_wall = SurfaceMaterial::from_albedo([0.95, 0.08, 0.05]);
+        red_wall.roughness = 0.85;
+        let tri_materials = vec![red_wall; 2];
+
+        let scene = GiSceneRef {
+            bvh: &bvh,
+            tri_normals: &tri_normals,
+            tri_materials: &tri_materials,
+            ground_y: 0.0,
+            light_env: DirectLightEnv {
+                light_dir: normalize_or([-0.8, 0.5, 0.1], [0.0, 1.0, 0.0]),
+                light_radiance: [8.0, 8.0, 8.0],
+                sky_ambient: [0.3, 0.35, 0.45],
+                ground_ambient: [0.1, 0.1, 0.1],
+            },
+            enable_shadows: true,
+        };
+        let hits = vec![([0.3, 0.02, 0.0], [0.0, 1.0, 0.0])];
+        let rc = SplitRadianceCascades3D::build(&scene, &hits, 0.35, 1);
+        let irr = rc.sample_irradiance([0.3, 0.02, 0.0], [0.0, 1.0, 0.0], &scene.light_env);
+        let gloss = rc.sample_glossy_ggx(
+            [0.3, 0.02, 0.0],
+            [0.0, 1.0, 0.0],
+            normalize_or([-0.7, 0.7, 0.0], [0.0, 1.0, 0.0]),
+            0.35,
+            &scene.light_env,
+        );
+        assert!(
+            irr[0] > irr[2] * 1.5,
+            "red wall should bleed warm diffuse GI onto nearby floor: {irr:?}"
+        );
+        assert!(
+            gloss[0] > gloss[2] * 2.0,
+            "RCPG glossy reflection toward red wall should be strongly red: {gloss:?}"
+        );
+    }
 }

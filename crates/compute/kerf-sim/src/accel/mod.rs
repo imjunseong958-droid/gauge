@@ -23,10 +23,12 @@ pub use lbfgs::{
 };
 pub use minres::{solve_preconditioned_minres, MinresConfig, MinresSolution};
 pub use transport::{
-    solve_fgmres_dsa, solve_mesh_sss, solve_radiative_adjoint_ift, solve_spd_scalar_pcg,
-    solve_tet_sss, solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_grid, DsaPrecondMode,
-    FgmresDsaResult, MeshSssConfig, MeshSssResult, RadiativeAdjointResult, ScalarPcgResult,
-    ScalarSpdPreconditioner, SparseSpdScalarSystem, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+    solve_fgmres_dsa, solve_mesh_sss, solve_multiroom_acoustic_diffusion,
+    solve_radiative_adjoint_ift, solve_spd_scalar_pcg, solve_tet_sss, solve_volumetric_rc_dsa,
+    solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped, AcousticDiffusionConfig,
+    AcousticDiffusionResult, AcousticRoomGrid, DsaPrecondMode, FgmresDsaResult, MeshSssConfig,
+    MeshSssResult, RadiativeAdjointResult, ScalarPcgResult, ScalarSpdPreconditioner,
+    SparseSpdScalarSystem, VolumetricGridInput, VolumetricRcDsaConfig, VolumetricRcDsaResult,
 };
 
 use serde::{Deserialize, Serialize};
@@ -236,6 +238,11 @@ pub trait SubgridClosureState: Send + Sync + fmt::Debug {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn reset(&mut self);
     fn total_subgrid_energy(&self) -> f32;
+    /// Optional per-brick Track 19 non-exponential optical clumping parameter $\beta \in [0, 2]$
+    /// (`0` in laminar regions, yielding exact Beer–Lambert transmittance).
+    fn optical_clumping_field(&self) -> Option<&[f32]> {
+        None
+    }
     fn clone_box(&self) -> Box<dyn SubgridClosureState>;
 }
 
@@ -329,6 +336,10 @@ pub enum PhysicsCouplingKind {
     ScalarFlux = 4,
     FsiCouple = 5,
     Timoshenko6Dof = 6,
+    /// Anisotropic radiative VEF / curved-mesh SSS / RHD $P_1$ flux (GEODE 0003).
+    RadiativeAniso = 7,
+    /// Multi-room acoustic energy diffusion across rooms & apertures (GEODE 0003).
+    AcousticFlux = 8,
 }
 
 impl PhysicsCouplingKind {
@@ -347,6 +358,8 @@ impl PhysicsCouplingKind {
             4 => Self::ScalarFlux,
             5 => Self::FsiCouple,
             6 => Self::Timoshenko6Dof,
+            7 => Self::RadiativeAniso,
+            8 => Self::AcousticFlux,
             _ => Self::Elastic,
         }
     }

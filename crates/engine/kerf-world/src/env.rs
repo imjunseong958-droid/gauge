@@ -11,15 +11,16 @@
 //!   ([`kerf_generate_api::kpb2`]) with diffusion prompt & reference metadata.
 //! - Timestamp-aligned LeRobot / RLDS-compatible JSONL state/action trajectories + `meta/info.json`.
 
-use std::path::{Path, PathBuf};
+mod holdout;
+mod kpb2_export;
+pub use holdout::EpisodeHoldoutSpec;
+pub use kpb2_export::{
+    encode_episode_kpb2, encode_episode_kpb2_with_holdout, export_dataset_batch, BatchPolicySpec,
+    DatasetExportReport, DatasetExportRequest, EpisodeExportSummary,
+};
 
 use kerf_color::Gamut;
-use kerf_generate_api::kpb2::{encode_canonical_sequence_kpb2, CanonicalSequenceFrame};
-use kerf_generate_api::posterior::{
-    AudioSource, AudioWindow, Camera as PosteriorCamera, Clock as PosteriorClock, Continuity,
-    Intrinsics, Light, LightKind, Lighting, Pose as PosteriorPose, PosteriorPolicy, StreamC,
-    Twist as PosteriorTwist, VisibleEntity,
-};
+use kerf_generate_api::posterior::{AudioSource, Twist as PosteriorTwist, VisibleEntity};
 use kerf_geom::bvh::{TriangleBvh, UnifiedLBVH};
 use kerf_geom::geo::{AttrColumn, GeoTable};
 use kerf_geom::lie::{Quat, Se3};
@@ -34,7 +35,7 @@ use kerf_sim::mpm::MpmMaterial;
 use kerf_sim::world::{Collider, RigidBody};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
 use crate::sim_graph::{
@@ -518,13 +519,31 @@ pub struct CameraAovFrame {
     /// 3D acoustic sources active during this frame for Posterior v2 `StreamC::audio_window`.
     pub audio_sources: Vec<AudioSource>,
     /// Optional decomposed Stream A linear radiance passes (`len == w * h * 3`).
+    pub direct_rgb: Option<Vec<f32>>,
     pub indirect_diffuse: Option<Vec<f32>>,
     pub indirect_specular: Option<Vec<f32>>,
     pub volume_radiance: Option<Vec<f32>>,
     pub sss_radiance: Option<Vec<f32>>,
+    /// Optional Stream B PBR material channels (`roughness, metallic, ao, emissive`, `len == w * h * 4`).
+    pub pbr: Option<Vec<f32>>,
 }
 
 impl CameraAovFrame {
+    pub(super) fn has_decomposed_indirect(&self) -> bool {
+        self.indirect_diffuse.is_some()
+            || self.indirect_specular.is_some()
+            || self.volume_radiance.is_some()
+            || self.sss_radiance.is_some()
+    }
+
+    pub(super) fn direct_radiance_slice(&self) -> &[f32] {
+        if self.has_decomposed_indirect() {
+            self.direct_rgb.as_deref().unwrap_or(&self.rgb)
+        } else {
+            &self.rgb
+        }
+    }
+
     /// Summarize pixel statistics for compact JSON telemetry.
     pub fn summary(&self) -> CameraSummary {
         let n_px = (self.width as usize) * (self.height as usize);
@@ -617,152 +636,6 @@ impl CameraAovFrame {
         }
         write_exr(&img).map_err(|e| EngineError::msg(format!("encoding EXR frame: {e}")))
     }
-}
-
-/// Encode a sequence of multi-AOV frames for one camera through the single canonical Posterior v2
-/// encoder ([`encode_canonical_sequence_kpb2`]), emitting `direct_radiance`, `depth`, `world_xyz`,
-/// `canonical_xyz`, `normals_cam`, `motion_bwd`, `entity_id`, populated `StreamC::entities`, and
-/// `StreamC::audio_window`.
-pub fn encode_episode_kpb2(
-    frames: &[CameraAovFrame],
-    fps: f64,
-    episode_index: usize,
-    randomization: &SampledRandomization,
-    diffusion: &DiffusionMetadata,
-) -> Result<Vec<u8>> {
-    if frames.is_empty() {
-        return Err(EngineError::msg(
-            "cannot encode empty frame sequence to kpb2",
-        ));
-    }
-
-    const FLICKS_PER_SEC: f64 = 705_600_000.0;
-    let dt_flicks = (FLICKS_PER_SEC / fps.max(1e-6)).round().max(1.0) as i64;
-    let shot_id = format!("ep_{episode_index:06}_{}", frames[0].camera_name);
-
-    let canonical_frames: Vec<CanonicalSequenceFrame<'_>> = frames
-        .iter()
-        .enumerate()
-        .map(|(fi, f)| {
-            let fov_rad = f.fov_y_deg.clamp(5.0, 160.0).to_radians();
-            let fy = 0.5 * (f.height.max(1) as f64) / (0.5 * fov_rad).tan();
-            let fx = fy;
-            let cx = 0.5 * (f.width.max(1) as f64);
-            let cy = 0.5 * (f.height.max(1) as f64);
-            let q = f.camera_pose.rot;
-            let light_len = (f.light_dir[0] * f.light_dir[0]
-                + f.light_dir[1] * f.light_dir[1]
-                + f.light_dir[2] * f.light_dir[2])
-                .sqrt();
-            let dir = if light_len > 1e-12 {
-                [
-                    f.light_dir[0] / light_len,
-                    f.light_dir[1] / light_len,
-                    f.light_dir[2] / light_len,
-                ]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            let time_flicks = (f.time_s * FLICKS_PER_SEC).round() as i64;
-            let audio_window = (!f.audio_sources.is_empty()).then(|| AudioWindow {
-                start_flicks: time_flicks,
-                duration_flicks: dt_flicks,
-                sample_rate: 48_000,
-                channels: 2,
-                pcm: None,
-                features: None,
-                sources: f.audio_sources.clone(),
-            });
-            CanonicalSequenceFrame {
-                width: f.width,
-                height: f.height,
-                direct_radiance: &f.rgb,
-                depth: &f.depth,
-                world_xyz: &f.world_xyz,
-                canonical_xyz: &f.canonical_xyz,
-                normals_cam: &f.normals_cam,
-                motion_bwd: &f.motion_bwd,
-                entity_id: &f.entity_id,
-                stream_c: StreamC {
-                    camera: PosteriorCamera {
-                        intrinsics: Intrinsics {
-                            fx,
-                            fy,
-                            cx,
-                            cy,
-                            width: f.width,
-                            height: f.height,
-                        },
-                        world_from_camera: PosteriorPose {
-                            rotation_wxyz: [q.w, q.x, q.y, q.z],
-                            translation_m: f.camera_pose.trans,
-                        },
-                        focus_distance_m: None,
-                        f_stop: None,
-                        shutter_s: Some(0.5 / fps.max(1e-6)),
-                    },
-                    clock: PosteriorClock {
-                        time_flicks,
-                        dt_flicks,
-                        speed_ratio: 1.0,
-                        shot_id: shot_id.clone(),
-                        continuity: if fi == 0 {
-                            Continuity::Cut
-                        } else {
-                            Continuity::Continuous
-                        },
-                        transition_alpha: None,
-                    },
-                    lighting: Lighting {
-                        lights: vec![Light {
-                            kind: LightKind::Directional,
-                            radiance: f.light_radiance,
-                            position_m: None,
-                            direction: Some(dir),
-                            cone_deg: None,
-                            size_m: None,
-                            inst_id: None,
-                        }],
-                        sh: None,
-                    },
-                    entities: f.visible_entities.clone(),
-                    audio_window,
-                    paired_refs: Vec::new(),
-                    policy: PosteriorPolicy::default(),
-                    extra: Map::new(),
-                },
-                indirect_diffuse: f.indirect_diffuse.as_deref(),
-                indirect_specular: f.indirect_specular.as_deref(),
-                volume_radiance: f.volume_radiance.as_deref(),
-                sss_radiance: f.sss_radiance.as_deref(),
-            }
-        })
-        .collect();
-
-    let mut extra = Map::new();
-    extra.insert(
-        "format".to_owned(),
-        Value::String("kerf-env-kpb2".to_owned()),
-    );
-    extra.insert("fps".to_owned(), serde_json::json!(fps));
-    extra.insert("episode_index".to_owned(), serde_json::json!(episode_index));
-    extra.insert(
-        "camera".to_owned(),
-        Value::String(frames[0].camera_name.clone()),
-    );
-    extra.insert(
-        "randomization".to_owned(),
-        serde_json::to_value(randomization)
-            .map_err(|e| EngineError::msg(format!("serializing randomization: {e}")))?,
-    );
-    extra.insert(
-        "diffusion".to_owned(),
-        serde_json::to_value(diffusion)
-            .map_err(|e| EngineError::msg(format!("serializing diffusion metadata: {e}")))?,
-    );
-
-    encode_canonical_sequence_kpb2(&canonical_frames, extra)
-        .map_err(|e| EngineError::msg(format!("encoding canonical kpb2 container: {e}")))
 }
 
 /// Stateful closed-loop interactive physical environment (`reset` / `step`).
@@ -1980,15 +1853,17 @@ impl SimEnv {
 
             let (
                 mut rgb,
+                mut direct_rgb,
                 mut depth,
                 mut normals_cam,
                 mut motion_bwd,
                 mut world_xyz,
                 mut canonical_xyz,
                 mut entity_id,
-                indirect_diffuse,
-                indirect_specular,
-                sss_radiance,
+                pbr,
+                mut indirect_diffuse,
+                mut indirect_specular,
+                mut sss_radiance,
             ) = if !needs_ray_transport
                 && let Some(gpu_out) = crate::backend::aov_render_backend()
                     .and_then(|backend| backend.render_scene_mesh_aovs(&mesh_req))
@@ -2018,12 +1893,14 @@ impl SimEnv {
                 }
                 (
                     gpu_out.rgb,
+                    None,
                     gpu_out.depth,
                     normals,
                     flow,
                     gpu_out.world_xyz,
                     canonical,
                     gpu_out.entity_id,
+                    None,
                     None,
                     None,
                     None,
@@ -2063,12 +1940,14 @@ impl SimEnv {
                 };
                 (
                     out.rgb,
+                    Some(out.direct_rgb),
                     out.depth,
                     out.normals_cam,
                     out.motion_bwd,
                     out.world_xyz,
                     out.canonical_xyz,
                     out.entity_id,
+                    Some(out.pbr),
                     ind_d,
                     ind_s,
                     sss_r,
@@ -2117,6 +1996,21 @@ impl SimEnv {
                                 vb_out[3 * idx] = vr[idx];
                                 vb_out[3 * idx + 1] = vg[idx];
                                 vb_out[3 * idx + 2] = vb[idx];
+                                // Attenuate behind-volume surface passes by (1 - alpha) so
+                                // direct + indirect_diffuse + indirect_specular + sss + volume == rgb.
+                                for buf in [
+                                    direct_rgb.as_deref_mut(),
+                                    indirect_diffuse.as_deref_mut(),
+                                    indirect_specular.as_deref_mut(),
+                                    sss_radiance.as_deref_mut(),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                {
+                                    buf[3 * idx] *= inv_a;
+                                    buf[3 * idx + 1] *= inv_a;
+                                    buf[3 * idx + 2] *= inv_a;
+                                }
                             }
                             if alpha > 0.5 && visible {
                                 depth[idx] = vz_i;
@@ -2180,10 +2074,12 @@ impl SimEnv {
                 entity_id,
                 visible_entities: visible_entities.clone(),
                 audio_sources,
+                direct_rgb,
                 indirect_diffuse,
                 indirect_specular,
                 volume_radiance,
                 sss_radiance,
+                pbr,
             });
         }
         Ok(frames)
@@ -2411,279 +2307,6 @@ impl VecSimEnv {
     }
 }
 
-/// Built-in deterministic rollout policies for headless batch dataset generation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BatchPolicySpec {
-    Zero,
-    PdTargetTrack { target_q: Vec<f64> },
-    SinusoidalWave { amplitude: f64, frequency_hz: f64 },
-    Scripted { actions: Vec<Vec<f64>> },
-}
-
-/// Declarative headless batch dataset export request (`kerf scene`, `op: "dataset_export"`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DatasetExportRequest {
-    pub env: EnvSpec,
-    #[serde(default)]
-    pub randomization: DomainRandomizationSpec,
-    pub episodes: usize,
-    pub steps_per_episode: usize,
-    #[serde(default)]
-    pub base_seed: u64,
-    pub policy: BatchPolicySpec,
-    pub output_dir: PathBuf,
-    #[serde(default = "default_true")]
-    pub write_exr: bool,
-    #[serde(default = "default_true")]
-    pub write_kpb2: bool,
-    #[serde(default = "default_true")]
-    pub write_foley_wav: bool,
-}
-
-/// Summary of one exported episode (also written as one line in `meta/episodes.jsonl`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct EpisodeExportSummary {
-    pub episode_index: usize,
-    pub seed: u64,
-    pub steps: usize,
-    pub trajectory_path: String,
-    pub kpb2_paths: Vec<String>,
-    pub exr_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub foley_wav_path: Option<String>,
-    pub randomization: SampledRandomization,
-    pub diffusion: DiffusionMetadata,
-}
-
-/// Summary returned by [`export_dataset_batch`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DatasetExportReport {
-    pub output_dir: PathBuf,
-    pub episodes: usize,
-    pub total_frames: usize,
-    pub info_path: PathBuf,
-    pub episodes_meta_path: PathBuf,
-    pub summaries: Vec<EpisodeExportSummary>,
-}
-
-/// Run `req.episodes` domain-randomized rollouts in parallel with Rayon (headless, zero UI),
-/// writing LeRobot/RLDS-compatible JSONL trajectories, ACEScg multi-AOV `.exr` frames,
-/// Posterior v2 `.kpb2` bundles with diffusion guide metadata, non-visual sensor traces, and
-/// physics-synchronized 48 kHz stereo modal foley `.wav` tracks.
-pub fn export_dataset_batch(
-    req: &DatasetExportRequest,
-    base_dir: &Path,
-) -> Result<DatasetExportReport> {
-    let episodes = req.episodes.max(1);
-    let steps = req.steps_per_episode.max(1);
-    let out_root = base_dir.join(&req.output_dir);
-    std::fs::create_dir_all(out_root.join("meta"))
-        .map_err(|e| EngineError::msg(format!("creating dataset meta dir: {e}")))?;
-    std::fs::create_dir_all(out_root.join("data"))
-        .map_err(|e| EngineError::msg(format!("creating dataset data dir: {e}")))?;
-    if req.write_kpb2 {
-        std::fs::create_dir_all(out_root.join("kpb2"))
-            .map_err(|e| EngineError::msg(format!("creating dataset kpb2 dir: {e}")))?;
-    }
-    let emit_foley = req.write_foley_wav && (req.env.record_foley || !req.env.sensors.is_empty());
-    if emit_foley {
-        std::fs::create_dir_all(out_root.join("audio"))
-            .map_err(|e| EngineError::msg(format!("creating dataset audio dir: {e}")))?;
-    }
-
-    // Validate template env once before fanning out across Rayon worker threads.
-    let template_env = SimEnv::new(req.env.clone())?;
-    let n_dof = template_env.articulation.q.len();
-
-    let ep_results: Vec<Result<EpisodeExportSummary>> = (0..episodes)
-        .into_par_iter()
-        .map(|ep| {
-            let ep_seed = req
-                .base_seed
-                .wrapping_add((ep as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let mut env = template_env.clone();
-            env.spec.max_steps = steps;
-            let _init_obs = env.reset(ep_seed, Some(&req.randomization))?;
-
-            let n_cams = env.spec.cameras.len();
-            let mut cam_histories: Vec<Vec<CameraAovFrame>> =
-                (0..n_cams).map(|_| Vec::with_capacity(steps)).collect();
-            let mut exr_count = 0usize;
-            let ep_aov_dir = out_root.join(format!("aovs/episode_{ep:06}"));
-            if req.write_exr && n_cams > 0 {
-                std::fs::create_dir_all(&ep_aov_dir)
-                    .map_err(|e| EngineError::msg(format!("creating episode aov dir: {e}")))?;
-            }
-
-            let mut jsonl_lines = String::with_capacity(steps * 256);
-
-            for step_i in 0..steps {
-                let action_vals =
-                    eval_batch_policy(&req.policy, n_dof, step_i, env.time_sec, ep_seed);
-                let action = EnvAction {
-                    values: action_vals,
-                };
-                let step_res = env.step(&action)?;
-
-                let aovs = if n_cams > 0 && (req.write_exr || req.write_kpb2) {
-                    env.render_multiview_aovs()?
-                } else {
-                    Vec::new()
-                };
-
-                let mut exr_rel_paths = Vec::new();
-                for (ci, frame) in aovs.iter().enumerate() {
-                    if req.write_exr {
-                        let rel =
-                            format!("aovs/episode_{ep:06}/{}_{step_i:04}.exr", frame.camera_name);
-                        let bytes = frame.to_exr_bytes()?;
-                        std::fs::write(out_root.join(&rel), bytes)
-                            .map_err(|e| EngineError::msg(format!("writing EXR `{rel}`: {e}")))?;
-                        exr_rel_paths.push(rel);
-                        exr_count += 1;
-                    }
-                    if req.write_kpb2 {
-                        cam_histories[ci].push(frame.clone());
-                    }
-                }
-
-                // Timestamp-aligned LeRobot / RLDS-compatible JSONL step record.
-                let mut state_vec =
-                    Vec::with_capacity(step_res.obs.q.len() + step_res.obs.qd.len());
-                state_vec.extend_from_slice(&step_res.obs.q);
-                state_vec.extend_from_slice(&step_res.obs.qd);
-                let row = serde_json::json!({
-                    "episode_index": ep,
-                    "frame_index": step_i,
-                    "timestamp": step_res.obs.time_sec,
-                    "observation.state": state_vec,
-                    "observation.q": step_res.obs.q,
-                    "observation.qd": step_res.obs.qd,
-                    "observation.sensors": step_res.obs.sensors,
-                    "action": action.values,
-                    "link_poses_6dof": step_res.obs.link_poses,
-                    "objects_6dof": step_res.obs.objects,
-                    "metrics": step_res.metrics,
-                    "done": step_res.done,
-                    "aov_exr_paths": exr_rel_paths,
-                });
-                jsonl_lines.push_str(
-                    &serde_json::to_string(&row).map_err(|e| {
-                        EngineError::msg(format!("serializing trajectory row: {e}"))
-                    })?,
-                );
-                jsonl_lines.push('\n');
-            }
-
-            let traj_rel = format!("data/episode_{ep:06}.jsonl");
-            std::fs::write(out_root.join(&traj_rel), jsonl_lines)
-                .map_err(|e| EngineError::msg(format!("writing `{traj_rel}`: {e}")))?;
-
-            let mut kpb2_paths = Vec::new();
-            if req.write_kpb2 {
-                for hist in &cam_histories {
-                    if hist.is_empty() {
-                        continue;
-                    }
-                    let rel = format!("kpb2/episode_{ep:06}_{}.kpb2", hist[0].camera_name);
-                    let bytes = encode_episode_kpb2(
-                        hist,
-                        env.spec.fps,
-                        ep,
-                        &env.sampled,
-                        &env.spec.diffusion,
-                    )?;
-                    std::fs::write(out_root.join(&rel), bytes)
-                        .map_err(|e| EngineError::msg(format!("writing `{rel}`: {e}")))?;
-                    kpb2_paths.push(rel);
-                }
-            }
-
-            let foley_wav_path = if emit_foley {
-                if let Some(wav_bytes) = env.render_foley_wav() {
-                    let rel = format!("audio/episode_{ep:06}.wav");
-                    std::fs::write(out_root.join(&rel), wav_bytes)
-                        .map_err(|e| EngineError::msg(format!("writing `{rel}`: {e}")))?;
-                    Some(rel)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            Ok(EpisodeExportSummary {
-                episode_index: ep,
-                seed: ep_seed,
-                steps,
-                trajectory_path: traj_rel,
-                kpb2_paths,
-                exr_count,
-                foley_wav_path,
-                randomization: env.sampled,
-                diffusion: env.spec.diffusion,
-            })
-        })
-        .collect();
-
-    let mut summaries = Vec::with_capacity(episodes);
-    for r in ep_results {
-        summaries.push(r?);
-    }
-    summaries.sort_by_key(|s| s.episode_index);
-
-    // Write `meta/episodes.jsonl`
-    let episodes_meta_path = out_root.join("meta/episodes.jsonl");
-    let mut ep_meta_buf = String::new();
-    for s in &summaries {
-        ep_meta_buf.push_str(
-            &serde_json::to_string(s)
-                .map_err(|e| EngineError::msg(format!("serializing episode summary: {e}")))?,
-        );
-        ep_meta_buf.push('\n');
-    }
-    std::fs::write(&episodes_meta_path, ep_meta_buf)
-        .map_err(|e| EngineError::msg(format!("writing episodes.jsonl: {e}")))?;
-
-    // Write LeRobot / RLDS-compatible `meta/info.json`
-    let total_frames = episodes * steps;
-    let info_path = out_root.join("meta/info.json");
-    let info_json = serde_json::json!({
-        "codebase_version": "kerf-dataset-v1",
-        "compat": ["lerobot-v2", "rlds", "posterior-v2-kpb2"],
-        "robot_name": req.env.name,
-        "fps": req.env.fps,
-        "total_episodes": episodes,
-        "total_frames": total_frames,
-        "dof_count": n_dof,
-        "features": {
-            "observation.state": { "dtype": "float64", "shape": [n_dof * 2] },
-            "action": { "dtype": "float64", "shape": [n_dof] },
-            "aovs": ["direct_radiance", "depth", "world_xyz", "normals_cam", "motion_bwd", "entity_id"],
-        },
-        "cameras": req.env.cameras.iter().map(|c| serde_json::json!({
-            "name": c.name, "width": c.width, "height": c.height, "fov_y_deg": c.fov_y_deg
-        })).collect::<Vec<_>>(),
-        "diffusion": req.env.diffusion,
-    });
-    std::fs::write(
-        &info_path,
-        serde_json::to_string_pretty(&info_json)
-            .map_err(|e| EngineError::msg(format!("serializing info.json: {e}")))?,
-    )
-    .map_err(|e| EngineError::msg(format!("writing info.json: {e}")))?;
-
-    Ok(DatasetExportReport {
-        output_dir: out_root,
-        episodes,
-        total_frames,
-        info_path,
-        episodes_meta_path,
-        summaries,
-    })
-}
-
 /// Interactive single-request closed-loop rollout spec (`kerf scene`, `op: "env_rollout"`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EnvRolloutRequest {
@@ -2796,38 +2419,6 @@ impl EnvSession {
     }
 }
 
-fn eval_batch_policy(
-    policy: &BatchPolicySpec,
-    n_dof: usize,
-    step_i: usize,
-    time_sec: f64,
-    ep_seed: u64,
-) -> Vec<f64> {
-    match policy {
-        BatchPolicySpec::Zero => vec![0.0; n_dof],
-        BatchPolicySpec::PdTargetTrack { target_q } => (0..n_dof)
-            .map(|i| target_q.get(i).copied().unwrap_or(0.0))
-            .collect(),
-        BatchPolicySpec::SinusoidalWave {
-            amplitude,
-            frequency_hz,
-        } => {
-            let phase = (ep_seed & 0xff) as f64 * 0.02;
-            (0..n_dof)
-                .map(|i| {
-                    amplitude
-                        * (std::f64::consts::TAU * frequency_hz * time_sec + phase + i as f64 * 0.7)
-                            .sin()
-                })
-                .collect()
-        }
-        BatchPolicySpec::Scripted { actions } => actions
-            .get(step_i)
-            .cloned()
-            .unwrap_or_else(|| vec![0.0; n_dof]),
-    }
-}
-
 #[inline]
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -2887,6 +2478,8 @@ mod tests {
     use super::*;
     use crate::sim_graph::{MpmIntegratorSpec, MpmMaterialSpec};
     use kerf_generate_api::kpb2::{self, Kind, Kpb2Manifest};
+    use kerf_generate_api::posterior::Continuity;
+    use std::path::PathBuf;
 
     const TEST_ARM_URDF: &str = r#"<?xml version="1.0"?>
 <robot name="policy_arm">
@@ -3087,6 +2680,7 @@ mod tests {
             write_exr: true,
             write_kpb2: true,
             write_foley_wav: true,
+            holdout: None,
         };
 
         let report = export_dataset_batch(&req, tmp.path()).unwrap();
@@ -3722,5 +3316,185 @@ mod tests {
             t_lit > t_dark + 0.25 && max_lit > max_dark + 1e-3,
             "two-way RHD must heat sunlit smoke above dark control: sum {t_lit:.2} vs {t_dark:.2}, max {max_lit:.4} vs {max_dark:.4}"
         );
+    }
+
+    #[test]
+    fn sim_env_holdout_kpb2_decomposed_layer1_base_disocclusion_and_paired_refs() {
+        use kerf_generate_api::kpb2::{verify_cross_time_holdout, Container, Kind, Kpb2Manifest};
+
+        let mut env_spec = sample_env_spec();
+        env_spec.sensors = crate::sensors_foley::SensorSuiteSpec::default();
+        env_spec.substeps = 1;
+        env_spec.transport = crate::transport::TransportConfig {
+            enable_shadows: true,
+            enable_split_rc_gi: true,
+            gi_cell_size: 0.35,
+            gi_bounces: 1,
+            enable_indirect_specular: true,
+            max_specular_bounces: 1,
+            enable_sss: true,
+            enable_multi_scatter_volume: false,
+            emit_decomposed_aovs: true,
+            ..crate::transport::TransportConfig::default()
+        };
+
+        // 1. Verify exact Layer 1+2 radiance conservation (direct_rgb + indirect_* == beauty).
+        let env = SimEnv::new(env_spec.clone()).unwrap();
+        let aovs = env.render_multiview_aovs().unwrap();
+        let f0 = &aovs[0];
+        let direct = f0
+            .direct_rgb
+            .as_ref()
+            .expect("direct_rgb must be populated");
+        let ind_d = f0
+            .indirect_diffuse
+            .as_ref()
+            .expect("indirect_diffuse must be populated");
+        let ind_s = f0
+            .indirect_specular
+            .as_ref()
+            .expect("indirect_specular must be populated");
+        let sss = f0
+            .sss_radiance
+            .as_ref()
+            .expect("sss_radiance must be populated");
+        assert!(f0.pbr.is_some(), "pbr AOV must be populated");
+        let mut max_sum_err = 0.0f32;
+        for i in 0..f0.rgb.len() {
+            let reconstructed = direct[i] + ind_d[i] + ind_s[i] + sss[i];
+            max_sum_err = max_sum_err.max((reconstructed - f0.rgb[i]).abs());
+        }
+        assert!(
+            max_sum_err < 1e-5,
+            "Layer 1+2 decomposed passes must sum exactly to beauty without double-counting: max err {max_sum_err}"
+        );
+
+        // 2. Run batch dataset export with Phase 3 cross-time holdout enabled.
+        let tmp = tempfile::tempdir().unwrap();
+        let req = DatasetExportRequest {
+            env: env_spec,
+            randomization: DomainRandomizationSpec::default(),
+            episodes: 1,
+            steps_per_episode: 5,
+            base_seed: 7,
+            policy: BatchPolicySpec::SinusoidalWave {
+                amplitude: 0.6,
+                frequency_hz: 1.2,
+            },
+            output_dir: PathBuf::from("holdout_out"),
+            write_exr: false,
+            write_kpb2: true,
+            write_foley_wav: false,
+            holdout: Some(EpisodeHoldoutSpec {
+                anchor_stride: 2,
+                nearest_anchors: 2,
+                keep_ratio: 0.75,
+                patch: 8,
+                micro_detail_strength: 0.20,
+                emit_paired_refs: true,
+                seed: 42,
+            }),
+        };
+        let report = export_dataset_batch(&req, tmp.path()).unwrap();
+        let kpb2_rel = &report.summaries[0].kpb2_paths[0];
+        let raw = std::fs::read(report.output_dir.join(kpb2_rel)).unwrap();
+
+        let container = Container::parse(&raw, Kind::File).expect("valid holdout kpb2");
+        container.verify_hashes().expect("valid tensor hashes");
+        let hrep = verify_cross_time_holdout(&container)
+            .expect("SimEnv holdout kpb2 must pass verify_cross_time_holdout");
+        assert_eq!(
+            hrep.targets, 2,
+            "5 frames with anchor_stride=2 -> 2 target frames (1, 3)"
+        );
+        assert!(
+            hrep.observed > 0,
+            "must have cross-time observed target pixels"
+        );
+        assert!(
+            hrep.unobserved > 0,
+            "must have held-out/unobserved target pixels"
+        );
+
+        for name in [
+            "direct_radiance",
+            "indirect_diffuse",
+            "indirect_specular",
+            "sss_radiance",
+            "pbr",
+            "disocclusion",
+            "motion_bwd",
+            "footage_rgb",
+            "footage_alpha",
+            "precision",
+            "anisotropy",
+            "residual",
+            "obs_count",
+            "target_rgb",
+            "obs_source_frame",
+            "exposure_mask",
+        ] {
+            assert!(
+                container.tensor(name).is_some(),
+                "expected tensor `{name}` in SimEnv holdout .kpb2"
+            );
+        }
+
+        // Verify non-zero Layer-1 direct_radiance survives on hidden/unobserved pixels while
+        // observation carriers stay strictly 0, and target_rgb has non-zero micro-detail residual.
+        let manifest: Kpb2Manifest = container.manifest_as().unwrap();
+        assert_eq!(
+            manifest.extra["holdout"]["direct_radiance_is_layer1_base"],
+            serde_json::json!(true)
+        );
+        let roles: Vec<&str> = manifest
+            .stream_c
+            .iter()
+            .map(|sc| sc.extra["role"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(roles, ["anchor", "target", "anchor", "target", "anchor"]);
+
+        let [w, h] = manifest.size;
+        let n_px = (w as usize) * (h as usize);
+        let dir_v = container.tensor("direct_radiance").unwrap();
+        let tgt_v = container.tensor("target_rgb").unwrap();
+        let exp_v = container.tensor("exposure_mask").unwrap();
+        let dis_v = container.tensor("disocclusion").unwrap();
+        let mut hidden_nonzero_direct = 0usize;
+        let mut max_micro_delta = 0.0f32;
+        for px in 0..n_px {
+            let at = n_px + px; // frame 1 (target)
+            if exp_v.integer(at).unwrap() == 0 {
+                let d0 = dir_v.float(at * 3).unwrap();
+                if d0 > 1e-4 {
+                    hidden_nonzero_direct += 1;
+                }
+            }
+            let diff = (tgt_v.float(at * 3).unwrap() - dir_v.float(at * 3).unwrap()).abs();
+            max_micro_delta = max_micro_delta.max(diff);
+        }
+        assert!(
+            hidden_nonzero_direct > 0,
+            "Layer-1 direct_radiance must remain active on held-out patches"
+        );
+        assert!(
+            max_micro_delta > 1e-3,
+            "target_rgb must carry non-zero canonical micro-detail/Layer-2 residual over direct_radiance"
+        );
+
+        // Continuous frame 1 should have mostly non-disoccluded (0.0) pixels compared to cut frame 0.
+        let dis_f0: f32 = (0..n_px).map(|i| dis_v.float(i).unwrap()).sum();
+        let dis_f1: f32 = (0..n_px).map(|i| dis_v.float(n_px + i).unwrap()).sum();
+        assert!(
+            dis_f1 < dis_f0,
+            "continuous frame 1 disocclusion ({dis_f1}) must be lower than cut frame 0 ({dis_f0})"
+        );
+
+        // Verify anchor-only paired_refs round-trip when foreground entities are visible.
+        if !manifest.stream_c[0].paired_refs.is_empty() {
+            assert!(container.tensor("ref_rgb").is_some());
+            assert!(container.tensor("ref_canonical_xyz").is_some());
+            assert!(container.tensor("ref_mask").is_some());
+        }
     }
 }

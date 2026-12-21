@@ -395,3 +395,173 @@ fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
         "sunlit absorbing smoke should deposit positive radiative heating into FluidGrid: {heat_deposited}"
     );
 }
+
+#[test]
+fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
+    use kerf_sim::accel::{
+        solve_multiroom_acoustic_laplace_decay, solve_volumetric_rc_dsa_adjoint_ift,
+        solve_volumetric_rc_dsa_grid_clumped, AcousticDiffusionConfig, AcousticLaplaceDecayConfig,
+        AcousticRoomGrid, VolumetricGridInput,
+    };
+
+    let geode = geode_accel();
+    let zero = zero_accel();
+
+    // 1. Phase D Volumetric RC-DSA exact adjoint accelerated by GEODE 0003.
+    let vdims = [4, 4, 4];
+    let vn = 64;
+    let st = vec![14.0f64; vn];
+    let em = vec![[1.5, 0.8, 0.2]; vn];
+    let beta = vec![1.0f32; vn];
+    let vcfg = VolumetricRcDsaConfig {
+        smoke_albedo: [0.95, 0.90, 0.85],
+        tol: 1e-7,
+        max_sweeps: 20,
+        restart: 8,
+        positivity_polish: false,
+        ..Default::default()
+    };
+    let v_in = VolumetricGridInput {
+        dims: vdims,
+        origin: [0.0; 3],
+        voxel_size: 0.25,
+        sigma_t: &st,
+        emission_rgb: &em,
+        clumping_beta: Some(&beta),
+    };
+    let fwd = solve_volumetric_rc_dsa_grid_clumped(&v_in, &vcfg, Some(&geode));
+    assert!(fwd.accelerator_used);
+    let dloss: Vec<[f64; 3]> = (0..vn)
+        .map(|i| [0.1 + 0.01 * (i as f64), 0.2, 0.05])
+        .collect();
+    let adj_geo = solve_volumetric_rc_dsa_adjoint_ift(&v_in, &dloss, &vcfg, Some(&geode));
+    let adj_zero = solve_volumetric_rc_dsa_adjoint_ift(&v_in, &dloss, &vcfg, Some(&zero));
+    assert!(adj_geo.accelerator_used);
+    assert!(adj_geo.rel_res < 1e-5);
+    for i in 0..vn {
+        for c in 0..3 {
+            assert!(
+                (adj_geo.grad_emission_rgb[i][c] - adj_zero.grad_emission_rgb[i][c]).abs() < 1e-4,
+                "GEODE and ZeroModel adjoint gradients must agree"
+            );
+        }
+    }
+
+    // 2. Track 23 Multi-Pole Real Laplace coupled-room decay accelerated by GEODE 0003.
+    let dims = [12, 6, 6];
+    let [nx, ny, nz] = dims;
+    let n = nx * ny * nz;
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+    let mut trans = vec![1.0f32; n];
+    let mut cell_abs = vec![[0.0; 3]; n];
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let id = idx(i, j, k);
+                if i < 5 {
+                    cell_abs[id] = [0.06, 0.08, 0.10];
+                } else if i == 5 {
+                    let door = (2..4).contains(&j) && (2..4).contains(&k);
+                    trans[id] = if door { 0.5 } else { 1e-4 };
+                }
+            }
+        }
+    }
+    let mut src = vec![[0.0; 3]; n];
+    let src_id = idx(2, 3, 3);
+    src[src_id] = [2.0, 2.0, 2.0];
+    let grid = AcousticRoomGrid {
+        dims,
+        origin: [0.0; 3],
+        voxel_size: 0.5,
+        per_cell_transmission: &trans,
+        source_power_bands: &src,
+        prev_energy_bands: None,
+    };
+    let lcfg = AcousticLaplaceDecayConfig {
+        diffusion: AcousticDiffusionConfig {
+            boundary_absorption: [0.03, 0.04, 0.06],
+            tol: 1e-6,
+            max_iters: 300,
+            ..Default::default()
+        },
+        poles_per_sec: vec![2.0, 12.0, 48.0],
+    };
+    let l_geo = solve_multiroom_acoustic_laplace_decay(&grid, Some(&cell_abs), &lcfg, Some(&geode));
+    let l_zero = solve_multiroom_acoustic_laplace_decay(&grid, Some(&cell_abs), &lcfg, Some(&zero));
+    assert!(l_geo.accelerator_used);
+    assert!(l_geo.max_rel_res < 1e-5);
+    assert!(
+        l_geo.total_pcg_iters < l_zero.total_pcg_iters,
+        "GEODE Laplace coupled-room PCG ({}) should beat Jacobi ({})",
+        l_geo.total_pcg_iters,
+        l_zero.total_pcg_iters
+    );
+    assert!(l_geo.double_slope_index[src_id][1] > 1.15);
+}
+
+#[test]
+fn geode_accelerates_cayley_dirac_hybrid_port_with_zero_wall_leak() {
+    let dims = [10, 6, 6];
+    let [nx, ny, nz] = dims;
+    let n = nx * ny * nz;
+    let h = 0.25;
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+
+    // Left chamber (x < 5): High-Knudsen free-streaming void; Right chamber (x >= 5): thick
+    // clumped cloud (10^3x optical contrast), split by an opaque baffle with one central portal.
+    let mut sigma_t = vec![0.005; n];
+    let mut albedo = vec![0.995; n];
+    let mut beta = vec![0.0f32; n];
+    let mut barriers = Vec::new();
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let u = idx(i, j, k);
+                if i >= 5 {
+                    sigma_t[u] = 45.0;
+                    albedo[u] = 0.96;
+                    beta[u] = 1.0;
+                }
+            }
+            let portal = (2..4).contains(&j) && (2..4).contains(&k);
+            let (rb, tb) = if portal { (0.05, 0.90) } else { (0.25, 0.0) };
+            barriers.push((idx(4, j, k), idx(5, j, k), rb, tb));
+        }
+    }
+
+    let sys = SparseSpdScalarSystem::build_grid_cayley_dirac_3d(
+        dims,
+        h,
+        &sigma_t,
+        &albedo,
+        Some(&beta),
+        &barriers,
+        kerf_sim::accel::PhysicsCouplingKind::RadiativeAniso,
+    );
+    let mut rhs = vec![0.0; n];
+    rhs[idx(1, 3, 3)] = 15.0;
+
+    let geode = geode_accel();
+    let zero = zero_accel();
+    let pre_geo = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&geode));
+    let pre_zero = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&zero));
+    assert!(pre_geo.is_accelerated());
+
+    let (mut x_geo, mut x_zero) = (vec![0.0; n], vec![0.0; n]);
+    let s_geo = solve_spd_scalar_pcg(&sys, &pre_geo, &rhs, &mut x_geo, 1e-7, 400);
+    let s_zero = solve_spd_scalar_pcg(&sys, &pre_zero, &rhs, &mut x_zero, 1e-7, 400);
+    assert!(s_geo.accelerator_used);
+    assert!(s_geo.rel_res <= 1e-7);
+    assert!(
+        s_geo.iters < s_zero.iters,
+        "GEODE Cayley-Dirac PCG ({}) should beat Jacobi ({})",
+        s_geo.iters,
+        s_zero.iters
+    );
+    assert!(x_geo[idx(5, 3, 3)] > 1e-4, "flux should cross portal");
+    for (a, b) in x_geo.iter().zip(&x_zero) {
+        assert!((a - b).abs() < 1e-5);
+        assert!(*a >= -1e-12);
+    }
+}

@@ -23,13 +23,17 @@ pub use lbfgs::{
 };
 pub use minres::{solve_preconditioned_minres, MinresConfig, MinresSolution};
 pub use transport::{
-    solve_fgmres_dsa, solve_mesh_sss, solve_multiroom_acoustic_diffusion,
+    cayley_admittance_to_redheffer, redheffer_slab_2port, redheffer_star_merge_2port,
+    redheffer_to_cayley_admittance, solve_fgmres_dsa, solve_mesh_sss,
+    solve_multiroom_acoustic_diffusion, solve_multiroom_acoustic_laplace_decay,
     solve_radiative_adjoint_ift, solve_spd_scalar_pcg, solve_tet_sss, solve_volumetric_rc_dsa,
-    solve_volumetric_rc_dsa_clumped, solve_volumetric_rc_dsa_grid,
-    solve_volumetric_rc_dsa_grid_clumped, AcousticDiffusionConfig, AcousticDiffusionResult,
-    AcousticRoomGrid, DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult,
-    RadiativeAdjointResult, ScalarPcgResult, ScalarSpdPreconditioner, SparseSpdScalarSystem,
-    VolumetricGridInput, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+    solve_volumetric_rc_dsa_adjoint_ift, solve_volumetric_rc_dsa_clumped,
+    solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped,
+    solve_volumetric_rc_redheffer_single_shot, AcousticDiffusionConfig, AcousticDiffusionResult,
+    AcousticLaplaceDecayConfig, AcousticLaplaceDecayResult, AcousticRoomGrid, CayleyDiracPort,
+    DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult, RadiativeAdjointResult,
+    ScalarPcgResult, ScalarSpdPreconditioner, SparseSpdScalarSystem, VolumetricGridInput,
+    VolumetricRcAdjointResult, VolumetricRcDsaConfig, VolumetricRcDsaResult,
 };
 
 use serde::{Deserialize, Serialize};

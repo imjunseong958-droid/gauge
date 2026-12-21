@@ -233,6 +233,41 @@ pub(crate) fn phi_cell_factor_3d(tau_h: f64) -> f64 {
     (3.0 * sum).clamp(1e-12, 1.2)
 }
 
+/// Exact 2-point Generalized Gauss–Laguerre non-classical cell-averaged diffusivity factor
+/// $\Phi_{\text{3D}}^{\text{clump}}(\tau_h, \beta) = \frac{w_-}{\lambda_-^2}\Phi_{\text{3D}}(\lambda_- \tau_h) + \frac{w_+}{\lambda_+^2}\Phi_{\text{3D}}(\lambda_+ \tau_h)$,
+/// matching Larsen–Vasques non-classical diffusion $\chi_{\text{clump}}(\beta) = \frac{1 + 4\beta}{1 + \beta}$
+/// in the thin-cell limit and restoring uniform RC-DSA spectral contraction across $\beta \in [0, 2]$.
+#[inline]
+pub(crate) fn phi_cell_factor_3d_clumped(tau_h: f64, beta: f64) -> f64 {
+    let b = beta.clamp(0.0, 2.0);
+    if b <= 1e-6 {
+        return phi_cell_factor_3d(tau_h);
+    }
+    let disc = (b * (1.0 + b)).sqrt();
+    let lam_p = 1.0 + b + disc;
+    let lam_m = (1.0 + b) / lam_p;
+    let r = (b / (1.0 + b)).sqrt();
+    let w_m = 0.5 + 0.5 * r;
+    let w_p = 0.5 - 0.5 * r;
+    let term_m = (w_m / (lam_m * lam_m)) * phi_cell_factor_3d(lam_m * tau_h);
+    let term_p = (w_p / (lam_p * lam_p)) * phi_cell_factor_3d(lam_p * tau_h);
+    (term_m + term_p).clamp(1e-12, 3.6)
+}
+
+#[inline]
+fn transport_corrected_params(albedo: [f64; 3], g_aniso: f64) -> (f64, [f64; 3]) {
+    let w_mean = (albedo[0] + albedo[1] + albedo[2]) / 3.0;
+    let w_min = albedo[0].min(albedo[1]).min(albedo[2]);
+    let g_eff = if g_aniso > 0.0 && w_mean > 1e-9 {
+        g_aniso.min(0.95 * w_min / w_mean)
+    } else {
+        g_aniso
+    };
+    let tr_scale = (1.0 - g_eff * w_mean).max(0.05);
+    let w_tr = [0, 1, 2].map(|c| (1.0 - (1.0 - albedo[c]) / tr_scale).clamp(0.0, 1.0));
+    (tr_scale, w_tr)
+}
+
 /// Solve 3D multi-scattering Volumetric Radiance Cascades + GEODE DSA directly over a sparse
 /// $8^3$-blocked [`SparseVolume`], resampling its active domain to a multiple-of-4 uniform grid.
 pub fn solve_volumetric_rc_dsa(
@@ -280,21 +315,9 @@ pub fn solve_volumetric_rc_dsa_clumped(
     }
 
     let block_world = density.voxel_size * LEAF_DIM as f32;
-    let lo = [
-        density.origin[0] + bmin[0] as f32 * block_world,
-        density.origin[1] + bmin[1] as f32 * block_world,
-        density.origin[2] + bmin[2] as f32 * block_world,
-    ];
-    let hi = [
-        density.origin[0] + bmax[0] as f32 * block_world,
-        density.origin[1] + bmax[1] as f32 * block_world,
-        density.origin[2] + bmax[2] as f32 * block_world,
-    ];
-    let span = [
-        (hi[0] - lo[0]).max(1e-4),
-        (hi[1] - lo[1]).max(1e-4),
-        (hi[2] - lo[2]).max(1e-4),
-    ];
+    let lo = [0, 1, 2].map(|a| density.origin[a] + bmin[a] as f32 * block_world);
+    let hi = [0, 1, 2].map(|a| density.origin[a] + bmax[a] as f32 * block_world);
+    let span = [0, 1, 2].map(|a| (hi[a] - lo[a]).max(1e-4));
     let max_span = span[0].max(span[1]).max(span[2]);
     let target_max = cfg.max_grid_dim.clamp(8, 32);
     let h = max_span / (target_max as f32);
@@ -302,11 +325,7 @@ pub fn solve_volumetric_rc_dsa_clumped(
         (((v / h).ceil() as usize).max(4).div_ceil(4) * 4).clamp(8, target_max)
     };
     let dims = [align4(span[0]), align4(span[1]), align4(span[2])];
-    let origin = [
-        0.5 * (lo[0] + hi[0]) - 0.5 * dims[0] as f32 * h,
-        0.5 * (lo[1] + hi[1]) - 0.5 * dims[1] as f32 * h,
-        0.5 * (lo[2] + hi[2]) - 0.5 * dims[2] as f32 * h,
-    ];
+    let origin = [0, 1, 2].map(|a| 0.5 * (lo[a] + hi[a]) - 0.5 * dims[a] as f32 * h);
 
     let [nx, ny, nz] = dims;
     let n = nx * ny * nz;
@@ -327,11 +346,7 @@ pub fn solve_volumetric_rc_dsa_clumped(
                 sigma_t[id] = f64::from(density.sample_world(wp).max(0.0)) * ext_scale;
                 if let Some(efn) = emission_fn {
                     let e = efn(wp);
-                    emission_rgb[id] = [
-                        f64::from(e[0].max(0.0)),
-                        f64::from(e[1].max(0.0)),
-                        f64::from(e[2].max(0.0)),
-                    ];
+                    emission_rgb[id] = [0, 1, 2].map(|c| f64::from(e[c].max(0.0)));
                 }
                 if let (Some(cfn), Some(cb)) = (clumping_fn, clumping_buf.as_mut()) {
                     let b = cfn(wp);
@@ -395,19 +410,123 @@ pub fn solve_volumetric_rc_dsa_grid(
     )
 }
 
+struct VolumetricDsaChannels {
+    is_gray: bool,
+    cell_vol: f64,
+    albedo_tr: [f64; 3],
+    chans: Vec<(SparseSpdScalarSystem, ScalarSpdPreconditioner)>,
+}
+
+impl VolumetricDsaChannels {
+    fn build(
+        field: &Rc3dField<'_>,
+        albedo_tr: [f64; 3],
+        vef_weights: Option<&[[f64; 3]]>,
+        accel: Option<&Arc<dyn PhysicsAccelerator>>,
+    ) -> Self {
+        let [nx, ny, nz] = field.dims;
+        let n = nx * ny * nz;
+        let h = field.h;
+        let void_floor = 1.0 / ((nx.max(ny).max(nz) as f64) * h).max(1e-6);
+        let is_gray = (albedo_tr[0] - albedo_tr[1]).abs() < 1e-4
+            && (albedo_tr[1] - albedo_tr[2]).abs() < 1e-4;
+        let build_ch = |w_ch: f64| -> (SparseSpdScalarSystem, ScalarSpdPreconditioner) {
+            let sigma_a: Vec<f64> = field.sigma_t.iter().map(|&st| st * (1.0 - w_ch)).collect();
+            let diff_axes: Vec<[f64; 3]> = (0..n)
+                .map(|i| {
+                    let st_eff = field.sigma_t[i].max(void_floor);
+                    let beta_i = field
+                        .clumping
+                        .map_or(0.0, |cb| f64::from(cb[i].clamp(0.0, 2.0)));
+                    // Clumping-consistent 2-pt GGL Phi_3D eliminates thick-cell AND clumped DSA stalling.
+                    let phi = phi_cell_factor_3d_clumped(st_eff * h, beta_i);
+                    let d0 = phi / (3.0 * st_eff);
+                    let vw = vef_weights.map_or([1.0; 3], |v| v[i]);
+                    [d0 * vw[0], d0 * vw[1], d0 * vw[2]]
+                })
+                .collect();
+            let kind = if vef_weights.is_some() {
+                super::PhysicsCouplingKind::RadiativeAniso
+            } else {
+                super::PhysicsCouplingKind::ScalarFlux
+            };
+            let sys = SparseSpdScalarSystem::build_grid_anisotropic_reaction_diffusion_3d(
+                field.dims, h, &sigma_a, &diff_axes, 0.5, kind,
+            );
+            let pre = ScalarSpdPreconditioner::build(&sys, Some(field.dims), accel);
+            (sys, pre)
+        };
+        let chans = if is_gray {
+            vec![build_ch(albedo_tr[0])]
+        } else {
+            vec![
+                build_ch(albedo_tr[0]),
+                build_ch(albedo_tr[1]),
+                build_ch(albedo_tr[2]),
+            ]
+        };
+        Self {
+            is_gray,
+            cell_vol: h * h * h,
+            albedo_tr,
+            chans,
+        }
+    }
+
+    fn is_accelerated(&self) -> bool {
+        self.chans.iter().any(|(_, p)| p.is_accelerated())
+    }
+
+    fn apply(&self, r: &[f64], sigma_tr: &[f64], dsa_mode: DsaPrecondMode) -> Vec<f64> {
+        let n = sigma_tr.len();
+        let mut out = vec![0.0; 3 * n];
+        let mut rhs_c = vec![0.0; n];
+        let mut delta_c = vec![0.0; n];
+        for c in 0..3 {
+            let (sys, pre) = if self.is_gray {
+                &self.chans[0]
+            } else {
+                &self.chans[c]
+            };
+            let w_ch = self.albedo_tr[c];
+            for i in 0..n {
+                rhs_c[i] = sigma_tr[i] * w_ch * self.cell_vol * r[c * n + i];
+            }
+            match dsa_mode {
+                DsaPrecondMode::OneVcycleDirect => {
+                    if pre.is_accelerated() {
+                        pre.apply(sys, &rhs_c, &mut delta_c);
+                    } else {
+                        solve_spd_scalar_pcg(sys, pre, &rhs_c, &mut delta_c, 1e-2, 32);
+                    }
+                }
+                DsaPrecondMode::InexactPcg { max_iters, tol } => {
+                    let iters = if pre.is_accelerated() {
+                        max_iters
+                    } else {
+                        max_iters.max(32)
+                    };
+                    solve_spd_scalar_pcg(sys, pre, &rhs_c, &mut delta_c, tol, iters);
+                }
+            }
+            for i in 0..n {
+                out[c * n + i] = r[c * n + i] + delta_c[i];
+            }
+        }
+        out
+    }
+}
+
 /// Core 3D Volumetric RC-DSA solver with optional Track 19 per-cell non-exponential Gamma clumping
-/// parameter $\beta_i \in [0, 2]$ (from `GEODE 0003` Metriplectic SGS), integrated via
-/// semigroup-invariant 2-point Generalized Gauss–Laguerre quadrature over correlated optical depth.
+/// parameter $\beta_i \in [0, 2]$, transport-corrected Henyey–Greenstein anisotropy, and free
+/// level-0 Eddington VEF/SMM preconditioning.
 pub fn solve_volumetric_rc_dsa_grid_clumped(
     input: &VolumetricGridInput<'_>,
     cfg: &VolumetricRcDsaConfig,
     accel: Option<&Arc<dyn PhysicsAccelerator>>,
 ) -> VolumetricRcDsaResult {
-    let dims = input.dims;
-    let origin = input.origin;
-    let voxel_size = input.voxel_size;
-    let sigma_t = input.sigma_t;
-    let emission_rgb = input.emission_rgb;
+    let (dims, origin, voxel_size) = (input.dims, input.origin, input.voxel_size);
+    let (sigma_t, emission_rgb) = (input.sigma_t, input.emission_rgb);
     let [nx, ny, nz] = dims;
     let n = nx * ny * nz;
     if n == 0 || sigma_t.len() != n || emission_rgb.len() != n {
@@ -415,43 +534,25 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
     }
     let clumping = input.clumping_beta.filter(|b| b.len() == n);
     let h = f64::from(voxel_size.max(1e-6));
-    let cell_vol = h * h * h;
     let void_floor = 1.0 / ((nx.max(ny).max(nz) as f64) * h).max(1e-6);
-    let albedo = [
-        f64::from(cfg.smoke_albedo[0].clamp(0.0, 1.0)),
-        f64::from(cfg.smoke_albedo[1].clamp(0.0, 1.0)),
-        f64::from(cfg.smoke_albedo[2].clamp(0.0, 1.0)),
-    ];
+    let albedo = [0, 1, 2].map(|c| f64::from(cfg.smoke_albedo[c].clamp(0.0, 1.0)));
     let g_aniso = f64::from(cfg.phase_g.clamp(-0.95, 0.95));
-    let l_dir = normalize3_f64([
-        f64::from(cfg.light_dir[0]),
-        f64::from(cfg.light_dir[1]),
-        f64::from(cfg.light_dir[2]),
-    ]);
-    let key_iso = [
-        f64::from(cfg.light_radiance[0].max(0.0)) / (4.0 * std::f64::consts::PI),
-        f64::from(cfg.light_radiance[1].max(0.0)) / (4.0 * std::f64::consts::PI),
-        f64::from(cfg.light_radiance[2].max(0.0)) / (4.0 * std::f64::consts::PI),
-    ];
+    let (tr_scale, albedo_tr) = transport_corrected_params(albedo, g_aniso);
+    let sigma_tr: Vec<f64> = sigma_t.iter().map(|&st| st * tr_scale).collect();
+    let l_dir = normalize3_f64([0, 1, 2].map(|c| f64::from(cfg.light_dir[c])));
+    let key_iso =
+        [0, 1, 2].map(|c| f64::from(cfg.light_radiance[c].max(0.0)) / (4.0 * std::f64::consts::PI));
     let has_key = key_iso[0] + key_iso[1] + key_iso[2] > 1e-12;
     let env_cfg = Rc3dEnv {
-        sky: [
-            f64::from(cfg.sky_ambient[0].max(0.0)),
-            f64::from(cfg.sky_ambient[1].max(0.0)),
-            f64::from(cfg.sky_ambient[2].max(0.0)),
-        ],
-        ground: [
-            f64::from(cfg.ground_ambient[0].max(0.0)),
-            f64::from(cfg.ground_ambient[1].max(0.0)),
-            f64::from(cfg.ground_ambient[2].max(0.0)),
-        ],
+        sky: [0, 1, 2].map(|c| f64::from(cfg.sky_ambient[c].max(0.0))),
+        ground: [0, 1, 2].map(|c| f64::from(cfg.ground_ambient[c].max(0.0))),
     };
 
     let max_reach = ((nx * nx + ny * ny + nz * nz) as f64).sqrt() + 2.0;
     let shadow_field = Rc3dField {
         dims,
         h,
-        sigma_t,
+        sigma_t: &sigma_tr,
         clumping,
         total_src: &[],
     };
@@ -459,20 +560,16 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
         .into_par_iter()
         .map(|id| {
             let mut q = emission_rgb[id];
-            if has_key && sigma_t[id] > 1e-12 {
+            if has_key && sigma_tr[id] > 1e-12 {
                 let p0 = [
                     (id % nx) as f64 + 0.5,
                     ((id / nx) % ny) as f64 + 0.5,
                     (id / (nx * ny)) as f64 + 0.5,
                 ];
-                let p1 = [
-                    p0[0] + max_reach * l_dir[0],
-                    p0[1] + max_reach * l_dir[1],
-                    p0[2] + max_reach * l_dir[2],
-                ];
+                let p1 = [0, 1, 2].map(|a| p0[a] + max_reach * l_dir[a]);
                 let (_, trans, _) = trace_segment_3d_rgb(&shadow_field, p0, p1, false);
                 for c in 0..3 {
-                    q[c] += sigma_t[id] * albedo[c] * key_iso[c] * trans;
+                    q[c] += sigma_tr[id] * albedo_tr[c] * key_iso[c] * trans;
                 }
             }
             q
@@ -483,16 +580,16 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
     let sweep_rgb = |j_flat: &[f64], inc_ext: bool| -> Vec<f64> {
         let mut src = vec![[0.0f64; 3]; n];
         for i in 0..n {
-            let st = sigma_t[i];
+            let st = sigma_tr[i];
             for c in 0..3 {
                 let ext = if inc_ext { q_ext[i][c] } else { 0.0 };
-                src[i][c] = st * albedo[c] * j_flat[c * n + i] + ext;
+                src[i][c] = st * albedo_tr[c] * j_flat[c * n + i] + ext;
             }
         }
         let field = Rc3dField {
             dims,
             h,
-            sigma_t,
+            sigma_t: &sigma_tr,
             clumping,
             total_src: &src,
         };
@@ -506,89 +603,57 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
         out
     };
 
-    let j0 = sweep_rgb(&vec![0.0; 3 * n], true);
+    // Initial formal sweep also extracts free level-0 discrete Eddington directional weights (zero extra rays).
+    let (j0_rgb, edd_free) = {
+        let field = Rc3dField {
+            dims,
+            h,
+            sigma_t: &sigma_tr,
+            clumping,
+            total_src: &q_ext,
+        };
+        rc3d_sweep_moments_rgb(&field, &dir_levels, env_cfg, true, cfg.bilinear_fix)
+    };
+    let mut j0 = vec![0.0; 3 * n];
+    for i in 0..n {
+        j0[i] = j0_rgb[i][0];
+        j0[n + i] = j0_rgb[i][1];
+        j0[2 * n + i] = j0_rgb[i][2];
+    }
 
-    // Track 16: estimate Levermore M1 Variable Eddington Factor directional tensor axes from j0,
-    // bounded by the asymptotic Case/Milne streaming cap so optically thick diffusive interiors
-    // (varpi -> 1, tau_h >> 1) stay isotropic while voids/edges/beams get full VEF anisotropy.
-    let w_mean = (albedo[0] + albedo[1] + albedo[2]) / 3.0;
+    // Track 16 / SMM: blend exact free level-0 RC angular Eddington pressure ratios with the
+    // asymptotic Case/Milne streaming cap so thick diffusive interiors stay strictly isotropic
+    // while voids, beams, and cloud edges get true transport anisotropy without FD gradient noise.
+    let w_mean = (albedo_tr[0] + albedo_tr[1] + albedo_tr[2]) / 3.0;
     let vef_weights: Vec<[f64; 3]> = if cfg.use_vef_anisotropy {
-        let j_luma: Vec<f64> = (0..n)
-            .map(|i| (j0[i] + j0[n + i] + j0[2 * n + i]).max(0.0) / 3.0)
-            .collect();
         (0..n)
             .map(|id| {
-                let (ix, iy, iz) = (id % nx, (id / nx) % ny, id / (nx * ny));
-                let gx = (j_luma[(iz * ny + iy) * nx + (ix + 1).min(nx - 1)]
-                    - j_luma[(iz * ny + iy) * nx + ix.saturating_sub(1)])
-                    / (2.0 * h);
-                let gy = (j_luma[(iz * ny + (iy + 1).min(ny - 1)) * nx + ix]
-                    - j_luma[(iz * ny + iy.saturating_sub(1)) * nx + ix])
-                    / (2.0 * h);
-                let gz = (j_luma[((iz + 1).min(nz - 1) * ny + iy) * nx + ix]
-                    - j_luma[(iz.saturating_sub(1) * ny + iy) * nx + ix])
-                    / (2.0 * h);
-                let gnorm = (gx * gx + gy * gy + gz * gz).sqrt();
-                let st_eff = sigma_t[id].max(void_floor);
+                let st_eff = sigma_tr[id].max(void_floor);
                 let stream_cap = (3.0 * (1.0 - w_mean).max(0.0))
                     .sqrt()
                     .max((-st_eff * h).exp())
                     .clamp(0.0, 0.92);
-                let f_mag = (gnorm / (3.0 * st_eff * j_luma[id].max(1e-9))).clamp(0.0, stream_cap);
-                let chi = (3.0 + 4.0 * f_mag * f_mag)
-                    / (5.0 + 2.0 * (4.0 - 3.0 * f_mag * f_mag).max(0.0).sqrt());
-                let iso_w = 1.5 * (1.0 - chi);
-                let dir_w = 1.5 * (3.0 * chi - 1.0);
-                let f_hat = if gnorm > 1e-12 {
-                    [gx / gnorm, gy / gnorm, gz / gnorm]
-                } else {
-                    l_dir
-                };
-                [
-                    (iso_w + dir_w * f_hat[0] * f_hat[0]).clamp(0.25, 2.5),
-                    (iso_w + dir_w * f_hat[1] * f_hat[1]).clamp(0.25, 2.5),
-                    (iso_w + dir_w * f_hat[2] * f_hat[2]).clamp(0.25, 2.5),
-                ]
+                let e = edd_free[id];
+                [0, 1, 2].map(|a| (1.0 + stream_cap * (e[a] - 1.0)).clamp(0.25, 2.5))
             })
             .collect()
     } else {
         vec![[1.0; 3]; n]
     };
 
-    let is_gray = (albedo[0] - albedo[1]).abs() < 1e-4 && (albedo[1] - albedo[2]).abs() < 1e-4;
-    let build_ch_dsa = |w_ch: f64| -> (SparseSpdScalarSystem, ScalarSpdPreconditioner) {
-        let sigma_a: Vec<f64> = sigma_t.iter().map(|&st| st * (1.0 - w_ch)).collect();
-        let diff_axes: Vec<[f64; 3]> = (0..n)
-            .map(|i| {
-                let st_tr = (sigma_t[i] * (1.0 - g_aniso * w_ch)).max(void_floor);
-                // Exact 3D angular-integrated Phi_3D(tau_h) eliminates thick-cell DSA stalling.
-                let phi = phi_cell_factor_3d(st_tr * h);
-                let d0 = phi / (3.0 * st_tr);
-                let vw = vef_weights[i];
-                [d0 * vw[0], d0 * vw[1], d0 * vw[2]]
-            })
-            .collect();
-        let kind = if cfg.use_vef_anisotropy {
-            super::PhysicsCouplingKind::RadiativeAniso
-        } else {
-            super::PhysicsCouplingKind::ScalarFlux
-        };
-        let sys = SparseSpdScalarSystem::build_grid_anisotropic_reaction_diffusion_3d(
-            dims, h, &sigma_a, &diff_axes, 0.5, kind,
-        );
-        let pre = ScalarSpdPreconditioner::build(&sys, Some(dims), accel);
-        (sys, pre)
-    };
-    let dsa_ch: Vec<(SparseSpdScalarSystem, ScalarSpdPreconditioner)> = if is_gray {
-        vec![build_ch_dsa(albedo[0])]
-    } else {
-        vec![
-            build_ch_dsa(albedo[0]),
-            build_ch_dsa(albedo[1]),
-            build_ch_dsa(albedo[2]),
-        ]
-    };
-    let accel_used = dsa_ch.iter().any(|(_, p)| p.is_accelerated());
+    let dsa = VolumetricDsaChannels::build(
+        &Rc3dField {
+            dims,
+            h,
+            sigma_t: &sigma_tr,
+            clumping,
+            total_src: &[],
+        },
+        albedo_tr,
+        cfg.use_vef_anisotropy.then_some(vef_weights.as_slice()),
+        accel,
+    );
+    let accel_used = dsa.is_accelerated();
 
     let fg = solve_fgmres_dsa(
         3 * n,
@@ -597,39 +662,7 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
             let tv = sweep_rgb(v, false);
             (0..(3 * n)).map(|i| v[i] - tv[i]).collect()
         },
-        |r| {
-            let mut out = vec![0.0; 3 * n];
-            let mut rhs_c = vec![0.0; n];
-            let mut delta_c = vec![0.0; n];
-            for c in 0..3 {
-                let (sys, pre) = if is_gray { &dsa_ch[0] } else { &dsa_ch[c] };
-                let w_ch = albedo[c];
-                for i in 0..n {
-                    rhs_c[i] = sigma_t[i] * w_ch * cell_vol * r[c * n + i];
-                }
-                match cfg.dsa_mode {
-                    DsaPrecondMode::OneVcycleDirect => {
-                        if pre.is_accelerated() {
-                            pre.apply(sys, &rhs_c, &mut delta_c);
-                        } else {
-                            solve_spd_scalar_pcg(sys, pre, &rhs_c, &mut delta_c, 1e-2, 32);
-                        }
-                    }
-                    DsaPrecondMode::InexactPcg { max_iters, tol } => {
-                        let iters = if pre.is_accelerated() {
-                            max_iters
-                        } else {
-                            max_iters.max(32)
-                        };
-                        solve_spd_scalar_pcg(sys, pre, &rhs_c, &mut delta_c, tol, iters);
-                    }
-                }
-                for i in 0..n {
-                    out[c * n + i] = r[c * n + i] + delta_c[i];
-                }
-            }
-            out
-        },
+        |r| dsa.apply(r, &sigma_tr, cfg.dsa_mode),
         cfg.restart,
         cfg.max_sweeps.max(2),
         cfg.tol,
@@ -676,9 +709,168 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
     }
 }
 
+/// Track 17 — Single-shot 3D Volumetric Redheffer `(R, T)` Star-Product Cascade summing infinite
+/// 1D/cone internal multiple scattering in a single sweep (`sweeps == 1`, zero outer iterations).
+pub fn solve_volumetric_rc_redheffer_single_shot(
+    input: &VolumetricGridInput<'_>,
+    cfg: &VolumetricRcDsaConfig,
+) -> VolumetricRcDsaResult {
+    let [nx, ny, nz] = input.dims;
+    let n = nx * ny * nz;
+    if n == 0 || input.sigma_t.len() != n || input.emission_rgb.len() != n {
+        return VolumetricRcDsaResult::empty();
+    }
+    let h = f64::from(input.voxel_size.max(1e-6));
+    let albedo = [0, 1, 2].map(|c| f64::from(cfg.smoke_albedo[c].clamp(0.0, 1.0)));
+    let (tr_scale, albedo_tr) =
+        transport_corrected_params(albedo, f64::from(cfg.phase_g.clamp(-0.95, 0.95)));
+    let sigma_tr: Vec<f64> = input.sigma_t.iter().map(|&st| st * tr_scale).collect();
+    let env_cfg = Rc3dEnv {
+        sky: [0, 1, 2].map(|c| f64::from(cfg.sky_ambient[c].max(0.0))),
+        ground: [0, 1, 2].map(|c| f64::from(cfg.ground_ambient[c].max(0.0))),
+    };
+    let field = Rc3dField {
+        dims: input.dims,
+        h,
+        sigma_t: &sigma_tr,
+        clumping: input.clumping_beta.filter(|b| b.len() == n),
+        total_src: input.emission_rgb,
+    };
+    let dir_levels = build_rc3d_direction_levels();
+    let j_rgb = rc3d_redheffer_single_shot_rgb(&field, albedo_tr, &dir_levels, env_cfg);
+    let four_pi = 4.0 * std::f64::consts::PI;
+    let mut fluence_rgb = Vec::with_capacity(n);
+    let mut radiative_heat_source = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = [
+            j_rgb[i][0].max(0.0),
+            j_rgb[i][1].max(0.0),
+            j_rgb[i][2].max(0.0),
+        ];
+        fluence_rgb.push([j[0] as f32, j[1] as f32, j[2] as f32]);
+        let st = input.sigma_t[i];
+        let heat = four_pi
+            * (((st * (1.0 - albedo[0]) * j[0] - input.emission_rgb[i][0])
+                + (st * (1.0 - albedo[1]) * j[1] - input.emission_rgb[i][1])
+                + (st * (1.0 - albedo[2]) * j[2] - input.emission_rgb[i][2]))
+                / 3.0);
+        radiative_heat_source.push(heat as f32);
+    }
+    VolumetricRcDsaResult {
+        dims: input.dims,
+        origin: input.origin,
+        voxel_size: input.voxel_size,
+        fluence_rgb,
+        radiative_heat_source,
+        sweeps: 1,
+        rel_res: 0.0,
+        accelerator_used: false,
+    }
+}
+
+/// Phase D — Exact discrete Implicit Function Theorem adjoint sensitivities for 3D Volumetric
+/// Radiance Cascades + GEODE DSA (solved in $O(1)$ memory with zero FGMRES trajectory taping).
+#[derive(Clone, Debug)]
+pub struct VolumetricRcAdjointResult {
+    /// Adjoint fluence field $\lambda = (I - \mathcal{T}_{\text{RC}}^\top)^{-1} \partial\mathcal{L}/\partial J$.
+    pub adjoint_lambda_rgb: Vec<[f64; 3]>,
+    /// Exact sensitivity $\partial \mathcal{L} / \partial Q_i$ wrt volumetric emission density.
+    pub grad_emission_rgb: Vec<[f64; 3]>,
+    /// Exact sensitivity $\partial \mathcal{L} / \partial L_{\text{sky}}$ wrt upper hemisphere radiance.
+    pub grad_sky_ambient: [f64; 3],
+    /// Exact sensitivity $\partial \mathcal{L} / \partial L_{\text{ground}}$ wrt lower hemisphere radiance.
+    pub grad_ground_ambient: [f64; 3],
+    pub sweeps: usize,
+    pub rel_res: f64,
+    pub accelerator_used: bool,
+}
+
+/// Phase D — Solve the exact discrete IFT adjoint $(I - \mathcal{T}_{\text{RC}}^\top)\lambda = \partial\mathcal{L}/\partial J$
+/// reusing the symmetric `GEODE` DSA preconditioner, then evaluate exact gradients wrt emission
+/// and sky/ground environment lighting via one reverse-mode adjoint RC sweep.
+pub fn solve_volumetric_rc_dsa_adjoint_ift(
+    input: &VolumetricGridInput<'_>,
+    loss_grad_fluence_rgb: &[[f64; 3]],
+    cfg: &VolumetricRcDsaConfig,
+    accel: Option<&Arc<dyn PhysicsAccelerator>>,
+) -> VolumetricRcAdjointResult {
+    let [nx, ny, nz] = input.dims;
+    let n = nx * ny * nz;
+    if n == 0 || input.sigma_t.len() != n || loss_grad_fluence_rgb.len() != n {
+        return VolumetricRcAdjointResult {
+            adjoint_lambda_rgb: Vec::new(),
+            grad_emission_rgb: Vec::new(),
+            grad_sky_ambient: [0.0; 3],
+            grad_ground_ambient: [0.0; 3],
+            sweeps: 0,
+            rel_res: 0.0,
+            accelerator_used: false,
+        };
+    }
+    let h = f64::from(input.voxel_size.max(1e-6));
+    let albedo = [0, 1, 2].map(|c| f64::from(cfg.smoke_albedo[c].clamp(0.0, 1.0)));
+    let (tr_scale, albedo_tr) =
+        transport_corrected_params(albedo, f64::from(cfg.phase_g.clamp(-0.95, 0.95)));
+    let sigma_tr: Vec<f64> = input.sigma_t.iter().map(|&st| st * tr_scale).collect();
+    let clumping = input.clumping_beta.filter(|b| b.len() == n);
+    let field = Rc3dField {
+        dims: input.dims,
+        h,
+        sigma_t: &sigma_tr,
+        clumping,
+        total_src: &[],
+    };
+    let dir_levels = build_rc3d_direction_levels();
+    let dsa = VolumetricDsaChannels::build(&field, albedo_tr, None, accel);
+    let accel_used = dsa.is_accelerated();
+
+    let mut rhs = vec![0.0; 3 * n];
+    for i in 0..n {
+        rhs[i] = loss_grad_fluence_rgb[i][0];
+        rhs[n + i] = loss_grad_fluence_rgb[i][1];
+        rhs[2 * n + i] = loss_grad_fluence_rgb[i][2];
+    }
+    let fg = solve_fgmres_dsa(
+        3 * n,
+        &rhs,
+        |v| {
+            let adj_j: Vec<[f64; 3]> = (0..n).map(|i| [v[i], v[n + i], v[2 * n + i]]).collect();
+            let (adj_src, _, _) =
+                rc3d_sweep_adjoint_rgb(&field, &dir_levels, &adj_j, false, cfg.bilinear_fix);
+            let mut out = vec![0.0; 3 * n];
+            for i in 0..n {
+                let st = sigma_tr[i];
+                for c in 0..3 {
+                    out[c * n + i] = v[c * n + i] - st * albedo_tr[c] * adj_src[i][c];
+                }
+            }
+            out
+        },
+        |r| dsa.apply(r, &sigma_tr, cfg.dsa_mode),
+        cfg.restart,
+        cfg.max_sweeps.max(2),
+        cfg.tol,
+    );
+    let lambda_rgb: Vec<[f64; 3]> = (0..n)
+        .map(|i| [fg.x[i], fg.x[n + i], fg.x[2 * n + i]])
+        .collect();
+    let (grad_emission_rgb, grad_sky_ambient, grad_ground_ambient) =
+        rc3d_sweep_adjoint_rgb(&field, &dir_levels, &lambda_rgb, true, cfg.bilinear_fix);
+    VolumetricRcAdjointResult {
+        adjoint_lambda_rgb: lambda_rgb,
+        grad_emission_rgb,
+        grad_sky_ambient,
+        grad_ground_ambient,
+        sweeps: fg.sweeps + 1,
+        rel_res: fg.rel_res,
+        accelerator_used: accel_used,
+    }
+}
+
 mod sweep;
 use sweep::{
-    build_rc3d_direction_levels, rc3d_sweep_rgb, trace_segment_3d_rgb, Rc3dEnv, Rc3dField,
+    build_rc3d_direction_levels, rc3d_redheffer_single_shot_rgb, rc3d_sweep_adjoint_rgb,
+    rc3d_sweep_moments_rgb, rc3d_sweep_rgb, trace_segment_3d_rgb, Rc3dEnv, Rc3dField,
 };
 
 #[inline]
@@ -921,5 +1113,267 @@ mod tests {
                 j_env[c]
             );
         }
+    }
+
+    #[test]
+    fn clumping_consistent_dsa_converges_fast_at_high_beta_and_albedo() {
+        // Verify Larsen-Vasques chi_clump(beta) = (1 + 4*beta)/(1 + beta) thin-cell limit
+        for &beta in &[0.0, 0.5, 1.0, 2.0] {
+            let chi = phi_cell_factor_3d_clumped(1e-6, beta);
+            let expected = (1.0 + 4.0 * beta) / (1.0 + beta);
+            assert!(
+                (chi - expected).abs() < 1e-4,
+                "chi_clump({beta})={chi} != {expected}"
+            );
+        }
+
+        // High-albedo, strongly clumped (beta=1.8) optically thick cloud: uncorrected DSA diverges
+        // (rho ~ 1.8), whereas chi_clump-matched DSA must contract rapidly in <= 8 sweeps!
+        let dims = [8, 8, 8];
+        let n = 512;
+        let sigma_t = vec![36.0; n];
+        let mut emission = vec![[0.0; 3]; n];
+        emission[(4 * 8 + 4) * 8 + 4] = [12.0, 8.0, 4.0];
+        let beta = vec![1.8f32; n];
+        let cfg = VolumetricRcDsaConfig {
+            smoke_albedo: [0.99, 0.99, 0.99],
+            phase_g: 0.6,
+            light_radiance: [0.0; 3],
+            sky_ambient: [0.0; 3],
+            ground_ambient: [0.0; 3],
+            tol: 1e-5,
+            max_sweeps: 12,
+            ..Default::default()
+        };
+        let zero: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
+        let res = solve_volumetric_rc_dsa_grid_clumped(
+            &VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: 0.25,
+                sigma_t: &sigma_t,
+                emission_rgb: &emission,
+                clumping_beta: Some(&beta),
+            },
+            &cfg,
+            Some(&zero),
+        );
+        assert!(
+            res.sweeps <= 8 && res.rel_res < 1e-4,
+            "clumped HG RC-DSA must contract rapidly: sweeps={}, rel_res={:.3e}",
+            res.sweeps,
+            res.rel_res
+        );
+    }
+
+    #[test]
+    fn redheffer_single_shot_preserves_white_furnace_and_thick_cloud_energy() {
+        let dims = [8, 8, 8];
+        let n = 512;
+        let sigma_t = vec![24.0; n];
+        let emission = vec![[0.0; 3]; n];
+        let cfg_wf = VolumetricRcDsaConfig {
+            smoke_albedo: [1.0, 1.0, 1.0],
+            phase_g: 0.0,
+            light_radiance: [0.0; 3],
+            sky_ambient: [1.0, 0.8, 0.6],
+            ground_ambient: [1.0, 0.8, 0.6],
+            ..Default::default()
+        };
+        let res_wf = solve_volumetric_rc_redheffer_single_shot(
+            &VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: 0.25,
+                sigma_t: &sigma_t,
+                emission_rgb: &emission,
+                clumping_beta: None,
+            },
+            &cfg_wf,
+        );
+        assert_eq!(res_wf.sweeps, 1);
+        for (i, &j) in res_wf.fluence_rgb.iter().enumerate() {
+            assert!(
+                (j[0] - 1.0).abs() < 1e-5,
+                "redheffer WF voxel {i} R={}",
+                j[0]
+            );
+            assert!(
+                (j[1] - 0.8).abs() < 1e-5,
+                "redheffer WF voxel {i} G={}",
+                j[1]
+            );
+            assert!(
+                (j[2] - 0.6).abs() < 1e-5,
+                "redheffer WF voxel {i} B={}",
+                j[2]
+            );
+        }
+
+        // Single-shot optically thick cloud (tau ~ 48 across box, varpi=0.99): 1-way ballistic RC
+        // decays to ~exp(-24) ~ 0 at center, whereas Redheffer single-shot retains diffuse light!
+        let cfg_thick = VolumetricRcDsaConfig {
+            smoke_albedo: [0.99, 0.99, 0.99],
+            sky_ambient: [2.0, 2.0, 2.0],
+            ground_ambient: [0.0; 3],
+            light_radiance: [0.0; 3],
+            ..Default::default()
+        };
+        let res_rh = solve_volumetric_rc_redheffer_single_shot(
+            &VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: 0.25,
+                sigma_t: &sigma_t,
+                emission_rgb: &emission,
+                clumping_beta: None,
+            },
+            &cfg_thick,
+        );
+        let center = (4 * 8 + 4) * 8 + 4;
+        assert!(
+            res_rh.fluence_rgb[center][0] > 0.15,
+            "Redheffer single-shot should preserve diffuse light inside thick cloud: got {}",
+            res_rh.fluence_rgb[center][0]
+        );
+    }
+
+    #[test]
+    fn phase_d_volumetric_rc_adjoint_ift_matches_finite_differences() {
+        let dims = [4, 4, 4];
+        let n = 64;
+        let h = 0.25;
+        let sigma_t: Vec<f64> = (0..n).map(|i| 1.2 + 0.08 * ((i % 7) as f64)).collect();
+        let beta: Vec<f32> = (0..n).map(|i| 0.3 + 0.1 * ((i % 5) as f32)).collect();
+        let src_a: Vec<[f64; 3]> = (0..n)
+            .map(|i| [0.5 + 0.03 * (i as f64), 0.2 + 0.01 * (i as f64), 0.1])
+            .collect();
+        let adj_y: Vec<[f64; 3]> = (0..n)
+            .map(|i| [1.0 - 0.01 * (i as f64), 0.3 + 0.02 * ((i % 5) as f64), -0.4])
+            .collect();
+
+        // 1. Exact inner-product adjoint test: <y, S(src, env)> == <S^T(y), (src, env)>
+        let dir_levels = build_rc3d_direction_levels();
+        let env = Rc3dEnv {
+            sky: [1.3, 0.9, 0.7],
+            ground: [0.25, 0.2, 0.15],
+        };
+        for &bfix in &[false, true] {
+            let field = Rc3dField {
+                dims,
+                h,
+                sigma_t: &sigma_t,
+                clumping: Some(&beta),
+                total_src: &src_a,
+            };
+            let fwd = rc3d_sweep_rgb(&field, &dir_levels, env, true, bfix);
+            let (adj_src, adj_sky, adj_gnd) =
+                rc3d_sweep_adjoint_rgb(&field, &dir_levels, &adj_y, true, bfix);
+            let mut lhs = 0.0;
+            let mut rhs = 0.0;
+            for i in 0..n {
+                for c in 0..3 {
+                    lhs += adj_y[i][c] * fwd[i][c];
+                    rhs += adj_src[i][c] * src_a[i][c];
+                }
+            }
+            for c in 0..3 {
+                rhs += adj_sky[c] * env.sky[c] + adj_gnd[c] * env.ground[c];
+            }
+            let rel_err = (lhs - rhs).abs() / lhs.abs().max(1e-12);
+            assert!(
+                rel_err < 1e-11,
+                "discrete RC sweep adjoint mismatch (bilinear_fix={bfix}): lhs={lhs} rhs={rhs} rel={rel_err:.2e}"
+            );
+        }
+
+        // 2. End-to-end IFT adjoint gradient check vs central finite differences on multi-scatter RC-DSA!
+        let mut emission = vec![[0.05, 0.02, 0.01]; n];
+        emission[(2 * 4 + 2) * 4 + 2] = [3.0, 1.5, 0.6];
+        let cfg = VolumetricRcDsaConfig {
+            smoke_albedo: [0.88, 0.82, 0.76],
+            phase_g: 0.35,
+            light_radiance: [0.0; 3],
+            sky_ambient: [1.2, 0.9, 0.6],
+            ground_ambient: [0.3, 0.25, 0.2],
+            tol: 1e-11,
+            max_sweeps: 24,
+            restart: 12,
+            positivity_polish: false,
+            bilinear_fix: true,
+            ..Default::default()
+        };
+        let zero: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
+        let weights: Vec<[f64; 3]> = (0..n)
+            .map(|i| {
+                [
+                    0.2 + 0.01 * ((i % 9) as f64),
+                    0.4,
+                    0.1 + 0.02 * ((i % 4) as f64),
+                ]
+            })
+            .collect();
+        let eval_loss = |em: &[[f64; 3]], sky: [f32; 3]| -> f64 {
+            let mut c2 = cfg.clone();
+            c2.sky_ambient = sky;
+            let r = solve_volumetric_rc_dsa_grid_clumped(
+                &VolumetricGridInput {
+                    dims,
+                    origin: [0.0; 3],
+                    voxel_size: h as f32,
+                    sigma_t: &sigma_t,
+                    emission_rgb: em,
+                    clumping_beta: Some(&beta),
+                },
+                &c2,
+                Some(&zero),
+            );
+            let mut s = 0.0;
+            for i in 0..n {
+                for ch in 0..3 {
+                    s += weights[i][ch] * f64::from(r.fluence_rgb[i][ch]);
+                }
+            }
+            s
+        };
+        let adj = solve_volumetric_rc_dsa_adjoint_ift(
+            &VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: h as f32,
+                sigma_t: &sigma_t,
+                emission_rgb: &emission,
+                clumping_beta: Some(&beta),
+            },
+            &weights,
+            &cfg,
+            Some(&zero),
+        );
+        assert!(adj.rel_res < 1e-9);
+        let eps = 1e-4;
+        for &cell in &[5usize, 26, 42] {
+            let mut ep = emission.clone();
+            let mut em = emission.clone();
+            ep[cell][0] += eps;
+            em[cell][0] -= eps;
+            let fd =
+                (eval_loss(&ep, cfg.sky_ambient) - eval_loss(&em, cfg.sky_ambient)) / (2.0 * eps);
+            let an = adj.grad_emission_rgb[cell][0];
+            assert!(
+                (an - fd).abs() < 1e-3 * (1.0 + fd.abs()),
+                "IFT dL/dQ[{cell}] mismatch: analytic={an} fd={fd}"
+            );
+        }
+        let mut sky_p = cfg.sky_ambient;
+        let mut sky_m = cfg.sky_ambient;
+        sky_p[1] += eps as f32;
+        sky_m[1] -= eps as f32;
+        let fd_sky = (eval_loss(&emission, sky_p) - eval_loss(&emission, sky_m))
+            / (f64::from(sky_p[1]) - f64::from(sky_m[1]));
+        let an_sky = adj.grad_sky_ambient[1];
+        assert!(
+            (an_sky - fd_sky).abs() < 2e-3 * (1.0 + fd_sky.abs()),
+            "IFT dL/dSky[1] mismatch: analytic={an_sky} fd={fd_sky}"
+        );
     }
 }

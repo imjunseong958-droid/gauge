@@ -1,44 +1,91 @@
-//! Single-Shot Deterministic 3D Split Radiance Cascades Diffuse GI.
+//! Single-Shot Deterministic 3D Split Radiance Cascades Diffuse GI with GEODE Infinite-Bounce DSA.
 //!
 //! Allocates normal-sided world-space sparse probes around visible scene hits (eliminating
 //! thin-wall light leaking), splits equal-area nested octahedral rays across a 3-level spatial
 //! hierarchy (`8 -> 32 -> 128` directional bins), merges top-down with exact opaque occlusion,
-//! and supports optional multi-bounce probe feedback.
+//! and solves the infinite-bounce surface radiosity equilibrium via `ScalarSpdPreconditioner`
+//! (automatically accelerated by `GEODE 0003` when installed).
 
 use super::{
     add3, dot3, eval_sky_env, ground_albedo_at, mul3, normalize_or, shade_direct_pbr_only,
     DirectLightEnv, GiIrradianceLookup, GiSceneRef, SurfaceMaterial,
 };
+use kerf_sim::accel::{
+    solve_spd_scalar_pcg, PhysicsAccelerator, PhysicsCouplingKind, ScalarSpdPreconditioner,
+    SparseSpdScalarSystem,
+};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
+/// `(ix, iy, iz, side)` where `side` is `0..6` (±X, ±Y, ±Z) at level 0 and `6` (isotropic) above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ProbeKey {
-    ix: i32,
-    iy: i32,
-    iz: i32,
-    /// Dominant normal face (`0..6`: ±X, ±Y, ±Z) at level 0 so opposite sides of thin walls
-    /// never blend; `6` (isotropic) at coarser cascade levels `c >= 1`.
-    side: u8,
+struct ProbeKey(i32, i32, i32, u8);
+
+#[derive(Clone, Copy, Default)]
+struct ProbeBin {
+    rad: [f32; 3],
+    vis: f32,
+    rho: [f32; 3],
 }
 
-/// Sparse 3-level 3D Split Radiance Cascades diffuse GI cache.
+impl ProbeBin {
+    #[inline]
+    fn new(rad: [f32; 3], vis: f32, rho: [f32; 3]) -> Self {
+        Self { rad, vis, rho }
+    }
+
+    #[inline]
+    fn add_scaled(&mut self, other: Self, w: f32) {
+        for c in 0..3 {
+            self.rad[c] += w * other.rad[c];
+            self.rho[c] += w * other.rho[c];
+        }
+        self.vis += w * other.vis;
+    }
+
+    #[inline]
+    fn scaled(self, s: f32) -> Self {
+        Self::new(
+            [0, 1, 2].map(|c| self.rad[c] * s),
+            self.vis * s,
+            [0, 1, 2].map(|c| self.rho[c] * s),
+        )
+    }
+}
+
+/// Sparse 3-level 3D Split Radiance Cascades diffuse GI cache with optional GEODE infinite-bounce
+/// surface radiosity DSA equilibrium over the normal-sided probe graph.
 pub struct SplitRadianceCascades3D {
     cell0: f64,
-    /// `32` equal-area unit directions stored per active level-0 probe.
     dirs_l1: Vec<[f64; 3]>,
-    /// Active level-0 probe radiance `[32 * 3]` indexed by `ProbeKey`.
     level0: HashMap<ProbeKey, Vec<[f32; 3]>>,
+    dsa_pcg_iters: usize,
+    dsa_accelerator_used: bool,
 }
 
 impl SplitRadianceCascades3D {
-    /// Build the sparse 3D Split Radiance Cascades cache in a single deterministic shot around
-    /// the visible primary hit points `(world_pos, world_normal)`.
+    /// Build the sparse 3D Split Radiance Cascades cache around visible primary hits `(p, n)`.
+    /// When `bounces >= 2`, appends the infinite-bounce surface radiosity DSA tail solved via
+    /// `ScalarSpdPreconditioner` (dispatched to `GEODE 0003` when active).
     pub fn build(
         scene: &GiSceneRef<'_>,
         visible_hits: &[([f64; 3], [f64; 3])],
         cell_size: f64,
         bounces: u8,
+    ) -> Self {
+        Self::build_with_geode_dsa(scene, visible_hits, cell_size, bounces, bounces >= 2, None)
+    }
+
+    /// Build 3D Split Radiance Cascades GI with explicit control over the GEODE infinite-bounce
+    /// surface radiosity DSA tail and optional accelerator override.
+    pub fn build_with_geode_dsa(
+        scene: &GiSceneRef<'_>,
+        visible_hits: &[([f64; 3], [f64; 3])],
+        cell_size: f64,
+        bounces: u8,
+        infinite_bounce_dsa: bool,
+        accel: Option<&Arc<dyn PhysicsAccelerator>>,
     ) -> Self {
         let cell0 = cell_size.max(0.05);
         let dir_levels = build_nested_octa_dirs();
@@ -47,155 +94,158 @@ impl SplitRadianceCascades3D {
                 cell0,
                 dirs_l1: dir_levels[1].clone(),
                 level0: HashMap::new(),
+                dsa_pcg_iters: 0,
+                dsa_accelerator_used: false,
             };
         }
 
-        // 1. Collect unique normal-sided level-0 probes around all visible hits.
         let mut keys0: HashMap<ProbeKey, usize> = HashMap::new();
         let mut list0: Vec<ProbeKey> = Vec::new();
         for &(p, n) in visible_hits {
             let side = normal_side_bucket(n);
-            let pb = add3(p, mul3(n, 0.12 * cell0));
-            let fx = pb[0] / cell0 - 0.5;
-            let fy = pb[1] / cell0 - 0.5;
-            let fz = pb[2] / cell0 - 0.5;
-            let bx = fx.floor() as i32;
-            let by = fy.floor() as i32;
-            let bz = fz.floor() as i32;
-            for dz in 0..=1 {
-                for dy in 0..=1 {
-                    for dx in 0..=1 {
-                        let k = ProbeKey {
-                            ix: bx + dx,
-                            iy: by + dy,
-                            iz: bz + dz,
-                            side,
-                        };
-                        if let std::collections::hash_map::Entry::Vacant(e) = keys0.entry(k) {
-                            let idx = list0.len();
-                            e.insert(idx);
-                            list0.push(k);
-                        }
-                    }
+            let ((bx, by, bz), _) = trilinear_cell(add3(p, mul3(n, 0.12 * cell0)), cell0);
+            for slot in 0..8 {
+                let (dx, dy, dz) = cube_offset(slot);
+                let k = ProbeKey(bx + dx, by + dy, bz + dz, side);
+                if let std::collections::hash_map::Entry::Vacant(e) = keys0.entry(k) {
+                    e.insert(list0.len());
+                    list0.push(k);
                 }
             }
         }
 
-        // Propagate parent cascade probe footprints for c = 1 (cell1 = 2*cell0) and c = 2 (4*cell0).
         let (list1, keys1) = build_coarse_probe_set(&list0, cell0, 2.0 * cell0);
         let (list2, keys2) = build_coarse_probe_set(&list1, 2.0 * cell0, 4.0 * cell0);
-
-        let t1 = 1.5 * cell0;
-        let t2 = 5.5 * cell0;
-        let t_far = 64.0 * cell0.max(0.5);
-
+        let (t1, t2, t_far) = (1.5 * cell0, 5.5 * cell0, 64.0 * cell0.max(0.5));
         let n_bounces = bounces.clamp(1, 3);
         let mut prev_l0: Option<HashMap<ProbeKey, Vec<[f32; 3]>>> = None;
+        let mut last_bins: Vec<Vec<ProbeBin>> = Vec::new();
+        let mut prev_irrad: Option<Vec<[f64; 3]>> = None;
 
-        for _bounce in 0..n_bounces {
-            let trace_ctx = GiTraceCtx {
+        for bounce in 0..n_bounces {
+            let ctx = GiTraceCtx {
                 scene,
                 prev_l0: prev_l0.as_ref(),
                 dirs_l1: &dir_levels[1],
                 cell0,
             };
+            let (dirs1, dirs2) = (&dir_levels[1], &dir_levels[2]);
 
-            // Level 2: 128 directions per coarse probe over [t2, t_far].
-            let dirs2 = &dir_levels[2];
-            let l2_data: Vec<(Vec<[f32; 3]>, Vec<f32>)> = list2
+            let l2_data: Vec<Vec<ProbeBin>> = list2
                 .par_iter()
                 .map(|&k| {
                     let orig = probe_center(k, 4.0 * cell0);
-                    let mut rad = vec![[0.0f32; 3]; dirs2.len()];
-                    let mut vis = vec![1.0f32; dirs2.len()];
-                    for (a, &d) in dirs2.iter().enumerate() {
-                        let (r, hit) = trace_gi_segment(&trace_ctx, orig, d, (t2, t_far), true);
-                        rad[a] = r;
-                        vis[a] = if hit { 0.0 } else { 1.0 };
-                    }
-                    (rad, vis)
+                    dirs2
+                        .iter()
+                        .map(|&d| {
+                            let (rad, hit, rho) =
+                                trace_gi_segment(&ctx, orig, d, (t2, t_far), true);
+                            ProbeBin::new(rad, if hit { 0.0 } else { 1.0 }, rho)
+                        })
+                        .collect()
                 })
                 .collect();
 
-            // Level 1: 32 directions per mid probe, each splitting into 4 level-2 rays over [t1, t2]
-            // using the Osborne–Sannikov Trilinear Fix (trace to each upper corner endpoint and
-            // merge BEFORE trilinear blending to eliminate parallax ringing and light leaking).
-            let dirs1 = &dir_levels[1];
-            let l1_data: Vec<(Vec<[f32; 3]>, Vec<f32>)> = list1
+            let l1_data: Vec<Vec<ProbeBin>> = list1
                 .par_iter()
                 .map(|&k| {
                     let orig = probe_center(k, 2.0 * cell0);
-                    let mut rad = vec![[0.0f32; 3]; dirs1.len()];
-                    let mut vis = vec![0.0f32; dirs1.len()];
                     let stencil2 = trilinear_probe_stencil(orig, 4.0 * cell0, 6, &keys2);
-                    for a in 0..dirs1.len() {
-                        let mut r_acc = [0.0f32; 3];
-                        let mut v_acc = 0.0f32;
-                        for sub in 0..4usize {
-                            let ca = a * 4 + sub;
-                            let d = dirs2[ca];
-                            let p0 = add3(orig, mul3(d, t1));
-                            let (r_sub, v_sub) = merge_trilinear_fix(
-                                &trace_ctx,
-                                MergeRay {
-                                    p0,
-                                    d,
-                                    t_upper: t2,
-                                    fallback_len: t2 - t1,
-                                    dir_idx: ca,
-                                },
-                                &stencil2,
-                                &l2_data,
-                            );
-                            for c in 0..3 {
-                                r_acc[c] += 0.25 * r_sub[c];
+                    (0..dirs1.len())
+                        .map(|a| {
+                            let mut acc = ProbeBin::default();
+                            for sub in 0..4usize {
+                                let ca = a * 4 + sub;
+                                let d = dirs2[ca];
+                                let ray = MergeRay(add3(orig, mul3(d, t1)), d, t2, t2 - t1, ca);
+                                acc.add_scaled(
+                                    merge_trilinear_fix(&ctx, ray, &stencil2, &l2_data),
+                                    0.25,
+                                );
                             }
-                            v_acc += 0.25 * v_sub;
-                        }
-                        rad[a] = r_acc;
-                        vis[a] = v_acc;
-                    }
-                    (rad, vis)
+                            acc
+                        })
+                        .collect()
                 })
                 .collect();
 
-            // Level 0: store all 32 merged directions per active normal-sided probe using the
-            // Osborne–Sannikov Trilinear Fix across the enclosing level-1 corners.
-            let l0_rows: Vec<(ProbeKey, Vec<[f32; 3]>)> = list0
+            let t_min = (0.02 * cell0).max(1e-4);
+            let l0_bins: Vec<Vec<ProbeBin>> = list0
                 .par_iter()
                 .map(|&k| {
                     let orig = probe_center(k, cell0);
                     let stencil1 = trilinear_probe_stencil(orig, 2.0 * cell0, 6, &keys1);
-                    let mut rad = vec![[0.0f32; 3]; dirs1.len()];
-                    let t_min = (0.02 * cell0).max(1e-4);
-                    for (ca, &d) in dirs1.iter().enumerate() {
-                        let p0 = add3(orig, mul3(d, t_min));
-                        let (r_merged, _) = merge_trilinear_fix(
-                            &trace_ctx,
-                            MergeRay {
-                                p0,
-                                d,
-                                t_upper: t1,
-                                fallback_len: t1 - t_min,
-                                dir_idx: ca,
-                            },
-                            &stencil1,
-                            &l1_data,
-                        );
-                        rad[ca] = r_merged;
-                    }
-                    (k, rad)
+                    dirs1
+                        .iter()
+                        .enumerate()
+                        .map(|(ca, &d)| {
+                            let ray = MergeRay(add3(orig, mul3(d, t_min)), d, t1, t1 - t_min, ca);
+                            merge_trilinear_fix(&ctx, ray, &stencil1, &l1_data)
+                        })
+                        .collect()
                 })
                 .collect();
 
-            prev_l0 = Some(l0_rows.into_iter().collect());
+            let map_now: HashMap<ProbeKey, Vec<[f32; 3]>> = list0
+                .iter()
+                .copied()
+                .zip(l0_bins.iter().map(|b| b.iter().map(|x| x.rad).collect()))
+                .collect();
+            if infinite_bounce_dsa && bounce + 1 == n_bounces {
+                if bounce > 0
+                    && let Some(prev_map) = prev_l0.as_ref()
+                {
+                    prev_irrad = Some(
+                        list0
+                            .iter()
+                            .map(|k| {
+                                let e = prev_map.get(k).map_or([0.0; 3], |rb| {
+                                    integrate_cosine_hemisphere(rb, dirs1, side_bucket_normal(k.3))
+                                });
+                                [f64::from(e[0]), f64::from(e[1]), f64::from(e[2])]
+                            })
+                            .collect(),
+                    );
+                }
+                last_bins = l0_bins;
+            }
+            prev_l0 = Some(map_now);
         }
+
+        let mut level0 = prev_l0.unwrap_or_default();
+        let (dsa_pcg_iters, dsa_accelerator_used) = if infinite_bounce_dsa && !last_bins.is_empty()
+        {
+            let dsa_ctx = DsaProbeCtx {
+                scene,
+                list0: &list0,
+                keys0: &keys0,
+                dirs_l1: &dir_levels[1],
+                cell0,
+                bins: &last_bins,
+                prev_irrad: prev_irrad.as_deref(),
+            };
+            apply_geode_infinite_bounce_dsa(&dsa_ctx, &mut level0, accel)
+        } else {
+            (0, false)
+        };
 
         Self {
             cell0,
             dirs_l1: dir_levels[1].clone(),
-            level0: prev_l0.unwrap_or_default(),
+            level0,
+            dsa_pcg_iters,
+            dsa_accelerator_used,
         }
+    }
+
+    #[inline]
+    pub fn dsa_pcg_iters(&self) -> usize {
+        self.dsa_pcg_iters
+    }
+
+    #[inline]
+    pub fn dsa_accelerator_used(&self) -> bool {
+        self.dsa_accelerator_used
     }
 
     /// Evaluate smooth cosine-weighted hemisphere diffuse irradiance $E(\mathbf{p}, \mathbf{n})$
@@ -205,8 +255,7 @@ impl SplitRadianceCascades3D {
     }
 
     /// Radiance Cascades Path Guiding (RCPG): integrate the variance-filtered GGX microfacet lobe
-    /// directly against all 32 equal-area octahedral radiance bins stored per level-0 probe,
-    /// normalized for exact white-furnace conservation ($L \equiv 1 \implies E_{\text{ggx}} \equiv 1$).
+    /// directly against all 32 equal-area octahedral radiance bins stored per level-0 probe.
     pub fn sample_glossy_ggx(
         &self,
         p: [f64; 3],
@@ -240,6 +289,43 @@ impl GiIrradianceLookup for SplitRadianceCascades3D {
     }
 }
 
+#[inline]
+fn cube_offset(slot: usize) -> (i32, i32, i32) {
+    (
+        (slot & 1) as i32,
+        ((slot >> 1) & 1) as i32,
+        ((slot >> 2) & 1) as i32,
+    )
+}
+
+#[inline]
+fn trilinear_cell(p: [f64; 3], cell: f64) -> ((i32, i32, i32), [f32; 3]) {
+    let (fx, fy, fz) = (p[0] / cell - 0.5, p[1] / cell - 0.5, p[2] / cell - 0.5);
+    let (bx, by, bz) = (fx.floor() as i32, fy.floor() as i32, fz.floor() as i32);
+    (
+        (bx, by, bz),
+        [
+            (fx - f64::from(bx)).clamp(0.0, 1.0) as f32,
+            (fy - f64::from(by)).clamp(0.0, 1.0) as f32,
+            (fz - f64::from(bz)).clamp(0.0, 1.0) as f32,
+        ],
+    )
+}
+
+#[inline]
+fn corner_weight(d: (i32, i32, i32), t: [f32; 3]) -> f32 {
+    let wx = if d.0 == 0 { 1.0 - t[0] } else { t[0] };
+    let wy = if d.1 == 0 { 1.0 - t[1] } else { t[1] };
+    let wz = if d.2 == 0 { 1.0 - t[2] } else { t[2] };
+    wx * wy * wz
+}
+
+#[inline]
+fn fallback_ambient(n: [f64; 3], env: &DirectLightEnv) -> [f32; 3] {
+    let up = (0.5 * n[1] + 0.5).clamp(0.0, 1.0) as f32;
+    [0, 1, 2].map(|c| env.ground_ambient[c] * (1.0 - up) + env.sky_ambient[c] * up)
+}
+
 fn sample_irradiance_from_map(
     level0: &HashMap<ProbeKey, Vec<[f32; 3]>>,
     dirs: &[[f64; 3]],
@@ -248,8 +334,8 @@ fn sample_irradiance_from_map(
     n: [f64; 3],
     env: &DirectLightEnv,
 ) -> [f32; 3] {
-    sample_level0_weighted(level0, cell0, p, n, env, |rad_bins| {
-        integrate_cosine_hemisphere(rad_bins, dirs, n)
+    sample_level0_weighted(level0, cell0, p, n, env, |rb| {
+        integrate_cosine_hemisphere(rb, dirs, n)
     })
 }
 
@@ -262,83 +348,51 @@ fn sample_level0_weighted<F: Fn(&[[f32; 3]]) -> [f32; 3]>(
     eval_probe: F,
 ) -> [f32; 3] {
     if level0.is_empty() {
-        let up = (0.5 * n[1] + 0.5).clamp(0.0, 1.0) as f32;
-        return [0, 1, 2].map(|c| env.ground_ambient[c] * (1.0 - up) + env.sky_ambient[c] * up);
+        return fallback_ambient(n, env);
     }
     let side = normal_side_bucket(n);
-    let pb = add3(p, mul3(n, 0.12 * cell0));
-    let fx = pb[0] / cell0 - 0.5;
-    let fy = pb[1] / cell0 - 0.5;
-    let fz = pb[2] / cell0 - 0.5;
-    let bx = fx.floor() as i32;
-    let by = fy.floor() as i32;
-    let bz = fz.floor() as i32;
-    let tx = (fx - f64::from(bx)).clamp(0.0, 1.0) as f32;
-    let ty = (fy - f64::from(by)).clamp(0.0, 1.0) as f32;
-    let tz = (fz - f64::from(bz)).clamp(0.0, 1.0) as f32;
-
-    let mut irrad_sum = [0.0f32; 3];
-    let mut w_sum = 0.0f32;
-    for dz in 0..=1 {
-        let wz = if dz == 0 { 1.0 - tz } else { tz };
-        for dy in 0..=1 {
-            let wy = if dy == 0 { 1.0 - ty } else { ty };
-            for dx in 0..=1 {
-                let wx = if dx == 0 { 1.0 - tx } else { tx };
-                let k = ProbeKey {
-                    ix: bx + dx,
-                    iy: by + dy,
-                    iz: bz + dz,
-                    side,
-                };
-                if let Some(rad_bins) = level0.get(&k) {
-                    let w = wx * wy * wz;
-                    if w > 1e-6 {
-                        let e = eval_probe(rad_bins);
-                        irrad_sum[0] += w * e[0];
-                        irrad_sum[1] += w * e[1];
-                        irrad_sum[2] += w * e[2];
-                        w_sum += w;
-                    }
-                }
+    let ((bx, by, bz), t) = trilinear_cell(add3(p, mul3(n, 0.12 * cell0)), cell0);
+    let (mut irrad_sum, mut w_sum) = ([0.0f32; 3], 0.0f32);
+    for slot in 0..8 {
+        let d = cube_offset(slot);
+        let w = corner_weight(d, t);
+        if w > 1e-6
+            && let Some(rad_bins) = level0.get(&ProbeKey(bx + d.0, by + d.1, bz + d.2, side))
+        {
+            let e = eval_probe(rad_bins);
+            for c in 0..3 {
+                irrad_sum[c] += w * e[c];
             }
+            w_sum += w;
         }
     }
     if w_sum > 1e-6 {
-        let inv = 1.0 / w_sum;
-        [irrad_sum[0] * inv, irrad_sum[1] * inv, irrad_sum[2] * inv]
+        [0, 1, 2].map(|c| irrad_sum[c] / w_sum)
     } else {
-        let up = (0.5 * n[1] + 0.5).clamp(0.0, 1.0) as f32;
-        [0, 1, 2].map(|c| env.ground_ambient[c] * (1.0 - up) + env.sky_ambient[c] * up)
+        fallback_ambient(n, env)
     }
 }
 
 #[inline]
 fn integrate_cosine_hemisphere(rad_bins: &[[f32; 3]], dirs: &[[f64; 3]], n: [f64; 3]) -> [f32; 3] {
-    let mut sum = [0.0f32; 3];
-    let mut cos_w = 0.0f32;
+    let (mut sum, mut cos_w) = ([0.0f32; 3], 0.0f32);
     for (r, &d) in rad_bins.iter().zip(dirs) {
         let nd = dot3(n, d).max(0.0) as f32;
         if nd > 0.0 {
-            sum[0] += nd * r[0];
-            sum[1] += nd * r[1];
-            sum[2] += nd * r[2];
+            for c in 0..3 {
+                sum[c] += nd * r[c];
+            }
             cos_w += nd;
         }
     }
     if cos_w > 1e-6 {
-        let inv = 1.0 / cos_w;
-        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+        [0, 1, 2].map(|c| sum[c] / cos_w)
     } else {
         [0.0; 3]
     }
 }
 
 /// Variance-filtered GGX microfacet product integration over the 32 equal-area octahedral bins.
-///
-/// The bin angular footprint floor ($\alpha_{\text{bin}} = 0.22$) prevents sub-bin aliasing on
-/// low-roughness surfaces while normalization $\sum_i \hat{w}_i = 1$ enforces exact white-furnace
-/// energy conservation across every roughness and viewing angle.
 #[inline]
 fn integrate_ggx_lobe(
     rad_bins: &[[f32; 3]],
@@ -349,13 +403,8 @@ fn integrate_ggx_lobe(
 ) -> [f32; 3] {
     const ALPHA_BIN_FLOOR: f32 = 0.22;
     let alpha = roughness * roughness;
-    let alpha_eff = (alpha * alpha + ALPHA_BIN_FLOOR * ALPHA_BIN_FLOOR)
-        .sqrt()
-        .min(1.0);
-    let a2 = alpha_eff * alpha_eff;
-
-    let mut sum = [0.0f32; 3];
-    let mut w_sum = 0.0f32;
+    let a2 = (alpha * alpha + ALPHA_BIN_FLOOR * ALPHA_BIN_FLOOR).min(1.0);
+    let (mut sum, mut w_sum) = ([0.0f32; 3], 0.0f32);
     for (r, &d) in rad_bins.iter().zip(dirs) {
         let nl = dot3(n, d) as f32;
         if nl <= 1e-5 {
@@ -368,15 +417,14 @@ fn integrate_ggx_lobe(
         let g1_l = (2.0 * nl) / (nl + (a2 + (1.0 - a2) * nl * nl).sqrt()).max(1e-5);
         let w = d_ggx * g1_l * nl;
         if w > 0.0 {
-            sum[0] += w * r[0];
-            sum[1] += w * r[1];
-            sum[2] += w * r[2];
+            for c in 0..3 {
+                sum[c] += w * r[c];
+            }
             w_sum += w;
         }
     }
     if w_sum > 1e-7 {
-        let inv = 1.0 / w_sum;
-        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+        [0, 1, 2].map(|c| sum[c] / w_sum)
     } else {
         integrate_cosine_hemisphere(rad_bins, dirs, n)
     }
@@ -395,22 +443,24 @@ fn trace_gi_segment(
     dir: [f64; 3],
     (t_min, t_max): (f64, f64),
     miss_returns_sky: bool,
-) -> ([f32; 3], bool) {
+) -> ([f32; 3], bool, [f32; 3]) {
     let scene = ctx.scene;
-    let mut best_t = t_max;
-    let mut hit_n = [0.0, 1.0, 0.0];
-    let mut hit_mat = SurfaceMaterial::from_albedo([0.0; 3]);
-    let mut hit_tri: Option<u32> = None;
-    let mut hit_any = false;
+    let (mut best_t, mut hit_n, mut hit_mat) = (
+        t_max,
+        [0.0, 1.0, 0.0],
+        SurfaceMaterial::from_albedo([0.0; 3]),
+    );
+    let (mut hit_tri, mut hit_any) = (None, false);
 
     if let Some(hit) = scene.bvh.first_hit(orig, dir, t_min, t_max) {
         best_t = hit.t;
         let ti = hit.tri_index as usize;
-        let mut nw = scene.tri_normals[ti];
-        if dot3(nw, dir) > 0.0 {
-            nw = [-nw[0], -nw[1], -nw[2]];
-        }
-        hit_n = nw;
+        let nw = scene.tri_normals[ti];
+        hit_n = if dot3(nw, dir) > 0.0 {
+            [-nw[0], -nw[1], -nw[2]]
+        } else {
+            nw
+        };
         hit_mat = scene.tri_materials[ti];
         hit_tri = Some(hit.tri_index);
         hit_any = true;
@@ -420,13 +470,8 @@ fn trace_gi_segment(
         let t_g = (scene.ground_y - orig[1]) / dir[1];
         if t_g >= t_min && t_g < best_t {
             best_t = t_g;
-            let pg = add3(orig, mul3(dir, t_g));
-            hit_n = if dir[1] < 0.0 {
-                [0.0, 1.0, 0.0]
-            } else {
-                [0.0, -1.0, 0.0]
-            };
-            hit_mat = SurfaceMaterial::from_albedo(ground_albedo_at(pg));
+            hit_n = [0.0, if dir[1] < 0.0 { 1.0 } else { -1.0 }, 0.0];
+            hit_mat = SurfaceMaterial::from_albedo(ground_albedo_at(add3(orig, mul3(dir, t_g))));
             hit_mat.roughness = 0.78;
             hit_tri = None;
             hit_any = true;
@@ -434,32 +479,31 @@ fn trace_gi_segment(
     }
 
     if !hit_any {
-        return if miss_returns_sky {
-            (eval_sky_env(dir, &scene.light_env), false)
+        let rad = if miss_returns_sky {
+            eval_sky_env(dir, &scene.light_env)
         } else {
-            ([0.0; 3], false)
+            [0.0; 3]
         };
+        return (rad, false, [0.0; 3]);
     }
 
     let p_hit = add3(orig, mul3(dir, best_t));
     let view = [-dir[0], -dir[1], -dir[2]];
-    let shadow = if scene.enable_shadows {
-        if scene.light_env.light_dir[1] < 0.0 {
-            0.0
-        } else {
-            scene.bvh.cone_visibility_ignoring(
-                p_hit,
-                hit_n,
-                hit_n,
-                scene.light_env.light_dir,
-                0.0,
-                1,
-                1e-4,
-                hit_tri,
-            ) as f32
-        }
-    } else {
+    let shadow = if !scene.enable_shadows {
         1.0
+    } else if scene.light_env.light_dir[1] < 0.0 {
+        0.0
+    } else {
+        scene.bvh.cone_visibility_ignoring(
+            p_hit,
+            hit_n,
+            hit_n,
+            scene.light_env.light_dir,
+            0.0,
+            1,
+            1e-4,
+            hit_tri,
+        ) as f32
     };
     let mut rad = shade_direct_pbr_only(
         hit_n,
@@ -469,6 +513,8 @@ fn trace_gi_segment(
         scene.light_env.light_radiance,
         shadow,
     );
+    let diff_scale = (1.0 - hit_mat.metallic) * (1.0 - hit_mat.transmission);
+    let rho = [0, 1, 2].map(|c| (diff_scale * hit_mat.albedo[c]).clamp(0.0, 0.92));
     if let Some(prev_map) = ctx.prev_l0 {
         let irrad = sample_irradiance_from_map(
             prev_map,
@@ -478,22 +524,16 @@ fn trace_gi_segment(
             hit_n,
             &scene.light_env,
         );
-        let diff_scale = (1.0 - hit_mat.metallic) * (1.0 - hit_mat.transmission);
         for c in 0..3 {
-            rad[c] += diff_scale * hit_mat.albedo[c] * irrad[c];
+            rad[c] += rho[c] * irrad[c];
         }
     } else {
-        // On first bounce include modest ambient floor at secondary hits so occluded cavities
-        // remain physically grounded even with 1 bounce.
-        let up = (0.5 * hit_n[1] + 0.5).clamp(0.0, 1.0) as f32;
-        let diff_scale = (1.0 - hit_mat.metallic) * (1.0 - hit_mat.transmission);
+        let amb = fallback_ambient(hit_n, &scene.light_env);
         for c in 0..3 {
-            let amb = scene.light_env.ground_ambient[c] * (1.0 - up)
-                + scene.light_env.sky_ambient[c] * up;
-            rad[c] += diff_scale * hit_mat.albedo[c] * amb * 0.5;
+            rad[c] += rho[c] * amb[c] * 0.5;
         }
     }
-    (rad, true)
+    (rad, true, rho)
 }
 
 fn build_coarse_probe_set(
@@ -501,28 +541,15 @@ fn build_coarse_probe_set(
     fine_cell: f64,
     coarse_cell: f64,
 ) -> (Vec<ProbeKey>, HashMap<ProbeKey, usize>) {
-    let mut map = HashMap::new();
-    let mut list = Vec::new();
+    let (mut map, mut list) = (HashMap::new(), Vec::new());
     for &fk in fine_keys {
-        let p = probe_center(fk, fine_cell);
-        let bx = (p[0] / coarse_cell - 0.5).floor() as i32;
-        let by = (p[1] / coarse_cell - 0.5).floor() as i32;
-        let bz = (p[2] / coarse_cell - 0.5).floor() as i32;
-        for dz in 0..=1 {
-            for dy in 0..=1 {
-                for dx in 0..=1 {
-                    let ck = ProbeKey {
-                        ix: bx + dx,
-                        iy: by + dy,
-                        iz: bz + dz,
-                        side: 6,
-                    };
-                    if let std::collections::hash_map::Entry::Vacant(e) = map.entry(ck) {
-                        let idx = list.len();
-                        e.insert(idx);
-                        list.push(ck);
-                    }
-                }
+        let ((bx, by, bz), _) = trilinear_cell(probe_center(fk, fine_cell), coarse_cell);
+        for slot in 0..8 {
+            let (dx, dy, dz) = cube_offset(slot);
+            let ck = ProbeKey(bx + dx, by + dy, bz + dz, 6);
+            if let std::collections::hash_map::Entry::Vacant(e) = map.entry(ck) {
+                e.insert(list.len());
+                list.push(ck);
             }
         }
     }
@@ -530,11 +557,7 @@ fn build_coarse_probe_set(
 }
 
 #[derive(Clone, Copy)]
-struct StencilCorner {
-    idx: Option<usize>,
-    center: [f64; 3],
-    weight: f32,
-}
+struct StencilCorner(Option<usize>, [f64; 3], f32);
 
 fn trilinear_probe_stencil(
     p: [f64; 3],
@@ -542,78 +565,34 @@ fn trilinear_probe_stencil(
     side: u8,
     keys: &HashMap<ProbeKey, usize>,
 ) -> [StencilCorner; 8] {
-    let fx = p[0] / cell - 0.5;
-    let fy = p[1] / cell - 0.5;
-    let fz = p[2] / cell - 0.5;
-    let bx = fx.floor() as i32;
-    let by = fy.floor() as i32;
-    let bz = fz.floor() as i32;
-    let tx = (fx - f64::from(bx)).clamp(0.0, 1.0) as f32;
-    let ty = (fy - f64::from(by)).clamp(0.0, 1.0) as f32;
-    let tz = (fz - f64::from(bz)).clamp(0.0, 1.0) as f32;
-    let mut out = [StencilCorner {
-        idx: None,
-        center: [0.0; 3],
-        weight: 0.0,
-    }; 8];
-    let mut slot = 0;
-    for dz in 0..=1 {
-        let wz = if dz == 0 { 1.0 - tz } else { tz };
-        for dy in 0..=1 {
-            let wy = if dy == 0 { 1.0 - ty } else { ty };
-            for dx in 0..=1 {
-                let wx = if dx == 0 { 1.0 - tx } else { tx };
-                let k = ProbeKey {
-                    ix: bx + dx,
-                    iy: by + dy,
-                    iz: bz + dz,
-                    side,
-                };
-                out[slot] = StencilCorner {
-                    idx: keys.get(&k).copied(),
-                    center: probe_center(k, cell),
-                    weight: wx * wy * wz,
-                };
-                slot += 1;
-            }
-        }
-    }
-    out
+    let ((bx, by, bz), t) = trilinear_cell(p, cell);
+    std::array::from_fn(|slot| {
+        let d = cube_offset(slot);
+        let k = ProbeKey(bx + d.0, by + d.1, bz + d.2, side);
+        StencilCorner(
+            keys.get(&k).copied(),
+            probe_center(k, cell),
+            corner_weight(d, t),
+        )
+    })
 }
 
 #[derive(Clone, Copy)]
-struct MergeRay {
-    p0: [f64; 3],
-    d: [f64; 3],
-    t_upper: f64,
-    fallback_len: f64,
-    dir_idx: usize,
-}
+struct MergeRay([f64; 3], [f64; 3], f64, f64, usize);
 
-/// Osborne–Sannikov Trilinear Fix merge: for each active upper corner in `stencil`, trace the
-/// near segment directly from `ray.p0` to that corner's far ray start `corner.center + t_upper * d`
-/// and composite with that corner's coarse radiance BEFORE trilinear averaging.
 fn merge_trilinear_fix(
     ctx: &GiTraceCtx<'_>,
     ray: MergeRay,
     stencil: &[StencilCorner; 8],
-    coarse: &[(Vec<[f32; 3]>, Vec<f32>)],
-) -> ([f32; 3], f32) {
-    let MergeRay {
-        p0,
-        d,
-        t_upper,
-        fallback_len,
-        dir_idx,
-    } = ray;
-    let mut r_sum = [0.0f32; 3];
-    let mut v_sum = 0.0f32;
-    let mut w_sum = 0.0f32;
-    for corner in stencil {
-        if corner.weight <= 1e-6 {
+    coarse: &[Vec<ProbeBin>],
+) -> ProbeBin {
+    let MergeRay(p0, d, t_upper, fallback_len, dir_idx) = ray;
+    let (mut acc, mut w_sum) = (ProbeBin::default(), 0.0f32);
+    for &StencilCorner(c_idx, c_center, c_w) in stencil {
+        if c_w <= 1e-6 {
             continue;
         }
-        let p1 = add3(corner.center, mul3(d, t_upper));
+        let p1 = add3(c_center, mul3(d, t_upper));
         let seg = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let seg_len = dot3(seg, seg).sqrt();
         let (seg_dir, len) = if seg_len > 1e-6 {
@@ -621,62 +600,237 @@ fn merge_trilinear_fix(
         } else {
             (d, fallback_len.max(1e-4))
         };
-        let (r_seg, hit) = trace_gi_segment(ctx, p0, seg_dir, (1e-4, len), false);
-        let (r_c, v_c) = if hit {
-            (r_seg, 0.0)
-        } else if let Some(idx) = corner.idx {
-            (coarse[idx].0[dir_idx], coarse[idx].1[dir_idx])
+        let (r_seg, hit, rho_seg) = trace_gi_segment(ctx, p0, seg_dir, (1e-4, len), false);
+        let b = if hit {
+            ProbeBin::new(r_seg, 0.0, rho_seg)
+        } else if let Some(idx) = c_idx {
+            coarse[idx][dir_idx]
         } else {
-            (eval_sky_env(seg_dir, &ctx.scene.light_env), 1.0)
+            ProbeBin::new(eval_sky_env(seg_dir, &ctx.scene.light_env), 1.0, [0.0; 3])
         };
-        r_sum[0] += corner.weight * r_c[0];
-        r_sum[1] += corner.weight * r_c[1];
-        r_sum[2] += corner.weight * r_c[2];
-        v_sum += corner.weight * v_c;
-        w_sum += corner.weight;
+        acc.add_scaled(b, c_w);
+        w_sum += c_w;
     }
     if w_sum > 1e-6 {
-        let inv = 1.0 / w_sum;
-        (
-            [r_sum[0] * inv, r_sum[1] * inv, r_sum[2] * inv],
-            v_sum * inv,
-        )
+        acc.scaled(1.0 / w_sum)
     } else {
-        let (r_seg, hit) = trace_gi_segment(ctx, p0, d, (1e-4, fallback_len.max(2e-4)), true);
-        (r_seg, if hit { 0.0 } else { 1.0 })
+        let (rad, hit, rho) = trace_gi_segment(ctx, p0, d, (1e-4, fallback_len.max(2e-4)), true);
+        ProbeBin::new(rad, if hit { 0.0 } else { 1.0 }, rho)
     }
+}
+
+struct DsaProbeCtx<'a> {
+    scene: &'a GiSceneRef<'a>,
+    list0: &'a [ProbeKey],
+    keys0: &'a HashMap<ProbeKey, usize>,
+    dirs_l1: &'a [[f64; 3]],
+    cell0: f64,
+    bins: &'a [Vec<ProbeBin>],
+    prev_irrad: Option<&'a [[f64; 3]]>,
+}
+
+/// GEODE-accelerated sparse probe infinite-bounce surface radiosity DSA equilibrium.
+fn apply_geode_infinite_bounce_dsa(
+    ctx: &DsaProbeCtx<'_>,
+    level0: &mut HashMap<ProbeKey, Vec<[f32; 3]>>,
+    accel: Option<&Arc<dyn PhysicsAccelerator>>,
+) -> (usize, bool) {
+    let n = ctx.list0.len();
+    if n == 0 {
+        return (0, false);
+    }
+    let centers: Vec<[f64; 3]> = ctx
+        .list0
+        .iter()
+        .map(|&k| probe_center(k, ctx.cell0))
+        .collect();
+    let node_pos: Vec<[f32; 3]> = centers
+        .iter()
+        .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
+        .collect();
+    let (mut r_eff, mut occ_frac, mut e_src) = (vec![[0.0; 3]; n], vec![0.0; n], vec![[0.0; 3]; n]);
+    let mut has_any_bounce = false;
+
+    for (i, &k) in ctx.list0.iter().enumerate() {
+        let nrm = side_bucket_normal(k.3);
+        let (mut cos_w, mut occ_sum, mut e_sum, mut rho_sum) = (0.0, 0.0, [0.0; 3], [0.0; 3]);
+        for (b, &d) in ctx.bins[i].iter().zip(ctx.dirs_l1) {
+            let nd = dot3(nrm, d).max(0.0);
+            if nd <= 0.0 {
+                continue;
+            }
+            cos_w += nd;
+            occ_sum += nd * f64::from((1.0 - b.vis).clamp(0.0, 1.0));
+            for ch in 0..3 {
+                e_sum[ch] += nd * f64::from(b.rad[ch].max(0.0));
+                rho_sum[ch] += nd * f64::from(b.rho[ch].clamp(0.0, 0.92));
+            }
+        }
+        if cos_w > 1e-6 {
+            let inv = 1.0 / cos_w;
+            occ_frac[i] = (occ_sum * inv).clamp(0.0, 1.0);
+            for ch in 0..3 {
+                let e_cur = e_sum[ch] * inv;
+                let e_delta = ctx
+                    .prev_irrad
+                    .map_or(e_cur, |p| (e_cur - p[i][ch]).max(0.0));
+                r_eff[i][ch] = (rho_sum[ch] * inv).clamp(0.0, 0.92);
+                e_src[i][ch] = e_delta;
+                has_any_bounce |= r_eff[i][ch] * e_delta > 1e-8;
+            }
+        }
+    }
+    if !has_any_bounce {
+        return (0, false);
+    }
+
+    let mut raw_edges: Vec<(u32, u32, f64, f32, [f32; 3])> = Vec::new();
+    let los_clear = |p_u: [f64; 3], p_v: [f64; 3]| -> Option<(f64, [f32; 3])> {
+        let diff = [0, 1, 2].map(|a| p_v[a] - p_u[a]);
+        let dist = dot3(diff, diff).sqrt();
+        if dist <= 1e-6 {
+            return None;
+        }
+        let dir = mul3(diff, 1.0 / dist);
+        ctx.scene
+            .bvh
+            .first_hit(p_u, dir, 1e-4, (dist - 1e-4).max(2e-4))
+            .is_none()
+            .then_some((dist, [dir[0] as f32, dir[1] as f32, dir[2] as f32]))
+    };
+
+    for (u, &k) in ctx.list0.iter().enumerate() {
+        for (dx, dy, dz) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            if let Some(&v) = ctx.keys0.get(&ProbeKey(k.0 + dx, k.1 + dy, k.2 + dz, k.3))
+                && let Some((dist, dir)) = los_clear(centers[u], centers[v])
+            {
+                raw_edges.push((u.min(v) as u32, u.max(v) as u32, 0.35, dist as f32, dir));
+            }
+        }
+    }
+
+    let mut coarse_buckets: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    for (u, &k) in ctx.list0.iter().enumerate() {
+        let e = coarse_buckets
+            .entry((k.0.div_euclid(4), k.1.div_euclid(4), k.2.div_euclid(4)))
+            .or_default();
+        if e.len() < 12 {
+            e.push(u);
+        }
+    }
+    for members in coarse_buckets.values() {
+        for (ia, &u) in members.iter().enumerate() {
+            let nu = side_bucket_normal(ctx.list0[u].3);
+            for &v in &members[ia + 1..] {
+                if ctx.list0[u].3 == ctx.list0[v].3 {
+                    continue;
+                }
+                let nv = side_bucket_normal(ctx.list0[v].3);
+                if let Some((dist, dir)) = los_clear(centers[u], centers[v]) {
+                    let duv = [f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])];
+                    let (cu, cv) = (dot3(nu, duv), -dot3(nv, duv));
+                    if cu > 0.1 && cv > 0.1 {
+                        raw_edges.push((
+                            u.min(v) as u32,
+                            u.max(v) as u32,
+                            (0.25 * cu * cv).min(0.25),
+                            dist as f32,
+                            dir,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let (mut total_iters, mut used_accel, mut delta_rgb) = (0usize, false, vec![[0.0f32; 3]; n]);
+    for ch in 0..3 {
+        let mass: Vec<f64> = (0..n).map(|i| (1.0 - r_eff[i][ch]).max(0.08)).collect();
+        let rhs: Vec<f64> = (0..n).map(|i| r_eff[i][ch] * e_src[i][ch]).collect();
+        let mut diag = mass.clone();
+        let mut edges = Vec::with_capacity(raw_edges.len());
+        for &(u, v, base_w, len, dir) in &raw_edges {
+            let w = base_w * r_eff[u as usize][ch].min(r_eff[v as usize][ch]);
+            if w > 1e-6 {
+                edges.push((u, v, w, len, dir));
+                diag[u as usize] += w;
+                diag[v as usize] += w;
+            }
+        }
+        let sys = SparseSpdScalarSystem {
+            n,
+            diag,
+            mass,
+            ext: vec![0.0; n],
+            edges,
+            node_pos: node_pos.clone(),
+            coupling_kind: PhysicsCouplingKind::ScalarFlux,
+            edge_iso_ratio: None,
+        };
+        let pre = ScalarSpdPreconditioner::build(&sys, None, accel);
+        let mut sol = vec![0.0; n];
+        let rep = solve_spd_scalar_pcg(&sys, &pre, &rhs, &mut sol, 1e-5, 64);
+        total_iters += rep.iters;
+        used_accel |= rep.accelerator_used;
+        for i in 0..n {
+            delta_rgb[i][ch] = sol[i].max(0.0) as f32;
+        }
+    }
+
+    for (i, &k) in ctx.list0.iter().enumerate() {
+        if occ_frac[i] <= 1e-4 {
+            continue;
+        }
+        let scale = (1.0 / occ_frac[i]).min(4.0) as f32;
+        if let Some(rad_bins) = level0.get_mut(&k) {
+            for (r, b) in rad_bins.iter_mut().zip(&ctx.bins[i]) {
+                let w_occ = (1.0 - b.vis).clamp(0.0, 1.0) * scale;
+                if w_occ > 0.0 {
+                    for ch in 0..3 {
+                        r[ch] += w_occ * delta_rgb[i][ch];
+                    }
+                }
+            }
+        }
+    }
+    (total_iters, used_accel)
 }
 
 #[inline]
 fn probe_center(k: ProbeKey, cell: f64) -> [f64; 3] {
     [
-        (f64::from(k.ix) + 0.5) * cell,
-        (f64::from(k.iy) + 0.5) * cell,
-        (f64::from(k.iz) + 0.5) * cell,
+        (f64::from(k.0) + 0.5) * cell,
+        (f64::from(k.1) + 0.5) * cell,
+        (f64::from(k.2) + 0.5) * cell,
     ]
+}
+
+const SIDE_NORMALS: [[f64; 3]; 6] = [
+    [1.0, 0.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [0.0, 0.0, -1.0],
+];
+
+#[inline]
+fn side_bucket_normal(side: u8) -> [f64; 3] {
+    SIDE_NORMALS[(side as usize).min(5)]
 }
 
 #[inline]
 fn normal_side_bucket(n: [f64; 3]) -> u8 {
     let u = normalize_or(n, [0.0, 1.0, 0.0]);
     let (ax, ay, az) = (u[0].abs(), u[1].abs(), u[2].abs());
-    if ax >= ay && ax >= az {
-        if u[0] >= 0.0 {
-            0
-        } else {
-            1
-        }
+    let (axis, val) = if ax >= ay && ax >= az {
+        (0, u[0])
     } else if ay >= az {
-        if u[1] >= 0.0 {
-            2
-        } else {
-            3
-        }
-    } else if u[2] >= 0.0 {
-        4
+        (2, u[1])
     } else {
-        5
-    }
+        (4, u[2])
+    };
+    axis + u8::from(val < 0.0)
 }
 
 fn build_nested_octa_dirs() -> [Vec<[f64; 3]>; 3] {
@@ -692,10 +846,9 @@ fn build_nested_octa_dirs() -> [Vec<[f64; 3]>; 3] {
             ]);
         } else {
             let hs = 0.5 * span;
-            emit_quad(u0, v0, hs, depth - 1, s, out);
-            emit_quad(u0 + hs, v0, hs, depth - 1, s, out);
-            emit_quad(u0, v0 + hs, hs, depth - 1, s, out);
-            emit_quad(u0 + hs, v0 + hs, hs, depth - 1, s, out);
+            for (du, dv) in [(0.0, 0.0), (hs, 0.0), (0.0, hs), (hs, hs)] {
+                emit_quad(u0 + du, v0 + dv, hs, depth - 1, s, out);
+            }
         }
     }
     let build = |level: usize| {
@@ -735,8 +888,6 @@ mod tests {
                 assert!((g[2] - 0.5).abs() < 1e-5, "white furnace B={}", g[2]);
             }
         }
-
-        // Directional glossy test: bright red wall in +X/+Y reflection direction, cool blue in -X/+Y.
         let env_bins: Vec<[f32; 3]> = dirs
             .iter()
             .map(|&d| {
@@ -747,7 +898,6 @@ mod tests {
                 }
             })
             .collect();
-        // Viewing from -X/+Y -> mirror reflection points toward +X/+Y (bright red wall).
         let view_toward_red = normalize_or([-0.7, 0.7, 0.0], n);
         let diff = integrate_cosine_hemisphere(&env_bins, &dirs, n);
         let gloss_sharp = integrate_ggx_lobe(&env_bins, &dirs, n, view_toward_red, 0.22);
@@ -801,11 +951,142 @@ mod tests {
         );
         assert!(
             irr[0] > irr[2] * 1.5,
-            "red wall should bleed warm diffuse GI onto nearby floor: {irr:?}"
+            "red wall should bleed warm diffuse GI: {irr:?}"
         );
         assert!(
             gloss[0] > gloss[2] * 2.0,
-            "RCPG glossy reflection toward red wall should be strongly red: {gloss:?}"
+            "RCPG glossy reflection should be red: {gloss:?}"
         );
+    }
+
+    #[test]
+    fn geode_infinite_bounce_dsa_boosts_closed_room_and_blocks_thin_wall_leaks() {
+        // Thin partition wall at x = 0 separates a sunlit room (x < 0, illuminated from -X/+Y)
+        // from a completely enclosed dark room (x in [0, 2], roofed and walled on all sides).
+        let mut p = Vec::new();
+        let mut tris = Vec::new();
+        let mut tri_normals = Vec::new();
+        let mut add_quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], n: [f64; 3]| {
+            let base = p.len() as u32;
+            p.extend_from_slice(&[a, b, c, d]);
+            tris.push([base, base + 1, base + 2]);
+            tris.push([base, base + 2, base + 3]);
+            tri_normals.extend_from_slice(&[n, n]);
+        };
+        // Thin partition wall at x = 0
+        add_quad(
+            [0.0, 0.0, -2.5],
+            [0.0, 0.0, 2.5],
+            [0.0, 3.0, 2.5],
+            [0.0, 3.0, -2.5],
+            [-1.0, 0.0, 0.0],
+        );
+        // Sunlit room back wall (x = -2) & partial ceiling so sunlight enters from -X/+Y
+        add_quad(
+            [-2.0, 0.0, -2.5],
+            [-2.0, 0.0, 2.5],
+            [-2.0, 1.4, 2.5],
+            [-2.0, 1.4, -2.5],
+            [1.0, 0.0, 0.0],
+        );
+        // Enclosed dark room (x in [0, 2], y in [0, 3], z in [-2.5, 2.5])
+        add_quad(
+            [2.0, 0.0, -2.5],
+            [2.0, 0.0, 2.5],
+            [2.0, 3.0, 2.5],
+            [2.0, 3.0, -2.5],
+            [-1.0, 0.0, 0.0],
+        );
+        add_quad(
+            [0.0, 3.0, -2.5],
+            [2.0, 3.0, -2.5],
+            [2.0, 3.0, 2.5],
+            [0.0, 3.0, 2.5],
+            [0.0, -1.0, 0.0],
+        );
+        add_quad(
+            [0.0, 0.0, -2.5],
+            [2.0, 0.0, -2.5],
+            [2.0, 3.0, -2.5],
+            [0.0, 3.0, -2.5],
+            [0.0, 0.0, 1.0],
+        );
+        add_quad(
+            [0.0, 0.0, 2.5],
+            [2.0, 0.0, 2.5],
+            [2.0, 3.0, 2.5],
+            [0.0, 3.0, 2.5],
+            [0.0, 0.0, -1.0],
+        );
+
+        let mut wall_mat = SurfaceMaterial::from_albedo([0.85, 0.80, 0.72]);
+        wall_mat.roughness = 0.9;
+        let tri_materials = vec![wall_mat; tris.len()];
+        let bvh = TriangleBvh::build(&p, &tris);
+        let scene = GiSceneRef {
+            bvh: &bvh,
+            tri_normals: &tri_normals,
+            tri_materials: &tri_materials,
+            ground_y: 0.0,
+            light_env: DirectLightEnv {
+                light_dir: normalize_or([-0.8, 0.6, 0.0], [0.0, 1.0, 0.0]),
+                light_radiance: [10.0, 9.0, 8.0],
+                sky_ambient: [0.0, 0.0, 0.0],
+                ground_ambient: [0.0, 0.0, 0.0],
+            },
+            enable_shadows: true,
+        };
+        let lit_pt = ([-0.6, 0.05, 0.0], [0.0, 1.0, 0.0]);
+        let lit_wall = ([-0.1, 1.2, 0.0], [-1.0, 0.0, 0.0]);
+        let dark_wall = ([0.15, 1.2, 0.0], [1.0, 0.0, 0.0]);
+        let hits = vec![lit_pt, lit_wall, dark_wall];
+
+        let rc_1 =
+            SplitRadianceCascades3D::build_with_geode_dsa(&scene, &hits, 0.4, 1, false, None);
+        let rc_dsa =
+            SplitRadianceCascades3D::build_with_geode_dsa(&scene, &hits, 0.4, 1, true, None);
+        let e1 = rc_1.sample_irradiance(lit_pt.0, lit_pt.1, &scene.light_env);
+        let e_dsa = rc_dsa.sample_irradiance(lit_pt.0, lit_pt.1, &scene.light_env);
+        assert!(
+            e_dsa[0] > e1[0] * 1.15 && e_dsa[1] > e1[1] * 1.15,
+            "GEODE infinite-bounce DSA must recover multi-bounce diffuse tail: e1={e1:?} e_dsa={e_dsa:?}"
+        );
+        let e_dark = rc_dsa.sample_irradiance(dark_wall.0, dark_wall.1, &scene.light_env);
+        assert!(
+            e_dark[0] < e_dsa[0] * 0.05,
+            "thin partition wall must not leak sunlit room energy to dark side: dark={e_dark:?} lit={e_dsa:?}"
+        );
+
+        // Open-sky white-furnace invariance: no walls -> DSA adds zero spurious energy.
+        let empty_bvh = TriangleBvh::build(&[], &[]);
+        let sky_scene = GiSceneRef {
+            bvh: &empty_bvh,
+            tri_normals: &[],
+            tri_materials: &[],
+            ground_y: -1000.0,
+            light_env: DirectLightEnv {
+                light_dir: [0.0, 1.0, 0.0],
+                light_radiance: [0.0, 0.0, 0.0],
+                sky_ambient: [1.0, 1.0, 1.0],
+                ground_ambient: [1.0, 1.0, 1.0],
+            },
+            enable_shadows: false,
+        };
+        let rc_sky = SplitRadianceCascades3D::build_with_geode_dsa(
+            &sky_scene,
+            &[([0.0, 1.0, 0.0], [0.0, 1.0, 0.0])],
+            0.5,
+            1,
+            true,
+            None,
+        );
+        let e_sky =
+            rc_sky.sample_irradiance([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], &sky_scene.light_env);
+        for c in 0..3 {
+            assert!(
+                (e_sky[c] - 1.0).abs() < 1e-4,
+                "open-sky white furnace must remain exact 1.0 with DSA enabled: {e_sky:?}"
+            );
+        }
     }
 }

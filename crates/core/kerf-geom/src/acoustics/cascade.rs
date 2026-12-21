@@ -61,13 +61,112 @@ pub struct AcousticCascadeResponse {
 }
 
 #[derive(Clone, Copy, Default)]
-struct CascadeBin {
+struct ArrivalSlot {
     /// 3-band reflected acoustic energy `[low, mid, high]`.
     energy: [f64; 3],
     /// Energy-weighted arrival delay sum $\sum E \cdot \tau$.
     delay_weighted: f64,
+}
+
+impl ArrivalSlot {
+    #[inline]
+    fn mean_energy(self) -> f64 {
+        (self.energy[0] + self.energy[1] + self.energy[2]) / 3.0
+    }
+
+    #[inline]
+    fn mean_delay(self) -> f64 {
+        let e = self.mean_energy();
+        if e > 1e-18 {
+            self.delay_weighted / e
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn scaled(self, s: f64) -> Self {
+        Self {
+            energy: [self.energy[0] * s, self.energy[1] * s, self.energy[2] * s],
+            delay_weighted: self.delay_weighted * s,
+        }
+    }
+
+    #[inline]
+    fn add_assign(&mut self, other: Self) {
+        for b in 0..3 {
+            self.energy[b] += other.energy[b];
+        }
+        self.delay_weighted += other.delay_weighted;
+    }
+}
+
+/// 2-slot bimodal arrival bin: keeps distinct near/far echoes separated by more than `merge_dt`
+/// from collapsing into a nonexistent phantom midpoint echo.
+#[derive(Clone, Copy, Default)]
+struct CascadeBin {
+    slots: [ArrivalSlot; 2],
     /// Residual open-ray visibility (`1` = missed geometry in segment, `0` = occluded).
     vis: f64,
+}
+
+impl CascadeBin {
+    fn from_single(energy: [f64; 3], delay_weighted: f64, vis: f64) -> Self {
+        Self {
+            slots: [
+                ArrivalSlot {
+                    energy,
+                    delay_weighted,
+                },
+                ArrivalSlot::default(),
+            ],
+            vis,
+        }
+    }
+
+    fn insert_slot(&mut self, incoming: ArrivalSlot, merge_dt: f64) {
+        let e_in = incoming.mean_energy();
+        if e_in <= 1e-18 {
+            return;
+        }
+        let d_in = incoming.delay_weighted / e_in;
+        let e0 = self.slots[0].mean_energy();
+        let e1 = self.slots[1].mean_energy();
+        if e0 <= 1e-18 {
+            self.slots[0] = incoming;
+            return;
+        }
+        let d0 = self.slots[0].mean_delay();
+        if (d_in - d0).abs() <= merge_dt {
+            self.slots[0].add_assign(incoming);
+            return;
+        }
+        if e1 <= 1e-18 {
+            self.slots[1] = incoming;
+            if d_in < d0 {
+                self.slots.swap(0, 1);
+            }
+            return;
+        }
+        let d1 = self.slots[1].mean_delay();
+        if (d_in - d0).abs() <= (d_in - d1).abs() {
+            self.slots[0].add_assign(incoming);
+        } else {
+            self.slots[1].add_assign(incoming);
+        }
+        if self.slots[1].mean_delay() < self.slots[0].mean_delay() {
+            self.slots.swap(0, 1);
+        }
+    }
+
+    fn accumulate_weighted(&mut self, other: &Self, weight: f64, merge_dt: f64) {
+        if weight <= 0.0 {
+            return;
+        }
+        for s in other.slots {
+            self.insert_slot(s.scaled(weight), merge_dt);
+        }
+    }
 }
 
 fn build_nested_octa_dirs() -> [Vec<[f64; 3]>; 3] {
@@ -186,31 +285,19 @@ fn trace_acoustic_segment(
     }
 
     if !hit_any {
-        return CascadeBin {
-            energy: [0.0; 3],
-            delay_weighted: 0.0,
-            vis: 1.0,
-        };
+        return CascadeBin::from_single([0.0; 3], 0.0, 1.0);
     }
 
     let p_hit = add3(orig, mul3(dir, best_t));
     let to_emit = sub3(emitter.position, p_hit);
     let d_emit = dot3(to_emit, to_emit).sqrt();
     if d_emit <= 1e-5 {
-        return CascadeBin {
-            energy: [0.0; 3],
-            delay_weighted: 0.0,
-            vis: 0.0,
-        };
+        return CascadeBin::from_single([0.0; 3], 0.0, 0.0);
     }
     let l_dir = mul3(to_emit, 1.0 / d_emit);
     let cos_inc = dot3(hit_n, l_dir).max(0.0);
     if cos_inc <= 1e-5 {
-        return CascadeBin {
-            energy: [0.0; 3],
-            delay_weighted: 0.0,
-            vis: 0.0,
-        };
+        return CascadeBin::from_single([0.0; 3], 0.0, 0.0);
     }
 
     // Check line-of-sight from surface hit to emitter (with acoustic transmission through thin walls).
@@ -250,11 +337,7 @@ fn trace_acoustic_segment(
 
     let energy = [0, 1, 2].map(|b| src_gain * rolloff * air[b] * refl[b] * shadow_trans[b] * brdf);
     let e_mean = (energy[0] + energy[1] + energy[2]) / 3.0;
-    CascadeBin {
-        energy,
-        delay_weighted: e_mean * delay,
-        vis: 0.0,
-    }
+    CascadeBin::from_single(energy, e_mean * delay, 0.0)
 }
 
 /// Solve deterministic 3-level Retarded-Time Acoustic Radiance Cascades around `listener`.
@@ -270,6 +353,9 @@ pub fn solve_acoustic_radiance_cascade(
     let t2 = 5.2 * h;
     let t_far = cfg.max_distance_m.max(t2 + h);
     let center = listener.pose.trans;
+    let n_bins = cfg.echogram_bins.max(4);
+    let dur = cfg.echogram_duration_sec.max(0.05);
+    let merge_dt = (0.5 * dur / (n_bins as f64)).max(0.0025);
 
     // Level 2: single central far-field probe (128 directions over [t2, t_far]).
     let dirs2 = &dir_levels[2];
@@ -298,11 +384,8 @@ pub fn solve_acoustic_radiance_cascade(
                         let d = dirs2[ca];
                         let near = trace_acoustic_segment(scene, emitter, p_c, d, t1, t2);
                         let far = l2[ca];
-                        for b in 0..3 {
-                            acc.energy[b] += 0.25 * (near.energy[b] + near.vis * far.energy[b]);
-                        }
-                        acc.delay_weighted +=
-                            0.25 * (near.delay_weighted + near.vis * far.delay_weighted);
+                        acc.accumulate_weighted(&near, 0.25, merge_dt);
+                        acc.accumulate_weighted(&far, 0.25 * near.vis, merge_dt);
                         acc.vis += 0.25 * near.vis * far.vis;
                     }
                     *bin_slot = acc;
@@ -312,13 +395,11 @@ pub fn solve_acoustic_radiance_cascade(
         }
     }
 
-    // Level 0: listener center probe (32 directions) merging [0.05, t1] with 8-corner L1 average.
-    let mut l0_bins = vec![CascadeBin::default(); dirs1.len()];
+    // Level 0: listener center probe (32 directions) merging [0.05, t1] with 8-corner L1 average
+    // while keeping near and far arrival clusters distinct (zero phantom midpoint echoes).
     let mut total_energy = [0.0f64; 3];
     let mut total_delay_w = 0.0f64;
     let mut dir_vec_world = [0.0f64; 3];
-    let n_bins = cfg.echogram_bins.max(4);
-    let dur = cfg.echogram_duration_sec.max(0.05);
     let mut echogram = vec![[0.0f64; 3]; n_bins];
     let inv_n_dirs = 1.0 / (dirs1.len() as f64);
 
@@ -334,48 +415,49 @@ pub fn solve_acoustic_radiance_cascade(
         let near = trace_acoustic_segment(scene, emitter, center, d, 0.05, t1);
         let mut far = CascadeBin::default();
         for corner in &l1_corners {
-            let cb = corner[a];
-            for b in 0..3 {
-                far.energy[b] += 0.125 * cb.energy[b];
-            }
-            far.delay_weighted += 0.125 * cb.delay_weighted;
-            far.vis += 0.125 * cb.vis;
+            far.accumulate_weighted(&corner[a], 0.125, merge_dt);
+            far.vis += 0.125 * corner[a].vis;
         }
         let mut merged = CascadeBin {
-            energy: [0, 1, 2].map(|b| near.energy[b] + near.vis * far.energy[b]),
-            delay_weighted: near.delay_weighted + near.vis * far.delay_weighted,
+            slots: [ArrivalSlot::default(); 2],
             vis: near.vis * far.vis,
         };
-        for b in 0..3 {
-            merged.energy[b] *= inv_n_dirs;
-            total_energy[b] += merged.energy[b];
-        }
-        merged.delay_weighted *= inv_n_dirs;
-        total_delay_w += merged.delay_weighted;
-        l0_bins[a] = merged;
+        merged.accumulate_weighted(&near, inv_n_dirs, merge_dt);
+        merged.accumulate_weighted(&far, inv_n_dirs * near.vis, merge_dt);
 
-        let e_mean = (merged.energy[0] + merged.energy[1] + merged.energy[2]) / 3.0;
-        if e_mean > 1e-12 {
-            let delay = (merged.delay_weighted / e_mean).max(0.0);
+        let dir_local = try_unit3(inv_rot.rotate_vec(d)).unwrap_or([0.0, 0.0, 1.0]);
+        for (slot_idx, slot) in merged.slots.iter().enumerate() {
+            let e_mean = slot.mean_energy();
+            if e_mean <= 1e-12 {
+                continue;
+            }
+            for b in 0..3 {
+                total_energy[b] += slot.energy[b];
+            }
+            total_delay_w += slot.delay_weighted;
+            let delay = (slot.delay_weighted / e_mean).max(0.0);
             let bi = ((delay / dur) * (n_bins as f64)).floor() as usize;
             if bi < n_bins {
                 for b in 0..3 {
-                    echogram[bi][b] += merged.energy[b];
+                    echogram[bi][b] += slot.energy[b];
                 }
             }
             dir_vec_world = add3(dir_vec_world, mul3(d, e_mean));
-            let dir_local = try_unit3(inv_rot.rotate_vec(d)).unwrap_or([0.0, 0.0, 1.0]);
             taps.push((
                 e_mean,
                 EarlyReflection {
                     delay_sec: delay,
                     distance_m: delay * c_sound,
-                    order: if near.vis < 0.5 { 1 } else { 2 },
+                    order: if slot_idx == 0 && near.vis < 0.5 {
+                        1
+                    } else {
+                        2
+                    },
                     gain: e_mean.sqrt(),
                     band_gains: [
-                        merged.energy[0].sqrt(),
-                        merged.energy[1].sqrt(),
-                        merged.energy[2].sqrt(),
+                        slot.energy[0].sqrt(),
+                        slot.energy[1].sqrt(),
+                        slot.energy[2].sqrt(),
                     ],
                     direction_listener: dir_local,
                 },
@@ -476,5 +558,67 @@ mod tests {
         let resp_hard_2 =
             solve_acoustic_radiance_cascade(&scene_concrete, &emitter, listener, &cfg);
         assert_eq!(resp_hard, resp_hard_2);
+    }
+
+    #[test]
+    fn bimodal_cascade_bin_preserves_distinct_near_and_far_echoes_without_phantom_midpoint() {
+        // Near baffle at x = +3.5 m (blocking only y > 0 half) and far wall at x = +16.0 m.
+        // Rays in the +X cone split between near (t ~ 0.02 s) and far (t ~ 0.093 s); bimodal
+        // clustering must keep both arrivals distinct instead of averaging into a phantom 0.056 s echo.
+        let p = vec![
+            // Near half-baffle at x = 3.5, y in [0.1, 6.0], z in [-4.0, 4.0]
+            [3.5, 0.1, -4.0],
+            [3.5, 0.1, 4.0],
+            [3.5, 6.0, 4.0],
+            [3.5, 6.0, -4.0],
+            // Far full wall at x = 16.0, y in [-12.0, 12.0], z in [-12.0, 12.0]
+            [16.0, -12.0, -12.0],
+            [16.0, -12.0, 12.0],
+            [16.0, 12.0, 12.0],
+            [16.0, 12.0, -12.0],
+        ];
+        let tris = vec![[0u32, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let normals = vec![[-1.0, 0.0, 0.0]; 4];
+        let bvh = TriangleBvh::build(&p, &tris);
+        let mut scene = AcousticScene::new(&bvh, &normals);
+        scene.default_material = AcousticMaterial::CONCRETE;
+
+        let emitter = AcousticEmitter::new("clap", [0.0, 0.0, 0.0], [0.0; 3]);
+        let listener = AcousticListener::new(Se3::from_translation([0.0, 0.0, 0.0]), [0.0; 3]);
+        let cfg = AcousticRadianceCascadeConfig {
+            cell_size_m: 1.0,
+            max_distance_m: 30.0,
+            echogram_bins: 64,
+            echogram_duration_sec: 0.16,
+            max_taps: 32,
+        };
+        let resp = solve_acoustic_radiance_cascade(&scene, &emitter, listener, &cfg);
+        let has_near = resp
+            .early_taps
+            .iter()
+            .any(|t| (0.015..=0.032).contains(&t.delay_sec) && t.gain > 1e-4);
+        let has_far = resp
+            .early_taps
+            .iter()
+            .any(|t| (0.085..=0.115).contains(&t.delay_sec) && t.gain > 1e-4);
+        let has_phantom_mid = resp
+            .early_taps
+            .iter()
+            .any(|t| (0.045..=0.072).contains(&t.delay_sec) && t.gain > 1e-4);
+        assert!(
+            has_near,
+            "expected near baffle echo around 20 ms: {:?}",
+            resp.early_taps
+        );
+        assert!(
+            has_far,
+            "expected far wall echo around 95 ms: {:?}",
+            resp.early_taps
+        );
+        assert!(
+            !has_phantom_mid,
+            "bimodal ARC must not synthesize a phantom midpoint echo between 45-72 ms: {:?}",
+            resp.early_taps
+        );
     }
 }

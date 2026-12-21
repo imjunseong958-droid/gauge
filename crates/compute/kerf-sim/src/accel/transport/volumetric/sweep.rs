@@ -686,37 +686,6 @@ pub(super) fn rc3d_sweep_adjoint_rgb(
     (adj_src, adj_sky, adj_ground)
 }
 
-#[inline]
-pub(super) fn redheffer_slab_rt(dtau: f64, albedo: f64) -> (f64, f64) {
-    let t = dtau.max(0.0);
-    if t <= 1e-12 {
-        return (0.0, 1.0);
-    }
-    let one_m_w = 1.0 - albedo.clamp(0.0, 1.0);
-    if one_m_w <= 1e-10 {
-        let r = t / (2.0 + t);
-        return (r, 1.0 - r);
-    }
-    let k = one_m_w.sqrt();
-    let r_inf = (1.0 - k) / (1.0 + k);
-    let e = (-k * t).exp();
-    let (e2, r2) = (e * e, r_inf * r_inf);
-    let denom = (1.0 - r2 * e2).max(1e-15);
-    (
-        (r_inf * (1.0 - e2) / denom).clamp(0.0, 1.0),
-        ((1.0 - r2) * e / denom).clamp(0.0, 1.0),
-    )
-}
-
-#[inline]
-pub(super) fn redheffer_star_merge_rt(ra: f64, ta: f64, rb: f64, tb: f64) -> (f64, f64) {
-    let inv = 1.0 / (1.0 - ra * rb).max(1e-12);
-    (
-        (ra + ta * ta * rb * inv).clamp(0.0, 1.0),
-        (ta * tb * inv).clamp(0.0, 1.0),
-    )
-}
-
 /// Track 17 — Single-shot 3D Volumetric Redheffer `(R, T)` Star-Product Cascade.
 pub(super) fn rc3d_redheffer_single_shot_rgb(
     field: &Rc3dField<'_>,
@@ -733,7 +702,7 @@ pub(super) fn rc3d_redheffer_single_shot_rgb(
         let tau = if b_bal > 1e-12 { -b_bal.ln() } else { 28.0 };
         let (mut r, mut t) = ([0.0; 3], [0.0; 3]);
         for ch in 0..3 {
-            (r[ch], t[ch]) = redheffer_slab_rt(tau, albedo[ch]);
+            (r[ch], t[ch]) = super::super::redheffer_slab_2port(tau, albedo[ch]);
         }
         (l_bal, r, t, exited)
     };
@@ -809,8 +778,10 @@ pub(super) fn rc3d_redheffer_single_shot_rgb(
                                 (lf, rf, tf)
                             };
                             for ch in 0..3 {
-                                let (rm, tm) =
-                                    redheffer_star_merge_rt(ra[ch], ta[ch], rb[ch], tb[ch]);
+                                let (rm, _, tm) = super::super::redheffer_star_merge_2port(
+                                    (ra[ch], ra[ch], ta[ch]),
+                                    (rb[ch], rb[ch], tb[ch]),
+                                );
                                 let inv = 1.0 / (1.0 - ra[ch] * rb[ch]).max(1e-12);
                                 l_avg[ch] +=
                                     0.25 * (la[ch] + ta[ch] * (lb[ch] + rb[ch] * la[ch]) * inv);

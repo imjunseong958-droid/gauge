@@ -94,20 +94,15 @@ impl SparseSpdScalarSystem {
         let mut stiff_ratio = Vec::with_capacity(self.n);
         let mut free_mask = Vec::with_capacity(self.n);
         for i in 0..self.n {
-            let d = (self.diag[i] as f32).max(1e-12);
-            let m = (self.mass[i] as f32).max(0.0);
-            let ex = (self.ext[i] as f32).max(0.0);
-            let k_edge = (d - m - ex).max(0.0);
-            let mut mp = [0.0f32; 9];
-            mp[0] = d;
-            let mut mm = [0.0f32; 9];
-            mm[0] = m;
-            let mut me = [0.0f32; 9];
-            me[0] = ex;
-            d_phys.push(mp);
-            d_mass.push(mm);
-            d_ext.push(me);
-            stiff_ratio.push((k_edge / d).clamp(0.0, 1.0));
+            let (d, m, ex) = (
+                (self.diag[i] as f32).max(1e-12),
+                (self.mass[i] as f32).max(0.0),
+                (self.ext[i] as f32).max(0.0),
+            );
+            d_phys.push([d, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            d_mass.push([m, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            d_ext.push([ex, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            stiff_ratio.push(((d - m - ex).max(0.0) / d).clamp(0.0, 1.0));
             free_mask.push(self.diag[i] > 0.0);
         }
         let has_mass = self.mass.iter().any(|&v| v > 0.0);
@@ -165,30 +160,13 @@ impl SparseSpdScalarSystem {
         let cell_vol = h * h * h;
         let alpha_3d = boundary_alpha.max(0.0);
         let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
-
-        let mut diag = vec![0.0; n];
-        let mut mass = vec![0.0; n];
+        let node_pos = grid_node_positions(dims, h);
+        let mass: Vec<f64> = (0..n).map(|id| sigma_a[id].max(0.0) * cell_vol).collect();
+        let mut diag = mass.clone();
         let mut ext = vec![0.0; n];
         let mut edges = Vec::with_capacity(n * 3);
         let mut edge_iso = Vec::with_capacity(n * 3);
         let mut has_aniso = false;
-        let mut node_pos = Vec::with_capacity(n);
-
-        for k in 0..nz {
-            for j in 0..ny {
-                for i in 0..nx {
-                    let id = idx(i, j, k);
-                    node_pos.push([
-                        (i as f32 + 0.5) * h as f32,
-                        (j as f32 + 0.5) * h as f32,
-                        (k as f32 + 0.5) * h as f32,
-                    ]);
-                    let m = sigma_a[id].max(0.0) * cell_vol;
-                    mass[id] = m;
-                    diag[id] = m;
-                }
-            }
-        }
 
         let bnd_cond = |d_val: f64| -> f64 {
             if d_val <= 1e-18 || alpha_3d <= 1e-18 {
@@ -198,18 +176,11 @@ impl SparseSpdScalarSystem {
             }
         };
 
-        let axes: [([usize; 3], [f32; 3]); 3] = [
-            ([1, 0, 0], [1.0, 0.0, 0.0]),
-            ([0, 1, 0], [0.0, 1.0, 0.0]),
-            ([0, 0, 1], [0.0, 0.0, 1.0]),
-        ];
         for k in 0..nz {
             for j in 0..ny {
                 for i in 0..nx {
-                    let u = idx(i, j, k);
-                    let du = diff_axes[u];
-                    let coords = [i, j, k];
-                    for (axis, &(step, dir)) in axes.iter().enumerate() {
+                    let (u, du, coords) = (idx(i, j, k), diff_axes[idx(i, j, k)], [i, j, k]);
+                    for (axis, &(step, dir)) in GRID_AXES_3D.iter().enumerate() {
                         let d0 = du[axis].max(0.0);
                         if coords[axis] == 0 {
                             let g = bnd_cond(d0);
@@ -233,9 +204,7 @@ impl SparseSpdScalarSystem {
                                 } else {
                                     1.0
                                 };
-                                if iso < 0.99 {
-                                    has_aniso = true;
-                                }
+                                has_aniso |= iso < 0.99;
                                 edge_iso.push(iso);
                                 diag[u] += w;
                                 diag[v] += w;
@@ -260,6 +229,236 @@ impl SparseSpdScalarSystem {
             edge_iso_ratio: has_aniso.then_some(edge_iso),
         }
     }
+
+    /// Build a 3D heterogeneous Knudsen-regime SPD scalar transport graph via the exact
+    /// Redheffer Star-Product $\to$ Cayley-Dirac admittance isomorphism $Y = (I - S)(I + S)^{-1}$.
+    ///
+    /// Unifies High-Knudsen free-streaming voids (zero spurious absorption), Low-Knudsen harmonic
+    /// 3D diffusion ($w = \frac{2 D_u D_v}{D_u + D_v} h$), thick Chandrasekhar slabs, sub-voxel
+    /// GGL2 clumping (`clumping_beta`), Marshak outer boundaries, and thin-wall / portal barriers
+    /// `face_barriers` as `(u, v, r_b, t_b)` (exact zero light leak when `t_b == 0`).
+    pub fn build_grid_cayley_dirac_3d(
+        dims: [usize; 3],
+        h: f64,
+        sigma_t: &[f64],
+        albedo: &[f64],
+        clumping_beta: Option<&[f32]>,
+        face_barriers: &[(usize, usize, f64, f64)],
+        coupling_kind: PhysicsCouplingKind,
+    ) -> Self {
+        const KNUDSEN_TAU_FLOOR: f64 = 1e-2;
+        const Y_VAC_MARSHAK: f64 = 1.5;
+        let [nx, ny, nz] = dims;
+        let n = nx * ny * nz;
+        let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+        let port_area = (h * h) / 3.0;
+        let node_pos = grid_node_positions(dims, h);
+        let half_rt: Vec<(f64, f64)> = (0..n)
+            .map(|u| {
+                let tau_raw = sigma_t[u].max(0.0) * h;
+                let tau_eff = tau_raw.max(KNUDSEN_TAU_FLOOR);
+                let w_eff =
+                    (1.0 - tau_raw * (1.0 - albedo[u].clamp(0.0, 1.0)) / tau_eff).clamp(0.0, 1.0);
+                let b = clumping_beta
+                    .and_then(|v| v.get(u).copied())
+                    .map_or(0.0, |v| f64::from(v).clamp(0.0, 2.0));
+                if b > 1e-6 {
+                    let lam_p = 1.0 + b + (b * (1.0 + b)).sqrt();
+                    let (lam_m, r_w) = ((1.0 + b) / lam_p, (b / (1.0 + b)).sqrt());
+                    let (wm, wp) = (0.5 + 0.5 * r_w, 0.5 - 0.5 * r_w);
+                    let (rm, tm) = redheffer_slab_2port(0.5 * lam_m * tau_eff, w_eff);
+                    let (rp, tp) = redheffer_slab_2port(0.5 * lam_p * tau_eff, w_eff);
+                    (wm * rm + wp * rp, wm * tm + wp * tp)
+                } else {
+                    redheffer_slab_2port(0.5 * tau_eff, w_eff)
+                }
+            })
+            .collect();
+        let barriers: BTreeMap<(usize, usize), (f64, f64)> = face_barriers
+            .iter()
+            .map(|&(a, b, rb, tb)| {
+                let r = rb.clamp(0.0, 1.0);
+                ((a.min(b), a.max(b)), (r, tb.clamp(0.0, 1.0 - r)))
+            })
+            .collect();
+        let (mut diag, mut mass, mut ext) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let mut edges = Vec::with_capacity(n * 3);
+        let add_bnd = |u: usize, mass: &mut [f64], ext: &mut [f64], diag: &mut [f64]| {
+            let p = redheffer_to_cayley_admittance(half_rt[u].0, half_rt[u].0, half_rt[u].1);
+            let inv = 1.0 / (p.g_e + p.y_r + Y_VAC_MARSHAK).max(1e-18);
+            let m = port_area * (p.y_l + p.g_e * p.y_r * inv).max(0.0);
+            let e = port_area * (p.g_e * Y_VAC_MARSHAK * inv).max(0.0);
+            mass[u] += m;
+            ext[u] += e;
+            diag[u] += m + e;
+        };
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let (u, coords) = (idx(i, j, k), [i, j, k]);
+                    let su = (half_rt[u].0, half_rt[u].0, half_rt[u].1);
+                    for (axis, &(step, dir)) in GRID_AXES_3D.iter().enumerate() {
+                        if coords[axis] == 0 {
+                            add_bnd(u, &mut mass, &mut ext, &mut diag);
+                        }
+                        if coords[axis] + 1 < dims[axis] {
+                            let v = idx(i + step[0], j + step[1], k + step[2]);
+                            let sv = (half_rt[v].0, half_rt[v].0, half_rt[v].1);
+                            let suv = match barriers.get(&(u, v)) {
+                                Some(&(rb, tb)) => redheffer_star_merge_2port(
+                                    redheffer_star_merge_2port(su, (rb, rb, tb)),
+                                    sv,
+                                ),
+                                None => redheffer_star_merge_2port(su, sv),
+                            };
+                            let p = redheffer_to_cayley_admittance(suv.0, suv.1, suv.2);
+                            let (ml, mr, w) = (
+                                port_area * p.y_l.max(0.0),
+                                port_area * p.y_r.max(0.0),
+                                port_area * p.g_e.max(0.0),
+                            );
+                            mass[u] += ml;
+                            mass[v] += mr;
+                            diag[u] += ml;
+                            diag[v] += mr;
+                            if w > 1e-18 {
+                                edges.push((u as u32, v as u32, w, h as f32, dir));
+                                diag[u] += w;
+                                diag[v] += w;
+                            }
+                        } else {
+                            add_bnd(u, &mut mass, &mut ext, &mut diag);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            n,
+            diag,
+            mass,
+            ext,
+            edges,
+            node_pos,
+            coupling_kind,
+            edge_iso_ratio: None,
+        }
+    }
+}
+
+const GRID_AXES_3D: [([usize; 3], [f32; 3]); 3] = [
+    ([1, 0, 0], [1.0, 0.0, 0.0]),
+    ([0, 1, 0], [0.0, 1.0, 0.0]),
+    ([0, 0, 1], [0.0, 0.0, 1.0]),
+];
+
+fn grid_node_positions(dims: [usize; 3], h: f64) -> Vec<[f32; 3]> {
+    let [nx, ny, nz] = dims;
+    let hf = h as f32;
+    let mut pos = Vec::with_capacity(nx * ny * nz);
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                pos.push([
+                    (i as f32 + 0.5) * hf,
+                    (j as f32 + 0.5) * hf,
+                    (k as f32 + 0.5) * hf,
+                ]);
+            }
+        }
+    }
+    pos
+}
+
+/// Exact 2-port reciprocal Cayley-Dirac admittance network $Y = (I - S)(I + S)^{-1}$ bridging
+/// Radiance Cascades' Redheffer Star-Product $S_A \star S_B$ and GEODE's Schur-complement graphs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CayleyDiracPort {
+    pub y_l: f64,
+    pub y_r: f64,
+    pub g_e: f64,
+}
+
+/// Exact symmetric 2-stream radiative slab scattering `(r, t)` across optical depth `dtau`.
+#[inline]
+pub fn redheffer_slab_2port(dtau: f64, albedo: f64) -> (f64, f64) {
+    let t = dtau.max(0.0);
+    if t <= 1e-12 {
+        return (0.0, 1.0);
+    }
+    let one_m_w = 1.0 - albedo.clamp(0.0, 1.0);
+    if one_m_w <= 1e-10 {
+        let r = t / (2.0 + t);
+        return (r, 1.0 - r);
+    }
+    let k = one_m_w.sqrt();
+    let (r_inf, e) = ((1.0 - k) / (1.0 + k), (-k * t).exp());
+    let (e2, r2) = (e * e, r_inf * r_inf);
+    let denom = (1.0 - r2 * e2).max(1e-15);
+    (
+        (r_inf * (1.0 - e2) / denom).clamp(0.0, 1.0),
+        ((1.0 - r2) * e / denom).clamp(0.0, 1.0),
+    )
+}
+
+/// Exact reciprocal 2-port Redheffer Star-Product $S_A \star S_B$ for `(r_L, r_R, t)` ports.
+#[inline]
+pub fn redheffer_star_merge_2port(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    let inv = 1.0 / (1.0 - a.1 * b.0).max(1e-15);
+    (
+        (a.0 + a.2 * a.2 * b.0 * inv).clamp(0.0, 1.0),
+        (b.1 + b.2 * b.2 * a.1 * inv).clamp(0.0, 1.0),
+        (a.2 * b.2 * inv).clamp(0.0, 1.0),
+    )
+}
+
+/// Exact Cayley transform $Y = (I - S)(I + S)^{-1}$ lowering a reciprocal 2-port `(r_L, r_R, t)`
+/// to its SPD $\Pi$-network admittance `(y_L, y_R, g_e)`.
+#[inline]
+pub fn redheffer_to_cayley_admittance(r_l: f64, r_r: f64, t: f64) -> CayleyDiracPort {
+    let delta = ((1.0 + r_l) * (1.0 + r_r) - t * t).max(1e-15);
+    let g_e = 2.0 * t / delta;
+    let y11 = ((1.0 - r_l) * (1.0 + r_r) + t * t) / delta;
+    let y22 = ((1.0 - r_r) * (1.0 + r_l) + t * t) / delta;
+    CayleyDiracPort {
+        y_l: y11 - g_e,
+        y_r: y22 - g_e,
+        g_e,
+    }
+}
+
+/// Exact inverse Cayley transform $S = (I - Y)(I + Y)^{-1}$ lifting a [`CayleyDiracPort`] back to
+/// its reciprocal 2-port scattering `(r_L, r_R, t)`.
+#[inline]
+pub fn cayley_admittance_to_redheffer(port: CayleyDiracPort) -> (f64, f64, f64) {
+    let (y11, y22, ge) = (port.y_l + port.g_e, port.y_r + port.g_e, port.g_e);
+    let delta = ((1.0 + y11) * (1.0 + y22) - ge * ge).max(1e-15);
+    (
+        ((1.0 - y11) * (1.0 + y22) + ge * ge) / delta,
+        ((1.0 - y22) * (1.0 + y11) + ge * ge) / delta,
+        2.0 * ge / delta,
+    )
+}
+
+fn apply_scalar_op_guarded(op: &dyn SpdOperator, r: &[f64], z: &mut [f64]) -> bool {
+    if apply_spd_guarded(op, r, z, None) {
+        return true;
+    }
+    let n = r.len();
+    let (mut r3, mut z3) = (vec![0.0f64; n * 3], vec![0.0f64; n * 3]);
+    for i in 0..n {
+        r3[3 * i] = r[i];
+    }
+    if !apply_spd_guarded(op, &r3, &mut z3, None) {
+        return false;
+    }
+    let (mut rz, mut r2) = (0.0, 0.0);
+    for i in 0..n {
+        z[i] = z3[3 * i];
+        rz += r[i] * z[i];
+        r2 += r[i] * r[i];
+    }
+    rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30)
 }
 
 enum ScalarPrecondBackend {
@@ -303,13 +502,11 @@ impl ScalarSpdPreconditioner {
                 backend: ScalarPrecondBackend::Jacobi,
             };
         }
-
         let direct_limit = if grid_dims.is_some() {
             DIRECT_GRAPH_MAX_NODES
         } else {
             UNSTRUCTURED_MAX_NODES
         };
-
         if system.n <= direct_limit {
             let pg = system.to_physics_graph();
             if let Some(Ok(op)) = candidate.build_graph_preconditioner(&pg, &[], None) {
@@ -342,7 +539,6 @@ impl ScalarSpdPreconditioner {
                 }
             }
         }
-
         Self {
             inv_diag,
             backend: ScalarPrecondBackend::Jacobi,
@@ -364,26 +560,8 @@ impl ScalarSpdPreconditioner {
                 false
             }
             ScalarPrecondBackend::DirectOp(op) => {
-                // Track 21: native 1-DOF Grade-0 fast path (zero 3x padding allocation).
-                if apply_spd_guarded(op.as_ref(), r, z, None) {
+                if apply_scalar_op_guarded(op.as_ref(), r, z) {
                     return true;
-                }
-                // Compatibility fallback for external 3-DOF lane-0 SpdOperators.
-                let mut r3 = vec![0.0f64; n * 3];
-                let mut z3 = vec![0.0f64; n * 3];
-                for i in 0..n {
-                    r3[3 * i] = r[i];
-                }
-                if apply_spd_guarded(op.as_ref(), &r3, &mut z3, None) {
-                    let mut rz = 0.0;
-                    for i in 0..n {
-                        z[i] = z3[3 * i];
-                        rz += r[i] * z[i];
-                    }
-                    let r2: f64 = r.iter().map(|v| v * v).sum();
-                    if rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30) {
-                        return true;
-                    }
                 }
                 self.apply_jacobi(r, z);
                 false
@@ -396,56 +574,25 @@ impl ScalarSpdPreconditioner {
                 coarse_op,
                 n_coarse,
             } => {
-                let [nx, ny, nz] = *dims;
-                let [bx, by, _] = *bdims;
-                let mut z0 = vec![0.0; n];
-                for i in 0..n {
-                    z0[i] = omega * self.inv_diag[i] * r[i];
-                }
+                let ([nx, ny, _], [bx, by, _]) = (*dims, *bdims);
+                let cidx =
+                    |u: usize| ((u / (nx * ny)) / b * by + ((u / nx) % ny) / b) * bx + (u % nx) / b;
+                let z0: Vec<f64> = (0..n).map(|i| omega * self.inv_diag[i] * r[i]).collect();
                 let mut az0 = vec![0.0; n];
                 system.apply(&z0, &mut az0);
                 let mut r_c = vec![0.0; *n_coarse];
-                for k in 0..nz {
-                    let ck = k / b;
-                    for j in 0..ny {
-                        let cj = j / b;
-                        for i in 0..nx {
-                            let u = (k * ny + j) * nx + i;
-                            let cu = (ck * by + cj) * bx + (i / b);
-                            r_c[cu] += r[u] - az0[u];
-                        }
-                    }
+                for u in 0..n {
+                    r_c[cidx(u)] += r[u] - az0[u];
                 }
                 let mut z_c = vec![0.0; *n_coarse];
-                if !apply_spd_guarded(coarse_op.as_ref(), &r_c, &mut z_c, None) {
-                    let mut r_c3 = vec![0.0; n_coarse * 3];
-                    let mut z_c3 = vec![0.0; n_coarse * 3];
-                    for i in 0..*n_coarse {
-                        r_c3[3 * i] = r_c[i];
-                    }
-                    if !apply_spd_guarded(coarse_op.as_ref(), &r_c3, &mut z_c3, None) {
-                        self.apply_jacobi(r, z);
-                        return false;
-                    }
-                    for i in 0..*n_coarse {
-                        z_c[i] = z_c3[3 * i];
-                    }
+                if !apply_scalar_op_guarded(coarse_op.as_ref(), &r_c, &mut z_c) {
+                    self.apply_jacobi(r, z);
+                    return false;
                 }
-                let mut p_f = vec![0.0; n];
-                for k in 0..nz {
-                    let ck = k / b;
-                    for j in 0..ny {
-                        let cj = j / b;
-                        for i in 0..nx {
-                            let u = (k * ny + j) * nx + i;
-                            let cu = (ck * by + cj) * bx + (i / b);
-                            p_f[u] = z_c[cu];
-                        }
-                    }
-                }
+                let p_f: Vec<f64> = (0..n).map(|u| z_c[cidx(u)]).collect();
                 let mut a_pf = vec![0.0; n];
                 system.apply(&p_f, &mut a_pf);
-                let mut rz = 0.0;
+                let (mut rz, mut r2) = (0.0, 0.0);
                 for i in 0..n {
                     let zi = z0[i] + p_f[i] - omega * self.inv_diag[i] * a_pf[i];
                     if !zi.is_finite() {
@@ -454,8 +601,8 @@ impl ScalarSpdPreconditioner {
                     }
                     z[i] = zi;
                     rz += r[i] * zi;
+                    r2 += r[i] * r[i];
                 }
-                let r2: f64 = r.iter().map(|v| v * v).sum();
                 if rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30) {
                     true
                 } else {
@@ -479,58 +626,37 @@ fn coarsen_brick_3d(
     b: usize,
 ) -> (SparseSpdScalarSystem, [usize; 3]) {
     let [nx, ny, nz] = dims;
-    let bx = nx.div_ceil(b);
-    let by = ny.div_ceil(b);
-    let bz = nz.div_ceil(b);
+    let (bx, by, bz) = (nx.div_ceil(b), ny.div_ceil(b), nz.div_ceil(b));
     let nb = bx * by * bz;
-    let cidx = |ci: usize, cj: usize, ck: usize| (ck * by + cj) * bx + ci;
-
-    let mut c_mass = vec![0.0; nb];
-    let mut c_ext = vec![0.0; nb];
-    let mut c_diag = vec![0.0; nb];
-    let mut c_pos = vec![[0.0f32; 3]; nb];
-    let mut c_cnt = vec![0u32; nb];
-
-    for k in 0..nz {
-        for j in 0..ny {
-            for i in 0..nx {
-                let u = (k * ny + j) * nx + i;
-                let cu = cidx(i / b, j / b, k / b);
-                c_mass[cu] += fine.mass[u];
-                c_ext[cu] += fine.ext[u];
-                c_diag[cu] += fine.mass[u] + fine.ext[u];
-                for a in 0..3 {
-                    c_pos[cu][a] += fine.node_pos[u][a];
-                }
-                c_cnt[cu] += 1;
-            }
+    let cidx = |u: usize| ((u / (nx * ny)) / b * by + ((u / nx) % ny) / b) * bx + (u % nx) / b;
+    let (mut c_mass, mut c_ext, mut c_diag) = (vec![0.0; nb], vec![0.0; nb], vec![0.0; nb]);
+    let (mut c_pos, mut c_cnt) = (vec![[0.0f32; 3]; nb], vec![0u32; nb]);
+    for u in 0..fine.n {
+        let cu = cidx(u);
+        c_mass[cu] += fine.mass[u];
+        c_ext[cu] += fine.ext[u];
+        c_diag[cu] += fine.mass[u] + fine.ext[u];
+        for a in 0..3 {
+            c_pos[cu][a] += fine.node_pos[u][a];
         }
+        c_cnt[cu] += 1;
     }
     for cu in 0..nb {
         if c_cnt[cu] > 0 {
             let inv = 1.0 / c_cnt[cu] as f32;
-            for coord in &mut c_pos[cu] {
-                *coord *= inv;
-            }
+            c_pos[cu].iter_mut().for_each(|c| *c *= inv);
         }
     }
-
     let mut map = BTreeMap::<(u32, u32), (f64, [f32; 3])>::new();
     for &(u, v, w, _, dir) in &fine.edges {
-        let (ui, vi) = (u as usize, v as usize);
-        let cu = cidx((ui % nx) / b, ((ui / nx) % ny) / b, (ui / (nx * ny)) / b) as u32;
-        let cv = cidx((vi % nx) / b, ((vi / nx) % ny) / b, (vi / (nx * ny)) / b) as u32;
-        if cu == cv {
-            continue;
+        let (cu, cv) = (cidx(u as usize) as u32, cidx(v as usize) as u32);
+        if cu != cv {
+            map.entry((cu.min(cv), cu.max(cv))).or_insert((0.0, dir)).0 += w;
         }
-        let key = if cu < cv { (cu, cv) } else { (cv, cu) };
-        map.entry(key).or_insert((0.0, dir)).0 += w;
     }
-    let h_coarse = if fine.node_pos.len() >= 2 {
-        ((fine.node_pos[1][0] - fine.node_pos[0][0]).abs() * b as f32).max(1e-4)
-    } else {
-        b as f32
-    };
+    let h_coarse = fine.node_pos.get(1).map_or(b as f32, |p1| {
+        ((p1[0] - fine.node_pos[0][0]).abs() * b as f32).max(1e-4)
+    });
     let mut c_edges = Vec::with_capacity(map.len());
     for ((cu, cv), (w, dir)) in map {
         let w_eff = w / (b as f64);
@@ -581,9 +707,7 @@ pub fn solve_spd_scalar_pcg(
             accelerator_used: precond.is_accelerated(),
         };
     }
-
-    let mut r = rhs.to_vec();
-    let mut z = vec![0.0; n];
+    let (mut r, mut z) = (rhs.to_vec(), vec![0.0; n]);
     let mut used_accel = precond.apply(system, &r, &mut z);
     let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
     if !(rz > 0.0 && rz.is_finite()) {
@@ -593,12 +717,7 @@ pub fn solve_spd_scalar_pcg(
             accelerator_used: false,
         };
     }
-
-    let mut p = z.clone();
-    let mut ap = vec![0.0; n];
-    let mut iters = 0;
-    let mut rel_res = 1.0;
-
+    let (mut p, mut ap, mut iters, mut rel_res) = (z.clone(), vec![0.0; n], 0, 1.0);
     for k in 1..=max_iters {
         iters = k;
         system.apply(&p, &mut ap);
@@ -606,8 +725,7 @@ pub fn solve_spd_scalar_pcg(
         if !(pap > 1e-30 && pap.is_finite()) {
             break;
         }
-        let alpha = rz / pap;
-        let mut r_sq = 0.0;
+        let (alpha, mut r_sq) = (rz / pap, 0.0);
         for i in 0..n {
             x_out[i] += alpha * p[i];
             r[i] -= alpha * ap[i];
@@ -628,7 +746,6 @@ pub fn solve_spd_scalar_pcg(
         }
         rz = rz_new;
     }
-
     ScalarPcgResult {
         iters,
         rel_res,
@@ -668,10 +785,7 @@ where
             rel_res: 0.0,
         };
     }
-    let mut total_sweeps = 1usize;
-    let mut rel_res = 1.0;
-    let mut r = rhs.to_vec();
-
+    let (mut total_sweeps, mut rel_res, mut r) = (1usize, 1.0, rhs.to_vec());
     while total_sweeps < max_total_sweeps {
         let beta = r.iter().map(|v| v * v).sum::<f64>().sqrt();
         rel_res = beta / rhs_norm;
@@ -679,23 +793,24 @@ where
             break;
         }
         let m = restart.max(1).min(max_total_sweeps - total_sweeps);
-        let mut v: Vec<Vec<f64>> = Vec::with_capacity(m + 1);
-        let mut z_basis: Vec<Vec<f64>> = Vec::with_capacity(m);
+        let (mut v, mut z_basis) = (
+            Vec::<Vec<f64>>::with_capacity(m + 1),
+            Vec::<Vec<f64>>::with_capacity(m),
+        );
         v.push(r.iter().map(|&val| val / beta).collect());
-
-        let mut h_mat = vec![vec![0.0; m]; m + 1];
-        let mut cs = vec![0.0; m];
-        let mut sn = vec![0.0; m];
-        let mut g = vec![0.0; m + 1];
+        let (mut h_mat, mut cs, mut sn, mut g) = (
+            vec![vec![0.0; m]; m + 1],
+            vec![0.0; m],
+            vec![0.0; m],
+            vec![0.0; m + 1],
+        );
         g[0] = beta;
-
         let mut steps_done = 0usize;
         for j in 0..m {
             let zj = apply_dsa_precond(&v[j]);
             let mut w = apply_i_minus_t(&zj);
             total_sweeps += 1;
             z_basis.push(zj);
-
             for _pass in 0..2 {
                 for i in 0..=j {
                     let hij: f64 = w.iter().zip(&v[i]).map(|(a, b)| a * b).sum();
@@ -707,34 +822,26 @@ where
             }
             let h_next = w.iter().map(|val| val * val).sum::<f64>().sqrt();
             h_mat[j + 1][j] = h_next;
-            if h_next > 1e-16 {
-                v.push(w.iter().map(|&val| val / h_next).collect());
+            v.push(if h_next > 1e-16 {
+                w.iter().map(|&val| val / h_next).collect()
             } else {
-                v.push(vec![0.0; n]);
-            }
-
+                vec![0.0; n]
+            });
             for i in 0..j {
                 let tmp = cs[i] * h_mat[i][j] + sn[i] * h_mat[i + 1][j];
                 h_mat[i + 1][j] = -sn[i] * h_mat[i][j] + cs[i] * h_mat[i + 1][j];
                 h_mat[i][j] = tmp;
             }
             let denom = h_mat[j][j].hypot(h_mat[j + 1][j]).max(1e-30);
-            cs[j] = h_mat[j][j] / denom;
-            sn[j] = h_mat[j + 1][j] / denom;
+            (cs[j], sn[j]) = (h_mat[j][j] / denom, h_mat[j + 1][j] / denom);
             h_mat[j][j] = cs[j] * h_mat[j][j] + sn[j] * h_mat[j + 1][j];
             h_mat[j + 1][j] = 0.0;
-
-            let g_next = -sn[j] * g[j];
-            g[j] *= cs[j];
-            g[j + 1] = g_next;
-            steps_done = j + 1;
-
+            (g[j + 1], g[j], steps_done) = (-sn[j] * g[j], cs[j] * g[j], j + 1);
             rel_res = g[j + 1].abs() / rhs_norm;
             if rel_res <= tol || h_next <= 1e-15 {
                 break;
             }
         }
-
         let mut y = vec![0.0; steps_done];
         for i in (0..steps_done).rev() {
             let mut sum = g[i];
@@ -764,10 +871,171 @@ where
         }
         rel_res = r_sq.sqrt() / rhs_norm;
     }
-
     FgmresDsaResult {
         x,
         sweeps: total_sweeps,
         rel_res,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accel::ZeroModelAccelerator;
+
+    fn schur_series_ports(a: CayleyDiracPort, b: CayleyDiracPort) -> CayleyDiracPort {
+        let mid = a.y_r + a.g_e + b.y_l + b.g_e;
+        let y11 = a.y_l + a.g_e - a.g_e * a.g_e / mid;
+        let y22 = b.y_r + b.g_e - b.g_e * b.g_e / mid;
+        let g_e = a.g_e * b.g_e / mid;
+        CayleyDiracPort {
+            y_l: y11 - g_e,
+            y_r: y22 - g_e,
+            g_e,
+        }
+    }
+
+    #[test]
+    fn redheffer_star_is_exact_cayley_schur_isomorphism() {
+        let pairs = [
+            ((0.5, 1.0), (2.0, 1.0)),
+            ((0.8, 0.9), (1.7, 0.6)),
+            ((3.0, 0.0), (0.4, 0.95)),
+            ((18.0, 0.99), (0.05, 0.98)),
+        ];
+        for &((ta, wa), (tb, wb)) in &pairs {
+            let (ra, t_a) = redheffer_slab_2port(ta, wa);
+            let (rb, t_b) = redheffer_slab_2port(tb, wb);
+            let s_ab = redheffer_star_merge_2port((ra, ra, t_a), (rb, rb, t_b));
+            let y_from_star = redheffer_to_cayley_admittance(s_ab.0, s_ab.1, s_ab.2);
+            let y_from_schur = schur_series_ports(
+                redheffer_to_cayley_admittance(ra, ra, t_a),
+                redheffer_to_cayley_admittance(rb, rb, t_b),
+            );
+            assert!((y_from_star.y_l - y_from_schur.y_l).abs() < 1e-13);
+            assert!((y_from_star.y_r - y_from_schur.y_r).abs() < 1e-13);
+            assert!((y_from_star.g_e - y_from_schur.g_e).abs() < 1e-13);
+            assert!(
+                y_from_star.y_l >= -1e-14 && y_from_star.y_r >= -1e-14 && y_from_star.g_e >= 0.0
+            );
+            let s_rt = cayley_admittance_to_redheffer(y_from_star);
+            assert!((s_rt.0 - s_ab.0).abs() < 1e-13);
+            assert!((s_rt.1 - s_ab.1).abs() < 1e-13);
+            assert!((s_rt.2 - s_ab.2).abs() < 1e-13);
+        }
+        // Thick absorbing cloud matches Chandrasekhar half-space admittance sqrt(1 - w)
+        let (rt, tt) = redheffer_slab_2port(100.0, 0.91);
+        let yt = redheffer_to_cayley_admittance(rt, rt, tt);
+        assert!((yt.y_l - 0.3).abs() < 1e-12);
+        assert!(yt.g_e < 1e-12);
+    }
+
+    #[test]
+    fn cayley_dirac_grid_matches_harmonic_diffusion_and_blocks_thin_wall_leaks() {
+        let dims = [4, 3, 3];
+        let [nx, ny, nz] = dims;
+        let n = nx * ny * nz;
+        let h = 0.25;
+        let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+
+        // 1. Pure scattering matches build_grid_reaction_diffusion_3d to machine precision
+        let sigma_t: Vec<f64> = (0..n).map(|u| 4.0 + 3.0 * (u % 5) as f64).collect();
+        let albedo = vec![1.0; n];
+        let diff: Vec<f64> = sigma_t.iter().map(|&st| 1.0 / (3.0 * st)).collect();
+        let sigma_a = vec![0.0; n];
+        let sys_cd = SparseSpdScalarSystem::build_grid_cayley_dirac_3d(
+            dims,
+            h,
+            &sigma_t,
+            &albedo,
+            None,
+            &[],
+            PhysicsCouplingKind::RadiativeAniso,
+        );
+        let sys_fv =
+            SparseSpdScalarSystem::build_grid_reaction_diffusion_3d(dims, h, &sigma_a, &diff);
+        assert_eq!(sys_cd.edges.len(), sys_fv.edges.len());
+        for (a, b) in sys_cd.diag.iter().zip(&sys_fv.diag) {
+            assert!((a - b).abs() < 1e-13, "diag mismatch: {a} vs {b}");
+        }
+        for (ea, eb) in sys_cd.edges.iter().zip(&sys_fv.edges) {
+            assert!(
+                (ea.2 - eb.2).abs() < 1e-13,
+                "edge mismatch: {} vs {}",
+                ea.2,
+                eb.2
+            );
+        }
+
+        // 2. Opaque thin partition wall at x = 1..2 gives exact zero light leak to x >= 2
+        let mut barriers = Vec::new();
+        for k in 0..nz {
+            for j in 0..ny {
+                barriers.push((idx(1, j, k), idx(2, j, k), 0.2, 0.0));
+            }
+        }
+        let mut st_mix = vec![0.0; n]; // High-Knudsen vacuum on left, thick clumped cloud on right
+        let mut w_mix = vec![0.99; n];
+        let mut beta = vec![0.0f32; n];
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let u = idx(i, j, k);
+                    if i >= 2 {
+                        st_mix[u] = 40.0;
+                        w_mix[u] = 0.92;
+                        beta[u] = 1.0;
+                    }
+                }
+            }
+        }
+        let sys_wall = SparseSpdScalarSystem::build_grid_cayley_dirac_3d(
+            dims,
+            h,
+            &st_mix,
+            &w_mix,
+            Some(&beta),
+            &barriers,
+            PhysicsCouplingKind::RadiativeAniso,
+        );
+        let mut rhs = vec![0.0; n];
+        rhs[idx(0, 1, 1)] = 10.0;
+        let zero: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
+        let pre = ScalarSpdPreconditioner::build(&sys_wall, Some(dims), Some(&zero));
+        let mut x = vec![0.0; n];
+        let res = solve_spd_scalar_pcg(&sys_wall, &pre, &rhs, &mut x, 1e-10, 400);
+        assert!(res.rel_res < 1e-9);
+        assert!(x[idx(0, 1, 1)] > 0.0);
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 2..nx {
+                    assert_eq!(
+                        x[idx(i, j, k)],
+                        0.0,
+                        "opaque wall must have exact zero leak"
+                    );
+                }
+            }
+        }
+
+        // 3. Opening one semi-transparent portal transmits positive fluence across the wall
+        barriers[4].3 = 0.75;
+        let sys_portal = SparseSpdScalarSystem::build_grid_cayley_dirac_3d(
+            dims,
+            h,
+            &st_mix,
+            &w_mix,
+            Some(&beta),
+            &barriers,
+            PhysicsCouplingKind::RadiativeAniso,
+        );
+        let pre_p = ScalarSpdPreconditioner::build(&sys_portal, Some(dims), Some(&zero));
+        let mut xp = vec![0.0; n];
+        let res_p = solve_spd_scalar_pcg(&sys_portal, &pre_p, &rhs, &mut xp, 1e-10, 400);
+        assert!(res_p.rel_res < 1e-9);
+        assert!(
+            xp[idx(2, 1, 1)] > 1e-6,
+            "portal must transmit positive flux"
+        );
     }
 }

@@ -499,3 +499,69 @@ fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
     );
     assert!(l_geo.double_slope_index[src_id][1] > 1.15);
 }
+
+#[test]
+fn geode_accelerates_cayley_dirac_hybrid_port_with_zero_wall_leak() {
+    let dims = [10, 6, 6];
+    let [nx, ny, nz] = dims;
+    let n = nx * ny * nz;
+    let h = 0.25;
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+
+    // Left chamber (x < 5): High-Knudsen free-streaming void; Right chamber (x >= 5): thick
+    // clumped cloud (10^3x optical contrast), split by an opaque baffle with one central portal.
+    let mut sigma_t = vec![0.005; n];
+    let mut albedo = vec![0.995; n];
+    let mut beta = vec![0.0f32; n];
+    let mut barriers = Vec::new();
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let u = idx(i, j, k);
+                if i >= 5 {
+                    sigma_t[u] = 45.0;
+                    albedo[u] = 0.96;
+                    beta[u] = 1.0;
+                }
+            }
+            let portal = (2..4).contains(&j) && (2..4).contains(&k);
+            let (rb, tb) = if portal { (0.05, 0.90) } else { (0.25, 0.0) };
+            barriers.push((idx(4, j, k), idx(5, j, k), rb, tb));
+        }
+    }
+
+    let sys = SparseSpdScalarSystem::build_grid_cayley_dirac_3d(
+        dims,
+        h,
+        &sigma_t,
+        &albedo,
+        Some(&beta),
+        &barriers,
+        kerf_sim::accel::PhysicsCouplingKind::RadiativeAniso,
+    );
+    let mut rhs = vec![0.0; n];
+    rhs[idx(1, 3, 3)] = 15.0;
+
+    let geode = geode_accel();
+    let zero = zero_accel();
+    let pre_geo = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&geode));
+    let pre_zero = ScalarSpdPreconditioner::build(&sys, Some(dims), Some(&zero));
+    assert!(pre_geo.is_accelerated());
+
+    let (mut x_geo, mut x_zero) = (vec![0.0; n], vec![0.0; n]);
+    let s_geo = solve_spd_scalar_pcg(&sys, &pre_geo, &rhs, &mut x_geo, 1e-7, 400);
+    let s_zero = solve_spd_scalar_pcg(&sys, &pre_zero, &rhs, &mut x_zero, 1e-7, 400);
+    assert!(s_geo.accelerator_used);
+    assert!(s_geo.rel_res <= 1e-7);
+    assert!(
+        s_geo.iters < s_zero.iters,
+        "GEODE Cayley-Dirac PCG ({}) should beat Jacobi ({})",
+        s_geo.iters,
+        s_zero.iters
+    );
+    assert!(x_geo[idx(5, 3, 3)] > 1e-4, "flux should cross portal");
+    for (a, b) in x_geo.iter().zip(&x_zero) {
+        assert!((a - b).abs() < 1e-5);
+        assert!(*a >= -1e-12);
+    }
+}

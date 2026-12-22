@@ -369,6 +369,10 @@ fn a_render_model_is_spoken_to_with_its_key_through_a_session_and_a_file() {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fate {
     Made,
+    /// Made: a picture that is the footage it was sent.
+    Kept,
+    /// Made: a picture with one observed pixel another colour, said to be all as it was sent.
+    Repainted,
     Refused,
     Unanswered,
 }
@@ -581,18 +585,31 @@ impl kerf_generate_api::session::PosteriorSession for InProcessSession<'_> {
                 tensors,
             ));
             let fate = (self.model.fate)(seq_id);
+            let picture = matches!(fate, Fate::Kept | Fate::Repainted).then(|| {
+                let sent = frame.tensor("footage_rgb").unwrap();
+                let mut bytes = sent.data.unwrap().to_vec();
+                if fate == Fate::Repainted {
+                    bytes[0] ^= 1;
+                }
+                kpb2::PacketTensor {
+                    name: "hdr_linear_rgb".to_owned(),
+                    dtype: sent.entry.dtype,
+                    shape: sent.entry.shape,
+                    data: kpb2::PacketData::Inline(bytes),
+                }
+            });
             if fate != Fate::Unanswered {
                 answers.push(kerf_generate_api::kpb2::FrameResponse {
                     seq_id,
                     manifest: ResponseManifest {
                         elapsed_ms: 0.0,
-                        observed_consistency_rms: None,
+                        observed_consistency_rms: picture.as_ref().map(|_| 0.0),
                         error: (fate == Fate::Refused).then(|| "not made".to_owned()),
                         surface_memory_delta: None,
                         tensors: Vec::new(),
                         extra: Default::default(),
                     },
-                    tensors: Vec::new(),
+                    tensors: picture.into_iter().collect(),
                 });
             }
         }
@@ -734,6 +751,72 @@ fn a_frame_streamed_is_the_frame_a_file_packs() {
         match round_trip_bytes {
             0 => assert_eq!(report.slabs.inline, 0),
             _ => assert_eq!((report.slabs.sent, wire.puts), (0, 0)),
+        }
+    }
+}
+
+/// A model held to what was filmed that changes one pixel of it makes no frame, though it says it
+/// changed none; held to nothing, it may.
+#[test]
+fn a_model_that_repaints_what_was_filmed_makes_no_frame() {
+    use kerf_generate::live::{drive, Ask, LiveOptions};
+    use kerf_generate_api::kpb2::{PacketTensor, EVERY_OBSERVED_PIXEL};
+    use kerf_generate_api::posterior::Dtype;
+    let project = still_scene();
+    let sequence = kerf_model::Id::new("s1").unwrap();
+    let mut packets = kerf_engine::render::kpb2::Packets::new(
+        &project,
+        kerf_model::Catalog::builtin(),
+        &packet_options(),
+    )
+    .unwrap();
+    let size = packets.size();
+    let shape = |channels| [1, size[1], size[0], channels];
+    let pixels = (size[0] * size[1]) as usize;
+    let model = InProcess::new(
+        |frame| match frame {
+            0 => Fate::Kept,
+            _ => Fate::Repainted,
+        },
+        &[],
+    );
+    for least in [Some(EVERY_OBSERVED_PIXEL), None] {
+        let report = drive(
+            &model,
+            &project,
+            &sequence,
+            size,
+            &[Ask::play(0), Ask::play(1)],
+            &mut |frame| {
+                let mut request = packets.request(frame);
+                request.stream_c.policy.preserve_observed_min_precision = least;
+                request.stream_c.policy.use_metric_nyquist_gating = false;
+                let own = ["footage_rgb", "precision"];
+                request.tensors.retain(|t| !own.contains(&t.name.as_str()));
+                let (film, known) = (vec![0.25; 3 * pixels], vec![2.0; pixels]);
+                request.tensors.extend([
+                    PacketTensor::floats("footage_rgb", Dtype::F16, shape(3), &film),
+                    PacketTensor::floats("precision", Dtype::F32, shape(1), &known),
+                ]);
+                request
+            },
+            &LiveOptions {
+                round_trip_bytes: u64::MAX,
+                ..Default::default()
+            },
+            &OracleContext::default(),
+            &mut |_, _| (),
+        )
+        .unwrap();
+        let [kept, repainted] = &report.frames[..] else {
+            panic!("{:?}", report.frames);
+        };
+        assert!(kept.made, "{kept:?}");
+        assert_eq!(kept.observed_pixels_kept, least.map(|_| pixels as u64));
+        assert_eq!(repainted.made, least.is_none(), "{repainted:?}");
+        if least.is_some() {
+            let why = repainted.dropped.as_deref().unwrap();
+            assert!(why.contains("the model changed it"), "{why}");
         }
     }
 }

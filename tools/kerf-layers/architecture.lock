@@ -1077,6 +1077,7 @@ module crates/compute/kerf-sim/src/accel/minres.rs
 module crates/compute/kerf-sim/src/accel/mod.rs pub
 module crates/compute/kerf-sim/src/accel/transport.rs
 module crates/compute/kerf-sim/src/accel/transport/acoustics.rs
+module crates/compute/kerf-sim/src/accel/transport/pcg.rs
 module crates/compute/kerf-sim/src/accel/transport/sss.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric/posed.rs

@@ -173,57 +173,68 @@ impl CoupledPhsWorld {
             }
         }
 
-        let used_fallback = saddle_op.is_none();
-        let precond_wrap = MaskedSaddleOp {
-            inner: saddle_op.as_deref(),
+        let mut used_fallback = saddle_op.is_none();
+        let precond_wrap = |inner| MaskedSaddleOp {
+            inner,
             free: &sys.free,
             inv_diag_u: &sys.inv_diag,
             inv_diag_s: &inv_diag_s,
         };
-        let sol = solve_preconditioned_minres(
-            &rhs_u,
-            &fsi.dual_rhs,
-            |x_u, x_p, out_u, out_p| {
-                out_u.fill(0.0);
-                out_p.fill(0.0);
-                let mut v_in = vec![[0.0; 3]; n_nodes];
+        let mut matvec = |x_u: &[f64], x_p: &[f64], out_u: &mut [f64], out_p: &mut [f64]| {
+            out_u.fill(0.0);
+            out_p.fill(0.0);
+            let mut v_in = vec![[0.0; 3]; n_nodes];
+            for i in 0..n_nodes {
+                if sys.free[i] {
+                    v_in[i] = [x_u[i * 3], x_u[i * 3 + 1], x_u[i * 3 + 2]];
+                }
+            }
+            if let Ok(av) = self.apply_midpoint_a(dt, &sys, &v_in) {
                 for i in 0..n_nodes {
                     if sys.free[i] {
-                        v_in[i] = [x_u[i * 3], x_u[i * 3 + 1], x_u[i * 3 + 2]];
+                        out_u[i * 3..i * 3 + 3].copy_from_slice(&av[i]);
+                    } else {
+                        out_u[i * 3..i * 3 + 3].copy_from_slice(&x_u[i * 3..i * 3 + 3]);
                     }
                 }
-                if let Ok(av) = self.apply_midpoint_a(dt, &sys, &v_in) {
-                    for i in 0..n_nodes {
-                        if sys.free[i] {
-                            out_u[i * 3..i * 3 + 3].copy_from_slice(&av[i]);
-                        } else {
-                            out_u[i * 3..i * 3 + 3].copy_from_slice(&x_u[i * 3..i * 3 + 3]);
-                        }
+            }
+            for i in 0..n_p {
+                out_p[i] = -fsi.dual_diag_c[i].max(0.0) * x_p[i];
+            }
+            for e in &fsi.dual_graph.edges {
+                let (u, v) = (e.src as usize, e.dst as usize);
+                if u < n_p && v < n_p && e.stiffness > 0.0 {
+                    let df = f64::from(e.stiffness) * (x_p[u] - x_p[v]);
+                    out_p[u] -= df;
+                    out_p[v] += df;
+                }
+            }
+            for &(pi, ni, flux) in &fsi.b_entries {
+                if pi < n_p && ni < n_nodes && sys.free[ni] {
+                    for c in 0..3 {
+                        out_u[ni * 3 + c] += flux[c] * x_p[pi];
+                        out_p[pi] += flux[c] * v_in[ni][c];
                     }
                 }
-                for i in 0..n_p {
-                    out_p[i] = -fsi.dual_diag_c[i].max(0.0) * x_p[i];
-                }
-                for e in &fsi.dual_graph.edges {
-                    let (u, v) = (e.src as usize, e.dst as usize);
-                    if u < n_p && v < n_p && e.stiffness > 0.0 {
-                        let df = f64::from(e.stiffness) * (x_p[u] - x_p[v]);
-                        out_p[u] -= df;
-                        out_p[v] += df;
-                    }
-                }
-                for &(pi, ni, flux) in &fsi.b_entries {
-                    if pi < n_p && ni < n_nodes && sys.free[ni] {
-                        for c in 0..3 {
-                            out_u[ni * 3 + c] += flux[c] * x_p[pi];
-                            out_p[pi] += flux[c] * v_in[ni][c];
-                        }
-                    }
-                }
-            },
-            Some(&precond_wrap),
-            &cfg,
-        )?;
+            }
+        };
+        let mut solve = |inner| {
+            let precond = precond_wrap(inner);
+            solve_preconditioned_minres(&rhs_u, &fsi.dual_rhs, &mut matvec, Some(&precond), &cfg)
+        };
+        let mut sol = solve(saddle_op.as_deref());
+        if saddle_op.is_some() && !sol.as_ref().is_ok_and(|sol| sol.converged) {
+            // What a model does not finish is solved again without it.
+            let alone = solve(None)?;
+            if !sol
+                .as_ref()
+                .is_ok_and(|sol| sol.residual_norm <= alone.residual_norm)
+            {
+                used_fallback = true;
+                sol = Ok(alone);
+            }
+        }
+        let sol = sol?;
 
         let mut v_bar = vec![[0.0; 3]; n_nodes];
         for i in 0..n_nodes {

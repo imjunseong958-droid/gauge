@@ -571,19 +571,14 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
 
             // Preconditioned Conjugate Gradient solve K u = rhs (custom SPD op or 6x6 Block-Jacobi).
             let mut u = vec![[0.0f64; 6]; m];
-            let mut r = rhs.clone();
-            for li in 0..m {
-                if pinned[li] {
-                    r[li] = [0.0; 6];
-                }
-            }
-            let rhs_norm2: f64 = r.iter().flat_map(|v| v.iter()).map(|&v| v * v).sum();
+            let mut r = vec![[0.0f64; 6]; m];
+            let rhs_norm2: f64 = rhs.iter().flat_map(|v| v.iter()).map(|&v| v * v).sum();
             let (mut z, mut p_dir, mut ap) =
                 (vec![[0.0; 6]; m], vec![[0.0; 6]; m], vec![[0.0; 6]; m]);
             let flat_len = if custom_op.is_some() { 6 * m } else { 0 };
             let (mut r_flat, mut z_flat) = (vec![0.0; flat_len], vec![0.0; flat_len]);
-            let mut apply_precond = |r_in: &[[f64; 6]], z_out: &mut [[f64; 6]]| -> f64 {
-                if let Some(op) = custom_op.as_deref() {
+            let mut apply_precond = |helped: bool, r_in: &[[f64; 6]], z_out: &mut [[f64; 6]]| {
+                if let Some(op) = custom_op.as_deref().filter(|_| helped) {
                     for li in 0..m {
                         let base = li * 6;
                         let src = if pinned[li] { [0.0; 6] } else { r_in[li] };
@@ -620,8 +615,14 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
             };
 
             let mut solved = rhs_norm2 <= 1e-24;
-            if !solved {
-                let mut rz = apply_precond(&r, &mut z);
+            // What a model does not finish is solved again without it.
+            for helped in [true, false] {
+                if solved || (helped && custom_op.is_none()) {
+                    continue;
+                }
+                u.fill([0.0; 6]);
+                r.copy_from_slice(&rhs);
+                let mut rz = apply_precond(helped, &r, &mut z);
                 p_dir.copy_from_slice(&z);
                 let tol2 = 1e-10 * rhs_norm2;
 
@@ -652,7 +653,7 @@ pub(super) fn solve_static_equilibrium_with_preconditioner(
                         solved = true;
                         break;
                     }
-                    let rz_new = apply_precond(&r, &mut z);
+                    let rz_new = apply_precond(helped, &r, &mut z);
                     if !(rz_new.is_finite() && rz.abs() > 1e-30) {
                         break;
                     }

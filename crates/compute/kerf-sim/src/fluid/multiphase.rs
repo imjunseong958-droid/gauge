@@ -6,6 +6,7 @@
 //! $\phi > 0$ denotes the light gas phase ($\rho_{\text{light}}$).
 
 use super::advect::{cidx, uidx, vidx, widx};
+use super::brick_precond::MultiphaseBrickPreconditioner;
 
 /// Configuration for two-phase variable-density liquid/gas simulation on [`super::FluidGrid`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -378,18 +379,22 @@ impl MultiphaseState {
             }
         };
 
-        let mut brick_precond = super::brick_precond::MultiphaseBrickPreconditioner::new(
-            dims, open_top, &self.rho, accel,
-        );
-        let mut x = vec![0.0f64; n];
-        let mut r = rhs;
-        let mut z = vec![0.0f64; n];
-        let r0_sq: f64 = r.iter().map(|v| v * v).sum();
-        let mut rz = brick_precond.apply(&diag, &r, &mut z, &apply_a);
-        let mut p_dir = z.clone();
-        let mut ap = vec![0.0f64; n];
+        let mut brick_precond =
+            MultiphaseBrickPreconditioner::new(dims, open_top, &self.rho, accel);
+        let r0_sq: f64 = rhs.iter().map(|v| v * v).sum();
         let tol_sq = (1e-7 * r0_sq.sqrt()).powi(2).max(1e-24);
-        if r0_sq > 1e-24 {
+        let solve = |brick_precond: &mut MultiphaseBrickPreconditioner| {
+            let mut x = vec![0.0f64; n];
+            if r0_sq <= 1e-24 {
+                return (x, r0_sq, false);
+            }
+            brick_precond.used_accel = false;
+            let mut r = rhs.clone();
+            let mut left = r0_sq;
+            let mut z = vec![0.0f64; n];
+            let mut rz = brick_precond.apply(&diag, &r, &mut z, &apply_a);
+            let mut p_dir = z.clone();
+            let mut ap = vec![0.0f64; n];
             for _ in 0..self.cfg.max_pcg_iters.max(1) {
                 apply_a(&p_dir, &mut ap);
                 let p_ap: f64 = p_dir.iter().zip(&ap).map(|(a, b)| a * b).sum();
@@ -403,6 +408,7 @@ impl MultiphaseState {
                     r[c] -= alpha * ap[c];
                     r_sq += r[c] * r[c];
                 }
+                left = r_sq;
                 if r_sq <= tol_sq {
                     break;
                 }
@@ -413,8 +419,17 @@ impl MultiphaseState {
                 }
                 rz = rz_new;
             }
+            (x, left, brick_precond.used_accel)
+        };
+        let (mut x, left, mut used_accel) = solve(&mut brick_precond);
+        if used_accel && (left > tol_sq || left.is_nan()) {
+            // What a model does not finish is solved again without it.
+            brick_precond.leave_out_the_model();
+            let (alone, unhelped_left, _) = solve(&mut brick_precond);
+            if unhelped_left < left || left.is_nan() {
+                (x, used_accel) = (alone, false);
+            }
         }
-        let used_accel = brick_precond.used_accel;
         for (dst, &val) in pressure.iter_mut().zip(&x) {
             *dst = val as f32;
         }
@@ -990,5 +1005,74 @@ mod tests {
             st.max_divergence_after.is_finite() && st.max_divergence_after < 5e-2,
             "1000:1 multiphase brick-preconditioned step diverged: {st:?}"
         );
+    }
+
+    #[test]
+    fn a_wrong_model_changes_no_flow() {
+        let dims = [12, 12, 12];
+        let h = 0.05;
+        let mut grid = FluidGrid::new(FluidConfig {
+            dims,
+            voxel_size: h,
+            open_top: true,
+            ..FluidConfig::default()
+        })
+        .unwrap();
+        let mut phi = vec![0.0f32; 12 * 12 * 12];
+        for k in 0..12 {
+            for j in 0..12 {
+                for i in 0..12 {
+                    phi[cidx(i, j, k, 12, 12)] = (j as f32 - 5.5) * h;
+                }
+            }
+        }
+        grid.enable_multiphase(MultiphaseConfig::default(), phi)
+            .unwrap();
+        let water = grid.multiphase.as_ref().unwrap();
+        let run = |model: Option<&dyn crate::accel::PhysicsAccelerator>| {
+            let wave = |len: usize, step: f32| -> Vec<f32> {
+                (0..len).map(|i| (i as f32 * step).sin()).collect()
+            };
+            let (mut u, mut v, mut w) = (
+                wave(13 * 144, 0.37),
+                wave(13 * 144, 0.53),
+                wave(13 * 144, 0.71),
+            );
+            let mut pressure = vec![0.0; 1728];
+            water.project_variable_density_pressure_with_accelerator(
+                crate::accel::LinearGridSpec {
+                    dims,
+                    open_top: true,
+                },
+                h,
+                0.005,
+                (&mut u, &mut v, &mut w),
+                &mut pressure,
+                model,
+            );
+            [u, v, w].concat()
+        };
+        let right = run(None);
+        for wrong in crate::accel::wrong::EACH {
+            for (got, right) in run(Some(&wrong)).iter().zip(&right) {
+                assert!((got - right).abs() < 1e-3, "{wrong:?}: {got} for {right}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closure_that_speeds_the_flow_up_is_refused_whatever_it_says() {
+        let was = vec![0.5f32; 9 * 64];
+        let (mut u, mut v, mut w) = (was.clone(), was.clone(), was.clone());
+        let report = crate::fluid::apply_subgrid_closure_mac_velocities(
+            [8; 3],
+            0.1,
+            0.01,
+            (&mut u, &mut v, &mut w),
+            &crate::accel::wrong::Wrong::Huge,
+            &mut None,
+        );
+        assert!(report.is_none());
+        assert!([&u, &v, &w].iter().all(|now| **now == was));
     }
 }

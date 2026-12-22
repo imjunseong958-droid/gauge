@@ -668,6 +668,34 @@ fn solve_impm_cg(
     tol: f64,
     precond: Option<&dyn crate::accel::SpdOperator>,
 ) -> Vec<[f64; 3]> {
+    let mut solve =
+        |rhs, precond| impm_cg(impm_grid, impm_scratch, rhs, max_cg_iters, tol, precond);
+    if precond.is_none() {
+        return solve(rhs, None).0;
+    }
+    let (helped, far) = solve(rhs.clone(), precond);
+    if far <= 1.0 {
+        return helped;
+    }
+    // What a model does not bring to `tol` is solved again without it.
+    let (alone, unhelped_far) = solve(rhs, None);
+    if far <= unhelped_far {
+        helped
+    } else {
+        alone
+    }
+}
+
+/// The velocities, and how many times farther from solved they are than `tol` allows. How far is
+/// told by the masses alone, never by `precond`, which would be the judge of its own work.
+fn impm_cg(
+    impm_grid: &ImpmGrid<'_>,
+    impm_scratch: &mut ImpmScratch,
+    rhs: Vec<[f64; 3]>,
+    max_cg_iters: usize,
+    tol: f64,
+    precond: Option<&dyn crate::accel::SpdOperator>,
+) -> (Vec<[f64; 3]>, f64) {
     let n_act = impm_grid.active_nodes.len();
     let stride_y = impm_grid.dims[0];
     let stride_z = impm_grid.dims[0] * impm_grid.dims[1];
@@ -712,9 +740,18 @@ fn solve_impm_cg(
         rz_j
     };
 
+    let far = |r: &[[f64; 3]]| -> f64 {
+        let cells = r.iter().zip(impm_grid.active_nodes);
+        cells
+            .map(|(r, &idx)| {
+                let inv_m = 1.0 / impm_grid.grid_mass[idx];
+                r.iter().map(|v| v * (v * inv_m)).sum::<f64>()
+            })
+            .sum()
+    };
+    let tol_sq = (tol.clamp(1e-10, 1e-1) * far(&r).max(0.0).sqrt()).powi(2);
+    let mut left = far(&r);
     let mut rz = apply_precond(&r, &mut z);
-    let r0_norm = rz.max(0.0).sqrt();
-    let tol_sq = (tol.clamp(1e-10, 1e-1) * r0_norm).powi(2);
     let mut p = z.clone();
     let mut ap = vec![[0.0; 3]; n_act];
     if rz > 1e-24 {
@@ -734,8 +771,12 @@ fn solve_impm_cg(
                     r[k][c] -= alpha * ap[k][c];
                 }
             }
+            left = far(&r);
+            if left <= tol_sq || !left.is_finite() {
+                break;
+            }
             let rz_new = apply_precond(&r, &mut z);
-            if rz_new <= tol_sq || !rz_new.is_finite() {
+            if !rz_new.is_finite() {
                 break;
             }
             let beta = rz_new / rz;
@@ -747,7 +788,14 @@ fn solve_impm_cg(
             rz = rz_new;
         }
     }
-    dv
+    let far = if left <= tol_sq || left <= 1e-24 {
+        0.0
+    } else if left.is_finite() {
+        (left / tol_sq).sqrt()
+    } else {
+        f64::INFINITY
+    };
+    (dv, far)
 }
 
 #[cfg(test)]
@@ -1108,5 +1156,44 @@ mod tests {
             any_accel,
             "iMPM ImplicitCg must activate PhysicsAccelerator SPD preconditioner"
         );
+    }
+
+    #[test]
+    fn a_wrong_model_moves_no_particle() {
+        let mut solver = MpmSolver::new(MpmConfig {
+            dims: [12, 12, 12],
+            voxel_size: 0.08,
+            origin: [-0.48, 0.0, -0.48],
+            material: MpmMaterial::NeoHookean {
+                youngs_modulus: 2.0e5,
+                poisson_ratio: 0.35,
+            },
+            integrator: MpmIntegrator::ImplicitCg {
+                max_cg_iters: 120,
+                tol: 1e-8,
+            },
+            ..MpmConfig::default()
+        })
+        .unwrap();
+        seed_cube(&mut solver, [0.0, 0.34, 0.0], 0.08, 3, [0.0, -0.8, 0.0]);
+        let run = |model: Option<&dyn crate::accel::PhysicsAccelerator>| {
+            let mut solver = solver.clone();
+            for _ in 0..3 {
+                solver
+                    .step_coupled_with_accelerator(1.0 / 60.0, &[], model)
+                    .unwrap();
+            }
+            solver.stats(1)
+        };
+        let right = run(None);
+        for wrong in crate::accel::wrong::EACH {
+            let got = run(Some(&wrong));
+            for axis in 0..3 {
+                let off = got.center_of_mass[axis] - right.center_of_mass[axis];
+                assert!(off.abs() < 1e-5, "{wrong:?}: {off:e}");
+            }
+            let off = got.max_speed - right.max_speed;
+            assert!(off.abs() < 1e-3, "{wrong:?}: speed off by {off:e}");
+        }
     }
 }

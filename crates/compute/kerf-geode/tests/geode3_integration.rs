@@ -2375,4 +2375,3 @@ fn stage1_relative_norm_trust_guard_bounds_downhill_momentum() {
     );
     assert!(g_dot_dq < 0.0, "step must stay strictly descending");
 }
-

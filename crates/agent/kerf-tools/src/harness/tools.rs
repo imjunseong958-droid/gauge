@@ -1148,7 +1148,7 @@ pub(crate) struct TrackCameraInput {
     pub(crate) stage: bool,
 }
 
-// Synchronous low-latency neural preview (`POST /v1/preview`, requires `auto` permissions).
+// Synchronous low-latency neural preview (requires `auto` permissions).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]

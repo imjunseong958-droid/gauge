@@ -1,28 +1,13 @@
-//! The Kerf generation API, version 1: what a model is asked for a file, what a model says it
-//! takes, and how a server that reaches models is spoken to. Kerf and its generation server
-//! (`services/kerf-gen`) both hold to what is written here, and nowhere else.
+//! What a model is asked, and what it says it takes, written here and nowhere else.
 //!
-//! A `generate` step is asked as a [`GenerateRequest`]. A program on the person's own computer
-//! reads it as a file, every file it names a path ([`REQUEST_FILE`]); a server is sent it with
-//! each file named by the SHA-256 of its bytes ([`Sha256`]), which it has been sent before:
-//!
-//! | Method and path | What it does |
-//! |---|---|
-//! | `GET /v1` | the version of the API it speaks, and what it serves beyond the rest ([`ApiInfo`]) |
-//! | `GET /v1/models` | the models it reaches, each with what it takes ([`ModelList`]) |
-//! | `HEAD`, `PUT /v1/files/{sha256}` | whether it has a file, and the file sent: one it has is not sent again |
-//! | `POST /v1/generations` | a request, its files by their SHA-256; answers [`Created`] |
-//! | `GET /v1/generations/{id}` | how it is going ([`GenerationState`]) |
-//! | `GET /v1/files/{sha256}` | the file made, by the SHA-256 [`GenerationState::Done`] gives |
-//! | `POST /v1/generations/{id}/cancel` | stop it |
-//!
-//! Every request carries the person's key, `Authorization: Bearer <key>`. A request that is
-//! refused answers an [`ApiError`].
+//! A `generate` step is asked as a [`GenerateRequest`], which a program on the person's own
+//! computer reads as a file, every file it names a path ([`REQUEST_FILE`]).
 //!
 //! A render model that makes frames as the engine draws them is spoken to in Posterior v2
-//! ([`posterior`]), under `/v2`, with the same key; its tensors travel in one container,
-//! live and in training files alike ([`kpb2`]), and a live session's frames are numbered, sent
-//! and handed back in order by one set of rules ([`session`]).
+//! ([`posterior`]), under `/v2` of its server, with the person's key, `Authorization: Bearer
+//! <key>`; a request that is refused answers an [`ApiError`]. Its tensors travel in one
+//! container, live and in training files alike ([`kpb2`]), and a live session's frames are
+//! numbered, sent and handed back in order by one set of rules ([`session`]).
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -36,10 +21,6 @@ pub mod posterior;
 pub mod session;
 pub use host::{Catalog, CatalogModel, GenerateError, Generation, Generator, HostResult};
 
-/// The version of this API: what `GET /v1` answers ([`ApiInfo::api`]) and `kerf contract`
-/// says Kerf speaks. A server that answers another is refused by it, not misread.
-pub const API_VERSION: u32 = 1;
-
 /// The version a request says it is.
 pub const REQUEST_VERSION: u32 = 1;
 
@@ -48,34 +29,6 @@ pub const REQUEST_FILE: &str = "request.json";
 
 /// The header every request to a server carries the key in, as `Bearer <key>`.
 pub const AUTHORIZATION: &str = "Authorization";
-
-/// The paths of a server's API, each under `/v1`.
-pub mod path {
-    /// `GET`: the version of the API it speaks ([`super::ApiInfo`]). A server from before it
-    /// was asked answers 404, and speaks version 1.
-    pub const INFO: &str = "/v1";
-    /// `GET`: the models it reaches.
-    pub const MODELS: &str = "/v1/models";
-    /// `POST`: a request.
-    pub const GENERATIONS: &str = "/v1/generations";
-    /// `POST`: a synchronous low-latency preview request.
-    pub const PREVIEW: &str = "/v1/preview";
-
-    /// `HEAD`, `PUT` and `GET`: the file of this SHA-256.
-    pub fn file(sha256: &super::Sha256) -> String {
-        format!("/v1/files/{sha256}")
-    }
-
-    /// `GET`: how the request `id` is going.
-    pub fn generation(id: &str) -> String {
-        format!("{GENERATIONS}/{id}")
-    }
-
-    /// `POST`: stop the request `id`.
-    pub fn cancel(id: &str) -> String {
-        format!("{GENERATIONS}/{id}/cancel")
-    }
-}
 
 /// What a `generate` line hands a model, by the name the line hands it by: the files, and what a
 /// model reads beside them. A guide beside the first is `guide_<what it is of>`, as `guide_depth`;
@@ -181,9 +134,7 @@ impl<'de> Deserialize<'de> for Sha256 {
     }
 }
 
-/// What a `generate` step asks a model for, with each file it names as `F`: a path on this
-/// computer ([`String`]) in the request a program reads, or the file's [`Sha256`] in the one a
-/// server is sent.
+/// What a `generate` step asks a model for, each file it names a path on this computer.
 ///
 /// ```json
 /// {
@@ -205,21 +156,21 @@ impl<'de> Deserialize<'de> for Sha256 {
 /// }
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct GenerateRequest<F = String> {
+pub struct GenerateRequest {
     #[serde(rename = "kerf-request")]
     pub version: u32,
-    /// The model, by the name the step gives it, or, sent to a server, the server's own.
+    /// The model, by the name the step gives it.
     pub model: String,
     pub prompt: String,
-    pub guide: Option<F>,
+    pub guide: Option<String>,
     /// The other guides, by what each is of, in the order the step names them. As a JSON
     /// object holds them, a name said twice is there once, with the file it was last given.
     #[serde(with = "in_order")]
-    pub guides: Vec<(String, F)>,
+    pub guides: Vec<(String, String)>,
     /// The first and the last frame.
-    pub first: Option<F>,
-    pub last: Option<F>,
-    pub references: Vec<F>,
+    pub first: Option<String>,
+    pub last: Option<String>,
+    pub references: Vec<String>,
     pub seconds: Option<f64>,
     pub size: Option<[u32; 2]>,
     pub seed: Option<u64>,
@@ -230,11 +181,10 @@ pub struct GenerateRequest<F = String> {
     /// What clips of the guide say they are, each with where the guide shows them: said only
     /// where some do, so a request of none reads as it did.
     #[serde(default = "Vec::new", skip_serializing_if = "Vec::is_empty")]
-    pub regions: Vec<Region<F>>,
+    pub regions: Vec<Region>,
     /// Whatever else the step sets, by name, as it is written.
     pub more: BTreeMap<String, String>,
-    /// Where the file goes: its path, in a program's request, or, sent to a server, a name of
-    /// it alone, whose extension says what file is wanted (`out.mp4`, `still.png`).
+    /// The path the file goes to, whose extension says what file is wanted.
     pub out: String,
     /// Where in a longer shot this part starts, in seconds. Said only of a part: a request for
     /// a whole one reads as it did.
@@ -242,9 +192,9 @@ pub struct GenerateRequest<F = String> {
     pub from: Option<f64>,
 }
 
-impl<F> GenerateRequest<F> {
+impl GenerateRequest {
     /// The guide of what `name` is, the last one the step gives it.
-    pub fn guide_of(&self, name: &str) -> Option<&F> {
+    pub fn guide_of(&self, name: &str) -> Option<&String> {
         self.guides
             .iter()
             .rev()
@@ -253,8 +203,8 @@ impl<F> GenerateRequest<F> {
     }
 
     /// Every file it names, each where it is named.
-    pub fn files(&self) -> Vec<&F> {
-        let mut files: Vec<&F> = Vec::new();
+    pub fn files(&self) -> Vec<&String> {
+        let mut files: Vec<&String> = Vec::new();
         files.extend(&self.guide);
         files.extend(self.guides.iter().map(|(_, file)| file));
         files.extend(&self.first);
@@ -264,55 +214,6 @@ impl<F> GenerateRequest<F> {
         files
     }
 
-    /// The same request with each file it names made another way by `file`: the first that
-    /// cannot be is the error.
-    pub fn try_map<G, E>(
-        self,
-        mut file: impl FnMut(F) -> Result<G, E>,
-    ) -> Result<GenerateRequest<G>, E> {
-        let optional = |said: Option<F>, file: &mut dyn FnMut(F) -> Result<G, E>| {
-            said.map(&mut *file).transpose()
-        };
-        Ok(GenerateRequest {
-            version: self.version,
-            model: self.model,
-            prompt: self.prompt,
-            guide: optional(self.guide, &mut file)?,
-            guides: self
-                .guides
-                .into_iter()
-                .map(|(name, said)| Ok((name, file(said)?)))
-                .collect::<Result<_, E>>()?,
-            first: optional(self.first, &mut file)?,
-            last: optional(self.last, &mut file)?,
-            references: self
-                .references
-                .into_iter()
-                .map(&mut file)
-                .collect::<Result<_, E>>()?,
-            seconds: self.seconds,
-            size: self.size,
-            seed: self.seed,
-            signals: self.signals,
-            moves: self.moves,
-            regions: self
-                .regions
-                .into_iter()
-                .map(|region| {
-                    Ok(Region {
-                        prompt: region.prompt,
-                        mask: file(region.mask)?,
-                    })
-                })
-                .collect::<Result<_, E>>()?,
-            more: self.more,
-            out: self.out,
-            from: self.from,
-        })
-    }
-}
-
-impl<F: Serialize> GenerateRequest<F> {
     /// The request as its file holds it, with keys canonically sorted regardless of whether
     /// `serde_json/preserve_order` is enabled in the workspace.
     pub fn file(&self) -> serde_json::Result<Vec<u8>> {
@@ -386,9 +287,9 @@ pub struct Moves {
 /// Words clips of a guide say they are (`prompt=`), and a grey video of where the guide shows
 /// those clips, frame by frame: white where they are.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Region<F = String> {
+pub struct Region {
     pub prompt: String,
-    pub mask: F,
+    pub mask: String,
 }
 
 /// What a model takes, as whoever reaches it says: the picture it makes, its rate, the longest
@@ -538,116 +439,6 @@ impl Serialize for ModelSpec {
 impl<'de> Deserialize<'de> for ModelSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::parse(&Value::deserialize(deserializer)?).map_err(D::Error::custom)
-    }
-}
-
-/// A model a server reaches: its name, and what it takes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NamedModel {
-    pub name: String,
-    pub spec: ModelSpec,
-}
-
-impl Serialize for NamedModel {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = Map::new();
-        map.insert("name".into(), self.name.clone().into());
-        map.extend(self.spec.to_map());
-        map.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for NamedModel {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = Map::<String, Value>::deserialize(deserializer)?;
-        let name = match map.remove("name") {
-            Some(Value::String(name)) if !name.is_empty() => name,
-            _ => return Err(D::Error::custom("a model has no `name`")),
-        };
-        let spec = ModelSpec::parse(&Value::Object(map))
-            .map_err(|what| D::Error::custom(format!("model `{name}`: {what}")))?;
-        Ok(Self { name, spec })
-    }
-}
-
-/// What `GET /v1/models` answers.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelList {
-    pub models: Vec<NamedModel>,
-}
-
-/// What `GET /v1` answers: the version of the API a server speaks ([`API_VERSION`]), and what
-/// it serves beyond its models, files and generations ([`serves`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApiInfo {
-    pub api: u32,
-    #[serde(default)]
-    pub serves: Vec<String>,
-}
-
-/// What a server may serve beyond its models, files and generations, by the name
-/// [`ApiInfo::serves`] gives it.
-pub mod serves {
-    /// `POST /v1/preview`.
-    pub const PREVIEW: &str = "preview";
-}
-
-/// What `POST /v1/generations` answers: the request's id.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Created {
-    pub id: String,
-}
-
-/// What `POST /v1/preview` answers: the preview asset's SHA-256, server timing, and optional
-/// cache/homotopy telemetry and prompt sidecar metadata.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PreviewResponse {
-    pub out: Sha256,
-    #[serde(default)]
-    pub elapsed_ms: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stats: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_meta: Option<Value>,
-}
-
-/// How a request is going, as `GET /v1/generations/{id}` answers it. Once it is done, has
-/// failed or was cancelled ([`GenerationState::finished`]) it is so from then on.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "lowercase")]
-pub enum GenerationState {
-    /// Waiting for the requests before it.
-    Queued,
-    /// Under way: how far, from 0 to 1, and the last thing it said, where it says them.
-    Running {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        progress: Option<f64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        line: Option<String>,
-    },
-    /// Made: the file, by its SHA-256, plus optional prompt sidecar metadata.
-    Done {
-        out: Sha256,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prompt_meta: Option<Value>,
-    },
-    /// It could not be made, and why.
-    Failed { message: String },
-    /// Stopped when asked to.
-    Cancelled,
-}
-
-impl GenerationState {
-    /// Whether it is over: done, failed or cancelled, and so from then on.
-    pub fn finished(&self) -> bool {
-        matches!(
-            self,
-            Self::Done { .. } | Self::Failed { .. } | Self::Cancelled
-        )
     }
 }
 

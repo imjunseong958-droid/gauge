@@ -2,7 +2,7 @@
 //!
 //! Kerf has no model of its own and knows none by name. A recipe's `generate` line says what
 //! is wanted in words any model takes: a prompt, what guides it, how long, what size, a seed.
-//! Kerf writes that as a request ([`GenerateRequest`], the Kerf generation API's), a JSON file
+//! Kerf writes that as a request ([`GenerateRequest`]), a JSON file
 //! beside what the take's steps made ([`REQUEST_FILE`]), and hands it to a [`Generator`], which
 //! asks the model however it is reached and writes the file at the request's `out`.
 //!

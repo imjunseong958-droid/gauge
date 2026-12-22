@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Where Kerf asks a model for a file: the providers a person sets up in ~/.kerf/generation.json, a server that speaks the Kerf generation API or a program on their computer"
+description = "Where Kerf asks a model for a file: the providers a person sets up in ~/.kerf/generation.json, a program on their computer, or a render model's server that speaks Posterior v2"
 
 [dependencies]
 kerf-generate-api = { path = "../../core/kerf-generate-api" }

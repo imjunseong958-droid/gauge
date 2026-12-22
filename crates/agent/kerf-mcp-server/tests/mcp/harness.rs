@@ -8833,9 +8833,9 @@ fn look_track_camera_splits_multishot_real_footage_with_and_without_media_index(
 }
 
 #[test]
-fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
+fn make_preview_gates_permissions_hands_its_guides_and_returns_inline_images() {
     if !crate::alone(
-        "harness::make_preview_gates_permissions_uploads_kpb_and_returns_inline_images",
+        "harness::make_preview_gates_permissions_hands_its_guides_and_returns_inline_images",
     ) {
         return;
     }
@@ -8845,11 +8845,6 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     }
 
     use kerf_mcp::permissions::{Mode, Permissions};
-    use std::collections::HashMap;
-    use std::io::Read;
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
 
     let dir = TempDir::new().unwrap();
     // Create a 10-frame real background footage clip (moving bright patch on textured bg so
@@ -8870,7 +8865,8 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     )
     .expect("render plate.mp4");
 
-    // Pre-build a real 1-frame PNG and real short MP4 that our mock `/v1/preview` serves back.
+    // A program that keeps each request it is handed, and its guide, in `asked`, and answers
+    // with a real 1-frame PNG or the short MP4.
     let sample_png_path = dir.path().join("_mock_sample.png");
     let sample_frame = kerf_compose::Compositor::new(
         &bg_proj,
@@ -8880,184 +8876,58 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     .unwrap()
     .frame(kerf_model::Time::ZERO, 1.0);
     kerf_engine::render::still::write_png(&sample_frame, &sample_png_path).unwrap();
-    let sample_png_bytes = std::fs::read(&sample_png_path).unwrap();
-    let sample_mp4_bytes = std::fs::read(&plate_mp4).unwrap();
-    let _ = std::fs::remove_file(&sample_png_path);
-
-    let sha_hex = |data: &[u8]| -> String {
-        use sha2::Digest as _;
-        hex::encode(sha2::Sha256::digest(data))
+    let asked = dir.path().join("asked");
+    std::fs::create_dir(&asked).unwrap();
+    let model = dir.path().join("model.sh");
+    std::fs::write(
+        &model,
+        format!(
+            r#"set -e
+said() {{ sed -n "s/^  \"$1\": \"\(.*\)\".*/\1/p" "$request"; }}
+request=$1
+cd "{}"
+n=$(ls | grep -c json || true)
+cp "$request" "$n.json"
+cp "$(said guide)" "$n.kpb"
+case "$(said out)" in
+  *.mp4) cp "{}" "$(said out)" ;;
+  *) cp "{}" "$(said out)" ;;
+esac
+"#,
+            asked.display(),
+            plate_mp4.display(),
+            sample_png_path.display()
+        ),
+    )
+    .unwrap();
+    let hits = || std::fs::read_dir(&asked).unwrap().count() / 2;
+    let request = |n: usize| -> Value {
+        serde_json::from_slice(&std::fs::read(asked.join(format!("{n}.json"))).unwrap()).unwrap()
     };
-    let png_sha = sha_hex(&sample_png_bytes);
-    let mp4_sha = sha_hex(&sample_mp4_bytes);
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-
-    let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let uploaded: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::from([
-        (png_sha.clone(), sample_png_bytes),
-        (mp4_sha.clone(), sample_mp4_bytes),
-    ])));
-    let preview_hits = Arc::new(AtomicUsize::new(0));
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let seen_c = seen_requests.clone();
-    let uploaded_c = uploaded.clone();
-    let hits_c = preview_hits.clone();
-    let stop_c = stop.clone();
-    let png_sha_c = png_sha.clone();
-    let mp4_sha_c = mp4_sha.clone();
-
-    let server_thread = std::thread::spawn(move || {
-        fn read_req(stream: &mut std::net::TcpStream) -> (String, String, Vec<u8>) {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut header_end = None;
-            let mut content_len = 0usize;
-            loop {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if header_end.is_none()
-                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    header_end = Some(pos + 4);
-                    let head = String::from_utf8_lossy(&buf[..pos]);
-                    for line in head.lines() {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.trim().eq_ignore_ascii_case("content-length")
-                        {
-                            content_len = v.trim().parse().unwrap_or(0);
-                        }
-                    }
-                }
-                if let Some(end) = header_end
-                    && buf.len() >= end + content_len
-                {
-                    break;
-                }
-            }
-            let end = header_end.unwrap_or(buf.len());
-            let head = String::from_utf8_lossy(&buf[..end]);
-            let first = head.lines().next().unwrap_or_default();
-            let mut parts = first.split_whitespace();
-            (
-                parts.next().unwrap_or_default().to_owned(),
-                parts.next().unwrap_or_default().to_owned(),
-                buf[end..].to_vec(),
-            )
-        }
-        fn reply(stream: &mut std::net::TcpStream, status: &str, ct: &str, body: &[u8]) {
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(body);
-            let _ = stream.flush();
-        }
-        while !stop_c.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let (method, path, body) = read_req(&mut stream);
-                    if method == "GET" && path == "/v1/models" {
-                        let body = json!({
-                            "models": [{
-                                "name": "wan-vace",
-                                "reads": [
-                                    "guide", "guide_bundle", "guide_depth",
-                                    "guide_relative", "guide_normals", "guide_ids",
-                                    "guide_motion", "guide_bg", "first", "ref"
-                                ],
-                                "size": [320, 192],
-                                "rate": 16,
-                                "seconds": 5.0,
-                                "more": {
-                                    "warm_start": true, "decode": "vae",
-                                    "bg_preserve": "auto", "session": ""
-                                }
-                            }]
-                        })
-                        .to_string();
-                        reply(&mut stream, "200 OK", "application/json", body.as_bytes());
-                    } else if let Some(sha) = path.strip_prefix("/v1/files/") {
-                        match method.as_str() {
-                            "HEAD" => {
-                                if uploaded_c.lock().unwrap().contains_key(sha) {
-                                    reply(&mut stream, "200 OK", "application/octet-stream", b"");
-                                } else {
-                                    reply(&mut stream, "404 Not Found", "application/json", b"{}");
-                                }
-                            }
-                            "PUT" => {
-                                uploaded_c.lock().unwrap().insert(sha.to_owned(), body);
-                                let resp = json!({"sha256": sha}).to_string();
-                                reply(
-                                    &mut stream,
-                                    "201 Created",
-                                    "application/json",
-                                    resp.as_bytes(),
-                                );
-                            }
-                            "GET" => {
-                                if let Some(bytes) = uploaded_c.lock().unwrap().get(sha).cloned() {
-                                    reply(
-                                        &mut stream,
-                                        "200 OK",
-                                        "application/octet-stream",
-                                        &bytes,
-                                    );
-                                } else {
-                                    reply(&mut stream, "404 Not Found", "application/json", b"{}");
-                                }
-                            }
-                            _ => reply(&mut stream, "405 Method Not Allowed", "text/plain", b""),
-                        }
-                    } else if method == "POST" && path == "/v1/preview" {
-                        let req: Value = serde_json::from_slice(&body).unwrap_or_default();
-                        let out_name = req["out"].as_str().unwrap_or_default().to_owned();
-                        let decode = req["more"]["decode"].as_str().unwrap_or("vae").to_owned();
-                        seen_c.lock().unwrap().push(req);
-                        hits_c.fetch_add(1, Ordering::SeqCst);
-                        let out_sha = if out_name.ends_with(".mp4") {
-                            mp4_sha_c.clone()
-                        } else {
-                            png_sha_c.clone()
-                        };
-                        let resp = json!({
-                            "out": out_sha,
-                            "elapsed_ms": 142.5,
-                            "stats": {
-                                "warm_started": true,
-                                "decode_mode": decode
-                            }
-                        })
-                        .to_string();
-                        reply(&mut stream, "200 OK", "application/json", resp.as_bytes());
-                    } else {
-                        reply(&mut stream, "404 Not Found", "application/json", b"{}");
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
 
     let gen_file = dir.path().join("generation.json");
     std::fs::write(
         &gen_file,
-        json!({"providers": {"mock": {"url": format!("http://{addr}")}}}).to_string(),
+        json!({"providers": {"shot": {
+            "run": ["sh", model.to_str().unwrap(), "{request}"],
+            "takes": {
+                "reads": [
+                    "guide", "guide_bundle", "guide_depth",
+                    "guide_relative", "guide_normals", "guide_ids",
+                    "guide_motion", "guide_bg", "first", "ref"
+                ],
+                "size": [320, 192],
+                "rate": 16,
+                "seconds": 5.0,
+                "more": {
+                    "warm_start": true, "decode": "vae",
+                    "bg_preserve": "auto", "session": ""
+                }
+            }
+        }}})
+        .to_string(),
     )
     .unwrap();
-    kerf_generate::give_key("mock", Some("test-key"));
     kerf_generate::Generator::use_file(&gen_file);
 
     let proj_doc = "kerf 1\nproject name=\"NeuralPreviewMcp\"\nmedia plate path=\"plate.mp4\" rate=16 dur=10f video=160x96\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip bg media=plate src=0f at=0f dur=10f\n  track V_3d video\n    clip cube gen=mesh@1 at=0f dur=10f\n      set kind=box width=0.4 height=0.4 length=0.4 x=0 y=0 z=2.4 color=#cc5544\n";
@@ -9065,7 +8935,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
     let router = KerfMcpRouter::new(dir.path(), Some(&kerfd)).unwrap();
 
-    // Invariant 1: Ask and AcceptEdits modes MUST refuse `make.preview` before contacting the server.
+    // Invariant 1: Ask and AcceptEdits modes MUST refuse `make.preview` before running the model.
     for blocked_mode in [Mode::Ask, Mode::AcceptEdits] {
         router.set_permissions(Some(Permissions {
             mode: blocked_mode,
@@ -9082,7 +8952,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
         );
         assert_eq!(resp["error"]["code"], "PERMISSIONS", "{resp}");
     }
-    assert_eq!(preview_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(hits(), 0);
 
     // Combining `preview` with `media` is refused cleanly before hitting any model.
     let mixed = error(
@@ -9093,7 +8963,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     assert_eq!(mixed["code"], "INVALID_ARGUMENTS", "{mixed}");
 
     // Invariant 2: Auto mode with `previews: 1` (independent of `makes`) runs 1 still preview,
-    // uploads a real KPB1 bundle, returns an inline PNG image, saves to `out`, and blocks the
+    // hands over a real KPB1 bundle, returns an inline PNG image, saves to `out`, and blocks the
     // 2nd call when preview quota is reached.
     router.set_permissions(Some(Permissions {
         mode: Mode::Auto,
@@ -9115,9 +8985,8 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
         }),
     );
     let pv = &still_res["preview"];
-    assert_eq!(pv["model"], "wan-vace", "{pv}");
+    assert_eq!(pv["model"], "shot", "{pv}");
     assert_eq!(pv["still"], true);
-    assert_eq!(pv["warmStarted"], true);
     assert_eq!(pv["savedTo"], "assets/lookdev.png");
     assert_eq!(pv["mediaType"], "image/png");
     assert!(!pv["imageBase64"].as_str().unwrap().is_empty());
@@ -9129,8 +8998,8 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].media_type, "image/png");
 
-    // Verify the uploaded KPB1 bundle actually contained clay + depth + normals + ids + bg.
-    let req0 = seen_requests.lock().unwrap()[0].clone();
+    // Verify the KPB1 bundle actually contained clay + depth + normals + ids + bg.
+    let req0 = request(0);
     assert_eq!(req0["more"]["preview"], "true");
     assert_eq!(req0["more"]["bg_preserve"], "true");
     // What a preview asks for speed goes only to a model that says it takes it, and the
@@ -9147,12 +9016,9 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
         pv["session"], session,
         "the result names the session it was kept warm by"
     );
-    let kpb_sha = req0["guide"].as_str().unwrap();
-    assert_eq!(req0["guides"]["bundle"].as_str(), Some(kpb_sha));
-    let kpb_bytes = uploaded.lock().unwrap().get(kpb_sha).unwrap().clone();
-    assert_eq!(&kpb_bytes[..4], b"KPB1");
-    let kpb_tmp = dir.path().join("_verify_still.kpb");
-    std::fs::write(&kpb_tmp, &kpb_bytes).unwrap();
+    assert_eq!(req0["guides"]["bundle"], req0["guide"]);
+    let kpb_tmp = asked.join("0.kpb");
+    assert_eq!(&std::fs::read(&kpb_tmp).unwrap()[..4], b"KPB1");
     let decoded = kerf_engine::render::still::read_multipass_bundle(&kpb_tmp).unwrap();
     let pass_names: Vec<&str> = decoded.passes.iter().map(|p| p.name.as_str()).collect();
     for expected in ["clay", "depth", "relative", "normals", "ids", "bg"] {
@@ -9162,13 +9028,13 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
         );
     }
 
-    // Quota exhaustion: 2nd preview with `previews: 1` MUST be refused without hitting `/v1/preview`.
+    // Quota exhaustion: 2nd preview with `previews: 1` MUST be refused without running the model.
     let quota_resp = router.call("make", json!({"preview": {"prompt": "second"}}));
     assert_eq!(quota_resp["ok"], false, "{quota_resp}");
     assert_eq!(quota_resp["error"]["code"], "PERMISSIONS", "{quota_resp}");
-    assert_eq!(preview_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(hits(), 1);
 
-    // Invariant 3: Short clip preview (`still: false`, `cleanPlate: true`) uploads a multi-frame
+    // Invariant 3: Short clip preview (`still: false`, `cleanPlate: true`) hands over a multi-frame
     // KPB1 bundle with clean-plate `bg` + `mask` and returns extracted inline PNG frames.
     router.set_permissions(Some(Permissions {
         mode: Mode::Auto,
@@ -9206,7 +9072,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     assert_eq!(frames[0]["mediaType"], "image/png");
     assert!(!frames[0]["imageBase64"].as_str().unwrap().is_empty());
 
-    let req1 = seen_requests.lock().unwrap()[1].clone();
+    let req1 = request(1);
     assert_eq!(req1["more"]["edit_lambda"], "0.4500", "{req1}");
     assert_eq!(req1["more"]["region_lambdas"], "2:0.85,5:0.15", "{req1}");
     assert_eq!(req1["more"]["code_only"], "true", "{req1}");
@@ -9216,10 +9082,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
         json!({"preview": {"prompt": "bad", "editLambda": 1.5}}),
     );
     assert_eq!(bad_lam["code"], "INVALID_ARGUMENTS", "{bad_lam}");
-    let kpb1_sha = req1["guide"].as_str().unwrap();
-    let kpb1_bytes = uploaded.lock().unwrap().get(kpb1_sha).unwrap().clone();
-    let kpb1_tmp = dir.path().join("_verify_clip.kpb");
-    std::fs::write(&kpb1_tmp, &kpb1_bytes).unwrap();
+    let kpb1_tmp = asked.join("1.kpb");
     let decoded1 = kerf_engine::render::still::read_multipass_bundle(&kpb1_tmp).unwrap();
     let pass_names1: Vec<&str> = decoded1.passes.iter().map(|p| p.name.as_str()).collect();
     for expected in ["clay", "depth", "normals", "ids", "motion", "bg", "mask"] {
@@ -9228,9 +9091,6 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
             "clip cleanPlate preview KPB1 missing `{expected}`: {pass_names1:?}"
         );
     }
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = server_thread.join();
 }
 
 /// A preview through a program set up on this computer is handed the request's file, as a
@@ -12742,9 +12602,6 @@ fn every_file_a_script_has_kerf_write_is_checked_where_it_really_lands() {
         json!({"name": "sections_in_assets",
                "env": {"KERF_SECTION_CACHE": at(&project, "assets/sections")},
                "args": kernel(&elsewhere, "k2.json")}),
-        json!({"name": "models_in_the_project",
-               "env": {"KERF_GENERATION_CACHE": at(&project, "guides")},
-               "args": kernel(&elsewhere, "k5.json")}),
         json!({"name": "crashes_in_the_project", "env": {"KERF_CRASH_DIR": at(&project, "")},
                "args": kernel(&elsewhere, "k6.json")}),
         json!({"name": "frames_in_the_cache",
@@ -12778,7 +12635,6 @@ fn every_file_a_script_has_kerf_write_is_checked_where_it_really_lands() {
         "other_project",
         "frames_in_the_project",
         "sections_in_assets",
-        "models_in_the_project",
         "crashes_in_the_project",
     ] {
         refused_or_ran(&said, refused, true);

@@ -2,7 +2,7 @@
 //! "posterior-v2"}`): what it serves, slabs sent to it once, sessions whose frames it answers as
 //! they come, and `.kpb2` files in batch ([`kerf_generate_api::posterior`]).
 //!
-//! Its key is found as a generation server's is ([`crate::key`]): the system's keychain under
+//! Its key is found as [`crate::key`] finds it: the system's keychain under
 //! `generation/<provider>`, else one the host gave, else `KERF_GENERATION_KEY`. Every request
 //! carries it as `Authorization: Bearer <key>`, with `X-Kerf-Posterior-Version: 2`; nothing
 //! Kerf says or writes holds it.
@@ -14,7 +14,7 @@
 //! so another transport changes this file alone.
 
 use crate::endpoint::{agent, refused, KEY_ENV};
-use crate::settings::{Protocol, Settings};
+use crate::settings::Settings;
 use crate::Generator;
 use kerf_generate_api::kpb2::{
     self, decode_responses, verify_posterior_consistency_with_policy, Container, FrameEncoder,
@@ -100,7 +100,6 @@ pub fn client(provider: Option<&str>) -> Result<PosteriorClient, String> {
             }
         },
     };
-    debug_assert_eq!(settings.protocol(name), Protocol::PosteriorV2);
     let key = crate::key(name).ok_or_else(|| {
         format!("provider `{name}` has no key: set it in Settings ▸ Generation, or in {KEY_ENV}")
     })?;

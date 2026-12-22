@@ -59,11 +59,11 @@ fn keychain() -> MutexGuard<'static, BTreeMap<String, Option<String>>> {
     KEYCHAIN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a generation server's key is kept under, before its provider's name
+/// What a render model's server's key is kept under, before its provider's name
 /// (`generation/pod`), as [`kerf_generate::secret_name`] names it.
 const GENERATION_KEYS: &str = "generation/";
 
-/// Hands what asks a generation server the keys `prefs` keeps for one,
+/// Hands what asks a render model's server the keys `prefs` keeps for one,
 /// where the keychain could not keep them: it reads the keychain alone.
 fn hand_generation_keys(prefs: &Prefs) {
     for (name, key) in &prefs.kept_keys {
@@ -2271,7 +2271,7 @@ impl Session {
 
     /// Keeps `key` as `name` (empty forgets it), as [`Session::set_api_key`]
     /// keeps a chat's: in the system's keychain, else in the editor's
-    /// settings file. A generation server's key kept in the file is handed
+    /// settings file. A render model's server's key kept in the file is handed
     /// to what asks the server, which reads the keychain alone.
     pub fn keep_secret(&mut self, name: &str, key: &str) -> Result<KeyKept, String> {
         let key = key.trim();

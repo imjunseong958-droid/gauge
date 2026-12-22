@@ -122,7 +122,7 @@ fn contract() -> serde_json::Value {
         "cli": CLI_CONTRACT,
         "ipc": kerf_protocol::RequestEnvelope::PROTOCOL_VERSION,
         "mcp": kerf_tools::docs::MCP_PROTOCOL_VERSION,
-        "generation": kerf_generate::api::API_VERSION,
+        "generation": kerf_generate::api::REQUEST_VERSION,
         "posterior": kerf_generate::api::posterior::POSTERIOR_VERSION,
         "schemas": [
             world_sheet::ANCHOR_SCHEMA,
@@ -416,7 +416,7 @@ enum Command {
     Run(direct::RunArgs),
     /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
     /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the
-    /// generation API it asks models through (`generation`), the Posterior v2 protocol it
+    /// request a model is handed (`generation`), the Posterior v2 protocol it
     /// asks render models through (`posterior`), the schemas its world files name, and by
     /// name the `features` a program may look for.
     /// What a script or an SDK checks before relying on it.

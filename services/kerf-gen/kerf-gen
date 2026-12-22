@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kerf's generation server: `kerf-gen key add` and `kerf-gen serve`. `kerf-gen --help` says how."""
+"""Kerf's reference render server: `kerf-gen key add` and `kerf-gen serve`. `kerf-gen --help` says how."""
 import os
 import sys
 

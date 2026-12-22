@@ -872,7 +872,7 @@ module crates/agent/kerf-generate/src/command.rs pub
 module crates/agent/kerf-generate/src/endpoint.rs pub
 module crates/agent/kerf-generate/src/lib.rs
 module crates/agent/kerf-generate/src/live.rs pub
-module crates/agent/kerf-generate/src/posterior.rs pub lines=812
+module crates/agent/kerf-generate/src/posterior.rs pub lines=811
 module crates/agent/kerf-generate/src/settings.rs pub
 module crates/agent/kerf-mcp-server/src/inbound.rs pub lines=1162
 module crates/agent/kerf-mcp-server/src/lib.rs
@@ -1168,9 +1168,7 @@ module crates/core/kerf-generate-api/src/kpb2.rs pub lines=1293
 module crates/core/kerf-generate-api/src/kpb2/canonical_seq.rs
 module crates/core/kerf-generate-api/src/lib.rs
 module crates/core/kerf-generate-api/src/lib.rs::in_order
-module crates/core/kerf-generate-api/src/lib.rs::path pub
 module crates/core/kerf-generate-api/src/lib.rs::reads pub
-module crates/core/kerf-generate-api/src/lib.rs::serves pub
 module crates/core/kerf-generate-api/src/posterior.rs pub
 module crates/core/kerf-generate-api/src/posterior.rs::path pub
 module crates/core/kerf-generate-api/src/posterior.rs::transport pub

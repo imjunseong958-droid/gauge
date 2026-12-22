@@ -1,4 +1,4 @@
-//! Neural lookdev preview preparation (`POST /v1/preview`) for the agent MCP harness.
+//! Neural lookdev preview preparation for the agent MCP harness.
 //!
 //! Centralizes shot-spec discovery (sequence-aware and explicit-media-aware for multi-shot
 //! projects), multi-pass `.kpb` bundle / legacy guide rendering, Frame 0 photographic anchor
@@ -249,7 +249,7 @@ pub struct PreparedPreview {
 }
 
 /// Render guide passes (`.kpb` bundle or legacy PNG/MP4 + auxiliary passes), resolve anchor &
-/// reference images, and construct a [`GenerateRequest`] for `POST /v1/preview`.
+/// reference images, and construct its [`GenerateRequest`].
 pub fn prepare_preview_request(
     args: PreviewPrepareArgs<'_>,
 ) -> Result<PreparedPreview, kerf_engine::EngineError> {

@@ -2,17 +2,16 @@
 //!
 //! ```json
 //! { "providers": {
-//!     "pod":    { "url": "https://example.trycloudflare.com" },
+//!     "pod":    { "url": "https://example.trycloudflare.com", "protocol": "posterior-v2" },
 //!     "previs": { "run": ["vork", "render", "{ref}", "--out", "{out}"],
 //!                 "takes": { "reads": ["ref"] } } } }
 //! ```
 //!
-//! A provider with a `url` is a server that speaks the Kerf generation API, and says which models
-//! it reaches; one with a `run` is a program on the person's computer, which is one model by the
-//! provider's name ([`crate::command`]). A server whose `protocol` is `posterior-v2` is a render
-//! model's instead, spoken to in Posterior v2 ([`crate::posterior`]) and listing no models of the
-//! generation API. No key is kept here: a server's key is in the system's keychain, as
-//! `generation/<provider>`.
+//! A provider with a `url` is a render model's server, spoken to in Posterior v2
+//! ([`crate::posterior`]), whether or not it says so as its `protocol`; one with a `run` is a
+//! program on the person's computer, which makes the files of `generate` steps and is one model
+//! by the provider's name ([`crate::command`]). No key is kept here: a server's key is in the
+//! system's keychain, as `generation/<provider>`.
 
 use kerf_generate_api::posterior::PROVIDER_PROTOCOL;
 use kerf_generate_api::{reads, ModelSpec};
@@ -24,7 +23,7 @@ use crate::command::{OUT, REQUEST};
 /// What reaches a person's models, as the file says it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderSettings {
-    /// A server that speaks the Kerf generation API, at `url`.
+    /// A render model's server that speaks Posterior v2, at `url`.
     Endpoint { url: String },
     /// A program on the person's computer, and what it takes where that is said.
     Command {
@@ -33,18 +32,8 @@ pub enum ProviderSettings {
     },
 }
 
-/// What a server provider speaks, as its `protocol` says.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Protocol {
-    /// The Kerf generation API: no `protocol`, or `generation-v1`.
-    #[default]
-    Generation,
-    /// Posterior v2, a render model's: `posterior-v2`.
-    PosteriorV2,
-}
-
-/// The `protocol` that names the Kerf generation API.
-pub const GENERATION_PROTOCOL: &str = "generation-v1";
+/// The `protocol` of the servers an older Kerf asked for files, which this one does not.
+const GENERATION_PROTOCOL: &str = "generation-v1";
 
 /// The file, read: each provider by its name, and the file as written, which a change keeps.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -100,23 +89,11 @@ impl Settings {
             .map(|(name, provider)| (name.as_str(), provider))
     }
 
-    /// What provider `name` speaks: the generation API for a program or a server that says no
-    /// `protocol`.
-    pub fn protocol(&self, name: &str) -> Protocol {
-        self.written
-            .get("providers")
-            .and_then(|named| named.get(name))
-            .and_then(|said| protocol_of(said).ok())
-            .unwrap_or_default()
-    }
-
-    /// Each server that speaks Posterior v2, by its name, with its address.
+    /// Each render model's server, by its name, with its address.
     pub fn posterior_providers(&self) -> impl Iterator<Item = (&str, &str)> {
         self.providers().filter_map(|(name, said)| match said {
-            ProviderSettings::Endpoint { url } if self.protocol(name) == Protocol::PosteriorV2 => {
-                Some((name, url.as_str()))
-            }
-            _ => None,
+            ProviderSettings::Endpoint { url } => Some((name, url.as_str())),
+            ProviderSettings::Command { .. } => None,
         })
     }
 
@@ -145,31 +122,6 @@ impl Settings {
             _ => serde_json::json!({ "url": url }),
         };
         named.insert(name.to_owned(), said);
-        *self = Self::parse(&Value::Object(self.written.clone()).to_string())?;
-        Ok(())
-    }
-
-    /// Server `name` said to speak `protocol`: a render model's server says so, and one of the
-    /// generation API says nothing. What else it says is kept.
-    pub fn set_protocol(&mut self, name: &str, protocol: Protocol) -> Result<(), String> {
-        let said = self
-            .written
-            .get_mut("providers")
-            .and_then(|named| named.get_mut(name))
-            .and_then(Value::as_object_mut)
-            .filter(|said| said.contains_key("url") && !said.contains_key("run"))
-            .ok_or_else(|| format!("`{name}` is no server: a `protocol` is said of a server"))?;
-        match protocol {
-            Protocol::Generation => {
-                said.remove("protocol");
-            }
-            Protocol::PosteriorV2 => {
-                said.insert(
-                    "protocol".to_owned(),
-                    Value::String(PROVIDER_PROTOCOL.to_owned()),
-                );
-            }
-        }
         *self = Self::parse(&Value::Object(self.written.clone()).to_string())?;
         Ok(())
     }
@@ -212,14 +164,16 @@ pub fn endpoint_url(url: &str) -> Result<String, String> {
     Ok(url.to_owned())
 }
 
-/// What a provider says it speaks.
-fn protocol_of(said: &Value) -> Result<Protocol, String> {
+/// Whether a server's `protocol` is the one this Kerf speaks, said or not.
+fn speaks_posterior(said: &Value) -> Result<(), String> {
     match said.get("protocol") {
-        None | Some(Value::Null) => Ok(Protocol::Generation),
-        Some(Value::String(protocol)) if protocol == GENERATION_PROTOCOL => Ok(Protocol::Generation),
-        Some(Value::String(protocol)) if protocol == PROVIDER_PROTOCOL => Ok(Protocol::PosteriorV2),
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(protocol)) if protocol == PROVIDER_PROTOCOL => Ok(()),
+        Some(Value::String(protocol)) if protocol == GENERATION_PROTOCOL => Err(format!(
+            "`protocol` is \"{GENERATION_PROTOCOL}\", which this Kerf speaks no more: a server speaks \"{PROVIDER_PROTOCOL}\", and what makes a file for a `generate` step is a program (`run`)"
+        )),
         Some(other) => Err(format!(
-            "`protocol` is {other}, and this Kerf speaks \"{GENERATION_PROTOCOL}\" (said or not) and \"{PROVIDER_PROTOCOL}\""
+            "`protocol` is {other}, and a server speaks \"{PROVIDER_PROTOCOL}\""
         )),
     }
 }
@@ -244,7 +198,7 @@ fn provider(name: &str, said: &Value) -> Result<ProviderSettings, String> {
                 .to_owned(),
         )),
         (Some(url), None) => {
-            protocol_of(said).map_err(wrong)?;
+            speaks_posterior(said).map_err(wrong)?;
             let url = url
                 .as_str()
                 .ok_or_else(|| wrong("`url` is not text".to_owned()))?;
@@ -253,10 +207,9 @@ fn provider(name: &str, said: &Value) -> Result<ProviderSettings, String> {
             })
         }
         (None, Some(run)) => {
-            if protocol_of(said).map_err(wrong)? != Protocol::Generation {
+            if fields.get("protocol").is_some_and(|said| !said.is_null()) {
                 return Err(wrong(
-                    "a program speaks the generation API: a `protocol` is said of a server"
-                        .to_owned(),
+                    "a `protocol` is said of a server, and this is a program".to_owned(),
                 ));
             }
             let run: Vec<String> = serde_json::from_value(run.clone())

@@ -152,15 +152,15 @@ fn a_script_the_agent_runs_is_given_no_provider_key() {
     assert!(environment["KERF_ACTING_AS"].is_string(), "{environment}");
 }
 
-/// Kerf's generation server, `services/kerf-gen`, with its fake model, on a free port of this
+/// Kerf's reference render server, `services/kerf-gen`, on a free port of this
 /// machine, with a key it takes; stopped when it is dropped. `None` where there is no Python.
-struct GenerationServer {
+struct RenderServer {
     child: std::process::Child,
     url: String,
     key: String,
 }
 
-impl GenerationServer {
+impl RenderServer {
     #[expect(
         clippy::disallowed_methods,
         reason = "a test starts the server it speaks to, and kills it when it is done with it"
@@ -175,12 +175,12 @@ impl GenerationServer {
             command
         };
         let Ok(added) = python(&["key", "add"]).output() else {
-            eprintln!("skipping: no python3 to run the generation server");
+            eprintln!("skipping: no python3 to run the reference server");
             return None;
         };
         assert!(added.status.success(), "{added:?}");
         let key = String::from_utf8(added.stdout).unwrap().trim().to_owned();
-        let mut child = python(&["serve", "--listen", "127.0.0.1:0", "--model", "fake"])
+        let mut child = python(&["serve", "--listen", "127.0.0.1:0"])
             .stdout(Stdio::piped())
             .spawn()
             .expect("the server starts");
@@ -197,7 +197,7 @@ impl GenerationServer {
     }
 }
 
-impl Drop for GenerationServer {
+impl Drop for RenderServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -272,7 +272,7 @@ fn answers(
 #[test]
 fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
     let folder = tempfile::TempDir::new().unwrap();
-    let Some(server) = GenerationServer::start(&folder.path().join("server")) else {
+    let Some(server) = RenderServer::start(&folder.path().join("server")) else {
         return;
     };
     let directory = folder.path().join("project");
@@ -298,7 +298,6 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
     )
     .unwrap();
     let settings = settings.to_str().unwrap().to_owned();
-    let cache = folder.path().join("cache").to_str().unwrap().to_owned();
     let stream = |frames: &str| {
         serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
             "kpb2": {"out": "assets/live.kpb2", "frames": frames, "live": {"chunk": 4}}}})
@@ -309,7 +308,6 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
             &directory,
             &[
                 ("KERF_GENERATION", settings.as_str()),
-                ("KERF_GENERATION_CACHE", cache.as_str()),
                 ("KERF_GENERATION_KEY", key),
                 ("KERF_SECRETS", "off"),
                 ("KERF_AGENT_PERMISSIONS", mode),
@@ -374,7 +372,6 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
         &directory,
         &[
             ("KERF_GENERATION", settings.as_str()),
-            ("KERF_GENERATION_CACHE", cache.as_str()),
             ("KERF_GENERATION_KEY", server.key.as_str()),
             ("KERF_SECRETS", "off"),
             ("KERF_AGENT", one.to_str().unwrap()),

@@ -485,6 +485,7 @@ impl KerfMcpRouter {
             ));
         }
         let options = PackOptions {
+            target: None,
             packets: PacketOptions {
                 sequence: Some(seq_id.clone()),
                 scale: asked.scale.unwrap_or(1.0),

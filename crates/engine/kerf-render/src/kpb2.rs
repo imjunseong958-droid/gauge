@@ -50,7 +50,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use kerf_compose::{
-    Accel, ComposeOptions, Compositor, SceneAt, SceneLight, SurfaceAovs, SurfacePixel,
+    Accel, ComposeOptions, Compositor, ReferenceQuality, SceneAt, SceneLight, SurfaceAovs,
+    SurfacePixel,
 };
 use kerf_generate_api::kpb2::{
     sha256, CrossTimeHoldout, FrameRequest, HoldoutTarget, Kind, Kpb2Manifest, PacketTensor,
@@ -68,6 +69,10 @@ use kerf_geom::lie::{Quat, Sim3};
 use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time};
 use serde_json::{json, Map, Value};
 use sha2::Digest;
+
+mod asked;
+
+pub use asked::{parse_frames, parse_holdout, parse_policy, parse_target};
 
 /// What [`Packets`] draws and how it says it.
 #[derive(Clone, Debug, PartialEq)]
@@ -803,107 +808,10 @@ pub struct PackOptions {
     /// The sequence's frames, the first and one past the last; the whole sequence when none.
     pub frames: Option<std::ops::Range<i64>>,
     pub holdout: Option<HoldoutOptions>,
-}
-
-/// The frames `said` names: `a..b` (from frame a up to, not with, b) or `a..=b`. How a pack's
-/// frames are said wherever one is asked for, a terminal's `--frames` or an agent's tool; a
-/// refusal names what was asked as `named` (`--frames`, `kpb2.frames`).
-pub fn parse_frames(said: &str, named: &str) -> Result<std::ops::Range<i64>, String> {
-    let wrong = || format!("`{named}` is `a..b` or `a..=b`, as 0..24, and `{said}` is not");
-    let (first, last) = said.split_once("..").ok_or_else(wrong)?;
-    let (last, past) = match last.strip_prefix('=') {
-        Some(last) => (last, 1),
-        None => (last, 0),
-    };
-    let first: i64 = first.trim().parse().map_err(|_| wrong())?;
-    let last: i64 = last.trim().parse().map_err(|_| wrong())?;
-    let end = last.checked_add(past).ok_or_else(wrong)?;
-    Ok(first..end)
-}
-
-/// What every frame asks of the model, as `said`: a mode by its name (`forward`, `inverse`,
-/// `relight`, `harmonize`, `complete`, `compose_4d`), or a whole policy as JSON. A policy of a
-/// mode this Kerf does not know is refused: it would be asked of no model. A refusal names what
-/// was asked as `named` (`--policy`, `kpb2.policy`).
-pub fn parse_policy(said: &str, named: &str) -> Result<PosteriorPolicy, String> {
-    let policy = if said.trim_start().starts_with('{') {
-        serde_json::from_str(said).map_err(|error| format!("`{named}` is not a policy: {error}"))?
-    } else {
-        let mode: kerf_generate_api::posterior::Mode =
-            serde_json::from_value(Value::String(said.trim().to_owned()))
-                .map_err(|_| format!("`{named}` is a mode or a policy as JSON"))?;
-        PosteriorPolicy {
-            mode,
-            ..PosteriorPolicy::default()
-        }
-    };
-    if policy.mode == kerf_generate_api::posterior::Mode::Unknown {
-        return Err(format!("`{named} {said}` asks for no mode this Kerf knows"));
-    }
-    Ok(policy)
-}
-
-/// The holdout `said`: `anchors=…,nearest=…,seed=…,exposure=…,patch=…`, each optional and
-/// comma-separated: the anchors as `nearN` (every frame a target, observed from up to N frames
-/// on each side) or as frames of the file joined by `+` (those shown as themselves, each other
-/// frame observed from the `nearest` of them nearest it), `exposure` the share of patches left
-/// observed ([`HoldoutOptions::keep_ratio`]) and `patch` a patch's side in pixels. Empty is
-/// every default. A refusal names what was asked as `named` (`--holdout`, `kpb2.holdout`).
-pub fn parse_holdout(said: &str, named: &str) -> Result<HoldoutOptions, String> {
-    let mut options = HoldoutOptions::default();
-    let mut nearest_said = false;
-    for part in said
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        let (key, value) = part
-            .split_once('=')
-            .ok_or_else(|| format!("`{named}` takes `key=value`s, and `{part}` is not one"))?;
-        let number = || format!("`{named} {key}=` is a number, and `{value}` is not");
-        match key {
-            "anchors" => {
-                options.anchors = match value.strip_prefix("near") {
-                    Some(reach) => Anchors::Near(reach.parse().map_err(|_| number())?),
-                    None => Anchors::Frames(
-                        value
-                            .split('+')
-                            .map(|frame| frame.trim().parse::<u32>())
-                            .collect::<Result<_, _>>()
-                            .map_err(|_| {
-                                format!(
-                                    "`anchors={value}` is `nearN`, or frames of the file joined by `+`"
-                                )
-                            })?,
-                    ),
-                };
-            }
-            "nearest" => {
-                options.nearest = value.parse().map_err(|_| number())?;
-                nearest_said = true;
-                if options.nearest == 0 {
-                    return Err(format!(
-                        "`{named} nearest=` is 1 or more: how many anchors observe a target"
-                    ));
-                }
-            }
-            "seed" => options.seed = value.parse().map_err(|_| number())?,
-            "exposure" => options.keep_ratio = value.parse().map_err(|_| number())?,
-            "patch" => options.patch = value.parse().map_err(|_| number())?,
-            _ => {
-                return Err(format!(
-                    "`{named}` has no `{key}`: it takes anchors, nearest, seed, exposure and patch"
-                ))
-            }
-        }
-    }
-    if nearest_said && matches!(options.anchors, Anchors::Near(_)) {
-        return Err(format!(
-            "`{named} nearest=` is for anchors listed as frames (`anchors=0+8+16`): with \
-             `anchors=nearN` every frame is observed from the N on each side of it"
-        ));
-    }
-    Ok(options)
+    /// How well each frame is drawn again as the `target_rgb` a model is to make of it
+    /// ([`Compositor::scene_radiance_reference`]): beside what a session is sent for the frame,
+    /// which is there as ever. Not of a held-out file, whose target is what was held out.
+    pub target: Option<ReferenceQuality>,
 }
 
 /// What [`pack`] wrote.
@@ -937,7 +845,7 @@ pub struct PackReport {
 const F16_MOST: f32 = 65504.0;
 
 /// The tensors of a frame of a file, in the file's order: those of [`Packets::request`], then
-/// those of a held-out file.
+/// those of a held-out file, or a `target_rgb` alone.
 const PLAIN: [&str; 7] = [
     "direct_radiance",
     "depth",
@@ -1008,6 +916,7 @@ fn pack_with(
     out: &Path,
     limits: Limits,
 ) -> Result<PackReport, String> {
+    asked::refuse_both(options)?;
     let mut packets = Packets::new(project, catalog, &options.packets)?;
     let whole = packets.frames();
     let range = options.frames.clone().unwrap_or_else(|| whole.clone());
@@ -1098,6 +1007,9 @@ fn write_pack(
     if options.holdout.is_none() && packets.compositor.has_indirect_light() {
         names.splice(1..1, BESIDE);
     }
+    if options.target.is_some() {
+        names.push("target_rgb");
+    }
     let held = options
         .holdout
         .as_ref()
@@ -1148,7 +1060,10 @@ fn write_pack(
     match &held {
         None => {
             for frame in range.clone() {
-                let request = packets.request(frame);
+                let mut request = packets.request(frame);
+                if let Some(quality) = options.target {
+                    request.tensors.push(packets.target(frame, quality));
+                }
                 file.frame(&request.tensors)?;
                 stream_c.push(request.stream_c);
                 fits_in(&stream_c)?;
@@ -1258,6 +1173,9 @@ fn write_pack(
             "ref_mask": "255 where the pixel's surface is the reference's clip, has a place at rest, the scene's light covers the pixel whole and every subsample of it is covered; 0 elsewhere",
             "gauge": "rest_box_m is the least and greatest corner of the clip's mesh at rest, in the axes of canonical_xyz; clip_height_m the clip's height at its first frame, which sizes the mesh; both in metres of metres_per_frame_height. Places at rest of two references are one space only where all three agree",
         });
+    }
+    if let Some(quality) = options.target {
+        extra.insert("target".to_owned(), asked::target_said(quality));
     }
     if let Some(held) = &held {
         extra.insert(

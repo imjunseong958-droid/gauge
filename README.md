@@ -111,6 +111,7 @@ in `~/.kerf/generation.json` (`KERF_GENERATION`) with keys in the OS keychain:
 ```bash
 kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2
 kerf posterior stream shot.kerf --frames 0..48 --chunk 4 -o made.kpb2
+kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -o train/  # to train a render model on: what a live session is sent, and the path-traced answer
 services/kerf-gen/kerf-gen serve --data ~/kerf-gen --listen 127.0.0.1:8190 --model fake
 ```
 

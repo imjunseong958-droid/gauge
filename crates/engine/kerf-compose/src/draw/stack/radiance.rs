@@ -10,8 +10,29 @@ impl Drawing {
     pub fn scene_radiance(&self, at: Time, scale: f64) -> crate::LinearFrame {
         let _done = DoneWith(self, at);
         let mut drawn =
-            self.scene_radiance_images(at, scale.clamp(1.0 / 16.0, 1.0), &[LightPart::All]);
+            self.scene_radiance_images(at, scale.clamp(1.0 / 16.0, 1.0), &[LightPart::All], 0);
         linear_frame(drawn.remove(0))
+    }
+
+    /// See [`Compositor::scene_radiance_reference`](crate::Compositor::scene_radiance_reference).
+    pub fn scene_radiance_reference(
+        &self,
+        at: Time,
+        scale: f64,
+        quality: crate::ReferenceQuality,
+    ) -> crate::LinearFrame {
+        let _done = DoneWith(self, at);
+        let scale = scale.clamp(1.0 / 16.0, 1.0);
+        let across = quality.across.max(1);
+        let plan = &self.sequences[0];
+        let (w, h) = output_size(plan.width, plan.height, scale);
+        let mut drawn = self.scene_radiance_images(
+            at,
+            scale * f64::from(across),
+            &[LightPart::All],
+            quality.paths.max(1),
+        );
+        averaged(&linear_frame(drawn.remove(0)), (w, h))
     }
 
     /// See [`Compositor::scene_radiance_parts`](crate::Compositor::scene_radiance_parts).
@@ -24,7 +45,7 @@ impl Drawing {
             LightPart::Volume,
             LightPart::Subsurface,
         ];
-        let drawn = self.scene_radiance_images(at, scale.clamp(1.0 / 16.0, 1.0), &parts);
+        let drawn = self.scene_radiance_images(at, scale.clamp(1.0 / 16.0, 1.0), &parts, 0);
         let mut drawn = drawn.into_iter().map(linear_frame);
         let direct = drawn.next().expect("a picture for each part");
         let mut rgb = || drawn.next().expect("a picture for each part").rgb;
@@ -53,19 +74,21 @@ impl Drawing {
     /// mesh's surface, no camera effect and no caption.
     ///
     /// One picture for each of `parts`, the light of that part: those of every part but the whole
-    /// add up to it.
+    /// add up to it. Light by way of other surfaces is gathered as [`Drawing::scene`] says of `paths`.
     pub(super) fn scene_radiance_images(
         &self,
         at: Time,
         scale: f64,
         parts: &[LightPart],
+        paths: u32,
     ) -> Vec<Image> {
         let _memo = CpuNestedMemoGuard::enter();
         let plan = &self.sequences[0];
         let (w, h) = output_size(plan.width, plan.height, scale);
         let tracks = self.in_order(plan, at, scale, None);
         // Lit by the whole scene, whatever of it is drawn.
-        let mut scene = in_depth(&tracks, at).then(|| self.scene(plan, &tracks, at, scale, (w, h)));
+        let mut scene =
+            in_depth(&tracks, at).then(|| self.scene(plan, &tracks, at, scale, (w, h), paths));
         let mut draw = |part: &LightPart| {
             if let Some(scene) = &mut scene {
                 scene.indirect.part = *part;
@@ -118,5 +141,43 @@ fn linear_frame(image: Image) -> crate::LinearFrame {
         height,
         rgb,
         alpha,
+    }
+}
+
+/// `fine` on `size` pixels, each the mean of what of `fine` it covers.
+fn averaged(fine: &crate::LinearFrame, (w, h): (usize, usize)) -> crate::LinearFrame {
+    let (fine_w, fine_h) = (fine.width as usize, fine.height as usize);
+    // The fine pixels a pixel covers, and how much of each: whole but where rounding the canvas to
+    // whole pixels sized the two unalike.
+    let covers = |at: usize, of: usize, fine: usize| {
+        let wide = fine as f64 / of as f64;
+        let (from, to) = (at as f64 * wide, (at + 1) as f64 * wide);
+        (from.floor() as usize..(to.ceil() as usize).min(fine)).map(move |fine| {
+            let share = (fine as f64 + 1.0).min(to) - (fine as f64).max(from);
+            (fine, share / wide)
+        })
+    };
+    let pixels: Vec<[f32; 4]> = (0..h)
+        .into_par_iter()
+        .flat_map_iter(|y| (0..w).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let mut sum = [0.0f64; 4];
+            for (row, down) in covers(y, h, fine_h) {
+                for (column, across) in covers(x, w, fine_w) {
+                    let (at, share) = (row * fine_w + column, down * across);
+                    for c in 0..3 {
+                        sum[c] += share * f64::from(fine.rgb[at * 3 + c]);
+                    }
+                    sum[3] += share * f64::from(fine.alpha[at]);
+                }
+            }
+            sum.map(|value| value as f32)
+        })
+        .collect();
+    crate::LinearFrame {
+        width: w as u32,
+        height: h as u32,
+        rgb: pixels.iter().flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        alpha: pixels.iter().map(|p| p[3]).collect(),
     }
 }

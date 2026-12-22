@@ -1381,7 +1381,8 @@ module crates/engine/kerf-recipe/src/tests.rs
 module crates/engine/kerf-recipe/src/text.rs pub
 module crates/engine/kerf-recipe/src/told.rs pub
 module crates/engine/kerf-render/src/kept_sound.rs
-module crates/engine/kerf-render/src/kpb2.rs pub lines=1776
+module crates/engine/kerf-render/src/kpb2.rs pub lines=1726
+module crates/engine/kerf-render/src/kpb2/asked.rs
 module crates/engine/kerf-render/src/kpb2/tests.rs
 module crates/engine/kerf-render/src/lib.rs lines=2368
 module crates/engine/kerf-render/src/mixed.rs lines=987
@@ -1438,6 +1439,7 @@ module crates/engine/kerf-world/src/sensors_foley.rs pub
 module crates/engine/kerf-world/src/sim_graph.rs pub lines=2408
 module crates/engine/kerf-world/src/sim_graph/coupled.rs
 module crates/engine/kerf-world/src/transport.rs
+module crates/engine/kerf-world/src/transport/paths.rs
 module crates/engine/kerf-world/src/transport/rc_gi.rs
 module crates/engine/kerf-world/src/transport/secondary.rs
 module crates/engine/kerf-world/src/volume.rs pub

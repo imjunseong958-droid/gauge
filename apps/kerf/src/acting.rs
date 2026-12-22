@@ -219,6 +219,10 @@ fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
                 [out.as_path()],
                 [project.as_path()].into_iter().chain(requested),
             ),
+            PosteriorAction::Dataset { out, projects, .. } => writes(
+                [out.as_path()],
+                projects.iter().map(PathBuf::as_path).chain(requested),
+            ),
             PosteriorAction::Check { .. }
             | PosteriorAction::Probe { .. }
             | PosteriorAction::Stream { .. } => Refused(

@@ -10,6 +10,7 @@ use super::{
     add3, dot3, ground_albedo_at, mul3, normalize_or, DirectLightEnv, GiIrradianceLookup,
     GiSceneRef, SurfaceMaterial,
 };
+use kerf_geom::bvh::TriangleBvh;
 use kerf_sim::accel::{
     solve_spd_scalar_pcg, PhysicsAccelerator, PhysicsCouplingKind, ScalarSpdPreconditioner,
     SparseSpdScalarSystem,
@@ -28,7 +29,8 @@ fn ahead_of(key: ProbeKey, cell0: f64, p: [f64; 3], n: [f64; 3]) -> f64 {
 }
 
 /// How far behind the plane of a visible hit a probe is still made, in cells, for the places
-/// between hits.
+/// between hits, where the hit sees it: one behind a surface, under the floor a wall stands on or
+/// past the next wall, tells of another room.
 const PROBES_BEHIND: f64 = -0.25;
 
 /// `(ix, iy, iz, side)` where `side` is `0..6` (±X, ±Y, ±Z) at level 0 and `6` (isotropic) above.
@@ -120,7 +122,9 @@ impl SplitRadianceCascades3D {
             for slot in 0..8 {
                 let (dx, dy, dz) = cube_offset(slot);
                 let k = ProbeKey(bx + dx, by + dy, bz + dz, side);
-                if ahead_of(k, cell0, p, n) < PROBES_BEHIND {
+                if ahead_of(k, cell0, p, n) < PROBES_BEHIND
+                    || (!keys0.contains_key(&k) && !sees(scene.bvh, p, n, probe_center(k, cell0)))
+                {
                     continue;
                 }
                 if let std::collections::hash_map::Entry::Vacant(e) = keys0.entry(k) {
@@ -797,6 +801,14 @@ fn apply_geode_infinite_bounce_dsa(
         }
     }
     (total_iters, used_accel)
+}
+
+/// Whether nothing is between a surface at `p` facing `n` and the place `at`.
+fn sees(bvh: &TriangleBvh, p: [f64; 3], n: [f64; 3], at: [f64; 3]) -> bool {
+    let from = add3(p, mul3(n, 2e-4));
+    let way = [0, 1, 2].map(|axis| at[axis] - from[axis]);
+    let far = dot3(way, way).sqrt();
+    far <= 1e-9 || !bvh.any_hit(from, mul3(way, 1.0 / far), 1e-6, far)
 }
 
 #[inline]

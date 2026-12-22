@@ -55,6 +55,7 @@ fn a_held_out_pixel_is_known_as_the_projection_knows_its_surface_point() {
     let folder = tempfile::tempdir().expect("a folder");
     let out = folder.path().join("held.kpb2");
     let options = PackOptions {
+        target: None,
         packets: PacketOptions {
             accel: Accel::Never,
             ..PacketOptions::default()

@@ -185,7 +185,7 @@ impl Drawing {
         let mut canvas = spare::clear(w, h);
         let tracks = self.in_order(plan, at, scale, angle);
         // Lit by the whole scene, whatever of it is drawn.
-        let scene = in_depth(&tracks, at).then(|| self.scene(plan, &tracks, at, scale, (w, h)));
+        let scene = in_depth(&tracks, at).then(|| self.scene(plan, &tracks, at, scale, (w, h), 0));
         let moment = Moment {
             at,
             scale,
@@ -400,7 +400,8 @@ impl Drawing {
     }
 
     /// How the clips in depth of `tracks` are seen and lit at `at`, with their pictures when a light
-    /// casts shadows, and only then, since it takes every one of them at once.
+    /// casts shadows, and only then, since it takes every one of them at once. Light by way of other
+    /// surfaces is gathered by `paths` paths a place, by probes where that is 0.
     pub(super) fn scene(
         &self,
         plan: &SequencePlan,
@@ -408,6 +409,7 @@ impl Drawing {
         at: Time,
         scale: f64,
         size: (usize, usize),
+        paths: u32,
     ) -> three_d::Scene {
         let mut scene = three_d::Scene::at(plan, at, size);
         if self.current_pass() != Pass::Picture {
@@ -432,6 +434,7 @@ impl Drawing {
             }
         }
         if scene.indirect.amount > 0.0 {
+            scene.indirect.paths = paths;
             let meshes = tracks
                 .iter()
                 .flat_map(|track| &track.shown)

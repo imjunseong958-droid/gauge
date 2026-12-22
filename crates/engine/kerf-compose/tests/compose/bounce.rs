@@ -1,7 +1,7 @@
 //! Light by way of other surfaces: from mesh to mesh (a light of `kind=bounce`), and inside one (a
 //! mesh's `subsurface`).
 
-use kerf_compose::{Accel, ComposeOptions, Compositor, LinearFrame};
+use kerf_compose::{Accel, ComposeOptions, Compositor, LinearFrame, ReferenceQuality};
 use kerf_geom::vdb::SparseVolume;
 use kerf_interchange::kvdb::{write_kvdb, KvdbArchive};
 use kerf_lang::parse_document;
@@ -214,4 +214,49 @@ fn a_wall_keeps_the_light_of_one_side_from_the_smoke_of_the_other() {
     assert!(leaks > 0.2 * near, "{leaks} by {near}");
     assert!(dark < 0.05 * kept, "{dark} by {kept}");
     assert!(kept > 0.5 * near, "{kept} for {near}");
+}
+
+#[test]
+fn the_reference_is_what_the_probes_come_near() {
+    let at = Rate::FPS_24.time_of(3);
+    let quality = ReferenceQuality {
+        across: 2,
+        paths: 32,
+    };
+    let room = compositor(&room(&clip("gi", "light", BOUNCE)));
+    let (quick, reference) = (
+        room.scene_radiance(at, 0.5),
+        room.scene_radiance_reference(at, 0.5, quality),
+    );
+    assert_eq!(
+        (reference.width, reference.height),
+        (quick.width, quick.height)
+    );
+    let mean = |frame: &LinearFrame| frame.rgb.iter().sum::<f32>() / frame.rgb.len() as f32;
+    let (near, truth) = (mean(&quick), mean(&reference));
+    assert!((near - truth).abs() < 0.15 * truth, "{near} for {truth}");
+    assert_ne!(quick.rgb, reference.rgb);
+    assert_eq!(
+        reference.rgb,
+        room.scene_radiance_reference(at, 0.5, quality).rgb
+    );
+}
+
+#[test]
+fn the_reference_of_a_scene_without_bounced_light_differs_at_its_edges_alone() {
+    let quality = ReferenceQuality::default();
+    let ball = clip("ball", "mesh", "kind=box width=0.6 height=0.4 length=0.2");
+    let sky = clip("sky", "light", "kind=ambient intensity=0.8");
+    let ball = compositor(&[ball, sky].concat());
+    let at = Rate::FPS_24.time_of(3);
+    let (quick, fine) = (
+        ball.scene_radiance(at, 1.0),
+        ball.scene_radiance_reference(at, 1.0, quality),
+    );
+    for (pixel, alpha) in quick.alpha.iter().enumerate() {
+        if *alpha == 1.0 && fine.alpha[pixel] == 1.0 {
+            let (a, b) = (quick.rgb[pixel * 3], fine.rgb[pixel * 3]);
+            assert!((a - b).abs() < 0.01 * a.max(0.05), "{b} for {a}");
+        }
+    }
 }

@@ -1079,6 +1079,40 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     let packed: serde_json::Value = serde_json::from_str(&shown).unwrap();
     assert_eq!(packed["frames"], 4);
 
+    // Many documents become a folder of files with targets; what is there already is left.
+    let set = directory.join("set");
+    let dataset = |document: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .env("KERF_GPU", "0")
+            .env("KERF_SECRETS", "off")
+            .args(["posterior", "dataset", "--cpu", "--each", "3"])
+            .args(["--target", "across=1,paths=1", "-o"])
+            .arg(&set)
+            .arg(document)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("kerf runs");
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        let shown: serde_json::Value = serde_json::from_slice(&output.stdout).expect(&said);
+        (shown, output.status.success())
+    };
+    let (shown, ok) = dataset(&document);
+    assert!(ok, "{shown}");
+    assert_eq!(shown["frames"], 4);
+    let made = shown["made"].as_array().unwrap();
+    assert_eq!(made.len(), 2);
+    let bytes = std::fs::read(set.join(made[1].as_str().unwrap())).unwrap();
+    let kpb2 =
+        kerf_generate::api::kpb2::Container::parse(&bytes, kerf_generate::api::kpb2::Kind::File);
+    let read = kpb2.unwrap();
+    assert_eq!(read.tensor("target_rgb").unwrap().entry.shape[0], 1);
+    let (shown, ok) = dataset(&document);
+    assert!(ok);
+    assert_eq!(shown["already_there"], 2);
+    let (shown, ok) = dataset(&directory.join("none.kerf"));
+    assert!(!ok);
+    assert_eq!(shown["failed"].as_array().unwrap().len(), 1);
+
     let (_, said, ok) = pack(&["--frames", "0..100", "-o", out]);
     assert!(!ok);
     assert!(said.contains("its frames are 0..4"), "{said}");

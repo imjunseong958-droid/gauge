@@ -1681,6 +1681,7 @@ fn packets_of(
             first..drawn.rate.frames_floor(end).max(first + 1)
         }),
         holdout: None,
+        target: None,
     })
 }
 

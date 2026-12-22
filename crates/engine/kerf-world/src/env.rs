@@ -1631,27 +1631,9 @@ impl SimEnv {
                 gain: f64::from(src.gain),
                 entity_id: ignore_eid,
             };
-            let mut tr = kerf_geom::acoustics::solve_acoustic_transfer(&scene, &emitter, &listener);
-            if !mesh.normals.is_empty() {
-                let arc = kerf_geom::acoustics::solve_acoustic_radiance_cascade(
-                    &scene, &emitter, listener, &arc_cfg,
-                );
-                for tap in arc.early_taps {
-                    if tr.early_reflections.len() >= 24 {
-                        break;
-                    }
-                    if !tr
-                        .early_reflections
-                        .iter()
-                        .any(|e| (e.delay_sec - tap.delay_sec).abs() < 1.5e-3)
-                    {
-                        tr.early_reflections.push(tap);
-                    }
-                }
-                tr.early_reflections
-                    .sort_by(|a, b| a.delay_sec.total_cmp(&b.delay_sec));
-            }
-            transfers.push(tr);
+            transfers.push(kerf_geom::acoustics::solve_acoustic_transfer_with_cascade(
+                &scene, &emitter, &listener, &arc_cfg,
+            ));
             sources.push(src);
         }
         (listener, sources, transfers)

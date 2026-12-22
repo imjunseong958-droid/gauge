@@ -1489,6 +1489,7 @@ pub(in crate::draw) struct SequenceAcousticScene {
     pub body_by_clip: HashMap<String, usize>,
     pub timeline: Option<Arc<std::sync::Mutex<MultiphysicsTimeline>>>,
     pub scene_digest: u64,
+    transfers: kerf_sim::SceneTransferSolver,
 }
 
 impl SequenceAcousticScene {
@@ -1632,6 +1633,7 @@ impl SequenceAcousticScene {
             body_by_clip,
             timeline,
             scene_digest,
+            transfers: kerf_sim::SceneTransferSolver::default(),
         }
     }
 
@@ -1678,6 +1680,6 @@ impl SequenceAcousticScene {
             scene.tri_entity_ids = Some(&self.entity_ids);
         }
         scene.ground_y = self.ground_y;
-        kerf_geom::acoustics::solve_acoustic_transfer(&scene, &emitter, listener_hint)
+        self.transfers.solve(&scene, &emitter, listener_hint)
     }
 }

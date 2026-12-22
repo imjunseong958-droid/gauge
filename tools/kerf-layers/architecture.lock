@@ -1407,7 +1407,7 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2171
+module crates/engine/kerf-world/src/env.rs pub lines=2154
 module crates/engine/kerf-world/src/env/holdout.rs
 module crates/engine/kerf-world/src/env/kpb2_export.rs
 module crates/engine/kerf-world/src/geo_graph.rs pub
@@ -1485,6 +1485,7 @@ guard clippy::allow_attributes warn
 guard clippy::allow_attributes_without_reason warn
 guard clippy::dbg_macro warn
 guard clippy::todo warn
+guard disallowed-methods::kerf_audio::spatial::register_room_transfer_solver on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator_loader on
 guard disallowed-methods::kerf_world::backend::register_aov_render_backend on

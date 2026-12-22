@@ -10,8 +10,8 @@
 //! [`TriangleBvh`].
 
 use super::{
-    AcousticEmitter, AcousticListener, AcousticMaterial, AcousticScene, EarlyReflection,
-    SPEED_OF_SOUND_MPS,
+    solve_acoustic_transfer, AcousticEmitter, AcousticListener, AcousticMaterial, AcousticScene,
+    AcousticTransfer, EarlyReflection, SPEED_OF_SOUND_MPS,
 };
 use crate::bvh::try_unit3;
 use serde::{Deserialize, Serialize};
@@ -335,7 +335,10 @@ fn trace_acoustic_segment(
     let brdf = scatter * cos_inc + (1.0 - scatter) * (0.25 * cos_inc + 1.5 * spec_align.powi(6));
     let src_gain = (emitter.gain.max(0.0)).powi(2);
 
-    let energy = [0, 1, 2].map(|b| src_gain * rolloff * air[b] * refl[b] * shadow_trans[b] * brdf);
+    // `rolloff` is an amplitude law, as the direct path and the image sources apply it: squared
+    // here, or a distant source's cascade taps outgrow its own direct sound.
+    let energy =
+        [0, 1, 2].map(|b| src_gain * rolloff * rolloff * air[b] * refl[b] * shadow_trans[b] * brdf);
     let e_mean = (energy[0] + energy[1] + energy[2]) / 3.0;
     CascadeBin::from_single(energy, e_mean * delay, 0.0)
 }
@@ -496,6 +499,27 @@ pub fn solve_acoustic_radiance_cascade(
     }
 }
 
+/// [`solve_acoustic_transfer`] with the cascade's scattered arrivals beside its specular early
+/// reflections: at most `cfg.max_taps` more taps, in order of arrival.
+///
+/// The cascade is left out where the scene has no geometry to scatter from.
+pub fn solve_acoustic_transfer_with_cascade(
+    scene: &AcousticScene<'_>,
+    emitter: &AcousticEmitter,
+    listener: &AcousticListener,
+    cfg: &AcousticRadianceCascadeConfig,
+) -> AcousticTransfer {
+    let mut transfer = solve_acoustic_transfer(scene, emitter, listener);
+    if !scene.bvh.is_empty() {
+        let arc = solve_acoustic_radiance_cascade(scene, emitter, *listener, cfg);
+        transfer.early_reflections.extend(arc.early_taps);
+        transfer
+            .early_reflections
+            .sort_by(|a, b| a.delay_sec.total_cmp(&b.delay_sec));
+    }
+    transfer
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,6 +582,42 @@ mod tests {
         let resp_hard_2 =
             solve_acoustic_radiance_cascade(&scene_concrete, &emitter, listener, &cfg);
         assert_eq!(resp_hard, resp_hard_2);
+    }
+
+    #[test]
+    fn cascade_taps_join_a_full_reflection_list_and_stay_below_the_direct_sound() {
+        let cfg = AcousticRadianceCascadeConfig {
+            max_taps: 8,
+            ..Default::default()
+        };
+        for half in [2.0, 6.0, 18.0] {
+            let (bvh, normals) = make_box_room(half);
+            let scene = AcousticScene::new(&bvh, &normals);
+            let emitter = AcousticEmitter::new("s", [0.1, 0.2, -0.65 * half], [0.0; 3]);
+            let listener =
+                AcousticListener::new(Se3::from_translation([0.0, 0.0, 0.65 * half]), [0.0; 3]);
+            let plain = solve_acoustic_transfer(&scene, &emitter, &listener);
+            let full = solve_acoustic_transfer_with_cascade(&scene, &emitter, &listener, &cfg);
+            assert_eq!(
+                full.early_reflections.len(),
+                plain.early_reflections.len() + cfg.max_taps
+            );
+            assert!(full
+                .early_reflections
+                .is_sorted_by(|a, b| a.delay_sec <= b.delay_sec));
+            let arc = solve_acoustic_radiance_cascade(&scene, &emitter, listener, &cfg);
+            let rms = arc
+                .early_taps
+                .iter()
+                .map(|t| t.gain * t.gain)
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                rms > 0.0 && rms < plain.direct.gain,
+                "half {half}: cascade {rms:.5} against direct {:.5}",
+                plain.direct.gain
+            );
+        }
     }
 
     #[test]

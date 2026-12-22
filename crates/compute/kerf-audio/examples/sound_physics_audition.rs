@@ -13,6 +13,7 @@ use std::time::Instant;
 use kerf_audio::atlas::extract_fingerprint;
 use kerf_audio::foley::{encode_wav_stereo_48k, FoleyListener, ModalMaterial};
 use kerf_audio::sfx::{synthesize_sfx, SfxEvent};
+use kerf_audio::spatial::solve_room_transfer;
 use kerf_audio::synth::recipes;
 use kerf_audio::synth::{
     mix_stereo_tracks, note_hz, render_patch_score, spatialize_in_room, AnalogFilter,
@@ -580,8 +581,8 @@ fn build_full_cinematic_arc_cue() -> Vec<f32> {
     emitter.gain = 3.2;
     emitter.directivity = 0.25;
     emitter.forward = [0.3, 0.0, -1.0];
-    let piano_arc_wav =
-        spatialize_in_room(&dry_piano_wav, &room, emitter, AcousticListener::default());
+    let transfer = solve_room_transfer(&room, &emitter, &AcousticListener::default());
+    let piano_arc_wav = spatialize_in_room(&dry_piano_wav, &transfer);
 
     // Expressive bowed cello entering on the bar 3 impact drop!
     let swell =

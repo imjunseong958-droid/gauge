@@ -20,8 +20,11 @@
 
 use std::f64::consts::{FRAC_PI_4, PI, SQRT_2};
 
+use std::sync::OnceLock;
+
 use kerf_geom::acoustics::{
-    AcousticEmitter, AcousticListener, AcousticTransfer, DirectPath, EarlyReflection,
+    solve_acoustic_transfer_with_cascade, AcousticEmitter, AcousticListener,
+    AcousticRadianceCascadeConfig, AcousticScene, AcousticTransfer, DirectPath, EarlyReflection,
     LateReverbEstimate,
 };
 use kerf_model::Time;
@@ -32,6 +35,38 @@ use crate::{CHANNELS, RATE};
 /// stage at control rate: `(sequence_id, emitter_ref, time, emitter_hint, listener_hint)`.
 pub type AcousticTransferProvider =
     dyn Fn(&str, &str, Time, &AcousticEmitter, &AcousticListener) -> AcousticTransfer + Send + Sync;
+
+/// How a studio room's transfer is solved: `(scene, emitter, listener)`.
+pub type RoomTransferSolver =
+    fn(&AcousticScene<'_>, &AcousticEmitter, &AcousticListener) -> AcousticTransfer;
+
+static ROOM_TRANSFER_SOLVER: OnceLock<RoomTransferSolver> = OnceLock::new();
+
+/// Install the solver that knows how rooms are coupled, which this crate cannot name.
+///
+/// Must only be called from `kerf_engine::init_unified_backends()` (enforced via `clippy.toml`).
+pub fn register_room_transfer_solver(solver: RoomTransferSolver) {
+    // The process has one engine: a second start installs the same solver.
+    let _ = ROOM_TRANSFER_SOLVER.set(solver);
+}
+
+/// The transfer a source at rest in `scene` has to `listener`, by the solver the engine
+/// installed, or with a one-room estimate of the late decay where none is.
+pub fn solve_room_transfer(
+    scene: &AcousticScene<'_>,
+    emitter: &AcousticEmitter,
+    listener: &AcousticListener,
+) -> AcousticTransfer {
+    match ROOM_TRANSFER_SOLVER.get() {
+        Some(solve) => solve(scene, emitter, listener),
+        None => solve_acoustic_transfer_with_cascade(
+            scene,
+            emitter,
+            listener,
+            &AcousticRadianceCascadeConfig::default(),
+        ),
+    }
+}
 
 /// Configuration for an [`AcousticTransferNode`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,10 +271,12 @@ struct PassiveHadamardFdn {
 
 impl PassiveHadamardFdn {
     const BASE_PRIMES_48K: [usize; 4] = [1487, 1783, 2111, 2473];
+    /// Lengths of a second network, apart from the first's so that the two add in energy.
+    const TAIL_PRIMES_48K: [usize; 4] = [1601, 1867, 2267, 2593];
 
-    fn new(sample_rate: u32) -> Self {
+    fn new(sample_rate: u32, primes: [usize; 4]) -> Self {
         let scale = f64::from(sample_rate.max(8_000)) / f64::from(RATE);
-        let lens = Self::BASE_PRIMES_48K.map(|p| ((p as f64 * scale).round() as usize).max(64));
+        let lens = primes.map(|p| ((p as f64 * scale).round() as usize).max(64));
         Self {
             lines: [
                 vec![0.0; lens[0]],
@@ -343,6 +380,8 @@ pub struct AcousticTransferNode {
     occlusion_lp: OcclusionLowpass,
     early_lp_state: [f64; 2],
     fdn: PassiveHadamardFdn,
+    /// The slower decay of a coupled room under the first.
+    tail_fdn: PassiveHadamardFdn,
     // Control targets & smoothed states:
     initialized: bool,
     cur_delay_samples: f64,
@@ -356,6 +395,8 @@ pub struct AcousticTransferNode {
     target_pan: f64,
     cur_wet_gain: f64,
     target_wet_gain: f64,
+    cur_tail_share: f64,
+    target_tail_share: f64,
     early_taps: Vec<PreparedTap>,
 }
 
@@ -375,7 +416,11 @@ impl AcousticTransferNode {
             itd_r: FractionalDelayLine::new(64),
             occlusion_lp: OcclusionLowpass::new(sr),
             early_lp_state: [0.0; 2],
-            fdn: PassiveHadamardFdn::new(config.sample_rate),
+            fdn: PassiveHadamardFdn::new(config.sample_rate, PassiveHadamardFdn::BASE_PRIMES_48K),
+            tail_fdn: PassiveHadamardFdn::new(
+                config.sample_rate,
+                PassiveHadamardFdn::TAIL_PRIMES_48K,
+            ),
             initialized: false,
             cur_delay_samples: 0.0,
             target_delay_samples: 0.0,
@@ -388,6 +433,8 @@ impl AcousticTransferNode {
             target_pan: 0.0,
             cur_wet_gain: 0.0,
             target_wet_gain: 0.0,
+            cur_tail_share: 0.0,
+            target_tail_share: 0.0,
             early_taps: Vec::new(),
         }
     }
@@ -444,6 +491,13 @@ impl AcousticTransferNode {
         self.target_pan = pan;
         self.doppler_ratio = doppler;
         self.target_wet_gain = wet;
+        self.target_tail_share = late.second_slope.map_or(0.0, |s| {
+            if s.energy_share.is_finite() {
+                s.energy_share.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
 
         if !self.initialized {
             self.initialized = true;
@@ -452,6 +506,7 @@ impl AcousticTransferNode {
             self.cur_cutoff_hz = cutoff;
             self.cur_pan = pan;
             self.cur_wet_gain = wet;
+            self.cur_tail_share = self.target_tail_share;
             self.occlusion_lp.set_cutoff(cutoff, self.sr);
         }
 
@@ -477,6 +532,15 @@ impl AcousticTransferNode {
 
         if self.config.enable_late_reverb {
             self.fdn.configure(late, self.sr);
+            // Left as it was where the slope goes away, so what it still holds rings out.
+            if let Some(slope) = late.second_slope {
+                let slower = LateReverbEstimate {
+                    rt60_bands: slope.rt60_bands,
+                    rt60_sec: slope.rt60_bands[1],
+                    ..*late
+                };
+                self.tail_fdn.configure(&slower, self.sr);
+            }
         }
     }
 
@@ -516,6 +580,7 @@ impl AcousticTransferNode {
         self.cur_pan += a * (self.target_pan - self.cur_pan);
         self.cur_cutoff_hz += a * (self.target_cutoff_hz - self.cur_cutoff_hz);
         self.cur_wet_gain += a * (self.target_wet_gain - self.cur_wet_gain);
+        self.cur_tail_share += a * (self.target_tail_share - self.cur_tail_share);
         self.occlusion_lp.set_cutoff(self.cur_cutoff_hz, self.sr);
 
         // Delay cursor tracks target delay + continuous Doppler rate (d(delay)/dt = 1 - D),
@@ -579,7 +644,14 @@ impl AcousticTransferNode {
         // 3. Passive Hadamard FDN late reverb tail driven by gain- and occlusion-attenuated energy
         //    so muted, distant, or occluded sources cannot inject unattenuated phantom reverb.
         let rev_in = filtered_direct * self.cur_wet_gain;
-        let [rev_l, rev_r] = self.fdn.tick(rev_in);
+        let [mut rev_l, mut rev_r] = self
+            .fdn
+            .tick(rev_in * (1.0 - self.cur_tail_share).max(0.0).sqrt());
+        if self.tail_fdn.active {
+            let [l, r] = self.tail_fdn.tick(rev_in * self.cur_tail_share.sqrt());
+            rev_l += l;
+            rev_r += r;
+        }
 
         [
             (dir_l + early_l + rev_l) as f32,
@@ -626,6 +698,8 @@ impl AcousticTransferNode {
         self.occlusion_lp.reset();
         self.early_lp_state = [0.0; 2];
         self.fdn.reset();
+        self.tail_fdn.reset();
+        self.tail_fdn.active = false;
         self.initialized = false;
     }
 }
@@ -932,5 +1006,76 @@ mod tests {
         node.process_mono(&dry, &mut out);
         let active_peak = out.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert!(active_peak > 0.05, "audible emitter must produce signal");
+    }
+
+    /// Energy still to come `t` seconds after a short 400 Hz burst, in dB, at each of `times`.
+    fn reverb_left(late: LateReverbEstimate, times: &[f64]) -> Vec<f64> {
+        let (direct, _) = kerf_geom::acoustics::solve_retarded_direct_path(
+            &AcousticEmitter::new("s", [0.0, 0.0, -1.0], [0.0; 3]),
+            &AcousticListener::default(),
+            0.35,
+            SPEED_OF_SOUND_MPS,
+        );
+        let mut node = AcousticTransferNode::new(SpatialTransferConfig::default());
+        node.set_transfer(&AcousticTransfer {
+            emitter_id: "s".to_owned(),
+            direct,
+            early_reflections: Vec::new(),
+            late_reverb: late,
+        });
+        let rate = f64::from(RATE);
+        let mut left: Vec<f64> = (0..6 * RATE as usize)
+            .map(|i| {
+                let t = i as f64 / rate;
+                let burst = if t < 0.01 {
+                    (PI * t / 0.01).sin() * (2.0 * PI * 400.0 * t).sin()
+                } else {
+                    0.0
+                };
+                let [l, r] = node.process_sample(burst as f32);
+                f64::from(l).powi(2) + f64::from(r).powi(2)
+            })
+            .collect();
+        for i in (0..left.len() - 1).rev() {
+            left[i] += left[i + 1];
+        }
+        times
+            .iter()
+            .map(|t| 10.0 * left[(t * rate) as usize].log10())
+            .collect()
+    }
+
+    /// The curve of a double-slope decay falls as the sum of its two exponentials does.
+    #[test]
+    fn a_second_slope_rings_on_under_the_first() {
+        const TIMES: [f64; 6] = [0.1, 0.2, 0.4, 0.8, 1.6, 2.4];
+        let (fast, slow, share) = (0.4, 3.0, 1e-2);
+        let one = LateReverbEstimate {
+            rt60_bands: [fast; 3],
+            rt60_sec: fast,
+            wet_gain: 0.3,
+            ..LateReverbEstimate::default()
+        };
+        let two = LateReverbEstimate {
+            second_slope: Some(kerf_geom::acoustics::LateDecaySlope {
+                rt60_bands: [slow; 3],
+                energy_share: share,
+            }),
+            ..one
+        };
+        let fall = |t: f64, rt: f64| rt * 10f64.powf(-6.0 * t / rt);
+        let wanted =
+            TIMES.map(|t| 10.0 * ((1.0 - share) * fall(t, fast) + share * fall(t, slow)).log10());
+        let got = reverb_left(two, &TIMES);
+        for i in 1..TIMES.len() {
+            let (got, wanted) = (got[i] - got[0], wanted[i] - wanted[0]);
+            assert!(
+                (got - wanted).abs() < 3.0,
+                "{} s: {got:.1} dB, not {wanted:.1}",
+                TIMES[i]
+            );
+        }
+        let alone = reverb_left(one, &TIMES);
+        assert!(got[3] - alone[3] > 20.0, "{got:?} against {alone:?}");
     }
 }

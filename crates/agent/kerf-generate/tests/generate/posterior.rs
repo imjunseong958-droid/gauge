@@ -937,7 +937,8 @@ fn a_frame_dropped_comes_back_in_its_place_and_breaks_the_chain() {
     assert_eq!(report.frames[8].sent, Seek);
 }
 
-/// A room and a box, lit, seen by a camera that does not move: every frame the same.
+/// A room and a box, lit, seen by a camera that does not move: every frame the same, but that
+/// one no frame came before says so in its motion and in what is new.
 fn still_scene() -> kerf_model::Project {
     let text = concat!(
         "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
@@ -984,11 +985,12 @@ fn a_server_that_loses_its_slabs_is_sent_them_again() {
         assert!(why.contains("no slab"), "{why}");
     }
     let wire = model.wire.lock().unwrap();
-    let tensors = wire.frames[0].3.len();
-    assert!(tensors > 0);
+    // The first frame names two slabs no other does: how it moved, and what of it is new.
+    let slabs = wire.frames[0].3.len() + 2;
+    assert_eq!(wire.slabs.len(), slabs);
     // Every slab sent once before the loss, and once after it.
-    assert_eq!(wire.puts, 2 * tensors);
-    assert_eq!(report.slabs.sent, 2 * tensors as u64);
+    assert_eq!(wire.puts, 2 * slabs);
+    assert_eq!(report.slabs.sent, 2 * slabs as u64);
     assert_eq!(report.sessions, 1);
 }
 

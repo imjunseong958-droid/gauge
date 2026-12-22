@@ -40,6 +40,12 @@ fn unit3(v: vec3<f32>) -> vec3<f32> {
     return select(v, v / l, l > 1e-12);
 }
 
+// A corner from the canvas's center in pixels, and 1, each times how far ahead it is.
+fn on_canvas(at: u32, center: vec2<f32>) -> vec3<f32> {
+    let place = vec2(raster_tris[at], raster_tris[at + 1u]) * 0.5 - center;
+    return vec3(place, 1.0) / raster_tris[at + 2u];
+}
+
 @compute @workgroup_size(16, 16)
 fn vis_emit_aovs(@builtin(global_invocation_id) gid: vec3<u32>) {
     // depth.rs bands a frame one binding cannot hold: these rows of it start at `u.band.y`.
@@ -107,8 +113,13 @@ fn vis_emit_aovs(@builtin(global_invocation_id) gid: vec3<u32>) {
         let l2 = vec3(raster_tris[base + 30u], raster_tris[base + 31u], raster_tris[base + 32u]);
         let later = l0 * b0 + l1 * b1 + l2 * b2;
         if later.z > u.next.w {
-            let inv_lz = u.next.x / later.z;
-            motion = vec2(u.next.y + later.x * inv_lz - sx, u.next.z + later.y * inv_lz - sy);
+            // Where the same weights put it on this canvas, not the subsample: what they are off
+            // by, on a triangle that comes near the camera, is not motion.
+            let center = vec2(u.cam_d.w, u.cam_f.w);
+            let here = on_canvas(base, center) * b0
+                + on_canvas(base + 3u, center) * b1
+                + on_canvas(base + 6u, center) * b2;
+            motion = (u.next.yz - center) + (later.xy * (u.next.x / later.z) - here.xy / here.z);
             flags |= 1u << 8u;
         }
     }

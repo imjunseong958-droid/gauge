@@ -3,7 +3,8 @@
 //! time for training, where a frame's observed colours come from other frames alone.
 //!
 //! A live session and a file are made by the same function ([`Packets::request`]): frame `k` of a
-//! file is, tensor for tensor and byte for byte, what a session is sent for frame `k`.
+//! file is, tensor for tensor and byte for byte, what a session is sent for frame `k` after the
+//! frame before it.
 //!
 //! Every tensor is one of the catalog's ([`CATALOG`]) and holds the numbers the engine computed:
 //! the scene's light, its meshes as lit before anything flat, a title, a grade or a camera
@@ -18,6 +19,10 @@
 //! (`metres=` on its line), else 1. Where there is no surface, `depth` is `+inf` and every other float
 //! of the surface (its places, normal and motion) is NaN; a place at rest a mesh has none of is
 //! NaN too. `entity_id` is 0 there.
+//!
+//! `motion_bwd` and `disocclusion` ([`disocclusion`]) are of the frame sent before, from which a
+//! model carries what it remembers. A frame that does not follow one ([`continuity_after`]) has
+//! none: its motion is NaN, and every surface it sees is newly uncovered.
 //!
 //! In a file held out across time ([`HoldoutOptions`]), each target frame `t` is observed only
 //! through other frames `s`: each point of the surface `t` sees is moved to where it is at `s`
@@ -62,8 +67,8 @@ use kerf_generate_api::posterior::{
     PairedRef, Pose, PosteriorPolicy, StreamC, VisibleEntity, CATALOG,
 };
 use kerf_geom::epistemic::{
-    accumulate_metric, border_weight, camera_pullback_jacobian, clamp_metric_f32, footprint_weight,
-    fuse_multiview_huber, metric_from_jacobian, ray_plane_differential,
+    accumulate_metric, border_weight, camera_pullback_jacobian, clamp_metric_f32, disocclusion,
+    footprint_weight, fuse_multiview_huber, metric_from_jacobian, ray_plane_differential, Shown,
 };
 use kerf_geom::lie::{Quat, Sim3};
 use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time};
@@ -73,7 +78,7 @@ use sha2::Digest;
 mod asked;
 mod footage;
 
-pub use asked::{parse_frames, parse_holdout, parse_policy, parse_target};
+pub use asked::{parse_frames, parse_holdout, parse_policy, parse_ref, parse_target, RefAsk};
 pub use footage::{parse_footage, without_foreground, Cleaned, FootageAsk, Plate};
 
 /// What [`Packets`] draws and how it says it.
@@ -98,29 +103,6 @@ pub struct PacketOptions {
     /// Optional non-monotone observer-to-world [`kerf_model::TimeWarp`] applied to physics
     /// evaluation, `StreamC.clock.speed_ratio`, and $T(SE(3))$ pulled-back `VisibleEntity::velocity`.
     pub warp: Option<kerf_model::TimeWarp>,
-}
-
-/// A paired reference asked for: a frame of the sequence, and the mesh clip it is of.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RefAsk {
-    pub frame: i64,
-    pub clip: String,
-}
-
-/// The reference `said`: `<frame>:<clip>`, a frame of the sequence and a `gen=mesh` clip's id,
-/// as `12:hero`. A refusal names what was asked as `named` (`--ref`, `kpb2.refs`).
-pub fn parse_ref(said: &str, named: &str) -> Result<RefAsk, String> {
-    let wrong = || format!("`{named}` is `<frame>:<clip>`, as 12:hero, and `{said}` is not");
-    let (frame, clip) = said.split_once(':').ok_or_else(wrong)?;
-    let frame = frame.trim().parse().map_err(|_| wrong())?;
-    let clip = clip.trim();
-    if clip.is_empty() {
-        return Err(wrong());
-    }
-    Ok(RefAsk {
-        frame,
-        clip: clip.to_owned(),
-    })
 }
 
 /// A paired reference ([`Packets::paired_ref`]): what a frame's Stream C says of it, and the
@@ -194,6 +176,8 @@ pub struct Packets {
     metres: f64,
     /// The frame sent last, and its shot.
     last: Option<(i64, String)>,
+    /// What that frame showed.
+    showed: Shown<'static>,
     /// The references asked for ([`PacketOptions::refs`]), which every frame names.
     refs: Vec<Reference>,
     footage: Option<footage::Footage>,
@@ -303,6 +287,7 @@ impl Packets {
             options: effective_options,
             metres,
             last: None,
+            showed: Shown::default(),
             refs: Vec::new(),
         };
         packets.refs = options
@@ -475,7 +460,7 @@ impl Packets {
             tensors.push(radiance(name, light, self.size()));
         }
         tensors.extend(self.footage(&drawn.seen, &drawn.alpha));
-        tensors.extend(self.geometry(&drawn.seen));
+        tensors.extend(self.geometry(&drawn.seen, stream_c.clock.continuity));
         FrameRequest {
             seq_id: frame.max(0) as u64,
             stream_c,
@@ -516,10 +501,12 @@ impl Packets {
         }
     }
 
-    /// The tensors of Stream B the visibility buffer gives, `[1, H, W, C]`.
-    fn geometry(&self, seen: &Seen) -> Vec<PacketTensor> {
+    /// The tensors of Stream B the visibility buffer gives, `[1, H, W, C]`, of a frame that
+    /// comes after the last one these were made of as `continuity` says.
+    fn geometry(&mut self, seen: &Seen, continuity: Continuity) -> Vec<PacketTensor> {
         let size = self.size();
         let metres = self.metres as f32;
+        let follows = continuity == Continuity::Continuous;
         let pixels = seen.pixels();
         let (mut depth, mut world, mut canonical, mut normals, mut motion, mut ids) = (
             Vec::with_capacity(pixels),
@@ -548,17 +535,29 @@ impl Packets {
                     .map_or([f32::NAN; 3], |rest| rest.map(|value| value * metres)),
             );
             normals.extend(pixel.normal);
-            motion.extend(pixel.motion.unwrap_or([f32::NAN; 2]));
-            ids.push(i64::from(self.inst.get(clip).map_or(0, |inst| inst.id)));
+            let moved = pixel.motion.filter(|_| follows);
+            motion.extend(moved.unwrap_or([f32::NAN; 2]));
+            ids.push(self.inst.get(clip).map_or(0, |inst| inst.id));
         }
-        vec![
-            floats("depth", &depth, size),
+        let sent_ids: Vec<i64> = ids.iter().map(|id| i64::from(*id)).collect();
+        let now = Shown {
+            entity: ids.into(),
+            depth: depth.into(),
+            canonical: canonical.into(),
+        };
+        let before = follows.then_some(&self.showed);
+        let uncovered = disocclusion((seen.aovs.w, seen.aovs.h), &motion, &now, before);
+        let tensors = vec![
+            floats("depth", &now.depth, size),
             floats("world_xyz", &world, size),
-            floats("canonical_xyz", &canonical, size),
+            floats("canonical_xyz", &now.canonical, size),
             floats("normals_cam", &normals, size),
-            floats("motion_fwd", &motion, size),
-            PacketTensor::integers("entity_id", Dtype::U32, shape(size, 1), &ids),
-        ]
+            floats("motion_bwd", &motion, size),
+            floats("disocclusion", &uncovered, size),
+            PacketTensor::integers("entity_id", Dtype::U32, shape(size, 1), &sent_ids),
+        ];
+        self.showed = now;
+        tensors
     }
 
     /// Stream C of the frame `seen` is of, sent after the one this sent last.
@@ -868,13 +867,14 @@ const F16_MOST: f32 = 65504.0;
 
 /// The tensors of a frame of a file, in the file's order: those of [`Packets::request`], then
 /// those of a held-out file, or a `target_rgb` alone.
-const PLAIN: [&str; 7] = [
+const PLAIN: [&str; 8] = [
     "direct_radiance",
     "depth",
     "world_xyz",
     "canonical_xyz",
     "normals_cam",
-    "motion_fwd",
+    "motion_bwd",
+    "disocclusion",
     "entity_id",
 ];
 /// After `direct_radiance`, where the document asks for light by way of other surfaces: the light
@@ -1136,10 +1136,10 @@ fn write_pack(
                     true => &observation.rgb,
                     false => &target.rgb,
                 };
-                tensors.push(radiance("direct_radiance", light, size));
-                tensors.extend(packets.geometry(&target.seen));
-                tensors.extend(observation.tensors(&target.rgb, size));
                 let mut said = packets.stream_c(&target.seen);
+                tensors.push(radiance("direct_radiance", light, size));
+                tensors.extend(packets.geometry(&target.seen, said.clock.continuity));
+                tensors.extend(observation.tensors(&target.rgb, size));
                 // Which frames a model is to make, and which it is shown as they are.
                 let role = if held.is_target(index) {
                     "target"

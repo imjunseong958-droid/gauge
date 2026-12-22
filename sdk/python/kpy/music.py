@@ -900,3 +900,341 @@ def export_kerf_project(
     if out is not None:
         payload["out"] = str(out)
     return _run_audio_json(payload, base_dir=base_dir)
+
+
+# ================================================================================================
+# 5-Atom Unified Sound Physics Graph Builder (Zero Instrument/Plugin Classes!)
+# ================================================================================================
+
+
+class AtomicGraph:
+    """Declarative 5-Atom physical sound graph builder for agent-driven music & sound design.
+
+    Constructs arbitrary acoustic, mechanical, and nonlinear electronic systems strictly from the
+    five physical primitives (`Storage`, `WaveLine`, `ModalField`, `PortLaw`, `Junction`) plus
+    virtual stereo Rayleigh–Kirchhoff microphone arrays and Weyl/GOE high-frequency diffuse tails.
+    """
+
+    def __init__(
+        self,
+        *,
+        oversample: int = 1,
+        output_gain: float = 1.0,
+        soft_clip: bool = False,
+    ) -> None:
+        self._num_nodes = 1  # Node 0 is always Kirchhoff ground / reference.
+        self.oversample = max(1, int(oversample))
+        self.output_gain = float(output_gain)
+        self.soft_clip = bool(soft_clip)
+        self.storages: list[dict[str, Any]] = []
+        self.wavelines: list[dict[str, Any]] = []
+        self.modals: list[dict[str, Any]] = []
+        self.port_laws: list[dict[str, Any]] = []
+        self.junctions: list[dict[str, Any]] = []
+        self.outputs: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
+        self.curves: list[dict[str, Any]] = []
+
+    def node(self) -> int:
+        """Allocate a new free Kirchhoff node (`>= 1`)."""
+        nid = self._num_nodes
+        self._num_nodes += 1
+        return nid
+
+    @staticmethod
+    def port(pos: int, neg: int = 0) -> dict[str, int]:
+        return {"pos": int(pos), "neg": int(neg)}
+
+    def add_capacitor(self, pos: int, c: float, *, neg: int = 0, initial_e: float = 0.0) -> int:
+        idx = len(self.storages)
+        self.storages.append(
+            {"kind": "capacitive", "port": self.port(pos, neg), "c": float(c), "initial_e": float(initial_e)}
+        )
+        return idx
+
+    def add_inductor(self, pos: int, l: float, *, neg: int = 0, initial_f: float = 0.0) -> int:
+        idx = len(self.storages)
+        self.storages.append(
+            {"kind": "inductive", "port": self.port(pos, neg), "l": float(l), "initial_f": float(initial_f)}
+        )
+        return idx
+
+    def add_waveline_uniform(
+        self,
+        left: tuple[int, int] | int,
+        right: tuple[int, int] | int,
+        *,
+        z0: float = 1.0,
+        delay_samples: float = 128.0,
+        loss_gain: float = 0.99,
+        lp_alpha: float = 0.15,
+    ) -> int:
+        pl = self.port(*left) if isinstance(left, tuple) else self.port(left)
+        pr = self.port(*right) if isinstance(right, tuple) else self.port(right)
+        idx = len(self.wavelines)
+        self.wavelines.append(
+            {
+                "kind": "uniform",
+                "port_left": pl,
+                "port_right": pr,
+                "z0": float(z0),
+                "delay_samples": float(delay_samples),
+                "loss_gain": float(loss_gain),
+                "lp_alpha": float(lp_alpha),
+            }
+        )
+        return idx
+
+    def add_waveline_tapered(
+        self,
+        left: tuple[int, int] | int,
+        right: tuple[int, int] | int,
+        *,
+        z_base: float = 1.0,
+        areas: Sequence[float],
+        total_delay_samples: float,
+        loss_gain: float = 0.99,
+        lp_alpha: float = 0.16,
+        burgers: float = 0.0,
+    ) -> int:
+        pl = self.port(*left) if isinstance(left, tuple) else self.port(left)
+        pr = self.port(*right) if isinstance(right, tuple) else self.port(right)
+        idx = len(self.wavelines)
+        self.wavelines.append(
+            {
+                "kind": "tapered",
+                "port_left": pl,
+                "port_right": pr,
+                "z_base": float(z_base),
+                "areas": [float(a) for a in areas],
+                "total_delay_samples": float(total_delay_samples),
+                "loss_gain": float(loss_gain),
+                "lp_alpha": float(lp_alpha),
+                "burgers": float(burgers),
+            }
+        )
+        return idx
+
+    def add_modal(
+        self,
+        source: dict[str, Any],
+        *,
+        mics: dict[str, Any] | None = None,
+        rmt_tail: dict[str, Any] | None = None,
+        initial_v: Sequence[tuple[int, float]] = (),
+    ) -> int:
+        idx = len(self.modals)
+        entry: dict[str, Any] = {
+            "source": dict(source),
+            "initial_v": [[int(m), float(v)] for m, v in initial_v],
+        }
+        if mics is not None:
+            entry["mics"] = dict(mics)
+        if rmt_tail is not None:
+            entry["rmt_tail"] = dict(rmt_tail)
+        self.modals.append(entry)
+        return idx
+
+    def add_port_law(self, spec: dict[str, Any]) -> int:
+        idx = len(self.port_laws)
+        self.port_laws.append(dict(spec))
+        return idx
+
+    def add_conductance(self, pos: int, g: float, *, neg: int = 0, seed: int = 1) -> int:
+        return self.add_port_law(
+            {"kind": "linear_conductance", "port": self.port(pos, neg), "g": float(g), "seed": int(seed)}
+        )
+
+    def add_flow_source(self, pos: int, value: float = 0.0, *, neg: int = 0, seed: int = 1) -> int:
+        return self.add_port_law(
+            {"kind": "flow_source", "port": self.port(pos, neg), "value": float(value), "seed": int(seed)}
+        )
+
+    def add_tanh_junction(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        i_sat: float = 1.0,
+        v_t: float = 1.0,
+        bias: float = 0.0,
+        asym: float = 0.0,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "tanh_junction",
+                "port": self.port(pos, neg),
+                "i_sat": float(i_sat),
+                "v_t": float(v_t),
+                "bias": float(bias),
+                "asym": float(asym),
+                "seed": int(seed),
+            }
+        )
+
+    def add_unilateral_contact(
+        self,
+        pos: int,
+        neg: int,
+        *,
+        stiffness: float,
+        alpha: float = 1.5,
+        beta: float = 0.0003,
+        gap: float = 0.0005,
+        disp: float = 0.0,
+        rattle_gain: float = 0.0,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "unilateral_contact",
+                "port": self.port(pos, neg),
+                "stiffness": float(stiffness),
+                "alpha": float(alpha),
+                "beta": float(beta),
+                "gap": float(gap),
+                "disp": float(disp),
+                "rattle_gain": float(rattle_gain),
+                "seed": int(seed),
+            }
+        )
+
+    def add_stribeck_bow(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        v_bow: float = 0.35,
+        f_normal: float = 6.0,
+        v_scale: float = 0.22,
+        mu_static: float = 1.25,
+        mu_dyn: float = 0.20,
+        rosin_noise: float = 0.025,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "stribeck_friction",
+                "port": self.port(pos, neg),
+                "v_bow": float(v_bow),
+                "f_normal": float(f_normal),
+                "v_scale": float(v_scale),
+                "mu_static": float(mu_static),
+                "mu_dyn": float(mu_dyn),
+                "rosin_noise": float(rosin_noise),
+                "seed": int(seed),
+            }
+        )
+
+    def add_gyrator(self, a_pos: int, b_pos: int, g: float, *, a_neg: int = 0, b_neg: int = 0) -> int:
+        idx = len(self.junctions)
+        self.junctions.append(
+            {"kind": "gyrator", "a": self.port(a_pos, a_neg), "b": self.port(b_pos, b_neg), "g": float(g)}
+        )
+        return idx
+
+    def add_transformer(self, a_pos: int, b_pos: int, ratio: float, *, a_neg: int = 0, b_neg: int = 0) -> int:
+        idx = len(self.junctions)
+        self.junctions.append(
+            {
+                "kind": "transformer",
+                "a": self.port(a_pos, a_neg),
+                "b": self.port(b_pos, b_neg),
+                "ratio": float(ratio),
+            }
+        )
+        return idx
+
+    def add_orthogonal_scatter(self, endpoints: Sequence[tuple[int, bool]]) -> int:
+        idx = len(self.junctions)
+        self.junctions.append(
+            {"kind": "orthogonal_scatter", "endpoints": [[int(w), bool(r)] for w, r in endpoints]}
+        )
+        return idx
+
+    def tap_modal_stereo(self, modal_id: int, gain_l: float = 1.0, gain_r: float = 1.0) -> None:
+        self.outputs.append(
+            {"kind": "modal_stereo", "modal_id": int(modal_id), "gain_l": float(gain_l), "gain_r": float(gain_r)}
+        )
+
+    def tap_node(self, node: int, gain_l: float = 1.0, gain_r: float = 1.0) -> None:
+        self.outputs.append(
+            {"kind": "node_effort", "node": int(node), "gain_l": float(gain_l), "gain_r": float(gain_r)}
+        )
+
+    def tap_waveline(
+        self, waveline_id: int, *, is_right: bool = False, gain_l: float = 1.0, gain_r: float = 1.0
+    ) -> None:
+        self.outputs.append(
+            {
+                "kind": "wave_line_out",
+                "waveline_id": int(waveline_id),
+                "is_right": bool(is_right),
+                "gain_l": float(gain_l),
+                "gain_r": float(gain_r),
+            }
+        )
+
+    def strike(
+        self,
+        time_sec: float,
+        storage_id: int,
+        velocity: float,
+        *,
+        contact_id: int | None = None,
+        reset_disp: float | None = None,
+    ) -> None:
+        ev: dict[str, Any] = {
+            "op": "strike",
+            "time_sec": float(time_sec),
+            "storage_id": int(storage_id),
+            "velocity": float(velocity),
+        }
+        if contact_id is not None:
+            ev["contact_id"] = int(contact_id)
+        if reset_disp is not None:
+            ev["reset_disp"] = float(reset_disp)
+        self.events.append(ev)
+
+    def automate(self, target: dict[str, Any], points: Sequence[tuple[float, float]]) -> None:
+        self.curves.append(
+            {"target": dict(target), "points": [[float(t), float(v)] for t, v in points]}
+        )
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "num_nodes": self._num_nodes,
+            "oversample": self.oversample,
+            "storages": self.storages,
+            "wavelines": self.wavelines,
+            "modals": self.modals,
+            "port_laws": self.port_laws,
+            "junctions": self.junctions,
+            "outputs": self.outputs,
+            "events": self.events,
+            "curves": self.curves,
+            "output_gain": self.output_gain,
+            "soft_clip": self.soft_clip,
+        }
+
+
+def render_atomic(
+    graph: AtomicGraph | dict[str, Any],
+    duration_sec: float,
+    out: str | Path,
+    *,
+    spatial: SpatialRoom | dict[str, Any] | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compile and render an arbitrary 5-Atom physical sound graph to 48 kHz stereo WAV."""
+    payload: dict[str, Any] = {
+        "op": "render_atomic",
+        "graph": graph.to_spec() if isinstance(graph, AtomicGraph) else dict(graph),
+        "duration_sec": float(duration_sec),
+        "out": str(out),
+    }
+    if spatial is not None:
+        payload["spatial"] = spatial.to_spec() if isinstance(spatial, SpatialRoom) else dict(spatial)
+    return _run_audio_json(payload, base_dir=base_dir)
+

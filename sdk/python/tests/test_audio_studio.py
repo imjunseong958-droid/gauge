@@ -137,3 +137,43 @@ def test_spatial_sfx_3d_emitter_binding_and_occlusion_spec() -> None:
     assert req["emitter"]["velocity"] == [0.0, 0.0, 15.0]
     assert req["walls"][0]["material"] == "concrete"
     assert req["room_size"] == [12.0, 5.0, 12.0]
+
+
+def test_atomic_graph_builder_spec() -> None:
+    """5-Atom physical sound graph builder serializes cleanly with zero instrument classes."""
+    music = kpy.music
+    g = music.AtomicGraph(oversample=1, output_gain=0.9, soft_clip=True)
+    n_stick = g.node()
+    n_plate = g.node()
+    m_id = g.add_modal(
+        {
+            "kind": "cymbal_mesh",
+            "n_rad": 5,
+            "n_ang": 12,
+            "radius_m": 0.22,
+            "compile": {
+                "k_stretch": 0.01,
+                "k_bend": 1.0,
+                "freq_scale_hz": 280.0,
+                "decay_base": 0.6,
+                "decay_hf": 0.05,
+                "num_modes": 24,
+                "airy_channels": 4,
+                "airy_rank": 2,
+                "airy_strength": 0.8,
+            },
+            "ports": [{"port": g.port(n_plate), "vertex": 15, "gain": 1.4, "rms_normalize": True}],
+        }
+    )
+    s_id = g.add_capacitor(n_stick, 0.011)
+    g.add_conductance(n_stick, 0.25)
+    c_id = g.add_unilateral_contact(n_stick, n_plate, stiffness=2e7, alpha=1.5, beta=0.0002, gap=0.0004)
+    g.tap_modal_stereo(m_id)
+    g.strike(0.01, s_id, 9.0, contact_id=c_id, reset_disp=0.00038)
+    spec = g.to_spec()
+    assert spec["num_nodes"] == 3
+    assert len(spec["modals"]) == 1
+    assert len(spec["port_laws"]) == 2
+    assert spec["events"][0]["op"] == "strike"
+    assert callable(music.render_atomic)
+

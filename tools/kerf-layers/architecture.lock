@@ -956,7 +956,7 @@ module crates/agent/kerf-tools/src/harness/render.rs
 module crates/agent/kerf-tools/src/harness/shots.rs
 module crates/agent/kerf-tools/src/harness/stability.rs
 module crates/agent/kerf-tools/src/harness/surface.rs lines=1016
-module crates/agent/kerf-tools/src/harness/tools.rs lines=846
+module crates/agent/kerf-tools/src/harness/tools.rs lines=837
 module crates/agent/kerf-tools/src/harness/track.rs
 module crates/agent/kerf-tools/src/harness/tx.rs lines=1622
 module crates/agent/kerf-tools/src/lib.rs

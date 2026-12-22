@@ -1580,8 +1580,8 @@ fn builtin_catalog() -> Catalog {
         .param(P::choice(
             "kind",
             &["point", "ambient", "directional", "environment", "sh", "bounce"],
-        ).doc(
-            "`bounce` is no light of its own: under it the light of the others goes on from mesh to mesh, and what is all around is kept out by the meshes in its way. Its `intensity` is how much of that is done, 1 at most.",
+            // The script reference has a length to keep to, so an agent reads what `bounce`
+            // does where it adds a light: `kerf-tools`, `harness/tx.rs`.
         ))
         .param(P::text("image", "").doc("With `kind=environment`, the track wrapped all around."))
         .param(
@@ -1598,7 +1598,7 @@ fn builtin_catalog() -> Catalog {
         .param(
             P::number("size", 0.0)
                 .range(0.0, 90.0)
-                .doc("Softens shadows: a point light's width in frame heights, a directional one's in degrees; 0 is hard. Of `kind=bounce`, the finest detail its light has, in frame heights; 0 is 0.1."),
+                .doc("Softens shadows: a point light's width in frame heights, a directional one's in degrees; 0 is hard."),
         ),
         FxDef::new(
             "mesh",
@@ -1637,10 +1637,9 @@ fn builtin_catalog() -> Catalog {
         .param(
             P::number("subsurface", 0.0)
                 .range(0.0, 1.0)
-                .unit("frame heights")
-                .doc("How far light goes inside it before it comes out, as in skin, wax or marble; as fine as its triangles are."),
+                .doc("Light inside."),
         )
-        .param(P::color("subsurface_color", Rgba::WHITE).doc("Which light goes that far: a red goes red the furthest."))
+        .param(P::color("subsurface_color", Rgba::WHITE))
         .param(P::file("file", &["glb", "gltf", "usda", "kvdb"]).doc(
             "A `.glb`/`.gltf` mesh, OpenUSD `.usda` scene, or `.kvdb` sparse volume in place of `kind`: `height` tall, a color a part, or its own colors, unlit.",
         ))

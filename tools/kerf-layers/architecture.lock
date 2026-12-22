@@ -1407,7 +1407,7 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2171
+module crates/engine/kerf-world/src/env.rs pub lines=2154
 module crates/engine/kerf-world/src/env/holdout.rs
 module crates/engine/kerf-world/src/env/kpb2_export.rs
 module crates/engine/kerf-world/src/geo_graph.rs pub

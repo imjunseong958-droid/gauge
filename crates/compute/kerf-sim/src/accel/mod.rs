@@ -35,8 +35,8 @@ pub use transport::{
     DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult, RadiativeAdjointResult,
     ScalarPcgResult, ScalarSpdPreconditioner, SceneTransferSolver, SparseSpdScalarSystem,
     VolumetricGridInput, VolumetricLightProblem, VolumetricLightSolution, VolumetricLightSolver,
-    VolumetricRcAdjointResult, VolumetricRcDsaConfig, VolumetricRcDsaResult, VolumetricStencil,
-    VolumetricSurroundings, VolumetricWalls,
+    VolumetricRcAdjointResult, VolumetricRcDsaConfig, VolumetricRcDsaResult, VolumetricSeep,
+    VolumetricStencil, VolumetricSurroundings, VolumetricWalls,
 };
 
 use serde::{Deserialize, Serialize};

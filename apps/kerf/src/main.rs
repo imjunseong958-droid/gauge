@@ -52,20 +52,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The version of what `kerf`'s commands take and print for a program to read: their names
-/// and flags, and the JSON they write (`check --view`, `edit`, `inspect`, `bundle`, `world
+/// and flags, and the JSON they write (`check --view`, `edit`, `inspect`, `world
 /// track`, `world segment`, `world sheet`, `index`, `picture`, `scene`, `look`).
 ///
 /// It goes up when what is already there changes its meaning: a command or flag renamed or
 /// taken away, a field of that JSON renamed, retyped or taken away. Adding a command, a
 /// flag or a field does not move it. The Python SDK names the one it was written against
 /// and refuses a `kerf` of another, rather than misread it.
-const CLI_CONTRACT: u32 = 2;
+const CLI_CONTRACT: u32 = 3;
 
 /// What this `kerf` has, each by a name: a program that relies on one looks for it here, where
 /// the contract's version, which additions do not move, cannot tell it. A name is never taken
 /// back within a contract's version. Version 2 took back what made a world out of a video
 /// (`world-build`, `world-observe`, `world-frames`, `world-build-sizes`, `world-cage`): Kerf
-/// authors its scenes and measures its references, and makes no 3D of footage.
+/// authors its scenes and measures its references, and makes no 3D of footage. Version 3 took back
+/// the `bundle` command: `posterior pack` writes a sequence's passes.
 const FEATURES: [&str; 16] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
@@ -315,8 +316,6 @@ enum Command {
     Frame(direct::FrameArgs),
     /// Render a sequence (or G-buffer pass) directly to a video file. No daemon needed.
     Render(direct::RenderArgs),
-    /// Render multiple G-buffer passes (clay, depth, normals, ids, motion, bg) in one zero-FFmpeg batch to a lossless `.kpb` bundle. No daemon needed.
-    Bundle(direct::BundleArgs),
     /// Parse and validate a `.kerf` document without starting kerfd, printing structured JSON.
     Check {
         /// `.kerf` document or project directory (defaults to `--dir` or `.`), or `-` for a
@@ -700,7 +699,6 @@ fn run() -> Result<()> {
         }
         Some(Command::Frame(frame)) => return direct::run_frame(frame, requested.as_deref()),
         Some(Command::Render(render)) => return direct::run_render(render, requested.as_deref()),
-        Some(Command::Bundle(bundle)) => return direct::run_bundle(bundle, requested.as_deref()),
         Some(Command::Check {
             project,
             fix,

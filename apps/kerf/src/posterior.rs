@@ -7,8 +7,8 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use kerf_engine::compose::Accel;
 use kerf_engine::render::kpb2::{
-    pack, parse_frames, parse_holdout, parse_policy, parse_ref, parse_target, HoldoutOptions,
-    PackOptions, PacketOptions, Packets, RefAsk,
+    pack, parse_footage, parse_frames, parse_holdout, parse_policy, parse_ref, parse_target,
+    FootageAsk, HoldoutOptions, PackOptions, PacketOptions, Packets, RefAsk,
 };
 use kerf_generate::api::kpb2::{self, Container, Kind, Kpb2Manifest, TensorView};
 use kerf_generate::api::posterior::{tensor_spec, PosteriorPolicy};
@@ -95,6 +95,19 @@ pub enum PosteriorAction {
         /// `ref_rgb`, `ref_canonical_xyz` and `ref_mask`, and says the gauge of its places.
         #[arg(long = "ref", value_name = "FRAME:CLIP")]
         refs: Vec<String>,
+        /// The footage every frame carries beside what the engine draws, as `footage_rgb`:
+        /// `behind` (what the sequence shows with its foreground meshes taken off), `clean`
+        /// (that, with what moves in front of the background taken out and filled in from the
+        /// other frames; three frames or more), or the id of a media that is a picture of each
+        /// frame. `precision` says how far each pixel of it is to be kept: 0 where a mesh is
+        /// drawn over what is behind it, and where a clean plate was filled in.
+        /// A model is held to what is known by the policy's `preserve_observed_min_precision`.
+        #[arg(long, conflicts_with_all = ["holdout", "target"])]
+        footage: Option<String>,
+        /// With `--footage`, a media whose grey is how far each pixel of it is believed: white
+        /// wholly, black not at all.
+        #[arg(long, requires = "footage")]
+        trust: Option<String>,
         /// How many metres a frame height is: the catalog's lengths are metres, and a
         /// document's world is in frame heights. What the sequence says (`metres=` on its
         /// line) when absent, and 1 where it says nothing.
@@ -174,6 +187,19 @@ pub enum PosteriorAction {
         /// than once.
         #[arg(long = "ref", value_name = "FRAME:CLIP")]
         refs: Vec<String>,
+        /// The footage every frame carries beside what the engine draws, as `footage_rgb`:
+        /// `behind` (what the sequence shows with its foreground meshes taken off), `clean`
+        /// (that, with what moves in front of the background taken out and filled in from the
+        /// other frames; three frames or more), or the id of a media that is a picture of each
+        /// frame. `precision` says how far each pixel of it is to be kept: 0 where a mesh is
+        /// drawn over what is behind it, and where a clean plate was filled in.
+        /// A model is held to what is known by the policy's `preserve_observed_min_precision`.
+        #[arg(long)]
+        footage: Option<String>,
+        /// With `--footage`, a media whose grey is how far each pixel of it is believed: white
+        /// wholly, black not at all.
+        #[arg(long, requires = "footage")]
+        trust: Option<String>,
         /// How many metres a frame height is; what the sequence says (`metres=` on its line)
         /// when absent, and 1 where it says nothing.
         #[arg(long)]
@@ -287,6 +313,11 @@ fn refs(said: &[String]) -> Result<Vec<RefAsk>> {
     said.iter()
         .map(|said| parse_ref(said, "--ref").map_err(anyhow::Error::msg))
         .collect()
+}
+
+/// `--footage` and `--trust`, as [`parse_footage`] reads them.
+fn footage(said: Option<&str>, trust: Option<&str>) -> Result<Option<FootageAsk>> {
+    parse_footage(said, trust, "--footage").map_err(anyhow::Error::msg)
 }
 
 /// `--holdout`, as [`parse_holdout`] reads it.
@@ -635,6 +666,8 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             holdout: said_holdout,
             target: said_target,
             refs: said_refs,
+            footage: said_footage,
+            trust,
             metres_per_frame_height,
             cpu,
             out,
@@ -656,6 +689,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
                     metres_per_frame_height: *metres_per_frame_height,
                     accel: if *cpu { Accel::Never } else { Accel::Settled },
                     refs: refs(said_refs)?,
+                    footage: footage(said_footage.as_deref(), trust.as_deref())?,
                     warp: None,
                 },
                 frames: said_frames.as_deref().map(frames).transpose()?,
@@ -708,6 +742,8 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             scale,
             policy: said_policy,
             refs: said_refs,
+            footage: said_footage,
+            trust,
             metres_per_frame_height,
             cpu,
             out,
@@ -724,6 +760,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
                 metres_per_frame_height: *metres_per_frame_height,
                 accel: if *cpu { Accel::Never } else { Accel::Settled },
                 refs: refs(said_refs)?,
+                footage: footage(said_footage.as_deref(), trust.as_deref())?,
                 warp: None,
             },
             said_frames.as_deref(),

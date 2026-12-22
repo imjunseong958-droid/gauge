@@ -1335,77 +1335,6 @@ impl Making<'_> {
                             report.tensors.len(),
                             report.bytes
                         ));
-                    } else if is_kpb_path(&target_path) {
-                        if self.cancellation.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        drawn[index] = true;
-                        let mut resolved = self.project.clone();
-                        resolved.resolve_paths(&catalog, self.directory);
-                        let range = part_of(&resolved, sequence, *from, *seconds)?;
-                        if *only_filmed
-                            && let Some(seq_mut) = resolved
-                                .sequences
-                                .iter_mut()
-                                .find(|s| s.id == sequence.as_str())
-                        {
-                            *seq_mut = seq_mut.only_filmed();
-                        }
-                        let seq = kerf_model::program::program_sequence(&resolved, Some(sequence))?;
-                        let out_size = size.unwrap_or((seq.width, seq.height));
-                        let fps = rate
-                            .map(|r| r.fps())
-                            .unwrap_or_else(|| seq.rate.fps())
-                            .round()
-                            .clamp(1.0, 240.0) as u32;
-                        let (start_at, span_secs) = match range {
-                            Some((start, end)) => {
-                                (start, (end.seconds() - start.seconds()).max(0.0))
-                            }
-                            None => (kerf_model::Time::ZERO, seq.duration().seconds().max(0.0)),
-                        };
-                        let frame_count = ((span_secs * f64::from(fps)).round() as usize).max(1);
-                        const KPB_PASSES: &[(&str, Pass)] = &[
-                            ("clay", Pass::Clay),
-                            ("depth", Pass::Depth),
-                            ("normals", Pass::Normals),
-                            ("ids", Pass::Ids),
-                            ("motion", Pass::Motion),
-                        ];
-                        let spec = kerf_render::still::MultipassBundleSpec {
-                            sequence: Some(sequence),
-                            passes: KPB_PASSES,
-                            size: out_size,
-                            fps,
-                            frame_count,
-                            still_at: None,
-                            include_clean_bg: true,
-                            clean_plate: true,
-                            extra_passes: &[],
-                        };
-                        on_line(&format!("rendering {sequence}: 0%"));
-                        let report = if start_at == kerf_model::Time::ZERO {
-                            kerf_render::still::write_multipass_bundle_with_catalog(
-                                &resolved,
-                                &catalog,
-                                &spec,
-                                &target_path,
-                            )?
-                        } else {
-                            kerf_render::still::write_multipass_bundle_from_with_catalog(
-                                &resolved,
-                                &catalog,
-                                &spec,
-                                start_at,
-                                &target_path,
-                            )?
-                        };
-                        on_line(&format!(
-                            "rendering {sequence}: 100% ({} frames, {} passes, {} bytes)",
-                            report.frames,
-                            report.passes.len(),
-                            report.bytes
-                        ));
                     } else {
                         let together = drawn_together(&recipe.steps, index);
                         let opts = together
@@ -1418,10 +1347,7 @@ impl Making<'_> {
                                     unreachable!("only render steps are drawn together");
                                 };
                                 let path = self.file_for(to);
-                                if is_kpb_path(&path)
-                                    || is_kpb2_path(&path)
-                                    || kerf_model::making::names_packets(to)
-                                {
+                                if is_kpb2_path(&path) || kerf_model::making::names_packets(to) {
                                     return None;
                                 }
                                 drawn[*at] = true;
@@ -1685,13 +1611,6 @@ fn packets_of(
     })
 }
 
-/// Whether `file` is named as a lossless Kerf Pass Bundle (`.kpb`, case-insensitive).
-fn is_kpb_path(file: &Path) -> bool {
-    file.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("kpb"))
-}
-
 /// Whether `file` is named as Posterior v2 packets (`.kpb2`, case-insensitive): what the
 /// media's own file is where its path is, whatever `{out}` says in braces.
 fn is_kpb2_path(file: &Path) -> bool {
@@ -1948,7 +1867,7 @@ pub fn words(line: &str) -> std::result::Result<Vec<String>, String> {
 mod tests;
 
 #[cfg(test)]
-mod kpb_tests {
+mod kpb2_tests {
     use super::model::{Catalog as ModelCatalog, CatalogModel, Generation, Generator};
     use super::*;
 
@@ -1964,7 +1883,7 @@ mod kpb_tests {
                         provider: "stub".to_owned(),
                         name: "stub".to_owned(),
                         spec: None,
-                        by: "kpb test".to_owned(),
+                        by: "kpb2 test".to_owned(),
                     }],
                     ..ModelCatalog::default()
                 },
@@ -1988,102 +1907,6 @@ mod kpb_tests {
             std::fs::copy(guide, &generation.request.out)?;
             Ok(())
         }
-    }
-
-    #[test]
-    fn render_step_targeting_kpb_emits_valid_lossless_kpb1_bundle() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let directory = dir.path();
-
-        // 1. Intermediate `render s1 {passes.kpb}` step feeding a `generate` step.
-        let doc = concat!(
-            "kerf 1\n",
-            "project name=\"kpb_recipe\"\n",
-            "media m1 path=\"shots/rendered.kpb\" rate=16 dur=8f video=160x96\n",
-            "  render s1 {passes.kpb} size=160x96 rate=16\n",
-            "  generate model=stub prompt=\"test\" guide={passes.kpb}\n",
-            "sequence s1 rate=16 size=320x192 audio=48000\n",
-            "  track V1 video\n",
-            "    clip bg_shell gen=mesh@1 at=0f dur=8f\n",
-            "      set kind=box height=4.0 z=2.0\n",
-            "  track V2 video\n",
-            "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
-            "      set kind=box height=0.6 x={0f:-0.15 7f:0.15} y=0 z=2.0 rotate_y=25\n",
-        );
-        let project = kerf_lang::parse_document(doc, kerf_model::Catalog::builtin())
-            .expect("valid recipe doc")
-            .project;
-        let generator = CopyGuideGenerator::new();
-        let token = CancellationToken::new();
-        let p = plan(&project, directory, "m1", &generator).expect("plan succeeds");
-        let mut lines = Vec::new();
-        let made = make(&project, directory, &p, &generator, &token, |line| {
-            lines.push(line.to_owned());
-        })
-        .expect("make succeeds without FFmpeg");
-
-        assert_eq!(made.take, 1);
-        let work_kpb = directory.join("shots/rendered.takes/001.work/passes.kpb");
-        assert!(work_kpb.is_file(), "working passes.kpb must exist");
-        let raw = std::fs::read(&work_kpb).expect("read passes.kpb");
-        assert!(
-            raw.starts_with(b"KPB1"),
-            "output must start with KPB1 magic"
-        );
-
-        let bundle = kerf_render::still::read_multipass_bundle(&work_kpb)
-            .expect("passes.kpb must decode as valid KPB1 bundle");
-        assert_eq!(
-            (bundle.width, bundle.height, bundle.frames, bundle.fps),
-            (160, 96, 8, 16)
-        );
-        let names: Vec<&str> = bundle.passes.iter().map(|p| p.name.as_str()).collect();
-        for required in ["clay", "depth", "normals", "ids", "motion", "bg"] {
-            assert!(
-                names.contains(&required),
-                "KPB1 bundle missing pass `{required}`: {names:?}"
-            );
-        }
-        let depth = bundle.passes.iter().find(|p| p.name == "depth").unwrap();
-        assert_eq!((depth.channels, depth.bytes_per_channel), (1, 2));
-
-        // Take record & freshness caching must work cleanly on the produced take.
-        let mut updated_proj = project.clone();
-        updated_proj.media[0].path = made.stored.clone();
-        let recorded =
-            takes(&updated_proj, directory, updated_proj.media("m1").unwrap()).expect("takes");
-        assert_eq!(recorded.len(), 1);
-        assert!(recorded[0].chosen && recorded[0].changed.is_empty());
-
-        // 2. Direct `render s1 {out}` with uppercase `.KPB` extension + `from`/`seconds` sub-range.
-        let doc_sub = concat!(
-            "kerf 1\n",
-            "project name=\"kpb_subrange\"\n",
-            "media m2 path=\"shots/sub.KPB\" rate=16 dur=4f video=128x64\n",
-            "  render s1 {out} size=128x64 rate=16 from=0.25 seconds=0.25\n",
-            "sequence s1 rate=16 size=320x192 audio=48000\n",
-            "  track V1 video\n",
-            "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
-            "      set kind=box height=0.6 x={0f:-0.2 7f:0.2} y=0 z=2.0\n",
-        );
-        let proj_sub = kerf_lang::parse_document(doc_sub, kerf_model::Catalog::builtin())
-            .expect("valid subrange kpb doc")
-            .project;
-        let p2 = plan(&proj_sub, directory, "m2", &generator).expect("plan m2");
-        let made2 = make(&proj_sub, directory, &p2, &generator, &token, |_| {})
-            .expect("make direct .KPB subrange");
-        let out_kpb = directory.join(&made2.stored);
-        let sub_bundle = kerf_render::still::read_multipass_bundle(&out_kpb)
-            .expect("direct .KPB bundle decodes");
-        assert_eq!(
-            (
-                sub_bundle.width,
-                sub_bundle.height,
-                sub_bundle.frames,
-                sub_bundle.fps
-            ),
-            (128, 64, 4, 16)
-        );
     }
 
     /// A `render` step into a `.kpb2` file packs the part of the sequence it names as Posterior

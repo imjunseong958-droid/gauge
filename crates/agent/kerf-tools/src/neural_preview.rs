@@ -1,14 +1,12 @@
 //! Neural lookdev preview preparation for the agent MCP harness.
 //!
 //! Centralizes shot-spec discovery (sequence-aware and explicit-media-aware for multi-shot
-//! projects), multi-pass `.kpb` bundle / legacy guide rendering, Frame 0 photographic anchor
-//! extraction, reference resolution, and `GenerateRequest` construction.
+//! projects), guide rendering, Frame 0 photographic anchor extraction, reference resolution, and
+//! `GenerateRequest` construction.
 
 use kerf_compose::{ComposeOptions, Compositor, Pass};
-use kerf_engine::render::still::{
-    extract_anchor_frame, write_guide_mp4_with_catalog, write_multipass_bundle_with_catalog,
-    write_png, KpbReport, MultipassBundleSpec,
-};
+use kerf_engine::render::kpb2::without_foreground;
+use kerf_engine::render::still::{extract_anchor_frame, write_guide_mp4_with_catalog, write_png};
 use kerf_engine::CancellationToken;
 use kerf_generate::api::{reads, GenerateRequest, REQUEST_FILE, REQUEST_VERSION};
 use kerf_model::making::{Source, Step};
@@ -44,10 +42,8 @@ pub struct PreviewShotSpec {
     pub references: Vec<Source>,
     pub guides: Vec<(String, Source)>,
     pub seed: Option<u64>,
-    pub trust_mode: Option<String>,
-    pub trust_floor: Option<String>,
-    pub projected_weight: Option<String>,
-    pub projected_trust_threshold: Option<String>,
+    /// What else the step sets for its model, by the names the model reads.
+    pub more: BTreeMap<String, String>,
 }
 
 impl Default for PreviewShotSpec {
@@ -61,10 +57,7 @@ impl Default for PreviewShotSpec {
             references: Vec::new(),
             guides: Vec::new(),
             seed: None,
-            trust_mode: None,
-            trust_floor: None,
-            projected_weight: None,
-            projected_trust_threshold: None,
+            more: BTreeMap::new(),
         }
     }
 }
@@ -95,10 +88,7 @@ fn extract_shot_spec(media: &Media) -> Option<PreviewShotSpec> {
                 references: ask.references.clone(),
                 guides: ask.guides.clone(),
                 seed: ask.seed,
-                trust_mode: ask.more.get("trust_mode").cloned(),
-                trust_floor: ask.more.get("trust_floor").cloned(),
-                projected_weight: ask.more.get("projected_weight").cloned(),
-                projected_trust_threshold: ask.more.get("projected_trust_threshold").cloned(),
+                more: ask.more.clone(),
             });
         }
     }
@@ -193,24 +183,6 @@ fn side_passes<'a>(
     })
 }
 
-/// Build the `.kpb` bundle pass list respecting `primary` (`spec.pass`), the model's advertised
-/// `model_reads`, already-supplied `existing_guides`, and `still` mode. The guide is the
-/// bundle's `clay`, whichever pass it draws, so a clay pass beside it has no name of its own.
-pub fn bundle_pass_list(
-    primary: Pass,
-    model_reads: &[String],
-    existing_guides: &[(String, String)],
-    still: bool,
-) -> Vec<(&'static str, Pass)> {
-    let mut pass_list: Vec<(&'static str, Pass)> = vec![("clay", primary)];
-    pass_list.extend(
-        side_passes(primary, model_reads, existing_guides, still)
-            .filter(|&pass| pass != Pass::Clay)
-            .map(|pass| (pass.name(), pass)),
-    );
-    pass_list
-}
-
 /// Inputs to [`prepare_preview_request`].
 pub struct PreviewPrepareArgs<'a> {
     pub project: &'a Project,
@@ -228,7 +200,6 @@ pub struct PreviewPrepareArgs<'a> {
     pub frames: usize,
     pub decode: &'a str,
     pub bg_preserve: bool,
-    pub clean_plate: bool,
     pub prompt_override: Option<String>,
     pub first_override: Option<String>,
     pub extra_references: Vec<String>,
@@ -239,17 +210,15 @@ pub struct PreviewPrepareArgs<'a> {
     pub cancellation: Option<&'a CancellationToken>,
 }
 
-/// Ready-to-submit `GenerateRequest` plus bundle metadata.
+/// Ready-to-submit `GenerateRequest`.
 pub struct PreparedPreview {
     pub request: GenerateRequest,
     /// Where the request's file is, written.
     pub request_file: PathBuf,
-    pub bundle_report: Option<KpbReport>,
-    pub clean_plate_active: bool,
 }
 
-/// Render guide passes (`.kpb` bundle or legacy PNG/MP4 + auxiliary passes), resolve anchor &
-/// reference images, and construct its [`GenerateRequest`].
+/// Render the guide and each pass the model reads beside it, resolve anchor & reference images,
+/// and construct its [`GenerateRequest`].
 pub fn prepare_preview_request(
     args: PreviewPrepareArgs<'_>,
 ) -> Result<PreparedPreview, kerf_engine::EngineError> {
@@ -260,11 +229,6 @@ pub fn prepare_preview_request(
         return Err(kerf_engine::EngineError::Cancelled);
     }
     let seq_id = args.seq.id.as_str();
-    let still_at = args.still.then(|| args.still_at.unwrap_or(Time::ZERO));
-    let use_bundle = reads::has_guide(args.model_reads, reads::BUNDLE);
-    let include_clean_bg = args.bg_preserve && reads::has_guide(args.model_reads, reads::BG);
-    let clean_plate_active = args.clean_plate && !args.still && args.frames >= 3 && use_bundle;
-
     let mut guides: Vec<(String, String)> = args
         .spec
         .guides
@@ -275,74 +239,45 @@ pub fn prepare_preview_request(
             Some((name.clone(), path))
         })
         .collect();
-    let authored_bundle = guides
-        .iter()
-        .find(|(name, _)| name == reads::BUNDLE)
-        .map(|(_, path)| PathBuf::from(path));
-    let mut bundle_report = None;
-
-    let (guide_path, req_seconds) = if use_bundle {
-        if let Some(existing_bundle) = authored_bundle {
-            (existing_bundle, (!args.still).then_some(args.seconds))
-        } else {
-            let bundle_path = args.work_dir.join("passes.kpb");
-            let pass_list = bundle_pass_list(args.spec.pass, args.model_reads, &guides, args.still);
-            let rep = write_multipass_bundle_with_catalog(
-                args.project,
+    let scale = (f64::from(PREVIEW_WIDTH) / f64::from(args.seq.width.max(1)))
+        .max(f64::from(PREVIEW_HEIGHT) / f64::from(args.seq.height.max(1)))
+        .min(1.0);
+    // `pass` of the sequence as `project` has it: a picture of a still, else a video.
+    let draw = |project: &Project, pass: Pass, name: &str| {
+        if !args.still {
+            let video = args.work_dir.join(format!("{name}.mp4"));
+            write_guide_mp4_with_catalog(
+                project,
                 args.catalog,
-                &MultipassBundleSpec {
-                    sequence: Some(seq_id),
-                    passes: &pass_list,
-                    size: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                    fps: PREVIEW_FPS,
-                    frame_count: args.frames,
-                    still_at,
-                    include_clean_bg,
-                    clean_plate: clean_plate_active,
-                    extra_passes: &[],
-                },
-                &bundle_path,
+                Some(seq_id),
+                pass,
+                (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+                PREVIEW_FPS,
+                args.frames,
+                &video,
             )?;
-            bundle_report = Some(rep);
-            guides.push((
-                reads::BUNDLE.to_owned(),
-                bundle_path.to_string_lossy().into_owned(),
-            ));
-            (bundle_path, (!args.still).then_some(args.seconds))
+            return Ok(video);
         }
-    } else if args.still {
-        let guide_png = args.work_dir.join("guide.png");
-        let comp = Compositor::new(
-            args.project,
+        let picture = args.work_dir.join(format!("{name}.png"));
+        let compositor = Compositor::new(
+            project,
             args.catalog,
             &ComposeOptions {
                 sequence: Some(seq_id.to_owned()),
-                pass: args.spec.pass,
+                pass,
+                hard_edges: pass == Pass::Ids,
                 captions: false,
                 ..ComposeOptions::default()
             },
         )
-        .map_err(|e| kerf_engine::EngineError::msg(e.to_string()))?;
-        let scale = (f64::from(PREVIEW_WIDTH) / f64::from(args.seq.width.max(1)))
-            .max(f64::from(PREVIEW_HEIGHT) / f64::from(args.seq.height.max(1)))
-            .min(1.0);
-        let frame = comp.frame(still_at.unwrap_or(Time::ZERO), scale);
-        write_png(&frame, &guide_png)?;
-        (guide_png, None)
-    } else {
-        let guide_mp4 = args.work_dir.join("guide.mp4");
-        write_guide_mp4_with_catalog(
-            args.project,
-            args.catalog,
-            Some(seq_id),
-            args.spec.pass,
-            (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-            PREVIEW_FPS,
-            args.frames,
-            &guide_mp4,
+        .map_err(|error| kerf_engine::EngineError::msg(error.to_string()))?;
+        write_png(
+            &compositor.frame(args.still_at.unwrap_or(Time::ZERO), scale),
+            &picture,
         )?;
-        (guide_mp4, Some(args.seconds))
+        Ok::<PathBuf, kerf_engine::EngineError>(picture)
     };
+    let guide_path = draw(args.project, args.spec.pass, "guide")?;
 
     if args
         .cancellation
@@ -383,9 +318,6 @@ pub fn prepare_preview_request(
                     },
                 )
                 .ok()?;
-                let scale = (f64::from(PREVIEW_WIDTH) / f64::from(args.seq.width.max(1)))
-                    .max(f64::from(PREVIEW_HEIGHT) / f64::from(args.seq.height.max(1)))
-                    .min(1.0);
                 let frame0 = comp.frame(Time::ZERO, scale);
                 write_png(&frame0, &png).ok()?;
                 Some(png.to_string_lossy().into_owned())
@@ -407,62 +339,28 @@ pub fn prepare_preview_request(
         }
     }
 
-    if !use_bundle {
-        let side: Vec<Pass> =
-            side_passes(args.spec.pass, args.model_reads, &guides, args.still).collect();
-        for aux_pass in side {
-            let guide_name = aux_pass.name();
-            if args
-                .cancellation
-                .is_some_and(CancellationToken::is_cancelled)
-            {
-                return Err(kerf_engine::EngineError::Cancelled);
-            }
-            if args.still {
-                let aux_png = args.work_dir.join(format!("guide_{guide_name}.png"));
-                if let Ok(comp) = Compositor::new(
-                    args.project,
-                    args.catalog,
-                    &ComposeOptions {
-                        sequence: Some(seq_id.to_owned()),
-                        pass: aux_pass,
-                        hard_edges: aux_pass == Pass::Ids,
-                        captions: false,
-                        ..ComposeOptions::default()
-                    },
-                ) {
-                    let scale = (f64::from(PREVIEW_WIDTH) / f64::from(args.seq.width.max(1)))
-                        .max(f64::from(PREVIEW_HEIGHT) / f64::from(args.seq.height.max(1)))
-                        .min(1.0);
-                    let fr = comp.frame(still_at.unwrap_or(Time::ZERO), scale);
-                    if write_png(&fr, &aux_png).is_ok() {
-                        guides.push((
-                            guide_name.to_owned(),
-                            aux_png.to_string_lossy().into_owned(),
-                        ));
-                    }
-                }
-            } else {
-                let aux_mp4 = args.work_dir.join(format!("guide_{guide_name}.mp4"));
-                if write_guide_mp4_with_catalog(
-                    args.project,
-                    args.catalog,
-                    Some(seq_id),
-                    aux_pass,
-                    (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                    PREVIEW_FPS,
-                    args.frames,
-                    &aux_mp4,
-                )
-                .is_ok()
-                {
-                    guides.push((
-                        guide_name.to_owned(),
-                        aux_mp4.to_string_lossy().into_owned(),
-                    ));
-                }
-            }
+    let side: Vec<Pass> =
+        side_passes(args.spec.pass, args.model_reads, &guides, args.still).collect();
+    for pass in side {
+        if args
+            .cancellation
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(kerf_engine::EngineError::Cancelled);
         }
+        let name = pass.name();
+        if let Ok(path) = draw(args.project, pass, &format!("guide_{name}")) {
+            guides.push((name.to_owned(), path.to_string_lossy().into_owned()));
+        }
+    }
+    // What is behind the meshes, for a model that keeps it.
+    if args.bg_preserve
+        && reads::has_guide(args.model_reads, reads::BG)
+        && !guides.iter().any(|(name, _)| name == reads::BG)
+        && let Some(behind) = without_foreground(args.project, args.seq)
+    {
+        let path = draw(&behind, Pass::Picture, "guide_bg")?;
+        guides.push((reads::BG.to_owned(), path.to_string_lossy().into_owned()));
     }
 
     // What a model is asked for speed, each only of one that says it takes it (`takes.more`):
@@ -484,19 +382,9 @@ pub fn prepare_preview_request(
             more.insert(name.to_owned(), value);
         }
     }
-    for (name, opt) in [
-        ("trust_mode", &args.spec.trust_mode),
-        ("trust_floor", &args.spec.trust_floor),
-        ("projected_weight", &args.spec.projected_weight),
-        (
-            "projected_trust_threshold",
-            &args.spec.projected_trust_threshold,
-        ),
-    ] {
-        if let Some(val) = opt
-            && args.model_more.iter().any(|said| said == name)
-        {
-            more.insert(name.to_owned(), val.clone());
+    for (name, value) in &args.spec.more {
+        if args.model_more.iter().any(|said| said == name) {
+            more.insert(name.clone(), value.clone());
         }
     }
     for (k, v) in args.extra_more {
@@ -517,7 +405,7 @@ pub fn prepare_preview_request(
         first,
         last: None,
         references,
-        seconds: req_seconds,
+        seconds: (!args.still).then_some(args.seconds),
         size: Some([PREVIEW_WIDTH, PREVIEW_HEIGHT]),
         seed: Some(args.seed_override.or(args.spec.seed).unwrap_or(7)),
         signals: Vec::new(),
@@ -541,8 +429,6 @@ pub fn prepare_preview_request(
     Ok(PreparedPreview {
         request,
         request_file,
-        bundle_report,
-        clean_plate_active,
     })
 }
 
@@ -590,25 +476,11 @@ mod tests {
     }
 
     #[test]
-    fn bundle_pass_list_uses_spec_pass_and_filters_by_model_reads() {
-        let reads = vec![
-            "guide_bundle".to_owned(),
-            "guide_depth".to_owned(),
-            "guide_motion".to_owned(),
-        ];
-        // Still mode excludes motion and omits depth when depth is already the primary pass.
-        let still_depth = bundle_pass_list(Pass::Depth, &reads, &[], true);
-        assert_eq!(still_depth, vec![("clay", Pass::Depth)]);
-
-        // Video mode includes depth and motion, omitting normals/ids not in `model_reads`.
-        let video_clay = bundle_pass_list(Pass::Clay, &reads, &[], false);
-        assert_eq!(
-            video_clay,
-            vec![
-                ("clay", Pass::Clay),
-                ("depth", Pass::Depth),
-                ("motion", Pass::Motion),
-            ]
-        );
+    fn side_passes_are_those_the_model_reads_beside_the_guide() {
+        let reads = ["guide_depth", "guide_motion"].map(str::to_owned);
+        let named =
+            |primary, still| -> Vec<Pass> { side_passes(primary, &reads, &[], still).collect() };
+        assert_eq!(named(Pass::Depth, true), [], "a still has no motion");
+        assert_eq!(named(Pass::Clay, false), [Pass::Depth, Pass::Motion]);
     }
 }

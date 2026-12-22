@@ -264,7 +264,7 @@ fn answers(
     (bodies, printed)
 }
 
-/// `produce` `export_kpb` with `kpb2.live` streams a sequence's frames through the person's
+/// `produce` `export_kpb2` with `kpb2.live` streams a sequence's frames through the person's
 /// Posterior v2 render model, as `kerf posterior stream` does, and writes the frames it made as
 /// a `.kpb2` file: only where the person lets an agent run previews on its own, never more frames than a
 /// preview makes, and with the key in no answer, and nothing written, where the server does
@@ -299,7 +299,7 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
     .unwrap();
     let settings = settings.to_str().unwrap().to_owned();
     let stream = |frames: &str| {
-        serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+        serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb2",
             "kpb2": {"out": "assets/live.kpb2", "frames": frames, "live": {"chunk": 4}}}})
     };
     let out = directory.join("assets/live.kpb2");
@@ -377,9 +377,9 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
             ("KERF_AGENT", one.to_str().unwrap()),
         ],
         &[
-            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb2",
                 "kpb2": {"out": "never/made/x.kpb2", "scale": 2.0, "live": {}}}}),
-            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb2",
                 "kpb2": {"out": "assets/once.kpb2", "frames": "0..2", "live": {"chunk": 1}}}}),
         ],
     );
@@ -400,7 +400,7 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
             ("KERF_AGENT_PERMISSIONS", "auto"),
         ],
         &[
-            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb2",
             "kpb2": {"out": "assets/none.kpb2", "frames": "0..2", "live": {}}}}),
         ],
     );

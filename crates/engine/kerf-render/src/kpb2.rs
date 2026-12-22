@@ -71,8 +71,10 @@ use serde_json::{json, Map, Value};
 use sha2::Digest;
 
 mod asked;
+mod footage;
 
 pub use asked::{parse_frames, parse_holdout, parse_policy, parse_target};
+pub use footage::{parse_footage, without_foreground, Cleaned, FootageAsk, Plate};
 
 /// What [`Packets`] draws and how it says it.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +93,8 @@ pub struct PacketOptions {
     pub accel: Accel,
     /// The paired references every frame names ([`Packets::paired_ref`]), in this order.
     pub refs: Vec<RefAsk>,
+    /// The footage every frame carries beside what the engine draws ([`Packets::ready`]).
+    pub footage: Option<FootageAsk>,
     /// Optional non-monotone observer-to-world [`kerf_model::TimeWarp`] applied to physics
     /// evaluation, `StreamC.clock.speed_ratio`, and $T(SE(3))$ pulled-back `VisibleEntity::velocity`.
     pub warp: Option<kerf_model::TimeWarp>,
@@ -172,6 +176,7 @@ impl Default for PacketOptions {
             metres_per_frame_height: None,
             accel: Accel::Settled,
             refs: Vec::new(),
+            footage: None,
             warp: None,
         }
     }
@@ -191,6 +196,7 @@ pub struct Packets {
     last: Option<(i64, String)>,
     /// The references asked for ([`PacketOptions::refs`]), which every frame names.
     refs: Vec<Reference>,
+    footage: Option<footage::Footage>,
 }
 
 /// A frame as the engine drew it: the scene's light ([`Compositor::scene_radiance`]), and what
@@ -284,7 +290,13 @@ impl Packets {
                 .filter(|clip| generator(clip) == Some("mesh"))
                 .map(|clip| clip.id.as_str()),
         );
+        let footage = options
+            .footage
+            .as_ref()
+            .map(|ask| footage::Footage::new(project, catalog, &sequence, ask))
+            .transpose()?;
         let mut packets = Self {
+            footage,
             compositor,
             sequence,
             inst,
@@ -462,6 +474,7 @@ impl Packets {
         for (name, light) in BESIDE.iter().zip(drawn.beside.iter().flatten()) {
             tensors.push(radiance(name, light, self.size()));
         }
+        tensors.extend(self.footage(&drawn.seen, &drawn.alpha));
         tensors.extend(self.geometry(&drawn.seen));
         FrameRequest {
             seq_id: frame.max(0) as u64,
@@ -482,18 +495,24 @@ impl Packets {
         } else {
             (self.compositor.scene_radiance(at, scale), None)
         };
-        let aovs = self.compositor.mesh_aovs(at, scale);
         Drawn {
-            seen: Seen {
-                frame,
-                at,
-                scene: self.compositor.scene_at(at, scale),
-                aovs: aovs.pixels,
-                clips: aovs.clips,
-            },
+            seen: self.see(frame),
             rgb: picture.rgb,
             beside,
             alpha: picture.alpha,
+        }
+    }
+
+    /// What frame `frame` sees.
+    fn see(&self, frame: i64) -> Seen {
+        let at = self.sequence.rate.time_of(frame);
+        let aovs = self.compositor.mesh_aovs(at, self.options.scale);
+        Seen {
+            frame,
+            at,
+            scene: self.compositor.scene_at(at, self.options.scale),
+            aovs: aovs.pixels,
+            clips: aovs.clips,
         }
     }
 
@@ -836,6 +855,9 @@ pub struct PackReport {
     pub observed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unobserved: Option<u64>,
+    /// Of a clean plate ([`Plate::Clean`]): what cleaning it came to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleaned: Option<Cleaned>,
     /// Of each `f16` tensor with any, how many of its numbers are infinite: a number above
     /// 65504, which a half cannot hold, written as infinity.
     pub f16_infinite: BTreeMap<String, u64>,
@@ -1000,6 +1022,7 @@ fn write_pack(
     let count = u32::try_from(range.end - range.start)
         .map_err(|_| "too many frames for one file".to_owned())?;
     let size = packets.size();
+    packets.ready(range.clone())?;
     let mut names: Vec<&str> = match options.holdout {
         Some(_) => PLAIN.iter().chain(HELD_OUT.iter()).copied().collect(),
         None => PLAIN.to_vec(),
@@ -1007,6 +1030,7 @@ fn write_pack(
     if options.holdout.is_none() && packets.compositor.has_indirect_light() {
         names.splice(1..1, BESIDE);
     }
+    packets.name_footage(&mut names);
     if options.target.is_some() {
         names.push("target_rgb");
     }
@@ -1174,6 +1198,9 @@ fn write_pack(
             "gauge": "rest_box_m is the least and greatest corner of the clip's mesh at rest, in the axes of canonical_xyz; clip_height_m the clip's height at its first frame, which sizes the mesh; both in metres of metres_per_frame_height. Places at rest of two references are one space only where all three agree",
         });
     }
+    if let Some(footage) = &packets.footage {
+        extra.insert("footage".to_owned(), footage.about());
+    }
     if let Some(quality) = options.target {
         extra.insert("target".to_owned(), asked::target_said(quality));
     }
@@ -1216,6 +1243,7 @@ fn write_pack(
         seconds: started.elapsed().as_secs_f64(),
         observed: held.as_ref().map(|_| observed),
         unobserved: held.as_ref().map(|_| unobserved),
+        cleaned: packets.footage.as_ref().and_then(|footage| footage.cleaned),
         f16_infinite,
     })
 }

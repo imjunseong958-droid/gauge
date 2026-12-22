@@ -96,12 +96,15 @@ pub fn prepare(
             ));
         }
     }
-    let packets = Packets::new(project, catalog, packet_options)?;
+    let mut packets = Packets::new(project, catalog, packet_options)?;
     let whole = packets.frames();
     let asked = match asked {
         Some(said) => asks(said, &whole, named)?,
         None => whole.clone().collect(),
     };
+    if let (Some(first), Some(last)) = (asked.iter().min(), asked.iter().max()) {
+        packets.ready(*first..*last + 1)?;
+    }
     let sequence = match packet_options.sequence.as_deref() {
         Some(id) => project.sequence(id),
         None => project.sequences.first(),

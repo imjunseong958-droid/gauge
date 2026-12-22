@@ -144,12 +144,21 @@ pub fn parse_target(said: &str, named: &str) -> Result<ReferenceQuality, String>
 }
 
 pub(super) fn refuse_both(options: &PackOptions) -> Result<(), String> {
-    match options.holdout.is_some() && options.target.is_some() {
-        true => Err(
+    let footage = options.packets.footage.is_some();
+    match (&options.holdout, &options.target) {
+        (Some(_), Some(_)) => Err(
             "a file held out across time has its target: what was held out. Ask for one or the other"
                 .to_owned(),
         ),
-        false => Ok(()),
+        (Some(_), None) if footage => Err(
+            "a file held out across time has its footage: what its anchors saw. Ask for one or the other"
+                .to_owned(),
+        ),
+        (None, Some(_)) if footage => Err(
+            "a target is the light of the meshes alone, which footage behind them is no part of: ask for one or the other"
+                .to_owned(),
+        ),
+        _ => Ok(()),
     }
 }
 

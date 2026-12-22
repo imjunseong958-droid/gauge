@@ -1,6 +1,6 @@
 //! `look` with `proxy`: 4D proxy-scene verification (`silhouette_iou`, `novel_coverage`),
 //! Bilevel continuous pose/scale fitting (`fit_proxy_video`), submodular multi-view reference
-//! frame selection (`select_refs`), and epistemic precision trust video generation (`guide_trust`).
+//! frame selection (`select_refs`), and epistemic precision trust video generation (`trustOut`).
 
 use super::tools::{AdjointFitInput, CompareInput, FitSceneInput, ProxyInput};
 use super::{program, program_position, resolve_project_source_path};

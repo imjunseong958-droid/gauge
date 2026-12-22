@@ -130,10 +130,6 @@ fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
             [render.out.as_path()],
             render.project.as_deref().into_iter().chain(requested),
         ),
-        Command::Bundle(bundle) => writes(
-            [bundle.out.as_path()],
-            bundle.project.as_deref().into_iter().chain(requested),
-        ),
         Command::Check { fix: true, .. } => {
             Refused("`--fix` writes the document directly; an agent proposes a change with `tx`")
         }

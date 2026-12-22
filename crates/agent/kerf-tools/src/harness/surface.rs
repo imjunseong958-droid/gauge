@@ -96,12 +96,11 @@ const PRODUCE: &[(&str, &str, &[&str], &[&str])] = &[
         &["handoff", "sequence", "proposal"],
         &["handoff"],
     ),
-    // `bundle` (a `.kpb`) or `kpb2` (a `.kpb2`), the one the op is refused without.
     (
-        "export_kpb",
+        "export_kpb2",
         "render",
-        &["bundle", "kpb2", "sequence", "proposal"],
-        &[],
+        &["kpb2", "sequence", "proposal"],
+        &["kpb2"],
     ),
     (
         "make",
@@ -263,7 +262,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 })
                 .collect();
             (
-                "Make a deliverable or a media: `op` `render` (draft/full video job, or the `review`/`master` file into `deliveries/`), `handoff`, `export_kpb` (G-buffer `.kpb` or `.kpb2`), `make` (run a media's generation steps), `preview`, `job`, `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
+                "Make a deliverable or a media: `op` `render` (draft/full video job, or the `review`/`master` file into `deliveries/`), `handoff`, `export_kpb2` (Posterior v2 packets), `make` (run a media's generation steps), `preview`, `job`, `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
                 ops_schema(&sources),
                 writes,
             )
@@ -746,7 +745,8 @@ impl KerfMcpRouter {
     /// `produce`: a deliverable or a making, by the tool that makes it.
     pub(crate) fn produce(&self, arguments: Value) -> Result<Value, McpError> {
         let (op, given) = op_of(strip_top_level_nulls(arguments))?;
-        let Some((_, tool, fields, _)) = PRODUCE.iter().find(|(name, ..)| *name == op) else {
+        let Some((_, tool, fields, required)) = PRODUCE.iter().find(|(name, ..)| *name == op)
+        else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
                 format!(
@@ -760,10 +760,10 @@ impl KerfMcpRouter {
             ));
         };
         only(&op, &given, fields)?;
-        if op == "export_kpb" && given.contains_key("bundle") == given.contains_key("kpb2") {
+        if let Some(absent) = required.iter().find(|name| !given.contains_key(**name)) {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`export_kpb` writes a `bundle` (`.kpb`) or a `kpb2` (`.kpb2`): one of them",
+                format!("`{op}` needs `{absent}`"),
             ));
         }
         let tool = match *tool {

@@ -1359,7 +1359,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
     let said: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(said["kerf"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(said["cli"], 2);
+    assert_eq!(said["cli"], 3);
     assert_eq!(said["ipc"], 1);
     assert_eq!(said["mcp"], "2024-11-05");
     assert_eq!(said["generation"], kerf_generate::api::REQUEST_VERSION);
@@ -3901,110 +3901,6 @@ fn kerf_picture_resizes_and_crops() {
         near(at(12, 16), red) && near(at(26, 16), blue),
         "the whole picture"
     );
-}
-
-#[test]
-fn kerf_bundle_writes_valid_kpb1_multi_pass_and_still() {
-    let dir = tempfile::tempdir().unwrap();
-    let doc = dir.path().join("project.kerf");
-    std::fs::write(
-        &doc,
-        concat!(
-            "kerf 1\n",
-            "project name=\"bundle_cli\"\n",
-            "sequence s1 rate=24 size=320x180 audio=48000\n",
-            "  track V1 video\n",
-            "    clip bg gen=solid@1 at=0f dur=24f\n",
-            "      set color=#223344\n",
-            "  track V2 video\n",
-            "    clip cube gen=mesh@1 at=0f dur=24f\n",
-            "      set kind=box width=0.5 height=0.5 length=0.5 x={0f:-0.2 23f:0.2} y=0 z=2.0 color=#dd5533\n",
-        ),
-    )
-    .unwrap();
-
-    // 1. Default passes (`clay,depth,normals,ids,motion`) + default `include_bg=true` -> includes `bg`.
-    let multi_out = dir.path().join("out/passes.kpb");
-    let (stdout, stderr, ok) = kerf_direct(&[
-        "bundle",
-        doc.to_str().unwrap(),
-        "--out",
-        multi_out.to_str().unwrap(),
-        "--size",
-        "160x96",
-        "--fps",
-        "16",
-        "--frames",
-        "4",
-    ]);
-    assert!(ok, "kerf bundle failed: stdout={stdout} stderr={stderr}");
-    let rep: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(rep["width"], 160);
-    assert_eq!(rep["height"], 96);
-    assert_eq!(rep["fps"], 16);
-    assert_eq!(rep["frames"], 4);
-    assert!(rep["bytes"].as_u64().unwrap() > 0);
-    let raw = std::fs::read(&multi_out).unwrap();
-    assert_eq!(&raw[..4], b"KPB1", "expected KPB1 magic header");
-    let decoded = kerf_engine::render::still::read_multipass_bundle(&multi_out).unwrap();
-    assert_eq!(
-        (decoded.width, decoded.height, decoded.frames, decoded.fps),
-        (160, 96, 4, 16)
-    );
-    let names: Vec<&str> = decoded.passes.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(
-        names,
-        vec!["clay", "depth", "normals", "ids", "motion", "bg"],
-        "unexpected default bundle passes: {names:?}"
-    );
-
-    // 2. `--include-bg=false` + explicit `--passes` + `--still --at 6f`.
-    let still_out = dir.path().join("still.kpb");
-    let (stdout, stderr, ok) = kerf_direct(&[
-        "bundle",
-        doc.to_str().unwrap(),
-        "--out",
-        still_out.to_str().unwrap(),
-        "--size",
-        "128x72",
-        "--still",
-        "--at",
-        "6f",
-        "--passes",
-        "clay,depth,ids",
-        "--include-bg=false",
-    ]);
-    assert!(
-        ok,
-        "kerf bundle --still failed: stdout={stdout} stderr={stderr}"
-    );
-    let decoded_still = kerf_engine::render::still::read_multipass_bundle(&still_out).unwrap();
-    assert_eq!(decoded_still.frames, 1);
-    let still_names: Vec<&str> = decoded_still
-        .passes
-        .iter()
-        .map(|p| p.name.as_str())
-        .collect();
-    assert_eq!(still_names, vec!["clay", "depth", "ids"]);
-
-    // 3. Explicit bare `--include-bg` flag before positional project arg parses cleanly.
-    let explicit_bg_out = dir.path().join("explicit_bg.kpb");
-    let (_, stderr, ok) = kerf_direct(&[
-        "bundle",
-        "--include-bg",
-        doc.to_str().unwrap(),
-        "--out",
-        explicit_bg_out.to_str().unwrap(),
-        "--size",
-        "128x72",
-        "--still",
-        "--passes",
-        "clay",
-    ]);
-    assert!(ok, "bare --include-bg failed: stderr={stderr}");
-    let decoded_bg = kerf_engine::render::still::read_multipass_bundle(&explicit_bg_out).unwrap();
-    let bg_names: Vec<&str> = decoded_bg.passes.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(bg_names, vec!["clay", "bg"]);
 }
 
 #[test]

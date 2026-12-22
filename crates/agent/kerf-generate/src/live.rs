@@ -14,10 +14,10 @@
 //! it would follow on from.
 //!
 //! Bytes that repeat are sent once as a slab and named after, by the break-even rule of
-//! [`SlabLedger`]; the ledger outlives the sessions of one drive, as the server's slabs do. A
-//! slab named by a frame that comes back not made, and every slab once a session is opened
-//! again, is no longer taken to be held: the server is asked for it before it is named again,
-//! and sent it where it lost it.
+//! [`SlabLedger`]; the ledger outlives the sessions of one drive, as the server's slabs do. Once
+//! the model says a frame is not made, or a session is opened again, no slab is taken to be
+//! held, whichever that frame named: a server that lost one may have lost them all. It is asked
+//! for each before it is named again, and sent it where it lost it.
 //!
 //! Where the policy holds the model to what is observed, Kerf looks for itself whether the pixels
 //! came back as they were sent. A frame that changed one is handed back as dropped, whatever the
@@ -28,15 +28,13 @@
 //! session is closed however the drive ends.
 
 use kerf_generate_api::kpb2::{
-    self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketData, PacketTensor,
-    TensorOut,
+    self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketTensor, TensorOut,
 };
 use kerf_generate_api::posterior::{Continuity, Dtype, PairedRef, SessionOpen, StreamC};
 use kerf_generate_api::session::{
     stream_clock, Delivery, OracleError, Outcome, Placement, PosteriorOracle, PosteriorSession,
     SlabLedger, StreamState,
 };
-use kerf_generate_api::Sha256;
 use kerf_model::{FrameAsk, Id, Project};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -272,9 +270,6 @@ pub fn drive(
         at += chunk.len();
         let mut frames = Vec::with_capacity(chunk.len());
         let mut stream_cs: HashMap<u64, StreamC> = HashMap::new();
-        // The slabs each frame names, doubted where the frame comes back not made: the server
-        // may hold them no more.
-        let mut named: HashMap<u64, Vec<Sha256>> = HashMap::new();
         let mut held_to: HashMap<u64, Observed> = HashMap::new();
         for ask in chunk {
             let mut request = draw(ask.frame);
@@ -297,19 +292,14 @@ pub fn drive(
             let sent = state.admit(&mut request, ask.frame);
             held_to.extend(observed.map(|observed| (sent.seq_id, observed)));
             stream_cs.insert(sent.seq_id, request.stream_c.clone());
-            let slabs = request
-                .tensors
-                .iter()
-                .filter_map(|tensor| match &tensor.data {
-                    PacketData::Slab(sha256) => Some(sha256.clone()),
-                    PacketData::Inline(_) => None,
-                });
-            named.insert(sent.seq_id, slabs.collect());
             frames.push(request);
         }
         let mut refused = None;
         let mut hand_on = |handed: Vec<Delivery>, frames: &mut Vec<LiveFrame>| {
             for mut delivery in handed {
+                if matches!(delivery.outcome, Outcome::Dropped(_)) {
+                    ledger.doubt_all();
+                }
                 let kept = match (&delivery.outcome, held_to.get(&delivery.sent.seq_id)) {
                     (Outcome::Made(answer), Some(observed)) => observed.kept_in(answer),
                     _ => None,
@@ -320,11 +310,6 @@ pub fn drive(
                 });
                 if let Some(stream_c) = stream_cs.get(&delivery.sent.seq_id) {
                     made(&delivery, stream_c);
-                }
-                if matches!(delivery.outcome, Outcome::Dropped(_)) {
-                    for sha256 in named.get(&delivery.sent.seq_id).into_iter().flatten() {
-                        ledger.doubt(sha256);
-                    }
                 }
                 frames.push(LiveFrame {
                     observed_pixels_kept: kept,

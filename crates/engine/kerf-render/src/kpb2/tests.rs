@@ -192,7 +192,7 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
     .expect("composes");
     let half = |value: f32| f16_from_f32(value);
     let mut covered = 0;
-    for k in 0..6 {
+    for (k, follows) in continuity.iter().map(|c| *c == Continuous).enumerate() {
         let at = Rate::FPS_24.time_of(k as i64);
         let aovs = compositor.mesh_aovs(at, 1.0);
         let light = compositor.scene_radiance(at, 1.0);
@@ -221,7 +221,7 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
                 assert_eq!(rest[at * 3..at * 3 + 3], place.map(f32::to_bits));
                 assert_eq!(normals[at * 3..at * 3 + 3], p.normal.map(half));
                 // The first frame and the cut follow no frame, though the cut has one before it.
-                match p.motion.filter(|_| continuity[k] == Continuous) {
+                match p.motion.filter(|_| follows) {
                     Some(moved) => assert_eq!(motion[at * 2..at * 2 + 2], moved.map(half)),
                     None => assert!(motion[at * 2..at * 2 + 2].iter().all(|v| is_nan_half(*v))),
                 }

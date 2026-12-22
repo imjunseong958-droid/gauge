@@ -790,19 +790,33 @@ where
             memory.level_states = vec![mv];
         }
 
-        let (mut g_pg, mut g_dm) = (0.0f64, 0.0f64);
+        let (mut g_pg, mut g_dm, mut pg_sq, mut dm_sq) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         for (g, (pg, dm_v)) in g_tilde0.iter().zip(p_g.iter().zip(&d_mom)) {
             for a in 0..d0 {
-                g_pg += f64::from(g[a]) * f64::from(pg[a]);
-                g_dm += f64::from(g[a]) * f64::from(dm_v[a]);
+                let gf = f64::from(g[a]);
+                let pgf = f64::from(pg[a]);
+                let dmf = f64::from(dm_v[a]);
+                g_pg += gf * pgf;
+                g_dm += gf * dmf;
+                pg_sq += pgf * pgf;
+                dm_sq += dmf * dmf;
             }
         }
-        let limit = f64::from(weights.cfg.momentum_max_ratio) * g_pg;
-        let scale = if g_dm > limit {
-            (limit / g_dm.max(1e-18)) as f32
+        let eta = f64::from(weights.cfg.momentum_max_ratio);
+        let limit_desc = eta * g_pg;
+        let scale_desc = if g_dm > limit_desc {
+            limit_desc / g_dm.max(1e-18)
         } else {
             1.0
         };
+        let limit_norm = eta * pg_sq.sqrt();
+        let dm_norm = dm_sq.sqrt();
+        let scale_norm = if dm_norm > limit_norm {
+            limit_norm / dm_norm.max(1e-18)
+        } else {
+            1.0
+        };
+        let scale = scale_desc.min(scale_norm) as f32;
         for (dt, dm_v) in d_total.iter_mut().zip(&d_mom) {
             for a in 0..d0 {
                 dt[a] += scale * dm_v[a];

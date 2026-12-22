@@ -2277,3 +2277,102 @@ fn track21_grade0_1dof_fast_path_and_unstructured_sss_above_4096() {
     assert!(pcg.accelerator_used);
     assert!(pcg.rel_res < 1e-4, "large SSS PCG failed: {:?}", pcg);
 }
+
+#[test]
+fn stage1_relative_norm_trust_guard_bounds_downhill_momentum() {
+    let cfg = GeodeConfig::nano();
+    let eta = f64::from(cfg.momentum_max_ratio);
+    let base = build_geode_capsule("geode.s1.base", cfg, false, 707).expect("base capsule");
+    let mut b_mom = ModelCapsule::builder("geode.s1.mom", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY)
+        .with_config(&cfg);
+    for spec in &base.manifest.tensors {
+        let mut vals = base.tensor_f32(&spec.name).expect("read f32");
+        if spec.name == "mom_head.bias" {
+            // Drive b1 = 0.95 * tanh(4.0) ~ 0.95 so d_mom aligns strongly with previous downhill step s1.
+            vals[0] = 4.0;
+        }
+        b_mom = b_mom.add_tensor_f32(&spec.name, spec.shape.clone(), &vals);
+    }
+    let rt_spd = GeodeRuntime::from_capsule(Arc::new(base)).expect("rt_spd");
+    let rt_mom = GeodeRuntime::from_capsule(Arc::new(b_mom.build().expect("cap"))).expect("rt_mom");
+
+    let n = 10usize;
+    let q: Vec<f32> = (0..n).flat_map(|i| [i as f32 * 0.2, 0.0, 0.0]).collect();
+    let qt = q.clone();
+    let inv_mass: Vec<f32> = (0..n)
+        .flat_map(|i| if i == 0 { [0.0; 3] } else { [1.0; 3] })
+        .collect();
+    let grad: Vec<f32> = (0..n * 3)
+        .map(|i| if i < 3 { 0.0 } else { ((i as f32) * 0.5).sin() })
+        .collect();
+    // Uniform isotropic diagonal stiffness ensures physical and whitened L2 norms are strictly proportional.
+    let diag_h = vec![200.0f32; n * 3];
+
+    let prob0 = MeshStepProblem {
+        q: &q,
+        q_tilde: &qt,
+        inv_mass: &inv_mass,
+        grad: &grad,
+        dt: 1.0 / 60.0,
+        iteration: 1,
+        topology: None,
+        grad_history: &[],
+        delta_history: &[],
+        proposed_delta_history: &[],
+        diag_hessian: Some(&diag_h),
+        node_kind: None,
+    };
+    let mut mem_spd = VariationalStepMemory::default();
+    let mut dq_spd = vec![0.0f32; n * 3];
+    rt_spd
+        .propose_mesh_delta(&prob0, &mut mem_spd, &mut dq_spd)
+        .expect("Some")
+        .expect("Ok");
+
+    // Supply a 100x larger downhill previous step s1 (g^T d_mom < 0 so uphill-only guard would NOT fire!).
+    let huge_s1: Vec<f32> = dq_spd.iter().map(|&v| v * 100.0).collect();
+    let delta_hist = [huge_s1.as_slice()];
+    let grad_hist = [grad.as_slice()];
+    let prob_huge = MeshStepProblem {
+        grad_history: &grad_hist,
+        delta_history: &delta_hist,
+        ..prob0
+    };
+    let mut mem_mom = VariationalStepMemory::default();
+    let mut dq_mom = vec![0.0f32; n * 3];
+    rt_mom
+        .propose_mesh_delta(&prob_huge, &mut mem_mom, &mut dq_mom)
+        .expect("Some")
+        .expect("Ok");
+
+    let spd_norm = dq_spd
+        .iter()
+        .map(|&v| f64::from(v) * f64::from(v))
+        .sum::<f64>()
+        .sqrt();
+    let diff_norm = dq_mom
+        .iter()
+        .zip(&dq_spd)
+        .map(|(&a, &b)| {
+            let d = f64::from(a) - f64::from(b);
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt();
+    let g_dot_dq: f64 = grad
+        .iter()
+        .zip(&dq_mom)
+        .map(|(&g, &d)| f64::from(g) * f64::from(d))
+        .sum();
+    assert!(
+        diff_norm > 0.1 * spd_norm,
+        "momentum head should be active on downhill s1 (diff={diff_norm:.3e}, spd={spd_norm:.3e})"
+    );
+    assert!(
+        diff_norm <= (eta + 1e-4) * spd_norm,
+        "Stage-1 relative-norm guard violated: ||d_mom||={diff_norm:.6e} > {eta} * ||p_g||={:.6e}",
+        eta * spd_norm
+    );
+    assert!(g_dot_dq < 0.0, "step must stay strictly descending");
+}
+

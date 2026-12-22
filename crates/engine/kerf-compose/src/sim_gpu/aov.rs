@@ -35,7 +35,7 @@ impl kerf_sim::accel::VolumetricLightSolver for LightOnGpu<'_> {
     ) -> Option<kerf_sim::accel::VolumetricLightSolution> {
         let n = problem.sigma.len();
         let single = |v: [f64; 3]| v.map(|x| x as f32);
-        let mut cells = Vec::with_capacity(8 * n);
+        let mut cells = Vec::with_capacity(16 * n);
         for id in 0..n {
             cells.push(problem.sigma[id] as f32);
             cells.push(
@@ -44,6 +44,11 @@ impl kerf_sim::accel::VolumetricLightSolver for LightOnGpu<'_> {
                     .map_or(0.0, |beta| beta[id].clamp(0.0, 2.0)),
             );
             cells.extend(problem.faces.map_or([1.0; 6], |faces| faces[id]));
+            let (between, all) = problem
+                .seep
+                .map_or(([0.0; 6], 0.0), |seep| (seep.between[id], seep.all[id]));
+            cells.extend(between.map(|share| share as f32));
+            cells.extend([all as f32, 0.0]);
         }
         let source: Vec<f32> = (0..3)
             .flat_map(|c| problem.source.iter().map(move |cell| cell[c] as f32))
@@ -67,6 +72,7 @@ impl kerf_sim::accel::VolumetricLightSolver for LightOnGpu<'_> {
             cells: &cells,
             clumped: problem.clumping.is_some(),
             walled: problem.faces.is_some(),
+            seeping: problem.seep.is_some(),
             source: &source,
             diffusion: &diffusion,
             directions: &directions,
@@ -812,13 +818,16 @@ mod tests {
                 key: &|p| if p[0] < 0.5 { 1.0 } else { 0.3 },
             },
         );
-        for (clumped, walled, fix) in [
-            (false, false, true),
-            (false, false, false),
-            (true, false, true),
-            (false, true, true),
-            (true, true, true),
+        for (clumped, walled, fix, deep) in [
+            (false, false, true, 1.0),
+            (false, false, false, 1.0),
+            (true, false, true, 1.0),
+            (false, true, true, 1.0),
+            (true, true, true, 1.0),
+            (false, false, true, 30.0),
+            (true, true, true, 30.0),
         ] {
+            let sigma: Vec<f64> = sigma.iter().map(|sigma| deep * sigma).collect();
             let input = VolumetricGridInput {
                 dims,
                 origin: [0.0; 3],
@@ -850,7 +859,7 @@ mod tests {
                 .zip(on_gpu.fluence_rgb.iter().flatten())
                 .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
             eprintln!(
-                "clumped {clumped} walled {walled} fix {fix}: cpu {} {:.1e} gpu {} {:.1e} worst {worst:.2e} of {peak}",
+                "clumped {clumped} walled {walled} fix {fix} deep {deep}: cpu {} {:.1e} gpu {} {:.1e} worst {worst:.2e} of {peak}",
                 on_cpu.sweeps, on_cpu.rel_res, on_gpu.sweeps, on_gpu.rel_res
             );
             assert!(worst < 1e-3 * peak, "{worst} of {peak}");

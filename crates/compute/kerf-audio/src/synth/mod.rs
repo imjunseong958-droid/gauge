@@ -15,7 +15,9 @@
 //!    bridge coupling, mean-tension `SavPlate`, and acoustic wooden body radiation filters.
 //! 4. **Continuous-Excitation Acoustic Voices** ([`continuous`]): Port-Hamiltonian single-reed
 //!    woodwind/horn bore and Friedlander stick-slip bowed string driven by smooth gesture curves.
-//! 5. **Analog Aliveness & Expressive `Score`** ([`poly`]): Gillespie OU thermal drift, seeded
+//! 5. **Drums and Cymbals** ([`percussion`]): two heads and the air between them, or a free plate,
+//!    with the stick, snare wires and deep strokes' added tension as passive contact energies.
+//! 6. **Analog Aliveness & Expressive `Score`** ([`poly`]): Gillespie OU thermal drift, seeded
 //!    per-voice component spread, residual-charge RC envelopes, polyphonic power-rail sag, and
 //!    sample-accurate continuous gesture scores on Kerf's [`TempoMap`] + `Flicks` clock.
 
@@ -23,6 +25,7 @@ mod circuit;
 mod continuous;
 mod dsp;
 mod modal;
+mod percussion;
 mod poly;
 mod score;
 
@@ -35,6 +38,7 @@ pub use dsp::{
 pub use modal::{
     BodyProfile, BodyResonator, SavPlate, SavStiffString, StiffStringConfig, UnisonStringVoice,
 };
+pub use percussion::{DrumHead, PercussionBody, PercussionPiece, Rattle, Stroke};
 pub use poly::{compile_score_events, render_patch_score, ScheduledScoreEvent, SoundPhysicsSynth};
 pub use score::{
     note_hz, AnalogAliveness, AnalogVoiceSpec, BusFxSpec, GestureCurve, Score, ScoreNote,
@@ -367,6 +371,40 @@ pub mod recipes {
         }
     }
 
+    /// Acoustic drum kit on the General MIDI keys: 36 kick, 38 snare, 41/45/48 toms, 42 closed and
+    /// 46 open hi-hat, 51 ride, 53 ride near the bell. Any other key plays the nearest of them.
+    pub fn acoustic_drum_kit(seed: u64) -> SynthPatch {
+        SynthPatch {
+            name: "acoustic_drum_kit".to_owned(),
+            polyphony: 1,
+            seed,
+            engine: VoiceEngineSpec::Percussion {
+                pieces: vec![
+                    PercussionPiece::kick(),
+                    PercussionPiece::snare(),
+                    PercussionPiece::hi_hat(),
+                    PercussionPiece::ride(),
+                    PercussionPiece::tom(41.0, 16.0, 72.0, 0.45),
+                    PercussionPiece::tom(45.0, 12.0, 105.0, 0.1),
+                    PercussionPiece::tom(48.0, 10.0, 140.0, -0.2),
+                ],
+            },
+            aliveness: AnalogAliveness {
+                component_spread: 0.015,
+                thermal_drift: 0.0,
+                rail_sag: 0.0,
+                stereo_spread: 0.6,
+            },
+            bus_fx: BusFxSpec {
+                chorus: None,
+                tape: None,
+                hall_reverb: Some([0.7, 0.55, 6.0, 0.05, 0.12]),
+                bus_hp_hz: 28.0,
+                output_gain: 1.0,
+            },
+        }
+    }
+
     /// Canonical names of all built-in open-source Sound Physics recipes.
     pub const RECIPE_NAMES: &[&str] = &[
         "vintage_analog_pad",
@@ -378,6 +416,7 @@ pub mod recipes {
         "sav_acoustic_guitar",
         "phs_reed_horn",
         "phs_bowed_cello",
+        "acoustic_drum_kit",
     ];
 
     /// Resolve a built-in Sound Physics recipe by name (case-insensitive, supports short aliases).
@@ -392,6 +431,7 @@ pub mod recipes {
             "sav_acoustic_guitar" | "acoustic_guitar" | "guitar" => Some(sav_acoustic_guitar(seed)),
             "phs_reed_horn" | "reed_horn" | "horn" => Some(phs_reed_horn(seed)),
             "phs_bowed_cello" | "bowed_cello" | "cello" => Some(phs_bowed_cello(seed)),
+            "acoustic_drum_kit" | "drum_kit" | "drums" => Some(acoustic_drum_kit(seed)),
             _ => None,
         }
     }

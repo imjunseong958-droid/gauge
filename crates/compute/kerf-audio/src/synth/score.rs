@@ -10,6 +10,7 @@ use super::circuit::AnalogFilterKind;
 use super::continuous::{BowedStringConfig, ReedBoreConfig};
 use super::dsp::{OscWaveform, ShaperKind};
 use super::modal::{BodyProfile, StiffStringConfig};
+use super::percussion::PercussionPiece;
 
 /// A tempo marker beginning at musical beat `beat` (quarter notes from clip start).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,6 +259,10 @@ pub enum VoiceEngineSpec {
     },
     ReedBore(ReedBoreConfig),
     BowedString(BowedStringConfig),
+    /// A kit whose notes pick the stroke with the nearest key.
+    Percussion {
+        pieces: Vec<PercussionPiece>,
+    },
 }
 
 /// Complete declarative, JSON-serializable, zero-external-plugin sound physics instrument patch.

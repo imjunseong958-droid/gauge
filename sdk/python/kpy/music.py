@@ -442,6 +442,7 @@ RECIPE_NAMES: tuple[str, ...] = (
     "sav_acoustic_guitar",
     "phs_reed_horn",
     "phs_bowed_cello",
+    "acoustic_drum_kit",
 )
 
 

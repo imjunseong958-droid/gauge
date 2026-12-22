@@ -13,6 +13,7 @@ use super::dsp::{
     ShaperKind,
 };
 use super::modal::{BodyResonator, UnisonStringVoice};
+use super::percussion::PercussionKit;
 use super::score::{
     AnalogAliveness, AnalogVoiceSpec, GestureCurve, Score, ScoreNote, SynthPatch, TempoMap,
     VoiceEngineSpec,
@@ -314,6 +315,7 @@ pub struct SoundPhysicsSynth {
     string_body_r: Option<BodyResonator>,
     reed_voice: Option<ReedBoreVoice>,
     bowed_voice: Option<BowedStringVoice>,
+    kit: Option<PercussionKit>,
     /// Shared polyphonic analog power-rail current tracker.
     rail_current: f64,
     chorus: Option<BbdChorus>,
@@ -338,6 +340,7 @@ impl SoundPhysicsSynth {
         let mut string_body_r = None;
         let mut reed_voice = None;
         let mut bowed_voice = None;
+        let mut kit = None;
 
         match &patch.engine {
             VoiceEngineSpec::Analog(spec) => {
@@ -361,6 +364,10 @@ impl SoundPhysicsSynth {
             }
             VoiceEngineSpec::BowedString(cfg) => {
                 bowed_voice = Some(BowedStringVoice::new(220.0, *cfg, sample_rate, patch.seed));
+            }
+            VoiceEngineSpec::Percussion { pieces } => {
+                let spread = patch.aliveness.component_spread;
+                kit = Some(PercussionKit::new(pieces, spread, sample_rate, patch.seed));
             }
         }
 
@@ -391,6 +398,7 @@ impl SoundPhysicsSynth {
             string_body_r,
             reed_voice,
             bowed_voice,
+            kit,
             rail_current: 0.0,
             chorus,
             tape,
@@ -453,6 +461,11 @@ impl SoundPhysicsSynth {
             VoiceEngineSpec::ReedBore(_) | VoiceEngineSpec::BowedString(_) => {
                 self.mono_active = Some((note_id, note.clone(), 0.0, dur_sec.max(0.02)));
             }
+            VoiceEngineSpec::Percussion { .. } => {
+                if let Some(kit) = &mut self.kit {
+                    kit.strike(note_id, note);
+                }
+            }
         }
     }
 
@@ -482,6 +495,8 @@ impl SoundPhysicsSynth {
                     self.mono_active = None;
                 }
             }
+            // A struck body rings on after the stick has left.
+            VoiceEngineSpec::Percussion { .. } => {}
         }
     }
 
@@ -622,6 +637,11 @@ impl SoundPhysicsSynth {
                         let y = bowed.step(freq, bvel, bforce);
                         l = y;
                         r = y;
+                    }
+                }
+                VoiceEngineSpec::Percussion { .. } => {
+                    if let Some(kit) = &mut self.kit {
+                        (l, r) = kit.step();
                     }
                 }
             }

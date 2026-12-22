@@ -580,7 +580,7 @@ mod tests {
         // 1. List open-source Sound Physics recipes.
         let listed = run_studio_request(&AudioStudioRequest::ListRecipes { seed: 42 }, &dir)
             .expect("list_recipes succeeds");
-        assert_eq!(listed["count"], 9);
+        assert_eq!(listed["count"], 10);
 
         // 2. Render pure-code synth + 3D concert hall spatialization.
         let mut score = Score::new(112.0);

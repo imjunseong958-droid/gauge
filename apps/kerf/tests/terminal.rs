@@ -826,13 +826,18 @@ fn a_document_is_streamed_live_through_a_render_model() {
         assert_eq!(fresh[k], starts, "frame {k}: {shown}");
     }
     assert_eq!(sent[6], "seek");
-    // Each tensor of each shot sent once in its first frame, once as a slab, and named after.
+    // The bytes of each tensor sent once in a frame, once as a slab, and named after. Each shot
+    // has its own, but for the motion and what is new of a frame that none came before, which
+    // both have the same of, and of one that follows another, where they may.
     let slabs = &streamed["slabs"];
-    let tensors = slabs["inline"].as_u64().unwrap() / 2;
-    assert!(tensors > 0, "{shown}");
-    assert_eq!(slabs["sent"].as_u64(), Some(2 * tensors), "{shown}");
+    let [inline, slabbed, named] =
+        ["inline", "sent", "named"].map(|how| slabs[how].as_u64().unwrap());
+    let tensors = (inline + slabbed + named) / 12;
+    assert_eq!(inline + slabbed + named, 12 * tensors, "{shown}");
+    assert!(tensors > 2, "{shown}");
+    assert!((2 * tensors..=2 * tensors + 2).contains(&inline), "{shown}");
+    assert_eq!(slabbed, inline, "{shown}");
     assert_eq!(slabs["held_already"], 0, "{shown}");
-    assert_eq!(slabs["named"].as_u64(), Some(12 * tensors - 4 * tensors));
     assert_eq!(streamed["closed_frames"], 12);
 
     let inspected = Command::new(env!("CARGO_BIN_EXE_kerf"))

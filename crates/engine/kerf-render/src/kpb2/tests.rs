@@ -814,6 +814,41 @@ fn the_frame_before_moved_by_its_motion_is_the_frame_but_where_uncovered() {
     assert!((200..1000).contains(&uncovered), "{uncovered}");
 }
 
+/// A room seen from within reaches past the camera, where its triangles are far larger than the
+/// canvas: what an `f32` cannot hold of them is not motion, or a model's memory of a scene that
+/// stands still creeps and blurs.
+#[test]
+fn what_stands_still_has_no_motion_and_nothing_new() {
+    let project = kerf_lang::parse_document(
+        concat!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=2f role=shell\n",
+            "      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa\n",
+            "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=2f\n",
+            "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
+            "  track V3 video\n    clip cam gen=camera@1 at=0f dur=2f\n",
+            "      set x=0.05 pan=8 tilt=-4 fov=50\n",
+        ),
+        Catalog::builtin(),
+    )
+    .expect("a document")
+    .project;
+    let (bytes, _) = packed(
+        &project,
+        &PackOptions {
+            frames: Some(0..2),
+            ..options(None)
+        },
+    );
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let most = |name: &str| {
+        let values = halves(slice(&file, name, 1)).into_iter().map(f32_from_f16);
+        values.fold(0.0f32, |most, value| most.max(value.abs()))
+    };
+    let (motion, new) = (most("motion_bwd"), most("disocclusion"));
+    assert!(motion < 1e-3 && new < 1e-3, "{motion} pixels, {new}");
+}
+
 #[test]
 fn a_held_out_frame_observes_nothing_of_itself() {
     let holdout = HoldoutOptions {

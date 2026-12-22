@@ -734,10 +734,17 @@ pub fn surface_aovs(
                 let later = mix(t, 24, b);
                 if later[2] > next.near {
                     let by = next.focal / later[2];
-                    moved = [
-                        next.center[0] + later[0] * by - sx,
-                        next.center[1] + later[1] * by - sy,
-                    ];
+                    // Where the same weights put it on this canvas, not the subsample: what they
+                    // are off by, on a triangle that comes near the camera, is not motion.
+                    let corners: [f32; 9] = std::array::from_fn(|at| {
+                        let (corner, k) = (at / 3 * 3, at % 3);
+                        let from = camera.center.get(k).map(|c| t[at] * 0.5 - c);
+                        from.unwrap_or(1.0) / t[corner + 2]
+                    });
+                    let here = mix(&corners, 0, b);
+                    moved = [0, 1].map(|k| {
+                        (next.center[k] - camera.center[k]) + (later[k] * by - here[k] / here[2])
+                    });
                     flags |= 1 << 8;
                 }
             }

@@ -854,17 +854,18 @@ fn a_frame_dropped_comes_back_in_its_place_and_breaks_the_chain() {
     assert_eq!(report.frames[8].sent, Seek);
 }
 
-/// A room and a box, lit, seen by a camera that does not move: every frame the same.
+/// A room and a box, lit, seen by a camera that does not move: every frame the same, but that
+/// one no frame came before says so in its motion and what is new.
 fn still_scene() -> kerf_model::Project {
     let text = concat!(
         "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
-        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=12f role=shell\n",
         "      set kind=box width=4 length=5 height=2.5 z=0.5 color=#8899aa\n",
-        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
+        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=12f\n",
         "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
-        "  track V3 video\n    clip key gen=light@1 at=0f dur=8f\n",
+        "  track V3 video\n    clip key gen=light@1 at=0f dur=12f\n",
         "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
-        "  track V4 video\n    clip cam gen=camera@1 at=0f dur=8f\n      set fov=50\n",
+        "  track V4 video\n    clip cam gen=camera@1 at=0f dur=12f\n      set fov=50\n",
     );
     kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -883,7 +884,7 @@ fn a_server_that_loses_its_slabs_is_sent_them_again() {
         lose: Some(2),
         ..InProcess::new(|_| Fate::Made, &[])
     };
-    let asks: Vec<Ask> = (0..8).chain(0..4).map(Ask::play).collect();
+    let asks: Vec<Ask> = (0..12).map(Ask::play).collect();
     let options = LiveOptions {
         chunk: Some(4),
         round_trip_bytes: 0,
@@ -903,9 +904,10 @@ fn a_server_that_loses_its_slabs_is_sent_them_again() {
     let wire = model.wire.lock().unwrap();
     let tensors = wire.frames[0].3.len();
     assert!(tensors > 0);
-    // Every slab sent once before the loss, and once after it.
-    assert_eq!(wire.puts, 2 * tensors);
-    assert_eq!(report.slabs.sent, 2 * tensors as u64);
+    // Every slab sent once before the loss, and once after it, but the first frame's own motion
+    // and what it calls new: nothing names those again.
+    assert_eq!(wire.puts, 2 * tensors + 2);
+    assert_eq!(report.slabs.sent, 2 * tensors as u64 + 2);
     assert_eq!(report.sessions, 1);
 }
 

@@ -788,6 +788,62 @@ sequence main rate=24 size=320x180 audio=48000
         }
     }
 
+    /// Six slabs around an 8 x 5 x 10 m room: a mic in it hears the cascade beside the specular
+    /// reflections, and the room's own decay for as long as the walls let it ring.
+    #[test]
+    fn a_world_mic_in_a_built_room_hears_its_cascade_and_its_decay() {
+        let slabs = [
+            ("floor", [0.0, 2.6, 0.0], [8.4, 0.2, 10.4]),
+            ("roof", [0.0, -2.6, 0.0], [8.4, 0.2, 10.4]),
+            ("left", [-4.1, 0.0, 0.0], [0.2, 5.4, 10.4]),
+            ("right", [4.1, 0.0, 0.0], [0.2, 5.4, 10.4]),
+            ("back", [0.0, 0.0, -5.1], [8.4, 5.4, 0.2]),
+            ("front", [0.0, 0.0, 5.1], [8.4, 5.4, 0.2]),
+        ];
+        let mut src = "kerf 1\n\nsequence main rate=24 size=180x180 audio=48000\n".to_owned();
+        for (i, (name, at, size)) in slabs.iter().enumerate() {
+            src += &format!(
+                "  track v{i} video\n    clip {name} gen=mesh@1 at=0s dur=1s\n      set kind=box\n      \
+                 set physics=static\n      set x={}\n      set y={}\n      set z={}\n      \
+                 set width={}\n      set height={}\n      set length={}\n",
+                at[0], at[1], at[2], size[0], size[1], size[2]
+            );
+        }
+        let project = kerf_lang::parse_document(&src, Catalog::builtin())
+            .expect("parse")
+            .project;
+        let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+            .expect("compile");
+        let provider = ws
+            .pictures()
+            .expect("pictures")
+            .build_acoustic_provider(None)
+            .0
+            .expect("a scene with walls");
+        let emitter = kerf_geom::acoustics::AcousticEmitter::new("s", [1.0, 0.2, -2.5], [0.0; 3]);
+        let listener = kerf_geom::acoustics::AcousticListener::new(
+            kerf_geom::lie::Se3::from_translation([-1.0, 0.0, 2.0]),
+            [0.0; 3],
+        );
+        let heard = provider("main", "", Time::ZERO, &emitter, &listener);
+        let again = provider("main", "", Time::ZERO, &emitter, &listener);
+        assert_eq!(heard, again);
+        assert!(
+            heard.early_reflections.len() > 24,
+            "{} reflections, the cascade's among them",
+            heard.early_reflections.len()
+        );
+        // Eyring's time for the room between the slabs, their concrete keeping 0.945 of the
+        // mid-band energy: 0.161 V / (-S ln 0.945).
+        let eyring = 0.161 * 400.0 / (340.0 * -(0.945f64.ln()));
+        let got = heard.late_reverb.rt60_sec;
+        assert!(
+            (got / eyring - 1.0).abs() < 0.35,
+            "{got:.2} s against {eyring:.2} s: {:?}",
+            heard.late_reverb
+        );
+    }
+
     #[test]
     fn three_layer_audio_world_mic_bvh_occlusion_bypass_and_time_warp() {
         use kerf_model::{TimeWarp, WarpInterp, WarpKnot};

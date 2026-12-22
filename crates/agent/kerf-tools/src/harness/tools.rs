@@ -1187,27 +1187,9 @@ pub(crate) struct PreviewInput {
     /// Per-clip/region edit lambda overrides string passed to the generator.
     #[serde(rename = "regionLambdas")]
     pub(crate) region_lambdas: Option<String>,
-    /// Comma-separated diffusion step indices to checkpoint.
-    #[serde(rename = "checkpointSteps")]
-    pub(crate) checkpoint_steps: Option<String>,
-    /// Branch identifier to fork from a checkpointed denoising trajectory.
-    #[serde(rename = "forkBranch")]
-    pub(crate) fork_branch: Option<String>,
-    /// Denoising step index at which to re-enter a forked branch.
-    #[serde(rename = "reentryStep")]
-    pub(crate) reentry_step: Option<u32>,
     /// Run code/latent-only dry pass without full pixel decode when supported.
     #[serde(rename = "codeOnly")]
     pub(crate) code_only: Option<bool>,
-    /// Named episodic visual memory bank identifier (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
-    #[serde(rename = "memoryBank")]
-    pub(crate) memory_bank: Option<String>,
-    /// Write this preview's latent features into `memoryBank`.
-    #[serde(rename = "memoryWrite")]
-    pub(crate) memory_write: Option<bool>,
-    /// Memory conditioning strength in `0.0..=1.0`.
-    #[serde(rename = "memoryStrength")]
-    pub(crate) memory_strength: Option<f64>,
     /// Optional project-relative `.png` (still) or `.mp4` (clip) path to save the preview.
     pub(crate) out: Option<String>,
 }

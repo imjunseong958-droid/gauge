@@ -195,7 +195,13 @@ fn does_nothing(sequence: &Sequence, findings: &mut Vec<Finding>) {
                 if !casts && params.get("shadow").is_some() {
                     says(format!("`shadow` does nothing on a {kind} light"));
                 }
-                if !casts && params.get("size").is_some() {
+                if kind == "bounce" && params.get("color").is_some() {
+                    says(
+                        "`color` does nothing on a bounce light, which sends on the others'"
+                            .to_owned(),
+                    );
+                }
+                if !casts && kind != "bounce" && params.get("size").is_some() {
                     says(format!("`size` does nothing on a {kind} light"));
                 }
                 if casts && params.get("size").is_some() && !ever_above_zero(params.get("shadow")) {

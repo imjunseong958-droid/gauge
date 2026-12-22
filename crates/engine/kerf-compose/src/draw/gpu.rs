@@ -1062,6 +1062,13 @@ impl Drawing {
         if scene.has_aperture() && !gpu.fits(w + kerf_gpu::focus::SUMS_WIDER, h) {
             return false;
         }
+        // Light by way of other surfaces is solved for and read by the CPU.
+        let under_surface = |shown: &Shown| {
+            shown.shows(at) && three_d::mesh::indirect::subsurface(&shown.plan, at).is_some()
+        };
+        if scene.indirect.amount > 0.0 || tracks().any(|t| t.shown.iter().any(under_surface)) {
+            return false;
+        }
         scene.environments().iter().all(|wanted| {
             plan.tracks
                 .iter()

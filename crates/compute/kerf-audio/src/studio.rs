@@ -9,6 +9,7 @@ use crate::daw::{
 };
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
 use crate::sfx::{read_wav_pcm16_stereo_48k, synthesize_sfx, SfxEvent};
+use crate::spatial::solve_room_transfer;
 use crate::synth::{
     note_hz, recipes, render_patch_score, spatialize_in_room, Score, ScoreNote, SynthPatch,
 };
@@ -250,8 +251,8 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             if !mesh.materials.is_empty() {
                 scene.tri_materials = Some(&mesh.materials);
             }
-            let transfer = kerf_geom::acoustics::solve_acoustic_transfer(&scene, emitter, listener);
-            let wet = spatialize_in_room(&dry, &scene, emitter.clone(), *listener);
+            let transfer = solve_room_transfer(&scene, emitter, listener);
+            let wet = spatialize_in_room(&dry, &transfer);
             let out_path = resolve_path(base_dir, out);
             write_wav_file(&out_path, &wet)?;
             let fp = extract_fingerprint(&wet);
@@ -294,7 +295,8 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 if !mesh.materials.is_empty() {
                     scene.tri_materials = Some(&mesh.materials);
                 }
-                pcm = spatialize_in_room(&pcm, &scene, room.emitter.clone(), room.listener);
+                let transfer = solve_room_transfer(&scene, &room.emitter, &room.listener);
+                pcm = spatialize_in_room(&pcm, &transfer);
             }
             let out_path = resolve_path(base_dir, out);
             write_wav_file(&out_path, &pcm)?;

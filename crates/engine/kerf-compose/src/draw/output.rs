@@ -39,7 +39,7 @@ struct AsyncSlotMeta {
 
 /// A frame being drawn, which the drawings that share their work are told the drawing is done
 /// with once it is, whichever way it was drawn ([`Drawing::done_with`]).
-struct DoneWith<'a>(&'a Drawing, Time);
+pub(super) struct DoneWith<'a>(pub(super) &'a Drawing, pub(super) Time);
 
 impl Drop for DoneWith<'_> {
     fn drop(&mut self) {
@@ -97,30 +97,6 @@ impl Drawing {
             &frame,
         );
         frame
-    }
-
-    /// See [`Compositor::scene_radiance`](crate::Compositor::scene_radiance).
-    pub fn scene_radiance(&self, at: Time, scale: f64) -> crate::LinearFrame {
-        let _done = DoneWith(self, at);
-        let image = self.scene_radiance_image(at, scale.clamp(1.0 / 16.0, 1.0));
-        let linear = match image.encoding {
-            kerf_draw::ColorEncoding::SrgbEncoded => image.to_linear(),
-            _ => image,
-        };
-        let pixels = linear.px.as_chunks::<4>().0;
-        let rgb = pixels
-            .iter()
-            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-            .collect();
-        let alpha = pixels.iter().map(|pixel| pixel[3]).collect();
-        let (width, height) = (linear.w as u32, linear.h as u32);
-        spare::keep(linear);
-        crate::LinearFrame {
-            width,
-            height,
-            rgb,
-            alpha,
-        }
     }
 
     /// See [`Compositor::flush_frames`](crate::Compositor::flush_frames).

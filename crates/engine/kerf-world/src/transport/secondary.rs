@@ -2,9 +2,8 @@
 //! Screened-Poisson Subsurface Scattering (SSS) helpers for [`super::render_scene_transport_aovs`].
 
 use super::{
-    add3, dot3, env_brdf_approx, eval_shadow_visibility, eval_sky_env, ground_albedo_at, mul3,
-    normalize_or, shade_direct_pbr_only, sub3, GiIrradianceLookup, GiSceneRef, SceneTransportInput,
-    SurfaceMaterial,
+    add3, dot3, env_brdf_approx, eval_shadow_visibility, ground_albedo_at, mul3, normalize_or,
+    sub3, GiIrradianceLookup, GiSceneRef, SceneTransportInput, SurfaceMaterial,
 };
 use kerf_sim::accel::{solve_mesh_sss, MeshSssConfig};
 use std::collections::HashMap;
@@ -48,36 +47,15 @@ pub(super) fn trace_indirect_specular_and_transmission(
     // Glossy / mirror reflection lobe: use RCPG GGX product integration over the 32 Split RC
     // octahedral bins for rough/glossy lobes, smoothly blended with sharp mirror tracing when smooth.
     if metallic > 0.02 || rough < 0.85 || trans > 0.01 {
-        let refl_dir = normalize_or(sub3(in_dir, mul3(n, 2.0 * dot3(in_dir, n))), n);
-        let glossy_rc = gi.map(|gi_c| gi_c.lookup_glossy_ggx(p, n, view, rough, &scene.light_env));
-        let mirror_weight = if trans > 0.01 {
-            (1.0 - rough).clamp(0.0, 1.0)
-        } else if rough < 0.45 {
-            ((0.45 - rough) / 0.27).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let env_blend = if mirror_weight > 1e-4 || glossy_rc.is_none() {
-            let refl_rad = if rough < 0.65 || trans > 0.01 {
-                trace_specular_ray(
-                    scene,
-                    gi,
-                    add3(p, mul3(n, 2e-4)),
-                    refl_dir,
-                    ignore_tri,
-                    bounces_left - 1,
-                )
-            } else {
-                eval_sky_env(refl_dir, &scene.light_env)
-            };
-            if let Some(rc_g) = glossy_rc {
-                [0, 1, 2].map(|c| refl_rad[c] * mirror_weight + rc_g[c] * (1.0 - mirror_weight))
-            } else {
-                refl_rad
-            }
-        } else {
-            glossy_rc.unwrap_or_else(|| eval_sky_env(refl_dir, &scene.light_env))
-        };
+        let env_blend = reflected_radiance(
+            scene,
+            gi,
+            (p, n, in_dir),
+            rough,
+            trans,
+            ignore_tri,
+            bounces_left - 1,
+        );
         for c in 0..3 {
             out[c] += spec_weight[c] * env_blend[c];
         }
@@ -97,6 +75,45 @@ pub(super) fn trace_indirect_specular_and_transmission(
         }
     }
     out
+}
+
+/// The light of a glossy lobe about the mirrored way of `in_dir`, `bounces` further on.
+pub(super) fn reflected_radiance(
+    scene: &GiSceneRef<'_>,
+    gi: Option<&dyn GiIrradianceLookup>,
+    (p, n, in_dir): ([f64; 3], [f64; 3], [f64; 3]),
+    rough: f32,
+    trans: f32,
+    ignore_tri: Option<u32>,
+    bounces: u8,
+) -> [f32; 3] {
+    let view = [-in_dir[0], -in_dir[1], -in_dir[2]];
+    let refl_dir = normalize_or(sub3(in_dir, mul3(n, 2.0 * dot3(in_dir, n))), n);
+    let glossy_rc = gi.map(|gi_c| gi_c.lookup_glossy_ggx(p, n, view, rough, scene.ambient(n)));
+    let mirror_weight = if trans > 0.01 {
+        (1.0 - rough).clamp(0.0, 1.0)
+    } else if rough < 0.45 {
+        ((0.45 - rough) / 0.27).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if let Some(rc_g) = glossy_rc
+        && mirror_weight <= 1e-4
+    {
+        return rc_g;
+    }
+    let refl_rad = if rough < 0.65 || trans > 0.01 {
+        let from = add3(p, mul3(n, 2e-4));
+        trace_specular_ray(scene, gi, from, refl_dir, ignore_tri, bounces)
+    } else {
+        scene.sky(refl_dir)
+    };
+    match glossy_rc {
+        Some(rc_g) => {
+            [0, 1, 2].map(|c| refl_rad[c] * mirror_weight + rc_g[c] * (1.0 - mirror_weight))
+        }
+        None => refl_rad,
+    }
 }
 
 fn trace_specular_ray(
@@ -149,7 +166,7 @@ fn trace_specular_ray(
     }
 
     if !hit_any {
-        return eval_sky_env(dir, &scene.light_env);
+        return scene.sky(dir);
     }
 
     let p_hit = add3(orig, mul3(dir, best_t));
@@ -169,43 +186,14 @@ fn trace_specular_ray(
     }
 
     let view = [-dir[0], -dir[1], -dir[2]];
-    let shadow = if scene.enable_shadows && scene.light_env.light_dir[1] >= 0.0 {
-        scene.bvh.cone_visibility_ignoring(
-            p_hit,
-            hit_n,
-            hit_n,
-            scene.light_env.light_dir,
-            0.0,
-            1,
-            1e-4,
-            hit_tri,
-        ) as f32
-    } else if !scene.enable_shadows {
-        1.0
-    } else {
-        0.0
-    };
-    let mut rad = shade_direct_pbr_only(
-        hit_n,
-        view,
-        &hit_mat,
-        scene.light_env.light_dir,
-        scene.light_env.light_radiance,
-        shadow,
-    );
+    let mut rad = scene.direct_light(p_hit, hit_n, view, &hit_mat, hit_tri);
     let diff_w = (1.0 - hit_mat.metallic) * (1.0 - hit_mat.transmission);
-    if let Some(gi_c) = gi {
-        let irrad = gi_c.lookup_irradiance(p_hit, hit_n, &scene.light_env);
-        for c in 0..3 {
-            rad[c] += diff_w * hit_mat.albedo[c] * irrad[c];
-        }
-    } else {
-        let up = (0.5 * hit_n[1] + 0.5).clamp(0.0, 1.0) as f32;
-        for c in 0..3 {
-            let amb = scene.light_env.ground_ambient[c] * (1.0 - up)
-                + scene.light_env.sky_ambient[c] * up;
-            rad[c] += diff_w * hit_mat.albedo[c] * amb;
-        }
+    let ambient = scene.ambient(hit_n);
+    let irrad = gi.map_or(ambient, |gi_c| {
+        gi_c.lookup_irradiance(p_hit, hit_n, ambient)
+    });
+    for c in 0..3 {
+        rad[c] += diff_w * hit_mat.albedo[c] * irrad[c];
     }
     if bounces_left > 0
         && (hit_mat.metallic > 0.1 || hit_mat.roughness < 0.35 || hit_mat.transmission > 0.05)
@@ -292,15 +280,8 @@ pub(super) fn compute_scene_mesh_sss(
                 } else {
                     0.0
                 };
-                let irrad = if let Some(gi_c) = gi {
-                    gi_c.lookup_irradiance(p, n, &input.light_env)
-                } else {
-                    let up = (0.5 * n[1] + 0.5).clamp(0.0, 1.0) as f32;
-                    [0, 1, 2].map(|c| {
-                        input.light_env.ground_ambient[c] * (1.0 - up)
-                            + input.light_env.sky_ambient[c] * up
-                    })
-                };
+                let ambient = input.light_env.ambient(n);
+                let irrad = gi.map_or(ambient, |gi_c| gi_c.lookup_irradiance(p, n, ambient));
                 [0, 1, 2].map(|c| {
                     diff_w
                         * mat.albedo[c]

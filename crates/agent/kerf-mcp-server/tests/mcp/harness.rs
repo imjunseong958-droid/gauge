@@ -9188,13 +9188,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
                 "cleanPlate": true,
                 "editLambda": 0.45,
                 "regionLambdas": "2:0.85,5:0.15",
-                "checkpointSteps": "4,8",
-                "forkBranch": "lighting_v2",
-                "reentryStep": 4,
                 "codeOnly": true,
-                "memoryBank": "jjk_cast",
-                "memoryWrite": false,
-                "memoryStrength": 0.42,
                 "out": "assets/lookdev.mp4"
             }
         }),
@@ -9215,13 +9209,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     let req1 = seen_requests.lock().unwrap()[1].clone();
     assert_eq!(req1["more"]["edit_lambda"], "0.4500", "{req1}");
     assert_eq!(req1["more"]["region_lambdas"], "2:0.85,5:0.15", "{req1}");
-    assert_eq!(req1["more"]["checkpoint_steps"], "4,8", "{req1}");
-    assert_eq!(req1["more"]["fork_branch"], "lighting_v2", "{req1}");
-    assert_eq!(req1["more"]["reentry_step"], "4", "{req1}");
     assert_eq!(req1["more"]["code_only"], "true", "{req1}");
-    assert_eq!(req1["more"]["memory_bank"], "jjk_cast", "{req1}");
-    assert_eq!(req1["more"]["memory_write"], "false", "{req1}");
-    assert_eq!(req1["more"]["memory_strength"], "0.4200", "{req1}");
     let bad_lam = error(
         &router,
         "make",

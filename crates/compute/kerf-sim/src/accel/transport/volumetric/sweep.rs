@@ -29,6 +29,8 @@ pub(super) struct Rc3dField<'a> {
     pub h: f64,
     pub sigma_t: &'a [f64],
     pub clumping: Option<&'a [f32]>,
+    /// How much gets through each cell's faces ([`VolumetricWalls`](super::VolumetricWalls)).
+    pub walls: Option<&'a [[f32; 6]]>,
     pub total_src: &'a [[f64; 3]],
 }
 
@@ -66,7 +68,8 @@ pub(super) fn build_rc3d_direction_levels() -> [Vec<[f64; 3]>; 3] {
     [build(0), build(1), build(2)]
 }
 
-struct DdaCursor {
+struct DdaCursor<'a> {
+    walls: Option<&'a [[f32; 6]]>,
     dims: [usize; 3],
     i: [isize; 3],
     s: [isize; 3],
@@ -77,9 +80,10 @@ struct DdaCursor {
     exited: bool,
 }
 
-impl DdaCursor {
+impl<'a> DdaCursor<'a> {
     #[inline]
-    fn new(dims: [usize; 3], p0: [f64; 3], p1: [f64; 3]) -> Result<Self, bool> {
+    fn new(field: &Rc3dField<'a>, p0: [f64; 3], p1: [f64; 3]) -> Result<Self, bool> {
+        let dims = field.dims;
         let v = [0, 1, 2].map(|a| p1[a] - p0[a]);
         let seg = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         if seg <= 1e-12 {
@@ -122,6 +126,7 @@ impl DdaCursor {
             }
         }
         Ok(Self {
+            walls: field.walls,
             dims,
             i,
             s,
@@ -133,8 +138,10 @@ impl DdaCursor {
         })
     }
 
+    /// The next cell on the way, how much of the way is in it, how much gets through the face it
+    /// is left by, and whether that is out of the grid.
     #[inline]
-    fn next_voxel(&mut self) -> Option<(usize, f64, bool)> {
+    fn next_voxel(&mut self) -> Option<(usize, f64, f64, bool)> {
         if self.t_cur >= self.t_exit - 1e-12 {
             return None;
         }
@@ -150,10 +157,15 @@ impl DdaCursor {
         } else {
             2
         };
+        if self.tm[ax] > self.t_exit + 1e-9 {
+            return Some((cid, ds, 1.0, false)); // The way ends in the cell.
+        }
+        let face = 2 * ax + usize::from(self.s[ax] > 0);
+        let through = self.walls.map_or(1.0, |walls| f64::from(walls[cid][face]));
         self.i[ax] += self.s[ax];
         self.tm[ax] += self.td[ax];
         let oob = self.i[ax] < 0 || self.i[ax] >= self.dims[ax] as isize;
-        Some((cid, ds, oob))
+        Some((cid, ds, through, oob))
     }
 }
 
@@ -199,7 +211,7 @@ pub(super) fn trace_segment_3d_rgb(
     p1: [f64; 3],
     accum_rgb: bool,
 ) -> ([f64; 3], f64, bool) {
-    let mut cur = match DdaCursor::new(field.dims, p0, p1) {
+    let mut cur = match DdaCursor::new(field, p0, p1) {
         Ok(c) => c,
         Err(exited) => return ([0.0; 3], 1.0, exited),
     };
@@ -209,7 +221,7 @@ pub(super) fn trace_segment_3d_rgb(
         let (mut l_m, mut l_p) = ([0.0; 3], [0.0; 3]);
         let (mut b_m, mut b_p, mut tau_s, mut btau_s) = (1.0, 1.0, 0.0, 0.0);
         let mut out_exited = cur.exited;
-        while let Some((cid, ds_grid, oob)) = cur.next_voxel() {
+        while let Some((cid, ds_grid, through, oob)) = cur.next_voxel() {
             let ds_w = ds_grid * h;
             if ds_w > 0.0 {
                 let st = sigma_t[cid];
@@ -225,10 +237,12 @@ pub(super) fn trace_segment_3d_rgb(
                 }
                 b_m *= em;
                 b_p *= ep;
-                if b_m < 1e-12 && b_p < 1e-12 {
-                    (b_m, b_p, out_exited) = (0.0, 0.0, false);
-                    break;
-                }
+            }
+            b_m *= through;
+            b_p *= through;
+            if b_m < 1e-12 && b_p < 1e-12 {
+                (b_m, b_p, out_exited) = (0.0, 0.0, false);
+                break;
             }
             if oob {
                 out_exited = true;
@@ -244,7 +258,7 @@ pub(super) fn trace_segment_3d_rgb(
     }
 
     let (mut l_acc, mut b_acc) = ([0.0; 3], 1.0);
-    while let Some((cid, ds_grid, oob)) = cur.next_voxel() {
+    while let Some((cid, ds_grid, through, oob)) = cur.next_voxel() {
         let ds_w = ds_grid * h;
         if ds_w > 0.0 {
             let (coeff, e) = exp_step(sigma_t[cid], ds_w);
@@ -255,9 +269,10 @@ pub(super) fn trace_segment_3d_rgb(
                 }
             }
             b_acc *= e;
-            if b_acc < 1e-12 {
-                return (l_acc, 0.0, false);
-            }
+        }
+        b_acc *= through;
+        if b_acc < 1e-12 {
+            return (l_acc, 0.0, false);
         }
         if oob {
             return (l_acc, b_acc, true);
@@ -274,7 +289,7 @@ fn trace_segment_3d_adjoint_rgb(
     adj_l: [f64; 3],
     adj_src: &mut [[f64; 3]],
 ) -> (f64, bool) {
-    let mut cur = match DdaCursor::new(field.dims, p0, p1) {
+    let mut cur = match DdaCursor::new(field, p0, p1) {
         Ok(c) => c,
         Err(exited) => return (1.0, exited),
     };
@@ -284,7 +299,7 @@ fn trace_segment_3d_adjoint_rgb(
         let mut steps: Vec<(usize, f64, f64)> = Vec::new();
         let (mut b_m, mut b_p, mut tau_s, mut btau_s) = (1.0, 1.0, 0.0, 0.0);
         let mut out_exited = cur.exited;
-        while let Some((cid, ds_grid, oob)) = cur.next_voxel() {
+        while let Some((cid, ds_grid, through, oob)) = cur.next_voxel() {
             let ds_w = ds_grid * h;
             if ds_w > 0.0 {
                 let st = sigma_t[cid];
@@ -295,10 +310,12 @@ fn trace_segment_3d_adjoint_rgb(
                 steps.push((cid, b_m * cm, b_p * cp));
                 b_m *= em;
                 b_p *= ep;
-                if b_m < 1e-12 && b_p < 1e-12 {
-                    (b_m, b_p, out_exited) = (0.0, 0.0, false);
-                    break;
-                }
+            }
+            b_m *= through;
+            b_p *= through;
+            if b_m < 1e-12 && b_p < 1e-12 {
+                (b_m, b_p, out_exited) = (0.0, 0.0, false);
+                break;
             }
             if oob {
                 out_exited = true;
@@ -316,7 +333,7 @@ fn trace_segment_3d_adjoint_rgb(
     }
 
     let mut b_acc = 1.0;
-    while let Some((cid, ds_grid, oob)) = cur.next_voxel() {
+    while let Some((cid, ds_grid, through, oob)) = cur.next_voxel() {
         let ds_w = ds_grid * h;
         if ds_w > 0.0 {
             let (coeff, e) = exp_step(sigma_t[cid], ds_w);
@@ -325,9 +342,10 @@ fn trace_segment_3d_adjoint_rgb(
                 adj_src[cid][ch] += f * adj_l[ch];
             }
             b_acc *= e;
-            if b_acc < 1e-12 {
-                return (0.0, false);
-            }
+        }
+        b_acc *= through;
+        if b_acc < 1e-12 {
+            return (0.0, false);
         }
         if oob {
             return (b_acc, true);
@@ -383,14 +401,25 @@ fn probe_origin(pid: usize, pd: [usize; 3], sp: f64) -> [f64; 3] {
 
 #[inline]
 fn probe_uses_trilinear_fix(field: &Rc3dField<'_>, orig: [f64; 3], sp: f64, bfix: bool) -> bool {
-    if !bfix {
-        return false;
+    // Between walls only a way that light takes says what comes along it.
+    if !bfix || field.walls.is_some() {
+        return field.walls.is_some();
     }
     let [nx, ny, nz] = field.dims;
     let cid =
         ((orig[2].floor() as usize).min(nz - 1) * ny + (orig[1].floor() as usize).min(ny - 1)) * nx
             + (orig[0].floor() as usize).min(nx - 1);
     field.sigma_t[cid] * field.h * sp < 1.5
+}
+
+/// The way from its probe that a ray toward `d`, of the four about `own`, starts at. Between walls it
+/// is where the finer ray that goes on into it ends, so that no wall is stepped over.
+#[inline]
+fn starts_along(field: &Rc3dField<'_>, own: [f64; 3], d: [f64; 3]) -> [f64; 3] {
+    match field.walls {
+        Some(_) => own,
+        None => d,
+    }
 }
 
 pub(super) fn rc3d_sweep_moments_rgb(
@@ -453,7 +482,8 @@ pub(super) fn rc3d_sweep_moments_rgb(
                         for k in 0..4usize {
                             let ca = a * 4 + k;
                             let d = child_dirs[ca];
-                            let p0 = [0, 1, 2].map(|ax| orig[ax] + t0 * d[ax]);
+                            let from = starts_along(field, dir_levels[c][a], d);
+                            let p0 = [0, 1, 2].map(|ax| orig[ax] + t0 * from[ax]);
                             if use_tf {
                                 for uc in corners {
                                     if uc.weight <= 1e-12 {
@@ -635,7 +665,8 @@ pub(super) fn rc3d_sweep_adjoint_rgb(
                     for k in 0..4usize {
                         let ca = a * 4 + k;
                         let d = child_dirs[ca];
-                        let p0 = [0, 1, 2].map(|ax| orig[ax] + t0 * d[ax]);
+                        let from = starts_along(field, dir_levels[c][a], d);
+                        let p0 = [0, 1, 2].map(|ax| orig[ax] + t0 * from[ax]);
                         if use_tf {
                             for uc in corners {
                                 if uc.weight <= 1e-12 {
@@ -760,7 +791,8 @@ pub(super) fn rc3d_redheffer_single_shot_rgb(
                         for k in 0..4usize {
                             let ca = a * 4 + k;
                             let d = child_dirs[ca];
-                            let p0 = [0, 1, 2].map(|ax| orig[ax] + t0 * d[ax]);
+                            let from = starts_along(field, dir_levels[c][a], d);
+                            let p0 = [0, 1, 2].map(|ax| orig[ax] + t0 * from[ax]);
                             let p1 = [0, 1, 2].map(|ax| orig[ax] + ut * d[ax]);
                             let (la, ra, ta, exited) = trace_rt(p0, p1);
                             let (lb, rb, tb) = if exited {

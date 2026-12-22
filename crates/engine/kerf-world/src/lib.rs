@@ -16,6 +16,6 @@ mod transport;
 pub mod volume;
 
 pub use transport::{
-    DirectLightEnv, GiSceneRef, SceneTransportInput, SceneTransportOutput, SplitRadianceCascades3D,
-    SurfaceMaterial, TransportConfig,
+    DirectLightEnv, GiSceneRef, SceneLighting, SceneTransportInput, SceneTransportOutput,
+    SplitRadianceCascades3D, SurfaceMaterial, TransportConfig,
 };

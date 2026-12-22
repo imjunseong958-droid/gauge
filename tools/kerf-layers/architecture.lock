@@ -427,6 +427,7 @@ door kerf-compose -> kerf_sim::accel
 door kerf-compose -> kerf_sim::fluid
 door kerf-compose -> kerf_sim::mpm
 door kerf-compose -> kerf_sim::surface
+door kerf-compose -> kerf_world
 door kerf-compose -> kerf_world::backend
 door kerf-compose -> kerf_world::geo_graph
 door kerf-compose -> kerf_world::volume
@@ -955,7 +956,7 @@ module crates/agent/kerf-tools/src/harness/render.rs
 module crates/agent/kerf-tools/src/harness/shots.rs
 module crates/agent/kerf-tools/src/harness/stability.rs
 module crates/agent/kerf-tools/src/harness/surface.rs lines=1016
-module crates/agent/kerf-tools/src/harness/tools.rs lines=846
+module crates/agent/kerf-tools/src/harness/tools.rs lines=837
 module crates/agent/kerf-tools/src/harness/track.rs
 module crates/agent/kerf-tools/src/harness/tx.rs lines=1622
 module crates/agent/kerf-tools/src/lib.rs
@@ -1076,6 +1077,7 @@ module crates/compute/kerf-sim/src/accel/transport/acoustics.rs
 module crates/compute/kerf-sim/src/accel/transport/sss.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric/sweep.rs
+module crates/compute/kerf-sim/src/accel/transport/volumetric/walls.rs
 module crates/compute/kerf-sim/src/arena/geode.rs
 module crates/compute/kerf-sim/src/arena/mod.rs pub
 module crates/compute/kerf-sim/src/arena/sync.rs
@@ -1308,17 +1310,20 @@ module crates/engine/kerf-compose/src/draw/heard.rs
 module crates/engine/kerf-compose/src/draw/ids.rs
 module crates/engine/kerf-compose/src/draw/kernel.rs lines=1670
 module crates/engine/kerf-compose/src/draw/kernel/transition.rs
-module crates/engine/kerf-compose/src/draw/output.rs lines=1231
+module crates/engine/kerf-compose/src/draw/output.rs lines=1211
 module crates/engine/kerf-compose/src/draw/plan.rs
 module crates/engine/kerf-compose/src/draw/ready.rs
 module crates/engine/kerf-compose/src/draw/share.rs
 module crates/engine/kerf-compose/src/draw/spare.rs
-module crates/engine/kerf-compose/src/draw/stack.rs lines=956
-module crates/engine/kerf-compose/src/draw/three_d.rs lines=3304
+module crates/engine/kerf-compose/src/draw/stack.rs lines=940
+module crates/engine/kerf-compose/src/draw/stack/radiance.rs
+module crates/engine/kerf-compose/src/draw/three_d.rs lines=3263
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2612
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs::json
 module crates/engine/kerf-compose/src/draw/three_d/handles_query.rs
+module crates/engine/kerf-compose/src/draw/three_d/irradiance.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4435
+module crates/engine/kerf-compose/src/draw/three_d/mesh/indirect.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
 module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1456
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs
@@ -1485,6 +1490,7 @@ guard clippy::allow_attributes warn
 guard clippy::allow_attributes_without_reason warn
 guard clippy::dbg_macro warn
 guard clippy::todo warn
+guard disallowed-methods::kerf_audio::spatial::register_room_transfer_solver on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator_loader on
 guard disallowed-methods::kerf_world::backend::register_aov_render_backend on

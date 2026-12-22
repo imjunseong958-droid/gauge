@@ -12,8 +12,9 @@ mod volumetric;
 
 pub use acoustics::{
     solve_multiroom_acoustic_diffusion, solve_multiroom_acoustic_laplace_decay,
-    AcousticDiffusionConfig, AcousticDiffusionResult, AcousticLaplaceDecayConfig,
-    AcousticLaplaceDecayResult, AcousticRoomGrid,
+    solve_scene_transfer, AcousticDiffusionConfig, AcousticDiffusionResult,
+    AcousticLaplaceDecayConfig, AcousticLaplaceDecayResult, AcousticRoomGrid, CoupledRoomModel,
+    SceneTransferSolver,
 };
 pub use sss::{
     solve_mesh_sss, solve_radiative_adjoint_ift, solve_tet_sss, MeshSssConfig, MeshSssResult,
@@ -24,6 +25,7 @@ pub use volumetric::{
     solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped,
     solve_volumetric_rc_redheffer_single_shot, DsaPrecondMode, VolumetricGridInput,
     VolumetricRcAdjointResult, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+    VolumetricSurroundings, VolumetricWalls,
 };
 
 use super::{

@@ -1579,7 +1579,9 @@ fn builtin_catalog() -> Catalog {
         .category("Utility")
         .param(P::choice(
             "kind",
-            &["point", "ambient", "directional", "environment", "sh"],
+            &["point", "ambient", "directional", "environment", "sh", "bounce"],
+            // The script reference has a length to keep to, so an agent reads what `bounce`
+            // does where it adds a light: `kerf-tools`, `harness/tx.rs`.
         ))
         .param(P::text("image", "").doc("With `kind=environment`, the track wrapped all around."))
         .param(
@@ -1632,6 +1634,12 @@ fn builtin_catalog() -> Catalog {
                 .doc("How far back it goes."),
         )
         .param(P::color("color", Rgba::WHITE))
+        .param(
+            P::number("subsurface", 0.0)
+                .range(0.0, 1.0)
+                .doc("Light inside."),
+        )
+        .param(P::color("subsurface_color", Rgba::WHITE))
         .param(P::file("file", &["glb", "gltf", "usda", "kvdb"]).doc(
             "A `.glb`/`.gltf` mesh, OpenUSD `.usda` scene, or `.kvdb` sparse volume in place of `kind`: `height` tall, a color a part, or its own colors, unlit.",
         ))

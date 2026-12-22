@@ -1098,7 +1098,7 @@ class WorldLight:
     when the world is saved."""
 
     id: str
-    kind: str = "point"  # "point" | "directional" | "ambient" | "environment" | "sh"
+    kind: str = "point"  # "point" | "directional" | "ambient" | "environment" | "sh" | "bounce"
     pos: Vec3 = (0.0, -0.5, -0.5)  # world position (point) or shine direction (directional)
     color: str = "#ffffff"
     intensity: float = 1.0
@@ -2432,7 +2432,7 @@ class World:
             light_props: dict[str, Any] = {"kind": lt.kind, "color": lt.color, "intensity": lt.intensity}
             # The engine does not use where an ambient or SH light is, or its shadow. The clip
             # still says them when they are set, so a light is whole in the document.
-            placed = lt.kind not in ("ambient", "sh")
+            placed = lt.kind not in ("ambient", "sh", "bounce")
             if placed or any(v != 0.0 for v in lt.pos):
                 x, y, z = place_in_document(lt.pos, self.aspect)
                 light_props.update(x=x, y=y, z=z)

@@ -384,6 +384,7 @@ fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
             sigma_t: &sigma_t,
             emission_rgb: &emission,
             clumping_beta: Some(&beta_grid),
+            walls: None,
         },
         &cfg,
         Some(&geode),
@@ -428,6 +429,7 @@ fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
         sigma_t: &st,
         emission_rgb: &em,
         clumping_beta: Some(&beta),
+        walls: None,
     };
     let fwd = solve_volumetric_rc_dsa_grid_clumped(&v_in, &vcfg, Some(&geode));
     assert!(fwd.accelerator_used);

@@ -41,9 +41,7 @@ pub use score::{
     SynthPatch, TempoChange, TempoMap, VoiceEngineSpec,
 };
 
-use kerf_geom::acoustics::{
-    solve_acoustic_transfer, AcousticEmitter, AcousticListener, AcousticScene,
-};
+use kerf_geom::acoustics::AcousticTransfer;
 
 use crate::spatial::{AcousticTransferNode, SpatialTransferConfig};
 use crate::{CHANNELS, RATE};
@@ -408,21 +406,15 @@ pub mod recipes {
 }
 
 /// Route a dry stereo buffer through Kerf's 3D deterministic BVH/ARC acoustic transfer operator
-/// (`kerf_geom::acoustics` + [`AcousticTransferNode`]), demonstrating direct 4D spacetime coupling.
-pub fn spatialize_in_room(
-    dry_stereo: &[f32],
-    scene: &AcousticScene,
-    emitter: AcousticEmitter,
-    listener: AcousticListener,
-) -> Vec<f32> {
+/// ([`crate::spatial::solve_room_transfer`] + [`AcousticTransferNode`]), demonstrating direct 4D spacetime coupling.
+pub fn spatialize_in_room(dry_stereo: &[f32], transfer: &AcousticTransfer) -> Vec<f32> {
     let frames = dry_stereo.len() / CHANNELS;
     let mut mono = vec![0.0f32; frames];
     for i in 0..frames {
         mono[i] = 0.5 * (dry_stereo[i * CHANNELS] + dry_stereo[i * CHANNELS + 1]);
     }
-    let transfer = solve_acoustic_transfer(scene, &emitter, &listener);
     let mut node = AcousticTransferNode::new(SpatialTransferConfig::default());
-    node.set_transfer(&transfer);
+    node.set_transfer(transfer);
     let mut out = vec![0.0f32; frames * CHANNELS];
     node.process_mono(&mono, &mut out);
     out

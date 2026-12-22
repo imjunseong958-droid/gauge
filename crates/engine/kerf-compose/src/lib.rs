@@ -298,6 +298,23 @@ pub struct LinearFrame {
     pub alpha: Vec<f32>,
 }
 
+/// A [`LinearFrame`] by how its light comes to the camera
+/// ([`Compositor::scene_radiance_parts`]): the four beside `direct` are linear light as its is, and
+/// they add up to the whole.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadianceParts {
+    /// Straight from a light to a surface and from there to the camera, or given off by it.
+    pub direct: LinearFrame,
+    /// What surfaces sent on to a surface, and what is all around, spread by it every way.
+    pub indirect_diffuse: Vec<f32>,
+    /// The same, mirrored by it.
+    pub indirect_specular: Vec<f32>,
+    /// Of smoke and fire.
+    pub volume: Vec<f32>,
+    /// Spread under the surface it comes out of.
+    pub subsurface: Vec<f32>,
+}
+
 /// How the program's scene is seen and lit at a moment ([`Compositor::scene_at`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneAt {
@@ -476,6 +493,17 @@ impl Compositor {
     /// or HDR signal fitted. Drawn by the CPU's path, the reference.
     pub fn scene_radiance(&self, at: Time, scale: f64) -> LinearFrame {
         self.drawing.scene_radiance(at, scale)
+    }
+
+    /// [`Self::scene_radiance`] in the parts that add up to it.
+    pub fn scene_radiance_parts(&self, at: Time, scale: f64) -> RadianceParts {
+        self.drawing.scene_radiance_parts(at, scale)
+    }
+
+    /// Whether the document asks at any moment for light that goes from surface to surface (a
+    /// light of `kind=bounce`) or inside one (a mesh's `subsurface`).
+    pub fn has_indirect_light(&self) -> bool {
+        self.drawing.has_indirect_light()
     }
 
     /// What the program has in depth at sequence time `at`, in the world its frame is drawn

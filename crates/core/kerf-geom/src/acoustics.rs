@@ -336,6 +336,19 @@ pub struct LateReverbEstimate {
     pub wet_gain: f64,
     /// Estimated acoustic cavity volume $V$ ($\text{m}^3$).
     pub room_volume_m3: f64,
+    /// The slower decay under the first where rooms are coupled; `rt60_bands` is then the faster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_slope: Option<LateDecaySlope>,
+}
+
+/// The slower exponential of a double-slope decay
+/// $w(t) \propto (1 - q)\,e^{-t/\tau_1} + q\,e^{-t/\tau_2}$.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LateDecaySlope {
+    /// $RT_{60}$ (s) of the slower decay per band `[low, mid, high]`.
+    pub rt60_bands: [f64; 3],
+    /// Its share $q$ of the reverberant energy at $t = 0$, in `[0, 1]`.
+    pub energy_share: f64,
 }
 
 impl Default for LateReverbEstimate {
@@ -347,6 +360,7 @@ impl Default for LateReverbEstimate {
             enclosure_factor: 0.0,
             wet_gain: 0.0,
             room_volume_m3: 0.0,
+            second_slope: None,
         }
     }
 }
@@ -1218,6 +1232,7 @@ fn estimate_late_reverb(
         enclosure_factor,
         wet_gain,
         room_volume_m3,
+        second_slope: None,
     }
 }
 

@@ -37,7 +37,10 @@
 //! from the viewer, in frame heights.
 
 use super::texture::Wrap;
+pub(in crate::draw) mod indirect;
+
 use super::*;
+use indirect::{subsurface, LightPart, Spread};
 
 /// How many places across and down a pixel are read, for an edge that is not jagged.
 const SAMPLES: usize = 2;
@@ -729,6 +732,18 @@ impl Mesh {
             .and_then(|tri| analytical_mip_lod(tri, places, place, ahead, tex.size()))
             .unwrap_or(fallback_lod);
         Some((tex, size))
+    }
+
+    /// How many texels of its part's picture `triangle` is across, about.
+    fn texels_across(&self, triangle: usize) -> f32 {
+        let picture = self.part_of(triangle).and_then(Part::primary_texture);
+        let texture = picture.and_then(|which| self.file.as_ref()?.textures.get(which));
+        texture.map_or(0.0, |texture| {
+            let (wide, tall) = texture.size();
+            let [a, b, c] = self.places(triangle);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            (area.abs() * (wide * tall) as f64).sqrt() as f32
+        })
     }
 
     /// Where on its part's picture each corner of `triangle` is.
@@ -2030,6 +2045,24 @@ fn at_moment(
     (mesh, space, points)
 }
 
+/// The way each corner of `mesh` faces in the world, a unit long.
+fn normals_in_world(mesh: &Mesh, space: &Affine3) -> Vec<Vector> {
+    // The ways are square to each other, so a side faces along each by its length less.
+    let ways = [space.x, space.y, space.z];
+    mesh.normals
+        .iter()
+        .map(|normal| {
+            let along = |axis: usize| {
+                times(
+                    ways[axis],
+                    normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
+                )
+            };
+            unit(add(add(along(0), along(1)), along(2)))
+        })
+        .collect()
+}
+
 /// A mesh in the world at a moment.
 pub(in crate::draw) struct InWorld {
     /// Its corners, as its file's animation has them then.
@@ -2575,27 +2608,17 @@ fn draw_inner(
     if let Some(path) = file_of(&plan.clip)
         && let Ok(Some(archive)) = super::volume::loaded_volume(&path)
     {
-        let (img, depth, within) =
+        let lit = matches!(shade, Shade::Lit(_));
+        let (mut img, depth, within) =
             super::volume::draw_volume(scene, plan, placement, (w, h), shade, &archive, gpu);
+        if lit && !scene.indirect.part.has(LightPart::Volume) {
+            img.px.chunks_mut(4).for_each(|pixel| pixel[..3].fill(0.0));
+        }
         return (img, depth, within, None);
     }
     let (mesh, space, points) = at_moment(scene, plan, placement);
-    // The ways are square to each other, so a side faces along each by its length less.
-    let ways = [space.x, space.y, space.z];
     let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
-    let normals: Vec<Vector> = mesh
-        .normals
-        .iter()
-        .map(|normal| {
-            let along = |axis: usize| {
-                times(
-                    ways[axis],
-                    normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
-                )
-            };
-            unit(add(add(along(0), along(1)), along(2)))
-        })
-        .collect();
+    let normals = normals_in_world(&mesh, &space);
     let surface_colors = if matches!(shade, Shade::Lit(_)) {
         super::surface::evaluate_mesh_surface(
             scene,
@@ -2795,6 +2818,12 @@ fn draw_inner(
         sum
     };
 
+    let part_drawn = scene.indirect.part;
+    let spread = match shade {
+        Shade::Lit(clip) => subsurface(plan, placement.at())
+            .map(|far| Spread::of(scene, clip, &mesh, (&points, &normals), far)),
+        _ => None,
+    };
     let baked = BakedSpecular {
         mesh: &mesh,
         points: &points,
@@ -2879,9 +2908,13 @@ fn draw_inner(
                 } else {
                     part.color
                 };
-                let specular = baked.at(part, triangle as usize, shares, ahead, screen_tri);
+                let own = part_drawn.has(LightPart::Direct);
+                let specular = own
+                    .then(|| baked.at(part, triangle as usize, shares, ahead, screen_tri))
+                    .flatten();
                 if part.is_unlit(clip_mat) {
-                    return with_baked(base_color, specular);
+                    let color = if own { base_color } else { [0.0; 3] };
+                    return with_baked(color, specular);
                 }
                 let mixed = |all: &[Vector]| {
                     let mut sum = [0.0; 3];
@@ -2947,7 +2980,21 @@ fn draw_inner(
                         mat.occlusion = 1.0 + strength.clamp(0.0, 1.0) * (occ_r - 1.0);
                     }
                 }
-                let lit = scene.shade_with_material(receiver, mat, base_color, at, normal, true);
+                let mut lit = scene.shade_as(
+                    (part_drawn, spread.is_none()),
+                    scene.camera.eye,
+                    receiver,
+                    (mat, base_color),
+                    (at, normal),
+                    true,
+                );
+                if let Some(spread) = &spread {
+                    let light = spread.at(corners, shares);
+                    let matt = (1.0 - mat.metallic) * part_drawn.share(LightPart::Subsurface);
+                    for c in 0..3 {
+                        lit[c] += base_color[c] * matt * light[c];
+                    }
+                }
                 with_baked(lit, specular)
             }
         }
@@ -3209,21 +3256,8 @@ pub(in crate::draw) fn draw_gbuffer(
     (w, h): (usize, usize),
 ) -> Option<CroppedGbuffer> {
     let (mesh, space, points) = at_moment(scene, plan, placement);
-    let ways = [space.x, space.y, space.z];
     let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
-    let normals: Vec<Vector> = mesh
-        .normals
-        .iter()
-        .map(|normal| {
-            let along = |axis: usize| {
-                times(
-                    ways[axis],
-                    normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
-                )
-            };
-            unit(add(add(along(0), along(1)), along(2)))
-        })
-        .collect();
+    let normals = normals_in_world(&mesh, &space);
     let surface_colors = super::surface::evaluate_mesh_surface(
         scene,
         plan,
@@ -3547,21 +3581,8 @@ pub(in crate::draw) fn draw_gbuffer_bins(
         .par_iter()
         .filter_map(|(plan, placement, clip_id)| {
             let (mesh, space, points) = at_moment(scene, plan, placement);
-            let ways = [space.x, space.y, space.z];
             let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
-            let normals: Vec<Vector> = mesh
-                .normals
-                .iter()
-                .map(|normal| {
-                    let along = |axis: usize| {
-                        times(
-                            ways[axis],
-                            normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
-                        )
-                    };
-                    unit(add(add(along(0), along(1)), along(2)))
-                })
-                .collect();
+            let normals = normals_in_world(&mesh, &space);
             let surface_colors = super::surface::evaluate_mesh_surface(
                 scene,
                 plan,

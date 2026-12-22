@@ -27,6 +27,7 @@ disallowed-methods = [
     { path = "kerf_world::backend::register_sim_gpu_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
     { path = "kerf_world::backend::register_aov_render_backend", reason = "the engine's backends are installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
     { path = "kerf_sim::accel::register_physics_accelerator", reason = "the physics accelerator is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
+    { path = "kerf_audio::spatial::register_room_transfer_solver", reason = "the room acoustics solver is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
     { path = "kerf_sim::accel::register_physics_accelerator_loader", reason = "the physics accelerator loader is installed in one place; call kerf_engine::init_unified_backends() where the process starts" },
 ]
 

@@ -41,9 +41,8 @@ pub use daw::{
     DawProject, DawTrack, DawTrackSource, PlacedScore, TrackMixSummary,
 };
 pub use foley::{
-    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley,
-    synthesize_foley_spatial, warp_foley_events, CustomModalImpact, FoleyEvent, FoleyListener,
-    ModalMaterial, ModalMode,
+    encode_wav_stereo_48k, synthesize_foley, synthesize_foley_spatial, warp_foley_events,
+    FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
 pub use fx::KWeighting;
 pub use mixer::Mixer;

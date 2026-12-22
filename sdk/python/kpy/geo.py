@@ -575,6 +575,46 @@ class Geo:
             raw = _run_scene_json(spec_path, "geo")
             return dict(raw.get("spreadsheet") or {})
 
+    def strike(
+        self,
+        *hits: dict[str, Any] | Vec3,
+        material: str = "metal",
+        density: float | None = None,
+        young: float | None = None,
+        poisson: float | None = None,
+        loss: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Strike this geometry as one solid body and return the sounds, for `audio_foley(events=...)`.
+
+        The pitch, the ring and the change of tone from place to place come from the body's own
+        shape and size (metres). It must be one closed mesh. A thin bowl or a fork, whose parts
+        move on their own, comes out too high.
+
+        A hit is a point, or a dict of `point` and any of `direction` (into the surface when left
+        out), `time_sec`, `impulse` (N·s) and `contact_ms` (0.2; longer is a softer, darker blow).
+        `material` is `concrete`, `metal`, `wood`, `glass` or `ceramic`; `density` (kg/m³), `young`
+        (Pa), `poisson` and `loss` replace its constants.
+        """
+        solid: dict[str, Any] = {"name": str(material)}
+        for key, value in (
+            ("density", density),
+            ("young", young),
+            ("poisson", poisson),
+            ("loss", loss),
+        ):
+            if value is not None:
+                solid[key] = float(value)
+        req: dict[str, Any] = {
+            "op": "geo",
+            "graph": self.to_graph_spec(),
+            "strikes": [dict(h) if isinstance(h, dict) else {"point": _vec3(h)} for h in hits],
+            "solid": solid,
+        }
+        with tempfile.TemporaryDirectory(prefix="kerf_geo_") as tmp_s:
+            spec_path = Path(tmp_s) / "geo.json"
+            spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+            return list(_run_scene_json(spec_path, "geo").get("strikes") or [])
+
     def to_glb_bytes(
         self,
         *,

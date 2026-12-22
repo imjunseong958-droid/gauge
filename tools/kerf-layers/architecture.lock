@@ -973,7 +973,7 @@ module crates/agent/kerf-tools/src/worker.rs pub lines=3152
 module crates/compute/kerf-audio/src/atlas.rs pub
 module crates/compute/kerf-audio/src/curve.rs
 module crates/compute/kerf-audio/src/daw.rs pub lines=906
-module crates/compute/kerf-audio/src/foley.rs pub lines=1021
+module crates/compute/kerf-audio/src/foley.rs pub lines=931
 module crates/compute/kerf-audio/src/foley.rs::time_secs_serde
 module crates/compute/kerf-audio/src/fx/biquad.rs
 module crates/compute/kerf-audio/src/fx/denoise.rs
@@ -996,6 +996,8 @@ module crates/compute/kerf-audio/src/synth/dsp.rs
 module crates/compute/kerf-audio/src/synth/mod.rs pub
 module crates/compute/kerf-audio/src/synth/mod.rs::recipes pub
 module crates/compute/kerf-audio/src/synth/modal.rs
+module crates/compute/kerf-audio/src/synth/percussion.rs
+module crates/compute/kerf-audio/src/synth/percussion/disc.rs
 module crates/compute/kerf-audio/src/synth/poly.rs
 module crates/compute/kerf-audio/src/synth/score.rs
 module crates/compute/kerf-draw/src/blend.rs pub
@@ -1112,6 +1114,7 @@ module crates/compute/kerf-sim/src/port_hamiltonian/fsi.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/mod.rs pub
 module crates/compute/kerf-sim/src/rod.rs pub
 module crates/compute/kerf-sim/src/sensors.rs pub
+module crates/compute/kerf-sim/src/solid_modes.rs
 module crates/compute/kerf-sim/src/solver/ccd.rs
 module crates/compute/kerf-sim/src/solver/extended_contacts.rs
 module crates/compute/kerf-sim/src/solver/mod.rs pub lines=2071
@@ -1411,6 +1414,7 @@ module crates/engine/kerf-world/src/env.rs pub lines=2154
 module crates/engine/kerf-world/src/env/holdout.rs
 module crates/engine/kerf-world/src/env/kpb2_export.rs
 module crates/engine/kerf-world/src/geo_graph.rs pub
+module crates/engine/kerf-world/src/geo_graph/strike.rs
 module crates/engine/kerf-world/src/inverse_design.rs pub
 module crates/engine/kerf-world/src/lib.rs
 module crates/engine/kerf-world/src/picture.rs pub

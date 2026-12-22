@@ -33,6 +33,7 @@ mod obstacle;
 pub mod port_hamiltonian;
 pub mod rod;
 pub mod sensors;
+mod solid_modes;
 pub mod solver;
 pub mod stl;
 pub mod surface;
@@ -125,6 +126,7 @@ pub use sensors::{
     ForceTorqueReading, ForceTorqueSpec, ImuReading, ImuSpec, ImuState, LidarPoint, LidarScan,
     LidarSpec, TactileArrayReading, TactileArraySpec,
 };
+pub use solid_modes::{ElasticSolid, SolidModes, StruckMode};
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 pub use stl::{
     evaluate_stl, smooth_max, smooth_min, solve_stl_velocity, StlEvaluation, StlFormula,

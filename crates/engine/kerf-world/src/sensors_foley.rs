@@ -7,8 +7,7 @@
 //! compute domains orchestrated here at Layer 2).
 
 use kerf_audio::foley::{
-    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
-    FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
+    encode_wav_stereo_48k, synthesize_foley, FoleyEvent, FoleyListener, ModalMaterial, ModalMode,
 };
 use kerf_geom::lie::Se3;
 use kerf_model::time::FLICKS_PER_SECOND;
@@ -464,18 +463,15 @@ pub fn contact_patches_to_foley(
     out
 }
 
-/// Convert a physical impact on vertex `vertex_idx` of a DEC [`SurfaceModalBasis`] into a
-/// geometry-exact [`CustomModalImpact`] cue for [`kerf_audio::foley::synthesize_custom_modal_foley`].
-///
-/// Respects `kerf-layers` domain isolation: `kerf-sim` extracts DEC eigenmodes $(L_+ \phi = \lambda M \phi)$,
-/// `kerf-audio` synthesizes 2-pole damped modal banks, and `kerf-world` bridges them here.
-pub fn surface_impact_to_custom_modal(
+/// A blow on vertex `vertex_idx` of a stretched membrane whose modes are `basis`, for
+/// [`synthesize_foley`].
+pub fn strike_membrane(
     basis: &SurfaceModalBasis,
     vertex_idx: usize,
     time: Time,
     impulse: f64,
     position: [f64; 3],
-) -> CustomModalImpact {
+) -> FoleyEvent {
     let modes = basis
         .modal_gains_at_vertex(vertex_idx)
         .into_iter()
@@ -485,22 +481,13 @@ pub fn surface_impact_to_custom_modal(
             gain,
         })
         .collect();
-    CustomModalImpact {
+    FoleyEvent::Struck {
         time,
         impulse: impulse.abs(),
         position,
         modes,
         pitch_scale: 1.0,
     }
-}
-
-/// Synthesize 48 kHz stereo physical foley audio directly from geometry-derived DEC modal impacts.
-pub fn synthesize_surface_modal_foley(
-    impacts: &[CustomModalImpact],
-    duration_sec: f64,
-    listener: FoleyListener,
-) -> Vec<f32> {
-    synthesize_custom_modal_foley(impacts, duration_sec, listener)
 }
 
 /// Step-indexed shared [`crate::env::AcousticBvhMesh`] cache shared across LiDAR, CPU AOV
@@ -1005,14 +992,18 @@ mod tests {
         let small_basis = small_plate.extract_modal_frequencies(8, 2.0e5, 4.0, 2e-6);
         let large_basis = large_plate.extract_modal_frequencies(8, 2.0e5, 4.0, 2e-6);
 
-        let small_hit = surface_impact_to_custom_modal(
+        let lowest = |hit: &FoleyEvent| match hit {
+            FoleyEvent::Struck { modes, .. } => modes[0].freq_hz,
+            other => panic!("{other:?}"),
+        };
+        let small_hit = strike_membrane(
             &small_basis,
             2 * 6 + 2,
             Time::from_flicks(FLICKS_PER_SECOND / 20),
             60.0,
             [0.0, 0.2, 0.0],
         );
-        let large_hit = surface_impact_to_custom_modal(
+        let large_hit = strike_membrane(
             &large_basis,
             2 * 6 + 2,
             Time::from_flicks(FLICKS_PER_SECOND / 20),
@@ -1020,14 +1011,14 @@ mod tests {
             [0.0, 0.2, 0.0],
         );
         assert!(
-            small_hit.modes[0].freq_hz > large_hit.modes[0].freq_hz * 2.5,
+            lowest(&small_hit) > lowest(&large_hit) * 2.5,
             "smaller plate must resonate at much higher fundamental frequency ({} vs {})",
-            small_hit.modes[0].freq_hz,
-            large_hit.modes[0].freq_hz
+            lowest(&small_hit),
+            lowest(&large_hit)
         );
 
-        let pcm_small = synthesize_surface_modal_foley(&[small_hit], 0.4, FoleyListener::default());
-        let pcm_large = synthesize_surface_modal_foley(&[large_hit], 0.4, FoleyListener::default());
+        let pcm_small = synthesize_foley(&[small_hit], 0.4, FoleyListener::default());
+        let pcm_large = synthesize_foley(&[large_hit], 0.4, FoleyListener::default());
         let fp_small = kerf_audio::atlas::extract_fingerprint(&pcm_small);
         let fp_large = kerf_audio::atlas::extract_fingerprint(&pcm_large);
         assert!(

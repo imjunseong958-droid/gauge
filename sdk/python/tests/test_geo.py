@@ -67,6 +67,19 @@ class TestGeoDagSpec(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("KERF_BIN"), "set KERF_BIN to run live engine Geo tests")
 class TestGeoLiveEngine(unittest.TestCase):
+    def test_a_struck_solid_rings_by_its_size_and_plays_on_a_timeline(self) -> None:
+        def lowest(scale: float) -> float:
+            bar = kpy.Geo.box(size=(0.2 * scale, 0.01 * scale, 0.03 * scale))
+            hits = bar.strike(
+                (0.0, 1.0, 0.0),
+                {"point": (0.09, 1.0, 0.0), "time_sec": 0.5, "contact_ms": 1.0},
+                material="metal",
+            )
+            self.assertEqual([h["kind"] for h in hits], ["struck", "struck"])
+            return float(hits[0]["modes"][0]["freq_hz"])
+
+        self.assertAlmostEqual(lowest(1.0) / lowest(2.0), 2.0, places=5)
+
     def test_inspect_and_save_fractured_vdb_asset(self) -> None:
         asset = (
             kpy.Geo.sphere(radius=1.0, subdivisions=2)

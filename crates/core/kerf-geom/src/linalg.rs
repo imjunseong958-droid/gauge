@@ -1,7 +1,9 @@
 //! Dense linear algebra on small systems, one copy for every crate: Gaussian elimination with
 //! partial pivoting ([`solve_gepp`], [`solve_gepp_dense`]), Cholesky for symmetric positive
-//! definite systems ([`solve_spd`]) and cyclic Jacobi for symmetric eigenproblems
-//! ([`symmetric_eigen`]), from Golub & Van Loan, *Matrix Computations* (3.4, 4.2, 8.5).
+//! definite systems ([`solve_spd`]) and, for symmetric eigenproblems, cyclic Jacobi
+//! ([`symmetric_eigen`]) or, from about a hundred unknowns up, reduction to a tridiagonal matrix
+//! ([`symmetric_eigen_tridiagonal`]), from Golub & Van Loan, *Matrix Computations* (3.4, 4.2,
+//! 8.3, 8.5).
 //!
 //! Each routine performs the floating-point operations of the copies it replaced in the order
 //! they did, so a caller that moved here computes what it computed before, bit for bit. Where
@@ -86,7 +88,8 @@ fn gepp_in_place(a: &mut [f64], b: &mut [f64], x: &mut [f64], n: usize, pivot_fl
 }
 
 /// Dot product in four lanes, which the compiler can vectorise.
-fn lanes_dot(a: &[f64], b: &[f64]) -> f64 {
+#[inline]
+pub fn lanes_dot(a: &[f64], b: &[f64]) -> f64 {
     let mut lanes = [0.0f64; 4];
     let ((a4, rest_a), (b4, rest_b)) = (a.as_chunks::<4>(), b.as_chunks::<4>());
     for (x, y) in a4.iter().zip(b4) {
@@ -216,6 +219,115 @@ pub fn symmetric_eigen_sweeps(a: &[f64], n: usize, max_sweeps: usize) -> (Vec<f6
     (values, vectors)
 }
 
+/// [`symmetric_eigen`] for a large matrix: Householder reflections to a tridiagonal matrix, then
+/// implicit QL with Wilkinson's shift. Jacobi's sweeps cost several times as much from about a
+/// hundred unknowns up.
+#[inline]
+pub fn symmetric_eigen_tridiagonal(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut m = a.to_vec();
+    let mut off = vec![0.0f64; n];
+    // Column k is reflected onto its first entry below the diagonal. The reflection `I − v vᵀ`
+    // (`|v|² = 2`) is kept in row k.
+    let mut reflections: Vec<Vec<f64>> = Vec::with_capacity(n);
+    for k in 0..n.saturating_sub(2) {
+        let mut v: Vec<f64> = m[k * n + k + 1..(k + 1) * n].to_vec();
+        let size = lanes_dot(&v, &v).sqrt();
+        if size == 0.0 {
+            reflections.push(Vec::new());
+            continue;
+        }
+        let to = if v[0] > 0.0 { -size } else { size };
+        off[k] = to;
+        v[0] -= to;
+        let scale = (2.0 / lanes_dot(&v, &v)).sqrt();
+        v.iter_mut().for_each(|x| *x *= scale);
+        // `m ← m − v wᵀ − w vᵀ` on what is left, with `w = m v − ½ (vᵀ m v) v`.
+        let start = k + 1;
+        let mut w: Vec<f64> = (start..n)
+            .map(|r| lanes_dot(&m[r * n + start..(r + 1) * n], &v))
+            .collect();
+        let half = 0.5 * lanes_dot(&v, &w);
+        w.iter_mut().zip(&v).for_each(|(w, v)| *w -= half * v);
+        for r in start..n {
+            let (vr, wr) = (v[r - start], w[r - start]);
+            let row = &mut m[r * n + start..(r + 1) * n];
+            for ((x, v), w) in row.iter_mut().zip(&v).zip(&w) {
+                *x -= vr * w + wr * v;
+            }
+        }
+        reflections.push(v);
+    }
+    if n >= 2 {
+        off[n - 2] = m[(n - 2) * n + n - 1];
+    }
+    let mut diagonal: Vec<f64> = (0..n).map(|i| m[i * n + i]).collect();
+    // Eigenvectors in rows, so that each rotation runs along memory: the reflections' product
+    // first, from the last to the first.
+    let mut rows = vec![0.0f64; n * n];
+    (0..n).for_each(|i| rows[i * n + i] = 1.0);
+    for (k, v) in reflections.iter().enumerate().rev() {
+        if v.is_empty() {
+            continue;
+        }
+        let start = k + 1;
+        for r in start..n {
+            let row = &mut rows[r * n + start..(r + 1) * n];
+            let along = lanes_dot(row, v);
+            row.iter_mut().zip(v).for_each(|(x, v)| *x -= along * v);
+        }
+    }
+    for low in 0..n {
+        for _ in 0..60 {
+            let split = (low..n - 1)
+                .find(|&k| {
+                    off[k].abs() <= f64::EPSILON * (diagonal[k].abs() + diagonal[k + 1].abs())
+                })
+                .unwrap_or(n - 1);
+            if split == low {
+                break;
+            }
+            let g = (diagonal[low + 1] - diagonal[low]) / (2.0 * off[low]);
+            let mut r = g.hypot(1.0);
+            let mut g = diagonal[split] - diagonal[low] + off[low] / (g + r.copysign(g));
+            let (mut s, mut c, mut p) = (1.0, 1.0, 0.0);
+            let mut whole = true;
+            for i in (low..split).rev() {
+                let f = s * off[i];
+                let b = c * off[i];
+                r = f.hypot(g);
+                off[i + 1] = r;
+                if r == 0.0 {
+                    diagonal[i + 1] -= p;
+                    off[split] = 0.0;
+                    whole = false;
+                    break;
+                }
+                s = f / r;
+                c = g / r;
+                let d = diagonal[i + 1] - p;
+                r = (diagonal[i] - d) * s + 2.0 * c * b;
+                p = s * r;
+                diagonal[i + 1] = d + p;
+                g = c * r - b;
+                let (upper, lower) = rows.split_at_mut((i + 1) * n);
+                for (x, y) in upper[i * n..].iter_mut().zip(&mut lower[..n]) {
+                    (*x, *y) = (c * *x - s * *y, s * *x + c * *y);
+                }
+            }
+            if whole {
+                diagonal[low] -= p;
+                off[low] = g;
+                off[split] = 0.0;
+            }
+        }
+    }
+    let mut rank: Vec<usize> = (0..n).collect();
+    rank.sort_by(|&x, &y| diagonal[x].total_cmp(&diagonal[y]));
+    let values = rank.iter().map(|&j| diagonal[j]).collect();
+    let vectors = (0..n * n).map(|i| rows[rank[i % n] * n + i / n]).collect();
+    (values, vectors)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +349,48 @@ mod tests {
             a[i * n + i] += 2.0 * n as f64 * a[i * n + i].signum().max(0.5);
         }
         a
+    }
+
+    /// Reduction to a tridiagonal matrix finds what Jacobi finds, repeated and zero eigenvalues
+    /// included, and its vectors are orthonormal eigenvectors.
+    #[test]
+    fn both_symmetric_eigensolvers_agree() {
+        for n in [1usize, 2, 3, 24] {
+            for blocks in [false, true] {
+                let a: Vec<f64> = (0..n * n)
+                    .map(|k| {
+                        let (r, c) = ((k / n).min(k % n), (k / n).max(k % n));
+                        match blocks {
+                            // Two by two blocks of ones: eigenvalues 0 and 2, over and over.
+                            true => f64::from(u8::from(r / 2 == c / 2)),
+                            false => {
+                                ((r * 7 + c * 13) as f64).sin() + if r == c { 3.0 } else { 0.0 }
+                            }
+                        }
+                    })
+                    .collect();
+                let (expected, _) = symmetric_eigen(&a, n);
+                let (values, vectors) = symmetric_eigen_tridiagonal(&a, n);
+                let column =
+                    |j: usize| -> Vec<f64> { (0..n).map(|i| vectors[i * n + j]).collect() };
+                for j in 0..n {
+                    assert!(
+                        (values[j] - expected[j]).abs() < 1e-12,
+                        "{values:?} {expected:?}"
+                    );
+                    let v = column(j);
+                    let left = mat_vec(&a, n, &v);
+                    assert!(left
+                        .iter()
+                        .zip(&v)
+                        .all(|(l, v)| (l - values[j] * v).abs() < 1e-12));
+                    for k in 0..n {
+                        let along: f64 = v.iter().zip(column(k)).map(|(x, y)| x * y).sum();
+                        assert!((along - f64::from(u8::from(j == k))).abs() < 1e-12);
+                    }
+                }
+            }
+        }
     }
 
     proptest::proptest! {

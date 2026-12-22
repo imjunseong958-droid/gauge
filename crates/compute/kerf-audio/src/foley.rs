@@ -156,7 +156,7 @@ impl ModalMaterial {
 ///
 /// Unifies rigid-body impacts, fracture breaks, stick-slip sliding friction, cloth rustle, and
 /// fluid/MPM turbulence splashes on a single exact `Flicks` timeline.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FoleyEvent {
     /// Instantaneous impact excited by impulse magnitude `impulse` (N·s).
@@ -221,6 +221,19 @@ pub enum FoleyEvent {
         #[serde(default)]
         viscosity: f64,
     },
+    /// A body struck where only its own modes sound, worked out from its shape by the caller
+    /// (`strikes` of a `geo` scene request). Unlike an [`Self::Impact`] it adds no noise of the
+    /// blow: how hard the touch was is already in the modes' gains.
+    Struck {
+        #[serde(with = "time_secs_serde")]
+        time: Time,
+        impulse: f64,
+        #[serde(default)]
+        position: [f64; 3],
+        modes: Vec<ModalMode>,
+        #[serde(default = "default_pitch_scale")]
+        pitch_scale: f64,
+    },
 }
 
 fn default_pitch_scale() -> f64 {
@@ -238,37 +251,54 @@ fn default_softness() -> f64 {
 impl FoleyEvent {
     /// Exact `Flicks` timestamp of this physical excitation.
     #[inline]
-    pub const fn time(self) -> Time {
+    pub const fn time(&self) -> Time {
         match self {
             Self::Impact { time, .. }
             | Self::Fracture { time, .. }
             | Self::Friction { time, .. }
             | Self::ClothRustle { time, .. }
-            | Self::FluidTurbulence { time, .. } => time,
+            | Self::FluidTurbulence { time, .. }
+            | Self::Struck { time, .. } => *time,
         }
     }
 
     /// 3D world position of this physical excitation.
     #[inline]
-    pub const fn position(self) -> [f64; 3] {
+    pub const fn position(&self) -> [f64; 3] {
         match self {
             Self::Impact { position, .. }
             | Self::Fracture { position, .. }
             | Self::Friction { position, .. }
             | Self::ClothRustle { position, .. }
-            | Self::FluidTurbulence { position, .. } => position,
+            | Self::FluidTurbulence { position, .. }
+            | Self::Struck { position, .. } => *position,
         }
     }
 
     /// Return a copy of this event placed at `new_time`.
     #[inline]
-    pub const fn with_time(mut self, new_time: Time) -> Self {
+    pub fn with_time(mut self, new_time: Time) -> Self {
         match &mut self {
             Self::Impact { time, .. }
             | Self::Fracture { time, .. }
             | Self::Friction { time, .. }
             | Self::ClothRustle { time, .. }
-            | Self::FluidTurbulence { time, .. } => *time = new_time,
+            | Self::FluidTurbulence { time, .. }
+            | Self::Struck { time, .. } => *time = new_time,
+        }
+        self
+    }
+
+    /// Return a copy of this event at `new_position`.
+    #[inline]
+    pub fn with_position(mut self, new_position: [f64; 3]) -> Self {
+        match &mut self {
+            Self::Impact { position, .. }
+            | Self::Fracture { position, .. }
+            | Self::Friction { position, .. }
+            | Self::ClothRustle { position, .. }
+            | Self::FluidTurbulence { position, .. }
+            | Self::Struck { position, .. } => *position = new_position,
         }
         self
     }
@@ -278,7 +308,9 @@ impl FoleyEvent {
     pub fn with_rate_scale(mut self, rate_abs: f64) -> Self {
         let r = rate_abs.clamp(0.15, 4.0);
         match &mut self {
-            Self::Impact { pitch_scale, .. } | Self::Fracture { pitch_scale, .. } => {
+            Self::Impact { pitch_scale, .. }
+            | Self::Fracture { pitch_scale, .. }
+            | Self::Struck { pitch_scale, .. } => {
                 *pitch_scale = (*pitch_scale * r).clamp(0.2, 4.0);
             }
             Self::Friction {
@@ -347,17 +379,6 @@ impl Default for FoleyListener {
 
 use rayon::prelude::*;
 
-/// Geometry-driven or custom modal bank event (e.g. extracted from a 3D mesh's DEC
-/// `CotangentOperator` generalized eigenmodes $K \phi = \omega^2 M \phi$).
-#[derive(Clone, Debug, PartialEq)]
-pub struct CustomModalImpact {
-    pub time: Time,
-    pub impulse: f64,
-    pub position: [f64; 3],
-    pub modes: Vec<ModalMode>,
-    pub pitch_scale: f64,
-}
-
 /// Precomputed 2-pole damped complex resonator ($z_{n+1} = z_n \cdot r e^{i\omega}$).
 #[derive(Clone, Copy)]
 struct ModalPhasor {
@@ -399,6 +420,8 @@ struct ModalImpactSpec<'a> {
     impulse: f64,
     position: [f64; 3],
     modes: &'a [ModalMode],
+    /// The modes alone, from rest and for as long as they last: no noise of the blow.
+    bare: bool,
     pitch_scale: f64,
 }
 
@@ -413,6 +436,7 @@ fn render_modal_impact_slice(
         impulse,
         position,
         modes,
+        bare,
         pitch_scale,
     } = spec;
     if !impulse.is_finite() || impulse <= 0.0 || start_sample >= total_frames || modes.is_empty() {
@@ -433,7 +457,7 @@ fn render_modal_impact_slice(
         if f.is_finite() && f > 1.0 && f < nyquist_guard && m.gain.is_finite() && m.gain != 0.0 {
             let decay = m.decay_rate.max(0.5);
             min_decay = min_decay.min(decay);
-            let phase = mi as f64 * 0.618;
+            let phase = if bare { 0.0 } else { mi as f64 * 0.618 };
             phasors.push(ModalPhasor::new(f, decay, m.gain, phase, inv_sr));
         }
     }
@@ -441,8 +465,9 @@ fn render_modal_impact_slice(
         return None;
     }
 
-    // Synthesize until lowest-decay mode drops below -60 dB (max 1.5 s).
-    let tail_sec = (6.9 / min_decay.max(1.0)).min(1.5);
+    // Synthesize until the slowest mode drops below -60 dB.
+    let longest = if bare { 20.0 } else { 1.5 };
+    let tail_sec = (6.9 / min_decay.max(if bare { 0.0 } else { 1.0 })).min(longest);
     let n_samples = ((tail_sec * f64::from(RATE)).ceil() as usize).min(total_frames - start_sample);
     if n_samples == 0 {
         return None;
@@ -465,7 +490,7 @@ fn render_modal_impact_slice(
         for ph in &mut phasors {
             sample += ph.next_sin();
         }
-        if s < click_samples {
+        if s < click_samples && !bare {
             noise_state = noise_state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
@@ -483,12 +508,12 @@ fn render_modal_impact_slice(
 
 fn render_foley_event(
     ev_idx: usize,
-    ev: FoleyEvent,
+    ev: &FoleyEvent,
     total_frames: usize,
     listener: FoleyListener,
 ) -> Option<(usize, Vec<f32>)> {
     let inv_sr = 1.0 / f64::from(RATE);
-    match ev {
+    match *ev {
         FoleyEvent::Impact {
             time,
             impulse,
@@ -504,6 +529,7 @@ fn render_foley_event(
                     impulse,
                     position,
                     modes: material.modes(),
+                    bare: false,
                     pitch_scale,
                 },
                 total_frames,
@@ -526,6 +552,7 @@ fn render_foley_event(
                     impulse: impulse.abs().max(0.1),
                     position,
                     modes: material.modes(),
+                    bare: false,
                     pitch_scale: pitch_scale * 1.15,
                 },
                 total_frames,
@@ -754,6 +781,25 @@ fn render_foley_event(
             }
             Some((start_sample, buf))
         }
+        FoleyEvent::Struck {
+            time,
+            impulse,
+            position,
+            ref modes,
+            pitch_scale,
+        } => render_modal_impact_slice(
+            ModalImpactSpec {
+                ev_idx,
+                start_sample: sample_of(time).max(0) as usize,
+                impulse,
+                position,
+                modes,
+                bare: true,
+                pitch_scale,
+            },
+            total_frames,
+            listener,
+        ),
     }
 }
 
@@ -774,7 +820,7 @@ pub fn warp_foley_events(
     }
     let to = obs_duration.max(Time::ZERO);
     let mut out = Vec::with_capacity(events.len());
-    for &ev in events {
+    for ev in events {
         for pre in warp.preimage_in(ev.time(), Time::ZERO, to) {
             match pre {
                 kerf_model::Preimage::Instant(obs_t) => {
@@ -782,14 +828,14 @@ pub fn warp_foley_events(
                         continue;
                     }
                     let rate_abs = warp.rate_at(obs_t).abs().clamp(0.15, 4.0);
-                    out.push(ev.with_time(obs_t).with_rate_scale(rate_abs));
+                    out.push(ev.clone().with_time(obs_t).with_rate_scale(rate_abs));
                 }
                 kerf_model::Preimage::Interval(t0, _t1) => {
                     if t0.flicks() < 0 {
                         continue;
                     }
                     // Bullet-time freeze plateau: emit time-dilated cue at plateau onset.
-                    out.push(ev.with_time(t0).with_rate_scale(0.25));
+                    out.push(ev.clone().with_time(t0).with_rate_scale(0.25));
                 }
             }
         }
@@ -871,87 +917,13 @@ where
         reference_impulse: FoleyListener::default().reference_impulse,
     };
 
-    for (ev_idx, &ev) in events.iter().enumerate() {
-        let transfer = transfer_for(ev_idx, &ev);
+    for (ev_idx, ev) in events.iter().enumerate() {
+        let transfer = transfer_for(ev_idx, ev);
         // Render dry event centered at origin (so `AcousticTransferNode` owns 100% of distance,
         // occlusion, Doppler, early reflections, and late reverb).
-        let centered_ev = match ev {
-            FoleyEvent::Impact {
-                time,
-                impulse,
-                material,
-                pitch_scale,
-                ..
-            } => FoleyEvent::Impact {
-                time,
-                impulse,
-                position: [0.0; 3],
-                material,
-                pitch_scale,
-            },
-            FoleyEvent::Fracture {
-                time,
-                impulse,
-                shard_count,
-                material,
-                pitch_scale,
-                ..
-            } => FoleyEvent::Fracture {
-                time,
-                impulse,
-                shard_count,
-                position: [0.0; 3],
-                material,
-                pitch_scale,
-            },
-            FoleyEvent::Friction {
-                time,
-                duration_sec,
-                normal_force,
-                slip_speed,
-                material,
-                ..
-            } => FoleyEvent::Friction {
-                time,
-                duration_sec,
-                normal_force,
-                slip_speed,
-                position: [0.0; 3],
-                material,
-            },
-            FoleyEvent::ClothRustle {
-                time,
-                duration_sec,
-                speed,
-                area_strain,
-                softness,
-                ..
-            } => FoleyEvent::ClothRustle {
-                time,
-                duration_sec,
-                speed,
-                area_strain,
-                position: [0.0; 3],
-                softness,
-            },
-            FoleyEvent::FluidTurbulence {
-                time,
-                duration_sec,
-                kinetic_energy,
-                splash_rate,
-                viscosity,
-                ..
-            } => FoleyEvent::FluidTurbulence {
-                time,
-                duration_sec,
-                kinetic_energy,
-                splash_rate,
-                position: [0.0; 3],
-                viscosity,
-            },
-        };
+        let centered_ev = ev.clone().with_position([0.0; 3]);
         let Some((start_sample, dry_stereo)) =
-            render_foley_event(ev_idx, centered_ev, total_frames, dry_listener)
+            render_foley_event(ev_idx, &centered_ev, total_frames, dry_listener)
         else {
             continue;
         };
@@ -1007,13 +979,13 @@ pub fn synthesize_foley(
         events
             .par_iter()
             .enumerate()
-            .map(|(i, &ev)| render_foley_event(i, ev, total_frames, listener))
+            .map(|(i, ev)| render_foley_event(i, ev, total_frames, listener))
             .collect()
     } else {
         events
             .iter()
             .enumerate()
-            .map(|(i, &ev)| render_foley_event(i, ev, total_frames, listener))
+            .map(|(i, ev)| render_foley_event(i, ev, total_frames, listener))
             .collect()
     };
 
@@ -1025,70 +997,6 @@ pub fn synthesize_foley(
     }
 
     // Soft-clip limiter prevents harsh digital wrap while keeping quiet impacts linear.
-    for s in &mut out {
-        *s = s.tanh();
-    }
-    out
-}
-
-/// Synthesize geometry-driven [`CustomModalImpact`] events (e.g. from DEC mesh eigenmodes) into a
-/// deterministic 48 kHz stereo PCM buffer using the same 2-pole complex phasor bank.
-pub fn synthesize_custom_modal_foley(
-    events: &[CustomModalImpact],
-    duration_sec: f64,
-    listener: FoleyListener,
-) -> Vec<f32> {
-    let total_frames = ((duration_sec.max(0.0) * f64::from(RATE)).ceil() as usize).max(1);
-    let mut out = vec![0.0f32; total_frames * CHANNELS];
-
-    let rendered: Vec<Option<(usize, Vec<f32>)>> = if events.len() >= 4 {
-        events
-            .par_iter()
-            .enumerate()
-            .map(|(i, ev)| {
-                let start = sample_of(ev.time).max(0) as usize;
-                render_modal_impact_slice(
-                    ModalImpactSpec {
-                        ev_idx: i,
-                        start_sample: start,
-                        impulse: ev.impulse,
-                        position: ev.position,
-                        modes: &ev.modes,
-                        pitch_scale: ev.pitch_scale,
-                    },
-                    total_frames,
-                    listener,
-                )
-            })
-            .collect()
-    } else {
-        events
-            .iter()
-            .enumerate()
-            .map(|(i, ev)| {
-                let start = sample_of(ev.time).max(0) as usize;
-                render_modal_impact_slice(
-                    ModalImpactSpec {
-                        ev_idx: i,
-                        start_sample: start,
-                        impulse: ev.impulse,
-                        position: ev.position,
-                        modes: &ev.modes,
-                        pitch_scale: ev.pitch_scale,
-                    },
-                    total_frames,
-                    listener,
-                )
-            })
-            .collect()
-    };
-
-    for (start_sample, slice) in rendered.into_iter().flatten() {
-        let base = start_sample * CHANNELS;
-        for (dst, &src) in out[base..base + slice.len()].iter_mut().zip(&slice) {
-            *dst += src;
-        }
-    }
     for s in &mut out {
         *s = s.tanh();
     }
@@ -1216,8 +1124,8 @@ mod tests {
         ];
 
         // 1. All excitation kinds synthesize audibly and stay finite.
-        for ev in events {
-            let pcm = synthesize_foley(&[ev], 0.6, FoleyListener::default());
+        for ev in &events {
+            let pcm = synthesize_foley(std::slice::from_ref(ev), 0.6, FoleyListener::default());
             let peak = pcm.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
             assert!(
                 peak > 1e-2,
@@ -1286,5 +1194,39 @@ mod tests {
             rms(&clear_pcm),
             rms(&occ_pcm)
         );
+    }
+    #[test]
+    fn a_struck_body_sounds_its_own_modes_alone() {
+        let struck = FoleyEvent::Struck {
+            time: Time::from_seconds(0.1).unwrap(),
+            impulse: 5.0,
+            position: [0.0; 3],
+            modes: vec![ModalMode {
+                freq_hz: 1000.0,
+                decay_rate: 2.0,
+                gain: 1.0,
+            }],
+            pitch_scale: 1.0,
+        };
+        let json = serde_json::to_string(&struck).unwrap();
+        assert_eq!(serde_json::from_str::<FoleyEvent>(&json).unwrap(), struck);
+
+        let pcm = synthesize_foley(&[struck], 3.0, FoleyListener::default());
+        let left: Vec<f64> = pcm.iter().step_by(2).map(|x| f64::from(*x)).collect();
+        assert!(left[..4800].iter().all(|x| *x == 0.0));
+        let peak = |from: usize| {
+            left[from..from + 480]
+                .iter()
+                .fold(0.0f64, |m, x| m.max(x.abs()))
+        };
+        // It rings on past the second and a half a material's own bank is given, at its rate.
+        let fall = (peak(4800 + 96_000) / peak(4800 + 4800)).ln() / 1.9;
+        assert!((fall + 2.0).abs() < 0.02, "{fall}");
+        // A pure tone: nothing is left once the tone's own recurrence is taken out.
+        let (r, w) = ((-2.0f64 / 48_000.0).exp(), std::f64::consts::TAU / 48.0);
+        for n in 4900..9000 {
+            let rest = left[n + 1] - 2.0 * r * w.cos() * left[n] + r * r * left[n - 1];
+            assert!(rest.abs() < 2e-3 * peak(4800), "{n}: {rest}");
+        }
     }
 }

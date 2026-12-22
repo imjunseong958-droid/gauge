@@ -25,6 +25,10 @@ use kerf_kernel::wrangle::{apply_wrangle_with_eval, WrangleTarget};
 use kerf_media::error::{EngineError, Result};
 use serde::{Deserialize, Serialize};
 
+mod strike;
+
+use self::strike::strike_solid;
+pub use self::strike::{SolidMaterial, SolidStrike};
 use crate::backend::{sim_gpu_backend, PointWrangleRequest};
 use crate::scene_glb::{self, Colour, MaterialSpec, NodeSpec, Op, SceneSpec};
 
@@ -124,6 +128,12 @@ pub struct GeoRequest {
     /// When set, include a 4-class Geometry Spreadsheet summary (up to this many sample rows).
     #[serde(default)]
     pub spreadsheet_rows: Option<usize>,
+    /// Blows on the geometry as one solid body, whose sounds come back as `strikes`.
+    #[serde(default)]
+    pub strikes: Vec<SolidStrike>,
+    /// What the struck body is made of.
+    #[serde(default)]
+    pub solid: Option<SolidMaterial>,
 }
 
 fn default_geo_scene_name() -> String {
@@ -151,6 +161,9 @@ pub struct GeoReport {
     pub constraints: Vec<FractureConstraint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spreadsheet: Option<GeoSpreadsheet>,
+    /// The sound of each asked strike, as `audio.foley` takes it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strikes: Vec<kerf_audio::foley::FoleyEvent>,
 }
 
 fn map_geo_err(node_id: &str, err: impl std::fmt::Display) -> EngineError {
@@ -762,6 +775,17 @@ pub fn run_geo_request(req: &GeoRequest, base_dir: &Path) -> Result<GeoReport> {
     };
 
     let spreadsheet = req.spreadsheet_rows.map(|rows| eval.geo.spreadsheet(rows));
+    let strikes = match (&req.solid, req.strikes.is_empty()) {
+        (_, true) => Vec::new(),
+        (Some(solid), false) => strike_solid(&eval.geo, solid, &req.strikes)
+            .map_err(|e| EngineError::msg(format!("striking `{}`: {e}", req.name)))?,
+        (None, false) => {
+            return Err(EngineError::msg(format!(
+                "striking `{}`: `strikes` needs `solid`, what the body is made of",
+                req.name
+            )))
+        }
+    };
 
     Ok(GeoReport {
         out: out_path,
@@ -779,5 +803,6 @@ pub fn run_geo_request(req: &GeoRequest, base_dir: &Path) -> Result<GeoReport> {
         piece_count,
         constraints: eval.constraints,
         spreadsheet,
+        strikes,
     })
 }

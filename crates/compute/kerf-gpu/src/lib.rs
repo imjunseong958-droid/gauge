@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
 
+mod cascade;
 pub mod depth;
 mod flow;
 pub mod fluid;
@@ -38,6 +39,7 @@ mod slab_cache;
 pub mod vbd;
 pub mod volume;
 
+pub use cascade::{CascadeLight, CascadeVolume};
 pub use fluid::{
     brick_pool_advect_scalar_cpu, brick_pool_jacobi_diffuse_cpu, covector_advect_mac_cpu,
     init_identity_flow_map, init_wave_packet_sgs_state, sparse_advect_scalar_cpu,
@@ -144,6 +146,7 @@ pub struct Gpu {
     fluid_sessions: Mutex<std::collections::VecDeque<fluid::CachedFluidSession>>,
     mpm: OnceLock<Option<mpm::Kernels>>,
     vbd: OnceLock<Option<vbd::Kernels>>,
+    cascade: OnceLock<Option<cascade::Kernels>>,
     slab_cache: Mutex<slab_cache::DeviceSlabCache>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     /// Unified pipeline cache for 5-vec4 point compute shaders (`KernelDomain::Surface` and `KernelDomain::Geometry`).
@@ -1097,6 +1100,7 @@ impl Gpu {
             fluid_sessions: Mutex::new(std::collections::VecDeque::new()),
             mpm: OnceLock::new(),
             vbd: OnceLock::new(),
+            cascade: OnceLock::new(),
             slab_cache: Mutex::default(),
             mask: OnceLock::new(),
             point_kernels: Mutex::new(HashMap::new()),
@@ -4268,6 +4272,7 @@ mod tests {
             ("fluid", fluid::FLUID_WGSL),
             ("mpm", mpm::MPM_WGSL),
             ("vbd", vbd::VBD_WGSL),
+            ("cascade", cascade::CASCADE_WGSL),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");

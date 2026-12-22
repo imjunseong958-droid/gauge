@@ -6,7 +6,6 @@ use super::{
     SparseSpdScalarSystem,
 };
 use kerf_geom::vdb::{SparseVolume, EMPTY_VOLUME_BLOCK, LEAF_DIM};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -251,12 +250,13 @@ pub fn solve_volumetric_rc_dsa(
     cfg: &VolumetricRcDsaConfig,
     accel: Option<&Arc<dyn PhysicsAccelerator>>,
 ) -> VolumetricRcDsaResult {
-    solve_volumetric_rc_dsa_clumped(density, emission_fn, None, None, cfg, accel)
+    solve_volumetric_rc_dsa_clumped(density, emission_fn, None, None, cfg, accel, None)
 }
 
 /// Solve 3D multi-scattering Volumetric Radiance Cascades + GEODE DSA over a sparse [`SparseVolume`]
 /// with optional Track 19 non-exponential optical clumping field $\beta(\mathbf{x}) \in [0, 2]$, and
-/// the solid things `around` and in it.
+/// the solid things `around` and in it. Light goes `on` where one is given, on as fine a grid as
+/// it takes, and here where that has nothing to say.
 pub fn solve_volumetric_rc_dsa_clumped(
     density: &SparseVolume,
     emission_fn: Option<&(dyn Fn([f32; 3]) -> [f32; 3] + Sync)>,
@@ -264,6 +264,7 @@ pub fn solve_volumetric_rc_dsa_clumped(
     around: Option<&VolumetricSurroundings<'_>>,
     cfg: &VolumetricRcDsaConfig,
     accel: Option<&Arc<dyn PhysicsAccelerator>>,
+    on: Option<&dyn VolumetricLightSolver>,
 ) -> VolumetricRcDsaResult {
     if density.blocks.is_empty() || density.dims.contains(&0) {
         return VolumetricRcDsaResult::empty();
@@ -296,7 +297,8 @@ pub fn solve_volumetric_rc_dsa_clumped(
     let hi = [0, 1, 2].map(|a| density.origin[a] + bmax[a] as f32 * block_world);
     let span = [0, 1, 2].map(|a| (hi[a] - lo[a]).max(1e-4));
     let max_span = span[0].max(span[1]).max(span[2]);
-    let target_max = cfg.max_grid_dim.clamp(8, 32);
+    let widest = on.map_or(32, |on| (on.widest() / 4 * 4).max(8));
+    let target_max = cfg.max_grid_dim.clamp(8, widest);
     let h = max_span / (target_max as f32);
     let align4 = |v: f32| -> usize {
         (((v / h).ceil() as usize).max(4).div_ceil(4) * 4).clamp(8, target_max)
@@ -338,19 +340,21 @@ pub fn solve_volumetric_rc_dsa_clumped(
     }
 
     let walls = around.map(|around| VolumetricWalls::of(dims, origin, h, around));
-    solve_volumetric_rc_dsa_grid_clumped(
-        &VolumetricGridInput {
-            dims,
-            origin,
-            voxel_size: h,
-            sigma_t: &sigma_t,
-            emission_rgb: &emission_rgb,
-            clumping_beta: clumping_buf.as_deref(),
-            walls: walls.as_ref(),
-        },
-        cfg,
-        accel,
-    )
+    let input = VolumetricGridInput {
+        dims,
+        origin,
+        voxel_size: h,
+        sigma_t: &sigma_t,
+        emission_rgb: &emission_rgb,
+        clumping_beta: clumping_buf.as_deref(),
+        walls: walls.as_ref(),
+    };
+    let Some(on) = on else {
+        return solve_volumetric_rc_dsa_grid_clumped(&input, cfg, accel);
+    };
+    solve_volumetric_rc_dsa_grid_on(&input, cfg, on).unwrap_or_else(|| {
+        solve_volumetric_rc_dsa_clumped(density, emission_fn, clumping_fn, around, cfg, accel, None)
+    })
 }
 
 /// Borrowed 3D dense grid fields for [`solve_volumetric_rc_dsa_grid_clumped`].
@@ -365,6 +369,14 @@ pub struct VolumetricGridInput<'a> {
     pub clumping_beta: Option<&'a [f32]>,
     /// What stands in and around it.
     pub walls: Option<&'a VolumetricWalls>,
+}
+
+impl<'a> VolumetricGridInput<'a> {
+    fn walls_that_fit(&self) -> Option<&'a VolumetricWalls> {
+        let n = self.sigma_t.len();
+        self.walls
+            .filter(|w| w.faces.len() == n && w.key.len() == n)
+    }
 }
 
 /// Core 3D Volumetric RC-DSA solver over a dense uniform grid (`dims` must each be multiples of 4).
@@ -392,6 +404,52 @@ pub fn solve_volumetric_rc_dsa_grid(
     )
 }
 
+/// The diffusion close to what many scatterings do in `field`, of a channel that goes on `w_ch` of
+/// the time.
+fn diffusion_system(
+    field: &Rc3dField<'_>,
+    w_ch: f64,
+    vef_weights: Option<&[[f64; 3]]>,
+    barriers: Option<&[(usize, usize, f64, f64)]>,
+) -> SparseSpdScalarSystem {
+    let [nx, ny, nz] = field.dims;
+    let n = nx * ny * nz;
+    let h = field.h;
+    if let Some(barriers) = barriers {
+        return SparseSpdScalarSystem::build_grid_cayley_dirac_3d(
+            field.dims,
+            h,
+            field.sigma_t,
+            &vec![w_ch; n],
+            field.clumping,
+            barriers,
+            super::PhysicsCouplingKind::ScalarFlux,
+        );
+    }
+    let void_floor = 1.0 / ((nx.max(ny).max(nz) as f64) * h).max(1e-6);
+    let sigma_a: Vec<f64> = field.sigma_t.iter().map(|&st| st * (1.0 - w_ch)).collect();
+    let diff_axes: Vec<[f64; 3]> = (0..n)
+        .map(|i| {
+            let st_eff = field.sigma_t[i].max(void_floor);
+            let beta_i = field
+                .clumping
+                .map_or(0.0, |cb| f64::from(cb[i].clamp(0.0, 2.0)));
+            // Clumping-consistent 2-pt GGL Phi_3D eliminates thick-cell AND clumped DSA stalling.
+            let phi = phi_cell_factor_3d_clumped(st_eff * h, beta_i);
+            let d0 = phi / (3.0 * st_eff);
+            vef_weights.map_or([d0; 3], |v| v[i].map(|vw| d0 * vw))
+        })
+        .collect();
+    let kind = if vef_weights.is_some() {
+        super::PhysicsCouplingKind::RadiativeAniso
+    } else {
+        super::PhysicsCouplingKind::ScalarFlux
+    };
+    SparseSpdScalarSystem::build_grid_anisotropic_reaction_diffusion_3d(
+        field.dims, h, &sigma_a, &diff_axes, 0.5, kind,
+    )
+}
+
 struct VolumetricDsaChannels {
     is_gray: bool,
     cell_vol: f64,
@@ -407,46 +465,11 @@ impl VolumetricDsaChannels {
         barriers: Option<&[(usize, usize, f64, f64)]>,
         accel: Option<&Arc<dyn PhysicsAccelerator>>,
     ) -> Self {
-        let [nx, ny, nz] = field.dims;
-        let n = nx * ny * nz;
         let h = field.h;
-        let void_floor = 1.0 / ((nx.max(ny).max(nz) as f64) * h).max(1e-6);
         let is_gray = (albedo_tr[0] - albedo_tr[1]).abs() < 1e-4
             && (albedo_tr[1] - albedo_tr[2]).abs() < 1e-4;
         let build_ch = |w_ch: f64| -> (SparseSpdScalarSystem, ScalarSpdPreconditioner) {
-            let sigma_a: Vec<f64> = field.sigma_t.iter().map(|&st| st * (1.0 - w_ch)).collect();
-            let diff_axes: Vec<[f64; 3]> = (0..n)
-                .map(|i| {
-                    let st_eff = field.sigma_t[i].max(void_floor);
-                    let beta_i = field
-                        .clumping
-                        .map_or(0.0, |cb| f64::from(cb[i].clamp(0.0, 2.0)));
-                    // Clumping-consistent 2-pt GGL Phi_3D eliminates thick-cell AND clumped DSA stalling.
-                    let phi = phi_cell_factor_3d_clumped(st_eff * h, beta_i);
-                    let d0 = phi / (3.0 * st_eff);
-                    let vw = vef_weights.map_or([1.0; 3], |v| v[i]);
-                    [d0 * vw[0], d0 * vw[1], d0 * vw[2]]
-                })
-                .collect();
-            let kind = if vef_weights.is_some() {
-                super::PhysicsCouplingKind::RadiativeAniso
-            } else {
-                super::PhysicsCouplingKind::ScalarFlux
-            };
-            let sys = match barriers {
-                Some(barriers) => SparseSpdScalarSystem::build_grid_cayley_dirac_3d(
-                    field.dims,
-                    h,
-                    field.sigma_t,
-                    &vec![w_ch; n],
-                    field.clumping,
-                    barriers,
-                    super::PhysicsCouplingKind::ScalarFlux,
-                ),
-                None => SparseSpdScalarSystem::build_grid_anisotropic_reaction_diffusion_3d(
-                    field.dims, h, &sigma_a, &diff_axes, 0.5, kind,
-                ),
-            };
+            let sys = diffusion_system(field, w_ch, vef_weights, barriers);
             let pre = ScalarSpdPreconditioner::build(&sys, Some(field.dims), accel);
             (sys, pre)
         };
@@ -519,63 +542,16 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
     cfg: &VolumetricRcDsaConfig,
     accel: Option<&Arc<dyn PhysicsAccelerator>>,
 ) -> VolumetricRcDsaResult {
-    let (dims, origin, voxel_size) = (input.dims, input.origin, input.voxel_size);
-    let (sigma_t, emission_rgb) = (input.sigma_t, input.emission_rgb);
+    let Some(posed) = PosedVolume::of(input, cfg) else {
+        return VolumetricRcDsaResult::empty();
+    };
+    let dims = input.dims;
     let [nx, ny, nz] = dims;
     let n = nx * ny * nz;
-    if n == 0 || sigma_t.len() != n || emission_rgb.len() != n {
-        return VolumetricRcDsaResult::empty();
-    }
-    let clumping = input.clumping_beta.filter(|b| b.len() == n);
-    let walls = input
-        .walls
-        .filter(|w| w.faces.len() == n && w.key.len() == n);
-    let faces = walls.map(|w| w.faces.as_slice());
-    let barriers = walls.map(|w| w.barriers(dims));
-    let h = f64::from(voxel_size.max(1e-6));
+    let (h, albedo_tr, env_cfg) = (posed.h, posed.albedo_tr, posed.env);
+    let (sigma_tr, q_ext) = (&posed.sigma_tr, &posed.q_ext);
+    let barriers = input.walls_that_fit().map(|w| w.barriers(dims));
     let void_floor = 1.0 / ((nx.max(ny).max(nz) as f64) * h).max(1e-6);
-    let albedo = [0, 1, 2].map(|c| f64::from(cfg.smoke_albedo[c].clamp(0.0, 1.0)));
-    let g_aniso = f64::from(cfg.phase_g.clamp(-0.95, 0.95));
-    let (tr_scale, albedo_tr) = transport_corrected_params(albedo, g_aniso);
-    let sigma_tr: Vec<f64> = sigma_t.iter().map(|&st| st * tr_scale).collect();
-    let l_dir = normalize3_f64([0, 1, 2].map(|c| f64::from(cfg.light_dir[c])));
-    let key_iso =
-        [0, 1, 2].map(|c| f64::from(cfg.light_radiance[c].max(0.0)) / (4.0 * std::f64::consts::PI));
-    let has_key = key_iso[0] + key_iso[1] + key_iso[2] > 1e-12;
-    let env_cfg = Rc3dEnv {
-        sky: [0, 1, 2].map(|c| f64::from(cfg.sky_ambient[c].max(0.0))),
-        ground: [0, 1, 2].map(|c| f64::from(cfg.ground_ambient[c].max(0.0))),
-    };
-
-    let max_reach = ((nx * nx + ny * ny + nz * nz) as f64).sqrt() + 2.0;
-    let shadow_field = Rc3dField {
-        dims,
-        h,
-        sigma_t: &sigma_tr,
-        clumping,
-        walls: None, // Its own way in the walls, not the cells', is `VolumetricWalls::key`.
-        total_src: &[],
-    };
-    let q_ext: Vec<[f64; 3]> = (0..n)
-        .into_par_iter()
-        .map(|id| {
-            let mut q = emission_rgb[id];
-            if has_key && sigma_tr[id] > 1e-12 {
-                let p0 = [
-                    (id % nx) as f64 + 0.5,
-                    ((id / nx) % ny) as f64 + 0.5,
-                    (id / (nx * ny)) as f64 + 0.5,
-                ];
-                let p1 = [0, 1, 2].map(|a| p0[a] + max_reach * l_dir[a]);
-                let (_, trans, _) = trace_segment_3d_rgb(&shadow_field, p0, p1, false);
-                let trans = trans * walls.map_or(1.0, |w| f64::from(w.key[id]));
-                for c in 0..3 {
-                    q[c] += sigma_tr[id] * albedo_tr[c] * key_iso[c] * trans;
-                }
-            }
-            q
-        })
-        .collect();
 
     let dir_levels = build_rc3d_direction_levels();
     let sweep_rgb = |j_flat: &[f64], inc_ext: bool| -> Vec<f64> {
@@ -587,14 +563,7 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
                 src[i][c] = st * albedo_tr[c] * j_flat[c * n + i] + ext;
             }
         }
-        let field = Rc3dField {
-            dims,
-            h,
-            sigma_t: &sigma_tr,
-            clumping,
-            walls: faces,
-            total_src: &src,
-        };
+        let field = posed.field(input, &src);
         let j_rgb = rc3d_sweep_rgb(&field, &dir_levels, env_cfg, inc_ext, cfg.bilinear_fix);
         let mut out = vec![0.0; 3 * n];
         for i in 0..n {
@@ -607,14 +576,7 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
 
     // Initial formal sweep also extracts free level-0 discrete Eddington directional weights (zero extra rays).
     let (j0_rgb, edd_free) = {
-        let field = Rc3dField {
-            dims,
-            h,
-            sigma_t: &sigma_tr,
-            clumping,
-            walls: faces,
-            total_src: &q_ext,
-        };
+        let field = posed.field(input, q_ext);
         rc3d_sweep_moments_rgb(&field, &dir_levels, env_cfg, true, cfg.bilinear_fix)
     };
     let mut j0 = vec![0.0; 3 * n];
@@ -632,7 +594,7 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
         (0..n)
             .map(|id| {
                 let st_eff = sigma_tr[id].max(void_floor);
-                let stream_cap = (3.0 * (1.0 - w_mean).max(0.0))
+                let stream_cap = (3.0f64 * (1.0 - w_mean).max(0.0))
                     .sqrt()
                     .max((-st_eff * h).exp())
                     .clamp(0.0, 0.92);
@@ -645,14 +607,7 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
     };
 
     let dsa = VolumetricDsaChannels::build(
-        &Rc3dField {
-            dims,
-            h,
-            sigma_t: &sigma_tr,
-            clumping,
-            walls: faces,
-            total_src: &[],
-        },
+        &posed.field(input, &[]),
         albedo_tr,
         cfg.use_vef_anisotropy.then_some(vef_weights.as_slice()),
         barriers.as_deref(),
@@ -667,7 +622,7 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
             let tv = sweep_rgb(v, false);
             (0..(3 * n)).map(|i| v[i] - tv[i]).collect()
         },
-        |r| dsa.apply(r, &sigma_tr, cfg.dsa_mode),
+        |r| dsa.apply(r, sigma_tr, cfg.dsa_mode),
         cfg.restart,
         cfg.max_sweeps.max(2),
         cfg.tol,
@@ -685,34 +640,8 @@ pub fn solve_volumetric_rc_dsa_grid_clumped(
         sweeps += 1;
     }
 
-    let mut fluence_rgb = Vec::with_capacity(n);
-    let mut radiative_heat_source = Vec::with_capacity(n);
-    let four_pi = 4.0 * std::f64::consts::PI;
-    for i in 0..n {
-        let jr = j_sol[i].max(0.0);
-        let jg = j_sol[n + i].max(0.0);
-        let jb = j_sol[2 * n + i].max(0.0);
-        fluence_rgb.push([jr as f32, jg as f32, jb as f32]);
-        let st = sigma_t[i];
-        let heat = four_pi
-            * (((st * (1.0 - albedo[0]) * jr - emission_rgb[i][0])
-                + (st * (1.0 - albedo[1]) * jg - emission_rgb[i][1])
-                + (st * (1.0 - albedo[2]) * jb - emission_rgb[i][2]))
-                / 3.0);
-        radiative_heat_source.push(heat as f32);
-    }
-
-    VolumetricRcDsaResult {
-        dims,
-        origin,
-        voxel_size,
-        fluence_rgb,
-        radiative_heat_source,
-        sweeps,
-        rel_res: fg.rel_res,
-        accelerator_used: accel_used,
-        walls: walls.cloned(),
-    }
+    let light = |i: usize| [j_sol[i], j_sol[n + i], j_sol[2 * n + i]];
+    posed.lit(input, light, sweeps, fg.rel_res, accel_used)
 }
 
 /// Track 17 — Single-shot 3D Volumetric Redheffer `(R, T)` Star-Product Cascade summing infinite
@@ -877,11 +806,17 @@ pub fn solve_volumetric_rc_dsa_adjoint_ift(
     }
 }
 
+mod posed;
 mod sweep;
 mod walls;
+use posed::PosedVolume;
+pub use posed::{
+    solve_volumetric_rc_dsa_grid_on, VolumetricLightProblem, VolumetricLightSolution,
+    VolumetricLightSolver, VolumetricStencil,
+};
 use sweep::{
     build_rc3d_direction_levels, rc3d_redheffer_single_shot_rgb, rc3d_sweep_adjoint_rgb,
-    rc3d_sweep_moments_rgb, rc3d_sweep_rgb, trace_segment_3d_rgb, Rc3dEnv, Rc3dField,
+    rc3d_sweep_moments_rgb, rc3d_sweep_rgb, Rc3dEnv, Rc3dField,
 };
 pub use walls::{VolumetricSurroundings, VolumetricWalls};
 
@@ -897,6 +832,7 @@ fn normalize3_f64(a: [f64; 3]) -> [f64; 3] {
 
 #[cfg(test)]
 mod tests {
+    use super::sweep::trace_segment_3d_rgb;
     use super::*;
     use crate::accel::ZeroModelAccelerator;
 

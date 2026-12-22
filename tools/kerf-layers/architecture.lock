@@ -699,6 +699,7 @@ edge kerf-compose draw::three_d -> draw::focus
 edge kerf-compose draw::three_d -> draw::kernel
 edge kerf-compose draw::three_d -> draw::plan
 edge kerf-compose draw::three_d -> draw::spare
+edge kerf-compose draw::three_d -> sim_gpu
 edge kerf-compose draw::titles -> draw::dod
 edge kerf-compose worldsheet -> draw
 edge kerf-decode footage -> packets
@@ -1026,6 +1027,7 @@ module crates/compute/kerf-gpu-cl/src/cl.rs
 module crates/compute/kerf-gpu-cl/src/format.rs pub
 module crates/compute/kerf-gpu-cl/src/lib.rs
 module crates/compute/kerf-gpu-cl/src/translate.rs pub lines=1808
+module crates/compute/kerf-gpu/src/cascade.rs
 module crates/compute/kerf-gpu/src/depth.rs pub lines=2605
 module crates/compute/kerf-gpu/src/flow.rs lines=893
 module crates/compute/kerf-gpu/src/fluid/brick_pool.rs
@@ -1075,6 +1077,7 @@ module crates/compute/kerf-sim/src/accel/transport.rs
 module crates/compute/kerf-sim/src/accel/transport/acoustics.rs
 module crates/compute/kerf-sim/src/accel/transport/sss.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric.rs
+module crates/compute/kerf-sim/src/accel/transport/volumetric/posed.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric/sweep.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric/walls.rs
 module crates/compute/kerf-sim/src/arena/geode.rs

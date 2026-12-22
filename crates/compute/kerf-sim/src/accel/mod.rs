@@ -29,12 +29,14 @@ pub use transport::{
     solve_radiative_adjoint_ift, solve_scene_transfer, solve_spd_scalar_pcg, solve_tet_sss,
     solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_adjoint_ift, solve_volumetric_rc_dsa_clumped,
     solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped,
-    solve_volumetric_rc_redheffer_single_shot, AcousticDiffusionConfig, AcousticDiffusionResult,
-    AcousticLaplaceDecayConfig, AcousticLaplaceDecayResult, AcousticRoomGrid, CayleyDiracPort,
-    CoupledRoomModel, DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult,
-    RadiativeAdjointResult, ScalarPcgResult, ScalarSpdPreconditioner, SceneTransferSolver,
-    SparseSpdScalarSystem, VolumetricGridInput, VolumetricRcAdjointResult, VolumetricRcDsaConfig,
-    VolumetricRcDsaResult, VolumetricSurroundings, VolumetricWalls,
+    solve_volumetric_rc_dsa_grid_on, solve_volumetric_rc_redheffer_single_shot,
+    AcousticDiffusionConfig, AcousticDiffusionResult, AcousticLaplaceDecayConfig,
+    AcousticLaplaceDecayResult, AcousticRoomGrid, CayleyDiracPort, CoupledRoomModel,
+    DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult, RadiativeAdjointResult,
+    ScalarPcgResult, ScalarSpdPreconditioner, SceneTransferSolver, SparseSpdScalarSystem,
+    VolumetricGridInput, VolumetricLightProblem, VolumetricLightSolution, VolumetricLightSolver,
+    VolumetricRcAdjointResult, VolumetricRcDsaConfig, VolumetricRcDsaResult, VolumetricStencil,
+    VolumetricSurroundings, VolumetricWalls,
 };
 
 use serde::{Deserialize, Serialize};

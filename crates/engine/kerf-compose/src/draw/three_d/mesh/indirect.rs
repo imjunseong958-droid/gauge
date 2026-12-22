@@ -10,7 +10,7 @@
 use super::*;
 use kerf_geom::bvh::TriangleBvh;
 use kerf_world::{
-    DirectLightEnv, GiSceneRef, SceneLighting, SplitRadianceCascades3D, SurfaceMaterial,
+    DirectLightEnv, GiSceneRef, Lobe, SceneLighting, SplitRadianceCascades3D, SurfaceMaterial,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -58,6 +58,8 @@ pub(in crate::draw) struct Indirect {
     /// How far apart its light asks the probes to be, in frame heights; 0 for [`FINEST`].
     pub finest: f64,
     pub part: LightPart,
+    /// How many paths gather the light of a place, in place of the probes; 0 for the probes.
+    pub paths: u32,
     pub bounce: Option<Bounce>,
 }
 
@@ -77,7 +79,8 @@ pub(in crate::draw) struct Bounce {
     /// Which of `surfaces` each triangle is of, and its color.
     of: Vec<(u32, [f32; 3])>,
     surfaces: Vec<Surface>,
-    probes: SplitRadianceCascades3D,
+    /// `None` where paths gather the light.
+    probes: Option<SplitRadianceCascades3D>,
 }
 
 /// A scene as what lights the triangles of a [`Bounce`].
@@ -262,7 +265,10 @@ impl Bounce {
         }
         let height = scene.camera.height;
         let bvh = TriangleBvh::build(&gathered.corners, &gathered.triangles);
-        let seen = gathered.seen(scene, &bvh, size);
+        let seen = match scene.indirect.paths {
+            0 => gathered.seen(scene, &bvh, size),
+            _ => Vec::new(),
+        };
         let finest = match scene.indirect.finest {
             finest if finest > 0.0 => finest,
             _ => FINEST,
@@ -292,14 +298,16 @@ impl Bounce {
             of: &of,
             surfaces: &surfaces,
         };
-        let probes = SplitRadianceCascades3D::build_with_geode_dsa(
-            &between(&bvh, &normals, &materials, &lit),
-            &seen,
-            apart(&seen, finest),
-            FOLLOWED,
-            true,
-            None,
-        );
+        let probes = (scene.indirect.paths == 0).then(|| {
+            SplitRadianceCascades3D::build_with_geode_dsa(
+                &between(&bvh, &normals, &materials, &lit),
+                &seen,
+                apart(&seen, finest),
+                FOLLOWED,
+                true,
+                None,
+            )
+        });
         Some(Self {
             height,
             bvh,
@@ -323,9 +331,13 @@ impl Bounce {
     /// The light a place `at` of `scene` that faces `normal` gathers from all it sees, as a
     /// matt surface does.
     pub fn diffuse(&self, scene: &Scene, at: Vector, normal: Vector) -> [f32; 3] {
+        let paths = scene.indirect.paths;
         self.with(scene, |scene| {
-            self.probes
-                .irradiance_in(scene, times(at, 1.0 / self.height), normal)
+            let at = times(at, 1.0 / self.height);
+            match &self.probes {
+                Some(probes) => probes.irradiance_in(scene, at, normal),
+                None => scene.gathered_by_paths(at, normal, Lobe::Matt, paths),
+            }
         })
     }
 
@@ -338,9 +350,16 @@ impl Bounce {
         view: Vector,
         roughness: f32,
     ) -> [f32; 3] {
+        let paths = scene.indirect.paths;
         self.with(scene, |scene| {
             let at = times(at, 1.0 / self.height);
-            self.probes.reflected_in(scene, at, normal, view, roughness)
+            match &self.probes {
+                Some(probes) => probes.reflected_in(scene, at, normal, view, roughness),
+                None => {
+                    let lobe = Lobe::Glossy { view, roughness };
+                    scene.gathered_by_paths(at, normal, lobe, paths)
+                }
+            }
         })
     }
 

@@ -315,6 +315,25 @@ pub struct RadianceParts {
     pub subsurface: Vec<f32>,
 }
 
+/// How well [`Compositor::scene_radiance_reference`] draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceQuality {
+    /// How many times as many pixels are drawn across and down, and averaged.
+    pub across: u32,
+    /// How many paths gather the light that comes to a place by way of other surfaces, each of
+    /// those pixels and each way of sending it on (matt, glossy).
+    pub paths: u32,
+}
+
+impl Default for ReferenceQuality {
+    fn default() -> Self {
+        Self {
+            across: 2,
+            paths: 64,
+        }
+    }
+}
+
 /// How the program's scene is seen and lit at a moment ([`Compositor::scene_at`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneAt {
@@ -498,6 +517,19 @@ impl Compositor {
     /// [`Self::scene_radiance`] in the parts that add up to it.
     pub fn scene_radiance_parts(&self, at: Time, scale: f64) -> RadianceParts {
         self.drawing.scene_radiance_parts(at, scale)
+    }
+
+    /// [`Self::scene_radiance`] as it is meant: with `quality`'s pixels finer than the canvas, and
+    /// with the light a `kind=bounce` light asks for followed path by path in place of its probes.
+    /// Slow. What a render model is to make of [`Self::scene_radiance_parts`]. Smoke and light
+    /// inside a mesh are solved as they are there. The same document gives the same numbers.
+    pub fn scene_radiance_reference(
+        &self,
+        at: Time,
+        scale: f64,
+        quality: ReferenceQuality,
+    ) -> LinearFrame {
+        self.drawing.scene_radiance_reference(at, scale, quality)
     }
 
     /// Whether the document asks at any moment for light that goes from surface to surface (a

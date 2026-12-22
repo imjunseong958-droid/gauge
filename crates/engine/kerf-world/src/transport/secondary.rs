@@ -2,8 +2,8 @@
 //! Screened-Poisson Subsurface Scattering (SSS) helpers for [`super::render_scene_transport_aovs`].
 
 use super::{
-    add3, dot3, env_brdf_approx, eval_shadow_visibility, ground_albedo_at, mul3, normalize_or,
-    sub3, GiIrradianceLookup, GiSceneRef, SceneTransportInput, SurfaceMaterial,
+    add3, dot3, env_brdf_approx, eval_shadow_visibility, first_met, mul3, normalize_or, sub3,
+    GiIrradianceLookup, GiSceneRef, Met, SceneTransportInput, SurfaceMaterial,
 };
 use kerf_sim::accel::{solve_mesh_sss, MeshSssConfig};
 use std::collections::HashMap;
@@ -124,52 +124,17 @@ fn trace_specular_ray(
     ignore_tri: Option<u32>,
     bounces_left: u8,
 ) -> [f32; 3] {
-    let mut best_t = f64::INFINITY;
-    let mut hit_n = [0.0, 1.0, 0.0];
-    let mut hit_mat = SurfaceMaterial::default();
-    let mut hit_tri: Option<u32> = None;
-    let mut hit_any = false;
-    let mut entered_backface = false;
-
-    if let Some(hit) = scene.bvh.first_hit(orig, dir, 1e-4, 1e5)
-        && Some(hit.tri_index) != ignore_tri
-    {
-        best_t = hit.t;
-        let ti = hit.tri_index as usize;
-        let mut nw = scene.tri_normals[ti];
-        if dot3(nw, dir) > 0.0 {
-            nw = [-nw[0], -nw[1], -nw[2]];
-            entered_backface = true;
-        }
-        hit_n = nw;
-        hit_mat = scene.tri_materials[ti];
-        hit_tri = Some(hit.tri_index);
-        hit_any = true;
-    }
-
-    if dir[1].abs() > 1e-9 {
-        let t_g = (scene.ground_y - orig[1]) / dir[1];
-        if t_g > 1e-4 && t_g < best_t {
-            best_t = t_g;
-            let pg = add3(orig, mul3(dir, t_g));
-            hit_n = if dir[1] < 0.0 {
-                [0.0, 1.0, 0.0]
-            } else {
-                [0.0, -1.0, 0.0]
-            };
-            hit_mat = SurfaceMaterial::from_albedo(ground_albedo_at(pg));
-            hit_mat.roughness = 0.78;
-            hit_tri = None;
-            hit_any = true;
-            entered_backface = false;
-        }
-    }
-
-    if !hit_any {
+    let Some(met) = first_met(scene, orig, dir, ignore_tri) else {
         return scene.sky(dir);
-    }
-
-    let p_hit = add3(orig, mul3(dir, best_t));
+    };
+    let Met {
+        p: p_hit,
+        n: hit_n,
+        mat: hit_mat,
+        tri: hit_tri,
+    } = met;
+    let entered_backface =
+        hit_tri.is_some_and(|tri| dot3(scene.tri_normals[tri as usize], dir) > 0.0);
     // Exiting the back face of a transmissive dielectric: refract out into air.
     if entered_backface && hit_mat.transmission > 0.01 && bounces_left > 0 {
         let eta_exit = f64::from(hit_mat.ior.clamp(1.0, 3.0));

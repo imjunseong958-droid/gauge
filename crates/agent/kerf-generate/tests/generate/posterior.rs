@@ -693,6 +693,7 @@ fn a_frame_streamed_is_the_frame_a_file_packs() {
             packets: packet_options(),
             frames: Some(0..8),
             holdout: None,
+            target: None,
         },
         &out,
     )

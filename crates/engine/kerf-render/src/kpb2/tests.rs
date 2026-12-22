@@ -91,6 +91,7 @@ fn scene_saying(keys: &str, first: &str, more: &str) -> Project {
 
 fn options(holdout: Option<HoldoutOptions>) -> PackOptions {
     PackOptions {
+        target: None,
         packets: PacketOptions {
             accel: Accel::Never,
             ..PacketOptions::default()
@@ -264,10 +265,54 @@ fn a_document_with_bounced_light_is_packed_in_the_parts_of_its_light() {
         .any(|name| BESIDE.contains(&name.as_str())));
 }
 
+#[test]
+fn a_target_is_drawn_beside_all_a_session_is_sent() {
+    let project =
+        scene("  track gi video\n    clip gi gen=light@1 at=0f dur=6f\n      set kind=bounce\n");
+    let mut asked = options(None);
+    asked.frames = Some(0..2);
+    let (plain, _) = packed(&project, &asked);
+    asked.target = Some(parse_target("across=2,paths=8", "target").expect("a target"));
+    let (bytes, report) = packed(&project, &asked);
+    let (plain, file) = (
+        Container::parse(&plain, Kind::File).expect("a .kpb2 file"),
+        Container::parse(&bytes, Kind::File).expect("a .kpb2 file"),
+    );
+    let (last, before) = report.tensors.split_last().expect("tensors");
+    assert_eq!(last, "target_rgb");
+    for name in before {
+        assert_eq!(slice(&file, name, 1), slice(&plain, name, 1), "{name}");
+    }
+    let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+    assert_eq!(manifest.extra["target"]["paths"], 8);
+    let quality = asked.target.unwrap();
+    let drawn =
+        compositor_of(&project).scene_radiance_reference(Rate::FPS_24.time_of(1), 1.0, quality);
+    let halves = halves(slice(&file, "target_rgb", 1));
+    for (half, light) in halves.iter().zip(&drawn.rgb) {
+        assert!((f32_from_f16(*half) - light).abs() <= 1e-3 * light.max(1.0));
+    }
+
+    // A held-out file's target is what was held out.
+    asked.holdout = Some(HoldoutOptions::default());
+    let folder = tempfile::tempdir().expect("a folder");
+    let refused = pack(
+        &project,
+        Catalog::builtin(),
+        &asked,
+        &folder.path().join("a.kpb2"),
+    );
+    assert!(refused.unwrap_err().contains("what was held out"));
+    for wrong in ["across=0", "paths=x", "rays=3", "across"] {
+        assert!(parse_target(wrong, "--target").is_err(), "{wrong}");
+    }
+}
+
 /// The entities of a packed file: each clip's `inst_id`.
 #[test]
 fn a_length_is_in_the_metres_the_document_says_unless_another_is_asked() {
     let one_frame = |metres: Option<f64>| PackOptions {
+        target: None,
         packets: PacketOptions {
             accel: Accel::Never,
             metres_per_frame_height: metres,
@@ -364,6 +409,7 @@ fn frames_past_the_sequence_are_refused() {
     let folder = tempfile::tempdir().expect("a folder");
     let out = folder.path().join("shot.kpb2");
     let past = PackOptions {
+        target: None,
         frames: Some(0..7),
         ..options(None)
     };
@@ -957,6 +1003,7 @@ fn the_light_of_a_frame_is_of_the_meshes_its_surfaces_are() {
         ..HoldoutOptions::default()
     };
     let all = PackOptions {
+        target: None,
         frames: Some(0..20),
         ..options(Some(holdout))
     };
@@ -1059,6 +1106,7 @@ fn front_observed_from(anchors: &[u32]) -> Vec<u8> {
         ..HoldoutOptions::default()
     };
     let options = PackOptions {
+        target: None,
         frames: Some(0..3),
         ..options(Some(holdout))
     };

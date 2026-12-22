@@ -2,13 +2,17 @@
 //! - **Cook–Torrance GGX + Turquin Multi-Scattering PBR** matching Cinema 3D (`three_d.rs` /
 //!   `depth.wgsl`) with deterministic BVH hard/soft shadows (`TriangleBvh::cone_visibility_ignoring`).
 //! - **Single-Shot 3D Split Radiance Cascades Diffuse GI** ([`SplitRadianceCascades3D`]).
+//! - **Path tracing** of what those approximate ([`GiSceneRef::gathered_by_paths`]), slow and
+//!   without their bias: the reference a render model learns to make of them.
 //! - **1–2 Bounce Specular Reflection & Fresnel/Snell Transmission** (`ior`, `transmission`).
 //! - **3D Mesh Subsurface Scattering** via `kerf_sim::accel::solve_mesh_sss` (automatically
 //!   accelerated by `GEODE 0002` when installed).
 
+mod paths;
 mod rc_gi;
 mod secondary;
 
+pub use paths::Lobe;
 pub use rc_gi::SplitRadianceCascades3D;
 
 use kerf_geom::bvh::TriangleBvh;
@@ -105,6 +109,55 @@ impl SplitRadianceCascades3D {
         let in_dir = [-view[0], -view[1], -view[2]];
         secondary::reflected_radiance(scene, Some(self), (p, n, in_dir), roughness, 0.0, None, 1)
     }
+}
+
+/// What a ray meets first.
+struct Met {
+    p: [f64; 3],
+    /// Toward where the ray came from.
+    n: [f64; 3],
+    mat: SurfaceMaterial,
+    /// `None` of the ground.
+    tri: Option<u32>,
+}
+
+/// What of `scene` the ray from `orig` along `dir` meets first, `ignore_tri` aside.
+fn first_met(
+    scene: &GiSceneRef<'_>,
+    orig: [f64; 3],
+    dir: [f64; 3],
+    ignore_tri: Option<u32>,
+) -> Option<Met> {
+    let mut best_t = f64::INFINITY;
+    let mut met = None;
+    if let Some(hit) = scene.bvh.first_hit(orig, dir, 1e-4, 1e5)
+        && Some(hit.tri_index) != ignore_tri
+    {
+        best_t = hit.t;
+        let ti = hit.tri_index as usize;
+        let n = scene.tri_normals[ti];
+        met = Some(Met {
+            p: add3(orig, mul3(dir, best_t)),
+            n: if dot3(n, dir) > 0.0 { mul3(n, -1.0) } else { n },
+            mat: scene.tri_materials[ti],
+            tri: Some(hit.tri_index),
+        });
+    }
+    if dir[1].abs() > 1e-9 {
+        let t_g = (scene.ground_y - orig[1]) / dir[1];
+        if t_g > 1e-4 && t_g < best_t {
+            let p = add3(orig, mul3(dir, t_g));
+            let mut mat = SurfaceMaterial::from_albedo(ground_albedo_at(p));
+            mat.roughness = 0.78;
+            met = Some(Met {
+                p,
+                n: [0.0, if dir[1] < 0.0 { 1.0 } else { -1.0 }, 0.0],
+                mat,
+                tri: None,
+            });
+        }
+    }
+    met
 }
 
 /// Indirect light at a place, `otherwise` where nothing is known of it.

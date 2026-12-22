@@ -13197,6 +13197,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
         &project,
         catalog,
         &PackOptions {
+            target: None,
             packets: PacketOptions {
                 sequence: Some("s1".to_owned()),
                 scale: 0.5,

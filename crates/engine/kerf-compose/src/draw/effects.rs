@@ -56,7 +56,7 @@ impl Drawing {
             let (w, h) = output_size(sequence.width, sequence.height, scale);
             let mut canvas = Image::new(w, h);
             let in_depth = track.shown.iter().any(|shown| shown.plan.three_d);
-            let scene = in_depth.then(|| self.scene(sequence, &[track], at, scale, (w, h)));
+            let scene = in_depth.then(|| self.scene(sequence, &[track], at, scale, (w, h), 0));
             let moment = Moment {
                 at,
                 scale,

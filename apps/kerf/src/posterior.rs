@@ -7,15 +7,16 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use kerf_engine::compose::Accel;
 use kerf_engine::render::kpb2::{
-    pack, parse_frames, parse_holdout, parse_policy, parse_ref, HoldoutOptions, PackOptions,
-    PacketOptions, RefAsk,
+    pack, parse_frames, parse_holdout, parse_policy, parse_ref, parse_target, HoldoutOptions,
+    PackOptions, PacketOptions, Packets, RefAsk,
 };
 use kerf_generate::api::kpb2::{self, Container, Kind, Kpb2Manifest, TensorView};
 use kerf_generate::api::posterior::{tensor_spec, PosteriorPolicy};
 use kerf_generate::live::LiveOptions;
 use kerf_generate::posterior::{client, probe, ProbeOptions};
+use kerf_model::Content;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Subcommand)]
 pub enum PosteriorAction {
@@ -82,6 +83,12 @@ pub enum PosteriorAction {
         /// its surface (the file's manifest says each exactly).
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         holdout: Option<String>,
+        /// Draw each frame again as well as the engine can, as the `target_rgb` a model is to make
+        /// of it, beside all a live session is sent for the frame: `across=2` (as many times the
+        /// pixels each way, averaged) and `paths=64` (how many paths gather bounced light at a
+        /// place, in place of the engine's probes), each optional, comma-separated. Slow.
+        #[arg(long, num_args = 0..=1, default_missing_value = "", conflicts_with = "holdout")]
+        target: Option<String>,
         /// A paired reference every frame names, `<frame>:<clip>`: that frame of the sequence
         /// as the `gen=mesh` clip shows in it, its light with where each of the clip's pixels
         /// is on the mesh at rest. May be given more than once. The file holds each as
@@ -97,6 +104,37 @@ pub enum PosteriorAction {
         #[arg(long)]
         cpu: bool,
         /// The `.kpb2` file to write.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+    },
+    /// Pack every sequence with a mesh of many documents as training data for a render model: a
+    /// folder of `.kpb2` files of a few frames each, every one as `pack` writes it with
+    /// `--target`, or with `--holdout` where that is said. A file that is there already is left
+    /// as it is, so a run that was stopped goes on where it was; delete a file to have it made
+    /// again. What cannot be packed is said at the end, and the rest is packed.
+    Dataset {
+        /// The `.kerf` documents, or their projects' folders.
+        #[arg(required = true)]
+        projects: Vec<PathBuf>,
+        /// How many frames a file holds at most.
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..))]
+        each: u32,
+        /// The share of a sequence's size the frames are drawn at, from 1/16 to 1.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        /// What every frame asks of the model, as `pack` takes it.
+        #[arg(long)]
+        policy: Option<String>,
+        /// How well targets are drawn, as `pack` takes it.
+        #[arg(long, conflicts_with = "holdout")]
+        target: Option<String>,
+        /// Hold frames out across time in place of drawing targets, as `pack` takes it.
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        holdout: Option<String>,
+        /// Measure the surfaces on the CPU, even where there is a GPU.
+        #[arg(long)]
+        cpu: bool,
+        /// The folder to write to, made where there is none.
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
     },
@@ -256,6 +294,11 @@ fn holdout(said: &str) -> Result<HoldoutOptions> {
     parse_holdout(said, "--holdout").map_err(anyhow::Error::msg)
 }
 
+/// `--target`, as [`parse_target`] reads it.
+fn target(said: &str) -> Result<kerf_engine::compose::ReferenceQuality> {
+    parse_target(said, "--target").map_err(anyhow::Error::msg)
+}
+
 /// Frame `k` of a tensor of a file of `frames` frames.
 fn frame_of<'a>(view: &TensorView<'a>, frames: u32, k: u32) -> Result<&'a [u8]> {
     let bytes = view
@@ -389,6 +432,103 @@ fn paired_refs(read: &Container<'_>, manifest: &Kpb2Manifest) -> Result<Vec<Valu
         .collect()
 }
 
+/// `kerf posterior dataset`: a file of `out` for each run of `each` frames of each sequence with a
+/// mesh of `projects`, packed as `options` say.
+fn dataset(projects: &[PathBuf], each: i64, options: &PackOptions, out: &Path) -> Result<()> {
+    std::fs::create_dir_all(out).with_context(|| format!("cannot make {}", out.display()))?;
+    let (mut made, mut there, mut frames) = (Vec::new(), 0u32, 0u32);
+    let mut failed: Vec<Value> = Vec::new();
+    let mut names = std::collections::HashSet::new();
+    for asked in projects {
+        let mut fail = |why: String, file: Option<&str>| {
+            failed.push(json!({"project": asked, "file": file, "why": why}));
+        };
+        let loaded = crate::direct::resolve_document(Some(asked), None).and_then(|document| {
+            let (project, catalog, _) =
+                kerf_engine::render::still::load_project_document_with_catalog(&document)?;
+            Ok((document, project, catalog))
+        });
+        let (document, project, catalog) = match loaded {
+            Ok(loaded) => loaded,
+            Err(why) => {
+                fail(format!("{why:#}"), None);
+                continue;
+            }
+        };
+        // A folder's document is often `main.kerf`: what says which it is, is the folder.
+        let named = document.parent().and_then(Path::file_name);
+        let named = [named, document.file_stem()]
+            .into_iter()
+            .flatten()
+            .map(|part| part.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("-");
+        let with_meshes: Vec<&str> = project
+            .sequences
+            .iter()
+            .filter(|sequence| {
+                sequence.tracks.iter().flat_map(|track| &track.clips).any(
+                    |clip| matches!(&clip.content, Content::Generator { fx, .. } if fx == "mesh"),
+                )
+            })
+            .map(|sequence| sequence.id.as_str())
+            .collect();
+        if with_meshes.is_empty() {
+            fail("no sequence of it has a mesh".to_owned(), None);
+        }
+        for sequence in with_meshes {
+            let mut options = options.clone();
+            options.packets.sequence = Some(sequence.to_owned());
+            let whole = match Packets::new(&project, &catalog, &options.packets) {
+                Ok(packets) => packets.frames(),
+                Err(why) => {
+                    fail(why, None);
+                    continue;
+                }
+            };
+            for first in whole.clone().step_by(each as usize) {
+                let run = first..(first + each).min(whole.end);
+                let name = format!("{named}-{sequence}-{:06}.kpb2", run.start);
+                if !names.insert(name.clone()) {
+                    fail(
+                        "another document has a file of this name".to_owned(),
+                        Some(&name),
+                    );
+                    continue;
+                }
+                let file = out.join(&name);
+                if file.exists() {
+                    there += 1;
+                    continue;
+                }
+                options.frames = Some(run);
+                match pack(&project, &catalog, &options, &file) {
+                    Ok(report) => {
+                        frames += report.frames;
+                        made.push(name);
+                    }
+                    Err(why) => fail(why, Some(&name)),
+                }
+            }
+        }
+    }
+    let none = made.is_empty() && there == 0;
+    crate::say!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "out": out,
+            "made": made,
+            "frames": frames,
+            "already_there": there,
+            "failed": failed,
+        }))?
+    );
+    if none {
+        anyhow::bail!("nothing was packed");
+    }
+    Ok(())
+}
+
 /// `kerf posterior stream`: the frames `said_frames` of the document `project`, streamed
 /// through the provider's model ([`kerf_tools::posterior::stream`]), those made written to `out`.
 fn stream(
@@ -493,6 +633,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             scale,
             policy: said_policy,
             holdout: said_holdout,
+            target: said_target,
             refs: said_refs,
             metres_per_frame_height,
             cpu,
@@ -519,11 +660,43 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
                 },
                 frames: said_frames.as_deref().map(frames).transpose()?,
                 holdout: said_holdout.as_deref().map(holdout).transpose()?,
+                target: said_target.as_deref().map(target).transpose()?,
             };
             let report = pack(&project, &catalog, &options, out).map_err(anyhow::Error::msg)?;
             let mut said = serde_json::to_value(&report)?;
             said["out"] = json!(out);
             crate::say!("{}", serde_json::to_string_pretty(&said)?);
+        }
+        PosteriorAction::Dataset {
+            projects,
+            each,
+            scale,
+            policy: said_policy,
+            target: said_target,
+            holdout: said_holdout,
+            cpu,
+            out,
+        } => {
+            let holdout = said_holdout.as_deref().map(holdout).transpose()?;
+            let options = PackOptions {
+                packets: PacketOptions {
+                    scale: *scale,
+                    policy: said_policy
+                        .as_deref()
+                        .map(policy)
+                        .transpose()?
+                        .unwrap_or_default(),
+                    accel: if *cpu { Accel::Never } else { Accel::Settled },
+                    ..PacketOptions::default()
+                },
+                frames: None,
+                target: match &holdout {
+                    Some(_) => None,
+                    None => Some(target(said_target.as_deref().unwrap_or_default())?),
+                },
+                holdout,
+            };
+            dataset(projects, i64::from(*each), &options, out)?;
         }
         PosteriorAction::Stream {
             project,

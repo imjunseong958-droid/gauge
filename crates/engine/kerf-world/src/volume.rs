@@ -432,6 +432,7 @@ pub fn render_sparse_volume_exr_cpu_with_clumping(
                 .as_ref()
                 .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
             clumping_fn,
+            None,
             &dsa_cfg,
             None,
         )
@@ -735,6 +736,7 @@ pub(crate) fn apply_fluid_rhd_step(
         &rho,
         Some(&emit_cb),
         has_clumping.then_some(&clump_cb as &(dyn Fn([f32; 3]) -> f32 + Sync)),
+        None,
         &dsa_cfg,
         None,
     );

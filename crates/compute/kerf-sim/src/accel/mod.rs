@@ -34,7 +34,7 @@ pub use transport::{
     CoupledRoomModel, DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult,
     RadiativeAdjointResult, ScalarPcgResult, ScalarSpdPreconditioner, SceneTransferSolver,
     SparseSpdScalarSystem, VolumetricGridInput, VolumetricRcAdjointResult, VolumetricRcDsaConfig,
-    VolumetricRcDsaResult,
+    VolumetricRcDsaResult, VolumetricSurroundings, VolumetricWalls,
 };
 
 use serde::{Deserialize, Serialize};

@@ -311,6 +311,15 @@ impl Bounce {
         })
     }
 
+    /// How much light gets from one place to another, 0 where a mesh is between them.
+    pub fn lets_through(&self, from: Vector, to: Vector) -> f32 {
+        let way = times(minus(to, from), 1.0 / self.height);
+        let far = dot(way, way).sqrt().max(1e-12);
+        let from = times(from, 1.0 / self.height);
+        let hit = self.bvh.any_hit(from, times(way, 1.0 / far), 1e-6, far);
+        f32::from(u8::from(!hit))
+    }
+
     /// The light a place `at` of `scene` that faces `normal` gathers from all it sees, as a
     /// matt surface does.
     pub fn diffuse(&self, scene: &Scene, at: Vector, normal: Vector) -> [f32; 3] {

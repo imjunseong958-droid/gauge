@@ -147,6 +147,7 @@ mod tests {
             sweeps: 1,
             rel_res: 0.0,
             accelerator_used: false,
+            walls: None,
         };
         let deposited = fluid.apply_radiative_heating(&rad, 0.05, 1.0);
         assert!(deposited < 0.0, "cooling must remove thermal energy");

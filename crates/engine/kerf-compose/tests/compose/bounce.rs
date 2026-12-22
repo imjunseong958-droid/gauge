@@ -2,6 +2,8 @@
 //! mesh's `subsurface`).
 
 use kerf_compose::{Accel, ComposeOptions, Compositor, LinearFrame};
+use kerf_geom::vdb::SparseVolume;
+use kerf_interchange::kvdb::{write_kvdb, KvdbArchive};
 use kerf_lang::parse_document;
 use kerf_model::{Catalog, Rate};
 
@@ -174,4 +176,42 @@ fn the_parts_of_the_light_add_up_to_it() {
     let matt = self::compositor(&matt).scene_radiance_parts(at, 1.0);
     assert!(is_some(&matt.indirect_diffuse) && !is_some(&matt.subsurface));
     assert!(!self::compositor(&room("")).has_indirect_light());
+}
+
+#[test]
+fn a_wall_keeps_the_light_of_one_side_from_the_smoke_of_the_other() {
+    let dims = [24; 3];
+    let smoke =
+        SparseVolume::from_dense(dims, 0.05, [-0.6; 3], &vec![0.6; 24 * 24 * 24], 0.0, 1e-3);
+    let mut archive = KvdbArchive::new();
+    archive.insert("density", smoke);
+    let dir = tempfile::tempdir().expect("a folder");
+    let path = dir.path().join("smoke.kvdb");
+    std::fs::write(&path, write_kvdb(&archive).expect("a volume")).expect("written");
+    let file = path.display().to_string().replace('\\', "/");
+    let lit = |gi: &str| {
+        light(
+            &[
+                clip("smoke", "mesh", &format!("file=\"{file}\" height=0.8")),
+                // Seen edge on.
+                clip(
+                    "wall",
+                    "mesh",
+                    "kind=box width=0.01 height=2 length=2 color=#000000",
+                ),
+                clip("sun", "light", "kind=directional x=1 y=0 z=0 shadow=1"),
+                gi.to_owned(),
+            ]
+            .concat(),
+        )
+    };
+    // Light goes from the left to the right.
+    let by_light = |gi: &str| {
+        let frame = lit(gi);
+        (at(&frame, 60, 45)[1], at(&frame, 100, 45)[1])
+    };
+    let ((near, leaks), (kept, dark)) = (by_light(""), by_light(&clip("gi", "light", BOUNCE)));
+    assert!(leaks > 0.2 * near, "{leaks} by {near}");
+    assert!(dark < 0.05 * kept, "{dark} by {kept}");
+    assert!(kept > 0.5 * near, "{kept} for {near}");
 }

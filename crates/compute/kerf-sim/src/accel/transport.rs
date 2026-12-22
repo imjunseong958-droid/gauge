@@ -25,6 +25,7 @@ pub use volumetric::{
     solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped,
     solve_volumetric_rc_redheffer_single_shot, DsaPrecondMode, VolumetricGridInput,
     VolumetricRcAdjointResult, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+    VolumetricSurroundings, VolumetricWalls,
 };
 
 use super::{

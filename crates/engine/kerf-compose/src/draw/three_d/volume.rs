@@ -287,10 +287,18 @@ pub(super) fn draw_volume(
         ]
     };
 
+    let vol_to_world_point = |pv: [f32; 3]| -> Vector {
+        let local = [0, 1, 2].map(|a| (f64::from(pv[a]) - vcenter[a]) * s_vol_to_local);
+        let sides = add(times(space.x, local[0]), times(space.y, -local[1]));
+        add(add(sides, times(space.z, -local[2])), space.t)
+    };
+
     // Extract primary key light + ambient fill from the real `.kerf` scene lights.
     let mut ambient = [0.22f32, 0.25, 0.30];
     let mut key_dir_world: Vector = unit([0.5, -0.7, -0.5]); // toward light in Kerf coords (+Y down, -Z toward cam)
     let mut key_color = [3.2f32, 3.1, 2.9];
+    // Where the key light is, if it is anywhere, and how much what is in its way takes of it.
+    let (mut key_place, mut key_shadow) = (None, 0.0f32);
     if !scene.lights.is_empty() {
         ambient = [0.08, 0.09, 0.11];
         let mut found_dir = false;
@@ -301,13 +309,15 @@ pub(super) fn draw_volume(
                         ambient[ch] += c[ch];
                     }
                 }
-                Light::Directional(way, c, _, _) if !found_dir => {
+                Light::Directional(way, c, shadow, _) if !found_dir => {
+                    key_shadow = *shadow;
                     // `way` is the direction light travels; toward light is `-way`.
                     key_dir_world = unit(times(*way, -1.0));
                     key_color = [c[0] * 3.0, c[1] * 3.0, c[2] * 3.0];
                     found_dir = true;
                 }
-                Light::Point(pos, c, _, _) if !found_dir => {
+                Light::Point(pos, c, shadow, _) if !found_dir => {
+                    (key_place, key_shadow) = (Some(*pos), *shadow);
                     key_dir_world = unit(minus(*pos, space.t));
                     key_color = [c[0] * 3.0, c[1] * 3.0, c[2] * 3.0];
                     found_dir = true;
@@ -315,6 +325,13 @@ pub(super) fn draw_volume(
                 _ => {}
             }
         }
+    }
+
+    let mut ground = ambient.map(|light| light * 0.35);
+    if scene.indirect.bounce.is_some() && !scene.lights.is_empty() {
+        // Where light goes from thing to thing, no more is all around than the scene says.
+        ambient = scene.all_around([0.0, -1.0, 0.0]);
+        ground = scene.all_around([0.0, 1.0, 0.0]);
     }
 
     let ld_raw = world_to_vol_vec(key_dir_world);
@@ -360,8 +377,27 @@ pub(super) fn draw_volume(
         && flat_id.is_none()
         && match param(&plan.clip, "multi_scatter") {
             Param::Static(Value::Number(v)) => v > 0.0,
-            _ => temperature.is_some(),
+            _ => temperature.is_some() || scene.indirect.bounce.is_some(),
         };
+    // The meshes of the scene keep light from the smoke where light goes by way of them.
+    let meshes = scene.indirect.bounce.as_ref();
+    let key_gets_to = |at: [f32; 3]| -> f32 {
+        let Some(meshes) = meshes.filter(|_| key_shadow > 0.0) else {
+            return 1.0;
+        };
+        let at = vol_to_world_point(at);
+        let far = add(at, times(key_dir_world, 1e3 * scene.camera.height));
+        1.0 - key_shadow * (1.0 - meshes.lets_through(at, key_place.unwrap_or(far)))
+    };
+    let gets_through = |a: [f32; 3], b: [f32; 3]| {
+        meshes.map_or(1.0, |meshes| {
+            meshes.lets_through(vol_to_world_point(a), vol_to_world_point(b))
+        })
+    };
+    let around = kerf_sim::accel::VolumetricSurroundings {
+        through: &gets_through,
+        key: &key_gets_to,
+    };
     let multi_field = want_multi_scatter.then(|| {
         let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
             extinction,
@@ -370,18 +406,20 @@ pub(super) fn draw_volume(
             light_dir: light_dir_vol,
             light_radiance: key_color,
             sky_ambient: ambient,
-            ground_ambient: [ambient[0] * 0.35, ambient[1] * 0.35, ambient[2] * 0.35],
+            ground_ambient: ground,
             max_grid_dim: 12,
             max_sweeps: 8,
             ..kerf_sim::accel::VolumetricRcDsaConfig::default()
         };
         let emit_cb = temperature
             .map(|tg| move |wp: [f32; 3]| blackbody_linear_rec709(tg.sample_world(wp), 850.0, 1.8));
-        kerf_sim::accel::solve_volumetric_rc_dsa(
+        kerf_sim::accel::solve_volumetric_rc_dsa_clumped(
             density,
             emit_cb
                 .as_ref()
                 .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
+            None,
+            meshes.is_some().then_some(&around),
             &dsa_cfg,
             None,
         )
@@ -618,7 +656,7 @@ pub(super) fn draw_volume(
                                         inv_light_vol,
                                         (vlo, vhi),
                                         extinction,
-                                    )
+                                    ) * key_gets_to(pos)
                                 } else {
                                     1.0
                                 };

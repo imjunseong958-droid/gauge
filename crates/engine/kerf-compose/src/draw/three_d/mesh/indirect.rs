@@ -106,8 +106,8 @@ impl SceneLighting for Lit<'_> {
         )
     }
 
-    fn from_afar(&self, dir: Vector) -> [f32; 3] {
-        self.scene.from_afar(dir)
+    fn afar(&self, dir: Vector) -> [f32; 3] {
+        self.scene.afar(dir)
     }
 
     fn all_around(&self, n: Vector) -> [f32; 3] {

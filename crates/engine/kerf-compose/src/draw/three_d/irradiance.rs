@@ -143,7 +143,7 @@ impl Irradiance {
 
 impl Scene {
     /// The light of what is all around, from the way `way`, a unit long, with nothing in it.
-    pub(super) fn from_afar(&self, way: Vector) -> [f32; 3] {
+    pub(super) fn afar(&self, way: Vector) -> [f32; 3] {
         self.around(way, Irradiance::radiance_toward)
     }
 

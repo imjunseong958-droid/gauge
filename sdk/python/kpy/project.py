@@ -44,7 +44,7 @@ _QUOTED_PROPS = frozenset({
 _LITERAL_PROPS = _QUOTED_PROPS | frozenset({
     "style", "id", "color", "fill", "stroke", "align", "kind", "mat", "animation", "past_end",
     "physics", "cloth_pin", "framing", "look_at", "parent", "image", "preset", "region_lambdas", "session",
-    "fork_branch", "memory_bank", "checkpoint_steps", "pose", "unlit", "stdlib", "op", "plugin", "emitter",
+    "pose", "unlit", "stdlib", "op", "plugin", "emitter",
     "material",
 })
 

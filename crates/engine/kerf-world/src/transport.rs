@@ -40,8 +40,8 @@ pub trait SceneLighting: Sync {
     /// off and what comes straight from a light, none that another surface sent it.
     fn leaving(&self, tri: u32, p: [f64; 3], n: [f64; 3], view: [f64; 3]) -> [f32; 3];
     /// The light from the way `dir`, where nothing is in it.
-    fn from_afar(&self, dir: [f64; 3]) -> [f32; 3];
-    /// The cosine-weighted mean of [`Self::from_afar`] over what a surface facing `n` sees.
+    fn afar(&self, dir: [f64; 3]) -> [f32; 3];
+    /// The cosine-weighted mean of [`Self::afar`] over what a surface facing `n` sees.
     fn all_around(&self, n: [f64; 3]) -> [f32; 3];
 }
 
@@ -78,7 +78,7 @@ impl GiSceneRef<'_> {
 
     fn sky(&self, dir: [f64; 3]) -> [f32; 3] {
         match self.lighting {
-            Some(lighting) => lighting.from_afar(dir),
+            Some(lighting) => lighting.afar(dir),
             None => eval_sky_env(dir, &self.light_env),
         }
     }

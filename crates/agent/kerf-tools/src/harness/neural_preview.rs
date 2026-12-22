@@ -215,56 +215,8 @@ impl KerfMcpRouter {
         {
             extra_more.insert("region_lambdas".to_owned(), rl.trim().to_owned());
         }
-        if let Some(ref cs) = pv.checkpoint_steps
-            && !cs.trim().is_empty()
-        {
-            extra_more.insert("checkpoint_steps".to_owned(), cs.trim().to_owned());
-        }
-        if let Some(ref fb) = pv.fork_branch
-            && !fb.trim().is_empty()
-        {
-            extra_more.insert("fork_branch".to_owned(), fb.trim().to_owned());
-        }
-        if let Some(rs) = pv.reentry_step {
-            extra_more.insert("reentry_step".to_owned(), rs.to_string());
-        }
         if pv.code_only.unwrap_or(false) {
             extra_more.insert("code_only".to_owned(), "true".to_owned());
-        }
-        if let Some(ref mb) = pv.memory_bank
-            && !mb.trim().is_empty()
-        {
-            let bank = mb.trim();
-            let valid_bank = !bank.is_empty()
-                && bank.len() <= 64
-                && bank != "."
-                && bank != ".."
-                && bank
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && bank
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-            if !valid_bank {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`make.preview.memoryBank` must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`",
-                ));
-            }
-            extra_more.insert("memory_bank".to_owned(), bank.to_owned());
-        }
-        if let Some(mw) = pv.memory_write {
-            extra_more.insert("memory_write".to_owned(), mw.to_string());
-        }
-        if let Some(ms) = pv.memory_strength {
-            if !ms.is_finite() || !(0.0..=1.0).contains(&ms) {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`make.preview.memoryStrength` must be in 0.0..=1.0",
-                ));
-            }
-            extra_more.insert("memory_strength".to_owned(), format!("{ms:.4}"));
         }
 
         // Fail fast before loading models or rendering G-buffers if session permissions disallow

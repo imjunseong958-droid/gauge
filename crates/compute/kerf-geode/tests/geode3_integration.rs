@@ -121,8 +121,8 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
         cfg.use_coarsest_direct_solve
     );
 
-    // Single-revision policy must reject prior (`0001`, `0002`) and future (`0004`) 4-digit revisions cleanly.
-    for other_ver in ["0001", "0002", "0004"] {
+    // Single-revision policy must reject prior (`0001` to `0003`) and future (`0005`) 4-digit revisions cleanly.
+    for other_ver in ["0001", "0002", "0003", "0005"] {
         let other_cap = ModelCapsule::builder("geode.other", other_ver, GEODE_MODEL_FAMILY)
             .with_config(&cfg)
             .add_tensor_f32(
@@ -1988,13 +1988,13 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
 
 #[test]
 fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
-    assert_eq!(GEODE_MODEL_VERSION, "0003");
+    assert_eq!(GEODE_MODEL_VERSION, "0004");
     assert!((GEODE_RG_GAIN_DELTA_MAX - 0.25).abs() < 1e-6);
     assert!((GEODE_SCALE_DELTA_MAX - 0.35).abs() < 1e-6);
     assert!((GEODE_COARSEST_REG_FLOOR - 1e-7).abs() < 1e-12);
     assert!((GEODE_COARSEST_REG_SPAN - 1e-5).abs() < 1e-10);
 
-    // Clone a GEODE 0003 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
+    // Clone a GEODE 0004 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
     // to extreme +/-100 saturation; operator must stay finite, bounded, and strictly SPD.
     let cfg = GeodeConfig::nano();
     let base = build_geode_capsule("geode.t15.base", cfg, false, 15).expect("base capsule");
@@ -2084,7 +2084,7 @@ fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
 #[test]
 fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
     use kerf_sim::accel::SubgridClosureState;
-    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0003 Nano runtime");
+    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0004 Nano runtime");
     let n = 16usize;
     let mut edges = Vec::new();
     for i in 0..(n - 1) {
@@ -2120,7 +2120,7 @@ fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
     };
     let g_zero = vec![[0.0f32; 3]; n];
     let op = rt.build_operator_from_graph(&graph, &g_zero, None);
-    assert_spd_operator(&op, n * 3, "embedded GEODE 0003 Nano");
+    assert_spd_operator(&op, n * 3, "embedded GEODE 0004 Nano");
 
     // Verify Track 10/19 Metriplectic SGS momentum conservation, energy passivity, and clumping_beta.
     let mut u_bricks: Vec<[f32; 3]> = (0..n)
@@ -2186,7 +2186,7 @@ fn track21_grade0_1dof_fast_path_and_unstructured_sss_above_4096() {
     };
 
     let rt: Arc<dyn PhysicsAccelerator> =
-        Arc::new(GeodeRuntime::embedded_nano().expect("GEODE 0003 Nano"));
+        Arc::new(GeodeRuntime::embedded_nano().expect("GEODE 0004 Nano"));
 
     // 1. Exact agreement between native 1-DOF and 3-DOF lane-0 calls on RadiativeAniso & AcousticFlux
     for kind in [

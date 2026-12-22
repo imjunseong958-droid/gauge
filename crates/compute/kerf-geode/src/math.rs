@@ -4,6 +4,8 @@ use crate::generated::{
     GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_DEFORMABLE, GEODE_FIBER_RIGID_ANGULAR,
     GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
 };
+use crate::sheaf_ops::PAR_MIN;
+use rayon::prelude::*;
 
 #[inline]
 pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -746,8 +748,7 @@ pub(crate) fn combine_nodal_metric(
 
 fn fill_mass_phi_block<const D: usize, const DD: usize>(
     s_mat: &[f64],
-    base: usize,
-    out: &mut CommutingMassPhi,
+    [m_tilde, phi, phi_sqrt, phi_inv_safe, q_inv_sqrt]: [&mut [f32]; 5],
 ) {
     if is_diag_f64(s_mat, D) {
         for k in 0..D {
@@ -755,12 +756,12 @@ fn fill_mass_phi_block<const D: usize, const DD: usize>(
             if ev > 0.5 {
                 let mu = (ev - 1.0).clamp(0.0, 1.0);
                 let pe = (1.0 - mu).max(0.0);
-                let idx = base + k * D + k;
-                out.m_tilde[idx] = mu as f32;
-                out.phi[idx] = pe as f32;
-                out.phi_sqrt[idx] = pe.sqrt() as f32;
-                out.phi_inv_safe[idx] = if pe > 1e-8 { (1.0 / pe) as f32 } else { 0.0 };
-                out.q_inv_sqrt[idx] = (1.0 / (1.0 - 0.5 * mu).max(0.25).sqrt()) as f32;
+                let idx = k * D + k;
+                m_tilde[idx] = mu as f32;
+                phi[idx] = pe as f32;
+                phi_sqrt[idx] = pe.sqrt() as f32;
+                phi_inv_safe[idx] = if pe > 1e-8 { (1.0 / pe) as f32 } else { 0.0 };
+                q_inv_sqrt[idx] = (1.0 / (1.0 - 0.5 * mu).max(0.25).sqrt()) as f32;
             }
         }
         return;
@@ -788,11 +789,11 @@ fn fill_mass_phi_block<const D: usize, const DD: usize>(
     let r_pi = reconstruct_sym_f64::<D, DD>(&q, &pinv);
     let r_qi = reconstruct_sym_f64::<D, DD>(&q, &qi);
     for k in 0..DD {
-        out.m_tilde[base + k] = r_mu[k] as f32;
-        out.phi[base + k] = r_pe[k] as f32;
-        out.phi_sqrt[base + k] = r_ps[k] as f32;
-        out.phi_inv_safe[base + k] = r_pi[k] as f32;
-        out.q_inv_sqrt[base + k] = r_qi[k] as f32;
+        m_tilde[k] = r_mu[k] as f32;
+        phi[k] = r_pe[k] as f32;
+        phi_sqrt[k] = r_ps[k] as f32;
+        phi_inv_safe[k] = r_pi[k] as f32;
+        q_inv_sqrt[k] = r_qi[k] as f32;
     }
 }
 
@@ -824,11 +825,18 @@ pub(crate) fn compute_mass_and_phi(
         phi_inv_safe: vec![0.0f32; n * dd],
         q_inv_sqrt: vec![0.0f32; n * dd],
     };
-    let (mut t1, mut m_raw, mut t2, mut m_p) =
-        ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
-    let mut s_mat = [0.0f64; 36];
-
-    for i in 0..n {
+    let each = (
+        out.m_tilde.par_chunks_mut(dd),
+        out.phi.par_chunks_mut(dd),
+        out.phi_sqrt.par_chunks_mut(dd),
+        out.phi_inv_safe.par_chunks_mut(dd),
+        out.q_inv_sqrt.par_chunks_mut(dd),
+    );
+    let each = each.into_par_iter().with_min_len(PAR_MIN).enumerate();
+    each.for_each(|(i, (m_tilde, phi, phi_sqrt, phi_inv_safe, q_inv_sqrt))| {
+        let (mut t1, mut m_raw, mut t2, mut m_p) =
+            ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
+        let mut s_mat = [0.0f64; 36];
         let base = i * dd;
         let di = &d_inv_sqrt[base..base + dd];
         let mi = &dn[base..base + dd];
@@ -843,12 +851,13 @@ pub(crate) fn compute_mass_and_phi(
                 s_mat[r * d + c] = f64::from(pi[r * d + c]) + sym;
             }
         }
+        let blocks = [m_tilde, phi, phi_sqrt, phi_inv_safe, q_inv_sqrt];
         if d == 3 {
-            fill_mass_phi_block::<3, 9>(&s_mat[..9], base, &mut out);
+            fill_mass_phi_block::<3, 9>(&s_mat[..9], blocks);
         } else {
-            fill_mass_phi_block::<6, 36>(&s_mat, base, &mut out);
+            fill_mass_phi_block::<6, 36>(&s_mat, blocks);
         }
-    }
+    });
     out
 }
 

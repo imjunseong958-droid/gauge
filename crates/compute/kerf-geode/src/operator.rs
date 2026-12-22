@@ -11,6 +11,8 @@
 mod scalar;
 
 pub(crate) use scalar::ScalarFastOperator;
+#[cfg(feature = "gpu")]
+pub(crate) use scalar::ScalarLevelCache;
 
 use crate::math::{cholesky_solve_f64_in_place, mat_d_mul_vec6};
 use crate::sheaf_graph::SheafGaugeMap;
@@ -692,6 +694,20 @@ impl GeodeLinearOperator {
 }
 
 impl SpdOperator for GeodeLinearOperator {
+    #[cfg(feature = "gpu")]
+    fn solve_scalar_system(
+        &self,
+        system: &kerf_sim::accel::SparseSpdScalarSystem,
+        rhs: &[f64],
+        x_out: &mut [f64],
+        tol: f64,
+        max_iters: usize,
+    ) -> Option<kerf_sim::accel::ScalarPcgResult> {
+        let grounded = self.nullspace_zero_mean.is_none();
+        let cycle = self.scalar_fast.as_ref().filter(|_| grounded)?;
+        crate::gpu::solve::solve_scalar(system, cycle, &self.weights, rhs, x_out, tol, max_iters)
+    }
+
     fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
         let expected = self.external_dof_count();
         if r.len() != z_out.len() {
@@ -707,16 +723,7 @@ impl SpdOperator for GeodeLinearOperator {
         let lvl0 = &self.caches[0].level;
         let n0 = lvl0.num_nodes;
         if let Some(sf) = &self.scalar_fast {
-            let stride = if r.len() == n0 {
-                1
-            } else if r.len() == expected {
-                3
-            } else {
-                return Err(SimSolveError::InvalidInput(format!(
-                    "GeodeLinearOperator Grade-0 slice length mismatch: got {}, expected {n0} or {expected}",
-                    r.len()
-                )));
-            };
+            let stride = ScalarFastOperator::stride_of(r.len(), n0, expected)?;
             sf.apply_physical_strided(
                 &self.weights,
                 self.nullspace_zero_mean.as_deref(),

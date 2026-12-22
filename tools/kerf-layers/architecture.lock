@@ -1010,6 +1010,7 @@ module crates/compute/kerf-draw/src/text.rs pub
 module crates/compute/kerf-geode/src/generated/mod.rs
 module crates/compute/kerf-geode/src/generated/schema.rs
 module crates/compute/kerf-geode/src/gpu.rs
+module crates/compute/kerf-geode/src/gpu/solve.rs
 module crates/compute/kerf-geode/src/lib.rs
 module crates/compute/kerf-geode/src/math.rs
 module crates/compute/kerf-geode/src/operator.rs

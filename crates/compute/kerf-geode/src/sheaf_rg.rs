@@ -16,12 +16,16 @@ use crate::math::{
     mat_d_mul_into_f64, set_neg_skew_f64, stalk_active_proj, sym_pinv_sqrt_6x6, sym_pinv_sqrt_f64,
     sym_sqrt_and_inv_sqrt_3x3,
 };
-use crate::sheaf_coarsen::{coarsen_edges_galerkin, notay_luby_aggregate, CoarsenEdgeCtx};
+use crate::sheaf_coarsen::{
+    coarsen_edges_galerkin, notay_luby_aggregate, CoarsenEdgeCtx, PairedBy,
+};
 use crate::sheaf_gauge::fuse_rigid_pairs_to_6dof_gauge;
 use crate::sheaf_graph::{
     compute_anisotropic_sheaf_edge_tensors, level_needs_6dof_coarse, InternalEdge, InternalGraph,
     SheafGaugeMap,
 };
+use crate::sheaf_ops::PAR_MIN;
+use rayon::prelude::*;
 
 #[derive(Clone, Debug)]
 pub(crate) struct AmgLevel {
@@ -82,33 +86,37 @@ pub(crate) fn build_amg_hierarchy(graph: &InternalGraph, cfg: &GeodeConfig) -> A
     let n0 = work.num_nodes;
     let d0 = work.dof_dim;
     let dd0 = d0 * d0;
-    let mut d_sqrt0 = vec![0.0f32; n0 * dd0];
-    let mut d_inv0 = vec![0.0f32; n0 * dd0];
-    let mut p_act0 = vec![0.0f32; n0 * dd0];
+    let [mut d_sqrt0, mut d_inv0, mut p_act0] = [0; 3].map(|_| vec![0.0f32; n0 * dd0]);
     let proj32 = |m: &[f32], p: &[f32], d: usize, out: &mut [f32]| {
         let mut t = [0.0f32; 36];
         mat_d_mul_into(m, p, d, &mut t[..d * d]);
         mat_d_mul_into(p, &t[..d * d], d, out);
     };
-    for i in 0..n0 {
+    let each = (
+        p_act0.par_chunks_mut(dd0),
+        d_sqrt0.par_chunks_mut(dd0),
+        d_inv0.par_chunks_mut(dd0),
+    );
+    let each = each.into_par_iter().with_min_len(PAR_MIN).enumerate();
+    each.for_each(|(i, (p_act, d_sqrt, d_inv))| {
         let base = i * dd0;
         let lf = work.lane_free_mask.as_ref().map(|m| m[i]);
         let p = stalk_active_proj(work.fiber_kind[i], work.free_mask[i], d0, lf);
-        p_act0[base..base + dd0].copy_from_slice(&p);
+        p_act.copy_from_slice(&p);
         if d0 == 3 {
             let mut blk = [0.0f32; 9];
             blk.copy_from_slice(&work.d_phys[base..base + 9]);
             let (s, inv) = sym_sqrt_and_inv_sqrt_3x3(blk, 1e-8);
-            proj32(&s, &p, 3, &mut d_sqrt0[base..base + 9]);
-            proj32(&inv, &p, 3, &mut d_inv0[base..base + 9]);
+            proj32(&s, &p, 3, d_sqrt);
+            proj32(&inv, &p, 3, d_inv);
         } else {
             let mut dm = [0.0f32; 36];
             proj32(&work.d_phys[base..base + 36], &p, 6, &mut dm);
             let (s, inv, _) = sym_pinv_sqrt_6x6(&dm, 1e-6, 1e-8);
-            proj32(&s, &p, 6, &mut d_sqrt0[base..base + 36]);
-            proj32(&inv, &p, 6, &mut d_inv0[base..base + 36]);
+            proj32(&s, &p, 6, d_sqrt);
+            proj32(&inv, &p, 6, d_inv);
         }
-    }
+    });
     let nodal0 = combine_nodal_metric(work.d_mass.as_deref(), work.d_ext.as_deref());
     let mp0 = compute_mass_and_phi(n0, d0, &d_inv0, nodal0.as_deref(), &p_act0);
     let d_sum0 = work.d_phys.clone();
@@ -183,13 +191,25 @@ pub(crate) fn build_amg_hierarchy(graph: &InternalGraph, cfg: &GeodeConfig) -> A
                     .sum::<f32>()
             })
             .collect();
-        let (f2c, n_c) = notay_luby_aggregate(
-            prev,
-            &d_trace,
-            cfg.use_aniso_tensor_sheaf,
-            cfg.use_true_sheaf,
-            6,
-        );
+        let aggregate = |by: PairedBy| {
+            let aniso = cfg.use_aniso_tensor_sheaf;
+            notay_luby_aggregate(prev, &d_trace, aniso, cfg.use_true_sheaf, 6, by)
+        };
+        // Fewer free nodes by less than a tenth is not worth a level.
+        let stalls = |f2c: &[u32], n_c: usize| {
+            let mut free = vec![false; n_c];
+            for (&c, &is_free) in f2c.iter().zip(&prev.free_mask) {
+                free[c as usize] |= is_free;
+            }
+            free.iter().filter(|&&f| f).count() >= (n_free_prev * 90) / 100
+        };
+        let (mut f2c, mut n_c) = aggregate(PairedBy::Strength);
+        if stalls(&f2c, n_c) {
+            (f2c, n_c) = aggregate(PairedBy::Chance);
+            if stalls(&f2c, n_c) {
+                break;
+            }
+        }
 
         let mut counts = vec![0.0f32; n_c];
         let mut free_c = vec![false; n_c];
@@ -201,13 +221,6 @@ pub(crate) fn build_amg_hierarchy(graph: &InternalGraph, cfg: &GeodeConfig) -> A
             free_c[c] |= prev.free_mask[i];
             stiff_c[c] += prev.stiff_ratio[i];
             kind_c[c] = prev.fiber_kind[i];
-        }
-        let n_free_coarse = free_c.iter().filter(|&&f| f).count();
-        if n_free_coarse == n_free_prev {
-            break;
-        }
-        if n_free_coarse >= (n_free_prev * 90) / 100 && n_free_prev > cfg.min_coarse_nodes {
-            break;
         }
         for c in 0..n_c {
             stiff_c[c] /= counts[c].max(1.0);
@@ -696,10 +709,14 @@ fn build_coarse_level_3dof(
         },
     );
 
-    let mut d_coarse = vec![0.0f32; n_c * 9];
-    let mut dc_sqrt = vec![0.0f32; n_c * 9];
-    let mut dc_inv = vec![0.0f32; n_c * 9];
-    for c in 0..n_c {
+    let [mut d_coarse, mut dc_sqrt, mut dc_inv] = [0; 3].map(|_| vec![0.0f32; n_c * 9]);
+    let each = (
+        d_coarse.par_chunks_mut(9),
+        dc_sqrt.par_chunks_mut(9),
+        dc_inv.par_chunks_mut(9),
+    );
+    let each = each.into_par_iter().with_min_len(PAR_MIN).enumerate();
+    each.for_each(|(c, (d_coarse, dc_sqrt, dc_inv))| {
         let p64 = std::array::from_fn::<f64, 9, _>(|k| f64::from(pc_act[c * 9 + k]));
         let mut blk64 = std::array::from_fn::<f64, 9, _>(|k| {
             if cfg.use_galerkin_coarse {
@@ -719,7 +736,7 @@ fn build_coarse_level_3dof(
             blk64 = proj_sym_f64::<3, 9>(&blk64, &p64);
         }
         for k in 0..9 {
-            d_coarse[c * 9 + k] = blk64[k] as f32;
+            d_coarse[k] = blk64[k] as f32;
         }
         if free_c[c] {
             let (s64, inv64, _) = sym_pinv_sqrt_f64::<3, 9>(&blk64, 1e-12, 1e-30);
@@ -728,11 +745,11 @@ fn build_coarse_level_3dof(
                 proj_sym_f64::<3, 9>(&inv64, &p64),
             );
             for k in 0..9 {
-                dc_sqrt[c * 9 + k] = s_m[k] as f32;
-                dc_inv[c * 9 + k] = i_m[k] as f32;
+                dc_sqrt[k] = s_m[k] as f32;
+                dc_inv[k] = i_m[k] as f32;
             }
         }
-    }
+    });
 
     let nodal_c = combine_nodal_metric(d_mass_c.as_deref(), d_ext_c.as_deref());
     let mp_c = compute_mass_and_phi(n_c, 3, &dc_inv, nodal_c.as_deref(), &pc_act);

@@ -11,6 +11,7 @@ use super::LevelOpCache;
 use crate::generated::GEODE_FIBER_SCALAR_FIELD;
 use crate::math::cholesky_solve_f64_in_place;
 use crate::weights::{softplus_f32, GeodeWeights};
+use kerf_sim::accel::{SimSolveError, SimSolveResult};
 use std::cell::RefCell;
 
 #[derive(Clone, Debug)]
@@ -209,6 +210,17 @@ impl ScalarFastOperator {
                 f(&mut local)
             }
         })
+    }
+
+    /// How far apart a slice's numbers are: one to a node, or the first of a node's three.
+    pub fn stride_of(len: usize, nodes: usize, expected: usize) -> SimSolveResult<usize> {
+        match len {
+            _ if len == nodes => Ok(1),
+            _ if len == expected => Ok(3),
+            _ => Err(SimSolveError::InvalidInput(format!(
+                "GeodeLinearOperator Grade-0 slice length mismatch: got {len}, expected {nodes} or {expected}"
+            ))),
+        }
     }
 
     fn project_zero_mean(v: &mut [f32], zm: Option<&[bool]>, free_mask: &[bool]) {

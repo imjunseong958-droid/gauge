@@ -16,7 +16,8 @@ use crate::sheaf_rg::AmgLevel;
 use crate::weights::{dense_layer_silu, sigmoid_f32, GeodeWeights};
 use rayon::prelude::*;
 
-const PAR_MIN: usize = 256;
+/// Fewest nodes or edges a core is given.
+pub(crate) const PAR_MIN: usize = 256;
 
 /// Exact $O(3)$-equivariant directional splitting mask matching `geode/model.py::_is_directional_vector_edge`.
 /// Excludes Grade-0 scalar endpoints and scalar/acoustic/FSI edges while enabling 3×3 directional
@@ -135,15 +136,22 @@ pub(crate) fn build_fused_sheaf_blocks(
         }
     }
 
-    let (mut m_e, mut w_eff, mut q_u, mut q_v) =
-        ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
-    for (ei, e) in level.edges.iter().enumerate() {
+    // What each edge adds to its two ends' blocks, end after end.
+    let mut ends = vec![0.0f32; ne * 2 * dd];
+    let each = (
+        level.edges.par_iter(),
+        off.par_chunks_mut(dd),
+        ends.par_chunks_mut(2 * dd),
+    );
+    let each = each.into_par_iter().with_min_len(PAR_MIN).enumerate();
+    each.for_each(|(ei, (e, off, ends))| {
+        let (end_u, end_v) = ends.split_at_mut(dd);
+        let [mut m_e, mut w_eff, mut q_u, mut q_v, mut tmp] = [[0.0f32; 36]; 5];
         let (u, v) = (e.src as usize, e.dst as usize);
         let (fu, fv) = (level.free_mask[u], level.free_mask[v]);
         if !fu && !fv {
-            continue;
+            return;
         }
-        m_e[..dd].fill(0.0);
         let is_spatial = is_directional_vector_edge(level, e);
         let (wp, wt, wr) = (w.w_par[ei], w.w_perp[ei], w.w_rot[ei]);
         if w.use_aniso && is_spatial {
@@ -174,27 +182,21 @@ pub(crate) fn build_fused_sheaf_blocks(
                 w_eff[k] = scale * m_e[k];
             }
         }
-        let mut prep_q = |node: usize, j_opt: Option<&[f32]>, dst_q: &mut [f32]| {
+        let prep_q = |node: usize, j_opt: Option<&[f32]>, dst_q: &mut [f32], end: &mut [f32]| {
             let base = &q_node[node * dd..(node + 1) * dd];
             if let Some(j_all) = j_opt {
                 mat_d_mul_into(&j_all[ei * dd..(ei + 1) * dd], base, d, dst_q);
             } else {
                 dst_q.copy_from_slice(base);
             }
-            accum_qt_w_q(
-                dst_q,
-                dst_q,
-                &w_eff[..dd],
-                d,
-                sign,
-                &mut diag[node * dd..(node + 1) * dd],
-            );
+            accum_qt_w_q(dst_q, dst_q, &w_eff[..dd], d, sign, end);
         };
         if fu {
             prep_q(
                 u,
                 use_j.then_some(level.j_src.as_deref()).flatten(),
                 &mut q_u[..dd],
+                end_u,
             );
         }
         if fv {
@@ -202,17 +204,18 @@ pub(crate) fn build_fused_sheaf_blocks(
                 v,
                 use_j.then_some(level.j_dst.as_deref()).flatten(),
                 &mut q_v[..dd],
+                end_v,
             );
         }
         if fu && fv {
-            accum_qt_w_q(
-                &q_u[..dd],
-                &q_v[..dd],
-                &w_eff[..dd],
-                d,
-                -sign,
-                &mut off[ei * dd..(ei + 1) * dd],
-            );
+            accum_qt_w_q(&q_u[..dd], &q_v[..dd], &w_eff[..dd], d, -sign, off);
+        }
+    });
+    // In the edges' own order, so that the sums come out the same on any number of cores.
+    for (e, ends) in level.edges.iter().zip(ends.chunks_exact(2 * dd)) {
+        for (node, end) in [e.src, e.dst].into_iter().zip(ends.chunks_exact(dd)) {
+            let at = node as usize * dd;
+            (0..dd).for_each(|k| diag[at + k] += end[k]);
         }
     }
     for i in 0..n {
@@ -239,13 +242,13 @@ pub(crate) fn build_fused_smoother_blocks(
     let (n, d) = (level.num_nodes, level.dof_dim);
     let dd = d * d;
     let mut out = vec![0.0f32; n * dd];
-    let (mut raw, mut tmp, mut blk) = ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
-    for i in 0..n {
+    let nodes = out.par_chunks_mut(dd).with_min_len(PAR_MIN).enumerate();
+    nodes.for_each(|(i, dst)| {
+        let (mut raw, mut tmp, mut blk) = ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
         if !level.free_mask[i] {
-            continue;
+            return;
         }
         let pa = level.block(&level.p_active, i);
-        raw[..dd].fill(0.0);
         if !use_phi {
             for a in 0..3 {
                 raw[a * d + a] = omega_pol[i];
@@ -279,13 +282,12 @@ pub(crate) fn build_fused_smoother_blocks(
         }
         mat_d_mul_into(&raw[..dd], pa, d, &mut tmp[..dd]);
         mat_d_mul_into(pa, &tmp[..dd], d, &mut blk[..dd]);
-        let dst = &mut out[i * dd..(i + 1) * dd];
         for r in 0..d {
             for c in 0..d {
                 dst[r * d + c] = 0.5 * (blk[r * d + c] + blk[c * d + r]);
             }
         }
-    }
+    });
     out
 }
 

@@ -30,8 +30,8 @@ pub use volumetric::{
 };
 
 use super::{
-    apply_spd_guarded, physics_accelerator, PhysicsAccelerator, PhysicsCouplingKind, PhysicsEdge,
-    PhysicsGraph, PhysicsNodeKind, SpdOperator,
+    apply_scalar_op_guarded, physics_accelerator, PhysicsAccelerator, PhysicsCouplingKind,
+    PhysicsEdge, PhysicsGraph, PhysicsNodeKind, SpdOperator,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -443,27 +443,6 @@ pub fn cayley_admittance_to_redheffer(port: CayleyDiracPort) -> (f64, f64, f64) 
     )
 }
 
-fn apply_scalar_op_guarded(op: &dyn SpdOperator, r: &[f64], z: &mut [f64]) -> bool {
-    if apply_spd_guarded(op, r, z, None) {
-        return true;
-    }
-    let n = r.len();
-    let (mut r3, mut z3) = (vec![0.0f64; n * 3], vec![0.0f64; n * 3]);
-    for i in 0..n {
-        r3[3 * i] = r[i];
-    }
-    if !apply_spd_guarded(op, &r3, &mut z3, None) {
-        return false;
-    }
-    let (mut rz, mut r2) = (0.0, 0.0);
-    for i in 0..n {
-        z[i] = z3[3 * i];
-        rz += r[i] * z[i];
-        r2 += r[i] * r[i];
-    }
-    rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30)
-}
-
 enum ScalarPrecondBackend {
     Jacobi,
     DirectOp(Box<dyn SpdOperator>),
@@ -709,6 +688,11 @@ pub fn solve_spd_scalar_pcg(
             rel_res: 0.0,
             accelerator_used: precond.is_accelerated(),
         };
+    }
+    if let ScalarPrecondBackend::DirectOp(op) = &precond.backend
+        && let Some(result) = op.solve_scalar_system(system, rhs, x_out, tol, max_iters)
+    {
+        return result;
     }
     let (mut r, mut z) = (rhs.to_vec(), vec![0.0; n]);
     let mut used_accel = precond.apply(system, &r, &mut z);

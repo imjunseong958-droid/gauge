@@ -426,6 +426,42 @@ pub fn init_default_physics_accelerator() -> Arc<dyn PhysicsAccelerator> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kerf_sim::accel::SparseSpdScalarSystem;
+
+    /// Light spreading `reach` over a torus of `around` by `across` nodes.
+    pub(crate) fn torus(around: usize, across: usize, reach: f64) -> SparseSpdScalarSystem {
+        let turn = |i: usize, of: usize| i as f32 * std::f32::consts::TAU / of as f32;
+        let at = |i: usize, j: usize| ((i % around) * across + j % across) as u32;
+        let (mut nodes, mut triangles) = (Vec::new(), Vec::new());
+        for i in 0..around {
+            for j in 0..across {
+                let (p, t) = (turn(i, around), turn(j, across));
+                let r = 0.8 + 0.25 * t.cos();
+                nodes.push([r * p.cos(), 0.25 * t.sin(), r * p.sin()]);
+                let [a, b, c, d] = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+                triangles.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        let n = nodes.len();
+        let spread = vec![reach * reach; n];
+        SparseSpdScalarSystem::build_mesh_screened_poisson(
+            &nodes,
+            &triangles,
+            &vec![1.0; n],
+            &spread,
+        )
+        .0
+    }
+
+    #[test]
+    fn a_fine_smooth_mesh_is_coarsened_all_the_way_down() {
+        // Every node's strongest tie is to the next one round, so few are chosen back.
+        let system = torus(384, 192, 0.05);
+        let geode = GeodeRuntime::embedded_nano().expect("the built-in model");
+        let operator = geode.build_operator_from_graph(&system.to_physics_graph(), &[], None);
+        let coarsest = &operator.caches.last().expect("a level").level;
+        assert!(coarsest.num_nodes < 200, "{}", coarsest.num_nodes);
+    }
 
     #[test]
     fn embedded_nano_capsule_verifies_and_overrides_follow_precedence() {

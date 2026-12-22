@@ -18,9 +18,14 @@ use kerf_gpu::{CachedDeviceSlab, Gpu};
 use kerf_kmdl::ModelCapsule;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+pub(crate) mod solve;
+
 /// Minimum node/edge count at which GEODE 0004 offloads Level-0 MLPs to GPU VRAM; smaller systems
 /// run deterministically on CPU to avoid command-buffer + readback overhead.
 pub const GEODE_GPU_MIN_NODES: usize = 384;
+
+/// Nodes from which a whole scalar solve goes to the GPU, not a V-cycle at a time here.
+const GEODE_GPU_SOLVE_MIN_NODES: usize = 4096;
 
 const DEFAULT_MAX_VRAM_BYTES: u64 = 512 * 1024 * 1024;
 

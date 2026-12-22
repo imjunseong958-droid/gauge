@@ -290,7 +290,7 @@ pub const CANON_REST_UNKNOWN: u32 = 1 << 31;
 /// |---|---|
 /// | 0 | depth, `f32` |
 /// | 1..4 | camera-space unit normal, `f32 x 3` |
-/// | 4..6 | motion to the next frame, `f32 x 2` |
+/// | 4..6 | motion to the other frame, `f32 x 2` |
 /// | 6..9 | world place, `f32 x 3` |
 /// | 9..12 | canonical place, `f32 x 3` |
 /// | 12 | entity |
@@ -314,12 +314,12 @@ pub struct SurfaceCamera {
     pub eye: [f32; 3],
     /// A frame's height, in pixels of the canvas drawn.
     pub height: f32,
-    /// The next frame's camera, for motion: its focal length and center in pixels, and how near
-    /// it sees.
+    /// The camera of the other frame that motion is to, the one after or the one before: its
+    /// focal length and center in pixels, and how near it sees.
     pub next: Option<NextCamera>,
 }
 
-/// The camera of the frame after, as [`SurfaceCamera::next`] has it.
+/// The camera of the frame motion is to, as [`SurfaceCamera::next`] has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NextCamera {
     pub focal: f32,
@@ -357,9 +357,9 @@ pub struct SurfacePixel {
     /// away from the eye), turned toward the eye: interpolated from the triangle's corners, and
     /// not bent by a normal map.
     pub normal: [f32; 3],
-    /// Where the point is on the next frame's canvas less where it is on this one, in pixels of the
-    /// canvas drawn, with nothing clamped. `None` where the triangles carry no next-frame corners,
-    /// or the point is no nearer than the next frame's camera sees.
+    /// Where the point is on the canvas of the frame [`SurfaceCamera::next`] sees less where it is
+    /// on this one, in pixels of the canvas drawn, with nothing clamped. `None` where the triangles
+    /// carry no corners of that frame, or the point is no nearer than its camera sees.
     pub motion: Option<[f32; 2]>,
     /// The point in the world now, in frame heights: the frame of [`SurfaceCamera::eye`], in which
     /// the default camera looks along `+z` with `+x` right and `+y` down. It is the eye plus the

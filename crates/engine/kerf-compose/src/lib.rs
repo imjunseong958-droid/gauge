@@ -557,9 +557,10 @@ impl Compositor {
     }
 
     /// The lossless AOVs of the program's mesh clips at sequence time `at`, drawn at `scale`:
-    /// for each pixel, the depth, normal, motion to the next frame, place in the world and on
-    /// its mesh at rest of the surface it sees, and which clip and triangle that is, as
-    /// [`SurfacePixel`] says, all from one visibility buffer of their triangles. Meshes hide
+    /// for each pixel, the depth, normal, motion to the frame before (none at the first),
+    /// place in the world and on its mesh at rest of the surface it sees, and which clip and
+    /// triangle that is, as [`SurfacePixel`] says, all from one visibility buffer of their
+    /// triangles. Meshes hide
     /// each other by depth alone, whatever tracks they are on, and every part counts as
     /// opaque but where `alphaMode=MASK` cuts it. Nothing else is in it: a clip in depth that
     /// is a flat picture, and anything not in depth, are not. A place on a mesh at rest is

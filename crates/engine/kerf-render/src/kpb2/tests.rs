@@ -203,7 +203,7 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
         let rest = words(slice(&file, "canonical_xyz", k));
         let ids = words(slice(&file, "entity_id", k));
         let normals = halves(slice(&file, "normals_cam", k));
-        let motion = halves(slice(&file, "motion_fwd", k));
+        let motion = halves(slice(&file, "motion_bwd", k));
         for y in 0..36 {
             for x in 0..64 {
                 let (p, at) = (aovs.pixels.at(x, y), y * 64 + x);
@@ -220,7 +220,8 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
                 let place = p.canonical.expect("a shape has a rest pose");
                 assert_eq!(rest[at * 3..at * 3 + 3], place.map(f32::to_bits));
                 assert_eq!(normals[at * 3..at * 3 + 3], p.normal.map(half));
-                match p.motion {
+                // The first frame and the cut follow no frame, though the cut has one before it.
+                match p.motion.filter(|_| continuity[k] == Continuous) {
                     Some(moved) => assert_eq!(motion[at * 2..at * 2 + 2], moved.map(half)),
                     None => assert!(motion[at * 2..at * 2 + 2].iter().all(|v| is_nan_half(*v))),
                 }
@@ -735,6 +736,84 @@ fn a_session_is_sent_a_frame_as_the_file_holds_it() {
     }
 }
 
+/// What a model remembers of a frame is where each surface was in it: read from there by
+/// `motion_bwd` it lands on the frame, as the camera moves and as a mesh does.
+#[test]
+fn the_frame_before_moved_by_its_motion_is_the_frame_but_where_uncovered() {
+    let (bytes, _) = packed(&scene(""), &options(None));
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let floats = |name: &str, k: usize| -> Vec<f32> {
+        let bytes = slice(&file, name, k);
+        match tensor_spec(name).expect("a tensor of the catalog").dtype {
+            Dtype::F16 => halves(bytes).into_iter().map(f32_from_f16).collect(),
+            _ => words(bytes).into_iter().map(f32::from_bits).collect(),
+        }
+    };
+    let ids = |k: usize| words(slice(&file, "entity_id", k));
+    let orb = inst_ids_of(&bytes)
+        .into_iter()
+        .find(|(clip, _)| clip == "orb")
+        .expect("the orb")
+        .1 as u32;
+    for k in [0, 3] {
+        // The first frame, and the cut: nothing is remembered.
+        let ids = ids(k);
+        assert!(floats("motion_bwd", k).iter().all(|v| v.is_nan()));
+        for (at, share) in floats("disocclusion", k).into_iter().enumerate() {
+            assert_eq!(share, f32::from(u8::from(ids[at] != 0)));
+        }
+    }
+    // How far on its mesh what is read is from what is there: moved, and left where it was.
+    let (mut moved, mut left, mut read) = ([0.0f64; 2], [0.0f64; 2], [0u32; 2]);
+    let mut uncovered = 0;
+    for k in [1, 2, 4, 5] {
+        let (before, now) = (floats("canonical_xyz", k - 1), floats("canonical_xyz", k));
+        let (ids_before, ids_now) = (ids(k - 1), ids(k));
+        let (motion, new) = (floats("motion_bwd", k), floats("disocclusion", k));
+        for at in (0..64 * 36).filter(|at| ids_now[*at] != 0) {
+            assert!((0.0..=1.0).contains(&new[at]));
+            // To what halves hold of a motion: a pixel is read a thousandth of one off at most.
+            if new[at] > 0.01 {
+                uncovered += 1;
+                continue;
+            }
+            let (x, y) = ((at % 64) as f32, (at / 64) as f32);
+            let (from_x, from_y) = (x + motion[at * 2], y + motion[at * 2 + 1]);
+            let mut place = [0.0f32; 3];
+            for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                let (column, row) = (from_x.floor() + dx, from_y.floor() + dy);
+                let share = (1.0 - (from_x - column).abs()) * (1.0 - (from_y - row).abs());
+                if share > 0.0 {
+                    let (column, row) = (column.min(63.0), row.min(35.0));
+                    let there = row as usize * 64 + column as usize;
+                    let same = ids_before[there] == ids_now[at];
+                    assert!(same || share < 0.02, "frame {k} at {x} {y}: {share}");
+                    for axis in 0..3 {
+                        place[axis] += share * before[there * 3 + axis];
+                    }
+                }
+            }
+            let off = |place: &[f32]| {
+                let by = |axis: usize| f64::from(place[axis] - now[at * 3 + axis]);
+                distance([by(0), by(1), by(2)], [0.0; 3])
+            };
+            if ids_before[at] == ids_now[at] {
+                let of = usize::from(ids_now[at] == orb);
+                read[of] += 1;
+                moved[of] += off(&place);
+                left[of] += off(&before[at * 3..at * 3 + 3]);
+            }
+        }
+    }
+    // Nearly all the room, and the middle of the orb, some ten pixels across, are carried over.
+    assert!(read[0] > 4 * 2000 && read[1] > 4 * 20, "{read:?}");
+    for of in 0..2 {
+        assert!(moved[of] < 0.15 * left[of], "{moved:?} {left:?} {read:?}");
+    }
+    // What the camera turned to, what stands beside the crate and the orb, and their edges.
+    assert!((200..1000).contains(&uncovered), "{uncovered}");
+}
+
 #[test]
 fn a_held_out_frame_observes_nothing_of_itself() {
     let holdout = HoldoutOptions {
@@ -798,7 +877,7 @@ fn a_held_out_frame_observes_nothing_of_itself() {
             .observation_version,
         kerf_generate_api::kpb2::HOLDOUT_OBSERVATION_VERSION
     );
-    assert_eq!(report.tensors[7..], HELD_OUT);
+    assert_eq!(report.tensors[PLAIN.len()..], HELD_OUT);
     // The same file again, to the byte: the hidden patches are the seed's.
     assert_eq!(packed(&scene(""), &options).0, bytes);
     // Frame 2 drawn otherwise, and no other: a picture over half of all of it, and a light on
@@ -1619,6 +1698,8 @@ fn footage_behind_the_meshes_is_known_where_no_mesh_is_drawn() {
     let options = with_footage(Plate::Behind);
     let mut packets = Packets::new(&project, Catalog::builtin(), &options.packets).expect("draws");
     packets.ready(0..7).expect("ready");
+    // After frame 2, as in the file: what moved since is of the frame sent before.
+    packets.request(2);
     let sent = packets.request(3);
     assert!(sent
         .tensors

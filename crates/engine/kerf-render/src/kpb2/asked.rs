@@ -182,3 +182,26 @@ impl Packets {
         radiance("target_rgb", &drawn.rgb, self.size())
     }
 }
+
+/// A paired reference asked for: a frame of the sequence, and the mesh clip it is of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefAsk {
+    pub frame: i64,
+    pub clip: String,
+}
+
+/// The reference `said`: `<frame>:<clip>`, a frame of the sequence and a `gen=mesh` clip's id,
+/// as `12:hero`. A refusal names what was asked as `named` (`--ref`, `kpb2.refs`).
+pub fn parse_ref(said: &str, named: &str) -> Result<RefAsk, String> {
+    let wrong = || format!("`{named}` is `<frame>:<clip>`, as 12:hero, and `{said}` is not");
+    let (frame, clip) = said.split_once(':').ok_or_else(wrong)?;
+    let frame = frame.trim().parse().map_err(|_| wrong())?;
+    let clip = clip.trim();
+    if clip.is_empty() {
+        return Err(wrong());
+    }
+    Ok(RefAsk {
+        frame,
+        clip: clip.to_owned(),
+    })
+}

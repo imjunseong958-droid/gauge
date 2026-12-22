@@ -11,6 +11,7 @@ use kerf_generate_api::posterior::{
     AudioWindow, Camera as PosteriorCamera, Clock as PosteriorClock, Continuity, Intrinsics, Light,
     LightKind, Lighting, Pose as PosteriorPose, PosteriorPolicy, StreamC,
 };
+use kerf_geom::epistemic;
 use kerf_media::error::{EngineError, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -213,91 +214,28 @@ fn build_stream_c(
     }
 }
 
-/// Compute exact backward disocclusion masks (`0.0` = visible in prev frame, `1.0` = newly uncovered)
-/// from `motion_bwd`, `entity_id`, and `canonical_xyz` / `depth` consistency across consecutive frames.
+/// Each frame's `disocclusion` since the frame before it ([`epistemic::disocclusion`]).
 fn compute_sequence_disocclusion(frames: &[CameraAovFrame]) -> Vec<Vec<f32>> {
-    let mut out = Vec::with_capacity(frames.len());
-    for (fi, cur) in frames.iter().enumerate() {
-        let w = cur.width as usize;
-        let h = cur.height as usize;
-        let n_px = w * h;
-        if fi == 0 || frames[fi - 1].width != cur.width || frames[fi - 1].height != cur.height {
-            let mask: Vec<f32> = (0..n_px)
-                .map(|i| if cur.entity_id[i] != 0 { 1.0 } else { 0.0 })
-                .collect();
-            out.push(mask);
-            continue;
+    fn shown(frame: &CameraAovFrame) -> epistemic::Shown<'_> {
+        epistemic::Shown {
+            entity: (&frame.entity_id).into(),
+            depth: (&frame.depth).into(),
+            canonical: (&frame.canonical_xyz).into(),
         }
-        let prev = &frames[fi - 1];
-        let mut mask = vec![0.0f32; n_px];
-        for py in 0..h {
-            for px in 0..w {
-                let idx = py * w + px;
-                let eid = cur.entity_id[idx];
-                if eid == 0 {
-                    continue;
-                }
-                let dx = cur.motion_bwd[2 * idx];
-                let dy = cur.motion_bwd[2 * idx + 1];
-                if !(dx.is_finite() && dy.is_finite()) {
-                    mask[idx] = 1.0;
-                    continue;
-                }
-                let sx = px as f32 + dx;
-                let sy = py as f32 + dy;
-                if !(sx >= 0.0 && sy >= 0.0 && sx < w as f32 && sy < h as f32) {
-                    mask[idx] = 1.0;
-                    continue;
-                }
-                let x0 = (sx.floor() as isize).clamp(0, w as isize - 1) as usize;
-                let y0 = (sy.floor() as isize).clamp(0, h as isize - 1) as usize;
-                let x1 = (x0 + 1).min(w - 1);
-                let y1 = (y0 + 1).min(h - 1);
-                let cur_d = cur.depth[idx];
-                let cc = [
-                    cur.canonical_xyz[3 * idx],
-                    cur.canonical_xyz[3 * idx + 1],
-                    cur.canonical_xyz[3 * idx + 2],
-                ];
-                let has_canon = cc[0].is_finite() && cc[1].is_finite() && cc[2].is_finite();
-                let tol = (0.03 * cur_d.abs()).max(0.06);
-                let mut matched = false;
-                for ny in [y0, y1] {
-                    for nx in [x0, x1] {
-                        let pidx = ny * w + nx;
-                        if prev.entity_id[pidx] != eid {
-                            continue;
-                        }
-                        if has_canon {
-                            let pc = [
-                                prev.canonical_xyz[3 * pidx],
-                                prev.canonical_xyz[3 * pidx + 1],
-                                prev.canonical_xyz[3 * pidx + 2],
-                            ];
-                            if pc[0].is_finite() && pc[1].is_finite() && pc[2].is_finite() {
-                                let d2 = (cc[0] - pc[0]).powi(2)
-                                    + (cc[1] - pc[1]).powi(2)
-                                    + (cc[2] - pc[2]).powi(2);
-                                if d2 <= tol * tol {
-                                    matched = true;
-                                    break;
-                                }
-                            }
-                        } else if (cur_d - prev.depth[pidx]).abs() <= tol {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if matched {
-                        break;
-                    }
-                }
-                mask[idx] = if matched { 0.0 } else { 1.0 };
-            }
-        }
-        out.push(mask);
     }
-    out
+    frames
+        .iter()
+        .enumerate()
+        .map(|(fi, cur)| {
+            let size = (cur.width as usize, cur.height as usize);
+            let before = fi
+                .checked_sub(1)
+                .map(|prev| &frames[prev])
+                .filter(|prev| (prev.width, prev.height) == (cur.width, cur.height));
+            let before = before.map(shown);
+            epistemic::disocclusion(size, &cur.motion_bwd, &shown(cur), before.as_ref())
+        })
+        .collect()
 }
 
 fn encode_episode_kpb2_impl(

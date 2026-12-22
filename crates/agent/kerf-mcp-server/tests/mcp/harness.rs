@@ -7332,7 +7332,7 @@ fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_kpb2_packets() {
     let file =
         kerf_generate::api::kpb2::Container::parse(&bytes, kerf_generate::api::kpb2::Kind::File)
             .unwrap();
-    assert!(file.tensor("motion_fwd").is_some());
+    assert!(file.tensor("motion_bwd").is_some());
 }
 
 /// Tensor `name` of the `.kpb2` file `path`, as numbers.

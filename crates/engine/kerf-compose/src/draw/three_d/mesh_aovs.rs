@@ -18,7 +18,12 @@ impl Drawing {
         };
         let size = output_size(sequence.width, sequence.height, scale);
         let scene = Scene::at(sequence, at, size);
-        let next = Scene::ahead(sequence, at, self.step, size);
+        // The frame before, which the first frame has none of.
+        let before = at - self.step;
+        let last = (before >= Time::ZERO).then(|| {
+            // `ahead` by a step back: the camera and the parents that show now, as they were.
+            Scene::ahead(sequence, at, Time::ZERO - self.step, size)
+        });
         let mut specs: Vec<(&ClipPlan, Placement, u32)> = Vec::new();
         let mut clips = Vec::new();
         for track in sequence.tracks.iter().filter(|track| track.shows) {
@@ -36,23 +41,23 @@ impl Drawing {
                 clips.push(plan.clip.id.to_string());
             }
         }
-        // Where each is a frame on, as the motion pass has it.
-        let later: Vec<Placement> = specs
+        // Where each was a frame back, as the motion pass has where it is a frame on.
+        let earlier: Vec<Placement> = specs
             .iter()
             .map(
                 |(plan, placement, _)| match sequence.moving(plan, at, scale) {
                     Some(moving) => {
-                        let (there, moved) = moving.to(at + self.step);
+                        let (there, moved) = moving.to(before);
                         there.with(moved.then_apply(&placement.to_output))
                     }
                     None => *placement,
                 },
             )
             .collect();
-        let packed = mesh::pack_gpu_tris(&scene, &specs, size, Some((&next, &later)), false, true);
+        let moved = last.as_ref().map(|last| (last, earlier.as_slice()));
+        let packed = mesh::pack_gpu_tris(&scene, &specs, size, moved, false, true);
         let f = |v: Vector| v.map(|value| value as f32);
         let height = scene.camera.height.max(1.0);
-        let (next_focal, next_center) = next.camera_projection();
         let camera = SurfaceCamera {
             right: f(scene.camera.right),
             down: f(scene.camera.down),
@@ -61,10 +66,13 @@ impl Drawing {
             center: [scene.camera.center.0 as f32, scene.camera.center.1 as f32],
             eye: f(scene.camera.eye.map(|value| value / height)),
             height: height as f32,
-            next: Some(NextCamera {
-                focal: next_focal,
-                center: next_center,
-                near: next.camera_near(),
+            next: last.as_ref().map(|last| {
+                let (focal, center) = last.camera_projection();
+                NextCamera {
+                    focal,
+                    center,
+                    near: last.camera_near(),
+                }
             }),
         };
         let gpu_size = (size.0 as u32, size.1 as u32);

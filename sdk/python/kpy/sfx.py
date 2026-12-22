@@ -56,14 +56,10 @@ def _absolutize_paths(obj: Any, base_dir: Path) -> Any:
     path_keys = {
         "out",
         "output_wav",
-        "output_patch",
         "output_kerf",
-        "plugin_path",
-        "patch_path",
         "wav_path",
         "backing_wav",
         "target_wav",
-        "index_path",
         "stems_out",
     }
     if isinstance(obj, dict):
@@ -72,11 +68,6 @@ def _absolutize_paths(obj: Any, base_dir: Path) -> Any:
             if k in path_keys and isinstance(v, str) and v:
                 p = Path(v)
                 out[k] = str(p if p.is_absolute() else (base_dir / p).resolve())
-            elif k == "dirs" and isinstance(v, list):
-                out[k] = [
-                    str(Path(d) if Path(d).is_absolute() else (base_dir / d).resolve())
-                    for d in v
-                ]
             else:
                 out[k] = _absolutize_paths(v, base_dir)
         return out

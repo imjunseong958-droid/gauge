@@ -129,7 +129,7 @@ jobs:
             }
             if has_diff \
               Cargo.toml Cargo.lock clippy.toml deny.toml rust-toolchain.toml rustfmt.toml \
-              .cargo/ crates/ tools/ apps/kerf/ apps/kerfd/ apps/kerf-mcp/ apps/kerf-plugin-host/ skills/ fixtures/ \
+              .cargo/ crates/ tools/ apps/kerf/ apps/kerfd/ apps/kerf-mcp/ skills/ fixtures/ \
               .github/workflows/rust-runtime.yml .github/actions/; then
               workspace=true
             else

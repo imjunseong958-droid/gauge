@@ -332,15 +332,15 @@ const BRIEF_PHYSICS_PROPS: &[&str] = &[
 /// first line of one is written with. `look` with `effect` lists them all, as it does for
 /// every effect, so the reference has room for what every edit is written by.
 const BRIEF: &[(&str, &[&str])] = &[
+    ("audio.analog_fx", &[]),
     ("audio.compressor", &[]),
     ("audio.delay", &[]),
     ("audio.denoise", &[]),
     ("audio.foley", &[]),
     ("audio.gate", &[]),
     ("audio.kernel", &[]),
-    ("audio.midi", &[]),
-    ("audio.plugin", &[]),
     ("audio.sfx", &[]),
+    ("audio.synth", &[]),
     ("audio.world_mic", &[]),
     ("camera", &["pan", "tilt", "roll", "fov"]),
     (

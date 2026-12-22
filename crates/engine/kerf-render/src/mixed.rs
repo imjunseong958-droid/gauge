@@ -1422,10 +1422,11 @@ mod tests {
     }
 
     #[test]
-    fn mixed_cache_name_invalidates_on_scene_digest_and_kerfpatch_edit() {
+    fn mixed_cache_name_invalidates_on_scene_digest_and_patch_edit() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let patch_path = dir.path().join("tone.kerfpatch");
-        std::fs::write(&patch_path, b"{\"version\":1,\"params\":[0.2]}").expect("write v1");
+        let patch_path = dir.path().join("tone.json");
+        let mut p1 = kerf_audio::synth::recipes::sav_felt_piano(1);
+        std::fs::write(&patch_path, serde_json::to_vec(&p1).unwrap()).expect("write v1");
 
         let doc = format!(
             concat!(
@@ -1433,9 +1434,9 @@ mod tests {
                 "project name=\"cache_key_check\"\n",
                 "sequence s1 rate=24 size=640x360 audio=48000\n",
                 "  track A1 audio\n",
-                "    fx audio.plugin@1 plugin=\"builtin.tape_channel\" patch=\"{}\" mix=1\n",
-                "    clip c1 gen=audio.sfx@1 at=0f dur=24f\n",
-                "      set kind=impact intensity=0.8\n"
+                "    fx audio.analog_fx@1 kind=tape drive=1.4 mix=1\n",
+                "    clip c1 gen=audio.synth@1 at=0f dur=24f\n",
+                "      set patch_file=\"{}\"\n"
             ),
             patch_path.display()
         );
@@ -1468,16 +1469,14 @@ mod tests {
             "moving a 3D wall / changing scene_digest must invalidate mixed audio cache key"
         );
 
-        // Mutate the `.kerfpatch` file length in-place: mixed::name must invalidate immediately.
-        std::fs::write(
-            &patch_path,
-            b"{\"version\":1,\"params\":[0.85, 0.42],\"edited\":true}",
-        )
-        .expect("write v2");
+        // Mutate the JSON patch sidecar in-place: mixed::name must invalidate immediately.
+        p1.name = "edited_warm_piano_patch".to_owned();
+        p1.bus_fx.output_gain = 1.42;
+        std::fs::write(&patch_path, serde_json::to_vec_pretty(&p1).unwrap()).expect("write v2");
         let key_v2 = name(&base_prog, 0, 24_000, &[]).unwrap();
         assert_ne!(
             key_v1, key_v2,
-            "in-place .kerfpatch edit must invalidate mixed audio cache key"
+            "in-place synth patch JSON edit must invalidate mixed audio cache key"
         );
     }
 }

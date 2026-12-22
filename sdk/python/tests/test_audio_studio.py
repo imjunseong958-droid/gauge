@@ -1,4 +1,4 @@
-"""Fast unit tests for `kpy.sfx` (always-on procedural SFX) and lazy `kpy.music` isolation."""
+"""Fast unit tests for `kpy.sfx` (always-on procedural SFX) and lazy pure-code `kpy.music` SDK."""
 
 from __future__ import annotations
 
@@ -10,15 +10,12 @@ from kpy import SfxFire, SfxImpact, SfxRiser, SfxWhoosh
 
 def test_music_stays_isolated_when_using_kpy_sfx() -> None:
     """Using top-level procedural SFX must NOT eagerly import or expose `kpy.music`."""
-    # Top-level kpy.__all__ must expose procedural SFX but NOT flood namespace with music plugins.
     assert "render_sfx" in kpy.__all__
     assert "SfxRiser" in kpy.__all__
-    assert "scan_plugins" not in kpy.__all__
-    assert "audio_contact_sheet" not in kpy.__all__
+    assert "render_synth" not in kpy.__all__
+    assert "audition_sheet" not in kpy.__all__
     assert "render_arrangement" not in kpy.__all__
-    assert "index_atlas" not in kpy.__all__
 
-    # Constructing SFX specs works cleanly with zero music module loaded.
     riser = SfxRiser(time=0.0, duration_sec=2.0, start_hz=80.0, end_hz=3000.0)
     impact = SfxImpact(time=2.0, sub_hz=110.0, decay_sec=1.0)
     fire = SfxFire(time=0.0, duration_sec=3.0, crackle_rate=35.0)
@@ -31,53 +28,61 @@ def test_music_stays_isolated_when_using_kpy_sfx() -> None:
     assert "kpy.music" not in sys.modules
 
 
-def test_lazy_music_submodule_builds_valid_midi_and_audition_specs() -> None:
-    """Explicitly accessing `kpy.music` loads MIDI, FX, and Audio Contact Sheet builders."""
+def test_lazy_music_submodule_builds_sound_physics_score_patch_and_audition_specs() -> None:
+    """Explicitly accessing `kpy.music` loads pure-code Sound Physics Score, Patch, and Audition builders."""
     music = kpy.music
-    clip = music.MidiClip(
-        name="verse_chords",
-        tempo_map=music.TempoMap.constant(118.0),
-        notes=[
-            music.MidiNote(beat=0.0, duration_beats=2.0, pitch=53, velocity=95),
-            music.MidiNote(beat=0.0, duration_beats=2.0, pitch=60, velocity=90),
-        ],
-    )
-    spec = clip.to_spec()
-    assert spec["tempo_map"]["changes"] == [{"beat": 0.0, "bpm": 118.0}]
-    assert len(spec["notes"]) == 2
+    assert abs(music.note_hz("A4") - 440.0) < 1e-6
+    assert abs(music.note_hz("C4") - 261.625565) < 1e-3
 
-    cand = music.AuditionCandidate(
-        id="felt",
-        name="Felt Piano",
-        plugin_id="builtin.felt_piano",
+    score = music.Score.at_bpm(112.0)
+    score.chord(0.0, 2.0, ["D3", "A3", "E4", "F4"], velocity=0.80, brightness=0.62, sustain_pedal=True)
+    score.note(
+        2.0,
+        1.5,
+        "A4",
+        velocity=0.84,
+        glide_ms=25.0,
+        vibrato=(5.2, 18.0, 0.2),
+        expression=music.GestureCurve.from_points([(0.0, 0.2), (0.4, 1.0), (1.0, 0.15)]),
     )
-    assert cand.to_spec() == {
-        "id": "felt",
-        "name": "Felt Piano",
-        "plugin_id": "builtin.felt_piano",
-    }
+    spec = score.to_spec()
+    assert spec["tempo_map"]["changes"] == [{"beat": 0.0, "bpm": 112.0}]
+    assert len(spec["notes"]) == 5
+    assert spec["notes"][-1]["vibrato"] == [5.2, 18.0, 0.2]
+
+    custom_patch = music.SynthPatch(
+        name="custom_blade_brass",
+        polyphony=8,
+        seed=42,
+        engine=music.AnalogVoice(filter_kind="ladder4p", cutoff_hz=780.0, filter_drive=1.8),
+        bus_fx=music.BusFx(chorus=(0.45, 0.65, 0.35), tape=(1.2, 0.35, 0.35, 0.08)),
+    )
+    pspec = custom_patch.to_spec()
+    assert pspec["engine"]["engine"] == "analog"
+    assert pspec["engine"]["filter_kind"] == "ladder4p"
+    assert pspec["bus_fx"]["chorus"] == [0.45, 0.65, 0.35]
+
+    cand = music.AuditionCandidate(id="blade", name="Blade Brass", patch=custom_patch)
+    assert cand.to_spec()["patch"]["name"] == "custom_blade_brass"
 
 
 def test_daw_arrangement_and_path_absolutization() -> None:
-    """Phase 2 DAW arrangement specs serialize cleanly and absolutize index/stem paths."""
+    """Multi-track pure-code DAW arrangement specs serialize cleanly and absolutize stem/wav paths."""
     from pathlib import Path
     from kpy.sfx import _absolutize_paths
 
     music = kpy.music
-    clip = music.MidiClip(
-        name="hook",
-        tempo_map=music.TempoMap.constant(120.0),
-        notes=[music.MidiNote(beat=0.0, duration_beats=2.0, pitch=60, velocity=90)],
-    )
+    score = music.Score.at_bpm(120.0).chord(0.0, 2.0, ["C3", "G3", "D4"], velocity=0.78, sustain_pedal=True)
     proj = music.DawProject(
         name="demo",
         tempo_map=music.TempoMap.constant(120.0),
         duration_beats=4.0,
         tracks=[
-            music.DawTrack.instrument(
+            music.DawTrack.synth(
                 id="keys",
-                plugin_id="builtin.felt_piano",
-                clips=[music.PlacedMidiClip(clip=clip, start_beat=0.0)],
+                recipe="sav_felt_piano",
+                clips=[music.PlacedScore(score=score, start_beat=0.0)],
+                fx_chain=[music.Eq3Fx(low=-1.0, mid=0.5, high=1.5)],
                 sends=[music.BusSend(bus_id="tape", level_db=-9.0)],
             ),
             music.DawTrack.sfx(
@@ -88,22 +93,23 @@ def test_daw_arrangement_and_path_absolutization() -> None:
         buses=[
             music.DawBus(
                 id="tape",
-                fx_chain=[music.FxStage(plugin_id="builtin.tape_channel")],
+                fx_chain=[music.AnalogFx(kind="tape", drive=1.45, tone=0.4, mix=1.0)],
             )
         ],
+        master_fx=[music.LimiterFx(limit_db=-1.0)],
     )
     spec = proj.to_spec()
-    assert spec["tracks"][0]["source"]["kind"] == "instrument"
+    assert spec["tracks"][0]["source"]["kind"] == "synth"
+    assert spec["tracks"][0]["source"]["recipe"] == "sav_felt_piano"
     assert spec["tracks"][1]["source"]["kind"] == "sfx"
-    assert spec["buses"][0]["id"] == "tape"
+    assert spec["buses"][0]["fx_chain"][0]["fx"] == "analog_fx"
 
     resolved = _absolutize_paths(
-        {"op": "render_arrangement", "out": "mix/master.wav", "stems_out": "mix/stems", "index_path": "atlas.json"},
+        {"op": "render_arrangement", "out": "mix/master.wav", "stems_out": "mix/stems"},
         Path("/tmp/work"),
     )
     assert resolved["out"] == "/tmp/work/mix/master.wav"
     assert resolved["stems_out"] == "/tmp/work/mix/stems"
-    assert resolved["index_path"] == "/tmp/work/atlas.json"
     assert "export_kerf_project" not in kpy.__all__
     assert callable(music.export_kerf_project)
     assert callable(proj.export_kerf)

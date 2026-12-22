@@ -18,11 +18,14 @@ mod echo;
 pub use biquad::KWeighting;
 
 use crate::curve::number;
-use crate::plugin::{process_fx_chunked, PluginInstance, DEFAULT_PLUGIN_BLOCK_FRAMES};
 use crate::spatial::{
     AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
 };
-use crate::{time_of, CHANNELS, CONTROL, RATE};
+use crate::synth::{
+    AnalogFilter, AnalogFilterKind, BbdChorus, BodyProfile, BodyResonator, HallFdnReverb,
+    TapeHysteresis,
+};
+use crate::{time_of, CONTROL, RATE};
 use kerf_geom::acoustics::{
     solve_retarded_direct_path, AcousticEmitter, AcousticListener, AcousticTransfer,
     LateReverbEstimate, SPEED_OF_SOUND_MPS,
@@ -30,7 +33,6 @@ use kerf_geom::acoustics::{
 use kerf_geom::lie::{Quat, Se3};
 use kerf_kernel::program::{AudioSamplePoint, CompiledProgram, CpuScratch};
 use kerf_model::{Catalog, Param, Time, Value};
-use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,7 +49,7 @@ pub(crate) enum Kind {
     Denoise,
     Delay,
     Reverb,
-    Plugin,
+    AnalogFx,
     Kernel,
     WorldMic,
 }
@@ -64,7 +66,7 @@ impl Kind {
             "audio.denoise" => Self::Denoise,
             "audio.delay" => Self::Delay,
             "audio.reverb" => Self::Reverb,
-            "audio.plugin" => Self::Plugin,
+            "audio.analog_fx" => Self::AnalogFx,
             "audio.kernel" => Self::Kernel,
             "audio.world_mic" => Self::WorldMic,
             _ => return None,
@@ -82,7 +84,7 @@ impl Kind {
             Self::Denoise => "audio.denoise",
             Self::Delay => "audio.delay",
             Self::Reverb => "audio.reverb",
-            Self::Plugin => "audio.plugin",
+            Self::AnalogFx => "audio.analog_fx",
             Self::Kernel => "audio.kernel",
             Self::WorldMic => "audio.world_mic",
         }
@@ -106,7 +108,15 @@ impl Kind {
             Self::Denoise => &["reduction_db", "noise_db"],
             Self::Delay => &["time_ms", "feedback", "mix"],
             Self::Reverb => &["size", "mix"],
-            Self::Plugin => &["mix"],
+            Self::AnalogFx => &[
+                "drive",
+                "cutoff",
+                "resonance",
+                "tone",
+                "rate",
+                "decay",
+                "mix",
+            ],
             Self::Kernel => &[
                 "freq", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "mix",
             ],
@@ -129,15 +139,17 @@ impl Kind {
     }
 }
 
-/// Static configuration for an `audio.plugin` (built-in or CLAP/VST3/NKS) effect stage.
+/// Static topology selection for a pure-code `audio.analog_fx` stage.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct PluginFxPlan {
-    pub plugin_id: String,
-    pub patch_path: Option<String>,
-    pub params: Option<Vec<f32>>,
-    pub macro_deltas: Vec<f32>,
-    pub host_cmd: Option<Vec<String>>,
-    pub base_dir: PathBuf,
+pub(crate) struct AnalogFxPlan {
+    pub kind: String,
+    pub drive: f64,
+    pub cutoff: f64,
+    pub resonance: f64,
+    pub tone: f64,
+    pub rate: f64,
+    pub decay: f64,
+    pub seed: u64,
 }
 
 /// Pre-compiled [`kerf_kernel::program::CompiledProgram`] for an `audio.kernel` stage.
@@ -161,37 +173,19 @@ impl PartialEq for CompiledAudioKernel {
     }
 }
 
-fn parse_csv_f32(raw: &str) -> Option<Vec<f32>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let vals: Vec<f32> = trimmed
-        .split(',')
-        .filter_map(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .collect();
-    (!vals.is_empty()).then_some(vals)
-}
-
-fn parse_host_cmd(raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed)
-        && !vec.is_empty()
-    {
-        return Some(vec);
-    }
-    let parts: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
-    (!parts.is_empty()).then_some(parts)
-}
-
 fn static_text(params: &kerf_model::Params, name: &str) -> Option<String> {
     match params.get(name) {
-        Some(Param::Static(Value::Text(t))) if !t.trim().is_empty() => Some(t.trim().to_owned()),
+        Some(Param::Static(Value::Text(t) | Value::Enum(t))) if !t.trim().is_empty() => {
+            Some(t.trim().to_owned())
+        }
         _ => None,
+    }
+}
+
+fn static_number(params: &kerf_model::Params, name: &str, default: f64) -> f64 {
+    match params.get(name) {
+        Some(Param::Static(Value::Number(v))) if v.is_finite() => *v,
+        _ => default,
     }
 }
 
@@ -226,34 +220,23 @@ impl PartialEq for WorldMicPlan {
 pub(crate) struct EffectPlan {
     kind: Kind,
     params: Vec<Param>,
-    plugin: Option<PluginFxPlan>,
+    analog_fx: Option<AnalogFxPlan>,
     kernel: Option<CompiledAudioKernel>,
     world_mic: Option<WorldMicPlan>,
 }
 
 impl EffectPlan {
-    /// External sidecar file referenced by this effect (such as a `.kerfpatch` snapshot),
-    /// resolved against its `base_dir` for audio cache invalidation.
+    /// External sidecar file referenced by this effect, if any.
     pub(crate) fn external_file(&self) -> Option<PathBuf> {
-        let plugin = self.plugin.as_ref()?;
-        let raw = plugin.patch_path.as_deref()?;
-        if raw.is_empty() {
-            return None;
-        }
-        let p = Path::new(raw);
-        Some(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            plugin.base_dir.join(p)
-        })
+        None
     }
 
-    /// `effect` as a plan resolving relative sidecar paths (`.kerfpatch`) against `base_dir`
-    /// with optional 4D BVH [`AcousticTransferProvider`] binding for `audio.world_mic`.
+    /// `effect` as a plan with optional 4D BVH [`AcousticTransferProvider`] binding for
+    /// `audio.world_mic`.
     pub(crate) fn lower_with_acoustic(
         catalog: &Catalog,
         effect: &kerf_model::Effect,
-        base_dir: Option<&Path>,
+        _base_dir: Option<&Path>,
         sequence_id: &str,
         acoustic_provider: Option<Arc<AcousticTransferProvider>>,
     ) -> Option<Self> {
@@ -272,24 +255,17 @@ impl EffectPlan {
                 })
             })
             .collect();
-        let plugin = if kind == Kind::Plugin {
-            let plugin_id = static_text(&effect.params, "plugin")
-                .unwrap_or_else(|| "builtin.tape_channel".to_owned());
-            let patch_path = static_text(&effect.params, "patch");
-            let raw_params = static_text(&effect.params, "params").and_then(|s| parse_csv_f32(&s));
-            let macro_deltas = static_text(&effect.params, "macros")
-                .and_then(|s| parse_csv_f32(&s))
-                .unwrap_or_default();
-            let host_cmd = static_text(&effect.params, "host").and_then(|s| parse_host_cmd(&s));
-            Some(PluginFxPlan {
-                plugin_id,
-                patch_path,
-                params: raw_params,
-                macro_deltas,
-                host_cmd,
-                base_dir: base_dir
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from(".")),
+        let analog_fx = if kind == Kind::AnalogFx {
+            let fx_kind = static_text(&effect.params, "kind").unwrap_or_else(|| "tape".to_owned());
+            Some(AnalogFxPlan {
+                kind: fx_kind,
+                drive: static_number(&effect.params, "drive", 1.2),
+                cutoff: static_number(&effect.params, "cutoff", 4000.0),
+                resonance: static_number(&effect.params, "resonance", 0.25),
+                tone: static_number(&effect.params, "tone", 0.45),
+                rate: static_number(&effect.params, "rate", 0.5),
+                decay: static_number(&effect.params, "decay", 2.2),
+                seed: static_number(&effect.params, "seed", 1.0).max(0.0).round() as u64,
             })
         } else {
             None
@@ -318,7 +294,7 @@ impl EffectPlan {
         Some(Self {
             kind,
             params,
-            plugin,
+            analog_fx,
             kernel,
             world_mic,
         })
@@ -459,109 +435,138 @@ impl Processor for AudioKernelProcessor {
     }
 }
 
-/// Wraps a built-in or out-of-process CLAP/VST3/NKS [`PluginInstance`] as a streaming
-/// chunk-size-invariant [`Processor`] with exact PDC latency reporting and latency-aligned
-/// wet/dry mix.
-struct PluginFxProcessor {
-    instance: Option<Box<dyn PluginInstance>>,
-    latency: usize,
+enum AnalogFxEngine {
+    Tape(Box<TapeHysteresis>),
+    Chorus(Box<BbdChorus>),
+    HallReverb(Box<HallFdnReverb>),
+    Filter(Box<(AnalogFilter, AnalogFilter)>),
+    Body(Box<(BodyResonator, BodyResonator)>),
+}
+
+/// Pure-code continuous-time analog/physical coloration [`Processor`] (`audio.analog_fx`)
+/// with zero latency and bit-exact chunk-size invariance.
+struct AnalogFxProcessor {
+    engine: AnalogFxEngine,
+    drive: f64,
+    cutoff: f64,
+    resonance: f64,
+    tone: f64,
     mix: f32,
-    dry_scratch: Vec<f32>,
-    dry_delay: VecDeque<f32>,
 }
 
-impl PluginFxProcessor {
-    fn new(spec: Option<&PluginFxPlan>) -> Self {
-        let Some(spec) = spec else {
-            return Self {
-                instance: None,
-                latency: 0,
-                mix: 1.0,
-                dry_scratch: Vec::new(),
-                dry_delay: VecDeque::new(),
-            };
+impl AnalogFxProcessor {
+    fn new(spec: Option<&AnalogFxPlan>) -> Self {
+        let sr = f64::from(RATE);
+        let default = AnalogFxPlan {
+            kind: "tape".to_owned(),
+            drive: 1.2,
+            cutoff: 4000.0,
+            resonance: 0.25,
+            tone: 0.45,
+            rate: 0.5,
+            decay: 2.2,
+            seed: 1,
         };
-        match crate::daw::PreparedPluginPool::global().checkout(
-            &spec.plugin_id,
-            spec.patch_path.as_deref(),
-            spec.params.as_deref(),
-            &spec.macro_deltas,
-            spec.host_cmd.as_deref(),
-            &spec.base_dir,
-        ) {
-            Ok(inst) => {
-                let inst: Box<dyn PluginInstance> = Box::new(inst);
-                let latency = inst.latency_samples();
-                let mut dry_delay = VecDeque::with_capacity(latency * CHANNELS);
-                dry_delay.resize(latency * CHANNELS, 0.0);
-                Self {
-                    instance: Some(inst),
-                    latency,
-                    mix: 1.0,
-                    dry_scratch: Vec::new(),
-                    dry_delay,
-                }
+        let p = spec.unwrap_or(&default);
+        let engine = match p.kind.to_ascii_lowercase().as_str() {
+            "chorus" => AnalogFxEngine::Chorus(Box::new(BbdChorus::new(
+                sr,
+                p.rate.clamp(0.05, 10.0),
+                p.tone.clamp(0.0, 1.0),
+                1.0,
+            ))),
+            "hall_reverb" => AnalogFxEngine::HallReverb(Box::new(HallFdnReverb::new(
+                sr,
+                p.decay.clamp(0.1, 12.0),
+                p.tone.clamp(0.0, 1.0),
+                18.0,
+                p.rate.clamp(0.0, 1.0),
+                1.0,
+            ))),
+            "ladder_filter" => AnalogFxEngine::Filter(Box::new((
+                AnalogFilter::new(AnalogFilterKind::Ladder4P, sr),
+                AnalogFilter::new(AnalogFilterKind::Ladder4P, sr),
+            ))),
+            "svf_filter" => AnalogFxEngine::Filter(Box::new((
+                AnalogFilter::new(AnalogFilterKind::Svf2P, sr),
+                AnalogFilter::new(AnalogFilterKind::Svf2P, sr),
+            ))),
+            "sallen_key" => AnalogFxEngine::Filter(Box::new((
+                AnalogFilter::new(AnalogFilterKind::SallenKey2P, sr),
+                AnalogFilter::new(AnalogFilterKind::SallenKey2P, sr),
+            ))),
+            "diode_ladder" => AnalogFxEngine::Filter(Box::new((
+                AnalogFilter::new(AnalogFilterKind::DiodeLadder4P, sr),
+                AnalogFilter::new(AnalogFilterKind::DiodeLadder4P, sr),
+            ))),
+            "body_resonator" => {
+                let profile = match p.decay.round() as i32 {
+                    1 => BodyProfile::AcousticGuitar,
+                    2 => BodyProfile::BowedWoodBody,
+                    3 => BodyProfile::ElectricTinePickup,
+                    4 => BodyProfile::Transparent,
+                    _ => BodyProfile::SpruceSoundboard,
+                };
+                AnalogFxEngine::Body(Box::new((
+                    BodyResonator::from_profile(profile, sr),
+                    BodyResonator::from_profile(profile, sr),
+                )))
             }
-            Err(err) => {
-                log::warn!(
-                    "audio.plugin checkout failed for `{}` (passing dry signal through): {err}",
-                    spec.plugin_id
-                );
-                Self {
-                    instance: None,
-                    latency: 0,
-                    mix: 1.0,
-                    dry_scratch: Vec::new(),
-                    dry_delay: VecDeque::new(),
-                }
-            }
+            _ => AnalogFxEngine::Tape(Box::new(TapeHysteresis::new(
+                sr,
+                p.drive.clamp(0.1, 8.0),
+                p.tone.clamp(0.0, 1.0),
+                0.35,
+                p.rate.clamp(0.0, 1.0) * 0.25,
+                p.seed,
+            ))),
+        };
+        Self {
+            engine,
+            drive: p.drive.clamp(0.1, 8.0),
+            cutoff: p.cutoff.clamp(25.0, 20_000.0),
+            resonance: p.resonance.clamp(0.0, 1.05),
+            tone: p.tone.clamp(0.0, 1.0),
+            mix: 1.0,
         }
     }
 }
 
-impl Processor for PluginFxProcessor {
+impl Processor for AnalogFxProcessor {
     fn set(&mut self, values: &[f64]) {
-        if let Some(&m) = values.first() {
-            self.mix = m.clamp(0.0, 1.0) as f32;
+        if values.len() < 7 {
+            return;
         }
-    }
-
-    fn latency(&self) -> usize {
-        self.latency
+        self.drive = values[0].clamp(0.1, 8.0);
+        self.cutoff = values[1].clamp(25.0, 20_000.0);
+        self.resonance = values[2].clamp(0.0, 1.05);
+        self.tone = values[3].clamp(0.0, 1.0);
+        self.mix = values[6].clamp(0.0, 1.0) as f32;
     }
 
     fn run(&mut self, frames: &mut [f32]) {
-        let Some(inst) = self.instance.as_mut() else {
-            return;
-        };
-        // Always maintain the latency-aligned dry delay line and advance the plugin state even
-        // when `mix == 0` so PDC timing and stateful automation transitions stay phase-exact.
-        let need_dry_blend = (self.mix - 1.0).abs() > 1e-6;
-        if self.latency > 0 {
-            self.dry_scratch.clear();
-            if need_dry_blend {
-                self.dry_scratch.reserve(frames.len());
-            }
-            for &orig in frames.iter() {
-                self.dry_delay.push_back(orig);
-                let delayed = self.dry_delay.pop_front().unwrap_or(0.0);
-                if need_dry_blend {
-                    self.dry_scratch.push(delayed);
-                }
-            }
-        } else if need_dry_blend {
-            self.dry_scratch.clear();
-            self.dry_scratch.extend_from_slice(frames);
-        }
-
-        process_fx_chunked(inst.as_mut(), frames, DEFAULT_PLUGIN_BLOCK_FRAMES);
-
-        if need_dry_blend {
-            let wet = self.mix;
-            let dry = 1.0 - wet;
-            for (dst, &orig) in frames.iter_mut().zip(&self.dry_scratch) {
-                *dst = orig * dry + *dst * wet;
-            }
+        let sr = f64::from(RATE);
+        let wet = self.mix;
+        let dry = 1.0 - wet;
+        for pair in frames.as_chunks_mut::<2>().0 {
+            let l = f64::from(pair[0]);
+            let r = f64::from(pair[1]);
+            let (wl, wr) = match &mut self.engine {
+                AnalogFxEngine::Tape(t) => t.process_stereo(l, r),
+                AnalogFxEngine::Chorus(c) => c.process_stereo(l, r),
+                AnalogFxEngine::HallReverb(h) => h.process_stereo(l, r),
+                AnalogFxEngine::Filter(pair_f) => (
+                    pair_f
+                        .0
+                        .process(l, self.cutoff, self.resonance, self.drive, self.tone, sr),
+                    pair_f
+                        .1
+                        .process(r, self.cutoff, self.resonance, self.drive, self.tone, sr),
+                ),
+                AnalogFxEngine::Body(pair_b) => (pair_b.0.process(l), pair_b.1.process(r)),
+            };
+            pair[0] = pair[0] * dry + (wl as f32) * wet;
+            pair[1] = pair[1] * dry + (wr as f32) * wet;
         }
     }
 }
@@ -735,7 +740,7 @@ fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
         Kind::Denoise => Box::new(denoise::Denoise::new()),
         Kind::Delay => Box::new(echo::Echo::delay()),
         Kind::Reverb => Box::new(echo::Echo::reverb()),
-        Kind::Plugin => Box::new(PluginFxProcessor::new(plan.plugin.as_ref())),
+        Kind::AnalogFx => Box::new(AnalogFxProcessor::new(plan.analog_fx.as_ref())),
         Kind::Kernel => Box::new(AudioKernelProcessor::new(plan.kernel.as_ref())),
         Kind::WorldMic => Box::new(WorldMicProcessor::new(plan.world_mic.as_ref())),
     }

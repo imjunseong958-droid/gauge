@@ -325,7 +325,7 @@ pub fn referenced_files(project: &Project, catalog: &Catalog) -> Vec<String> {
 }
 
 /// Deterministic digest of `(path, is_file, len, mtime_ns)` for every external file referenced by
-/// `project` (media, `.glb` meshes, `.cube` LUTs, `.mid`, `.kerfpatch`, textures, etc.) so caches
+/// `project` (media, `.glb` meshes, `.cube` LUTs, synth patch/score `.json`, textures, etc.) so caches
 /// invalidate immediately on in-place file edits, creation, or removal.
 pub fn file_stamps_digest(project: &Project, catalog: &Catalog) -> MerkleHash {
     file_stamps_digest_in_dir(project, catalog, None)

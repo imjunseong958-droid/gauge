@@ -3642,13 +3642,10 @@ dependencies = [
 name = "kerf-audio"
 version = "0.1.9"
 dependencies = [
- "base64",
  "kerf-geom",
  "kerf-kernel",
  "kerf-lang",
  "kerf-model",
- "kerf-sidecar",
- "log",
  "rayon",
  "serde",
  "serde_json",
@@ -4108,19 +4105,6 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "kerf-plugin-host"
-version = "0.1.9"
-dependencies = [
- "base64",
- "kerf-audio",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
  "windows-sys 0.61.2",
 ]
 

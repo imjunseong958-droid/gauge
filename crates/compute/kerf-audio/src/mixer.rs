@@ -1,10 +1,10 @@
 //! A program played: a topological streaming audio DAG pulled block by block from any sample on.
 //!
-//! Tracks (with clip-level sources — decoded media, nested sequences, MIDI/CLAP/VST3/NKS
+//! Tracks (with clip-level sources — decoded media, nested sequences, pure-code Sound Physics
 //! instruments, native procedural SFX, and physics modal foley — plus track insert effects and
 //! fader/pan) route into primary buses and parallel auxiliary sends (`pre_fader` or `post_fader`).
 //!
-//! **Exact Longest-Path Plugin Delay Compensation (DAG Retiming):**
+//! **Exact Longest-Path Delay Compensation (DAG Retiming):**
 //! Every node computes its downstream lookahead advance $A(u) = \max_{(u \to v)} (A(v) + d(v))$
 //! in reverse topological order (Master has $A = 0, d = 0$). Each edge $(u \to v)$ carries an
 //! exact FIFO slack delay $\Delta(u \to v) = A(u) - (A(v) + d(v)) \ge 0$ (zero-allocated when
@@ -14,14 +14,13 @@
 use crate::curve::{amplitude, number, pan};
 use crate::foley::synthesize_foley;
 use crate::fx::Chain;
-use crate::midi::ScheduledMidiEvent;
-use crate::plugin::{PluginInstance, PluginMidiEvent, DEFAULT_PLUGIN_BLOCK_FRAMES};
 use crate::program::{
-    FoleyVoicePlan, MidiVoicePlan, Program, SendPlan, SeqPlan, SfxVoicePlan, SourcePlan, VoicePlan,
+    FoleyVoicePlan, Program, SendPlan, SeqPlan, SfxVoicePlan, SourcePlan, SynthVoicePlan, VoicePlan,
 };
 use crate::sfx::synthesize_sfx;
 use crate::source::{copy_from, Library, Reader};
 use crate::stretch::{Input, Stretch, HOP, WINDOW};
+use crate::synth::{ScheduledScoreEvent, Score, SoundPhysicsSynth, SynthPatch};
 use crate::{sample_of, time_of, CHANNELS, RATE};
 use kerf_model::{Param, Time, Value};
 use std::collections::HashMap;
@@ -722,108 +721,82 @@ impl Reader for Silence {
     }
 }
 
-/// Streaming, chunk-size-invariant, PDC-compensated MIDI instrument [`Reader`] backed by a
-/// built-in synth or out-of-process CLAP 1.2 / VST3 / NKS plugin.
-struct MidiReader {
-    instance: Box<dyn PluginInstance>,
-    events: Arc<Vec<ScheduledMidiEvent>>,
-    latency: i64,
-    /// Next internal sample index produced by `instance` (starts at 0).
+/// Streaming, chunk-size-invariant, zero-latency Sound Physics instrument [`Reader`] backed
+/// directly by [`SoundPhysicsSynth`].
+struct SynthReader {
+    patch: SynthPatch,
+    score: Arc<Score>,
+    events: Arc<Vec<ScheduledScoreEvent>>,
+    total_samples: usize,
+    synth: SoundPhysicsSynth,
+    ev_cursor: usize,
     internal_cursor: i64,
-    next_event: usize,
-    /// Buffered block `[buf_start, buf_start + buf.len() / 2)` in internal sample coordinates.
     buf_start: i64,
     buf: Vec<f32>,
-    ev_scratch: Vec<PluginMidiEvent>,
 }
 
-impl MidiReader {
-    fn new(spec: &MidiVoicePlan) -> Option<Self> {
-        let inst: Box<dyn PluginInstance> = Box::new(
-            crate::daw::PreparedPluginPool::global()
-                .checkout(
-                    &spec.plugin_id,
-                    spec.patch_path.as_deref(),
-                    spec.params.as_deref(),
-                    &spec.macro_deltas,
-                    spec.host_cmd.as_deref(),
-                    &spec.base_dir,
-                )
-                .ok()?,
-        );
-        let latency = inst.latency_samples() as i64;
-        Some(Self {
-            instance: inst,
+impl SynthReader {
+    const BLOCK_FRAMES: usize = 256;
+
+    fn new(spec: &SynthVoicePlan) -> Self {
+        Self {
+            patch: spec.patch.clone(),
+            score: spec.score.clone(),
             events: spec.events.clone(),
-            latency,
+            total_samples: spec.total_samples,
+            synth: SoundPhysicsSynth::new(spec.patch.clone(), f64::from(RATE)),
+            ev_cursor: 0,
             internal_cursor: 0,
-            next_event: 0,
             buf_start: 0,
             buf: Vec::new(),
-            ev_scratch: Vec::new(),
-        })
+        }
     }
 
     fn reset(&mut self) {
-        self.instance.reset();
+        self.synth = SoundPhysicsSynth::new(self.patch.clone(), f64::from(RATE));
+        self.ev_cursor = 0;
         self.internal_cursor = 0;
-        self.next_event = 0;
         self.buf_start = 0;
         self.buf.clear();
     }
 
     fn advance_block(&mut self) {
-        let block_frames = DEFAULT_PLUGIN_BLOCK_FRAMES;
-        let b_start = self.internal_cursor;
-        let b_end = b_start + block_frames as i64;
-        self.ev_scratch.clear();
-        while self.next_event < self.events.len() && self.events[self.next_event].sample < b_start {
-            self.next_event += 1;
-        }
-        let mut idx = self.next_event;
-        while idx < self.events.len() && self.events[idx].sample < b_end {
-            let ev = self.events[idx];
-            self.ev_scratch.push(PluginMidiEvent {
-                sample_offset: (ev.sample - b_start) as usize,
-                kind: ev.kind,
-            });
-            idx += 1;
-        }
-        self.next_event = idx;
-
         let prev_len = self.buf.len();
-        self.buf.resize(prev_len + block_frames * CHANNELS, 0.0);
-        self.instance
-            .process(&self.ev_scratch, &mut self.buf[prev_len..]);
-        self.internal_cursor = b_end;
+        self.buf
+            .resize(prev_len + Self::BLOCK_FRAMES * CHANNELS, 0.0);
+        self.synth.render_block(
+            &self.score,
+            &self.events,
+            &mut self.ev_cursor,
+            self.total_samples,
+            &mut self.buf[prev_len..],
+        );
+        self.internal_cursor += Self::BLOCK_FRAMES as i64;
     }
 }
 
-impl Reader for MidiReader {
+impl Reader for SynthReader {
     fn read(&mut self, first: i64, out: &mut [f32]) {
         let req_frames = (out.len() / CHANNELS) as i64;
         if req_frames == 0 {
             return;
         }
-        // Shift logical sample index by plugin latency so NoteOn@0 emerges at sample 0!
-        let target_first = first + self.latency;
-        let target_end = target_first + req_frames;
+        let target_end = first + req_frames;
         if target_end <= 0 {
             out.fill(0.0);
             return;
         }
-        if target_first < self.buf_start {
+        if first < self.buf_start {
             self.reset();
         }
         while self.internal_cursor < target_end {
             self.advance_block();
         }
-        copy_from(&self.buf, target_first - self.buf_start, out);
+        copy_from(&self.buf, first - self.buf_start, out);
 
-        // Drop samples well behind the playhead to keep streaming memory O(1).
         const KEEP_BEHIND: i64 = 4096;
-        if target_first - KEEP_BEHIND > self.buf_start {
-            let drop_frames = (target_first - KEEP_BEHIND - self.buf_start) as usize;
+        if first - KEEP_BEHIND > self.buf_start {
+            let drop_frames = (first - KEEP_BEHIND - self.buf_start) as usize;
             let drop_samples = (drop_frames * CHANNELS).min(self.buf.len());
             self.buf.drain(..drop_samples);
             self.buf_start += (drop_samples / CHANNELS) as i64;
@@ -924,15 +897,7 @@ impl VoiceNode {
                 };
                 Box::new(Nested::new(nested, library, floor, reverse, held))
             }
-            SourcePlan::Midi(spec) => MidiReader::new(spec)
-                .map(|r| Box::new(r) as Box<dyn Reader>)
-                .unwrap_or_else(|| {
-                    log::warn!(
-                        "audio.midi plugin `{}` could not be instantiated; falling back to silence",
-                        spec.plugin_id
-                    );
-                    Box::new(Silence)
-                }),
+            SourcePlan::Synth(spec) => Box::new(SynthReader::new(spec)),
             SourcePlan::Sfx(spec) => Box::new(LazySynthReader {
                 kind: LazySynthKind::Sfx(spec.clone()),
                 pcm: None,

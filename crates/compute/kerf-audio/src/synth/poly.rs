@@ -4,7 +4,6 @@
 
 use std::f64::consts::{PI, TAU};
 
-use crate::midi::TempoMap;
 use crate::{CHANNELS, CONTROL, RATE};
 
 use super::circuit::{AnalogFilter, BbdChorus, HallFdnReverb, TapeHysteresis};
@@ -15,7 +14,8 @@ use super::dsp::{
 };
 use super::modal::{BodyResonator, UnisonStringVoice};
 use super::score::{
-    AnalogAliveness, AnalogVoiceSpec, GestureCurve, Score, ScoreNote, SynthPatch, VoiceEngineSpec,
+    AnalogAliveness, AnalogVoiceSpec, GestureCurve, Score, ScoreNote, SynthPatch, TempoMap,
+    VoiceEngineSpec,
 };
 
 /// Internal per-voice analog slot state (preserves capacitor charges, tolerances, and thermal drift
@@ -298,10 +298,10 @@ struct StringVoiceSlot {
 /// Scheduled sample-accurate event derived from a [`Score`].
 #[derive(Clone, Debug)]
 pub struct ScheduledScoreEvent {
-    sample: usize,
-    note_id: usize,
-    is_on: bool,
-    dur_sec: f64,
+    pub sample: usize,
+    pub note_id: usize,
+    pub is_on: bool,
+    pub dur_sec: f64,
 }
 
 /// Unified stateful Sound Physics Synthesizer supporting chunk-invariant streaming & offline render.
@@ -652,7 +652,7 @@ impl SoundPhysicsSynth {
     }
 }
 
-fn compile_score_events(score: &Score, sample_rate: f64) -> (Vec<ScheduledScoreEvent>, usize) {
+pub fn compile_score_events(score: &Score, sample_rate: f64) -> (Vec<ScheduledScoreEvent>, usize) {
     let pts = score.tempo_map.normalized();
     let mut events = Vec::with_capacity(score.notes.len() * 2);
     let mut max_end_sample = 0usize;

@@ -1028,30 +1028,27 @@ fn builtin_catalog() -> Catalog {
         )
         .param(P::number("mix", 0.3).range(0.0, 1.0)),
         FxDef::new(
-            "audio.plugin",
+            "audio.analog_fx",
             FxKind::Effect,
             Domain::Audio,
-            "Built-in or CLAP/VST3/NKS plugin FX with PDC.",
+            "Analog FX (tape, chorus, hall, ZDF, body).",
         )
         .category("Audio")
-        .param(
-            P::text("plugin", "builtin.tape_channel")
-                .doc("Built-in (`builtin.*`) or external CLAP/VST3/NKS plugin ID."),
-        )
-        .param(
-            P::file("patch", &["kerfpatch"])
-                .doc("Optional `.kerfpatch` snapshot sidecar restoring opaque plugin state."),
-        )
-        .param(
-            P::text("params", "")
-                .doc("Optional comma-separated normalized parameter overrides (`0..1`)."),
-        )
-        .param(
-            P::text("macros", "")
-                .doc("Optional comma-separated Stiff Macro deltas applied around the patch."),
-        )
-        .param(P::text("host", "").doc("Optional out-of-process `kerf-plugin-host` command."))
-        .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
+        .param(P::choice(
+            "kind",
+            &[
+                "tape", "chorus", "hall_reverb", "ladder_filter", "svf_filter", "sallen_key",
+                "diode_ladder", "body_resonator",
+            ],
+        ))
+        .param(P::number("drive", 1.2).range(0.1, 8.0))
+        .param(P::number("cutoff", 4000.0).range(25.0, 20_000.0).unit("Hz"))
+        .param(P::number("resonance", 0.25).range(0.0, 1.05))
+        .param(P::number("tone", 0.45).range(0.0, 1.0))
+        .param(P::number("rate", 0.5).range(0.05, 10.0).unit("Hz"))
+        .param(P::number("decay", 2.2).range(0.1, 12.0).unit("s"))
+        .param(P::number("seed", 1.0))
+        .param(P::number("mix", 1.0).range(0.0, 1.0)),
         FxDef::new(
             "audio.kernel",
             FxKind::Effect,
@@ -1112,47 +1109,21 @@ fn builtin_catalog() -> Catalog {
         )
         .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Wet/dry blend.")),
         FxDef::new(
-            "audio.midi",
+            "audio.synth",
             FxKind::Generator,
             Domain::Audio,
-            "MIDI instrument clip (built-in or CLAP/VST3/NKS).",
+            "Sound Physics synth (ZDF, SAV, reed/bow).",
         )
         .category("Audio")
-        .param(
-            P::text("plugin", "builtin.analog_poly")
-                .doc("Built-in (`builtin.*`) or external CLAP/VST3/NKS instrument plugin ID."),
-        )
-        .param(
-            P::file("patch", &["kerfpatch"])
-                .doc("Optional `.kerfpatch` snapshot sidecar."),
-        )
-        .param(
-            P::file("file", &["mid", "midi", "json"])
-                .doc("Optional Standard MIDI File (`.mid`) or `MidiClip` JSON sidecar."),
-        )
-        .param(
-            P::text("notes", "")
-                .doc("Optional inline `MidiClip` JSON for self-contained musical patterns."),
-        )
-        .param(
-            P::number("bpm", 120.0)
-                .range(10.0, 960.0)
-                .doc("Fallback BPM when neither sequence tempo nor MIDI clip specifies tempo."),
-        )
-        .param(
-            P::number("start_beat", 0.0)
-                .range(0.0, 1_000_000.0)
-                .doc("Musical beat offset inside the sequence's tempo map."),
-        )
-        .param(P::text("params", "").doc("Optional comma-separated normalized parameter values."))
-        .param(P::text("macros", "").doc("Optional comma-separated Stiff Macro deltas."))
-        .param(P::text("host", "").doc("Optional out-of-process `kerf-plugin-host` command."))
-        .param(
-            P::number("tail_s", 0.75)
-                .range(0.0, 60.0)
-                .unit("s")
-                .doc("Extra release/reverb tail rendered after the last MIDI note."),
-        ),
+        .param(P::text("recipe", "sav_felt_piano").doc("Open recipe name (`list_recipes`)."))
+        .param(P::text("patch", "").doc("Inline `SynthPatch` JSON overriding `recipe`."))
+        .param(P::file("patch_file", &["json"]).doc("`SynthPatch` JSON sidecar."))
+        .param(P::text("score", "").doc("Inline continuous-gesture `Score` JSON."))
+        .param(P::file("file", &["json"]).doc("`Score` JSON sidecar."))
+        .param(P::number("bpm", 120.0).range(10.0, 960.0))
+        .param(P::number("start_beat", 0.0).range(0.0, 1_000_000.0))
+        .param(P::number("seed", 1.0))
+        .param(P::number("tail_s", 1.5).range(0.0, 60.0).unit("s")),
         FxDef::new(
             "audio.sfx",
             FxKind::Generator,

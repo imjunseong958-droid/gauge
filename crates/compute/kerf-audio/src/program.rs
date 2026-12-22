@@ -1,18 +1,18 @@
 //! A sequence's sound as the model says it: every clip heard (decoded media, nested sequences,
-//! MIDI/CLAP/VST3/NKS instruments, in-engine procedural SFX, and physics-synchronized modal foley),
+//! pure-code Sound Physics instruments, procedural SFX, and physics-synchronized modal foley),
 //! track/clip/bus effects, auxiliary sends, and sample-accurate DAG routing.
 //!
 //! Made once; a [`Mixer`](crate::Mixer) plays it block by block from any sample on with exact
-//! chunk-size invariance and topological longest-path Plugin Delay Compensation (PDC).
+//! chunk-size invariance and topological longest-path delay compensation.
 
 use crate::curve::Fade;
 use crate::foley::{FoleyEvent, FoleyListener, ModalMaterial};
 use crate::fx::EffectPlan;
-use crate::midi::{
-    decode_smf, sort_scheduled_events, MidiClip, ScheduledMidiEvent, TempoChange, TempoMap,
-};
 use crate::sfx::SfxEvent;
 use crate::spatial::AcousticTransferProvider;
+use crate::synth::{
+    compile_score_events, recipes, ScheduledScoreEvent, Score, SynthPatch, TempoChange, TempoMap,
+};
 use crate::{sample_of, RATE};
 use kerf_model::{
     Catalog, Clip, Content, Domain, Id, Param, Project, Sequence, Speed, TempoSpec, Time, TimeMap,
@@ -119,17 +119,15 @@ pub(crate) struct BusPlan {
     pub effects: Vec<EffectPlan>,
 }
 
-/// Planned MIDI/instrument generator voice executed directly through built-in or hosted CLAP/VST3
-/// plugins inside the unified streaming [`Mixer`](crate::Mixer).
+/// Planned pure-code Sound Physics instrument voice executed directly inside the unified streaming
+/// [`Mixer`](crate::Mixer) with zero latency and bit-exact chunk-size invariance.
 #[derive(Clone, Debug)]
-pub(crate) struct MidiVoicePlan {
-    pub plugin_id: String,
-    pub patch_path: Option<String>,
-    pub params: Option<Vec<f32>>,
-    pub macro_deltas: Vec<f32>,
-    pub host_cmd: Option<Vec<String>>,
-    pub base_dir: PathBuf,
-    pub events: Arc<Vec<ScheduledMidiEvent>>,
+pub(crate) struct SynthVoicePlan {
+    pub patch: SynthPatch,
+    pub score: Arc<Score>,
+    pub events: Arc<Vec<ScheduledScoreEvent>>,
+    pub total_samples: usize,
+    pub external_files: Vec<PathBuf>,
 }
 
 /// Planned procedural SFX generator voice synthesized natively in Rust.
@@ -174,8 +172,8 @@ pub(crate) enum SourcePlan {
     Media(String),
     /// A nested sequence's own mix.
     Nested(Arc<SeqPlan>),
-    /// MIDI instrument clip (built-in or CLAP/VST3/NKS plugin).
-    Midi(Arc<MidiVoicePlan>),
+    /// Pure-code continuous-time Sound Physics instrument (`audio.synth`).
+    Synth(Arc<SynthVoicePlan>),
     /// In-engine procedural SFX generator (`audio.sfx`).
     Sfx(Arc<SfxVoicePlan>),
     /// Physics-synchronized modal foley (`audio.foley`).
@@ -215,8 +213,8 @@ impl Program {
         Self::new_in_dir(project, catalog, sequence, None)
     }
 
-    /// The sound of `sequence` of `project`, resolving relative sidecar paths (`.mid`,
-    /// `.kerfpatch`, `.json`) against `base_dir`.
+    /// The sound of `sequence` of `project`, resolving relative sidecar paths (`.json` patches,
+    /// scores, SFX/Foley specs) against `base_dir`.
     pub fn new_in_dir(
         project: &Project,
         catalog: &Catalog,
@@ -355,7 +353,7 @@ impl Program {
                         into.insert(path);
                     }
                     SourcePlan::Nested(nested) => walk(nested, into),
-                    SourcePlan::Midi(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
+                    SourcePlan::Synth(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
                 }
             }
         }
@@ -364,8 +362,8 @@ impl Program {
         media.into_iter().collect()
     }
 
-    /// Resolved external sidecar files referenced by audio effects or MIDI instruments
-    /// (such as `.kerfpatch` snapshots), nested sequences included, in deterministic sorted order.
+    /// Resolved external sidecar files referenced by pure-code synth clips (such as JSON patch or
+    /// score sidecars), nested sequences included, in deterministic sorted order.
     pub fn external_files(&self) -> Vec<PathBuf> {
         fn walk(plan: &SeqPlan, into: &mut std::collections::BTreeSet<PathBuf>) {
             for bus in &plan.buses {
@@ -389,16 +387,9 @@ impl Program {
                     }
                     match &voice.source {
                         SourcePlan::Nested(nested) => walk(nested, into),
-                        SourcePlan::Midi(midi) => {
-                            if let Some(raw) = midi.patch_path.as_deref()
-                                && !raw.is_empty()
-                            {
-                                let p = Path::new(raw);
-                                into.insert(if p.is_absolute() {
-                                    p.to_path_buf()
-                                } else {
-                                    midi.base_dir.join(p)
-                                });
+                        SourcePlan::Synth(synth) => {
+                            for path in &synth.external_files {
+                                into.insert(path.clone());
                             }
                         }
                         SourcePlan::Media(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
@@ -433,7 +424,7 @@ impl Program {
                 match &voice.source {
                     SourcePlan::Media(path) => into.push((path, span.0, span.1)),
                     SourcePlan::Nested(nested) => walk(nested, span, margin, into),
-                    SourcePlan::Midi(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
+                    SourcePlan::Synth(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
                 }
             }
         }
@@ -689,33 +680,6 @@ fn static_num(params: &kerf_model::Params, name: &str, default: f64) -> f64 {
     }
 }
 
-fn parse_csv_f32(raw: &str) -> Option<Vec<f32>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let vals: Vec<f32> = trimmed
-        .split(',')
-        .filter_map(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .collect();
-    (!vals.is_empty()).then_some(vals)
-}
-
-fn parse_host_cmd(raw: &str) -> Option<Vec<String>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed)
-        && !vec.is_empty()
-    {
-        return Some(vec);
-    }
-    let parts: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
-    (!parts.is_empty()).then_some(parts)
-}
-
 fn parse_modal_material(name: &str) -> ModalMaterial {
     match name.trim().to_ascii_lowercase().as_str() {
         "metal" => ModalMaterial::Metal,
@@ -920,84 +884,104 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn plan_midi_generator(
+    fn plan_synth_generator(
         &self,
         clip: &Clip,
         params: &kerf_model::Params,
         sequence: &Sequence,
-    ) -> Result<MidiVoicePlan, PlanError> {
-        let plugin_id =
-            static_str(params, "plugin").unwrap_or_else(|| "builtin.analog_poly".to_owned());
-        let patch_path = static_str(params, "patch");
-        let raw_params = static_str(params, "params").and_then(|s| parse_csv_f32(&s));
-        let macro_deltas = static_str(params, "macros")
-            .and_then(|s| parse_csv_f32(&s))
-            .unwrap_or_default();
-        let host_cmd = static_str(params, "host").and_then(|s| parse_host_cmd(&s));
+    ) -> Result<SynthVoicePlan, PlanError> {
+        let recipe = static_str(params, "recipe").unwrap_or_else(|| "sav_felt_piano".to_owned());
+        let seed = static_num(params, "seed", 1.0).max(0.0).round() as u64;
         let fallback_bpm = static_num(params, "bpm", 120.0).clamp(10.0, 960.0);
         let start_beat = static_num(params, "start_beat", 0.0).max(0.0);
+        let tail_s = static_num(params, "tail_s", 1.5).clamp(0.0, 60.0);
 
-        let seq_tempo = sequence.tempo.as_ref().map(tempo_map_from_spec);
-
-        let mut midi_clip: Option<MidiClip> = None;
-        if let Some(notes_json) = static_str(params, "notes") {
-            let parsed: MidiClip = serde_json::from_str(&notes_json).map_err(|e| {
-                PlanError::Invalid(format!("clip `{}` audio.midi `notes` JSON: {e}", clip.id))
-            })?;
-            midi_clip = Some(parsed);
-        } else if let Some(file_raw) = static_str(params, "file") {
-            let resolved = resolve_sidecar(&self.base_dir, &file_raw);
-            let bytes = std::fs::read(&resolved).map_err(|e| {
+        let mut external_files = Vec::new();
+        let patch: SynthPatch = if let Some(patch_json) = static_str(params, "patch") {
+            serde_json::from_str(&patch_json).map_err(|e| {
+                PlanError::Invalid(format!("clip `{}` audio.synth `patch` JSON: {e}", clip.id))
+            })?
+        } else if let Some(patch_file) = static_str(params, "patch_file") {
+            let resolved = resolve_sidecar(&self.base_dir, &patch_file);
+            external_files.push(resolved.clone());
+            let raw = std::fs::read_to_string(&resolved).map_err(|e| {
                 PlanError::Invalid(format!(
-                    "clip `{}` reading audio.midi file `{}`: {e}",
+                    "clip `{}` reading audio.synth `patch_file` `{}`: {e}",
                     clip.id,
                     resolved.display()
                 ))
             })?;
-            let lower = file_raw.to_ascii_lowercase();
-            let parsed = if lower.ends_with(".mid") || lower.ends_with(".midi") {
-                decode_smf(&bytes).map_err(|e| {
-                    PlanError::Invalid(format!("clip `{}` decoding SMF `{file_raw}`: {e}", clip.id))
-                })?
-            } else {
-                serde_json::from_slice::<MidiClip>(&bytes).map_err(|e| {
-                    PlanError::Invalid(format!(
-                        "clip `{}` parsing MidiClip JSON `{file_raw}`: {e}",
-                        clip.id
-                    ))
-                })?
-            };
-            midi_clip = Some(parsed);
+            serde_json::from_str(&raw).map_err(|e| {
+                PlanError::Invalid(format!(
+                    "clip `{}` parsing SynthPatch JSON `{patch_file}`: {e}",
+                    clip.id
+                ))
+            })?
+        } else {
+            recipes::by_name(&recipe, seed).ok_or_else(|| {
+                PlanError::Invalid(format!(
+                    "clip `{}` unknown audio.synth recipe `{recipe}`",
+                    clip.id
+                ))
+            })?
+        };
+
+        let seq_tempo = sequence.tempo.as_ref().map(tempo_map_from_spec);
+        let mut score: Score = if let Some(score_json) = static_str(params, "score") {
+            serde_json::from_str(&score_json).map_err(|e| {
+                PlanError::Invalid(format!("clip `{}` audio.synth `score` JSON: {e}", clip.id))
+            })?
+        } else if let Some(file_raw) = static_str(params, "file") {
+            let resolved = resolve_sidecar(&self.base_dir, &file_raw);
+            external_files.push(resolved.clone());
+            let raw = std::fs::read_to_string(&resolved).map_err(|e| {
+                PlanError::Invalid(format!(
+                    "clip `{}` reading audio.synth `file` `{}`: {e}",
+                    clip.id,
+                    resolved.display()
+                ))
+            })?;
+            serde_json::from_str(&raw).map_err(|e| {
+                PlanError::Invalid(format!(
+                    "clip `{}` parsing Score JSON `{file_raw}`: {e}",
+                    clip.id
+                ))
+            })?
+        } else {
+            Score::new(fallback_bpm)
+        };
+
+        let tempo = if let Some(st) = seq_tempo {
+            st
+        } else if !score.tempo_map.changes.is_empty() {
+            score.tempo_map.clone()
+        } else {
+            TempoMap::constant(fallback_bpm)
+        };
+        score.tempo_map = tempo;
+        if start_beat > 0.0 {
+            score = score.shifted(start_beat);
         }
 
-        let mut events = if let Some(mc) = midi_clip {
-            let tempo = if let Some(st) = seq_tempo.as_ref() {
-                st.clone()
-            } else if !mc.tempo_map.changes.is_empty() {
-                mc.tempo_map.clone()
-            } else {
-                TempoMap::constant(fallback_bpm)
-            };
-            // Schedule relative to the clip's own sample 0.
-            let mut evs = mc.scheduled_events_with_tempo(&tempo, start_beat);
-            let base_sample = tempo.beat_to_sample(start_beat);
-            for ev in &mut evs {
+        let sr = f64::from(RATE);
+        let (mut events, mut end_sample) = compile_score_events(&score, sr);
+        if start_beat > 0.0 {
+            let base_sample = score.tempo_map.beat_to_sample(start_beat).max(0) as usize;
+            for ev in &mut events {
                 ev.sample = ev.sample.saturating_sub(base_sample);
             }
-            evs
-        } else {
-            Vec::new()
-        };
-        sort_scheduled_events(&mut events);
+            end_sample = end_sample.saturating_sub(base_sample);
+        }
+        let tail_samples = (tail_s * sr).round() as usize;
+        let clip_samples = (clip.duration.seconds().max(0.05) * sr).round() as usize;
+        let total_samples = (end_sample + tail_samples).max(clip_samples).max(1);
 
-        Ok(MidiVoicePlan {
-            plugin_id,
-            patch_path,
-            params: raw_params,
-            macro_deltas,
-            host_cmd,
-            base_dir: self.base_dir.clone(),
+        Ok(SynthVoicePlan {
+            patch,
+            score: Arc::new(score),
             events: Arc::new(events),
+            total_samples,
+            external_files,
         })
     }
 
@@ -1173,7 +1157,7 @@ impl<'a> Planner<'a> {
             Some(m) => m.into_owned(),
             None => match &clip.content {
                 Content::Generator { fx, .. }
-                    if matches!(fx.as_str(), "audio.midi" | "audio.sfx" | "audio.foley") =>
+                    if matches!(fx.as_str(), "audio.synth" | "audio.sfx" | "audio.foley") =>
                 {
                     TimeMap::new(clip.start, clip.duration, Time::ZERO, Speed::normal())
                         .into_owned()
@@ -1241,8 +1225,8 @@ impl<'a> Planner<'a> {
                 (SourcePlan::Nested(plan), depth + 1)
             }
             Content::Generator { fx, params, .. } => match fx.as_str() {
-                "audio.midi" => match self.plan_midi_generator(clip, params, sequence) {
-                    Ok(spec) => (SourcePlan::Midi(Arc::new(spec)), 0),
+                "audio.synth" => match self.plan_synth_generator(clip, params, sequence) {
+                    Ok(spec) => (SourcePlan::Synth(Arc::new(spec)), 0),
                     Err(err) => return self.leave(err, false),
                 },
                 "audio.sfx" => match self.plan_sfx_generator(clip, params) {

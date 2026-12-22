@@ -35,10 +35,10 @@ pub use dsp::{
 pub use modal::{
     BodyProfile, BodyResonator, SavPlate, SavStiffString, StiffStringConfig, UnisonStringVoice,
 };
-pub use poly::{render_patch_score, SoundPhysicsSynth};
+pub use poly::{compile_score_events, render_patch_score, ScheduledScoreEvent, SoundPhysicsSynth};
 pub use score::{
     note_hz, AnalogAliveness, AnalogVoiceSpec, BusFxSpec, GestureCurve, Score, ScoreNote,
-    SynthPatch, VoiceEngineSpec,
+    SynthPatch, TempoChange, TempoMap, VoiceEngineSpec,
 };
 
 use kerf_geom::acoustics::{
@@ -367,6 +367,43 @@ pub mod recipes {
                 output_gain: 1.25,
             },
         }
+    }
+
+    /// Canonical names of all built-in open-source Sound Physics recipes.
+    pub const RECIPE_NAMES: &[&str] = &[
+        "vintage_analog_pad",
+        "moog_ladder_bass",
+        "ms20_resonant_lead",
+        "tzfm_wavefold_bell",
+        "sav_felt_piano",
+        "sav_electric_tine",
+        "sav_acoustic_guitar",
+        "phs_reed_horn",
+        "phs_bowed_cello",
+    ];
+
+    /// Resolve a built-in Sound Physics recipe by name (case-insensitive, supports short aliases).
+    pub fn by_name(name: &str, seed: u64) -> Option<SynthPatch> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "vintage_analog_pad" | "analog_pad" | "pad" => Some(vintage_analog_pad(seed)),
+            "moog_ladder_bass" | "moog_bass" | "bass" => Some(moog_ladder_bass(seed)),
+            "ms20_resonant_lead" | "ms20_lead" | "lead" => Some(ms20_resonant_lead(seed)),
+            "tzfm_wavefold_bell" | "fm_bell" | "bell" => Some(tzfm_wavefold_bell(seed)),
+            "sav_felt_piano" | "felt_piano" | "piano" => Some(sav_felt_piano(seed)),
+            "sav_electric_tine" | "rhodes" | "epiano" => Some(sav_electric_tine(seed)),
+            "sav_acoustic_guitar" | "acoustic_guitar" | "guitar" => Some(sav_acoustic_guitar(seed)),
+            "phs_reed_horn" | "reed_horn" | "horn" => Some(phs_reed_horn(seed)),
+            "phs_bowed_cello" | "bowed_cello" | "cello" => Some(phs_bowed_cello(seed)),
+            _ => None,
+        }
+    }
+
+    /// Return all built-in Sound Physics recipes with fully inspectable parameters.
+    pub fn all_recipes(seed: u64) -> Vec<SynthPatch> {
+        RECIPE_NAMES
+            .iter()
+            .filter_map(|name| by_name(name, seed))
+            .collect()
     }
 }
 

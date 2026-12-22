@@ -7,13 +7,10 @@ publish.workspace = true
 description = "A program's sound mixed in Rust: sample-accurate envelopes, the audio effects, speed, and the bus graph"
 
 [dependencies]
-base64.workspace = true
 kerf-geom = { path = "../../core/kerf-geom" }
 kerf-kernel = { path = "../kerf-kernel" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-model = { path = "../../core/kerf-model" }
-kerf-sidecar = { path = "../../core/kerf-sidecar" }
-log.workspace = true
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

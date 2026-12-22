@@ -51,7 +51,6 @@ members = [
     "apps/kerf",
     "apps/kerfd",
     "apps/kerf-mcp",
-    "apps/kerf-plugin-host",
     "apps/kerf-editor",
     "apps/kerf-editor/crates/*",
     # tools

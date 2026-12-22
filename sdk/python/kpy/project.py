@@ -1513,51 +1513,62 @@ class Sequence:
             id or self._next_id("aud"), content, at, dur, track, kind="audio", props=props
         )
 
-    def audio_midi(
+    def audio_synth(
         self,
         id: str | None = None,
         *,
-        plugin: str | None = None,
-        patch: str | Path | None = None,
+        recipe: str | None = None,
+        patch: str | dict[str, Any] | Any | None = None,
+        patch_file: str | Path | None = None,
+        score: str | dict[str, Any] | Any | None = None,
         file: str | Path | None = None,
-        notes: str | dict[str, Any] | list[Any] | None = None,
         bpm: float | int | None = None,
         start_beat: float | int | None = None,
-        params: str | None = None,
-        macros: str | None = None,
-        host: str | None = None,
+        seed: int | None = None,
         tail_s: float | int | None = None,
         at: str | int | float = "0f",
         dur: str | int | float = "48f",
         track: str = "A1",
         **props: Any,
     ) -> ClipRef:
-        """Place a `gen=audio.midi@1` MIDI instrument clip on an audio track."""
+        """Place a `gen=audio.synth@1` pure-code Sound Physics clip on an audio track."""
         p = dict(props)
-        if plugin is not None:
-            p["plugin"] = str(plugin)
+        if recipe is not None:
+            p["recipe"] = str(recipe)
         if patch is not None:
-            p["patch"] = Path(patch)
+            patch_obj = patch.to_spec() if hasattr(patch, "to_spec") else patch
+            p["patch"] = (
+                patch_obj
+                if isinstance(patch_obj, str)
+                else json.dumps(patch_obj, separators=(",", ":"))
+            )
+        if patch_file is not None:
+            p["patch_file"] = Path(patch_file)
+        if score is not None:
+            score_obj = score.to_spec() if hasattr(score, "to_spec") else score
+            p["score"] = (
+                score_obj
+                if isinstance(score_obj, str)
+                else json.dumps(score_obj, separators=(",", ":"))
+            )
         if file is not None:
             p["file"] = Path(file)
-        if notes is not None:
-            p["notes"] = (
-                notes if isinstance(notes, str) else json.dumps(notes, separators=(",", ":"))
-            )
         if bpm is not None:
             p["bpm"] = bpm
         if start_beat is not None:
             p["start_beat"] = start_beat
-        if params is not None:
-            p["params"] = str(params)
-        if macros is not None:
-            p["macros"] = str(macros)
-        if host is not None:
-            p["host"] = str(host)
+        if seed is not None:
+            p["seed"] = int(seed)
         if tail_s is not None:
             p["tail_s"] = tail_s
         return self._place(
-            id or self._next_id("midi"), "gen=audio.midi@1", at, dur, track, kind="audio", props=p
+            id or self._next_id("synth"),
+            "gen=audio.synth@1",
+            at,
+            dur,
+            track,
+            kind="audio",
+            props=p,
         )
 
     def audio_sfx(

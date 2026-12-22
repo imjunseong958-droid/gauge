@@ -94,7 +94,7 @@ impl CompiledWorldsheet {
         Self::compile_in_dir(project, catalog, sequence, None)
     }
 
-    /// [`Self::compile`] resolving relative sidecar paths (`.mid`, `.kerfpatch`, SFX/Foley JSON)
+    /// [`Self::compile`] resolving relative sidecar paths (synth patch/score JSON, SFX/Foley JSON)
     /// against `base_dir` when provided.
     pub fn compile_in_dir(
         project: &Project,

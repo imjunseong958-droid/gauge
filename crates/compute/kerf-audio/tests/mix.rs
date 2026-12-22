@@ -699,12 +699,12 @@ sequence s1 rate=24 size=64x36 audio=48000
     }
 }
 
-/// Unified DAG carrying `tempo`, pre/post aux sends, track insert FX, `audio.midi`, `audio.sfx`,
-/// `audio.foley`, and `audio.plugin` must be bit-for-bit chunk-size invariant across arbitrary
-/// block cuts and round-trip cleanly from `DawProject` -> `.kerf` text.
+/// Unified DAG carrying `tempo`, pre/post aux sends, track insert FX, `audio.synth`, `audio.sfx`,
+/// `audio.foley`, and `audio.analog_fx` must be bit-for-bit chunk-size invariant across arbitrary
+/// block cuts.
 #[test]
-fn unified_midi_sfx_foley_plugin_dag_is_chunk_size_invariant() {
-    let notes_json = r#"{"notes":[{"beat":0.0,"duration_beats":1.0,"pitch":60,"velocity":100,"channel":0},{"beat":0.5,"duration_beats":0.75,"pitch":67,"velocity":92,"channel":0}]}"#;
+fn unified_synth_sfx_foley_analog_fx_dag_is_chunk_size_invariant() {
+    let score_json = r#"{"notes":[{"beat":0.0,"duration_beats":1.0,"freq_hz":261.6256,"velocity":0.82},{"beat":0.5,"duration_beats":0.75,"freq_hz":391.9954,"velocity":0.76}]}"#;
     let doc = format!(
         "\
 sequence s1 rate=24 size=64x36 audio=48000
@@ -712,12 +712,12 @@ sequence s1 rate=24 size=64x36 audio=48000
   bus master
     fx audio.limiter limit_db=-2 release_ms=60
   bus tape to=master gain=-3
-    fx audio.plugin plugin=\"builtin.tape_channel\" mix=0.8
+    fx audio.analog_fx kind=tape drive=1.5 mix=0.8
   track A1 audio bus=master gain=-2 pan=-0.2
     fx audio.eq3 low=1 mid=0 high=2
     send tape level=-6 pre=true
-    clip m1 gen=audio.midi@1 at=0s dur=1s
-      set plugin=\"builtin.felt_piano\" notes={notes_json:?}
+    clip m1 gen=audio.synth@1 at=0s dur=1s
+      set recipe=\"sav_felt_piano\" score={score_json:?}
   track A2 audio bus=master gain=-4
     send tape level=-9
     clip sfx1 gen=audio.sfx@1 at=0s dur=1s
@@ -733,7 +733,7 @@ sequence s1 rate=24 size=64x36 audio=48000
     let whole = prog.render(sources(), 0, frames);
     assert!(
         rms(whole.iter().copied()) > 0.01,
-        "unified MIDI+SFX+Foley+Plugin DAG must emit audible stereo signal"
+        "unified Synth+SFX+Foley+AnalogFX DAG must emit audible stereo signal"
     );
     for block in [1usize, 13, 257, 1024] {
         let mut mixer = Mixer::new(&prog, sources(), 0);

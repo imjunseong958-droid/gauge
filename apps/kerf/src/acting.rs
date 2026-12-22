@@ -314,16 +314,10 @@ pub(crate) fn spec_written_where_a_tool_may(
     while let Some(value) = pending.pop() {
         match value {
             serde_json::Value::Object(fields) => {
-                let is_index_atlas =
-                    fields.get("op").and_then(serde_json::Value::as_str) == Some("index_atlas");
                 for (key, value) in fields {
                     let is_output_key = key == "out"
                         || key.ends_with("_out")
-                        || matches!(
-                            key.as_str(),
-                            "output_dir" | "output_wav" | "output_patch" | "output_kerf"
-                        )
-                        || (is_index_atlas && key == "index_path");
+                        || matches!(key.as_str(), "output_dir" | "output_wav" | "output_kerf");
                     if is_output_key {
                         match value {
                             serde_json::Value::String(named) => outputs.push(base.join(named)),

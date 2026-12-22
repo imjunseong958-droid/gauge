@@ -12,14 +12,12 @@ use std::time::Instant;
 
 use kerf_audio::atlas::extract_fingerprint;
 use kerf_audio::foley::{encode_wav_stereo_48k, FoleyListener, ModalMaterial};
-use kerf_audio::midi::{MidiClip, MidiNote, TempoMap};
-use kerf_audio::plugin::{instantiate_builtin, render_midi_clip};
 use kerf_audio::sfx::{synthesize_sfx, SfxEvent};
 use kerf_audio::synth::recipes;
 use kerf_audio::synth::{
     mix_stereo_tracks, note_hz, render_patch_score, spatialize_in_room, AnalogFilter,
     AnalogFilterKind, GestureCurve, OscWaveform, PolyBlepOsc, SavPlate, SavStiffString, Score,
-    ScoreNote, StiffStringConfig, VoiceEngineSpec,
+    ScoreNote, StiffStringConfig, TempoMap, VoiceEngineSpec,
 };
 use kerf_geom::acoustics::{AcousticEmitter, AcousticListener, AcousticMaterial, AcousticScene};
 use kerf_geom::bvh::TriangleBvh;
@@ -28,9 +26,48 @@ use kerf_model::Time;
 
 const SR: f64 = 48_000.0;
 
-fn note_to_midi(name: &str) -> u8 {
-    let f = note_hz(name);
-    (69.0 + 12.0 * (f / 440.0).log2()).round().clamp(0.0, 127.0) as u8
+fn render_naive_baseline(score: &Score, tail_sec: f64, piano_3sine: bool) -> Vec<f32> {
+    let total_s = score.tempo_map.beat_to_seconds(score.duration_beats()) + tail_sec;
+    let total_frames = (total_s * SR).round() as usize;
+    let mut out = vec![0.0f32; total_frames * 2];
+    let pts = score.tempo_map.normalized();
+    for (idx, n) in score.notes.iter().enumerate() {
+        let t0 = TempoMap::beat_to_seconds_normalized(&pts, n.beat);
+        let t1 = TempoMap::beat_to_seconds_normalized(&pts, n.beat + n.duration_beats);
+        let s0 = (t0 * SR).round() as usize;
+        let s1 = ((t1 + tail_sec * 0.7) * SR)
+            .round()
+            .min(total_frames as f64) as usize;
+        let pan = (((idx % 7) as f64 / 6.0) - 0.5) * 0.5;
+        let gl = ((1.0 - pan) * 0.5).sqrt();
+        let gr = ((1.0 + pan) * 0.5).sqrt();
+        let mut ph = 0.0;
+        let mut lp = 0.0;
+        for s in s0..s1 {
+            let dt = (s - s0) as f64 / SR;
+            let env = if dt < 0.015 {
+                dt / 0.015
+            } else if (s as f64 / SR) < t1 {
+                (-dt * if piano_3sine { 1.4 } else { 0.35 }).exp()
+            } else {
+                let rel = (s as f64 / SR) - t1;
+                (-dt * if piano_3sine { 1.4 } else { 0.35 }).exp() * (-rel * 3.0).exp()
+            };
+            ph = (ph + n.freq_hz / SR).fract();
+            let raw = if piano_3sine {
+                let w = std::f64::consts::TAU * ph;
+                w.sin() + 0.32 * (2.0 * w).sin() + 0.12 * (3.0 * w).sin()
+            } else {
+                let saw = 2.0 * ph - 1.0;
+                lp += 0.16 * (saw - lp);
+                (lp * 2.2).tanh()
+            };
+            let v = raw * env * n.velocity * 0.22;
+            out[s * 2] += (v * gl) as f32;
+            out[s * 2 + 1] += (v * gr) as f32;
+        }
+    }
+    out
 }
 
 fn write_wav(dir: &Path, filename: &str, samples: &[f32]) -> PathBuf {
@@ -70,7 +107,7 @@ fn measure_alias_floor(samples: &[f64], f0: f64) -> f64 {
     10.0 * (alias / fund).log10()
 }
 
-fn build_blade_pad_score(bpm: f64) -> (Score, MidiClip) {
+fn build_blade_pad_score(bpm: f64) -> Score {
     // Melancholic cinematic progression: Dm9 -> Bbmaj7(#11) -> Gm9 -> A7(sus4->b9)
     let chords: &[(f64, f64, &[&str], f64, f64)] = &[
         (0.0, 4.0, &["D3", "A3", "C4", "E4", "F4"], 0.78, 0.45),
@@ -86,24 +123,10 @@ fn build_blade_pad_score(bpm: f64) -> (Score, MidiClip) {
         (0.75, 0.92),
         (1.0, 0.40),
     ]));
-    let mut midi = MidiClip {
-        name: "blade_pad".to_owned(),
-        tempo_map: TempoMap::constant(bpm),
-        ..MidiClip::default()
-    };
     for &(beat, dur, notes, vel, bright) in chords {
         score.add_chord((beat, dur - 0.08), notes, vel, bright, 16.0, false);
-        for &n in notes {
-            midi.notes.push(MidiNote {
-                beat,
-                duration_beats: dur - 0.08,
-                pitch: note_to_midi(n),
-                velocity: (vel * 127.0) as u8,
-                channel: 0,
-            });
-        }
     }
-    (score, midi)
+    score
 }
 
 fn build_moog_bass_score(bpm: f64) -> Score {
@@ -136,7 +159,7 @@ fn build_moog_bass_score(bpm: f64) -> Score {
     s
 }
 
-fn build_felt_piano_score(bpm: f64) -> (Score, MidiClip) {
+fn build_felt_piano_score(bpm: f64) -> Score {
     // Lyrical Nils Frahm / Sakamoto F#m9 -> Dmaj9 -> Bm7 -> C#7sus4 -> F#m9
     // Dynamic swell from whisper-soft (vel 0.30, soft felt) to singing peak (vel 0.88).
     let events: &[(f64, f64, &str, f64, f64, f64)] = &[
@@ -177,11 +200,6 @@ fn build_felt_piano_score(bpm: f64) -> (Score, MidiClip) {
     ];
 
     let mut score = Score::new(bpm);
-    let mut midi = MidiClip {
-        name: "felt_piano".to_owned(),
-        tempo_map: TempoMap::constant(bpm),
-        ..MidiClip::default()
-    };
     for &(beat, dur, n, vel, felt, micro) in events {
         score.push(
             ScoreNote::new(beat, dur, note_hz(n), vel)
@@ -189,15 +207,8 @@ fn build_felt_piano_score(bpm: f64) -> (Score, MidiClip) {
                 .with_micro_ms(micro)
                 .with_sustain(true),
         );
-        midi.notes.push(MidiNote {
-            beat: (beat + micro * 0.001 * (bpm / 60.0)).max(0.0),
-            duration_beats: dur,
-            pitch: note_to_midi(n),
-            velocity: (vel * 127.0) as u8,
-            channel: 0,
-        });
     }
-    (score, midi)
+    score
 }
 
 fn build_acid_and_bells_demo() -> Vec<f32> {
@@ -500,7 +511,7 @@ fn build_full_cinematic_arc_cue() -> Vec<f32> {
     // Complete 16-beat (~11 s + 3.5 s tail) cinema cue uniting ALL Kerf pure-code engines:
     // 1) Vintage Analog Pad + 2) Moog Ladder Bass + 3) SAV Felt Piano placed in a real 3D BVH/ARC
     // concert hall + 4) Bowed Cello swell + 5) SAV nonlinear metallic plate chime + 6) Procedural SFX!
-    let (pad_score, _) = build_blade_pad_score(bpm);
+    let pad_score = build_blade_pad_score(bpm);
     let pad_wav = render_patch_score(&recipes::vintage_analog_pad(101), &pad_score, 3.2, 256);
     let bass_wav = render_patch_score(
         &recipes::moog_ladder_bass(202),
@@ -730,11 +741,10 @@ fn main() {
         v1_alias - naive_alias
     );
 
-    // Track 01A vs 01B: Legacy AnalogPolySynth vs V1 Vintage Analog Pad + Moog Bass (matched -15 dBFS)
-    let (pad_score, pad_midi) = build_blade_pad_score(88.0);
+    // Track 01A vs 01B: Naive saw+tanh vs V1 Vintage Analog Pad + Moog Bass (matched -15 dBFS)
+    let pad_score = build_blade_pad_score(88.0);
     let t0 = Instant::now();
-    let mut leg_poly = instantiate_builtin("builtin.analog_poly").expect("legacy analog_poly");
-    let mut leg_pad = render_midi_clip(leg_poly.as_mut(), &pad_midi, 2.2);
+    let mut leg_pad = render_naive_baseline(&pad_score, 2.2, false);
     master_trim(&mut leg_pad, -15.0, -1.2);
     report_track(
         "01a_legacy_analog_poly.wav",
@@ -760,11 +770,10 @@ fn main() {
     );
     write_wav(&out_dir, "01b_v1_vintage_analog_blade.wav", &v1_blade);
 
-    // Track 02A vs 02B: Legacy 3-sine FeltPiano vs V1 SAV Nonlinear Felt Piano (matched -17.5 dBFS)
-    let (piano_score, piano_midi) = build_felt_piano_score(84.0);
+    // Track 02A vs 02B: Naive 3-sine vs V1 SAV Nonlinear Felt Piano (matched -17.5 dBFS)
+    let piano_score = build_felt_piano_score(84.0);
     let t0 = Instant::now();
-    let mut leg_piano = instantiate_builtin("builtin.felt_piano").expect("legacy felt_piano");
-    let mut leg_p_wav = render_midi_clip(leg_piano.as_mut(), &piano_midi, 2.5);
+    let mut leg_p_wav = render_naive_baseline(&piano_score, 2.5, true);
     master_trim(&mut leg_p_wav, -17.5, -1.2);
     report_track(
         "02a_legacy_felt_piano.wav",

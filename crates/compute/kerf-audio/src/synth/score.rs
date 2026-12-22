@@ -1,17 +1,154 @@
-//! Declarative sound-physics instrument specifications ([`SynthPatch`]) and continuous-gesture
-//! expressive [`Score`] data model on Kerf's exact [`TempoMap`].
+//! Declarative sound-physics instrument specifications ([`SynthPatch`]), exact flick-coupled
+//! musical [`TempoMap`], and continuous-gesture expressive [`Score`] data model.
 
+use kerf_model::Time;
 use serde::{Deserialize, Serialize};
 
-use crate::midi::TempoMap;
+use crate::{sample_of, time_of};
 
 use super::circuit::AnalogFilterKind;
 use super::continuous::{BowedStringConfig, ReedBoreConfig};
 use super::dsp::{OscWaveform, ShaperKind};
 use super::modal::{BodyProfile, StiffStringConfig};
 
+/// A tempo marker beginning at musical beat `beat` (quarter notes from clip start).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TempoChange {
+    pub beat: f64,
+    pub bpm: f64,
+}
+
+/// Piecewise-constant musical tempo map converting between beats and Kerf [`Time`] (flicks).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TempoMap {
+    /// Sorted by ascending `beat`; first entry defines initial tempo (defaults to 120 BPM).
+    pub changes: Vec<TempoChange>,
+}
+
+impl Default for TempoMap {
+    fn default() -> Self {
+        Self::constant(120.0)
+    }
+}
+
+impl TempoMap {
+    pub fn constant(bpm: f64) -> Self {
+        Self {
+            changes: vec![TempoChange {
+                beat: 0.0,
+                bpm: bpm.clamp(20.0, 400.0),
+            }],
+        }
+    }
+
+    /// Normalize and sort tempo changes, guaranteeing at least one positive tempo at beat 0.
+    pub fn normalized(&self) -> Vec<TempoChange> {
+        let mut pts: Vec<TempoChange> = self
+            .changes
+            .iter()
+            .copied()
+            .filter(|c| c.beat.is_finite() && c.beat >= 0.0 && c.bpm.is_finite() && c.bpm > 0.0)
+            .map(|c| TempoChange {
+                beat: c.beat,
+                bpm: c.bpm.clamp(20.0, 400.0),
+            })
+            .collect();
+        pts.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        if pts.is_empty() || pts[0].beat > 0.0 {
+            let initial_bpm = pts.first().map_or(120.0, |c| c.bpm);
+            pts.insert(
+                0,
+                TempoChange {
+                    beat: 0.0,
+                    bpm: initial_bpm,
+                },
+            );
+        }
+        pts
+    }
+
+    /// Convert a musical beat position to seconds using a pre-normalized tempo point slice.
+    #[inline]
+    pub fn beat_to_seconds_normalized(pts: &[TempoChange], beat: f64) -> f64 {
+        if !beat.is_finite() || beat <= 0.0 {
+            return 0.0;
+        }
+        let mut secs = 0.0;
+        for i in 0..pts.len() {
+            let cur = pts[i];
+            let next_beat = pts.get(i + 1).map_or(f64::INFINITY, |n| n.beat);
+            if beat <= next_beat {
+                secs += (beat - cur.beat) * (60.0 / cur.bpm);
+                break;
+            }
+            secs += (next_beat - cur.beat) * (60.0 / cur.bpm);
+        }
+        secs
+    }
+
+    /// Convert a musical beat position to seconds from clip start.
+    pub fn beat_to_seconds(&self, beat: f64) -> f64 {
+        if !beat.is_finite() || beat <= 0.0 {
+            return 0.0;
+        }
+        let pts = self.normalized();
+        Self::beat_to_seconds_normalized(&pts, beat)
+    }
+
+    /// Convert seconds from clip start back to musical beats.
+    pub fn seconds_to_beat(&self, seconds: f64) -> f64 {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return 0.0;
+        }
+        let pts = self.normalized();
+        let mut rem = seconds;
+        for i in 0..pts.len() {
+            let cur = pts[i];
+            let next_beat = pts.get(i + 1).map_or(f64::INFINITY, |n| n.beat);
+            let seg_secs = if next_beat.is_finite() {
+                (next_beat - cur.beat) * (60.0 / cur.bpm)
+            } else {
+                f64::INFINITY
+            };
+            if rem <= seg_secs {
+                return cur.beat + rem * (cur.bpm / 60.0);
+            }
+            rem -= seg_secs;
+        }
+        pts.last().map_or(0.0, |c| c.beat)
+    }
+
+    /// Convert musical beat to exact Kerf [`Time`] (flicks).
+    pub fn beat_to_time(&self, beat: f64) -> Time {
+        Time::from_seconds(self.beat_to_seconds(beat)).unwrap_or(Time::ZERO)
+    }
+
+    /// Convert exact Kerf [`Time`] back to musical beats.
+    pub fn time_to_beat(&self, time: Time) -> f64 {
+        self.seconds_to_beat(time.seconds())
+    }
+
+    /// Convert musical beat to nearest 48 kHz sample index.
+    pub fn beat_to_sample(&self, beat: f64) -> i64 {
+        sample_of(self.beat_to_time(beat))
+    }
+
+    /// Convert musical beat to nearest 48 kHz sample index using pre-normalized tempo points.
+    #[inline]
+    pub fn beat_to_sample_normalized(pts: &[TempoChange], beat: f64) -> i64 {
+        let secs = Self::beat_to_seconds_normalized(pts, beat);
+        sample_of(Time::from_seconds(secs).unwrap_or(Time::ZERO))
+    }
+
+    /// Convert 48 kHz sample index to musical beat.
+    pub fn sample_to_beat(&self, sample: i64) -> f64 {
+        self.time_to_beat(time_of(sample))
+    }
+}
+
 /// Analog aliveness & polyphonic physical coupling parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AnalogAliveness {
     /// Static per-voice component tolerance std-dev (`0.0` = sterile identical voices,
     /// `0.025` = classic vintage Prophet/Jupiter voice-card dispersion).
@@ -84,6 +221,7 @@ pub struct AnalogVoiceSpec {
 
 /// Master bus analog coloration & acoustic space configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BusFxSpec {
     /// Optional 3-phase BBD stereo chorus `(rate_hz, depth, mix)`.
     pub chorus: Option<[f64; 3]>,
@@ -126,17 +264,35 @@ pub enum VoiceEngineSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SynthPatch {
     pub name: String,
+    #[serde(default = "default_polyphony")]
     pub polyphony: usize,
+    #[serde(default = "default_seed")]
     pub seed: u64,
     pub engine: VoiceEngineSpec,
+    #[serde(default)]
     pub aliveness: AnalogAliveness,
+    #[serde(default)]
     pub bus_fx: BusFxSpec,
+}
+
+fn default_polyphony() -> usize {
+    8
+}
+
+fn default_seed() -> u64 {
+    1
 }
 
 /// Piecewise-linear normalized gesture curve `(t_norm in [0, 1], value)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GestureCurve {
     pub points: Vec<(f64, f64)>,
+}
+
+impl Default for GestureCurve {
+    fn default() -> Self {
+        Self::constant(1.0)
+    }
 }
 
 impl GestureCurve {
@@ -181,19 +337,38 @@ pub struct ScoreNote {
     /// Exact fundamental frequency in Hz (supports 12-TET, Just Intonation, or microtonal cents).
     pub freq_hz: f64,
     /// Strike/attack intensity in `(0, 1]`.
+    #[serde(default = "default_velocity")]
     pub velocity: f64,
     /// Continuous timbre/felt-hardness/brightness expression in `[0, 1]`.
+    #[serde(default = "default_brightness")]
     pub brightness: f64,
     /// Optional micro-timing offset in milliseconds (expressive humanization / groove).
+    #[serde(default)]
     pub micro_ms: f64,
     /// Portamento / pitch glide time in milliseconds from previous note on monophonic/legato tracks.
+    #[serde(default)]
     pub glide_ms: f64,
     /// Natural vibrato `(rate_hz, depth_cents, onset_delay_sec)`.
+    #[serde(default = "default_vibrato")]
     pub vibrato: [f64; 3],
     /// Sustain pedal held during/after release (lets acoustic strings ring sympathetically).
+    #[serde(default)]
     pub sustain_pedal: bool,
     /// Continuous expression trajectory over note duration (breath pressure, bow velocity, or filter lift).
+    #[serde(default)]
     pub expression: GestureCurve,
+}
+
+fn default_velocity() -> f64 {
+    0.78
+}
+
+fn default_brightness() -> f64 {
+    0.55
+}
+
+fn default_vibrato() -> [f64; 3] {
+    [0.0, 0.0, 0.25]
 }
 
 impl ScoreNote {
@@ -280,7 +455,8 @@ pub fn note_hz(name: &str) -> f64 {
 }
 
 /// Expressive continuous-gesture score on Kerf's exact [`TempoMap`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Score {
     pub tempo_map: TempoMap,
     pub notes: Vec<ScoreNote>,
@@ -299,6 +475,25 @@ impl Score {
 
     pub fn push(&mut self, note: ScoreNote) {
         self.notes.push(note);
+    }
+
+    /// Total spanned musical length in quarter notes.
+    pub fn duration_beats(&self) -> f64 {
+        self.notes
+            .iter()
+            .map(|n| (n.beat + n.duration_beats).max(0.0))
+            .fold(0.0, f64::max)
+    }
+
+    /// Return a copy of this score with all note beats offset by `offset_beats`.
+    pub fn shifted(&self, offset_beats: f64) -> Self {
+        let mut out = self.clone();
+        if offset_beats.abs() > 1e-12 {
+            for n in &mut out.notes {
+                n.beat = (n.beat + offset_beats).max(0.0);
+            }
+        }
+        out
     }
 
     /// Add an expressive voiced chord with gentle harp-like micro-roll (`roll_ms`) and deterministic

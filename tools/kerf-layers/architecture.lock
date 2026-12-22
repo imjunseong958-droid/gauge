@@ -32,7 +32,6 @@ crate apps/kerf-editor/crates/editor_stage
 crate apps/kerf-editor/crates/editor_state
 crate apps/kerf-editor/crates/editor_ui
 crate apps/kerf-mcp
-crate apps/kerf-plugin-host
 crate apps/kerfd
 crate crates/agent/kerf-bridge
 crate crates/agent/kerf-cloud
@@ -98,7 +97,6 @@ wire apps/kerf-mcp -> kerf-paths
 wire apps/kerf-mcp -> kerf-runtime
 wire apps/kerf-mcp -> kerf-sidecar
 wire apps/kerf-mcp -> kerf-tools
-wire apps/kerf-plugin-host -> kerf-audio
 wire apps/kerfd -> kerf-collab
 wire apps/kerfd -> kerf-engine dev
 wire apps/kerfd -> kerf-lang dev
@@ -110,7 +108,6 @@ wire kerf-audio -> kerf-geom
 wire kerf-audio -> kerf-kernel
 wire kerf-audio -> kerf-lang
 wire kerf-audio -> kerf-model
-wire kerf-audio -> kerf-sidecar
 wire kerf-bridge -> kerf-cloud
 wire kerf-bridge -> kerf-collab
 wire kerf-bridge -> kerf-compose
@@ -366,10 +363,6 @@ door apps/kerf -> kerf_world::picture
 door apps/kerf -> kerf_world::scene_glb
 door apps/kerf-mcp -> kerf_runtime::logging
 door apps/kerf-mcp -> kerf_tools
-door apps/kerf-plugin-host -> kerf_audio
-door apps/kerf-plugin-host -> kerf_audio::midi
-door apps/kerf-plugin-host -> kerf_audio::plugin
-door apps/kerf-plugin-host -> kerf_audio::plugin_bridge
 door apps/kerfd -> kerf_runtime
 door apps/kerfd -> kerf_runtime::crash
 door apps/kerfd -> kerf_runtime::logging
@@ -823,12 +816,6 @@ edge kerf-world sim_graph::coupled -> geo_graph
 edge kerf-world volume -> backend
 
 module apps/kerf-mcp/src/main.rs
-module apps/kerf-plugin-host/src/clap_abi.rs lines=1717
-module apps/kerf-plugin-host/src/dynlib.rs
-module apps/kerf-plugin-host/src/main.rs
-module apps/kerf-plugin-host/src/nks.rs
-module apps/kerf-plugin-host/src/shm.rs
-module apps/kerf-plugin-host/src/vst3_abi.rs
 module apps/kerf/src/acting.rs
 module apps/kerf/src/agent.rs
 module apps/kerf/src/direct.rs lines=1453
@@ -983,10 +970,9 @@ module crates/agent/kerf-tools/src/set_scale.rs
 module crates/agent/kerf-tools/src/stands.rs
 module crates/agent/kerf-tools/src/three_d.rs pub
 module crates/agent/kerf-tools/src/worker.rs pub lines=3152
-module crates/compute/kerf-audio/src/atlas.rs pub lines=2010
-module crates/compute/kerf-audio/src/atlas_db.rs pub
+module crates/compute/kerf-audio/src/atlas.rs pub
 module crates/compute/kerf-audio/src/curve.rs
-module crates/compute/kerf-audio/src/daw.rs pub lines=1093
+module crates/compute/kerf-audio/src/daw.rs pub lines=906
 module crates/compute/kerf-audio/src/foley.rs pub lines=1021
 module crates/compute/kerf-audio/src/foley.rs::time_secs_serde
 module crates/compute/kerf-audio/src/fx/biquad.rs
@@ -995,19 +981,15 @@ module crates/compute/kerf-audio/src/fx/dynamics.rs
 module crates/compute/kerf-audio/src/fx/echo.rs
 module crates/compute/kerf-audio/src/fx/mod.rs
 module crates/compute/kerf-audio/src/lib.rs
-module crates/compute/kerf-audio/src/midi.rs pub lines=831
-module crates/compute/kerf-audio/src/mixer.rs lines=1010
-module crates/compute/kerf-audio/src/plugin.rs pub lines=1576
-module crates/compute/kerf-audio/src/plugin_bridge.rs pub lines=955
-module crates/compute/kerf-audio/src/plugin_bridge.rs::shm_layout pub
-module crates/compute/kerf-audio/src/program.rs lines=1147
+module crates/compute/kerf-audio/src/mixer.rs lines=979
+module crates/compute/kerf-audio/src/program.rs lines=1133
 module crates/compute/kerf-audio/src/sfx.rs pub lines=816
 module crates/compute/kerf-audio/src/sfx.rs::time_secs_serde
 module crates/compute/kerf-audio/src/source.rs
 module crates/compute/kerf-audio/src/spatial.rs pub
 module crates/compute/kerf-audio/src/spatial_oracle.rs pub
 module crates/compute/kerf-audio/src/stretch.rs
-module crates/compute/kerf-audio/src/studio.rs pub lines=912
+module crates/compute/kerf-audio/src/studio.rs pub
 module crates/compute/kerf-audio/src/synth/circuit.rs
 module crates/compute/kerf-audio/src/synth/continuous.rs
 module crates/compute/kerf-audio/src/synth/dsp.rs
@@ -1250,7 +1232,7 @@ module crates/core/kerf-lang/src/script/tests.rs
 module crates/core/kerf-lang/src/sound.rs
 module crates/core/kerf-lang/src/text.rs
 module crates/core/kerf-lang/src/world.rs
-module crates/core/kerf-model/src/catalog.rs pub lines=1731
+module crates/core/kerf-model/src/catalog.rs pub lines=1706
 module crates/core/kerf-model/src/clock.rs pub
 module crates/core/kerf-model/src/clock/tests.rs
 module crates/core/kerf-model/src/diag.rs pub
@@ -1465,8 +1447,7 @@ module tools/kerf-layers/src/tree.rs pub
 module tools/kerf-layers/src/wiring.rs pub
 
 excused apps/kerf 2
-excused apps/kerf-plugin-host 3
-excused kerf-audio 2
+excused kerf-audio 1
 excused kerf-bridge 4
 excused kerf-cloud 14
 excused kerf-collab 4

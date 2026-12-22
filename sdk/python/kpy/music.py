@@ -1,28 +1,33 @@
-"""Lazy DAW, External Plugin (CLAP/VST3), `.kerfpatch` Vault & Sound Atlas SDK (`kpy.music`).
+"""Pure-Code Sound Physics Music & Arrangement SDK (`kpy.music`).
 
-Intentionally kept as a strictly lazy submodule so video, 3D, and physics workflows never see
-any music plugin or preset catalog bloat. Import `kpy.music` only when authoring music.
+Intentionally kept as a strictly lazy submodule so video, 3D, and physics workflows never load
+music authoring symbols unless imported. Author instruments, expressive continuous-gesture scores,
+3D acoustic stages, multi-track DAW arrangements, and canonical `.kerf` timelines in pure Python
+with ZERO external VST3/CLAP plugins, `.kerfpatch` vaults, or sample libraries.
 
-Provides:
-- `TempoMap`, `MidiNote`, `MidiCC`, `MidiClip` aligned to Kerf's exact flicks timebase.
-- `scan_plugins`: discover installed CLAP/VST3/AU plugins, `.kerfpatch` snapshots, NKS previews,
-  and local WAV sample libraries.
-- `extract_stiff_macros`: Sloppy-Model Pullback Fisher Metric compression (500 knobs -> 6 macros).
-- `probe_fx`: Farina Exponential Sine Sweep nonlinear FX operator identification.
-- `snap_patch`: capture any plugin's opaque state chunk into a searchable `.kerfpatch` vault entry.
-- `audio_contact_sheet`: render up to 8 candidates (dry or in-context over a backing mix) into
-  ONE stereo WAV for single-turn listening by native-audio LLMs (Gemini / Astra).
-- `search_atlas` & `refine_search`: ERB orthogonal complement masking + MMR diversity +
-  cutting-plane preference refinement.
+Every sound compiles deterministically to Kerf's native 48 kHz stereo Rust Sound Physics Engine:
+- **4x-oversampled nonlinear ZDF analog circuits**: Moog 4-pole transistor ladder, SEM/Prophet SVF,
+  MS-20 asymmetric diode Sallen–Key, TB-303 diode ladder, PolyBLEP/TZFM/hard-sync, 2nd-order ADAA
+  waveshapers, Jiles–Atherton magnetic tape hysteresis, 3-phase BBD chorus, 8-channel Householder
+  FDN concert hall, Gillespie OU thermal drift, and shared power-rail sag.
+- **Unconditionally passive SAV O(M) nonlinear physical resonators**: Euler–Bernoulli stiff strings
+  with Kirchhoff–Carrier tension glide, pitch-scaled Hunt–Crossley hammers, unison choirs, passive
+  Kirchhoff soundboard bridge coupling, and acoustic wooden body radiation filters.
+- **Continuous-excitation acoustic voices**: passive ZDF Bernoulli single-reed conical/cylindrical
+  bores and hyperbolic stick-slip bowed strings driven by smooth gesture curves.
+- **Unified `.kerf` timeline & 3D BVH/ARC room coupling**: arrange pure-code synth tracks, recorded
+  audio/vocal `.wav` clips, and procedural SFX on Kerf's shared flicks `TempoMap`, spatialize any
+  instrument inside real 3D room geometry, audition up to 8 sound-design variations in one stereo
+  WAV (`audition_sheet`), and export directly to editable `.kerf` timelines.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
-from .sfx import _run_audio_json
+from .sfx import AcousticEmitter, AcousticListener, AcousticWall, _run_audio_json
 
 
 @dataclass(frozen=True)
@@ -46,409 +51,538 @@ class TempoMap:
         return {"changes": [c.to_spec() for c in self.changes]}
 
 
+def note_hz(name: str) -> float:
+    """Convert a musical note name (`'C4'`, `'F#3'`, `'Bb2'`) to exact Hz (`A4 = 440 Hz`)."""
+    s = name.strip()
+    if not s:
+        return 440.0
+    base_map = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+    base = base_map.get(s[0].upper(), 9)
+    idx = 1
+    accidental = 0
+    while idx < len(s):
+        ch = s[idx]
+        if ch == "#":
+            accidental += 1
+            idx += 1
+        elif ch in ("b", "B"):
+            accidental -= 1
+            idx += 1
+        else:
+            break
+    try:
+        octave = int(s[idx:])
+    except ValueError:
+        octave = 4
+    midi = (octave + 1) * 12 + base + accidental
+    return 440.0 * (2.0 ** ((midi - 69) / 12.0))
+
+
 @dataclass(frozen=True)
-class MidiNote:
+class GestureCurve:
+    """Piecewise-linear normalized continuous gesture trajectory `(t_norm in [0, 1], value)`."""
+
+    points: tuple[tuple[float, float], ...] = ((0.0, 1.0), (1.0, 1.0))
+
+    @classmethod
+    def constant(cls, value: float) -> "GestureCurve":
+        v = float(value)
+        return cls(((0.0, v), (1.0, v)))
+
+    @classmethod
+    def from_points(cls, points: Sequence[tuple[float, float]]) -> "GestureCurve":
+        ordered = tuple(sorted((float(t), float(v)) for t, v in points))
+        return cls(ordered or ((0.0, 1.0), (1.0, 1.0)))
+
+    def to_spec(self) -> dict[str, Any]:
+        return {"points": [[float(t), float(v)] for t, v in self.points]}
+
+
+@dataclass(frozen=True)
+class ScoreNote:
+    """One expressive continuous-gesture musical event (exact Hz pitch, timbre, micro-timing, glide, vibrato)."""
+
     beat: float
     duration_beats: float
-    pitch: int
-    velocity: int = 100
-    channel: int = 0
+    freq_hz: float
+    velocity: float = 0.78
+    brightness: float = 0.55
+    micro_ms: float = 0.0
+    glide_ms: float = 0.0
+    vibrato: tuple[float, float, float] = (0.0, 0.0, 0.25)
+    sustain_pedal: bool = False
+    expression: GestureCurve = field(default_factory=GestureCurve)
+
+    @classmethod
+    def named(
+        cls,
+        beat: float,
+        duration_beats: float,
+        note: str,
+        *,
+        velocity: float = 0.78,
+        brightness: float = 0.55,
+        micro_ms: float = 0.0,
+        glide_ms: float = 0.0,
+        vibrato: tuple[float, float, float] = (0.0, 0.0, 0.25),
+        sustain_pedal: bool = False,
+        expression: GestureCurve | None = None,
+    ) -> "ScoreNote":
+        return cls(
+            beat=float(beat),
+            duration_beats=float(duration_beats),
+            freq_hz=note_hz(note),
+            velocity=float(velocity),
+            brightness=float(brightness),
+            micro_ms=float(micro_ms),
+            glide_ms=float(glide_ms),
+            vibrato=(float(vibrato[0]), float(vibrato[1]), float(vibrato[2])),
+            sustain_pedal=bool(sustain_pedal),
+            expression=expression or GestureCurve.constant(1.0),
+        )
 
     def to_spec(self) -> dict[str, Any]:
         return {
             "beat": float(self.beat),
             "duration_beats": float(self.duration_beats),
-            "pitch": int(self.pitch),
-            "velocity": int(self.velocity),
-            "channel": int(self.channel),
-        }
-
-
-@dataclass(frozen=True)
-class MidiCC:
-    beat: float
-    controller: int
-    value: float
-    channel: int = 0
-
-    def to_spec(self) -> dict[str, Any]:
-        return {
-            "beat": float(self.beat),
-            "controller": int(self.controller),
-            "value": float(self.value),
-            "channel": int(self.channel),
-        }
-
-
-@dataclass(frozen=True)
-class MidiPitchBend:
-    beat: float
-    value: float
-    channel: int = 0
-
-    def to_spec(self) -> dict[str, Any]:
-        return {"beat": float(self.beat), "value": float(self.value), "channel": int(self.channel)}
-
-
-@dataclass(frozen=True)
-class MidiAftertouch:
-    beat: float
-    pressure: float
-    pitch: int | None = None
-    channel: int = 0
-
-    def to_spec(self) -> dict[str, Any]:
-        spec: dict[str, Any] = {
-            "beat": float(self.beat),
-            "pressure": float(self.pressure),
-            "channel": int(self.channel),
-        }
-        if self.pitch is not None:
-            spec["pitch"] = int(self.pitch)
-        return spec
-
-
-@dataclass(frozen=True)
-class MidiProgramChange:
-    beat: float
-    program: int
-    bank_msb: int | None = None
-    bank_lsb: int | None = None
-    channel: int = 0
-
-    def to_spec(self) -> dict[str, Any]:
-        spec: dict[str, Any] = {
-            "beat_thousandths": int(round(max(0.0, float(self.beat)) * 1000.0)),
-            "program": int(self.program),
-            "channel": int(self.channel),
-        }
-        if self.bank_msb is not None:
-            spec["bank_msb"] = int(self.bank_msb)
-        if self.bank_lsb is not None:
-            spec["bank_lsb"] = int(self.bank_lsb)
-        return spec
-
-
-@dataclass(frozen=True)
-class MidiNoteExpression:
-    beat: float
-    pitch: int
-    channel: int = 0
-    tuning_semitones: float = 0.0
-    brightness: float = 0.5
-    pressure: float = 0.0
-
-    def to_spec(self) -> dict[str, Any]:
-        return {
-            "beat": float(self.beat),
-            "pitch": int(self.pitch),
-            "channel": int(self.channel),
-            "tuning_semitones": float(self.tuning_semitones),
+            "freq_hz": float(self.freq_hz),
+            "velocity": float(self.velocity),
             "brightness": float(self.brightness),
-            "pressure": float(self.pressure),
+            "micro_ms": float(self.micro_ms),
+            "glide_ms": float(self.glide_ms),
+            "vibrato": [float(self.vibrato[0]), float(self.vibrato[1]), float(self.vibrato[2])],
+            "sustain_pedal": bool(self.sustain_pedal),
+            "expression": self.expression.to_spec(),
         }
 
 
-@dataclass(frozen=True)
-class MidiParamAutomation:
-    beat: float
-    param_index: int
-    value: float
+@dataclass
+class Score:
+    """Mutable expressive continuous-gesture score builder on Kerf's exact `TempoMap`."""
 
-    def to_spec(self) -> dict[str, Any]:
-        return {
-            "beat": float(self.beat),
-            "param_index": int(self.param_index),
-            "value": float(self.value),
-        }
-
-
-@dataclass(frozen=True)
-class MidiClip:
-    name: str = ""
     tempo_map: TempoMap = field(default_factory=TempoMap)
-    notes: Sequence[MidiNote] = ()
-    cc: Sequence[MidiCC] = ()
-    pitch_bends: Sequence[MidiPitchBend] = ()
-    aftertouch: Sequence[MidiAftertouch] = ()
-    program_changes: Sequence[MidiProgramChange] = ()
-    note_expressions: Sequence[MidiNoteExpression] = ()
-    param_automation: Sequence[MidiParamAutomation] = ()
+    notes: list[ScoreNote] = field(default_factory=list)
+    macro_brightness: GestureCurve | None = None
+
+    @classmethod
+    def at_bpm(cls, bpm: float) -> "Score":
+        return cls(tempo_map=TempoMap.constant(bpm))
+
+    def note(
+        self,
+        beat: float,
+        duration_beats: float,
+        pitch: str | float,
+        *,
+        velocity: float = 0.78,
+        brightness: float = 0.55,
+        micro_ms: float = 0.0,
+        glide_ms: float = 0.0,
+        vibrato: tuple[float, float, float] = (0.0, 0.0, 0.25),
+        sustain_pedal: bool = False,
+        expression: GestureCurve | None = None,
+    ) -> "Score":
+        freq = note_hz(pitch) if isinstance(pitch, str) else float(pitch)
+        self.notes.append(
+            ScoreNote(
+                beat=float(beat),
+                duration_beats=float(duration_beats),
+                freq_hz=freq,
+                velocity=float(velocity),
+                brightness=float(brightness),
+                micro_ms=float(micro_ms),
+                glide_ms=float(glide_ms),
+                vibrato=(float(vibrato[0]), float(vibrato[1]), float(vibrato[2])),
+                sustain_pedal=bool(sustain_pedal),
+                expression=expression or GestureCurve.constant(1.0),
+            )
+        )
+        return self
+
+    def chord(
+        self,
+        beat: float,
+        duration_beats: float,
+        pitches: Sequence[str | float],
+        *,
+        velocity: float = 0.78,
+        brightness: float = 0.55,
+        roll_ms: float = 14.0,
+        sustain_pedal: bool = False,
+    ) -> "Score":
+        n_voices = len(pitches)
+        for idx, p in enumerate(pitches):
+            bal = 1.05 if idx + 1 == n_voices else (0.96 if idx == 0 else 0.86)
+            vel = max(0.05, min(1.0, float(velocity) * bal))
+            self.note(
+                beat,
+                duration_beats,
+                p,
+                velocity=vel,
+                brightness=brightness,
+                micro_ms=idx * float(roll_ms),
+                sustain_pedal=sustain_pedal,
+            )
+        return self
+
+    def arpeggio(
+        self,
+        start_beat: float,
+        step_beats: float,
+        pitches: Sequence[str | float],
+        *,
+        note_beats: float | None = None,
+        velocity: float = 0.74,
+        brightness: float = 0.60,
+        sustain_pedal: bool = True,
+    ) -> "Score":
+        dur = float(note_beats if note_beats is not None else step_beats * 1.6)
+        for idx, p in enumerate(pitches):
+            self.note(
+                start_beat + idx * float(step_beats),
+                dur,
+                p,
+                velocity=velocity,
+                brightness=brightness,
+                sustain_pedal=sustain_pedal,
+            )
+        return self
 
     def to_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {
-            "name": self.name,
             "tempo_map": self.tempo_map.to_spec(),
             "notes": [n.to_spec() for n in self.notes],
-            "cc": [c.to_spec() for c in self.cc],
         }
-        if self.pitch_bends:
-            spec["pitch_bends"] = [p.to_spec() for p in self.pitch_bends]
-        if self.aftertouch:
-            spec["aftertouch"] = [a.to_spec() for a in self.aftertouch]
-        if self.program_changes:
-            spec["program_changes"] = [p.to_spec() for p in self.program_changes]
-        if self.note_expressions:
-            spec["note_expressions"] = [e.to_spec() for e in self.note_expressions]
-        if self.param_automation:
-            spec["param_automation"] = [p.to_spec() for p in self.param_automation]
+        if self.macro_brightness is not None:
+            spec["macro_brightness"] = self.macro_brightness.to_spec()
         return spec
 
 
 @dataclass(frozen=True)
-class FxStage:
-    plugin_id: str
-    patch_path: str | Path | None = None
-    params: Sequence[float] | None = None
+class AnalogAliveness:
+    component_spread: float = 0.022
+    thermal_drift: float = 0.012
+    rail_sag: float = 0.16
+    stereo_spread: float = 0.65
 
     def to_spec(self) -> dict[str, Any]:
-        spec: dict[str, Any] = {"plugin_id": self.plugin_id}
-        if self.patch_path is not None:
-            spec["patch_path"] = str(self.patch_path)
-        if self.params is not None:
-            spec["params"] = [float(p) for p in self.params]
+        return {
+            "component_spread": float(self.component_spread),
+            "thermal_drift": float(self.thermal_drift),
+            "rail_sag": float(self.rail_sag),
+            "stereo_spread": float(self.stereo_spread),
+        }
+
+
+@dataclass(frozen=True)
+class BusFx:
+    chorus: tuple[float, float, float] | None = None
+    tape: tuple[float, float, float, float] | None = (1.15, 0.35, 0.35, 0.08)
+    hall_reverb: tuple[float, float, float, float, float] | None = None
+    bus_hp_hz: float = 24.0
+    output_gain: float = 0.85
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "bus_hp_hz": float(self.bus_hp_hz),
+            "output_gain": float(self.output_gain),
+        }
+        if self.chorus is not None:
+            spec["chorus"] = [float(x) for x in self.chorus]
+        if self.tape is not None:
+            spec["tape"] = [float(x) for x in self.tape]
+        if self.hall_reverb is not None:
+            spec["hall_reverb"] = [float(x) for x in self.hall_reverb]
+        return spec
+
+
+@dataclass(frozen=True)
+class AnalogVoice:
+    """Declarative 4x-oversampled continuous-time analog/TZFM/wavefolder voice circuit."""
+
+    osc1_wave: str = "saw"
+    osc2_wave: str = "pulse"
+    osc2_detune_cents: float = 8.5
+    osc2_semitones: float = 0.0
+    osc2_mix: float = 0.82
+    sub_level: float = 0.32
+    noise_level: float = 0.025
+    pulse_width: float = 0.44
+    pwm_rate_hz: float = 0.42
+    pwm_depth: float = 0.24
+    tzfm_index: float = 0.0
+    tzfm_decay_sec: float = 0.0
+    hard_sync: bool = False
+    filter_kind: str = "ladder4p"
+    cutoff_hz: float = 620.0
+    resonance: float = 0.34
+    filter_drive: float = 1.55
+    filter_morph: float = 0.35
+    key_track: float = 0.55
+    filter_env_hz: float = 2900.0
+    vel_to_cutoff: float = 0.45
+    shaper: str | None = None
+    shaper_drive: float = 1.0
+    amp_adsr: tuple[float, float, float, float] = (0.38, 0.9, 0.82, 1.85)
+    filt_adsr: tuple[float, float, float, float] = (0.55, 1.4, 0.45, 1.4)
+    gain: float = 0.52
+
+    def to_engine_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "engine": "analog",
+            "osc1_wave": self.osc1_wave,
+            "osc2_wave": self.osc2_wave,
+            "osc2_detune_cents": float(self.osc2_detune_cents),
+            "osc2_semitones": float(self.osc2_semitones),
+            "osc2_mix": float(self.osc2_mix),
+            "sub_level": float(self.sub_level),
+            "noise_level": float(self.noise_level),
+            "pulse_width": float(self.pulse_width),
+            "pwm_rate_hz": float(self.pwm_rate_hz),
+            "pwm_depth": float(self.pwm_depth),
+            "tzfm_index": float(self.tzfm_index),
+            "tzfm_decay_sec": float(self.tzfm_decay_sec),
+            "hard_sync": bool(self.hard_sync),
+            "filter_kind": self.filter_kind,
+            "cutoff_hz": float(self.cutoff_hz),
+            "resonance": float(self.resonance),
+            "filter_drive": float(self.filter_drive),
+            "filter_morph": float(self.filter_morph),
+            "key_track": float(self.key_track),
+            "filter_env_hz": float(self.filter_env_hz),
+            "vel_to_cutoff": float(self.vel_to_cutoff),
+            "shaper_drive": float(self.shaper_drive),
+            "amp_adsr": [float(x) for x in self.amp_adsr],
+            "filt_adsr": [float(x) for x in self.filt_adsr],
+            "gain": float(self.gain),
+        }
+        if self.shaper is not None:
+            spec["shaper"] = self.shaper
+        return spec
+
+
+@dataclass(frozen=True)
+class StiffStringVoice:
+    """Unconditionally passive SAV O(M) Euler–Bernoulli stiff string + Hunt–Crossley hammer."""
+
+    num_modes: int = 48
+    inharmonicity: float = 0.00028
+    decay_base: float = 0.28
+    decay_hf: float = 1.4e-8
+    tension_nonlinearity: float = 0.18
+    strike_pos: float = 0.125
+    pickup_pos: float = 0.085
+    hammer_exponent: float = 2.35
+    hammer_stiffness: float = 9.0e5
+    hammer_mass: float = 0.80
+    unison_cents: float = 0.68
+    unison_count: int = 2
+    sympathetic_coupling: float = 0.20
+    mechanical_noise: float = 0.18
+    pickup_drive: float = 0.0
+    body: str = "spruce_soundboard"
+
+    def to_engine_spec(self) -> dict[str, Any]:
+        return {
+            "engine": "stiff_string",
+            "config": {
+                "num_modes": int(self.num_modes),
+                "inharmonicity": float(self.inharmonicity),
+                "decay_base": float(self.decay_base),
+                "decay_hf": float(self.decay_hf),
+                "tension_nonlinearity": float(self.tension_nonlinearity),
+                "strike_pos": float(self.strike_pos),
+                "pickup_pos": float(self.pickup_pos),
+                "hammer_exponent": float(self.hammer_exponent),
+                "hammer_stiffness": float(self.hammer_stiffness),
+                "hammer_mass": float(self.hammer_mass),
+                "unison_cents": float(self.unison_cents),
+                "unison_count": int(self.unison_count),
+                "sympathetic_coupling": float(self.sympathetic_coupling),
+                "mechanical_noise": float(self.mechanical_noise),
+                "pickup_drive": float(self.pickup_drive),
+            },
+            "body": self.body,
+        }
+
+
+@dataclass(frozen=True)
+class SynthPatch:
+    """Complete open-source declarative pure-code instrument patch (zero external plugins)."""
+
+    name: str
+    engine: AnalogVoice | StiffStringVoice | dict[str, Any]
+    polyphony: int = 8
+    seed: int = 1
+    aliveness: AnalogAliveness = field(default_factory=AnalogAliveness)
+    bus_fx: BusFx = field(default_factory=BusFx)
+
+    def with_overrides(self, **kwargs: Any) -> "SynthPatch":
+        return replace(self, **kwargs)
+
+    def to_spec(self) -> dict[str, Any]:
+        eng = self.engine.to_engine_spec() if hasattr(self.engine, "to_engine_spec") else dict(self.engine)
+        return {
+            "name": self.name,
+            "polyphony": int(self.polyphony),
+            "seed": int(self.seed),
+            "engine": eng,
+            "aliveness": self.aliveness.to_spec(),
+            "bus_fx": self.bus_fx.to_spec(),
+        }
+
+
+RECIPE_NAMES: tuple[str, ...] = (
+    "vintage_analog_pad",
+    "moog_ladder_bass",
+    "ms20_resonant_lead",
+    "tzfm_wavefold_bell",
+    "sav_felt_piano",
+    "sav_electric_tine",
+    "sav_acoustic_guitar",
+    "phs_reed_horn",
+    "phs_bowed_cello",
+)
+
+
+@dataclass(frozen=True)
+class SpatialRoom:
+    """3D BVH/ARC room stage coupling any synth render directly into physical room acoustics."""
+
+    emitter: AcousticEmitter = field(default_factory=lambda: AcousticEmitter(id="instrument", position=(0.0, 1.2, -3.0)))
+    listener: AcousticListener = field(default_factory=AcousticListener)
+    walls: Sequence[AcousticWall] = ()
+    room_size: tuple[float, float, float] | None = (14.0, 6.0, 18.0)
+    room_material: str = "wood"
+
+    def to_spec(self) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "emitter": self.emitter.to_spec(),
+            "listener": self.listener.to_spec(),
+            "walls": [w.to_spec() for w in self.walls],
+            "room_material": str(self.room_material),
+        }
+        if self.room_size is not None:
+            spec["room_size"] = [float(c) for c in self.room_size]
         return spec
 
 
 @dataclass(frozen=True)
 class AuditionCandidate:
+    """One pure-code timbre variation (or recorded WAV) inside an 8-slot `audition_sheet`."""
+
     id: str
     name: str
-    plugin_id: str | None = None
-    patch_path: str | Path | None = None
+    recipe: str | None = None
+    patch: SynthPatch | dict[str, Any] | None = None
+    seed: int = 1
     wav_path: str | Path | None = None
-    params: Sequence[float] | None = None
 
     def to_spec(self) -> dict[str, Any]:
-        spec: dict[str, Any] = {"id": self.id, "name": self.name}
-        if self.plugin_id is not None:
-            spec["plugin_id"] = self.plugin_id
-        if self.patch_path is not None:
-            spec["patch_path"] = str(self.patch_path)
+        spec: dict[str, Any] = {"id": self.id, "name": self.name, "seed": int(self.seed)}
+        if self.recipe is not None:
+            spec["recipe"] = self.recipe
+        if self.patch is not None:
+            spec["patch"] = self.patch.to_spec() if isinstance(self.patch, SynthPatch) else dict(self.patch)
         if self.wav_path is not None:
             spec["wav_path"] = str(self.wav_path)
-        if self.params is not None:
-            spec["params"] = [float(p) for p in self.params]
         return spec
 
 
-def scan_plugins(
-    dirs: Sequence[str | Path] = (),
-    *,
-    include_builtins: bool = True,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Discover installed CLAP/VST3/AU plugins, `.kerfpatch` vaults, NKS previews, and WAVs."""
-    return _run_audio_json(
-        {
-            "op": "scan_plugins",
-            "dirs": [str(d) for d in dirs],
-            "include_builtins": bool(include_builtins),
-        },
-        base_dir=base_dir,
-    )
+@dataclass(frozen=True)
+class AnalogFx:
+    """Pure-code continuous-time track/bus coloration (`tape`, `chorus`, `hall_reverb`, ZDF filters, `body_resonator`)."""
 
+    kind: str = "tape"
+    drive: float = 1.2
+    cutoff: float = 4000.0
+    resonance: float = 0.25
+    tone: float = 0.45
+    rate: float = 0.5
+    decay: float = 2.2
+    seed: int = 1
+    mix: float = 1.0
 
-def render_midi(
-    plugin_id: str,
-    clip: MidiClip | dict[str, Any],
-    out: str | Path,
-    *,
-    patch_path: str | Path | None = None,
-    params: Sequence[float] | None = None,
-    macro_deltas: Sequence[float] = (),
-    fx_chain: Sequence[FxStage | dict[str, Any]] = (),
-    tail_sec: float = 0.45,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Render a MIDI clip through an instrument + optional Stiff Macros + FX chain to WAV."""
-    payload: dict[str, Any] = {
-        "op": "render_midi",
-        "plugin_id": plugin_id,
-        "clip": clip.to_spec() if isinstance(clip, MidiClip) else dict(clip),
-        "macro_deltas": [float(d) for d in macro_deltas],
-        "fx_chain": [s.to_spec() if isinstance(s, FxStage) else dict(s) for s in fx_chain],
-        "tail_sec": float(tail_sec),
-        "out": str(out),
-    }
-    if patch_path is not None:
-        payload["patch_path"] = str(patch_path)
-    if params is not None:
-        payload["params"] = [float(p) for p in params]
-    return _run_audio_json(payload, base_dir=base_dir)
-
-
-def extract_stiff_macros(
-    plugin_id: str,
-    *,
-    patch_path: str | Path | None = None,
-    params: Sequence[float] | None = None,
-    max_macros: int = 6,
-    step_eps: float = 0.08,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Extract low-rank Sloppy-Model Pullback Fisher Stiff Macro axes for a plugin preset."""
-    payload: dict[str, Any] = {
-        "op": "extract_macros",
-        "plugin_id": plugin_id,
-        "max_macros": int(max_macros),
-        "step_eps": float(step_eps),
-    }
-    if patch_path is not None:
-        payload["patch_path"] = str(patch_path)
-    if params is not None:
-        payload["params"] = [float(p) for p in params]
-    return _run_audio_json(payload, base_dir=base_dir)
-
-
-def probe_fx(
-    plugin_id: str,
-    *,
-    patch_path: str | Path | None = None,
-    params: Sequence[float] | None = None,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Identify a black-box effect plugin via Farina Exponential Sine Sweep + dynamic step."""
-    payload: dict[str, Any] = {
-        "op": "probe_fx",
-        "plugin_id": plugin_id,
-    }
-    if patch_path is not None:
-        payload["patch_path"] = str(patch_path)
-    if params is not None:
-        payload["params"] = [float(p) for p in params]
-    return _run_audio_json(payload, base_dir=base_dir)
-
-
-def snap_patch(
-    plugin_id: str,
-    patch_id: str,
-    name: str,
-    out: str | Path,
-    *,
-    tags: Sequence[str] = (),
-    params: Sequence[float] | None = None,
-    extract_macros: bool = False,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Capture a plugin's state chunk + acoustic fingerprint into a `.kerfpatch` file."""
-    payload: dict[str, Any] = {
-        "op": "snap_patch",
-        "plugin_id": plugin_id,
-        "patch_id": patch_id,
-        "name": name,
-        "tags": list(tags),
-        "extract_macros": bool(extract_macros),
-        "out": str(out),
-    }
-    if params is not None:
-        payload["params"] = [float(p) for p in params]
-    return _run_audio_json(payload, base_dir=base_dir)
-
-
-def audio_contact_sheet(
-    candidates: Sequence[AuditionCandidate | dict[str, Any]],
-    out: str | Path,
-    *,
-    backing_wav: str | Path | None = None,
-    clip: MidiClip | dict[str, Any] | None = None,
-    slot_duration_sec: float = 1.5,
-    gap_sec: float = 0.15,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Render up to 8 candidates into ONE stereo Audio Contact Sheet (dry or in-context)."""
-    payload: dict[str, Any] = {
-        "op": "audio_contact_sheet",
-        "candidates": [
-            c.to_spec() if isinstance(c, AuditionCandidate) else dict(c) for c in candidates
-        ],
-        "slot_duration_sec": float(slot_duration_sec),
-        "gap_sec": float(gap_sec),
-        "out": str(out),
-    }
-    if backing_wav is not None:
-        payload["backing_wav"] = str(backing_wav)
-    if clip is not None:
-        payload["clip"] = clip.to_spec() if isinstance(clip, MidiClip) else dict(clip)
-    return _run_audio_json(payload, base_dir=base_dir)
-
-
-def search_atlas(
-    entries: Sequence[dict[str, Any]],
-    *,
-    include_tags: Sequence[str] = (),
-    exclude_tags: Sequence[str] = (),
-    target_fingerprint: dict[str, Any] | None = None,
-    mix_erb_mask: Sequence[float] | None = None,
-    backing_wav: str | Path | None = None,
-    target_wav: str | Path | None = None,
-    masking_weight: float = 0.45,
-    diversity_weight: float = 0.35,
-    top_k: int = 8,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Search Sound Atlas entries with ERB orthogonal complement masking & MMR diversity."""
-    query: dict[str, Any] = {
-        "include_tags": list(include_tags),
-        "exclude_tags": list(exclude_tags),
-        "masking_weight": float(masking_weight),
-        "diversity_weight": float(diversity_weight),
-        "top_k": int(top_k),
-    }
-    if target_fingerprint is not None:
-        query["target_fingerprint"] = target_fingerprint
-    if mix_erb_mask is not None:
-        query["mix_erb_mask"] = [float(x) for x in mix_erb_mask]
-    payload: dict[str, Any] = {
-        "op": "search_atlas",
-        "entries": list(entries),
-        "query": query,
-    }
-    if backing_wav is not None:
-        payload["backing_wav"] = str(backing_wav)
-    if target_wav is not None:
-        payload["target_wav"] = str(target_wav)
-    return _run_audio_json(payload, base_dir=base_dir)
-
-
-def refine_search(
-    entries: Sequence[dict[str, Any]],
-    winner_id: str,
-    rejected_ids: Sequence[str] = (),
-    *,
-    current_target: dict[str, Any] | None = None,
-    polytope: dict[str, Any] | None = None,
-    alpha: float = 0.7,
-    beta: float = 0.3,
-    query: dict[str, Any] | None = None,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Apply cutting-plane (Rocchio or persistent ACCPM polytope) preference update."""
-    payload: dict[str, Any] = {
-        "op": "refine_search",
-        "entries": list(entries),
-        "winner_id": winner_id,
-        "rejected_ids": list(rejected_ids),
-        "alpha": float(alpha),
-        "beta": float(beta),
-        "query": dict(query or {}),
-    }
-    if current_target is not None:
-        payload["current_target"] = current_target
-    if polytope is not None:
-        payload["polytope"] = polytope
-    return _run_audio_json(payload, base_dir=base_dir)
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "fx": "analog_fx",
+            "kind": self.kind,
+            "drive": float(self.drive),
+            "cutoff": float(self.cutoff),
+            "resonance": float(self.resonance),
+            "tone": float(self.tone),
+            "rate": float(self.rate),
+            "decay": float(self.decay),
+            "seed": int(self.seed),
+            "mix": float(self.mix),
+        }
 
 
 @dataclass(frozen=True)
-class PlacedMidiClip:
-    clip: MidiClip
+class Eq3Fx:
+    low: float = 0.0
+    mid: float = 0.0
+    high: float = 0.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {"fx": "eq3", "low": float(self.low), "mid": float(self.mid), "high": float(self.high)}
+
+
+@dataclass(frozen=True)
+class CompressorFx:
+    threshold_db: float = -18.0
+    ratio: float = 3.0
+    attack_ms: float = 10.0
+    release_ms: float = 100.0
+    makeup_db: float = 0.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "fx": "compressor",
+            "threshold_db": float(self.threshold_db),
+            "ratio": float(self.ratio),
+            "attack_ms": float(self.attack_ms),
+            "release_ms": float(self.release_ms),
+            "makeup_db": float(self.makeup_db),
+        }
+
+
+@dataclass(frozen=True)
+class LimiterFx:
+    limit_db: float = -1.0
+    release_ms: float = 50.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {"fx": "limiter", "limit_db": float(self.limit_db), "release_ms": float(self.release_ms)}
+
+
+@dataclass(frozen=True)
+class DelayFx:
+    time_ms: float = 250.0
+    feedback: float = 0.35
+    mix: float = 0.30
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "fx": "delay",
+            "time_ms": float(self.time_ms),
+            "feedback": float(self.feedback),
+            "mix": float(self.mix),
+        }
+
+
+DawFx = AnalogFx | Eq3Fx | CompressorFx | LimiterFx | DelayFx
+
+
+@dataclass(frozen=True)
+class PlacedScore:
+    score: Score | dict[str, Any]
     start_beat: float = 0.0
 
     def to_spec(self) -> dict[str, Any]:
         return {
             "start_beat": float(self.start_beat),
-            "clip": self.clip.to_spec(),
+            "score": self.score.to_spec() if isinstance(self.score, Score) else dict(self.score),
         }
 
 
@@ -475,42 +609,41 @@ class DawTrack:
     pan: float = 0.0
     mute: bool = False
     solo: bool = False
-    fx_chain: Sequence[FxStage | dict[str, Any]] = ()
+    fx_chain: Sequence[DawFx | dict[str, Any]] = ()
     bus: str | None = None
     sends: Sequence[BusSend | dict[str, Any]] = ()
 
     @classmethod
-    def instrument(
+    def synth(
         cls,
         id: str,
-        plugin_id: str,
-        clips: Sequence[PlacedMidiClip | dict[str, Any]],
+        clips: Sequence[PlacedScore | Score | dict[str, Any]],
         *,
+        recipe: str | None = None,
+        patch: SynthPatch | dict[str, Any] | None = None,
+        seed: int = 1,
         name: str = "",
-        patch_path: str | Path | None = None,
-        params: Sequence[float] | None = None,
-        macro_deltas: Sequence[float] = (),
-        host_cmd: Sequence[str] | None = None,
         gain_db: float = 0.0,
         pan: float = 0.0,
         mute: bool = False,
         solo: bool = False,
-        fx_chain: Sequence[FxStage | dict[str, Any]] = (),
+        fx_chain: Sequence[DawFx | dict[str, Any]] = (),
         bus: str | None = None,
         sends: Sequence[BusSend | dict[str, Any]] = (),
     ) -> "DawTrack":
-        src: dict[str, Any] = {
-            "kind": "instrument",
-            "plugin_id": plugin_id,
-            "clips": [c.to_spec() if isinstance(c, PlacedMidiClip) else dict(c) for c in clips],
-            "macro_deltas": [float(d) for d in macro_deltas],
-        }
-        if patch_path is not None:
-            src["patch_path"] = str(patch_path)
-        if params is not None:
-            src["params"] = [float(p) for p in params]
-        if host_cmd is not None:
-            src["host_cmd"] = list(host_cmd)
+        norm_clips: list[dict[str, Any]] = []
+        for c in clips:
+            if isinstance(c, PlacedScore):
+                norm_clips.append(c.to_spec())
+            elif isinstance(c, Score):
+                norm_clips.append(PlacedScore(score=c, start_beat=0.0).to_spec())
+            else:
+                norm_clips.append(dict(c))
+        src: dict[str, Any] = {"kind": "synth", "seed": int(seed), "clips": norm_clips}
+        if recipe is not None:
+            src["recipe"] = recipe
+        if patch is not None:
+            src["patch"] = patch.to_spec() if isinstance(patch, SynthPatch) else dict(patch)
         return cls(
             id=id,
             name=name or id,
@@ -537,7 +670,7 @@ class DawTrack:
         pan: float = 0.0,
         mute: bool = False,
         solo: bool = False,
-        fx_chain: Sequence[FxStage | dict[str, Any]] = (),
+        fx_chain: Sequence[DawFx | dict[str, Any]] = (),
         bus: str | None = None,
         sends: Sequence[BusSend | dict[str, Any]] = (),
     ) -> "DawTrack":
@@ -571,7 +704,7 @@ class DawTrack:
         pan: float = 0.0,
         mute: bool = False,
         solo: bool = False,
-        fx_chain: Sequence[FxStage | dict[str, Any]] = (),
+        fx_chain: Sequence[DawFx | dict[str, Any]] = (),
         bus: str | None = None,
         sends: Sequence[BusSend | dict[str, Any]] = (),
     ) -> "DawTrack":
@@ -601,7 +734,7 @@ class DawTrack:
             "pan": float(self.pan),
             "mute": bool(self.mute),
             "solo": bool(self.solo),
-            "fx_chain": [s.to_spec() if isinstance(s, FxStage) else dict(s) for s in self.fx_chain],
+            "fx_chain": [s.to_spec() if hasattr(s, "to_spec") else dict(s) for s in self.fx_chain],
             "sends": [s.to_spec() if isinstance(s, BusSend) else dict(s) for s in self.sends],
         }
         if self.bus is not None:
@@ -615,7 +748,7 @@ class DawBus:
     name: str = ""
     gain_db: float = 0.0
     pan: float = 0.0
-    fx_chain: Sequence[FxStage | dict[str, Any]] = ()
+    fx_chain: Sequence[DawFx | dict[str, Any]] = ()
 
     def to_spec(self) -> dict[str, Any]:
         return {
@@ -623,7 +756,7 @@ class DawBus:
             "name": self.name or self.id,
             "gain_db": float(self.gain_db),
             "pan": float(self.pan),
-            "fx_chain": [s.to_spec() if isinstance(s, FxStage) else dict(s) for s in self.fx_chain],
+            "fx_chain": [s.to_spec() if hasattr(s, "to_spec") else dict(s) for s in self.fx_chain],
         }
 
 
@@ -633,10 +766,10 @@ class DawProject:
     tempo_map: TempoMap = field(default_factory=TempoMap)
     tracks: Sequence[DawTrack | dict[str, Any]] = ()
     buses: Sequence[DawBus | dict[str, Any]] = ()
-    master_fx: Sequence[FxStage | dict[str, Any]] = ()
+    master_fx: Sequence[DawFx | dict[str, Any]] = ()
     master_gain_db: float = 0.0
     duration_beats: float | None = None
-    tail_sec: float = 0.75
+    tail_sec: float = 1.5
 
     def to_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {
@@ -645,7 +778,7 @@ class DawProject:
             "tail_sec": float(self.tail_sec),
             "tracks": [t.to_spec() if isinstance(t, DawTrack) else dict(t) for t in self.tracks],
             "buses": [b.to_spec() if isinstance(b, DawBus) else dict(b) for b in self.buses],
-            "master_fx": [s.to_spec() if isinstance(s, FxStage) else dict(s) for s in self.master_fx],
+            "master_fx": [s.to_spec() if hasattr(s, "to_spec") else dict(s) for s in self.master_fx],
             "master_gain_db": float(self.master_gain_db),
         }
         if self.duration_beats is not None:
@@ -662,90 +795,76 @@ class DawProject:
         return export_kerf_project(self, out=out, base_dir=base_dir)
 
 
-def index_atlas(
+def list_recipes(*, seed: int = 1, base_dir: Path | None = None) -> dict[str, Any]:
+    """List all open-source Sound Physics recipes with their full inspectable circuit/resonator parameters."""
+    return _run_audio_json({"op": "list_recipes", "seed": int(seed)}, base_dir=base_dir)
+
+
+def render_synth(
+    score: Score | dict[str, Any],
     out: str | Path,
-    dirs: Sequence[str | Path] = (),
     *,
-    include_builtins: bool = True,
-    max_clusters: int = 16,
-    min_radius_eps: float = 0.12,
+    recipe: str | None = None,
+    patch: SynthPatch | dict[str, Any] | None = None,
+    seed: int = 1,
+    tail_sec: float = 1.5,
+    spatial: SpatialRoom | dict[str, Any] | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Incrementally index WAVs, `.kerfpatch` vaults, and built-ins into a persistent Sound Atlas."""
-    return _run_audio_json(
-        {
-            "op": "index_atlas",
-            "out": str(out),
-            "dirs": [str(d) for d in dirs],
-            "include_builtins": bool(include_builtins),
-            "max_clusters": int(max_clusters),
-            "min_radius_eps": float(min_radius_eps),
-        },
-        base_dir=base_dir,
-    )
-
-
-def list_archetypes(
-    index_path: str | Path,
-    *,
-    max_clusters: int = 16,
-    min_radius_eps: float = 0.12,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """List Level-0 epsilon-net Archetype cards from a persistent Sound Atlas index."""
-    return _run_audio_json(
-        {
-            "op": "list_archetypes",
-            "index_path": str(index_path),
-            "max_clusters": int(max_clusters),
-            "min_radius_eps": float(min_radius_eps),
-        },
-        base_dir=base_dir,
-    )
-
-
-def search_indexed_atlas(
-    index_path: str | Path,
-    *,
-    cluster_id: str | None = None,
-    max_clusters: int = 16,
-    min_radius_eps: float = 0.12,
-    include_tags: Sequence[str] = (),
-    exclude_tags: Sequence[str] = (),
-    target_fingerprint: dict[str, Any] | None = None,
-    mix_erb_mask: Sequence[float] | None = None,
-    backing_wav: str | Path | None = None,
-    target_wav: str | Path | None = None,
-    masking_weight: float = 0.45,
-    diversity_weight: float = 0.35,
-    top_k: int = 8,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Search a persistent Sound Atlas index (optionally scoped to one Level-0 archetype)."""
-    query: dict[str, Any] = {
-        "include_tags": list(include_tags),
-        "exclude_tags": list(exclude_tags),
-        "masking_weight": float(masking_weight),
-        "diversity_weight": float(diversity_weight),
-        "top_k": int(top_k),
-    }
-    if target_fingerprint is not None:
-        query["target_fingerprint"] = target_fingerprint
-    if mix_erb_mask is not None:
-        query["mix_erb_mask"] = [float(x) for x in mix_erb_mask]
+    """Render a pure-code `SynthPatch` (or recipe) + expressive `Score` (+ optional 3D room) to 48 kHz WAV."""
     payload: dict[str, Any] = {
-        "op": "search_indexed_atlas",
-        "index_path": str(index_path),
-        "max_clusters": int(max_clusters),
-        "min_radius_eps": float(min_radius_eps),
-        "query": query,
+        "op": "render_synth",
+        "seed": int(seed),
+        "score": score.to_spec() if isinstance(score, Score) else dict(score),
+        "tail_sec": float(tail_sec),
+        "out": str(out),
     }
-    if cluster_id is not None:
-        payload["cluster_id"] = cluster_id
+    if recipe is not None:
+        payload["recipe"] = recipe
+    if patch is not None:
+        payload["patch"] = patch.to_spec() if isinstance(patch, SynthPatch) else dict(patch)
+    if spatial is not None:
+        payload["spatial"] = spatial.to_spec() if isinstance(spatial, SpatialRoom) else dict(spatial)
+    return _run_audio_json(payload, base_dir=base_dir)
+
+
+def audition_sheet(
+    candidates: Sequence[AuditionCandidate | dict[str, Any]],
+    out: str | Path,
+    *,
+    backing_wav: str | Path | None = None,
+    score: Score | dict[str, Any] | None = None,
+    slot_duration_sec: float = 1.8,
+    gap_sec: float = 0.15,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Render up to 8 pure-code sound design variations into ONE stereo Audio Contact Sheet WAV."""
+    payload: dict[str, Any] = {
+        "op": "audition_sheet",
+        "candidates": [
+            c.to_spec() if isinstance(c, AuditionCandidate) else dict(c) for c in candidates
+        ],
+        "slot_duration_sec": float(slot_duration_sec),
+        "gap_sec": float(gap_sec),
+        "out": str(out),
+    }
     if backing_wav is not None:
         payload["backing_wav"] = str(backing_wav)
-    if target_wav is not None:
-        payload["target_wav"] = str(target_wav)
+    if score is not None:
+        payload["score"] = score.to_spec() if isinstance(score, Score) else dict(score)
+    return _run_audio_json(payload, base_dir=base_dir)
+
+
+def analyze_wav(
+    wav_path: str | Path,
+    *,
+    backing_wav: str | Path | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extract 24-band ERB perceptual fingerprint, loudness, and optional mix masking overlap from a WAV."""
+    payload: dict[str, Any] = {"op": "analyze_wav", "wav_path": str(wav_path)}
+    if backing_wav is not None:
+        payload["backing_wav"] = str(backing_wav)
     return _run_audio_json(payload, base_dir=base_dir)
 
 
@@ -756,7 +875,7 @@ def render_arrangement(
     stems_out: str | Path | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Render a multi-track DAW arrangement with buses, aux sends, PDC, and optional stem export."""
+    """Render a multi-track pure-code DAW arrangement with buses, aux sends, and optional stem export."""
     payload: dict[str, Any] = {
         "op": "render_arrangement",
         "project": project.to_spec() if isinstance(project, DawProject) else dict(project),
@@ -773,7 +892,7 @@ def export_kerf_project(
     *,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Convert a DAW arrangement into a canonical unified `.kerf` timeline (with tempo, buses, sends, and MIDI/SFX/Foley/Plugin bindings)."""
+    """Compile a DAW arrangement into a canonical unified `.kerf` timeline (`audio.synth`, `audio.analog_fx`, `audio.sfx`)."""
     payload: dict[str, Any] = {
         "op": "export_kerf_project",
         "project": project.to_spec() if isinstance(project, DawProject) else dict(project),

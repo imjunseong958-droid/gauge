@@ -1,17 +1,16 @@
 ---
 name: music-production
-description: Compose, arrange, audition, and mix multi-track music in Kerf using lazy `kpy.music`, external CLAP/VST3 plugins or `.kerfpatch` vaults, Audio Contact Sheets, and procedural SFX risers/impacts.
+description: Compose, design physical/analog timbres in pure code, spatialize in 3D rooms, audition variations, and mix multi-track music in Kerf using lazy `kpy.music`, `kpy.sfx`, and canonical `.kerf` timelines — zero external plugins required.
 ---
 
 # Producing music in Kerf
 
-- Keep the sound boundary sharp:
-  - Synthesize **SFX and transitions** (risers, downlifters, impacts, whooshes, fire, wind) in code via `kpy.sfx` (`kerf audio`, `op: "sfx_render"`).
-  - Use **external plugins (CLAP/VST3), `.kerfpatch` vaults, and local sample libraries** for musical instruments and effects — never reinvent vintage modules or pianos from scratch.
-- Never dump thousands of presets or raw plugin parameters into context. Navigate progressively:
-  1. **Index once**: call `kpy.music.index_atlas(out=".kerf/sound_atlas.json", dirs=[...])` to incrementally fingerprint `.kerfpatch` snapshots, local `.wav` samples, and built-in instruments, returning compact **Level-0 Archetypes** (`archetype_01..16`).
-  2. **Drill down in the orthogonal complement**: pick an archetype (or pass a `target_wav` from a reference stem / `MusicSketchOracle` Audio-as-Query) and call `kpy.music.search_indexed_atlas(..., backing_wav="mix.wav", exclude_tags=[...])` so candidates avoid masking the current mix's 24-band ERB energy.
-  3. **Listen by ear via Audio Contact Sheet**: render Top-8 candidates into ONE 12–16 s stereo WAV via `kpy.music.audio_contact_sheet(candidates, out="audition.wav", backing_wav="mix.wav", clip=part_midi)` and audition all 8 in context in a single turn.
-  4. **Refine or lock in**: if round 1 is close, call `kpy.music.refine_search(..., winner_id=..., rejected_ids=[...])` (cutting-plane preference update) for round 2; once chosen, shape tone with 6 **Stiff Macros** (`extract_stiff_macros`) rather than raw knobs.
-- Understand black-box effects before chaining them: call `kpy.music.probe_fx(plugin_id)` (Farina Exponential Sine Sweep + staircase dynamics) to inspect EQ tilt, $\text{RT}_{60}$, even/odd harmonic character, and compression ratio.
-- Arrange and mix on Kerf's shared flicks timeline via `kpy.music.render_arrangement(project, out="mix.wav", stems_out="stems/")` — combining instrument tracks, sample clips, procedural SFX risers/impacts, aux sends, bus FX, and automatic PDC. Read the returned `lufs_est`, `true_peak_db`, and `mix_fingerprint.erb_spectrum` before adding the next layer.
+- Author **everything in code** on Kerf's unified 48 kHz stereo Rust Sound Physics Engine — no external VST3/CLAP plugins, `.kerfpatch` hunting, or 7-bit MIDI bottlenecks:
+  - **Musical instruments & sound design (`kpy.music`, `audio.synth`)**: start from any open recipe (`vintage_analog_pad`, `moog_ladder_bass`, `ms20_resonant_lead`, `tzfm_wavefold_bell`, `sav_felt_piano`, `sav_electric_tine`, `sav_acoustic_guitar`, `phs_reed_horn`, `phs_bowed_cello`) via `kpy.music.list_recipes()` or construct/mutate `SynthPatch` directly in Python (`AnalogVoice` 4x ZDF Ladder/SVF/Sallen–Key/Diode filters + TZFM + ADAA2 wavefolder; `StiffStringVoice` SAV $O(M)$ stiff strings + Hunt–Crossley hammers + passive bridge; passive reed bore & stick-slip bowed string).
+  - **Expressive continuous scores (`Score`, `ScoreNote`, `GestureCurve`)**: write exact Hz pitches (12-TET, Just Intonation, or microtonal), micro-timing (`micro_ms`), portamento (`glide_ms`), delayed vibrato, sustain pedal, and continuous breath/bow/brightness curves on Kerf's shared flicks `TempoMap`.
+  - **SFX, foley & recorded audio**: layer procedural risers/impacts/whooshes (`kpy.sfx`, `audio.sfx`), 3D physics foley (`audio.foley`), and live recorded vocals/acoustic stems (`DawTrack.audio_clip`).
+- **Closed-loop sound design & ear-first iteration**:
+  1. **Design & compare up to 8 timbre variations in one turn**: pass 2–8 modified `SynthPatch` candidates (dry or in-context over `backing_wav`) to `kpy.music.audition_sheet(candidates, out="audition.wav", backing_wav="mix.wav", score=part)` and listen directly.
+  2. **Spatialize instruments in real 3D room physics**: pass `spatial=kpy.music.SpatialRoom(emitter=..., listener=..., walls=..., room_size=..., room_material=...)` to `kpy.music.render_synth(...)` (or attach `audio.world_mic` in the `.kerf` timeline) to couple musical voices to Kerf's 3D BVH/ARC acoustic transfer operator.
+  3. **Mix & inspect spectral balance**: call `kpy.music.render_arrangement(project, out="mix.wav", stems_out="stems/")` with native `AnalogFx` (tape hysteresis, BBD chorus, FDN hall, ZDF filters, acoustic body), EQ3, compressor, delay, limiter, and aux sends. Read `lufs_est`, `true_peak_db`, and `mix_fingerprint.erb_spectrum` (or `analyze_wav(..., backing_wav=...)` for ERB masking overlap) before adding the next layer.
+  4. **Export to editable `.kerf` timeline**: call `project.export_kerf(out="song.kerf")` so music, 3D scenes, physics simulations, and video cuts live in ONE unified project.

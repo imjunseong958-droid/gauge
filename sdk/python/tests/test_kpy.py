@@ -273,13 +273,18 @@ class KpyEngineIntegrationTests(unittest.TestCase):
                 sends=[("VERB", -6.0, True)],
                 effects=[ak],
             )
-            seq.audio_midi(
+            seq.audio_synth(
                 "m_lead",
                 track="A1",
                 at="0f",
                 dur="48f",
+                recipe="vintage_analog_blade",
                 bpm=128.0,
-                notes={"notes": [{"pitch": 60, "start_beat": 0.0, "dur_beats": 1.0, "vel": 0.8}]},
+                score={
+                    "notes": [
+                        {"pitch_hz": 261.6256, "beat": 0.0, "duration_beats": 1.0, "velocity": 0.8}
+                    ]
+                },
             )
             seq.audio_sfx("s_hit", track="A2", at="0f", dur="24f", kind="impact", material="metal", intensity=0.9)
             seq.audio_foley("f_step", track="A3", at="0f", dur="24f", material="wood", scale=1.2)
@@ -290,7 +295,7 @@ class KpyEngineIntegrationTests(unittest.TestCase):
             self.assertIn("solo=true", doc_text)
             self.assertIn("send VERB level=-6 pre=true", doc_text)
             self.assertIn("fx audio.kernel@1", doc_text)
-            self.assertIn("gen=audio.midi@1", doc_text)
+            self.assertIn("gen=audio.synth@1", doc_text)
             self.assertIn("gen=audio.sfx@1", doc_text)
             self.assertIn("gen=audio.foley@1", doc_text)
 

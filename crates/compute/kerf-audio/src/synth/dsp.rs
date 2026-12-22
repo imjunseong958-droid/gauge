@@ -787,6 +787,51 @@ pub fn fast_tanh(x: f64) -> f64 {
     (num / den).clamp(-1.0, 1.0)
 }
 
+/// Twice the mean of `tanh` over the straight line from the last argument to this one, which is
+/// first-order ADAA and, for a small step, the sum of `tanh` at the two ends.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TanhSecant {
+    from: f64,
+    ln_cosh_from: f64,
+}
+
+impl TanhSecant {
+    #[inline(always)]
+    pub(super) fn from(from: f64) -> Self {
+        Self {
+            from,
+            ln_cosh_from: Self::ln_cosh(from),
+        }
+    }
+
+    /// `ln cosh x`, less the constant `-ln 2` that a difference drops.
+    #[inline(always)]
+    fn ln_cosh(x: f64) -> f64 {
+        let a = x.abs();
+        a + (-2.0 * a).exp().ln_1p()
+    }
+
+    /// The value and its derivative by `to`.
+    #[inline(always)]
+    pub(super) fn twice_mean(self, to: f64) -> (f64, f64) {
+        let d = to - self.from;
+        if d.abs() > 0.5 {
+            let mean = (Self::ln_cosh(to) - self.ln_cosh_from) / d;
+            return (2.0 * mean, 2.0 * (fast_tanh(to) - mean) / d);
+        }
+        // The closed form cancels here; three Gauss points are within 1e-6.
+        const AT: [f64; 3] = [0.112_701_665_379_258_3, 0.5, 0.887_298_334_620_741_7];
+        const TWICE_WEIGHT: [f64; 3] = [5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0];
+        let (mut sum, mut slope) = (0.0, 0.0);
+        for (at, w) in AT.into_iter().zip(TWICE_WEIGHT) {
+            let t = fast_tanh(self.from + at * d);
+            sum += w * t;
+            slope += w * at * (1.0 - t * t);
+        }
+        (sum, slope)
+    }
+}
+
 /// Simple 1-pole pre-warped TPT low-pass/high-pass helper for tone shaping & smoothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OnePoleTpt {

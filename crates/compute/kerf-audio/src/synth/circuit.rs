@@ -16,7 +16,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use super::dsp::{fast_tanh, DcBlocker, OnePoleTpt, OuDrift, Oversampler4x};
+use super::dsp::{fast_tanh, DcBlocker, OnePoleTpt, OuDrift, Oversampler4x, TanhSecant};
 
 /// Selectable nonlinear ZDF analog filter topology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -106,6 +106,8 @@ pub struct AnalogFilter {
     /// Trapezoidal integrator states `s[0..4]` and previous Newton iterate `y[0..4]`.
     s: [f64; 4],
     y: [f64; 4],
+    /// Argument of the input saturator one sub-sample back.
+    v_in: f64,
     dc: DcBlocker,
 }
 
@@ -118,6 +120,7 @@ impl AnalogFilter {
             os: Oversampler4x::new(),
             s: [0.0; 4],
             y: [0.0; 4],
+            v_in: 0.0,
             dc: DcBlocker::new(sample_rate),
         }
     }
@@ -127,6 +130,7 @@ impl AnalogFilter {
         self.os.reset();
         self.s = [0.0; 4];
         self.y = [0.0; 4];
+        self.v_in = 0.0;
         self.dc.reset();
     }
 
@@ -155,12 +159,13 @@ impl AnalogFilter {
         let kind = self.kind;
         let s = &mut self.s;
         let y = &mut self.y;
+        let v = &mut self.v_in;
 
         let out = self.os.process_4x(x * drv, |u| match kind {
-            AnalogFilterKind::Ladder4P => step_transistor_ladder_4p(u, g, res, morph, s, y),
-            AnalogFilterKind::Svf2P => step_nonlinear_svf_2p(u, g, res, morph, s, y),
+            AnalogFilterKind::Ladder4P => step_transistor_ladder_4p(u, g, res, morph, s, y, v),
+            AnalogFilterKind::Svf2P => step_nonlinear_svf_2p(u, g, res, morph, s, y, v),
             AnalogFilterKind::SallenKey2P => step_sallen_key_2p(u, g, res, morph, s, y),
-            AnalogFilterKind::DiodeLadder4P => step_diode_ladder_4p(u, g, res, s, y),
+            AnalogFilterKind::DiodeLadder4P => step_diode_ladder_4p(u, g, res, s, y, v),
         });
         let scaled = out * inv_drv_comp;
         if kind == AnalogFilterKind::SallenKey2P || kind == AnalogFilterKind::DiodeLadder4P {
@@ -198,15 +203,16 @@ impl AnalogFilter {
         let pre_lp = &mut self.pre_lp;
         let s = &mut self.s;
         let y = &mut self.y;
+        let v = &mut self.v_in;
 
         let mut sub = [0.0f64; 4];
         for slot in &mut sub {
             let u = pre_lp.process(src()) * drv;
             let yf = match kind {
-                AnalogFilterKind::Ladder4P => step_transistor_ladder_4p(u, g, res, morph, s, y),
-                AnalogFilterKind::Svf2P => step_nonlinear_svf_2p(u, g, res, morph, s, y),
+                AnalogFilterKind::Ladder4P => step_transistor_ladder_4p(u, g, res, morph, s, y, v),
+                AnalogFilterKind::Svf2P => step_nonlinear_svf_2p(u, g, res, morph, s, y, v),
                 AnalogFilterKind::SallenKey2P => step_sallen_key_2p(u, g, res, morph, s, y),
-                AnalogFilterKind::DiodeLadder4P => step_diode_ladder_4p(u, g, res, s, y),
+                AnalogFilterKind::DiodeLadder4P => step_diode_ladder_4p(u, g, res, s, y, v),
             };
             *slot = post(yf * inv_drv_comp);
         }
@@ -222,6 +228,11 @@ impl AnalogFilter {
 /// Exact implicit trapezoidal solve of the 4-stage Moog transistor ladder ODE using $O(4)$
 /// lower-bidiagonal elimination + Sherman–Morrison rank-1 feedback (guaranteed non-singular
 /// denominator $1 + g k t_0' q_4 \ge 1$).
+///
+/// The input saturator is integrated over the step, not averaged from its two ends: a hard-driven
+/// edge crosses it within one sub-sample and its corners would fold back (-45 dB at drive 8 for a
+/// 3.9 kHz saw, against -70 dB). While the edge is small the two are the same, so tuning holds.
+/// `s[0]` therefore holds the first stage's own current alone.
 #[inline(always)]
 fn step_transistor_ladder_4p(
     u: f64,
@@ -230,6 +241,7 @@ fn step_transistor_ladder_4p(
     bass_comp: f64,
     s: &mut [f64; 4],
     y: &mut [f64; 4],
+    v_in: &mut f64,
 ) -> f64 {
     // Classic Moog self-oscillation threshold is k = 4.0; allow up to 4.25 for lush self-osc.
     let k = (res * 4.18).clamp(0.0, 4.35);
@@ -239,14 +251,14 @@ fn step_transistor_ladder_4p(
     let (mut y0, mut y1, mut y2, mut y3) = (y[0], y[1], y[2], y[3]);
     let (s0, s1, s2, s3) = (s[0], s[1], s[2], s[3]);
 
+    let edge = TanhSecant::from(*v_in);
     for _ in 0..3 {
-        let t_in = fast_tanh(u_in - k * y3);
+        let (t_in, dt_in) = edge.twice_mean(u_in - k * y3);
         let t0 = fast_tanh(y0);
         let t1 = fast_tanh(y1);
         let t2 = fast_tanh(y2);
         let t3 = fast_tanh(y3);
 
-        let dt_in = 1.0 - t_in * t_in;
         let dt0 = 1.0 - t0 * t0;
         let dt1 = 1.0 - t1 * t1;
         let dt2 = 1.0 - t2 * t2;
@@ -295,7 +307,8 @@ fn step_transistor_ladder_4p(
         }
     }
 
-    s[0] = 2.0 * y0 - s0;
+    *v_in = u_in - k * y3;
+    s[0] = y0 - g * fast_tanh(y0);
     s[1] = 2.0 * y1 - s1;
     s[2] = 2.0 * y2 - s2;
     s[3] = 2.0 * y3 - s3;
@@ -313,16 +326,19 @@ fn step_nonlinear_svf_2p(
     morph: f64,
     s: &mut [f64; 4],
     y: &mut [f64; 4],
+    v_in: &mut f64,
 ) -> f64 {
     let two_r = (2.0 * (1.0 - res.min(0.992))).max(0.016);
     let (s_bp, s_lp) = (s[0], s[1]);
     let mut bp = y[0];
     let mut lp = y[1];
 
-    let u_sat = fast_tanh(u);
+    // Integrated over the step, as in the ladder; `s[0]` holds no input current.
+    let (u_twice, _) = TanhSecant::from(*v_in).twice_mean(u);
+    *v_in = u;
     for _ in 0..3 {
         let damp_nl = two_r * bp + 0.16 * bp * bp * bp;
-        let hp = u_sat - damp_nl - lp;
+        let hp = u_twice - damp_nl - lp;
         let f0 = bp - s_bp - g * hp;
         let f1 = lp - s_lp - g * bp;
 
@@ -339,8 +355,9 @@ fn step_nonlinear_svf_2p(
             break;
         }
     }
-    let hp = u_sat - (two_r * bp + 0.16 * bp * bp * bp) - lp;
-    s[0] = 2.0 * bp - s_bp;
+    let own = -(two_r * bp + 0.16 * bp * bp * bp) - lp;
+    let hp = 0.5 * u_twice + own;
+    s[0] = bp + g * own;
     s[1] = 2.0 * lp - s_lp;
     y[0] = bp;
     y[1] = lp;
@@ -411,15 +428,23 @@ fn step_sallen_key_2p(
 
 /// 4-pole TB-303 / EMS-style diode ladder (coupled inter-stage diode feedback + asymmetric squelch).
 #[inline(always)]
-fn step_diode_ladder_4p(u: f64, g: f64, res: f64, s: &mut [f64; 4], y: &mut [f64; 4]) -> f64 {
+fn step_diode_ladder_4p(
+    u: f64,
+    g: f64,
+    res: f64,
+    s: &mut [f64; 4],
+    y: &mut [f64; 4],
+    v_in: &mut f64,
+) -> f64 {
     let k = (res * 16.5).clamp(0.0, 17.8);
     let (s0, s1, s2, s3) = (s[0], s[1], s[2], s[3]);
     let (mut y0, mut y1, mut y2, mut y3) = (y[0], y[1], y[2], y[3]);
 
     let g_half = 0.5 * g;
     let u_asym = u + 0.08 * u * u / (1.0 + u.abs());
+    let edge = TanhSecant::from(*v_in);
     for _ in 0..4 {
-        let tin = fast_tanh(u_asym - k * y3);
+        let (tin, dtin) = edge.twice_mean(u_asym - k * y3);
         let t0 = fast_tanh(y0);
         let t01 = fast_tanh(y0 - y1);
         let t12 = fast_tanh(y1 - y2);
@@ -442,14 +467,15 @@ fn step_diode_ladder_4p(u: f64, g: f64, res: f64, s: &mut [f64; 4], y: &mut [f64
         y2 += 0.85 * dy2;
         let dy1 = -f1 / d1;
         y1 += 0.85 * dy1;
-        let dy0 = -(f0 + g * k * (1.0 - tin * tin) * 0.85 * dy3) / d0;
+        let dy0 = -(f0 + g * k * dtin * 0.85 * dy3) / d0;
         y0 += 0.85 * dy0;
         if dy0 * dy0 + dy1 * dy1 + dy2 * dy2 + dy3 * dy3 < 1e-14 {
             break;
         }
     }
 
-    s[0] = 2.0 * y0 - s0;
+    *v_in = u_asym - k * y3;
+    s[0] = y0 - g * (0.5 * fast_tanh(y0 - y1) + fast_tanh(y0));
     s[1] = 2.0 * y1 - s1;
     s[2] = 2.0 * y2 - s2;
     s[3] = 2.0 * y3 - s3;

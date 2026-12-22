@@ -360,7 +360,7 @@ pub(crate) fn extract_edge_features_17(level: &AmgLevel, lvl_frac: f32) -> Vec<f
     out
 }
 
-/// Evaluate GEODE 0003 4-channel EdgeMLP (`17 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
+/// Evaluate GEODE 0004 4-channel EdgeMLP (`17 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
 pub(crate) fn eval_edge_mlp_cpu(
     w: &GeodeWeights,
     feats: &[f32],

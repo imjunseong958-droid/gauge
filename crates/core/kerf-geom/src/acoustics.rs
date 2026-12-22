@@ -18,7 +18,8 @@
 
 mod cascade;
 pub use cascade::{
-    solve_acoustic_radiance_cascade, AcousticCascadeResponse, AcousticRadianceCascadeConfig,
+    solve_acoustic_radiance_cascade, solve_acoustic_transfer_with_cascade, AcousticCascadeResponse,
+    AcousticRadianceCascadeConfig,
 };
 
 use serde::{Deserialize, Serialize};

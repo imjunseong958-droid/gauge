@@ -137,6 +137,43 @@ pub(crate) fn build_level0_6dof_gauge_maps(
     (j_src, j_dst)
 }
 
+/// Level-0 3×3 restriction maps of a graph with a scalar field tied to a displacement (FSI,
+/// vibro-acoustics): the pressure in lane 0 meets the displacement along the edge's normal.
+/// `None` where no edge ties the two, and every map is the identity.
+pub(crate) fn build_level0_3dof_flux_maps(
+    edges: &[InternalEdge],
+    fiber_kind: &[u8],
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let scalar = |node: u32| fiber_kind[node as usize] == GEODE_FIBER_SCALAR_FIELD;
+    if !edges.iter().any(|e| scalar(e.src) != scalar(e.dst)) {
+        return None;
+    }
+    let mut j_src = vec![[0.0f32; 9]; edges.len()];
+    let mut j_dst = vec![[0.0f32; 9]; edges.len()];
+    for ((e, js), jd) in edges.iter().zip(&mut j_src).zip(&mut j_dst) {
+        let n = e.edge_dir;
+        match (scalar(e.src), scalar(e.dst)) {
+            (true, true) => {
+                js[0] = 1.0;
+                jd[0] = 1.0;
+            }
+            (true, false) => {
+                js[0] = 1.0;
+                jd[..3].copy_from_slice(&n);
+            }
+            (false, true) => {
+                js[..3].copy_from_slice(&n.map(|x| -x));
+                jd[0] = 1.0;
+            }
+            (false, false) => {
+                *js = mat3_eye();
+                *jd = mat3_eye();
+            }
+        }
+    }
+    Some((j_src.into_flattened(), j_dst.into_flattened()))
+}
+
 /// Track 7A: Normalize both split `(RigidLinear, RigidAngular)` pairs and native `dof_dim == 6`
 /// `Rigid6Dof` stalks into dimensionless Steiner-congruent $SE(3)$ gauge space
 /// ($E = \operatorname{diag}(I_3, r_{\text{gyr}}^{-1} I_3)$) with exact Level-0 `(J_src, J_dst)`.

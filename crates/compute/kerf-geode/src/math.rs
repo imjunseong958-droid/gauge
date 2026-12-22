@@ -69,19 +69,14 @@ pub(crate) fn mat_d_mul_vec6(m: &[f32], d: usize, v: [f32; 6]) -> [f32; 6] {
 
 #[inline]
 pub(crate) fn is_diag_f32(a: &[f32], d: usize) -> bool {
-    let mut max_d = 0.0f32;
-    for i in 0..d {
-        max_d = max_d.max(a[i * d + i].abs());
-    }
-    let tol = 1e-6 * max_d.max(1e-30);
-    for r in 0..d {
-        for c in (r + 1)..d {
-            if a[r * d + c].abs() > tol || a[c * d + r].abs() > tol {
-                return false;
-            }
-        }
-    }
-    true
+    // Each coupling against the two axes it couples: against the stiffest axis alone, one that
+    // outweighs a soft axis 1e6 times below would pass for none.
+    (0..d).all(|r| {
+        (r + 1..d).all(|c| {
+            let tol = 1e-6 * a[r * d + r].abs().sqrt() * a[c * d + c].abs().sqrt();
+            a[r * d + c].abs() <= tol && a[c * d + r].abs() <= tol
+        })
+    })
 }
 
 #[inline]
@@ -574,11 +569,14 @@ pub(crate) fn cholesky_solve_f64_in_place(l: &[f64], x: &mut [f64], n: usize) {
 /// Eigensolver-free $O(d)$-invariant Schatten-64 upper bound on $\|B\|_2$ (matches `geode/math_utils.py`).
 pub(crate) fn sym_psd_spectral_radius_bound_d(b: &[f32], d: usize) -> f32 {
     if is_diag_f32(b, d) {
-        let mut max_d = 0.0f32;
-        for k in 0..d {
-            max_d = max_d.max(b[k * d + k].abs());
+        // The same bound, not the largest entry alone: a block and the block turned must agree.
+        let entry = |k: usize| f64::from(b[k * d + k].abs());
+        let max_d = (0..d).map(entry).fold(0.0f64, f64::max);
+        if max_d == 0.0 {
+            return 0.0;
         }
-        return max_d * (1.0 + 1e-5);
+        let sum: f64 = (0..d).map(|k| (entry(k) / max_d).powi(64)).sum();
+        return (max_d * sum.powf(1.0 / 64.0) * (1.0 + 1e-5)) as f32;
     }
     let mut bs = [0.0f64; 36];
     let mut max_abs = 0.0f64;
@@ -852,4 +850,31 @@ pub(crate) fn compute_mass_and_phi(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_block_and_the_block_turned_have_one_spectral_bound() {
+        // The same two stiffnesses, along the axes and turned by 45 degrees.
+        let straight = [3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 2.9];
+        let turned = [2.95, 0.0, 0.05, 0.0, 3.0, 0.0, 0.05, 0.0, 2.95];
+        let a = sym_psd_spectral_radius_bound_d(&straight, 3);
+        let b = sym_psd_spectral_radius_bound_d(&turned, 3);
+        assert!((a / b - 1.0).abs() < 1e-5, "{a} and {b}");
+        assert!(a > 3.0 && a < 3.0 * 3.0f32.powf(1.0 / 64.0) * 1.001);
+    }
+
+    #[test]
+    fn a_coupling_is_weighed_against_the_axes_it_couples() {
+        // 8 is nothing beside 3e7 and twice the axis it reaches.
+        let sheared = [3.0e7, 0.0, 8.0, 0.0, 3.0e7, 0.0, 8.0, 0.0, 4.0];
+        assert!(!is_diag_f32(&sheared, 3));
+        assert!(is_diag_f32(
+            &[3.0e7, 1.0, 0.0, 1.0, 3.0e7, 0.0, 0.0, 0.0, 4.0],
+            3
+        ));
+    }
 }

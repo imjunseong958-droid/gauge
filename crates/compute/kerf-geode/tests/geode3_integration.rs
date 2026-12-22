@@ -121,8 +121,8 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
         cfg.use_coarsest_direct_solve
     );
 
-    // Single-revision policy must reject prior (`0001`, `0002`) and future (`0004`) 4-digit revisions cleanly.
-    for other_ver in ["0001", "0002", "0004"] {
+    // Single-revision policy must reject prior (`0001` to `0003`) and future (`0005`) 4-digit revisions cleanly.
+    for other_ver in ["0001", "0002", "0003", "0005"] {
         let other_cap = ModelCapsule::builder("geode.other", other_ver, GEODE_MODEL_FAMILY)
             .with_config(&cfg)
             .add_tensor_f32(
@@ -1988,13 +1988,13 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
 
 #[test]
 fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
-    assert_eq!(GEODE_MODEL_VERSION, "0003");
+    assert_eq!(GEODE_MODEL_VERSION, "0004");
     assert!((GEODE_RG_GAIN_DELTA_MAX - 0.25).abs() < 1e-6);
     assert!((GEODE_SCALE_DELTA_MAX - 0.35).abs() < 1e-6);
     assert!((GEODE_COARSEST_REG_FLOOR - 1e-7).abs() < 1e-12);
     assert!((GEODE_COARSEST_REG_SPAN - 1e-5).abs() < 1e-10);
 
-    // Clone a GEODE 0003 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
+    // Clone a GEODE 0004 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
     // to extreme +/-100 saturation; operator must stay finite, bounded, and strictly SPD.
     let cfg = GeodeConfig::nano();
     let base = build_geode_capsule("geode.t15.base", cfg, false, 15).expect("base capsule");
@@ -2084,7 +2084,7 @@ fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
 #[test]
 fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
     use kerf_sim::accel::SubgridClosureState;
-    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0003 Nano runtime");
+    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0004 Nano runtime");
     let n = 16usize;
     let mut edges = Vec::new();
     for i in 0..(n - 1) {
@@ -2120,7 +2120,7 @@ fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
     };
     let g_zero = vec![[0.0f32; 3]; n];
     let op = rt.build_operator_from_graph(&graph, &g_zero, None);
-    assert_spd_operator(&op, n * 3, "embedded GEODE 0003 Nano");
+    assert_spd_operator(&op, n * 3, "embedded GEODE 0004 Nano");
 
     // Verify Track 10/19 Metriplectic SGS momentum conservation, energy passivity, and clumping_beta.
     let mut u_bricks: Vec<[f32; 3]> = (0..n)
@@ -2186,7 +2186,7 @@ fn track21_grade0_1dof_fast_path_and_unstructured_sss_above_4096() {
     };
 
     let rt: Arc<dyn PhysicsAccelerator> =
-        Arc::new(GeodeRuntime::embedded_nano().expect("GEODE 0003 Nano"));
+        Arc::new(GeodeRuntime::embedded_nano().expect("GEODE 0004 Nano"));
 
     // 1. Exact agreement between native 1-DOF and 3-DOF lane-0 calls on RadiativeAniso & AcousticFlux
     for kind in [
@@ -2374,4 +2374,213 @@ fn stage1_relative_norm_trust_guard_bounds_downhill_momentum() {
         eta * spd_norm
     );
     assert!(g_dot_dq < 0.0, "step must stay strictly descending");
+}
+
+/// A runtime whose every weight is far from its start, where an operator the engine builds
+/// differently from the trained one shows.
+fn parity_capsule() -> ModelCapsule {
+    let cfg = GeodeConfig::nano();
+    let base = build_geode_capsule("geode.parity", cfg, false, 4242).expect("base capsule");
+    let mut moved = ModelCapsule::builder("geode.parity", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY)
+        .with_config(&cfg);
+    for (t, spec) in base.manifest.tensors.iter().enumerate() {
+        let mut vals = base.tensor_f32(&spec.name).expect("read f32");
+        for (i, v) in vals.iter_mut().enumerate() {
+            *v += 0.25 * ((i * 37 + t * 101) % 64) as f32 / 32.0 - 0.25;
+        }
+        moved = moved.add_tensor_f32(&spec.name, spec.shape.clone(), &vals);
+    }
+    moved.build().expect("capsule")
+}
+
+/// A two-material elastic block, one material a thousand times the other, on a sheet of
+/// pressure cells tied to it along slanted normals.
+fn parity_graph() -> PhysicsGraph {
+    const N: [usize; 3] = [5, 4, 3];
+    let solid = N[0] * N[1] * N[2];
+    let nodes = solid + N[0] * N[1];
+    let at = |i: usize, j: usize, k: usize| i + N[0] * (j + N[1] * k);
+    let mut d_phys = vec![diag3(400.0); nodes];
+    let mut stiff = vec![0.0f32; nodes];
+    let mut edges = Vec::new();
+    let mut tie = |a: usize, b: usize, k: f32, dir: [f32; 3], kind: PhysicsCouplingKind| {
+        let iso = match kind {
+            PhysicsCouplingKind::Elastic => 0.25,
+            PhysicsCouplingKind::FsiCouple => 0.5,
+            _ => 1.0,
+        };
+        for (node, scalar) in [(a, a >= solid), (b, b >= solid)] {
+            for r in 0..3 {
+                for c in 0..3 {
+                    let eye = f32::from(r == c);
+                    let part = match (scalar, kind) {
+                        (true, _) => k * f32::from(r == 0 && c == 0),
+                        (_, PhysicsCouplingKind::FsiCouple) => k * dir[r] * dir[c],
+                        _ => k * (iso * eye + (1.0 - iso) * dir[r] * dir[c]),
+                    };
+                    d_phys[node][r * 3 + c] += part;
+                    stiff[node] += eye * part;
+                }
+            }
+        }
+        edges.push(PhysicsEdge::new(
+            [a as u32, b as u32],
+            k,
+            0.1,
+            dir,
+            0.0,
+            kind,
+            iso,
+        ));
+    };
+    for k in 0..N[2] {
+        for j in 0..N[1] {
+            for i in 0..N[0] {
+                let hard = |i: usize| if i < 2 { 1.0e3f32 } else { 1.0e6 };
+                for (a, next) in [(i + 1, j, k), (i, j + 1, k), (i, j, k + 1)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if next.0 < N[0] && next.1 < N[1] && next.2 < N[2] {
+                        let mut dir = [0.0f32; 3];
+                        dir[a] = 1.0;
+                        let (ka, kb) = (hard(i), hard(next.0));
+                        let series = 2.0 * ka * kb / (ka + kb);
+                        tie(
+                            at(i, j, k),
+                            at(next.0, next.1, next.2),
+                            series,
+                            dir,
+                            PhysicsCouplingKind::Elastic,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for j in 0..N[1] {
+        for i in 0..N[0] {
+            let cell = solid + i + N[0] * j;
+            if i + 1 < N[0] {
+                tie(
+                    cell,
+                    cell + 1,
+                    300.0,
+                    [0.0; 3],
+                    PhysicsCouplingKind::ScalarFlux,
+                );
+            }
+            if j + 1 < N[1] {
+                tie(
+                    cell,
+                    cell + N[0],
+                    300.0,
+                    [0.0; 3],
+                    PhysicsCouplingKind::ScalarFlux,
+                );
+            }
+            tie(
+                at(i, j, 0),
+                cell,
+                900.0,
+                [0.48, -0.6, 0.64],
+                PhysicsCouplingKind::FsiCouple,
+            );
+        }
+    }
+    let scalar_mass = [400.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let d_mass = (0..nodes)
+        .map(|v| if v < solid { diag3(400.0) } else { scalar_mass })
+        .collect();
+    let stiff_ratio = (0..nodes)
+        .map(|v| stiff[v] / (stiff[v] + if v < solid { 1200.0 } else { 400.0 }))
+        .collect();
+    let node_pos = (0..nodes)
+        .map(|v| {
+            let cell =
+                |v: usize, z: f32| [(v % N[0]) as f32 * 0.1, (v / N[0] % N[1]) as f32 * 0.1, z];
+            if v < solid {
+                cell(v, (v / (N[0] * N[1])) as f32 * 0.1)
+            } else {
+                cell(v - solid, -0.1)
+            }
+        })
+        .collect();
+    PhysicsGraph {
+        num_nodes: nodes,
+        node_kind: (0..nodes)
+            .map(|v| {
+                if v < solid {
+                    PhysicsNodeKind::Deformable
+                } else {
+                    PhysicsNodeKind::ScalarField
+                }
+            })
+            .collect(),
+        free_mask: (0..nodes).map(|v| v % 20 != 19 || v >= solid).collect(),
+        d_phys,
+        d_phys6: None,
+        d_mass: Some(d_mass),
+        d_ext: None,
+        stiff_ratio,
+        edges,
+        rigid_pairs: None,
+        d_rigid6: None,
+        node_pos: Some(node_pos),
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    }
+}
+
+/// `P(r)` of [`parity_graph`] under [`parity_capsule`] for a fixed `r`.
+fn parity_answer() -> Vec<f64> {
+    let graph = parity_graph();
+    let runtime = GeodeRuntime::from_capsule(Arc::new(parity_capsule())).expect("runtime");
+    let r = parity_load(&graph);
+    let op = runtime.build_operator_from_graph(&graph, &vec![[0.0f32; 3]; graph.num_nodes], None);
+    let mut z = vec![0.0f64; r.len()];
+    op.apply_spd(&r, &mut z).expect("apply");
+    z
+}
+
+fn parity_load(graph: &PhysicsGraph) -> Vec<f64> {
+    (0..graph.num_nodes * 3)
+        .map(|i| {
+            let held = !graph.free_mask[i / 3]
+                || (i % 3 > 0 && graph.node_kind[i / 3] == PhysicsNodeKind::ScalarField);
+            if held {
+                0.0
+            } else {
+                ((i * 29 % 17) as f64 - 8.0) / 8.0
+            }
+        })
+        .collect()
+}
+
+/// The answers are GEODE's own (`geode/model.py`, grouped as on the GPU it is trained on):
+/// a model means what it was trained to only where the engine builds the same operator.
+#[test]
+fn the_operator_is_the_one_the_model_is_trained_as() {
+    let z = parity_answer();
+    let norm = z.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let trained = 2.289_241_965e-3;
+    assert!((norm / trained - 1.0).abs() < 1e-5, "norm {norm:e}");
+    for (i, want) in [
+        (0, -4.890_658_3e-4),
+        (20, -2.994_178_2e-4),
+        (41, 1.236_122_8e-6),
+        (64, -2.836_584_5e-4),
+        (100, -2.284_423_3e-7),
+        (133, 6.683_115_4e-7),
+        (170, -3.795_338_3e-4),
+        (180, -3.561_847_3e-4),
+        (201, 2.962_758_6e-4),
+        (237, -2.406_140_1e-4),
+    ] {
+        assert!(
+            (z[i] - want).abs() < 1e-5 * trained,
+            "{i}: {:e} for {want:e}",
+            z[i]
+        );
+    }
 }

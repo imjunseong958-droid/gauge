@@ -1,4 +1,4 @@
-//! Optional GPU WGSL runtime for GEODE 0003 (`feature = "gpu"`), running directly on `kerf-gpu`'s
+//! Optional GPU WGSL runtime for GEODE 0004 (`feature = "gpu"`), running directly on `kerf-gpu`'s
 //! generic device, `DeviceSlabCache`, and checked compute submission primitives.
 //!
 //! Compiles the code-generated `generated/geode_mlp.wgsl` (8 kernels, strictly $\le 5$ storage
@@ -18,7 +18,7 @@ use kerf_gpu::{CachedDeviceSlab, Gpu};
 use kerf_kmdl::ModelCapsule;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// Minimum node/edge count at which GEODE 0003 offloads Level-0 MLPs to GPU VRAM; smaller systems
+/// Minimum node/edge count at which GEODE 0004 offloads Level-0 MLPs to GPU VRAM; smaller systems
 /// run deterministically on CPU to avoid command-buffer + readback overhead.
 pub const GEODE_GPU_MIN_NODES: usize = 384;
 
@@ -412,7 +412,7 @@ impl GeodeGpuRunner {
             )),
         };
 
-        let sub = gpu.submit_checked("GEODE 0003 Level-0 SPD MLPs", |device, queue| {
+        let sub = gpu.submit_checked("GEODE 0004 Level-0 SPD MLPs", |device, queue| {
             queue.write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
             queue.write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(&packed_in));
             let bg = scratch.bind_group_for(device, &pipes.layout, &up.slab, &up.offsets_buf)?;
@@ -532,7 +532,7 @@ impl GeodeGpuRunner {
                 out_bytes,
             )),
         };
-        let sub = gpu.submit_checked("GEODE 0003 Stage-1 Momentum/GRU MLP", |device, queue| {
+        let sub = gpu.submit_checked("GEODE 0004 Stage-1 Momentum/GRU MLP", |device, queue| {
             queue.write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
             queue.write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(mom_inputs));
             let bg = scratch.bind_group_for(device, &pipes.layout, &up.slab, &up.offsets_buf)?;
@@ -587,7 +587,7 @@ impl GeodeGpuRunner {
             }
             None => guard.insert(GeodeScratch::new(gpu.device(), in_bytes, 64, out_bytes)),
         };
-        let sub = gpu.submit_checked("GEODE 0003 Metriplectic SGS MLP", |device, queue| {
+        let sub = gpu.submit_checked("GEODE 0004 Metriplectic SGS MLP", |device, queue| {
             queue.write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
             queue.write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(feats));
             let bg = scratch.bind_group_for(device, &pipes.layout, &up.slab, &up.offsets_buf)?;

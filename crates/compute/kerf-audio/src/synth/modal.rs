@@ -5,8 +5,9 @@
 //!   Kirchhoff–Carrier tension-modulation pitch glide solved in exact $O(M)$ via Scalar Auxiliary
 //!   Variable (SAV) + Sherman–Morrison rank-1 update (Ducceschi & Bilbao 2021–2026; DAFx26 Paper 40),
 //!   Hunt–Crossley nonlinear felt/wood/metal hammer contact, and sympathetic bridge port.
-//! - [`SavPlate`]: Nonlinear von Kármán / arbitrary-mode 2D plate, membrane, bell, or Rhodes tine
-//!   resonator (also directly accepts `Vec<ModalMode>` from Kerf 3D `SurfaceModalBasis`).
+//! - [`SavPlate`]: Arbitrary-mode plate, membrane, bell, or Rhodes tine resonator with Berger
+//!   (mean-tension) stiffening. It glides in pitch but passes no energy to a mode at rest, so it
+//!   has no cymbal shimmer: that takes the full von Kármán coupling.
 //! - [`BodyResonator`]: Passive parallel 2nd-order modal radiation filter bank modeling acoustic
 //!   spruce piano soundboards, classical guitar Helmholtz/top-plate bodies, violin/cello wood
 //!   cavities, and warm magnetic pickup / studio transducer coloration.
@@ -394,7 +395,8 @@ impl SavStiffString {
                 break;
             }
             let w_m = TAU * f_m;
-            // Exact bilinear frequency pre-warping so every partial lands on exact f_m Hz!
+            // Exact for the stiffness read as (q+ + 2q + q-)/4, as `step` reads it. Read as
+            // (q+ + q-)/2 the same warp leaves every partial flat, C8 by 63 cents.
             let w_pre = (2.0 / k) * (0.5 * k * w_m).tan();
             let w_pre_sq = w_pre * w_pre;
             omega_sq.push(w_pre_sq);
@@ -465,7 +467,7 @@ impl SavStiffString {
         let inv_k = 1.0 / self.k;
         for i in 0..self.m {
             let sig = self.sigma_open[i] * self.damper_factor;
-            let d = inv_k2 + sig * inv_k + 0.5 * self.omega_sq[i];
+            let d = inv_k2 + sig * inv_k + 0.25 * self.omega_sq[i];
             self.d_inv[i] = 1.0 / d;
         }
     }
@@ -501,9 +503,8 @@ impl SavStiffString {
         for i in 0..self.m {
             let v = (self.q_curr[i] - self.q_prev[i]) * inv_k;
             e += 0.5 * v * v;
-            e += 0.25
-                * self.omega_sq[i]
-                * (self.q_curr[i] * self.q_curr[i] + self.q_prev[i] * self.q_prev[i]);
+            let mid = 0.5 * (self.q_curr[i] + self.q_prev[i]);
+            e += 0.5 * self.omega_sq[i] * mid * mid;
         }
         e
     }
@@ -589,7 +590,7 @@ impl SavStiffString {
             self.g_vec[i] = g_i;
             let f_ext = f_hammer * self.phi_strike[i] + bridge_in * self.phi_read[i];
             let rhs = 2.0 * inv_k2 * (self.q_curr[i] - self.q_prev[i])
-                - self.omega_sq[i] * self.q_prev[i]
+                - 0.5 * self.omega_sq[i] * (self.q_curr[i] + self.q_prev[i])
                 - g_i * self.psi
                 + f_ext;
             let d = self.d_inv[i];
@@ -763,7 +764,7 @@ impl SavPlate {
     const SAV_EPS: f64 = 1e-8;
 
     /// Build from explicit `ModalMode`s (e.g. extracted from a 3D `kpy.Geo` mesh) with optional
-    /// von Kármán geometric nonlinearity `nonlinearity >= 0`.
+    /// Berger (mean-tension) stiffening `nonlinearity >= 0`.
     pub fn from_modes(
         modes: &[ModalMode],
         pitch_scale: f64,
@@ -789,7 +790,7 @@ impl SavPlate {
             let w2 = w_pre * w_pre;
             let sig = mode.decay_rate.max(0.05);
             omega_sq.push(w2);
-            d_inv.push(1.0 / (inv_k2 + sig * inv_k + 0.5 * w2));
+            d_inv.push(1.0 / (inv_k2 + sig * inv_k + 0.25 * w2));
             beta.push(0.015 * ((idx + 1) as f64).powf(1.3));
             gains.push(mode.gain);
         }
@@ -797,7 +798,7 @@ impl SavPlate {
         if omega_sq.is_empty() {
             let w2 = (TAU * 440.0).powi(2);
             omega_sq.push(w2);
-            d_inv.push(1.0 / (inv_k2 + 2.0 * inv_k + 0.5 * w2));
+            d_inv.push(1.0 / (inv_k2 + 2.0 * inv_k + 0.25 * w2));
             beta.push(0.015);
             gains.push(1.0);
         }
@@ -847,7 +848,7 @@ impl SavPlate {
             let g_i = scale_g * self.beta[i] * self.q_curr[i];
             self.g_vec[i] = g_i;
             let rhs = 2.0 * inv_k2 * (self.q_curr[i] - self.q_prev[i])
-                - self.omega_sq[i] * self.q_prev[i]
+                - 0.5 * self.omega_sq[i] * (self.q_curr[i] + self.q_prev[i])
                 - g_i * self.psi;
             g_dot_u += g_i * rhs * self.d_inv[i];
             g_dot_w += g_i * g_i * self.d_inv[i];
@@ -858,7 +859,7 @@ impl SavPlate {
         for i in 0..self.m {
             let g_i = self.g_vec[i];
             let rhs = 2.0 * inv_k2 * (self.q_curr[i] - self.q_prev[i])
-                - self.omega_sq[i] * self.q_prev[i]
+                - 0.5 * self.omega_sq[i] * (self.q_curr[i] + self.q_prev[i])
                 - g_i * self.psi;
             let dq = (rhs - alpha * g_i) * self.d_inv[i];
             let q_next = self.q_prev[i] + dq;

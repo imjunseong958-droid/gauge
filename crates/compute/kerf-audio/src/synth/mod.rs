@@ -12,7 +12,7 @@
 //!    3-phase Juno/Solina BBD chorus, and passive 8-channel Householder FDN concert hall.
 //! 3. **Unconditionally Passive SAV `O(N)` Physical Resonators** ([`modal`]): Kirchhoff–Carrier
 //!    nonlinear stiff strings, Hunt–Crossley felt/wood/metal hammers, unison choirs, sympathetic
-//!    bridge coupling, von Kármán / 3D-mesh `SavPlate`, and acoustic wooden body radiation filters.
+//!    bridge coupling, mean-tension `SavPlate`, and acoustic wooden body radiation filters.
 //! 4. **Continuous-Excitation Acoustic Voices** ([`continuous`]): Port-Hamiltonian single-reed
 //!    woodwind/horn bore and Friedlander stick-slip bowed string driven by smooth gesture curves.
 //! 5. **Analog Aliveness & Expressive `Score`** ([`poly`]): Gillespie OU thermal drift, seeded
@@ -561,6 +561,29 @@ mod tests {
     }
 
     #[test]
+    fn gate1_a_hard_driven_filter_does_not_fold_its_edges_back() {
+        let sr = f64::from(RATE);
+        let f0 = 3_913.0;
+        for (kind, limit) in [
+            (AnalogFilterKind::Ladder4P, -65.0),
+            (AnalogFilterKind::Svf2P, -65.0),
+            (AnalogFilterKind::SallenKey2P, -80.0),
+            (AnalogFilterKind::DiodeLadder4P, -58.0),
+        ] {
+            let mut osc = PolyBlepOsc::new(0.0);
+            let mut filt = AnalogFilter::new(kind, sr);
+            let y: Vec<f64> = (0..20_000)
+                .map(|_| {
+                    let saw = || osc.step(OscWaveform::Saw, f0, 0.25 / sr, 0.5, 0.0).0;
+                    filt.process_4x_chain(saw, |u| u, 8_000.0, 0.5, 8.0, 0.0)
+                })
+                .collect();
+            let floor = measure_saw_alias_floor_db(&y, f0, sr);
+            assert!(floor < limit, "{kind:?} folds back at {floor:.1} dB");
+        }
+    }
+
+    #[test]
     fn gate2_sav_exact_discrete_energy_conservation_and_filter_stability() {
         let sr = f64::from(RATE);
         // 1) SAV exact discrete energy conservation to machine precision (< 1e-10 relative error).
@@ -601,6 +624,45 @@ mod tests {
                     "Filter {kind:?} destabilized at sample {i}: y={y}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gate2_strings_and_plates_sound_at_their_pitch() {
+        // Undamped and unforced, one mode obeys q+ + q- = 2 cos(w k) q: the frequency is read
+        // from the samples exactly.
+        let sr = f64::from(RATE);
+        let cents_off = |y: &[f64], want: f64| {
+            let (mut num, mut den) = (0.0, 0.0);
+            for w in y.windows(3) {
+                num += (w[0] + w[2]) * w[1];
+                den += 2.0 * w[1] * w[1];
+            }
+            let got = (num / den).acos() * sr / std::f64::consts::TAU;
+            1200.0 * (got / want).log2()
+        };
+        let mut cfg = StiffStringConfig::grand_piano();
+        cfg.tension_nonlinearity = 0.0;
+        cfg.pickup_drive = 0.0;
+        cfg.mechanical_noise = 0.0;
+        for f0 in [27.5, 440.0, 2_093.0, 4_186.01] {
+            let mut string = SavStiffString::new(f0, &cfg, sr, 1);
+            string.init_conservative_test(1e-3, 0.0);
+            let y: Vec<f64> = (0..4_800).map(|_| string.step(0.0).0).collect();
+            let off = cents_off(&y[1..], f0 * (1.0 + cfg.inharmonicity).sqrt());
+            assert!(off.abs() < 0.01, "{f0} Hz string is {off:.3} cents off");
+        }
+        for freq_hz in [440.0, 6_000.0, 15_000.0] {
+            let mode = crate::foley::ModalMode {
+                freq_hz,
+                decay_rate: 0.05,
+                gain: 1.0,
+            };
+            let mut plate = SavPlate::from_modes(&[mode], 1.0, 0.0, sr);
+            plate.strike(1e-3);
+            let y: Vec<f64> = (0..4_800).map(|_| plate.step()).collect();
+            let off = cents_off(&y[1..], freq_hz);
+            assert!(off.abs() < 0.05, "{freq_hz} Hz plate is {off:.3} cents off");
         }
     }
 

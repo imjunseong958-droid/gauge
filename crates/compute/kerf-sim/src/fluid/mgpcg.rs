@@ -80,7 +80,8 @@ impl MgpcgWorkspace {
     }
 
     /// Solve $A p = \text{rhs}$ with pre-allocated MGPCG, optionally using an external
-    /// [`LinearGridPreconditioner`] in place of the built-in symmetric V-cycle.
+    /// [`LinearGridPreconditioner`] in place of the built-in symmetric V-cycle. What that does not
+    /// bring to `rel_tol` is solved again by the V-cycle, and the nearer answer kept.
     pub fn solve(
         &mut self,
         open_top: bool,
@@ -90,13 +91,35 @@ impl MgpcgWorkspace {
         rel_tol: f32,
         external_precond: Option<&dyn LinearGridPreconditioner>,
     ) {
+        let left = self.pcg(open_top, rhs, p_sol, max_iters, rel_tol, external_precond);
+        if external_precond.is_none() || left <= f64::from(rel_tol) {
+            return;
+        }
+        let helped = p_sol.to_vec();
+        let alone = self.pcg(open_top, rhs, p_sol, max_iters, rel_tol, None);
+        if left <= alone {
+            p_sol.copy_from_slice(&helped);
+        }
+    }
+
+    /// How much of `rhs` is left unsolved.
+    fn pcg(
+        &mut self,
+        open_top: bool,
+        rhs: &[f32],
+        p_sol: &mut [f32],
+        max_iters: usize,
+        rel_tol: f32,
+        external_precond: Option<&dyn LinearGridPreconditioner>,
+    ) -> f64 {
         let dims = self.dims;
         p_sol.fill(0.0);
         self.r.copy_from_slice(rhs);
         let rhs_norm = dot(&self.r, &self.r).sqrt();
         if rhs_norm <= 1e-12 {
-            return;
+            return 0.0;
         }
+        let mut left = rhs_norm;
         let stop_norm = f64::from(rel_tol) * rhs_norm;
         let spec = LinearGridSpec { dims, open_top };
 
@@ -111,7 +134,7 @@ impl MgpcgWorkspace {
 
         let mut rz = dot(&self.r, &self.z);
         if !(rz.is_finite() && rz > 1e-30) {
-            return;
+            return 1.0;
         }
 
         for _ in 0..max_iters.max(1) {
@@ -126,7 +149,8 @@ impl MgpcgWorkspace {
             }
             update(p_sol, &self.d, |p, d| p + alpha * d);
             update(&mut self.r, &self.ad, |r, ad| r - alpha * ad);
-            if dot(&self.r, &self.r).sqrt() <= stop_norm {
+            left = dot(&self.r, &self.r).sqrt();
+            if left <= stop_norm {
                 break;
             }
             apply_precond_step(
@@ -144,6 +168,7 @@ impl MgpcgWorkspace {
             update(&mut self.d, &self.z, |d, z| z + beta * d);
             rz = rz_new;
         }
+        left / rhs_norm
     }
 }
 

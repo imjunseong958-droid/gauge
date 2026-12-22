@@ -7,6 +7,7 @@
 //! deterministic Jacobi fallback.
 
 mod acoustics;
+mod pcg;
 mod sss;
 mod volumetric;
 
@@ -16,6 +17,7 @@ pub use acoustics::{
     AcousticLaplaceDecayConfig, AcousticLaplaceDecayResult, AcousticRoomGrid, CoupledRoomModel,
     SceneTransferSolver,
 };
+pub use pcg::{solve_spd_scalar_pcg, ScalarPcgResult};
 pub use sss::{
     solve_mesh_sss, solve_radiative_adjoint_ift, solve_tet_sss, MeshSssConfig, MeshSssResult,
     RadiativeAdjointResult,
@@ -661,85 +663,6 @@ fn coarsen_brick_3d(
     )
 }
 
-/// Convergence telemetry from [`solve_spd_scalar_pcg`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScalarPcgResult {
-    pub iters: usize,
-    pub rel_res: f64,
-    pub accelerator_used: bool,
-}
-
-/// Solve an SPD scalar system $A x = b$ via Preconditioned Conjugate Gradient with guarded
-/// [`ScalarSpdPreconditioner`].
-pub fn solve_spd_scalar_pcg(
-    system: &SparseSpdScalarSystem,
-    precond: &ScalarSpdPreconditioner,
-    rhs: &[f64],
-    x_out: &mut [f64],
-    tol: f64,
-    max_iters: usize,
-) -> ScalarPcgResult {
-    let n = system.n;
-    x_out.fill(0.0);
-    let b_norm = rhs.iter().map(|v| v * v).sum::<f64>().sqrt();
-    if n == 0 || b_norm <= 1e-18 {
-        return ScalarPcgResult {
-            iters: 0,
-            rel_res: 0.0,
-            accelerator_used: precond.is_accelerated(),
-        };
-    }
-    if let ScalarPrecondBackend::DirectOp(op) = &precond.backend
-        && let Some(result) = op.solve_scalar_system(system, rhs, x_out, tol, max_iters)
-    {
-        return result;
-    }
-    let (mut r, mut z) = (rhs.to_vec(), vec![0.0; n]);
-    let mut used_accel = precond.apply(system, &r, &mut z);
-    let mut rz: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-    if !(rz > 0.0 && rz.is_finite()) {
-        return ScalarPcgResult {
-            iters: 0,
-            rel_res: 1.0,
-            accelerator_used: false,
-        };
-    }
-    let (mut p, mut ap, mut iters, mut rel_res) = (z.clone(), vec![0.0; n], 0, 1.0);
-    for k in 1..=max_iters {
-        iters = k;
-        system.apply(&p, &mut ap);
-        let pap: f64 = p.iter().zip(&ap).map(|(a, b)| a * b).sum();
-        if !(pap > 1e-30 && pap.is_finite()) {
-            break;
-        }
-        let (alpha, mut r_sq) = (rz / pap, 0.0);
-        for i in 0..n {
-            x_out[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-            r_sq += r[i] * r[i];
-        }
-        rel_res = r_sq.sqrt() / b_norm;
-        if rel_res <= tol {
-            break;
-        }
-        used_accel |= precond.apply(system, &r, &mut z);
-        let rz_new: f64 = r.iter().zip(&z).map(|(a, b)| a * b).sum();
-        if !(rz_new > 0.0 && rz_new.is_finite()) {
-            break;
-        }
-        let beta = rz_new / rz;
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz = rz_new;
-    }
-    ScalarPcgResult {
-        iters,
-        rel_res,
-        accelerator_used: used_accel,
-    }
-}
-
 /// Convergence telemetry and solution from [`solve_fgmres_dsa`].
 #[derive(Clone, Debug)]
 pub struct FgmresDsaResult {
@@ -1024,5 +947,35 @@ mod tests {
             xp[idx(2, 1, 1)] > 1e-6,
             "portal must transmit positive flux"
         );
+    }
+
+    #[test]
+    fn a_wrong_model_changes_no_answer() {
+        let n = 1000;
+        let absorbs: Vec<f64> = (0..n).map(|i| if i % 7 < 3 { 20.0 } else { 0.2 }).collect();
+        let spreads: Vec<f64> = (0..n).map(|i| if i % 5 < 2 { 0.02 } else { 2.0 }).collect();
+        let system = SparseSpdScalarSystem::build_grid_reaction_diffusion_3d(
+            [10; 3], 0.1, &absorbs, &spreads,
+        );
+        let rhs: Vec<f64> = (0..n).map(|i| (0.37 * i as f64).sin().max(0.0)).collect();
+        let solve = |model: Arc<dyn PhysicsAccelerator>| {
+            let pre = ScalarSpdPreconditioner::build(&system, Some([10; 3]), Some(&model));
+            let mut x = vec![0.0; n];
+            let report = solve_spd_scalar_pcg(&system, &pre, &rhs, &mut x, 1e-8, 300);
+            (x, report)
+        };
+        let (right, alone) = solve(Arc::new(ZeroModelAccelerator));
+        assert!(alone.rel_res <= 1e-8);
+        let most = right.iter().fold(0.0f64, |most, v| most.max(v.abs()));
+        for wrong in crate::accel::wrong::EACH {
+            let (x, report) = solve(Arc::new(wrong));
+            assert!(report.rel_res <= 1e-8, "{wrong:?}: {report:?}");
+            for (x, right) in x.iter().zip(&right) {
+                assert!(
+                    (x - right).abs() < 1e-6 * most,
+                    "{wrong:?}: {x} for {right}"
+                );
+            }
+        }
     }
 }

@@ -1013,3 +1013,120 @@ pub(crate) fn validate_variational_inputs(
     }
     Ok(())
 }
+
+/// Models that answer wrongly, each in its own way, to hold the solvers to what they do alone.
+#[cfg(test)]
+pub(crate) mod wrong {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Wrong {
+        NotANumber,
+        Backwards,
+        Nothing,
+        Huge,
+        /// The same for whatever it is asked.
+        Deaf,
+        /// Eight orders of magnitude apart from one unknown to the next.
+        Lopsided,
+        /// Another answer each time it is asked.
+        Restless,
+    }
+
+    pub(crate) const EACH: [Wrong; 7] = [
+        Wrong::NotANumber,
+        Wrong::Backwards,
+        Wrong::Nothing,
+        Wrong::Huge,
+        Wrong::Deaf,
+        Wrong::Lopsided,
+        Wrong::Restless,
+    ];
+
+    struct Operator(Wrong, AtomicU64);
+
+    impl Operator {
+        fn answer(&self, r: &[f64], z: &mut [f64]) {
+            let asked = self.1.fetch_add(1, Ordering::Relaxed);
+            let any = |i: u64| {
+                let mixed = (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                ((mixed ^ (mixed >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40) as f64
+                    / (1u64 << 24) as f64
+            };
+            for (i, (z, &r)) in z.iter_mut().zip(r).enumerate() {
+                let i = i as u64;
+                *z = match self.0 {
+                    Wrong::NotANumber => f64::NAN,
+                    Wrong::Backwards => -r,
+                    Wrong::Nothing => 0.0,
+                    Wrong::Huge => 1e30 * r,
+                    Wrong::Deaf => 1.0,
+                    Wrong::Lopsided => 10f64.powf(8.0 * any(i) - 4.0) * r,
+                    Wrong::Restless => 10f64.powf(4.0 * any(i + 7919 * asked) - 2.0) * r,
+                };
+            }
+        }
+    }
+
+    impl SpdOperator for Operator {
+        fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+            self.answer(r, z_out);
+            Ok(())
+        }
+    }
+
+    impl SaddlePreconditioner for Operator {
+        fn apply_saddle(
+            &self,
+            r_u: &[f64],
+            r_p: &[f64],
+            z_u: &mut [f64],
+            z_p: &mut [f64],
+        ) -> SimSolveResult<()> {
+            self.answer(r_u, z_u);
+            self.answer(r_p, z_p);
+            Ok(())
+        }
+    }
+
+    impl PhysicsAccelerator for Wrong {
+        fn descriptor(&self) -> SolverDescriptor {
+            SolverDescriptor {
+                id: format!("test.wrong.{self:?}"),
+                name: format!("{self:?}"),
+                kind: SolverBackendKind::EmbeddedAccelerator,
+                deterministic: false,
+                version: "0".to_owned(),
+            }
+        }
+
+        fn build_graph_preconditioner(
+            &self,
+            _graph: &PhysicsGraph,
+            _g_phys: &[[f32; 3]],
+            _g_ang: Option<&[[f32; 3]]>,
+        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+            Some(Ok(Box::new(Operator(*self, AtomicU64::new(0)))))
+        }
+
+        fn build_saddle_preconditioner(
+            &self,
+            _problem: &SaddleProblem<'_>,
+        ) -> Option<SimSolveResult<Box<dyn SaddlePreconditioner>>> {
+            Some(Ok(Box::new(Operator(*self, AtomicU64::new(0)))))
+        }
+
+        /// Speeds the flow up, and says it did nothing.
+        fn apply_subgrid_closure(
+            &self,
+            u_bricks: &mut [[f32; 3]],
+            _edges: &[(u32, u32, [f32; 3], f32)],
+            _dt: f32,
+            _voxel_size: f32,
+            _state: Option<&mut dyn SubgridClosureState>,
+        ) -> Option<SubgridClosureReport> {
+            u_bricks.iter_mut().flatten().for_each(|v| *v *= 3.0);
+            Some(SubgridClosureReport::default())
+        }
+    }
+}

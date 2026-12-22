@@ -9,6 +9,7 @@ use crate::math::{
     anderson_duffin_parallel_sum_d, dot3, mat3_eye, mat_d_mul_into, reconstruct_sym_f64,
     safe_unit3, sym_jacobi, sym_psd_spectral_radius_bound_d, sym_psd_sqrt_d,
 };
+use crate::sheaf_gauge::build_level0_3dof_flux_maps;
 use crate::sheaf_rg::AmgLevel;
 use kerf_sim::accel::{MeshStepProblem, PhysicsGraph};
 
@@ -313,7 +314,7 @@ impl InternalGraph {
         }
     }
 
-    pub fn from_physics_graph(graph: &PhysicsGraph, _use_true_sheaf: bool) -> Self {
+    pub fn from_physics_graph(graph: &PhysicsGraph, use_true_sheaf: bool) -> Self {
         let n = graph.num_nodes;
         let fiber_kind: Vec<u8> = graph.node_kind.iter().map(|k| k.as_u8()).collect();
         let edges: Vec<InternalEdge> = graph
@@ -403,6 +404,10 @@ impl InternalGraph {
             };
         }
 
+        let (j_src, j_dst) = use_true_sheaf
+            .then(|| build_level0_3dof_flux_maps(&edges, &fiber_kind))
+            .flatten()
+            .unzip();
         let mut d_phys = Vec::with_capacity(n * 9);
         for blk in &graph.d_phys {
             d_phys.extend_from_slice(blk);
@@ -432,8 +437,8 @@ impl InternalGraph {
             d_ext,
             stiff_ratio: graph.stiff_ratio.clone(),
             edges,
-            j_src: None,
-            j_dst: None,
+            j_src,
+            j_dst,
             rigid_pairs: graph.rigid_pairs.clone(),
             d_rigid6: graph.d_rigid6.clone(),
             node_pos: graph.node_pos.clone(),

@@ -103,7 +103,11 @@ pub(crate) fn notay_luby_aggregate(
             }
             let tr_u = frob_inner(&d_pinv[u * dd..(u + 1) * dd], &ku[..dd], dd).max(0.0);
             let tr_v = frob_inner(&d_pinv[v * dd..(v + 1) * dd], &kv[..dd], dd).max(0.0);
-            (tr_u * tr_v).max(0.0).sqrt()
+            // Trace harmony, 1 in one material: without it a material whose blocks match along
+            // one axis is grouped across its boundary, where the trained operator is not.
+            let (du, dv) = (d_trace[u].max(1e-30), d_trace[v].max(1e-30));
+            let harmony = 2.0 * du.sqrt() * dv.sqrt() / (du + dv);
+            (tr_u * tr_v).max(0.0).sqrt() * harmony
         } else {
             scalar_edge_affinity(e, d_trace)
         };
@@ -137,7 +141,7 @@ pub(crate) fn notay_luby_aggregate(
     let scored: Vec<(usize, usize, u64, u64)> = valid
         .into_iter()
         .map(|(u, v, aff)| {
-            let bkt = (aff * inv_max).round().max(0.0) as u64;
+            let bkt = (aff * inv_max).round_ties_even().max(0.0) as u64;
             let prio = (bkt << 20) | hash_undirected_20bit(u as u32, v as u32);
             (u, v, bkt, prio)
         })
@@ -262,17 +266,25 @@ pub(crate) fn notay_luby_aggregate(
         }
     }
 
-    let mut remap = vec![u32::MAX; num_nodes];
-    let mut f2c = vec![0u32; num_nodes];
-    let mut n_coarse = 0u32;
-    for i in 0..num_nodes {
-        let r = if root[i] >= 0 { root[i] as usize } else { i };
-        if remap[r] == u32::MAX {
-            remap[r] = n_coarse;
-            n_coarse += 1;
-        }
-        f2c[i] = remap[r];
+    number_by_root(&root)
+}
+
+/// Every node's cluster and how many there are, from its root (itself where negative). Numbered
+/// by root, not by first node: a singleton joined to a later root comes before it, and the next
+/// level breaks its ties by these numbers.
+fn number_by_root(root: &[i64]) -> (Vec<u32>, usize) {
+    let root_of = |i: usize| usize::try_from(root[i]).unwrap_or(i);
+    let mut is_root = vec![false; root.len()];
+    for i in 0..root.len() {
+        is_root[root_of(i)] = true;
     }
+    let mut number = vec![0u32; root.len()];
+    let mut n_coarse = 0u32;
+    for (slot, _) in number.iter_mut().zip(&is_root).filter(|(_, kept)| **kept) {
+        *slot = n_coarse;
+        n_coarse += 1;
+    }
+    let f2c = (0..root.len()).map(|i| number[root_of(i)]).collect();
     (f2c, n_coarse as usize)
 }
 
@@ -783,5 +795,16 @@ pub(crate) fn coarsen_edges_galerkin(
         precomputed_w_gal,
         k_deg_c_inter64,
         d_intra64: d_intra_out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clusters_are_numbered_by_their_root() {
+        // Node 0 joined the cluster of node 2, and node 3 is alone.
+        assert_eq!(number_by_root(&[2, 1, 2, -1, 1]), (vec![1, 0, 1, 2, 0], 3));
     }
 }

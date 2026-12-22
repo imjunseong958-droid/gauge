@@ -104,6 +104,15 @@ def test_daw_arrangement_and_path_absolutization() -> None:
     assert spec["tracks"][1]["source"]["kind"] == "sfx"
     assert spec["buses"][0]["fx_chain"][0]["fx"] == "analog_fx"
 
+    sung = music.Score.at_bpm(90.0).note(0.0, 2.0, "A3", sing="a i").note(2.0, 1.0, "B3").to_spec()
+    assert sung["notes"][0]["sing"] == ["a", "i"]
+    assert "sing" not in sung["notes"][1]
+    try:
+        music.Score().note(0.0, 1.0, "A3", sing="la")
+        raise AssertionError("an unknown vowel is refused")
+    except ValueError as error:
+        assert "la" in str(error)
+    assert music.SingingVoice(singers=3).to_engine_spec()["engine"] == "voice"
     assert music.CompressorFx(model="opto").to_spec()["model"] == "opto"
     eq = music.PassiveEqFx(low_boost_db=6.0, low_cut_db=4.0).to_spec()
     assert (eq["fx"], eq["low_boost_db"], eq["low_cut_db"], eq["low_hz"]) == ("passive_eq", 6.0, 4.0, 60.0)

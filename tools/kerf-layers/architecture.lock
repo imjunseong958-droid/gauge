@@ -1000,6 +1000,7 @@ module crates/compute/kerf-audio/src/synth/percussion.rs
 module crates/compute/kerf-audio/src/synth/percussion/disc.rs
 module crates/compute/kerf-audio/src/synth/poly.rs
 module crates/compute/kerf-audio/src/synth/score.rs
+module crates/compute/kerf-audio/src/synth/voice.rs
 module crates/compute/kerf-draw/src/blend.rs pub
 module crates/compute/kerf-draw/src/color.rs pub
 module crates/compute/kerf-draw/src/effect.rs pub

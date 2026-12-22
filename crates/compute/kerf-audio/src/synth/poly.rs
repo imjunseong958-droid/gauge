@@ -18,6 +18,7 @@ use super::score::{
     AnalogAliveness, AnalogVoiceSpec, GestureCurve, Score, ScoreNote, SynthPatch, TempoMap,
     VoiceEngineSpec,
 };
+use super::voice::Voices;
 
 /// Internal per-voice analog slot state (preserves capacitor charges, tolerances, and thermal drift
 /// across note retriggers just like real physical voice cards).
@@ -316,6 +317,7 @@ pub struct SoundPhysicsSynth {
     reed_voice: Option<ReedBoreVoice>,
     bowed_voice: Option<BowedStringVoice>,
     kit: Option<PercussionKit>,
+    voices: Option<Voices>,
     /// Shared polyphonic analog power-rail current tracker.
     rail_current: f64,
     chorus: Option<BbdChorus>,
@@ -341,6 +343,7 @@ impl SoundPhysicsSynth {
         let mut reed_voice = None;
         let mut bowed_voice = None;
         let mut kit = None;
+        let mut voices = None;
 
         match &patch.engine {
             VoiceEngineSpec::Analog(spec) => {
@@ -364,6 +367,10 @@ impl SoundPhysicsSynth {
             }
             VoiceEngineSpec::BowedString(cfg) => {
                 bowed_voice = Some(BowedStringVoice::new(220.0, *cfg, sample_rate, patch.seed));
+            }
+            VoiceEngineSpec::Voice(cfg) => {
+                let spread = patch.aliveness.stereo_spread;
+                voices = Some(Voices::new(cfg, poly, spread, sample_rate, patch.seed));
             }
             VoiceEngineSpec::Percussion { pieces } => {
                 let spread = patch.aliveness.component_spread;
@@ -399,6 +406,7 @@ impl SoundPhysicsSynth {
             reed_voice,
             bowed_voice,
             kit,
+            voices,
             rail_current: 0.0,
             chorus,
             tape,
@@ -461,6 +469,11 @@ impl SoundPhysicsSynth {
             VoiceEngineSpec::ReedBore(_) | VoiceEngineSpec::BowedString(_) => {
                 self.mono_active = Some((note_id, note.clone(), 0.0, dur_sec.max(0.02)));
             }
+            VoiceEngineSpec::Voice(_) => {
+                if let Some(voices) = &mut self.voices {
+                    voices.start(note_id, note, dur_sec);
+                }
+            }
             VoiceEngineSpec::Percussion { .. } => {
                 if let Some(kit) = &mut self.kit {
                     kit.strike(note_id, note);
@@ -493,6 +506,11 @@ impl SoundPhysicsSynth {
                     && *active_id == note_id
                 {
                     self.mono_active = None;
+                }
+            }
+            VoiceEngineSpec::Voice(_) => {
+                if let Some(voices) = &mut self.voices {
+                    voices.stop(note_id);
                 }
             }
             // A struck body rings on after the stick has left.
@@ -637,6 +655,11 @@ impl SoundPhysicsSynth {
                         let y = bowed.step(freq, bvel, bforce);
                         l = y;
                         r = y;
+                    }
+                }
+                VoiceEngineSpec::Voice(_) => {
+                    if let Some(voices) = &mut self.voices {
+                        (l, r) = voices.step();
                     }
                 }
                 VoiceEngineSpec::Percussion { .. } => {

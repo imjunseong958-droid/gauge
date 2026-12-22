@@ -17,7 +17,9 @@
 //!    woodwind/horn bore and Friedlander stick-slip bowed string driven by smooth gesture curves.
 //! 5. **Drums and Cymbals** ([`percussion`]): two heads and the air between them, or a free plate,
 //!    with the stick, snare wires and deep strokes' added tension as passive contact energies.
-//! 6. **Analog Aliveness & Expressive `Score`** ([`poly`]): Gillespie OU thermal drift, seeded
+//! 6. **Singing Voices** ([`voice`]): folds driven at the note's pitch, their flow solved against a
+//!    vocal tract of short tubes whose shape is worked out from the vowel's resonances.
+//! 7. **Analog Aliveness & Expressive `Score`** ([`poly`]): Gillespie OU thermal drift, seeded
 //!    per-voice component spread, residual-charge RC envelopes, polyphonic power-rail sag, and
 //!    sample-accurate continuous gesture scores on Kerf's [`TempoMap`] + `Flicks` clock.
 
@@ -28,6 +30,7 @@ mod modal;
 mod percussion;
 mod poly;
 mod score;
+mod voice;
 
 pub use circuit::{
     AnalogFilter, AnalogFilterKind, BbdChorus, HallFdnReverb, TapeHysteresis, Transformer,
@@ -46,6 +49,8 @@ pub use score::{
     note_hz, AnalogAliveness, AnalogVoiceSpec, BusFxSpec, GestureCurve, Score, ScoreNote,
     SynthPatch, TempoChange, TempoMap, VoiceEngineSpec,
 };
+
+pub use voice::{VoiceConfig, Vowel};
 
 use kerf_geom::acoustics::AcousticTransfer;
 
@@ -373,6 +378,49 @@ pub mod recipes {
         }
     }
 
+    /// One singer, on the vowels of each note's `sing` (`a` without one). Joined notes slide.
+    pub fn solo_voice(seed: u64) -> SynthPatch {
+        SynthPatch {
+            name: "solo_voice".to_owned(),
+            polyphony: 1,
+            seed,
+            engine: VoiceEngineSpec::Voice(VoiceConfig::default()),
+            aliveness: AnalogAliveness::default(),
+            bus_fx: BusFxSpec {
+                chorus: None,
+                tape: None,
+                hall_reverb: Some([2.2, 0.5, 22.0, 0.2, 0.25]),
+                bus_hp_hz: 70.0,
+                output_gain: 1.0,
+            },
+        }
+    }
+
+    /// A choir, five singers to each of up to four parts, none quite alike.
+    pub fn choir(seed: u64) -> SynthPatch {
+        SynthPatch {
+            name: "choir".to_owned(),
+            polyphony: 4,
+            seed,
+            engine: VoiceEngineSpec::Voice(VoiceConfig {
+                tract_cm: 16.0,
+                fold_mm: 12.0,
+                ring: 0.35,
+                breathiness: 0.3,
+                vibrato: [5.2, 22.0, 0.4],
+                singers: 5,
+            }),
+            aliveness: AnalogAliveness::default(),
+            bus_fx: BusFxSpec {
+                chorus: None,
+                tape: None,
+                hall_reverb: Some([3.4, 0.5, 28.0, 0.25, 0.42]),
+                bus_hp_hz: 70.0,
+                output_gain: 1.0,
+            },
+        }
+    }
+
     /// Acoustic drum kit on the General MIDI keys: 36 kick, 38 snare, 41/45/48 toms, 42 closed and
     /// 46 open hi-hat, 51 ride, 53 ride near the bell. Any other key plays the nearest of them.
     pub fn acoustic_drum_kit(seed: u64) -> SynthPatch {
@@ -419,6 +467,8 @@ pub mod recipes {
         "phs_reed_horn",
         "phs_bowed_cello",
         "acoustic_drum_kit",
+        "solo_voice",
+        "choir",
     ];
 
     /// Resolve a built-in Sound Physics recipe by name (case-insensitive, supports short aliases).
@@ -434,6 +484,8 @@ pub mod recipes {
             "phs_reed_horn" | "reed_horn" | "horn" => Some(phs_reed_horn(seed)),
             "phs_bowed_cello" | "bowed_cello" | "cello" => Some(phs_bowed_cello(seed)),
             "acoustic_drum_kit" | "drum_kit" | "drums" => Some(acoustic_drum_kit(seed)),
+            "solo_voice" | "voice" | "singer" => Some(solo_voice(seed)),
+            "choir" => Some(choir(seed)),
             _ => None,
         }
     }

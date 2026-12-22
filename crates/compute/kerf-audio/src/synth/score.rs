@@ -11,6 +11,7 @@ use super::continuous::{BowedStringConfig, ReedBoreConfig};
 use super::dsp::{OscWaveform, ShaperKind};
 use super::modal::{BodyProfile, StiffStringConfig};
 use super::percussion::PercussionPiece;
+use super::voice::{VoiceConfig, Vowel};
 
 /// A tempo marker beginning at musical beat `beat` (quarter notes from clip start).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -259,6 +260,7 @@ pub enum VoiceEngineSpec {
     },
     ReedBore(ReedBoreConfig),
     BowedString(BowedStringConfig),
+    Voice(VoiceConfig),
     /// A kit whose notes pick the stroke with the nearest key.
     Percussion {
         pieces: Vec<PercussionPiece>,
@@ -362,6 +364,9 @@ pub struct ScoreNote {
     /// Continuous expression trajectory over note duration (breath pressure, bow velocity, or filter lift).
     #[serde(default)]
     pub expression: GestureCurve,
+    /// Vowels a voice sings through the note, each for an equal share of it; none is `a`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sing: Vec<Vowel>,
 }
 
 fn default_velocity() -> f64 {
@@ -389,6 +394,7 @@ impl ScoreNote {
             vibrato: [0.0, 0.0, 0.25],
             sustain_pedal: false,
             expression: GestureCurve::constant(1.0),
+            sing: Vec::new(),
         }
     }
 
@@ -414,6 +420,11 @@ impl ScoreNote {
 
     pub fn with_sustain(mut self, sustain: bool) -> Self {
         self.sustain_pedal = sustain;
+        self
+    }
+
+    pub fn with_vowels(mut self, vowels: &[Vowel]) -> Self {
+        self.sing = vowels.to_vec();
         self
     }
 

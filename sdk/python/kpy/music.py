@@ -98,6 +98,19 @@ class GestureCurve:
         return {"points": [[float(t), float(v)] for t, v in self.points]}
 
 
+VOWELS: tuple[str, ...] = ("a", "e", "i", "o", "u", "ae", "ih", "oo", "uh", "er")
+"""Vowels a voice sings: father, bet, beet, bought, boot, bat, bit, book, but, bird."""
+
+
+def _vowels(sing: str | Sequence[str]) -> tuple[str, ...]:
+    """`"a i"`, `"a-i"` or `["a", "i"]` as checked vowel names."""
+    names = tuple(sing.replace("-", " ").split()) if isinstance(sing, str) else tuple(sing)
+    for name in names:
+        if name not in VOWELS:
+            raise ValueError(f"unknown vowel {name!r}; one of {', '.join(VOWELS)}")
+    return names
+
+
 @dataclass(frozen=True)
 class ScoreNote:
     """One expressive continuous-gesture musical event (exact Hz pitch, timbre, micro-timing, glide, vibrato)."""
@@ -112,6 +125,8 @@ class ScoreNote:
     vibrato: tuple[float, float, float] = (0.0, 0.0, 0.25)
     sustain_pedal: bool = False
     expression: GestureCurve = field(default_factory=GestureCurve)
+    sing: str | Sequence[str] = ()
+    """Vowels a voice sings through the note (`"a i"`), from `VOWELS`; none is `a`."""
 
     @classmethod
     def named(
@@ -127,6 +142,7 @@ class ScoreNote:
         vibrato: tuple[float, float, float] = (0.0, 0.0, 0.25),
         sustain_pedal: bool = False,
         expression: GestureCurve | None = None,
+        sing: str | Sequence[str] = (),
     ) -> "ScoreNote":
         return cls(
             beat=float(beat),
@@ -139,6 +155,7 @@ class ScoreNote:
             vibrato=(float(vibrato[0]), float(vibrato[1]), float(vibrato[2])),
             sustain_pedal=bool(sustain_pedal),
             expression=expression or GestureCurve.constant(1.0),
+            sing=_vowels(sing),
         )
 
     def to_spec(self) -> dict[str, Any]:
@@ -153,6 +170,7 @@ class ScoreNote:
             "vibrato": [float(self.vibrato[0]), float(self.vibrato[1]), float(self.vibrato[2])],
             "sustain_pedal": bool(self.sustain_pedal),
             "expression": self.expression.to_spec(),
+            **({"sing": list(_vowels(self.sing))} if self.sing else {}),
         }
 
 
@@ -181,6 +199,7 @@ class Score:
         vibrato: tuple[float, float, float] = (0.0, 0.0, 0.25),
         sustain_pedal: bool = False,
         expression: GestureCurve | None = None,
+        sing: str | Sequence[str] = (),
     ) -> "Score":
         freq = note_hz(pitch) if isinstance(pitch, str) else float(pitch)
         self.notes.append(
@@ -195,6 +214,7 @@ class Score:
                 vibrato=(float(vibrato[0]), float(vibrato[1]), float(vibrato[2])),
                 sustain_pedal=bool(sustain_pedal),
                 expression=expression or GestureCurve.constant(1.0),
+                sing=_vowels(sing),
             )
         )
         return self
@@ -407,11 +427,35 @@ class StiffStringVoice:
 
 
 @dataclass(frozen=True)
+class SingingVoice:
+    """Vocal folds and tract. `tract_cm` is about 17.5 for a man, 15 for a woman, 12 for a child, and
+    `fold_mm` 16 and 10; `ring` and `breathiness` are 0..1; `singers` sing each note together."""
+
+    tract_cm: float = 17.0
+    fold_mm: float = 14.0
+    ring: float = 0.7
+    breathiness: float = 0.12
+    vibrato: tuple[float, float, float] = (5.6, 45.0, 0.35)
+    singers: int = 1
+
+    def to_engine_spec(self) -> dict[str, Any]:
+        return {
+            "engine": "voice",
+            "tract_cm": float(self.tract_cm),
+            "fold_mm": float(self.fold_mm),
+            "ring": float(self.ring),
+            "breathiness": float(self.breathiness),
+            "vibrato": [float(v) for v in self.vibrato],
+            "singers": int(self.singers),
+        }
+
+
+@dataclass(frozen=True)
 class SynthPatch:
     """Complete open-source declarative pure-code instrument patch (zero external plugins)."""
 
     name: str
-    engine: AnalogVoice | StiffStringVoice | dict[str, Any]
+    engine: AnalogVoice | StiffStringVoice | SingingVoice | dict[str, Any]
     polyphony: int = 8
     seed: int = 1
     aliveness: AnalogAliveness = field(default_factory=AnalogAliveness)
@@ -443,6 +487,8 @@ RECIPE_NAMES: tuple[str, ...] = (
     "phs_reed_horn",
     "phs_bowed_cello",
     "acoustic_drum_kit",
+    "solo_voice",
+    "choir",
 )
 
 

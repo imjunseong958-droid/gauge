@@ -19,7 +19,8 @@ struct Params {
 }
 
 @group(0) @binding(0) var<uniform> u: Params;
-// Eight to a cell: its extinction, its clumping, how much gets through each of its six faces.
+// To a cell: its extinction, its clumping, how much gets through each of its six faces, how much
+// of the light beyond each seeps in, how much seeps out in all.
 @group(0) @binding(1) var<storage, read> cells: array<f32>;
 // Vectors of three channels, each a channel after another.
 @group(0) @binding(2) var<storage, read_write> vectors: array<f32>;
@@ -36,7 +37,10 @@ const LEFT_OVER: u32 = 2u;     // write `v - T v`, not `T v`
 const ALWAYS: u32 = 4u;        // even where the solve is done
 const CLUMPED: u32 = 8u;
 const WALLED: u32 = 16u;
+const SEEPING: u32 = 64u;
 const BLENDED: u32 = 32u;      // rays to each probe above, not between them, where light gets far
+
+const PER_CELL: u32 = 16u;
 
 const RHS2: u32 = 0u;
 const LEFT2: u32 = 1u;
@@ -89,7 +93,7 @@ fn source(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idle(id)) {
         return;
     }
-    let sigma = cells[id * 8u];
+    let sigma = cells[id * PER_CELL];
     var emitted = sigma * u.albedo.xyz * read3(u.slots.x, id);
     if (has(WITH_EXTERNAL)) {
         emitted += read3(2u, id);
@@ -191,7 +195,7 @@ fn trace(p0: vec3<f32>, p1: vec3<f32>) -> Traced {
         let id = (u32(cell.z) * u.dims.y + u32(cell.y)) * u.dims.x + u32(cell.x);
         let here = light[id];
         if (clumped) {
-            let beta = cells[id * 8u + 1u];
+            let beta = cells[id * PER_CELL + 1u];
             let wide = 1.0 + beta + sqrt(beta * (1.0 + beta));
             let da = length * (1.0 + beta) / wide;
             let db = length * wide;
@@ -214,7 +218,7 @@ fn trace(p0: vec3<f32>, p1: vec3<f32>) -> Traced {
             break;
         }
         if (walled) {
-            let through = cells[id * 8u + 2u + 2u * axis + u32(max(step[axis], 0))];
+            let through = cells[id * PER_CELL + 2u + 2u * axis + u32(max(step[axis], 0))];
             pass_a *= through;
             pass_b *= through;
         }
@@ -298,7 +302,7 @@ fn gather(origin: vec3<f32>, a: u32, level: u32) -> vec4<f32> {
     var to_each = walled;
     if (!walled && has(BLENDED)) {
         let at = min(vec3<u32>(floor(origin)), u.dims.xyz - vec3<u32>(1u));
-        let sigma = cells[((at.z * u.dims.y + at.y) * u.dims.x + at.x) * 8u];
+        let sigma = cells[((at.z * u.dims.y + at.y) * u.dims.x + at.x) * PER_CELL];
         to_each = sigma * u.scale.x * f32(1u << level) < 1.5;
     }
 
@@ -343,6 +347,37 @@ fn middle_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
     light[u.dims.w + id] = gather(origin, id % 32u, 1u);
 }
 
+// `swept`, the light a sweep brings a cell, with what seeps between it and those about it: rays
+// start in the middle of a cell, and out of a thick one hardly any gets.
+fn seeped(id: u32, swept: vec3<f32>) -> vec3<f32> {
+    let first = id * PER_CELL + 8u;
+    let all = cells[first + 6u];
+    if (all <= 0.0) {
+        return swept;
+    }
+    let place = place_of(u.dims, id);
+    var sum = swept;
+    var stride = 1u;
+    for (var a = 0u; a < 3u; a++) {
+        for (var up = 0u; up < 2u; up++) {
+            var beyond = vec3<f32>(0.0);
+            if (up == 1u && place[a] + 1u < u.dims[a]) {
+                beyond = read3(u.slots.x, id + stride);
+            } else if (up == 0u && place[a] > 0u) {
+                beyond = read3(u.slots.x, id - stride);
+            } else if (has(WITH_EXTERNAL)) {
+                beyond = 0.5 * (u.sky.xyz + u.ground.xyz);
+                if (a == 1u) {
+                    beyond = select(u.ground.xyz, u.sky.xyz, up == 1u);
+                }
+            }
+            sum += cells[first + 2u * a + up] * beyond;
+        }
+        stride *= u.dims[a];
+    }
+    return sum / (1.0 + all);
+}
+
 @compute @workgroup_size(64)
 fn near_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
     let id = item(gid);
@@ -355,6 +390,9 @@ fn near_rays(@builtin(global_invocation_id) gid: vec3<u32>) {
         sum += gather(origin, a, 0u).xyz;
     }
     sum *= 0.125;
+    if (has(SEEPING)) {
+        sum = seeped(id, sum);
+    }
     if (has(LEFT_OVER)) {
         sum = read3(u.slots.x, id) - sum;
     }
@@ -446,7 +484,7 @@ fn pose(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idle(id)) {
         return;
     }
-    let scattered = cells[id * 8u] * u.scale.w * u.albedo.xyz * read3(u.slots.x, id);
+    let scattered = cells[id * PER_CELL] * u.scale.w * u.albedo.xyz * read3(u.slots.x, id);
     for (var c = 0u; c < 3u; c++) {
         levels[stored(u.grid, c, RIGHT, id)] = scattered[c];
         levels[stored(u.grid, c, ANSWER, id)] = 0.0;

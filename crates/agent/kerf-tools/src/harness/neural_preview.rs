@@ -1,6 +1,6 @@
-//! Synchronous low-latency neural lookdev preview (`POST /v1/preview`, `auto` permissions)
-//! for `make(preview=...)`, delegating shared shot discovery and multi-pass guide preparation
-//! to [`crate::neural_preview`].
+//! A look of a shot made by a person's own model program (`auto` permissions) for
+//! `make(preview=...)`, delegating shared shot discovery and multi-pass guide preparation to
+//! [`crate::neural_preview`].
 
 use super::tools::PreviewInput;
 use super::{
@@ -90,7 +90,7 @@ fn round2(v: f64) -> f64 {
 }
 
 impl KerfMcpRouter {
-    /// Handle `make(preview=...)`: synchronous low-latency neural lookdev preview (`POST /v1/preview`).
+    /// Handle `make(preview=...)`: synchronous low-latency neural lookdev preview.
     pub(crate) fn make_preview(
         &self,
         sequence: Option<&str>,
@@ -237,7 +237,7 @@ impl KerfMcpRouter {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| spec.model.clone())
-            .or_else(|| generator.neural_preview_model())
+            .or_else(|| generator.preview_model().map(ToOwned::to_owned))
             .ok_or_else(|| {
                 McpError::new(
                     McpCode::HandlerFailed,
@@ -342,8 +342,9 @@ impl KerfMcpRouter {
             directory: &self.dir,
             cancellation: &self.cancel,
         };
-        let preview_res = generator
-            .preview(&generation, &mut |_| {})
+        let started = std::time::Instant::now();
+        generator
+            .generate(&generation, &mut |_| {})
             .map_err(|error| {
                 let engine_err: kerf_engine::EngineError = error.into();
                 if matches!(engine_err, kerf_engine::EngineError::Cancelled) {
@@ -355,35 +356,17 @@ impl KerfMcpRouter {
                 )
             })?;
 
-        let warm_started = preview_res
-            .stats
-            .as_ref()
-            .and_then(|s| s.get("warm_started"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        // How it decoded, as the server says, else as it was asked: none where the model
-        // takes no `decode`, so was never asked one.
-        let decode_mode = preview_res
-            .stats
-            .as_ref()
-            .and_then(|s| s.get("decode_mode"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| prepared.request.more.get("decode").cloned());
-
         let mut preview_json = json!({
             "model": model,
             "still": still,
-            "decode": decode_mode,
+            "decode": prepared.request.more.get("decode"),
             "bgPreserve": bg_preserve,
             "cleanPlate": prepared.clean_plate_active,
-            "elapsedMs": round2(preview_res.elapsed_ms),
-            "warmStarted": warm_started,
+            "elapsedMs": round2(started.elapsed().as_secs_f64() * 1000.0),
         });
         if let Some(rel) = saved_rel {
             preview_json["savedTo"] = json!(rel);
         }
-        // The session the server keeps warm, which is also the branch its checkpoints are by.
         if let Some(session) = prepared.request.more.get("session") {
             preview_json["session"] = json!(session);
         }
@@ -395,9 +378,6 @@ impl KerfMcpRouter {
             if let Some(ip) = rep.clean_plate_inpainted_fraction {
                 preview_json["cleanPlateInpaintedFraction"] = json!(ip);
             }
-        }
-        if let Some(stats) = preview_res.stats {
-            preview_json["stats"] = stats;
         }
 
         if still {

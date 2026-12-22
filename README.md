@@ -104,15 +104,16 @@ connect an API key (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, with optional
 `--provider`, `--model`, `--base-url`) or use an installed local CLI (`Claude
 Code` or `Codex`) in **Settings → Chat**.
 
-External render/generation servers (including **Posterior v2** `.kpb2` live
-renderers and the Python reference server in `services/kerf-gen`) are configured
-in `~/.kerf/generation.json` (`KERF_GENERATION`) with keys in the OS keychain:
+What makes new pictures is configured in `~/.kerf/generation.json` (`KERF_GENERATION`): a
+program on your computer (`run`), which a recipe's `generate` step asks for a file, or a
+render model's server (`url`), which speaks **Posterior v2** (`services/kerf-gen` is a
+reference one) and has its key in the OS keychain:
 
 ```bash
 kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2
 kerf posterior stream shot.kerf --frames 0..48 --chunk 4 -o made.kpb2
 kerf posterior dataset rooms/* --each 8 --scale 0.5 --target across=2,paths=64 -o train/  # to train a render model on: what a live session is sent, and the path-traced answer
-services/kerf-gen/kerf-gen serve --data ~/kerf-gen --listen 127.0.0.1:8190 --model fake
+services/kerf-gen/kerf-gen serve --data ~/kerf-gen --listen 127.0.0.1:8190
 ```
 
 ## Testing

@@ -562,15 +562,15 @@ fn a_url_to_import_is_refused_as_one() {
     );
 }
 
-/// Kerf's generation server, `services/kerf-gen`, serving its test model on a free port of this
+/// Kerf's reference render server, `services/kerf-gen`, on a free port of this
 /// machine, with a key it takes; stopped when it is dropped. `None` where there is no Python.
-struct GenerationServer {
+struct RenderServer {
     child: std::process::Child,
     url: String,
     key: String,
 }
 
-impl GenerationServer {
+impl RenderServer {
     #[expect(
         clippy::disallowed_methods,
         reason = "a test starts the server it speaks to, and kills it when it is done with it"
@@ -585,12 +585,12 @@ impl GenerationServer {
             command
         };
         let Ok(added) = python(&["key", "add"]).output() else {
-            eprintln!("skipping: no python3 to run the generation server");
+            eprintln!("skipping: no python3 to run the reference server");
             return None;
         };
         assert!(added.status.success(), "{added:?}");
         let key = String::from_utf8(added.stdout).unwrap().trim().to_owned();
-        let mut child = python(&["serve", "--listen", "127.0.0.1:0", "--model", "fake"])
+        let mut child = python(&["serve", "--listen", "127.0.0.1:0"])
             .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("the server starts");
@@ -607,126 +607,11 @@ impl GenerationServer {
     }
 }
 
-impl Drop for GenerationServer {
+impl Drop for RenderServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// A shot made by a server that speaks the Kerf generation API: the guide Kerf draws is sent
-/// to it, its model answers with it, and the take is what it sent back. The key is the one the
-/// server took; another is refused, and makes no take. Once the server is gone, its models are
-/// still known, as Kerf's cache kept them.
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test runs the programs it checks, and FFmpeg to read what they made, and waits on each"
-)]
-fn a_shot_is_made_by_a_generation_server() {
-    let Some(kerfd) = kerfd() else {
-        return;
-    };
-    let folder = tempfile::tempdir().unwrap();
-    let directory = folder.path();
-    let Some(server) = GenerationServer::start(&folder.path().join("server")) else {
-        return;
-    };
-    std::fs::create_dir(directory.join("shots")).unwrap();
-    std::fs::write(
-        directory.join("project.kerf"),
-        "kerf 1
-project name=\"generated\"
-media m1 path=\"shots/open.mp4\" rate=12 dur=24f video=160x90
-  render s1 {guide.mp4} size=160x90 rate=12
-  generate model=fake prompt=\"a red field\" guide={guide.mp4} seconds=1
-sequence s1 rate=12 size=160x90
-  track V1 video
-    clip c1 gen=solid@1 at=0f dur=12f
-      set color=#ff0000
-",
-    )
-    .unwrap();
-    std::fs::write(
-        directory.join("generation.json"),
-        format!(r#"{{"providers": {{"pod": {{"url": "{}"}}}}}}"#, server.url),
-    )
-    .unwrap();
-    let runtime = RuntimeClient::connect_or_spawn(directory, Some(&kerfd)).unwrap();
-    let _held = runtime.hold();
-    // The key from the environment alone, and a cache of the test's own: no keychain, and no
-    // cache of whoever runs the tests.
-    let kerf_make = |key: &str, yes: bool| {
-        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
-            .env("KERF_GENERATION", directory.join("generation.json"))
-            .env("KERF_GENERATION_KEY", key)
-            .env("KERF_GENERATION_CACHE", directory.join("cache"))
-            .env("KERF_SECRETS", "off")
-            .arg("--dir")
-            .arg(directory)
-            .arg("--kerfd")
-            .arg(&kerfd)
-            .args(["make", "m1"])
-            .args(yes.then_some("--yes"))
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("kerf runs");
-        (
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-            output.status.success(),
-        )
-    };
-
-    let make = |key: &str| kerf_make(key, true);
-    let (_, said, ok) = make("kg_not-the-servers-key");
-    assert!(!ok);
-    assert!(said.contains("did not take the key"), "{said}");
-    assert!(!directory.join("shots/open.takes/001.mp4").exists());
-
-    let (shown, said, ok) = make(&server.key);
-    assert!(ok, "{shown}\n{said}");
-    assert!(
-        shown.contains(&format!("{} is handed ", server.url))
-            && shown.contains("asks model `fake` for prompt \"a red field\""),
-        "{shown}"
-    );
-    // What the server sent back is the guide Kerf drew, at the model's size: red, not the test
-    // picture it makes when it has none.
-    let take = directory.join("shots/open.takes/001.mp4");
-    let pixel = Command::new(kerf_engine::process::ffmpeg::resolve_ffmpeg_bin())
-        .args(["-hide_banner", "-loglevel", "error", "-i"])
-        .arg(&take)
-        .args([
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=1:1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ])
-        .output()
-        .expect("ffmpeg runs");
-    assert!(pixel.status.success(), "{pixel:?}");
-    assert!(
-        pixel.stdout[0] > 200 && pixel.stdout[1] < 60 && pixel.stdout[2] < 60,
-        "{:?}",
-        pixel.stdout
-    );
-    let request =
-        std::fs::read_to_string(directory.join("shots/open.takes/001.work/request.json")).unwrap();
-    assert!(request.contains("\"model\": \"fake\""), "{request}");
-
-    let key = server.key.clone();
-    drop(server);
-    let (shown, said, _) = kerf_make(&key, false);
-    assert!(
-        shown.contains("asks model `fake` for prompt"),
-        "{shown}\n{said}"
-    );
 }
 
 /// A render model's server spoken to in Posterior v2 from a terminal: a key it does not take is
@@ -742,7 +627,7 @@ sequence s1 rate=12 size=160x90
 fn a_render_model_is_spoken_to_in_posterior_v2() {
     let folder = tempfile::tempdir().unwrap();
     let directory = folder.path();
-    let Some(server) = GenerationServer::start(&directory.join("server")) else {
+    let Some(server) = RenderServer::start(&directory.join("server")) else {
         return;
     };
     std::fs::write(
@@ -757,7 +642,6 @@ fn a_render_model_is_spoken_to_in_posterior_v2() {
         let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
             .env("KERF_GENERATION", directory.join("generation.json"))
             .env("KERF_GENERATION_KEY", key)
-            .env("KERF_GENERATION_CACHE", directory.join("cache"))
             .env("KERF_SECRETS", "off")
             .arg("posterior")
             .args(words)
@@ -862,7 +746,7 @@ fn a_render_model_is_spoken_to_in_posterior_v2() {
 fn a_document_is_streamed_live_through_a_render_model() {
     let folder = tempfile::tempdir().unwrap();
     let directory = folder.path();
-    let Some(server) = GenerationServer::start(&directory.join("server")) else {
+    let Some(server) = RenderServer::start(&directory.join("server")) else {
         return;
     };
     std::fs::write(
@@ -892,7 +776,6 @@ fn a_document_is_streamed_live_through_a_render_model() {
         let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
             .env("KERF_GENERATION", directory.join("generation.json"))
             .env("KERF_GENERATION_KEY", key)
-            .env("KERF_GENERATION_CACHE", directory.join("cache"))
             .env("KERF_GPU", "0")
             .env("KERF_SECRETS", "off")
             .args(["posterior", "stream", document.to_str().unwrap(), "--cpu"])
@@ -1479,7 +1362,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     assert_eq!(said["cli"], 2);
     assert_eq!(said["ipc"], 1);
     assert_eq!(said["mcp"], "2024-11-05");
-    assert_eq!(said["generation"], kerf_generate::api::API_VERSION);
+    assert_eq!(said["generation"], kerf_generate::api::REQUEST_VERSION);
     let schemas: Vec<&str> = said["schemas"]
         .as_array()
         .expect("schemas")

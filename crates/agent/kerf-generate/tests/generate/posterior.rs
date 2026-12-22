@@ -1,9 +1,9 @@
-//! A render model's server, spoken to in Posterior v2 as Kerf speaks to it: found by its
-//! protocol in the generation file, refused with a key it did not make, and with its key run
-//! through capabilities, slabs, a session with a cut, and a file in batch.
+//! A render model's server, spoken to in Posterior v2 as Kerf speaks to it: found in the
+//! generation file, refused with a key it did not make, and with its key run through
+//! capabilities, slabs, a session with a cut, and a file in batch.
 
 use kerf_generate::posterior::{client, probe, PosteriorClient, ProbeOptions};
-use kerf_generate::settings::{Protocol, Settings};
+use kerf_generate::settings::Settings;
 use kerf_generate::Generator;
 use kerf_generate_api::session::{OracleContext, PosteriorOracle};
 use serde_json::Value;
@@ -11,26 +11,26 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
-fn a_render_models_server_is_set_up_by_its_protocol() {
+fn a_server_is_a_render_models_whether_or_not_it_says_its_protocol() {
     let settings = Settings::parse(
         r#"{"providers": {
             "pod": {"url": "https://a.dev"},
-            "live": {"url": "https://b.dev/", "protocol": "posterior-v2"},
-            "same": {"url": "https://c.dev", "protocol": "generation-v1"}
+            "live": {"url": "https://b.dev/", "protocol": "posterior-v2"}
         }}"#,
     )
     .unwrap();
-    assert_eq!(settings.protocol("pod"), Protocol::Generation);
-    assert_eq!(settings.protocol("same"), Protocol::Generation);
-    assert_eq!(settings.protocol("live"), Protocol::PosteriorV2);
     assert_eq!(
         settings.posterior_providers().collect::<Vec<_>>(),
-        [("live", "https://b.dev")]
+        [("live", "https://b.dev"), ("pod", "https://a.dev")]
     );
     for (written, why) in [
         (
             r#"{"providers": {"live": {"url": "https://b.dev", "protocol": "posterior-v3"}}}"#,
-            "this Kerf speaks",
+            "a server speaks",
+        ),
+        (
+            r#"{"providers": {"live": {"url": "https://b.dev", "protocol": "generation-v1"}}}"#,
+            "which this Kerf speaks no more",
         ),
         (
             r#"{"providers": {"live": {"run": ["a", "{out}"], "protocol": "posterior-v2"}}}"#,
@@ -43,26 +43,25 @@ fn a_render_models_server_is_set_up_by_its_protocol() {
             "{said}"
         );
     }
-    // A render model's server is not asked for the generation API's models: a file of one
-    // alone has none, and nothing it could not reach.
+    // It is no model a `generate` step can name, and who names one is told why.
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("generation.json");
     std::fs::write(
         &file,
-        r#"{"providers": {"live": {"url": "http://127.0.0.1:9", "protocol": "posterior-v2"}}}"#,
+        r#"{"providers": {"live": {"url": "http://127.0.0.1:9"}}}"#,
     )
     .unwrap();
     let generator = Generator::read(&file).unwrap();
-    assert!(generator.unreached().is_empty());
-    assert_eq!(
-        kerf_generate_api::Generator::catalog(&generator)
-            .models
-            .len(),
-        0
+    let catalog = kerf_generate_api::Generator::catalog(&generator);
+    assert_eq!(catalog.models.len(), 0);
+    let said = catalog.find("live").unwrap_err().to_string();
+    assert!(
+        said.contains("(`live`) draws frames live and makes no file"),
+        "{said}"
     );
 }
 
-/// Kerf's generation server, `services/kerf-gen`, on a free port of this machine, with a key it
+/// Kerf's reference render server, `services/kerf-gen`, on a free port of this machine, with a key it
 /// takes; stopped when it is dropped. `None` where there is no Python.
 struct Server {
     child: std::process::Child,
@@ -85,12 +84,12 @@ impl Server {
             command
         };
         let Ok(added) = python(&["key", "add"]).output() else {
-            eprintln!("skipping: no python3 to run the generation server");
+            eprintln!("skipping: no python3 to run the reference server");
             return None;
         };
         assert!(added.status.success(), "{added:?}");
         let key = String::from_utf8(added.stdout).unwrap().trim().to_owned();
-        let mut child = python(&["serve", "--listen", "127.0.0.1:0", "--model", "fake"])
+        let mut child = python(&["serve", "--listen", "127.0.0.1:0"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -292,13 +291,13 @@ fn a_render_model_is_spoken_to_with_its_key_through_a_session_and_a_file() {
         assert!(!said.contains(wrong), "{said}");
     }
 
-    // The provider found by its protocol in the person's file, and its key the one the host
-    // gave.
+    // The one server in the person's file, which a program beside it is not, and its key the
+    // one the host gave.
     let file = folder.path().join("generation.json");
     std::fs::write(
         &file,
         format!(
-            r#"{{"providers": {{"pod": {{"url": "{0}"}}, "live": {{"url": "{0}", "protocol": "posterior-v2"}}}}}}"#,
+            r#"{{"providers": {{"pod": {{"run": ["true", "{{out}}"]}}, "live": {{"url": "{}"}}}}}}"#,
             server.url
         ),
     )

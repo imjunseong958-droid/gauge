@@ -1,14 +1,11 @@
 //! What Kerf writes of the API reads back as what it wrote.
 
-use kerf_generate_api::{
-    GenerateRequest, GenerationState, ModelList, ModelSpec, Moves, NamedModel, Region, Sha256,
-    Signal,
-};
+use kerf_generate_api::{GenerateRequest, ModelSpec, Moves, Region, Signal};
 use proptest::prelude::*;
 use serde_json::{Map, Value};
 
-fn sha256() -> impl Strategy<Value = Sha256> {
-    "[0-9a-f]{64}".prop_map(|text| Sha256::parse(&text).unwrap())
+fn file() -> impl Strategy<Value = String> {
+    "/[a-z ]{1,8}/[a-z]{1,8}\\.(mp4|png)"
 }
 
 fn name() -> impl Strategy<Value = String> {
@@ -19,13 +16,13 @@ fn number() -> impl Strategy<Value = f64> {
     (0u32..10_000).prop_map(|whole| f64::from(whole) / 16.0)
 }
 
-fn request() -> impl Strategy<Value = GenerateRequest<Sha256>> {
+fn request() -> impl Strategy<Value = GenerateRequest> {
     (
-        (name(), ".{0,40}", proptest::option::of(sha256())),
-        proptest::collection::vec((name(), sha256()), 0..3),
+        (name(), ".{0,40}", proptest::option::of(file())),
+        proptest::collection::vec((name(), file()), 0..3),
         (
-            proptest::option::of(sha256()),
-            proptest::collection::vec(sha256(), 0..3),
+            proptest::option::of(file()),
+            proptest::collection::vec(file(), 0..3),
             proptest::option::of(number()),
             proptest::option::of((1u32..4000, 1u32..4000)),
             proptest::option::of(any::<u64>()),
@@ -35,7 +32,7 @@ fn request() -> impl Strategy<Value = GenerateRequest<Sha256>> {
                 (name(), number(), proptest::collection::vec(number(), 0..4)),
                 0..2,
             ),
-            proptest::collection::vec((".{0,10}", sha256()), 0..2),
+            proptest::collection::vec((".{0,10}", file()), 0..2),
             proptest::collection::btree_map(name(), ".{0,10}", 0..3),
             proptest::option::of(number()),
         ),
@@ -132,77 +129,29 @@ fn spec() -> impl Strategy<Value = ModelSpec> {
         )
 }
 
-fn state() -> impl Strategy<Value = GenerationState> {
-    prop_oneof![
-        Just(GenerationState::Queued),
-        (
-            proptest::option::of(0u32..=100),
-            proptest::option::of(".{0,20}")
-        )
-            .prop_map(|(progress, line)| {
-                GenerationState::Running {
-                    progress: progress.map(|percent| f64::from(percent) / 100.0),
-                    line,
-                }
-            }),
-        sha256().prop_map(|out| GenerationState::Done {
-            out,
-            prompt_id: None,
-            prompt_meta: None,
-        }),
-        ".{0,20}".prop_map(|message| GenerationState::Failed { message }),
-        Just(GenerationState::Cancelled),
-    ]
-}
-
 proptest! {
     #[test]
     fn a_request_reads_back_as_it_was_written(request in request()) {
         let written = request.file().unwrap();
-        let read: GenerateRequest<Sha256> = serde_json::from_slice(&written).unwrap();
+        let read: GenerateRequest = serde_json::from_slice(&written).unwrap();
         prop_assert_eq!(&read, &request);
-        // And with each file a path, as a program reads it.
-        let paths = request.clone().try_map(|sha| Ok::<_, ()>(format!("/files/{sha}"))).unwrap();
-        let read: GenerateRequest = serde_json::from_slice(&paths.file().unwrap()).unwrap();
-        prop_assert_eq!(read.files().len(), request.files().len());
+        prop_assert_eq!(read.files(), request.files());
     }
 
     #[test]
-    fn what_a_model_takes_reads_back_as_it_was_said(spec in spec(), name in name()) {
+    fn what_a_model_takes_reads_back_as_it_was_said(spec in spec()) {
         let read = ModelSpec::parse(&serde_json::to_value(&spec).unwrap()).unwrap();
         prop_assert_eq!(&read, &spec);
-        let named = NamedModel { name, spec };
-        let read: NamedModel = serde_json::from_value(serde_json::to_value(&named).unwrap()).unwrap();
-        prop_assert_eq!(read, named);
-    }
-
-    #[test]
-    fn a_state_reads_back_as_it_was_said(state in state()) {
-        let read: GenerationState = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
-        prop_assert_eq!(read, state);
     }
 }
 
-/// A server that lists a model reading something this Kerf never hands it, as a later Kerf's
-/// server may, still has every model it lists read, and the name kept as it said it; a name
-/// that cannot be a read at all is still refused.
+/// A model that says it reads something this Kerf never hands it, as a later Kerf may, is read
+/// with the name kept as it said it; a name that cannot be a read at all is refused.
 #[test]
-fn a_model_that_reads_what_this_kerf_does_not_hand_is_still_listed() {
-    let listed: ModelList = serde_json::from_value(serde_json::json!({
-        "models": [
-            {"name": "later", "reads": ["guide", "guide_depth", "audio_bed"]},
-            {"name": "shot", "reads": ["guide"]}
-        ]
-    }))
-    .expect("every model is listed");
-    let names: Vec<&str> = listed
-        .models
-        .iter()
-        .map(|model| model.name.as_str())
-        .collect();
-    assert_eq!(names, ["later", "shot"]);
-    assert_eq!(listed.models[0].spec.unknown_reads(), ["audio_bed"]);
-    assert!(listed.models[1].spec.unknown_reads().is_empty());
+fn a_model_that_reads_what_this_kerf_does_not_hand_is_still_read() {
+    let later = serde_json::json!({"reads": ["guide", "guide_depth", "audio_bed"]});
+    let spec = ModelSpec::parse(&later).expect("it is read");
+    assert_eq!(spec.unknown_reads(), ["audio_bed"]);
 
     for wrong in [
         serde_json::json!(["Guide Depth"]),

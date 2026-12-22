@@ -101,7 +101,7 @@ class ContractMismatch(RuntimeError):
 def engine_contract(kerf_bin: str) -> dict[str, Any]:
     """What the `kerf` at `kerf_bin` says it speaks (`kerf contract`): its version (`kerf`),
     the version of its commands (`cli`), of kerfd's protocol (`ipc`), of MCP (`mcp`) and of
-    the generation API (`generation`), and the `schemas` its world files name. `EngineUnavailable` where it gives no such answer."""
+    the request a model is handed (`generation`), and the `schemas` its world files name. `EngineUnavailable` where it gives no such answer."""
     try:
         ran = subprocess.run(
             [kerf_bin, "contract"],

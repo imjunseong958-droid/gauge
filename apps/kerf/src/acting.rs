@@ -349,20 +349,16 @@ pub(crate) fn spec_written_where_a_tool_may(
 }
 
 /// Where a folder Kerf keeps files in, and takes them away from, is, as the variables that
-/// move it say now: `KERF_FRAME_CACHE` for frames, `KERF_SECTION_CACHE` for stretches,
-/// `KERF_GENERATION_CACHE` for a server's models (each `off` for none), `KERF_CRASH_DIR` for
+/// move it say now: `KERF_FRAME_CACHE` for frames, `KERF_SECTION_CACHE` for stretches
+/// (each `off` for none), `KERF_CRASH_DIR` for
 /// crash reports (empty for the default); Kerf's cache folder for the rest (derived files with no project, sound,
-/// ramped sound, OpenCL programs, and the three above where they are not moved), which
+/// ramped sound, OpenCL programs, and the two above where they are not moved), which
 /// `XDG_CACHE_HOME` or `HOME` place (`LOCALAPPDATA` on Windows, [`kerf_paths::cache_dir`]); and
 /// Kerf's crash folder where it is not moved, which `XDG_STATE_HOME` or `HOME` place
 /// ([`kerf_paths::crash_dir`]).
 fn cache_roots() -> Vec<(&'static str, PathBuf)> {
     let mut roots = Vec::new();
-    for variable in [
-        "KERF_FRAME_CACHE",
-        "KERF_SECTION_CACHE",
-        "KERF_GENERATION_CACHE",
-    ] {
+    for variable in ["KERF_FRAME_CACHE", "KERF_SECTION_CACHE"] {
         match std::env::var_os(variable) {
             Some(value) if value == "off" || value == "0" || value.is_empty() => {}
             Some(value) => roots.push((variable, PathBuf::from(value))),

@@ -1,4 +1,4 @@
-"""Posterior v2 over HTTP, beside the generation API's `/v1`: a render model's capabilities, slabs
+"""Posterior v2 over HTTP: a render model's capabilities, slabs
 sent once by their SHA-256, sessions whose frames are answered as they come, and `.kpb2` files in
 batch, as `kerf_generate_api::posterior` says them. Every request is checked for a key (by the
 server's `Handler.allowed`) and for `X-Kerf-Posterior-Version: 2`.

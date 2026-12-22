@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The Kerf generation API, version 1, and Posterior v2: what a model is asked and what it takes, the one place both Kerf and a generation server read it from"
+description = "What Kerf asks a model for a file, and Posterior v2: the one place Kerf and a render model's server read it from"
 
 [dependencies]
 # The names a `generate` line hands a model by are read with the line, in kerf-model.

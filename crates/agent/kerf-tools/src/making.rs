@@ -10,7 +10,7 @@
 //! and can stop, and the media becomes the new take once it is made: an
 //! edit undo takes back, and a take kept beside the ones before it.
 //!
-//! With `preview` it instead asks the generation server for a quick look at a
+//! With `preview` it instead asks a model for a quick look at a
 //! sequence or a waiting proposal and answers in the same call. That calls the
 //! person's model, so it too runs only where they let an agent make on its own.
 
@@ -295,7 +295,7 @@ struct MakeInput {
     /// With `media`: sequential takes (1–8, incrementing seeds). Only when asked for options.
     #[schemars(range(min = 1, max = 8))]
     rolls: Option<u32>,
-    /// Fast synchronous neural lookdev preview (`POST /v1/preview`, `still` or clip, `auto` permissions).
+    /// Fast synchronous neural lookdev preview (`still` or clip, `auto` permissions).
     preview: Option<super::harness::PreviewInput>,
     /// With `preview`: sequence id (default: first sequence).
     sequence: Option<String>,

@@ -8,7 +8,7 @@
 //! the frame's world as JSON ([`StreamC`]): camera, clock, lights, the entities in view, the
 //! sound under it, the paired references and the [`PosteriorPolicy`]. The tensors of A and B,
 //! and the training-only ones beside them, are one table, [`CATALOG`], that `GET
-//! /v2/capabilities`, the generation server and `.kpb2` files all read: a tensor is the same
+//! /v2/capabilities`, a render model's server and `.kpb2` files all read: a tensor is the same
 //! dtype, channels and unit live and in a training file.
 //!
 //! | Method and path | What it does |

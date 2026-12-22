@@ -192,8 +192,11 @@ pub struct Packets {
 /// is seen at each pixel.
 struct Drawn {
     seen: Seen,
-    /// Linear Rec.709, three floats a pixel.
+    /// Linear Rec.709, three floats a pixel: all of the light, or where `beside` holds the rest
+    /// of it, what comes straight from a light.
     rgb: Vec<f32>,
+    /// The light that is not `rgb`'s, by the tensor it goes in ([`BESIDE`]).
+    beside: Option<[Vec<f32>; 4]>,
     /// How much of each pixel the meshes cover, one float a pixel.
     alpha: Vec<f32>,
 }
@@ -301,9 +304,8 @@ impl Packets {
 
     /// The paired reference that sequence frame `frame` is of the mesh clip `clip`.
     ///
-    /// `ref_rgb` is the frame's light as the packet of that frame has it (`direct_radiance`,
-    /// which is also what an anchor frame of a held-out file observes of itself), the whole
-    /// picture. `ref_canonical_xyz` is that frame's `canonical_xyz`, bit for bit, where the
+    /// `ref_rgb` is all of the frame's light (which is also what an anchor frame of a held-out file
+    /// observes of itself), the whole picture. `ref_canonical_xyz` is that frame's `canonical_xyz`, bit for bit, where the
     /// mask keeps a pixel and NaN elsewhere, so that another mesh's places, which are in its own
     /// rest frame, are not read as this one's. `ref_mask` keeps a pixel whose surface is the
     /// clip's and has a place at rest, and which is the light of that surface alone: the scene's
@@ -328,7 +330,7 @@ impl Packets {
                 whole.start, whole.end
             ));
         }
-        let drawn = self.draw(frame);
+        let drawn = self.draw(frame, false);
         let seen = &drawn.seen;
         let pixels = seen.pixels();
         let metres = self.metres as f32;
@@ -449,9 +451,12 @@ impl Packets {
     /// The packet of sequence frame `frame` as a session sends it, its continuity from the frame
     /// this sent before it ([`continuity_after`]): every tensor `[1, H, W, C]`.
     pub fn request(&mut self, frame: i64) -> FrameRequest {
-        let drawn = self.draw(frame);
+        let drawn = self.draw(frame, self.compositor.has_indirect_light());
         let stream_c = self.stream_c(&drawn.seen);
         let mut tensors = vec![radiance("direct_radiance", &drawn.rgb, self.size())];
+        for (name, light) in BESIDE.iter().zip(drawn.beside.iter().flatten()) {
+            tensors.push(radiance(name, light, self.size()));
+        }
         tensors.extend(self.geometry(&drawn.seen));
         FrameRequest {
             seq_id: frame.max(0) as u64,
@@ -460,10 +465,18 @@ impl Packets {
         }
     }
 
-    fn draw(&self, frame: i64) -> Drawn {
+    /// Frame `frame` as the engine draws it, its light `in_parts` or whole.
+    fn draw(&self, frame: i64, in_parts: bool) -> Drawn {
         let at = self.sequence.rate.time_of(frame);
         let scale = self.options.scale;
-        let picture = self.compositor.scene_radiance(at, scale);
+        let (picture, beside) = if in_parts {
+            let light = self.compositor.scene_radiance_parts(at, scale);
+            let (diffuse, specular) = (light.indirect_diffuse, light.indirect_specular);
+            let beside = [diffuse, specular, light.volume, light.subsurface];
+            (light.direct, Some(beside))
+        } else {
+            (self.compositor.scene_radiance(at, scale), None)
+        };
         let aovs = self.compositor.mesh_aovs(at, scale);
         Drawn {
             seen: Seen {
@@ -474,6 +487,7 @@ impl Packets {
                 clips: aovs.clips,
             },
             rgb: picture.rgb,
+            beside,
             alpha: picture.alpha,
         }
     }
@@ -933,6 +947,16 @@ const PLAIN: [&str; 7] = [
     "motion_fwd",
     "entity_id",
 ];
+/// After `direct_radiance`, where the document asks for light by way of other surfaces: the light
+/// that did not come straight from a light, which is then not in `direct_radiance`. A held-out file
+/// has none of them, all of its light being in `direct_radiance`: they would show a model of a
+/// target frame what it is to make.
+const BESIDE: [&str; 4] = [
+    "indirect_diffuse",
+    "indirect_specular",
+    "volume_radiance",
+    "sss_radiance",
+];
 const HELD_OUT: [&str; 9] = [
     "footage_rgb",
     "footage_alpha",
@@ -1067,10 +1091,13 @@ fn write_pack(
     let count = u32::try_from(range.end - range.start)
         .map_err(|_| "too many frames for one file".to_owned())?;
     let size = packets.size();
-    let names: Vec<&str> = match options.holdout {
+    let mut names: Vec<&str> = match options.holdout {
         Some(_) => PLAIN.iter().chain(HELD_OUT.iter()).copied().collect(),
         None => PLAIN.to_vec(),
     };
+    if options.holdout.is_none() && packets.compositor.has_indirect_light() {
+        names.splice(1..1, BESIDE);
+    }
     let held = options
         .holdout
         .as_ref()
@@ -1133,7 +1160,7 @@ fn write_pack(
             for index in 0..count {
                 for needed in held.anchors_of(index).iter().chain(std::iter::once(&index)) {
                     if !kept.contains_key(needed) {
-                        let drawn = packets.draw(range.start + i64::from(*needed));
+                        let drawn = packets.draw(range.start + i64::from(*needed), false);
                         fits.insert(*needed, fit_meshes(&drawn.seen));
                         kept.insert(*needed, drawn);
                     }
@@ -1226,7 +1253,7 @@ fn write_pack(
         extra["kerf"]["refs"] = json!({
             "held": refs,
             "tensors": "ref_rgb, ref_canonical_xyz and ref_mask hold one [1, H, W, C] a reference, in the order of `held`, not one a frame: each frame's stream_c.paired_refs names every reference by the SHA-256 of those bytes, which a session is sent as slabs",
-            "ref_rgb": "the light of the reference's frame, as direct_radiance of that frame: the whole picture",
+            "ref_rgb": "the light of the reference's frame: the whole picture, which is direct_radiance of that frame with indirect_diffuse, indirect_specular, volume_radiance and sss_radiance added where the file holds them",
             "ref_canonical_xyz": "canonical_xyz of the reference's frame where ref_mask keeps a pixel, NaN elsewhere: metres on the reference's clip at rest, in the gauge said with it",
             "ref_mask": "255 where the pixel's surface is the reference's clip, has a place at rest, the scene's light covers the pixel whole and every subsample of it is covered; 0 elsewhere",
             "gauge": "rest_box_m is the least and greatest corner of the clip's mesh at rest, in the axes of canonical_xyz; clip_height_m the clip's height at its first frame, which sizes the mesh; both in metres of metres_per_frame_height. Places at rest of two references are one space only where all three agree",

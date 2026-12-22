@@ -1,5 +1,6 @@
 //! kerf-compose's integration tests, one test binary: each former test file is a module, so the compositor and wgpu link once.
 
+mod bounce;
 mod catalog_cost;
 mod compose;
 mod deep;

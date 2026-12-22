@@ -46,9 +46,11 @@
 
 use super::*;
 use kerf_geom::place::lifted;
+use mesh::indirect::{Bounce, Indirect, LightPart};
 
 mod gltf;
 mod handles_query;
+mod irradiance;
 pub(crate) mod mesh;
 mod mesh_aovs;
 pub(super) mod physics;
@@ -58,6 +60,7 @@ mod texture;
 pub(super) mod volume;
 pub(super) mod world;
 
+use irradiance::{eval_sh_order2, Irradiance};
 pub(super) use seen::Seen;
 
 /// The field of view at which a clip at z = 0 is its 2D self, in degrees.
@@ -434,35 +437,6 @@ fn parse_sh_coeffs(text: &str) -> Option<[[f32; 9]; 3]> {
     Some(out)
 }
 
-/// Evaluate real Order-2 Spherical Harmonics irradiance `max(E(n), 0)` for unit world normal
-/// `n = [nx, ny, nz]`.
-///
-/// Uses the exact unnormalized 9-term polynomial basis matching standard Ramamoorthi–Hanrahan
-/// least-squares SH normal equations (shared identically by `kerf-gpu/src/depth.wgsl::sh_eval`):
-/// `B(n) = [1.0, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1.0, nx*nz, nx*nx - ny*ny]`.
-#[inline]
-fn eval_sh_order2(coeffs: &[[f32; 9]; 3], normal: Vector) -> [f32; 3] {
-    let (x, y, z) = (normal[0] as f32, normal[1] as f32, normal[2] as f32);
-    let basis = [
-        1.0,
-        y,
-        z,
-        x,
-        x * y,
-        y * z,
-        3.0 * z * z - 1.0,
-        x * z,
-        x * x - y * y,
-    ];
-    [0, 1, 2].map(|c| {
-        let mut acc = 0.0f32;
-        for k in 0..9 {
-            acc += coeffs[c][k] * basis[k];
-        }
-        acc.max(0.0)
-    })
-}
-
 /// A light on the scene, with how much what is in its way takes of it, from 0 to 1, and how wide it
 /// is: 0 for a single ray.
 enum Light {
@@ -480,116 +454,6 @@ enum Light {
         tint: [f32; 3],
         coeffs: [[f32; 9]; 3],
     },
-}
-
-/// How much light comes to a surface facing each way, from a picture wrapped all around it as a
-/// panorama, with its middle straight ahead of the camera and its top straight up. Flat clips have no
-/// shine, so this is all of a picture that they can show.
-struct Irradiance {
-    /// Unconvolved radiance cells for specular IBL reflections (`roughness -> 0`).
-    radiance: Vec<[f32; 3]>,
-    /// Cosine-convolved diffuse irradiance cells (`roughness -> 1`).
-    /// By rows from straight up to straight down, and by columns from straight behind the camera,
-    /// going round by its right.
-    values: Vec<[f32; 3]>,
-}
-
-impl Irradiance {
-    /// Cells of the table across and down. Light this spread out holds no detail to lose.
-    const ACROSS: usize = 32;
-    const DOWN: usize = 16;
-
-    /// The way the place `(column, row)` of the table lies, by its cell's middle.
-    fn way_of(column: usize, row: usize) -> Vector {
-        let around = ((column as f64 + 0.5) / Self::ACROSS as f64 - 0.5) * std::f64::consts::TAU;
-        let down = (row as f64 + 0.5) / Self::DOWN as f64 * std::f64::consts::PI;
-        let (ring, up) = down.sin_cos();
-        [ring * around.sin(), -up, ring * around.cos()]
-    }
-
-    fn of(picture: &Image) -> Self {
-        let (across, down) = (Self::ACROSS, Self::DOWN);
-        // A few reads of the picture to a cell, which is all that a cell's worth of light needs.
-        let radiance: Vec<[f32; 3]> = (0..across * down)
-            .into_par_iter()
-            .map(|cell| {
-                let (column, row) = (cell % across, cell / across);
-                let mut sum = [0.0f32; 3];
-                for step_y in 0..4 {
-                    for step_x in 0..4 {
-                        let u = (column as f32 + (step_x as f32 + 0.5) / 4.0) / across as f32;
-                        let v = (row as f32 + (step_y as f32 + 0.5) / 4.0) / down as f32;
-                        let pixel = picture
-                            .sample_bilinear_clamped(u * picture.w as f32, v * picture.h as f32);
-                        for (sum, value) in sum.iter_mut().zip(pixel) {
-                            *sum += value;
-                        }
-                    }
-                }
-                sum.map(|value| value / 16.0)
-            })
-            .collect();
-        let values = (0..across * down)
-            .into_par_iter()
-            .map(|cell| {
-                let facing = Self::way_of(cell % across, cell / across);
-                let mut sum = [0.0f64; 3];
-                for (source, light) in radiance.iter().enumerate() {
-                    let way = Self::way_of(source % across, source / across);
-                    let cosine = dot(facing, way);
-                    if cosine <= 0.0 {
-                        continue;
-                    }
-                    // Cells near the top and bottom of a panorama cover less of what is around.
-                    let row = (source / across) as f64;
-                    let solid_angle = (std::f64::consts::TAU / across as f64)
-                        * (std::f64::consts::PI / down as f64)
-                        * ((row + 0.5) / down as f64 * std::f64::consts::PI).sin();
-                    for (sum, value) in sum.iter_mut().zip(light) {
-                        *sum += f64::from(*value) * cosine * solid_angle;
-                    }
-                }
-                sum.map(|value| (value / std::f64::consts::PI) as f32)
-            })
-            .collect();
-        Self { radiance, values }
-    }
-
-    fn sample_table(table: &[[f32; 3]], normal: Vector) -> [f32; 3] {
-        let (across, down) = (Self::ACROSS, Self::DOWN);
-        let around = normal[0].atan2(normal[2]) / std::f64::consts::TAU + 0.5;
-        let from_up = (-normal[1]).clamp(-1.0, 1.0).acos() / std::f64::consts::PI;
-        let (x, y) = (around * across as f64 - 0.5, from_up * down as f64 - 0.5);
-        let (left, top) = (x.floor(), y.floor());
-        let (right_part, lower_part) = ((x - left) as f32, (y - top) as f32);
-        let at = |column: f64, row: f64| {
-            let column = (column as i64).rem_euclid(across as i64) as usize;
-            let row = (row.max(0.0) as usize).min(down - 1);
-            table[row * across + column]
-        };
-        let mix = |a: [f32; 3], b: [f32; 3], by: f32| {
-            [
-                a[0] + (b[0] - a[0]) * by,
-                a[1] + (b[1] - a[1]) * by,
-                a[2] + (b[2] - a[2]) * by,
-            ]
-        };
-        mix(
-            mix(at(left, top), at(left + 1.0, top), right_part),
-            mix(at(left, top + 1.0), at(left + 1.0, top + 1.0), right_part),
-            lower_part,
-        )
-    }
-
-    /// The diffuse light on a surface whose outside faces along `normal`, a unit long.
-    fn toward(&self, normal: Vector) -> [f32; 3] {
-        Self::sample_table(&self.values, normal)
-    }
-
-    /// The unconvolved panorama radiance coming from `way`, a unit long (for glossy specular IBL).
-    fn radiance_toward(&self, way: Vector) -> [f32; 3] {
-        Self::sample_table(&self.radiance, way)
-    }
 }
 
 /// How far across each ray's share of a light of radius 1 is: the side of a square of its area.
@@ -745,6 +609,8 @@ pub(super) struct Scene {
     audio: [f32; 4],
     /// Sequence percussive audio onset at the scene moment, for `op=surface`.
     onset: f32,
+    /// Its light by way of other surfaces, and the part of its light that is drawn.
+    pub(super) indirect: Indirect,
 }
 
 impl Scene {
@@ -787,6 +653,7 @@ impl Scene {
         };
         let mut camera = None;
         let mut lights = Vec::new();
+        let mut indirect = Indirect::default();
         for track in sequence.tracks.iter().filter(|track| track.shows) {
             for shown in track.shown.iter().filter(|shown| shown.shows(showing)) {
                 let clip = &shown.plan.clip;
@@ -798,6 +665,12 @@ impl Scene {
                         generated(def, clip, name, at).and_then(|value| value.as_number())
                     };
                     let intensity = read("intensity").unwrap_or(1.0) as f32;
+                    let kind = generated(def, clip, "kind", at);
+                    if matches!(&kind, Some(Value::Enum(kind)) if kind == "bounce") {
+                        indirect.amount = intensity.clamp(0.0, 1.0);
+                        indirect.finest = read("size").unwrap_or(0.0);
+                        continue;
+                    }
                     let color = match generated(def, clip, "color", at) {
                         Some(Value::Color(color)) => color,
                         _ => Rgba::WHITE,
@@ -826,7 +699,7 @@ impl Scene {
                         Some(Value::Text(text)) if !text.trim().is_empty() => Some(text),
                         _ => None,
                     };
-                    lights.push(match generated(def, clip, "kind", at) {
+                    lights.push(match kind {
                         Some(Value::Enum(kind)) if kind == "ambient" => Light::Ambient(color),
                         Some(Value::Enum(kind)) if kind == "environment" => match image {
                             Some(track) => Light::Environment(color, track, None),
@@ -1138,6 +1011,7 @@ impl Scene {
             materials,
             audio,
             onset,
+            indirect,
         }
     }
 
@@ -1250,6 +1124,7 @@ impl Scene {
     /// guide passes never poison `Pass::Picture` with `Material::DEFAULT`.
     pub(super) fn bare(mut self) -> Self {
         self.lights.clear();
+        self.indirect = Indirect::default();
         self.casters.clear();
         self.standing = mesh::InTheWay::default();
         self.aperture = 0.0;
@@ -1274,6 +1149,7 @@ impl Scene {
             materials: self.materials.clone(),
             audio: self.audio,
             onset: self.onset,
+            indirect: Indirect::default(),
         }
     }
 
@@ -1607,37 +1483,46 @@ impl Scene {
         normal: Vector,
         outside: bool,
     ) -> [f32; 3] {
-        self.shade_with_material(
+        self.shade_as(
+            (self.indirect.part, true),
+            self.camera.eye,
             receiver,
-            PartMaterial::from_clip(self.material(receiver)),
-            albedo,
-            at,
-            normal,
+            (PartMaterial::from_clip(self.material(receiver)), albedo),
+            (at, normal),
             outside,
         )
     }
 
     /// Evaluate Cook–Torrance GGX PBR with an explicit resolved [`PartMaterial`] (supporting
     /// per-part glTF `metallicFactor`/`roughnessFactor`/`emissiveFactor` + analytical 3-band
-    /// hemisphere IBL + unconvolved specular environment radiance).
-    pub(super) fn shade_with_material(
+    /// hemisphere IBL + unconvolved specular environment radiance): the `part` of its light asked
+    /// for, as `eye` sees it, less what a matt surface sends on where that is not `matt`'s to say.
+    pub(super) fn shade_as(
         &self,
+        (part, matt): (LightPart, bool),
+        eye: Vector,
         receiver: &Id,
-        mat: PartMaterial,
-        albedo: [f32; 3],
-        at: Vector,
-        normal: Vector,
+        (mat, albedo): (PartMaterial, [f32; 3]),
+        (at, normal): (Vector, Vector),
         outside: bool,
     ) -> [f32; 3] {
+        let direct = part.has(LightPart::Direct);
+        if !matt && (mat.is_legacy() || self.lights.is_empty()) {
+            return [0.0; 3];
+        }
         if mat.is_legacy() {
-            return match self.lit_by(receiver, at, normal, outside) {
+            return match self.lit_by(part, receiver, at, normal, outside) {
                 Some(light) => [0, 1, 2].map(|c| albedo[c] * light[c]),
-                None => albedo,
+                None if direct => albedo,
+                None => [0.0; 3],
             };
         }
         let emissive = mat.clip_emissive.max(0.0);
         let emissive_rgb = mat.emissive_rgb.map(|v| v.max(0.0));
         if self.lights.is_empty() {
+            if !direct {
+                return [0.0; 3];
+            }
             let gain = 1.0 + emissive;
             return [
                 albedo[0] * gain + emissive_rgb[0],
@@ -1647,7 +1532,7 @@ impl Scene {
         }
         let roughness = mat.roughness.clamp(0.045, 1.0);
         let metallic = mat.metallic.clamp(0.0, 1.0);
-        let v = unit(minus(self.camera.eye, at));
+        let v = unit(minus(eye, at));
         let n = if outside || dot(v, normal) >= 0.0 {
             normal
         } else {
@@ -1656,7 +1541,10 @@ impl Scene {
         let n_dot_v = (dot(n, v) as f32).max(1e-4);
         let alpha = roughness * roughness;
         let f0 = [0, 1, 2].map(|c| (0.04 + (albedo[c] - 0.04) * metallic).clamp(0.0, 1.0));
-        let diffuse_albedo = [0, 1, 2].map(|c| albedo[c] * (1.0 - metallic));
+        let diffuse_albedo = match matt {
+            true => [0, 1, 2].map(|c| albedo[c] * (1.0 - metallic)),
+            false => [0.0; 3],
+        };
         let [ab_x, ab_y] = env_brdf_approx(roughness, n_dot_v);
         let e_ss = (ab_x + ab_y).clamp(0.05, 1.0);
         let ms_ratio = (1.0 - e_ss) / e_ss;
@@ -1677,8 +1565,31 @@ impl Scene {
             1.0
         };
         let mut sum = [0.0f32; 3];
+        // What is all around comes by the probes as far as there are any.
+        let (of_diffuse, of_glossy) = (
+            part.share(LightPart::IndirectDiffuse),
+            part.share(LightPart::IndirectSpecular),
+        );
+        let by_probes = self.by_probes();
+        if let Some((bounce, amount)) = by_probes.filter(|_| of_diffuse + of_glossy > 0.0) {
+            let diffuse = bounce.diffuse(self, at, n);
+            let glossy = match of_glossy > 0.0 {
+                true => bounce.glossy(self, at, n, v, roughness),
+                false => [0.0; 3],
+            };
+            for c in 0..3 {
+                sum[c] += (k_d_ibl[c] * diffuse[c] * of_diffuse
+                    + r_spec_ibl[c] * glossy[c] * of_glossy)
+                    * amount
+                    * occ;
+            }
+        }
+        let by_itself = by_probes.map_or(1.0, |(_, amount)| 1.0 - amount);
+        let k_d_ibl = k_d_ibl.map(|share| share * of_diffuse * by_itself);
+        let r_spec_ibl = r_spec_ibl.map(|share| share * of_glossy * by_itself);
         for light in &self.lights {
             match light {
+                Light::Point(..) | Light::Directional(..) if !direct => {}
                 Light::Ambient(color) => {
                     // Isotropic white-furnace uniform dome: `L_env(omega) = color` everywhere so
                     // conductors (`metallic=1, albedo=1`) conserve unit energy across all roughness.
@@ -1791,10 +1702,27 @@ impl Scene {
                 }
             }
         }
+        if !direct {
+            return sum;
+        }
         [0, 1, 2].map(|c| sum[c] + albedo[c] * emissive + emissive_rgb[c])
     }
 
-    fn lit_by(&self, receiver: &Id, at: Vector, normal: Vector, outside: bool) -> Option<[f32; 3]> {
+    /// The probes that say what comes by way of other surfaces, and how much is left to them.
+    fn by_probes(&self) -> Option<(&Bounce, f32)> {
+        let bounce = self.indirect.bounce.as_ref()?;
+        (self.indirect.amount > 0.0).then_some((bounce, self.indirect.amount))
+    }
+
+    /// The `part` of the light a matt white surface sends on.
+    fn lit_by(
+        &self,
+        part: LightPart,
+        receiver: &Id,
+        at: Vector,
+        normal: Vector,
+        outside: bool,
+    ) -> Option<[f32; 3]> {
         if self.lights.is_empty() {
             return None;
         }
@@ -1806,9 +1734,19 @@ impl Scene {
             }
         };
         let mut sum = [0.0f32; 3];
+        let mut by_itself = part.share(LightPart::IndirectDiffuse);
+        if let Some((bounce, amount)) = self.by_probes().filter(|_| by_itself > 0.0) {
+            let seen = outside || dot(minus(self.camera.eye, at), normal) >= 0.0;
+            let normal = if seen { normal } else { times(normal, -1.0) };
+            sum = bounce.diffuse(self, at, normal).map(|light| light * amount);
+            by_itself = 1.0 - amount;
+        }
         for light in &self.lights {
             let (color, facing, through) = match light {
-                Light::Ambient(color) => (color, 1.0, 1.0),
+                Light::Point(..) | Light::Directional(..) if !part.has(LightPart::Direct) => {
+                    continue
+                }
+                Light::Ambient(color) => (color, 1.0, by_itself),
                 Light::Environment(color, _, table) => {
                     let Some(table) = table else {
                         continue;
@@ -1817,7 +1755,7 @@ impl Scene {
                     let seen = outside || dot(minus(self.camera.eye, at), normal) >= 0.0;
                     let light = table.toward(if seen { normal } else { times(normal, -1.0) });
                     for ((sum, light), color) in sum.iter_mut().zip(light).zip(color) {
-                        *sum += light * color;
+                        *sum += light * color * by_itself;
                     }
                     continue;
                 }
@@ -1826,7 +1764,7 @@ impl Scene {
                     let n = if seen { normal } else { times(normal, -1.0) };
                     let diff_sh = eval_sh_order2(coeffs, n);
                     for ((sum, light), color) in sum.iter_mut().zip(diff_sh).zip(tint) {
-                        *sum += light * color;
+                        *sum += light * color * by_itself;
                     }
                     continue;
                 }

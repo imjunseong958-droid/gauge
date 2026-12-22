@@ -232,6 +232,38 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
     assert!(report.f16_infinite.is_empty(), "{:?}", report.f16_infinite);
 }
 
+#[test]
+fn a_document_with_bounced_light_is_packed_in_the_parts_of_its_light() {
+    let project =
+        scene("  track gi video\n    clip gi gen=light@1 at=0f dur=6f\n      set kind=bounce\n");
+    let (bytes, report) = packed(&project, &options(None));
+    let mut names = PLAIN.to_vec();
+    names.splice(1..1, BESIDE);
+    assert_eq!(report.tensors, names);
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let whole = compositor_of(&project).scene_radiance(Rate::FPS_24.time_of(2), 1.0);
+    let parts: Vec<Vec<u16>> = std::iter::once("direct_radiance")
+        .chain(BESIDE)
+        .map(|name| halves(slice(&file, name, 2)))
+        .collect();
+    for (at, light) in whole.rgb.iter().enumerate() {
+        let sum: f32 = parts.iter().map(|part| f32_from_f16(part[at])).sum();
+        assert!(
+            (sum - light).abs() < 2e-3 * light.max(1.0),
+            "{sum} for {light}"
+        );
+    }
+    assert!(parts[1].iter().any(|light| f32_from_f16(*light) > 0.01));
+
+    // A held-out file shows no part of a target frame's own light.
+    let held = HoldoutOptions::default();
+    let (_, report) = packed(&project, &options(Some(held)));
+    assert!(!report
+        .tensors
+        .iter()
+        .any(|name| BESIDE.contains(&name.as_str())));
+}
+
 /// The entities of a packed file: each clip's `inst_id`.
 #[test]
 fn a_length_is_in_the_metres_the_document_says_unless_another_is_asked() {

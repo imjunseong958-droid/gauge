@@ -7,8 +7,8 @@
 //! (automatically accelerated by `GEODE 0003` when installed).
 
 use super::{
-    add3, dot3, eval_sky_env, ground_albedo_at, mul3, normalize_or, shade_direct_pbr_only,
-    DirectLightEnv, GiIrradianceLookup, GiSceneRef, SurfaceMaterial,
+    add3, dot3, ground_albedo_at, mul3, normalize_or, DirectLightEnv, GiIrradianceLookup,
+    GiSceneRef, SurfaceMaterial,
 };
 use kerf_sim::accel::{
     solve_spd_scalar_pcg, PhysicsAccelerator, PhysicsCouplingKind, ScalarSpdPreconditioner,
@@ -17,6 +17,19 @@ use kerf_sim::accel::{
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// How far ahead of the plane through `p` facing `n` a level 0 probe is, in cells. One behind it
+/// may be inside what `p` is on, and sees only that; from one ahead, no way to `n`'s side meets a
+/// convex thing the plane touches, so that nothing convex darkens itself.
+#[inline]
+fn ahead_of(key: ProbeKey, cell0: f64, p: [f64; 3], n: [f64; 3]) -> f64 {
+    let at = probe_center(key, cell0);
+    dot3(n, [at[0] - p[0], at[1] - p[1], at[2] - p[2]]) / cell0
+}
+
+/// How far behind the plane of a visible hit a probe is still made, in cells, for the places
+/// between hits.
+const PROBES_BEHIND: f64 = -0.25;
 
 /// `(ix, iy, iz, side)` where `side` is `0..6` (±X, ±Y, ±Z) at level 0 and `6` (isotropic) above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -107,6 +120,9 @@ impl SplitRadianceCascades3D {
             for slot in 0..8 {
                 let (dx, dy, dz) = cube_offset(slot);
                 let k = ProbeKey(bx + dx, by + dy, bz + dz, side);
+                if ahead_of(k, cell0, p, n) < PROBES_BEHIND {
+                    continue;
+                }
                 if let std::collections::hash_map::Entry::Vacant(e) = keys0.entry(k) {
                     e.insert(list0.len());
                     list0.push(k);
@@ -128,6 +144,7 @@ impl SplitRadianceCascades3D {
                 prev_l0: prev_l0.as_ref(),
                 dirs_l1: &dir_levels[1],
                 cell0,
+                t_far,
             };
             let (dirs1, dirs2) = (&dir_levels[1], &dir_levels[2]);
 
@@ -251,7 +268,7 @@ impl SplitRadianceCascades3D {
     /// Evaluate smooth cosine-weighted hemisphere diffuse irradiance $E(\mathbf{p}, \mathbf{n})$
     /// normalized so a uniform white sky $L \equiv 1$ gives $E \equiv 1$.
     pub fn sample_irradiance(&self, p: [f64; 3], n: [f64; 3], env: &DirectLightEnv) -> [f32; 3] {
-        sample_irradiance_from_map(&self.level0, &self.dirs_l1, self.cell0, p, n, env)
+        self.lookup_irradiance(p, n, env.ambient(n))
     }
 
     /// Radiance Cascades Path Guiding (RCPG): integrate the variance-filtered GGX microfacet lobe
@@ -264,17 +281,18 @@ impl SplitRadianceCascades3D {
         roughness: f32,
         env: &DirectLightEnv,
     ) -> [f32; 3] {
-        let v = normalize_or(view, n);
-        let r = roughness.clamp(0.04, 1.0);
-        sample_level0_weighted(&self.level0, self.cell0, p, n, env, |rad_bins| {
-            integrate_ggx_lobe(rad_bins, &self.dirs_l1, n, v, r)
-        })
+        self.lookup_glossy_ggx(p, n, view, roughness, env.ambient(n))
+    }
+
+    /// [`Self::sample_irradiance`] in `scene`, whose own light stands in where no probe is.
+    pub fn irradiance_in(&self, scene: &GiSceneRef<'_>, p: [f64; 3], n: [f64; 3]) -> [f32; 3] {
+        self.lookup_irradiance(p, n, scene.ambient(n))
     }
 }
 
 impl GiIrradianceLookup for SplitRadianceCascades3D {
-    fn lookup_irradiance(&self, p: [f64; 3], n: [f64; 3], env: &DirectLightEnv) -> [f32; 3] {
-        self.sample_irradiance(p, n, env)
+    fn lookup_irradiance(&self, p: [f64; 3], n: [f64; 3], otherwise: [f32; 3]) -> [f32; 3] {
+        sample_irradiance_from_map(&self.level0, &self.dirs_l1, self.cell0, p, n, otherwise)
     }
 
     fn lookup_glossy_ggx(
@@ -283,9 +301,13 @@ impl GiIrradianceLookup for SplitRadianceCascades3D {
         n: [f64; 3],
         view: [f64; 3],
         roughness: f32,
-        env: &DirectLightEnv,
+        otherwise: [f32; 3],
     ) -> [f32; 3] {
-        self.sample_glossy_ggx(p, n, view, roughness, env)
+        let v = normalize_or(view, n);
+        let r = roughness.clamp(0.04, 1.0);
+        sample_level0_weighted(&self.level0, self.cell0, p, n, otherwise, |rad_bins| {
+            integrate_ggx_lobe(rad_bins, &self.dirs_l1, n, v, r)
+        })
     }
 }
 
@@ -320,21 +342,15 @@ fn corner_weight(d: (i32, i32, i32), t: [f32; 3]) -> f32 {
     wx * wy * wz
 }
 
-#[inline]
-fn fallback_ambient(n: [f64; 3], env: &DirectLightEnv) -> [f32; 3] {
-    let up = (0.5 * n[1] + 0.5).clamp(0.0, 1.0) as f32;
-    [0, 1, 2].map(|c| env.ground_ambient[c] * (1.0 - up) + env.sky_ambient[c] * up)
-}
-
 fn sample_irradiance_from_map(
     level0: &HashMap<ProbeKey, Vec<[f32; 3]>>,
     dirs: &[[f64; 3]],
     cell0: f64,
     p: [f64; 3],
     n: [f64; 3],
-    env: &DirectLightEnv,
+    otherwise: [f32; 3],
 ) -> [f32; 3] {
-    sample_level0_weighted(level0, cell0, p, n, env, |rb| {
+    sample_level0_weighted(level0, cell0, p, n, otherwise, |rb| {
         integrate_cosine_hemisphere(rb, dirs, n)
     })
 }
@@ -344,20 +360,21 @@ fn sample_level0_weighted<F: Fn(&[[f32; 3]]) -> [f32; 3]>(
     cell0: f64,
     p: [f64; 3],
     n: [f64; 3],
-    env: &DirectLightEnv,
+    otherwise: [f32; 3],
     eval_probe: F,
 ) -> [f32; 3] {
     if level0.is_empty() {
-        return fallback_ambient(n, env);
+        return otherwise;
     }
     let side = normal_side_bucket(n);
     let ((bx, by, bz), t) = trilinear_cell(add3(p, mul3(n, 0.12 * cell0)), cell0);
     let (mut irrad_sum, mut w_sum) = ([0.0f32; 3], 0.0f32);
     for slot in 0..8 {
         let d = cube_offset(slot);
-        let w = corner_weight(d, t);
+        let key = ProbeKey(bx + d.0, by + d.1, bz + d.2, side);
+        let w = corner_weight(d, t) * ahead_of(key, cell0, p, n).max(0.0) as f32;
         if w > 1e-6
-            && let Some(rad_bins) = level0.get(&ProbeKey(bx + d.0, by + d.1, bz + d.2, side))
+            && let Some(rad_bins) = level0.get(&key)
         {
             let e = eval_probe(rad_bins);
             for c in 0..3 {
@@ -369,7 +386,7 @@ fn sample_level0_weighted<F: Fn(&[[f32; 3]]) -> [f32; 3]>(
     if w_sum > 1e-6 {
         [0, 1, 2].map(|c| irrad_sum[c] / w_sum)
     } else {
-        fallback_ambient(n, env)
+        otherwise
     }
 }
 
@@ -435,6 +452,8 @@ struct GiTraceCtx<'a> {
     prev_l0: Option<&'a HashMap<ProbeKey, Vec<[f32; 3]>>>,
     dirs_l1: &'a [[f64; 3]],
     cell0: f64,
+    /// As far as light is looked for.
+    t_far: f64,
 }
 
 fn trace_gi_segment(
@@ -480,7 +499,7 @@ fn trace_gi_segment(
 
     if !hit_any {
         let rad = if miss_returns_sky {
-            eval_sky_env(dir, &scene.light_env)
+            scene.sky(dir)
         } else {
             [0.0; 3]
         };
@@ -489,30 +508,7 @@ fn trace_gi_segment(
 
     let p_hit = add3(orig, mul3(dir, best_t));
     let view = [-dir[0], -dir[1], -dir[2]];
-    let shadow = if !scene.enable_shadows {
-        1.0
-    } else if scene.light_env.light_dir[1] < 0.0 {
-        0.0
-    } else {
-        scene.bvh.cone_visibility_ignoring(
-            p_hit,
-            hit_n,
-            hit_n,
-            scene.light_env.light_dir,
-            0.0,
-            1,
-            1e-4,
-            hit_tri,
-        ) as f32
-    };
-    let mut rad = shade_direct_pbr_only(
-        hit_n,
-        view,
-        &hit_mat,
-        scene.light_env.light_dir,
-        scene.light_env.light_radiance,
-        shadow,
-    );
+    let mut rad = scene.direct_light(p_hit, hit_n, view, &hit_mat, hit_tri);
     let diff_scale = (1.0 - hit_mat.metallic) * (1.0 - hit_mat.transmission);
     let rho = [0, 1, 2].map(|c| (diff_scale * hit_mat.albedo[c]).clamp(0.0, 0.92));
     if let Some(prev_map) = ctx.prev_l0 {
@@ -522,13 +518,13 @@ fn trace_gi_segment(
             ctx.cell0,
             p_hit,
             hit_n,
-            &scene.light_env,
+            scene.ambient(hit_n),
         );
         for c in 0..3 {
             rad[c] += rho[c] * irrad[c];
         }
     } else {
-        let amb = fallback_ambient(hit_n, &scene.light_env);
+        let amb = scene.ambient(hit_n);
         for c in 0..3 {
             rad[c] += rho[c] * amb[c] * 0.5;
         }
@@ -587,6 +583,12 @@ fn merge_trilinear_fix(
     coarse: &[Vec<ProbeBin>],
 ) -> ProbeBin {
     let MergeRay(p0, d, t_upper, fallback_len, dir_idx) = ray;
+    let (near, hit, rho) = trace_gi_segment(ctx, p0, d, (1e-4, fallback_len.max(2e-4)), false);
+    if hit {
+        return ProbeBin::new(near, 0.0, rho);
+    }
+    // On from there by the coarse probes the ray can go over to: one behind something says
+    // nothing of this ray.
     let (mut acc, mut w_sum) = (ProbeBin::default(), 0.0f32);
     for &StencilCorner(c_idx, c_center, c_w) in stencil {
         if c_w <= 1e-6 {
@@ -600,13 +602,14 @@ fn merge_trilinear_fix(
         } else {
             (d, fallback_len.max(1e-4))
         };
-        let (r_seg, hit, rho_seg) = trace_gi_segment(ctx, p0, seg_dir, (1e-4, len), false);
-        let b = if hit {
-            ProbeBin::new(r_seg, 0.0, rho_seg)
-        } else if let Some(idx) = c_idx {
+        let under = p0[1].min(p1[1]) < ctx.scene.ground_y;
+        if under || ctx.scene.bvh.first_hit(p0, seg_dir, 1e-4, len).is_some() {
+            continue;
+        }
+        let b = if let Some(idx) = c_idx {
             coarse[idx][dir_idx]
         } else {
-            ProbeBin::new(eval_sky_env(seg_dir, &ctx.scene.light_env), 1.0, [0.0; 3])
+            ProbeBin::new(ctx.scene.sky(seg_dir), 1.0, [0.0; 3])
         };
         acc.add_scaled(b, c_w);
         w_sum += c_w;
@@ -614,7 +617,7 @@ fn merge_trilinear_fix(
     if w_sum > 1e-6 {
         acc.scaled(1.0 / w_sum)
     } else {
-        let (rad, hit, rho) = trace_gi_segment(ctx, p0, d, (1e-4, fallback_len.max(2e-4)), true);
+        let (rad, hit, rho) = trace_gi_segment(ctx, p0, d, (1e-4, ctx.t_far), true);
         ProbeBin::new(rad, if hit { 0.0 } else { 1.0 }, rho)
     }
 }
@@ -938,6 +941,7 @@ mod tests {
                 ground_ambient: [0.1, 0.1, 0.1],
             },
             enable_shadows: true,
+            lighting: None,
         };
         let hits = vec![([0.3, 0.02, 0.0], [0.0, 1.0, 0.0])];
         let rc = SplitRadianceCascades3D::build(&scene, &hits, 0.35, 1);
@@ -1035,6 +1039,7 @@ mod tests {
                 ground_ambient: [0.0, 0.0, 0.0],
             },
             enable_shadows: true,
+            lighting: None,
         };
         let lit_pt = ([-0.6, 0.05, 0.0], [0.0, 1.0, 0.0]);
         let lit_wall = ([-0.1, 1.2, 0.0], [-1.0, 0.0, 0.0]);
@@ -1071,6 +1076,7 @@ mod tests {
                 ground_ambient: [1.0, 1.0, 1.0],
             },
             enable_shadows: false,
+            lighting: None,
         };
         let rc_sky = SplitRadianceCascades3D::build_with_geode_dsa(
             &sky_scene,

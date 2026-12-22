@@ -29,17 +29,94 @@ pub struct GiSceneRef<'a> {
     pub ground_y: f64,
     pub light_env: DirectLightEnv,
     pub enable_shadows: bool,
+    /// What lights the triangles in place of `light_env`, where that is more than one key light
+    /// and a sky.
+    pub lighting: Option<&'a dyn SceneLighting>,
 }
 
+/// How a scene with lights of its own lights the surfaces that rays through it meet.
+pub trait SceneLighting: Sync {
+    /// The light that leaves triangle `tri` at `p`, which faces `n`, toward `view`: what it gives
+    /// off and what comes straight from a light, none that another surface sent it.
+    fn leaving(&self, tri: u32, p: [f64; 3], n: [f64; 3], view: [f64; 3]) -> [f32; 3];
+    /// The light from the way `dir`, where nothing is in it.
+    fn from_afar(&self, dir: [f64; 3]) -> [f32; 3];
+    /// The cosine-weighted mean of [`Self::from_afar`] over what a surface facing `n` sees.
+    fn all_around(&self, n: [f64; 3]) -> [f32; 3];
+}
+
+impl GiSceneRef<'_> {
+    fn direct_light(
+        &self,
+        p: [f64; 3],
+        n: [f64; 3],
+        view: [f64; 3],
+        mat: &SurfaceMaterial,
+        tri: Option<u32>,
+    ) -> [f32; 3] {
+        if let (Some(lighting), Some(tri)) = (self.lighting, tri) {
+            return lighting.leaving(tri, p, n, view);
+        }
+        let to_light = self.light_env.light_dir;
+        let shadow = if !self.enable_shadows {
+            1.0
+        } else if to_light[1] < 0.0 {
+            0.0
+        } else {
+            self.bvh
+                .cone_visibility_ignoring(p, n, n, to_light, 0.0, 1, 1e-4, tri) as f32
+        };
+        shade_direct_pbr_only(
+            n,
+            view,
+            mat,
+            to_light,
+            self.light_env.light_radiance,
+            shadow,
+        )
+    }
+
+    fn sky(&self, dir: [f64; 3]) -> [f32; 3] {
+        match self.lighting {
+            Some(lighting) => lighting.from_afar(dir),
+            None => eval_sky_env(dir, &self.light_env),
+        }
+    }
+
+    fn ambient(&self, n: [f64; 3]) -> [f32; 3] {
+        match self.lighting {
+            Some(lighting) => lighting.all_around(n),
+            None => self.light_env.ambient(n),
+        }
+    }
+}
+
+impl SplitRadianceCascades3D {
+    /// The light a surface at `p` of `roughness`, facing `n`, gathers in its glossy lobe toward
+    /// `view`: from the probes where it is rough, along a mirrored ray of `scene` where smooth.
+    pub fn reflected_in(
+        &self,
+        scene: &GiSceneRef<'_>,
+        p: [f64; 3],
+        n: [f64; 3],
+        view: [f64; 3],
+        roughness: f32,
+    ) -> [f32; 3] {
+        let in_dir = [-view[0], -view[1], -view[2]];
+        secondary::reflected_radiance(scene, Some(self), (p, n, in_dir), roughness, 0.0, None, 1)
+    }
+}
+
+/// Indirect light at a place, `otherwise` where nothing is known of it.
 pub(super) trait GiIrradianceLookup: Sync {
-    fn lookup_irradiance(&self, p: [f64; 3], n: [f64; 3], env: &DirectLightEnv) -> [f32; 3];
+    fn lookup_irradiance(&self, p: [f64; 3], n: [f64; 3], otherwise: [f32; 3]) -> [f32; 3];
     fn lookup_glossy_ggx(
         &self,
         p: [f64; 3],
         n: [f64; 3],
         view: [f64; 3],
         roughness: f32,
-        env: &DirectLightEnv,
+        otherwise: [f32; 3],
     ) -> [f32; 3];
 }
 
@@ -209,6 +286,12 @@ impl DirectLightEnv {
             sky_ambient: ambient,
             ground_ambient: [ambient[0] * 0.35, ambient[1] * 0.35, ambient[2] * 0.35],
         }
+    }
+
+    /// The sky and ground fill a surface facing `n` sees.
+    fn ambient(&self, n: [f64; 3]) -> [f32; 3] {
+        let up = (0.5 * n[1] + 0.5).clamp(0.0, 1.0) as f32;
+        [0, 1, 2].map(|c| self.ground_ambient[c] * (1.0 - up) + self.sky_ambient[c] * up)
     }
 }
 
@@ -589,6 +672,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
         ground_y: input.ground_y,
         light_env: input.light_env,
         enable_shadows: input.config.enable_shadows,
+        lighting: None,
     };
     let gi_cache = input.config.enable_split_rc_gi.then(|| {
         SplitRadianceCascades3D::build(

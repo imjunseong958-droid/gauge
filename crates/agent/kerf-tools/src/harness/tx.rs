@@ -427,7 +427,7 @@ pub(crate) struct SetSoftSurface {
     pub(crate) friction: Option<f64>,
 }
 
-/// `gen=light@1` (updates `clip` or adds on `track`/`at`/`dur`; `kind`: `point|ambient|directional|environment|sh`; `shCoeffs`: 27 numbers).
+/// `gen=light@1` (updates `clip` or adds on `track`/`at`/`dur`; `kind`: `point|ambient|directional|environment|sh|bounce`; `shCoeffs`: 27 numbers).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct UpsertLight {

@@ -753,6 +753,19 @@ class ProjectMeshTexturesTests(unittest.TestCase):
         self.assertNotIn("albedo_out", proj.shadow_albedo)
         self.assertNotIn("ghosting_out", proj.displacement)
 
+        # Nothing else is there to light the wall, so nothing tells the unit of the light.
+        between = project_mesh_textures(
+            positions,
+            uvs,
+            triangles,
+            obs,
+            width=16,
+            height=16,
+            normals=normals,
+            shadow_albedo={"interreflections": True},
+        )
+        self.assertFalse(between.shadow_albedo["absolute"])
+
         with self.assertRaises(ValueError):
             render_vdtm_view(positions, triangles, obs, k_nearest=0, width=8, height=8)
         with self.assertRaises(ValueError):

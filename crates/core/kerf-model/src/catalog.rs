@@ -1047,7 +1047,7 @@ fn builtin_catalog() -> Catalog {
         .param(P::number("tone", 0.45).range(0.0, 1.0))
         .param(P::number("rate", 0.5).range(0.05, 10.0).unit("Hz"))
         .param(P::number("decay", 2.2).range(0.1, 12.0).unit("s"))
-        .param(P::number("seed", 1.0))
+        .param(P::number("seed", 1.0).range(0.0, 1_000_000.0))
         .param(P::number("mix", 1.0).range(0.0, 1.0)),
         FxDef::new(
             "audio.kernel",
@@ -1122,7 +1122,7 @@ fn builtin_catalog() -> Catalog {
         .param(P::file("file", &["json"]).doc("`Score` JSON sidecar."))
         .param(P::number("bpm", 120.0).range(10.0, 960.0))
         .param(P::number("start_beat", 0.0).range(0.0, 1_000_000.0))
-        .param(P::number("seed", 1.0))
+        .param(P::number("seed", 1.0).range(0.0, 1_000_000.0))
         .param(P::number("tail_s", 1.5).range(0.0, 60.0).unit("s")),
         FxDef::new(
             "audio.sfx",

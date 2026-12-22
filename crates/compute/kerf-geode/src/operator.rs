@@ -803,7 +803,7 @@ impl SpdOperator for GeodeLinearOperator {
 }
 
 /// Track 9/20 Exact 2-Block SPD Schur-Complement Saddle-Point Preconditioner sharing ONE
-/// residual-free GEODE 0003 weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
+/// residual-free GEODE 0004 weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
 pub struct GeodeSaddlePointOperator {
     pub op_primal: GeodeLinearOperator,
     pub op_dual: GeodeLinearOperator,

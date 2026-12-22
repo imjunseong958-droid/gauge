@@ -1,4 +1,4 @@
-//! First-party GEODE 0003 Physics Accelerator (`kerf-geode`).
+//! First-party GEODE 0004 Physics Accelerator (`kerf-geode`).
 //!
 //! Owns GEODE's entire vertical slice — code-generated schema & 8-kernel WGSL MLP shaders from
 //! `geode/spec.py`, Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 8 Adaptive Wilsonian
@@ -51,7 +51,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Built-in trained GEODE 0003 Nano `.kmdl` capsule (3,111 FP16 parameters, 11.6 KB) compiled
+/// Built-in trained GEODE 0004 Nano `.kmdl` capsule (3,111 FP16 parameters, 11.6 KB) compiled
 /// directly into `kerf-geode`.
 ///
 /// Activated automatically by [`init_default_physics_accelerator`] whenever no external capsule
@@ -59,7 +59,7 @@ use std::sync::Arc;
 /// `~/.kerf/models/`, unless explicitly disabled (`KERF_GEODE_KMDL=off` / `0`).
 pub const EMBEDDED_GEODE_NANO_KMDL: &[u8] = include_bytes!("../models/geode_nano.kmdl");
 
-/// Parse and SHA-256-verify the built-in GEODE 0003 Nano [`ModelCapsule`].
+/// Parse and SHA-256-verify the built-in GEODE 0004 Nano [`ModelCapsule`].
 pub fn embedded_nano_capsule() -> Result<ModelCapsule, String> {
     ModelCapsule::from_bytes(EMBEDDED_GEODE_NANO_KMDL).map_err(|e| e.to_string())
 }

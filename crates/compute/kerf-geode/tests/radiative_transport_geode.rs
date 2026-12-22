@@ -319,7 +319,7 @@ fn geode_0003_accelerates_track23_multiroom_acoustic_diffusion() {
     assert!(r_geo.max_rel_res < 1e-5);
     assert!(
         r_geo.total_pcg_iters * 2 <= r_zero.total_pcg_iters,
-        "GEODE 0003 acoustic diffusion ({}) should cut PCG iters by >=2x vs Jacobi ({})",
+        "GEODE 0004 acoustic diffusion ({}) should cut PCG iters by >=2x vs Jacobi ({})",
         r_geo.total_pcg_iters,
         r_zero.total_pcg_iters
     );
@@ -354,7 +354,7 @@ fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
         fuel_rate: 0.0,
         velocity: [0.0, 2.5, 0.0],
     };
-    let geode_rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0003 Nano");
+    let geode_rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0004 Nano");
     for _ in 0..3 {
         fluid.step_with_accelerator(std::slice::from_ref(&emitter), 0.02, &geode_rt);
     }
@@ -362,7 +362,7 @@ fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
     // Track 19: verify Metriplectic SGS populated a valid optical clumping field in [0, 2].
     let beta_grid = fluid
         .sample_clumping_beta_grid([8, 8, 8], [-1.0; 3], 0.25)
-        .expect("GEODE 0003 fluid step should attach Track 19 clumping field");
+        .expect("GEODE 0004 fluid step should attach Track 19 clumping field");
     assert_eq!(beta_grid.len(), 512);
     assert!(beta_grid
         .iter()
@@ -407,7 +407,7 @@ fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
     let geode = geode_accel();
     let zero = zero_accel();
 
-    // 1. Phase D Volumetric RC-DSA exact adjoint accelerated by GEODE 0003.
+    // 1. Phase D Volumetric RC-DSA exact adjoint accelerated by GEODE 0004.
     let vdims = [4, 4, 4];
     let vn = 64;
     let st = vec![14.0f64; vn];
@@ -447,7 +447,7 @@ fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
         }
     }
 
-    // 2. Track 23 Multi-Pole Real Laplace coupled-room decay accelerated by GEODE 0003.
+    // 2. Track 23 Multi-Pole Real Laplace coupled-room decay accelerated by GEODE 0004.
     let dims = [12, 6, 6];
     let [nx, ny, nz] = dims;
     let n = nx * ny * nz;

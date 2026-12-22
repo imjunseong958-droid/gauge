@@ -778,7 +778,7 @@ pub fn apply_subgrid_closure_mac_velocities_with_wavevector(
     if state.is_none() {
         *state = accel.create_subgrid_closure_state(nb);
     }
-    let rep = accel.apply_subgrid_closure_with_wavevector(
+    let mut rep = accel.apply_subgrid_closure_with_wavevector(
         &mut u_bricks,
         &edges,
         k_wave,
@@ -788,6 +788,19 @@ pub fn apply_subgrid_closure_mac_velocities_with_wavevector(
             .as_mut()
             .map(|b| &mut **b as &mut dyn crate::accel::SubgridClosureState),
     )?;
+    // What the model did to the flow is measured here, not taken from what it says it did.
+    let energy = |u: &[[f32; 3]]| -> f64 {
+        let of = u.iter().flatten().map(|&v| f64::from(v).powi(2));
+        0.5 * of.sum::<f64>()
+    };
+    let drift = |axis: usize| -> f64 {
+        let each = u_bricks.iter().zip(&u_orig);
+        each.map(|(now, was)| f64::from(now[axis]) - f64::from(was[axis]))
+            .sum()
+    };
+    rep.ke_before = energy(&u_orig) as f32;
+    rep.ke_after = energy(&u_bricks) as f32;
+    rep.momentum_drift = (0..3).map(|axis| drift(axis).powi(2)).sum::<f64>().sqrt() as f32;
     if !crate::accel::verify_metriplectic_closure_passivity(&rep, 1e-4, 1e-3)
         || u_bricks
             .iter()

@@ -19,14 +19,19 @@
 //! again, is no longer taken to be held: the server is asked for it before it is named again,
 //! and sent it where it lost it.
 //!
+//! Where the policy holds the model to what is observed, Kerf looks for itself whether the pixels
+//! came back as they were sent. A frame that changed one is handed back as dropped, whatever the
+//! model says of it: what was filmed is not the model's to repaint.
+//!
 //! A chunk the server did not take is handed back as dropped, and the session is opened again:
 //! what the server holds of it is not known. Three such chunks in a row end the drive. The
 //! session is closed however the drive ends.
 
 use kerf_generate_api::kpb2::{
-    self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketData, TensorOut,
+    self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketData, PacketTensor,
+    TensorOut,
 };
-use kerf_generate_api::posterior::{Continuity, PairedRef, SessionOpen, StreamC};
+use kerf_generate_api::posterior::{Continuity, Dtype, PairedRef, SessionOpen, StreamC};
 use kerf_generate_api::session::{
     stream_clock, Delivery, OracleError, Outcome, Placement, PosteriorOracle, PosteriorSession,
     SlabLedger, StreamState,
@@ -108,8 +113,13 @@ pub struct LiveFrame {
     pub dropped: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<f64>,
+    /// How far the model says it is from what was observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_consistency_rms: Option<f64>,
+    /// How many observed pixels Kerf found as it sent them, where the policy holds the model to
+    /// any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_pixels_kept: Option<u64>,
     /// What the model said of the frame beside its tensors.
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub model_says: Map<String, Value>,
@@ -265,6 +275,7 @@ pub fn drive(
         // The slabs each frame names, doubted where the frame comes back not made: the server
         // may hold them no more.
         let mut named: HashMap<u64, Vec<Sha256>> = HashMap::new();
+        let mut held_to: HashMap<u64, Observed> = HashMap::new();
         for ask in chunk {
             let mut request = draw(ask.frame);
             let now = FrameAsk {
@@ -281,8 +292,10 @@ pub fn drive(
             ) {
                 request.stream_c.clock.continuity = clock.continuity;
             }
+            let observed = Observed::of(&request);
             place(oracle, ctx, &mut ledger, &mut request, &mut report.slabs)?;
             let sent = state.admit(&mut request, ask.frame);
+            held_to.extend(observed.map(|observed| (sent.seq_id, observed)));
             stream_cs.insert(sent.seq_id, request.stream_c.clone());
             let slabs = request
                 .tensors
@@ -296,7 +309,15 @@ pub fn drive(
         }
         let mut refused = None;
         let mut hand_on = |handed: Vec<Delivery>, frames: &mut Vec<LiveFrame>| {
-            for delivery in handed {
+            for mut delivery in handed {
+                let kept = match (&delivery.outcome, held_to.get(&delivery.sent.seq_id)) {
+                    (Outcome::Made(answer), Some(observed)) => observed.kept_in(answer),
+                    _ => None,
+                };
+                let kept = kept.transpose().unwrap_or_else(|why| {
+                    delivery.outcome = Outcome::Dropped(why);
+                    None
+                });
                 if let Some(stream_c) = stream_cs.get(&delivery.sent.seq_id) {
                     made(&delivery, stream_c);
                 }
@@ -305,7 +326,10 @@ pub fn drive(
                         ledger.doubt(sha256);
                     }
                 }
-                frames.push(live_frame(&delivery));
+                frames.push(LiveFrame {
+                    observed_pixels_kept: kept,
+                    ..live_frame(&delivery)
+                });
             }
         };
         let Some(session) = open.session.as_mut() else {
@@ -358,6 +382,46 @@ pub fn drive(
     report.late = late_before + state.late();
     report.closed_frames = open.close();
     Ok(report)
+}
+
+/// What a frame was sent as observed, and how far its policy holds the model to it.
+struct Observed {
+    footage: Vec<u8>,
+    precision: Vec<f32>,
+    anisotropy: Option<Vec<f32>>,
+    least: f64,
+    gated: bool,
+}
+
+impl Observed {
+    /// None where the frame holds the model to nothing.
+    fn of(request: &FrameRequest) -> Option<Self> {
+        let policy = &request.stream_c.policy;
+        let least = policy.preserve_observed_min_precision?;
+        let tensor = |name: &str| request.tensors.iter().find(|tensor| tensor.name == name);
+        let footage = tensor("footage_rgb").filter(|footage| footage.dtype == Dtype::F16)?;
+        Some(Self {
+            footage: footage.bytes()?.to_vec(),
+            precision: tensor("precision")?.to_floats()?,
+            anisotropy: tensor("anisotropy").and_then(PacketTensor::to_floats),
+            least,
+            gated: policy.use_metric_nyquist_gating,
+        })
+    }
+
+    /// How many of its pixels are in `answer` as they were sent, or which is not. None where the
+    /// answer is no picture.
+    fn kept_in(&self, answer: &FrameResponse) -> Option<Result<u64, String>> {
+        let made = answer.tensor("hdr_linear_rgb")?.bytes()?;
+        Some(kpb2::verify_posterior_consistency_with_policy(
+            &self.footage,
+            &self.precision,
+            self.anisotropy.as_deref(),
+            self.least,
+            self.gated,
+            made,
+        ))
+    }
 }
 
 /// The session of a drive, closed as it is dropped, however the drive ended.
@@ -525,6 +589,7 @@ fn live_frame(delivery: &Delivery) -> LiveFrame {
         dropped: None,
         elapsed_ms: None,
         observed_consistency_rms: None,
+        observed_pixels_kept: None,
         model_says: Map::new(),
     };
     match &delivery.outcome {

@@ -1206,4 +1206,29 @@ mod tests {
             .iter()
             .all(|p| p.pose.trans.iter().all(|v| v.is_finite())));
     }
+
+    #[test]
+    fn a_wrong_model_breaks_no_glue_and_leaves_no_stress_unfound() {
+        let (_, stress) = bracket(24, 1.0);
+        let dt = DEFAULT_STEP_FLICKS as f64 / FLICKS_PER_SECOND as f64;
+        let (world, _) = bracket(24, 2.0 * stress * dt);
+        let right = world.clone().solve_static_equilibrium();
+        assert_eq!((right.unresolved_clusters, right.bonds_broken), (0, 0));
+        for wrong in crate::accel::wrong::EACH {
+            use crate::accel::PhysicsAccelerator;
+            let builder = |graph: &crate::accel::PhysicsGraph, g: &[[f32; 3]]| {
+                wrong
+                    .build_graph_preconditioner(graph, g, None)
+                    .and_then(Result::ok)
+            };
+            let report = world
+                .clone()
+                .solve_static_equilibrium_with_preconditioner(Some(&builder));
+            assert_eq!(report.unresolved_clusters, 0, "{wrong:?}");
+            assert_eq!(report.bonds_broken, 0, "{wrong:?}");
+            assert_eq!(report.locked_pieces, right.locked_pieces, "{wrong:?}");
+            let off = (report.max_stress_ratio - right.max_stress_ratio).abs();
+            assert!(off < 1e-3, "{wrong:?}: {report:?}");
+        }
+    }
 }

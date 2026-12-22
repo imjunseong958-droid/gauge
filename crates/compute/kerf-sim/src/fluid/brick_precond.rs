@@ -365,6 +365,10 @@ impl MultiphaseBrickPreconditioner {
         }
     }
 
+    pub(super) fn leave_out_the_model(&mut self) {
+        self.brick_op = None;
+    }
+
     pub(super) fn apply<F>(
         &mut self,
         diag: &[f64],

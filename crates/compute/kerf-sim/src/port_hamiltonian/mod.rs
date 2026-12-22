@@ -1178,6 +1178,17 @@ mod tests {
         assert!(rep_zm.converged && rep_zm.fallback_used);
         assert!(e_zm.balance_residual < 1e-8);
 
+        for wrong in crate::accel::wrong::EACH {
+            let (_, rep, p) = world
+                .clone()
+                .step_monolithic_fsi(1.0 / 60.0, &fsi, &wrong, cfg)
+                .unwrap();
+            assert!(rep.converged, "{wrong:?}: {rep:?}");
+            for (a, b) in p_zm.iter().zip(&p) {
+                assert!((a - b).abs() < 1e-6, "{wrong:?}: {b} for {a}");
+            }
+        }
+
         let (e_acc, rep_acc, p_acc) = world
             .step_monolithic_fsi(1.0 / 60.0, &fsi, &MockSaddleAccel, cfg)
             .unwrap();

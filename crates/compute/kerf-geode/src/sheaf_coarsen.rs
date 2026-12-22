@@ -5,7 +5,9 @@ use crate::generated::{GEODE_EDGE_CONTACT, GEODE_EDGE_FSI_COUPLE};
 use crate::math::{dot3, is_axial_fiber, mat_d_mul_into, mat_d_mul_into_f64, safe_unit3};
 use crate::sheaf_gauge::{build_coarse_3dof_fsi_maps, build_coarse_6dof_edge_maps};
 use crate::sheaf_graph::{frob_inner, j_t_w_j, InternalEdge};
+use crate::sheaf_ops::PAR_MIN;
 use crate::sheaf_rg::AmgLevel;
+use rayon::prelude::*;
 
 fn hash_undirected_20bit(u: u32, v: u32) -> u64 {
     let (a, b) = if u < v {
@@ -50,6 +52,16 @@ fn scalar_edge_affinity(e: &InternalEdge, d_trace: &[f32]) -> f32 {
     k_eff / denom
 }
 
+/// What two nodes are put together by, of those that both hold strongly to each other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairedBy {
+    /// The strongest tie, as the operator was trained.
+    Strength,
+    /// Chance. Where strength changes slowly along a mesh, every node's strongest tie is to the
+    /// next one along, and almost none of them is chosen back.
+    Chance,
+}
+
 /// Track 8/12 Notay Double-Pairwise Luby heavy-edge aggregation with Track 11 anisotropy-aware
 /// endpoint affinity and Ruge–Stüben strong-connection threshold (`strong_theta = 0.05`).
 pub(crate) fn notay_luby_aggregate(
@@ -58,6 +70,7 @@ pub(crate) fn notay_luby_aggregate(
     use_aniso_tensor_sheaf: bool,
     use_true_sheaf: bool,
     max_cluster_size: usize,
+    by: PairedBy,
 ) -> (Vec<u32>, usize) {
     let num_nodes = prev.num_nodes;
     let edges = &prev.edges;
@@ -72,23 +85,22 @@ pub(crate) fn notay_luby_aggregate(
     let mut d_pinv = Vec::new();
     if use_tensor_aff {
         d_pinv.resize(num_nodes * dd, 0.0f32);
-        for v in 0..num_nodes {
+        let nodes = d_pinv.par_chunks_mut(dd).with_min_len(PAR_MIN);
+        nodes.enumerate().for_each(|(v, out)| {
             let di = &prev.d_inv_sqrt[v * dd..(v + 1) * dd];
-            mat_d_mul_into(di, di, d, &mut d_pinv[v * dd..(v + 1) * dd]);
-        }
+            mat_d_mul_into(di, di, d, out);
+        });
     }
 
-    let mut raw_aff = vec![0.0f32; edges.len()];
-    let mut m_aff = vec![0.0f32; num_nodes];
-    let (mut ku, mut kv) = ([0.0f32; 36], [0.0f32; 36]);
-    for (ei, e) in edges.iter().enumerate() {
+    let affinity = |(ei, e): (usize, &InternalEdge)| {
+        let (mut ku, mut kv) = ([0.0f32; 36], [0.0f32; 36]);
         let (u, v) = (e.src as usize, e.dst as usize);
         if u == v
             || !prev.free_mask[u]
             || !prev.free_mask[v]
             || prev.fiber_kind[u] != prev.fiber_kind[v]
         {
-            continue;
+            return 0.0;
         }
         let aff = if use_tensor_aff {
             let wt = &prev.edge_w_tilde[ei * dd..(ei + 1) * dd];
@@ -112,13 +124,26 @@ pub(crate) fn notay_luby_aggregate(
             scalar_edge_affinity(e, d_trace)
         };
         if aff > 0.0 && aff.is_finite() {
-            raw_aff[ei] = aff;
+            aff
+        } else {
+            0.0
+        }
+    };
+    let each = edges.par_iter().with_min_len(PAR_MIN).enumerate();
+    let raw_aff: Vec<f32> = each.map(affinity).collect();
+    let mut m_aff = vec![0.0f32; num_nodes];
+    for (&aff, e) in raw_aff.iter().zip(edges) {
+        let (u, v) = (e.src as usize, e.dst as usize);
+        if aff > 0.0 {
             m_aff[u] = m_aff[u].max(aff);
             m_aff[v] = m_aff[v].max(aff);
         }
     }
 
-    const STRONG_THETA: f32 = 0.05;
+    let strong_theta = match by {
+        PairedBy::Strength => 0.05,
+        PairedBy::Chance => 0.25,
+    };
     let mut valid: Vec<(usize, usize, f32)> = Vec::with_capacity(edges.len());
     let mut max_aff = 0.0f32;
     for (ei, e) in edges.iter().enumerate() {
@@ -127,7 +152,7 @@ pub(crate) fn notay_luby_aggregate(
             continue;
         }
         let (u, v) = (e.src as usize, e.dst as usize);
-        let thr = STRONG_THETA * m_aff[u].max(m_aff[v]);
+        let thr = strong_theta * m_aff[u].max(m_aff[v]);
         if aff >= thr {
             max_aff = max_aff.max(aff);
             valid.push((u, v, aff));
@@ -141,7 +166,10 @@ pub(crate) fn notay_luby_aggregate(
     let scored: Vec<(usize, usize, u64, u64)> = valid
         .into_iter()
         .map(|(u, v, aff)| {
-            let bkt = (aff * inv_max).round_ties_even().max(0.0) as u64;
+            let bkt = match by {
+                PairedBy::Strength => (aff * inv_max).round_ties_even().max(0.0) as u64,
+                PairedBy::Chance => 0,
+            };
             let prio = (bkt << 20) | hash_undirected_20bit(u as u32, v as u32);
             (u, v, bkt, prio)
         })
@@ -486,7 +514,7 @@ pub(crate) fn coarsen_edges_galerkin(
             *v *= inv_m;
         }
     }
-    inter.sort_by_key(|x| (x.u, x.v));
+    inter.par_sort_by_key(|x| (x.u, x.v));
 
     let mut edges = Vec::new();
     let mut ce_mid64_list: Vec<Option<[f64; 3]>> = Vec::new();

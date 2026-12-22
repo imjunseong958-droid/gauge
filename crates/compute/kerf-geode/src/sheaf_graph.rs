@@ -10,8 +10,10 @@ use crate::math::{
     safe_unit3, sym_jacobi, sym_psd_spectral_radius_bound_d, sym_psd_sqrt_d,
 };
 use crate::sheaf_gauge::build_level0_3dof_flux_maps;
+use crate::sheaf_ops::PAR_MIN;
 use crate::sheaf_rg::AmgLevel;
 use kerf_sim::accel::{MeshStepProblem, PhysicsGraph};
+use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InternalEdge {
@@ -542,7 +544,15 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
     let mut k_u_all = vec![0.0f32; e_cnt * dd];
     let mut k_v_all = vec![0.0f32; e_cnt * dd];
 
-    for (ei, e) in level.edges.iter().enumerate() {
+    let each = (
+        level.edges.par_iter(),
+        w_raw_all.par_chunks_mut(dd),
+        w_tilde.par_chunks_mut(dd),
+        k_u_all.par_chunks_mut(dd),
+        k_v_all.par_chunks_mut(dd),
+    );
+    let each = each.into_par_iter().with_min_len(PAR_MIN).enumerate();
+    each.for_each(|(ei, (e, w_raw, wt, ku, kv))| {
         let (su, sv) = (e.src as usize, e.dst as usize);
         let k_e = e.stiffness.max(0.0);
         let iso = e.iso_ratio.clamp(0.0, 1.0);
@@ -554,7 +564,6 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             && e.edge_kind != GEODE_EDGE_SCALAR_FLUX
             && e.edge_kind != GEODE_EDGE_ACOUSTIC_FLUX
             && e.edge_kind != GEODE_EDGE_FSI_COUPLE;
-        let w_raw = &mut w_raw_all[ei * dd..(ei + 1) * dd];
         let mut eh = [0.0f32; 3];
         if has_dir {
             let inv_n = e_nsq.max(1e-12).sqrt().recip();
@@ -592,7 +601,6 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             }
         }
 
-        let wt = &mut w_tilde[ei * dd..(ei + 1) * dd];
         if let Some(pre) = precomputed_w_tilde
             && is_gal
         {
@@ -633,8 +641,6 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             }
         }
 
-        let ku = &mut k_u_all[ei * dd..(ei + 1) * dd];
-        let kv = &mut k_v_all[ei * dd..(ei + 1) * dd];
         if use_j {
             let js = &level.j_src.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
             let jd = &level.j_dst.as_deref().unwrap()[ei * dd..(ei + 1) * dd];
@@ -644,16 +650,19 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             ku.copy_from_slice(wt);
             kv.copy_from_slice(wt);
         }
+    });
+    // In the edges' own order, so that the sums come out the same on any number of cores.
+    for (ei, e) in level.edges.iter().enumerate() {
+        let (su, sv) = (e.src as usize, e.dst as usize);
         for k in 0..dd {
-            k_deg[su * dd + k] += ku[k];
-            k_deg[sv * dd + k] += kv[k];
+            k_deg[su * dd + k] += k_u_all[ei * dd + k];
+            k_deg[sv * dd + k] += k_v_all[ei * dd + k];
         }
     }
 
     let has_nodal_metric = level.d_mass.is_some() || level.d_ext.is_some();
-    let mut rho_v = vec![0.0f32; n];
-    let (mut tmp, mut dkd, mut gq) = ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
-    for v in 0..n {
+    let spectral_bound = |v: usize| {
+        let (mut tmp, mut dkd, mut gq) = ([0.0f32; 36], [0.0f32; 36], [0.0f32; 36]);
         let di = &level.d_inv_sqrt[v * dd..(v + 1) * dd];
         let kd = &k_deg[v * dd..(v + 1) * dd];
         mat_d_mul_into(kd, di, d, &mut tmp[..dd]);
@@ -702,8 +711,10 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             mat_d_mul_into(&phi_is[..dd], &tmp[..dd], d, &mut gq[..dd]);
             rv = rv.max(sym_psd_spectral_radius_bound_d(&gq[..dd], d));
         }
-        rho_v[v] = rv;
-    }
+        rv
+    };
+    let nodes = (0..n).into_par_iter().with_min_len(PAR_MIN);
+    let rho_v: Vec<f32> = nodes.map(spectral_bound).collect();
 
     let mut w_hat = vec![0.0f32; e_cnt * dd];
     let mut w_sqrt_hat = vec![0.0f32; e_cnt * dd];
@@ -716,7 +727,15 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
         })
         .collect();
 
-    for (ei, e) in level.edges.iter().enumerate() {
+    let each = (
+        level.edges.par_iter(),
+        w_hat.par_chunks_mut(dd),
+        w_sqrt_hat.par_chunks_mut(dd),
+        k_eff_ratio.par_iter_mut(),
+        k_norm.par_iter_mut(),
+    );
+    let each = each.into_par_iter().with_min_len(PAR_MIN).enumerate();
+    each.for_each(|(ei, (e, wh, ws_hat, eff, norm))| {
         let (su, sv) = (e.src as usize, e.dst as usize);
         let rho_e = rho_v[su].max(rho_v[sv]);
         let inv_rho = if is_gal {
@@ -727,17 +746,16 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             0.0
         };
         let wt = &w_tilde[ei * dd..(ei + 1) * dd];
-        let wh = &mut w_hat[ei * dd..(ei + 1) * dd];
         for k in 0..dd {
             wh[k] = wt[k] * inv_rho;
         }
         let ws = sym_psd_sqrt_d(wh, d, 1e-12);
-        w_sqrt_hat[ei * dd..(ei + 1) * dd].copy_from_slice(&ws[..dd]);
+        ws_hat.copy_from_slice(&ws[..dd]);
 
         let wr = &w_raw_all[ei * dd..(ei + 1) * dd];
         let tr_raw: f32 = (0..d).map(|a| wr[a * d + a]).sum::<f32>().max(1e-30);
         let tr_tilde: f32 = (0..d).map(|a| wt[a * d + a]).sum::<f32>().max(0.0);
-        k_eff_ratio[ei] = (tr_tilde / tr_raw).clamp(0.0, 1.0);
+        *eff = (tr_tilde / tr_raw).clamp(0.0, 1.0);
 
         let tr_u = frob_inner(
             &d_pinv[su * dd..(su + 1) * dd],
@@ -751,8 +769,8 @@ pub(crate) fn compute_anisotropic_sheaf_edge_tensors(
             dd,
         )
         .max(0.0);
-        k_norm[ei] = 0.5 * (tr_u / d_act[su] + tr_v / d_act[sv]) * inv_rho;
-    }
+        *norm = 0.5 * (tr_u / d_act[su] + tr_v / d_act[sv]) * inv_rho;
+    });
 
     level.edge_w_tilde = w_tilde;
     level.edge_w_hat = w_hat;

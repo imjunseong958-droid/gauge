@@ -407,81 +407,69 @@ fn build_level_op_cache(
         inp.w_perp,
         inp.w_rot,
     );
-    let s0_fused = if inp.lvl_idx == 0 {
-        build_fused_s0_blocks(&lvl, &dec.scale_pol, &dec.scale_rot)
-    } else {
-        Vec::new()
-    };
     let need_ops = !(is_coarsest && chol.is_some());
     let edge_pairs: Vec<(u32, u32)> = if need_ops {
         lvl.edges.iter().map(|e| (e.src, e.dst)).collect()
     } else {
         Vec::new()
     };
-    let w_fused = if need_ops {
-        build_fused_smoother_blocks(
-            &lvl,
-            &dec.omega_pol,
-            &dec.omega_rot,
-            &dec.omega_mass,
-            cfg.use_phi_gating,
-        )
-    } else {
-        Vec::new()
+    let surrogate = |include_mass| SurrogateOpWeights {
+        w_par: inp.w_par,
+        w_perp: inp.w_perp,
+        w_rot: inp.w_rot,
+        inv_sqrt_deg: inp.inv_d,
+        use_aniso: cfg.use_anisotropic_edge,
+        use_true_sheaf: cfg.use_true_sheaf,
+        include_mass,
     };
-    let (a_diag, a_off) = if need_ops {
-        build_fused_sheaf_blocks(
-            &lvl,
-            &SurrogateOpWeights {
-                w_par: inp.w_par,
-                w_perp: inp.w_perp,
-                w_rot: inp.w_rot,
-                inv_sqrt_deg: inp.inv_d,
-                use_aniso: cfg.use_anisotropic_edge,
-                use_true_sheaf: cfg.use_true_sheaf,
-                include_mass: true,
-            },
-            false,
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let l_diag = if need_ops && !cfg.use_multiplicative_vcycle && !is_coarsest {
-        build_fused_sheaf_blocks(
-            &lvl,
-            &SurrogateOpWeights {
-                w_par: inp.w_par,
-                w_perp: inp.w_perp,
-                w_rot: inp.w_rot,
-                inv_sqrt_deg: inp.inv_d,
-                use_aniso: cfg.use_anisotropic_edge,
-                use_true_sheaf: cfg.use_true_sheaf,
-                include_mass: false,
-            },
-            false,
-        )
-        .0
-    } else {
-        Vec::new()
-    };
-    let (prol_diag, prol_off) =
-        if !is_coarsest && cfg.use_smoothed_prolongation && !lvl.edges.is_empty() {
-            build_fused_sheaf_blocks(
+    // None of these reads another.
+    let smoothers = || {
+        let s0 =
+            (inp.lvl_idx == 0).then(|| build_fused_s0_blocks(&lvl, &dec.scale_pol, &dec.scale_rot));
+        let w = need_ops.then(|| {
+            build_fused_smoother_blocks(
                 &lvl,
-                &SurrogateOpWeights {
-                    w_par: inp.w_prol,
-                    w_perp: inp.w_prol,
-                    w_rot: inp.w_prol,
-                    inv_sqrt_deg: inp.inv_d,
-                    use_aniso: false,
-                    use_true_sheaf: cfg.use_true_sheaf,
-                    include_mass: false,
-                },
-                true,
+                &dec.omega_pol,
+                &dec.omega_rot,
+                &dec.omega_mass,
+                cfg.use_phi_gating,
             )
+        });
+        (s0.unwrap_or_default(), w.unwrap_or_default())
+    };
+    let whole = || {
+        if need_ops {
+            build_fused_sheaf_blocks(&lvl, &surrogate(true), false)
         } else {
-            (Vec::new(), Vec::new())
+            Default::default()
+        }
+    };
+    let massless = || {
+        if need_ops && !cfg.use_multiplicative_vcycle && !is_coarsest {
+            build_fused_sheaf_blocks(&lvl, &surrogate(false), false).0
+        } else {
+            Default::default()
+        }
+    };
+    let prolongator = || {
+        let smoothed = !is_coarsest && cfg.use_smoothed_prolongation && !lvl.edges.is_empty();
+        let weights = SurrogateOpWeights {
+            w_par: inp.w_prol,
+            w_perp: inp.w_prol,
+            w_rot: inp.w_prol,
+            use_aniso: false,
+            ..surrogate(false)
         };
+        if smoothed {
+            build_fused_sheaf_blocks(&lvl, &weights, true)
+        } else {
+            Default::default()
+        }
+    };
+    let (((s0_fused, w_fused), l_diag), ((a_diag, a_off), (prol_diag, prol_off))) = rayon::join(
+        || rayon::join(smoothers, massless),
+        || rayon::join(whole, prolongator),
+    );
     LevelOpCache {
         level: lvl,
         edge_pairs,

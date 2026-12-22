@@ -158,6 +158,19 @@ impl SlotTelemetry {
 /// in PCG, P-LBFGS, IFT adjoint solves, and Variable-Metric PDHG.
 pub trait SpdOperator: Send + Sync {
     fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()>;
+
+    /// Solve all of `system` for `rhs`, where the operator holds more than its own part of the
+    /// solve, as in a GPU's memory. `None` where it does not, with `x_out` as it was.
+    fn solve_scalar_system(
+        &self,
+        _system: &SparseSpdScalarSystem,
+        _rhs: &[f64],
+        _x_out: &mut [f64],
+        _tol: f64,
+        _max_iters: usize,
+    ) -> Option<ScalarPcgResult> {
+        None
+    }
 }
 
 /// Symmetric positive-definite 2-block saddle-point preconditioner
@@ -202,6 +215,25 @@ pub fn apply_spd_guarded(
         z2 += zi * zi;
     }
     rz.is_finite() && (r2 <= 1e-30 || (rz > 1e-30 && z2.is_finite()))
+}
+
+pub(crate) fn apply_scalar_op_guarded(op: &dyn SpdOperator, r: &[f64], z: &mut [f64]) -> bool {
+    if apply_spd_guarded(op, r, z, None) {
+        return true;
+    }
+    let n = r.len();
+    let r3: Vec<f64> = r.iter().flat_map(|&v| [v, 0.0, 0.0]).collect();
+    let mut z3 = vec![0.0f64; n * 3];
+    if !apply_spd_guarded(op, &r3, &mut z3, None) {
+        return false;
+    }
+    let (mut rz, mut r2) = (0.0, 0.0);
+    for i in 0..n {
+        z[i] = z3[3 * i];
+        rz += r[i] * z[i];
+        r2 += r[i] * r[i];
+    }
+    rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30)
 }
 
 /// Grid dimensions & boundary metadata for 3D Eulerian pressure preconditioners.

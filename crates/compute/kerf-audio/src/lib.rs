@@ -54,7 +54,8 @@ pub use sfx::{
 };
 pub use source::{Decoded, Library, Reader};
 pub use spatial::{
-    AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
+    register_room_transfer_solver, AcousticTransferNode, AcousticTransferProvider, SpatialStage,
+    SpatialTransferConfig,
 };
 pub use spatial_oracle::{
     AcousticFrame, AcousticFrameRequest, AudioBackendKind, AudioContext, AudioDescriptor,

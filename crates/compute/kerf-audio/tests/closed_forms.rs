@@ -874,3 +874,187 @@ fn sequences_nest_sixteen_deep_and_no_deeper() {
     }
     assert!(Program::new(&unheard, Catalog::builtin(), None).is_ok());
 }
+
+/// Three seconds of a tone peaking at `level`, for the times where `on` is so.
+fn tone(hertz: f64, level: f64, on: impl Fn(f64) -> bool) -> Vec<f32> {
+    (0..SECONDS * R)
+        .flat_map(|at| {
+            let t = at as f64 / R as f64;
+            let value = if on(t) { (TAU * hertz * t).sin() } else { 0.0 };
+            [(level * value) as f32; 2]
+        })
+        .collect()
+}
+
+/// The size of partial `hertz` of the left channel over the last second, which holds whole turns
+/// of any whole number of hertz.
+fn partial(made: &[f32], hertz: f64) -> f64 {
+    let (mut re, mut im) = (0.0, 0.0);
+    for n in 2 * R..3 * R {
+        let (sin, cos) = (TAU * hertz * n as f64 / R as f64).sin_cos();
+        re += frame(made, n as i64)[0] * cos;
+        im += frame(made, n as i64)[0] * sin;
+    }
+    2.0 * re.hypot(im) / R as f64
+}
+
+/// What the harmonics of `hertz` add up to, against it.
+fn distortion(made: &[f32], hertz: f64) -> f64 {
+    let harmonics = (2..10).map(|k| partial(made, hertz * f64::from(k)).powi(2));
+    harmonics.sum::<f64>().sqrt() / partial(made, hertz)
+}
+
+/// Decibels the effect `fx` lifts a tone of `hertz` by.
+fn lift(fx: &str, hertz: f64) -> f64 {
+    let made = mixed_from(&with(fx), &tone(hertz, 0.05, |_| true), &hiss());
+    decibels(partial(&made, hertz) / 0.05)
+}
+
+/// The passive equalizer is flat at nought, reaches what each control asks for where it asks,
+/// and lets the low boost and cut overlap into a lift with a dip above it.
+#[test]
+fn a_passive_eq_gives_what_is_asked_and_its_lows_interact() {
+    let near = |fx: &str, hertz: f64, wanted: f64, within: f64| {
+        let got = lift(&format!("audio.passive_eq {fx}"), hertz);
+        assert!((got - wanted).abs() < within, "{fx} at {hertz}: {got}");
+    };
+    for hertz in [20.0, 100.0, 1_000.0, 8_000.0, 20_000.0] {
+        near("", hertz, 0.0, 0.1);
+    }
+    near("low_hz=200 low_boost_db=12", 4.0, 12.0, 0.2);
+    near("low_hz=200 low_cut_db=12", 4.0, -12.0, 0.2);
+    near("low_hz=60 low_boost_db=12", 3_000.0, 0.0, 0.3);
+    for hertz in [3_000.0, 8_000.0, 16_000.0] {
+        near(
+            &format!("high_hz={hertz} high_boost_db=10 width=0"),
+            hertz,
+            10.0,
+            0.2,
+        );
+    }
+    near("high_cut_db=10 high_cut_hz=5000", 23_900.0, -10.0, 0.5);
+    let named = lift("audio.passive_eq low_hz=60 low_boost_db=12", 60.0);
+    assert!((8.0..12.0).contains(&named), "{named}");
+    let both = "audio.passive_eq low_hz=60 low_boost_db=12 low_cut_db=10";
+    let curve = [20.0, 30.0, 60.0, 120.0, 250.0, 500.0, 1_000.0, 3_000.0].map(|f| lift(both, f));
+    println!("named {named}, both: {curve:.1?}");
+    assert!(curve[0] > 2.0 && curve[4] < -1.0, "{curve:?}");
+}
+
+/// Both hardware models settle on the static curve the clean one has over its knee.
+#[test]
+fn the_hardware_compressors_settle_on_their_ratio() {
+    for (model, within) in [("opto", 0.3), ("fet", 0.6)] {
+        for (ratio, over) in [(3.0, 12.0), (4.0, 20.0), (12.0, 10.0)] {
+            let level = -30.0 + over;
+            let peak = SQRT_2 * amplitude(level);
+            let made = mixed_from(
+                &with(&format!(
+                    "audio.compressor model={model} threshold_db=-30 ratio={ratio} \
+                     attack_ms=0.1 release_ms=1000"
+                )),
+                &tone(1_000.0, peak, |_| true),
+                &hiss(),
+            );
+            let reduced = -decibels(partial(&made, 1_000.0) / peak);
+            let wanted = over * (1.0 - 1.0 / ratio);
+            println!("{model} {ratio}:1 {over} over: {reduced} for {wanted}");
+            assert!((reduced - wanted).abs() < within, "{model}: {reduced}");
+        }
+    }
+}
+
+/// Seconds from 1.5 s, where a loud tone held for `held` seconds ends in one under the threshold,
+/// until the reduction in decibels is down to `left` of what it was.
+fn recovery(fx: &str, held: f64, left: f64) -> f64 {
+    let loud = amplitude(-10.0);
+    let quiet = amplitude(-40.0);
+    let sound: Vec<f32> = tone(2_000.0, 1.0, |_| true)
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let t = (i / 2) as f64 / R as f64;
+            let on = (1.5 - held..1.5).contains(&t);
+            x * if on { loud } else { quiet } as f32
+        })
+        .collect();
+    let made = mixed_from(&with(fx), &sound, &hiss());
+    // Over one turn of the tone at a time.
+    let reduction = |from: usize| {
+        let level = |signal: &[f32]| rms((from..from + 24).map(|n| frame(signal, n as i64)[0]));
+        -decibels(level(&made) / level(&sound))
+    };
+    let start = 3 * R / 2;
+    let full = reduction(start - 24);
+    let at = (start..3 * R - 24).step_by(24);
+    let done = at.clone().find(|n| reduction(*n) < full * left);
+    (done.unwrap_or(3 * R) - start) as f64 / R as f64
+}
+
+/// The opto cell lets half go in about 60 ms, and the rest slowly, and slower for having been
+/// held longer: what is published of the LA-2A (0.06 s, then 0.5 to 5 s).
+#[test]
+fn an_opto_lets_go_in_two_stages_and_remembers() {
+    let fx = "audio.compressor model=opto threshold_db=-28 ratio=3";
+    let half = recovery(fx, 1.4, 0.5);
+    let (brief, long) = (recovery(fx, 0.05, 0.1), recovery(fx, 1.4, 0.1));
+    println!("half {half}, nine tenths {brief} after 50 ms, {long} after 1.4 s");
+    assert!((0.04..0.08).contains(&half), "{half}");
+    assert!(brief < 0.25 && long > 0.5, "{brief} {long}");
+}
+
+/// At its fastest the FET holds a burst down from its first turn, to within a decibel of where it
+/// settles, and lets more of it through when slower. It bends the tone by less than the 0.5% the 1176 is specified to.
+#[test]
+fn a_fet_catches_the_first_peak() {
+    let peak = |fx: &str| {
+        let made = mixed_from(&with(fx), &tone(1_000.0, 0.8, |t| t > 1.0), &hiss());
+        (R..R + 48).fold(0.0, |most: f64, n| {
+            most.max(frame(&made, n as i64)[0].abs())
+        })
+    };
+    let fet = "audio.compressor model=fet threshold_db=-20 ratio=12 release_ms=1100";
+    let fast = peak(&format!("{fet} attack_ms=0.02"));
+    let slow = peak(&format!("{fet} attack_ms=0.8"));
+    let clean = peak("audio.compressor threshold_db=-20 ratio=12 attack_ms=0.5");
+    println!("fast {fast}, slow {slow}, clean {clean}");
+    assert!(
+        fast < 0.25 && fast < slow && slow < clean,
+        "{fast} {slow} {clean}"
+    );
+
+    let made = mixed_from(
+        &with(&format!("{fet} attack_ms=0.2")),
+        &tone(1_000.0, 0.8, |_| true),
+        &hiss(),
+    );
+    let bent = distortion(&made, 1_000.0);
+    println!("bent {bent}");
+    assert!((1e-4..5e-3).contains(&bent), "{bent}");
+}
+
+/// The transformer bends as Jensen's data sheet has the JT-115K-E: 0.065% at 20 Hz, 17.5 dB
+/// under the level that makes 1%, and next to nothing (0.001%) at 1 kHz.
+#[test]
+fn a_transformer_bends_the_lows_as_its_data_sheet_says() {
+    let bent = |hertz: f64, db: f64, drive: f64| {
+        let made = mixed_from(
+            &with(&format!("audio.analog_fx kind=transformer drive={drive}")),
+            &tone(hertz, amplitude(db), |_| true),
+            &hiss(),
+        );
+        100.0 * distortion(&made, hertz)
+    };
+    let (small, large, high) = (
+        bent(20.0, -17.5, 1.0),
+        bent(20.0, 0.0, 1.0),
+        bent(1_000.0, -17.5, 1.0),
+    );
+    println!(
+        "20 Hz {small}% {large}%, 1 kHz {high}%, driven {}%",
+        bent(40.0, 0.0, 6.0)
+    );
+    assert!((0.055..0.075).contains(&small), "{small}");
+    assert!((0.85..1.15).contains(&large), "{large}");
+    assert!(high < 0.001, "{high}");
+}

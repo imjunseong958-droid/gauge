@@ -104,6 +104,10 @@ def test_daw_arrangement_and_path_absolutization() -> None:
     assert spec["tracks"][1]["source"]["kind"] == "sfx"
     assert spec["buses"][0]["fx_chain"][0]["fx"] == "analog_fx"
 
+    assert music.CompressorFx(model="opto").to_spec()["model"] == "opto"
+    eq = music.PassiveEqFx(low_boost_db=6.0, low_cut_db=4.0).to_spec()
+    assert (eq["fx"], eq["low_boost_db"], eq["low_cut_db"], eq["low_hz"]) == ("passive_eq", 6.0, 4.0, 60.0)
+
     resolved = _absolutize_paths(
         {"op": "render_arrangement", "out": "mix/master.wav", "stems_out": "mix/stems"},
         Path("/tmp/work"),

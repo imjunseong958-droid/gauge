@@ -873,3 +873,24 @@ impl OnePoleTpt {
         self.s = 0.0;
     }
 }
+
+/// 4-point Catmull–Rom cubic fractional delay readout from a power-of-two ring buffer.
+#[inline(always)]
+pub(crate) fn read_cubic(buf: &[f64], mask: usize, write_idx: usize, delay_samples: f64) -> f64 {
+    let d = delay_samples.clamp(1.0, (mask - 3) as f64);
+    let d_int = d.floor() as usize;
+    let frac = d - d_int as f64;
+    let i0 = write_idx.wrapping_sub(1 + d_int) & mask;
+    let im1 = (i0 + 1) & mask;
+    let i1 = i0.wrapping_sub(1) & mask;
+    let i2 = i0.wrapping_sub(2) & mask;
+    let y0 = buf[im1];
+    let y1 = buf[i0];
+    let y2 = buf[i1];
+    let y3 = buf[i2];
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * frac + c2) * frac + c1) * frac + c0
+}

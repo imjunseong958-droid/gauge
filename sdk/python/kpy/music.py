@@ -492,7 +492,7 @@ class AuditionCandidate:
 
 @dataclass(frozen=True)
 class AnalogFx:
-    """Pure-code continuous-time track/bus coloration (`tape`, `chorus`, `hall_reverb`, ZDF filters, `body_resonator`)."""
+    """Pure-code continuous-time track/bus coloration (`tape`, `transformer`, `chorus`, `hall_reverb`, ZDF filters, `body_resonator`)."""
 
     kind: str = "tape"
     drive: float = 1.2
@@ -530,16 +530,42 @@ class Eq3Fx:
 
 
 @dataclass(frozen=True)
+class PassiveEqFx:
+    """Passive programme EQ: broad lows and air that interact.
+
+    `low_boost_db` and `low_cut_db` together lift the bottom and dip above it. `width` (0..1) is of
+    the high boost; at 1 it reaches 11 dB at most.
+    """
+
+    low_hz: float = 60.0
+    low_boost_db: float = 0.0
+    low_cut_db: float = 0.0
+    high_hz: float = 8000.0
+    high_boost_db: float = 0.0
+    width: float = 0.5
+    high_cut_db: float = 0.0
+    high_cut_hz: float = 10_000.0
+
+    def to_spec(self) -> dict[str, Any]:
+        return {"fx": "passive_eq", **{name: float(value) for name, value in vars(self).items()}}
+
+
+@dataclass(frozen=True)
 class CompressorFx:
+    """Compressor. `model="opto"` is slow and gentle and keeps its own timing (attack and release
+    are not read); `model="fet"` catches peaks, with `attack_ms` from 0.02."""
+
     threshold_db: float = -18.0
     ratio: float = 3.0
     attack_ms: float = 10.0
     release_ms: float = 100.0
     makeup_db: float = 0.0
+    model: str = "clean"
 
     def to_spec(self) -> dict[str, Any]:
         return {
             "fx": "compressor",
+            "model": self.model,
             "threshold_db": float(self.threshold_db),
             "ratio": float(self.ratio),
             "attack_ms": float(self.attack_ms),
@@ -572,7 +598,7 @@ class DelayFx:
         }
 
 
-DawFx = AnalogFx | Eq3Fx | CompressorFx | LimiterFx | DelayFx
+DawFx = AnalogFx | Eq3Fx | PassiveEqFx | CompressorFx | LimiterFx | DelayFx
 
 
 @dataclass(frozen=True)

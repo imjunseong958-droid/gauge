@@ -204,6 +204,166 @@ impl Processor for ChannelEq {
     }
 }
 
+/// `audio.passive_eq`: a programme equalizer of the Pultec's kind, solved as its circuit.
+///
+/// Coils, capacitors and resistors that can only take away, and gain that makes up what they lose
+/// when flat. From the input a potentiometer leads to the low cut (a resistor bridged by a
+/// capacitor) and to the output, which the low boost loads (a resistor, then another bridged by
+/// a capacitor) and the high cut (a resistor and a capacitor). The high boost is a coil and a
+/// capacitor from the potentiometer's tap to the output. All are one network, so they lean on
+/// each other: boosting and cutting the lows together lifts the bottom and dips above it.
+///
+/// The arrangement is the classic one; the values are chosen here for the asked decibels, not
+/// read from a Pultec, and its valve amplifier is left out.
+pub(crate) struct PassiveEq {
+    /// What the state (the capacitors' voltages and the coil's current) becomes, and what the
+    /// sum of the last two inputs adds.
+    keeps: [[f64; 5]; 5],
+    takes: [f64; 5],
+    reads: ([f64; 5], f64),
+    state: [([f64; 5], f64); 2],
+}
+
+/// Ohms: the potentiometer, the output's load, and what stands for none at all.
+const POT: f64 = 10_000.0;
+const LOAD: f64 = 1_000.0;
+const WIRE: f64 = 2.0;
+/// Ohms of the high boost's coil and capacitor where they cancel.
+const COIL: f64 = 3_000.0;
+
+impl PassiveEq {
+    pub(crate) fn new() -> Self {
+        Self {
+            keeps: [[0.0; 5]; 5],
+            takes: [0.0; 5],
+            reads: ([0.0; 5], 0.0),
+            state: [([0.0; 5], 0.0); 2],
+        }
+    }
+
+    /// Gain where the high boost's coil and capacitor cancel, with the tap `share` of the way up
+    /// and `width` ohms in series, against flat.
+    fn lifted(share: f64, width: f64) -> f64 {
+        let leg = POT * share * (1.0 - share) + width;
+        // `i·leg = share·(1 − y)` and `(1 − y)/POT + share·i = y/LOAD`.
+        let feed = 1.0 / POT + share * share / leg;
+        feed / (feed + 1.0 / LOAD) * (POT + LOAD) / LOAD
+    }
+}
+
+impl Processor for PassiveEq {
+    fn set(&mut self, values: &[f64]) {
+        let step = 1.0 / f64::from(RATE);
+        let times = |db: f64, most: f64| 10f64.powf(db.clamp(0.0, most) / 20.0);
+        // The frequency that the bilinear step will put at `hz`.
+        let warped = |hz: f64| 2.0 / step * (std::f64::consts::PI * hz * step).tan();
+        let low = std::f64::consts::TAU * values[0].clamp(20.0, 200.0);
+        let boost = times(values[1], 14.0);
+        let cut = times(values[2], 18.0);
+        let high = warped(values[3].clamp(3_000.0, 16_000.0));
+        let peak = times(values[4], 18.0);
+        let width = 300.0 + 2_200.0 * values[5].clamp(0.0, 1.0);
+        let shelf = times(values[6], 16.0);
+        let shelf_at = warped(values[7].clamp(5_000.0, 20_000.0));
+
+        let low_cut = ((POT + LOAD) * (cut - 1.0)).max(WIRE);
+        let under = boost * LOAD / (POT + LOAD);
+        let low_boost = (POT * under / (1.0 - under) - LOAD).max(WIRE);
+        // The tap that lifts as asked, or as far as this width goes.
+        let (mut share, mut top) = (0.0, 1.0);
+        for _ in 0..40 {
+            let middle = 0.5 * (share + top);
+            if Self::lifted(middle, width) < peak {
+                share = middle;
+            } else {
+                top = middle;
+            }
+        }
+        let flat = POT * LOAD / (POT + LOAD);
+        let shelf_leg = (shelf - 1.0) / flat;
+        // Set in well over the frequency they are named by, so that it gets most of what is asked;
+        // the cut an octave over the boost, which is what makes the two overlap.
+        let c_boost = 1.0 / (3.5 * low * LOAD);
+        let c_cut = 1.0 / (7.0 * low * (POT + LOAD));
+        let (coil, c_high) = (COIL / high, 1.0 / (COIL * high));
+        let c_shelf = 1.0 / (flat * shelf_at);
+
+        // The state is the cut's voltage, the boost's, the coil's current, its capacitor's
+        // voltage and the shelf's. The output is where the currents into it cancel.
+        let meets = 1.0 / POT + 1.0 / LOAD + shelf_leg;
+        let reads = [-1.0 / POT, 1.0 / LOAD, share, 0.0, shelf_leg].map(|part| part / meets);
+        let fed = 1.0 / POT / meets;
+        // Each row is `a·y + b·input + own·state`, over what stores it.
+        let leg = POT * share * (1.0 - share) + width;
+        let rows = [
+            (
+                -1.0 / POT,
+                1.0 / POT,
+                [-1.0 / POT - 1.0 / low_cut, 0.0, share - 1.0, 0.0, 0.0],
+                c_cut,
+            ),
+            (
+                1.0 / LOAD,
+                0.0,
+                [0.0, -1.0 / LOAD - 1.0 / low_boost, 0.0, 0.0, 0.0],
+                c_boost,
+            ),
+            (-share, share, [1.0 - share, 0.0, -leg, -1.0, 0.0], coil),
+            (0.0, 0.0, [0.0, 0.0, 1.0, 0.0, 0.0], c_high),
+            (shelf_leg, 0.0, [0.0, 0.0, 0.0, 0.0, -shelf_leg], c_shelf),
+        ];
+        // `(1 − hA/2) next = (1 + hA/2) state + hB/2 (input + last)`, by elimination.
+        let mut system = [[0.0; 11]; 5];
+        for (i, (with_out, with_in, own, stores)) in rows.into_iter().enumerate() {
+            let half = 0.5 * step / stores;
+            for j in 0..5 {
+                let a = half * (with_out * reads[j] + own[j]);
+                let same = f64::from(u8::from(i == j));
+                system[i][j] = same - a;
+                system[i][5 + j] = same + a;
+            }
+            system[i][10] = half * (with_out * fed + with_in);
+        }
+        for i in 0..5 {
+            // The network only loses energy, so no pivot comes near nought.
+            let pivot = system[i];
+            for (j, row) in system.iter_mut().enumerate() {
+                let by = if i == j {
+                    1.0 - 1.0 / pivot[i]
+                } else {
+                    row[i] / pivot[i]
+                };
+                for (value, with) in row.iter_mut().zip(pivot) {
+                    *value -= by * with;
+                }
+            }
+        }
+        for (i, row) in system.iter().enumerate() {
+            self.keeps[i].copy_from_slice(&row[5..10]);
+            self.takes[i] = row[10];
+        }
+        let makeup = (POT + LOAD) / LOAD;
+        self.reads = (reads.map(|part| part * makeup), fed * makeup);
+    }
+
+    fn run(&mut self, frames: &mut [f32]) {
+        for frame in frames.as_chunks_mut::<2>().0 {
+            for (sample, (state, last)) in frame.iter_mut().zip(&mut self.state) {
+                let x = f64::from(*sample);
+                let mut next = self.takes.map(|part| part * (x + *last));
+                for (value, row) in next.iter_mut().zip(&self.keeps) {
+                    *value += row.iter().zip(&*state).map(|(a, b)| a * b).sum::<f64>();
+                    *value = super::flushed(*value);
+                }
+                (*state, *last) = (next, x);
+                let (reads, fed) = &self.reads;
+                *sample =
+                    (fed * x + reads.iter().zip(next).map(|(a, b)| a * b).sum::<f64>()) as f32;
+            }
+        }
+    }
+}
+
 /// One second-order section of [`KWeighting`], for one channel, in transposed direct form II.
 ///
 /// Not a [`Biquad`], which is direct form I and flushes what it holds: the two forms round

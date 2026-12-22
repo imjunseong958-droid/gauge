@@ -19,7 +19,7 @@ use kerf_model::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -82,8 +82,15 @@ pub enum DawFxStage {
         #[serde(default)]
         high: f64,
     },
-    /// Channel strip compressor.
+    /// Passive programme EQ, its settings by the names `audio.passive_eq` has for them.
+    PassiveEq {
+        #[serde(flatten)]
+        settings: BTreeMap<String, f64>,
+    },
+    /// Channel strip compressor (`model`: `clean`, `opto` or `fet`).
     Compressor {
+        #[serde(default = "default_comp_model")]
+        model: String,
         #[serde(default = "default_comp_thresh")]
         threshold_db: f64,
         #[serde(default = "default_comp_ratio")]
@@ -143,6 +150,9 @@ pub enum DawFxStage {
     },
 }
 
+fn default_comp_model() -> String {
+    "clean".into()
+}
 fn default_analog_fx_kind() -> String {
     "tape".to_owned()
 }
@@ -717,6 +727,9 @@ fn sfx_event_end_sec(ev: &SfxEvent) -> f64 {
 
 fn daw_fx_to_model_effect(stage: &DawFxStage) -> Effect {
     let mut params = Params::new();
+    let mut set = |name: &str, value: Value| {
+        params.insert(name.into(), Param::Static(value));
+    };
     let fx_name = match stage {
         DawFxStage::AnalogFx {
             kind,
@@ -729,52 +742,51 @@ fn daw_fx_to_model_effect(stage: &DawFxStage) -> Effect {
             seed,
             mix,
         } => {
-            params.insert("kind".into(), Param::Static(Value::Enum(kind.clone())));
-            params.insert("drive".into(), Param::Static(Value::Number(*drive)));
-            params.insert("cutoff".into(), Param::Static(Value::Number(*cutoff)));
-            params.insert("resonance".into(), Param::Static(Value::Number(*resonance)));
-            params.insert("tone".into(), Param::Static(Value::Number(*tone)));
-            params.insert("rate".into(), Param::Static(Value::Number(*rate)));
-            params.insert("decay".into(), Param::Static(Value::Number(*decay)));
-            params.insert("seed".into(), Param::Static(Value::Number(*seed as f64)));
-            params.insert("mix".into(), Param::Static(Value::Number(*mix)));
+            set("kind", Value::Enum(kind.clone()));
+            set("drive", Value::Number(*drive));
+            set("cutoff", Value::Number(*cutoff));
+            set("resonance", Value::Number(*resonance));
+            set("tone", Value::Number(*tone));
+            set("rate", Value::Number(*rate));
+            set("decay", Value::Number(*decay));
+            set("seed", Value::Number(*seed as f64));
+            set("mix", Value::Number(*mix));
             "audio.analog_fx"
         }
         DawFxStage::Eq3 { low, mid, high } => {
-            params.insert("low".into(), Param::Static(Value::Number(*low)));
-            params.insert("mid".into(), Param::Static(Value::Number(*mid)));
-            params.insert("high".into(), Param::Static(Value::Number(*high)));
+            set("low", Value::Number(*low));
+            set("mid", Value::Number(*mid));
+            set("high", Value::Number(*high));
             "audio.eq3"
         }
+        DawFxStage::PassiveEq { settings } => {
+            for (name, value) in settings {
+                set(name, Value::Number(*value));
+            }
+            "audio.passive_eq"
+        }
         DawFxStage::Compressor {
+            model,
             threshold_db,
             ratio,
             attack_ms,
             release_ms,
             makeup_db,
         } => {
-            params.insert(
-                "threshold_db".into(),
-                Param::Static(Value::Number(*threshold_db)),
-            );
-            params.insert("ratio".into(), Param::Static(Value::Number(*ratio)));
-            params.insert("attack_ms".into(), Param::Static(Value::Number(*attack_ms)));
-            params.insert(
-                "release_ms".into(),
-                Param::Static(Value::Number(*release_ms)),
-            );
-            params.insert("makeup_db".into(), Param::Static(Value::Number(*makeup_db)));
+            set("model", Value::Enum(model.clone()));
+            set("threshold_db", Value::Number(*threshold_db));
+            set("ratio", Value::Number(*ratio));
+            set("attack_ms", Value::Number(*attack_ms));
+            set("release_ms", Value::Number(*release_ms));
+            set("makeup_db", Value::Number(*makeup_db));
             "audio.compressor"
         }
         DawFxStage::Limiter {
             limit_db,
             release_ms,
         } => {
-            params.insert("limit_db".into(), Param::Static(Value::Number(*limit_db)));
-            params.insert(
-                "release_ms".into(),
-                Param::Static(Value::Number(*release_ms)),
-            );
+            set("limit_db", Value::Number(*limit_db));
+            set("release_ms", Value::Number(*release_ms));
             "audio.limiter"
         }
         DawFxStage::Delay {
@@ -782,14 +794,14 @@ fn daw_fx_to_model_effect(stage: &DawFxStage) -> Effect {
             feedback,
             mix,
         } => {
-            params.insert("time_ms".into(), Param::Static(Value::Number(*time_ms)));
-            params.insert("feedback".into(), Param::Static(Value::Number(*feedback)));
-            params.insert("mix".into(), Param::Static(Value::Number(*mix)));
+            set("time_ms", Value::Number(*time_ms));
+            set("feedback", Value::Number(*feedback));
+            set("mix", Value::Number(*mix));
             "audio.delay"
         }
         DawFxStage::Reverb { size, mix } => {
-            params.insert("size".into(), Param::Static(Value::Number(*size)));
-            params.insert("mix".into(), Param::Static(Value::Number(*mix)));
+            set("size", Value::Number(*size));
+            set("mix", Value::Number(*mix));
             "audio.reverb"
         }
         DawFxStage::WorldMic {
@@ -804,34 +816,16 @@ fn daw_fx_to_model_effect(stage: &DawFxStage) -> Effect {
             directivity,
             mix,
         } => {
-            params.insert(
-                "emitter".into(),
-                Param::Static(Value::Text(emitter.clone())),
-            );
-            params.insert("x".into(), Param::Static(Value::Number(*x)));
-            params.insert("y".into(), Param::Static(Value::Number(*y)));
-            params.insert("z".into(), Param::Static(Value::Number(*z)));
-            params.insert(
-                "listener_x".into(),
-                Param::Static(Value::Number(*listener_x)),
-            );
-            params.insert(
-                "listener_y".into(),
-                Param::Static(Value::Number(*listener_y)),
-            );
-            params.insert(
-                "listener_z".into(),
-                Param::Static(Value::Number(*listener_z)),
-            );
-            params.insert(
-                "listener_yaw".into(),
-                Param::Static(Value::Number(*listener_yaw)),
-            );
-            params.insert(
-                "directivity".into(),
-                Param::Static(Value::Number(*directivity)),
-            );
-            params.insert("mix".into(), Param::Static(Value::Number(*mix)));
+            set("emitter", Value::Text(emitter.clone()));
+            set("x", Value::Number(*x));
+            set("y", Value::Number(*y));
+            set("z", Value::Number(*z));
+            set("listener_x", Value::Number(*listener_x));
+            set("listener_y", Value::Number(*listener_y));
+            set("listener_z", Value::Number(*listener_z));
+            set("listener_yaw", Value::Number(*listener_yaw));
+            set("directivity", Value::Number(*directivity));
+            set("mix", Value::Number(*mix));
             "audio.world_mic"
         }
     };

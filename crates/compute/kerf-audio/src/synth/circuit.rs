@@ -8,7 +8,8 @@
 //!   inside the resonance feedback loop.
 //! - [`DiodeLadder4P`]: TB-303 / EMS-class 4-pole diode ladder with coupled stage feedback and
 //!   squelchy asymmetric drive.
-//! - [`TapeHysteresis`]: Jiles–Atherton hysteretic magnetic tape & transformer core (Chowdhury
+//! - [`Transformer`]: an audio transformer's core, which saturates by flux, so by low notes first.
+//! - [`TapeHysteresis`]: Jiles–Atherton hysteretic magnetic tape (Chowdhury
 //!   2019) + head-bump low shelf + bias HF roll-off + Gillespie OU wow & flutter.
 //! - [`BbdChorus`]: Juno-60 / Solina 3-phase modulated BBD stereo ensemble chorus.
 //! - [`HallFdnReverb`]: Passive 8-channel Householder/Hadamard FDN hall reverberator with
@@ -16,7 +17,9 @@
 
 use std::f64::consts::{PI, TAU};
 
-use super::dsp::{fast_tanh, DcBlocker, OnePoleTpt, OuDrift, Oversampler4x, TanhSecant};
+use super::dsp::{
+    fast_tanh, read_cubic, DcBlocker, OnePoleTpt, OuDrift, Oversampler4x, TanhSecant,
+};
 
 /// Selectable nonlinear ZDF analog filter topology.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -483,7 +486,7 @@ fn step_diode_ladder_4p(
     y3 * (1.0 + 0.14 * k)
 }
 
-/// Real-time Jiles–Atherton magnetic tape & transformer hysteresis processor (Chowdhury 2019),
+/// Real-time Jiles–Atherton magnetic tape hysteresis processor (Chowdhury 2019),
 /// calibrated to exact `0 dB` small-signal unity gain, paired with low-end head-bump, bias HF
 /// roll-off, and Gillespie OU wow & flutter.
 #[derive(Clone, Debug)]
@@ -640,6 +643,66 @@ impl TapeHysteresis {
 
         self.write_idx = (self.write_idx + 1) & self.delay_mask;
         (outs[0], outs[1])
+    }
+}
+
+/// An audio transformer driven from a source with resistance.
+///
+/// The core's flux is the time integral of the voltage on the winding, and the current that
+/// magnetises it drops a voltage `ρ` over the source: `φ̇ = v − ρ(φ)`, and `φ̇` is what comes out.
+/// So for the same level a low note bends far more than a high one. `ρ` is a linear part (which
+/// is the low cut), a seventh power (saturation) and a set of stops that slip at different
+/// strains (Prandtl–Ishlinskii hysteresis: Rayleigh's loop while small). None can give back
+/// more than it was given.
+///
+/// Set to Jensen's data sheet for the JT-115K-E: 0.065% of distortion at 20 Hz, 17.5 dB under
+/// the level that makes 1%. That level is a full-scale 20 Hz tone at a `drive` of 1.
+#[derive(Clone, Debug)]
+pub struct Transformer {
+    /// `2π·20/rate`, which makes the flux of a full-scale 20 Hz tone 1.
+    step: f64,
+    flux: [f64; 2],
+    stops: [[f64; Self::STOPS]; 2],
+}
+
+impl Transformer {
+    const STOPS: usize = 16;
+    const LINEAR: f64 = 0.05;
+    const LOSS: f64 = 0.0478;
+    const SATURATION: f64 = 0.030;
+
+    pub fn new(sample_rate: f64) -> Self {
+        Self {
+            step: TAU * 20.0 / sample_rate,
+            flux: [0.0; 2],
+            stops: [[0.0; Self::STOPS]; 2],
+        }
+    }
+
+    /// `drive` multiplies what goes in, and comes back out of what goes out.
+    #[inline]
+    pub fn process_stereo(&mut self, l: f64, r: f64, drive: f64) -> (f64, f64) {
+        let mut out = [l, r];
+        for (channel, x) in out.iter_mut().enumerate() {
+            let (v, before) = (*x * drive, self.flux[channel]);
+            let stops = &mut self.stops[channel];
+            let mut slipped = *stops;
+            let (mut after, mut drop) = (before + self.step * v, 0.0);
+            for _ in 0..3 {
+                let (mid, mut held) = (0.5 * (before + after), 0.0);
+                for (k, (now, was)) in slipped.iter_mut().zip(stops.iter()).enumerate() {
+                    let limit = (k as f64 + 0.5) * 2.0 / Self::STOPS as f64;
+                    *now = (was + after - before).clamp(-limit, limit);
+                    held += (*now + was) / Self::STOPS as f64;
+                }
+                drop = Self::LINEAR * mid + Self::SATURATION * mid.powi(7) + Self::LOSS * held;
+                after = (before + self.step * (v - drop)).clamp(-4.0, 4.0);
+            }
+            *stops = slipped;
+            self.flux[channel] = after;
+            *x = (v - drop) / drive;
+        }
+        (out[0], out[1])
     }
 }
 
@@ -887,25 +950,4 @@ impl HallFdnReverb {
             r * self.dry + wet_r * self.mix,
         )
     }
-}
-
-/// 4-point Catmull–Rom cubic fractional delay readout from a power-of-two ring buffer.
-#[inline(always)]
-pub(crate) fn read_cubic(buf: &[f64], mask: usize, write_idx: usize, delay_samples: f64) -> f64 {
-    let d = delay_samples.clamp(1.0, (mask - 3) as f64);
-    let d_int = d.floor() as usize;
-    let frac = d - d_int as f64;
-    let i0 = write_idx.wrapping_sub(1 + d_int) & mask;
-    let im1 = (i0 + 1) & mask;
-    let i1 = i0.wrapping_sub(1) & mask;
-    let i2 = i0.wrapping_sub(2) & mask;
-    let y0 = buf[im1];
-    let y1 = buf[i0];
-    let y2 = buf[i1];
-    let y3 = buf[i2];
-    let c0 = y1;
-    let c1 = 0.5 * (y2 - y0);
-    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    ((c3 * frac + c2) * frac + c1) * frac + c0
 }

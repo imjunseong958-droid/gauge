@@ -103,6 +103,10 @@ sequence s1 rate=24 size=64x36 audio=48000
       set gain={0f:-12 12f:0:0.42,0,0.58,1 30f:-6:ease} pan={0f:-1 48f:1:ease-in}
       fx audio.eq3 low=4 mid=-2 high=3
       fx audio.compressor threshold_db=-20 ratio=4 attack_ms=5 release_ms=100 makeup_db=3
+      fx audio.passive_eq low_boost_db=8 low_cut_db=6 high_boost_db=5 high_cut_db=3
+      fx audio.compressor model=opto threshold_db=-24
+      fx audio.compressor model=fet threshold_db=-24 attack_ms=0.05
+      fx audio.analog_fx kind=transformer drive=2
     clip a2 media=b src=1s at=2s dur=2s
       fx audio.gate threshold_db=-30
       fx audio.deesser amount=0.7
@@ -373,6 +377,31 @@ fn a_keyed_parameter_moves_without_a_click_however_the_blocks_are_cut() {
         ("fx audio.compressor attack_ms={}", 0.5, 500.0),
         ("fx audio.compressor release_ms={}", 10.0, 2000.0),
         ("fx audio.compressor makeup_db={}", 0.0, 12.0),
+        (
+            "fx audio.compressor model=opto threshold_db={}",
+            -40.0,
+            -6.0,
+        ),
+        (
+            "fx audio.compressor model=fet threshold_db=-24 attack_ms={}",
+            0.02,
+            0.8,
+        ),
+        ("fx audio.passive_eq low_boost_db={}", 0.0, 14.0),
+        ("fx audio.passive_eq low_cut_db={}", 0.0, 18.0),
+        ("fx audio.passive_eq low_boost_db=10 low_hz={}", 20.0, 200.0),
+        (
+            "fx audio.passive_eq high_boost_db=10 high_hz={}",
+            3000.0,
+            16_000.0,
+        ),
+        (
+            "fx audio.passive_eq high_cut_db=10 high_cut_hz={}",
+            5000.0,
+            20_000.0,
+        ),
+        ("fx audio.passive_eq high_boost_db={}", 0.0, 18.0),
+        ("fx audio.passive_eq high_cut_db={}", 0.0, 16.0),
         ("fx audio.gate threshold_db={} ratio=4", -60.0, 0.0),
         ("fx audio.gate threshold_db=-6 ratio={}", 1.0, 20.0),
         ("fx audio.gate threshold_db=-6 attack_ms={}", 0.5, 500.0),

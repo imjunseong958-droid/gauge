@@ -78,6 +78,10 @@ sequence s1 rate=24 size=64x36 audio=48000
       fx audio.eq lowcut_hz={0f:40 96f:200} presence_db={0f:0 96f:6}
       fx audio.delay time_ms={0f:300 96f:80} feedback=0.4 mix=0.3
       fx audio.compressor threshold_db=-20 ratio=4
+      fx audio.passive_eq low_boost_db={0f:0 96f:10} high_boost_db=6
+      fx audio.compressor model=opto threshold_db=-24
+      fx audio.compressor model=fet threshold_db=-24 attack_ms=0.05
+      fx audio.analog_fx kind=transformer drive=2
   track A2 audio bus=master
     clip f1 media=a src=0s at=0s dur=3s speed=1.5
       fx audio.denoise reduction_db=10 noise_db=-50

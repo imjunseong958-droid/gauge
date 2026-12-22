@@ -9,8 +9,7 @@
 //!   rosin stick-slip bow friction junction + carved wooden violin/cello body resonance bank
 //!   (`BodyProfile::BowedWoodBody`).
 
-use super::circuit::read_cubic;
-use super::dsp::{DcBlocker, OnePoleTpt, OuDrift, PinkNoise, Rng};
+use super::dsp::{read_cubic, DcBlocker, OnePoleTpt, OuDrift, PinkNoise, Rng};
 use super::modal::{BodyProfile, BodyResonator};
 
 /// Configuration for [`ReedBoreVoice`] (woodwind / mellow horn).

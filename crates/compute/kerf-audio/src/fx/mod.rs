@@ -23,7 +23,7 @@ use crate::spatial::{
 };
 use crate::synth::{
     AnalogFilter, AnalogFilterKind, BbdChorus, BodyProfile, BodyResonator, HallFdnReverb,
-    TapeHysteresis,
+    TapeHysteresis, Transformer,
 };
 use crate::{time_of, CONTROL, RATE};
 use kerf_geom::acoustics::{
@@ -42,6 +42,7 @@ use std::sync::Arc;
 pub(crate) enum Kind {
     Eq3,
     Eq,
+    PassiveEq,
     Limiter,
     Compressor,
     Gate,
@@ -59,6 +60,7 @@ impl Kind {
         Some(match fx {
             "audio.eq3" => Self::Eq3,
             "audio.eq" => Self::Eq,
+            "audio.passive_eq" => Self::PassiveEq,
             "audio.limiter" => Self::Limiter,
             "audio.compressor" => Self::Compressor,
             "audio.gate" => Self::Gate,
@@ -77,6 +79,7 @@ impl Kind {
         match self {
             Self::Eq3 => "audio.eq3",
             Self::Eq => "audio.eq",
+            Self::PassiveEq => "audio.passive_eq",
             Self::Limiter => "audio.limiter",
             Self::Compressor => "audio.compressor",
             Self::Gate => "audio.gate",
@@ -95,6 +98,16 @@ impl Kind {
         match self {
             Self::Eq3 => &["low", "mid", "high"],
             Self::Eq => &["lowcut_hz", "presence_db"],
+            Self::PassiveEq => &[
+                "low_hz",
+                "low_boost_db",
+                "low_cut_db",
+                "high_hz",
+                "high_boost_db",
+                "width",
+                "high_cut_db",
+                "high_cut_hz",
+            ],
             Self::Limiter => &["limit_db", "release_ms"],
             Self::Compressor => &[
                 "threshold_db",
@@ -220,6 +233,8 @@ impl PartialEq for WorldMicPlan {
 pub(crate) struct EffectPlan {
     kind: Kind,
     params: Vec<Param>,
+    /// Which compressor an `audio.compressor` is.
+    model: Option<String>,
     analog_fx: Option<AnalogFxPlan>,
     kernel: Option<CompiledAudioKernel>,
     world_mic: Option<WorldMicPlan>,
@@ -294,6 +309,7 @@ impl EffectPlan {
         Some(Self {
             kind,
             params,
+            model: static_text(&effect.params, "model"),
             analog_fx,
             kernel,
             world_mic,
@@ -436,6 +452,7 @@ impl Processor for AudioKernelProcessor {
 }
 
 enum AnalogFxEngine {
+    Transformer(Box<Transformer>),
     Tape(Box<TapeHysteresis>),
     Chorus(Box<BbdChorus>),
     HallReverb(Box<HallFdnReverb>),
@@ -469,6 +486,7 @@ impl AnalogFxProcessor {
         };
         let p = spec.unwrap_or(&default);
         let engine = match p.kind.to_ascii_lowercase().as_str() {
+            "transformer" => AnalogFxEngine::Transformer(Box::new(Transformer::new(sr))),
             "chorus" => AnalogFxEngine::Chorus(Box::new(BbdChorus::new(
                 sr,
                 p.rate.clamp(0.05, 10.0),
@@ -552,6 +570,7 @@ impl Processor for AnalogFxProcessor {
             let l = f64::from(pair[0]);
             let r = f64::from(pair[1]);
             let (wl, wr) = match &mut self.engine {
+                AnalogFxEngine::Transformer(t) => t.process_stereo(l, r, self.drive),
                 AnalogFxEngine::Tape(t) => t.process_stereo(l, r),
                 AnalogFxEngine::Chorus(c) => c.process_stereo(l, r),
                 AnalogFxEngine::HallReverb(h) => h.process_stereo(l, r),
@@ -733,8 +752,13 @@ fn processor(plan: &EffectPlan) -> Box<dyn Processor> {
             plan.fixed(0).is_none_or(|lowcut| lowcut > 0.0),
             plan.fixed(1) != Some(0.0),
         ])),
+        Kind::PassiveEq => Box::new(biquad::PassiveEq::new()),
         Kind::Limiter => Box::new(dynamics::Limiter::new()),
-        Kind::Compressor => Box::new(dynamics::Compressor::default()),
+        Kind::Compressor => match plan.model.as_deref() {
+            Some("opto") => Box::new(dynamics::Opto::default()),
+            Some("fet") => Box::new(dynamics::Fet::default()),
+            _ => Box::new(dynamics::Compressor::default()),
+        },
         Kind::Gate => Box::new(dynamics::Gate::default()),
         Kind::Deesser => Box::new(dynamics::Deesser::new(plan.fixed(0) != Some(0.0))),
         Kind::Denoise => Box::new(denoise::Denoise::new()),

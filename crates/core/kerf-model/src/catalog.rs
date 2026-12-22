@@ -947,6 +947,21 @@ fn builtin_catalog() -> Catalog {
         )
         .param(P::number("presence_db", 0.0).range(-12.0, 12.0).unit("dB")),
         FxDef::new(
+            "audio.passive_eq",
+            FxKind::Effect,
+            Domain::Audio,
+            "Passive EQ: wide lows, air.",
+        )
+        .category("Audio")
+        .param(P::number("low_hz", 60.0).range(20.0, 200.0).unit("Hz"))
+        .param(P::number("low_boost_db", 0.0).range(0.0, 14.0).unit("dB"))
+        .param(P::number("low_cut_db", 0.0).range(0.0, 18.0).unit("dB"))
+        .param(P::number("high_hz", 8000.0).range(3000.0, 16_000.0).unit("Hz"))
+        .param(P::number("high_boost_db", 0.0).range(0.0, 18.0).unit("dB"))
+        .param(P::number("width", 0.5).range(0.0, 1.0).doc("At 1, 11 dB at most."))
+        .param(P::number("high_cut_db", 0.0).range(0.0, 16.0).unit("dB"))
+        .param(P::number("high_cut_hz", 10_000.0).range(5000.0, 20_000.0).unit("Hz")),
+        FxDef::new(
             "audio.limiter",
             FxKind::Effect,
             Domain::Audio,
@@ -962,9 +977,13 @@ fn builtin_catalog() -> Catalog {
             "Evens out loudness: what rises over the threshold is brought down by the ratio.",
         )
         .category("Audio")
+        .param(
+            P::choice("model", &["clean", "opto", "fet"])
+                .doc("opto keeps its own timing; fet catches peaks."),
+        )
         .param(P::number("threshold_db", -18.0).range(-60.0, 0.0).unit("dBFS"))
         .param(P::number("ratio", 3.0).range(1.0, 20.0))
-        .param(P::number("attack_ms", 20.0).range(0.5, 500.0).unit("ms"))
+        .param(P::number("attack_ms", 20.0).range(0.02, 500.0).unit("ms"))
         .param(P::number("release_ms", 200.0).range(10.0, 2000.0).unit("ms"))
         .param(P::number("makeup_db", 0.0).range(0.0, 24.0).unit("dB")),
         FxDef::new(
@@ -1031,14 +1050,14 @@ fn builtin_catalog() -> Catalog {
             "audio.analog_fx",
             FxKind::Effect,
             Domain::Audio,
-            "Analog FX (tape, chorus, hall, ZDF, body).",
+            "Analog FX (tape, transformer, chorus, hall, ZDF, body).",
         )
         .category("Audio")
         .param(P::choice(
             "kind",
             &[
                 "tape", "chorus", "hall_reverb", "ladder_filter", "svf_filter", "sallen_key",
-                "diode_ladder", "body_resonator",
+                "diode_ladder", "body_resonator", "transformer",
             ],
         ))
         .param(P::number("drive", 1.2).range(0.1, 8.0))

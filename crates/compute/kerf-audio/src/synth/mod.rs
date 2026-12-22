@@ -29,7 +29,9 @@ mod percussion;
 mod poly;
 mod score;
 
-pub use circuit::{AnalogFilter, AnalogFilterKind, BbdChorus, HallFdnReverb, TapeHysteresis};
+pub use circuit::{
+    AnalogFilter, AnalogFilterKind, BbdChorus, HallFdnReverb, TapeHysteresis, Transformer,
+};
 pub use continuous::{BowedStringConfig, BowedStringVoice, ReedBoreConfig, ReedBoreVoice};
 pub use dsp::{
     Adaa2Shaper, AnalogAdsr, DcBlocker, OnePoleTpt, OscWaveform, OuDrift, Oversampler4x, PinkNoise,

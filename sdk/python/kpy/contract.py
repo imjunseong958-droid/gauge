@@ -16,7 +16,7 @@ from typing import Any
 __version__ = "0.1.9"
 """This package's version: the version of the Kerf it ships in."""
 
-CLI_CONTRACT = 2
+CLI_CONTRACT = 3
 """The version of `kerf`'s commands and the JSON they print that this package reads. A `kerf`
 adds commands, flags and fields without moving it; it moves when a command or flag is renamed
 or taken away, or a field of that JSON renamed, retyped or taken away."""

@@ -70,6 +70,8 @@ def pack(
     policy: str | None = None,
     holdout: str | bool | None = None,
     refs: Iterable[str] = (),
+    footage: str | None = None,
+    trust: str | None = None,
     metres_per_frame_height: float | None = None,
     cpu: bool = False,
     kerf_bin: str | Path | None = None,
@@ -92,6 +94,10 @@ def pack(
         cmd.append(f"--holdout={holdout.strip()}")
     for ref in refs:
         cmd.extend(["--ref", str(ref)])
+    if footage is not None:
+        cmd.extend(["--footage", str(footage)])
+    if trust is not None:
+        cmd.extend(["--trust", str(trust)])
     if metres_per_frame_height is not None:
         cmd.extend(["--metres-per-frame-height", f"{float(metres_per_frame_height):g}"])
     if cpu:
@@ -111,6 +117,8 @@ def stream(
     scale: float | None = None,
     policy: str | None = None,
     refs: Iterable[str] = (),
+    footage: str | None = None,
+    trust: str | None = None,
     metres_per_frame_height: float | None = None,
     cpu: bool = False,
     kerf_bin: str | Path | None = None,
@@ -135,6 +143,10 @@ def stream(
         cmd.extend(["--policy", str(policy)])
     for ref in refs:
         cmd.extend(["--ref", str(ref)])
+    if footage is not None:
+        cmd.extend(["--footage", str(footage)])
+    if trust is not None:
+        cmd.extend(["--trust", str(trust)])
     if metres_per_frame_height is not None:
         cmd.extend(["--metres-per-frame-height", f"{float(metres_per_frame_height):g}"])
     if cpu:

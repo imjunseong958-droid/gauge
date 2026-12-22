@@ -1,8 +1,7 @@
-//! Sandboxed MCP adapters for multi-frame camera projection (`proxy.project`), UV-free novel-view
-//! VDTM rendering (`proxy.vdtm`), and extra `KPB1` passes (`bundle.projected`, `bundle.trust`).
+//! Sandboxed MCP adapters for multi-frame camera projection (`proxy.project`) and UV-free
+//! novel-view VDTM rendering (`proxy.vdtm`).
 //!
-//! Every input and output path inside a `ProjectSpec`, `VdtmSpec`, or `BundleInput` extra-pass
-//! reference (including media-id references) is strictly validated top-down against the canonical
+//! Every input and output path inside a `ProjectSpec` or `VdtmSpec` is strictly validated top-down against the canonical
 //! project folder (rejecting absolute paths, `.`/`..`, trailing separators, Windows prefixes,
 //! escaping/dangling symlinks, and protected project/runtime files) before touching disk.
 
@@ -12,8 +11,6 @@ use kerf_engine::world::projection::{
     run_project_spec, run_vdtm_spec, DisplacementSpec, ProjectObservationSpec, ProjectReport,
     ProjectSpec, ShadowAlbedoSpec, VdtmReport, VdtmSpec,
 };
-use kerf_engine::{load_kpb_extra_pass, KpbExtraLoadOptions, OwnedKpbExtraPass};
-use kerf_model::Project;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -752,34 +749,4 @@ pub(super) fn run_mcp_vdtm(project_dir: &Path, req: &ProxySpecInput) -> Result<V
         out["precisionOut"] = json!(p);
     }
     Ok(out)
-}
-
-/// Resolve and load a strictly project-sandboxed PNG or video pass for
-/// `render.bundle.{projected, trust}`. Both direct paths and media-id references must stay inside
-/// `project_dir` so unaccepted `proposal` edits cannot exfiltrate external files.
-pub(super) fn load_bundle_extra_pass(
-    project: &Project,
-    project_dir: &Path,
-    field: &str,
-    named: &str,
-    opts: &KpbExtraLoadOptions<'_>,
-) -> Result<OwnedKpbExtraPass, McpError> {
-    let trimmed = named.trim();
-    if trimmed.is_empty() {
-        return Err(McpError::new(
-            McpCode::InvalidArguments,
-            format!("`{field}` cannot be empty"),
-        ));
-    }
-    let rel_str = project
-        .media(trimmed)
-        .map_or(trimmed, |media| media.path.as_str());
-    let path = validate_contained_path(project_dir, project_dir, field, Path::new(rel_str))?;
-    if !path.is_file() {
-        return Err(McpError::new(
-            McpCode::InvalidArguments,
-            format!("`{field}` `{trimmed}` was not found inside the project folder"),
-        ));
-    }
-    load_kpb_extra_pass(&path, opts).map_err(engine_error)
 }

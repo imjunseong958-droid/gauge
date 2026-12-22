@@ -46,29 +46,15 @@ pub mod reads {
     /// What the name of a guide beside the first starts with, before what it is of.
     pub const GUIDE_PREFIX: &str = "guide_";
 
-    /// A guide that is no pass: one `.kpb` file of passes, the guide (as its `clay`) and each
-    /// pass beside it that the model reads, which a model that reads it is handed in place of
-    /// a file for each.
-    pub const BUNDLE: &str = "bundle";
     /// A guide that is no pass: the picture without its meshes, a plate a model keeps where
     /// nothing is drawn over it.
     pub const BG: &str = "bg";
-    /// A guide that is no pass: a matte. In a bundle Kerf writes, it is white where what was
-    /// there was taken out of the plate ([`BG`]).
+    /// A guide that is no pass: a matte.
     pub const MASK: &str = "mask";
-    /// A guide that is no pass: how far the guide is to be believed at each pixel, the whiter
-    /// the more.
-    pub const TRUST: &str = "trust";
-    /// A guide that is no pass: reference pixels camera-projected onto the authored 3D scene and
-    /// re-rendered from the edited camera, paired with [`TRUST`] so a model keeps observed regions
-    /// and completes only unobserved or low-trust areas.
-    pub const PROJECTED: &str = "projected";
-
     /// The guides a model can read that are no pass Kerf draws, by what each is of. A model
     /// reads one as `guide_<it>`, and a line that hands it one hands it under the name alone,
-    /// as it does a pass. Of its own Kerf makes the bundle, and the plate and its matte only
-    /// as passes inside one, under these names.
-    pub const GUIDES: [&str; 5] = [BUNDLE, BG, MASK, TRUST, PROJECTED];
+    /// as it does a pass. Of its own Kerf makes the plate, for a preview.
+    pub const GUIDES: [&str; 2] = [BG, MASK];
 
     /// Whether a model that reads `reads` reads the guide of `of`.
     pub fn has_guide<S: AsRef<str>>(reads: &[S], of: &str) -> bool {

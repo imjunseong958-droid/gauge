@@ -73,7 +73,7 @@ mutations stage reviewable proposals through `kerfd`):
 |---|---|
 | `observe` | Read-only inspection (`state`, `frame`, `measure`, `catalog`, skills/manuals). |
 | `python` | Sandboxed Python (`RLIMIT_*`, isolated `TMPDIR`, scrubbed env) with bundled `kpy` SDK and automatic CAS proposal collection (`Project.submit()` / `World.submit()`). |
-| `produce` | Deliverables & external runs (`render`, `handoff`, `export_kpb`, `make`, `preview`, `job`, `scene`, `save_preset`). |
+| `produce` | Deliverables & external runs (`render`, `handoff`, `export_kpb2`, `make`, `preview`, `job`, `scene`, `save_preset`). |
 
 ```bash
 kerf-mcp --dir ./my-project --print-config   # print client MCP config

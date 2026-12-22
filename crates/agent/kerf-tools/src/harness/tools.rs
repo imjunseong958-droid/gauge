@@ -22,7 +22,7 @@ const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text documen
 ## Tools (Code-First 3-Tool Surface)
 - `observe`: reads state, frames, G-buffers, numeric measures, catalog, manuals, and skills; changes nothing.
 - `python`: runs sandboxed Python with the bundled `kpy` SDK (`Project`, `Sequence`, `World`, `Scene3D`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) and automatically collects the CAS `proposals` it submits (`Project.submit()` / `World.submit()`: accepted where the person allows, else staged; `help: \"python\"`).
-- `produce`: renders video (the finished file too: `render` `quality: \"master\"` or `\"review\"` into `deliveries/`, then `job` with `wait` and say where it is), hands off `.otio`/`.fcpxml` and `.srt`/`.vtt` captions, exports `.kpb`/`.kpb2`, saves `.kerfpreset`, and runs generation `make` steps.
+- `produce`: renders video (the finished file too: `render` `quality: \"master\"` or `\"review\"` into `deliveries/`, then `job` with `wait` and say where it is), hands off `.otio`/`.fcpxml` and `.srt`/`.vtt` captions, exports `.kpb2`, saves `.kerfpreset`, and runs generation `make` steps.
 
 ## Authoring & manuals
 - Compute edits, curves, 3D `.glb` geometry, 4D `World` scenes, `Kernel`/`Transition` shaders, `.cube` LUTs, and Rust solver passes (`kpy.solve.*`) in Python via `python`, submitting atomically with `Project.submit()` / `World.submit()` (internal `kerf tx` / `kerf look` handles transactions and CAS attachments).
@@ -72,7 +72,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             },
         ),
         "render" => (
-            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, write a lossless `.kpb` G-buffer `bundle`, or export `.otio`/`.fcpxml` and `.srt`/`.vtt` captions via `handoff` (`look(help=\"handoff\")`).",
+            "Render a sequence (or `from`–`to` range, or `proposal`) to video as an async `job`, write Posterior v2 `.kpb2` packets, or export `.otio`/`.fcpxml` and `.srt`/`.vtt` captions via `handoff` (`look(help=\"handoff\")`).",
             input_schema::<RenderInput>(),
             ToolAnnotations {
                 read_only_hint: Some(false),
@@ -986,9 +986,7 @@ pub(super) struct RenderInput {
     /// Export timeline file (`otio` or `fcpxml`, reporting `notCarried`) or the captions (`srt` or `vtt`) to `deliveries/` instead of rendering.
     #[schemars(extend("enum" = ["otio", "fcpxml", "srt", "vtt"]))]
     pub(super) handoff: Option<String>,
-    /// Single-batch lossless `.kpb` G-buffer bundle instead of video rendering.
-    pub(super) bundle: Option<BundleInput>,
-    /// Or a Posterior v2 `.kpb2`, packed or streamed `live`: `help: "produce.kpb2"`.
+    /// A Posterior v2 `.kpb2` instead of video rendering, packed or streamed `live`: `help: "produce.kpb2"`.
     #[schemars(extend("x-described-on-asking" = true))]
     pub(super) kpb2: Option<Kpb2Input>,
 }
@@ -1015,6 +1013,10 @@ pub(crate) struct Kpb2Input {
     /// Paired references every frame names, each `<frame>:<clip>`: that frame as the `gen=mesh` clip shows in it, bound to its places at rest.
     #[serde(default)]
     pub(crate) refs: Vec<String>,
+    /// The footage every frame carries beside the engine's picture: `behind` (what is behind the foreground meshes), `clean` (that with what moves taken out; 3 frames or more) or the id of a media with a picture of each frame.
+    pub(crate) footage: Option<String>,
+    /// With `footage`: the id of a media whose grey is how far each pixel of it is believed, white wholly.
+    pub(crate) trust: Option<String>,
     /// Instead of packing: the frames streamed through the person's Posterior v2 render model, those it made written; only in `auto`, as a `preview`.
     pub(crate) live: Option<LiveInput>,
 }
@@ -1079,38 +1081,6 @@ pub(crate) struct AdjointFitInput {
     pub(crate) stage: bool,
 }
 
-// Single-batch multi-pass lossless `.kpb` G-buffer bundle export.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(transform = fields_unsaid)]
-pub(crate) struct BundleInput {
-    /// Project-relative `.kpb` output file path.
-    pub(crate) out: String,
-    /// G-buffer passes to pack (`clay`, `depth`, `relative`, `normals`, `ids`, `motion`, `picture`).
-    #[serde(default)]
-    pub(crate) passes: Vec<String>,
-    /// Output width in pixels.
-    pub(crate) width: Option<u32>,
-    /// Output height in pixels.
-    pub(crate) height: Option<u32>,
-    /// Output frame rate in fps.
-    pub(crate) fps: Option<u32>,
-    /// Total number of frames to export.
-    pub(crate) frames: Option<usize>,
-    /// Single sequence position for a 1-frame still bundle.
-    pub(crate) at: Option<String>,
-    /// Include the clean background video plate (`guide_bg`) inside the bundle.
-    #[serde(rename = "includeBg")]
-    pub(crate) include_bg: Option<bool>,
-    /// Synthesize a ghost-free inpainted clean plate behind moving foreground meshes.
-    #[serde(rename = "cleanPlate")]
-    pub(crate) clean_plate: Option<bool>,
-    /// Optional project-relative PNG/video path or media id for projected appearance packed as `"projected"` (RGB8).
-    pub(crate) projected: Option<String>,
-    /// Optional project-relative PNG/video path or media id for epistemic trust packed as `"trust"` (L8).
-    pub(crate) trust: Option<String>,
-}
-
 // Zero-model GRIC SO(3)/SE(3) camera tracking -> `gen=camera@1` keyframes.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1171,9 +1141,6 @@ pub(crate) struct PreviewInput {
     /// Preserve original background pixels via clean-background conditioning.
     #[serde(rename = "bgPreserve")]
     pub(crate) bg_preserve: Option<bool>,
-    /// Inpaint clean plate behind foreground proxies for video previews.
-    #[serde(rename = "cleanPlate")]
-    pub(crate) clean_plate: Option<bool>,
     /// Override Frame 0 anchor image (media id, `media@anchor`, or relative path).
     pub(crate) first: Option<String>,
     /// Reference image paths or `media@anchor` specs for identity/style locking.

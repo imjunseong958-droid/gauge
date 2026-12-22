@@ -6738,10 +6738,10 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
 /// Multi-turn `AgentSession` + real `KerfMcpRouter` + bundled `proxy-scene` skill end-to-end
 /// verification: starts from raw 2D footage (zero 3D clips/metadata), inspects media, calls
 /// zero-model `autoBlock`, applies the 3D proxy script, adds a Frame-0 anchored 20° camera orbit,
-/// picks submodular multi-view references, and wires the `wan-vace` `spectral_rms` shot recipe.
+/// picks submodular multi-view references, and wires the shot's recipe.
 #[test]
-#[ignore = "slow e2e: full agent session autoblock + camera + spectral render"]
-fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render() {
+#[ignore = "slow e2e: full agent session autoblock + camera + shot recipe"]
+fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_its_shot() {
     use kerf_providers::{
         AgentSession, LlmProvider, OpenAiApiMode, ProviderChunk, ProviderError, ProviderName,
         ProviderRequest,
@@ -6976,7 +6976,7 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                         "{cam_script}\n\
                          media add shot_orbit path=\"shots/orbit.mp4\" rate=16 dur=10f video=320x180\n\
                          step shot_orbit add render s1 {{clay.mp4}} size=320x180 rate=16 pass=clay\n\
-                         step shot_orbit add generate model=wan-vace prompt=\"cinematic crimson car 20 degree orbit\" guide={{clay.mp4}} {recipe_args} guide_trust=guides/trust.mp4 trust_mode=spectral_rms seconds=0.625 seed=7"
+                         step shot_orbit add generate model=shot prompt=\"cinematic crimson car 20 degree orbit\" guide={{clay.mp4}} {recipe_args} seconds=0.625 seed=7"
                     );
                     (
                         "tool_use",
@@ -7010,7 +7010,7 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                     "end_turn",
                     vec![json!({
                         "type": "text",
-                        "text": "Fitted an authored 3D proxy to the footage via zero-model autoBlock, added Frame-0 anchored 20-degree orbit camera, and wired wan-vace spectral_rms render steps."
+                        "text": "Fitted an authored 3D proxy to the footage via zero-model autoBlock, added Frame-0 anchored 20-degree orbit camera, and wired the shot's render steps."
                     })],
                 ),
             };
@@ -7035,23 +7035,22 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
     );
 
     let outcome = session
-        .run("Take footage.mp4, sketch a 3D car proxy without external models, orbit the camera 20 degrees, and wire a wan-vace spectral_rms neural render.")
+        .run("Take footage.mp4, sketch a 3D car proxy without external models, orbit the camera 20 degrees, and wire a neural render of it.")
         .expect("AgentSession completed multi-turn proxy-scene workflow");
 
-    assert!(outcome.contains("spectral_rms"), "{outcome}");
+    assert!(outcome.contains("render steps"), "{outcome}");
     assert!(dir.path().join("guides/matte.mp4").is_file());
     assert!(dir.path().join("guides/trust.mp4").is_file());
 
     // Verify the committed project.kerf contains the auto-blocked 3D proxy, geodesic Frame-0
-    // orbit camera, clay pass, Frame-0 anchor, guide_trust, and trust_mode=spectral_rms.
+    // orbit camera, clay pass, Frame-0 anchor and model.
     let doc = std::fs::read_to_string(dir.path().join("project.kerf")).unwrap();
     assert!(doc.contains("kind=box"), "{doc}");
     assert!(doc.contains("kind=box"), "{doc}");
     assert!(doc.contains("geodesic=true"), "{doc}");
     assert!(doc.contains("pass=clay"), "{doc}");
     assert!(doc.contains("first=footage.mp4@0f"), "{doc}");
-    assert!(doc.contains("guide_trust=guides/trust.mp4"), "{doc}");
-    assert!(doc.contains("trust_mode=spectral_rms"), "{doc}");
+    assert!(doc.contains("model=shot"), "{doc}");
 }
 
 #[test]
@@ -7158,13 +7157,12 @@ fn reynolds_adjoint_gradient_matches_fd_and_solves_7dof_pose() {
 }
 
 #[test]
-fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
+fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_kpb2_packets() {
     use kerf_engine::analysis::adjoint_fit::{
         fit_rigid_adjoint, pose_mesh_7dof, AdjointCamera, BorderCensor, LocalMesh, RigidFitOptions,
         RigidPose7, TargetSdf,
     };
     use kerf_engine::analysis::proxy::BinaryMask;
-    use kerf_engine::render::still::read_multipass_bundle;
 
     // 1. Multi-yaw basin rescue + projective gauge fixing on a thin triangular sail initialized
     //    edge-on (90 deg off). Without 8-way yaw screening, edge-on local minima trap IoU < 0.2.
@@ -7264,7 +7262,7 @@ fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
         "expected bottom crop: {censor:?}"
     );
 
-    // 3. Relocated `look(fit=...)` 4D adjoint fit and `render(bundle=...)` single-batch `.kpb` bundle.
+    // 3. Relocated `look(fit=...)` 4D adjoint fit and `render(kpb2=...)` packets.
     let dir = TempDir::new().unwrap();
     std::fs::write(
         dir.path().join("project.kerf"),
@@ -7320,24 +7318,45 @@ fn adjoint_4d_direct_fit_multi_yaw_censored_crop_and_kpb_bundle() {
         "{fit_res}"
     );
 
-    // Single-pass lossless KPB1 G-buffer bundle on the proposed 4D scene via `render(bundle=...)`.
-    let bun_res = ok(
+    // The proposed 4D scene, packed without accepting it.
+    let packed = ok(
         &router,
         "render",
         json!({
             "proposal": prop_id,
-            "bundle": {
-                "out": "assets/passes.kpb",
-                "width": 160,
-                "height": 96,
-                "fps": 16,
-                "frames": 5
-            }
+            "kpb2": {"out": "assets/passes.kpb2", "frames": "0..5"}
         }),
     );
-    assert_eq!(bun_res["bundle"]["frames"], json!(5), "{bun_res}");
-    let kpb = read_multipass_bundle(&dir.path().join("assets/passes.kpb")).unwrap();
-    assert_eq!(kpb.passes.len(), 5);
+    assert_eq!(packed["kpb2"]["frames"], json!(5), "{packed}");
+    let bytes = std::fs::read(dir.path().join("assets/passes.kpb2")).unwrap();
+    let file =
+        kerf_generate::api::kpb2::Container::parse(&bytes, kerf_generate::api::kpb2::Kind::File)
+            .unwrap();
+    assert!(file.tensor("motion_fwd").is_some());
+}
+
+/// Tensor `name` of the `.kpb2` file `path`, as numbers.
+fn packed_tensor(path: &Path, name: &str) -> Vec<f32> {
+    use kerf_generate::api::kpb2::{Container, Kind};
+    use kerf_generate::api::posterior::{f32_from_f16, Dtype};
+    let bytes = std::fs::read(path).unwrap();
+    let file = Container::parse(&bytes, Kind::File).unwrap();
+    let tensor = file.tensor(name).unwrap_or_else(|| panic!("no `{name}`"));
+    let data = tensor.data.expect("bytes");
+    match tensor.entry.dtype {
+        Dtype::F16 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| f32_from_f16(u16::from_le_bytes(*half)))
+            .collect(),
+        _ => data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_le_bytes(*word))
+            .collect(),
+    }
 }
 
 #[test]
@@ -8192,9 +8211,7 @@ fn a_clip_with_no_cage_is_fitted_with_cage_asked_exactly_as_without() {
 }
 
 #[test]
-fn render_bundle_clean_plate_and_look_track_camera_zero_model() {
-    use kerf_engine::render::still::read_multipass_bundle;
-
+fn packed_clean_plate_and_look_track_camera_zero_model() {
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../../../target/debug/kerfd{}",
         std::env::consts::EXE_SUFFIX
@@ -8206,8 +8223,8 @@ fn render_bundle_clean_plate_and_look_track_camera_zero_model() {
         (dir, router)
     };
 
-    // 1. Track 10: `render.bundle` with `cleanPlate: true` erases a moving subject from `"bg"`
-    //    and appends a 1-channel `"mask"` pass while keeping untouched exterior pixels bit-exact.
+    // 1. `kpb2.footage` `clean` takes a moving subject out of the footage, and keeps the pixels
+    //    it did not touch bit for bit.
     let cp_doc = concat!(
         "kerf 1\n",
         "project name=\"clean_plate_mcp\"\n",
@@ -8223,80 +8240,38 @@ fn render_bundle_clean_plate_and_look_track_camera_zero_model() {
         "      set kind=box width=0.22 height=0.28 length=0.22 x={0f:-0.16 15f:0.16} y=0.05 z=2.2\n",
     );
     let (dir_cp, router_cp) = open_doc(cp_doc);
-    let raw_out = ok(
-        &router_cp,
-        "render",
-        json!({
-            "bundle": {
-                "out": "passes/raw.kpb",
-                "passes": ["clay", "ids"],
-                "width": 160,
-                "height": 96,
-                "fps": 16,
-                "frames": 7,
-                "includeBg": true,
-                "cleanPlate": false
-            }
-        }),
-    );
-    assert_eq!(raw_out["bundle"]["passes"], json!(["clay", "ids", "bg"]));
-    let cp_out = ok(
-        &router_cp,
-        "render",
-        json!({
-            "bundle": {
-                "out": "passes/clean.kpb",
-                "passes": ["clay", "ids"],
-                "width": 160,
-                "height": 96,
-                "fps": 16,
-                "frames": 7,
-                "cleanPlate": true
-            }
-        }),
-    );
-    assert_eq!(
-        cp_out["bundle"]["passes"],
-        json!(["clay", "ids", "bg", "mask"]),
-        "cleanPlate=true must emit both bg and mask passes: {cp_out}"
-    );
-    let ghost_red = cp_out["bundle"]["cleanPlateGhostReduction"]
-        .as_f64()
-        .expect("cleanPlateGhostReduction present");
-    assert!(
-        ghost_red > 0.85,
-        "expected ghost_reduction_ratio > 0.85, got {ghost_red}"
-    );
-
-    let raw_kpb = read_multipass_bundle(&dir_cp.path().join("passes/raw.kpb")).unwrap();
-    let cln_kpb = read_multipass_bundle(&dir_cp.path().join("passes/clean.kpb")).unwrap();
-    let raw_bg = raw_kpb.passes.iter().find(|p| p.name == "bg").unwrap();
-    let cln_bg = cln_kpb.passes.iter().find(|p| p.name == "bg").unwrap();
-    let cln_mask = cln_kpb.passes.iter().find(|p| p.name == "mask").unwrap();
-    assert_eq!((cln_mask.channels, cln_mask.bytes_per_channel), (1, 1));
-    let masked_px = cln_mask.data.iter().filter(|&&v| v > 0).count();
-    assert!(masked_px > 400, "mask must capture moving subject pixels");
-
-    // Bright red subject pixels (`R - B > 80`) present in raw `bg` must vanish in clean `bg`.
-    let count_red = |rgb: &[u8]| -> usize {
-        rgb.as_chunks::<3>()
-            .0
-            .iter()
-            .filter(|px| i32::from(px[0]) - i32::from(px[2]) > 80)
-            .count()
+    let packed = |footage: &str| -> (Value, Vec<f32>, Vec<f32>) {
+        let out = format!("passes/{footage}.kpb2");
+        let said = ok(
+            &router_cp,
+            "produce",
+            json!({"op": "export_kpb2", "kpb2": {
+                "out": out, "scale": 0.5, "footage": footage
+            }}),
+        );
+        let file = dir_cp.path().join(&out);
+        (
+            said,
+            packed_tensor(&file, "footage_rgb"),
+            packed_tensor(&file, "precision"),
+        )
     };
-    let raw_red = count_red(&raw_bg.data);
-    let cln_red = count_red(&cln_bg.data);
-    assert!(
-        raw_red > 1_000,
-        "sanity: raw bg has red subject ({raw_red})"
-    );
-    assert!(
-        cln_red < raw_red / 20,
-        "clean plate must erase red subject ghosts: raw={raw_red}, clean={cln_red}"
-    );
-    // Top-left untouched background corner must remain bit-exact verbatim.
-    assert_eq!(&raw_bg.data[0..30], &cln_bg.data[0..30]);
+    let (raw_said, raw, _) = packed("behind");
+    assert!(raw_said["kpb2"]["cleaned"].is_null(), "{raw_said}");
+    let (said, clean, known) = packed("clean");
+    let ghost_reduction = said["kpb2"]["cleaned"]["ghost_reduction"].as_f64();
+    assert!(ghost_reduction.unwrap() > 0.85, "{said}");
+    // What was filled in is not said to be known.
+    let filled = known.iter().filter(|known| **known == 0.0).count();
+    assert!(filled > 400, "{filled}");
+    let red = |rgb: &[f32]| {
+        let pixels = rgb.as_chunks::<3>().0;
+        pixels.iter().filter(|px| px[0] > 4.0 * px[2]).count()
+    };
+    let (raw_red, clean_red) = (red(&raw), red(&clean));
+    assert!(raw_red > 1_000, "{raw_red}");
+    assert!(clean_red < raw_red / 20, "{clean_red} of {raw_red}");
+    assert_eq!(raw[..30], clean[..30]);
 
     // 2. Track 11: `look.trackCamera` recovers both PureRotation and ParallaxSe3 trajectories
     //    via GRIC model selection and emits a valid `.kerf` edit script.
@@ -8507,12 +8482,11 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
 
     let produce = tools.iter().find(|t| t.name == "produce").unwrap();
     let produce_props = &produce.input_schema["properties"];
-    assert!(produce_props["bundle"]["properties"]["cleanPlate"].is_object());
+    assert!(produce_props["kpb2"].is_object());
 
     let preview_props = &produce_props["preview"]["properties"];
     assert!(preview_props["still"].is_object());
     assert!(preview_props["bgPreserve"].is_object());
-    assert!(preview_props["cleanPlate"].is_object());
     assert!(preview_props["decode"].is_object());
 }
 
@@ -8847,8 +8821,7 @@ fn make_preview_gates_permissions_hands_its_guides_and_returns_inline_images() {
     use kerf_mcp::permissions::{Mode, Permissions};
 
     let dir = TempDir::new().unwrap();
-    // Create a 10-frame real background footage clip (moving bright patch on textured bg so
-    // cleanPlate has real frames to process).
+    // Create a 10-frame real background footage clip (a moving bright patch).
     let bg_src_doc = "kerf 1\nproject name=\"BgPlate\"\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=10f\n      set color=#284a68\n  track V2 video\n    clip mover gen=solid@1 at=0f dur=10f\n      set color=#e66028 scale=0.22 x={0f:-0.3 9f:0.3} y=0\n";
     let bg_proj = kerf_lang::parse_document(bg_src_doc, kerf_model::Catalog::builtin())
         .unwrap()
@@ -8888,7 +8861,8 @@ request=$1
 cd "{}"
 n=$(ls | grep -c json || true)
 cp "$request" "$n.json"
-cp "$(said guide)" "$n.kpb"
+sed -n '/"guides"/,/}}/s/^    "\(.*\)": "\(.*\)".*/\1 \2/p' "$request" |
+  while read -r name path; do cp "$path" "$n.$name"; done
 case "$(said out)" in
   *.mp4) cp "{}" "$(said out)" ;;
   *) cp "{}" "$(said out)" ;;
@@ -8900,7 +8874,13 @@ esac
         ),
     )
     .unwrap();
-    let hits = || std::fs::read_dir(&asked).unwrap().count() / 2;
+    let hits = || {
+        let files = std::fs::read_dir(&asked).unwrap();
+        let named = files.map(|file| file.unwrap().path());
+        named
+            .filter(|path| path.extension().is_some_and(|said| said == "json"))
+            .count()
+    };
     let request = |n: usize| -> Value {
         serde_json::from_slice(&std::fs::read(asked.join(format!("{n}.json"))).unwrap()).unwrap()
     };
@@ -8912,7 +8892,7 @@ esac
             "run": ["sh", model.to_str().unwrap(), "{request}"],
             "takes": {
                 "reads": [
-                    "guide", "guide_bundle", "guide_depth",
+                    "guide", "guide_depth",
                     "guide_relative", "guide_normals", "guide_ids",
                     "guide_motion", "guide_bg", "first", "ref"
                 ],
@@ -8963,7 +8943,7 @@ esac
     assert_eq!(mixed["code"], "INVALID_ARGUMENTS", "{mixed}");
 
     // Invariant 2: Auto mode with `previews: 1` (independent of `makes`) runs 1 still preview,
-    // hands over a real KPB1 bundle, returns an inline PNG image, saves to `out`, and blocks the
+    // hands over a file of each pass, returns an inline PNG image, saves to `out`, and blocks the
     // 2nd call when preview quota is reached.
     router.set_permissions(Some(Permissions {
         mode: Mode::Auto,
@@ -8998,7 +8978,7 @@ esac
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].media_type, "image/png");
 
-    // Verify the KPB1 bundle actually contained clay + depth + normals + ids + bg.
+    // It was handed a picture of each pass it reads, and of what is behind the meshes.
     let req0 = request(0);
     assert_eq!(req0["more"]["preview"], "true");
     assert_eq!(req0["more"]["bg_preserve"], "true");
@@ -9016,17 +8996,12 @@ esac
         pv["session"], session,
         "the result names the session it was kept warm by"
     );
-    assert_eq!(req0["guides"]["bundle"], req0["guide"]);
-    let kpb_tmp = asked.join("0.kpb");
-    assert_eq!(&std::fs::read(&kpb_tmp).unwrap()[..4], b"KPB1");
-    let decoded = kerf_engine::render::still::read_multipass_bundle(&kpb_tmp).unwrap();
-    let pass_names: Vec<&str> = decoded.passes.iter().map(|p| p.name.as_str()).collect();
-    for expected in ["clay", "depth", "relative", "normals", "ids", "bg"] {
-        assert!(
-            pass_names.contains(&expected),
-            "still preview KPB1 missing `{expected}`: {pass_names:?}"
-        );
+    let read = |name: &str| std::fs::read(asked.join(name)).unwrap_or_default();
+    for expected in ["depth", "relative", "normals", "ids", "bg"] {
+        let png = read(&format!("0.{expected}"));
+        assert!(png.starts_with(b"\x89PNG"), "no still `{expected}`: {req0}");
     }
+    assert!(req0["guides"].get("motion").is_none(), "{req0}");
 
     // Quota exhaustion: 2nd preview with `previews: 1` MUST be refused without running the model.
     let quota_resp = router.call("make", json!({"preview": {"prompt": "second"}}));
@@ -9034,8 +9009,8 @@ esac
     assert_eq!(quota_resp["error"]["code"], "PERMISSIONS", "{quota_resp}");
     assert_eq!(hits(), 1);
 
-    // Invariant 3: Short clip preview (`still: false`, `cleanPlate: true`) hands over a multi-frame
-    // KPB1 bundle with clean-plate `bg` + `mask` and returns extracted inline PNG frames.
+    // Invariant 3: Short clip preview (`still: false`) hands over a video of each pass, motion
+    // among them, and returns extracted inline PNG frames.
     router.set_permissions(Some(Permissions {
         mode: Mode::Auto,
         previews: 3,
@@ -9051,7 +9026,6 @@ esac
                 "seconds": 0.5,
                 "decode": "surrogate",
                 "bgPreserve": true,
-                "cleanPlate": true,
                 "editLambda": 0.45,
                 "regionLambdas": "2:0.85,5:0.15",
                 "codeOnly": true,
@@ -9062,7 +9036,6 @@ esac
     let pv_clip = &clip_res["preview"];
     assert_eq!(pv_clip["still"], false);
     assert_eq!(pv_clip["decode"], "surrogate");
-    assert_eq!(pv_clip["cleanPlate"], true);
     assert_eq!(pv_clip["savedTo"], "assets/lookdev.mp4");
     assert!(dir.path().join("assets/lookdev.mp4").is_file());
     let frames = pv_clip["frames"]
@@ -9082,14 +9055,13 @@ esac
         json!({"preview": {"prompt": "bad", "editLambda": 1.5}}),
     );
     assert_eq!(bad_lam["code"], "INVALID_ARGUMENTS", "{bad_lam}");
-    let kpb1_tmp = asked.join("1.kpb");
-    let decoded1 = kerf_engine::render::still::read_multipass_bundle(&kpb1_tmp).unwrap();
-    let pass_names1: Vec<&str> = decoded1.passes.iter().map(|p| p.name.as_str()).collect();
-    for expected in ["clay", "depth", "normals", "ids", "motion", "bg", "mask"] {
-        assert!(
-            pass_names1.contains(&expected),
-            "clip cleanPlate preview KPB1 missing `{expected}`: {pass_names1:?}"
-        );
+    for expected in ["depth", "normals", "ids", "motion", "bg"] {
+        let mp4 = read(&format!("1.{expected}"));
+        assert_eq!(mp4.get(4..8), Some(&b"ftyp"[..]), "no clip `{expected}`");
+        assert!(pv_clip["guides"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(expected)));
     }
 }
 
@@ -10279,8 +10251,7 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
 }
 
 #[test]
-fn proxy_vdtm_project_and_bundle_projected_trust_mcp_roundtrip() {
-    use kerf_engine::render::still::read_multipass_bundle;
+fn proxy_vdtm_project_and_packed_footage_trust_mcp_roundtrip() {
     use kerf_engine::world::scene_glb::textures::png_of;
 
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -10340,8 +10311,8 @@ fn proxy_vdtm_project_and_bundle_projected_trust_mcp_roundtrip() {
                             }
                         ],
                         "novel_camera": { "fov": 45.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0 },
-                        "width": 64,
-                        "height": 64,
+                        "width": 160,
+                        "height": 96,
                         "out": "proj/vdtm.png",
                         "trust_out": "proj/vdtm_trust.png"
                     }
@@ -10399,45 +10370,36 @@ fn proxy_vdtm_project_and_bundle_projected_trust_mcp_roundtrip() {
         "UV atlas projection must observe quad texels: {proj_resp}"
     );
 
-    // 3. `render(bundle={..., projected, trust})` packs `"projected"` (RGB8) + `"trust"` (L8) into KPB1.
-    let bundle_resp = ok(
+    // 3. The projection and its trust, as media, are the footage a packet carries.
+    let staged = ok(
         &router,
-        "render",
-        json!({
-            "bundle": {
-                "out": "passes/vdtm_bundle.kpb",
-                "passes": [" Clay ", "DEPTH"],
-                "width": 64,
-                "height": 64,
-                "at": "0f",
-                "projected": "proj/vdtm.png",
-                "trust": "proj/vdtm_trust.png"
-            }
-        }),
+        "edit",
+        json!({"script": concat!(
+            "media add seen path=\"proj/vdtm.png\" rate=16 dur=1f video=160x96\n",
+            "media add believed path=\"proj/vdtm_trust.png\" rate=16 dur=1f video=160x96"
+        )}),
     );
+    ok(
+        &router,
+        "produce",
+        json!({"op": "export_kpb2", "proposal": staged["proposal"], "kpb2": {
+            "out": "passes/vdtm.kpb2", "footage": "seen", "trust": "believed"
+        }}),
+    );
+    let packed = dir.path().join("passes/vdtm.kpb2");
+    let rgb = packed_tensor(&packed, "footage_rgb");
+    let known = packed_tensor(&packed, "precision");
     assert_eq!(
-        bundle_resp["bundle"]["passes"],
-        json!(["clay", "depth", "projected", "trust"])
+        known.len(),
+        4 * 160 * 96,
+        "a still is the footage of each frame"
     );
-    let kpb = read_multipass_bundle(&dir.path().join("passes/vdtm_bundle.kpb")).unwrap();
-    let p_pass = kpb.passes.iter().find(|p| p.name == "projected").unwrap();
-    let t_pass = kpb.passes.iter().find(|p| p.name == "trust").unwrap();
-    assert_eq!((p_pass.channels, p_pass.bytes_per_channel), (3, 1));
-    assert_eq!((t_pass.channels, t_pass.bytes_per_channel), (1, 1));
-    // Center pixel hits the vermilion projected quad with strong red dominance & corroborated trust.
-    let c_idx = 32 * 64 + 32;
-    let rgb = &p_pass.data[c_idx * 3..c_idx * 3 + 3];
-    assert!(
-        rgb[0] > 180 && rgb[1] < 90 && rgb[2] < 80,
-        "center projected RGB must match vermilion observation, got {rgb:?}"
-    );
-    assert!(
-        t_pass.data[c_idx] > 120,
-        "center corroborated multi-view trust must be high, got {}",
-        t_pass.data[c_idx]
-    );
-    // Corner pixel misses the quad -> unobserved trust == 0.
-    assert_eq!(t_pass.data[0], 0, "background corner trust must be 0");
+    // The middle pixel is on the vermilion quad; the corner misses it, and nothing is known there.
+    let centre = 3 * 160 * 96 + 48 * 160 + 80;
+    let px = &rgb[centre * 3..centre * 3 + 3];
+    assert!(px[0] > 0.45 && px[1] < 0.11 && px[2] < 0.09, "{px:?}");
+    assert!(known[centre] > 0.47, "{}", known[centre]);
+    assert_eq!(known[0], 0.0);
 
     // 4. Security: path escapes (`..`, absolute, `project.kerf` / hidden runtime overwrite,
     //    dangling symlink, and staged external `media add` bypass) are all rejected cleanly.
@@ -10482,85 +10444,28 @@ fn proxy_vdtm_project_and_bundle_projected_trust_mcp_roundtrip() {
     );
     assert_eq!(esc_spec["code"], "INVALID_ARGUMENTS", "{esc_spec}");
 
-    for bad_proj in ["../escape.png", outside_png.to_str().unwrap()] {
-        let esc_bundle = error(
-            &router,
-            "render",
-            json!({
-                "bundle": {
-                    "out": "passes/bad.kpb",
-                    "passes": ["clay"],
-                    "at": "0f",
-                    "projected": bad_proj
-                }
-            }),
-        );
-        assert_eq!(esc_bundle["code"], "INVALID_ARGUMENTS", "{esc_bundle}");
-    }
-
-    // Staged `media add` pointing outside the project cannot exfiltrate via `bundle.projected`.
-    let staged = ok(
-        &router,
-        "edit",
-        json!({
-            "script": format!(
-                "media add leak path={:?} rate=16 dur=1f video=64x64",
-                outside_png.to_string_lossy()
-            )
-        }),
-    );
-    let prop_id = staged["proposal"].as_str().unwrap();
-    let esc_media = error(
-        &router,
-        "render",
-        json!({
-            "proposal": prop_id,
-            "bundle": {
-                "out": "passes/leak.kpb",
-                "passes": ["clay"],
-                "at": "0f",
-                "projected": "leak"
-            }
-        }),
-    );
-    assert_eq!(
-        esc_media["code"], "INVALID_ARGUMENTS",
-        "external media-id bypass must be rejected: {esc_media}"
-    );
-
+    // No media of a file outside the project's folder is footage, named outright or by a link.
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("esc_link")).unwrap();
-        let esc_sym = error(
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("esc_link")).unwrap();
+    let outright = outside_png.to_string_lossy().into_owned();
+    for path in [outright.as_str(), "../escape.png", "esc_link/secret.png"] {
+        let staged = ok(
             &router,
-            "render",
-            json!({
-                "bundle": {
-                    "out": "passes/sym.kpb",
-                    "passes": ["clay"],
-                    "at": "0f",
-                    "projected": "esc_link/secret.png"
-                }
-            }),
+            "edit",
+            json!({"script": format!("media add leak path={path:?} rate=16 dur=1f video=160x96")}),
         );
-        assert_eq!(esc_sym["code"], "INVALID_ARGUMENTS", "{esc_sym}");
+        for (footage, trust) in [("leak", None), ("behind", Some("leak"))] {
+            let refused = error(
+                &router,
+                "produce",
+                json!({"op": "export_kpb2", "proposal": staged["proposal"], "kpb2": {
+                    "out": "passes/leak.kpb2", "footage": footage, "trust": trust
+                }}),
+            );
+            assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{path}: {refused}");
+        }
     }
-
-    // Invalid zero / huge bundle dimensions are rejected cleanly.
-    let bad_dims = error(
-        &router,
-        "render",
-        json!({
-            "bundle": {
-                "out": "passes/huge.kpb",
-                "passes": ["clay"],
-                "width": 100000,
-                "height": 64,
-                "at": "0f"
-            }
-        }),
-    );
-    assert_eq!(bad_dims["code"], "INVALID_ARGUMENTS", "{bad_dims}");
+    assert!(!dir.path().join("passes/leak.kpb2").exists());
 }
 
 /// Every file of the project folder `dir` and what it holds, but under `skipped` prefixes. The
@@ -12918,10 +12823,10 @@ fn a_tool_never_writes_its_output_through_a_second_name_of_a_kept_file() {
     );
 }
 
-/// `produce` `export_kpb` with `kpb2` writes the `.kpb2` file `kerf posterior pack` writes, by
+/// `produce` `export_kpb2` with `kpb2` writes the `.kpb2` file `kerf posterior pack` writes, by
 /// the one packer with its options read as that command reads them: byte for byte what the
 /// packer makes of the same options, its policy in every frame and its holdout held to. It refuses what the command
-/// refuses, and a file where a `.kpb` bundle may not be written: outside the project, hidden,
+/// refuses, and a file where none may be written: outside the project, hidden,
 /// over a file of its media, or over a file that is not a `.kpb2` file.
 /// A render model's server the person has set up is told to an agent that looks at the models:
 /// by its provider's name, beside the models a `generate` line names and never among them,
@@ -12968,7 +12873,7 @@ fn a_render_models_server_is_listed_beside_the_models_a_line_names() {
         "provider": "studio",
         "protocol": "posterior-v2",
         "renderModel": true,
-        "use": "produce op=export_kpb with kpb2.live (help: \"produce.kpb2\")",
+        "use": "produce op=export_kpb2 with kpb2.live (help: \"produce.kpb2\")",
     }]);
     for (with, plain) in [(&state, &plain_state), (&overview, &plain_overview)] {
         assert_eq!(with["renderModels"], listed, "{with}");
@@ -13019,7 +12924,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
     let produced = ok(
         &router,
         "produce",
-        json!({"op": "export_kpb", "kpb2": {
+        json!({"op": "export_kpb2", "kpb2": {
             "out": "assets/shot.kpb2",
             "frames": "0..=4",
             "scale": 0.5,
@@ -13102,7 +13007,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
             json!({"out": "assets/a.kpb2", "scale": 2.0}),
             "from 1/16 to 1",
         ),
-        (json!({"out": "assets/a.kpb"}), "`.kpb2` path"),
+        (json!({"out": "assets/a.mp4"}), "`.kpb2` path"),
         (json!({"out": "../a.kpb2"}), "kpb2.out"),
         (json!({"out": ".kerf/cache/a.kpb2"}), "hidden"),
         (json!({"out": "plate.kpb2"}), "kpb2.out"),
@@ -13111,7 +13016,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
         let refused = error(
             &router,
             "produce",
-            json!({"op": "export_kpb", "kpb2": kpb2}),
+            json!({"op": "export_kpb2", "kpb2": kpb2}),
         );
         assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{kpb2}: {refused}");
         assert!(
@@ -13119,18 +13024,9 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
             "{kpb2}: {refused}"
         );
     }
-    // The op writes one file: a `bundle` or a `kpb2`, never neither or both.
-    for asked in [
-        json!({"op": "export_kpb"}),
-        json!({"op": "export_kpb", "kpb2": {"out": "assets/a.kpb2"}, "bundle": {"out": "a.kpb"}}),
-    ] {
-        let refused = error(&router, "produce", asked.clone());
-        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{asked}: {refused}");
-        assert!(
-            refused["message"].as_str().unwrap().contains("one of them"),
-            "{asked}: {refused}"
-        );
-    }
+    let refused = error(&router, "produce", json!({"op": "export_kpb2"}));
+    assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+    assert_eq!(refused["message"], "`export_kpb2` needs `kpb2`");
     assert!(!dir.path().join("assets/a.kpb2").exists());
     assert!(!dir.path().join("new").exists());
     assert_eq!(std::fs::read(dir.path().join("plate.kpb2")).unwrap(), b"");

@@ -501,7 +501,7 @@ pub fn render_models_listed(settings: &kerf_generate::settings::Settings) -> Vec
                 "provider": provider,
                 "protocol": kerf_generate::api::posterior::PROVIDER_PROTOCOL,
                 "renderModel": true,
-                "use": "produce op=export_kpb with kpb2.live (help: \"produce.kpb2\")",
+                "use": "produce op=export_kpb2 with kpb2.live (help: \"produce.kpb2\")",
             })
         })
         .collect()

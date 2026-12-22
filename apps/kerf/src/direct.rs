@@ -11,8 +11,7 @@ use anyhow::{anyhow, bail, Result};
 use kerf_engine::media::derivatives::DerivativeCache;
 use kerf_engine::render::still::{
     load_project_document, load_project_document_with_catalog, parse_pass,
-    render_frame_png_with_catalog, write_multipass_bundle_with_catalog, FrameOptions,
-    MultipassBundleSpec,
+    render_frame_png_with_catalog, FrameOptions,
 };
 use kerf_engine::CancellationToken;
 use kerf_model::{Catalog, Domain, FxDef, FxKind, ParamDef};
@@ -90,54 +89,6 @@ pub(crate) struct RenderArgs {
     /// Output video file path.
     #[arg(long)]
     pub(crate) out: PathBuf,
-}
-
-#[derive(Debug, clap::Args)]
-pub(crate) struct BundleArgs {
-    /// `.kerf` document or project directory (defaults to `--dir` or `.`).
-    pub(crate) project: Option<PathBuf>,
-    /// Output lossless `.kpb` Kerf Pass Bundle path.
-    #[arg(long)]
-    pub(crate) out: PathBuf,
-    /// Sequence id to render; the first sequence when omitted.
-    #[arg(long)]
-    pub(crate) sequence: Option<String>,
-    /// Output dimensions `<W>x<H>` (defaults to sequence size).
-    #[arg(long, value_name = "WxH")]
-    pub(crate) size: Option<String>,
-    /// Frame rate for multi-frame bundle sampling (defaults to sequence rate).
-    #[arg(long, value_name = "N")]
-    pub(crate) fps: Option<u32>,
-    /// Number of frames to pack starting at `0f` (defaults to sequence duration at `--fps`).
-    #[arg(long, value_name = "N")]
-    pub(crate) frames: Option<usize>,
-    /// Sequence timestamp for a 1-frame still bundle (e.g. `0f`, `1.5s`, or anchor).
-    #[arg(long, value_name = "TIME")]
-    pub(crate) at: Option<String>,
-    /// Pack a 1-frame still bundle (at `--at`, or `0f` when omitted).
-    #[arg(long)]
-    pub(crate) still: bool,
-    /// Comma-separated G-buffer passes to pack (default: `clay,depth,normals,ids,motion`).
-    #[arg(long, value_name = "csv")]
-    pub(crate) passes: Option<String>,
-    /// Pack a clean `"bg"` pass when 2D/media layers or environment meshes (`role=shell|plate`) exist alongside 3D clips (default: true; pass `--include-bg=false` to disable).
-    #[arg(
-        long,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        default_value_t = true,
-        require_equals = true,
-    )]
-    pub(crate) include_bg: bool,
-    /// Run zero-model PGL(3) clean-plate reconstruction + harmonic PDE fill on `"bg"` and pack foreground erasure `"mask"`.
-    #[arg(long)]
-    pub(crate) clean_plate: bool,
-    /// Optional projected-appearance PNG or video (e.g. from `kerf scene` `op: "vdtm"`) packed as `"projected"` (RGB8).
-    #[arg(long, value_name = "PATH")]
-    pub(crate) projected: Option<PathBuf>,
-    /// Optional epistemic trust PNG or video (continuous `0` = unobserved .. `255` = observed, e.g. from `kerf scene` `op: "vdtm"`/`"project"`) packed as `"trust"` (L8).
-    #[arg(long, value_name = "PATH")]
-    pub(crate) trust: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -423,153 +374,6 @@ fn parse_size(raw: &str) -> Result<(u32, u32)> {
         bail!("--size dimensions must be positive, got `{raw}`");
     }
     Ok((w, h))
-}
-
-pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Result<()> {
-    let path = resolve_document(args.project.as_deref(), requested_dir)?;
-    let (project, catalog, _) = load_project_document_with_catalog(&path)?;
-    let seq = match args.sequence.as_deref() {
-        Some(id) => project
-            .sequence(id)
-            .ok_or_else(|| anyhow!("sequence `{id}` not found"))?,
-        None => project
-            .sequences
-            .first()
-            .ok_or_else(|| anyhow!("project has no sequences"))?,
-    };
-    let size = match args.size.as_deref() {
-        Some(raw) => parse_size(raw)?,
-        None => (seq.width, seq.height),
-    };
-    let fps = match args.fps {
-        Some(0) => bail!("--fps must be >= 1"),
-        Some(n) => n,
-        None => (seq.rate.fps().round() as u32).max(1),
-    };
-    let frame_count = match args.frames {
-        Some(0) => bail!("--frames must be >= 1"),
-        Some(n) => n,
-        None => ((seq.duration().seconds() * f64::from(fps)).round() as usize).max(1),
-    };
-    let still_at = match (args.at.as_deref(), args.still) {
-        (Some(tok), _) => {
-            let t = match kerf_lang::sequence_position(&project, seq, tok) {
-                Ok(pos) => pos,
-                Err(_) => {
-                    let frame_idx = kerf_engine::render::still::parse_at_token(tok, seq.rate)?;
-                    seq.rate.time_of(frame_idx)
-                }
-            };
-            Some(t)
-        }
-        (None, true) => Some(kerf_model::Time::ZERO),
-        (None, false) => None,
-    };
-    let raw_passes = args
-        .passes
-        .as_deref()
-        .unwrap_or("clay,depth,normals,ids,motion");
-    let mut pass_specs: Vec<(&'static str, kerf_model::Pass)> = Vec::new();
-    for tok in raw_passes
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let pass = parse_pass(tok)?;
-        pass_specs.push((pass.name(), pass));
-    }
-    if pass_specs.is_empty() {
-        bail!("--passes cannot be empty");
-    }
-    let out = for_a_program(&args.out);
-    if let Some(parent) = out.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let proj_dir = project_folder(&path);
-    let resolve_extra = |p: &Path| -> PathBuf {
-        if p.is_file() || p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            let under_proj = proj_dir.join(p);
-            if under_proj.is_file() {
-                under_proj
-            } else {
-                p.to_path_buf()
-            }
-        }
-    };
-    let mut owned_extras = Vec::new();
-    if let Some(projected) = args.projected.as_deref() {
-        let src = resolve_extra(projected);
-        owned_extras.push(kerf_engine::load_kpb_extra_pass(
-            &src,
-            &kerf_engine::KpbExtraLoadOptions {
-                name: "projected",
-                target_size: size,
-                fps,
-                frame_count,
-                still_at,
-                channels: 3,
-                nearest: false,
-            },
-        )?);
-    }
-    if let Some(trust) = args.trust.as_deref() {
-        let src = resolve_extra(trust);
-        owned_extras.push(kerf_engine::load_kpb_extra_pass(
-            &src,
-            &kerf_engine::KpbExtraLoadOptions {
-                name: "trust",
-                target_size: size,
-                fps,
-                frame_count,
-                still_at,
-                channels: 1,
-                nearest: false,
-            },
-        )?);
-    }
-    let extra_passes: Vec<_> = owned_extras
-        .iter()
-        .map(kerf_engine::OwnedKpbExtraPass::as_kpb)
-        .collect();
-    let report = write_multipass_bundle_with_catalog(
-        &project,
-        &catalog,
-        &MultipassBundleSpec {
-            sequence: Some(seq.id.as_str()),
-            passes: &pass_specs,
-            size,
-            fps,
-            frame_count,
-            still_at,
-            include_clean_bg: args.include_bg,
-            clean_plate: args.clean_plate,
-            extra_passes: &extra_passes,
-        },
-        &out,
-    )?;
-    let mut payload = json!({
-        "out": args.out,
-        "sequence": seq.id.as_str(),
-        "width": report.width,
-        "height": report.height,
-        "frames": report.frames,
-        "fps": report.fps,
-        "passes": report.passes,
-        "bytes": report.bytes,
-        "elapsed_ms": report.elapsed_ms,
-    });
-    if let Some(gr) = report.clean_plate_ghost_reduction {
-        payload["clean_plate_ghost_reduction"] = json!(gr);
-    }
-    if let Some(ip) = report.clean_plate_inpainted_fraction {
-        payload["clean_plate_inpainted_fraction"] = json!(ip);
-    }
-    crate::say!("{}", serde_json::to_string(&payload)?);
-    Ok(())
 }
 
 /// Whether the resolved project folder defines custom project-local font directories

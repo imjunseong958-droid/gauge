@@ -51,9 +51,9 @@ pub use lighting::{estimate_sh_lighting, estimate_sh_lighting_weighted, sh9_basi
 pub use math::sym2_eigenvalues;
 pub use sheaf::{ExposureMode, SheafHarmonization};
 pub use spec::{
-    read_png_grey, read_png_rgb, run_project_spec, run_vdtm_spec, DisplacementReport,
-    DisplacementSpec, ProjectObservationSpec, ProjectReport, ProjectSpec, ShadowAlbedoReport,
-    ShadowAlbedoSpec, SpecularReport, VdtmReport, VdtmSpec,
+    run_project_spec, run_vdtm_spec, DisplacementReport, DisplacementSpec, ProjectObservationSpec,
+    ProjectReport, ProjectSpec, ShadowAlbedoReport, ShadowAlbedoSpec, SpecularReport, VdtmReport,
+    VdtmSpec,
 };
 pub use specular::evaluate_rank2_atlas;
 pub use vdtm::{render_vdtm_view, VdtmConfig, VdtmMeshRef, VdtmResult};

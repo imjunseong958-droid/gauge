@@ -3269,66 +3269,6 @@ class Project:
         self._run_kerf(cmd)
         return out_p
 
-    def export_bundle(
-        self,
-        out_path: str | Path,
-        *,
-        sequence: str | None = None,
-        size: tuple[int, int] | str | None = None,
-        fps: int | float | None = None,
-        frames: int | None = None,
-        at: str | int | float | None = None,
-        still: bool = False,
-        passes: str | list[str] | tuple[str, ...] | None = None,
-        include_bg: bool = True,
-        clean_plate: bool = False,
-        projected: str | Path | None = None,
-        trust: str | Path | None = None,
-        kerf_bin: str | Path | None = None,
-        path: str | Path | None = None,
-    ) -> dict[str, Any]:
-        """Export a Kerf Pass Bundle (`.kpb`) via `kerf bundle` and return the parsed `KpbReport` JSON."""
-        doc = self._doc_path(path)
-        out_p = Path(out_path)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        cmd = ["bundle", str(doc), "--out", str(out_p)]
-        if sequence:
-            cmd.extend(["--sequence", str(sequence)])
-        if size is not None:
-            if isinstance(size, str):
-                cmd.extend(["--size", size])
-            else:
-                cmd.extend(["--size", f"{int(size[0])}x{int(size[1])}"])
-        if fps is not None:
-            if isinstance(fps, bool):
-                raise ValueError(f"fps must be >= 1, got {fps!r}")
-            fps_val = float(fps)
-            if not math.isfinite(fps_val) or fps_val < 1.0:
-                raise ValueError(f"fps must be >= 1, got {fps!r}")
-            cmd.extend(["--fps", str(round(fps_val))])
-        if frames is not None:
-            cmd.extend(["--frames", str(int(frames))])
-        if at is not None:
-            cmd.extend(["--at", _fmt_time(at, float(self.rate))])
-        if still:
-            cmd.append("--still")
-        if passes is not None:
-            if isinstance(passes, str):
-                passes_csv = passes.strip()
-            else:
-                passes_csv = ",".join(str(p).strip() for p in passes if str(p).strip())
-            if passes_csv:
-                cmd.extend(["--passes", passes_csv])
-        cmd.append("--include-bg=true" if include_bg else "--include-bg=false")
-        if clean_plate:
-            cmd.append("--clean-plate")
-        if projected is not None:
-            cmd.extend(["--projected", str(projected)])
-        if trust is not None:
-            cmd.extend(["--trust", str(trust)])
-        res = self._run_kerf(cmd, kerf_bin=kerf_bin)
-        return json.loads(res.stdout)
-
     def export_kpb2(
         self,
         out_path: str | Path,
@@ -3339,12 +3279,18 @@ class Project:
         policy: str | None = None,
         holdout: str | bool | None = None,
         refs: Iterable[str] = (),
+        footage: str | None = None,
+        trust: str | None = None,
         metres_per_frame_height: float | None = None,
         cpu: bool = False,
         kerf_bin: str | Path | None = None,
         path: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Pack this project into a Posterior v2 (`.kpb2`) packet file (`kerf posterior pack`)."""
+        """Pack this project into a Posterior v2 (`.kpb2`) packet file (`kerf posterior pack`).
+
+        `footage` is `"behind"`, `"clean"` or a media's id: what every frame observes beside the
+        engine's picture; `trust` a media whose grey is how far each pixel of it is believed.
+        """
         from . import posterior as _posterior
 
         doc = self._doc_path(path)
@@ -3357,6 +3303,8 @@ class Project:
             policy=policy,
             holdout=holdout,
             refs=refs,
+            footage=footage,
+            trust=trust,
             metres_per_frame_height=metres_per_frame_height,
             cpu=cpu,
             kerf_bin=kerf_bin,

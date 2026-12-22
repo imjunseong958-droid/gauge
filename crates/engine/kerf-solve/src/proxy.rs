@@ -1411,8 +1411,8 @@ pub fn select_refs(
 
 // ------------------------------------------------------------------ Epistemic Precision Trust Map
 
-/// Compute a per-pixel conditioning precision weight (`0..=255`) for spatial precision-weighted
-/// diffusion (`guide_trust=`):
+/// How far each pixel is to be kept (`0..=255`), as the trust of a packet's footage says it
+/// (`kpb2.trust`):
 /// - `255`: interior of confirmed subject geometry (both proxy & source agree, or intentional VFX
 ///   subject core).
 /// - `150`: mismatch boundary band (proxy XOR source) — relaxed conditioning so the renderer fixes
@@ -1433,7 +1433,7 @@ pub fn epistemic_trust(proxy_subject: &BinaryMask, source_subject: &BinaryMask) 
     out
 }
 
-/// Summary of a written epistemic conditioning trust video (`guide_trust`).
+/// Summary of a written epistemic conditioning trust video.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrustReport {
     pub frames: usize,
@@ -1442,7 +1442,7 @@ pub struct TrustReport {
     pub bg_share: f64,
 }
 
-/// Write a greyscale epistemic precision trust video (`guide_trust`) comparing proxy silhouettes
+/// Write a greyscale epistemic precision trust video comparing proxy silhouettes
 /// (`Pass::Ids`) of `clips` against in-memory target silhouette masks (`source_frames`) at `size`
 /// and the sequence's own frame rate.
 pub fn write_epistemic_trust_from_masks(
@@ -1587,7 +1587,7 @@ fn resize_binary_mask(mask: &BinaryMask, width: usize, height: usize) -> BinaryM
     }
 }
 
-/// Write a greyscale epistemic precision trust video (`guide_trust`) comparing proxy silhouettes
+/// Write a greyscale epistemic precision trust video comparing proxy silhouettes
 /// (`Pass::Ids`) of `clips` against a source matte video (`matte_path`) at the sequence's own size
 /// and rate.
 pub fn write_epistemic_trust_video(

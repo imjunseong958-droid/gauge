@@ -1475,3 +1475,208 @@ sequence s1 rate=24 size=64x36 audio=48000
         .velocity;
     assert!(v3.linear.iter().all(|c| c.abs() < 1e-6));
 }
+
+#[test]
+fn footage_behind_the_meshes_keeps_the_background_and_is_none_where_nothing_is_left() {
+    // Pure 3D World project with a shell and a plate by role, a shell named as before roles
+    // (`bg_shell_old`), a mesh named so whose document says it is in front (`bg_shell_fg`),
+    // `fg_0`, and a light: must detect a real background layer, retain the background
+    // meshes and the light, and strip the foreground meshes.
+    let world_doc = concat!(
+        "kerf 1\n",
+        "project name=\"pure_world\"\n",
+        "sequence s1 rate=16 size=320x192\n",
+        "  track V1 video\n",
+        "    clip sky gen=mesh@1 at=0f dur=8f role=shell\n",
+        "      set kind=box height=4.0 z=2.0\n",
+        "  track V1b video\n",
+        "    clip far gen=mesh@1 at=0f dur=8f role=plate\n",
+        "      set kind=box height=2.0 z=6.0\n",
+        "  track V1c video\n",
+        "    clip bg_shell_old gen=mesh@1 at=0f dur=8f\n",
+        "      set kind=box height=2.0 z=7.0\n",
+        "  track V1d video\n",
+        "    clip bg_shell_fg gen=mesh@1 at=0f dur=8f role=foreground\n",
+        "      set kind=box height=0.5 z=3.0\n",
+        "  track V2 video\n",
+        "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
+        "      set kind=box height=0.6 z=2.0\n",
+        "  track V_light video\n",
+        "    clip key_light gen=light@1 at=0f dur=8f\n",
+        "      set intensity=1.2\n",
+    );
+    let world_proj = kerf_lang::parse_document(world_doc, Catalog::builtin())
+        .expect("valid pure world doc")
+        .project;
+    let clean = footage::without_foreground(&world_proj, &world_proj.sequences[0])
+        .expect("pure world project with a shell must have a clean background layer");
+    let kept_ids: Vec<&str> = clean.sequences[0]
+        .tracks
+        .iter()
+        .flat_map(|t| &t.clips)
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(
+        kept_ids,
+        ["sky", "far", "bg_shell_old", "key_light"],
+        "background meshes and the light that lights them are kept, foreground meshes not"
+    );
+
+    // Foreground-mesh + light + camera + null + signal ONLY (no media, no shell, no
+    // visual generator) must return None instead of rendering a fake black background.
+    let no_bg_doc = concat!(
+        "kerf 1\n",
+        "project name=\"light_only_fg\"\n",
+        "sequence s1 rate=16 size=320x192\n",
+        "  track V1 video\n",
+        "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
+        "      set kind=box height=0.6 z=2.0\n",
+        "  track V_light video\n",
+        "    clip key_light gen=light@1 at=0f dur=8f\n",
+        "      set intensity=1.0\n",
+        "  track V_cam video\n",
+        "    clip cam1 gen=camera@1 at=0f dur=8f\n",
+        "  track V_null video\n",
+        "    clip rig1 gen=null@1 at=0f dur=8f\n",
+        "  track V_sig video\n",
+        "    clip sig1 gen=signal@1 at=0f dur=8f\n",
+    );
+    let no_bg_proj = kerf_lang::parse_document(no_bg_doc, Catalog::builtin())
+        .expect("valid light-only fg doc")
+        .project;
+    assert!(
+        footage::without_foreground(&no_bg_proj, &no_bg_proj.sequences[0]).is_none(),
+        "light/camera/null/signal + foreground mesh only must return None (no fake black bg)"
+    );
+}
+
+/// A box that moves over a plain wall, with a red disc that moves under it as what it stands for
+/// in the footage does.
+fn over_footage() -> Project {
+    kerf_lang::parse_document(
+        concat!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=160x96 audio=48000\n",
+            "  track V1 video\n    clip wall gen=solid@1 at=0f dur=7f\n      set color=#3a5572\n",
+            "  track V2 video\n    clip actor gen=shape@1 at=0f dur=7f\n",
+            "      set kind=ellipse width=0.18 height=0.30 fill=#e64422 x={0f:-0.3 6f:0.3} y=0.05\n",
+            "  track V3 video\n    clip crate gen=mesh@1 at=0f dur=7f\n",
+            "      set kind=box width=0.1 height=0.1 length=0.1 x={0f:-0.3 6f:0.3} y=0.05 z=0.2\n",
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"))
+    .project
+}
+
+fn with_footage(plate: Plate) -> PackOptions {
+    let mut options = options(None);
+    options.frames = None;
+    options.packets.footage = Some(FootageAsk { plate, trust: None });
+    options
+}
+
+fn floats_of(bytes: &[u8]) -> Vec<f32> {
+    words(bytes).into_iter().map(f32::from_bits).collect()
+}
+
+/// How many pixels of a frame's `footage_rgb` are the red of the disc.
+fn red(file: &Container<'_>, k: usize) -> usize {
+    let rgb: Vec<f32> = halves(slice(file, "footage_rgb", k))
+        .into_iter()
+        .map(f32_from_f16)
+        .collect();
+    let pixels = rgb.as_chunks::<3>().0;
+    pixels.iter().filter(|px| px[0] > 4.0 * px[2]).count()
+}
+
+/// The footage behind the meshes is carried whole, and is known only where no mesh is drawn over
+/// it, so that a model held to it keeps the meshes; and a session is sent it as a file holds it.
+#[test]
+fn footage_behind_the_meshes_is_known_where_no_mesh_is_drawn() {
+    let project = over_footage();
+    let (bytes, report) = packed(&project, &with_footage(Plate::Behind));
+    assert_eq!(report.cleaned, None);
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let light = compositor_of(&project);
+    let mut hidden = 0;
+    for k in 0..7 {
+        let seen = red(&file, k);
+        assert!(seen > 300, "the disc is in the footage of {k}: {seen}");
+        let precision = floats_of(slice(&file, "precision", k));
+        let alpha = light
+            .scene_radiance(Rate::FPS_24.time_of(k as i64), 1.0)
+            .alpha;
+        for (known, covered) in precision.iter().zip(&alpha) {
+            assert_eq!(*known, if *covered > 0.0 { 0.0 } else { 1.0 });
+            hidden += usize::from(*covered > 0.0);
+        }
+        // The wall's #3a5572, as light.
+        let corner = halves(slice(&file, "footage_rgb", k))[2];
+        assert!((f32_from_f16(corner) - 0.168).abs() < 0.002);
+    }
+    assert!(hidden > 0);
+
+    let options = with_footage(Plate::Behind);
+    let mut packets = Packets::new(&project, Catalog::builtin(), &options.packets).expect("draws");
+    packets.ready(0..7).expect("ready");
+    let sent = packets.request(3);
+    assert!(sent
+        .tensors
+        .iter()
+        .any(|tensor| tensor.name == "footage_rgb"));
+    for tensor in &sent.tensors {
+        let held = slice(&file, &tensor.name, 3);
+        assert_eq!(tensor.bytes().expect("bytes"), held, "{}", tensor.name);
+    }
+}
+
+/// A clean plate has what moves taken out of it, and what was filled in is not said to be known.
+#[test]
+fn a_clean_plate_has_no_actor_and_does_not_claim_what_it_filled_in() {
+    let project = over_footage();
+    let (bytes, report) = packed(&project, &with_footage(Plate::Clean));
+    let cleaned = report.cleaned.expect("what cleaning came to");
+    assert!(cleaned.ghost_reduction > 0.85, "{cleaned:?}");
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let (raw, _) = packed(&project, &with_footage(Plate::Behind));
+    let raw = Container::parse(&raw, Kind::File).expect("a .kpb2 file");
+    for k in 0..7 {
+        assert!(red(&file, k) * 20 < red(&raw, k), "frame {k}");
+        let precision = floats_of(slice(&file, "precision", k));
+        let rgb = |file, k| halves(slice(file, "footage_rgb", k));
+        let (clean, seen) = (rgb(&file, k), rgb(&raw, k));
+        let mut filled = 0;
+        for (at, known) in precision.iter().enumerate() {
+            let changed = clean[at * 3..at * 3 + 3] != seen[at * 3..at * 3 + 3];
+            assert!(
+                !changed || *known == 0.0,
+                "a pixel made up is said to be known"
+            );
+            filled += usize::from(*known == 0.0);
+        }
+        assert!(filled > 400 && filled < precision.len() / 2, "{filled}");
+    }
+}
+
+#[test]
+fn footage_that_cannot_be_had_is_refused_with_why() {
+    let project = over_footage();
+    let folder = tempfile::tempdir().expect("a folder");
+    let out = folder.path().join("shot.kpb2");
+    let refused = |options: &PackOptions| {
+        pack(&project, Catalog::builtin(), options, &out).expect_err("refused")
+    };
+    let mut few = with_footage(Plate::Clean);
+    few.frames = Some(0..2);
+    assert!(refused(&few).contains("three frames or more"));
+    let missing = refused(&with_footage(Plate::Media("m9".to_owned())));
+    assert!(missing.contains("no media `m9`"), "{missing}");
+    let mut held = with_footage(Plate::Behind);
+    held.holdout = Some(HoldoutOptions::default());
+    assert!(refused(&held).contains("held out"));
+    let mut target = with_footage(Plate::Behind);
+    target.target = Some(ReferenceQuality::default());
+    assert!(refused(&target).contains("the meshes alone"));
+    assert!(!out.exists());
+    assert!(parse_footage(None, Some("m1"), "--footage").is_err());
+}

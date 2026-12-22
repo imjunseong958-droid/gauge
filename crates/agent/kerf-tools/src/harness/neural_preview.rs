@@ -151,7 +151,6 @@ impl KerfMcpRouter {
             ));
         }
         let bg_preserve = pv.bg_preserve.unwrap_or(true);
-        let clean_plate_req = pv.clean_plate.unwrap_or(false);
         let seconds_req = pv.seconds.unwrap_or(DEFAULT_PREVIEW_SECONDS);
         if !seconds_req.is_finite() || seconds_req <= 0.0 {
             return Err(McpError::new(
@@ -321,7 +320,6 @@ impl KerfMcpRouter {
             frames,
             decode: &decode,
             bg_preserve,
-            clean_plate: clean_plate_req,
             prompt_override,
             first_override,
             extra_references,
@@ -356,12 +354,14 @@ impl KerfMcpRouter {
                 )
             })?;
 
+        let guides = prepared.request.guides.iter().map(|(name, _)| name);
+        let guides: Vec<&String> = guides.collect();
         let mut preview_json = json!({
             "model": model,
             "still": still,
             "decode": prepared.request.more.get("decode"),
             "bgPreserve": bg_preserve,
-            "cleanPlate": prepared.clean_plate_active,
+            "guides": guides,
             "elapsedMs": round2(started.elapsed().as_secs_f64() * 1000.0),
         });
         if let Some(rel) = saved_rel {
@@ -369,15 +369,6 @@ impl KerfMcpRouter {
         }
         if let Some(session) = prepared.request.more.get("session") {
             preview_json["session"] = json!(session);
-        }
-        if let Some(ref rep) = prepared.bundle_report {
-            preview_json["bundlePasses"] = json!(rep.passes);
-            if let Some(gr) = rep.clean_plate_ghost_reduction {
-                preview_json["cleanPlateGhostReduction"] = json!(gr);
-            }
-            if let Some(ip) = rep.clean_plate_inpainted_fraction {
-                preview_json["cleanPlateInpaintedFraction"] = json!(ip);
-            }
         }
 
         if still {

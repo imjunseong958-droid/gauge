@@ -1,13 +1,13 @@
 //! `render`: the sequence, a range of it, or what a pending proposal would make, rendered to a
 //! file by a job; or written whole as a timeline file another editor opens.
 
-use super::tools::{input, BundleInput, Kpb2Input, LiveInput, RenderInput};
+use super::tools::{input, Kpb2Input, LiveInput, RenderInput};
 use super::{program, program_position};
-use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
+use crate::{Begins, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::render::kpb2::{
-    pack, parse_frames, parse_holdout, parse_policy, parse_ref, PackOptions, PacketOptions, RefAsk,
+    pack, parse_footage, parse_frames, parse_holdout, parse_policy, parse_ref, FootageAsk,
+    PackOptions, PacketOptions, Plate, RefAsk,
 };
-use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassBundleSpec};
 use kerf_generate::api::posterior::PosteriorPolicy;
 use kerf_generate::live::LiveOptions;
 use kerf_model::Time;
@@ -15,7 +15,7 @@ use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderStatus};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// The most frames one `.kpb2` file `produce` writes holds: as many as a `.kpb` bundle.
+/// The most frames one `.kpb2` file `produce` writes holds.
 const MAX_KPB2_FRAMES: i64 = 4096;
 
 /// The most frames one `kpb2.live` stream sends a render model: as many as a neural preview
@@ -270,178 +270,9 @@ impl KerfMcpRouter {
         Ok(result)
     }
 
-    /// Write a single-batch lossless `.kpb` multi-pass G-buffer bundle (zero FFmpeg).
-    fn render_bundle(
-        &self,
-        b: &BundleInput,
-        sequence: Option<&str>,
-        proposal: Option<&str>,
-    ) -> Result<Value, McpError> {
-        let rel = b.out.trim();
-        if rel.is_empty() || !rel.to_ascii_lowercase().ends_with(".kpb") {
-            return Err(McpError::new(
-                McpCode::InvalidArguments,
-                "`render.bundle.out` must be a project-relative `.kpb` path",
-            ));
-        }
-        let out_path = super::projection::validate_safe_output_path(
-            &self.dir,
-            &self.dir,
-            "bundle.out",
-            Path::new(rel),
-            &["kpb"],
-        )?;
-        let width = b.width.unwrap_or(320);
-        let height = b.height.unwrap_or(192);
-        let fps = b.fps.unwrap_or(16);
-        let frame_count = b.frames.unwrap_or(9);
-        if width == 0 || width > 8192 || height == 0 || height > 8192 {
-            return Err(McpError::new(
-                McpCode::InvalidArguments,
-                format!("`bundle` dimensions {width}x{height} must be within 1..=8192"),
-            ));
-        }
-        if fps == 0 || fps > 240 {
-            return Err(McpError::new(
-                McpCode::InvalidArguments,
-                format!("`bundle.fps` ({fps}) must be within 1..=240"),
-            ));
-        }
-        if frame_count == 0 || frame_count > 4096 {
-            return Err(McpError::new(
-                McpCode::InvalidArguments,
-                format!("`bundle.frames` ({frame_count}) must be within 1..=4096"),
-            ));
-        }
-        let catalog = self.catalog();
-        let (revision, project) = self.project_at(proposal)?;
-        let mut resolved = project.clone();
-        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
-        let seq = program(&resolved, sequence)?;
-        let seq_id = seq.id.as_str();
-        let still_at =
-            b.at.as_deref()
-                .map(|text| program_position(&project, seq, text))
-                .transpose()?;
-        let names: Vec<String> = if b.passes.is_empty() {
-            if still_at.is_some() {
-                vec![
-                    "clay".to_owned(),
-                    "depth".to_owned(),
-                    "normals".to_owned(),
-                    "ids".to_owned(),
-                ]
-            } else {
-                vec![
-                    "clay".to_owned(),
-                    "depth".to_owned(),
-                    "normals".to_owned(),
-                    "ids".to_owned(),
-                    "motion".to_owned(),
-                ]
-            }
-        } else {
-            b.passes.clone()
-        };
-        let mut pass_specs: Vec<(&'static str, kerf_compose::Pass)> =
-            Vec::with_capacity(names.len());
-        for name in &names {
-            let p =
-                kerf_compose::Pass::parse(&name.trim().to_ascii_lowercase()).ok_or_else(|| {
-                    McpError::new(
-                        McpCode::InvalidArguments,
-                        format!("unknown bundle pass `{}`", name.trim()),
-                    )
-                })?;
-            pass_specs.push((p.name(), p));
-        }
-        let size = (width, height);
-        let mut owned_extras = Vec::new();
-        if let Some(projected) = b.projected.as_deref() {
-            owned_extras.push(super::projection::load_bundle_extra_pass(
-                &project,
-                &self.dir,
-                "bundle.projected",
-                projected,
-                &kerf_engine::KpbExtraLoadOptions {
-                    name: "projected",
-                    target_size: size,
-                    fps,
-                    frame_count,
-                    still_at,
-                    channels: 3,
-                    nearest: false,
-                },
-            )?);
-        }
-        if let Some(trust) = b.trust.as_deref() {
-            owned_extras.push(super::projection::load_bundle_extra_pass(
-                &project,
-                &self.dir,
-                "bundle.trust",
-                trust,
-                &kerf_engine::KpbExtraLoadOptions {
-                    name: "trust",
-                    target_size: size,
-                    fps,
-                    frame_count,
-                    still_at,
-                    channels: 1,
-                    nearest: false,
-                },
-            )?);
-        }
-        let extra_passes: Vec<_> = owned_extras
-            .iter()
-            .map(kerf_engine::OwnedKpbExtraPass::as_kpb)
-            .collect();
-        let rep = write_multipass_bundle_with_catalog(
-            &resolved,
-            &catalog,
-            &MultipassBundleSpec {
-                sequence: Some(seq_id),
-                passes: &pass_specs,
-                size,
-                fps,
-                frame_count,
-                still_at,
-                include_clean_bg: b.include_bg.unwrap_or(false),
-                clean_plate: b.clean_plate.unwrap_or(false),
-                extra_passes: &extra_passes,
-            },
-            &out_path,
-        )
-        .map_err(engine_error)?;
-        let mut bundle_json = json!({
-            "path": rel,
-            "width": rep.width,
-            "height": rep.height,
-            "frames": rep.frames,
-            "fps": rep.fps,
-            "passes": rep.passes,
-            "bytes": rep.bytes,
-            "elapsedMs": rep.elapsed_ms,
-        });
-        if let Some(gr) = rep.clean_plate_ghost_reduction {
-            bundle_json["cleanPlateGhostReduction"] = json!(gr);
-        }
-        if let Some(ip) = rep.clean_plate_inpainted_fraction {
-            bundle_json["cleanPlateInpaintedFraction"] = json!(ip);
-        }
-        let mut result = json!({
-            "sequence": seq_id,
-            "revision": revision,
-            "bundle": bundle_json,
-        });
-        if let Some(proposal) = proposal {
-            result["proposal"] = json!(proposal);
-        }
-        Ok(result)
-    }
-
     /// Write the frames of a sequence of the project, or of what a pending proposal would make,
     /// as a Posterior v2 `.kpb2` file: by the one packer `kerf posterior pack` writes with, its
-    /// options read as that command reads them. The file is placed as a `.kpb` bundle is, and
+    /// options read as that command reads them. The file is placed inside the project, and
     /// written over only where a `.kpb2` file or an empty one is there.
     fn render_kpb2(
         &self,
@@ -469,11 +300,11 @@ impl KerfMcpRouter {
             .map_err(refused)?;
         let catalog = self.catalog();
         let (revision, project) = self.project_at(proposal)?;
+        let footage = self.footage_of(asked, &project)?;
         let mut resolved = project;
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let seq = program(&resolved, sequence)?;
         let seq_id = seq.id.to_string();
-        // As many frames as a `.kpb` bundle takes in one call.
         let count = match &frames {
             Some(range) => range.end.saturating_sub(range.start),
             None => seq.rate.frames_floor(seq.duration()).max(1),
@@ -493,6 +324,7 @@ impl KerfMcpRouter {
                 metres_per_frame_height: asked.metres_per_frame_height,
                 accel: kerf_engine::compose::Accel::Settled,
                 refs: refs_of(asked)?,
+                footage,
                 warp: None,
             },
             frames,
@@ -518,8 +350,42 @@ impl KerfMcpRouter {
         Ok(result)
     }
 
+    /// The footage `asked`'s frames carry. A media it is taken from is a file inside the project's
+    /// folder, so that no edit an agent proposes has another file read into what it writes.
+    fn footage_of(
+        &self,
+        asked: &Kpb2Input,
+        project: &kerf_model::Project,
+    ) -> Result<Option<FootageAsk>, McpError> {
+        let footage = parse_footage(
+            asked.footage.as_deref(),
+            asked.trust.as_deref(),
+            "kpb2.footage",
+        )
+        .map_err(|why| McpError::new(McpCode::InvalidArguments, why))?;
+        let Some(ask) = &footage else {
+            return Ok(None);
+        };
+        let plate = match &ask.plate {
+            Plate::Media(media) => Some(media),
+            Plate::Behind | Plate::Clean => None,
+        };
+        for (field, media) in [("footage", plate), ("trust", ask.trust.as_ref())] {
+            let held = media.and_then(|media| project.media(media));
+            if let Some(held) = held {
+                super::projection::validate_contained_path(
+                    &self.dir,
+                    &self.dir,
+                    &format!("kpb2.{field}"),
+                    Path::new(&held.path),
+                )?;
+            }
+        }
+        Ok(footage)
+    }
+
     /// Where a `.kpb2` file `produce` writes as `field.out` goes: a project-relative `.kpb2`
-    /// path, placed as a `.kpb` bundle is.
+    /// path, inside the project and out of its hidden folders.
     fn kpb2_out<'a>(&self, field: &str, out: &'a str) -> Result<(&'a str, PathBuf), McpError> {
         let rel = out.trim();
         if rel.is_empty() || !rel.to_ascii_lowercase().ends_with(".kpb2") {
@@ -565,6 +431,7 @@ impl KerfMcpRouter {
         let policy = policy_of("kpb2", asked.policy.as_ref())?;
         let catalog = self.catalog();
         let (revision, project) = self.project_at(proposal)?;
+        let footage = self.footage_of(asked, &project)?;
         let mut resolved = project;
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let seq = program(&resolved, sequence)?;
@@ -599,6 +466,7 @@ impl KerfMcpRouter {
                 metres_per_frame_height: asked.metres_per_frame_height,
                 accel: kerf_engine::compose::Accel::Settled,
                 refs: refs_of(asked)?,
+                footage,
                 warp: None,
             },
             asked.frames.as_deref(),
@@ -641,8 +509,7 @@ impl KerfMcpRouter {
     pub(crate) fn render(&self, arguments: Value) -> Result<Value, McpError> {
         let input: RenderInput = input(arguments)?;
         if let Some(ref kpb2) = input.kpb2 {
-            if input.bundle.is_some()
-                || input.handoff.is_some()
+            if input.handoff.is_some()
                 || input.job.is_some()
                 || input.cancel
                 || input.quality.is_some()
@@ -651,7 +518,7 @@ impl KerfMcpRouter {
             {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
-                    "`kpb2` writes a Posterior v2 `.kpb2` file; it takes no bundle, handoff, job, quality, or range (its `frames` say which)",
+                    "`kpb2` writes a Posterior v2 `.kpb2` file; it takes no handoff, job, quality, or range (its `frames` say which)",
                 ));
             }
             if let Some(ref live) = kpb2.live {
@@ -663,25 +530,6 @@ impl KerfMcpRouter {
                 );
             }
             return self.render_kpb2(kpb2, input.sequence.as_deref(), input.proposal.as_deref());
-        }
-        if let Some(ref bundle) = input.bundle {
-            if input.handoff.is_some()
-                || input.job.is_some()
-                || input.cancel
-                || input.quality.is_some()
-                || input.from.is_some()
-                || input.to.is_some()
-            {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`bundle` writes a lossless `.kpb` G-buffer bundle; it takes no handoff, job, quality, or range",
-                ));
-            }
-            return self.render_bundle(
-                bundle,
-                input.sequence.as_deref(),
-                input.proposal.as_deref(),
-            );
         }
         if let Some(format) = input.handoff.as_deref() {
             if input.job.is_some()

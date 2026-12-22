@@ -520,7 +520,6 @@ door kerf-recipe -> kerf_media::ffmpeg_encode
 door kerf-recipe -> kerf_media::process
 door kerf-recipe -> kerf_render
 door kerf-recipe -> kerf_render::kpb2
-door kerf-recipe -> kerf_render::still
 door kerf-render -> kerf_audio
 door kerf-render -> kerf_compose
 door kerf-render -> kerf_decode::footage
@@ -819,12 +818,12 @@ edge kerf-world volume -> backend
 module apps/kerf-mcp/src/main.rs
 module apps/kerf/src/acting.rs
 module apps/kerf/src/agent.rs
-module apps/kerf/src/direct.rs lines=1453
+module apps/kerf/src/direct.rs lines=1272
 module apps/kerf/src/editor.rs
 module apps/kerf/src/files.rs
 module apps/kerf/src/kernel_contract.rs
 module apps/kerf/src/llm.rs
-module apps/kerf/src/main.rs lines=940
+module apps/kerf/src/main.rs lines=938
 module apps/kerf/src/making.rs
 module apps/kerf/src/media.rs
 module apps/kerf/src/posterior.rs
@@ -956,7 +955,7 @@ module crates/agent/kerf-tools/src/harness/render.rs
 module crates/agent/kerf-tools/src/harness/shots.rs
 module crates/agent/kerf-tools/src/harness/stability.rs
 module crates/agent/kerf-tools/src/harness/surface.rs lines=1016
-module crates/agent/kerf-tools/src/harness/tools.rs lines=837
+module crates/agent/kerf-tools/src/harness/tools.rs lines=817
 module crates/agent/kerf-tools/src/harness/track.rs
 module crates/agent/kerf-tools/src/harness/tx.rs lines=1622
 module crates/agent/kerf-tools/src/lib.rs
@@ -1341,7 +1340,6 @@ module crates/engine/kerf-decode/src/packets.rs pub
 module crates/engine/kerf-decode/src/sound.rs pub
 module crates/engine/kerf-engine/src/analysis.rs pub
 module crates/engine/kerf-engine/src/bin/kerf-engine.rs
-module crates/engine/kerf-engine/src/bundle_io.rs pub
 module crates/engine/kerf-engine/src/lib.rs
 module crates/engine/kerf-media/src/encoder.rs pub
 module crates/engine/kerf-media/src/error.rs pub
@@ -1349,7 +1347,7 @@ module crates/engine/kerf-media/src/ffmpeg_encode.rs pub
 module crates/engine/kerf-media/src/lib.rs
 module crates/engine/kerf-media/src/media.rs pub
 module crates/engine/kerf-media/src/media/derivatives.rs pub
-module crates/engine/kerf-media/src/media/index.rs pub lines=824
+module crates/engine/kerf-media/src/media/index.rs pub
 module crates/engine/kerf-media/src/media/probe.rs pub lines=976
 module crates/engine/kerf-media/src/media/proxy.rs pub
 module crates/engine/kerf-media/src/process.rs pub
@@ -1368,7 +1366,7 @@ module crates/engine/kerf-playback/src/preview.rs
 module crates/engine/kerf-playback/src/timeline.rs
 module crates/engine/kerf-recipe/src/cast.rs pub
 module crates/engine/kerf-recipe/src/graph.rs pub lines=932
-module crates/engine/kerf-recipe/src/lib.rs lines=1626
+module crates/engine/kerf-recipe/src/lib.rs lines=1548
 module crates/engine/kerf-recipe/src/model.rs pub
 module crates/engine/kerf-recipe/src/moves.rs pub
 module crates/engine/kerf-recipe/src/regions.rs pub
@@ -1381,11 +1379,12 @@ module crates/engine/kerf-recipe/src/told.rs pub
 module crates/engine/kerf-render/src/kept_sound.rs
 module crates/engine/kerf-render/src/kpb2.rs pub lines=1726
 module crates/engine/kerf-render/src/kpb2/asked.rs
+module crates/engine/kerf-render/src/kpb2/footage.rs
 module crates/engine/kerf-render/src/kpb2/tests.rs
 module crates/engine/kerf-render/src/lib.rs lines=2368
 module crates/engine/kerf-render/src/mixed.rs lines=987
 module crates/engine/kerf-render/src/sections.rs pub
-module crates/engine/kerf-render/src/still.rs pub lines=1771
+module crates/engine/kerf-render/src/still.rs pub lines=885
 module crates/engine/kerf-solve/src/adjoint_fit.rs pub lines=3092
 module crates/engine/kerf-solve/src/cage_fit.rs pub lines=1341
 module crates/engine/kerf-solve/src/camera_track.rs pub lines=1676
@@ -1425,7 +1424,7 @@ module crates/engine/kerf-world/src/projection/intrinsic.rs lines=1497
 module crates/engine/kerf-world/src/projection/lighting.rs
 module crates/engine/kerf-world/src/projection/math.rs
 module crates/engine/kerf-world/src/projection/sheaf.rs
-module crates/engine/kerf-world/src/projection/spec.rs lines=1236
+module crates/engine/kerf-world/src/projection/spec.rs lines=1178
 module crates/engine/kerf-world/src/projection/specular.rs
 module crates/engine/kerf-world/src/projection/vdtm.rs lines=882
 module crates/engine/kerf-world/src/resample.rs

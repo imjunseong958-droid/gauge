@@ -6,7 +6,7 @@ use super::*;
 pub(crate) const CASCADE_WGSL: &str = include_str!("cascade.wgsl");
 
 /// Numbers a cell of `cells` holds.
-const PER_CELL: usize = 8;
+const PER_CELL: usize = 16;
 /// Numbers a multigrid level holds of each cell and channel.
 const FIELDS: usize = 6;
 /// Directions a step is kept from going again.
@@ -30,6 +30,7 @@ const ALWAYS: u32 = 4;
 const CLUMPED: u32 = 8;
 const WALLED: u32 = 16;
 const BLENDED: u32 = 32;
+const SEEPING: u32 = 64;
 
 const KERNELS: [&str; 15] = [
     "source",
@@ -128,11 +129,14 @@ pub struct CascadeVolume<'a> {
     pub dims: [usize; 3],
     /// A cell's side.
     pub h: f32,
-    /// Eight to a cell: how much light it stops, its clumping, and how much gets through its faces
-    /// at -x, +x, -y, +y, -z and +z.
+    /// Sixteen to a cell: how much light it stops, its clumping, how much gets through its faces at
+    /// -x, +x, -y, +y, -z and +z, how much of the light beyond each seeps in past what rays bring,
+    /// how much seeps out in all, and nothing.
     pub cells: &'a [f32],
     pub clumped: bool,
     pub walled: bool,
+    /// Whether any light seeps.
+    pub seeping: bool,
     /// Each cell's own light, one channel after another.
     pub source: &'a [f32],
     /// Diffusion near to what it does, of each channel one after another: how much each cell loses
@@ -336,6 +340,7 @@ impl Gpu {
             (volume.clumped, CLUMPED),
             (volume.walled, WALLED),
             (volume.blended, BLENDED),
+            (volume.seeping, SEEPING),
         ] {
             flags |= if is { flag } else { 0 };
         }

@@ -373,9 +373,15 @@ pub(super) fn draw_volume(
     // Cinema 3D multi-scattering RC-DSA fluence (GEODE 0003 accelerated when installed):
     // enabled on Picture pass when explicitly requested (`multi_scatter > 0`) or when a pyro
     // temperature grid is present so firelight illuminates surrounding smoke on both GPU and CPU.
+    // From 8 up, `multi_scatter` is how many cells the light is solved on the longest way across.
+    let asked = param(&plan.clip, "multi_scatter");
+    let cells_across = match asked {
+        Param::Static(Value::Number(v)) if v >= 8.0 => v as usize,
+        _ => 12,
+    };
     let want_multi_scatter = !is_depth_pass
         && flat_id.is_none()
-        && match param(&plan.clip, "multi_scatter") {
+        && match asked {
             Param::Static(Value::Number(v)) => v > 0.0,
             _ => temperature.is_some() || scene.indirect.bounce.is_some(),
         };
@@ -398,6 +404,7 @@ pub(super) fn draw_volume(
         through: &gets_through,
         key: &key_gets_to,
     };
+    let on_gpu = gpu.map(crate::sim_gpu::LightOnGpu);
     let multi_field = want_multi_scatter.then(|| {
         let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
             extinction,
@@ -407,7 +414,7 @@ pub(super) fn draw_volume(
             light_radiance: key_color,
             sky_ambient: ambient,
             ground_ambient: ground,
-            max_grid_dim: 12,
+            max_grid_dim: cells_across,
             max_sweeps: 8,
             ..kerf_sim::accel::VolumetricRcDsaConfig::default()
         };
@@ -422,6 +429,9 @@ pub(super) fn draw_volume(
             meshes.is_some().then_some(&around),
             &dsa_cfg,
             None,
+            on_gpu
+                .as_ref()
+                .map(|on| on as &dyn kerf_sim::accel::VolumetricLightSolver),
         )
     });
 

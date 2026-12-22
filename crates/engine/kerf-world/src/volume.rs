@@ -137,6 +137,7 @@ pub struct VolumeRenderConfig {
     #[serde(default)]
     pub multi_scatter: bool,
     /// Maximum axis dimension of the 3D Volumetric RC-DSA grid (rounded to multiples of 4).
+    /// No more than 32 where the CPU solves it, and than its memory takes (64 to 128) on a GPU.
     #[serde(default = "default_ms_grid_dim")]
     pub multi_scatter_grid_dim: usize,
     /// Maximum outer RC-DSA sweeps for volumetric multiple scattering.
@@ -417,7 +418,7 @@ pub fn render_sparse_volume_exr_cpu_with_clumping(
                 cfg.ambient_color_acescg[1] * 0.35,
                 cfg.ambient_color_acescg[2] * 0.35,
             ],
-            max_grid_dim: cfg.multi_scatter_grid_dim.clamp(8, 32),
+            max_grid_dim: cfg.multi_scatter_grid_dim,
             max_sweeps: cfg.multi_scatter_max_sweeps.clamp(2, 24),
             ..kerf_sim::accel::VolumetricRcDsaConfig::default()
         };
@@ -434,6 +435,7 @@ pub fn render_sparse_volume_exr_cpu_with_clumping(
             clumping_fn,
             None,
             &dsa_cfg,
+            None,
             None,
         )
     });
@@ -738,6 +740,7 @@ pub(crate) fn apply_fluid_rhd_step(
         has_clumping.then_some(&clump_cb as &(dyn Fn([f32; 3]) -> f32 + Sync)),
         None,
         &dsa_cfg,
+        None,
         None,
     );
     // Volumetric air-smoke heat capacity scaling (~1200 J/(m^3*K) in normalized radiance units).

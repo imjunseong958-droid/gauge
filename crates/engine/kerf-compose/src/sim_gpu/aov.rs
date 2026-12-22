@@ -21,6 +21,73 @@ fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Light in volumes, solved on a GPU.
+pub(crate) struct LightOnGpu<'a>(pub &'a kerf_gpu::Gpu);
+
+impl kerf_sim::accel::VolumetricLightSolver for LightOnGpu<'_> {
+    fn widest(&self) -> usize {
+        self.0.widest_cascade()
+    }
+
+    fn solve(
+        &self,
+        problem: &kerf_sim::accel::VolumetricLightProblem<'_>,
+    ) -> Option<kerf_sim::accel::VolumetricLightSolution> {
+        let n = problem.sigma.len();
+        let single = |v: [f64; 3]| v.map(|x| x as f32);
+        let mut cells = Vec::with_capacity(8 * n);
+        for id in 0..n {
+            cells.push(problem.sigma[id] as f32);
+            cells.push(
+                problem
+                    .clumping
+                    .map_or(0.0, |beta| beta[id].clamp(0.0, 2.0)),
+            );
+            cells.extend(problem.faces.map_or([1.0; 6], |faces| faces[id]));
+        }
+        let source: Vec<f32> = (0..3)
+            .flat_map(|c| problem.source.iter().map(move |cell| cell[c] as f32))
+            .collect();
+        let diffusion: Vec<f32> = problem
+            .diffusion
+            .iter()
+            .flat_map(|of| std::iter::once(&of.diagonal).chain(&of.coupling))
+            .flatten()
+            .map(|&v| v as f32)
+            .collect();
+        let directions: Vec<[f32; 4]> = problem
+            .directions
+            .iter()
+            .flatten()
+            .map(|d| [d[0] as f32, d[1] as f32, d[2] as f32, 0.0])
+            .collect();
+        let lit = self.0.light_volume(&kerf_gpu::CascadeVolume {
+            dims: problem.dims,
+            h: problem.h as f32,
+            cells: &cells,
+            clumped: problem.clumping.is_some(),
+            walled: problem.faces.is_some(),
+            source: &source,
+            diffusion: &diffusion,
+            directions: &directions,
+            albedo: single(problem.albedo),
+            sky: single(problem.sky),
+            ground: single(problem.ground),
+            blended: problem.bilinear_fix,
+            tol: problem.tol as f32,
+            max_sweeps: problem.max_sweeps,
+        })?;
+        let fluence_rgb = (0..n)
+            .map(|id| [lit.light[id], lit.light[n + id], lit.light[2 * n + id]])
+            .collect();
+        Some(kerf_sim::accel::VolumetricLightSolution {
+            fluence_rgb,
+            sweeps: lit.sweeps,
+            rel_res: f64::from(lit.rel_res),
+        })
+    }
+}
+
 /// Process-wide `wgpu` implementation of [`kerf_world::backend::AovRenderBackend`] executing the
 /// shared GPU sparse $8^3$ DDA volume raymarcher (`volume.wgsl`, `VolumeShadeMode::AcesCgExr`).
 pub struct WgpuAovRenderBackend;
@@ -112,7 +179,7 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
                     cfg.ambient_color_acescg[1] * 0.35,
                     cfg.ambient_color_acescg[2] * 0.35,
                 ],
-                max_grid_dim: cfg.multi_scatter_grid_dim.clamp(8, 32),
+                max_grid_dim: cfg.multi_scatter_grid_dim,
                 max_sweeps: cfg.multi_scatter_max_sweeps.clamp(2, 24),
                 ..kerf_sim::accel::VolumetricRcDsaConfig::default()
             };
@@ -127,13 +194,16 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
                     )
                 }
             });
-            kerf_sim::accel::solve_volumetric_rc_dsa(
+            kerf_sim::accel::solve_volumetric_rc_dsa_clumped(
                 density,
                 emit_cb
                     .as_ref()
                     .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
+                None,
+                None,
                 &dsa_cfg,
                 None,
+                Some(&LightOnGpu(gpu)),
             )
         });
         let fluence_view = multi_field
@@ -689,4 +759,102 @@ pub(super) fn shade_env_surface_aovs(
 /// Construct the shared [`kerf_world::backend::AovRenderBackend`] handle registered by `kerf-engine`.
 pub fn wgpu_aov_render_backend() -> Arc<dyn kerf_world::backend::AovRenderBackend> {
     Arc::new(WgpuAovRenderBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_sim::accel::{
+        solve_volumetric_rc_dsa_grid_clumped, solve_volumetric_rc_dsa_grid_on, VolumetricGridInput,
+        VolumetricRcDsaConfig, VolumetricSurroundings, VolumetricWalls,
+    };
+
+    /// Smoke that glows at one end, on `dims` cells of `1 / dims[0]`.
+    fn smoke(dims: [usize; 3]) -> (Vec<f64>, Vec<[f64; 3]>, Vec<f32>) {
+        let mut all = (Vec::new(), Vec::new(), Vec::new());
+        for id in 0..dims.iter().product::<usize>() {
+            let at = [
+                id % dims[0],
+                id / dims[0] % dims[1],
+                id / (dims[0] * dims[1]),
+            ];
+            let p = [0, 1, 2].map(|a| (at[a] as f64 + 0.5) / dims[a] as f64 - 0.5);
+            let far = p.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let rough = 1.0 + 0.6 * (17.0 * p[0]).sin() * (13.0 * p[1]).sin();
+            all.0.push(if far < 0.45 { 14.0 * rough } else { 0.0 });
+            let glows = if far < 0.45 && p[0] < -0.2 { 3.0 } else { 0.0 };
+            all.1.push([glows, 0.5 * glows, 0.1 * glows]);
+            all.2.push((1.0 + p[1]) as f32);
+        }
+        all
+    }
+
+    #[test]
+    fn light_in_smoke_on_the_gpu_is_the_cpus() {
+        let Some(gpu) = kerf_gpu::shared() else {
+            return;
+        };
+        let dims = [16, 12, 20];
+        let (sigma, glow, clumping) = smoke(dims);
+        let half = |a: [f32; 3], b: [f32; 3]| {
+            if (a[0] - 0.5) * (b[0] - 0.5) < 0.0 && a[1] < 0.4 {
+                0.0
+            } else {
+                1.0
+            }
+        };
+        let walls = VolumetricWalls::of(
+            dims,
+            [0.0; 3],
+            1.0 / 16.0,
+            &VolumetricSurroundings {
+                through: &half,
+                key: &|p| if p[0] < 0.5 { 1.0 } else { 0.3 },
+            },
+        );
+        for (clumped, walled, fix) in [
+            (false, false, true),
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let input = VolumetricGridInput {
+                dims,
+                origin: [0.0; 3],
+                voxel_size: 1.0 / 16.0,
+                sigma_t: &sigma,
+                emission_rgb: &glow,
+                clumping_beta: clumped.then_some(&clumping),
+                walls: walled.then_some(&walls),
+            };
+            let cfg = VolumetricRcDsaConfig {
+                smoke_albedo: [0.99, 0.95, 0.8],
+                bilinear_fix: fix,
+                tol: 1e-5,
+                max_sweeps: 24,
+                ..VolumetricRcDsaConfig::default()
+            };
+            let on_cpu = solve_volumetric_rc_dsa_grid_clumped(&input, &cfg, None);
+            let on_gpu = solve_volumetric_rc_dsa_grid_on(&input, &cfg, &LightOnGpu(gpu))
+                .expect("the GPU says");
+            let peak = on_cpu
+                .fluence_rgb
+                .iter()
+                .flatten()
+                .fold(0.0f32, |m, &v| m.max(v));
+            let worst = on_cpu
+                .fluence_rgb
+                .iter()
+                .flatten()
+                .zip(on_gpu.fluence_rgb.iter().flatten())
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!(
+                "clumped {clumped} walled {walled} fix {fix}: cpu {} {:.1e} gpu {} {:.1e} worst {worst:.2e} of {peak}",
+                on_cpu.sweeps, on_cpu.rel_res, on_gpu.sweeps, on_gpu.rel_res
+            );
+            assert!(worst < 1e-3 * peak, "{worst} of {peak}");
+            assert!(on_gpu.rel_res < 2e-5, "{}", on_gpu.rel_res);
+        }
+    }
 }

@@ -15,6 +15,8 @@
 //!    cancels across opposite baseline views), structure-tensor conditioning `λ_min / λ_max`, and
 //!    signed 1D normal-parallax displacement `δn` to flag ghosted proxy misalignment for `fitScene`.
 
+mod between;
+
 use kerf_geom::bvh::{orthonormal_basis_duff, try_unit3, TriangleBvh};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,8 @@ use super::math::{
 };
 use super::sheaf::{solve_sheaf_exposure, ExposureMode, OverlapSample};
 use super::vdtm::world_tangent_to_bary_deriv;
+use between::{Mesh, Place};
+
 use super::{
     compute_vertex_normals, depth_slope_per_px, prepare_observations, project_with_camera,
     rasterize_uv_owners, sample_prepared_observation, validate_mesh, validate_observations,
@@ -76,6 +80,14 @@ pub struct ShadowAlbedoConfig {
     /// Treat surfaces as double-sided (flipping shading and bias normals toward `key_to_light_dir`).
     #[serde(default)]
     pub double_sided: bool,
+    /// Count the light the surfaces send one another, gathered from the footage itself, and how
+    /// much of the sky each texel sees, neither of which is then left in the albedo. Where that
+    /// light is strong enough to tell how much of the picture is light, the lights and the albedo
+    /// come out in absolute terms; otherwise lit surfaces are given a mean irradiance of about 1,
+    /// and `normalize_exposure` does nothing. Without `key_to_light_dir` the way of the key light
+    /// is searched for too.
+    #[serde(default)]
+    pub interreflections: bool,
 }
 
 const fn default_light_radius_deg() -> f64 {
@@ -111,6 +123,7 @@ impl Default for ShadowAlbedoConfig {
             refine_light_from_visibility: true,
             normalize_exposure: None,
             double_sided: false,
+            interreflections: false,
         }
     }
 }
@@ -128,7 +141,8 @@ pub struct ShadowAlbedoResult {
     pub visibility: Vec<f32>,
     /// Quantized 8-bit shadow visibility matte (`0..=255`).
     pub visibility_u8: Vec<u8>,
-    /// Incident diffuse irradiance `E_vis(x) = E_amb + V(x) max(n · l, 0) E_key`.
+    /// Incident diffuse irradiance `E_vis(x) = E_amb + V(x) max(n · l, 0) E_key`, and with
+    /// `interreflections` what other surfaces send there.
     pub irradiance_linear: Vec<[f32; 3]>,
     /// Final ambient irradiance linear RGB used in the ratio separation.
     pub estimated_ambient_rgb: [f64; 3],
@@ -142,6 +156,8 @@ pub struct ShadowAlbedoResult {
     pub shadowed_ratio: f64,
     /// Count of observed texels processed.
     pub observed_texels: usize,
+    /// Whether the light between surfaces told the lights and the albedo in absolute terms.
+    pub absolute: bool,
 }
 
 fn validate_rgb3(name: &str, v: [f64; 3]) -> Result<()> {
@@ -292,7 +308,7 @@ pub fn separate_shadow_albedo(
         &owned_probe
     };
 
-    let key_dir = if let Some(dir) = config.key_to_light_dir {
+    let mut key_dir = if let Some(dir) = config.key_to_light_dir {
         try_unit3(dir).ok_or_else(|| {
             EngineError::msg("key_to_light_dir must be a finite nonzero 3D vector")
         })?
@@ -310,68 +326,31 @@ pub fn separate_shadow_albedo(
     };
     let (owner_tri, owner_bary) = rasterize_uv_owners(mesh.uvs, mesh.triangles, aw, ah);
     let bvh = TriangleBvh::build(mesh.positions, mesh.triangles);
-    let half_angle_rad = config.light_angular_radius_deg.to_radians();
-    let shadow_rays = config.shadow_rays;
-    let shadow_bias = config.shadow_bias;
-    let double_sided = config.double_sided;
+    let places: Vec<Option<Place>> = owner_tri
+        .par_iter()
+        .zip(&owner_bary)
+        .map(|(&triangle, &corners)| Place::of(mesh, normals, triangle, corners))
+        .collect();
 
     // Step 1: Compute per-texel BVH cone visibility `V(x)` and shading term `s(x) = V(x) * max(n·l, 0)`.
-    let geom_samples: Vec<(bool, f64, f64)> = (0..npix)
+    let mut geom_samples: Vec<(bool, f64, f64)> = (0..npix)
         .into_par_iter()
         .map(|idx| {
-            let ti = owner_tri[idx];
             let prec = projection.precision[idx];
-            if ti == u32::MAX
+            if owner_tri[idx] == u32::MAX
                 || projection.observation_count[idx] == 0
                 || !prec.is_finite()
                 || prec <= 0.0
             {
                 return (false, 0.0, 0.0);
             }
-            let [i0, i1, i2] = mesh.triangles[ti as usize];
-            let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
-            let [b0, b1, b2] = owner_bary[idx].map(f64::from);
-            let p0 = mesh.positions[a];
-            let p1 = mesh.positions[b];
-            let p2 = mesh.positions[c];
-            let pos = [0, 1, 2].map(|ax| b0 * p0[ax] + b1 * p1[ax] + b2 * p2[ax]);
-            let face_unit = try_unit3(cross3(sub3(p1, p0), sub3(p2, p0)));
-            let n_raw =
-                [0, 1, 2].map(|ax| b0 * normals[a][ax] + b1 * normals[b][ax] + b2 * normals[c][ax]);
-            let Some(mut n_shade) = try_unit3(n_raw).or(face_unit) else {
-                return (true, 0.0, 0.0);
-            };
-            let raw_ndotl = dot3(n_shade, key_dir);
-            let ndotl = if double_sided {
-                if raw_ndotl < 0.0 {
-                    n_shade = [-n_shade[0], -n_shade[1], -n_shade[2]];
+            let (vis, s) = match &places[idx] {
+                Some(place) if !config.interreflections => {
+                    place.lit(&bvh, key_dir, config.shadow_rays, config)
                 }
-                raw_ndotl.abs()
-            } else {
-                raw_ndotl.max(0.0)
+                _ => (0.0, 0.0),
             };
-            if ndotl <= 1e-8 {
-                return (true, 0.0, 0.0);
-            }
-            let mut n_bias = face_unit.unwrap_or(n_shade);
-            if double_sided {
-                if dot3(n_bias, key_dir) < 0.0 {
-                    n_bias = [-n_bias[0], -n_bias[1], -n_bias[2]];
-                }
-            } else if dot3(n_bias, n_shade) < 0.0 {
-                n_bias = [-n_bias[0], -n_bias[1], -n_bias[2]];
-            }
-            let vis = bvh.cone_visibility_ignoring(
-                pos,
-                n_bias,
-                n_shade,
-                key_dir,
-                half_angle_rad,
-                shadow_rays,
-                shadow_bias,
-                Some(ti),
-            );
-            (true, vis, vis * ndotl)
+            (true, vis, s)
         })
         .collect();
 
@@ -384,7 +363,23 @@ pub fn separate_shadow_albedo(
     let both_explicit = config.ambient_rgb.is_some() && config.key_rgb.is_some();
     let mut auto_nnls_per_channel = false;
 
-    if !both_explicit && config.refine_light_from_visibility {
+    // With the light between surfaces, all of it is found together.
+    let between = config.interreflections.then(|| {
+        let given = [(config.ambient_rgb, amb), (config.key_rgb, key)];
+        let given = given.map(|(explicit, guess)| {
+            explicit.or((!config.refine_light_from_visibility).then_some(guess))
+        });
+        let toward = (key_dir, config.key_to_light_dir.is_some());
+        Mesh::new(&bvh, mesh, &places).lights(projection, given, toward, config)
+    });
+    if let Some(lights) = &between {
+        (amb, key, key_dir) = (lights.ambient, lights.key, lights.toward);
+        for (sample, lit) in geom_samples.iter_mut().zip(&lights.lit) {
+            (sample.1, sample.2) = *lit;
+        }
+    }
+
+    if between.is_none() && !both_explicit && config.refine_light_from_visibility {
         let mut s0 = 0.0f64;
         let mut s1 = 0.0f64;
         let mut s2 = 0.0f64;
@@ -480,7 +475,7 @@ pub fn separate_shadow_albedo(
     // factor, so normalizing each channel independently by its lit mean cancels `mean(rho_c)`
     // and preserves exact sunlit surface chromaticity alongside the per-channel shadow ratio.
     let normalize = config.normalize_exposure.unwrap_or(neither_explicit);
-    if normalize {
+    if normalize && between.is_none() {
         let mut lit_e_sum = [0.0f64; 3];
         let mut lit_w_sum = 0.0f64;
         let mut all_e_sum = [0.0f64; 3];
@@ -559,7 +554,10 @@ pub fn separate_shadow_albedo(
         visibility[idx] = vc as f32;
         visibility_u8[idx] = (vc * 255.0).round() as u8;
         let e = [0, 1, 2].map(|ch| {
-            let v = amb[ch] + s * key[ch];
+            let v = match &between {
+                Some(lights) => lights.comes[idx][ch],
+                None => amb[ch] + s * key[ch],
+            };
             if v.is_finite() {
                 v.max(0.0)
             } else {
@@ -610,6 +608,7 @@ pub fn separate_shadow_albedo(
         mean_visibility,
         shadowed_ratio,
         observed_texels,
+        absolute: between.is_some_and(|lights| lights.absolute),
     })
 }
 

@@ -251,6 +251,8 @@ pub struct ShadowAlbedoReport {
     pub mean_visibility: f64,
     pub shadowed_ratio: f64,
     pub observed_texels: usize,
+    /// Whether the light between surfaces told the lights and the albedo in absolute terms.
+    pub absolute: bool,
 }
 
 /// JSON summary for the optional `displacement` diagnostic pass in [`ProjectReport`].
@@ -1077,6 +1079,7 @@ pub fn run_project_spec(spec: &ProjectSpec, base_dir: &Path) -> Result<ProjectRe
             mean_visibility: sa.mean_visibility,
             shadowed_ratio: sa.shadowed_ratio,
             observed_texels: sa.observed_texels,
+            absolute: sa.absolute,
         })
     } else {
         None

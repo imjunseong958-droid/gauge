@@ -2379,6 +2379,7 @@ def _coerce_shadow_albedo_cfg(value: dict | bool | None) -> dict | None:
         "refine_light_from_visibility",
         "normalize_exposure",
         "double_sided",
+        "interreflections",
     }
     extra = set(value) - allowed
     if extra:
@@ -2418,7 +2419,7 @@ def _coerce_shadow_albedo_cfg(value: dict | bool | None) -> dict | None:
             if v <= 0.0:
                 raise ValueError(f"shadow_albedo.{key} must be positive, got {v}")
             out[key] = v
-    for key in ("refine_light_from_visibility", "double_sided"):
+    for key in ("refine_light_from_visibility", "double_sided", "interreflections"):
         if key in value:
             out[key] = _strict_bool(value[key], f"shadow_albedo.{key}")
     if "normalize_exposure" in value and value["normalize_exposure"] is not None:
@@ -2568,7 +2569,9 @@ def project_mesh_textures(
     - ``deformed_positions`` (optional): per-frame ``N × 3`` canonical deformed vertex positions.
 
     Pass ``shadow_albedo=True`` (or a ``ShadowAlbedoConfig`` dict) for 32-ray golden-angle disk
-    BVH visibility ratio-image shadow/albedo separation, and ``displacement=True`` (or a
+    BVH visibility ratio-image shadow/albedo separation (``{"interreflections": True}`` also counts
+    the light surfaces send one another and searches for the key light; the report's ``absolute``
+    says whether that gave the lights and albedo in absolute terms), and ``displacement=True`` (or a
     ``DisplacementConfig`` dict) for tangential residual micro-displacement / ghosting diagnostics.
     """
     w = _strict_int(width, "width")

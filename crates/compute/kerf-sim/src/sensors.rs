@@ -1154,6 +1154,6 @@ mod tests {
         );
         // Amortized deflation cache built ONCE and reused across all 16 IR adjoint columns + final solve!
         assert_eq!(ctx.cache.builds, 1);
-        assert!(ctx.cache.hits >= obs.obs_dim() + 1);
+        assert!(ctx.cache.hits > obs.obs_dim());
     }
 }

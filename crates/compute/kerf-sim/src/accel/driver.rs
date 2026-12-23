@@ -764,9 +764,7 @@ mod tests {
                     g[3 * (u + 1) + a] += self.k * diff;
                 }
             }
-            for a in 0..3 {
-                g[a] = 0.0;
-            }
+            g[..3].fill(0.0);
             EnergyEvaluation {
                 energy: e,
                 residual_grad: g,
@@ -809,9 +807,7 @@ mod tests {
         let mut q = vec![0.0; 3 * n];
         let mut q_tilde = vec![0.0; 3 * n];
         let mut inv_mass = vec![1.0; 3 * n];
-        for a in 0..3 {
-            inv_mass[a] = 0.0;
-        }
+        inv_mass[..3].fill(0.0);
         for u in 1..n {
             q[3 * u] = u as f64;
             q_tilde[3 * u] = u as f64 + 0.25;

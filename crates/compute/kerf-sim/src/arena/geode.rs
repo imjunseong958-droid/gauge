@@ -1354,8 +1354,10 @@ mod tests {
             DEFAULT_STEP_FLICKS,
         )
         .unwrap();
-        let mut coupled = CoupledMultiphysicsWorld::default();
-        coupled.cloth = Some((cloth_spec.clone(), cloth_spec.initial_state()));
+        let coupled = CoupledMultiphysicsWorld {
+            cloth: Some((cloth_spec.clone(), cloth_spec.initial_state())),
+            ..CoupledMultiphysicsWorld::default()
+        };
         arena.sync_from_coupled(&coupled, 1.0 / 60.0, 0, 0.0);
         // Strongly non-uniform masses (125x contrast) and 3-axis velocities!
         let masses = [0.2f32, 5.0, 25.0];

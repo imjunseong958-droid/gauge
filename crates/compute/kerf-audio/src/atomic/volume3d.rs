@@ -560,30 +560,62 @@ pub fn compile_3d_cavity_modes(
     })
 }
 
-/// Hybrid 3D Room Acoustics unifying `< crossover_hz` 3D volumetric DEC cavity modes with
-/// `> crossover_hz` Acoustic Radiance Cascades ([`kerf_geom::acoustics::solve_acoustic_transfer_with_cascade`]
-/// + [`AcousticTransferNode`]) via a strictly passive power-complementary Linkwitz–Riley crossover.
+/// 2nd-order TPT Butterworth SVF section (`Q = 1/sqrt(2)`). Cascading two forms an exact
+/// 4th-order Linkwitz–Riley (LR4) crossover whose `LP + HP` sums in-phase to `+0.00 dB` flat
+/// (eliminating the `-49 dB` cancellation notch of same-sign LR2).
+#[derive(Clone, Copy, Debug, Default)]
+struct TptButterworth2 {
+    ic1: f64,
+    ic2: f64,
+}
+
+impl TptButterworth2 {
+    #[inline]
+    fn step(&mut self, x: f64, g: f64) -> (f64, f64) {
+        const K: f64 = std::f64::consts::SQRT_2;
+        let a1 = 1.0 / (1.0 + g * (g + K));
+        let a2 = g * a1;
+        let a3 = g * a2;
+        let v3 = x - self.ic2;
+        let v1 = a1 * self.ic1 + a2 * v3;
+        let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        let hp = x - K * v1 - v2;
+        (v2, hp)
+    }
+}
+
+/// Hybrid 3-Band 3D Room Acoustics uniting `< crossover_hz` 3D volumetric DEC cavity modes,
+/// `300 Hz – 3 kHz` exact bin-integrated Biot–Tolstoy–Medwin (BTM) time-domain edge diffraction,
+/// and `> crossover_hz` Acoustic Radiance Cascades via an in-phase 4th-order Linkwitz–Riley (LR4)
+/// crossover.
 #[derive(Clone, Debug)]
 pub struct HybridRoomAcoustics {
     pub crossover_hz: f64,
     pub cavity_freqs_hz: Vec<f64>,
     pub arc_transfer: AcousticTransfer,
+    pub btm_edges: Vec<kerf_geom::acoustics::BtmEdgeIr>,
     lf_net: AtomicNetwork,
     hf_node: AcousticTransferNode,
     lp_g: f64,
-    xover_lp1: OnePoleTpt,
-    xover_lp2: OnePoleTpt,
-    xover_hp1: OnePoleTpt,
-    xover_hp2: OnePoleTpt,
+    lr4_lp1: TptButterworth2,
+    lr4_lp2: TptButterworth2,
+    lr4_hp1: TptButterworth2,
+    lr4_hp2: TptButterworth2,
     lf_gain: f64,
     hf_gain: f64,
+    btm_gain: f64,
     ear_readout_l: Vec<f64>,
     ear_readout_r: Vec<f64>,
+    btm_ring: Vec<f64>,
+    btm_write: usize,
+    btm_pan: Vec<(usize, f64, f64)>,
 }
 
 impl HybridRoomAcoustics {
-    /// Build a hybrid 3D volumetric + ARC room processor directly from a [`VoxelRoomGrid`],
-    /// emitter position, listener pose/position, and surface acoustic material.
+    /// Build a 3-band hybrid 3D volumetric + BTM edge diffraction + ARC room processor directly
+    /// from a [`VoxelRoomGrid`], emitter position, listener position, and surface material.
     pub fn from_voxel_room(
         grid: &VoxelRoomGrid,
         emitter_pos: [f64; 3],
@@ -596,7 +628,6 @@ impl HybridRoomAcoustics {
         let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
         let cavity = compile_3d_cavity_modes(grid, num_cavity_modes, wall_alpha, xo * 1.45)?;
 
-        // Build 1-node 5-Atom network hosting the 3D volumetric cavity ModalField.
         let mut lf_net = AtomicNetwork::new(2, 1);
         let modal = cavity.to_modal_field(&[(Port::grounded(1), emitter_pos, 4.5)], listener_pos);
         lf_net.add_modal(modal);
@@ -612,13 +643,11 @@ impl HybridRoomAcoustics {
         ));
         lf_net.compile();
 
-        // Stereo binaural ear sampling inside the 3D volumetric cavity (±9 cm along X).
         let ear_l = [listener_pos[0] - 0.09, listener_pos[1], listener_pos[2]];
         let ear_r = [listener_pos[0] + 0.09, listener_pos[1], listener_pos[2]];
         let ear_readout_l = cavity.port_vector_at(ear_l, 1.0);
         let ear_readout_r = cavity.port_vector_at(ear_r, 1.0);
 
-        // Build exact matching BVH + Acoustic Radiance Cascades for the > crossover_hz band!
         let wall_mesh = grid.boundary_wall_mesh();
         let bvh = TriangleBvh::build(&wall_mesh.positions, &wall_mesh.triangles);
         let mut scene = AcousticScene::new(&bvh, &wall_mesh.normals);
@@ -637,43 +666,80 @@ impl HybridRoomAcoustics {
         let sr = f64::from(RATE);
         let lp_g = OnePoleTpt::lp_coeff(xo, sr);
 
+        // Track 5B: Extract convex diffracting wedges & compile 128-tap bin-integrated BTM FIRs.
+        let diff_edges = kerf_geom::acoustics::extract_diffracting_edges(
+            &wall_mesh.positions,
+            &wall_mesh.triangles,
+            &wall_mesh.normals,
+        );
+        let btm_edges = kerf_geom::acoustics::solve_btm_diffraction(
+            &diff_edges,
+            emitter_pos,
+            listener_pos,
+            sr,
+            kerf_geom::acoustics::DEFAULT_BTM_TAPS,
+            Some(&bvh),
+        );
+        let mut max_delay_samp = 256usize;
+        let mut btm_pan = Vec::with_capacity(btm_edges.len());
+        for ir in &btm_edges {
+            let d_samp = (ir.arrival_delay_sec * sr).round().max(0.0) as usize;
+            max_delay_samp = max_delay_samp.max(d_samp + ir.taps.len() + 4);
+            let dx = ir.apex_point[0] - listener_pos[0];
+            let dy = ir.apex_point[1] - listener_pos[1];
+            let dz = ir.apex_point[2] - listener_pos[2];
+            let r = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-6);
+            let pan = (dx / r).clamp(-1.0, 1.0);
+            let ang = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
+            btm_pan.push((d_samp, ang.cos(), ang.sin()));
+        }
+        let ring_cap = max_delay_samp.next_power_of_two().max(512);
+
         Ok(Self {
             crossover_hz: xo,
             cavity_freqs_hz: cavity.freqs_hz,
             arc_transfer,
+            btm_edges,
             lf_net,
             hf_node,
             lp_g,
-            xover_lp1: OnePoleTpt::default(),
-            xover_lp2: OnePoleTpt::default(),
-            xover_hp1: OnePoleTpt::default(),
-            xover_hp2: OnePoleTpt::default(),
+            lr4_lp1: TptButterworth2::default(),
+            lr4_lp2: TptButterworth2::default(),
+            lr4_hp1: TptButterworth2::default(),
+            lr4_hp2: TptButterworth2::default(),
             lf_gain: 0.45,
             hf_gain: 1.0,
+            btm_gain: 4.0 * PI, // normalize free-space 1/(4*pi*R) taps to match ARC 1/R scale
             ear_readout_l,
             ear_readout_r,
+            btm_ring: vec![0.0; ring_cap],
+            btm_write: 0,
+            btm_pan,
         })
     }
 
-    /// Process one 48 kHz dry mono sample through the unified `< crossover_hz` 3D volumetric
-    /// modal cavity and `> crossover_hz` Acoustic Radiance Cascade renderer.
+    /// Evaluate the exact LR4 crossover split `(low, high)` for diagnostics and sample processing.
+    #[inline]
+    pub fn split_lr4(&mut self, x: f64) -> (f64, f64) {
+        let (lp1, _) = self.lr4_lp1.step(x, self.lp_g);
+        let (low, _) = self.lr4_lp2.step(lp1, self.lp_g);
+        let (_, hp1) = self.lr4_hp1.step(x, self.lp_g);
+        let (_, high) = self.lr4_hp2.step(hp1, self.lp_g);
+        (low, high)
+    }
+
+    /// Process one 48 kHz dry mono sample through the unified 3-band renderer:
+    /// `< crossover_hz` 3D volumetric DEC + BTM edge diffraction + ARC reflections/reverb.
     #[inline]
     pub fn process_sample(&mut self, dry_mono: f64) -> [f32; 2] {
         let dt = 1.0 / f64::from(RATE);
-        // 2nd-order Linkwitz-Riley power-complementary split using OnePoleTpt.
-        let low = self
-            .xover_lp2
-            .process_lp_g(self.xover_lp1.process_lp_g(dry_mono, self.lp_g), self.lp_g);
-        let high = self
-            .xover_hp2
-            .process_hp_g(self.xover_hp1.process_hp_g(dry_mono, self.lp_g), self.lp_g);
+        let (low, high) = self.split_lr4(dry_mono);
 
         if let PortLawKind::FlowSource { value } = &mut self.lf_net.port_laws[0].kind {
             *value = low;
         }
         self.lf_net.step_sub(dt);
 
-        // Read stereo 3D cavity modal pressure at left/right ear coordinates.
         let modal = &self.lf_net.modals[0];
         let mut lf_l = 0.0;
         let mut lf_r = 0.0;
@@ -682,10 +748,28 @@ impl HybridRoomAcoustics {
             lf_r += self.ear_readout_r[k] * v;
         }
 
+        // Track 5B: Convolve > crossover_hz signal through exact delayed BTM diffraction edge FIRs.
+        let mask = self.btm_ring.len() - 1;
+        self.btm_ring[self.btm_write] = high;
+        let mut btm_l = 0.0;
+        let mut btm_r = 0.0;
+        for (ei, ir) in self.btm_edges.iter().enumerate() {
+            let (d_samp, gl, gr) = self.btm_pan[ei];
+            let mut acc = 0.0;
+            for (ti, &tap) in ir.taps.iter().enumerate() {
+                let idx = self.btm_write.wrapping_sub(d_samp + ti) & mask;
+                acc += tap * self.btm_ring[idx];
+            }
+            let scaled = acc * self.btm_gain;
+            btm_l += scaled * gl;
+            btm_r += scaled * gr;
+        }
+        self.btm_write = (self.btm_write + 1) & mask;
+
         let [hf_l, hf_r] = self.hf_node.process_sample(high as f32);
         [
-            (lf_l * self.lf_gain + f64::from(hf_l) * self.hf_gain) as f32,
-            (lf_r * self.lf_gain + f64::from(hf_r) * self.hf_gain) as f32,
+            (lf_l * self.lf_gain + btm_l + f64::from(hf_l) * self.hf_gain) as f32,
+            (lf_r * self.lf_gain + btm_r + f64::from(hf_r) * self.hf_gain) as f32,
         ]
     }
 }

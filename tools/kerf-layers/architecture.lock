@@ -973,6 +973,8 @@ module crates/agent/kerf-tools/src/stands.rs
 module crates/agent/kerf-tools/src/three_d.rs pub
 module crates/agent/kerf-tools/src/worker.rs pub lines=3152
 module crates/compute/kerf-audio/src/atlas.rs pub
+module crates/compute/kerf-audio/src/atomic/adaa.rs
+module crates/compute/kerf-audio/src/atomic/adjoint.rs
 module crates/compute/kerf-audio/src/atomic/atoms.rs
 module crates/compute/kerf-audio/src/atomic/compiler.rs
 module crates/compute/kerf-audio/src/atomic/dec.rs
@@ -980,10 +982,12 @@ module crates/compute/kerf-audio/src/atomic/mod.rs pub
 module crates/compute/kerf-audio/src/atomic/modal.rs
 module crates/compute/kerf-audio/src/atomic/perform.rs
 module crates/compute/kerf-audio/src/atomic/radiation.rs
+module crates/compute/kerf-audio/src/atomic/radiation_spr.rs
 module crates/compute/kerf-audio/src/atomic/recipes.rs
 module crates/compute/kerf-audio/src/atomic/runtime.rs
 module crates/compute/kerf-audio/src/atomic/solver.rs
 module crates/compute/kerf-audio/src/atomic/spec.rs
+module crates/compute/kerf-audio/src/atomic/vocal.rs
 module crates/compute/kerf-audio/src/atomic/volume3d.rs
 module crates/compute/kerf-audio/src/curve.rs
 module crates/compute/kerf-audio/src/daw.rs pub lines=906
@@ -1193,6 +1197,7 @@ module crates/core/kerf-generate-api/src/posterior/catalog.rs
 module crates/core/kerf-generate-api/src/session.rs pub
 module crates/core/kerf-geom/src/acoustics.rs pub lines=977
 module crates/core/kerf-geom/src/acoustics/cascade.rs
+module crates/core/kerf-geom/src/acoustics/diffraction.rs
 module crates/core/kerf-geom/src/bvh.rs pub
 module crates/core/kerf-geom/src/bvh/tree.rs
 module crates/core/kerf-geom/src/dec.rs pub lines=944

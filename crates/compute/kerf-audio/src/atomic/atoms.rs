@@ -230,13 +230,26 @@ impl WaveLine {
         let mut d_r = self.delay_samples[n - 1];
         if self.burgers > 0.0 {
             let peek = Self::read_frac(&self.fwd[n - 1], self.write_idx[n - 1], d_r);
-            d_r = (d_r - self.burgers * peek.clamp(-2.5, 2.5))
+            let p_scale = if n > 1 {
+                1.0 / self.areas[n - 1].sqrt()
+            } else {
+                1.0
+            };
+            d_r = (d_r - self.burgers * (peek * p_scale).clamp(-2.5, 2.5))
                 .clamp(1.0, (self.fwd[n - 1].len() - 3) as f64);
         }
         let raw_r = Self::read_frac(&self.fwd[n - 1], self.write_idx[n - 1], d_r);
+        let (p_l, p_r) = if n > 1 {
+            (
+                raw_l / self.areas[0].sqrt(),
+                raw_r / self.areas[n - 1].sqrt(),
+            )
+        } else {
+            (raw_l, raw_r)
+        };
 
-        self.lp_state_l = (1.0 - self.lp_alpha) * raw_l + self.lp_alpha * self.lp_state_l;
-        self.lp_state_r = (1.0 - self.lp_alpha) * raw_r + self.lp_alpha * self.lp_state_r;
+        self.lp_state_l = (1.0 - self.lp_alpha) * p_l + self.lp_alpha * self.lp_state_l;
+        self.lp_state_r = (1.0 - self.lp_alpha) * p_r + self.lp_alpha * self.lp_state_r;
         self.b_left_out = self.loss_gain * self.lp_state_l;
         self.b_right_out = self.loss_gain * self.lp_state_r;
     }
@@ -264,13 +277,15 @@ impl WaveLine {
         debug_assert!(n <= 64);
         let mut next_fwd = [0.0f64; 64];
         let mut next_bwd = [0.0f64; 64];
-        next_fwd[0] = a_left;
-        next_bwd[n - 1] = a_right;
+        // Power-normalized boundary waves: f_tilde = sqrt(S) * f_pressure -> strictly passive under time-varying S_i!
+        next_fwd[0] = a_left * self.areas[0].sqrt();
+        next_bwd[n - 1] = a_right * self.areas[n - 1].sqrt();
 
         for i in 0..(n - 1) {
             let mut df = self.delay_samples[i];
             if self.burgers > 0.0 {
-                let p_est = Self::read_frac(&self.fwd[i], self.write_idx[i], df);
+                let p_est =
+                    Self::read_frac(&self.fwd[i], self.write_idx[i], df) / self.areas[i].sqrt();
                 df = (df - (self.burgers / n as f64) * p_est.clamp(-2.5, 2.5))
                     .clamp(1.0, (self.fwd[i].len() - 3) as f64);
             }
@@ -283,10 +298,10 @@ impl WaveLine {
             let s_i = self.areas[i];
             let s_next = self.areas[i + 1];
             let k = (s_i - s_next) / (s_i + s_next);
-            let p_junc = (1.0 + k) * f_in + (1.0 - k) * b_in;
+            let c = (1.0 - k * k).max(0.0).sqrt();
             let seg_damp = 0.9996;
-            next_fwd[i + 1] = seg_damp * (p_junc - b_in);
-            next_bwd[i] = seg_damp * (p_junc - f_in);
+            next_fwd[i + 1] = seg_damp * (c * f_in - k * b_in);
+            next_bwd[i] = seg_damp * (k * f_in + c * b_in);
         }
 
         for i in 0..n {
@@ -415,6 +430,9 @@ pub struct PortLaw {
     pub port: Port,
     pub kind: PortLawKind,
     pub rng: Rng,
+    /// Enable Track 7A Passive Implicit ADAA1 (symmetric) / Ramp-Conductance ADAA (asymmetric).
+    pub adaa: bool,
+    e_prev: f64,
     noise_sample: f64,
     turb_lp: f64,
 }
@@ -425,9 +443,17 @@ impl PortLaw {
             port,
             kind,
             rng: Rng::new(seed),
+            adaa: false,
+            e_prev: 0.0,
             noise_sample: 0.0,
             turb_lp: 0.0,
         }
+    }
+
+    /// Enable or disable midpoint-centered passive antiderivative antialiasing on this port law.
+    pub fn with_adaa(mut self, enabled: bool) -> Self {
+        self.adaa = enabled;
+        self
     }
 
     #[inline]
@@ -475,10 +501,36 @@ impl PortLaw {
                 bias,
                 asym,
             } => {
+                let a = asym.clamp(-0.35, 0.35);
+                if self.adaa {
+                    if a.abs() < 1e-12 {
+                        return crate::atomic::adaa::eval_tanh_adaa1_sym(
+                            e,
+                            self.e_prev,
+                            i_sat,
+                            v_t,
+                            bias,
+                        );
+                    }
+                    return crate::atomic::adaa::eval_ramp_conductance_adaa(
+                        e,
+                        self.e_prev,
+                        |u_e| {
+                            let u = ((u_e - bias) / v_t).clamp(-20.0, 20.0);
+                            let t = u.tanh();
+                            let sech2 = (1.0 - t * t).max(1e-12);
+                            let denom = (1.0 - a * t).max(0.2);
+                            let scale = 1.0 - a * a;
+                            (
+                                i_sat * scale * (t / denom),
+                                (i_sat / v_t) * scale * sech2 / (denom * denom),
+                            )
+                        },
+                    );
+                }
                 let u = ((e - bias) / v_t).clamp(-20.0, 20.0);
                 let t = u.tanh();
                 let sech2 = (1.0 - t * t).max(1e-12);
-                let a = asym.clamp(-0.35, 0.35);
                 if a.abs() < 1e-12 {
                     (i_sat * t, (i_sat / v_t) * sech2)
                 } else {
@@ -652,30 +704,36 @@ impl PortLaw {
                 v_grid_knee,
                 g_grid,
             } => {
-                let vs = v_sat.max(0.05);
-                let gp = g_plate.max(1e-6);
-                let a = asym.clamp(-0.45, 0.45);
-                let u = (e / vs).clamp(-20.0, 20.0);
-                let t = u.tanh();
-                let sech2 = (1.0 - t * t).max(1e-12);
-                let denom = (1.0 - a * t).max(0.2);
-                let scale = 1.0 - a * a;
-                let f_plate = gp * vs * scale * (t / denom);
-                let df_plate = gp * scale * sech2 / (denom * denom);
-                // Smooth softplus grid-current conduction above `v_grid_knee` (f_grid(0) subtracted).
-                let gg = g_grid.max(0.0);
-                if gg <= 1e-12 {
-                    (f_plate, df_plate)
+                let eval_triode = |ev: f64| -> (f64, f64) {
+                    let vs = v_sat.max(0.05);
+                    let gp = g_plate.max(1e-6);
+                    let a = asym.clamp(-0.45, 0.45);
+                    let u = (ev / vs).clamp(-20.0, 20.0);
+                    let t = u.tanh();
+                    let sech2 = (1.0 - t * t).max(1e-12);
+                    let denom = (1.0 - a * t).max(0.2);
+                    let scale = 1.0 - a * a;
+                    let f_plate = gp * vs * scale * (t / denom);
+                    let df_plate = gp * scale * sech2 / (denom * denom);
+                    let gg = g_grid.max(0.0);
+                    if gg <= 1e-12 {
+                        (f_plate, df_plate)
+                    } else {
+                        let s_w = 0.25 * vs;
+                        let z = ((ev - v_grid_knee) / s_w).clamp(-30.0, 30.0);
+                        let z0 = (-v_grid_knee / s_w).clamp(-30.0, 30.0);
+                        let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
+                        let sp0 = if z0 > 20.0 { z0 } else { z0.exp().ln_1p() };
+                        let sig = 1.0 / (1.0 + (-z).exp());
+                        let f_grid = gg * s_w * (sp - sp0);
+                        let df_grid = gg * sig;
+                        (f_plate + f_grid, df_plate + df_grid)
+                    }
+                };
+                if self.adaa {
+                    crate::atomic::adaa::eval_ramp_conductance_adaa(e, self.e_prev, eval_triode)
                 } else {
-                    let s_w = 0.25 * vs;
-                    let z = ((e - v_grid_knee) / s_w).clamp(-30.0, 30.0);
-                    let z0 = (-v_grid_knee / s_w).clamp(-30.0, 30.0);
-                    let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
-                    let sp0 = if z0 > 20.0 { z0 } else { z0.exp().ln_1p() };
-                    let sig = 1.0 / (1.0 + (-z).exp());
-                    let f_grid = gg * s_w * (sp - sp0);
-                    let df_grid = gg * sig;
-                    (f_plate + f_grid, df_plate + df_grid)
+                    eval_triode(e)
                 }
             }
             PortLawKind::OptoCell {
@@ -703,21 +761,13 @@ impl PortLaw {
     /// Taylor expansion near `x = 0` (`|x| < 1e-3`).
     #[inline]
     fn langevin(x: f64) -> (f64, f64) {
-        let ax = x.abs();
-        if ax < 1e-3 {
-            let x2 = x * x;
-            (x * (1.0 / 3.0 - x2 / 45.0), 1.0 / 3.0 - x2 / 15.0)
-        } else {
-            let t = x.tanh();
-            let coth = 1.0 / t;
-            let inv_x = 1.0 / x;
-            let l = coth - inv_x;
-            let dl = inv_x * inv_x - (coth * coth - 1.0);
-            (l, dl.max(0.0))
-        }
+        crate::atomic::adaa::langevin_and_deriv(x)
     }
 
     pub fn commit(&mut self, e_bar: f64, dt: f64) {
+        if self.adaa {
+            self.e_prev = 2.0 * e_bar - self.e_prev;
+        }
         match &mut self.kind {
             PortLawKind::UnilateralContact {
                 disp,

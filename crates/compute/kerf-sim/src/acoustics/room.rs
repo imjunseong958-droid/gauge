@@ -1,0 +1,751 @@
+//! Unified 3-Band Hybrid Room Acoustics Engine (`kerf-sim::acoustics::room`):
+//!
+//! Unites all three acoustic propagation regimes into ONE canonical solver:
+//! 1. **Band 1 (`< crossover_hz`, ~280 Hz)**: 3D Volumetric DEC / Neumann Helmholtz Cavity Modes
+//!    (`CellComplex::from_voxel_mask_3d` -> exact sparse Laplacian $L_{3\text{D}}$ -> Lanczos
+//!    eigenmodes -> Atom-3 [`ModalField`]).
+//! 2. **Band 2 (`crossover_hz .. ~3 kHz`)**: BVH/ARC specular & cascade early reflections +
+//!    exact bin-integrated Biot–Tolstoy–Medwin (BTM) time-domain edge diffraction.
+//! 3. **Band 3 (Late Multi-Room Diffuse Field)**: 3D Coupled Multi-Room Acoustic Energy Diffusion
+//!    / Real Laplace double-slope decay ([`crate::accel::solve_scene_transfer`], accelerated by
+//!    GEODE 0006 `physics_accelerator()`) feeding ONE canonical [`super::fdn::PassiveOrthogonalFdn`]
+//!    inside [`AcousticTransferNode`] (zero duplicate BTM FIR loops!).
+
+use std::f64::consts::PI;
+
+use kerf_geom::acoustics::{
+    AcousticEmitter, AcousticListener, AcousticMaterial, AcousticScene, AcousticTransfer,
+    BtmEdgeIr, SPEED_OF_SOUND_MPS,
+};
+use kerf_geom::bvh::TriangleBvh;
+use kerf_geom::dec::{CellComplex, CsrMatrix};
+use kerf_geom::lie::Se3;
+use kerf_geom::linalg::symmetric_eigen;
+use serde::{Deserialize, Serialize};
+
+use super::atoms::{Port, PortLaw, PortLawKind};
+use super::compiler::AtomicNetwork;
+use super::dsp::{OnePoleTpt, Rng, TptButterworth2};
+use super::modal::ModalField;
+use super::spatial_transfer::{AcousticTransferNode, SpatialTransferConfig};
+use super::AUDIO_RATE;
+
+/// 3D voxel interior air mask defining an arbitrary volumetric acoustic room cavity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VoxelRoomGrid {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    /// Uniform voxel cell edge length $h$ (meters).
+    pub cell_size_m: f64,
+    /// World-space minimum corner `(x0, y0, z0)` (meters).
+    pub origin_m: [f64; 3],
+    /// Row-major `air[(z * ny + y) * nx + x]`: `true` = interior air voxel, `false` = rigid wall.
+    pub air: Vec<bool>,
+}
+
+impl VoxelRoomGrid {
+    pub fn shoebox(nx: usize, ny: usize, nz: usize, cell_size_m: f64) -> Self {
+        let (nx, ny, nz) = (nx.max(2), ny.max(2), nz.max(2));
+        Self {
+            nx,
+            ny,
+            nz,
+            cell_size_m: cell_size_m.max(1e-3),
+            origin_m: [0.0, 0.0, 0.0],
+            air: vec![true; nx * ny * nz],
+        }
+    }
+
+    pub fn l_shaped(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        cut_x: usize,
+        cut_y: usize,
+        cell_size_m: f64,
+    ) -> Self {
+        let mut grid = Self::shoebox(nx, ny, nz, cell_size_m);
+        for z in 0..grid.nz {
+            for y in cut_y..grid.ny {
+                for x in cut_x..grid.nx {
+                    grid.air[(z * grid.ny + y) * grid.nx + x] = false;
+                }
+            }
+        }
+        grid
+    }
+
+    #[inline]
+    pub fn is_air(&self, x: isize, y: isize, z: isize) -> bool {
+        if x < 0 || y < 0 || z < 0 {
+            return false;
+        }
+        let (ux, uy, uz) = (x as usize, y as usize, z as usize);
+        if ux >= self.nx || uy >= self.ny || uz >= self.nz {
+            return false;
+        }
+        self.air[(uz * self.ny + uy) * self.nx + ux]
+    }
+
+    pub fn extents_m(&self) -> [f64; 3] {
+        [
+            self.nx as f64 * self.cell_size_m,
+            self.ny as f64 * self.cell_size_m,
+            self.nz as f64 * self.cell_size_m,
+        ]
+    }
+
+    pub fn boundary_wall_mesh(&self) -> VoxelWallMesh {
+        let h = self.cell_size_m;
+        let [ox, oy, oz] = self.origin_m;
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        let mut normals = Vec::new();
+        let mut push_quad = |q: [[f64; 3]; 4], n: [f64; 3]| {
+            let base = positions.len() as u32;
+            positions.extend_from_slice(&q);
+            triangles.push([base, base + 1, base + 2]);
+            triangles.push([base, base + 2, base + 3]);
+            normals.push(n);
+            normals.push(n);
+        };
+        for z in 0..self.nz {
+            for y in 0..self.ny {
+                for x in 0..self.nx {
+                    let (ix, iy, iz) = (x as isize, y as isize, z as isize);
+                    if !self.is_air(ix, iy, iz) {
+                        continue;
+                    }
+                    let (x0, x1) = (ox + x as f64 * h, ox + (x + 1) as f64 * h);
+                    let (y0, y1) = (oy + y as f64 * h, oy + (y + 1) as f64 * h);
+                    let (z0, z1) = (oz + z as f64 * h, oz + (z + 1) as f64 * h);
+                    let faces = [
+                        (
+                            (-1isize, 0isize, 0isize),
+                            [[x0, y0, z0], [x0, y1, z0], [x0, y1, z1], [x0, y0, z1]],
+                            [1.0, 0.0, 0.0],
+                        ),
+                        (
+                            (1, 0, 0),
+                            [[x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0]],
+                            [-1.0, 0.0, 0.0],
+                        ),
+                        (
+                            (0, -1, 0),
+                            [[x0, y0, z0], [x0, y0, z1], [x1, y0, z1], [x1, y0, z0]],
+                            [0.0, 1.0, 0.0],
+                        ),
+                        (
+                            (0, 1, 0),
+                            [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]],
+                            [0.0, -1.0, 0.0],
+                        ),
+                        (
+                            (0, 0, -1),
+                            [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]],
+                            [0.0, 0.0, 1.0],
+                        ),
+                        (
+                            (0, 0, 1),
+                            [[x0, y0, z1], [x0, y1, z1], [x1, y1, z1], [x1, y0, z1]],
+                            [0.0, 0.0, -1.0],
+                        ),
+                    ];
+                    for ((dx, dy, dz), q, n) in faces {
+                        if !self.is_air(ix + dx, iy + dy, iz + dz) {
+                            push_quad(q, n);
+                        }
+                    }
+                }
+            }
+        }
+        VoxelWallMesh {
+            positions,
+            triangles,
+            normals,
+        }
+    }
+}
+
+/// Watertight boundary triangle mesh extracted from a [`VoxelRoomGrid`].
+#[derive(Clone, Debug)]
+pub struct VoxelWallMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub normals: Vec<[f64; 3]>,
+}
+
+/// Compiled 3D volumetric Helmholtz / DEC room cavity eigenmodes ready for [`ModalField`].
+#[derive(Clone, Debug)]
+pub struct CavityModalData {
+    pub omega: Vec<f64>,
+    pub freqs_hz: Vec<f64>,
+    pub sigma: Vec<f64>,
+    pub mode_shapes: Vec<Vec<f64>>,
+    cell_index: Vec<usize>,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    cell_size_m: f64,
+    origin_m: [f64; 3],
+}
+
+impl CavityModalData {
+    pub fn sample_mode(&self, mode_idx: usize, pos_m: [f64; 3]) -> f64 {
+        let shape = &self.mode_shapes[mode_idx];
+        let h = self.cell_size_m;
+        let gx = ((pos_m[0] - self.origin_m[0]) / h - 0.5).clamp(0.0, (self.nx - 1) as f64);
+        let gy = ((pos_m[1] - self.origin_m[1]) / h - 0.5).clamp(0.0, (self.ny - 1) as f64);
+        let gz = ((pos_m[2] - self.origin_m[2]) / h - 0.5).clamp(0.0, (self.nz - 1) as f64);
+        let (x0, y0, z0) = (
+            (gx.floor() as usize).min(self.nx - 1),
+            (gy.floor() as usize).min(self.ny - 1),
+            (gz.floor() as usize).min(self.nz - 1),
+        );
+        let (x1, y1, z1) = (
+            (x0 + 1).min(self.nx - 1),
+            (y0 + 1).min(self.ny - 1),
+            (z0 + 1).min(self.nz - 1),
+        );
+        let (fx, fy, fz) = (gx - x0 as f64, gy - y0 as f64, gz - z0 as f64);
+
+        let (mut acc, mut w_sum) = (0.0, 0.0);
+        for (ix, wx) in [(x0, 1.0 - fx), (x1, fx)] {
+            for (iy, wy) in [(y0, 1.0 - fy), (y1, fy)] {
+                for (iz, wz) in [(z0, 1.0 - fz), (z1, fz)] {
+                    let cid = self.cell_index[(iz * self.ny + iy) * self.nx + ix];
+                    if cid != usize::MAX {
+                        let w = wx * wy * wz;
+                        acc += w * shape[cid];
+                        w_sum += w;
+                    }
+                }
+            }
+        }
+        if w_sum > 1e-12 {
+            acc / w_sum
+        } else {
+            0.0
+        }
+    }
+
+    pub fn port_vector_at(&self, pos_m: [f64; 3], gain: f64) -> Vec<f64> {
+        (0..self.omega.len())
+            .map(|k| gain * self.sample_mode(k, pos_m))
+            .collect()
+    }
+
+    pub fn to_modal_field(
+        &self,
+        ports: &[(Port, [f64; 3], f64)],
+        listener_pos_m: [f64; 3],
+    ) -> ModalField {
+        let port_vecs: Vec<(Port, Vec<f64>)> = ports
+            .iter()
+            .map(|&(p, pos, g)| (p, self.port_vector_at(pos, g)))
+            .collect();
+        let readout = self.port_vector_at(listener_pos_m, 1.0);
+        ModalField::new(
+            self.omega.clone(),
+            self.sigma.clone(),
+            Vec::new(),
+            port_vecs,
+            readout,
+        )
+    }
+}
+
+struct SparseNeumann3d {
+    laplacian: CsrMatrix,
+    wall_faces: Vec<u8>,
+}
+
+fn lanczos_lowest_modes(op: &SparseNeumann3d, num_modes: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let n = op.laplacian.n_rows;
+    let max_m = (num_modes * 8 + 48).min(n.saturating_sub(1)).max(1);
+    let mut rng = Rng::new(0x3DCA_7170_2026_0001);
+    let mut v0 = vec![0.0f64; n];
+    let mut mean = 0.0;
+    for val in &mut v0 {
+        *val = rng.normal();
+        mean += *val;
+    }
+    mean /= n as f64;
+    let mut norm2 = 0.0;
+    for val in &mut v0 {
+        *val -= mean;
+        norm2 += *val * *val;
+    }
+    let inv_n0 = 1.0 / norm2.sqrt().max(1e-18);
+    for val in &mut v0 {
+        *val *= inv_n0;
+    }
+
+    let mut q_basis: Vec<Vec<f64>> = Vec::with_capacity(max_m);
+    let mut alpha = Vec::with_capacity(max_m);
+    let mut beta = Vec::with_capacity(max_m);
+    q_basis.push(v0);
+
+    let mut w = vec![0.0f64; n];
+    for j in 0..max_m {
+        let _ = op.laplacian.apply(&q_basis[j], &mut w);
+        let w_mean = w.iter().sum::<f64>() / n as f64;
+        for val in &mut w {
+            *val -= w_mean;
+        }
+        let aj: f64 = q_basis[j].iter().zip(&w).map(|(&a, &b)| a * b).sum();
+        alpha.push(aj);
+
+        for _ in 0..2 {
+            for qk in &q_basis {
+                let dot: f64 = qk.iter().zip(&w).map(|(&a, &b)| a * b).sum();
+                for (wi, &qi) in w.iter_mut().zip(qk) {
+                    *wi -= dot * qi;
+                }
+            }
+            let wm = w.iter().sum::<f64>() / n as f64;
+            for val in &mut w {
+                *val -= wm;
+            }
+        }
+        let bj = w.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if bj < 1e-12 || j + 1 == max_m {
+            break;
+        }
+        beta.push(bj);
+        let inv_b = 1.0 / bj;
+        q_basis.push(w.iter().map(|v| v * inv_b).collect());
+    }
+
+    let m = alpha.len();
+    let mut t_mat = vec![0.0f64; m * m];
+    for j in 0..m {
+        t_mat[j * m + j] = alpha[j];
+        if j < beta.len() {
+            t_mat[j * m + (j + 1)] = beta[j];
+            t_mat[(j + 1) * m + j] = beta[j];
+        }
+    }
+    let (evals, evecs) = symmetric_eigen(&t_mat, m);
+
+    let mut out_lams = Vec::with_capacity(num_modes);
+    let mut out_vecs = Vec::with_capacity(num_modes);
+    for (col, &lam) in evals.iter().enumerate() {
+        if lam <= 1e-9 {
+            continue;
+        }
+        let mut vec = vec![0.0f64; n];
+        for (j, qj) in q_basis.iter().enumerate() {
+            let c = evecs[j * m + col];
+            for i in 0..n {
+                vec[i] += c * qj[i];
+            }
+        }
+        let nrm = vec.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
+        for v in &mut vec {
+            *v /= nrm;
+        }
+        out_lams.push(lam);
+        out_vecs.push(vec);
+        if out_lams.len() >= num_modes {
+            break;
+        }
+    }
+    (out_lams, out_vecs)
+}
+
+/// Compile a 3D [`VoxelRoomGrid`] into volumetric Neumann DEC / Helmholtz eigenmodes.
+pub fn compile_3d_cavity_modes(
+    grid: &VoxelRoomGrid,
+    num_modes: usize,
+    wall_absorption: f64,
+    max_freq_hz: f64,
+) -> Result<CavityModalData, String> {
+    let h = grid.cell_size_m;
+    let (complex, cell_index) =
+        CellComplex::from_voxel_mask_3d(grid.nx, grid.ny, grid.nz, h, &grid.air)
+            .map_err(|e| format!("VoxelRoomGrid CellComplex build failed: {e}"))?;
+    let n = complex.n0;
+    if n < 4 {
+        return Err("VoxelRoomGrid must contain at least 4 interior air voxels".to_owned());
+    }
+
+    let inv_h2 = 1.0 / (h * h);
+    let star1 = vec![inv_h2; complex.n1];
+    let laplacian = complex
+        .assemble_laplacian_0(&star1, None)
+        .map_err(|e| format!("3D DEC Laplacian assembly failed: {e}"))?;
+    let mut deg = vec![0u8; n];
+    for &[u, v] in &complex.edge_nodes {
+        deg[u as usize] = deg[u as usize].saturating_add(1);
+        deg[v as usize] = deg[v as usize].saturating_add(1);
+    }
+    let wall_faces: Vec<u8> = deg.into_iter().map(|d| 6u8.saturating_sub(d)).collect();
+    let op = SparseNeumann3d {
+        laplacian,
+        wall_faces,
+    };
+
+    let want = num_modes.clamp(1, n.saturating_sub(1));
+    let (lams, vecs) = if n <= 96 {
+        let mut dense = vec![0.0f64; n * n];
+        for i in 0..n {
+            for idx in op.laplacian.row_ptr[i]..op.laplacian.row_ptr[i + 1] {
+                dense[i * n + op.laplacian.col_idx[idx]] = op.laplacian.vals[idx];
+            }
+        }
+        let (evals, evecs) = symmetric_eigen(&dense, n);
+        let mut out_l = Vec::with_capacity(want);
+        let mut out_v = Vec::with_capacity(want);
+        for (col, &lam) in evals.iter().enumerate() {
+            if lam <= 1e-9 {
+                continue;
+            }
+            let v: Vec<f64> = (0..n).map(|r| evecs[r * n + col]).collect();
+            out_l.push(lam);
+            out_v.push(v);
+            if out_l.len() >= want {
+                break;
+            }
+        }
+        (out_l, out_v)
+    } else {
+        lanczos_lowest_modes(&op, want)
+    };
+
+    let alpha_w = wall_absorption.clamp(0.005, 0.95);
+    let f_cap = max_freq_hz.max(40.0);
+    let (mut omega, mut freqs_hz, mut sigma, mut mode_shapes) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+
+    for (lam, shape) in lams.into_iter().zip(vecs) {
+        let w = SPEED_OF_SOUND_MPS * lam.max(0.0).sqrt();
+        let f_hz = w / (2.0 * PI);
+        if f_hz > f_cap {
+            continue;
+        }
+        let wall_e: f64 = shape
+            .iter()
+            .enumerate()
+            .map(|(ci, &p)| f64::from(op.wall_faces[ci]) * p * p)
+            .sum();
+        let sig = (SPEED_OF_SOUND_MPS * alpha_w * wall_e / (4.0 * h)).clamp(0.35, 180.0);
+        omega.push(w);
+        freqs_hz.push(f_hz);
+        sigma.push(sig);
+        mode_shapes.push(shape);
+    }
+    if omega.is_empty() {
+        return Err("No 3D cavity modes found below max_freq_hz".to_owned());
+    }
+
+    Ok(CavityModalData {
+        omega,
+        freqs_hz,
+        sigma,
+        mode_shapes,
+        cell_index,
+        nx: grid.nx,
+        ny: grid.ny,
+        nz: grid.nz,
+        cell_size_m: h,
+        origin_m: grid.origin_m,
+    })
+}
+
+/// Canonical 3-Band Hybrid Room Acoustics engine uniting:
+/// - `< crossover_hz`: 3D volumetric DEC cavity modes (`ModalField`),
+/// - `> crossover_hz`: BVH/ARC early reflections + BTM edge diffraction + GEODE-accelerated
+///   coupled multi-room diffusion late decay (`solve_scene_transfer`) executed inside ONE
+///   [`AcousticTransferNode`] backed by [`super::fdn::PassiveOrthogonalFdn`].
+#[derive(Clone, Debug)]
+pub struct HybridRoomAcoustics {
+    pub crossover_hz: f64,
+    pub cavity_freqs_hz: Vec<f64>,
+    pub arc_transfer: AcousticTransfer,
+    pub btm_edges: Vec<BtmEdgeIr>,
+    lf_net: AtomicNetwork,
+    hf_node: AcousticTransferNode,
+    lp_g: f64,
+    lr4_lp1: TptButterworth2,
+    lr4_lp2: TptButterworth2,
+    lr4_hp1: TptButterworth2,
+    lr4_hp2: TptButterworth2,
+    lf_gain: f64,
+    hf_gain: f64,
+    ear_readout_l: Vec<f64>,
+    ear_readout_r: Vec<f64>,
+}
+
+impl HybridRoomAcoustics {
+    pub fn from_voxel_room(
+        grid: &VoxelRoomGrid,
+        emitter_pos: [f64; 3],
+        listener_pos: [f64; 3],
+        material: AcousticMaterial,
+        crossover_hz: f64,
+        num_cavity_modes: usize,
+    ) -> Result<Self, String> {
+        let xo = crossover_hz.clamp(120.0, 600.0);
+        let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
+        let cavity = compile_3d_cavity_modes(grid, num_cavity_modes, wall_alpha, xo * 1.45)?;
+
+        let mut lf_net = AtomicNetwork::new(2, 1);
+        let modal = cavity.to_modal_field(&[(Port::grounded(1), emitter_pos, 4.5)], listener_pos);
+        lf_net.add_modal(modal);
+        lf_net.add_port_law(PortLaw::new(
+            Port::grounded(1),
+            PortLawKind::FlowSource { value: 0.0 },
+            1,
+        ));
+        lf_net.add_port_law(PortLaw::new(
+            Port::grounded(1),
+            PortLawKind::LinearConductance { g: 0.25 },
+            2,
+        ));
+        lf_net.compile();
+
+        let ear_l = [listener_pos[0] - 0.09, listener_pos[1], listener_pos[2]];
+        let ear_r = [listener_pos[0] + 0.09, listener_pos[1], listener_pos[2]];
+        let ear_readout_l = cavity.port_vector_at(ear_l, 1.0);
+        let ear_readout_r = cavity.port_vector_at(ear_r, 1.0);
+
+        let wall_mesh = grid.boundary_wall_mesh();
+        let bvh = TriangleBvh::build(&wall_mesh.positions, &wall_mesh.triangles);
+        let diff_edges = kerf_geom::acoustics::extract_diffracting_edges(
+            &wall_mesh.positions,
+            &wall_mesh.triangles,
+            &wall_mesh.normals,
+        );
+        let mut scene = AcousticScene::new(&bvh, &wall_mesh.normals);
+        scene.default_material = material;
+        if !diff_edges.is_empty() {
+            scene.diffracting_edges = Some(&diff_edges);
+        }
+        let emitter = AcousticEmitter::new("cavity_source", emitter_pos, [0.0; 3]);
+        let listener = AcousticListener::new(Se3::from_translation(listener_pos), [0.0; 3]);
+
+        // Unified solver: ARC + BTM edge diffraction + GEODE-accelerated CoupledRoomModel PDE!
+        let mut arc_transfer = crate::accel::solve_scene_transfer(&scene, &emitter, &listener);
+        let sr = f64::from(AUDIO_RATE);
+        if arc_transfer.diffraction_edges.is_empty() && !diff_edges.is_empty() {
+            arc_transfer.diffraction_edges = kerf_geom::acoustics::solve_btm_diffraction(
+                &diff_edges,
+                emitter_pos,
+                listener_pos,
+                sr,
+                kerf_geom::acoustics::DEFAULT_BTM_TAPS,
+                Some(&bvh),
+            );
+        }
+        let btm_edges = arc_transfer.diffraction_edges.clone();
+        let mut hf_node = AcousticTransferNode::new(SpatialTransferConfig::default());
+        hf_node.set_transfer(&arc_transfer);
+
+        let lp_g = OnePoleTpt::lp_coeff(xo, sr);
+
+        Ok(Self {
+            crossover_hz: xo,
+            cavity_freqs_hz: cavity.freqs_hz,
+            arc_transfer,
+            btm_edges,
+            lf_net,
+            hf_node,
+            lp_g,
+            lr4_lp1: TptButterworth2::default(),
+            lr4_lp2: TptButterworth2::default(),
+            lr4_hp1: TptButterworth2::default(),
+            lr4_hp2: TptButterworth2::default(),
+            lf_gain: 0.45,
+            hf_gain: 1.0,
+            ear_readout_l,
+            ear_readout_r,
+        })
+    }
+
+    #[inline]
+    pub fn split_lr4(&mut self, x: f64) -> (f64, f64) {
+        let (lp1, _) = self.lr4_lp1.step(x, self.lp_g);
+        let (low, _) = self.lr4_lp2.step(lp1, self.lp_g);
+        let (_, hp1) = self.lr4_hp1.step(x, self.lp_g);
+        let (_, high) = self.lr4_hp2.step(hp1, self.lp_g);
+        (low, high)
+    }
+
+    /// Process one 48 kHz dry mono sample through the unified 3-Band Hybrid Room Acoustics engine.
+    #[inline]
+    pub fn process_sample(&mut self, dry_mono: f64) -> [f32; 2] {
+        let dt = 1.0 / f64::from(AUDIO_RATE);
+        let (low, high) = self.split_lr4(dry_mono);
+
+        if let PortLawKind::FlowSource { value } = &mut self.lf_net.port_laws[0].kind {
+            *value = low;
+        }
+        self.lf_net.step_sub(dt);
+
+        let modal = &self.lf_net.modals[0];
+        let (mut lf_l, mut lf_r) = (0.0, 0.0);
+        for (k, &v) in modal.v.iter().enumerate() {
+            lf_l += self.ear_readout_l[k] * v;
+            lf_r += self.ear_readout_r[k] * v;
+        }
+
+        // Single unified high-band stage: direct + ARC early + BTM diffraction + coupled FDN!
+        let [hf_l, hf_r] = self.hf_node.process_sample(high as f32);
+        [
+            (lf_l * self.lf_gain + f64::from(hf_l) * self.hf_gain) as f32,
+            (lf_r * self.lf_gain + f64::from(hf_r) * self.hf_gain) as f32,
+        ]
+    }
+
+    /// Build a 3-Band [`HybridRoomAcoustics`] instance from explicit room box dimensions
+    /// `room_size_m = [sx, sy, sz]` (centered at origin) paired with a pre-solved
+    /// [`AcousticTransfer`] (Band 2 BVH/ARC/BTM + Band 3 GEODE-accelerated `CoupledRoomModel`).
+    pub fn from_box_dimensions(
+        room_size_m: [f64; 3],
+        emitter_pos: [f64; 3],
+        listener_pos: [f64; 3],
+        material: AcousticMaterial,
+        arc_transfer: AcousticTransfer,
+        crossover_hz: f64,
+        num_cavity_modes: usize,
+    ) -> Result<Self, String> {
+        let [sx, sy, sz] = room_size_m;
+        if !(sx.is_finite()
+            && sy.is_finite()
+            && sz.is_finite()
+            && sx > 0.25
+            && sy > 0.25
+            && sz > 0.25
+            && sx.max(sy).max(sz) <= 120.0)
+        {
+            return Err("room_size_m must describe a bounded physical room enclosure".to_owned());
+        }
+        let max_dim = sx.max(sy).max(sz);
+        let cell = (max_dim / 5.0).max(0.15);
+        let nx = (sx / cell).round().clamp(3.0, 6.0) as usize;
+        let ny = (sy / cell).round().clamp(3.0, 6.0) as usize;
+        let nz = (sz / cell).round().clamp(3.0, 6.0) as usize;
+        let mut grid = VoxelRoomGrid::shoebox(nx, ny, nz, max_dim / (nx.max(ny).max(nz) as f64));
+        grid.origin_m = [-0.5 * sx, -0.5 * sy, -0.5 * sz];
+
+        let xo = crossover_hz.clamp(120.0, 600.0);
+        let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
+        let cavity = compile_3d_cavity_modes(&grid, num_cavity_modes, wall_alpha, xo * 1.45)?;
+
+        let mut lf_net = AtomicNetwork::new(2, 1);
+        let modal = cavity.to_modal_field(&[(Port::grounded(1), emitter_pos, 4.5)], listener_pos);
+        lf_net.add_modal(modal);
+        lf_net.add_port_law(PortLaw::new(
+            Port::grounded(1),
+            PortLawKind::FlowSource { value: 0.0 },
+            1,
+        ));
+        lf_net.add_port_law(PortLaw::new(
+            Port::grounded(1),
+            PortLawKind::LinearConductance { g: 0.25 },
+            2,
+        ));
+        lf_net.compile();
+
+        let ear_l = [listener_pos[0] - 0.09, listener_pos[1], listener_pos[2]];
+        let ear_r = [listener_pos[0] + 0.09, listener_pos[1], listener_pos[2]];
+        let ear_readout_l = cavity.port_vector_at(ear_l, 1.0);
+        let ear_readout_r = cavity.port_vector_at(ear_r, 1.0);
+
+        let btm_edges = arc_transfer.diffraction_edges.clone();
+        let mut hf_node = AcousticTransferNode::new(SpatialTransferConfig::default());
+        hf_node.set_transfer(&arc_transfer);
+        let lp_g = OnePoleTpt::lp_coeff(xo, f64::from(AUDIO_RATE));
+
+        Ok(Self {
+            crossover_hz: xo,
+            cavity_freqs_hz: cavity.freqs_hz,
+            arc_transfer,
+            btm_edges,
+            lf_net,
+            hf_node,
+            lp_g,
+            lr4_lp1: TptButterworth2::default(),
+            lr4_lp2: TptButterworth2::default(),
+            lr4_hp1: TptButterworth2::default(),
+            lr4_hp2: TptButterworth2::default(),
+            lf_gain: 0.32,
+            hf_gain: 1.0,
+            ear_readout_l,
+            ear_readout_r,
+        })
+    }
+
+    /// Build a 3-Band [`HybridRoomAcoustics`] instance directly from an enclosed [`AcousticScene`]
+    /// BVH (extracting room cavity bounds from `scene.bvh.bounds()`, compiling Band 1 DEC cavity
+    /// modes, and solving Band 2 BVH/ARC/BTM + Band 3 GEODE-accelerated `CoupledRoomModel`).
+    pub fn from_scene_enclosure(
+        scene: &AcousticScene<'_>,
+        emitter: &AcousticEmitter,
+        listener: &AcousticListener,
+        crossover_hz: f64,
+        num_cavity_modes: usize,
+    ) -> Result<Self, String> {
+        let Some((bmin, bmax)) = scene.bvh.bounds() else {
+            return Err("scene has no enclosure BVH geometry".to_owned());
+        };
+        let ext = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+        if !(ext[0] > 0.25
+            && ext[1] > 0.25
+            && ext[2] > 0.25
+            && ext[0].max(ext[1]).max(ext[2]) <= 120.0)
+        {
+            return Err("scene BVH does not form a bounded 3D room cavity".to_owned());
+        }
+        let arc_transfer = crate::accel::solve_scene_transfer(scene, emitter, listener);
+        let center = [
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        ];
+        let rel_em = [
+            emitter.position[0] - center[0],
+            emitter.position[1] - center[1],
+            emitter.position[2] - center[2],
+        ];
+        let rel_li = [
+            listener.pose.trans[0] - center[0],
+            listener.pose.trans[1] - center[1],
+            listener.pose.trans[2] - center[2],
+        ];
+        Self::from_box_dimensions(
+            ext,
+            rel_em,
+            rel_li,
+            scene.default_material,
+            arc_transfer,
+            crossover_hz,
+            num_cavity_modes,
+        )
+    }
+
+    /// Process a dry mono slice through all 3 acoustic bands into interleaved stereo PCM.
+    pub fn process_mono(&mut self, mono: &[f32], out_stereo: &mut [f32]) {
+        let frames = mono.len().min(out_stereo.len() / 2);
+        for i in 0..frames {
+            let [l, r] = self.process_sample(f64::from(mono[i]));
+            out_stereo[2 * i] = l;
+            out_stereo[2 * i + 1] = r;
+        }
+    }
+
+    /// Spatialize an interleaved stereo dry buffer through all 3 acoustic bands.
+    pub fn process_stereo_mix(&mut self, dry_stereo: &[f32]) -> Vec<f32> {
+        let frames = dry_stereo.len() / 2;
+        let mut out = vec![0.0f32; frames * 2];
+        for i in 0..frames {
+            let mono = 0.5 * (f64::from(dry_stereo[2 * i]) + f64::from(dry_stereo[2 * i + 1]));
+            let [l, r] = self.process_sample(mono);
+            out[2 * i] = l;
+            out[2 * i + 1] = r;
+        }
+        out
+    }
+}

@@ -825,7 +825,7 @@ impl LazySynthReader {
             }
             LazySynthKind::Foley(spec) => {
                 let mut pcm = if let Some(provider) = spec.acoustic_provider.as_deref() {
-                    crate::foley::synthesize_foley_with_provider(
+                    crate::spatial::synthesize_foley_with_provider(
                         &spec.events,
                         spec.duration_sec,
                         spec.listener,

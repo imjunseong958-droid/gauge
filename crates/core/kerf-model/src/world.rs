@@ -7,11 +7,21 @@
 //! nothing while it does not show, the lights written for a world that had none, and the
 //! world's exact rate and length where the sequence's clock rounds them. Nothing of it renders.
 //!
-//! A world's places are in frame heights, `x` right, `y` down and `z` away from the viewer,
-//! the same each way. A document's clips write `x` in frame widths: that is a way of writing,
-//! and [`place_in_world`] and [`place_in_document`] are the one conversion between the two.
+//! A world's canonical Layer-1 spatial frame is Right-Handed Y-up in SI meters ($SE(3)$,
+//! [`SpatialFrame::MetricYUp`]) together with optional multirate `Flicks` clock strata
+//! ([`MultirateClockStrata`]) and declarative Exterior-GENERIC [`PhysicsSystem`]. Legacy `kerf 1`
+//! documents without `frame=metric_y_up` keep [`SpatialFrame::LegacyFrameHeightsYDown`] (`x`
+//! right, `y` down, `z` away in frame heights), with [`place_in_world`] and [`place_in_document`]
+//! converting clip-width `x` into frame heights at the legacy boundary.
 //! A camera key's numbers are a lens's own (`x y z pan tilt roll fov`), as a camera clip says
 //! them, not a place.
+
+pub mod physics;
+
+pub use physics::{
+    ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, MpmMaterialDecl,
+    MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind, SpatialFrame,
+};
 
 use crate::clock::ClockMorphism;
 use crate::id::Id;
@@ -139,9 +149,19 @@ impl Clip {
 /// or any id that starts with it. A document that writes no role for such a clip means a shell.
 pub const LEGACY_SHELL_PREFIX: &str = "bg_shell";
 
-/// What a world keeps that its clips do not say.
+/// What a world keeps that its clips do not say, plus canonical Layer-1 spatial frame,
+/// multirate `Flicks` clock strata, and declarative [`PhysicsSystem`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct World {
+    /// Coordinate basis and length unit of this world (defaults to legacy Y-down frame heights
+    /// when omitted from `kerf 1` documents; new 4D worlds use [`SpatialFrame::MetricYUp`]).
+    pub frame: SpatialFrame,
+    /// Optional multirate `Flicks` clock strata unifying optical, macro mechanics, acoustic, and
+    /// micro chip/EM scheduling on exact integer flick divisors.
+    pub clock_strata: Option<Box<MultirateClockStrata>>,
+    /// Optional declarative Exterior-GENERIC multi-physics system (domains, Dirac ports, sensors,
+    /// emitters) shared across `CompiledWorldsheet` and `SimEnv`.
+    pub physics: Option<Box<PhysicsSystem>>,
     /// The world's exact frame rate, where the sequence's rate is not it.
     pub fps: Option<f64>,
     /// The world's exact length in seconds, where its clips' length in frames is not it.
@@ -162,6 +182,15 @@ pub struct World {
 }
 
 impl World {
+    /// Construct a new canonical Layer-1 world in Right-Handed Y-up SI meters ($SE(3)$).
+    pub fn metric_y_up() -> Self {
+        Self {
+            frame: SpatialFrame::MetricYUp,
+            clock_strata: Some(Box::new(MultirateClockStrata::default())),
+            ..Self::default()
+        }
+    }
+
     pub fn entity(&self, id: &str) -> Option<&Entity> {
         self.entities.iter().find(|entity| entity.id == id)
     }
@@ -397,7 +426,16 @@ pub(crate) fn numbers(world: &World) -> impl Iterator<Item = f64> + '_ {
             }))
             .chain(saids)
     });
-    header.chain(camera).chain(lights).chain(entities)
+    let physics_nums: Vec<f64> = world
+        .physics
+        .as_deref()
+        .map(PhysicsSystem::numbers)
+        .unwrap_or_default();
+    header
+        .chain(camera)
+        .chain(lights)
+        .chain(entities)
+        .chain(physics_nums)
 }
 
 #[cfg(test)]

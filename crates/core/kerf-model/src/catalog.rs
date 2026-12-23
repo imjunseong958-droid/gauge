@@ -1604,7 +1604,7 @@ fn builtin_catalog() -> Catalog {
             "mesh",
             FxKind::Generator,
             Domain::Video,
-            "3D mesh clip: inline procedural `geo` DAG (SOP/VDB/Wrangle), external `.glb`/`.gltf`/`.usda`/`.kvdb` `file`, or 5 atomic seeds (`box`, `grid`, `sphere`, `tube`, `line`).",
+            "3D mesh clip: inline procedural `geo` DAG (SOP/VDB/Wrangle), external `.glb`/`.gltf`/`.usda`/`.kvdb` `file`, or 5 mesh seeds (`box`, `grid`, `sphere`, `tube`, `line`).",
         )
         .category("Generate")
         .param(P::choice("kind", &["box", "grid", "sphere", "tube", "line"]))

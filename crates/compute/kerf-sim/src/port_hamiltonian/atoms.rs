@@ -80,56 +80,16 @@ impl AtomStorage {
     }
 }
 
-/// Atom 2: Hyperbolic 1D transport / waveguide / advection propagator (TensorAxiom **T, W**).
-#[derive(Clone, Debug, PartialEq)]
-pub struct AtomWaveLine {
-    pub impedance: f64,
-    pub wave_speed: f64,
-    /// Passive per-step attenuation factor in `[0, 1]`.
-    pub passivity_gain: f64,
-    pub forward_wave: Vec<f64>,
-    pub backward_wave: Vec<f64>,
-}
+/// Atom 2: Unified 1D hyperbolic scattering transmission line (TensorAxiom **T, W**) with
+/// multi-section tapered impedance, fractional delay, Burgers nonlinear wave steepening, and
+/// power-normalized scattering ($\tilde{f} = \sqrt{S}\,f$) promoted from `kerf-sim::acoustics`.
+pub type AtomWaveLine = crate::acoustics::WaveLine;
 
-impl AtomWaveLine {
-    pub fn new(cells: usize, impedance: f64, wave_speed: f64, passivity_gain: f64) -> Self {
-        let n = cells.max(1);
-        Self {
-            impedance: impedance.max(1e-9),
-            wave_speed: wave_speed.max(0.0),
-            passivity_gain: passivity_gain.clamp(0.0, 1.0),
-            forward_wave: vec![0.0; n],
-            backward_wave: vec![0.0; n],
-        }
-    }
-
-    /// Passive wave energy $\frac{1}{2 Z_0} \sum (a_i^2 + b_i^2)$.
-    pub fn energy(&self) -> f64 {
-        let inv = 0.5 / self.impedance;
-        inv * (self.forward_wave.iter().map(|v| v * v).sum::<f64>()
-            + self.backward_wave.iter().map(|v| v * v).sum::<f64>())
-    }
-
-    /// Advance one passive scattering step with boundary incident waves `(a_left, b_right)`,
-    /// returning outgoing waves `(b_left, a_right)`.
-    pub fn step(&mut self, a_left: f64, b_right: f64) -> (f64, f64) {
-        let n = self.forward_wave.len();
-        let a_right = self.passivity_gain * self.forward_wave[n - 1];
-        let b_left = self.passivity_gain * self.backward_wave[0];
-        for i in (1..n).rev() {
-            self.forward_wave[i] = self.passivity_gain * self.forward_wave[i - 1];
-        }
-        self.forward_wave[0] = a_left;
-        for i in 0..(n - 1) {
-            self.backward_wave[i] = self.passivity_gain * self.backward_wave[i + 1];
-        }
-        self.backward_wave[n - 1] = b_right;
-        (b_left, a_right)
-    }
-}
+/// R1 Flicks-exact multirate symplectic Dirac coupler types (`240 Hz ↔ 48 kHz`, `N_sub = 200`).
+pub use crate::acoustics::multirate::{MultirateClock, MultirateDiracPort, MultirateEnergyAudit};
 
 /// Atom 3: Distributed $k$-cochain field living on a [`kerf_geom::dec::CellComplex`]
-/// (TensorAxiom **P, D, E, S, M**).
+/// (TensorAxiom **P, D, E, S, M**), with Galerkin eigenbasis reduction to [`crate::acoustics::ModalField`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct AtomCochainField {
     pub name: String,
@@ -145,6 +105,77 @@ impl AtomCochainField {
             field: CochainField::zeros(grade, len),
             hodge_weights,
         }
+    }
+
+    /// Build a 0-cochain field over an unstructured 2D triangle mesh using Layer-0
+    /// [`kerf_geom::dec::CellComplex::from_triangle_mesh`] and [`kerf_geom::dec::HodgeStar::from_triangle_mesh`].
+    pub fn from_triangle_mesh(
+        name: impl Into<String>,
+        positions: &[[f64; 3]],
+        triangles: &[[u32; 3]],
+    ) -> Result<
+        (Self, kerf_geom::dec::CellComplex, kerf_geom::dec::HodgeStar),
+        kerf_geom::dec::DecError,
+    > {
+        let complex = kerf_geom::dec::CellComplex::from_triangle_mesh(positions, triangles)?;
+        let hodge = kerf_geom::dec::HodgeStar::from_triangle_mesh(&complex, positions, triangles)?;
+        let field = Self::zeros(name, CochainGrade::Zero, hodge.star0.clone());
+        Ok((field, complex, hodge))
+    }
+
+    /// Build a 0-cochain field over a 3D tetrahedral mesh using Layer-0
+    /// [`kerf_geom::dec::CellComplex::from_tet_mesh`] and [`kerf_geom::dec::HodgeStar::from_tet_mesh`].
+    pub fn from_tet_mesh(
+        name: impl Into<String>,
+        positions: &[[f64; 3]],
+        tets: &[[u32; 4]],
+    ) -> Result<
+        (Self, kerf_geom::dec::CellComplex, kerf_geom::dec::HodgeStar),
+        kerf_geom::dec::DecError,
+    > {
+        let complex = kerf_geom::dec::CellComplex::from_tet_mesh(positions, tets)?;
+        let hodge = kerf_geom::dec::HodgeStar::from_tet_mesh(&complex, positions, tets)?;
+        let field = Self::zeros(name, CochainGrade::Zero, hodge.star0.clone());
+        Ok((field, complex, hodge))
+    }
+
+    /// Reduce this 0-cochain field on `(complex, hodge)` into its Galerkin eigenbasis
+    /// [`crate::acoustics::ModalField`] attached to acoustic/mechanical port bindings `(Port, vertex_idx)`.
+    pub fn to_modal_field(
+        &self,
+        complex: &kerf_geom::dec::CellComplex,
+        hodge: &kerf_geom::dec::HodgeStar,
+        pinned: &[bool],
+        port_vertices: &[(crate::acoustics::Port, usize)],
+        freq_scale_hz: f64,
+        num_modes: usize,
+    ) -> Result<crate::acoustics::ModalField, String> {
+        let data = crate::acoustics::compile_cochain_to_modal(
+            complex,
+            hodge,
+            pinned,
+            freq_scale_hz,
+            4.0,
+            1.5,
+            num_modes,
+        )?;
+        let k = data.omega.len();
+        let ports = port_vertices
+            .iter()
+            .map(|&(p, v)| {
+                let phi = (0..k)
+                    .map(|m| data.mode_shapes[m].get(v).copied().unwrap_or(0.0))
+                    .collect();
+                (p, phi)
+            })
+            .collect();
+        Ok(crate::acoustics::ModalField::new(
+            data.omega,
+            data.sigma,
+            data.airy,
+            ports,
+            vec![1.0; k],
+        ))
     }
 
     /// Discrete Hodge quadratic energy $\frac{1}{2} \langle u, u \rangle_\star$.
@@ -219,6 +250,73 @@ impl AtomPortLaw {
     }
 }
 
+/// R1 Characteristic Port Impedance $Z_0 = \operatorname{diag}(z_i) \succ 0$ for symplectic
+/// unit-free normalization across heterogeneous domains (mechanics `1e3 N`, acoustics `1e-2 Pa`,
+/// EM `1e-3 A`, thermal `K`):
+/// $$\tilde{e} = Z_0^{-1/2} e, \qquad \tilde{f} = Z_0^{+1/2} f
+///   \implies \langle \tilde{e}, \tilde{f} \rangle \equiv \langle e, f \rangle\;\text{[W]}.$$
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortImpedance {
+    pub z0_a: Vec<f64>,
+    pub z0_b: Vec<f64>,
+}
+
+impl PortImpedance {
+    /// Construct from positive diagonal impedance vectors for subsystems A and B.
+    pub fn new(z0_a: Vec<f64>, z0_b: Vec<f64>) -> Result<Self, kerf_geom::dec::DecError> {
+        if z0_a.is_empty()
+            || z0_b.is_empty()
+            || !z0_a.iter().all(|&z| z.is_finite() && z > 0.0)
+            || !z0_b.iter().all(|&z| z.is_finite() && z > 0.0)
+        {
+            return Err(kerf_geom::dec::DecError::InvalidSolverInput {
+                reason: "PortImpedance requires non-empty strictly positive finite z0_a, z0_b",
+            });
+        }
+        Ok(Self { z0_a, z0_b })
+    }
+
+    /// Construct from uniform scalar characteristic impedances `(z0_a, z0_b)` over `(n_a, n_b)` DOFs.
+    pub fn uniform(
+        n_a: usize,
+        z0_a: f64,
+        n_b: usize,
+        z0_b: f64,
+    ) -> Result<Self, kerf_geom::dec::DecError> {
+        Self::new(vec![z0_a; n_a], vec![z0_b; n_b])
+    }
+
+    /// Derive characteristic impedances directly from diagonal entries of subsystem operators
+    /// `(K_a, K_b)`, aligning algebraically with [`crate::accel::DimensionlessOperatorSpec`] whitening.
+    pub fn from_operator_diagonals(
+        k_a: &CsrMatrix,
+        k_b: &CsrMatrix,
+    ) -> Result<Self, kerf_geom::dec::DecError> {
+        let za: Vec<f64> = k_a
+            .diagonal()
+            .into_iter()
+            .map(|d| if d.is_finite() && d > 1e-18 { d } else { 1.0 })
+            .collect();
+        let zb: Vec<f64> = k_b
+            .diagonal()
+            .into_iter()
+            .map(|d| if d.is_finite() && d > 1e-18 { d } else { 1.0 })
+            .collect();
+        Self::new(za, zb)
+    }
+
+    /// Symplectic coordinate map $(\tilde{e}, \tilde{f}) = (Z_0^{-1/2} e, Z_0^{+1/2} f)$.
+    #[inline]
+    pub fn scale_effort(z0: &[f64], e: &[f64]) -> Vec<f64> {
+        e.iter().zip(z0).map(|(&ei, &zi)| ei / zi.sqrt()).collect()
+    }
+
+    #[inline]
+    pub fn scale_flow(z0: &[f64], f: &[f64]) -> Vec<f64> {
+        f.iter().zip(z0).map(|(&fi, &zi)| fi * zi.sqrt()).collect()
+    }
+}
+
 /// Atom 5: Topological coboundary or skew-symmetric power-conserving Dirac interconnection
 /// $\begin{pmatrix}0 & B^\top \\ -B & 0\end{pmatrix}$ connecting arbitrary physical domains
 /// (including Mayer–Vietoris boundary restrictions $(i_1^*, -i_2^*)$).
@@ -252,6 +350,77 @@ impl AtomDiracPort {
         Ok((pa + pb).abs())
     }
 
+    /// Compute the $Z_0$-whitened dimensionless coupling matrix
+    /// $\tilde{B} = Z_{0,b}^{-1/2} B Z_{0,a}^{-1/2}$ (preserving skew symmetry
+    /// $\tilde{J}^\top = -\tilde{J}$ and aligning with `DimensionlessOperatorSpec` whitening).
+    pub fn scaled_coupling_b(
+        &self,
+        imp: &PortImpedance,
+    ) -> Result<CsrMatrix, kerf_geom::dec::DecError> {
+        let nb = self.coupling_b.n_rows;
+        let na = self.coupling_b.n_cols;
+        if imp.z0_a.len() != na || imp.z0_b.len() != nb {
+            return Err(kerf_geom::dec::DecError::InvalidSolverInput {
+                reason: "PortImpedance dimensions do not match coupling_b",
+            });
+        }
+        let inv_sqrt_a: Vec<f64> = imp.z0_a.iter().map(|&z| 1.0 / z.sqrt()).collect();
+        let inv_sqrt_b: Vec<f64> = imp.z0_b.iter().map(|&z| 1.0 / z.sqrt()).collect();
+        let mut vals = Vec::with_capacity(self.coupling_b.vals.len());
+        for r in 0..nb {
+            let sb = inv_sqrt_b[r];
+            for idx in self.coupling_b.row_ptr[r]..self.coupling_b.row_ptr[r + 1] {
+                let c = self.coupling_b.col_idx[idx];
+                vals.push(sb * self.coupling_b.vals[idx] * inv_sqrt_a[c]);
+            }
+        }
+        Ok(CsrMatrix {
+            n_rows: nb,
+            n_cols: na,
+            row_ptr: self.coupling_b.row_ptr.clone(),
+            col_idx: self.coupling_b.col_idx.clone(),
+            vals,
+        })
+    }
+
+    /// Evaluate the $Z_0$-scaled symplectic Dirac port in dimensionless impedance coordinates
+    /// $(\tilde{e}_a, \tilde{e}_b) = (Z_{0,a}^{-1/2} e_a, Z_{0,b}^{-1/2} e_b)$ and
+    /// $(\tilde{f}_a, \tilde{f}_b) = (Z_{0,a}^{+1/2} f_a, Z_{0,b}^{+1/2} f_b)$ for an impedance-form
+    /// interconnection ($e_a = B^\top f_b, e_b = -B f_a \iff \tilde{e}_a = \tilde{B}^\top \tilde{f}_b,
+    /// \tilde{e}_b = -\tilde{B} \tilde{f}_a$), returning `(power_residual, physical_vs_scaled_power_err)`.
+    pub fn apply_power_conserving_z0(
+        &self,
+        imp: &PortImpedance,
+        f_a: &[f64],
+        f_b: &[f64],
+        e_a_out: &mut [f64],
+        e_b_out: &mut [f64],
+    ) -> Result<(f64, f64), kerf_geom::dec::DecError> {
+        let b_tilde = self.scaled_coupling_b(imp)?;
+        let fa_tilde = PortImpedance::scale_flow(&imp.z0_a, f_a);
+        let fb_tilde = PortImpedance::scale_flow(&imp.z0_b, f_b);
+        let mut ea_tilde = vec![0.0; self.coupling_b.n_cols];
+        let mut eb_tilde = vec![0.0; self.coupling_b.n_rows];
+        b_tilde.apply_transpose(&fb_tilde, &mut ea_tilde)?;
+        b_tilde.apply(&fa_tilde, &mut eb_tilde)?;
+        for eb in &mut eb_tilde {
+            *eb = -*eb;
+        }
+        for i in 0..ea_tilde.len() {
+            e_a_out[i] = ea_tilde[i] * imp.z0_a[i].sqrt();
+        }
+        for j in 0..eb_tilde.len() {
+            e_b_out[j] = eb_tilde[j] * imp.z0_b[j].sqrt();
+        }
+        let p_a_tilde: f64 = ea_tilde.iter().zip(&fa_tilde).map(|(&e, &f)| e * f).sum();
+        let p_b_tilde: f64 = eb_tilde.iter().zip(&fb_tilde).map(|(&e, &f)| e * f).sum();
+        let p_a_phys: f64 = e_a_out.iter().zip(f_a).map(|(&e, &f)| e * f).sum();
+        let p_b_phys: f64 = e_b_out.iter().zip(f_b).map(|(&e, &f)| e * f).sum();
+        let power_residual = (p_a_tilde + p_b_tilde).abs();
+        let invariance_err = (p_a_tilde - p_a_phys).abs() + (p_b_tilde - p_b_phys).abs();
+        Ok((power_residual, invariance_err))
+    }
+
     /// Extract the top-`rank` singular triplets `(U_I, Sigma_I, W_I)` of `self.coupling_b`
     /// matrix-free in $O((\text{rank} + \text{oversample}) \cdot \operatorname{nnz}(B))$.
     pub fn extract_interface_svd(
@@ -264,7 +433,9 @@ impl AtomDiracPort {
 
     /// Zero-shot compose an SPD Dirac–Schur [`crate::accel::DeflationBasis`] for a coupled
     /// operator from `self.coupling_b` ($n_B \times n_A$) and standalone subsystem bases
-    /// `(sub_a, sub_b)` without coupled retraining.
+    /// `(sub_a, sub_b)` without coupled retraining, automatically applying R1 $Z_0$ symplectic
+    /// port impedance normalization ($\tilde{B} = Z_{0,b}^{-1/2} B Z_{0,a}^{-1/2}$) derived from
+    /// the subsystem operator diagonals so cross-domain interface SVD is unit-scale invariant.
     pub fn compose_dirac_schur_spd(
         &self,
         op_coupled: &crate::accel::DimensionlessOperatorSpec,
@@ -272,18 +443,36 @@ impl AtomDiracPort {
         sub_b: crate::accel::SubsystemDeflation<'_>,
         config: crate::accel::DiracSchurConfig,
     ) -> crate::accel::SimSolveResult<crate::accel::DeflationBasis> {
+        let b_eff = if sub_a.op.d_diag.len() == self.coupling_b.n_cols
+            && sub_b.op.d_diag.len() == self.coupling_b.n_rows
+        {
+            let za: Vec<f64> = sub_a
+                .op
+                .d_diag
+                .iter()
+                .map(|&d| if d.is_finite() && d > 1e-18 { d } else { 1.0 })
+                .collect();
+            let zb: Vec<f64> = sub_b
+                .op
+                .d_diag
+                .iter()
+                .map(|&d| if d.is_finite() && d > 1e-18 { d } else { 1.0 })
+                .collect();
+            PortImpedance::new(za, zb)
+                .and_then(|imp| self.scaled_coupling_b(&imp))
+                .unwrap_or_else(|_| self.coupling_b.clone())
+        } else {
+            self.coupling_b.clone()
+        };
         crate::accel::DeflationBasis::compose_dirac_schur_from_coupling(
-            op_coupled,
-            sub_a,
-            sub_b,
-            &self.coupling_b,
-            config,
+            op_coupled, sub_a, sub_b, &b_eff, config,
         )
     }
 
     /// Zero-shot build a right-deflated [`crate::accel::SkewDiracDeflatedGmres`] solver for the
     /// skew-Dirac system $\begin{pmatrix} A & B^\top \\ -B & C \end{pmatrix}$ using
-    /// `self.coupling_b` and standalone subsystem bases `(sub_a, sub_b)`.
+    /// `self.coupling_b`, standalone subsystem bases `(sub_a, sub_b)`, and R1 [`PortImpedance`]
+    /// validation (`from_operator_diagonals` + `scaled_coupling_b`).
     pub fn build_skew_dirac_solver(
         &self,
         k_a: &CsrMatrix,
@@ -292,6 +481,18 @@ impl AtomDiracPort {
         sub_b: crate::accel::SubsystemDeflation<'_>,
         config: crate::accel::DiracSchurConfig,
     ) -> crate::accel::SimSolveResult<crate::accel::SkewDiracDeflatedGmres> {
+        if k_a.n_rows == self.coupling_b.n_cols && k_b.n_rows == self.coupling_b.n_rows {
+            let imp = PortImpedance::from_operator_diagonals(k_a, k_b)
+                .map_err(|e| crate::accel::SimSolveError::InvalidInput(e.to_string()))?;
+            let b_z0 = self
+                .scaled_coupling_b(&imp)
+                .map_err(|e| crate::accel::SimSolveError::InvalidInput(e.to_string()))?;
+            if !b_z0.vals.iter().all(|v| v.is_finite()) {
+                return Err(crate::accel::SimSolveError::InvalidInput(
+                    "Z0-scaled skew-Dirac coupling contains non-finite entries".to_owned(),
+                ));
+            }
+        }
         crate::accel::SkewDiracDeflatedGmres::new(
             k_a.clone(),
             sub_a,
@@ -626,5 +827,115 @@ mod tests {
             .solve(&rhs_a, &rhs_b, &mut xa, &mut xb, 1e-9, 120)
             .expect("skew solve");
         assert!(sres.converged && sres.rel_res < 1e-8);
+    }
+
+    #[test]
+    fn z0_symplectic_port_scaling_preserves_power_and_slashes_condition_number() {
+        // Cross-domain coupled system: mechanics (Z0 ~ 1e3) <-> acoustics/EM (Z0 ~ 1e-3).
+        // Raw coupled block diag([1e3, 1e3, 1e-3, 1e-3]) has condition number >= 1e6;
+        // Z0-whitened block diag(I) + skew(B_tilde) drops condition number to O(1)!
+        let b_mat =
+            CsrMatrix::from_triplets(2, 2, &[(0, 0, 0.25), (0, 1, -0.1), (1, 1, 0.3)]).expect("B");
+        let port = AtomDiracPort {
+            name: "mech_acoust_em".to_owned(),
+            subsystem_a: 0,
+            subsystem_b: 1,
+            coupling_b: b_mat,
+        };
+        let imp = PortImpedance::new(vec![1.0e3, 2.0e3], vec![1.0e-3, 1.0e-2]).expect("Z0");
+
+        let f_a = [0.42, -0.31];
+        let f_b = [1.75, -0.88];
+        let mut e_a = [0.0; 2];
+        let mut e_b = [0.0; 2];
+        let (power_res, inv_err) = port
+            .apply_power_conserving_z0(&imp, &f_a, &f_b, &mut e_a, &mut e_b)
+            .expect("z0 port");
+        assert!(
+            power_res < 1e-13,
+            "skew power residual must vanish: {power_res}"
+        );
+        assert!(
+            inv_err < 1e-13,
+            "symplectic power invariance violated: {inv_err}"
+        );
+
+        // Compare condition numbers of symmetric block matrix K_raw vs K_tilde = D^{-1/2} K D^{-1/2}.
+        let b_tilde = port.scaled_coupling_b(&imp).expect("B_tilde");
+        let diag_raw = [1.0e3f64, 2.0e3, 1.0e-3, 1.0e-2];
+        let mut k_raw = [0.0f64; 16];
+        let mut k_tilde = [0.0f64; 16];
+        for i in 0..4 {
+            k_raw[i * 4 + i] = diag_raw[i];
+            k_tilde[i * 4 + i] = 1.0;
+        }
+        // Symmetric SPD coupling perturbation (e.g. K_sym = diag + eps * [0 B^T; B 0]).
+        let eps = 0.2;
+        for r in 0..2 {
+            for idx in port.coupling_b.row_ptr[r]..port.coupling_b.row_ptr[r + 1] {
+                let c = port.coupling_b.col_idx[idx];
+                let v = eps * port.coupling_b.vals[idx];
+                k_raw[(2 + r) * 4 + c] = v;
+                k_raw[c * 4 + (2 + r)] = v;
+            }
+            for idx in b_tilde.row_ptr[r]..b_tilde.row_ptr[r + 1] {
+                let c = b_tilde.col_idx[idx];
+                let v = eps * b_tilde.vals[idx];
+                k_tilde[(2 + r) * 4 + c] = v;
+                k_tilde[c * 4 + (2 + r)] = v;
+            }
+        }
+        let (ev_raw, _) = kerf_geom::linalg::symmetric_eigen(&k_raw, 4);
+        let (ev_tilde, _) = kerf_geom::linalg::symmetric_eigen(&k_tilde, 4);
+        let cond_raw = ev_raw[3] / ev_raw[0].abs().max(1e-15);
+        let cond_tilde = ev_tilde[3] / ev_tilde[0].abs().max(1e-15);
+        assert!(
+            cond_raw > 1.0e5 && cond_tilde < 5.0,
+            "Z0 whitening must slash condition number: raw={cond_raw:.3e} vs tilde={cond_tilde:.3e}"
+        );
+    }
+
+    #[test]
+    fn atom_cochain_field_tet_modal_reduction_and_promoted_waveline() {
+        let pos = [
+            [0.0, 0.0, 0.0],
+            [0.4, 0.0, 0.0],
+            [0.0, 0.4, 0.0],
+            [0.0, 0.0, 0.4],
+            [0.4, 0.4, 0.4],
+        ];
+        let tets = [[0, 1, 2, 3], [1, 2, 3, 4]];
+        let (cochain, complex, hodge) =
+            AtomCochainField::from_tet_mesh("tet_body", &pos, &tets).expect("tet cochain");
+        let pinned = [true, false, false, false, false];
+        let modal = cochain
+            .to_modal_field(
+                &complex,
+                &hodge,
+                &pinned,
+                &[(crate::acoustics::Port::grounded(1), 4)],
+                300.0,
+                4,
+            )
+            .expect("tet modal reduction");
+        assert!(!modal.omega.is_empty());
+        assert!(modal.omega.iter().all(|&w| w.is_finite() && w > 0.0));
+
+        // Promoted AtomWaveLine supports multi-section taper + Burgers steepening.
+        let mut wl = AtomWaveLine::tapered(
+            crate::acoustics::Port::grounded(1),
+            crate::acoustics::Port::grounded(2),
+            crate::acoustics::TaperedSpec {
+                z_base: 1.0,
+                areas: vec![1.0, 1.5, 2.2, 3.0],
+                total_delay_samples: 32.0,
+                loss_gain: 0.995,
+                lp_alpha: 0.1,
+                burgers: 0.08,
+            },
+        );
+        wl.prepare();
+        wl.commit(0.5, 0.0);
+        assert!(wl.z_left() > wl.z_right());
     }
 }

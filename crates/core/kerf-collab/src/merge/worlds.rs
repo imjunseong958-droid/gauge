@@ -163,6 +163,21 @@ fn merge_world(
             .collect()
     };
     World {
+        frame: pick("frame", &base.frame, &ours.frame, &theirs.frame, clashes),
+        clock_strata: pick(
+            "clock strata",
+            &base.clock_strata,
+            &ours.clock_strata,
+            &theirs.clock_strata,
+            clashes,
+        ),
+        physics: pick(
+            "physics",
+            &base.physics,
+            &ours.physics,
+            &theirs.physics,
+            clashes,
+        ),
         fps: pick("fps", &base.fps, &ours.fps, &theirs.fps, clashes),
         seconds: pick(
             "seconds",

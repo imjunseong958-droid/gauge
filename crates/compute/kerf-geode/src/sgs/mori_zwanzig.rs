@@ -326,10 +326,9 @@ impl MzOp {
 }
 
 /// Apply one structurally passive Damped Block-Newton Implicit-Midpoint Mori–Zwanzig GENERIC step
-/// over arbitrary graph adjacency `edges` (matching `geode/closure/mori_zwanzig.py`).
+/// over arbitrary graph adjacency `edges` (matching `geode/closure/mori_zwanzig.py` 6-tensor contract).
 pub(crate) fn apply_mori_zwanzig_cpu(
     mz: &GeodeMzWeights,
-    _q_c: &[f64],
     p_c: &mut [f64],
     z_c: &mut [f64],
     edges: &[(u32, u32)],

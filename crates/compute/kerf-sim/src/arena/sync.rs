@@ -1,5 +1,5 @@
 //! WorldArena synchronization from CoupledMultiphysicsWorld, FractureWorld, and rigid WorldSpec,
-//! plus unified GeodeSheafGraph edge deduplication and diagonal-block assembly.
+//! plus unified PhysicsGraph edge deduplication and diagonal-block assembly.
 
 use crate::accel::{PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind};
 use kerf_geom::acoustics::AcousticMaterial;
@@ -628,7 +628,7 @@ impl WorldArena {
     }
 }
 
-pub(super) fn finalize_sheaf_graph(
+pub(super) fn finalize_physics_graph(
     node_kind: Vec<PhysicsNodeKind>,
     free_mask: Vec<bool>,
     d_mass: Vec<[f32; 9]>,

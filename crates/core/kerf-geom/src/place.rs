@@ -628,6 +628,92 @@ impl Camera {
         }
     }
 
+    /// Construct a projection [`Camera`] directly from a Right-Handed Y-up SI meter $SE(3)$
+    /// camera pose whose rotation basis columns are `[right, down, forward]` (matching
+    /// `SimEnv::resolved_camera_poses()` where camera `+X` is image-right, `+Y` is image-down =
+    /// world `-Y` at level pitch, and `+Z` is optical forward), keeping the Y-down image-plane
+    /// transform strictly at the camera/projection layer.
+    #[inline]
+    pub fn from_metric_se3(
+        pose: crate::lie::Se3,
+        fov_y_deg: f64,
+        (width, height): (f64, f64),
+    ) -> Self {
+        let [right, down, forward] = pose.rot.to_basis();
+        Self {
+            eye: pose.trans,
+            right,
+            down,
+            forward,
+            focal: Self::focal_for_fov(height, fov_y_deg),
+            center: (width / 2.0, height / 2.0),
+            height,
+        }
+    }
+
+    /// Build a Right-Handed Y-up SI meter camera looking from `eye` toward `target` with
+    /// world up `[0, 1, 0]`, keeping Y-down screen projection strictly inside `[right, down, forward]`.
+    pub fn look_at_metric(
+        eye: Vector,
+        target: Vector,
+        fov_y_deg: f64,
+        (width, height): (f64, f64),
+    ) -> Self {
+        let dir = minus(target, eye);
+        let dist = dot(dir, dir).sqrt();
+        let forward = if dist > 1e-12 {
+            times(dir, 1.0 / dist)
+        } else {
+            [0.0, 0.0, -1.0]
+        };
+        // Right-handed Y-up: right = normalize(forward x world_up), down = forward x right.
+        let right_raw = cross(forward, [0.0, 1.0, 0.0]);
+        let right_len = dot(right_raw, right_raw).sqrt();
+        let right = if right_len > 1e-9 {
+            times(right_raw, 1.0 / right_len)
+        } else {
+            let alt = cross(forward, [0.0, 0.0, 1.0]);
+            let alt_len = dot(alt, alt).sqrt().max(1e-12);
+            times(alt, 1.0 / alt_len)
+        };
+        let down = cross(forward, right);
+        Self {
+            eye,
+            right,
+            down,
+            forward,
+            focal: Self::focal_for_fov(height, fov_y_deg),
+            center: (width / 2.0, height / 2.0),
+            height,
+        }
+    }
+}
+
+/// Lift a legacy Y-down frame-height point `[x, y, z]` into canonical Right-Handed Y-up SI
+/// meters via `[x * m, -y * m, -z * m]` ($m = \text{metres\_per\_frame\_height}$).
+#[inline]
+pub fn legacy_world_to_metric(p_legacy: Vector, metres_per_frame_height: f64) -> Vector {
+    let m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        metres_per_frame_height
+    } else {
+        1.0
+    };
+    [p_legacy[0] * m, -p_legacy[1] * m, -p_legacy[2] * m]
+}
+
+/// Lift a legacy Y-down frame-height coordinate into Y-up acoustic world meters preserving `+Z`
+/// depth orientation (`[x * m, -y * m, z * m]`), centralizing the legacy acoustic lift in one place.
+#[inline]
+pub fn legacy_y_down_to_acoustic_y_up(p_legacy: Vector, metres_per_frame_height: f64) -> Vector {
+    let m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        metres_per_frame_height
+    } else {
+        1.0
+    };
+    [p_legacy[0] * m, -p_legacy[1] * m, p_legacy[2] * m]
+}
+
+impl Camera {
     /// Where the ray through the place `(x, y)` of its picture meets the plane through
     /// `origin` that `normal` is square to, and how far along the camera's way that is:
     /// nowhere if it runs along the plane, or meets it no nearer than the camera sees or
@@ -865,5 +951,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn metric_camera_and_legacy_lift_keep_projection_at_view_boundary() {
+        let cam = Camera::look_at_metric([0.0, 1.0, 3.0], [0.0, 1.0, 0.0], 50.0, (640.0, 480.0));
+        let (sx, sy) = cam
+            .on_screen([0.0, 1.0, 0.0])
+            .expect("target in front of metric camera");
+        assert!((sx - 320.0).abs() < 1e-6 && (sy - 240.0).abs() < 1e-6);
+        // Point higher in Y-up world projects to smaller screen Y (top of image).
+        let (_, sy_hi) = cam
+            .on_screen([0.0, 1.5, 0.0])
+            .expect("higher point in front of camera");
+        assert!(sy_hi < sy, "Y-up +Y must map to upper screen pixels");
+        // Metric pose constructor matches look_at_metric basis.
+        let pose = crate::lie::Se3::new(
+            crate::lie::Quat::from_basis(cam.right, cam.down, cam.forward),
+            cam.eye,
+        );
+        let cam2 = Camera::from_metric_se3(pose, 50.0, (640.0, 480.0));
+        let (sx2, sy2) = cam2.on_screen([0.0, 1.5, 0.0]).expect("on screen");
+        assert!((sx2 - sx).abs() < 1e-6 && (sy2 - sy_hi).abs() < 1e-6);
+        // Legacy lift converts Y-down frame heights to Y-up SI meters.
+        assert_eq!(
+            legacy_world_to_metric([1.0, 0.5, 2.0], 2.0),
+            [2.0, -1.0, -4.0]
+        );
     }
 }

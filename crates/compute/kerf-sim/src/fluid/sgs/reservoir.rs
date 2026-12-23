@@ -16,8 +16,18 @@ use super::super::FluidGrid;
 use crate::accel::SubgridClosureState;
 use std::any::Any;
 
-/// Configuration for the Track 3C (`#891`) Stochastic GENERIC Symplectic Reservoir SGS closure
-/// on [`FluidGrid`], matching `geode.spec.SymplecticReservoirSgsConfig` parameter names & defaults.
+/// Resolved field representation coupled to the vector symplectic vorticity reservoir $r_\omega$.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SymplecticFieldMode {
+    /// Resolved 3D velocity $\mathbf{u}$ ($\bar{\omega} = C \mathbf{u}$), matching brick velocity closure.
+    #[default]
+    Velocity,
+    /// Resolved 3D vorticity $\boldsymbol{\omega}$ ($\bar{\omega} = \boldsymbol{\omega}$), conserving
+    /// vorticity Casimirs $\sum_i \omega_i$ and $\nabla_h \cdot \omega = 0$.
+    Vorticity,
+}
+
+/// Configuration for the Stochastic GENERIC Symplectic Reservoir SGS closure on [`FluidGrid`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SymplecticReservoirSgsConfig {
     pub gamma_helical: f64,
@@ -34,6 +44,7 @@ pub struct SymplecticReservoirSgsConfig {
     pub cg_max_iters: usize,
     pub cg_tol: f64,
     pub use_parseval_zero_mean: bool,
+    pub field_mode: SymplecticFieldMode,
     pub seed: u64,
 }
 
@@ -54,6 +65,7 @@ impl Default for SymplecticReservoirSgsConfig {
             cg_max_iters: 80,
             cg_tol: 1.0e-13,
             use_parseval_zero_mean: true,
+            field_mode: SymplecticFieldMode::Velocity,
             seed: 0,
         }
     }
@@ -221,12 +233,26 @@ impl SymplecticReservoirSgsState {
                     ]
                 })
                 .collect();
+            // Exact fine-grid MAC kinetic energy passivity guard (non-double-counted 1x bound):
+            // ΔKE_fine(s) = s * <u_fine, P du> + 0.5 * s^2 * ||P du||^2 <= ΔE_backscatter_allowed.
+            // Since coarse passivity gives ΔK_coarse <= -ΔE_subgrid, taking min(ΔK_coarse^+, (-ΔE_subgrid)^+)
+            // caps fine-grid KE gain at 1x actual reservoir backscatter (0 when coarse flow dissipates).
+            let cells_per_brick = ((nx * ny * nz) as f64) / (nb.max(1) as f64);
+            let coarse_ke_gain = (report.ke_after - report.ke_before).max(0.0);
+            let subgrid_release = ((report.reservoir_e_before + report.bath_e_before)
+                - (report.reservoir_e_after + report.bath_e_after))
+                .max(0.0);
+            let allowed_fine_dke = coarse_ke_gain.min(subgrid_release) * cells_per_brick;
+            let (mut lin_term, mut quad_term) = (0.0f64, 0.0f64);
             for k in 0..nz {
                 for j in 0..ny {
                     for i in 1..nx {
                         let c0 = cidx((i - 1) / b, j / b, k / b, bx, by);
                         let c1 = cidx(i / b, j / b, k / b, bx, by);
-                        u[uidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][0] + du_brick[c1][0]);
+                        let du = 0.5 * f64::from(du_brick[c0][0] + du_brick[c1][0]);
+                        let uf = f64::from(u[uidx(i, j, k, nx, ny)]);
+                        lin_term += uf * du;
+                        quad_term += du * du;
                     }
                 }
             }
@@ -235,7 +261,10 @@ impl SymplecticReservoirSgsState {
                     for i in 0..nx {
                         let c0 = cidx(i / b, (j - 1) / b, k / b, bx, by);
                         let c1 = cidx(i / b, j / b, k / b, bx, by);
-                        v[vidx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][1] + du_brick[c1][1]);
+                        let dv = 0.5 * f64::from(du_brick[c0][1] + du_brick[c1][1]);
+                        let vf = f64::from(v[vidx(i, j, k, nx, ny)]);
+                        lin_term += vf * dv;
+                        quad_term += dv * dv;
                     }
                 }
             }
@@ -244,7 +273,50 @@ impl SymplecticReservoirSgsState {
                     for i in 0..nx {
                         let c0 = cidx(i / b, j / b, (k - 1) / b, bx, by);
                         let c1 = cidx(i / b, j / b, k / b, bx, by);
-                        w[widx(i, j, k, nx, ny)] += 0.5 * (du_brick[c0][2] + du_brick[c1][2]);
+                        let dw = 0.5 * f64::from(du_brick[c0][2] + du_brick[c1][2]);
+                        let wf = f64::from(w[widx(i, j, k, nx, ny)]);
+                        lin_term += wf * dw;
+                        quad_term += dw * dw;
+                    }
+                }
+            }
+            let dke_full = lin_term + 0.5 * quad_term;
+            let s_fine = if dke_full > allowed_fine_dke + 1e-12 && quad_term > 1e-24 {
+                let a = 0.5 * quad_term;
+                let disc = (lin_term * lin_term + 4.0 * a * allowed_fine_dke).max(0.0);
+                ((-lin_term + disc.sqrt()) / (2.0 * a)).clamp(0.0, 1.0) as f32
+            } else {
+                1.0f32
+            };
+            if s_fine > 0.0 {
+                for k in 0..nz {
+                    for j in 0..ny {
+                        for i in 1..nx {
+                            let c0 = cidx((i - 1) / b, j / b, k / b, bx, by);
+                            let c1 = cidx(i / b, j / b, k / b, bx, by);
+                            u[uidx(i, j, k, nx, ny)] +=
+                                0.5 * s_fine * (du_brick[c0][0] + du_brick[c1][0]);
+                        }
+                    }
+                }
+                for k in 0..nz {
+                    for j in 1..ny {
+                        for i in 0..nx {
+                            let c0 = cidx(i / b, (j - 1) / b, k / b, bx, by);
+                            let c1 = cidx(i / b, j / b, k / b, bx, by);
+                            v[vidx(i, j, k, nx, ny)] +=
+                                0.5 * s_fine * (du_brick[c0][1] + du_brick[c1][1]);
+                        }
+                    }
+                }
+                for k in 1..nz {
+                    for j in 0..ny {
+                        for i in 0..nx {
+                            let c0 = cidx(i / b, j / b, (k - 1) / b, bx, by);
+                            let c1 = cidx(i / b, j / b, k / b, bx, by);
+                            w[widx(i, j, k, nx, ny)] +=
+                                0.5 * s_fine * (du_brick[c0][2] + du_brick[c1][2]);
+                        }
                     }
                 }
             }
@@ -522,94 +594,153 @@ fn step_brick_symplectic_generic(
     let e_tot0 = ke0 + er0 + eb0;
 
     // 1. Reversible 3-stage Strang-Cayley helical coupling with momentum-conserving P_0 K
-    let omega_bar = curl_graph(u, edges);
-    let half_scale = 0.5 * dt * c_r * cfg.gamma_precession;
-    let half_theta: Vec<[f64; 3]> = omega_bar
-        .iter()
-        .map(|w| [half_scale * w[0], half_scale * w[1], half_scale * w[2]])
-        .collect();
-    let r_half: Vec<[f64; 3]> = half_theta
-        .iter()
-        .zip(r_vort.iter())
-        .map(|(&th, &ri)| rodrigues_rotate(th, ri))
-        .collect();
+    //    and 2-pass midpoint omega evaluation for time-reversibility.
+    let eval_omega = |field: &[[f64; 3]]| -> Vec<[f64; 3]> {
+        match cfg.field_mode {
+            SymplecticFieldMode::Velocity => curl_graph(field, edges),
+            SymplecticFieldMode::Vorticity => field.to_vec(),
+        }
+    };
+    let u0_snap = u.to_vec();
+    let r0_snap = r_vort.to_vec();
+    let mut omega_bar = eval_omega(&u0_snap);
+    let mut u_rev = u0_snap.clone();
+    let mut r_rev_out = r0_snap.clone();
+    for _pass in 0..2 {
+        let half_scale = 0.5 * dt * c_r * cfg.gamma_precession;
+        let half_theta: Vec<[f64; 3]> = omega_bar
+            .iter()
+            .map(|w| [half_scale * w[0], half_scale * w[1], half_scale * w[2]])
+            .collect();
+        let r_half: Vec<[f64; 3]> = half_theta
+            .iter()
+            .zip(r0_snap.iter())
+            .map(|(&th, &ri)| rodrigues_rotate(th, ri))
+            .collect();
 
-    let apply_k = |v: &[[f64; 3]]| -> Vec<[f64; 3]> {
-        let mut out: Vec<[f64; 3]> = curl_graph(v, edges)
-            .into_iter()
-            .zip(omega_bar.iter().zip(v))
-            .map(|(c, (&wb, &vi))| {
-                let x = cross3(wb, vi);
+        let apply_k = |v: &[[f64; 3]]| -> Vec<[f64; 3]> {
+            let mut out: Vec<[f64; 3]> = match cfg.field_mode {
+                SymplecticFieldMode::Vorticity => {
+                    let cross: Vec<[f64; 3]> = omega_bar
+                        .iter()
+                        .zip(v)
+                        .map(|(&wb, &vi)| {
+                            let x = cross3(wb, vi);
+                            [
+                                cfg.gamma_helical * x[0],
+                                cfg.gamma_helical * x[1],
+                                cfg.gamma_helical * x[2],
+                            ]
+                        })
+                        .collect();
+                    curl_graph(&cross, edges)
+                }
+                SymplecticFieldMode::Velocity => curl_graph(v, edges)
+                    .into_iter()
+                    .zip(omega_bar.iter().zip(v))
+                    .map(|(c, (&wb, &vi))| {
+                        let x = cross3(wb, vi);
+                        [
+                            cfg.gamma_curl * c[0] + cfg.gamma_helical * x[0],
+                            cfg.gamma_curl * c[1] + cfg.gamma_helical * x[1],
+                            cfg.gamma_curl * c[2] + cfg.gamma_helical * x[2],
+                        ]
+                    })
+                    .collect(),
+            };
+            project_zero_mean(&mut out);
+            out
+        };
+        let apply_kt = |w_in: &[[f64; 3]]| -> Vec<[f64; 3]> {
+            let mut w = w_in.to_vec();
+            project_zero_mean(&mut w);
+            let cw = curl_graph(&w, edges);
+            match cfg.field_mode {
+                SymplecticFieldMode::Vorticity => omega_bar
+                    .iter()
+                    .zip(cw)
+                    .map(|(&wb, cwi)| {
+                        let x = cross3(wb, cwi);
+                        [
+                            -cfg.gamma_helical * x[0],
+                            -cfg.gamma_helical * x[1],
+                            -cfg.gamma_helical * x[2],
+                        ]
+                    })
+                    .collect(),
+                SymplecticFieldMode::Velocity => cw
+                    .into_iter()
+                    .zip(omega_bar.iter().zip(&w))
+                    .map(|(c, (&wb, &wi))| {
+                        let x = cross3(wb, wi);
+                        [
+                            cfg.gamma_curl * c[0] - cfg.gamma_helical * x[0],
+                            cfg.gamma_curl * c[1] - cfg.gamma_helical * x[1],
+                            cfg.gamma_curl * c[2] - cfg.gamma_helical * x[2],
+                        ]
+                    })
+                    .collect(),
+            }
+        };
+
+        let k_rhalf = apply_k(&r_half);
+        let rhs: Vec<[f64; 3]> = u0_snap
+            .iter()
+            .zip(&k_rhalf)
+            .map(|(u0, kr)| {
                 [
-                    cfg.gamma_curl * c[0] + cfg.gamma_helical * x[0],
-                    cfg.gamma_curl * c[1] + cfg.gamma_helical * x[1],
-                    cfg.gamma_curl * c[2] + cfg.gamma_helical * x[2],
+                    u0[0] + 0.5 * dt * c_r * kr[0],
+                    u0[1] + 0.5 * dt * c_r * kr[1],
+                    u0[2] + 0.5 * dt * c_r * kr[2],
                 ]
             })
             .collect();
-        project_zero_mean(&mut out);
-        out
-    };
-    let apply_kt = |w_in: &[[f64; 3]]| -> Vec<[f64; 3]> {
-        let mut w = w_in.to_vec();
-        project_zero_mean(&mut w);
-        curl_graph(&w, edges)
-            .into_iter()
-            .zip(omega_bar.iter().zip(&w))
-            .map(|(c, (&wb, &wi))| {
-                let x = cross3(wb, wi);
+        let coeff = 0.25 * dt * dt * c_r;
+        let u_mid = cg_solve(
+            |v| {
+                let kk = apply_k(&apply_kt(v));
+                v.iter()
+                    .zip(kk)
+                    .map(|(vi, ki)| {
+                        [
+                            vi[0] + coeff * ki[0],
+                            vi[1] + coeff * ki[1],
+                            vi[2] + coeff * ki[2],
+                        ]
+                    })
+                    .collect()
+            },
+            &rhs,
+            cfg.cg_max_iters,
+            cfg.cg_tol,
+        );
+        let kt_umid = apply_kt(&u_mid);
+        for i in 0..n {
+            for a in 0..3 {
+                u_rev[i][a] = 2.0 * u_mid[i][a] - u0_snap[i][a];
+            }
+            let r_mid2 = [
+                r_half[i][0] - dt * kt_umid[i][0],
+                r_half[i][1] - dt * kt_umid[i][1],
+                r_half[i][2] - dt * kt_umid[i][2],
+            ];
+            r_rev_out[i] = rodrigues_rotate(half_theta[i], r_mid2);
+        }
+        let u_mid_est: Vec<[f64; 3]> = u0_snap
+            .iter()
+            .zip(&u_rev)
+            .map(|(a, b)| {
                 [
-                    cfg.gamma_curl * c[0] - cfg.gamma_helical * x[0],
-                    cfg.gamma_curl * c[1] - cfg.gamma_helical * x[1],
-                    cfg.gamma_curl * c[2] - cfg.gamma_helical * x[2],
+                    0.5 * (a[0] + b[0]),
+                    0.5 * (a[1] + b[1]),
+                    0.5 * (a[2] + b[2]),
                 ]
             })
-            .collect()
-    };
-
-    let k_rhalf = apply_k(&r_half);
-    let rhs: Vec<[f64; 3]> = u
-        .iter()
-        .zip(&k_rhalf)
-        .map(|(u0, kr)| {
-            [
-                u0[0] + 0.5 * dt * c_r * kr[0],
-                u0[1] + 0.5 * dt * c_r * kr[1],
-                u0[2] + 0.5 * dt * c_r * kr[2],
-            ]
-        })
-        .collect();
-    let coeff = 0.25 * dt * dt * c_r;
-    let u_mid = cg_solve(
-        |v| {
-            let kk = apply_k(&apply_kt(v));
-            v.iter()
-                .zip(kk)
-                .map(|(vi, ki)| {
-                    [
-                        vi[0] + coeff * ki[0],
-                        vi[1] + coeff * ki[1],
-                        vi[2] + coeff * ki[2],
-                    ]
-                })
-                .collect()
-        },
-        &rhs,
-        cfg.cg_max_iters,
-        cfg.cg_tol,
-    );
-    let kt_umid = apply_kt(&u_mid);
-    for i in 0..n {
-        for a in 0..3 {
-            u[i][a] = 2.0 * u_mid[i][a] - u[i][a];
-        }
-        let r_mid2 = [
-            r_half[i][0] - dt * kt_umid[i][0],
-            r_half[i][1] - dt * kt_umid[i][1],
-            r_half[i][2] - dt * kt_umid[i][2],
-        ];
-        r_vort[i] = rodrigues_rotate(half_theta[i], r_mid2);
+            .collect();
+        omega_bar = eval_omega(&u_mid_est);
     }
+    u.copy_from_slice(&u_rev);
+    r_vort.copy_from_slice(&r_rev_out);
     let (ke_rev, er_rev) = (0.5 * sum_norm2(u), 0.5 * c_r * sum_norm2(r_vort));
     let rev_energy_drift = ((ke_rev + er_rev) - (ke0 + er0)).abs();
     let backscatter_transfer = ke_rev - ke0;
@@ -857,5 +988,105 @@ mod tests {
         let rep = st.last_report().expect("last report present");
         assert!(rep.passive && rep.bath_nonneg);
         assert!(st.total_subgrid_energy() >= 0.0);
+    }
+
+    #[test]
+    fn symplectic_reservoir_vorticity_mode_is_passive_momentum_and_dissipation_conserving() {
+        let dims = [8, 8, 8];
+        let [nx, ny, nz] = dims;
+        let mut u = vec![0.0f32; (nx + 1) * ny * nz];
+        let mut v = vec![0.0f32; nx * (ny + 1) * nz];
+        let mut w = vec![0.0f32; nx * ny * (nz + 1)];
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 1..nx {
+                    let (y, z) = (j as f32 * 0.6, k as f32 * 0.5);
+                    u[uidx(i, j, k, nx, ny)] = (y + z).sin() * 1.4;
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 1..ny {
+                for i in 0..nx {
+                    let (x, z) = (i as f32 * 0.5, k as f32 * 0.7);
+                    v[vidx(i, j, k, nx, ny)] = (x - z).cos() * 1.2;
+                }
+            }
+        }
+        for k in 1..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let (x, y) = (i as f32 * 0.3, j as f32 * 0.8);
+                    w[widx(i, j, k, nx, ny)] = (x + y).sin() * 0.9;
+                }
+            }
+        }
+        let mac_ke = |u: &[f32], v: &[f32], w: &[f32]| -> f64 {
+            let su: f64 = u.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let sv: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            let sw: f64 = w.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+            0.5 * (su + sv + sw)
+        };
+        let cfg = SymplecticReservoirSgsConfig {
+            gamma_helical: 0.30,
+            gamma_curl: 0.20,
+            gamma_precession: 0.12,
+            reservoir_damping: 0.35,
+            eddy_viscosity: 0.03,
+            cascade_fraction: 1.0,
+            bath_decay: 0.0,
+            t_sgs_scale: 0.50,
+            field_mode: SymplecticFieldMode::Vorticity,
+            seed: 99,
+            ..SymplecticReservoirSgsConfig::default()
+        };
+        let mut st = SymplecticReservoirSgsState::new(dims);
+        let nb = st.e_sgs().len().max(1);
+        let cells_per_brick = ((nx * ny * nz) as f64) / (nb as f64);
+
+        for step in 0..20 {
+            let ke_fine_before = mac_ke(&u, &v, &w);
+            let subgrid_before = f64::from(st.total_subgrid_energy()) * cells_per_brick;
+            let rep = st.apply(cfg, dims, 0.125, 0.02, (&mut u, &mut v, &mut w));
+            let ke_fine_after = mac_ke(&u, &v, &w);
+            let subgrid_after = f64::from(st.total_subgrid_energy()) * cells_per_brick;
+
+            assert!(
+                rep.passive,
+                "vorticity step {step} violated passivity: {rep:?}"
+            );
+            assert!(
+                rep.bath_nonneg,
+                "vorticity step {step} negative bath: {rep:?}"
+            );
+            assert!(
+                rep.momentum_drift < 1e-11,
+                "vorticity step {step} momentum drift {}",
+                rep.momentum_drift
+            );
+            assert!(
+                rep.rev_energy_drift < 1e-11 * (rep.ke_before + rep.reservoir_e_before).max(1.0),
+                "vorticity step {step} reversible drift {}",
+                rep.rev_energy_drift
+            );
+            // Total fine-grid KE + scaled subgrid energy must be strictly non-increasing (1x bound).
+            let tot_before = ke_fine_before + subgrid_before;
+            let tot_after = ke_fine_after + subgrid_after;
+            assert!(
+                tot_after <= tot_before + 1e-4 * tot_before.max(1.0),
+                "vorticity step {step} exceeded 1x fine-grid passivity: before={tot_before} after={tot_after}"
+            );
+            // Coarse dissipation conservation: reservoir + bath captures dissipated kinetic energy.
+            let coarse_tot0 = rep.ke_before + rep.reservoir_e_before + rep.bath_e_before;
+            let coarse_tot1 = rep.ke_after + rep.reservoir_e_after + rep.bath_e_after;
+            assert!(
+                (coarse_tot1 - coarse_tot0) <= 1e-10 * coarse_tot0.max(1.0),
+                "vorticity step {step} coarse energy grew: {coarse_tot0} -> {coarse_tot1}"
+            );
+        }
+        assert!(
+            st.total_subgrid_energy() > 0.0,
+            "dissipated vorticity energy must populate subgrid bath/reservoir"
+        );
     }
 }

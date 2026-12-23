@@ -1,5 +1,5 @@
 """Tests for the unified `kpy` Python SDK:
-5+2 Sequence/Project builders, `kpy.solve`, `kpy.posterior`, `Kernel.lut`, rich title spans,
+Sequence/Project IR builders, `kpy.solve`, `kpy.posterior`, `Kernel.lut`, rich title spans,
 and atomic `World.submit()`.
 """
 
@@ -45,6 +45,8 @@ class KpySurfaceTests(unittest.TestCase):
         self.assertIs(kpy.Scene3D, Scene3D)
         self.assertIs(kpy.Kernel, Kernel)
         self.assertTrue(hasattr(kpy, "solve"))
+        self.assertTrue(callable(kpy.solve.real2sim))
+        self.assertTrue(callable(kpy.KerfEnv.real2sim))
         self.assertTrue(hasattr(kpy, "posterior"))
         self.assertEqual(len(BLEND_MODES), 27)
         self.assertIn("vivid-light", BLEND_MODES)

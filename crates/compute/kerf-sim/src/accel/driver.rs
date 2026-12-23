@@ -3,11 +3,12 @@
 //! [`LbfgsPhysicsOptimizer`] fallback.
 
 use super::{
-    validate_variational_inputs, AmortizedDeflationCache, AxiomMask, DimensionlessOperatorSpec,
-    EnergyEvaluation, GeometricFilter, LbfgsPhysicsOptimizer, MeshStepProblem, OptimizeConfig,
-    OptimizeOutcome, OwnedBnnDeflatedOperator, PhysicsAccelerator, PhysicsOptimizer, SimSolveError,
-    SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot, SolveContext, SolverBackendKind,
-    SolverDescriptor, SpdOperator, VariationalEnergy, VariationalState,
+    rigid_body_nullspace_3dof, validate_variational_inputs, AmortizedDeflationCache, AxiomMask,
+    DimensionlessOperatorSpec, EnergyEvaluation, GeometricFilter, LbfgsPhysicsOptimizer,
+    OptimizeConfig, OptimizeOutcome, OwnedBnnDeflatedOperator, PhysicsAccelerator,
+    PhysicsOptimizer, SimSolveError, SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot,
+    SolveContext, SolverBackendKind, SolverDescriptor, SpdOperator, VariationalEnergy,
+    VariationalState,
 };
 use kerf_geom::dec::CsrMatrix;
 use std::collections::VecDeque;
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex};
 /// Execution mode for [`PreconditionedVariationalDriver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VariationalDriverMode {
-    /// Build strictly residual-free SPD $P_\theta$ at iter 0 and refresh every `refresh_every`
+    /// Build GEODE 0006 BNN-deflated SPD $P_\theta$ at iter 0 and refresh every `refresh_every`
     /// iters (0 = never refresh unless curvature shifts), driving L-BFGS two-loop recursion with
     /// $H_0 = \gamma P_\theta$.
     PreconditionedLbfgs {
@@ -35,8 +36,7 @@ impl Default for VariationalDriverMode {
 }
 
 /// Iterative variational driver enforcing all mathematical safety invariants around a
-/// [`PhysicsAccelerator`] (composing `GEODE 0006` amortized BNN SPD deflation with optional local
-/// preconditioners, or running standalone BNN-deflated SPD when legacy 0004 Sheaf is absent).
+/// GEODE 0006 [`PhysicsAccelerator`] via amortized BNN SPD deflation.
 pub struct PreconditionedVariationalDriver {
     accelerator: Arc<dyn PhysicsAccelerator>,
     geometric_filter: Option<Arc<dyn GeometricFilter>>,
@@ -162,105 +162,163 @@ impl PreconditionedVariationalDriver {
         None
     }
 
-    fn try_compose_bnn_deflation(
+    fn build_bnn_deflation_operator(
         &self,
         q: &[f64],
         state: &VariationalState,
         energy: &dyn VariationalEnergy,
         cur_diag_h: Option<&[f64]>,
-        local_op: Option<Box<dyn SpdOperator>>,
     ) -> Option<Box<dyn SpdOperator>> {
         if !self.accelerator.is_active() {
-            return local_op;
+            return None;
         }
         let d = q.len();
-        let topo = energy.graph_topology()?;
-        let n_nodes = topo.row_ptr.len().saturating_sub(1);
-        if n_nodes == 0 || d == 0 || !d.is_multiple_of(n_nodes) {
-            return local_op;
+        if d == 0 {
+            return None;
         }
-        let stride = d / n_nodes;
-        let inv_dt2 = 1.0 / (state.dt * state.dt).max(1e-12);
         let free_mask: Vec<bool> = state.inv_mass.iter().map(|&im| im > 0.0).collect();
 
-        let mut diag = vec![0.0f64; d];
-        let mut triplets: Vec<(usize, usize, f64)> =
-            Vec::with_capacity(topo.col_idx.len() * stride + d);
-        for u in 0..n_nodes {
-            let start = topo.row_ptr[u] as usize;
-            let end = (topo.row_ptr[u + 1] as usize).min(topo.col_idx.len());
-            for idx in start..end {
-                let v = topo.col_idx[idx] as usize;
-                if v >= n_nodes || v == u {
-                    continue;
-                }
-                let k_e = f64::from(topo.edge_stiffness.get(idx).copied().unwrap_or(0.0));
-                if !(k_e.is_finite() && k_e > 0.0) {
-                    continue;
-                }
-                for a in 0..stride {
-                    let du = u * stride + a;
-                    let dv = v * stride + a;
-                    if free_mask[du] && free_mask[dv] {
-                        triplets.push((du, dv, -k_e));
-                        diag[du] += k_e;
+        // Prefer exact block sparse Hessian supplied by the energy; fall back to directional
+        // spring-block Hessian assembled from `graph_topology()` + `diagonal_hessian()`.
+        let (k_mat, n_nodes, stride) = if let Some(h_csr) = energy
+            .sparse_hessian(q)
+            .filter(|m| m.n_rows == d && m.n_cols == d)
+        {
+            let stride = if d.is_multiple_of(3) { 3 } else { 1 };
+            (h_csr, d / stride, stride)
+        } else {
+            let topo = energy.graph_topology()?;
+            let n_nodes = topo.row_ptr.len().saturating_sub(1);
+            if n_nodes == 0 || !d.is_multiple_of(n_nodes) {
+                return None;
+            }
+            let stride = d / n_nodes;
+            let inv_dt2 = 1.0 / (state.dt * state.dt).max(1e-12);
+            let rho = f64::from(topo.transverse_stiffness_ratio).clamp(0.05, 1.0);
+            let mut diag_blk = vec![0.0f64; d];
+            let mut triplets: Vec<(usize, usize, f64)> =
+                Vec::with_capacity(topo.col_idx.len() * stride * stride + d);
+            for u in 0..n_nodes {
+                let start = topo.row_ptr[u] as usize;
+                let end = (topo.row_ptr[u + 1] as usize).min(topo.col_idx.len());
+                for idx in start..end {
+                    let v = topo.col_idx[idx] as usize;
+                    if v >= n_nodes || v <= u {
+                        continue;
+                    }
+                    let k_e = f64::from(topo.edge_stiffness.get(idx).copied().unwrap_or(0.0));
+                    if !(k_e.is_finite() && k_e > 0.0) {
+                        continue;
+                    }
+                    if stride == 3 && rho < 0.999 {
+                        let diff = [
+                            q[3 * v] - q[3 * u],
+                            q[3 * v + 1] - q[3 * u + 1],
+                            q[3 * v + 2] - q[3 * u + 2],
+                        ];
+                        let n2 = diff[0] * diff[0] + diff[1] * diff[1] + diff[2] * diff[2];
+                        let dir = if n2 > 1e-18 {
+                            let inv = 1.0 / n2.sqrt();
+                            [diff[0] * inv, diff[1] * inv, diff[2] * inv]
+                        } else {
+                            [1.0, 0.0, 0.0]
+                        };
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                let k_ab = k_e
+                                    * (if a == b { rho } else { 0.0 }
+                                        + (1.0 - rho) * dir[a] * dir[b]);
+                                if k_ab.abs() <= 1e-15 {
+                                    continue;
+                                }
+                                let (du, dv) = (3 * u + a, 3 * v + b);
+                                let (du_b, dv_a) = (3 * u + b, 3 * v + a);
+                                if free_mask[du] && free_mask[dv] {
+                                    triplets.push((du, dv, -k_ab));
+                                    triplets.push((dv, du, -k_ab));
+                                }
+                                if a == b {
+                                    if free_mask[du] {
+                                        diag_blk[du] += k_ab;
+                                    }
+                                    if free_mask[dv] {
+                                        diag_blk[dv] += k_ab;
+                                    }
+                                } else {
+                                    if free_mask[du] && free_mask[du_b] {
+                                        triplets.push((du, du_b, k_ab));
+                                    }
+                                    if free_mask[dv_a] && free_mask[dv] {
+                                        triplets.push((dv_a, dv, k_ab));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for a in 0..stride {
+                            let (du, dv) = (u * stride + a, v * stride + a);
+                            if free_mask[du] && free_mask[dv] {
+                                triplets.push((du, dv, -k_e));
+                                triplets.push((dv, du, -k_e));
+                                diag_blk[du] += k_e;
+                                diag_blk[dv] += k_e;
+                            }
+                        }
                     }
                 }
             }
-        }
-        for i in 0..d {
-            if free_mask[i] {
-                let m_i = inv_dt2 / state.inv_mass[i].max(1e-12);
-                let h_i = cur_diag_h
-                    .and_then(|h| h.get(i).copied())
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(0.0);
-                // Strictly diagonally dominant SPD surrogate combining graph stiffness + mass/Hessian floor.
-                let d_ii = (diag[i] + m_i).max(h_i).max(1e-6);
-                triplets.push((i, i, d_ii));
-            } else {
-                triplets.push((i, i, 1.0));
+            for i in 0..d {
+                if free_mask[i] {
+                    let m_i = inv_dt2 / state.inv_mass[i].max(1e-12);
+                    let h_i = cur_diag_h
+                        .and_then(|h| h.get(i).copied())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0);
+                    let d_ii = (diag_blk[i] + m_i).max(h_i).max(1e-6);
+                    triplets.push((i, i, d_ii));
+                } else {
+                    triplets.push((i, i, 1.0));
+                }
             }
-        }
-        let Ok(k_mat) = CsrMatrix::from_triplets(d, d, &triplets) else {
-            return local_op;
+            let k_mat = CsrMatrix::from_triplets(d, d, &triplets).ok()?;
+            (k_mat, n_nodes, stride)
         };
+
         let mut node_pos = Vec::with_capacity(d);
+        let mut pos_f64 = Vec::with_capacity(n_nodes);
         for u in 0..n_nodes {
-            let p = if stride >= 3 {
-                [
-                    q[u * stride] as f32,
-                    q[u * stride + 1] as f32,
-                    q[u * stride + 2] as f32,
-                ]
+            let p64 = if stride >= 3 {
+                [q[u * stride], q[u * stride + 1], q[u * stride + 2]]
             } else {
-                [q[u * stride] as f32, 0.0, 0.0]
+                [q[u * stride], 0.0, 0.0]
             };
+            pos_f64.push(p64);
+            let p32 = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
             for _ in 0..stride {
-                node_pos.push(p);
+                node_pos.push(p32);
             }
         }
-        let Ok(spec) = DimensionlessOperatorSpec::from_csr(
+        let mut v_null = energy.near_nullspace(q);
+        if v_null.is_empty() && stride == 3 {
+            v_null = rigid_body_nullspace_3dof(&pos_f64, &free_mask);
+        }
+        let spec = DimensionlessOperatorSpec::from_csr(
             &k_mat,
             node_pos,
             free_mask,
             0,
             AxiomMask::ELASTICITY,
-        ) else {
-            return local_op;
-        };
+        )
+        .ok()?;
         let mut cache = self
             .deflation_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(basis) = cache
-            .get_or_build(&spec, self.accelerator.as_ref(), &[])
-            .cloned()
-        else {
-            return local_op;
-        };
+        let basis = cache
+            .get_or_build(&spec, self.accelerator.as_ref(), &v_null)?
+            .clone();
         Some(Box::new(OwnedBnnDeflatedOperator::new(
-            spec, basis, local_op, true,
+            spec, basis, None, true,
         )))
     }
 }
@@ -306,10 +364,6 @@ fn curvature_regime_shifted(
 }
 
 struct StepScratch {
-    q_tilde_f32: Vec<f32>,
-    inv_mass_f32: Vec<f32>,
-    q_f32: Vec<f32>,
-    grad_f32: Vec<f32>,
     g_free: Vec<f64>,
     dq_f32: Vec<f32>,
     dq_f64: Vec<f64>,
@@ -320,42 +374,11 @@ impl StepScratch {
     fn new(state: &VariationalState) -> Self {
         let d = state.q.len();
         Self {
-            q_tilde_f32: state.q_tilde.iter().map(|&v| v as f32).collect(),
-            inv_mass_f32: state.inv_mass.iter().map(|&v| v as f32).collect(),
-            q_f32: vec![0.0; d],
-            grad_f32: vec![0.0; d],
             g_free: vec![0.0; d],
             dq_f32: vec![0.0; d],
             dq_f64: vec![0.0; d],
             q_trial: vec![0.0; d],
         }
-    }
-
-    fn with_input<R>(
-        &mut self,
-        q: &[f64],
-        dt: f32,
-        iteration: usize,
-        energy: &dyn VariationalEnergy,
-        diag_h_f32: Option<&[f32]>,
-        f: impl FnOnce(&MeshStepProblem<'_>) -> R,
-    ) -> R {
-        for i in 0..q.len() {
-            self.q_f32[i] = q[i] as f32;
-            self.grad_f32[i] = self.g_free[i] as f32;
-        }
-        let prob = MeshStepProblem {
-            q: &self.q_f32,
-            q_tilde: &self.q_tilde_f32,
-            inv_mass: &self.inv_mass_f32,
-            grad: &self.grad_f32,
-            dt,
-            iteration,
-            topology: energy.graph_topology(),
-            diag_hessian: diag_h_f32,
-            node_kind: energy.node_kinds(),
-        };
-        f(&prob)
     }
 }
 
@@ -566,31 +589,9 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
             }
 
             if need_sched || shifted {
-                let diag_h_f32: Option<Vec<f32>> = cur_diag_h
-                    .as_ref()
-                    .map(|h| h.iter().map(|&v| v as f32).collect());
-                let local_op = match scratch.with_input(
-                    &q,
-                    state.dt as f32,
-                    iters,
-                    energy,
-                    diag_h_f32.as_deref(),
-                    |inp| self.accelerator.build_mesh_preconditioner(inp),
-                ) {
-                    Some(Ok(op)) => Some(op),
-                    Some(Err(SimSolveError::Cancelled)) => {
-                        return Err(SimSolveError::Cancelled);
-                    }
-                    None | Some(Err(_)) => None,
-                };
-                let composed = self.try_compose_bnn_deflation(
-                    &q,
-                    state,
-                    energy,
-                    cur_diag_h.as_deref(),
-                    local_op,
-                );
-                if let Some(op) = composed {
+                if let Some(op) =
+                    self.build_bnn_deflation_operator(&q, state, energy, cur_diag_h.as_deref())
+                {
                     pb.op = Some(op);
                     pb.build_diag_h = cur_diag_h;
                     pb.last_build_iter = iters;

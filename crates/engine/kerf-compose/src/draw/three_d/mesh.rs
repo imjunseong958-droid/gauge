@@ -29,7 +29,7 @@
 //! walks the trees once and sends no ray.
 //!
 //! It is an inline procedural `geo` DAG ([`kerf_geom::graph::GeoGraphSpec`]), an external asset
-//! (`file` `.glb`/`.gltf`/`.usda`/`.kvdb`), or one of the 5 atomic topological seeds (`box`,
+//! (`file` `.glb`/`.gltf`/`.usda`/`.kvdb`), or one of the 5 procedural mesh seeds (`box`,
 //! `grid`, `sphere`, `tube`, `line`) generated through [`kerf_geom::sop`].
 //!
 //! A mesh stands where its clip's 2D geometry puts the middle of the frame, turned and pushed back
@@ -1175,7 +1175,7 @@ fn geo_of(clip: &Clip) -> Option<&str> {
 }
 
 /// Evaluate a `gen=mesh@1` clip's procedural [`kerf_geom::geo::GeoTable`] (`geo` DAG or one of
-/// the 5 atomic seeds), using a bounded content-hash cache so static graphs and seeds evaluate
+/// the 5 procedural mesh seeds), using a bounded content-hash cache so static graphs and seeds evaluate
 /// once while time/audio-animated `GeoGraph`s update incrementally per frame.
 fn evaluate_procedural_geo(
     clip: &Clip,
@@ -1286,7 +1286,7 @@ fn evaluate_procedural_geo(
 
 /// Evaluate a `gen=mesh@1` clip at sequence time `at` and return its 4-class Geometry Spreadsheet
 /// (Detail / Primitive / Point / Vertex attributes, groups, bounds, manifold health, and content
-/// hash). Works for inline `geo` DAGs and all 5 atomic seeds.
+/// hash). Works for inline `geo` DAGs and all 5 procedural mesh seeds.
 pub fn clip_geo_spreadsheet(
     clip: &Clip,
     at: Time,

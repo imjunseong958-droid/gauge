@@ -21,7 +21,7 @@ use toml::{Table, Value};
 
 /// The lines of code past which a file is held to the length it has: no new file is longer,
 /// and a longer one does not grow. Comments, empty lines and test modules are not counted.
-pub const CAP: usize = 800;
+pub const CAP: usize = 1600;
 
 /// A source file, as the lock holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

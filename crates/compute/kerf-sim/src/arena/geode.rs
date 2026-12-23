@@ -6,7 +6,7 @@
 //! ([`PhysicsNodeKind::Deformable`]), Cosserat rod nodes ([`PhysicsNodeKind::CosseratRod`]),
 //! caller-supplied structural edges, and active contact impulse events
 //! ([`PhysicsCouplingKind::Contact`]) into one unified graph ready for
-//! [`PhysicsAccelerator::build_graph_preconditioner`].
+//! [`PhysicsAccelerator::build_deflation_basis`].
 //!
 //! **Model-Centric Evolution Policy**: This bridge is strictly model-driven. As Kerf's physics
 //! engine and upstream `geode` co-evolve (e.g. new stalk grades, 6-DOF native stalks, saddle-point
@@ -26,7 +26,7 @@ use crate::port_hamiltonian::{
     ContactAlSsnConfig, ContactAlSsnSolution, ContactDeflationCtx, MatrixFreeContactAlSsn,
 };
 
-use super::sync::{finalize_sheaf_graph, graph_to_csr_and_floor};
+use super::sync::{finalize_physics_graph, graph_to_csr_and_floor};
 use super::{ArenaEventKind, BodyKind, NodeKind, WorldArena};
 
 /// Canonical 2-domain physics operator partition over [`WorldArena`].
@@ -36,17 +36,17 @@ use super::{ArenaEventKind, BodyKind, NodeKind, WorldArena};
 ///   learned preconditioner adds no mathematical value (Featherstone ABA internal robot trees,
 ///   free-flight non-contact SE(3) rigid bodies, static/kinematic obstacles, and explicit APIC-MPM
 ///   particles).
-/// - [`Self::Geode`]: unified GEODE 2.0 Graded Hodge-Sheaf & GENERIC Flux Neural Operator covering
-///   every coupled, ill-conditioned, or multi-scale subsystem (DEC cloth, 1D Cosserat rods,
-///   contacting/coupled dynamic rigid bodies & fracture clusters, Coupled PHS Dirac ports,
-///   implicit iMPM, and Grade-0 coarse-brick 3D fluid/FSI/SGS grids).
+/// - [`Self::Geode`]: unified GEODE 0006 BNN Deflation & GENERIC Mori–Zwanzig Neural Operator
+///   covering every coupled, ill-conditioned, or multi-scale subsystem (DEC cloth, 1D Cosserat
+///   rods, contacting/coupled dynamic rigid bodies & fracture clusters, Coupled PHS Dirac ports,
+///   implicit iMPM, and coarse-brick 3D fluid/FSI/SGS grids).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArenaSolverDomain {
     ZeroModel,
     Geode,
 }
 
-/// Role of a node inside a GEODE Sheaf graph produced by [`WorldArena::to_geode_active_graph`].
+/// Role of a node inside a GEODE physics graph produced by [`WorldArena::to_geode_active_graph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GeodeNodeRole {
     /// Free variational / SPD unknown (`free_mask = true` unless pinned by `mass <= 0`):
@@ -230,7 +230,7 @@ impl WorldArena {
     }
 
     /// Canonical domain for this arena's coarse-brick fluid/thermal/acoustic grid (`GridBrickPool`):
-    /// unified into [`ArenaSolverDomain::Geode`] via GEODE 2.0 Grade-0 coarse bricks & GENERIC SGS.
+    /// unified into [`ArenaSolverDomain::Geode`] via GEODE 0006 operator deflation & Mori–Zwanzig closure.
     pub const fn grid_solver_domain(&self) -> ArenaSolverDomain {
         ArenaSolverDomain::Geode
     }
@@ -299,12 +299,11 @@ impl WorldArena {
     }
 
     /// Build a `GEODE 0006` amortized BNN-deflated SPD preconditioner over the active
-    /// [`ArenaSolverDomain::Geode`] graph, composing cleanly with any local preconditioner or
-    /// running standalone when legacy Sheaf is absent.
+    /// [`ArenaSolverDomain::Geode`] graph.
     pub fn build_geode_deflated_operator(
         &self,
         extra_edges: &[PhysicsEdge],
-        g_phys: &[[f32; 3]],
+        _g_phys: &[[f32; 3]],
         accel: &dyn PhysicsAccelerator,
         cache: &mut AmortizedDeflationCache,
     ) -> Option<SimSolveResult<(Box<dyn SpdOperator>, WorldArenaActiveGeodeMap)>> {
@@ -315,30 +314,20 @@ impl WorldArena {
         if graph.num_nodes == 0 {
             return None;
         }
-        let g_slice: Vec<[f32; 3]> = if g_phys.len() == graph.num_nodes {
-            g_phys.to_vec()
-        } else {
-            vec![[0.0; 3]; graph.num_nodes]
+        let (_, spec, _) = match graph_to_csr_and_floor(&graph) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
         };
-        let local_op = match accel.build_graph_preconditioner(&graph, &g_slice, None) {
-            Some(Ok(op)) => Some(op),
-            Some(Err(e)) => return Some(Err(e)),
-            None => None,
-        };
-        if let Ok((_, spec, _)) = graph_to_csr_and_floor(&graph)
-            && let Some(basis) = cache.get_or_build(&spec, accel, &[]).cloned()
-        {
-            let bnn: Box<dyn SpdOperator> =
-                Box::new(OwnedBnnDeflatedOperator::new(spec, basis, local_op, true));
-            return Some(Ok((bnn, map)));
-        }
-        local_op.map(|op| Ok((op, map)))
+        let basis = cache.get_or_build(&spec, accel, &[])?.clone();
+        let bnn: Box<dyn SpdOperator> =
+            Box::new(OwnedBnnDeflatedOperator::new(spec, basis, None, true));
+        Some(Ok((bnn, map)))
     }
 
     /// Solve unilateral contact ($C u \ge g$) over this arena's active SPD multiphysics operator
     /// via [`MatrixFreeContactAlSsn`], reusing `cache` for amortized `GEODE 0006` BNN deflation
-    /// and deriving the exact mass-inertia spectral floor $M/\Delta t^2$ for rigorous Prager–Synge
-    /// dual gap certification.
+    /// (with contact-patch $V_{\partial\mathcal{A}}$ augmentation and Lanczos–Sturm Ritz injection)
+    /// and deriving the exact mass-inertia spectral floor $M/\Delta t^2$ for Prager–Synge dual certification.
     pub fn solve_unilateral_contact_al_ssn(
         &self,
         extra_edges: &[PhysicsEdge],
@@ -356,21 +345,21 @@ impl WorldArena {
             ));
         }
         let (k_mat, spec, mass_floor) = graph_to_csr_and_floor(&graph)?;
-        let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
-        let local_op = if accel.is_active() {
-            accel
-                .build_graph_preconditioner(&graph, &g_zero, None)
-                .and_then(Result::ok)
-        } else {
-            None
-        };
-        if accel.is_active()
-            && let Some(basis) = cache.get_or_build(&spec, accel, &[]).cloned()
-        {
+        let pos64: Vec<[f64; 3]> = graph
+            .node_pos
+            .as_ref()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![[0.0; 3]; graph.num_nodes]);
+        let v_null = crate::accel::rigid_body_nullspace_3dof(&pos64, &spec.free_mask);
+        if let Some(basis) = cache.get_or_build(&spec, accel, &v_null).cloned() {
             let ctx = ContactDeflationCtx {
                 base_spec: &spec,
                 base_basis: &basis,
-                local_precond: local_op.as_deref(),
+                local_precond: None,
                 spd_floor_diag: Some(&mass_floor),
             };
             return MatrixFreeContactAlSsn::solve_with_deflation(
@@ -382,10 +371,115 @@ impl WorldArena {
             f_rhs,
             c_mat,
             gap,
-            local_op.as_deref(),
+            None,
             Some(&mass_floor),
             cfg,
         )
+    }
+
+    /// Build active unilateral contact rows directly from `self.obs_out.events` (`RigidContact`,
+    /// `ArticulationContact`, `ContinuumImpact`) and execute [`Self::solve_unilateral_contact_al_ssn`].
+    pub fn solve_active_contacts_al_ssn(
+        &self,
+        extra_edges: &[PhysicsEdge],
+        f_rhs: &[f64],
+        accel: &dyn PhysicsAccelerator,
+        cache: &mut AmortizedDeflationCache,
+        cfg: ContactAlSsnConfig,
+    ) -> SimSolveResult<Option<ContactAlSsnSolution>> {
+        let (graph, map) = self.to_geode_active_graph(extra_edges);
+        if graph.num_nodes == 0 {
+            return Ok(None);
+        }
+        let mut entity_to_body: HashMap<u32, usize> = HashMap::with_capacity(self.bodies.len());
+        for (b, fo) in self.bodies.flags_owner.iter().enumerate() {
+            entity_to_body.entry(fo[1]).or_insert(b);
+        }
+        let (mut c_trip, mut gap) = (Vec::new(), Vec::new());
+        for ev in &self.obs_out.events {
+            if !matches!(
+                ev.kind,
+                ArenaEventKind::RigidContact
+                    | ArenaEventKind::ArticulationContact
+                    | ArenaEventKind::ContinuumImpact
+            ) || !(ev.impulse_ns.is_finite() && ev.impulse_ns > 0.0)
+            {
+                continue;
+            }
+            let na = entity_to_body
+                .get(&ev.body_a)
+                .and_then(|&b| map.body_lin_node[b]);
+            let nb = entity_to_body
+                .get(&ev.body_b)
+                .and_then(|&b| map.body_lin_node[b]);
+            let (n_unit, _) = safe_unit3(
+                [
+                    ev.normal[0] as f32,
+                    ev.normal[1] as f32,
+                    ev.normal[2] as f32,
+                ],
+                [0.0, 1.0, 0.0],
+            );
+            let row = gap.len();
+            let mut added = false;
+            if let Some(ia) = na
+                && graph.free_mask[ia as usize]
+            {
+                for (a, &nu) in n_unit.iter().enumerate() {
+                    c_trip.push((row, ia as usize * 3 + a, f64::from(nu)));
+                }
+                added = true;
+            }
+            if let Some(ib) = nb
+                && nb != na
+                && graph.free_mask[ib as usize]
+            {
+                for (a, &nu) in n_unit.iter().enumerate() {
+                    c_trip.push((row, ib as usize * 3 + a, -f64::from(nu)));
+                }
+                added = true;
+            }
+            if added {
+                gap.push(0.0);
+            }
+        }
+        if gap.is_empty() {
+            return Ok(None);
+        }
+        let c_mat = CsrMatrix::from_triplets(gap.len(), graph.num_nodes * 3, &c_trip)
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+        self.solve_unilateral_contact_al_ssn(extra_edges, f_rhs, (&c_mat, &gap), accel, cache, cfg)
+            .map(Some)
+    }
+
+    /// Production contact-patch unilateral projection over this arena's active contact events,
+    /// building inertial momentum loads $f = (m / \Delta t) v$ on active dynamic bodies and
+    /// invoking [`Self::solve_active_contacts_al_ssn`].
+    pub fn step_active_contacts_al_ssn(
+        &self,
+        accel: &dyn PhysicsAccelerator,
+        cache: &mut AmortizedDeflationCache,
+        cfg: ContactAlSsnConfig,
+    ) -> SimSolveResult<Option<ContactAlSsnSolution>> {
+        let (graph, map) = self.to_geode_active_graph(&[]);
+        if self.obs_out.events.is_empty() || graph.num_nodes == 0 {
+            return Ok(None);
+        }
+        let dt = f64::from(self.header.dt).max(1e-4);
+        let mut f_rhs = vec![0.0; graph.num_nodes * 3];
+        for (b, &node_opt) in map.body_lin_node.iter().enumerate() {
+            let inv_m = f64::from(self.bodies.pos_inv_mass[b][3]);
+            if let Some(nid) = node_opt
+                && graph.free_mask[nid as usize]
+                && inv_m > 0.0
+            {
+                let s = 1.0 / (inv_m * dt);
+                for (a, &va) in self.bodies.lin_vel_fric[b][..3].iter().enumerate() {
+                    f_rhs[nid as usize * 3 + a] = s * f64::from(va);
+                }
+            }
+        }
+        self.solve_active_contacts_al_ssn(&[], &f_rhs, accel, cache, cfg)
     }
 
     /// Project only active [`ArenaSolverDomain::Geode`] entities (intrinsic cloth/rod nodes
@@ -697,7 +791,7 @@ impl WorldArena {
             }
         }
 
-        let mut graph = finalize_sheaf_graph(node_kind, free_mask, d_mass, node_pos, raw_edges);
+        let mut graph = finalize_physics_graph(node_kind, free_mask, d_mass, node_pos, raw_edges);
         attach_rigid_pairs_6dof(&mut graph, rigid_pairs);
         (
             graph,
@@ -816,40 +910,30 @@ mod tests {
     use crate::surface::SurfaceMeshSpec;
     use crate::world::{RigidBody, DEFAULT_STEP_FLICKS};
 
-    struct DiagGraphSpd(Vec<f64>);
-    impl SpdOperator for DiagGraphSpd {
-        fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
-            for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
-                *zi = ri * di;
-            }
-            Ok(())
-        }
-    }
-
     struct MockArenaAccel;
     impl PhysicsAccelerator for MockArenaAccel {
         fn descriptor(&self) -> SolverDescriptor {
             SolverDescriptor {
-                id: "test.arena.diag".into(),
-                name: "MockArenaDiag".into(),
+                id: "test.arena.geode0006".into(),
+                name: "MockArenaGeode0006".into(),
                 kind: SolverBackendKind::EmbeddedAccelerator,
                 deterministic: true,
-                version: "0.1.0".into(),
+                version: "0006".into(),
             }
         }
-        fn build_graph_preconditioner(
+        fn build_deflation_basis(
             &self,
-            graph: &PhysicsGraph,
-            _g_phys: &[[f32; 3]],
-            _g_ang: Option<&[[f32; 3]]>,
-        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-            let mut inv = Vec::with_capacity(graph.num_nodes * 3);
-            for d in &graph.d_phys {
-                for &diag in &[d[0], d[4], d[8]] {
-                    inv.push(1.0 / f64::from(diag.max(1e-6)));
-                }
-            }
-            Some(Ok(Box::new(DiagGraphSpd(inv))))
+            op: &crate::accel::DimensionlessOperatorSpec,
+            v_null: &[Vec<f64>],
+        ) -> Option<SimSolveResult<crate::accel::DeflationBasis>> {
+            let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+            Some(crate::accel::DeflationBasis::from_raw_columns(
+                op,
+                &[col],
+                v_null,
+                1,
+                2.0 / 3.0,
+            ))
         }
     }
 
@@ -1029,8 +1113,9 @@ mod tests {
         let g_phys: Vec<[f32; 3]> = (0..graph.num_nodes)
             .map(|i| [(i as f32 * 0.3).sin(), (i as f32 * 0.7).cos(), 0.25])
             .collect();
-        let op = MockArenaAccel
-            .build_graph_preconditioner(&graph, &g_phys, None)
+        let mut cache = AmortizedDeflationCache::default();
+        let (op, _) = arena
+            .build_geode_deflated_operator(&[], &g_phys, &MockArenaAccel, &mut cache)
             .expect("build SPD op from WorldArena graph")
             .unwrap();
 
@@ -1316,7 +1401,6 @@ mod tests {
             }
             fn apply_mori_zwanzig_closure(
                 &self,
-                _q_c: &[f64],
                 p_c: &mut [f64],
                 z_c: &mut [f64],
                 edges: &[(u32, u32)],
@@ -1464,5 +1548,56 @@ mod tests {
                 "axis {axis} was not closed"
             );
         }
+    }
+
+    #[test]
+    fn world_arena_solve_active_contacts_al_ssn_extracts_events_and_certifies() {
+        let mut arena = WorldArena::default();
+        arena.header.dt = 0.02;
+        arena.bodies.push_body(
+            kerf_geom::lie::Se3::from_translation([0.0, 0.1, 0.0]),
+            1.0,
+            [0.0, -1.0, 0.0],
+            [0.0; 3],
+            0.5,
+            0.0,
+            [1.0; 3],
+            1,
+            [0.1; 3],
+            0.1,
+            BodyKind::Rigid,
+            1,
+            0,
+            0,
+        );
+        arena.obs_out.push(ArenaImpulseEvent {
+            time_sec: 0.0,
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            impulse_ns: 2.0,
+            body_a: 1,
+            body_b: 0,
+            material_tag: 0,
+            kind: ArenaEventKind::RigidContact,
+        });
+        let (graph, _) = arena.to_geode_active_graph(&[]);
+        assert!(graph.num_nodes >= 1);
+        let mut f_rhs = vec![0.0; graph.num_nodes * 3];
+        f_rhs[1] = -25.0;
+        let mut cache = AmortizedDeflationCache::default();
+        let sol = arena
+            .solve_active_contacts_al_ssn(
+                &[],
+                &f_rhs,
+                &crate::accel::ZeroModelAccelerator,
+                &mut cache,
+                ContactAlSsnConfig::default(),
+            )
+            .expect("solve_active_contacts_al_ssn")
+            .expect("expected active contact solution");
+        assert!(sol.certified);
+        assert!(sol.max_penetration <= 1e-12);
+        assert!(sol.u_safe[1] >= -1e-12);
+        assert!(sol.ritz_cert.is_some());
     }
 }

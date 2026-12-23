@@ -270,7 +270,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
         "python" | "script" => {
             let (_, schema, annotations) = crate::script::metadata();
             (
-                "Run a sandboxed Python authoring script with the bundled `kpy` SDK in the project folder: timeline/5+2 edits, procedural `.glb` (`Scene3D`), 4D `World` scenes, `Kernel`/`Transition` math & `.cube` LUTs, Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), inline visual inspection (`kpy.show_image`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Automatically collects staged `proposals`, `casAttachments`, and optional inline `images`. Gated by permissions (`asked` when scripts are not allowed).",
+                "Run a sandboxed Python authoring script with the bundled `kpy` SDK in the project folder: timeline/world IR edits, procedural `.glb` (`Scene3D`), 4D `World` scenes, `Kernel`/`Transition` math & `.cube` LUTs, Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), inline visual inspection (`kpy.show_image`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Automatically collects staged `proposals`, `casAttachments`, and optional inline `images`. Gated by permissions (`asked` when scripts are not allowed).",
                 schema,
                 annotations,
             )

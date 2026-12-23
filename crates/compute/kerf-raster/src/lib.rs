@@ -23,6 +23,7 @@ pub mod klt;
 pub mod plane;
 pub mod pyramid;
 pub mod transfer;
+pub mod volume;
 pub mod zbuf;
 
 pub use blur::{box_blur, directional_blur, gaussian_blur, radial_blur};

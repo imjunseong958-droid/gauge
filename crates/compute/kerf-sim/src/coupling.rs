@@ -67,47 +67,27 @@ impl SolidGeometry {
     /// Signed distance $\phi(p)$ (`< 0` inside solid) and outward unit normal in local body space.
     pub fn sample_local(&self, p: [f64; 3]) -> (f64, [f64; 3]) {
         match self {
-            Self::Sphere { radius } => {
-                let d = len3(p);
-                let n = if d > 1e-12 {
-                    mul3(p, 1.0 / d)
-                } else {
-                    [0.0, 1.0, 0.0]
-                };
-                (d - *radius, n)
-            }
+            Self::Sphere { radius } => (len3(p) - *radius, normalize_or(p, [0.0, 1.0, 0.0])),
             Self::Box { half_extents: h } => {
                 let q = [p[0].abs() - h[0], p[1].abs() - h[1], p[2].abs() - h[2]];
                 let out_v = [q[0].max(0.0), q[1].max(0.0), q[2].max(0.0)];
                 let out_d = len3(out_v);
-                let in_d = q[0].max(q[1]).max(q[2]).min(0.0);
-                let phi = out_d + in_d;
+                let phi = out_d + q[0].max(q[1]).max(q[2]).min(0.0);
                 let n = if out_d > 1e-12 {
-                    [
-                        (out_v[0] / out_d).copysign(p[0]),
-                        (out_v[1] / out_d).copysign(p[1]),
-                        (out_v[2] / out_d).copysign(p[2]),
-                    ]
+                    std::array::from_fn(|a| (out_v[a] / out_d).copysign(p[a]))
                 } else if q[0] >= q[1] && q[0] >= q[2] {
-                    [if p[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0]
+                    [1.0f64.copysign(p[0]), 0.0, 0.0]
                 } else if q[1] >= q[2] {
-                    [0.0, if p[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0]
+                    [0.0, 1.0f64.copysign(p[1]), 0.0]
                 } else {
-                    [0.0, 0.0, if p[2] >= 0.0 { 1.0 } else { -1.0 }]
+                    [0.0, 0.0, 1.0f64.copysign(p[2])]
                 };
                 (phi, n)
             }
             Self::Capsule { radius, length } => {
                 let half = 0.5 * length.max(0.0);
-                let cz = p[2].clamp(-half, half);
-                let diff = [p[0], p[1], p[2] - cz];
-                let d = len3(diff);
-                let n = if d > 1e-12 {
-                    mul3(diff, 1.0 / d)
-                } else {
-                    [0.0, 1.0, 0.0]
-                };
-                (d - *radius, n)
+                let diff = [p[0], p[1], p[2] - p[2].clamp(-half, half)];
+                (len3(diff) - *radius, normalize_or(diff, [0.0, 1.0, 0.0]))
             }
             Self::Cup {
                 outer_radius,
@@ -117,16 +97,17 @@ impl SolidGeometry {
             } => {
                 let f = |q| cup_sdf(q, *outer_radius, *inner_radius, *height, *bottom_thickness);
                 let eps = 1e-4;
-                let gx = f([p[0] + eps, p[1], p[2]]) - f([p[0] - eps, p[1], p[2]]);
-                let gy = f([p[0], p[1] + eps, p[2]]) - f([p[0], p[1] - eps, p[2]]);
-                let gz = f([p[0], p[1], p[2] + eps]) - f([p[0], p[1], p[2] - eps]);
-                (f(p), normalize_or([gx, gy, gz], [0.0, 1.0, 0.0]))
+                let g = [
+                    f([p[0] + eps, p[1], p[2]]) - f([p[0] - eps, p[1], p[2]]),
+                    f([p[0], p[1] + eps, p[2]]) - f([p[0], p[1] - eps, p[2]]),
+                    f([p[0], p[1], p[2] + eps]) - f([p[0], p[1], p[2] - eps]),
+                ];
+                (f(p), normalize_or(g, [0.0, 1.0, 0.0]))
             }
-            Self::SparseSdf(sdf) => {
-                let phi = sdf.sample(p);
-                let grad = sdf.gradient(p);
-                (phi, normalize_or(grad, [0.0, 1.0, 0.0]))
-            }
+            Self::SparseSdf(sdf) => (
+                sdf.sample(p),
+                normalize_or(sdf.gradient(p), [0.0, 1.0, 0.0]),
+            ),
         }
     }
 }
@@ -195,15 +176,14 @@ impl DynamicSolid {
         let (local_lo, local_hi) = match &self.geometry {
             SolidGeometry::Sphere { radius } => {
                 let r = radius.abs() + m;
-                ([-r, -r, -r], [r, r, r])
+                ([-r; 3], [r; 3])
             }
             SolidGeometry::Box { half_extents: h } => (
                 [-(h[0].abs() + m), -(h[1].abs() + m), -(h[2].abs() + m)],
                 [h[0].abs() + m, h[1].abs() + m, h[2].abs() + m],
             ),
             SolidGeometry::Capsule { radius, length } => {
-                let r = radius.abs() + m;
-                let hz = 0.5 * length.abs() + r;
+                let (r, hz) = (radius.abs() + m, 0.5 * length.abs() + radius.abs() + m);
                 ([-r, -r, -hz], [r, r, hz])
             }
             SolidGeometry::Cup {
@@ -222,9 +202,7 @@ impl DynamicSolid {
                 )
             }
         };
-        // Transform all 8 local AABB corners into world space for an exact rotated conservative AABB.
-        let mut wlo = [f64::INFINITY; 3];
-        let mut whi = [f64::NEG_INFINITY; 3];
+        let (mut wlo, mut whi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for sx in [local_lo[0], local_hi[0]] {
             for sy in [local_lo[1], local_hi[1]] {
                 for sz in [local_lo[2], local_hi[2]] {
@@ -284,15 +262,9 @@ impl SolidReaction {
     /// Convert accumulated impulse over `dt` into a world-space spatial wrench `[tx, ty, tz, fx, fy, fz]`.
     #[inline]
     pub fn to_world_wrench(&self, dt: f64) -> SpatialVec {
-        let inv_dt = if dt > 1e-12 { 1.0 / dt } else { 0.0 };
-        [
-            self.angular_impulse[0] * inv_dt,
-            self.angular_impulse[1] * inv_dt,
-            self.angular_impulse[2] * inv_dt,
-            self.linear_impulse[0] * inv_dt,
-            self.linear_impulse[1] * inv_dt,
-            self.linear_impulse[2] * inv_dt,
-        ]
+        let s = if dt > 1e-12 { 1.0 / dt } else { 0.0 };
+        let (t, f) = (mul3(self.angular_impulse, s), mul3(self.linear_impulse, s));
+        [t[0], t[1], t[2], f[0], f[1], f[2]]
     }
 }
 
@@ -325,8 +297,18 @@ pub struct CouplingStepReport {
     pub rods_used_geode: bool,
     /// Whether implicit iMPM (`MpmIntegrator::ImplicitCg`) used a GEODE SPD preconditioner.
     pub mpm_used_geode: bool,
-    /// Whether any 3D Tet FEM body activated a GEODE 2.0 6-DOF preconditioner.
+    /// Whether any 3D Tet FEM body activated a GEODE 0006 BNN-deflated preconditioner.
     pub tet_used_geode: bool,
+    /// Whether `MatrixFreeContactAlSsn::solve_with_deflation` ran on active unilateral contacts.
+    pub contact_ssn_used: bool,
+    /// Number of contact-patch $V_{\partial\mathcal{A}}$ augmentations during this step.
+    pub contact_ssn_patch_augmentations: usize,
+    /// Number of Lanczos–Sturm Ritz injections during this step.
+    pub contact_ssn_ritz_injections: usize,
+    /// Whether zero-shot Dirac–Schur algebraic composition ran on active PHS coupling ports.
+    pub dirac_schur_used: bool,
+    /// Composed Dirac–Schur deflation basis rank used during this step.
+    pub dirac_schur_basis_rank: usize,
 }
 
 /// Project relative velocity `v_rel` onto the unilateral separating Coulomb friction cone for
@@ -350,6 +332,30 @@ pub(crate) fn project_coulomb_velocity(v_rel: [f64; 3], n: [f64; 3], mu: f64) ->
     }
 }
 
+#[inline]
+fn couple_point_with_solid(
+    pos: &mut [f64; 3],
+    vel: &mut [f64; 3],
+    mass: f64,
+    solid: &DynamicSolid,
+    (margin, mu, inv_dt): (f64, f64, f64),
+    reaction: &mut SolidReaction,
+) {
+    let sample = solid.query(*pos);
+    let pen = margin - sample.phi;
+    if pen > 0.0 {
+        let v_before = *vel;
+        let dp = mul3(sample.normal, pen);
+        *pos = add3(*pos, dp);
+        let v_rel_proj =
+            project_coulomb_velocity(sub3(v_before, sample.surface_vel), sample.normal, mu);
+        let v_after = add3(sample.surface_vel, v_rel_proj);
+        let dv_total = add3(sub3(v_after, v_before), mul3(dp, inv_dt));
+        *vel = v_after;
+        reaction.add_impulse_with_mass(*pos, solid.pose.trans, mul3(dv_total, -mass), mass);
+    }
+}
+
 /// Two-way couple a DEC cloth [`SurfaceState`] against moving [`DynamicSolid`]s over `dt`,
 /// returning exact per-solid reaction impulses (`len == solids.len()`).
 pub fn couple_cloth_with_solids(
@@ -363,34 +369,21 @@ pub fn couple_cloth_with_solids(
     if solids.is_empty() || !(dt.is_finite() && dt > 0.0) {
         return reactions;
     }
-    let area_mass = spec.operator().mass();
-    let inv_dt = 1.0 / dt;
-
+    let (area_mass, inv_dt) = (spec.operator().mass(), 1.0 / dt);
     for (vi, pos) in state.positions.iter_mut().enumerate() {
         if spec.pinned.get(vi).copied().unwrap_or(false) {
             continue;
         }
         let m = (spec.area_density * area_mass[vi]).max(1e-6);
-
-        for (si, solid) in solids.iter().enumerate() {
-            let sample = solid.query(*pos);
-            let pen = contact_margin - sample.phi;
-            if pen > 0.0 {
-                // Capture `v_before` per solid contact so touching multiple solids in one step
-                // strictly conserves momentum without double-counting prior impulses.
-                let v_before = state.velocities[vi];
-                let dp = mul3(sample.normal, pen);
-                *pos = add3(*pos, dp);
-                let v_rel = sub3(v_before, sample.surface_vel);
-                let v_rel_proj = project_coulomb_velocity(v_rel, sample.normal, solid.friction);
-                let v_after = add3(sample.surface_vel, v_rel_proj);
-                // Include positional correction velocity impulse for exact discrete momentum transfer.
-                let dv_total = add3(sub3(v_after, v_before), mul3(dp, inv_dt));
-                state.velocities[vi] = v_after;
-                let imp_on_solid = mul3(dv_total, -m);
-                reactions[si].add_impulse_at(*pos, solid.pose.trans, imp_on_solid);
-                reactions[si].added_mass += m;
-            }
+        for (solid, reaction) in solids.iter().zip(&mut reactions) {
+            couple_point_with_solid(
+                pos,
+                &mut state.velocities[vi],
+                m,
+                solid,
+                (contact_margin, solid.friction, inv_dt),
+                reaction,
+            );
         }
     }
     reactions
@@ -407,32 +400,22 @@ pub fn couple_rod_with_solids(
     if solids.is_empty() || !(dt.is_finite() && dt > 0.0) {
         return reactions;
     }
-    let r = rod.config.radius.max(1e-4);
-    let inv_dt = 1.0 / dt;
-
+    let (r, inv_dt) = (rod.config.radius.max(1e-4), 1.0 / dt);
     for i in 0..rod.positions.len() {
         let wi = rod.inv_masses[i];
         if wi <= 0.0 {
             continue;
         }
         let m = 1.0 / wi;
-        for (si, solid) in solids.iter().enumerate() {
-            let sample = solid.query(rod.positions[i]);
-            let pen = r - sample.phi;
-            if pen > 0.0 {
-                let v_before = rod.velocities[i];
-                let dp = mul3(sample.normal, pen);
-                rod.positions[i] = add3(rod.positions[i], dp);
-                let v_rel = sub3(v_before, sample.surface_vel);
-                let mu = 0.5 * (rod.config.friction + solid.friction);
-                let v_rel_proj = project_coulomb_velocity(v_rel, sample.normal, mu);
-                let v_after = add3(sample.surface_vel, v_rel_proj);
-                let dv_total = add3(sub3(v_after, v_before), mul3(dp, inv_dt));
-                rod.velocities[i] = v_after;
-                let imp_on_solid = mul3(dv_total, -m);
-                reactions[si].add_impulse_at(rod.positions[i], solid.pose.trans, imp_on_solid);
-                reactions[si].added_mass += m;
-            }
+        for (solid, reaction) in solids.iter().zip(&mut reactions) {
+            couple_point_with_solid(
+                &mut rod.positions[i],
+                &mut rod.velocities[i],
+                m,
+                solid,
+                (r, 0.5 * (rod.config.friction + solid.friction), inv_dt),
+                reaction,
+            );
         }
     }
     reactions
@@ -459,6 +442,8 @@ pub struct CoupledMultiphysicsWorld {
     pub cloth_contact_margin: f64,
     /// Enable triangle-level IPC self-collision for the coupled cloth surface.
     pub cloth_self_collision: bool,
+    /// Optional power-conserving Port-Hamiltonian coupling ports solved via zero-shot Dirac–Schur.
+    pub phs_ports: Vec<crate::port_hamiltonian::CouplingPort>,
 }
 
 impl Default for CoupledMultiphysicsWorld {
@@ -478,6 +463,7 @@ impl Default for CoupledMultiphysicsWorld {
             gravity: [0.0, -9.81, 0.0],
             cloth_contact_margin: 0.015,
             cloth_self_collision: false,
+            phs_ports: Vec::new(),
         }
     }
 }
@@ -544,24 +530,20 @@ impl CoupledMultiphysicsWorld {
     /// Canonical 1-based [`crate::arena::WorldArena`] `entity_id` matching
     /// [`crate::arena::WorldArena::sync_from_coupled`] for `owner`.
     pub fn arena_entity_id(&self, owner: SolidOwner) -> u32 {
+        let links = |n: usize| {
+            self.articulations
+                .iter()
+                .take(n)
+                .map(|a| a.skeleton.joints.len())
+                .sum::<usize>()
+        };
         match owner {
             SolidOwner::RigidBody(bi) => (bi + 1) as u32,
             SolidOwner::ArticulationLink { articulation, link } => {
-                let before: usize = self
-                    .articulations
-                    .iter()
-                    .take(articulation)
-                    .map(|a| a.skeleton.joints.len())
-                    .sum();
-                (self.rigid_bodies.len() + before + link + 1) as u32
+                (self.rigid_bodies.len() + links(articulation) + link + 1) as u32
             }
             SolidOwner::Kinematic(ki) => {
-                let art_links: usize = self
-                    .articulations
-                    .iter()
-                    .map(|a| a.skeleton.joints.len())
-                    .sum();
-                (self.rigid_bodies.len() + art_links + ki + 1) as u32
+                (self.rigid_bodies.len() + links(self.articulations.len()) + ki + 1) as u32
             }
         }
     }
@@ -569,8 +551,7 @@ impl CoupledMultiphysicsWorld {
     /// Advance all active physical subsystems by one coupled step `dt > 0` using the process-wide
     /// [`crate::accel::physics_accelerator`].
     pub fn step(&mut self, dt: f64) -> Result<CouplingStepReport, String> {
-        let accel = crate::accel::physics_accelerator();
-        self.step_with_accelerator(dt, &accel)
+        self.step_with_accelerator(dt, &crate::accel::physics_accelerator())
     }
 
     /// Advance all active physical subsystems by one coupled step `dt > 0` against an explicit
@@ -615,76 +596,114 @@ impl CoupledMultiphysicsWorld {
                 accumulate_reactions(&mut total_reactions, &fluid_reactions);
         }
 
-        // 3. Soft-surface / Cloth (Preconditioned L-BFGS + PlanarDatFilter IPC with L-BFGS fallback)
+        // 3. Soft-surface / Cloth (Dirac-Schur PHS ports + Contact AL-SSN + IPC L-BFGS)
+        let ipc_planes: Vec<crate::ipc::IpcObstacle> = self
+            .static_colliders
+            .iter()
+            .filter_map(|c| match *c {
+                Collider::Plane { normal, offset } => {
+                    let n = normalize_or(normal, [0.0, 1.0, 0.0]);
+                    Some(crate::ipc::IpcObstacle::Plane {
+                        point: mul3(n, offset),
+                        normal: n,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        let mut phs_integrated_rigid = false;
         if let Some((spec, state)) = &mut self.cloth {
             let mut cloth_spec = spec.clone();
             cloth_spec.gravity = self.gravity;
-            let ipc_planes: Vec<crate::ipc::IpcObstacle> = self
-                .static_colliders
-                .iter()
-                .filter_map(|c| match *c {
-                    Collider::Plane { normal, offset } => {
-                        let n = normalize_or(normal, [0.0, 1.0, 0.0]);
-                        Some(crate::ipc::IpcObstacle::Plane {
-                            point: mul3(n, offset),
-                            normal: n,
-                        })
+            if !self.phs_ports.is_empty() && !self.rigid_bodies.is_empty() {
+                let phs_bodies: Vec<_> = self
+                    .rigid_bodies
+                    .iter()
+                    .map(|b| crate::port_hamiltonian::PhsRigidBody {
+                        position: b.pose.trans,
+                        velocity: b.twist.v,
+                        mass: if b.is_dynamic() {
+                            1.0 / b.inv_mass
+                        } else {
+                            0.0
+                        },
+                        damping: 0.0,
+                    })
+                    .collect();
+                if let Ok(mut phs) = crate::port_hamiltonian::CoupledPhsWorld::new(
+                    phs_bodies,
+                    cloth_spec.clone(),
+                    state.clone(),
+                    self.phs_ports.clone(),
+                ) {
+                    phs.gravity = self.gravity;
+                    if let Ok((_, ds_rep)) = phs.step_dirac_schur(
+                        dt,
+                        accel.as_ref(),
+                        crate::accel::DiracSchurConfig::default(),
+                        400,
+                        1e-10,
+                    ) {
+                        *state = phs.surface_state;
+                        for (rb, pb) in self.rigid_bodies.iter_mut().zip(&phs.bodies) {
+                            if rb.is_dynamic() {
+                                (rb.pose.trans, rb.twist.v) = (pb.position, pb.velocity);
+                            }
+                        }
+                        (report.dirac_schur_used, report.dirac_schur_basis_rank) =
+                            (true, ds_rep.basis_rank);
+                        phs_integrated_rigid = true;
                     }
-                    _ => None,
-                })
-                .collect();
-            let ipc_cfg = crate::ipc::IpcConfig {
-                d_hat: self.cloth_contact_margin.max(1e-3),
-                kappa: 250.0,
-                enable_self_collision: self.cloth_self_collision,
-                ccd_eta: 0.85,
-                ..Default::default()
-            };
-            let opt_cfg = crate::accel::OptimizeConfig {
-                max_iters: 24,
-                grad_tol: 1e-4,
-                require_monotone_descent: true,
-            };
-            let ctx = crate::accel::SolveContext::default();
-            let lbfgs_fb = Arc::new(crate::accel::LbfgsPhysicsOptimizer::default());
-            let geode_driver = accel.is_active().then(|| {
-                crate::ipc::build_surface_ipc_driver(
-                    &cloth_spec,
-                    &ipc_planes,
-                    Arc::clone(accel),
-                    Arc::clone(&lbfgs_fb) as Arc<dyn crate::accel::PhysicsOptimizer>,
-                    true,
-                )
-            });
-            let active_opt: &dyn crate::accel::PhysicsOptimizer = match geode_driver.as_ref() {
-                Some(d) => d,
-                None => lbfgs_fb.as_ref(),
-            };
-            let step_res = crate::ipc::step_surface_ipc(
-                &cloth_spec,
-                state,
-                dt,
-                &ipc_planes,
-                ipc_cfg,
-                active_opt,
-                &opt_cfg,
-                &ctx,
-            )
-            .or_else(|_| {
-                crate::ipc::step_surface_ipc(
-                    &cloth_spec,
-                    state,
-                    dt,
-                    &ipc_planes,
-                    ipc_cfg,
-                    lbfgs_fb.as_ref(),
-                    &opt_cfg,
-                    &ctx,
-                )
-            });
-            if let Ok((next, outcome)) = step_res {
-                *state = next;
-                report.cloth_used_geode = geode_driver.is_some() && !outcome.fallback_used;
+                }
+            }
+            if !phs_integrated_rigid || !ipc_planes.is_empty() {
+                let ipc_cfg = crate::ipc::IpcConfig {
+                    d_hat: self.cloth_contact_margin.max(1e-3),
+                    kappa: 250.0,
+                    enable_self_collision: self.cloth_self_collision,
+                    ccd_eta: 0.85,
+                    ..Default::default()
+                };
+                let opt_cfg = crate::accel::OptimizeConfig {
+                    max_iters: 24,
+                    grad_tol: 1e-4,
+                    require_monotone_descent: true,
+                };
+                let ctx = crate::accel::SolveContext::default();
+                let lbfgs_fb = Arc::new(crate::accel::LbfgsPhysicsOptimizer::default());
+                let geode_driver = accel.is_active().then(|| {
+                    crate::ipc::build_surface_ipc_driver(
+                        &cloth_spec,
+                        &ipc_planes,
+                        Arc::clone(accel),
+                        Arc::clone(&lbfgs_fb) as Arc<dyn crate::accel::PhysicsOptimizer>,
+                        true,
+                    )
+                });
+                let active_opt: &dyn crate::accel::PhysicsOptimizer =
+                    geode_driver.as_ref().map_or(lbfgs_fb.as_ref(), |d| d);
+                let run_ipc = |opt: &dyn crate::accel::PhysicsOptimizer| {
+                    crate::ipc::step_surface_ipc_with_contact_al(
+                        &cloth_spec,
+                        state,
+                        dt,
+                        &ipc_planes,
+                        opt,
+                        (ipc_cfg, &opt_cfg, &ctx),
+                        accel.as_ref(),
+                    )
+                };
+                if let Ok((next, outcome, al_opt)) =
+                    run_ipc(active_opt).or_else(|_| run_ipc(lbfgs_fb.as_ref()))
+                {
+                    *state = next;
+                    report.cloth_used_geode = geode_driver.is_some() && !outcome.fallback_used;
+                    if let Some(al) = al_opt {
+                        report.contact_ssn_used = true;
+                        report.contact_ssn_patch_augmentations = al.patch_augmentations;
+                        report.contact_ssn_ritz_injections = al.ritz_injections;
+                    }
+                }
             }
             let cloth_reactions =
                 couple_cloth_with_solids(spec, state, &solids, dt, self.cloth_contact_margin);
@@ -703,21 +722,7 @@ impl CoupledMultiphysicsWorld {
 
         // 4b. 3D Volumetric Stable Neo-Hookean Tet FEM <-> DynamicSolids
         if !self.tet_bodies.is_empty() {
-            let tet_planes: Vec<crate::ipc::IpcObstacle> = self
-                .static_colliders
-                .iter()
-                .filter_map(|c| match *c {
-                    Collider::Plane { normal, offset } => {
-                        let n = normalize_or(normal, [0.0, 1.0, 0.0]);
-                        Some(crate::ipc::IpcObstacle::Plane {
-                            point: mul3(n, offset),
-                            normal: n,
-                        })
-                    }
-                    _ => None,
-                })
-                .collect();
-            let tet_ipc = (!tet_planes.is_empty()).then_some(crate::ipc::IpcConfig {
+            let tet_ipc = (!ipc_planes.is_empty()).then_some(crate::ipc::IpcConfig {
                 d_hat: self.cloth_contact_margin.max(1e-3),
                 kappa: 500.0,
                 enable_self_collision: false,
@@ -736,7 +741,7 @@ impl CoupledMultiphysicsWorld {
                     &tspec,
                     state,
                     dt,
-                    &tet_planes,
+                    &ipc_planes,
                     tet_ipc,
                     accel,
                     &tet_opt,
@@ -805,10 +810,11 @@ impl CoupledMultiphysicsWorld {
                     kind,
                 });
             }
-            let r_char = solid_char_radius(&solid.geometry);
-            let m_added = reaction.added_mass.max(0.0);
+            let (r_char, m_added) = (
+                solid_char_radius(&solid.geometry),
+                reaction.added_mass.max(0.0),
+            );
             let i_added = 0.4 * m_added * r_char * r_char;
-
             match solid.owner {
                 SolidOwner::ArticulationLink { articulation, link } => {
                     if let Some(art) = self.articulations.get_mut(articulation) {
@@ -818,13 +824,16 @@ impl CoupledMultiphysicsWorld {
                             .get(link)
                             .map_or(1.0, |j| j.inertia.mass.max(1e-3));
                         let i_link = (0.4 * m_link * r_char * r_char).max(1e-5);
-                        let alpha_lin = m_link / (m_link + m_added);
-                        let alpha_ang = i_link / (i_link + i_added);
-                        let lin_stab = mul3(reaction.linear_impulse, alpha_lin);
-                        let ang_stab = mul3(reaction.angular_impulse, alpha_ang);
-                        let link_origin = art.link_poses()[link].trans;
-                        let r_shift = sub3(solid.pose.trans, link_origin);
-                        let inv_dt = 1.0 / dt;
+                        let (alpha_lin, alpha_ang) =
+                            (m_link / (m_link + m_added), i_link / (i_link + i_added));
+                        let (lin_stab, ang_stab) = (
+                            mul3(reaction.linear_impulse, alpha_lin),
+                            mul3(reaction.angular_impulse, alpha_ang),
+                        );
+                        let (r_shift, inv_dt) = (
+                            sub3(solid.pose.trans, art.link_poses()[link].trans),
+                            1.0 / dt,
+                        );
                         let f = mul3(lin_stab, inv_dt);
                         let t = add3(mul3(ang_stab, inv_dt), cross3(r_shift, f));
                         art.add_external_wrench_world(link, [t[0], t[1], t[2], f[0], f[1], f[2]]);
@@ -834,10 +843,8 @@ impl CoupledMultiphysicsWorld {
                     if let Some(body) = self.rigid_bodies.get_mut(bi)
                         && body.is_dynamic()
                     {
-                        let m_solid = 1.0 / body.inv_mass;
-                        let inv_m_eff = 1.0 / (m_solid + m_added);
+                        let inv_m_eff = 1.0 / (1.0 / body.inv_mass + m_added);
                         body.twist.v = add3(body.twist.v, mul3(reaction.linear_impulse, inv_m_eff));
-
                         let ang_local =
                             body.pose.rot.inverse().rotate_vec(reaction.angular_impulse);
                         let dw_local = std::array::from_fn(|k| {
@@ -860,15 +867,31 @@ impl CoupledMultiphysicsWorld {
         for art in &mut self.articulations {
             art.step(dt, &self.static_colliders, &mut self.rigid_bodies);
         }
-        let rigid_events = step_rigid_bodies_xpbd(
-            &mut self.rigid_bodies,
-            &self.static_colliders,
-            self.gravity,
-            dt,
-            2,
-        );
-        report.impulse_events.extend(rigid_events);
-
+        if !phs_integrated_rigid {
+            let rigid_events = step_rigid_bodies_xpbd(
+                &mut self.rigid_bodies,
+                &self.static_colliders,
+                self.gravity,
+                dt,
+                2,
+            );
+            report.impulse_events.extend(rigid_events);
+        }
+        if !report.contact_ssn_used
+            && !report.impulse_events.is_empty()
+            && !self.rigid_bodies.is_empty()
+        {
+            let mut arena = crate::arena::WorldArena::default();
+            arena.sync_from_coupled_with_report(self, &report, dt, 0, 0.0);
+            let mut cache = crate::accel::AmortizedDeflationCache::default();
+            if let Ok(Some(al)) =
+                arena.step_active_contacts_al_ssn(accel.as_ref(), &mut cache, Default::default())
+            {
+                report.contact_ssn_used = true;
+                report.contact_ssn_patch_augmentations = al.patch_augmentations;
+                report.contact_ssn_ritz_injections = al.ritz_injections;
+            }
+        }
         Ok(report)
     }
 }
@@ -908,7 +931,7 @@ fn len3(a: [f64; 3]) -> f64 {
 fn normalize_or(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
     let l = len3(v);
     if l > 1e-12 && l.is_finite() {
-        [v[0] / l, v[1] / l, v[2] / l]
+        mul3(v, 1.0 / l)
     } else {
         fallback
     }
@@ -1388,59 +1411,35 @@ mod tests {
     #[test]
     fn coupled_step_routes_three_domains_and_syncs_arena_contact_boundaries() {
         use crate::accel::{
-            MeshStepProblem, PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind,
-            SolverDescriptor, SpdOperator, ZeroModelAccelerator,
+            PhysicsAccelerator, SimSolveResult, SolverBackendKind, SolverDescriptor,
+            ZeroModelAccelerator,
         };
         use crate::arena::{ArenaSolverDomain, GeodeNodeRole, WorldArena};
 
-        struct DiagSpd(Vec<f64>);
-        impl SpdOperator for DiagSpd {
-            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
-                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
-                    *z = ri * di;
-                }
-                Ok(())
-            }
-        }
         struct MockCoupledAccel;
         impl PhysicsAccelerator for MockCoupledAccel {
             fn descriptor(&self) -> SolverDescriptor {
                 SolverDescriptor {
-                    id: "test.coupled.diag".into(),
-                    name: "MockCoupledDiag".into(),
+                    id: "test.coupled.geode0006".into(),
+                    name: "MockCoupledGeode0006".into(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".into(),
+                    version: "0006".into(),
                 }
             }
-            fn build_mesh_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                problem: &MeshStepProblem<'_>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                let inv: Vec<f64> = problem
-                    .inv_mass
-                    .iter()
-                    .map(|&im| (f64::from(im) * f64::from(problem.dt * problem.dt)).max(1e-6))
-                    .collect();
-                Some(Ok(Box::new(DiagSpd(inv))))
-            }
-            fn build_graph_preconditioner(
-                &self,
-                graph: &PhysicsGraph,
-                _g_phys: &[[f32; 3]],
-                _g_ang: Option<&[[f32; 3]]>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                let mut inv = Vec::with_capacity(graph.num_nodes * 3);
-                for (m, &free) in graph.d_phys.iter().zip(&graph.free_mask) {
-                    for a in 0..3 {
-                        inv.push(if free {
-                            1.0 / f64::from(m[a * 3 + a]).max(1e-6)
-                        } else {
-                            0.0
-                        });
-                    }
-                }
-                Some(Ok(Box::new(DiagSpd(inv))))
+                op: &crate::accel::DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<crate::accel::DeflationBasis>> {
+                let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+                Some(crate::accel::DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
 
@@ -1693,6 +1692,86 @@ mod tests {
         assert_eq!(
             arena.bodies.len(),
             world.fracture.as_ref().unwrap().pieces.len()
+        );
+    }
+
+    #[test]
+    fn coupled_multiphysics_world_executes_contact_al_ssn_and_dirac_schur_e2e() {
+        let side = 4usize;
+        let mut verts = Vec::with_capacity(side * side);
+        let mut tris = Vec::new();
+        for r in 0..side {
+            for c in 0..side {
+                verts.push([c as f64 * 0.15, 0.005, r as f64 * 0.15]);
+            }
+        }
+        for r in 0..side - 1 {
+            for c in 0..side - 1 {
+                let a = (r * side + c) as u32;
+                let (b, d, e) = (a + 1, a + side as u32, a + side as u32 + 1);
+                tris.push([a, b, e]);
+                tris.push([a, e, d]);
+            }
+        }
+        let mut spec =
+            SurfaceMeshSpec::try_new(verts.clone(), tris, crate::world::DEFAULT_STEP_FLICKS)
+                .unwrap();
+        spec.stretch_stiffness = 200.0;
+        spec.area_density = 1.0;
+        let state = spec.initial_state();
+
+        // 1. Cloth falling onto floor plane -> executes MatrixFreeContactAlSsn::solve_with_deflation.
+        let mut world_contact = CoupledMultiphysicsWorld {
+            cloth: Some((spec.clone(), state.clone())),
+            static_colliders: vec![Collider::Plane {
+                normal: [0.0, 1.0, 0.0],
+                offset: 0.0,
+            }],
+            gravity: [0.0, -9.81, 0.0],
+            cloth_contact_margin: 0.02,
+            ..Default::default()
+        };
+        let rep_c = world_contact.step(1.0 / 60.0).unwrap();
+        assert!(
+            rep_c.contact_ssn_used,
+            "CoupledMultiphysicsWorld must execute MatrixFreeContactAlSsn on active floor contact"
+        );
+        assert!(
+            world_contact
+                .cloth
+                .as_ref()
+                .unwrap()
+                .1
+                .positions
+                .iter()
+                .all(|p| p[1] > -1e-6),
+            "cloth penetrated floor plane"
+        );
+
+        // 2. Cloth coupled to dynamic rigid body via PHS Dirac port -> executes zero-shot Dirac-Schur.
+        let rb = RigidBody::dynamic_sphere([0.22, 0.25, 0.22], [0.0, -0.4, 0.0], 0.1, 1.5);
+        let port = crate::port_hamiltonian::CouplingPort {
+            a: crate::port_hamiltonian::PortEndpoint::RigidBody(0),
+            b: crate::port_hamiltonian::PortEndpoint::SurfaceVertex(5),
+            rest_offset: sub3(rb.pose.trans, verts[5]),
+            stiffness: 1.0e4,
+            damping: 0.0,
+        };
+        let mut world_ds = CoupledMultiphysicsWorld {
+            rigid_bodies: vec![rb],
+            cloth: Some((spec, state)),
+            phs_ports: vec![port],
+            gravity: [0.0; 3],
+            ..Default::default()
+        };
+        let rep_ds = world_ds.step(1.0 / 60.0).unwrap();
+        assert!(
+            rep_ds.dirac_schur_used && rep_ds.dirac_schur_basis_rank > 0,
+            "CoupledMultiphysicsWorld with phs_ports must execute Dirac-Schur: {rep_ds:?}"
+        );
+        assert!(
+            world_ds.cloth.as_ref().unwrap().1.velocities[5][1] < 0.0,
+            "Dirac port must pull attached cloth vertex downward with descending rigid body"
         );
     }
 }

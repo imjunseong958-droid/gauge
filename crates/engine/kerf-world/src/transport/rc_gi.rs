@@ -4,7 +4,7 @@
 //! thin-wall light leaking), splits equal-area nested octahedral rays across a 3-level spatial
 //! hierarchy (`8 -> 32 -> 128` directional bins), merges top-down with exact opaque occlusion,
 //! and solves the infinite-bounce surface radiosity equilibrium via `ScalarSpdPreconditioner`
-//! (automatically accelerated by `GEODE 0003` when installed).
+//! (automatically accelerated by `GEODE 0006` when installed).
 
 use super::{
     add3, dot3, ground_albedo_at, mul3, normalize_or, DirectLightEnv, GiIrradianceLookup,
@@ -82,7 +82,7 @@ pub struct SplitRadianceCascades3D {
 impl SplitRadianceCascades3D {
     /// Build the sparse 3D Split Radiance Cascades cache around visible primary hits `(p, n)`.
     /// When `bounces >= 2`, appends the infinite-bounce surface radiosity DSA tail solved via
-    /// `ScalarSpdPreconditioner` (dispatched to `GEODE 0003` when active).
+    /// `ScalarSpdPreconditioner` (dispatched to `GEODE 0006` when active).
     pub fn build(
         scene: &GiSceneRef<'_>,
         visible_hits: &[([f64; 3], [f64; 3])],

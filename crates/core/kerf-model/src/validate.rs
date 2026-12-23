@@ -221,6 +221,18 @@ impl Validator<'_> {
                 );
             }
         }
+        if world.clock_strata.as_deref().is_some_and(|s| !s.is_valid()) {
+            self.error(
+                "world.clock_strata",
+                id,
+                format!("sequence `{id}` has a zero-Hz clock stratum"),
+            );
+        }
+        if let Some(p) = &world.physics {
+            for (code, msg) in p.validate_issues(id.as_str()) {
+                self.error(code, id, msg);
+            }
+        }
     }
 
     fn ids(&mut self) {

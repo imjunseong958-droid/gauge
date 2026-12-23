@@ -17,9 +17,8 @@ use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::skel::{JointSpec, JointType, LinkInertia, Skeleton};
 use kerf_geom::sop::{seed_box, voronoi_fracture};
 use kerf_sim::accel::{
-    MeshStepProblem, OptimizeConfig, PhysicsAccelerator, PhysicsOptimizer,
-    PreconditionedVariationalDriver, SimSolveResult, SolveContext, SolverBackendKind,
-    SolverDescriptor, SpdOperator,
+    OptimizeConfig, PhysicsAccelerator, PhysicsOptimizer, PreconditionedVariationalDriver,
+    SimSolveResult, SolveContext, SolverBackendKind, SolverDescriptor,
 };
 use kerf_sim::articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, ArticulationConfig, ArticulationState,
@@ -267,16 +266,6 @@ fn bench_a3_kkt_and_hydroelastic() {
     );
 }
 
-struct DiagScaleSpd(Vec<f64>);
-impl SpdOperator for DiagScaleSpd {
-    fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
-        for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
-            *zi = ri * di;
-        }
-        Ok(())
-    }
-}
-
 struct SteepDescentAccel;
 impl PhysicsAccelerator for SteepDescentAccel {
     fn descriptor(&self) -> SolverDescriptor {
@@ -285,19 +274,22 @@ impl PhysicsAccelerator for SteepDescentAccel {
             name: "SteepDescentAccel".into(),
             kind: SolverBackendKind::EmbeddedAccelerator,
             deterministic: true,
-            version: "0.1.0".into(),
+            version: "0006".into(),
         }
     }
-    fn build_mesh_preconditioner(
+    fn build_deflation_basis(
         &self,
-        problem: &MeshStepProblem<'_>,
-    ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-        let diag = problem
-            .inv_mass
-            .iter()
-            .map(|&im| if im > 0.0 { 2e-4 } else { 0.0 })
-            .collect();
-        Some(Ok(Box::new(DiagScaleSpd(diag))))
+        op: &kerf_sim::accel::DimensionlessOperatorSpec,
+        v_null: &[Vec<f64>],
+    ) -> Option<SimSolveResult<kerf_sim::accel::DeflationBasis>> {
+        let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+        Some(kerf_sim::accel::DeflationBasis::from_raw_columns(
+            op,
+            &[col],
+            v_null,
+            1,
+            2.0 / 3.0,
+        ))
     }
 }
 

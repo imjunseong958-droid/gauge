@@ -12,7 +12,7 @@
 //!   via `v_p = (1 - alpha) v_pic + alpha (v_p + v_pic - v_prev_pic)` with smooth boundary taper
 //!   near domain walls, preserving high-energy liquid splashes while keeping APIC affine `C_p`.
 
-use super::transfer::{build_impm_physics_graph, Bands, Stencil, PER_THREAD};
+use super::transfer::{build_impm_bnn_operator, Bands, Stencil, PER_THREAD};
 use super::{
     det33, kirchhoff_stress, lame_params, mul33, mul33_t, svd33, MpmMaterial, MpmParticle,
     MpmSolver, M3, ZERO3,
@@ -474,7 +474,7 @@ pub(super) fn substep_implicit_or_flip(
                 }
             }
 
-            let accel_op = if n_act >= 24
+            let accel_op: Option<Box<dyn crate::accel::SpdOperator>> = if n_act >= 24
                 && let Some(acc) = accel.filter(|a| a.is_active())
             {
                 let mut grid_stiff = vec![0.0f64; n_cells];
@@ -490,16 +490,19 @@ pub(super) fn substep_implicit_or_flip(
                     .iter()
                     .map(|&idx| (grid_stiff[idx] as f32).max(1e-4))
                     .collect();
-                let (graph, g_phys) = build_impm_physics_graph(
-                    impm_grid.dims,
-                    dx,
-                    &active_nodes,
-                    &solver.grid_mass,
+                let axiom = if matches!(material, MpmMaterial::Liquid { .. }) {
+                    crate::accel::AxiomMask::ELASTICITY | crate::accel::AxiomMask::STOKES
+                } else {
+                    crate::accel::AxiomMask::ELASTICITY
+                };
+                build_impm_bnn_operator(
+                    (impm_grid.dims, dx, impm_grid.pad, impm_grid.hi),
+                    impm_grid.active_nodes,
+                    impm_grid.grid_mass,
                     &node_stiff,
-                    &rhs,
-                );
-                acc.build_graph_preconditioner(&graph, &g_phys, None)
-                    .and_then(Result::ok)
+                    axiom,
+                    acc,
+                )
             } else {
                 None
             };
@@ -1083,43 +1086,34 @@ mod tests {
     #[test]
     fn mpm_implicit_cg_step_coupled_with_accelerator_activates_preconditioner() {
         use crate::accel::{
-            PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
-            SpdOperator,
+            DeflationBasis, DimensionlessOperatorSpec, PhysicsAccelerator, SimSolveResult,
+            SolverBackendKind, SolverDescriptor,
         };
 
-        struct DiagGraphSpd(Vec<f64>);
-        impl SpdOperator for DiagGraphSpd {
-            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
-                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
-                    *z = ri * di;
-                }
-                Ok(())
-            }
-        }
         struct MockImpmAccel;
         impl PhysicsAccelerator for MockImpmAccel {
             fn descriptor(&self) -> SolverDescriptor {
                 SolverDescriptor {
-                    id: "test.impm.diag".into(),
-                    name: "MockImpmDiag".into(),
+                    id: "test.impm.geode0006".into(),
+                    name: "MockImpmGeode0006".into(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".into(),
+                    version: "0006".into(),
                 }
             }
-            fn build_graph_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                graph: &PhysicsGraph,
-                _g_phys: &[[f32; 3]],
-                _g_ang: Option<&[[f32; 3]]>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                let mut inv = Vec::with_capacity(graph.num_nodes * 3);
-                for d in &graph.d_phys {
-                    for &diag in &[d[0], d[4], d[8]] {
-                        inv.push(1.0 / f64::from(diag.max(1e-6)));
-                    }
-                }
-                Some(Ok(Box::new(DiagGraphSpd(inv))))
+                op: &DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+                Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
 

@@ -728,6 +728,169 @@ impl DeflationBasis {
     }
 }
 
+/// Block-diagonal GEODE 0006 BNN-deflated saddle-point preconditioner $\operatorname{blkdiag}(P_u, P_p)$
+/// implementing [`crate::accel::SaddlePreconditioner`] for symmetric indefinite MINRES solves.
+pub struct BnnSaddlePreconditioner {
+    pub primal: super::OwnedBnnDeflatedOperator,
+    pub dual: super::OwnedBnnDeflatedOperator,
+}
+
+impl BnnSaddlePreconditioner {
+    pub fn new(
+        primal: super::OwnedBnnDeflatedOperator,
+        dual: super::OwnedBnnDeflatedOperator,
+    ) -> Self {
+        Self { primal, dual }
+    }
+}
+
+impl crate::accel::SaddlePreconditioner for BnnSaddlePreconditioner {
+    fn apply_saddle(
+        &self,
+        r_u: &[f64],
+        r_p: &[f64],
+        z_u: &mut [f64],
+        z_p: &mut [f64],
+    ) -> SimSolveResult<()> {
+        self.primal.apply_spd(r_u, z_u)?;
+        self.dual.apply_spd(r_p, z_p)
+    }
+}
+
+impl DimensionlessOperatorSpec {
+    /// Whiten a native 1-DOF [`crate::accel::SparseSpdScalarSystem`] directly into a scalar
+    /// [`DimensionlessOperatorSpec`] (zero 3-DOF padding).
+    pub fn from_scalar_system(
+        sys: &crate::accel::SparseSpdScalarSystem,
+        axiom_mask: crate::accel::AxiomMask,
+    ) -> SimSolveResult<Self> {
+        let n = sys.n;
+        let mut triplets = Vec::with_capacity(n + sys.edges.len() * 2);
+        let mut free_mask = Vec::with_capacity(n);
+        for (i, &d) in sys.diag.iter().enumerate().take(n) {
+            let free = d.is_finite() && d > 1e-18;
+            free_mask.push(free);
+            triplets.push((i, i, if free { d } else { 1.0 }));
+        }
+        for &(u, v, w, _, _) in &sys.edges {
+            let (ui, vi) = (u as usize, v as usize);
+            if ui < n
+                && vi < n
+                && ui != vi
+                && w.is_finite()
+                && w > 0.0
+                && free_mask[ui]
+                && free_mask[vi]
+            {
+                triplets.push((ui, vi, -w));
+                triplets.push((vi, ui, -w));
+            }
+        }
+        let k_mat = CsrMatrix::from_triplets(n, n, &triplets)
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+        Self::from_csr(&k_mat, sys.node_pos.clone(), free_mask, 0, axiom_mask)
+    }
+}
+
+fn free_com(positions: &[[f64; 3]], active: impl Fn(usize) -> bool) -> Option<[f64; 3]> {
+    let (mut com, mut cnt) = ([0.0f64; 3], 0.0f64);
+    for (i, p) in positions.iter().enumerate() {
+        if active(i) {
+            for a in 0..3 {
+                com[a] += p[a];
+            }
+            cnt += 1.0;
+        }
+    }
+    (cnt > 0.0).then(|| [com[0] / cnt, com[1] / cnt, com[2] / cnt])
+}
+
+#[inline]
+fn rot_cross(axis: usize, r: [f64; 3]) -> [f64; 3] {
+    match axis {
+        0 => [0.0, -r[2], r[1]],
+        1 => [r[2], 0.0, -r[0]],
+        _ => [-r[1], r[0], 0.0],
+    }
+}
+
+/// Construct deterministic linearized 3D rigid-body near-nullspace columns (up to 6 modes:
+/// 3 translations + 3 centered rotations) over `positions` (`len == n`) with `free_mask` (`len == 3*n`).
+pub fn rigid_body_nullspace_3dof(positions: &[[f64; 3]], free_mask: &[bool]) -> Vec<Vec<f64>> {
+    let (n, d) = (positions.len(), 3 * positions.len());
+    if n == 0 || free_mask.len() != d {
+        return Vec::new();
+    }
+    let Some(com) = free_com(positions, |i| {
+        free_mask[3 * i] || free_mask[3 * i + 1] || free_mask[3 * i + 2]
+    }) else {
+        return Vec::new();
+    };
+    let mut cols = Vec::with_capacity(6);
+    for a in 0..3 {
+        let mut col = vec![0.0f64; d];
+        for i in 0..n {
+            if free_mask[3 * i + a] {
+                col[3 * i + a] = 1.0;
+            }
+        }
+        if col.iter().any(|&v| v != 0.0) {
+            cols.push(col);
+        }
+    }
+    for axis in 0..3 {
+        let (mut col, mut n2) = (vec![0.0f64; d], 0.0);
+        for (i, p) in positions.iter().enumerate() {
+            let rot = rot_cross(axis, [p[0] - com[0], p[1] - com[1], p[2] - com[2]]);
+            for a in 0..3 {
+                if free_mask[3 * i + a] {
+                    col[3 * i + a] = rot[a];
+                    n2 += rot[a] * rot[a];
+                }
+            }
+        }
+        if n2 > 1e-16 {
+            cols.push(col);
+        }
+    }
+    cols
+}
+
+/// Construct deterministic linearized 6-DOF rigid-body near-nullspace columns (`len == 6*n`,
+/// layout `[tx, ty, tz, rx, ry, rz]` per body) over `positions` masked by `pinned`.
+pub fn rigid_body_nullspace_6dof(positions: &[[f64; 3]], pinned: &[bool]) -> Vec<Vec<f64>> {
+    let (n, d) = (positions.len(), 6 * positions.len());
+    if n == 0 || pinned.len() != n {
+        return Vec::new();
+    }
+    let Some(com) = free_com(positions, |i| !pinned[i]) else {
+        return Vec::new();
+    };
+    let mut cols = Vec::with_capacity(6);
+    for a in 0..3 {
+        let mut col = vec![0.0f64; d];
+        for i in 0..n {
+            if !pinned[i] {
+                col[6 * i + a] = 1.0;
+            }
+        }
+        cols.push(col);
+    }
+    for axis in 0..3 {
+        let mut col = vec![0.0f64; d];
+        for (i, p) in positions.iter().enumerate() {
+            if pinned[i] {
+                continue;
+            }
+            let rot = rot_cross(axis, [p[0] - com[0], p[1] - com[1], p[2] - com[2]]);
+            col[6 * i..6 * i + 3].copy_from_slice(&rot);
+            col[6 * i + 3 + axis] = 1.0;
+        }
+        cols.push(col);
+    }
+    cols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

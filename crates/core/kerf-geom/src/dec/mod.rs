@@ -22,6 +22,7 @@
 //! to `0.0` under `apply_*`.
 
 mod complex;
+mod hodge;
 pub use complex::{CellComplex, CochainField, CochainGrade, CsrMatrix, HodgeStar};
 
 use std::fmt;

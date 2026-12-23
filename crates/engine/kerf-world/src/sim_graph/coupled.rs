@@ -147,6 +147,33 @@ pub enum FluidTurbulenceSpec {
         #[serde(default)]
         energy_budget_eta: f32,
     },
+    SymplecticReservoirSgs {
+        #[serde(default = "default_symp_gamma_helical")]
+        gamma_helical: f64,
+        #[serde(default = "default_symp_gamma_curl")]
+        gamma_curl: f64,
+        #[serde(default = "default_symp_eddy_viscosity")]
+        eddy_viscosity: f64,
+        #[serde(default = "default_symp_t_sgs_scale")]
+        t_sgs_scale: f64,
+        #[serde(default)]
+        vorticity_mode: bool,
+        #[serde(default)]
+        seed: u64,
+    },
+}
+
+fn default_symp_gamma_helical() -> f64 {
+    0.25
+}
+fn default_symp_gamma_curl() -> f64 {
+    0.15
+}
+fn default_symp_eddy_viscosity() -> f64 {
+    0.02
+}
+fn default_symp_t_sgs_scale() -> f64 {
+    0.25
 }
 
 impl FluidTurbulenceSpec {
@@ -163,6 +190,28 @@ impl FluidTurbulenceSpec {
                 viscosity,
                 energy_budget_eta,
             })),
+            Self::SymplecticReservoirSgs {
+                gamma_helical,
+                gamma_curl,
+                eddy_viscosity,
+                t_sgs_scale,
+                vorticity_mode,
+                seed,
+            } => Some(TurbulenceModel::SymplecticReservoirSgs(
+                kerf_sim::fluid::SymplecticReservoirSgsConfig {
+                    gamma_helical,
+                    gamma_curl,
+                    eddy_viscosity,
+                    t_sgs_scale,
+                    field_mode: if vorticity_mode {
+                        kerf_sim::fluid::SymplecticFieldMode::Vorticity
+                    } else {
+                        kerf_sim::fluid::SymplecticFieldMode::Velocity
+                    },
+                    seed,
+                    ..kerf_sim::fluid::SymplecticReservoirSgsConfig::default()
+                },
+            )),
         }
     }
 }
@@ -449,9 +498,11 @@ pub(crate) fn run_tet_fem_sim(
     base_dir: &std::path::Path,
 ) -> Result<super::SimReport> {
     use kerf_interchange::usd::{UsdMesh, UsdPrim, UsdStage};
-    use kerf_sim::accel::{physics_accelerator, OptimizeConfig};
+    use kerf_sim::accel::{
+        default_physics_optimizer, physics_accelerator, OptimizeConfig, SolveContext,
+    };
     use kerf_sim::ipc::{IpcConfig, IpcObstacle};
-    use kerf_sim::{step_tet_fem_with_accelerator, TetMeshSpec};
+    use kerf_sim::{step_tet_fem, TetMeshSpec};
 
     let frames = spec_in.frames.max(1);
     let fps = if spec_in.fps.is_finite() && spec_in.fps > 0.0 {
@@ -489,14 +540,28 @@ pub(crate) fn run_tet_fem_sim(
         enable_self_collision: false,
         ..IpcConfig::default()
     });
+    let ipc = ipc_cfg.map(|cfg| (obstacles.as_slice(), cfg));
     let accel = physics_accelerator();
+    let optimizer = default_physics_optimizer(accel.is_active().then_some(&accel));
     let opt_cfg = OptimizeConfig::default();
+    let ctx = SolveContext::default();
     let mut max_speed = 0.0f64;
-    for _ in 0..frames {
-        for _ in 0..substeps {
-            let _ = step_tet_fem_with_accelerator(
-                &tet, &mut state, dt, &obstacles, ipc_cfg, &accel, &opt_cfg,
-            );
+    for frame in 0..frames {
+        for sub in 0..substeps {
+            step_tet_fem(
+                &tet,
+                &mut state,
+                dt,
+                ipc,
+                optimizer.as_ref(),
+                &opt_cfg,
+                &ctx,
+            )
+            .map_err(|e| {
+                EngineError::msg(format!(
+                    "tet_fem step failed at frame {frame} substep {sub}: {e}"
+                ))
+            })?;
         }
         for v in &state.velocities {
             let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();

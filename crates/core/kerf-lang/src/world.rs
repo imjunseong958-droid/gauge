@@ -21,10 +21,13 @@
 //! the shortest decimal that reads back as the same number. A value an object `has` or `said`
 //! is `none`, `true`, `false`, a number, or quoted text, which is always quoted.
 
+mod physics;
+
 use crate::lex::{Arg, Atom, Line};
 use crate::text::{number, quote, Fields};
 use kerf_model::world::{AutoLight, Entity, LensKey, LightSaid, PoseKey, Said};
 use kerf_model::{Diagnostic, Id, World};
+use physics::{print_physics, read_physics_entry, read_physics_header};
 use std::fmt::Write as _;
 
 type Step<T = ()> = Result<T, Diagnostic>;
@@ -134,6 +137,9 @@ pub(crate) fn print_world(out: &mut String, world: &World, depth: usize) {
             out.push('\n');
         }
     }
+    if let Some(physics) = world.physics.as_deref() {
+        print_physics(out, physics, depth + 1);
+    }
 }
 
 /// The script command that gives a sequence `world`: `world set`, with the lines of the world
@@ -162,6 +168,26 @@ pub(crate) fn read_world(line: &Line, from: usize, body: &[Line]) -> Step<World>
 /// The fields of a `world` line after its word, each with a space before it.
 fn header_fields(world: &World) -> String {
     let mut out = String::new();
+    if world.frame.is_metric_y_up() {
+        write!(out, " frame={}", world.frame.id()).expect("writing to a String cannot fail");
+    }
+    if let Some(strata) = world.clock_strata.as_deref() {
+        if let Some(micro) = strata.micro_hz {
+            write!(
+                out,
+                " strata={},{},{},{}",
+                strata.optical_hz, strata.macro_hz, strata.acoustic_hz, micro
+            )
+            .expect("writing to a String cannot fail");
+        } else {
+            write!(
+                out,
+                " strata={},{},{}",
+                strata.optical_hz, strata.macro_hz, strata.acoustic_hz
+            )
+            .expect("writing to a String cannot fail");
+        }
+    }
     if let Some(fps) = world.fps {
         write!(out, " fps={}", number(fps)).expect("writing to a String cannot fail");
     }
@@ -214,10 +240,49 @@ fn said_text(value: &Said) -> String {
     }
 }
 
+fn read_frame(text: &str) -> Result<kerf_model::world::SpatialFrame, String> {
+    kerf_model::world::SpatialFrame::from_id(text).ok_or_else(|| {
+        format!("`{text}` is not a world frame (expected `metric_y_up` or `legacy_y_down`)")
+    })
+}
+
+fn read_strata(text: &str) -> Result<kerf_model::world::MultirateClockStrata, String> {
+    let parts: Vec<u32> = text
+        .split(',')
+        .map(|p| {
+            p.parse::<u32>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("`{p}` is not a positive Hz integer"))
+        })
+        .collect::<Result<_, _>>()?;
+    match parts.as_slice() {
+        [optical_hz, macro_hz, acoustic_hz] => Ok(kerf_model::world::MultirateClockStrata {
+            optical_hz: *optical_hz,
+            macro_hz: *macro_hz,
+            acoustic_hz: *acoustic_hz,
+            micro_hz: None,
+        }),
+        [optical_hz, macro_hz, acoustic_hz, micro_hz] => {
+            Ok(kerf_model::world::MultirateClockStrata {
+                optical_hz: *optical_hz,
+                macro_hz: *macro_hz,
+                acoustic_hz: *acoustic_hz,
+                micro_hz: Some(*micro_hz),
+            })
+        }
+        _ => Err(format!(
+            "`{text}` must be `optical,macro,acoustic` or `optical,macro,acoustic,micro` Hz"
+        )),
+    }
+}
+
 /// A world's own line: `world` and its fields, from positional `from` on, which are none.
 pub(crate) fn read_header(line: &Line, from: usize) -> Step<World> {
     let mut fields = Fields::new(line)?;
     let world = World {
+        frame: fields.take_with("frame", read_frame)?.unwrap_or_default(),
+        clock_strata: fields.take_with("strata", read_strata)?.map(Box::new),
         fps: fields.take_with("fps", read_number)?,
         seconds: fields.take_with("seconds", read_number)?,
         light_order: fields.take_ids("lights")?.unwrap_or_default(),
@@ -228,12 +293,14 @@ pub(crate) fn read_header(line: &Line, from: usize) -> Step<World> {
     Ok(world)
 }
 
-/// What a world reads of the lines under its own: `camera`, `light` and `object` one level
-/// down, and `key`, `has` and `said` under an object.
+/// What a world reads of the lines under its own: `camera`, `light`, `object`, and `physics`
+/// one level down, and `key`, `has`, `said` (under `object`) or physics entries (under `physics`).
 #[derive(Default)]
 pub(crate) struct Body {
     /// The object the lines two levels down are of.
     object: Option<usize>,
+    /// Whether lines two levels down belong to the `physics` block.
+    in_physics: bool,
     /// Whether that object's `has` and its `said` line have been read: each is one line.
     has: bool,
     said: bool,
@@ -246,25 +313,34 @@ impl Body {
         let head = fields.word(0, "what the world keeps")?;
         match (below, head) {
             (1, "camera") => {
-                self.object = None;
+                (self.object, self.in_physics) = (None, false);
                 world.base_camera.push(read_camera(fields)?);
                 Ok(())
             }
             (1, "light") => {
-                self.object = None;
+                (self.object, self.in_physics) = (None, false);
                 world.auto_lights.push(read_light(fields)?);
                 Ok(())
             }
             (1, "object") => {
                 world.entities.push(read_object(fields)?);
-                self.object = Some(world.entities.len() - 1);
+                (self.object, self.in_physics) = (Some(world.entities.len() - 1), false);
                 (self.has, self.said) = (false, false);
+                Ok(())
+            }
+            (1, "physics") => {
+                (self.object, self.in_physics) = (None, true);
+                world.physics = Some(Box::new(read_physics_header(fields)?));
                 Ok(())
             }
             (1, other) => Err(line.error(
                 1,
-                format!("under a world come camera, light, and object, not `{other}`"),
+                format!("under a world come camera, light, object, and physics, not `{other}`"),
             )),
+            (2, word) if self.in_physics => {
+                let phys = world.physics.get_or_insert_with(Default::default);
+                read_physics_entry(phys, word, fields)
+            }
             (2, word) => {
                 let Some(entity) = self.object.and_then(|at| world.entities.get_mut(at)) else {
                     return Err(line.error(1, "key, has, and said lines belong under an object"));

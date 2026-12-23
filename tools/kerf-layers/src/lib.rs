@@ -67,14 +67,10 @@ pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
     ("kerf-gpu-cl", ComputeSlot::Base(1)),
     // Base tier 2: GPU runtime built on Base(0..=1).
     ("kerf-gpu", ComputeSlot::Base(2)),
-    // Isolated domains: may depend on Base(*) and lower rank in the same domain only.
-    (
-        "kerf-sim",
-        ComputeSlot::Domain {
-            domain: "motion",
-            rank: 0,
-        },
-    ),
+    // Unified Exterior-GENERIC physics substrate (pure CPU, core-only deps): shared by
+    // motion (`kerf-motion`, `kerf-geode`) and audio (`kerf-audio`) while keeping peer domains
+    // mutually isolated and Base(1) siblings (`kerf-draw`, `kerf-kernel`, `kerf-gpu-cl`) isolated.
+    ("kerf-sim", ComputeSlot::Base(1)),
     (
         "kerf-motion",
         ComputeSlot::Domain {
@@ -1085,11 +1081,14 @@ mod tests {
     fn compute_domains_stay_isolated() {
         let crates = BTreeMap::from([
             krate("kerf-draw", "compute", &[]),
-            krate("kerf-gpu", "compute", &["../kerf-draw", "../kerf-sim"]),
-            // Illegal cross-domain edge: motion depending on vfx (while motion -> sim is legal).
+            // Base(2) may not depend on a Domain crate (e.g. vfx).
+            krate("kerf-gpu", "compute", &["../kerf-draw", "../kerf-track"]),
+            // Illegal cross-domain edge: motion depending on vfx (while motion -> sim Base(1) is legal).
             krate("kerf-track", "compute", &["../kerf-draw"]),
             krate("kerf-motion", "compute", &["../kerf-sim", "../kerf-track"]),
-            // Illegal rank reversal within motion: rank 0 depending on rank 1.
+            // Audio may depend on Base(1) kerf-sim, but not on peer domain kerf-motion.
+            krate("kerf-audio", "compute", &["../kerf-sim", "../kerf-motion"]),
+            // Base(1) kerf-sim may not depend on a Domain crate.
             krate("kerf-sim", "compute", &["../kerf-motion"]),
             // Unknown compute crate.
             krate("kerf-new", "compute", &["../kerf-draw"]),
@@ -1097,7 +1096,8 @@ mod tests {
         assert_eq!(
             violations(&crates),
             [
-                "kerf-gpu (compute) may not depend on kerf-sim (compute): violates COMPUTE_SLOTS domain isolation",
+                "kerf-audio (compute) may not depend on kerf-motion (compute): violates COMPUTE_SLOTS domain isolation",
+                "kerf-gpu (compute) may not depend on kerf-track (compute): violates COMPUTE_SLOTS domain isolation",
                 "kerf-motion (compute) may not depend on kerf-track (compute): violates COMPUTE_SLOTS domain isolation",
                 "kerf-new (compute) has no slot in COMPUTE_SLOTS; give it one in kerf-layers",
                 "kerf-sim (compute) may not depend on kerf-motion (compute): violates COMPUTE_SLOTS domain isolation",

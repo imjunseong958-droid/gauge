@@ -596,13 +596,15 @@ pub enum SimSolverSpec {
         #[serde(default)]
         urdf_xml: Option<String>,
         #[serde(default)]
-        mpm: Option<CoupledMpmSpec>,
+        mpm: Option<Box<CoupledMpmSpec>>,
         #[serde(default)]
-        fluid: Option<CoupledFluidSpec>,
+        fluid: Option<Box<CoupledFluidSpec>>,
         #[serde(default)]
-        cloth: Option<CoupledClothSpec>,
+        cloth: Option<Box<CoupledClothSpec>>,
         #[serde(default)]
         rods: Vec<CoupledRodSpec>,
+        #[serde(default)]
+        phs_ports: Vec<PhsPortSpec>,
         #[serde(default = "default_frames")]
         frames: usize,
         #[serde(default = "default_fps")]
@@ -2033,6 +2035,7 @@ fn run_sim_request_with_loader(
             fluid,
             cloth,
             rods,
+            phs_ports,
             frames,
             fps,
             substeps,
@@ -2151,12 +2154,19 @@ fn run_sim_request_with_loader(
 
             let step_flicks = substep_flicks(fps, substeps);
             let cloth_base_geo = Continua {
-                mpm: mpm.as_ref(),
-                fluid: fluid.as_ref(),
-                cloth: cloth.as_ref(),
+                mpm: mpm.as_deref(),
+                fluid: fluid.as_deref(),
+                cloth: cloth.as_deref(),
                 rods,
             }
             .put_into(&mut world, step_flicks, "coupled")?;
+            if !phs_ports.is_empty()
+                && let Some((_, cloth_st)) = &world.cloth
+            {
+                let body_pos: Vec<[f64; 3]> =
+                    world.rigid_bodies.iter().map(|b| b.pose.trans).collect();
+                world.phs_ports = build_coupling_ports(phs_ports, &body_pos, &cloth_st.positions)?;
+            }
 
             let mut max_speed = 0.0f64;
             let mut min_y = f64::INFINITY;
@@ -2430,69 +2440,35 @@ fn run_sim_request_with_loader(
                 })
                 .collect();
 
-            let endpoint_pos = |ep: PhsEndpointSpec| -> Result<[f64; 3]> {
-                match ep {
-                    PhsEndpointSpec::RigidBody { index } => {
-                        phs_bodies.get(index).map(|b| b.position).ok_or_else(|| {
-                            EngineError::msg(format!(
-                                "PHS port rigid body index {index} out of bounds"
-                            ))
-                        })
-                    }
-                    PhsEndpointSpec::SurfaceVertex { index } => {
-                        state.positions.get(index).copied().ok_or_else(|| {
-                            EngineError::msg(format!(
-                                "PHS port surface vertex index {index} out of bounds"
-                            ))
-                        })
-                    }
-                }
-            };
-            let to_ep = |ep: PhsEndpointSpec| match ep {
-                PhsEndpointSpec::RigidBody { index } => PortEndpoint::RigidBody(index),
-                PhsEndpointSpec::SurfaceVertex { index } => PortEndpoint::SurfaceVertex(index),
-            };
-
-            let mut phs_ports = Vec::with_capacity(ports.len());
-            for p in ports {
-                let rest_offset = match p.rest_offset {
-                    Some(off) => off,
-                    None => {
-                        let pa = endpoint_pos(p.a)?;
-                        let pb = endpoint_pos(p.b)?;
-                        [pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]]
-                    }
-                };
-                phs_ports.push(CouplingPort {
-                    a: to_ep(p.a),
-                    b: to_ep(p.b),
-                    rest_offset,
-                    stiffness: p.stiffness.max(0.0),
-                    damping: p.damping.max(0.0),
-                });
-            }
+            let body_pos: Vec<[f64; 3]> = phs_bodies.iter().map(|b| b.position).collect();
+            let phs_ports = build_coupling_ports(ports, &body_pos, &state.positions)?;
 
             let mut world = CoupledPhsWorld::new(phs_bodies, spec, state, phs_ports)
                 .map_err(|e| EngineError::msg(format!("initializing CoupledPhsWorld: {e}")))?;
             world.surface_rayleigh_damping = surface_damping.max(0.0);
             world.gravity = *gravity;
 
-            let mut max_speed = 0.0f64;
-            let mut min_y = f64::INFINITY;
-            let mut max_balance_residual = 0.0f64;
-            let mut total_dissipated = 0.0f64;
+            let (mut max_speed, mut min_y, mut max_balance_residual, mut total_dissipated) =
+                (0.0f64, f64::INFINITY, 0.0f64, 0.0f64);
             let mut body_tracks: Vec<Vec<(f64, [[f64; 4]; 4])>> =
                 vec![Vec::with_capacity(frames); world.bodies.len()];
             let phs_accel = physics_accelerator();
-            let phs_precond = (frames > 1 && phs_accel.is_active())
-                .then(|| {
-                    let graph = world.build_physics_graph(dt);
-                    let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
-                    phs_accel
-                        .build_graph_preconditioner(&graph, &g_zero, None)
-                        .and_then(std::result::Result::ok)
-                })
-                .flatten();
+            let use_dirac_schur = !world.ports.is_empty() && !world.bodies.is_empty();
+            let mut phs_cache = kerf_sim::accel::AmortizedDeflationCache::default();
+            let phs_precond: Option<Box<dyn kerf_sim::accel::SpdOperator>> = (!use_dirac_schur
+                && frames > 1
+                && phs_accel.is_active())
+            .then(|| {
+                let spec = world.build_operator_spec(dt).ok()?;
+                let v_null = world.rigid_body_nullspace();
+                let basis = phs_cache
+                    .get_or_build(&spec, phs_accel.as_ref(), &v_null)?
+                    .clone();
+                Some(Box::new(kerf_sim::accel::OwnedBnnDeflatedOperator::new(
+                    spec, basis, None, true,
+                )) as Box<dyn kerf_sim::accel::SpdOperator>)
+            })
+            .flatten();
 
             for frame in 0..frames {
                 for (bi, b) in world.bodies.iter().enumerate() {
@@ -2515,9 +2491,20 @@ fn run_sim_request_with_loader(
                 }
                 if frame + 1 < frames {
                     for _sub in 0..substeps {
-                        let rep = world
-                            .step_with_preconditioner(dt, 400, 1e-10, phs_precond.as_deref())
-                            .map_err(|e| EngineError::msg(format!("PHS step failed: {e}")))?;
+                        let rep = if use_dirac_schur {
+                            world
+                                .step_dirac_schur(
+                                    dt,
+                                    phs_accel.as_ref(),
+                                    kerf_sim::accel::DiracSchurConfig::default(),
+                                    400,
+                                    1e-10,
+                                )
+                                .map(|(e, _)| e)
+                        } else {
+                            world.step_with_preconditioner(dt, 400, 1e-10, phs_precond.as_deref())
+                        }
+                        .map_err(|e| EngineError::msg(format!("PHS step failed: {e}")))?;
                         max_balance_residual = max_balance_residual.max(rep.balance_residual);
                         total_dissipated += rep.dissipated;
                     }
@@ -2586,23 +2573,60 @@ fn run_sim_request_with_loader(
     }
 }
 
+fn build_coupling_ports(
+    ports: &[PhsPortSpec],
+    body_pos: &[[f64; 3]],
+    vert_pos: &[[f64; 3]],
+) -> Result<Vec<CouplingPort>> {
+    let resolve = |ep| match ep {
+        PhsEndpointSpec::RigidBody { index } => body_pos
+            .get(index)
+            .copied()
+            .map(|p| (PortEndpoint::RigidBody(index), p))
+            .ok_or_else(|| EngineError::msg(format!("PHS port rigid body {index} out of bounds"))),
+        PhsEndpointSpec::SurfaceVertex { index } => vert_pos
+            .get(index)
+            .copied()
+            .map(|p| (PortEndpoint::SurfaceVertex(index), p))
+            .ok_or_else(|| {
+                EngineError::msg(format!("PHS port surface vertex {index} out of bounds"))
+            }),
+    };
+    ports
+        .iter()
+        .map(|p| {
+            let ((a, pa), (b, pb)) = (resolve(p.a)?, resolve(p.b)?);
+            let rest_offset =
+                p.rest_offset
+                    .unwrap_or([pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]]);
+            Ok(CouplingPort {
+                a,
+                b,
+                rest_offset,
+                stiffness: p.stiffness.max(0.0),
+                damping: p.damping.max(0.0),
+            })
+        })
+        .collect()
+}
+
 fn sanitize_usd_name(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return fallback.to_owned();
     }
     let mut out = String::with_capacity(trimmed.len() + 1);
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            if idx == 0 && ch.is_ascii_digit() {
-                out.push('_');
-            }
-            out.push(ch);
-        } else {
-            out.push('_');
-        }
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        out.push('_');
     }
-    if out.is_empty() || out.chars().all(|c| c == '_') {
+    out.extend(trimmed.chars().map(|c| {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            c
+        } else {
+            '_'
+        }
+    }));
+    if out.chars().all(|c| c == '_') {
         fallback.to_owned()
     } else {
         out
@@ -2612,36 +2636,20 @@ fn sanitize_usd_name(raw: &str, fallback: &str) -> String {
 fn coupled_shape_proxy_geo(
     shape: &CoupledShapeSpec,
 ) -> std::result::Result<GeoTable, kerf_geom::geo::GeoError> {
+    let box_of = |x: f64, y: f64, z: f64| {
+        kerf_geom::sop::seed_box([x.max(1e-4), y.max(1e-4), z.max(1e-4)], [1, 1, 1])
+    };
     match *shape {
         CoupledShapeSpec::Sphere { radius } => kerf_geom::sop::seed_sphere(radius.max(1e-4), 1),
-        CoupledShapeSpec::Box { half_extents } => kerf_geom::sop::seed_box(
-            [
-                (half_extents[0] * 2.0).max(1e-4),
-                (half_extents[1] * 2.0).max(1e-4),
-                (half_extents[2] * 2.0).max(1e-4),
-            ],
-            [1, 1, 1],
-        ),
-        CoupledShapeSpec::Capsule { radius, length } => kerf_geom::sop::seed_box(
-            [
-                (radius * 2.0).max(1e-4),
-                (length + radius * 2.0).max(1e-4),
-                (radius * 2.0).max(1e-4),
-            ],
-            [1, 1, 1],
-        ),
+        CoupledShapeSpec::Box { half_extents: h } => box_of(h[0] * 2.0, h[1] * 2.0, h[2] * 2.0),
+        CoupledShapeSpec::Capsule { radius, length } => {
+            box_of(radius * 2.0, length + radius * 2.0, radius * 2.0)
+        }
         CoupledShapeSpec::Cup {
             outer_radius,
             height,
             ..
-        } => kerf_geom::sop::seed_box(
-            [
-                (outer_radius * 2.0).max(1e-4),
-                height.max(1e-4),
-                (outer_radius * 2.0).max(1e-4),
-            ],
-            [1, 1, 1],
-        ),
+        } => box_of(outer_radius * 2.0, height, outer_radius * 2.0),
     }
 }
 
@@ -2895,53 +2903,35 @@ mod tests {
     #[test]
     fn physics_accelerator_hot_swap_and_planar_dat() {
         use kerf_sim::accel::{
-            MeshStepProblem, PhysicsAccelerator, PhysicsAcceleratorLoader, SimSolveResult,
-            SolverDescriptor, SpdOperator,
+            DeflationBasis, DimensionlessOperatorSpec, PhysicsAccelerator,
+            PhysicsAcceleratorLoader, SimSolveResult, SolverDescriptor,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct DiagMeshSpd(Vec<f64>);
-        impl SpdOperator for DiagMeshSpd {
-            fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
-                for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
-                    *zi = ri * di;
-                }
-                Ok(())
-            }
-        }
         struct MockClothAccel;
         impl PhysicsAccelerator for MockClothAccel {
             fn descriptor(&self) -> SolverDescriptor {
                 SolverDescriptor {
                     id: "test.mock_cloth_accel".to_owned(),
-                    name: "Mock Cloth SPD Accelerator".to_owned(),
+                    name: "Mock Cloth GEODE 0006 Accelerator".to_owned(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".to_owned(),
+                    version: "0006".to_owned(),
                 }
             }
-            fn build_mesh_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                problem: &MeshStepProblem<'_>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                let diag: Vec<f64> = problem
-                    .inv_mass
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &im)| {
-                        if im <= 0.0 {
-                            0.0
-                        } else {
-                            let h = problem
-                                .diag_hessian
-                                .and_then(|d| d.get(i).copied())
-                                .unwrap_or(1.0 / im)
-                                .max(1e-3);
-                            1.0 / f64::from(h)
-                        }
-                    })
-                    .collect();
-                Some(Ok(Box::new(DiagMeshSpd(diag))))
+                op: &DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+                Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
         struct MockLoader(Arc<AtomicUsize>);
@@ -2998,6 +2988,81 @@ mod tests {
         assert!(
             rep.min_obstacle_clearance.unwrap_or(-1.0) > 0.0,
             "expected positive obstacle clearance"
+        );
+    }
+
+    #[test]
+    fn sim_graph_coupled_phs_ports_and_port_hamiltonian_execute_dirac_schur() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 1. PortHamiltonian DOP routes through step_dirac_schur with exact energy conservation.
+        let phs_req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "phs_dirac_schur",
+            "solver": "port_hamiltonian",
+            "graph": {
+                "nodes": [
+                    { "id": "g", "op": "seed_grid", "width": 0.4, "depth": 0.4, "rows": 2, "cols": 2 }
+                ],
+                "output": "g"
+            },
+            "bodies": [
+                { "name": "anchor_mass", "position": [0.0, 0.25, 0.0], "velocity": [0.0, -0.5, 0.0], "mass": 1.2 }
+            ],
+            "ports": [
+                { "a": { "kind": "rigid_body", "index": 0 }, "b": { "kind": "surface_vertex", "index": 0 }, "stiffness": 5000.0 }
+            ],
+            "stretch_stiffness": 150.0,
+            "bending_stiffness": 0.0,
+            "pinned_vertices": [3],
+            "frames": 4,
+            "fps": 60.0,
+            "substeps": 1,
+            "gravity": [0.0, 0.0, 0.0]
+        }))
+        .expect("deserialize phs_req");
+        let phs_rep = run_sim_request(&phs_req, tmp.path()).expect("run phs dirac_schur");
+        let res = phs_rep
+            .energy_balance_residual
+            .expect("energy balance residual reported");
+        assert!(
+            res < 1e-9,
+            "PortHamiltonian Dirac-Schur energy drift too high: {res}"
+        );
+
+        // 2. Coupled DOP with phs_ports populates CoupledMultiphysicsWorld::phs_ports -> Dirac-Schur.
+        let coupled_req: SimRequest = serde_json::from_value(serde_json::json!({
+            "name": "coupled_dirac_schur",
+            "solver": "coupled",
+            "solids": [
+                {
+                    "name": "ball",
+                    "shape": { "kind": "sphere", "radius": 0.1 },
+                    "position": [0.0, 0.3, 0.0],
+                    "linear_velocity": [0.0, -0.6, 0.0],
+                    "mass": 1.5
+                }
+            ],
+            "cloth": {
+                "graph": {
+                    "nodes": [
+                        { "id": "g", "op": "seed_grid", "width": 0.4, "depth": 0.4, "rows": 2, "cols": 2 }
+                    ],
+                    "output": "g"
+                },
+                "stretch_stiffness": 150.0
+            },
+            "phs_ports": [
+                { "a": { "kind": "rigid_body", "index": 0 }, "b": { "kind": "surface_vertex", "index": 0 }, "stiffness": 5000.0 }
+            ],
+            "frames": 3,
+            "fps": 60.0,
+            "substeps": 1,
+            "gravity": [0.0, 0.0, 0.0]
+        }))
+        .expect("deserialize coupled_req");
+        let coupled_rep = run_sim_request(&coupled_req, tmp.path()).expect("run coupled phs_ports");
+        assert!(
+            coupled_rep.max_speed > 0.1 && coupled_rep.min_y < 0.0,
+            "Coupled phs_ports Dirac-Schur must pull cloth downward: {coupled_rep:?}"
         );
     }
 }

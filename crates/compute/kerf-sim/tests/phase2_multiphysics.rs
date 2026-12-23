@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use kerf_geom::sop::{seed_box, seed_grid, voronoi_fracture};
 use kerf_sim::accel::{
-    solve_implicit_adjoint, AdjointConfig, EnergyEvaluation, LbfgsPhysicsOptimizer,
-    MeshStepProblem, OptimizeConfig, PhysicsAccelerator, PhysicsOptimizer,
-    PreconditionedVariationalDriver, SimSolveResult, SolveContext, SolverBackendKind,
-    SolverDescriptor, SpdOperator, VariationalDriverMode, VariationalEnergy, VariationalState,
+    solve_implicit_adjoint, AdjointConfig, EnergyEvaluation, LbfgsPhysicsOptimizer, OptimizeConfig,
+    PhysicsAccelerator, PhysicsOptimizer, PreconditionedVariationalDriver, SimSolveResult,
+    SolveContext, SolverBackendKind, SolverDescriptor, VariationalDriverMode, VariationalEnergy,
+    VariationalState,
 };
 use kerf_sim::{
     ipc_barrier, step_surface_ipc, CoupledPhsWorld, CouplingPort, FractureSimConfig, FractureWorld,
@@ -109,15 +109,6 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
 
     // Verify PreconditionedVariationalDriver rejects a hostile non-SPD / tunneling accelerator
     // via CCD + monotone descent guard!
-    struct HostileSpd;
-    impl SpdOperator for HostileSpd {
-        fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
-            for (zi, &ri) in z.iter_mut().zip(r) {
-                *zi = -10.0 * ri; // Negative-definite direction!
-            }
-            Ok(())
-        }
-    }
     struct HostileAccel;
     impl PhysicsAccelerator for HostileAccel {
         fn descriptor(&self) -> SolverDescriptor {
@@ -126,14 +117,23 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
                 name: "Hostile Non-SPD Accelerator".to_owned(),
                 kind: SolverBackendKind::EmbeddedAccelerator,
                 deterministic: true,
-                version: "0.0.1".to_owned(),
+                version: "0006".to_owned(),
             }
         }
-        fn build_mesh_preconditioner(
+        fn build_deflation_basis(
             &self,
-            _problem: &MeshStepProblem<'_>,
-        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-            Some(Ok(Box::new(HostileSpd)))
+            op: &kerf_sim::accel::DimensionlessOperatorSpec,
+            _v_null: &[Vec<f64>],
+        ) -> Option<SimSolveResult<kerf_sim::accel::DeflationBasis>> {
+            Some(Ok(kerf_sim::accel::DeflationBasis {
+                n: op.n,
+                rank: 1,
+                v_smoothed: vec![1.0; op.n],
+                k_v_smoothed: vec![-10.0; op.n],
+                e_mat: vec![-1.0],
+                e_chol: vec![1.0],
+                operator_hash: op.material_hash,
+            }))
         }
     }
 

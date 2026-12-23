@@ -1346,8 +1346,7 @@ fn arena_impulses_to_foley(
         let Some(t) = Time::from_seconds(ev.time_sec.max(0.0)) else {
             continue;
         };
-        // Map sequence Y-down into acoustic 3D space (Y-up).
-        let acoustic_pos = [ev.pos[0], -ev.pos[1], ev.pos[2]];
+        let acoustic_pos = kerf_geom::place::legacy_y_down_to_acoustic_y_up(ev.pos, 1.0);
 
         match ev.kind {
             kerf_sim::ArenaEventKind::RigidContact
@@ -1465,8 +1464,7 @@ pub(in crate::draw) fn extract_cloth_foley_events(
                     duration_sec: dt,
                     speed: reading.speed,
                     area_strain: reading.stretch.clamp(0.0, 1.0),
-                    // Map sequence Y-down into acoustic 3D space (Y-up).
-                    position: [reading.center[0], -reading.center[1], reading.center[2]],
+                    position: kerf_geom::place::legacy_y_down_to_acoustic_y_up(reading.center, 1.0),
                     softness: 0.45,
                 });
             }
@@ -1514,35 +1512,25 @@ impl SequenceAcousticScene {
             }
             let eid = (bi as u32) + 1;
             let mat = kerf_geom::acoustics::AcousticMaterial::CONCRETE;
+            let to_ac = |p| kerf_geom::place::legacy_y_down_to_acoustic_y_up(p, 1.0);
             match &body.collider {
                 kerf_sim::Collider::Plane { normal, offset } => {
                     if normal[1].abs() > 0.85 {
-                        // Horizontal floor plane in Y-down -> Y-up acoustic space.
-                        let y_down = (*offset) / normal[1];
-                        ground_y = Some(-y_down);
+                        ground_y = Some(to_ac([0.0, (*offset) / normal[1], 0.0])[1]);
                     }
                 }
                 kerf_sim::Collider::Box { half_extents } => {
-                    if let Ok(mesh) = kerf_geom::sop::seed_box(
-                        [
-                            2.0 * half_extents[0].max(1e-3),
-                            2.0 * half_extents[1].max(1e-3),
-                            2.0 * half_extents[2].max(1e-3),
-                        ],
-                        [1, 1, 1],
-                    ) {
+                    if let Ok(mesh) =
+                        kerf_geom::sop::seed_box(half_extents.map(|h| 2.0 * h.max(1e-3)), [1, 1, 1])
+                    {
                         let base = positions.len() as u32;
                         for &p in &mesh.positions {
-                            let wp = body.pose.apply_point(p);
-                            positions.push([wp[0], -wp[1], wp[2]]);
+                            positions.push(to_ac(body.pose.apply_point(p)));
                         }
                         for tri in mesh.triangulate_point_indices() {
-                            let p0 = positions[base as usize + tri[0] as usize];
-                            let p1 = positions[base as usize + tri[1] as usize];
-                            let p2 = positions[base as usize + tri[2] as usize];
-                            let n = unit(cross(minus(p1, p0), minus(p2, p0)));
-                            triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
-                            normals.push(n);
+                            let [p0, p1, p2] = tri.map(|i| positions[base as usize + i as usize]);
+                            triangles.push(tri.map(|i| base + i));
+                            normals.push(unit(cross(minus(p1, p0), minus(p2, p0))));
                             materials.push(mat);
                             entity_ids.push(eid);
                         }
@@ -1553,16 +1541,12 @@ impl SequenceAcousticScene {
                     if let Ok(mesh) = kerf_geom::sop::seed_box([2.0 * r; 3], [1, 1, 1]) {
                         let base = positions.len() as u32;
                         for &p in &mesh.positions {
-                            let wp = body.pose.apply_point(p);
-                            positions.push([wp[0], -wp[1], wp[2]]);
+                            positions.push(to_ac(body.pose.apply_point(p)));
                         }
                         for tri in mesh.triangulate_point_indices() {
-                            let p0 = positions[base as usize + tri[0] as usize];
-                            let p1 = positions[base as usize + tri[1] as usize];
-                            let p2 = positions[base as usize + tri[2] as usize];
-                            let n = unit(cross(minus(p1, p0), minus(p2, p0)));
-                            triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
-                            normals.push(n);
+                            let [p0, p1, p2] = tri.map(|i| positions[base as usize + i as usize]);
+                            triangles.push(tri.map(|i| base + i));
+                            normals.push(unit(cross(minus(p1, p0), minus(p2, p0))));
                             materials.push(mat);
                             entity_ids.push(eid);
                         }
@@ -1571,12 +1555,7 @@ impl SequenceAcousticScene {
                 kerf_sim::Collider::TriangleMesh(mesh_col) => {
                     for tri in mesh_col.triangles() {
                         let base = positions.len() as u32;
-                        let w0 = body.pose.apply_point(tri[0]);
-                        let w1 = body.pose.apply_point(tri[1]);
-                        let w2 = body.pose.apply_point(tri[2]);
-                        let p0 = [w0[0], -w0[1], w0[2]];
-                        let p1 = [w1[0], -w1[1], w1[2]];
-                        let p2 = [w2[0], -w2[1], w2[2]];
+                        let [p0, p1, p2] = tri.map(|v| to_ac(body.pose.apply_point(v)));
                         let n = unit(cross(minus(p1, p0), minus(p2, p0)));
                         positions.extend_from_slice(&[p0, p1, p2]);
                         triangles.push([base, base + 1, base + 2]);

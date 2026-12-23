@@ -1,6 +1,6 @@
 //! 3D Volumetric Stable Neo-Hookean Tetrahedral Finite Element Method (FEM) solver
 //! (Smith et al., SIGGRAPH 2018) with exact analytical gradients, IPC obstacle barriers + CCD,
-//! two-way [`crate::coupling::DynamicSolid`] coupling, and GEODE 2.0 6-DOF SA-AMG integration.
+//! two-way [`crate::coupling::DynamicSolid`] coupling, and GEODE 0006 BNN-deflation integration.
 //!
 //! Uses the inversion-safe Stable Neo-Hookean strain energy density
 //! $$\Psi(F) = \frac{\mu}{2}(\|F\|_F^2 - 3) - \mu(\det F - 1) + \frac{\lambda}{2}(\det F - 1)^2,$$
@@ -12,10 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::accel::{
-    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer, OptimizeConfig,
-    OptimizeOutcome, PhysicsAccelerator, PhysicsCouplingKind, PhysicsOptimizer,
-    PreconditionedVariationalDriver, SimSolveError, SimSolveResult, SolveContext,
-    SolverBackendKind, VariationalEnergy, VariationalState,
+    EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, OptimizeConfig, OptimizeOutcome,
+    PhysicsAccelerator, PhysicsCouplingKind, PhysicsOptimizer, SimSolveError, SimSolveResult,
+    SolveContext, SolverBackendKind, VariationalEnergy, VariationalState,
 };
 use kerf_geom::bvh::try_unit3;
 use kerf_geom::geo::{GeoError, GeoTable};
@@ -62,19 +61,13 @@ fn len3(a: V3) -> f64 {
 
 /// Determinant and inverse of a 3×3 matrix stored as 3 column vectors `[c0, c1, c2]`.
 fn inv3_cols(cols: [V3; 3]) -> Option<(f64, M3)> {
-    let cof0 = cross3(cols[1], cols[2]);
-    let cof1 = cross3(cols[2], cols[0]);
-    let cof2 = cross3(cols[0], cols[1]);
-    let det = dot3(cols[0], cof0);
-    if !det.is_finite() || det.abs() <= 1e-18 {
-        return None;
-    }
-    let inv_d = 1.0 / det;
-    // Rows of A^{-1} are cof_k / det.
-    Some((
-        det,
-        [mul3(cof0, inv_d), mul3(cof1, inv_d), mul3(cof2, inv_d)],
-    ))
+    let cof = [
+        cross3(cols[1], cols[2]),
+        cross3(cols[2], cols[0]),
+        cross3(cols[0], cols[1]),
+    ];
+    let det = dot3(cols[0], cof[0]);
+    (det.is_finite() && det.abs() > 1e-18).then(|| (det, cof.map(|c| mul3(c, 1.0 / det))))
 }
 
 /// Precomputed rest geometry for one tetrahedral element.
@@ -131,32 +124,23 @@ impl TetMeshSpec {
                 "TetMeshSpec rest_positions contains non-finite values".to_owned(),
             ));
         }
-        let mut elems = Vec::with_capacity(tets.len());
-        let mut nodal_vol = vec![0.0f64; n];
+        let (mut elems, mut nodal_vol) = (Vec::with_capacity(tets.len()), vec![0.0f64; n]);
         for tet in &mut tets {
-            let mut v = [
-                tet[0] as usize,
-                tet[1] as usize,
-                tet[2] as usize,
-                tet[3] as usize,
-            ];
+            let mut v = tet.map(|i| i as usize);
             if v.iter().any(|&i| i >= n) {
                 return Err(SimSolveError::InvalidInput(
                     "TetMeshSpec tet vertex index out of range".to_owned(),
                 ));
             }
-            let e1 = sub3(rest_positions[v[1]], rest_positions[v[0]]);
-            let e2 = sub3(rest_positions[v[2]], rest_positions[v[0]]);
-            let e3 = sub3(rest_positions[v[3]], rest_positions[v[0]]);
-            let det0 = dot3(e1, cross3(e2, e3));
-            if det0 < 0.0 {
+            let edges = |v: &[usize; 4]| {
+                [1, 2, 3].map(|idx| sub3(rest_positions[v[idx]], rest_positions[v[0]]))
+            };
+            let [e1, e2, e3] = edges(&v);
+            if dot3(e1, cross3(e2, e3)) < 0.0 {
                 tet.swap(2, 3);
                 v.swap(2, 3);
             }
-            let e1 = sub3(rest_positions[v[1]], rest_positions[v[0]]);
-            let e2 = sub3(rest_positions[v[2]], rest_positions[v[0]]);
-            let e3 = sub3(rest_positions[v[3]], rest_positions[v[0]]);
-            let Some((det, dm_inv)) = inv3_cols([e1, e2, e3]) else {
+            let Some((det, dm_inv)) = inv3_cols(edges(&v)) else {
                 return Err(SimSolveError::InvalidInput(
                     "TetMeshSpec contains degenerate zero-volume tetrahedron".to_owned(),
                 ));
@@ -207,25 +191,27 @@ impl TetMeshSpec {
             for j in 0..=ny {
                 let y = origin[1] + size[1] * (j as f64 / ny as f64);
                 for i in 0..=nx {
-                    let x = origin[0] + size[0] * (i as f64 / nx as f64);
-                    pts.push([x, y, z]);
+                    pts.push([origin[0] + size[0] * (i as f64 / nx as f64), y, z]);
                 }
             }
         }
-        let vid =
-            |i: usize, j: usize, k: usize| -> u32 { ((k * (ny + 1) + j) * (nx + 1) + i) as u32 };
+        let vid = |i, j, k| ((k * (ny + 1) + j) * (nx + 1) + i) as u32;
         let mut tets = Vec::with_capacity(nx * ny * nz * 5);
         for k in 0..nz {
             for j in 0..ny {
                 for i in 0..nx {
-                    let c000 = vid(i, j, k);
-                    let c100 = vid(i + 1, j, k);
-                    let c010 = vid(i, j + 1, k);
-                    let c110 = vid(i + 1, j + 1, k);
-                    let c001 = vid(i, j, k + 1);
-                    let c101 = vid(i + 1, j, k + 1);
-                    let c011 = vid(i, j + 1, k + 1);
-                    let c111 = vid(i + 1, j + 1, k + 1);
+                    let (c000, c100, c010, c110) = (
+                        vid(i, j, k),
+                        vid(i + 1, j, k),
+                        vid(i, j + 1, k),
+                        vid(i + 1, j + 1, k),
+                    );
+                    let (c001, c101, c011, c111) = (
+                        vid(i, j, k + 1),
+                        vid(i + 1, j, k + 1),
+                        vid(i, j + 1, k + 1),
+                        vid(i + 1, j + 1, k + 1),
+                    );
                     if ((i + j + k) & 1) == 0 {
                         tets.extend_from_slice(&[
                             [c000, c100, c110, c101],
@@ -282,7 +268,6 @@ impl TetMeshSpec {
     pub fn boundary_triangles(&self) -> Vec<[u32; 3]> {
         let mut counts: HashMap<[u32; 3], (usize, [u32; 3])> = HashMap::new();
         for &[a, b, c, d] in &self.tets {
-            // Outward winding for positive-volume tet (a, b, c, d):
             for face in [[a, c, b], [a, b, d], [b, c, d], [c, a, d]] {
                 let mut key = face;
                 key.sort_unstable();
@@ -294,7 +279,7 @@ impl TetMeshSpec {
         }
         let mut out: Vec<[u32; 3]> = counts
             .into_values()
-            .filter_map(|(cnt, f)| (cnt == 1).then_some(f))
+            .filter_map(|(c, f)| (c == 1).then_some(f))
             .collect();
         out.sort_unstable();
         out
@@ -314,25 +299,27 @@ impl TetMeshSpec {
     }
 
     pub fn validate(&self) -> SimSolveResult<()> {
-        if !(self.density.is_finite() && self.density > 0.0) {
-            return Err(SimSolveError::InvalidInput(
-                "TetMeshSpec density must be > 0".to_owned(),
-            ));
-        }
-        if !(self.youngs_modulus.is_finite() && self.youngs_modulus >= 0.0) {
-            return Err(SimSolveError::InvalidInput(
-                "TetMeshSpec youngs_modulus must be >= 0".to_owned(),
-            ));
-        }
-        if !(self.poisson_ratio.is_finite() && (0.0..0.495).contains(&self.poisson_ratio)) {
-            return Err(SimSolveError::InvalidInput(
-                "TetMeshSpec poisson_ratio must be in [0, 0.495)".to_owned(),
-            ));
-        }
-        if self.pinned.len() != self.rest_positions.len() {
-            return Err(SimSolveError::InvalidInput(
-                "TetMeshSpec pinned len mismatch".to_owned(),
-            ));
+        for (ok, msg) in [
+            (
+                self.density.is_finite() && self.density > 0.0,
+                "TetMeshSpec density must be > 0",
+            ),
+            (
+                self.youngs_modulus.is_finite() && self.youngs_modulus >= 0.0,
+                "TetMeshSpec youngs_modulus must be >= 0",
+            ),
+            (
+                self.poisson_ratio.is_finite() && (0.0..0.495).contains(&self.poisson_ratio),
+                "TetMeshSpec poisson_ratio must be in [0, 0.495)",
+            ),
+            (
+                self.pinned.len() == self.rest_positions.len(),
+                "TetMeshSpec pinned len mismatch",
+            ),
+        ] {
+            if !ok {
+                return Err(SimSolveError::InvalidInput(msg.to_owned()));
+            }
         }
         Ok(())
     }
@@ -389,17 +376,19 @@ impl TetVariationalEnergy {
         let start_at_xn = ipc_cfg.is_some() && !obstacles.is_empty();
 
         for i in 0..n {
-            let is_free = !spec.pinned[i] && spec.nodal_vol[i] > 0.0;
-            let m = if is_free {
+            let m = if !spec.pinned[i] && spec.nodal_vol[i] > 0.0 {
                 spec.density * spec.nodal_vol[i]
             } else {
                 0.0
             };
-            let inv_m = if is_free && m > 0.0 { 1.0 / m } else { 0.0 };
+            let is_free = m > 0.0;
             mass.push(m);
-            free.push(is_free && m > 0.0);
-            let p = state.positions[i];
-            let v = state.velocities[i];
+            free.push(is_free);
+            let (p, v, inv_m) = (
+                state.positions[i],
+                state.velocities[i],
+                if is_free { 1.0 / m } else { 0.0 },
+            );
             for a in 0..3 {
                 let pred = if is_free {
                     p[a] + (v[a] + spec.gravity[a] * dt) * damp * dt
@@ -413,23 +402,21 @@ impl TetVariationalEnergy {
         }
 
         // Assemble 3D tet edge graph topology & SPD elastic diagonal estimate.
-        let mut rows: Vec<BTreeMap<u32, (f32, f32)>> = vec![BTreeMap::new(); n];
-        let mut diag_elastic = vec![0.0f64; n];
-        let k_mod = mu + lambda;
+        let (mut rows, mut diag_elastic, k_mod) = (
+            vec![BTreeMap::<u32, (f32, f32)>::new(); n],
+            vec![0.0f64; n],
+            mu + lambda,
+        );
         for el in &spec.elems {
-            let mut g_norms = [0.0f64; 4];
             let mut g0 = [0.0f64; 3];
             for row in 0..3 {
-                let g = el.dm_inv[row];
-                g_norms[row + 1] = dot3(g, g);
+                diag_elastic[el.v[row + 1]] +=
+                    el.rest_vol * k_mod * dot3(el.dm_inv[row], el.dm_inv[row]);
                 for c in 0..3 {
-                    g0[c] -= g[c];
+                    g0[c] -= el.dm_inv[row][c];
                 }
             }
-            g_norms[0] = dot3(g0, g0);
-            for local in 0..4 {
-                diag_elastic[el.v[local]] += el.rest_vol * k_mod * g_norms[local];
-            }
+            diag_elastic[el.v[0]] += el.rest_vol * k_mod * dot3(g0, g0);
             let k_tet = (el.rest_vol * k_mod / 6.0) as f32;
             for a in 0..4 {
                 for b in (a + 1)..4 {
@@ -446,11 +433,13 @@ impl TetVariationalEnergy {
                 }
             }
         }
-        let mut row_ptr = Vec::with_capacity(n + 1);
-        let mut col_idx = Vec::new();
-        let mut edge_rest_len = Vec::new();
-        let mut edge_stiffness = Vec::new();
-        let mut edge_kind = Vec::new();
+        let (mut row_ptr, mut col_idx, mut edge_rest_len, mut edge_stiffness, mut edge_kind) = (
+            Vec::with_capacity(n + 1),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
         row_ptr.push(0);
         for row in rows {
             for (v, (k, rl)) in row {
@@ -501,8 +490,7 @@ impl TetVariationalEnergy {
 
 impl VariationalEnergy for TetVariationalEnergy {
     fn evaluate(&self, q: &[f64]) -> EnergyEvaluation {
-        let n = self.mass.len();
-        let d = n * 3;
+        let (n, d) = (self.mass.len(), self.mass.len() * 3);
         let reject = || EnergyEvaluation {
             energy: f64::INFINITY,
             residual_grad: vec![0.0; d],
@@ -510,93 +498,64 @@ impl VariationalEnergy for TetVariationalEnergy {
         if q.len() != d || !q.iter().all(|v| v.is_finite()) {
             return reject();
         }
-        let mut energy = 0.0f64;
-        let mut grad = vec![0.0f64; d];
-
-        // 1. Inertial incremental potential.
+        let (mut energy, mut grad) = (0.0f64, vec![0.0f64; d]);
         for i in 0..n {
             if !self.free[i] {
                 continue;
             }
             let c = self.mass[i] * self.inv_h2;
-            let b = i * 3;
             for a in 0..3 {
-                let diff = q[b + a] - self.q_tilde[b + a];
+                let diff = q[i * 3 + a] - self.q_tilde[i * 3 + a];
                 energy += 0.5 * c * diff * diff;
-                grad[b + a] += c * diff;
+                grad[i * 3 + a] += c * diff;
             }
         }
-
-        // 2. 3D Stable Neo-Hookean elastic potential & exact analytical gradient.
         if self.mu > 0.0 || self.lambda > 0.0 {
             let (mu, lam) = (self.mu, self.lambda);
             for el in &self.elems {
                 let x0 = Self::pos_at(q, el.v[0]);
-                let ds = [
-                    sub3(Self::pos_at(q, el.v[1]), x0),
-                    sub3(Self::pos_at(q, el.v[2]), x0),
-                    sub3(Self::pos_at(q, el.v[3]), x0),
-                ];
+                let ds = [1, 2, 3].map(|k| sub3(Self::pos_at(q, el.v[k]), x0));
                 let dm = el.dm_inv;
-                // F columns: f_col = sum_k ds[k] * dm[k][col].
-                let mut f = [[0.0f64; 3]; 3];
-                for col in 0..3 {
-                    for a in 0..3 {
-                        f[col][a] =
-                            ds[0][a] * dm[0][col] + ds[1][a] * dm[1][col] + ds[2][a] * dm[2][col];
-                    }
-                }
+                let f: M3 = std::array::from_fn(|col| {
+                    std::array::from_fn(|a| {
+                        ds[0][a] * dm[0][col] + ds[1][a] * dm[1][col] + ds[2][a] * dm[2][col]
+                    })
+                });
                 let ic = dot3(f[0], f[0]) + dot3(f[1], f[1]) + dot3(f[2], f[2]);
                 let cof = [cross3(f[1], f[2]), cross3(f[2], f[0]), cross3(f[0], f[1])];
-                let j = dot3(f[0], cof[0]);
-                let jm1 = j - 1.0;
-                // Factored form keeps `(ic - 3.0) - 2*jm1` exact near rest before scaling by `mu`.
+                let jm1 = dot3(f[0], cof[0]) - 1.0;
                 energy +=
                     el.rest_vol * (0.5 * mu * ((ic - 3.0) - 2.0 * jm1) + 0.5 * lam * jm1 * jm1);
-
                 let c_j = lam * jm1 - mu;
-                let mut p = [[0.0f64; 3]; 3];
-                for col in 0..3 {
-                    for a in 0..3 {
-                        p[col][a] = mu * f[col][a] + c_j * cof[col][a];
-                    }
-                }
-                // Gradient wrt ds[k]: g_k = V * sum_col p[col] * dm[k][col].
+                let p: M3 = std::array::from_fn(|col| {
+                    std::array::from_fn(|a| mu * f[col][a] + c_j * cof[col][a])
+                });
                 let mut g_sum = [0.0f64; 3];
                 for k in 0..3 {
-                    let mut gk = [0.0f64; 3];
+                    let gk: V3 = std::array::from_fn(|a| {
+                        el.rest_vol * (p[0][a] * dm[k][0] + p[1][a] * dm[k][1] + p[2][a] * dm[k][2])
+                    });
                     for a in 0..3 {
-                        gk[a] = el.rest_vol
-                            * (p[0][a] * dm[k][0] + p[1][a] * dm[k][1] + p[2][a] * dm[k][2]);
                         g_sum[a] += gk[a];
-                    }
-                    let vi = el.v[k + 1];
-                    if self.free[vi] {
-                        let b = vi * 3;
-                        for a in 0..3 {
-                            grad[b + a] += gk[a];
+                        if self.free[el.v[k + 1]] {
+                            grad[el.v[k + 1] * 3 + a] += gk[a];
                         }
                     }
                 }
-                let v0 = el.v[0];
-                if self.free[v0] {
-                    let b = v0 * 3;
+                if self.free[el.v[0]] {
                     for a in 0..3 {
-                        grad[b + a] -= g_sum[a];
+                        grad[el.v[0] * 3 + a] -= g_sum[a];
                     }
                 }
             }
         }
-
-        // 3. Soft pins.
         for pin in &self.pins {
             if pin.vertex < n && self.free[pin.vertex] {
                 let k = 1.0 / pin.compliance.max(MIN_SURFACE_COMPLIANCE);
-                let b = pin.vertex * 3;
                 for a in 0..3 {
-                    let diff = q[b + a] - pin.target[a];
+                    let diff = q[pin.vertex * 3 + a] - pin.target[a];
                     energy += 0.5 * k * diff * diff;
-                    grad[b + a] += k * diff;
+                    grad[pin.vertex * 3 + a] += k * diff;
                 }
             }
         }
@@ -608,20 +567,8 @@ impl VariationalEnergy for TetVariationalEnergy {
             for v in 0..n {
                 let p = Self::pos_at(q, v);
                 for obs in &self.obstacles {
-                    let (dist, n_opt) = match *obs {
-                        IpcObstacle::Plane { point, normal } => match try_unit3(normal) {
-                            Some(nrm) => (dot3(sub3(p, point), nrm), Some(nrm)),
-                            None => continue,
-                        },
-                        IpcObstacle::Sphere { center, radius } => {
-                            let diff = sub3(p, center);
-                            (len3(diff) - radius, try_unit3(diff))
-                        }
-                        IpcObstacle::Triangle { a, b, c } => {
-                            let (closest, _) = closest_point_on_triangle(p, a, b, c);
-                            let diff = sub3(p, closest);
-                            (len3(diff), try_unit3(diff))
-                        }
+                    let Some((dist, n_opt)) = obs_dist_normal(obs, p) else {
+                        continue;
                     };
                     if dist < cfg.d_hat {
                         let (bv, db, _) = ipc_barrier(dist, cfg.d_hat);
@@ -632,16 +579,14 @@ impl VariationalEnergy for TetVariationalEnergy {
                         if self.free[v]
                             && let Some(nrm) = n_opt
                         {
-                            let b = v * 3;
                             for a in 0..3 {
-                                grad[b + a] += cfg.kappa * db * nrm[a];
+                                grad[v * 3 + a] += cfg.kappa * db * nrm[a];
                             }
                         }
                     }
                 }
             }
         }
-
         if !energy.is_finite() || !grad.iter().all(|g| g.is_finite()) {
             return reject();
         }
@@ -658,14 +603,12 @@ impl VariationalEnergy for TetVariationalEnergy {
         if self.obstacles.is_empty() || dq.len() != q.len() {
             return 1.0;
         }
-        let n = self.mass.len();
         let mut alpha = 1.0f64;
-        for v in 0..n {
+        for v in 0..self.mass.len() {
             if !self.free[v] {
                 continue;
             }
-            let p0 = Self::pos_at(q, v);
-            let dp = Self::pos_at(dq, v);
+            let (p0, dp) = (Self::pos_at(q, v), Self::pos_at(dq, v));
             if dot3(dp, dp) <= 1e-24 {
                 continue;
             }
@@ -712,13 +655,10 @@ impl VariationalEnergy for TetVariationalEnergy {
             }
         }
         for i in 0..n {
-            if !self.free[i] {
-                continue;
+            if self.free[i] {
+                out[i * 3..i * 3 + 3]
+                    .fill(self.mass[i] * self.inv_h2 + self.diag_elastic[i] + pin_d[i]);
             }
-            let h = self.mass[i] * self.inv_h2 + self.diag_elastic[i] + pin_d[i];
-            out[i * 3] = h;
-            out[i * 3 + 1] = h;
-            out[i * 3 + 2] = h;
         }
         if let Some(cfg) = self.ipc_cfg
             && q.len() == n * 3
@@ -729,24 +669,9 @@ impl VariationalEnergy for TetVariationalEnergy {
                 }
                 let p = Self::pos_at(q, v);
                 for obs in &self.obstacles {
-                    let (dist, n_opt) = match *obs {
-                        IpcObstacle::Plane { point, normal } => match try_unit3(normal) {
-                            Some(nrm) => (dot3(sub3(p, point), nrm), Some(nrm)),
-                            None => continue,
-                        },
-                        IpcObstacle::Sphere { center, radius } => {
-                            let diff = sub3(p, center);
-                            (len3(diff) - radius, try_unit3(diff))
-                        }
-                        IpcObstacle::Triangle { a, b, c } => {
-                            let (closest, _) = closest_point_on_triangle(p, a, b, c);
-                            let diff = sub3(p, closest);
-                            (len3(diff), try_unit3(diff))
-                        }
-                    };
-                    if dist > 0.0
+                    if let Some((dist, Some(nrm))) = obs_dist_normal(obs, p)
+                        && dist > 0.0
                         && dist < cfg.d_hat
-                        && let Some(nrm) = n_opt
                     {
                         let (_, _, d2b) = ipc_barrier(dist, cfg.d_hat);
                         if d2b.is_finite() && d2b > 0.0 {
@@ -760,6 +685,79 @@ impl VariationalEnergy for TetVariationalEnergy {
             }
         }
         Some(out)
+    }
+
+    fn sparse_hessian(&self, q: &[f64]) -> Option<kerf_geom::dec::CsrMatrix> {
+        let d = 3 * self.mass.len();
+        if q.len() != d || d == 0 {
+            return None;
+        }
+        let h_diag = self.diagonal_hessian(q)?;
+        let mut triplets = Vec::with_capacity(self.elems.len() * 48 + d * 2);
+        for el in &self.elems {
+            let g0 =
+                std::array::from_fn(|c| -(el.dm_inv[0][c] + el.dm_inv[1][c] + el.dm_inv[2][c]));
+            let g = [g0, el.dm_inv[0], el.dm_inv[1], el.dm_inv[2]];
+            for a in 0..4 {
+                for b in (a + 1)..4 {
+                    let (va, vb) = (el.v[a], el.v[b]);
+                    if !self.free[va] || !self.free[vb] {
+                        continue;
+                    }
+                    let (k_iso, k_an) = (
+                        el.rest_vol * self.mu * dot3(g[a], g[b]),
+                        el.rest_vol * (self.mu + self.lambda),
+                    );
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            let v = (if r == c { k_iso } else { 0.0 }) + k_an * g[a][r] * g[b][c];
+                            if v.abs() > 1e-15 {
+                                triplets.push((va * 3 + r, vb * 3 + c, v));
+                                triplets.push((vb * 3 + c, va * 3 + r, v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..d {
+            triplets.push((
+                i,
+                i,
+                if self.free[i / 3] {
+                    h_diag[i].max(1e-8)
+                } else {
+                    1.0
+                },
+            ));
+        }
+        kerf_geom::dec::CsrMatrix::from_triplets(d, d, &triplets).ok()
+    }
+
+    fn near_nullspace(&self, q: &[f64]) -> Vec<Vec<f64>> {
+        let n = self.mass.len();
+        if q.len() != 3 * n {
+            return Vec::new();
+        }
+        let pos: Vec<[f64; 3]> = (0..n).map(|i| Self::pos_at(q, i)).collect();
+        let mask: Vec<bool> = self.free.iter().flat_map(|&f| [f, f, f]).collect();
+        crate::accel::rigid_body_nullspace_3dof(&pos, &mask)
+    }
+}
+
+fn obs_dist_normal(obs: &IpcObstacle, p: V3) -> Option<(f64, Option<V3>)> {
+    match *obs {
+        IpcObstacle::Plane { point, normal } => {
+            try_unit3(normal).map(|n| (dot3(sub3(p, point), n), Some(n)))
+        }
+        IpcObstacle::Sphere { center, radius } => {
+            let diff = sub3(p, center);
+            Some((len3(diff) - radius, try_unit3(diff)))
+        }
+        IpcObstacle::Triangle { a, b, c } => {
+            let diff = sub3(p, closest_point_on_triangle(p, a, b, c).0);
+            Some((len3(diff), try_unit3(diff)))
+        }
     }
 }
 
@@ -807,18 +805,18 @@ pub fn step_tet_fem_with_accelerator(
     accel: &Arc<dyn PhysicsAccelerator>,
     opt_cfg: &OptimizeConfig,
 ) -> SimSolveResult<(OptimizeOutcome, bool)> {
-    let ctx = SolveContext::default();
-    let lbfgs = Arc::new(LbfgsPhysicsOptimizer::default());
-    let ipc = ipc_cfg.map(|cfg| (obstacles, cfg));
-    if accel.is_active() {
-        let driver = PreconditionedVariationalDriver::new(Arc::clone(accel), None, lbfgs);
-        let outcome = step_tet_fem(spec, state, dt, ipc, &driver, opt_cfg, &ctx)?;
-        let used_accel = outcome.source.kind != SolverBackendKind::ZeroModel;
-        Ok((outcome, used_accel))
-    } else {
-        let outcome = step_tet_fem(spec, state, dt, ipc, lbfgs.as_ref(), opt_cfg, &ctx)?;
-        Ok((outcome, false))
-    }
+    let opt = crate::accel::default_physics_optimizer(accel.is_active().then_some(accel));
+    let out = step_tet_fem(
+        spec,
+        state,
+        dt,
+        ipc_cfg.map(|cfg| (obstacles, cfg)),
+        opt.as_ref(),
+        opt_cfg,
+        &SolveContext::default(),
+    )?;
+    let used = accel.is_active() && out.source.kind != SolverBackendKind::ZeroModel;
+    Ok((out, used))
 }
 
 /// Two-way couple a 3D volumetric [`TetState`] against moving [`DynamicSolid`]s over `dt`,
@@ -841,19 +839,23 @@ pub fn couple_tet_with_solids(
         }
         let m = (spec.density * spec.nodal_vol.get(vi).copied().unwrap_or(0.0)).max(1e-6);
         for (si, solid) in solids.iter().enumerate() {
-            let sample = solid.query(*pos);
-            let pen = contact_margin - sample.phi;
+            let s = solid.query(*pos);
+            let pen = contact_margin - s.phi;
             if pen > 0.0 {
-                let v_before = state.velocities[vi];
-                let dp = mul3(sample.normal, pen);
+                let v0 = state.velocities[vi];
+                let dp = mul3(s.normal, pen);
                 *pos = add3(*pos, dp);
-                let v_rel = sub3(v_before, sample.surface_vel);
-                let v_rel_proj = project_coulomb_velocity(v_rel, sample.normal, solid.friction);
-                let v_after = add3(sample.surface_vel, v_rel_proj);
-                let dv_total = add3(sub3(v_after, v_before), mul3(dp, inv_dt));
-                state.velocities[vi] = v_after;
-                let imp_on_solid = mul3(dv_total, -m);
-                reactions[si].add_impulse_with_mass(*pos, solid.pose.trans, imp_on_solid, m);
+                let v1 = add3(
+                    s.surface_vel,
+                    project_coulomb_velocity(sub3(v0, s.surface_vel), s.normal, solid.friction),
+                );
+                state.velocities[vi] = v1;
+                reactions[si].add_impulse_with_mass(
+                    *pos,
+                    solid.pose.trans,
+                    mul3(add3(sub3(v1, v0), mul3(dp, inv_dt)), -m),
+                    m,
+                );
             }
         }
     }
@@ -863,19 +865,9 @@ pub fn couple_tet_with_solids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accel::{MeshStepProblem, SolverDescriptor, SpdOperator};
+    use crate::accel::{DeflationBasis, DimensionlessOperatorSpec, SolverDescriptor};
     use crate::world::DEFAULT_STEP_FLICKS;
     use kerf_geom::lie::Quat;
-
-    struct DiagMeshSpd(Vec<f64>);
-    impl SpdOperator for DiagMeshSpd {
-        fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
-            for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
-                *z = ri * di;
-            }
-            Ok(())
-        }
-    }
 
     struct MockDiagAccel;
     impl PhysicsAccelerator for MockDiagAccel {
@@ -885,25 +877,22 @@ mod tests {
                 name: "MockDiagAccel".into(),
                 kind: SolverBackendKind::EmbeddedAccelerator,
                 deterministic: true,
-                version: "0.1.0".into(),
+                version: "0006".into(),
             }
         }
-        fn build_mesh_preconditioner(
+        fn build_deflation_basis(
             &self,
-            problem: &MeshStepProblem<'_>,
-        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-            let inv_diag: Vec<f64> = if let Some(dh) = problem.diag_hessian {
-                dh.iter()
-                    .map(|&v| if v > 1e-6 { 1.0 / f64::from(v) } else { 1.0 })
-                    .collect()
-            } else {
-                problem
-                    .inv_mass
-                    .iter()
-                    .map(|&im| (f64::from(im) * f64::from(problem.dt * problem.dt)).max(1e-6))
-                    .collect()
-            };
-            Some(Ok(Box::new(DiagMeshSpd(inv_diag))))
+            op: &DimensionlessOperatorSpec,
+            v_null: &[Vec<f64>],
+        ) -> Option<SimSolveResult<DeflationBasis>> {
+            let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+            Some(DeflationBasis::from_raw_columns(
+                op,
+                &[col],
+                v_null,
+                1,
+                2.0 / 3.0,
+            ))
         }
     }
 

@@ -62,6 +62,32 @@ impl ProgramIdentity {
 /// A program's sound as the mixer plans it, with what it leaves out; or why it cannot plan it.
 type Heard = Result<(kerf_audio::Program, Vec<kerf_audio::PlanError>), kerf_audio::PlanError>;
 
+/// Shared 4D world runtime backing both visual (`pictures`) and acoustic (`heard`) execution
+/// on a [`CompiledWorldsheet`], carrying the sequence's Layer-1 [`kerf_model::world::SpatialFrame`],
+/// `metres_per_frame_height` scale, compiled [`Planned`] physics/scene graph, and (when Layer-1
+/// `World::physics` is declared) its lowered [`kerf_world::env::EnvSpec`] + live
+/// [`kerf_world::env::SimEnv`].
+pub struct WorldRuntime {
+    pub(crate) planned: Arc<Planned>,
+    pub frame: kerf_model::world::SpatialFrame,
+    pub metres_per_frame_height: f64,
+    pub env_spec: Option<kerf_world::env::EnvSpec>,
+    physics_env: Option<Mutex<kerf_world::env::SimEnv>>,
+}
+
+impl WorldRuntime {
+    /// Access the lowered [`kerf_world::env::EnvSpec`] when the sequence's Layer-1 `World`
+    /// declares a [`kerf_model::world::PhysicsSystem`].
+    pub fn env_spec(&self) -> Option<&kerf_world::env::EnvSpec> {
+        self.env_spec.as_ref()
+    }
+
+    /// Access the live [`kerf_world::env::SimEnv`] lowered from Layer-1 `World::physics`.
+    pub fn physics_env(&self) -> Option<&Mutex<kerf_world::env::SimEnv>> {
+        self.physics_env.as_ref()
+    }
+}
+
 /// One sequence of a project compiled for playing: see the [module](self).
 pub struct CompiledWorldsheet {
     project: Arc<Project>,
@@ -71,7 +97,7 @@ pub struct CompiledWorldsheet {
     /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars.
     base_dir: Option<PathBuf>,
     heard: OnceLock<Heard>,
-    pictures: OnceLock<Result<Arc<Planned>, ComposeError>>,
+    runtime: OnceLock<Result<Arc<WorldRuntime>, ComposeError>>,
 }
 
 impl std::fmt::Debug for CompiledWorldsheet {
@@ -189,7 +215,7 @@ impl CompiledWorldsheet {
             sequence,
             base_dir,
             heard: OnceLock::new(),
-            pictures: OnceLock::new(),
+            runtime: OnceLock::new(),
         })
     }
 
@@ -339,26 +365,71 @@ impl CompiledWorldsheet {
         self.pictures().ok()?.physics_arena_at(at)
     }
 
-    fn pictures_arc(&self) -> Result<Arc<Planned>, ComposeError> {
-        self.pictures
+    fn runtime_ref(&self) -> Result<&Arc<WorldRuntime>, &ComposeError> {
+        self.runtime
             .get_or_init(|| {
                 let top = self.sequence();
-                Planned::new(&self.project, &self.catalog, top).map(Arc::new)
+                let planned = Planned::new(&self.project, &self.catalog, top).map(Arc::new)?;
+                let metres = top.metres_per_frame_height();
+                let frame = top.world.as_ref().map_or(
+                    kerf_model::world::SpatialFrame::LegacyFrameHeightsYDown,
+                    |w| w.frame,
+                );
+                let (env_spec, physics_env) = match top
+                    .world
+                    .as_ref()
+                    .filter(|w| w.physics.is_some())
+                {
+                    Some(world) => {
+                        let spec =
+                            kerf_world::env::EnvSpec::from_world(top.id.as_str(), world, metres);
+                        let env =
+                            kerf_world::env::SimEnv::from_world(top.id.as_str(), world, metres, 0)
+                                .ok()
+                                .map(Mutex::new);
+                        (Some(spec), env)
+                    }
+                    None => (None, None),
+                };
+                Ok(Arc::new(WorldRuntime {
+                    planned,
+                    frame,
+                    metres_per_frame_height: metres,
+                    env_spec,
+                    physics_env,
+                }))
             })
             .as_ref()
-            .map(Arc::clone)
-            .map_err(Clone::clone)
+    }
+
+    /// Shared compiled [`WorldRuntime`] (physics, 3D scene, spatial frame, and acoustics) backing
+    /// both visual rendering and audio synthesis for this worldsheet.
+    pub fn world_runtime(&self) -> Result<Arc<WorldRuntime>, ComposeError> {
+        self.runtime_ref().map(Arc::clone).map_err(Clone::clone)
+    }
+
+    /// Advance the sequence's Layer-1 `World::physics`-backed [`kerf_world::env::SimEnv`] by one
+    /// step when declared on the sequence's [`kerf_model::World`].
+    pub fn step_physics_env(
+        &self,
+        action: &kerf_world::env::EnvAction,
+    ) -> Option<kerf_world::env::EnvStepResult> {
+        let rt = self.world_runtime().ok()?;
+        let env_mutex = rt.physics_env()?;
+        let mut guard = env_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.step(action).ok()
+    }
+
+    fn pictures_arc(&self) -> Result<Arc<Planned>, ComposeError> {
+        self.world_runtime().map(|rt| Arc::clone(&rt.planned))
     }
 
     /// The program's pictures as they are planned once for every drawing of them.
     pub(crate) fn pictures(&self) -> Result<&Planned, ComposeError> {
-        self.pictures
-            .get_or_init(|| {
-                let top = self.sequence();
-                Planned::new(&self.project, &self.catalog, top).map(Arc::new)
-            })
-            .as_ref()
-            .map(Arc::as_ref)
+        self.runtime_ref()
+            .map(|rt| rt.planned.as_ref())
             .map_err(Clone::clone)
     }
 
@@ -1100,5 +1171,30 @@ sequence main rate=24 size=160x90 audio=48000
             peak > 1e-4,
             "unified physics -> Foley -> 4D world_mic pipeline must produce audible signal, got {peak}"
         );
+    }
+
+    #[test]
+    fn layer1_world_physics_drives_sim_env_through_compiled_worldsheet() {
+        let src = r#"kerf 1
+
+sequence main rate=30 size=160x90 audio=48000
+  world frame=metric_y_up strata=30,240,48000 seconds=2
+    physics gravity=0,-9.81,0 ground=0 substeps=4
+      body crate_01 pos=0,0.8,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=2 restitution=0.2 friction=0.5 shape="box:0.15,0.15,0.15" color=0.8,0.3,0.2 static=false
+  track v1 video
+    clip bg gen=solid@1 at=0s dur=2s
+"#;
+        let project = kerf_lang::parse_document(src, Catalog::builtin())
+            .expect("parse metric world physics document")
+            .project;
+        let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+            .expect("compile worldsheet");
+        let rt = ws.world_runtime().expect("world runtime");
+        assert_eq!(rt.frame, kerf_model::world::SpatialFrame::MetricYUp);
+        assert_eq!(rt.env_spec().expect("lowered EnvSpec").props.len(), 1);
+        let step = ws
+            .step_physics_env(&kerf_world::env::EnvAction { values: Vec::new() })
+            .expect("step SimEnv from CompiledWorldsheet");
+        assert!(step.obs.time_sec > 0.0);
     }
 }

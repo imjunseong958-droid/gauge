@@ -18,10 +18,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::atlas::{erb_w1_slices, extract_fingerprint, AcousticFingerprint};
-use crate::atomic::runtime::{render_atomic_graph, CompiledAtomicGraph};
-use crate::atomic::spec::{AtomicAutomationCurve, AtomicAutomationTarget, AtomicGraphSpec};
-use crate::synth::{OuDrift, PinkNoise, Rng};
 use crate::CHANNELS;
+use kerf_sim::acoustics::{
+    render_atomic_graph, AtomicAutomationCurve, AtomicAutomationTarget, AtomicGraphSpec,
+    CompiledAtomicGraph, OuDrift, PinkNoise, Rng,
+};
 
 /// Flash & Hogan (1985) minimum-jerk trajectory basis $s(\tau) = 10\tau^3 - 15\tau^4 + 6\tau^5$
 /// for $\tau \in [0, 1]$ with zero velocity and zero acceleration at both endpoints.
@@ -443,7 +444,7 @@ fn timbre_loss(
                 cost[i * b + j] = d * d;
             }
         }
-        let (s_div, _) = crate::atomic::adjoint::debiased_sinkhorn_divergence_and_grad(
+        let (s_div, _) = kerf_sim::acoustics::debiased_sinkhorn_divergence_and_grad(
             &q,
             &p,
             &cost,

@@ -682,10 +682,21 @@ fn run_real2sim_woodbury_with_cache(
     .map_err(|e| EngineError::msg(format!("Real2Sim Woodbury update failed: {e}")))
 }
 
+fn run_real2sim_json_with_cache(
+    spec: &serde_json::Value,
+    cache: &mut kerf_sim::accel::AmortizedDeflationCache,
+) -> Result<serde_json::Value> {
+    let req: kerf_sim::sensors::Real2SimSpec = serde_json::from_value(spec.clone())
+        .map_err(|e| EngineError::msg(format!("invalid real2sim spec: {e}")))?;
+    let accel = kerf_sim::accel::physics_accelerator();
+    let out = kerf_sim::sensors::run_real2sim_spec(&req, accel.as_ref(), cache)
+        .map_err(|e| EngineError::msg(format!("Real2Sim solve failed: {e}")))?;
+    serde_json::to_value(&out).map_err(|e| EngineError::msg(e.to_string()))
+}
+
 impl SimEnv {
-    /// Run a `GLINT-Physics` Real2Sim Physics-Metric Dual Woodbury posterior update directly on
-    /// this [`SimEnv`], amortizing `self.deflation_cache` across episodes and consecutive sensor
-    /// frames.
+    /// Run a ZeroModel Real2Sim Physics-Metric Dual Woodbury posterior update directly on this
+    /// [`SimEnv`], amortizing `self.deflation_cache` across episodes and consecutive frames.
     pub fn run_real2sim_woodbury_update(
         &mut self,
         pde: &kerf_sim::port_hamiltonian::GenericLinearProblem,
@@ -704,6 +715,45 @@ impl SimEnv {
             &mut self.deflation_cache,
             cfg,
         )
+    }
+
+    /// Run nonlinear IFT Gauss–Newton material conductivity inversion on this [`SimEnv`],
+    /// amortizing `self.deflation_cache` across Gauss–Newton iterations.
+    pub fn invert_material_conductivity(
+        &mut self,
+        complex: &kerf_geom::dec::CellComplex,
+        base_hodge: &kerf_geom::dec::HodgeStar,
+        robin_h: &[f64],
+        obs_op: &dyn kerf_sim::sensors::ObservationOperator,
+        data: (&[f64], &[f64], &[f64]),
+        cfg: kerf_sim::sensors::MaterialInversionConfig,
+    ) -> Result<kerf_sim::sensors::MaterialInversionResult> {
+        let accel = kerf_sim::accel::physics_accelerator();
+        let v_null = vec![vec![1.0; complex.n0]];
+        let mut ctx = kerf_sim::port_hamiltonian::AmortizedSolveCtx {
+            accel: accel.as_ref(),
+            cache: &mut self.deflation_cache,
+            v_null: &v_null,
+            local_precond: None,
+            tol: cfg.pde_tol,
+            max_iters: cfg.pde_max_iters,
+        };
+        kerf_sim::sensors::invert_edge_conductivity(
+            complex, base_hodge, robin_h, obs_op, data, &mut ctx, cfg,
+        )
+        .map_err(|e| EngineError::msg(format!("Real2Sim material inversion failed: {e}")))
+    }
+
+    /// Execute a declarative JSON Real2Sim request (`mode: "source" | "conductivity"`) reusing
+    /// this [`SimEnv`]'s resident `deflation_cache` (`env.real2sim`).
+    pub fn run_real2sim_json(&mut self, spec: &serde_json::Value) -> Result<serde_json::Value> {
+        run_real2sim_json_with_cache(spec, &mut self.deflation_cache)
+    }
+
+    /// Execute a standalone declarative JSON Real2Sim request (`kerf scene`, `op: "real2sim"`).
+    pub fn run_standalone_real2sim_json(spec: &serde_json::Value) -> Result<serde_json::Value> {
+        let mut cache = kerf_sim::accel::AmortizedDeflationCache::default();
+        run_real2sim_json_with_cache(spec, &mut cache)
     }
 }
 
@@ -807,9 +857,10 @@ mod tests {
 
         let cfg = PhysicsWoodburyConfig::default();
         let r1 = env
-            .run_real2sim_woodbury_update(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, cfg)
+            .run_real2sim_woodbury_update(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, cfg.clone())
             .expect("first real2sim update");
         assert!(r1.pde_rel_residual < 1e-10);
+        assert_eq!(r1.u_uncertainty.len(), n);
         let builds_after_1 = env.deflation_cache().builds;
         let hits_after_1 = env.deflation_cache().hits;
         assert_eq!(builds_after_1, 1);
@@ -821,5 +872,34 @@ mod tests {
         assert!(r2.pde_rel_residual < 1e-10);
         assert_eq!(env.deflation_cache().builds, 1);
         assert!(env.deflation_cache().hits > hits_after_1);
+
+        // Verify declarative JSON Real2Sim on SimEnv (both source/irls_sparse & conductivity modes).
+        let json_src = env
+            .run_real2sim_json(&serde_json::json!({
+                "mode": "source",
+                "grid": [nx, ny],
+                "robin_h": 0.2,
+                "sensor": "grid_downsample",
+                "stride": 4,
+                "prior": "irls_sparse",
+                "f_nom": f_nom,
+                "u_nom": u_nom,
+                "y_obs": y_obs,
+            }))
+            .expect("env.real2sim source JSON");
+        assert!(json_src["pde_rel_residual"].as_f64().unwrap() < 1e-10);
+
+        let json_cond = SimEnv::run_standalone_real2sim_json(&serde_json::json!({
+            "mode": "conductivity",
+            "grid": [nx, ny],
+            "robin_h": 0.2,
+            "sensor": "grid_downsample",
+            "stride": 4,
+            "f_nom": f_nom,
+            "y_obs": y_obs,
+            "gn_steps": 2,
+        }))
+        .expect("standalone real2sim conductivity JSON");
+        assert!(json_cond["pde_rel_residual"].as_f64().unwrap() < 1e-10);
     }
 }

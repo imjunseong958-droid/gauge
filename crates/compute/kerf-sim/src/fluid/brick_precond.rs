@@ -10,10 +10,12 @@
 use super::advect::cidx;
 use super::mgpcg::apply_poisson_3d;
 use crate::accel::{
-    LinearGridPreconditioner, LinearGridSpec, PhysicsAccelerator, PhysicsCouplingKind, PhysicsEdge,
+    AmortizedDeflationCache, AxiomMask, DimensionlessOperatorSpec, LinearGridPreconditioner,
+    LinearGridSpec, OwnedBnnDeflatedOperator, PhysicsAccelerator, PhysicsCouplingKind, PhysicsEdge,
     PhysicsGraph, PhysicsNodeKind, SimSolveError, SimSolveResult, SolverBackendKind,
     SolverDescriptor, SpdOperator,
 };
+use kerf_geom::dec::CsrMatrix;
 use std::sync::{Arc, Mutex};
 
 #[inline]
@@ -42,14 +44,14 @@ type CachedBrickOp = (
 #[derive(Default)]
 struct BrickPrecondState {
     cached_op: Option<CachedBrickOp>,
+    deflation_cache: AmortizedDeflationCache,
     inv_d: Vec<f32>,
     d_inv_r: Vec<f32>,
     a_tmp: Vec<f32>,
     w_fine: Vec<f32>,
     p_f: Vec<f32>,
     r_c: Vec<f64>,
-    r_c_3d: Vec<f64>,
-    z_c_3d: Vec<f64>,
+    z_c: Vec<f64>,
 }
 
 /// Per-`FluidGrid` cache for coarse-brick SPD preconditioners (replaces global static cache).
@@ -319,6 +321,64 @@ pub(super) fn build_fluid_brick_graph(
     (graph, b, [bx, by, bz])
 }
 
+fn build_fluid_brick_bnn_op(
+    graph: &PhysicsGraph,
+    open_top: bool,
+    multiphase: bool,
+    accel: &dyn PhysicsAccelerator,
+    cache: &mut AmortizedDeflationCache,
+) -> Option<Box<dyn SpdOperator>> {
+    let nb = graph.num_nodes;
+    if nb == 0 {
+        return None;
+    }
+    let mut triplets = Vec::with_capacity(nb + graph.edges.len() * 2);
+    let mut free_mask = Vec::with_capacity(nb);
+    for i in 0..nb {
+        let free = graph.free_mask.get(i).copied().unwrap_or(false);
+        let d = f64::from(graph.d_phys[i][0]);
+        let is_free = free && d.is_finite() && d > 1e-18;
+        free_mask.push(is_free);
+        triplets.push((i, i, if is_free { d } else { 1.0 }));
+    }
+    for e in &graph.edges {
+        let (u, v, k) = (e.src as usize, e.dst as usize, f64::from(e.stiffness));
+        if u < nb && v < nb && u != v && k.is_finite() && k > 0.0 && free_mask[u] && free_mask[v] {
+            triplets.push((u, v, -k));
+            triplets.push((v, u, -k));
+        }
+    }
+    let k_mat = CsrMatrix::from_triplets(nb, nb, &triplets).ok()?;
+    let node_pos = graph
+        .node_pos
+        .clone()
+        .unwrap_or_else(|| (0..nb).map(|i| [i as f32, 0.0, 0.0]).collect());
+    let axiom = if multiphase {
+        AxiomMask::POISSON | AxiomMask::STOKES
+    } else {
+        AxiomMask::POISSON
+    };
+    let spec =
+        DimensionlessOperatorSpec::from_csr(&k_mat, node_pos, free_mask.clone(), 0, axiom).ok()?;
+    let v_null: Vec<Vec<f64>> = if !open_top {
+        let ones: Vec<f64> = free_mask
+            .iter()
+            .map(|&f| if f { 1.0 } else { 0.0 })
+            .collect();
+        if ones.iter().any(|&v| v > 0.0) {
+            vec![ones]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let basis = cache.get_or_build(&spec, accel, &v_null)?.clone();
+    Some(Box::new(OwnedBnnDeflatedOperator::new(
+        spec, basis, None, true,
+    )))
+}
+
 /// Reusable Grade-0 $\rho^{-1}$-weighted coarse-brick SPD preconditioner for 1000:1 multiphase
 /// variable-density PCG, with automatic Krylov SPD guard and diagonal Jacobi fallback.
 pub(super) struct MultiphaseBrickPreconditioner {
@@ -327,8 +387,8 @@ pub(super) struct MultiphaseBrickPreconditioner {
     d_inv_r: Vec<f64>,
     a_tmp: Vec<f64>,
     p_f: Vec<f64>,
-    r_c_3d: Vec<f64>,
-    z_c_3d: Vec<f64>,
+    r_c: Vec<f64>,
+    z_c: Vec<f64>,
     pub(super) used_accel: bool,
 }
 
@@ -345,8 +405,8 @@ impl MultiphaseBrickPreconditioner {
             .and_then(|a| {
                 let (graph, b_dim, b_dims) =
                     build_fluid_brick_graph(dims, open_top, None, Some(rho));
-                let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
-                let op = a.build_graph_preconditioner(&graph, &g_zero, None)?.ok()?;
+                let mut cache = AmortizedDeflationCache::default();
+                let op = build_fluid_brick_bnn_op(&graph, open_top, true, a, &mut cache)?;
                 Some((op, b_dim, b_dims))
             });
         let nb = brick_op
@@ -359,8 +419,8 @@ impl MultiphaseBrickPreconditioner {
             d_inv_r: vec![0.0; fine],
             a_tmp: vec![0.0; fine],
             p_f: vec![0.0; fine],
-            r_c_3d: vec![0.0; nb * 3],
-            z_c_3d: vec![0.0; nb * 3],
+            r_c: vec![0.0; nb],
+            z_c: vec![0.0; nb],
             used_accel: false,
         }
     }
@@ -387,7 +447,7 @@ impl MultiphaseBrickPreconditioner {
                 self.d_inv_r[c] = r_in[c] / diag[c];
             }
             apply_a(&self.d_inv_r, &mut self.a_tmp);
-            self.r_c_3d.fill(0.0);
+            self.r_c.fill(0.0);
             for k in 0..nz {
                 let ck = k / b;
                 for j in 0..ny {
@@ -395,18 +455,18 @@ impl MultiphaseBrickPreconditioner {
                     for i in 0..nx {
                         let c = cidx(i, j, k, nx, ny);
                         let w_f = r_in[c] - omega * self.a_tmp[c];
-                        self.r_c_3d[cidx(i / b, cj, ck, bx, by) * 3] += w_f;
+                        self.r_c[cidx(i / b, cj, ck, bx, by)] += w_f;
                     }
                 }
             }
-            if op.apply_spd(&self.r_c_3d, &mut self.z_c_3d).is_ok()
-                && self.z_c_3d.iter().all(|v| v.is_finite())
+            if op.apply_spd(&self.r_c, &mut self.z_c).is_ok()
+                && self.z_c.iter().all(|v| v.is_finite())
             {
                 for k in 0..nz {
                     for j in 0..ny {
                         for i in 0..nx {
                             self.p_f[cidx(i, j, k, nx, ny)] =
-                                self.z_c_3d[cidx(i / b, j / b, k / b, bx, by) * 3];
+                                self.z_c[cidx(i / b, j / b, k / b, bx, by)];
                         }
                     }
                 }
@@ -554,14 +614,14 @@ fn apply_brick_precond_core(
     let omega = 0.65f32;
     let BrickPrecondState {
         cached_op,
+        deflation_cache,
         inv_d,
         d_inv_r,
         a_tmp,
         w_fine,
         p_f,
         r_c,
-        r_c_3d,
-        z_c_3d,
+        z_c,
     } = &mut *st;
     match mask {
         Some(m) => apply_poisson_masked(spec.dims, spec.open_top, m, d_inv_r, a_tmp),
@@ -606,15 +666,13 @@ fn apply_brick_precond_core(
         Arc::clone(op)
     } else {
         let (graph, _, _) = build_fluid_brick_graph(spec.dims, spec.open_top, mask, None);
-        let g_phys = vec![[0.0f32; 3]; nb];
         let built: Arc<dyn SpdOperator> = Arc::from(
-            accel
-                .build_graph_preconditioner(&graph, &g_phys, None)
+            build_fluid_brick_bnn_op(&graph, spec.open_top, false, accel, deflation_cache)
                 .ok_or_else(|| {
                     SimSolveError::Backend(
-                        "PhysicsAccelerator does not expose graph SPD preconditioner".to_owned(),
+                        "PhysicsAccelerator does not expose GEODE 0006 deflation basis".to_owned(),
                     )
-                })??,
+                })?,
         );
         *cached_op = Some((
             spec.dims,
@@ -627,19 +685,14 @@ fn apply_brick_precond_core(
         built
     };
 
-    r_c_3d.resize(nb * 3, 0.0);
-    r_c_3d.fill(0.0);
-    for c in 0..nb {
-        r_c_3d[c * 3] = r_c[c];
-    }
-    z_c_3d.resize(nb * 3, 0.0);
-    op.apply_spd(r_c_3d, z_c_3d)?;
+    z_c.resize(nb, 0.0);
+    op.apply_spd(r_c, z_c)?;
     for k in 0..nz {
         for j in 0..ny {
             for i in 0..nx {
                 let id = cidx(i, j, k, nx, ny);
                 p_f[id] = if is_fluid(id) {
-                    z_c_3d[cidx(i / b, j / b, k / b, bx, by) * 3] as f32
+                    z_c[cidx(i / b, j / b, k / b, bx, by)] as f32
                 } else {
                     0.0
                 };
@@ -713,159 +766,75 @@ impl LinearGridPreconditioner for CoarseBrickPreconditioner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accel::{SubgridClosureReport, SubgridClosureState};
     use crate::fluid::{FluidConfig, FluidEmitter, FluidGrid};
-
-    struct SgsSpd {
-        n: usize,
-        diag: Vec<f64>,
-        adj: Vec<Vec<(usize, f64)>>,
-        free: Vec<bool>,
-        zero_mean: bool,
-    }
-    impl SpdOperator for SgsSpd {
-        fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
-            z.fill(0.0);
-            let mut rhs = vec![0.0f64; self.n];
-            for i in 0..self.n {
-                if self.free[i] {
-                    rhs[i] = r[i * 3];
-                }
-            }
-            let project_mean = |v: &mut [f64]| {
-                if !self.zero_mean {
-                    return;
-                }
-                let (mut s, mut cnt) = (0.0f64, 0usize);
-                for (i, &f) in self.free.iter().enumerate() {
-                    if f {
-                        s += v[i];
-                        cnt += 1;
-                    }
-                }
-                if cnt > 0 {
-                    let m = s / cnt as f64;
-                    for (i, &f) in self.free.iter().enumerate() {
-                        if f {
-                            v[i] -= m;
-                        }
-                    }
-                }
-            };
-            project_mean(&mut rhs);
-            let mut x = vec![0.0f64; self.n];
-            for _ in 0..6 {
-                for i in 0..self.n {
-                    if !self.free[i] || self.diag[i] <= 0.0 {
-                        continue;
-                    }
-                    let mut sum = rhs[i];
-                    for &(j, k) in &self.adj[i] {
-                        sum += k * x[j];
-                    }
-                    x[i] = sum / self.diag[i];
-                }
-                for i in (0..self.n).rev() {
-                    if !self.free[i] || self.diag[i] <= 0.0 {
-                        continue;
-                    }
-                    let mut sum = rhs[i];
-                    for &(j, k) in &self.adj[i] {
-                        sum += k * x[j];
-                    }
-                    x[i] = sum / self.diag[i];
-                }
-            }
-            project_mean(&mut x);
-            for i in 0..self.n {
-                z[i * 3] = x[i];
-            }
-            Ok(())
-        }
-    }
 
     struct MockFluidAccel;
     impl PhysicsAccelerator for MockFluidAccel {
         fn descriptor(&self) -> SolverDescriptor {
             SolverDescriptor {
-                id: "test.fluid.sgs".into(),
-                name: "MockFluidSgs".into(),
+                id: "test.fluid.geode0006".into(),
+                name: "MockFluidGeode0006".into(),
                 kind: SolverBackendKind::EmbeddedAccelerator,
                 deterministic: true,
-                version: "0.1.0".into(),
+                version: "0006".into(),
             }
         }
-        fn build_graph_preconditioner(
+        fn build_deflation_basis(
             &self,
-            graph: &PhysicsGraph,
-            _g_phys: &[[f32; 3]],
-            _g_ang: Option<&[[f32; 3]]>,
-        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-            let n = graph.num_nodes;
-            let mut adj = vec![Vec::new(); n];
-            let mut diag: Vec<f64> = graph
-                .d_phys
+            op: &DimensionlessOperatorSpec,
+            v_null: &[Vec<f64>],
+        ) -> Option<SimSolveResult<crate::accel::DeflationBasis>> {
+            let col0: Vec<f64> = op
+                .node_pos
                 .iter()
-                .map(|d| f64::from(d[0].max(1e-6)) * (1.0 + 1e-4))
+                .map(|p| f64::from(p[0]) + 0.5 * f64::from(p[1]))
                 .collect();
-            for e in &graph.edges {
-                let (u, v, k) = (e.src as usize, e.dst as usize, f64::from(e.stiffness));
-                if u < n && v < n && u != v && k > 0.0 && graph.free_mask[u] && graph.free_mask[v] {
-                    adj[u].push((v, k));
-                    adj[v].push((u, k));
-                    diag[u] = diag[u].max(k);
-                    diag[v] = diag[v].max(k);
-                }
-            }
-            Some(Ok(Box::new(SgsSpd {
-                n,
-                diag,
-                adj,
-                free: graph.free_mask.clone(),
-                zero_mean: graph.nullspace_zero_mean.is_some(),
-            })))
+            let col1: Vec<f64> = op
+                .node_pos
+                .iter()
+                .map(|p| f64::from(p[2]) - 0.5 * f64::from(p[0]))
+                .collect();
+            Some(crate::accel::DeflationBasis::from_raw_columns(
+                op,
+                &[col0, col1],
+                v_null,
+                1,
+                2.0 / 3.0,
+            ))
         }
-        fn apply_subgrid_closure(
+        fn mori_zwanzig_dims(&self) -> Option<(usize, usize)> {
+            Some((1, 2))
+        }
+        fn apply_mori_zwanzig_closure(
             &self,
-            u_nodes: &mut [[f32; 3]],
-            edges: &[(u32, u32, [f32; 3], f32)],
-            dt: f32,
-            _brick_h: f32,
-            _state: Option<&mut dyn SubgridClosureState>,
-        ) -> Option<SubgridClosureReport> {
-            let ke_before: f32 = u_nodes
-                .iter()
-                .map(|u| 0.5 * (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]))
-                .sum();
+            p_c: &mut [f64],
+            z_c: &mut [f64],
+            edges: &[(u32, u32)],
+            dt: f64,
+        ) -> Option<crate::accel::MoriZwanzigClosureReport> {
+            let ke_before: f64 = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
             let c = (0.05 * dt).clamp(0.0, 0.1);
-            let mut du = vec![[0.0f32; 3]; u_nodes.len()];
-            for &(s, d, _, _) in edges {
+            let mut dp = vec![0.0f64; p_c.len()];
+            for &(s, d) in edges {
                 let (su, dv) = (s as usize, d as usize);
-                for a in 0..3 {
-                    let f = c * (u_nodes[dv][a] - u_nodes[su][a]);
-                    du[su][a] += f;
-                    du[dv][a] -= f;
+                if su < p_c.len() && dv < p_c.len() {
+                    let f = c * (p_c[dv] - p_c[su]);
+                    dp[su] += f;
+                    dp[dv] -= f;
                 }
             }
-            for (u, d) in u_nodes.iter_mut().zip(&du) {
-                for a in 0..3 {
-                    u[a] += d[a];
-                }
+            for (p, d) in p_c.iter_mut().zip(&dp) {
+                *p += *d;
             }
-            let ke_after: f32 = u_nodes
-                .iter()
-                .map(|u| 0.5 * (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]))
-                .sum();
-            Some(SubgridClosureReport {
-                ke_before,
-                ke_after,
-                sgs_energy_before: 0.0,
-                sgs_energy_after: 0.0,
-                momentum_drift: 0.0,
-                rev_flux_norm: 0.0,
-                backscatter_ke: 0.0,
-                max_shear_dt: 0.0,
-                bkm_triggered: false,
+            let _ = z_c;
+            let ke_after: f64 = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
+            Some(crate::accel::MoriZwanzigClosureReport {
+                energy_before: ke_before,
+                energy_after: ke_after,
+                internal_energy_before: 0.0,
+                internal_energy_after: 0.0,
+                dissipated_energy: (ke_before - ke_after).max(0.0),
+                passive: ke_after <= ke_before + 1e-10,
             })
         }
     }
@@ -1009,7 +978,7 @@ mod tests {
         assert!(st.max_speed.is_finite() && st.max_divergence_after < 1e-2);
         let sgs = grid
             .apply_subgrid_closure(1.0 / 60.0, accel.as_ref())
-            .expect("mock subgrid closure must run on MAC grid");
+            .expect("mock MZ closure must run on MAC grid");
         assert!(
             sgs.ke_after <= sgs.ke_before + 1e-5,
             "subgrid closure must be energy-passive: before={} after={}",
@@ -1019,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn open_top_brick_graph_populates_d_ext_and_wkb_sgs_bridges_k_wave() {
+    fn open_top_brick_graph_and_mz_never_masks_explicit_turbulence_models() {
         let (g_open, _b, [bx, by, bz]) = build_fluid_brick_graph([8, 8, 8], true, None, None);
         let d_ext = g_open
             .d_ext
@@ -1031,14 +1000,8 @@ mod tests {
                 for ci in 0..bx {
                     let id = cidx(ci, cj, ck, bx, by);
                     if cj + 1 == by {
-                        assert!(
-                            d_ext[id][0] > 0.0,
-                            "top brick {id} must have positive d_ext"
-                        );
-                        assert!(
-                            g_open.stiff_ratio[id] < 1.0,
-                            "top brick {id} must reflect boundary grounding in stiff_ratio"
-                        );
+                        assert!(d_ext[id][0] > 0.0);
+                        assert!(g_open.stiff_ratio[id] < 1.0);
                     } else {
                         assert_eq!(d_ext[id][0], 0.0);
                     }
@@ -1049,63 +1012,64 @@ mod tests {
         assert!(g_closed.d_ext.is_none());
         assert!(g_closed.nullspace_zero_mean.is_some());
 
-        // Verify FluidGrid with WavePacketSgs delivers non-None, non-zero k_wave into the hook.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct WaveSpyAccel(AtomicBool);
-        impl PhysicsAccelerator for WaveSpyAccel {
+        // Regression test: active GEODE 0006 `mz.*` MUST NOT mask WavePacketSgs or SymplecticReservoirSgs.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct MzSpyAccel(AtomicUsize);
+        impl PhysicsAccelerator for MzSpyAccel {
             fn descriptor(&self) -> SolverDescriptor {
                 SolverDescriptor {
-                    id: "test.wkb_spy".to_owned(),
-                    name: "WKB Spy".to_owned(),
+                    id: "test.mz_spy".to_owned(),
+                    name: "MZ Spy".to_owned(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1".to_owned(),
+                    version: "0006".to_owned(),
                 }
             }
-            fn apply_subgrid_closure_with_wavevector(
+            fn mori_zwanzig_dims(&self) -> Option<(usize, usize)> {
+                Some((1, 2))
+            }
+            fn apply_mori_zwanzig_closure(
                 &self,
-                u_bricks: &mut [[f32; 3]],
-                _edges: &[(u32, u32, [f32; 3], f32)],
-                k_wave: Option<&[[f32; 3]]>,
-                _dt: f32,
-                _voxel_size: f32,
-                _state: Option<&mut dyn crate::accel::SubgridClosureState>,
-            ) -> Option<crate::accel::SubgridClosureReport> {
-                if let Some(kw) = k_wave
-                    && kw.len() == u_bricks.len()
-                    && kw
-                        .iter()
-                        .any(|k| k[0] * k[0] + k[1] * k[1] + k[2] * k[2] > 0.0)
-                {
-                    self.0.store(true, Ordering::SeqCst);
-                }
-                let ke = 0.5
-                    * u_bricks
-                        .iter()
-                        .map(|u| u[0] * u[0] + u[1] * u[1] + u[2] * u[2])
-                        .sum::<f32>();
-                Some(crate::accel::SubgridClosureReport {
-                    ke_before: ke,
-                    ke_after: ke,
+                p_c: &mut [f64],
+                _z_c: &mut [f64],
+                _edges: &[(u32, u32)],
+                _dt: f64,
+            ) -> Option<crate::accel::MoriZwanzigClosureReport> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let ke = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
+                Some(crate::accel::MoriZwanzigClosureReport {
+                    energy_before: ke,
+                    energy_after: ke,
+                    passive: true,
                     ..Default::default()
                 })
             }
         }
-        let mut grid = FluidGrid::new(FluidConfig {
-            dims: [8, 8, 8],
-            voxel_size: 0.1,
-            turbulence_model: Some(crate::fluid::TurbulenceModel::WavePacketSgs(
+
+        for model in [
+            crate::fluid::TurbulenceModel::WavePacketSgs(
                 crate::fluid::WavePacketSgsConfig::default(),
-            )),
-            ..FluidConfig::default()
-        })
-        .unwrap();
-        let spy = WaveSpyAccel(AtomicBool::new(false));
-        grid.apply_subgrid_closure(1.0 / 60.0, &spy)
-            .expect("spy closure ran");
-        assert!(
-            spy.0.load(Ordering::SeqCst),
-            "FluidGrid must bridge WavePacketSgsState k_wave into apply_subgrid_closure_with_wavevector"
-        );
+            ),
+            crate::fluid::TurbulenceModel::SymplecticReservoirSgs(
+                crate::fluid::SymplecticReservoirSgsConfig::default(),
+            ),
+            crate::fluid::TurbulenceModel::None,
+        ] {
+            let spy = MzSpyAccel(AtomicUsize::new(0));
+            let mut grid = FluidGrid::new(FluidConfig {
+                dims: [8, 8, 8],
+                voxel_size: 0.1,
+                vorticity_confinement: 0.0,
+                turbulence_model: Some(model),
+                ..FluidConfig::default()
+            })
+            .unwrap();
+            grid.apply_turbulence_or_sgs(1.0 / 60.0, Some(&spy));
+            assert_eq!(
+                spy.0.load(Ordering::SeqCst),
+                0,
+                "mz.* must NEVER mask explicit TurbulenceModel::{model:?}"
+            );
+        }
     }
 }

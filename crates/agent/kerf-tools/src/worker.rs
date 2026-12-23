@@ -75,6 +75,7 @@ const CAPABILITIES: &[&str] = &[
     "env.spatial_audio",
     "env.foley_events",
     "env.render_foley_wav",
+    "env.real2sim",
     "env.close",
     "env.vec_create",
     "env.vec_reset",
@@ -955,6 +956,7 @@ fn handle_method(
         "env.spatial_audio" => handle_env_spatial_audio(params),
         "env.foley_events" => handle_env_foley_events(params),
         "env.render_foley_wav" => handle_env_render_foley_wav(router, params),
+        "env.real2sim" => handle_env_real2sim(params),
         "env.close" => {
             let closed_id = params
                 .get("env_id")
@@ -2743,6 +2745,24 @@ fn handle_env_vec_spatial_audio(mut params: Map<String, Value>) -> Result<Value,
     }))
 }
 
+fn handle_env_real2sim(mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let id = params
+        .remove("env_id")
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let id = id.ok_or_else(|| McpError::new(McpCode::InvalidArguments, "missing env_id"))?;
+    let mut g = env_sessions()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(env) = g.get_mut(&id) else {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown env_id `{id}`"),
+        ));
+    };
+    env.run_real2sim_json(&Value::Object(params))
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))
+}
+
 fn handle_env_close(mut params: Map<String, Value>) -> Result<Value, McpError> {
     let env_id = params
         .remove("env_id")
@@ -4090,5 +4110,108 @@ mod tests {
                 .contains_key(&vec_id),
             "disconnecting client must remove leaked vec_env session `{vec_id}`"
         );
+    }
+
+    #[test]
+    fn worker_env_real2sim_and_scene_real2sim_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("project.kerf"),
+            "kerf 1\nproject name=\"R2S\"\n",
+        )
+        .unwrap();
+        let router = KerfMcpRouter::new(dir.path(), None).expect("router");
+
+        let urdf = r#"<robot name="r2s"><link name="base"><inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial></link><link name="arm"><inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial></link><joint name="j0" type="revolute"><parent link="base"/><child link="arm"/><origin xyz="0 0.2 0"/><axis xyz="0 0 1"/></joint></robot>"#;
+        let created = round_trip(
+            &router,
+            &[json!({
+                "id": 1,
+                "method": "env.create",
+                "params": {
+                    "env": {
+                        "name": "r2s_test",
+                        "urdf_xml": urdf,
+                        "fps": 24.0,
+                        "substeps": 1,
+                        "max_steps": 4
+                    }
+                }
+            })],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(created[0]["ok"], true, "{created:?}");
+        let env_id = created[0]["result"]["env_id"].as_str().unwrap().to_owned();
+
+        let ops = round_trip(
+            &router,
+            &[
+                json!({
+                    "id": 2,
+                    "method": "env.real2sim",
+                    "params": {
+                        "env_id": env_id,
+                        "mode": "source",
+                        "grid": [8, 8],
+                        "robin_h": 0.2,
+                        "sensor": "grid_downsample",
+                        "stride": 4,
+                        "prior": "irls_sparse",
+                        "y_obs": [2.0, 2.0, 2.0, 5.0]
+                    }
+                }),
+                json!({
+                    "id": 3,
+                    "method": "env.real2sim",
+                    "params": {
+                        "env_id": env_id,
+                        "mode": "conductivity",
+                        "grid": [8, 8],
+                        "robin_h": 0.2,
+                        "sensor": "grid_downsample",
+                        "stride": 4,
+                        "f_nom": vec![1.0; 64],
+                        "y_obs": [4.5, 4.8, 4.9, 5.2],
+                        "gn_steps": 2
+                    }
+                }),
+                json!({
+                    "id": 4,
+                    "method": "env.close",
+                    "params": { "env_id": env_id }
+                }),
+            ],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(ops[0]["ok"], true, "{ops:?}");
+        assert!(ops[0]["result"]["pde_rel_residual"].as_f64().unwrap() < 1e-10);
+        assert_eq!(
+            ops[0]["result"]["u_posterior"].as_array().unwrap().len(),
+            64
+        );
+        assert_eq!(
+            ops[0]["result"]["u_uncertainty"].as_array().unwrap().len(),
+            64
+        );
+        assert_eq!(ops[1]["ok"], true, "{ops:?}");
+        assert!(ops[1]["result"]["pde_rel_residual"].as_f64().unwrap() < 1e-10);
+        assert_eq!(ops[2]["ok"], true, "{ops:?}");
+
+        // Also verify standalone `SceneRequest::Real2Sim` (`op: "real2sim"`) JSON deserialization & execution.
+        let req: kerf_engine::world::scene_glb::SceneRequest = serde_json::from_value(json!({
+            "op": "real2sim",
+            "mode": "source",
+            "grid": [8, 8],
+            "robin_h": 0.2,
+            "sensor": "grid_downsample",
+            "stride": 4,
+            "prior": "spde_matern",
+            "y_obs": [2.0, 2.0, 2.0, 5.0]
+        }))
+        .expect("parse SceneRequest::Real2Sim");
+        let raw = kerf_engine::world::scene_glb::run_scene_request(&req, dir.path())
+            .expect("run_scene_request real2sim");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed["pde_rel_residual"].as_f64().unwrap() < 1e-10);
     }
 }

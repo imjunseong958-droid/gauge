@@ -12,7 +12,8 @@
 mod reservoir;
 
 pub use reservoir::{
-    SymplecticFluidStepReport, SymplecticReservoirSgsConfig, SymplecticReservoirSgsState,
+    SymplecticFieldMode, SymplecticFluidStepReport, SymplecticReservoirSgsConfig,
+    SymplecticReservoirSgsState,
 };
 
 use super::advect::{apply_subgrid_closure_mac_velocities_with_wavevector, cidx, uidx, vidx, widx};
@@ -857,12 +858,12 @@ impl super::FluidGrid {
         dt: f32,
         accel: Option<&dyn PhysicsAccelerator>,
     ) {
-        if let Some(acc) = accel
-            && self.apply_subgrid_closure(dt, acc).is_some()
-        {
-            return;
+        // Explicit turbulence model or vorticity_confinement always takes precedence over mz.*.
+        if self.cfg.turbulence_model.is_some() || self.cfg.vorticity_confinement > 0.0 {
+            self.apply_turbulence(dt);
+        } else if let Some(acc) = accel {
+            let _ = self.apply_subgrid_closure(dt, acc);
         }
-        self.apply_turbulence(dt);
     }
 
     pub(super) fn apply_turbulence(&mut self, dt: f32) {

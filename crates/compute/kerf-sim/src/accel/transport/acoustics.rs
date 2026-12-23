@@ -3,14 +3,14 @@
 //! Solves the 3-band (`[250 Hz, 1 kHz, 4 kHz]`) diffuse acoustic energy density equation
 //! $$\left(\sigma_{\text{air},b} c + \frac{1}{\Delta t}\right) w_b - \nabla\cdot\!\left(D_{\text{ac}}\nabla w_b\right) = Q_b$$
 //! with Eyring mixed-absorption wall boundaries and arbitrary multi-room aperture / doorway
-//! coupling (`wall_transmission` across partitions), automatically preconditioned by `GEODE 0003`
-//! via Track 21's native 1-DOF Grade-0 Adaptive RG fast path.
+//! coupling (`wall_transmission` across partitions), automatically preconditioned by `GEODE 0006`
+//! BNN spectral deflation via `physics_accelerator()`.
 
 use super::{
     solve_spd_scalar_pcg, PhysicsAccelerator, PhysicsCouplingKind, ScalarSpdPreconditioner,
     SparseSpdScalarSystem,
 };
-use crate::accel::ZeroModelAccelerator;
+use crate::accel::physics_accelerator;
 use kerf_geom::acoustics::{
     solve_acoustic_transfer_with_cascade, AcousticEmitter, AcousticListener, AcousticMaterial,
     AcousticRadianceCascadeConfig, AcousticScene, AcousticTransfer, LateDecaySlope,
@@ -804,9 +804,7 @@ impl CoupledRoomModel {
         }
         let mut power = vec![[0.0; 3]; self.transmission.len()];
         power[source] = [1.0; 3];
-        // Without the installed accelerator: on a grid this small a learned preconditioner only
-        // costs time, and a render's sound must not hang on which model is loaded.
-        let plain: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
+        let accel = physics_accelerator();
         let solved = Arc::new(solve_multiroom_acoustic_laplace_decay(
             &AcousticRoomGrid {
                 dims: self.dims,
@@ -821,7 +819,7 @@ impl CoupledRoomModel {
                 diffusion: self.config.clone(),
                 poles_per_sec: Vec::new(),
             },
-            Some(&plain),
+            Some(&accel),
         ));
         lock().insert(source, Arc::clone(&solved));
         solved
@@ -907,6 +905,7 @@ pub fn solve_scene_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::ZeroModelAccelerator;
 
     #[test]
     fn multiroom_acoustic_diffusion_couples_through_doorway_and_preserves_positivity() {

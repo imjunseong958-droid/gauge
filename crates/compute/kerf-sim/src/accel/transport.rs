@@ -2,7 +2,7 @@
 //! Cascades, 3D Mesh/Tet Subsurface Scattering (SSS), and IFT Radiative Adjoint solvers.
 //!
 //! Pure `ZeroModel` mathematics with zero neural-runtime dependencies: every SPD linear solve
-//! automatically dispatches through the process-wide [`PhysicsAccelerator`] (such as `GEODE 0002`
+//! automatically dispatches through the process-wide [`PhysicsAccelerator`] (such as `GEODE 0006`
 //! installed by `kerf_engine::init_unified_backends()`) with exact $r^\top z > 0$ SPD guarding and
 //! deterministic Jacobi fallback.
 
@@ -33,15 +33,15 @@ pub use volumetric::{
 
 use super::{
     apply_scalar_op_guarded, physics_accelerator, PhysicsAccelerator, PhysicsCouplingKind,
-    PhysicsEdge, PhysicsGraph, PhysicsNodeKind, SpdOperator,
+    SpdOperator,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Direct Grade-0 preconditioner node threshold for structured 3D grids before switching to
-/// 2-level coarse-brick V-cycle. Unstructured meshes (e.g. Mesh/Tet SSS with `grid_dims == None`)
-/// dispatch directly into GEODE's $O(N)$ Track 8 Adaptive RG hierarchy up to `UNSTRUCTURED_MAX_NODES`.
-const DIRECT_GRAPH_MAX_NODES: usize = 16_384;
+/// Direct operator-space BNN deflation threshold for structured 3D grids before switching to
+/// 2-level coarse-brick V-cycle. Unstructured meshes (`grid_dims == None`) dispatch directly into
+/// GEODE 0006 BNN deflation up to `UNSTRUCTURED_MAX_NODES`.
+const DIRECT_GRAPH_MAX_NODES: usize = 4_096;
 const UNSTRUCTURED_MAX_NODES: usize = 131_072;
 
 /// Symmetric positive-definite sparse scalar system in undirected edge + diagonal form:
@@ -55,7 +55,7 @@ pub struct SparseSpdScalarSystem {
     /// Undirected edges `(u, v, conductance_w, rest_len, unit_dir)` with `u < v` and `w > 0`.
     pub edges: Vec<(u32, u32, f64, f32, [f32; 3])>,
     pub node_pos: Vec<[f32; 3]>,
-    /// Canonical GEODE 0003 edge coupling kind (`ScalarFlux`, `RadiativeAniso`, or `AcousticFlux`).
+    /// Canonical GEODE 0006 edge coupling kind (`ScalarFlux`, `RadiativeAniso`, or `AcousticFlux`).
     pub coupling_kind: PhysicsCouplingKind,
     /// Optional per-edge isotropy ratio $\rho_{\perp/\parallel} \in [0, 1]$ for anisotropic VEF edges.
     pub edge_iso_ratio: Option<Vec<f32>>,
@@ -71,62 +71,6 @@ impl SparseSpdScalarSystem {
             let (ui, vi) = (u as usize, v as usize);
             out[ui] -= w * x[vi];
             out[vi] -= w * x[ui];
-        }
-    }
-
-    /// Lower to a Grade-0 scalar [`PhysicsGraph`] accepted by [`PhysicsAccelerator`].
-    pub fn to_physics_graph(&self) -> PhysicsGraph {
-        let mut edges: Vec<PhysicsEdge> = self
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.2 > 0.0 && e.2.is_finite())
-            .map(|(ei, &(u, v, w, len, dir))| {
-                let iso = self
-                    .edge_iso_ratio
-                    .as_ref()
-                    .and_then(|v| v.get(ei).copied())
-                    .unwrap_or(1.0)
-                    .clamp(0.05, 1.0);
-                PhysicsEdge::new([u, v], w as f32, len, dir, 0.0, self.coupling_kind, iso)
-            })
-            .collect();
-        edges.sort_by_key(|e| (e.src, e.dst));
-
-        let mut d_phys = Vec::with_capacity(self.n);
-        let mut d_mass = Vec::with_capacity(self.n);
-        let mut d_ext = Vec::with_capacity(self.n);
-        let mut stiff_ratio = Vec::with_capacity(self.n);
-        let mut free_mask = Vec::with_capacity(self.n);
-        for i in 0..self.n {
-            let (d, m, ex) = (
-                (self.diag[i] as f32).max(1e-12),
-                (self.mass[i] as f32).max(0.0),
-                (self.ext[i] as f32).max(0.0),
-            );
-            d_phys.push([d, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-            d_mass.push([m, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-            d_ext.push([ex, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-            stiff_ratio.push(((d - m - ex).max(0.0) / d).clamp(0.0, 1.0));
-            free_mask.push(self.diag[i] > 0.0);
-        }
-        let has_mass = self.mass.iter().any(|&v| v > 0.0);
-        let has_ext = self.ext.iter().any(|&v| v > 0.0);
-        PhysicsGraph {
-            num_nodes: self.n,
-            node_kind: vec![PhysicsNodeKind::ScalarField; self.n],
-            free_mask,
-            d_phys,
-            d_phys6: None,
-            d_mass: has_mass.then_some(d_mass),
-            d_ext: has_ext.then_some(d_ext),
-            stiff_ratio,
-            edges,
-            rigid_pairs: None,
-            d_rigid6: None,
-            node_pos: Some(self.node_pos.clone()),
-            nullspace_zero_mean: None,
-            dof_layout_6dof: false,
         }
     }
 
@@ -449,30 +393,132 @@ enum ScalarPrecondBackend {
     Jacobi,
     DirectOp(Box<dyn SpdOperator>),
     BrickOp {
-        dims: [usize; 3],
-        b: usize,
-        bdims: [usize; 3],
+        cidx_of: Vec<u32>,
         omega: f64,
         coarse_op: Box<dyn SpdOperator>,
         n_coarse: usize,
     },
 }
 
+#[derive(Default)]
+struct BrickScratch {
+    z0: Vec<f64>,
+    az0: Vec<f64>,
+    r_c: Vec<f64>,
+    z_c: Vec<f64>,
+    p_f: Vec<f64>,
+    a_pf: Vec<f64>,
+}
+
+thread_local! {
+    static BRICK_SCRATCH: std::cell::RefCell<BrickScratch> =
+        std::cell::RefCell::new(BrickScratch::default());
+}
+
 /// Guarded SPD scalar preconditioner bridging `ZeroModel` Jacobi and [`PhysicsAccelerator`]
-/// (Track 21 native 1-DOF Grade-0 Adaptive-RG operator for all unstructured meshes and 3D grids
-/// up to `DIRECT_GRAPH_MAX_NODES`, and 2-level coarse-brick V-cycle for ultra-large 3D grids).
+/// (`GEODE 0006` operator-space BNN deflation directly up to `DIRECT_GRAPH_MAX_NODES` /
+/// `UNSTRUCTURED_MAX_NODES`, and 2-level coarse-brick V-cycle for large structured 3D grids).
 pub struct ScalarSpdPreconditioner {
     inv_diag: Vec<f64>,
     backend: ScalarPrecondBackend,
 }
 
+fn scalar_system_axiom(system: &SparseSpdScalarSystem) -> super::AxiomMask {
+    let ungrounded = system.mass.iter().all(|&m| m <= 0.0) && system.ext.iter().all(|&e| e <= 0.0);
+    match system.coupling_kind {
+        PhysicsCouplingKind::AcousticFlux => super::AxiomMask::DIFFUSION | super::AxiomMask::WAVE,
+        PhysicsCouplingKind::RadiativeAniso => {
+            super::AxiomMask::DIFFUSION | super::AxiomMask::REACTION
+        }
+        _ if ungrounded => super::AxiomMask::POISSON,
+        _ => super::AxiomMask::DIFFUSION | super::AxiomMask::REACTION,
+    }
+}
+
+fn build_scalar_bnn_op(
+    system: &SparseSpdScalarSystem,
+    accel: &dyn PhysicsAccelerator,
+    cache: &mut super::AmortizedDeflationCache,
+) -> Option<Box<dyn SpdOperator>> {
+    let axiom = scalar_system_axiom(system);
+    let spec = super::DimensionlessOperatorSpec::from_scalar_system(system, axiom).ok()?;
+    let v_null: Vec<Vec<f64>> = if system.n > 0 {
+        vec![vec![1.0; system.n]]
+    } else {
+        Vec::new()
+    };
+    let basis = cache.get_or_build(&spec, accel, &v_null)?.clone();
+    Some(Box::new(super::OwnedBnnDeflatedOperator::new(
+        spec, basis, None, true,
+    )))
+}
+
 impl ScalarSpdPreconditioner {
-    /// Build the best available SPD preconditioner for `system` using `accel` (or the global
-    /// [`physics_accelerator`] when `None`).
+    /// Build the best available GEODE 0006 BNN-deflated SPD preconditioner for `system` using
+    /// `accel` (or the global [`physics_accelerator`] when `None`), amortizing across repeated
+    /// multi-band / multi-channel / frame solves via a 4-slot thread-local cache.
     pub fn build(
         system: &SparseSpdScalarSystem,
         grid_dims: Option<[usize; 3]>,
         accel: Option<&Arc<dyn PhysicsAccelerator>>,
+    ) -> Self {
+        struct ScalarTlsCache {
+            dig: Option<[u8; 32]>,
+            id: String,
+            slots: Vec<(u64, u64, super::AmortizedDeflationCache)>,
+        }
+        thread_local! {
+            static SCALAR_CACHE: std::cell::RefCell<ScalarTlsCache> =
+                const { std::cell::RefCell::new(ScalarTlsCache { dig: None, id: String::new(), slots: Vec::new() }) };
+        }
+        let candidate = accel.cloned().unwrap_or_else(physics_accelerator);
+        let (dig, id) = (candidate.digest(), candidate.descriptor().id);
+        let key_mat = {
+            let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (system.n as u64);
+            for &d in system.diag.iter().take(64) {
+                h = (h ^ d.to_bits()).wrapping_mul(0x100_0000_01b3);
+            }
+            for &(u, v, w, _, _) in system.edges.iter().take(64) {
+                h = (h ^ ((u as u64) << 32 | v as u64) ^ w.to_bits()).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        };
+        let key_topo = (system.n as u64) ^ ((system.edges.len() as u64) << 32);
+        SCALAR_CACHE.with(|cell| {
+            let mut g = cell.borrow_mut();
+            if g.dig != dig || g.id != id {
+                *g = ScalarTlsCache {
+                    dig,
+                    id,
+                    slots: Vec::with_capacity(4),
+                };
+            }
+            if let Some(pos) = g
+                .slots
+                .iter()
+                .position(|&(t, m, _)| t == key_topo && m == key_mat)
+            {
+                let entry = g.slots.remove(pos);
+                g.slots.push(entry);
+            } else {
+                if g.slots.len() >= 4 {
+                    g.slots.remove(0);
+                }
+                g.slots
+                    .push((key_topo, key_mat, super::AmortizedDeflationCache::default()));
+            }
+            let slot = &mut g.slots.last_mut().unwrap().2;
+            Self::build_with_cache(system, grid_dims, Some(&candidate), slot)
+        })
+    }
+
+    /// Build a GEODE 0006 BNN-deflated SPD preconditioner reusing `cache` across multi-RHS,
+    /// wavelength, or timestep solves.
+    pub fn build_with_cache(
+        system: &SparseSpdScalarSystem,
+        grid_dims: Option<[usize; 3]>,
+        accel: Option<&Arc<dyn PhysicsAccelerator>>,
+        cache: &mut super::AmortizedDeflationCache,
     ) -> Self {
         let inv_diag: Vec<f64> = system
             .diag
@@ -492,8 +538,7 @@ impl ScalarSpdPreconditioner {
             UNSTRUCTURED_MAX_NODES
         };
         if system.n <= direct_limit {
-            let pg = system.to_physics_graph();
-            if let Some(Ok(op)) = candidate.build_graph_preconditioner(&pg, &[], None) {
+            if let Some(op) = build_scalar_bnn_op(system, candidate.as_ref(), cache) {
                 return Self {
                     inv_diag,
                     backend: ScalarPrecondBackend::DirectOp(op),
@@ -507,15 +552,24 @@ impl ScalarSpdPreconditioner {
                     b *= 2;
                 }
                 let (coarse_sys, bdims) = coarsen_brick_3d(system, dims, b);
-                let pg = coarse_sys.to_physics_graph();
-                if let Some(Ok(coarse_op)) = candidate.build_graph_preconditioner(&pg, &[], None) {
+                if let Some(coarse_op) = build_scalar_bnn_op(&coarse_sys, candidate.as_ref(), cache)
+                {
+                    let [bx, by, _] = bdims;
+                    let mut cidx_of = Vec::with_capacity(system.n);
+                    for k in 0..nz {
+                        let bk = (k / b) * by;
+                        for j in 0..ny {
+                            let bkj = (bk + j / b) * bx;
+                            for i in 0..nx {
+                                cidx_of.push((bkj + i / b) as u32);
+                            }
+                        }
+                    }
                     return Self {
                         inv_diag,
                         backend: ScalarPrecondBackend::BrickOp {
-                            dims,
-                            b,
-                            bdims,
-                            omega: 0.65,
+                            cidx_of,
+                            omega: 0.8,
                             coarse_op,
                             n_coarse: coarse_sys.n,
                         },
@@ -551,43 +605,56 @@ impl ScalarSpdPreconditioner {
                 false
             }
             ScalarPrecondBackend::BrickOp {
-                dims,
-                b,
-                bdims,
+                cidx_of,
                 omega,
                 coarse_op,
                 n_coarse,
             } => {
-                let ([nx, ny, _], [bx, by, _]) = (*dims, *bdims);
-                let cidx =
-                    |u: usize| ((u / (nx * ny)) / b * by + ((u / nx) % ny) / b) * bx + (u % nx) / b;
-                let z0: Vec<f64> = (0..n).map(|i| omega * self.inv_diag[i] * r[i]).collect();
-                let mut az0 = vec![0.0; n];
-                system.apply(&z0, &mut az0);
-                let mut r_c = vec![0.0; *n_coarse];
-                for u in 0..n {
-                    r_c[cidx(u)] += r[u] - az0[u];
-                }
-                let mut z_c = vec![0.0; *n_coarse];
-                if !apply_scalar_op_guarded(coarse_op.as_ref(), &r_c, &mut z_c) {
-                    self.apply_jacobi(r, z);
-                    return false;
-                }
-                let p_f: Vec<f64> = (0..n).map(|u| z_c[cidx(u)]).collect();
-                let mut a_pf = vec![0.0; n];
-                system.apply(&p_f, &mut a_pf);
-                let (mut rz, mut r2) = (0.0, 0.0);
-                for i in 0..n {
-                    let zi = z0[i] + p_f[i] - omega * self.inv_diag[i] * a_pf[i];
-                    if !zi.is_finite() {
-                        self.apply_jacobi(r, z);
+                let ok = BRICK_SCRATCH.with(|cell| {
+                    let mut sc = cell.borrow_mut();
+                    sc.z0.resize(n, 0.0);
+                    sc.az0.resize(n, 0.0);
+                    sc.r_c.resize(*n_coarse, 0.0);
+                    sc.z_c.resize(*n_coarse, 0.0);
+                    sc.p_f.resize(n, 0.0);
+                    sc.a_pf.resize(n, 0.0);
+                    let BrickScratch {
+                        z0,
+                        az0,
+                        r_c,
+                        z_c,
+                        p_f,
+                        a_pf,
+                    } = &mut *sc;
+                    for i in 0..n {
+                        z0[i] = omega * self.inv_diag[i] * r[i];
+                    }
+                    system.apply(z0, az0);
+                    r_c.fill(0.0);
+                    for u in 0..n {
+                        r_c[cidx_of[u] as usize] += r[u] - az0[u];
+                    }
+                    if !apply_scalar_op_guarded(coarse_op.as_ref(), r_c, z_c) {
                         return false;
                     }
-                    z[i] = zi;
-                    rz += r[i] * zi;
-                    r2 += r[i] * r[i];
-                }
-                if rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30) {
+                    for u in 0..n {
+                        p_f[u] = z_c[cidx_of[u] as usize];
+                    }
+                    system.apply(p_f, a_pf);
+                    let (mut rz, mut r2) = (0.0, 0.0);
+                    for i in 0..n {
+                        let w_inv = omega * self.inv_diag[i];
+                        let zi = (2.0 * z0[i] - w_inv * az0[i]) + (p_f[i] - w_inv * a_pf[i]);
+                        if !zi.is_finite() {
+                            return false;
+                        }
+                        z[i] = zi;
+                        rz += r[i] * zi;
+                        r2 += r[i] * r[i];
+                    }
+                    rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30)
+                });
+                if ok {
                     true
                 } else {
                     self.apply_jacobi(r, z);

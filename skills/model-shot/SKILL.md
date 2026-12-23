@@ -25,7 +25,7 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
 - Stack the scene with `overwrite`, a clip a track, each at `at=0f` for the
   shot's length (`insert` puts each after the last), the camera and lights
   on top.
-- A thing seen from more than one side is a `gen=mesh@1`: 5 atomic seeds
+- A thing seen from more than one side is a `gen=mesh@1`: 5 procedural mesh seeds
   `kind=box|grid|sphere|tube|line`, inline procedural `geo` DAG, or `file`
   (`.glb`/`.gltf`/`.usda`/`.kvdb`), with `width`, `height`, `length` in frame
   heights and `color`. Its middle sits at `x`, `y`, `z`; several under a

@@ -448,7 +448,7 @@ impl WorldArena {
             return None;
         }
         let edges: Vec<(u32, u32)> = graph.edges.iter().map(|e| (e.src, e.dst)).collect();
-        let (mut pos, mut vel, mut sqrt_m) = (vec![[0.0; 3]; n], vec![[0.0; 3]; n], vec![0.0; n]);
+        let (mut vel, mut sqrt_m) = (vec![[0.0; 3]; n], vec![0.0; n]);
         for (i, &nid_opt) in map.sim_node.iter().enumerate() {
             let Some(nid) = nid_opt else { continue };
             let (idx, pm, vm) = (
@@ -456,7 +456,6 @@ impl WorldArena {
                 self.nodes.pos_mass[i],
                 self.nodes.vel_param[i],
             );
-            pos[idx] = [f64::from(pm[0]), f64::from(pm[1]), f64::from(pm[2])];
             vel[idx] = [f64::from(vm[0]), f64::from(vm[1]), f64::from(vm[2])];
             sqrt_m[idx] = if graph.free_mask[idx] && pm[3] > 1e-9 {
                 f64::from(pm[3]).sqrt()
@@ -471,7 +470,6 @@ impl WorldArena {
                 self.bodies.pos_inv_mass[b],
                 self.bodies.lin_vel_fric[b],
             );
-            pos[idx] = [f64::from(pm[0]), f64::from(pm[1]), f64::from(pm[2])];
             vel[idx] = [f64::from(vf[0]), f64::from(vf[1]), f64::from(vf[2])];
             sqrt_m[idx] = if graph.free_mask[idx] && pm[3] > 1e-9 {
                 (1.0 / f64::from(pm[3])).sqrt()
@@ -490,15 +488,14 @@ impl WorldArena {
             ..crate::accel::MoriZwanzigClosureReport::default()
         };
         for ax in 0..axes {
-            let (mut q_c, mut p_c) = (vec![0.0; n * sd], vec![0.0; n * sd]);
+            let mut p_c = vec![0.0; n * sd];
             for idx in 0..n {
                 for d in 0..sd {
-                    q_c[idx * sd + d] = pos[idx][ax + d];
                     p_c[idx * sd + d] = sqrt_m[idx] * vel[idx][ax + d];
                 }
             }
             let z_sl = &mut z_work[ax * z_stride..(ax + 1) * z_stride];
-            let rep = accel.apply_mori_zwanzig_closure(&q_c, &mut p_c, z_sl, &edges, dt)?;
+            let rep = accel.apply_mori_zwanzig_closure(&mut p_c, z_sl, &edges, dt)?;
             if !rep.verify_passivity(1e-6) {
                 return None;
             }

@@ -209,6 +209,8 @@ pub enum SceneRequest {
     InverseDesign(Box<crate::inverse_design::InverseDesignRequest>),
     EnvRollout(Box<crate::env::EnvRolloutRequest>),
     DatasetExport(Box<crate::env::DatasetExportRequest>),
+    #[serde(rename = "real2sim")]
+    Real2Sim(serde_json::Map<String, serde_json::Value>),
 }
 
 impl SceneRequest {
@@ -287,7 +289,7 @@ impl SceneRequest {
                 }
             }
             Self::InverseDesign(spec) => push_opt(&mut out, spec.usd_out.as_ref()),
-            Self::EnvRollout(_) => {}
+            Self::EnvRollout(_) | Self::Real2Sim(_) => {}
             Self::DatasetExport(spec) => push(&mut out, &spec.output_dir),
         }
         out
@@ -322,6 +324,11 @@ pub fn run_scene_request(request: &SceneRequest, base_dir: &Path) -> Result<Stri
         }
         SceneRequest::DatasetExport(spec) => {
             serde_json::to_string(&crate::env::export_dataset_batch(spec, base_dir)?)
+        }
+        SceneRequest::Real2Sim(spec) => {
+            serde_json::to_string(&crate::env::SimEnv::run_standalone_real2sim_json(
+                &serde_json::Value::Object(spec.clone()),
+            )?)
         }
     };
     said.map_err(|e| EngineError::msg(format!("writing the answer: {e}")))

@@ -14,10 +14,10 @@ use crate::atomic::radiation::{
     ModalRadiationProjection, RmtDiffuseSpec, RmtDiffuseTail, StereoMicArray,
 };
 use crate::atomic::spec::{
-    AtomicAutomationCurve, AtomicAutomationTarget, AtomicEventSpec, AtomicGraphSpec,
-    DecPortBindingSpec, JunctionSpec, MeshSourceSpec, OutputTapSpec, PortLawSpec, StorageSpec,
-    WaveLineSpec,
+    AtomicAutomationCurve, AtomicEventSpec, AtomicGraphSpec, DecPortBindingSpec, JunctionSpec,
+    MeshSourceSpec, OutputTapSpec, PortLawSpec, StorageSpec, WaveLineSpec,
 };
+use crate::synth::Oversampler4x;
 use crate::{CHANNELS, CONTROL, RATE};
 
 struct DecModalBuild<'a> {
@@ -115,6 +115,12 @@ pub struct CompiledAtomicGraph {
     output_gain: f64,
     soft_clip: bool,
     sample_idx: u64,
+    dec_l: Oversampler4x,
+    dec_r: Oversampler4x,
+    dec_8x_l: Oversampler4x,
+    dec_8x_r: Oversampler4x,
+    up_in: Oversampler4x,
+    up_8x_in: Oversampler4x,
 }
 
 impl CompiledAtomicGraph {
@@ -437,6 +443,77 @@ impl CompiledAtomicGraph {
                     },
                     seed,
                 ),
+                PortLawSpec::MagneticCore {
+                    port,
+                    l_unsat,
+                    mu_ratio,
+                    phi_sat,
+                    k_pin,
+                    c_rev,
+                    g_loss,
+                    seed,
+                } => (
+                    port,
+                    PortLawKind::MagneticCore {
+                        l_unsat,
+                        mu_ratio,
+                        phi_sat,
+                        k_pin,
+                        c_rev,
+                        g_loss,
+                        flux: 0.0,
+                        mag: 0.0,
+                    },
+                    seed,
+                ),
+                PortLawSpec::TriodeValve {
+                    port,
+                    g_plate,
+                    v_sat,
+                    asym,
+                    v_grid_knee,
+                    g_grid,
+                    seed,
+                } => (
+                    port,
+                    PortLawKind::TriodeValve {
+                        g_plate,
+                        v_sat,
+                        asym,
+                        v_grid_knee,
+                        g_grid,
+                    },
+                    seed,
+                ),
+                PortLawSpec::OptoCell {
+                    port,
+                    g_dark,
+                    g_max,
+                    v_thresh,
+                    gamma,
+                    tau_attack,
+                    tau_fast,
+                    tau_slow,
+                    slow_mix,
+                    sidechain_drive,
+                    seed,
+                } => (
+                    port,
+                    PortLawKind::OptoCell {
+                        g_dark,
+                        g_max,
+                        v_thresh,
+                        gamma,
+                        tau_attack,
+                        tau_fast,
+                        tau_slow,
+                        slow_mix,
+                        sidechain_drive,
+                        env_fast: 0.0,
+                        env_slow: 0.0,
+                    },
+                    seed,
+                ),
             };
             net.add_port_law(PortLaw::new(port.into(), kind, seed));
         }
@@ -491,6 +568,12 @@ impl CompiledAtomicGraph {
             output_gain: spec.output_gain,
             soft_clip: spec.soft_clip,
             sample_idx: 0,
+            dec_l: Oversampler4x::new(),
+            dec_r: Oversampler4x::new(),
+            dec_8x_l: Oversampler4x::new(),
+            dec_8x_r: Oversampler4x::new(),
+            up_in: Oversampler4x::new(),
+            up_8x_in: Oversampler4x::new(),
         })
     }
 
@@ -498,180 +581,151 @@ impl CompiledAtomicGraph {
         self.net.compiler_stats()
     }
 
-    fn apply_event(&mut self, ev: &AtomicEventSpec) {
-        match *ev {
-            AtomicEventSpec::Strike {
-                storage_id,
-                velocity,
-                contact_id,
-                reset_disp,
-                ..
-            } => {
-                if let Some(s) = self.net.storages.get_mut(storage_id) {
-                    s.e_prev = velocity;
+    #[inline]
+    fn read_taps(&self) -> (f64, f64) {
+        let mut l = 0.0;
+        let mut r = 0.0;
+        for tap in &self.outputs {
+            match *tap {
+                OutputTapSpec::ModalStereo {
+                    modal_id,
+                    gain_l,
+                    gain_r,
+                } => {
+                    if let Some(&(ml, mr)) = self.net.last_modal_stereo.get(modal_id) {
+                        l += ml * gain_l;
+                        r += mr * gain_r;
+                    }
                 }
-                if let (Some(cid), Some(d)) = (contact_id, reset_disp)
-                    && let Some(p) = self.net.port_laws.get_mut(cid)
-                    && let PortLawKind::UnilateralContact { disp, .. } = &mut p.kind
-                {
-                    *disp = d;
+                OutputTapSpec::ModalMono {
+                    modal_id,
+                    gain_l,
+                    gain_r,
+                } => {
+                    if let Some(&m) = self.net.last_modal_out.get(modal_id) {
+                        l += m * gain_l;
+                        r += m * gain_r;
+                    }
                 }
-            }
-            AtomicEventSpec::SetFlowSource {
-                port_law_id, value, ..
-            } => {
-                if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                    && let PortLawKind::FlowSource { value: v } = &mut p.kind
-                {
-                    *v = value;
+                OutputTapSpec::NodeEffort {
+                    node,
+                    gain_l,
+                    gain_r,
+                } => {
+                    if let Some(&e) = self.net.last_efforts.get(node) {
+                        l += e * gain_l;
+                        r += e * gain_r;
+                    }
                 }
-            }
-            AtomicEventSpec::SetStorageScale {
-                storage_id, scale, ..
-            } => {
-                if let Some(s) = self.net.storages.get_mut(storage_id) {
-                    s.scale = scale;
-                }
-            }
-            AtomicEventSpec::SetModalPitchRatio {
-                modal_id, ratio, ..
-            } => {
-                if let Some(m) = self.net.modals.get_mut(modal_id) {
-                    m.omega_scale = ratio.max(1e-4);
-                }
-            }
-            AtomicEventSpec::SetBow {
-                port_law_id,
-                v_bow,
-                f_normal,
-                ..
-            } => {
-                if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                    && let PortLawKind::StribeckFriction {
-                        v_bow: vb,
-                        f_normal: fnm,
-                        ..
-                    } = &mut p.kind
-                {
-                    *vb = v_bow;
-                    *fnm = f_normal;
-                }
-            }
-            AtomicEventSpec::SetValve {
-                port_law_id,
-                p_supply,
-                y_mod,
-                ..
-            } => {
-                if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                    && let PortLawKind::BernoulliValve {
-                        p_supply: ps,
-                        y_mod: ym,
-                        ..
-                    } = &mut p.kind
-                {
-                    *ps = p_supply;
-                    *ym = y_mod;
-                }
-            }
-            AtomicEventSpec::SetJfetCtrl {
-                port_law_id, ctrl, ..
-            } => {
-                if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                    && let PortLawKind::JfetChannel { ctrl: c, .. } = &mut p.kind
-                {
-                    *c = ctrl;
-                }
-            }
-            AtomicEventSpec::SetGyrator { junction_id, g, .. } => {
-                if let Some(Junction::Gyrator { g: gv, .. }) =
-                    self.net.junctions.get_mut(junction_id)
-                {
-                    *gv = g;
-                }
-            }
-            AtomicEventSpec::SetWaveLineDelay {
-                waveline_id,
-                delay_samples,
-                ..
-            } => {
-                if let Some(w) = self.net.wavelines.get_mut(waveline_id) {
-                    w.set_total_delay(delay_samples);
+                OutputTapSpec::WaveLineOut {
+                    waveline_id,
+                    is_right,
+                    gain_l,
+                    gain_r,
+                } => {
+                    if let Some(w) = self.net.wavelines.get(waveline_id) {
+                        let sig = if is_right {
+                            w.b_right_out
+                        } else {
+                            w.b_left_out
+                        };
+                        l += sig * gain_l;
+                        r += sig * gain_r;
+                    }
                 }
             }
         }
+        (l, r)
     }
 
-    fn apply_curves(&mut self, t_sec: f64) {
-        for curve in &self.curves {
-            let Some(val) = curve.eval(t_sec) else {
-                continue;
-            };
-            match curve.target {
-                AtomicAutomationTarget::FlowSource { port_law_id } => {
-                    if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                        && let PortLawKind::FlowSource { value } = &mut p.kind
-                    {
-                        *value = val;
-                    }
+    #[inline]
+    fn set_flow_val(&mut self, flow_id: usize, val: f64) {
+        if let Some(p) = self.net.port_laws.get_mut(flow_id)
+            && let PortLawKind::FlowSource { value } = &mut p.kind
+        {
+            *value = val;
+        }
+    }
+
+    #[inline]
+    fn step_and_decimate(&mut self, sr: f64, reamp_sample: Option<(usize, f64)>) -> (f64, f64) {
+        let os = self.net.oversample;
+        let dt = 1.0 / (sr * os as f64);
+        match os {
+            1 => {
+                if let Some((fid, x)) = reamp_sample {
+                    self.set_flow_val(fid, x);
                 }
-                AtomicAutomationTarget::StorageScale { storage_id } => {
-                    if let Some(s) = self.net.storages.get_mut(storage_id) {
-                        s.scale = val;
-                    }
+                self.net.step_sub(dt);
+                self.read_taps()
+            }
+            2 => {
+                let u = reamp_sample.map(|(fid, x)| (fid, self.up_in.upsample_2x(x)));
+                if let Some((fid, s)) = u {
+                    self.set_flow_val(fid, s[0]);
                 }
-                AtomicAutomationTarget::ModalPitchRatio { modal_id } => {
-                    if let Some(m) = self.net.modals.get_mut(modal_id) {
-                        m.omega_scale = val.max(1e-4);
-                    }
+                self.net.step_sub(dt);
+                let (l0, r0) = self.read_taps();
+                if let Some((fid, s)) = u {
+                    self.set_flow_val(fid, s[1]);
                 }
-                AtomicAutomationTarget::BowVelocity { port_law_id } => {
-                    if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                        && let PortLawKind::StribeckFriction { v_bow, .. } = &mut p.kind
-                    {
-                        *v_bow = val;
+                self.net.step_sub(dt);
+                let (l1, r1) = self.read_taps();
+                (
+                    self.dec_l.downsample_2x([l0, l1]),
+                    self.dec_r.downsample_2x([r0, r1]),
+                )
+            }
+            4 => {
+                let u = reamp_sample.map(|(fid, x)| (fid, self.up_in.upsample_4x(x)));
+                let mut sl = [0.0; 4];
+                let mut sr_s = [0.0; 4];
+                for i in 0..4 {
+                    if let Some((fid, s)) = u {
+                        self.set_flow_val(fid, s[i]);
                     }
+                    self.net.step_sub(dt);
+                    let (l, r) = self.read_taps();
+                    sl[i] = l;
+                    sr_s[i] = r;
                 }
-                AtomicAutomationTarget::BowForce { port_law_id } => {
-                    if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                        && let PortLawKind::StribeckFriction { f_normal, .. } = &mut p.kind
-                    {
-                        *f_normal = val;
+                (self.dec_l.downsample_4x(sl), self.dec_r.downsample_4x(sr_s))
+            }
+            8 => {
+                let u4 = reamp_sample.map(|(fid, x)| (fid, self.up_in.upsample_4x(x)));
+                let mut ml = [0.0; 4];
+                let mut mr = [0.0; 4];
+                for i in 0..4 {
+                    let u2 = u4.map(|(fid, s4)| (fid, self.up_8x_in.upsample_2x(s4[i])));
+                    if let Some((fid, s2)) = u2 {
+                        self.set_flow_val(fid, s2[0]);
                     }
-                }
-                AtomicAutomationTarget::ValvePressure { port_law_id } => {
-                    if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                        && let PortLawKind::BernoulliValve { p_supply, .. } = &mut p.kind
-                    {
-                        *p_supply = val;
+                    self.net.step_sub(dt);
+                    let (l0, r0) = self.read_taps();
+                    if let Some((fid, s2)) = u2 {
+                        self.set_flow_val(fid, s2[1]);
                     }
+                    self.net.step_sub(dt);
+                    let (l1, r1) = self.read_taps();
+                    ml[i] = self.dec_8x_l.downsample_2x([l0, l1]);
+                    mr[i] = self.dec_8x_r.downsample_2x([r0, r1]);
                 }
-                AtomicAutomationTarget::ValveOpening { port_law_id } => {
-                    if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                        && let PortLawKind::BernoulliValve { y_mod, .. } = &mut p.kind
-                    {
-                        *y_mod = val;
-                    }
+                (self.dec_l.downsample_4x(ml), self.dec_r.downsample_4x(mr))
+            }
+            _ => {
+                if let Some((fid, x)) = reamp_sample {
+                    self.set_flow_val(fid, x);
                 }
-                AtomicAutomationTarget::JfetCtrl { port_law_id } => {
-                    if let Some(p) = self.net.port_laws.get_mut(port_law_id)
-                        && let PortLawKind::JfetChannel { ctrl, .. } = &mut p.kind
-                    {
-                        *ctrl = val;
-                    }
+                let mut sl = 0.0;
+                let mut sr_s = 0.0;
+                for _ in 0..os {
+                    self.net.step_sub(dt);
+                    let (l, r) = self.read_taps();
+                    sl += l;
+                    sr_s += r;
                 }
-                AtomicAutomationTarget::GyratorG { junction_id } => {
-                    if let Some(Junction::Gyrator { g, .. }) =
-                        self.net.junctions.get_mut(junction_id)
-                    {
-                        *g = val;
-                    }
-                }
-                AtomicAutomationTarget::WaveLineDelay { waveline_id } => {
-                    if let Some(w) = self.net.wavelines.get_mut(waveline_id) {
-                        w.set_total_delay(val);
-                    }
-                }
+                let inv = 1.0 / os as f64;
+                (sl * inv, sr_s * inv)
             }
         }
     }
@@ -679,74 +733,51 @@ impl CompiledAtomicGraph {
     /// Render `frames` interleaved stereo samples into `out_stereo` (`len >= frames * 2`).
     /// Strictly **bit-exact chunk-size invariant** regardless of how `frames` is partitioned.
     pub fn render_block(&mut self, frames: usize, out_stereo: &mut [f32]) {
+        self.render_block_internal(frames, None, out_stereo);
+    }
+
+    /// Re-amp a live/recorded mono audio buffer (`input_mono`, length >= `frames`) directly into
+    /// `flow_source_id` (Atom-4 `FlowSource`) of the 5-atom physical network, writing 48 kHz
+    /// stereo output into `out_stereo`.
+    pub fn render_block_reamp(
+        &mut self,
+        input_mono: &[f64],
+        flow_source_id: usize,
+        input_gain: f64,
+        out_stereo: &mut [f32],
+    ) {
+        let frames = input_mono.len().min(out_stereo.len() / CHANNELS);
+        self.render_block_internal(
+            frames,
+            Some((input_mono, flow_source_id, input_gain)),
+            out_stereo,
+        );
+    }
+
+    fn render_block_internal(
+        &mut self,
+        frames: usize,
+        reamp: Option<(&[f64], usize, f64)>,
+        out_stereo: &mut [f32],
+    ) {
         let sr = f64::from(RATE);
         let ctrl_step = CONTROL as u64;
         for f in 0..frames {
             let s = self.sample_idx;
             if !self.curves.is_empty() && s.is_multiple_of(ctrl_step) {
-                self.apply_curves(s as f64 / sr);
+                let t = s as f64 / sr;
+                for curve in &self.curves {
+                    curve.apply(t, &mut self.net);
+                }
             }
             while self.next_event < self.sorted_events.len()
                 && self.sorted_events[self.next_event].0 <= s
             {
-                let ev = self.sorted_events[self.next_event].1.clone();
-                self.apply_event(&ev);
+                self.sorted_events[self.next_event].1.apply(&mut self.net);
                 self.next_event += 1;
             }
-            self.net.step(sr);
-
-            let mut l = 0.0;
-            let mut r = 0.0;
-            for tap in &self.outputs {
-                match *tap {
-                    OutputTapSpec::ModalStereo {
-                        modal_id,
-                        gain_l,
-                        gain_r,
-                    } => {
-                        if let Some(&(ml, mr)) = self.net.last_modal_stereo.get(modal_id) {
-                            l += ml * gain_l;
-                            r += mr * gain_r;
-                        }
-                    }
-                    OutputTapSpec::ModalMono {
-                        modal_id,
-                        gain_l,
-                        gain_r,
-                    } => {
-                        if let Some(&m) = self.net.last_modal_out.get(modal_id) {
-                            l += m * gain_l;
-                            r += m * gain_r;
-                        }
-                    }
-                    OutputTapSpec::NodeEffort {
-                        node,
-                        gain_l,
-                        gain_r,
-                    } => {
-                        if let Some(&e) = self.net.last_efforts.get(node) {
-                            l += e * gain_l;
-                            r += e * gain_r;
-                        }
-                    }
-                    OutputTapSpec::WaveLineOut {
-                        waveline_id,
-                        is_right,
-                        gain_l,
-                        gain_r,
-                    } => {
-                        if let Some(w) = self.net.wavelines.get(waveline_id) {
-                            let sig = if is_right {
-                                w.b_right_out
-                            } else {
-                                w.b_left_out
-                            };
-                            l += sig * gain_l;
-                            r += sig * gain_r;
-                        }
-                    }
-                }
-            }
+            let reamp_sample = reamp.map(|(buf, flow_id, gain)| (flow_id, buf[f] * gain));
+            let (mut l, mut r) = self.step_and_decimate(sr, reamp_sample);
             l *= self.output_gain;
             r *= self.output_gain;
             if self.soft_clip {

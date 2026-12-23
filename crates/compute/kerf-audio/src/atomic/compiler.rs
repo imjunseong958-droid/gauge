@@ -571,7 +571,12 @@ impl AtomicNetwork {
         }
     }
 
-    fn step_sub(&mut self, dt: f64) {
+    /// Execute one single sub-step of size `dt` seconds (used directly by anti-aliased
+    /// half-band decimators and multirate r-RESPA Dirac couplers).
+    pub fn step_sub(&mut self, dt: f64) {
+        if !self.compiled {
+            self.rebuild_plan();
+        }
         for w in &mut self.wavelines {
             w.prepare();
         }

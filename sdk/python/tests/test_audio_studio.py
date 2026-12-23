@@ -177,3 +177,27 @@ def test_atomic_graph_builder_spec() -> None:
     assert spec["events"][0]["op"] == "strike"
     assert callable(music.render_atomic)
 
+
+def test_atomic_micro_analog_and_minimum_jerk_python() -> None:
+    """Phase 2-3 micro-analog PortLaw builders and minimum-jerk curves serialize cleanly."""
+    music = kpy.music
+    g = music.AtomicGraph(oversample=4)
+    n1 = g.node()
+    n2 = g.node()
+    n3 = g.node()
+    g.add_flow_source(n1, 0.0)
+    g.add_opto_cell(n1, g_max=16.0, tau_slow=0.8)
+    g.add_triode(n1, neg=n2, g_plate=1.2, asym=0.32)
+    g.add_magnetic_core(n2, mu_ratio=7.0, phi_sat=0.015)
+    g.add_transformer(n2, n3, 1.5)
+    g.tap_node(n3)
+    pts = music.minimum_jerk_points(0.0, 0.5, 0.0, 1.0, steps=8)
+    assert len(pts) == 9
+    assert abs(pts[0][1]) < 1e-12 and abs(pts[4][1] - 0.5) < 1e-12 and abs(pts[-1][1] - 1.0) < 1e-12
+    g.automate({"target": "opto_sidechain", "port_law_id": 1}, pts)
+    spec = g.to_spec()
+    kinds = [p["kind"] for p in spec["port_laws"]]
+    assert kinds == ["flow_source", "opto_cell", "triode_valve", "magnetic_core"]
+    assert spec["curves"][0]["target"]["target"] == "opto_sidechain"
+
+

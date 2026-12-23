@@ -350,6 +350,63 @@ pub enum PortLawKind {
         turbulence: f64,
         y_mod: f64,
     },
+    /// Jiles–Atherton magnetic transformer / tape core hysteresis branch (`B = mu_0 (H + M)`).
+    /// Strictly passive (`g_loss > 0`, bounded susceptibility `M_s/(3a) < 1/L_sat`) with real B–H loop.
+    MagneticCore {
+        /// Small-signal unsaturated inductance `L_0` (H).
+        l_unsat: f64,
+        /// Ratio `L_0 / L_sat - 1` (`> 0`, e.g. `6.0` for vintage audio iron).
+        mu_ratio: f64,
+        /// Saturation flux scale `phi_s` (Wb).
+        phi_sat: f64,
+        /// Domain-wall pinning / coercivity width `k_pin` in `[0.02, 1.5]`.
+        k_pin: f64,
+        /// Reversible wall-bending fraction `c_rev` in `[0.05, 0.95]`.
+        c_rev: f64,
+        /// Core eddy-current shunt loss conductance `g_loss` (S).
+        g_loss: f64,
+        /// Integrated flux linkage `Phi` and magnetization state `M`.
+        flux: f64,
+        mag: f64,
+    },
+    /// Vacuum-tube triode nonlinear plate/grid conduction with asymmetric soft clipping and
+    /// positive-swing grid current (`f(0) == 0`, `df/de > 0` everywhere -> globally passive).
+    TriodeValve {
+        /// Small-signal plate conductance `g_plate` (S).
+        g_plate: f64,
+        /// Saturation voltage scale `v_sat` (V).
+        v_sat: f64,
+        /// Cutoff/clipping asymmetry in `[-0.45, 0.45]`.
+        asym: f64,
+        /// Grid conduction knee voltage `v_grid_knee` (> 0).
+        v_grid_knee: f64,
+        /// Grid-current shunt conductance above knee `g_grid` (>= 0).
+        g_grid: f64,
+    },
+    /// LA-2A T4B electroluminescent + CdS photoresistor dual-time-constant optical attenuator.
+    OptoCell {
+        /// Dark (unilluminated) conductance `g_dark` (S).
+        g_dark: f64,
+        /// Maximum illuminated shunt conductance `g_max` (S).
+        g_max: f64,
+        /// Optical illumination threshold `v_thresh` (> 0).
+        v_thresh: f64,
+        /// Photoresistor gamma exponent (typically `1.2..1.8`).
+        gamma: f64,
+        /// Attack time constant (s, ~0.010).
+        tau_attack: f64,
+        /// Fast initial release time constant (s, ~0.060).
+        tau_fast: f64,
+        /// Slow tail release time constant (s, ~0.800).
+        tau_slow: f64,
+        /// Blend fraction of slow optical memory in `[0, 1]`.
+        slow_mix: f64,
+        /// Optional external sidechain drive override (if `>= 0`, overrides self-detection).
+        sidechain_drive: f64,
+        /// Internal fast and slow optical phosphor states.
+        env_fast: f64,
+        env_slow: f64,
+    },
 }
 
 /// Atom 4 instance binding a [`PortLawKind`] to a [`Port`] with deterministic per-port PRNG.
@@ -553,8 +610,110 @@ impl PortLaw {
                 let du_ddp = zeta * (dy_ddp * sgn * sq + 0.5 * y / sq);
                 (-(u_flow + turb), du_ddp)
             }
+            PortLawKind::MagneticCore {
+                l_unsat,
+                mu_ratio,
+                phi_sat,
+                k_pin,
+                c_rev,
+                g_loss,
+                flux,
+                mag,
+            } => {
+                let l0 = l_unsat.max(1e-6);
+                let mr = mu_ratio.max(0.05);
+                let ps = phi_sat.max(1e-5);
+                let inv_l_sat = (1.0 + mr) / l0;
+                // Calibrate Langevin parameters so max_x dM_an/dPhi = mr / l0 < inv_l_sat strictly!
+                let m_s = 3.0 * mr * ps / l0;
+                let inv_a = 1.0 / ps;
+                let phi_mid = flux + 0.5 * dt * e;
+                let x = (phi_mid * inv_a).clamp(-30.0, 30.0);
+                let (lan, dlan) = Self::langevin(x);
+                let m_an = m_s * lan;
+                let dm_an_dphi = m_s * inv_a * dlan;
+                let dphi = dt * e;
+                let diff = m_an - mag;
+                let align = if dphi * diff > 0.0 { 1.0 } else { 0.0 };
+                let c = c_rev.clamp(0.05, 0.98);
+                let pin_step = ((1.0 - c) * align * (dphi.abs() / (k_pin.max(0.02) * ps))).min(1.0);
+                let blend = (c + pin_step * (1.0 - c)).min(1.0);
+                let m_mid = mag + 0.5 * blend * diff;
+                let f = g_loss.max(0.0) * e + inv_l_sat * phi_mid - m_mid;
+                // Strictly positive differential conductance: inv_l_sat - dm_an_dphi >= 1/l0 > 0!
+                let df_dphi = (inv_l_sat - 0.5 * blend * dm_an_dphi).max(1.0 / l0);
+                let df = g_loss.max(0.0) + 0.5 * dt * df_dphi;
+                (f, df)
+            }
+            PortLawKind::TriodeValve {
+                g_plate,
+                v_sat,
+                asym,
+                v_grid_knee,
+                g_grid,
+            } => {
+                let vs = v_sat.max(0.05);
+                let gp = g_plate.max(1e-6);
+                let a = asym.clamp(-0.45, 0.45);
+                let u = (e / vs).clamp(-20.0, 20.0);
+                let t = u.tanh();
+                let sech2 = (1.0 - t * t).max(1e-12);
+                let denom = (1.0 - a * t).max(0.2);
+                let scale = 1.0 - a * a;
+                let f_plate = gp * vs * scale * (t / denom);
+                let df_plate = gp * scale * sech2 / (denom * denom);
+                // Smooth softplus grid-current conduction above `v_grid_knee` (f_grid(0) subtracted).
+                let gg = g_grid.max(0.0);
+                if gg <= 1e-12 {
+                    (f_plate, df_plate)
+                } else {
+                    let s_w = 0.25 * vs;
+                    let z = ((e - v_grid_knee) / s_w).clamp(-30.0, 30.0);
+                    let z0 = (-v_grid_knee / s_w).clamp(-30.0, 30.0);
+                    let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
+                    let sp0 = if z0 > 20.0 { z0 } else { z0.exp().ln_1p() };
+                    let sig = 1.0 / (1.0 + (-z).exp());
+                    let f_grid = gg * s_w * (sp - sp0);
+                    let df_grid = gg * sig;
+                    (f_plate + f_grid, df_plate + df_grid)
+                }
+            }
+            PortLawKind::OptoCell {
+                g_dark,
+                g_max,
+                v_thresh,
+                gamma,
+                slow_mix,
+                env_fast,
+                env_slow,
+                ..
+            } => {
+                let sm = slow_mix.clamp(0.0, 1.0);
+                let lum = ((1.0 - sm) * env_fast + sm * env_slow).max(0.0);
+                let norm = lum / (lum + v_thresh.max(1e-4));
+                let g = g_dark.max(1e-9) + g_max.max(0.0) * norm.powf(gamma.clamp(0.5, 3.0));
+                (g * e, g)
+            }
             PortLawKind::LinearConductance { g } => (g * e, g),
             PortLawKind::FlowSource { value } => (-value, 0.0),
+        }
+    }
+
+    /// Exact Langevin function `L(x) = coth(x) - 1/x` and its derivative `L'(x)` with smooth
+    /// Taylor expansion near `x = 0` (`|x| < 1e-3`).
+    #[inline]
+    fn langevin(x: f64) -> (f64, f64) {
+        let ax = x.abs();
+        if ax < 1e-3 {
+            let x2 = x * x;
+            (x * (1.0 / 3.0 - x2 / 45.0), 1.0 / 3.0 - x2 / 15.0)
+        } else {
+            let t = x.tanh();
+            let coth = 1.0 / t;
+            let inv_x = 1.0 / x;
+            let l = coth - inv_x;
+            let dl = inv_x * inv_x - (coth * coth - 1.0);
+            (l, dl.max(0.0))
         }
     }
 
@@ -579,24 +738,84 @@ impl PortLaw {
                 let alpha = (dt / 0.015).min(1.0);
                 *thermal_state += alpha * (power - *thermal_state);
             }
+            PortLawKind::MagneticCore {
+                l_unsat,
+                mu_ratio,
+                phi_sat,
+                k_pin,
+                c_rev,
+                flux,
+                mag,
+                ..
+            } => {
+                let l0 = l_unsat.max(1e-6);
+                let mr = mu_ratio.max(0.05);
+                let ps = phi_sat.max(1e-5);
+                let m_s = 3.0 * mr * ps / l0;
+                let dphi = dt * e_bar;
+                *flux += dphi;
+                let x = (*flux / ps).clamp(-30.0, 30.0);
+                let (lan, _) = Self::langevin(x);
+                let m_an = m_s * lan;
+                let diff = m_an - *mag;
+                let align = if dphi * diff > 0.0 { 1.0 } else { 0.0 };
+                let c = c_rev.clamp(0.05, 0.98);
+                let pin_step = ((1.0 - c) * align * (dphi.abs() / (k_pin.max(0.02) * ps))).min(1.0);
+                let blend = (c + pin_step * (1.0 - c)).min(1.0);
+                *mag += blend * diff;
+            }
+            PortLawKind::OptoCell {
+                tau_attack,
+                tau_fast,
+                tau_slow,
+                sidechain_drive,
+                env_fast,
+                env_slow,
+                ..
+            } => {
+                let level = if *sidechain_drive >= 0.0 {
+                    *sidechain_drive
+                } else {
+                    e_bar.abs()
+                };
+                let a_att = 1.0 - (-dt / tau_attack.max(1e-4)).exp();
+                let a_fast = 1.0 - (-dt / tau_fast.max(1e-3)).exp();
+                let a_slow = 1.0 - (-dt / tau_slow.max(5e-3)).exp();
+                let cf = if level > *env_fast { a_att } else { a_fast };
+                let cs = if level > *env_slow { a_att } else { a_slow };
+                *env_fast += cf * (level - *env_fast);
+                *env_slow += cs * (level - *env_slow);
+            }
             _ => {}
         }
     }
 
     pub fn potential_energy(&self) -> f64 {
-        if let PortLawKind::UnilateralContact {
-            stiffness,
-            alpha,
-            gap,
-            disp,
-            drive_pos,
-            ..
-        } = self.kind
-        {
-            let delta = (disp - drive_pos - gap).max(0.0);
-            stiffness * delta.powf(alpha + 1.0) / (alpha + 1.0)
-        } else {
-            0.0
+        match self.kind {
+            PortLawKind::UnilateralContact {
+                stiffness,
+                alpha,
+                gap,
+                disp,
+                drive_pos,
+                ..
+            } => {
+                let delta = (disp - drive_pos - gap).max(0.0);
+                stiffness * delta.powf(alpha + 1.0) / (alpha + 1.0)
+            }
+            PortLawKind::MagneticCore {
+                l_unsat,
+                mu_ratio,
+                flux,
+                mag,
+                ..
+            } => {
+                let l0 = l_unsat.max(1e-6);
+                let inv_l_sat = (1.0 + mu_ratio.max(0.05)) / l0;
+                // Stored magnetic co-energy lower bound (>= 0).
+                (0.5 * inv_l_sat * flux * flux - flux * mag).max(0.0)
+            }
+            _ => 0.0,
         }
     }
 }

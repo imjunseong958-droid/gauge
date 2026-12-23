@@ -161,9 +161,19 @@ pub enum AudioStudioRequest {
         duration_sec: f64,
         #[serde(default)]
         spatial: Option<Box<SpatialRoomSpec>>,
+        #[serde(default)]
+        input_wav: Option<String>,
+        #[serde(default)]
+        input_flow_source_id: usize,
+        #[serde(default = "default_reamp_gain")]
+        input_gain: f64,
         #[serde(alias = "output_wav")]
         out: String,
     },
+}
+
+fn default_reamp_gain() -> f64 {
+    1.0
 }
 
 impl AudioStudioRequest {
@@ -452,13 +462,37 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             graph,
             duration_sec,
             spatial,
+            input_wav,
+            input_flow_source_id,
+            input_gain,
             out,
         } => {
             let mut compiled = CompiledAtomicGraph::compile(graph)?;
             let stats = compiled.compiler_stats().clone();
-            let frames = ((duration_sec.clamp(0.01, 600.0)) * f64::from(RATE)).round() as usize;
-            let mut pcm = vec![0.0f32; frames * CHANNELS];
-            compiled.render_block(frames, &mut pcm);
+            let mut pcm = if let Some(in_wav) = input_wav {
+                let stereo =
+                    crate::sfx::read_wav_pcm16_stereo_48k(&resolve_path(base_dir, in_wav))?;
+                let frames = stereo.len() / CHANNELS;
+                let mono: Vec<f64> = (0..frames)
+                    .map(|i| {
+                        0.5 * (f64::from(stereo[i * CHANNELS])
+                            + f64::from(stereo[i * CHANNELS + 1]))
+                    })
+                    .collect();
+                let mut out_buf = vec![0.0f32; frames * CHANNELS];
+                compiled.render_block_reamp(
+                    &mono,
+                    *input_flow_source_id,
+                    *input_gain,
+                    &mut out_buf,
+                );
+                out_buf
+            } else {
+                let frames = ((duration_sec.clamp(0.01, 600.0)) * f64::from(RATE)).round() as usize;
+                let mut out_buf = vec![0.0f32; frames * CHANNELS];
+                compiled.render_block(frames, &mut out_buf);
+                out_buf
+            };
             let final_pcm = if let Some(room) = spatial {
                 let mesh =
                     build_studio_acoustic_mesh(&room.walls, room.room_size, &room.room_material);
@@ -470,7 +504,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 let transfer = solve_room_transfer(&scene, &room.emitter, &room.listener);
                 spatialize_in_room(&pcm, &transfer)
             } else {
-                pcm
+                std::mem::take(&mut pcm)
             };
             let out_path = resolve_path(base_dir, out);
             write_wav_file(&out_path, &final_pcm)?;

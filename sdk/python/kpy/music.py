@@ -1127,6 +1127,91 @@ class AtomicGraph:
             }
         )
 
+    def add_magnetic_core(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        l_unsat: float = 0.010,
+        mu_ratio: float = 6.5,
+        phi_sat: float = 0.014,
+        k_pin: float = 0.35,
+        c_rev: float = 0.25,
+        g_loss: float = 0.40,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "magnetic_core",
+                "port": self.port(pos, neg),
+                "l_unsat": float(l_unsat),
+                "mu_ratio": float(mu_ratio),
+                "phi_sat": float(phi_sat),
+                "k_pin": float(k_pin),
+                "c_rev": float(c_rev),
+                "g_loss": float(g_loss),
+                "seed": int(seed),
+            }
+        )
+
+    def add_triode(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        g_plate: float = 1.4,
+        v_sat: float = 0.55,
+        asym: float = 0.30,
+        v_grid_knee: float = 0.30,
+        g_grid: float = 0.50,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "triode_valve",
+                "port": self.port(pos, neg),
+                "g_plate": float(g_plate),
+                "v_sat": float(v_sat),
+                "asym": float(asym),
+                "v_grid_knee": float(v_grid_knee),
+                "g_grid": float(g_grid),
+                "seed": int(seed),
+            }
+        )
+
+    def add_opto_cell(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        g_dark: float = 0.05,
+        g_max: float = 14.0,
+        v_thresh: float = 0.08,
+        gamma: float = 1.45,
+        tau_attack: float = 0.010,
+        tau_fast: float = 0.060,
+        tau_slow: float = 0.800,
+        slow_mix: float = 0.40,
+        sidechain_drive: float = -1.0,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "opto_cell",
+                "port": self.port(pos, neg),
+                "g_dark": float(g_dark),
+                "g_max": float(g_max),
+                "v_thresh": float(v_thresh),
+                "gamma": float(gamma),
+                "tau_attack": float(tau_attack),
+                "tau_fast": float(tau_fast),
+                "tau_slow": float(tau_slow),
+                "slow_mix": float(slow_mix),
+                "sidechain_drive": float(sidechain_drive),
+                "seed": int(seed),
+            }
+        )
+
     def add_gyrator(self, a_pos: int, b_pos: int, g: float, *, a_neg: int = 0, b_neg: int = 0) -> int:
         idx = len(self.junctions)
         self.junctions.append(
@@ -1219,15 +1304,38 @@ class AtomicGraph:
         }
 
 
+def minimum_jerk_points(
+    t_start: float,
+    t_end: float,
+    v_start: float,
+    v_end: float,
+    *,
+    steps: int = 16,
+) -> list[tuple[float, float]]:
+    """Flash & Hogan (1985) C^2 minimum-jerk trajectory points for biomechanical phrasing."""
+    n = max(2, int(steps))
+    t0, t1 = float(t_start), float(t_end)
+    v0, v1 = float(v_start), float(v_end)
+    pts: list[tuple[float, float]] = []
+    for i in range(n + 1):
+        tau = i / n
+        s = (tau**3) * (10.0 + tau * (-15.0 + 6.0 * tau))
+        pts.append((t0 + (t1 - t0) * tau, v0 + (v1 - v0) * s))
+    return pts
+
+
 def render_atomic(
     graph: AtomicGraph | dict[str, Any],
     duration_sec: float,
     out: str | Path,
     *,
     spatial: SpatialRoom | dict[str, Any] | None = None,
+    input_wav: str | Path | None = None,
+    input_flow_source_id: int = 0,
+    input_gain: float = 1.0,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Compile and render an arbitrary 5-Atom physical sound graph to 48 kHz stereo WAV."""
+    """Compile and render (or live re-amp) an arbitrary 5-Atom physical sound graph to 48 kHz WAV."""
     payload: dict[str, Any] = {
         "op": "render_atomic",
         "graph": graph.to_spec() if isinstance(graph, AtomicGraph) else dict(graph),
@@ -1236,5 +1344,10 @@ def render_atomic(
     }
     if spatial is not None:
         payload["spatial"] = spatial.to_spec() if isinstance(spatial, SpatialRoom) else dict(spatial)
+    if input_wav is not None:
+        payload["input_wav"] = str(input_wav)
+        payload["input_flow_source_id"] = int(input_flow_source_id)
+        payload["input_gain"] = float(input_gain)
     return _run_audio_json(payload, base_dir=base_dir)
+
 

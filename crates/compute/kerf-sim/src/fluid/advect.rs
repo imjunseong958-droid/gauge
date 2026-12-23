@@ -778,7 +778,7 @@ pub fn apply_subgrid_closure_mac_velocities_with_wavevector(
     if state.is_none() {
         *state = accel.create_subgrid_closure_state(nb);
     }
-    let mut rep = accel.apply_subgrid_closure_with_wavevector(
+    let mut rep = match accel.apply_subgrid_closure_with_wavevector(
         &mut u_bricks,
         &edges,
         k_wave,
@@ -787,7 +787,10 @@ pub fn apply_subgrid_closure_mac_velocities_with_wavevector(
         state
             .as_mut()
             .map(|b| &mut **b as &mut dyn crate::accel::SubgridClosureState),
-    )?;
+    ) {
+        Some(r) => r,
+        None => super::rhd::apply_mz_brick_closure(&mut u_bricks, &edges, dt, accel, state)?,
+    };
     // What the model did to the flow is measured here, not taken from what it says it did.
     let energy = |u: &[[f32; 3]]| -> f64 {
         let of = u.iter().flatten().map(|&v| f64::from(v).powi(2));

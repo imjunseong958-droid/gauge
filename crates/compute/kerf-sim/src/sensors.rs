@@ -720,12 +720,19 @@ pub struct PhysicsWoodburyResult {
 }
 
 /// Solve the `GLINT-Physics` **Physics-Metric Dual Woodbury** Real2Sim inverse problem:
-/// given nominal ZeroModel PDE $K u_0 = f_0$ and noisy physical observations $y_{\text{obs}} = L_{\text{obs}} u + \varepsilon$,
-/// compute the Green's-function sensitivity $A = L_{\text{obs}} K^{-1}$ (reusing `cache` for
-/// amortized `GEODE 0006` deflation across all $M$ adjoint columns!), solve the $M \times M$ SPD
-/// Schur system $S_{\text{phys}} = A W_q A^\top + (\sigma_{\text{obs}}^2 / \sigma_q^2) I$ via
-/// [`kerf_geom::linalg::solve_spd`], enforce optional physical passivity ($\hat{Q} \ge 0$), and
-/// return exact posterior state $\hat{u}$ satisfying $\|K \hat{u} - (f_0 + \hat{Q})\| / \|f_0 + \hat{Q}\| < 10^{-10}$.
+/// given nominal ZeroModel PDE $K u_0 = f_0$ and noisy physical observations
+/// $y_{\text{obs}} = L_{\text{obs}} u + \varepsilon$ ($\varepsilon \sim \mathcal{N}(0, \sigma_{\text{obs}}^2 I)$),
+/// minimizes
+/// $$\min_q \frac{1}{2 \sigma_{\text{obs}}^2} \|L_{\text{obs}} K^{-1} q - (y_{\text{obs}} - L_{\text{obs}} u_0)\|_2^2 + \frac{1}{2} q^\top W_q^{-1} q$$
+/// subject to optional physical passivity $q \ge 0$ via exact 2-way KKT Active-Set Dual Woodbury.
+///
+/// Variance semantics match `glint/physics_posterior.py` (`PhysicsPosteriorEngine::invert_source`):
+/// - `cfg.sigma_obs` is the observation noise standard deviation ($R_{\text{obs}} = \sigma_{\text{obs}}^2 I$).
+/// - `prior_diag_w`, when `Some(w)`, supplies the per-DOF prior variance diagonal $W_{q,ii}$ directly
+///   (matching `PHYSICS_CATALOG::source_prior_var`); when `None`, $W_q = \sigma_q^2 I$.
+/// - Solves the $M \times M$ SPD Schur system $S_{\text{phys}} = A W_q A^\top + \sigma_{\text{obs}}^2 I$
+///   via [`kerf_geom::linalg::solve_spd`], reusing `ctx.cache` across all $M$ adjoint columns and the
+///   final exact forward solve $K \hat{u} = f_0 + \hat{q}$.
 pub fn solve_physics_woodbury(
     pde: &GenericLinearProblem,
     nominal: (&[f64], &[f64]),
@@ -735,9 +742,15 @@ pub fn solve_physics_woodbury(
     ctx: &mut AmortizedSolveCtx<'_>,
     cfg: PhysicsWoodburyConfig,
 ) -> SimSolveResult<PhysicsWoodburyResult> {
+    struct CtxLimitsGuard<'a, 'b>(&'a mut AmortizedSolveCtx<'b>, f64, usize);
+    impl Drop for CtxLimitsGuard<'_, '_> {
+        fn drop(&mut self) {
+            (self.0.tol, self.0.max_iters) = (self.1, self.2);
+        }
+    }
+
     let (f_nominal, u_nominal) = nominal;
-    let n = pde.k_mat.n_rows;
-    let m = obs_op.obs_dim();
+    let (n, m) = (pde.k_mat.n_rows, obs_op.obs_dim());
     if obs_op.state_dim() != n
         || f_nominal.len() != n
         || u_nominal.len() != n
@@ -753,53 +766,40 @@ pub fn solve_physics_woodbury(
     obs_op.apply(u_nominal, &mut y_nom)?;
     let innov: Vec<f64> = y_obs.iter().zip(&y_nom).map(|(&y, &yn)| y - yn).collect();
 
-    // Build rows of Green's-function operator A = L_obs K^{-1} via M amortized adjoint solves:
-    // row_j = K^{-T} (L_obs^T e_j).
-    let saved_tol = ctx.tol;
-    let saved_max = ctx.max_iters;
-    ctx.tol = cfg.pde_tol;
-    ctx.max_iters = cfg.pde_max_iters;
+    let (saved_tol, saved_max) = (ctx.tol, ctx.max_iters);
+    (ctx.tol, ctx.max_iters) = (cfg.pde_tol, cfg.pde_max_iters);
+    let guard = CtxLimitsGuard(ctx, saved_tol, saved_max);
+
     let mut a_rows: Vec<Vec<f64>> = Vec::with_capacity(m);
-    let mut e_j = vec![0.0; m];
-    let mut lt_ej = vec![0.0; n];
+    let (mut e_j, mut lt_ej) = (vec![0.0; m], vec![0.0; n]);
     for j in 0..m {
         e_j[j] = 1.0;
         obs_op.apply_transpose(&e_j, &mut lt_ej)?;
         e_j[j] = 0.0;
-        let (row, _, _) = pde.solve_ift_adjoint(&lt_ej, ctx)?;
+        let (row, _, _) = pde.solve_ift_adjoint(&lt_ej, guard.0)?;
         a_rows.push(row);
     }
 
-    let base_w: Vec<f64> = match prior_diag_w {
+    let (sigma_q2, r_var) = (
+        cfg.sigma_q.max(1e-12).powi(2),
+        cfg.sigma_obs.max(1e-12).powi(2),
+    );
+    let w_var: Vec<f64> = match prior_diag_w {
         Some(w) if w.len() == n => w.iter().map(|&v| v.max(0.0)).collect(),
-        _ => vec![1.0; n],
+        _ => vec![sigma_q2; n],
     };
-    let mut active_mask = vec![true; n];
-    let reg = (cfg.sigma_obs / cfg.sigma_q.max(1e-12)).powi(2).max(1e-12);
-    let mut q_hat = vec![0.0; n];
-    let mut as_iters = 0usize;
 
-    let max_as = if cfg.enforce_non_negative_source {
-        cfg.max_active_set_iters.max(1)
-    } else {
-        1
-    };
-    for it in 1..=max_as {
-        as_iters = it;
+    let solve_on_free = |free: &[bool], q_out: &mut [f64]| -> SimSolveResult<()> {
         let mut s_mat = vec![0.0; m * m];
         for r in 0..m {
             for c in r..m {
-                let mut acc = 0.0;
+                let mut acc = if r == c { r_var } else { 0.0 };
                 for i in 0..n {
-                    if active_mask[i] {
-                        acc += a_rows[r][i] * base_w[i] * a_rows[c][i];
+                    if free[i] && w_var[i] > 0.0 {
+                        acc += a_rows[r][i] * w_var[i] * a_rows[c][i];
                     }
                 }
-                if r == c {
-                    acc += reg;
-                }
-                s_mat[r * m + c] = acc;
-                s_mat[c * m + r] = acc;
+                (s_mat[r * m + c], s_mat[c * m + r]) = (acc, acc);
             }
         }
         let mut dual_alpha = innov.clone();
@@ -808,54 +808,96 @@ pub fn solve_physics_woodbury(
                 "Physics-Metric Dual Woodbury Schur matrix is singular".to_owned(),
             ));
         }
-
-        q_hat.fill(0.0);
+        q_out.fill(0.0);
         for (j, &aj) in dual_alpha.iter().enumerate() {
             for i in 0..n {
-                if active_mask[i] {
-                    q_hat[i] += base_w[i] * a_rows[j][i] * aj;
+                if free[i] && w_var[i] > 0.0 {
+                    q_out[i] += w_var[i] * a_rows[j][i] * aj;
                 }
             }
         }
-        if !cfg.enforce_non_negative_source {
-            break;
-        }
-        let mut changed = false;
-        for i in 0..n {
-            if active_mask[i] && q_hat[i] < -1e-12 {
-                active_mask[i] = false;
-                q_hat[i] = 0.0;
-                changed = true;
-            }
-        }
-        if !changed {
-            for q in &mut q_hat {
-                if *q < 0.0 {
-                    *q = 0.0;
-                }
-            }
-            break;
-        }
-    }
+        Ok(())
+    };
+
+    let mut free_mask: Vec<bool> = (0..n).map(|i| w_var[i] > 0.0).collect();
+    let mut q_hat = vec![0.0; n];
+    solve_on_free(&free_mask, &mut q_hat)?;
+    let mut as_iters = usize::from(!cfg.enforce_non_negative_source);
+
     if cfg.enforce_non_negative_source {
-        for q in &mut q_hat {
-            if *q < 0.0 {
-                *q = 0.0;
+        let max_as = cfg.max_active_set_iters.max(1);
+        let mut seen_masks: Vec<Vec<bool>> = Vec::with_capacity(max_as);
+        let mut aq = vec![0.0; m];
+        for it in 1..=max_as {
+            as_iters = it;
+            let mut clamped_any = false;
+            for i in 0..n {
+                if free_mask[i] && q_hat[i] < -1e-12 {
+                    (free_mask[i], q_hat[i], clamped_any) = (false, 0.0, true);
+                }
             }
+            if clamped_any {
+                if free_mask.iter().any(|&f| f) {
+                    solve_on_free(&free_mask, &mut q_hat)?;
+                } else {
+                    q_hat.fill(0.0);
+                }
+                continue;
+            }
+            // 2-way KKT dual optimality check on clamped variables: grad_i = (A^T(A q - innov))_i / r_var.
+            for j in 0..m {
+                aq[j] = a_rows[j]
+                    .iter()
+                    .zip(&q_hat)
+                    .map(|(&a, &q)| a * q)
+                    .sum::<f64>()
+                    - innov[j];
+            }
+            let mut release_all: Vec<usize> = Vec::new();
+            let mut best_idx: Option<(usize, f64)> = None;
+            for i in 0..n {
+                if free_mask[i] || w_var[i] <= 0.0 {
+                    continue;
+                }
+                let g_i = (0..m).map(|j| a_rows[j][i] * aq[j]).sum::<f64>() / r_var;
+                if g_i < -1e-9 {
+                    release_all.push(i);
+                    if best_idx.is_none_or(|(_, bg)| g_i < bg) {
+                        best_idx = Some((i, g_i));
+                    }
+                }
+            }
+            if release_all.is_empty() {
+                break;
+            }
+            let mut candidate = free_mask.clone();
+            for &i in &release_all {
+                candidate[i] = true;
+            }
+            if seen_masks.contains(&candidate) {
+                candidate = free_mask.clone();
+                if let Some((bi, _)) = best_idx {
+                    candidate[bi] = true;
+                }
+                if seen_masks.contains(&candidate) {
+                    break;
+                }
+            }
+            seen_masks.push(free_mask);
+            free_mask = candidate;
+            solve_on_free(&free_mask, &mut q_hat)?;
+        }
+        for q in &mut q_hat {
+            *q = q.max(0.0);
         }
     }
 
-    // Final exact ZeroModel forward solve: K u_post = f_nominal + q_hat.
     let f_total: Vec<f64> = f_nominal.iter().zip(&q_hat).map(|(&f, &q)| f + q).collect();
-    let mut u_posterior = vec![0.0; n];
-    for i in 0..n {
-        if !pde.free_mask[i] {
-            u_posterior[i] = u_nominal[i];
-        }
-    }
-    let (_, _) = pde.solve_amortized(&f_total, &mut u_posterior, ctx)?;
-    ctx.tol = saved_tol;
-    ctx.max_iters = saved_max;
+    let mut u_posterior: Vec<f64> = (0..n)
+        .map(|i| if pde.free_mask[i] { 0.0 } else { u_nominal[i] })
+        .collect();
+    let (_, _) = pde.solve_amortized(&f_total, &mut u_posterior, guard.0)?;
+    drop(guard);
 
     let mut ku = vec![0.0; n];
     pde.k_mat
@@ -1155,5 +1197,44 @@ mod tests {
         // Amortized deflation cache built ONCE and reused across all 16 IR adjoint columns + final solve!
         assert_eq!(ctx.cache.builds, 1);
         assert!(ctx.cache.hits > obs.obs_dim());
+
+        // Verify KKT optimality: on active q > 0 gradient ~ 0, on clamped q == 0 gradient >= -1e-7.
+        let mut y_post = vec![0.0; obs.obs_dim()];
+        obs.apply(&res.u_posterior, &mut y_post).unwrap();
+        let r_var = cfg.sigma_obs * cfg.sigma_obs;
+        let w_var = cfg.sigma_q * cfg.sigma_q;
+        let scaled_res: Vec<f64> = y_post
+            .iter()
+            .zip(&y_obs)
+            .map(|(&yp, &yo)| (yp - yo) / r_var)
+            .collect();
+        let mut lt_r = vec![0.0; n];
+        obs.apply_transpose(&scaled_res, &mut lt_r).unwrap();
+        let (kt_lt_r, _, _) = pde.solve_ift_adjoint(&lt_r, &mut ctx).unwrap();
+        for i in 0..n {
+            let grad_i = kt_lt_r[i] + res.q_posterior[i] / w_var;
+            if res.q_posterior[i] > 1e-8 {
+                assert!(
+                    grad_i.abs() < 1e-5,
+                    "KKT stationarity failed at free {i}: {grad_i}"
+                );
+            } else {
+                assert!(
+                    grad_i >= -1e-5,
+                    "KKT dual feasibility failed at clamped {i}: {grad_i}"
+                );
+            }
+        }
+
+        // Verify ctx.tol and ctx.max_iters are restored even when solve_physics_woodbury errors.
+        ctx.tol = 1e-7;
+        ctx.max_iters = 77;
+        let bad_y = vec![0.0; obs.obs_dim() + 1];
+        assert!(
+            solve_physics_woodbury(&pde, (&f_nom, &u_nom), &obs, &bad_y, None, &mut ctx, cfg)
+                .is_err()
+        );
+        assert_eq!(ctx.tol, 1e-7);
+        assert_eq!(ctx.max_iters, 77);
     }
 }

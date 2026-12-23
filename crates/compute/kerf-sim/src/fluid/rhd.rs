@@ -121,6 +121,75 @@ impl FluidGrid {
     }
 }
 
+/// Galilean-invariant, momentum-conserving Mori–Zwanzig internal-state closure over coarse 3D
+/// fluid velocity bricks when a pure `GEODE 0006` accelerator supplies `mz.*` without legacy SGS.
+pub(super) fn apply_mz_brick_closure(
+    u_bricks: &mut [[f32; 3]],
+    edges: &[(u32, u32, [f32; 3], f32)],
+    dt: f32,
+    accel: &dyn crate::accel::PhysicsAccelerator,
+    state: &mut Option<Box<dyn crate::accel::SubgridClosureState>>,
+) -> Option<crate::accel::SubgridClosureReport> {
+    let (sd, id) = accel.mori_zwanzig_dims()?;
+    let nb = u_bricks.len();
+    if nb == 0 || id == 0 || (sd != 1 && sd != 3) {
+        return None;
+    }
+    let edges_uv: Vec<(u32, u32)> = edges.iter().map(|&(a, b_id, _, _)| (a, b_id)).collect();
+    let inv_nb = 1.0 / (nb as f64);
+    let mut mean = [0.0f64; 3];
+    for u_b in u_bricks.iter() {
+        for a in 0..3 {
+            mean[a] += f64::from(u_b[a]) * inv_nb;
+        }
+    }
+    let (axes, z_stride) = (if sd == 3 { 1 } else { 3 }, nb * id);
+    let mut z_buf = vec![0.0f64; axes * z_stride];
+    if let Some(st) = state.as_mut().and_then(|s| s.internal_state_mut()) {
+        for (dst, &src) in z_buf.iter_mut().zip(st.iter()) {
+            *dst = f64::from(src);
+        }
+    }
+    let (mut sgs_before, mut sgs_after, q_zero) = (0.0f64, 0.0f64, vec![0.0f64; nb * sd]);
+    for ax in 0..axes {
+        let mut p_c = vec![0.0f64; nb * sd];
+        for i in 0..nb {
+            for d in 0..sd {
+                p_c[i * sd + d] = f64::from(u_bricks[i][ax + d]) - mean[ax + d];
+            }
+        }
+        let z_sl = &mut z_buf[ax * z_stride..(ax + 1) * z_stride];
+        let rep =
+            accel.apply_mori_zwanzig_closure(&q_zero, &mut p_c, z_sl, &edges_uv, f64::from(dt))?;
+        if !rep.verify_passivity(1e-5) {
+            return None;
+        }
+        sgs_before += rep.internal_energy_before;
+        sgs_after += rep.internal_energy_after;
+        let mut fmean = [0.0f64; 3];
+        for i in 0..nb {
+            for d in 0..sd {
+                fmean[d] += p_c[i * sd + d] * inv_nb;
+            }
+        }
+        for i in 0..nb {
+            for d in 0..sd {
+                u_bricks[i][ax + d] = (mean[ax + d] + p_c[i * sd + d] - fmean[d]) as f32;
+            }
+        }
+    }
+    if let Some(st) = state.as_mut().and_then(|s| s.internal_state_mut()) {
+        for (dst, &src) in st.iter_mut().zip(z_buf.iter()) {
+            *dst = src as f32;
+        }
+    }
+    Some(crate::accel::SubgridClosureReport {
+        sgs_energy_before: sgs_before as f32,
+        sgs_energy_after: sgs_after as f32,
+        ..crate::accel::SubgridClosureReport::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{FluidConfig, FluidGrid};

@@ -455,6 +455,7 @@ pub fn most_response_frame(size: [u32; 2]) -> u64 {
         .unwrap_or(4);
     crate::posterior::CATALOG
         .iter()
+        .chain(crate::posterior::PHYSICS_CATALOG.iter())
         .fold(HEADER_LEN + MAX_MANIFEST_LEN + ALIGN, |most, spec| {
             let bytes = pixels
                 .saturating_mul(u64::from(spec.channels))
@@ -1626,6 +1627,125 @@ mod tests {
             1.0,
             false,
             &made
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn real2sim_physics_catalog_packets_roundtrip_and_fit_most_response_frame() {
+        use crate::posterior::{
+            Camera, Clock, Intrinsics, Lighting, Mode, Pose, PosteriorPolicy, StreamC,
+        };
+        let (w, h) = (4u32, 4u32);
+        let n = (w * h) as usize;
+        let stream_c = StreamC {
+            camera: Camera {
+                intrinsics: Intrinsics {
+                    fx: 4.0,
+                    fy: 4.0,
+                    cx: 2.0,
+                    cy: 2.0,
+                    width: w,
+                    height: h,
+                },
+                world_from_camera: Pose::IDENTITY,
+                focus_distance_m: None,
+                f_stop: None,
+                shutter_s: None,
+            },
+            clock: Clock {
+                time_flicks: 0,
+                dt_flicks: 29_400_000,
+                speed_ratio: 1.0,
+                shot_id: "real2sim_shot".into(),
+                continuity: Continuity::Cut,
+                transition_alpha: None,
+            },
+            lighting: Lighting::default(),
+            entities: Vec::new(),
+            audio_window: None,
+            paired_refs: Vec::new(),
+            policy: PosteriorPolicy {
+                mode: Mode::Real2Sim,
+                ..PosteriorPolicy::default()
+            },
+            extra: Map::new(),
+        };
+        let req = FrameRequest {
+            seq_id: 1,
+            stream_c,
+            tensors: vec![
+                PacketTensor::floats("ir_temperature", Dtype::F32, [1, h, w, 1], &vec![310.5; n]),
+                PacketTensor::floats("obs_variance", Dtype::F32, [1, h, w, 1], &vec![0.04; n]),
+                PacketTensor::integers("obs_mask", Dtype::U8, [1, h, w, 1], &vec![255; n]),
+                PacketTensor::floats("pde_state_nom", Dtype::F32, [1, h, w, 1], &vec![300.0; n]),
+            ],
+        };
+        let mut enc = FrameEncoder::new();
+        let req_bytes = enc.encode(&[req]).expect("encode Real2Sim request");
+        let parsed_req = Container::parse(&req_bytes, Kind::Request).expect("parse request");
+        assert!(parsed_req.tensor("ir_temperature").is_some());
+        assert!(parsed_req.tensor("pde_state_nom").is_some());
+
+        // Encode response carrying PHYSICS_CATALOG posterior outputs and check against most_response_frame.
+        let resp_manifest = ResponseManifest {
+            elapsed_ms: 1.5,
+            observed_consistency_rms: Some(0.002),
+            error: None,
+            surface_memory_delta: None,
+            tensors: Vec::new(),
+            extra: Map::new(),
+        };
+        let resp_tensors = [
+            PacketTensor::floats(
+                "pde_state_posterior",
+                Dtype::F32,
+                [1, h, w, 1],
+                &vec![308.0; n],
+            ),
+            PacketTensor::floats(
+                "pde_source_posterior",
+                Dtype::F32,
+                [1, h, w, 1],
+                &vec![1.25; n],
+            ),
+            PacketTensor::floats("pde_uncertainty", Dtype::F32, [1, h, w, 1], &vec![0.01; n]),
+            PacketTensor::floats("pde_residual", Dtype::F32, [1, 1, 1, 1], &[1e-12]),
+        ];
+        let outs: Vec<TensorOut<'_>> = resp_tensors.iter().map(PacketTensor::out).collect();
+        let resp_bytes = encode(
+            Kind::Response,
+            1,
+            Continuity::Continuous,
+            manifest_object(&resp_manifest).unwrap(),
+            &outs,
+            true,
+        )
+        .expect("encode Real2Sim response");
+        let budget = most_response_frame([w, h]);
+        assert!(resp_bytes.len() as u64 <= budget);
+        let mut cursor = std::io::Cursor::new(&resp_bytes);
+        let framed = read_next(&mut cursor, budget).unwrap().expect("frame");
+        let decoded = decode_responses(&framed).expect("decode responses");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(
+            decoded[0]
+                .tensor("pde_residual")
+                .unwrap()
+                .to_floats()
+                .unwrap(),
+            vec![1e-12f32]
+        );
+
+        // Wrong dtype for a PHYSICS_CATALOG tensor must be rejected.
+        let bad = PacketTensor::floats("ir_temperature", Dtype::F16, [1, h, w, 1], &vec![300.0; n]);
+        assert!(encode(
+            Kind::Response,
+            2,
+            Continuity::Continuous,
+            manifest_object(&resp_manifest).unwrap(),
+            &[bad.out()],
+            false,
         )
         .is_err());
     }

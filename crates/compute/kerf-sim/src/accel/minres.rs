@@ -8,7 +8,8 @@
 //! [`SaddlePreconditioner`] (automatically falling back to identity preconditioning if a
 //! preconditioner is omitted or violates $r^\top z > 0$).
 
-use super::{SaddlePreconditioner, SimSolveError, SimSolveResult};
+use super::{apply_spd_guarded, SaddlePreconditioner, SimSolveError, SimSolveResult, SpdOperator};
+use kerf_geom::dec::CsrMatrix;
 use serde::{Deserialize, Serialize};
 
 /// Stopping controls for [`solve_preconditioned_minres`].
@@ -278,6 +279,188 @@ where
         converged: true_res <= cfg.rel_tol * b_norm,
         fallback_used: false,
     })
+}
+
+/// SPD-guarded Preconditioned Conjugate Gradient on any symmetric positive-definite [`CsrMatrix`]
+/// with automatic Jacobi fallback if a supplied [`SpdOperator`] violates $r^\top z > 0$.
+pub fn solve_csr_pcg(
+    k: &CsrMatrix,
+    rhs: &[f64],
+    x_out: &mut [f64],
+    precond: Option<&dyn SpdOperator>,
+    free_mask: Option<&[bool]>,
+    tol: f64,
+    max_iters: usize,
+) -> SimSolveResult<(usize, f64)> {
+    let n = k.n_rows;
+    if k.n_cols != n || rhs.len() != n || x_out.len() != n {
+        return Err(SimSolveError::InvalidInput(
+            "solve_csr_pcg dimension mismatch".to_owned(),
+        ));
+    }
+    let diag = k.diagonal();
+    let inv_diag: Vec<f64> = (0..n)
+        .map(|i| {
+            let is_free = free_mask.is_none_or(|m| m.get(i).copied().unwrap_or(true));
+            if is_free && diag[i].is_finite() && diag[i] > 1e-18 {
+                1.0 / diag[i]
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let mut r = vec![0.0f64; n];
+    let mut kx = vec![0.0f64; n];
+    k.apply(x_out, &mut kx)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    let mut b_sq = 0.0f64;
+    let mut r_sq = 0.0f64;
+    for i in 0..n {
+        let is_free = free_mask.is_none_or(|m| m.get(i).copied().unwrap_or(true));
+        if is_free {
+            b_sq += rhs[i] * rhs[i];
+            r[i] = rhs[i] - kx[i];
+            r_sq += r[i] * r[i];
+        } else {
+            r[i] = 0.0;
+        }
+    }
+    let b_norm = b_sq.sqrt();
+    if b_norm <= 1e-18 || r_sq.sqrt() <= tol * b_norm {
+        return Ok((
+            0,
+            if b_norm > 1e-18 {
+                r_sq.sqrt() / b_norm
+            } else {
+                0.0
+            },
+        ));
+    }
+
+    let apply_p = |r_in: &[f64], z_buf: &mut [f64]| {
+        if let Some(op) = precond
+            && apply_spd_guarded(op, r_in, z_buf, free_mask)
+        {
+            return;
+        }
+        for i in 0..n {
+            z_buf[i] = r_in[i] * inv_diag[i];
+        }
+    };
+
+    let mut z = vec![0.0f64; n];
+    apply_p(&r, &mut z);
+    let mut rz: f64 = r.iter().zip(&z).map(|(&a, &b)| a * b).sum();
+    if !(rz > 0.0 && rz.is_finite()) {
+        return Ok((0, r_sq.sqrt() / b_norm));
+    }
+    let mut p = z.clone();
+    let mut ap = vec![0.0f64; n];
+    let mut iters = 0usize;
+    let mut rel_res = r_sq.sqrt() / b_norm;
+
+    for iter in 1..=max_iters {
+        iters = iter;
+        k.apply(&p, &mut ap)
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+        if let Some(m) = free_mask {
+            for (api, &f) in ap.iter_mut().zip(m) {
+                if !f {
+                    *api = 0.0;
+                }
+            }
+        }
+        let pap: f64 = p.iter().zip(&ap).map(|(&a, &b)| a * b).sum();
+        if !(pap > 1e-300 && pap.is_finite()) {
+            break;
+        }
+        let alpha = rz / pap;
+        r_sq = 0.0;
+        for i in 0..n {
+            x_out[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+            r_sq += r[i] * r[i];
+        }
+        rel_res = r_sq.sqrt() / b_norm;
+        if rel_res <= tol {
+            break;
+        }
+        apply_p(&r, &mut z);
+        let rz_new: f64 = r.iter().zip(&z).map(|(&a, &b)| a * b).sum();
+        if !(rz_new > 0.0 && rz_new.is_finite()) {
+            break;
+        }
+        let beta = rz_new / rz;
+        for i in 0..n {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz = rz_new;
+    }
+    Ok((iters, rel_res))
+}
+
+/// Conservation and energy-passivity metrics for deterministic subgrid closures (e.g. Wave-Packet SGS).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClosureMetrics {
+    pub momentum_residual: [f64; 3],
+    pub kinetic_energy_before: f64,
+    pub kinetic_energy_after: f64,
+    pub energy_clamped: bool,
+}
+
+/// Telemetry returned by a Mode-2 subgrid turbulence closure step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SubgridClosureReport {
+    pub ke_before: f32,
+    pub ke_after: f32,
+    pub sgs_energy_before: f32,
+    pub sgs_energy_after: f32,
+    pub momentum_drift: f32,
+    pub rev_flux_norm: f32,
+    pub backscatter_ke: f32,
+    pub max_shear_dt: f32,
+    pub bkm_triggered: bool,
+}
+
+/// Exact discrete-time Metriplectic / GENERIC passivity check.
+#[inline]
+pub fn verify_metriplectic_closure_passivity(
+    rep: &SubgridClosureReport,
+    energy_tol: f32,
+    mom_tol: f32,
+) -> bool {
+    let e_before = f64::from(rep.ke_before) + f64::from(rep.sgs_energy_before);
+    let e_after = f64::from(rep.ke_after) + f64::from(rep.sgs_energy_after);
+    e_before.is_finite()
+        && e_after.is_finite()
+        && rep.sgs_energy_after.is_finite()
+        && rep.sgs_energy_after >= -1e-6
+        && rep.momentum_drift.is_finite()
+        && rep.momentum_drift <= mom_tol
+        && e_after <= e_before + f64::from(energy_tol)
+}
+
+/// Telemetry returned by a GEODE 0006 Mori–Zwanzig internal-state (`z_c`) + 2-hop GENERIC
+/// closure step on reduced nonlinear solid or fluid dynamics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MoriZwanzigClosureReport {
+    pub energy_before: f64,
+    pub energy_after: f64,
+    pub internal_energy_before: f64,
+    pub internal_energy_after: f64,
+    pub dissipated_energy: f64,
+    pub passive: bool,
+}
+
+impl MoriZwanzigClosureReport {
+    #[inline]
+    pub fn verify_passivity(&self, tol: f64) -> bool {
+        self.energy_before.is_finite()
+            && self.energy_after.is_finite()
+            && self.internal_energy_after >= -tol
+            && self.energy_after <= self.energy_before + tol
+    }
 }
 
 #[cfg(test)]

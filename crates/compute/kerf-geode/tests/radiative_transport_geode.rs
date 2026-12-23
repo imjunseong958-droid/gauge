@@ -1,11 +1,11 @@
-//! Integration tests verifying that the embedded `GEODE 0002 Nano` (`PhysicsAccelerator`)
-//! accelerates `kerf-sim`'s Layer 2 radiative transport solvers with zero retraining:
+//! Integration tests verifying that `GEODE 0006` (`PhysicsAccelerator`) accelerates
+//! `kerf-sim`'s Layer 2 radiative transport solvers with zero retraining:
 //! 1. 3D Volumetric Radiance Cascades + GEODE DSA (10^4x optical contrast + fire-to-smoke heating)
 //! 2. 3D 32^3 2-level coarse-brick SPD preconditioning vs Jacobi
 //! 3. 3D Heterogeneous Mesh Subsurface Scattering (Screened-Poisson SPD)
 //! 4. Exact IFT Radiative Adjoint sensitivity parity against central finite differences.
 
-use kerf_geode::GeodeRuntime;
+use kerf_geode::{build_geode_capsule, GeodeConfig, GeodeRuntime};
 use kerf_sim::accel::{
     solve_mesh_sss, solve_radiative_adjoint_ift, solve_spd_scalar_pcg,
     solve_volumetric_rc_dsa_grid, DsaPrecondMode, MeshSssConfig, PhysicsAccelerator,
@@ -13,8 +13,14 @@ use kerf_sim::accel::{
 };
 use std::sync::Arc;
 
+fn geode_sheaf_runtime() -> GeodeRuntime {
+    let cap = build_geode_capsule("kerf.geode.sheaf.test", GeodeConfig::core(), true, 42)
+        .expect("GEODE 0006 Sheaf test capsule");
+    GeodeRuntime::from_capsule(Arc::new(cap)).expect("GEODE 0006 Sheaf runtime should load")
+}
+
 fn geode_accel() -> Arc<dyn PhysicsAccelerator> {
-    Arc::new(GeodeRuntime::embedded_nano().expect("embedded GEODE 0002 Nano should load"))
+    Arc::new(geode_sheaf_runtime())
 }
 
 fn zero_accel() -> Arc<dyn PhysicsAccelerator> {
@@ -83,7 +89,7 @@ fn geode_accelerates_3d_volumetric_rc_dsa_and_coupled_heat() {
     );
     assert!(
         res.accelerator_used,
-        "GEODE 0002 should be active for 12^3 DSA"
+        "GEODE 0006 should be active for 12^3 DSA"
     );
     assert!(
         res.sweeps <= 10,
@@ -276,7 +282,7 @@ fn geode_accelerates_ift_radiative_adjoint_with_exact_gradients() {
 }
 
 #[test]
-fn geode_0003_accelerates_track23_multiroom_acoustic_diffusion() {
+fn geode_0006_accelerates_track23_multiroom_acoustic_diffusion() {
     use kerf_sim::accel::{
         solve_multiroom_acoustic_diffusion, AcousticDiffusionConfig, AcousticRoomGrid,
     };
@@ -319,7 +325,7 @@ fn geode_0003_accelerates_track23_multiroom_acoustic_diffusion() {
     assert!(r_geo.max_rel_res < 1e-5);
     assert!(
         r_geo.total_pcg_iters * 2 <= r_zero.total_pcg_iters,
-        "GEODE 0004 acoustic diffusion ({}) should cut PCG iters by >=2x vs Jacobi ({})",
+        "GEODE 0006 acoustic diffusion ({}) should cut PCG iters by >=2x vs Jacobi ({})",
         r_geo.total_pcg_iters,
         r_zero.total_pcg_iters
     );
@@ -335,7 +341,7 @@ fn geode_0003_accelerates_track23_multiroom_acoustic_diffusion() {
 }
 
 #[test]
-fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
+fn geode_0006_two_way_rhd_clumping_and_radiative_heating() {
     use kerf_sim::accel::{solve_volumetric_rc_dsa_grid_clumped, VolumetricGridInput};
     use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
 
@@ -354,7 +360,7 @@ fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
         fuel_rate: 0.0,
         velocity: [0.0, 2.5, 0.0],
     };
-    let geode_rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0004 Nano");
+    let geode_rt = geode_sheaf_runtime();
     for _ in 0..3 {
         fluid.step_with_accelerator(std::slice::from_ref(&emitter), 0.02, &geode_rt);
     }
@@ -362,7 +368,7 @@ fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
     // Track 19: verify Metriplectic SGS populated a valid optical clumping field in [0, 2].
     let beta_grid = fluid
         .sample_clumping_beta_grid([8, 8, 8], [-1.0; 3], 0.25)
-        .expect("GEODE 0004 fluid step should attach Track 19 clumping field");
+        .expect("GEODE 0006 fluid step should attach Track 19 clumping field");
     assert_eq!(beta_grid.len(), 512);
     assert!(beta_grid
         .iter()
@@ -398,7 +404,7 @@ fn geode_0003_two_way_rhd_clumping_and_radiative_heating() {
 }
 
 #[test]
-fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
+fn geode_0006_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
     use kerf_sim::accel::{
         solve_multiroom_acoustic_laplace_decay, solve_volumetric_rc_dsa_adjoint_ift,
         solve_volumetric_rc_dsa_grid_clumped, AcousticDiffusionConfig, AcousticLaplaceDecayConfig,
@@ -408,7 +414,7 @@ fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
     let geode = geode_accel();
     let zero = zero_accel();
 
-    // 1. Phase D Volumetric RC-DSA exact adjoint accelerated by GEODE 0004.
+    // 1. Phase D Volumetric RC-DSA exact adjoint accelerated by GEODE 0006.
     let vdims = [4, 4, 4];
     let vn = 64;
     let st = vec![14.0f64; vn];
@@ -449,7 +455,7 @@ fn geode_0003_accelerates_phase_d_rc_adjoint_and_laplace_coupled_room_decay() {
         }
     }
 
-    // 2. Track 23 Multi-Pole Real Laplace coupled-room decay accelerated by GEODE 0004.
+    // 2. Track 23 Multi-Pole Real Laplace coupled-room decay accelerated by GEODE 0006.
     let dims = [12, 6, 6];
     let [nx, ny, nz] = dims;
     let n = nx * ny * nz;

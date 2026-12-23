@@ -258,11 +258,13 @@ impl CochainField {
                 reason: "cochain grade or length mismatch in Hodge inner product",
             });
         }
-        let mut acc = 0.0;
-        for ((&a, &b), &w) in self.values.iter().zip(&other.values).zip(hodge_diag.iter()) {
-            acc += w * a * b;
-        }
-        Ok(acc)
+        Ok(self
+            .values
+            .iter()
+            .zip(&other.values)
+            .zip(hodge_diag)
+            .map(|((&a, &b), &w)| w * a * b)
+            .sum())
     }
 }
 
@@ -292,34 +294,48 @@ impl HodgeStar {
     /// spacings `(hx, hy, hz)`.
     pub fn from_uniform_grid(complex: &CellComplex, hx: f64, hy: f64, hz: f64) -> Self {
         let vol = (hx * hy * hz).max(1e-18);
-        let star0 = vec![vol; complex.n0];
+        let pos = &complex.node_pos;
+        let delta = |u: u32, v: u32| -> [f64; 3] {
+            let (pu, pv) = (pos[u as usize], pos[v as usize]);
+            [
+                (pv[0] - pu[0]).abs(),
+                (pv[1] - pu[1]).abs(),
+                (pv[2] - pu[2]).abs(),
+            ]
+        };
         let mut star1 = Vec::with_capacity(complex.n1);
         for &[u, v] in &complex.edge_nodes {
-            let pu = complex
-                .node_pos
-                .get(u as usize)
-                .copied()
-                .unwrap_or([0.0; 3]);
-            let pv = complex
-                .node_pos
-                .get(v as usize)
-                .copied()
-                .unwrap_or([0.0; 3]);
-            let dx = (pv[0] - pu[0]).abs();
-            let dy = (pv[1] - pu[1]).abs();
-            let dz = (pv[2] - pu[2]).abs();
-            let len = (dx * dx + dy * dy + dz * dz).sqrt().max(1e-12);
-            // Dual area / primal length = vol / len^2.
-            star1.push(vol / (len * len));
+            let d = delta(u, v);
+            star1.push(vol / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-24));
         }
-        let face_area = (hx * hy).max(1e-18);
-        let star2 = vec![hz.max(1e-12) / face_area; complex.n2];
-        let star3 = vec![1.0 / vol; complex.n3];
+        let (hx_s, hy_s, hz_s) = (hx.max(1e-12), hy.max(1e-12), hz.max(1e-12));
+        let s2 = [
+            hx_s / (hy_s * hz_s),
+            hy_s / (hx_s * hz_s),
+            hz_s / (hx_s * hy_s),
+        ];
+        let mut star2 = Vec::with_capacity(complex.n2);
+        for f in 0..complex.n2 {
+            let mut m = [0.0f64; 3];
+            for idx in complex.d1.row_ptr[f]..complex.d1.row_ptr[f + 1] {
+                let [u, v] = complex.edge_nodes[complex.d1.col_idx[idx]];
+                let d = delta(u, v);
+                m = [m[0].max(d[0]), m[1].max(d[1]), m[2].max(d[2])];
+            }
+            let w = if m[0] < 1e-12 && m[1] > 1e-12 && m[2] > 1e-12 {
+                s2[0]
+            } else if m[1] < 1e-12 && m[0] > 1e-12 && m[2] > 1e-12 {
+                s2[1]
+            } else {
+                s2[2]
+            };
+            star2.push(w);
+        }
         Self {
-            star0,
+            star0: vec![vol; complex.n0],
             star1,
             star2,
-            star3,
+            star3: vec![1.0 / vol; complex.n3],
         }
     }
 
@@ -951,5 +967,43 @@ mod tests {
         c_tet.curl_1(&grad, &mut curl_grad).expect("curl");
         let max_cg = curl_grad.iter().map(|v| v.abs()).fold(0.0, f64::max);
         assert!(max_cg < 1e-15, "curl(grad(phi)) = {max_cg}");
+    }
+
+    #[test]
+    fn hodge_star_from_uniform_grid_handles_anisotropic_3d_faces_and_edges() {
+        let (nx, ny, nz) = (3usize, 4usize, 5usize);
+        let (hx, hy, hz) = (0.2, 0.5, 1.25);
+        let c = CellComplex::from_grid_3d(nx, ny, nz, hx, hy, hz).expect("3d grid");
+        let hs = HodgeStar::from_uniform_grid(&c, hx, hy, hz);
+
+        let vol = hx * hy * hz;
+        assert!(hs.star0.iter().all(|&s| (s - vol).abs() < 1e-12));
+        assert!(hs.star3.iter().all(|&s| (s - 1.0 / vol).abs() < 1e-12));
+
+        let (nx1, ny1, nz1) = (nx - 1, ny - 1, nz - 1);
+        let (nex, ney, nez) = (nx1 * ny * nz, nx * ny1 * nz, nx * ny * nz1);
+        let (nfx, nfy, nfz) = (nx * ny1 * nz1, nx1 * ny * nz1, nx1 * ny1 * nz);
+
+        // Edges: star1 = dual_area / primal_len
+        for &w in &hs.star1[..nex] {
+            assert!((w - (hy * hz) / hx).abs() < 1e-12, "ex star1 mismatch: {w}");
+        }
+        for &w in &hs.star1[nex..nex + ney] {
+            assert!((w - (hx * hz) / hy).abs() < 1e-12, "ey star1 mismatch: {w}");
+        }
+        for &w in &hs.star1[nex + ney..nex + ney + nez] {
+            assert!((w - (hx * hy) / hz).abs() < 1e-12, "ez star1 mismatch: {w}");
+        }
+
+        // Faces: star2 = dual_len / primal_area
+        for &w in &hs.star2[..nfx] {
+            assert!((w - hx / (hy * hz)).abs() < 1e-12, "fx star2 mismatch: {w}");
+        }
+        for &w in &hs.star2[nfx..nfx + nfy] {
+            assert!((w - hy / (hx * hz)).abs() < 1e-12, "fy star2 mismatch: {w}");
+        }
+        for &w in &hs.star2[nfx + nfy..nfx + nfy + nfz] {
+            assert!((w - hz / (hx * hy)).abs() < 1e-12, "fz star2 mismatch: {w}");
+        }
     }
 }

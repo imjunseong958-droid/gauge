@@ -23,7 +23,10 @@ pub use lbfgs::{
     solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, AdjointConfig, AdjointSolution,
     LbfgsPhysicsOptimizer,
 };
-pub use minres::{solve_preconditioned_minres, MinresConfig, MinresSolution};
+pub use minres::{
+    solve_csr_pcg, solve_preconditioned_minres, verify_metriplectic_closure_passivity,
+    ClosureMetrics, MinresConfig, MinresSolution, MoriZwanzigClosureReport, SubgridClosureReport,
+};
 pub use transport::{
     cayley_admittance_to_redheffer, redheffer_slab_2port, redheffer_star_merge_2port,
     redheffer_to_cayley_admittance, solve_fgmres_dsa, solve_mesh_sss,
@@ -794,13 +797,31 @@ pub trait PhysicsAccelerator: Send + Sync {
         self.apply_subgrid_closure(u_bricks, edges, dt, voxel_size, state)
     }
 
+    /// Optional Grassmannian subspace drift tolerance recommended by this accelerator's deflation head.
+    fn deflation_drift_tol(&self) -> Option<f64> {
+        None
+    }
+
+    /// Whether this accelerator recommends composing [`crate::port_hamiltonian::HodgeAuxPreconditioner`]
+    /// as the local smoother on $C^1$ curl-curl operators.
+    fn prefers_hodge_aux(&self) -> bool {
+        false
+    }
+
+    /// Optional `(state_dim, internal_dim)` per-node dimensions for [`Self::apply_mori_zwanzig_closure`].
+    fn mori_zwanzig_dims(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Mode 2 (GEODE 0006): Apply Mori–Zwanzig internal-state (`z_c`) + 2-hop nonlocal GENERIC
-    /// passive closure ($\Delta H_{\text{tot}} \le 0$) to reduced nonlinear continuum state `(q_c, p_c)`.
+    /// passive closure ($\Delta H_{\text{tot}} \le 0$) to reduced nonlinear continuum state `(q_c, p_c)`
+    /// over undirected graph adjacency `edges` (empty `edges` applies local-only coupling).
     fn apply_mori_zwanzig_closure(
         &self,
         _q_c: &[f64],
         _p_c: &mut [f64],
         _z_c: &mut [f64],
+        _edges: &[(u32, u32)],
         _dt: f64,
     ) -> Option<MoriZwanzigClosureReport> {
         None

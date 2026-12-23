@@ -3,13 +3,15 @@
 //! [`LbfgsPhysicsOptimizer`] fallback.
 
 use super::{
-    validate_variational_inputs, EnergyEvaluation, GeometricFilter, LbfgsPhysicsOptimizer,
-    MeshStepProblem, OptimizeConfig, OptimizeOutcome, PhysicsAccelerator, PhysicsOptimizer,
-    SimSolveError, SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot, SolveContext,
-    SolverBackendKind, SolverDescriptor, SpdOperator, VariationalEnergy, VariationalState,
+    validate_variational_inputs, AmortizedDeflationCache, AxiomMask, DimensionlessOperatorSpec,
+    EnergyEvaluation, GeometricFilter, LbfgsPhysicsOptimizer, MeshStepProblem, OptimizeConfig,
+    OptimizeOutcome, OwnedBnnDeflatedOperator, PhysicsAccelerator, PhysicsOptimizer, SimSolveError,
+    SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot, SolveContext, SolverBackendKind,
+    SolverDescriptor, SpdOperator, VariationalEnergy, VariationalState,
 };
+use kerf_geom::dec::CsrMatrix;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Execution mode for [`PreconditionedVariationalDriver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,13 +35,15 @@ impl Default for VariationalDriverMode {
 }
 
 /// Iterative variational driver enforcing all mathematical safety invariants around a
-/// [`PhysicsAccelerator`].
+/// [`PhysicsAccelerator`] (composing `GEODE 0006` amortized BNN SPD deflation with optional local
+/// preconditioners, or running standalone BNN-deflated SPD when legacy 0004 Sheaf is absent).
 pub struct PreconditionedVariationalDriver {
     accelerator: Arc<dyn PhysicsAccelerator>,
     geometric_filter: Option<Arc<dyn GeometricFilter>>,
     fallback: Arc<dyn PhysicsOptimizer>,
     mode: VariationalDriverMode,
     telemetry: SlotTelemetry,
+    deflation_cache: Mutex<AmortizedDeflationCache>,
 }
 
 impl PreconditionedVariationalDriver {
@@ -54,6 +58,7 @@ impl PreconditionedVariationalDriver {
             fallback,
             mode: VariationalDriverMode::default(),
             telemetry: SlotTelemetry::default(),
+            deflation_cache: Mutex::new(AmortizedDeflationCache::default()),
         }
     }
 
@@ -77,6 +82,15 @@ impl PreconditionedVariationalDriver {
 
     pub fn telemetry(&self) -> SlotTelemetrySnapshot {
         self.telemetry.snapshot()
+    }
+
+    /// Return `(builds, hits, reprojections)` from the driver's [`AmortizedDeflationCache`].
+    pub fn deflation_cache_stats(&self) -> (usize, usize, usize) {
+        let g = self
+            .deflation_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (g.builds, g.hits, g.reprojections)
     }
 
     fn try_guarded_step(
@@ -146,6 +160,108 @@ impl PreconditionedVariationalDriver {
             bt *= 0.5;
         }
         None
+    }
+
+    fn try_compose_bnn_deflation(
+        &self,
+        q: &[f64],
+        state: &VariationalState,
+        energy: &dyn VariationalEnergy,
+        cur_diag_h: Option<&[f64]>,
+        local_op: Option<Box<dyn SpdOperator>>,
+    ) -> Option<Box<dyn SpdOperator>> {
+        if !self.accelerator.is_active() {
+            return local_op;
+        }
+        let d = q.len();
+        let topo = energy.graph_topology()?;
+        let n_nodes = topo.row_ptr.len().saturating_sub(1);
+        if n_nodes == 0 || d == 0 || !d.is_multiple_of(n_nodes) {
+            return local_op;
+        }
+        let stride = d / n_nodes;
+        let inv_dt2 = 1.0 / (state.dt * state.dt).max(1e-12);
+        let free_mask: Vec<bool> = state.inv_mass.iter().map(|&im| im > 0.0).collect();
+
+        let mut diag = vec![0.0f64; d];
+        let mut triplets: Vec<(usize, usize, f64)> =
+            Vec::with_capacity(topo.col_idx.len() * stride + d);
+        for u in 0..n_nodes {
+            let start = topo.row_ptr[u] as usize;
+            let end = (topo.row_ptr[u + 1] as usize).min(topo.col_idx.len());
+            for idx in start..end {
+                let v = topo.col_idx[idx] as usize;
+                if v >= n_nodes || v == u {
+                    continue;
+                }
+                let k_e = f64::from(topo.edge_stiffness.get(idx).copied().unwrap_or(0.0));
+                if !(k_e.is_finite() && k_e > 0.0) {
+                    continue;
+                }
+                for a in 0..stride {
+                    let du = u * stride + a;
+                    let dv = v * stride + a;
+                    if free_mask[du] && free_mask[dv] {
+                        triplets.push((du, dv, -k_e));
+                        diag[du] += k_e;
+                    }
+                }
+            }
+        }
+        for i in 0..d {
+            if free_mask[i] {
+                let m_i = inv_dt2 / state.inv_mass[i].max(1e-12);
+                let h_i = cur_diag_h
+                    .and_then(|h| h.get(i).copied())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(0.0);
+                // Strictly diagonally dominant SPD surrogate combining graph stiffness + mass/Hessian floor.
+                let d_ii = (diag[i] + m_i).max(h_i).max(1e-6);
+                triplets.push((i, i, d_ii));
+            } else {
+                triplets.push((i, i, 1.0));
+            }
+        }
+        let Ok(k_mat) = CsrMatrix::from_triplets(d, d, &triplets) else {
+            return local_op;
+        };
+        let mut node_pos = Vec::with_capacity(d);
+        for u in 0..n_nodes {
+            let p = if stride >= 3 {
+                [
+                    q[u * stride] as f32,
+                    q[u * stride + 1] as f32,
+                    q[u * stride + 2] as f32,
+                ]
+            } else {
+                [q[u * stride] as f32, 0.0, 0.0]
+            };
+            for _ in 0..stride {
+                node_pos.push(p);
+            }
+        }
+        let Ok(spec) = DimensionlessOperatorSpec::from_csr(
+            &k_mat,
+            node_pos,
+            free_mask,
+            0,
+            AxiomMask::ELASTICITY,
+        ) else {
+            return local_op;
+        };
+        let mut cache = self
+            .deflation_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(basis) = cache
+            .get_or_build(&spec, self.accelerator.as_ref(), &[])
+            .cloned()
+        else {
+            return local_op;
+        };
+        Some(Box::new(OwnedBnnDeflatedOperator::new(
+            spec, basis, local_op, true,
+        )))
     }
 }
 
@@ -453,7 +569,7 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
                 let diag_h_f32: Option<Vec<f32>> = cur_diag_h
                     .as_ref()
                     .map(|h| h.iter().map(|&v| v as f32).collect());
-                match scratch.with_input(
+                let local_op = match scratch.with_input(
                     &q,
                     state.dt as f32,
                     iters,
@@ -461,16 +577,26 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
                     diag_h_f32.as_deref(),
                     |inp| self.accelerator.build_mesh_preconditioner(inp),
                 ) {
-                    Some(Ok(op)) => {
-                        pb.op = Some(op);
-                        pb.build_diag_h = cur_diag_h;
-                        pb.last_build_iter = iters;
-                        pb.cached_gamma = None;
-                    }
+                    Some(Ok(op)) => Some(op),
                     Some(Err(SimSolveError::Cancelled)) => {
                         return Err(SimSolveError::Cancelled);
                     }
-                    None | Some(Err(_)) => pb.op = None,
+                    None | Some(Err(_)) => None,
+                };
+                let composed = self.try_compose_bnn_deflation(
+                    &q,
+                    state,
+                    energy,
+                    cur_diag_h.as_deref(),
+                    local_op,
+                );
+                if let Some(op) = composed {
+                    pb.op = Some(op);
+                    pb.build_diag_h = cur_diag_h;
+                    pb.last_build_iter = iters;
+                    pb.cached_gamma = None;
+                } else {
+                    pb.op = None;
                 }
             }
 
@@ -576,5 +702,151 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
             fallback_used: false,
             source: self.descriptor(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accel::{DeflationBasis, GraphTopologyOwned, GraphTopologyRef};
+
+    struct Pure0006DeflationAccel;
+
+    impl PhysicsAccelerator for Pure0006DeflationAccel {
+        fn descriptor(&self) -> SolverDescriptor {
+            SolverDescriptor {
+                id: "test.geode.0006".to_owned(),
+                name: "Pure0006".to_owned(),
+                kind: SolverBackendKind::EmbeddedAccelerator,
+                deterministic: true,
+                version: "0006".to_owned(),
+            }
+        }
+
+        fn build_deflation_basis(
+            &self,
+            op: &DimensionlessOperatorSpec,
+            v_null: &[Vec<f64>],
+        ) -> Option<SimSolveResult<DeflationBasis>> {
+            let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.1 * (i as f64)).collect();
+            Some(DeflationBasis::from_raw_columns(
+                op,
+                &[col],
+                v_null,
+                1,
+                2.0 / 3.0,
+            ))
+        }
+    }
+
+    struct ChainEnergy {
+        topo: GraphTopologyOwned,
+        k: f64,
+        mass_inv_dt2: f64,
+        q_tilde: Vec<f64>,
+    }
+
+    impl VariationalEnergy for ChainEnergy {
+        fn evaluate(&self, q: &[f64]) -> EnergyEvaluation {
+            let n = q.len() / 3;
+            let mut e = 0.0;
+            let mut g = vec![0.0; q.len()];
+            for i in 0..q.len() {
+                let d = q[i] - self.q_tilde[i];
+                e += 0.5 * self.mass_inv_dt2 * d * d;
+                g[i] += self.mass_inv_dt2 * d;
+            }
+            for u in 0..(n - 1) {
+                for a in 0..3 {
+                    let diff = q[3 * (u + 1) + a] - q[3 * u + a];
+                    e += 0.5 * self.k * diff * diff;
+                    g[3 * u + a] -= self.k * diff;
+                    g[3 * (u + 1) + a] += self.k * diff;
+                }
+            }
+            for a in 0..3 {
+                g[a] = 0.0;
+            }
+            EnergyEvaluation {
+                energy: e,
+                residual_grad: g,
+            }
+        }
+
+        fn graph_topology(&self) -> Option<GraphTopologyRef<'_>> {
+            Some(self.topo.as_ref())
+        }
+    }
+
+    #[test]
+    fn pure_0006_bnn_deflation_drives_variational_solver_without_legacy_sheaf() {
+        let n = 6usize;
+        let mut row_ptr = vec![0u32];
+        let mut col_idx = Vec::new();
+        let mut rest_len = Vec::new();
+        let mut stiff = Vec::new();
+        for u in 0..n {
+            if u > 0 {
+                col_idx.push((u - 1) as u32);
+                rest_len.push(1.0);
+                stiff.push(120.0);
+            }
+            if u + 1 < n {
+                col_idx.push((u + 1) as u32);
+                rest_len.push(1.0);
+                stiff.push(120.0);
+            }
+            row_ptr.push(col_idx.len() as u32);
+        }
+        let topo = GraphTopologyOwned {
+            row_ptr,
+            col_idx,
+            edge_rest_len: rest_len,
+            edge_stiffness: stiff,
+            edge_kind: Vec::new(),
+            transverse_stiffness_ratio: 1.0,
+        };
+        let mut q = vec![0.0; 3 * n];
+        let mut q_tilde = vec![0.0; 3 * n];
+        let mut inv_mass = vec![1.0; 3 * n];
+        for a in 0..3 {
+            inv_mass[a] = 0.0;
+        }
+        for u in 1..n {
+            q[3 * u] = u as f64;
+            q_tilde[3 * u] = u as f64 + 0.25;
+            q_tilde[3 * u + 1] = -0.4;
+        }
+        let energy = ChainEnergy {
+            topo,
+            k: 120.0,
+            mass_inv_dt2: 100.0,
+            q_tilde: q_tilde.clone(),
+        };
+        let state = VariationalState {
+            q,
+            q_tilde,
+            inv_mass,
+            dt: 0.1,
+        };
+        let driver = PreconditionedVariationalDriver::with_default_fallback(
+            Arc::new(Pure0006DeflationAccel),
+            None,
+        );
+        let cfg = OptimizeConfig {
+            max_iters: 40,
+            grad_tol: 1e-5,
+            require_monotone_descent: true,
+        };
+        let out = driver
+            .minimize(&state, &energy, &cfg, &SolveContext::default())
+            .expect("minimize");
+        assert!(out.converged, "grad_norm={}", out.grad_norm);
+        assert!(
+            !out.fallback_used,
+            "pure 0006 BNN deflation must run without falling back to raw L-BFGS"
+        );
+        let (builds, _, _) = driver.deflation_cache_stats();
+        assert!(builds >= 1);
     }
 }

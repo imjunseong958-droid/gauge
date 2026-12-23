@@ -292,7 +292,7 @@ impl ScalarFastOperator {
     ) {
         let c = &self.levels[lvl_idx];
         let n = c.num_nodes;
-        let poly_logits = &weights.coarse_poly_logits;
+        let poly_logits = weights.coarse_poly_logits();
         let ls = &mut sc.levels[lvl_idx];
         if poly_logits.is_empty() || c.edge_pairs.is_empty() {
             Self::apply_sym_smooth(c, ls);

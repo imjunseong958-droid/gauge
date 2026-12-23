@@ -639,24 +639,187 @@ pub fn run_real2sim_woodbury_update(
     y_obs: &[f64],
     cfg: kerf_sim::sensors::PhysicsWoodburyConfig,
 ) -> Result<kerf_sim::sensors::PhysicsWoodburyResult> {
-    let accel = kerf_sim::accel::physics_accelerator();
     let mut cache = kerf_sim::accel::AmortizedDeflationCache::default();
+    run_real2sim_woodbury_with_cache(
+        pde,
+        (f_nominal, u_nominal),
+        obs_op,
+        y_obs,
+        None,
+        &mut cache,
+        cfg,
+    )
+}
+
+fn run_real2sim_woodbury_with_cache(
+    pde: &kerf_sim::port_hamiltonian::GenericLinearProblem,
+    nominal: (&[f64], &[f64]),
+    obs_op: &dyn kerf_sim::sensors::ObservationOperator,
+    y_obs: &[f64],
+    prior_diag_w: Option<&[f64]>,
+    cache: &mut kerf_sim::accel::AmortizedDeflationCache,
+    cfg: kerf_sim::sensors::PhysicsWoodburyConfig,
+) -> Result<kerf_sim::sensors::PhysicsWoodburyResult> {
+    let accel = kerf_sim::accel::physics_accelerator();
+    let v_null = vec![vec![1.0; pde.k_mat.n_rows]];
     let mut ctx = kerf_sim::port_hamiltonian::AmortizedSolveCtx {
         accel: accel.as_ref(),
-        cache: &mut cache,
-        v_null: &[],
+        cache,
+        v_null: &v_null,
         local_precond: None,
         tol: cfg.pde_tol,
         max_iters: cfg.pde_max_iters,
     };
     kerf_sim::sensors::solve_physics_woodbury(
         pde,
-        (f_nominal, u_nominal),
+        nominal,
         obs_op,
         y_obs,
-        None,
+        prior_diag_w,
         &mut ctx,
         cfg,
     )
     .map_err(|e| EngineError::msg(format!("Real2Sim Woodbury update failed: {e}")))
+}
+
+impl SimEnv {
+    /// Run a `GLINT-Physics` Real2Sim Physics-Metric Dual Woodbury posterior update directly on
+    /// this [`SimEnv`], amortizing `self.deflation_cache` across episodes and consecutive sensor
+    /// frames.
+    pub fn run_real2sim_woodbury_update(
+        &mut self,
+        pde: &kerf_sim::port_hamiltonian::GenericLinearProblem,
+        nominal: (&[f64], &[f64]),
+        obs_op: &dyn kerf_sim::sensors::ObservationOperator,
+        y_obs: &[f64],
+        prior_diag_w: Option<&[f64]>,
+        cfg: kerf_sim::sensors::PhysicsWoodburyConfig,
+    ) -> Result<kerf_sim::sensors::PhysicsWoodburyResult> {
+        run_real2sim_woodbury_with_cache(
+            pde,
+            nominal,
+            obs_op,
+            y_obs,
+            prior_diag_w,
+            &mut self.deflation_cache,
+            cfg,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_geom::dec::{CellComplex, HodgeStar};
+    use kerf_geom::skel::{JointSpec, JointType, LinkInertia, Skeleton};
+    use kerf_sim::accel::AxiomMask;
+    use kerf_sim::port_hamiltonian::GenericLinearProblem;
+    use kerf_sim::sensors::{
+        GridDownsampleOperator, ObservationModality, ObservationOperator, PhysicsWoodburyConfig,
+    };
+
+    #[test]
+    fn sim_env_real2sim_woodbury_update_amortizes_deflation_cache_end_to_end() {
+        let mut skel = Skeleton::new("probe");
+        skel.add_joint(JointSpec {
+            name: "root".into(),
+            joint_type: JointType::Revolute {
+                axis: [0.0, 0.0, 1.0],
+            },
+            inertia: LinkInertia::from_box(1.0, [0.2, 0.2, 0.2], [0.0; 3]),
+            ..Default::default()
+        })
+        .unwrap();
+        let spec = EnvSpec {
+            name: "real2sim_env".into(),
+            skeleton: Some(skel),
+            urdf_xml: None,
+            mesh_graph: None,
+            base_pose: kerf_geom::lie::Se3::IDENTITY,
+            initial_q: vec![0.0],
+            props: Vec::new(),
+            ground_y: 0.0,
+            gravity: [0.0, -9.81, 0.0],
+            fps: 24.0,
+            substeps: 2,
+            max_steps: 10,
+            action_mode: super::super::ActionMode::default(),
+            cameras: Vec::new(),
+            light_dir: [0.45, 0.82, 0.35],
+            light_color: [1.0, 1.0, 1.0],
+            ambient: [0.1; 3],
+            goal_pos: None,
+            diffusion: DiffusionMetadata::default(),
+            sensors: Default::default(),
+            record_foley: false,
+            foley_material: "concrete".into(),
+            mpm: None,
+            fluid: None,
+            cloth: None,
+            rods: Vec::new(),
+            field_wrangle: None,
+            field_params: [0.0; 8],
+            acoustic_emitters: Vec::new(),
+            use_hydroelastic: false,
+            loop_constraints: Vec::new(),
+            transport: Default::default(),
+        };
+        let mut env = SimEnv::new(spec).expect("SimEnv");
+
+        let (nx, ny) = (8usize, 8usize);
+        let complex = CellComplex::from_grid_2d(nx, ny, 1.0, 1.0).unwrap();
+        let hs = HodgeStar::unit(&complex);
+        let n = complex.n0;
+        let k_mat = complex
+            .assemble_laplacian_0(&hs.star1, Some(&vec![0.2; n]))
+            .unwrap();
+        let pde = GenericLinearProblem {
+            k_mat,
+            free_mask: vec![true; n],
+            node_pos: complex
+                .node_pos
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect(),
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+        let obs = GridDownsampleOperator::new(nx, ny, 4, ObservationModality::IrThermography);
+        let f_nom = vec![0.4; n];
+        let mut f_true = f_nom.clone();
+        f_true[5 * nx + 5] += 10.0;
+        let mut u_nom = vec![0.0; n];
+        let mut u_true = vec![0.0; n];
+        let accel = kerf_sim::accel::physics_accelerator();
+        let mut tmp_cache = kerf_sim::accel::AmortizedDeflationCache::default();
+        let mut ctx = kerf_sim::port_hamiltonian::AmortizedSolveCtx {
+            accel: accel.as_ref(),
+            cache: &mut tmp_cache,
+            v_null: &[],
+            local_precond: None,
+            tol: 1e-13,
+            max_iters: 600,
+        };
+        pde.solve_amortized(&f_nom, &mut u_nom, &mut ctx).unwrap();
+        pde.solve_amortized(&f_true, &mut u_true, &mut ctx).unwrap();
+        let mut y_obs = vec![0.0; obs.obs_dim()];
+        obs.apply(&u_true, &mut y_obs).unwrap();
+
+        let cfg = PhysicsWoodburyConfig::default();
+        let r1 = env
+            .run_real2sim_woodbury_update(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, cfg)
+            .expect("first real2sim update");
+        assert!(r1.pde_rel_residual < 1e-10);
+        let builds_after_1 = env.deflation_cache().builds;
+        let hits_after_1 = env.deflation_cache().hits;
+        assert_eq!(builds_after_1, 1);
+
+        // Second call reuses the exact same cached deflation basis with zero new builds!
+        let r2 = env
+            .run_real2sim_woodbury_update(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, cfg)
+            .expect("second real2sim update");
+        assert!(r2.pde_rel_residual < 1e-10);
+        assert_eq!(env.deflation_cache().builds, 1);
+        assert!(env.deflation_cache().hits > hits_after_1);
+    }
 }

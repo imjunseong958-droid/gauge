@@ -1485,6 +1485,7 @@ pub(in crate::draw) struct SequenceAcousticScene {
     pub normals: Vec<[f64; 3]>,
     pub materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
     pub entity_ids: Vec<u32>,
+    pub diffracting_edges: Vec<kerf_geom::acoustics::DiffractingEdge>,
     pub ground_y: Option<f64>,
     pub body_by_clip: HashMap<String, usize>,
     pub timeline: Option<Arc<std::sync::Mutex<MultiphysicsTimeline>>>,
@@ -1613,6 +1614,8 @@ impl SequenceAcousticScene {
         let scene_digest = hasher.finish();
 
         let bvh = kerf_geom::bvh::TriangleBvh::build(&positions, &triangles);
+        let diffracting_edges =
+            kerf_geom::acoustics::extract_diffracting_edges(&positions, &triangles, &normals);
         let body_by_clip = world
             .body_by_clip
             .iter()
@@ -1629,6 +1632,7 @@ impl SequenceAcousticScene {
             normals,
             materials,
             entity_ids,
+            diffracting_edges,
             ground_y,
             body_by_clip,
             timeline,
@@ -1673,12 +1677,10 @@ impl SequenceAcousticScene {
         }
 
         let mut scene = kerf_geom::acoustics::AcousticScene::new(&self.bvh, &self.normals);
-        if !self.materials.is_empty() {
-            scene.tri_materials = Some(&self.materials);
-        }
-        if !self.entity_ids.is_empty() {
-            scene.tri_entity_ids = Some(&self.entity_ids);
-        }
+        scene.tri_materials = (!self.materials.is_empty()).then_some(self.materials.as_slice());
+        scene.tri_entity_ids = (!self.entity_ids.is_empty()).then_some(self.entity_ids.as_slice());
+        scene.diffracting_edges =
+            (!self.diffracting_edges.is_empty()).then_some(self.diffracting_edges.as_slice());
         scene.ground_y = self.ground_y;
         self.transfers.solve(&scene, &emitter, listener_hint)
     }

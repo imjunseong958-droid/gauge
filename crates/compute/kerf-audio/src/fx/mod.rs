@@ -644,6 +644,7 @@ impl WorldMicProcessor {
                 direct,
                 early_reflections: Vec::new(),
                 late_reverb: LateReverbEstimate::default(),
+                diffraction_edges: Vec::new(),
             }
         };
 

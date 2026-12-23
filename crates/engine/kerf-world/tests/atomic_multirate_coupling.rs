@@ -153,3 +153,82 @@ fn bidirectional_240hz_phs_world_and_48khz_atomic_dec_plate() {
         "48 kHz vibrating DEC plate must physically recoil resting 240 Hz rigid body, got peak_vel={peak_body_vel:.4e}"
     );
 }
+
+#[test]
+fn world_env_caches_btm_edges_and_renders_atomic_foley_wav() {
+    use kerf_audio::foley::{FoleyEvent, ModalMaterial};
+    use kerf_geom::acoustics::{AcousticListener, AcousticScene};
+    use kerf_geom::lie::Se3;
+    use kerf_model::Time;
+    use kerf_world::env::{EnvSpec, SimEnv};
+    use kerf_world::sensors_foley::{MultimodalSensorRig, SensorSuiteSpec};
+
+    const MINIMAL_URDF: &str = r#"<?xml version="1.0"?>
+<robot name="acoustic_probe">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/></inertial>
+    <visual><geometry><box size="0.1 0.1 0.1"/></geometry></visual>
+  </link>
+</robot>"#;
+
+    // Build a SimEnv with a concrete obstacle wall so AcousticBvhMesh caches convex diffracting edges.
+    let spec: EnvSpec = serde_json::from_value(serde_json::json!({
+        "name": "btm_atomic_foley_env",
+        "urdf_xml": MINIMAL_URDF,
+        "props": [{
+            "name": "acoustic_wall",
+            "entity_id": 1001,
+            "shape": { "kind": "box", "half_extents": [1.0, 1.0, 0.1] },
+            "mass": 0.0,
+            "initial_pos": [0.0, 1.0, 0.0],
+            "color": [0.7, 0.7, 0.7],
+            "friction": 0.5,
+            "restitution": 0.2,
+            "acoustic_material": "concrete"
+        }],
+        "cameras": [{
+            "name": "front",
+            "width": 32,
+            "height": 24,
+            "fov_y_deg": 50.0,
+            "eye": [-0.5, 1.0, 1.8],
+            "target": [0.0, 1.0, 0.0]
+        }]
+    }))
+    .expect("deserialize EnvSpec");
+
+    let env = SimEnv::new(spec).expect("build SimEnv");
+    let mesh = env.cached_acoustic_bvh_mesh();
+    assert!(
+        !mesh.diffracting_edges.is_empty(),
+        "SimEnv AcousticBvhMesh must cache convex BTM diffracting edges"
+    );
+
+    // Verify synthesize_atomic_foley_spatial produces non-empty stereo PCM through MultirateDiracBridge + SPR + BTM!
+    let mut scene = AcousticScene::new(&mesh.bvh, &mesh.normals);
+    scene.diffracting_edges = Some(&mesh.diffracting_edges);
+    let listener = AcousticListener::new(Se3::from_translation([-0.5, 1.0, 1.8]), [0.0; 3]);
+    let events = vec![FoleyEvent::Impact {
+        time: Time::ZERO,
+        impulse: 4.5,
+        position: [1.5, 1.0, -1.5],
+        material: ModalMaterial::Metal,
+        pitch_scale: 1.0,
+    }];
+    let pcm = kerf_audio::synthesize_atomic_foley_spatial(&events, 0.12, &scene, listener);
+    let rms = (pcm
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
+        / pcm.len() as f64)
+        .sqrt();
+    assert!(
+        rms > 1e-4 && rms.is_finite(),
+        "5-Atom multirate atomic foley must render audible stereo PCM around wall, rms={rms:.3e}"
+    );
+
+    // Also verify MultimodalSensorRig::render_atomic_foley_wav returns a valid RIFF WAV header.
+    let rig = MultimodalSensorRig::new(SensorSuiteSpec::default(), 7);
+    let wav = rig.render_atomic_foley_wav(&env, 0, 0.08);
+    assert!(wav.len() > 44 && &wav[..4] == b"RIFF");
+}

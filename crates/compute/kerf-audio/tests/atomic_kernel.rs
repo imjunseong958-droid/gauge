@@ -533,6 +533,8 @@ fn declarative_atomic_graph_spec_roundtrips_json_and_is_chunk_invariant() {
             },
             mics: Some(StereoMicArray::ortf(0.45, -0.15)),
             rmt_tail: Some(RmtDiffuseSpec::default()),
+            spr_radiation: None,
+            pseudospectral_qav: None,
             initial_v: Vec::new(),
         }],
         port_laws: vec![

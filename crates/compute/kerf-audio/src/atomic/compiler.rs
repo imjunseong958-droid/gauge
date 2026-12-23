@@ -668,3 +668,139 @@ impl AtomicNetwork {
         }
     }
 }
+
+pub(crate) fn attach_pseudospectral_qav(
+    modal: ModalField,
+    qav: crate::atomic::spec::PseudospectralQavSpec,
+) -> ModalField {
+    let k = modal.omega.len();
+    let mut mode_mn = Vec::with_capacity(k);
+    let mut m = 1usize;
+    while mode_mn.len() < k {
+        for n in 1..=m {
+            mode_mn.push((m, n));
+            if mode_mn.len() >= k {
+                break;
+            }
+            if n < m {
+                mode_mn.push((n, m));
+                if mode_mn.len() >= k {
+                    break;
+                }
+            }
+        }
+        m += 1;
+    }
+    modal.with_pseudospectral_qav(crate::atomic::modal::PseudospectralQav::rectangular_plate(
+        qav.lx,
+        qav.ly,
+        &mode_mn,
+        qav.grid_n,
+        qav.r_channels,
+        qav.sqrt_c,
+    ))
+}
+
+pub(crate) struct DecModalBuild<'a> {
+    pub positions: &'a [[f64; 3]],
+    pub triangles: &'a [[u32; 3]],
+    pub pinned: &'a [bool],
+    pub compile: crate::atomic::dec::DecCompileSpec,
+    pub port_specs: &'a [crate::atomic::spec::DecPortBindingSpec],
+    pub mics: Option<&'a crate::atomic::radiation::StereoMicArray>,
+    pub rmt_tail: Option<crate::atomic::radiation::RmtDiffuseSpec>,
+    pub spr: Option<crate::atomic::radiation_spr::BidirectionalRadiationSpec>,
+    pub sr: f64,
+}
+
+pub(crate) fn build_dec_modal(
+    args: &DecModalBuild<'_>,
+) -> Result<
+    (
+        ModalField,
+        Option<crate::atomic::radiation_spr::BidirectionalRadiationModel>,
+    ),
+    String,
+> {
+    let DecModalBuild {
+        positions,
+        triangles,
+        pinned,
+        compile,
+        port_specs,
+        mics,
+        rmt_tail,
+        spr,
+        sr,
+    } = *args;
+    let data =
+        crate::atomic::dec::compile_dec_mesh_to_modal(positions, triangles, pinned, compile)?;
+    let k = data.omega.len();
+    let n_verts = positions.len();
+    let w0 = data.omega[0].max(1.0);
+
+    let mut ports = Vec::with_capacity(port_specs.len());
+    for pb in port_specs {
+        let v = pb.vertex.min(n_verts.saturating_sub(1));
+        let mut phi: Vec<f64> = (0..k).map(|m| data.mode_shapes[m][v]).collect();
+        if pb.rms_normalize {
+            let rms = (phi.iter().map(|x| x * x).sum::<f64>() / k.max(1) as f64)
+                .sqrt()
+                .max(1e-9);
+            for x in &mut phi {
+                *x /= rms;
+            }
+        }
+        for (m, x) in phi.iter_mut().enumerate() {
+            let ratio = data.omega[m] / w0;
+            let roll = if pb.hf_rolloff > 0.0 {
+                1.0 / (1.0 + pb.hf_rolloff * ratio * ratio)
+            } else {
+                1.0
+            };
+            *x *= pb.gain * roll;
+        }
+        ports.push((Port::from(pb.port), phi));
+    }
+
+    let mut readout = vec![0.0; k];
+    let inv_area = 1.0 / data.areas.iter().sum::<f64>().max(1e-12);
+    for m in 0..k {
+        let mut s = 0.0;
+        for v in 0..n_verts {
+            s += data.areas[v] * inv_area * data.mode_shapes[m][v];
+        }
+        readout[m] = s;
+    }
+    let max_r = readout.iter().map(|x| x.abs()).fold(1e-9, f64::max);
+    for rw in &mut readout {
+        *rw /= max_r;
+    }
+
+    let mut modal = ModalField::new(data.omega.clone(), data.sigma, data.airy, ports, readout);
+    if let Some(mic_arr) = mics {
+        let proj = crate::atomic::radiation::ModalRadiationProjection::compile(
+            positions,
+            &data.normals,
+            &data.areas,
+            &data.mode_shapes,
+            &data.omega,
+            mic_arr,
+            sr,
+        );
+        modal = modal.with_radiation(proj);
+    }
+    if let Some(rmt_spec) = rmt_tail {
+        modal = modal.with_rmt_tail(crate::atomic::radiation::RmtDiffuseTail::new(rmt_spec, sr));
+    }
+    let spr_model = spr.map(|spec| {
+        crate::atomic::radiation_spr::BidirectionalRadiationModel::compile(
+            positions,
+            &data.areas,
+            &data.mode_shapes,
+            &data.omega,
+            spec,
+        )
+    });
+    Ok((modal, spr_model))
+}

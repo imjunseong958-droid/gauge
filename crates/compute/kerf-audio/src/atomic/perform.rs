@@ -366,8 +366,19 @@ pub struct TimbreMatchConfig {
     pub mod_weight: f64,
     /// Weight on perceptual brightness/attack/decay/roughness/low-end descriptor distance.
     pub descriptor_weight: f64,
+    /// Optional weight on Phase 6A unbiased 1D Debiased Sinkhorn Divergence $S_\varepsilon$
+    /// over ERB spectral mass (`0.0` disables Sinkhorn; e.g. `1.5` blends with ERB-W1).
+    #[serde(default)]
+    pub sinkhorn_weight: f64,
+    /// Entropic regularization $\varepsilon$ for Debiased Sinkhorn Divergence (default `0.02`).
+    #[serde(default = "default_sinkhorn_eps")]
+    pub sinkhorn_eps: f64,
     /// Deterministic PRNG seed.
     pub seed: u64,
+}
+
+fn default_sinkhorn_eps() -> f64 {
+    0.02
 }
 
 impl Default for TimbreMatchConfig {
@@ -380,6 +391,8 @@ impl Default for TimbreMatchConfig {
             erb_w1_weight: 4.0,
             mod_weight: 1.2,
             descriptor_weight: 0.8,
+            sinkhorn_weight: 0.0,
+            sinkhorn_eps: 0.02,
             seed: 0xC4A3_5EED_2026_0003,
         }
     }
@@ -415,7 +428,36 @@ fn timbre_loss(
         + (target.roughness - cand.roughness).powi(2)
         + (target.low_end - cand.low_end).powi(2))
     .sqrt();
-    let total = cfg.erb_w1_weight * w1 + cfg.mod_weight * mod_d + cfg.descriptor_weight * desc_d;
+    let sinkhorn = if cfg.sinkhorn_weight > 0.0 {
+        let b = target.erb_spectrum.len().min(cand.erb_spectrum.len());
+        let p: Vec<f64> = target.erb_spectrum[..b]
+            .iter()
+            .map(|&v| v.max(0.0))
+            .collect();
+        let q: Vec<f64> = cand.erb_spectrum[..b].iter().map(|&v| v.max(0.0)).collect();
+        let mut cost = vec![0.0; b * b];
+        let inv_b = 1.0 / (b.saturating_sub(1).max(1) as f64);
+        for i in 0..b {
+            for j in 0..b {
+                let d = (i as f64 - j as f64) * inv_b;
+                cost[i * b + j] = d * d;
+            }
+        }
+        let (s_div, _) = crate::atomic::adjoint::debiased_sinkhorn_divergence_and_grad(
+            &q,
+            &p,
+            &cost,
+            cfg.sinkhorn_eps.max(1e-3),
+            40,
+        );
+        s_div.max(0.0)
+    } else {
+        0.0
+    };
+    let total = cfg.erb_w1_weight * w1
+        + cfg.mod_weight * mod_d
+        + cfg.descriptor_weight * desc_d
+        + cfg.sinkhorn_weight * sinkhorn;
     (total, w1)
 }
 
@@ -600,4 +642,67 @@ where
         history_best_loss,
         matched_fingerprint: best_fp,
     })
+}
+
+/// Gradient-based physical modal parameter recovery wired directly to Phase 6A
+/// [`crate::atomic::SymplecticModalAdjoint`] (exact discrete symplectic IFT backpropagation)
+/// with Adam optimization on waveform L2 loss.
+pub fn match_modal_timbre_adjoint(
+    solver: &crate::atomic::SymplecticModalAdjoint,
+    target_audio: &[f64],
+    init: &crate::atomic::SymplecticAdjointParams,
+    drive: &[f64],
+    dt: f64,
+    iters: usize,
+    lr: f64,
+) -> (crate::atomic::SymplecticAdjointParams, Vec<f64>) {
+    let n = target_audio.len().min(drive.len());
+    let mut params = init.clone();
+    let k = params.omega.len();
+    let r = params.airy_sqrt_c.len();
+    let (mut m_w, mut v_w) = (vec![0.0; k], vec![0.0; k]);
+    let (mut m_s, mut v_s) = (vec![0.0; k], vec![0.0; k]);
+    let (mut m_a, mut v_a) = (vec![0.0; r], vec![0.0; r]);
+    let (mut m_i, mut v_i) = (0.0, 0.0);
+    let mut history = Vec::with_capacity(iters);
+    let (b1, b2, eps): (f64, f64, f64) = (0.9, 0.999, 1e-8);
+
+    for step in 1..=iters.max(1) {
+        let (audio, trace) = solver.forward(&params, &drive[..n], dt, true);
+        let mut d_audio = vec![0.0; n];
+        let mut loss = 0.0;
+        let inv_n = 1.0 / (n.max(1) as f64);
+        for t in 0..n {
+            let err = audio[t] - target_audio[t];
+            loss += 0.5 * err * err * inv_n;
+            d_audio[t] = err * inv_n;
+        }
+        history.push(loss);
+        let g = solver.backward(&params, &trace, &d_audio, dt);
+        let bc1 = 1.0 - b1.powi(step as i32);
+        let bc2 = 1.0 - b2.powi(step as i32);
+
+        for j in 0..k {
+            m_w[j] = b1 * m_w[j] + (1.0 - b1) * g.d_omega[j];
+            v_w[j] = b2 * v_w[j] + (1.0 - b2) * g.d_omega[j] * g.d_omega[j];
+            let step_w = (m_w[j] / bc1) / ((v_w[j] / bc2).sqrt() + eps);
+            params.omega[j] = (params.omega[j] - lr * 50.0 * step_w).max(50.0);
+
+            m_s[j] = b1 * m_s[j] + (1.0 - b1) * g.d_sigma[j];
+            v_s[j] = b2 * v_s[j] + (1.0 - b2) * g.d_sigma[j] * g.d_sigma[j];
+            let step_s = (m_s[j] / bc1) / ((v_s[j] / bc2).sqrt() + eps);
+            params.sigma[j] = (params.sigma[j] - lr * 2.0 * step_s).clamp(0.1, 200.0);
+        }
+        for ri in 0..r {
+            m_a[ri] = b1 * m_a[ri] + (1.0 - b1) * g.d_airy_sqrt_c[ri];
+            v_a[ri] = b2 * v_a[ri] + (1.0 - b2) * g.d_airy_sqrt_c[ri] * g.d_airy_sqrt_c[ri];
+            let step_a = (m_a[ri] / bc1) / ((v_a[ri] / bc2).sqrt() + eps);
+            params.airy_sqrt_c[ri] = (params.airy_sqrt_c[ri] - lr * step_a).max(0.0);
+        }
+        m_i = b1 * m_i + (1.0 - b1) * g.d_tanh_i_sat;
+        v_i = b2 * v_i + (1.0 - b2) * g.d_tanh_i_sat * g.d_tanh_i_sat;
+        params.tanh_i_sat =
+            (params.tanh_i_sat - lr * (m_i / bc1) / ((v_i / bc2).sqrt() + eps)).max(0.05);
+    }
+    (params, history)
 }

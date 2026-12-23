@@ -42,26 +42,28 @@ pub use dec::{
 };
 pub use modal::{AiryChannel, ModalField, PseudospectralQav};
 pub use perform::{
-    generate_kuramoto_pocket, humanize_strikes, match_timbre, minimum_jerk, minimum_jerk_curve,
-    minimum_jerk_phrase, reamp_audio_through_graph, HumanizedStrike, KuramotoGrooveResult,
-    KuramotoGrooveSpec, StrikeHumanizeSpec, TimbreMatchConfig, TimbreMatchResult, TimbreParamBound,
+    generate_kuramoto_pocket, humanize_strikes, match_modal_timbre_adjoint, match_timbre,
+    minimum_jerk, minimum_jerk_curve, minimum_jerk_phrase, reamp_audio_through_graph,
+    HumanizedStrike, KuramotoGrooveResult, KuramotoGrooveSpec, StrikeHumanizeSpec,
+    TimbreMatchConfig, TimbreMatchResult, TimbreParamBound,
 };
 pub use radiation::{
     MicCapsule, ModalRadiationProjection, RmtDiffuseSpec, RmtDiffuseTail, StereoMicArray,
 };
 pub use radiation_spr::{
-    BeranekRlcBranch, BidirectionalRadiationModel, BidirectionalRadiationSpec,
-    CoupledRadiationMode, DiagonalAirLoad, AIR_DENSITY,
+    synthesize_atomic_foley_spatial, BeranekRlcBranch, BidirectionalRadiationModel,
+    BidirectionalRadiationSpec, CoupledRadiationMode, DiagonalAirLoad, AIR_DENSITY,
 };
 pub use recipes::{
     atomic_cymbal_spec, atomic_snare_spec, fet_1176_chain_spec, neve_bjt_ladder_spec,
     opto_la2a_chain_spec, power_rail_sag_dual_voice_spec, pultec_eq_spec,
 };
+pub(crate) use runtime::{build_atomic_daw_clip, parse_atomic_clip_spec, AtomicVoicePlan};
 pub use runtime::{render_atomic_graph, CompiledAtomicGraph};
 pub use spec::{
     AtomicAutomationCurve, AtomicAutomationTarget, AtomicEventSpec, AtomicGraphSpec,
     DecPortBindingSpec, JunctionSpec, MeshSourceSpec, ModalFieldSpec, OutputTapSpec, PortLawSpec,
-    PortSpec, StorageSpec, WaveLineSpec,
+    PortSpec, PseudospectralQavSpec, StorageSpec, WaveLineSpec,
 };
 pub use vocal::{
     measure_vowel_tract_ir, synthesize_closed_loop_bowed, CardinalVowel, ClosedLoopBowedConfig,

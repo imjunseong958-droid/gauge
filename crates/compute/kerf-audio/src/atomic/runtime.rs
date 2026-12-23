@@ -4,104 +4,73 @@
 use std::f64::consts::TAU;
 
 use crate::atomic::atoms::{Junction, Port, PortLaw, PortLawKind, Storage, TaperedSpec, WaveLine};
-use crate::atomic::compiler::{AtomicNetwork, CompilerStats};
+use crate::atomic::compiler::{
+    attach_pseudospectral_qav, build_dec_modal, AtomicNetwork, CompilerStats, DecModalBuild,
+};
 use crate::atomic::dec::{
     build_circular_membrane_modes, build_cymbal_mesh, build_rectangular_plate_mesh,
-    build_twisted_sculpture_mesh, compile_dec_mesh_to_modal, CircularMembraneSpec, DecCompileSpec,
+    build_twisted_sculpture_mesh, CircularMembraneSpec,
 };
 use crate::atomic::modal::ModalField;
-use crate::atomic::radiation::{
-    ModalRadiationProjection, RmtDiffuseSpec, RmtDiffuseTail, StereoMicArray,
-};
+use crate::atomic::radiation::{ModalRadiationProjection, RmtDiffuseTail};
+use crate::atomic::radiation_spr::BidirectionalRadiationModel;
 use crate::atomic::spec::{
-    AtomicAutomationCurve, AtomicEventSpec, AtomicGraphSpec, DecPortBindingSpec, JunctionSpec,
-    MeshSourceSpec, OutputTapSpec, PortLawSpec, StorageSpec, WaveLineSpec,
+    AtomicAutomationCurve, AtomicEventSpec, AtomicGraphSpec, JunctionSpec, MeshSourceSpec,
+    OutputTapSpec, PortLawSpec, StorageSpec, WaveLineSpec,
 };
 use crate::synth::Oversampler4x;
 use crate::{CHANNELS, CONTROL, RATE};
 
-struct DecModalBuild<'a> {
-    positions: &'a [[f64; 3]],
-    triangles: &'a [[u32; 3]],
-    pinned: &'a [bool],
-    compile: DecCompileSpec,
-    port_specs: &'a [DecPortBindingSpec],
-    mics: Option<&'a StereoMicArray>,
-    rmt_tail: Option<RmtDiffuseSpec>,
-    sr: f64,
+/// Planned 5-Atom declarative physical sound graph (`audio.atomic`).
+#[derive(Clone, Debug)]
+pub(crate) struct AtomicVoicePlan {
+    pub graph: AtomicGraphSpec,
+    pub duration_sec: f64,
 }
 
-fn build_dec_modal(args: &DecModalBuild<'_>) -> Result<ModalField, String> {
-    let DecModalBuild {
-        positions,
-        triangles,
-        pinned,
-        compile,
-        port_specs,
-        mics,
-        rmt_tail,
-        sr,
-    } = *args;
-    let data = compile_dec_mesh_to_modal(positions, triangles, pinned, compile)?;
-    let k = data.omega.len();
-    let n_verts = positions.len();
-    let w0 = data.omega[0].max(1.0);
+/// Parse an `audio.atomic` generator clip's `graph` JSON or `file` sidecar into an [`AtomicGraphSpec`].
+pub(crate) fn parse_atomic_clip_spec(
+    clip_id: &str,
+    graph_json: Option<String>,
+    file_path: Option<std::path::PathBuf>,
+) -> Result<AtomicGraphSpec, String> {
+    let raw = if let Some(js) = graph_json {
+        js
+    } else if let Some(path) = file_path {
+        std::fs::read_to_string(&path)
+            .map_err(|e| format!("clip `{clip_id}` audio.atomic file: {e}"))?
+    } else {
+        return Err(format!(
+            "clip `{clip_id}` audio.atomic needs `graph` or `file`"
+        ));
+    };
+    serde_json::from_str(&raw).map_err(|e| format!("clip `{clip_id}` audio.atomic JSON: {e}"))
+}
 
-    let mut ports = Vec::with_capacity(port_specs.len());
-    for pb in port_specs {
-        let v = pb.vertex.min(n_verts.saturating_sub(1));
-        let mut phi: Vec<f64> = (0..k).map(|m| data.mode_shapes[m][v]).collect();
-        if pb.rms_normalize {
-            let rms = (phi.iter().map(|x| x * x).sum::<f64>() / k.max(1) as f64)
-                .sqrt()
-                .max(1e-9);
-            for x in &mut phi {
-                *x /= rms;
-            }
-        }
-        for (m, x) in phi.iter_mut().enumerate() {
-            let ratio = data.omega[m] / w0;
-            let roll = if pb.hf_rolloff > 0.0 {
-                1.0 / (1.0 + pb.hf_rolloff * ratio * ratio)
-            } else {
-                1.0
-            };
-            *x *= pb.gain * roll;
-        }
-        ports.push((Port::from(pb.port), phi));
-    }
-
-    let mut readout = vec![0.0; k];
-    let inv_area = 1.0 / data.areas.iter().sum::<f64>().max(1e-12);
-    for m in 0..k {
-        let mut s = 0.0;
-        for v in 0..n_verts {
-            s += data.areas[v] * inv_area * data.mode_shapes[m][v];
-        }
-        readout[m] = s;
-    }
-    let max_r = readout.iter().map(|x| x.abs()).fold(1e-9, f64::max);
-    for rw in &mut readout {
-        *rw /= max_r;
-    }
-
-    let mut modal = ModalField::new(data.omega.clone(), data.sigma, data.airy, ports, readout);
-    if let Some(mic_arr) = mics {
-        let proj = ModalRadiationProjection::compile(
-            positions,
-            &data.normals,
-            &data.areas,
-            &data.mode_shapes,
-            &data.omega,
-            mic_arr,
-            sr,
-        );
-        modal = modal.with_radiation(proj);
-    }
-    if let Some(rmt_spec) = rmt_tail {
-        modal = modal.with_rmt_tail(RmtDiffuseTail::new(rmt_spec, sr));
-    }
-    Ok(modal)
+/// Lower a `DawTrackSource::AtomicGraph` into a native `audio.atomic` [`kerf_model::Clip`].
+pub(crate) fn build_atomic_daw_clip(
+    cid: kerf_model::Id,
+    graph: &AtomicGraphSpec,
+    start: kerf_model::Time,
+    dur: kerf_model::Time,
+) -> Result<kerf_model::Clip, String> {
+    let graph_json =
+        serde_json::to_string(graph).map_err(|e| format!("serializing atomic graph: {e}"))?;
+    let mut params = kerf_model::Params::new();
+    params.insert(
+        "graph".into(),
+        kerf_model::Param::Static(kerf_model::Value::Text(graph_json)),
+    );
+    Ok(kerf_model::Clip::new(
+        cid,
+        kerf_model::Content::Generator {
+            fx: kerf_model::Id::new("audio.atomic").unwrap(),
+            version: 1,
+            params,
+        },
+        start,
+        dur,
+    ))
 }
 
 /// Compiled, bit-exact chunk-size-invariant executable 5-Atom graph.
@@ -188,8 +157,9 @@ impl CompiledAtomicGraph {
             }
         }
 
+        let mut pending_spr: Vec<(usize, BidirectionalRadiationModel)> = Vec::new();
         for ms in &spec.modals {
-            let mut modal = match &ms.source {
+            let (mut modal, spr_model) = match &ms.source {
                 MeshSourceSpec::RawModes {
                     freqs_hz,
                     sigmas,
@@ -206,7 +176,7 @@ impl CompiledAtomicGraph {
                     if let Some(rmt_spec) = ms.rmt_tail {
                         m = m.with_rmt_tail(RmtDiffuseTail::new(rmt_spec, sr));
                     }
-                    m
+                    (m, None)
                 }
                 MeshSourceSpec::CircularMembrane {
                     f01_hz,
@@ -257,7 +227,16 @@ impl CompiledAtomicGraph {
                     if let Some(rmt_spec) = ms.rmt_tail {
                         m = m.with_rmt_tail(RmtDiffuseTail::new(rmt_spec, sr));
                     }
-                    m
+                    let spr_m = ms.spr_radiation.map(|spr_spec| {
+                        BidirectionalRadiationModel::compile(
+                            &cm.surface_pos,
+                            &cm.surface_areas,
+                            &cm.surface_modes,
+                            &cm.omega,
+                            spr_spec,
+                        )
+                    });
+                    (m, spr_m)
                 }
                 MeshSourceSpec::DecMesh {
                     positions,
@@ -273,6 +252,7 @@ impl CompiledAtomicGraph {
                     port_specs: ports,
                     mics: ms.mics.as_ref(),
                     rmt_tail: ms.rmt_tail,
+                    spr: ms.spr_radiation,
                     sr,
                 })?,
                 MeshSourceSpec::CymbalMesh {
@@ -291,6 +271,7 @@ impl CompiledAtomicGraph {
                         port_specs: ports,
                         mics: ms.mics.as_ref(),
                         rmt_tail: ms.rmt_tail,
+                        spr: ms.spr_radiation,
                         sr,
                     })?
                 }
@@ -309,6 +290,7 @@ impl CompiledAtomicGraph {
                         port_specs: ports,
                         mics: ms.mics.as_ref(),
                         rmt_tail: ms.rmt_tail,
+                        spr: ms.spr_radiation,
                         sr,
                     })?
                 }
@@ -331,25 +313,32 @@ impl CompiledAtomicGraph {
                         port_specs: ports,
                         mics: ms.mics.as_ref(),
                         rmt_tail: ms.rmt_tail,
+                        spr: ms.spr_radiation,
                         sr,
                     })?
                 }
             };
+            if let Some(qav_spec) = ms.pseudospectral_qav {
+                modal = attach_pseudospectral_qav(modal, qav_spec);
+            }
             for &(mi, v0) in &ms.initial_v {
                 if mi < modal.v.len() {
                     modal.v[mi] = v0;
                 }
             }
-            net.add_modal(modal);
+            let modal_id = net.add_modal(modal);
+            if let Some(spr_m) = spr_model {
+                pending_spr.push((modal_id, spr_m));
+            }
         }
 
         for pl in &spec.port_laws {
-            let (port, kind, seed) = match *pl {
+            let (port, kind, adaa, seed) = match *pl {
                 PortLawSpec::LinearConductance { port, g, seed } => {
-                    (port, PortLawKind::LinearConductance { g }, seed)
+                    (port, PortLawKind::LinearConductance { g }, false, seed)
                 }
                 PortLawSpec::FlowSource { port, value, seed } => {
-                    (port, PortLawKind::FlowSource { value }, seed)
+                    (port, PortLawKind::FlowSource { value }, false, seed)
                 }
                 PortLawSpec::TanhJunction {
                     port,
@@ -357,6 +346,7 @@ impl CompiledAtomicGraph {
                     v_t,
                     bias,
                     asym,
+                    adaa,
                     seed,
                 } => (
                     port,
@@ -366,6 +356,7 @@ impl CompiledAtomicGraph {
                         bias,
                         asym,
                     },
+                    adaa,
                     seed,
                 ),
                 PortLawSpec::JfetChannel {
@@ -374,7 +365,12 @@ impl CompiledAtomicGraph {
                     ctrl,
                     asym,
                     seed,
-                } => (port, PortLawKind::JfetChannel { g_max, ctrl, asym }, seed),
+                } => (
+                    port,
+                    PortLawKind::JfetChannel { g_max, ctrl, asym },
+                    false,
+                    seed,
+                ),
                 PortLawSpec::UnilateralContact {
                     port,
                     stiffness,
@@ -398,6 +394,7 @@ impl CompiledAtomicGraph {
                         drive_vel,
                         rattle_gain,
                     },
+                    false,
                     seed,
                 ),
                 PortLawSpec::StribeckFriction {
@@ -420,6 +417,7 @@ impl CompiledAtomicGraph {
                         rosin_noise,
                         thermal_state: 0.0,
                     },
+                    false,
                     seed,
                 ),
                 PortLawSpec::BernoulliValve {
@@ -441,6 +439,7 @@ impl CompiledAtomicGraph {
                         turbulence,
                         y_mod,
                     },
+                    false,
                     seed,
                 ),
                 PortLawSpec::MagneticCore {
@@ -464,6 +463,7 @@ impl CompiledAtomicGraph {
                         flux: 0.0,
                         mag: 0.0,
                     },
+                    false,
                     seed,
                 ),
                 PortLawSpec::TriodeValve {
@@ -473,6 +473,7 @@ impl CompiledAtomicGraph {
                     asym,
                     v_grid_knee,
                     g_grid,
+                    adaa,
                     seed,
                 } => (
                     port,
@@ -483,6 +484,7 @@ impl CompiledAtomicGraph {
                         v_grid_knee,
                         g_grid,
                     },
+                    adaa,
                     seed,
                 ),
                 PortLawSpec::OptoCell {
@@ -512,10 +514,11 @@ impl CompiledAtomicGraph {
                         env_fast: 0.0,
                         env_slow: 0.0,
                     },
+                    false,
                     seed,
                 ),
             };
-            net.add_port_law(PortLaw::new(port.into(), kind, seed));
+            net.add_port_law(PortLaw::new(port.into(), kind, seed).with_adaa(adaa));
         }
 
         for j in &spec.junctions {
@@ -542,6 +545,11 @@ impl CompiledAtomicGraph {
             }
         }
 
+        // Attach bidirectional SPR radiation branches after all user nodes/port laws are indexed
+        // so user node & port_law indices remain invariant!
+        for (modal_id, spr_m) in &pending_spr {
+            spr_m.attach_to_network(&mut net, *modal_id);
+        }
         net.compile();
 
         let mut sorted_events: Vec<(u64, AtomicEventSpec)> = spec

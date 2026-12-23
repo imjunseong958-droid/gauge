@@ -146,66 +146,22 @@ pub enum DawFxStage {
 fn default_analog_fx_kind() -> String {
     "tape".to_owned()
 }
-fn default_drive() -> f64 {
-    1.2
-}
-fn default_cutoff() -> f64 {
-    4000.0
-}
-fn default_resonance() -> f64 {
-    0.25
-}
-fn default_tone() -> f64 {
-    0.45
-}
-fn default_rate() -> f64 {
-    0.5
-}
-fn default_decay() -> f64 {
-    2.2
-}
 fn default_seed() -> u64 {
     1
 }
-fn default_mix() -> f64 {
-    1.0
+macro_rules! def_f64 {
+    ($($name:ident => $val:expr),* $(,)?) => {
+        $(fn $name() -> f64 { $val })*
+    };
 }
-fn default_comp_thresh() -> f64 {
-    -18.0
-}
-fn default_comp_ratio() -> f64 {
-    3.0
-}
-fn default_comp_attack() -> f64 {
-    10.0
-}
-fn default_comp_release() -> f64 {
-    100.0
-}
-fn default_limit_db() -> f64 {
-    -1.0
-}
-fn default_limit_release() -> f64 {
-    50.0
-}
-fn default_delay_ms() -> f64 {
-    250.0
-}
-fn default_delay_fb() -> f64 {
-    0.35
-}
-fn default_delay_mix() -> f64 {
-    0.3
-}
-fn default_reverb_size() -> f64 {
-    0.55
-}
-fn default_one() -> f64 {
-    1.0
-}
-fn default_listener_z() -> f64 {
-    2.5
-}
+def_f64!(
+    default_drive => 1.2, default_cutoff => 4000.0, default_resonance => 0.25,
+    default_tone => 0.45, default_rate => 0.5, default_decay => 2.2, default_mix => 1.0,
+    default_comp_thresh => -18.0, default_comp_ratio => 3.0, default_comp_attack => 10.0,
+    default_comp_release => 100.0, default_limit_db => -1.0, default_limit_release => 50.0,
+    default_delay_ms => 250.0, default_delay_fb => 0.35, default_delay_mix => 0.3,
+    default_reverb_size => 0.55, default_one => 1.0, default_listener_z => 2.5,
+);
 
 /// What generates audio on a [`DawTrack`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,6 +192,14 @@ pub enum DawTrackSource {
     },
     /// Always-on procedural SFX / musical transitions (fire, wind, risers, impacts, whooshes).
     Sfx { events: Vec<SfxEvent> },
+    /// 5-Atom declarative physical sound graph (`audio.atomic`).
+    AtomicGraph {
+        graph: Box<crate::atomic::AtomicGraphSpec>,
+        #[serde(default)]
+        start_beat: f64,
+        #[serde(default)]
+        duration_sec: Option<f64>,
+    },
 }
 
 /// One mixer track inside a [`DawProject`].
@@ -405,6 +369,19 @@ fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<Compiled
                 for ev in events {
                     end_sec = end_sec.max(sfx_event_end_sec(ev));
                 }
+            }
+            DawTrackSource::AtomicGraph {
+                graph,
+                start_beat,
+                duration_sec,
+            } => {
+                let s = project.tempo_map.beat_to_seconds(*start_beat);
+                let ev_end = graph
+                    .events
+                    .iter()
+                    .map(|e| e.time_sec())
+                    .fold(0.5, f64::max);
+                end_sec = end_sec.max(s + duration_sec.unwrap_or(ev_end + 1.0));
             }
         }
     }
@@ -620,6 +597,21 @@ fn compile_daw_project(project: &DawProject, base_dir: &Path) -> Result<Compiled
                         total_time,
                     ));
                 }
+            }
+            DawTrackSource::AtomicGraph {
+                graph,
+                start_beat,
+                duration_sec,
+            } => {
+                let start_s = project.tempo_map.beat_to_seconds(*start_beat);
+                let dur = duration_sec.map_or(total_time, |d| frame_time_ceil(d.max(0.05)));
+                let cid = unique_id(&format!("{}_atomic", tid.as_str()), &mut used_ids);
+                model_track.clips.push(crate::atomic::build_atomic_daw_clip(
+                    cid,
+                    graph,
+                    frame_time_round(start_s),
+                    dur,
+                )?);
             }
         }
         model_tracks.push(model_track);

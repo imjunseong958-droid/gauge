@@ -1,5 +1,6 @@
 //! GEODE 0006 Operator-Space Dimensionless Whitening, Balanced Neumann–Neumann (BNN) SPD
-//! Deflation, Grassmannian Amortized Subspace Cache, and Mori–Zwanzig GENERIC Closure contracts.
+//! Deflation, Grassmannian Amortized Subspace Cache, Dirac–Schur Zero-Shot Algebraic Composition,
+//! Contact-Patch Boundary Augmentation, and Zero-Cost Lanczos–Sturm Ritz Certification.
 //!
 //! Pure `ZeroModel` mathematics inside `kerf-sim`:
 //! - **Dimensionless Whitening:** $\tilde{K} = D^{-1/2} K D^{-1/2}$ ($\operatorname{diag}(\tilde{K}) = I$)
@@ -11,9 +12,24 @@
 //!   \qquad P r = r - \tilde{K} V_s E^{-1} V_s^\top r$$
 //!   is strictly symmetric positive-definite and drops directly into [`SpdOperator`] for PCG,
 //!   P-LBFGS, MINRES, Matrix-Free AL-SSN contact, and reverse-mode IFT adjoints.
+//! - **Dirac–Schur Composition:** Zero-shot algebraic coupling of standalone subsystem bases
+//!   $(V_A, V_C)$ across SPD Port-Hamiltonian and Skew-Dirac interfaces (`dirac_schur`).
+//! - **Contact-Patch Augmentation & Ritz Certification:** Two-level contact-boundary basis
+//!   enrichment $V_{\partial\mathcal{A}}$, rank-1 Cholesky/Schur Ritz injection, and zero-matvec
+//!   Lanczos–Sturm spectral certification (`ritz`).
 //! - **Amortization:** [`AmortizedDeflationCache`] caches $V_s$ across forward timesteps,
 //!   Newton/contact iterations, and IFT adjoint solves ($K^\top \lambda = \partial\mathcal{L}/\partial u$),
 //!   refreshing only on topology change or Grassmannian subspace drift.
+
+mod contact_patch;
+mod dirac_schur;
+mod ritz;
+mod skew_gmres;
+
+pub use contact_patch::*;
+pub use dirac_schur::*;
+pub use ritz::*;
+pub use skew_gmres::*;
 
 use kerf_geom::dec::CsrMatrix;
 use serde::{Deserialize, Serialize};
@@ -295,7 +311,7 @@ impl DimensionlessOperatorSpec {
     }
 }
 
-fn factor_spd_cholesky(a: &[f64], r: usize) -> Option<Vec<f64>> {
+pub(super) fn factor_spd_cholesky(a: &[f64], r: usize) -> Option<Vec<f64>> {
     if r == 0 || a.len() != r * r {
         return None;
     }
@@ -337,7 +353,7 @@ pub struct DeflationBasis {
 }
 
 impl DeflationBasis {
-    fn assemble_galerkin(
+    pub(super) fn assemble_galerkin(
         op: &DimensionlessOperatorSpec,
         v_smoothed: &[f64],
         rank: usize,

@@ -22,7 +22,9 @@ use crate::accel::{
     PhysicsEdge, PhysicsGraph, PhysicsNodeKind, SimSolveError, SimSolveResult, SolverBackendKind,
     SpdOperator,
 };
-use crate::port_hamiltonian::{ContactAlSsnConfig, ContactAlSsnSolution, MatrixFreeContactAlSsn};
+use crate::port_hamiltonian::{
+    ContactAlSsnConfig, ContactAlSsnSolution, ContactDeflationCtx, MatrixFreeContactAlSsn,
+};
 
 use super::sync::{finalize_sheaf_graph, graph_to_csr_and_floor};
 use super::{ArenaEventKind, BodyKind, NodeKind, WorldArena};
@@ -362,23 +364,25 @@ impl WorldArena {
         } else {
             None
         };
-        let precond: Option<Box<dyn SpdOperator>> = if accel.is_active() {
-            if let Some(basis) = cache.get_or_build(&spec, accel, &[]).cloned() {
-                Some(Box::new(OwnedBnnDeflatedOperator::new(
-                    spec, basis, local_op, true,
-                )))
-            } else {
-                local_op
-            }
-        } else {
-            None
-        };
+        if accel.is_active()
+            && let Some(basis) = cache.get_or_build(&spec, accel, &[]).cloned()
+        {
+            let ctx = ContactDeflationCtx {
+                base_spec: &spec,
+                base_basis: &basis,
+                local_precond: local_op.as_deref(),
+                spd_floor_diag: Some(&mass_floor),
+            };
+            return MatrixFreeContactAlSsn::solve_with_deflation(
+                &k_mat, f_rhs, c_mat, gap, &ctx, cfg,
+            );
+        }
         MatrixFreeContactAlSsn::solve_with_floor(
             &k_mat,
             f_rhs,
             c_mat,
             gap,
-            precond.as_deref(),
+            local_op.as_deref(),
             Some(&mass_floor),
             cfg,
         )

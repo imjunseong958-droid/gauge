@@ -251,6 +251,56 @@ impl AtomDiracPort {
         let pb: f64 = e_b.iter().zip(f_b_out.iter()).map(|(&e, &f)| e * f).sum();
         Ok((pa + pb).abs())
     }
+
+    /// Extract the top-`rank` singular triplets `(U_I, Sigma_I, W_I)` of `self.coupling_b`
+    /// matrix-free in $O((\text{rank} + \text{oversample}) \cdot \operatorname{nnz}(B))$.
+    pub fn extract_interface_svd(
+        &self,
+        rank: usize,
+        oversample: usize,
+    ) -> (Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>) {
+        crate::accel::extract_interface_svd_matrix_free(&self.coupling_b, rank, oversample)
+    }
+
+    /// Zero-shot compose an SPD Dirac–Schur [`crate::accel::DeflationBasis`] for a coupled
+    /// operator from `self.coupling_b` ($n_B \times n_A$) and standalone subsystem bases
+    /// `(sub_a, sub_b)` without coupled retraining.
+    pub fn compose_dirac_schur_spd(
+        &self,
+        op_coupled: &crate::accel::DimensionlessOperatorSpec,
+        sub_a: crate::accel::SubsystemDeflation<'_>,
+        sub_b: crate::accel::SubsystemDeflation<'_>,
+        config: crate::accel::DiracSchurConfig,
+    ) -> crate::accel::SimSolveResult<crate::accel::DeflationBasis> {
+        crate::accel::DeflationBasis::compose_dirac_schur_from_coupling(
+            op_coupled,
+            sub_a,
+            sub_b,
+            &self.coupling_b,
+            config,
+        )
+    }
+
+    /// Zero-shot build a right-deflated [`crate::accel::SkewDiracDeflatedGmres`] solver for the
+    /// skew-Dirac system $\begin{pmatrix} A & B^\top \\ -B & C \end{pmatrix}$ using
+    /// `self.coupling_b` and standalone subsystem bases `(sub_a, sub_b)`.
+    pub fn build_skew_dirac_solver(
+        &self,
+        k_a: &CsrMatrix,
+        sub_a: crate::accel::SubsystemDeflation<'_>,
+        k_b: &CsrMatrix,
+        sub_b: crate::accel::SubsystemDeflation<'_>,
+        config: crate::accel::DiracSchurConfig,
+    ) -> crate::accel::SimSolveResult<crate::accel::SkewDiracDeflatedGmres> {
+        crate::accel::SkewDiracDeflatedGmres::new(
+            k_a.clone(),
+            sub_a,
+            k_b.clone(),
+            sub_b,
+            self.coupling_b.clone(),
+            config,
+        )
+    }
 }
 
 /// Derive a diagonal SPD spectral lower bound $F \preceq K$ via Gershgorin row margins
@@ -433,4 +483,148 @@ pub(super) fn assemble_plane_stress_cst_2d(
     let k_mech = CsrMatrix::from_triplets(n_dof, n_dof, &triplets)
         .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
     Ok((k_mech, f_th))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accel::{
+        assemble_spd_port_hamiltonian, solve_csr_pcg_certified, AxiomMask, BnnDeflatedOperator,
+        DeflationBasis, DimensionlessOperatorSpec, DiracSchurConfig, SubsystemDeflation,
+    };
+    use kerf_geom::dec::{CellComplex, HodgeStar};
+
+    #[test]
+    fn atom_dirac_port_composes_spd_and_skew_dirac_solvers_zero_shot() {
+        let nx = 8usize;
+        let ny = 8usize;
+        let c = CellComplex::from_grid_2d(nx, ny, 1.0, 1.0).expect("grid");
+        let n = c.n0;
+        let hs = HodgeStar::unit(&c);
+        let mut free_a = vec![true; n];
+        let mut pin_a = vec![0.0; n];
+        let mut free_b = vec![true; n];
+        let mut pin_b = vec![0.0; n];
+        for j in 0..ny {
+            free_a[j * nx] = false;
+            pin_a[j * nx] = 1.0;
+            free_b[j * nx + (nx - 1)] = false;
+            pin_b[j * nx + (nx - 1)] = 1.0;
+        }
+        let k_a = c.assemble_laplacian_0(&hs.star1, Some(&pin_a)).expect("Ka");
+        let k_b = c.assemble_laplacian_0(&hs.star1, Some(&pin_b)).expect("Kb");
+        let pos: Vec<[f32; 3]> = c
+            .node_pos
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let op_a = DimensionlessOperatorSpec::from_csr(
+            &k_a,
+            pos.clone(),
+            free_a.clone(),
+            0,
+            AxiomMask::POISSON,
+        )
+        .expect("op_a");
+        let op_b = DimensionlessOperatorSpec::from_csr(
+            &k_b,
+            pos.clone(),
+            free_b.clone(),
+            0,
+            AxiomMask::DIFFUSION,
+        )
+        .expect("op_b");
+        let basis_a = DeflationBasis::from_raw_columns(&op_a, &[], &[vec![1.0; n]], 2, 2.0 / 3.0)
+            .expect("ba");
+        let basis_b = DeflationBasis::from_raw_columns(&op_b, &[], &[vec![1.0; n]], 2, 2.0 / 3.0)
+            .expect("bb");
+
+        let mut b_trip = Vec::new();
+        let mut ba_trip = Vec::new();
+        let mut bb_trip = Vec::new();
+        for j in 0..ny {
+            b_trip.push((j * nx, j * nx + (nx - 1), 25.0));
+            ba_trip.push((j, j * nx + (nx - 1), 1.0));
+            bb_trip.push((j, j * nx, 1.0));
+        }
+        let port = AtomDiracPort {
+            name: "interface_bridge".to_owned(),
+            subsystem_a: 0,
+            subsystem_b: 1,
+            coupling_b: CsrMatrix::from_triplets(n, n, &b_trip).expect("B"),
+        };
+
+        let (_, sigmas, _) = port.extract_interface_svd(ny, 2);
+        assert_eq!(sigmas.len(), ny);
+
+        let k_sym = assemble_spd_port_hamiltonian(
+            &k_a,
+            &k_b,
+            &CsrMatrix::from_triplets(ny, n, &ba_trip).expect("ba"),
+            &CsrMatrix::from_triplets(ny, n, &bb_trip).expect("bb"),
+            500.0,
+        )
+        .expect("K_sym");
+        let mut free_all = free_a.clone();
+        free_all.extend_from_slice(&free_b);
+        let mut pos_all = pos.clone();
+        pos_all.extend_from_slice(&pos);
+        let op_sym = DimensionlessOperatorSpec::from_csr(
+            &k_sym,
+            pos_all,
+            free_all.clone(),
+            0,
+            AxiomMask::CHIP_PDE,
+        )
+        .expect("op_sym");
+
+        let sub_a = SubsystemDeflation {
+            op: &op_a,
+            basis: &basis_a,
+        };
+        let sub_b = SubsystemDeflation {
+            op: &op_b,
+            basis: &basis_b,
+        };
+        let cfg = DiracSchurConfig {
+            interface_rank: ny,
+            smoother_sweeps: 8,
+            oversample: 2,
+            ortho_tol: 1e-10,
+        };
+        let ds_basis = port
+            .compose_dirac_schur_spd(&op_sym, sub_a, sub_b, cfg)
+            .expect("compose_spd");
+        assert!(ds_basis.rank > basis_a.rank + basis_b.rank);
+
+        let bnn = BnnDeflatedOperator::new(&op_sym, &ds_basis, None, true);
+        let rhs_sym: Vec<f64> = (0..(2 * n))
+            .map(|i| if free_all[i] { 1.0 } else { 0.0 })
+            .collect();
+        let mut x_sym = vec![0.0; 2 * n];
+        let (_, res_sym, _) = solve_csr_pcg_certified(
+            &k_sym,
+            &rhs_sym,
+            &mut x_sym,
+            Some(&bnn),
+            Some(&free_all),
+            1e-9,
+            200,
+        )
+        .expect("pcg");
+        assert!(res_sym < 1e-8);
+
+        let skew = port
+            .build_skew_dirac_solver(&k_a, sub_a, &k_b, sub_b, cfg)
+            .expect("skew solver");
+        assert!(skew.is_nonsingular());
+        let rhs_a: Vec<f64> = free_a.iter().map(|&f| if f { 1.0 } else { 0.0 }).collect();
+        let rhs_b: Vec<f64> = free_b.iter().map(|&f| if f { -0.5 } else { 0.0 }).collect();
+        let mut xa = vec![0.0; n];
+        let mut xb = vec![0.0; n];
+        let sres = skew
+            .solve(&rhs_a, &rhs_b, &mut xa, &mut xb, 1e-9, 120)
+            .expect("skew solve");
+        assert!(sres.converged && sres.rel_res < 1e-8);
+    }
 }

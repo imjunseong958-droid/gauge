@@ -1088,7 +1088,11 @@ module crates/compute/kerf-raster/src/pyramid.rs pub
 module crates/compute/kerf-raster/src/transfer.rs pub
 module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
-module crates/compute/kerf-sim/src/accel/deflation.rs
+module crates/compute/kerf-sim/src/accel/deflation/contact_patch.rs
+module crates/compute/kerf-sim/src/accel/deflation/dirac_schur.rs
+module crates/compute/kerf-sim/src/accel/deflation/mod.rs
+module crates/compute/kerf-sim/src/accel/deflation/ritz.rs
+module crates/compute/kerf-sim/src/accel/deflation/skew_gmres.rs
 module crates/compute/kerf-sim/src/accel/driver.rs
 module crates/compute/kerf-sim/src/accel/lbfgs.rs
 module crates/compute/kerf-sim/src/accel/minres.rs
@@ -1135,7 +1139,8 @@ module crates/compute/kerf-sim/src/mpm/transfer.rs
 module crates/compute/kerf-sim/src/obstacle.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/atoms.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/fsi.rs
-module crates/compute/kerf-sim/src/port_hamiltonian/generic.rs
+module crates/compute/kerf-sim/src/port_hamiltonian/generic/contact_ssn.rs
+module crates/compute/kerf-sim/src/port_hamiltonian/generic/mod.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/hodge.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/mod.rs pub
 module crates/compute/kerf-sim/src/rod.rs pub

@@ -2,12 +2,20 @@
 //! Contact Solver (`MatrixFreeContactAlSsn`), Amortized IFT Adjoint Hook, and Coupled Multi-Physics
 //! Chip (`P + D + E`) Pipeline built on Layer-0 [`kerf_geom::dec::CellComplex`].
 
+mod contact_ssn;
+
+pub use contact_ssn::{
+    ContactAlSsnConfig, ContactAlSsnSolution, ContactDeflationCtx, MatrixFreeContactAlSsn,
+};
+
 use kerf_geom::dec::{CellComplex, CochainGrade, CsrMatrix, HodgeStar};
 
 use super::atoms::{AtomCochainField, AtomDiracPort, AtomPortLaw, AtomPortLawKind, AtomStorage};
 use crate::accel::{
-    apply_spd_guarded, solve_csr_pcg, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
-    DimensionlessOperatorSpec, PhysicsAccelerator, SimSolveError, SimSolveResult, SpdOperator,
+    assemble_spd_port_hamiltonian, solve_csr_pcg, solve_csr_pcg_certified, AmortizedDeflationCache,
+    AxiomMask, BnnDeflatedOperator, DeflationBasis, DimensionlessOperatorSpec, DiracSchurConfig,
+    LanczosRitzCertificate, PhysicsAccelerator, SimSolveError, SimSolveResult,
+    SkewDiracGmresResult, SkewDiracSolveConfig, SpdOperator, SubsystemDeflation,
 };
 
 /// Exact discrete energy & thermodynamic entropy conservation audit returned by Exterior-GENERIC
@@ -157,399 +165,151 @@ impl GenericLinearProblem {
     }
 }
 
-/// Configuration for [`MatrixFreeContactAlSsn`].
+/// Convergence and spectral certification telemetry for zero-shot Dirac-Schur coupled SPD solves.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ContactAlSsnConfig {
-    pub max_outer_iters: usize,
-    pub pcg_tol: f64,
-    pub pcg_max_iters: usize,
-    pub dual_gap_tol: f64,
-    pub initial_rho: f64,
-    pub rho_growth: f64,
-    pub max_rho: f64,
+pub struct CoupledDiracSchurReport {
+    pub pcg_iters: usize,
+    pub rel_res: f64,
+    pub basis_rank: usize,
+    pub ritz_cert: LanczosRitzCertificate,
 }
 
-impl Default for ContactAlSsnConfig {
-    fn default() -> Self {
-        Self {
-            max_outer_iters: 30,
-            pcg_tol: 1e-9,
-            pcg_max_iters: 300,
-            dual_gap_tol: 1e-2,
-            initial_rho: 10.0,
-            rho_growth: 4.0,
-            max_rho: 1e8,
-        }
-    }
+/// Interface specification for a zero-shot SPD Port-Hamiltonian coupled solve:
+/// $\mathcal{K}_{\text{sym}} = \operatorname{blkdiag}(A, C) + \gamma [B_A^\top; -B_C^\top][B_A, -B_C]$.
+pub struct CoupledSpdInterface<'a> {
+    pub b_a: &'a CsrMatrix,
+    pub b_c: &'a CsrMatrix,
+    pub gamma: f64,
+    pub dirac_cfg: DiracSchurConfig,
+    pub tol: f64,
+    pub max_iters: usize,
 }
 
-/// Certified output of [`MatrixFreeContactAlSsn::solve`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContactAlSsnSolution {
-    pub u_safe: Vec<f64>,
-    pub lambda: Vec<f64>,
-    pub max_penetration: f64,
-    pub dual_gap_rel: f64,
-    pub outer_iters: usize,
-    pub total_pcg_iters: usize,
-    pub certified: bool,
+/// Solve an SPD Port-Hamiltonian coupled system across two standalone [`GenericLinearProblem`]
+/// subsystems using zero-shot Dirac-Schur deflation composition
+/// ([`DeflationBasis::compose_dirac_schur_spd`]) from standalone subsystem bases (`basis_a`,
+/// `basis_c`) with zero coupled retraining.
+pub fn solve_coupled_dirac_schur_spd(
+    prob_a: &GenericLinearProblem,
+    basis_a: &DeflationBasis,
+    prob_c: &GenericLinearProblem,
+    basis_c: &DeflationBasis,
+    rhs: (&[f64], &[f64]),
+    iface: &CoupledSpdInterface<'_>,
+) -> SimSolveResult<(Vec<f64>, Vec<f64>, CoupledDiracSchurReport)> {
+    let (rhs_a, rhs_c) = rhs;
+    let na = prob_a.k_mat.n_rows;
+    let nc = prob_c.k_mat.n_rows;
+    if rhs_a.len() != na || rhs_c.len() != nc {
+        return Err(SimSolveError::InvalidInput(
+            "solve_coupled_dirac_schur_spd RHS length mismatch".to_owned(),
+        ));
+    }
+    let spec_a = prob_a.to_dimensionless_spec()?;
+    let spec_c = prob_c.to_dimensionless_spec()?;
+    let k_coupled = assemble_spd_port_hamiltonian(
+        &prob_a.k_mat,
+        &prob_c.k_mat,
+        iface.b_a,
+        iface.b_c,
+        iface.gamma,
+    )?;
+    let mut node_pos = Vec::with_capacity(na + nc);
+    node_pos.extend_from_slice(&spec_a.node_pos);
+    node_pos.extend_from_slice(&spec_c.node_pos);
+    let mut free_mask = Vec::with_capacity(na + nc);
+    free_mask.extend_from_slice(&spec_a.free_mask);
+    free_mask.extend_from_slice(&spec_c.free_mask);
+
+    let op_coupled = DimensionlessOperatorSpec::from_csr(
+        &k_coupled,
+        node_pos,
+        free_mask.clone(),
+        prob_a.cochain_grade,
+        prob_a.axiom_mask | prob_c.axiom_mask,
+    )?;
+    let v_ds = DeflationBasis::compose_dirac_schur_spd(
+        &op_coupled,
+        SubsystemDeflation {
+            op: &spec_a,
+            basis: basis_a,
+        },
+        SubsystemDeflation {
+            op: &spec_c,
+            basis: basis_c,
+        },
+        iface.b_a,
+        iface.b_c,
+        iface.dirac_cfg,
+    )?;
+    let mut rhs_coupled = Vec::with_capacity(na + nc);
+    rhs_coupled.extend_from_slice(rhs_a);
+    rhs_coupled.extend_from_slice(rhs_c);
+    let mut x_coupled = vec![0.0f64; na + nc];
+    let bnn = BnnDeflatedOperator::new(&op_coupled, &v_ds, None, true);
+    let (pcg_iters, rel_res, ritz_cert) = solve_csr_pcg_certified(
+        &k_coupled,
+        &rhs_coupled,
+        &mut x_coupled,
+        Some(&bnn),
+        Some(&free_mask),
+        iface.tol,
+        iface.max_iters,
+    )?;
+    let x_c = x_coupled.split_off(na);
+    Ok((
+        x_coupled,
+        x_c,
+        CoupledDiracSchurReport {
+            pcg_iters,
+            rel_res,
+            basis_rank: v_ds.rank,
+            ritz_cert,
+        },
+    ))
 }
 
-/// Matrix-Free Semismooth Newton / Augmented Lagrangian solver for unilateral contact
-/// $\min_u \frac{1}{2} u^\top K u - f^\top u$ subject to $C u \ge g$.
-///
-/// Never assembles dense $C K^{-1} C^\top$ (Delassus matrix); solves sparse active-set Newton
-/// steps $(K + \rho C_{\mathcal{A}}^\top C_{\mathcal{A}}) \Delta u = r$ matrix-free via
-/// preconditioned CG, projects $u_{\text{safe}}$ onto $C u_{\text{safe}} \ge g$ without
-/// collapsing on `gap[i] == 0`, and certifies accuracy with the rigorous Prager–Synge
-/// complementary-energy dual bound $D(\lambda) \le J(u^*) \le J(u_{\text{safe}})$.
-pub struct MatrixFreeContactAlSsn;
-
-use super::atoms::{gershgorin_spd_floor, project_feasible_contact};
-
-impl MatrixFreeContactAlSsn {
-    /// Solve unilateral contact defined by an [`AtomPortLaw`] of kind
-    /// [`AtomPortLawKind::UnilateralCone`].
-    pub fn solve_port_law(
-        k_mat: &CsrMatrix,
-        f_rhs: &[f64],
-        port_law: &AtomPortLaw,
-        precond: Option<&dyn SpdOperator>,
-        cfg: ContactAlSsnConfig,
-    ) -> SimSolveResult<ContactAlSsnSolution> {
-        match &port_law.kind {
-            AtomPortLawKind::UnilateralCone { c_mat, gap } => {
-                Self::solve(k_mat, f_rhs, c_mat, gap, precond, cfg)
-            }
-            _ => Err(SimSolveError::InvalidInput(
-                "MatrixFreeContactAlSsn::solve_port_law requires AtomPortLawKind::UnilateralCone"
-                    .to_owned(),
-            )),
-        }
+/// Solve a 2-way skew-Dirac Port-Hamiltonian coupled system
+/// $\begin{pmatrix} A & B^\top \\ -B & C \end{pmatrix}\begin{pmatrix} x_A \\ x_C \end{pmatrix}
+///   = \begin{pmatrix} f_A \\ f_C \end{pmatrix}$
+/// wired through an [`AtomDiracPort`] using zero-shot Dirac-Schur right-deflated GMRES from
+/// standalone subsystem bases (`basis_a`, `basis_c`) without coupled retraining.
+pub fn solve_coupled_dirac_port_skew(
+    prob_a: &GenericLinearProblem,
+    basis_a: &DeflationBasis,
+    prob_c: &GenericLinearProblem,
+    basis_c: &DeflationBasis,
+    dirac_port: &AtomDiracPort,
+    rhs: (&[f64], &[f64]),
+    cfg: SkewDiracSolveConfig,
+) -> SimSolveResult<(Vec<f64>, Vec<f64>, SkewDiracGmresResult)> {
+    let (rhs_a, rhs_c) = rhs;
+    let na = prob_a.k_mat.n_rows;
+    let nc = prob_c.k_mat.n_rows;
+    if rhs_a.len() != na || rhs_c.len() != nc {
+        return Err(SimSolveError::InvalidInput(
+            "solve_coupled_dirac_port_skew RHS length mismatch".to_owned(),
+        ));
     }
-
-    pub fn solve(
-        k_mat: &CsrMatrix,
-        f_rhs: &[f64],
-        c_mat: &CsrMatrix,
-        gap: &[f64],
-        precond: Option<&dyn SpdOperator>,
-        cfg: ContactAlSsnConfig,
-    ) -> SimSolveResult<ContactAlSsnSolution> {
-        Self::solve_with_floor(k_mat, f_rhs, c_mat, gap, precond, None, cfg)
-    }
-
-    /// Solve unilateral contact with an optional explicit SPD lower-bound diagonal `spd_floor_diag`
-    /// satisfying $\operatorname{diag}(\text{floor}) \preceq K$ (e.g. mass diagonal $M/\Delta t^2$).
-    /// When `None`, automatically derives the exact Gershgorin diagonal floor $K_{ii} - \sum_{j \ne i}|K_{ij}|$.
-    pub fn solve_with_floor(
-        k_mat: &CsrMatrix,
-        f_rhs: &[f64],
-        c_mat: &CsrMatrix,
-        gap: &[f64],
-        precond: Option<&dyn SpdOperator>,
-        spd_floor_diag: Option<&[f64]>,
-        cfg: ContactAlSsnConfig,
-    ) -> SimSolveResult<ContactAlSsnSolution> {
-        let n = k_mat.n_rows;
-        let m = c_mat.n_rows;
-        if k_mat.n_cols != n || f_rhs.len() != n || c_mat.n_cols != n || gap.len() != m {
-            return Err(SimSolveError::InvalidInput(
-                "MatrixFreeContactAlSsn dimension mismatch".to_owned(),
-            ));
-        }
-        if !f_rhs.iter().all(|v| v.is_finite()) || !gap.iter().all(|v| v.is_finite()) {
-            return Err(SimSolveError::InvalidInput(
-                "MatrixFreeContactAlSsn f_rhs and gap must be finite".to_owned(),
-            ));
-        }
-        let diag_k = k_mat.diagonal();
-        let (floor_diag, floor_rigorous) = match spd_floor_diag {
-            Some(fl) => {
-                if fl.len() != n || !fl.iter().all(|&v| v.is_finite() && v > 0.0) {
-                    return Err(SimSolveError::InvalidInput(
-                        "MatrixFreeContactAlSsn spd_floor_diag must have length n with positive finite entries"
-                            .to_owned(),
-                    ));
-                }
-                (fl.to_vec(), true)
-            }
-            None => gershgorin_spd_floor(k_mat, &diag_k),
-        };
-        let mean_k = (diag_k.iter().sum::<f64>() / n.max(1) as f64).max(1.0);
-        let mut rho = cfg.initial_rho.max(1e-3) * mean_k;
-
-        // Free unconstrained solve for warm-start and reference energy scale |f^T u_free|.
-        let mut u = vec![0.0; n];
-        let (free_iters, _) = solve_csr_pcg(
-            k_mat,
-            f_rhs,
-            &mut u,
-            precond,
-            None,
-            cfg.pcg_tol,
-            cfg.pcg_max_iters,
-        )?;
-        let free_energy_scale = f_rhs
-            .iter()
-            .zip(&u)
-            .map(|(&fi, &ui)| fi * ui)
-            .sum::<f64>()
-            .abs()
-            .max(1e-12);
-        let mut total_pcg_iters = free_iters;
-
-        let mut lam = vec![0.0f64; m];
-        let mut cu = vec![0.0f64; m];
-        let mut ku = vec![0.0f64; n];
-        let mut ct_v = vec![0.0f64; n];
-        let mut diag_c_row_sq = vec![0.0f64; n];
-        let mut scaled_r = vec![0.0f64; n];
-        let mut pre_z = vec![0.0f64; n];
-        let mut outer_iters = 0usize;
-        let mut last_gap_rel = 1.0f64;
-
-        for outer in 1..=cfg.max_outer_iters {
-            outer_iters = outer;
-            c_mat
-                .apply(&u, &mut cu)
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            let mut active = vec![false; m];
-            let mut trial_lam = vec![0.0f64; m];
-            let mut any_active = false;
-            for i in 0..m {
-                let val = lam[i] + rho * (gap[i] - cu[i]);
-                if val > 0.0 {
-                    active[i] = true;
-                    trial_lam[i] = val;
-                    any_active = true;
-                }
-            }
-
-            // Compute residual r = f - K u + C^T trial_lam
-            k_mat
-                .apply(&u, &mut ku)
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            c_mat
-                .apply_transpose(&trial_lam, &mut ct_v)
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            let mut res = vec![0.0f64; n];
-            let mut res_sq = 0.0;
-            for i in 0..n {
-                res[i] = f_rhs[i] - ku[i] + ct_v[i];
-                res_sq += res[i] * res[i];
-            }
-
-            // Matrix-free PCG on (K + rho C_A^T C_A) du = res, combining supplied SPD `precond`
-            // via congruence scaling S M_K^{-1} S + D_C / (D_K + D_C)^2 (strictly SPD).
-            if res_sq.sqrt() > 1e-12 * f_rhs.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0) {
-                diag_c_row_sq.fill(0.0);
-                if any_active {
-                    for (r, &is_act) in active.iter().enumerate() {
-                        if !is_act {
-                            continue;
-                        }
-                        for idx in c_mat.row_ptr[r]..c_mat.row_ptr[r + 1] {
-                            let c = c_mat.col_idx[idx];
-                            let v = c_mat.vals[idx];
-                            diag_c_row_sq[c] += rho * v * v;
-                        }
-                    }
-                }
-                let inv_diag: Vec<f64> = (0..n)
-                    .map(|i| 1.0 / (diag_k[i] + diag_c_row_sq[i]).max(1e-18))
-                    .collect();
-                let s_cong: Vec<f64> = (0..n)
-                    .map(|i| {
-                        let dk = diag_k[i].max(1e-18);
-                        (dk / (dk + diag_c_row_sq[i])).sqrt()
-                    })
-                    .collect();
-                let d_active_corr: Vec<f64> = (0..n)
-                    .map(|i| {
-                        let tot = (diag_k[i].max(1e-18) + diag_c_row_sq[i]).max(1e-18);
-                        diag_c_row_sq[i] / (tot * tot)
-                    })
-                    .collect();
-
-                let mut apply_inner_precond = |r_in: &[f64], z_out: &mut [f64]| {
-                    if let Some(op) = precond {
-                        for i in 0..n {
-                            scaled_r[i] = s_cong[i] * r_in[i];
-                        }
-                        if apply_spd_guarded(op, &scaled_r, &mut pre_z, None) {
-                            let mut rz = 0.0;
-                            let mut r2 = 0.0;
-                            for i in 0..n {
-                                let zi = s_cong[i] * pre_z[i] + d_active_corr[i] * r_in[i];
-                                z_out[i] = zi;
-                                rz += r_in[i] * zi;
-                                r2 += r_in[i] * r_in[i];
-                            }
-                            if rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30) {
-                                return;
-                            }
-                        }
-                    }
-                    for i in 0..n {
-                        z_out[i] = r_in[i] * inv_diag[i];
-                    }
-                };
-
-                let mut du = vec![0.0; n];
-                let mut r_cg = res;
-                let mut z_cg = vec![0.0; n];
-                apply_inner_precond(&r_cg, &mut z_cg);
-                let mut p_cg = z_cg.clone();
-                let mut rz: f64 = r_cg.iter().zip(&z_cg).map(|(a, b)| a * b).sum();
-                let b_norm = r_cg.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
-                let mut ap = vec![0.0; n];
-                let mut cp = vec![0.0; m];
-                let mut ctcp = vec![0.0; n];
-
-                for _ in 0..cfg.pcg_max_iters {
-                    total_pcg_iters += 1;
-                    k_mat
-                        .apply(&p_cg, &mut ap)
-                        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                    if any_active {
-                        c_mat
-                            .apply(&p_cg, &mut cp)
-                            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                        for (cpi, &is_act) in cp.iter_mut().zip(&active) {
-                            *cpi = if is_act { rho * *cpi } else { 0.0 };
-                        }
-                        c_mat
-                            .apply_transpose(&cp, &mut ctcp)
-                            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                        for (api, &v) in ap.iter_mut().zip(&ctcp) {
-                            *api += v;
-                        }
-                    }
-                    let pap: f64 = p_cg.iter().zip(&ap).map(|(a, b)| a * b).sum();
-                    if !(pap > 1e-30 && pap.is_finite()) {
-                        break;
-                    }
-                    let alpha = rz / pap;
-                    let mut r2 = 0.0;
-                    for i in 0..n {
-                        du[i] += alpha * p_cg[i];
-                        r_cg[i] -= alpha * ap[i];
-                        r2 += r_cg[i] * r_cg[i];
-                    }
-                    if r2.sqrt() <= cfg.pcg_tol * b_norm {
-                        break;
-                    }
-                    apply_inner_precond(&r_cg, &mut z_cg);
-                    let rz_new: f64 = r_cg.iter().zip(&z_cg).map(|(a, b)| a * b).sum();
-                    if !(rz_new > 0.0 && rz_new.is_finite()) {
-                        break;
-                    }
-                    let beta = rz_new / rz;
-                    for i in 0..n {
-                        p_cg[i] = z_cg[i] + beta * p_cg[i];
-                    }
-                    rz = rz_new;
-                }
-                for i in 0..n {
-                    u[i] += du[i];
-                }
-            }
-
-            // Dual update & feasibility check
-            c_mat
-                .apply(&u, &mut cu)
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            let mut max_viol = 0.0f64;
-            for i in 0..m {
-                let viol = (gap[i] - cu[i]).max(0.0);
-                max_viol = max_viol.max(viol);
-                lam[i] = (lam[i] + rho * (gap[i] - cu[i])).max(0.0);
-            }
-
-            let u_safe = project_feasible_contact(c_mat, gap, &diag_k, &u)?;
-
-            // Truth-free Prager-Synge complementary-energy dual lower bound:
-            //   Primal: J(u_safe) = 0.5 u_s^T K u_s - f^T u_s
-            //   Dual:   b = f + C^T lam, r_d = K u - b,
-            //           D(lam) = -(b^T u - 0.5 u^T K u) + g^T lam - 0.5 r_d^T K^{-1} r_d
-            //                 >= -(b^T u - 0.5 u^T K u) + g^T lam - 0.5 r_d^T F^{-1} r_d
-            //   where F = diag(floor_diag) <= K guarantees strict weak duality D_lb <= J(u*) <= J(u_safe).
-            let mut ku_s = vec![0.0; n];
-            k_mat
-                .apply(&u_safe, &mut ku_s)
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            let j_primal: f64 = 0.5 * u_safe.iter().zip(&ku_s).map(|(a, b)| a * b).sum::<f64>()
-                - f_rhs.iter().zip(&u_safe).map(|(a, b)| a * b).sum::<f64>();
-
-            k_mat
-                .apply(&u, &mut ku)
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            c_mat
-                .apply_transpose(&lam, &mut ct_v)
-                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-            let mut u_ku = 0.0f64;
-            let mut b_u = 0.0f64;
-            let mut dual_res_e = 0.0f64;
-            let mut rd_norm_sq = 0.0f64;
-            for i in 0..n {
-                let b_i = f_rhs[i] + ct_v[i];
-                let r_d = ku[i] - b_i;
-                u_ku += u[i] * ku[i];
-                b_u += b_i * u[i];
-                rd_norm_sq += r_d * r_d;
-                dual_res_e += (r_d * r_d) / floor_diag[i].max(1e-18);
-            }
-            let g_lam: f64 = gap.iter().zip(&lam).map(|(a, b)| a * b).sum();
-            let j_dual = -(b_u - 0.5 * u_ku) + g_lam - 0.5 * dual_res_e;
-            let gap_rel = (2.0 * (j_primal - j_dual).max(0.0) / free_energy_scale).sqrt();
-            last_gap_rel = gap_rel;
-
-            let dual_cert_ok =
-                floor_rigorous || rd_norm_sq.sqrt() <= 1e-9 * free_energy_scale.sqrt();
-            if max_viol <= 1e-7 && gap_rel <= cfg.dual_gap_tol && dual_cert_ok {
-                c_mat
-                    .apply(&u_safe, &mut cu)
-                    .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-                let safe_pen = cu
-                    .iter()
-                    .zip(gap)
-                    .map(|(&cui, &gi)| (gi - cui).max(0.0))
-                    .fold(0.0, f64::max);
-                return Ok(ContactAlSsnSolution {
-                    u_safe,
-                    lambda: lam,
-                    max_penetration: safe_pen,
-                    dual_gap_rel: gap_rel,
-                    outer_iters,
-                    total_pcg_iters,
-                    certified: true,
-                });
-            }
-            if max_viol > 1e-6 {
-                rho = (rho * cfg.rho_growth).min(cfg.max_rho * mean_k);
-            }
-        }
-
-        let u_safe = project_feasible_contact(c_mat, gap, &diag_k, &u)?;
-        c_mat
-            .apply(&u_safe, &mut cu)
-            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-        let safe_pen = cu
-            .iter()
-            .zip(gap)
-            .map(|(&cui, &gi)| (gi - cui).max(0.0))
-            .fold(0.0, f64::max);
-        Ok(ContactAlSsnSolution {
-            u_safe,
-            lambda: lam,
-            max_penetration: safe_pen,
-            dual_gap_rel: last_gap_rel,
-            outer_iters,
-            total_pcg_iters,
-            certified: false,
-        })
-    }
+    let spec_a = prob_a.to_dimensionless_spec()?;
+    let spec_c = prob_c.to_dimensionless_spec()?;
+    let solver = dirac_port.build_skew_dirac_solver(
+        &prob_a.k_mat,
+        SubsystemDeflation {
+            op: &spec_a,
+            basis: basis_a,
+        },
+        &prob_c.k_mat,
+        SubsystemDeflation {
+            op: &spec_c,
+            basis: basis_c,
+        },
+        cfg.dirac,
+    )?;
+    let mut x_a = vec![0.0f64; na];
+    let mut x_c = vec![0.0f64; nc];
+    let res = solver.solve(rhs_a, rhs_c, &mut x_a, &mut x_c, cfg.tol, cfg.max_iters)?;
+    Ok((x_a, x_c, res))
 }
 
 /// Coupled 3-way Semiconductor Chip Exterior-GENERIC (`P + D + E`) simulation result:
@@ -569,6 +329,225 @@ pub struct ChipMultiphysicsReport {
     pub temperature_k: Vec<f64>,
     pub joule_nodal_w: Vec<f64>,
     pub warpage_u: Vec<f64>,
+}
+
+/// Zero-shot Dirac-Schur coupled chip report bundling:
+/// 1. Dual-die SPD Port-Hamiltonian thermal interface coupling (`spd_report`), and
+/// 2. Monolithic 2-way Skew-Dirac thermo-mechanical (`E <-> D`) coupling (`skew_report`).
+#[derive(Clone, Debug)]
+pub struct ChipDiracCoupledReport {
+    pub spd_report: CoupledDiracSchurReport,
+    pub skew_report: SkewDiracGmresResult,
+    pub die_a_temp_delta: Vec<f64>,
+    pub die_c_temp_delta: Vec<f64>,
+    pub thermo_mech_u: Vec<f64>,
+    pub thermo_mech_dt: Vec<f64>,
+}
+
+/// Run zero-shot Dirac-Schur coupled chip multiphysics solves using standalone subsystem bases
+/// (`D` upper die / `D` lower interposer for SPD interface coupling, and standalone `E` / `D`
+/// bases for 2-way Skew-Dirac thermo-mechanical coupling) with zero coupled retraining.
+pub fn run_coupled_chip_dirac_schur(
+    nx: usize,
+    ny: usize,
+    interface_gamma: f64,
+    accel: &dyn PhysicsAccelerator,
+    dirac_cfg: DiracSchurConfig,
+) -> SimSolveResult<ChipDiracCoupledReport> {
+    let (hx, hy, hz) = (1.0e-3, 1.0e-3, 5.0e-4);
+    let complex = CellComplex::from_grid_2d(nx, ny, hx, hy)
+        .map_err(|e| SimSolveError::InvalidInput(e.to_string()))?;
+    let (n0, n1) = (complex.n0, complex.n1);
+    let is_copper = |idx: usize| -> bool {
+        let (i, j) = (idx % nx, idx / nx);
+        let band = j == ny / 3 || j == (2 * ny) / 3;
+        let bridge = (i == nx - 2 || i == 1) && j >= ny / 3 && j <= (2 * ny) / 3;
+        band || bridge
+    };
+    let pos_f32: Vec<[f32; 3]> = complex
+        .node_pos
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect();
+
+    // Subsystem A (high-contrast copper-trace upper die) & Subsystem C (silicon interposer).
+    let mut k_a_edge = vec![1.0; n1];
+    let mut k_c_edge = vec![1.0; n1];
+    for (e, &[u, v]) in complex.edge_nodes.iter().enumerate() {
+        let cu = is_copper(u as usize) && is_copper(v as usize);
+        k_a_edge[e] = if cu { 1.0e3 } else { 1.0 };
+        k_c_edge[e] = if (u as usize % nx) >= nx / 2 {
+            1.0e2
+        } else {
+            1.0
+        };
+    }
+    let hs_unit = HodgeStar::unit(&complex);
+    let hs_a = hs_unit
+        .with_scaled_star1(&k_a_edge)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    let hs_c = hs_unit
+        .with_scaled_star1(&k_c_edge)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    let k_a = complex
+        .assemble_laplacian_0(&hs_a.star1, Some(&vec![0.1; n0]))
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    let k_c = complex
+        .assemble_laplacian_0(&hs_c.star1, Some(&vec![0.1; n0]))
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+
+    let prob_a = GenericLinearProblem {
+        k_mat: k_a,
+        free_mask: vec![true; n0],
+        node_pos: pos_f32.clone(),
+        cochain_grade: 0,
+        axiom_mask: AxiomMask::DIFFUSION,
+    };
+    let prob_c = GenericLinearProblem {
+        k_mat: k_c,
+        free_mask: vec![true; n0],
+        node_pos: pos_f32.clone(),
+        cochain_grade: 0,
+        axiom_mask: AxiomMask::DIFFUSION,
+    };
+
+    // Standalone subsystem bases V_A, V_C built independently (zero coupled retraining).
+    let spec_a = prob_a.to_dimensionless_spec()?;
+    let spec_c = prob_c.to_dimensionless_spec()?;
+    let mut cache_a = AmortizedDeflationCache::default();
+    let mut cache_c = AmortizedDeflationCache::default();
+    let v_null_scalar = vec![vec![1.0; n0]];
+    let basis_a = cache_a
+        .get_or_build(&spec_a, accel, &v_null_scalar)
+        .cloned()
+        .ok_or_else(|| SimSolveError::Backend("failed to build standalone basis_a".to_owned()))?;
+    let basis_c = cache_c
+        .get_or_build(&spec_c, accel, &v_null_scalar)
+        .cloned()
+        .ok_or_else(|| SimSolveError::Backend("failed to build standalone basis_c".to_owned()))?;
+
+    // Bonding interface along central copper-trace bridge nodes.
+    let mut b_trip = Vec::new();
+    let mut n_if = 0usize;
+    for j in (ny / 4)..=((3 * ny) / 4) {
+        let idx = j * nx + (nx / 2);
+        b_trip.push((n_if, idx, 1.0));
+        n_if += 1;
+    }
+    let b_if = CsrMatrix::from_triplets(n_if, n0, &b_trip)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    let rhs_a: Vec<f64> = (0..n0)
+        .map(|i| if is_copper(i) { 2.0 } else { 0.1 })
+        .collect();
+    let rhs_c = vec![-0.2; n0];
+    let (die_a_temp_delta, die_c_temp_delta, spd_report) = solve_coupled_dirac_schur_spd(
+        &prob_a,
+        &basis_a,
+        &prob_c,
+        &basis_c,
+        (&rhs_a, &rhs_c),
+        &CoupledSpdInterface {
+            b_a: &b_if,
+            b_c: &b_if,
+            gamma: interface_gamma,
+            dirac_cfg,
+            tol: 1e-10,
+            max_iters: 500,
+        },
+    )?;
+
+    // 2-way Skew-Dirac thermo-mechanical coupling between elasticity (E) and thermal (D).
+    let mut mech_free = vec![true; 2 * n0];
+    for j in 0..ny {
+        for i in 0..nx {
+            if i == 0 || j == 0 {
+                let id = j * nx + i;
+                mech_free[2 * id] = false;
+                mech_free[2 * id + 1] = false;
+            }
+        }
+    }
+    let unit_dt = vec![1.0; n0];
+    let (k_mech_raw, f_th_raw) = super::atoms::assemble_plane_stress_cst_2d(
+        (nx, ny),
+        (hx, hy, hz),
+        &is_copper,
+        &unit_dt,
+        &mech_free,
+    )?;
+    // Normalize elasticity stiffness scale to O(1) for coupled dimensionless thermo-elastic port.
+    let mech_scale = (k_mech_raw.diagonal().iter().sum::<f64>() / (2 * n0).max(1) as f64).max(1.0);
+    let mut k_mech = k_mech_raw;
+    for v in &mut k_mech.vals {
+        *v /= mech_scale;
+    }
+    let f_mech: Vec<f64> = f_th_raw.iter().map(|&f| f / mech_scale).collect();
+    let pos_2d: Vec<[f32; 3]> = pos_f32.iter().flat_map(|&p| [p, p]).collect();
+    let mech_prob = GenericLinearProblem {
+        k_mat: k_mech,
+        free_mask: mech_free.clone(),
+        node_pos: pos_2d,
+        cochain_grade: 0,
+        axiom_mask: AxiomMask::ELASTICITY,
+    };
+    let spec_e = mech_prob.to_dimensionless_spec()?;
+    let mut cache_e = AmortizedDeflationCache::default();
+    let v_null_e = vec![
+        (0..2 * n0)
+            .map(|d| if d % 2 == 0 { 1.0 } else { 0.0 })
+            .collect(),
+        (0..2 * n0)
+            .map(|d| if d % 2 == 1 { 1.0 } else { 0.0 })
+            .collect(),
+    ];
+    let basis_e = cache_e
+        .get_or_build(&spec_e, accel, &v_null_e)
+        .cloned()
+        .ok_or_else(|| SimSolveError::Backend("failed to build standalone basis_e".to_owned()))?;
+
+    // Sparse Duhamel-Neumann thermo-elastic coupling B (n0 x 2*n0) over interior nodes.
+    let mut te_trip = Vec::new();
+    for j in 1..(ny - 1) {
+        for i in 1..(nx - 1) {
+            let id = j * nx + i;
+            if mech_free[2 * id] {
+                te_trip.push((id, 2 * id, 0.5));
+            }
+            if mech_free[2 * id + 1] {
+                te_trip.push((id, 2 * id + 1, 0.5));
+            }
+        }
+    }
+    let te_port = AtomDiracPort {
+        name: "chip_thermo_elastic_dirac".to_owned(),
+        subsystem_a: 0,
+        subsystem_b: 1,
+        coupling_b: CsrMatrix::from_triplets(n0, 2 * n0, &te_trip)
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?,
+    };
+    let (thermo_mech_u, thermo_mech_dt, skew_report) = solve_coupled_dirac_port_skew(
+        &mech_prob,
+        &basis_e,
+        &prob_a,
+        &basis_a,
+        &te_port,
+        (&f_mech, &rhs_a),
+        SkewDiracSolveConfig {
+            dirac: dirac_cfg,
+            tol: 1e-9,
+            max_iters: 250,
+            restart: 60,
+        },
+    )?;
+
+    Ok(ChipDiracCoupledReport {
+        spd_report,
+        skew_report,
+        die_a_temp_delta,
+        die_c_temp_delta,
+        thermo_mech_u,
+        thermo_mech_dt,
+    })
 }
 
 /// Run a complete 3-way coupled `P + D + E` silicon-die + copper-trace chip simulation over one
@@ -868,6 +847,180 @@ mod tests {
     }
 
     #[test]
+    fn coupled_chip_dirac_schur_zero_shot_solves_spd_and_skew_thermo_mechanical_paths() {
+        let rep = run_coupled_chip_dirac_schur(
+            10,
+            10,
+            1.0e3,
+            &ZeroModelAccelerator,
+            DiracSchurConfig::default(),
+        )
+        .expect("coupled chip dirac-schur");
+        assert!(
+            rep.spd_report.rel_res < 1e-8,
+            "SPD coupled rel_res={}",
+            rep.spd_report.rel_res
+        );
+        assert!(
+            rep.spd_report.ritz_cert.cond_est.is_finite()
+                && rep.spd_report.ritz_cert.cond_est >= 1.0,
+            "invalid SPD ritz_cert={:?}",
+            rep.spd_report.ritz_cert
+        );
+        assert!(
+            rep.skew_report.converged && rep.skew_report.rel_res < 1e-8,
+            "Skew-Dirac thermo-mechanical failed: {:?}",
+            rep.skew_report
+        );
+        assert!(
+            rep.skew_report.galerkin_min_pivot > 0.0,
+            "Galerkin E must be nonsingular: {:?}",
+            rep.skew_report
+        );
+        assert_eq!(rep.die_a_temp_delta.len(), 100);
+        assert_eq!(rep.die_c_temp_delta.len(), 100);
+        assert_eq!(rep.thermo_mech_u.len(), 200);
+        assert_eq!(rep.thermo_mech_dt.len(), 100);
+    }
+
+    #[test]
+    fn solve_coupled_dirac_schur_spd_beats_naive_direct_sum_without_retraining() {
+        let (nx, ny) = (10, 10);
+        let complex = CellComplex::from_grid_2d(nx, ny, 1.0, 1.0).expect("grid");
+        let n = complex.n0;
+        let pos: Vec<[f32; 3]> = complex
+            .node_pos
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let mut w_a = vec![1.0; complex.n1];
+        let mut w_c = vec![1.0; complex.n1];
+        for (e, &[u, v]) in complex.edge_nodes.iter().enumerate() {
+            if (u as usize / nx) == ny / 2 && (v as usize / nx) == ny / 2 {
+                w_a[e] = 1.0e4;
+            }
+            if (u as usize % nx) == nx / 2 && (v as usize % nx) == nx / 2 {
+                w_c[e] = 1.0e4;
+            }
+        }
+        let hs_a = HodgeStar::unit(&complex).with_scaled_star1(&w_a).unwrap();
+        let hs_c = HodgeStar::unit(&complex).with_scaled_star1(&w_c).unwrap();
+        let k_a = complex
+            .assemble_laplacian_0(&hs_a.star1, Some(&vec![0.1; n]))
+            .unwrap();
+        let k_c = complex
+            .assemble_laplacian_0(&hs_c.star1, Some(&vec![0.1; n]))
+            .unwrap();
+
+        let prob_a = GenericLinearProblem {
+            k_mat: k_a.clone(),
+            free_mask: vec![true; n],
+            node_pos: pos.clone(),
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+        let prob_c = GenericLinearProblem {
+            k_mat: k_c.clone(),
+            free_mask: vec![true; n],
+            node_pos: pos,
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+
+        // Standalone smooth bases built purely on A and C (zero coupled training).
+        let spec_a = prob_a.to_dimensionless_spec().unwrap();
+        let spec_c = prob_c.to_dimensionless_spec().unwrap();
+        let mut raw_a = Vec::new();
+        let mut raw_c = Vec::new();
+        for k in 1..=3 {
+            raw_a.push(
+                (0..n)
+                    .map(|i| (std::f64::consts::PI * k as f64 * (i % nx) as f64 / nx as f64).cos())
+                    .collect(),
+            );
+            raw_c.push(
+                (0..n)
+                    .map(|i| (std::f64::consts::PI * k as f64 * (i / nx) as f64 / ny as f64).cos())
+                    .collect(),
+            );
+        }
+        let v_null = vec![vec![1.0; n]];
+        let basis_a =
+            DeflationBasis::from_raw_columns(&spec_a, &raw_a, &v_null, 3, 2.0 / 3.0).unwrap();
+        let basis_c =
+            DeflationBasis::from_raw_columns(&spec_c, &raw_c, &v_null, 3, 2.0 / 3.0).unwrap();
+
+        // Strong interface coupling across 6 interface nodes.
+        let b_trip: Vec<(usize, usize, f64)> =
+            (0..6).map(|r| (r, (r + 2) * nx + nx / 2, 1.0)).collect();
+        let b_if = CsrMatrix::from_triplets(6, n, &b_trip).unwrap();
+        let gamma = 1.0e4;
+        let rhs_a: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 11) as f64 - 5.0).collect();
+        let rhs_c: Vec<f64> = (0..n).map(|i| ((i * 5 + 1) % 9) as f64 - 4.0).collect();
+
+        let (x_a, x_c, rep_ds) = solve_coupled_dirac_schur_spd(
+            &prob_a,
+            &basis_a,
+            &prob_c,
+            &basis_c,
+            (&rhs_a, &rhs_c),
+            &CoupledSpdInterface {
+                b_a: &b_if,
+                b_c: &b_if,
+                gamma,
+                dirac_cfg: DiracSchurConfig {
+                    interface_rank: 6,
+                    smoother_sweeps: 4,
+                    oversample: 2,
+                    ortho_tol: 1e-10,
+                },
+                tol: 1e-10,
+                max_iters: 600,
+            },
+        )
+        .expect("dirac-schur coupled SPD");
+        assert!(rep_ds.rel_res < 1e-9, "rel_res={}", rep_ds.rel_res);
+
+        // Compare against naive direct sum (interface_rank = 0 => V_A (+) V_C).
+        let (_, _, rep_naive) = solve_coupled_dirac_schur_spd(
+            &prob_a,
+            &basis_a,
+            &prob_c,
+            &basis_c,
+            (&rhs_a, &rhs_c),
+            &CoupledSpdInterface {
+                b_a: &b_if,
+                b_c: &b_if,
+                gamma,
+                dirac_cfg: DiracSchurConfig {
+                    interface_rank: 0,
+                    smoother_sweeps: 0,
+                    oversample: 0,
+                    ortho_tol: 1e-10,
+                },
+                tol: 1e-10,
+                max_iters: 600,
+            },
+        )
+        .expect("naive direct sum");
+
+        assert!(
+            rep_ds.pcg_iters < rep_naive.pcg_iters,
+            "Dirac-Schur should reduce PCG iters over naive direct sum: ds={} vs naive={}",
+            rep_ds.pcg_iters,
+            rep_naive.pcg_iters
+        );
+        assert!(
+            rep_ds.ritz_cert.cond_est < rep_naive.ritz_cert.cond_est,
+            "Dirac-Schur should reduce Ritz cond_est: ds={} vs naive={}",
+            rep_ds.ritz_cert.cond_est,
+            rep_naive.ritz_cert.cond_est
+        );
+        assert_eq!(x_a.len(), n);
+        assert_eq!(x_c.len(), n);
+    }
+
+    #[test]
     fn matrix_free_contact_al_ssn_certifies_zero_penetration_and_sub_1_percent_dual_gap() {
         let n = 16;
         let c = CellComplex::from_grid_2d(4, 4, 1.0, 1.0).expect("grid");
@@ -896,6 +1049,7 @@ mod tests {
         assert!(sol.max_penetration <= 1e-12, "pen={}", sol.max_penetration);
         assert!(sol.dual_gap_rel < 0.01, "dual_gap={}", sol.dual_gap_rel);
         assert!(sol.u_safe.iter().all(|&u| u >= -0.15 - 1e-12));
+        assert!(sol.ritz_cert.is_some());
     }
 
     #[test]

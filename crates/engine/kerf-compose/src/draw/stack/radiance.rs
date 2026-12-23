@@ -44,6 +44,9 @@ impl Drawing {
             LightPart::IndirectSpecular,
             LightPart::Volume,
             LightPart::Subsurface,
+            LightPart::Albedo,
+            LightPart::Finish,
+            LightPart::Glow,
         ];
         let drawn = self.scene_radiance_images(at, scale.clamp(1.0 / 16.0, 1.0), &parts, 0);
         let mut drawn = drawn.into_iter().map(linear_frame);
@@ -55,6 +58,8 @@ impl Drawing {
             indirect_specular: rgb(),
             volume: rgb(),
             subsurface: rgb(),
+            albedo: rgb(),
+            pbr: material_seen(&rgb(), &rgb()),
         }
     }
 
@@ -73,8 +78,9 @@ impl Drawing {
     /// drawn (no flat clip, title, solid or adjustment, in depth or not), no effect beyond a
     /// mesh's surface, no camera effect and no caption.
     ///
-    /// One picture for each of `parts`, the light of that part: those of every part but the whole
-    /// add up to it. Light by way of other surfaces is gathered as [`Drawing::scene`] says of `paths`.
+    /// One picture for each of `parts`, the light of that part, or what the surfaces are: those of
+    /// every part that is light, but the whole, add up to it. Light by way of other surfaces is
+    /// gathered as [`Drawing::scene`] says of `paths`.
     pub(super) fn scene_radiance_images(
         &self,
         at: Time,
@@ -120,6 +126,21 @@ impl Drawing {
         };
         parts.iter().map(&mut draw).collect()
     }
+}
+
+/// [`crate::RadianceParts::pbr`] of the pictures of [`LightPart::Finish`] and [`LightPart::Glow`]:
+/// the mean over what a pixel sees of surfaces, however much of it that is and whatever smoke is
+/// before it.
+fn material_seen(finish: &[f32], glow: &[f32]) -> Vec<f32> {
+    let (finish, glow) = (finish.as_chunks::<3>().0, glow.as_chunks::<3>().0);
+    let seen = finish.iter().zip(glow);
+    seen.flat_map(|([rough, metallic, seen], [open, given, _])| {
+        [rough, metallic, open, given].map(|sum| match *seen > 0.0 {
+            true => sum / seen,
+            false => f32::NAN,
+        })
+    })
+    .collect()
 }
 
 /// `image` in the linear numbers it is drawn in.

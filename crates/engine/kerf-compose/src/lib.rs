@@ -299,8 +299,8 @@ pub struct LinearFrame {
 }
 
 /// A [`LinearFrame`] by how its light comes to the camera
-/// ([`Compositor::scene_radiance_parts`]): the four beside `direct` are linear light as its is, and
-/// they add up to the whole.
+/// ([`Compositor::scene_radiance_parts`]): the four after `direct` are linear light as its is, and
+/// the five add up to the whole. With them is what the surfaces are that sent it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RadianceParts {
     /// Straight from a light to a surface and from there to the camera, or given off by it.
@@ -313,6 +313,13 @@ pub struct RadianceParts {
     pub volume: Vec<f32>,
     /// Spread under the surface it comes out of.
     pub subsurface: Vec<f32>,
+    /// How much of the light that comes to the surfaces they send on every way, over black as the
+    /// light is: light over it is what came to them, at a silhouette and through smoke too.
+    pub albedo: Vec<f32>,
+    /// Four floats a pixel, the mean of the surfaces seen: how rough, how metallic, how much of
+    /// the light all around their own creases let through, and the luminance of the light they
+    /// give off. NaN where none is.
+    pub pbr: Vec<f32>,
 }
 
 /// How well [`Compositor::scene_radiance_reference`] draws.

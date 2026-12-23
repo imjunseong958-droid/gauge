@@ -2820,7 +2820,7 @@ fn draw_inner(
 
     let part_drawn = scene.indirect.part;
     let spread = match shade {
-        Shade::Lit(clip) => subsurface(plan, placement.at())
+        Shade::Lit(clip) if part_drawn.is_light() => subsurface(plan, placement.at())
             .map(|far| Spread::of(scene, clip, &mesh, (&points, &normals), far)),
         _ => None,
     };
@@ -2913,6 +2913,10 @@ fn draw_inner(
                     .then(|| baked.at(part, triangle as usize, shares, ahead, screen_tri))
                     .flatten();
                 if part.is_unlit(clip_mat) {
+                    let mat = part.resolved_material(clip_mat);
+                    if let Some(is) = part_drawn.of_surface(&mat, base_color, true) {
+                        return is;
+                    }
                     let color = if own { base_color } else { [0.0; 3] };
                     return with_baked(color, specular);
                 }
@@ -2979,6 +2983,9 @@ fn draw_inner(
                         let occ_r = tex.at_linear(uv, lod, wrap)[0];
                         mat.occlusion = 1.0 + strength.clamp(0.0, 1.0) * (occ_r - 1.0);
                     }
+                }
+                if let Some(is) = part_drawn.of_surface(&mat, base_color, false) {
+                    return is;
                 }
                 let mut lit = scene.shade_as(
                     (part_drawn, spread.is_none()),

@@ -2,7 +2,7 @@
 //! render model is to make of a frame a session is sent: the frame drawn again by the engine as
 //! well as it can ([`Compositor::scene_radiance_reference`]).
 
-use super::{radiance, Anchors, HoldoutOptions, PackOptions, Packets};
+use super::{floats, Anchors, HoldoutOptions, PackOptions, Packets};
 use kerf_compose::ReferenceQuality;
 use kerf_generate_api::kpb2::PacketTensor;
 use kerf_generate_api::posterior::PosteriorPolicy;
@@ -179,7 +179,7 @@ impl Packets {
         let drawn = self
             .compositor
             .scene_radiance_reference(at, self.options.scale, quality);
-        radiance("target_rgb", &drawn.rgb, self.size())
+        floats("target_rgb", &drawn.rgb, self.size())
     }
 }
 

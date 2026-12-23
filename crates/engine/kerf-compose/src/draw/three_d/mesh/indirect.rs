@@ -23,7 +23,8 @@ const EVERY: usize = 2;
 /// How often light is followed from surface to surface before the rest is solved for at once.
 const FOLLOWED: u8 = 2;
 
-/// A part of the light of a picture. They add up to it.
+/// A part of the light of a picture. They add up to it, but for the last three, which are no light:
+/// they say what its surfaces are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::draw) enum LightPart {
     #[default]
@@ -36,12 +37,45 @@ pub(in crate::draw) enum LightPart {
     Volume,
     /// Spread under the surface it comes out of.
     Subsurface,
+    /// How much of the light that comes to a surface it sends on every way.
+    Albedo,
+    /// How rough and how metallic it is, and 1.
+    Finish,
+    /// How much of the light all around its own creases let through, the luminance of what it
+    /// gives off, and 0.
+    Glow,
 }
 
 impl LightPart {
     /// Whether light of the part `of` is in it.
     pub fn has(self, of: Self) -> bool {
         self == Self::All || self == of
+    }
+
+    /// Whether it is light, and not what a surface is.
+    pub fn is_light(self) -> bool {
+        !matches!(self, Self::Albedo | Self::Finish | Self::Glow)
+    }
+
+    /// What a surface of `mat` and `color` is, where this is not light; `unlit` where what it is
+    /// drawn as is all its own.
+    pub fn of_surface(self, mat: &PartMaterial, color: [f32; 3], unlit: bool) -> Option<[f32; 3]> {
+        let metallic = mat.metallic.clamp(0.0, 1.0);
+        match self {
+            // As a bounce has it: what is unlit sends on nothing that comes to it.
+            Self::Albedo if unlit => Some([0.0; 3]),
+            Self::Albedo => Some(color.map(|c| c * (1.0 - metallic))),
+            Self::Finish => Some([mat.roughness.clamp(0.045, 1.0), metallic, 1.0]),
+            Self::Glow => {
+                let given = |c: usize| match unlit {
+                    true => color[c],
+                    false => color[c] * mat.clip_emissive.max(0.0) + mat.emissive_rgb[c].max(0.0),
+                };
+                let luminance = 0.2126 * given(0) + 0.7152 * given(1) + 0.0722 * given(2);
+                Some([mat.occlusion.clamp(0.0, 1.0), luminance, 0.0])
+            }
+            _ => None,
+        }
     }
 
     /// 1 where light of the part `of` is in it, else 0.

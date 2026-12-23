@@ -245,7 +245,7 @@ fn a_document_with_bounced_light_is_packed_in_the_parts_of_its_light() {
     let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
     let whole = compositor_of(&project).scene_radiance(Rate::FPS_24.time_of(2), 1.0);
     let parts: Vec<Vec<u16>> = std::iter::once("direct_radiance")
-        .chain(BESIDE)
+        .chain(BESIDE[..4].iter().copied())
         .map(|name| halves(slice(&file, name, 2)))
         .collect();
     for (at, light) in whole.rgb.iter().enumerate() {
@@ -256,6 +256,19 @@ fn a_document_with_bounced_light_is_packed_in_the_parts_of_its_light() {
         );
     }
     assert!(parts[1].iter().any(|light| f32_from_f16(*light) > 0.01));
+    // What the surfaces are, as the engine has it.
+    let shown = compositor_of(&project).scene_radiance_parts(Rate::FPS_24.time_of(2), 1.0);
+    for (name, values) in ["albedo", "pbr"]
+        .into_iter()
+        .zip([&shown.albedo, &shown.pbr])
+    {
+        let held = halves(slice(&file, name, 2));
+        assert_eq!(held.len(), values.len());
+        for (half, value) in held.iter().zip(values) {
+            assert!(*half == f16_from_f32(*value) || (is_nan_half(*half) && value.is_nan()));
+        }
+        assert!(values.iter().any(|value| *value > 0.1), "{name}");
+    }
 
     // A held-out file shows no part of a target frame's own light.
     let held = HoldoutOptions::default();

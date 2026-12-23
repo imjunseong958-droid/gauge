@@ -20,6 +20,12 @@
 //! of the surface (its places, normal and motion) is NaN; a place at rest a mesh has none of is
 //! NaN too. `entity_id` is 0 there.
 //!
+//! Where a document asks for light by way of other surfaces, its light is sent in parts, and with
+//! them what the surfaces are that sent it ([`kerf_compose::RadianceParts`]): `albedo` over black
+//! as the light is, so that `indirect_diffuse` over it (and `sss_radiance`, of a surface lit
+//! from inside) is the light that came to them, and `pbr`, the mean of the surfaces a pixel sees,
+//! NaN where none is.
+//!
 //! `motion_bwd` and `disocclusion` ([`disocclusion`]) are of the frame sent before, from which a
 //! model carries what it remembers. A frame that does not follow one ([`continuity_after`]) has
 //! none: its motion is NaN, and every surface it sees is newly uncovered.
@@ -190,8 +196,8 @@ struct Drawn {
     /// Linear Rec.709, three floats a pixel: all of the light, or where `beside` holds the rest
     /// of it, what comes straight from a light.
     rgb: Vec<f32>,
-    /// The light that is not `rgb`'s, by the tensor it goes in ([`BESIDE`]).
-    beside: Option<[Vec<f32>; 4]>,
+    /// The light that is not `rgb`'s and what its surfaces are, by tensor ([`BESIDE`]).
+    beside: Option<[Vec<f32>; 6]>,
     /// How much of each pixel the meshes cover, one float a pixel.
     alpha: Vec<f32>,
 }
@@ -455,9 +461,9 @@ impl Packets {
     pub fn request(&mut self, frame: i64) -> FrameRequest {
         let drawn = self.draw(frame, self.compositor.has_indirect_light());
         let stream_c = self.stream_c(&drawn.seen);
-        let mut tensors = vec![radiance("direct_radiance", &drawn.rgb, self.size())];
-        for (name, light) in BESIDE.iter().zip(drawn.beside.iter().flatten()) {
-            tensors.push(radiance(name, light, self.size()));
+        let mut tensors = vec![floats("direct_radiance", &drawn.rgb, self.size())];
+        for (name, values) in BESIDE.iter().zip(drawn.beside.iter().flatten()) {
+            tensors.push(floats(name, values, self.size()));
         }
         tensors.extend(self.footage(&drawn.seen, &drawn.alpha));
         tensors.extend(self.geometry(&drawn.seen, stream_c.clock.continuity));
@@ -475,7 +481,8 @@ impl Packets {
         let (picture, beside) = if in_parts {
             let light = self.compositor.scene_radiance_parts(at, scale);
             let (diffuse, specular) = (light.indirect_diffuse, light.indirect_specular);
-            let beside = [diffuse, specular, light.volume, light.subsurface];
+            let (volume, under) = (light.volume, light.subsurface);
+            let beside = [diffuse, specular, volume, under, light.albedo, light.pbr];
             (light.direct, Some(beside))
         } else {
             (self.compositor.scene_radiance(at, scale), None)
@@ -778,10 +785,6 @@ fn floats(name: &str, values: &[f32], size: [u32; 2]) -> PacketTensor {
     PacketTensor::floats(name, spec.dtype, shape(size, spec.channels), values)
 }
 
-fn radiance(name: &str, rgb: &[f32], size: [u32; 2]) -> PacketTensor {
-    floats(name, rgb, size)
-}
-
 /// Which frames a held-out file observes each target from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Anchors {
@@ -878,14 +881,17 @@ const PLAIN: [&str; 8] = [
     "entity_id",
 ];
 /// After `direct_radiance`, where the document asks for light by way of other surfaces: the light
-/// that did not come straight from a light, which is then not in `direct_radiance`. A held-out file
+/// that did not come straight from a light, which is then not in `direct_radiance`, and what the
+/// surfaces are that sent it, so that a model tells a wrong light from a painted wall. A held-out file
 /// has none of them, all of its light being in `direct_radiance`: they would show a model of a
 /// target frame what it is to make.
-const BESIDE: [&str; 4] = [
+const BESIDE: [&str; 6] = [
     "indirect_diffuse",
     "indirect_specular",
     "volume_radiance",
     "sss_radiance",
+    "albedo",
+    "pbr",
 ];
 const HELD_OUT: [&str; 9] = [
     "footage_rgb",
@@ -1137,7 +1143,7 @@ fn write_pack(
                     false => &target.rgb,
                 };
                 let mut said = packets.stream_c(&target.seen);
-                tensors.push(radiance("direct_radiance", light, size));
+                tensors.push(floats("direct_radiance", light, size));
                 tensors.extend(packets.geometry(&target.seen, said.clock.continuity));
                 tensors.extend(observation.tensors(&target.rgb, size));
                 // Which frames a model is to make, and which it is shown as they are.
@@ -1801,13 +1807,13 @@ impl Observation {
             .map(|keep| if *keep { 255 } else { 0 })
             .collect();
         vec![
-            radiance("footage_rgb", &self.rgb, size),
+            floats("footage_rgb", &self.rgb, size),
             floats("footage_alpha", &alpha, size),
             floats("precision", &self.precision, size),
             floats("anisotropy", &self.metric, size),
             floats("residual", &self.residual, size),
             PacketTensor::integers("obs_count", Dtype::U16, shape(size, 1), &count),
-            radiance("target_rgb", truth, size),
+            floats("target_rgb", truth, size),
             PacketTensor::integers("obs_source_frame", Dtype::I32, shape(size, 1), &source),
             PacketTensor::integers("exposure_mask", Dtype::U8, shape(size, 1), &mask),
         ]

@@ -56,8 +56,8 @@ impl FluidGrid {
         deposited as f32
     }
 
-    /// Access the Track 19 non-exponential optical clumping parameter $\beta \in [0, 2]$ predicted
-    /// by the active Metriplectic SGS closure (`GEODE 0003`), if present.
+    /// Access the non-exponential optical clumping parameter $\beta \in [0, 2]$ predicted
+    /// by the active Metriplectic SGS closure (`GEODE 0006`), if present.
     pub fn optical_clumping_field(&self) -> Option<&[f32]> {
         self.closure_state
             .as_deref()
@@ -150,7 +150,7 @@ pub(super) fn apply_mz_brick_closure(
             *dst = f64::from(src);
         }
     }
-    let (mut sgs_before, mut sgs_after, q_zero) = (0.0f64, 0.0f64, vec![0.0f64; nb * sd]);
+    let (mut sgs_before, mut sgs_after) = (0.0f64, 0.0f64);
     for ax in 0..axes {
         let mut p_c = vec![0.0f64; nb * sd];
         for i in 0..nb {
@@ -158,10 +158,16 @@ pub(super) fn apply_mz_brick_closure(
                 p_c[i * sd + d] = f64::from(u_bricks[i][ax + d]) - mean[ax + d];
             }
         }
+        let ke_before = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
         let z_sl = &mut z_buf[ax * z_stride..(ax + 1) * z_stride];
-        let rep =
-            accel.apply_mori_zwanzig_closure(&q_zero, &mut p_c, z_sl, &edges_uv, f64::from(dt))?;
-        if !rep.verify_passivity(1e-5) {
+        let rep = accel.apply_mori_zwanzig_closure(&mut p_c, z_sl, &edges_uv, f64::from(dt))?;
+        let ke_after = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
+        let tot_before = ke_before + rep.internal_energy_before;
+        let tot_after = ke_after + rep.internal_energy_after;
+        if !rep.verify_passivity(1e-5)
+            || !ke_after.is_finite()
+            || tot_after > tot_before + 1e-4 * tot_before.max(1.0)
+        {
             return None;
         }
         sgs_before += rep.internal_energy_before;

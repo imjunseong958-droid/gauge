@@ -238,7 +238,7 @@ pub struct MeshSssResult {
 }
 
 /// Solve 3D Surface-Mesh Subsurface Scattering via Screened-Poisson SPD accelerated by
-/// [`PhysicsAccelerator`] (`GEODE 0002` when installed):
+/// [`PhysicsAccelerator`] (`GEODE 0006` when installed):
 /// $-\nabla \cdot (\ell_c^2 \nabla \Phi_c) + \Phi_c = Q_{\text{in},c}$.
 pub fn solve_mesh_sss(
     vertices: &[[f32; 3]],
@@ -370,7 +370,7 @@ pub struct RadiativeAdjointResult {
 }
 
 /// Solve the Implicit Function Theorem adjoint $A^\top \lambda = \partial \mathcal{L}/\partial \Phi$
-/// reusing the residual-free SPD preconditioner (`GEODE 0002` when installed) and return exact
+/// reusing the residual-free SPD preconditioner (`GEODE 0006` when installed) and return exact
 /// sensitivities wrt emission source $Q$, absorption $\sigma_a$, and edge conductances $w_e$.
 pub fn solve_radiative_adjoint_ift(
     system: &SparseSpdScalarSystem,

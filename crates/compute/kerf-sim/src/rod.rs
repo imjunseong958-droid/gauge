@@ -79,6 +79,7 @@ pub struct CosseratRod {
     prev_positions: Vec<[f64; 3]>,
     prev_orientations: Vec<Quat>,
     external_forces: Vec<[f64; 3]>,
+    deflation_cache: crate::accel::AmortizedDeflationCache,
 }
 
 impl CosseratRod {
@@ -148,6 +149,7 @@ impl CosseratRod {
             inv_inertias,
             rest_lengths,
             rest_darboux,
+            deflation_cache: crate::accel::AmortizedDeflationCache::default(),
         }
     }
 
@@ -216,184 +218,169 @@ impl CosseratRod {
         self.rest_lengths.iter().sum()
     }
 
-    /// Build a multiphysics [`crate::accel::PhysicsGraph`] and incremental-potential gradient
-    /// over this Cosserat rod (`n` centerline deformable nodes + `n_seg` Cosserat frame nodes),
-    /// populating `stiffness_rot` and `aniso` for anisotropic bending/twist preconditioning.
-    pub fn to_physics_graph(
-        &self,
+    fn build_rod_bnn_operator_and_grad(
+        &mut self,
         dt: f64,
         pred_pos: &[[f64; 3]],
         pred_rot: &[Quat],
-    ) -> (crate::accel::PhysicsGraph, Vec<[f32; 3]>) {
-        use crate::accel::{PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind};
-        let n = self.positions.len();
-        let n_seg = self.orientations.len();
-        let total = n + n_seg;
-        let inv_dt2 = (1.0 / (dt * dt).max(1e-12)) as f32;
-        let eye = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        let mut node_kind = Vec::with_capacity(total);
-        let mut free_mask = Vec::with_capacity(total);
-        let mut d_mass = Vec::with_capacity(total);
-        let mut node_pos = Vec::with_capacity(total);
-        let mut g_phys = vec![[0.0f32; 3]; total];
+        accel: &dyn crate::accel::PhysicsAccelerator,
+    ) -> Option<(Box<dyn crate::accel::SpdOperator>, Vec<f64>)> {
+        use crate::accel::{AxiomMask, DimensionlessOperatorSpec, OwnedBnnDeflatedOperator};
+        use kerf_geom::dec::CsrMatrix;
+
+        let (n, n_seg) = (self.positions.len(), self.orientations.len());
+        let (total, d) = (n + n_seg, 3 * (n + n_seg));
+        if total == 0 {
+            return None;
+        }
+        let inv_dt2 = 1.0 / (dt * dt).max(1e-12);
+        let (c_s, c_b, c_t) = (
+            self.config.stretch_compliance.max(1e-8),
+            self.config.bend_compliance.max(1e-8),
+            self.config.twist_compliance.max(1e-8),
+        );
+        let (mut free_node, mut node_pos, mut g_flat) = (
+            Vec::with_capacity(total),
+            Vec::with_capacity(d),
+            vec![0.0f64; d],
+        );
+        let mut triplets = Vec::with_capacity(d * 5 + n_seg * 24);
         for i in 0..n {
-            node_kind.push(PhysicsNodeKind::Deformable);
-            let w = self.inv_masses[i];
-            let free = w > 0.0;
-            free_mask.push(free);
-            let m = if free { inv_dt2 / (w as f32) } else { 1.0 };
-            d_mass.push([m, 0.0, 0.0, 0.0, m, 0.0, 0.0, 0.0, m]);
-            node_pos.push([
+            let free = self.inv_masses[i] > 0.0;
+            free_node.push(free);
+            let p32 = [
                 self.positions[i][0] as f32,
                 self.positions[i][1] as f32,
                 self.positions[i][2] as f32,
-            ]);
-            if free {
-                let d = sub3(self.positions[i], pred_pos[i]);
-                g_phys[i] = [m * d[0] as f32, m * d[1] as f32, m * d[2] as f32];
+            ];
+            let dm = if free {
+                inv_dt2 / self.inv_masses[i]
+            } else {
+                1.0
+            };
+            for a in 0..3 {
+                node_pos.push(p32);
+                triplets.push((3 * i + a, 3 * i + a, dm.max(1e-6)));
+                if free {
+                    g_flat[3 * i + a] = dm * (self.positions[i][a] - pred_pos[i][a]);
+                }
             }
         }
         for e in 0..n_seg {
-            node_kind.push(PhysicsNodeKind::CosseratRod);
-            let wq = self.inv_inertias[e];
-            let free = wq > 0.0;
-            free_mask.push(free);
-            let j = if free { inv_dt2 / (wq as f32) } else { 1.0 };
-            d_mass.push([j, 0.0, 0.0, 0.0, j, 0.0, 0.0, 0.0, j]);
+            let free = self.inv_inertias[e] > 0.0;
+            free_node.push(free);
             let mid = mul3(add3(self.positions[e], self.positions[e + 1]), 0.5);
-            node_pos.push([mid[0] as f32, mid[1] as f32, mid[2] as f32]);
-            if free {
-                let d_rot = (pred_rot[e].inverse() * self.orientations[e]).log();
-                g_phys[n + e] = [
-                    j * d_rot[0] as f32,
-                    j * d_rot[1] as f32,
-                    j * d_rot[2] as f32,
-                ];
-            }
-        }
-        let mut edges = Vec::with_capacity(n_seg * 2);
-        let mut d_stiff = vec![0.0f32; total];
-        let mut d_ext = vec![[0.0f32; 9]; total];
-        for e in 0..n_seg {
-            let len = self.rest_lengths[e].max(1e-5);
-            let k_s = (1.0 / (self.config.stretch_compliance.max(1e-8) * len)) as f32;
-            let p_diff = sub3(self.positions[e + 1], self.positions[e]);
+            let p32 = [mid[0] as f32, mid[1] as f32, mid[2] as f32];
+            let dj = if free {
+                inv_dt2 / self.inv_inertias[e]
+            } else {
+                1.0
+            };
+            let rl = self.rest_lengths[e].max(1e-5);
             let d3 = self.orientations[e].rotate_vec([0.0, 0.0, 1.0]);
-            let c = sub3(mul3(p_diff, 1.0 / len), d3);
-            let f_s = mul3(c, f64::from(k_s) / len);
-            if free_mask[e] {
-                for a in 0..3 {
-                    g_phys[e][a] -= f_s[a] as f32;
-                }
-            }
-            if free_mask[e + 1] {
-                for a in 0..3 {
-                    g_phys[e + 1][a] += f_s[a] as f32;
-                }
-            }
-            if free_mask[n + e] {
-                let tau_s = mul3(cross3(d3, c), -f64::from(k_s));
-                for a in 0..3 {
-                    g_phys[n + e][a] += tau_s[a] as f32;
-                }
-            }
-            let dir = normalize_or(p_diff, [0.0, 0.0, 1.0]);
-            let dir32 = [dir[0] as f32, dir[1] as f32, dir[2] as f32];
-            let k_pos = k_s / ((len * len) as f32);
-            edges.push(PhysicsEdge::new(
-                [e as u32, (e + 1) as u32],
-                k_pos,
-                len as f32,
-                dir32,
-                ((len3(p_diff) - len) / len).clamp(-5.0, 5.0) as f32,
-                PhysicsCouplingKind::Elastic,
-                1.0,
-            ));
-            d_stiff[e] += k_pos;
-            d_stiff[e + 1] += k_pos;
-            // Exact O(3)-equivariant on-site director Hessian k_s (I - d3 d3^T) on the axial
-            // frame node (no un-gauged polar<->axial edges that would break reflection parity).
-            if free_mask[n + e] {
-                let d3f = [d3[0] as f32, d3[1] as f32, d3[2] as f32];
-                for r in 0..3 {
-                    for col in 0..3 {
-                        let eye_rc = if r == col { 1.0 } else { 0.0 };
-                        d_ext[n + e][r * 3 + col] += k_s * (eye_rc - d3f[r] * d3f[col]);
+            let k_s = 1.0 / (c_s * rl);
+            let diff = sub3(self.positions[e + 1], self.positions[e]);
+            let c_vec = sub3(mul3(diff, 1.0 / rl), d3);
+            let tau_s = mul3(cross3(d3, c_vec), -k_s);
+            let dq = (pred_rot[e].inverse() * self.orientations[e]).log();
+            let idx = n + e;
+            for a in 0..3 {
+                node_pos.push(p32);
+                if !free {
+                    triplets.push((3 * idx + a, 3 * idx + a, 1.0));
+                } else {
+                    g_flat[3 * idx + a] = dj * dq[a] + tau_s[a];
+                    for b in 0..3 {
+                        let proj = (if a == b { 1.0 } else { 0.0 }) - d3[a] * d3[b];
+                        let v = (if a == b { dj } else { 0.0 }) + k_s * proj;
+                        if a == b {
+                            triplets.push((3 * idx + a, 3 * idx + a, v.max(1e-6)));
+                        } else if v.abs() > 1e-12 {
+                            triplets.push((3 * idx + a, 3 * idx + b, v));
+                        }
                     }
+                }
+            }
+            let k_pos = k_s / (rl * rl);
+            let f_s = mul3(c_vec, k_s / rl);
+            for a in 0..3 {
+                if free_node[e] {
+                    g_flat[3 * e + a] -= f_s[a];
+                }
+                if free_node[e + 1] {
+                    g_flat[3 * (e + 1) + a] += f_s[a];
+                }
+                if free_node[e] && free_node[e + 1] {
+                    let (du, dv) = (3 * e + a, 3 * (e + 1) + a);
+                    triplets.extend([
+                        (du, du, k_pos),
+                        (dv, dv, k_pos),
+                        (du, dv, -k_pos),
+                        (dv, du, -k_pos),
+                    ]);
                 }
             }
         }
         for e in 0..n_seg.saturating_sub(1) {
-            let l_bar = 0.5 * (self.rest_lengths[e] + self.rest_lengths[e + 1]);
-            let k_b = (1.0 / (self.config.bend_compliance.max(1e-8) * l_bar)) as f32;
-            let k_t = (1.0 / (self.config.twist_compliance.max(1e-8) * l_bar)) as f32;
+            let l_bar = 0.5 * (self.rest_lengths[e] + self.rest_lengths[e + 1]).max(1e-5);
             let theta = (self.orientations[e].inverse() * self.orientations[e + 1]).log();
             let err = sub3(theta, mul3(self.rest_darboux[e], l_bar));
-            let k_lanes = [k_b, k_b, k_t];
-            if free_mask[n + e] {
-                for a in 0..3 {
-                    g_phys[n + e][a] -= k_lanes[a] * err[a] as f32;
-                }
-            }
-            if free_mask[n + e + 1] {
-                for a in 0..3 {
-                    g_phys[n + e + 1][a] += k_lanes[a] * err[a] as f32;
-                }
-            }
-            let k_eff = k_b.max(k_t);
-            let iso = (k_b.min(k_t) / k_eff.max(1e-12)).clamp(0.05, 1.0);
-            let mut edge = PhysicsEdge::new(
-                [(n + e) as u32, (n + e + 1) as u32],
-                k_eff,
-                l_bar as f32,
-                [0.0, 0.0, 1.0],
-                0.0,
-                PhysicsCouplingKind::Bending,
-                iso,
-            );
-            edge.stiffness_rot = k_eff;
-            edge.aniso = [
-                iso,
-                (k_t / k_eff.max(1e-12)).clamp(0.05, 2.0),
-                (k_b / k_eff.max(1e-12)).clamp(0.05, 2.0),
+            let k_lanes = [
+                1.0 / (c_b * l_bar),
+                1.0 / (c_b * l_bar),
+                1.0 / (c_t * l_bar),
             ];
-            edges.push(edge);
-            d_stiff[n + e] += k_eff;
-            d_stiff[n + e + 1] += k_eff;
-        }
-        edges.sort_by_key(|e| (e.src, e.dst));
-        let mut d_phys = vec![eye; total];
-        let mut stiff_ratio = vec![0.0f32; total];
-        for i in 0..total {
-            if free_mask[i] {
-                for k in 0..9 {
-                    let s_diag = if k % 4 == 0 { d_stiff[i] } else { 0.0 };
-                    d_phys[i][k] = d_mass[i][k] + s_diag + d_ext[i][k];
+            let (u, v) = (n + e, n + e + 1);
+            for a in 0..3 {
+                let tau = k_lanes[a] * err[a];
+                if free_node[u] {
+                    g_flat[3 * u + a] -= tau;
                 }
-                let tr_s = 3.0 * d_stiff[i] + d_ext[i][0] + d_ext[i][4] + d_ext[i][8];
-                let tr_p = (d_phys[i][0] + d_phys[i][4] + d_phys[i][8]).max(1e-12);
-                stiff_ratio[i] = (tr_s / tr_p).clamp(0.0, 1.0);
+                if free_node[v] {
+                    g_flat[3 * v + a] += tau;
+                }
+                if free_node[u] && free_node[v] {
+                    let (du, dv) = (3 * u + a, 3 * v + a);
+                    triplets.extend([
+                        (du, du, k_lanes[a]),
+                        (dv, dv, k_lanes[a]),
+                        (du, dv, -k_lanes[a]),
+                        (dv, du, -k_lanes[a]),
+                    ]);
+                }
             }
         }
-        (
-            PhysicsGraph {
-                num_nodes: total,
-                node_kind,
-                free_mask,
-                d_phys,
-                d_phys6: None,
-                d_mass: Some(d_mass),
-                d_ext: Some(d_ext),
-                stiff_ratio,
-                edges,
-                rigid_pairs: None,
-                d_rigid6: None,
-                node_pos: Some(node_pos),
-                nullspace_zero_mean: None,
-                dof_layout_6dof: false,
-            },
-            g_phys,
+        let free_mask: Vec<bool> = free_node.iter().flat_map(|&f| [f, f, f]).collect();
+        let k_mat = CsrMatrix::from_triplets(d, d, &triplets).ok()?;
+        let spec = DimensionlessOperatorSpec::from_csr(
+            &k_mat,
+            node_pos,
+            free_mask.clone(),
+            0,
+            AxiomMask::ELASTICITY,
         )
+        .ok()?;
+        let mut v_null =
+            crate::accel::rigid_body_nullspace_3dof(&self.positions, &free_mask[..3 * n]);
+        for (mi, col) in v_null.iter_mut().enumerate() {
+            col.resize(d, 0.0);
+            if mi >= 3 {
+                let axis = mi - 3;
+                for e in 0..n_seg {
+                    if self.inv_inertias[e] > 0.0 {
+                        col[3 * (n + e) + axis] = 1.0;
+                    }
+                }
+            }
+        }
+        let basis = self
+            .deflation_cache
+            .get_or_build(&spec, accel, &v_null)?
+            .clone();
+        Some((
+            Box::new(OwnedBnnDeflatedOperator::new(spec, basis, None, true)),
+            g_flat,
+        ))
     }
 
     fn incremental_potential(&self, dt: f64, pred_pos: &[[f64; 3]], pred_rot: &[Quat]) -> f64 {
@@ -487,19 +474,16 @@ impl CosseratRod {
             }
         }
 
-        // 1b. Optional Lyapunov-energy-guarded SPD global warm-start.
+        // 1b. Optional Lyapunov-energy-guarded GEODE 0006 BNN-deflated SPD global warm-start.
         if n_seg >= 2
             && let Some(acc) = accel.filter(|a| a.is_active())
         {
             let pred_pos = self.positions.clone();
             let pred_rot = self.orientations.clone();
             let e0 = self.incremental_potential(dt, &pred_pos, &pred_rot);
-            let (graph, g_phys) = self.to_physics_graph(dt, &pred_pos, &pred_rot);
-            if let Some(Ok(op)) = acc.build_graph_preconditioner(&graph, &g_phys, None) {
-                let g_flat: Vec<f64> = g_phys
-                    .iter()
-                    .flat_map(|v| [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])])
-                    .collect();
+            if let Some((op, g_flat)) =
+                self.build_rod_bnn_operator_and_grad(dt, &pred_pos, &pred_rot, acc)
+            {
                 let mut z_flat = vec![0.0f64; g_flat.len()];
                 if op.apply_spd(&g_flat, &mut z_flat).is_ok()
                     && z_flat.iter().all(|v| v.is_finite())
@@ -1021,48 +1005,34 @@ mod tests {
     #[test]
     fn cosserat_rod_step_with_accelerator_warmstart_lowers_potential_and_stays_stable() {
         use crate::accel::{
-            PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
-            SpdOperator,
+            DeflationBasis, DimensionlessOperatorSpec, PhysicsAccelerator, SimSolveResult,
+            SolverBackendKind, SolverDescriptor,
         };
-
-        struct Diag3Spd(Vec<f64>);
-        impl SpdOperator for Diag3Spd {
-            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
-                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
-                    *z = ri * di;
-                }
-                Ok(())
-            }
-        }
 
         struct MockRodAccel;
         impl PhysicsAccelerator for MockRodAccel {
             fn descriptor(&self) -> SolverDescriptor {
                 SolverDescriptor {
-                    id: "test.rod.diag3".into(),
-                    name: "MockRodDiag3".into(),
+                    id: "test.rod.geode0006".into(),
+                    name: "MockRodGeode0006".into(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".into(),
+                    version: "0006".into(),
                 }
             }
-            fn build_graph_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                graph: &PhysicsGraph,
-                _g_phys: &[[f32; 3]],
-                _g_ang: Option<&[[f32; 3]]>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                let mut inv = Vec::with_capacity(graph.num_nodes * 3);
-                for (mat, &free) in graph.d_phys.iter().zip(&graph.free_mask) {
-                    for a in 0..3 {
-                        inv.push(if free {
-                            1.0 / f64::from(mat[a * 3 + a]).max(1e-6)
-                        } else {
-                            0.0
-                        });
-                    }
-                }
-                Some(Ok(Box::new(Diag3Spd(inv))))
+                op: &DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+                Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
 

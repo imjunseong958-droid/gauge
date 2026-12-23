@@ -418,6 +418,24 @@ class KerfEnv:
         last = rep["steps"][-1]
         return last["obs"], last["metrics"], bool(last["done"])
 
+    def real2sim(self, spec: dict[str, Any]) -> dict[str, Any]:
+        """Run a ZeroModel Real2Sim Bayesian inverse update (`source` or `conductivity`) on this
+        `SimEnv`, reusing its resident `GEODE 0006` deflation cache via `env.real2sim`."""
+        payload = dict(spec)
+        session = self._ensure_worker_session()
+        if session is not None:
+            client, env_id = session
+            try:
+                return client.call("env.real2sim", {"env_id": env_id, **payload})
+            except Exception:
+                self.close()
+
+        req = {"op": "real2sim", **payload}
+        with tempfile.TemporaryDirectory(prefix="kerf_real2sim_") as tmp_s:
+            spec_path = Path(tmp_s) / "real2sim.json"
+            spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+            return _run_scene_json(spec_path, "real2sim")
+
     def render_spatial_audio(
         self,
         *,
@@ -425,7 +443,7 @@ class KerfEnv:
         sample_rate: int = 48_000,
         num_samples: int = 1024,
     ) -> dict[str, Any]:
-        """Render a 4D camera-`Se3`-coupled stereo acoustic frame via `SpatialFoleyAudioOracle`."""
+        """Render a 4D camera-`Se3`-coupled stereo acoustic frame via unified 5-Atom/3-Band acoustics in `kerf-sim`."""
         session = self._ensure_worker_session()
         if session is None:
             raise RuntimeError("render_spatial_audio requires an active `kerf worker` session")

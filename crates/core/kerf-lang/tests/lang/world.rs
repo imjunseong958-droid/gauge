@@ -212,6 +212,7 @@ fn world() -> impl Strategy<Value = World> {
                     light_order,
                     object_order,
                     entities,
+                    ..World::default()
                 }
             },
         )
@@ -524,4 +525,137 @@ fn a_split_object_is_the_same_thing_of_the_world_and_a_deleted_one_is_forgotten(
     assert_eq!(world.seconds, Some(3.0));
     assert_eq!(world.entity("hero2").unwrap().retime, Some([1.0, 0.5]));
     assert_eq!(role(&set, "hero2"), EntityRole::BackdropPlate);
+}
+
+#[test]
+fn metric_y_up_world_and_clock_strata_round_trip_while_legacy_omits_frame() {
+    let base = read(WORLD);
+    let metric = run(
+        &base,
+        "world set frame=metric_y_up strata=60,240,48000 seconds=4\n  object hero mid=0,1,0",
+    );
+    let text = printed(&metric);
+    assert!(text.contains("frame=metric_y_up"));
+    assert!(text.contains("strata=60,240,48000"));
+    let parsed = read(&text);
+    assert_eq!(parsed, metric);
+    let w = parsed.sequences[0].world.as_ref().unwrap();
+    assert_eq!(w.frame, kerf_model::world::SpatialFrame::MetricYUp);
+    assert_eq!(
+        w.clock_strata
+            .as_ref()
+            .unwrap()
+            .acoustic_substeps_per_macro(),
+        Some(200)
+    );
+    // Legacy world without frame= omits frame= on print for exact backward compatibility.
+    let legacy = run(&base, "world set seconds=4\n  object hero mid=0,1,0");
+    assert!(!printed(&legacy).contains("frame="));
+}
+
+#[test]
+fn physics_system_round_trips_losslessly_in_kerf_document() {
+    use kerf_model::world::physics::{GeoGraphSpec, Se3};
+    use kerf_model::world::{
+        ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, MpmMaterialDecl,
+        PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind,
+    };
+    let mut project = read(WORLD);
+    let mut w = kerf_model::World::metric_y_up();
+    w.seconds = Some(2.0);
+    w.physics = Some(Box::new(PhysicsSystem {
+        gravity: [0.0, -9.81, 0.0],
+        ground_y: Some(0.0),
+        substeps: 6,
+        domains: vec![
+            PhysicsDomainSpec::RigidBody {
+                id: "crate_01".to_owned(),
+                pose: Se3::from_translation([0.2, 0.6, -0.4]),
+                linear_vel: [0.1, 0.0, 0.0],
+                angular_vel: [0.0; 3],
+                mass: 2.5,
+                restitution: 0.3,
+                friction: 0.6,
+                collider: ColliderDecl::Box {
+                    half_extents: [0.15, 0.15, 0.15],
+                },
+                color: [0.8, 0.3, 0.2],
+                is_static: false,
+            },
+            PhysicsDomainSpec::Mpm {
+                id: "water".to_owned(),
+                graph: GeoGraphSpec::parse_json(
+                    r#"{"nodes":[{"id":"b","op":"seed_box","size":[0.2,0.2,0.2],"divs":[1,1,1]}]}"#,
+                )
+                .unwrap(),
+                material: MpmMaterialDecl::Liquid {
+                    bulk_modulus: 300.0,
+                    gamma: 3.0,
+                    viscosity: 0.04,
+                },
+                dims: [12, 12, 12],
+                voxel_size: 0.1,
+                origin: [-0.6, 0.0, -0.6],
+                density: 1000.0,
+                field_wrangle: None,
+            },
+            PhysicsDomainSpec::Fluid {
+                id: "plume".to_owned(),
+                dims: [8, 8, 8],
+                voxel_size: 0.1,
+                origin: [-0.4, 0.0, -0.4],
+                buoyancy_beta: 1.5,
+                vorticity_confinement: 0.25,
+                field_wrangle: None,
+            },
+            PhysicsDomainSpec::CosseratRod {
+                id: "cable".to_owned(),
+                points: vec![[0.0, 0.8, 0.0], [0.4, 0.8, 0.0]],
+                radius: 0.01,
+                density: 1200.0,
+                stretch_compliance: 1e-4,
+                bend_compliance: 1e-3,
+                twist_compliance: 1e-3,
+            },
+            PhysicsDomainSpec::AcousticCavity {
+                id: "room".to_owned(),
+                dims: [8, 8, 8],
+                voxel_size: 0.25,
+                origin: [-1.0, 0.0, -1.0],
+                speed_of_sound: 343.0,
+                air_density: 1.225,
+            },
+        ],
+        ports: vec![DiracPortDecl {
+            id: "p0".to_owned(),
+            endpoint_a: "crate_01".to_owned(),
+            endpoint_b: "room".to_owned(),
+            kind: DiracCouplingKind::VibroAcoustic,
+            z0_impedance: 413.0,
+            multirate_substeps: Some(200),
+        }],
+        sensors: vec![SensorDecl {
+            id: "cam0".to_owned(),
+            kind: SensorKind::Camera,
+            pose: Se3::from_translation([0.0, 1.0, 2.5]),
+            mount_domain: None,
+            width: Some(64),
+            height: Some(48),
+            fov_y_deg: Some(50.0),
+        }],
+        emitters: vec![EmitterDecl {
+            id: "hum".to_owned(),
+            kind: EmitterKind::AcousticSource,
+            position: [0.5, 0.4, -0.3],
+            velocity: [0.0; 3],
+            intensity: 0.8,
+            radius: None,
+            freq_hz: Some(220.0),
+        }],
+    }));
+    project.sequences[0].world = Some(w);
+    let text = printed(&project);
+    assert!(text.contains("physics gravity=0,-9.81,0 ground=0 substeps=6"));
+    let parsed = read(&text);
+    assert_eq!(parsed, project);
 }

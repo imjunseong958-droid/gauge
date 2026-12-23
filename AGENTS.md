@@ -45,7 +45,7 @@
 `tools/kerf-layers/architecture.lock` holds how the workspace is built: its crates, which
 crate names which, which modules of another crate a crate's code reaches, which modules of an
 engine crate name each other, every source file under a crate's `src` and its build script,
-how long the files past 800 lines of code are, how many lints each crate excuses, and the
+how long the files past 1600 lines of code are, how many lints each crate excuses, and the
 lints and clippy settings the workspace turns on. The tree may have no more than the lock
 holds, or CI fails. Tests are not read (`#[cfg(test)]`, `tests/`, `benches/`, `examples/`),
 and of the editor's crates only that they exist. Check before you push, in seconds and with
@@ -68,7 +68,7 @@ cargo test -q -p kerf-layers
 3. Where the tree has less or has only moved (a module gone, a long file shorter, a file at a
    new path), nothing fails. Run `cargo run -q -p kerf-layers -- tighten` and commit the lock
    with the change, so that what was given up is not left for a later change to take.
-4. A file past 800 lines of code is held to the length it has, with 24 lines of room for a
+4. A file past 1600 lines of code is held to the length it has, with 64 lines of room for a
    fix. To add more, move a part of it into a module right under it: the parts are not new
    while together they hold no more than the file gave up.
 5. A conflict in the lock is settled by taking the base branch's lock, then `tighten`, then

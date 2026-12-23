@@ -1,24 +1,152 @@
 //! GPU-accelerated sparse volume & surface mesh AOV rendering backend (`WgpuAovRenderBackend`).
 
+use kerf_gpu::{GpuSolidSdf, MpmGpuMaterial};
+use kerf_sim::mpm::{lame_params, MpmMaterial};
+use kerf_sim::{DynamicSolid, SolidGeometry};
 use std::sync::Arc;
 
-#[inline]
-fn norm3_f32(a: [f32; 3]) -> [f32; 3] {
-    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-    if len > 1e-12 {
-        [a[0] / len, a[1] / len, a[2] / len]
-    } else {
-        [0.0, 1.0, 0.0]
+/// Explicit telemetry explaining why an MPM GPU dispatch deferred to the CPU-authoritative path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MpmGpuFallbackReason {
+    None = 0,
+    SparseSdfCpuAuthoritative = 1,
+}
+
+static LAST_MPM_FALLBACK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Inspect the most recent explicit MPM GPU → CPU fallback reason.
+pub fn last_mpm_fallback_reason() -> MpmGpuFallbackReason {
+    match LAST_MPM_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => MpmGpuFallbackReason::SparseSdfCpuAuthoritative,
+        _ => MpmGpuFallbackReason::None,
     }
 }
 
-#[inline]
-fn cross3_f32(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+pub(super) fn convert_mpm_material(mat: MpmMaterial) -> Option<MpmGpuMaterial> {
+    match mat {
+        MpmMaterial::Liquid {
+            bulk_modulus,
+            gamma,
+            viscosity,
+        } => Some(MpmGpuMaterial::Liquid {
+            bulk_modulus: bulk_modulus as f32,
+            gamma: gamma as f32,
+            viscosity: viscosity as f32,
+        }),
+        MpmMaterial::NeoHookean {
+            youngs_modulus,
+            poisson_ratio,
+        } => {
+            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
+            Some(MpmGpuMaterial::NeoHookean {
+                mu: mu as f32,
+                lambda: lambda as f32,
+            })
+        }
+        MpmMaterial::Snow {
+            youngs_modulus,
+            poisson_ratio,
+            critical_compression,
+            critical_stretch,
+            hardening,
+        } => {
+            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
+            Some(MpmGpuMaterial::Snow {
+                mu: mu as f32,
+                lambda: lambda as f32,
+                critical_compression: critical_compression as f32,
+                critical_stretch: critical_stretch as f32,
+                hardening: hardening as f32,
+            })
+        }
+        MpmMaterial::Sand {
+            youngs_modulus,
+            poisson_ratio,
+            friction_angle_deg,
+            cohesion,
+        } => {
+            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
+            Some(MpmGpuMaterial::Sand {
+                mu: mu as f32,
+                lambda: lambda as f32,
+                friction_angle_deg: friction_angle_deg as f32,
+                cohesion: cohesion as f32,
+            })
+        }
+        MpmMaterial::Metal {
+            youngs_modulus,
+            poisson_ratio,
+            yield_stress,
+            hardening,
+        } => {
+            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
+            Some(MpmGpuMaterial::Metal {
+                mu: mu as f32,
+                lambda: lambda as f32,
+                yield_stress: yield_stress as f32,
+                hardening: hardening as f32,
+            })
+        }
+    }
+}
+
+pub(super) fn convert_solid_to_gpu(
+    s: &DynamicSolid,
+    margin: f32,
+    env_id: Option<u32>,
+) -> Option<GpuSolidSdf> {
+    let p = s.pose.trans.map(|v| v as f32);
+    let q = [
+        s.pose.rot.x as f32,
+        s.pose.rot.y as f32,
+        s.pose.rot.z as f32,
+        s.pose.rot.w as f32,
+    ];
+    let v = s.twist.v.map(|c| c as f32);
+    let f = s.friction as f32;
+    let mut sdf = match &s.geometry {
+        SolidGeometry::Sphere { radius } => GpuSolidSdf::sphere(p, *radius as f32, v, f, margin),
+        SolidGeometry::Box { half_extents: h } => {
+            GpuSolidSdf::box_solid(p, q, h.map(|c| c as f32), v, f, margin)
+        }
+        SolidGeometry::Capsule { radius, length } => GpuSolidSdf {
+            pos_kind: [p[0], p[1], p[2], 2.0],
+            rot_quat: q,
+            extents_fric: [*radius as f32, *length as f32, 0.0, f],
+            vel_margin: [v[0], v[1], v[2], margin],
+            env_meta: [u32::MAX, 0, 0, 0],
+        },
+        SolidGeometry::Cup {
+            outer_radius,
+            inner_radius,
+            height,
+            bottom_thickness,
+        } => GpuSolidSdf::cup(
+            p,
+            q,
+            [
+                *outer_radius as f32,
+                *inner_radius as f32,
+                *height as f32,
+                *bottom_thickness as f32,
+            ],
+            v,
+            f,
+            margin,
+        ),
+        SolidGeometry::SparseSdf(_) => {
+            LAST_MPM_FALLBACK.store(
+                MpmGpuFallbackReason::SparseSdfCpuAuthoritative as u8,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return None;
+        }
+    };
+    if let Some(eid) = env_id {
+        sdf = sdf.with_env(eid);
+    }
+    Some(sdf)
 }
 
 /// Light in volumes, solved on a GPU.
@@ -108,190 +236,32 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         kerf_interchange::exr::ExrImage,
         kerf_world::volume::VolumeRenderStats,
     )> {
-        use kerf_color::Gamut;
-        use kerf_gpu::volume::{SparseVolumeView, VolumeRaymarchParams, VolumeShadeMode};
-        use kerf_interchange::exr::ExrImage;
-        use kerf_world::volume::VolumeRenderStats;
+        use kerf_raster::volume::{DenseFluenceView, SparseVolumeView};
+        use kerf_world::volume::{
+            build_volume_raymarch_params, pack_volume_exr_from_buffers, solve_volume_multi_scatter,
+        };
 
         let gpu = kerf_gpu::shared()?;
-        let w = cfg.width.max(1);
-        let h = cfg.height.max(1);
-        let npix = (w as usize).checked_mul(h as usize)?;
-
-        let forward = norm3_f32([
-            cfg.camera_target[0] - cfg.camera_pos[0],
-            cfg.camera_target[1] - cfg.camera_pos[1],
-            cfg.camera_target[2] - cfg.camera_pos[2],
-        ]);
-        let right = norm3_f32(cross3_f32(forward, cfg.camera_up));
-        let up = cross3_f32(right, forward);
-        let down = [-up[0], -up[1], -up[2]];
-        let half_h = (cfg.fov_deg.clamp(5.0, 140.0).to_radians() * 0.5).tan();
-        let focal = (0.5 * h as f32) / half_h.max(1e-6);
-
-        let params = VolumeRaymarchParams {
-            width: w,
-            height: h,
-            cam_right: right,
-            cam_down: down,
-            cam_forward: forward,
-            cam_center: [0.5 * w as f32, 0.5 * h as f32],
-            cam_focal: focal,
-            cam_height: h as f32,
-            near_times_height: 0.0,
-            eye_vol: cfg.camera_pos,
-            world_to_vol: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            light_dir_vol: norm3_f32(cfg.light_dir),
-            key_color: cfg.light_color_acescg,
-            ambient: cfg.ambient_color_acescg,
-            albedo: cfg.smoke_albedo,
-            flat_id: [0.0; 3],
-            shade_mode: VolumeShadeMode::AcesCgExr,
-            micro_step: (density.voxel_size * cfg.step_ratio.clamp(0.2, 2.0)).max(1e-4),
-            extinction: cfg.extinction,
-            phase_g: cfg.phase_g.clamp(-0.95, 0.95),
-            shadow_steps: cfg.shadow_steps as u32,
-            blackbody_t0: cfg.emission_threshold_kelvin,
-            blackbody_scale: cfg.emission_scale,
-        };
-        fn vol_view(v: &kerf_geom::vdb::SparseVolume) -> SparseVolumeView<'_> {
-            SparseVolumeView {
-                dims: [v.dims[0] as u32, v.dims[1] as u32, v.dims[2] as u32],
-                block_dims: [
-                    v.block_dims[0] as u32,
-                    v.block_dims[1] as u32,
-                    v.block_dims[2] as u32,
-                ],
-                origin: v.origin,
-                voxel_size: v.voxel_size,
-                background: v.background,
-                block_index: &v.block_index,
-                blocks_flat: v.blocks.as_flattened(),
-            }
-        }
-        let rho_view = vol_view(density);
-        let temp_view = temperature.map(vol_view);
-
-        let multi_field = cfg.multi_scatter.then(|| {
-            let dsa_cfg = kerf_sim::accel::VolumetricRcDsaConfig {
-                extinction: cfg.extinction,
-                smoke_albedo: cfg.smoke_albedo,
-                phase_g: cfg.phase_g,
-                light_dir: norm3_f32(cfg.light_dir),
-                light_radiance: cfg.light_color_acescg,
-                sky_ambient: cfg.ambient_color_acescg,
-                ground_ambient: [
-                    cfg.ambient_color_acescg[0] * 0.35,
-                    cfg.ambient_color_acescg[1] * 0.35,
-                    cfg.ambient_color_acescg[2] * 0.35,
-                ],
-                max_grid_dim: cfg.multi_scatter_grid_dim,
-                max_sweeps: cfg.multi_scatter_max_sweeps.clamp(2, 24),
-                ..kerf_sim::accel::VolumetricRcDsaConfig::default()
-            };
-            let emit_cb = temperature.map(|tg| {
-                let thresh = cfg.emission_threshold_kelvin;
-                let scale = cfg.emission_scale;
-                move |wp: [f32; 3]| {
-                    kerf_world::volume::blackbody_emission_acescg(
-                        tg.sample_world(wp),
-                        thresh,
-                        scale,
-                    )
-                }
-            });
-            kerf_sim::accel::solve_volumetric_rc_dsa_clumped(
-                density,
-                emit_cb
-                    .as_ref()
-                    .map(|cb| cb as &(dyn Fn([f32; 3]) -> [f32; 3] + Sync)),
-                None,
-                None,
-                &dsa_cfg,
-                None,
-                Some(&LightOnGpu(gpu)),
-            )
+        let params = build_volume_raymarch_params(density, cfg);
+        let multi_field =
+            solve_volume_multi_scatter(density, temperature, None, cfg, Some(&LightOnGpu(gpu)));
+        let fluence_view = multi_field.as_ref().map(|mf| DenseFluenceView {
+            dims: [mf.dims[0] as u32, mf.dims[1] as u32, mf.dims[2] as u32],
+            origin: mf.origin,
+            voxel_size: mf.voxel_size,
+            fluence_rgb: &mf.fluence_rgb,
         });
-        let fluence_view = multi_field
-            .as_ref()
-            .map(|mf| kerf_gpu::volume::DenseFluenceView {
-                dims: [mf.dims[0] as u32, mf.dims[1] as u32, mf.dims[2] as u32],
-                origin: mf.origin,
-                voxel_size: mf.voxel_size,
-                fluence_rgb: &mf.fluence_rgb,
-            });
-
         let (rgba, aov) = gpu.raymarch_sparse_volume_acescg_aov_with_fluence(
             &params,
-            rho_view,
-            temp_view,
+            SparseVolumeView::from_sparse(density),
+            temperature.map(SparseVolumeView::from_sparse),
             fluence_view,
         )?;
-        let mut r_ch = Vec::with_capacity(npix);
-        let mut g_ch = Vec::with_capacity(npix);
-        let mut b_ch = Vec::with_capacity(npix);
-        let mut a_ch = Vec::with_capacity(npix);
-        let mut z_ch = Vec::with_capacity(npix);
-        let mut d_ch = Vec::with_capacity(npix);
-        let mut e_ch = Vec::with_capacity(npix);
-
-        let mut occupied_pixels = 0usize;
-        let mut max_alpha = 0.0f32;
-        let mut max_emission = 0.0f32;
-        let mut peak_radiance = [0.0f32; 3];
-
-        for i in 0..npix {
-            let r = rgba[4 * i];
-            let g = rgba[4 * i + 1];
-            let b = rgba[4 * i + 2];
-            let a = rgba[4 * i + 3];
-            let z = aov[4 * i];
-            let d = aov[4 * i + 1];
-            let e = aov[4 * i + 2];
-
-            r_ch.push(r);
-            g_ch.push(g);
-            b_ch.push(b);
-            a_ch.push(a);
-            z_ch.push(z);
-            d_ch.push(d);
-            e_ch.push(e);
-
-            if a > 1e-3 || e > 1e-4 {
-                occupied_pixels += 1;
-            }
-            if a > max_alpha {
-                max_alpha = a;
-            }
-            if e > max_emission {
-                max_emission = e;
-            }
-            for (c, val) in [r, g, b].into_iter().enumerate() {
-                if val > peak_radiance[c] {
-                    peak_radiance[c] = val;
-                }
-            }
-        }
-
-        let mut img = ExrImage::new(w, h, Some(Gamut::AcesCg));
-        let _ = img.insert_channel("R", r_ch);
-        let _ = img.insert_channel("G", g_ch);
-        let _ = img.insert_channel("B", b_ch);
-        let _ = img.insert_channel("A", a_ch);
-        let _ = img.insert_channel("depth.Z", z_ch);
-        let _ = img.insert_channel("density", d_ch);
-        let _ = img.insert_channel("emission", e_ch);
-
-        Some((
-            img,
-            VolumeRenderStats {
-                width: w,
-                height: h,
-                occupied_pixels,
-                max_alpha,
-                max_emission,
-                peak_radiance_acescg: peak_radiance,
-            },
+        Some(pack_volume_exr_from_buffers(
+            params.width,
+            params.height,
+            &rgba,
+            &aov,
         ))
     }
 

@@ -2,7 +2,7 @@
 //!
 //! Every operator is a pure deterministic function transforming [`GeoTable`] instances while
 //! preserving topological manifoldness and typed 4-class attributes:
-//! - **5 atomic topological seeds**: [`seed_line`] (1D curve / closed circle), [`seed_grid`]
+//! - **5 procedural mesh seeds**: [`seed_line`] (1D curve / closed circle), [`seed_grid`]
 //!   (2D planar grid; `1×1` is a quad sheet), [`seed_box`] (3D cuboid), [`seed_sphere`] (3D
 //!   isotropic geodesic icosphere), [`seed_tube`] (3D $S^1 \times I$ cylinder/cone/pipe with
 //!   watertight caps and UVs).

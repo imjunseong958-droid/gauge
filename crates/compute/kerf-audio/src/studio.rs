@@ -10,10 +10,8 @@ use crate::daw::{
 };
 use crate::foley::{encode_wav_stereo_48k, FoleyListener};
 use crate::sfx::{read_wav_pcm16_stereo_48k, synthesize_sfx, SfxEvent};
-use crate::spatial::solve_room_transfer;
-use crate::synth::{
-    note_hz, recipes, render_patch_score, spatialize_in_room, Score, ScoreNote, SynthPatch,
-};
+use crate::spatial::{solve_room_transfer, spatialize_in_room_3band};
+use crate::synth::{note_hz, recipes, render_patch_score, Score, ScoreNote, SynthPatch};
 use crate::{CHANNELS, RATE};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -306,7 +304,14 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             let dry = synthesize_sfx(&centered, *duration_sec, FoleyListener::default());
             let transfer =
                 solve_studio_room_transfer(walls, *room_size, room_material, emitter, listener);
-            let wet = spatialize_in_room(&dry, &transfer);
+            let wet = spatialize_in_room_3band(
+                &dry,
+                *room_size,
+                room_material,
+                emitter,
+                listener,
+                &transfer,
+            );
             let out_path = resolve_path(base_dir, out);
             write_wav_file(&out_path, &wet)?;
             let fp = extract_fingerprint(&wet);
@@ -342,14 +347,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             let resolved_patch = resolve_synth_patch(recipe.as_deref(), patch.as_deref(), *seed)?;
             let mut pcm = render_patch_score(&resolved_patch, score, *tail_sec, 256);
             if let Some(room) = spatial {
-                let transfer = solve_studio_room_transfer(
-                    &room.walls,
-                    room.room_size,
-                    &room.room_material,
-                    &room.emitter,
-                    &room.listener,
-                );
-                pcm = spatialize_in_room(&pcm, &transfer);
+                pcm = spatialize_studio_room(&pcm, room);
             }
             let out_path = resolve_path(base_dir, out);
             write_wav_file(&out_path, &pcm)?;
@@ -525,14 +523,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 out_buf
             };
             let final_pcm = if let Some(room) = spatial {
-                let transfer = solve_studio_room_transfer(
-                    &room.walls,
-                    room.room_size,
-                    &room.room_material,
-                    &room.emitter,
-                    &room.listener,
-                );
-                spatialize_in_room(&pcm, &transfer)
+                spatialize_studio_room(&pcm, room)
             } else {
                 std::mem::take(&mut pcm)
             };
@@ -604,14 +595,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 pcm.push(y);
             }
             let final_pcm = if let Some(room) = spatial {
-                let transfer = solve_studio_room_transfer(
-                    &room.walls,
-                    room.room_size,
-                    &room.room_material,
-                    &room.emitter,
-                    &room.listener,
-                );
-                spatialize_in_room(&pcm, &transfer)
+                spatialize_studio_room(&pcm, room)
             } else {
                 pcm
             };
@@ -642,14 +626,7 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 pcm.push(y);
             }
             let final_pcm = if let Some(room) = spatial {
-                let transfer = solve_studio_room_transfer(
-                    &room.walls,
-                    room.room_size,
-                    &room.room_material,
-                    &room.emitter,
-                    &room.listener,
-                );
-                spatialize_in_room(&pcm, &transfer)
+                spatialize_studio_room(&pcm, room)
             } else {
                 pcm
             };
@@ -799,6 +776,24 @@ fn solve_studio_room_transfer(
         scene.diffracting_edges = Some(&edges);
     }
     solve_room_transfer(&scene, emitter, listener)
+}
+
+fn spatialize_studio_room(pcm: &[f32], room: &SpatialRoomSpec) -> Vec<f32> {
+    let transfer = solve_studio_room_transfer(
+        &room.walls,
+        room.room_size,
+        &room.room_material,
+        &room.emitter,
+        &room.listener,
+    );
+    spatialize_in_room_3band(
+        pcm,
+        room.room_size,
+        &room.room_material,
+        &room.emitter,
+        &room.listener,
+        &transfer,
+    )
 }
 
 fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {

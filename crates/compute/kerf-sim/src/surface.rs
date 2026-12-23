@@ -638,6 +638,18 @@ impl VariationalEnergy for SurfaceVariationalEnergy {
     fn diagonal_hessian(&self, _q: &[f64]) -> Option<Vec<f64>> {
         Some(self.diagonal_hessian())
     }
+
+    fn near_nullspace(&self, q: &[f64]) -> Vec<Vec<f64>> {
+        let n = self.free.len();
+        if q.len() != 3 * n {
+            return Vec::new();
+        }
+        let pos: Vec<[f64; 3]> = (0..n)
+            .map(|i| [q[3 * i], q[3 * i + 1], q[3 * i + 2]])
+            .collect();
+        let mask: Vec<bool> = self.free.iter().flat_map(|&f| [f, f, f]).collect();
+        crate::accel::rigid_body_nullspace_3dof(&pos, &mask)
+    }
 }
 
 /// Build the generalized coordinate [`VariationalState`] and DEC [`SurfaceVariationalEnergy`] for

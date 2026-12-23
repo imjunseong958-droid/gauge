@@ -19,10 +19,11 @@ use crate::port_hamiltonian::{AmortizedSolveCtx, GenericLinearProblem};
 
 /// Adjoint sensitivity regime selected from the trajectory horizon $T$ vs Lyapunov time
 /// $\tau_\lambda = 1 / \lambda_1$.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum LyapunovAdjointRegime {
     /// Automatically choose finite-horizon IFT when $\lambda_1 T \le \tau_{\text{switch}}$ and
     /// NILSAS shadowing when $\lambda_1 T > \tau_{\text{switch}}$.
+    #[default]
     Auto,
     /// Standard finite-horizon checkpoint IFT adjoint ($T \lesssim \tau_\lambda$).
     FiniteHorizonIft,
@@ -131,9 +132,206 @@ pub trait NilsasStepOperator {
     );
 }
 
-/// Cached whitened spec & basis reused across consecutive steps sharing the same `GenericLinearProblem`.
+/// Deterministic content key `(topology_hash, material_hash, n_dof, free_mask_hash)` preventing
+/// stale basis aliasing under in-place operator mutation or stack-address reuse.
+fn operator_content_key(pde: &GenericLinearProblem) -> (u64, u64, usize, u64) {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mix = |h: &mut u64, v: u64| {
+        *h = (*h ^ v).wrapping_mul(PRIME);
+    };
+    let (mut topo, mut mat, mut mask) = (OFFSET, OFFSET, OFFSET);
+    mix(&mut topo, pde.k_mat.n_rows as u64);
+    mix(&mut topo, pde.k_mat.n_cols as u64);
+    for &rp in &pde.k_mat.row_ptr {
+        mix(&mut topo, rp as u64);
+    }
+    for &ci in &pde.k_mat.col_idx {
+        mix(&mut topo, ci as u64);
+    }
+    mix(&mut mat, u64::from(pde.cochain_grade));
+    mix(&mut mat, u64::from(pde.axiom_mask.0));
+    for &v in &pde.k_mat.vals {
+        mix(&mut mat, v.to_bits());
+    }
+    for &f in &pde.free_mask {
+        mix(&mut mask, u64::from(f));
+    }
+    (topo, mat, pde.k_mat.n_rows, mask)
+}
+
+/// Scale-invariant 2-pass MGS QR orthonormalization with graceful rank-deflation on collinear/zero
+/// columns (normalizes each column first so columns are dropped purely by angle `sin(theta) <= rel_drop`).
+fn block_qr_deflate(mut cols: Vec<Vec<f64>>, rel_drop: f64) -> Vec<Vec<f64>> {
+    let mut out: Vec<Vec<f64>> = Vec::with_capacity(cols.len());
+    for v in &mut cols {
+        let init_nrm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if !(init_nrm.is_finite() && init_nrm > 1e-30) {
+            continue;
+        }
+        let inv0 = 1.0 / init_nrm;
+        for x in v.iter_mut() {
+            *x *= inv0;
+        }
+        for _ in 0..2 {
+            for q in &out {
+                let dot: f64 = q.iter().zip(v.iter()).map(|(&a, &b)| a * b).sum();
+                for (vi, &qi) in v.iter_mut().zip(q) {
+                    *vi -= dot * qi;
+                }
+            }
+        }
+        let nrm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if nrm.is_finite() && nrm > rel_drop {
+            let inv = 1.0 / nrm;
+            for x in v.iter_mut() {
+                *x *= inv;
+            }
+            out.push(std::mem::take(v));
+        }
+    }
+    out
+}
+
+/// Shared single-pass CSR SpMM $Q = K P$ across all `r = p_cols.len()` block columns masked by `free`.
+fn csr_spmm_masked(
+    k: &kerf_geom::dec::CsrMatrix,
+    free: &[bool],
+    p_cols: &[Vec<f64>],
+    q_cols: &mut Vec<Vec<f64>>,
+) {
+    let (n, r) = (k.n_rows, p_cols.len());
+    q_cols.resize_with(r, || vec![0.0f64; n]);
+    q_cols.truncate(r);
+    for col in q_cols.iter_mut() {
+        col.fill(0.0);
+    }
+    for row in 0..n {
+        if !free[row] {
+            continue;
+        }
+        for idx in k.row_ptr[row]..k.row_ptr[row + 1] {
+            let c = k.col_idx[idx];
+            if free[c] {
+                let val = k.vals[idx];
+                for b in 0..r {
+                    q_cols[b][row] += val * p_cols[b][c];
+                }
+            }
+        }
+    }
+}
+
+/// True Block-PCG solver (O'Leary 1980 / BPCG-rQ) with single-pass shared SpMM `K * P`,
+/// Cholesky Ritz-Galerkin block step, and graceful rank-deflation on converged/collinear columns.
+fn solve_csr_block_pcg(
+    k: &kerf_geom::dec::CsrMatrix,
+    free: &[bool],
+    rhs_cols: &[Vec<f64>],
+    precond: Option<&dyn crate::accel::SpdOperator>,
+    tol: f64,
+    max_iters: usize,
+) -> SimSolveResult<(Vec<Vec<f64>>, usize)> {
+    let (n, p) = (k.n_rows, rhs_cols.len());
+    let mut sols = vec![vec![0.0f64; n]; p];
+    let mut rem: Vec<Vec<f64>> = rhs_cols
+        .iter()
+        .map(|b| (0..n).map(|i| if free[i] { b[i] } else { 0.0 }).collect())
+        .collect();
+    let b_norms: Vec<f64> = rem
+        .iter()
+        .map(|r| r.iter().map(|v| v * v).sum::<f64>().sqrt())
+        .collect();
+    let tols: Vec<f64> = b_norms.iter().map(|&bn| tol * bn).collect();
+    let mut active: Vec<usize> = (0..p).filter(|&j| b_norms[j] > 1e-18).collect();
+    if active.is_empty() {
+        return Ok((sols, 0));
+    }
+    let diag = k.diagonal();
+    let inv_diag: Vec<f64> = (0..n)
+        .map(|i| {
+            if free[i] && diag[i] > 1e-18 {
+                1.0 / diag[i]
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let apply_m = |r_vec: &[f64]| -> Vec<f64> {
+        let mut z = vec![0.0f64; n];
+        if let Some(op) = precond
+            && op.apply_spd(r_vec, &mut z).is_ok()
+            && z.iter().all(|v| v.is_finite())
+        {
+            for i in 0..n {
+                if !free[i] {
+                    z[i] = 0.0;
+                }
+            }
+            if r_vec.iter().zip(&z).map(|(&a, &b)| a * b).sum::<f64>() > 0.0 {
+                return z;
+            }
+        }
+        for i in 0..n {
+            z[i] = r_vec[i] * inv_diag[i];
+        }
+        z
+    };
+
+    let mut p_cols = block_qr_deflate(active.iter().map(|&j| apply_m(&rem[j])).collect(), 1e-12);
+    let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
+    let mut sweeps = 0usize;
+    while sweeps < max_iters && !active.is_empty() && !p_cols.is_empty() {
+        let r = p_cols.len();
+        csr_spmm_masked(k, free, &p_cols, &mut q_cols);
+        sweeps += 1;
+        let mut gram = vec![0.0f64; r * r];
+        for a in 0..r {
+            for b in a..r {
+                let d: f64 = p_cols[a].iter().zip(&q_cols[b]).map(|(&u, &v)| u * v).sum();
+                (gram[a * r + b], gram[b * r + a]) = (d, d);
+            }
+        }
+        let Some(g_inv) = cholesky_small(&gram, r).map(|_| invert_small_spd(&gram, r)) else {
+            p_cols = block_qr_deflate(active.iter().map(|&j| apply_m(&rem[j])).collect(), 1e-12);
+            continue;
+        };
+        for &j in &active {
+            let ptr: Vec<f64> = (0..r)
+                .map(|a| p_cols[a].iter().zip(&rem[j]).map(|(&u, &v)| u * v).sum())
+                .collect();
+            for (c, &ac) in mat_vec_sq(&g_inv, &ptr, r).iter().enumerate() {
+                for i in 0..n {
+                    sols[j][i] += ac * p_cols[c][i];
+                    rem[j][i] -= ac * q_cols[c][i];
+                }
+            }
+        }
+        active.retain(|&j| rem[j].iter().map(|v| v * v).sum::<f64>().sqrt() > tols[j]);
+        if active.is_empty() {
+            break;
+        }
+        let mut p_next = Vec::with_capacity(active.len());
+        for &j in &active {
+            let mut pn = apply_m(&rem[j]);
+            let qtz: Vec<f64> = (0..r)
+                .map(|a| q_cols[a].iter().zip(&pn).map(|(&u, &v)| u * v).sum())
+                .collect();
+            for (c, &bc) in mat_vec_sq(&g_inv, &qtz, r).iter().enumerate() {
+                for i in 0..n {
+                    pn[i] -= bc * p_cols[c][i];
+                }
+            }
+            p_next.push(pn);
+        }
+        p_cols = block_qr_deflate(p_next, 1e-12);
+    }
+    Ok((sols, sweeps))
+}
+
+/// Cached whitened spec & basis reused across consecutive steps sharing the exact same operator content.
 struct StepBlockCache {
-    last_ptr: usize,
+    last_key: Option<(u64, u64, usize, u64)>,
     spec: Option<DimensionlessOperatorSpec>,
     basis: Option<DeflationBasis>,
 }
@@ -141,7 +339,7 @@ struct StepBlockCache {
 impl StepBlockCache {
     fn new() -> Self {
         Self {
-            last_ptr: 0,
+            last_key: None,
             spec: None,
             basis: None,
         }
@@ -154,66 +352,59 @@ impl StepBlockCache {
         ctx: &mut AmortizedSolveCtx<'_>,
         enable_deflation: bool,
     ) -> SimSolveResult<(Vec<Vec<f64>>, usize)> {
-        let n = pde.k_mat.n_rows;
-        let p = rhs_cols.len();
+        let (n, p) = (pde.k_mat.n_rows, rhs_cols.len());
         if p == 0 {
             return Ok((Vec::new(), 0));
         }
-
         if enable_deflation {
-            let ptr = pde as *const GenericLinearProblem as usize;
-            if self.last_ptr != ptr || self.spec.is_none() {
+            let key = operator_content_key(pde);
+            if self.last_key != Some(key) || self.spec.is_none() {
                 let spec = pde.to_dimensionless_spec()?;
                 let basis = ctx
                     .cache
                     .get_or_build(&spec, ctx.accel, ctx.v_null)
                     .cloned();
-                self.last_ptr = ptr;
-                self.spec = Some(spec);
-                self.basis = basis;
+                (self.last_key, self.spec, self.basis) = (Some(key), Some(spec), basis);
             } else {
-                // Amortized hit for the remaining steps/columns on the same operator.
                 ctx.cache.hits += p;
             }
         }
-
-        let mut sols = Vec::with_capacity(p);
-        let mut total_iters = 0usize;
-        if enable_deflation
+        let bnn_opt = if enable_deflation
             && let (Some(spec), Some(basis)) = (self.spec.as_ref(), self.basis.as_ref())
         {
-            let bnn = BnnDeflatedOperator::new(spec, basis, ctx.local_precond, true);
-            for rhs in rhs_cols {
-                let mut x = vec![0.0f64; n];
-                let (iters, _, _) = solve_csr_pcg_certified(
-                    &pde.k_mat,
-                    rhs,
-                    &mut x,
-                    Some(&bnn),
-                    Some(&pde.free_mask),
-                    ctx.tol,
-                    ctx.max_iters,
-                )?;
-                total_iters += iters;
-                sols.push(x);
-            }
+            Some(BnnDeflatedOperator::new(
+                spec,
+                basis,
+                ctx.local_precond,
+                true,
+            ))
         } else {
-            for rhs in rhs_cols {
-                let mut x = vec![0.0f64; n];
-                let (iters, _, _) = solve_csr_pcg_certified(
-                    &pde.k_mat,
-                    rhs,
-                    &mut x,
-                    ctx.local_precond,
-                    Some(&pde.free_mask),
-                    ctx.tol,
-                    ctx.max_iters,
-                )?;
-                total_iters += iters;
-                sols.push(x);
-            }
+            None
+        };
+        let precond = bnn_opt.as_ref().map_or(ctx.local_precond, |b| {
+            Some(b as &dyn crate::accel::SpdOperator)
+        });
+        if p == 1 {
+            let mut x = vec![0.0f64; n];
+            let (iters, _, _) = solve_csr_pcg_certified(
+                &pde.k_mat,
+                &rhs_cols[0],
+                &mut x,
+                precond,
+                Some(&pde.free_mask),
+                ctx.tol,
+                ctx.max_iters,
+            )?;
+            return Ok((vec![x], iters));
         }
-        Ok((sols, total_iters))
+        solve_csr_block_pcg(
+            &pde.k_mat,
+            &pde.free_mask,
+            rhs_cols,
+            precond,
+            ctx.tol,
+            ctx.max_iters,
+        )
     }
 }
 
@@ -231,49 +422,44 @@ pub fn solve_block_spd_amortized(
 
 /// Deterministic orthonormal seed basis $Q \in \mathbb{R}^{n \times m}$ for NILSAS homogeneous modes.
 fn deterministic_orthonormal_seed(n: usize, m: usize) -> Vec<Vec<f64>> {
-    let mut cols = Vec::with_capacity(m);
     let mut state: u64 = 0x243f_6a88_85a3_08d3 ^ ((n as u64) << 16) ^ (m as u64);
-    for col_idx in 0..m {
-        let mut v = vec![0.0f64; n];
-        for (i, slot) in v.iter_mut().enumerate() {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407 ^ (i as u64) ^ ((col_idx as u64) << 32));
-            let u = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-            *slot = 2.0 * u - 1.0;
-        }
-        cols.push(v);
-    }
+    let mut cols: Vec<Vec<f64>> = (0..m)
+        .map(|col_idx| {
+            (0..n)
+                .map(|i| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(
+                        1_442_695_040_888_963_407 ^ (i as u64) ^ ((col_idx as u64) << 32),
+                    );
+                    2.0 * (((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))) - 1.0
+                })
+                .collect()
+        })
+        .collect();
     let _ = mgs_qr_columns(&mut cols);
     cols
 }
 
-/// Two-pass Modified Gram–Schmidt QR factorization of `cols` ($m$ vectors in $\mathbb{R}^n$).
-/// Overwrites `cols` with orthonormal $Q$ and returns upper-triangular $R \in \mathbb{R}^{m \times m}$.
 fn mgs_qr_columns(cols: &mut [Vec<f64>]) -> Vec<f64> {
     let m = cols.len();
     if m == 0 {
         return Vec::new();
     }
-    let n = cols[0].len();
-    let mut r_mat = vec![0.0f64; m * m];
+    let (n, mut r_mat) = (cols[0].len(), vec![0.0f64; m * m]);
     for j in 0..m {
         for _ in 0..2 {
             for i in 0..j {
                 let dot: f64 = cols[i].iter().zip(&cols[j]).map(|(&a, &b)| a * b).sum();
                 r_mat[i * m + j] += dot;
                 for k in 0..n {
-                    let qik = cols[i][k];
-                    cols[j][k] -= dot * qik;
+                    cols[j][k] -= dot * cols[i][k];
                 }
             }
         }
         let nrm = cols[j].iter().map(|v| v * v).sum::<f64>().sqrt();
         if nrm.is_finite() && nrm > 1e-15 {
             r_mat[j * m + j] = nrm;
-            let inv = 1.0 / nrm;
             for x in &mut cols[j] {
-                *x *= inv;
+                *x /= nrm;
             }
         } else {
             r_mat[j * m + j] = 0.0;
@@ -296,48 +482,29 @@ fn mgs_qr_columns(cols: &mut [Vec<f64>]) -> Vec<f64> {
 }
 
 fn mat_mul_sq(a: &[f64], b: &[f64], m: usize) -> Vec<f64> {
-    let mut c = vec![0.0f64; m * m];
-    for i in 0..m {
-        for k in 0..m {
-            let aik = a[i * m + k];
-            for j in 0..m {
-                c[i * m + j] += aik * b[k * m + j];
-            }
-        }
-    }
-    c
+    (0..m * m)
+        .map(|idx| {
+            let (i, j) = (idx / m, idx % m);
+            (0..m).map(|k| a[i * m + k] * b[k * m + j]).sum()
+        })
+        .collect()
 }
 
 fn mat_transpose_sq(a: &[f64], m: usize) -> Vec<f64> {
-    let mut t = vec![0.0f64; m * m];
-    for i in 0..m {
-        for j in 0..m {
-            t[j * m + i] = a[i * m + j];
-        }
-    }
-    t
+    (0..m * m).map(|idx| a[(idx % m) * m + (idx / m)]).collect()
 }
 
 fn mat_vec_sq(a: &[f64], x: &[f64], m: usize) -> Vec<f64> {
-    let mut y = vec![0.0f64; m];
-    for i in 0..m {
-        let mut s = 0.0;
-        for j in 0..m {
-            s += a[i * m + j] * x[j];
-        }
-        y[i] = s;
-    }
-    y
+    (0..m)
+        .map(|i| (0..m).map(|j| a[i * m + j] * x[j]).sum())
+        .collect()
 }
 
 fn cholesky_small(a: &[f64], m: usize) -> Option<Vec<f64>> {
     let mut l = vec![0.0f64; m * m];
     for i in 0..m {
         for j in 0..=i {
-            let mut sum = a[i * m + j];
-            for k in 0..j {
-                sum -= l[i * m + k] * l[j * m + k];
-            }
+            let sum = a[i * m + j] - (0..j).map(|k| l[i * m + k] * l[j * m + k]).sum::<f64>();
             if i == j {
                 if !(sum.is_finite() && sum > 1e-18) {
                     return None;
@@ -366,32 +533,19 @@ fn invert_small_spd(a: &[f64], m: usize) -> Vec<f64> {
                 return fac;
             }
         }
-        let mut id = vec![0.0f64; m * m];
-        for i in 0..m {
-            id[i * m + i] = 1.0;
-        }
-        id
+        (0..m * m)
+            .map(|idx| if idx / m == idx % m { 1.0 } else { 0.0 })
+            .collect()
     });
-
     let mut inv = vec![0.0f64; m * m];
     for col in 0..m {
         let mut x = vec![0.0f64; m];
         x[col] = 1.0;
         for i in 0..m {
-            let mut sum = x[i];
-            for k in 0..i {
-                sum -= l[i * m + k] * x[k];
-            }
-            x[i] = sum / l[i * m + i];
+            x[i] = (x[i] - (0..i).map(|k| l[i * m + k] * x[k]).sum::<f64>()) / l[i * m + i];
         }
         for i in (0..m).rev() {
-            let mut sum = x[i];
-            for k in (i + 1)..m {
-                sum -= l[k * m + i] * x[k];
-            }
-            x[i] = sum / l[i * m + i];
-        }
-        for i in 0..m {
+            x[i] = (x[i] - ((i + 1)..m).map(|k| l[k * m + i] * x[k]).sum::<f64>()) / l[i * m + i];
             inv[i * m + col] = x[i];
         }
     }
@@ -423,34 +577,30 @@ fn solve_nilsas_kkt_block_tridiag(
     }
 
     let n_if = k_seg - 1;
-    let mut a_blks = Vec::with_capacity(n_if);
-    let mut b_blks = Vec::with_capacity(n_if.saturating_sub(1));
-    let mut f_vecs = Vec::with_capacity(n_if);
-
+    let mut a_blks: Vec<Vec<f64>> = Vec::with_capacity(n_if);
+    let mut b_blks: Vec<Vec<f64>> = Vec::with_capacity(n_if.saturating_sub(1));
+    let mut f_vecs: Vec<Vec<f64>> = Vec::with_capacity(n_if);
     for k in 0..n_if {
         let r_next = &r_mats[k + 1];
-        let r_next_t = mat_transpose_sq(r_next, m);
         let r_cinv = mat_mul_sq(r_next, &c_inv[k + 1], m);
-        let r_cinv_rt = mat_mul_sq(&r_cinv, &r_next_t, m);
-
-        let mut a_k = vec![0.0f64; m * m];
-        for idx in 0..(m * m) {
-            a_k[idx] = c_inv[k][idx] + r_cinv_rt[idx];
-        }
-        a_blks.push(a_k);
-
+        let r_cinv_rt = mat_mul_sq(&r_cinv, &mat_transpose_sq(r_next, m), m);
+        a_blks.push(
+            c_inv[k]
+                .iter()
+                .zip(&r_cinv_rt)
+                .map(|(&a, &b)| a + b)
+                .collect(),
+        );
         if k + 1 < n_if {
-            let b_k: Vec<f64> = r_cinv.iter().map(|&v| -v).collect();
-            b_blks.push(b_k);
+            b_blks.push(r_cinv.iter().map(|&v| -v).collect());
         }
-
         let cinv_dk = mat_vec_sq(&c_inv[k], &d_vecs[k], m);
         let r_cinv_dnext = mat_vec_sq(&r_cinv, &d_vecs[k + 1], m);
-        let mut f_k = vec![0.0f64; m];
-        for j in 0..m {
-            f_k[j] = -b_vecs[k + 1][j] - cinv_dk[j] + r_cinv_dnext[j];
-        }
-        f_vecs.push(f_k);
+        f_vecs.push(
+            (0..m)
+                .map(|j| -b_vecs[k + 1][j] - cinv_dk[j] + r_cinv_dnext[j])
+                .collect(),
+        );
     }
 
     // Forward block Thomas sweep: D_k = A_k - B_{k-1}^T D_{k-1}^{-1} B_{k-1}.
@@ -458,23 +608,20 @@ fn solve_nilsas_kkt_block_tridiag(
     let mut g_vecs: Vec<Vec<f64>> = Vec::with_capacity(n_if);
     d_inv_blks.push(invert_small_spd(&a_blks[0], m));
     g_vecs.push(f_vecs[0].clone());
-
     for k in 1..n_if {
         let bt = mat_transpose_sq(&b_blks[k - 1], m);
         let bt_dinv = mat_mul_sq(&bt, &d_inv_blks[k - 1], m);
         let prod = mat_mul_sq(&bt_dinv, &b_blks[k - 1], m);
-        let mut d_k = vec![0.0f64; m * m];
-        for idx in 0..(m * m) {
-            d_k[idx] = a_blks[k][idx] - prod[idx];
-        }
+        let d_k: Vec<f64> = a_blks[k].iter().zip(&prod).map(|(&a, &b)| a - b).collect();
         d_inv_blks.push(invert_small_spd(&d_k, m));
-
         let g_corr = mat_vec_sq(&bt_dinv, &g_vecs[k - 1], m);
-        let mut g_k = vec![0.0f64; m];
-        for j in 0..m {
-            g_k[j] = f_vecs[k][j] - g_corr[j];
-        }
-        g_vecs.push(g_k);
+        g_vecs.push(
+            f_vecs[k]
+                .iter()
+                .zip(&g_corr)
+                .map(|(&a, &b)| a - b)
+                .collect(),
+        );
     }
 
     // Backward block substitution for Lagrange multipliers mu_0 .. mu_{n_if - 1}.
@@ -482,31 +629,24 @@ fn solve_nilsas_kkt_block_tridiag(
     mu[n_if - 1] = mat_vec_sq(&d_inv_blks[n_if - 1], &g_vecs[n_if - 1], m);
     for k in (0..(n_if - 1)).rev() {
         let b_mu = mat_vec_sq(&b_blks[k], &mu[k + 1], m);
-        let mut rhs = vec![0.0f64; m];
-        for j in 0..m {
-            rhs[j] = g_vecs[k][j] - b_mu[j];
-        }
+        let rhs: Vec<f64> = g_vecs[k].iter().zip(&b_mu).map(|(&a, &b)| a - b).collect();
         mu[k] = mat_vec_sq(&d_inv_blks[k], &rhs, m);
     }
 
     // Recover segment coefficients a_i = C_i^{-1} (R_i^T mu_{i-1} - mu_i - d_i).
     let mut a_vecs = Vec::with_capacity(k_seg);
     for i in 0..k_seg {
-        let mut rhs = vec![0.0f64; m];
+        let mut rhs: Vec<f64> = d_vecs[i].iter().map(|&v| -v).collect();
         if i > 0 {
-            let rt = mat_transpose_sq(&r_mats[i], m);
-            let rt_mu = mat_vec_sq(&rt, &mu[i - 1], m);
-            for j in 0..m {
-                rhs[j] += rt_mu[j];
+            let rt_mu = mat_vec_sq(&mat_transpose_sq(&r_mats[i], m), &mu[i - 1], m);
+            for (r, &v) in rhs.iter_mut().zip(&rt_mu) {
+                *r += v;
             }
         }
         if i < n_if {
-            for j in 0..m {
-                rhs[j] -= mu[i][j];
+            for (r, &v) in rhs.iter_mut().zip(&mu[i]) {
+                *r -= v;
             }
-        }
-        for j in 0..m {
-            rhs[j] -= d_vecs[i][j];
         }
         a_vecs.push(mat_vec_sq(&c_inv[i], &rhs, m));
     }
@@ -530,28 +670,25 @@ fn estimate_leading_lyapunov_probe(
     ctx: &mut AmortizedSolveCtx<'_>,
     block_cache: &mut StepBlockCache,
 ) -> SimSolveResult<(f64, usize)> {
-    let n = model.state_dim();
-    let t_len = model.num_steps();
+    let (n, t_len) = (model.state_dim(), model.num_steps());
     let seg_len = cfg.segment_steps.clamp(1, t_len);
     let mut w = deterministic_orthonormal_seed(n, 1)
         .pop()
         .unwrap_or_else(|| vec![1.0; n]);
-    let mut total_iters = 0usize;
-    let mut next_w = vec![0.0f64; n];
-
-    // Benettin warmup + measurement segments from the right end of the trajectory:
-    // the first segment filters out strongly contracting dissipative PDE transients before
-    // measuring asymptotic growth on up to 2 subsequent segments.
+    let (mut total_iters, mut next_w) = (0usize, vec![0.0f64; n]);
     let num_probe_segs = (t_len / seg_len).clamp(1, 3);
-    let mut log_growth_sum = 0.0f64;
-    let mut measured_steps = 0usize;
+    let (mut log_growth_sum, mut measured_steps) = (0.0f64, 0usize);
 
     for seg_idx in 0..num_probe_segs {
         let end = t_len - seg_idx * seg_len;
         let start = end.saturating_sub(seg_len);
         for step in (start..end).rev() {
-            let pde = model.implicit_operator(step);
-            let (zs, iters) = block_cache.solve_block(pde, &[w], ctx, cfg.enable_deflation)?;
+            let (zs, iters) = block_cache.solve_block(
+                model.implicit_operator(step),
+                &[w],
+                ctx,
+                cfg.enable_deflation,
+            )?;
             total_iters += iters;
             model.apply_explicit_jacobian_t(step, &zs[0], &mut next_w);
             w = next_w.clone();
@@ -561,13 +698,14 @@ fn estimate_leading_lyapunov_probe(
             log_growth_sum += norm.ln();
             measured_steps += end - start;
         }
-        let inv = 1.0 / norm;
         for x in &mut w {
-            *x *= inv;
+            *x /= norm;
         }
     }
-    let lam_est = log_growth_sum / (measured_steps.max(1) as f64 * cfg.dt.max(1e-12));
-    Ok((lam_est, total_iters))
+    Ok((
+        log_growth_sum / (measured_steps.max(1) as f64 * cfg.dt.max(1e-12)),
+        total_iters,
+    ))
 }
 
 /// Lyapunov-branched 4D control adjoint solver combining:
@@ -580,21 +718,15 @@ pub fn nilsas_block_deflated_adjoint(
     cfg: NilsasConfig,
     ctx: &mut AmortizedSolveCtx<'_>,
 ) -> SimSolveResult<NilsasAdjointResult> {
-    let n = model.state_dim();
-    let t_len = model.num_steps();
-    let n_p = model.param_dim();
+    let (n, t_len, n_p) = (model.state_dim(), model.num_steps(), model.param_dim());
     if n == 0 || t_len == 0 || !(cfg.dt.is_finite() && cfg.dt > 0.0) {
         return Err(SimSolveError::InvalidInput(
             "nilsas_block_deflated_adjoint requires positive state_dim, num_steps, and dt"
                 .to_owned(),
         ));
     }
-
-    let builds_before = ctx.cache.builds;
-    let hits_before = ctx.cache.hits;
-    let mut block_cache = StepBlockCache::new();
-    let mut total_pcg_iters = 0usize;
-
+    let (builds_before, hits_before) = (ctx.cache.builds, ctx.cache.hits);
+    let (mut block_cache, mut total_pcg_iters) = (StepBlockCache::new(), 0usize);
     let horizon = t_len as f64 * cfg.dt;
     let regime_used = match cfg.regime {
         LyapunovAdjointRegime::Auto => {
@@ -613,11 +745,8 @@ pub fn nilsas_block_deflated_adjoint(
     };
 
     if regime_used == LyapunovAdjointRegime::FiniteHorizonIft {
-        let mut lam = vec![0.0f64; n];
-        let mut next_lam = vec![0.0f64; n];
-        let mut g_buf = vec![0.0f64; n];
-        let mut param_grad = vec![0.0f64; n_p];
-        let mut max_adjoint_norm = 0.0f64;
+        let (mut lam, mut next_lam, mut g_buf) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        let (mut param_grad, mut max_adjoint_norm) = (vec![0.0; n_p], 0.0f64);
         for step in (0..t_len).rev() {
             let pde = model.implicit_operator(step);
             let (zs, iters) = block_cache.solve_block(pde, &[lam], ctx, cfg.enable_deflation)?;
@@ -625,11 +754,11 @@ pub fn nilsas_block_deflated_adjoint(
             model.param_sensitivity_dot(step, &zs[0], true, &mut param_grad);
             model.apply_explicit_jacobian_t(step, &zs[0], &mut next_lam);
             model.objective_state_grad(step, &mut g_buf);
-            for i in 0..n {
-                next_lam[i] += g_buf[i];
+            for (nl, &gb) in next_lam.iter_mut().zip(&g_buf) {
+                *nl += gb;
             }
-            let nrm = next_lam.iter().map(|v| v * v).sum::<f64>().sqrt();
-            max_adjoint_norm = max_adjoint_norm.max(nrm);
+            max_adjoint_norm =
+                max_adjoint_norm.max(next_lam.iter().map(|v| v * v).sum::<f64>().sqrt());
             lam = next_lam.clone();
         }
         let inv_t = 1.0 / (t_len as f64);
@@ -651,34 +780,32 @@ pub fn nilsas_block_deflated_adjoint(
     }
 
     // Long-horizon NILSAS shadowing with block-V_theta amortized deflation across p = M + 1 columns.
-    let m = cfg.num_unstable_modes.clamp(1, n);
-    let seg_len = cfg.segment_steps.max(1);
+    let (m, seg_len) = (cfg.num_unstable_modes.clamp(1, n), cfg.segment_steps.max(1));
     let k_seg = t_len.div_ceil(seg_len);
-
-    let mut c_mats = vec![vec![0.0f64; m * m]; k_seg];
-    let mut d_vecs = vec![vec![0.0f64; m]; k_seg];
-    let mut r_mats = vec![vec![0.0f64; m * m]; k_seg];
-    let mut b_vecs = vec![vec![0.0f64; m]; k_seg];
-    let mut phi_stars = vec![vec![0.0f64; n_p]; k_seg];
-    let mut psi_mats = vec![vec![0.0f64; m * n_p]; k_seg];
-    let mut lyap_log_sum = vec![0.0f64; m];
-
-    let mut v_star = vec![0.0f64; n];
-    let mut w_cols = deterministic_orthonormal_seed(n, m);
-    let mut g_buf = vec![0.0f64; n];
-    let mut next_vec = vec![0.0f64; n];
-    let mut max_adjoint_norm = 0.0f64;
+    let (mut c_mats, mut d_vecs, mut r_mats, mut b_vecs) = (
+        vec![vec![0.0; m * m]; k_seg],
+        vec![vec![0.0; m]; k_seg],
+        vec![vec![0.0; m * m]; k_seg],
+        vec![vec![0.0; m]; k_seg],
+    );
+    let (mut phi_stars, mut psi_mats, mut lyap_log_sum) = (
+        vec![vec![0.0; n_p]; k_seg],
+        vec![vec![0.0; m * n_p]; k_seg],
+        vec![0.0; m],
+    );
+    let (mut v_star, mut w_cols) = (vec![0.0; n], deterministic_orthonormal_seed(n, m));
+    let (mut g_buf, mut next_vec, mut max_adjoint_norm) = (vec![0.0; n], vec![0.0; n], 0.0f64);
 
     for seg in (0..k_seg).rev() {
-        let start = seg * seg_len;
-        let end = ((seg + 1) * seg_len).min(t_len);
-        let mut c_seg = vec![0.0f64; m * m];
-        let mut d_seg = vec![0.0f64; m];
-        let mut phi_seg = vec![0.0f64; n_p];
-        let mut psi_seg = vec![0.0f64; m * n_p];
+        let (start, end) = (seg * seg_len, ((seg + 1) * seg_len).min(t_len));
+        let (mut c_seg, mut d_seg, mut phi_seg, mut psi_seg) = (
+            vec![0.0; m * m],
+            vec![0.0; m],
+            vec![0.0; n_p],
+            vec![0.0; m * n_p],
+        );
 
         for step in (start..end).rev() {
-            // Stack block RHS = [v_star, w_0, ..., w_{m-1}] (p = m + 1 columns).
             let mut rhs_block = Vec::with_capacity(m + 1);
             rhs_block.push(v_star);
             rhs_block.extend(w_cols);
@@ -1269,6 +1396,147 @@ mod tests {
         assert_eq!(
             select_lyapunov_adjoint_regime(12.0, 0.9, 2.5),
             LyapunovAdjointRegime::LongHorizonNilsas
+        );
+    }
+
+    #[test]
+    fn step_block_cache_content_key_prevents_stale_aliasing_on_inplace_mutation() {
+        let c = CellComplex::from_grid_2d(6, 6, 1.0, 1.0).expect("grid");
+        let n = c.n0;
+        let hs = HodgeStar::unit(&c);
+        let k1 = c
+            .assemble_laplacian_0(&hs.star1, Some(&vec![1.0; n]))
+            .expect("K1");
+        let pos: Vec<[f32; 3]> = c
+            .node_pos
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let mut pde = GenericLinearProblem {
+            k_mat: k1,
+            free_mask: vec![true; n],
+            node_pos: pos,
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+        let mut def_cache = AmortizedDeflationCache::default();
+        let v_null = vec![vec![1.0; n]];
+        let mut ctx = AmortizedSolveCtx {
+            accel: &ZeroModelAccelerator,
+            cache: &mut def_cache,
+            v_null: &v_null,
+            local_precond: None,
+            tol: 1e-11,
+            max_iters: 400,
+        };
+        let mut step_cache = StepBlockCache::new();
+        let rhs = vec![
+            (0..n).map(|i| 1.0 + 0.1 * (i as f64)).collect::<Vec<_>>(),
+            (0..n).map(|i| ((i % 4) as f64) - 1.5).collect::<Vec<_>>(),
+        ];
+        let key_before = operator_content_key(&pde);
+        let (sol1, _) = step_cache
+            .solve_block(&pde, &rhs, &mut ctx, true)
+            .expect("s1");
+        assert_eq!(step_cache.last_key, Some(key_before));
+
+        // Mutate k_mat and free_mask IN-PLACE at the exact same address!
+        for v in &mut pde.k_mat.vals {
+            *v *= 3.5;
+        }
+        pde.free_mask[0] = false;
+        let key_after = operator_content_key(&pde);
+        assert_ne!(
+            key_before, key_after,
+            "in-place mutation must change content key"
+        );
+
+        let (sol2, _) = step_cache
+            .solve_block(&pde, &rhs, &mut ctx, true)
+            .expect("s2");
+        assert_eq!(step_cache.last_key, Some(key_after));
+        assert_eq!(sol2[0][0], 0.0, "pinned DOF 0 must stay 0");
+        assert!(
+            (sol2[0][5] - sol1[0][5]).abs() > 1e-3,
+            "mutated operator must not reuse stale solution"
+        );
+        // Verify K_mutated * sol2 == rhs on free DOFs.
+        for (x, b) in sol2.iter().zip(&rhs) {
+            let mut kx = vec![0.0; n];
+            pde.k_mat.apply(x, &mut kx).expect("apply");
+            let mut err2 = 0.0;
+            for i in 0..n {
+                if pde.free_mask[i] {
+                    err2 += (kx[i] - b[i]).powi(2);
+                }
+            }
+            assert!(
+                err2.sqrt() < 1e-9,
+                "mutated block residual too high: {}",
+                err2.sqrt()
+            );
+        }
+    }
+
+    #[test]
+    fn block_pcg_matches_scalar_pcg_beats_spmm_sweeps_and_handles_collinear_rank_deflation() {
+        let model = CoupledLorenzPdeModel::build(8, 8, 10, 0.015, 28.0);
+        let n = model.state_dim();
+        let (spec, basis) = model.build_pde_deflation_basis(8, 8);
+        let bnn = BnnDeflatedOperator::new(&spec, &basis, None, true);
+
+        // 4 RHS columns: 2 independent, 1 exact linear combination (collinear), 1 zero column!
+        let b0: Vec<f64> = (0..n).map(|i| (i as f64 * 0.37).sin()).collect();
+        let b1: Vec<f64> = (0..n).map(|i| (i as f64 * 0.19).cos()).collect();
+        let b2: Vec<f64> = b0
+            .iter()
+            .zip(&b1)
+            .map(|(x, y)| 2.5 * x - 1.25 * y)
+            .collect();
+        let b3 = vec![0.0; n];
+        let rhs_block = vec![b0, b1, b2, b3];
+
+        let (sols_blk, blk_sweeps) = solve_csr_block_pcg(
+            &model.pde.k_mat,
+            &model.pde.free_mask,
+            &rhs_block,
+            Some(&bnn),
+            1e-11,
+            400,
+        )
+        .expect("block pcg");
+
+        // Compare against sequential scalar PCG on all 4 columns.
+        let mut scalar_sweeps = 0usize;
+        for (j, b) in rhs_block.iter().enumerate() {
+            let mut x_scalar = vec![0.0; n];
+            let (it, _, _) = solve_csr_pcg_certified(
+                &model.pde.k_mat,
+                b,
+                &mut x_scalar,
+                Some(&bnn),
+                Some(&model.pde.free_mask),
+                1e-11,
+                400,
+            )
+            .expect("scalar pcg");
+            scalar_sweeps += it;
+            let diff = sols_blk[j]
+                .iter()
+                .zip(&x_scalar)
+                .map(|(a, c)| (a - c).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let norm = x_scalar.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0);
+            assert!(
+                diff / norm < 1e-9,
+                "Block-PCG col {j} mismatch vs scalar PCG: rel={:.3e}",
+                diff / norm
+            );
+        }
+        assert!(
+            blk_sweeps < scalar_sweeps,
+            "Block-PCG ({blk_sweeps} sweeps) must use fewer SpMM sweeps than scalar PCG ({scalar_sweeps})"
         );
     }
 }

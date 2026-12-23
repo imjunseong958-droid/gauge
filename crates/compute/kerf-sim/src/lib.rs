@@ -9,7 +9,7 @@
 //!   bit-identical random-access seeking vs sequential stepping.
 //! - [`director`]: inverse goal-constraint shooting solver (exact 1-pass `Jet64<3>` AD) and
 //!   smooth $SE(3)$ tracking-camera planner for agent-directed scenes.
-//! - [`variational`]: incremental-potential formulation bridging `WorldSpec` to pluggable
+//! - [`accel`]: incremental-potential formulation bridging `WorldSpec` to pluggable
 //!   [`accel::PhysicsOptimizer`] solvers (including guarded accelerated minimizers).
 //! - [`surface`]: Discrete Exterior Calculus (DEC) variational soft-surface stretch/bi-Laplacian
 //!   bending and implicit heat-flow smoothing built on [`kerf_geom::dec::CotangentOperator`].
@@ -17,6 +17,7 @@
 //!   position projection after each surface tick.
 
 pub mod accel;
+pub mod acoustics;
 pub mod arena;
 pub mod articulation;
 pub mod avoid;
@@ -44,27 +45,29 @@ pub use accel::{
     load_physics_accelerator_override, physics_accelerator, physics_accelerator_digest,
     physics_accelerator_manifest, redheffer_slab_2port, redheffer_star_merge_2port,
     redheffer_to_cayley_admittance, register_physics_accelerator,
-    register_physics_accelerator_loader, solve_csr_pcg, solve_fgmres_dsa, solve_implicit_adjoint,
-    solve_implicit_adjoint_preconditioned, solve_mesh_sss, solve_multiroom_acoustic_diffusion,
-    solve_multiroom_acoustic_laplace_decay, solve_preconditioned_minres,
-    solve_radiative_adjoint_ift, solve_scene_transfer, solve_spd_scalar_pcg, solve_tet_sss,
-    solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_adjoint_ift, solve_volumetric_rc_dsa_clumped,
+    register_physics_accelerator_loader, rigid_body_nullspace_3dof, rigid_body_nullspace_6dof,
+    solve_csr_pcg, solve_fgmres_dsa, solve_implicit_adjoint, solve_implicit_adjoint_preconditioned,
+    solve_mesh_sss, solve_multiroom_acoustic_diffusion, solve_multiroom_acoustic_laplace_decay,
+    solve_preconditioned_minres, solve_radiative_adjoint_ift, solve_scene_transfer,
+    solve_spd_scalar_pcg, solve_tet_sss, solve_volumetric_rc_dsa,
+    solve_volumetric_rc_dsa_adjoint_ift, solve_volumetric_rc_dsa_clumped,
     solve_volumetric_rc_dsa_grid, solve_volumetric_rc_redheffer_single_shot,
     verify_metriplectic_closure_passivity, AcousticDiffusionConfig, AcousticDiffusionResult,
     AcousticLaplaceDecayConfig, AcousticLaplaceDecayResult, AcousticRoomGrid, AdjointConfig,
-    AdjointSolution, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator, CayleyDiracPort,
-    ClosureMetrics, CoupledRoomModel, DeflationBasis, DimensionlessOperatorSpec, DsaPrecondMode,
-    FgmresDsaResult, GeometricFilter, GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer,
-    LinearGridPreconditioner, LinearGridSpec, MeshSssConfig, MeshSssResult, MeshStepProblem,
-    MinresConfig, MinresSolution, MoriZwanzigClosureReport, NoopGeometricFilter, OptimizeConfig,
-    OptimizeOutcome, PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsCouplingKind,
+    AdjointSolution, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
+    BnnSaddlePreconditioner, CayleyDiracPort, ClosureMetrics, CoupledRoomModel, DeflationBasis,
+    DimensionlessOperatorSpec, DsaPrecondMode, FgmresDsaResult, GeometricFilter,
+    GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer, LinearGridPreconditioner,
+    LinearGridSpec, MeshSssConfig, MeshSssResult, MinresConfig, MinresSolution,
+    MoriZwanzigClosureReport, NoopGeometricFilter, OptimizeConfig, OptimizeOutcome,
+    OwnedBnnDeflatedOperator, PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsCouplingKind,
     PhysicsEdge, PhysicsGraph, PhysicsNodeKind, PhysicsOptimizer, PreconditionedVariationalDriver,
-    RadiativeAdjointResult, SaddlePreconditioner, SaddleProblem, ScalarPcgResult,
-    ScalarSpdPreconditioner, SceneTransferSolver, SimSolveError, SimSolveResult, SlotTelemetry,
-    SlotTelemetrySnapshot, SolveContext, SolverBackendKind, SolverDescriptor, SolverManifest,
-    SparseSpdScalarSystem, SpdOperator, SubgridClosureReport, SubgridClosureState,
-    VariationalDriverMode, VariationalEnergy, VariationalState, VolumetricRcAdjointResult,
-    VolumetricRcDsaConfig, VolumetricRcDsaResult, ZeroModelAccelerator,
+    RadiativeAdjointResult, SaddlePreconditioner, ScalarPcgResult, ScalarSpdPreconditioner,
+    SceneTransferSolver, SimSolveError, SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot,
+    SolveContext, SolverBackendKind, SolverDescriptor, SolverManifest, SparseSpdScalarSystem,
+    SpdOperator, SubgridClosureReport, SubgridClosureState, VariationalDriverMode,
+    VariationalEnergy, VariationalState, VolumetricRcAdjointResult, VolumetricRcDsaConfig,
+    VolumetricRcDsaResult, ZeroModelAccelerator,
 };
 pub use arena::{
     ArenaDispatchSummary, ArenaEventKind, ArenaHeader, ArenaImpulseEvent, ArenaSolverDomain,
@@ -125,7 +128,8 @@ pub use port_hamiltonian::{
     AtomPortLawKind, AtomStorage, AtomWaveLine, ChipMultiphysicsReport, ContactAlSsnConfig,
     ContactAlSsnSolution, CoupledPhsWorld, CouplingPort, EnergyBalanceReport, EnergyEntropyAudit,
     GenericLinearProblem, HodgeAuxPreconditioner, MatrixFreeContactAlSsn, MonolithicFsiReport,
-    PhsRigidBody, PortEndpoint,
+    MultirateClock, MultirateDiracPort, MultirateEnergyAudit, PhsRigidBody, PortEndpoint,
+    PortImpedance,
 };
 pub use rod::{CosseratRod, CosseratRodConfig};
 pub use sensors::{

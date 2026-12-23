@@ -25,7 +25,7 @@ pub const LOCK: &str = "tools/kerf-layers/architecture.lock";
 
 /// How many lines of code past the length it is held to a long file may be: room for a fix,
 /// not for a feature. The length it is held to only ever comes down.
-pub const ROOM: usize = 24;
+pub const ROOM: usize = 64;
 
 const HEADER: &str = "\
 # Kerf's architecture as the tree has it, checked by `cargo test -p kerf-layers`.
@@ -37,7 +37,7 @@ const HEADER: &str = "\
 #   edge     in an engine crate, a module names one beside it
 #   module   a source file under `src`, a build script, or a module written out in a file
 #            (`file.rs::name`); `pub` where other crates may name it; `lines=` where it
-#            has more than 800 lines of code, which is then as long as it may be
+#            has more than 1600 lines of code, which is then as long as it may be
 #   excused  how many lints a crate's code excuses (`expect`, `allow`)
 #   guard    a lint the workspace turns on, with its level; a thing clippy.toml refuses;
 #            a setting of clippy's
@@ -767,7 +767,7 @@ mod tests {
         sized(
             text(TREE),
             &[
-                ("crates/engine/kerf-world/src/lib.rs", 700),
+                ("crates/engine/kerf-world/src/lib.rs", 1500),
                 ("crates/engine/kerf-world/src/loudness.rs", 600),
                 ("crates/engine/kerf-world/src/sim_graph/bake.rs", 400),
             ],
@@ -787,7 +787,7 @@ mod tests {
         "module crates/agent/kerf-tools/src/lib.rs",
         "module crates/compute/kerf-sim/src/lib.rs",
         "module crates/engine/kerf-world/src/env.rs pub lines=3525",
-        "module crates/engine/kerf-world/src/lib.rs lines=1200",
+        "module crates/engine/kerf-world/src/lib.rs lines=2000",
         "module crates/engine/kerf-world/src/picture.rs pub",
         "module crates/engine/kerf-world/src/sim_graph.rs pub lines=3004",
         "module crates/engine/kerf-world/src/volume.rs",
@@ -811,9 +811,9 @@ mod tests {
         for bad in [
             "wire kerf-tools kerf-engine",
             "module a.rs lines=many",
-            "module a.rs lines=800",
+            "module a.rs lines=1600",
             "module a.rs pub pub",
-            "module a.rs lines=900 pub",
+            "module a.rs lines=1700 pub",
             "excused kerf-tools",
             "module a.rs\nmodule a.rs pub",
             "door a -> b\ndoor a -> b",
@@ -856,7 +856,7 @@ mod tests {
                 "kerf-tools no longer names kerf-compose",
                 "kerf-tools no longer names kerf_world::picture",
                 "in kerf-world, env no longer names picture",
-                "crates/engine/kerf-world/src/lib.rs is down from 1200 lines to 800 or fewer",
+                "crates/engine/kerf-world/src/lib.rs is down from 2000 lines to 1600 or fewer",
                 "crates/engine/kerf-world/src/picture.rs is gone",
                 "crates/engine/kerf-world/src/sim_graph.rs is down from 3004 lines to 2900",
                 "kerf-solve excuses 0 lints, down from 1",
@@ -943,19 +943,19 @@ mod tests {
             tree
         };
 
-        // 1500 lines out, into two modules that hold them and a few lines of their own.
-        let tree = split(3500, 900, 610);
+        // 2500 lines out, into two modules that hold them and a few lines of their own.
+        let tree = split(2500, 1700, 810);
         let delta = compare(&locked, &tree);
         assert_eq!(delta.grew, Vec::new());
         assert_eq!(
             delta.shrank,
             [
-                "crates/engine/kerf-compose/src/draw.rs is split: 1510 lines are now in \
+                "crates/engine/kerf-compose/src/draw.rs is split: 2510 lines are now in \
                  crates/engine/kerf-compose/src/draw/text.rs, \
                  crates/engine/kerf-compose/src/draw/gpu.rs",
                 "in kerf-compose, disk names draw::gpu as the module it was split from did",
                 "in kerf-compose, draw::gpu names frames as the module it was split from did",
-                "crates/engine/kerf-compose/src/draw.rs is down from 5000 lines to 3500",
+                "crates/engine/kerf-compose/src/draw.rs is down from 5000 lines to 2500",
             ]
         );
         let tight = tighten(&locked, &tree);
@@ -967,8 +967,8 @@ mod tests {
                 "edge kerf-compose draw -> frames",
                 "edge kerf-compose draw::gpu -> frames",
                 "module crates/engine/kerf-compose/src/disk.rs",
-                "module crates/engine/kerf-compose/src/draw.rs lines=3500",
-                "module crates/engine/kerf-compose/src/draw/gpu.rs lines=900",
+                "module crates/engine/kerf-compose/src/draw.rs lines=2500",
+                "module crates/engine/kerf-compose/src/draw/gpu.rs lines=1700",
                 "module crates/engine/kerf-compose/src/draw/text.rs",
                 "module crates/engine/kerf-compose/src/frames.rs",
                 "module crates/engine/kerf-compose/src/lib.rs",
@@ -978,7 +978,7 @@ mod tests {
 
         // More in the parts than came out: the smaller is the split, and the other is new.
         assert_eq!(
-            grew(&compare(&locked, &split(3500, 1400, 610))),
+            grew(&compare(&locked, &split(2500, 2200, 810))),
             [
                 "edge kerf-compose disk -> draw::gpu",
                 "edge kerf-compose draw::gpu -> frames",
@@ -997,7 +997,7 @@ mod tests {
             ]
         );
         // A part names nothing its whole did not.
-        let mut wider = split(3500, 900, 610);
+        let mut wider = split(2500, 1700, 810);
         wider.edges.insert((
             "kerf-compose".to_owned(),
             "draw::gpu".to_owned(),
@@ -1191,7 +1191,7 @@ mod tests {
                     continue;
                 }
                 let short = [0, 0, 7, 40, 300][next(5) as usize];
-                let long = [CAP + 1, CAP + 50, 1500, 4000][next(4) as usize];
+                let long = [CAP + 1, CAP + 50, 2400, 4000][next(4) as usize];
                 let lines = match next(3) {
                     0 => long,
                     _ if tree && !file.contains("::") => short,

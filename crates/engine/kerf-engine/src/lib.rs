@@ -66,5 +66,4 @@ pub fn init_unified_backends() {
         kerf_geode::GeodeLoader,
     ));
     kerf_sim::accel::register_physics_accelerator(kerf_geode::init_default_physics_accelerator());
-    kerf_audio::register_room_transfer_solver(kerf_sim::accel::solve_scene_transfer);
 }

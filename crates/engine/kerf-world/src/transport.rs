@@ -6,7 +6,7 @@
 //!   without their bias: the reference a render model learns to make of them.
 //! - **1–2 Bounce Specular Reflection & Fresnel/Snell Transmission** (`ior`, `transmission`).
 //! - **3D Mesh Subsurface Scattering** via `kerf_sim::accel::solve_mesh_sss` (automatically
-//!   accelerated by `GEODE 0002` when installed).
+//!   accelerated by `GEODE 0006` when installed).
 
 mod paths;
 mod rc_gi;
@@ -736,7 +736,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
         )
     });
 
-    // 3. 3D Mesh Screened-Poisson Subsurface Scattering (GEODE 0002 accelerated when active).
+    // 3. 3D Mesh Screened-Poisson Subsurface Scattering (GEODE 0006 accelerated when active).
     let gi_lookup: Option<&dyn GiIrradianceLookup> =
         gi_cache.as_ref().map(|g| g as &dyn GiIrradianceLookup);
     let sss_vertex_rad = if input.config.enable_sss {

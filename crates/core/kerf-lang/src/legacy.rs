@@ -174,6 +174,7 @@ fn world_of_anchor(says: &Map<String, Json>) -> World {
                 Some(entity(Id::new(id.as_str()).ok()?, record.as_object()?))
             })
             .collect(),
+        ..World::default()
     }
 }
 

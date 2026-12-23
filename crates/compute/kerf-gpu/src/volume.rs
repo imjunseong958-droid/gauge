@@ -80,68 +80,9 @@ impl Kernels {
     }
 }
 
-/// Read-only view of one Layer-0 sparse $8^3$ volume's flat block table and active blocks.
-#[derive(Clone, Copy, Debug)]
-pub struct SparseVolumeView<'a> {
-    pub dims: [u32; 3],
-    pub block_dims: [u32; 3],
-    pub origin: [f32; 3],
-    pub voxel_size: f32,
-    pub background: f32,
-    pub block_index: &'a [u32],
-    pub blocks_flat: &'a [f32],
-}
-
-/// Optional solved 3D multi-scattering RC-DSA fluence field $J(\mathbf{x})$ uploaded to the GPU
-/// volume raymarcher to replace flat unshadowed ambient fill.
-#[derive(Clone, Copy, Debug)]
-pub struct DenseFluenceView<'a> {
-    pub dims: [u32; 3],
-    pub origin: [f32; 3],
-    pub voxel_size: f32,
-    /// Per-voxel linear RGB mean intensity `[r, g, b]` in `z * ny * nx + y * nx + x` order.
-    pub fluence_rgb: &'a [[f32; 3]],
-}
-
-/// Output shading pass mode for [`Gpu::raymarch_sparse_volume`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum VolumeShadeMode {
-    Picture = 0,
-    FlatId = 1,
-    Depth = 2,
-    /// Linear Academy ACEScg 7-channel EXR AOV mode (`R, G, B, A` + `out_aov = [depth.Z, density, emission, 0]`).
-    AcesCgExr = 3,
-}
-
-/// Camera, affine transform, lighting, and scattering parameters for [`Gpu::raymarch_sparse_volume`].
-#[derive(Clone, Copy, Debug)]
-pub struct VolumeRaymarchParams {
-    pub width: u32,
-    pub height: u32,
-    pub cam_right: [f32; 3],
-    pub cam_down: [f32; 3],
-    pub cam_forward: [f32; 3],
-    pub cam_center: [f32; 2],
-    pub cam_focal: f32,
-    pub cam_height: f32,
-    pub near_times_height: f32,
-    pub eye_vol: [f32; 3],
-    /// 3×3 linear transform mapping world ray directions to volume-space vectors (row-major).
-    pub world_to_vol: [[f32; 3]; 3],
-    pub light_dir_vol: [f32; 3],
-    pub key_color: [f32; 3],
-    pub ambient: [f32; 3],
-    pub albedo: [f32; 3],
-    pub flat_id: [f32; 3],
-    pub shade_mode: VolumeShadeMode,
-    pub micro_step: f32,
-    pub extinction: f32,
-    pub phase_g: f32,
-    pub shadow_steps: u32,
-    pub blackbody_t0: f32,
-    pub blackbody_scale: f32,
-}
+pub use kerf_raster::volume::{
+    DenseFluenceView, SparseVolumeView, VolumeRaymarchParams, VolumeShadeMode,
+};
 
 /// GPU uniform layout matching `struct VolumeUniforms` in `volume.wgsl` (21 × 16 = 336 bytes).
 #[repr(C)]

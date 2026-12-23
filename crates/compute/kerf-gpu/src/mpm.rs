@@ -154,6 +154,23 @@ impl GpuSolidSdf {
         }
     }
 
+    pub fn cup(
+        pos: [f32; 3],
+        rot_quat: [f32; 4],
+        dims: [f32; 4],
+        vel: [f32; 3],
+        friction: f32,
+        margin: f32,
+    ) -> Self {
+        Self {
+            pos_kind: [pos[0], pos[1], pos[2], 3.0],
+            rot_quat,
+            extents_fric: [dims[0], dims[1], dims[2], friction],
+            vel_margin: [vel[0], vel[1], vel[2], margin],
+            env_meta: [u32::MAX, dims[3].to_bits(), 0, 0],
+        }
+    }
+
     /// Scope this solid boundary to a single environment index inside a batched MPM dispatch.
     pub fn with_env(mut self, env_id: u32) -> Self {
         self.env_meta[0] = env_id;
@@ -187,6 +204,20 @@ pub enum MpmGpuMaterial {
         lambda: f32,
         critical_compression: f32,
         critical_stretch: f32,
+        hardening: f32,
+    },
+    /// Drucker–Prager granular Sand (Klar et al. 2016) with GPU Hencky log-strain cone projection.
+    Sand {
+        mu: f32,
+        lambda: f32,
+        friction_angle_deg: f32,
+        cohesion: f32,
+    },
+    /// Von Mises (J2) elasto-plastic Metal with GPU Hencky deviatoric return mapping.
+    Metal {
+        mu: f32,
+        lambda: f32,
+        yield_stress: f32,
         hardening: f32,
     },
 }
@@ -384,6 +415,27 @@ fn build_uniforms(params: &MpmBatchParams, total_particles: u32, solid_count: u3
                 hardening.max(0.0),
                 0.0,
             ],
+        ),
+        MpmGpuMaterial::Sand {
+            mu,
+            lambda,
+            friction_angle_deg,
+            cohesion,
+        } => {
+            let sin_phi = friction_angle_deg.clamp(5.0, 60.0).to_radians().sin();
+            let alpha = (2.0_f32 / 3.0).sqrt() * (2.0 * sin_phi / (3.0 - sin_phi));
+            (3u32, mu, lambda, [alpha, cohesion.max(0.0), 0.0, 0.0])
+        }
+        MpmGpuMaterial::Metal {
+            mu,
+            lambda,
+            yield_stress,
+            hardening,
+        } => (
+            4u32,
+            mu,
+            lambda,
+            [yield_stress.max(1.0), hardening.max(0.0), 0.0, 0.0],
         ),
     };
     MpmUniforms {
@@ -862,24 +914,17 @@ fn bspline_w_cpu(k: usize, f: f32) -> f32 {
 }
 
 fn m3_mul_cpu(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
-    let mut out = [0.0f32; 9];
-    for r in 0..3 {
-        for c in 0..3 {
-            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
-        }
-    }
-    out
+    std::array::from_fn(|k| {
+        let (r, c) = (k / 3, k % 3);
+        a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+    })
 }
 
 fn m3_mul_t_cpu(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
-    let mut out = [0.0f32; 9];
-    for r in 0..3 {
-        for c in 0..3 {
-            out[r * 3 + c] =
-                a[r * 3] * b[c * 3] + a[r * 3 + 1] * b[c * 3 + 1] + a[r * 3 + 2] * b[c * 3 + 2];
-        }
-    }
-    out
+    std::array::from_fn(|k| {
+        let (r, c) = (k / 3, k % 3);
+        a[r * 3] * b[c * 3] + a[r * 3 + 1] * b[c * 3 + 1] + a[r * 3 + 2] * b[c * 3 + 2]
+    })
 }
 
 fn m3_det_cpu(f: &[f32; 9]) -> f32 {
@@ -888,42 +933,31 @@ fn m3_det_cpu(f: &[f32; 9]) -> f32 {
 }
 
 fn svd3_jacobi_cpu(f: &[f32; 9]) -> ([f32; 9], [f32; 3], [f32; 9]) {
-    let mut s00 = f[0] * f[0] + f[3] * f[3] + f[6] * f[6];
-    let mut s01 = f[0] * f[1] + f[3] * f[4] + f[6] * f[7];
-    let mut s02 = f[0] * f[2] + f[3] * f[5] + f[6] * f[8];
-    let mut s11 = f[1] * f[1] + f[4] * f[4] + f[7] * f[7];
-    let mut s12 = f[1] * f[2] + f[4] * f[5] + f[7] * f[8];
-    let mut s22 = f[2] * f[2] + f[5] * f[5] + f[8] * f[8];
+    let mut s = [
+        [
+            f[0] * f[0] + f[3] * f[3] + f[6] * f[6],
+            f[0] * f[1] + f[3] * f[4] + f[6] * f[7],
+            f[0] * f[2] + f[3] * f[5] + f[6] * f[8],
+        ],
+        [
+            0.0,
+            f[1] * f[1] + f[4] * f[4] + f[7] * f[7],
+            f[1] * f[2] + f[4] * f[5] + f[7] * f[8],
+        ],
+        [0.0, 0.0, f[2] * f[2] + f[5] * f[5] + f[8] * f[8]],
+    ];
+    s[1][0] = s[0][1];
+    s[2][0] = s[0][2];
+    s[2][1] = s[1][2];
 
     let mut v = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
     for _ in 0..5 {
-        if s01.abs() > 1e-7 {
-            let tau = (s11 - s00) / (2.0 * s01);
-            let t = if tau >= 0.0 {
-                1.0 / (tau + (1.0 + tau * tau).sqrt())
-            } else {
-                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-            };
-            let c = 1.0 / (1.0 + t * t).sqrt();
-            let sn = t * c;
-            let ns00 = s00 - t * s01;
-            let ns11 = s11 + t * s01;
-            let ns02 = c * s02 - sn * s12;
-            let ns12 = sn * s02 + c * s12;
-            s00 = ns00;
-            s11 = ns11;
-            s01 = 0.0;
-            s02 = ns02;
-            s12 = ns12;
-            for r in 0..3 {
-                let a = v[r * 3];
-                let b = v[r * 3 + 1];
-                v[r * 3] = c * a - sn * b;
-                v[r * 3 + 1] = sn * a + c * b;
+        for (p, q, k) in [(0, 1, 2), (0, 2, 1), (1, 2, 0)] {
+            let spq = s[p][q];
+            if spq.abs() <= 1e-7 {
+                continue;
             }
-        }
-        if s02.abs() > 1e-7 {
-            let tau = (s22 - s00) / (2.0 * s02);
+            let tau = (s[q][q] - s[p][p]) / (2.0 * spq);
             let t = if tau >= 0.0 {
                 1.0 / (tau + (1.0 + tau * tau).sqrt())
             } else {
@@ -931,45 +965,19 @@ fn svd3_jacobi_cpu(f: &[f32; 9]) -> ([f32; 9], [f32; 3], [f32; 9]) {
             };
             let c = 1.0 / (1.0 + t * t).sqrt();
             let sn = t * c;
-            let ns00 = s00 - t * s02;
-            let ns22 = s22 + t * s02;
-            let ns01 = c * s01 - sn * s12;
-            let ns12 = sn * s01 + c * s12;
-            s00 = ns00;
-            s22 = ns22;
-            s02 = 0.0;
-            s01 = ns01;
-            s12 = ns12;
+            s[p][p] -= t * spq;
+            s[q][q] += t * spq;
+            s[p][q] = 0.0;
+            s[q][p] = 0.0;
+            let (spk, sqk) = (c * s[p][k] - sn * s[q][k], sn * s[p][k] + c * s[q][k]);
+            s[p][k] = spk;
+            s[k][p] = spk;
+            s[q][k] = sqk;
+            s[k][q] = sqk;
             for r in 0..3 {
-                let a = v[r * 3];
-                let b = v[r * 3 + 2];
-                v[r * 3] = c * a - sn * b;
-                v[r * 3 + 2] = sn * a + c * b;
-            }
-        }
-        if s12.abs() > 1e-7 {
-            let tau = (s22 - s11) / (2.0 * s12);
-            let t = if tau >= 0.0 {
-                1.0 / (tau + (1.0 + tau * tau).sqrt())
-            } else {
-                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-            };
-            let c = 1.0 / (1.0 + t * t).sqrt();
-            let sn = t * c;
-            let ns11 = s11 - t * s12;
-            let ns22 = s22 + t * s12;
-            let ns01 = c * s01 - sn * s02;
-            let ns02 = sn * s01 + c * s02;
-            s11 = ns11;
-            s22 = ns22;
-            s12 = 0.0;
-            s01 = ns01;
-            s02 = ns02;
-            for r in 0..3 {
-                let a = v[r * 3 + 1];
-                let b = v[r * 3 + 2];
-                v[r * 3 + 1] = c * a - sn * b;
-                v[r * 3 + 2] = sn * a + c * b;
+                let (a, b) = (v[r * 3 + p], v[r * 3 + q]);
+                v[r * 3 + p] = c * a - sn * b;
+                v[r * 3 + q] = sn * a + c * b;
             }
         }
     }
@@ -1134,12 +1142,8 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                     let r_m = m3_mul_t_cpu(&u_m, &v_m);
                     let j = m3_det_cpu(&f).max(0.1);
                     let harden = (hardening * (1.0 - state.jp[pi])).clamp(-6.0, 6.0).exp();
-                    let mu_h = mu * harden;
-                    let lam_h = lambda * harden;
-                    let mut f_minus_r = [0.0f32; 9];
-                    for k in 0..9 {
-                        f_minus_r[k] = f[k] - r_m[k];
-                    }
+                    let (mu_h, lam_h) = (mu * harden, lambda * harden);
+                    let f_minus_r: [f32; 9] = std::array::from_fn(|k| f[k] - r_m[k]);
                     let corot = m3_mul_t_cpu(&f_minus_r, &f);
                     let p_vol = lam_h * j * (j - 1.0);
                     for k in 0..9 {
@@ -1149,20 +1153,22 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                     s[4] += scale * p_vol;
                     s[8] += scale * p_vol;
                 }
+                MpmGpuMaterial::Sand { mu, lambda, .. }
+                | MpmGpuMaterial::Metal { mu, lambda, .. } => {
+                    let f: [f32; 9] = state.f_mat[cb..cb + 9].try_into().unwrap();
+                    let (u_m, sig, _) = svd3_jacobi_cpu(&f);
+                    let e = sig.map(|sv| sv.max(1e-4).ln());
+                    let tr = e[0] + e[1] + e[2];
+                    let d = e.map(|ek| scale * (2.0 * mu * ek + lambda * tr));
+                    let ud: [f32; 9] = std::array::from_fn(|k| u_m[k] * d[k % 3]);
+                    s = m3_mul_t_cpu(&ud, &u_m);
+                }
             }
-            let mut q = [0.0f32; 9];
-            for k in 0..9 {
-                q[k] = s[k] + mass * state.c_mat[cb + k];
-            }
-            let gx = (pm[0] - params.origin[0]) * inv_dx;
-            let gy = (pm[1] - params.origin[1]) * inv_dx;
-            let gz = (pm[2] - params.origin[2]) * inv_dx;
-            let bx = (gx - 0.5).floor() as i32;
-            let by = (gy - 0.5).floor() as i32;
-            let bz = (gz - 0.5).floor() as i32;
-            let fx = gx - bx as f32;
-            let fy = gy - by as f32;
-            let fz = gz - bz as f32;
+            let q: [f32; 9] = std::array::from_fn(|k| s[k] + mass * state.c_mat[cb + k]);
+            let g = [0, 1, 2].map(|a| (pm[a] - params.origin[a]) * inv_dx);
+            let b = g.map(|v| (v - 0.5).floor() as i32);
+            let [fx, fy, fz] = [0, 1, 2].map(|a| g[a] - b[a] as f32);
+            let [bx, by, bz] = b;
             let mv = [mass * vv[0], mass * vv[1], mass * vv[2]];
 
             for dz in 0..3 {
@@ -1170,16 +1176,14 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                 if iz < 0 || iz >= nz as i32 {
                     continue;
                 }
-                let wz = bspline_w_cpu(dz, fz);
-                let dpos_z = (dz as f32 - fz) * dx;
+                let (wz, dpos_z) = (bspline_w_cpu(dz, fz), (dz as f32 - fz) * dx);
                 let base_z = env_cell_base + iz as usize * stride_z;
                 for dy in 0..3 {
                     let iy = by + dy as i32;
                     if iy < 0 || iy >= ny as i32 {
                         continue;
                     }
-                    let w_yz = bspline_w_cpu(dy, fy) * wz;
-                    let dpos_y = (dy as f32 - fy) * dx;
+                    let (w_yz, dpos_y) = (bspline_w_cpu(dy, fy) * wz, (dy as f32 - fy) * dx);
                     let base_yz = base_z + iy as usize * nx;
                     for dx_i in 0..3 {
                         let ix = bx + dx_i as i32;
@@ -1192,17 +1196,16 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                         }
                         let dpos_x = (dx_i as f32 - fx) * dx;
                         let gbase = (base_yz + ix as usize) * 4;
-                        let dm = w * mass;
-                        let dpx = w * (mv[0] + q[0] * dpos_x + q[1] * dpos_y + q[2] * dpos_z);
-                        let dpy = w * (mv[1] + q[3] * dpos_x + q[4] * dpos_y + q[5] * dpos_z);
-                        let dpz = w * (mv[2] + q[6] * dpos_x + q[7] * dpos_y + q[8] * dpos_z);
-                        grid_fixed[gbase] = grid_fixed[gbase].wrapping_add(encode_fixed_cpu(dm));
-                        grid_fixed[gbase + 1] =
-                            grid_fixed[gbase + 1].wrapping_add(encode_fixed_cpu(dpx));
-                        grid_fixed[gbase + 2] =
-                            grid_fixed[gbase + 2].wrapping_add(encode_fixed_cpu(dpy));
-                        grid_fixed[gbase + 3] =
-                            grid_fixed[gbase + 3].wrapping_add(encode_fixed_cpu(dpz));
+                        let vals = [
+                            w * mass,
+                            w * (mv[0] + q[0] * dpos_x + q[1] * dpos_y + q[2] * dpos_z),
+                            w * (mv[1] + q[3] * dpos_x + q[4] * dpos_y + q[5] * dpos_z),
+                            w * (mv[2] + q[6] * dpos_x + q[7] * dpos_y + q[8] * dpos_z),
+                        ];
+                        for (off, val) in vals.into_iter().enumerate() {
+                            grid_fixed[gbase + off] =
+                                grid_fixed[gbase + off].wrapping_add(encode_fixed_cpu(val));
+                        }
                     }
                 }
             }
@@ -1331,49 +1334,7 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                     state.f_mat[cb] = j_new;
                     state.jp[pi] = j_new;
                 }
-                MpmGpuMaterial::NeoHookean { .. } => {
-                    let a = [
-                        1.0 + dt * c[0],
-                        dt * c[1],
-                        dt * c[2],
-                        dt * c[3],
-                        1.0 + dt * c[4],
-                        dt * c[5],
-                        dt * c[6],
-                        dt * c[7],
-                        1.0 + dt * c[8],
-                    ];
-                    let f: [f32; 9] = state.f_mat[cb..cb + 9].try_into().unwrap();
-                    let mut f_new = m3_mul_cpu(&a, &f);
-                    let det_f = m3_det_cpu(&f_new);
-                    let max_f = f_new.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-                    if det_f < 0.25 || det_f > 4.0 || max_f > 4.0 {
-                        let (u_m, sig, v_m) = svd3_jacobi_cpu(&f_new);
-                        let sc = [
-                            sig[0].clamp(0.25, 4.0),
-                            sig[1].clamp(0.25, 4.0),
-                            sig[2].clamp(0.25, 4.0),
-                        ];
-                        let us = [
-                            u_m[0] * sc[0],
-                            u_m[1] * sc[1],
-                            u_m[2] * sc[2],
-                            u_m[3] * sc[0],
-                            u_m[4] * sc[1],
-                            u_m[5] * sc[2],
-                            u_m[6] * sc[0],
-                            u_m[7] * sc[1],
-                            u_m[8] * sc[2],
-                        ];
-                        f_new = m3_mul_t_cpu(&us, &v_m);
-                    }
-                    state.f_mat[cb..cb + 9].copy_from_slice(&f_new);
-                }
-                MpmGpuMaterial::Snow {
-                    critical_compression,
-                    critical_stretch,
-                    ..
-                } => {
+                _ => {
                     let a = [
                         1.0 + dt * c[0],
                         dt * c[1],
@@ -1386,30 +1347,91 @@ pub fn step_mpm_batch_cpu(params: &MpmBatchParams, state: &mut MpmBatchState) {
                         1.0 + dt * c[8],
                     ];
                     let f_old: [f32; 9] = state.f_mat[cb..cb + 9].try_into().unwrap();
-                    let f_trial = m3_mul_cpu(&a, &f_old);
-                    let (u_m, sig, v_m) = svd3_jacobi_cpu(&f_trial);
-                    let smin = (1.0 - critical_compression).clamp(0.5, 0.999);
-                    let smax = (1.0 + critical_stretch).clamp(1.001, 1.5);
-                    let sc = [
-                        sig[0].clamp(smin, smax),
-                        sig[1].clamp(smin, smax),
-                        sig[2].clamp(smin, smax),
-                    ];
-                    let old_det = sig[0] * sig[1] * sig[2];
-                    let new_det = (sc[0] * sc[1] * sc[2]).max(1e-4);
-                    state.jp[pi] = (state.jp[pi] * (old_det / new_det)).clamp(0.1, 20.0);
-                    let us = [
-                        u_m[0] * sc[0],
-                        u_m[1] * sc[1],
-                        u_m[2] * sc[2],
-                        u_m[3] * sc[0],
-                        u_m[4] * sc[1],
-                        u_m[5] * sc[2],
-                        u_m[6] * sc[0],
-                        u_m[7] * sc[1],
-                        u_m[8] * sc[2],
-                    ];
-                    state.f_mat[cb..cb + 9].copy_from_slice(&m3_mul_t_cpu(&us, &v_m));
+                    let mut f_new = m3_mul_cpu(&a, &f_old);
+                    let recon = |u_m: &[f32; 9], sc: [f32; 3], v_m: &[f32; 9]| {
+                        let us: [f32; 9] = std::array::from_fn(|k| u_m[k] * sc[k % 3]);
+                        m3_mul_t_cpu(&us, v_m)
+                    };
+                    match params.material {
+                        MpmGpuMaterial::NeoHookean { .. } => {
+                            let det_f = m3_det_cpu(&f_new);
+                            let max_f = f_new.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                            if det_f < 0.25 || det_f > 4.0 || max_f > 4.0 {
+                                let (u_m, sig, v_m) = svd3_jacobi_cpu(&f_new);
+                                f_new = recon(&u_m, sig.map(|v| v.clamp(0.25, 4.0)), &v_m);
+                            }
+                        }
+                        MpmGpuMaterial::Snow {
+                            critical_compression,
+                            critical_stretch,
+                            ..
+                        } => {
+                            let (u_m, sig, v_m) = svd3_jacobi_cpu(&f_new);
+                            let (lo, hi) = (
+                                (1.0 - critical_compression).clamp(0.5, 0.999),
+                                (1.0 + critical_stretch).clamp(1.001, 1.5),
+                            );
+                            let sc = sig.map(|v| v.clamp(lo, hi));
+                            state.jp[pi] = (state.jp[pi]
+                                * ((sig[0] * sig[1] * sig[2]) / (sc[0] * sc[1] * sc[2]).max(1e-4)))
+                            .clamp(0.1, 20.0);
+                            f_new = recon(&u_m, sc, &v_m);
+                        }
+                        MpmGpuMaterial::Sand {
+                            mu,
+                            lambda,
+                            friction_angle_deg,
+                            cohesion,
+                        } => {
+                            let (u_m, sig, v_m) = svd3_jacobi_cpu(&f_new);
+                            let e = sig.map(|v| v.clamp(1e-4, 1e2).ln());
+                            let tr = e[0] + e[1] + e[2];
+                            let bulk3 = (3.0 * lambda + 2.0 * mu).max(1e-6);
+                            let e_coh = cohesion.max(0.0) / bulk3;
+                            let tr_eff = tr - e_coh;
+                            let eh = e.map(|v| v - tr / 3.0);
+                            let eh_n = (eh[0] * eh[0] + eh[1] * eh[1] + eh[2] * eh[2]).sqrt();
+                            let sp = friction_angle_deg.clamp(5.0, 60.0).to_radians().sin();
+                            let alpha = (2.0_f32 / 3.0).sqrt() * (2.0 * sp / (3.0 - sp));
+                            let ep = if tr_eff > 0.0 || eh_n <= 1e-6 {
+                                [e_coh / 3.0; 3]
+                            } else {
+                                let dg = eh_n + (bulk3 / (2.0 * mu).max(1e-6)) * alpha * tr_eff;
+                                if dg > 0.0 {
+                                    eh.map(|v| tr / 3.0 + v * (1.0 - dg / eh_n))
+                                } else {
+                                    e
+                                }
+                            };
+                            f_new = recon(&u_m, ep.map(|v| v.clamp(-3.0, 2.0).exp()), &v_m);
+                        }
+                        MpmGpuMaterial::Metal {
+                            mu,
+                            yield_stress,
+                            hardening,
+                            ..
+                        } => {
+                            let (u_m, sig, v_m) = svd3_jacobi_cpu(&f_new);
+                            let e = sig.map(|v| v.clamp(1e-4, 1e2).ln());
+                            let tr = e[0] + e[1] + e[2];
+                            let eh = e.map(|v| v - tr / 3.0);
+                            let eh_n = (eh[0] * eh[0] + eh[1] * eh[1] + eh[2] * eh[2]).sqrt();
+                            let hard = hardening.max(0.0);
+                            let sy = yield_stress.max(1.0) + hard * (state.jp[pi] - 1.0).max(0.0);
+                            let s23 = (2.0_f32 / 3.0).sqrt();
+                            let fy = 2.0 * mu * eh_n - s23 * sy;
+                            let ep = if fy > 0.0 && eh_n > 1e-6 {
+                                let dg = fy / (2.0 * mu + (2.0 / 3.0) * hard).max(1e-6);
+                                state.jp[pi] = (state.jp[pi] + s23 * dg).clamp(1.0, 20.0);
+                                eh.map(|v| tr / 3.0 + v * (1.0 - dg / eh_n).max(0.0))
+                            } else {
+                                e
+                            };
+                            f_new = recon(&u_m, ep.map(|v| v.clamp(-3.0, 2.0).exp()), &v_m);
+                        }
+                        MpmGpuMaterial::Liquid { .. } => {}
+                    }
+                    state.f_mat[cb..cb + 9].copy_from_slice(&f_new);
                 }
             }
         }

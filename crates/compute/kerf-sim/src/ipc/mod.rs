@@ -15,16 +15,17 @@
 //!   both deterministic analytical optimizers and guarded accelerated optimizers stay strictly
 //!   intersection-free and Lyapunov-monotone.
 
+mod contact_al;
 mod friction;
 mod pairs;
 mod planar_dat;
+pub use contact_al::{solve_surface_contact_al_ssn, step_surface_ipc_with_contact_al};
 
 use crate::accel::{
     EnergyEvaluation, GraphTopologyRef, OptimizeConfig, OptimizeOutcome, PhysicsOptimizer,
     SimSolveError, SimSolveResult, SolveContext, VariationalEnergy, VariationalState,
 };
 use kerf_geom::bvh::try_unit3;
-use kerf_model::Time;
 use rayon::prelude::*;
 
 use crate::surface::{
@@ -770,6 +771,10 @@ impl VariationalEnergy for IpcSurfaceEnergy {
             .add_friction_diag(q, &self.cfg, &self.free, &mut h_diag);
         Some(h_diag)
     }
+
+    fn near_nullspace(&self, q: &[f64]) -> Vec<Vec<f64>> {
+        self.base.near_nullspace(q)
+    }
 }
 
 /// Build an IPC-protected variational problem `(VariationalState, IpcSurfaceEnergy)` from a
@@ -817,33 +822,15 @@ pub fn step_surface_ipc(
     opt_cfg: &OptimizeConfig,
     ctx: &SolveContext,
 ) -> SimSolveResult<(SurfaceState, OptimizeOutcome)> {
-    let (vstate, ipc_energy) =
-        build_surface_ipc_problem(spec, state, dt, obstacles.to_vec(), ipc_cfg)?;
-    let outcome = optimizer.minimize(&vstate, &ipc_energy, opt_cfg, ctx)?;
-
-    let n = state.positions.len();
-    let mut next_positions = Vec::with_capacity(n);
-    let mut next_velocities = Vec::with_capacity(n);
-    let inv_dt = 1.0 / dt;
-    for i in 0..n {
-        let p_old = state.positions[i];
-        let p_new = [outcome.q[i * 3], outcome.q[i * 3 + 1], outcome.q[i * 3 + 2]];
-        let v_new = if vstate.inv_mass[i * 3] > 0.0 {
-            mul3(sub3(p_new, p_old), inv_dt)
-        } else {
-            [0.0; 3]
-        };
-        next_positions.push(p_new);
-        next_velocities.push(v_new);
-    }
-
-    let next_time = Time::from_flicks(state.time.flicks().saturating_add(spec.step_flicks));
-    let next_state = SurfaceState {
-        step: state.step.saturating_add(1),
-        time: next_time,
-        positions: next_positions,
-        velocities: next_velocities,
-    };
+    let (next_state, outcome, _) = step_surface_ipc_with_contact_al(
+        spec,
+        state,
+        dt,
+        obstacles,
+        optimizer,
+        (ipc_cfg, opt_cfg, ctx),
+        crate::accel::physics_accelerator().as_ref(),
+    )?;
     Ok((next_state, outcome))
 }
 
@@ -1018,22 +1005,10 @@ mod tests {
     fn planar_dat_guarded_driver_keeps_zero_penetration_under_extreme_stiffness_and_adversarial_steps(
     ) {
         use crate::accel::{
-            MeshStepProblem, PhysicsAccelerator, PreconditionedVariationalDriver,
-            SolverBackendKind, SolverDescriptor, SpdOperator,
+            DeflationBasis, DimensionlessOperatorSpec, PhysicsAccelerator,
+            PreconditionedVariationalDriver, SolverBackendKind, SolverDescriptor,
         };
         use std::sync::Arc;
-
-        struct AdversarialSlamOp;
-        impl SpdOperator for AdversarialSlamOp {
-            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
-                for i in 0..z_out.len() / 3 {
-                    z_out[i * 3] = 1e-4 * r[i * 3];
-                    z_out[i * 3 + 1] = 0.5 + 1e-2 * r[i * 3 + 1];
-                    z_out[i * 3 + 2] = 1e-4 * r[i * 3 + 2];
-                }
-                Ok(())
-            }
-        }
 
         struct AdversarialSlamAccel;
         impl PhysicsAccelerator for AdversarialSlamAccel {
@@ -1043,14 +1018,24 @@ mod tests {
                     name: "AdversarialSlam".into(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".into(),
+                    version: "0006".into(),
                 }
             }
-            fn build_mesh_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                _input: &MeshStepProblem<'_>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                Some(Ok(Box::new(AdversarialSlamOp)))
+                op: &DimensionlessOperatorSpec,
+                _v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                let bad_col: Vec<f64> = (0..op.n)
+                    .map(|i| if i % 3 == 1 { -1e4 } else { 0.01 })
+                    .collect();
+                Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[bad_col],
+                    &[],
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
 

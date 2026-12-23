@@ -14,9 +14,14 @@ use crate::place::{Camera, Lens};
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
-/// Kerf world coordinates: `+X` right, `+Y` down, `+Z` away from viewer (in world pixels/units).
+/// Kerf legacy world coordinates: `+X` right, `+Y` down, `+Z` away from viewer (in frame heights / pixels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct World;
+
+/// Canonical Layer-1 metric 4D world coordinates: Right-Handed `+X` right, `+Y` up, `-Z` forward,
+/// in SI meters ($SE(3)$).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MetricWorld;
 
 /// Document-normalized coordinates (fractions of canvas width/height, `+Y` down, `+Z` away).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -285,6 +290,64 @@ pub const fn conjugate_gltf_world_quat(q: Quat) -> Quat {
 #[inline]
 pub const fn conjugate_gltf_world_se3(t: Se3) -> Se3 {
     Se3::new(conjugate_gltf_world_quat(t.rot), flip_yz(t.trans))
+}
+
+pub type MetricWorldPt = Point3<MetricWorld>;
+pub type MetricWorldVec = Vec3<MetricWorld>;
+pub type MetricCameraPose = TypedSe3<CameraLocal, MetricWorld>;
+
+/// Lift a legacy Y-down frame-height point into canonical Right-Handed Y-up SI meters via
+/// $p_{\text{metric}} = m \cdot C\,p_{\text{legacy}}$ where $C = \operatorname{diag}(1, -1, -1)$
+/// and $m = \text{metres\_per\_frame\_height}$.
+#[inline]
+pub fn legacy_world_to_metric_pt(p: WorldPt, metres_per_frame_height: f64) -> MetricWorldPt {
+    let m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        metres_per_frame_height
+    } else {
+        1.0
+    };
+    let [x, y, z] = flip_yz(p.to_array());
+    MetricWorldPt::new(x * m, y * m, z * m)
+}
+
+/// Project a canonical Right-Handed Y-up SI meter point back into legacy Y-down frame heights:
+/// the exact inverse of [`legacy_world_to_metric_pt`].
+#[inline]
+pub fn metric_to_legacy_world_pt(p: MetricWorldPt, metres_per_frame_height: f64) -> WorldPt {
+    let inv_m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        1.0 / metres_per_frame_height
+    } else {
+        1.0
+    };
+    let [x, y, z] = flip_yz(p.to_array());
+    WorldPt::new(x * inv_m, y * inv_m, z * inv_m)
+}
+
+/// Lift a legacy Y-down frame-height $SE(3)$ pose into canonical Right-Handed Y-up SI meters.
+#[inline]
+pub fn legacy_world_to_metric_se3(t: Se3, metres_per_frame_height: f64) -> Se3 {
+    let m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        metres_per_frame_height
+    } else {
+        1.0
+    };
+    let [x, y, z] = flip_yz(t.trans);
+    Se3::new(conjugate_gltf_world_quat(t.rot), [x * m, y * m, z * m])
+}
+
+/// Project a canonical Right-Handed Y-up SI meter $SE(3)$ pose back into legacy Y-down frame heights.
+#[inline]
+pub fn metric_to_legacy_world_se3(t: Se3, metres_per_frame_height: f64) -> Se3 {
+    let inv_m = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        1.0 / metres_per_frame_height
+    } else {
+        1.0
+    };
+    let [x, y, z] = flip_yz(t.trans);
+    Se3::new(
+        conjugate_gltf_world_quat(t.rot),
+        [x * inv_m, y * inv_m, z * inv_m],
+    )
 }
 
 #[cfg(test)]

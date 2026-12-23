@@ -53,6 +53,8 @@ pub(crate) struct GeodeFmWeights {
     pub out_norm_b: Vec<f32>,
     pub basis_head_w: Vec<f32>,
     pub basis_head_b: Vec<f32>,
+    pub warm_head_w: Option<Vec<f32>>,
+    pub warm_head_b: Option<f32>,
 }
 
 #[inline]
@@ -253,10 +255,14 @@ impl GeodeFmWeights {
         let basis_head_w = load("fm.basis_head.weight", r * d)?;
         let basis_head_b = load("fm.basis_head.bias", r)?;
 
-        if cfg.use_warm_start && capsule.tensor_spec("fm.warm_head.weight").is_ok() {
-            let _ = load("fm.warm_head.weight", d)?;
-            let _ = load("fm.warm_head.bias", 1)?;
-        }
+        let (warm_head_w, warm_head_b) =
+            if cfg.use_warm_start && capsule.tensor_spec("fm.warm_head.weight").is_ok() {
+                let w = load("fm.warm_head.weight", d)?;
+                let b = load("fm.warm_head.bias", 1)?;
+                (Some(w), Some(b[0]))
+            } else {
+                (None, None)
+            };
 
         Ok(Some(Self {
             cfg,
@@ -273,6 +279,8 @@ impl GeodeFmWeights {
             out_norm_b,
             basis_head_w,
             basis_head_b,
+            warm_head_w,
+            warm_head_b,
         }))
     }
 }
@@ -441,14 +449,13 @@ where
     builder
 }
 
-/// Evaluate raw `GeodeFM` forward pass returning `r` unsmoothed columns of length `n`
-/// (exact parity with `geode/fm/transolver.py::GeodeFM.forward`).
-pub(crate) fn forward_fm_raw_cpu(
+/// Evaluate raw `GeodeFM` forward pass returning `(raw_cols, optional_warm_start)`.
+fn forward_fm_raw_and_warm_cpu(
     fm: &GeodeFmWeights,
     feats_12: &[f32],
     n: usize,
     axiom_mask: AxiomMask,
-) -> Vec<Vec<f64>> {
+) -> (Vec<Vec<f64>>, Option<Vec<f64>>) {
     let d = fm.cfg.d_model;
     let num_heads = fm.cfg.num_heads;
     let dh = d / num_heads;
@@ -685,9 +692,11 @@ pub(crate) fn forward_fm_raw_cpu(
         }
     }
 
-    // 4. Final LayerNorm + basis_head -> r columns of length n.
+    // 4. Final LayerNorm + basis_head (+ optional warm_head) -> r columns of length n.
     let mut raw_cols = vec![vec![0.0f64; n]; r];
+    let mut warm_out = fm.warm_head_w.as_ref().map(|_| vec![0.0f64; n]);
     let mut row_out = vec![0.0f32; r];
+    let warm_b = fm.warm_head_b.unwrap_or(0.0);
     for i in 0..n {
         let hi = &h[i * d..(i + 1) * d];
         layer_norm(hi, &fm.out_norm_w, &fm.out_norm_b, &mut tmp_d);
@@ -703,8 +712,40 @@ pub(crate) fn forward_fm_raw_cpu(
         for (c, &val) in row_out.iter().enumerate() {
             raw_cols[c][i] = f64::from(val);
         }
+        if let (Some(ww), Some(w_vec)) = (fm.warm_head_w.as_deref(), warm_out.as_mut()) {
+            let dot: f32 = ww.iter().zip(&tmp_d).map(|(&a, &b)| a * b).sum();
+            w_vec[i] = f64::from(dot + warm_b);
+        }
     }
-    raw_cols
+    (raw_cols, warm_out)
+}
+
+/// Evaluate raw `GeodeFM` forward pass returning `r` unsmoothed columns of length `n`
+/// (exact parity with `geode/fm/transolver.py::GeodeFM.forward`).
+pub(crate) fn forward_fm_raw_cpu(
+    fm: &GeodeFmWeights,
+    feats_12: &[f32],
+    n: usize,
+    axiom_mask: AxiomMask,
+) -> Vec<Vec<f64>> {
+    forward_fm_raw_and_warm_cpu(fm, feats_12, n, axiom_mask).0
+}
+
+/// Evaluate optional `fm.warm_head.*` warm-start prediction `u0` in whitened coordinates.
+pub(crate) fn eval_fm_warm_start_cpu(
+    fm: &GeodeFmWeights,
+    op: &DimensionlessOperatorSpec,
+) -> Option<SimSolveResult<Vec<f64>>> {
+    fm.warm_head_w.as_ref()?;
+    let feats_12 = op.extract_node_features_12();
+    let (_, warm) = forward_fm_raw_and_warm_cpu(fm, &feats_12, op.n, op.axiom_mask);
+    let mut u0 = warm?;
+    for (v, &f) in u0.iter_mut().zip(&op.free_mask) {
+        if !f || !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    Some(Ok(u0))
 }
 
 /// Evaluate Transolver-3 tiled Physics-Token forward pass on `op` and build a smoothed,
@@ -720,7 +761,7 @@ pub(crate) fn build_fm_deflation_basis_cpu(
         op,
         &raw_cols,
         v_null,
-        fm.cfg.smooth_steps.max(1),
+        fm.cfg.smooth_steps,
         f64::from(fm.cfg.smooth_omega),
     )
 }

@@ -1,10 +1,9 @@
 //! Multimodal Physical AI Sensor Suite & Physics-Synchronized Modal Foley Audio Bridge.
 //!
 //! Connects [`kerf_sim::sensors`] (6-axis Force/Torque, Tactile taxel arrays, MEMS IMUs, and
-//! `TriangleBvh` 3D LiDAR) and [`kerf_audio::foley`] (48 kHz stereo Modal Impact & Friction
-//! synthesis) directly to [`crate::env::SimEnv`] and [`kerf_sim::fracture::BreakEvent`]s while
-//! respecting `kerf-layers` domain isolation (`kerf-sim` and `kerf-audio` remain independent peer
-//! compute domains orchestrated here at Layer 2).
+//! `TriangleBvh` 3D LiDAR) and [`kerf_sim::acoustics`] (48 kHz 5-Atom Exterior-GENERIC modal
+//! foley & 3-Band Hybrid Room Acoustics) directly to [`crate::env::SimEnv`] and
+//! [`kerf_sim::fracture::BreakEvent`]s.
 
 use kerf_audio::foley::{
     encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley, CustomModalImpact,
@@ -292,9 +291,10 @@ impl MultimodalSensorRig {
         encode_wav_stereo_48k(&pcm)
     }
 
-    /// Synthesize the episode's physics contacts through the 5-Atom [`kerf_audio::atomic`]
-    /// multirate Dirac bridge (`240 Hz -> 48 kHz`) + bidirectional SPR air radiation + BTM 3D scene
-    /// acoustics from `camera_idx`'s `Se3` pose.
+    /// Synthesize the episode's physics contacts from **real colliding body meshes and masses**
+    /// through the unified 5-Atom Exterior-GENERIC [`kerf_sim::acoustics`] multirate Dirac port
+    /// (`240 Hz -> 48 kHz`) + bidirectional SPR air radiation + 3-Band Hybrid Room Acoustics
+    /// from `camera_idx`'s `Se3` pose.
     pub fn render_atomic_foley_wav(
         &self,
         env: &SimEnv,
@@ -316,14 +316,52 @@ impl MultimodalSensorRig {
             .copied()
             .unwrap_or(Se3::IDENTITY);
         let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
-        let pcm = kerf_audio::synthesize_atomic_foley_spatial(
+        let bodies = extract_collider_acoustic_bodies(env);
+        let pcm = kerf_sim::acoustics::synthesize_atomic_foley_from_bodies(
             &self.foley_events,
+            &bodies,
             duration_sec,
             &scene,
             listener,
         );
         encode_wav_stereo_48k(&pcm)
     }
+}
+
+/// Extract real colliding body meshes & masses from [`SimEnv`] for 5-Atom DEC modal compilation.
+fn extract_collider_acoustic_bodies(
+    env: &SimEnv,
+) -> Vec<kerf_sim::acoustics::ColliderAcousticBody> {
+    let mut bodies: Vec<_> = env
+        .props
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, body)| {
+            let mat = env
+                .spec
+                .props
+                .get(idx)
+                .map(|p| match p.name.to_ascii_lowercase().as_str() {
+                    s if s.contains("metal") || s.contains("steel") || s.contains("bell") => {
+                        ModalMaterial::Metal
+                    }
+                    s if s.contains("glass") => ModalMaterial::Glass,
+                    s if s.contains("ceramic") => ModalMaterial::Ceramic,
+                    s if s.contains("wood") => ModalMaterial::Wood,
+                    _ => ModalMaterial::Concrete,
+                })
+                .unwrap_or(ModalMaterial::Metal);
+            kerf_sim::acoustics::collider_body_from_rigid(body, mat)
+        })
+        .collect();
+    if let Some(mp) = env.multiphysics.as_ref()
+        && let Some((spec, state)) = mp.cloth.as_ref()
+        && let Some(cb) =
+            kerf_sim::acoustics::collider_body_from_surface(spec, state, ModalMaterial::Wood)
+    {
+        bodies.push(cb);
+    }
+    bodies
 }
 
 /// Convert RBD fracture [`BreakEvent`]s into timestamp-exact [`FoleyEvent::Fracture`] cues.
@@ -1072,5 +1110,151 @@ mod tests {
             fp_small.brightness,
             fp_large.brightness
         );
+    }
+
+    #[test]
+    fn sim_env_3band_hybrid_room_acoustics_executes_dec_cavity_arc_btm_and_geode_diffusion() {
+        use crate::env::{EnvAcousticEmitterSpec, EnvPropSpec, EnvSpec, PropShapeSpec, SimEnv};
+
+        let make_box =
+            |name: &str, half: [f64; 3], pos: [f64; 3], mass: f64, mat: &str| EnvPropSpec {
+                name: name.to_owned(),
+                entity_id: 0,
+                shape: PropShapeSpec::Box { half_extents: half },
+                mass,
+                initial_pos: pos,
+                color: [0.6, 0.6, 0.6],
+                friction: 0.5,
+                restitution: 0.2,
+                acoustic_material: mat.to_owned(),
+                roughness: 0.45,
+                metallic: 0.0,
+                transmission: 0.0,
+                ior: 1.5,
+                sss_mfp: [0.0; 3],
+            };
+
+        // Build an enclosed 3D room inside SimEnv (walls + metal prop + emitter + camera mic).
+        let mut spec = EnvSpec::from_world("enclosed_room", &kerf_model::World::default(), 1.0);
+        spec.cameras = vec![EnvCameraSpec {
+            name: "room_mic_cam".to_owned(),
+            width: 32,
+            height: 24,
+            fov_y_deg: 55.0,
+            eye: [-0.8, 1.2, 1.4],
+            target: [0.2, 0.6, -0.4],
+            mount_link: None,
+            mount_offset: Se3::IDENTITY,
+        }];
+        spec.props = vec![
+            make_box(
+                "wall_left",
+                [0.1, 1.5, 3.0],
+                [-3.0, 1.5, 0.0],
+                0.0,
+                "concrete",
+            ),
+            make_box(
+                "wall_right",
+                [0.1, 1.5, 3.0],
+                [3.0, 1.5, 0.0],
+                0.0,
+                "concrete",
+            ),
+            make_box(
+                "wall_back",
+                [3.0, 1.5, 0.1],
+                [0.0, 1.5, -3.0],
+                0.0,
+                "concrete",
+            ),
+            make_box(
+                "wall_front",
+                [3.0, 1.5, 0.1],
+                [0.0, 1.5, 3.0],
+                0.0,
+                "concrete",
+            ),
+            make_box("ceiling", [3.0, 0.1, 3.0], [0.0, 3.0, 0.0], 0.0, "concrete"),
+            make_box(
+                "metal_bell_prop",
+                [0.15, 0.11, 0.08],
+                [0.2, 0.6, -0.4],
+                1.4,
+                "metal",
+            ),
+        ];
+        spec.acoustic_emitters = vec![EnvAcousticEmitterSpec {
+            id: "bell_source".to_owned(),
+            position: [0.2, 0.6, -0.4],
+            velocity: [0.0; 3],
+            gain: 0.9,
+            directivity: 0.2,
+            freq_hz: Some(440.0),
+        }];
+        let mut env = SimEnv::new(spec).expect("enclosed room SimEnv");
+        let _ = env.reset(7, None);
+
+        // Verify Band 1 (DEC cavity modes) + Band 2 (BVH/ARC/BTM) + Band 3 (GEODE CoupledRoomModel)
+        // construct and execute directly from SimEnv's enclosed BVH scene.
+        let mesh = env.cached_acoustic_bvh_mesh();
+        let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
+        if !mesh.materials.is_empty() {
+            scene.tri_materials = Some(&mesh.materials);
+        }
+        if !mesh.diffracting_edges.is_empty() {
+            scene.diffracting_edges = Some(&mesh.diffracting_edges);
+        }
+        scene.ground_y = Some(env.spec.ground_y);
+        let emitter =
+            kerf_geom::acoustics::AcousticEmitter::new("bell_source", [0.2, 0.6, -0.4], [0.0; 3]);
+        let listener_pose = env
+            .resolved_camera_poses()
+            .first()
+            .copied()
+            .unwrap_or(Se3::IDENTITY);
+        let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
+        let room = kerf_sim::acoustics::HybridRoomAcoustics::from_scene_enclosure(
+            &scene, &emitter, &listener, 280.0, 12,
+        )
+        .expect("SimEnv enclosed room must compile Band 1 DEC cavity + Band 2 + Band 3");
+        assert!(
+            !room.cavity_freqs_hz.is_empty(),
+            "Band 1 DEC volumetric cavity must yield resonant modes below crossover"
+        );
+        assert!(
+            room.arc_transfer.late_reverb.rt60_sec > 0.05,
+            "Band 3 coupled diffusive room reverb must report positive RT60"
+        );
+
+        // Production render_atomic_foley_wav routes real collider body + 3-Band HybridRoomAcoustics.
+        let mut rig = MultimodalSensorRig::new(SensorSuiteSpec::default(), 7);
+        rig.foley_events.push(FoleyEvent::Impact {
+            time: Time::from_flicks(FLICKS_PER_SECOND / 50),
+            impulse: 14.0,
+            position: [0.2, 0.6, -0.4],
+            material: ModalMaterial::Metal,
+            pitch_scale: 1.0,
+        });
+        let wav = rig.render_atomic_foley_wav(&env, 0, 0.12);
+        assert!(wav.len() > 44 && &wav[..4] == b"RIFF");
+        let peak_i16 = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            peak_i16 > 50,
+            "SimEnv 3-Band HybridRoomAcoustics atomic foley WAV must contain non-zero signal, peak={peak_i16}"
+        );
+
+        // Production SimEnv::render_spatial_audio uses unified AtomicSpatialAudioOracle + 3-Band transfers.
+        let frame = env
+            .render_spatial_audio(0, 48_000, 1024, None)
+            .expect("SimEnv render_spatial_audio");
+        assert_eq!(frame.source.id, "kerf.sim.acoustics.spatial_4d");
+        assert!(frame.interleaved_f32.iter().any(|s| s.abs() > 1e-5));
     }
 }

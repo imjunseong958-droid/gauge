@@ -34,9 +34,9 @@ pub use kerf_geom::vdb::{
 pub use mgpcg::{MgVcyclePreconditioner, MgpcgWorkspace};
 pub use multiphase::{FluidGpuHooks, MultiphaseConfig, MultiphaseState};
 pub use sgs::{
-    compute_stability_metrics, FluidStabilityMetrics, SymplecticFluidStepReport,
-    SymplecticReservoirSgsConfig, SymplecticReservoirSgsState, TurbulenceModel,
-    WavePacketSgsConfig, WavePacketSgsState,
+    compute_stability_metrics, FluidStabilityMetrics, SymplecticFieldMode,
+    SymplecticFluidStepReport, SymplecticReservoirSgsConfig, SymplecticReservoirSgsState,
+    TurbulenceModel, WavePacketSgsConfig, WavePacketSgsState,
 };
 
 use crate::accel::{

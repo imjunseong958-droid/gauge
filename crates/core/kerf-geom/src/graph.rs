@@ -112,11 +112,11 @@ pub enum VdbBoolMode {
     Intersect,
 }
 
-/// Tagged procedural SOP / VDB / Geometry Wrangle operation over the 5 atomic seeds.
+/// Tagged procedural SOP / VDB / Geometry Wrangle operation over the 5 procedural mesh seeds.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum GeoOp {
-    /// Atomic 1D curve seed (`closed` + optional circular `radius` absorbs circle profiles).
+    /// Procedural 1D curve seed (`closed` + optional circular `radius` absorbs circle profiles).
     SeedLine {
         #[serde(default)]
         start: [f64; 3],

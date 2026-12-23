@@ -10,7 +10,7 @@
 struct MpmUniforms {
     // nx, ny, nz, batch_size
     dims: vec4<u32>,
-    // particles_per_env, total_particles, pad, material_kind (0 = liquid, 1 = neo_hookean, 2 = snow)
+    // particles_per_env, total_particles, pad, material_kind (0=liquid, 1=neo_hookean, 2=snow, 3=sand, 4=metal)
     counts: vec4<u32>,
     // origin.x, origin.y, origin.z, dx
     origin_dx: vec4<f32>,
@@ -18,22 +18,22 @@ struct MpmUniforms {
     gravity_dt: vec4<f32>,
     // bulk_or_mu, gamma_or_lambda, damping, friction
     mat_params: vec4<f32>,
-    // snow_smin (1 - theta_c), snow_smax (1 + theta_s), snow_hardening, liquid_viscosity
+    // snow: [smin, smax, hardening, visc]; sand: [alpha, cohesion, 0, 0]; metal: [yield_stress, hardening, 0, 0]
     snow_params: vec4<f32>,
     // solid_count, unused, unused, unused
     extra: vec4<u32>,
 };
 
 struct GpuSolidSdf {
-    // xyz = world position, w = kind (0 = sphere, 1 = box, 2 = capsule)
+    // xyz = world position, w = kind (0 = sphere, 1 = box, 2 = capsule, 3 = cup)
     pos_kind: vec4<f32>,
     // xyzw = unit quaternion rotating local -> world
     rot_quat: vec4<f32>,
-    // xyz = extents (sphere: [r,0,0], box: [hx,hy,hz], capsule: [r,length,0]), w = friction
+    // xyz = extents (sphere: [r,0,0], box: [hx,hy,hz], capsule: [r,length,0], cup: [r_out,r_in,height]), w = friction
     extents_fric: vec4<f32>,
     // xyz = surface linear velocity, w = margin
     vel_margin: vec4<f32>,
-    // x = env_id (0xFFFFFFFFu = all envs), yzw = reserved
+    // x = env_id (0xFFFFFFFFu = all envs), y = f32 bits of cup bottom_thickness, zw = reserved
     env_meta: vec4<u32>,
 };
 
@@ -239,6 +239,17 @@ fn quat_inv_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     return quat_rot(qi, v);
 }
 
+fn cup_sdf(p: vec3<f32>, r_out: f32, r_in: f32, height: f32, bottom: f32) -> f32 {
+    let r_xz = length(vec2<f32>(p.x, p.z));
+    let d_out_r = r_xz - r_out;
+    let d_out_y = max(p.y - height, -p.y);
+    let d_outer = length(vec2<f32>(max(d_out_r, 0.0), max(d_out_y, 0.0))) + min(max(d_out_r, d_out_y), 0.0);
+    let d_in_r = r_xz - r_in;
+    let d_in_y = bottom - p.y;
+    let d_cavity = length(vec2<f32>(max(d_in_r, 0.0), max(d_in_y, 0.0))) + min(max(d_in_r, d_in_y), 0.0);
+    return max(d_outer, -d_cavity);
+}
+
 // Compute Kirchhoff stress scaled by `scale = -4 * dt * inv_dx^2 * vol0`.
 fn compute_scaled_stress(c: Mat3, f: Mat3, jp_val: f32, scale: f32) -> Mat3 {
     if u.counts.w == 0u {
@@ -276,6 +287,31 @@ fn compute_scaled_stress(c: Mat3, f: Mat3, jp_val: f32, scale: f32) -> Mat3 {
             scale * (2.0 * mu * corot.m00 + p_vol), scale * (2.0 * mu * corot.m01), scale * (2.0 * mu * corot.m02),
             scale * (2.0 * mu * corot.m10), scale * (2.0 * mu * corot.m11 + p_vol), scale * (2.0 * mu * corot.m12),
             scale * (2.0 * mu * corot.m20), scale * (2.0 * mu * corot.m21), scale * (2.0 * mu * corot.m22 + p_vol),
+        );
+    }
+    if u.counts.w == 3u || u.counts.w == 4u {
+        // Hencky logarithmic-strain Kirchhoff stress shared by Sand (Drucker-Prager) & Metal (Von Mises J2).
+        let svd = svd3_jacobi(f);
+        let e0 = log(max(svd.s.x, 1e-4));
+        let e1 = log(max(svd.s.y, 1e-4));
+        let e2 = log(max(svd.s.z, 1e-4));
+        let tr = e0 + e1 + e2;
+        let mu = u.mat_params.x;
+        let lam = u.mat_params.y;
+        let d0 = scale * (2.0 * mu * e0 + lam * tr);
+        let d1 = scale * (2.0 * mu * e1 + lam * tr);
+        let d2 = scale * (2.0 * mu * e2 + lam * tr);
+        let um = svd.u;
+        return Mat3(
+            um.m00 * d0 * um.m00 + um.m01 * d1 * um.m01 + um.m02 * d2 * um.m02,
+            um.m00 * d0 * um.m10 + um.m01 * d1 * um.m11 + um.m02 * d2 * um.m12,
+            um.m00 * d0 * um.m20 + um.m01 * d1 * um.m21 + um.m02 * d2 * um.m22,
+            um.m10 * d0 * um.m00 + um.m11 * d1 * um.m01 + um.m12 * d2 * um.m02,
+            um.m10 * d0 * um.m10 + um.m11 * d1 * um.m11 + um.m12 * d2 * um.m12,
+            um.m10 * d0 * um.m20 + um.m11 * d1 * um.m21 + um.m12 * d2 * um.m22,
+            um.m20 * d0 * um.m00 + um.m21 * d1 * um.m01 + um.m22 * d2 * um.m02,
+            um.m20 * d0 * um.m10 + um.m21 * d1 * um.m11 + um.m22 * d2 * um.m12,
+            um.m20 * d0 * um.m20 + um.m21 * d1 * um.m21 + um.m22 * d2 * um.m22,
         );
     }
     // Compressible Neo-Hookean: P F^T = mu*(F F^T - I) + lambda*ln(J)*I.
@@ -493,6 +529,69 @@ fn gather_and_update_particle(pi: u32, env_cell_base: u32) -> G2pOut {
                 svd.u.m20 * s_clamped.x, svd.u.m21 * s_clamped.y, svd.u.m22 * s_clamped.z,
             );
             f_new = m3_mul_t(us, svd.v);
+        } else if u.counts.w == 3u {
+            // Klar et al. (SIGGRAPH 2016) Drucker-Prager cone projection in Hencky log-strain space.
+            let svd = svd3_jacobi(f_new);
+            let mu = u.mat_params.x;
+            let lam = u.mat_params.y;
+            let e = vec3<f32>(
+                log(clamp(svd.s.x, 1e-4, 1e2)),
+                log(clamp(svd.s.y, 1e-4, 1e2)),
+                log(clamp(svd.s.z, 1e-4, 1e2)),
+            );
+            let tr = e.x + e.y + e.z;
+            let bulk3 = max(3.0 * lam + 2.0 * mu, 1e-6);
+            let e_coh = max(u.snow_params.y, 0.0) / bulk3;
+            let tr_eff = tr - e_coh;
+            let e_hat = e - vec3<f32>(tr / 3.0);
+            let e_hat_norm = length(e_hat);
+            let alpha = u.snow_params.x;
+            var e_proj = e;
+            if tr_eff > 0.0 || e_hat_norm <= 1e-6 {
+                e_proj = vec3<f32>(e_coh / 3.0);
+            } else {
+                let dg = e_hat_norm + (bulk3 / max(2.0 * mu, 1e-6)) * alpha * tr_eff;
+                if dg > 0.0 {
+                    e_proj = vec3<f32>(tr / 3.0) + e_hat * (1.0 - dg / e_hat_norm);
+                }
+            }
+            let sp = exp(clamp(e_proj, vec3<f32>(-3.0), vec3<f32>(2.0)));
+            let us = Mat3(
+                svd.u.m00 * sp.x, svd.u.m01 * sp.y, svd.u.m02 * sp.z,
+                svd.u.m10 * sp.x, svd.u.m11 * sp.y, svd.u.m12 * sp.z,
+                svd.u.m20 * sp.x, svd.u.m21 * sp.y, svd.u.m22 * sp.z,
+            );
+            f_new = m3_mul_t(us, svd.v);
+        } else if u.counts.w == 4u {
+            // Von Mises (J2) deviatoric return mapping with isotropic linear work hardening.
+            let svd = svd3_jacobi(f_new);
+            let mu = u.mat_params.x;
+            let e = vec3<f32>(
+                log(clamp(svd.s.x, 1e-4, 1e2)),
+                log(clamp(svd.s.y, 1e-4, 1e2)),
+                log(clamp(svd.s.z, 1e-4, 1e2)),
+            );
+            let tr = e.x + e.y + e.z;
+            let e_hat = e - vec3<f32>(tr / 3.0);
+            let e_hat_norm = length(e_hat);
+            let hard = max(u.snow_params.y, 0.0);
+            let sy = max(u.snow_params.x, 1.0) + hard * max(jp_new - 1.0, 0.0);
+            let sqrt23 = 0.8164966;
+            let f_yield = 2.0 * mu * e_hat_norm - sqrt23 * sy;
+            var e_proj = e;
+            if f_yield > 0.0 && e_hat_norm > 1e-6 {
+                let dg = f_yield / max(2.0 * mu + 0.6666667 * hard, 1e-6);
+                let shrink = max(1.0 - dg / e_hat_norm, 0.0);
+                jp_new = clamp(jp_new + sqrt23 * dg, 1.0, 20.0);
+                e_proj = vec3<f32>(tr / 3.0) + e_hat * shrink;
+            }
+            let sp = exp(clamp(e_proj, vec3<f32>(-3.0), vec3<f32>(2.0)));
+            let us = Mat3(
+                svd.u.m00 * sp.x, svd.u.m01 * sp.y, svd.u.m02 * sp.z,
+                svd.u.m10 * sp.x, svd.u.m11 * sp.y, svd.u.m12 * sp.z,
+                svd.u.m20 * sp.x, svd.u.m21 * sp.y, svd.u.m22 * sp.z,
+            );
+            f_new = m3_mul_t(us, svd.v);
         } else {
             // Neo-Hookean SVD clamp: prevent element inversion / degenerate F blowup.
             let det_f = m3_det(f_new);
@@ -625,13 +724,30 @@ fn mpm_grid_update(@builtin(global_invocation_id) id: vec3<u32>) {
                 } else {
                     n_loc = vec3<f32>(0.0, 0.0, select(-1.0, 1.0, lp.z >= 0.0));
                 }
-            } else {
+            } else if kind == 2u {
                 let half_len = 0.5 * max(s.extents_fric.y, 0.0);
                 let cz = clamp(lp.z, -half_len, half_len);
                 let diff = vec3<f32>(lp.x, lp.y, lp.z - cz);
                 let d = length(diff);
                 phi = d - s.extents_fric.x;
                 n_loc = select(vec3<f32>(0.0, 1.0, 0.0), diff / d, d > 1e-6);
+            } else {
+                // Analytical open-top cylindrical Cup SDF matching `kerf-sim/src/coupling.rs::cup_sdf`.
+                let r_out = s.extents_fric.x;
+                let r_in = s.extents_fric.y;
+                let ch = s.extents_fric.z;
+                let bot = bitcast<f32>(s.env_meta.y);
+                phi = cup_sdf(lp, r_out, r_in, ch, bot);
+                let eps = 1e-3;
+                let gx = cup_sdf(lp + vec3<f32>(eps, 0.0, 0.0), r_out, r_in, ch, bot)
+                    - cup_sdf(lp - vec3<f32>(eps, 0.0, 0.0), r_out, r_in, ch, bot);
+                let gy = cup_sdf(lp + vec3<f32>(0.0, eps, 0.0), r_out, r_in, ch, bot)
+                    - cup_sdf(lp - vec3<f32>(0.0, eps, 0.0), r_out, r_in, ch, bot);
+                let gz = cup_sdf(lp + vec3<f32>(0.0, 0.0, eps), r_out, r_in, ch, bot)
+                    - cup_sdf(lp - vec3<f32>(0.0, 0.0, eps), r_out, r_in, ch, bot);
+                let g = vec3<f32>(gx, gy, gz);
+                let gl = length(g);
+                n_loc = select(vec3<f32>(0.0, 1.0, 0.0), g / gl, gl > 1e-6);
             }
             if phi <= s.vel_margin.w {
                 let n = normalize(quat_rot(s.rot_quat, n_loc));

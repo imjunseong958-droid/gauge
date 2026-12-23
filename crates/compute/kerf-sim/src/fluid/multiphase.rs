@@ -641,9 +641,9 @@ impl super::FluidGrid {
             );
         }
         let mut used_gpu = false;
-        if let Some(acc) = accel
-            && acc.descriptor().kind != crate::accel::SolverBackendKind::ZeroModel
-            && self.apply_subgrid_closure(dt, acc).is_some()
+        let auto_mz = self.cfg.turbulence_model.is_none() && self.cfg.vorticity_confinement <= 0.0;
+        if auto_mz
+            && accel.is_some_and(|a| a.is_active() && self.apply_subgrid_closure(dt, a).is_some())
         {
         } else if let Some(super::TurbulenceModel::WavePacketSgs(wp_cfg)) =
             self.cfg.turbulence_model
@@ -868,10 +868,7 @@ impl super::FluidGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accel::{
-        PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
-        SpdOperator,
-    };
+    use crate::accel::{PhysicsAccelerator, SimSolveResult, SolverBackendKind, SolverDescriptor};
     use crate::fluid::{FluidConfig, FluidGrid};
 
     #[test]
@@ -939,15 +936,6 @@ mod tests {
 
     #[test]
     fn multiphase_1000_to_1_uses_rho_weighted_brick_preconditioner() {
-        struct DiagBrickSpd(Vec<f64>);
-        impl SpdOperator for DiagBrickSpd {
-            fn apply_spd(&self, r: &[f64], z: &mut [f64]) -> SimSolveResult<()> {
-                for (zi, (&ri, &di)) in z.iter_mut().zip(r.iter().zip(&self.0)) {
-                    *zi = ri * di;
-                }
-                Ok(())
-            }
-        }
         struct MockMpAccel;
         impl PhysicsAccelerator for MockMpAccel {
             fn descriptor(&self) -> SolverDescriptor {
@@ -956,22 +944,26 @@ mod tests {
                     name: "MockMpBrick".into(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".into(),
+                    version: "0006".into(),
                 }
             }
-            fn build_graph_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                graph: &PhysicsGraph,
-                _g_phys: &[[f32; 3]],
-                _g_ang: Option<&[[f32; 3]]>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                let mut inv = vec![0.0; graph.num_nodes * 3];
-                for (i, d) in graph.d_phys.iter().enumerate() {
-                    if graph.free_mask[i] {
-                        inv[i * 3] = 1.0 / f64::from(d[0].max(1e-8));
-                    }
-                }
-                Some(Ok(Box::new(DiagBrickSpd(inv))))
+                op: &crate::accel::DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<crate::accel::DeflationBasis>> {
+                let col: Vec<f64> = op
+                    .node_pos
+                    .iter()
+                    .map(|p| f64::from(p[0]) + f64::from(p[1]))
+                    .collect();
+                Some(crate::accel::DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
 

@@ -172,6 +172,7 @@ pub struct FractureWorld {
     pub(super) static_cluster_locked: Vec<bool>,
     pub(super) equilibrium_dirty: bool,
     pub(super) next_piece_id: i64,
+    pub(super) deflation_cache: crate::accel::AmortizedDeflationCache,
 }
 
 #[inline]
@@ -229,6 +230,7 @@ impl FractureWorld {
             static_cluster_locked: vec![false; n],
             equilibrium_dirty: true,
             next_piece_id,
+            deflation_cache: crate::accel::AmortizedDeflationCache::default(),
         }
     }
 
@@ -345,7 +347,18 @@ impl FractureWorld {
     ) -> StructuralEquilibriumReport {
         self.sync_internal_buffers();
         self.equilibrium_dirty = false;
-        equilibrium::solve_static_equilibrium_with_preconditioner(self, precond_builder)
+        equilibrium::solve_static_equilibrium_with_preconditioner(self, precond_builder, None)
+    }
+
+    /// Run sparse 6×6 block structural equilibrium accelerated via GEODE 0006 BNN deflation
+    /// (with exact 6×6 Block-Jacobi local smoother & amortized `self.deflation_cache`).
+    pub fn solve_static_equilibrium_with_accelerator(
+        &mut self,
+        accel: &dyn crate::accel::PhysicsAccelerator,
+    ) -> StructuralEquilibriumReport {
+        self.sync_internal_buffers();
+        self.equilibrium_dirty = false;
+        equilibrium::solve_static_equilibrium_with_preconditioner(self, None, Some(accel))
     }
 
     /// Whether `body_idx` is currently asleep or locked in a verified static equilibrium cluster.
@@ -511,12 +524,7 @@ impl FractureWorld {
         // 0. Static structural equilibrium pass for grounded intact clusters (only when dirty).
         if self.config.enable_static_equilibrium && self.equilibrium_dirty {
             if accel.is_active() {
-                let builder = |graph: &crate::accel::PhysicsGraph, g_phys: &[[f32; 3]]| {
-                    accel
-                        .build_graph_preconditioner(graph, g_phys, None)
-                        .and_then(Result::ok)
-                };
-                self.solve_static_equilibrium_with_preconditioner(Some(&builder));
+                self.solve_static_equilibrium_with_accelerator(accel);
             } else {
                 self.solve_static_equilibrium();
             }
@@ -1120,54 +1128,33 @@ mod tests {
     #[test]
     fn fracture_equilibrium_with_spd_preconditioner_matches_default() {
         use crate::accel::{
-            PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind, SolverDescriptor,
-            SpdOperator,
+            PhysicsAccelerator, SimSolveResult, SolverBackendKind, SolverDescriptor,
         };
-
-        struct Diag6Spd(Vec<f64>);
-        impl SpdOperator for Diag6Spd {
-            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
-                for (z, (&ri, &di)) in z_out.iter_mut().zip(r.iter().zip(&self.0)) {
-                    *z = ri * di;
-                }
-                Ok(())
-            }
-        }
 
         struct MockFractureAccel;
         impl PhysicsAccelerator for MockFractureAccel {
             fn descriptor(&self) -> SolverDescriptor {
                 SolverDescriptor {
-                    id: "test.fracture.diag6".into(),
-                    name: "MockFractureDiag6".into(),
+                    id: "test.fracture.geode0006".into(),
+                    name: "MockFractureGeode0006".into(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".into(),
+                    version: "0006".into(),
                 }
             }
-            fn build_graph_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                graph: &PhysicsGraph,
-                _g_phys: &[[f32; 3]],
-                _g_ang: Option<&[[f32; 3]]>,
-            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-                let mut inv_d = Vec::with_capacity(graph.num_nodes * 6);
-                if let Some(d6) = &graph.d_phys6 {
-                    for mat in d6 {
-                        for k in 0..6 {
-                            let diag = f64::from(mat[k * 6 + k]).max(1e-6);
-                            inv_d.push(1.0 / diag);
-                        }
-                    }
-                } else {
-                    for mat in &graph.d_phys {
-                        for k in 0..3 {
-                            let diag = f64::from(mat[k * 3 + k]).max(1e-6);
-                            inv_d.push(1.0 / diag);
-                        }
-                    }
-                }
-                Some(Ok(Box::new(Diag6Spd(inv_d))))
+                op: &crate::accel::DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<crate::accel::DeflationBasis>> {
+                let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+                Some(crate::accel::DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
 
@@ -1178,12 +1165,7 @@ mod tests {
 
         let rep_default = world_default.solve_static_equilibrium();
         let accel = MockFractureAccel;
-        let builder = |graph: &PhysicsGraph, g_phys: &[[f32; 3]]| -> Option<Box<dyn SpdOperator>> {
-            accel
-                .build_graph_preconditioner(graph, g_phys, None)
-                .and_then(Result::ok)
-        };
-        let rep_accel = world_accel.solve_static_equilibrium_with_preconditioner(Some(&builder));
+        let rep_accel = world_accel.solve_static_equilibrium_with_accelerator(&accel);
 
         assert_eq!(rep_accel.grounded_clusters, rep_default.grounded_clusters);
         assert_eq!(rep_accel.locked_pieces, rep_default.locked_pieces);
@@ -1215,15 +1197,9 @@ mod tests {
         let right = world.clone().solve_static_equilibrium();
         assert_eq!((right.unresolved_clusters, right.bonds_broken), (0, 0));
         for wrong in crate::accel::wrong::EACH {
-            use crate::accel::PhysicsAccelerator;
-            let builder = |graph: &crate::accel::PhysicsGraph, g: &[[f32; 3]]| {
-                wrong
-                    .build_graph_preconditioner(graph, g, None)
-                    .and_then(Result::ok)
-            };
             let report = world
                 .clone()
-                .solve_static_equilibrium_with_preconditioner(Some(&builder));
+                .solve_static_equilibrium_with_accelerator(&wrong);
             assert_eq!(report.unresolved_clusters, 0, "{wrong:?}");
             assert_eq!(report.bonds_broken, 0, "{wrong:?}");
             assert_eq!(report.locked_pieces, right.locked_pieces, "{wrong:?}");

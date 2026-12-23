@@ -668,6 +668,24 @@ def interactions(
     )
 
 
+def real2sim(
+    spec: dict[str, Any],
+    *,
+    kerf_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run ZeroModel Real2Sim Bayesian inversion (`source` or `conductivity`) in Rust `kerf-sim`
+    via `kerf scene` (`op: "real2sim"`)."""
+    import tempfile
+
+    from .glb import _run_scene_json
+
+    req = {"op": "real2sim", **dict(spec)}
+    with tempfile.TemporaryDirectory(prefix="kerf_real2sim_") as tmp_s:
+        spec_path = Path(tmp_s) / "real2sim.json"
+        spec_path.write_text(json.dumps(req, allow_nan=False), encoding="utf-8")
+        return _run_scene_json(spec_path, "real2sim", kerf_bin=kerf_bin)
+
+
 __all__ = [
     "direct",
     "direct_stl",
@@ -679,6 +697,7 @@ __all__ = [
     "match_sensor",
     "proxy_auto_block",
     "proxy_coverage",
+    "real2sim",
     "segment_layers",
     "sync",
     "track_camera",

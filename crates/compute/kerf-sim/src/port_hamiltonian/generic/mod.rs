@@ -344,6 +344,62 @@ pub struct ChipDiracCoupledReport {
     pub thermo_mech_dt: Vec<f64>,
 }
 
+/// Assemble the exact $SO(2)$-rotation-invariant 2D Constant-Strain Triangle (CST) volumetric
+/// divergence coupling matrix $B_{\text{div}} \in \mathbb{R}^{n_0 \times 2 n_0}$ integrating
+/// $\int_T c_T\, N_b\, \operatorname{tr}(\varepsilon(u))\, dA = \frac{c_T |T|}{3} \sum_{a=0}^{2}
+/// (\partial_x N_a\, u_{x,a} + \partial_y N_a\, u_{y,a})$ across all triangles.
+pub fn assemble_cst_volumetric_divergence_2d(
+    node_pos: &[[f64; 2]],
+    triangles: &[[usize; 3]],
+    tri_coupling: &[f64],
+    mech_free: &[bool],
+) -> SimSolveResult<CsrMatrix> {
+    let n0 = node_pos.len();
+    if triangles.len() != tri_coupling.len() || mech_free.len() != 2 * n0 {
+        return Err(SimSolveError::InvalidInput(
+            "assemble_cst_volumetric_divergence_2d dimension mismatch".to_owned(),
+        ));
+    }
+    let mut triplets = Vec::with_capacity(triangles.len() * 18);
+    for (nodes, &coeff) in triangles.iter().zip(tri_coupling) {
+        if nodes.iter().any(|&v| v >= n0) || !coeff.is_finite() {
+            return Err(SimSolveError::InvalidInput(
+                "assemble_cst_volumetric_divergence_2d invalid triangle or coupling".to_owned(),
+            ));
+        }
+        let (p0, p1, p2) = (node_pos[nodes[0]], node_pos[nodes[1]], node_pos[nodes[2]]);
+        let twice_area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        if twice_area.abs() <= 1e-24 {
+            continue;
+        }
+        let inv_2a = 1.0 / twice_area;
+        let gx = [
+            (p1[1] - p2[1]) * inv_2a,
+            (p2[1] - p0[1]) * inv_2a,
+            (p0[1] - p1[1]) * inv_2a,
+        ];
+        let gy = [
+            (p2[0] - p1[0]) * inv_2a,
+            (p0[0] - p2[0]) * inv_2a,
+            (p1[0] - p0[0]) * inv_2a,
+        ];
+        let w = coeff * (0.5 * twice_area.abs()) / 3.0;
+        for &row in nodes {
+            for a in 0..3 {
+                let (cx, cy) = (2 * nodes[a], 2 * nodes[a] + 1);
+                if mech_free[cx] && gx[a] != 0.0 {
+                    triplets.push((row, cx, w * gx[a]));
+                }
+                if mech_free[cy] && gy[a] != 0.0 {
+                    triplets.push((row, cy, w * gy[a]));
+                }
+            }
+        }
+    }
+    CsrMatrix::from_triplets(n0, 2 * n0, &triplets)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))
+}
+
 /// Run zero-shot Dirac-Schur coupled chip multiphysics solves using standalone subsystem bases
 /// (`D` upper die / `D` lower interposer for SPD interface coupling, and standalone `E` / `D`
 /// bases for 2-way Skew-Dirac thermo-mechanical coupling) with zero coupled retraining.
@@ -505,16 +561,26 @@ pub fn run_coupled_chip_dirac_schur(
         .cloned()
         .ok_or_else(|| SimSolveError::Backend("failed to build standalone basis_e".to_owned()))?;
 
-    // Sparse Duhamel-Neumann thermo-elastic coupling B (n0 x 2*n0) over interior nodes.
-    let mut te_trip = Vec::new();
-    for j in 1..(ny - 1) {
-        for i in 1..(nx - 1) {
-            let id = j * nx + i;
-            if mech_free[2 * id] {
-                te_trip.push((id, 2 * id, 0.5));
-            }
-            if mech_free[2 * id + 1] {
-                te_trip.push((id, 2 * id + 1, 0.5));
+    // Exact rotation-invariant 2D CST volumetric divergence coupling B_div (n0 x 2*n0)
+    // integrating hz * (E * alpha / (1 - nu)) * N_b * (d_x u_x + d_y u_y) over each triangle.
+    let node_pos_2d: Vec<[f64; 2]> = complex.node_pos.iter().map(|p| [p[0], p[1]]).collect();
+    let mut tris = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+    let mut tri_coupling = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+    for j in 0..(ny - 1) {
+        for i in 0..(nx - 1) {
+            let q = [
+                j * nx + i,
+                j * nx + i + 1,
+                (j + 1) * nx + i,
+                (j + 1) * nx + i + 1,
+            ];
+            for nodes in [[q[0], q[1], q[3]], [q[0], q[3], q[2]]] {
+                let cu_frac = nodes.iter().filter(|&&v| is_copper(v)).count() as f64 / 3.0;
+                let e_mod = 1.6e11 * (1.0 - cu_frac) + 1.2e11 * cu_frac;
+                let nu = 0.22 * (1.0 - cu_frac) + 0.34 * cu_frac;
+                let alpha = 2.6e-6 * (1.0 - cu_frac) + 16.5e-6 * cu_frac;
+                tris.push(nodes);
+                tri_coupling.push(hz * e_mod * alpha / (1.0 - nu));
             }
         }
     }
@@ -522,8 +588,12 @@ pub fn run_coupled_chip_dirac_schur(
         name: "chip_thermo_elastic_dirac".to_owned(),
         subsystem_a: 0,
         subsystem_b: 1,
-        coupling_b: CsrMatrix::from_triplets(n0, 2 * n0, &te_trip)
-            .map_err(|e| SimSolveError::Backend(e.to_string()))?,
+        coupling_b: assemble_cst_volumetric_divergence_2d(
+            &node_pos_2d,
+            &tris,
+            &tri_coupling,
+            &mech_free,
+        )?,
     };
     let (thermo_mech_u, thermo_mech_dt, skew_report) = solve_coupled_dirac_port_skew(
         &mech_prob,
@@ -1173,6 +1243,133 @@ mod tests {
             spy.calls.load(Ordering::Relaxed) > 4,
             "inner active-set PCG did not use supplied precond: calls={}",
             spy.calls.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn cst_volumetric_divergence_is_so2_invariant_and_entropy_nonnegative() {
+        let (nx, ny) = (6usize, 6usize);
+        let (hx, hy, hz) = (1.0e-3, 1.2e-3, 5.0e-4);
+        let complex = CellComplex::from_grid_2d(nx, ny, hx, hy).expect("grid");
+        let n0 = complex.n0;
+        let base_pos: Vec<[f64; 2]> = complex.node_pos.iter().map(|p| [p[0], p[1]]).collect();
+        let mut tris = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+        let mut couplings = Vec::with_capacity(2 * (nx - 1) * (ny - 1));
+        for j in 0..(ny - 1) {
+            for i in 0..(nx - 1) {
+                let q = [
+                    j * nx + i,
+                    j * nx + i + 1,
+                    (j + 1) * nx + i,
+                    (j + 1) * nx + i + 1,
+                ];
+                for nodes in [[q[0], q[1], q[3]], [q[0], q[3], q[2]]] {
+                    let cu = ((i + j) % 2) as f64;
+                    let e_mod = 1.6e11 * (1.0 - cu) + 1.2e11 * cu;
+                    let nu = 0.22 * (1.0 - cu) + 0.34 * cu;
+                    let alpha = 2.6e-6 * (1.0 - cu) + 16.5e-6 * cu;
+                    tris.push(nodes);
+                    couplings.push(hz * e_mod * alpha / (1.0 - nu));
+                }
+            }
+        }
+        let all_free = vec![true; 2 * n0];
+        let b_base = assemble_cst_volumetric_divergence_2d(&base_pos, &tris, &couplings, &all_free)
+            .expect("B_div base");
+
+        // Non-trivial smooth displacement field u (mix of dilation, shear, and bending).
+        let mut u_base = vec![0.0f64; 2 * n0];
+        for (i, &[x, y]) in base_pos.iter().enumerate() {
+            u_base[2 * i] = 0.3 * x - 0.17 * y + 12.0 * x * y;
+            u_base[2 * i + 1] = 0.21 * x + 0.45 * y - 8.0 * x * x;
+        }
+        let mut div_base = vec![0.0f64; n0];
+        b_base.apply(&u_base, &mut div_base).expect("B u");
+        assert!(
+            div_base.iter().map(|v| v * v).sum::<f64>().sqrt() > 1e-6,
+            "expected nontrivial volumetric divergence"
+        );
+
+        // Exact SO(2) rotation invariance across arbitrary angles theta: B_div(R X) (R u) == B_div(X) u.
+        for theta in [0.73f64, 1.91, -2.47, std::f64::consts::FRAC_PI_3] {
+            let (c, s) = (theta.cos(), theta.sin());
+            let rot_pos: Vec<[f64; 2]> = base_pos
+                .iter()
+                .map(|&[x, y]| [c * x - s * y, s * x + c * y])
+                .collect();
+            let mut u_rot = vec![0.0f64; 2 * n0];
+            for i in 0..n0 {
+                let (ux, uy) = (u_base[2 * i], u_base[2 * i + 1]);
+                u_rot[2 * i] = c * ux - s * uy;
+                u_rot[2 * i + 1] = s * ux + c * uy;
+            }
+            let b_rot =
+                assemble_cst_volumetric_divergence_2d(&rot_pos, &tris, &couplings, &all_free)
+                    .expect("B_div rot");
+            let mut div_rot = vec![0.0f64; n0];
+            b_rot.apply(&u_rot, &mut div_rot).expect("B_rot u_rot");
+            let max_err = div_base
+                .iter()
+                .zip(&div_rot)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_err < 1e-12,
+                "SO(2) rotation invariance violated at theta={theta}: max_err={max_err:.3e}"
+            );
+        }
+
+        // Rigid-body translation + infinitesimal rotation must have identically zero divergence.
+        let mut u_rigid = vec![0.0f64; 2 * n0];
+        for (i, &[x, y]) in base_pos.iter().enumerate() {
+            u_rigid[2 * i] = 0.25 - 0.7 * y;
+            u_rigid[2 * i + 1] = -0.4 + 0.7 * x;
+        }
+        let mut div_rigid = vec![0.0f64; n0];
+        b_base.apply(&u_rigid, &mut div_rigid).expect("B u_rigid");
+        let rigid_err = div_rigid.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
+        assert!(
+            rigid_err < 1e-12,
+            "rigid motion produced nonzero divergence: {rigid_err:.3e}"
+        );
+
+        // Verify Skew-Dirac power conservation and non-negative entropy production S_dot >= 0.
+        let rep = run_coupled_chip_dirac_schur(
+            nx,
+            ny,
+            1.0e3,
+            &ZeroModelAccelerator,
+            DiracSchurConfig::default(),
+        )
+        .expect("dirac_schur");
+        assert!(rep.skew_report.converged && rep.skew_report.rel_res < 1e-8);
+        let t_ref = 300.0f64;
+        let t_min = rep
+            .thermo_mech_dt
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
+        let t_shift = if t_ref + t_min > 1.0 {
+            t_ref
+        } else {
+            1.0 - t_min + t_ref
+        };
+        let mut s_dot_cond = 0.0f64;
+        let mut edge_diss = Vec::with_capacity(complex.n1);
+        let mut edge_temp = Vec::with_capacity(complex.n1);
+        for &[u, v] in &complex.edge_nodes {
+            let tu = t_shift + rep.thermo_mech_dt[u as usize];
+            let tv = t_shift + rep.thermo_mech_dt[v as usize];
+            let dt_edge = tu - tv;
+            let diss = dt_edge * dt_edge;
+            s_dot_cond += diss / (tu * tv);
+            edge_diss.push(diss);
+            edge_temp.push(0.5 * (tu + tv));
+        }
+        let s_dot_port = AtomPortLaw::entropy_production(&edge_diss, &edge_temp);
+        assert!(
+            s_dot_cond >= 0.0 && s_dot_port >= 0.0,
+            "entropy production must be non-negative: cond={s_dot_cond}, port={s_dot_port}"
         );
     }
 }

@@ -159,107 +159,105 @@ impl Bands {
     }
 }
 
-/// Build a Grade-1 deformable [`crate::accel::PhysicsGraph`] over active MPM grid nodes for
-/// matrix-free Implicit CG (`iMPM`) SPD preconditioning using per-node heterogeneous stiffness.
-pub(super) fn build_impm_physics_graph(
-    dims: [usize; 3],
-    dx: f64,
+/// Build a GEODE 0006 BNN-deflated SPD preconditioner for `(M + dt^2 K) dv = rhs` over active
+/// MPM grid nodes, reusing a thread-local [`crate::accel::AmortizedDeflationCache`] keyed by
+/// accelerator identity & digest.
+pub(super) fn build_impm_bnn_operator(
+    grid_geom: ([usize; 3], f64, usize, [usize; 3]),
     active_nodes: &[usize],
     grid_mass: &[f64],
     node_stiff: &[f32],
-    rhs: &[[f64; 3]],
-) -> (crate::accel::PhysicsGraph, Vec<[f32; 3]>) {
-    use crate::accel::{PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind};
-    let [nx, ny, nz] = dims;
-    let n_act = active_nodes.len();
-    let stride_y = nx;
-    let stride_z = nx * ny;
+    axiom: crate::accel::AxiomMask,
+    accel: &dyn crate::accel::PhysicsAccelerator,
+) -> Option<Box<dyn crate::accel::SpdOperator>> {
+    use crate::accel::{
+        rigid_body_nullspace_3dof, AmortizedDeflationCache, DimensionlessOperatorSpec,
+        OwnedBnnDeflatedOperator,
+    };
+    use kerf_geom::dec::CsrMatrix;
+    use std::cell::RefCell;
+
+    let (dims, dx, pad, hi) = grid_geom;
+    let ([nx, ny, nz], n_act) = (dims, active_nodes.len());
+    let d = 3 * n_act;
+    if n_act == 0 {
+        return None;
+    }
+    let (sy, sz) = (nx, nx * ny);
     let mut cell_to_act = vec![u32::MAX; nx * ny * nz];
-    let mut node_pos = Vec::with_capacity(n_act);
-    let mut d_mass = Vec::with_capacity(n_act);
+    let (mut positions, mut node_pos, mut free_mask, mut diag) = (
+        Vec::with_capacity(n_act),
+        Vec::with_capacity(d),
+        Vec::with_capacity(d),
+        vec![0.0f64; d],
+    );
     for (k, &idx) in active_nodes.iter().enumerate() {
         cell_to_act[idx] = k as u32;
-        let iz = idx / stride_z;
-        let rem = idx - iz * stride_z;
-        let iy = rem / stride_y;
-        let ix = rem - iy * stride_y;
-        node_pos.push([
-            (ix as f64 * dx) as f32,
-            (iy as f64 * dx) as f32,
-            (iz as f64 * dx) as f32,
-        ]);
-        let m = grid_mass[idx].max(1e-12) as f32;
-        d_mass.push([m, 0.0, 0.0, 0.0, m, 0.0, 0.0, 0.0, m]);
+        let (iz, rem) = (idx / sz, idx % sz);
+        let (ix, iy) = (rem % sy, rem / sy);
+        let p64 = [ix as f64 * dx, iy as f64 * dx, iz as f64 * dx];
+        positions.push(p64);
+        let p32 = [p64[0] as f32, p64[1] as f32, p64[2] as f32];
+        let free_ax = [
+            ix > pad && ix < hi[0],
+            iy > pad && iy < hi[1],
+            iz > pad && iz < hi[2],
+        ];
+        let m = grid_mass[idx].max(1e-12);
+        for a in 0..3 {
+            free_mask.push(free_ax[a]);
+            node_pos.push(p32);
+            diag[3 * k + a] = if free_ax[a] { m } else { 1.0 };
+        }
     }
-    let mut edges = Vec::with_capacity(n_act * 3);
-    let mut d_stiff = vec![0.0f32; n_act];
+    let mut triplets = Vec::with_capacity(n_act * 18 + d);
     for (k, &idx) in active_nodes.iter().enumerate() {
-        let iz = idx / stride_z;
-        let rem = idx - iz * stride_z;
-        let iy = rem / stride_y;
-        let ix = rem - iy * stride_y;
-        for (cond, n_idx, dir) in [
-            (ix + 1 < nx, idx + 1, [1.0f32, 0.0, 0.0]),
-            (iy + 1 < ny, idx + stride_y, [0.0, 1.0, 0.0]),
-            (iz + 1 < nz, idx + stride_z, [0.0, 0.0, 1.0]),
+        let (iz, rem) = (idx / sz, idx % sz);
+        let (ix, iy) = (rem % sy, rem / sy);
+        for (ok, n_idx) in [
+            (ix + 1 < nx, idx + 1),
+            (iy + 1 < ny, idx + sy),
+            (iz + 1 < nz, idx + sz),
         ] {
-            if cond {
-                let nb = cell_to_act[n_idx];
-                if nb != u32::MAX {
-                    let (u, v) = if (k as u32) < nb {
-                        (k as u32, nb)
-                    } else {
-                        (nb, k as u32)
-                    };
-                    let ku = node_stiff[u as usize].max(1e-6);
-                    let kv = node_stiff[v as usize].max(1e-6);
-                    let k_e = (2.0 * ku * kv / (ku + kv)).max(1e-6);
-                    edges.push(PhysicsEdge::new(
-                        [u, v],
-                        k_e,
-                        dx as f32,
-                        dir,
-                        0.0,
-                        PhysicsCouplingKind::Elastic,
-                        1.0,
-                    ));
-                    d_stiff[u as usize] += k_e;
-                    d_stiff[v as usize] += k_e;
+            if !ok || cell_to_act[n_idx] == u32::MAX {
+                continue;
+            }
+            let nb = cell_to_act[n_idx] as usize;
+            let ku = f64::from(node_stiff[k]).max(1e-6);
+            let kv = f64::from(node_stiff[nb]).max(1e-6);
+            let k_e = (2.0 * ku * kv / (ku + kv)).max(1e-6);
+            for a in 0..3 {
+                let (du, dv) = (3 * k + a, 3 * nb + a);
+                if free_mask[du] && free_mask[dv] {
+                    triplets.extend([(du, dv, -k_e), (dv, du, -k_e)]);
+                    diag[du] += k_e;
+                    diag[dv] += k_e;
                 }
             }
         }
     }
-    edges.sort_by_key(|e| (e.src, e.dst));
-    let mut d_phys = Vec::with_capacity(n_act);
-    let mut stiff_ratio = Vec::with_capacity(n_act);
-    for k in 0..n_act {
-        let p = (d_mass[k][0] + d_stiff[k]).max(1e-12);
-        d_phys.push([p, 0.0, 0.0, 0.0, p, 0.0, 0.0, 0.0, p]);
-        stiff_ratio.push((d_stiff[k] / p).clamp(0.0, 1.0));
+    for (i, &di) in diag.iter().enumerate() {
+        triplets.push((i, i, di.max(1e-12)));
     }
-    let g_phys = rhs
-        .iter()
-        .map(|r| [-r[0] as f32, -r[1] as f32, -r[2] as f32])
-        .collect();
-    (
-        PhysicsGraph {
-            num_nodes: n_act,
-            node_kind: vec![PhysicsNodeKind::Deformable; n_act],
-            free_mask: vec![true; n_act],
-            d_phys,
-            d_phys6: None,
-            d_mass: Some(d_mass),
-            d_ext: None,
-            stiff_ratio,
-            edges,
-            rigid_pairs: None,
-            d_rigid6: None,
-            node_pos: Some(node_pos),
-            nullspace_zero_mean: None,
-            dof_layout_6dof: false,
-        },
-        g_phys,
-    )
+    let k_mat = CsrMatrix::from_triplets(d, d, &triplets).ok()?;
+    let spec =
+        DimensionlessOperatorSpec::from_csr(&k_mat, node_pos, free_mask.clone(), 0, axiom).ok()?;
+    let v_null = rigid_body_nullspace_3dof(&positions, &free_mask);
+    thread_local! {
+        static CACHE: RefCell<(Option<[u8; 32]>, String, AmortizedDeflationCache)> =
+            RefCell::new((None, String::new(), AmortizedDeflationCache::default()));
+    }
+    let (dig, id) = (accel.digest(), accel.descriptor().id);
+    let basis = CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.0 != dig || g.1 != id {
+            *g = (dig, id, AmortizedDeflationCache::default());
+        }
+        g.2.get_or_build(&spec, accel, &v_null).cloned()
+    })?;
+    Some(Box::new(OwnedBnnDeflatedOperator::new(
+        spec, basis, None, true,
+    )))
 }
 
 /// Separating domain wall contact + Coulomb tangential friction shared by explicit and implicit MPM.

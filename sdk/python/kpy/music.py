@@ -903,16 +903,17 @@ def export_kerf_project(
 
 
 # ================================================================================================
-# 5-Atom Unified Sound Physics Graph Builder (Zero Instrument/Plugin Classes!)
+# Unified Exterior-GENERIC 5-Atom Sound Physics Graph Builder (Zero Instrument/Plugin Classes!)
 # ================================================================================================
 
 
 class AtomicGraph:
-    """Declarative 5-Atom physical sound graph builder for agent-driven music & sound design.
+    """Declarative Exterior-GENERIC 5-Atom physical sound graph builder for music & sound design.
 
-    Constructs arbitrary acoustic, mechanical, and nonlinear electronic systems strictly from the
-    five physical primitives (`Storage`, `WaveLine`, `ModalField`, `PortLaw`, `Junction`) plus
-    virtual stereo Rayleigh–Kirchhoff microphone arrays and Weyl/GOE high-frequency diffuse tails.
+    Constructs arbitrary acoustic, mechanical, and nonlinear electronic systems strictly from
+    Kerf's unified Layer-2 Exterior-GENERIC five physical primitives (`Storage`, `WaveLine`,
+    `ModalField` / `AtomCochainField`, `PortLaw`, `Junction` / `AtomDiracPort`) plus virtual
+    stereo Rayleigh–Kirchhoff microphone arrays and Weyl/GOE high-frequency diffuse tails.
     """
 
     def __init__(
@@ -1335,7 +1336,7 @@ def render_atomic(
     input_gain: float = 1.0,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Compile and render (or live re-amp) an arbitrary 5-Atom physical sound graph to 48 kHz WAV."""
+    """Compile and render (or live re-amp) an arbitrary Exterior-GENERIC 5-Atom physical sound graph to 48 kHz WAV."""
     payload: dict[str, Any] = {
         "op": "render_atomic",
         "graph": graph.to_spec() if isinstance(graph, AtomicGraph) else dict(graph),

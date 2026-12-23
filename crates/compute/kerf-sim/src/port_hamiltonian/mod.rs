@@ -897,8 +897,7 @@ pub(super) struct PhsMidpointSystem {
 mod tests {
     use super::*;
     use crate::accel::{
-        MinresConfig, PhysicsAccelerator, SaddlePreconditioner, SaddleProblem, SolverBackendKind,
-        SolverDescriptor, ZeroModelAccelerator,
+        MinresConfig, PhysicsAccelerator, SolverBackendKind, SolverDescriptor, ZeroModelAccelerator,
     };
     use crate::world::DEFAULT_STEP_FLICKS;
 
@@ -1073,68 +1072,30 @@ mod tests {
 
     #[test]
     fn coupled_phs_monolithic_fsi_minres_converges_and_respects_saddle_preconditioner() {
-        struct DiagSaddlePrecond {
-            inv_u: Vec<f64>,
-            inv_p: Vec<f64>,
-        }
-        impl SaddlePreconditioner for DiagSaddlePrecond {
-            fn apply_saddle(
-                &self,
-                r_u: &[f64],
-                r_p: &[f64],
-                z_u: &mut [f64],
-                z_p: &mut [f64],
-            ) -> SimSolveResult<()> {
-                for (z, (&r, &d)) in z_u.iter_mut().zip(r_u.iter().zip(&self.inv_u)) {
-                    *z = r * d;
-                }
-                for (z, (&r, &d)) in z_p.iter_mut().zip(r_p.iter().zip(&self.inv_p)) {
-                    *z = r * d;
-                }
-                Ok(())
-            }
-        }
         struct MockSaddleAccel;
         impl PhysicsAccelerator for MockSaddleAccel {
             fn descriptor(&self) -> SolverDescriptor {
                 SolverDescriptor {
-                    id: "test.saddle.diag".into(),
-                    name: "MockSaddle".into(),
+                    id: "test.saddle.geode0006".into(),
+                    name: "MockSaddleGeode0006".into(),
                     kind: SolverBackendKind::EmbeddedAccelerator,
                     deterministic: true,
-                    version: "0.1.0".into(),
+                    version: "0006".into(),
                 }
             }
-            fn build_saddle_preconditioner(
+            fn build_deflation_basis(
                 &self,
-                problem: &SaddleProblem<'_>,
-            ) -> Option<SimSolveResult<Box<dyn SaddlePreconditioner>>> {
-                let mut inv_u = Vec::with_capacity(problem.primal_graph.num_nodes * 3);
-                for d in &problem.primal_graph.d_phys {
-                    for &diag in &[d[0], d[4], d[8]] {
-                        inv_u.push(1.0 / f64::from(diag.max(1e-6)));
-                    }
-                }
-                let inv_p = problem
-                    .dual_graph
-                    .d_phys
-                    .iter()
-                    .map(|d| 1.0 / f64::from(d[0].max(1e-6)))
-                    .collect();
-                let d_ext = problem
-                    .dual_graph
-                    .d_ext
-                    .as_ref()
-                    .expect("step_monolithic_fsi must pass Schur grounding d_ext");
-                assert_eq!(d_ext.len(), problem.dual_graph.num_nodes);
-                for (i, blk) in d_ext.iter().enumerate() {
-                    assert!(
-                        blk[0] > 0.5,
-                        "node {i} Schur d_ext[0]={} must exceed dual_diag_c=0.5 via B D_A^-1 B^T",
-                        blk[0]
-                    );
-                }
-                Some(Ok(Box::new(DiagSaddlePrecond { inv_u, inv_p })))
+                op: &crate::accel::DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<crate::accel::DeflationBasis>> {
+                let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+                Some(crate::accel::DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
             }
         }
 
@@ -1200,10 +1161,49 @@ mod tests {
             .step_monolithic_fsi(1.0 / 60.0, &fsi, &MockSaddleAccel, cfg)
             .unwrap();
         assert!(rep_acc.converged && !rep_acc.fallback_used);
+        assert!(
+            rep_acc.dirac_schur_used,
+            "active GEODE 0006 accelerator should execute Skew-Dirac GMRES path"
+        );
         assert!(e_acc.balance_residual < 1e-8);
         assert!(rep_acc.pressure_norm > 1e-4);
         for (a, b) in p_zm.iter().zip(&p_acc) {
             assert!((a - b).abs() < 1e-6, "MINRES pressure mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn coupled_phs_step_dirac_schur_conserves_energy_zero_shot() {
+        let mut world_ds = make_stiff_coupled_world();
+        let mut world_ref = world_ds.clone();
+        let dt = 1.0 / 60.0;
+        let rep_ref = world_ref.step(dt, 400, 1e-12).unwrap();
+        let (rep_ds, ds) = world_ds
+            .step_dirac_schur(
+                dt,
+                &ZeroModelAccelerator,
+                crate::accel::DiracSchurConfig::default(),
+                400,
+                1e-12,
+            )
+            .unwrap();
+        assert!(rep_ds.converged);
+        assert!(ds.basis_rank > 0);
+        assert!(
+            rep_ds.balance_residual < 1e-10,
+            "Dirac-Schur PHS step broke energy conservation: |dH|={:.3e}",
+            rep_ds.balance_residual
+        );
+        for (a, b) in world_ds.bodies.iter().zip(&world_ref.bodies) {
+            for c in 0..3 {
+                assert!(
+                    (a.position[c] - b.position[c]).abs() < 1e-8,
+                    "Dirac-Schur body position mismatch: {} vs {}",
+                    a.position[c],
+                    b.position[c]
+                );
+            }
+        }
+        assert!((rep_ds.h_after - rep_ref.h_after).abs() < 1e-9);
     }
 }

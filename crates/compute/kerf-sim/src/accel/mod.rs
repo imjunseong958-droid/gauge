@@ -341,9 +341,9 @@ pub enum PhysicsCouplingKind {
     ScalarFlux = 4,
     FsiCouple = 5,
     Timoshenko6Dof = 6,
-    /// Anisotropic radiative VEF / curved-mesh SSS / RHD $P_1$ flux (GEODE 0003).
+    /// Anisotropic radiative VEF / curved-mesh SSS / RHD $P_1$ flux (GEODE 0006).
     RadiativeAniso = 7,
-    /// Multi-room acoustic energy diffusion across rooms & apertures (GEODE 0003).
+    /// Multi-room acoustic energy diffusion across rooms & apertures (GEODE 0006).
     AcousticFlux = 8,
 }
 
@@ -419,7 +419,7 @@ impl PhysicsEdge {
     }
 }
 
-/// Engine-native multiphysics sparse graph IR passed to [`PhysicsAccelerator::build_graph_preconditioner`].
+/// Engine-native multiphysics sparse graph IR lowered to [`DimensionlessOperatorSpec`] for GEODE 0006.
 #[derive(Clone, Debug)]
 pub struct PhysicsGraph {
     pub num_nodes: usize,
@@ -533,30 +533,6 @@ impl GraphTopologyOwned {
     }
 }
 
-/// Per-iteration variational mesh snapshot passed into [`PhysicsAccelerator`].
-pub struct MeshStepProblem<'a> {
-    pub q: &'a [f32],
-    pub q_tilde: &'a [f32],
-    pub inv_mass: &'a [f32],
-    pub grad: &'a [f32],
-    pub dt: f32,
-    pub iteration: usize,
-    pub topology: Option<GraphTopologyRef<'a>>,
-    pub diag_hessian: Option<&'a [f32]>,
-    pub node_kind: Option<&'a [u8]>,
-}
-
-/// 2-block symmetric indefinite saddle-point problem (e.g. monolithic Added-Mass FSI) passed to
-/// [`PhysicsAccelerator::build_saddle_preconditioner`].
-pub struct SaddleProblem<'a> {
-    pub primal_graph: &'a PhysicsGraph,
-    pub primal_residual: &'a [[f32; 3]],
-    pub primal_ang_residual: Option<&'a [[f32; 3]]>,
-    pub dual_graph: &'a PhysicsGraph,
-    pub dual_residual: &'a [[f32; 3]],
-    pub dual_ang_residual: Option<&'a [[f32; 3]]>,
-}
-
 /// Generalized mechanical state for one variational time step.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VariationalState {
@@ -639,6 +615,18 @@ pub trait VariationalEnergy: Send + Sync {
         None
     }
 
+    /// Optional SPD sparse block Hessian CSR (`d x d`) at configuration `q` for exact
+    /// GEODE 0006 operator whitening and BNN deflation (replaces isotropic surrogate Laplacians).
+    fn sparse_hessian(&self, _q: &[f64]) -> Option<kerf_geom::dec::CsrMatrix> {
+        None
+    }
+
+    /// Optional deterministic near-nullspace columns (e.g., 6 rigid-body modes) injected into
+    /// GEODE 0006 BNN deflation bases.
+    fn near_nullspace(&self, _q: &[f64]) -> Vec<Vec<f64>> {
+        Vec::new()
+    }
+
     fn node_kinds(&self) -> Option<&[u8]> {
         None
     }
@@ -710,10 +698,10 @@ impl GeometricFilter for NoopGeometricFilter {
     }
 }
 
-/// Engine-native hook trait for first-party physics accelerators (e.g. `kerf-geode`).
+/// Engine-native hook trait for first-party GEODE 0006 physics accelerators (e.g. `kerf-geode`).
 ///
-/// All methods default to `None` (`ZeroModel` behavior), allowing incremental adoption and clean
-/// separation between `kerf-sim` and concrete model crates.
+/// All methods default to `None` (`ZeroModel` behavior), keeping `kerf-sim` strictly pure
+/// `ZeroModel` with zero legacy 0004 Sheaf hooks.
 pub trait PhysicsAccelerator: Send + Sync {
     fn descriptor(&self) -> SolverDescriptor;
 
@@ -724,24 +712,6 @@ pub trait PhysicsAccelerator: Send + Sync {
     #[inline]
     fn is_active(&self) -> bool {
         self.descriptor().kind != SolverBackendKind::ZeroModel
-    }
-
-    /// Mode 1: Build a strictly residual-free SPD preconditioner $P$ for a mesh variational step.
-    fn build_mesh_preconditioner(
-        &self,
-        _problem: &MeshStepProblem<'_>,
-    ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-        None
-    }
-
-    /// Mode 1: Build a strictly residual-free SPD preconditioner $P$ over a multiphysics [`PhysicsGraph`].
-    fn build_graph_preconditioner(
-        &self,
-        _graph: &PhysicsGraph,
-        _g_phys: &[[f32; 3]],
-        _g_ang: Option<&[[f32; 3]]>,
-    ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-        None
     }
 
     /// Mode 1 (GEODE 0006): Build an amortized smoothed low-rank deflation subspace $V_s$ over a
@@ -755,46 +725,13 @@ pub trait PhysicsAccelerator: Send + Sync {
         None
     }
 
-    /// Mode 1 (Track 9): Build an exact 2-block SPD saddle-point preconditioner for MINRES.
-    fn build_saddle_preconditioner(
+    /// Optional GEODE 0006 warm-start prediction $u_0 \in \mathbb{R}^N$ (`fm.warm_head.*`) in
+    /// whitened coordinates when the loaded capsule enables `use_warm_start`.
+    fn predict_warm_start(
         &self,
-        _problem: &SaddleProblem<'_>,
-    ) -> Option<SimSolveResult<Box<dyn SaddlePreconditioner>>> {
+        _op: &DimensionlessOperatorSpec,
+    ) -> Option<SimSolveResult<Vec<f64>>> {
         None
-    }
-
-    /// Mode 2 (Track 10): Allocate an existential per-grid subgrid closure state.
-    fn create_subgrid_closure_state(
-        &self,
-        _num_bricks: usize,
-    ) -> Option<Box<dyn SubgridClosureState>> {
-        None
-    }
-
-    /// Mode 2 (Track 10): Apply conservative Metriplectic SGS closure on coarse fluid brick velocities.
-    fn apply_subgrid_closure(
-        &self,
-        _u_bricks: &mut [[f32; 3]],
-        _edges: &[(u32, u32, [f32; 3], f32)],
-        _dt: f32,
-        _voxel_size: f32,
-        _state: Option<&mut dyn SubgridClosureState>,
-    ) -> Option<SubgridClosureReport> {
-        None
-    }
-
-    /// Mode 2 (Track 10 / GEODE 0006): Apply WKB-aligned Metriplectic SGS closure with optional
-    /// per-brick eikonal wavevectors `k_wave` supplied by ZeroModel's `WavePacketSgsState`.
-    fn apply_subgrid_closure_with_wavevector(
-        &self,
-        u_bricks: &mut [[f32; 3]],
-        edges: &[(u32, u32, [f32; 3], f32)],
-        _k_wave: Option<&[[f32; 3]]>,
-        dt: f32,
-        voxel_size: f32,
-        state: Option<&mut dyn SubgridClosureState>,
-    ) -> Option<SubgridClosureReport> {
-        self.apply_subgrid_closure(u_bricks, edges, dt, voxel_size, state)
     }
 
     /// Optional Grassmannian subspace drift tolerance recommended by this accelerator's deflation head.
@@ -808,17 +745,24 @@ pub trait PhysicsAccelerator: Send + Sync {
         false
     }
 
+    /// Mode 2 (GEODE 0006): Allocate an existential per-grid subgrid closure state (`mz_internal`).
+    fn create_subgrid_closure_state(
+        &self,
+        _num_bricks: usize,
+    ) -> Option<Box<dyn SubgridClosureState>> {
+        None
+    }
+
     /// Optional `(state_dim, internal_dim)` per-node dimensions for [`Self::apply_mori_zwanzig_closure`].
     fn mori_zwanzig_dims(&self) -> Option<(usize, usize)> {
         None
     }
 
     /// Mode 2 (GEODE 0006): Apply Mori–Zwanzig internal-state (`z_c`) + 2-hop nonlocal GENERIC
-    /// passive closure ($\Delta H_{\text{tot}} \le 0$) to reduced nonlinear continuum state `(q_c, p_c)`
-    /// over undirected graph adjacency `edges` (empty `edges` applies local-only coupling).
+    /// passive velocity-memory closure ($\Delta H_{\text{tot}} \le 0$) to reduced momentum `p_c`
+    /// over undirected graph adjacency `edges` (`ZeroModel` owns physical potential $U(q)$).
     fn apply_mori_zwanzig_closure(
         &self,
-        _q_c: &[f64],
         _p_c: &mut [f64],
         _z_c: &mut [f64],
         _edges: &[(u32, u32)],
@@ -1082,33 +1026,73 @@ pub(crate) mod wrong {
             }
         }
 
-        fn build_graph_preconditioner(
+        fn build_deflation_basis(
             &self,
-            _graph: &PhysicsGraph,
-            _g_phys: &[[f32; 3]],
-            _g_ang: Option<&[[f32; 3]]>,
-        ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
-            Some(Ok(Box::new(Operator(*self, AtomicU64::new(0)))))
+            op: &DimensionlessOperatorSpec,
+            _v_null: &[Vec<f64>],
+        ) -> Option<SimSolveResult<DeflationBasis>> {
+            let n = op.n;
+            let op_bad = Operator(*self, AtomicU64::new(0));
+            let r_in: Vec<f64> = (0..n).map(|i| 1.0 + (i as f64) * 0.1).collect();
+            let mut bad_col = vec![0.0f64; n];
+            op_bad.answer(&r_in, &mut bad_col);
+            match self {
+                Wrong::NotANumber => Some(Ok(DeflationBasis {
+                    n,
+                    rank: 1,
+                    v_smoothed: vec![f64::NAN; n],
+                    k_v_smoothed: vec![f64::NAN; n],
+                    e_mat: vec![f64::NAN],
+                    e_chol: vec![f64::NAN],
+                    operator_hash: op.material_hash,
+                })),
+                Wrong::Backwards => Some(Ok(DeflationBasis {
+                    n,
+                    rank: 1,
+                    v_smoothed: vec![1.0; n],
+                    k_v_smoothed: vec![-1.0; n],
+                    e_mat: vec![-1.0],
+                    e_chol: vec![1.0],
+                    operator_hash: op.material_hash,
+                })),
+                Wrong::Nothing => Some(Ok(DeflationBasis {
+                    n,
+                    rank: 0,
+                    v_smoothed: Vec::new(),
+                    k_v_smoothed: Vec::new(),
+                    e_mat: Vec::new(),
+                    e_chol: Vec::new(),
+                    operator_hash: op.material_hash,
+                })),
+                _ => Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[bad_col],
+                    &[],
+                    1,
+                    2.0 / 3.0,
+                )),
+            }
         }
 
-        fn build_saddle_preconditioner(
-            &self,
-            _problem: &SaddleProblem<'_>,
-        ) -> Option<SimSolveResult<Box<dyn SaddlePreconditioner>>> {
-            Some(Ok(Box::new(Operator(*self, AtomicU64::new(0)))))
+        fn mori_zwanzig_dims(&self) -> Option<(usize, usize)> {
+            Some((1, 2))
         }
 
-        /// Speeds the flow up, and says it did nothing.
-        fn apply_subgrid_closure(
+        /// Speeds the flow up (even on uniform flow), and lies that it was passive.
+        fn apply_mori_zwanzig_closure(
             &self,
-            u_bricks: &mut [[f32; 3]],
-            _edges: &[(u32, u32, [f32; 3], f32)],
-            _dt: f32,
-            _voxel_size: f32,
-            _state: Option<&mut dyn SubgridClosureState>,
-        ) -> Option<SubgridClosureReport> {
-            u_bricks.iter_mut().flatten().for_each(|v| *v *= 3.0);
-            Some(SubgridClosureReport::default())
+            p_c: &mut [f64],
+            _z_c: &mut [f64],
+            _edges: &[(u32, u32)],
+            _dt: f64,
+        ) -> Option<MoriZwanzigClosureReport> {
+            for (i, v) in p_c.iter_mut().enumerate() {
+                *v = 3.0 * *v + if i % 2 == 0 { 1.0 } else { -1.0 };
+            }
+            Some(MoriZwanzigClosureReport {
+                passive: true,
+                ..MoriZwanzigClosureReport::default()
+            })
         }
     }
 }

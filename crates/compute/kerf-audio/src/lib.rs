@@ -1,34 +1,20 @@
-//! A program's sound, mixed in Rust: what playback plays, a render writes, and audio-reactive
-//! pictures read, so that the three hear the same.
+//! 48 kHz Streaming Audio DAW, Mixer, Bus Graph, PDC & Mastering FX (`kerf-audio`).
 //!
-//! A [`Program`] is a sequence's sound as the model says it: every clip heard (decoded media,
-//! nested sequences, pure-code Sound Physics instruments via [`synth`], procedural SFX via [`sfx`],
-//! and physics-synchronized modal foley via [`foley`]) with its gain, pan, effects, crossfades,
-//! speed, and buses. A [`Mixer`] plays it block by block from any sample on, stereo at [`RATE`].
-//!
-//! - **Exact envelopes.** Gain, pan, and every effect parameter are read from the model's own
-//!   curves ([`kerf_model::Param::value_at`]) at the time of each sample. Effect parameters are
-//!   read every [`CONTROL`] samples, counted from the program's start.
-//! - **Chunk-size invariance.** A mixer cut into blocks of any size plays the same samples as
-//!   one that plays them in one pass: every piece of state is held explicitly and moves one
-//!   sample at a time, and nothing depends on where a block starts.
-//! - **Buses hear their sum.** A bus runs its effects on the sum of what feeds it, and nested
-//!   sequences mix whole, buses and all.
-//! - **Delay compensated.** An effect that looks ahead (the limiter, the denoiser) says how far,
-//!   and what holds it is read that far ahead, so nothing it outputs is late.
+//! All physical acoustics (5-Atom Exterior-GENERIC sound physics, DEC modal compilers,
+//! 3-Band Hybrid Room Acoustics, Flicks-exact Multirate Dirac coupling, and real-body foley)
+//! live in [`kerf_sim::acoustics`]; this crate consumes those 48 kHz acoustic port buffers
+//! inside Kerf's chunk-size-invariant [`Program`] / [`Mixer`] / [`daw`] / [`studio`] DAW layer.
 
 pub mod atlas;
 pub mod atomic;
 mod curve;
 pub mod daw;
-pub mod foley;
 mod fx;
 mod mixer;
 mod program;
 pub mod sfx;
 mod source;
 pub mod spatial;
-pub mod spatial_oracle;
 mod stretch;
 pub mod studio;
 pub mod synth;
@@ -44,12 +30,15 @@ pub use daw::{
     daw_project_to_kerf_project, render_daw_project, BusSend, DawBus, DawFxStage, DawMixResult,
     DawProject, DawTrack, DawTrackSource, PlacedScore, TrackMixSummary,
 };
-pub use foley::{
-    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley,
-    synthesize_foley_spatial, warp_foley_events, CustomModalImpact, FoleyEvent, FoleyListener,
-    ModalMaterial, ModalMode,
-};
 pub use fx::KWeighting;
+pub use kerf_sim::acoustics::foley;
+pub use kerf_sim::acoustics::{
+    encode_wav_stereo_48k, synthesize_custom_modal_foley, synthesize_foley,
+    synthesize_foley_spatial, warp_foley_events, AcousticFrame, AcousticFrameRequest,
+    AtomicSpatialAudioOracle, AudioBackendKind, AudioContext, AudioDescriptor, AudioError,
+    AudioOracle, AudioResult, ColliderAcousticBody, CustomModalImpact, FoleyEvent, FoleyListener,
+    ModalMaterial, ModalMode, SpatialAudioSource, SpatialFoleyAudioOracle,
+};
 pub use mixer::Mixer;
 pub use program::{PhysicsFoleyProvider, PlanError, Program};
 pub use sfx::{
@@ -58,12 +47,7 @@ pub use sfx::{
 };
 pub use source::{Decoded, Library, Reader};
 pub use spatial::{
-    register_room_transfer_solver, AcousticTransferNode, AcousticTransferProvider, SpatialStage,
-    SpatialTransferConfig,
-};
-pub use spatial_oracle::{
-    AcousticFrame, AcousticFrameRequest, AudioBackendKind, AudioContext, AudioDescriptor,
-    AudioError, AudioOracle, AudioResult, SpatialAudioSource, SpatialFoleyAudioOracle,
+    AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
 };
 pub use studio::{
     run_studio_request, AcousticWallSpec, AudioStudioRequest, AuditionCandidateSpec,
@@ -75,23 +59,21 @@ use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
 
 /// The rate everything is mixed at.
-pub const RATE: u32 = 48_000;
+pub const RATE: u32 = kerf_sim::acoustics::AUDIO_RATE;
 
 /// The mix is stereo, interleaved.
-pub const CHANNELS: usize = 2;
+pub const CHANNELS: usize = kerf_sim::acoustics::AUDIO_CHANNELS;
 
 /// How often, in samples, effect parameters are read again. Counted from the start of the
 /// sequence (or clip) they are keyed to, so a block may start anywhere.
-pub const CONTROL: i64 = 32;
+pub const CONTROL: i64 = kerf_sim::acoustics::AUDIO_CONTROL;
 
 /// Flicks in a sample at [`RATE`]: a whole number.
 pub const FLICKS_PER_SAMPLE: i64 = FLICKS_PER_SECOND / RATE as i64;
 
 /// The sample at [`RATE`] a time falls on, rounded to the nearest.
 pub fn sample_of(time: Time) -> i64 {
-    let flicks = i128::from(time.flicks()) * i128::from(RATE);
-    let per = i128::from(FLICKS_PER_SECOND);
-    ((flicks + per / 2).div_euclid(per)) as i64
+    kerf_sim::acoustics::audio_sample_of(time)
 }
 
 /// The time sample `sample` at [`RATE`] starts at.

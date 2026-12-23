@@ -11,6 +11,7 @@
 //!   ([`kerf_generate_api::kpb2`]) with diffusion prompt & reference metadata.
 //! - Timestamp-aligned LeRobot / RLDS-compatible JSONL state/action trajectories + `meta/info.json`.
 
+mod from_world;
 mod holdout;
 mod kpb2_export;
 pub use holdout::EpisodeHoldoutSpec;
@@ -1637,10 +1638,6 @@ impl SimEnv {
         }
         scene.ground_y = Some(self.spec.ground_y);
 
-        let arc_cfg = kerf_geom::acoustics::AcousticRadianceCascadeConfig {
-            max_taps: 8,
-            ..Default::default()
-        };
         let (listener, raw_sources) = self.resolved_acoustic_sources_and_listener(camera_idx);
         let mut sources = Vec::with_capacity(raw_sources.len());
         let mut transfers = Vec::with_capacity(raw_sources.len());
@@ -1654,8 +1651,8 @@ impl SimEnv {
                 gain: f64::from(src.gain),
                 entity_id: ignore_eid,
             };
-            transfers.push(kerf_geom::acoustics::solve_acoustic_transfer_with_cascade(
-                &scene, &emitter, &listener, &arc_cfg,
+            transfers.push(kerf_sim::accel::solve_scene_transfer(
+                &scene, &emitter, &listener,
             ));
             sources.push(src);
         }

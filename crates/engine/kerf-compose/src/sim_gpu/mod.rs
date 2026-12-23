@@ -15,94 +15,17 @@ use kerf_gpu::fluid::{
     MacVelocitySlice, SparseBrickGrid, SparseBrickPool, WavePacketSgsGpuParams,
 };
 use kerf_gpu::{
-    AvbdParams, Gpu, GpuMpmSession, GpuSolidReaction, GpuSolidSdf, MpmBatchParams, MpmBatchState,
-    MpmGpuMaterial, VbdMeshState, VbdStepParams,
+    AvbdParams, Gpu, GpuMpmSession, GpuSolidReaction, MpmBatchParams, MpmBatchState, VbdMeshState,
+    VbdStepParams,
 };
 use kerf_sim::fluid::{FluidEmitter, FluidGpuHooks, FluidGrid, FluidStepStats};
-use kerf_sim::mpm::{lame_params, MpmMaterial, MpmSolver, MpmStepStats};
+use kerf_sim::mpm::{MpmMaterial, MpmSolver, MpmStepStats};
 use kerf_sim::surface::{SurfaceElasticModel, SurfaceMeshSpec, SurfaceState, VertexColoring};
-use kerf_sim::{DynamicSolid, SolidGeometry, SolidReaction};
+use kerf_sim::{DynamicSolid, SolidReaction};
 use kerf_world::backend::{AvbdSurfaceConfig, GpuMpmHandle, SimGpuBackend, VbdSurfaceRequest};
 
-fn convert_mpm_material(mat: MpmMaterial) -> Option<MpmGpuMaterial> {
-    match mat {
-        MpmMaterial::Liquid {
-            bulk_modulus,
-            gamma,
-            viscosity,
-        } => Some(MpmGpuMaterial::Liquid {
-            bulk_modulus: bulk_modulus as f32,
-            gamma: gamma as f32,
-            viscosity: viscosity as f32,
-        }),
-        MpmMaterial::NeoHookean {
-            youngs_modulus,
-            poisson_ratio,
-        } => {
-            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
-            Some(MpmGpuMaterial::NeoHookean {
-                mu: mu as f32,
-                lambda: lambda as f32,
-            })
-        }
-        MpmMaterial::Snow {
-            youngs_modulus,
-            poisson_ratio,
-            critical_compression,
-            critical_stretch,
-            hardening,
-        } => {
-            let (mu, lambda) = lame_params(youngs_modulus, poisson_ratio);
-            Some(MpmGpuMaterial::Snow {
-                mu: mu as f32,
-                lambda: lambda as f32,
-                critical_compression: critical_compression as f32,
-                critical_stretch: critical_stretch as f32,
-                hardening: hardening as f32,
-            })
-        }
-        // Sand (Drucker-Prager) and Metal (Von Mises J2) run on the exact CPU constitutive path.
-        MpmMaterial::Sand { .. } | MpmMaterial::Metal { .. } => None,
-    }
-}
-
-fn convert_solid_to_gpu(s: &DynamicSolid, margin: f32, env_id: Option<u32>) -> Option<GpuSolidSdf> {
-    let p = [
-        s.pose.trans[0] as f32,
-        s.pose.trans[1] as f32,
-        s.pose.trans[2] as f32,
-    ];
-    let q = [
-        s.pose.rot.x as f32,
-        s.pose.rot.y as f32,
-        s.pose.rot.z as f32,
-        s.pose.rot.w as f32,
-    ];
-    let v = [
-        s.twist.v[0] as f32,
-        s.twist.v[1] as f32,
-        s.twist.v[2] as f32,
-    ];
-    let f = s.friction as f32;
-    let mut sdf = match &s.geometry {
-        SolidGeometry::Sphere { radius } => GpuSolidSdf::sphere(p, *radius as f32, v, f, margin),
-        SolidGeometry::Box { half_extents: h } => {
-            GpuSolidSdf::box_solid(p, q, [h[0] as f32, h[1] as f32, h[2] as f32], v, f, margin)
-        }
-        SolidGeometry::Capsule { radius, length } => GpuSolidSdf {
-            pos_kind: [p[0], p[1], p[2], 2.0],
-            rot_quat: q,
-            extents_fric: [*radius as f32, *length as f32, 0.0, f],
-            vel_margin: [v[0], v[1], v[2], margin],
-            env_meta: [u32::MAX, 0, 0, 0],
-        },
-        SolidGeometry::Cup { .. } | SolidGeometry::SparseSdf(_) => return None,
-    };
-    if let Some(eid) = env_id {
-        sdf = sdf.with_env(eid);
-    }
-    Some(sdf)
-}
+use aov::{convert_mpm_material, convert_solid_to_gpu};
+pub use aov::{last_mpm_fallback_reason, MpmGpuFallbackReason};
 
 #[inline]
 fn unpack_gpu_reaction(r: GpuSolidReaction) -> SolidReaction {

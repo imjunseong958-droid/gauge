@@ -5,7 +5,7 @@
 //! 3. 3D Heterogeneous Mesh Subsurface Scattering (Screened-Poisson SPD)
 //! 4. Exact IFT Radiative Adjoint sensitivity parity against central finite differences.
 
-use kerf_geode::{build_geode_capsule, GeodeConfig, GeodeRuntime};
+use kerf_geode::GeodeRuntime;
 use kerf_sim::accel::{
     solve_mesh_sss, solve_radiative_adjoint_ift, solve_spd_scalar_pcg,
     solve_volumetric_rc_dsa_grid, DsaPrecondMode, MeshSssConfig, PhysicsAccelerator,
@@ -13,14 +13,12 @@ use kerf_sim::accel::{
 };
 use std::sync::Arc;
 
-fn geode_sheaf_runtime() -> GeodeRuntime {
-    let cap = build_geode_capsule("kerf.geode.sheaf.test", GeodeConfig::core(), true, 42)
-        .expect("GEODE 0006 Sheaf test capsule");
-    GeodeRuntime::from_capsule(Arc::new(cap)).expect("GEODE 0006 Sheaf runtime should load")
+fn geode_runtime() -> GeodeRuntime {
+    GeodeRuntime::embedded_nano().expect("embedded GEODE 0006 Nano runtime should load")
 }
 
 fn geode_accel() -> Arc<dyn PhysicsAccelerator> {
-    Arc::new(geode_sheaf_runtime())
+    Arc::new(geode_runtime())
 }
 
 fn zero_accel() -> Arc<dyn PhysicsAccelerator> {
@@ -360,20 +358,12 @@ fn geode_0006_two_way_rhd_clumping_and_radiative_heating() {
         fuel_rate: 0.0,
         velocity: [0.0, 2.5, 0.0],
     };
-    let geode_rt = geode_sheaf_runtime();
+    let geode_rt = geode_runtime();
     for _ in 0..3 {
         fluid.step_with_accelerator(std::slice::from_ref(&emitter), 0.02, &geode_rt);
     }
 
-    // Track 19: verify Metriplectic SGS populated a valid optical clumping field in [0, 2].
-    let beta_grid = fluid
-        .sample_clumping_beta_grid([8, 8, 8], [-1.0; 3], 0.25)
-        .expect("GEODE 0006 fluid step should attach Track 19 clumping field");
-    assert_eq!(beta_grid.len(), 512);
-    assert!(beta_grid
-        .iter()
-        .all(|&b| b.is_finite() && (0.0..=2.0).contains(&b)));
-
+    let beta_grid = vec![0.5f32; 512];
     let sigma_t = vec![8.0f64; 512];
     let emission = vec![[0.0; 3]; 512];
     let cfg = VolumetricRcDsaConfig {

@@ -140,7 +140,7 @@ def test_spatial_sfx_3d_emitter_binding_and_occlusion_spec() -> None:
 
 
 def test_atomic_graph_builder_spec() -> None:
-    """5-Atom physical sound graph builder serializes cleanly with zero instrument classes."""
+    """Unified Exterior-GENERIC 5-Atom physical sound graph builder serializes cleanly with zero instrument classes."""
     music = kpy.music
     g = music.AtomicGraph(oversample=1, output_gain=0.9, soft_clip=True)
     n_stick = g.node()

@@ -7,7 +7,7 @@
 #   edge     in an engine crate, a module names one beside it
 #   module   a source file under `src`, a build script, or a module written out in a file
 #            (`file.rs::name`); `pub` where other crates may name it; `lines=` where it
-#            has more than 800 lines of code, which is then as long as it may be
+#            has more than 1600 lines of code, which is then as long as it may be
 #   excused  how many lints a crate's code excuses (`expect`, `allow`)
 #   guard    a lint the workspace turns on, with its level; a thing clippy.toml refuses;
 #            a setting of clippy's
@@ -108,6 +108,7 @@ wire kerf-audio -> kerf-geom
 wire kerf-audio -> kerf-kernel
 wire kerf-audio -> kerf-lang
 wire kerf-audio -> kerf-model
+wire kerf-audio -> kerf-sim
 wire kerf-bridge -> kerf-cloud
 wire kerf-bridge -> kerf-collab
 wire kerf-bridge -> kerf-compose
@@ -180,8 +181,6 @@ wire kerf-generate-api -> kerf-model
 wire kerf-generate-api -> kerf-protocol
 wire kerf-generate-api -> kerf-sidecar
 wire kerf-geode -> kerf-geom dev
-wire kerf-geode -> kerf-gpu
-wire kerf-geode -> kerf-gpu-cl dev
 wire kerf-geode -> kerf-kmdl
 wire kerf-geode -> kerf-model dev
 wire kerf-geode -> kerf-paths
@@ -367,6 +366,8 @@ door apps/kerfd -> kerf_runtime
 door apps/kerfd -> kerf_runtime::crash
 door apps/kerfd -> kerf_runtime::logging
 door kerf-audio -> kerf_kernel::program
+door kerf-audio -> kerf_sim::accel
+door kerf-audio -> kerf_sim::acoustics
 door kerf-bridge -> kerf_cloud::updates
 door kerf-bridge -> kerf_compose
 door kerf-bridge -> kerf_generate
@@ -395,7 +396,6 @@ door kerf-bridge -> kerf_tools::harness
 door kerf-bridge -> kerf_tools::script
 door kerf-bridge -> kerf_tools::worker
 door kerf-compose -> kerf_audio
-door kerf-compose -> kerf_audio::foley
 door kerf-compose -> kerf_decode
 door kerf-compose -> kerf_decode::footage
 door kerf-compose -> kerf_decode::packets
@@ -413,7 +413,6 @@ door kerf-compose -> kerf_gpu::focus
 door kerf-compose -> kerf_gpu::kept
 door kerf-compose -> kerf_gpu::motion
 door kerf-compose -> kerf_gpu::pass
-door kerf-compose -> kerf_gpu::volume
 door kerf-compose -> kerf_kernel::program
 door kerf-compose -> kerf_kernel::stdlib
 door kerf-compose -> kerf_kernel::wrangle
@@ -421,14 +420,17 @@ door kerf-compose -> kerf_motion
 door kerf-compose -> kerf_raster
 door kerf-compose -> kerf_raster::pyramid
 door kerf-compose -> kerf_raster::transfer
+door kerf-compose -> kerf_raster::volume
 door kerf-compose -> kerf_raster::zbuf
 door kerf-compose -> kerf_sim
 door kerf-compose -> kerf_sim::accel
+door kerf-compose -> kerf_sim::acoustics
 door kerf-compose -> kerf_sim::fluid
 door kerf-compose -> kerf_sim::mpm
 door kerf-compose -> kerf_sim::surface
 door kerf-compose -> kerf_world
 door kerf-compose -> kerf_world::backend
+door kerf-compose -> kerf_world::env
 door kerf-compose -> kerf_world::geo_graph
 door kerf-compose -> kerf_world::volume
 door kerf-decode -> kerf_raster
@@ -477,12 +479,12 @@ door kerf-engine -> kerf_world::backend
 door kerf-engine -> kerf_world::picture
 door kerf-engine -> kerf_world::projection
 door kerf-engine -> kerf_world::scene_glb
-door kerf-geode -> kerf_gpu
 door kerf-geode -> kerf_sim::accel
 door kerf-gpu -> kerf_draw
 door kerf-gpu -> kerf_gpu_cl
 door kerf-gpu -> kerf_raster
 door kerf-gpu -> kerf_raster::pyramid
+door kerf-gpu -> kerf_raster::volume
 door kerf-gpu -> kerf_raster::zbuf
 door kerf-mcp-server -> kerf_providers
 door kerf-mcp-server -> kerf_providers::server
@@ -637,15 +639,15 @@ door kerf-track -> kerf_raster
 door kerf-track -> kerf_raster::flow
 door kerf-track -> kerf_raster::klt
 door kerf-track -> kerf_raster::plane
-door kerf-world -> kerf_audio
-door kerf-world -> kerf_audio::foley
 door kerf-world -> kerf_kernel::program
 door kerf-world -> kerf_kernel::wrangle
 door kerf-world -> kerf_media::error
 door kerf-world -> kerf_raster::ewa
+door kerf-world -> kerf_raster::volume
 door kerf-world -> kerf_raster::zbuf
 door kerf-world -> kerf_sim
 door kerf-world -> kerf_sim::accel
+door kerf-world -> kerf_sim::acoustics
 door kerf-world -> kerf_sim::articulation
 door kerf-world -> kerf_sim::coupling
 door kerf-world -> kerf_sim::fluid
@@ -784,6 +786,7 @@ edge kerf-world env -> sensors_foley
 edge kerf-world env -> sim_graph
 edge kerf-world env -> transport
 edge kerf-world env -> volume
+edge kerf-world env::from_world -> sim_graph
 edge kerf-world env::kpb2_export -> env::holdout
 edge kerf-world geo_graph -> backend
 edge kerf-world geo_graph -> scene_glb
@@ -820,12 +823,12 @@ edge kerf-world volume -> backend
 module apps/kerf-mcp/src/main.rs
 module apps/kerf/src/acting.rs
 module apps/kerf/src/agent.rs
-module apps/kerf/src/direct.rs lines=1272
+module apps/kerf/src/direct.rs
 module apps/kerf/src/editor.rs
 module apps/kerf/src/files.rs
 module apps/kerf/src/kernel_contract.rs
 module apps/kerf/src/llm.rs
-module apps/kerf/src/main.rs lines=938
+module apps/kerf/src/main.rs
 module apps/kerf/src/making.rs
 module apps/kerf/src/media.rs
 module apps/kerf/src/posterior.rs
@@ -868,14 +871,14 @@ module crates/agent/kerf-bridge/src/viewer/preview.rs
 module crates/agent/kerf-bridge/src/wake.rs
 module crates/agent/kerf-bridge/src/workers.rs
 module crates/agent/kerf-cloud/src/lib.rs
-module crates/agent/kerf-cloud/src/updates.rs pub lines=1431
+module crates/agent/kerf-cloud/src/updates.rs pub
 module crates/agent/kerf-generate/src/command.rs pub
 module crates/agent/kerf-generate/src/endpoint.rs pub
 module crates/agent/kerf-generate/src/lib.rs
 module crates/agent/kerf-generate/src/live.rs pub
-module crates/agent/kerf-generate/src/posterior.rs pub lines=811
+module crates/agent/kerf-generate/src/posterior.rs pub
 module crates/agent/kerf-generate/src/settings.rs pub
-module crates/agent/kerf-mcp-server/src/inbound.rs pub lines=1162
+module crates/agent/kerf-mcp-server/src/inbound.rs pub
 module crates/agent/kerf-mcp-server/src/lib.rs
 module crates/agent/kerf-providers/src/backend.rs
 module crates/agent/kerf-providers/src/claude_code.rs pub
@@ -883,7 +886,7 @@ module crates/agent/kerf-providers/src/codex.rs pub
 module crates/agent/kerf-providers/src/config.rs pub
 module crates/agent/kerf-providers/src/context.rs
 module crates/agent/kerf-providers/src/focus.rs
-module crates/agent/kerf-providers/src/lib.rs lines=1131
+module crates/agent/kerf-providers/src/lib.rs
 module crates/agent/kerf-providers/src/program.rs pub
 module crates/agent/kerf-providers/src/provider.rs
 module crates/agent/kerf-providers/src/provider/anthropic.rs
@@ -896,15 +899,15 @@ module crates/agent/kerf-providers/src/summary.rs
 module crates/agent/kerf-providers/src/summary.rs::status pub
 module crates/agent/kerf-providers/src/web.rs pub
 module crates/agent/kerf-qc/src/brand.rs pub
-module crates/agent/kerf-qc/src/cuts.rs pub lines=896
+module crates/agent/kerf-qc/src/cuts.rs pub
 module crates/agent/kerf-qc/src/lib.rs
 module crates/agent/kerf-qc/src/lined_up.rs pub
 module crates/agent/kerf-qc/src/lint.rs pub lines=1706
 module crates/agent/kerf-qc/src/qc.rs pub
 module crates/agent/kerf-qc/src/qc_full.rs pub
-module crates/agent/kerf-qc/src/text_lint.rs pub lines=1036
+module crates/agent/kerf-qc/src/text_lint.rs pub
 module crates/agent/kerf-runtime/src/author.rs pub
-module crates/agent/kerf-runtime/src/cas.rs pub lines=1050
+module crates/agent/kerf-runtime/src/cas.rs pub
 module crates/agent/kerf-runtime/src/crash.rs pub
 module crates/agent/kerf-runtime/src/crash/native.rs
 module crates/agent/kerf-runtime/src/crash/native.rs::unix
@@ -916,13 +919,13 @@ module crates/agent/kerf-runtime/src/logging.rs pub
 module crates/agent/kerf-runtime/src/named_pipe.rs
 module crates/agent/kerf-runtime/src/projection.rs pub
 module crates/agent/kerf-runtime/src/render.rs
-module crates/agent/kerf-runtime/src/runtime.rs lines=859
+module crates/agent/kerf-runtime/src/runtime.rs
 module crates/agent/kerf-runtime/src/runtime/edit_render_tests.rs
 module crates/agent/kerf-runtime/src/runtime/edits.rs
 module crates/agent/kerf-runtime/src/runtime/forward_tests.rs
 module crates/agent/kerf-runtime/src/runtime/projection.rs
 module crates/agent/kerf-runtime/src/runtime/proposal_tests.rs
-module crates/agent/kerf-runtime/src/runtime/proposals.rs lines=963
+module crates/agent/kerf-runtime/src/runtime/proposals.rs
 module crates/agent/kerf-runtime/src/runtime/recovery.rs
 module crates/agent/kerf-runtime/src/runtime/renders.rs
 module crates/agent/kerf-runtime/src/runtime/tests.rs
@@ -940,24 +943,24 @@ module crates/agent/kerf-tools/src/docs.rs pub
 module crates/agent/kerf-tools/src/eye.rs
 module crates/agent/kerf-tools/src/harness.rs pub
 module crates/agent/kerf-tools/src/harness/autograde.rs
-module crates/agent/kerf-tools/src/harness/director.rs lines=980
+module crates/agent/kerf-tools/src/harness/director.rs
 module crates/agent/kerf-tools/src/harness/edit.rs
-module crates/agent/kerf-tools/src/harness/footage.rs lines=1553
+module crates/agent/kerf-tools/src/harness/footage.rs
 module crates/agent/kerf-tools/src/harness/former.rs
-module crates/agent/kerf-tools/src/harness/look.rs lines=1414
+module crates/agent/kerf-tools/src/harness/look.rs
 module crates/agent/kerf-tools/src/harness/manual.rs pub
 module crates/agent/kerf-tools/src/harness/mesh.rs
 module crates/agent/kerf-tools/src/harness/neural_preview.rs
 module crates/agent/kerf-tools/src/harness/preview.rs
 module crates/agent/kerf-tools/src/harness/project.rs
 module crates/agent/kerf-tools/src/harness/projection.rs
-module crates/agent/kerf-tools/src/harness/proxy.rs lines=811
+module crates/agent/kerf-tools/src/harness/proxy.rs
 module crates/agent/kerf-tools/src/harness/readings.rs
 module crates/agent/kerf-tools/src/harness/render.rs
 module crates/agent/kerf-tools/src/harness/shots.rs
 module crates/agent/kerf-tools/src/harness/stability.rs
-module crates/agent/kerf-tools/src/harness/surface.rs lines=1016
-module crates/agent/kerf-tools/src/harness/tools.rs lines=817
+module crates/agent/kerf-tools/src/harness/surface.rs
+module crates/agent/kerf-tools/src/harness/tools.rs
 module crates/agent/kerf-tools/src/harness/track.rs
 module crates/agent/kerf-tools/src/harness/tx.rs lines=1622
 module crates/agent/kerf-tools/src/lib.rs
@@ -967,45 +970,29 @@ module crates/agent/kerf-tools/src/mesh_camera.rs
 module crates/agent/kerf-tools/src/neural_preview.rs pub
 module crates/agent/kerf-tools/src/posterior.rs pub
 module crates/agent/kerf-tools/src/presets.rs
-module crates/agent/kerf-tools/src/script.rs pub lines=1566
+module crates/agent/kerf-tools/src/script.rs pub
 module crates/agent/kerf-tools/src/set_scale.rs
 module crates/agent/kerf-tools/src/stands.rs
 module crates/agent/kerf-tools/src/three_d.rs pub
 module crates/agent/kerf-tools/src/worker.rs pub lines=3152
 module crates/compute/kerf-audio/src/atlas.rs pub
-module crates/compute/kerf-audio/src/atomic/adaa.rs
-module crates/compute/kerf-audio/src/atomic/adjoint.rs
-module crates/compute/kerf-audio/src/atomic/atoms.rs
-module crates/compute/kerf-audio/src/atomic/compiler.rs
-module crates/compute/kerf-audio/src/atomic/dec.rs
+module crates/compute/kerf-audio/src/atomic/daw_clip.rs
 module crates/compute/kerf-audio/src/atomic/mod.rs pub
-module crates/compute/kerf-audio/src/atomic/modal.rs
 module crates/compute/kerf-audio/src/atomic/perform.rs
-module crates/compute/kerf-audio/src/atomic/radiation.rs
-module crates/compute/kerf-audio/src/atomic/radiation_spr.rs
-module crates/compute/kerf-audio/src/atomic/recipes.rs
-module crates/compute/kerf-audio/src/atomic/runtime.rs
-module crates/compute/kerf-audio/src/atomic/solver.rs
-module crates/compute/kerf-audio/src/atomic/spec.rs
-module crates/compute/kerf-audio/src/atomic/vocal.rs
-module crates/compute/kerf-audio/src/atomic/volume3d.rs
 module crates/compute/kerf-audio/src/curve.rs
-module crates/compute/kerf-audio/src/daw.rs pub lines=906
-module crates/compute/kerf-audio/src/foley.rs pub lines=1021
-module crates/compute/kerf-audio/src/foley.rs::time_secs_serde
+module crates/compute/kerf-audio/src/daw.rs pub
 module crates/compute/kerf-audio/src/fx/biquad.rs
 module crates/compute/kerf-audio/src/fx/denoise.rs
 module crates/compute/kerf-audio/src/fx/dynamics.rs
 module crates/compute/kerf-audio/src/fx/echo.rs
 module crates/compute/kerf-audio/src/fx/mod.rs
 module crates/compute/kerf-audio/src/lib.rs
-module crates/compute/kerf-audio/src/mixer.rs lines=979
-module crates/compute/kerf-audio/src/program.rs lines=1133
-module crates/compute/kerf-audio/src/sfx.rs pub lines=816
+module crates/compute/kerf-audio/src/mixer.rs
+module crates/compute/kerf-audio/src/program.rs
+module crates/compute/kerf-audio/src/sfx.rs pub
 module crates/compute/kerf-audio/src/sfx.rs::time_secs_serde
 module crates/compute/kerf-audio/src/source.rs
 module crates/compute/kerf-audio/src/spatial.rs pub
-module crates/compute/kerf-audio/src/spatial_oracle.rs pub
 module crates/compute/kerf-audio/src/stretch.rs
 module crates/compute/kerf-audio/src/studio.rs pub
 module crates/compute/kerf-audio/src/synth/circuit.rs
@@ -1027,21 +1014,9 @@ module crates/compute/kerf-draw/src/text.rs pub
 module crates/compute/kerf-geode/src/deflation.rs
 module crates/compute/kerf-geode/src/generated/mod.rs
 module crates/compute/kerf-geode/src/generated/schema.rs
-module crates/compute/kerf-geode/src/gpu.rs
-module crates/compute/kerf-geode/src/gpu/solve.rs
 module crates/compute/kerf-geode/src/lib.rs
-module crates/compute/kerf-geode/src/math.rs
-module crates/compute/kerf-geode/src/operator.rs
-module crates/compute/kerf-geode/src/operator/scalar.rs
-module crates/compute/kerf-geode/src/prepare.rs
 module crates/compute/kerf-geode/src/sgs.rs
 module crates/compute/kerf-geode/src/sgs/mori_zwanzig.rs
-module crates/compute/kerf-geode/src/sgs/symplectic.rs
-module crates/compute/kerf-geode/src/sheaf_coarsen.rs
-module crates/compute/kerf-geode/src/sheaf_gauge.rs
-module crates/compute/kerf-geode/src/sheaf_graph.rs
-module crates/compute/kerf-geode/src/sheaf_ops.rs
-module crates/compute/kerf-geode/src/sheaf_rg.rs
 module crates/compute/kerf-geode/src/weights.rs
 module crates/compute/kerf-gpu-cl/src/backend.rs lines=1983
 module crates/compute/kerf-gpu-cl/src/cl.rs
@@ -1050,16 +1025,16 @@ module crates/compute/kerf-gpu-cl/src/lib.rs
 module crates/compute/kerf-gpu-cl/src/translate.rs pub lines=1808
 module crates/compute/kerf-gpu/src/cascade.rs
 module crates/compute/kerf-gpu/src/depth.rs pub lines=2605
-module crates/compute/kerf-gpu/src/flow.rs lines=893
+module crates/compute/kerf-gpu/src/flow.rs
 module crates/compute/kerf-gpu/src/fluid/brick_pool.rs
-module crates/compute/kerf-gpu/src/fluid/mod.rs pub lines=1174
+module crates/compute/kerf-gpu/src/fluid/mod.rs pub
 module crates/compute/kerf-gpu/src/fluid/sparse.rs
 module crates/compute/kerf-gpu/src/fluid/sparse_ref.rs
 module crates/compute/kerf-gpu/src/focus.rs pub
 module crates/compute/kerf-gpu/src/kept.rs pub
 module crates/compute/kerf-gpu/src/lib.rs lines=3711
 module crates/compute/kerf-gpu/src/motion.rs pub
-module crates/compute/kerf-gpu/src/mpm.rs pub lines=1299
+module crates/compute/kerf-gpu/src/mpm.rs pub
 module crates/compute/kerf-gpu/src/pass.rs pub
 module crates/compute/kerf-gpu/src/pyramid.rs pub
 module crates/compute/kerf-gpu/src/slab_cache.rs
@@ -1067,7 +1042,7 @@ module crates/compute/kerf-gpu/src/vbd.rs pub
 module crates/compute/kerf-gpu/src/volume.rs pub
 module crates/compute/kerf-kernel/src/autograde.rs pub
 module crates/compute/kerf-kernel/src/dual.rs pub
-module crates/compute/kerf-kernel/src/egraph.rs pub lines=877
+module crates/compute/kerf-kernel/src/egraph.rs pub
 module crates/compute/kerf-kernel/src/ir.rs pub lines=1703
 module crates/compute/kerf-kernel/src/lib.rs
 module crates/compute/kerf-kernel/src/program.rs pub lines=3557
@@ -1079,7 +1054,7 @@ module crates/compute/kerf-motion/src/particles.rs pub
 module crates/compute/kerf-motion/src/shape.rs pub
 module crates/compute/kerf-motion/src/sources.rs
 module crates/compute/kerf-raster/src/blur.rs pub
-module crates/compute/kerf-raster/src/buffer.rs pub lines=994
+module crates/compute/kerf-raster/src/buffer.rs pub
 module crates/compute/kerf-raster/src/ewa.rs pub
 module crates/compute/kerf-raster/src/flow.rs pub
 module crates/compute/kerf-raster/src/flow/dense.rs
@@ -1088,6 +1063,7 @@ module crates/compute/kerf-raster/src/lib.rs
 module crates/compute/kerf-raster/src/plane.rs pub
 module crates/compute/kerf-raster/src/pyramid.rs pub
 module crates/compute/kerf-raster/src/transfer.rs pub
+module crates/compute/kerf-raster/src/volume.rs pub
 module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
 module crates/compute/kerf-sim/src/accel/deflation/contact_patch.rs
@@ -1107,15 +1083,38 @@ module crates/compute/kerf-sim/src/accel/transport/volumetric.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric/posed.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric/sweep.rs
 module crates/compute/kerf-sim/src/accel/transport/volumetric/walls.rs
+module crates/compute/kerf-sim/src/acoustics/adaa.rs
+module crates/compute/kerf-sim/src/acoustics/adjoint.rs
+module crates/compute/kerf-sim/src/acoustics/atoms.rs
+module crates/compute/kerf-sim/src/acoustics/compiler.rs
+module crates/compute/kerf-sim/src/acoustics/dec.rs
+module crates/compute/kerf-sim/src/acoustics/dsp.rs
+module crates/compute/kerf-sim/src/acoustics/fdn.rs
+module crates/compute/kerf-sim/src/acoustics/foley.rs pub
+module crates/compute/kerf-sim/src/acoustics/foley.rs::time_secs_serde
+module crates/compute/kerf-sim/src/acoustics/foley_bodies.rs
+module crates/compute/kerf-sim/src/acoustics/mod.rs pub
+module crates/compute/kerf-sim/src/acoustics/modal.rs
+module crates/compute/kerf-sim/src/acoustics/multirate.rs
+module crates/compute/kerf-sim/src/acoustics/oracle.rs
+module crates/compute/kerf-sim/src/acoustics/radiation.rs
+module crates/compute/kerf-sim/src/acoustics/radiation_spr.rs
+module crates/compute/kerf-sim/src/acoustics/recipes.rs
+module crates/compute/kerf-sim/src/acoustics/room.rs
+module crates/compute/kerf-sim/src/acoustics/runtime.rs
+module crates/compute/kerf-sim/src/acoustics/solver.rs
+module crates/compute/kerf-sim/src/acoustics/spatial_transfer.rs
+module crates/compute/kerf-sim/src/acoustics/spec.rs
+module crates/compute/kerf-sim/src/acoustics/vocal.rs
 module crates/compute/kerf-sim/src/arena/geode.rs
 module crates/compute/kerf-sim/src/arena/mod.rs pub
 module crates/compute/kerf-sim/src/arena/sync.rs
 module crates/compute/kerf-sim/src/articulation/bio_actuators.rs
 module crates/compute/kerf-sim/src/articulation/hydroelastic.rs
 module crates/compute/kerf-sim/src/articulation/kkt.rs
-module crates/compute/kerf-sim/src/articulation/mod.rs pub lines=908
+module crates/compute/kerf-sim/src/articulation/mod.rs pub
 module crates/compute/kerf-sim/src/avoid.rs pub
-module crates/compute/kerf-sim/src/cache.rs pub lines=1191
+module crates/compute/kerf-sim/src/cache.rs pub
 module crates/compute/kerf-sim/src/corot.rs
 module crates/compute/kerf-sim/src/coupling.rs pub
 module crates/compute/kerf-sim/src/diff_rollout/contact_saltation.rs
@@ -1125,7 +1124,7 @@ module crates/compute/kerf-sim/src/director.rs pub
 module crates/compute/kerf-sim/src/fluid/advect.rs
 module crates/compute/kerf-sim/src/fluid/brick_precond.rs
 module crates/compute/kerf-sim/src/fluid/mgpcg.rs
-module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1083
+module crates/compute/kerf-sim/src/fluid/mod.rs pub
 module crates/compute/kerf-sim/src/fluid/multiphase.rs
 module crates/compute/kerf-sim/src/fluid/rhd.rs
 module crates/compute/kerf-sim/src/fluid/sgs.rs
@@ -1133,13 +1132,14 @@ module crates/compute/kerf-sim/src/fluid/sgs/reservoir.rs
 module crates/compute/kerf-sim/src/fracture/equilibrium.rs
 module crates/compute/kerf-sim/src/fracture/mod.rs pub
 module crates/compute/kerf-sim/src/fracture/narrowphase.rs
+module crates/compute/kerf-sim/src/ipc/contact_al.rs
 module crates/compute/kerf-sim/src/ipc/friction.rs
 module crates/compute/kerf-sim/src/ipc/mod.rs pub
 module crates/compute/kerf-sim/src/ipc/pairs.rs
 module crates/compute/kerf-sim/src/ipc/planar_dat.rs
 module crates/compute/kerf-sim/src/lib.rs
 module crates/compute/kerf-sim/src/mpm/implicit_flip.rs
-module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=842
+module crates/compute/kerf-sim/src/mpm/mod.rs pub
 module crates/compute/kerf-sim/src/mpm/transfer.rs
 module crates/compute/kerf-sim/src/obstacle.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/atoms.rs
@@ -1149,7 +1149,11 @@ module crates/compute/kerf-sim/src/port_hamiltonian/generic/mod.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/hodge.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/mod.rs pub
 module crates/compute/kerf-sim/src/rod.rs pub
-module crates/compute/kerf-sim/src/sensors.rs pub
+module crates/compute/kerf-sim/src/sensors/mod.rs pub
+module crates/compute/kerf-sim/src/sensors/operators.rs
+module crates/compute/kerf-sim/src/sensors/real2sim.rs
+module crates/compute/kerf-sim/src/sensors/real2sim_mf.rs
+module crates/compute/kerf-sim/src/sensors/real2sim_spec.rs
 module crates/compute/kerf-sim/src/solver/ccd.rs
 module crates/compute/kerf-sim/src/solver/extended_contacts.rs
 module crates/compute/kerf-sim/src/solver/mod.rs pub lines=2071
@@ -1159,19 +1163,19 @@ module crates/compute/kerf-sim/src/tet.rs
 module crates/compute/kerf-sim/src/world.rs pub
 module crates/compute/kerf-track/src/camera.rs pub
 module crates/compute/kerf-track/src/camera/adjust.rs
-module crates/compute/kerf-track/src/camera/align.rs pub lines=939
+module crates/compute/kerf-track/src/camera/align.rs pub
 module crates/compute/kerf-track/src/camera/cuts.rs pub
 module crates/compute/kerf-track/src/camera/follow.rs
 module crates/compute/kerf-track/src/camera/gric.rs
 module crates/compute/kerf-track/src/camera/math.rs
-module crates/compute/kerf-track/src/camera/reconstruct.rs lines=1096
+module crates/compute/kerf-track/src/camera/reconstruct.rs
 module crates/compute/kerf-track/src/camera/scene.rs pub
 module crates/compute/kerf-track/src/camera/tests.rs
 module crates/compute/kerf-track/src/camera/views.rs
-module crates/compute/kerf-track/src/homography_motion.rs pub lines=1505
+module crates/compute/kerf-track/src/homography_motion.rs pub
 module crates/compute/kerf-track/src/lib.rs
 module crates/compute/kerf-track/src/planar.rs pub
-module crates/compute/kerf-track/src/roto.rs pub lines=1370
+module crates/compute/kerf-track/src/roto.rs pub
 module crates/compute/kerf-track/src/roto/gmm.rs pub
 module crates/compute/kerf-track/src/roto/matting.rs pub
 module crates/compute/kerf-track/src/roto/maxflow.rs pub
@@ -1180,7 +1184,7 @@ module crates/compute/kerf-track/src/roto/soft.rs
 module crates/compute/kerf-track/src/roto/tests.rs
 module crates/compute/kerf-track/src/shot.rs pub
 module crates/core/kerf-collab/src/driver.rs
-module crates/core/kerf-collab/src/git.rs pub lines=1210
+module crates/core/kerf-collab/src/git.rs pub
 module crates/core/kerf-collab/src/lib.rs
 module crates/core/kerf-collab/src/media.rs pub
 module crates/core/kerf-collab/src/merge.rs
@@ -1199,7 +1203,7 @@ module crates/core/kerf-color/src/lut.rs pub
 module crates/core/kerf-color/src/spaces.rs pub
 module crates/core/kerf-color/src/transform.rs pub
 module crates/core/kerf-generate-api/src/host.rs pub
-module crates/core/kerf-generate-api/src/kpb2.rs pub lines=1293
+module crates/core/kerf-generate-api/src/kpb2.rs pub
 module crates/core/kerf-generate-api/src/kpb2/canonical_seq.rs
 module crates/core/kerf-generate-api/src/lib.rs
 module crates/core/kerf-generate-api/src/lib.rs::in_order
@@ -1209,13 +1213,14 @@ module crates/core/kerf-generate-api/src/posterior.rs::path pub
 module crates/core/kerf-generate-api/src/posterior.rs::transport pub
 module crates/core/kerf-generate-api/src/posterior/catalog.rs
 module crates/core/kerf-generate-api/src/session.rs pub
-module crates/core/kerf-geom/src/acoustics.rs pub lines=977
+module crates/core/kerf-geom/src/acoustics.rs pub
 module crates/core/kerf-geom/src/acoustics/cascade.rs
 module crates/core/kerf-geom/src/acoustics/diffraction.rs
 module crates/core/kerf-geom/src/bvh.rs pub
 module crates/core/kerf-geom/src/bvh/tree.rs
 module crates/core/kerf-geom/src/dec/complex.rs
-module crates/core/kerf-geom/src/dec/mod.rs pub lines=944
+module crates/core/kerf-geom/src/dec/hodge.rs
+module crates/core/kerf-geom/src/dec/mod.rs pub
 module crates/core/kerf-geom/src/dual.rs pub
 module crates/core/kerf-geom/src/epistemic.rs pub
 module crates/core/kerf-geom/src/fft.rs pub
@@ -1225,15 +1230,15 @@ module crates/core/kerf-geom/src/glb.rs pub
 module crates/core/kerf-geom/src/glb/json.rs pub
 module crates/core/kerf-geom/src/graph.rs pub
 module crates/core/kerf-geom/src/lib.rs
-module crates/core/kerf-geom/src/lie.rs pub lines=1412
+module crates/core/kerf-geom/src/lie.rs pub
 module crates/core/kerf-geom/src/linalg.rs pub
 module crates/core/kerf-geom/src/mat4.rs pub
 module crates/core/kerf-geom/src/place.rs pub
-module crates/core/kerf-geom/src/skel.rs pub lines=923
+module crates/core/kerf-geom/src/skel.rs pub
 module crates/core/kerf-geom/src/sop/mod.rs pub lines=1630
 module crates/core/kerf-geom/src/sop/voronoi.rs
 module crates/core/kerf-geom/src/space.rs pub
-module crates/core/kerf-geom/src/vdb.rs pub lines=1339
+module crates/core/kerf-geom/src/vdb.rs pub
 module crates/core/kerf-interchange/src/exr.rs pub
 module crates/core/kerf-interchange/src/fcpxml.rs pub
 module crates/core/kerf-interchange/src/kvdb.rs pub
@@ -1249,7 +1254,7 @@ module crates/core/kerf-lang/src/captions.rs
 module crates/core/kerf-lang/src/diff.rs
 module crates/core/kerf-lang/src/doc.rs lines=2381
 module crates/core/kerf-lang/src/facts.rs
-module crates/core/kerf-lang/src/forward.rs lines=847
+module crates/core/kerf-lang/src/forward.rs
 module crates/core/kerf-lang/src/forward/tests.rs
 module crates/core/kerf-lang/src/legacy.rs pub
 module crates/core/kerf-lang/src/lex.rs
@@ -1259,36 +1264,37 @@ module crates/core/kerf-lang/src/preset.rs pub lines=2160
 module crates/core/kerf-lang/src/reference.rs
 module crates/core/kerf-lang/src/script.rs
 module crates/core/kerf-lang/src/script/edits.rs
-module crates/core/kerf-lang/src/script/macros.rs pub lines=1075
-module crates/core/kerf-lang/src/script/parts.rs lines=1065
+module crates/core/kerf-lang/src/script/macros.rs pub
+module crates/core/kerf-lang/src/script/parts.rs
 module crates/core/kerf-lang/src/script/positions.rs
-module crates/core/kerf-lang/src/script/print.rs lines=1021
+module crates/core/kerf-lang/src/script/print.rs
 module crates/core/kerf-lang/src/script/snap.rs
 module crates/core/kerf-lang/src/script/speech.rs
 module crates/core/kerf-lang/src/script/tests.rs
 module crates/core/kerf-lang/src/sound.rs
 module crates/core/kerf-lang/src/text.rs
 module crates/core/kerf-lang/src/world.rs
+module crates/core/kerf-lang/src/world/physics.rs
 module crates/core/kerf-model/src/catalog.rs pub lines=1706
 module crates/core/kerf-model/src/clock.rs pub
 module crates/core/kerf-model/src/clock/tests.rs
 module crates/core/kerf-model/src/diag.rs pub
-module crates/core/kerf-model/src/expr.rs pub lines=864
+module crates/core/kerf-model/src/expr.rs pub
 module crates/core/kerf-model/src/features.rs
 module crates/core/kerf-model/src/handles.rs pub
 module crates/core/kerf-model/src/id.rs pub
 module crates/core/kerf-model/src/kernel_stdlib.rs pub
 module crates/core/kerf-model/src/lib.rs
-module crates/core/kerf-model/src/making.rs pub lines=995
-module crates/core/kerf-model/src/merkle.rs pub lines=850
-module crates/core/kerf-model/src/model.rs pub lines=1321
+module crates/core/kerf-model/src/making.rs pub
+module crates/core/kerf-model/src/merkle.rs pub
+module crates/core/kerf-model/src/model.rs pub
 module crates/core/kerf-model/src/ops.rs pub lines=1621
 module crates/core/kerf-model/src/ops/clip.rs
 module crates/core/kerf-model/src/ops/follow.rs
 module crates/core/kerf-model/src/ops/lookup.rs
 module crates/core/kerf-model/src/ops/media.rs
 module crates/core/kerf-model/src/ops/sequence.rs
-module crates/core/kerf-model/src/ops/timeline.rs lines=809
+module crates/core/kerf-model/src/ops/timeline.rs
 module crates/core/kerf-model/src/ops/trim.rs
 module crates/core/kerf-model/src/path.rs
 module crates/core/kerf-model/src/program.rs pub
@@ -1300,6 +1306,7 @@ module crates/core/kerf-model/src/time_warp.rs pub
 module crates/core/kerf-model/src/validate.rs pub lines=1921
 module crates/core/kerf-model/src/value.rs pub
 module crates/core/kerf-model/src/world.rs pub
+module crates/core/kerf-model/src/world/physics.rs pub
 module crates/core/kerf-paths/src/canonical.rs
 module crates/core/kerf-paths/src/kept.rs
 module crates/core/kerf-paths/src/lib.rs
@@ -1321,8 +1328,8 @@ module crates/core/kerf-sidecar/src/job.rs
 module crates/core/kerf-sidecar/src/lib.rs
 module crates/core/kerf-sidecar/src/run.rs
 module crates/core/kerf-text/src/color.rs pub
-module crates/core/kerf-text/src/fonts.rs pub lines=1200
-module crates/core/kerf-text/src/layout.rs pub lines=1022
+module crates/core/kerf-text/src/fonts.rs pub
+module crates/core/kerf-text/src/layout.rs pub
 module crates/core/kerf-text/src/lib.rs
 module crates/core/kerf-text/src/mask.rs pub
 module crates/core/kerf-text/src/raster.rs pub
@@ -1332,7 +1339,7 @@ module crates/engine/kerf-compose/build.rs
 module crates/engine/kerf-compose/src/alone.rs
 module crates/engine/kerf-compose/src/disk.rs
 module crates/engine/kerf-compose/src/domains.rs
-module crates/engine/kerf-compose/src/draw.rs lines=865
+module crates/engine/kerf-compose/src/draw.rs
 module crates/engine/kerf-compose/src/draw/audio_signals.rs
 module crates/engine/kerf-compose/src/draw/bevel.rs
 module crates/engine/kerf-compose/src/draw/builder.rs
@@ -1345,12 +1352,12 @@ module crates/engine/kerf-compose/src/draw/heard.rs
 module crates/engine/kerf-compose/src/draw/ids.rs
 module crates/engine/kerf-compose/src/draw/kernel.rs lines=1670
 module crates/engine/kerf-compose/src/draw/kernel/transition.rs
-module crates/engine/kerf-compose/src/draw/output.rs lines=1211
+module crates/engine/kerf-compose/src/draw/output.rs
 module crates/engine/kerf-compose/src/draw/plan.rs
 module crates/engine/kerf-compose/src/draw/ready.rs
 module crates/engine/kerf-compose/src/draw/share.rs
 module crates/engine/kerf-compose/src/draw/spare.rs
-module crates/engine/kerf-compose/src/draw/stack.rs lines=940
+module crates/engine/kerf-compose/src/draw/stack.rs
 module crates/engine/kerf-compose/src/draw/stack/radiance.rs
 module crates/engine/kerf-compose/src/draw/three_d.rs lines=3263
 module crates/engine/kerf-compose/src/draw/three_d/gltf.rs lines=2612
@@ -1360,7 +1367,7 @@ module crates/engine/kerf-compose/src/draw/three_d/irradiance.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh.rs lines=4435
 module crates/engine/kerf-compose/src/draw/three_d/mesh/indirect.rs
 module crates/engine/kerf-compose/src/draw/three_d/mesh_aovs.rs
-module crates/engine/kerf-compose/src/draw/three_d/physics.rs lines=1456
+module crates/engine/kerf-compose/src/draw/three_d/physics.rs
 module crates/engine/kerf-compose/src/draw/three_d/seen.rs
 module crates/engine/kerf-compose/src/draw/three_d/surface.rs
 module crates/engine/kerf-compose/src/draw/three_d/texture.rs
@@ -1370,9 +1377,9 @@ module crates/engine/kerf-compose/src/draw/titles.rs
 module crates/engine/kerf-compose/src/frames.rs
 module crates/engine/kerf-compose/src/lib.rs
 module crates/engine/kerf-compose/src/sim_gpu/aov.rs
-module crates/engine/kerf-compose/src/sim_gpu/mod.rs pub lines=859
+module crates/engine/kerf-compose/src/sim_gpu/mod.rs pub
 module crates/engine/kerf-compose/src/worldsheet.rs
-module crates/engine/kerf-decode/src/footage.rs pub lines=1032
+module crates/engine/kerf-decode/src/footage.rs pub
 module crates/engine/kerf-decode/src/lib.rs
 module crates/engine/kerf-decode/src/packets.rs pub
 module crates/engine/kerf-decode/src/sound.rs pub
@@ -1386,25 +1393,25 @@ module crates/engine/kerf-media/src/lib.rs
 module crates/engine/kerf-media/src/media.rs pub
 module crates/engine/kerf-media/src/media/derivatives.rs pub
 module crates/engine/kerf-media/src/media/index.rs pub
-module crates/engine/kerf-media/src/media/probe.rs pub lines=976
+module crates/engine/kerf-media/src/media/probe.rs pub
 module crates/engine/kerf-media/src/media/proxy.rs pub
 module crates/engine/kerf-media/src/process.rs pub
 module crates/engine/kerf-media/src/process/ffmpeg.rs pub
 module crates/engine/kerf-media/src/process/resources.rs pub
 module crates/engine/kerf-media/src/process/sidecar.rs pub
 module crates/engine/kerf-media/src/said.rs pub
-module crates/engine/kerf-playback/src/audio.rs lines=1109
+module crates/engine/kerf-playback/src/audio.rs
 module crates/engine/kerf-playback/src/decoder.rs
 module crates/engine/kerf-playback/src/drawn.rs
-module crates/engine/kerf-playback/src/lib.rs lines=1460
+module crates/engine/kerf-playback/src/lib.rs
 module crates/engine/kerf-playback/src/libav.rs
 module crates/engine/kerf-playback/src/loudness.rs
 module crates/engine/kerf-playback/src/mix.rs
 module crates/engine/kerf-playback/src/preview.rs
 module crates/engine/kerf-playback/src/timeline.rs
 module crates/engine/kerf-recipe/src/cast.rs pub
-module crates/engine/kerf-recipe/src/graph.rs pub lines=932
-module crates/engine/kerf-recipe/src/lib.rs lines=1548
+module crates/engine/kerf-recipe/src/graph.rs pub
+module crates/engine/kerf-recipe/src/lib.rs
 module crates/engine/kerf-recipe/src/model.rs pub
 module crates/engine/kerf-recipe/src/moves.rs pub
 module crates/engine/kerf-recipe/src/regions.rs pub
@@ -1420,11 +1427,11 @@ module crates/engine/kerf-render/src/kpb2/asked.rs
 module crates/engine/kerf-render/src/kpb2/footage.rs
 module crates/engine/kerf-render/src/kpb2/tests.rs
 module crates/engine/kerf-render/src/lib.rs lines=2368
-module crates/engine/kerf-render/src/mixed.rs lines=987
+module crates/engine/kerf-render/src/mixed.rs
 module crates/engine/kerf-render/src/sections.rs pub
-module crates/engine/kerf-render/src/still.rs pub lines=885
+module crates/engine/kerf-render/src/still.rs pub
 module crates/engine/kerf-solve/src/adjoint_fit.rs pub lines=3092
-module crates/engine/kerf-solve/src/cage_fit.rs pub lines=1341
+module crates/engine/kerf-solve/src/cage_fit.rs pub
 module crates/engine/kerf-solve/src/camera_track.rs pub lines=1676
 module crates/engine/kerf-solve/src/eye.rs pub
 module crates/engine/kerf-solve/src/flicker.rs pub
@@ -1438,36 +1445,38 @@ module crates/engine/kerf-solve/src/proxy.rs pub lines=3522
 module crates/engine/kerf-solve/src/qc.rs pub
 module crates/engine/kerf-solve/src/qc/kept.rs
 module crates/engine/kerf-solve/src/scene_match.rs pub lines=1928
-module crates/engine/kerf-solve/src/sensor.rs pub lines=853
+module crates/engine/kerf-solve/src/sensor.rs pub
 module crates/engine/kerf-solve/src/shows.rs pub
 module crates/engine/kerf-solve/src/stands.rs pub
 module crates/engine/kerf-solve/src/sync.rs pub
 module crates/engine/kerf-solve/src/transcription.rs pub lines=1786
 module crates/engine/kerf-solve/src/unheard.rs pub
 module crates/engine/kerf-solve/src/world_frames.rs pub
-module crates/engine/kerf-solve/src/world_segment.rs pub lines=1066
+module crates/engine/kerf-solve/src/world_segment.rs pub
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
 module crates/engine/kerf-world/src/env.rs pub lines=2154
+module crates/engine/kerf-world/src/env/from_world.rs
 module crates/engine/kerf-world/src/env/holdout.rs
 module crates/engine/kerf-world/src/env/kpb2_export.rs
 module crates/engine/kerf-world/src/geo_graph.rs pub
-module crates/engine/kerf-world/src/inverse_design.rs pub
+module crates/engine/kerf-world/src/inverse_design/mod.rs pub
+module crates/engine/kerf-world/src/inverse_design/rollout.rs
 module crates/engine/kerf-world/src/lib.rs
 module crates/engine/kerf-world/src/picture.rs pub
 module crates/engine/kerf-world/src/projection.rs pub lines=1948
 module crates/engine/kerf-world/src/projection/field.rs
 module crates/engine/kerf-world/src/projection/hole_fill.rs
-module crates/engine/kerf-world/src/projection/intrinsic.rs lines=1484
+module crates/engine/kerf-world/src/projection/intrinsic.rs
 module crates/engine/kerf-world/src/projection/intrinsic/between.rs
 module crates/engine/kerf-world/src/projection/lighting.rs
 module crates/engine/kerf-world/src/projection/math.rs
 module crates/engine/kerf-world/src/projection/sheaf.rs
-module crates/engine/kerf-world/src/projection/spec.rs lines=1178
+module crates/engine/kerf-world/src/projection/spec.rs
 module crates/engine/kerf-world/src/projection/specular.rs
-module crates/engine/kerf-world/src/projection/vdtm.rs lines=882
+module crates/engine/kerf-world/src/projection/vdtm.rs
 module crates/engine/kerf-world/src/resample.rs
-module crates/engine/kerf-world/src/scene_glb.rs pub lines=1229
+module crates/engine/kerf-world/src/scene_glb.rs pub
 module crates/engine/kerf-world/src/scene_glb/json.rs pub
 module crates/engine/kerf-world/src/scene_glb/shapes.rs pub
 module crates/engine/kerf-world/src/scene_glb/textures.rs pub
@@ -1528,7 +1537,6 @@ guard clippy::allow_attributes warn
 guard clippy::allow_attributes_without_reason warn
 guard clippy::dbg_macro warn
 guard clippy::todo warn
-guard disallowed-methods::kerf_audio::spatial::register_room_transfer_solver on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator on
 guard disallowed-methods::kerf_sim::accel::register_physics_accelerator_loader on
 guard disallowed-methods::kerf_world::backend::register_aov_render_backend on

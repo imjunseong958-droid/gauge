@@ -732,37 +732,14 @@ impl BbdChorus {
 }
 
 /// Passive 8-channel Householder FDN concert-hall reverberator with Eyring frequency-dependent
-/// absorption, subtle internal delay modulation (eliminating metallic flutter), and stereo
-/// early-reflection diffusion.
+/// Thin DAW wrapper around the unified [`kerf_sim::acoustics::PassiveOrthogonalFdn`]
+/// 8-channel Householder concert-hall reverberator (eliminating duplicate FDN code).
 #[derive(Clone, Debug)]
-pub struct HallFdnReverb {
-    mix: f64,
-    dry: f64,
-    delays: [Vec<f64>; 8],
-    masks: [usize; 8],
-    write_idx: [usize; 8],
-    base_len: [f64; 8],
-    damp_state: [f64; 8],
-    damp_coeff: f64,
-    feedback_gains: [f64; 8],
-    /// Quadrature LFO oscillators `(sin, cos)` rotated by exact constant matrix per sample (zero trig!).
-    lfo_s: [f64; 8],
-    lfo_c: [f64; 8],
-    lfo_ds: [f64; 8],
-    lfo_dc: [f64; 8],
-    mod_depth: f64,
-    pre_buf: [Vec<f64>; 2],
-    pre_mask: usize,
-    pre_idx: usize,
-    pre_delay_smp: f64,
-    hp_l: OnePoleTpt,
-    hp_r: OnePoleTpt,
-    hp_g: f64,
-}
+pub struct HallFdnReverb(kerf_sim::acoustics::PassiveOrthogonalFdn);
 
 impl HallFdnReverb {
-    /// Build a lush passive 8-channel FDN reverb with target `rt60_sec`, `damping` in `[0, 1]`,
-    /// `pre_delay_ms`, `mod_depth` in `[0, 1]`, and wet `mix` in `[0, 1]`.
+    /// Build a lush passive 8-channel Householder FDN reverb with target `rt60_sec`,
+    /// `damping` in `[0, 1]`, `pre_delay_ms`, `mod_depth` in `[0, 1]`, and wet `mix` in `[0, 1]`.
     pub fn new(
         sample_rate: f64,
         rt60_sec: f64,
@@ -771,141 +748,21 @@ impl HallFdnReverb {
         mod_depth: f64,
         mix: f64,
     ) -> Self {
-        const BASE_PRIMES: [usize; 8] = [1427, 1699, 1993, 2297, 2659, 3023, 3413, 3821];
-        const PHASES: [f64; 8] = [0.0, 0.13, 0.27, 0.41, 0.56, 0.69, 0.81, 0.93];
-        const RATES: [f64; 8] = [0.21, 0.27, 0.31, 0.37, 0.43, 0.29, 0.34, 0.41];
-        let scale = sample_rate / 48_000.0;
-        let rt60 = rt60_sec.clamp(0.25, 12.0);
-
-        let mut delays: [Vec<f64>; 8] = std::array::from_fn(|_| Vec::new());
-        let mut masks = [0usize; 8];
-        let mut base_len = [0.0f64; 8];
-        let mut feedback_gains = [0.0f64; 8];
-        let mut lfo_s = [0.0f64; 8];
-        let mut lfo_c = [0.0f64; 8];
-        let mut lfo_ds = [0.0f64; 8];
-        let mut lfo_dc = [0.0f64; 8];
-        for i in 0..8 {
-            let len = (BASE_PRIMES[i] as f64 * scale).max(64.0);
-            let cap = ((len as usize) + 64).next_power_of_two();
-            delays[i] = vec![0.0; cap];
-            masks[i] = cap - 1;
-            base_len[i] = len;
-            let tau_sec = len / sample_rate;
-            feedback_gains[i] = 10.0_f64.powf(-3.0 * tau_sec / rt60).min(0.995);
-            let (s0, c0) = (TAU * PHASES[i]).sin_cos();
-            let (ds, dc) = (TAU * RATES[i] / sample_rate).sin_cos();
-            lfo_s[i] = s0;
-            lfo_c[i] = c0;
-            lfo_ds[i] = ds;
-            lfo_dc[i] = dc;
-        }
-
-        let damp_hz = 12_000.0 * (1.0 - 0.82 * damping.clamp(0.0, 1.0)).max(0.12);
-        let damp_coeff = (-TAU * damp_hz / sample_rate).exp();
-        let pre_cap = ((pre_delay_ms * 0.001 * sample_rate) as usize + 128)
-            .next_power_of_two()
-            .max(256);
-        let m = mix.clamp(0.0, 1.0);
-
-        Self {
-            mix: m,
-            dry: (1.0 - 0.25 * m).max(0.0),
-            delays,
-            masks,
-            write_idx: [0; 8],
-            base_len,
-            damp_state: [0.0; 8],
-            damp_coeff,
-            feedback_gains,
-            lfo_s,
-            lfo_c,
-            lfo_ds,
-            lfo_dc,
-            mod_depth: mod_depth.clamp(0.0, 1.0) * 6.5 * scale,
-            pre_buf: [vec![0.0; pre_cap], vec![0.0; pre_cap]],
-            pre_mask: pre_cap - 1,
-            pre_idx: 0,
-            pre_delay_smp: (pre_delay_ms * 0.001 * sample_rate).clamp(1.0, (pre_cap - 8) as f64),
-            hp_l: OnePoleTpt::default(),
-            hp_r: OnePoleTpt::default(),
-            hp_g: OnePoleTpt::lp_coeff(110.0, sample_rate),
-        }
+        Self(kerf_sim::acoustics::PassiveOrthogonalFdn::for_hall_reverb(
+            sample_rate,
+            rt60_sec,
+            damping,
+            pre_delay_ms,
+            mod_depth,
+            mix,
+        ))
     }
 
     #[inline]
     pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
-        self.pre_buf[0][self.pre_idx] = l;
-        self.pre_buf[1][self.pre_idx] = r;
-        let in_l = read_cubic(
-            &self.pre_buf[0],
-            self.pre_mask,
-            self.pre_idx,
-            self.pre_delay_smp,
-        );
-        let in_r = read_cubic(
-            &self.pre_buf[1],
-            self.pre_mask,
-            self.pre_idx,
-            self.pre_delay_smp,
-        );
-        self.pre_idx = (self.pre_idx + 1) & self.pre_mask;
-
-        let mut t = [0.0f64; 8];
-        let a = self.damp_coeff;
-        let b = 1.0 - a;
-        for i in 0..8 {
-            let ns = self.lfo_s[i] * self.lfo_dc[i] + self.lfo_c[i] * self.lfo_ds[i];
-            let nc = self.lfo_c[i] * self.lfo_dc[i] - self.lfo_s[i] * self.lfo_ds[i];
-            self.lfo_s[i] = ns;
-            self.lfo_c[i] = nc;
-            let d = self.base_len[i] + self.mod_depth * ns;
-            let raw = read_cubic(&self.delays[i], self.masks[i], self.write_idx[i], d);
-            self.damp_state[i] = b * raw + a * self.damp_state[i];
-            t[i] = self.damp_state[i] * self.feedback_gains[i];
-        }
-
-        let sum_all: f64 = t.iter().sum();
-        let house = 0.25 * sum_all;
-
-        let inj_l = in_l * 0.35;
-        let inj_r = in_r * 0.35;
-        for i in 0..8 {
-            let inj = if (i & 1) == 0 { inj_l } else { inj_r };
-            let sign = if (i & 2) == 0 { 1.0 } else { -1.0 };
-            self.delays[i][self.write_idx[i]] = (t[i] - house) + inj * sign;
-            self.write_idx[i] = (self.write_idx[i] + 1) & self.masks[i];
-        }
-
-        let raw_l = 0.32 * (t[0] - t[2] + t[4] - t[6]) + 0.16 * (t[1] + t[5]);
-        let raw_r = 0.32 * (t[1] - t[3] + t[5] - t[7]) + 0.16 * (t[2] + t[6]);
-        let wet_l = self.hp_l.process_hp_g(raw_l, self.hp_g);
-        let wet_r = self.hp_r.process_hp_g(raw_r, self.hp_g);
-
-        (
-            l * self.dry + wet_l * self.mix,
-            r * self.dry + wet_r * self.mix,
-        )
+        self.0.process_stereo(l, r)
     }
 }
 
 /// 4-point Catmull–Rom cubic fractional delay readout from a power-of-two ring buffer.
-#[inline(always)]
-pub(crate) fn read_cubic(buf: &[f64], mask: usize, write_idx: usize, delay_samples: f64) -> f64 {
-    let d = delay_samples.clamp(1.0, (mask - 3) as f64);
-    let d_int = d.floor() as usize;
-    let frac = d - d_int as f64;
-    let i0 = write_idx.wrapping_sub(1 + d_int) & mask;
-    let im1 = (i0 + 1) & mask;
-    let i1 = i0.wrapping_sub(1) & mask;
-    let i2 = i0.wrapping_sub(2) & mask;
-    let y0 = buf[im1];
-    let y1 = buf[i0];
-    let y2 = buf[i1];
-    let y3 = buf[i2];
-    let c0 = y1;
-    let c1 = 0.5 * (y2 - y0);
-    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
-    ((c3 * frac + c2) * frac + c1) * frac + c0
-}
+pub(crate) use kerf_sim::acoustics::read_cubic;

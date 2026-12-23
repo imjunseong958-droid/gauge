@@ -34,8 +34,9 @@ pub use kerf_geom::vdb::{
 pub use mgpcg::{MgVcyclePreconditioner, MgpcgWorkspace};
 pub use multiphase::{FluidGpuHooks, MultiphaseConfig, MultiphaseState};
 pub use sgs::{
-    compute_stability_metrics, FluidStabilityMetrics, TurbulenceModel, WavePacketSgsConfig,
-    WavePacketSgsState,
+    compute_stability_metrics, FluidStabilityMetrics, SymplecticFluidStepReport,
+    SymplecticReservoirSgsConfig, SymplecticReservoirSgsState, TurbulenceModel,
+    WavePacketSgsConfig, WavePacketSgsState,
 };
 
 use crate::accel::{
@@ -188,6 +189,7 @@ pub struct FluidGrid {
     brick_cache: BrickPrecondCache,
     covector: Option<CovectorFlowMapState>,
     wp_sgs: Option<WavePacketSgsState>,
+    symp_sgs: Option<SymplecticReservoirSgsState>,
     closure_state: Option<Box<dyn SubgridClosureState>>,
     multiphase: Option<MultiphaseState>,
 }
@@ -259,6 +261,7 @@ impl FluidGrid {
             brick_cache: BrickPrecondCache::default(),
             covector,
             wp_sgs,
+            symp_sgs: None,
             closure_state: None,
             multiphase: None,
             cfg,

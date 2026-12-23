@@ -88,9 +88,14 @@ pub use coupling::{
     SolidReaction, SolidSample,
 };
 pub use diff_rollout::{
-    backprop_surface_rollout, backprop_tet_rollout, diff_articulation_torque_rollout,
-    rollout_and_backprop_generic_amortized, rollout_surface_checkpointed, rollout_tet_checkpointed,
-    ArticulationAdjointResult, GenericRolloutAdjoint, StepStateLossGrads, SurfaceRolloutAdjoint,
+    apply_saltation_adjoint, apply_saltation_forward, backprop_surface_rollout,
+    backprop_tet_rollout, diff_articulation_torque_rollout, nilsas_block_deflated_adjoint,
+    rollout_and_backprop_contact_amortized, rollout_and_backprop_generic_amortized,
+    rollout_surface_checkpointed, rollout_tet_checkpointed, select_lyapunov_adjoint_regime,
+    solve_block_spd_amortized, ArticulationAdjointResult, ContactRolloutAdjointConfig,
+    ContactRolloutStep, ContactRolloutSystem, FiniteHorizonContactAdjointResult,
+    GenericRolloutAdjoint, LyapunovAdjointRegime, NilsasAdjointResult, NilsasConfig,
+    NilsasStepOperator, SaltationEvent, StepStateLossGrads, SurfaceRolloutAdjoint,
     SurfaceRolloutTrajectory, TetRolloutAdjoint, TetRolloutTrajectory,
 };
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};

@@ -28,7 +28,11 @@ pub struct EnergyEntropyAudit {
 impl EnergyEntropyAudit {
     #[inline]
     pub fn is_exact(&self, tol: f64) -> bool {
-        let scale = self.energy_before.abs().max(self.energy_after.abs()).max(1.0);
+        let scale = self
+            .energy_before
+            .abs()
+            .max(self.energy_after.abs())
+            .max(1.0);
         self.converged
             && self.balance_residual.is_finite()
             && self.balance_residual <= tol * scale
@@ -106,7 +110,10 @@ impl GenericLinearProblem {
         }
 
         let spec = self.to_dimensionless_spec()?;
-        let basis_opt = ctx.cache.get_or_build(&spec, ctx.accel, ctx.v_null).cloned();
+        let basis_opt = ctx
+            .cache
+            .get_or_build(&spec, ctx.accel, ctx.v_null)
+            .cloned();
         let (iters, rel_res) = if let Some(ref basis) = basis_opt {
             let bnn = BnnDeflatedOperator::new(&spec, basis, ctx.local_precond, true);
             solve_csr_pcg(
@@ -219,7 +226,15 @@ impl MatrixFreeContactAlSsn {
 
         // Free unconstrained solve for warm-start and reference energy scale f^T u_free.
         let mut u = vec![0.0; n];
-        let (free_iters, _) = solve_csr_pcg(k_mat, f_rhs, &mut u, precond, None, cfg.pcg_tol, cfg.pcg_max_iters)?;
+        let (free_iters, _) = solve_csr_pcg(
+            k_mat,
+            f_rhs,
+            &mut u,
+            precond,
+            None,
+            cfg.pcg_tol,
+            cfg.pcg_max_iters,
+        )?;
         let free_energy_scale = f_rhs
             .iter()
             .zip(&u)
@@ -704,7 +719,8 @@ pub fn run_coupled_chip_pde(
         tol: 1e-13,
         max_iters: 1500,
     };
-    let (_, elasticity_residual) = mech_prob.solve_amortized(&f_th, &mut warpage_u, &mut mech_ctx)?;
+    let (_, elasticity_residual) =
+        mech_prob.solve_amortized(&f_th, &mut warpage_u, &mut mech_ctx)?;
 
     let peak_temp_k = temp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let max_warpage_m = warpage_u.iter().map(|v| v.abs()).fold(0.0, f64::max);
@@ -796,7 +812,9 @@ mod tests {
         let c = CellComplex::from_grid_2d(6, 6, 1.0, 1.0).expect("grid");
         let hs = HodgeStar::unit(&c);
         let n = c.n0;
-        let k = c.assemble_laplacian_0(&hs.star1, Some(&vec![0.5; n])).expect("K");
+        let k = c
+            .assemble_laplacian_0(&hs.star1, Some(&vec![0.5; n]))
+            .expect("K");
         let prob = GenericLinearProblem {
             k_mat: k,
             free_mask: vec![true; n],
@@ -826,7 +844,10 @@ mod tests {
         // Loss L = 0.5 * ||u||^2 => dL/du = u, dL/drhs = lambda
         let (lam, _, res) = prob.solve_ift_adjoint(&u, &mut ctx).expect("adj");
         assert!(res < 1e-11);
-        assert_eq!(ctx.cache.builds, 1, "adjoint must reuse cached deflation basis");
+        assert_eq!(
+            ctx.cache.builds, 1,
+            "adjoint must reuse cached deflation basis"
+        );
         assert_eq!(ctx.cache.hits, 1);
 
         // Finite-difference check on entry 14

@@ -626,8 +626,7 @@ pub(crate) fn apply_mori_zwanzig_cpu(
             }
             q_mat[r * dz + c] = qq + if r == c { eps_q } else { 0.0 };
             r_mat[r * dz + c] = rr + if r == c { eps_r } else { 0.0 };
-            j_mat[r * dz + c] =
-                f64::from(mz.j_skew[r * dz + c]) - f64::from(mz.j_skew[c * dz + r]);
+            j_mat[r * dz + c] = f64::from(mz.j_skew[r * dz + c]) - f64::from(mz.j_skew[c * dz + r]);
         }
     }
     let r_p = f64::from(softplus_f32(mz.r_p_logit)) * 0.05 + eps_r;

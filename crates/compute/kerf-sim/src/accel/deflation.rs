@@ -171,7 +171,9 @@ impl DimensionlessOperatorSpec {
         let pos = if node_pos.len() == n {
             node_pos
         } else {
-            (0..n).map(|i| [i as f32 / n.max(1) as f32, 0.0, 0.0]).collect()
+            (0..n)
+                .map(|i| [i as f32 / n.max(1) as f32, 0.0, 0.0])
+                .collect()
         };
 
         Ok(Self {
@@ -568,7 +570,10 @@ impl SpdOperator for BnnDeflatedOperator<'_> {
             let kvc = &self.basis.k_v_smoothed[c * n..(c + 1) * n];
             kvty[c] = kvc.iter().zip(&y).map(|(&a, &b)| a * b).sum();
         }
-        let beta = self.basis.solve_galerkin(&kvty).unwrap_or_else(|| vec![0.0; rank]);
+        let beta = self
+            .basis
+            .solve_galerkin(&kvty)
+            .unwrap_or_else(|| vec![0.0; rank]);
 
         // 5. Combine: z_tilde = y + V_s (alpha - beta)
         let mut z_tilde = y;
@@ -590,7 +595,11 @@ impl SpdOperator for BnnDeflatedOperator<'_> {
             }
         } else {
             for i in 0..n {
-                z_out[i] = if self.op.free_mask[i] { z_tilde[i] } else { 0.0 };
+                z_out[i] = if self.op.free_mask[i] {
+                    z_tilde[i]
+                } else {
+                    0.0
+                };
             }
         }
         Ok(())
@@ -653,9 +662,11 @@ impl AmortizedDeflationCache {
         }
         let built = match accel.build_deflation_basis(op, v_null) {
             Some(Ok(b)) if b.rank > 0 => Some(b),
-            _ if !v_null.is_empty() => DeflationBasis::from_raw_columns(op, &[], v_null, 1, 2.0 / 3.0)
-                .ok()
-                .filter(|b| b.rank > 0),
+            _ if !v_null.is_empty() => {
+                DeflationBasis::from_raw_columns(op, &[], v_null, 1, 2.0 / 3.0)
+                    .ok()
+                    .filter(|b| b.rank > 0)
+            }
             _ => None,
         };
         if let Some(b) = built {
@@ -727,7 +738,14 @@ pub fn solve_csr_pcg(
     }
     let b_norm = b_sq.sqrt();
     if b_norm <= 1e-18 || r_sq.sqrt() <= tol * b_norm {
-        return Ok((0, if b_norm > 1e-18 { r_sq.sqrt() / b_norm } else { 0.0 }));
+        return Ok((
+            0,
+            if b_norm > 1e-18 {
+                r_sq.sqrt() / b_norm
+            } else {
+                0.0
+            },
+        ));
     }
 
     let apply_p = |r_in: &[f64], z_buf: &mut [f64]| {
@@ -792,6 +810,47 @@ pub fn solve_csr_pcg(
     Ok((iters, rel_res))
 }
 
+/// Conservation and energy-passivity metrics for deterministic subgrid closures (e.g. Wave-Packet SGS).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClosureMetrics {
+    pub momentum_residual: [f64; 3],
+    pub kinetic_energy_before: f64,
+    pub kinetic_energy_after: f64,
+    pub energy_clamped: bool,
+}
+
+/// Telemetry returned by a Mode-2 subgrid turbulence closure step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SubgridClosureReport {
+    pub ke_before: f32,
+    pub ke_after: f32,
+    pub sgs_energy_before: f32,
+    pub sgs_energy_after: f32,
+    pub momentum_drift: f32,
+    pub rev_flux_norm: f32,
+    pub backscatter_ke: f32,
+    pub max_shear_dt: f32,
+    pub bkm_triggered: bool,
+}
+
+/// Exact discrete-time Metriplectic / GENERIC passivity check.
+#[inline]
+pub fn verify_metriplectic_closure_passivity(
+    rep: &SubgridClosureReport,
+    energy_tol: f32,
+    mom_tol: f32,
+) -> bool {
+    let e_before = f64::from(rep.ke_before) + f64::from(rep.sgs_energy_before);
+    let e_after = f64::from(rep.ke_after) + f64::from(rep.sgs_energy_after);
+    e_before.is_finite()
+        && e_after.is_finite()
+        && rep.sgs_energy_after.is_finite()
+        && rep.sgs_energy_after >= -1e-6
+        && rep.momentum_drift.is_finite()
+        && rep.momentum_drift <= mom_tol
+        && e_after <= e_before + f64::from(energy_tol)
+}
+
 /// Telemetry returned by a GEODE 0006 Mori–Zwanzig internal-state (`z_c`) + 2-hop GENERIC
 /// closure step on reduced nonlinear solid or fluid dynamics.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -833,20 +892,17 @@ mod tests {
             free[i] = false;
             diag_pin[i] = 1.0;
         }
-        let k = c.assemble_laplacian_0(&hs.star1, Some(&diag_pin)).expect("L");
+        let k = c
+            .assemble_laplacian_0(&hs.star1, Some(&diag_pin))
+            .expect("L");
         let pos: Vec<[f32; 3]> = c
             .node_pos
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
             .collect();
-        let spec = DimensionlessOperatorSpec::from_csr(
-            &k,
-            pos,
-            free.clone(),
-            0,
-            AxiomMask::POISSON,
-        )
-        .expect("spec");
+        let spec =
+            DimensionlessOperatorSpec::from_csr(&k, pos, free.clone(), 0, AxiomMask::POISSON)
+                .expect("spec");
 
         // Build smooth candidate deflation modes (low-frequency Fourier modes).
         let mut raw_cols = Vec::new();
@@ -864,17 +920,29 @@ mod tests {
             }
         }
         let v_null = vec![vec![1.0; c.n0]];
-        let basis =
-            DeflationBasis::from_raw_columns(&spec, &raw_cols, &v_null, 2, 2.0 / 3.0).expect("basis");
+        let basis = DeflationBasis::from_raw_columns(&spec, &raw_cols, &v_null, 2, 2.0 / 3.0)
+            .expect("basis");
         assert!(basis.rank >= 6);
 
         let bnn = BnnDeflatedOperator::new(&spec, &basis, None, true);
         // Verify strict symmetry and positive-definiteness on random vectors.
         let r1: Vec<f64> = (0..c.n0)
-            .map(|i| if free[i] { ((i * 7 + 3) % 13) as f64 - 6.0 } else { 0.0 })
+            .map(|i| {
+                if free[i] {
+                    ((i * 7 + 3) % 13) as f64 - 6.0
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let r2: Vec<f64> = (0..c.n0)
-            .map(|i| if free[i] { ((i * 11 + 5) % 17) as f64 - 8.0 } else { 0.0 })
+            .map(|i| {
+                if free[i] {
+                    ((i * 11 + 5) % 17) as f64 - 8.0
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let mut z1 = vec![0.0; c.n0];
         let mut z2 = vec![0.0; c.n0];
@@ -888,7 +956,13 @@ mod tests {
 
         // Compare Jacobi PCG vs BNN Deflated PCG.
         let rhs: Vec<f64> = (0..c.n0)
-            .map(|i| if free[i] { 1.0 + 0.1 * (i % 7) as f64 } else { 0.0 })
+            .map(|i| {
+                if free[i] {
+                    1.0 + 0.1 * (i % 7) as f64
+                } else {
+                    0.0
+                }
+            })
             .collect();
         let mut x_jac = vec![0.0; c.n0];
         let mut x_bnn = vec![0.0; c.n0];

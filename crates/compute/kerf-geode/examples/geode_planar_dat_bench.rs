@@ -23,8 +23,7 @@ use kerf_sim::accel::{
     solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, AdjointConfig,
     LbfgsPhysicsOptimizer, MeshStepProblem, OptimizeConfig, PhysicsAccelerator,
     PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsOptimizer,
-    PreconditionedVariationalDriver, SolveContext, SpdOperator,
-    VariationalEnergy,
+    PreconditionedVariationalDriver, SolveContext, SpdOperator, VariationalEnergy,
 };
 use kerf_sim::arena::{ArenaEventKind, ArenaImpulseEvent, WorldArena};
 use kerf_sim::coupling::CoupledMultiphysicsWorld;

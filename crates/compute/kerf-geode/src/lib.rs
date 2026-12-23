@@ -658,14 +658,9 @@ mod tests {
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
             .collect();
-        let spec = DimensionlessOperatorSpec::from_csr(
-            &k,
-            pos,
-            vec![true; n],
-            0,
-            AxiomMask::CHIP_PDE,
-        )
-        .expect("spec");
+        let spec =
+            DimensionlessOperatorSpec::from_csr(&k, pos, vec![true; n], 0, AxiomMask::CHIP_PDE)
+                .expect("spec");
         let mut cache = AmortizedDeflationCache::default();
         let v_null = vec![vec![1.0; n]];
         let basis = cache

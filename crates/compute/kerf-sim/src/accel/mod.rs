@@ -262,15 +262,6 @@ pub trait LinearGridPreconditioner: Send + Sync {
     ) -> SimSolveResult<()>;
 }
 
-/// Conservation and energy-passivity metrics for deterministic subgrid closures (e.g. Wave-Packet SGS).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ClosureMetrics {
-    pub momentum_residual: [f64; 3],
-    pub kinetic_energy_before: f64,
-    pub kinetic_energy_after: f64,
-    pub energy_clamped: bool,
-}
-
 /// Existential per-grid state token owned by [`crate::fluid::FluidGrid`] for non-Markovian
 /// subgrid closures (such as Metriplectic `(L, M, e_sgs)` turbulent energy reservoirs).
 ///
@@ -280,9 +271,15 @@ pub trait SubgridClosureState: Send + Sync + fmt::Debug {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn reset(&mut self);
     fn total_subgrid_energy(&self) -> f32;
-    fn optical_clumping_field(&self) -> Option<&[f32]> { None }
-    fn internal_state(&self) -> Option<&[f32]> { None }
-    fn internal_state_mut(&mut self) -> Option<&mut [f32]> { None }
+    fn optical_clumping_field(&self) -> Option<&[f32]> {
+        None
+    }
+    fn internal_state(&self) -> Option<&[f32]> {
+        None
+    }
+    fn internal_state_mut(&mut self) -> Option<&mut [f32]> {
+        None
+    }
     fn clone_box(&self) -> Box<dyn SubgridClosureState>;
 }
 
@@ -290,41 +287,6 @@ impl Clone for Box<dyn SubgridClosureState> {
     fn clone(&self) -> Self {
         self.clone_box()
     }
-}
-
-/// Telemetry returned by a Mode-2 subgrid turbulence closure step.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SubgridClosureReport {
-    pub ke_before: f32,
-    pub ke_after: f32,
-    pub sgs_energy_before: f32,
-    pub sgs_energy_after: f32,
-    pub momentum_drift: f32,
-    pub rev_flux_norm: f32,
-    pub backscatter_ke: f32,
-    pub max_shear_dt: f32,
-    pub bkm_triggered: bool,
-}
-
-/// Exact discrete-time Metriplectic / GENERIC passivity check:
-/// - Total energy $E_{\text{tot}} = E_{\text{kin}} + E_{\text{sgs}}$ must be non-increasing within `tol`.
-/// - Subgrid energy $E_{\text{sgs}} \ge 0$ and all metrics must be finite.
-/// - Linear momentum drift must remain below `mom_tol`.
-#[inline]
-pub fn verify_metriplectic_closure_passivity(
-    rep: &SubgridClosureReport,
-    energy_tol: f32,
-    mom_tol: f32,
-) -> bool {
-    let e_before = f64::from(rep.ke_before) + f64::from(rep.sgs_energy_before);
-    let e_after = f64::from(rep.ke_after) + f64::from(rep.sgs_energy_after);
-    e_before.is_finite()
-        && e_after.is_finite()
-        && rep.sgs_energy_after.is_finite()
-        && rep.sgs_energy_after >= -1e-6
-        && rep.momentum_drift.is_finite()
-        && rep.momentum_drift <= mom_tol
-        && e_after <= e_before + f64::from(energy_tol)
 }
 
 /// Physical degree-of-freedom stalk classification on a [`PhysicsGraph`].

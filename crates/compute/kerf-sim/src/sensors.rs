@@ -1078,7 +1078,9 @@ mod tests {
         // Verify exact adjointness <y, L x> == <L^T y, x> to 1e-13.
         let obs = GridDownsampleOperator::new(nx, ny, 4, ObservationModality::IrThermography);
         let x_chk: Vec<f64> = (0..n).map(|i| ((i * 13 + 7) % 19) as f64 * 0.1).collect();
-        let y_chk: Vec<f64> = (0..obs.obs_dim()).map(|i| ((i * 5 + 3) % 11) as f64 * 0.2).collect();
+        let y_chk: Vec<f64> = (0..obs.obs_dim())
+            .map(|i| ((i * 5 + 3) % 11) as f64 * 0.2)
+            .collect();
         let mut lx = vec![0.0; obs.obs_dim()];
         let mut lty = vec![0.0; n];
         obs.apply(&x_chk, &mut lx).unwrap();
@@ -1119,16 +1121,8 @@ mod tests {
             pde_tol: 1e-13,
             pde_max_iters: 800,
         };
-        let res = solve_physics_woodbury(
-            &pde,
-            (&f_nom, &u_nom),
-            &obs,
-            &y_obs,
-            None,
-            &mut ctx,
-            cfg,
-        )
-        .expect("woodbury");
+        let res = solve_physics_woodbury(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, &mut ctx, cfg)
+            .expect("woodbury");
 
         let rmse_nom = (u_nom
             .iter()

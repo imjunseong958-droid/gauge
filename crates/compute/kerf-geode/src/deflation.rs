@@ -47,7 +47,10 @@ fn check_fm_len(name: &str, got: usize, expected: usize) -> Result<(), String> {
 
 impl GeodeFmWeights {
     /// Load optional `fm.*` weights from `capsule` when `cfg` is present and tensors exist.
-    pub fn from_capsule(capsule: &ModelCapsule, cfg: GeodeFMConfig) -> Result<Option<Self>, String> {
+    pub fn from_capsule(
+        capsule: &ModelCapsule,
+        cfg: GeodeFMConfig,
+    ) -> Result<Option<Self>, String> {
         if capsule.tensor_spec("fm.in_proj.weight").is_err() {
             return Ok(None);
         }
@@ -251,8 +254,9 @@ pub(crate) fn build_fm_deflation_basis_cpu(
     let mut h = vec![0.0f32; n * d];
     let mut x_pad = vec![0.0f32; f_in];
     for i in 0..n {
-        x_pad[..GEODE_FM_NODE_FEATURES]
-            .copy_from_slice(&feats_12[i * GEODE_FM_NODE_FEATURES..(i + 1) * GEODE_FM_NODE_FEATURES]);
+        x_pad[..GEODE_FM_NODE_FEATURES].copy_from_slice(
+            &feats_12[i * GEODE_FM_NODE_FEATURES..(i + 1) * GEODE_FM_NODE_FEATURES],
+        );
         let dst = &mut h[i * d..(i + 1) * d];
         dense_layer_silu(&x_pad, &fm.in_w, &fm.in_b, f_in, d, false, dst);
         for (hv, &av) in dst.iter_mut().zip(&ax_emb) {
@@ -364,7 +368,15 @@ pub(crate) fn build_fm_deflation_basis_cpu(
                     }
                 }
                 let mut delta = vec![0.0f32; d];
-                dense_layer_silu(&proj_buf, &layer.out_w, &layer.out_b, d, d, true, &mut delta);
+                dense_layer_silu(
+                    &proj_buf,
+                    &layer.out_w,
+                    &layer.out_b,
+                    d,
+                    d,
+                    true,
+                    &mut delta,
+                );
                 for (hv, dv) in hi.iter_mut().zip(delta) {
                     *hv += dv;
                 }

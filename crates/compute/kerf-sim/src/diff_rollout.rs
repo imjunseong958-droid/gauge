@@ -562,9 +562,7 @@ pub fn rollout_and_backprop_generic_amortized(
     let mut total_forward_iters = 0usize;
     for b_t in controls {
         let prev = states.last().unwrap_or(&states[0]);
-        let rhs: Vec<f64> = (0..n)
-            .map(|i| mass_over_dt[i] * prev[i] + b_t[i])
-            .collect();
+        let rhs: Vec<f64> = (0..n).map(|i| mass_over_dt[i] * prev[i] + b_t[i]).collect();
         let mut next = vec![0.0; n];
         for i in 0..n {
             if !pde.free_mask[i] {

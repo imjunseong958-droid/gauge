@@ -916,8 +916,14 @@ mod tests {
         let b0_lin = map.body_lin_node[0].unwrap();
         let b1_lin = map.body_lin_node[1].unwrap();
         let b0_ang = map.body_ang_node[0].unwrap();
-        assert_eq!(graph.node_kind[b0_lin as usize], PhysicsNodeKind::RigidLinear);
-        assert_eq!(graph.node_kind[b0_ang as usize], PhysicsNodeKind::RigidAngular);
+        assert_eq!(
+            graph.node_kind[b0_lin as usize],
+            PhysicsNodeKind::RigidLinear
+        );
+        assert_eq!(
+            graph.node_kind[b0_ang as usize],
+            PhysicsNodeKind::RigidAngular
+        );
         assert_eq!(
             graph.node_kind[map.sim_node[0].unwrap() as usize],
             PhysicsNodeKind::Deformable

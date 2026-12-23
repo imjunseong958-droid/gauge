@@ -11,6 +11,44 @@ use std::collections::BTreeMap;
 
 use super::DecError;
 
+#[inline]
+fn inv_err(reason: &'static str) -> DecError {
+    DecError::InvalidSolverInput { reason }
+}
+
+#[inline]
+fn dim_err(what: &'static str, expected: usize, actual: usize) -> DecError {
+    DecError::DimensionMismatch {
+        what,
+        expected,
+        actual,
+    }
+}
+
+fn csr_from_rows(n_cols: usize, rows: Vec<BTreeMap<usize, f64>>, tol: f64) -> CsrMatrix {
+    let n_rows = rows.len();
+    let mut row_ptr = Vec::with_capacity(n_rows + 1);
+    let mut col_idx = Vec::new();
+    let mut vals = Vec::new();
+    row_ptr.push(0);
+    for row in rows {
+        for (c, v) in row {
+            if v.abs() > tol {
+                col_idx.push(c);
+                vals.push(v);
+            }
+        }
+        row_ptr.push(col_idx.len());
+    }
+    CsrMatrix {
+        n_rows,
+        n_cols,
+        row_ptr,
+        col_idx,
+        vals,
+    }
+}
+
 /// Sparse Compressed Sparse Row (CSR) matrix in `f64` with strictly ascending column indices
 /// per row and deterministic matvec / transpose / Gram assembly.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,37 +82,14 @@ impl CsrMatrix {
         let mut rows: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n_rows];
         for &(r, c, v) in triplets {
             if r >= n_rows || c >= n_cols {
-                return Err(DecError::InvalidSolverInput {
-                    reason: "CSR triplet index out of bounds",
-                });
+                return Err(inv_err("CSR triplet index out of bounds"));
             }
             if !v.is_finite() {
-                return Err(DecError::InvalidSolverInput {
-                    reason: "CSR triplet value is non-finite",
-                });
+                return Err(inv_err("CSR triplet value is non-finite"));
             }
             *rows[r].entry(c).or_insert(0.0) += v;
         }
-        let mut row_ptr = Vec::with_capacity(n_rows + 1);
-        let mut col_idx = Vec::new();
-        let mut vals = Vec::new();
-        row_ptr.push(0);
-        for row in rows {
-            for (c, v) in row {
-                if v.abs() > 1e-15 {
-                    col_idx.push(c);
-                    vals.push(v);
-                }
-            }
-            row_ptr.push(col_idx.len());
-        }
-        Ok(Self {
-            n_rows,
-            n_cols,
-            row_ptr,
-            col_idx,
-            vals,
-        })
+        Ok(csr_from_rows(n_cols, rows, 1e-15))
     }
 
     #[inline]
@@ -85,18 +100,10 @@ impl CsrMatrix {
     /// Compute `y = self * x` deterministically.
     pub fn apply(&self, x: &[f64], y: &mut [f64]) -> Result<(), DecError> {
         if x.len() != self.n_cols {
-            return Err(DecError::DimensionMismatch {
-                what: "CSR apply input",
-                expected: self.n_cols,
-                actual: x.len(),
-            });
+            return Err(dim_err("CSR apply input", self.n_cols, x.len()));
         }
         if y.len() != self.n_rows {
-            return Err(DecError::DimensionMismatch {
-                what: "CSR apply output",
-                expected: self.n_rows,
-                actual: y.len(),
-            });
+            return Err(dim_err("CSR apply output", self.n_rows, y.len()));
         }
         for (r, out) in y.iter_mut().enumerate() {
             let mut acc = 0.0;
@@ -111,18 +118,10 @@ impl CsrMatrix {
     /// Compute `x = self^T * y` deterministically.
     pub fn apply_transpose(&self, y: &[f64], x: &mut [f64]) -> Result<(), DecError> {
         if y.len() != self.n_rows {
-            return Err(DecError::DimensionMismatch {
-                what: "CSR transpose input",
-                expected: self.n_rows,
-                actual: y.len(),
-            });
+            return Err(dim_err("CSR transpose input", self.n_rows, y.len()));
         }
         if x.len() != self.n_cols {
-            return Err(DecError::DimensionMismatch {
-                what: "CSR transpose output",
-                expected: self.n_cols,
-                actual: x.len(),
-            });
+            return Err(dim_err("CSR transpose output", self.n_cols, x.len()));
         }
         x.fill(0.0);
         for (r, &yr) in y.iter().enumerate() {
@@ -136,65 +135,27 @@ impl CsrMatrix {
         Ok(())
     }
 
-    /// Build the explicit CSR transpose `self^T`.
-    pub fn transpose(&self) -> Self {
-        let mut counts = vec![0usize; self.n_cols];
-        for &c in &self.col_idx {
-            counts[c] += 1;
-        }
-        let mut row_ptr = Vec::with_capacity(self.n_cols + 1);
-        row_ptr.push(0);
-        for &cnt in &counts {
-            let prev = row_ptr.last().copied().unwrap_or(0);
-            row_ptr.push(prev + cnt);
-        }
-        let nnz = self.vals.len();
-        let mut col_idx = vec![0usize; nnz];
-        let mut vals = vec![0.0f64; nnz];
-        let mut next = row_ptr[..self.n_cols].to_vec();
-        for r in 0..self.n_rows {
-            for idx in self.row_ptr[r]..self.row_ptr[r + 1] {
-                let c = self.col_idx[idx];
-                let dst = next[c];
-                col_idx[dst] = r;
-                vals[dst] = self.vals[idx];
-                next[c] = dst + 1;
-            }
-        }
-        Self {
-            n_rows: self.n_cols,
-            n_cols: self.n_rows,
-            row_ptr,
-            col_idx,
-            vals,
-        }
-    }
-
     /// Compute the maximum absolute entry `max_{i,j} |(self * rhs)_{ij}|` sparsely.
     pub fn max_abs_product(&self, rhs: &Self) -> Result<f64, DecError> {
         if self.n_cols != rhs.n_rows {
-            return Err(DecError::DimensionMismatch {
-                what: "CSR product inner dimension",
-                expected: self.n_cols,
-                actual: rhs.n_rows,
-            });
+            return Err(dim_err(
+                "CSR product inner dimension",
+                self.n_cols,
+                rhs.n_rows,
+            ));
         }
         let mut max_abs = 0.0f64;
         let mut row_acc: BTreeMap<usize, f64> = BTreeMap::new();
         for r in 0..self.n_rows {
             row_acc.clear();
             for idx in self.row_ptr[r]..self.row_ptr[r + 1] {
-                let k = self.col_idx[idx];
-                let a_rk = self.vals[idx];
+                let (k, a_rk) = (self.col_idx[idx], self.vals[idx]);
                 for j_idx in rhs.row_ptr[k]..rhs.row_ptr[k + 1] {
                     *row_acc.entry(rhs.col_idx[j_idx]).or_insert(0.0) += a_rk * rhs.vals[j_idx];
                 }
             }
             for &v in row_acc.values() {
-                let a = v.abs();
-                if a > max_abs {
-                    max_abs = a;
-                }
+                max_abs = max_abs.max(v.abs());
             }
         }
         Ok(max_abs)
@@ -208,74 +169,40 @@ impl CsrMatrix {
         diag_shift: Option<&[f64]>,
     ) -> Result<Self, DecError> {
         if weights.len() != self.n_rows {
-            return Err(DecError::DimensionMismatch {
-                what: "weighted_gram weights",
-                expected: self.n_rows,
-                actual: weights.len(),
-            });
+            return Err(dim_err("weighted_gram weights", self.n_rows, weights.len()));
         }
         if let Some(ds) = diag_shift
             && ds.len() != self.n_cols
         {
-            return Err(DecError::DimensionMismatch {
-                what: "weighted_gram diag_shift",
-                expected: self.n_cols,
-                actual: ds.len(),
-            });
+            return Err(dim_err("weighted_gram diag_shift", self.n_cols, ds.len()));
         }
         let mut rows: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); self.n_cols];
         for (r, &w) in weights.iter().enumerate() {
             if !w.is_finite() {
-                return Err(DecError::InvalidSolverInput {
-                    reason: "weighted_gram weight is non-finite",
-                });
+                return Err(inv_err("weighted_gram weight is non-finite"));
             }
             if w == 0.0 {
                 continue;
             }
-            let start = self.row_ptr[r];
-            let end = self.row_ptr[r + 1];
-            for ia in start..end {
-                let ca = self.col_idx[ia];
-                let va = self.vals[ia] * w;
-                for ib in start..end {
-                    let cb = self.col_idx[ib];
-                    *rows[ca].entry(cb).or_insert(0.0) += va * self.vals[ib];
+            let range = self.row_ptr[r]..self.row_ptr[r + 1];
+            for ia in range.clone() {
+                let (ca, va) = (self.col_idx[ia], self.vals[ia] * w);
+                for ib in range.clone() {
+                    *rows[ca].entry(self.col_idx[ib]).or_insert(0.0) += va * self.vals[ib];
                 }
             }
         }
         if let Some(ds) = diag_shift {
             for (i, &d) in ds.iter().enumerate() {
                 if !d.is_finite() {
-                    return Err(DecError::InvalidSolverInput {
-                        reason: "weighted_gram diag_shift is non-finite",
-                    });
+                    return Err(inv_err("weighted_gram diag_shift is non-finite"));
                 }
                 if d != 0.0 {
                     *rows[i].entry(i).or_insert(0.0) += d;
                 }
             }
         }
-        let mut row_ptr = Vec::with_capacity(self.n_cols + 1);
-        let mut col_idx = Vec::new();
-        let mut vals = Vec::new();
-        row_ptr.push(0);
-        for row in rows {
-            for (c, v) in row {
-                if v.abs() > 1e-18 {
-                    col_idx.push(c);
-                    vals.push(v);
-                }
-            }
-            row_ptr.push(col_idx.len());
-        }
-        Ok(Self {
-            n_rows: self.n_cols,
-            n_cols: self.n_cols,
-            row_ptr,
-            col_idx,
-            vals,
-        })
+        Ok(csr_from_rows(self.n_cols, rows, 1e-18))
     }
 
     /// Extract the main diagonal of a square CSR matrix.
@@ -332,12 +259,7 @@ impl CochainField {
             });
         }
         let mut acc = 0.0;
-        for ((&a, &b), &w) in self
-            .values
-            .iter()
-            .zip(&other.values)
-            .zip(hodge_diag.iter())
-        {
+        for ((&a, &b), &w) in self.values.iter().zip(&other.values).zip(hodge_diag.iter()) {
             acc += w * a * b;
         }
         Ok(acc)
@@ -373,8 +295,16 @@ impl HodgeStar {
         let star0 = vec![vol; complex.n0];
         let mut star1 = Vec::with_capacity(complex.n1);
         for &[u, v] in &complex.edge_nodes {
-            let pu = complex.node_pos.get(u as usize).copied().unwrap_or([0.0; 3]);
-            let pv = complex.node_pos.get(v as usize).copied().unwrap_or([0.0; 3]);
+            let pu = complex
+                .node_pos
+                .get(u as usize)
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let pv = complex
+                .node_pos
+                .get(v as usize)
+                .copied()
+                .unwrap_or([0.0; 3]);
             let dx = (pv[0] - pu[0]).abs();
             let dy = (pv[1] - pu[1]).abs();
             let dz = (pv[2] - pu[2]).abs();
@@ -463,7 +393,9 @@ impl CellComplex {
     /// horizontal + vertical 1-cells, `(nx-1)*(ny-1)` 2-cells, `n3 = 0`).
     pub fn from_grid_2d(nx: usize, ny: usize, hx: f64, hy: f64) -> Result<Self, DecError> {
         if nx < 2 || ny < 2 || !(hx.is_finite() && hx > 0.0 && hy.is_finite() && hy > 0.0) {
-            return Err(DecError::InvalidSolverInput { reason: "2D grid requires nx, ny >= 2 and positive spacings" });
+            return Err(DecError::InvalidSolverInput {
+                reason: "2D grid requires nx, ny >= 2 and positive spacings",
+            });
         }
         let (n0, nh, nv, n2) = (nx * ny, (nx - 1) * ny, nx * (ny - 1), (nx - 1) * (ny - 1));
         let n1 = nh + nv;
@@ -517,16 +449,44 @@ impl CellComplex {
 
     /// Build a 3D structured `nx x ny x nz` hexahedral cell complex with exact right-handed
     /// orientations satisfying `d1 * d0 == 0` and `d2 * d1 == 0`.
-    pub fn from_grid_3d(nx: usize, ny: usize, nz: usize, hx: f64, hy: f64, hz: f64) -> Result<Self, DecError> {
-        if nx < 2 || ny < 2 || nz < 2 || !(hx > 0.0 && hy > 0.0 && hz > 0.0 && hx.is_finite() && hy.is_finite() && hz.is_finite()) {
-            return Err(DecError::InvalidSolverInput { reason: "3D grid requires nx, ny, nz >= 2 and positive spacings" });
+    pub fn from_grid_3d(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        hx: f64,
+        hy: f64,
+        hz: f64,
+    ) -> Result<Self, DecError> {
+        if nx < 2
+            || ny < 2
+            || nz < 2
+            || !(hx > 0.0
+                && hy > 0.0
+                && hz > 0.0
+                && hx.is_finite()
+                && hy.is_finite()
+                && hz.is_finite())
+        {
+            return Err(DecError::InvalidSolverInput {
+                reason: "3D grid requires nx, ny, nz >= 2 and positive spacings",
+            });
         }
         let (nx1, ny1, nz1) = (nx - 1, ny - 1, nz - 1);
         let (n0, nex, ney, nez) = (nx * ny * nz, nx1 * ny * nz, nx * ny1 * nz, nx * ny * nz1);
-        let (n1, nfx, nfy, nfz, n3) = (nex + ney + nez, nx * ny1 * nz1, nx1 * ny * nz1, nx1 * ny1 * nz, nx1 * ny1 * nz1);
+        let (n1, nfx, nfy, nfz, n3) = (
+            nex + ney + nez,
+            nx * ny1 * nz1,
+            nx1 * ny * nz1,
+            nx1 * ny1 * nz,
+            nx1 * ny1 * nz1,
+        );
         let n2 = nfx + nfy + nfz;
         let node_pos: Vec<[f64; 3]> = (0..nz)
-            .flat_map(|k| (0..ny).flat_map(move |j| (0..nx).map(move |i| [i as f64 * hx, j as f64 * hy, k as f64 * hz])))
+            .flat_map(|k| {
+                (0..ny).flat_map(move |j| {
+                    (0..nx).map(move |i| [i as f64 * hx, j as f64 * hy, k as f64 * hz])
+                })
+            })
             .collect();
         let vid = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
         let ex = |i: usize, j: usize, k: usize| (k * ny + j) * nx1 + i;
@@ -542,26 +502,82 @@ impl CellComplex {
             edge_nodes.push([u as u32, v as u32]);
             d0_trip.extend([(e, u, -1.0), (e, v, 1.0)]);
         };
-        for k in 0..nz { for j in 0..ny { for i in 0..nx1 { add_e(ex(i, j, k), vid(i, j, k), vid(i + 1, j, k)); } } }
-        for k in 0..nz { for j in 0..ny1 { for i in 0..nx { add_e(ey(i, j, k), vid(i, j, k), vid(i, j + 1, k)); } } }
-        for k in 0..nz1 { for j in 0..ny { for i in 0..nx { add_e(ez(i, j, k), vid(i, j, k), vid(i, j, k + 1)); } } }
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx1 {
+                    add_e(ex(i, j, k), vid(i, j, k), vid(i + 1, j, k));
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 0..ny1 {
+                for i in 0..nx {
+                    add_e(ey(i, j, k), vid(i, j, k), vid(i, j + 1, k));
+                }
+            }
+        }
+        for k in 0..nz1 {
+            for j in 0..ny {
+                for i in 0..nx {
+                    add_e(ez(i, j, k), vid(i, j, k), vid(i, j, k + 1));
+                }
+            }
+        }
 
         let mut d1_trip = Vec::with_capacity(4 * n2);
-        for k in 0..nz1 { for j in 0..ny1 { for i in 0..nx {
-            d1_trip.extend([(fx(i, j, k), ey(i, j, k), 1.0), (fx(i, j, k), ez(i, j + 1, k), 1.0), (fx(i, j, k), ey(i, j, k + 1), -1.0), (fx(i, j, k), ez(i, j, k), -1.0)]);
-        } } }
-        for k in 0..nz1 { for j in 0..ny { for i in 0..nx1 {
-            d1_trip.extend([(fy(i, j, k), ez(i, j, k), 1.0), (fy(i, j, k), ex(i, j, k + 1), 1.0), (fy(i, j, k), ez(i + 1, j, k), -1.0), (fy(i, j, k), ex(i, j, k), -1.0)]);
-        } } }
-        for k in 0..nz { for j in 0..ny1 { for i in 0..nx1 {
-            d1_trip.extend([(fz(i, j, k), ex(i, j, k), 1.0), (fz(i, j, k), ey(i + 1, j, k), 1.0), (fz(i, j, k), ex(i, j + 1, k), -1.0), (fz(i, j, k), ey(i, j, k), -1.0)]);
-        } } }
+        for k in 0..nz1 {
+            for j in 0..ny1 {
+                for i in 0..nx {
+                    d1_trip.extend([
+                        (fx(i, j, k), ey(i, j, k), 1.0),
+                        (fx(i, j, k), ez(i, j + 1, k), 1.0),
+                        (fx(i, j, k), ey(i, j, k + 1), -1.0),
+                        (fx(i, j, k), ez(i, j, k), -1.0),
+                    ]);
+                }
+            }
+        }
+        for k in 0..nz1 {
+            for j in 0..ny {
+                for i in 0..nx1 {
+                    d1_trip.extend([
+                        (fy(i, j, k), ez(i, j, k), 1.0),
+                        (fy(i, j, k), ex(i, j, k + 1), 1.0),
+                        (fy(i, j, k), ez(i + 1, j, k), -1.0),
+                        (fy(i, j, k), ex(i, j, k), -1.0),
+                    ]);
+                }
+            }
+        }
+        for k in 0..nz {
+            for j in 0..ny1 {
+                for i in 0..nx1 {
+                    d1_trip.extend([
+                        (fz(i, j, k), ex(i, j, k), 1.0),
+                        (fz(i, j, k), ey(i + 1, j, k), 1.0),
+                        (fz(i, j, k), ex(i, j + 1, k), -1.0),
+                        (fz(i, j, k), ey(i, j, k), -1.0),
+                    ]);
+                }
+            }
+        }
 
         let mut d2_trip = Vec::with_capacity(6 * n3);
-        for k in 0..nz1 { for j in 0..ny1 { for i in 0..nx1 {
-            let c = (k * ny1 + j) * nx1 + i;
-            d2_trip.extend([(c, fx(i + 1, j, k), 1.0), (c, fx(i, j, k), -1.0), (c, fy(i, j + 1, k), 1.0), (c, fy(i, j, k), -1.0), (c, fz(i, j, k + 1), 1.0), (c, fz(i, j, k), -1.0)]);
-        } } }
+        for k in 0..nz1 {
+            for j in 0..ny1 {
+                for i in 0..nx1 {
+                    let c = (k * ny1 + j) * nx1 + i;
+                    d2_trip.extend([
+                        (c, fx(i + 1, j, k), 1.0),
+                        (c, fx(i, j, k), -1.0),
+                        (c, fy(i, j + 1, k), 1.0),
+                        (c, fy(i, j, k), -1.0),
+                        (c, fz(i, j, k + 1), 1.0),
+                        (c, fz(i, j, k), -1.0),
+                    ]);
+                }
+            }
+        }
 
         Ok(Self {
             n0,

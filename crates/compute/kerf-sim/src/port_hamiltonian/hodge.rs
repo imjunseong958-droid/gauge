@@ -47,16 +47,14 @@ impl HodgeAuxPreconditioner {
                     .to_owned(),
             ));
         }
-        let f_nodes = free_nodes
-            .filter(|m| m.len() == n0)
-            .unwrap_or_else(|| {
-                // Ground vertex 0 when no explicit Dirichlet nodes are provided so L_0 is SPD.
-                let mut m = vec![true; n0];
-                if !m.is_empty() {
-                    m[0] = false;
-                }
-                m
-            });
+        let f_nodes = free_nodes.filter(|m| m.len() == n0).unwrap_or_else(|| {
+            // Ground vertex 0 when no explicit Dirichlet nodes are provided so L_0 is SPD.
+            let mut m = vec![true; n0];
+            if !m.is_empty() {
+                m[0] = false;
+            }
+            m
+        });
         let f_edges = free_edges
             .filter(|m| m.len() == n1)
             .unwrap_or_else(|| vec![true; n1]);

@@ -973,6 +973,15 @@ module crates/agent/kerf-tools/src/stands.rs
 module crates/agent/kerf-tools/src/three_d.rs pub
 module crates/agent/kerf-tools/src/worker.rs pub lines=3152
 module crates/compute/kerf-audio/src/atlas.rs pub
+module crates/compute/kerf-audio/src/atomic/atoms.rs
+module crates/compute/kerf-audio/src/atomic/compiler.rs
+module crates/compute/kerf-audio/src/atomic/dec.rs
+module crates/compute/kerf-audio/src/atomic/mod.rs pub
+module crates/compute/kerf-audio/src/atomic/modal.rs
+module crates/compute/kerf-audio/src/atomic/radiation.rs
+module crates/compute/kerf-audio/src/atomic/runtime.rs
+module crates/compute/kerf-audio/src/atomic/solver.rs
+module crates/compute/kerf-audio/src/atomic/spec.rs
 module crates/compute/kerf-audio/src/curve.rs
 module crates/compute/kerf-audio/src/daw.rs pub lines=906
 module crates/compute/kerf-audio/src/foley.rs pub lines=1021

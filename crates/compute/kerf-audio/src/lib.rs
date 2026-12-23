@@ -18,6 +18,7 @@
 //!   and what holds it is read that far ahead, so nothing it outputs is late.
 
 pub mod atlas;
+pub mod atomic;
 mod curve;
 pub mod daw;
 pub mod foley;
@@ -36,6 +37,7 @@ pub use atlas::{
     build_audio_contact_sheet, erb_w1_slices, extract_fingerprint, AcousticFingerprint,
     AudioContactSheet, AuditionCandidate, ContactSheetSlotManifest,
 };
+pub use atomic::{render_atomic_graph, AtomicGraphSpec, CompiledAtomicGraph};
 pub use daw::{
     daw_project_to_kerf_project, render_daw_project, BusSend, DawBus, DawFxStage, DawMixResult,
     DawProject, DawTrack, DawTrackSource, PlacedScore, TrackMixSummary,

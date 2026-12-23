@@ -3,6 +3,7 @@
 //! acoustics, perceptual ERB analysis, and multi-track DAW arrangement.
 
 use crate::atlas::{build_audio_contact_sheet, extract_fingerprint, AuditionCandidate};
+use crate::atomic::{AtomicGraphSpec, CompiledAtomicGraph};
 use crate::daw::{
     daw_project_to_kerf_project, measure_k_weighted_lufs, measure_peak_db, render_daw_project,
     DawProject,
@@ -153,6 +154,16 @@ pub enum AudioStudioRequest {
         #[serde(default, alias = "output_kerf")]
         out: Option<String>,
     },
+    /// Compile and render an arbitrary 5-Atom physical sound graph ([`AtomicGraphSpec`]) with
+    /// zero named instrument/plugin classes, optional 3D room spatialization, and ERB analysis.
+    RenderAtomic {
+        graph: Box<AtomicGraphSpec>,
+        duration_sec: f64,
+        #[serde(default)]
+        spatial: Option<Box<SpatialRoomSpec>>,
+        #[serde(alias = "output_wav")]
+        out: String,
+    },
 }
 
 impl AudioStudioRequest {
@@ -162,7 +173,8 @@ impl AudioStudioRequest {
             Self::SfxRender { out, .. }
             | Self::SpatialRender { out, .. }
             | Self::RenderSynth { out, .. }
-            | Self::AuditionSheet { out, .. } => vec![resolve_path(base_dir, out)],
+            | Self::AuditionSheet { out, .. }
+            | Self::RenderAtomic { out, .. } => vec![resolve_path(base_dir, out)],
             Self::RenderArrangement { out, stems_out, .. } => {
                 let mut paths = vec![resolve_path(base_dir, out)];
                 if let Some(stems) = stems_out {
@@ -434,6 +446,54 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 "out": written,
                 "duration_sec": duration_sec,
                 "kerf": kerf_text,
+            }))
+        }
+        AudioStudioRequest::RenderAtomic {
+            graph,
+            duration_sec,
+            spatial,
+            out,
+        } => {
+            let mut compiled = CompiledAtomicGraph::compile(graph)?;
+            let stats = compiled.compiler_stats().clone();
+            let frames = ((duration_sec.clamp(0.01, 600.0)) * f64::from(RATE)).round() as usize;
+            let mut pcm = vec![0.0f32; frames * CHANNELS];
+            compiled.render_block(frames, &mut pcm);
+            let final_pcm = if let Some(room) = spatial {
+                let mesh =
+                    build_studio_acoustic_mesh(&room.walls, room.room_size, &room.room_material);
+                let bvh = kerf_geom::bvh::TriangleBvh::build(&mesh.positions, &mesh.triangles);
+                let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &mesh.normals);
+                if !mesh.materials.is_empty() {
+                    scene.tri_materials = Some(&mesh.materials);
+                }
+                let transfer = solve_room_transfer(&scene, &room.emitter, &room.listener);
+                spatialize_in_room(&pcm, &transfer)
+            } else {
+                pcm
+            };
+            let out_path = resolve_path(base_dir, out);
+            write_wav_file(&out_path, &final_pcm)?;
+            let fp = extract_fingerprint(&final_pcm);
+            let true_peak_db = measure_peak_db(&final_pcm);
+            let lufs_est = measure_k_weighted_lufs(&final_pcm);
+            Ok(json!({
+                "op": "render_atomic",
+                "out": out_path.to_string_lossy(),
+                "duration_sec": (final_pcm.len() / CHANNELS) as f64 / f64::from(RATE),
+                "rms_db": fp.rms_db,
+                "true_peak_db": true_peak_db,
+                "lufs_est": lufs_est,
+                "compiler": {
+                    "islands": stats.num_islands,
+                    "free_nodes": stats.total_free_nodes,
+                    "eliminated_leaves": stats.eliminated_leaf_nodes,
+                    "eliminated_modals": stats.eliminated_modal_nodes,
+                    "max_core_dim": stats.max_core_dim,
+                    "sum_core_dim": stats.sum_core_dim,
+                },
+                "max_nl_residual": compiled.net.max_nl_residual,
+                "fingerprint": fp,
             }))
         }
     }

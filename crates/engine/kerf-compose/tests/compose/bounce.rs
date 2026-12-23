@@ -179,6 +179,57 @@ fn the_parts_of_the_light_add_up_to_it() {
 }
 
 #[test]
+fn the_parts_say_what_the_surfaces_are() {
+    let gi = clip("gi", "light", BOUNCE);
+    let shown = |body: &str| {
+        let parts = compositor(body).scene_radiance_parts(Rate::FPS_24.time_of(3), 1.0);
+        (parts.direct.alpha, parts.albedo, parts.pbr)
+    };
+    let near = |is: &[f32], should: &[f32]| {
+        assert!(
+            is.iter().zip(should).all(|(a, b)| (a - b).abs() < 1e-4),
+            "{is:?} for {should:?}"
+        );
+    };
+    let color = |srgb: u8| linear(f32::from(srgb) / 255.0);
+    // The red wall, and the back one, whatever light is on them.
+    let (_, albedo, pbr) = shown(&room(&gi));
+    for (x, srgb) in [(41, [0xcc, 0x22, 0x22]), (70, [0xcc; 3])] {
+        let pixel = 45 * SIZE.0 + x;
+        near(&albedo[pixel * 3..][..3], &srgb.map(color));
+        near(&pbr[pixel * 4..][..4], &[1.0, 0.0, 1.0, 0.0]);
+    }
+
+    // One ball, over nothing: light over its albedo is what came to it to its very edge, where
+    // what it is made of is said of it alone.
+    let ball = |set: &str| {
+        let ball = "kind=sphere width=0.6 height=0.6 length=0.6 color=#bbbbbb";
+        shown(&(clip("ball", "mesh", &format!("{ball} {set}")) + &gi))
+    };
+    let (alpha, albedo, pbr) = ball("roughness=0.4 metallic=0.25 emissive=2");
+    let own = color(0xbb);
+    let mut edge = 0;
+    for (index, alpha) in alpha.iter().enumerate() {
+        near(&albedo[index * 3..][..3], &[own * 0.75 * alpha; 3]);
+        let pbr = &pbr[index * 4..][..4];
+        match *alpha > 0.0 {
+            true => near(pbr, &[0.4, 0.25, 1.0, own * 2.0]),
+            false => assert!(pbr.iter().all(|value| value.is_nan())),
+        }
+        edge += u32::from(*alpha > 0.0 && *alpha < 1.0);
+    }
+    assert!(edge > 50, "{edge}");
+}
+
+/// `srgb`, a display's number, as light.
+fn linear(srgb: f32) -> f32 {
+    match srgb <= 0.04045 {
+        true => srgb / 12.92,
+        false => ((srgb + 0.055) / 1.055).powf(2.4),
+    }
+}
+
+#[test]
 fn a_wall_keeps_the_light_of_one_side_from_the_smoke_of_the_other() {
     let dims = [24; 3];
     let smoke =

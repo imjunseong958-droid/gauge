@@ -126,8 +126,7 @@ impl AcousticMaterial {
 
     /// Construct a sanitized, energy-conserving material (`absorption[b] + transmission[b] <= 1`).
     pub fn new(absorption: [f64; 3], transmission: [f64; 3], scattering: f64) -> Self {
-        let mut a = [0.0; 3];
-        let mut t = [0.0; 3];
+        let (mut a, mut t) = ([0.0; 3], [0.0; 3]);
         for b in 0..3 {
             let ab = if absorption[b].is_finite() {
                 absorption[b].clamp(0.0, 1.0)
@@ -379,6 +378,9 @@ pub struct AcousticTransfer {
     pub direct: DirectPath,
     pub early_reflections: Vec<EarlyReflection>,
     pub late_reverb: LateReverbEstimate,
+    /// Optional bin-integrated Biot–Tolstoy–Medwin edge diffraction FIRs (Track 5B).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffraction_edges: Vec<BtmEdgeIr>,
 }
 
 /// Borrowed 3D acoustic scene sharing the optical/LiDAR [`TriangleBvh`].
@@ -390,6 +392,8 @@ pub struct AcousticScene<'a> {
     pub tri_materials: Option<&'a [AcousticMaterial]>,
     /// Optional per-triangle owning `entity_id` (used to skip emitter self-occlusion).
     pub tri_entity_ids: Option<&'a [u32]>,
+    /// Optional pre-extracted convex diffracting mesh edges for BTM edge diffraction (Track 5B).
+    pub diffracting_edges: Option<&'a [DiffractingEdge]>,
     /// Fallback surface material when `tri_materials` is absent.
     pub default_material: AcousticMaterial,
     /// Optional analytical horizontal ground plane at `y = ground_y` (Y-up scenes).
@@ -414,6 +418,7 @@ impl<'a> AcousticScene<'a> {
             tri_normals,
             tri_materials: None,
             tri_entity_ids: None,
+            diffracting_edges: None,
             default_material: AcousticMaterial::CONCRETE,
             ground_y: None,
             ground_material: AcousticMaterial::CONCRETE,
@@ -554,26 +559,11 @@ pub fn solve_retarded_direct_path(
     } else {
         0.35
     };
-    let src_pos = if finite3(emitter.position) {
-        emitter.position
-    } else {
-        [0.0; 3]
-    };
-    let mut src_vel = if finite3(emitter.velocity) {
-        emitter.velocity
-    } else {
-        [0.0; 3]
-    };
-    let lst_pos = if finite3(listener.pose.trans) {
-        listener.pose.trans
-    } else {
-        [0.0; 3]
-    };
-    let mut lst_vel = if finite3(listener.velocity) {
-        listener.velocity
-    } else {
-        [0.0; 3]
-    };
+    let sanitize3 = |v: [f64; 3]| if finite3(v) { v } else { [0.0; 3] };
+    let src_pos = sanitize3(emitter.position);
+    let mut src_vel = sanitize3(emitter.velocity);
+    let lst_pos = sanitize3(listener.pose.trans);
+    let mut lst_vel = sanitize3(listener.velocity);
 
     let max_v = MAX_SUBSONIC_MACH * c;
     let mut supersonic_clamped = false;
@@ -1173,6 +1163,12 @@ pub fn solve_acoustic_transfer(
         direct,
         early_reflections,
         late_reverb,
+        diffraction_edges: diffraction::solve_btm_for_scene(
+            scene,
+            retarded_pos,
+            listener_pos,
+            &inv_listener,
+        ),
     }
 }
 

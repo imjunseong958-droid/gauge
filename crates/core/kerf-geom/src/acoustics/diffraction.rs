@@ -56,12 +56,20 @@ pub struct BtmEdgeIr {
     pub edge_index: usize,
     /// Shortest diffraction point along the finite edge (world-space, for stereo/binaural DOA).
     pub apex_point: [f64; 3],
+    /// Unit direction from listener toward `apex_point` in listener-local coordinates
+    /// (`+X` right ear, `+Y` down, `+Z` forward).
+    #[serde(default = "default_forward_doa")]
+    pub direction_listener: [f64; 3],
     /// Arrival delay $\tau_{\min}$ (seconds) of the first sample tap `taps[0]`.
     pub arrival_delay_sec: f64,
     /// Discrete impulse response taps normalized to match free-space direct Green's function `1 / (4*pi*R)`.
     pub taps: Vec<f64>,
     /// Sample rate (Hz) at which `taps` were bin-integrated.
     pub sample_rate: f64,
+}
+
+fn default_forward_doa() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
 }
 
 #[inline]
@@ -517,6 +525,7 @@ pub fn compute_btm_edge_ir(
     Some(BtmEdgeIr {
         edge_index: 0,
         apex_point,
+        direction_listener: [0.0, 0.0, 1.0],
         arrival_delay_sec: tau_min,
         taps,
         sample_rate: sr,
@@ -548,4 +557,37 @@ pub fn solve_btm_diffraction(
         }
     }
     out
+}
+
+/// Maximum number of diffracting edges attached to one control-rate [`crate::acoustics::AcousticTransfer`].
+const MAX_TRANSFER_DIFFRACTION_EDGES: usize = 8;
+
+/// Solve visible BTM diffraction edges for [`crate::acoustics::solve_acoustic_transfer`],
+/// populating each edge's listener-local DOA and retaining the strongest edges.
+pub(crate) fn solve_btm_for_scene(
+    scene: &crate::acoustics::AcousticScene<'_>,
+    src: [f64; 3],
+    dst: [f64; 3],
+    inv_listener: &crate::lie::Se3,
+) -> Vec<BtmEdgeIr> {
+    let Some(edges) = scene.diffracting_edges else {
+        return Vec::new();
+    };
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    let bvh = (!scene.bvh.is_empty()).then_some(scene.bvh);
+    let mut solved = solve_btm_diffraction(edges, src, dst, 48_000.0, DEFAULT_BTM_TAPS, bvh);
+    for ir in &mut solved {
+        let local = inv_listener.apply_point(ir.apex_point);
+        ir.direction_listener = normalize3(local).unwrap_or([0.0, 0.0, 1.0]);
+    }
+    solved.sort_by(|a, b| {
+        let ea: f64 = a.taps.iter().map(|t| t * t).sum();
+        let eb: f64 = b.taps.iter().map(|t| t * t).sum();
+        eb.total_cmp(&ea)
+            .then_with(|| a.arrival_delay_sec.total_cmp(&b.arrival_delay_sec))
+    });
+    solved.truncate(MAX_TRANSFER_DIFFRACTION_EDGES);
+    solved
 }

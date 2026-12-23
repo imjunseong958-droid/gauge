@@ -77,6 +77,7 @@ pub fn neve_bjt_ladder_spec(
             v_t: 1.0 / drv,
             bias: 0.0,
             asym,
+            adaa: false,
             seed: 10 + stage as u64,
         });
         port_laws.push(cond(dst, 0, 1.0, 20 + stage as u64));
@@ -226,6 +227,7 @@ pub fn opto_la2a_chain_spec(drive: f64, peak_reduction: f64, oversample: usize) 
             asym: 0.36,
             v_grid_knee: 0.18,
             g_grid: 0.55,
+            adaa: false,
             seed: 11,
         },
         PortLawSpec::MagneticCore {
@@ -341,6 +343,7 @@ pub fn pultec_eq_spec(
             asym: 0.18,
             v_grid_knee: 0.65,
             g_grid: 0.30,
+            adaa: false,
             seed: 19,
         },
         PortLawSpec::MagneticCore {
@@ -448,6 +451,7 @@ pub fn power_rail_sag_dual_voice_spec(
             asym: 0.25,
             v_grid_knee: 0.5,
             g_grid: 0.65,
+            adaa: false,
             seed: 5,
         },
         // Voice B nonlinear stage drawing current from shared B+ rail node 3
@@ -458,6 +462,7 @@ pub fn power_rail_sag_dual_voice_spec(
             asym: 0.25,
             v_grid_knee: 0.5,
             g_grid: 0.65,
+            adaa: false,
             seed: 6,
         },
         // Cathode/load resistors on Voice A and Voice B
@@ -580,6 +585,8 @@ pub fn atomic_snare_spec(
                 },
                 mics: Some(StereoMicArray::drum_head_close(1.0, 1.0)),
                 rmt_tail: None,
+                spr_radiation: None,
+                pseudospectral_qav: None,
                 initial_v: Vec::new(),
             },
             // Resonant head (bottom, phase-inverted close mic)
@@ -601,6 +608,8 @@ pub fn atomic_snare_spec(
                 },
                 mics: Some(StereoMicArray::drum_head_close(-1.0, -1.0)),
                 rmt_tail: None,
+                spr_radiation: None,
+                pseudospectral_qav: None,
                 initial_v: Vec::new(),
             },
         ],
@@ -749,6 +758,8 @@ pub fn atomic_cymbal_spec(
             } else {
                 None
             },
+            spr_radiation: None,
+            pseudospectral_qav: None,
             initial_v: Vec::new(),
         }],
         port_laws: vec![

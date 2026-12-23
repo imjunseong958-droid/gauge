@@ -6,6 +6,7 @@ use crate::atomic::atoms::{Junction, Port, PortLawKind};
 use crate::atomic::compiler::AtomicNetwork;
 use crate::atomic::dec::DecCompileSpec;
 use crate::atomic::radiation::{RmtDiffuseSpec, StereoMicArray};
+use crate::atomic::radiation_spr::BidirectionalRadiationSpec;
 
 /// Serializable Kirchhoff port `(pos, neg)` (`0` = ground).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,18 @@ pub enum MeshSourceSpec {
     },
 }
 
+/// Declarative Track 6B physical-space Föppl–von Kármán pseudospectral Monge–Ampère QAV spec.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PseudospectralQavSpec {
+    pub lx: f64,
+    pub ly: f64,
+    #[serde(default = "default_qav_grid")]
+    pub grid_n: usize,
+    #[serde(default = "default_qav_channels")]
+    pub r_channels: usize,
+    pub sqrt_c: f64,
+}
+
 /// Declarative Atom-3 [`crate::atomic::ModalField`] specification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModalFieldSpec {
@@ -146,6 +159,10 @@ pub struct ModalFieldSpec {
     pub mics: Option<StereoMicArray>,
     #[serde(default)]
     pub rmt_tail: Option<RmtDiffuseSpec>,
+    #[serde(default)]
+    pub spr_radiation: Option<BidirectionalRadiationSpec>,
+    #[serde(default)]
+    pub pseudospectral_qav: Option<PseudospectralQavSpec>,
     #[serde(default)]
     pub initial_v: Vec<(usize, f64)>,
 }
@@ -174,6 +191,8 @@ pub enum PortLawSpec {
         bias: f64,
         #[serde(default)]
         asym: f64,
+        #[serde(default)]
+        adaa: bool,
         #[serde(default = "default_seed")]
         seed: u64,
     },
@@ -250,6 +269,8 @@ pub enum PortLawSpec {
         v_grid_knee: f64,
         #[serde(default)]
         g_grid: f64,
+        #[serde(default)]
+        adaa: bool,
         #[serde(default = "default_seed")]
         seed: u64,
     },
@@ -384,6 +405,13 @@ pub enum AtomicEventSpec {
         port_law_id: usize,
         sidechain_drive: f64,
     },
+    /// Dynamically update cross-sectional areas of a tapered power-normalized [`WaveLine`]
+    /// (e.g. Track 7B vocal-tract vowel morphing; strictly passive under orthogonal KL scattering).
+    SetWaveLineAreas {
+        time_sec: f64,
+        waveline_id: usize,
+        areas: Vec<f64>,
+    },
 }
 
 impl AtomicEventSpec {
@@ -398,13 +426,14 @@ impl AtomicEventSpec {
             | Self::SetJfetCtrl { time_sec, .. }
             | Self::SetGyrator { time_sec, .. }
             | Self::SetWaveLineDelay { time_sec, .. }
-            | Self::SetOptoSidechain { time_sec, .. } => time_sec,
+            | Self::SetOptoSidechain { time_sec, .. }
+            | Self::SetWaveLineAreas { time_sec, .. } => time_sec,
         }
     }
 
     pub(crate) fn apply(&self, net: &mut AtomicNetwork) {
-        match *self {
-            Self::Strike {
+        match self {
+            &Self::Strike {
                 storage_id,
                 velocity,
                 contact_id,
@@ -421,7 +450,7 @@ impl AtomicEventSpec {
                     *disp = d;
                 }
             }
-            Self::SetFlowSource {
+            &Self::SetFlowSource {
                 port_law_id, value, ..
             } => {
                 if let Some(p) = net.port_laws.get_mut(port_law_id)
@@ -430,21 +459,21 @@ impl AtomicEventSpec {
                     *v = value;
                 }
             }
-            Self::SetStorageScale {
+            &Self::SetStorageScale {
                 storage_id, scale, ..
             } => {
                 if let Some(s) = net.storages.get_mut(storage_id) {
                     s.scale = scale;
                 }
             }
-            Self::SetModalPitchRatio {
+            &Self::SetModalPitchRatio {
                 modal_id, ratio, ..
             } => {
                 if let Some(m) = net.modals.get_mut(modal_id) {
                     m.omega_scale = ratio.max(1e-4);
                 }
             }
-            Self::SetBow {
+            &Self::SetBow {
                 port_law_id,
                 v_bow,
                 f_normal,
@@ -461,7 +490,7 @@ impl AtomicEventSpec {
                     *fnm = f_normal;
                 }
             }
-            Self::SetValve {
+            &Self::SetValve {
                 port_law_id,
                 p_supply,
                 y_mod,
@@ -478,7 +507,7 @@ impl AtomicEventSpec {
                     *ym = y_mod;
                 }
             }
-            Self::SetJfetCtrl {
+            &Self::SetJfetCtrl {
                 port_law_id, ctrl, ..
             } => {
                 if let Some(p) = net.port_laws.get_mut(port_law_id)
@@ -487,12 +516,12 @@ impl AtomicEventSpec {
                     *c = ctrl;
                 }
             }
-            Self::SetGyrator { junction_id, g, .. } => {
+            &Self::SetGyrator { junction_id, g, .. } => {
                 if let Some(Junction::Gyrator { g: gv, .. }) = net.junctions.get_mut(junction_id) {
                     *gv = g;
                 }
             }
-            Self::SetWaveLineDelay {
+            &Self::SetWaveLineDelay {
                 waveline_id,
                 delay_samples,
                 ..
@@ -501,7 +530,7 @@ impl AtomicEventSpec {
                     w.set_total_delay(delay_samples);
                 }
             }
-            Self::SetOptoSidechain {
+            &Self::SetOptoSidechain {
                 port_law_id,
                 sidechain_drive,
                 ..
@@ -513,6 +542,15 @@ impl AtomicEventSpec {
                     } = &mut p.kind
                 {
                     *sc = sidechain_drive;
+                }
+            }
+            Self::SetWaveLineAreas {
+                waveline_id, areas, ..
+            } => {
+                if let Some(w) = net.wavelines.get_mut(*waveline_id) {
+                    for (dst, &src) in w.areas.iter_mut().zip(areas.iter()) {
+                        *dst = src.max(1e-6);
+                    }
                 }
             }
         }
@@ -706,4 +744,10 @@ fn default_opto_mix() -> f64 {
 }
 fn default_opto_sc() -> f64 {
     -1.0
+}
+fn default_qav_grid() -> usize {
+    6
+}
+fn default_qav_channels() -> usize {
+    16
 }

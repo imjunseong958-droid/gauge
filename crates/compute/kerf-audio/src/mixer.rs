@@ -15,7 +15,8 @@ use crate::curve::{amplitude, number, pan};
 use crate::foley::synthesize_foley;
 use crate::fx::Chain;
 use crate::program::{
-    FoleyVoicePlan, Program, SendPlan, SeqPlan, SfxVoicePlan, SourcePlan, SynthVoicePlan, VoicePlan,
+    AtomicVoicePlan, FoleyVoicePlan, Program, SendPlan, SeqPlan, SfxVoicePlan, SourcePlan,
+    SynthVoicePlan, VoicePlan,
 };
 use crate::sfx::synthesize_sfx;
 use crate::source::{copy_from, Library, Reader};
@@ -808,6 +809,7 @@ impl Reader for SynthReader {
 enum LazySynthKind {
     Sfx(Arc<SfxVoicePlan>),
     Foley(Arc<FoleyVoicePlan>),
+    Atomic(Arc<AtomicVoicePlan>),
 }
 
 struct LazySynthReader {
@@ -841,6 +843,10 @@ impl LazySynthReader {
                     }
                 }
                 pcm
+            }
+            LazySynthKind::Atomic(spec) => {
+                crate::atomic::render_atomic_graph(&spec.graph, spec.duration_sec)
+                    .unwrap_or_default()
             }
         })
     }
@@ -904,6 +910,10 @@ impl VoiceNode {
             }),
             SourcePlan::Foley(spec) => Box::new(LazySynthReader {
                 kind: LazySynthKind::Foley(spec.clone()),
+                pcm: None,
+            }),
+            SourcePlan::Atomic(spec) => Box::new(LazySynthReader {
+                kind: LazySynthKind::Atomic(spec.clone()),
                 pcm: None,
             }),
         };

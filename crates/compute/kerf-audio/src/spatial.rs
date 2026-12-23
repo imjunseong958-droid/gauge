@@ -24,8 +24,8 @@ use std::sync::OnceLock;
 
 use kerf_geom::acoustics::{
     solve_acoustic_transfer_with_cascade, AcousticEmitter, AcousticListener,
-    AcousticRadianceCascadeConfig, AcousticScene, AcousticTransfer, DirectPath, EarlyReflection,
-    LateReverbEstimate,
+    AcousticRadianceCascadeConfig, AcousticScene, AcousticTransfer, BtmEdgeIr, DirectPath,
+    EarlyReflection, LateReverbEstimate,
 };
 use kerf_model::Time;
 
@@ -163,6 +163,13 @@ impl FractionalDelayLine {
         let c2 = ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
         let c3 = 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
         ((c3 * frac + c2) * frac + c1) * frac + c0
+    }
+
+    #[inline]
+    fn read_int(&self, delay_samples: usize) -> f64 {
+        let d = delay_samples.min(self.max_delay as usize);
+        let i0 = self.write_idx.wrapping_sub(1 + d) & self.mask;
+        self.buf[i0]
     }
 
     fn clear(&mut self) {
@@ -398,6 +405,15 @@ pub struct AcousticTransferNode {
     cur_tail_share: f64,
     target_tail_share: f64,
     early_taps: Vec<PreparedTap>,
+    diffraction_edges: Vec<PreparedDiffractionEdge>,
+}
+
+#[derive(Clone, Debug)]
+struct PreparedDiffractionEdge {
+    base_delay: usize,
+    gain_l: f64,
+    gain_r: f64,
+    taps: Vec<f64>,
 }
 
 impl AcousticTransferNode {
@@ -436,6 +452,7 @@ impl AcousticTransferNode {
             cur_tail_share: 0.0,
             target_tail_share: 0.0,
             early_taps: Vec::new(),
+            diffraction_edges: Vec::new(),
         }
     }
 
@@ -448,6 +465,7 @@ impl AcousticTransferNode {
             &transfer.direct,
             &transfer.early_reflections,
             &transfer.late_reverb,
+            &transfer.diffraction_edges,
         );
     }
 
@@ -456,6 +474,7 @@ impl AcousticTransferNode {
         direct: &DirectPath,
         early: &[EarlyReflection],
         late: &LateReverbEstimate,
+        diffraction: &[BtmEdgeIr],
     ) {
         let max_d = self.dry_delay.max_delay - 8.0;
         let delay_samples = (direct.delay_sec.max(0.0) * self.sr).clamp(0.0, max_d);
@@ -530,6 +549,35 @@ impl AcousticTransferNode {
             }
         }
 
+        self.diffraction_edges.clear();
+        if !diffraction.is_empty() && direct.unoccluded_gain.is_finite() {
+            let ref_gain = direct.unoccluded_gain.clamp(0.0, 4.0);
+            let scale = 4.0 * PI * direct.distance_m.max(0.25) * ref_gain;
+            if scale > 1e-6 {
+                for edge in diffraction {
+                    if edge.taps.is_empty() || !edge.arrival_delay_sec.is_finite() {
+                        continue;
+                    }
+                    let base_d = (edge.arrival_delay_sec.max(0.0) * self.sr)
+                        .round()
+                        .clamp(0.0, max_d) as usize;
+                    let e_pan = if edge.direction_listener[0].is_finite() {
+                        edge.direction_listener[0].clamp(-1.0, 1.0)
+                    } else {
+                        pan
+                    };
+                    let angle = (e_pan + 1.0) * FRAC_PI_4;
+                    let (sin_a, cos_a) = angle.sin_cos();
+                    self.diffraction_edges.push(PreparedDiffractionEdge {
+                        base_delay: base_d,
+                        gain_l: scale * cos_a,
+                        gain_r: scale * sin_a,
+                        taps: edge.taps.clone(),
+                    });
+                }
+            }
+        }
+
         if self.config.enable_late_reverb {
             self.fdn.configure(late, self.sr);
             // Left as it was where the slope goes away, so what it still holds rings out.
@@ -564,6 +612,9 @@ impl AcousticTransferNode {
         let mut max_d = self.cur_delay_samples;
         for tap in &self.early_taps {
             max_d = max_d.max(tap.delay_samples);
+        }
+        for edge in &self.diffraction_edges {
+            max_d = max_d.max((edge.base_delay + edge.taps.len()) as f64);
         }
         (max_d.ceil() as usize).min((self.dry_delay.max_delay - 8.0) as usize)
     }
@@ -641,6 +692,18 @@ impl AcousticTransferNode {
             early_r = self.early_lp_state[1];
         }
 
+        // 2b. Bin-integrated BTM edge diffraction FIRs from the shared dry delay line.
+        let mut diff_l = 0.0f64;
+        let mut diff_r = 0.0f64;
+        for edge in &self.diffraction_edges {
+            let mut conv = 0.0f64;
+            for (n, &h) in edge.taps.iter().enumerate() {
+                conv += h * self.dry_delay.read_int(edge.base_delay + n);
+            }
+            diff_l += conv * edge.gain_l;
+            diff_r += conv * edge.gain_r;
+        }
+
         // 3. Passive Hadamard FDN late reverb tail driven by gain- and occlusion-attenuated energy
         //    so muted, distant, or occluded sources cannot inject unattenuated phantom reverb.
         let rev_in = filtered_direct * self.cur_wet_gain;
@@ -654,8 +717,8 @@ impl AcousticTransferNode {
         }
 
         [
-            (dir_l + early_l + rev_l) as f32,
-            (dir_r + early_r + rev_r) as f32,
+            (dir_l + early_l + diff_l + rev_l) as f32,
+            (dir_r + early_r + diff_r + rev_r) as f32,
         ]
     }
 
@@ -700,6 +763,7 @@ impl AcousticTransferNode {
         self.fdn.reset();
         self.tail_fdn.reset();
         self.tail_fdn.active = false;
+        self.diffraction_edges.clear();
         self.initialized = false;
     }
 }
@@ -916,6 +980,7 @@ mod tests {
                 direct,
                 early_reflections: Vec::new(),
                 late_reverb: LateReverbEstimate::default(),
+                diffraction_edges: Vec::new(),
             };
             let mut node = AcousticTransferNode::new(SpatialTransferConfig {
                 enable_itd: false,
@@ -983,6 +1048,7 @@ mod tests {
                 wet_gain: 0.8,
                 ..LateReverbEstimate::default()
             },
+            diffraction_edges: Vec::new(),
         };
         let mut node = AcousticTransferNode::new(SpatialTransferConfig::default());
         node.set_transfer(&transfer);
@@ -1022,6 +1088,7 @@ mod tests {
             direct,
             early_reflections: Vec::new(),
             late_reverb: late,
+            diffraction_edges: Vec::new(),
         });
         let rate = f64::from(RATE);
         let mut left: Vec<f64> = (0..6 * RATE as usize)

@@ -166,6 +166,8 @@ impl std::fmt::Debug for FoleyVoicePlan {
     }
 }
 
+pub(crate) use crate::atomic::AtomicVoicePlan;
+
 /// What a clip plays.
 #[derive(Clone, Debug)]
 pub(crate) enum SourcePlan {
@@ -178,6 +180,8 @@ pub(crate) enum SourcePlan {
     Sfx(Arc<SfxVoicePlan>),
     /// Physics-synchronized modal foley (`audio.foley`).
     Foley(Arc<FoleyVoicePlan>),
+    /// 5-Atom declarative physical sound graph (`audio.atomic`).
+    Atomic(Arc<AtomicVoicePlan>),
 }
 
 /// A clip as it is heard.
@@ -353,7 +357,7 @@ impl Program {
                         into.insert(path);
                     }
                     SourcePlan::Nested(nested) => walk(nested, into),
-                    SourcePlan::Synth(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
+                    _ => {}
                 }
             }
         }
@@ -392,7 +396,7 @@ impl Program {
                                 into.insert(path.clone());
                             }
                         }
-                        SourcePlan::Media(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
+                        _ => {}
                     }
                 }
             }
@@ -424,7 +428,7 @@ impl Program {
                 match &voice.source {
                     SourcePlan::Media(path) => into.push((path, span.0, span.1)),
                     SourcePlan::Nested(nested) => walk(nested, span, margin, into),
-                    SourcePlan::Synth(_) | SourcePlan::Sfx(_) | SourcePlan::Foley(_) => {}
+                    _ => {}
                 }
             }
         }
@@ -1157,7 +1161,10 @@ impl<'a> Planner<'a> {
             Some(m) => m.into_owned(),
             None => match &clip.content {
                 Content::Generator { fx, .. }
-                    if matches!(fx.as_str(), "audio.synth" | "audio.sfx" | "audio.foley") =>
+                    if matches!(
+                        fx.as_str(),
+                        "audio.synth" | "audio.sfx" | "audio.foley" | "audio.atomic"
+                    ) =>
                 {
                     TimeMap::new(clip.start, clip.duration, Time::ZERO, Speed::normal())
                         .into_owned()
@@ -1237,6 +1244,24 @@ impl<'a> Planner<'a> {
                     Ok(spec) => (SourcePlan::Foley(Arc::new(spec)), 0),
                     Err(err) => return self.leave(err, false),
                 },
+                "audio.atomic" => {
+                    let fp =
+                        static_str(params, "file").map(|f| resolve_sidecar(&self.base_dir, &f));
+                    match crate::atomic::parse_atomic_clip_spec(
+                        clip.id.as_str(),
+                        static_str(params, "graph"),
+                        fp,
+                    ) {
+                        Ok(graph) => (
+                            SourcePlan::Atomic(Arc::new(AtomicVoicePlan {
+                                graph,
+                                duration_sec: clip.duration.seconds().max(0.05),
+                            })),
+                            0,
+                        ),
+                        Err(msg) => return self.leave(PlanError::Invalid(msg), false),
+                    }
+                }
                 _ => return Ok(None),
             },
             Content::Caption { .. } => return Ok(None),

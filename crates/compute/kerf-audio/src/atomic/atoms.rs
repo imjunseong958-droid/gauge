@@ -672,30 +672,13 @@ impl PortLaw {
                 flux,
                 mag,
             } => {
-                let l0 = l_unsat.max(1e-6);
-                let mr = mu_ratio.max(0.05);
-                let ps = phi_sat.max(1e-5);
-                let inv_l_sat = (1.0 + mr) / l0;
-                // Calibrate Langevin parameters so max_x dM_an/dPhi = mr / l0 < inv_l_sat strictly!
-                let m_s = 3.0 * mr * ps / l0;
-                let inv_a = 1.0 / ps;
-                let phi_mid = flux + 0.5 * dt * e;
-                let x = (phi_mid * inv_a).clamp(-30.0, 30.0);
-                let (lan, dlan) = Self::langevin(x);
-                let m_an = m_s * lan;
-                let dm_an_dphi = m_s * inv_a * dlan;
-                let dphi = dt * e;
-                let diff = m_an - mag;
-                let align = if dphi * diff > 0.0 { 1.0 } else { 0.0 };
-                let c = c_rev.clamp(0.05, 0.98);
-                let pin_step = ((1.0 - c) * align * (dphi.abs() / (k_pin.max(0.02) * ps))).min(1.0);
-                let blend = (c + pin_step * (1.0 - c)).min(1.0);
-                let m_mid = mag + 0.5 * blend * diff;
-                let f = g_loss.max(0.0) * e + inv_l_sat * phi_mid - m_mid;
-                // Strictly positive differential conductance: inv_l_sat - dm_an_dphi >= 1/l0 > 0!
-                let df_dphi = (inv_l_sat - 0.5 * blend * dm_an_dphi).max(1.0 / l0);
-                let df = g_loss.max(0.0) + 0.5 * dt * df_dphi;
-                (f, df)
+                let mut core = crate::atomic::adaa::GibbsMagneticCore::new(
+                    l_unsat, mu_ratio, phi_sat, k_pin, g_loss,
+                );
+                core.rev_mobility = c_rev.clamp(0.05, 0.98);
+                core.flux = flux;
+                core.mag = mag;
+                core.eval_nl(e, dt)
             }
             PortLawKind::TriodeValve {
                 g_plate,
@@ -757,13 +740,6 @@ impl PortLaw {
         }
     }
 
-    /// Exact Langevin function `L(x) = coth(x) - 1/x` and its derivative `L'(x)` with smooth
-    /// Taylor expansion near `x = 0` (`|x| < 1e-3`).
-    #[inline]
-    fn langevin(x: f64) -> (f64, f64) {
-        crate::atomic::adaa::langevin_and_deriv(x)
-    }
-
     pub fn commit(&mut self, e_bar: f64, dt: f64) {
         if self.adaa {
             self.e_prev = 2.0 * e_bar - self.e_prev;
@@ -794,25 +770,19 @@ impl PortLaw {
                 phi_sat,
                 k_pin,
                 c_rev,
+                g_loss,
                 flux,
                 mag,
-                ..
             } => {
-                let l0 = l_unsat.max(1e-6);
-                let mr = mu_ratio.max(0.05);
-                let ps = phi_sat.max(1e-5);
-                let m_s = 3.0 * mr * ps / l0;
-                let dphi = dt * e_bar;
-                *flux += dphi;
-                let x = (*flux / ps).clamp(-30.0, 30.0);
-                let (lan, _) = Self::langevin(x);
-                let m_an = m_s * lan;
-                let diff = m_an - *mag;
-                let align = if dphi * diff > 0.0 { 1.0 } else { 0.0 };
-                let c = c_rev.clamp(0.05, 0.98);
-                let pin_step = ((1.0 - c) * align * (dphi.abs() / (k_pin.max(0.02) * ps))).min(1.0);
-                let blend = (c + pin_step * (1.0 - c)).min(1.0);
-                *mag += blend * diff;
+                let mut core = crate::atomic::adaa::GibbsMagneticCore::new(
+                    *l_unsat, *mu_ratio, *phi_sat, *k_pin, *g_loss,
+                );
+                core.rev_mobility = c_rev.clamp(0.05, 0.98);
+                core.flux = *flux;
+                core.mag = *mag;
+                core.commit(e_bar, dt);
+                *flux = core.flux;
+                *mag = core.mag;
             }
             PortLawKind::OptoCell {
                 tau_attack,
@@ -856,14 +826,20 @@ impl PortLaw {
             PortLawKind::MagneticCore {
                 l_unsat,
                 mu_ratio,
+                phi_sat,
+                k_pin,
+                c_rev,
+                g_loss,
                 flux,
                 mag,
-                ..
             } => {
-                let l0 = l_unsat.max(1e-6);
-                let inv_l_sat = (1.0 + mu_ratio.max(0.05)) / l0;
-                // Stored magnetic co-energy lower bound (>= 0).
-                (0.5 * inv_l_sat * flux * flux - flux * mag).max(0.0)
+                let mut core = crate::atomic::adaa::GibbsMagneticCore::new(
+                    l_unsat, mu_ratio, phi_sat, k_pin, g_loss,
+                );
+                core.rev_mobility = c_rev.clamp(0.05, 0.98);
+                core.flux = flux;
+                core.mag = mag;
+                core.energy()
             }
             _ => 0.0,
         }

@@ -170,9 +170,44 @@ pub enum AudioStudioRequest {
         #[serde(alias = "output_wav")]
         out: String,
     },
+    /// Synthesize a 5-Atom Ishizaka–Flanagan 2-mass vocal fold + power-normalized Kelly–Lochbaum
+    /// vocal-tract vowel phrase (`"a"|"i"|"u"|"e"|"o"` sequence) with optional 3D BTM room.
+    RenderVocal {
+        #[serde(default = "default_vocal_f0")]
+        f0_hz: f64,
+        #[serde(default = "default_vocal_p_lung")]
+        p_lung: f64,
+        /// Sequence of `(vowel_name, duration_sec)` segments (defaults to `/a/`).
+        #[serde(default)]
+        vowels: Vec<(String, f64)>,
+        #[serde(default)]
+        spatial: Option<Box<SpatialRoomSpec>>,
+        #[serde(alias = "output_wav")]
+        out: String,
+    },
+    /// Synthesize a closed-loop Schelleng-controlled bowed string phrase (Track 7B) with optional
+    /// 3D BTM room spatialization.
+    RenderBowed {
+        config: crate::atomic::ClosedLoopBowedConfig,
+        #[serde(default = "default_bow_duration")]
+        duration_sec: f64,
+        #[serde(default)]
+        spatial: Option<Box<SpatialRoomSpec>>,
+        #[serde(alias = "output_wav")]
+        out: String,
+    },
 }
 
 fn default_reamp_gain() -> f64 {
+    1.0
+}
+fn default_vocal_f0() -> f64 {
+    130.0
+}
+fn default_vocal_p_lung() -> f64 {
+    1200.0
+}
+fn default_bow_duration() -> f64 {
     1.0
 }
 
@@ -184,7 +219,9 @@ impl AudioStudioRequest {
             | Self::SpatialRender { out, .. }
             | Self::RenderSynth { out, .. }
             | Self::AuditionSheet { out, .. }
-            | Self::RenderAtomic { out, .. } => vec![resolve_path(base_dir, out)],
+            | Self::RenderAtomic { out, .. }
+            | Self::RenderVocal { out, .. }
+            | Self::RenderBowed { out, .. } => vec![resolve_path(base_dir, out)],
             Self::RenderArrangement { out, stems_out, .. } => {
                 let mut paths = vec![resolve_path(base_dir, out)];
                 if let Some(stems) = stems_out {
@@ -267,13 +304,8 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
         } => {
             let centered = dry_centered_sfx_events(events);
             let dry = synthesize_sfx(&centered, *duration_sec, FoleyListener::default());
-            let mesh = build_studio_acoustic_mesh(walls, *room_size, room_material);
-            let bvh = kerf_geom::bvh::TriangleBvh::build(&mesh.positions, &mesh.triangles);
-            let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &mesh.normals);
-            if !mesh.materials.is_empty() {
-                scene.tri_materials = Some(&mesh.materials);
-            }
-            let transfer = solve_room_transfer(&scene, emitter, listener);
+            let transfer =
+                solve_studio_room_transfer(walls, *room_size, room_material, emitter, listener);
             let wet = spatialize_in_room(&dry, &transfer);
             let out_path = resolve_path(base_dir, out);
             write_wav_file(&out_path, &wet)?;
@@ -310,14 +342,13 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
             let resolved_patch = resolve_synth_patch(recipe.as_deref(), patch.as_deref(), *seed)?;
             let mut pcm = render_patch_score(&resolved_patch, score, *tail_sec, 256);
             if let Some(room) = spatial {
-                let mesh =
-                    build_studio_acoustic_mesh(&room.walls, room.room_size, &room.room_material);
-                let bvh = kerf_geom::bvh::TriangleBvh::build(&mesh.positions, &mesh.triangles);
-                let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &mesh.normals);
-                if !mesh.materials.is_empty() {
-                    scene.tri_materials = Some(&mesh.materials);
-                }
-                let transfer = solve_room_transfer(&scene, &room.emitter, &room.listener);
+                let transfer = solve_studio_room_transfer(
+                    &room.walls,
+                    room.room_size,
+                    &room.room_material,
+                    &room.emitter,
+                    &room.listener,
+                );
                 pcm = spatialize_in_room(&pcm, &transfer);
             }
             let out_path = resolve_path(base_dir, out);
@@ -494,14 +525,13 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                 out_buf
             };
             let final_pcm = if let Some(room) = spatial {
-                let mesh =
-                    build_studio_acoustic_mesh(&room.walls, room.room_size, &room.room_material);
-                let bvh = kerf_geom::bvh::TriangleBvh::build(&mesh.positions, &mesh.triangles);
-                let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &mesh.normals);
-                if !mesh.materials.is_empty() {
-                    scene.tri_materials = Some(&mesh.materials);
-                }
-                let transfer = solve_room_transfer(&scene, &room.emitter, &room.listener);
+                let transfer = solve_studio_room_transfer(
+                    &room.walls,
+                    room.room_size,
+                    &room.room_material,
+                    &room.emitter,
+                    &room.listener,
+                );
                 spatialize_in_room(&pcm, &transfer)
             } else {
                 std::mem::take(&mut pcm)
@@ -527,6 +557,112 @@ pub fn run_studio_request(req: &AudioStudioRequest, base_dir: &Path) -> Result<V
                     "sum_core_dim": stats.sum_core_dim,
                 },
                 "max_nl_residual": compiled.net.max_nl_residual,
+                "fingerprint": fp,
+            }))
+        }
+        AudioStudioRequest::RenderVocal {
+            f0_hz,
+            p_lung,
+            vowels,
+            spatial,
+            out,
+        } => {
+            use crate::atomic::{CardinalVowel, VocalTractSynthesizer};
+            let parse_v = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+                "i" | "/i/" => CardinalVowel::I,
+                "u" | "/u/" => CardinalVowel::U,
+                "e" | "/e/" => CardinalVowel::E,
+                "o" | "/o/" => CardinalVowel::O,
+                _ => CardinalVowel::A,
+            };
+            let segs: Vec<(CardinalVowel, f64)> = if vowels.is_empty() {
+                vec![(CardinalVowel::A, 0.5)]
+            } else {
+                vowels
+                    .iter()
+                    .map(|(v, d)| (parse_v(v), d.clamp(0.05, 10.0)))
+                    .collect()
+            };
+            let mut synth = VocalTractSynthesizer::new(segs[0].0, *f0_hz, *p_lung);
+            let sr = f64::from(RATE);
+            let dt = 1.0 / sr;
+            let mut mono = Vec::new();
+            for (i, &(v, dur)) in segs.iter().enumerate() {
+                let n = ((dur * sr).round() as usize).max(1);
+                for k in 0..n {
+                    if i > 0 {
+                        synth.morph_vowel(segs[i - 1].0, v, k as f64 / n as f64);
+                    }
+                    mono.push(synth.step_sample(dt));
+                }
+            }
+            let peak = mono.iter().map(|s| s.abs()).fold(1e-6_f64, f64::max);
+            let mut pcm = Vec::with_capacity(mono.len() * CHANNELS);
+            for s in mono {
+                let y = (0.65 * s / peak) as f32;
+                pcm.push(y);
+                pcm.push(y);
+            }
+            let final_pcm = if let Some(room) = spatial {
+                let transfer = solve_studio_room_transfer(
+                    &room.walls,
+                    room.room_size,
+                    &room.room_material,
+                    &room.emitter,
+                    &room.listener,
+                );
+                spatialize_in_room(&pcm, &transfer)
+            } else {
+                pcm
+            };
+            let out_path = resolve_path(base_dir, out);
+            write_wav_file(&out_path, &final_pcm)?;
+            let fp = extract_fingerprint(&final_pcm);
+            Ok(json!({
+                "op": "render_vocal",
+                "out": out_path.to_string_lossy(),
+                "duration_sec": (final_pcm.len() / CHANNELS) as f64 / f64::from(RATE),
+                "rms_db": fp.rms_db,
+                "fingerprint": fp,
+            }))
+        }
+        AudioStudioRequest::RenderBowed {
+            config,
+            duration_sec,
+            spatial,
+            out,
+        } => {
+            let n_samples = ((duration_sec.clamp(0.1, 30.0)) * f64::from(RATE)).round() as usize;
+            let res = crate::atomic::synthesize_closed_loop_bowed(config, n_samples);
+            let peak = res.samples.iter().map(|s| s.abs()).fold(1e-6_f64, f64::max);
+            let mut pcm = Vec::with_capacity(res.samples.len() * CHANNELS);
+            for s in res.samples {
+                let y = (0.65 * s / peak) as f32;
+                pcm.push(y);
+                pcm.push(y);
+            }
+            let final_pcm = if let Some(room) = spatial {
+                let transfer = solve_studio_room_transfer(
+                    &room.walls,
+                    room.room_size,
+                    &room.room_material,
+                    &room.emitter,
+                    &room.listener,
+                );
+                spatialize_in_room(&pcm, &transfer)
+            } else {
+                pcm
+            };
+            let out_path = resolve_path(base_dir, out);
+            write_wav_file(&out_path, &final_pcm)?;
+            let fp = extract_fingerprint(&final_pcm);
+            Ok(json!({
+                "op": "render_bowed",
+                "out": out_path.to_string_lossy(),
+                "duration_sec": (final_pcm.len() / CHANNELS) as f64 / f64::from(RATE),
+                "final_f_normal": res.final_f_normal,
+                "steady_harmonicity": res.steady_harmonicity,
+                "pitch_error_cents": res.pitch_error_cents,
                 "fingerprint": fp,
             }))
         }
@@ -639,6 +775,30 @@ fn build_studio_acoustic_mesh(
         mesh.append_aabb_box(w.center, w.half_extents, false, mat);
     }
     mesh
+}
+
+fn solve_studio_room_transfer(
+    walls: &[AcousticWallSpec],
+    room_size: Option<[f64; 3]>,
+    room_material: &str,
+    emitter: &kerf_geom::acoustics::AcousticEmitter,
+    listener: &kerf_geom::acoustics::AcousticListener,
+) -> kerf_geom::acoustics::AcousticTransfer {
+    let mesh = build_studio_acoustic_mesh(walls, room_size, room_material);
+    let bvh = kerf_geom::bvh::TriangleBvh::build(&mesh.positions, &mesh.triangles);
+    let edges = kerf_geom::acoustics::extract_diffracting_edges(
+        &mesh.positions,
+        &mesh.triangles,
+        &mesh.normals,
+    );
+    let mut scene = kerf_geom::acoustics::AcousticScene::new(&bvh, &mesh.normals);
+    if !mesh.materials.is_empty() {
+        scene.tri_materials = Some(&mesh.materials);
+    }
+    if !edges.is_empty() {
+        scene.diffracting_edges = Some(&edges);
+    }
+    solve_room_transfer(&scene, emitter, listener)
 }
 
 fn resolve_path(base_dir: &Path, raw: &str) -> PathBuf {

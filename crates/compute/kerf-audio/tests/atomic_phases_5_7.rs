@@ -981,3 +981,382 @@ fn phase7b_closed_loop_bow_and_5_vowel_vocal_tract_and_morph_passivity() {
         assert!(net.last_efforts[1].abs() < 10.0 && net.last_efforts[2].abs() < 10.0);
     }
 }
+
+#[test]
+fn wiring_declarative_ir_adaa_spr_qav_gibbs_and_waveline_morph() {
+    use kerf_audio::atomic::{
+        render_atomic_graph, AtomicEventSpec, AtomicGraphSpec, BidirectionalRadiationSpec,
+        CompiledAtomicGraph, MeshSourceSpec, ModalFieldSpec, OutputTapSpec, PortLawSpec, PortSpec,
+        PseudospectralQavSpec, StorageSpec, WaveLineSpec,
+    };
+
+    // 1) Declarative JSON spec exercising Phase 5A SPR radiation, Phase 6B PseudospectralQav,
+    //    Phase 7A ADAA (Tanh + Triode) + Gibbs MagneticCore (g_loss = 0), and Phase 7B
+    //    SetWaveLineAreas morphing on a tapered power-normalized WaveLine!
+    let spec = AtomicGraphSpec {
+        num_nodes: 5,
+        oversample: 2,
+        storages: vec![StorageSpec::Capacitive {
+            port: PortSpec { pos: 1, neg: 0 },
+            c: 0.008,
+            initial_e: 1.5,
+        }],
+        wavelines: vec![WaveLineSpec::Tapered {
+            port_left: PortSpec { pos: 3, neg: 0 },
+            port_right: PortSpec { pos: 4, neg: 0 },
+            z_base: 1.0,
+            areas: CardinalVowel::A.tract_areas_24(),
+            total_delay_samples: 24.0,
+            loss_gain: 0.99,
+            lp_alpha: 0.15,
+            burgers: 0.0,
+        }],
+        modals: vec![ModalFieldSpec {
+            source: MeshSourceSpec::CircularMembrane {
+                f01_hz: 190.0,
+                num_modes: 12,
+                decay_base: 4.0,
+                decay_hf: 2.0,
+                lug_asymmetry: 0.01,
+                qav_strength: 0.0,
+                ports: vec![(PortSpec { pos: 2, neg: 0 }, 0.35, 0.2)],
+                radius_m: 0.16,
+                z_offset_m: 0.0,
+                normal_z: 1.0,
+            },
+            mics: None,
+            rmt_tail: None,
+            spr_radiation: Some(BidirectionalRadiationSpec {
+                num_coupled_modes: 3,
+                include_diag_self_mass: true,
+                ..Default::default()
+            }),
+            pseudospectral_qav: Some(PseudospectralQavSpec {
+                lx: 0.32,
+                ly: 0.28,
+                grid_n: 5,
+                r_channels: 8,
+                sqrt_c: 120.0,
+            }),
+            initial_v: vec![(0, 1.2)],
+        }],
+        port_laws: vec![
+            PortLawSpec::TanhJunction {
+                port: PortSpec { pos: 1, neg: 2 },
+                i_sat: 0.8,
+                v_t: 0.4,
+                bias: 0.0,
+                asym: 0.0,
+                adaa: true,
+                seed: 1,
+            },
+            PortLawSpec::TriodeValve {
+                port: PortSpec { pos: 2, neg: 3 },
+                g_plate: 0.6,
+                v_sat: 0.5,
+                asym: 0.25,
+                v_grid_knee: 0.3,
+                g_grid: 0.2,
+                adaa: true,
+                seed: 2,
+            },
+            PortLawSpec::MagneticCore {
+                port: PortSpec { pos: 4, neg: 0 },
+                l_unsat: 0.04,
+                mu_ratio: 5.0,
+                phi_sat: 0.05,
+                k_pin: 0.3,
+                c_rev: 0.2,
+                g_loss: 0.0, // strict T3 Gibbs passivity even with zero eddy shunt!
+                seed: 3,
+            },
+        ],
+        junctions: Vec::new(),
+        outputs: vec![OutputTapSpec::ModalMono {
+            modal_id: 0,
+            gain_l: 0.8,
+            gain_r: 0.8,
+        }],
+        events: vec![AtomicEventSpec::SetWaveLineAreas {
+            time_sec: 0.02,
+            waveline_id: 0,
+            areas: CardinalVowel::I.tract_areas_24(),
+        }],
+        curves: Vec::new(),
+        output_gain: 1.0,
+        soft_clip: false,
+    };
+
+    // JSON round-trip + compile + render
+    let json = serde_json::to_string(&spec).expect("serialize AtomicGraphSpec");
+    let decoded: AtomicGraphSpec = serde_json::from_str(&json).expect("deserialize");
+    let compiled = CompiledAtomicGraph::compile(&decoded).expect("compile wired spec");
+    assert!(
+        compiled.net.num_nodes > spec.num_nodes,
+        "SPR radiation must attach passive Beranek RLC nodes onto AtomicNetwork"
+    );
+    assert!(compiled.net.port_laws[0].adaa && compiled.net.port_laws[1].adaa);
+
+    // Zero-input strict thermodynamic passivity of the wired Gibbs MagneticCore + ADAA + SPR graph
+    let mut net_passive = compiled.net;
+    let h0 = net_passive.total_energy();
+    let dt = 1.0 / (f64::from(RATE) * 2.0);
+    for _ in 0..400 {
+        net_passive.step_sub(dt);
+    }
+    let h1 = net_passive.total_energy();
+    assert!(
+        h1 <= h0 + 1e-6 && h1.is_finite(),
+        "Wired Gibbs/ADAA/SPR/QAV graph must remain passive: h0={h0:.4e}, h1={h1:.4e}"
+    );
+
+    let pcm = render_atomic_graph(&decoded, 0.06).expect("render wired spec");
+    let rms = (pcm
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
+        / pcm.len() as f64)
+        .sqrt();
+    assert!(rms > 1e-4 && rms.is_finite(), "wired graph rms={rms}");
+}
+
+#[test]
+fn wiring_scene_btm_diffraction_daw_mixer_studio_and_adjoint() {
+    use kerf_audio::atomic::{
+        atomic_snare_spec, match_modal_timbre_adjoint, match_timbre, ClosedLoopBowedConfig,
+        SymplecticAdjointParams, SymplecticModalAdjoint, TimbreMatchConfig, TimbreParamBound,
+    };
+    use kerf_audio::daw::{
+        daw_project_to_kerf_project, render_daw_project, DawProject, DawTrack, DawTrackSource,
+    };
+    use kerf_audio::spatial::{AcousticTransferNode, SpatialTransferConfig};
+    use kerf_audio::studio::{
+        run_studio_request, AcousticWallSpec, AudioStudioRequest, SpatialRoomSpec,
+    };
+    use kerf_geom::acoustics::{
+        solve_acoustic_transfer, AcousticEmitter, AcousticListener, AcousticScene,
+    };
+    use kerf_geom::bvh::TriangleBvh;
+    use kerf_geom::lie::Se3;
+
+    // 1) AcousticScene -> solve_acoustic_transfer -> AcousticTransferNode BTM edge diffraction!
+    // Vertical concrete barrier at z = 0, x in [-1, 1], y in [-1, 1]; source at (0, 0, -2), listener at (0, 0, 2).
+    let positions = vec![
+        [-1.0, -1.0, -0.05],
+        [1.0, -1.0, -0.05],
+        [1.0, 1.0, -0.05],
+        [-1.0, 1.0, -0.05],
+        [-1.0, -1.0, 0.05],
+        [1.0, -1.0, 0.05],
+        [1.0, 1.0, 0.05],
+        [-1.0, 1.0, 0.05],
+    ];
+    let triangles = vec![
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 4, 7],
+        [0, 7, 3],
+        [1, 2, 6],
+        [1, 6, 5],
+        [3, 7, 6],
+        [3, 6, 2],
+        [0, 1, 5],
+        [0, 5, 4],
+    ];
+    let normals = vec![
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0],
+        [-1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ];
+    let bvh = TriangleBvh::build(&positions, &triangles);
+    let edges = extract_diffracting_edges(&positions, &triangles, &normals);
+    assert!(
+        !edges.is_empty(),
+        "barrier box must yield convex diffracting edges"
+    );
+
+    let mut scene = AcousticScene::new(&bvh, &normals);
+    scene.diffracting_edges = Some(&edges);
+    // Emitter and listener wrap around the vertical +X/+Z corner of the barrier (direct LOS passes
+    // through (0.5, 0, 0) and is occluded, while the vertical corner edge at (1.0, y, 0.05) has
+    // clear line-of-sight to both emitter and listener).
+    let emitter = AcousticEmitter::new("src", [1.5, 0.0, -1.5], [0.0; 3]);
+    let listener = AcousticListener::new(Se3::from_translation([-0.5, 0.0, 1.5]), [0.0; 3]);
+    let transfer = solve_acoustic_transfer(&scene, &emitter, &listener);
+    assert!(
+        transfer.direct.occluder_count > 0,
+        "direct path must be occluded by the barrier wall"
+    );
+    assert!(
+        !transfer.diffraction_edges.is_empty(),
+        "solve_acoustic_transfer must populate BTM diffraction_edges around barrier"
+    );
+
+    let mut node_btm = AcousticTransferNode::new(SpatialTransferConfig::default());
+    node_btm.set_transfer(&transfer);
+    let mut transfer_no_btm = transfer.clone();
+    transfer_no_btm.diffraction_edges.clear();
+    let mut node_plain = AcousticTransferNode::new(SpatialTransferConfig::default());
+    node_plain.set_transfer(&transfer_no_btm);
+
+    let mut diff_energy = 0.0;
+    for i in 0..2048 {
+        let x = if i == 16 { 1.0f32 } else { 0.0 };
+        let y_btm = node_btm.process_sample(x);
+        let y_plain = node_plain.process_sample(x);
+        let d0 = f64::from(y_btm[0] - y_plain[0]);
+        let d1 = f64::from(y_btm[1] - y_plain[1]);
+        diff_energy += d0 * d0 + d1 * d1;
+    }
+    assert!(
+        diff_energy > 1e-4,
+        "AcousticTransferNode must render audible BTM edge diffraction contribution, energy={diff_energy:.3e}"
+    );
+
+    // 2) DawProject -> kerf_model::Project ("audio.atomic") -> Program -> Mixer streaming DAG!
+    let snare = atomic_snare_spec(185.0, 1.35, 1.0, 0.25, 5.0);
+    let daw = DawProject {
+        name: "atomic_daw_wiring".to_owned(),
+        tail_sec: 0.05,
+        tracks: vec![DawTrack {
+            id: "snare_5atom".to_owned(),
+            name: "5-Atom Snare".to_owned(),
+            source: DawTrackSource::AtomicGraph {
+                graph: Box::new(snare.clone()),
+                start_beat: 0.0,
+                duration_sec: Some(0.15),
+            },
+            gain_db: 0.0,
+            pan: 0.0,
+            mute: false,
+            solo: false,
+            fx_chain: Vec::new(),
+            bus: None,
+            sends: Vec::new(),
+        }],
+        ..DawProject::default()
+    };
+    let tmp = std::env::temp_dir().join(format!("kerf_wiring_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (proj, _) = daw_project_to_kerf_project(&daw, &tmp).expect("lower DawProject");
+    let has_atomic_clip = proj.sequences[0].tracks[0].clips.iter().any(|c| {
+        matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx.as_str() == "audio.atomic")
+    });
+    assert!(
+        has_atomic_clip,
+        "DawProject must emit native audio.atomic clip"
+    );
+    let mix = render_daw_project(&daw, &tmp, None).expect("render DawProject via Mixer");
+    assert!(
+        mix.rms_db > -60.0 && !mix.master_pcm.is_empty(),
+        "audio.atomic clip must render audible PCM through Mixer, rms_db={:.2}",
+        mix.rms_db
+    );
+
+    // 3) AudioStudioRequest::RenderVocal + RenderBowed + RenderAtomic with SpatialRoomSpec BTM!
+    let room = SpatialRoomSpec {
+        emitter,
+        listener,
+        walls: vec![AcousticWallSpec {
+            center: [0.0, 0.0, 0.0],
+            half_extents: [1.0, 1.0, 0.08],
+            material: "concrete".to_owned(),
+        }],
+        room_size: None,
+        room_material: "concrete".to_owned(),
+    };
+    let vocal_res = run_studio_request(
+        &AudioStudioRequest::RenderVocal {
+            f0_hz: 135.0,
+            p_lung: 1100.0,
+            vowels: vec![("a".to_owned(), 0.08), ("i".to_owned(), 0.08)],
+            spatial: Some(Box::new(room.clone())),
+            out: "vocal.wav".to_owned(),
+        },
+        &tmp,
+    )
+    .expect("RenderVocal studio op");
+    assert_eq!(vocal_res["op"], "render_vocal");
+    assert!(tmp.join("vocal.wav").exists());
+
+    let bowed_res = run_studio_request(
+        &AudioStudioRequest::RenderBowed {
+            config: ClosedLoopBowedConfig::default(),
+            duration_sec: 0.2,
+            spatial: Some(Box::new(room)),
+            out: "bowed.wav".to_owned(),
+        },
+        &tmp,
+    )
+    .expect("RenderBowed studio op");
+    assert_eq!(bowed_res["op"], "render_bowed");
+    assert!(tmp.join("bowed.wav").exists());
+
+    // 4) Phase 6A Sinkhorn OT wired in match_timbre + SymplecticModalAdjoint wired in match_modal_timbre_adjoint!
+    let target_pcm = kerf_audio::render_atomic_graph(&snare, 0.12).expect("target snare");
+    let bounds = vec![TimbreParamBound {
+        name: "f01_hz".to_owned(),
+        min: 150.0,
+        max: 230.0,
+        log_scale: true,
+    }];
+    let cfg = TimbreMatchConfig {
+        duration_sec: 0.12,
+        population: 4,
+        generations: 2,
+        local_polish_iters: 1,
+        sinkhorn_weight: 1.5,
+        sinkhorn_eps: 0.02,
+        ..TimbreMatchConfig::default()
+    };
+    let matched = match_timbre(&target_pcm, &bounds, &cfg, |p| {
+        atomic_snare_spec(p[0], 1.35, 1.0, 0.25, 5.0)
+    })
+    .expect("match_timbre with Sinkhorn OT");
+    assert!(matched.total_loss.is_finite() && matched.erb_w1 < 0.25);
+
+    let b_mat = vec![1.0, 0.2, 0.2, 0.8];
+    let solver = SymplecticModalAdjoint::new(vec![b_mat], vec![1.0, 0.5]);
+    let target_p = SymplecticAdjointParams {
+        omega: vec![TAU * 260.0, TAU * 510.0],
+        sigma: vec![8.0, 12.0],
+        airy_sqrt_c: vec![15.0],
+        tanh_i_sat: 0.8,
+        tanh_v_t: 0.5,
+        readout: vec![1.0, 0.5],
+    };
+    let mut init_p = target_p.clone();
+    init_p.omega[0] = TAU * 245.0;
+    let drive: Vec<f64> = (0..128)
+        .map(|i| {
+            if i < 16 {
+                (PI * i as f64 / 16.0).sin() * 2.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let dt = 1.0 / f64::from(RATE);
+    let (y_tgt, _) = solver.forward(&target_p, &drive, dt, false);
+    let (_opt_p, hist) = match_modal_timbre_adjoint(&solver, &y_tgt, &init_p, &drive, dt, 12, 0.08);
+    assert!(
+        hist.last().unwrap() < hist.first().unwrap(),
+        "match_modal_timbre_adjoint must decrease loss: start={:.3e}, end={:.3e}",
+        hist[0],
+        hist[hist.len() - 1]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

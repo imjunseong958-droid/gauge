@@ -1491,11 +1491,17 @@ impl SimEnv {
     pub fn build_acoustic_bvh_mesh(&self) -> AcousticBvhMesh {
         let soup = self.build_scene_soup().unwrap_or_default();
         let bvh = UnifiedLBVH::build_lbvh(&soup.positions, &soup.triangles);
+        let diffracting_edges = kerf_geom::acoustics::extract_diffracting_edges(
+            &soup.positions,
+            &soup.triangles,
+            &soup.tri_normals,
+        );
         AcousticBvhMesh {
             bvh,
             normals: soup.tri_normals,
             materials: soup.tri_materials,
             entity_ids: soup.tri_entity_ids,
+            diffracting_edges,
         }
     }
 
@@ -1611,6 +1617,9 @@ impl SimEnv {
         }
         if !mesh.entity_ids.is_empty() {
             scene.tri_entity_ids = Some(&mesh.entity_ids);
+        }
+        if !mesh.diffracting_edges.is_empty() {
+            scene.diffracting_edges = Some(&mesh.diffracting_edges);
         }
         scene.ground_y = Some(self.spec.ground_y);
 
@@ -2177,6 +2186,7 @@ pub struct AcousticBvhMesh {
     pub normals: Vec<[f64; 3]>,
     pub materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
     pub entity_ids: Vec<u32>,
+    pub diffracting_edges: Vec<kerf_geom::acoustics::DiffractingEdge>,
 }
 
 /// Rayon-parallel batched `WorldStateArena` running $B$ independent [`SimEnv`] instances

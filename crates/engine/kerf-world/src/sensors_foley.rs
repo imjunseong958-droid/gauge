@@ -273,6 +273,9 @@ impl MultimodalSensorRig {
         if !mesh.materials.is_empty() {
             scene.tri_materials = Some(&mesh.materials);
         }
+        if !mesh.diffracting_edges.is_empty() {
+            scene.diffracting_edges = Some(&mesh.diffracting_edges);
+        }
         scene.ground_y = Some(env.spec.ground_y);
         let listener_pose = env
             .resolved_camera_poses()
@@ -281,6 +284,39 @@ impl MultimodalSensorRig {
             .unwrap_or(Se3::IDENTITY);
         let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
         let pcm = kerf_audio::synthesize_foley_spatial(
+            &self.foley_events,
+            duration_sec,
+            &scene,
+            listener,
+        );
+        encode_wav_stereo_48k(&pcm)
+    }
+
+    /// Synthesize the episode's physics contacts through the 5-Atom [`kerf_audio::atomic`]
+    /// multirate Dirac bridge (`240 Hz -> 48 kHz`) + bidirectional SPR air radiation + BTM 3D scene
+    /// acoustics from `camera_idx`'s `Se3` pose.
+    pub fn render_atomic_foley_wav(
+        &self,
+        env: &SimEnv,
+        camera_idx: usize,
+        duration_sec: f64,
+    ) -> Vec<u8> {
+        let mesh = env.cached_acoustic_bvh_mesh();
+        let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
+        if !mesh.materials.is_empty() {
+            scene.tri_materials = Some(&mesh.materials);
+        }
+        if !mesh.diffracting_edges.is_empty() {
+            scene.diffracting_edges = Some(&mesh.diffracting_edges);
+        }
+        scene.ground_y = Some(env.spec.ground_y);
+        let listener_pose = env
+            .resolved_camera_poses()
+            .get(camera_idx)
+            .copied()
+            .unwrap_or(Se3::IDENTITY);
+        let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, [0.0; 3]);
+        let pcm = kerf_audio::synthesize_atomic_foley_spatial(
             &self.foley_events,
             duration_sec,
             &scene,

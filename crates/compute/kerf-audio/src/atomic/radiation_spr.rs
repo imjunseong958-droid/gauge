@@ -522,3 +522,188 @@ fn solve_generalized_freq_hz(m_mat: &[f64], omega_vac: &[f64], k: usize) -> Vec<
     freqs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     freqs
 }
+
+/// Synthesize physics-synchronized [`crate::foley::FoleyEvent`] impacts and fractures through a
+/// genuine 5-Atom DEC elastic body + [`BidirectionalRadiationModel`] coupled at `240 Hz -> 48 kHz`
+/// via [`crate::atomic::MultirateDiracBridge`], then spatialized through the shared 3D
+/// [`kerf_geom::acoustics::AcousticScene`] (including BTM edge diffraction when edges are present).
+pub fn synthesize_atomic_foley_spatial(
+    events: &[crate::foley::FoleyEvent],
+    duration_sec: f64,
+    scene: &kerf_geom::acoustics::AcousticScene<'_>,
+    listener: kerf_geom::acoustics::AcousticListener,
+) -> Vec<f32> {
+    use crate::atomic::dec::{
+        build_rectangular_plate_mesh, compile_dec_mesh_to_modal, DecCompileSpec,
+    };
+    use crate::atomic::modal::ModalField;
+    use crate::atomic::volume3d::MultirateDiracBridge;
+    use crate::foley::{FoleyEvent, ModalMaterial};
+    use crate::spatial::{AcousticTransferNode, SpatialTransferConfig};
+    use crate::{CHANNELS, RATE};
+
+    let frames = ((duration_sec.clamp(0.02, 120.0)) * f64::from(RATE)).round() as usize;
+    let mut mix = vec![0.0f32; frames * CHANNELS];
+    if events.is_empty() {
+        return mix;
+    }
+
+    // Collect discrete impact/fracture cues sorted by time; fallback to existing spatial foley
+    // for continuous fluid/cloth cues so no physics cue is dropped.
+    let mut impacts: Vec<(f64, f64, [f64; 3], ModalMaterial, f64)> = Vec::new();
+    let mut continuous: Vec<FoleyEvent> = Vec::new();
+    for ev in events {
+        match *ev {
+            FoleyEvent::Impact {
+                time,
+                impulse,
+                position,
+                material,
+                pitch_scale,
+            } => impacts.push((
+                time.seconds(),
+                impulse.abs(),
+                position,
+                material,
+                pitch_scale,
+            )),
+            FoleyEvent::Fracture {
+                time,
+                impulse,
+                position,
+                material,
+                pitch_scale,
+                ..
+            } => impacts.push((
+                time.seconds(),
+                impulse.abs() * 1.2,
+                position,
+                material,
+                pitch_scale,
+            )),
+            _ => continuous.push(*ev),
+        }
+    }
+    if !continuous.is_empty() {
+        let cont =
+            crate::foley::synthesize_foley_spatial(&continuous, duration_sec, scene, listener);
+        for (o, &s) in mix.iter_mut().zip(cont.iter()) {
+            *o += s;
+        }
+    }
+    if impacts.is_empty() {
+        return mix;
+    }
+
+    // Compile a shared 5-Atom DEC plate modal resonator + bidirectional SPR air-load model.
+    let (pos, tris, pinned) = build_rectangular_plate_mesh(5, 5, 0.24, 0.18, true);
+    let Ok(data) = compile_dec_mesh_to_modal(
+        &pos,
+        &tris,
+        &pinned,
+        DecCompileSpec {
+            k_stretch: 0.15,
+            k_bend: 0.85,
+            freq_scale_hz: 320.0,
+            decay_base: 5.5,
+            decay_hf: 2.2,
+            num_modes: 12,
+            airy_channels: 0,
+            airy_rank: 0,
+            airy_strength: 0.0,
+        },
+    ) else {
+        return mix;
+    };
+    let k_modes = data.omega.len();
+    let strike_v = pos.len() / 2;
+    let phi_strike: Vec<f64> = (0..k_modes)
+        .map(|m| data.mode_shapes[m][strike_v])
+        .collect();
+    let spr = BidirectionalRadiationModel::compile(
+        &pos,
+        &data.areas,
+        &data.mode_shapes,
+        &data.omega,
+        BidirectionalRadiationSpec {
+            num_coupled_modes: 3,
+            include_diag_self_mass: true,
+            ..Default::default()
+        },
+    );
+
+    for (idx, &(t_sec, impulse, position, material, pitch_scale)) in impacts.iter().enumerate() {
+        let start_frame = (t_sec.max(0.0) * f64::from(RATE)).round() as usize;
+        if start_frame >= frames {
+            continue;
+        }
+        let mat_scale = match material {
+            ModalMaterial::Metal => 1.35,
+            ModalMaterial::Glass => 1.75,
+            ModalMaterial::Concrete => 1.05,
+            ModalMaterial::Ceramic => 1.55,
+            ModalMaterial::Wood => 0.72,
+        };
+        let mut net = AtomicNetwork::new(2, 1);
+        let omega_scaled: Vec<f64> = data
+            .omega
+            .iter()
+            .map(|&w| w * mat_scale * pitch_scale.clamp(0.25, 4.0))
+            .collect();
+        let sigma_scaled: Vec<f64> = data
+            .sigma
+            .iter()
+            .map(|&s| {
+                s * match material {
+                    ModalMaterial::Metal | ModalMaterial::Glass => 0.45,
+                    ModalMaterial::Wood => 2.0,
+                    ModalMaterial::Concrete | ModalMaterial::Ceramic => 1.0,
+                }
+            })
+            .collect();
+        let modal = ModalField::new(
+            omega_scaled,
+            sigma_scaled,
+            Vec::new(),
+            vec![(Port::grounded(1), phi_strike.clone())],
+            vec![1.0; k_modes],
+        );
+        let m_id = net.add_modal(modal);
+        spr.attach_to_network(&mut net, m_id);
+
+        let emitter = kerf_geom::acoustics::AcousticEmitter::new(
+            format!("atomic_foley_{idx}"),
+            position,
+            [0.0; 3],
+        );
+        let transfer = kerf_geom::acoustics::solve_acoustic_transfer(scene, &emitter, &listener);
+        let mut node = AcousticTransferNode::new(SpatialTransferConfig::default());
+        node.set_transfer(&transfer);
+
+        let Ok(mut bridge) = MultirateDiracBridge::attach(net, 1, 0.05, 1.2e4, 0.0, 240.0) else {
+            continue;
+        };
+        let v_imp = (impulse.clamp(0.05, 50.0) * 0.6).min(12.0);
+        bridge.set_macro_state(0.0, v_imp);
+
+        let render_frames = (frames - start_frame).min(RATE as usize);
+        let substeps = bridge.substeps_per_macro.max(1);
+        let macro_steps = render_frames.div_ceil(substeps);
+        let mut dry_chunk = vec![0.0f32; substeps];
+
+        let mut cur = start_frame;
+        for _ in 0..macro_steps {
+            let _ = bridge.step_macro(0.0, &mut dry_chunk);
+            for &s in &dry_chunk {
+                if cur >= frames {
+                    break;
+                }
+                let [l, r] = node.process_sample(s * 0.25);
+                mix[cur * CHANNELS] += l;
+                mix[cur * CHANNELS + 1] += r;
+                cur += 1;
+            }
+        }
+    }
+    mix
+}

@@ -13,6 +13,18 @@
 //!    backward across $T$ Featherstone ABA steps to compute exact generalized torque trajectory
 //!    gradients $\partial\mathcal{L}/\partial\tau_{0..T-1}$ and initial-state sensitivities
 //!    $(\partial\mathcal{L}/\partial q_0, \partial\mathcal{L}/\partial \dot{q}_0)$.
+//! 3. **Lyapunov-Branched 4D Control Adjoint (`#892`):**
+//!    - Finite-horizon ($T \lesssim \tau_\lambda$): contact-augmented $V_\theta + V_{\partial\mathcal{A}}$
+//!      amortized checkpoint IFT + piecewise-smooth hybrid impact Saltation matrices
+//!      (`contact_saltation`).
+//!    - Long-horizon chaotic ($T \gg \tau_\lambda$): Non-Intrusive Least-Squares Adjoint Shadowing
+//!      with single-cache block-$V_\theta$ deflation (`nilsas`).
+
+mod contact_saltation;
+mod nilsas;
+
+pub use contact_saltation::*;
+pub use nilsas::*;
 
 use crate::accel::{
     solve_implicit_adjoint_preconditioned, AdjointConfig, LbfgsPhysicsOptimizer, OptimizeConfig,

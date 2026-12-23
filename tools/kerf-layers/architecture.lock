@@ -1035,6 +1035,8 @@ module crates/compute/kerf-geode/src/operator.rs
 module crates/compute/kerf-geode/src/operator/scalar.rs
 module crates/compute/kerf-geode/src/prepare.rs
 module crates/compute/kerf-geode/src/sgs.rs
+module crates/compute/kerf-geode/src/sgs/mori_zwanzig.rs
+module crates/compute/kerf-geode/src/sgs/symplectic.rs
 module crates/compute/kerf-geode/src/sheaf_coarsen.rs
 module crates/compute/kerf-geode/src/sheaf_gauge.rs
 module crates/compute/kerf-geode/src/sheaf_graph.rs
@@ -1116,7 +1118,9 @@ module crates/compute/kerf-sim/src/avoid.rs pub
 module crates/compute/kerf-sim/src/cache.rs pub lines=1191
 module crates/compute/kerf-sim/src/corot.rs
 module crates/compute/kerf-sim/src/coupling.rs pub
-module crates/compute/kerf-sim/src/diff_rollout.rs
+module crates/compute/kerf-sim/src/diff_rollout/contact_saltation.rs
+module crates/compute/kerf-sim/src/diff_rollout/mod.rs
+module crates/compute/kerf-sim/src/diff_rollout/nilsas.rs
 module crates/compute/kerf-sim/src/director.rs pub
 module crates/compute/kerf-sim/src/fluid/advect.rs
 module crates/compute/kerf-sim/src/fluid/brick_precond.rs
@@ -1125,6 +1129,7 @@ module crates/compute/kerf-sim/src/fluid/mod.rs pub lines=1083
 module crates/compute/kerf-sim/src/fluid/multiphase.rs
 module crates/compute/kerf-sim/src/fluid/rhd.rs
 module crates/compute/kerf-sim/src/fluid/sgs.rs
+module crates/compute/kerf-sim/src/fluid/sgs/reservoir.rs
 module crates/compute/kerf-sim/src/fracture/equilibrium.rs
 module crates/compute/kerf-sim/src/fracture/mod.rs pub
 module crates/compute/kerf-sim/src/fracture/narrowphase.rs

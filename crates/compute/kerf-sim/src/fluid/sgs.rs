@@ -9,6 +9,12 @@
 //!   with zero energy blowups.
 //! - Composes directly with [`crate::fluid::FluidGrid`] and [`crate::accel::ClosureMetrics`].
 
+mod reservoir;
+
+pub use reservoir::{
+    SymplecticFluidStepReport, SymplecticReservoirSgsConfig, SymplecticReservoirSgsState,
+};
+
 use super::advect::{apply_subgrid_closure_mac_velocities_with_wavevector, cidx, uidx, vidx, widx};
 use crate::accel::{ClosureMetrics, PhysicsAccelerator, SubgridClosureReport};
 use rayon::prelude::*;
@@ -72,6 +78,9 @@ pub enum TurbulenceModel {
     VorticityConfinement(f32),
     /// Momentum-conserving, energy-passive WKB Wave-Packet Reynolds Stress SGS closure (NS-1).
     WavePacketSgs(WavePacketSgsConfig),
+    /// Track 3C (`#891`) Stochastic GENERIC Symplectic Reservoir SGS closure with 3D helical
+    /// vector vorticity reservoir and deterministic-seed Parseval FDT noise.
+    SymplecticReservoirSgs(SymplecticReservoirSgsConfig),
 }
 
 /// Parameters for the conservative WKB Wave-Packet Reynolds Stress SGS closure.
@@ -882,6 +891,9 @@ impl super::FluidGrid {
                     &mut self.v,
                     &mut self.w,
                 );
+            }
+            TurbulenceModel::SymplecticReservoirSgs(cfg) => {
+                let _ = self.apply_symplectic_reservoir_sgs(cfg, dt);
             }
         }
     }

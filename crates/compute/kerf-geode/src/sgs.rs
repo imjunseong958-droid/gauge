@@ -8,22 +8,36 @@
 //! - **Step C**: Energy-budgeted transverse shear backscatter ($e_{\text{sgs}} \to u$) clamped by
 //!   exact closed-form quadratic root so $E_{\text{tot}}^{n+1} \le E_{\text{tot}}^n$ identically.
 
+mod mori_zwanzig;
+mod symplectic;
+
+pub(crate) use mori_zwanzig::apply_mori_zwanzig_cpu;
+pub use symplectic::{
+    SymplecticDomain, SymplecticFieldMode, SymplecticReservoirSgsConfig, SymplecticReservoirState,
+    SymplecticStepDiagnostics,
+};
+
 use crate::generated::{GEODE_SGS_CLUMPING_MAX, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS};
 use crate::math::{cross3, dot3, robust_scale, safe_unit3, so3_exp};
-use crate::weights::{
-    dense_layer_silu, sigmoid_f32, softplus_f32, GeodeMzWeights, GeodeSgsWeights,
-};
-use kerf_sim::accel::{MoriZwanzigClosureReport, SubgridClosureReport, SubgridClosureState};
+use crate::weights::{dense_layer_silu, sigmoid_f32, softplus_f32, GeodeSgsWeights};
+use kerf_sim::accel::{SubgridClosureReport, SubgridClosureState};
 use std::any::Any;
 
 /// Existential per-grid Metriplectic subgrid turbulent kinetic energy reservoir $e_{\text{sgs}} \ge 0$,
-/// Track 19 non-exponential optical clumping $\beta \in [0, 2]$, and GEODE 0006 Mori–Zwanzig
-/// internal memory state $z_c$.
+/// Track 19 non-exponential optical clumping $\beta \in [0, 2]$, GEODE 0006 Mori–Zwanzig
+/// internal memory state $z_c$, and optional Track 3C (`#891`) 3D vector symplectic vorticity
+/// reservoir $r_\omega$.
 #[derive(Clone, Debug, Default)]
 pub struct GeodeMetriplecticState {
     pub e_sgs: Vec<f32>,
     pub clumping_beta: Vec<f32>,
     pub mz_internal: Vec<f32>,
+    /// Optional 3D vector symplectic vorticity reservoir $r_\omega$ (empty / disabled by default).
+    pub r_vorticity: Vec<[f32; 3]>,
+    /// Optional Track 3C (`#891`) Stochastic GENERIC Symplectic Reservoir SGS configuration.
+    pub symplectic_cfg: Option<SymplecticReservoirSgsConfig>,
+    /// Monotonic step counter for deterministic-seed Stratonovich / Parseval FDT noise.
+    pub symplectic_step: u64,
 }
 
 impl GeodeMetriplecticState {
@@ -36,7 +50,177 @@ impl GeodeMetriplecticState {
             e_sgs: vec![0.0; num_bricks],
             clumping_beta: vec![0.0; num_bricks],
             mz_internal: vec![0.0; mz_len],
+            r_vorticity: Vec::new(),
+            symplectic_cfg: None,
+            symplectic_step: 0,
         }
+    }
+
+    /// Construct a Metriplectic state with the Track 3C (`#891`) vector symplectic vorticity
+    /// reservoir $r_\omega$ and deterministic-seed Parseval FDT noise enabled.
+    pub fn with_symplectic_reservoir(num_bricks: usize, cfg: SymplecticReservoirSgsConfig) -> Self {
+        let mut st = Self::new(num_bricks);
+        st.enable_symplectic_reservoir(cfg);
+        st
+    }
+
+    /// Enable the optional Track 3C (`#891`) vector symplectic vorticity reservoir on this state.
+    pub fn enable_symplectic_reservoir(&mut self, cfg: SymplecticReservoirSgsConfig) {
+        self.r_vorticity.resize(self.e_sgs.len(), [0.0; 3]);
+        self.symplectic_cfg = Some(cfg);
+    }
+
+    /// Whether the optional vector symplectic reservoir is active.
+    #[inline]
+    pub fn has_symplectic_reservoir(&self) -> bool {
+        self.symplectic_cfg.is_some()
+    }
+
+    /// Select the resolved field representation (`Velocity` or `Vorticity`) when the symplectic
+    /// reservoir is enabled.
+    #[inline]
+    pub fn set_symplectic_field_mode(&mut self, mode: SymplecticFieldMode) {
+        if let Some(cfg) = self.symplectic_cfg.as_mut() {
+            cfg.field_mode = mode;
+        }
+    }
+
+    /// Instantaneous symplectic reservoir energy $\frac{1}{2} c_r \|r_\omega\|_2^2$.
+    #[inline]
+    pub fn reservoir_energy(&self) -> f64 {
+        if self.r_vorticity.is_empty() {
+            return 0.0;
+        }
+        let c_r = self
+            .symplectic_cfg
+            .map_or(1.0, |c| c.reservoir_stiffness.max(1e-6));
+        0.5 * c_r
+            * self
+                .r_vorticity
+                .iter()
+                .map(|r| {
+                    let (x, y, z) = (f64::from(r[0]), f64::from(r[1]), f64::from(r[2]));
+                    x * x + y * y + z * z
+                })
+                .sum::<f64>()
+    }
+
+    /// Apply one Track 3C (`#891`) Stochastic GENERIC Symplectic Reservoir step over an undirected
+    /// 3D brick graph when enabled (`symplectic_cfg.is_some()`).
+    pub fn step_symplectic_graph(
+        &mut self,
+        u_bricks: &mut [[f32; 3]],
+        edges: &[(u32, u32, [f32; 3], f32)],
+        dt: f32,
+    ) -> Option<SymplecticStepDiagnostics> {
+        let cfg = self.symplectic_cfg?;
+        let n = u_bricks.len();
+        if self.e_sgs.len() != n {
+            self.e_sgs.resize(n, 0.0);
+        }
+        if self.r_vorticity.len() != n {
+            self.r_vorticity.resize(n, [0.0; 3]);
+        }
+        let mut e64: Vec<f64> = self.e_sgs.iter().map(|&v| f64::from(v.max(0.0))).collect();
+        let diag = symplectic::step_symplectic_generic_graph_f32(
+            u_bricks,
+            &mut self.r_vorticity,
+            &mut e64,
+            edges,
+            &mut self.symplectic_step,
+            f64::from(dt),
+            &cfg,
+        );
+        for (dst, &val) in self.e_sgs.iter_mut().zip(&e64) {
+            *dst = val as f32;
+        }
+        Some(diag)
+    }
+
+    /// Apply one Track 3C (`#891`) Stochastic GENERIC Symplectic Reservoir step in `f64` on a
+    /// periodic 3D grid `(dims, h)`.
+    pub fn step_symplectic_grid(
+        &mut self,
+        u: &mut [[f64; 3]],
+        dims: [usize; 3],
+        h: f64,
+        dt: f64,
+    ) -> Option<SymplecticStepDiagnostics> {
+        let cfg = self.symplectic_cfg?;
+        let n = u.len();
+        if self.e_sgs.len() != n {
+            self.e_sgs.resize(n, 0.0);
+        }
+        if self.r_vorticity.len() != n {
+            self.r_vorticity.resize(n, [0.0; 3]);
+        }
+        let mut state = SymplecticReservoirState::new(
+            u.to_vec(),
+            self.r_vorticity
+                .iter()
+                .map(|r| [f64::from(r[0]), f64::from(r[1]), f64::from(r[2])])
+                .collect(),
+            self.e_sgs.iter().map(|&v| f64::from(v.max(0.0))).collect(),
+        );
+        state.step_idx = self.symplectic_step;
+        let _ = state.total_energy(&cfg);
+        let diag = symplectic::step_symplectic_generic(
+            &mut state,
+            dt,
+            &cfg,
+            SymplecticDomain::PeriodicGrid { dims, h },
+            false,
+        );
+        u.copy_from_slice(&state.u);
+        for (dst, src) in self.r_vorticity.iter_mut().zip(&state.r_vorticity) {
+            *dst = [src[0] as f32, src[1] as f32, src[2] as f32];
+        }
+        for (dst, &val) in self.e_sgs.iter_mut().zip(&state.e_sgs) {
+            *dst = val as f32;
+        }
+        self.symplectic_step = state.step_idx;
+        Some(diag)
+    }
+
+    /// Pure reversible 3D helical symplectic Strang–Cayley step in `f64`.
+    pub fn step_symplectic_reversible(
+        u: &mut [[f64; 3]],
+        r_vorticity: &mut [[f64; 3]],
+        dt: f64,
+        cfg: &SymplecticReservoirSgsConfig,
+        domain: SymplecticDomain<'_>,
+    ) {
+        symplectic::step_symplectic_reversible(u, r_vorticity, dt, cfg, domain);
+    }
+
+    /// Self-adjoint discrete 3D curl $C = C^\top$ on a periodic grid or brick graph.
+    pub fn discrete_curl_3d(field: &[[f64; 3]], domain: SymplecticDomain<'_>) -> Vec<[f64; 3]> {
+        match domain {
+            SymplecticDomain::PeriodicGrid { dims, h } => {
+                symplectic::discrete_curl_3d_grid(field, dims, h)
+            }
+            SymplecticDomain::Graph { edges } => symplectic::discrete_curl_3d_graph(field, edges),
+        }
+    }
+
+    /// Centered 2nd-order 3D divergence on a periodic grid.
+    pub fn discrete_divergence_3d_grid(field: &[[f64; 3]], dims: [usize; 3], h: f64) -> Vec<f64> {
+        symplectic::discrete_divergence_3d_grid(field, dims, h)
+    }
+
+    /// Build undirected periodic 3D grid edges in `kerf-geode` brick-graph format.
+    pub fn build_periodic_grid_edges(dims: [usize; 3], h: f32) -> Vec<(u32, u32, [f32; 3], f32)> {
+        symplectic::build_periodic_grid_edges(dims, h)
+    }
+
+    /// Deterministic zero-mean Parseval Gaussian FDT noise.
+    pub fn deterministic_parseval_noise(
+        n_nodes: usize,
+        seed: u64,
+        step_idx: u64,
+        zero_mean_parseval: bool,
+    ) -> Vec<[f64; 3]> {
+        symplectic::deterministic_parseval_noise(n_nodes, seed, step_idx, zero_mean_parseval)
     }
 }
 
@@ -49,10 +233,13 @@ impl SubgridClosureState for GeodeMetriplecticState {
         self.e_sgs.fill(0.0);
         self.clumping_beta.fill(0.0);
         self.mz_internal.fill(0.0);
+        self.r_vorticity.fill([0.0; 3]);
+        self.symplectic_step = 0;
     }
 
     fn total_subgrid_energy(&self) -> f32 {
-        self.e_sgs.iter().copied().sum()
+        let bath: f64 = self.e_sgs.iter().map(|&v| f64::from(v)).sum();
+        (bath + self.reservoir_energy()) as f32
     }
 
     fn optical_clumping_field(&self) -> Option<&[f32]> {
@@ -218,6 +405,7 @@ pub(crate) fn apply_metriplectic_from_raw(
 
     let mut state_ref = state.and_then(|s| s.as_any_mut().downcast_mut::<GeodeMetriplecticState>());
     let track_reservoir = state_ref.is_some();
+    let symplectic_cfg = state_ref.as_deref().and_then(|st| st.symplectic_cfg);
     if let Some(st) = state_ref.as_deref_mut() {
         if st.e_sgs.len() != n {
             st.e_sgs.resize(n, 0.0);
@@ -225,12 +413,18 @@ pub(crate) fn apply_metriplectic_from_raw(
         if st.clumping_beta.len() != n {
             st.clumping_beta.resize(n, 0.0);
         }
+        if symplectic_cfg.is_some() && st.r_vorticity.len() != n {
+            st.r_vorticity.resize(n, [0.0; 3]);
+        }
     }
     let e_old: Vec<f32> = match state_ref.as_deref() {
         Some(st) => st.e_sgs.iter().map(|&v| v.max(0.0)).collect(),
         None => vec![0.0; n],
     };
-    let e_sgs_before: f64 = e_old.iter().map(|&v| f64::from(v)).sum();
+    let r_e_before = state_ref
+        .as_deref()
+        .map_or(0.0, GeodeMetriplecticState::reservoir_energy);
+    let e_sgs_before: f64 = e_old.iter().map(|&v| f64::from(v)).sum::<f64>() + r_e_before;
 
     if n == 0 || edges.is_empty() || dt <= 0.0 {
         if let Some(st) = state_ref {
@@ -454,6 +648,22 @@ pub(crate) fn apply_metriplectic_from_raw(
         bs_ke_val = dk_actual;
     }
 
+    // Optional Step D — Track 3C (#891) Stochastic GENERIC Symplectic Reservoir SGS
+    let mut r_e_after = r_e_before;
+    if let (Some(cfg), Some(st)) = (symplectic_cfg, state_ref.as_deref_mut()) {
+        let diag = symplectic::step_symplectic_generic_graph_f32(
+            &mut u_new,
+            &mut st.r_vorticity,
+            &mut e_new,
+            edges,
+            &mut st.symplectic_step,
+            f64::from(dt),
+            &cfg,
+        );
+        r_e_after = diag.reservoir_e_after;
+        bs_ke_val += diag.backscatter_transfer.max(0.0);
+    }
+
     let mut mom = [0.0f64; 3];
     let mut ke_after = 0.0f64;
     for i in 0..n {
@@ -463,7 +673,7 @@ pub(crate) fn apply_metriplectic_from_raw(
             ke_after += 0.5 * f64::from(u_new[i][a]) * f64::from(u_new[i][a]);
         }
     }
-    let e_sgs_after: f64 = e_new.iter().sum();
+    let e_sgs_after: f64 = e_new.iter().sum::<f64>() + r_e_after;
     if let Some(st) = state_ref {
         for (dst, &val) in st.e_sgs.iter_mut().zip(&e_new) {
             *dst = val as f32;
@@ -506,360 +716,4 @@ pub(crate) fn apply_metriplectic_sgs_cpu(
         extract_sgs_edge_features(u_bricks, edges, &e_snapshot, k_wave, params.dt, voxel_size);
     let raw = eval_sgs_head_cpu(sgs, &prep.feats, edges.len());
     apply_metriplectic_from_raw(u_bricks, edges, &prep, &raw, params, state)
-}
-
-fn invert_dense_f64(a: &[f64], m: usize) -> Option<Vec<f64>> {
-    let w = 2 * m;
-    let mut aug = vec![0.0f64; m * w];
-    for r in 0..m {
-        aug[r * w..r * w + m].copy_from_slice(&a[r * m..(r + 1) * m]);
-        aug[r * w + m + r] = 1.0;
-    }
-    for col in 0..m {
-        let (piv_row, piv_abs) = (col..m)
-            .map(|r| (r, aug[r * w + col].abs()))
-            .max_by(|x, y| x.1.total_cmp(&y.1))?;
-        if !piv_abs.is_finite() || piv_abs < 1e-18 {
-            return None;
-        }
-        if piv_row != col {
-            for c in 0..w {
-                aug.swap(col * w + c, piv_row * w + c);
-            }
-        }
-        let inv_piv = 1.0 / aug[col * w + col];
-        for c in col..w {
-            aug[col * w + c] *= inv_piv;
-        }
-        for r in (0..m).filter(|&r| r != col) {
-            let f = aug[r * w + col];
-            for c in col..w {
-                aug[r * w + c] -= f * aug[col * w + c];
-            }
-        }
-    }
-    Some(
-        (0..m)
-            .flat_map(|r| aug[r * w + m..(r + 1) * w].iter().copied())
-            .collect(),
-    )
-}
-
-fn tril_gram(raw: &[f32], m: usize, floor: f64) -> Vec<f64> {
-    (0..m * m)
-        .map(|idx| {
-            let (r, c) = (idx / m, idx % m);
-            let s: f64 = (0..=r.min(c))
-                .map(|k| f64::from(raw[r * m + k]) * f64::from(raw[c * m + k]))
-                .sum();
-            s + if r == c { floor } else { 0.0 }
-        })
-        .collect()
-}
-
-#[inline]
-fn matmul_f64(a: &[f64], b: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
-    (0..m * n)
-        .map(|idx| {
-            (0..k)
-                .map(|j| a[(idx / n) * k + j] * b[j * n + (idx % n)])
-                .sum()
-        })
-        .collect()
-}
-
-struct MzOp {
-    n: usize,
-    d: usize,
-    dz: usize,
-    q_z: Vec<f64>,
-    j_minus_r_q: Vec<f64>,
-    r_p: Vec<f64>,
-    b_z: Vec<f64>,
-    b_z_nbr: Vec<f64>,
-    edges: Vec<(usize, usize, f64)>,
-    node_w2: Vec<f64>,
-}
-
-impl MzOp {
-    fn new(mz: &GeodeMzWeights, n: usize, raw_edges: &[(u32, u32)]) -> Self {
-        let (d, dz) = (mz.cfg.state_dim.max(1), mz.cfg.internal_dim.max(1));
-        let q_z = tril_gram(&mz.l_q_raw, dz, f64::from(mz.cfg.spd_floor).max(1e-12));
-        let r_z = tril_gram(
-            &mz.l_rz_raw,
-            dz,
-            f64::from(mz.cfg.dissipative_floor).max(0.0),
-        );
-        let r_p = tril_gram(&mz.l_rp_raw, d, 0.0);
-        let j_minus_r: Vec<f64> = (0..dz * dz)
-            .map(|i| f64::from(mz.a_j[i]) - f64::from(mz.a_j[(i % dz) * dz + (i / dz)]) - r_z[i])
-            .collect();
-        let j_minus_r_q = matmul_f64(&j_minus_r, &q_z, dz, dz, dz);
-        let (mut deg, mut deg_w, mut node_w2) = (vec![0.0f64; n], vec![0.0; n], vec![0.0; n]);
-        let filtered: Vec<(usize, usize)> = if mz.cfg.two_hop {
-            raw_edges
-                .iter()
-                .filter_map(|&(su, sv)| {
-                    let (u, v) = (su as usize, sv as usize);
-                    (u < n && v < n && u != v).then(|| {
-                        deg[u] += 1.0;
-                        deg[v] += 1.0;
-                        (u, v)
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let edges = filtered
-            .into_iter()
-            .map(|(u, v)| {
-                let w_e = 1.0 / (deg[u] * deg[v]).max(1.0).sqrt();
-                for end in [u, v] {
-                    deg_w[end] += w_e;
-                    node_w2[end] += w_e * w_e;
-                }
-                (u, v, w_e)
-            })
-            .collect();
-        for (nw, dw) in node_w2.iter_mut().zip(&deg_w) {
-            *nw += dw * dw;
-        }
-        Self {
-            n,
-            d,
-            dz,
-            q_z,
-            j_minus_r_q,
-            r_p,
-            b_z: mz.b_z.iter().map(|&v| f64::from(v)).collect(),
-            b_z_nbr: mz.b_z_nbr.iter().map(|&v| f64::from(v)).collect(),
-            edges,
-            node_w2,
-        }
-    }
-
-    fn apply_b(&self, v: &[f64], out: &mut [f64], transpose: bool) {
-        let (d, dz) = (self.d, self.dz);
-        let (in_dim, out_dim) = if transpose { (dz, d) } else { (d, dz) };
-        for i in 0..self.n {
-            let xi = &v[i * in_dim..(i + 1) * in_dim];
-            let oi = &mut out[i * out_dim..(i + 1) * out_dim];
-            for r in 0..out_dim {
-                oi[r] = (0..in_dim)
-                    .map(|c| {
-                        let b = if transpose {
-                            self.b_z[c * d + r]
-                        } else {
-                            self.b_z[r * d + c]
-                        };
-                        b * xi[c]
-                    })
-                    .sum();
-            }
-        }
-        for &(u, w, we) in &self.edges {
-            for r in 0..out_dim {
-                let acc: f64 = (0..in_dim)
-                    .map(|c| {
-                        let b = if transpose {
-                            self.b_z_nbr[c * d + r]
-                        } else {
-                            self.b_z_nbr[r * d + c]
-                        };
-                        b * (v[u * in_dim + c] - v[w * in_dim + c])
-                    })
-                    .sum();
-                out[u * out_dim + r] += we * acc;
-                out[w * out_dim + r] -= we * acc;
-            }
-        }
-    }
-
-    fn quad_z(&self, z: &[f64]) -> f64 {
-        let dz = self.dz;
-        (0..self.n)
-            .map(|i| {
-                let zi = &z[i * dz..(i + 1) * dz];
-                (0..dz)
-                    .map(|r| {
-                        0.5 * zi[r] * (0..dz).map(|c| self.q_z[r * dz + c] * zi[c]).sum::<f64>()
-                    })
-                    .sum::<f64>()
-            })
-            .sum()
-    }
-
-    fn energy(&self, p: &[f64], z: &[f64]) -> f64 {
-        0.5 * p.iter().map(|v| v * v).sum::<f64>() + self.quad_z(z)
-    }
-
-    fn step_midpoint_once(
-        &self,
-        p0: &[f64],
-        z0: &[f64],
-        h: f64,
-    ) -> Option<(Vec<f64>, Vec<f64>, bool)> {
-        let (n, d, dz) = (self.n, self.d, self.dz);
-        let a_z: Vec<f64> = (0..dz * dz)
-            .map(|idx| {
-                (if idx / dz == idx % dz { 1.0 } else { 0.0 }) - 0.5 * h * self.j_minus_r_q[idx]
-            })
-            .collect();
-        let a_z_inv = invert_dense_f64(&a_z, dz)?;
-        let qz_azinv = matmul_f64(&self.q_z, &a_z_inv, dz, dz, dz);
-        let schur = |b: &[f64]| -> Vec<f64> {
-            let qb = matmul_f64(&qz_azinv, b, dz, dz, d);
-            let bt: Vec<f64> = (0..d * dz)
-                .map(|idx| b[(idx % dz) * d + (idx / dz)])
-                .collect();
-            matmul_f64(&bt, &qb, d, dz, d)
-                .into_iter()
-                .map(|v| 0.5 * h * v)
-                .collect()
-        };
-        let (s_loc, s_nbr) = (schur(&self.b_z), schur(&self.b_z_nbr));
-        let mut j_loc_inv = Vec::with_capacity(n * d * d);
-        for i in 0..n {
-            let w2 = self.node_w2[i];
-            let j_blk: Vec<f64> = (0..d * d)
-                .map(|idx| {
-                    let s = self.r_p[idx] + s_loc[idx] + w2 * s_nbr[idx];
-                    (if idx / d == idx % d { 2.0 } else { 0.0 }) + h * s
-                })
-                .collect();
-            j_loc_inv.extend_from_slice(&invert_dense_f64(&j_blk, d)?);
-        }
-
-        let (mut b_buf, mut qz_buf, mut bt_buf) =
-            (vec![0.0; n * dz], vec![0.0; n * dz], vec![0.0; n * d]);
-        let mut eval_res = |pm: &[f64], zm: &mut [f64], res: &mut [f64]| -> f64 {
-            self.apply_b(pm, &mut b_buf, false);
-            for i in 0..n {
-                for r in 0..dz {
-                    zm[i * dz + r] = (0..dz)
-                        .map(|c| {
-                            a_z_inv[r * dz + c] * (z0[i * dz + c] + 0.5 * h * b_buf[i * dz + c])
-                        })
-                        .sum();
-                }
-                for r in 0..dz {
-                    qz_buf[i * dz + r] =
-                        (0..dz).map(|c| self.q_z[r * dz + c] * zm[i * dz + c]).sum();
-                }
-            }
-            self.apply_b(&qz_buf, &mut bt_buf, true);
-            let mut max_r = 0.0f64;
-            for i in 0..n {
-                for a in 0..d {
-                    let rp_v: f64 = (0..d).map(|c| self.r_p[a * d + c] * pm[i * d + c]).sum();
-                    let idx = i * d + a;
-                    res[idx] = 2.0 * (pm[idx] - p0[idx]) + h * (bt_buf[idx] + rp_v);
-                    max_r = max_r.max(res[idx].abs());
-                }
-            }
-            max_r
-        };
-
-        let (mut p_mid, mut z_mid, mut res) = (p0.to_vec(), vec![0.0; n * dz], vec![0.0; n * d]);
-        let (mut dp, mut cand_p, mut cand_z, mut cand_r) = (
-            vec![0.0; n * d],
-            vec![0.0; n * d],
-            vec![0.0; n * dz],
-            vec![0.0; n * d],
-        );
-        let tol_s = 1e-11 * p0.iter().chain(z0).fold(1.0f64, |m, &v| m.max(v.abs()));
-        let mut res_max = eval_res(&p_mid, &mut z_mid, &mut res);
-        let mut converged = res_max.is_finite() && res_max <= tol_s;
-
-        for _ in 0..16 {
-            if converged {
-                break;
-            }
-            for i in 0..n {
-                let ji = &j_loc_inv[i * d * d..(i + 1) * d * d];
-                for a in 0..d {
-                    dp[i * d + a] = -(0..d).map(|c| ji[a * d + c] * res[i * d + c]).sum::<f64>();
-                }
-            }
-            let (mut best_norm, mut best_p, mut best_z, mut best_r) =
-                (f64::INFINITY, p_mid.clone(), z_mid.clone(), res.clone());
-            for alpha in [1.0, 0.5, 0.25, 0.125] {
-                for k in 0..(n * d) {
-                    cand_p[k] = p_mid[k] + alpha * dp[k];
-                }
-                let cn = eval_res(&cand_p, &mut cand_z, &mut cand_r);
-                if cn.is_finite() && cn < best_norm {
-                    best_norm = cn;
-                    best_p.copy_from_slice(&cand_p);
-                    best_z.copy_from_slice(&cand_z);
-                    best_r.copy_from_slice(&cand_r);
-                    if best_norm < res_max {
-                        break;
-                    }
-                }
-            }
-            (p_mid, z_mid, res, res_max) = (best_p, best_z, best_r, best_norm);
-            converged = res_max.is_finite() && res_max <= tol_s;
-        }
-        let p1 = p_mid.iter().zip(p0).map(|(&m, &o)| 2.0 * m - o).collect();
-        let z1 = z_mid.iter().zip(z0).map(|(&m, &o)| 2.0 * m - o).collect();
-        Some((p1, z1, converged))
-    }
-
-    fn step_adaptive(&self, p0: &[f64], z0: &[f64], h: f64, depth: usize) -> (Vec<f64>, Vec<f64>) {
-        let e0 = self.energy(p0, z0);
-        if let Some((p1, z1, conv)) = self.step_midpoint_once(p0, z0, h) {
-            let e1 = self.energy(&p1, &z1);
-            let ok = conv
-                && e1.is_finite()
-                && p1.iter().chain(&z1).all(|v| v.is_finite())
-                && (e1 - e0) <= 1e-11 * e0.abs().max(1.0);
-            if ok {
-                return (p1, z1);
-            }
-        }
-        if depth >= 8 {
-            return (p0.to_vec(), z0.to_vec());
-        }
-        let (pm, zm) = self.step_adaptive(p0, z0, 0.5 * h, depth + 1);
-        self.step_adaptive(&pm, &zm, 0.5 * h, depth + 1)
-    }
-}
-
-/// Apply one structurally passive Damped Block-Newton Implicit-Midpoint Mori–Zwanzig GENERIC step
-/// over arbitrary graph adjacency `edges` (matching `geode/closure/mori_zwanzig.py`).
-pub(crate) fn apply_mori_zwanzig_cpu(
-    mz: &GeodeMzWeights,
-    _q_c: &[f64],
-    p_c: &mut [f64],
-    z_c: &mut [f64],
-    edges: &[(u32, u32)],
-    dt: f64,
-) -> MoriZwanzigClosureReport {
-    let (d, dz) = (mz.cfg.state_dim.max(1), mz.cfg.internal_dim.max(1));
-    if p_c.is_empty()
-        || !p_c.len().is_multiple_of(d)
-        || z_c.len() != (p_c.len() / d) * dz
-        || !(dt.is_finite() && dt > 0.0)
-    {
-        return MoriZwanzigClosureReport {
-            passive: true,
-            ..MoriZwanzigClosureReport::default()
-        };
-    }
-    let op = MzOp::new(mz, p_c.len() / d, edges);
-    let (h_z_before, e_before) = (op.quad_z(z_c), op.energy(p_c, z_c));
-    let (p_next, z_next) = op.step_adaptive(p_c, z_c, dt, 0);
-    let (h_z_after, e_after) = (op.quad_z(&z_next), op.energy(&p_next, &z_next));
-    p_c.copy_from_slice(&p_next);
-    z_c.copy_from_slice(&z_next);
-    MoriZwanzigClosureReport {
-        energy_before: e_before,
-        energy_after: e_after,
-        internal_energy_before: h_z_before,
-        internal_energy_after: h_z_after,
-        dissipated_energy: (e_before - e_after).max(0.0),
-        passive: e_after <= e_before + 1e-11 * e_before.abs().max(1.0),
-    }
 }

@@ -133,6 +133,8 @@ pub enum StreamKind {
     Reference,
     /// What a training file holds beside a frame and a live frame never carries.
     Supervision,
+    /// Non-optical physical sensor streams (IR, tactile, LiDAR, F/T, acoustics, PDE priors).
+    PhysicalSensor,
     /// What a model hands back.
     Output,
 }
@@ -153,7 +155,7 @@ pub struct TensorSpec {
 
 mod catalog;
 
-pub use catalog::{tensor_spec, well_formed_name, CATALOG};
+pub use catalog::{tensor_spec, well_formed_name, CATALOG, PHYSICS_CATALOG};
 
 /// What kind of jump a frame is from the one before, which says what a model keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -227,6 +229,9 @@ pub enum Mode {
     /// Compose a 4D scene of several references.
     #[serde(rename = "compose_4d")]
     Compose4d,
+    /// Invert physical sensor observations onto ZeroModel PDE states, hidden sources, or materials.
+    #[serde(rename = "real2sim")]
+    Real2Sim,
     /// A mode a later protocol names, which this Kerf never asks for.
     #[serde(other)]
     Unknown,

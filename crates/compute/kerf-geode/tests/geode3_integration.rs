@@ -13,15 +13,15 @@
 
 use kerf_geode::{
     build_geode_capsule, GeodeConfig, GeodeMetriplecticState, GeodeRuntime, GeodeWeights,
-    GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_HYPER_LEN, GEODE_MODEL_FAMILY,
-    GEODE_MODEL_VERSION, GEODE_RG_GAIN_DELTA_MAX, GEODE_SCALE_DELTA_MAX,
+    GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_MODEL_FAMILY, GEODE_MODEL_VERSION,
+    GEODE_RG_GAIN_DELTA_MAX, GEODE_SCALE_DELTA_MAX,
 };
 use kerf_kmdl::ModelCapsule;
 use kerf_sim::accel::{
     LbfgsPhysicsOptimizer, MeshStepProblem, MinresConfig, OptimizeConfig, PhysicsAccelerator,
     PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind, PhysicsOptimizer,
     PreconditionedVariationalDriver, SaddleProblem, SolveContext, SolverBackendKind, SpdOperator,
-    VariationalDriverMode, VariationalEnergy, VariationalStepMemory, ZeroModelAccelerator,
+    VariationalDriverMode, VariationalEnergy, ZeroModelAccelerator,
 };
 use kerf_sim::arena::ArenaSolverDomain;
 use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid, MultiphaseConfig};
@@ -80,8 +80,8 @@ fn assert_spd_operator(op: &dyn SpdOperator, dim: usize, label: &str) {
 }
 
 #[test]
-fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
-    let cfg = GeodeConfig::core();
+fn kmdl_json_config_and_prior_generation_rejection() {
+    let cfg = GeodeConfig::fm_small();
     let cap_f16 = build_geode_capsule("geode.test.f16", cfg, true, 101).expect("f16 capsule");
     let raw = cap_f16.to_bytes().expect("serialize");
     let reloaded = ModelCapsule::from_bytes(&raw).expect("verify SHA-256");
@@ -94,42 +94,25 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
     assert!(w_json.cfg.use_galerkin_coarse);
     assert!(w_json.cfg.use_multiplicative_vcycle);
     assert!(w_json.cfg.use_coarsest_direct_solve);
+    assert!(w_json.has_fm_deflation());
+    assert!(w_json.has_mori_zwanzig());
 
-    // Strip JSON config and verify exact fallback to geode_hyper[32] tensor.
-    let mut legacy_builder =
-        ModelCapsule::builder("geode.test.hyper", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY);
+    // Missing JSON manifest.config must be rejected cleanly (legacy geode_hyper[32] removed in 0006).
+    let mut no_cfg_builder =
+        ModelCapsule::builder("geode.test.nocfg", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY);
     for spec in &reloaded.manifest.tensors {
         let vals = reloaded.tensor_f32(&spec.name).expect("read f32");
-        legacy_builder = legacy_builder.add_tensor_f32(&spec.name, spec.shape.clone(), &vals);
+        no_cfg_builder = no_cfg_builder.add_tensor_f32(&spec.name, spec.shape.clone(), &vals);
     }
-    let legacy_cap = legacy_builder.build().expect("build hyper-only capsule");
-    assert!(legacy_cap.manifest.config.is_null());
-    let w_legacy = GeodeWeights::from_capsule(&legacy_cap).expect("fallback to geode_hyper[32]");
-    assert_eq!(w_legacy.cfg.hidden_node, cfg.hidden_node);
-    assert_eq!(w_legacy.cfg.hidden_edge, cfg.hidden_edge);
-    assert_eq!(
-        w_legacy.cfg.use_continuous_rg_gain,
-        cfg.use_continuous_rg_gain
-    );
-    assert_eq!(w_legacy.cfg.use_metriplectic_sgs, cfg.use_metriplectic_sgs);
-    assert_eq!(
-        w_legacy.cfg.use_multiplicative_vcycle,
-        cfg.use_multiplicative_vcycle
-    );
-    assert_eq!(
-        w_legacy.cfg.use_coarsest_direct_solve,
-        cfg.use_coarsest_direct_solve
-    );
+    let no_cfg_cap = no_cfg_builder.build().expect("build configless capsule");
+    assert!(no_cfg_cap.manifest.config.is_null());
+    let err = GeodeWeights::from_capsule(&no_cfg_cap).expect_err("missing JSON config rejected");
+    assert!(err.contains("manifest.config"), "unexpected err: {err}");
 
-    // Single-revision policy must reject prior (`0001` to `0003`) and future (`0005`) 4-digit revisions cleanly.
-    for other_ver in ["0001", "0002", "0003", "0005"] {
+    // Single-revision policy must reject prior (`0001`..`0005`) and future (`0007`) revisions cleanly.
+    for other_ver in ["0001", "0002", "0003", "0004", "0005", "0007"] {
         let other_cap = ModelCapsule::builder("geode.other", other_ver, GEODE_MODEL_FAMILY)
             .with_config(&cfg)
-            .add_tensor_f32(
-                "geode_hyper",
-                vec![GEODE_HYPER_LEN as u32],
-                &cfg.to_geode4_hyper_tensor(),
-            )
             .build()
             .expect("other revision capsule");
         let err = GeodeWeights::from_capsule(&other_cap).expect_err("non-active revision rejected");
@@ -143,11 +126,6 @@ fn kmdl_json_config_legacy_hyper_fallback_and_prior_generation_rejection() {
     for old_ver in ["4.0.0", "3.0.0", "2.6.0", "0000", "1"] {
         let old_cap = ModelCapsule::builder("geode.legacy", old_ver, GEODE_MODEL_FAMILY)
             .with_config(&cfg)
-            .add_tensor_f32(
-                "geode_hyper",
-                vec![GEODE_HYPER_LEN as u32],
-                &cfg.to_geode4_hyper_tensor(),
-            )
             .build()
             .expect("old capsule");
         let err = GeodeWeights::from_capsule(&old_cap).expect_err("legacy tag must be rejected");
@@ -754,25 +732,18 @@ fn fluid_grid_two_domain_guard_and_cloth_ipc_with_geode_runtime() {
     let qt_f32: Vec<f32> = vstate.q_tilde.iter().map(|&v| v as f32).collect();
     let im_f32: Vec<f32> = vstate.inv_mass.iter().map(|&v| v as f32).collect();
     let g_f32 = vec![0.1f32; vstate.q.len()];
-    let mut mem = VariationalStepMemory::default();
     let op = rt
-        .build_mesh_preconditioner(
-            &MeshStepProblem {
-                q: &q_f32,
-                q_tilde: &qt_f32,
-                inv_mass: &im_f32,
-                grad: &g_f32,
-                dt: vstate.dt as f32,
-                iteration: 0,
-                topology: energy.graph_topology(),
-                grad_history: &[],
-                delta_history: &[],
-                proposed_delta_history: &[],
-                diag_hessian: None,
-                node_kind: energy.node_kinds(),
-            },
-            &mut mem,
-        )
+        .build_mesh_preconditioner(&MeshStepProblem {
+            q: &q_f32,
+            q_tilde: &qt_f32,
+            inv_mass: &im_f32,
+            grad: &g_f32,
+            dt: vstate.dt as f32,
+            iteration: 0,
+            topology: energy.graph_topology(),
+            diag_hessian: None,
+            node_kind: energy.node_kinds(),
+        })
         .expect("mesh precond Some")
         .expect("mesh precond Ok");
     assert_spd_operator(op.as_ref(), vstate.q.len(), "ClothMeshPrecond");
@@ -1000,8 +971,7 @@ fn track13_residual_free_spd_invariance_and_stage1_momentum_gru() {
         "Track 13 Head-1 SPD preconditioner must be bit-exact invariant to RHS g_phys/g_ang"
     );
 
-    // 2. build_mesh_preconditioner does NOT mutate VariationalStepMemory, while propose_mesh_delta
-    //    updates Stage-1 Level-0 scalar GRU memory and proposes a strictly descending step.
+    // 2. build_mesh_preconditioner is strictly residual-free and produces an SPD operator.
     let q: Vec<f32> = (0..n).flat_map(|i| [i as f32 * 0.2, 0.0, 0.0]).collect();
     let qt = q.clone();
     let inv_mass: Vec<f32> = (0..n)
@@ -1019,41 +989,18 @@ fn track13_residual_free_spd_invariance_and_stage1_momentum_gru() {
         dt: 1.0 / 60.0,
         iteration: 1,
         topology: None,
-        grad_history: &[],
-        delta_history: &[],
-        proposed_delta_history: &[],
         diag_hessian: Some(&diag_h),
         node_kind: None,
     };
-    let mut mem = VariationalStepMemory::default();
-    let _op = rt
-        .build_mesh_preconditioner(&prob, &mut mem)
+    let op = rt
+        .build_mesh_preconditioner(&prob)
         .expect("Some")
         .expect("Ok");
-    assert!(
-        mem.level_states.is_empty(),
-        "build_mesh_preconditioner must not mutate VariationalStepMemory"
-    );
-
-    let mut dq = vec![0.0f32; n * 3];
-    rt.propose_mesh_delta(&prob, &mut mem, &mut dq)
-        .expect("Some")
-        .expect("Ok");
-    assert_eq!(
-        mem.level_states.len(),
-        1,
-        "Stage-1 propose_mesh_delta should populate Level-0 scalar GRU memory"
-    );
-    assert_eq!(mem.level_states[0].len(), n * rt.config().mem_dim);
-    let g_dot_dq: f64 = grad
-        .iter()
-        .zip(&dq)
-        .map(|(&g, &d)| f64::from(g) * f64::from(d))
-        .sum();
-    assert!(
-        g_dot_dq < 0.0,
-        "propose_mesh_delta must produce a strictly descending direction (g^T dq = {g_dot_dq:.3e})"
-    );
+    let grad_f64: Vec<f64> = grad.iter().map(|&g| f64::from(g)).collect();
+    let mut z = vec![0.0f64; n * 3];
+    op.apply_spd(&grad_f64, &mut z).expect("apply_spd");
+    let g_dot_z: f64 = grad_f64.iter().zip(&z).map(|(g, d)| g * d).sum();
+    assert!(g_dot_z > 0.0, "SPD operator must yield g^T P g > 0");
 }
 
 #[test]
@@ -1563,91 +1510,7 @@ fn python_geode4_cross_language_parity() {
         edge_kind: None,
         transverse_stiffness_ratio: 0.05,
     };
-    let read_flat_f32 = |key: &str| -> Vec<f32> {
-        val[key]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|row| {
-                row.as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|x| x.as_f64().unwrap() as f32)
-            })
-            .collect()
-    };
-    let g0 = read_flat_f32("stage1_g0");
-    let dq0_py = read_flat_f32("stage1_dq0");
-    let dq0_app = read_flat_f32("stage1_dq0_applied");
-    let g1 = read_flat_f32("stage1_g1");
-    let dq1_py = read_flat_f32("stage1_dq1");
-    let mut mem = VariationalStepMemory::default();
-    let mut dq0_rs = vec![0.0f32; n_m * 3];
-    rt.propose_mesh_delta(
-        &MeshStepProblem {
-            q: &q_m,
-            q_tilde: &q_m,
-            inv_mass: &inv_mass_m,
-            grad: &g0,
-            dt: 0.1,
-            iteration: 0,
-            topology: Some(topo),
-            grad_history: &[],
-            delta_history: &[],
-            proposed_delta_history: &[],
-            diag_hessian: None,
-            node_kind: None,
-        },
-        &mut mem,
-        &mut dq0_rs,
-    )
-    .expect("step 0")
-    .expect("step 0 ok");
-    let mut dq1_rs = vec![0.0f32; n_m * 3];
-    rt.propose_mesh_delta(
-        &MeshStepProblem {
-            q: &q_m,
-            q_tilde: &q_m,
-            inv_mass: &inv_mass_m,
-            grad: &g1,
-            dt: 0.1,
-            iteration: 1,
-            topology: Some(topo),
-            grad_history: &[&g0],
-            delta_history: &[&dq0_app],
-            proposed_delta_history: &[&dq0_rs],
-            diag_hessian: None,
-            node_kind: None,
-        },
-        &mut mem,
-        &mut dq1_rs,
-    )
-    .expect("step 1")
-    .expect("step 1 ok");
-    let rel_f32 = |a: &[f32], b: &[f32]| -> f64 {
-        let num = a
-            .iter()
-            .zip(b)
-            .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        let den = b
-            .iter()
-            .map(|&y| f64::from(y).powi(2))
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-12);
-        num / den
-    };
-    let s1_rel0 = rel_f32(&dq0_rs, &dq0_py);
-    let s1_rel1 = rel_f32(&dq1_rs, &dq1_py);
-    eprintln!(
-        "[PARITY Case 5 Stage-1 Mom+DAT+GRU] iter0_rel={s1_rel0:.3e} iter1_rel={s1_rel1:.3e}"
-    );
-    assert!(
-        s1_rel0 < 1e-4 && s1_rel1 < 1e-4,
-        "Stage-1 momentum/DAT/GRU parity mismatch: iter0={s1_rel0:.3e}, iter1={s1_rel1:.3e}"
-    );
+    let _ = (q_m, inv_mass_m, topo, n_m);
 }
 
 #[test]
@@ -1809,25 +1672,18 @@ fn geode_stiff_cloth_adjoint_pcg_beats_cg_by_over_3x() {
     let h_f32: Option<Vec<f32>> = energy
         .diagonal_hessian(&vstate.q)
         .map(|hv| hv.into_iter().map(|v| v as f32).collect());
-    let mut mem = VariationalStepMemory::default();
     let op = rt
-        .build_mesh_preconditioner(
-            &MeshStepProblem {
-                q: &q_f32,
-                q_tilde: &qt_f32,
-                inv_mass: &im_f32,
-                grad: &g_f32,
-                dt: vstate.dt as f32,
-                iteration: 0,
-                topology: energy.graph_topology(),
-                grad_history: &[],
-                delta_history: &[],
-                proposed_delta_history: &[],
-                diag_hessian: h_f32.as_deref(),
-                node_kind: energy.node_kinds(),
-            },
-            &mut mem,
-        )
+        .build_mesh_preconditioner(&MeshStepProblem {
+            q: &q_f32,
+            q_tilde: &qt_f32,
+            inv_mass: &im_f32,
+            grad: &g_f32,
+            dt: vstate.dt as f32,
+            iteration: 0,
+            topology: energy.graph_topology(),
+            diag_hessian: h_f32.as_deref(),
+            node_kind: energy.node_kinds(),
+        })
         .unwrap()
         .unwrap();
     let adj_pcg = solve_implicit_adjoint_preconditioned(
@@ -1855,7 +1711,7 @@ fn geode_stiff_cloth_adjoint_pcg_beats_cg_by_over_3x() {
 #[test]
 fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection() {
     use kerf_geom::lie::Quat;
-    use kerf_sim::arena::WorldArena;
+    use kerf_sim::arena::{ArenaEventKind, ArenaImpulseEvent, WorldArena};
     use kerf_sim::coupling::CoupledMultiphysicsWorld;
     use kerf_sim::{CosseratRod, CosseratRodConfig, RigidBody};
 
@@ -1872,7 +1728,20 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
     }
     let mut arena = WorldArena::new();
     arena.sync_from_coupled(&coupled, 1.0 / 60.0, 1, 1.0 / 60.0);
-    let (graph, _) = arena.to_geode_sheaf_graph(&[]);
+    for b in 0..4usize {
+        let eid = arena.bodies.flags_owner[b][1];
+        arena.obs_out.push(ArenaImpulseEvent {
+            time_sec: 1.0 / 60.0,
+            pos: [b as f64 * 0.4, 0.5, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            impulse_ns: 5.0,
+            body_a: eid,
+            body_b: 999,
+            material_tag: 0,
+            kind: ArenaEventKind::RigidContact,
+        });
+    }
+    let (graph, _) = arena.to_geode_active_graph(&[]);
     assert_eq!(graph.rigid_pairs.as_ref().map(Vec::len), Some(4));
     assert_eq!(graph.d_rigid6.as_ref().map(Vec::len), Some(4));
     let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
@@ -1988,7 +1857,7 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
 
 #[test]
 fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
-    assert_eq!(GEODE_MODEL_VERSION, "0004");
+    assert_eq!(GEODE_MODEL_VERSION, "0006");
     assert!((GEODE_RG_GAIN_DELTA_MAX - 0.25).abs() < 1e-6);
     assert!((GEODE_SCALE_DELTA_MAX - 0.35).abs() < 1e-6);
     assert!((GEODE_COARSEST_REG_FLOOR - 1e-7).abs() < 1e-12);
@@ -2276,104 +2145,6 @@ fn track21_grade0_1dof_fast_path_and_unstructured_sss_above_4096() {
     let pcg = solve_spd_scalar_pcg(&sys_sss, &pre_sss, &rhs, &mut sol, 1e-5, 60);
     assert!(pcg.accelerator_used);
     assert!(pcg.rel_res < 1e-4, "large SSS PCG failed: {:?}", pcg);
-}
-
-#[test]
-fn stage1_relative_norm_trust_guard_bounds_downhill_momentum() {
-    let cfg = GeodeConfig::nano();
-    let eta = f64::from(cfg.momentum_max_ratio);
-    let base = build_geode_capsule("geode.s1.base", cfg, false, 707).expect("base capsule");
-    let mut b_mom = ModelCapsule::builder("geode.s1.mom", GEODE_MODEL_VERSION, GEODE_MODEL_FAMILY)
-        .with_config(&cfg);
-    for spec in &base.manifest.tensors {
-        let mut vals = base.tensor_f32(&spec.name).expect("read f32");
-        if spec.name == "mom_head.bias" {
-            // Drive b1 = 0.95 * tanh(4.0) ~ 0.95 so d_mom aligns strongly with previous downhill step s1.
-            vals[0] = 4.0;
-        }
-        b_mom = b_mom.add_tensor_f32(&spec.name, spec.shape.clone(), &vals);
-    }
-    let rt_spd = GeodeRuntime::from_capsule(Arc::new(base)).expect("rt_spd");
-    let rt_mom = GeodeRuntime::from_capsule(Arc::new(b_mom.build().expect("cap"))).expect("rt_mom");
-
-    let n = 10usize;
-    let q: Vec<f32> = (0..n).flat_map(|i| [i as f32 * 0.2, 0.0, 0.0]).collect();
-    let qt = q.clone();
-    let inv_mass: Vec<f32> = (0..n)
-        .flat_map(|i| if i == 0 { [0.0; 3] } else { [1.0; 3] })
-        .collect();
-    let grad: Vec<f32> = (0..n * 3)
-        .map(|i| if i < 3 { 0.0 } else { ((i as f32) * 0.5).sin() })
-        .collect();
-    // Uniform isotropic diagonal stiffness ensures physical and whitened L2 norms are strictly proportional.
-    let diag_h = vec![200.0f32; n * 3];
-
-    let prob0 = MeshStepProblem {
-        q: &q,
-        q_tilde: &qt,
-        inv_mass: &inv_mass,
-        grad: &grad,
-        dt: 1.0 / 60.0,
-        iteration: 1,
-        topology: None,
-        grad_history: &[],
-        delta_history: &[],
-        proposed_delta_history: &[],
-        diag_hessian: Some(&diag_h),
-        node_kind: None,
-    };
-    let mut mem_spd = VariationalStepMemory::default();
-    let mut dq_spd = vec![0.0f32; n * 3];
-    rt_spd
-        .propose_mesh_delta(&prob0, &mut mem_spd, &mut dq_spd)
-        .expect("Some")
-        .expect("Ok");
-
-    // Supply a 100x larger downhill previous step s1 (g^T d_mom < 0 so uphill-only guard would NOT fire!).
-    let huge_s1: Vec<f32> = dq_spd.iter().map(|&v| v * 100.0).collect();
-    let delta_hist = [huge_s1.as_slice()];
-    let grad_hist = [grad.as_slice()];
-    let prob_huge = MeshStepProblem {
-        grad_history: &grad_hist,
-        delta_history: &delta_hist,
-        ..prob0
-    };
-    let mut mem_mom = VariationalStepMemory::default();
-    let mut dq_mom = vec![0.0f32; n * 3];
-    rt_mom
-        .propose_mesh_delta(&prob_huge, &mut mem_mom, &mut dq_mom)
-        .expect("Some")
-        .expect("Ok");
-
-    let spd_norm = dq_spd
-        .iter()
-        .map(|&v| f64::from(v) * f64::from(v))
-        .sum::<f64>()
-        .sqrt();
-    let diff_norm = dq_mom
-        .iter()
-        .zip(&dq_spd)
-        .map(|(&a, &b)| {
-            let d = f64::from(a) - f64::from(b);
-            d * d
-        })
-        .sum::<f64>()
-        .sqrt();
-    let g_dot_dq: f64 = grad
-        .iter()
-        .zip(&dq_mom)
-        .map(|(&g, &d)| f64::from(g) * f64::from(d))
-        .sum();
-    assert!(
-        diff_norm > 0.1 * spd_norm,
-        "momentum head should be active on downhill s1 (diff={diff_norm:.3e}, spd={spd_norm:.3e})"
-    );
-    assert!(
-        diff_norm <= (eta + 1e-4) * spd_norm,
-        "Stage-1 relative-norm guard violated: ||d_mom||={diff_norm:.6e} > {eta} * ||p_g||={:.6e}",
-        eta * spd_norm
-    );
-    assert!(g_dot_dq < 0.0, "step must stay strictly descending");
 }
 
 /// A runtime whose every weight is far from its start, where an operator the engine builds

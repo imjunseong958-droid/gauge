@@ -278,37 +278,6 @@ impl GeodeLinearOperator {
         })
     }
 
-    pub(crate) fn apply_whitened_level0(&self, v: &[[f32; 6]]) -> Vec<[f32; 6]> {
-        if self.caches.is_empty() {
-            return Vec::new();
-        }
-        let n0 = self.caches[0].level.num_nodes;
-        self.with_scratch(|sc| {
-            self.apply_whitened_level0_into(v, sc);
-            sc.z0[..n0].to_vec()
-        })
-    }
-
-    fn apply_whitened_level0_into(&self, v: &[[f32; 6]], sc: &mut VcycleScratch) {
-        let c0 = &self.caches[0];
-        let (n0, d0) = (c0.level.num_nodes, c0.level.dof_dim);
-        if sc.z0.len() < n0 {
-            sc.z0.resize(n0, [0.0; 6]);
-        }
-        apply_block_diag_into(&c0.s0_fused, d0, &v[..n0], &mut sc.levels[0].in_buf[..n0]);
-        if self.weights.cfg.use_multiplicative_vcycle {
-            self.apply_vcycle_level_into(0, sc);
-        } else {
-            self.apply_additive_level_into(0, sc);
-        }
-        apply_block_diag_into(
-            &c0.s0_fused,
-            d0,
-            &sc.levels[0].out_buf[..n0],
-            &mut sc.z0[..n0],
-        );
-    }
-
     fn apply_coarsest_chol_into(&self, lvl_idx: usize, sc: &mut VcycleScratch) {
         let cache = &self.caches[lvl_idx];
         let lvl = &cache.level;
@@ -607,12 +576,6 @@ impl GeodeLinearOperator {
         }
     }
 
-    pub(crate) fn whiten_3(&self, r_ext: &[[f32; 3]]) -> Vec<[f32; 6]> {
-        let mut out = vec![[0.0f32; 6]; self.caches[0].level.num_nodes];
-        self.whiten_3_into(r_ext, &mut out);
-        out
-    }
-
     pub(crate) fn unwhiten_3_into(&self, z_tilde: &[[f32; 6]], out: &mut [[f32; 3]]) {
         let lvl0 = &self.caches[0].level;
         let n0 = lvl0.num_nodes;
@@ -680,16 +643,6 @@ impl GeodeLinearOperator {
             &sc.levels[0].out_buf[..n0],
             &mut sc.z0[..n0],
         );
-    }
-
-    pub(crate) fn unwhiten_3(&self, z_tilde: &[[f32; 6]]) -> Vec<[f32; 3]> {
-        let n_ext = self
-            .gauge_map
-            .as_ref()
-            .map_or(self.caches[0].level.num_nodes, |g| g.num_ext_nodes);
-        let mut out = vec![[0.0f32; 3]; n_ext];
-        self.unwhiten_3_into(z_tilde, &mut out);
-        out
     }
 }
 

@@ -21,6 +21,9 @@
 //! zero floating-point cancellation. Isolated vertices (`M_i == 0`) have empty rows and evaluate
 //! to `0.0` under `apply_*`.
 
+mod complex;
+pub use complex::{CellComplex, CochainField, CochainGrade, CsrMatrix, HodgeStar};
+
 use std::fmt;
 use std::ops::Range;
 

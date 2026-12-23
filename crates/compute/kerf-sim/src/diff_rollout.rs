@@ -20,6 +20,7 @@ use crate::accel::{
 };
 
 use crate::articulation::ArticulationState;
+use crate::port_hamiltonian::{AmortizedSolveCtx, GenericLinearProblem};
 use crate::surface::{
     build_surface_variational_problem, step_surface_variational, SurfaceMeshSpec, SurfaceState,
 };
@@ -516,6 +517,88 @@ pub fn diff_articulation_torque_rollout(
     })
 }
 
+/// Result of a multi-step Exterior-GENERIC forward rollout + reverse-mode IFT adjoint pass
+/// sharing ONE [`AmortizedDeflationCache`] across all forward timesteps and backward adjoint solves.
+#[derive(Clone, Debug)]
+pub struct GenericRolloutAdjoint {
+    pub states: Vec<Vec<f64>>,
+    pub dloss_d_control: Vec<Vec<f64>>,
+    pub dloss_du0: Vec<f64>,
+    pub total_forward_iters: usize,
+    pub total_adjoint_iters: usize,
+    pub cache_builds: usize,
+    pub cache_hits: usize,
+}
+
+/// Execute a `T`-step implicit Exterior-GENERIC rollout $(M/\Delta t + L) u^{t+1} = (M/\Delta t) u^t + b_t$
+/// and reverse-mode IFT adjoint backpropagation $K^\top \lambda_t = g_t + (M/\Delta t) \lambda_{t+1}$,
+/// amortizing the exact same `GEODE 0006` [`AmortizedDeflationCache`] across all $2T$ solves.
+pub fn rollout_and_backprop_generic_amortized(
+    pde: &GenericLinearProblem,
+    mass_over_dt: &[f64],
+    u0: &[f64],
+    controls: &[Vec<f64>],
+    dloss_du: &[Vec<f64>],
+    ctx: &mut AmortizedSolveCtx<'_>,
+) -> SimSolveResult<GenericRolloutAdjoint> {
+    let steps = controls.len();
+    let n = pde.k_mat.n_rows;
+    if steps == 0
+        || mass_over_dt.len() != n
+        || u0.len() != n
+        || dloss_du.len() != steps
+        || controls.iter().any(|c| c.len() != n)
+        || dloss_du.iter().any(|g| g.len() != n)
+    {
+        return Err(SimSolveError::InvalidInput(
+            "rollout_and_backprop_generic_amortized dimension mismatch".to_owned(),
+        ));
+    }
+
+    let builds_before = ctx.cache.builds;
+    let hits_before = ctx.cache.hits;
+    let mut states = Vec::with_capacity(steps + 1);
+    states.push(u0.to_vec());
+    let mut total_forward_iters = 0usize;
+    for b_t in controls {
+        let prev = states.last().unwrap_or(&states[0]);
+        let rhs: Vec<f64> = (0..n).map(|i| mass_over_dt[i] * prev[i] + b_t[i]).collect();
+        let mut next = vec![0.0; n];
+        for i in 0..n {
+            if !pde.free_mask[i] {
+                next[i] = prev[i];
+            }
+        }
+        let (iters, _) = pde.solve_amortized(&rhs, &mut next, ctx)?;
+        total_forward_iters += iters;
+        states.push(next);
+    }
+
+    let mut lam_next = vec![0.0; n];
+    let mut dloss_d_control = vec![vec![0.0; n]; steps];
+    let mut total_adjoint_iters = 0usize;
+    for t in (0..steps).rev() {
+        let rhs: Vec<f64> = (0..n)
+            .map(|i| dloss_du[t][i] + mass_over_dt[i] * lam_next[i])
+            .collect();
+        let (lam, iters, _) = pde.solve_ift_adjoint(&rhs, ctx)?;
+        total_adjoint_iters += iters;
+        dloss_d_control[t] = lam.clone();
+        lam_next = lam;
+    }
+    let dloss_du0: Vec<f64> = (0..n).map(|i| mass_over_dt[i] * lam_next[i]).collect();
+
+    Ok(GenericRolloutAdjoint {
+        states,
+        dloss_d_control,
+        dloss_du0,
+        total_forward_iters,
+        total_adjoint_iters,
+        cache_builds: ctx.cache.builds - builds_before,
+        cache_hits: ctx.cache.hits - hits_before,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,5 +861,105 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn multistep_generic_ift_adjoint_amortizes_deflation_cache_and_matches_fd() {
+        use crate::accel::{AmortizedDeflationCache, AxiomMask, ZeroModelAccelerator};
+        use kerf_geom::dec::{CellComplex, HodgeStar};
+
+        let c = CellComplex::from_grid_2d(5, 5, 1.0, 1.0).expect("grid");
+        let hs = HodgeStar::unit(&c);
+        let n = c.n0;
+        let mass_over_dt = vec![4.0; n];
+        let k_mat = c
+            .assemble_laplacian_0(&hs.star1, Some(&mass_over_dt))
+            .expect("K");
+        let pde = GenericLinearProblem {
+            k_mat,
+            free_mask: vec![true; n],
+            node_pos: c
+                .node_pos
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect(),
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+        let u0 = vec![0.1; n];
+        let mut controls = vec![vec![0.0; n]; 4];
+        controls[0][12] = 3.0;
+        controls[1][12] = 1.5;
+        controls[2][6] = 2.0;
+        let mut dloss_du = vec![vec![0.0; n]; 4];
+
+        let mut cache = AmortizedDeflationCache::default();
+        let v_null = vec![vec![1.0; n]];
+        let mut ctx = AmortizedSolveCtx {
+            accel: &ZeroModelAccelerator,
+            cache: &mut cache,
+            v_null: &v_null,
+            local_precond: None,
+            tol: 1e-13,
+            max_iters: 400,
+        };
+
+        // Run forward once to compute terminal gradient d(0.5 ||u_T||^2)/du_T = u_T
+        let fwd_only = rollout_and_backprop_generic_amortized(
+            &pde,
+            &mass_over_dt,
+            &u0,
+            &controls,
+            &dloss_du,
+            &mut ctx,
+        )
+        .unwrap();
+        dloss_du[3] = fwd_only.states[4].clone();
+        let adj = rollout_and_backprop_generic_amortized(
+            &pde,
+            &mass_over_dt,
+            &u0,
+            &controls,
+            &dloss_du,
+            &mut ctx,
+        )
+        .unwrap();
+        // Basis built ONCE on first forward step and reused for every forward + adjoint solve!
+        assert_eq!(ctx.cache.builds, 1);
+        assert!(ctx.cache.hits >= 15);
+
+        let eps = 1e-6;
+        let eval_terminal_loss = |ctrls: &[Vec<f64>]| -> f64 {
+            let mut local_cache = AmortizedDeflationCache::default();
+            let mut lctx = AmortizedSolveCtx {
+                accel: &ZeroModelAccelerator,
+                cache: &mut local_cache,
+                v_null: &v_null,
+                local_precond: None,
+                tol: 1e-13,
+                max_iters: 400,
+            };
+            let zeros = vec![vec![0.0; n]; 4];
+            let r = rollout_and_backprop_generic_amortized(
+                &pde,
+                &mass_over_dt,
+                &u0,
+                ctrls,
+                &zeros,
+                &mut lctx,
+            )
+            .unwrap();
+            0.5 * r.states[4].iter().map(|x| x * x).sum::<f64>()
+        };
+        controls[0][12] += eps;
+        let lp = eval_terminal_loss(&controls);
+        controls[0][12] -= 2.0 * eps;
+        let lm = eval_terminal_loss(&controls);
+        let fd = (lp - lm) / (2.0 * eps);
+        let g = adj.dloss_d_control[0][12];
+        assert!(
+            (g - fd).abs() / fd.abs().max(1.0) < 1e-7,
+            "multi-step generic IFT mismatch: adj={g} fd={fd}"
+        );
     }
 }

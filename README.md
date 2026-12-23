@@ -91,10 +91,10 @@ with no transcriber required).
 
 ## Models, providers, and generation
 
-Embedded GEODE physics capsules (`.kmdl`, active revision **`0004`**, PolyForm Noncommercial 1.0.0)
-use 4-digit zero-padded sequential versioning starting at `0001` (`0001` → **`0002`** → `0003` → …,
+Embedded GEODE physics capsules (`.kmdl`, active revision **`0006`**, PolyForm Noncommercial 1.0.0)
+use 4-digit zero-padded sequential versioning starting at `0001` (`0001` → `0002` → … → **`0006`**,
 incremented by `+1` on every GEODE update and synced from `geode/spec.py` via
-`python3 -m geode.export_rust_mirror`). Trained **`GEODE 0004 Nano`** (`6.08 KB` FP16) is compiled
+`python3 -m geode.export_rust_mirror`). **`GEODE 0006 Nano`** (`9.1 KB` FP16) is compiled
 directly into `kerf-geode` and enabled out of the box; higher-capacity external capsules placed in
 `~/.kerf/models/` (`geode.kmdl`, `geode_pro.kmdl`, `geode_core.kmdl`, `geode_spd_core.kmdl`, or
 `geode_nano.kmdl`) or pointed to by `KERF_GEODE_KMDL` override the built-in Nano weights (set

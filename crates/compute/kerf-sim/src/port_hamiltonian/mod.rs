@@ -20,8 +20,15 @@
 //!   $H_{n+1} \le H_n$, eliminating the artificial energy blowup common in staggered 2-way
 //!   RBD↔Cloth coupling.
 
+mod atoms;
 mod fsi;
+mod generic;
+mod hodge;
+
+pub use atoms::*;
 pub use fsi::{MonolithicFsiCoupling, MonolithicFsiReport};
+pub use generic::*;
+pub use hodge::HodgeAuxPreconditioner;
 
 use crate::accel::{
     PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind, SimSolveError, SimSolveResult,

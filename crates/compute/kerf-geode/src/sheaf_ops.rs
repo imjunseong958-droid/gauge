@@ -1,16 +1,15 @@
 //! Track 11/12/13 Surrogate Sheaf Operator, Residual-Free Feature Extraction, CPU MLP
-//! Evaluation, Stage-1 Momentum/DAT/GRU Head, and Continuous RG Coarse Gain (`geode/model.py`).
+//! Evaluation, and Continuous RG Coarse Gain (`geode/model.py`).
 
 use crate::generated::{
-    GeodeConfig, GEODE_EDGE_ACOUSTIC_FLUX, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT,
-    GEODE_EDGE_COUPLING, GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_OUT_CHANNELS,
-    GEODE_EDGE_RADIATIVE_ANISO, GEODE_EDGE_SCALARS, GEODE_EDGE_SCALAR_FLUX,
-    GEODE_EDGE_TIMOSHENKO_6DOF, GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_RIGID_6DOF,
-    GEODE_FIBER_RIGID_ANGULAR, GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD,
-    GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_RG_GAIN_DELTA_MAX,
-    GEODE_RG_GAIN_SCALARS, GEODE_SPD_OUT_CHANNELS,
+    GEODE_EDGE_ACOUSTIC_FLUX, GEODE_EDGE_BENDING, GEODE_EDGE_CONTACT, GEODE_EDGE_COUPLING,
+    GEODE_EDGE_ELASTIC, GEODE_EDGE_FSI_COUPLE, GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_RADIATIVE_ANISO,
+    GEODE_EDGE_SCALARS, GEODE_EDGE_SCALAR_FLUX, GEODE_EDGE_TIMOSHENKO_6DOF,
+    GEODE_FIBER_COSSERAT_ROD, GEODE_FIBER_RIGID_6DOF, GEODE_FIBER_RIGID_ANGULAR,
+    GEODE_FIBER_RIGID_LINEAR, GEODE_FIBER_SCALAR_FIELD, GEODE_NODE_SCALARS,
+    GEODE_RG_GAIN_DELTA_MAX, GEODE_RG_GAIN_SCALARS, GEODE_SPD_OUT_CHANNELS,
 };
-use crate::math::{dot3, dot6, mat_d_mul_into, safe_unit6};
+use crate::math::{dot3, mat_d_mul_into};
 use crate::sheaf_graph::InternalEdge;
 use crate::sheaf_rg::AmgLevel;
 use crate::weights::{dense_layer_silu, sigmoid_f32, GeodeWeights};
@@ -629,189 +628,6 @@ pub(crate) fn eval_spd_heads_cpu(
             .enumerate()
         {
             eval_with(v, h1, h2, dst);
-        }
-    }
-    out
-}
-
-pub(crate) struct Stage1MomSignals<'a> {
-    pub g_tilde: &'a [[f32; 6]],
-    pub p_g: &'a [[f32; 6]],
-    pub s1_tilde: &'a [[f32; 6]],
-    pub s2_tilde: &'a [[f32; 6]],
-    pub y_tilde: &'a [[f32; 6]],
-    pub rt_tilde: &'a [[f32; 6]],
-    pub tr_ratio: &'a [f32],
-    pub mem_prev: Option<&'a [f32]>,
-    pub s_rob: f32,
-    pub iteration: usize,
-}
-
-pub(crate) struct ExtractedMomInputs {
-    pub inputs: Vec<f32>,
-    pub g_hats: Vec<[f32; 6]>,
-    pub has_trunc: Vec<f32>,
-}
-
-/// Extract Stage-1 Level-0 `(18 + mem_dim)` $O(3)$-invariant momentum/DAT/GRU inputs,
-/// mirroring `GeodeSolver._compute_stage1_momentum`.
-pub(crate) fn extract_mom_inputs_18(
-    lvl0: &AmgLevel,
-    cfg: &GeodeConfig,
-    dm: usize,
-    sig: &Stage1MomSignals<'_>,
-) -> ExtractedMomInputs {
-    let n0 = lvl0.num_nodes;
-    let d0 = lvl0.dof_dim;
-    let in_dim = GEODE_MOM_SCALARS + dm;
-    let mut inputs = vec![0.0f32; n0 * in_dim];
-    let mut g_hats = vec![[0.0f32; 6]; n0];
-    let mut has_trunc = vec![0.0f32; n0];
-
-    let eps_s = 1e-12 * sig.s_rob;
-    let eps_u = 1e-10 * sig.s_rob;
-    let ss_floor = (1e-5 * sig.s_rob) * (1e-5 * sig.s_rob);
-    let iter_decay = 1.0 / (1.0 + 0.5 * sig.iteration as f32);
-    let valid_mem = sig.mem_prev.filter(|m| dm > 0 && m.len() == n0 * dm);
-
-    for i in 0..n0 {
-        let tr = sig.tr_ratio[i];
-        let ht = if tr > 1e-4 { 1.0f32 } else { 0.0f32 };
-        has_trunc[i] = ht;
-        let rt_in = if cfg.use_r_trunc_feedback && ht > 0.0 {
-            sig.rt_tilde[i]
-        } else {
-            [0.0; 6]
-        };
-        let tr_feat = if cfg.use_r_trunc_feedback {
-            tr.clamp(0.0, 1.0) * ht
-        } else {
-            0.0
-        };
-
-        let (g_hat, g_n) = safe_unit6(sig.g_tilde[i], eps_u);
-        let (s1_hat, s1_n) = safe_unit6(sig.s1_tilde[i], eps_u);
-        let (_s2_hat, s2_n) = safe_unit6(sig.s2_tilde[i], eps_u);
-        let (y_hat, y_n) = safe_unit6(sig.y_tilde[i], eps_u);
-        let (rt_hat, rt_n) = safe_unit6(rt_in, eps_u);
-        let (pg_hat, pg_n) = safe_unit6(sig.p_g[i], eps_u);
-        g_hats[i] = g_hat;
-
-        let g_denom = g_n + 1e-4 * sig.s_rob;
-        let s1_denom = s1_n + 1e-4 * sig.s_rob;
-
-        let sy = dot6(sig.s1_tilde[i], sig.y_tilde[i]);
-        let ss = dot6(sig.s1_tilde[i], sig.s1_tilde[i]) + ss_floor;
-        let rayleigh = (sy / ss).clamp(-1e4, 1e4).asinh();
-
-        let rot_ratio = if d0 == 6 {
-            let g = sig.g_tilde[i];
-            let pol_n = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
-            let ax_n = (g[3] * g[3] + g[4] * g[4] + g[5] * g[5]).sqrt();
-            (ax_n / (pol_n + ax_n + eps_s)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let fk = lvl0.fiber_kind[i];
-        let kind_tag = if fk == GEODE_FIBER_RIGID_6DOF {
-            1.0
-        } else if fk == GEODE_FIBER_SCALAR_FIELD {
-            0.5
-        } else {
-            0.0
-        };
-
-        let dst = &mut inputs[i * in_dim..(i + 1) * in_dim];
-        dst[0] = ((g_n + eps_s) / sig.s_rob).ln().clamp(-10.0, 10.0);
-        dst[1] = (s1_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        dst[2] = (s2_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        dst[3] = (y_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        dst[4] = (rt_n / s1_denom).clamp(0.0, 1e4).ln_1p() * ht;
-        dst[5] = (pg_n / g_denom).clamp(0.0, 1e4).ln_1p();
-        dst[6] = dot6(g_hat, s1_hat).clamp(-1.0, 1.0);
-        dst[7] = dot6(s1_hat, y_hat).clamp(-1.0, 1.0);
-        dst[8] = dot6(g_hat, y_hat).clamp(-1.0, 1.0);
-        dst[9] = dot6(g_hat, rt_hat).clamp(-1.0, 1.0) * ht;
-        dst[10] = dot6(s1_hat, rt_hat).clamp(-1.0, 1.0) * ht;
-        dst[11] = dot6(pg_hat, s1_hat).clamp(-1.0, 1.0);
-        dst[12] = rayleigh;
-        dst[13] = tr_feat;
-        dst[14] = iter_decay;
-        dst[15] = lvl0.stiff_ratio[i].clamp(0.0, 1.0);
-        dst[16] = rot_ratio;
-        dst[17] = kind_tag;
-        if let Some(mprev) = valid_mem {
-            dst[GEODE_MOM_SCALARS..in_dim].copy_from_slice(&mprev[i * dm..(i + 1) * dm]);
-        }
-    }
-    ExtractedMomInputs {
-        inputs,
-        g_hats,
-        has_trunc,
-    }
-}
-
-/// Evaluate Stage-1 Level-0 Momentum / DAT / Scalar GRU branch (`(18+dm) -> H_m -> (3+dm)`) on CPU.
-pub(crate) fn eval_mom_heads_cpu(
-    w: &GeodeWeights,
-    mom_inputs: &[f32],
-    num_nodes: usize,
-) -> Vec<f32> {
-    let dm = w.effective_mom_mem_dim();
-    let hm = w.mom_hidden;
-    let in_dim = GEODE_MOM_SCALARS + dm;
-    let out_stride = GEODE_MOM_OUT_CHANNELS + dm;
-    let mut out = vec![0.0f32; num_nodes * out_stride];
-    let (Some(enc_w), Some(enc_b)) = (&w.mom_enc_w, &w.mom_enc_b) else {
-        return out;
-    };
-    if hm == 0 {
-        return out;
-    }
-
-    let eval_row = |v: usize, dst: &mut [f32]| {
-        let mut h_mom = vec![0.0f32; hm];
-        let x = &mom_inputs[v * in_dim..(v + 1) * in_dim];
-        dense_layer_silu(x, enc_w, enc_b, in_dim, hm, true, &mut h_mom);
-        if let (Some(mw), Some(mb)) = (&w.mom_w, &w.mom_b)
-            && w.cfg.use_momentum_head
-        {
-            dense_layer_silu(
-                &h_mom,
-                mw,
-                mb,
-                hm,
-                GEODE_MOM_OUT_CHANNELS,
-                false,
-                &mut dst[0..GEODE_MOM_OUT_CHANNELS],
-            );
-        }
-        if dm > 0
-            && let (Some(gw), Some(gb), Some(cw), Some(cb)) =
-                (&w.mem_gate_w, &w.mem_gate_b, &w.mem_cand_w, &w.mem_cand_b)
-        {
-            let h_prev = &x[GEODE_MOM_SCALARS..in_dim];
-            let mut mh = Vec::with_capacity(hm + dm);
-            mh.extend_from_slice(&h_mom);
-            mh.extend_from_slice(h_prev);
-            let mut zg = vec![0.0f32; dm];
-            let mut hc = vec![0.0f32; dm];
-            dense_layer_silu(&mh, gw, gb, hm + dm, dm, false, &mut zg);
-            dense_layer_silu(&mh, cw, cb, hm + dm, dm, false, &mut hc);
-            for m in 0..dm {
-                let z = sigmoid_f32(zg[m]);
-                dst[GEODE_MOM_OUT_CHANNELS + m] = (1.0 - z) * h_prev[m] + z * hc[m].tanh();
-            }
-        }
-    };
-
-    if num_nodes >= PAR_MIN {
-        out.par_chunks_exact_mut(out_stride)
-            .enumerate()
-            .for_each(|(v, dst)| eval_row(v, dst));
-    } else {
-        for (v, dst) in out.chunks_exact_mut(out_stride).enumerate() {
-            eval_row(v, dst);
         }
     }
     out

@@ -10,9 +10,12 @@
 
 use kerf_geom::bvh::TriangleBvh;
 use kerf_geom::lie::Se3;
+use kerf_geom::linalg::solve_spd;
 use serde::{Deserialize, Serialize};
 
+use crate::accel::{SimSolveError, SimSolveResult};
 use crate::articulation::{ArticulationContactPatch, ArticulationState};
+use crate::port_hamiltonian::{AmortizedSolveCtx, GenericLinearProblem};
 
 /// Deterministic SplitMix64 + Box–Muller Gaussian noise generator for reproducible sensor models.
 #[derive(Clone, Debug)]
@@ -521,6 +524,373 @@ fn len3(a: [f64; 3]) -> f64 {
     dot3(a, a).sqrt()
 }
 
+/// Physical observation modality supported by the `GLINT-Physics` `+2` posterior & Real2Sim port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationModality {
+    OpticalHdr,
+    IrThermography,
+    TactileArray,
+    Lidar,
+    ForceTorque,
+    AcousticMic,
+}
+
+/// Universal linear observation operator $L_{\text{obs}} : \mathbb{R}^N \to \mathbb{R}^M$ with
+/// exact transpose adjoint $L_{\text{obs}}^\top : \mathbb{R}^M \to \mathbb{R}^N$.
+pub trait ObservationOperator: Send + Sync {
+    fn modality(&self) -> ObservationModality;
+    fn state_dim(&self) -> usize;
+    fn obs_dim(&self) -> usize;
+    fn apply(&self, state: &[f64], y_out: &mut [f64]) -> SimSolveResult<()>;
+    fn apply_transpose(&self, dy: &[f64], grad_out: &mut [f64]) -> SimSolveResult<()>;
+}
+
+/// 2D block-averaging sensor operator (e.g. low-resolution IR thermography camera downsampling
+/// an `nx x ny` PDE field by integer factor `stride` with exact transpose adjoint).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridDownsampleOperator {
+    pub nx: usize,
+    pub ny: usize,
+    pub stride: usize,
+    pub modality: ObservationModality,
+}
+
+impl GridDownsampleOperator {
+    pub fn new(nx: usize, ny: usize, stride: usize, modality: ObservationModality) -> Self {
+        Self {
+            nx,
+            ny,
+            stride: stride.max(1),
+            modality,
+        }
+    }
+
+    #[inline]
+    pub fn out_dims(&self) -> (usize, usize) {
+        (self.nx / self.stride, self.ny / self.stride)
+    }
+}
+
+impl ObservationOperator for GridDownsampleOperator {
+    fn modality(&self) -> ObservationModality {
+        self.modality
+    }
+
+    fn state_dim(&self) -> usize {
+        self.nx * self.ny
+    }
+
+    fn obs_dim(&self) -> usize {
+        let (ox, oy) = self.out_dims();
+        ox * oy
+    }
+
+    fn apply(&self, state: &[f64], y_out: &mut [f64]) -> SimSolveResult<()> {
+        let (ox, oy) = self.out_dims();
+        if state.len() != self.state_dim() || y_out.len() != ox * oy {
+            return Err(SimSolveError::InvalidInput(
+                "GridDownsampleOperator dimension mismatch".to_owned(),
+            ));
+        }
+        let s = self.stride;
+        let inv_area = 1.0 / ((s * s) as f64);
+        for bj in 0..oy {
+            for bi in 0..ox {
+                let mut sum = 0.0;
+                for dj in 0..s {
+                    let row = (bj * s + dj) * self.nx;
+                    for di in 0..s {
+                        sum += state[row + bi * s + di];
+                    }
+                }
+                y_out[bj * ox + bi] = sum * inv_area;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_transpose(&self, dy: &[f64], grad_out: &mut [f64]) -> SimSolveResult<()> {
+        let (ox, oy) = self.out_dims();
+        if dy.len() != ox * oy || grad_out.len() != self.state_dim() {
+            return Err(SimSolveError::InvalidInput(
+                "GridDownsampleOperator transpose dimension mismatch".to_owned(),
+            ));
+        }
+        grad_out.fill(0.0);
+        let s = self.stride;
+        let inv_area = 1.0 / ((s * s) as f64);
+        for bj in 0..oy {
+            for bi in 0..ox {
+                let val = dy[bj * ox + bi] * inv_area;
+                for dj in 0..s {
+                    let row = (bj * s + dj) * self.nx;
+                    for di in 0..s {
+                        grad_out[row + bi * s + di] += val;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Sparse node-probe observation operator (thermocouples, tactile taxels, acoustic mics).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointProbeOperator {
+    pub state_len: usize,
+    pub indices: Vec<usize>,
+    pub modality: ObservationModality,
+}
+
+impl ObservationOperator for PointProbeOperator {
+    fn modality(&self) -> ObservationModality {
+        self.modality
+    }
+
+    fn state_dim(&self) -> usize {
+        self.state_len
+    }
+
+    fn obs_dim(&self) -> usize {
+        self.indices.len()
+    }
+
+    fn apply(&self, state: &[f64], y_out: &mut [f64]) -> SimSolveResult<()> {
+        if state.len() != self.state_len || y_out.len() != self.indices.len() {
+            return Err(SimSolveError::InvalidInput(
+                "PointProbeOperator dimension mismatch".to_owned(),
+            ));
+        }
+        for (dst, &idx) in y_out.iter_mut().zip(&self.indices) {
+            *dst = state.get(idx).copied().unwrap_or(0.0);
+        }
+        Ok(())
+    }
+
+    fn apply_transpose(&self, dy: &[f64], grad_out: &mut [f64]) -> SimSolveResult<()> {
+        if dy.len() != self.indices.len() || grad_out.len() != self.state_len {
+            return Err(SimSolveError::InvalidInput(
+                "PointProbeOperator transpose dimension mismatch".to_owned(),
+            ));
+        }
+        grad_out.fill(0.0);
+        for (&val, &idx) in dy.iter().zip(&self.indices) {
+            if let Some(slot) = grad_out.get_mut(idx) {
+                *slot += val;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for [`solve_physics_woodbury`] (`GLINT-Physics` Real2Sim inverse posterior).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicsWoodburyConfig {
+    pub sigma_obs: f64,
+    pub sigma_q: f64,
+    /// Enforce non-negative physical source passivity $\hat{Q}_i \ge 0$ via active-set Woodbury.
+    pub enforce_non_negative_source: bool,
+    pub max_active_set_iters: usize,
+    pub pde_tol: f64,
+    pub pde_max_iters: usize,
+}
+
+impl Default for PhysicsWoodburyConfig {
+    fn default() -> Self {
+        Self {
+            sigma_obs: 0.08,
+            sigma_q: 2.0,
+            enforce_non_negative_source: true,
+            max_active_set_iters: 8,
+            pde_tol: 1e-13,
+            pde_max_iters: 1200,
+        }
+    }
+}
+
+/// Certified output of [`solve_physics_woodbury`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysicsWoodburyResult {
+    pub u_posterior: Vec<f64>,
+    pub q_posterior: Vec<f64>,
+    pub obs_residual_rms: f64,
+    pub pde_rel_residual: f64,
+    pub active_set_iters: usize,
+}
+
+/// Solve the `GLINT-Physics` **Physics-Metric Dual Woodbury** Real2Sim inverse problem:
+/// given nominal ZeroModel PDE $K u_0 = f_0$ and noisy physical observations $y_{\text{obs}} = L_{\text{obs}} u + \varepsilon$,
+/// compute the Green's-function sensitivity $A = L_{\text{obs}} K^{-1}$ (reusing `cache` for
+/// amortized `GEODE 0006` deflation across all $M$ adjoint columns!), solve the $M \times M$ SPD
+/// Schur system $S_{\text{phys}} = A W_q A^\top + (\sigma_{\text{obs}}^2 / \sigma_q^2) I$ via
+/// [`kerf_geom::linalg::solve_spd`], enforce optional physical passivity ($\hat{Q} \ge 0$), and
+/// return exact posterior state $\hat{u}$ satisfying $\|K \hat{u} - (f_0 + \hat{Q})\| / \|f_0 + \hat{Q}\| < 10^{-10}$.
+pub fn solve_physics_woodbury(
+    pde: &GenericLinearProblem,
+    nominal: (&[f64], &[f64]),
+    obs_op: &dyn ObservationOperator,
+    y_obs: &[f64],
+    prior_diag_w: Option<&[f64]>,
+    ctx: &mut AmortizedSolveCtx<'_>,
+    cfg: PhysicsWoodburyConfig,
+) -> SimSolveResult<PhysicsWoodburyResult> {
+    let (f_nominal, u_nominal) = nominal;
+    let n = pde.k_mat.n_rows;
+    let m = obs_op.obs_dim();
+    if obs_op.state_dim() != n
+        || f_nominal.len() != n
+        || u_nominal.len() != n
+        || y_obs.len() != m
+        || m == 0
+    {
+        return Err(SimSolveError::InvalidInput(
+            "solve_physics_woodbury dimension mismatch".to_owned(),
+        ));
+    }
+
+    let mut y_nom = vec![0.0; m];
+    obs_op.apply(u_nominal, &mut y_nom)?;
+    let innov: Vec<f64> = y_obs.iter().zip(&y_nom).map(|(&y, &yn)| y - yn).collect();
+
+    // Build rows of Green's-function operator A = L_obs K^{-1} via M amortized adjoint solves:
+    // row_j = K^{-T} (L_obs^T e_j).
+    let saved_tol = ctx.tol;
+    let saved_max = ctx.max_iters;
+    ctx.tol = cfg.pde_tol;
+    ctx.max_iters = cfg.pde_max_iters;
+    let mut a_rows: Vec<Vec<f64>> = Vec::with_capacity(m);
+    let mut e_j = vec![0.0; m];
+    let mut lt_ej = vec![0.0; n];
+    for j in 0..m {
+        e_j[j] = 1.0;
+        obs_op.apply_transpose(&e_j, &mut lt_ej)?;
+        e_j[j] = 0.0;
+        let (row, _, _) = pde.solve_ift_adjoint(&lt_ej, ctx)?;
+        a_rows.push(row);
+    }
+
+    let base_w: Vec<f64> = match prior_diag_w {
+        Some(w) if w.len() == n => w.iter().map(|&v| v.max(0.0)).collect(),
+        _ => vec![1.0; n],
+    };
+    let mut active_mask = vec![true; n];
+    let reg = (cfg.sigma_obs / cfg.sigma_q.max(1e-12)).powi(2).max(1e-12);
+    let mut q_hat = vec![0.0; n];
+    let mut as_iters = 0usize;
+
+    let max_as = if cfg.enforce_non_negative_source {
+        cfg.max_active_set_iters.max(1)
+    } else {
+        1
+    };
+    for it in 1..=max_as {
+        as_iters = it;
+        let mut s_mat = vec![0.0; m * m];
+        for r in 0..m {
+            for c in r..m {
+                let mut acc = 0.0;
+                for i in 0..n {
+                    if active_mask[i] {
+                        acc += a_rows[r][i] * base_w[i] * a_rows[c][i];
+                    }
+                }
+                if r == c {
+                    acc += reg;
+                }
+                s_mat[r * m + c] = acc;
+                s_mat[c * m + r] = acc;
+            }
+        }
+        let mut dual_alpha = innov.clone();
+        if !solve_spd(&mut s_mat, m, &mut dual_alpha) {
+            return Err(SimSolveError::ConvergenceFailed(
+                "Physics-Metric Dual Woodbury Schur matrix is singular".to_owned(),
+            ));
+        }
+
+        q_hat.fill(0.0);
+        for (j, &aj) in dual_alpha.iter().enumerate() {
+            for i in 0..n {
+                if active_mask[i] {
+                    q_hat[i] += base_w[i] * a_rows[j][i] * aj;
+                }
+            }
+        }
+        if !cfg.enforce_non_negative_source {
+            break;
+        }
+        let mut changed = false;
+        for i in 0..n {
+            if active_mask[i] && q_hat[i] < -1e-12 {
+                active_mask[i] = false;
+                q_hat[i] = 0.0;
+                changed = true;
+            }
+        }
+        if !changed {
+            for q in &mut q_hat {
+                if *q < 0.0 {
+                    *q = 0.0;
+                }
+            }
+            break;
+        }
+    }
+    if cfg.enforce_non_negative_source {
+        for q in &mut q_hat {
+            if *q < 0.0 {
+                *q = 0.0;
+            }
+        }
+    }
+
+    // Final exact ZeroModel forward solve: K u_post = f_nominal + q_hat.
+    let f_total: Vec<f64> = f_nominal.iter().zip(&q_hat).map(|(&f, &q)| f + q).collect();
+    let mut u_posterior = vec![0.0; n];
+    for i in 0..n {
+        if !pde.free_mask[i] {
+            u_posterior[i] = u_nominal[i];
+        }
+    }
+    let (_, _) = pde.solve_amortized(&f_total, &mut u_posterior, ctx)?;
+    ctx.tol = saved_tol;
+    ctx.max_iters = saved_max;
+
+    let mut ku = vec![0.0; n];
+    pde.k_mat
+        .apply(&u_posterior, &mut ku)
+        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+    let mut res_sq = 0.0;
+    let mut rhs_sq = 0.0;
+    for i in 0..n {
+        if pde.free_mask[i] {
+            let d = ku[i] - f_total[i];
+            res_sq += d * d;
+            rhs_sq += f_total[i] * f_total[i];
+        }
+    }
+    let pde_rel_residual = res_sq.sqrt() / rhs_sq.sqrt().max(1e-15);
+
+    let mut y_post = vec![0.0; m];
+    obs_op.apply(&u_posterior, &mut y_post)?;
+    let obs_residual_rms = (y_post
+        .iter()
+        .zip(y_obs)
+        .map(|(&yp, &yo)| (yp - yo).powi(2))
+        .sum::<f64>()
+        / (m as f64))
+        .sqrt();
+
+    Ok(PhysicsWoodburyResult {
+        u_posterior,
+        q_posterior: q_hat,
+        obs_residual_rms,
+        pde_rel_residual,
+        active_set_iters: as_iters,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,5 +1049,111 @@ mod tests {
             (min_box_r - 1.7).abs() < 0.15,
             "LiDAR should detect box front face at ~1.7m, got min_box_r={min_box_r}"
         );
+    }
+
+    #[test]
+    fn physics_woodbury_inverts_hidden_chip_hotspot_from_coarse_ir_with_exact_pde_residual() {
+        use crate::accel::{AmortizedDeflationCache, AxiomMask, ZeroModelAccelerator};
+        use kerf_geom::dec::{CellComplex, HodgeStar};
+
+        let (nx, ny) = (16usize, 16usize);
+        let complex = CellComplex::from_grid_2d(nx, ny, 1.0, 1.0).expect("grid");
+        let hs = HodgeStar::unit(&complex);
+        let n = complex.n0;
+        let k_mat = complex
+            .assemble_laplacian_0(&hs.star1, Some(&vec![0.15; n]))
+            .expect("K");
+        let pde = GenericLinearProblem {
+            k_mat,
+            free_mask: vec![true; n],
+            node_pos: complex
+                .node_pos
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect(),
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+
+        // Verify exact adjointness <y, L x> == <L^T y, x> to 1e-13.
+        let obs = GridDownsampleOperator::new(nx, ny, 4, ObservationModality::IrThermography);
+        let x_chk: Vec<f64> = (0..n).map(|i| ((i * 13 + 7) % 19) as f64 * 0.1).collect();
+        let y_chk: Vec<f64> = (0..obs.obs_dim())
+            .map(|i| ((i * 5 + 3) % 11) as f64 * 0.2)
+            .collect();
+        let mut lx = vec![0.0; obs.obs_dim()];
+        let mut lty = vec![0.0; n];
+        obs.apply(&x_chk, &mut lx).unwrap();
+        obs.apply_transpose(&y_chk, &mut lty).unwrap();
+        let lhs: f64 = y_chk.iter().zip(&lx).map(|(a, b)| a * b).sum();
+        let rhs: f64 = lty.iter().zip(&x_chk).map(|(a, b)| a * b).sum();
+        assert!((lhs - rhs).abs() < 1e-13);
+
+        // Nominal background heat vs true chip with hidden defect hotspot at (10, 10).
+        let f_nom = vec![0.5; n];
+        let mut f_true = f_nom.clone();
+        let defect_idx = 10 * nx + 10;
+        f_true[defect_idx] += 18.0;
+
+        let mut cache = AmortizedDeflationCache::default();
+        let v_null = vec![vec![1.0; n]];
+        let mut ctx = AmortizedSolveCtx {
+            accel: &ZeroModelAccelerator,
+            cache: &mut cache,
+            v_null: &v_null,
+            local_precond: None,
+            tol: 1e-13,
+            max_iters: 800,
+        };
+        let mut u_nom = vec![0.0; n];
+        let mut u_true = vec![0.0; n];
+        pde.solve_amortized(&f_nom, &mut u_nom, &mut ctx).unwrap();
+        pde.solve_amortized(&f_true, &mut u_true, &mut ctx).unwrap();
+
+        let mut y_obs = vec![0.0; obs.obs_dim()];
+        obs.apply(&u_true, &mut y_obs).unwrap();
+
+        let cfg = PhysicsWoodburyConfig {
+            sigma_obs: 0.02,
+            sigma_q: 5.0,
+            enforce_non_negative_source: true,
+            max_active_set_iters: 10,
+            pde_tol: 1e-13,
+            pde_max_iters: 800,
+        };
+        let res = solve_physics_woodbury(&pde, (&f_nom, &u_nom), &obs, &y_obs, None, &mut ctx, cfg)
+            .expect("woodbury");
+
+        let rmse_nom = (u_nom
+            .iter()
+            .zip(&u_true)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            / n as f64)
+            .sqrt();
+        let rmse_post = (res
+            .u_posterior
+            .iter()
+            .zip(&u_true)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            / n as f64)
+            .sqrt();
+        assert!(
+            rmse_post < 0.5 * rmse_nom,
+            "Woodbury posterior must cut RMSE strongly: post={rmse_post:.4} vs nom={rmse_nom:.4}"
+        );
+        assert!(
+            res.pde_rel_residual < 1e-10,
+            "PDE conservation residual must be < 1e-10, got {:.2e}",
+            res.pde_rel_residual
+        );
+        assert!(
+            res.q_posterior.iter().all(|&q| q >= 0.0),
+            "Active-set Woodbury must enforce passivity Q >= 0"
+        );
+        // Amortized deflation cache built ONCE and reused across all 16 IR adjoint columns + final solve!
+        assert_eq!(ctx.cache.builds, 1);
+        assert!(ctx.cache.hits > obs.obs_dim());
     }
 }

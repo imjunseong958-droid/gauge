@@ -16,10 +16,7 @@
 
 mod geode;
 mod sync;
-pub use geode::{
-    ArenaDispatchSummary, ArenaSolverDomain, GeodeNodeRole, WorldArenaActiveGeodeMap,
-    WorldArenaGeodeMap,
-};
+pub use geode::{ArenaDispatchSummary, ArenaSolverDomain, GeodeNodeRole, WorldArenaActiveGeodeMap};
 
 use kerf_geom::acoustics::AcousticMaterial;
 use kerf_geom::bvh::try_unit3;

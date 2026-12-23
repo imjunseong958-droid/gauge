@@ -13,11 +13,6 @@ pub(crate) fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 #[inline]
-pub(crate) fn dot6(a: [f32; 6], b: [f32; 6]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3] + a[4] * b[4] + a[5] * b[5]
-}
-
-#[inline]
 pub(crate) fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -31,23 +26,6 @@ pub(crate) fn safe_unit3(v: [f32; 3], eps: f32) -> ([f32; 3], f32) {
     let n = (dot3(v, v) + eps * eps).sqrt();
     let inv = 1.0 / n;
     ([v[0] * inv, v[1] * inv, v[2] * inv], n)
-}
-
-#[inline]
-pub(crate) fn safe_unit6(v: [f32; 6], eps: f32) -> ([f32; 6], f32) {
-    let n = (dot6(v, v) + eps * eps).sqrt();
-    let inv = 1.0 / n;
-    (
-        [
-            v[0] * inv,
-            v[1] * inv,
-            v[2] * inv,
-            v[3] * inv,
-            v[4] * inv,
-            v[5] * inv,
-        ],
-        n,
-    )
 }
 
 #[inline]

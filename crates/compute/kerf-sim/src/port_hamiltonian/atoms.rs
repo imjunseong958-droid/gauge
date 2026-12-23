@@ -1,0 +1,254 @@
+//! The 5 Universal Exterior-GENERIC Physical Atoms for Industrial Kerf's 4D Spacetime Engine:
+//!
+//! 1. [`AtomStorage`]: Reversible energy storage $E(x)$ and thermal entropy storage $S(T)$
+//!    (mass/inertia, elastic strain energy, permittivity $\star_1^\varepsilon$, permeability
+//!    $\star_2^{\mu^{-1}}$, heat capacity $C_{\text{th}}$).
+//! 2. [`AtomWaveLine`]: Hyperbolic wave/transport/advection propagation (TensorAxiom **T, W**).
+//! 3. [`AtomCochainField`]: Distributed $k$-cochain field $C^k$ ($k \in \{0,1,2,3\}$) bound to a
+//!    Layer-0 [`CellComplex`] and [`HodgeStar`] (TensorAxiom **P, D, E, S, M**).
+//! 4. [`AtomPortLaw`]: Irreversible convex dissipation $\Psi^*$ (viscosity, Joule resistance,
+//!    reaction **R**) and unilateral inequality constraints $C u \ge g$, with an optional
+//!    Contact-Thermodynamic thermal entropy port ($\dot{S} = \mathcal{D}/T \ge 0$).
+//! 5. [`AtomDiracPort`]: Topological coboundary $d_k$ ($d_{k+1} d_k \equiv 0$) and skew-symmetric
+//!    power-conserving interconnections $\begin{pmatrix}0 & B^\top \\ -B & 0\end{pmatrix}$
+//!    (including Mayer–Vietoris interface restriction and multi-physics power/heat bridges).
+
+use kerf_geom::dec::{CochainField, CochainGrade, CsrMatrix};
+
+/// Atom 1: Reversible Hamiltonian energy or thermal capacity storage.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AtomStorage {
+    /// Lumped quadratic storage $E(x) = \frac{1}{2} c x^2$ (mass, capacitance, inductance).
+    Lumped { capacity: f64, state: f64 },
+    /// Distributed $k$-cochain Hodge metric storage $E(x) = \frac{1}{2} \sum_i w_i x_i^2$.
+    Distributed {
+        grade: CochainGrade,
+        weights: Vec<f64>,
+        state: Vec<f64>,
+    },
+    /// Thermal reservoir with heat capacity $C_{\text{th}} > 0$ and absolute temperature $T > 0$ (K),
+    /// receiving entropy flow $\dot{S} = \dot{Q} / T \ge 0$ from Contact-Thermodynamic ports.
+    ThermalReservoir {
+        heat_capacity: Vec<f64>,
+        temperature_k: Vec<f64>,
+        ambient_k: f64,
+    },
+}
+
+impl AtomStorage {
+    /// Total reversible stored energy $E$.
+    pub fn energy(&self) -> f64 {
+        match self {
+            Self::Lumped { capacity, state } => 0.5 * capacity.max(0.0) * state * state,
+            Self::Distributed { weights, state, .. } => {
+                0.5 * weights
+                    .iter()
+                    .zip(state)
+                    .map(|(&w, &x)| w.max(0.0) * x * x)
+                    .sum::<f64>()
+            }
+            Self::ThermalReservoir {
+                heat_capacity,
+                temperature_k,
+                ambient_k,
+            } => heat_capacity
+                .iter()
+                .zip(temperature_k)
+                .map(|(&c, &t)| c.max(0.0) * (t - *ambient_k))
+                .sum(),
+        }
+    }
+
+    /// Total discrete thermodynamic entropy $S = \sum_i C_i \ln(T_i / T_{\text{amb}})$ for thermal
+    /// reservoirs (`0.0` for purely mechanical/electromagnetic reversible storage).
+    pub fn entropy(&self) -> f64 {
+        match self {
+            Self::ThermalReservoir {
+                heat_capacity,
+                temperature_k,
+                ambient_k,
+            } => {
+                let t0 = ambient_k.max(1e-6);
+                heat_capacity
+                    .iter()
+                    .zip(temperature_k)
+                    .map(|(&c, &t)| c.max(0.0) * (t.max(1e-6) / t0).ln())
+                    .sum()
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// Atom 2: Hyperbolic 1D transport / waveguide / advection propagator (TensorAxiom **T, W**).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtomWaveLine {
+    pub impedance: f64,
+    pub wave_speed: f64,
+    /// Passive per-step attenuation factor in `[0, 1]`.
+    pub passivity_gain: f64,
+    pub forward_wave: Vec<f64>,
+    pub backward_wave: Vec<f64>,
+}
+
+impl AtomWaveLine {
+    pub fn new(cells: usize, impedance: f64, wave_speed: f64, passivity_gain: f64) -> Self {
+        let n = cells.max(1);
+        Self {
+            impedance: impedance.max(1e-9),
+            wave_speed: wave_speed.max(0.0),
+            passivity_gain: passivity_gain.clamp(0.0, 1.0),
+            forward_wave: vec![0.0; n],
+            backward_wave: vec![0.0; n],
+        }
+    }
+
+    /// Passive wave energy $\frac{1}{2 Z_0} \sum (a_i^2 + b_i^2)$.
+    pub fn energy(&self) -> f64 {
+        let inv = 0.5 / self.impedance;
+        inv * (self.forward_wave.iter().map(|v| v * v).sum::<f64>()
+            + self.backward_wave.iter().map(|v| v * v).sum::<f64>())
+    }
+
+    /// Advance one passive scattering step with boundary incident waves `(a_left, b_right)`,
+    /// returning outgoing waves `(b_left, a_right)`.
+    pub fn step(&mut self, a_left: f64, b_right: f64) -> (f64, f64) {
+        let n = self.forward_wave.len();
+        let a_right = self.passivity_gain * self.forward_wave[n - 1];
+        let b_left = self.passivity_gain * self.backward_wave[0];
+        for i in (1..n).rev() {
+            self.forward_wave[i] = self.passivity_gain * self.forward_wave[i - 1];
+        }
+        self.forward_wave[0] = a_left;
+        for i in 0..(n - 1) {
+            self.backward_wave[i] = self.passivity_gain * self.backward_wave[i + 1];
+        }
+        self.backward_wave[n - 1] = b_right;
+        (b_left, a_right)
+    }
+}
+
+/// Atom 3: Distributed $k$-cochain field living on a [`kerf_geom::dec::CellComplex`]
+/// (TensorAxiom **P, D, E, S, M**).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtomCochainField {
+    pub name: String,
+    pub field: CochainField,
+    pub hodge_weights: Vec<f64>,
+}
+
+impl AtomCochainField {
+    pub fn zeros(name: impl Into<String>, grade: CochainGrade, hodge_weights: Vec<f64>) -> Self {
+        let len = hodge_weights.len();
+        Self {
+            name: name.into(),
+            field: CochainField::zeros(grade, len),
+            hodge_weights,
+        }
+    }
+
+    /// Discrete Hodge quadratic energy $\frac{1}{2} \langle u, u \rangle_\star$.
+    pub fn hodge_energy(&self) -> f64 {
+        0.5 * self
+            .field
+            .inner_product(&self.field, &self.hodge_weights)
+            .unwrap_or(0.0)
+    }
+}
+
+/// Atom 4 kind: Constitutive irreversible dissipation or unilateral inequality constraint.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AtomPortLawKind {
+    /// Linear Ohmic / viscous conductance $f = g \cdot e$ with dissipation $\mathcal{D} = g e^2 \ge 0$.
+    LinearConductance { conductance: Vec<f64> },
+    /// Convex power-law dissipation $\Psi^*(e) = \frac{c}{p} |e|^p$ ($p > 1$, $c \ge 0$).
+    ConvexDissipation { coeff: f64, exponent: f64 },
+    /// Unilateral inequality constraint cone $C u \ge g$ (contact / non-penetration).
+    UnilateralCone { c_mat: CsrMatrix, gap: Vec<f64> },
+}
+
+/// Atom 4: Irreversible dissipation or unilateral constraint with an optional Contact-Thermodynamic
+/// entropy port (`thermal_target`) routing dissipated work $\mathcal{D} = \langle e, f \rangle \ge 0$
+/// into thermal storage ($\dot{S} = \mathcal{D} / T \ge 0$).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtomPortLaw {
+    pub kind: AtomPortLawKind,
+    /// Optional index of a [`AtomStorage::ThermalReservoir`] receiving dissipated heat $\mathcal{D} \ge 0$.
+    pub thermal_target: Option<usize>,
+}
+
+impl AtomPortLaw {
+    /// Evaluate constitutive flow `f` and guaranteed non-negative dissipation $\mathcal{D} = \langle e, f \rangle \ge 0$
+    /// for a given effort vector `e`.
+    pub fn eval_dissipation(&self, effort: &[f64]) -> (Vec<f64>, f64) {
+        match &self.kind {
+            AtomPortLawKind::LinearConductance { conductance } => {
+                let mut flow = Vec::with_capacity(effort.len());
+                let mut diss = 0.0;
+                for (&e, &g) in effort.iter().zip(conductance) {
+                    let g_pos = g.max(0.0);
+                    let f = g_pos * e;
+                    flow.push(f);
+                    diss += e * f;
+                }
+                (flow, diss.max(0.0))
+            }
+            AtomPortLawKind::ConvexDissipation { coeff, exponent } => {
+                let c = coeff.max(0.0);
+                let p = exponent.max(1.01);
+                let mut flow = Vec::with_capacity(effort.len());
+                let mut diss = 0.0;
+                for &e in effort {
+                    let f = c * e.abs().powf(p - 1.0).copysign(e);
+                    flow.push(f);
+                    diss += e * f;
+                }
+                (flow, diss.max(0.0))
+            }
+            AtomPortLawKind::UnilateralCone { .. } => (vec![0.0; effort.len()], 0.0),
+        }
+    }
+
+    /// Contact-Thermodynamic entropy production rate $\dot{S} = \sum_i \mathcal{D}_i / T_i \ge 0$.
+    pub fn entropy_production(local_diss: &[f64], temperature_k: &[f64]) -> f64 {
+        local_diss
+            .iter()
+            .zip(temperature_k)
+            .map(|(&d, &t)| d.max(0.0) / t.max(1e-6))
+            .sum()
+    }
+}
+
+/// Atom 5: Topological coboundary or skew-symmetric power-conserving Dirac interconnection
+/// $\begin{pmatrix}0 & B^\top \\ -B & 0\end{pmatrix}$ connecting arbitrary physical domains
+/// (including Mayer–Vietoris boundary restrictions $(i_1^*, -i_2^*)$).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtomDiracPort {
+    pub name: String,
+    pub subsystem_a: usize,
+    pub subsystem_b: usize,
+    /// Coupling matrix $B$ (`dim_b x dim_a`): $f_b = -B e_a$, $f_a = +B^\top e_b$.
+    pub coupling_b: CsrMatrix,
+}
+
+impl AtomDiracPort {
+    /// Apply the skew-symmetric Dirac interconnection $(e_a, e_b) \mapsto (f_a, f_b) = (B^\top e_b, -B e_a)$
+    /// and return the exact power balance residual $|\langle e_a, f_a \rangle + \langle e_b, f_b \rangle|$
+    /// (identically zero up to FP64 rounding).
+    pub fn apply_power_conserving(
+        &self,
+        e_a: &[f64],
+        e_b: &[f64],
+        f_a_out: &mut [f64],
+        f_b_out: &mut [f64],
+    ) -> Result<f64, kerf_geom::dec::DecError> {
+        self.coupling_b.apply_transpose(e_b, f_a_out)?;
+        self.coupling_b.apply(e_a, f_b_out)?;
+        for fb in f_b_out.iter_mut() {
+            *fb = -*fb;
+        }
+        let pa: f64 = e_a.iter().zip(f_a_out.iter()).map(|(&e, &f)| e * f).sum();
+        let pb: f64 = e_b.iter().zip(f_b_out.iter()).map(|(&e, &f)| e * f).sum();
+        Ok((pa + pb).abs())
+    }
+}

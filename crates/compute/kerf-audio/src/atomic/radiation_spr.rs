@@ -259,27 +259,17 @@ impl BidirectionalRadiationModel {
         let rho0 = spec.air_density.max(1e-6);
         let c0 = spec.sound_speed.max(10.0);
         let side = spec.side_factor.clamp(0.5, 2.0);
-        let w_ref = if spec.ref_omega > 0.0 {
-            spec.ref_omega
-        } else {
-            3.0 * omega[0].max(100.0)
-        };
-        let k_ref = w_ref / c0;
+        let _ = spec.ref_omega;
 
         // Assemble:
-        //   M0[i,j]   = side * (rho0 / (2*pi)) * sum_{a,b} WPsi[i,a] * WPsi[j,b] * (1/r_ab)
-        //   R_ref[i,j]= side * (rho0 * w_ref^2 / (2*pi*c0)) * sum_{a,b} WPsi[i,a] * WPsi[j,b] * sinc(k_ref r_ab)
-        //   R_inf[i,j]= side * rho0 * c0 * sum_a A_a * psi_i(a) * psi_j(a)
+        //   M0[i,j]    = side * (rho0 / (2*pi)) * sum_{a,b} WPsi[i,a] * WPsi[j,b] * (1/r_ab)
+        //   R_inf[i,j] = side * rho0 * c0 * sum_a A_a * psi_i(a) * psi_j(a)
         let mut m0 = vec![0.0f64; k_modes * k_modes];
-        let mut r_ref = vec![0.0f64; k_modes * k_modes];
         let mut r_inf = vec![0.0f64; k_modes * k_modes];
-
         let m_pref = side * rho0 / (2.0 * PI);
-        let r_pref = side * rho0 * w_ref * w_ref / (2.0 * PI * c0);
 
-        // Compute G0 * WPsi^T and Gr * WPsi^T in O(ns^2 * K) for clarity and symmetry.
+        // Compute G0 * WPsi^T in O(ns^2 * K) for clarity and exact symmetry.
         let mut g0_wp = vec![0.0f64; k_modes * ns];
-        let mut gr_wp = vec![0.0f64; k_modes * ns];
         for a in 0..ns {
             for b in 0..ns {
                 let g0 = if a == b {
@@ -292,16 +282,8 @@ impl BidirectionalRadiationModel {
                         self_inv_r[a]
                     }
                 };
-                let x = k_ref * dist[a * ns + b];
-                let sinc = if x > 1e-5 {
-                    x.sin() / x
-                } else {
-                    1.0 - x * x / 6.0
-                };
                 for k in 0..k_modes {
-                    let wkb = w_psi[k * ns + b];
-                    g0_wp[k * ns + a] += g0 * wkb;
-                    gr_wp[k * ns + a] += sinc * wkb;
+                    g0_wp[k * ns + a] += g0 * w_psi[k * ns + b];
                 }
             }
         }
@@ -309,31 +291,29 @@ impl BidirectionalRadiationModel {
         for i in 0..k_modes {
             for j in 0..=i {
                 let mut sm = 0.0;
-                let mut sr = 0.0;
                 let mut si = 0.0;
                 for a in 0..ns {
                     let wia = w_psi[i * ns + a];
                     sm += wia * g0_wp[j * ns + a];
-                    sr += wia * gr_wp[j * ns + a];
                     if eff_areas[a] > 1e-18 {
                         si += wia * (w_psi[j * ns + a] / eff_areas[a]);
                     }
                 }
                 let mv = m_pref * sm;
-                let rv = r_pref * sr;
                 let iv = side * rho0 * c0 * si;
                 m0[i * k_modes + j] = mv;
                 m0[j * k_modes + i] = mv;
-                r_ref[i * k_modes + j] = rv;
-                r_ref[j * k_modes + i] = rv;
                 r_inf[i * k_modes + j] = iv;
                 r_inf[j * k_modes + i] = iv;
             }
         }
 
-        // Extract top P radiation modes (largest eigenvalues of R_ref).
-        let (evals, evecs) = symmetric_eigen(&r_ref, k_modes);
-        let p_count = spec.num_coupled_modes.min(k_modes).min(6);
+        // Extract top P fluid-loading radiation modes from the frequency-independent symmetric
+        // positive-definite DC added-mass operator M0. Diagonalizing M0 directly guarantees:
+        //   1. U^T M0 U = diag(m_p) exactly (zero off-diagonal cross-term error in M_coupled).
+        //   2. M0 - sum_{p<=P} m_p u_p u_p^T >= 0 by spectral dominance, so residual diagonal
+        //      self-added-mass is strictly non-negative for every mode.
+        let (evals, evecs) = symmetric_eigen(&m0, k_modes);
         let mut idx_order: Vec<usize> = (0..k_modes).collect();
         idx_order.sort_by(|&a, &b| {
             evals[b]
@@ -341,14 +321,43 @@ impl BidirectionalRadiationModel {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        // Degenerate-multiplet closure: never split a degenerate eigenvalue pair/cluster at the
+        // cutoff P, which would break SO(2)/mesh symmetry and make off-diagonal coupling depend on
+        // arbitrary Jacobi eigenvector rotation within the degenerate subspace.
+        let max_p = k_modes.min(6);
+        let mut p_count = spec.num_coupled_modes.min(max_p);
+        if p_count > 0 && p_count < k_modes {
+            let is_degen = |i: usize, j: usize| -> bool {
+                let ea = evals[idx_order[i]];
+                let eb = evals[idx_order[j]];
+                (ea - eb).abs() <= 1e-3 * ea.abs().max(eb.abs()).max(1e-12)
+            };
+            if is_degen(p_count - 1, p_count) {
+                let mut cluster_end = p_count + 1;
+                while cluster_end < k_modes && is_degen(p_count - 1, cluster_end) {
+                    cluster_end += 1;
+                }
+                if cluster_end <= max_p {
+                    p_count = cluster_end;
+                } else {
+                    let mut cluster_start = p_count - 1;
+                    while cluster_start > 0 && is_degen(cluster_start - 1, p_count - 1) {
+                        cluster_start -= 1;
+                    }
+                    p_count = cluster_start;
+                }
+            }
+        }
+
         let mut coupled_modes = Vec::with_capacity(p_count);
-        let mut u_cols: Vec<Vec<f64>> = Vec::with_capacity(p_count);
+        let mut m_coupled_diag = vec![0.0; k_modes];
+        let mut r_coupled_diag = vec![0.0; k_modes];
         for &eig_idx in idx_order.iter().take(p_count) {
             let mut u = vec![0.0; k_modes];
             for r in 0..k_modes {
                 u[r] = evecs[r * k_modes + eig_idx];
             }
-            // Project DC mass u^T M0 u and HF resistance u^T R_inf u.
+            // Project DC mass u^T M0 u (= evals[eig_idx]) and HF resistance u^T R_inf u.
             let mut m_p = 0.0;
             let mut r_p = 0.0;
             for i in 0..k_modes {
@@ -360,7 +369,11 @@ impl BidirectionalRadiationModel {
             }
             if m_p > 1e-12 && r_p > 1e-12 {
                 let branch = BeranekRlcBranch::from_mass_and_resistance(m_p, r_p);
-                u_cols.push(u.clone());
+                for k in 0..k_modes {
+                    let uk2 = u[k] * u[k];
+                    m_coupled_diag[k] += m_p * uk2;
+                    r_coupled_diag[k] += r_p * uk2;
+                }
                 coupled_modes.push(CoupledRadiationMode {
                     modal_weights: u,
                     branch,
@@ -368,50 +381,14 @@ impl BidirectionalRadiationModel {
             }
         }
 
-        // Residual diagonal self-added-mass for full-rank pitch shift across ALL K modes!
-        // M_proj = U (U^T M0 U) U^T; M_diag_res[k] = max(0, M0[k,k] - M_proj[k,k]).
+        // Exact residual diagonal self-added-mass for full-rank pitch shift across ALL K modes:
+        // M_diag_res[k] = max(0, M0[k,k] - sum_p m_p u_p[k]^2), matching M_eff[k,k] == M0[k,k].
         let mut diag_m = vec![0.0; k_modes];
         let mut diag_r = vec![1.0; k_modes];
         if spec.include_diag_self_mass {
-            let p_eff = u_cols.len();
-            // Compute P_proj = sum_p u_p u_p^T and M_proj_kk = (P M0 P)_{kk}
-            let mut p_mat = vec![0.0; k_modes * k_modes];
-            for u in &u_cols {
-                for i in 0..k_modes {
-                    for j in 0..k_modes {
-                        p_mat[i * k_modes + j] += u[i] * u[j];
-                    }
-                }
-            }
-            // Also compute projected R_inf diagonal to scale residual R_k cleanly
-            let mut m_proj_diag = vec![0.0; k_modes];
-            let mut r_proj_diag = vec![0.0; k_modes];
-            if p_eff > 0 {
-                // tmp[k, j] = sum_l P[k, l] M0[l, j]
-                for k in 0..k_modes {
-                    let mut mp_kk = 0.0;
-                    let mut rp_kk = 0.0;
-                    for a in 0..k_modes {
-                        let pka = p_mat[k * k_modes + a];
-                        if pka == 0.0 {
-                            continue;
-                        }
-                        for b in 0..k_modes {
-                            let pkb = p_mat[k * k_modes + b];
-                            if pkb == 0.0 {
-                                continue;
-                            }
-                            mp_kk += pka * m0[a * k_modes + b] * pkb;
-                            rp_kk += pka * r_inf[a * k_modes + b] * pkb;
-                        }
-                    }
-                    m_proj_diag[k] = mp_kk;
-                    r_proj_diag[k] = rp_kk;
-                }
-            }
             for k in 0..k_modes {
-                let m_res = (m0[k * k_modes + k] - m_proj_diag[k]).max(0.0);
-                let r_res = (r_inf[k * k_modes + k] - r_proj_diag[k])
+                let m_res = (m0[k * k_modes + k] - m_coupled_diag[k]).max(0.0);
+                let r_res = (r_inf[k * k_modes + k] - r_coupled_diag[k])
                     .max(0.15 * r_inf[k * k_modes + k])
                     .max(1e-6);
                 diag_m[k] = m_res;

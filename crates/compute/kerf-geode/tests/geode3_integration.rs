@@ -1,4 +1,4 @@
-//! End-to-end GEODE 4.0 integration tests covering:
+//! End-to-end GEODE 0006 integration tests covering:
 //! - JSON `manifest.config` & legacy `geode_hyper[32]` fallback, FP16/FP32 round-trip, v2/v3 rejection
 //! - Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle & split rigid-pair fusion
 //! - Track 7B 4-channel anisotropic EdgeMLP & Cosserat rod rotational stiffness
@@ -9,7 +9,7 @@
 //! - Track 11 Anderson–Duffin anisotropic edge sheaf & non-edge nodal grounding `d_ext`
 //! - Track 12 Galerkin Steiner V-cycle + FP64 coarsest Cholesky + collinear rank-5 line projection
 //! - Track 13 Bit-exact residual-free Head-1 SPD split & Stage-1 Level-0 momentum/DAT/GRU head
-//! - 2-domain (`ZeroModel` vs `GEODE 4.0`) fluid pressure guard and cloth IPC + Active-Manifold P-LBFGS.
+//! - 2-domain (`ZeroModel` vs `GEODE 0006`) fluid pressure guard and cloth IPC + Active-Manifold P-LBFGS.
 
 use kerf_geode::{
     build_geode_capsule, GeodeConfig, GeodeMetriplecticState, GeodeRuntime, GeodeWeights,
@@ -199,7 +199,9 @@ fn track7a_split_rigid_pair_and_native_6dof_fracture_and_cosserat_rod_spd() {
     let g_split: Vec<[f32; 3]> = (0..2 * nb)
         .map(|i| [((i as f32) * 0.9).sin(), -0.4, 0.2])
         .collect();
-    let op_split = rt.build_operator_from_graph(&split_graph, &g_split, None);
+    let op_split = rt
+        .build_operator_from_graph(&split_graph, &g_split, None)
+        .expect("sheaf operator");
     assert_spd_operator(&op_split, 2 * nb * 3, "Track7A-SplitRigidPairs");
 
     // 2. Native 6-DOF Timoshenko fracture / Cosserat rod layout (`dof_layout_6dof = true`)
@@ -237,7 +239,9 @@ fn track7a_split_rigid_pair_and_native_6dof_fracture_and_cosserat_rod_spd() {
     };
     let g_lin = vec![[0.5, -1.2, 0.3]; n6];
     let g_ang = vec![[0.1, 0.2, -0.4]; n6];
-    let op_native6 = rt.build_operator_from_graph(&native6_graph, &g_lin, Some(&g_ang));
+    let op_native6 = rt
+        .build_operator_from_graph(&native6_graph, &g_lin, Some(&g_ang))
+        .expect("sheaf operator");
     assert_spd_operator(&op_native6, n6 * 6, "Track7A-Native6Dof");
 }
 
@@ -311,7 +315,9 @@ fn track8_adaptive_rg_depth_scales_past_3_levels_with_closed_neumann_multiphase(
     let g_phys: Vec<[f32; 3]> = (0..n)
         .map(|i| [((i as f32) * 0.19).sin(), 0.0, 0.0])
         .collect();
-    let op = rt.build_operator_from_graph(&graph, &g_phys, None);
+    let op = rt
+        .build_operator_from_graph(&graph, &g_phys, None)
+        .expect("sheaf operator");
     assert!(
         op.num_levels() >= 4,
         "Track 8 adaptive RG should recurse to >= 4 levels on 256-node lattice, got {}",
@@ -820,8 +826,12 @@ fn track11_anderson_duffin_anisotropic_cloth_and_d_ext_grounding() {
     let mut graph_with_ext = graph_no_ext.clone();
     graph_with_ext.d_ext = Some(d_ext);
 
-    let op_no_ext = rt.build_operator_from_graph(&graph_no_ext, &g_zero, None);
-    let op_with_ext = rt.build_operator_from_graph(&graph_with_ext, &g_zero, None);
+    let op_no_ext = rt
+        .build_operator_from_graph(&graph_no_ext, &g_zero, None)
+        .expect("sheaf operator");
+    let op_with_ext = rt
+        .build_operator_from_graph(&graph_with_ext, &g_zero, None)
+        .expect("sheaf operator");
     assert_spd_operator(&op_no_ext, n * 3, "Track11-AnisoCloth-NoExt");
     assert_spd_operator(&op_with_ext, n * 3, "Track11-AnisoCloth-WithExt");
 
@@ -908,8 +918,12 @@ fn track12_galerkin_vcycle_collinear_rank5_rod_and_coarsest_cholesky() {
         dof_layout_6dof: false,
     };
     let g = vec![[0.0f32; 3]; n];
-    let op_v = rt_v.build_operator_from_graph(&graph, &g, None);
-    let op_add = rt_add.build_operator_from_graph(&graph, &g, None);
+    let op_v = rt_v
+        .build_operator_from_graph(&graph, &g, None)
+        .expect("sheaf operator");
+    let op_add = rt_add
+        .build_operator_from_graph(&graph, &g, None)
+        .expect("sheaf operator");
     assert!(
         op_v.num_levels() >= 3,
         "expected multi-level Galerkin hierarchy on 24-node collinear rod, got {}",
@@ -958,8 +972,12 @@ fn track13_residual_free_spd_invariance_and_stage1_momentum_gru() {
     let g_huge: Vec<[f32; 3]> = (0..n)
         .map(|i| [1.0e5 * (i as f32 + 1.0), -3.0e4, 7.0e4])
         .collect();
-    let op_zero = rt.build_operator_from_graph(&graph, &g_zero, None);
-    let op_huge = rt.build_operator_from_graph(&graph, &g_huge, Some(&g_huge));
+    let op_zero = rt
+        .build_operator_from_graph(&graph, &g_zero, None)
+        .expect("sheaf operator");
+    let op_huge = rt
+        .build_operator_from_graph(&graph, &g_huge, Some(&g_huge))
+        .expect("sheaf operator");
     let probe: Vec<f64> = (0..n * 3)
         .map(|i| ((i as f64) * 0.41 + 0.3).sin())
         .collect();
@@ -1124,7 +1142,7 @@ fn python_geode4_cross_language_parity() {
     let val: serde_json::Value = serde_json::from_str(&raw).expect("parse parity json");
 
     let kmdl_path = std::path::PathBuf::from(val["kmdl_path"].as_str().expect("kmdl_path"));
-    let rt = GeodeRuntime::load_file(&kmdl_path).expect("load Python-exported GEODE 4.0 .kmdl");
+    let rt = GeodeRuntime::load_file(&kmdl_path).expect("load Python-exported GEODE 0006 .kmdl");
 
     // Case 1: 4x4 anisotropic cloth + d_mass + d_ext + multi-level Galerkin V-cycle + coarsest Cholesky.
     let side = 4usize;
@@ -1187,7 +1205,9 @@ fn python_geode4_cross_language_parity() {
         dof_layout_6dof: false,
     };
     let g_zero = vec![[0.0f32; 3]; n];
-    let op = rt.build_operator_from_graph(&graph, &g_zero, None);
+    let op = rt
+        .build_operator_from_graph(&graph, &g_zero, None)
+        .expect("sheaf operator");
     let r_vec: Vec<f64> = val["r_vec"]
         .as_array()
         .unwrap()
@@ -1359,7 +1379,9 @@ fn python_geode4_cross_language_parity() {
         nullspace_zero_mean: None,
         dof_layout_6dof: false,
     };
-    let r_op = rt.build_operator_from_graph(&r_graph, &vec![[0.0; 3]; n_r], None);
+    let r_op = rt
+        .build_operator_from_graph(&r_graph, &vec![[0.0; 3]; n_r], None)
+        .expect("sheaf operator");
     let r_probe: Vec<f64> = val["rigid_probe"]
         .as_array()
         .unwrap()
@@ -1442,7 +1464,9 @@ fn python_geode4_cross_language_parity() {
         nullspace_zero_mean: None,
         dof_layout_6dof: false,
     };
-    let rod_op = rt.build_operator_from_graph(&rod_graph, &vec![[0.0; 3]; n_rod], None);
+    let rod_op = rt
+        .build_operator_from_graph(&rod_graph, &vec![[0.0; 3]; n_rod], None)
+        .expect("sheaf operator");
     let rod_probe: Vec<f64> = val["rod_probe"]
         .as_array()
         .unwrap()
@@ -1571,7 +1595,8 @@ fn geode_native_6dof_steiner_cantilever_beats_block_jacobi() {
     let cap = build_geode_capsule("kerf.geode.core", GeodeConfig::core(), true, 42).unwrap();
     let rt = GeodeRuntime::from_capsule(Arc::new(cap)).unwrap();
     let builder = |g: &PhysicsGraph, f: &[[f32; 3]]| -> Option<Box<dyn SpdOperator>> {
-        Some(Box::new(rt.build_operator_from_graph(g, f, None)))
+        rt.build_operator_from_graph(g, f, None)
+            .map(|op| Box::new(op) as Box<dyn SpdOperator>)
     };
     let rep_geo = w_geo.solve_static_equilibrium_with_preconditioner(Some(&builder));
 
@@ -1745,7 +1770,9 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
     assert_eq!(graph.rigid_pairs.as_ref().map(Vec::len), Some(4));
     assert_eq!(graph.d_rigid6.as_ref().map(Vec::len), Some(4));
     let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
-    let op = rt.build_operator_from_graph(&graph, &g_zero, None);
+    let op = rt
+        .build_operator_from_graph(&graph, &g_zero, None)
+        .expect("sheaf operator");
     let dof = graph.num_nodes * 3;
     let u: Vec<f64> = (0..dof).map(|i| ((i as f64) * 0.31).sin()).collect();
     let v: Vec<f64> = (0..dof).map(|i| ((i as f64) * 0.53).cos()).collect();
@@ -1812,8 +1839,12 @@ fn geode_world_arena_activates_track7a_d_rigid6_and_cosserat_rod_o3_reflection()
             [parity * (-f[0]), parity * f[1], parity * f[2]]
         })
         .collect();
-    let op1 = rt.build_operator_from_graph(&g1, &f1, None);
-    let op2 = rt.build_operator_from_graph(&g2, &f2, None);
+    let op1 = rt
+        .build_operator_from_graph(&g1, &f1, None)
+        .expect("sheaf operator");
+    let op2 = rt
+        .build_operator_from_graph(&g2, &f2, None)
+        .expect("sheaf operator");
     let n = g1.num_nodes;
     let x1: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.43).sin()).collect();
     let mut x2 = vec![0.0; n * 3];
@@ -1863,7 +1894,7 @@ fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
     assert!((GEODE_COARSEST_REG_FLOOR - 1e-7).abs() < 1e-12);
     assert!((GEODE_COARSEST_REG_SPAN - 1e-5).abs() < 1e-10);
 
-    // Clone a GEODE 0004 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
+    // Clone a GEODE 0006 Nano capsule and drive rg_gain_mlp, spd_head, and coarsest_reg_logit
     // to extreme +/-100 saturation; operator must stay finite, bounded, and strictly SPD.
     let cfg = GeodeConfig::nano();
     let base = build_geode_capsule("geode.t15.base", cfg, false, 15).expect("base capsule");
@@ -1923,8 +1954,12 @@ fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
         dof_layout_6dof: false,
     };
     let g_zero = vec![[0.0f32; 3]; n];
-    let op_pos = rt_pos.build_operator_from_graph(&graph, &g_zero, None);
-    let op_neg = rt_neg.build_operator_from_graph(&graph, &g_zero, None);
+    let op_pos = rt_pos
+        .build_operator_from_graph(&graph, &g_zero, None)
+        .expect("sheaf operator");
+    let op_neg = rt_neg
+        .build_operator_from_graph(&graph, &g_zero, None)
+        .expect("sheaf operator");
     assert_spd_operator(&op_pos, n * 3, "track15 +100 saturated");
     assert_spd_operator(&op_neg, n * 3, "track15 -100 saturated");
 
@@ -1951,9 +1986,11 @@ fn track15_rg_fixed_point_bounds_and_extreme_weights_spd() {
 }
 
 #[test]
-fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
+fn sheaf_nano_runtime_passes_spd_and_metriplectic_invariants() {
     use kerf_sim::accel::SubgridClosureState;
-    let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0004 Nano runtime");
+    let cap = build_geode_capsule("geode.sheaf.nano", GeodeConfig::nano(), true, 77)
+        .expect("GEODE 0006 Sheaf Nano capsule");
+    let rt = GeodeRuntime::from_capsule(Arc::new(cap)).expect("GEODE 0006 Sheaf Nano runtime");
     let n = 16usize;
     let mut edges = Vec::new();
     for i in 0..(n - 1) {
@@ -1988,8 +2025,10 @@ fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
         dof_layout_6dof: false,
     };
     let g_zero = vec![[0.0f32; 3]; n];
-    let op = rt.build_operator_from_graph(&graph, &g_zero, None);
-    assert_spd_operator(&op, n * 3, "embedded GEODE 0004 Nano");
+    let op = rt
+        .build_operator_from_graph(&graph, &g_zero, None)
+        .expect("sheaf operator");
+    assert_spd_operator(&op, n * 3, "GEODE 0006 Sheaf Nano");
 
     // Verify Track 10/19 Metriplectic SGS momentum conservation, energy passivity, and clumping_beta.
     let mut u_bricks: Vec<[f32; 3]> = (0..n)
@@ -2028,7 +2067,7 @@ fn embedded_nano_runtime_passes_spd_and_metriplectic_invariants() {
             0.2,
             Some(&mut sgs_state),
         )
-        .expect("embedded Nano SGS");
+        .expect("Sheaf Nano SGS");
     assert!(
         rep.momentum_drift < 1e-5,
         "momentum drift too high: {}",
@@ -2054,8 +2093,10 @@ fn track21_grade0_1dof_fast_path_and_unstructured_sss_above_4096() {
         solve_spd_scalar_pcg, PhysicsAccelerator, ScalarSpdPreconditioner, SparseSpdScalarSystem,
     };
 
+    let cap = build_geode_capsule("geode.track21.sheaf", GeodeConfig::core(), true, 42)
+        .expect("GEODE 0006 Sheaf capsule");
     let rt: Arc<dyn PhysicsAccelerator> =
-        Arc::new(GeodeRuntime::embedded_nano().expect("GEODE 0004 Nano"));
+        Arc::new(GeodeRuntime::from_capsule(Arc::new(cap)).expect("GEODE 0006 Sheaf runtime"));
 
     // 1. Exact agreement between native 1-DOF and 3-DOF lane-0 calls on RadiativeAniso & AcousticFlux
     for kind in [
@@ -2308,7 +2349,9 @@ fn parity_answer() -> Vec<f64> {
     let graph = parity_graph();
     let runtime = GeodeRuntime::from_capsule(Arc::new(parity_capsule())).expect("runtime");
     let r = parity_load(&graph);
-    let op = runtime.build_operator_from_graph(&graph, &vec![[0.0f32; 3]; graph.num_nodes], None);
+    let op = runtime
+        .build_operator_from_graph(&graph, &vec![[0.0f32; 3]; graph.num_nodes], None)
+        .expect("sheaf operator");
     let mut z = vec![0.0f64; r.len()];
     op.apply_spd(&r, &mut z).expect("apply");
     z
@@ -2354,4 +2397,312 @@ fn the_operator_is_the_one_the_model_is_trained_as() {
             z[i]
         );
     }
+}
+
+#[test]
+fn geode_0006_embedded_nano_pure_contract_and_python_parity() {
+    use kerf_geode::{build_geode_0006_capsule, GeodeFMConfig, MoriZwanzigConfig};
+    use kerf_geom::dec::{CellComplex, HodgeStar};
+    use kerf_sim::accel::{
+        solve_csr_pcg, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
+        DimensionlessOperatorSpec,
+    };
+
+    // 1. Embedded Nano must be a pure GEODE 0006 capsule (fm.* + mz.*, zero legacy 0004 Sheaf).
+    let rt = GeodeRuntime::embedded_nano().expect("pure GEODE 0006 embedded Nano");
+    assert!(!rt.weights().has_sheaf());
+    assert!(rt.weights().has_fm_deflation());
+    assert!(rt.weights().has_mori_zwanzig());
+    assert_eq!(rt.mori_zwanzig_dims(), Some((1, 4)));
+    assert!((rt.deflation_drift_tol().unwrap() - 0.15).abs() < 1e-6);
+    assert!(rt.prefers_hodge_aux());
+
+    // Legacy Sheaf hooks must gracefully return None (allowing ZeroModel / BNN SPD fallback).
+    let empty_graph = PhysicsGraph {
+        num_nodes: 4,
+        node_kind: vec![PhysicsNodeKind::Deformable; 4],
+        free_mask: vec![true; 4],
+        d_phys: vec![diag3(1.0); 4],
+        d_phys6: None,
+        d_mass: None,
+        d_ext: None,
+        stiff_ratio: vec![0.5; 4],
+        node_pos: None,
+        edges: Vec::new(),
+        rigid_pairs: None,
+        d_rigid6: None,
+        nullspace_zero_mean: None,
+        dof_layout_6dof: false,
+    };
+    assert!(rt
+        .build_graph_preconditioner(&empty_graph, &[[0.0; 3]; 4], None)
+        .is_none());
+
+    // 2. Cross-repo numerical parity: Rust Transolver-3 multi-head forward == Python geode/fm/transolver.py.
+    let n_fm = 6usize;
+    let mut feats = vec![0.0f32; n_fm * 12];
+    for i in 0..n_fm {
+        for j in 0..12 {
+            feats[i * 12 + j] = (0.37f64 * ((i * 12 + j + 1) as f64)).sin() as f32 * 0.5;
+        }
+    }
+    let cols = rt
+        .eval_fm_raw_basis(&feats, n_fm, AxiomMask::CHIP_PDE)
+        .expect("FM raw basis");
+    assert_eq!(cols.len(), 8);
+    let want_n0 = [
+        -0.2421286_f64,
+        -0.083563,
+        0.2134579,
+        -0.0264908,
+        -0.1341569,
+        -0.0589361,
+        -0.114763,
+        -0.5283711,
+    ];
+    let want_n5 = [
+        0.0437327_f64,
+        -0.1013043,
+        0.1976135,
+        0.1906681,
+        -0.1473859,
+        -0.2579005,
+        0.0624037,
+        -0.1533108,
+    ];
+    for c in 0..8 {
+        assert!(
+            (cols[c][0] - want_n0[c]).abs() < 1e-5,
+            "FM node 0 col {c} mismatch: rust={} py={}",
+            cols[c][0],
+            want_n0[c]
+        );
+        assert!(
+            (cols[c][5] - want_n5[c]).abs() < 1e-5,
+            "FM node 5 col {c} mismatch: rust={} py={}",
+            cols[c][5],
+            want_n5[c]
+        );
+    }
+
+    // 3. Cross-repo numerical parity: Rust MZ graph GENERIC midpoint == exact Python dense linear oracle.
+    let n_mz = 5usize;
+    let dz = 4usize;
+    let edges = vec![(0u32, 1), (1, 2), (2, 3), (3, 4), (4, 0), (0, 2)];
+    let q_c = vec![0.0; n_mz];
+    let mut p_c = vec![1.0, -0.5, 0.75, -1.25, 0.4];
+    let mut z_c: Vec<f64> = (0..n_mz * dz)
+        .map(|k| 0.1 * ((k % 5) as f64 - 2.0))
+        .collect();
+    let rep = rt
+        .apply_mori_zwanzig_closure(&q_c, &mut p_c, &mut z_c, &edges, 0.05)
+        .expect("MZ closure");
+    assert!(rep.verify_passivity(1e-11), "MZ passivity failed: {rep:?}");
+    let want_p1 = [
+        0.999888075_f64,
+        -0.499835969,
+        0.7497442,
+        -1.249756912,
+        0.399756655,
+    ];
+    let want_z1_0 = [-0.195173207_f64, -0.099691006, 0.008296271, 0.098793891];
+    for i in 0..n_mz {
+        assert!(
+            (p_c[i] - want_p1[i]).abs() < 1e-7,
+            "MZ p1[{i}] mismatch: rust={} py={}",
+            p_c[i],
+            want_p1[i]
+        );
+    }
+    for r in 0..dz {
+        assert!(
+            (z_c[r] - want_z1_0[r]).abs() < 1e-7,
+            "MZ z1[{r}] mismatch: rust={} py={}",
+            z_c[r],
+            want_z1_0[r]
+        );
+    }
+
+    // Empty edges (local-only B_z) must differ from non-empty graph edges when B_z_nbr != 0.
+    let mut p_local = vec![1.0, -0.5, 0.75, -1.25, 0.4];
+    let mut z_local: Vec<f64> = (0..n_mz * dz)
+        .map(|k| 0.1 * ((k % 5) as f64 - 2.0))
+        .collect();
+    let rep_loc = rt
+        .apply_mori_zwanzig_closure(&q_c, &mut p_local, &mut z_local, &[], 0.05)
+        .expect("MZ local-only");
+    assert!(rep_loc.verify_passivity(1e-11));
+    let graph_diff: f64 = p_c
+        .iter()
+        .zip(&p_local)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f64>();
+    assert!(
+        graph_diff > 1e-6,
+        "graph edge coupling B_z_nbr should affect state vs local-only: diff={graph_diff}"
+    );
+
+    // 4. Stiff dt adaptive substepping with large adversarial weights (no silent post-hoc rescaling).
+    let stiff_cap = ModelCapsule::builder("geode.mz.stiff", "0006", "geode")
+        .with_config(&GeodeConfig {
+            hidden_node: 0,
+            hidden_edge: 0,
+            use_multigrid: false,
+            use_sgs_flux_head: false,
+            fm_config: None,
+            mz_config: Some(MoriZwanzigConfig {
+                state_dim: 2,
+                internal_dim: 4,
+                hidden_dim: 8,
+                two_hop: true,
+                spd_floor: 1e-4,
+                dissipative_floor: 1e-5,
+            }),
+            ..GeodeConfig::nano()
+        })
+        .add_tensor_f32(
+            "mz.L_Q_raw",
+            vec![4, 4],
+            &[
+                3.0, 99.0, 99.0, 99.0, // upper triangle MUST be ignored by strict tril!
+                1.2, 2.5, 99.0, 99.0, //
+                -0.8, 0.9, 2.0, 99.0, //
+                0.4, -0.5, 1.1, 2.2,
+            ],
+        )
+        .add_tensor_f32(
+            "mz.A_J",
+            vec![4, 4],
+            &[
+                0.0, 4.0, -3.0, 2.0, -1.0, 0.0, 5.0, -2.5, 1.5, -2.0, 0.0, 3.5, -0.5, 1.0, -4.0,
+                0.0,
+            ],
+        )
+        .add_tensor_f32(
+            "mz.L_Rz_raw",
+            vec![4, 4],
+            &[
+                1.5, 50.0, 50.0, 50.0, 0.4, 1.2, 50.0, 50.0, -0.3, 0.5, 1.0, 50.0, 0.2, -0.4, 0.6,
+                1.1,
+            ],
+        )
+        .add_tensor_f32("mz.L_Rp_raw", vec![2, 2], &[0.5, 77.0, -0.2, 0.4])
+        .add_tensor_f32(
+            "mz.B_z",
+            vec![4, 2],
+            &[2.5, -1.5, 1.8, 2.2, -2.0, 1.4, 0.9, -2.1],
+        )
+        .add_tensor_f32(
+            "mz.B_z_nbr",
+            vec![4, 2],
+            &[3.0, -2.0, -1.5, 2.5, 2.0, 1.8, -2.2, 1.6],
+        )
+        .build()
+        .expect("stiff MZ capsule");
+    let stiff_rt = GeodeRuntime::from_capsule(Arc::new(stiff_cap)).expect("stiff MZ runtime");
+    assert_eq!(stiff_rt.mori_zwanzig_dims(), Some((2, 4)));
+    let mut p_stiff: Vec<f64> = (0..10).map(|i| ((i as f64) * 1.1).sin() * 3.0).collect();
+    let mut z_stiff = vec![0.0; 5 * 4];
+    for step in 0..20 {
+        let rep_s = stiff_rt
+            .apply_mori_zwanzig_closure(&[], &mut p_stiff, &mut z_stiff, &edges, 2.5)
+            .expect("stiff MZ");
+        assert!(
+            rep_s.verify_passivity(1e-9),
+            "stiff step {step} violated passivity: {rep_s:?}"
+        );
+    }
+
+    // 5. End-to-end BNN SPD PCG solve with embedded pure GEODE 0006 Nano + build_geode_0006_capsule.
+    let c = CellComplex::from_grid_2d(8, 8, 1.0, 1.0).expect("grid");
+    let hs = HodgeStar::unit(&c);
+    let k = c
+        .assemble_laplacian_0(&hs.star1, Some(&vec![0.25; c.n0]))
+        .expect("K");
+    let pos: Vec<[f32; 3]> = c
+        .node_pos
+        .iter()
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .collect();
+    let spec =
+        DimensionlessOperatorSpec::from_csr(&k, pos, vec![true; c.n0], 0, AxiomMask::POISSON)
+            .expect("spec");
+    let mut cache = AmortizedDeflationCache::new(rt.deflation_drift_tol().unwrap());
+    let v_null = vec![vec![1.0; c.n0]];
+    let basis = cache
+        .get_or_build(&spec, &rt, &v_null)
+        .expect("embedded Nano deflation basis")
+        .clone();
+    assert!(basis.rank >= 2);
+    let bnn = BnnDeflatedOperator::new(&spec, &basis, None, true);
+    let rhs: Vec<f64> = (0..c.n0).map(|i| 1.0 + 0.05 * (i % 7) as f64).collect();
+    let mut x = vec![0.0; c.n0];
+    let (_iters, rel_res) =
+        solve_csr_pcg(&k, &rhs, &mut x, Some(&bnn), None, 1e-10, 400).expect("pcg");
+    assert!(rel_res <= 1e-10, "BNN PCG residual too high: {rel_res}");
+
+    // Verify pure 0006 programmatic builder matches embedded Nano contract.
+    let prog = build_geode_0006_capsule(
+        "kerf.geode.0006.test",
+        Some(GeodeFMConfig::small()),
+        Some(MoriZwanzigConfig::default_closure()),
+        true,
+        123,
+    )
+    .expect("pure 0006 builder");
+    let prog_rt = GeodeRuntime::from_capsule(Arc::new(prog)).expect("pure 0006 runtime");
+    assert!(!prog_rt.weights().has_sheaf());
+    assert!(prog_rt.weights().has_fm_deflation());
+    assert!(prog_rt.weights().has_mori_zwanzig());
+
+    // 6. Pure 0006 embedded_nano must allocate & persist Mori-Zwanzig internal state across MAC steps.
+    let mut mz_state = rt
+        .create_subgrid_closure_state(8)
+        .expect("pure 0006 must allocate MZ subgrid closure state");
+    assert_eq!(mz_state.internal_state().unwrap().len(), 3 * 8 * 4);
+    assert_eq!(mz_state.internal_state_mut().unwrap().len(), 3 * 8 * 4);
+    let dims = [8, 8, 8];
+    let mut u_mac = vec![0.0f32; (dims[0] + 1) * dims[1] * dims[2]];
+    let mut v_mac = vec![0.0f32; dims[0] * (dims[1] + 1) * dims[2]];
+    let mut w_mac = vec![0.0f32; dims[0] * dims[1] * (dims[2] + 1)];
+    for (i, val) in u_mac.iter_mut().enumerate() {
+        *val = ((i as f32) * 0.37).sin() * 2.0;
+    }
+    for (i, val) in v_mac.iter_mut().enumerate() {
+        *val = ((i as f32) * 0.53).cos() * 1.5;
+    }
+    for (i, val) in w_mac.iter_mut().enumerate() {
+        *val = ((i as f32) * 0.29).sin() * 1.0;
+    }
+    let mut mac_state: Option<Box<dyn kerf_sim::accel::SubgridClosureState>> = None;
+    let rep1 = kerf_sim::fluid::apply_subgrid_closure_mac_velocities(
+        dims,
+        0.25,
+        0.02,
+        (&mut u_mac, &mut v_mac, &mut w_mac),
+        &rt,
+        &mut mac_state,
+    )
+    .expect("step 1 pure 0006 MZ MAC closure");
+    assert!(rep1.sgs_energy_after > 0.0, "step 1 should excite z_c");
+    assert!(
+        mac_state
+            .as_ref()
+            .and_then(|s| s.internal_state())
+            .is_some_and(|z| z.iter().any(|&v| v.abs() > 1e-6)),
+        "pure GEODE 0006 MAC step must persist non-zero MZ internal memory z_c"
+    );
+    let rep2 = kerf_sim::fluid::apply_subgrid_closure_mac_velocities(
+        dims,
+        0.25,
+        0.02,
+        (&mut u_mac, &mut v_mac, &mut w_mac),
+        &rt,
+        &mut mac_state,
+    )
+    .expect("step 2 pure 0006 MZ MAC closure");
+    assert!(
+        rep2.sgs_energy_before > 0.0,
+        "step 2 must observe persisted z_c energy from step 1: {rep2:?}"
+    );
 }

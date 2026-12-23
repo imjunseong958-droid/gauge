@@ -349,6 +349,9 @@ impl GeodeGpuRunner {
         weights: &GeodeWeights,
         prep: &GeodePreparedOp,
     ) -> Option<Level0GpuOutputs> {
+        if !weights.has_sheaf() {
+            return None;
+        }
         let gpu = kerf_gpu::shared()?;
         if gpu.is_failed() {
             return None;
@@ -415,7 +418,7 @@ impl GeodeGpuRunner {
             )),
         };
 
-        let sub = gpu.submit_checked("GEODE 0004 Level-0 SPD MLPs", |device, queue| {
+        let sub = gpu.submit_checked("GEODE 0006 Level-0 SPD MLPs", |device, queue| {
             queue.write_buffer(&scratch.u_buf, 0, bytemuck::bytes_of(&uni));
             queue.write_buffer(&scratch.in_buf, 0, bytemuck::cast_slice(&packed_in));
             let bg = scratch.bind_group_for(device, &pipes.layout, &up.slab, &up.offsets_buf)?;

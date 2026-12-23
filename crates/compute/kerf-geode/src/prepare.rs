@@ -14,7 +14,7 @@ use crate::sheaf_ops::{
     SurrogateOpWeights,
 };
 use crate::sheaf_rg::{build_amg_hierarchy, AmgHierarchy, AmgLevel};
-use crate::weights::{sigmoid_f32, GeodeWeights};
+use crate::weights::{sigmoid_f32, GeodeWeights, SheafWeights};
 use kerf_sim::accel::{MeshStepProblem, PhysicsGraph};
 use std::sync::Arc;
 
@@ -333,17 +333,25 @@ fn assemble_coarsest_chol(
     })
 }
 
-fn maybe_build_coarsest_chol(
-    weights: &GeodeWeights,
-    lvl: &AmgLevel,
+struct LevelBuildInputs<'a> {
     lvl_idx: usize,
     n_lvls: usize,
-    w_par: &[f32],
-    w_perp: &[f32],
-    w_rot: &[f32],
+    w_par: &'a [f32],
+    w_perp: &'a [f32],
+    w_rot: &'a [f32],
+    w_prol: &'a [f32],
+    inv_d: &'a [f32],
+    coarse_gain: f32,
+}
+
+fn maybe_build_coarsest_chol(
+    weights: &GeodeWeights,
+    sheaf: &SheafWeights,
+    lvl: &AmgLevel,
+    inp: &LevelBuildInputs<'_>,
 ) -> (Option<Vec<f64>>, Option<Vec<usize>>) {
     let cfg = &weights.cfg;
-    let is_coarsest = (lvl_idx + 1 == n_lvls) && cfg.use_multigrid;
+    let is_coarsest = (inp.lvl_idx + 1 == inp.n_lvls) && cfg.use_multigrid;
     if !(is_coarsest && cfg.use_coarsest_direct_solve && cfg.use_true_sheaf) {
         return (None, None);
     }
@@ -357,11 +365,11 @@ fn maybe_build_coarsest_chol(
         return (None, None);
     }
     let eps_l = GEODE_COARSEST_REG_FLOOR
-        + GEODE_COARSEST_REG_SPAN * f64::from(sigmoid_f32(weights.coarsest_reg_logit));
+        + GEODE_COARSEST_REG_SPAN * f64::from(sigmoid_f32(sheaf.coarsest_reg_logit));
     let w = SurrogateOpWeights {
-        w_par,
-        w_perp,
-        w_rot,
+        w_par: inp.w_par,
+        w_perp: inp.w_perp,
+        w_rot: inp.w_rot,
         inv_sqrt_deg: &[],
         use_aniso: cfg.use_anisotropic_edge,
         use_true_sheaf: cfg.use_true_sheaf,
@@ -373,34 +381,16 @@ fn maybe_build_coarsest_chol(
     }
 }
 
-struct LevelBuildInputs<'a> {
-    lvl_idx: usize,
-    n_lvls: usize,
-    w_par: &'a [f32],
-    w_perp: &'a [f32],
-    w_rot: &'a [f32],
-    w_prol: &'a [f32],
-    inv_d: &'a [f32],
-    coarse_gain: f32,
-}
-
 fn build_level_op_cache(
     weights: &GeodeWeights,
+    sheaf: &SheafWeights,
     lvl: AmgLevel,
     dec: DecodedSpdHeads,
     inp: LevelBuildInputs<'_>,
 ) -> LevelOpCache {
     let cfg = &weights.cfg;
     let is_coarsest = (inp.lvl_idx + 1 == inp.n_lvls) || !cfg.use_multigrid;
-    let (chol, fidx) = maybe_build_coarsest_chol(
-        weights,
-        &lvl,
-        inp.lvl_idx,
-        inp.n_lvls,
-        inp.w_par,
-        inp.w_perp,
-        inp.w_rot,
-    );
+    let (chol, fidx) = maybe_build_coarsest_chol(weights, sheaf, &lvl, &inp);
     let need_ops = !(is_coarsest && chol.is_some());
     let edge_pairs: Vec<(u32, u32)> = if need_ops {
         lvl.edges.iter().map(|e| (e.src, e.dst)).collect()
@@ -484,6 +474,7 @@ fn build_level_op_cache(
 /// w_prol)` and Level-0 residual-free `spd_raw` (`N * 5`) plus coarse RG levels `1..L`.
 pub(crate) fn finish_operator_with_level0(
     weights: &Arc<GeodeWeights>,
+    sheaf: &SheafWeights,
     prep: GeodePreparedOp,
     lvl0_edge_w: (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>),
     lvl0_spd_raw: &[f32],
@@ -515,6 +506,7 @@ pub(crate) fn finish_operator_with_level0(
                 / levels[l].num_nodes.max(1) as f32;
             coarse_gains[l] = compute_rg_coarse_gain(
                 weights,
+                sheaf,
                 l,
                 lvl_frac,
                 levels[l].num_nodes,
@@ -529,6 +521,7 @@ pub(crate) fn finish_operator_with_level0(
     let dec0 = decode_spd_heads(weights, lvl0_spd_raw, n0);
     caches.push(build_level_op_cache(
         weights,
+        sheaf,
         lvl0,
         dec0,
         LevelBuildInputs {
@@ -548,12 +541,14 @@ pub(crate) fn finish_operator_with_level0(
         let lvl_frac = l as f32 / (n_lvls.saturating_sub(1).max(1) as f32);
         let inv_d = compute_inv_sqrt_deg(&lvl);
         let e_feats = extract_edge_features_17(&lvl, lvl_frac);
-        let (w_par, w_perp, w_rot, w_prol) = eval_edge_mlp_cpu(weights, &e_feats, lvl.edges.len());
+        let (w_par, w_perp, w_rot, w_prol) =
+            eval_edge_mlp_cpu(weights, sheaf, &e_feats, lvl.edges.len());
         let n_feats = extract_node_features_15(&lvl, lvl_frac, n0);
-        let raw_spd = eval_spd_heads_cpu(weights, &n_feats, lvl.num_nodes);
+        let raw_spd = eval_spd_heads_cpu(weights, sheaf, &n_feats, lvl.num_nodes);
         let dec = decode_spd_heads(weights, &raw_spd, lvl.num_nodes);
         caches.push(build_level_op_cache(
             weights,
+            sheaf,
             lvl,
             dec,
             LevelBuildInputs {
@@ -592,11 +587,12 @@ pub(crate) fn finish_operator_with_level0(
 
 pub(crate) fn build_operator_cpu(
     weights: &Arc<GeodeWeights>,
+    sheaf: &SheafWeights,
     prep: GeodePreparedOp,
 ) -> GeodeLinearOperator {
     let n_edges = prep.hierarchy.levels[0].edges.len();
     let n_nodes = prep.hierarchy.levels[0].num_nodes;
-    let edge_w = eval_edge_mlp_cpu(weights, &prep.edge_feats_0, n_edges);
-    let spd_raw = eval_spd_heads_cpu(weights, &prep.node_feats_0, n_nodes);
-    finish_operator_with_level0(weights, prep, edge_w, &spd_raw)
+    let edge_w = eval_edge_mlp_cpu(weights, sheaf, &prep.edge_feats_0, n_edges);
+    let spd_raw = eval_spd_heads_cpu(weights, sheaf, &prep.node_feats_0, n_nodes);
+    finish_operator_with_level0(weights, sheaf, prep, edge_w, &spd_raw)
 }

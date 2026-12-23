@@ -280,7 +280,7 @@ fn cycle(
     let a = script.matrix(&pattern, &level.a_diag, &level.a_off);
     let w = script.numbers(level.w_fused.iter().copied());
     if at + 1 == levels.len() {
-        let logits = &weights.coarse_poly_logits;
+        let logits = weights.coarse_poly_logits();
         if at == 0 || logits.is_empty() || level.edge_pairs.is_empty() {
             let (first, left) = (script.vector(n), script.vector(n));
             out.push(combine(w, n, none, none, (1.0, from), first));
@@ -664,10 +664,15 @@ mod tests {
         if kerf_gpu::shared().is_none() {
             return;
         }
-        let geode = GeodeRuntime::embedded_nano().expect("the built-in model");
+        let cap =
+            crate::build_geode_capsule("geode.gpu.test", crate::GeodeConfig::core(), true, 42)
+                .expect("sheaf test capsule");
+        let geode = GeodeRuntime::from_capsule(std::sync::Arc::new(cap)).expect("sheaf runtime");
         for (around, across, reach) in [(128, 64, 0.1), (384, 192, 0.05)] {
             let system = torus(around, across, reach);
-            let operator = geode.build_operator_from_graph(&system.to_physics_graph(), &[], None);
+            let operator = geode
+                .build_operator_from_graph(&system.to_physics_graph(), &[], None)
+                .expect("sheaf operator");
             assert!(operator.num_levels() > 4, "{}", operator.num_levels());
             let rhs: Vec<f64> = (0..system.n)
                 .map(|i| system.mass[i] * if i % 7 < 3 { 1.0 } else { 0.1 })

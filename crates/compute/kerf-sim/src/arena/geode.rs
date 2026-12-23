@@ -15,12 +15,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::accel::{
-    PhysicsAccelerator, PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsNodeKind,
-    SimSolveResult, SolverBackendKind, SpdOperator,
-};
+use kerf_geom::dec::CsrMatrix;
 
-use super::sync::finalize_sheaf_graph;
+use crate::accel::{
+    AmortizedDeflationCache, OwnedBnnDeflatedOperator, PhysicsAccelerator, PhysicsCouplingKind,
+    PhysicsEdge, PhysicsGraph, PhysicsNodeKind, SimSolveError, SimSolveResult, SolverBackendKind,
+    SpdOperator,
+};
+use crate::port_hamiltonian::{ContactAlSsnConfig, ContactAlSsnSolution, MatrixFreeContactAlSsn};
+
+use super::sync::{finalize_sheaf_graph, graph_to_csr_and_floor};
 use super::{ArenaEventKind, BodyKind, NodeKind, WorldArena};
 
 /// Canonical 2-domain physics operator partition over [`WorldArena`].
@@ -281,11 +285,26 @@ impl WorldArena {
 
     /// Build a live SPD preconditioner directly over the active [`ArenaSolverDomain::Geode`]
     /// multiphysics graph (`to_geode_active_graph`) whenever a non-ZeroModel `accel` is supplied.
+    /// Automatically uses standalone `GEODE 0006` BNN SPD deflation when legacy Sheaf is absent.
     pub fn build_geode_active_operator(
         &self,
         extra_edges: &[PhysicsEdge],
         g_phys: &[[f32; 3]],
         accel: &dyn PhysicsAccelerator,
+    ) -> Option<SimSolveResult<(Box<dyn SpdOperator>, WorldArenaActiveGeodeMap)>> {
+        let mut one_shot = AmortizedDeflationCache::default();
+        self.build_geode_deflated_operator(extra_edges, g_phys, accel, &mut one_shot)
+    }
+
+    /// Build a `GEODE 0006` amortized BNN-deflated SPD preconditioner over the active
+    /// [`ArenaSolverDomain::Geode`] graph, composing cleanly with any local preconditioner or
+    /// running standalone when legacy Sheaf is absent.
+    pub fn build_geode_deflated_operator(
+        &self,
+        extra_edges: &[PhysicsEdge],
+        g_phys: &[[f32; 3]],
+        accel: &dyn PhysicsAccelerator,
+        cache: &mut AmortizedDeflationCache,
     ) -> Option<SimSolveResult<(Box<dyn SpdOperator>, WorldArenaActiveGeodeMap)>> {
         if accel.descriptor().kind == SolverBackendKind::ZeroModel {
             return None;
@@ -299,10 +318,69 @@ impl WorldArena {
         } else {
             vec![[0.0; 3]; graph.num_nodes]
         };
-        Some(
+        let local_op = match accel.build_graph_preconditioner(&graph, &g_slice, None) {
+            Some(Ok(op)) => Some(op),
+            Some(Err(e)) => return Some(Err(e)),
+            None => None,
+        };
+        if let Ok((_, spec, _)) = graph_to_csr_and_floor(&graph)
+            && let Some(basis) = cache.get_or_build(&spec, accel, &[]).cloned()
+        {
+            let bnn: Box<dyn SpdOperator> =
+                Box::new(OwnedBnnDeflatedOperator::new(spec, basis, local_op, true));
+            return Some(Ok((bnn, map)));
+        }
+        local_op.map(|op| Ok((op, map)))
+    }
+
+    /// Solve unilateral contact ($C u \ge g$) over this arena's active SPD multiphysics operator
+    /// via [`MatrixFreeContactAlSsn`], reusing `cache` for amortized `GEODE 0006` BNN deflation
+    /// and deriving the exact mass-inertia spectral floor $M/\Delta t^2$ for rigorous Prager–Synge
+    /// dual gap certification.
+    pub fn solve_unilateral_contact_al_ssn(
+        &self,
+        extra_edges: &[PhysicsEdge],
+        f_rhs: &[f64],
+        constraint: (&CsrMatrix, &[f64]),
+        accel: &dyn PhysicsAccelerator,
+        cache: &mut AmortizedDeflationCache,
+        cfg: ContactAlSsnConfig,
+    ) -> SimSolveResult<ContactAlSsnSolution> {
+        let (c_mat, gap) = constraint;
+        let (graph, _) = self.to_geode_active_graph(extra_edges);
+        if graph.num_nodes == 0 {
+            return Err(SimSolveError::InvalidInput(
+                "WorldArena has no active GEODE nodes for unilateral contact solve".to_owned(),
+            ));
+        }
+        let (k_mat, spec, mass_floor) = graph_to_csr_and_floor(&graph)?;
+        let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
+        let local_op = if accel.is_active() {
             accel
-                .build_graph_preconditioner(&graph, &g_slice, None)?
-                .map(|op| (op, map)),
+                .build_graph_preconditioner(&graph, &g_zero, None)
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let precond: Option<Box<dyn SpdOperator>> = if accel.is_active() {
+            if let Some(basis) = cache.get_or_build(&spec, accel, &[]).cloned() {
+                Some(Box::new(OwnedBnnDeflatedOperator::new(
+                    spec, basis, local_op, true,
+                )))
+            } else {
+                local_op
+            }
+        } else {
+            None
+        };
+        MatrixFreeContactAlSsn::solve_with_floor(
+            &k_mat,
+            f_rhs,
+            c_mat,
+            gap,
+            precond.as_deref(),
+            Some(&mass_floor),
+            cfg,
         )
     }
 
@@ -725,7 +803,9 @@ mod tests {
     use kerf_geom::lie::{Quat, Se3};
 
     use super::*;
-    use crate::accel::{SolverBackendKind, SolverDescriptor};
+    use crate::accel::{
+        DimensionlessOperatorSpec, MoriZwanzigClosureReport, SolverBackendKind, SolverDescriptor,
+    };
     use crate::arena::{ArenaEventKind, ArenaImpulseEvent, BodyKind};
     use crate::coupling::CoupledMultiphysicsWorld;
     use crate::rod::{CosseratRod, CosseratRodConfig};
@@ -1196,5 +1276,189 @@ mod tests {
             q > 0.0 && q.is_finite(),
             "Cross-Grade FSI operator must be SPD: {q}"
         );
+    }
+
+    #[test]
+    fn world_arena_wires_pure_0006_deflation_mori_zwanzig_and_al_ssn_contact() {
+        use crate::accel::DeflationBasis;
+
+        struct Pure0006ArenaAccel;
+        impl PhysicsAccelerator for Pure0006ArenaAccel {
+            fn descriptor(&self) -> SolverDescriptor {
+                SolverDescriptor {
+                    id: "test.geode.0006.arena".into(),
+                    name: "Pure0006Arena".into(),
+                    kind: SolverBackendKind::EmbeddedAccelerator,
+                    deterministic: true,
+                    version: "0006".into(),
+                }
+            }
+            fn build_deflation_basis(
+                &self,
+                op: &DimensionlessOperatorSpec,
+                v_null: &[Vec<f64>],
+            ) -> Option<SimSolveResult<DeflationBasis>> {
+                let col: Vec<f64> = (0..op.n).map(|i| 1.0 + 0.05 * (i as f64)).collect();
+                Some(DeflationBasis::from_raw_columns(
+                    op,
+                    &[col],
+                    v_null,
+                    1,
+                    2.0 / 3.0,
+                ))
+            }
+            fn mori_zwanzig_dims(&self) -> Option<(usize, usize)> {
+                Some((1, 2))
+            }
+            fn apply_mori_zwanzig_closure(
+                &self,
+                _q_c: &[f64],
+                p_c: &mut [f64],
+                z_c: &mut [f64],
+                edges: &[(u32, u32)],
+                dt: f64,
+            ) -> Option<MoriZwanzigClosureReport> {
+                assert!(!edges.is_empty(), "WorldArena must pass graph edges to MZ");
+                let e_before = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
+                // Orthogonal rotation across the first edge (transfers energy between unequal-mass
+                // nodes: raw m*v would violate physical KE, while mass-whitened sqrt(m)*v is exact!).
+                let (u, v) = (edges[0].0 as usize, edges[0].1 as usize);
+                let (c, s) = (0.6f64, 0.8f64);
+                let (pu, pv) = (p_c[u], p_c[v]);
+                p_c[u] = c * pu - s * pv;
+                p_c[v] = s * pu + c * pv;
+                let decay = (-0.5 * dt).exp();
+                for x in p_c.iter_mut() {
+                    *x *= decay;
+                }
+                for z in z_c.iter_mut() {
+                    *z *= decay;
+                }
+                let e_after = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
+                Some(MoriZwanzigClosureReport {
+                    energy_before: e_before,
+                    energy_after: e_after,
+                    internal_energy_before: 0.0,
+                    internal_energy_after: 0.0,
+                    dissipated_energy: (e_before - e_after).max(0.0),
+                    passive: e_after <= e_before + 1e-12,
+                })
+            }
+        }
+
+        let mut arena = WorldArena::new();
+        arena.header.dt = 1.0 / 60.0;
+        let cloth_spec = SurfaceMeshSpec::try_new(
+            vec![[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]],
+            vec![[0, 1, 2]],
+            DEFAULT_STEP_FLICKS,
+        )
+        .unwrap();
+        let coupled = CoupledMultiphysicsWorld {
+            cloth: Some((cloth_spec.clone(), cloth_spec.initial_state())),
+            ..CoupledMultiphysicsWorld::default()
+        };
+        arena.sync_from_coupled(&coupled, 1.0 / 60.0, 0, 0.0);
+        // Strongly non-uniform masses (125x contrast) and 3-axis velocities!
+        let masses = [0.2f32, 5.0, 25.0];
+        let vels = [[1.5f32, -2.0, 0.8], [-0.4, 1.2, -1.5], [0.9, 0.3, 1.1]];
+        for i in 0..3 {
+            arena.nodes.pos_mass[i][3] = masses[i];
+            arena.nodes.vel_param[i][..3].copy_from_slice(&vels[i]);
+        }
+        let extra = vec![
+            PhysicsEdge::new(
+                [0, 1],
+                50.0,
+                1.0,
+                [1.0, 0.0, 0.0],
+                0.0,
+                PhysicsCouplingKind::Elastic,
+                0.5,
+            ),
+            PhysicsEdge::new(
+                [0, 2],
+                50.0,
+                1.0,
+                [0.0, 0.0, 1.0],
+                0.0,
+                PhysicsCouplingKind::Elastic,
+                0.5,
+            ),
+        ];
+
+        // 1. Standalone GEODE 0006 BNN deflation without legacy Sheaf
+        let mut cache = AmortizedDeflationCache::default();
+        let (op, _) = arena
+            .build_geode_deflated_operator(&extra, &[], &Pure0006ArenaAccel, &mut cache)
+            .expect("pure 0006 BNN op")
+            .unwrap();
+        assert_eq!(cache.builds, 1);
+        let r = vec![1.0; 9];
+        let mut z = vec![0.0; 9];
+        op.apply_spd(&r, &mut z).unwrap();
+        assert!(r.iter().zip(&z).map(|(a, b)| a * b).sum::<f64>() > 0.0);
+
+        // 2. Unilateral AL-SSN contact solve over WorldArena reuses the same deflation cache!
+        let c_trip: Vec<(usize, usize, f64)> = (0..9).map(|i| (i, i, 1.0)).collect();
+        let c_mat = CsrMatrix::from_triplets(9, 9, &c_trip).unwrap();
+        let f_rhs = vec![-20.0; 9];
+        let gap = vec![-0.01; 9];
+        let sol = arena
+            .solve_unilateral_contact_al_ssn(
+                &extra,
+                &f_rhs,
+                (&c_mat, &gap),
+                &Pure0006ArenaAccel,
+                &mut cache,
+                ContactAlSsnConfig::default(),
+            )
+            .expect("arena AL-SSN contact");
+        assert!(sol.certified);
+        assert!(sol.max_penetration <= 1e-12);
+        assert_eq!(cache.builds, 1);
+        assert!(cache.hits >= 1);
+
+        // 3. Mori-Zwanzig closure updates all 3 velocity axes with exact physical KE passivity
+        //    under 125x unequal node masses.
+        let phys_ke = |a: &WorldArena| -> f64 {
+            (0..3)
+                .map(|i| {
+                    let m = f64::from(a.nodes.pos_mass[i][3]);
+                    let v = a.nodes.vel_param[i];
+                    0.5 * m
+                        * (f64::from(v[0]).powi(2)
+                            + f64::from(v[1]).powi(2)
+                            + f64::from(v[2]).powi(2))
+                })
+                .sum()
+        };
+        let ke_before = phys_ke(&arena);
+        let mut z_c = Vec::new();
+        let rep = arena
+            .step_mori_zwanzig_closure(&extra, &mut z_c, 0.02, &Pure0006ArenaAccel)
+            .expect("MZ closure");
+        let ke_after = phys_ke(&arena);
+        assert!(rep.verify_passivity(1e-9));
+        assert!(
+            (rep.energy_before - ke_before).abs() < 1e-5,
+            "mass-whitened energy_before must match exact physical KE: {} vs {}",
+            rep.energy_before,
+            ke_before
+        );
+        assert!(
+            ke_after <= ke_before + 1e-5 && (rep.energy_after - ke_after).abs() < 1e-5,
+            "physical KE must satisfy exact passivity under unequal masses: after={ke_after} before={ke_before} rep_after={}",
+            rep.energy_after
+        );
+        // 3 axes * 3 nodes * internal_dim(2) = 18
+        assert_eq!(z_c.len(), 3 * 3 * 2);
+        // Verify all 3 velocity axes (X, Y, Z) were updated on node 2 (pure damping node).
+        for axis in 0..3 {
+            assert!(
+                (arena.nodes.vel_param[2][axis] - vels[2][axis]).abs() > 1e-4,
+                "axis {axis} was not closed"
+            );
+        }
     }
 }

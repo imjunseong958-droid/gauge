@@ -751,3 +751,66 @@ pub(super) fn finalize_sheaf_graph(
         dof_layout_6dof: false,
     }
 }
+
+pub(super) fn graph_to_csr_and_floor(
+    graph: &PhysicsGraph,
+) -> crate::accel::SimSolveResult<(
+    kerf_geom::dec::CsrMatrix,
+    crate::accel::DimensionlessOperatorSpec,
+    Vec<f64>,
+)> {
+    let (n, d) = (graph.num_nodes, graph.num_nodes * 3);
+    let mut free_mask = Vec::with_capacity(d);
+    let mut node_pos = Vec::with_capacity(d);
+    let mut mass_floor = Vec::with_capacity(d);
+    let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(d * 3 + graph.edges.len() * 6);
+    for i in 0..n {
+        let is_free = graph.free_mask.get(i).copied().unwrap_or(true);
+        let pos = graph
+            .node_pos
+            .as_ref()
+            .and_then(|p| p.get(i).copied())
+            .unwrap_or([i as f32, 0.0, 0.0]);
+        let dm = graph
+            .d_mass
+            .as_ref()
+            .and_then(|m| m.get(i).copied())
+            .unwrap_or_else(|| graph.d_phys[i]);
+        for a in 0..3 {
+            free_mask.push(is_free);
+            node_pos.push(pos);
+            let m_ii = if is_free {
+                f64::from(dm[a * 3 + a]).max(1e-6)
+            } else {
+                1.0
+            };
+            mass_floor.push(m_ii);
+            triplets.push((3 * i + a, 3 * i + a, m_ii));
+        }
+    }
+    let mut axiom = crate::accel::AxiomMask::ELASTICITY;
+    for e in &graph.edges {
+        if matches!(
+            e.kind,
+            crate::accel::PhysicsCouplingKind::ScalarFlux
+                | crate::accel::PhysicsCouplingKind::FsiCouple
+        ) {
+            axiom = axiom | crate::accel::AxiomMask::POISSON;
+        }
+        let (u, v, k) = (e.src as usize, e.dst as usize, f64::from(e.stiffness));
+        if u >= n || v >= n || u == v || !(k.is_finite() && k > 0.0) {
+            continue;
+        }
+        for a in 0..3 {
+            let (du, dv) = (3 * u + a, 3 * v + a);
+            if free_mask[du] && free_mask[dv] {
+                triplets.extend([(du, du, k), (dv, dv, k), (du, dv, -k), (dv, du, -k)]);
+            }
+        }
+    }
+    let k_mat = kerf_geom::dec::CsrMatrix::from_triplets(d, d, &triplets)
+        .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
+    let spec =
+        crate::accel::DimensionlessOperatorSpec::from_csr(&k_mat, node_pos, free_mask, 0, axiom)?;
+    Ok((k_mat, spec, mass_floor))
+}

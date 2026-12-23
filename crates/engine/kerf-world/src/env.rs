@@ -669,9 +669,21 @@ pub struct SimEnv {
     pub(crate) field_kernel: Option<crate::sim_graph::CompiledFieldKernel>,
     /// Step-indexed shared `UnifiedLBVH` cache across LiDAR, CPU AOVs, and 4D acoustics.
     bvh_cache: crate::sensors_foley::StepBvhCache,
+    /// Amortized `GEODE 0006` BNN deflation basis cache reused across Real2Sim and PDE solves.
+    pub(crate) deflation_cache: kerf_sim::accel::AmortizedDeflationCache,
 }
 
 impl SimEnv {
+    /// Read-only access to this environment's amortized `GEODE 0006` deflation cache.
+    pub fn deflation_cache(&self) -> &kerf_sim::accel::AmortizedDeflationCache {
+        &self.deflation_cache
+    }
+
+    /// Mutable access to this environment's amortized `GEODE 0006` deflation cache.
+    pub fn deflation_cache_mut(&mut self) -> &mut kerf_sim::accel::AmortizedDeflationCache {
+        &mut self.deflation_cache
+    }
+
     /// Construct a new closed-loop environment from `spec` (initialized with default seed `0`).
     pub fn new(spec: EnvSpec) -> Result<Self> {
         let field_kernel = match spec.field_wrangle.as_deref().map(str::trim) {
@@ -756,6 +768,7 @@ impl SimEnv {
             last_momentum_residual: 0.0,
             field_kernel,
             bvh_cache: crate::sensors_foley::StepBvhCache::default(),
+            deflation_cache: kerf_sim::accel::AmortizedDeflationCache::default(),
             spec,
             base_skeleton,
             rest_robot_geo,

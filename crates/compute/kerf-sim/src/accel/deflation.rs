@@ -16,7 +16,6 @@
 //!   refreshing only on topology change or Grassmannian subspace drift.
 
 use kerf_geom::dec::CsrMatrix;
-use kerf_geom::linalg::solve_spd;
 use serde::{Deserialize, Serialize};
 
 use super::{apply_spd_guarded, PhysicsAccelerator, SimSolveError, SimSolveResult, SpdOperator};
@@ -196,7 +195,15 @@ impl DimensionlessOperatorSpec {
         })
     }
 
-    /// Extract 12 dimensionless $O(3)$-invariant per-DOF features matching `GEODE_FM_NODE_FEATURES = 12`.
+    /// Extract 12 dimensionless translation- and scale-invariant per-DOF features matching
+    /// `GEODE_FM_NODE_FEATURES = 12` (canonical contract shared with `geode/fm/whitening.py`):
+    /// - `[0..3]`: bbox-normalized coords in `[-1, 1]` (`0.0` along any degenerate axis `span < 1e-9`)
+    /// - `[3]`: `clamp(log10(D_ii / med_free_D), -8, 8) / 8`
+    /// - `[4]`: `clamp(ln_1p(off_sum) / 3, 0, 2)`
+    /// - `[5]`: `clamp(ln_1p(deg) / 4, 0, 2)`
+    /// - `[6]`: `clamp(max_off / (mean_off + 1e-6) - 1, 0, 8) / 4`
+    /// - `[7]`: `free_mask` (`1.0` free, `0.0` pinned)
+    /// - `[8..12]`: one-hot `cochain_grade` (`0..=3`)
     pub fn extract_node_features_12(&self) -> Vec<f32> {
         let n = self.n;
         let mut lo = [f32::INFINITY; 3];
@@ -214,6 +221,9 @@ impl DimensionlessOperatorSpec {
             .filter(|&(_, &f)| f)
             .map(|(&d, _)| d)
             .collect();
+        if diag_sorted.is_empty() {
+            diag_sorted.extend_from_slice(&self.d_diag);
+        }
         diag_sorted.sort_by(f64::total_cmp);
         let med_d = diag_sorted
             .get(diag_sorted.len() / 2)
@@ -221,50 +231,46 @@ impl DimensionlessOperatorSpec {
             .unwrap_or(1.0)
             .max(1e-18);
 
-        let grade_norm = f32::from(self.cochain_grade) / 3.0;
-        let log_n = (n.max(1) as f32).ln() / 16.0;
+        let grade_idx = usize::from(self.cochain_grade.min(3));
         let mut out = vec![0.0f32; n * 12];
         for i in 0..n {
             let p = self.node_pos[i];
             let mut x_hat = [0.0f32; 3];
             for a in 0..3 {
-                let span = (hi[a] - lo[a]).max(1e-6);
-                x_hat[a] = 2.0 * (p[a] - lo[a]) / span - 1.0;
+                let span = hi[a] - lo[a];
+                x_hat[a] = if span < 1e-9 {
+                    0.0
+                } else {
+                    2.0 * (p[a] - lo[a]) / span - 1.0
+                };
             }
-            let log_d = ((self.d_diag[i].max(1e-18) / med_d).log10() as f32).clamp(-8.0, 8.0);
+            let log_d = ((self.d_diag[i].max(1e-18) / med_d).log10()).clamp(-8.0, 8.0) / 8.0;
             let mut deg = 0usize;
-            let mut abs_sum = 0.0f64;
-            let mut signed_sum = 0.0f64;
+            let mut off_sum = 0.0f64;
             let mut max_off = 0.0f64;
-            let mut sq_sum = 0.0f64;
             for idx in self.k_tilde.row_ptr[i]..self.k_tilde.row_ptr[i + 1] {
                 if self.k_tilde.col_idx[idx] == i {
                     continue;
                 }
-                let v = self.k_tilde.vals[idx];
-                let a = v.abs();
-                deg += 1;
-                abs_sum += a;
-                signed_sum += v;
-                max_off = max_off.max(a);
-                sq_sum += a * a;
+                let a = self.k_tilde.vals[idx].abs();
+                if a > 1e-15 {
+                    deg += 1;
+                    off_sum += a;
+                    max_off = max_off.max(a);
+                }
             }
-            let deg_f = deg.max(1) as f64;
-            let mean_off = abs_sum / deg_f;
-            let std_off = (sq_sum / deg_f - mean_off * mean_off).max(0.0).sqrt();
+            let mean_off = off_sum / (deg.max(1) as f64);
+            let aniso = ((max_off / (mean_off + 1e-6)) - 1.0).clamp(0.0, 8.0) / 4.0;
             let base = i * 12;
             out[base] = x_hat[0];
             out[base + 1] = x_hat[1];
             out[base + 2] = x_hat[2];
-            out[base + 3] = log_d / 8.0;
-            out[base + 4] = if self.free_mask[i] { 1.0 } else { 0.0 };
-            out[base + 5] = (deg as f32 / 12.0).clamp(0.0, 2.0);
-            out[base + 6] = max_off.clamp(0.0, 2.0) as f32;
-            out[base + 7] = mean_off.clamp(0.0, 2.0) as f32;
-            out[base + 8] = std_off.clamp(0.0, 2.0) as f32;
-            out[base + 9] = (1.0 + signed_sum).clamp(-2.0, 2.0) as f32;
-            out[base + 10] = grade_norm;
-            out[base + 11] = log_n;
+            out[base + 3] = log_d as f32;
+            out[base + 4] = (off_sum.ln_1p() / 3.0).clamp(0.0, 2.0) as f32;
+            out[base + 5] = ((deg as f64).ln_1p() / 4.0).clamp(0.0, 2.0) as f32;
+            out[base + 6] = aniso as f32;
+            out[base + 7] = if self.free_mask[i] { 1.0 } else { 0.0 };
+            out[base + 8 + grade_idx] = 1.0;
         }
         out
     }
@@ -289,8 +295,32 @@ impl DimensionlessOperatorSpec {
     }
 }
 
+fn factor_spd_cholesky(a: &[f64], r: usize) -> Option<Vec<f64>> {
+    if r == 0 || a.len() != r * r {
+        return None;
+    }
+    let mut l = vec![0.0f64; r * r];
+    for i in 0..r {
+        for j in 0..=i {
+            let mut sum = a[i * r + j];
+            for k in 0..j {
+                sum -= l[i * r + k] * l[j * r + k];
+            }
+            if i == j {
+                if !(sum.is_finite() && sum > 1e-18) {
+                    return None;
+                }
+                l[i * r + j] = sum.sqrt();
+            } else {
+                l[i * r + j] = sum / l[j * r + j];
+            }
+        }
+    }
+    Some(l)
+}
+
 /// Smoothed low-rank deflation subspace $V_s = (I - \omega \tilde{K})^{\nu_s} [V_{\text{null}}, V_\theta]$
-/// with cached $\tilde{K} V_s$ and exact FP64 Galerkin matrix $E = V_s^\top \tilde{K} V_s$.
+/// with cached $\tilde{K} V_s$ and pre-factorized FP64 Galerkin Cholesky factor $E = L L^\top$.
 #[derive(Clone, Debug)]
 pub struct DeflationBasis {
     pub n: usize,
@@ -301,10 +331,69 @@ pub struct DeflationBasis {
     pub k_v_smoothed: Vec<f64>,
     /// Symmetric positive-definite `rank x rank` Galerkin matrix $E = V_s^\top \tilde{K} V_s$.
     pub e_mat: Vec<f64>,
+    /// Pre-factorized lower-triangular Cholesky factor `L` (`rank x rank`) satisfying $E = L L^\top$.
+    pub e_chol: Vec<f64>,
     pub operator_hash: u64,
 }
 
 impl DeflationBasis {
+    fn assemble_galerkin(
+        op: &DimensionlessOperatorSpec,
+        v_smoothed: &[f64],
+        rank: usize,
+    ) -> SimSolveResult<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let n = op.n;
+        let mut kv_buf = vec![0.0f64; n];
+        let mut k_v_smoothed = Vec::with_capacity(rank * n);
+        for c in 0..rank {
+            let col = &v_smoothed[c * n..(c + 1) * n];
+            op.k_tilde
+                .apply(col, &mut kv_buf)
+                .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+            for (kvi, &f) in kv_buf.iter_mut().zip(&op.free_mask) {
+                if !f {
+                    *kvi = 0.0;
+                }
+            }
+            k_v_smoothed.extend_from_slice(&kv_buf);
+        }
+        let mut e_mat = vec![0.0f64; rank * rank];
+        for i in 0..rank {
+            let vi = &v_smoothed[i * n..(i + 1) * n];
+            for j in i..rank {
+                let kvj = &k_v_smoothed[j * n..(j + 1) * n];
+                let val: f64 = vi.iter().zip(kvj).map(|(&a, &b)| a * b).sum();
+                e_mat[i * rank + j] = val;
+                e_mat[j * rank + i] = val;
+            }
+            if e_mat[i * rank + i] < 1e-12 {
+                e_mat[i * rank + i] = 1e-12;
+            }
+        }
+        let e_chol = if rank == 0 {
+            Vec::new()
+        } else {
+            factor_spd_cholesky(&e_mat, rank).unwrap_or_else(|| {
+                let mut reg = e_mat.clone();
+                let trace_scale = (0..rank)
+                    .map(|i| reg[i * rank + i].abs())
+                    .sum::<f64>()
+                    .max(1.0)
+                    / (rank as f64);
+                for shift in [1e-12, 1e-9, 1e-6, 1e-3] {
+                    for i in 0..rank {
+                        reg[i * rank + i] = e_mat[i * rank + i] + shift * trace_scale;
+                    }
+                    if let Some(l) = factor_spd_cholesky(&reg, rank) {
+                        return l;
+                    }
+                }
+                Vec::new()
+            })
+        };
+        Ok((k_v_smoothed, e_mat, e_chol))
+    }
+
     /// Build a smoothed, orthonormalized [`DeflationBasis`] from deterministic near-nullspace
     /// columns `v_null` and learned/candidate columns `raw_cols`.
     pub fn from_raw_columns(
@@ -359,31 +448,10 @@ impl DeflationBasis {
 
         let rank = basis_cols.len();
         let mut v_smoothed = Vec::with_capacity(rank * n);
-        let mut k_v_smoothed = Vec::with_capacity(rank * n);
         for col in &basis_cols {
             v_smoothed.extend_from_slice(col);
-            let _ = op.k_tilde.apply(col, &mut kv_buf);
-            for (kvi, &f) in kv_buf.iter_mut().zip(&op.free_mask) {
-                if !f {
-                    *kvi = 0.0;
-                }
-            }
-            k_v_smoothed.extend_from_slice(&kv_buf);
         }
-
-        let mut e_mat = vec![0.0f64; rank * rank];
-        for i in 0..rank {
-            let vi = &v_smoothed[i * n..(i + 1) * n];
-            for j in i..rank {
-                let kvj = &k_v_smoothed[j * n..(j + 1) * n];
-                let val: f64 = vi.iter().zip(kvj).map(|(&a, &b)| a * b).sum();
-                e_mat[i * rank + j] = val;
-                e_mat[j * rank + i] = val;
-            }
-            if e_mat[i * rank + i] < 1e-12 {
-                e_mat[i * rank + i] = 1e-12;
-            }
-        }
+        let (k_v_smoothed, e_mat, e_chol) = Self::assemble_galerkin(op, &v_smoothed, rank)?;
 
         Ok(Self {
             n,
@@ -391,23 +459,65 @@ impl DeflationBasis {
             v_smoothed,
             k_v_smoothed,
             e_mat,
+            e_chol,
             operator_hash: op.material_hash,
         })
     }
 
-    /// Solve the small `rank x rank` Galerkin system $E \alpha = y$ in FP64 via Cholesky.
-    #[inline]
-    pub fn solve_galerkin(&self, y: &[f64]) -> Option<Vec<f64>> {
-        if self.rank == 0 || y.len() != self.rank {
-            return None;
+    /// Re-project the cached orthonormal subspace $V_s$ onto an updated operator `op` with the
+    /// same topology, refreshing $\tilde{K}_t V_s$, $E_t = V_s^\top \tilde{K}_t V_s$, and its
+    /// pre-factorized Cholesky factor $L_t$ in $O(r \cdot \text{nnz} + r^3)$.
+    pub fn reproject(&mut self, op: &DimensionlessOperatorSpec) -> SimSolveResult<()> {
+        if op.n != self.n {
+            return Err(SimSolveError::InvalidInput(
+                "DeflationBasis::reproject dimension mismatch".to_owned(),
+            ));
         }
-        let mut a = self.e_mat.clone();
-        let mut b = y.to_vec();
-        solve_spd(&mut a, self.rank, &mut b).then_some(b)
+        let (k_v_smoothed, e_mat, e_chol) =
+            Self::assemble_galerkin(op, &self.v_smoothed, self.rank)?;
+        self.k_v_smoothed = k_v_smoothed;
+        self.e_mat = e_mat;
+        self.e_chol = e_chol;
+        self.operator_hash = op.material_hash;
+        Ok(())
     }
 
-    /// Compute Grassmannian subspace drift $\|\tilde{K}_t V_s - V_s (V_s^\top \tilde{K}_t V_s)\|_F / \|V_s\|_F$
-    /// to decide whether a cached deflation basis can be amortized across evolving operators.
+    /// Solve the small `rank x rank` Galerkin system $E \alpha = y$ in $O(r^2)$ using the
+    /// pre-factorized FP64 Cholesky factor $E = L L^\top$.
+    #[inline]
+    pub fn solve_galerkin(&self, y: &[f64]) -> Option<Vec<f64>> {
+        let r = self.rank;
+        if r == 0 || y.len() != r || self.e_chol.len() != r * r {
+            return None;
+        }
+        let mut x = y.to_vec();
+        // Forward substitution: L w = y
+        for i in 0..r {
+            let mut sum = x[i];
+            for k in 0..i {
+                sum -= self.e_chol[i * r + k] * x[k];
+            }
+            let d = self.e_chol[i * r + i];
+            if !(d > 1e-18 && d.is_finite()) {
+                return None;
+            }
+            x[i] = sum / d;
+        }
+        // Back substitution: L^T alpha = w
+        for i in (0..r).rev() {
+            let mut sum = x[i];
+            for k in (i + 1)..r {
+                sum -= self.e_chol[k * r + i] * x[k];
+            }
+            x[i] = sum / self.e_chol[i * r + i];
+        }
+        x.iter().all(|v| v.is_finite()).then_some(x)
+    }
+
+    /// Compute relative subspace operator drift
+    /// $\|(\tilde{K}_t - \tilde{K}_0) V_s\|_F / \|\tilde{K}_0 V_s\|_F$
+    /// to decide whether a cached deflation basis can be re-projected and amortized across
+    /// evolving operators (identically `0.0` when $\tilde{K}_t == \tilde{K}_0$).
     pub fn grassmann_drift(&self, op: &DimensionlessOperatorSpec) -> f64 {
         if self.rank == 0 || op.n != self.n {
             return f64::INFINITY;
@@ -415,23 +525,25 @@ impl DeflationBasis {
         let n = self.n;
         let r = self.rank;
         let mut kv = vec![0.0f64; n];
-        let mut drift_sq = 0.0f64;
+        let mut diff_sq = 0.0f64;
+        let mut base_sq = 0.0f64;
         for c in 0..r {
             let vc = &self.v_smoothed[c * n..(c + 1) * n];
+            let kv0 = &self.k_v_smoothed[c * n..(c + 1) * n];
             if op.k_tilde.apply(vc, &mut kv).is_err() {
                 return f64::INFINITY;
             }
-            let mut rem = kv.clone();
-            for j in 0..r {
-                let vj = &self.v_smoothed[j * n..(j + 1) * n];
-                let proj: f64 = vj.iter().zip(&kv).map(|(&a, &b)| a * b).sum();
-                for (ri, &vji) in rem.iter_mut().zip(vj) {
-                    *ri -= proj * vji;
-                }
+            for i in 0..n {
+                let kvt = if op.free_mask[i] { kv[i] } else { 0.0 };
+                let d = kvt - kv0[i];
+                diff_sq += d * d;
+                base_sq += kv0[i] * kv0[i];
             }
-            drift_sq += rem.iter().map(|x| x * x).sum::<f64>();
         }
-        (drift_sq / (r as f64)).sqrt()
+        if base_sq <= 1e-30 {
+            return if diff_sq <= 1e-30 { 0.0 } else { f64::INFINITY };
+        }
+        (diff_sq / base_sq).sqrt()
     }
 }
 
@@ -606,6 +718,44 @@ impl SpdOperator for BnnDeflatedOperator<'_> {
     }
 }
 
+/// Owned wrapper around [`BnnDeflatedOperator`] implementing `'static` [`SpdOperator`] so
+/// drivers (`PreconditionedVariationalDriver`, `WorldArena`) can box a GEODE 0006 BNN-deflated
+/// preconditioner (standalone or composed with a local SPD smoother).
+pub struct OwnedBnnDeflatedOperator {
+    pub op: DimensionlessOperatorSpec,
+    pub basis: DeflationBasis,
+    pub local_precond: Option<Box<dyn SpdOperator>>,
+    pub physical_space: bool,
+}
+
+impl OwnedBnnDeflatedOperator {
+    pub fn new(
+        op: DimensionlessOperatorSpec,
+        basis: DeflationBasis,
+        local_precond: Option<Box<dyn SpdOperator>>,
+        physical_space: bool,
+    ) -> Self {
+        Self {
+            op,
+            basis,
+            local_precond,
+            physical_space,
+        }
+    }
+}
+
+impl SpdOperator for OwnedBnnDeflatedOperator {
+    fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+        BnnDeflatedOperator::new(
+            &self.op,
+            &self.basis,
+            self.local_precond.as_deref(),
+            self.physical_space,
+        )
+        .apply_spd(r, z_out)
+    }
+}
+
 /// Amortized cache reusing one `GEODE 0006` [`DeflationBasis`] across multiple forward timesteps,
 /// Newton/contact solves, and reverse-mode IFT adjoint solves ($K^\top \lambda = g$).
 #[derive(Clone, Debug)]
@@ -613,52 +763,84 @@ pub struct AmortizedDeflationCache {
     basis: Option<DeflationBasis>,
     topology_hash: u64,
     material_hash: u64,
+    cumulative_drift: f64,
+    custom_drift_tol: bool,
     pub drift_tol: f64,
     pub builds: usize,
     pub hits: usize,
+    pub reprojections: usize,
 }
 
 impl Default for AmortizedDeflationCache {
     fn default() -> Self {
-        Self::new(0.15)
+        Self {
+            basis: None,
+            topology_hash: 0,
+            material_hash: 0,
+            cumulative_drift: 0.0,
+            custom_drift_tol: false,
+            drift_tol: 0.15,
+            builds: 0,
+            hits: 0,
+            reprojections: 0,
+        }
     }
 }
 
 impl AmortizedDeflationCache {
     pub fn new(drift_tol: f64) -> Self {
         Self {
-            basis: None,
-            topology_hash: 0,
-            material_hash: 0,
+            custom_drift_tol: true,
             drift_tol: drift_tol.max(1e-4),
-            builds: 0,
-            hits: 0,
+            ..Self::default()
         }
     }
 
     pub fn invalidate(&mut self) {
         self.basis = None;
+        self.cumulative_drift = 0.0;
     }
 
     pub fn cached_basis(&self) -> Option<&DeflationBasis> {
         self.basis.as_ref()
     }
 
-    /// Return the cached [`DeflationBasis`] if `op` has matching topology and Grassmann drift
-    /// below `self.drift_tol`; otherwise query `accel.build_deflation_basis(op)` (or build a
-    /// deterministic `v_null` basis if non-empty) and cache it.
+    /// Return the cached [`DeflationBasis`] if `op` has matching topology and relative subspace
+    /// drift below tolerance — re-projecting $\tilde{K}_t V_s$, $E_t$, and its Cholesky factor
+    /// whenever `material_hash` changes within tolerance — otherwise query
+    /// `accel.build_deflation_basis(op)` (or build a deterministic `v_null` basis if non-empty).
     pub fn get_or_build(
         &mut self,
         op: &DimensionlessOperatorSpec,
         accel: &dyn PhysicsAccelerator,
         v_null: &[Vec<f64>],
     ) -> Option<&DeflationBasis> {
-        if let Some(ref b) = self.basis
-            && self.topology_hash == op.topology_hash
-            && (self.material_hash == op.material_hash || b.grassmann_drift(op) <= self.drift_tol)
+        let eff_tol = if self.custom_drift_tol {
+            self.drift_tol
+        } else {
+            accel
+                .deflation_drift_tol()
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .unwrap_or(self.drift_tol)
+        };
+        if self.topology_hash == op.topology_hash
+            && let Some(ref mut b) = self.basis
         {
-            self.hits += 1;
-            return self.basis.as_ref();
+            if self.material_hash == op.material_hash {
+                self.hits += 1;
+                return self.basis.as_ref();
+            }
+            let step_drift = b.grassmann_drift(op);
+            if step_drift.is_finite()
+                && self.cumulative_drift + step_drift <= eff_tol
+                && b.reproject(op).is_ok()
+            {
+                self.material_hash = op.material_hash;
+                self.cumulative_drift += step_drift;
+                self.hits += 1;
+                self.reprojections += 1;
+                return self.basis.as_ref();
+            }
         }
         let built = match accel.build_deflation_basis(op, v_null) {
             Some(Ok(b)) if b.rank > 0 => Some(b),
@@ -672,11 +854,13 @@ impl AmortizedDeflationCache {
         if let Some(b) = built {
             self.topology_hash = op.topology_hash;
             self.material_hash = op.material_hash;
+            self.cumulative_drift = 0.0;
             self.builds += 1;
             self.basis = Some(b);
             self.basis.as_ref()
         } else {
             self.basis = None;
+            self.cumulative_drift = 0.0;
             None
         }
     }
@@ -686,196 +870,16 @@ impl AmortizedDeflationCache {
     pub fn store(&mut self, op: &DimensionlessOperatorSpec, basis: DeflationBasis) {
         self.topology_hash = op.topology_hash;
         self.material_hash = op.material_hash;
+        self.cumulative_drift = 0.0;
         self.builds += 1;
         self.basis = Some(basis);
-    }
-}
-
-/// SPD-guarded Preconditioned Conjugate Gradient on any symmetric positive-definite [`CsrMatrix`]
-/// with automatic Jacobi fallback if a supplied [`SpdOperator`] violates $r^\top z > 0$.
-pub fn solve_csr_pcg(
-    k: &CsrMatrix,
-    rhs: &[f64],
-    x_out: &mut [f64],
-    precond: Option<&dyn SpdOperator>,
-    free_mask: Option<&[bool]>,
-    tol: f64,
-    max_iters: usize,
-) -> SimSolveResult<(usize, f64)> {
-    let n = k.n_rows;
-    if k.n_cols != n || rhs.len() != n || x_out.len() != n {
-        return Err(SimSolveError::InvalidInput(
-            "solve_csr_pcg dimension mismatch".to_owned(),
-        ));
-    }
-    let diag = k.diagonal();
-    let inv_diag: Vec<f64> = (0..n)
-        .map(|i| {
-            let is_free = free_mask.is_none_or(|m| m.get(i).copied().unwrap_or(true));
-            if is_free && diag[i].is_finite() && diag[i] > 1e-18 {
-                1.0 / diag[i]
-            } else {
-                0.0
-            }
-        })
-        .collect();
-
-    let mut r = vec![0.0f64; n];
-    let mut kx = vec![0.0f64; n];
-    k.apply(x_out, &mut kx)
-        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-    let mut b_sq = 0.0f64;
-    let mut r_sq = 0.0f64;
-    for i in 0..n {
-        let is_free = free_mask.is_none_or(|m| m.get(i).copied().unwrap_or(true));
-        if is_free {
-            b_sq += rhs[i] * rhs[i];
-            r[i] = rhs[i] - kx[i];
-            r_sq += r[i] * r[i];
-        } else {
-            r[i] = 0.0;
-        }
-    }
-    let b_norm = b_sq.sqrt();
-    if b_norm <= 1e-18 || r_sq.sqrt() <= tol * b_norm {
-        return Ok((
-            0,
-            if b_norm > 1e-18 {
-                r_sq.sqrt() / b_norm
-            } else {
-                0.0
-            },
-        ));
-    }
-
-    let apply_p = |r_in: &[f64], z_buf: &mut [f64]| {
-        if let Some(op) = precond
-            && apply_spd_guarded(op, r_in, z_buf, free_mask)
-        {
-            return;
-        }
-        for i in 0..n {
-            z_buf[i] = r_in[i] * inv_diag[i];
-        }
-    };
-
-    let mut z = vec![0.0f64; n];
-    apply_p(&r, &mut z);
-    let mut rz: f64 = r.iter().zip(&z).map(|(&a, &b)| a * b).sum();
-    if !(rz > 0.0 && rz.is_finite()) {
-        return Ok((0, r_sq.sqrt() / b_norm));
-    }
-    let mut p = z.clone();
-    let mut ap = vec![0.0f64; n];
-    let mut iters = 0usize;
-    let mut rel_res = r_sq.sqrt() / b_norm;
-
-    for iter in 1..=max_iters {
-        iters = iter;
-        k.apply(&p, &mut ap)
-            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-        if let Some(m) = free_mask {
-            for (api, &f) in ap.iter_mut().zip(m) {
-                if !f {
-                    *api = 0.0;
-                }
-            }
-        }
-        let pap: f64 = p.iter().zip(&ap).map(|(&a, &b)| a * b).sum();
-        if !(pap > 1e-300 && pap.is_finite()) {
-            break;
-        }
-        let alpha = rz / pap;
-        r_sq = 0.0;
-        for i in 0..n {
-            x_out[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-            r_sq += r[i] * r[i];
-        }
-        rel_res = r_sq.sqrt() / b_norm;
-        if rel_res <= tol {
-            break;
-        }
-        apply_p(&r, &mut z);
-        let rz_new: f64 = r.iter().zip(&z).map(|(&a, &b)| a * b).sum();
-        if !(rz_new > 0.0 && rz_new.is_finite()) {
-            break;
-        }
-        let beta = rz_new / rz;
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz = rz_new;
-    }
-    Ok((iters, rel_res))
-}
-
-/// Conservation and energy-passivity metrics for deterministic subgrid closures (e.g. Wave-Packet SGS).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ClosureMetrics {
-    pub momentum_residual: [f64; 3],
-    pub kinetic_energy_before: f64,
-    pub kinetic_energy_after: f64,
-    pub energy_clamped: bool,
-}
-
-/// Telemetry returned by a Mode-2 subgrid turbulence closure step.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SubgridClosureReport {
-    pub ke_before: f32,
-    pub ke_after: f32,
-    pub sgs_energy_before: f32,
-    pub sgs_energy_after: f32,
-    pub momentum_drift: f32,
-    pub rev_flux_norm: f32,
-    pub backscatter_ke: f32,
-    pub max_shear_dt: f32,
-    pub bkm_triggered: bool,
-}
-
-/// Exact discrete-time Metriplectic / GENERIC passivity check.
-#[inline]
-pub fn verify_metriplectic_closure_passivity(
-    rep: &SubgridClosureReport,
-    energy_tol: f32,
-    mom_tol: f32,
-) -> bool {
-    let e_before = f64::from(rep.ke_before) + f64::from(rep.sgs_energy_before);
-    let e_after = f64::from(rep.ke_after) + f64::from(rep.sgs_energy_after);
-    e_before.is_finite()
-        && e_after.is_finite()
-        && rep.sgs_energy_after.is_finite()
-        && rep.sgs_energy_after >= -1e-6
-        && rep.momentum_drift.is_finite()
-        && rep.momentum_drift <= mom_tol
-        && e_after <= e_before + f64::from(energy_tol)
-}
-
-/// Telemetry returned by a GEODE 0006 Mori–Zwanzig internal-state (`z_c`) + 2-hop GENERIC
-/// closure step on reduced nonlinear solid or fluid dynamics.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct MoriZwanzigClosureReport {
-    pub energy_before: f64,
-    pub energy_after: f64,
-    pub internal_energy_before: f64,
-    pub internal_energy_after: f64,
-    pub dissipated_energy: f64,
-    pub passive: bool,
-}
-
-impl MoriZwanzigClosureReport {
-    #[inline]
-    pub fn verify_passivity(&self, tol: f64) -> bool {
-        self.energy_before.is_finite()
-            && self.energy_after.is_finite()
-            && self.internal_energy_after >= -tol
-            && self.energy_after <= self.energy_before + tol
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accel::solve_csr_pcg;
     use kerf_geom::dec::{CellComplex, HodgeStar};
 
     #[test]
@@ -983,5 +987,102 @@ mod tests {
         assert!(hit.is_some());
         assert_eq!(cache.builds, 1);
         assert_eq!(cache.hits, 1);
+    }
+
+    #[test]
+    fn node_features_12_match_canonical_contract_and_cache_reprojects_on_material_drift() {
+        let c = CellComplex::from_grid_2d(6, 6, 0.5, 0.5).expect("grid");
+        let n = c.n0;
+        let mut hs = HodgeStar::unit(&c);
+        for (ei, &[u, _]) in c.edge_nodes.iter().enumerate() {
+            hs.star1[ei] = if (u as usize % 6) < 3 { 10.0 } else { 1.0 };
+        }
+        let mut free = vec![true; n];
+        let mut pin = vec![0.0; n];
+        free[0] = false;
+        pin[0] = 1.0;
+        let k0 = c.assemble_laplacian_0(&hs.star1, Some(&pin)).expect("K0");
+        let pos: Vec<[f32; 3]> = c
+            .node_pos
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let spec0 = DimensionlessOperatorSpec::from_csr(
+            &k0,
+            pos.clone(),
+            free.clone(),
+            1,
+            AxiomMask::MAXWELL,
+        )
+        .expect("spec0");
+        let feats0 = spec0.extract_node_features_12();
+        assert_eq!(feats0.len(), n * 12);
+        // Flat z-axis (span == 0 < 1e-9) maps cleanly to 0.0, not -1.0!
+        for i in 0..n {
+            assert_eq!(feats0[i * 12 + 2], 0.0);
+            assert_eq!(feats0[i * 12 + 7], if free[i] { 1.0 } else { 0.0 });
+            // Cochain grade 1 => one-hot at channel 8 + 1 = 9
+            assert_eq!(feats0[i * 12 + 8], 0.0);
+            assert_eq!(feats0[i * 12 + 9], 1.0);
+            assert_eq!(feats0[i * 12 + 10], 0.0);
+            assert_eq!(feats0[i * 12 + 11], 0.0);
+        }
+
+        // Exact scaling invariance K -> 1e5 * K and translation+scale invariance of coordinates
+        let hs_scaled = HodgeStar {
+            star1: hs.star1.iter().map(|&v| v * 1e5).collect(),
+            ..hs.clone()
+        };
+        let k_scaled = c
+            .assemble_laplacian_0(&hs_scaled.star1, Some(&pin))
+            .expect("K scaled");
+        let pos_shift: Vec<[f32; 3]> = pos
+            .iter()
+            .map(|p| [p[0] * 3.5 + 10.0, p[1] * 3.5 - 4.0, 2.0])
+            .collect();
+        let spec_scaled = DimensionlessOperatorSpec::from_csr(
+            &k_scaled,
+            pos_shift,
+            free.clone(),
+            1,
+            AxiomMask::MAXWELL,
+        )
+        .expect("spec_scaled");
+        let feats_scaled = spec_scaled.extract_node_features_12();
+        for i in 1..n {
+            for ch in 0..12 {
+                assert!(
+                    (feats0[i * 12 + ch] - feats_scaled[i * 12 + ch]).abs() < 1e-4,
+                    "feature mismatch at node {i} ch {ch}: {} vs {}",
+                    feats0[i * 12 + ch],
+                    feats_scaled[i * 12 + ch]
+                );
+            }
+        }
+
+        // Mild material perturbation (3%) triggers reproject (not stale K0, not full rebuild)
+        let v_null = vec![vec![1.0; n]];
+        let basis0 = DeflationBasis::from_raw_columns(&spec0, &[], &v_null, 1, 2.0 / 3.0).unwrap();
+        assert_eq!(basis0.grassmann_drift(&spec0), 0.0);
+        let mut cache = AmortizedDeflationCache::new(0.2);
+        cache.store(&spec0, basis0);
+
+        let mut hs1 = hs.clone();
+        for (ei, s) in hs1.star1.iter_mut().enumerate() {
+            *s *= 1.0 + 0.04 * ((ei % 3) as f64);
+        }
+        let k1 = c.assemble_laplacian_0(&hs1.star1, Some(&pin)).expect("K1");
+        let spec1 =
+            DimensionlessOperatorSpec::from_csr(&k1, pos, free, 1, AxiomMask::MAXWELL).unwrap();
+        assert_ne!(spec1.material_hash, spec0.material_hash);
+        let b1 = cache
+            .get_or_build(&spec1, &crate::accel::ZeroModelAccelerator, &v_null)
+            .expect("reprojected basis");
+        assert_eq!(b1.operator_hash, spec1.material_hash);
+        // After reprojection, drift relative to spec1 must be 0.0!
+        assert!(b1.grassmann_drift(&spec1) < 1e-14);
+        assert_eq!(cache.builds, 1);
+        assert_eq!(cache.hits, 1);
+        assert_eq!(cache.reprojections, 1);
     }
 }

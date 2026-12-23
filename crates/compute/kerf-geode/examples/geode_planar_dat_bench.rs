@@ -1,7 +1,8 @@
-//! GEODE Suite C architectural benchmark & runtime verification harness.
+//! GEODE 0006 Suite C architectural benchmark & runtime verification harness.
 //!
-//! Loads a real `.kmdl` capsule from `KERF_GEODE_KMDL` (or defaults to the built-in trained
-//! embedded GEODE `0002` Nano capsule when unset) and measures every Kerf GEODE architectural path:
+//! Loads a real `.kmdl` capsule from `KERF_GEODE_KMDL` (or defaults to a deterministic GEODE `0006`
+//! capsule when unset, verifying the built-in pure GEODE `0006` Nano capsule alongside Sheaf benchmarks)
+//! and measures every Kerf GEODE architectural path:
 //! - C-1: Capsule budget, SHA-256 verification, hot-swap latency, exact SPD symmetry, and $O(3)$
 //!   equivariance on the loaded weights.
 //! - C-2: Multi-layer colliding `IpcCloth` across $10^4\times$ stiffness (`10 -> 1e5`):
@@ -48,8 +49,12 @@ fn load_or_build_capsule() -> (ModelCapsule, String) {
             .unwrap_or_else(|e| panic!("failed validating KERF_GEODE_KMDL={path}: {e}"));
         return (cap, format!("file:{path}"));
     }
-    let cap = embedded_nano_capsule().expect("embedded GEODE 0002 Nano FP16 capsule");
-    (cap, "embedded:geode_nano.kmdl".to_owned())
+    // Verify embedded pure GEODE 0006 Nano loads cleanly, then build a hybrid 0006 Sheaf+FM+MZ
+    // capsule for Suite C Sheaf V-cycle benchmarks.
+    let _nano = embedded_nano_capsule().expect("embedded GEODE 0006 Nano FP16 capsule");
+    let cap = build_geode_capsule("kerf.geode.fm_small", GeodeConfig::fm_small(), true, 42)
+        .expect("GEODE 0006 fm_small hybrid capsule");
+    (cap, "generated:geode_0006_fm_small.kmdl".to_owned())
 }
 
 fn build_two_layer_cloth(grid_n: usize, stretch_k: f64) -> (SurfaceMeshSpec, Vec<[u32; 3]>) {
@@ -211,7 +216,7 @@ fn mat3_mul_v(r: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 }
 
 fn main() {
-    println!("=== [C-1] .kmdl GEODE 0002 Capsule Budget, Hot-Swap & Invariants ===");
+    println!("=== [C-1] .kmdl GEODE 0006 Capsule Budget, Hot-Swap & Invariants ===");
     let t0 = Instant::now();
     let (cap, source) = load_or_build_capsule();
     let load_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -343,7 +348,9 @@ fn main() {
         let t_build = Instant::now();
         let graph = w_geo.build_physics_graph(dt);
         let g_zero = vec![[0.0f32; 3]; graph.num_nodes];
-        let op = raw_slot.build_operator_from_graph(&graph, &g_zero, None);
+        let op = raw_slot
+            .build_operator_from_graph(&graph, &g_zero, None)
+            .expect("sheaf operator for C-3");
         let build_ms = t_build.elapsed().as_secs_f64() * 1e3;
 
         let t_g = Instant::now();
@@ -376,9 +383,9 @@ fn main() {
         let bj_ms = t_bj.elapsed().as_secs_f64() * 1e3;
 
         let builder = |graph: &PhysicsGraph, g_phys: &[[f32; 3]]| -> Option<Box<dyn SpdOperator>> {
-            Some(Box::new(
-                raw_slot.build_operator_from_graph(graph, g_phys, None),
-            ))
+            raw_slot
+                .build_operator_from_graph(graph, g_phys, None)
+                .map(|op| Box::new(op) as Box<dyn SpdOperator>)
         };
         let t_g = Instant::now();
         let rep_g = w_geo.solve_static_equilibrium_with_preconditioner(Some(&builder));
@@ -550,7 +557,9 @@ fn main() {
         })
         .collect();
     let t_ar = Instant::now();
-    let op_ar = raw_slot.build_operator_from_graph(&graph, &g_phys, None);
+    let op_ar = raw_slot
+        .build_operator_from_graph(&graph, &g_phys, None)
+        .expect("sheaf operator for C-6");
     let ar_build_us = t_ar.elapsed().as_secs_f64() * 1e6;
 
     let u: Vec<f64> = (0..n * 3).map(|i| ((i as f64) * 0.31).sin()).collect();

@@ -252,3 +252,185 @@ impl AtomDiracPort {
         Ok((pa + pb).abs())
     }
 }
+
+/// Derive a diagonal SPD spectral lower bound $F \preceq K$ via Gershgorin row margins
+/// $s_i = K_{ii} - \sum_{j \ne i} |K_{ij}|$ (exact whenever $\min_i s_i > 0$).
+pub(super) fn gershgorin_spd_floor(k_mat: &CsrMatrix, diag_k: &[f64]) -> (Vec<f64>, bool) {
+    let n = k_mat.n_rows;
+    let mut floor = vec![0.0f64; n];
+    let mut min_margin = f64::INFINITY;
+    for r in 0..n {
+        let mut off_abs = 0.0f64;
+        for idx in k_mat.row_ptr[r]..k_mat.row_ptr[r + 1] {
+            if k_mat.col_idx[idx] != r {
+                off_abs += k_mat.vals[idx].abs();
+            }
+        }
+        let margin = diag_k[r] - off_abs;
+        floor[r] = margin;
+        min_margin = min_margin.min(margin);
+    }
+    if min_margin.is_finite() && min_margin > 1e-15 {
+        return (floor, true);
+    }
+    let min_diag = diag_k
+        .iter()
+        .copied()
+        .filter(|d| d.is_finite() && *d > 1e-15)
+        .fold(f64::INFINITY, f64::min);
+    let fallback = if min_diag.is_finite() {
+        (0.1 * min_diag).max(1e-12)
+    } else {
+        1e-12
+    };
+    (vec![fallback; n], false)
+}
+
+/// Energy-metric alternating half-space projection of `u` onto the unilateral cone $\{v : C v \ge g\}$,
+/// shifting only violated active DOFs (safe on `gap[i] == 0` and `gap[i] > 0` without zero-collapse).
+pub(super) fn project_feasible_contact(
+    c_mat: &CsrMatrix,
+    gap: &[f64],
+    diag_k: &[f64],
+    u: &[f64],
+) -> crate::accel::SimSolveResult<Vec<f64>> {
+    let m = c_mat.n_rows;
+    let mut v = u.to_vec();
+    let mut cu = vec![0.0f64; m];
+    c_mat
+        .apply(&v, &mut cu)
+        .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
+    if cu.iter().zip(gap).all(|(&cui, &gi)| cui >= gi) {
+        return Ok(v);
+    }
+    for _ in 0..32 {
+        let mut max_viol = 0.0f64;
+        for r in 0..m {
+            let (start, end) = (c_mat.row_ptr[r], c_mat.row_ptr[r + 1]);
+            let (mut dot, mut denom) = (0.0f64, 0.0f64);
+            for idx in start..end {
+                let (c, val) = (c_mat.col_idx[idx], c_mat.vals[idx]);
+                dot += val * v[c];
+                denom += (val * val) / diag_k[c].max(1e-18);
+            }
+            let viol = gap[r] - dot;
+            if viol > 0.0 && denom > 1e-30 {
+                max_viol = max_viol.max(viol);
+                let step = viol / denom;
+                for idx in start..end {
+                    let c = c_mat.col_idx[idx];
+                    v[c] += step * (c_mat.vals[idx] / diag_k[c].max(1e-18));
+                }
+            }
+        }
+        if max_viol <= 1e-13 {
+            break;
+        }
+    }
+    c_mat
+        .apply(&v, &mut cu)
+        .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
+    let proj_pen = cu
+        .iter()
+        .zip(gap)
+        .map(|(&cui, &gi)| (gi - cui).max(0.0))
+        .fold(0.0, f64::max);
+    if proj_pen > 1e-10 && gap.iter().all(|&g| g < -1e-12) {
+        c_mat
+            .apply(u, &mut cu)
+            .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
+        let mut scale = 1.0f64;
+        for i in 0..m {
+            if cu[i] < gap[i] && cu[i] < -1e-18 {
+                scale = scale.min((gap[i] / cu[i]).clamp(0.0, 1.0));
+            }
+        }
+        return Ok(u.iter().map(|&x| x * scale).collect());
+    }
+    Ok(v)
+}
+
+/// Assemble 2D plane-stress CST linear thermo-elasticity (`2 * nx * ny` DOFs `[u_x, u_y]`)
+/// with heterogeneous Copper/Silicon `(E, nu, cte)` and thermal eigenstrain load `f_th`.
+pub(super) fn assemble_plane_stress_cst_2d(
+    dims: (usize, usize),
+    spacing: (f64, f64, f64),
+    is_copper: &dyn Fn(usize) -> bool,
+    delta_t: &[f64],
+    mech_free: &[bool],
+) -> crate::accel::SimSolveResult<(CsrMatrix, Vec<f64>)> {
+    let ((nx, ny), (hx, hy, hz)) = (dims, spacing);
+    let n_dof = 2 * nx * ny;
+    let area = 0.5 * hx * hy;
+    let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity((nx - 1) * (ny - 1) * 72);
+    let mut f_th = vec![0.0f64; n_dof];
+    let tris_spec = [
+        (
+            [0usize, 1, 3],
+            [-1.0 / hx, 1.0 / hx, 0.0],
+            [0.0, -1.0 / hy, 1.0 / hy],
+        ),
+        (
+            [0usize, 3, 2],
+            [0.0, 1.0 / hx, -1.0 / hx],
+            [-1.0 / hy, 0.0, 1.0 / hy],
+        ),
+    ];
+    for j in 0..(ny - 1) {
+        for i in 0..(nx - 1) {
+            let q = [
+                j * nx + i,
+                j * nx + i + 1,
+                (j + 1) * nx + i,
+                (j + 1) * nx + i + 1,
+            ];
+            for &(loc, gx, gy) in &tris_spec {
+                let nodes = [q[loc[0]], q[loc[1]], q[loc[2]]];
+                let cu_frac = nodes.iter().filter(|&&v| is_copper(v)).count() as f64 / 3.0;
+                let e_mod = 1.6e11 * (1.0 - cu_frac) + 1.2e11 * cu_frac;
+                let nu = 0.22 * (1.0 - cu_frac) + 0.34 * cu_frac;
+                let cte = 2.6e-6 * (1.0 - cu_frac) + 16.5e-6 * cu_frac;
+                let dt_avg = (delta_t[nodes[0]] + delta_t[nodes[1]] + delta_t[nodes[2]]) / 3.0;
+                let c = e_mod / (1.0 - nu * nu);
+                let g_shear = 0.5 * c * (1.0 - nu);
+                let th_stress = hz * area * (e_mod * cte * dt_avg / (1.0 - nu));
+                let mut dofs = [0usize; 6];
+                let mut b = [[0.0f64; 3]; 6];
+                for a in 0..3 {
+                    dofs[2 * a] = 2 * nodes[a];
+                    dofs[2 * a + 1] = 2 * nodes[a] + 1;
+                    b[2 * a] = [gx[a], 0.0, gy[a]];
+                    b[2 * a + 1] = [0.0, gy[a], gx[a]];
+                    if mech_free[dofs[2 * a]] {
+                        f_th[dofs[2 * a]] += th_stress * gx[a];
+                    }
+                    if mech_free[dofs[2 * a + 1]] {
+                        f_th[dofs[2 * a + 1]] += th_stress * gy[a];
+                    }
+                }
+                for p in 0..6 {
+                    let db = [
+                        c * (b[p][0] + nu * b[p][1]),
+                        c * (nu * b[p][0] + b[p][1]),
+                        g_shear * b[p][2],
+                    ];
+                    for qq in 0..6 {
+                        let kpq =
+                            hz * area * (b[qq][0] * db[0] + b[qq][1] * db[1] + b[qq][2] * db[2]);
+                        if kpq != 0.0 {
+                            triplets.push((dofs[p], dofs[qq], kpq));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (d, &free) in mech_free.iter().enumerate() {
+        if !free {
+            triplets.push((d, d, 1.0));
+        }
+    }
+    let k_mech = CsrMatrix::from_triplets(n_dof, n_dof, &triplets)
+        .map_err(|e| crate::accel::SimSolveError::Backend(e.to_string()))?;
+    Ok((k_mech, f_th))
+}

@@ -12,7 +12,7 @@ use crate::generated::{
 use crate::math::{dot3, mat_d_mul_into};
 use crate::sheaf_graph::InternalEdge;
 use crate::sheaf_rg::AmgLevel;
-use crate::weights::{dense_layer_silu, sigmoid_f32, GeodeWeights};
+use crate::weights::{dense_layer_silu, sigmoid_f32, GeodeWeights, SheafWeights};
 use rayon::prelude::*;
 
 /// Fewest nodes or edges a core is given.
@@ -361,9 +361,10 @@ pub(crate) fn extract_edge_features_17(level: &AmgLevel, lvl_frac: f32) -> Vec<f
     out
 }
 
-/// Evaluate GEODE 0004 4-channel EdgeMLP (`17 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
+/// Evaluate GEODE 0006 4-channel Sheaf EdgeMLP (`17 -> H_e -> H_e -> 4`) on CPU with stack hidden buffers.
 pub(crate) fn eval_edge_mlp_cpu(
     w: &GeodeWeights,
+    sheaf: &SheafWeights,
     feats: &[f32],
     num_edges: usize,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -383,18 +384,18 @@ pub(crate) fn eval_edge_mlp_cpu(
         let f_in = &feats[e * GEODE_EDGE_SCALARS..(e + 1) * GEODE_EDGE_SCALARS];
         dense_layer_silu(
             f_in,
-            &w.edge_w0,
-            &w.edge_b0,
+            &sheaf.edge_w0,
+            &sheaf.edge_b0,
             GEODE_EDGE_SCALARS,
             he,
             true,
             h1,
         );
-        dense_layer_silu(h1, &w.edge_w1, &w.edge_b1, he, he, true, h2);
+        dense_layer_silu(h1, &sheaf.edge_w1, &sheaf.edge_b1, he, he, true, h2);
         dense_layer_silu(
             h2,
-            &w.edge_w2,
-            &w.edge_b2,
+            &sheaf.edge_w2,
+            &sheaf.edge_b2,
             he,
             GEODE_EDGE_OUT_CHANNELS,
             false,
@@ -578,6 +579,7 @@ pub(crate) fn extract_node_features_15(
 /// Evaluate Track 13 residual-free NodeMLP + SPD Head (`15 -> H_n -> H_n -> 5`) on CPU.
 pub(crate) fn eval_spd_heads_cpu(
     w: &GeodeWeights,
+    sheaf: &SheafWeights,
     node_feats: &[f32],
     num_nodes: usize,
 ) -> Vec<f32> {
@@ -585,12 +587,20 @@ pub(crate) fn eval_spd_heads_cpu(
     let mut out = vec![0.0f32; num_nodes * GEODE_SPD_OUT_CHANNELS];
     let eval_with = |v: usize, h1: &mut [f32], h2: &mut [f32], dst: &mut [f32]| {
         let x = &node_feats[v * GEODE_NODE_SCALARS..(v + 1) * GEODE_NODE_SCALARS];
-        dense_layer_silu(x, &w.node_w0, &w.node_b0, GEODE_NODE_SCALARS, hn, true, h1);
-        dense_layer_silu(h1, &w.node_w1, &w.node_b1, hn, hn, true, h2);
+        dense_layer_silu(
+            x,
+            &sheaf.node_w0,
+            &sheaf.node_b0,
+            GEODE_NODE_SCALARS,
+            hn,
+            true,
+            h1,
+        );
+        dense_layer_silu(h1, &sheaf.node_w1, &sheaf.node_b1, hn, hn, true, h2);
         dense_layer_silu(
             h2,
-            &w.spd_w,
-            &w.spd_b,
+            &sheaf.spd_w,
+            &sheaf.spd_b,
             hn,
             GEODE_SPD_OUT_CHANNELS,
             false,
@@ -636,6 +646,7 @@ pub(crate) fn eval_spd_heads_cpu(
 /// Track 8/12 continuous scale-invariant RG coarse gain $\gamma_{l+1} > 0$ (`4 -> 8 -> 1`).
 pub(crate) fn compute_rg_coarse_gain(
     w: &GeodeWeights,
+    sheaf: &SheafWeights,
     lvl_idx: usize,
     lvl_frac: f32,
     n_fine: usize,
@@ -645,7 +656,7 @@ pub(crate) fn compute_rg_coarse_gain(
     if !w.cfg.use_multigrid {
         return 0.0;
     }
-    if let Some(rg) = &w.rg_gain {
+    if let Some(rg) = &sheaf.rg_gain {
         let ratio_log = ((n_fine as f32 / next_level.num_nodes.max(1) as f32).max(1.0)).ln() / 3.0;
         let tr_sum: f64 = active_block_traces(next_level, &next_level.d_sum)
             .into_iter()
@@ -673,9 +684,9 @@ pub(crate) fn compute_rg_coarse_gain(
         dense_layer_silu(&h, &rg.w1, &rg.b1, rg.hidden, 1, false, &mut out);
         return (GEODE_RG_GAIN_DELTA_MAX * out[0].tanh()).exp();
     }
-    if !w.coarse_gain_logits.is_empty() {
-        let idx = lvl_idx.min(w.coarse_gain_logits.len() - 1);
-        return (GEODE_RG_GAIN_DELTA_MAX * w.coarse_gain_logits[idx].tanh()).exp();
+    if !sheaf.coarse_gain_logits.is_empty() {
+        let idx = lvl_idx.min(sheaf.coarse_gain_logits.len() - 1);
+        return (GEODE_RG_GAIN_DELTA_MAX * sheaf.coarse_gain_logits[idx].tanh()).exp();
     }
     0.0
 }

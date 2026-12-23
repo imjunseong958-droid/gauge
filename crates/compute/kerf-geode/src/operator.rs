@@ -1,4 +1,4 @@
-//! GEODE 0002 Exact Global SPD Galerkin Symmetric Multiplicative V-Cycle Operator
+//! GEODE 0006 Exact Global SPD Galerkin Symmetric Multiplicative V-Cycle Operator
 //! (`GeodeLinearOperator`) and Track 9 2-Block SPD Saddle-Point Preconditioner
 //! (`GeodeSaddlePointOperator`).
 //!
@@ -332,7 +332,7 @@ impl GeodeLinearOperator {
     fn apply_coarsest_poly_into(&self, lvl_idx: usize, sc: &mut VcycleScratch) {
         let cache = &self.caches[lvl_idx];
         let (n, d) = (cache.level.num_nodes, cache.level.dof_dim);
-        let poly_logits = &self.weights.coarse_poly_logits;
+        let poly_logits = self.weights.coarse_poly_logits();
         let ls = &mut sc.levels[lvl_idx];
         if poly_logits.is_empty() || cache.edge_pairs.is_empty() {
             Self::apply_sym_smooth_into(cache, ls);
@@ -763,7 +763,7 @@ impl SpdOperator for GeodeLinearOperator {
 }
 
 /// Track 9/20 Exact 2-Block SPD Schur-Complement Saddle-Point Preconditioner sharing ONE
-/// residual-free GEODE 0004 weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
+/// residual-free GEODE 0006 Sheaf weight set across primal (`op_primal`) and dual (`op_dual`) blocks.
 pub struct GeodeSaddlePointOperator {
     pub op_primal: GeodeLinearOperator,
     pub op_dual: GeodeLinearOperator,

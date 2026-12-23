@@ -426,6 +426,123 @@ impl WorldArena {
             time_sec,
         };
     }
+
+    /// Apply a passive `GEODE 0006` Mori–Zwanzig internal-state (`z_c`) GENERIC closure step over
+    /// the active [`ArenaSolverDomain::Geode`] graph edges in mass-whitened coordinates
+    /// $\tilde{p}_i = \sqrt{m_i}\,v_i$ (so $\tfrac{1}{2}\|\tilde{p}\|^2 = \tfrac{1}{2}\sum m_i\|v_i\|^2$
+    /// identically even for unequal masses), closing all 3 velocity axes when `state_dim == 1`.
+    pub fn step_mori_zwanzig_closure(
+        &mut self,
+        extra_edges: &[crate::accel::PhysicsEdge],
+        z_c: &mut Vec<f64>,
+        dt: f64,
+        accel: &dyn crate::accel::PhysicsAccelerator,
+    ) -> Option<crate::accel::MoriZwanzigClosureReport> {
+        let (sd, id) = accel.mori_zwanzig_dims()?;
+        if !(dt.is_finite() && dt > 0.0) || id == 0 || (sd != 1 && sd != 3) {
+            return None;
+        }
+        let (graph, map) = self.to_geode_active_graph(extra_edges);
+        let n = graph.num_nodes;
+        if n == 0 {
+            return None;
+        }
+        let edges: Vec<(u32, u32)> = graph.edges.iter().map(|e| (e.src, e.dst)).collect();
+        let (mut pos, mut vel, mut sqrt_m) = (vec![[0.0; 3]; n], vec![[0.0; 3]; n], vec![0.0; n]);
+        for (i, &nid_opt) in map.sim_node.iter().enumerate() {
+            let Some(nid) = nid_opt else { continue };
+            let (idx, pm, vm) = (
+                nid as usize,
+                self.nodes.pos_mass[i],
+                self.nodes.vel_param[i],
+            );
+            pos[idx] = [f64::from(pm[0]), f64::from(pm[1]), f64::from(pm[2])];
+            vel[idx] = [f64::from(vm[0]), f64::from(vm[1]), f64::from(vm[2])];
+            sqrt_m[idx] = if graph.free_mask[idx] && pm[3] > 1e-9 {
+                f64::from(pm[3]).sqrt()
+            } else {
+                0.0
+            };
+        }
+        for (b, &nid_opt) in map.body_lin_node.iter().enumerate() {
+            let Some(nid) = nid_opt else { continue };
+            let (idx, pm, vf) = (
+                nid as usize,
+                self.bodies.pos_inv_mass[b],
+                self.bodies.lin_vel_fric[b],
+            );
+            pos[idx] = [f64::from(pm[0]), f64::from(pm[1]), f64::from(pm[2])];
+            vel[idx] = [f64::from(vf[0]), f64::from(vf[1]), f64::from(vf[2])];
+            sqrt_m[idx] = if graph.free_mask[idx] && pm[3] > 1e-9 {
+                (1.0 / f64::from(pm[3])).sqrt()
+            } else {
+                0.0
+            };
+        }
+        let (axes, z_stride) = (if sd == 3 { 1 } else { 3 }, n * id);
+        let mut z_work = z_c.clone();
+        if z_work.len() != axes * z_stride {
+            z_work.resize(axes * z_stride, 0.0);
+        }
+        let mut vel_out = vel.clone();
+        let mut tot = crate::accel::MoriZwanzigClosureReport {
+            passive: true,
+            ..crate::accel::MoriZwanzigClosureReport::default()
+        };
+        for ax in 0..axes {
+            let (mut q_c, mut p_c) = (vec![0.0; n * sd], vec![0.0; n * sd]);
+            for idx in 0..n {
+                for d in 0..sd {
+                    q_c[idx * sd + d] = pos[idx][ax + d];
+                    p_c[idx * sd + d] = sqrt_m[idx] * vel[idx][ax + d];
+                }
+            }
+            let z_sl = &mut z_work[ax * z_stride..(ax + 1) * z_stride];
+            let rep = accel.apply_mori_zwanzig_closure(&q_c, &mut p_c, z_sl, &edges, dt)?;
+            if !rep.verify_passivity(1e-6) {
+                return None;
+            }
+            tot.energy_before += rep.energy_before;
+            tot.energy_after += rep.energy_after;
+            tot.internal_energy_before += rep.internal_energy_before;
+            tot.internal_energy_after += rep.internal_energy_after;
+            tot.dissipated_energy += rep.dissipated_energy;
+            tot.passive &= rep.passive;
+            for idx in 0..n {
+                if sqrt_m[idx] > 0.0 {
+                    for d in 0..sd {
+                        vel_out[idx][ax + d] = p_c[idx * sd + d] / sqrt_m[idx];
+                    }
+                }
+            }
+        }
+        *z_c = z_work;
+        for (i, &nid_opt) in map.sim_node.iter().enumerate() {
+            if let Some(nid) = nid_opt
+                && sqrt_m[nid as usize] > 0.0
+            {
+                let v = vel_out[nid as usize];
+                self.nodes.vel_param[i][..3].copy_from_slice(&[
+                    v[0] as f32,
+                    v[1] as f32,
+                    v[2] as f32,
+                ]);
+            }
+        }
+        for (b, &nid_opt) in map.body_lin_node.iter().enumerate() {
+            if let Some(nid) = nid_opt
+                && sqrt_m[nid as usize] > 0.0
+            {
+                let v = vel_out[nid as usize];
+                self.bodies.lin_vel_fric[b][..3].copy_from_slice(&[
+                    v[0] as f32,
+                    v[1] as f32,
+                    v[2] as f32,
+                ]);
+            }
+        }
+        Some(tot)
+    }
 }
 
 #[cfg(test)]

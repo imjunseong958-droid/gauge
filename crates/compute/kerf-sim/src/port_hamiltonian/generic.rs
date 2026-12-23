@@ -2,10 +2,11 @@
 //! Contact Solver (`MatrixFreeContactAlSsn`), Amortized IFT Adjoint Hook, and Coupled Multi-Physics
 //! Chip (`P + D + E`) Pipeline built on Layer-0 [`kerf_geom::dec::CellComplex`].
 
-use kerf_geom::dec::{CellComplex, CsrMatrix, HodgeStar};
+use kerf_geom::dec::{CellComplex, CochainGrade, CsrMatrix, HodgeStar};
 
+use super::atoms::{AtomCochainField, AtomDiracPort, AtomPortLaw, AtomPortLawKind, AtomStorage};
 use crate::accel::{
-    solve_csr_pcg, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
+    apply_spd_guarded, solve_csr_pcg, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
     DimensionlessOperatorSpec, PhysicsAccelerator, SimSolveError, SimSolveResult, SpdOperator,
 };
 
@@ -94,9 +95,8 @@ impl GenericLinearProblem {
         for i in 0..n {
             if !self.free_mask[i] {
                 u_pin[i] = u_out[i];
-            } else {
-                u_out[i] = 0.0;
             }
+            u_out[i] = 0.0;
         }
         let mut k_up = vec![0.0; n];
         self.k_mat
@@ -196,21 +196,59 @@ pub struct ContactAlSsnSolution {
 }
 
 /// Matrix-Free Semismooth Newton / Augmented Lagrangian solver for unilateral contact
-/// $\min_u \frac{1}{2} u^\top K u - f^\top u$ subject to $C u \ge g$ ($g \le 0$).
+/// $\min_u \frac{1}{2} u^\top K u - f^\top u$ subject to $C u \ge g$.
 ///
 /// Never assembles dense $C K^{-1} C^\top$ (Delassus matrix); solves sparse active-set Newton
-/// steps $(K + \rho C_{\mathcal{A}}^\top C_{\mathcal{A}}) \Delta u = r$ matrix-free via PCG,
-/// enforces exact non-penetration ($C u_{\text{safe}} \ge g$), and certifies accuracy with the
-/// truth-free Prager–Synge complementary-energy dual gap (`< 1%`).
+/// steps $(K + \rho C_{\mathcal{A}}^\top C_{\mathcal{A}}) \Delta u = r$ matrix-free via
+/// preconditioned CG, projects $u_{\text{safe}}$ onto $C u_{\text{safe}} \ge g$ without
+/// collapsing on `gap[i] == 0`, and certifies accuracy with the rigorous Prager–Synge
+/// complementary-energy dual bound $D(\lambda) \le J(u^*) \le J(u_{\text{safe}})$.
 pub struct MatrixFreeContactAlSsn;
 
+use super::atoms::{gershgorin_spd_floor, project_feasible_contact};
+
 impl MatrixFreeContactAlSsn {
+    /// Solve unilateral contact defined by an [`AtomPortLaw`] of kind
+    /// [`AtomPortLawKind::UnilateralCone`].
+    pub fn solve_port_law(
+        k_mat: &CsrMatrix,
+        f_rhs: &[f64],
+        port_law: &AtomPortLaw,
+        precond: Option<&dyn SpdOperator>,
+        cfg: ContactAlSsnConfig,
+    ) -> SimSolveResult<ContactAlSsnSolution> {
+        match &port_law.kind {
+            AtomPortLawKind::UnilateralCone { c_mat, gap } => {
+                Self::solve(k_mat, f_rhs, c_mat, gap, precond, cfg)
+            }
+            _ => Err(SimSolveError::InvalidInput(
+                "MatrixFreeContactAlSsn::solve_port_law requires AtomPortLawKind::UnilateralCone"
+                    .to_owned(),
+            )),
+        }
+    }
+
     pub fn solve(
         k_mat: &CsrMatrix,
         f_rhs: &[f64],
         c_mat: &CsrMatrix,
         gap: &[f64],
         precond: Option<&dyn SpdOperator>,
+        cfg: ContactAlSsnConfig,
+    ) -> SimSolveResult<ContactAlSsnSolution> {
+        Self::solve_with_floor(k_mat, f_rhs, c_mat, gap, precond, None, cfg)
+    }
+
+    /// Solve unilateral contact with an optional explicit SPD lower-bound diagonal `spd_floor_diag`
+    /// satisfying $\operatorname{diag}(\text{floor}) \preceq K$ (e.g. mass diagonal $M/\Delta t^2$).
+    /// When `None`, automatically derives the exact Gershgorin diagonal floor $K_{ii} - \sum_{j \ne i}|K_{ij}|$.
+    pub fn solve_with_floor(
+        k_mat: &CsrMatrix,
+        f_rhs: &[f64],
+        c_mat: &CsrMatrix,
+        gap: &[f64],
+        precond: Option<&dyn SpdOperator>,
+        spd_floor_diag: Option<&[f64]>,
         cfg: ContactAlSsnConfig,
     ) -> SimSolveResult<ContactAlSsnSolution> {
         let n = k_mat.n_rows;
@@ -220,11 +258,28 @@ impl MatrixFreeContactAlSsn {
                 "MatrixFreeContactAlSsn dimension mismatch".to_owned(),
             ));
         }
+        if !f_rhs.iter().all(|v| v.is_finite()) || !gap.iter().all(|v| v.is_finite()) {
+            return Err(SimSolveError::InvalidInput(
+                "MatrixFreeContactAlSsn f_rhs and gap must be finite".to_owned(),
+            ));
+        }
         let diag_k = k_mat.diagonal();
+        let (floor_diag, floor_rigorous) = match spd_floor_diag {
+            Some(fl) => {
+                if fl.len() != n || !fl.iter().all(|&v| v.is_finite() && v > 0.0) {
+                    return Err(SimSolveError::InvalidInput(
+                        "MatrixFreeContactAlSsn spd_floor_diag must have length n with positive finite entries"
+                            .to_owned(),
+                    ));
+                }
+                (fl.to_vec(), true)
+            }
+            None => gershgorin_spd_floor(k_mat, &diag_k),
+        };
         let mean_k = (diag_k.iter().sum::<f64>() / n.max(1) as f64).max(1.0);
         let mut rho = cfg.initial_rho.max(1e-3) * mean_k;
 
-        // Free unconstrained solve for warm-start and reference energy scale f^T u_free.
+        // Free unconstrained solve for warm-start and reference energy scale |f^T u_free|.
         let mut u = vec![0.0; n];
         let (free_iters, _) = solve_csr_pcg(
             k_mat,
@@ -249,7 +304,10 @@ impl MatrixFreeContactAlSsn {
         let mut ku = vec![0.0f64; n];
         let mut ct_v = vec![0.0f64; n];
         let mut diag_c_row_sq = vec![0.0f64; n];
+        let mut scaled_r = vec![0.0f64; n];
+        let mut pre_z = vec![0.0f64; n];
         let mut outer_iters = 0usize;
+        let mut last_gap_rel = 1.0f64;
 
         for outer in 1..=cfg.max_outer_iters {
             outer_iters = outer;
@@ -282,7 +340,8 @@ impl MatrixFreeContactAlSsn {
                 res_sq += res[i] * res[i];
             }
 
-            // Matrix-free PCG on (K + rho C_A^T C_A) du = res
+            // Matrix-free PCG on (K + rho C_A^T C_A) du = res, combining supplied SPD `precond`
+            // via congruence scaling S M_K^{-1} S + D_C / (D_K + D_C)^2 (strictly SPD).
             if res_sq.sqrt() > 1e-12 * f_rhs.iter().map(|v| v * v).sum::<f64>().sqrt().max(1.0) {
                 diag_c_row_sq.fill(0.0);
                 if any_active {
@@ -300,10 +359,47 @@ impl MatrixFreeContactAlSsn {
                 let inv_diag: Vec<f64> = (0..n)
                     .map(|i| 1.0 / (diag_k[i] + diag_c_row_sq[i]).max(1e-18))
                     .collect();
+                let s_cong: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let dk = diag_k[i].max(1e-18);
+                        (dk / (dk + diag_c_row_sq[i])).sqrt()
+                    })
+                    .collect();
+                let d_active_corr: Vec<f64> = (0..n)
+                    .map(|i| {
+                        let tot = (diag_k[i].max(1e-18) + diag_c_row_sq[i]).max(1e-18);
+                        diag_c_row_sq[i] / (tot * tot)
+                    })
+                    .collect();
+
+                let mut apply_inner_precond = |r_in: &[f64], z_out: &mut [f64]| {
+                    if let Some(op) = precond {
+                        for i in 0..n {
+                            scaled_r[i] = s_cong[i] * r_in[i];
+                        }
+                        if apply_spd_guarded(op, &scaled_r, &mut pre_z, None) {
+                            let mut rz = 0.0;
+                            let mut r2 = 0.0;
+                            for i in 0..n {
+                                let zi = s_cong[i] * pre_z[i] + d_active_corr[i] * r_in[i];
+                                z_out[i] = zi;
+                                rz += r_in[i] * zi;
+                                r2 += r_in[i] * r_in[i];
+                            }
+                            if rz.is_finite() && (r2 <= 1e-30 || rz > 1e-30) {
+                                return;
+                            }
+                        }
+                    }
+                    for i in 0..n {
+                        z_out[i] = r_in[i] * inv_diag[i];
+                    }
+                };
 
                 let mut du = vec![0.0; n];
                 let mut r_cg = res;
-                let mut z_cg: Vec<f64> = (0..n).map(|i| r_cg[i] * inv_diag[i]).collect();
+                let mut z_cg = vec![0.0; n];
+                apply_inner_precond(&r_cg, &mut z_cg);
                 let mut p_cg = z_cg.clone();
                 let mut rz: f64 = r_cg.iter().zip(&z_cg).map(|(a, b)| a * b).sum();
                 let b_norm = r_cg.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-18);
@@ -344,9 +440,7 @@ impl MatrixFreeContactAlSsn {
                     if r2.sqrt() <= cfg.pcg_tol * b_norm {
                         break;
                     }
-                    for i in 0..n {
-                        z_cg[i] = r_cg[i] * inv_diag[i];
-                    }
+                    apply_inner_precond(&r_cg, &mut z_cg);
                     let rz_new: f64 = r_cg.iter().zip(&z_cg).map(|(a, b)| a * b).sum();
                     if !(rz_new > 0.0 && rz_new.is_finite()) {
                         break;
@@ -373,19 +467,14 @@ impl MatrixFreeContactAlSsn {
                 lam[i] = (lam[i] + rho * (gap[i] - cu[i])).max(0.0);
             }
 
-            // Exact radial safety scaling toward feasible origin u = 0 (since g <= 0):
-            let mut scale = 1.0f64;
-            for i in 0..m {
-                if cu[i] < gap[i] && cu[i] < -1e-18 {
-                    let s = (gap[i] / cu[i]).clamp(0.0, 1.0);
-                    scale = scale.min(s);
-                }
-            }
-            let u_safe: Vec<f64> = u.iter().map(|&v| v * scale).collect();
+            let u_safe = project_feasible_contact(c_mat, gap, &diag_k, &u)?;
 
-            // Truth-free Prager-Synge dual gap:
-            // Primal J(u_safe) = 0.5 u_s^T K u_s - f^T u_s
-            // Dual   D(u, lam) = -0.5 u^T K u + g^T lam - 0.5 ||r_dual||_{D_K^{-1}}^2
+            // Truth-free Prager-Synge complementary-energy dual lower bound:
+            //   Primal: J(u_safe) = 0.5 u_s^T K u_s - f^T u_s
+            //   Dual:   b = f + C^T lam, r_d = K u - b,
+            //           D(lam) = -(b^T u - 0.5 u^T K u) + g^T lam - 0.5 r_d^T K^{-1} r_d
+            //                 >= -(b^T u - 0.5 u^T K u) + g^T lam - 0.5 r_d^T F^{-1} r_d
+            //   where F = diag(floor_diag) <= K guarantees strict weak duality D_lb <= J(u*) <= J(u_safe).
             let mut ku_s = vec![0.0; n];
             k_mat
                 .apply(&u_safe, &mut ku_s)
@@ -399,17 +488,26 @@ impl MatrixFreeContactAlSsn {
             c_mat
                 .apply_transpose(&lam, &mut ct_v)
                 .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+            let mut u_ku = 0.0f64;
+            let mut b_u = 0.0f64;
             let mut dual_res_e = 0.0f64;
+            let mut rd_norm_sq = 0.0f64;
             for i in 0..n {
-                let r_d = ku[i] - f_rhs[i] - ct_v[i];
-                dual_res_e += (r_d * r_d) / diag_k[i].max(1e-18);
+                let b_i = f_rhs[i] + ct_v[i];
+                let r_d = ku[i] - b_i;
+                u_ku += u[i] * ku[i];
+                b_u += b_i * u[i];
+                rd_norm_sq += r_d * r_d;
+                dual_res_e += (r_d * r_d) / floor_diag[i].max(1e-18);
             }
-            let j_dual = -0.5 * u.iter().zip(&ku).map(|(a, b)| a * b).sum::<f64>()
-                + gap.iter().zip(&lam).map(|(a, b)| a * b).sum::<f64>()
-                - 0.5 * dual_res_e;
+            let g_lam: f64 = gap.iter().zip(&lam).map(|(a, b)| a * b).sum();
+            let j_dual = -(b_u - 0.5 * u_ku) + g_lam - 0.5 * dual_res_e;
             let gap_rel = (2.0 * (j_primal - j_dual).max(0.0) / free_energy_scale).sqrt();
+            last_gap_rel = gap_rel;
 
-            if max_viol <= 1e-7 && gap_rel <= cfg.dual_gap_tol {
+            let dual_cert_ok =
+                floor_rigorous || rd_norm_sq.sqrt() <= 1e-9 * free_energy_scale.sqrt();
+            if max_viol <= 1e-7 && gap_rel <= cfg.dual_gap_tol && dual_cert_ok {
                 c_mat
                     .apply(&u_safe, &mut cu)
                     .map_err(|e| SimSolveError::Backend(e.to_string()))?;
@@ -433,17 +531,7 @@ impl MatrixFreeContactAlSsn {
             }
         }
 
-        // Final safe return even if outer_iters hit limit
-        c_mat
-            .apply(&u, &mut cu)
-            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-        let mut scale = 1.0f64;
-        for i in 0..m {
-            if cu[i] < gap[i] && cu[i] < -1e-18 {
-                scale = scale.min((gap[i] / cu[i]).clamp(0.0, 1.0));
-            }
-        }
-        let u_safe: Vec<f64> = u.iter().map(|&v| v * scale).collect();
+        let u_safe = project_feasible_contact(c_mat, gap, &diag_k, &u)?;
         c_mat
             .apply(&u_safe, &mut cu)
             .map_err(|e| SimSolveError::Backend(e.to_string()))?;
@@ -456,7 +544,7 @@ impl MatrixFreeContactAlSsn {
             u_safe,
             lambda: lam,
             max_penetration: safe_pen,
-            dual_gap_rel: 1.0,
+            dual_gap_rel: last_gap_rel,
             outer_iters,
             total_pcg_iters,
             certified: false,
@@ -484,8 +572,9 @@ pub struct ChipMultiphysicsReport {
 }
 
 /// Run a complete 3-way coupled `P + D + E` silicon-die + copper-trace chip simulation over one
-/// [`CellComplex`], verifying Kirchhoff conservation, exact Joule power balance, transient thermal
-/// energy/entropy balance, and thermo-mechanical bending warpage.
+/// [`CellComplex`] wired through [`AtomStorage`], [`AtomCochainField`], [`AtomPortLaw`], and
+/// [`AtomDiracPort`], verifying Kirchhoff conservation, exact Joule power balance, transient
+/// thermal energy/entropy balance, and genuine 2D plane-stress CST thermo-elastic warpage (`2*n0` DOFs).
 pub fn run_coupled_chip_pde(
     nx: usize,
     ny: usize,
@@ -494,23 +583,19 @@ pub fn run_coupled_chip_pde(
     accel: &dyn PhysicsAccelerator,
     cache: &mut AmortizedDeflationCache,
 ) -> SimSolveResult<ChipMultiphysicsReport> {
-    let hx = 1.0e-3;
-    let hy = 1.0e-3;
+    let (hx, hy, hz) = (1.0e-3, 1.0e-3, 5.0e-4);
     let complex = CellComplex::from_grid_2d(nx, ny, hx, hy)
         .map_err(|e| SimSolveError::InvalidInput(e.to_string()))?;
     complex
         .verify_de_rham_exactness()
         .map_err(|e| SimSolveError::InvalidInput(e.to_string()))?;
-    let n0 = complex.n0;
-    let n1 = complex.n1;
+    let (n0, n1) = (complex.n0, complex.n1);
 
     // Serpentine copper trace mask on silicon substrate (58,000x electrical contrast).
     let is_copper = |idx: usize| -> bool {
-        let i = idx % nx;
-        let j = idx / nx;
+        let (i, j) = (idx % nx, idx / nx);
         let band = j == ny / 3 || j == (2 * ny) / 3;
-        let bridge = (i == nx - 2 && j >= ny / 3 && j <= (2 * ny) / 3)
-            || (i == 1 && j >= ny / 3 && j <= (2 * ny) / 3);
+        let bridge = (i == nx - 2 || i == 1) && j >= ny / 3 && j <= (2 * ny) / 3;
         band || bridge
     };
 
@@ -518,11 +603,10 @@ pub fn run_coupled_chip_pde(
     let mut k_th_edge = vec![0.0; n1];
     for (e, &[u, v]) in complex.edge_nodes.iter().enumerate() {
         let cu = is_copper(u as usize) && is_copper(v as usize);
-        // Copper vs doped silicon electrical & thermal conductivities.
-        sigma_edge[e] = if cu { 5.8e4 } else { 1.0 };
+        sigma_edge[e] = if cu { 5.8e7 } else { 1.0e3 };
         k_th_edge[e] = if cu { 400.0 } else { 148.0 };
     }
-    let hs_base = HodgeStar::unit(&complex);
+    let hs_base = HodgeStar::from_uniform_grid(&complex, hx, hy, hz);
     let hs_elec = hs_base
         .with_scaled_star1(&sigma_edge)
         .map_err(|e| SimSolveError::Backend(e.to_string()))?;
@@ -530,7 +614,7 @@ pub fn run_coupled_chip_pde(
         .with_scaled_star1(&k_th_edge)
         .map_err(|e| SimSolveError::Backend(e.to_string()))?;
 
-    // 1. Electrostatics (P): d0^T star1^sigma d0 phi = I_ext
+    // 1. Electrostatics (P): d0^T star1^sigma d0 phi = I_ext via AtomCochainField + AtomDiracPort + AtomPortLaw
     let src_node = (ny / 3) * nx;
     let gnd_node = ((2 * ny) / 3) * nx + (nx - 1);
     let mut elec_free = vec![true; n0];
@@ -550,69 +634,86 @@ pub fn run_coupled_chip_pde(
         .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
         .collect();
     let elec_prob = GenericLinearProblem {
-        k_mat: k_elec.clone(),
+        k_mat: k_elec,
         free_mask: elec_free.clone(),
         node_pos: pos_f32.clone(),
         cochain_grade: 0,
         axiom_mask: AxiomMask::POISSON,
     };
-    let mut phi = vec![0.0; n0];
-    let mut elec_cache = AmortizedDeflationCache::default();
+    let mut phi_atom =
+        AtomCochainField::zeros("phi_elec", CochainGrade::Zero, hs_base.star0.clone());
     let mut elec_ctx = AmortizedSolveCtx {
         accel,
-        cache: &mut elec_cache,
+        cache,
         v_null: &[],
         local_precond: None,
         tol: 1e-13,
         max_iters: 1500,
     };
-    let (_, _) = elec_prob.solve_amortized(&i_ext, &mut phi, &mut elec_ctx)?;
+    let (_, _) = elec_prob.solve_amortized(&i_ext, &mut phi_atom.field.values, &mut elec_ctx)?;
 
-    // Check Kirchhoff conservation on free nodes & exact Joule heating Q = <E, J>.
-    let mut e_field = vec![0.0; n1];
+    let mut e_atom = AtomCochainField::zeros("e_field", CochainGrade::One, hs_elec.star1.clone());
     complex
-        .grad_0(&phi, &mut e_field)
+        .grad_0(&phi_atom.field.values, &mut e_atom.field.values)
         .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-    let mut j_flux = vec![0.0; n1];
+    let ohmic_port = AtomPortLaw {
+        kind: AtomPortLawKind::LinearConductance {
+            conductance: hs_elec.star1.clone(),
+        },
+        thermal_target: Some(0),
+    };
+    let (j_flux, joule_heat_w) = ohmic_port.eval_dissipation(&e_atom.field.values);
     let mut joule_nodal_w = vec![0.0; n0];
-    let mut joule_heat_w = 0.0;
     for (e, &[u, v]) in complex.edge_nodes.iter().enumerate() {
-        let je = hs_elec.star1[e] * e_field[e];
-        j_flux[e] = je;
-        let qe = e_field[e] * je; // >= 0 exact Contact-Thermodynamic dissipation
-        joule_heat_w += qe;
+        let qe = e_atom.field.values[e] * j_flux[e];
         joule_nodal_w[u as usize] += 0.5 * qe;
         joule_nodal_w[v as usize] += 0.5 * qe;
     }
+    let coboundary_port = AtomDiracPort {
+        name: "dec_d0_kirchhoff".to_owned(),
+        subsystem_a: 0,
+        subsystem_b: 1,
+        coupling_b: complex.d0.clone(),
+    };
     let mut div_j = vec![0.0; n0];
-    complex
-        .d0
-        .apply_transpose(&j_flux, &mut div_j)
+    let mut neg_e_check = vec![0.0; n1];
+    let dirac_balance = coboundary_port
+        .apply_power_conserving(
+            &phi_atom.field.values,
+            &j_flux,
+            &mut div_j,
+            &mut neg_e_check,
+        )
         .map_err(|e| SimSolveError::Backend(e.to_string()))?;
     let kirchhoff_residual = (0..n0)
         .filter(|&i| elec_free[i])
         .map(|i| (div_j[i] - i_ext[i]).abs())
         .fold(0.0, f64::max)
         / current_in;
-    let voltage_drop_v = phi[src_node] - phi[gnd_node];
+    let voltage_drop_v = phi_atom.field.values[src_node] - phi_atom.field.values[gnd_node];
     let electrical_power_w = current_in * voltage_drop_v;
-    let power_conservation_err =
-        (electrical_power_w - joule_heat_w).abs() / electrical_power_w.abs().max(1e-12);
+    let power_conservation_err = ((electrical_power_w - joule_heat_w).abs() + dirac_balance)
+        / electrical_power_w.abs().max(1e-12);
 
-    // 2. Transient Heat Diffusion (D): (C_th/dt + d0^T star1^k d0 + h_conv) T^{n+1} = C_th/dt T^n + Q + h T_amb
+    // 2. Transient Heat Diffusion (D) backed by AtomStorage::ThermalReservoir
     let t_amb = 298.15;
-    let c_th = 1.6e-2;
-    let h_conv = 2.0;
-    let diag_th: Vec<f64> = vec![c_th / dt + h_conv; n0];
+    let c_th_node: Vec<f64> = hs_base.star0.iter().map(|&vol| 1.63e6 * vol).collect();
+    let h_conv = 500.0 * hx * hy;
+    let diag_th: Vec<f64> = c_th_node.iter().map(|&c| c / dt + h_conv).collect();
     let k_therm = complex
         .assemble_laplacian_0(&hs_therm.star1, Some(&diag_th))
         .map_err(|e| SimSolveError::Backend(e.to_string()))?;
     let therm_prob = GenericLinearProblem {
-        k_mat: k_therm.clone(),
+        k_mat: k_therm,
         free_mask: vec![true; n0],
         node_pos: pos_f32.clone(),
         cochain_grade: 0,
         axiom_mask: AxiomMask::DIFFUSION,
+    };
+    let mut reservoir = AtomStorage::ThermalReservoir {
+        heat_capacity: c_th_node.clone(),
+        temperature_k: vec![t_amb; n0],
+        ambient_k: t_amb,
     };
     let mut delta_t = vec![0.0; n0];
     let mut last_audit = EnergyEntropyAudit::default();
@@ -628,28 +729,30 @@ pub fn run_coupled_chip_pde(
     };
 
     for _ in 0..thermal_steps.max(1) {
-        let e_before: f64 = delta_t.iter().map(|&d| c_th * d).sum();
+        let e_before = reservoir.energy();
         let rhs: Vec<f64> = (0..n0)
-            .map(|i| (c_th / dt) * delta_t[i] + joule_nodal_w[i])
+            .map(|i| (c_th_node[i] / dt) * delta_t[i] + joule_nodal_w[i])
             .collect();
         let mut dt_next = vec![0.0; n0];
         let (iters, rel_res) = therm_prob.solve_amortized(&rhs, &mut dt_next, &mut therm_ctx)?;
-        let e_after: f64 = dt_next.iter().map(|&d| c_th * d).sum();
+        let temps_next: Vec<f64> = dt_next.iter().map(|&d| t_amb + d).collect();
+        if let AtomStorage::ThermalReservoir { temperature_k, .. } = &mut reservoir {
+            temperature_k.copy_from_slice(&temps_next);
+        }
+        let e_after = reservoir.energy();
         let convective_loss: f64 = dt_next.iter().map(|&d| dt * h_conv * d).sum();
         let external_heat: f64 = joule_nodal_w.iter().map(|&q| dt * q).sum();
-        // Exact discrete conduction entropy production: sum_e k_e (dT_v - dT_u)^2 / (T_u T_v) + Q / T >= 0
         let mut grad_t = vec![0.0; n1];
         complex
             .grad_0(&dt_next, &mut grad_t)
             .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-        let mut s_prod = 0.0;
+        let mut s_prod = AtomPortLaw::entropy_production(&joule_nodal_w, &temps_next);
         for (e, &[u, v]) in complex.edge_nodes.iter().enumerate() {
-            let tu = (t_amb + dt_next[u as usize]).max(1.0);
-            let tv = (t_amb + dt_next[v as usize]).max(1.0);
+            let (tu, tv) = (
+                temps_next[u as usize].max(1.0),
+                temps_next[v as usize].max(1.0),
+            );
             s_prod += hs_therm.star1[e] * grad_t[e] * grad_t[e] / (tu * tv);
-        }
-        for i in 0..n0 {
-            s_prod += joule_nodal_w[i].max(0.0) / (t_amb + dt_next[i]).max(1.0);
         }
         min_s_prod = min_s_prod.min(s_prod);
         last_audit = EnergyEntropyAudit {
@@ -666,64 +769,51 @@ pub fn run_coupled_chip_pde(
     }
     let temp: Vec<f64> = delta_t.iter().map(|&d| t_amb + d).collect();
 
-    // 3. Thermo-mechanical warpage (E): clamped-edge plate stiffness K_E u = f_th(alpha * dT)
-    let mut mech_free = vec![true; n0];
-    let mut mech_pin = vec![0.0; n0];
+    // 3. Genuine 2D Plane-Stress CST Thermo-Mechanical Elasticity (E): 2 DOFs/node [u_x, u_y]
+    let mut mech_free = vec![true; 2 * n0];
     for j in 0..ny {
         for i in 0..nx {
             if i == 0 || j == 0 {
                 let id = j * nx + i;
-                mech_free[id] = false;
-                mech_pin[id] = 1.0;
+                mech_free[2 * id] = false;
+                mech_free[2 * id + 1] = false;
             }
         }
     }
-    let stiff_edge: Vec<f64> = complex
-        .edge_nodes
-        .iter()
-        .map(|&[u, v]| {
-            if is_copper(u as usize) && is_copper(v as usize) {
-                1.2e5
-            } else {
-                1.6e5
-            }
-        })
-        .collect();
-    let k_mech = complex
-        .assemble_laplacian_0(&stiff_edge, Some(&mech_pin))
-        .map_err(|e| SimSolveError::Backend(e.to_string()))?;
-    let f_th: Vec<f64> = (0..n0)
-        .map(|i| {
-            let cte = if is_copper(i) { 16.5e-6 } else { 2.6e-6 };
-            if mech_free[i] {
-                1.0e3 * cte * (temp[i] - t_amb)
-            } else {
-                0.0
-            }
-        })
-        .collect();
+    let (k_mech, f_th) = super::atoms::assemble_plane_stress_cst_2d(
+        (nx, ny),
+        (hx, hy, hz),
+        &is_copper,
+        &delta_t,
+        &mech_free,
+    )?;
+    let pos_2d: Vec<[f32; 3]> = pos_f32.iter().flat_map(|&p| [p, p]).collect();
     let mech_prob = GenericLinearProblem {
         k_mat: k_mech,
         free_mask: mech_free,
-        node_pos: pos_f32,
+        node_pos: pos_2d,
         cochain_grade: 0,
         axiom_mask: AxiomMask::CHIP_PDE,
     };
-    let mut warpage_u = vec![0.0; n0];
-    let mut mech_cache = AmortizedDeflationCache::default();
+    let mut warpage_u = vec![0.0; 2 * n0];
     let mut mech_ctx = AmortizedSolveCtx {
         accel,
-        cache: &mut mech_cache,
+        cache,
         v_null: &[],
         local_precond: None,
-        tol: 1e-13,
-        max_iters: 1500,
+        tol: 1e-12,
+        max_iters: 2000,
     };
     let (_, elasticity_residual) =
         mech_prob.solve_amortized(&f_th, &mut warpage_u, &mut mech_ctx)?;
 
     let peak_temp_k = temp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let max_warpage_m = warpage_u.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    let max_warpage_m = warpage_u
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|u| u[0].hypot(u[1]))
+        .fold(0.0, f64::max);
 
     Ok(ChipMultiphysicsReport {
         voltage_drop_v,
@@ -769,8 +859,9 @@ mod tests {
         );
         assert!(rep.thermal_audit.min_entropy_production >= 0.0);
         assert!(rep.peak_temp_k > 298.15);
+        assert_eq!(rep.warpage_u.len(), 2 * 12 * 12);
         assert!(rep.max_warpage_m > 0.0);
-        assert!(rep.elasticity_residual < 1e-12);
+        assert!(rep.elasticity_residual < 1e-11);
         // Amortized deflation cache was built ONCE and reused across all 7 subsequent thermal steps!
         assert_eq!(cache.builds, 1);
         assert_eq!(cache.hits, 7);
@@ -866,6 +957,68 @@ mod tests {
             "IFT adjoint mismatch: adj={} fd={}",
             lam[14],
             fd
+        );
+    }
+
+    #[test]
+    fn contact_al_ssn_handles_zero_gap_without_collapsing_and_wires_inner_precond() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingJacobi {
+            inv_diag: Vec<f64>,
+            calls: AtomicUsize,
+        }
+        impl SpdOperator for CountingJacobi {
+            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                for i in 0..r.len() {
+                    z_out[i] = r[i] * self.inv_diag[i];
+                }
+                Ok(())
+            }
+        }
+
+        let n = 16;
+        let c = CellComplex::from_grid_2d(4, 4, 1.0, 1.0).expect("grid");
+        let hs = HodgeStar::unit(&c);
+        let mass = vec![1.5; n];
+        let k = c.assemble_laplacian_0(&hs.star1, Some(&mass)).expect("K");
+        // Half pushed below zero (contact active), half pulled positive (inactive, must NOT collapse!).
+        let f: Vec<f64> = (0..n).map(|i| if i < 8 { -2.0 } else { 2.5 }).collect();
+        let c_trip: Vec<(usize, usize, f64)> = (0..n).map(|i| (i, i, 1.0)).collect();
+        let c_mat = CsrMatrix::from_triplets(n, n, &c_trip).expect("C");
+        let gap = vec![0.0; n];
+        let port_law = AtomPortLaw {
+            kind: AtomPortLawKind::UnilateralCone { c_mat, gap },
+            thermal_target: None,
+        };
+        let inv_diag: Vec<f64> = k.diagonal().into_iter().map(|d| 1.0 / d).collect();
+        let spy = CountingJacobi {
+            inv_diag,
+            calls: AtomicUsize::new(0),
+        };
+        let sol = MatrixFreeContactAlSsn::solve_port_law(
+            &k,
+            &f,
+            &port_law,
+            Some(&spy),
+            ContactAlSsnConfig::default(),
+        )
+        .expect("AL-SSN gap==0");
+        assert!(sol.certified, "dual_gap={}", sol.dual_gap_rel);
+        assert!(sol.max_penetration <= 1e-12);
+        // Active lower half clamped to >= 0, inactive upper half strictly positive (NOT collapsed to 0!).
+        assert!(sol.u_safe.iter().all(|&u| u >= -1e-12));
+        let max_upper = sol.u_safe[8..].iter().copied().fold(0.0, f64::max);
+        assert!(
+            max_upper > 0.5,
+            "u_safe collapsed on gap==0! max_upper={max_upper}"
+        );
+        // Verify inner active-set Newton PCG invoked `precond` beyond just the initial free solve.
+        assert!(
+            spy.calls.load(Ordering::Relaxed) > 4,
+            "inner active-set PCG did not use supplied precond: calls={}",
+            spy.calls.load(Ordering::Relaxed)
         );
     }
 }

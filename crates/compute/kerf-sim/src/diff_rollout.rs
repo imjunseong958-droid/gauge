@@ -576,6 +576,8 @@ pub fn rollout_and_backprop_generic_amortized(
 
     let mut lam_next = vec![0.0; n];
     let mut dloss_d_control = vec![vec![0.0; n]; steps];
+    let mut pinned_du0 = vec![0.0; n];
+    let mut kt_lam = vec![0.0; n];
     let mut total_adjoint_iters = 0usize;
     for t in (0..steps).rev() {
         let rhs: Vec<f64> = (0..n)
@@ -583,10 +585,26 @@ pub fn rollout_and_backprop_generic_amortized(
             .collect();
         let (lam, iters, _) = pde.solve_ift_adjoint(&rhs, ctx)?;
         total_adjoint_iters += iters;
+        pde.k_mat
+            .apply_transpose(&lam, &mut kt_lam)
+            .map_err(|e| SimSolveError::Backend(e.to_string()))?;
+        for i in 0..n {
+            if !pde.free_mask[i] {
+                pinned_du0[i] += dloss_du[t][i] - kt_lam[i];
+            }
+        }
         dloss_d_control[t] = lam.clone();
         lam_next = lam;
     }
-    let dloss_du0: Vec<f64> = (0..n).map(|i| mass_over_dt[i] * lam_next[i]).collect();
+    let dloss_du0: Vec<f64> = (0..n)
+        .map(|i| {
+            if pde.free_mask[i] {
+                mass_over_dt[i] * lam_next[i]
+            } else {
+                pinned_du0[i]
+            }
+        })
+        .collect();
 
     Ok(GenericRolloutAdjoint {
         states,
@@ -961,5 +979,112 @@ mod tests {
             (g - fd).abs() / fd.abs().max(1.0) < 1e-7,
             "multi-step generic IFT mismatch: adj={g} fd={fd}"
         );
+    }
+
+    #[test]
+    fn generic_amortized_adjoint_matches_fd_on_pinned_dirichlet_dofs() {
+        use crate::accel::{AmortizedDeflationCache, AxiomMask, ZeroModelAccelerator};
+        use kerf_geom::dec::{CellComplex, HodgeStar};
+
+        let c = CellComplex::from_grid_2d(4, 4, 1.0, 1.0).expect("grid");
+        let hs = HodgeStar::unit(&c);
+        let n = c.n0;
+        let mass_over_dt = vec![2.5; n];
+        let k_mat = c
+            .assemble_laplacian_0(&hs.star1, Some(&mass_over_dt))
+            .expect("K");
+        let mut free_mask = vec![true; n];
+        // Pin left column (i == 0) as Dirichlet boundary DOFs.
+        for j in 0..4 {
+            free_mask[j * 4] = false;
+        }
+        let pde = GenericLinearProblem {
+            k_mat,
+            free_mask: free_mask.clone(),
+            node_pos: c
+                .node_pos
+                .iter()
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .collect(),
+            cochain_grade: 0,
+            axiom_mask: AxiomMask::DIFFUSION,
+        };
+        let mut u0: Vec<f64> = (0..n).map(|i| 0.2 + 0.05 * (i as f64)).collect();
+        let mut controls = vec![vec![0.0; n]; 3];
+        controls[0][5] = 1.8;
+        controls[1][10] = -0.9;
+        controls[2][6] = 1.2;
+        let target: Vec<f64> = (0..n).map(|i| 0.1 * ((i % 5) as f64)).collect();
+
+        let eval_loss_and_grads = |u_init: &[f64]| -> (f64, Vec<Vec<f64>>) {
+            let mut cache = AmortizedDeflationCache::default();
+            let mut ctx = AmortizedSolveCtx {
+                accel: &ZeroModelAccelerator,
+                cache: &mut cache,
+                v_null: &[],
+                local_precond: None,
+                tol: 1e-13,
+                max_iters: 400,
+            };
+            let zeros = vec![vec![0.0; n]; 3];
+            let r = rollout_and_backprop_generic_amortized(
+                &pde,
+                &mass_over_dt,
+                u_init,
+                &controls,
+                &zeros,
+                &mut ctx,
+            )
+            .unwrap();
+            // Sum quadratic loss over ALL steps t = 1..=3 (including pinned boundary DOFs).
+            let mut loss = 0.0;
+            let mut dloss_du = vec![vec![0.0; n]; 3];
+            for t in 0..3 {
+                let w = (t + 1) as f64;
+                for i in 0..n {
+                    let diff = r.states[t + 1][i] - target[i];
+                    loss += 0.5 * w * diff * diff;
+                    dloss_du[t][i] = w * diff;
+                }
+            }
+            (loss, dloss_du)
+        };
+
+        let (_, dloss_du) = eval_loss_and_grads(&u0);
+        let mut cache = AmortizedDeflationCache::default();
+        let mut ctx = AmortizedSolveCtx {
+            accel: &ZeroModelAccelerator,
+            cache: &mut cache,
+            v_null: &[],
+            local_precond: None,
+            tol: 1e-13,
+            max_iters: 400,
+        };
+        let adj = rollout_and_backprop_generic_amortized(
+            &pde,
+            &mass_over_dt,
+            &u0,
+            &controls,
+            &dloss_du,
+            &mut ctx,
+        )
+        .unwrap();
+
+        let eps = 1e-6;
+        // Verify BOTH pinned Dirichlet DOFs (0, 4, 8) and free DOFs (1, 5, 10).
+        for &idx in &[0usize, 4, 8, 1, 5, 10] {
+            u0[idx] += eps;
+            let (lp, _) = eval_loss_and_grads(&u0);
+            u0[idx] -= 2.0 * eps;
+            let (lm, _) = eval_loss_and_grads(&u0);
+            u0[idx] += eps;
+            let fd = (lp - lm) / (2.0 * eps);
+            let got = adj.dloss_du0[idx];
+            assert!(
+                (got - fd).abs() / fd.abs().max(1.0) < 1e-7,
+                "dloss_du0[{idx}] (free={}) mismatch: adj={got} fd={fd}",
+                free_mask[idx]
+            );
+        }
     }
 }

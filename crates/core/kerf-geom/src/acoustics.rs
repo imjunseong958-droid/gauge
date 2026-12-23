@@ -22,6 +22,12 @@ pub use cascade::{
     AcousticRadianceCascadeConfig,
 };
 
+mod diffraction;
+pub use diffraction::{
+    compute_btm_edge_ir, extract_diffracting_edges, make_diffracting_edge, solve_btm_diffraction,
+    BtmEdgeIr, DiffractingEdge, DEFAULT_BTM_TAPS,
+};
+
 use serde::{Deserialize, Serialize};
 
 use crate::bvh::{try_unit3, TriangleBvh, GOLDEN_ANGLE};

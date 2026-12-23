@@ -752,6 +752,22 @@ impl Oversampler4x {
         self.stage1.downsample([d_a, d_b])
     }
 
+    /// Anti-aliased upsampling of 1 base-rate sample to 4 sub-samples (`48 kHz -> 192 kHz`,
+    /// `>106 dB` stopband image rejection).
+    #[inline(always)]
+    pub fn upsample_4x(&mut self, x: f64) -> [f64; 4] {
+        let [a, b] = self.stage1.upsample(x);
+        let [a0, a1] = self.stage2.upsample(a);
+        let [b0, b1] = self.stage2.upsample(b);
+        [a0, a1, b0, b1]
+    }
+
+    /// Anti-aliased upsampling of 1 base-rate sample to 2 sub-samples (`48 kHz -> 96 kHz`).
+    #[inline(always)]
+    pub fn upsample_2x(&mut self, x: f64) -> [f64; 2] {
+        self.stage1.upsample(x)
+    }
+
     /// Anti-aliased decimation of 4 sub-samples generated natively at 4x rate (`192 kHz -> 48 kHz`)
     /// with zero upsampling overhead (`>106 dB` stopband alias rejection).
     #[inline(always)]
@@ -759,6 +775,12 @@ impl Oversampler4x {
         let d_a = self.stage2.downsample([s[0], s[1]]);
         let d_b = self.stage2.downsample([s[2], s[3]]);
         self.stage1.downsample([d_a, d_b])
+    }
+
+    /// Anti-aliased decimation of 2 sub-samples generated natively at 2x rate (`96 kHz -> 48 kHz`).
+    #[inline(always)]
+    pub fn downsample_2x(&mut self, s: [f64; 2]) -> f64 {
+        self.stage1.downsample(s)
     }
 
     /// 2x oversampling fast path (`96 kHz` at `48 kHz` base rate).

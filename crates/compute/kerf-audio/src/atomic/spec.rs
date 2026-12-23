@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::atoms::Port;
+use crate::atomic::atoms::{Junction, Port, PortLawKind};
+use crate::atomic::compiler::AtomicNetwork;
 use crate::atomic::dec::DecCompileSpec;
 use crate::atomic::radiation::{RmtDiffuseSpec, StereoMicArray};
 
@@ -228,6 +229,50 @@ pub enum PortLawSpec {
         #[serde(default = "default_seed")]
         seed: u64,
     },
+    MagneticCore {
+        port: PortSpec,
+        l_unsat: f64,
+        mu_ratio: f64,
+        phi_sat: f64,
+        k_pin: f64,
+        c_rev: f64,
+        g_loss: f64,
+        #[serde(default = "default_seed")]
+        seed: u64,
+    },
+    TriodeValve {
+        port: PortSpec,
+        g_plate: f64,
+        v_sat: f64,
+        #[serde(default)]
+        asym: f64,
+        #[serde(default = "default_one")]
+        v_grid_knee: f64,
+        #[serde(default)]
+        g_grid: f64,
+        #[serde(default = "default_seed")]
+        seed: u64,
+    },
+    OptoCell {
+        port: PortSpec,
+        g_dark: f64,
+        g_max: f64,
+        v_thresh: f64,
+        #[serde(default = "default_opto_gamma")]
+        gamma: f64,
+        #[serde(default = "default_opto_att")]
+        tau_attack: f64,
+        #[serde(default = "default_opto_fast")]
+        tau_fast: f64,
+        #[serde(default = "default_opto_slow")]
+        tau_slow: f64,
+        #[serde(default = "default_opto_mix")]
+        slow_mix: f64,
+        #[serde(default = "default_opto_sc")]
+        sidechain_drive: f64,
+        #[serde(default = "default_seed")]
+        seed: u64,
+    },
 }
 
 /// Declarative Atom-5 [`crate::atomic::Junction`] specification.
@@ -334,6 +379,11 @@ pub enum AtomicEventSpec {
         waveline_id: usize,
         delay_samples: f64,
     },
+    SetOptoSidechain {
+        time_sec: f64,
+        port_law_id: usize,
+        sidechain_drive: f64,
+    },
 }
 
 impl AtomicEventSpec {
@@ -347,7 +397,124 @@ impl AtomicEventSpec {
             | Self::SetValve { time_sec, .. }
             | Self::SetJfetCtrl { time_sec, .. }
             | Self::SetGyrator { time_sec, .. }
-            | Self::SetWaveLineDelay { time_sec, .. } => time_sec,
+            | Self::SetWaveLineDelay { time_sec, .. }
+            | Self::SetOptoSidechain { time_sec, .. } => time_sec,
+        }
+    }
+
+    pub(crate) fn apply(&self, net: &mut AtomicNetwork) {
+        match *self {
+            Self::Strike {
+                storage_id,
+                velocity,
+                contact_id,
+                reset_disp,
+                ..
+            } => {
+                if let Some(s) = net.storages.get_mut(storage_id) {
+                    s.e_prev = velocity;
+                }
+                if let (Some(cid), Some(d)) = (contact_id, reset_disp)
+                    && let Some(p) = net.port_laws.get_mut(cid)
+                    && let PortLawKind::UnilateralContact { disp, .. } = &mut p.kind
+                {
+                    *disp = d;
+                }
+            }
+            Self::SetFlowSource {
+                port_law_id, value, ..
+            } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::FlowSource { value: v } = &mut p.kind
+                {
+                    *v = value;
+                }
+            }
+            Self::SetStorageScale {
+                storage_id, scale, ..
+            } => {
+                if let Some(s) = net.storages.get_mut(storage_id) {
+                    s.scale = scale;
+                }
+            }
+            Self::SetModalPitchRatio {
+                modal_id, ratio, ..
+            } => {
+                if let Some(m) = net.modals.get_mut(modal_id) {
+                    m.omega_scale = ratio.max(1e-4);
+                }
+            }
+            Self::SetBow {
+                port_law_id,
+                v_bow,
+                f_normal,
+                ..
+            } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::StribeckFriction {
+                        v_bow: vb,
+                        f_normal: fnm,
+                        ..
+                    } = &mut p.kind
+                {
+                    *vb = v_bow;
+                    *fnm = f_normal;
+                }
+            }
+            Self::SetValve {
+                port_law_id,
+                p_supply,
+                y_mod,
+                ..
+            } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::BernoulliValve {
+                        p_supply: ps,
+                        y_mod: ym,
+                        ..
+                    } = &mut p.kind
+                {
+                    *ps = p_supply;
+                    *ym = y_mod;
+                }
+            }
+            Self::SetJfetCtrl {
+                port_law_id, ctrl, ..
+            } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::JfetChannel { ctrl: c, .. } = &mut p.kind
+                {
+                    *c = ctrl;
+                }
+            }
+            Self::SetGyrator { junction_id, g, .. } => {
+                if let Some(Junction::Gyrator { g: gv, .. }) = net.junctions.get_mut(junction_id) {
+                    *gv = g;
+                }
+            }
+            Self::SetWaveLineDelay {
+                waveline_id,
+                delay_samples,
+                ..
+            } => {
+                if let Some(w) = net.wavelines.get_mut(waveline_id) {
+                    w.set_total_delay(delay_samples);
+                }
+            }
+            Self::SetOptoSidechain {
+                port_law_id,
+                sidechain_drive,
+                ..
+            } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::OptoCell {
+                        sidechain_drive: sc,
+                        ..
+                    } = &mut p.kind
+                {
+                    *sc = sidechain_drive;
+                }
+            }
         }
     }
 }
@@ -366,6 +533,7 @@ pub enum AtomicAutomationTarget {
     JfetCtrl { port_law_id: usize },
     GyratorG { junction_id: usize },
     WaveLineDelay { waveline_id: usize },
+    OptoSidechain { port_law_id: usize },
 }
 
 /// Piecewise-linear continuous control trajectory `(time_sec, value)` sampled on Kerf's global
@@ -399,6 +567,85 @@ impl AtomicAutomationCurve {
             }
         }
         Some(last.1)
+    }
+
+    pub(crate) fn apply(&self, t_sec: f64, net: &mut AtomicNetwork) {
+        let Some(val) = self.eval(t_sec) else {
+            return;
+        };
+        match self.target {
+            AtomicAutomationTarget::FlowSource { port_law_id } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::FlowSource { value } = &mut p.kind
+                {
+                    *value = val;
+                }
+            }
+            AtomicAutomationTarget::StorageScale { storage_id } => {
+                if let Some(s) = net.storages.get_mut(storage_id) {
+                    s.scale = val;
+                }
+            }
+            AtomicAutomationTarget::ModalPitchRatio { modal_id } => {
+                if let Some(m) = net.modals.get_mut(modal_id) {
+                    m.omega_scale = val.max(1e-4);
+                }
+            }
+            AtomicAutomationTarget::BowVelocity { port_law_id } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::StribeckFriction { v_bow, .. } = &mut p.kind
+                {
+                    *v_bow = val;
+                }
+            }
+            AtomicAutomationTarget::BowForce { port_law_id } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::StribeckFriction { f_normal, .. } = &mut p.kind
+                {
+                    *f_normal = val;
+                }
+            }
+            AtomicAutomationTarget::ValvePressure { port_law_id } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::BernoulliValve { p_supply, .. } = &mut p.kind
+                {
+                    *p_supply = val;
+                }
+            }
+            AtomicAutomationTarget::ValveOpening { port_law_id } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::BernoulliValve { y_mod, .. } = &mut p.kind
+                {
+                    *y_mod = val;
+                }
+            }
+            AtomicAutomationTarget::JfetCtrl { port_law_id } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::JfetChannel { ctrl, .. } = &mut p.kind
+                {
+                    *ctrl = val;
+                }
+            }
+            AtomicAutomationTarget::GyratorG { junction_id } => {
+                if let Some(Junction::Gyrator { g, .. }) = net.junctions.get_mut(junction_id) {
+                    *g = val;
+                }
+            }
+            AtomicAutomationTarget::WaveLineDelay { waveline_id } => {
+                if let Some(w) = net.wavelines.get_mut(waveline_id) {
+                    w.set_total_delay(val);
+                }
+            }
+            AtomicAutomationTarget::OptoSidechain { port_law_id } => {
+                if let Some(p) = net.port_laws.get_mut(port_law_id)
+                    && let PortLawKind::OptoCell {
+                        sidechain_drive, ..
+                    } = &mut p.kind
+                {
+                    *sidechain_drive = val;
+                }
+            }
+        }
     }
 }
 
@@ -441,4 +688,22 @@ fn default_oversample() -> usize {
 }
 fn default_membrane_radius() -> f64 {
     0.175
+}
+fn default_opto_gamma() -> f64 {
+    1.45
+}
+fn default_opto_att() -> f64 {
+    0.010
+}
+fn default_opto_fast() -> f64 {
+    0.060
+}
+fn default_opto_slow() -> f64 {
+    0.800
+}
+fn default_opto_mix() -> f64 {
+    0.38
+}
+fn default_opto_sc() -> f64 {
+    -1.0
 }

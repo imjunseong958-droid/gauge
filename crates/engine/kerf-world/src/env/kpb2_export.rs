@@ -625,3 +625,38 @@ pub fn export_dataset_batch(
         summaries,
     })
 }
+
+/// Real2Sim Physics-Metric Dual Woodbury posterior update hook for `kerf-world`: inverts physical
+/// sensor observations (`ObservationOperator`) onto a ZeroModel [`kerf_sim::GenericLinearProblem`]
+/// using the active process-wide [`kerf_sim::accel::physics_accelerator`] (`GEODE 0006` or
+/// `ZeroModel`), returning posterior state `u_hat`, passive hidden source/defect `q_hat`, and
+/// certified PDE conservation residual `< 1e-10`.
+pub fn run_real2sim_woodbury_update(
+    pde: &kerf_sim::port_hamiltonian::GenericLinearProblem,
+    f_nominal: &[f64],
+    u_nominal: &[f64],
+    obs_op: &dyn kerf_sim::sensors::ObservationOperator,
+    y_obs: &[f64],
+    cfg: kerf_sim::sensors::PhysicsWoodburyConfig,
+) -> Result<kerf_sim::sensors::PhysicsWoodburyResult> {
+    let accel = kerf_sim::accel::physics_accelerator();
+    let mut cache = kerf_sim::accel::AmortizedDeflationCache::default();
+    let mut ctx = kerf_sim::port_hamiltonian::AmortizedSolveCtx {
+        accel: accel.as_ref(),
+        cache: &mut cache,
+        v_null: &[],
+        local_precond: None,
+        tol: cfg.pde_tol,
+        max_iters: cfg.pde_max_iters,
+    };
+    kerf_sim::sensors::solve_physics_woodbury(
+        pde,
+        (f_nominal, u_nominal),
+        obs_op,
+        y_obs,
+        None,
+        &mut ctx,
+        cfg,
+    )
+    .map_err(|e| EngineError::msg(format!("Real2Sim Woodbury update failed: {e}")))
+}

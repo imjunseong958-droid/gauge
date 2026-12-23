@@ -863,7 +863,7 @@ pub fn couple_tet_with_solids(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accel::{MeshStepProblem, SolverDescriptor, SpdOperator, VariationalStepMemory};
+    use crate::accel::{MeshStepProblem, SolverDescriptor, SpdOperator};
     use crate::world::DEFAULT_STEP_FLICKS;
     use kerf_geom::lie::Quat;
 
@@ -891,7 +891,6 @@ mod tests {
         fn build_mesh_preconditioner(
             &self,
             problem: &MeshStepProblem<'_>,
-            _memory: &mut VariationalStepMemory,
         ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
             let inv_diag: Vec<f64> = if let Some(dh) = problem.diag_hessian {
                 dh.iter()

@@ -18,7 +18,6 @@ mod geode;
 mod sync;
 pub use geode::{
     ArenaDispatchSummary, ArenaSolverDomain, GeodeNodeRole, WorldArenaActiveGeodeMap,
-    WorldArenaGeodeMap,
 };
 
 use kerf_geom::acoustics::AcousticMaterial;

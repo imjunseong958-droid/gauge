@@ -37,7 +37,6 @@ pub mod solver;
 pub mod stl;
 pub mod surface;
 mod tet;
-pub mod variational;
 pub mod world;
 
 pub use accel::{
@@ -45,7 +44,7 @@ pub use accel::{
     load_physics_accelerator_override, physics_accelerator, physics_accelerator_digest,
     physics_accelerator_manifest, redheffer_slab_2port, redheffer_star_merge_2port,
     redheffer_to_cayley_admittance, register_physics_accelerator,
-    register_physics_accelerator_loader, solve_fgmres_dsa, solve_implicit_adjoint,
+    register_physics_accelerator_loader, solve_csr_pcg, solve_fgmres_dsa, solve_implicit_adjoint,
     solve_implicit_adjoint_preconditioned, solve_mesh_sss, solve_multiroom_acoustic_diffusion,
     solve_multiroom_acoustic_laplace_decay, solve_preconditioned_minres,
     solve_radiative_adjoint_ift, solve_scene_transfer, solve_spd_scalar_pcg, solve_tet_sss,
@@ -53,23 +52,24 @@ pub use accel::{
     solve_volumetric_rc_dsa_grid, solve_volumetric_rc_redheffer_single_shot,
     verify_metriplectic_closure_passivity, AcousticDiffusionConfig, AcousticDiffusionResult,
     AcousticLaplaceDecayConfig, AcousticLaplaceDecayResult, AcousticRoomGrid, AdjointConfig,
-    AdjointSolution, CayleyDiracPort, ClosureMetrics, CoupledRoomModel, DsaPrecondMode,
+    AdjointSolution, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator, CayleyDiracPort,
+    ClosureMetrics, CoupledRoomModel, DeflationBasis, DimensionlessOperatorSpec, DsaPrecondMode,
     FgmresDsaResult, GeometricFilter, GraphTopologyOwned, GraphTopologyRef, LbfgsPhysicsOptimizer,
     LinearGridPreconditioner, LinearGridSpec, MeshSssConfig, MeshSssResult, MeshStepProblem,
-    MinresConfig, MinresSolution, NoopGeometricFilter, OptimizeConfig, OptimizeOutcome,
-    PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsCouplingKind, PhysicsEdge, PhysicsGraph,
-    PhysicsNodeKind, PhysicsOptimizer, PreconditionedVariationalDriver, RadiativeAdjointResult,
-    SaddlePreconditioner, SaddleProblem, ScalarPcgResult, ScalarSpdPreconditioner,
-    SceneTransferSolver, SimSolveError, SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot,
-    SolveContext, SolverBackendKind, SolverDescriptor, SolverManifest, SparseSpdScalarSystem,
-    SpdOperator, SubgridClosureReport, SubgridClosureState, VariationalDriverMode,
-    VariationalEnergy, VariationalState, VariationalStepMemory, VolumetricRcAdjointResult,
+    MinresConfig, MinresSolution, MoriZwanzigClosureReport, NoopGeometricFilter, OptimizeConfig,
+    OptimizeOutcome, PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsCouplingKind,
+    PhysicsEdge, PhysicsGraph, PhysicsNodeKind, PhysicsOptimizer, PreconditionedVariationalDriver,
+    RadiativeAdjointResult, SaddlePreconditioner, SaddleProblem, ScalarPcgResult,
+    ScalarSpdPreconditioner, SceneTransferSolver, SimSolveError, SimSolveResult, SlotTelemetry,
+    SlotTelemetrySnapshot, SolveContext, SolverBackendKind, SolverDescriptor, SolverManifest,
+    SparseSpdScalarSystem, SpdOperator, SubgridClosureReport, SubgridClosureState,
+    VariationalDriverMode, VariationalEnergy, VariationalState, VolumetricRcAdjointResult,
     VolumetricRcDsaConfig, VolumetricRcDsaResult, ZeroModelAccelerator,
 };
 pub use arena::{
     ArenaDispatchSummary, ArenaEventKind, ArenaHeader, ArenaImpulseEvent, ArenaSolverDomain,
     BodyKind, BodySoA, EventAndObsOut, GeodeNodeRole, GridBrickPool, NodeKind, NodeSoA, SceneGeo,
-    WorldArena, WorldArenaActiveGeodeMap, WorldArenaGeodeMap, WORLD_ARENA_BUFFER_COUNT,
+    WorldArena, WorldArenaActiveGeodeMap, WORLD_ARENA_BUFFER_COUNT,
 };
 pub use articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, hydroelastic_sphere_sphere,
@@ -89,9 +89,9 @@ pub use coupling::{
 };
 pub use diff_rollout::{
     backprop_surface_rollout, backprop_tet_rollout, diff_articulation_torque_rollout,
-    rollout_surface_checkpointed, rollout_tet_checkpointed, ArticulationAdjointResult,
-    StepStateLossGrads, SurfaceRolloutAdjoint, SurfaceRolloutTrajectory, TetRolloutAdjoint,
-    TetRolloutTrajectory,
+    rollout_and_backprop_generic_amortized, rollout_surface_checkpointed, rollout_tet_checkpointed,
+    ArticulationAdjointResult, GenericRolloutAdjoint, StepStateLossGrads, SurfaceRolloutAdjoint,
+    SurfaceRolloutTrajectory, TetRolloutAdjoint, TetRolloutTrajectory,
 };
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use fluid::{
@@ -116,14 +116,19 @@ pub use ipc::{
 pub use mpm::{MpmConfig, MpmIntegrator, MpmMaterial, MpmParticle, MpmSolver, MpmStepStats};
 pub use obstacle::SurfaceObstacle;
 pub use port_hamiltonian::{
-    CoupledPhsWorld, CouplingPort, EnergyBalanceReport, MonolithicFsiReport, PhsRigidBody,
-    PortEndpoint,
+    run_coupled_chip_pde, AmortizedSolveCtx, AtomCochainField, AtomDiracPort, AtomPortLaw,
+    AtomPortLawKind, AtomStorage, AtomWaveLine, ChipMultiphysicsReport, ContactAlSsnConfig,
+    ContactAlSsnSolution, CoupledPhsWorld, CouplingPort, EnergyBalanceReport, EnergyEntropyAudit,
+    GenericLinearProblem, HodgeAuxPreconditioner, MatrixFreeContactAlSsn, MonolithicFsiReport,
+    PhsRigidBody, PortEndpoint,
 };
 pub use rod::{CosseratRod, CosseratRodConfig};
 pub use sensors::{
     sample_force_torque, sample_tactile_array, sample_tactile_from_patches, scan_lidar,
-    ForceTorqueReading, ForceTorqueSpec, ImuReading, ImuSpec, ImuState, LidarPoint, LidarScan,
-    LidarSpec, TactileArrayReading, TactileArraySpec,
+    solve_physics_woodbury, ForceTorqueReading, ForceTorqueSpec, GridDownsampleOperator,
+    ImuReading, ImuSpec, ImuState, LidarPoint, LidarScan, LidarSpec, ObservationModality,
+    ObservationOperator, PhysicsWoodburyConfig, PhysicsWoodburyResult, PointProbeOperator,
+    TactileArrayReading, TactileArraySpec,
 };
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 pub use stl::{
@@ -140,7 +145,6 @@ pub use tet::{
     couple_tet_with_solids, step_tet_fem, step_tet_fem_with_accelerator, TetMeshSpec, TetState,
     TetVariationalEnergy,
 };
-pub use variational::{build_variational_problem, step_world_variational, WorldVariationalEnergy};
 pub use world::{
     Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, TriangleMeshCollider,
     WorldSpec, WorldState, DEFAULT_STEP_FLICKS, MAX_SIM_PARTICLES,

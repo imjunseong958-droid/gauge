@@ -6,7 +6,6 @@ use kerf_sim::accel::{
     MeshStepProblem, OptimizeConfig, PhysicsAccelerator, PhysicsOptimizer,
     PreconditionedVariationalDriver, SimSolveResult, SolveContext, SolverBackendKind,
     SolverDescriptor, SpdOperator, VariationalDriverMode, VariationalEnergy, VariationalState,
-    VariationalStepMemory,
 };
 use kerf_sim::{
     ipc_barrier, step_surface_ipc, CoupledPhsWorld, CouplingPort, FractureSimConfig, FractureWorld,
@@ -133,7 +132,6 @@ fn ipc_cloth_drop_and_self_collision_remain_strictly_intersection_free() {
         fn build_mesh_preconditioner(
             &self,
             _problem: &MeshStepProblem<'_>,
-            _memory: &mut VariationalStepMemory,
         ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
             Some(Ok(Box::new(HostileSpd)))
         }

@@ -311,9 +311,152 @@ pub const CATALOG: &[TensorSpec] = &[
     ),
 ];
 
-/// The catalog's tensor of `name`.
+/// Non-optical physical sensor & Real2Sim posterior tensors (`GLINT-Physics` / `Mode::Real2Sim`),
+/// kept separate from optical [`CATALOG`] so existing optical packets stay bit-exact.
+pub const PHYSICS_CATALOG: &[TensorSpec] = &[
+    spec(
+        "ir_temperature",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "kelvin or celsius",
+        false,
+        "infrared thermography temperature map",
+    ),
+    spec(
+        "tactile_normal",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "newtons",
+        false,
+        "tactile taxel array normal contact force",
+    ),
+    spec(
+        "tactile_shear",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        2,
+        "newtons",
+        false,
+        "tactile taxel array tangential shear forces (x, y)",
+    ),
+    spec(
+        "lidar_range",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "metres",
+        false,
+        "lidar ray range observation",
+    ),
+    spec(
+        "force_torque",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        6,
+        "newtons, newton-metres",
+        false,
+        "6-axis force/torque sensor wrench (fx, fy, fz, tx, ty, tz)",
+    ),
+    spec(
+        "acoustic_pressure",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "pascals",
+        false,
+        "microphone array acoustic pressure observation",
+    ),
+    spec(
+        "obs_values",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "sensor native units",
+        false,
+        "generic flattened physical observation vector y_obs",
+    ),
+    spec(
+        "obs_variance",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "sensor units squared",
+        false,
+        "per-observation measurement noise variance sigma_obs^2",
+    ),
+    spec(
+        "obs_mask",
+        StreamKind::PhysicalSensor,
+        Dtype::U8,
+        1,
+        "0 unobserved, 255 observed",
+        false,
+        "active physical sensor validity mask",
+    ),
+    spec(
+        "pde_state_nom",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "state native units",
+        false,
+        "nominal ZeroModel forward PDE state u_0 prior to posterior update",
+    ),
+    spec(
+        "source_prior_var",
+        StreamKind::PhysicalSensor,
+        Dtype::F32,
+        1,
+        "source units squared",
+        false,
+        "diagonal prior covariance W_q for hidden source or defect inversion",
+    ),
+    spec(
+        "pde_state_posterior",
+        StreamKind::Output,
+        Dtype::F32,
+        1,
+        "state native units",
+        false,
+        "physics-metric posterior PDE state u_hat satisfying K u_hat = f_0 + q_hat",
+    ),
+    spec(
+        "pde_source_posterior",
+        StreamKind::Output,
+        Dtype::F32,
+        1,
+        "source native units",
+        false,
+        "recovered hidden physical source, defect, or boundary load q_hat",
+    ),
+    spec(
+        "pde_uncertainty",
+        StreamKind::Output,
+        Dtype::F32,
+        1,
+        "state units squared",
+        false,
+        "calibrated posterior state variance diagonal",
+    ),
+    spec(
+        "pde_residual",
+        StreamKind::Output,
+        Dtype::F32,
+        1,
+        "relative l2 residual",
+        false,
+        "certified PDE conservation residual ||K u_hat - (f_0 + q_hat)|| / ||f_0 + q_hat||",
+    ),
+];
+
+/// The catalog's tensor of `name` (searches both optical [`CATALOG`] and [`PHYSICS_CATALOG`]).
 pub fn tensor_spec(name: &str) -> Option<&'static TensorSpec> {
-    CATALOG.iter().find(|spec| spec.name == name)
+    CATALOG
+        .iter()
+        .chain(PHYSICS_CATALOG.iter())
+        .find(|spec| spec.name == name)
 }
 
 /// Whether `name` can name a tensor: lowercase letters, digits and `_`, starting with a letter.

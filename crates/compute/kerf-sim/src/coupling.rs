@@ -1389,7 +1389,7 @@ mod tests {
     fn coupled_step_routes_three_domains_and_syncs_arena_contact_boundaries() {
         use crate::accel::{
             MeshStepProblem, PhysicsAccelerator, PhysicsGraph, SimSolveResult, SolverBackendKind,
-            SolverDescriptor, SpdOperator, VariationalStepMemory, ZeroModelAccelerator,
+            SolverDescriptor, SpdOperator, ZeroModelAccelerator,
         };
         use crate::arena::{ArenaSolverDomain, GeodeNodeRole, WorldArena};
 
@@ -1416,7 +1416,6 @@ mod tests {
             fn build_mesh_preconditioner(
                 &self,
                 problem: &MeshStepProblem<'_>,
-                _memory: &mut VariationalStepMemory,
             ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
                 let inv: Vec<f64> = problem
                     .inv_mass

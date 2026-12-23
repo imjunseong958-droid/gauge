@@ -2896,7 +2896,7 @@ mod tests {
     fn physics_accelerator_hot_swap_and_planar_dat() {
         use kerf_sim::accel::{
             MeshStepProblem, PhysicsAccelerator, PhysicsAcceleratorLoader, SimSolveResult,
-            SolverDescriptor, SpdOperator, VariationalStepMemory,
+            SolverDescriptor, SpdOperator,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2923,7 +2923,6 @@ mod tests {
             fn build_mesh_preconditioner(
                 &self,
                 problem: &MeshStepProblem<'_>,
-                _memory: &mut VariationalStepMemory,
             ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
                 let diag: Vec<f64> = problem
                     .inv_mass

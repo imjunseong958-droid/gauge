@@ -24,6 +24,7 @@ use kerf_geom::acoustics::{
     AcousticRadianceCascadeConfig, AcousticScene, AcousticTransfer, SPEED_OF_SOUND_MPS,
 };
 use kerf_geom::bvh::TriangleBvh;
+use kerf_geom::dec::{CellComplex, CsrMatrix};
 use kerf_geom::lie::Se3;
 use kerf_geom::linalg::symmetric_eigen;
 use serde::{Deserialize, Serialize};
@@ -283,34 +284,24 @@ impl CavityModalData {
     }
 }
 
-/// Sparse 6-neighbor 3D Neumann DEC Laplacian $L_{3\text{D}} = \star_0^{-1} d_0^\top \star_1 d_0$.
+/// 3D Neumann DEC Laplacian $L_{3\text{D}} = \star_0^{-1} d_0^\top \star_1 d_0$ backed by
+/// Layer-0 [`kerf_geom::dec::CellComplex`].
 struct SparseNeumann3d {
-    inv_h2: f64,
-    neighbors: Vec<[u32; 6]>,
-    deg: Vec<u8>,
+    laplacian: CsrMatrix,
     wall_faces: Vec<u8>,
 }
 
 impl SparseNeumann3d {
     #[inline]
     fn matvec(&self, x: &[f64], y: &mut [f64]) {
-        let scale = self.inv_h2;
-        for i in 0..self.deg.len() {
-            let d = usize::from(self.deg[i]);
-            let mut sum = d as f64 * x[i];
-            let nb = &self.neighbors[i];
-            for &j in nb.iter().take(d) {
-                sum -= x[j as usize];
-            }
-            y[i] = sum * scale;
-        }
+        let _ = self.laplacian.apply(x, y);
     }
 }
 
 /// Deterministic full-reorthogonalized Lanczos solver targeting the smallest `num_modes`
 /// non-constant eigenpairs of the SPD-on-$\mathbf{1}^\perp$ sparse 3D Neumann DEC Laplacian.
 fn lanczos_lowest_modes(op: &SparseNeumann3d, num_modes: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
-    let n = op.deg.len();
+    let n = op.laplacian.n_rows;
     let max_m = (num_modes * 8 + 48).min(n.saturating_sub(1)).max(1);
 
     // Deterministic isotropic Gaussian starting vector (Kuczyński-Woźniakowski: non-zero
@@ -425,65 +416,28 @@ pub fn compile_3d_cavity_modes(
     wall_absorption: f64,
     max_freq_hz: f64,
 ) -> Result<CavityModalData, String> {
-    let total = grid.nx * grid.ny * grid.nz;
-    if grid.air.len() != total {
-        return Err("VoxelRoomGrid air mask length mismatch".to_owned());
-    }
-    let mut cell_index = vec![usize::MAX; total];
-    let mut coords = Vec::new();
-    for z in 0..grid.nz {
-        for y in 0..grid.ny {
-            for x in 0..grid.nx {
-                let flat = (z * grid.ny + y) * grid.nx + x;
-                if grid.air[flat] {
-                    cell_index[flat] = coords.len();
-                    coords.push((x, y, z));
-                }
-            }
-        }
-    }
-    let n = coords.len();
+    let h = grid.cell_size_m;
+    let (complex, cell_index) =
+        CellComplex::from_voxel_mask_3d(grid.nx, grid.ny, grid.nz, h, &grid.air)
+            .map_err(|e| format!("VoxelRoomGrid CellComplex build failed: {e}"))?;
+    let n = complex.n0;
     if n < 4 {
         return Err("VoxelRoomGrid must contain at least 4 interior air voxels".to_owned());
     }
 
-    let h = grid.cell_size_m;
     let inv_h2 = 1.0 / (h * h);
-    let mut neighbors = vec![[0u32; 6]; n];
+    let star1 = vec![inv_h2; complex.n1];
+    let laplacian = complex
+        .assemble_laplacian_0(&star1, None)
+        .map_err(|e| format!("3D DEC Laplacian assembly failed: {e}"))?;
     let mut deg = vec![0u8; n];
-    let mut wall_faces = vec![0u8; n];
-
-    let dirs: [(isize, isize, isize); 6] = [
-        (-1, 0, 0),
-        (1, 0, 0),
-        (0, -1, 0),
-        (0, 1, 0),
-        (0, 0, -1),
-        (0, 0, 1),
-    ];
-    for (ci, &(x, y, z)) in coords.iter().enumerate() {
-        let mut d = 0usize;
-        let mut wf = 0u8;
-        for (dx, dy, dz) in dirs {
-            let nx_i = x as isize + dx;
-            let ny_i = y as isize + dy;
-            let nz_i = z as isize + dz;
-            if grid.is_air(nx_i, ny_i, nz_i) {
-                let flat = (nz_i as usize * grid.ny + ny_i as usize) * grid.nx + nx_i as usize;
-                neighbors[ci][d] = cell_index[flat] as u32;
-                d += 1;
-            } else {
-                wf += 1;
-            }
-        }
-        deg[ci] = d as u8;
-        wall_faces[ci] = wf;
+    for &[u, v] in &complex.edge_nodes {
+        deg[u as usize] = deg[u as usize].saturating_add(1);
+        deg[v as usize] = deg[v as usize].saturating_add(1);
     }
-
+    let wall_faces: Vec<u8> = deg.into_iter().map(|d| 6u8.saturating_sub(d)).collect();
     let op = SparseNeumann3d {
-        inv_h2,
-        neighbors,
-        deg,
+        laplacian,
         wall_faces,
     };
 
@@ -491,10 +445,8 @@ pub fn compile_3d_cavity_modes(
     let (lams, vecs) = if n <= 96 {
         let mut dense = vec![0.0f64; n * n];
         for i in 0..n {
-            let d = usize::from(op.deg[i]);
-            dense[i * n + i] = d as f64 * inv_h2;
-            for &j in op.neighbors[i].iter().take(d) {
-                dense[i * n + j as usize] = -inv_h2;
+            for idx in op.laplacian.row_ptr[i]..op.laplacian.row_ptr[i + 1] {
+                dense[i * n + op.laplacian.col_idx[idx]] = op.laplacian.vals[idx];
             }
         }
         let (evals, evecs) = symmetric_eigen(&dense, n);

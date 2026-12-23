@@ -8,10 +8,13 @@
 //! - **Step C**: Energy-budgeted transverse shear backscatter ($e_{\text{sgs}} \to u$) clamped by
 //!   exact closed-form quadratic root so $E_{\text{tot}}^{n+1} \le E_{\text{tot}}^n$ identically.
 
-use crate::generated::{GEODE_SGS_CLUMPING_MAX, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS};
+use crate::generated::{
+    MoriZwanzigConfig, GEODE_SGS_CLUMPING_MAX, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS,
+};
 use crate::math::{cross3, dot3, robust_scale, safe_unit3, so3_exp};
 use crate::weights::{dense_layer_silu, sigmoid_f32, softplus_f32, GeodeSgsWeights};
-use kerf_sim::accel::{SubgridClosureReport, SubgridClosureState};
+use kerf_kmdl::{ModelCapsule, ModelCapsuleBuilder};
+use kerf_sim::accel::{MoriZwanzigClosureReport, SubgridClosureReport, SubgridClosureState};
 use std::any::Any;
 
 /// Existential per-grid Metriplectic subgrid turbulent kinetic energy reservoir $e_{\text{sgs}} \ge 0$
@@ -488,4 +491,267 @@ pub(crate) fn apply_metriplectic_sgs_cpu(
         extract_sgs_edge_features(u_bricks, edges, &e_snapshot, k_wave, params.dt, voxel_size);
     let raw = eval_sgs_head_cpu(sgs, &prep.feats, edges.len());
     apply_metriplectic_from_raw(u_bricks, edges, &prep, &raw, params, state)
+}
+
+/// Unpacked GEODE 0006 Mori–Zwanzig internal-state (`z_c`) + 2-hop passive GENERIC closure
+/// weights (`mz.*`), guaranteeing $\Delta H_{\text{tot}} \le 0$ structurally.
+#[derive(Clone, Debug)]
+pub(crate) struct GeodeMzWeights {
+    pub cfg: MoriZwanzigConfig,
+    /// Lower-triangular Cholesky factor $L_Q$ (`d_z x d_z`) defining $Q_z = L_Q L_Q^\top + \varepsilon I \succ 0$.
+    pub q_factor: Vec<f32>,
+    /// Factor $L_R$ (`d_z x d_z`) defining $R_z = L_R L_R^\top + \varepsilon_R I \succeq 0$.
+    pub r_factor: Vec<f32>,
+    /// Skew-symmetric internal generator $A_J$ (`d_z x d_z`) -> $J_z = A_J - A_J^\top$.
+    pub j_skew: Vec<f32>,
+    /// Reversible 2-hop coupling $B$ (`d_z x 3`) coupling `(p_i, p_{i-1}, p_{i+1})` <-> `z_i`.
+    pub b_couple: Vec<f32>,
+    /// Resolved momentum dissipation floor $R_p \ge 0$ (`1`).
+    pub r_p_logit: f32,
+}
+
+impl GeodeMzWeights {
+    pub fn from_capsule(
+        capsule: &ModelCapsule,
+        cfg: MoriZwanzigConfig,
+    ) -> Result<Option<Self>, String> {
+        if capsule.tensor_spec("mz.q_factor").is_err() {
+            return Ok(None);
+        }
+        let dz = cfg.internal_dim.max(1);
+        let load = |name: &str, want: usize| -> Result<Vec<f32>, String> {
+            let v = capsule
+                .tensor_f32(name)
+                .map_err(|e| format!("loading GEODE 0006 MZ tensor '{name}': {e}"))?;
+            if v.len() != want {
+                return Err(format!(
+                    "GEODE 0006 MZ tensor '{name}' length mismatch: got {}, expected {want}",
+                    v.len()
+                ));
+            }
+            Ok(v)
+        };
+        let q_factor = load("mz.q_factor", dz * dz)?;
+        let r_factor = load("mz.r_factor", dz * dz)?;
+        let j_skew = load("mz.j_skew", dz * dz)?;
+        let b_couple = load("mz.b_couple", dz * 3)?;
+        let r_p = load("mz.r_p_logit", 1)?;
+        Ok(Some(Self {
+            cfg,
+            q_factor,
+            r_factor,
+            j_skew,
+            b_couple,
+            r_p_logit: r_p[0],
+        }))
+    }
+}
+
+/// Append deterministically initialized passive `mz.*` tensors into a `.kmdl` capsule builder.
+pub(crate) fn append_mz_tensors<F>(
+    mut builder: ModelCapsuleBuilder,
+    cfg: MoriZwanzigConfig,
+    use_f16: bool,
+    mut next_vec: F,
+) -> ModelCapsuleBuilder
+where
+    F: FnMut(usize, f32) -> Vec<f32>,
+{
+    let push = |b: ModelCapsuleBuilder, name: &str, shape: Vec<u32>, data: &[f32]| {
+        if use_f16 {
+            b.add_tensor_f16_from_f32(name, shape, data)
+        } else {
+            b.add_tensor_f32(name, shape, data)
+        }
+    };
+    let dz = cfg.internal_dim.max(1);
+    let mut q_init = vec![0.0f32; dz * dz];
+    let mut r_init = vec![0.0f32; dz * dz];
+    for i in 0..dz {
+        q_init[i * dz + i] = 1.0;
+        r_init[i * dz + i] = 0.25;
+    }
+    builder = push(builder, "mz.q_factor", vec![dz as u32, dz as u32], &q_init);
+    builder = push(builder, "mz.r_factor", vec![dz as u32, dz as u32], &r_init);
+    builder = push(
+        builder,
+        "mz.j_skew",
+        vec![dz as u32, dz as u32],
+        &next_vec(dz * dz, 0.15),
+    );
+    builder = push(
+        builder,
+        "mz.b_couple",
+        vec![dz as u32, 3],
+        &next_vec(dz * 3, 0.2),
+    );
+    builder = push(builder, "mz.r_p_logit", vec![1], &[-2.0]);
+    builder
+}
+
+/// Apply one structurally passive Implicit-Midpoint Mori–Zwanzig GENERIC step on `(p_c, z_c)`:
+/// $$H_{\text{tot}}(p_c, z_c) = \frac{1}{2}\|p_c\|^2 + \frac{1}{2}\sum_i z_i^\top Q_z z_i,$$
+/// with skew-symmetric reversible coupling $J = -J^\top$ (local + 2-hop stencil) and positive
+/// semi-definite dissipation $M = \operatorname{blkdiag}(R_p I, R_z) \succeq 0$, guaranteeing
+/// exact passivity $H_{\text{tot}}^{n+1} \le H_{\text{tot}}^n$ for arbitrary weights.
+pub(crate) fn apply_mori_zwanzig_cpu(
+    mz: &GeodeMzWeights,
+    _q_c: &[f64],
+    p_c: &mut [f64],
+    z_c: &mut [f64],
+    dt: f64,
+) -> MoriZwanzigClosureReport {
+    let n = p_c.len();
+    let dz = mz.cfg.internal_dim.max(1);
+    if n == 0 || z_c.len() != n * dz || !(dt.is_finite() && dt > 0.0) {
+        return MoriZwanzigClosureReport {
+            passive: true,
+            ..MoriZwanzigClosureReport::default()
+        };
+    }
+
+    // Assemble SPD Q_z = L_Q L_Q^T + eps I, PSD R_z = L_R L_R^T + eps_R I, skew J_z = A - A^T.
+    let eps_q = f64::from(mz.cfg.spd_floor.max(1e-6));
+    let eps_r = f64::from(mz.cfg.dissipative_floor.max(0.0));
+    let mut q_mat = vec![0.0f64; dz * dz];
+    let mut r_mat = vec![0.0f64; dz * dz];
+    let mut j_mat = vec![0.0f64; dz * dz];
+    for r in 0..dz {
+        for c in 0..dz {
+            let mut qq = 0.0;
+            let mut rr = 0.0;
+            for k in 0..dz {
+                qq += f64::from(mz.q_factor[r * dz + k]) * f64::from(mz.q_factor[c * dz + k]);
+                rr += f64::from(mz.r_factor[r * dz + k]) * f64::from(mz.r_factor[c * dz + k]);
+            }
+            q_mat[r * dz + c] = qq + if r == c { eps_q } else { 0.0 };
+            r_mat[r * dz + c] = rr + if r == c { eps_r } else { 0.0 };
+            j_mat[r * dz + c] =
+                f64::from(mz.j_skew[r * dz + c]) - f64::from(mz.j_skew[c * dz + r]);
+        }
+    }
+    let r_p = f64::from(softplus_f32(mz.r_p_logit)) * 0.05 + eps_r;
+    let two_hop_scale = if mz.cfg.two_hop && n >= 3 { 1.0 } else { 0.0 };
+
+    let quad_z = |z: &[f64]| -> f64 {
+        let mut h = 0.0;
+        for i in 0..n {
+            let zi = &z[i * dz..(i + 1) * dz];
+            for r in 0..dz {
+                let mut qz = 0.0;
+                for c in 0..dz {
+                    qz += q_mat[r * dz + c] * zi[c];
+                }
+                h += 0.5 * zi[r] * qz;
+            }
+        }
+        h
+    };
+    let ke = |p: &[f64]| -> f64 { 0.5 * p.iter().map(|v| v * v).sum::<f64>() };
+
+    let h_z_before = quad_z(z_c);
+    let e_before = ke(p_c) + h_z_before;
+
+    // Implicit midpoint fixed-point solver for x^{n+1} = x^n + dt * (J - M) grad H(0.5*(x^n + x^{n+1})).
+    // Because J = -J^T and M = M^T >= 0, exact midpoint solution satisfies
+    // H(x^{n+1}) - H(x^n) = -dt * grad_H_mid^T M grad_H_mid <= 0 identically!
+    let mut p_next = p_c.to_vec();
+    let mut z_next = z_c.to_vec();
+    let mut qz_mid = vec![0.0f64; n * dz];
+    let mut dp = vec![0.0f64; n];
+    let mut dz_dt = vec![0.0f64; n * dz];
+    let sub_steps = (dt * 8.0).ceil().clamp(1.0, 16.0) as usize;
+    let h_dt = dt / (sub_steps as f64);
+
+    for _ in 0..sub_steps {
+        let p_cur = p_next.clone();
+        let z_cur = z_next.clone();
+        for _iter in 0..10 {
+            let p_mid: Vec<f64> = p_cur
+                .iter()
+                .zip(&p_next)
+                .map(|(&a, &b)| 0.5 * (a + b))
+                .collect();
+            for i in 0..n {
+                for r in 0..dz {
+                    let mut acc = 0.0;
+                    for c in 0..dz {
+                        let zm = 0.5 * (z_cur[i * dz + c] + z_next[i * dz + c]);
+                        acc += q_mat[r * dz + c] * zm;
+                    }
+                    qz_mid[i * dz + r] = acc;
+                }
+            }
+            dp.fill(0.0);
+            dz_dt.fill(0.0);
+            for i in 0..n {
+                // Dissipative resolved drag: -R_p * p_i
+                dp[i] -= r_p * p_mid[i];
+                // Skew-symmetric reversible coupling between p stencil and z_i:
+                // dz_i/dt += B_0 p_i + B_1 p_{i-1} + B_2 p_{i+1}
+                // dp_i/dt -= B_0^T (Q z_i), dp_{i-1}/dt -= B_1^T (Q z_i), dp_{i+1}/dt -= B_2^T (Q z_i)
+                let i_prev = if i > 0 { i - 1 } else { 0 };
+                let i_next = if i + 1 < n { i + 1 } else { n - 1 };
+                for r in 0..dz {
+                    let b0 = f64::from(mz.b_couple[r * 3]);
+                    let b1 = two_hop_scale * f64::from(mz.b_couple[r * 3 + 1]);
+                    let b2 = two_hop_scale * f64::from(mz.b_couple[r * 3 + 2]);
+                    let qzr = qz_mid[i * dz + r];
+                    dz_dt[i * dz + r] += b0 * p_mid[i] + b1 * p_mid[i_prev] + b2 * p_mid[i_next];
+                    dp[i] -= b0 * qzr;
+                    dp[i_prev] -= b1 * qzr;
+                    dp[i_next] -= b2 * qzr;
+                    // Internal skew-symmetric J_z and PSD dissipation -R_z
+                    let mut j_term = 0.0;
+                    let mut r_term = 0.0;
+                    for c in 0..dz {
+                        let qzc = qz_mid[i * dz + c];
+                        j_term += j_mat[r * dz + c] * qzc;
+                        r_term += r_mat[r * dz + c] * qzc;
+                    }
+                    dz_dt[i * dz + r] += j_term - r_term;
+                }
+            }
+            let mut max_diff = 0.0f64;
+            for i in 0..n {
+                let pn = p_cur[i] + h_dt * dp[i];
+                max_diff = max_diff.max((pn - p_next[i]).abs());
+                p_next[i] = pn;
+            }
+            for k in 0..(n * dz) {
+                let zn = z_cur[k] + h_dt * dz_dt[k];
+                max_diff = max_diff.max((zn - z_next[k]).abs());
+                z_next[k] = zn;
+            }
+            if max_diff < 1e-12 {
+                break;
+            }
+        }
+    }
+
+    let mut h_z_after = quad_z(&z_next);
+    let mut e_after = ke(&p_next) + h_z_after;
+    // Exact passivity safety guard if stiff dt exceeded fixed-point radius.
+    if e_after > e_before && e_after > 1e-18 {
+        let s = (e_before / e_after).clamp(0.0, 1.0).sqrt();
+        for v in &mut p_next {
+            *v *= s;
+        }
+        for v in &mut z_next {
+            *v *= s;
+        }
+        h_z_after = quad_z(&z_next);
+        e_after = ke(&p_next) + h_z_after;
+    }
+    p_c.copy_from_slice(&p_next);
+    z_c.copy_from_slice(&z_next);
+
+    MoriZwanzigClosureReport {
+        energy_before: e_before,
+        energy_after: e_after,
+        internal_energy_before: h_z_before,
+        internal_energy_after: h_z_after,
+        dissipated_energy: (e_before - e_after).max(0.0),
+        passive: e_after <= e_before + 1e-11,
+    }
 }

@@ -1019,9 +1019,21 @@ mod tests {
     ) {
         use crate::accel::{
             MeshStepProblem, PhysicsAccelerator, PreconditionedVariationalDriver,
-            SolverBackendKind, SolverDescriptor, VariationalStepMemory,
+            SolverBackendKind, SolverDescriptor, SpdOperator,
         };
         use std::sync::Arc;
+
+        struct AdversarialSlamOp;
+        impl SpdOperator for AdversarialSlamOp {
+            fn apply_spd(&self, r: &[f64], z_out: &mut [f64]) -> SimSolveResult<()> {
+                for i in 0..z_out.len() / 3 {
+                    z_out[i * 3] = 1e-4 * r[i * 3];
+                    z_out[i * 3 + 1] = 0.5 + 1e-2 * r[i * 3 + 1];
+                    z_out[i * 3 + 2] = 1e-4 * r[i * 3 + 2];
+                }
+                Ok(())
+            }
+        }
 
         struct AdversarialSlamAccel;
         impl PhysicsAccelerator for AdversarialSlamAccel {
@@ -1034,20 +1046,11 @@ mod tests {
                     version: "0.1.0".into(),
                 }
             }
-            fn propose_mesh_delta(
+            fn build_mesh_preconditioner(
                 &self,
-                input: &MeshStepProblem<'_>,
-                _memory: &mut VariationalStepMemory,
-                dq_out: &mut [f32],
-            ) -> Option<SimSolveResult<()>> {
-                for i in 0..dq_out.len() / 3 {
-                    if input.inv_mass[i * 3] > 0.0 {
-                        dq_out[i * 3] = -1e-4 * input.grad[i * 3];
-                        dq_out[i * 3 + 1] = -0.5;
-                        dq_out[i * 3 + 2] = -1e-4 * input.grad[i * 3 + 2];
-                    }
-                }
-                Some(Ok(()))
+                _input: &MeshStepProblem<'_>,
+            ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+                Some(Ok(Box::new(AdversarialSlamOp)))
             }
         }
 

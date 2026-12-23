@@ -19,7 +19,7 @@ use kerf_geom::sop::{seed_box, voronoi_fracture};
 use kerf_sim::accel::{
     MeshStepProblem, OptimizeConfig, PhysicsAccelerator, PhysicsOptimizer,
     PreconditionedVariationalDriver, SimSolveResult, SolveContext, SolverBackendKind,
-    SolverDescriptor, SpdOperator, VariationalStepMemory,
+    SolverDescriptor, SpdOperator,
 };
 use kerf_sim::articulation::{
     hydroelastic_normal_force, hydroelastic_sphere_plane, ArticulationConfig, ArticulationState,
@@ -291,7 +291,6 @@ impl PhysicsAccelerator for SteepDescentAccel {
     fn build_mesh_preconditioner(
         &self,
         problem: &MeshStepProblem<'_>,
-        _memory: &mut VariationalStepMemory,
     ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
         let diag = problem
             .inv_mass

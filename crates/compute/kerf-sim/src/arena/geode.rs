@@ -81,17 +81,6 @@ pub struct WorldArenaActiveGeodeMap {
 
 pub(super) const MAT3_EYE: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-/// Bidirectional index map between [`WorldArena`] SoA slots and [`GeodeSheafGraph`] nodes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorldArenaGeodeMap {
-    /// Node index in [`GeodeSheafGraph`] for `BodySoA[b]` linear translational DOF.
-    pub body_lin_node: Vec<u32>,
-    /// Node index in [`GeodeSheafGraph`] for `BodySoA[b]` angular rotational DOF.
-    pub body_ang_node: Vec<u32>,
-    /// Node index in [`GeodeSheafGraph`] for `NodeSoA[i]`.
-    pub sim_node: Vec<u32>,
-}
-
 #[inline]
 fn mat3_diag(s: f32) -> [f32; 9] {
     [s, 0.0, 0.0, 0.0, s, 0.0, 0.0, 0.0, s]
@@ -707,162 +696,6 @@ impl WorldArena {
             raw_edges.push(edge);
         }
     }
-
-    /// Project the unified [`WorldArena`] SoA state, caller-supplied structural/elastic/coupling
-    /// edges, and active contact impulse events into a [`PhysicsGraph`] and its node index map.
-    pub fn to_geode_sheaf_graph(
-        &self,
-        extra_edges: &[PhysicsEdge],
-    ) -> (PhysicsGraph, WorldArenaGeodeMap) {
-        let dt = if self.header.dt.is_finite() {
-            self.header.dt.max(1e-6)
-        } else {
-            1.0 / 60.0
-        };
-        let inv_dt2 = 1.0 / (dt * dt);
-
-        let nb = self.bodies.len();
-        let nn = self.nodes.len();
-        let num_nodes = nb * 2 + nn;
-
-        let mut body_lin_node = Vec::with_capacity(nb);
-        let mut body_ang_node = Vec::with_capacity(nb);
-        let mut sim_node = Vec::with_capacity(nn);
-
-        let mut node_kind = Vec::with_capacity(num_nodes);
-        let mut free_mask = Vec::with_capacity(num_nodes);
-        let mut d_mass = Vec::with_capacity(num_nodes);
-        let mut node_pos = Vec::with_capacity(num_nodes);
-        let mut rigid_pairs = Vec::new();
-
-        for (b, pos_im) in self.bodies.pos_inv_mass.iter().enumerate() {
-            body_lin_node.push(b as u32);
-            node_kind.push(PhysicsNodeKind::RigidLinear);
-            node_pos.push([pos_im[0], pos_im[1], pos_im[2]]);
-            let is_art = self.bodies.flags_owner[b][0] == BodyKind::ArticulationLink as u32;
-            let inv_m = pos_im[3];
-            if !is_art && inv_m.is_finite() && inv_m > 0.0 {
-                free_mask.push(true);
-                d_mass.push(mat3_diag(inv_dt2 / inv_m));
-            } else {
-                free_mask.push(false);
-                d_mass.push(MAT3_EYE);
-            }
-        }
-
-        for b in 0..nb {
-            body_ang_node.push((nb + b) as u32);
-            node_kind.push(PhysicsNodeKind::RigidAngular);
-            let pos_im = self.bodies.pos_inv_mass[b];
-            node_pos.push([pos_im[0], pos_im[1], pos_im[2]]);
-            let is_art = self.bodies.flags_owner[b][0] == BodyKind::ArticulationLink as u32;
-            let inv_m = pos_im[3];
-            let body_dynamic = !is_art && inv_m.is_finite() && inv_m > 0.0;
-            let inv_i = self.bodies.inv_inertia_shape[b];
-            let (ang_free, iw_block) = world_inertia_mass_block(
-                self.bodies.rot_quat[b],
-                [inv_i[0], inv_i[1], inv_i[2]],
-                body_dynamic,
-                inv_dt2,
-            );
-            if body_dynamic && ang_free {
-                rigid_pairs.push([b as u32, (nb + b) as u32]);
-            }
-            free_mask.push(ang_free);
-            d_mass.push(iw_block);
-        }
-
-        for i in 0..nn {
-            sim_node.push((nb * 2 + i) as u32);
-            let kind_raw = self.nodes.kind_owner[i][0];
-            node_kind.push(if kind_raw == NodeKind::CosseratRodNode as u32 {
-                PhysicsNodeKind::CosseratRod
-            } else {
-                PhysicsNodeKind::Deformable
-            });
-            let pm = self.nodes.pos_mass[i];
-            node_pos.push([pm[0], pm[1], pm[2]]);
-            let m = pm[3];
-            let is_geode_node = self.node_solver_domain(i) == ArenaSolverDomain::Geode;
-            if is_geode_node && m.is_finite() && m > 0.0 {
-                free_mask.push(true);
-                d_mass.push(mat3_diag(m * inv_dt2));
-            } else {
-                free_mask.push(false);
-                d_mass.push(MAT3_EYE);
-            }
-        }
-
-        let mut entity_to_body: HashMap<u32, usize> = HashMap::with_capacity(nb);
-        for (b, fo) in self.bodies.flags_owner.iter().enumerate() {
-            entity_to_body.entry(fo[1]).or_insert(b);
-        }
-
-        let mut raw_edges: Vec<PhysicsEdge> =
-            Vec::with_capacity(extra_edges.len() + self.obs_out.events.len());
-        for &e in extra_edges {
-            let (s, d) = (e.src as usize, e.dst as usize);
-            if s >= num_nodes || d >= num_nodes || s == d {
-                continue;
-            }
-            if !(e.stiffness.is_finite() && e.stiffness > 0.0) {
-                continue;
-            }
-            let (u, v, sign) = if e.src < e.dst {
-                (e.src, e.dst, 1.0f32)
-            } else {
-                (e.dst, e.src, -1.0f32)
-            };
-            let (dir, _) = safe_unit3(
-                [
-                    sign * e.edge_dir[0],
-                    sign * e.edge_dir[1],
-                    sign * e.edge_dir[2],
-                ],
-                [1.0, 0.0, 0.0],
-            );
-            raw_edges.push(PhysicsEdge {
-                src: u,
-                dst: v,
-                stiffness: e.stiffness,
-                stiffness_rot: if e.stiffness_rot.is_finite() {
-                    e.stiffness_rot.max(0.0)
-                } else {
-                    0.0
-                },
-                rest_len: if e.rest_len.is_finite() {
-                    e.rest_len.max(0.0)
-                } else {
-                    0.0
-                },
-                edge_dir: dir,
-                strain: if e.strain.is_finite() {
-                    e.strain.clamp(-5.0, 5.0)
-                } else {
-                    0.0
-                },
-                kind: e.kind,
-                iso_ratio: e.iso_ratio.clamp(0.0, 1.0),
-                aniso: e.aniso,
-                midpoint: e.midpoint,
-            });
-        }
-        self.push_contact_event_edges(
-            dt,
-            &entity_to_body,
-            &|b| Some(body_lin_node[b]),
-            &mut raw_edges,
-        );
-
-        let mut graph = finalize_sheaf_graph(node_kind, free_mask, d_mass, node_pos, raw_edges);
-        attach_rigid_pairs_6dof(&mut graph, rigid_pairs);
-        let map = WorldArenaGeodeMap {
-            body_lin_node,
-            body_ang_node,
-            sim_node,
-        };
-        (graph, map)
-    }
 }
 
 fn attach_rigid_pairs_6dof(graph: &mut PhysicsGraph, rigid_pairs: Vec<[u32; 2]>) {
@@ -961,11 +794,21 @@ mod tests {
             0,
         );
         arena.refresh_header(dt, [0.0, -9.81, 0.0], 1, dt as f64);
+        arena.obs_out.push(ArenaImpulseEvent {
+            time_sec: dt as f64,
+            pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            impulse_ns: 1.0,
+            body_a: 10,
+            body_b: 999,
+            material_tag: 0,
+            kind: ArenaEventKind::RigidContact,
+        });
 
-        let (graph, map) = arena.to_geode_sheaf_graph(&[]);
+        let (graph, map) = arena.to_geode_active_graph(&[]);
         assert_eq!(graph.num_nodes, 2);
-        assert_eq!(map.body_lin_node, vec![0]);
-        assert_eq!(map.body_ang_node, vec![1]);
+        assert_eq!(map.body_lin_node, vec![Some(0)]);
+        assert_eq!(map.body_ang_node, vec![Some(1)]);
         assert_eq!(graph.node_kind[0], PhysicsNodeKind::RigidLinear);
         assert_eq!(graph.node_kind[1], PhysicsNodeKind::RigidAngular);
         assert_eq!(graph.rigid_pairs.as_deref(), Some(&[[0, 1]][..]));
@@ -1065,31 +908,28 @@ mod tests {
             ),
         ];
 
-        let (graph, map) = arena.to_geode_sheaf_graph(&extra);
+        let (graph, map) = arena.to_geode_active_graph(&extra);
         assert_eq!(graph.num_nodes, 11);
         assert_eq!(map.body_lin_node.len(), 2);
         assert_eq!(map.body_ang_node.len(), 2);
         assert_eq!(map.sim_node.len(), 7);
+        let b0_lin = map.body_lin_node[0].unwrap();
+        let b1_lin = map.body_lin_node[1].unwrap();
+        let b0_ang = map.body_ang_node[0].unwrap();
+        assert_eq!(graph.node_kind[b0_lin as usize], PhysicsNodeKind::RigidLinear);
+        assert_eq!(graph.node_kind[b0_ang as usize], PhysicsNodeKind::RigidAngular);
         assert_eq!(
-            graph.node_kind[map.body_lin_node[0] as usize],
-            PhysicsNodeKind::RigidLinear
-        );
-        assert_eq!(
-            graph.node_kind[map.body_ang_node[0] as usize],
-            PhysicsNodeKind::RigidAngular
-        );
-        assert_eq!(
-            graph.node_kind[map.sim_node[0] as usize],
+            graph.node_kind[map.sim_node[0].unwrap() as usize],
             PhysicsNodeKind::Deformable
         );
         assert_eq!(
-            graph.node_kind[map.sim_node[3] as usize],
+            graph.node_kind[map.sim_node[3].unwrap() as usize],
             PhysicsNodeKind::CosseratRod
         );
         assert!(
             graph.edges.iter().any(|e| {
-                e.src == map.body_lin_node[0]
-                    && e.dst == map.body_lin_node[1]
+                e.src == b0_lin
+                    && e.dst == b1_lin
                     && e.kind == PhysicsCouplingKind::Contact
                     && e.stiffness > 0.0
             }),

@@ -1,16 +1,15 @@
-//! First-party GEODE 0004 Physics Accelerator (`kerf-geode`).
+//! First-party GEODE 0006 Physics Accelerator (`kerf-geode`).
 //!
-//! Owns GEODE's entire vertical slice — code-generated schema & 8-kernel WGSL MLP shaders from
-//! `geode/spec.py`, Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 8 Adaptive Wilsonian
-//! RG hierarchy (`L <= 8`), Track 9/20 2-block SPD Saddle-Point operator (FSI & RHD $P_1$/VEF),
-//! Track 10/19 WKB-aligned Metriplectic $(L, M, e_{\text{sgs}}, \beta_{\text{clump}})$ SGS
-//! closure, Track 11 Anderson–Duffin anisotropic edge sheaf, Track 12 Galerkin Steiner V-cycle +
-//! FP64 coarsest Cholesky, Track 13 residual-free Head-1 SPD split + Stage-1 Level-0 momentum/DAT/
-//! GRU head, Track 15 RG fixed-point bounded perturbation, Tracks 16/18/21/23 radiative VEF,
-//! curved SSS, native 1-DOF Grade-0 scalar V-cycle fast path, and multi-room acoustic diffusion —
-//! implementing [`kerf_sim::accel::PhysicsAccelerator`] while keeping `kerf-sim` 100% pure
-//! `ZeroModel`.
+//! Owns GEODE's entire vertical slice — code-generated schema & 7-kernel WGSL MLP shaders from
+//! `geode/spec.py`, GEODE 0006 Transolver-3 associative/tiled Physics-Token smoothed deflation
+//! (`fm.*`), GEODE 0006 Mori–Zwanzig internal-state (`z_c`) 2-hop passive GENERIC closure (`mz.*`),
+//! Track 7A Native 6-DOF $SE(3)$ Steiner gauge bundle, Track 8 Adaptive Wilsonian RG hierarchy
+//! (`L <= 8`), Track 9/20 2-block SPD Saddle-Point operator, Track 10/19 WKB-aligned Metriplectic
+//! SGS closure, Track 11 Anderson–Duffin anisotropic edge sheaf, Track 12 Galerkin Steiner V-cycle,
+//! FP64 coarsest Cholesky, and native 1-DOF Grade-0 scalar V-cycle fast path — implementing
+//! [`kerf_sim::accel::PhysicsAccelerator`] while keeping `kerf-sim` 100% pure `ZeroModel`.
 
+mod deflation;
 mod generated;
 #[cfg(feature = "gpu")]
 mod gpu;
@@ -26,13 +25,15 @@ mod sheaf_rg;
 mod weights;
 
 pub use generated::{
-    GeodeConfig, GEODE_COARSEST_REG_FLOOR, GEODE_COARSEST_REG_SPAN, GEODE_EDGE_ACOUSTIC_FLUX,
-    GEODE_EDGE_OUT_CHANNELS, GEODE_EDGE_RADIATIVE_ANISO, GEODE_EDGE_SCALARS, GEODE_HYPER_LEN,
-    GEODE_MLP_WGSL, GEODE_MODEL_FAMILY, GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION,
-    GEODE_MOM_OUT_CHANNELS, GEODE_MOM_SCALARS, GEODE_NODE_SCALARS, GEODE_NONCOMMERCIAL_LICENSE,
-    GEODE_RG_GAIN_DELTA_MAX, GEODE_RG_GAIN_SCALARS, GEODE_SCALE_DELTA_MAX, GEODE_SGS_CLUMPING_MAX,
-    GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS, GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS,
-    GPU_TENSOR_SLOT_COUNT,
+    GeodeConfig, GeodeFMConfig, MoriZwanzigConfig, GEODE_AXIOM_COUNT, GEODE_AXIOM_DIFFUSION,
+    GEODE_AXIOM_ELASTICITY, GEODE_AXIOM_MAXWELL, GEODE_AXIOM_POISSON, GEODE_AXIOM_REACTION,
+    GEODE_AXIOM_STOKES, GEODE_AXIOM_TRANSPORT, GEODE_AXIOM_WAVE, GEODE_COARSEST_REG_FLOOR,
+    GEODE_COARSEST_REG_SPAN, GEODE_EDGE_ACOUSTIC_FLUX, GEODE_EDGE_OUT_CHANNELS,
+    GEODE_EDGE_RADIATIVE_ANISO, GEODE_EDGE_SCALARS, GEODE_FM_NODE_FEATURES, GEODE_MLP_WGSL,
+    GEODE_MODEL_FAMILY, GEODE_MODEL_GENERATION, GEODE_MODEL_VERSION, GEODE_NODE_SCALARS,
+    GEODE_NONCOMMERCIAL_LICENSE, GEODE_RG_GAIN_DELTA_MAX, GEODE_RG_GAIN_SCALARS,
+    GEODE_SCALE_DELTA_MAX, GEODE_SGS_CLUMPING_MAX, GEODE_SGS_OUT_CHANNELS, GEODE_SGS_SCALARS,
+    GEODE_SPD_OUT_CHANNELS, GPU_TENSOR_SLOTS, GPU_TENSOR_SLOT_COUNT,
 };
 #[cfg(feature = "gpu")]
 pub use gpu::GEODE_GPU_MIN_NODES;
@@ -42,24 +43,23 @@ pub use weights::{build_geode_capsule, parse_geode_version, GeodeWeights};
 
 use kerf_kmdl::ModelCapsule;
 use kerf_sim::accel::{
-    MeshStepProblem, PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsGraph,
-    SaddlePreconditioner, SaddleProblem, SimSolveError, SimSolveResult, SolverBackendKind,
-    SolverDescriptor, SpdOperator, SubgridClosureReport, SubgridClosureState,
-    VariationalStepMemory, ZeroModelAccelerator,
+    DeflationBasis, DimensionlessOperatorSpec, MeshStepProblem, MoriZwanzigClosureReport,
+    PhysicsAccelerator, PhysicsAcceleratorLoader, PhysicsGraph, SaddlePreconditioner,
+    SaddleProblem, SimSolveError, SimSolveResult, SolverBackendKind, SolverDescriptor, SpdOperator,
+    SubgridClosureReport, SubgridClosureState, ZeroModelAccelerator,
 };
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Built-in trained GEODE 0004 Nano `.kmdl` capsule (3,111 FP16 parameters, 11.6 KB) compiled
-/// directly into `kerf-geode`.
+/// Built-in GEODE 0006 Nano `.kmdl` capsule compiled directly into `kerf-geode`.
 ///
 /// Activated automatically by [`init_default_physics_accelerator`] whenever no external capsule
-/// (such as a higher-capacity `Core`/`Pro` `.kmdl`) is configured via `KERF_GEODE_KMDL` or
+/// (such as a higher-capacity `Core`/`Pro`/`FM` `.kmdl`) is configured via `KERF_GEODE_KMDL` or
 /// `~/.kerf/models/`, unless explicitly disabled (`KERF_GEODE_KMDL=off` / `0`).
 pub const EMBEDDED_GEODE_NANO_KMDL: &[u8] = include_bytes!("../models/geode_nano.kmdl");
 
-/// Parse and SHA-256-verify the built-in GEODE 0004 Nano [`ModelCapsule`].
+/// Parse and SHA-256-verify the built-in GEODE 0006 Nano [`ModelCapsule`].
 pub fn embedded_nano_capsule() -> Result<ModelCapsule, String> {
     ModelCapsule::from_bytes(EMBEDDED_GEODE_NANO_KMDL).map_err(|e| e.to_string())
 }
@@ -98,7 +98,7 @@ pub fn resolve_default_geode_kmdl() -> Option<PathBuf> {
     kerf_paths::user_dir().and_then(|d| resolve_default_geode_kmdl_in(&d.join("models")))
 }
 
-/// Standalone GEODE 0002 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
+/// Standalone GEODE 0006 runtime implementing [`kerf_sim::accel::PhysicsAccelerator`] with
 /// automatic GPU VRAM offload for large graphs (`num_nodes >= GEODE_GPU_MIN_NODES`) and exact
 /// deterministic CPU fallback.
 pub struct GeodeRuntime {
@@ -108,7 +108,7 @@ pub struct GeodeRuntime {
 }
 
 impl GeodeRuntime {
-    /// Construct a validated GEODE 0002 runtime from a verified [`ModelCapsule`].
+    /// Construct a validated GEODE 0006 runtime from a verified [`ModelCapsule`].
     pub fn from_capsule(capsule: Arc<ModelCapsule>) -> Result<Self, String> {
         let weights = Arc::new(GeodeWeights::from_capsule(&capsule)?);
         Ok(Self {
@@ -118,13 +118,13 @@ impl GeodeRuntime {
         })
     }
 
-    /// Read, SHA-256-verify, and instantiate a GEODE 0002 `.kmdl` capsule from disk.
+    /// Read, SHA-256-verify, and instantiate a GEODE 0006 `.kmdl` capsule from disk.
     pub fn load_file(path: &Path) -> Result<Self, String> {
         let capsule = ModelCapsule::from_file(path).map_err(|e| e.to_string())?;
         Self::from_capsule(Arc::new(capsule))
     }
 
-    /// SHA-256-verify and instantiate the built-in GEODE 0002 Nano runtime.
+    /// SHA-256-verify and instantiate the built-in GEODE 0006 Nano runtime.
     pub fn embedded_nano() -> Result<Self, String> {
         let capsule = embedded_nano_capsule()?;
         Self::from_capsule(Arc::new(capsule))
@@ -150,9 +150,7 @@ impl GeodeRuntime {
         prepare::build_operator_cpu(&self.weights, prep)
     }
 
-    /// Build a strictly residual-free concrete [`GeodeLinearOperator`] over `graph` (Track 13:
-    /// `_g_phys` and `_g_ang` are intentionally unused so `P_theta(G)` is bit-exact invariant to
-    /// the RHS across PCG, MINRES, P-LBFGS, and B7 IFT adjoint solves).
+    /// Build a strictly residual-free concrete [`GeodeLinearOperator`] over `graph`.
     pub fn build_operator_from_graph(
         &self,
         graph: &PhysicsGraph,
@@ -163,13 +161,8 @@ impl GeodeRuntime {
         self.finish_prepared_operator(prep)
     }
 
-    /// Build a strictly residual-free concrete [`GeodeLinearOperator`] for a mesh variational step
-    /// (Track 13: never reads gradients or mutates `_memory`).
-    pub fn build_operator_from_mesh(
-        &self,
-        problem: &MeshStepProblem<'_>,
-        _memory: &mut VariationalStepMemory,
-    ) -> GeodeLinearOperator {
+    /// Build a strictly residual-free concrete [`GeodeLinearOperator`] for a mesh variational step.
+    pub fn build_operator_from_mesh(&self, problem: &MeshStepProblem<'_>) -> GeodeLinearOperator {
         let prep = prepare::prepare_operator_from_mesh_step(&self.weights, problem);
         self.finish_prepared_operator(prep)
     }
@@ -191,7 +184,7 @@ impl GeodeRuntime {
     }
 
     /// Apply Track 10 WKB-aligned Metriplectic `(L, M, e_sgs)` closure with optional per-brick
-    /// wavevector `k_wave` (used both by `apply_subgrid_closure` and the ZeroModel WKB bridge).
+    /// wavevector `k_wave`.
     pub fn apply_subgrid_closure_with_wkb(
         &self,
         u_bricks: &mut [[f32; 3]],
@@ -255,51 +248,17 @@ impl PhysicsAccelerator for GeodeRuntime {
         Some(self.weights.digest_sha256)
     }
 
-    fn history_window(&self) -> usize {
-        2
-    }
-
     fn build_mesh_preconditioner(
         &self,
         problem: &MeshStepProblem<'_>,
-        memory: &mut VariationalStepMemory,
     ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
         if problem.q.is_empty() || !problem.q.len().is_multiple_of(3) {
             return Some(Err(SimSolveError::InvalidInput(
                 "GEODE mesh step requires non-empty 3*N coordinates".to_owned(),
             )));
         }
-        let op = self.build_operator_from_mesh(problem, memory);
+        let op = self.build_operator_from_mesh(problem);
         Some(Ok(Box::new(op)))
-    }
-
-    fn propose_mesh_delta(
-        &self,
-        problem: &MeshStepProblem<'_>,
-        memory: &mut VariationalStepMemory,
-        dq_out: &mut [f32],
-    ) -> Option<SimSolveResult<()>> {
-        if problem.q.is_empty() || !problem.q.len().is_multiple_of(3) {
-            return Some(Err(SimSolveError::InvalidInput(
-                "GEODE mesh step requires non-empty 3*N coordinates".to_owned(),
-            )));
-        }
-        let op = self.build_operator_from_mesh(problem, memory);
-        Some(prepare::apply_stage1_momentum_step(
-            &self.weights,
-            &op,
-            problem,
-            memory,
-            |mom_inputs, n0| {
-                #[cfg(feature = "gpu")]
-                if n0 >= gpu::GEODE_GPU_MIN_NODES {
-                    return self.gpu.run_mom_head(&self.weights, mom_inputs, n0);
-                }
-                let _ = (mom_inputs, n0);
-                None
-            },
-            dq_out,
-        ))
     }
 
     fn build_graph_preconditioner(
@@ -310,6 +269,15 @@ impl PhysicsAccelerator for GeodeRuntime {
     ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
         let op = self.build_operator_from_graph(graph, g_phys, g_ang);
         Some(Ok(Box::new(op)))
+    }
+
+    fn build_deflation_basis(
+        &self,
+        op: &DimensionlessOperatorSpec,
+        v_null: &[Vec<f64>],
+    ) -> Option<SimSolveResult<DeflationBasis>> {
+        let fm = self.weights.fm.as_ref()?;
+        Some(deflation::build_fm_deflation_basis_cpu(fm, op, v_null))
     }
 
     fn build_saddle_preconditioner(
@@ -327,6 +295,17 @@ impl PhysicsAccelerator for GeodeRuntime {
         self.weights.has_sgs_flux_head().then(|| {
             Box::new(GeodeMetriplecticState::new(num_bricks)) as Box<dyn SubgridClosureState>
         })
+    }
+
+    fn apply_mori_zwanzig_closure(
+        &self,
+        q_c: &[f64],
+        p_c: &mut [f64],
+        z_c: &mut [f64],
+        dt: f64,
+    ) -> Option<MoriZwanzigClosureReport> {
+        let mz = self.weights.mz.as_ref()?;
+        Some(sgs::apply_mori_zwanzig_cpu(mz, q_c, p_c, z_c, dt))
     }
 
     fn apply_subgrid_closure(
@@ -473,7 +452,7 @@ mod tests {
         let rt = GeodeRuntime::embedded_nano().expect("embedded GEODE 0002 Nano runtime loads");
         assert_eq!(rt.config().hidden_node, 32);
         assert_eq!(rt.config().hidden_edge, 16);
-        assert_eq!(rt.config().mem_dim, 4);
+        assert_eq!(rt.weights().version, GEODE_MODEL_VERSION);
         assert_eq!(rt.descriptor().kind, SolverBackendKind::EmbeddedAccelerator);
         assert_eq!(rt.descriptor().id, "kerf.geode.nano");
 
@@ -648,6 +627,80 @@ mod tests {
         assert!(rot_trace(de_fem, h_fem.levels[1].num_nodes) > 1.0e3);
         if let Some(de_ax) = h_ax.levels[1].d_ext.as_deref() {
             assert!(rot_trace(de_ax, h_ax.levels[1].num_nodes) < 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn geode_0006_fm_deflation_and_mori_zwanzig_500_step_passivity() {
+        use kerf_geom::dec::{CellComplex, HodgeStar};
+        use kerf_sim::accel::{
+            solve_csr_pcg, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
+            DimensionlessOperatorSpec,
+        };
+
+        let cap = build_geode_capsule("geode-0006-fm-small", GeodeConfig::fm_small(), true, 42)
+            .expect("build 0006 fm_small");
+        let bytes = cap.to_bytes().expect("serialize 0006");
+        let reloaded = ModelCapsule::from_bytes(&bytes).expect("reload 0006");
+        let rt = GeodeRuntime::from_capsule(Arc::new(reloaded)).expect("runtime 0006");
+        assert!(rt.weights().has_fm_deflation());
+        assert!(rt.weights().has_mori_zwanzig());
+
+        // 1. Verify GEODE 0006 FM Transolver-3 deflation basis + BNN SPD PCG solve.
+        let c = CellComplex::from_grid_2d(8, 8, 1.0, 1.0).expect("grid");
+        let hs = HodgeStar::unit(&c);
+        let n = c.n0;
+        let k = c
+            .assemble_laplacian_0(&hs.star1, Some(&vec![0.25; n]))
+            .expect("K");
+        let pos: Vec<[f32; 3]> = c
+            .node_pos
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        let spec = DimensionlessOperatorSpec::from_csr(
+            &k,
+            pos,
+            vec![true; n],
+            0,
+            AxiomMask::CHIP_PDE,
+        )
+        .expect("spec");
+        let mut cache = AmortizedDeflationCache::default();
+        let v_null = vec![vec![1.0; n]];
+        let basis = cache
+            .get_or_build(&spec, &rt, &v_null)
+            .expect("GEODE 0006 deflation basis")
+            .clone();
+        assert!(basis.rank >= 2);
+        let bnn = BnnDeflatedOperator::new(&spec, &basis, None, true);
+        let rhs: Vec<f64> = (0..n).map(|i| 1.0 + 0.1 * (i % 5) as f64).collect();
+        let mut x = vec![0.0; n];
+        let (_iters, rel_res) =
+            solve_csr_pcg(&k, &rhs, &mut x, Some(&bnn), None, 1e-10, 400).expect("pcg");
+        assert!(rel_res <= 1e-10, "BNN PCG residual failed: {rel_res}");
+
+        // 2. Verify 500-step Mori-Zwanzig internal-state (z_c) GENERIC strict passivity Delta H <= 0.
+        let q_c = vec![0.0; 12];
+        let mut p_c: Vec<f64> = (0..12).map(|i| ((i as f64) * 0.7).sin() * 2.5).collect();
+        let dz = rt.config().mz_config.unwrap().internal_dim;
+        let mut z_c = vec![0.0; 12 * dz];
+        let mut prev_h = 0.5 * p_c.iter().map(|v| v * v).sum::<f64>();
+        for step in 0..500 {
+            let rep = rt
+                .apply_mori_zwanzig_closure(&q_c, &mut p_c, &mut z_c, 0.02)
+                .expect("mz closure");
+            assert!(
+                rep.verify_passivity(1e-10),
+                "step {step} violated passivity: {rep:?}"
+            );
+            assert!(
+                rep.energy_after <= prev_h + 1e-10,
+                "energy grew at step {step}: {} > {}",
+                rep.energy_after,
+                prev_h
+            );
+            prev_h = rep.energy_after;
         }
     }
 }

@@ -15,8 +15,9 @@ mod holdout;
 mod kpb2_export;
 pub use holdout::EpisodeHoldoutSpec;
 pub use kpb2_export::{
-    encode_episode_kpb2, encode_episode_kpb2_with_holdout, export_dataset_batch, BatchPolicySpec,
-    DatasetExportReport, DatasetExportRequest, EpisodeExportSummary,
+    encode_episode_kpb2, encode_episode_kpb2_with_holdout, export_dataset_batch,
+    run_real2sim_woodbury_update, BatchPolicySpec, DatasetExportReport, DatasetExportRequest,
+    EpisodeExportSummary,
 };
 
 use kerf_color::Gamut;

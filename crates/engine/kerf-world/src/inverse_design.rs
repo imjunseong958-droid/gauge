@@ -27,7 +27,7 @@ use kerf_media::error::{EngineError, Result};
 use kerf_sim::accel::{
     default_physics_optimizer, physics_accelerator, solve_implicit_adjoint_preconditioned,
     AdjointConfig, EnergyEvaluation, GraphTopologyOwned, GraphTopologyRef, MeshStepProblem,
-    OptimizeConfig, SolveContext, VariationalEnergy, VariationalState, VariationalStepMemory,
+    OptimizeConfig, SolveContext, VariationalEnergy, VariationalState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -674,15 +674,11 @@ impl VariationalEnergy for WrangleInverseEnergy<'_> {
                         dt: 1.0,
                         iteration: 0,
                         topology: inner_energy.graph_topology(),
-                        grad_history: &[],
-                        delta_history: &[],
-                        proposed_delta_history: &[],
                         diag_hessian: h_f32.as_deref(),
                         node_kind: inner_energy.node_kinds(),
                     };
-                    let mut mem = VariationalStepMemory::default();
                     accel
-                        .build_mesh_preconditioner(&prob, &mut mem)
+                        .build_mesh_preconditioner(&prob)
                         .and_then(std::result::Result::ok)
                 })
                 .flatten();
@@ -1020,21 +1016,9 @@ mod tests {
             fn build_mesh_preconditioner(
                 &self,
                 _problem: &MeshStepProblem<'_>,
-                _memory: &mut VariationalStepMemory,
             ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 Some(Ok(Box::new(SabotagedSpd)))
-            }
-
-            fn propose_mesh_delta(
-                &self,
-                _problem: &MeshStepProblem<'_>,
-                _memory: &mut VariationalStepMemory,
-                dq_out: &mut [f32],
-            ) -> Option<SimSolveResult<()>> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                dq_out.fill(f32::NAN);
-                Some(Ok(()))
             }
         }
 

@@ -1,4 +1,4 @@
-//! Guarded Preconditioned L-BFGS / DirectStep variational driver wrapping any [`PhysicsAccelerator`]
+//! Guarded Preconditioned L-BFGS variational driver wrapping any [`PhysicsAccelerator`]
 //! with Planar-DAT, IPC CCD, bitwise pinned-DOF invariance, Lyapunov descent, and deterministic
 //! [`LbfgsPhysicsOptimizer`] fallback.
 
@@ -7,7 +7,6 @@ use super::{
     MeshStepProblem, OptimizeConfig, OptimizeOutcome, PhysicsAccelerator, PhysicsOptimizer,
     SimSolveError, SimSolveResult, SlotTelemetry, SlotTelemetrySnapshot, SolveContext,
     SolverBackendKind, SolverDescriptor, SpdOperator, VariationalEnergy, VariationalState,
-    VariationalStepMemory,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -15,14 +14,13 @@ use std::sync::Arc;
 /// Execution mode for [`PreconditionedVariationalDriver`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VariationalDriverMode {
-    /// Build SPD $P_\theta$ at iter 0 and refresh every `refresh_every` iters (0 = never refresh
-    /// unless curvature shifts), driving L-BFGS two-loop recursion with $H_0 = \gamma P_\theta$.
+    /// Build strictly residual-free SPD $P_\theta$ at iter 0 and refresh every `refresh_every`
+    /// iters (0 = never refresh unless curvature shifts), driving L-BFGS two-loop recursion with
+    /// $H_0 = \gamma P_\theta$.
     PreconditionedLbfgs {
         refresh_every: usize,
         history: usize,
     },
-    /// Call `propose_mesh_delta` directly on every iteration (for ablations / non-SPD accelerators).
-    DirectStep,
 }
 
 impl Default for VariationalDriverMode {
@@ -200,14 +198,10 @@ struct StepScratch {
     dq_f32: Vec<f32>,
     dq_f64: Vec<f64>,
     q_trial: Vec<f64>,
-    k_his: usize,
-    grad_hist: VecDeque<Vec<f32>>,
-    delta_hist: VecDeque<Vec<f32>>,
-    proposed_hist: VecDeque<Vec<f32>>,
 }
 
 impl StepScratch {
-    fn new(state: &VariationalState, k_his: usize) -> Self {
+    fn new(state: &VariationalState) -> Self {
         let d = state.q.len();
         Self {
             q_tilde_f32: state.q_tilde.iter().map(|&v| v as f32).collect(),
@@ -218,27 +212,7 @@ impl StepScratch {
             dq_f32: vec![0.0; d],
             dq_f64: vec![0.0; d],
             q_trial: vec![0.0; d],
-            k_his,
-            grad_hist: VecDeque::with_capacity(k_his),
-            delta_hist: VecDeque::with_capacity(k_his),
-            proposed_hist: VecDeque::with_capacity(k_his),
         }
-    }
-
-    fn push_history(&mut self, bt: f64) {
-        if self.k_his == 0 {
-            return;
-        }
-        if self.grad_hist.len() == self.k_his {
-            self.grad_hist.pop_front();
-            self.delta_hist.pop_front();
-            self.proposed_hist.pop_front();
-        }
-        self.grad_hist
-            .push_back(self.g_free.iter().map(|&v| v as f32).collect());
-        self.delta_hist
-            .push_back(self.dq_f64.iter().map(|&v| (bt * v) as f32).collect());
-        self.proposed_hist.push_back(self.dq_f32.clone());
     }
 
     fn with_input<R>(
@@ -248,15 +222,12 @@ impl StepScratch {
         iteration: usize,
         energy: &dyn VariationalEnergy,
         diag_h_f32: Option<&[f32]>,
-        f: impl FnOnce(&MeshStepProblem<'_>, &mut [f32]) -> R,
+        f: impl FnOnce(&MeshStepProblem<'_>) -> R,
     ) -> R {
         for i in 0..q.len() {
             self.q_f32[i] = q[i] as f32;
             self.grad_f32[i] = self.g_free[i] as f32;
         }
-        let gh: Vec<&[f32]> = self.grad_hist.iter().map(Vec::as_slice).collect();
-        let dh: Vec<&[f32]> = self.delta_hist.iter().map(Vec::as_slice).collect();
-        let ph: Vec<&[f32]> = self.proposed_hist.iter().map(Vec::as_slice).collect();
         let prob = MeshStepProblem {
             q: &self.q_f32,
             q_tilde: &self.q_tilde_f32,
@@ -265,13 +236,10 @@ impl StepScratch {
             dt,
             iteration,
             topology: energy.graph_topology(),
-            grad_history: &gh,
-            delta_history: &dh,
-            proposed_delta_history: &ph,
             diag_hessian: diag_h_f32,
             node_kind: energy.node_kinds(),
         };
-        f(&prob, &mut self.dq_f32)
+        f(&prob)
     }
 }
 
@@ -436,15 +404,12 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
             ));
         }
         let initial_energy = eval.energy;
-        let mut scratch = StepScratch::new(state, self.accelerator.history_window().min(16));
-        let mut slot_memory = VariationalStepMemory::default();
-        let mut plbfgs = match self.mode {
-            VariationalDriverMode::PreconditionedLbfgs {
-                refresh_every,
-                history,
-            } => Some(PlbfgsState::new(refresh_every, history, d)),
-            VariationalDriverMode::DirectStep => None,
-        };
+        let mut scratch = StepScratch::new(state);
+        let VariationalDriverMode::PreconditionedLbfgs {
+            refresh_every,
+            history,
+        } = self.mode;
+        let mut pb = PlbfgsState::new(refresh_every, history, d);
         let mut iters = 0usize;
 
         while iters < cfg.max_iters {
@@ -467,175 +432,119 @@ impl PhysicsOptimizer for PreconditionedVariationalDriver {
 
             let mut step_accepted = false;
 
-            if let Some(pb) = plbfgs.as_mut() {
-                let need_sched = pb.op.is_none()
-                    || (pb.refresh_every > 0
-                        && iters.saturating_sub(pb.last_build_iter) >= pb.refresh_every);
-                let check_h = need_sched || pb.last_backtracked || iters.is_multiple_of(4);
-                let cur_diag_h = check_h
-                    .then(|| energy.diagonal_hessian(&q).filter(|h| h.len() == d))
-                    .flatten();
-                let shifted = check_h
-                    && curvature_regime_shifted(
-                        &state.inv_mass,
-                        pb.build_diag_h.as_deref(),
-                        cur_diag_h.as_deref(),
-                    );
-                if shifted {
-                    pb.clear_history();
-                }
-
-                let mut switched_to_direct = false;
-                if need_sched || shifted {
-                    let diag_h_f32: Option<Vec<f32>> = cur_diag_h
-                        .as_ref()
-                        .map(|h| h.iter().map(|&v| v as f32).collect());
-                    match scratch.with_input(
-                        &q,
-                        state.dt as f32,
-                        iters,
-                        energy,
-                        diag_h_f32.as_deref(),
-                        |inp, _| {
-                            self.accelerator
-                                .build_mesh_preconditioner(inp, &mut slot_memory)
-                        },
-                    ) {
-                        None => switched_to_direct = true,
-                        Some(Ok(op)) => {
-                            pb.op = Some(op);
-                            pb.build_diag_h = cur_diag_h;
-                            pb.last_build_iter = iters;
-                            pb.cached_gamma = None;
-                        }
-                        Some(Err(SimSolveError::Cancelled)) => {
-                            return Err(SimSolveError::Cancelled)
-                        }
-                        Some(Err(_)) => pb.op = None,
-                    }
-                }
-
-                if switched_to_direct {
-                    plbfgs = None;
-                } else if pb.op.is_some() {
-                    let had_history = !pb.pairs.is_empty();
-                    let mut accepted = None;
-                    for attempt in 0..=usize::from(had_history) {
-                        let ok = if attempt == 0 {
-                            pb.compute_direction(
-                                &scratch.g_free,
-                                &state.inv_mass,
-                                &mut scratch.dq_f64,
-                            )
-                        } else {
-                            pb.clear_history();
-                            pb.compute_pure_precond_descent(
-                                &scratch.g_free,
-                                &state.inv_mass,
-                                &mut scratch.dq_f64,
-                            )
-                        };
-                        if ok {
-                            for (dst, &src) in scratch.dq_f32.iter_mut().zip(&scratch.dq_f64) {
-                                *dst = src as f32;
-                            }
-                            accepted = self.try_guarded_step(
-                                &q,
-                                state,
-                                energy,
-                                eval.energy,
-                                cfg,
-                                &mut scratch,
-                            );
-                            if accepted.is_some() {
-                                break;
-                            }
-                        }
-                    }
-                    if let Some((bt, trunc_frac, trial)) = accepted {
-                        if trunc_frac > 0.85 {
-                            pb.clear_history();
-                        } else {
-                            let mut s_k: Vec<f64> = (0..d)
-                                .map(|i| {
-                                    if state.inv_mass[i] > 0.0 {
-                                        scratch.q_trial[i] - q[i]
-                                    } else {
-                                        0.0
-                                    }
-                                })
-                                .collect();
-                            let mut y_k: Vec<f64> = (0..d)
-                                .map(|i| {
-                                    if state.inv_mass[i] > 0.0 {
-                                        trial.residual_grad[i] - scratch.g_free[i]
-                                    } else {
-                                        0.0
-                                    }
-                                })
-                                .collect();
-                            if trunc_frac > 0.0
-                                && let Some(filter) = self.geometric_filter.as_deref()
-                            {
-                                filter.project_tangent(&scratch.q_trial, &mut s_k);
-                                filter.project_tangent(&scratch.q_trial, &mut y_k);
-                                for i in 0..d {
-                                    if state.inv_mass[i] <= 0.0 {
-                                        s_k[i] = 0.0;
-                                        y_k[i] = 0.0;
-                                    }
-                                }
-                            }
-                            pb.push_secant(s_k, y_k);
-                        }
-                        pb.last_backtracked = bt < 0.99;
-                        scratch.push_history(bt);
-                        q.copy_from_slice(&scratch.q_trial);
-                        eval = trial;
-                        step_accepted = true;
-                    }
-                }
+            let need_sched = pb.op.is_none()
+                || (pb.refresh_every > 0
+                    && iters.saturating_sub(pb.last_build_iter) >= pb.refresh_every);
+            let check_h = need_sched || pb.last_backtracked || iters.is_multiple_of(4);
+            let cur_diag_h = check_h
+                .then(|| energy.diagonal_hessian(&q).filter(|h| h.len() == d))
+                .flatten();
+            let shifted = check_h
+                && curvature_regime_shifted(
+                    &state.inv_mass,
+                    pb.build_diag_h.as_deref(),
+                    cur_diag_h.as_deref(),
+                );
+            if shifted {
+                pb.clear_history();
             }
 
-            if plbfgs.is_none() {
-                let diag_h_f32: Option<Vec<f32>> = energy
-                    .diagonal_hessian(&q)
-                    .filter(|h| h.len() == d)
-                    .map(|h| h.into_iter().map(|v| v as f32).collect());
-                scratch.dq_f32.fill(0.0);
-                let res = scratch.with_input(
+            if need_sched || shifted {
+                let diag_h_f32: Option<Vec<f32>> = cur_diag_h
+                    .as_ref()
+                    .map(|h| h.iter().map(|&v| v as f32).collect());
+                match scratch.with_input(
                     &q,
                     state.dt as f32,
                     iters,
                     energy,
                     diag_h_f32.as_deref(),
-                    |inp, dq_out| {
-                        self.accelerator
-                            .propose_mesh_delta(inp, &mut slot_memory, dq_out)
-                    },
-                );
-                let slot_ok = match res {
-                    Some(Ok(())) => scratch.dq_f32.iter().all(|v| v.is_finite()),
-                    Some(Err(SimSolveError::Cancelled)) => return Err(SimSolveError::Cancelled),
-                    Some(Err(_)) | None => false,
-                };
-                if slot_ok {
-                    for i in 0..d {
-                        if state.inv_mass[i] > 0.0 {
-                            scratch.dq_f64[i] = f64::from(scratch.dq_f32[i]);
-                        } else {
-                            scratch.dq_f32[i] = 0.0;
-                            scratch.dq_f64[i] = 0.0;
+                    |inp| self.accelerator.build_mesh_preconditioner(inp),
+                ) {
+                    Some(Ok(op)) => {
+                        pb.op = Some(op);
+                        pb.build_diag_h = cur_diag_h;
+                        pb.last_build_iter = iters;
+                        pb.cached_gamma = None;
+                    }
+                    Some(Err(SimSolveError::Cancelled)) => {
+                        return Err(SimSolveError::Cancelled);
+                    }
+                    None | Some(Err(_)) => pb.op = None,
+                }
+            }
+
+            if pb.op.is_some() {
+                let had_history = !pb.pairs.is_empty();
+                let mut accepted = None;
+                for attempt in 0..=usize::from(had_history) {
+                    let ok = if attempt == 0 {
+                        pb.compute_direction(&scratch.g_free, &state.inv_mass, &mut scratch.dq_f64)
+                    } else {
+                        pb.clear_history();
+                        pb.compute_pure_precond_descent(
+                            &scratch.g_free,
+                            &state.inv_mass,
+                            &mut scratch.dq_f64,
+                        )
+                    };
+                    if ok {
+                        for (dst, &src) in scratch.dq_f32.iter_mut().zip(&scratch.dq_f64) {
+                            *dst = src as f32;
+                        }
+                        accepted = self.try_guarded_step(
+                            &q,
+                            state,
+                            energy,
+                            eval.energy,
+                            cfg,
+                            &mut scratch,
+                        );
+                        if accepted.is_some() {
+                            break;
                         }
                     }
-                    if let Some((bt, _, trial)) =
-                        self.try_guarded_step(&q, state, energy, eval.energy, cfg, &mut scratch)
-                    {
-                        scratch.push_history(bt);
-                        q.copy_from_slice(&scratch.q_trial);
-                        eval = trial;
-                        step_accepted = true;
+                }
+                if let Some((bt, trunc_frac, trial)) = accepted {
+                    if trunc_frac > 0.85 {
+                        pb.clear_history();
+                    } else {
+                        let mut s_k: Vec<f64> = (0..d)
+                            .map(|i| {
+                                if state.inv_mass[i] > 0.0 {
+                                    scratch.q_trial[i] - q[i]
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect();
+                        let mut y_k: Vec<f64> = (0..d)
+                            .map(|i| {
+                                if state.inv_mass[i] > 0.0 {
+                                    trial.residual_grad[i] - scratch.g_free[i]
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect();
+                        if trunc_frac > 0.0
+                            && let Some(filter) = self.geometric_filter.as_deref()
+                        {
+                            filter.project_tangent(&scratch.q_trial, &mut s_k);
+                            filter.project_tangent(&scratch.q_trial, &mut y_k);
+                            for i in 0..d {
+                                if state.inv_mass[i] <= 0.0 {
+                                    s_k[i] = 0.0;
+                                    y_k[i] = 0.0;
+                                }
+                            }
+                        }
+                        pb.push_secant(s_k, y_k);
                     }
+                    pb.last_backtracked = bt < 0.99;
+                    q.copy_from_slice(&scratch.q_trial);
+                    eval = trial;
+                    step_accepted = true;
                 }
             }
 

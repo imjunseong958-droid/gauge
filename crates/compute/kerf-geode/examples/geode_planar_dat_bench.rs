@@ -23,8 +23,8 @@ use kerf_sim::accel::{
     solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, AdjointConfig,
     LbfgsPhysicsOptimizer, MeshStepProblem, OptimizeConfig, PhysicsAccelerator,
     PhysicsCouplingKind, PhysicsEdge, PhysicsGraph, PhysicsOptimizer,
-    PreconditionedVariationalDriver, SolveContext, SpdOperator, VariationalDriverMode,
-    VariationalEnergy, VariationalStepMemory,
+    PreconditionedVariationalDriver, SolveContext, SpdOperator,
+    VariationalEnergy,
 };
 use kerf_sim::arena::{ArenaEventKind, ArenaImpulseEvent, WorldArena};
 use kerf_sim::coupling::CoupledMultiphysicsWorld;
@@ -224,7 +224,7 @@ fn main() {
     let swap_ms = t1.elapsed().as_secs_f64() * 1e3;
     let h = raw_slot.config();
     println!(
-        "  source={source}\n  id={} ver={} params={} | slab={:.1} KB (file={:.1} KB) | cfg=(hn={}, he={}, dm={}, L_max={}, poly={}, phi={})\n  load={:.2} ms | SHA-256 verify + hot-swap={:.3} ms",
+        "  source={source}\n  id={} ver={} params={} | slab={:.1} KB (file={:.1} KB) | cfg=(hn={}, he={}, L_max={}, poly={}, phi={})\n  load={:.2} ms | SHA-256 verify + hot-swap={:.3} ms",
         cap.manifest.model_id,
         cap.manifest.version,
         cap.manifest
@@ -236,7 +236,6 @@ fn main() {
         bytes.len() as f64 / 1024.0,
         h.hidden_node,
         h.hidden_edge,
-        h.mem_dim,
         h.max_levels,
         h.coarse_poly_order,
         h.use_phi_gating,
@@ -299,23 +298,6 @@ fn main() {
                 .expect("geode plbfgs");
             let pl_ms = t_pl.elapsed().as_secs_f64() * 1e3;
 
-            let filter_dir = Arc::new(PlanarDatFilter::new(
-                tris,
-                obs.clone(),
-                &vstate.inv_mass,
-                PlanarDatConfig::default(),
-            ));
-            let drv_dir = PreconditionedVariationalDriver::with_default_fallback(
-                Arc::clone(&geode_slot),
-                Some(filter_dir),
-            )
-            .with_mode(VariationalDriverMode::DirectStep);
-            let t_dir = Instant::now();
-            let dir_out = drv_dir
-                .minimize(&vstate, &energy, &opt_cfg, &ctx)
-                .expect("geode direct");
-            let dir_ms = t_dir.elapsed().as_secs_f64() * 1e3;
-
             let count_pens = |q: &[f64]| {
                 let nv = q.len() / 3;
                 let half = nv / 2;
@@ -330,7 +312,7 @@ fn main() {
             };
 
             println!(
-                "  k={stretch_k:>7.0} | L-BFGS: {:>6.2}ms ({:>2}it E={:.4} cvg={}) | P-LBFGS: {:>6.2}ms ({:>2}it E={:.4} cvg={} fb={} pen={}) | Direct: {:>6.2}ms ({:>2}it E={:.4} cvg={} fb={} pen={})",
+                "  k={stretch_k:>7.0} | L-BFGS: {:>6.2}ms ({:>2}it E={:.4} cvg={}) | P-LBFGS: {:>6.2}ms ({:>2}it E={:.4} cvg={} fb={} pen={})",
                 lb_ms,
                 lb_out.iterations,
                 lb_out.final_energy,
@@ -341,12 +323,6 @@ fn main() {
                 pl_out.converged,
                 pl_out.fallback_used,
                 count_pens(&pl_out.q),
-                dir_ms,
-                dir_out.iterations,
-                dir_out.final_energy,
-                dir_out.converged,
-                dir_out.fallback_used,
-                count_pens(&dir_out.q),
             );
         }
     }
@@ -476,15 +452,11 @@ fn main() {
             dt: vstate.dt as f32,
             iteration: 0,
             topology: energy.graph_topology(),
-            grad_history: &[],
-            delta_history: &[],
-            proposed_delta_history: &[],
             diag_hessian: h_f32.as_deref(),
             node_kind: energy.node_kinds(),
         };
-        let mut mem = VariationalStepMemory::default();
         let op = raw_slot
-            .build_mesh_preconditioner(&inp, &mut mem)
+            .build_mesh_preconditioner(&inp)
             .expect("geode adj hook")
             .expect("geode adj op");
         let op_ms = t_op.elapsed().as_secs_f64() * 1e3;
@@ -567,7 +539,7 @@ fn main() {
             0.5,
         ));
     }
-    let (graph, _) = arena.to_geode_sheaf_graph(&extra_edges);
+    let (graph, _) = arena.to_geode_active_graph(&extra_edges);
     let n = graph.num_nodes;
     let g_phys: Vec<[f32; 3]> = (0..n)
         .map(|i| {
@@ -639,25 +611,18 @@ fn main() {
     let qt2 = rot_flat(&qt1);
     let g2 = rot_flat(&g1);
     let build_op = |q: &[f32], qt: &[f32], g: &[f32]| {
-        let mut mem = VariationalStepMemory::default();
         raw_slot
-            .build_mesh_preconditioner(
-                &MeshStepProblem {
-                    q,
-                    q_tilde: qt,
-                    inv_mass: &im1,
-                    grad: g,
-                    dt: vs_eq.dt as f32,
-                    iteration: 0,
-                    topology: en_eq.graph_topology(),
-                    grad_history: &[],
-                    delta_history: &[],
-                    proposed_delta_history: &[],
-                    diag_hessian: None,
-                    node_kind: None,
-                },
-                &mut mem,
-            )
+            .build_mesh_preconditioner(&MeshStepProblem {
+                q,
+                q_tilde: qt,
+                inv_mass: &im1,
+                grad: g,
+                dt: vs_eq.dt as f32,
+                iteration: 0,
+                topology: en_eq.graph_topology(),
+                diag_hessian: None,
+                node_kind: None,
+            })
             .unwrap()
             .unwrap()
     };

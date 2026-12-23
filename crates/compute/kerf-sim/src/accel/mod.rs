@@ -11,11 +11,13 @@
 //!   passivity $E_{\text{kin}}' + E_{\text{sgs}}' \le E_{\text{kin}} + E_{\text{sgs}}$ over an
 //!   existential [`SubgridClosureState`].
 
+mod deflation;
 mod driver;
 mod lbfgs;
 mod minres;
 mod transport;
 
+pub use deflation::*;
 pub use driver::{PreconditionedVariationalDriver, VariationalDriverMode};
 pub use lbfgs::{
     solve_implicit_adjoint, solve_implicit_adjoint_preconditioned, AdjointConfig, AdjointSolution,
@@ -278,11 +280,9 @@ pub trait SubgridClosureState: Send + Sync + fmt::Debug {
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn reset(&mut self);
     fn total_subgrid_energy(&self) -> f32;
-    /// Optional per-brick Track 19 non-exponential optical clumping parameter $\beta \in [0, 2]$
-    /// (`0` in laminar regions, yielding exact Beer–Lambert transmittance).
-    fn optical_clumping_field(&self) -> Option<&[f32]> {
-        None
-    }
+    fn optical_clumping_field(&self) -> Option<&[f32]> { None }
+    fn internal_state(&self) -> Option<&[f32]> { None }
+    fn internal_state_mut(&mut self) -> Option<&mut [f32]> { None }
     fn clone_box(&self) -> Box<dyn SubgridClosureState>;
 }
 
@@ -577,9 +577,6 @@ pub struct MeshStepProblem<'a> {
     pub dt: f32,
     pub iteration: usize,
     pub topology: Option<GraphTopologyRef<'a>>,
-    pub grad_history: &'a [&'a [f32]],
-    pub delta_history: &'a [&'a [f32]],
-    pub proposed_delta_history: &'a [&'a [f32]],
     pub diag_hessian: Option<&'a [f32]>,
     pub node_kind: Option<&'a [u8]>,
 }
@@ -593,12 +590,6 @@ pub struct SaddleProblem<'a> {
     pub dual_graph: &'a PhysicsGraph,
     pub dual_residual: &'a [[f32; 3]],
     pub dual_ang_residual: Option<&'a [[f32; 3]]>,
-}
-
-/// Caller-owned per-solve rolling scalar memory keeping accelerators lock-free and reentrant.
-#[derive(Clone, Debug, Default)]
-pub struct VariationalStepMemory {
-    pub level_states: Vec<Vec<f32>>,
 }
 
 /// Generalized mechanical state for one variational time step.
@@ -765,41 +756,37 @@ pub trait PhysicsAccelerator: Send + Sync {
         None
     }
 
-    fn history_window(&self) -> usize {
-        0
-    }
-
     #[inline]
     fn is_active(&self) -> bool {
         self.descriptor().kind != SolverBackendKind::ZeroModel
     }
 
-    /// Mode 1: Build an exact SPD preconditioner $P$ for a mesh variational step (P-LBFGS / PCG).
+    /// Mode 1: Build a strictly residual-free SPD preconditioner $P$ for a mesh variational step.
     fn build_mesh_preconditioner(
         &self,
         _problem: &MeshStepProblem<'_>,
-        _memory: &mut VariationalStepMemory,
     ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
         None
     }
 
-    /// Mode 1 (ablation / direct step): Propose displacement `dq_out` directly.
-    fn propose_mesh_delta(
-        &self,
-        _problem: &MeshStepProblem<'_>,
-        _memory: &mut VariationalStepMemory,
-        _dq_out: &mut [f32],
-    ) -> Option<SimSolveResult<()>> {
-        None
-    }
-
-    /// Mode 1: Build an exact SPD preconditioner $P$ over a multiphysics [`PhysicsGraph`].
+    /// Mode 1: Build a strictly residual-free SPD preconditioner $P$ over a multiphysics [`PhysicsGraph`].
     fn build_graph_preconditioner(
         &self,
         _graph: &PhysicsGraph,
         _g_phys: &[[f32; 3]],
         _g_ang: Option<&[[f32; 3]]>,
     ) -> Option<SimSolveResult<Box<dyn SpdOperator>>> {
+        None
+    }
+
+    /// Mode 1 (GEODE 0006): Build an amortized smoothed low-rank deflation subspace $V_s$ over a
+    /// dimensionless whitened operator $\tilde{K} = D^{-1/2} K D^{-1/2}$ with deterministic
+    /// near-nullspace injection `v_null`.
+    fn build_deflation_basis(
+        &self,
+        _op: &DimensionlessOperatorSpec,
+        _v_null: &[Vec<f64>],
+    ) -> Option<SimSolveResult<DeflationBasis>> {
         None
     }
 
@@ -831,7 +818,7 @@ pub trait PhysicsAccelerator: Send + Sync {
         None
     }
 
-    /// Mode 2 (Track 10 / GEODE 4.0): Apply WKB-aligned Metriplectic SGS closure with optional
+    /// Mode 2 (Track 10 / GEODE 0006): Apply WKB-aligned Metriplectic SGS closure with optional
     /// per-brick eikonal wavevectors `k_wave` supplied by ZeroModel's `WavePacketSgsState`.
     fn apply_subgrid_closure_with_wavevector(
         &self,
@@ -843,6 +830,18 @@ pub trait PhysicsAccelerator: Send + Sync {
         state: Option<&mut dyn SubgridClosureState>,
     ) -> Option<SubgridClosureReport> {
         self.apply_subgrid_closure(u_bricks, edges, dt, voxel_size, state)
+    }
+
+    /// Mode 2 (GEODE 0006): Apply Mori–Zwanzig internal-state (`z_c`) + 2-hop nonlocal GENERIC
+    /// passive closure ($\Delta H_{\text{tot}} \le 0$) to reduced nonlinear continuum state `(q_c, p_c)`.
+    fn apply_mori_zwanzig_closure(
+        &self,
+        _q_c: &[f64],
+        _p_c: &mut [f64],
+        _z_c: &mut [f64],
+        _dt: f64,
+    ) -> Option<MoriZwanzigClosureReport> {
+        None
     }
 }
 

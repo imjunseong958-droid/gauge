@@ -1024,6 +1024,7 @@ module crates/compute/kerf-draw/src/lib.rs
 module crates/compute/kerf-draw/src/mask.rs pub
 module crates/compute/kerf-draw/src/source.rs pub
 module crates/compute/kerf-draw/src/text.rs pub
+module crates/compute/kerf-geode/src/deflation.rs
 module crates/compute/kerf-geode/src/generated/mod.rs
 module crates/compute/kerf-geode/src/generated/schema.rs
 module crates/compute/kerf-geode/src/gpu.rs
@@ -1087,6 +1088,7 @@ module crates/compute/kerf-raster/src/pyramid.rs pub
 module crates/compute/kerf-raster/src/transfer.rs pub
 module crates/compute/kerf-raster/src/zbuf.rs pub
 module crates/compute/kerf-scopes/src/lib.rs
+module crates/compute/kerf-sim/src/accel/deflation.rs
 module crates/compute/kerf-sim/src/accel/driver.rs
 module crates/compute/kerf-sim/src/accel/lbfgs.rs
 module crates/compute/kerf-sim/src/accel/minres.rs
@@ -1131,7 +1133,10 @@ module crates/compute/kerf-sim/src/mpm/implicit_flip.rs
 module crates/compute/kerf-sim/src/mpm/mod.rs pub lines=842
 module crates/compute/kerf-sim/src/mpm/transfer.rs
 module crates/compute/kerf-sim/src/obstacle.rs
+module crates/compute/kerf-sim/src/port_hamiltonian/atoms.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/fsi.rs
+module crates/compute/kerf-sim/src/port_hamiltonian/generic.rs
+module crates/compute/kerf-sim/src/port_hamiltonian/hodge.rs
 module crates/compute/kerf-sim/src/port_hamiltonian/mod.rs pub
 module crates/compute/kerf-sim/src/rod.rs pub
 module crates/compute/kerf-sim/src/sensors.rs pub
@@ -1141,7 +1146,6 @@ module crates/compute/kerf-sim/src/solver/mod.rs pub lines=2071
 module crates/compute/kerf-sim/src/stl.rs pub
 module crates/compute/kerf-sim/src/surface.rs pub lines=1725
 module crates/compute/kerf-sim/src/tet.rs
-module crates/compute/kerf-sim/src/variational.rs pub
 module crates/compute/kerf-sim/src/world.rs pub
 module crates/compute/kerf-track/src/camera.rs pub
 module crates/compute/kerf-track/src/camera/adjust.rs
@@ -1200,7 +1204,8 @@ module crates/core/kerf-geom/src/acoustics/cascade.rs
 module crates/core/kerf-geom/src/acoustics/diffraction.rs
 module crates/core/kerf-geom/src/bvh.rs pub
 module crates/core/kerf-geom/src/bvh/tree.rs
-module crates/core/kerf-geom/src/dec.rs pub lines=944
+module crates/core/kerf-geom/src/dec/complex.rs
+module crates/core/kerf-geom/src/dec/mod.rs pub lines=944
 module crates/core/kerf-geom/src/dual.rs pub
 module crates/core/kerf-geom/src/epistemic.rs pub
 module crates/core/kerf-geom/src/fft.rs pub

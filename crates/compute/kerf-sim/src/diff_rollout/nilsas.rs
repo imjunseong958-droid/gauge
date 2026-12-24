@@ -12,8 +12,7 @@
 //! by unit/integration tests and remain unverified by a proof assistant.
 
 use crate::accel::{
-    solve_csr_pcg_certified, BnnDeflatedOperator, DeflationBasis, DimensionlessOperatorSpec,
-    SimSolveError, SimSolveResult,
+    BnnDeflatedOperator, DeflationBasis, DimensionlessOperatorSpec, SimSolveError, SimSolveResult,
 };
 use crate::port_hamiltonian::{AmortizedSolveCtx, GenericLinearProblem};
 
@@ -386,14 +385,14 @@ impl StepBlockCache {
         });
         if p == 1 {
             let mut x = vec![0.0f64; n];
-            let (iters, _, _) = solve_csr_pcg_certified(
+            let (iters, _, _) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
                 &pde.k_mat,
                 &rhs_cols[0],
                 &mut x,
                 precond,
+                ctx.local_precond,
                 Some(&pde.free_mask),
-                ctx.tol,
-                ctx.max_iters,
+                (ctx.tol, ctx.max_iters),
             )?;
             return Ok((vec![x], iters));
         }
@@ -923,7 +922,9 @@ pub fn nilsas_block_deflated_adjoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accel::{AmortizedDeflationCache, AxiomMask, ZeroModelAccelerator};
+    use crate::accel::{
+        solve_csr_pcg_certified, AmortizedDeflationCache, AxiomMask, ZeroModelAccelerator,
+    };
     use kerf_geom::dec::{CellComplex, CsrMatrix, HodgeStar};
 
     /// Coupled Lorenz-63 chaotic core (3 DOFs) + 2D high-contrast (Lambda=1e4) implicit thermal

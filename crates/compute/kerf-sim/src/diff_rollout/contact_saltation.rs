@@ -322,14 +322,14 @@ fn solve_contact_step_with_cached_op(
     }
     let (iters, rel_res, _) = if let Some(ref basis) = cached.basis {
         let bnn = BnnDeflatedOperator::new(&cached.op_active, basis, local_precond, true);
-        solve_csr_pcg_certified(
+        crate::accel::solve_csr_pcg_certified_adelic_guarded(
             &cached.k_active,
             &eff_rhs,
             u_out,
             Some(&bnn),
+            local_precond,
             Some(free_mask),
-            tol,
-            max_iters,
+            (tol, max_iters),
         )?
     } else {
         solve_csr_pcg_certified(

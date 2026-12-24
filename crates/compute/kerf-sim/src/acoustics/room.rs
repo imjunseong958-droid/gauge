@@ -1152,6 +1152,14 @@ impl CoupledAcousticCavity {
     pub fn buffered_samples(&self) -> usize {
         self.ring_stereo.len()
     }
+
+    /// Latest cavity acoustic pressure sample (stereo mean) for bidirectional scattering feedback
+    /// into coupled [`crate::port_hamiltonian::AtomicAcousticBox`] / `AtomicCircuitBox` ports.
+    pub fn latest_pressure_sample(&self) -> f64 {
+        self.ring_stereo
+            .back()
+            .map_or(0.0, |&[l, r]| 0.5 * (f64::from(l) + f64::from(r)))
+    }
 }
 
 #[cfg(test)]

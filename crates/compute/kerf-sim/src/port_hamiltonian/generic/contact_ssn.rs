@@ -673,14 +673,14 @@ impl MatrixFreeContactAlSsn {
         let bnn_base =
             BnnDeflatedOperator::new(deflation.base_spec, deflation.base_basis, base_local, true);
         let mut u = vec![0.0; n];
-        let (free_iters, _, free_cert) = solve_csr_pcg_certified(
+        let (free_iters, _, free_cert) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
             k_mat,
             f_rhs,
             &mut u,
             Some(&bnn_base),
+            base_local,
             None,
-            cfg.pcg_tol,
-            cfg.pcg_max_iters,
+            (cfg.pcg_tol, cfg.pcg_max_iters),
         )?;
         let free_energy_scale = f_rhs
             .iter()
@@ -717,14 +717,14 @@ impl MatrixFreeContactAlSsn {
             if res_norm > 1e-12 * f_norm {
                 let mut du = vec![0.0; n];
                 if !any_active {
-                    let (iters, _, cert) = solve_csr_pcg_certified(
+                    let (iters, _, cert) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
                         k_mat,
                         &res,
                         &mut du,
                         Some(&bnn_base),
+                        base_local,
                         None,
-                        cfg.pcg_tol,
-                        cfg.pcg_max_iters,
+                        (cfg.pcg_tol, cfg.pcg_max_iters),
                     )?;
                     total_pcg_iters += iters;
                     if cert.iters > 0 {
@@ -817,15 +817,16 @@ impl MatrixFreeContactAlSsn {
                                 )?;
                                 (out.iters, out.certificate, out.min_ritz_vector)
                             } else {
-                                let (it, _, c) = solve_csr_pcg_certified(
-                                    k_active,
-                                    &res,
-                                    &mut du,
-                                    Some(&bnn_active),
-                                    None,
-                                    cfg.pcg_tol,
-                                    cfg.pcg_max_iters,
-                                )?;
+                                let (it, _, c) =
+                                    crate::accel::solve_csr_pcg_certified_adelic_guarded(
+                                        k_active,
+                                        &res,
+                                        &mut du,
+                                        Some(&bnn_active),
+                                        cong_local.as_ref().map(|c| c as &dyn SpdOperator),
+                                        None,
+                                        (cfg.pcg_tol, cfg.pcg_max_iters),
+                                    )?;
                                 (it, c, None)
                             }
                         };

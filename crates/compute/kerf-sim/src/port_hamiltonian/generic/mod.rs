@@ -15,10 +15,10 @@ use kerf_geom::dec::{CellComplex, CochainGrade, CsrMatrix, HodgeStar};
 use super::atoms::{AtomCochainField, AtomDiracPort, AtomPortLaw, AtomPortLawKind, AtomStorage};
 use super::hodge::HodgeAuxPreconditioner;
 use crate::accel::{
-    assemble_spd_port_hamiltonian, solve_csr_pcg_certified, AmortizedDeflationCache, AxiomMask,
-    BnnDeflatedOperator, DeflationBasis, DimensionlessOperatorSpec, DiracSchurConfig,
-    LanczosRitzCertificate, OwnedBnnDeflatedOperator, PhysicsAccelerator, SimSolveError,
-    SimSolveResult, SkewDiracGmresResult, SkewDiracSolveConfig, SpdOperator, SubsystemDeflation,
+    assemble_spd_port_hamiltonian, AmortizedDeflationCache, AxiomMask, BnnDeflatedOperator,
+    DeflationBasis, DimensionlessOperatorSpec, DiracSchurConfig, LanczosRitzCertificate,
+    OwnedBnnDeflatedOperator, PhysicsAccelerator, SimSolveError, SimSolveResult,
+    SkewDiracGmresResult, SkewDiracSolveConfig, SpdOperator, SubsystemDeflation,
 };
 
 /// Exact discrete energy & thermodynamic entropy conservation audit returned by Exterior-GENERIC
@@ -233,14 +233,14 @@ pub fn solve_coupled_dirac_schur_spd(
     rhs_coupled.extend_from_slice(rhs_c);
     let mut x_coupled = vec![0.0f64; na + nc];
     let bnn = BnnDeflatedOperator::new(&op_coupled, &v_ds, None, true);
-    let (pcg_iters, rel_res, ritz_cert) = solve_csr_pcg_certified(
+    let (pcg_iters, rel_res, ritz_cert) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
         &k_coupled,
         &rhs_coupled,
         &mut x_coupled,
         Some(&bnn),
+        None,
         Some(&free_mask),
-        iface.tol,
-        iface.max_iters,
+        (iface.tol, iface.max_iters),
     )?;
     let x_c = x_coupled.split_off(na);
     Ok((
@@ -1305,8 +1305,15 @@ impl CochainFieldSolver {
                 rhs_e[e] = star1_beta[e] * self.e_1.field.values[e] + curl_t_b[e] / dt + j_ext;
             }
             let mut e_next = vec![0.0; n1];
-            let (_, rel_res, _) =
-                solve_csr_pcg_certified(&k_m, &rhs_e, &mut e_next, Some(&hx), None, 1e-11, 600)?;
+            let (_, rel_res, _) = crate::accel::solve_csr_pcg_certified_adelic_guarded(
+                &k_m,
+                &rhs_e,
+                &mut e_next,
+                Some(&hx),
+                None,
+                None,
+                (1e-11, 600),
+            )?;
             maxwell_residual = rel_res;
             self.hodge_precond = Some(hx);
 

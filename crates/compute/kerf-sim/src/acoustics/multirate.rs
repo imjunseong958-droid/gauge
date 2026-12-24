@@ -279,6 +279,23 @@ impl MultirateDiracPort {
         self.net.total_energy()
     }
 
+    /// Advance by an arbitrary integer `step_flicks` span (recomputing exact audio `n_sub` so
+    /// [`Self::clock`] stays phase-locked to `CoupledMultiphysicsWorld::current_flicks`).
+    pub fn step_macro_for_flicks(
+        &mut self,
+        step_flicks: i64,
+        ext_force: f64,
+        audio_out: &mut [f32],
+    ) -> MultirateEnergyAudit {
+        let sf = step_flicks.max(1);
+        let dt_micro_f = self.clock.dt_micro.flicks().max(1);
+        let n_sub = ((sf as f64) / (dt_micro_f as f64)).round().max(1.0) as usize;
+        self.substeps_per_macro = n_sub;
+        self.clock.n_sub = n_sub;
+        self.clock.dt_macro = kerf_model::Time::from_flicks(sf);
+        self.step_macro(ext_force, audio_out)
+    }
+
     /// Advance one Flicks-exact macro tick (`N_sub` 48 kHz Implicit Midpoint substeps) under
     /// constant external macro force `ext_force`, writing the 48 kHz acoustic output into
     /// `audio_out` and returning an exact [`MultirateEnergyAudit`].

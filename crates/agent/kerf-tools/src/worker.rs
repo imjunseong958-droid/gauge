@@ -2383,6 +2383,7 @@ fn handle_scene(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Resul
         .map_err(|e| McpError::new(McpCode::HandlerFailed, format!("parsing scene answer: {e}")))
 }
 
+#[expect(deprecated, reason = "legacy Post-DAW deprecation shim")]
 fn handle_audio(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<Value, McpError> {
     let base_dir = params
         .remove("baseDir")

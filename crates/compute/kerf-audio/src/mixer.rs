@@ -805,11 +805,98 @@ impl Reader for SynthReader {
     }
 }
 
+/// Streaming, chunk-size-invariant, zero-latency 5-Atom physical sound graph [`Reader`]
+/// backed directly by [`CompiledAtomicGraph`](kerf_sim::acoustics::CompiledAtomicGraph).
+struct AtomicReader {
+    /// Compiled initial state (at sample 0) cloned on backward seek to avoid re-running DEC/modal
+    /// compilation, or `None` if compilation failed (falls back to silence).
+    initial: Option<kerf_sim::acoustics::CompiledAtomicGraph>,
+    compiled: Option<kerf_sim::acoustics::CompiledAtomicGraph>,
+    internal_cursor: i64,
+    buf_start: i64,
+    buf: Vec<f32>,
+}
+
+impl AtomicReader {
+    const BLOCK_FRAMES: usize = 256;
+    const KEEP_BEHIND: i64 = 4096;
+
+    fn new(spec: &AtomicVoicePlan) -> Self {
+        let initial = kerf_sim::acoustics::CompiledAtomicGraph::compile(&spec.graph).ok();
+        let compiled = initial.clone();
+        Self {
+            initial,
+            compiled,
+            internal_cursor: 0,
+            buf_start: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.compiled = self.initial.clone();
+        self.internal_cursor = 0;
+        self.buf_start = 0;
+        self.buf.clear();
+    }
+
+    fn advance_block(&mut self) {
+        let prev_len = self.buf.len();
+        self.buf
+            .resize(prev_len + Self::BLOCK_FRAMES * CHANNELS, 0.0);
+        if let Some(graph) = &mut self.compiled {
+            graph.render_block(Self::BLOCK_FRAMES, &mut self.buf[prev_len..]);
+        }
+        self.internal_cursor += Self::BLOCK_FRAMES as i64;
+    }
+}
+
+impl Reader for AtomicReader {
+    fn read(&mut self, first: i64, out: &mut [f32]) {
+        let req_frames = (out.len() / CHANNELS) as i64;
+        if req_frames == 0 {
+            return;
+        }
+        let target_end = first + req_frames;
+        if target_end <= 0 || self.compiled.is_none() {
+            out.fill(0.0);
+            return;
+        }
+        if first.max(0) < self.buf_start {
+            self.reset();
+        }
+        // Keep streaming memory O(KEEP_BEHIND + block + req) even across large forward seeks.
+        let discard_until = (first - Self::KEEP_BEHIND).max(0);
+        if self.internal_cursor <= discard_until {
+            self.buf.clear();
+            self.buf_start = self.internal_cursor;
+            if let Some(graph) = &mut self.compiled {
+                let mut scratch = [0.0f32; Self::BLOCK_FRAMES * CHANNELS];
+                while self.internal_cursor + Self::BLOCK_FRAMES as i64 <= discard_until {
+                    graph.render_block(Self::BLOCK_FRAMES, &mut scratch);
+                    self.internal_cursor += Self::BLOCK_FRAMES as i64;
+                    self.buf_start = self.internal_cursor;
+                }
+            }
+        }
+        while self.internal_cursor < target_end {
+            self.advance_block();
+        }
+        copy_from(&self.buf, first - self.buf_start, out);
+
+        if discard_until > self.buf_start {
+            let drop_frames = (discard_until - self.buf_start) as usize;
+            let drop_samples = (drop_frames * CHANNELS).min(self.buf.len());
+            self.buf.drain(..drop_samples);
+            self.buf_start += (drop_samples / CHANNELS) as i64;
+        }
+    }
+}
+
 /// Lazily synthesized procedural SFX or physics modal foley [`Reader`].
 enum LazySynthKind {
     Sfx(Arc<SfxVoicePlan>),
     Foley(Arc<FoleyVoicePlan>),
-    Atomic(Arc<AtomicVoicePlan>),
 }
 
 struct LazySynthReader {
@@ -843,10 +930,6 @@ impl LazySynthReader {
                     }
                 }
                 pcm
-            }
-            LazySynthKind::Atomic(spec) => {
-                crate::atomic::render_atomic_graph(&spec.graph, spec.duration_sec)
-                    .unwrap_or_default()
             }
         })
     }
@@ -912,10 +995,7 @@ impl VoiceNode {
                 kind: LazySynthKind::Foley(spec.clone()),
                 pcm: None,
             }),
-            SourcePlan::Atomic(spec) => Box::new(LazySynthReader {
-                kind: LazySynthKind::Atomic(spec.clone()),
-                pcm: None,
-            }),
+            SourcePlan::Atomic(spec) => Box::new(AtomicReader::new(spec)),
         };
         let chain = Chain::new(&voice.effects, voice.start);
         let hi = voice.hi;
@@ -1135,5 +1215,244 @@ impl Reader for Nested {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .read(first, out, !self.reverse);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::atomic::{
+        atomic_snare_spec, neve_bjt_ladder_spec, render_atomic_graph, AtomicAutomationCurve,
+        AtomicAutomationTarget, AtomicEventSpec,
+    };
+
+    struct EmptyLibrary;
+    impl Library for EmptyLibrary {
+        fn open(&self, _path: &str) -> Option<Box<dyn Reader>> {
+            None
+        }
+    }
+
+    fn assert_bit_exact(a: &[f32], b: &[f32], context: &str) {
+        assert_eq!(a.len(), b.len(), "{context}: length mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                y.to_bits(),
+                "{context}: bit mismatch at sample {i}: {x} vs {y}"
+            );
+        }
+    }
+
+    fn rms(pcm: &[f32]) -> f64 {
+        let sum: f64 = pcm.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        (sum / pcm.len().max(1) as f64).sqrt()
+    }
+
+    fn test_snare() -> crate::atomic::AtomicGraphSpec {
+        atomic_snare_spec(185.0, 1.35, 1.0, 0.25, 5.0)
+    }
+
+    fn test_excited_ladder_4x() -> crate::atomic::AtomicGraphSpec {
+        let mut ladder = neve_bjt_ladder_spec(2400.0, 1.8, 2.2, 4);
+        ladder.curves.push(AtomicAutomationCurve {
+            target: AtomicAutomationTarget::FlowSource { port_law_id: 0 },
+            points: vec![(0.0, 1.5), (0.04, -1.2), (0.12, 1.8), (0.25, -0.8)],
+        });
+        ladder.events.push(AtomicEventSpec::SetFlowSource {
+            time_sec: 0.08,
+            port_law_id: 0,
+            value: 2.0,
+        });
+        ladder
+    }
+
+    #[test]
+    fn atomic_reader_matches_offline_bit_for_bit_across_chunk_sizes() {
+        let dur_sec = 0.25;
+        let frames = (dur_sec * f64::from(RATE)).round() as usize;
+        for (label, graph) in [
+            ("atomic_snare", test_snare()),
+            ("neve_bjt_ladder_4x", test_excited_ladder_4x()),
+        ] {
+            let offline = render_atomic_graph(&graph, dur_sec).expect("offline render");
+            assert_eq!(offline.len(), frames * CHANNELS);
+            assert!(rms(&offline) > 1e-4, "{label} must be non-silent");
+
+            let plan = AtomicVoicePlan {
+                graph,
+                external_files: Vec::new(),
+            };
+
+            // Uniform chunk sizes (prime, sub-block, exact block, multi-block).
+            for &chunk in &[1usize, 7, 13, 64, 127, 256, 513, 1024, 4096] {
+                let mut reader = AtomicReader::new(&plan);
+                let mut streamed = vec![0.0f32; frames * CHANNELS];
+                let mut pos = 0usize;
+                while pos < frames {
+                    let take = chunk.min(frames - pos);
+                    reader.read(
+                        pos as i64,
+                        &mut streamed[pos * CHANNELS..(pos + take) * CHANNELS],
+                    );
+                    pos += take;
+                }
+                assert_bit_exact(&streamed, &offline, &format!("{label} chunk={chunk}"));
+            }
+
+            // Irregular mixed chunk sequence.
+            let pattern = [3usize, 257, 19, 1023, 1, 512, 4097, 63];
+            let mut reader = AtomicReader::new(&plan);
+            let mut streamed = vec![0.0f32; frames * CHANNELS];
+            let mut pos = 0usize;
+            let mut step = 0usize;
+            while pos < frames {
+                let take = pattern[step % pattern.len()].min(frames - pos);
+                reader.read(
+                    pos as i64,
+                    &mut streamed[pos * CHANNELS..(pos + take) * CHANNELS],
+                );
+                pos += take;
+                step += 1;
+            }
+            assert_bit_exact(&streamed, &offline, &format!("{label} irregular"));
+        }
+    }
+
+    #[test]
+    fn atomic_reader_handles_backward_seeks_negative_straddle_and_bounded_memory() {
+        let dur_sec = 0.5; // 24_000 frames (> 5 * KEEP_BEHIND)
+        let frames = (dur_sec * f64::from(RATE)).round() as usize;
+        let graph = test_snare();
+        let offline = render_atomic_graph(&graph, dur_sec).expect("offline render");
+        assert!(rms(&offline) > 1e-4, "snare must be non-silent");
+        let plan = AtomicVoicePlan {
+            graph,
+            external_files: Vec::new(),
+        };
+        let mut reader = AtomicReader::new(&plan);
+
+        // 1. Negative straddle across frame 0: [-17, 43) -> 17 frames silence + 43 frames audio.
+        let mut straddle = vec![1.0f32; 60 * CHANNELS];
+        reader.read(-17, &mut straddle);
+        assert!(
+            straddle[..17 * CHANNELS].iter().all(|&s| s == 0.0),
+            "frames before 0 must be silent"
+        );
+        assert_bit_exact(
+            &straddle[17 * CHANNELS..],
+            &offline[..43 * CHANNELS],
+            "negative straddle",
+        );
+
+        // 2. Stream past 12_000 frames so buf_start advances well past 0.
+        let mut scratch = vec![0.0f32; 512 * CHANNELS];
+        let mut pos = 0usize;
+        while pos < 12_000 {
+            let take = 512.min(12_000 - pos);
+            reader.read(pos as i64, &mut scratch[..take * CHANNELS]);
+            pos += take;
+        }
+        assert!(
+            reader.buf_start > 0,
+            "streaming past KEEP_BEHIND must trim old frames"
+        );
+        let max_expected_samples =
+            (AtomicReader::KEEP_BEHIND as usize + AtomicReader::BLOCK_FRAMES + 512) * CHANNELS;
+        assert!(
+            reader.buf.len() <= max_expected_samples,
+            "rolling buffer must stay O(KEEP_BEHIND): len={}",
+            reader.buf.len()
+        );
+
+        // 3. Small backward seek STILL inside KEEP_BEHIND window (no reset required).
+        let small_back = (reader.buf_start + 128) as usize;
+        let mut window_a = vec![0.0f32; 333 * CHANNELS];
+        let prev_buf_start = reader.buf_start;
+        reader.read(small_back as i64, &mut window_a);
+        assert_eq!(
+            reader.buf_start, prev_buf_start,
+            "seek within KEEP_BEHIND must serve directly without reset"
+        );
+        assert_bit_exact(
+            &window_a,
+            &offline[small_back * CHANNELS..(small_back + 333) * CHANNELS],
+            "small backward seek within KEEP_BEHIND",
+        );
+
+        // 4. Large backward seek BEFORE buf_start triggers deterministic reset() and matches bit-for-bit.
+        let mut replay = vec![0.0f32; 2048 * CHANNELS];
+        reader.read(17, &mut replay);
+        assert_eq!(reader.buf_start, 0, "seek before buf_start must reset");
+        assert_bit_exact(
+            &replay,
+            &offline[17 * CHANNELS..(17 + 2048) * CHANNELS],
+            "large backward seek after reset",
+        );
+
+        // 5. Large forward jump keeps rolling buffer O(KEEP_BEHIND) and matches offline bit-for-bit.
+        let jump_start = frames - 600;
+        let mut jumped = vec![0.0f32; 600 * CHANNELS];
+        reader.read(jump_start as i64, &mut jumped);
+        assert_bit_exact(
+            &jumped,
+            &offline[jump_start * CHANNELS..frames * CHANNELS],
+            "large forward jump",
+        );
+        let max_jump_samples =
+            (AtomicReader::KEEP_BEHIND as usize + AtomicReader::BLOCK_FRAMES + 600) * CHANNELS;
+        assert!(
+            reader.buf.len() <= max_jump_samples,
+            "large forward jump must not allocate full clip: len={}",
+            reader.buf.len()
+        );
+    }
+
+    #[test]
+    fn mixer_streams_audio_atomic_clip_bit_identically_to_offline() {
+        let graph = test_snare();
+        let dur_sec = 0.25;
+        let frames = (dur_sec * f64::from(RATE)).round() as usize;
+        let offline = render_atomic_graph(&graph, dur_sec).expect("offline render");
+        let graph_path =
+            std::env::temp_dir().join(format!("kerf_atomic_stream_{}.json", std::process::id()));
+        std::fs::write(&graph_path, serde_json::to_vec(&graph).expect("serialize"))
+            .expect("write graph");
+
+        let doc = format!(
+            concat!(
+                "kerf 1\n",
+                "project name=\"atomic_stream\"\n",
+                "sequence s1 rate=24 size=640x360 audio=48000\n",
+                "  track A1 audio\n",
+                "    clip c_atomic gen=audio.atomic@1 at=0f dur=6f\n",
+                "      set file=\"{}\"\n"
+            ),
+            graph_path.display()
+        );
+        let parsed =
+            kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin()).expect("parse doc");
+        let prog = Program::new(&parsed.project, kerf_model::Catalog::builtin(), Some("s1"))
+            .expect("plan audio.atomic");
+        assert_eq!(prog.external_files(), vec![graph_path.clone()]);
+        let _ = std::fs::remove_file(&graph_path);
+
+        let lib: Arc<dyn Library> = Arc::new(EmptyLibrary);
+        let single = prog.render(lib.clone(), 0, frames);
+        assert_bit_exact(&single, &offline, "Program::render audio.atomic vs offline");
+
+        let mut mixer = Mixer::new(&prog, lib, 0);
+        let mut chunked = vec![0.0f32; frames * CHANNELS];
+        let mut pos = 0usize;
+        while pos < frames {
+            let take = 137.min(frames - pos);
+            mixer.pull(&mut chunked[pos * CHANNELS..(pos + take) * CHANNELS]);
+            pos += take;
+        }
+        assert_bit_exact(
+            &chunked,
+            &offline,
+            "Mixer chunked pull audio.atomic vs offline",
+        );
     }
 }

@@ -96,6 +96,7 @@ except ImportError:  # pragma: no cover
 from . import contract as _contract
 from .glb import Scene3D, gltf_to_world, read_glb, world_to_gltf
 from .project import (
+    FLICKS_PER_SECOND,
     DocumentError,
     KerfError,
     Project,
@@ -111,6 +112,10 @@ from .project import (
     _kerf_ran,
     _KeyedText,
     _light_rigs,
+    _normalize_annotation_interp,
+    _normalize_annotation_origin,
+    _normalize_annotation_value,
+    _normalize_atomic_graph_value,
     _normalize_frame_name,
     _normalize_physics_dict,
     _read_document_lenient,
@@ -2319,6 +2324,7 @@ class World:
         self._physics_ports: list[dict[str, Any]] = []
         self._physics_sensors: list[dict[str, Any]] = []
         self._physics_emitters: list[dict[str, Any]] = []
+        self._physics_annotations: list[dict[str, Any]] = []
         self._mirrored_physics_ids: set[str] = set()
 
         self.camera: WorldCamera = camera if camera is not None else WorldCamera(aspect=self.aspect)
@@ -2345,6 +2351,7 @@ class World:
             and not self._physics_ports
             and not self._physics_sensors
             and not self._physics_emitters
+            and not self._physics_annotations
         ):
             return None
         return {
@@ -2355,6 +2362,7 @@ class World:
             "ports": [dict(p) for p in self._physics_ports],
             "sensors": [dict(s) for s in self._physics_sensors],
             "emitters": [dict(e) for e in self._physics_emitters],
+            "annotations": [dict(a) for a in self._physics_annotations],
         }
 
     @property
@@ -2372,6 +2380,10 @@ class World:
     @property
     def physics_emitters(self) -> list[dict[str, Any]]:
         return list(self._physics_emitters)
+
+    @property
+    def physics_annotations(self) -> list[dict[str, Any]]:
+        return list(self._physics_annotations)
 
     def _replace_or_append_entry(self, entries: list[dict[str, Any]], entry: dict[str, Any]) -> None:
         self._has_physics = True
@@ -2393,6 +2405,7 @@ class World:
             and not self._physics_ports
             and not self._physics_sensors
             and not self._physics_emitters
+            and not self._physics_annotations
         ):
             self._has_physics = False
 
@@ -2409,6 +2422,7 @@ class World:
             self._physics_ports = []
             self._physics_sensors = []
             self._physics_emitters = []
+            self._physics_annotations = []
             return
         norm = _normalize_physics_dict(phys)
         g = norm["gravity"]
@@ -2419,6 +2433,7 @@ class World:
         self._physics_ports = norm["ports"]
         self._physics_sensors = norm["sensors"]
         self._physics_emitters = norm["emitters"]
+        self._physics_annotations = norm["annotations"]
         self._explicit_physics = (
             self.gravity != (0.0, -9.81, 0.0)
             or self.substeps != 4
@@ -2428,6 +2443,7 @@ class World:
                 and not self._physics_ports
                 and not self._physics_sensors
                 and not self._physics_emitters
+                and not self._physics_annotations
             )
         )
         self._has_physics = True
@@ -2849,6 +2865,89 @@ class World:
         )
         return self
 
+    def add_acoustic_body(
+        self,
+        id: str,
+        graph: Any,
+        *,
+        pos: Vec3 | None = None,
+        q_wxyz: Sequence[float] | None = None,
+        pose: SE3 | None = None,
+        material: str = "metal",
+    ) -> World:
+        """Add a 5-Atom Exterior-GENERIC physical acoustic instrument/resonator body (`acoustic_body`).
+
+        Accepts a `kpy.music.AtomicGraph`, a serialized graph `dict`, or a JSON string.
+        """
+        did = str(id).strip()
+        if not did:
+            raise ValueError("acoustic_body requires a non-empty `id`")
+        mat = str(material).strip() or "metal"
+        if isinstance(graph, str):
+            try:
+                parsed = json.loads(graph)
+            except ValueError as exc:
+                raise ValueError(f"acoustic_body `{did}` graph must be valid JSON: {exc}") from exc
+            if type(parsed) is not dict:
+                raise ValueError(f"acoustic_body `{did}` graph JSON must be an object")
+        elif not isinstance(graph, dict) and not hasattr(graph, "to_spec") and not hasattr(graph, "to_graph_spec"):
+            raise TypeError(
+                f"acoustic_body `{did}` expects an AtomicGraph, dict, or JSON string, got {type(graph).__name__}"
+            )
+        eff_pos, eff_q = _resolve_pose_fields(pose, pos, q_wxyz)
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "acoustic_body",
+                "id": did,
+                "pos": list(eff_pos),
+                "q_wxyz": list(eff_q),
+                "material": mat,
+                "graph": _normalize_atomic_graph_value(graph),
+            },
+        )
+        return self
+
+    def add_circuit(
+        self,
+        id: str,
+        graph: Any,
+        *,
+        pos: Vec3 | None = None,
+        q_wxyz: Sequence[float] | None = None,
+        pose: SE3 | None = None,
+    ) -> World:
+        """Add a 5-Atom Exterior-GENERIC nonlinear analog circuit domain (`circuit`).
+
+        Accepts a `kpy.music.AtomicGraph`, a serialized graph `dict`, or a JSON string.
+        """
+        did = str(id).strip()
+        if not did:
+            raise ValueError("circuit requires a non-empty `id`")
+        if isinstance(graph, str):
+            try:
+                parsed = json.loads(graph)
+            except ValueError as exc:
+                raise ValueError(f"circuit `{did}` graph must be valid JSON: {exc}") from exc
+            if type(parsed) is not dict:
+                raise ValueError(f"circuit `{did}` graph JSON must be an object")
+        elif not isinstance(graph, dict) and not hasattr(graph, "to_spec") and not hasattr(graph, "to_graph_spec"):
+            raise TypeError(
+                f"circuit `{did}` expects an AtomicGraph, dict, or JSON string, got {type(graph).__name__}"
+            )
+        eff_pos, eff_q = _resolve_pose_fields(pose, pos, q_wxyz)
+        self._replace_or_append_entry(
+            self._physics_domains,
+            {
+                "kind": "circuit",
+                "id": did,
+                "pos": list(eff_pos),
+                "q_wxyz": list(eff_q),
+                "graph": _normalize_atomic_graph_value(graph),
+            },
+        )
+        return self
+
     def add_port(
         self,
         id: str,
@@ -2940,6 +3039,190 @@ class World:
         if f_val is not None:
             entry["freq"] = float(f_val)
         self._replace_or_append_entry(self._physics_emitters, entry)
+        return self
+
+    def annotate(
+        self,
+        domain: str,
+        port: str,
+        t_flicks: int | None = None,
+        t_sec: float | None = None,
+        duration_flicks: int | None = None,
+        duration_sec: float | None = None,
+        curve: Sequence[Any] | None = None,
+        value: Any = None,
+        interpolation: str | None = None,
+        tags: dict[str, Any] | None = None,
+        id: str | None = None,
+        *,
+        origin: str = "user_control",
+        curve_unit: Literal["auto", "flicks", "sec"] = "auto",
+    ) -> World:
+        """Attach a Flicks-indexed Post-DAW `ControlAnnotation` stream to any physical domain port.
+
+        Unifies robot `joint_torque`, cello `bow_contact`, circuit `v_in`, chip `vdd_pulse`, fluid
+        nozzles, rigid forces/torques, and camera `se3_pose` trajectories under one Layer-1 schema
+        (`FLICKS_PER_SECOND = 705_600_000`).
+        """
+        dom = str(domain).strip()
+        prt = str(port).strip()
+        if not dom or not prt:
+            raise ValueError("annotate requires non-empty `domain` and `port`")
+        if t_flicks is not None and t_sec is not None:
+            raise ValueError("specify either `t_flicks` or `t_sec`, not both")
+        if duration_flicks is not None and duration_sec is not None:
+            raise ValueError("specify either `duration_flicks` or `duration_sec`, not both")
+        if curve is not None and value is not None:
+            raise ValueError("specify either `value` or `curve`, not both")
+        if curve is None and value is None:
+            raise ValueError("annotate requires either `value` or `curve`")
+        if curve_unit not in ("auto", "flicks", "sec"):
+            raise ValueError(f"curve_unit must be 'auto', 'flicks', or 'sec', got {curve_unit!r}")
+
+        def _sec_to_flicks(sec: Any, label: str) -> int:
+            if isinstance(sec, bool):
+                raise TypeError(f"{label} must be numeric, not bool")
+            fv = float(sec)
+            if not math.isfinite(fv):
+                raise ValueError(f"{label} must be finite, got {sec!r}")
+            return round(fv * FLICKS_PER_SECOND)
+
+        def _se3_to_dict(p: SE3) -> dict[str, list[float]]:
+            qx, qy, qz, qw = p.to_quat_xyzw()
+            return {
+                "pos": [float(p.t[0]), float(p.t[1]), float(p.t[2])],
+                "q_wxyz": [float(qw), float(qx), float(qy), float(qz)],
+            }
+
+        def _coerce_curve(seq: Sequence[Any]) -> dict[str, Any]:
+            items = list(seq)
+            if not items:
+                raise ValueError("annotate `curve` must not be empty")
+            for it in items:
+                if not isinstance(it, (list, tuple)) or len(it) != 2:
+                    raise ValueError(f"each curve keyframe must be a `(time, payload)` pair, got {it!r}")
+                if isinstance(it[0], bool):
+                    raise TypeError("curve timestamp must be int or float, not bool")
+            use_sec = (
+                curve_unit == "sec"
+                or (curve_unit == "auto" and any(isinstance(it[0], float) for it in items))
+            )
+            is_se3 = any(
+                isinstance(it[1], SE3)
+                or (isinstance(it[1], dict) and ("pos" in it[1] or "trans" in it[1] or "q_wxyz" in it[1]))
+                for it in items
+            )
+            if is_se3:
+                se3_pts: list[list[Any]] = []
+                for tk, pv in items:
+                    tf = _sec_to_flicks(tk, "curve time") if use_sec else int(tk)
+                    if isinstance(pv, SE3):
+                        se3_pts.append([tf, _se3_to_dict(pv)])
+                    elif isinstance(pv, dict):
+                        se3_pts.append([tf, pv])
+                    else:
+                        raise TypeError(f"se3_spline keyframe expects SE3 or pose dict, got {type(pv).__name__}")
+                return _normalize_annotation_value({"kind": "se3_spline", "data": se3_pts})
+            num_pts: list[list[Any]] = []
+            for tk, vv in items:
+                tf = _sec_to_flicks(tk, "curve time") if use_sec else int(tk)
+                num_pts.append([tf, vv])
+            return _normalize_annotation_value({"kind": "curve", "data": num_pts})
+
+        eff_t: int | None
+        if t_flicks is not None:
+            if isinstance(t_flicks, bool):
+                raise TypeError("t_flicks must be int, not bool")
+            eff_t = int(t_flicks)
+        elif t_sec is not None:
+            eff_t = _sec_to_flicks(t_sec, "t_sec")
+        else:
+            eff_t = None
+
+        eff_dur: int | None
+        if duration_flicks is not None:
+            if isinstance(duration_flicks, bool):
+                raise TypeError("duration_flicks must be int, not bool")
+            eff_dur = int(duration_flicks)
+        elif duration_sec is not None:
+            eff_dur = _sec_to_flicks(duration_sec, "duration_sec")
+        else:
+            eff_dur = None
+        if eff_dur is not None and eff_dur < 0:
+            raise ValueError(f"annotation duration must be >= 0, got {eff_dur}")
+
+        if curve is not None:
+            norm_val = _coerce_curve(curve)
+            if eff_t is None:
+                eff_t = int(norm_val["data"][0][0])
+        elif isinstance(value, SE3):
+            if eff_t is None:
+                eff_t = 0
+            norm_val = _normalize_annotation_value({"kind": "se3_spline", "data": [[eff_t, _se3_to_dict(value)]]})
+        elif (
+            isinstance(value, dict)
+            and set(value.keys()) == {"kind", "data"}
+            and str(value["kind"]).lower() in ("scalar", "vec", "map", "curve", "se3_spline")
+        ):
+            norm_val = _normalize_annotation_value(value)
+            if eff_t is None:
+                eff_t = (
+                    int(norm_val["data"][0][0])
+                    if norm_val["kind"] in ("curve", "se3_spline") and norm_val["data"]
+                    else 0
+                )
+        elif isinstance(value, dict):
+            norm_val = _normalize_annotation_value({"kind": "map", "data": value})
+            if eff_t is None:
+                eff_t = 0
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            norm_val = _normalize_annotation_value({"kind": "scalar", "data": value})
+            if eff_t is None:
+                eff_t = 0
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            seq_val = list(value)
+            if seq_val and all(isinstance(el, (list, tuple)) and len(el) == 2 for el in seq_val):
+                norm_val = _coerce_curve(seq_val)
+                if eff_t is None:
+                    eff_t = int(norm_val["data"][0][0])
+            else:
+                norm_val = _normalize_annotation_value({"kind": "vec", "data": seq_val})
+                if eff_t is None:
+                    eff_t = 0
+        else:
+            raise TypeError(f"unsupported annotation value type: {type(value).__name__}")
+
+        if interpolation is None:
+            eff_interp = "se3_lie_spline" if norm_val["kind"] == "se3_spline" else "linear"
+        else:
+            eff_interp = _normalize_annotation_interp(interpolation)
+        eff_origin = _normalize_annotation_origin(origin)
+
+        if id is None:
+            existing_ids = {str(a.get("id")) for a in self._physics_annotations}
+            idx = len(self._physics_annotations)
+            while f"ann_{idx}" in existing_ids:
+                idx += 1
+            aid = f"ann_{idx}"
+        else:
+            aid = str(id).strip()
+            if not aid:
+                raise ValueError("annotation `id` must be non-empty")
+
+        entry: dict[str, Any] = {
+            "id": aid,
+            "domain": dom,
+            "port": prt,
+            "t_flicks": eff_t,
+            "interpolation": eff_interp,
+            "origin": eff_origin,
+            "value": norm_val,
+        }
+        if eff_dur is not None:
+            entry["duration_flicks"] = eff_dur
+        if tags:
+            entry["tags"] = {str(k): str(v) for k, v in sorted(tags.items())}
+        self._replace_or_append_entry(self._physics_annotations, entry)
         return self
 
     @property
@@ -6100,9 +6383,12 @@ _WORLD_BLOCK_HEADS = (
     "rod",
     "cavity",
     "chip",
+    "acoustic_body",
+    "circuit",
     "port",
     "sensor",
     "emitter",
+    "annotate",
 )
 
 # What an anchor kept of an object, by its stash: the numbers of a material and of physics.

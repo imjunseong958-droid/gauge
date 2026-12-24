@@ -220,6 +220,7 @@ fn build_unified_metric_project() -> (Project, World) {
                 freq_hz: Some(220.0),
             },
         ],
+        annotations: Vec::new(),
     }));
 
     let doc_src = r#"kerf 1
@@ -523,6 +524,7 @@ sequence main rate=24 size=160x90 audio=48000
         ports: Vec::new(),
         sensors: Vec::new(),
         emitters: Vec::new(),
+        annotations: Vec::new(),
     }));
     project.sequences[0].world = Some(world);
     project
@@ -652,6 +654,7 @@ sequence main rate=24 size=160x90 audio=48000
         ports: Vec::new(),
         sensors: Vec::new(),
         emitters: Vec::new(),
+        annotations: Vec::new(),
     }));
     project.sequences[0].world = Some(world);
 

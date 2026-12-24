@@ -55,6 +55,7 @@ def _run_audio_json(payload: dict[str, Any], base_dir: Path | None = None) -> di
 def _absolutize_paths(obj: Any, base_dir: Path) -> Any:
     path_keys = {
         "out",
+        "input_wav",
         "output_wav",
         "output_kerf",
         "wav_path",

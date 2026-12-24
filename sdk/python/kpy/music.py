@@ -23,11 +23,23 @@ Every sound compiles deterministically to Kerf's native 48 kHz stereo Rust Sound
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
 from .sfx import _run_audio_json
+
+
+def _warn_legacy_daw(symbol: str, *, stacklevel: int = 3) -> None:
+    """Emit a deprecation notice advising migration to Post-DAW Layer-P `World` APIs."""
+    warnings.warn(
+        f"`kpy.music.{symbol}` is deprecated in Post-DAW Kerf v2; migrate to "
+        "`World.add_acoustic_body`, `World.add_circuit`, and `World.annotate` "
+        "(with `kpy.music.AtomicGraph` for 5-Atom physical sound graphs).",
+        DeprecationWarning,
+        stacklevel=stacklevel,
+    )
 
 
 @dataclass(frozen=True)
@@ -100,7 +112,7 @@ class GestureCurve:
 
 @dataclass(frozen=True)
 class ScoreNote:
-    """One expressive continuous-gesture musical event (exact Hz pitch, timbre, micro-timing, glide, vibrato)."""
+    """One expressive continuous-gesture musical event (deprecated; prefer `World.annotate`)."""
 
     beat: float
     duration_beats: float
@@ -112,6 +124,9 @@ class ScoreNote:
     vibrato: tuple[float, float, float] = (0.0, 0.0, 0.25)
     sustain_pedal: bool = False
     expression: GestureCurve = field(default_factory=GestureCurve)
+
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("ScoreNote")
 
     @classmethod
     def named(
@@ -158,11 +173,14 @@ class ScoreNote:
 
 @dataclass
 class Score:
-    """Mutable expressive continuous-gesture score builder on Kerf's exact `TempoMap`."""
+    """Mutable expressive continuous-gesture score builder (deprecated; prefer `World.annotate`)."""
 
     tempo_map: TempoMap = field(default_factory=TempoMap)
     notes: list[ScoreNote] = field(default_factory=list)
     macro_brightness: GestureCurve | None = None
+
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("Score")
 
     @classmethod
     def at_bpm(cls, bpm: float) -> "Score":
@@ -327,6 +345,9 @@ class AnalogVoice:
     filt_adsr: tuple[float, float, float, float] = (0.55, 1.4, 0.45, 1.4)
     gain: float = 0.52
 
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("AnalogVoice")
+
     def to_engine_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {
             "engine": "analog",
@@ -363,7 +384,7 @@ class AnalogVoice:
 
 @dataclass(frozen=True)
 class StiffStringVoice:
-    """Unconditionally passive SAV O(M) Euler–Bernoulli stiff string + Hunt–Crossley hammer."""
+    """Unconditionally passive SAV O(M) Euler–Bernoulli stiff string + Hunt–Crossley hammer (deprecated)."""
 
     num_modes: int = 48
     inharmonicity: float = 0.00028
@@ -381,6 +402,9 @@ class StiffStringVoice:
     mechanical_noise: float = 0.18
     pickup_drive: float = 0.0
     body: str = "spruce_soundboard"
+
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("StiffStringVoice")
 
     def to_engine_spec(self) -> dict[str, Any]:
         return {
@@ -408,7 +432,7 @@ class StiffStringVoice:
 
 @dataclass(frozen=True)
 class SynthPatch:
-    """Complete open-source declarative pure-code instrument patch (zero external plugins)."""
+    """Complete open-source declarative pure-code instrument patch (deprecated; prefer `World.add_acoustic_body`)."""
 
     name: str
     engine: AnalogVoice | StiffStringVoice | dict[str, Any]
@@ -416,6 +440,9 @@ class SynthPatch:
     seed: int = 1
     aliveness: AnalogAliveness = field(default_factory=AnalogAliveness)
     bus_fx: BusFx = field(default_factory=BusFx)
+
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("SynthPatch")
 
     def with_overrides(self, **kwargs: Any) -> "SynthPatch":
         return replace(self, **kwargs)
@@ -485,7 +512,7 @@ class SpatialRoom:
 
 @dataclass(frozen=True)
 class AuditionCandidate:
-    """One pure-code timbre variation (or recorded WAV) inside an 8-slot `audition_sheet`."""
+    """One pure-code timbre variation (or recorded WAV) inside an 8-slot `audition_sheet` (deprecated)."""
 
     id: str
     name: str
@@ -493,6 +520,9 @@ class AuditionCandidate:
     patch: SynthPatch | dict[str, Any] | None = None
     seed: int = 1
     wav_path: str | Path | None = None
+
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("AuditionCandidate")
 
     def to_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {"id": self.id, "name": self.name, "seed": int(self.seed)}
@@ -595,6 +625,9 @@ class PlacedScore:
     score: Score | dict[str, Any]
     start_beat: float = 0.0
 
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("PlacedScore")
+
     def to_spec(self) -> dict[str, Any]:
         return {
             "start_beat": float(self.start_beat),
@@ -628,6 +661,9 @@ class DawTrack:
     fx_chain: Sequence[DawFx | dict[str, Any]] = ()
     bus: str | None = None
     sends: Sequence[BusSend | dict[str, Any]] = ()
+
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("DawTrack")
 
     @classmethod
     def synth(
@@ -766,6 +802,9 @@ class DawBus:
     pan: float = 0.0
     fx_chain: Sequence[DawFx | dict[str, Any]] = ()
 
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("DawBus")
+
     def to_spec(self) -> dict[str, Any]:
         return {
             "id": self.id,
@@ -786,6 +825,9 @@ class DawProject:
     master_gain_db: float = 0.0
     duration_beats: float | None = None
     tail_sec: float = 1.5
+
+    def __post_init__(self) -> None:
+        _warn_legacy_daw("DawProject")
 
     def to_spec(self) -> dict[str, Any]:
         spec: dict[str, Any] = {
@@ -812,7 +854,8 @@ class DawProject:
 
 
 def list_recipes(*, seed: int = 1, base_dir: Path | None = None) -> dict[str, Any]:
-    """List all open-source Sound Physics recipes with their full inspectable circuit/resonator parameters."""
+    """List all legacy Sound Physics recipes (deprecated; prefer `World.add_acoustic_body`)."""
+    _warn_legacy_daw("list_recipes", stacklevel=2)
     return _run_audio_json({"op": "list_recipes", "seed": int(seed)}, base_dir=base_dir)
 
 
@@ -827,7 +870,8 @@ def render_synth(
     spatial: SpatialRoom | dict[str, Any] | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Render a pure-code `SynthPatch` (or recipe) + expressive `Score` (+ optional 3D room) to 48 kHz WAV."""
+    """Render a legacy `SynthPatch` + `Score` to 48 kHz WAV (deprecated; prefer `World.add_acoustic_body`)."""
+    _warn_legacy_daw("render_synth", stacklevel=2)
     payload: dict[str, Any] = {
         "op": "render_synth",
         "seed": int(seed),
@@ -854,7 +898,8 @@ def audition_sheet(
     gap_sec: float = 0.15,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Render up to 8 pure-code sound design variations into ONE stereo Audio Contact Sheet WAV."""
+    """Render up to 8 legacy timbre variations into ONE stereo Audio Contact Sheet WAV (deprecated)."""
+    _warn_legacy_daw("audition_sheet", stacklevel=2)
     payload: dict[str, Any] = {
         "op": "audition_sheet",
         "candidates": [
@@ -891,7 +936,8 @@ def render_arrangement(
     stems_out: str | Path | None = None,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Render a multi-track pure-code DAW arrangement with buses, aux sends, and optional stem export."""
+    """Render a legacy multi-track DAW arrangement (deprecated; prefer `World.add_acoustic_body` + `World.annotate`)."""
+    _warn_legacy_daw("render_arrangement", stacklevel=2)
     payload: dict[str, Any] = {
         "op": "render_arrangement",
         "project": project.to_spec() if isinstance(project, DawProject) else dict(project),
@@ -908,7 +954,8 @@ def export_kerf_project(
     *,
     base_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Compile a DAW arrangement into a canonical unified `.kerf` timeline (`audio.synth`, `audio.analog_fx`, `audio.sfx`)."""
+    """Compile a legacy DAW arrangement into a `.kerf` timeline (deprecated; prefer `World.to_kerf`)."""
+    _warn_legacy_daw("export_kerf_project", stacklevel=2)
     payload: dict[str, Any] = {
         "op": "export_kerf_project",
         "project": project.to_spec() if isinstance(project, DawProject) else dict(project),

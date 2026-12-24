@@ -665,6 +665,7 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
             radius: None,
             freq_hz: Some(220.0),
         }],
+        annotations: Vec::new(),
     }));
     project.sequences[0].world = Some(w);
     let text = printed(&project);
@@ -796,6 +797,129 @@ fn physics_advanced_domain_options_round_trip_losslessly() {
     assert!(text.contains(
         "tet_fem jello youngs=4500 poisson=0.35 density=980 damping=0.05 pins=0,1 graph="
     ));
+    let parsed = read(&text);
+    assert_eq!(parsed, project);
+}
+
+#[test]
+fn post_daw_acoustic_body_circuit_annotations_and_audio_atomic_round_trip() {
+    use kerf_model::world::physics::Se3;
+    use kerf_model::world::{
+        AnnotationInterpolation, AnnotationOrigin, AnnotationTable, AnnotationValue,
+        ControlAnnotation, PhysicsDomainSpec, PhysicsSystem,
+    };
+    use std::collections::BTreeMap;
+
+    let mut project = read(
+        r#"kerf 1
+
+project name="PostDaw"
+
+sequence s1 rate=24 size=160x90 audio=48000
+  track a1 audio
+    clip body_synth gen=audio.atomic@1 at=0s dur=1s
+      set graph="{\"num_nodes\":2}"
+"#,
+    );
+    let mut w = kerf_model::World::metric_y_up();
+    let mut map_val = BTreeMap::new();
+    map_val.insert("bow_force".to_owned(), 0.75);
+    map_val.insert("bow_vel".to_owned(), 0.35);
+    let mut tags = BTreeMap::new();
+    tags.insert("voice".to_owned(), "solo".to_owned());
+    w.physics = Some(Box::new(PhysicsSystem {
+        domains: vec![
+            PhysicsDomainSpec::AcousticBody {
+                id: "cello".to_owned(),
+                pose: Se3::from_translation([0.5, 0.8, -0.2]),
+                graph_json: "{\"num_nodes\":2}".to_owned(),
+                material: "wood".to_owned(),
+            },
+            PhysicsDomainSpec::AnalogCircuit {
+                id: "moog".to_owned(),
+                pose: Se3::from_translation([-0.5, 0.4, 0.0]),
+                graph_json: "{\"num_nodes\":3}".to_owned(),
+            },
+        ],
+        annotations: vec![
+            ControlAnnotation {
+                id: "a_scalar".to_owned(),
+                domain: "arm".to_owned(),
+                port: "joint_torque".to_owned(),
+                t_flicks: 0,
+                duration_flicks: Some(352_800_000),
+                value: AnnotationValue::Scalar(2.5),
+                interpolation: AnnotationInterpolation::Impulse,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            },
+            ControlAnnotation {
+                id: "a_vec".to_owned(),
+                domain: "arm".to_owned(),
+                port: "joint_torque".to_owned(),
+                t_flicks: 11_760_000,
+                duration_flicks: None,
+                value: AnnotationValue::Vec(vec![1.0, -0.5]),
+                interpolation: AnnotationInterpolation::StepZoh,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            },
+            ControlAnnotation {
+                id: "a_map".to_owned(),
+                domain: "cello".to_owned(),
+                port: "bow_contact".to_owned(),
+                t_flicks: 0,
+                duration_flicks: Some(705_600_000),
+                value: AnnotationValue::Map(map_val),
+                interpolation: AnnotationInterpolation::Linear,
+                origin: AnnotationOrigin::UserControl,
+                tags,
+            },
+            ControlAnnotation {
+                id: "a_curve".to_owned(),
+                domain: "moog".to_owned(),
+                port: "v_in".to_owned(),
+                t_flicks: 0,
+                duration_flicks: Some(705_600_000),
+                value: AnnotationValue::Curve(vec![(0, vec![0.0]), (705_600_000, vec![5.0])]),
+                interpolation: AnnotationInterpolation::Pchip,
+                origin: AnnotationOrigin::UserControl,
+                tags: BTreeMap::new(),
+            },
+            ControlAnnotation {
+                id: "a_cam".to_owned(),
+                domain: "cam0".to_owned(),
+                port: "se3_pose".to_owned(),
+                t_flicks: 0,
+                duration_flicks: Some(705_600_000),
+                value: AnnotationValue::Se3Spline(vec![
+                    (0, Se3::from_translation([0.0, 1.0, 2.5])),
+                    (705_600_000, Se3::from_translation([0.5, 1.1, 2.0])),
+                ]),
+                interpolation: AnnotationInterpolation::Se3LieSpline,
+                origin: AnnotationOrigin::AutoRecordedEvent,
+                tags: BTreeMap::new(),
+            },
+        ],
+        ..Default::default()
+    }));
+    let table = AnnotationTable {
+        records: w.physics.as_ref().unwrap().annotations.clone(),
+    };
+    let parsed_table: serde_json::Value =
+        serde_json::from_str(&table.to_json()).expect("valid AnnotationTable JSON");
+    assert_eq!(parsed_table.as_array().unwrap().len(), 5);
+    assert_eq!(table.to_jsonl().lines().count(), 5);
+
+    project.sequences[0].world = Some(w);
+    let text = printed(&project);
+    assert!(text.contains("gen=audio.atomic@1"));
+    assert!(text.contains("acoustic_body cello pos=0.5,0.8,-0.2 q=1,0,0,0 material=wood graph="));
+    assert!(text.contains("circuit moog pos=-0.5,0.4,0 q=1,0,0,0 graph="));
+    assert!(text.contains(
+        "annotate a_scalar domain=arm port=joint_torque t=0 dur=352800000 interp=impulse"
+    ));
+    assert!(text.contains("annotate a_cam domain=cam0 port=se3_pose t=0 dur=705600000 interp=se3_lie_spline origin=auto_recorded_event"));
     let parsed = read(&text);
     assert_eq!(parsed, project);
 }

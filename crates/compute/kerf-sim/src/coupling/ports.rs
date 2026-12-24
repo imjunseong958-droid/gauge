@@ -22,6 +22,8 @@ pub enum DiracDomainRef {
     Fracture(usize),
     ChipField(usize),
     AcousticCavity(usize),
+    AcousticBody(usize),
+    AnalogCircuit(usize),
 }
 
 /// Resolved bidirectional Dirac coupling port bridging two named domains in
@@ -47,7 +49,15 @@ impl CoupledMultiphysicsWorld {
         self.acoustic_cavities.iter().position(|d| d.id == id)
     }
 
-    /// Resolve any declared domain ID across all 10 physical domain families.
+    pub fn find_acoustic_body(&self, id: &str) -> Option<usize> {
+        self.acoustic_bodies.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_analog_circuit(&self, id: &str) -> Option<usize> {
+        self.analog_circuits.iter().position(|d| d.id == id)
+    }
+
+    /// Resolve any declared domain ID across all 12 physical domain families.
     pub fn resolve_domain_ref(&self, id: &str) -> Option<DiracDomainRef> {
         self.find_rigid_body(id)
             .map(DiracDomainRef::RigidBody)
@@ -62,6 +72,14 @@ impl CoupledMultiphysicsWorld {
             .or_else(|| {
                 self.find_acoustic_cavity(id)
                     .map(DiracDomainRef::AcousticCavity)
+            })
+            .or_else(|| {
+                self.find_acoustic_body(id)
+                    .map(DiracDomainRef::AcousticBody)
+            })
+            .or_else(|| {
+                self.find_analog_circuit(id)
+                    .map(DiracDomainRef::AnalogCircuit)
             })
     }
 
@@ -316,6 +334,28 @@ impl CoupledMultiphysicsWorld {
                 1,
             );
         }
+        for (i, d) in self.acoustic_bodies.iter().enumerate() {
+            push_sig(
+                DiracDomainRef::AcousticBody(i),
+                d.id.clone(),
+                2.0 * std::f64::consts::PI * 50.0,
+                2.0 * std::f64::consts::PI * 0.45 * acoustic_hz,
+                d.domain.z0_impedance,
+                acoustic_hz,
+                1,
+            );
+        }
+        for (i, d) in self.analog_circuits.iter().enumerate() {
+            push_sig(
+                DiracDomainRef::AnalogCircuit(i),
+                d.id.clone(),
+                2.0 * std::f64::consts::PI * 20.0,
+                2.0 * std::f64::consts::PI * 0.45 * acoustic_hz,
+                d.domain.z0_impedance,
+                acoustic_hz,
+                1,
+            );
+        }
         let mut edges = Vec::with_capacity(self.dirac_ports.len());
         for p in &self.dirac_ports {
             if let (Some(&a), Some(&b)) = (ref_to_idx.get(&p.domain_a), ref_to_idx.get(&p.domain_b))
@@ -489,6 +529,18 @@ impl CoupledMultiphysicsWorld {
                 .map_or(([0.0; 3], [0.0; 3], 1.0), |ac| {
                     (ac.domain.default_mic_pos, [0.0; 3], 1.0)
                 }),
+            DiracDomainRef::AcousticBody(i) => self
+                .acoustic_bodies
+                .get(i)
+                .map_or(([0.0; 3], [0.0; 3], 1.0), |ab| {
+                    (ab.domain.pose.trans, [0.0, ab.domain.last_rms, 0.0], 1.0)
+                }),
+            DiracDomainRef::AnalogCircuit(i) => self
+                .analog_circuits
+                .get(i)
+                .map_or(([0.0; 3], [0.0; 3], 1.0), |ac| {
+                    (ac.domain.pose.trans, [0.0, ac.domain.last_rms, 0.0], 1.0)
+                }),
         }
     }
 
@@ -582,22 +634,101 @@ impl CoupledMultiphysicsWorld {
         accel: &Arc<dyn crate::accel::PhysicsAccelerator>,
         report: &mut CouplingStepReport,
     ) -> Result<(), String> {
-        let target_flicks = self.current_flicks.saturating_add(step_flicks.max(1));
+        use crate::port_hamiltonian::{
+            evaluate_annotation_at_flicks, EvaluatedAnnotation, ExergeticPortBox, PortExcitation,
+        };
+
+        let step_start_flicks = self.current_flicks;
+        let step_f = step_flicks.max(1);
+        let target_flicks = step_start_flicks.saturating_add(step_f);
         let counts = self.scheduler.advance_to_flicks_summary(target_flicks);
         let micro_ticks = counts.micro.min(4) as usize;
         self.current_flicks = target_flicks;
         report.current_flicks = self.current_flicks;
 
+        // 0. Evaluate Flicks-indexed ControlAnnotations for the step interval [step_start, target).
+        let mut evaluated_anns: Vec<(String, String, EvaluatedAnnotation)> = Vec::new();
+        for ann in &self.annotations {
+            if let Some(ev) = evaluate_annotation_at_flicks(ann, step_start_flicks, step_f) {
+                evaluated_anns.push((ann.domain.clone(), ann.port.clone(), ev));
+            }
+        }
+        // Apply RigidBody, Articulation, and Fluid ControlAnnotations immediately.
+        let mut chip_currents: Vec<Option<Vec<f64>>> = vec![None; self.chip_fields.len()];
+        for (dom, port, ev) in &evaluated_anns {
+            if let Some(ri) = self.find_rigid_body(dom) {
+                if let Some(b) = self.rigid_bodies.get_mut(ri)
+                    && b.is_dynamic()
+                {
+                    let vs = ev.to_vec();
+                    match port.as_str() {
+                        "force" | "impulse" => {
+                            let f = [
+                                vs.first().copied().unwrap_or(0.0),
+                                vs.get(1).copied().unwrap_or(0.0),
+                                vs.get(2).copied().unwrap_or(0.0),
+                            ];
+                            b.twist.v = add3(b.twist.v, mul3(f, dt * b.inv_mass));
+                        }
+                        "torque" => {
+                            let tau = [
+                                vs.first().copied().unwrap_or(0.0),
+                                vs.get(1).copied().unwrap_or(0.0),
+                                vs.get(2).copied().unwrap_or(0.0),
+                            ];
+                            let dw = [
+                                tau[0] * b.inv_inertia[0] * dt,
+                                tau[1] * b.inv_inertia[1] * dt,
+                                tau[2] * b.inv_inertia[2] * dt,
+                            ];
+                            b.twist.omega = add3(b.twist.omega, dw);
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(ci) = self.find_chip(dom) {
+                if matches!(port.as_str(), "vdd_pulse" | "vdd" | "current" | "heat") {
+                    let n = self.chip_fields[ci].domain.node_count().max(1);
+                    let amp = ev.as_scalar();
+                    let cur = chip_currents[ci].get_or_insert_with(|| vec![0.0; n]);
+                    let per_node = amp / (n as f64);
+                    for c in cur.iter_mut() {
+                        *c += per_node;
+                    }
+                }
+            } else if let Some(fi) = self.find_fluid(dom)
+                && matches!(port.as_str(), "nozzle" | "smoke" | "density" | "velocity")
+                && let Some(fl) = self.fluids.get_mut(fi)
+            {
+                let vs = ev.to_vec();
+                if let Some(em) = fl.domain.emitters.first_mut() {
+                    if vs.len() >= 3 {
+                        em.velocity = [vs[0] as f32, vs[1] as f32, vs[2] as f32];
+                    } else if let Some(&s) = vs.first() {
+                        em.density_rate = (s as f32).max(0.0);
+                    }
+                } else {
+                    let dv = [
+                        vs.first().copied().unwrap_or(0.0) * dt,
+                        vs.get(1).copied().unwrap_or(0.0) * dt,
+                        vs.get(2).copied().unwrap_or(0.0) * dt,
+                    ];
+                    fl.domain.grid.add_uniform_velocity_delta(dv);
+                }
+            }
+        }
+
         // A. Micro stratum: step all persistent DEC ChipCochainField solvers.
         if !self.chip_fields.is_empty() {
             let sub = micro_ticks.max(1);
             let sub_dt = dt / sub as f64;
-            for ch in &mut self.chip_fields {
+            for (ci, ch) in self.chip_fields.iter_mut().enumerate() {
                 let mut m = ch.domain.last_metrics;
+                let ext_i = chip_currents[ci].as_deref();
                 for _ in 0..sub {
                     m = ch
                         .domain
-                        .step_with_accelerator(sub_dt, None, None, accel.as_ref())
+                        .step_with_accelerator(sub_dt, ext_i, None, accel.as_ref())
                         .map_err(|e| format!("chip field `{}` step failed: {e}", ch.id))?;
                 }
                 report.chip_metrics.push(m);
@@ -622,6 +753,112 @@ impl CoupledMultiphysicsWorld {
                         .unwrap_or(0.0),
                     excited_samples: 0,
                 });
+        }
+
+        // B2. Post-DAW Layer-P 5-Atom AcousticBody & AnalogCircuit ExergeticPortBoxes:
+        //     step each box with its Flicks-indexed ControlAnnotations and radiate into coupled
+        //     AcousticCavities (via explicit VibroAcoustic DiracPort or natural 3D radiation).
+        let mut body_radiations: Vec<(usize, [f64; 3], Vec<f32>)> = Vec::new();
+        for (bi, ab) in self.acoustic_bodies.iter_mut().enumerate() {
+            let exs: Vec<PortExcitation<'_>> = evaluated_anns
+                .iter()
+                .filter(|(d, _, _)| d == &ab.id)
+                .map(|(_, p, ev)| PortExcitation {
+                    port: p.as_str(),
+                    eval: ev.clone(),
+                })
+                .collect();
+            let out = ab.domain.step_ports(step_f, &[], &exs);
+            if !out.stereo_audio.is_empty() {
+                let mono: Vec<f32> = out
+                    .stereo_audio
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|lr| 0.5 * (lr[0] + lr[1]))
+                    .collect();
+                body_radiations.push((bi, ab.domain.pose.trans, mono));
+            }
+        }
+        let mut circuit_radiations: Vec<(usize, [f64; 3], Vec<f32>)> = Vec::new();
+        for (ci, ac) in self.analog_circuits.iter_mut().enumerate() {
+            let exs: Vec<PortExcitation<'_>> = evaluated_anns
+                .iter()
+                .filter(|(d, _, _)| d == &ac.id)
+                .map(|(_, p, ev)| PortExcitation {
+                    port: p.as_str(),
+                    eval: ev.clone(),
+                })
+                .collect();
+            let out = ac.domain.step_ports(step_f, &[], &exs);
+            if !out.stereo_audio.is_empty() {
+                let mono: Vec<f32> = out
+                    .stereo_audio
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|lr| 0.5 * (lr[0] + lr[1]))
+                    .collect();
+                circuit_radiations.push((ci, ac.domain.pose.trans, mono));
+            }
+        }
+        if !self.acoustic_cavities.is_empty() {
+            for (bi, pos, mono) in &body_radiations {
+                let mut routed = false;
+                for p in &self.dirac_ports {
+                    if p.kind != kerf_model::world::DiracCouplingKind::VibroAcoustic {
+                        continue;
+                    }
+                    let cav_idx = match (p.domain_a, p.domain_b) {
+                        (DiracDomainRef::AcousticBody(b), DiracDomainRef::AcousticCavity(c))
+                        | (DiracDomainRef::AcousticCavity(c), DiracDomainRef::AcousticBody(b))
+                            if b == *bi =>
+                        {
+                            Some(c)
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = cav_idx
+                        && let Some(cav) = self.acoustic_cavities.get_mut(c)
+                    {
+                        cav.domain.excite_at(*pos, mono);
+                        if let Some(cm) = report.acoustic_cavity_metrics.get_mut(c) {
+                            cm.excited_samples += mono.len();
+                        }
+                        routed = true;
+                    }
+                }
+                if !routed && let Some(cav) = self.acoustic_cavities.first_mut() {
+                    cav.domain.excite_at(*pos, mono);
+                    if let Some(cm) = report.acoustic_cavity_metrics.first_mut() {
+                        cm.excited_samples += mono.len();
+                    }
+                }
+            }
+            for (ci, pos, mono) in &circuit_radiations {
+                for p in &self.dirac_ports {
+                    if p.kind != kerf_model::world::DiracCouplingKind::VibroAcoustic {
+                        continue;
+                    }
+                    let cav_idx = match (p.domain_a, p.domain_b) {
+                        (DiracDomainRef::AnalogCircuit(a), DiracDomainRef::AcousticCavity(c))
+                        | (DiracDomainRef::AcousticCavity(c), DiracDomainRef::AnalogCircuit(a))
+                            if a == *ci =>
+                        {
+                            Some(c)
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = cav_idx
+                        && let Some(cav) = self.acoustic_cavities.get_mut(c)
+                    {
+                        cav.domain.excite_at(*pos, mono);
+                        if let Some(cm) = report.acoustic_cavity_metrics.get_mut(c) {
+                            cm.excited_samples += mono.len();
+                        }
+                    }
+                }
+            }
         }
 
         // C. Execute ALL resolved Dirac ports with exact bilateral momentum conservation,

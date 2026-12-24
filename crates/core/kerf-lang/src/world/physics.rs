@@ -4,15 +4,22 @@ use super::{name, numbers, places, read_number, read_numbers, Step};
 use crate::text::{number, quote, Fields};
 use kerf_model::world::physics::{GeoGraphSpec, Quat, Se3};
 use kerf_model::world::{
-    ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, FluidAdvectionDecl,
+    AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl, ControlAnnotation,
+    DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, FluidAdvectionDecl,
     FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl, PhysicsDomainSpec as D, PhysicsSystem,
     SensorDecl, SensorKind,
 };
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 fn read_u32(text: &str) -> Result<u32, String> {
     text.parse::<u32>()
         .map_err(|_| format!("`{text}` is not a non-negative integer"))
+}
+
+fn read_i64(text: &str) -> Result<i64, String> {
+    text.parse::<i64>()
+        .map_err(|_| format!("`{text}` is not an integer"))
 }
 
 fn read_dims(text: &str) -> Result<[usize; 3], String> {
@@ -354,6 +361,34 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     numbers(origin)
                 );
             }
+            D::AcousticBody {
+                id,
+                pose,
+                graph_json,
+                material,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{p2}acoustic_body {} {} material={} graph={}",
+                    name(id),
+                    fmt_pose(pose),
+                    name(material),
+                    quote(graph_json)
+                );
+            }
+            D::AnalogCircuit {
+                id,
+                pose,
+                graph_json,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "{p2}circuit {} {} graph={}",
+                    name(id),
+                    fmt_pose(pose),
+                    quote(graph_json)
+                );
+            }
         }
     }
     for p in &phys.ports {
@@ -407,6 +442,30 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
             let _ = write!(out, " freq={}", number(f));
         }
         out.push('\n');
+    }
+    for a in &phys.annotations {
+        let _ = write!(
+            out,
+            "{p2}annotate {} domain={} port={} t={}",
+            name(&a.id),
+            name(&a.domain),
+            name(&a.port),
+            a.t_flicks
+        );
+        if let Some(dur) = a.duration_flicks {
+            let _ = write!(out, " dur={dur}");
+        }
+        if a.interpolation != AnnotationInterpolation::Linear {
+            let _ = write!(out, " interp={}", a.interpolation.id());
+        }
+        if a.origin != AnnotationOrigin::UserControl {
+            let _ = write!(out, " origin={}", a.origin.id());
+        }
+        if !a.tags.is_empty() {
+            let tags_json = serde_json::to_string(&a.tags).unwrap_or_else(|_| "{}".to_owned());
+            let _ = write!(out, " tags={}", quote(&tags_json));
+        }
+        let _ = writeln!(out, " value={}", quote(&a.value.to_json()));
     }
 }
 
@@ -693,6 +752,77 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 origin,
             });
         }
+        "acoustic_body" => {
+            let pose = read_pose(&mut f)?;
+            let material = f.take_text("material")?.unwrap_or("metal").to_owned();
+            let graph_json = f
+                .take_text("graph")?
+                .ok_or_else(|| line.error(1, "acoustic_body requires `graph=` JSON"))?
+                .to_owned();
+            f.finish(2)?;
+            phys.domains.push(D::AcousticBody {
+                id,
+                pose,
+                graph_json,
+                material,
+            });
+        }
+        "circuit" => {
+            let pose = read_pose(&mut f)?;
+            let graph_json = f
+                .take_text("graph")?
+                .ok_or_else(|| line.error(1, "circuit requires `graph=` JSON"))?
+                .to_owned();
+            f.finish(2)?;
+            phys.domains.push(D::AnalogCircuit {
+                id,
+                pose,
+                graph_json,
+            });
+        }
+        "annotate" => {
+            let domain = f
+                .take_text("domain")?
+                .ok_or_else(|| line.error(1, "annotate requires `domain=`"))?
+                .to_owned();
+            let port = f
+                .take_text("port")?
+                .ok_or_else(|| line.error(1, "annotate requires `port=`"))?
+                .to_owned();
+            let t_flicks = f.take_with("t", read_i64)?.unwrap_or(0);
+            let duration_flicks = f.take_with("dur", read_i64)?;
+            let interpolation = match f.take_text("interp")? {
+                Some(s) => AnnotationInterpolation::from_id(s)
+                    .ok_or_else(|| line.error(1, format!("unknown annotation interp `{s}`")))?,
+                None => AnnotationInterpolation::Linear,
+            };
+            let origin = match f.take_text("origin")? {
+                Some(s) => AnnotationOrigin::from_id(s)
+                    .ok_or_else(|| line.error(1, format!("unknown annotation origin `{s}`")))?,
+                None => AnnotationOrigin::UserControl,
+            };
+            let tags: BTreeMap<String, String> = match f.take_text("tags")? {
+                Some(raw) => serde_json::from_str(raw)
+                    .map_err(|e| line.error(1, format!("invalid annotation tags JSON: {e}")))?,
+                None => BTreeMap::new(),
+            };
+            let val_raw = f
+                .take_text("value")?
+                .ok_or_else(|| line.error(1, "annotate requires `value=` JSON"))?;
+            let value = parse_annotation_value_json(val_raw).map_err(|e| line.error(1, e))?;
+            f.finish(2)?;
+            phys.annotations.push(ControlAnnotation {
+                id,
+                domain,
+                port,
+                t_flicks,
+                duration_flicks,
+                value,
+                interpolation,
+                origin,
+                tags,
+            });
+        }
         "port" => {
             let endpoint_a = f
                 .take_text("a")?
@@ -770,4 +900,91 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
         other => return Err(line.error(1, format!("unknown physics entry `{other}`"))),
     }
     Ok(())
+}
+
+fn parse_annotation_value_json(raw: &str) -> Result<AnnotationValue, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("invalid annotation value JSON: {e}"))?;
+    let kind = v
+        .get("kind")
+        .and_then(|k| k.as_str())
+        .ok_or_else(|| "annotation value requires `kind`".to_owned())?;
+    let data = v
+        .get("data")
+        .ok_or_else(|| "annotation value requires `data`".to_owned())?;
+    let as_f64 = |val: &serde_json::Value| -> Result<f64, String> {
+        val.as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| "annotation numeric element must be finite".to_owned())
+    };
+    let as_f64_vec = |val: &serde_json::Value| -> Result<Vec<f64>, String> {
+        val.as_array()
+            .ok_or_else(|| "annotation vector must be JSON array".to_owned())?
+            .iter()
+            .map(as_f64)
+            .collect()
+    };
+    match kind {
+        "scalar" => Ok(AnnotationValue::Scalar(as_f64(data)?)),
+        "vec" => Ok(AnnotationValue::Vec(as_f64_vec(data)?)),
+        "map" => {
+            let obj = data
+                .as_object()
+                .ok_or_else(|| "annotation map data must be JSON object".to_owned())?;
+            let mut out = BTreeMap::new();
+            for (k, val) in obj {
+                out.insert(k.clone(), as_f64(val)?);
+            }
+            Ok(AnnotationValue::Map(out))
+        }
+        "curve" => {
+            let arr = data
+                .as_array()
+                .ok_or_else(|| "annotation curve data must be JSON array".to_owned())?;
+            let mut pts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let pair = item
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| "curve keyframe must be `[t_flicks, [values...]]`".to_owned())?;
+                let t = pair[0]
+                    .as_i64()
+                    .ok_or_else(|| "curve keyframe timestamp must be integer flicks".to_owned())?;
+                let vals = as_f64_vec(&pair[1])?;
+                pts.push((t, vals));
+            }
+            Ok(AnnotationValue::Curve(pts))
+        }
+        "se3_spline" => {
+            let arr = data
+                .as_array()
+                .ok_or_else(|| "annotation se3_spline data must be JSON array".to_owned())?;
+            let mut pts = Vec::with_capacity(arr.len());
+            for item in arr {
+                let pair = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    "se3_spline keyframe must be `[t_flicks, {pos, q_wxyz}]`".to_owned()
+                })?;
+                let t = pair[0]
+                    .as_i64()
+                    .ok_or_else(|| "se3_spline timestamp must be integer flicks".to_owned())?;
+                let pos = pair[1]
+                    .get("pos")
+                    .or_else(|| pair[1].get("trans"))
+                    .ok_or_else(|| "se3_spline pose requires `pos`".to_owned())?;
+                let pos_v = as_f64_vec(pos)?;
+                let trans = <[f64; 3]>::try_from(pos_v.as_slice())
+                    .map_err(|_| "se3_spline `pos` must have 3 floats".to_owned())?;
+                let q = pair[1]
+                    .get("q_wxyz")
+                    .or_else(|| pair[1].get("q"))
+                    .ok_or_else(|| "se3_spline pose requires `q_wxyz`".to_owned())?;
+                let q_v = as_f64_vec(q)?;
+                let q4 = <[f64; 4]>::try_from(q_v.as_slice())
+                    .map_err(|_| "se3_spline `q_wxyz` must have 4 floats".to_owned())?;
+                pts.push((t, Se3::new(Quat::new(q4[0], q4[1], q4[2], q4[3]), trans)));
+            }
+            Ok(AnnotationValue::Se3Spline(pts))
+        }
+        other => Err(format!("unknown annotation value kind `{other}`")),
+    }
 }

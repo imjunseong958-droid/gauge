@@ -40,8 +40,9 @@ use serde_json::Value;
 use crate::geo_graph::eval_geo_graph;
 use crate::sensors_foley::{sync_env_arena_snapshot, SensorSuiteSpec};
 use crate::sim_graph::{
-    CoupledAcousticCavitySpec, CoupledChipSpec, CoupledClothSpec, CoupledFluidSpec,
-    CoupledFractureSpec, CoupledMpmSpec, CoupledRodSpec, CoupledTetFemSpec, LoopConstraintSpec,
+    CoupledAcousticBodySpec, CoupledAcousticCavitySpec, CoupledChipSpec, CoupledCircuitSpec,
+    CoupledClothSpec, CoupledFluidSpec, CoupledFractureSpec, CoupledMpmSpec, CoupledRodSpec,
+    CoupledTetFemSpec, LoopConstraintSpec,
 };
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
@@ -351,6 +352,19 @@ pub struct EnvSpec {
     /// Multi-instance 3D solid-carved DEC acoustic cavities (`CoupledAcousticCavity`).
     #[serde(default)]
     pub acoustic_cavities: Vec<NamedDomain<CoupledAcousticCavitySpec>>,
+    /// Multi-instance 5-Atom Exterior-GENERIC sounding bodies (`PhysicsDomainSpec::AcousticBody`).
+    #[serde(default)]
+    pub acoustic_bodies: Vec<NamedDomain<CoupledAcousticBodySpec>>,
+    /// Multi-instance 5-Atom Exterior-GENERIC nonlinear analog circuits (`PhysicsDomainSpec::AnalogCircuit`).
+    #[serde(default)]
+    pub analog_circuits: Vec<NamedDomain<CoupledCircuitSpec>>,
+    /// Unified Flicks-indexed spatiotemporal [`kerf_model::world::ControlAnnotation`] streams.
+    #[serde(
+        default,
+        serialize_with = "crate::sensors_foley::serialize_annotations",
+        deserialize_with = "crate::sensors_foley::deserialize_annotations"
+    )]
+    pub annotations: Vec<kerf_model::world::ControlAnnotation>,
     /// Declarative Exterior-GENERIC Dirac coupling ports resolved across named domains.
     #[serde(
         default,
@@ -384,13 +398,13 @@ fn default_foley_material() -> String {
     "concrete".to_owned()
 }
 
-fn parse_foley_material(name: &str) -> kerf_audio::foley::ModalMaterial {
+fn parse_foley_material(name: &str) -> kerf_sim::acoustics::ModalMaterial {
     match name.trim().to_ascii_lowercase().as_str() {
-        "metal" => kerf_audio::foley::ModalMaterial::Metal,
-        "wood" => kerf_audio::foley::ModalMaterial::Wood,
-        "glass" => kerf_audio::foley::ModalMaterial::Glass,
-        "ceramic" => kerf_audio::foley::ModalMaterial::Ceramic,
-        _ => kerf_audio::foley::ModalMaterial::Concrete,
+        "metal" => kerf_sim::acoustics::ModalMaterial::Metal,
+        "wood" => kerf_sim::acoustics::ModalMaterial::Wood,
+        "glass" => kerf_sim::acoustics::ModalMaterial::Glass,
+        "ceramic" => kerf_sim::acoustics::ModalMaterial::Ceramic,
+        _ => kerf_sim::acoustics::ModalMaterial::Concrete,
     }
 }
 
@@ -724,10 +738,11 @@ pub struct SimEnv {
     light_dir: [f64; 3],
     light_intensity: f64,
     camera_offsets: Vec<[f64; 3]>,
-    prev_link_poses: Vec<Se3>,
+    pub(crate) prev_link_poses: Vec<Se3>,
     extra_prev_link_poses: Vec<Vec<Se3>>,
     prev_prop_poses: Vec<Se3>,
-    prev_cam_poses: Vec<Se3>,
+    pub(crate) prev_cam_poses: Vec<Se3>,
+    pub(crate) camera_pose_overrides: Vec<Option<Se3>>,
     sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
     last_sensors: Option<crate::sensors_foley::SensorSuiteReading>,
     /// Optional unified two-way multiphysics continuum/fluid/rod/fracture/tet/chip/cavity world.
@@ -882,6 +897,7 @@ impl SimEnv {
             extra_prev_link_poses,
             prev_prop_poses: vec![Se3::IDENTITY; spec.props.len()],
             prev_cam_poses: vec![Se3::IDENTITY; n_cams],
+            camera_pose_overrides: vec![None; n_cams],
             sensor_rig: None,
             last_sensors: None,
             multiphysics: None,
@@ -1150,6 +1166,7 @@ impl SimEnv {
             }
         }
         action_l2 = action_l2.sqrt();
+        crate::sensors_foley::apply_annotation_controls(self, frame_start_flicks, frame_span);
 
         let static_cols = self.build_static_colliders();
         let g = self.spec.gravity;
@@ -1334,11 +1351,23 @@ impl SimEnv {
         Ok(EnvStepResult { obs, metrics, done })
     }
 
-    /// Recorded physics-synchronized [`kerf_audio::foley::FoleyEvent`] stream for this episode.
-    pub fn foley_events(&self) -> &[kerf_audio::foley::FoleyEvent] {
+    /// Recorded physics-synchronized [`kerf_sim::acoustics::FoleyEvent`] stream for this episode.
+    pub fn foley_events(&self) -> &[kerf_sim::acoustics::FoleyEvent] {
         self.sensor_rig
             .as_ref()
             .map_or(&[], crate::sensors_foley::MultimodalSensorRig::foley_events)
+    }
+
+    /// Auto-recorded Layer-P physical events (impacts, fractures, acoustic peaks) in exact Flicks.
+    pub fn recorded_annotations(&self) -> Option<&kerf_model::world::AnnotationTable> {
+        self.sensor_rig
+            .as_ref()
+            .map(crate::sensors_foley::MultimodalSensorRig::recorded_annotations)
+    }
+
+    /// World-space `Se3` poses of all declared `SensorKind::AcousticMic` microphones.
+    pub fn resolved_mic_poses(&self) -> Vec<Se3> {
+        crate::sensors_foley::resolved_mic_poses(self)
     }
 
     /// Serialize accumulated contact foley events as a JSON array ready to bind directly onto
@@ -1348,13 +1377,13 @@ impl SimEnv {
             .map_err(|e| EngineError::msg(format!("serializing env foley events: {e}")))
     }
 
-    /// Synthesize accumulated physics-synchronized 48 kHz stereo modal foley audio for the current
+    /// Synthesize accumulated physics-synchronized 48 kHz stereo 5-Atom foley audio for the current
     /// episode through the scene's shared [`TriangleBvh`] acoustic transfer operator as 16-bit PCM
     /// WAV bytes (returns `None` when `record_foley` is disabled and no sensors are attached).
     pub fn render_foley_wav(&self) -> Option<Vec<u8>> {
         let rig = self.sensor_rig.as_ref()?;
         let duration = self.time_sec.max(0.25) + 0.35;
-        Some(rig.render_spatial_foley_wav(self, 0, duration))
+        Some(rig.render_atomic_foley_wav(self, 0, duration))
     }
 
     /// Extract the 4 live observation extras `(ee_xyz, goal_dist, contacts, min_prop_y)` for
@@ -1507,153 +1536,26 @@ impl SimEnv {
         self.bvh_cache.build_count()
     }
 
-    fn resolved_acoustic_sources_and_listener(
-        &self,
-        camera_idx: usize,
-    ) -> (
-        kerf_geom::acoustics::AcousticListener,
-        Vec<(kerf_audio::SpatialAudioSource, Option<u32>)>,
-    ) {
-        let cam_poses = self.resolved_camera_poses();
-        let listener_pose = cam_poses.get(camera_idx).copied().unwrap_or(Se3::IDENTITY);
-        let prev_cam_pose = self
-            .prev_cam_poses
-            .get(camera_idx)
-            .copied()
-            .unwrap_or(listener_pose);
-        let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
-            self.spec.fps
-        } else {
-            24.0
-        };
-        let listener_vel = mul3(sub3(listener_pose.trans, prev_cam_pose.trans), fps);
-        let listener = kerf_geom::acoustics::AcousticListener::new(listener_pose, listener_vel);
-
-        let mut sources =
-            Vec::with_capacity(self.spec.acoustic_emitters.len() + self.props.len() + 1);
-        // 1. Explicit 3D acoustic emitters (alarms, speakers, off-camera machines behind walls).
-        for em in &self.spec.acoustic_emitters {
-            sources.push((
-                kerf_audio::SpatialAudioSource {
-                    id: em.id.clone(),
-                    position: em.position,
-                    velocity: em.velocity,
-                    gain: em.gain.clamp(0.0, 4.0) as f32,
-                    directivity: em.directivity.clamp(0.0, 1.0) as f32,
-                    freq_hz: em.freq_hz,
-                },
-                None,
-            ));
-        }
-        // 2. Dynamic props only (static zero-inverse-mass walls/obstacles act purely as acoustic
-        //    occluders/reflectors, not sound emitters; skip each prop's own entity_id so its shell
-        //    does not self-occlude).
-        for (i, body) in self.props.iter().enumerate() {
-            if body.inv_mass <= 0.0 {
-                continue;
-            }
-            let speed = len3(body.twist.v);
-            let name = self
-                .spec
-                .props
-                .get(i)
-                .map_or_else(|| format!("prop_{i}"), |p| p.name.clone());
-            let eid = self.prop_ids.get(i).copied().unwrap_or(1000 + i as u32);
-            sources.push((
-                kerf_audio::SpatialAudioSource {
-                    id: name,
-                    position: body.pose.trans,
-                    velocity: body.twist.v,
-                    gain: (0.15 + 0.35 * speed).min(1.0) as f32,
-                    directivity: 0.25,
-                    freq_hz: None,
-                },
-                Some(eid),
-            ));
-        }
-        // 3. Robot end-effector (skipping its own link entity_id).
-        if let Some(ee) = self.articulation.link_poses().last() {
-            let prev = self.prev_link_poses.last().copied().unwrap_or(*ee);
-            let vel = mul3(sub3(ee.trans, prev.trans), fps);
-            let speed = len3(vel);
-            let ee_eid = 2 + self.articulation.link_poses().len().saturating_sub(1) as u32;
-            sources.push((
-                kerf_audio::SpatialAudioSource {
-                    id: format!("{}_ee", self.spec.name),
-                    position: ee.trans,
-                    velocity: vel,
-                    gain: (0.1 + 0.3 * speed).min(1.0) as f32,
-                    directivity: 0.2,
-                    freq_hz: None,
-                },
-                Some(ee_eid),
-            ));
-        }
-        (listener, sources)
-    }
-
-    fn solve_acoustic_frame_transfers(
-        &self,
-        camera_idx: usize,
-    ) -> (
-        kerf_geom::acoustics::AcousticListener,
-        Vec<kerf_audio::SpatialAudioSource>,
-        Vec<kerf_geom::acoustics::AcousticTransfer>,
-    ) {
-        let mesh = self.cached_acoustic_bvh_mesh();
-        let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
-        if !mesh.materials.is_empty() {
-            scene.tri_materials = Some(&mesh.materials);
-        }
-        if !mesh.entity_ids.is_empty() {
-            scene.tri_entity_ids = Some(&mesh.entity_ids);
-        }
-        if !mesh.diffracting_edges.is_empty() {
-            scene.diffracting_edges = Some(&mesh.diffracting_edges);
-        }
-        scene.ground_y = Some(self.spec.ground_y);
-
-        let (listener, raw_sources) = self.resolved_acoustic_sources_and_listener(camera_idx);
-        let mut sources = Vec::with_capacity(raw_sources.len());
-        let mut transfers = Vec::with_capacity(raw_sources.len());
-        for (src, ignore_eid) in raw_sources {
-            let emitter = kerf_geom::acoustics::AcousticEmitter {
-                id: src.id.clone(),
-                position: src.position,
-                velocity: src.velocity,
-                forward: [0.0, 0.0, 1.0],
-                directivity: f64::from(src.directivity),
-                gain: f64::from(src.gain),
-                entity_id: ignore_eid,
-            };
-            transfers.push(kerf_sim::accel::solve_scene_transfer(
-                &scene, &emitter, &listener,
-            ));
-            sources.push(src);
-        }
-        (listener, sources, transfers)
-    }
-
     /// Solve 4D BVH [`kerf_geom::acoustics::AcousticTransfer`] packets (occlusion, low-pass cutoff,
     /// Doppler, deterministic ARC early reflections, Eyring RT60) for every source heard by `camera_idx`.
     pub fn solve_acoustic_transfers(
         &self,
         camera_idx: usize,
     ) -> Vec<kerf_geom::acoustics::AcousticTransfer> {
-        self.solve_acoustic_frame_transfers(camera_idx).2
+        crate::sensors_foley::solve_acoustic_frame_transfers(self, camera_idx).2
     }
 
-    /// Build a 4D [`kerf_audio::AcousticFrameRequest`] coupling camera `camera_idx`'s exact `Se3`
-    /// listener pose and the scene's shared [`TriangleBvh`] + Track 23 ARC acoustic transfers
-    /// to every emitter, dynamic prop, and robot end-effector.
+    /// Build a 4D [`kerf_sim::acoustics::AcousticFrameRequest`] coupling the active `AcousticMic`
+    /// (or camera `camera_idx`) `Se3` listener pose and the scene's shared [`TriangleBvh`] transfers.
     pub fn spatial_audio_request(
         &self,
         camera_idx: usize,
         sample_rate: u32,
         num_samples: usize,
-    ) -> kerf_audio::AcousticFrameRequest {
-        let (listener, sources, transfers) = self.solve_acoustic_frame_transfers(camera_idx);
-        kerf_audio::AcousticFrameRequest {
+    ) -> kerf_sim::acoustics::AcousticFrameRequest {
+        let (listener, sources, transfers) =
+            crate::sensors_foley::solve_acoustic_frame_transfers(self, camera_idx);
+        kerf_sim::acoustics::AcousticFrameRequest {
             time_secs: self.time_sec,
             sample_rate: sample_rate.max(8_000),
             num_samples,
@@ -1665,32 +1567,30 @@ impl SimEnv {
         }
     }
 
-    /// Render a 4D camera-coupled stereo acoustic frame using `oracle` (defaulting to the
-    /// deterministic zero-model [`kerf_audio::SpatialFoleyAudioOracle`]) with full scene
-    /// [`TriangleBvh`] occlusion, early reflections, and Eyring reverb.
+    /// Render a 4D mic/camera-coupled stereo acoustic frame using `oracle` (defaulting to the
+    /// deterministic zero-model [`kerf_sim::acoustics::SpatialFoleyAudioOracle`]) with full scene
+    /// [`TriangleBvh`] occlusion, early reflections, Eyring reverb, 3D cavities, and 5-Atom boxes.
     pub fn render_spatial_audio(
         &self,
         camera_idx: usize,
         sample_rate: u32,
         num_samples: usize,
-        oracle: Option<&dyn kerf_audio::AudioOracle>,
-    ) -> Result<kerf_audio::AcousticFrame> {
+        oracle: Option<&dyn kerf_sim::acoustics::AudioOracle>,
+    ) -> Result<kerf_sim::acoustics::AcousticFrame> {
         let req = self.spatial_audio_request(camera_idx, sample_rate, num_samples);
-        let ctx = kerf_audio::AudioContext::default();
+        let ctx = kerf_sim::acoustics::AudioContext::default();
         let fallback_oracle;
-        let active: &dyn kerf_audio::AudioOracle = match oracle {
+        let active: &dyn kerf_sim::acoustics::AudioOracle = match oracle {
             Some(o) => o,
             None => {
-                fallback_oracle = kerf_audio::SpatialFoleyAudioOracle::new();
+                fallback_oracle = kerf_sim::acoustics::SpatialFoleyAudioOracle::new();
                 &fallback_oracle
             }
         };
         let mut frame = active
             .render_spatial_audio(&req, &ctx)
             .map_err(|e| EngineError::msg(format!("spatial audio renderer failed: {e}")))?;
-        if let Some(mp) = self.multiphysics.as_ref()
-            && !mp.acoustic_cavities.is_empty()
-        {
+        if let Some(mp) = self.multiphysics.as_ref() {
             let mic_pos = req.listener_pose.trans;
             for cav_named in &mp.acoustic_cavities {
                 let stereo = cav_named.domain.sample_latest_at_mic(mic_pos, num_samples);
@@ -1698,6 +1598,12 @@ impl SimEnv {
                     *dst += *src;
                 }
             }
+            crate::sensors_foley::append_atomic_box_audio(
+                mp,
+                req.listener_pose,
+                num_samples,
+                &mut frame.interleaved_f32,
+            );
         }
         Ok(frame)
     }
@@ -1721,13 +1627,17 @@ impl SimEnv {
         mix
     }
 
-    /// Resolve world-space camera poses (applying mount link transform + domain randomization jitter).
+    /// Resolve world-space camera poses (applying `ControlAnnotation` `se3_pose` overrides,
+    /// mount link transform, and domain randomization jitter).
     pub fn resolved_camera_poses(&self) -> Vec<Se3> {
         self.spec
             .cameras
             .iter()
             .enumerate()
             .map(|(i, cam)| {
+                if let Some(ov) = self.camera_pose_overrides.get(i).copied().flatten() {
+                    return ov;
+                }
                 let jitter = self.camera_offsets.get(i).copied().unwrap_or([0.0; 3]);
                 if let Some(link_idx) = cam.mount_link
                     && let Some(link_pose) = self
@@ -2073,7 +1983,8 @@ impl SimEnv {
                 }
             }
 
-            let (_, raw_sources) = self.resolved_acoustic_sources_and_listener(ci);
+            let (_, raw_sources) =
+                crate::sensors_foley::resolved_acoustic_sources_and_listener(self, ci);
             let audio_sources: Vec<AudioSource> = raw_sources
                 .into_iter()
                 .map(|(src, inst_id)| AudioSource {
@@ -2346,7 +2257,7 @@ impl VecSimEnv {
         camera_idx: usize,
         sample_rate: u32,
         num_samples: usize,
-    ) -> Result<Vec<kerf_audio::AcousticFrame>> {
+    ) -> Result<Vec<kerf_sim::acoustics::AcousticFrame>> {
         self.envs
             .par_iter()
             .map(|env| env.render_spatial_audio(camera_idx, sample_rate, num_samples, None))
@@ -2633,6 +2544,9 @@ mod tests {
             tet_fems: Vec::new(),
             chip_fields: Vec::new(),
             acoustic_cavities: Vec::new(),
+            acoustic_bodies: Vec::new(),
+            analog_circuits: Vec::new(),
+            annotations: Vec::new(),
             dirac_ports: Vec::new(),
             clock_strata: Default::default(),
             field_wrangle: None,

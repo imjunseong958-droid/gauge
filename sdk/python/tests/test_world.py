@@ -4315,6 +4315,291 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             self.assertNotIn("world set", diff_script)
             self.assertNotIn("set cam ", diff_script)
 
+    def test_wave4_post_daw_acoustic_body_circuit_and_unified_annotations(self) -> None:
+        """Wave 4C Post-DAW: `World.add_acoustic_body`, `World.add_circuit`, and `World.annotate`
+        unify robot, cello, analog circuit, chip, fluid, and camera trajectories in exact Flicks
+        with byte-identical `.kerf` serialization, `world_json` sync/load, and `to_edit_script == ""`."""
+        import copy
+
+        from kpy import project as kproj
+
+        self.assertEqual(kpy.FLICKS_PER_SECOND, 705_600_000)
+
+        # Build a real 5-Atom AtomicGraph for the acoustic body (no deprecation warning).
+        cello_graph = kpy.music.AtomicGraph(oversample=1, output_gain=0.9)
+        n0 = cello_graph.node()
+        cello_graph.add_capacitor(n0, 0.01)
+        cello_graph.add_conductance(n0, 0.2)
+        cello_graph.tap_node(n0)
+
+        preamp_graph = {"num_nodes": 2, "oversample": 4, "outputs": [{"kind": "node", "node": 1}]}
+
+        with tempfile.TemporaryDirectory(prefix="kerf_w4_postdaw_") as td:
+            root = Path(td) / "stage"
+            p_cam0 = SE3.from_translation(0.0, 1.0, 2.5)
+            p_cam1 = SE3.from_translation(1.0, 1.2, 2.0)
+
+            w = (
+                World(
+                    size=(320, 180),
+                    fps=60.0,
+                    duration_s=1.0,
+                    out_dir=root,
+                    clock_strata=kpy.ClockStrata(60, 240, 48_000, 960_000),
+                )
+                .add_acoustic_body("cello", cello_graph, pos=(0.5, 0.8, -1.2), material="spruce")
+                .add_circuit("preamp", json.dumps(preamp_graph), pose=SE3.from_translation(-0.4, 0.9, -0.8))
+                .add_articulation("robot_arm", pos=(0.0, 0.0, 0.0), initial_q=(0.0, 0.0))
+                .add_chip_field("mcu", axiom_mask=7, dims=(4, 4, 4), voxel_size=1e-4)
+                .add_fluid("smoke", dims=(8, 8, 8), voxel_size=0.1)
+                .add_acoustic_cavity("hall", dims=(6, 6, 6), voxel_size=0.25)
+                .add_port("va0", "cello", "hall", kind="vibro_acoustic", z0=413.0, substeps=200)
+                .add_sensor("mic0", kind="acoustic_mic", pos=(0.0, 1.2, 1.5))
+                # 1. Robot joint torque vector (seconds -> Flicks, pchip, tags)
+                .annotate(
+                    "robot_arm",
+                    "joint_torque",
+                    t_sec=0.25,
+                    duration_sec=0.5,
+                    value=[1.0, -0.5],
+                    interpolation="pchip",
+                    tags={"phase": "reach", "axis": "xy"},
+                    id="a_robot",
+                )
+                # 2. Cello bow_contact map (exact integer Flicks, default linear omitted)
+                .annotate(
+                    "cello",
+                    "bow_contact",
+                    t_flicks=0,
+                    duration_flicks=kpy.FLICKS_PER_SECOND,
+                    value={"bow_vel": 0.35, "bow_force": 0.75},
+                    tags={"phrase": "arco"},
+                    id="a_cello",
+                )
+                # 3. Analog circuit v_in multi-channel curve (integer Flicks)
+                .annotate(
+                    "preamp",
+                    "v_in",
+                    curve=[(0, [0.4, 0.8]), (kpy.FLICKS_PER_SECOND, [0.2, 0.5])],
+                    id="a_circuit",
+                )
+                # 4. Chip vdd_pulse scalar (step_zoh)
+                .annotate(
+                    "mcu",
+                    "vdd_pulse",
+                    t_sec=0.1,
+                    value=3.3,
+                    interpolation="step_zoh",
+                    id="a_chip",
+                )
+                # 5. Fluid nozzle scalar impulse
+                .annotate(
+                    "smoke",
+                    "nozzle",
+                    t_sec=0.05,
+                    value=12.5,
+                    interpolation="impulse",
+                    id="a_fluid",
+                )
+                # 6. Camera SE(3) spline (float seconds -> Flicks, auto-selects se3_lie_spline)
+                .annotate(
+                    "cam",
+                    "se3_pose",
+                    curve=[(0.0, p_cam0), (1.0, p_cam1)],
+                    id="a_cam",
+                )
+                # 7. Auto-recorded physical impact event (origin=auto_recorded_event)
+                .annotate(
+                    "cello",
+                    "impact",
+                    t_flicks=352_800_000,
+                    value=42.0,
+                    origin="auto_recorded_event",
+                    tags={"event": "strike"},
+                    id="a_auto",
+                )
+            )
+
+            self.assertEqual(len(w.physics_annotations), 7)
+            self.assertEqual(w.physics_annotations[0]["t_flicks"], 176_400_000)
+            self.assertEqual(w.physics_annotations[0]["duration_flicks"], 352_800_000)
+            self.assertEqual(w.physics_annotations[5]["interpolation"], "se3_lie_spline")
+            self.assertEqual(w.physics_annotations[5]["value"]["kind"], "se3_spline")
+
+            # Verify exact `.kerf` attribute order & canonical compact JSON matching `kerf-lang/src/world/physics.rs`.
+            phys_lines = kproj._physics_lines(w.physics, 2)
+            phys_text = "\n".join(phys_lines)
+            self.assertIn("    acoustic_body cello pos=0.5,0.8,-1.2 q=1,0,0,0 material=spruce graph=", phys_text)
+            self.assertIn("    circuit preamp pos=-0.4,0.9,-0.8 q=1,0,0,0 graph=", phys_text)
+            self.assertIn(
+                '    annotate a_robot domain=robot_arm port=joint_torque t=176400000 dur=352800000 '
+                'interp=pchip tags="{\\"axis\\":\\"xy\\",\\"phase\\":\\"reach\\"}" '
+                'value="{\\"kind\\":\\"vec\\",\\"data\\":[1,-0.5]}"',
+                phys_text,
+            )
+            self.assertIn(
+                '    annotate a_cello domain=cello port=bow_contact t=0 dur=705600000 '
+                'tags="{\\"phrase\\":\\"arco\\"}" '
+                'value="{\\"kind\\":\\"map\\",\\"data\\":{\\"bow_force\\":0.75,\\"bow_vel\\":0.35}}"',
+                phys_text,
+            )
+            self.assertIn(
+                '    annotate a_circuit domain=preamp port=v_in t=0 '
+                'value="{\\"kind\\":\\"curve\\",\\"data\\":[[0,[0.4,0.8]],[705600000,[0.2,0.5]]]}"',
+                phys_text,
+            )
+            self.assertIn(
+                '    annotate a_chip domain=mcu port=vdd_pulse t=70560000 interp=step_zoh '
+                'value="{\\"kind\\":\\"scalar\\",\\"data\\":3.3}"',
+                phys_text,
+            )
+            self.assertIn(
+                '    annotate a_fluid domain=smoke port=nozzle t=35280000 interp=impulse '
+                'value="{\\"kind\\":\\"scalar\\",\\"data\\":12.5}"',
+                phys_text,
+            )
+            self.assertIn(
+                '    annotate a_cam domain=cam port=se3_pose t=0 interp=se3_lie_spline '
+                'value="{\\"kind\\":\\"se3_spline\\",\\"data\\":[[0,{\\"pos\\":[0,1,2.5],\\"q_wxyz\\":[1,0,0,0]}],'
+                '[705600000,{\\"pos\\":[1,1.2,2],\\"q_wxyz\\":[1,0,0,0]}]]}"',
+                phys_text,
+            )
+            self.assertIn(
+                '    annotate a_auto domain=cello port=impact t=352800000 origin=auto_recorded_event '
+                'tags="{\\"event\\":\\"strike\\"}" value="{\\"kind\\":\\"scalar\\",\\"data\\":42}"',
+                phys_text,
+            )
+
+            # Verify exact `legacy.rs::world_json()` round-trip (with `lines: []`) and `to_edit_script == ""`.
+            rust_world_json = {
+                "frame": "metric_y_up",
+                "clock_strata": {"optical_hz": 60, "macro_hz": 240, "acoustic_hz": 48000, "micro_hz": 960000},
+                "physics": copy.deepcopy(w.physics),
+            }
+            # Simulate Rust `serde_json::from_str` parsing integer values `1` / `0` / `42` as ints in JSON.
+            rust_world_json["physics"]["annotations"][0]["value"] = {"kind": "vec", "data": [1, -0.5]}
+            rust_world_json["physics"]["annotations"][6]["value"] = {"kind": "scalar", "data": 42}
+
+            self.assertEqual(
+                kproj.world_lines({"frame": w.frame, "clock_strata": w.clock_strata.to_dict(), "physics": w.physics}, 1),
+                kproj.world_lines(rust_world_json, 1),
+            )
+
+            # Pure-Python `Project.to_edit_script` idempotency against `rust_world_json`.
+            proj_check = kproj.Project("w4_check", dir=root, rate=60, size=(320, 180))
+            seq_check = proj_check.sequence("main")
+            seq_check.world = {"frame": w.frame, "clock_strata": w.clock_strata.to_dict(), "physics": w.physics}
+            synthetic_view = {
+                "media": [],
+                "retired": [],
+                "lines": [],
+                "sequences": [{"id": "main", "fps": 60.0, "width": 320, "height": 180, "world": rust_world_json, "tracks": []}],
+            }
+            with mock.patch.object(kproj, "_read_document_lenient", return_value=(synthetic_view, None)):
+                self.assertEqual(proj_check.to_edit_script(existing_doc="kerf 1\n"), "")
+
+            # Syncing a fresh World from `rust_world_json` preserves acoustic_body, circuit, and all 7 annotations.
+            synced = World(frame="legacy_y_down", size=(320, 180), fps=60.0, duration_s=1.0, out_dir=Path(td) / "sync")
+            synced._sync_parsed(
+                {"rate": 60.0, "size": (320, 180), "duration_s": 1.0, "clips": {}, "clip_order": [], "world": rust_world_json},
+                base_dir=root,
+                fresh=False,
+                sync_world=True,
+            )
+            self.assertEqual(synced.frame, "metric_y_up")
+            self.assertEqual(
+                [d["kind"] for d in synced.physics_domains],
+                ["acoustic_body", "circuit", "articulation", "chip", "fluid", "cavity"],
+            )
+            self.assertEqual(len(synced.physics_annotations), 7)
+            self.assertEqual([a["id"] for a in synced.physics_annotations], ["a_robot", "a_cello", "a_circuit", "a_chip", "a_fluid", "a_cam", "a_auto"])
+            self.assertEqual(kproj._physics_lines(synced.physics, 2), phys_lines)
+
+            # Verify `_extract_world_extras_from_lines` line-parser fallback parses acoustic_body, circuit, annotate too.
+            lexed_lines = [
+                [[None, "sequence"], [None, "main"]],
+                [[None, "world"], ["frame", "metric_y_up"], ["strata", "60,240,48000,960000"]],
+                [[None, "physics"], ["gravity", "0,-9.81,0"], ["ground", "0"], ["substeps", "4"]],
+                [
+                    [None, "acoustic_body"],
+                    [None, "cello"],
+                    ["pos", "0.5,0.8,-1.2"],
+                    ["q", "1,0,0,0"],
+                    ["material", "spruce"],
+                    ["graph", json.dumps(cello_graph.to_spec(), separators=(",", ":"), sort_keys=True)],
+                ],
+                [
+                    [None, "circuit"],
+                    [None, "preamp"],
+                    ["pos", "-0.4,0.9,-0.8"],
+                    ["q", "1,0,0,0"],
+                    ["graph", json.dumps(preamp_graph, separators=(",", ":"), sort_keys=True)],
+                ],
+                [
+                    [None, "annotate"],
+                    [None, "a_robot"],
+                    ["domain", "robot_arm"],
+                    ["port", "joint_torque"],
+                    ["t", "176400000"],
+                    ["dur", "352800000"],
+                    ["interp", "pchip"],
+                    ["tags", '{"axis":"xy","phase":"reach"}'],
+                    ["value", '{"kind":"vec","data":[1,-0.5]}'],
+                ],
+            ]
+            extras = kproj._extract_world_extras_from_lines({"lines": lexed_lines}, "main")
+            self.assertEqual(extras["frame"], "metric_y_up")
+            self.assertEqual([d["kind"] for d in extras["physics"]["domains"]], ["acoustic_body", "circuit"])
+            self.assertEqual(extras["physics"]["domains"][0]["material"], "spruce")
+            self.assertEqual(len(extras["physics"]["annotations"]), 1)
+            self.assertEqual(extras["physics"]["annotations"][0]["tags"], {"axis": "xy", "phase": "reach"})
+
+    def test_wave4_post_daw_validation_and_upsert(self) -> None:
+        """Validation & upsert semantics for `add_acoustic_body`, `add_circuit`, and `annotate`."""
+        with tempfile.TemporaryDirectory(prefix="kerf_w4_val_") as td:
+            w = World(out_dir=Path(td))
+            # Auto-generated sequential IDs do not collide; explicit ID upserts in place.
+            w.annotate("arm", "joint_torque", t_sec=0.0, value=1.0)
+            w.annotate("arm", "joint_torque", t_sec=0.5, value=2.0)
+            self.assertEqual([a["id"] for a in w.physics_annotations], ["ann_0", "ann_1"])
+            w.annotate("arm", "joint_torque", t_sec=0.25, value=3.0, id="ann_0")
+            self.assertEqual(len(w.physics_annotations), 2)
+            self.assertEqual(w.physics_annotations[0]["value"], {"kind": "scalar", "data": 3.0})
+
+            # Mixed int + float timestamps in curve auto-detect seconds (`(0, 0.0), (0.5, 1.0), (1, 0.0)`).
+            w.annotate("cello", "bow_vel", curve=[(0, 0.0), (0.5, 1.0), (1, 0.0)], id="mixed_t")
+            mixed = next(a for a in w.physics_annotations if a["id"] == "mixed_t")
+            self.assertEqual(
+                mixed["value"]["data"],
+                [[0, [0.0]], [352_800_000, [1.0]], [705_600_000, [0.0]]],
+            )
+
+            # Error cases
+            with self.assertRaises(ValueError):
+                w.add_acoustic_body("", {"num_nodes": 1})
+            with self.assertRaises(ValueError):
+                w.add_acoustic_body("bad_json", "{not json")
+            with self.assertRaises(ValueError):
+                w.add_circuit("bad_json", "[]")
+            with self.assertRaises(ValueError):
+                w.annotate("", "port", value=1.0)
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port", t_flicks=0, t_sec=0.0, value=1.0)
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port", value=1.0, curve=[(0, [1.0])])
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port")
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port", duration_flicks=-1, value=1.0)
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port", curve=[(100, [1.0]), (50, [2.0])])
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port", value=float("nan"))
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port", value=1.0, interpolation="bogus")
+            with self.assertRaises(ValueError):
+                w.annotate("arm", "port", value=1.0, origin="bogus")
+
 
 if __name__ == "__main__":
     unittest.main()

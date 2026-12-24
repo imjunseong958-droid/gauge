@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Picture crops/masks, procedural glTF scene builder, and multi-frame camera projection onto authored meshes"
 
 [dependencies]
-kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-color = { path = "../../core/kerf-color" }
 kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-geom = { path = "../../core/kerf-geom" }
@@ -23,6 +22,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [dev-dependencies]
+kerf-audio = { path = "../../compute/kerf-audio" }
 tempfile.workspace = true
 
 [lints]

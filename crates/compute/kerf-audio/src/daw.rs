@@ -9,8 +9,8 @@
 
 use crate::atlas::{extract_fingerprint, AcousticFingerprint};
 use crate::foley::encode_wav_stereo_48k;
-use crate::sfx::{read_wav_pcm16_stereo_48k, SfxEvent};
-use crate::source::{Decoded, Library, Reader};
+use crate::sfx::SfxEvent;
+use crate::source::{read_wav_pcm16_stereo_48k, Decoded, Library, Reader};
 use crate::synth::{recipes, Score, SynthPatch, TempoMap};
 use crate::{KWeighting, Mixer, Program, CHANNELS, RATE};
 use kerf_model::{

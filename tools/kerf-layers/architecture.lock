@@ -318,7 +318,7 @@ wire kerf-tools -> kerf-track
 wire kerf-track -> kerf-draw dev
 wire kerf-track -> kerf-geom
 wire kerf-track -> kerf-raster
-wire kerf-world -> kerf-audio
+wire kerf-world -> kerf-audio dev
 wire kerf-world -> kerf-color
 wire kerf-world -> kerf-generate-api
 wire kerf-world -> kerf-geom
@@ -1470,7 +1470,7 @@ module crates/engine/kerf-solve/src/world_frames.rs pub
 module crates/engine/kerf-solve/src/world_segment.rs pub
 module crates/engine/kerf-solve/src/world_sheet.rs pub
 module crates/engine/kerf-world/src/backend.rs pub
-module crates/engine/kerf-world/src/env.rs pub lines=2149
+module crates/engine/kerf-world/src/env.rs pub lines=2125
 module crates/engine/kerf-world/src/env/from_world.rs
 module crates/engine/kerf-world/src/env/holdout.rs
 module crates/engine/kerf-world/src/env/kpb2_export.rs
@@ -1513,7 +1513,7 @@ module tools/kerf-layers/src/source.rs pub
 module tools/kerf-layers/src/tree.rs pub
 module tools/kerf-layers/src/wiring.rs pub
 
-excused apps/kerf 2
+excused apps/kerf 3
 excused kerf-audio 1
 excused kerf-bridge 4
 excused kerf-cloud 14
@@ -1539,7 +1539,7 @@ excused kerf-sidecar 9
 excused kerf-sim 4
 excused kerf-solve 9
 excused kerf-text 1
-excused kerf-tools 3
+excused kerf-tools 4
 excused kerf-track 6
 excused kerf-world 5
 

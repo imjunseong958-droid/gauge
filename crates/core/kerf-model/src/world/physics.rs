@@ -5,6 +5,9 @@
 //! Y-up SI meters ($SE(3)$) while preserving 100% compatibility with legacy `kerf 1` documents
 //! (`SpatialFrame::LegacyFrameHeightsYDown`) and pure 2D video-editing projects (`world: None`).
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
 use crate::time::FLICKS_PER_SECOND;
 pub use kerf_geom::graph::GeoGraphSpec;
 pub use kerf_geom::lie::{Quat, Se3};
@@ -152,6 +155,9 @@ pub struct PhysicsSystem {
     pub sensors: Vec<SensorDecl>,
     /// World-space physical emitters (fluid/smoke emitters, acoustic sources).
     pub emitters: Vec<EmitterDecl>,
+    /// Unified Flicks-indexed spatiotemporal [`ControlAnnotation`] boundary port excitations &
+    /// auto-recorded physical events (Post-DAW: replaces MIDI/piano-roll tracks across all domains).
+    pub annotations: Vec<ControlAnnotation>,
 }
 
 impl Default for PhysicsSystem {
@@ -164,6 +170,7 @@ impl Default for PhysicsSystem {
             ports: Vec::new(),
             sensors: Vec::new(),
             emitters: Vec::new(),
+            annotations: Vec::new(),
         }
     }
 }
@@ -297,15 +304,59 @@ impl PhysicsSystem {
                 _ => {}
             }
         }
+        for ann in &self.annotations {
+            if ann.id.trim().is_empty()
+                || ann.domain.trim().is_empty()
+                || ann.port.trim().is_empty()
+            {
+                issues.push((
+                    "world.physics.annotate",
+                    format!(
+                        "annotation `{}` requires non-empty id, domain, and port",
+                        ann.id
+                    ),
+                ));
+            }
+            if let Some(dur) = ann.duration_flicks
+                && dur < 0
+            {
+                issues.push((
+                    "world.physics.annotate",
+                    format!("annotation `{}` requires duration_flicks >= 0", ann.id),
+                ));
+            }
+            match &ann.value {
+                AnnotationValue::Curve(pts) if pts.windows(2).any(|w| w[1].0 < w[0].0) => {
+                    issues.push((
+                        "world.physics.annotate",
+                        format!(
+                            "annotation `{}` curve keyframes must have non-decreasing t_flicks",
+                            ann.id
+                        ),
+                    ));
+                }
+                AnnotationValue::Se3Spline(pts) if pts.windows(2).any(|w| w[1].0 < w[0].0) => {
+                    issues.push((
+                        "world.physics.annotate",
+                        format!(
+                            "annotation `{}` se3_spline keyframes must have non-decreasing t_flicks",
+                            ann.id
+                        ),
+                    ));
+                }
+                _ => {}
+            }
+        }
         issues
     }
 
-    /// Whether no domains, ports, sensors, or emitters are declared.
+    /// Whether no domains, ports, sensors, emitters, or annotations are declared.
     pub fn is_empty(&self) -> bool {
         self.domains.is_empty()
             && self.ports.is_empty()
             && self.sensors.is_empty()
             && self.emitters.is_empty()
+            && self.annotations.is_empty()
     }
 
     /// Collect every floating-point number stored in this system for finiteness validation.
@@ -338,6 +389,9 @@ impl PhysicsSystem {
             if let Some(f) = e.freq_hz {
                 out.push(f);
             }
+        }
+        for a in &self.annotations {
+            a.value.push_numbers(&mut out);
         }
         out
     }
@@ -552,6 +606,21 @@ pub enum PhysicsDomainSpec {
         voxel_size: f64,
         origin: [f64; 3],
     },
+    /// 5-Atom Exterior-GENERIC sounding body (string, drum, plate, reed, vocal tract) living in
+    /// Layer P 3D space and radiating physically into [`Self::AcousticCavity`] / `AcousticMic`.
+    AcousticBody {
+        id: String,
+        pose: Se3,
+        graph_json: String,
+        material: String,
+    },
+    /// 5-Atom Exterior-GENERIC nonlinear analog circuit (Moog ladder, BJT/FET/opto compressor,
+    /// tube amp, tape hysteresis) living in Layer P as an EPHS Box driven by `ControlAnnotation`.
+    AnalogCircuit {
+        id: String,
+        pose: Se3,
+        graph_json: String,
+    },
 }
 
 impl PhysicsDomainSpec {
@@ -566,7 +635,9 @@ impl PhysicsDomainSpec {
             | Self::Articulation { id, .. }
             | Self::CosseratRod { id, .. }
             | Self::AcousticCavity { id, .. }
-            | Self::ChipCochainField { id, .. } => id,
+            | Self::ChipCochainField { id, .. }
+            | Self::AcousticBody { id, .. }
+            | Self::AnalogCircuit { id, .. } => id,
         }
     }
 
@@ -757,6 +828,10 @@ impl PhysicsDomainSpec {
             } => {
                 out.push(*voxel_size);
                 out.extend(origin);
+            }
+            Self::AcousticBody { pose, .. } | Self::AnalogCircuit { pose, .. } => {
+                out.extend(pose.trans);
+                out.extend([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]);
             }
         }
     }
@@ -1181,6 +1256,300 @@ impl EmitterKind {
             _ => None,
         }
     }
+}
+
+/// Temporal interpolation semantics for a Flicks-indexed [`ControlAnnotation`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnnotationInterpolation {
+    /// Impulse-invariant excitation ($\bar{u} = I_k / \Delta t$ across multirate strata).
+    Impulse,
+    /// Zero-order hold (stepped digital clocks, gates, triggers).
+    StepZoh,
+    /// Continuous $C^0$ piecewise-linear trajectory (default).
+    #[default]
+    Linear,
+    /// Monotonicity-preserving $C^1$ Fritsch–Carlson PCHIP spline (forces, voltages, pressures).
+    Pchip,
+    /// Cumulative cubic B-spline on $SE(3)$ (Kim–Kim–Shin 1995) yielding $C^2$ pose + body twist.
+    Se3LieSpline,
+}
+
+impl AnnotationInterpolation {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Impulse => "impulse",
+            Self::StepZoh => "step_zoh",
+            Self::Linear => "linear",
+            Self::Pchip => "pchip",
+            Self::Se3LieSpline => "se3_lie_spline",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "impulse" => Some(Self::Impulse),
+            "step_zoh" | "step" | "zoh" => Some(Self::StepZoh),
+            "linear" => Some(Self::Linear),
+            "pchip" => Some(Self::Pchip),
+            "se3_lie_spline" | "se3" => Some(Self::Se3LieSpline),
+            _ => None,
+        }
+    }
+}
+
+/// Provenance of a [`ControlAnnotation`] record (user/code/adjoint input vs Layer-P auto-recorded event).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnnotationOrigin {
+    /// Authored by code combinators, interactive control, or differentiable adjoint optimizer.
+    #[default]
+    UserControl,
+    /// Automatically emitted back into [`AnnotationTable`] by Layer-P simulation sensors/events
+    /// (impacts, fractures, acoustic energy peaks, optical state transitions).
+    AutoRecordedEvent,
+}
+
+impl AnnotationOrigin {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::UserControl => "user_control",
+            Self::AutoRecordedEvent => "auto_recorded_event",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "user_control" => Some(Self::UserControl),
+            "auto_recorded_event" => Some(Self::AutoRecordedEvent),
+            _ => None,
+        }
+    }
+}
+
+/// Typed boundary excitation or recorded physical observation payload carried by a [`ControlAnnotation`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnnotationValue {
+    Scalar(f64),
+    Vec(Vec<f64>),
+    Map(BTreeMap<String, f64>),
+    /// Flicks-indexed multi-channel trajectory `[(t_flicks, [v0, v1, ...])]`.
+    Curve(Vec<(i64, Vec<f64>)>),
+    /// Flicks-indexed $SE(3)$ pose spline `[(t_flicks, Se3)]`.
+    Se3Spline(Vec<(i64, Se3)>),
+}
+
+impl AnnotationValue {
+    pub(crate) fn push_numbers(&self, out: &mut Vec<f64>) {
+        match self {
+            Self::Scalar(v) => out.push(*v),
+            Self::Vec(vs) => out.extend(vs.iter().copied()),
+            Self::Map(m) => out.extend(m.values().copied()),
+            Self::Curve(pts) => {
+                for (_, vs) in pts {
+                    out.extend(vs.iter().copied());
+                }
+            }
+            Self::Se3Spline(pts) => {
+                for (_, p) in pts {
+                    out.extend(p.trans);
+                    out.extend([p.rot.w, p.rot.x, p.rot.y, p.rot.z]);
+                }
+            }
+        }
+    }
+
+    /// Canonical compact JSON encoding matching `kerf-lang` `world_json` (`{"kind":...,"data":...}`).
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        match self {
+            Self::Scalar(v) => {
+                let _ = write!(out, "{{\"kind\":\"scalar\",\"data\":{}}}", json_f64(*v));
+            }
+            Self::Vec(vs) => {
+                out.push_str("{\"kind\":\"vec\",\"data\":[");
+                write_f64_list(&mut out, vs);
+                out.push_str("]}");
+            }
+            Self::Map(m) => {
+                out.push_str("{\"kind\":\"map\",\"data\":{");
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(&mut out, k);
+                    let _ = write!(out, ":{}", json_f64(*v));
+                }
+                out.push_str("}}");
+            }
+            Self::Curve(pts) => {
+                out.push_str("{\"kind\":\"curve\",\"data\":[");
+                for (i, (t, vs)) in pts.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "[{t},[");
+                    write_f64_list(&mut out, vs);
+                    out.push_str("]]");
+                }
+                out.push_str("]}");
+            }
+            Self::Se3Spline(pts) => {
+                out.push_str("{\"kind\":\"se3_spline\",\"data\":[");
+                for (i, (t, p)) in pts.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "[{t},{{\"pos\":[");
+                    write_f64_list(&mut out, &p.trans);
+                    out.push_str("],\"q_wxyz\":[");
+                    write_f64_list(&mut out, &[p.rot.w, p.rot.x, p.rot.y, p.rot.z]);
+                    out.push_str("]}]");
+                }
+                out.push_str("]}");
+            }
+        }
+        out
+    }
+}
+
+/// Unified Flicks-indexed spatiotemporal control excitation or auto-recorded physical event.
+///
+/// Post-DAW architecture: robot joint torques, cello bow forces, analog circuit CV/audio voltages,
+/// chip VDD pulses, fluid nozzles, camera $SE(3)$ trajectories, and auto-recorded impacts/fractures
+/// all share this single typed boundary-port record (`FLICKS_PER_SECOND = 705_600_000`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControlAnnotation {
+    pub id: String,
+    pub domain: String,
+    pub port: String,
+    pub t_flicks: i64,
+    pub duration_flicks: Option<i64>,
+    pub value: AnnotationValue,
+    pub interpolation: AnnotationInterpolation,
+    pub origin: AnnotationOrigin,
+    pub tags: BTreeMap<String, String>,
+}
+
+impl ControlAnnotation {
+    /// Canonical compact JSON object matching `kerf-lang` `world_json` (`physics.annotations[*]`).
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{");
+        out.push_str("\"id\":");
+        write_json_str(&mut out, &self.id);
+        out.push_str(",\"domain\":");
+        write_json_str(&mut out, &self.domain);
+        out.push_str(",\"port\":");
+        write_json_str(&mut out, &self.port);
+        let _ = write!(out, ",\"t_flicks\":{}", self.t_flicks);
+        if let Some(dur) = self.duration_flicks {
+            let _ = write!(out, ",\"duration_flicks\":{dur}");
+        }
+        out.push_str(",\"interpolation\":");
+        write_json_str(&mut out, self.interpolation.id());
+        out.push_str(",\"origin\":");
+        write_json_str(&mut out, self.origin.id());
+        out.push_str(",\"value\":");
+        out.push_str(&self.value.to_json());
+        if !self.tags.is_empty() {
+            out.push_str(",\"tags\":{");
+            for (i, (k, v)) in self.tags.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_str(&mut out, k);
+                out.push(':');
+                write_json_str(&mut out, v);
+            }
+            out.push('}');
+        }
+        out.push('}');
+        out
+    }
+}
+
+/// Ordered Flicks-indexed table of [`ControlAnnotation`] records (for dataset export, agent
+/// inspection, and Layer-P -> Layer-E read-only auto-annotation back-recording).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnnotationTable {
+    pub records: Vec<ControlAnnotation>,
+}
+
+impl AnnotationTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, record: ControlAnnotation) {
+        self.records.push(record);
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("[");
+        for (i, rec) in self.records.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&rec.to_json());
+        }
+        out.push(']');
+        out
+    }
+
+    pub fn to_jsonl(&self) -> String {
+        let mut out = String::new();
+        for rec in &self.records {
+            out.push_str(&rec.to_json());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn json_f64(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_owned();
+    }
+    if v == 0.0 {
+        return "0".to_owned();
+    }
+    let s = format!("{v}");
+    s
+}
+
+fn write_f64_list(out: &mut String, vs: &[f64]) {
+    for (i, &v) in vs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_f64(v));
+    }
+}
+
+fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn parse_f64_csv(text: &str) -> Result<Vec<f64>, String> {

@@ -2,11 +2,11 @@
 
 use kerf_sim::acoustics::AtomicGraphSpec;
 
-/// Planned 5-Atom declarative physical sound graph (`audio.atomic`).
+/// Planned 5-Atom declarative physical sound graph (`audio.atomic`), streamed by `AtomicReader`.
 #[derive(Clone, Debug)]
 pub(crate) struct AtomicVoicePlan {
     pub graph: AtomicGraphSpec,
-    pub duration_sec: f64,
+    pub external_files: Vec<std::path::PathBuf>,
 }
 
 /// Parse an `audio.atomic` generator clip's `graph` JSON or `file` sidecar into an [`AtomicGraphSpec`].

@@ -1,5 +1,10 @@
 //! Integration & mathematical invariant verification tests for `kerf_audio::atomic`.
 
+#![expect(
+    deprecated,
+    reason = "exercises legacy studio RenderAtomic compatibility"
+)]
+
 use std::f64::consts::{PI, TAU};
 
 use kerf_audio::atomic::{

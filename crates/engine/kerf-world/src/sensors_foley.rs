@@ -158,6 +158,7 @@ pub struct SensorSuiteReading {
 pub struct MultimodalSensorRig {
     pub spec: SensorSuiteSpec,
     imu_states: Vec<ImuState>,
+    pub(crate) sensor_pose_overrides: BTreeMap<String, Se3>,
     seed: u64,
     step_counter: u64,
     foley_events: Vec<FoleyEvent>,
@@ -181,6 +182,7 @@ impl MultimodalSensorRig {
         Self {
             spec,
             imu_states,
+            sensor_pose_overrides: BTreeMap::new(),
             seed,
             step_counter: 0,
             foley_events: Vec::new(),
@@ -197,6 +199,35 @@ impl MultimodalSensorRig {
     /// Auto-recorded Layer-P physical events (impacts, fractures, acoustic peaks) in exact Flicks.
     pub fn recorded_annotations(&self) -> &AnnotationTable {
         &self.annotations
+    }
+
+    fn push_spatial_event(
+        annotations: &mut AnnotationTable,
+        id: String,
+        domain: String,
+        (port, kind): (&str, &str),
+        impulse: f64,
+        pos: [f64; 3],
+        t_flicks: i64,
+    ) {
+        let val = BTreeMap::from([
+            ("impulse".to_owned(), impulse),
+            ("x".to_owned(), pos[0]),
+            ("y".to_owned(), pos[1]),
+            ("z".to_owned(), pos[2]),
+        ]);
+        let tags = BTreeMap::from([("kind".to_owned(), kind.to_owned())]);
+        annotations.push(ControlAnnotation {
+            id,
+            domain,
+            port: port.to_owned(),
+            t_flicks,
+            duration_flicks: None,
+            value: AnnotationValue::Map(val),
+            interpolation: AnnotationInterpolation::Impulse,
+            origin: AnnotationOrigin::AutoRecordedEvent,
+            tags,
+        });
     }
 
     /// Sample all Force/Torque, Tactile, IMU, and BVH LiDAR sensors from `env`, and record any
@@ -244,7 +275,16 @@ impl MultimodalSensorRig {
                 let art = env
                     .articulation_at(imu.spec.articulation_index)
                     .unwrap_or(&env.articulation);
-                imu.sample(art, dt)
+                let saved = self
+                    .sensor_pose_overrides
+                    .get(&imu.spec.name)
+                    .copied()
+                    .map(|ov| std::mem::replace(&mut imu.spec.local_pose, ov));
+                let reading = imu.sample(art, dt);
+                if let Some(orig) = saved {
+                    imu.spec.local_pose = orig;
+                }
+                reading
             })
             .collect();
 
@@ -257,13 +297,18 @@ impl MultimodalSensorRig {
                 .iter()
                 .enumerate()
                 .map(|(i, l)| {
-                    let world_pose = match l.mount_link.and_then(|li| {
-                        env.articulation_at(l.articulation_index)
-                            .and_then(|art| art.link_poses().get(li).copied())
-                    }) {
-                        Some(lp) => lp.compose(&l.pose),
-                        None => l.pose,
-                    };
+                    let world_pose = self
+                        .sensor_pose_overrides
+                        .get(&l.name)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            l.mount_link
+                                .and_then(|li| {
+                                    env.articulation_at(l.articulation_index)
+                                        .and_then(|art| art.link_poses().get(li).copied())
+                                })
+                                .map_or(l.pose, |lp| lp.compose(&l.pose))
+                        });
                     scan_lidar(
                         l,
                         world_pose,
@@ -276,20 +321,42 @@ impl MultimodalSensorRig {
                 .collect()
         };
 
-        // Record contact patches across ALL articulations as synchronized foley audio events.
-        self.foley_events.extend(contact_patches_to_foley(
-            env.time_sec,
-            dt,
+        // Record contact patches across ALL articulations as synchronized foley & auto-annotations.
+        let art_list: Vec<(&str, &[ArticulationContactPatch])> = std::iter::once((
+            env.primary_articulation_id.as_str(),
             env.articulation.contacts(),
-            contact_material,
-        ));
-        for extra in &env.extra_articulations {
+        ))
+        .chain(
+            env.extra_articulations
+                .iter()
+                .map(|e| (e.id.as_str(), e.domain.contacts())),
+        )
+        .collect();
+        for (dom_id, patches) in art_list {
             self.foley_events.extend(contact_patches_to_foley(
                 env.time_sec,
                 dt,
-                extra.domain.contacts(),
+                patches,
                 contact_material,
             ));
+            for (ci, p) in patches.iter().enumerate() {
+                let imp = (p.normal_force[0].powi(2)
+                    + p.normal_force[1].powi(2)
+                    + p.normal_force[2].powi(2))
+                .sqrt()
+                    * dt;
+                if imp > 0.05 && imp.is_finite() {
+                    Self::push_spatial_event(
+                        &mut self.annotations,
+                        format!("auto_art_contact_{}_{}_{}", dom_id, self.step_counter, ci),
+                        dom_id.to_owned(),
+                        ("contact", "articulation_contact"),
+                        imp,
+                        p.world_point,
+                        env.current_flicks,
+                    );
+                }
+            }
         }
 
         // Record dynamic rigid-prop impact impulses (e.g. ground or prop-prop bounces).
@@ -301,19 +368,13 @@ impl MultimodalSensorRig {
                 if body.inv_mass <= 0.0 {
                     continue;
                 }
-                let free_v = [
-                    prev_v[0] + g[0] * dt,
-                    prev_v[1] + g[1] * dt,
-                    prev_v[2] + g[2] * dt,
-                ];
                 let dv = [
-                    body.twist.v[0] - free_v[0],
-                    body.twist.v[1] - free_v[1],
-                    body.twist.v[2] - free_v[2],
+                    body.twist.v[0] - (prev_v[0] + g[0] * dt),
+                    body.twist.v[1] - (prev_v[1] + g[1] * dt),
+                    body.twist.v[2] - (prev_v[2] + g[2] * dt),
                 ];
                 let dv_mag = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
-                let mass = 1.0 / body.inv_mass;
-                let impulse = mass * dv_mag;
+                let impulse = (1.0 / body.inv_mass) * dv_mag;
                 if impulse > 0.15 && dv_mag > 0.25 && impulse.is_finite() {
                     let prop_spec = env.spec.props.get(i);
                     let mat = prop_spec
@@ -338,24 +399,15 @@ impl MultimodalSensorRig {
                     let dom_name = prop_spec
                         .map(|p| p.name.clone())
                         .unwrap_or_else(|| format!("prop_{i}"));
-                    let mut val = BTreeMap::new();
-                    val.insert("impulse".to_owned(), clamped_imp);
-                    val.insert("x".to_owned(), body.pose.trans[0]);
-                    val.insert("y".to_owned(), body.pose.trans[1]);
-                    val.insert("z".to_owned(), body.pose.trans[2]);
-                    let mut tags = BTreeMap::new();
-                    tags.insert("kind".to_owned(), "impact".to_owned());
-                    self.annotations.push(ControlAnnotation {
-                        id: format!("auto_impact_{}_{}", self.step_counter, i),
-                        domain: dom_name,
-                        port: "impact".to_owned(),
-                        t_flicks: env.current_flicks,
-                        duration_flicks: None,
-                        value: AnnotationValue::Map(val),
-                        interpolation: AnnotationInterpolation::Impulse,
-                        origin: AnnotationOrigin::AutoRecordedEvent,
-                        tags,
-                    });
+                    Self::push_spatial_event(
+                        &mut self.annotations,
+                        format!("auto_impact_{}_{}", self.step_counter, i),
+                        dom_name,
+                        ("impact", "impact"),
+                        clamped_imp,
+                        body.pose.trans,
+                        env.current_flicks,
+                    );
                 }
             }
         }
@@ -365,37 +417,37 @@ impl MultimodalSensorRig {
         if let Some(mp) = env.multiphysics.as_ref() {
             self.foley_events
                 .extend(multiphysics_to_foley(env.time_sec, dt, mp));
-            for ab in &mp.acoustic_bodies {
-                if ab.domain.last_rms > 1e-3 && ab.domain.last_rms.is_finite() {
-                    let mut tags = BTreeMap::new();
-                    tags.insert("kind".to_owned(), "acoustic_energy_peak".to_owned());
+            let peaks = mp
+                .acoustic_bodies
+                .iter()
+                .map(|ab| {
+                    (
+                        ab.id.as_str(),
+                        ab.domain.last_rms,
+                        "acoustic_peak",
+                        "acoustic_energy_peak",
+                    )
+                })
+                .chain(mp.analog_circuits.iter().map(|ac| {
+                    (
+                        ac.id.as_str(),
+                        ac.domain.last_rms,
+                        "circuit_peak",
+                        "circuit_energy_peak",
+                    )
+                }));
+            for (id, rms, port, kind) in peaks {
+                if rms > 1e-3 && rms.is_finite() {
                     self.annotations.push(ControlAnnotation {
-                        id: format!("auto_peak_{}_{}", ab.id, self.step_counter),
-                        domain: ab.id.clone(),
-                        port: "acoustic_peak".to_owned(),
+                        id: format!("auto_peak_{}_{}", id, self.step_counter),
+                        domain: id.to_owned(),
+                        port: port.to_owned(),
                         t_flicks: env.current_flicks,
                         duration_flicks: None,
-                        value: AnnotationValue::Scalar(ab.domain.last_rms),
+                        value: AnnotationValue::Scalar(rms),
                         interpolation: AnnotationInterpolation::StepZoh,
                         origin: AnnotationOrigin::AutoRecordedEvent,
-                        tags,
-                    });
-                }
-            }
-            for ac in &mp.analog_circuits {
-                if ac.domain.last_rms > 1e-3 && ac.domain.last_rms.is_finite() {
-                    let mut tags = BTreeMap::new();
-                    tags.insert("kind".to_owned(), "circuit_energy_peak".to_owned());
-                    self.annotations.push(ControlAnnotation {
-                        id: format!("auto_peak_{}_{}", ac.id, self.step_counter),
-                        domain: ac.id.clone(),
-                        port: "circuit_peak".to_owned(),
-                        t_flicks: env.current_flicks,
-                        duration_flicks: None,
-                        value: AnnotationValue::Scalar(ac.domain.last_rms),
-                        interpolation: AnnotationInterpolation::StepZoh,
-                        origin: AnnotationOrigin::AutoRecordedEvent,
-                        tags,
+                        tags: BTreeMap::from([("kind".to_owned(), kind.to_owned())]),
                     });
                 }
             }
@@ -1202,15 +1254,19 @@ pub fn resolved_mic_poses(env: &SimEnv) -> Vec<Se3> {
         .acoustic_mics
         .iter()
         .map(|m| {
-            if let Some(link_idx) = m.mount_link
-                && let Some(link_pose) = env
-                    .articulation_at(m.articulation_index)
-                    .and_then(|art| art.link_poses().get(link_idx))
+            if let Some(ov) = env
+                .sensor_rig
+                .as_ref()
+                .and_then(|r| r.sensor_pose_overrides.get(&m.name).copied())
             {
-                link_pose.compose(&m.pose)
-            } else {
-                m.pose
+                return ov;
             }
+            m.mount_link
+                .and_then(|li| {
+                    env.articulation_at(m.articulation_index)
+                        .and_then(|art| art.link_poses().get(li).copied())
+                })
+                .map_or(m.pose, |lp| lp.compose(&m.pose))
         })
         .collect()
 }
@@ -1230,77 +1286,6 @@ pub fn primary_listener_pose(env: &SimEnv, camera_idx: usize) -> Se3 {
         .get(camera_idx)
         .copied()
         .unwrap_or(Se3::IDENTITY)
-}
-
-/// Apply Flicks-indexed [`ControlAnnotation`] streams targeting `Articulation` actuators
-/// (`joint_torque`, `joint_target`, `action`) and `Camera` sensors (`se3_pose`).
-pub(crate) fn apply_annotation_controls(
-    env: &mut SimEnv,
-    frame_start_flicks: i64,
-    frame_span: i64,
-) {
-    use kerf_sim::port_hamiltonian::{evaluate_annotation_at_flicks, EvaluatedAnnotation};
-
-    env.camera_pose_overrides
-        .resize(env.spec.cameras.len(), None);
-    env.camera_pose_overrides.fill(None);
-    if env.spec.annotations.is_empty() {
-        return;
-    }
-    for ann in &env.spec.annotations {
-        let Some(ev) = evaluate_annotation_at_flicks(ann, frame_start_flicks, frame_span) else {
-            continue;
-        };
-        if ann.domain == env.primary_articulation_id {
-            apply_articulation_annotation(&mut env.articulation, &ann.port, &ev);
-        } else if let Some(extra) = env
-            .extra_articulations
-            .iter_mut()
-            .find(|a| a.id == ann.domain)
-        {
-            apply_articulation_annotation(&mut extra.domain, &ann.port, &ev);
-        } else if let Some(ci) = env.spec.cameras.iter().position(|c| c.name == ann.domain)
-            && matches!(ann.port.as_str(), "se3_pose" | "pose")
-            && let EvaluatedAnnotation::Se3 { pose, .. } = ev
-        {
-            env.camera_pose_overrides[ci] = Some(pose);
-        }
-    }
-}
-
-fn apply_articulation_annotation(
-    art: &mut kerf_sim::articulation::ArticulationState,
-    port: &str,
-    ev: &kerf_sim::port_hamiltonian::EvaluatedAnnotation,
-) {
-    let vs = ev.to_vec();
-    match port {
-        "joint_torque" | "torque" => {
-            for (i, act) in art.actuators.iter_mut().enumerate() {
-                if let Some(&tau) = vs.get(i).or_else(|| vs.first()) {
-                    act.kp = 0.0;
-                    act.kd = 0.0;
-                    act.feedforward_tau += tau;
-                    if act.max_effort <= 0.0 {
-                        act.max_effort = 150.0;
-                    }
-                }
-            }
-        }
-        "joint_target" | "q_target" | "action" => {
-            for (i, act) in art.actuators.iter_mut().enumerate() {
-                if let Some(&q) = vs.get(i).or_else(|| vs.first()) {
-                    act.target_q = q;
-                    if act.kp <= 0.0 {
-                        act.kp = 120.0;
-                        act.kd = 18.0;
-                        act.max_effort = 150.0;
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Mix active Layer-P 5-Atom `AcousticBody` & `AnalogCircuit` stereo radiation into `out_interleaved`

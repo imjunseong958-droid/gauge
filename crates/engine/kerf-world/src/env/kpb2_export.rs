@@ -1169,7 +1169,7 @@ pub fn bake_sim_env_to_usd(
     let art_count = usize::from(has_primary_art) + env.extra_articulations.len();
     let mut art_trajs: Vec<Vec<(f64, Vec<f64>)>> = vec![Vec::with_capacity(frames + 1); art_count];
 
-    let (_n_fractures, n_cloths, n_tets, n_rods) = env
+    let (_n_fractures, n_cloths, n_tets, n_rods, n_fluids, n_mpms) = env
         .multiphysics
         .as_ref()
         .map(|mp| {
@@ -1178,9 +1178,11 @@ pub fn bake_sim_env_to_usd(
                 mp.cloths.len(),
                 mp.tet_bodies.len(),
                 mp.rods.len(),
+                mp.fluids.len(),
+                mp.mpms.len(),
             )
         })
-        .unwrap_or((0, 0, 0, 0));
+        .unwrap_or((0, 0, 0, 0, 0, 0));
 
     let mut fracture_tracks: Vec<Vec<MatrixTrack>> = env
         .multiphysics
@@ -1195,21 +1197,22 @@ pub fn bake_sim_env_to_usd(
     let mut cloth_tracks: Vec<PointsTrack> = vec![Vec::with_capacity(frames + 1); n_cloths];
     let mut tet_tracks: Vec<PointsTrack> = vec![Vec::with_capacity(frames + 1); n_tets];
     let mut rod_tracks: Vec<PointsTrack> = vec![Vec::with_capacity(frames + 1); n_rods];
+    let mut fluid_tracks: Vec<Vec<(f64, String)>> = vec![Vec::with_capacity(frames + 1); n_fluids];
+    let mut kvdb_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut mpm_com_tracks: Vec<Vec<(f64, [f64; 3])>> =
+        vec![Vec::with_capacity(frames + 1); n_mpms];
+    let mut cam_tracks: Vec<MatrixTrack> =
+        vec![Vec::with_capacity(frames + 1); env.spec.cameras.len()];
 
-    let record_frame = |frame_idx: usize,
-                        env: &SimEnv,
-                        prop_samples: &mut [MatrixTrack],
-                        art_trajs: &mut [Vec<(f64, Vec<f64>)>],
-                        fracture_tracks: &mut [Vec<MatrixTrack>],
-                        cloth_tracks: &mut [PointsTrack],
-                        tet_tracks: &mut [PointsTrack],
-                        rod_tracks: &mut [PointsTrack]| {
+    let mut record_frame = |frame_idx: usize, env: &SimEnv| -> Result<()> {
         let tc = frame_idx as f64;
         for (i, body) in env.props.iter().enumerate() {
             if let Some(track) = prop_samples.get_mut(i) {
                 let q = body.pose.rot;
-                let mat = UsdTransform::matrix_from_se3(body.pose.trans, [q.x, q.y, q.z, q.w]);
-                track.push((tc, mat));
+                track.push((
+                    tc,
+                    UsdTransform::matrix_from_se3(body.pose.trans, [q.x, q.y, q.z, q.w]),
+                ));
             }
         }
         let mut art_slot = 0usize;
@@ -1225,17 +1228,28 @@ pub fn bake_sim_env_to_usd(
             }
             art_slot += 1;
         }
+        for (ci, pose) in env.resolved_camera_poses().into_iter().enumerate() {
+            if let Some(track) = cam_tracks.get_mut(ci) {
+                let q = pose.rot;
+                track.push((
+                    tc,
+                    UsdTransform::matrix_from_se3(pose.trans, [q.x, q.y, q.z, q.w]),
+                ));
+            }
+        }
         if let Some(ref mp) = env.multiphysics {
             for (fi, fw_named) in mp.fractures.iter().enumerate() {
                 if let Some(shard_tracks) = fracture_tracks.get_mut(fi) {
                     for (pi, piece) in fw_named.domain.pieces.iter().enumerate() {
                         if let Some(track) = shard_tracks.get_mut(pi) {
                             let q = piece.pose.rot;
-                            let mat = UsdTransform::matrix_from_se3(
-                                piece.pose.trans,
-                                [q.x, q.y, q.z, q.w],
-                            );
-                            track.push((tc, mat));
+                            track.push((
+                                tc,
+                                UsdTransform::matrix_from_se3(
+                                    piece.pose.trans,
+                                    [q.x, q.y, q.z, q.w],
+                                ),
+                            ));
                         }
                     }
                 }
@@ -1258,19 +1272,51 @@ pub fn bake_sim_env_to_usd(
                     track.push((tc, rod_named.domain.positions.clone()));
                 }
             }
+            for (fi, fluid_named) in mp.fluids.iter().enumerate() {
+                let (sparse_rho, sparse_temp) =
+                    fluid_named.domain.grid.extract_sparse_volumes(1e-3);
+                if sparse_rho.active_block_count() == 0 && sparse_temp.active_block_count() == 0 {
+                    continue;
+                }
+                let fid = sanitize_ident(&fluid_named.id);
+                let kvdb_filename = format!("{fid}_fluid_{frame_idx:04}.kvdb");
+                if let Some(target) = resolved_out {
+                    let mut archive = kerf_interchange::kvdb::KvdbArchive::new();
+                    archive.insert("density", sparse_rho);
+                    archive.insert("temperature", sparse_temp);
+                    let kvdb_bytes = kerf_interchange::kvdb::write_kvdb(&archive).map_err(|e| {
+                        EngineError::msg(format!("encoding fluid kvdb `{fid}`: {e}"))
+                    })?;
+                    let kvdb_abs = target
+                        .parent()
+                        .unwrap_or(Path::new("."))
+                        .join(&kvdb_filename);
+                    kvdb_files.push((kvdb_abs, kvdb_bytes));
+                }
+                if let Some(track) = fluid_tracks.get_mut(fi) {
+                    track.push((tc, kvdb_filename));
+                }
+            }
+            for (mi, mpm_named) in mp.mpms.iter().enumerate() {
+                let pts = mpm_named.domain.particles();
+                if !pts.is_empty()
+                    && let Some(track) = mpm_com_tracks.get_mut(mi)
+                {
+                    let inv_n = 1.0 / pts.len() as f64;
+                    let mut com = [0.0f64; 3];
+                    for p in pts {
+                        com[0] += p.pos[0] * inv_n;
+                        com[1] += p.pos[1] * inv_n;
+                        com[2] += p.pos[2] * inv_n;
+                    }
+                    track.push((tc, com));
+                }
+            }
         }
+        Ok(())
     };
 
-    record_frame(
-        0,
-        &env,
-        &mut prop_samples,
-        &mut art_trajs,
-        &mut fracture_tracks,
-        &mut cloth_tracks,
-        &mut tet_tracks,
-        &mut rod_tracks,
-    );
+    record_frame(0, &env)?;
 
     let mut min_y = f64::INFINITY;
     let mut max_speed = 0.0f64;
@@ -1279,16 +1325,7 @@ pub fn bake_sim_env_to_usd(
     };
     for f in 1..=frames {
         let step_res = env.step(&zero_action)?;
-        record_frame(
-            f,
-            &env,
-            &mut prop_samples,
-            &mut art_trajs,
-            &mut fracture_tracks,
-            &mut cloth_tracks,
-            &mut tet_tracks,
-            &mut rod_tracks,
-        );
+        record_frame(f, &env)?;
         for body in &env.props {
             min_y = min_y.min(body.pose.trans[1]);
             let v = body.twist.v;
@@ -1298,6 +1335,7 @@ pub fn bake_sim_env_to_usd(
             min_y = min_y.min(lp.pos[1]);
         }
     }
+    drop(record_frame);
     if !min_y.is_finite() {
         min_y = 0.0;
     }
@@ -1383,7 +1421,6 @@ pub fn bake_sim_env_to_usd(
     }
 
     // 3..7. Coupled Multiphysics domains (Fracture, Cloth, TetFEM, CosseratRod, Fluid, MPM)
-    let mut kvdb_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     if let Some(ref mp) = env.multiphysics {
         // 3. Fracture (`UsdXform` + per-shard `UsdMesh` with `TimeSampledMatrices`)
         for (fi, fw_named) in mp.fractures.iter().enumerate() {
@@ -1455,26 +1492,22 @@ pub fn bake_sim_env_to_usd(
             }
         }
 
-        // 7. Fluid (`.kvdb` sparse volume archive + `UsdVolume`, extracted per domain so inactive
-        // earlier fluids never shift later domain indices)
-        for fluid_named in &mp.fluids {
-            let (sparse_rho, sparse_temp) = fluid_named.domain.grid.extract_sparse_volumes(1e-3);
-            if sparse_rho.active_block_count() == 0 && sparse_temp.active_block_count() == 0 {
+        // 7. Fluid (per-frame `.kvdb` sparse volume sequence + canonical `{fid}_fluid.kvdb`
+        // fallback + `UsdVolume` `filePath.timeSamples`)
+        for (fi, fluid_named) in mp.fluids.iter().enumerate() {
+            let Some(track) = fluid_tracks.get(fi).filter(|t| !t.is_empty()) else {
                 continue;
-            }
+            };
             let fid = sanitize_ident(&fluid_named.id);
-            let kvdb_filename = format!("{fid}_fluid.kvdb");
-            let mut archive = kerf_interchange::kvdb::KvdbArchive::new();
-            archive.insert("density", sparse_rho);
-            archive.insert("temperature", sparse_temp);
-            let kvdb_bytes = kerf_interchange::kvdb::write_kvdb(&archive)
-                .map_err(|e| EngineError::msg(format!("encoding fluid kvdb `{fid}`: {e}")))?;
-            if let Some(target) = resolved_out {
-                let kvdb_abs = target
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(&kvdb_filename);
-                kvdb_files.push((kvdb_abs, kvdb_bytes));
+            let default_kvdb = format!("{fid}_fluid.kvdb");
+            if let Some(target) = resolved_out
+                && let Some((_, last_name)) = track.last()
+            {
+                let parent = target.parent().unwrap_or(Path::new("."));
+                let last_abs = parent.join(last_name);
+                if let Some((_, bytes)) = kvdb_files.iter().rfind(|(p, _)| *p == last_abs) {
+                    kvdb_files.push((parent.join(&default_kvdb), bytes.clone()));
+                }
             }
             let cfg = &fluid_named.domain.grid.cfg;
             let lo = [
@@ -1490,7 +1523,8 @@ pub fn bake_sim_env_to_usd(
             ];
             stage.children.push(UsdPrim::Volume(UsdVolume {
                 name: format!("Fluid_{fid}_density"),
-                file_path: kvdb_filename.clone(),
+                file_path: default_kvdb.clone(),
+                file_path_time_samples: track.clone(),
                 grid_name: "density".to_owned(),
                 voxel_size: vs,
                 extent: [lo, hi],
@@ -1498,7 +1532,8 @@ pub fn bake_sim_env_to_usd(
             }));
             stage.children.push(UsdPrim::Volume(UsdVolume {
                 name: format!("Fluid_{fid}_temperature"),
-                file_path: kvdb_filename,
+                file_path: default_kvdb,
+                file_path_time_samples: track.clone(),
                 grid_name: "temperature".to_owned(),
                 voxel_size: vs,
                 extent: [lo, hi],
@@ -1507,8 +1542,8 @@ pub fn bake_sim_env_to_usd(
             counts.fluids += 1;
         }
 
-        // 8. MPM reconstructed surface `UsdMesh` (falling back to particle AABB proxy when sparse)
-        for mpm_named in &mp.mpms {
+        // 8. MPM reconstructed surface `UsdMesh` with per-frame COM `TimeSampledMatrices`
+        for (mi, mpm_named) in mp.mpms.iter().enumerate() {
             let mpm = &mpm_named.domain;
             if mpm.particles().is_empty() {
                 continue;
@@ -1547,8 +1582,26 @@ pub fn bake_sim_env_to_usd(
                         g
                     })
                 });
-            if let Some(geo) = surf {
-                let mesh = UsdMesh::from_geo(format!("Mpm_{}", sanitize_ident(&mpm_named.id)), geo);
+            if let Some(mut geo) = surf {
+                let mut transform = UsdTransform::Identity;
+                if let Some(com_track) = mpm_com_tracks.get(mi).filter(|t| !t.is_empty()) {
+                    let final_com = com_track.last().map(|(_, c)| *c).unwrap_or([0.0; 3]);
+                    for pos in &mut geo.positions {
+                        pos[0] -= final_com[0];
+                        pos[1] -= final_com[1];
+                        pos[2] -= final_com[2];
+                    }
+                    let mats: MatrixTrack = com_track
+                        .iter()
+                        .map(|&(tc, c)| {
+                            (tc, UsdTransform::matrix_from_se3(c, [0.0, 0.0, 0.0, 1.0]))
+                        })
+                        .collect();
+                    transform = UsdTransform::TimeSampledMatrices(mats);
+                }
+                let mut mesh =
+                    UsdMesh::from_geo(format!("Mpm_{}", sanitize_ident(&mpm_named.id)), geo);
+                mesh.transform = transform;
                 stage.children.push(UsdPrim::Mesh(mesh));
                 counts.mpms += 1;
             }
@@ -1632,7 +1685,7 @@ pub fn bake_sim_env_to_usd(
         }
     }
 
-    // 11. World Cameras (`UsdCamera`)
+    // 11. World Cameras (`UsdCamera` with per-frame `TimeSampledMatrices`)
     let cam_poses = env.resolved_camera_poses();
     for (ci, cam) in env.spec.cameras.iter().enumerate() {
         let pose = cam_poses
@@ -1644,6 +1697,13 @@ pub fn bake_sim_env_to_usd(
         let v_ap = 24.0;
         let focal = (0.5 * v_ap) / (0.5 * fov_rad).tan();
         let aspect = (cam.width.max(1) as f64) / (cam.height.max(1) as f64);
+        let transform = match cam_tracks.get(ci) {
+            Some(track) if track.len() > 1 => UsdTransform::TimeSampledMatrices(track.clone()),
+            _ => UsdTransform::Matrix(UsdTransform::matrix_from_se3(
+                pose.trans,
+                [q.x, q.y, q.z, q.w],
+            )),
+        };
         stage
             .children
             .push(UsdPrim::Camera(kerf_interchange::usd::UsdCamera {
@@ -1652,10 +1712,7 @@ pub fn bake_sim_env_to_usd(
                 horizontal_aperture_mm: v_ap * aspect,
                 vertical_aperture_mm: v_ap,
                 clipping_range: [0.05, 1000.0],
-                transform: UsdTransform::Matrix(UsdTransform::matrix_from_se3(
-                    pose.trans,
-                    [q.x, q.y, q.z, q.w],
-                )),
+                transform,
             }));
         counts.cameras += 1;
     }
@@ -1997,5 +2054,202 @@ mod tests {
             );
             assert_eq!(sub.active_glint_mode(), Some("/tmp/custom_glint.kmdl"));
         }
+    }
+
+    #[test]
+    fn p2_animated_usd_export_and_sensor_pose_annotations() {
+        use kerf_geom::graph::{GeoGraphSpec, GeoNode, GeoOp};
+        use kerf_geom::lie::Se3;
+        use kerf_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+            EmitterDecl, EmitterKind, FluidAdvectionDecl, FluidTurbulenceDecl, MpmIntegratorDecl,
+            MpmMaterialDecl, PhysicsDomainSpec, PhysicsSystem, SensorDecl, SensorKind, World,
+        };
+
+        let box_graph = GeoGraphSpec {
+            nodes: vec![GeoNode {
+                id: "box".to_owned(),
+                op: GeoOp::SeedBox {
+                    size: [0.2, 0.2, 0.2],
+                    divs: [1, 1, 1],
+                },
+            }],
+            output: "box".to_owned(),
+        };
+
+        // 1. Animated Camera + Fluid + MPM USD export emits timeSamples and per-frame .kvdb files.
+        let mut world = World::metric_y_up();
+        world.physics = Some(Box::new(PhysicsSystem {
+            ground_y: Some(0.0),
+            domains: vec![
+                PhysicsDomainSpec::Fluid {
+                    id: "smoke".to_owned(),
+                    dims: [8, 8, 8],
+                    voxel_size: 0.1,
+                    origin: [-0.4, 0.0, -0.4],
+                    buoyancy_beta: 1.5,
+                    vorticity_confinement: 0.2,
+                    field_wrangle: None,
+                    advection: FluidAdvectionDecl::MacCormack,
+                    turbulence: FluidTurbulenceDecl::LegacyVorticity,
+                    open_top: true,
+                    use_mgpcg: true,
+                    density_dissipation: None,
+                    temperature_cooling: None,
+                },
+                PhysicsDomainSpec::Mpm {
+                    id: "sand".to_owned(),
+                    graph: box_graph,
+                    material: MpmMaterialDecl::Liquid {
+                        bulk_modulus: 300.0,
+                        gamma: 3.0,
+                        viscosity: 0.04,
+                    },
+                    dims: [10, 10, 10],
+                    voxel_size: 0.1,
+                    origin: [-0.5, -0.5, -0.5],
+                    density: 1000.0,
+                    field_wrangle: None,
+                    particle_spacing: None,
+                    initial_velocity: [0.0; 3],
+                    integrator: MpmIntegratorDecl::ExplicitApic,
+                    flip_ratio: 0.0,
+                    boundary_friction: None,
+                    cfl: None,
+                },
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "die0".to_owned(),
+                    axiom_mask: kerf_sim::accel::AxiomMask::CHIP_PDE.0,
+                    dims: [4, 4, 1],
+                    voxel_size: 0.01,
+                    origin: [0.0, 0.0, 0.0],
+                },
+            ],
+            sensors: vec![
+                SensorDecl {
+                    id: "cam0".to_owned(),
+                    kind: SensorKind::Camera,
+                    pose: Se3::from_translation([0.0, 1.0, 3.0]),
+                    mount_domain: None,
+                    width: Some(32),
+                    height: Some(24),
+                    fov_y_deg: Some(48.0),
+                },
+                SensorDecl {
+                    id: "mic0".to_owned(),
+                    kind: SensorKind::AcousticMic,
+                    pose: Se3::from_translation([0.0, 1.0, 2.0]),
+                    mount_domain: None,
+                    width: None,
+                    height: None,
+                    fov_y_deg: None,
+                },
+            ],
+            emitters: vec![EmitterDecl {
+                id: "plume_src".to_owned(),
+                kind: EmitterKind::FluidSmoke,
+                position: [0.0, 0.2, 0.0],
+                velocity: [0.0, 0.8, 0.0],
+                intensity: 6.0,
+                radius: Some(0.15),
+                freq_hz: None,
+            }],
+            annotations: vec![
+                ControlAnnotation {
+                    id: "move_cam".to_owned(),
+                    domain: "cam0".to_owned(),
+                    port: "se3_pose".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(kerf_model::time::FLICKS_PER_SECOND),
+                    value: AnnotationValue::Se3Spline(vec![
+                        (0, Se3::from_translation([1.5, 2.0, 4.0])),
+                        (
+                            kerf_model::time::FLICKS_PER_SECOND,
+                            Se3::from_translation([2.5, 2.0, 4.0]),
+                        ),
+                    ]),
+                    interpolation: AnnotationInterpolation::Linear,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: Default::default(),
+                },
+                ControlAnnotation {
+                    id: "move_mic".to_owned(),
+                    domain: "mic0".to_owned(),
+                    port: "se3_pose".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(kerf_model::time::FLICKS_PER_SECOND),
+                    value: AnnotationValue::Se3Spline(vec![(
+                        0,
+                        Se3::from_translation([2.5, 1.2, -1.0]),
+                    )]),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: Default::default(),
+                },
+                ControlAnnotation {
+                    id: "chip_ctrl".to_owned(),
+                    domain: "die0".to_owned(),
+                    port: "heat_flux".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(kerf_model::time::FLICKS_PER_SECOND),
+                    value: AnnotationValue::Scalar(0.0),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: Default::default(),
+                },
+            ],
+            ..Default::default()
+        }));
+
+        let mut env = SimEnv::from_world("p2_scene", &world, 1.0, 42).expect("from_world");
+        let chip_spec = &env.spec.chip_fields[0].domain;
+        assert_eq!(
+            chip_spec.drive_current_a, 0.0,
+            "annotated chip must not receive hardcoded default drive_current_a"
+        );
+        assert_eq!(
+            chip_spec.drive_edge_current_a, 0.0,
+            "annotated chip must not receive hardcoded default drive_edge_current_a"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let usd_path = dir.path().join("scene.usda");
+        let rep = bake_sim_env_to_usd(env.spec.clone(), 2, 42, Some(&usd_path)).expect("bake_usd");
+        assert_eq!(rep.domains_baked.fluids, 1);
+        assert_eq!(rep.domains_baked.mpms, 1);
+        assert_eq!(rep.domains_baked.cameras, 1);
+
+        let usda = std::fs::read_to_string(&usd_path).expect("read usda");
+        assert!(
+            usda.contains("asset filePath.timeSamples = {"),
+            "Fluid UsdVolume must emit filePath.timeSamples:\n{usda}"
+        );
+        assert!(
+            dir.path().join("smoke_fluid_0001.kvdb").is_file()
+                && dir.path().join("smoke_fluid_0002.kvdb").is_file(),
+            "Per-frame fluid .kvdb sequence must be written alongside .usda"
+        );
+        let vols = kerf_interchange::usd::read_usda_volumes(&usda).expect("read_usda_volumes");
+        assert!(
+            vols.iter().any(|v| v.file_path_time_samples.len() >= 2),
+            "read_usda_volumes must roundtrip filePath.timeSamples: {vols:?}"
+        );
+        assert!(
+            usda.contains("def Camera \"Camera_cam0\"")
+                && usda.contains("matrix4d xformOp:transform.timeSamples = {"),
+            "Camera and MPM must emit animated TimeSampledMatrices:\n{usda}"
+        );
+
+        // 2. AcousticMic se3_pose annotation overrides resolved_mic_poses.
+        let _ = env.step(&EnvAction { values: Vec::new() }).expect("step");
+        let mic_poses = crate::sensors_foley::resolved_mic_poses(&env);
+        assert_eq!(mic_poses.len(), 1);
+        assert!(
+            (mic_poses[0].trans[0] - 2.5).abs() < 1e-6
+                && (mic_poses[0].trans[1] - 1.2).abs() < 1e-6
+                && (mic_poses[0].trans[2] + 1.0).abs() < 1e-6,
+            "AcousticMic se3_pose annotation must override mic pose: {:?}",
+            mic_poses[0].trans
+        );
     }
 }

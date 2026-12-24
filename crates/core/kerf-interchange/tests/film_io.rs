@@ -177,6 +177,7 @@ fn usda_stage_emits_time_sampled_se3_curves_camera_and_volume() {
     stage.children.push(UsdPrim::Volume(UsdVolume {
         name: "DustVdb".to_owned(),
         file_path: "sim/dust.0001.vdb".to_owned(),
+        file_path_time_samples: Vec::new(),
         grid_name: "density".to_owned(),
         voxel_size: 0.05,
         extent: [[-2.0, 0.0, -2.0], [2.0, 4.0, 2.0]],

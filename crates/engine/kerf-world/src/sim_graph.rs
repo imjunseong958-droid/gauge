@@ -1507,6 +1507,7 @@ fn run_sim_request_with_loader(
                 stage.children.push(UsdPrim::Volume(UsdVolume {
                     name: format!("{}_density", req.name),
                     file_path: kvdb_filename.clone(),
+                    file_path_time_samples: Vec::new(),
                     grid_name: "density".to_owned(),
                     voxel_size: *voxel_size as f64,
                     extent,
@@ -1515,6 +1516,7 @@ fn run_sim_request_with_loader(
                 stage.children.push(UsdPrim::Volume(UsdVolume {
                     name: format!("{}_temperature", req.name),
                     file_path: kvdb_filename,
+                    file_path_time_samples: Vec::new(),
                     grid_name: "temperature".to_owned(),
                     voxel_size: *voxel_size as f64,
                     extent,

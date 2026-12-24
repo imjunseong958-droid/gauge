@@ -3978,9 +3978,7 @@ mod tests {
                 "params": {
                     "baseDir": external.path(),
                     "request": {
-                        "op": "sfx_render",
-                        "duration_sec": 0.1,
-                        "events": [],
+                        "op": "render_vocal",
                         "out": project_kerf
                     }
                 }
@@ -3990,6 +3988,13 @@ mod tests {
         assert_eq!(
             audio_resp[0]["ok"], false,
             "audio RPC must refuse overwriting project.kerf: {audio_resp:?}"
+        );
+        let audio_err = audio_resp[0]["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !audio_err.contains("parsing audio spec"),
+            "audio sandbox test must reach write guard instead of failing serde: {audio_err}"
         );
 
         let scene_resp = round_trip(

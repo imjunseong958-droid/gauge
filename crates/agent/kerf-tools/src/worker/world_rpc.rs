@@ -759,7 +759,7 @@ pub(super) fn handle_world_optimize(
         let used_adj = ctrl_val
             .get("used_acoustic_adjoint")
             .cloned()
-            .unwrap_or_else(|| json!(false));
+            .unwrap_or(Value::Bool(false));
         obj.insert("used_acoustic_adjoint".to_owned(), used_adj);
         if let Some(anns) = ctrl_val.get("optimized_annotations") {
             obj.insert("optimized_annotations".to_owned(), anns.clone());

@@ -1492,16 +1492,23 @@ pub fn bake_sim_env_to_usd(
             }
         }
 
-        // 7. Fluid (per-frame `.kvdb` sparse volume sequence + `UsdVolume` `filePath.timeSamples`)
+        // 7. Fluid (per-frame `.kvdb` sparse volume sequence + canonical `{fid}_fluid.kvdb`
+        // fallback + `UsdVolume` `filePath.timeSamples`)
         for (fi, fluid_named) in mp.fluids.iter().enumerate() {
             let Some(track) = fluid_tracks.get(fi).filter(|t| !t.is_empty()) else {
                 continue;
             };
             let fid = sanitize_ident(&fluid_named.id);
-            let default_kvdb = track
-                .last()
-                .map(|(_, p)| p.clone())
-                .unwrap_or_else(|| format!("{fid}_fluid_0000.kvdb"));
+            let default_kvdb = format!("{fid}_fluid.kvdb");
+            if let Some(target) = resolved_out
+                && let Some((_, last_name)) = track.last()
+            {
+                let parent = target.parent().unwrap_or(Path::new("."));
+                let last_abs = parent.join(last_name);
+                if let Some((_, bytes)) = kvdb_files.iter().rfind(|(p, _)| *p == last_abs) {
+                    kvdb_files.push((parent.join(&default_kvdb), bytes.clone()));
+                }
+            }
             let cfg = &fluid_named.domain.grid.cfg;
             let lo = [
                 cfg.origin[0] as f64,

@@ -792,6 +792,28 @@ fn node_vs_collider(p: [f64; 3], radius: f64, col: &Collider) -> Option<([f64; 3
             }
             best
         }
+        Collider::Capsule {
+            radius: r_c,
+            length,
+        } => {
+            let (d, n) = crate::world::capsule_sdf_and_normal(p, *r_c, *length);
+            (d < radius).then_some((n, radius - d))
+        }
+        Collider::Cup {
+            outer_radius,
+            inner_radius,
+            height,
+            bottom_thickness,
+        } => {
+            let (d, n) = crate::world::cup_sdf_and_normal(
+                p,
+                *outer_radius,
+                *inner_radius,
+                *height,
+                *bottom_thickness,
+            );
+            (d < radius).then_some((n, radius - d))
+        }
         Collider::ConvexHull {
             bounding_radius, ..
         } => {

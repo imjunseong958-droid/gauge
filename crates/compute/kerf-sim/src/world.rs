@@ -128,6 +128,20 @@ pub enum Collider {
     Box {
         half_extents: [f64; 3],
     },
+    /// Capsule aligned with local `+Z` axis (segment `[0, 0, -length/2]..[0, 0, +length/2]`
+    /// swept by `radius`), matching `SolidGeometry::Capsule` and `LinkShape::Capsule`.
+    Capsule {
+        radius: f64,
+        length: f64,
+    },
+    /// Open-top hollow cylindrical cup aligned with local `+Y` axis (base at `y = 0`, rim at
+    /// `y = height`), matching `SolidGeometry::Cup`.
+    Cup {
+        outer_radius: f64,
+        inner_radius: f64,
+        height: f64,
+        bottom_thickness: f64,
+    },
     /// Static triangle mesh collider shared cheaply via `Arc` (local coordinates transformed by
     /// `pose`; identity pose treats vertices directly as world coordinates).
     TriangleMesh(Arc<TriangleMeshCollider>),
@@ -205,6 +219,92 @@ impl RigidBody {
         }
     }
 
+    /// Dynamic solid capsule aligned along local `+Z` (`[-length/2, +length/2]` swept by `radius`).
+    pub fn dynamic_capsule(
+        pos: [f64; 3],
+        vel: [f64; 3],
+        radius: f64,
+        length: f64,
+        mass: f64,
+    ) -> Self {
+        let r = radius.max(1e-6);
+        let l = length.max(0.0);
+        let m = mass.max(1e-6);
+        let v_cyl = std::f64::consts::PI * r * r * l;
+        let v_sph = (4.0 / 3.0) * std::f64::consts::PI * r * r * r;
+        let v_tot = (v_cyl + v_sph).max(1e-18);
+        let m_cyl = m * (v_cyl / v_tot);
+        let m_sph = m * (v_sph / v_tot);
+        let iz = (0.5 * m_cyl * r * r + 0.4 * m_sph * r * r).max(1e-12);
+        let ixy = (m_cyl * (0.25 * r * r + l * l / 12.0)
+            + m_sph * (0.4 * r * r + 0.25 * l * l + 0.375 * r * l))
+            .max(1e-12);
+        Self {
+            pose: Se3::from_translation(pos),
+            twist: Twist::linear(vel),
+            inv_mass: 1.0 / m,
+            inv_inertia: [1.0 / ixy, 1.0 / ixy, 1.0 / iz],
+            collider: Collider::Capsule {
+                radius: r,
+                length: l,
+            },
+            restitution: 0.35,
+            friction: 0.4,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            spawn_flicks: 0,
+        }
+    }
+
+    /// Dynamic hollow cylindrical cup aligned along local `+Y` (`base y = 0..height`).
+    pub fn dynamic_cup(
+        pos: [f64; 3],
+        vel: [f64; 3],
+        outer_radius: f64,
+        inner_radius: f64,
+        height: f64,
+        bottom_thickness: f64,
+        mass: f64,
+    ) -> Self {
+        let ro = outer_radius.max(1e-4);
+        let ri = inner_radius.clamp(0.0, ro * 0.99);
+        let h = height.max(1e-4);
+        let b = bottom_thickness.clamp(1e-5, h);
+        let m = mass.max(1e-6);
+        let v_bot = std::f64::consts::PI * ro * ro * b;
+        let v_wall = std::f64::consts::PI * (ro * ro - ri * ri) * (h - b).max(0.0);
+        let v_tot = (v_bot + v_wall).max(1e-18);
+        let m_bot = m * (v_bot / v_tot);
+        let m_wall = m * (v_wall / v_tot);
+        let y_bot = 0.5 * b;
+        let y_wall = b + 0.5 * (h - b).max(0.0);
+        let y_cm = (m_bot * y_bot + m_wall * y_wall) / m;
+        let iy = (0.5 * m_bot * ro * ro + 0.5 * m_wall * (ro * ro + ri * ri)).max(1e-12);
+        let ixz = (m_bot * (0.25 * ro * ro + b * b / 12.0 + (y_bot - y_cm).powi(2))
+            + m_wall
+                * (0.25 * (ro * ro + ri * ri)
+                    + (h - b).max(0.0).powi(2) / 12.0
+                    + (y_wall - y_cm).powi(2)))
+        .max(1e-12);
+        Self {
+            pose: Se3::from_translation(pos),
+            twist: Twist::linear(vel),
+            inv_mass: 1.0 / m,
+            inv_inertia: [1.0 / ixz, 1.0 / iy, 1.0 / ixz],
+            collider: Collider::Cup {
+                outer_radius: ro,
+                inner_radius: ri,
+                height: h,
+                bottom_thickness: b,
+            },
+            restitution: 0.3,
+            friction: 0.45,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            spawn_flicks: 0,
+        }
+    }
+
     /// Dynamic convex polyhedron collider using exact 3D GJK + EPA narrowphase.
     pub fn dynamic_convex_hull(
         pos: [f64; 3],
@@ -266,6 +366,12 @@ impl RigidBody {
                     + half_extents[1] * half_extents[1]
                     + half_extents[2] * half_extents[2])
                     .sqrt(),
+                Collider::Capsule { radius, length } => 0.5 * length + radius,
+                Collider::Cup {
+                    outer_radius,
+                    height,
+                    ..
+                } => (outer_radius * outer_radius + height * height).sqrt(),
                 Collider::ConvexHull {
                     bounding_radius, ..
                 } => *bounding_radius,
@@ -522,4 +628,63 @@ impl WorldState {
         }
         p
     }
+}
+
+/// Analytic signed distance and outward unit normal for a local-`+Z` capsule (`[-length/2, +length/2]`
+/// swept by `radius`).
+pub(crate) fn capsule_sdf_and_normal(p: [f64; 3], radius: f64, length: f64) -> (f64, [f64; 3]) {
+    let half = 0.5 * length.max(0.0);
+    let q = [p[0], p[1], p[2] - p[2].clamp(-half, half)];
+    let d = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+    let n = if d > 1e-12 {
+        [q[0] / d, q[1] / d, q[2] / d]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    (d - radius, n)
+}
+
+/// Analytic signed distance for an open-top hollow cylindrical cup aligned with local `+Y`
+/// (outer cylinder `[0, height]` of radius `r_out`, minus open-top cavity `r < r_in && y > bottom`).
+pub(crate) fn cup_sdf(p: [f64; 3], r_out: f64, r_in: f64, height: f64, bottom: f64) -> f64 {
+    let r = (p[0] * p[0] + p[2] * p[2]).sqrt();
+    let half_h = 0.5 * height;
+    let dy_out = (p[1] - half_h).abs() - half_h;
+    let dr_out = r - r_out;
+    let d_out =
+        (dr_out.max(0.0).powi(2) + dy_out.max(0.0).powi(2)).sqrt() + dr_out.max(dy_out).min(0.0);
+
+    let dr_in = r - r_in;
+    let dy_in = bottom - p[1];
+    let d_cav =
+        (dr_in.max(0.0).powi(2) + dy_in.max(0.0).powi(2)).sqrt() + dr_in.max(dy_in).min(0.0);
+
+    d_out.max(-d_cav)
+}
+
+/// Analytic signed distance and central-difference outward unit normal for a hollow cylindrical cup.
+pub(crate) fn cup_sdf_and_normal(
+    p: [f64; 3],
+    r_out: f64,
+    r_in: f64,
+    height: f64,
+    bottom: f64,
+) -> (f64, [f64; 3]) {
+    let d = cup_sdf(p, r_out, r_in, height, bottom);
+    let eps = 1e-4;
+    let g = [
+        cup_sdf([p[0] + eps, p[1], p[2]], r_out, r_in, height, bottom)
+            - cup_sdf([p[0] - eps, p[1], p[2]], r_out, r_in, height, bottom),
+        cup_sdf([p[0], p[1] + eps, p[2]], r_out, r_in, height, bottom)
+            - cup_sdf([p[0], p[1] - eps, p[2]], r_out, r_in, height, bottom),
+        cup_sdf([p[0], p[1], p[2] + eps], r_out, r_in, height, bottom)
+            - cup_sdf([p[0], p[1], p[2] - eps], r_out, r_in, height, bottom),
+    ];
+    let gl = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+    let n = if gl > 1e-12 {
+        [g[0] / gl, g[1] / gl, g[2] / gl]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    (d, n)
 }

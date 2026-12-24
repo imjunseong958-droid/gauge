@@ -782,12 +782,16 @@ mod tests {
         .unwrap();
         let spec = EnvSpec {
             name: "real2sim_env".into(),
-            skeleton: Some(skel),
-            urdf_xml: None,
-            mesh_graph: None,
-            base_pose: kerf_geom::lie::Se3::IDENTITY,
-            initial_q: vec![0.0],
+            articulations: vec![kerf_sim::NamedDomain::new(
+                "probe",
+                crate::env::EnvArticulationSpec {
+                    skeleton: Some(skel),
+                    initial_q: vec![0.0],
+                    ..Default::default()
+                },
+            )],
             props: Vec::new(),
+            static_planes: Vec::new(),
             ground_y: 0.0,
             gravity: [0.0, -9.81, 0.0],
             fps: 24.0,
@@ -803,15 +807,15 @@ mod tests {
             sensors: Default::default(),
             record_foley: false,
             foley_material: "concrete".into(),
-            mpm: None,
-            fluid: None,
-            cloth: None,
+            mpms: Vec::new(),
+            fluids: Vec::new(),
+            cloths: Vec::new(),
             rods: Vec::new(),
+            fractures: Vec::new(),
+            tet_fems: Vec::new(),
             field_wrangle: None,
             field_params: [0.0; 8],
             acoustic_emitters: Vec::new(),
-            use_hydroelastic: false,
-            loop_constraints: Vec::new(),
             transport: Default::default(),
         };
         let mut env = SimEnv::new(spec).expect("SimEnv");

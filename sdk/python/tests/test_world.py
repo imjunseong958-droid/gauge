@@ -3458,6 +3458,394 @@ class MetricYUpAndPhysicsSystemTests(unittest.TestCase):
             self.assertEqual(len(reloaded.physics_emitters), 1)
             self.assertEqual(reloaded.to_kerf(), doc)
 
+    def test_wave1_advanced_domain_options_kerf_format_and_default_omission(self) -> None:
+        from kpy.project import _physics_lines
+        from kpy.world import _extract_world_extras_from_lines, _unquote_kerf
+
+        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+
+        # 1. Defaults (and explicit default values) must omit all new optional attributes.
+        w_default = (
+            World(fps=60.0, duration_s=1.0)
+            .add_fluid(
+                "fl_def",
+                dims=(8, 8, 8),
+                voxel_size=0.1,
+                advection=kpy.FluidAdvection.maccormack(),
+                turbulence="legacy_vorticity",
+                open_top=True,
+                use_mgpcg=True,
+            )
+            .add_mpm(
+                "mpm_def",
+                box_geo,
+                material=kpy.MpmLiquid(),
+                dims=(8, 8, 8),
+                voxel_size=0.05,
+                initial_velocity=(0.0, 0.0, 0.0),
+                integrator=kpy.MpmIntegrator.explicit_apic(),
+                flip_ratio=0.0,
+            )
+            .add_articulation("art_def", urdf="<robot name='a'/>")
+            .add_cloth("cloth_def", grid_geo)
+            .add_tet_fem("tet_def", box_geo)
+            .add_rod("rod_def", points=[(0.0, 0.5, 0.0), (0.3, 0.5, 0.0)])
+        )
+        doc_def = w_default.to_kerf()
+        for omitted in (
+            "advection=",
+            "turbulence=",
+            "open_top=",
+            "mgpcg=",
+            "dissipation=",
+            "cooling=",
+            "spacing=",
+            "vel=",
+            "integrator=",
+            "flip=",
+            "friction=",
+            "cfl=",
+            "hydroelastic=",
+            "self_collision=",
+            "hydro_modulus=",
+            "area_density=",
+            "margin=",
+            "pins=",
+        ):
+            self.assertNotIn(omitted, doc_def, f"default output unexpectedly emitted `{omitted}`:\n{doc_def}")
+        tet_def_line = next(line for line in doc_def.splitlines() if "tet_fem tet_def " in line)
+        self.assertNotIn("damping=", tet_def_line)
+        self.assertNotIn("pins=", tet_def_line)
+
+        # 2. All Wave 1 non-default options serialize in exact `kerf-lang/src/world/physics.rs` order.
+        w_adv = (
+            World(fps=60.0, duration_s=1.0)
+            .add_fluid(
+                "fl_wp",
+                dims=(12, 16, 12),
+                voxel_size=0.08,
+                origin=(-0.5, 0.0, -0.5),
+                buoyancy=2.0,
+                vorticity=0.35,
+                advection=kpy.FluidAdvection.covector_flow_map(6),
+                turbulence=kpy.FluidTurbulence.wave_packet_sgs(0.22, 1e-4, 0.05),
+                open_top=False,
+                use_mgpcg=False,
+                density_dissipation=0.02,
+                temperature_cooling=0.05,
+                field_wrangle="vec4(0.0, 1.0, 0.0, 0.0)",
+            )
+            .add_fluid(
+                "fl_symp",
+                dims=(8, 8, 8),
+                advection="covector_flow_map",
+                turbulence="symplectic_reservoir_sgs:0.3,0.12,0.015,0.4,true,42",
+                density_dissipation=0.0,
+                temperature_cooling=0.0,
+            )
+            .add_fluid("fl_noturb", dims=(6, 6, 6), turbulence=kpy.FluidTurbulence.none())
+            .add_mpm(
+                "mpm_imp",
+                box_geo,
+                material=kpy.MpmSnow(),
+                dims=(10, 10, 10),
+                voxel_size=0.05,
+                origin=(-0.25, 0.0, -0.25),
+                density=400.0,
+                particle_spacing=0.025,
+                initial_velocity=(1.5, -0.25, 0.5),
+                integrator=kpy.MpmIntegrator.implicit_cg(48, 1e-5),
+                flip_ratio=0.95,
+                boundary_friction=0.0,
+                cfl=0.4,
+                field_wrangle="vec4(0.0, -9.81, 0.0, 0.0)",
+            )
+            .add_mpm("mpm_short", box_geo, integrator="implicit_cg", boundary_friction=0.35)
+            .add_articulation(
+                "arm_hydro",
+                pos=(0.1, 0.2, -0.3),
+                q_wxyz=(1.0, 0.0, 0.0, 0.0),
+                initial_q=(0.25, -0.5),
+                use_hydroelastic=True,
+                enable_self_collision=True,
+                hydroelastic_modulus=25_000.0,
+                urdf="<robot name='hydro'/>",
+            )
+            .add_cloth(
+                "silk",
+                grid_geo,
+                stretch=15.0,
+                bend=0.05,
+                damping=0.01,
+                use_ipc=True,
+                pinned_vertices=(0, 2),
+                area_density=0.35,
+                contact_margin=0.005,
+                self_collision=True,
+            )
+            .add_tet_fem(
+                "gel_pinned",
+                box_geo,
+                youngs=6000.0,
+                poisson=0.35,
+                density=1100.0,
+                damping=0.05,
+                pinned_vertices=(0, 3),
+            )
+            .add_tet_fem(
+                "gel_undamped",
+                box_geo,
+                damping=0.0,
+                pins=(1, 2),
+            )
+            .add_rod(
+                "tether",
+                points=[(0.0, 1.0, 0.0), (0.2, 0.9, 0.1), (0.5, 0.8, 0.0)],
+                radius=0.012,
+                density=1400.0,
+                stretch=1e-4,
+                bend=2e-3,
+                twist=3e-3,
+                pinned_nodes=(0, 2),
+            )
+        )
+        doc_adv = w_adv.to_kerf()
+
+        self.assertIn(
+            'fluid fl_wp dims=12,16,12 voxel=0.08 origin=-0.5,0,-0.5 buoyancy=2 vorticity=0.35'
+            ' advection="covector_flow_map:6" turbulence="wave_packet_sgs:0.22,0.0001,0.05"'
+            ' open_top=false mgpcg=false dissipation=0.02 cooling=0.05'
+            ' wrangle="vec4(0.0, 1.0, 0.0, 0.0)"',
+            doc_adv,
+        )
+        self.assertIn(
+            'fluid fl_symp dims=8,8,8 voxel=0.1 origin=0,0,0 buoyancy=1.5 vorticity=0.2'
+            ' advection="covector_flow_map:4"'
+            ' turbulence="symplectic_reservoir_sgs:0.3,0.12,0.015,0.4,1,42"'
+            " dissipation=0 cooling=0",
+            doc_adv,
+        )
+        self.assertIn('fluid fl_noturb dims=6,6,6 voxel=0.1 origin=0,0,0 buoyancy=1.5 vorticity=0.2 turbulence="none"', doc_adv)
+        self.assertIn(
+            'mpm mpm_imp material="snow:140000,0.2,0.025,0.0075,10" dims=10,10,10 voxel=0.05'
+            ' origin=-0.25,0,-0.25 density=400 spacing=0.025 vel=1.5,-0.25,0.5'
+            ' integrator="implicit_cg:48,0.00001" flip=0.95 friction=0 cfl=0.4'
+            ' wrangle="vec4(0.0, -9.81, 0.0, 0.0)" graph=',
+            doc_adv,
+        )
+        self.assertIn('integrator="implicit_cg:32,0.0001" friction=0.35 graph=', doc_adv)
+        self.assertIn(
+            'articulation arm_hydro pos=0.1,0.2,-0.3 q=1,0,0,0 q0=0.25,-0.5'
+            ' hydroelastic=true self_collision=true hydro_modulus=25000'
+            ' urdf="<robot name=\'hydro\'/>"',
+            doc_adv,
+        )
+        self.assertIn(
+            "cloth silk stretch=15 bend=0.05 damping=0.01 ipc=true pins=0,2"
+            " area_density=0.35 margin=0.005 self_collision=true graph=",
+            doc_adv,
+        )
+        self.assertIn(
+            "tet_fem gel_pinned youngs=6000 poisson=0.35 density=1100 damping=0.05 pins=0,3 graph=",
+            doc_adv,
+        )
+        self.assertIn(
+            "tet_fem gel_undamped youngs=5000 poisson=0.3 density=1000 damping=0 pins=1,2 graph=",
+            doc_adv,
+        )
+        self.assertIn(
+            'rod tether points="0,1,0;0.2,0.9,0.1;0.5,0.8,0" radius=0.012 density=1400'
+            " stretch=0.0001 bend=0.002 twist=0.003 pins=0,2",
+            doc_adv,
+        )
+
+        # 3. Verify `_extract_world_extras_from_lines` -> `_physics_lines` lossless round-trip.
+        def _lex_line(raw: str) -> list[tuple[str | None, str]]:
+            tokens: list[str] = []
+            buf: list[str] = []
+            in_q = False
+            esc = False
+            for ch in raw.strip():
+                if esc:
+                    buf.append(ch)
+                    esc = False
+                elif ch == "\\" and in_q:
+                    buf.append(ch)
+                    esc = True
+                elif ch == '"':
+                    buf.append(ch)
+                    in_q = not in_q
+                elif ch.isspace() and not in_q:
+                    if buf:
+                        tokens.append("".join(buf))
+                        buf = []
+                else:
+                    buf.append(ch)
+            if buf:
+                tokens.append("".join(buf))
+            out: list[tuple[str | None, str]] = []
+            for tok in tokens:
+                if "=" in tok and not tok.startswith('"'):
+                    k, v = tok.split("=", 1)
+                    out.append((k, _unquote_kerf(v)))
+                else:
+                    out.append((None, _unquote_kerf(tok)))
+            return out
+
+        synthetic_view = {"lines": [_lex_line(line) for line in doc_adv.splitlines() if line.strip()]}
+        parsed_extras = _extract_world_extras_from_lines(synthetic_view, "main")
+        self.assertIn("physics", parsed_extras)
+        assert w_adv.physics is not None
+        self.assertEqual(
+            _physics_lines(parsed_extras["physics"], depth=2),
+            _physics_lines(w_adv.physics, depth=2),
+        )
+
+    def test_wave1_rigid_body_vel_ang_vel_pose_and_extended_colliders(self) -> None:
+        half_turn_y = SE3.from_quat_xyzw(
+            (0.0, math.sin(math.pi / 4.0), 0.0, math.cos(math.pi / 4.0)),
+            t=(0.5, 1.25, -0.75),
+        )
+        w = (
+            World(fps=60.0, duration_s=1.0)
+            .add_rigid(
+                "cap_dyn",
+                pose=half_turn_y,
+                vel=(1.2, -0.5, 0.3),
+                ang_vel=(0.0, 3.5, -1.0),
+                mass=2.0,
+                collider=kpy.Collider.capsule(0.08, 0.4),
+            )
+            .add_rigid(
+                "mug",
+                pos=(0.0, 0.3, 0.2),
+                linear_vel=(-0.4, 0.0, 0.2),
+                angular_vel=(0.1, 0.2, 0.3),
+                mass=0.6,
+                collider=kpy.Collider.cup(0.09, 0.075, 0.16, 0.015),
+            )
+            .add_rigid(
+                "ramp",
+                pos=(0.0, 0.0, 0.0),
+                mass=0.0,
+                collider=kpy.Collider.plane((0.0, 0.866025, 0.5), 0.25),
+                is_static=True,
+            )
+        )
+        doc = w.to_kerf()
+        cap_entry = w.physics_domains[0]
+        self.assertEqual(cap_entry["pos"], [0.5, 1.25, -0.75])
+        self.assertAlmostEqual(cap_entry["q_wxyz"][0], math.cos(math.pi / 4.0), places=6)
+        self.assertAlmostEqual(cap_entry["q_wxyz"][2], math.sin(math.pi / 4.0), places=6)
+        self.assertEqual(cap_entry["vel"], [1.2, -0.5, 0.3])
+        self.assertEqual(cap_entry["omega"], [0.0, 3.5, -1.0])
+        self.assertIn('body cap_dyn pos=0.5,1.25,-0.75 q=', doc)
+        self.assertIn('vel=1.2,-0.5,0.3 omega=0,3.5,-1 mass=2', doc)
+        self.assertIn('shape="capsule:0.08,0.4"', doc)
+        self.assertIn('body mug pos=0,0.3,0.2 q=1,0,0,0 vel=-0.4,0,0.2 omega=0.1,0.2,0.3 mass=0.6', doc)
+        self.assertIn('shape="cup:0.09,0.075,0.16,0.015"', doc)
+        self.assertIn('body ramp pos=0,0,0 q=1,0,0,0 vel=0,0,0 omega=0,0,0 mass=0', doc)
+        self.assertIn('shape="plane:0,0.866025,0.5,0.25"', doc)
+        self.assertIn("static=true", doc)
+
+    def test_wave1_multi_instance_domains_preserved_without_overwriting(self) -> None:
+        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+        w = (
+            World(fps=60.0, duration_s=1.0)
+            .add_rigid("body_1", pos=(0.0, 1.0, 0.0), collider=kpy.Collider.sphere(0.1))
+            .add_rigid("body_2", pos=(0.5, 1.0, 0.0), collider=kpy.Collider.capsule(0.05, 0.3))
+            .add_fluid("fluid_1", dims=(8, 8, 8), advection="covector_flow_map:4", open_top=False)
+            .add_fluid("fluid_2", dims=(10, 12, 10), turbulence="wave_packet_sgs", use_mgpcg=False)
+            .add_mpm("mpm_1", box_geo, material=kpy.MpmLiquid(), integrator="explicit_apic")
+            .add_mpm("mpm_2", box_geo, material=kpy.MpmSand(), integrator="implicit_cg:24,1e-4", flip_ratio=0.5)
+            .add_cloth("cloth_1", grid_geo, use_ipc=True, area_density=0.2, self_collision=True)
+            .add_cloth("cloth_2", grid_geo, use_ipc=False, contact_margin=0.01)
+            .add_fracture("frac_1", box_geo, glue_strength=40.0)
+            .add_fracture("frac_2", box_geo, glue_strength=120.0)
+            .add_tet_fem("tet_1", box_geo, youngs=3000.0, poisson=0.3)
+            .add_tet_fem("tet_2", box_geo, youngs=9000.0, poisson=0.4)
+            .add_rod("rod_1", points=[(0.0, 0.8, 0.0), (0.3, 0.8, 0.0)], pinned_nodes=(0,))
+            .add_rod("rod_2", points=[(0.0, 0.5, 0.0), (0.2, 0.6, 0.0), (0.4, 0.5, 0.0)], pinned_nodes=(0, 2))
+            .add_articulation("arm_1", urdf="<robot name='r1'/>", use_hydroelastic=True)
+            .add_articulation("arm_2", urdf="<robot name='r2'/>", enable_self_collision=True, hydroelastic_modulus=1e4)
+        )
+        expected_ids = [
+            "body_1", "body_2",
+            "fluid_1", "fluid_2",
+            "mpm_1", "mpm_2",
+            "cloth_1", "cloth_2",
+            "frac_1", "frac_2",
+            "tet_1", "tet_2",
+            "rod_1", "rod_2",
+            "arm_1", "arm_2",
+        ]
+        self.assertEqual([d["id"] for d in w.physics_domains], expected_ids)
+        doc = w.to_kerf()
+        for did in expected_ids:
+            self.assertIn(f" {did} ", doc)
+
+        # Updating an existing id replaces only that entry and preserves every other instance.
+        w.add_fluid("fluid_1", dims=(6, 6, 6), density_dissipation=0.1)
+        self.assertEqual([d["id"] for d in w.physics_domains], expected_ids)
+        fl1 = next(d for d in w.physics_domains if d["id"] == "fluid_1")
+        fl2 = next(d for d in w.physics_domains if d["id"] == "fluid_2")
+        self.assertEqual(fl1["dims"], [6, 6, 6])
+        self.assertEqual(fl1["density_dissipation"], 0.1)
+        self.assertEqual(fl2["dims"], [10, 12, 10])
+
+    def test_wave1_validation_rejects_out_of_range_and_malformed_specs(self) -> None:
+        box_geo = kpy.Geo.box(size=(0.2, 0.2, 0.2), divs=(1, 1, 1))
+        grid_geo = kpy.Geo.grid(0.4, 0.4, 3, 3)
+        w = World(fps=60.0, duration_s=1.0)
+
+        with self.assertRaises(ValueError):
+            kpy.FluidAdvection.covector_flow_map(0)
+        with self.assertRaises(ValueError):
+            kpy.FluidAdvection.coerce("covector_flow_map:0")
+        with self.assertRaises(ValueError):
+            kpy.FluidAdvection.coerce("bogus")
+        with self.assertRaises(ValueError):
+            kpy.FluidTurbulence.coerce("wave_packet_sgs:0.1,0.2")
+        with self.assertRaises(ValueError):
+            kpy.FluidTurbulence.coerce("symplectic_reservoir_sgs:0.1,0.2,0.3,0.4,maybe,0")
+        with self.assertRaises(ValueError):
+            kpy.FluidTurbulence.symplectic_reservoir_sgs(seed=-1)
+        with self.assertRaises(ValueError):
+            kpy.MpmIntegrator.implicit_cg(0, 1e-4)
+        with self.assertRaises(ValueError):
+            kpy.MpmIntegrator.implicit_cg(16, 0.0)
+        with self.assertRaises(ValueError):
+            kpy.MpmIntegrator.coerce("implicit_cg:bad")
+
+        with self.assertRaises(ValueError):
+            w.add_fluid("f_bad_d", density_dissipation=-0.1)
+        with self.assertRaises(ValueError):
+            w.add_fluid("f_bad_c", temperature_cooling=-0.5)
+        with self.assertRaises(ValueError):
+            w.add_mpm("m_bad_sp", box_geo, particle_spacing=0.0)
+        with self.assertRaises(ValueError):
+            w.add_mpm("m_bad_fl", box_geo, flip_ratio=1.2)
+        with self.assertRaises(ValueError):
+            w.add_mpm("m_bad_mu", box_geo, boundary_friction=-0.1)
+        with self.assertRaises(ValueError):
+            w.add_mpm("m_bad_cfl", box_geo, cfl=0.0)
+        with self.assertRaises(ValueError):
+            w.add_cloth("c_bad_rho", grid_geo, area_density=0.0)
+        with self.assertRaises(ValueError):
+            w.add_cloth("c_bad_m", grid_geo, contact_margin=-0.01)
+        with self.assertRaises(ValueError):
+            w.add_cloth("c_bad_pin", grid_geo, pinned_vertices=(-1,))
+        with self.assertRaises(ValueError):
+            w.add_articulation("a_bad_hm", hydroelastic_modulus=0.0)
+        with self.assertRaises(ValueError):
+            w.add_tet_fem("t_bad_damp", box_geo, damping=-0.01)
+        with self.assertRaises(ValueError):
+            w.add_tet_fem("t_bad_pin", box_geo, pinned_vertices=(-1,))
+        with self.assertRaises(ValueError):
+            w.add_rod("r_bad_pin", points=[(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)], pinned_nodes=(-1,))
+
 
 if __name__ == "__main__":
     unittest.main()

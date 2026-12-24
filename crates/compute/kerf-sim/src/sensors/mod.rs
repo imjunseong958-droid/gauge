@@ -69,6 +69,8 @@ impl SensorRng {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ForceTorqueSpec {
     pub name: String,
+    #[serde(default)]
+    pub articulation_index: usize,
     pub link_index: usize,
     #[serde(default)]
     pub local_pose: Se3,
@@ -152,6 +154,8 @@ pub fn sample_force_torque(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TactileArraySpec {
     pub name: String,
+    #[serde(default)]
+    pub articulation_index: usize,
     pub link_index: usize,
     #[serde(default)]
     pub local_pose: Se3,
@@ -281,6 +285,8 @@ pub fn sample_tactile_from_patches(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImuSpec {
     pub name: String,
+    #[serde(default)]
+    pub articulation_index: usize,
     pub link_index: usize,
     #[serde(default)]
     pub local_pose: Se3,
@@ -379,6 +385,8 @@ impl ImuState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LidarSpec {
     pub name: String,
+    #[serde(default)]
+    pub articulation_index: usize,
     /// Optional articulation link index to mount the LiDAR onto (static world pose if `None`).
     #[serde(default)]
     pub mount_link: Option<usize>,
@@ -586,6 +594,7 @@ mod tests {
 
         let ft_spec = ForceTorqueSpec {
             name: "ankle_ft".into(),
+            articulation_index: 0,
             link_index: 0,
             local_pose: Se3::IDENTITY,
             force_noise_std: 0.0,
@@ -601,6 +610,7 @@ mod tests {
 
         let tac_spec = TactileArraySpec {
             name: "sole_pad".into(),
+            articulation_index: 0,
             link_index: 0,
             local_pose: Se3::IDENTITY,
             rows: 4,
@@ -621,6 +631,7 @@ mod tests {
         let art = make_contact_leg();
         let spec = ImuSpec {
             name: "trunk_imu".into(),
+            articulation_index: 0,
             link_index: 0,
             local_pose: Se3::IDENTITY,
             accel_noise_std: 0.01,
@@ -662,6 +673,7 @@ mod tests {
         let bvh = TriangleBvh::build(&cube.positions, &tris);
         let spec = LidarSpec {
             name: "front_lidar".into(),
+            articulation_index: 0,
             mount_link: None,
             pose: Se3::from_translation([0.0, 0.3, 0.0]),
             h_beams: 32,

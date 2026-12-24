@@ -45,6 +45,7 @@ pub fn stereo_camera_pair(
                 fov_y_deg,
                 eye,
                 target,
+                mount_articulation: 0,
                 mount_link,
                 mount_offset: Se3::from_translation([-half, 0.0, 0.0]),
             },
@@ -55,6 +56,7 @@ pub fn stereo_camera_pair(
                 fov_y_deg,
                 eye,
                 target,
+                mount_articulation: 0,
                 mount_link,
                 mount_offset: Se3::from_translation([half, 0.0, 0.0]),
             },
@@ -78,6 +80,7 @@ pub fn stereo_camera_pair(
                 fov_y_deg,
                 eye: shift(-half, eye),
                 target: shift(-half, target),
+                mount_articulation: 0,
                 mount_link: None,
                 mount_offset: Se3::IDENTITY,
             },
@@ -88,6 +91,7 @@ pub fn stereo_camera_pair(
                 fov_y_deg,
                 eye: shift(half, eye),
                 target: shift(half, target),
+                mount_articulation: 0,
                 mount_link: None,
                 mount_offset: Se3::IDENTITY,
             },
@@ -186,7 +190,10 @@ impl MultimodalSensorRig {
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                sample_force_torque(s, &env.articulation, step_seed.wrapping_add(i as u64))
+                let art = env
+                    .articulation_at(s.articulation_index)
+                    .unwrap_or(&env.articulation);
+                sample_force_torque(s, art, step_seed.wrapping_add(i as u64))
             })
             .collect();
 
@@ -194,13 +201,23 @@ impl MultimodalSensorRig {
             .spec
             .tactile
             .iter()
-            .map(|s| sample_tactile_array(s, &env.articulation))
+            .map(|s| {
+                let art = env
+                    .articulation_at(s.articulation_index)
+                    .unwrap_or(&env.articulation);
+                sample_tactile_array(s, art)
+            })
             .collect();
 
         let imus = self
             .imu_states
             .iter_mut()
-            .map(|imu| imu.sample(&env.articulation, dt))
+            .map(|imu| {
+                let art = env
+                    .articulation_at(imu.spec.articulation_index)
+                    .unwrap_or(&env.articulation);
+                imu.sample(art, dt)
+            })
             .collect();
 
         let lidars = if self.spec.lidars.is_empty() {
@@ -212,10 +229,10 @@ impl MultimodalSensorRig {
                 .iter()
                 .enumerate()
                 .map(|(i, l)| {
-                    let world_pose = match l
-                        .mount_link
-                        .and_then(|li| env.articulation.link_poses().get(li).copied())
-                    {
+                    let world_pose = match l.mount_link.and_then(|li| {
+                        env.articulation_at(l.articulation_index)
+                            .and_then(|art| art.link_poses().get(li).copied())
+                    }) {
                         Some(lp) => lp.compose(&l.pose),
                         None => l.pose,
                     };
@@ -231,14 +248,21 @@ impl MultimodalSensorRig {
                 .collect()
         };
 
-        // Record contact patches as synchronized foley audio events.
-        let new_events = contact_patches_to_foley(
+        // Record contact patches across ALL articulations as synchronized foley audio events.
+        self.foley_events.extend(contact_patches_to_foley(
             env.time_sec,
             dt,
             env.articulation.contacts(),
             contact_material,
-        );
-        self.foley_events.extend(new_events);
+        ));
+        for extra in &env.extra_articulations {
+            self.foley_events.extend(contact_patches_to_foley(
+                env.time_sec,
+                dt,
+                extra.domain.contacts(),
+                contact_material,
+            ));
+        }
 
         // Record dynamic rigid-prop impact impulses (e.g. ground or prop-prop bounces).
         if env.step_index > 0 && self.prev_prop_vels.len() == env.props.len() {
@@ -301,6 +325,14 @@ impl MultimodalSensorRig {
             tactile,
             imus,
             lidars,
+        }
+    }
+
+    /// Append newly emitted RBD fracture [`BreakEvent`]s to the synchronized foley timeline.
+    pub fn record_fracture_breaks(&mut self, events: &[BreakEvent], material: ModalMaterial) {
+        if !events.is_empty() {
+            self.foley_events
+                .extend(break_events_to_foley(events, material));
         }
     }
 
@@ -405,12 +437,16 @@ fn extract_collider_acoustic_bodies(
             kerf_sim::acoustics::collider_body_from_rigid(body, mat)
         })
         .collect();
-    if let Some(mp) = env.multiphysics.as_ref()
-        && let Some((spec, state)) = mp.cloth.as_ref()
-        && let Some(cb) =
-            kerf_sim::acoustics::collider_body_from_surface(spec, state, ModalMaterial::Wood)
-    {
-        bodies.push(cb);
+    if let Some(mp) = env.multiphysics.as_ref() {
+        for c in &mp.cloths {
+            if let Some(cb) = kerf_sim::acoustics::collider_body_from_surface(
+                &c.domain.spec,
+                &c.domain.state,
+                ModalMaterial::Wood,
+            ) {
+                bodies.push(cb);
+            }
+        }
     }
     bodies
 }
@@ -446,7 +482,8 @@ pub fn multiphysics_to_foley(
     let dur = dt.max(0.015);
     let mut out = Vec::new();
 
-    if let Some(mpm) = mp.mpm.as_ref() {
+    for mpm_named in &mp.mpms {
+        let mpm = &mpm_named.domain;
         let particles = mpm.particles();
         if !particles.is_empty() {
             let mut ke = 0.0f64;
@@ -488,7 +525,8 @@ pub fn multiphysics_to_foley(
         }
     }
 
-    if let Some(fluid) = mp.fluid.as_ref() {
+    for fluid_named in &mp.fluids {
+        let fluid = &fluid_named.domain.grid;
         let density = fluid.density_slice();
         let mut active_cells = 0usize;
         let mut density_sum = 0.0f64;
@@ -507,13 +545,21 @@ pub fn multiphysics_to_foley(
                 duration_sec: dur,
                 kinetic_energy: energy,
                 splash_rate: 18.0,
-                position: [0.0, 0.5, 0.0],
+                position: [
+                    f64::from(fluid.cfg.origin[0])
+                        + 0.5 * nx as f64 * f64::from(fluid.cfg.voxel_size),
+                    f64::from(fluid.cfg.origin[1])
+                        + 0.5 * ny as f64 * f64::from(fluid.cfg.voxel_size),
+                    f64::from(fluid.cfg.origin[2])
+                        + 0.5 * nz as f64 * f64::from(fluid.cfg.voxel_size),
+                ],
                 viscosity: 0.30,
             });
         }
     }
 
-    if let Some((spec, state)) = mp.cloth.as_ref() {
+    for cloth_named in &mp.cloths {
+        let (spec, state) = (&cloth_named.domain.spec, &cloth_named.domain.state);
         let mut v2_sum = 0.0f64;
         let mut free_n = 0usize;
         let mut center = [0.0f64; 3];
@@ -683,32 +729,53 @@ fn build_env_dynamic_solids(env: &SimEnv) -> Vec<kerf_sim::DynamicSolid> {
     use kerf_sim::world::Collider;
 
     let mut solids = Vec::new();
-    for (li, j) in env.articulation.skeleton.joints.iter().enumerate() {
-        let pose = env.articulation.link_poses()[li];
-        let twist = env.articulation.link_twists()[li];
-        for col in j.all_colliders() {
-            let geometry = match col.shape {
-                LinkShape::Sphere { radius } => SolidGeometry::Sphere { radius },
-                LinkShape::Box { half_extents } => SolidGeometry::Box { half_extents },
-                LinkShape::Capsule { radius, length } => SolidGeometry::Capsule { radius, length },
-            };
-            solids.push(DynamicSolid {
-                owner: SolidOwner::ArticulationLink {
-                    articulation: 0,
-                    link: li,
-                },
-                geometry,
-                pose: pose.compose(&col.local_pose),
-                twist,
-                friction: col.friction,
-                drag_coeff: 1.0,
-            });
-        }
+    let push_art =
+        |solids: &mut Vec<DynamicSolid>, ai: usize, art: &kerf_sim::ArticulationState| {
+            for (li, j) in art.skeleton.joints.iter().enumerate() {
+                let pose = art.link_poses()[li];
+                let twist = art.link_twists()[li];
+                for col in j.all_colliders() {
+                    let geometry = match col.shape {
+                        LinkShape::Sphere { radius } => SolidGeometry::Sphere { radius },
+                        LinkShape::Box { half_extents } => SolidGeometry::Box { half_extents },
+                        LinkShape::Capsule { radius, length } => {
+                            SolidGeometry::Capsule { radius, length }
+                        }
+                    };
+                    solids.push(DynamicSolid {
+                        owner: SolidOwner::ArticulationLink {
+                            articulation: ai,
+                            link: li,
+                        },
+                        geometry,
+                        pose: pose.compose(&col.local_pose),
+                        twist,
+                        friction: col.friction,
+                        drag_coeff: 1.0,
+                    });
+                }
+            }
+        };
+    push_art(&mut solids, 0, &env.articulation);
+    for (ei, extra) in env.extra_articulations.iter().enumerate() {
+        push_art(&mut solids, ei + 1, &extra.domain);
     }
     for (pi, body) in env.props.iter().enumerate() {
         let geom = match body.collider {
             Collider::Sphere { radius } => Some(SolidGeometry::Sphere { radius }),
             Collider::Box { half_extents } => Some(SolidGeometry::Box { half_extents }),
+            Collider::Capsule { radius, length } => Some(SolidGeometry::Capsule { radius, length }),
+            Collider::Cup {
+                outer_radius,
+                inner_radius,
+                height,
+                bottom_thickness,
+            } => Some(SolidGeometry::Cup {
+                outer_radius,
+                inner_radius,
+                height,
+                bottom_thickness,
+            }),
             _ => None,
         };
         if let Some(geometry) = geom {
@@ -741,14 +808,22 @@ fn inject_solid_reactions_into_env(
         }
         let m_added = r.added_mass.max(0.0);
         match solid.owner {
-            SolidOwner::ArticulationLink { link, .. } => {
-                if let Some(j) = env.articulation.skeleton.joints.get(link) {
+            SolidOwner::ArticulationLink { articulation, link } => {
+                let art_opt = if articulation == 0 {
+                    Some(&mut env.articulation)
+                } else {
+                    env.extra_articulations
+                        .get_mut(articulation - 1)
+                        .map(|n| &mut n.domain)
+                };
+                if let Some(art) = art_opt
+                    && let Some(j) = art.skeleton.joints.get(link)
+                {
                     let m_link = j.inertia.mass.max(1e-3);
                     let alpha = m_link / (m_link + m_added);
                     let f = [0, 1, 2].map(|k| r.linear_impulse[k] * alpha / dt);
                     let t = [0, 1, 2].map(|k| r.angular_impulse[k] * alpha / dt);
-                    env.articulation
-                        .add_external_wrench_world(link, [t[0], t[1], t[2], f[0], f[1], f[2]]);
+                    art.add_external_wrench_world(link, [t[0], t[1], t[2], f[0], f[1], f[2]]);
                 }
             }
             SolidOwner::RigidBody(bi) => {
@@ -785,13 +860,14 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
     }
     let can_batch = envs.iter().all(|e| {
         e.field_kernel.is_none()
+            && e.mpm_field_kernels.iter().all(Option::is_none)
             && e.multiphysics.as_ref().is_some_and(|w| {
-                w.mpm.is_some()
-                    && w.fluid.is_none()
-                    && w.cloth.is_none()
+                w.mpms.len() == 1
+                    && w.fluids.is_empty()
+                    && w.cloths.is_empty()
                     && w.rods.is_empty()
                     && w.tet_bodies.is_empty()
-                    && w.fracture.is_none()
+                    && w.fractures.is_empty()
             })
     });
     if !can_batch {
@@ -810,14 +886,21 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
         return None;
     }
     let dt = (1.0 / fps) / (substeps as f64);
-    let mut mpm_batch: Vec<kerf_sim::mpm::MpmSolver> = envs
-        .iter_mut()
-        .filter_map(|e| e.multiphysics.as_mut().and_then(|w| w.mpm.take()))
-        .collect();
+    let mut mpm_ids: Vec<String> = Vec::with_capacity(envs.len());
+    let mut mpm_batch: Vec<kerf_sim::mpm::MpmSolver> = Vec::with_capacity(envs.len());
+    for e in envs.iter_mut() {
+        if let Some(w) = e.multiphysics.as_mut()
+            && w.mpms.len() == 1
+        {
+            let named = w.mpms.remove(0);
+            mpm_ids.push(named.id);
+            mpm_batch.push(named.domain);
+        }
+    }
     if mpm_batch.len() != envs.len() {
-        for (env, mpm) in envs.iter_mut().zip(mpm_batch) {
+        for ((env, id), mpm) in envs.iter_mut().zip(mpm_ids).zip(mpm_batch) {
             if let Some(ref mut w) = env.multiphysics {
-                w.mpm = Some(mpm);
+                w.mpms.push(kerf_sim::NamedDomain::new(id, mpm));
             }
         }
         return None;
@@ -854,9 +937,9 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
         }
     }
     if !all_ok {
-        for (env, mpm) in envs.iter_mut().zip(mpm_batch) {
+        for ((env, id), mpm) in envs.iter_mut().zip(mpm_ids).zip(mpm_batch) {
             if let Some(ref mut w) = env.multiphysics {
-                w.mpm = Some(mpm);
+                w.mpms.push(kerf_sim::NamedDomain::new(id, mpm));
             }
         }
         return None;
@@ -877,9 +960,9 @@ pub(crate) fn step_vec_env_mpm_coupled_batch(
         .enumerate()
         .map(|(i, env)| env.step(actions.get(i).unwrap_or(&default_action)))
         .collect();
-    for (env, mpm) in envs.iter_mut().zip(mpm_batch) {
+    for ((env, id), mpm) in envs.iter_mut().zip(mpm_ids).zip(mpm_batch) {
         if let Some(ref mut w) = env.multiphysics {
-            w.mpm = Some(mpm);
+            w.mpms.push(kerf_sim::NamedDomain::new(id, mpm));
         }
     }
     match results {
@@ -904,8 +987,15 @@ pub fn sync_env_arena_snapshot(env: &SimEnv) -> kerf_sim::WorldArena {
     let mut coupled = env.multiphysics.clone().unwrap_or_default();
     coupled.gravity = env.spec.gravity;
     coupled.articulations.clear();
-    coupled.articulations.push(env.articulation.clone());
+    coupled.articulations.push(kerf_sim::NamedDomain::new(
+        env.primary_articulation_id.clone(),
+        env.articulation.clone(),
+    ));
+    coupled
+        .articulations
+        .extend(env.extra_articulations.iter().cloned());
     coupled.rigid_bodies = env.props.clone();
+    coupled.rigid_body_ids = env.spec.props.iter().map(|p| p.name.clone()).collect();
     arena.sync_from_coupled(&coupled, dt, env.step_index as u32, env.time_sec);
     arena
 }
@@ -948,11 +1038,14 @@ mod tests {
         );
         let spec = EnvSpec {
             name: "foot_bot".into(),
-            skeleton: None,
-            urdf_xml: Some(FOOT_URDF.into()),
-            mesh_graph: None,
-            base_pose: Se3::IDENTITY,
-            initial_q: vec![0.0],
+            articulations: vec![kerf_sim::NamedDomain::new(
+                "foot_bot",
+                crate::env::EnvArticulationSpec {
+                    urdf_xml: Some(FOOT_URDF.into()),
+                    initial_q: vec![0.0],
+                    ..Default::default()
+                },
+            )],
             props: vec![EnvPropSpec {
                 name: "target_box".into(),
                 entity_id: 1001,
@@ -961,6 +1054,9 @@ mod tests {
                 },
                 mass: 1.0,
                 initial_pos: [0.0, 0.25, 1.5],
+                initial_rot: kerf_geom::lie::Quat::IDENTITY,
+                initial_linear_vel: [0.0; 3],
+                initial_angular_vel: [0.0; 3],
                 color: [0.8, 0.2, 0.2],
                 friction: 0.5,
                 restitution: 0.2,
@@ -971,6 +1067,7 @@ mod tests {
                 ior: 1.5,
                 sss_mfp: [0.0; 3],
             }],
+            static_planes: Vec::new(),
             ground_y: 0.0,
             gravity: [0.0, -9.81, 0.0],
             fps: 24.0,
@@ -986,15 +1083,15 @@ mod tests {
             sensors: SensorSuiteSpec::default(),
             record_foley: false,
             foley_material: "concrete".into(),
-            mpm: None,
-            fluid: None,
-            cloth: None,
+            mpms: Vec::new(),
+            fluids: Vec::new(),
+            cloths: Vec::new(),
             rods: Vec::new(),
+            fractures: Vec::new(),
+            tet_fems: Vec::new(),
             field_wrangle: None,
             field_params: [0.0; 8],
             acoustic_emitters: Vec::new(),
-            use_hydroelastic: false,
-            loop_constraints: Vec::new(),
             transport: crate::transport::TransportConfig::default(),
         };
 
@@ -1004,6 +1101,7 @@ mod tests {
         let rig_spec = SensorSuiteSpec {
             force_torque: vec![ForceTorqueSpec {
                 name: "foot_ft".into(),
+                articulation_index: 0,
                 link_index: 1,
                 local_pose: Se3::IDENTITY,
                 force_noise_std: 0.0,
@@ -1011,6 +1109,7 @@ mod tests {
             }],
             tactile: vec![TactileArraySpec {
                 name: "foot_pad".into(),
+                articulation_index: 0,
                 link_index: 1,
                 local_pose: Se3::IDENTITY,
                 rows: 4,
@@ -1020,6 +1119,7 @@ mod tests {
             }],
             imus: vec![ImuSpec {
                 name: "foot_imu".into(),
+                articulation_index: 0,
                 link_index: 1,
                 local_pose: Se3::IDENTITY,
                 accel_noise_std: 0.005,
@@ -1029,6 +1129,7 @@ mod tests {
             }],
             lidars: vec![LidarSpec {
                 name: "front_lidar".into(),
+                articulation_index: 0,
                 mount_link: None,
                 pose: Se3::from_translation([0.0, 0.25, 0.0]),
                 h_beams: 24,
@@ -1174,6 +1275,9 @@ mod tests {
                 shape: PropShapeSpec::Box { half_extents: half },
                 mass,
                 initial_pos: pos,
+                initial_rot: kerf_geom::lie::Quat::IDENTITY,
+                initial_linear_vel: [0.0; 3],
+                initial_angular_vel: [0.0; 3],
                 color: [0.6, 0.6, 0.6],
                 friction: 0.5,
                 restitution: 0.2,
@@ -1194,6 +1298,7 @@ mod tests {
             fov_y_deg: 55.0,
             eye: [-0.8, 1.2, 1.4],
             target: [0.2, 0.6, -0.4],
+            mount_articulation: 0,
             mount_link: None,
             mount_offset: Se3::IDENTITY,
         }];

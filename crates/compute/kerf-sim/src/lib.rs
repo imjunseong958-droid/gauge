@@ -86,9 +86,9 @@ pub use cache::{
     SurfaceStepDrive, SurfaceTimeline, SurfaceVbdHook, WorldTimeline,
 };
 pub use coupling::{
-    couple_cloth_with_solids, couple_rod_with_solids, step_rigid_bodies_xpbd,
-    CoupledMultiphysicsWorld, CouplingStepReport, DynamicSolid, SolidGeometry, SolidOwner,
-    SolidReaction, SolidSample,
+    couple_cloth_with_solids, couple_rod_with_solids, step_rigid_bodies_xpbd, CoupledClothDomain,
+    CoupledFluidDomain, CoupledMultiphysicsWorld, CouplingStepReport, DynamicSolid, NamedDomain,
+    SolidGeometry, SolidOwner, SolidReaction, SolidSample,
 };
 pub use diff_rollout::{
     apply_saltation_adjoint, apply_saltation_forward, backprop_surface_rollout,

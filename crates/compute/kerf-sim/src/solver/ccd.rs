@@ -26,6 +26,16 @@ fn collider_min_extent(col: &Collider, depth: usize) -> f64 {
             .min(half_extents[1])
             .min(half_extents[2])
             .max(1e-4),
+        Collider::Capsule { radius, .. } => radius.max(1e-4),
+        Collider::Cup {
+            outer_radius,
+            inner_radius,
+            bottom_thickness,
+            ..
+        } => (outer_radius - inner_radius)
+            .abs()
+            .min(*bottom_thickness)
+            .max(1e-4),
         Collider::ConvexHull {
             bounding_radius, ..
         } => (0.5 * bounding_radius).max(1e-4),
@@ -52,6 +62,24 @@ fn body_support_radius<S: SimScalar>(body: &DynBody<'_, S>, dir: [f64; 3], depth
             dot(ax, dir).abs() * half_extents[0]
                 + dot(ay, dir).abs() * half_extents[1]
                 + dot(az, dir).abs() * half_extents[2]
+        }
+        Collider::Capsule { radius, length } => {
+            let [_, _, az] = rot.to_basis();
+            radius + 0.5 * length.max(0.0) * dot(az, dir).abs()
+        }
+        Collider::Cup {
+            outer_radius,
+            height,
+            ..
+        } => {
+            let local_d = rot.inverse().rotate_vec(dir);
+            let radial = (local_d[0] * local_d[0] + local_d[2] * local_d[2]).sqrt() * outer_radius;
+            let vertical = if local_d[1] > 0.0 {
+                local_d[1] * height
+            } else {
+                0.0
+            };
+            (radial + vertical).max(0.0)
         }
         Collider::ConvexHull {
             vertices,
@@ -254,6 +282,64 @@ fn swept_toi_vs_static<S: SimScalar>(
                 }
             }
             best
+        }
+        Collider::Capsule { radius, length } => {
+            let obs_pose = Se3::new(obs.rot.to_quat(), val3(obs.trans));
+            let obs_inv = obs_pose.inverse();
+            let lp0 = obs_inv.apply_point(p0);
+            let lp1 = obs_inv.apply_point(p1);
+            let seg = sub(lp1, lp0);
+            let mut t = 0.0_f64;
+            for _ in 0..32 {
+                let pt = add(lp0, scale(seg, t));
+                let clearance =
+                    crate::world::capsule_sdf_and_normal(pt, *radius, *length).0 - r_min;
+                if clearance <= 1e-4 {
+                    return (t > 0.0).then_some((t, radius.max(1e-3)));
+                }
+                let dt_step = (clearance / disp_len.max(1e-12)).max(1e-3);
+                t += dt_step;
+                if t >= 1.0 {
+                    break;
+                }
+            }
+            None
+        }
+        Collider::Cup {
+            outer_radius,
+            inner_radius,
+            height,
+            bottom_thickness,
+        } => {
+            let obs_pose = Se3::new(obs.rot.to_quat(), val3(obs.trans));
+            let obs_inv = obs_pose.inverse();
+            let lp0 = obs_inv.apply_point(p0);
+            let lp1 = obs_inv.apply_point(p1);
+            let seg = sub(lp1, lp0);
+            let wall_thick = (outer_radius - inner_radius)
+                .abs()
+                .min(*bottom_thickness)
+                .max(1e-3);
+            let mut t = 0.0_f64;
+            for _ in 0..32 {
+                let pt = add(lp0, scale(seg, t));
+                let clearance = crate::world::cup_sdf(
+                    pt,
+                    *outer_radius,
+                    *inner_radius,
+                    *height,
+                    *bottom_thickness,
+                ) - r_min;
+                if clearance <= 1e-4 {
+                    return (t > 0.0).then_some((t, wall_thick));
+                }
+                let dt_step = (clearance / disp_len.max(1e-12)).max(1e-3);
+                t += dt_step;
+                if t >= 1.0 {
+                    break;
+                }
+            }
+            None
         }
         Collider::ConvexHull {
             bounding_radius, ..
@@ -597,7 +683,11 @@ pub(super) fn collide_particle_body(
                 }
             }
         }
-        Collider::ConvexHull { .. } | Collider::Compound(_) | Collider::SignedDistanceField(_) => {
+        Collider::ConvexHull { .. }
+        | Collider::Compound(_)
+        | Collider::SignedDistanceField(_)
+        | Collider::Capsule { .. }
+        | Collider::Cup { .. } => {
             extended_contacts::collide_particle_extended(p, prev_pos, body, bounce, depth);
         }
     }

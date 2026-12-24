@@ -618,6 +618,8 @@ impl SurfaceTimeline {
                             }
                         }
                         Collider::Box { .. }
+                        | Collider::Capsule { .. }
+                        | Collider::Cup { .. }
                         | Collider::TriangleMesh(_)
                         | Collider::ConvexHull { .. }
                         | Collider::Compound(_)
@@ -684,6 +686,8 @@ impl SurfaceTimeline {
                             });
                         }
                         Collider::Box { .. }
+                        | Collider::Capsule { .. }
+                        | Collider::Cup { .. }
                         | Collider::TriangleMesh(_)
                         | Collider::ConvexHull { .. }
                         | Collider::Compound(_)
@@ -1676,11 +1680,14 @@ mod tests {
             .with_streamed_obstacles();
 
         let mut coupled = crate::coupling::CoupledMultiphysicsWorld::default();
-        coupled.rods.push(CosseratRod::straight(
-            [0.0, 1.0, 0.0],
-            [0.5, 1.0, 0.0],
-            4,
-            CosseratRodConfig::default(),
+        coupled.rods.push(crate::coupling::NamedDomain::new(
+            "rod_0",
+            CosseratRod::straight(
+                [0.0, 1.0, 0.0],
+                [0.5, 1.0, 0.0],
+                4,
+                CosseratRodConfig::default(),
+            ),
         ));
 
         let digest = 0x5068_6173_6536_0001u64;

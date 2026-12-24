@@ -85,49 +85,26 @@ impl SolidGeometry {
                 (phi, n)
             }
             Self::Capsule { radius, length } => {
-                let half = 0.5 * length.max(0.0);
-                let diff = [p[0], p[1], p[2] - p[2].clamp(-half, half)];
-                (len3(diff) - *radius, normalize_or(diff, [0.0, 1.0, 0.0]))
+                crate::world::capsule_sdf_and_normal(p, *radius, *length)
             }
             Self::Cup {
                 outer_radius,
                 inner_radius,
                 height,
                 bottom_thickness,
-            } => {
-                let f = |q| cup_sdf(q, *outer_radius, *inner_radius, *height, *bottom_thickness);
-                let eps = 1e-4;
-                let g = [
-                    f([p[0] + eps, p[1], p[2]]) - f([p[0] - eps, p[1], p[2]]),
-                    f([p[0], p[1] + eps, p[2]]) - f([p[0], p[1] - eps, p[2]]),
-                    f([p[0], p[1], p[2] + eps]) - f([p[0], p[1], p[2] - eps]),
-                ];
-                (f(p), normalize_or(g, [0.0, 1.0, 0.0]))
-            }
+            } => crate::world::cup_sdf_and_normal(
+                p,
+                *outer_radius,
+                *inner_radius,
+                *height,
+                *bottom_thickness,
+            ),
             Self::SparseSdf(sdf) => (
                 sdf.sample(p),
                 normalize_or(sdf.gradient(p), [0.0, 1.0, 0.0]),
             ),
         }
     }
-}
-
-/// Analytical SDF for an open-top cylindrical cup (CSG difference: outer cylinder minus inner cavity).
-#[inline]
-fn cup_sdf(p: [f64; 3], r_out: f64, r_in: f64, height: f64, bottom: f64) -> f64 {
-    let r_xz = (p[0] * p[0] + p[2] * p[2]).sqrt();
-    // Outer cylinder: r <= r_out, 0 <= y <= height
-    let d_out_r = r_xz - r_out;
-    let d_out_y = (p[1] - height).max(-p[1]);
-    let d_outer = (d_out_r.max(0.0).hypot(d_out_y.max(0.0))) + d_out_r.max(d_out_y).min(0.0);
-
-    // Inner open-top cavity: r <= r_in, y >= bottom (extends open above y = height)
-    let d_in_r = r_xz - r_in;
-    let d_in_y = bottom - p[1];
-    let d_cavity = (d_in_r.max(0.0).hypot(d_in_y.max(0.0))) + d_in_r.max(d_in_y).min(0.0);
-
-    // Solid cup = outer \ cavity => max(d_outer, -d_cavity)
-    d_outer.max(-d_cavity)
 }
 
 /// Sampled signed-distance + rigid surface velocity query at a world point.
@@ -421,27 +398,82 @@ pub fn couple_rod_with_solids(
     reactions
 }
 
+/// Canonical named container for a physical domain box participating in a multiphysics world
+/// (EPHS Box wrapper enabling multi-instance heterogeneous worlds and ID-addressed Dirac ports).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NamedDomain<T> {
+    pub id: String,
+    pub domain: T,
+}
+
+impl<T> NamedDomain<T> {
+    pub fn new(id: impl Into<String>, domain: T) -> Self {
+        Self {
+            id: id.into(),
+            domain,
+        }
+    }
+}
+
+/// Eulerian MAC fluid domain bundled with its own smoke/fire emitters.
+#[derive(Clone, Debug)]
+pub struct CoupledFluidDomain {
+    pub grid: FluidGrid,
+    pub emitters: Vec<FluidEmitter>,
+}
+
+impl CoupledFluidDomain {
+    pub fn new(grid: FluidGrid, emitters: Vec<FluidEmitter>) -> Self {
+        Self { grid, emitters }
+    }
+}
+
+/// Deformable DEC soft-surface / cloth domain carrying per-domain IPC & contact settings.
+#[derive(Clone, Debug)]
+pub struct CoupledClothDomain {
+    pub spec: SurfaceMeshSpec,
+    pub state: SurfaceState,
+    pub contact_margin: f64,
+    /// When `true`, step with IPC barrier + CCD + Contact AL-SSN; when `false`, step with
+    /// variational DEC solver + unilateral obstacle/solid contact projection.
+    pub use_ipc: bool,
+    /// Enable triangle-level IPC self-collision when `use_ipc` is `true`.
+    pub self_collision: bool,
+}
+
+impl CoupledClothDomain {
+    pub fn new(spec: SurfaceMeshSpec, state: SurfaceState) -> Self {
+        Self {
+            spec,
+            state,
+            contact_margin: 0.015,
+            use_ipc: true,
+            self_collision: false,
+        }
+    }
+}
+
 /// Unified two-way multiphysics orchestrator coupling articulations, rigid bodies, MPM,
 /// Eulerian fluid/pyro, deformable cloth, 3D Tet FEM bodies, 1D Cosserat rods, and RBD fracture
 /// through a single dynamic SDF field.
 #[derive(Clone, Debug)]
 pub struct CoupledMultiphysicsWorld {
-    pub articulations: Vec<ArticulationState>,
+    pub articulations: Vec<NamedDomain<ArticulationState>>,
     pub rigid_bodies: Vec<RigidBody>,
+    /// Parallel domain IDs aligned with [`Self::rigid_bodies`] (empty slots default to `"rigid_{i}"`).
+    pub rigid_body_ids: Vec<String>,
     /// Additional scripted or custom-geometry solids (e.g. hollow `Cup`, `SparseSdf` obstacles).
     pub extra_solids: Vec<DynamicSolid>,
     pub static_colliders: Vec<Collider>,
-    pub mpm: Option<MpmSolver>,
-    pub fluid: Option<FluidGrid>,
-    pub fluid_emitters: Vec<FluidEmitter>,
-    pub cloth: Option<(SurfaceMeshSpec, SurfaceState)>,
-    pub tet_bodies: Vec<(crate::tet::TetMeshSpec, crate::tet::TetState)>,
-    pub rods: Vec<CosseratRod>,
-    pub fracture: Option<crate::fracture::FractureWorld>,
+    pub mpms: Vec<NamedDomain<MpmSolver>>,
+    pub fluids: Vec<NamedDomain<CoupledFluidDomain>>,
+    pub cloths: Vec<NamedDomain<CoupledClothDomain>>,
+    pub tet_bodies: Vec<NamedDomain<(crate::tet::TetMeshSpec, crate::tet::TetState)>>,
+    pub rods: Vec<NamedDomain<CosseratRod>>,
+    pub fractures: Vec<NamedDomain<crate::fracture::FractureWorld>>,
     pub gravity: [f64; 3],
-    pub cloth_contact_margin: f64,
-    /// Enable triangle-level IPC self-collision for the coupled cloth surface.
-    pub cloth_self_collision: bool,
+    /// Default unilateral contact margin for Tet FEM and newly attached continua (meters).
+    pub contact_margin: f64,
     /// Optional power-conserving Port-Hamiltonian coupling ports solved via zero-shot Dirac–Schur.
     pub phs_ports: Vec<crate::port_hamiltonian::CouplingPort>,
 }
@@ -451,29 +483,79 @@ impl Default for CoupledMultiphysicsWorld {
         Self {
             articulations: Vec::new(),
             rigid_bodies: Vec::new(),
+            rigid_body_ids: Vec::new(),
             extra_solids: Vec::new(),
             static_colliders: Vec::new(),
-            mpm: None,
-            fluid: None,
-            fluid_emitters: Vec::new(),
-            cloth: None,
+            mpms: Vec::new(),
+            fluids: Vec::new(),
+            cloths: Vec::new(),
             tet_bodies: Vec::new(),
             rods: Vec::new(),
-            fracture: None,
+            fractures: Vec::new(),
             gravity: [0.0, -9.81, 0.0],
-            cloth_contact_margin: 0.015,
-            cloth_self_collision: false,
+            contact_margin: 0.015,
             phs_ports: Vec::new(),
         }
     }
 }
 
 impl CoupledMultiphysicsWorld {
+    /// Push a rigid body together with its domain `id`, keeping `rigid_body_ids` aligned.
+    pub fn add_rigid_body_named(&mut self, id: impl Into<String>, body: RigidBody) -> usize {
+        while self.rigid_body_ids.len() < self.rigid_bodies.len() {
+            let idx = self.rigid_body_ids.len();
+            self.rigid_body_ids.push(format!("rigid_{idx}"));
+        }
+        let idx = self.rigid_bodies.len();
+        self.rigid_bodies.push(body);
+        self.rigid_body_ids.push(id.into());
+        idx
+    }
+
+    /// Return the declared domain ID for `rigid_bodies[index]`, if assigned.
+    pub fn rigid_body_id(&self, index: usize) -> Option<&str> {
+        self.rigid_body_ids.get(index).map(String::as_str)
+    }
+
+    /// Look up a rigid body index by its declared domain ID.
+    pub fn find_rigid_body(&self, id: &str) -> Option<usize> {
+        self.rigid_body_ids.iter().position(|s| s == id)
+    }
+
+    pub fn find_articulation(&self, id: &str) -> Option<usize> {
+        self.articulations.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_mpm(&self, id: &str) -> Option<usize> {
+        self.mpms.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_fluid(&self, id: &str) -> Option<usize> {
+        self.fluids.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_cloth(&self, id: &str) -> Option<usize> {
+        self.cloths.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_tet(&self, id: &str) -> Option<usize> {
+        self.tet_bodies.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_rod(&self, id: &str) -> Option<usize> {
+        self.rods.iter().position(|d| d.id == id)
+    }
+
+    pub fn find_fracture(&self, id: &str) -> Option<usize> {
+        self.fractures.iter().position(|d| d.id == id)
+    }
+
     /// Gather the current frame's unified [`DynamicSolid`] field from all articulations, rigid
     /// bodies, and custom/SDF solids.
     pub fn build_dynamic_solids(&self) -> Vec<DynamicSolid> {
         let mut solids = Vec::new();
-        for (ai, art) in self.articulations.iter().enumerate() {
+        for (ai, art_named) in self.articulations.iter().enumerate() {
+            let art = &art_named.domain;
             for (li, j) in art.skeleton.joints.iter().enumerate() {
                 if let Some(col) = j.collider {
                     let link_pose = art.link_poses()[li];
@@ -511,6 +593,21 @@ impl CoupledMultiphysicsWorld {
                 Collider::Box { half_extents } => SolidGeometry::Box {
                     half_extents: *half_extents,
                 },
+                Collider::Capsule { radius, length } => SolidGeometry::Capsule {
+                    radius: *radius,
+                    length: *length,
+                },
+                Collider::Cup {
+                    outer_radius,
+                    inner_radius,
+                    height,
+                    bottom_thickness,
+                } => SolidGeometry::Cup {
+                    outer_radius: *outer_radius,
+                    inner_radius: *inner_radius,
+                    height: *height,
+                    bottom_thickness: *bottom_thickness,
+                },
                 Collider::SignedDistanceField(sdf) => SolidGeometry::SparseSdf(Arc::clone(sdf)),
                 _ => continue,
             };
@@ -534,7 +631,7 @@ impl CoupledMultiphysicsWorld {
             self.articulations
                 .iter()
                 .take(n)
-                .map(|a| a.skeleton.joints.len())
+                .map(|a| a.domain.skeleton.joints.len())
                 .sum::<usize>()
         };
         match owner {
@@ -567,36 +664,39 @@ impl CoupledMultiphysicsWorld {
             return Err("coupled multiphysics step dt must be finite and > 0".to_owned());
         }
         for art in &mut self.articulations {
-            art.refresh_kinematics();
+            art.domain.refresh_kinematics();
         }
         let solids = self.build_dynamic_solids();
         let mut total_reactions = vec![SolidReaction::default(); solids.len()];
         let mut report = CouplingStepReport::default();
 
         // 1. MPM <-> DynamicSolids two-way coupling (ZeroModel explicit APIC, or Geode for ImplicitCg)
-        if let Some(mpm) = &mut self.mpm {
-            let (mpm_reactions, residual, used_geode) = mpm
+        for mpm_named in &mut self.mpms {
+            let (mpm_reactions, residual, used_geode) = mpm_named
+                .domain
                 .step_coupled_with_accelerator(dt, &solids, Some(accel.as_ref()))
-                .map_err(|e| format!("coupled MPM step failed: {e}"))?;
-            (report.mpm_momentum_residual, report.mpm_used_geode) = (residual, used_geode);
+                .map_err(|e| format!("coupled MPM `{}` step failed: {e}", mpm_named.id))?;
+            report.mpm_momentum_residual = report.mpm_momentum_residual.max(residual);
+            report.mpm_used_geode |= used_geode;
             report.mpm_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &mpm_reactions);
         }
 
         // 2. FluidGrid (2-domain pressure routing + Track 10 Metriplectic SGS) <-> DynamicSolids
-        if let Some(fluid) = &mut self.fluid {
-            let (fluid_reactions, used_geode) = fluid.step_coupled_with_accelerator(
-                &self.fluid_emitters,
+        for fluid_named in &mut self.fluids {
+            let fdom = &mut fluid_named.domain;
+            let (fluid_reactions, used_geode) = fdom.grid.step_coupled_with_accelerator(
+                &fdom.emitters,
                 dt as f32,
                 &solids,
                 accel.as_ref(),
             );
-            report.fluid_used_geode = used_geode;
+            report.fluid_used_geode |= used_geode;
             report.fluid_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &fluid_reactions);
         }
 
-        // 3. Soft-surface / Cloth (Dirac-Schur PHS ports + Contact AL-SSN + IPC L-BFGS)
+        // 3. Soft-surface / Cloth (Dirac-Schur PHS ports + per-cloth IPC AL-SSN or DEC variational)
         let ipc_planes: Vec<crate::ipc::IpcObstacle> = self
             .static_colliders
             .iter()
@@ -611,11 +711,15 @@ impl CoupledMultiphysicsWorld {
                 _ => None,
             })
             .collect();
+        let step_flicks = ((dt * kerf_model::time::FLICKS_PER_SECOND as f64).round() as i64).max(1);
         let mut phs_integrated_rigid = false;
-        if let Some((spec, state)) = &mut self.cloth {
-            let mut cloth_spec = spec.clone();
+        for (ci, cloth_named) in self.cloths.iter_mut().enumerate() {
+            let cloth = &mut cloth_named.domain;
+            let mut cloth_spec = cloth.spec.clone();
             cloth_spec.gravity = self.gravity;
-            if !self.phs_ports.is_empty() && !self.rigid_bodies.is_empty() {
+            cloth_spec.step_flicks = step_flicks;
+            let mut this_cloth_phs = false;
+            if ci == 0 && !self.phs_ports.is_empty() && !self.rigid_bodies.is_empty() {
                 let phs_bodies: Vec<_> = self
                     .rigid_bodies
                     .iter()
@@ -633,7 +737,7 @@ impl CoupledMultiphysicsWorld {
                 if let Ok(mut phs) = crate::port_hamiltonian::CoupledPhsWorld::new(
                     phs_bodies,
                     cloth_spec.clone(),
-                    state.clone(),
+                    cloth.state.clone(),
                     self.phs_ports.clone(),
                 ) {
                     phs.gravity = self.gravity;
@@ -644,7 +748,7 @@ impl CoupledMultiphysicsWorld {
                         400,
                         1e-10,
                     ) {
-                        *state = phs.surface_state;
+                        cloth.state = phs.surface_state;
                         for (rb, pb) in self.rigid_bodies.iter_mut().zip(&phs.bodies) {
                             if rb.is_dynamic() {
                                 (rb.pose.trans, rb.twist.v) = (pb.position, pb.velocity);
@@ -653,66 +757,110 @@ impl CoupledMultiphysicsWorld {
                         (report.dirac_schur_used, report.dirac_schur_basis_rank) =
                             (true, ds_rep.basis_rank);
                         phs_integrated_rigid = true;
+                        this_cloth_phs = true;
                     }
                 }
             }
-            if !phs_integrated_rigid || !ipc_planes.is_empty() {
-                let ipc_cfg = crate::ipc::IpcConfig {
-                    d_hat: self.cloth_contact_margin.max(1e-3),
-                    kappa: 250.0,
-                    enable_self_collision: self.cloth_self_collision,
-                    ccd_eta: 0.85,
-                    ..Default::default()
-                };
+            if !this_cloth_phs || !ipc_planes.is_empty() {
                 let opt_cfg = crate::accel::OptimizeConfig {
                     max_iters: 24,
                     grad_tol: 1e-4,
                     require_monotone_descent: true,
                 };
                 let ctx = crate::accel::SolveContext::default();
-                let lbfgs_fb = Arc::new(crate::accel::LbfgsPhysicsOptimizer::default());
-                let geode_driver = accel.is_active().then(|| {
-                    crate::ipc::build_surface_ipc_driver(
+                if cloth.use_ipc {
+                    let ipc_cfg = crate::ipc::IpcConfig {
+                        d_hat: cloth.contact_margin.max(1e-3),
+                        kappa: 250.0,
+                        enable_self_collision: cloth.self_collision,
+                        ccd_eta: 0.85,
+                        ..Default::default()
+                    };
+                    let lbfgs_fb = Arc::new(crate::accel::LbfgsPhysicsOptimizer::default());
+                    let geode_driver = accel.is_active().then(|| {
+                        crate::ipc::build_surface_ipc_driver(
+                            &cloth_spec,
+                            &ipc_planes,
+                            Arc::clone(accel),
+                            Arc::clone(&lbfgs_fb) as Arc<dyn crate::accel::PhysicsOptimizer>,
+                            true,
+                        )
+                    });
+                    let active_opt: &dyn crate::accel::PhysicsOptimizer =
+                        geode_driver.as_ref().map_or(lbfgs_fb.as_ref(), |d| d);
+                    let run_ipc = |opt: &dyn crate::accel::PhysicsOptimizer| {
+                        crate::ipc::step_surface_ipc_with_contact_al(
+                            &cloth_spec,
+                            &cloth.state,
+                            dt,
+                            &ipc_planes,
+                            opt,
+                            (ipc_cfg, &opt_cfg, &ctx),
+                            accel.as_ref(),
+                        )
+                    };
+                    if let Ok((next, outcome, al_opt)) =
+                        run_ipc(active_opt).or_else(|_| run_ipc(lbfgs_fb.as_ref()))
+                    {
+                        cloth.state = next;
+                        report.cloth_used_geode |= geode_driver.is_some() && !outcome.fallback_used;
+                        if let Some(al) = al_opt {
+                            report.contact_ssn_used = true;
+                            report.contact_ssn_patch_augmentations += al.patch_augmentations;
+                            report.contact_ssn_ritz_injections += al.ritz_injections;
+                        }
+                    }
+                } else {
+                    let prev_pos = cloth.state.positions.clone();
+                    let opt =
+                        crate::accel::default_physics_optimizer(accel.is_active().then_some(accel));
+                    if let Ok(outcome) = crate::surface::step_surface_variational(
                         &cloth_spec,
-                        &ipc_planes,
-                        Arc::clone(accel),
-                        Arc::clone(&lbfgs_fb) as Arc<dyn crate::accel::PhysicsOptimizer>,
-                        true,
-                    )
-                });
-                let active_opt: &dyn crate::accel::PhysicsOptimizer =
-                    geode_driver.as_ref().map_or(lbfgs_fb.as_ref(), |d| d);
-                let run_ipc = |opt: &dyn crate::accel::PhysicsOptimizer| {
-                    crate::ipc::step_surface_ipc_with_contact_al(
-                        &cloth_spec,
-                        state,
-                        dt,
-                        &ipc_planes,
-                        opt,
-                        (ipc_cfg, &opt_cfg, &ctx),
-                        accel.as_ref(),
-                    )
-                };
-                if let Ok((next, outcome, al_opt)) =
-                    run_ipc(active_opt).or_else(|_| run_ipc(lbfgs_fb.as_ref()))
-                {
-                    *state = next;
-                    report.cloth_used_geode = geode_driver.is_some() && !outcome.fallback_used;
-                    if let Some(al) = al_opt {
-                        report.contact_ssn_used = true;
-                        report.contact_ssn_patch_augmentations = al.patch_augmentations;
-                        report.contact_ssn_ritz_injections = al.ritz_injections;
+                        &mut cloth.state,
+                        opt.as_ref(),
+                        &opt_cfg,
+                        &ctx,
+                    ) {
+                        report.cloth_used_geode |= accel.is_active()
+                            && outcome.source.kind != crate::accel::SolverBackendKind::ZeroModel;
+                    }
+                    if !self.static_colliders.is_empty() {
+                        let static_obs: Vec<crate::obstacle::SurfaceObstacle> = self
+                            .static_colliders
+                            .iter()
+                            .map(|col| crate::obstacle::SurfaceObstacle {
+                                collider: col.clone(),
+                                rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                                trans: [0.0; 3],
+                                friction: 0.4,
+                                margin: cloth.contact_margin.max(1e-4),
+                                active: true,
+                            })
+                            .collect();
+                        crate::obstacle::project_obstacles(
+                            &cloth_spec,
+                            &prev_pos,
+                            &mut cloth.state,
+                            &static_obs,
+                            &static_obs,
+                        );
                     }
                 }
             }
-            let cloth_reactions =
-                couple_cloth_with_solids(spec, state, &solids, dt, self.cloth_contact_margin);
+            let cloth_reactions = couple_cloth_with_solids(
+                &cloth.spec,
+                &mut cloth.state,
+                &solids,
+                dt,
+                cloth.contact_margin,
+            );
             report.cloth_to_solid_impulse_norm +=
                 accumulate_reactions(&mut total_reactions, &cloth_reactions);
         }
 
         // 4. 1D Cosserat Rods (Domain 2 SPD warm-start + XPBD polish) <-> DynamicSolids
-        for rod in &mut self.rods {
+        for rod_named in &mut self.rods {
+            let rod = &mut rod_named.domain;
             report.rods_used_geode |=
                 rod.step_with_accelerator(dt, &self.static_colliders, accel.as_ref());
             let rod_reactions = couple_rod_with_solids(rod, &solids, dt);
@@ -723,7 +871,7 @@ impl CoupledMultiphysicsWorld {
         // 4b. 3D Volumetric Stable Neo-Hookean Tet FEM <-> DynamicSolids
         if !self.tet_bodies.is_empty() {
             let tet_ipc = (!ipc_planes.is_empty()).then_some(crate::ipc::IpcConfig {
-                d_hat: self.cloth_contact_margin.max(1e-3),
+                d_hat: self.contact_margin.max(1e-3),
                 kappa: 500.0,
                 enable_self_collision: false,
                 ccd_eta: 0.85,
@@ -734,7 +882,8 @@ impl CoupledMultiphysicsWorld {
                 grad_tol: 1e-4,
                 require_monotone_descent: true,
             };
-            for (spec, state) in &mut self.tet_bodies {
+            for tet_named in &mut self.tet_bodies {
+                let (spec, state) = &mut tet_named.domain;
                 let mut tspec = spec.clone();
                 tspec.gravity = self.gravity;
                 if let Ok((_, used)) = crate::tet::step_tet_fem_with_accelerator(
@@ -753,26 +902,28 @@ impl CoupledMultiphysicsWorld {
                     state,
                     &solids,
                     dt,
-                    self.cloth_contact_margin,
+                    self.contact_margin,
                 );
                 report.tet_to_solid_impulse_norm += accumulate_reactions(&mut total_reactions, &tr);
             }
         }
 
-        // 4c. Voronoi RBD Fracture World (Native 6-DOF structural equilibrium + GJK/EPA)
-        if let Some(fw) = &mut self.fracture {
+        // 4c. Voronoi RBD Fracture Worlds (Native 6-DOF structural equilibrium + GJK/EPA)
+        for (fi, fw_named) in self.fractures.iter_mut().enumerate() {
+            let fw = &mut fw_named.domain;
             let prev_breaks = fw.break_events.len();
             fw.step_with_accelerator(accel.as_ref());
             let new_breaks = &fw.break_events[prev_breaks..];
-            report.fracture_breaks_this_step = new_breaks.len();
+            report.fracture_breaks_this_step += new_breaks.len();
+            let base_id = (fi as u32) * 1000;
             for ev in new_breaks {
                 report.impulse_events.push(crate::arena::ArenaImpulseEvent {
                     time_sec: ev.time.seconds(),
                     pos: ev.anchor,
                     normal: [0.0, 1.0, 0.0],
                     impulse_ns: ev.impulse,
-                    body_a: (ev.piece_a.max(0) + 1) as u32,
-                    body_b: (ev.piece_b.max(0) + 1) as u32,
+                    body_a: base_id + (ev.piece_a.max(0) + 1) as u32,
+                    body_b: base_id + (ev.piece_b.max(0) + 1) as u32,
                     material_tag: 0,
                     kind: crate::arena::ArenaEventKind::FractureBreak,
                 });
@@ -817,7 +968,8 @@ impl CoupledMultiphysicsWorld {
             let i_added = 0.4 * m_added * r_char * r_char;
             match solid.owner {
                 SolidOwner::ArticulationLink { articulation, link } => {
-                    if let Some(art) = self.articulations.get_mut(articulation) {
+                    if let Some(art_named) = self.articulations.get_mut(articulation) {
+                        let art = &mut art_named.domain;
                         let m_link = art
                             .skeleton
                             .joints
@@ -863,9 +1015,10 @@ impl CoupledMultiphysicsWorld {
         }
 
         // 6. Step articulations & dynamic rigid bodies via full XPBD `step_world` (exact OBB/
-        //    Capsule/Convex/Mesh contact manifolds, Coulomb friction, rotational inertia & events).
+        //    Capsule/Cup/Convex/Mesh contact manifolds, Coulomb friction, rotational inertia & events).
         for art in &mut self.articulations {
-            art.step(dt, &self.static_colliders, &mut self.rigid_bodies);
+            art.domain
+                .step(dt, &self.static_colliders, &mut self.rigid_bodies);
         }
         if !phs_integrated_rigid {
             let rigid_events = step_rigid_bodies_xpbd(
@@ -990,7 +1143,7 @@ mod tests {
         };
 
         let mut world = CoupledMultiphysicsWorld {
-            mpm: Some(mpm),
+            mpms: vec![NamedDomain::new("liquid", mpm)],
             extra_solids: vec![cup],
             ..Default::default()
         };
@@ -1073,8 +1226,10 @@ mod tests {
 
         let debris = RigidBody::dynamic_sphere([0.10, 0.7, 0.0], [0.0; 3], 0.16, 0.4);
         let mut world = CoupledMultiphysicsWorld {
-            fluid: Some(fluid),
-            fluid_emitters: vec![emitter],
+            fluids: vec![NamedDomain::new(
+                "blast",
+                CoupledFluidDomain::new(fluid, vec![emitter]),
+            )],
             rigid_bodies: vec![debris],
             gravity: [0.0; 3],
             ..Default::default()
@@ -1154,26 +1309,26 @@ mod tests {
         cloth_spec.area_density = 4.0;
         cloth_spec.stretch_stiffness = 15.0;
         let cloth_state = cloth_spec.initial_state();
+        let mut cloth_dom = CoupledClothDomain::new(cloth_spec, cloth_state);
+        cloth_dom.contact_margin = 0.03;
 
         let mut world = CoupledMultiphysicsWorld {
-            articulations: vec![art],
-            cloth: Some((cloth_spec, cloth_state)),
+            articulations: vec![NamedDomain::new("lifter", art)],
+            cloths: vec![NamedDomain::new("sheet", cloth_dom)],
             gravity: [0.0, -9.81, 0.0],
-            cloth_contact_margin: 0.03,
+            contact_margin: 0.03,
             ..Default::default()
         };
 
-        let qd_before = world.articulations[0].qd[0];
+        let qd_before = world.articulations[0].domain.qd[0];
         let mut cloth_imp = 0.0;
         for _ in 0..10 {
             let rep = world.step(1.0 / 120.0).unwrap();
             cloth_imp += rep.cloth_to_solid_impulse_norm;
         }
-        let max_cloth_y = world
-            .cloth
-            .as_ref()
-            .unwrap()
-            .1
+        let max_cloth_y = world.cloths[0]
+            .domain
+            .state
             .positions
             .iter()
             .map(|p| p[1])
@@ -1187,9 +1342,9 @@ mod tests {
             "rising gripper link should lift cloth vertices: max_y={max_cloth_y}"
         );
         assert!(
-            world.articulations[0].qd[0] < qd_before,
+            world.articulations[0].domain.qd[0] < qd_before,
             "cloth load must decelerate rising gripper link: before={qd_before}, after={}",
-            world.articulations[0].qd[0]
+            world.articulations[0].domain.qd[0]
         );
     }
 
@@ -1208,7 +1363,7 @@ mod tests {
         );
         let body = RigidBody::dynamic_sphere([0.0, 0.35, 0.0], [0.0, 2.5, 0.0], 0.15, 0.5);
         let mut world = CoupledMultiphysicsWorld {
-            rods: vec![rod],
+            rods: vec![NamedDomain::new("rod_0", rod)],
             rigid_bodies: vec![body],
             gravity: [0.0; 3],
             ..Default::default()
@@ -1229,8 +1384,6 @@ mod tests {
 
     #[test]
     fn robin_added_mass_stabilizes_light_body_and_resolves_rigid_rigid_bounce() {
-        // Ultra-light sphere (mass = 0.02 kg) immersed in dense MPM liquid (particle density 1000).
-        // Explicit velocity kick without Robin added-mass impedance diverges; Robin keeps speed bounded.
         let mut mpm = MpmSolver::new(MpmConfig {
             dims: [14, 14, 14],
             voxel_size: 0.1,
@@ -1248,14 +1401,13 @@ mod tests {
             .unwrap();
 
         let light = RigidBody::dynamic_sphere([0.0, 0.5, 0.0], [0.0, 0.2, 0.0], 0.12, 0.02);
-        // Second dynamic sphere colliding head-on with a third sphere in free space.
         let mut s_a = RigidBody::dynamic_sphere([-0.45, 0.9, 0.0], [3.0, 0.0, 0.0], 0.1, 1.0);
         let mut s_b = RigidBody::dynamic_sphere([-0.28, 0.9, 0.0], [-3.0, 0.0, 0.0], 0.1, 1.0);
         s_a.restitution = 0.9;
         s_b.restitution = 0.9;
 
         let mut world = CoupledMultiphysicsWorld {
-            mpm: Some(mpm),
+            mpms: vec![NamedDomain::new("water", mpm)],
             rigid_bodies: vec![light, s_a, s_b],
             gravity: [0.0, -9.81, 0.0],
             ..Default::default()
@@ -1309,24 +1461,26 @@ mod tests {
         for v in &mut cloth_state.velocities {
             v[1] = -2.0;
         }
-        // Two overlapping dynamic spheres beneath the cloth: before fixing `v_before` scoping,
-        // the second sphere inherited the first sphere's velocity change and double-counted impulse.
+        let mut cloth_dom = CoupledClothDomain::new(cloth_spec, cloth_state);
+        cloth_dom.contact_margin = 0.02;
+
         let s1 = RigidBody::dynamic_sphere([-0.05, 0.36, 0.0], [0.0; 3], 0.16, 1.0);
         let s2 = RigidBody::dynamic_sphere([0.05, 0.36, 0.0], [0.0; 3], 0.16, 1.0);
         let mut world = CoupledMultiphysicsWorld {
             rigid_bodies: vec![s1, s2],
-            cloth: Some((cloth_spec, cloth_state)),
+            cloths: vec![NamedDomain::new("cloth_0", cloth_dom)],
             gravity: [0.0; 3],
-            cloth_contact_margin: 0.02,
+            contact_margin: 0.02,
             ..Default::default()
         };
         let p_cloth_0: f64 = {
-            let (spec, st) = world.cloth.as_ref().unwrap();
-            let m = spec.operator().mass();
-            st.velocities
+            let c = &world.cloths[0].domain;
+            let m = c.spec.operator().mass();
+            c.state
+                .velocities
                 .iter()
                 .enumerate()
-                .map(|(i, v)| spec.area_density * m[i] * v[1])
+                .map(|(i, v)| c.spec.area_density * m[i] * v[1])
                 .sum()
         };
         let rep = world.step(1.0 / 120.0).unwrap();
@@ -1336,12 +1490,13 @@ mod tests {
             "coupled solver must emit structured impulse_events for foley/arena"
         );
         let p_cloth_1: f64 = {
-            let (spec, st) = world.cloth.as_ref().unwrap();
-            let m = spec.operator().mass();
-            st.velocities
+            let c = &world.cloths[0].domain;
+            let m = c.spec.operator().mass();
+            c.state
+                .velocities
                 .iter()
                 .enumerate()
-                .map(|(i, v)| spec.area_density * m[i] * v[1])
+                .map(|(i, v)| c.spec.area_density * m[i] * v[1])
                 .sum()
         };
         let p_solids_1: f64 = world
@@ -1349,7 +1504,6 @@ mod tests {
             .iter()
             .map(|b| (1.0 / b.inv_mass) * b.twist.v[1])
             .sum();
-        // Total momentum cannot exceed initial cloth momentum magnitude due to double counting.
         assert!(
             (p_cloth_1 + p_solids_1 - p_cloth_0).abs() < 0.35 * p_cloth_0.abs() + 1e-3,
             "multi-solid cloth contact momentum drift too large: p0={p_cloth_0}, p1_cloth={p_cloth_1}, p1_solids={p_solids_1}"
@@ -1393,14 +1547,14 @@ mod tests {
         .unwrap();
         let art = ArticulationState::new(skel, ArticulationConfig::default());
         let mut world = CoupledMultiphysicsWorld {
-            mpm: Some(mpm),
-            articulations: vec![art],
+            mpms: vec![NamedDomain::new("mpm_0", mpm)],
+            articulations: vec![NamedDomain::new("paddle", art)],
             gravity: [0.0, -9.81, 0.0],
             ..Default::default()
         };
         for _ in 0..10 {
             world.step(1.0 / 120.0).unwrap();
-            let qd = world.articulations[0].qd[0];
+            let qd = world.articulations[0].domain.qd[0];
             assert!(
                 qd.is_finite() && qd.abs() < 60.0,
                 "Robin impedance must bound lightweight articulation link velocity: qd={qd}"
@@ -1474,10 +1628,9 @@ mod tests {
             for v in &mut cloth_state.velocities {
                 v[1] = -2.5;
             }
-            // Free rigid body well away from cloth (stays purely ZeroModel).
+            let mut cloth_dom = CoupledClothDomain::new(cloth_spec, cloth_state);
+            cloth_dom.contact_margin = 0.02;
             let free_rigid = RigidBody::dynamic_sphere([1.5, 1.0, 0.0], [0.0; 3], 0.1, 1.0);
-            // Articulated robot link placed right under the falling cloth (ZeroModel ABA
-            // that receives two-way Robin contact impulse and becomes a Geode ContactBoundary).
             let mut skel = Skeleton::new("contact_arm");
             skel.add_joint(JointSpec {
                 name: "end_effector".into(),
@@ -1499,7 +1652,6 @@ mod tests {
             .unwrap();
             let art = ArticulationState::new(skel, ArticulationConfig::default());
 
-            // Small MPM block (ZeroModel explicit continuum particles — never GEODE nodes).
             let mut mpm = MpmSolver::new(MpmConfig {
                 dims: [8, 8, 8],
                 voxel_size: 0.15,
@@ -1515,7 +1667,6 @@ mod tests {
             }
             mpm.seed_from_geo(&cube, 0.08, 1000.0, [0.0; 3]).unwrap();
 
-            // Small Eulerian fluid grid (unified Geode Grade-0 coarse-brick domain).
             let fluid = FluidGrid::new(FluidConfig {
                 dims: [6, 6, 6],
                 voxel_size: 0.2,
@@ -1525,18 +1676,20 @@ mod tests {
             .unwrap();
 
             CoupledMultiphysicsWorld {
-                articulations: vec![art],
+                articulations: vec![NamedDomain::new("contact_arm", art)],
                 rigid_bodies: vec![free_rigid],
-                mpm: Some(mpm),
-                fluid: Some(fluid),
-                cloth: Some((cloth_spec, cloth_state)),
+                mpms: vec![NamedDomain::new("mpm_block", mpm)],
+                fluids: vec![NamedDomain::new(
+                    "plume",
+                    CoupledFluidDomain::new(fluid, Vec::new()),
+                )],
+                cloths: vec![NamedDomain::new("cloth_0", cloth_dom)],
                 gravity: [0.0, -9.81, 0.0],
-                cloth_contact_margin: 0.02,
+                contact_margin: 0.02,
                 ..Default::default()
             }
         };
 
-        // 1. Zero-model path: cloth uses built-in VBD fallback and fluid uses built-in MGPCG.
         let mut world_zm = make_world();
         let zero: Arc<dyn PhysicsAccelerator> = Arc::new(ZeroModelAccelerator);
         let rep_zm = world_zm.step_with_accelerator(1.0 / 120.0, &zero).unwrap();
@@ -1546,8 +1699,6 @@ mod tests {
         );
         assert!(rep_zm.cloth_to_solid_impulse_norm > 1e-4);
 
-        // 2. Installed accelerator path: cloth AND obstacle-coupled 3D fluid route through Domain 2
-        //    (`cloth_used_geode && fluid_used_geode`), while ABA robot & explicit MPM stay ZeroModel.
         let accel: Arc<dyn PhysicsAccelerator> = Arc::new(MockCoupledAccel);
 
         let mut world_geode = make_world();
@@ -1570,29 +1721,18 @@ mod tests {
             "robot-cloth contact must emit ArenaImpulseEvents with canonical entity_ids"
         );
 
-        // 3. Sync into WorldArena with step report and verify contradiction-free 2-domain contract.
         let mut arena = WorldArena::default();
         arena.sync_from_coupled_with_report(&world_geode, &rep_geode, dt, 1, dt);
         let summary = arena.dispatch_summary();
-        assert_eq!(
-            summary.zero_model_bodies, 1,
-            "uncontacted free rigid stays ZeroModel"
-        );
-        assert_eq!(
-            summary.geode_bodies, 1,
-            "only the contacted ABA robot link (matching arena_entity_id) enters Geode as ContactBoundary"
-        );
+        assert_eq!(summary.zero_model_bodies, 1);
+        assert_eq!(summary.geode_bodies, 1);
         assert_eq!(summary.articulation_contact_boundaries, 1);
         assert_eq!(summary.articulation_aba_only_links, 0);
-        assert_eq!(summary.geode_nodes, 9, "3x3 cloth vertices");
-        assert!(
-            summary.zero_model_nodes > 0,
-            "explicit MPM particles stay ZeroModel (never promoted to GEODE nodes)"
-        );
+        assert_eq!(summary.geode_nodes, 9);
+        assert!(summary.zero_model_nodes > 0);
         assert!(summary.geode_fluid_grid_active);
         assert_eq!(arena.grid_solver_domain(), ArenaSolverDomain::Geode);
 
-        // Live active-domain operator builder executes directly on the synced arena.
         let (active_op, active_map_live) = arena
             .build_geode_active_operator(&[], &[], accel.as_ref())
             .expect("active operator must build on active arena")
@@ -1607,13 +1747,10 @@ mod tests {
                 .zip(&out_probe)
                 .map(|(a, b)| a * b)
                 .sum::<f64>()
-                > 0.0,
-            "active arena operator must be strictly SPD"
+                > 0.0
         );
 
         let (graph, map) = arena.to_geode_active_graph(&[]);
-        // 9 cloth DynamicDof nodes + 1 pinned linear ContactBoundary node for the contacted ABA
-        // link (no wasted angular node for a pinned boundary).
         assert_eq!(graph.num_nodes, summary.geode_nodes + summary.geode_bodies);
         assert_eq!(
             map.node_roles
@@ -1629,13 +1766,11 @@ mod tests {
                 .count(),
             1
         );
-        // Verify the contacted entity_id matches `arena_entity_id(ArticulationLink { 0, 0 })`.
         let expected_art_eid = world_geode.arena_entity_id(SolidOwner::ArticulationLink {
             articulation: 0,
             link: 0,
         });
         assert_eq!(arena.obs_out.events[0].body_a, expected_art_eid);
-        // Body 0 is free_rigid (omitted from active GEODE graph); Body 1 is the contacted ABA link.
         assert!(map.body_lin_node[0].is_none());
         let art_lin = map.body_lin_node[1].expect("contacted ABA link must map into active graph");
         assert!(map.body_ang_node[1].is_none());
@@ -1676,23 +1811,24 @@ mod tests {
         .unwrap();
 
         let mut world = CoupledMultiphysicsWorld {
-            tet_bodies: vec![(tet, tet_state)],
-            fracture: Some(fracture),
+            tet_bodies: vec![NamedDomain::new("tet_0", (tet, tet_state))],
+            fractures: vec![NamedDomain::new("wall", fracture)],
             ..Default::default()
         };
         let _rep = world.step(1.0 / 120.0).unwrap();
         assert!(world.tet_bodies[0]
+            .domain
             .1
             .positions
             .iter()
             .all(|p| p.iter().all(|v| v.is_finite())));
         let mut arena = WorldArena::default();
         arena.sync_from_coupled(&world, 1.0 / 120.0, 1, 1.0 / 120.0);
-        assert_eq!(arena.nodes.len(), world.tet_bodies[0].1.positions.len());
         assert_eq!(
-            arena.bodies.len(),
-            world.fracture.as_ref().unwrap().pieces.len()
+            arena.nodes.len(),
+            world.tet_bodies[0].domain.1.positions.len()
         );
+        assert_eq!(arena.bodies.len(), world.fractures[0].domain.pieces.len());
     }
 
     #[test]
@@ -1719,16 +1855,18 @@ mod tests {
         spec.stretch_stiffness = 200.0;
         spec.area_density = 1.0;
         let state = spec.initial_state();
+        let mut cloth_c = CoupledClothDomain::new(spec.clone(), state.clone());
+        cloth_c.contact_margin = 0.02;
 
         // 1. Cloth falling onto floor plane -> executes MatrixFreeContactAlSsn::solve_with_deflation.
         let mut world_contact = CoupledMultiphysicsWorld {
-            cloth: Some((spec.clone(), state.clone())),
+            cloths: vec![NamedDomain::new("floor_cloth", cloth_c)],
             static_colliders: vec![Collider::Plane {
                 normal: [0.0, 1.0, 0.0],
                 offset: 0.0,
             }],
             gravity: [0.0, -9.81, 0.0],
-            cloth_contact_margin: 0.02,
+            contact_margin: 0.02,
             ..Default::default()
         };
         let rep_c = world_contact.step(1.0 / 60.0).unwrap();
@@ -1737,11 +1875,9 @@ mod tests {
             "CoupledMultiphysicsWorld must execute MatrixFreeContactAlSsn on active floor contact"
         );
         assert!(
-            world_contact
-                .cloth
-                .as_ref()
-                .unwrap()
-                .1
+            world_contact.cloths[0]
+                .domain
+                .state
                 .positions
                 .iter()
                 .all(|p| p[1] > -1e-6),
@@ -1759,7 +1895,10 @@ mod tests {
         };
         let mut world_ds = CoupledMultiphysicsWorld {
             rigid_bodies: vec![rb],
-            cloth: Some((spec, state)),
+            cloths: vec![NamedDomain::new(
+                "phs_cloth",
+                CoupledClothDomain::new(spec, state),
+            )],
             phs_ports: vec![port],
             gravity: [0.0; 3],
             ..Default::default()
@@ -1770,8 +1909,281 @@ mod tests {
             "CoupledMultiphysicsWorld with phs_ports must execute Dirac-Schur: {rep_ds:?}"
         );
         assert!(
-            world_ds.cloth.as_ref().unwrap().1.velocities[5][1] < 0.0,
+            world_ds.cloths[0].domain.state.velocities[5][1] < 0.0,
             "Dirac port must pull attached cloth vertex downward with descending rigid body"
         );
+    }
+
+    #[test]
+    fn capsule_and_hollow_cup_rigid_contacts_are_real_and_non_box_approximated() {
+        use crate::solver::step_world;
+        use crate::world::WorldSpec;
+
+        // 1. Dynamic Capsule landing on y=0 plane and colliding with a dynamic sphere.
+        let mut cap =
+            RigidBody::dynamic_capsule([0.0, 0.22, 0.0], [0.0, -1.5, 0.0], 0.08, 0.3, 1.2);
+        cap.restitution = 0.4;
+        let sphere = RigidBody::dynamic_sphere([0.0, 0.50, 0.10], [0.0, -1.0, 0.0], 0.08, 0.6);
+        let floor = RigidBody::static_plane([0.0, 1.0, 0.0], 0.0);
+        let spec = WorldSpec {
+            gravity: [0.0, -9.81, 0.0],
+            substeps: 4,
+            step_flicks: crate::world::DEFAULT_STEP_FLICKS,
+            bodies: vec![cap, sphere, floor],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut st = spec.initial_state();
+        for _ in 0..30 {
+            step_world(&spec, &mut st);
+        }
+        assert!(
+            st.bodies[0].pose.trans[1] >= 0.07 && st.bodies[0].pose.trans[1].is_finite(),
+            "capsule must rest on floor without tunneling: y={}",
+            st.bodies[0].pose.trans[1]
+        );
+        assert!(
+            st.bodies[1].pose.trans[1] > st.bodies[0].pose.trans[1],
+            "sphere must collide with capsule rather than passing through"
+        );
+
+        // 2. Hollow static Cup catches a falling ball inside its open cavity (y_bottom = 0.04,
+        //    rim at y = 0.30, inner_radius = 0.16) instead of blocking it at a solid AABB top!
+        let mut cup =
+            RigidBody::dynamic_cup([0.0, 0.0, 0.0], [0.0; 3], 0.20, 0.16, 0.30, 0.04, 5.0);
+        cup.inv_mass = 0.0;
+        cup.inv_inertia = [0.0; 3];
+        let ball = RigidBody::dynamic_sphere([0.0, 0.38, 0.0], [0.0, -0.5, 0.0], 0.05, 0.2);
+        let cup_spec = WorldSpec {
+            gravity: [0.0, -9.81, 0.0],
+            substeps: 4,
+            step_flicks: crate::world::DEFAULT_STEP_FLICKS,
+            bodies: vec![cup, ball],
+            constraints: Vec::new(),
+            particles: None,
+        };
+        let mut cup_st = cup_spec.initial_state();
+        for _ in 0..45 {
+            step_world(&cup_spec, &mut cup_st);
+        }
+        let ball_y = cup_st.bodies[1].pose.trans[1];
+        assert!(
+            (0.08..0.22).contains(&ball_y),
+            "ball must drop INTO hollow cup cavity (below rim y=0.30) and rest on bottom (0.04+0.05=0.09): ball_y={ball_y}"
+        );
+    }
+
+    #[test]
+    fn tet_mesh_from_geo_table_builds_real_volumetric_tets_from_surface_and_explicit_tets() {
+        use crate::tet::TetMeshSpec;
+        use kerf_geom::geo::GeoTable;
+        use kerf_geom::sop::seed_sphere;
+
+        // 1. Closed surface box -> real 3D conformal tet volume matching bounds.
+        let box_geo = seed_box([0.4, 0.2, 0.6], [1, 1, 1]).unwrap();
+        let tet_box =
+            TetMeshSpec::from_geo_table(&box_geo, crate::world::DEFAULT_STEP_FLICKS).unwrap();
+        assert!(tet_box.tets().len() >= 40);
+        let vol_box: f64 = tet_box.nodal_volumes().iter().sum();
+        assert!(
+            (vol_box - 0.4 * 0.2 * 0.6).abs() < 1e-6,
+            "conformal box tet volume must equal exact box volume: {vol_box}"
+        );
+
+        // 2. Closed surface sphere -> sculpted interior tets (strictly less volume than AABB cube).
+        let sph_geo = seed_sphere(0.3, 2).unwrap();
+        let tet_sph =
+            TetMeshSpec::from_geo_table(&sph_geo, crate::world::DEFAULT_STEP_FLICKS).unwrap();
+        assert!(tet_sph.tets().len() >= 20);
+        let vol_sph: f64 = tet_sph.nodal_volumes().iter().sum();
+        assert!(
+            vol_sph > 0.03 && vol_sph < 0.6_f64.powi(3),
+            "sculpted sphere tet volume must be strictly smaller than bounding cube: {vol_sph}"
+        );
+
+        // 3. Explicit 4-vertex tetrahedral primitive GeoTable -> direct exact path.
+        let mut explicit = GeoTable::new();
+        explicit.positions = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        explicit.add_polygon(&[0, 1, 2, 3]).unwrap();
+        let tet_exp =
+            TetMeshSpec::from_geo_table(&explicit, crate::world::DEFAULT_STEP_FLICKS).unwrap();
+        assert_eq!(tet_exp.tets().len(), 1);
+        let vol_exp: f64 = tet_exp.nodal_volumes().iter().sum();
+        assert!((vol_exp - 1.0 / 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn multi_domain_world_steps_multiple_instances_per_cloth_ipc_and_multi_fracture_breaks() {
+        use crate::arena::{ArenaEventKind, WorldArena};
+        use crate::fracture::{FractureSimConfig, FractureWorld};
+        use crate::world::DEFAULT_STEP_FLICKS;
+
+        let make_sheet = |x_off: f64, y_off: f64, use_ipc: bool| {
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            for iz in 0..=2 {
+                for ix in 0..=2 {
+                    verts.push([x_off + ix as f64 * 0.15, y_off, iz as f64 * 0.15]);
+                }
+            }
+            for iz in 0..2 {
+                for ix in 0..2 {
+                    let a = (iz * 3 + ix) as u32;
+                    tris.push([a, a + 1, a + 4]);
+                    tris.push([a, a + 4, a + 3]);
+                }
+            }
+            let mut spec = SurfaceMeshSpec::try_new(verts, tris, DEFAULT_STEP_FLICKS).unwrap();
+            spec.stretch_stiffness = 60.0;
+            let state = spec.initial_state();
+            let mut dom = CoupledClothDomain::new(spec, state);
+            dom.use_ipc = use_ipc;
+            dom.contact_margin = 0.015;
+            dom
+        };
+
+        let make_mpm = |ox: f64| {
+            let mut m = MpmSolver::new(MpmConfig {
+                dims: [8, 8, 8],
+                voxel_size: 0.12,
+                origin: [ox - 0.48, 0.0, -0.48],
+                gravity: [0.0, -9.81, 0.0],
+                ..MpmConfig::default()
+            })
+            .unwrap();
+            m.add_particle([ox, 0.5, 0.0], [0.0; 3], 0.2, 1e-3).unwrap();
+            m
+        };
+
+        let make_fluid = |ox: f32| {
+            let grid = FluidGrid::new(FluidConfig {
+                dims: [6, 6, 6],
+                voxel_size: 0.15,
+                origin: [ox - 0.45, 0.0, -0.45],
+                ..FluidConfig::default()
+            })
+            .unwrap();
+            let em = FluidEmitter {
+                center: [ox, 0.3, 0.0],
+                radius: 0.2,
+                density_rate: 4.0,
+                temperature: 450.0,
+                fuel_rate: 0.0,
+                velocity: [0.0, 1.0, 0.0],
+            };
+            CoupledFluidDomain::new(grid, vec![em])
+        };
+
+        let make_fracture = |cx: f64| {
+            let mut geo = seed_box([0.4, 0.4, 0.2], [1, 1, 1]).unwrap();
+            for p in &mut geo.positions {
+                p[0] += cx;
+                p[1] += 0.3;
+            }
+            let sites = vec![[cx - 0.1, 0.3, 0.0], [cx + 0.1, 0.3, 0.0]];
+            let res = kerf_geom::sop::voronoi_fracture(&geo, &sites, "inside").unwrap();
+            let mut fw = FractureWorld::from_fracture_result(
+                &res,
+                FractureSimConfig {
+                    glue_strength: 1e-3,
+                    ..FractureSimConfig::default()
+                },
+            )
+            .unwrap();
+            fw.apply_impact_impulse([cx, 0.3, 0.0], 0.5, [0.0, 0.0, 25.0]);
+            fw
+        };
+
+        let mut world = CoupledMultiphysicsWorld {
+            static_colliders: vec![Collider::Plane {
+                normal: [0.0, 1.0, 0.0],
+                offset: 0.0,
+            }],
+            mpms: vec![
+                NamedDomain::new("mpm_a", make_mpm(-2.0)),
+                NamedDomain::new("mpm_b", make_mpm(2.0)),
+            ],
+            fluids: vec![
+                NamedDomain::new("fluid_a", make_fluid(-3.5)),
+                NamedDomain::new("fluid_b", make_fluid(3.5)),
+            ],
+            cloths: vec![
+                NamedDomain::new("cloth_ipc", make_sheet(-0.5, 0.2, true)),
+                NamedDomain::new("cloth_var", make_sheet(0.5, 0.02, false)),
+            ],
+            fractures: vec![
+                NamedDomain::new("frac_a", make_fracture(-1.2)),
+                NamedDomain::new("frac_b", make_fracture(1.2)),
+            ],
+            ..Default::default()
+        };
+        world.add_rigid_body_named(
+            "capsule_0",
+            RigidBody::dynamic_capsule([0.0, 0.4, 1.0], [0.0; 3], 0.06, 0.2, 1.0),
+        );
+        assert_eq!(world.find_rigid_body("capsule_0"), Some(0));
+        assert_eq!(world.find_cloth("cloth_var"), Some(1));
+        assert_eq!(world.find_fracture("frac_b"), Some(1));
+
+        let mpm_a_y0 = world.mpms[0].domain.particles()[0].pos[1];
+        let mpm_b_y0 = world.mpms[1].domain.particles()[0].pos[1];
+        let cloth_ipc_y0 = world.cloths[0].domain.state.positions[0][1];
+        let cloth_var_y0 = world.cloths[1].domain.state.positions[0][1];
+
+        let mut total_breaks = 0usize;
+        let mut saw_break_event = false;
+        for _ in 0..4 {
+            let rep = world.step(1.0 / 60.0).unwrap();
+            total_breaks += rep.fracture_breaks_this_step;
+            saw_break_event |= rep
+                .impulse_events
+                .iter()
+                .any(|e| e.kind == ArenaEventKind::FractureBreak);
+        }
+
+        // Both MPMs advanced under gravity.
+        assert!(world.mpms[0].domain.particles()[0].pos[1] < mpm_a_y0);
+        assert!(world.mpms[1].domain.particles()[0].pos[1] < mpm_b_y0);
+        // Both fluids injected density independently.
+        assert!(world.fluids[0]
+            .domain
+            .grid
+            .density_slice()
+            .iter()
+            .any(|&d| d > 0.0));
+        assert!(world.fluids[1]
+            .domain
+            .grid
+            .density_slice()
+            .iter()
+            .any(|&d| d > 0.0));
+        // Both cloths (IPC and non-IPC variational) stepped and stayed above floor y=0.
+        assert!(world.cloths[0].domain.state.positions[0][1] < cloth_ipc_y0);
+        assert!(world.cloths[1].domain.state.positions[0][1] != cloth_var_y0);
+        assert!(world.cloths[1]
+            .domain
+            .state
+            .positions
+            .iter()
+            .all(|p| p[1] >= -1e-4));
+        // Both fractures broke and emitted FractureBreak events.
+        assert!(
+            total_breaks >= 2,
+            "expected >= 2 breaks across 2 fracture domains, got {total_breaks}"
+        );
+        assert!(saw_break_event, "expected FractureBreak ArenaImpulseEvent");
+
+        // WorldArena syncs all multi-domain instances cleanly.
+        let mut arena = WorldArena::default();
+        arena.sync_from_coupled(&world, 1.0 / 60.0, 4, 4.0 / 60.0);
+        // 1 capsule + 2+2 fracture pieces = 5 bodies; 9+9 cloth + 1+1 mpm = 20 nodes.
+        assert!(arena.bodies.len() >= 5);
+        assert_eq!(arena.nodes.len(), 20);
+        assert!(arena.grid.active_bricks > 0);
     }
 }

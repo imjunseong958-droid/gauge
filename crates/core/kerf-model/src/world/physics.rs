@@ -186,6 +186,117 @@ impl PhysicsSystem {
                 ));
             }
         }
+        for domain in &self.domains {
+            match domain {
+                PhysicsDomainSpec::Cloth {
+                    id,
+                    area_density,
+                    contact_margin,
+                    ..
+                } => {
+                    if let Some(rho) = area_density
+                        && (!rho.is_finite() || *rho <= 0.0)
+                    {
+                        issues.push((
+                            "world.physics.cloth",
+                            format!("cloth `{id}` requires area_density > 0"),
+                        ));
+                    }
+                    if let Some(margin) = contact_margin
+                        && (!margin.is_finite() || *margin <= 0.0)
+                    {
+                        issues.push((
+                            "world.physics.cloth",
+                            format!("cloth `{id}` requires contact_margin > 0"),
+                        ));
+                    }
+                }
+                PhysicsDomainSpec::Mpm {
+                    id,
+                    particle_spacing,
+                    flip_ratio,
+                    boundary_friction,
+                    cfl,
+                    ..
+                } => {
+                    if let Some(sp) = particle_spacing
+                        && (!sp.is_finite() || *sp <= 0.0)
+                    {
+                        issues.push((
+                            "world.physics.mpm",
+                            format!("mpm `{id}` requires particle_spacing > 0"),
+                        ));
+                    }
+                    if !flip_ratio.is_finite() || !(0.0..=1.0).contains(flip_ratio) {
+                        issues.push((
+                            "world.physics.mpm",
+                            format!("mpm `{id}` requires flip_ratio in [0, 1]"),
+                        ));
+                    }
+                    if let Some(mu) = boundary_friction
+                        && (!mu.is_finite() || *mu < 0.0)
+                    {
+                        issues.push((
+                            "world.physics.mpm",
+                            format!("mpm `{id}` requires boundary_friction >= 0"),
+                        ));
+                    }
+                    if let Some(c) = cfl
+                        && (!c.is_finite() || *c <= 0.0)
+                    {
+                        issues.push(("world.physics.mpm", format!("mpm `{id}` requires cfl > 0")));
+                    }
+                }
+                PhysicsDomainSpec::Fluid {
+                    id,
+                    density_dissipation,
+                    temperature_cooling,
+                    ..
+                } => {
+                    if let Some(d) = density_dissipation
+                        && (!d.is_finite() || *d < 0.0)
+                    {
+                        issues.push((
+                            "world.physics.fluid",
+                            format!("fluid `{id}` requires density_dissipation >= 0"),
+                        ));
+                    }
+                    if let Some(c) = temperature_cooling
+                        && (!c.is_finite() || *c < 0.0)
+                    {
+                        issues.push((
+                            "world.physics.fluid",
+                            format!("fluid `{id}` requires temperature_cooling >= 0"),
+                        ));
+                    }
+                }
+                PhysicsDomainSpec::Articulation {
+                    id,
+                    hydroelastic_modulus,
+                    ..
+                } => {
+                    if let Some(e) = hydroelastic_modulus
+                        && (!e.is_finite() || *e <= 0.0)
+                    {
+                        issues.push((
+                            "world.physics.articulation",
+                            format!("articulation `{id}` requires hydroelastic_modulus > 0"),
+                        ));
+                    }
+                }
+                PhysicsDomainSpec::TetFem { id, damping, .. } => {
+                    if let Some(d) = damping
+                        && (!d.is_finite() || *d < 0.0)
+                    {
+                        issues.push((
+                            "world.physics.tet_fem",
+                            format!("tet_fem `{id}` requires damping >= 0"),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         issues
     }
 
@@ -290,6 +401,48 @@ pub enum MpmMaterialDecl {
     },
 }
 
+/// Declarative velocity advection scheme for Layer-1 Eulerian fluid domains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FluidAdvectionDecl {
+    #[default]
+    MacCormack,
+    CovectorFlowMap {
+        reinit_interval: usize,
+    },
+}
+
+/// Declarative subgrid turbulence model for Layer-1 Eulerian fluid domains.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FluidTurbulenceDecl {
+    #[default]
+    LegacyVorticity,
+    None,
+    WavePacketSgs {
+        strength: f64,
+        viscosity: f64,
+        energy_budget_eta: f64,
+    },
+    SymplecticReservoirSgs {
+        gamma_helical: f64,
+        gamma_curl: f64,
+        eddy_viscosity: f64,
+        t_sgs_scale: f64,
+        vorticity_mode: bool,
+        seed: u64,
+    },
+}
+
+/// Declarative time-integration scheme for Layer-1 MPM continuum domains.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum MpmIntegratorDecl {
+    #[default]
+    ExplicitApic,
+    ImplicitCg {
+        max_cg_iters: usize,
+        tol: f64,
+    },
+}
+
 /// Declarative simulation domain participating in a [`PhysicsSystem`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhysicsDomainSpec {
@@ -321,6 +474,9 @@ pub enum PhysicsDomainSpec {
         damping: f64,
         use_ipc: bool,
         pinned_vertices: Vec<usize>,
+        area_density: Option<f64>,
+        contact_margin: Option<f64>,
+        self_collision: bool,
     },
     TetFem {
         id: String,
@@ -328,6 +484,8 @@ pub enum PhysicsDomainSpec {
         youngs_modulus: f64,
         poisson_ratio: f64,
         density: f64,
+        damping: Option<f64>,
+        pinned_vertices: Vec<usize>,
     },
     Mpm {
         id: String,
@@ -338,6 +496,12 @@ pub enum PhysicsDomainSpec {
         origin: [f64; 3],
         density: f64,
         field_wrangle: Option<String>,
+        particle_spacing: Option<f64>,
+        initial_velocity: [f64; 3],
+        integrator: MpmIntegratorDecl,
+        flip_ratio: f64,
+        boundary_friction: Option<f64>,
+        cfl: Option<f64>,
     },
     Fluid {
         id: String,
@@ -347,12 +511,21 @@ pub enum PhysicsDomainSpec {
         buoyancy_beta: f64,
         vorticity_confinement: f64,
         field_wrangle: Option<String>,
+        advection: FluidAdvectionDecl,
+        turbulence: FluidTurbulenceDecl,
+        open_top: bool,
+        use_mgpcg: bool,
+        density_dissipation: Option<f64>,
+        temperature_cooling: Option<f64>,
     },
     Articulation {
         id: String,
         urdf_xml: Option<String>,
         base_pose: Se3,
         initial_q: Vec<f64>,
+        use_hydroelastic: bool,
+        enable_self_collision: bool,
+        hydroelastic_modulus: Option<f64>,
     },
     CosseratRod {
         id: String,
@@ -362,6 +535,7 @@ pub enum PhysicsDomainSpec {
         stretch_compliance: f64,
         bend_compliance: f64,
         twist_compliance: f64,
+        pinned_nodes: Vec<usize>,
     },
     AcousticCavity {
         id: String,
@@ -440,38 +614,99 @@ impl PhysicsDomainSpec {
                 stretch_stiffness,
                 bending_stiffness,
                 damping,
+                area_density,
+                contact_margin,
                 ..
-            } => out.extend([*stretch_stiffness, *bending_stiffness, *damping]),
+            } => {
+                out.extend([*stretch_stiffness, *bending_stiffness, *damping]);
+                if let Some(rho) = area_density {
+                    out.push(*rho);
+                }
+                if let Some(margin) = contact_margin {
+                    out.push(*margin);
+                }
+            }
             Self::TetFem {
                 youngs_modulus,
                 poisson_ratio,
                 density,
+                damping,
                 ..
-            } => out.extend([*youngs_modulus, *poisson_ratio, *density]),
+            } => {
+                out.extend([*youngs_modulus, *poisson_ratio, *density]);
+                if let Some(d) = damping {
+                    out.push(*d);
+                }
+            }
             Self::Mpm {
                 voxel_size,
                 origin,
                 density,
+                particle_spacing,
+                initial_velocity,
+                integrator,
+                flip_ratio,
+                boundary_friction,
+                cfl,
                 ..
             } => {
                 out.push(*voxel_size);
                 out.extend(origin);
                 out.push(*density);
+                out.extend(initial_velocity);
+                out.push(*flip_ratio);
+                if let Some(sp) = particle_spacing {
+                    out.push(*sp);
+                }
+                if let Some(mu) = boundary_friction {
+                    out.push(*mu);
+                }
+                if let Some(c) = cfl {
+                    out.push(*c);
+                }
+                if let MpmIntegratorDecl::ImplicitCg { tol, .. } = integrator {
+                    out.push(*tol);
+                }
             }
             Self::Fluid {
                 voxel_size,
                 origin,
                 buoyancy_beta,
                 vorticity_confinement,
+                turbulence,
+                density_dissipation,
+                temperature_cooling,
                 ..
             } => {
                 out.push(*voxel_size);
                 out.extend(origin);
                 out.extend([*buoyancy_beta, *vorticity_confinement]);
+                if let Some(d) = density_dissipation {
+                    out.push(*d);
+                }
+                if let Some(c) = temperature_cooling {
+                    out.push(*c);
+                }
+                match turbulence {
+                    FluidTurbulenceDecl::WavePacketSgs {
+                        strength,
+                        viscosity,
+                        energy_budget_eta,
+                    } => out.extend([*strength, *viscosity, *energy_budget_eta]),
+                    FluidTurbulenceDecl::SymplecticReservoirSgs {
+                        gamma_helical,
+                        gamma_curl,
+                        eddy_viscosity,
+                        t_sgs_scale,
+                        ..
+                    } => out.extend([*gamma_helical, *gamma_curl, *eddy_viscosity, *t_sgs_scale]),
+                    FluidTurbulenceDecl::LegacyVorticity | FluidTurbulenceDecl::None => {}
+                }
             }
             Self::Articulation {
                 base_pose,
                 initial_q,
+                hydroelastic_modulus,
                 ..
             } => {
                 out.extend(base_pose.trans);
@@ -482,6 +717,9 @@ impl PhysicsDomainSpec {
                     base_pose.rot.z,
                 ]);
                 out.extend(initial_q.iter().copied());
+                if let Some(e) = hydroelastic_modulus {
+                    out.push(*e);
+                }
             }
             Self::CosseratRod {
                 points,
@@ -711,6 +949,177 @@ impl MpmMaterialDecl {
     }
 }
 
+impl FluidAdvectionDecl {
+    pub fn format_spec(self) -> String {
+        match self {
+            Self::MacCormack => "maccormack".to_owned(),
+            Self::CovectorFlowMap { reinit_interval } => {
+                format!("covector_flow_map:{}", reinit_interval.max(1))
+            }
+        }
+    }
+
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("maccormack") {
+            return Ok(Self::MacCormack);
+        }
+        if trimmed.eq_ignore_ascii_case("covector_flow_map") {
+            return Ok(Self::CovectorFlowMap { reinit_interval: 4 });
+        }
+        if let Some((kind, rest)) = trimmed.split_once(':')
+            && kind.eq_ignore_ascii_case("covector_flow_map")
+        {
+            let n = rest
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v >= 1)
+                .ok_or_else(|| format!("invalid covector_flow_map reinit_interval `{rest}`"))?;
+            return Ok(Self::CovectorFlowMap { reinit_interval: n });
+        }
+        Err(format!("invalid fluid advection `{spec}`"))
+    }
+}
+
+impl FluidTurbulenceDecl {
+    pub fn format_spec(self) -> String {
+        match self {
+            Self::LegacyVorticity => "legacy_vorticity".to_owned(),
+            Self::None => "none".to_owned(),
+            Self::WavePacketSgs {
+                strength,
+                viscosity,
+                energy_budget_eta,
+            } => format!("wave_packet_sgs:{strength},{viscosity},{energy_budget_eta}"),
+            Self::SymplecticReservoirSgs {
+                gamma_helical,
+                gamma_curl,
+                eddy_viscosity,
+                t_sgs_scale,
+                vorticity_mode,
+                seed,
+            } => format!(
+                "symplectic_reservoir_sgs:{gamma_helical},{gamma_curl},{eddy_viscosity},{t_sgs_scale},{},{seed}",
+                u8::from(vorticity_mode)
+            ),
+        }
+    }
+
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("legacy_vorticity") {
+            return Ok(Self::LegacyVorticity);
+        }
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Ok(Self::None);
+        }
+        if trimmed.eq_ignore_ascii_case("wave_packet_sgs") {
+            return Ok(Self::WavePacketSgs {
+                strength: 0.18,
+                viscosity: 2e-4,
+                energy_budget_eta: 0.0,
+            });
+        }
+        if trimmed.eq_ignore_ascii_case("symplectic_reservoir_sgs") {
+            return Ok(Self::SymplecticReservoirSgs {
+                gamma_helical: 0.25,
+                gamma_curl: 0.15,
+                eddy_viscosity: 0.02,
+                t_sgs_scale: 0.25,
+                vorticity_mode: false,
+                seed: 0,
+            });
+        }
+        let Some((kind, rest)) = trimmed.split_once(':') else {
+            return Err(format!("invalid fluid turbulence `{spec}`"));
+        };
+        if kind.eq_ignore_ascii_case("wave_packet_sgs") {
+            let nums = parse_f64_csv(rest)?;
+            return match nums.as_slice() {
+                [strength, viscosity, energy_budget_eta] => Ok(Self::WavePacketSgs {
+                    strength: *strength,
+                    viscosity: *viscosity,
+                    energy_budget_eta: *energy_budget_eta,
+                }),
+                _ => Err(format!("invalid wave_packet_sgs `{spec}`")),
+            };
+        }
+        if kind.eq_ignore_ascii_case("symplectic_reservoir_sgs") {
+            let parts: Vec<&str> = rest.split(',').collect();
+            if parts.len() != 6 {
+                return Err(format!(
+                    "symplectic_reservoir_sgs expects 6 params, got `{spec}`"
+                ));
+            }
+            let floats = parse_f64_csv(&parts[..4].join(","))?;
+            let vorticity_mode = match parts[4].trim() {
+                "0" | "false" => false,
+                "1" | "true" => true,
+                other => return Err(format!("invalid vorticity_mode `{other}`")),
+            };
+            let seed = parts[5]
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("invalid seed `{}`", parts[5]))?;
+            return Ok(Self::SymplecticReservoirSgs {
+                gamma_helical: floats[0],
+                gamma_curl: floats[1],
+                eddy_viscosity: floats[2],
+                t_sgs_scale: floats[3],
+                vorticity_mode,
+                seed,
+            });
+        }
+        Err(format!("invalid fluid turbulence `{spec}`"))
+    }
+}
+
+impl MpmIntegratorDecl {
+    pub fn format_spec(self) -> String {
+        match self {
+            Self::ExplicitApic => "explicit_apic".to_owned(),
+            Self::ImplicitCg { max_cg_iters, tol } => {
+                format!("implicit_cg:{},{tol}", max_cg_iters.max(1))
+            }
+        }
+    }
+
+    pub fn parse_spec(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("explicit_apic") {
+            return Ok(Self::ExplicitApic);
+        }
+        if trimmed.eq_ignore_ascii_case("implicit_cg") {
+            return Ok(Self::ImplicitCg {
+                max_cg_iters: 32,
+                tol: 1e-4,
+            });
+        }
+        if let Some((kind, rest)) = trimmed.split_once(':')
+            && kind.eq_ignore_ascii_case("implicit_cg")
+        {
+            let (iters_s, tol_s) = rest
+                .split_once(',')
+                .ok_or_else(|| format!("implicit_cg expects `iters,tol`, got `{spec}`"))?;
+            let max_cg_iters = iters_s
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|&v| v >= 1)
+                .ok_or_else(|| format!("invalid max_cg_iters `{iters_s}`"))?;
+            let tol = tol_s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .ok_or_else(|| format!("invalid tol `{tol_s}`"))?;
+            return Ok(Self::ImplicitCg { max_cg_iters, tol });
+        }
+        Err(format!("invalid MPM integrator `{spec}`"))
+    }
+}
+
 impl DiracCouplingKind {
     pub const fn id(self) -> &'static str {
         match self {
@@ -810,5 +1219,54 @@ mod tests {
         }
         assert!(SpatialFrame::MetricYUp.is_metric_y_up());
         assert!(!SpatialFrame::LegacyFrameHeightsYDown.is_metric_y_up());
+    }
+
+    #[test]
+    fn advanced_fluid_and_mpm_decls_roundtrip_specs() {
+        let advs = [
+            FluidAdvectionDecl::MacCormack,
+            FluidAdvectionDecl::CovectorFlowMap { reinit_interval: 6 },
+        ];
+        for adv in advs {
+            assert_eq!(
+                FluidAdvectionDecl::parse_spec(&adv.format_spec()).unwrap(),
+                adv
+            );
+        }
+
+        let turbs = [
+            FluidTurbulenceDecl::LegacyVorticity,
+            FluidTurbulenceDecl::None,
+            FluidTurbulenceDecl::WavePacketSgs {
+                strength: 0.22,
+                viscosity: 1e-4,
+                energy_budget_eta: 0.05,
+            },
+            FluidTurbulenceDecl::SymplecticReservoirSgs {
+                gamma_helical: 0.3,
+                gamma_curl: 0.12,
+                eddy_viscosity: 0.015,
+                t_sgs_scale: 0.4,
+                vorticity_mode: true,
+                seed: 42,
+            },
+        ];
+        for t in turbs {
+            assert_eq!(
+                FluidTurbulenceDecl::parse_spec(&t.format_spec()).unwrap(),
+                t
+            );
+        }
+
+        let ints = [
+            MpmIntegratorDecl::ExplicitApic,
+            MpmIntegratorDecl::ImplicitCg {
+                max_cg_iters: 48,
+                tol: 1e-5,
+            },
+        ];
+        for i in ints {
+            assert_eq!(MpmIntegratorDecl::parse_spec(&i.format_spec()).unwrap(), i);
+        }
     }
 }

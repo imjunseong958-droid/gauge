@@ -127,6 +127,24 @@ impl SurfaceObstacle {
                 normal.iter().all(|v| v.is_finite()) && offset.is_finite()
             }
             Collider::Box { half_extents } => half_extents.iter().all(|v| v.is_finite()),
+            Collider::Capsule { radius, length } => {
+                radius.is_finite() && *radius >= 0.0 && length.is_finite() && *length >= 0.0
+            }
+            Collider::Cup {
+                outer_radius,
+                inner_radius,
+                height,
+                bottom_thickness,
+            } => {
+                outer_radius.is_finite()
+                    && *outer_radius > 0.0
+                    && inner_radius.is_finite()
+                    && *inner_radius >= 0.0
+                    && height.is_finite()
+                    && *height > 0.0
+                    && bottom_thickness.is_finite()
+                    && *bottom_thickness > 0.0
+            }
             Collider::TriangleMesh(_) | Collider::SignedDistanceField(_) => true,
             Collider::ConvexHull {
                 bounding_radius, ..
@@ -180,6 +198,21 @@ impl SurfaceObstacle {
                     q[0].max(q[1]).max(q[2])
                 })
             }
+            Collider::Capsule { radius, length } => {
+                Some(crate::world::capsule_sdf_and_normal(l, *radius, *length).0)
+            }
+            Collider::Cup {
+                outer_radius,
+                inner_radius,
+                height,
+                bottom_thickness,
+            } => Some(crate::world::cup_sdf(
+                l,
+                *outer_radius,
+                *inner_radius,
+                *height,
+                *bottom_thickness,
+            )),
             Collider::SignedDistanceField(sdf) => Some(sdf.sample(l)),
             Collider::TriangleMesh(_) | Collider::ConvexHull { .. } | Collider::Compound(_) => None,
         }
@@ -276,6 +309,35 @@ impl SurfaceObstacle {
                     depth,
                 })
             }
+            Collider::Capsule { radius, length } => {
+                let (d, normal) = crate::world::capsule_sdf_and_normal(l, *radius, *length);
+                let depth = margin - d;
+                (depth > SKIN).then(|| Exit {
+                    point: add(l, scaled(normal, depth)),
+                    normal,
+                    depth,
+                })
+            }
+            Collider::Cup {
+                outer_radius,
+                inner_radius,
+                height,
+                bottom_thickness,
+            } => {
+                let (d, normal) = crate::world::cup_sdf_and_normal(
+                    l,
+                    *outer_radius,
+                    *inner_radius,
+                    *height,
+                    *bottom_thickness,
+                );
+                let depth = margin - d;
+                (depth > SKIN).then(|| Exit {
+                    point: add(l, scaled(normal, depth)),
+                    normal,
+                    depth,
+                })
+            }
             Collider::TriangleMesh(mesh) => mesh_exit(mesh, margin, from, l),
             Collider::SignedDistanceField(sdf) => {
                 let d = sdf.sample(l);
@@ -355,6 +417,24 @@ impl SurfaceObstacle {
                 }
                 [0, 1, 2].map(|k| l[k].signum() * outside[k] / far)
             }
+            Collider::Capsule { radius, length } => {
+                crate::world::capsule_sdf_and_normal(l, *radius, *length).1
+            }
+            Collider::Cup {
+                outer_radius,
+                inner_radius,
+                height,
+                bottom_thickness,
+            } => {
+                crate::world::cup_sdf_and_normal(
+                    l,
+                    *outer_radius,
+                    *inner_radius,
+                    *height,
+                    *bottom_thickness,
+                )
+                .1
+            }
             Collider::SignedDistanceField(sdf) => {
                 let g = sdf.gradient(l);
                 let gl = dot(g, g).sqrt();
@@ -369,10 +449,17 @@ impl SurfaceObstacle {
 
     /// The points of the shape the cloth's faces are kept off, in the shape's space, how many
     /// of them, and how far from each the shape reaches: a sphere's centre and its radius, a
-    /// box's corners.
+    /// box's corners, a capsule's endpoints.
     fn features(&self) -> ([V3; 8], usize, f64) {
         match &self.collider {
             Collider::Sphere { radius } => ([[0.0; 3]; 8], 1, *radius),
+            Collider::Capsule { radius, length } => {
+                let half = 0.5 * length.max(0.0);
+                let mut pts = [[0.0; 3]; 8];
+                pts[0] = [0.0, 0.0, -half];
+                pts[1] = [0.0, 0.0, half];
+                (pts, 2, *radius)
+            }
             Collider::Box { half_extents: h } if h.iter().all(|v| *v >= 0.0) => {
                 let corner =
                     |n: usize| [0, 1, 2].map(|k| if (n >> k) & 1 == 0 { -h[k] } else { h[k] });

@@ -724,6 +724,22 @@ pub(in crate::draw) fn build_sequence_world(
                     sdf.voxel_size().to_bits().hash(&mut hasher);
                     sdf.dense_leaf_count().hash(&mut hasher);
                 }
+                kerf_sim::Collider::Capsule { radius, length } => {
+                    8u8.hash(&mut hasher);
+                    radius.to_bits().hash(&mut hasher);
+                    length.to_bits().hash(&mut hasher);
+                }
+                kerf_sim::Collider::Cup {
+                    outer_radius,
+                    inner_radius,
+                    height,
+                    bottom_thickness,
+                } => {
+                    9u8.hash(&mut hasher);
+                    for v in [outer_radius, inner_radius, height, bottom_thickness] {
+                        v.to_bits().hash(&mut hasher);
+                    }
+                }
             }
             if let Some((anchor, dist)) = pin_hash {
                 1u8.hash(&mut hasher);
@@ -1566,7 +1582,9 @@ impl SequenceAcousticScene {
                         entity_ids.push(eid);
                     }
                 }
-                kerf_sim::Collider::ConvexHull { .. }
+                kerf_sim::Collider::Capsule { .. }
+                | kerf_sim::Collider::Cup { .. }
+                | kerf_sim::Collider::ConvexHull { .. }
                 | kerf_sim::Collider::Compound(_)
                 | kerf_sim::Collider::SignedDistanceField(_) => {}
             }

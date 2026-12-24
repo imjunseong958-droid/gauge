@@ -8,11 +8,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use kerf_engine::world::env::{
-    ActionMode, CameraAovFrame, DomainRandomizationSpec, EnvAction, EnvSpec, PropShapeSpec, SimEnv,
-    VecSimEnv,
+    prop_shape_mesh, ActionMode, CameraAovFrame, DomainRandomizationSpec, EnvAction, EnvSpec,
+    SimEnv, VecSimEnv,
 };
 use kerf_engine::world::scene_glb::{run_scene_request, SceneRequest};
-use kerf_geom::sop::{seed_box, seed_sphere};
+use kerf_geom::sop::seed_box;
 use kerf_interchange::usd::{
     sanitize_ident, write_usda, UpAxis, UsdMaterial, UsdMesh, UsdPrim, UsdStage, UsdTransform,
 };
@@ -732,13 +732,8 @@ pub(super) fn handle_world_bake(
     stage.end_frame = Some(frames as f64);
 
     for (idx, (prop_spec, samples)) in env.spec.props.iter().zip(prop_samples).enumerate() {
-        let geo = match prop_spec.shape {
-            PropShapeSpec::Box { half_extents: h } => {
-                seed_box([h[0] * 2.0, h[1] * 2.0, h[2] * 2.0], [1, 1, 1])
-            }
-            PropShapeSpec::Sphere { radius } => seed_sphere(radius, 2),
-        }
-        .map_err(|e| McpError::new(McpCode::HandlerFailed, format!("bake mesh: {e}")))?;
+        let geo = prop_shape_mesh(prop_spec.shape)
+            .map_err(|e| McpError::new(McpCode::HandlerFailed, format!("bake mesh: {e}")))?;
 
         let mat_name = format!("Mat_{idx}_{}", sanitize_ident(&prop_spec.name));
         let c = prop_spec.color;

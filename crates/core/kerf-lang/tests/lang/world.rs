@@ -598,6 +598,12 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
                 origin: [-0.6, 0.0, -0.6],
                 density: 1000.0,
                 field_wrangle: None,
+                particle_spacing: None,
+                initial_velocity: [0.0; 3],
+                integrator: kerf_model::world::MpmIntegratorDecl::ExplicitApic,
+                flip_ratio: 0.0,
+                boundary_friction: None,
+                cfl: None,
             },
             PhysicsDomainSpec::Fluid {
                 id: "plume".to_owned(),
@@ -607,6 +613,12 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
                 buoyancy_beta: 1.5,
                 vorticity_confinement: 0.25,
                 field_wrangle: None,
+                advection: kerf_model::world::FluidAdvectionDecl::MacCormack,
+                turbulence: kerf_model::world::FluidTurbulenceDecl::LegacyVorticity,
+                open_top: true,
+                use_mgpcg: true,
+                density_dissipation: None,
+                temperature_cooling: None,
             },
             PhysicsDomainSpec::CosseratRod {
                 id: "cable".to_owned(),
@@ -616,6 +628,7 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
                 stretch_compliance: 1e-4,
                 bend_compliance: 1e-3,
                 twist_compliance: 1e-3,
+                pinned_nodes: Vec::new(),
             },
             PhysicsDomainSpec::AcousticCavity {
                 id: "room".to_owned(),
@@ -656,6 +669,133 @@ fn physics_system_round_trips_losslessly_in_kerf_document() {
     project.sequences[0].world = Some(w);
     let text = printed(&project);
     assert!(text.contains("physics gravity=0,-9.81,0 ground=0 substeps=6"));
+    // Default advanced options are omitted on print for backwards compatibility.
+    assert!(!text.contains("advection="));
+    assert!(!text.contains("integrator="));
+    assert!(!text.contains("open_top="));
+    let parsed = read(&text);
+    assert_eq!(parsed, project);
+}
+
+#[test]
+fn physics_advanced_domain_options_round_trip_losslessly() {
+    use kerf_model::world::physics::{GeoGraphSpec, Se3};
+    use kerf_model::world::{
+        FluidAdvectionDecl, FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl,
+        PhysicsDomainSpec, PhysicsSystem,
+    };
+
+    let mut project = read(WORLD);
+    let mut w = kerf_model::World::metric_y_up();
+    let box_g = GeoGraphSpec::parse_json(
+        r#"{"nodes":[{"id":"b","op":"seed_box","size":[0.2,0.2,0.2],"divs":[1,1,1]}]}"#,
+    )
+    .unwrap();
+    w.physics = Some(Box::new(PhysicsSystem {
+        gravity: [0.0, -9.81, 0.0],
+        ground_y: Some(0.0),
+        substeps: 4,
+        domains: vec![
+            PhysicsDomainSpec::Fluid {
+                id: "sgs_plume".to_owned(),
+                dims: [10, 12, 10],
+                voxel_size: 0.08,
+                origin: [-0.4, 0.0, -0.4],
+                buoyancy_beta: 2.0,
+                vorticity_confinement: 0.0,
+                field_wrangle: None,
+                advection: FluidAdvectionDecl::CovectorFlowMap { reinit_interval: 6 },
+                turbulence: FluidTurbulenceDecl::SymplecticReservoirSgs {
+                    gamma_helical: 0.3,
+                    gamma_curl: 0.12,
+                    eddy_viscosity: 0.015,
+                    t_sgs_scale: 0.4,
+                    vorticity_mode: true,
+                    seed: 7,
+                },
+                open_top: false,
+                use_mgpcg: false,
+                density_dissipation: Some(0.05),
+                temperature_cooling: Some(0.4),
+            },
+            PhysicsDomainSpec::Mpm {
+                id: "impm_gel".to_owned(),
+                graph: box_g.clone(),
+                material: MpmMaterialDecl::NeoHookean {
+                    youngs_modulus: 6000.0,
+                    poisson_ratio: 0.3,
+                },
+                dims: [12, 12, 12],
+                voxel_size: 0.05,
+                origin: [-0.3, 0.0, -0.3],
+                density: 950.0,
+                field_wrangle: None,
+                particle_spacing: Some(0.03),
+                initial_velocity: [0.5, -0.2, 0.1],
+                integrator: MpmIntegratorDecl::ImplicitCg {
+                    max_cg_iters: 40,
+                    tol: 1e-5,
+                },
+                flip_ratio: 0.45,
+                boundary_friction: Some(0.6),
+                cfl: Some(0.35),
+            },
+            PhysicsDomainSpec::Articulation {
+                id: "hydro_arm".to_owned(),
+                urdf_xml: None,
+                base_pose: Se3::from_translation([0.0, 0.5, 0.0]),
+                initial_q: vec![0.1, -0.2],
+                use_hydroelastic: true,
+                enable_self_collision: true,
+                hydroelastic_modulus: Some(3.5e6),
+            },
+            PhysicsDomainSpec::Cloth {
+                id: "flag".to_owned(),
+                graph: box_g.clone(),
+                stretch_stiffness: 25.0,
+                bending_stiffness: 0.3,
+                damping: 0.04,
+                use_ipc: true,
+                pinned_vertices: vec![0, 3],
+                area_density: Some(0.45),
+                contact_margin: Some(0.008),
+                self_collision: true,
+            },
+            PhysicsDomainSpec::TetFem {
+                id: "jello".to_owned(),
+                graph: box_g,
+                youngs_modulus: 4500.0,
+                poisson_ratio: 0.35,
+                density: 980.0,
+                damping: Some(0.05),
+                pinned_vertices: vec![0, 1],
+            },
+            PhysicsDomainSpec::CosseratRod {
+                id: "arch_wire".to_owned(),
+                points: vec![[0.0, 0.5, 0.0], [0.2, 0.7, 0.0], [0.4, 0.5, 0.0]],
+                radius: 0.012,
+                density: 800.0,
+                stretch_compliance: 1e-5,
+                bend_compliance: 2e-3,
+                twist_compliance: 3e-3,
+                pinned_nodes: vec![0, 2],
+            },
+        ],
+        ..Default::default()
+    }));
+    project.sequences[0].world = Some(w);
+    let text = printed(&project);
+    assert!(text.contains("advection=\"covector_flow_map:6\""));
+    assert!(
+        text.contains("integrator=\"implicit_cg:40,0.00001\"")
+            || text.contains("integrator=\"implicit_cg:40,1e-5\"")
+    );
+    assert!(text.contains("hydroelastic=true"));
+    assert!(text.contains("self_collision=true"));
+    assert!(text.contains("pins=0,2"));
+    assert!(text.contains(
+        "tet_fem jello youngs=4500 poisson=0.35 density=980 damping=0.05 pins=0,1 graph="
+    ));
     let parsed = read(&text);
     assert_eq!(parsed, project);
 }

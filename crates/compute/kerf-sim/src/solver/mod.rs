@@ -975,9 +975,11 @@ fn finite_aabb_depth<S: SimScalar>(
             })
         }
         Collider::Plane { .. } => None,
-        Collider::ConvexHull { .. } | Collider::Compound(_) | Collider::SignedDistanceField(_) => {
-            extended_contacts::extended_finite_aabb(index, body, depth)
-        }
+        Collider::ConvexHull { .. }
+        | Collider::Compound(_)
+        | Collider::SignedDistanceField(_)
+        | Collider::Capsule { .. }
+        | Collider::Cup { .. } => extended_contacts::extended_finite_aabb(index, body, depth),
     }
 }
 

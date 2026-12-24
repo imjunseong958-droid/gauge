@@ -588,7 +588,7 @@ impl SimEnvTimelineCache {
         scene.tri_entity_ids = (!mesh.entity_ids.is_empty()).then_some(mesh.entity_ids.as_slice());
         scene.diffracting_edges =
             (!mesh.diffracting_edges.is_empty()).then_some(mesh.diffracting_edges.as_slice());
-        scene.ground_y = Some(env.spec.ground_y);
+        scene.ground_y = env.spec.ground_y.is_finite().then_some(env.spec.ground_y);
         self.transfers.solve(&scene, &emitter, listener_hint)
     }
 }
@@ -1000,4 +1000,69 @@ pub(in crate::draw) fn render_sim_env_surface_aovs(
         },
     };
     crate::sim_gpu::rasterize_env_scene_aovs(&req, gpu).0
+}
+
+/// Extract per-pixel linear `albedo` (`[W*H*3]`) and `pbr` (`[W*H*4]`: roughness, metallic,
+/// transmission, normalized ior) for a `SimEnv` frame sample so pure-`SimEnv` scenes supply
+/// complete material conditioning to GLINT (`optical.rs`).
+pub(in crate::draw) fn render_sim_env_albedo_pbr(
+    sample: &SimEnvFrameSample,
+    cam: MetricCam,
+    (w, h): (usize, usize),
+    gpu: Option<&Gpu>,
+) -> (Vec<f32>, Vec<f32>) {
+    let req = MeshAovSceneRequest {
+        positions: &sample.soup.positions,
+        prev_positions: &sample.soup.prev_positions,
+        triangles: &sample.soup.triangles,
+        tri_normals: &sample.soup.tri_normals,
+        tri_colors: &sample.soup.tri_colors,
+        tri_surface_materials: Some(&sample.soup.tri_surface_materials),
+        tri_entity_ids: &sample.soup.tri_entity_ids,
+        ground_y: sample.ground_y,
+        light_dir: sample.light_dir,
+        light_color: sample.light_color,
+        ambient: sample.ambient,
+        camera: MeshAovCamera {
+            width: w as u32,
+            height: h as u32,
+            fov_y_deg: cam.fov_y_deg,
+            pose: cam.pose,
+            prev_pose: cam.prev_pose,
+        },
+    };
+    let (aovs, packed_to_src) = crate::sim_gpu::rasterize_env_scene_aovs(&req, gpu);
+    let n = w * h;
+    let mut albedo = vec![0.0f32; n * 3];
+    let mut pbr = vec![0.0f32; n * 4];
+    for py in 0..h {
+        for px in 0..w {
+            let sp = aovs.at(px, py);
+            if let Some(src_ti) = sp
+                .triangle
+                .and_then(|ti| packed_to_src.get(ti as usize).copied())
+                .filter(|_| sp.depth.is_finite() && sp.depth > 0.0)
+            {
+                let idx = py * w + px;
+                let mat = sample
+                    .soup
+                    .tri_surface_materials
+                    .get(src_ti)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        kerf_world::backend::SurfaceMaterial::from_albedo(
+                            sample.soup.tri_colors[src_ti],
+                        )
+                    });
+                albedo[3 * idx] = mat.albedo[0];
+                albedo[3 * idx + 1] = mat.albedo[1];
+                albedo[3 * idx + 2] = mat.albedo[2];
+                pbr[4 * idx] = mat.roughness.clamp(0.0, 1.0);
+                pbr[4 * idx + 1] = mat.metallic.clamp(0.0, 1.0);
+                pbr[4 * idx + 2] = mat.transmission.clamp(0.0, 1.0);
+                pbr[4 * idx + 3] = ((mat.ior - 1.0) / 1.5).clamp(0.0, 1.0);
+            }
+        }
+    }
+    (albedo, pbr)
 }

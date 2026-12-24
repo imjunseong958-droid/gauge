@@ -225,17 +225,23 @@ pub trait AovRenderBackend: Send + Sync {
     }
 
     /// Refine a rendered [`crate::env::CameraAovFrame`] in place using the requested GLINT optical
-    /// residual mode (`"auto"`, `"on"`, or an explicit `.kmdl` capsule path; `"off"` is a no-op).
+    /// residual mode (`"auto"`, `"on"`, or an explicit `.kmdl` capsule path; `"off"` is a no-op),
+    /// strictly isolated per-environment via `session_id`.
     ///
     /// Implemented by `kerf-compose`'s `WgpuAovRenderBackend` so `kerf-world` stays free of
     /// `kerf-gpu` and `kerf-glint` compile dependencies.
     fn refine_camera_aov(
         &self,
+        _session_id: u64,
         _glint_mode: &str,
         _frame: &mut crate::env::CameraAovFrame,
     ) -> Result<(), String> {
         Ok(())
     }
+
+    /// Release all cached GLINT optical residual sessions owned by `session_id` (called on
+    /// `SimEnv::reset` and `SimEnv::drop` to prevent temporal cross-contamination and leaks).
+    fn clear_camera_aov_sessions(&self, _session_id: u64) {}
 }
 
 static SIM_GPU_BACKEND: OnceLock<Arc<dyn SimGpuBackend>> = OnceLock::new();

@@ -126,6 +126,16 @@ pub fn sample_ode_chw_cpu(
     inputs: &OdeSampleInputs<'_>,
     opts: OdeSampleOptions<'_>,
 ) -> OdeSampleOutput {
+    sample_ode_chw_cpu_inner(weights, projector, inputs, opts, None)
+}
+
+fn sample_ode_chw_cpu_inner(
+    weights: &GlintWeights,
+    projector: &MetricNyquistProjector,
+    inputs: &OdeSampleInputs<'_>,
+    opts: OdeSampleOptions<'_>,
+    pre_drawn_eta2: Option<&[f32]>,
+) -> OdeSampleOutput {
     let OdeSampleInputs {
         l_init_chw,
         cond_phys_35_chw,
@@ -172,7 +182,10 @@ pub fn sample_ode_chw_cpu(
         let mut eps0 = if projects_once {
             projector.shape_noise(&raw_eta1, gates, Some(&x0))
         } else {
-            let raw_eta2 = rng.fill_normal(n3);
+            let raw_eta2 = match pre_drawn_eta2 {
+                Some(e2) if e2.len() == n3 => e2.to_vec(),
+                _ => rng.fill_normal(n3),
+            };
             let (e, iters) =
                 projector.sample_bridge_noise_solved(&raw_eta1, &raw_eta2, gates, Some(&x0));
             total_pcg_iters += iters;
@@ -430,6 +443,7 @@ pub struct GlintSession {
     prev_noise_cpu: Option<(u32, u32, Vec<f32>)>,
     prev_mem_gpu: Option<(u32, u32, wgpu::Buffer)>,
     prev_noise_gpu: Option<(u32, u32, wgpu::Buffer)>,
+    prev_guard_gpu: Option<wgpu::Buffer>,
 }
 
 impl GlintSession {
@@ -450,6 +464,7 @@ impl GlintSession {
             prev_noise_cpu: None,
             prev_mem_gpu: None,
             prev_noise_gpu: None,
+            prev_guard_gpu: None,
         }
     }
 }
@@ -486,6 +501,7 @@ impl OpticalResidualSession for GlintSession {
                 spec: &self.spec,
                 prev_mem_gpu: &mut self.prev_mem_gpu,
                 prev_noise_gpu: &mut self.prev_noise_gpu,
+                prev_guard_gpu: &mut self.prev_guard_gpu,
                 cached_refs: self.cached_refs_gpu.as_ref(),
             },
             frame,
@@ -618,27 +634,30 @@ impl OpticalResidualSession for GlintSession {
             .spec
             .seed
             .wrapping_add(frame.frame_index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let lagged_noise: Option<Vec<f32>> = if frame.fixed_noise.is_some() {
-            None
-        } else if let Some((pw, ph, pn)) = &self.prev_noise_cpu
-            && *pw == frame.width
-            && *ph == frame.height
-            && self.weights.cfg.init_noise_sigma > 0.0
-        {
-            let mut rng = NormalRng::new(frame_seed);
-            let fresh = rng.fill_normal(3 * hw);
-            Some(warp_unit_noise_backward(
-                pn,
-                &fresh,
-                3,
-                h,
-                w,
-                motion_chw.as_deref(),
-                frame.disocclusion,
-            ))
-        } else {
-            None
-        };
+        let (lagged_noise, lagged_eta2): (Option<Vec<f32>>, Option<Vec<f32>>) =
+            if frame.fixed_noise.is_some() {
+                (None, None)
+            } else if let Some((pw, ph, pn)) = &self.prev_noise_cpu
+                && *pw == frame.width
+                && *ph == frame.height
+                && self.weights.cfg.init_noise_sigma > 0.0
+            {
+                let mut rng = NormalRng::new(frame_seed);
+                let fresh = rng.fill_normal(3 * hw);
+                let eta2 = (!self.weights.cfg.projects_once()).then(|| rng.fill_normal(3 * hw));
+                let warped = warp_unit_noise_backward(
+                    pn,
+                    &fresh,
+                    3,
+                    h,
+                    w,
+                    motion_chw.as_deref(),
+                    frame.disocclusion,
+                );
+                (Some(warped), eta2)
+            } else {
+                (None, None)
+            };
 
         let n_steps = frame
             .nfe_override
@@ -692,7 +711,7 @@ impl OpticalResidualSession for GlintSession {
             y
         });
 
-        let res = sample_ode_chw_cpu(
+        let res = sample_ode_chw_cpu_inner(
             &self.weights,
             &self.projector,
             &OdeSampleInputs {
@@ -715,6 +734,7 @@ impl OpticalResidualSession for GlintSession {
                 fixed_noise_chw: frame.fixed_noise.or(lagged_noise.as_deref()),
                 seed: frame_seed,
             },
+            lagged_eta2.as_deref(),
         );
 
         if res.guard_fallback {
@@ -746,5 +766,6 @@ impl OpticalResidualSession for GlintSession {
         self.prev_noise_cpu = None;
         self.prev_mem_gpu = None;
         self.prev_noise_gpu = None;
+        self.prev_guard_gpu = None;
     }
 }

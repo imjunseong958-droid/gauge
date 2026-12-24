@@ -518,6 +518,9 @@ pub struct CoupledMultiphysicsWorld {
     pub contact_margin: f64,
     /// Optional power-conserving Port-Hamiltonian coupling ports solved via zero-shot Dirac–Schur.
     pub phs_ports: Vec<crate::port_hamiltonian::CouplingPort>,
+    /// Optional per-static-collider `(friction, restitution)` material overrides aligned with
+    /// [`Self::static_colliders`].
+    pub static_collider_materials: Vec<(f64, f64)>,
 }
 
 impl Default for CoupledMultiphysicsWorld {
@@ -549,6 +552,7 @@ impl Default for CoupledMultiphysicsWorld {
             gravity: [0.0, -9.81, 0.0],
             contact_margin: 0.015,
             phs_ports: Vec::new(),
+            static_collider_materials: Vec::new(),
         }
     }
 }
@@ -806,14 +810,25 @@ impl CoupledMultiphysicsWorld {
         } else {
             8
         };
-        let mut phs_integrated_rigid = false;
-        for (ci, cloth_named) in self.cloths.iter_mut().enumerate() {
+        for cloth_named in &mut self.cloths {
             let cloth = &mut cloth_named.domain;
             let mut cloth_spec = cloth.spec.clone();
             cloth_spec.gravity = self.gravity;
             cloth_spec.step_flicks = step_flicks;
             let mut this_cloth_phs = false;
-            if ci == 0 && !self.phs_ports.is_empty() && !self.rigid_bodies.is_empty() {
+            let n_verts = cloth.state.positions.len();
+            let n_bodies = self.rigid_bodies.len();
+            let ep_valid = |ep: crate::port_hamiltonian::PortEndpoint| match ep {
+                crate::port_hamiltonian::PortEndpoint::RigidBody(i) => i < n_bodies,
+                crate::port_hamiltonian::PortEndpoint::SurfaceVertex(i) => i < n_verts,
+            };
+            let valid_phs_ports: Vec<_> = self
+                .phs_ports
+                .iter()
+                .filter(|p| ep_valid(p.a) && ep_valid(p.b))
+                .copied()
+                .collect();
+            if !valid_phs_ports.is_empty() && !self.rigid_bodies.is_empty() {
                 let phs_bodies: Vec<_> = self
                     .rigid_bodies
                     .iter()
@@ -832,7 +847,7 @@ impl CoupledMultiphysicsWorld {
                     phs_bodies,
                     cloth_spec.clone(),
                     cloth.state.clone(),
-                    self.phs_ports.clone(),
+                    valid_phs_ports,
                 ) {
                     phs.gravity = self.gravity;
                     let ds_cfg = crate::accel::DiracSchurConfig {
@@ -843,14 +858,15 @@ impl CoupledMultiphysicsWorld {
                         phs.step_dirac_schur(dt, accel.as_ref(), ds_cfg, 400, 1e-10)
                     {
                         cloth.state = phs.surface_state;
+                        let g_dv = mul3(self.gravity, dt);
                         for (rb, pb) in self.rigid_bodies.iter_mut().zip(&phs.bodies) {
                             if rb.is_dynamic() {
-                                (rb.pose.trans, rb.twist.v) = (pb.position, pb.velocity);
+                                let dv_port = sub3(sub3(pb.velocity, rb.twist.v), g_dv);
+                                rb.twist.v = add3(rb.twist.v, dv_port);
                             }
                         }
                         (report.dirac_schur_used, report.dirac_schur_basis_rank) =
                             (true, ds_rep.basis_rank);
-                        phs_integrated_rigid = true;
                         this_cloth_phs = true;
                     }
                 }
@@ -980,6 +996,7 @@ impl CoupledMultiphysicsWorld {
                 let (spec, state) = &mut tet_named.domain;
                 let mut tspec = spec.clone();
                 tspec.gravity = self.gravity;
+                tspec.step_flicks = step_flicks;
                 if let Ok((_, used)) = crate::tet::step_tet_fem_with_accelerator(
                     &tspec,
                     state,
@@ -1006,6 +1023,7 @@ impl CoupledMultiphysicsWorld {
         //     coupling against dynamic rigid bodies & articulation links)
         for (fi, fw_named) in self.fractures.iter_mut().enumerate() {
             let fw = &mut fw_named.domain;
+            fw.config.step_flicks = step_flicks;
             let prev_breaks = fw.break_events.len();
             fw.step_with_accelerator(accel.as_ref());
             // Two-way elastic + frictional contact resolution between active fracture shards and
@@ -1022,7 +1040,7 @@ impl CoupledMultiphysicsWorld {
                         let v_rel = sub3(piece.vel, sample.surface_vel);
                         let vn = dot3(v_rel, sample.normal);
                         if vn < 0.0 {
-                            let e_rest = 0.25;
+                            let e_rest = fw.config.restitution.clamp(0.0, 1.0);
                             let jn = (-(1.0 + e_rest) * vn / piece.inv_mass.max(1e-9)).max(0.0);
                             let imp_n = mul3(sample.normal, jn);
                             piece.vel = add3(piece.vel, mul3(imp_n, piece.inv_mass));
@@ -1150,16 +1168,15 @@ impl CoupledMultiphysicsWorld {
             art.domain
                 .step(dt, &self.static_colliders, &mut self.rigid_bodies);
         }
-        if !phs_integrated_rigid {
-            let rigid_events = step_rigid_bodies_xpbd(
-                &mut self.rigid_bodies,
-                &self.static_colliders,
-                self.gravity,
-                dt,
-                2,
-            );
-            report.impulse_events.extend(rigid_events);
-        }
+        let rigid_events = step_rigid_bodies_xpbd_with_materials(
+            &mut self.rigid_bodies,
+            &self.static_colliders,
+            &self.static_collider_materials,
+            self.gravity,
+            dt,
+            2,
+        );
+        report.impulse_events.extend(rigid_events);
         if !report.contact_ssn_used
             && !report.impulse_events.is_empty()
             && !self.rigid_bodies.is_empty()
@@ -1179,8 +1196,8 @@ impl CoupledMultiphysicsWorld {
     }
 }
 
-pub use crate::obstacle::step_rigid_bodies_xpbd;
 use crate::obstacle::{accumulate_reactions, solid_char_radius};
+pub use crate::obstacle::{step_rigid_bodies_xpbd, step_rigid_bodies_xpbd_with_materials};
 
 #[inline]
 fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

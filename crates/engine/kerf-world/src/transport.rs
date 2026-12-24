@@ -143,7 +143,7 @@ fn first_met(
             tri: Some(hit.tri_index),
         });
     }
-    if dir[1].abs() > 1e-9 {
+    if scene.ground_y.is_finite() && dir[1].abs() > 1e-9 {
         let t_g = (scene.ground_y - orig[1]) / dir[1];
         if t_g > 1e-4 && t_g < best_t {
             let p = add3(orig, mul3(dir, t_g));
@@ -627,7 +627,7 @@ pub fn render_scene_transport_aovs(input: &SceneTransportInput<'_>) -> SceneTran
                     hit_tri = Some(hit.tri_index);
                 }
 
-                if dir_world[1].abs() > 1e-9 {
+                if input.ground_y.is_finite() && dir_world[1].abs() > 1e-9 {
                     let t_g = (input.ground_y - orig[1]) / dir_world[1];
                     if t_g > 1e-4 && t_g < best_t {
                         best_t = t_g;

@@ -815,6 +815,401 @@ pub fn run_inverse_design(
     })
 }
 
+/// Request for unified `ControlAnnotation` + 5-Atom `SymplecticModalAdjoint` optimization.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ControlAnnotationOptimizeRequest {
+    #[serde(default = "default_name")]
+    pub name: String,
+    /// Optional domain ID filter; `None` optimizes the first matching annotation(s).
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Optional port name filter (e.g. `"bow_contact"`, `"hammer"`, `"v_in"`, `"joint_torque"`).
+    #[serde(default)]
+    pub port: Option<String>,
+    /// Modal angular frequencies $\omega_k$ (rad/s); defaults to a 3-mode resonant plate.
+    #[serde(default)]
+    pub modal_omega: Vec<f64>,
+    /// Modal damping $\sigma_k$ (1/s).
+    #[serde(default)]
+    pub modal_sigma: Vec<f64>,
+    /// Optional target waveform samples $y^*(n)$ for time-domain tracking loss.
+    #[serde(default)]
+    pub target_waveform: Vec<f64>,
+    /// Optional target 1D ERB-like spectral power envelope for `smooth_erb_w1_loss_and_grad`.
+    #[serde(default)]
+    pub target_spectrum: Vec<f64>,
+    /// Sample rate (Hz) for modal adjoint integration (defaults to 48_000 Hz).
+    #[serde(default)]
+    pub sample_rate_hz: Option<f64>,
+    /// Number of time steps to simulate when `target_waveform` is empty (defaults to 64).
+    #[serde(default)]
+    pub steps: Option<usize>,
+    #[serde(default)]
+    pub regularization: f64,
+    #[serde(default = "default_max_iters")]
+    pub max_iters: usize,
+    #[serde(default = "default_grad_tol")]
+    pub grad_tol: f64,
+}
+
+/// Report returned by [`run_control_annotation_optimize`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlAnnotationOptimizeReport {
+    pub name: String,
+    pub optimized_annotation_ids: Vec<String>,
+    pub optimized_annotations: Vec<serde_json::Value>,
+    pub initial_loss: f64,
+    pub final_loss: f64,
+    pub grad_norm: f64,
+    pub iterations: usize,
+    pub converged: bool,
+    pub used_acoustic_adjoint: bool,
+    pub parameter_count: usize,
+}
+
+struct AnnotationParamBinding {
+    ann_idx: usize,
+    /// `(slot_kind, key_or_kf_idx, vec_elem_idx)` mapping each scalar parameter in `theta`.
+    slots: Vec<AnnotationScalarSlot>,
+}
+
+enum AnnotationScalarSlot {
+    Scalar,
+    VecElem(usize),
+    MapKey(String),
+    CurveElem(usize, usize),
+}
+
+fn collect_annotation_params(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    domain: Option<&str>,
+    port: Option<&str>,
+) -> (Vec<AnnotationParamBinding>, Vec<f64>) {
+    use kerf_model::world::AnnotationValue;
+    let mut bindings = Vec::new();
+    let mut theta = Vec::new();
+    for (idx, ann) in annotations.iter().enumerate() {
+        if let Some(d) = domain
+            && ann.domain != d
+        {
+            continue;
+        }
+        if let Some(p) = port
+            && ann.port != p
+        {
+            continue;
+        }
+        let mut slots = Vec::new();
+        match &ann.value {
+            AnnotationValue::Scalar(v) => {
+                slots.push(AnnotationScalarSlot::Scalar);
+                theta.push(*v);
+            }
+            AnnotationValue::Vec(vs) => {
+                for (i, &v) in vs.iter().enumerate() {
+                    slots.push(AnnotationScalarSlot::VecElem(i));
+                    theta.push(v);
+                }
+            }
+            AnnotationValue::Map(m) => {
+                for (k, &v) in m {
+                    slots.push(AnnotationScalarSlot::MapKey(k.clone()));
+                    theta.push(v);
+                }
+            }
+            AnnotationValue::Curve(kfs) => {
+                for (ki, (_, vals)) in kfs.iter().enumerate() {
+                    for (vi, &v) in vals.iter().enumerate() {
+                        slots.push(AnnotationScalarSlot::CurveElem(ki, vi));
+                        theta.push(v);
+                    }
+                }
+            }
+            AnnotationValue::Se3Spline(_) => {}
+        }
+        if !slots.is_empty() {
+            bindings.push(AnnotationParamBinding {
+                ann_idx: idx,
+                slots,
+            });
+        }
+    }
+    (bindings, theta)
+}
+
+fn apply_annotation_params(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    bindings: &[AnnotationParamBinding],
+    theta: &[f64],
+) -> Vec<kerf_model::world::ControlAnnotation> {
+    use kerf_model::world::AnnotationValue;
+    let mut out = annotations.to_vec();
+    let mut cursor = 0usize;
+    for b in bindings {
+        let ann = &mut out[b.ann_idx];
+        for slot in &b.slots {
+            let val = theta[cursor];
+            cursor += 1;
+            match (slot, &mut ann.value) {
+                (AnnotationScalarSlot::Scalar, AnnotationValue::Scalar(v)) => *v = val,
+                (AnnotationScalarSlot::VecElem(i), AnnotationValue::Vec(vs)) => {
+                    if let Some(s) = vs.get_mut(*i) {
+                        *s = val;
+                    }
+                }
+                (AnnotationScalarSlot::MapKey(k), AnnotationValue::Map(m)) => {
+                    m.insert(k.clone(), val);
+                }
+                (AnnotationScalarSlot::CurveElem(ki, vi), AnnotationValue::Curve(kfs)) => {
+                    if let Some((_, vals)) = kfs.get_mut(*ki)
+                        && let Some(s) = vals.get_mut(*vi)
+                    {
+                        *s = val;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Linear piecewise-hat basis matrix mapping `p` control parameters onto `n_steps` drive samples.
+fn control_drive_basis_weights(n_steps: usize, p: usize) -> Vec<Vec<f64>> {
+    if p == 0 || n_steps == 0 {
+        return Vec::new();
+    }
+    let mut w = vec![vec![0.0; p]; n_steps];
+    if p == 1 {
+        for row in &mut w {
+            row[0] = 1.0;
+        }
+        return w;
+    }
+    let denom = (n_steps.saturating_sub(1).max(1)) as f64;
+    for (n, row) in w.iter_mut().enumerate() {
+        let s = (n as f64 / denom) * ((p - 1) as f64);
+        let i0 = (s.floor() as usize).min(p - 2);
+        let frac = (s - i0 as f64).clamp(0.0, 1.0);
+        row[i0] = 1.0 - frac;
+        row[i0 + 1] = frac;
+    }
+    w
+}
+
+struct ControlAnnotationAdjointEnergy<'a> {
+    solver: &'a kerf_sim::acoustics::SymplecticModalAdjoint,
+    params: &'a kerf_sim::acoustics::SymplecticAdjointParams,
+    basis: &'a [Vec<f64>],
+    target_waveform: &'a [f64],
+    target_spectrum: &'a [f64],
+    dt: f64,
+    regularization: f64,
+}
+
+impl VariationalEnergy for ControlAnnotationAdjointEnergy<'_> {
+    fn evaluate(&self, q: &[f64]) -> EnergyEvaluation {
+        let n_steps = self.basis.len();
+        let p = q.len();
+        let mut u_drive = vec![0.0; n_steps];
+        for (n, row) in self.basis.iter().enumerate() {
+            let mut acc = 0.0;
+            for k in 0..p {
+                acc += row[k] * q[k];
+            }
+            u_drive[n] = acc;
+        }
+        let (y, traj) = self.solver.forward(self.params, &u_drive, self.dt, true);
+        let mut loss = 0.0;
+        let mut d_loss_dy = vec![0.0; n_steps];
+
+        if !self.target_waveform.is_empty() {
+            let m = n_steps.min(self.target_waveform.len());
+            for n in 0..m {
+                let diff = y[n] - self.target_waveform[n];
+                loss += 0.5 * diff * diff;
+                d_loss_dy[n] += diff;
+            }
+        }
+        if self.target_spectrum.len() >= 2 {
+            // Differentiable real-DFT power bins feeding `smooth_erb_w1_loss_and_grad`.
+            let bins = self.target_spectrum.len();
+            let mut power = vec![0.0; bins];
+            let mut re = vec![0.0; bins];
+            let mut im = vec![0.0; bins];
+            let inv_n = 1.0 / (n_steps.max(1) as f64);
+            for b in 0..bins {
+                let freq = (b as f64 + 1.0) * std::f64::consts::TAU * inv_n;
+                let (mut r, mut i) = (0.0, 0.0);
+                for (n, &yn) in y.iter().enumerate() {
+                    let ang = freq * n as f64;
+                    r += yn * ang.cos();
+                    i -= yn * ang.sin();
+                }
+                re[b] = r;
+                im[b] = i;
+                power[b] = r * r + i * i + 1e-12;
+            }
+            let (erb_loss, d_erb_dp) = kerf_sim::acoustics::smooth_erb_w1_loss_and_grad(
+                &power,
+                self.target_spectrum,
+                1e-8,
+            );
+            loss += erb_loss;
+            for b in 0..bins {
+                let dp = d_erb_dp[b];
+                if dp == 0.0 {
+                    continue;
+                }
+                let freq = (b as f64 + 1.0) * std::f64::consts::TAU * inv_n;
+                for (n, dy) in d_loss_dy.iter_mut().enumerate() {
+                    let ang = freq * n as f64;
+                    *dy += 2.0 * dp * (re[b] * ang.cos() - im[b] * ang.sin());
+                }
+            }
+        }
+
+        let adj = self
+            .solver
+            .backward(self.params, &traj, &d_loss_dy, self.dt);
+        let mut grad = vec![0.0; p];
+        for (n, row) in self.basis.iter().enumerate() {
+            let du = adj.d_u_drive[n];
+            for k in 0..p {
+                grad[k] += row[k] * du;
+            }
+        }
+        if self.regularization > 0.0 {
+            for k in 0..p {
+                loss += 0.5 * self.regularization * q[k] * q[k];
+                grad[k] += self.regularization * q[k];
+            }
+        }
+        EnergyEvaluation {
+            energy: loss,
+            residual_grad: grad,
+        }
+    }
+}
+
+/// Optimize `World` `ControlAnnotation` curves using exact discrete symplectic IFT adjoints
+/// (`kerf_sim::acoustics::SymplecticModalAdjoint`) + L-BFGS (`default_physics_optimizer`).
+pub fn run_control_annotation_optimize(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    req: &ControlAnnotationOptimizeRequest,
+) -> Result<ControlAnnotationOptimizeReport> {
+    let (bindings, init_theta) =
+        collect_annotation_params(annotations, req.domain.as_deref(), req.port.as_deref());
+    if init_theta.is_empty() {
+        return Err(EngineError::msg(
+            "no numeric ControlAnnotation parameters matched domain/port filter",
+        ));
+    }
+    let omega = if req.modal_omega.is_empty() {
+        vec![1200.0, 2450.0, 3900.0]
+    } else {
+        req.modal_omega.clone()
+    };
+    let k = omega.len();
+    let sigma = if req.modal_sigma.len() == k {
+        req.modal_sigma.clone()
+    } else {
+        (0..k).map(|i| 4.0 + 2.5 * i as f64).collect()
+    };
+    let mut b0 = vec![0.0; k * k];
+    for i in 0..k {
+        b0[i * k + i] = 0.25 + 0.05 * i as f64;
+        if i + 1 < k {
+            b0[i * k + (i + 1)] = 0.08;
+            b0[(i + 1) * k + i] = 0.08;
+        }
+    }
+    let phi_port: Vec<f64> = (0..k)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -0.6 })
+        .collect();
+    let readout: Vec<f64> = (0..k).map(|i| 1.0 / (1.0 + 0.25 * i as f64)).collect();
+    let solver = kerf_sim::acoustics::SymplecticModalAdjoint::new(vec![b0], phi_port);
+    let params = kerf_sim::acoustics::SymplecticAdjointParams {
+        omega,
+        sigma,
+        airy_sqrt_c: vec![0.25],
+        tanh_i_sat: 0.45,
+        tanh_v_t: 0.3,
+        readout,
+    };
+    let sr = req.sample_rate_hz.unwrap_or(48_000.0).max(1000.0);
+    let dt = 1.0 / sr;
+    let n_steps = if !req.target_waveform.is_empty() {
+        req.target_waveform.len()
+    } else {
+        req.steps.unwrap_or(48).clamp(8, 2048)
+    };
+    let basis = control_drive_basis_weights(n_steps, init_theta.len());
+    let energy = ControlAnnotationAdjointEnergy {
+        solver: &solver,
+        params: &params,
+        basis: &basis,
+        target_waveform: &req.target_waveform,
+        target_spectrum: &req.target_spectrum,
+        dt,
+        regularization: req.regularization.max(0.0),
+    };
+    let init_eval = energy.evaluate(&init_theta);
+    let init_grad_norm = init_eval
+        .residual_grad
+        .iter()
+        .map(|g| g * g)
+        .sum::<f64>()
+        .sqrt();
+    let eff_grad_tol = if init_grad_norm > 0.0 {
+        req.grad_tol.min(init_grad_norm * 1e-4).max(1e-15)
+    } else {
+        req.grad_tol.max(1e-15)
+    };
+    let state = VariationalState {
+        q: init_theta.clone(),
+        q_tilde: init_theta,
+        inv_mass: vec![1.0; basis[0].len()],
+        dt: 0.5,
+    };
+    let outcome = default_physics_optimizer(None)
+        .minimize(
+            &state,
+            &energy,
+            &OptimizeConfig {
+                max_iters: req.max_iters.max(1),
+                grad_tol: eff_grad_tol,
+                require_monotone_descent: true,
+            },
+            &SolveContext::default(),
+        )
+        .map_err(|e| EngineError::msg(format!("control annotation adjoint L-BFGS failed: {e}")))?;
+
+    let optimized_annotations = apply_annotation_params(annotations, &bindings, &outcome.q)
+        .into_iter()
+        .map(|a| {
+            serde_json::from_str(&a.to_json())
+                .map_err(|e| EngineError::msg(format!("serializing optimized annotation: {e}")))
+        })
+        .collect::<Result<Vec<serde_json::Value>>>()?;
+    let optimized_annotation_ids = bindings
+        .iter()
+        .map(|b| annotations[b.ann_idx].id.clone())
+        .collect();
+    Ok(ControlAnnotationOptimizeReport {
+        name: req.name.clone(),
+        optimized_annotation_ids,
+        optimized_annotations,
+        initial_loss: outcome.initial_energy,
+        final_loss: outcome.final_energy,
+        grad_norm: outcome.grad_norm,
+        iterations: outcome.iterations,
+        converged: outcome.converged,
+        used_acoustic_adjoint: true,
+        parameter_count: outcome.q.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,6 +1591,113 @@ mod tests {
         assert!(
             rep.final_loss < rep.initial_loss * 1e-3,
             "NILSAS inverse design did not converge: init={} final={}",
+            rep.initial_loss,
+            rep.final_loss
+        );
+    }
+
+    #[test]
+    fn control_annotation_symplectic_adjoint_matches_fd_and_converges() {
+        use kerf_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+        };
+        use std::collections::BTreeMap;
+
+        let true_theta = [0.45, -0.30, 0.60, 0.15];
+        let n_steps = 32usize;
+        let basis = control_drive_basis_weights(n_steps, true_theta.len());
+        let omega = vec![1200.0, 2450.0, 3900.0];
+        let sigma = vec![4.0, 6.5, 9.0];
+        let mut b0 = vec![0.0; 9];
+        for i in 0..3 {
+            b0[i * 3 + i] = 0.25 + 0.05 * i as f64;
+            if i + 1 < 3 {
+                b0[i * 3 + (i + 1)] = 0.08;
+                b0[(i + 1) * 3 + i] = 0.08;
+            }
+        }
+        let solver =
+            kerf_sim::acoustics::SymplecticModalAdjoint::new(vec![b0], vec![1.0, -0.6, 1.0]);
+        let params = kerf_sim::acoustics::SymplecticAdjointParams {
+            omega: omega.clone(),
+            sigma: sigma.clone(),
+            airy_sqrt_c: vec![0.25],
+            tanh_i_sat: 0.45,
+            tanh_v_t: 0.3,
+            readout: vec![1.0, 0.8, 1.0 / 1.5],
+        };
+        let dt = 1.0 / 48_000.0;
+        let true_drive: Vec<f64> = basis
+            .iter()
+            .map(|row| row.iter().zip(true_theta.iter()).map(|(w, t)| w * t).sum())
+            .collect();
+        let (target_waveform, _) = solver.forward(&params, &true_drive, dt, false);
+        let target_spectrum = vec![0.4, 0.3, 0.2, 0.1];
+
+        // 1. Finite-difference gradient check (< 1e-5) on combined waveform + ERB-W1 objective.
+        let energy = ControlAnnotationAdjointEnergy {
+            solver: &solver,
+            params: &params,
+            basis: &basis,
+            target_waveform: &target_waveform,
+            target_spectrum: &target_spectrum,
+            dt,
+            regularization: 1e-4,
+        };
+        let q0 = vec![0.1, 0.05, -0.1, 0.02];
+        let eval0 = energy.evaluate(&q0);
+        let eps = 1e-6;
+        let mut max_rel = 0.0f64;
+        for k in 0..q0.len() {
+            let mut qp = q0.clone();
+            let mut qm = q0.clone();
+            qp[k] += eps;
+            qm[k] -= eps;
+            let fd = (energy.evaluate(&qp).energy - energy.evaluate(&qm).energy) / (2.0 * eps);
+            let rel = (eval0.residual_grad[k] - fd).abs() / fd.abs().max(1e-9);
+            max_rel = max_rel.max(rel);
+        }
+        assert!(
+            max_rel < 1e-5,
+            "control annotation adjoint vs FD mismatch: max_rel = {max_rel:.3e}"
+        );
+
+        // 2. Full L-BFGS convergence recovering target waveform via ControlAnnotation curve.
+        let ann = ControlAnnotation {
+            id: "bow_opt".to_owned(),
+            domain: "cello".to_owned(),
+            port: "bow_contact".to_owned(),
+            t_flicks: 0,
+            duration_flicks: Some(705_600_000),
+            value: AnnotationValue::Curve(vec![
+                (0, vec![0.05, 0.05]),
+                (705_600_000, vec![0.05, 0.05]),
+            ]),
+            interpolation: AnnotationInterpolation::Linear,
+            origin: AnnotationOrigin::UserControl,
+            tags: BTreeMap::new(),
+        };
+        let req = ControlAnnotationOptimizeRequest {
+            name: "cello_opt".to_owned(),
+            domain: Some("cello".to_owned()),
+            port: Some("bow_contact".to_owned()),
+            modal_omega: omega,
+            modal_sigma: sigma,
+            target_waveform,
+            target_spectrum: Vec::new(),
+            sample_rate_hz: Some(48_000.0),
+            steps: Some(n_steps),
+            regularization: 0.0,
+            max_iters: 40,
+            grad_tol: 1e-8,
+        };
+        let rep = run_control_annotation_optimize(&[ann], &req).unwrap();
+        assert!(rep.used_acoustic_adjoint);
+        assert_eq!(rep.parameter_count, 4);
+        assert_eq!(rep.optimized_annotation_ids, vec!["bow_opt"]);
+        assert!(
+            rep.final_loss < rep.initial_loss * 1e-4,
+            "ControlAnnotation L-BFGS did not converge: init={} final={}",
             rep.initial_loss,
             rep.final_loss
         );

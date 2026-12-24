@@ -8,6 +8,10 @@
 pub mod json;
 pub mod shapes;
 pub mod textures;
+pub use crate::inverse_design::{
+    run_control_annotation_optimize, ControlAnnotationOptimizeReport,
+    ControlAnnotationOptimizeRequest,
+};
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};

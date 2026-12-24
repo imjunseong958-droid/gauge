@@ -533,11 +533,16 @@ class GlbByWorkerOrAlone(unittest.TestCase):
     def test_a_scene_is_the_same_bytes_whether_a_worker_builds_it_or_a_kerf_started_for_it(self):
         """`KERF_WORKER=0` starts `kerf` for every command; without it one that stays answers them."""
         scenes = [_random_scene(seed)[0] for seed in range(6)]
-        from kpy import project
+        from kpy import _worker, project
 
+        self.assertFalse(hasattr(project, "_Worker"), "legacy project._Worker must be deleted")
+        self.assertFalse(hasattr(project, "_Workers"), "legacy project._Workers must be deleted")
         with mock.patch.dict("os.environ", {"KERF_WORKER": "1"}):
             by_worker = [scene.to_glb_bytes() for scene in scenes]
-            self.assertTrue(project._workers._all, "no worker answered: every command was started alone")
+            self.assertTrue(
+                _worker._registry._stdio or _worker._registry._endpoints,
+                "no unified worker answered: every command was started alone",
+            )
         with mock.patch.dict("os.environ", {"KERF_WORKER": "0"}):
             alone = [scene.to_glb_bytes() for scene in scenes]
         self.assertEqual(by_worker, alone)

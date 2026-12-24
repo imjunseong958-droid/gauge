@@ -806,10 +806,11 @@ fn run() -> Result<()> {
                         socket,
                         kerf_tools::worker::WorkerConfig::standalone(),
                     ),
-                    None => kerf_tools::worker::serve_stdio(
+                    None => worker::serve_stdio_with_cli(
                         &router,
                         kerf_tools::worker::WorkerConfig::standalone(),
-                    ),
+                    )
+                    .map_err(|error| error.to_string()),
                 };
                 router.finish_renders(true);
                 router.finish_makings(true);

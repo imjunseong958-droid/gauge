@@ -31,7 +31,7 @@ pub struct SymplecticAdjointParams {
     pub readout: Vec<f64>,
 }
 
-/// Exact parameter gradients produced by one backward pass of [`SymplecticModalAdjoint`].
+/// Exact parameter and control-excitation gradients produced by one backward pass of [`SymplecticModalAdjoint`].
 #[derive(Clone, Debug)]
 pub struct SymplecticAdjointGrad {
     pub d_omega: Vec<f64>,
@@ -39,6 +39,8 @@ pub struct SymplecticAdjointGrad {
     pub d_airy_sqrt_c: Vec<f64>,
     pub d_tanh_i_sat: f64,
     pub d_readout: Vec<f64>,
+    /// Exact $\partial \mathcal{L} / \partial u_n$ at every timestep for `ControlAnnotation` optimization.
+    pub d_u_drive: Vec<f64>,
 }
 
 /// Recorded single-step forward state required for the reverse symplectic IFT pass.
@@ -230,6 +232,7 @@ impl SymplecticModalAdjoint {
         let mut d_airy_sqrt_c = vec![0.0; r];
         let mut d_tanh_i_sat = 0.0;
         let mut d_readout = vec![0.0; k];
+        let mut d_u_drive = vec![0.0; traj.len()];
 
         let mut g_vbar = vec![0.0; k];
         let mut j_mat = vec![0.0; k * k];
@@ -270,6 +273,7 @@ impl SymplecticModalAdjoint {
                 mu_dot_phi += mu[i] * self.phi_port[i];
             }
             d_tanh_i_sat -= mu_dot_phi * tv;
+            d_u_drive[n] = mu_dot_phi;
 
             for ri in 0..r {
                 let mut gv = 0.0;
@@ -335,6 +339,7 @@ impl SymplecticModalAdjoint {
             d_airy_sqrt_c,
             d_tanh_i_sat,
             d_readout,
+            d_u_drive,
         }
     }
 }
@@ -914,4 +919,55 @@ pub fn build_2d_tf_cost_matrix(n_t: usize, n_f: usize) -> Vec<f64> {
         }
     }
     cost
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symplectic_modal_adjoint_d_u_drive_matches_fd() {
+        let b0 = vec![0.4, 0.1, 0.1, 0.3];
+        let solver = SymplecticModalAdjoint::new(vec![b0], vec![1.0, -0.5]);
+        let params = SymplecticAdjointParams {
+            omega: vec![1200.0, 2650.0],
+            sigma: vec![4.0, 7.5],
+            airy_sqrt_c: vec![0.35],
+            tanh_i_sat: 0.4,
+            tanh_v_t: 0.25,
+            readout: vec![0.8, 0.6],
+        };
+        let dt = 1.0 / 48_000.0;
+        let u_drive: Vec<f64> = (0..24)
+            .map(|i| 0.3 * (i as f64 * 0.25).sin() + if i == 2 { 0.8 } else { 0.0 })
+            .collect();
+        let target: Vec<f64> = (0..24).map(|i| 0.05 * (i as f64 * 0.15).cos()).collect();
+        let loss_fn = |u: &[f64]| {
+            let (y, _) = solver.forward(&params, u, dt, false);
+            0.5 * y
+                .iter()
+                .zip(target.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+        };
+        let (y, traj) = solver.forward(&params, &u_drive, dt, true);
+        let d_loss_dy: Vec<f64> = y.iter().zip(target.iter()).map(|(a, b)| a - b).collect();
+        let grad = solver.backward(&params, &traj, &d_loss_dy, dt);
+        assert_eq!(grad.d_u_drive.len(), u_drive.len());
+        let eps = 1e-6;
+        let mut max_rel = 0.0f64;
+        for idx in [0, 2, 7, 15, 23] {
+            let mut up = u_drive.clone();
+            let mut um = u_drive.clone();
+            up[idx] += eps;
+            um[idx] -= eps;
+            let fd = (loss_fn(&up) - loss_fn(&um)) / (2.0 * eps);
+            let rel = (grad.d_u_drive[idx] - fd).abs() / fd.abs().max(1e-9);
+            max_rel = max_rel.max(rel);
+        }
+        assert!(
+            max_rel < 1e-5,
+            "d_u_drive adjoint vs FD mismatch: max_rel = {max_rel:.3e}"
+        );
+    }
 }

@@ -154,6 +154,115 @@ pub(crate) fn run() -> Result<()> {
     Ok(())
 }
 
+/// Serve project-scoped NDJSON JSON-RPC on stdin/stdout, dispatching all `kerf-tools` RPC
+/// methods to `router` AND handling `"method": "cli.exec"` in-process inside the same single
+/// worker process so Python `kpy` never spawns a second legacy `_Worker` pool.
+pub(crate) fn serve_stdio_with_cli(
+    router: &KerfMcpRouter,
+    config: kerf_tools::worker::WorkerConfig,
+) -> Result<()> {
+    struct EnvCleanupGuard;
+    impl Drop for EnvCleanupGuard {
+        fn drop(&mut self) {
+            kerf_tools::worker::cleanup_all_env_sessions();
+        }
+    }
+    let _cleanup_guard = EnvCleanupGuard;
+    let started_in = std::env::current_dir().ok();
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > config.max_request_bytes {
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({
+                    "id": null,
+                    "ok": false,
+                    "error": {
+                        "code": "REQUEST_TOO_LARGE",
+                        "message": format!("request exceeded {} bytes", config.max_request_bytes),
+                    }
+                })
+            )?;
+            out.flush()?;
+            continue;
+        }
+        let line = match std::str::from_utf8(&buf) {
+            Ok(s) => s.trim(),
+            Err(_) => {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({
+                        "id": null,
+                        "ok": false,
+                        "error": { "code": "INVALID_UTF8", "message": "request was not valid UTF-8" }
+                    })
+                )?;
+                out.flush()?;
+                continue;
+            }
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let (resp, close) = dispatch_stdio_line(router, line, config, started_in.as_deref());
+        writeln!(out, "{resp}")?;
+        out.flush()?;
+        if close {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn dispatch_stdio_line(
+    router: &KerfMcpRouter,
+    line: &str,
+    config: kerf_tools::worker::WorkerConfig,
+    started_in: Option<&std::path::Path>,
+) -> (serde_json::Value, bool) {
+    if let Ok(req) = serde_json::from_str::<serde_json::Value>(line)
+        && req.get("method").and_then(|v| v.as_str()) == Some("cli.exec")
+    {
+        let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let params = req
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let answer =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer_argv(&params)));
+        SAID.with(|said| said.borrow_mut().take());
+        INPUT.with(|input| input.borrow_mut().take());
+        if let Some(dir) = started_in {
+            let _ = std::env::set_current_dir(dir);
+        }
+        let result = match answer {
+            Ok(val) => val,
+            Err(_) => serde_json::json!({ "code": 101, "stderr": "kerf panicked" }),
+        };
+        return (
+            serde_json::json!({
+                "id": id,
+                "ok": true,
+                "result": result,
+            }),
+            false,
+        );
+    }
+    let (resp, close, _stop) =
+        kerf_tools::worker::dispatch_json_line(router, line.as_bytes(), config);
+    (resp, close)
+}
+
 /// Dispatch either a stateful NDJSON RPC request (`{"id": ..., "method": "...", "params": ...}`)
 /// or a legacy CLI argv request (`{"args": [...], "cwd": "...", "stdin": "..."}`) inside one
 /// unified worker process sharing `CompiledWorldsheet` caches, GPU device, and `SimEnv`/`VecSimEnv`
@@ -163,6 +272,24 @@ fn answer_unified(
     routers: &mut HashMap<PathBuf, KerfMcpRouter>,
 ) -> (serde_json::Value, bool) {
     let request: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    if request.get("method").and_then(|v| v.as_str()) == Some("cli.exec") {
+        let id = request
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let params = request
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        return (
+            serde_json::json!({
+                "id": id,
+                "ok": true,
+                "result": answer_argv(&params),
+            }),
+            false,
+        );
+    }
     if request.get("method").and_then(|v| v.as_str()).is_some() {
         let dir = request
             .get("dir")
@@ -254,6 +381,9 @@ fn answer_argv(request: &serde_json::Value) -> serde_json::Value {
         Some(Command::Check { project, .. }) => {
             project.as_deref() != Some(std::path::Path::new("-")) || given.is_some()
         }
+        Some(Command::Posterior {
+            action: crate::posterior::PosteriorAction::Contract,
+        }) => true,
         _ => false,
     };
     if !supported {
@@ -312,6 +442,9 @@ fn answer_argv(request: &serde_json::Value) -> serde_json::Value {
             *view,
             *view_fps,
         ),
+        Some(Command::Posterior {
+            action: crate::posterior::PosteriorAction::Contract,
+        }) => crate::posterior::run(&crate::posterior::PosteriorAction::Contract),
         _ => unreachable!("checked supported above"),
     };
     let said = SAID
@@ -367,5 +500,65 @@ mod tests {
         let (argv_resp, close) = answer_unified(&argv_req, &mut routers);
         assert!(!close);
         assert_eq!(argv_resp["code"], 0, "argv check response: {argv_resp}");
+    }
+
+    #[test]
+    fn serve_stdio_dispatch_handles_rpc_and_cli_exec_in_single_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("project.kerf"),
+            "kerf 1\nsequence main rate=24 size=160x90 audio=48000\n  track v1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+        )
+        .expect("write project.kerf");
+        let router = open_router(dir.path(), None).expect("open_router").held();
+        let cfg = kerf_tools::worker::WorkerConfig::standalone();
+
+        let (ping_resp, close) = dispatch_stdio_line(
+            &router,
+            &serde_json::json!({"id": 1, "method": "ping", "params": {}}).to_string(),
+            cfg,
+            Some(dir.path()),
+        );
+        assert!(!close);
+        assert_eq!(ping_resp["ok"], true);
+
+        let (cli_resp, close) = dispatch_stdio_line(
+            &router,
+            &serde_json::json!({
+                "id": 2,
+                "method": "cli.exec",
+                "params": {
+                    "args": ["check", "project.kerf"],
+                    "cwd": dir.path().to_string_lossy(),
+                }
+            })
+            .to_string(),
+            cfg,
+            Some(dir.path()),
+        );
+        assert!(!close);
+        assert_eq!(cli_resp["ok"], true);
+        assert_eq!(cli_resp["result"]["code"], 0, "cli.exec check: {cli_resp}");
+
+        let (contract_resp, close) = dispatch_stdio_line(
+            &router,
+            &serde_json::json!({
+                "id": 3,
+                "method": "cli.exec",
+                "params": {
+                    "args": ["posterior", "contract"],
+                    "cwd": dir.path().to_string_lossy(),
+                }
+            })
+            .to_string(),
+            cfg,
+            Some(dir.path()),
+        );
+        assert!(!close);
+        assert_eq!(contract_resp["ok"], true);
+        assert_eq!(
+            contract_resp["result"]["code"], 0,
+            "cli.exec posterior contract: {contract_resp}"
+        );
     }
 }

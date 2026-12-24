@@ -1353,10 +1353,8 @@ impl EnvSpec {
                         } else {
                             *axiom_mask
                         };
-                        let has_maxwell =
-                            (resolved_mask & kerf_sim::AxiomMask::MAXWELL.0) != 0;
-                        let has_poisson =
-                            (resolved_mask & kerf_sim::AxiomMask::POISSON.0) != 0;
+                        let has_maxwell = (resolved_mask & kerf_sim::AxiomMask::MAXWELL.0) != 0;
+                        let has_poisson = (resolved_mask & kerf_sim::AxiomMask::POISSON.0) != 0;
                         chip_fields.push(NamedDomain::new(
                             id.clone(),
                             CoupledChipSpec {

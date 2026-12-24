@@ -1407,8 +1407,7 @@ impl CochainFieldSolver {
             };
             let (iters, rel_res) = therm_prob.solve_amortized(&rhs, &mut dt_next, &mut ctx)?;
             let temps_next: Vec<f64> = dt_next.iter().map(|&d| (t_amb + d).max(1.0)).collect();
-            if let AtomStorage::ThermalReservoir { temperature_k, .. } =
-                &mut self.thermal_reservoir
+            if let AtomStorage::ThermalReservoir { temperature_k, .. } = &mut self.thermal_reservoir
             {
                 temperature_k.copy_from_slice(&temps_next);
             }
@@ -1448,7 +1447,11 @@ impl CochainFieldSolver {
         let mut max_warpage_m = 0.0;
         if mask.contains(AxiomMask::ELASTICITY) {
             let t_amb = self.config.ambient_temp_k;
-            let delta_t: Vec<f64> = self.temperature_field().iter().map(|&t| t - t_amb).collect();
+            let delta_t: Vec<f64> = self
+                .temperature_field()
+                .iter()
+                .map(|&t| t - t_amb)
+                .collect();
             if !self.is_3d {
                 if let Some((ref k_mech, ref mech_free, ref b_te)) = self.mech_2d {
                     let mut f_th = vec![0.0; 2 * n0];
@@ -2128,9 +2131,15 @@ mod tests {
             "Faraday update B -= dt d1 E must satisfy d2 B == 0 exactly: max_div_b={}",
             m.max_div_b
         );
-        assert!(m.joule_heat_w > 0.0, "eddy currents must produce Joule heat");
+        assert!(
+            m.joule_heat_w > 0.0,
+            "eddy currents must produce Joule heat"
+        );
         assert!(m.thermal_audit.is_exact(1e-10));
-        assert!(m.max_warpage_m > 0.0, "3D thermo-elastic warpage must be nonzero");
+        assert!(
+            m.max_warpage_m > 0.0,
+            "3D thermo-elastic warpage must be nonzero"
+        );
 
         // External thermal port flux injection must further heat the thermal reservoir.
         let t_before = m.peak_temp_k;

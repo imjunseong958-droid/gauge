@@ -769,7 +769,10 @@ mod tests {
         let sub_b = [0, 1, 3, 5, 7, 11];
         let d_a = part.mean_width_subset(&all_pts, &sub_a);
         let d_b = part.mean_width_subset(&all_pts, &sub_b);
-        assert!(d_a <= d_b + 1e-14, "subset monotonicity failed: {d_a} > {d_b}");
+        assert!(
+            d_a <= d_b + 1e-14,
+            "subset monotonicity failed: {d_a} > {d_b}"
+        );
 
         // Exact 1D slice diversity = max - min.
         assert_eq!(spectral_diversity_1d(&[]), 0.0);

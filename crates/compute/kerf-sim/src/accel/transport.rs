@@ -1466,8 +1466,8 @@ mod tests {
         let z0 = [2.0, 0.5, 4.0];
         let (a, b) = power_wave_exchange(&e, &f, &z0);
         let p_ef: f64 = e.iter().zip(&f).map(|(&ei, &fi)| ei * fi).sum();
-        let p_ab = 0.5
-            * (a.iter().map(|v| v * v).sum::<f64>() - b.iter().map(|v| v * v).sum::<f64>());
+        let p_ab =
+            0.5 * (a.iter().map(|v| v * v).sum::<f64>() - b.iter().map(|v| v * v).sum::<f64>());
         assert!(
             (p_ef - p_ab).abs() < 1e-13,
             "power wave exchange must conserve power: {p_ef} vs {p_ab}"

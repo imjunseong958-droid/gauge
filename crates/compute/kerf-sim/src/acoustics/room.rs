@@ -948,14 +948,8 @@ impl CoupledAcousticCavity {
         let wall_alpha = material.absorption[0].clamp(0.02, 0.90);
         let c_scale = (c / SPEED_OF_SOUND_MPS).clamp(0.25, 8.0);
         let max_freq_hz = (crossover_hz * 1.45 * c_scale).max(400.0);
-        let modal_data = compile_3d_cavity_modes_with_medium(
-            &grid,
-            num_modes,
-            wall_alpha,
-            max_freq_hz,
-            c,
-            rho,
-        )?;
+        let modal_data =
+            compile_3d_cavity_modes_with_medium(&grid, num_modes, wall_alpha, max_freq_hz, c, rho)?;
         let room = HybridRoomAcoustics::from_compiled_cavity(
             &grid,
             &modal_data,
@@ -981,7 +975,10 @@ impl CoupledAcousticCavity {
 
     /// Re-carve the voxel air mask against updated solid poses, recompiling modes only when the
     /// carved air mask actually changed. Returns `Ok(true)` if recompiled.
-    pub fn update_solids(&mut self, solids: &[crate::coupling::DynamicSolid]) -> Result<bool, String> {
+    pub fn update_solids(
+        &mut self,
+        solids: &[crate::coupling::DynamicSolid],
+    ) -> Result<bool, String> {
         let new_grid = VoxelRoomGrid::from_cavity_and_solids(
             [self.grid.nx, self.grid.ny, self.grid.nz],
             self.grid.cell_size_m,
@@ -1142,8 +1139,8 @@ mod tests {
     fn coupled_acoustic_cavity_carves_solids_and_renders_audible_response() {
         let dims = [5, 4, 5];
         let origin = [-1.25, 0.0, -1.25];
-        let empty = CoupledAcousticCavity::new(dims, 0.5, origin, 343.0, 1.225, &[])
-            .expect("empty cavity");
+        let empty =
+            CoupledAcousticCavity::new(dims, 0.5, origin, 343.0, 1.225, &[]).expect("empty cavity");
         let obstacle = DynamicSolid {
             owner: SolidOwner::RigidBody(0),
             geometry: SolidGeometry::Box {
@@ -1154,9 +1151,8 @@ mod tests {
             friction: 0.5,
             drag_coeff: 1.0,
         };
-        let mut carved =
-            CoupledAcousticCavity::new(dims, 0.5, origin, 343.0, 1.225, &[obstacle])
-                .expect("carved cavity");
+        let mut carved = CoupledAcousticCavity::new(dims, 0.5, origin, 343.0, 1.225, &[obstacle])
+            .expect("carved cavity");
         assert!(
             carved.air_cell_count() < empty.air_cell_count(),
             "solid box inside cavity must carve air voxels: empty={} carved={}",
@@ -1172,11 +1168,7 @@ mod tests {
         let stereo = carved.render_at_mic([0.6, 0.8, 0.6], 512);
         assert_eq!(stereo.len(), 1024);
         assert_eq!(carved.buffered_samples(), 0);
-        let peak = stereo
-            .iter()
-            .copied()
-            .map(f32::abs)
-            .fold(0.0f32, f32::max);
+        let peak = stereo.iter().copied().map(f32::abs).fold(0.0f32, f32::max);
         assert!(
             peak.is_finite() && peak > 1e-4,
             "coupled cavity must produce audible stereo tail, got peak={peak}"

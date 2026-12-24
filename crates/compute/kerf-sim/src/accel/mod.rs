@@ -31,10 +31,10 @@ pub use transport::{
     admittance_to_scattering, cayley_admittance_block_2port, cayley_admittance_to_redheffer,
     power_wave_exchange, power_waves_to_effort_flow, redheffer_slab_2port,
     redheffer_star_merge_2port, redheffer_star_product, redheffer_to_cayley_admittance,
-    scattering_to_admittance, solve_fgmres_dsa, solve_mesh_sss,
-    solve_multiroom_acoustic_diffusion, solve_multiroom_acoustic_laplace_decay,
-    solve_radiative_adjoint_ift, solve_scene_transfer, solve_spd_scalar_pcg, solve_tet_sss,
-    solve_volumetric_rc_dsa, solve_volumetric_rc_dsa_adjoint_ift, solve_volumetric_rc_dsa_clumped,
+    scattering_to_admittance, solve_fgmres_dsa, solve_mesh_sss, solve_multiroom_acoustic_diffusion,
+    solve_multiroom_acoustic_laplace_decay, solve_radiative_adjoint_ift, solve_scene_transfer,
+    solve_spd_scalar_pcg, solve_tet_sss, solve_volumetric_rc_dsa,
+    solve_volumetric_rc_dsa_adjoint_ift, solve_volumetric_rc_dsa_clumped,
     solve_volumetric_rc_dsa_grid, solve_volumetric_rc_dsa_grid_clumped,
     solve_volumetric_rc_dsa_grid_on, solve_volumetric_rc_redheffer_single_shot,
     AcousticDiffusionConfig, AcousticDiffusionResult, AcousticLaplaceDecayConfig,
@@ -42,9 +42,8 @@ pub use transport::{
     DsaPrecondMode, FgmresDsaResult, MeshSssConfig, MeshSssResult, PortScatteringMatrix,
     RadiativeAdjointResult, ScalarPcgResult, ScalarSpdPreconditioner, SceneTransferSolver,
     SparseSpdScalarSystem, VolumetricGridInput, VolumetricLightProblem, VolumetricLightSolution,
-    VolumetricLightSolver, VolumetricRcAdjointResult, VolumetricRcDsaConfig,
-    VolumetricRcDsaResult, VolumetricSeep, VolumetricStencil, VolumetricSurroundings,
-    VolumetricWalls,
+    VolumetricLightSolver, VolumetricRcAdjointResult, VolumetricRcDsaConfig, VolumetricRcDsaResult,
+    VolumetricSeep, VolumetricStencil, VolumetricSurroundings, VolumetricWalls,
 };
 
 use serde::{Deserialize, Serialize};

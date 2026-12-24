@@ -852,9 +852,13 @@ impl FlicksMultirateScheduler {
         let mut best_k = self.optical.next_tick_index();
         let mut best_r = self.optical.rate_hz;
 
-        for clk in [Some(&self.macro_clock), Some(&self.acoustic), self.micro.as_ref()]
-            .into_iter()
-            .flatten()
+        for clk in [
+            Some(&self.macro_clock),
+            Some(&self.acoustic),
+            self.micro.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let k = clk.next_tick_index();
             if cmp_rational_tick(k, clk.rate_hz, clk.stratum, best_k, best_r, best_s).is_lt() {
@@ -1193,7 +1197,9 @@ mod tests {
         // Final 4 events at exact frame boundary 11_760_000 must dispatch Micro -> Acoustic -> Macro -> Optical.
         let tail = &events[events.len() - 4..];
         assert_eq!(
-            tail.iter().map(|e| (e.stratum, e.flicks)).collect::<Vec<_>>(),
+            tail.iter()
+                .map(|e| (e.stratum, e.flicks))
+                .collect::<Vec<_>>(),
             vec![
                 (ClockStratum::Micro, 11_760_000),
                 (ClockStratum::Acoustic, 11_760_000),
@@ -1291,15 +1297,12 @@ mod tests {
         }
         assert_eq!(total_micro, 50_000);
         assert_eq!(sched.current_flicks, 35_280_000);
-        assert_eq!(
-            sched.micro.unwrap().next_tick_flicks(50_000),
-            35_280_000
-        );
+        assert_eq!(sched.micro.unwrap().next_tick_flicks(50_000), 35_280_000);
     }
 
     #[test]
-    fn passivity_clamp_preserves_smooth_steps_and_enforces_unconditional_passivity_on_nonsmooth_spikes()
-    {
+    fn passivity_clamp_preserves_smooth_steps_and_enforces_unconditional_passivity_on_nonsmooth_spikes(
+    ) {
         // 1. Smooth lossless step from live MultirateDiracPort: balance < 1e-10, clamp stays inactive.
         let mut net = AtomicNetwork::new(2, 1);
         net.add_modal(ModalField::new(
@@ -1326,7 +1329,8 @@ mod tests {
         let dt_macro = port.clock.dt_macro_sec();
         let mut smooth_waves = [12.0, -8.5, 4.25];
         let smooth_before = smooth_waves;
-        let smooth_rep = clamp_spurious_port_waves(&smooth_audit, &mut smooth_waves, dt_macro, 1e-10);
+        let smooth_rep =
+            clamp_spurious_port_waves(&smooth_audit, &mut smooth_waves, dt_macro, 1e-10);
         assert!(!smooth_rep.clamped);
         assert_eq!(smooth_rep.gamma, 1.0);
         assert_eq!(smooth_waves, smooth_before);
@@ -1428,9 +1432,7 @@ mod tests {
         assert_eq!(first.flicks, 14_700);
         assert_eq!(first.time(), Time::from_flicks(14_700));
         assert_eq!(sched_split.current_time(), Time::from_flicks(14_700));
-        assert!(
-            (sched_split.acoustic.exact_seconds(48_000) - 1.0).abs() < 1e-15
-        );
+        assert!((sched_split.acoustic.exact_seconds(48_000) - 1.0).abs() < 1e-15);
         sched_split.reset();
 
         // Arbitrary Flicks window additivity: window(a) + window(b) == window(a + b).

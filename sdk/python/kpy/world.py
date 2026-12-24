@@ -2275,6 +2275,7 @@ class InverseDesignReport:
     used_nilsas: bool = False
     nilsas_regime_used: str | None = None
     used_acoustic_adjoint: bool = False
+    used_coupled_multiphysics_rollout: bool = False
     optimized_annotation_ids: tuple[str, ...] = ()
     optimized_annotations: tuple[dict[str, Any], ...] = ()
     control_optimization: dict[str, Any] | None = None
@@ -2311,6 +2312,7 @@ class InverseDesignReport:
             used_nilsas=bool(data.get("used_nilsas", False)),
             nilsas_regime_used=str(data["nilsas_regime_used"]) if data.get("nilsas_regime_used") is not None else None,
             used_acoustic_adjoint=bool(data.get("used_acoustic_adjoint", False)),
+            used_coupled_multiphysics_rollout=bool(data.get("used_coupled_multiphysics_rollout", False)),
             optimized_annotation_ids=tuple(str(s) for s in (data.get("optimized_annotation_ids") or ())),
             optimized_annotations=opt_anns,
             control_optimization=dict(ctrl_opt) if isinstance(ctrl_opt, dict) else None,

@@ -815,15 +815,17 @@ pub fn run_inverse_design(
     })
 }
 
-/// Request for unified `ControlAnnotation` + 5-Atom `SymplecticModalAdjoint` optimization.
+/// Request for unified `ControlAnnotation` optimization — either exact discrete symplectic modal
+/// adjoint (`SymplecticModalAdjoint`) for acoustic waveform/spectrum targets, or full coupled
+/// multi-domain `SimEnv` rollout optimization across robots, rigids, chips, and acoustics/circuits.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ControlAnnotationOptimizeRequest {
     #[serde(default = "default_name")]
     pub name: String,
-    /// Optional domain ID filter; `None` optimizes the first matching annotation(s).
+    /// Optional domain ID filter; `None` optimizes all matching annotations.
     #[serde(default)]
     pub domain: Option<String>,
-    /// Optional port name filter (e.g. `"bow_contact"`, `"hammer"`, `"v_in"`, `"joint_torque"`).
+    /// Optional port name filter (e.g. `"bow_contact"`, `"hammer"`, `"v_in"`, `"joint_torque"`, `"vdd_pulse"`).
     #[serde(default)]
     pub port: Option<String>,
     /// Modal angular frequencies $\omega_k$ (rad/s); defaults to a 3-mode resonant plate.
@@ -838,6 +840,27 @@ pub struct ControlAnnotationOptimizeRequest {
     /// Optional target 1D ERB-like spectral power envelope for `smooth_erb_w1_loss_and_grad`.
     #[serde(default)]
     pub target_spectrum: Vec<f64>,
+    /// Optional target articulation end-effector world position `[x, y, z]` (meters).
+    #[serde(default)]
+    pub target_ee_pos: Option<[f64; 3]>,
+    /// Optional map of `rigid_body_id -> target [x, y, z]` final position (meters).
+    #[serde(default)]
+    pub target_body_pos: std::collections::BTreeMap<String, [f64; 3]>,
+    /// Optional map of `chip_id -> target_peak_temp_k` (Kelvin) for `ChipCochainField` thermal design.
+    #[serde(default)]
+    pub target_chip_temp_k: std::collections::BTreeMap<String, f64>,
+    /// Optional target RMS amplitude for physical `AcousticBody`/`AnalogCircuit` radiation.
+    #[serde(default)]
+    pub target_audio_rms: Option<f64>,
+    /// Number of coupled `SimEnv` rollout ticks when multi-domain rollout targets are active.
+    #[serde(default)]
+    pub rollout_steps: Option<usize>,
+    /// Deterministic rollout seed for coupled `SimEnv` evaluation.
+    #[serde(default)]
+    pub seed: Option<u64>,
+    /// Explicitly request coupled `SimEnv` rollout evaluation across all active Layer-P domains.
+    #[serde(default)]
+    pub coupled_rollout: bool,
     /// Sample rate (Hz) for modal adjoint integration (defaults to 48_000 Hz).
     #[serde(default)]
     pub sample_rate_hz: Option<f64>,
@@ -852,7 +875,27 @@ pub struct ControlAnnotationOptimizeRequest {
     pub grad_tol: f64,
 }
 
-/// Report returned by [`run_control_annotation_optimize`].
+impl ControlAnnotationOptimizeRequest {
+    /// Whether this request targets coupled multi-domain `SimEnv` rollout observables.
+    pub fn needs_coupled_rollout(&self) -> bool {
+        self.coupled_rollout
+            || self.target_ee_pos.is_some()
+            || !self.target_body_pos.is_empty()
+            || !self.target_chip_temp_k.is_empty()
+            || self.target_audio_rms.is_some()
+    }
+}
+
+/// Multi-domain physical observables extracted at the end of a coupled `SimEnv` rollout.
+#[derive(Clone, Debug, Default)]
+pub struct CoupledRolloutMetrics {
+    pub ee_pos: Option<[f64; 3]>,
+    pub body_pos: std::collections::BTreeMap<String, [f64; 3]>,
+    pub chip_peak_temp_k: std::collections::BTreeMap<String, f64>,
+    pub audio_rms: f64,
+}
+
+/// Report returned by [`run_control_annotation_optimize`] and [`run_coupled_control_annotation_optimize`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ControlAnnotationOptimizeReport {
     pub name: String,
@@ -864,6 +907,14 @@ pub struct ControlAnnotationOptimizeReport {
     pub iterations: usize,
     pub converged: bool,
     pub used_acoustic_adjoint: bool,
+    #[serde(default)]
+    pub used_coupled_multiphysics_rollout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_ee_pos: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub achieved_chip_temps_k: std::collections::BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_audio_rms: Option<f64>,
     pub parameter_count: usize,
 }
 
@@ -1289,6 +1340,210 @@ pub fn run_control_annotation_optimize(
         iterations: outcome.iterations,
         converged: outcome.converged,
         used_acoustic_adjoint: true,
+        used_coupled_multiphysics_rollout: false,
+        achieved_ee_pos: None,
+        achieved_chip_temps_k: std::collections::BTreeMap::new(),
+        achieved_audio_rms: None,
+        parameter_count: outcome.q.len(),
+    })
+}
+
+/// Evaluate dimensionless multi-domain coupled rollout objective $\mathcal{L}(\theta)$ across
+/// articulation EE (m), rigid bodies (m), chip DEC peak temperatures (relative to $T^*$), and
+/// 5-Atom acoustic/circuit RMS (relative to $\mathrm{RMS}^*$).
+fn coupled_rollout_loss(
+    metrics: &CoupledRolloutMetrics,
+    req: &ControlAnnotationOptimizeRequest,
+    theta: &[f64],
+) -> f64 {
+    let mut loss = 0.0;
+    if let (Some(target), Some(actual)) = (req.target_ee_pos, metrics.ee_pos) {
+        let dx = actual[0] - target[0];
+        let dy = actual[1] - target[1];
+        let dz = actual[2] - target[2];
+        loss += 0.5 * (dx * dx + dy * dy + dz * dz);
+    }
+    for (id, target) in &req.target_body_pos {
+        if let Some(actual) = metrics.body_pos.get(id) {
+            let dx = actual[0] - target[0];
+            let dy = actual[1] - target[1];
+            let dz = actual[2] - target[2];
+            loss += 0.5 * (dx * dx + dy * dy + dz * dz);
+        }
+    }
+    for (id, &target_k) in &req.target_chip_temp_k {
+        if let Some(&actual_k) = metrics.chip_peak_temp_k.get(id) {
+            let scale = target_k.abs().max(298.15);
+            let dt = (actual_k - target_k) / scale;
+            loss += 0.5 * dt * dt;
+        }
+    }
+    if let Some(target_rms) = req.target_audio_rms {
+        let scale = target_rms.abs().max(1e-2);
+        let dr = (metrics.audio_rms - target_rms) / scale;
+        loss += 0.5 * dr * dr;
+    }
+    let reg = req.regularization.max(0.0);
+    if reg > 0.0 {
+        loss += 0.5 * reg * theta.iter().map(|v| v * v).sum::<f64>();
+    }
+    loss
+}
+
+struct CoupledControlRolloutEnergy<'a, F> {
+    annotations: &'a [kerf_model::world::ControlAnnotation],
+    bindings: &'a [AnnotationParamBinding],
+    req: &'a ControlAnnotationOptimizeRequest,
+    eval_rollout: &'a F,
+}
+
+impl<F> VariationalEnergy for CoupledControlRolloutEnergy<'_, F>
+where
+    F: Fn(&[kerf_model::world::ControlAnnotation]) -> Result<CoupledRolloutMetrics> + Sync,
+{
+    fn evaluate(&self, q: &[f64]) -> EnergyEvaluation {
+        use rayon::prelude::*;
+
+        let base_anns = apply_annotation_params(self.annotations, self.bindings, q);
+        let base_loss = match (self.eval_rollout)(&base_anns) {
+            Ok(m) => coupled_rollout_loss(&m, self.req, q),
+            Err(_) => 1.0e12,
+        };
+        let grad: Vec<f64> = (0..q.len())
+            .into_par_iter()
+            .map(|k| {
+                let eps = 1e-4 * q[k].abs().max(1.0);
+                let mut qp = q.to_vec();
+                qp[k] += eps;
+                let mut qm = q.to_vec();
+                qm[k] -= eps;
+                let lp = (self.eval_rollout)(&apply_annotation_params(
+                    self.annotations,
+                    self.bindings,
+                    &qp,
+                ))
+                .map_or(base_loss, |m| coupled_rollout_loss(&m, self.req, &qp));
+                let lm = (self.eval_rollout)(&apply_annotation_params(
+                    self.annotations,
+                    self.bindings,
+                    &qm,
+                ))
+                .map_or(base_loss, |m| coupled_rollout_loss(&m, self.req, &qm));
+                let g = (lp - lm) / (2.0 * eps);
+                if g.is_finite() {
+                    g
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        EnergyEvaluation {
+            energy: base_loss,
+            residual_grad: grad,
+        }
+    }
+}
+
+/// Optimize `World` `ControlAnnotation` curves across arbitrary coupled Layer-P domains
+/// (`Articulation`, `RigidBody`, `ChipCochainField`, `AcousticBody`, `AnalogCircuit`, etc.)
+/// using deterministic Rayon-parallel central-difference sensitivities over the live coupled
+/// `SimEnv` rollout and Kerf's L-BFGS optimizer (`default_physics_optimizer`).
+pub fn run_coupled_control_annotation_optimize<F>(
+    annotations: &[kerf_model::world::ControlAnnotation],
+    req: &ControlAnnotationOptimizeRequest,
+    eval_rollout: F,
+) -> Result<ControlAnnotationOptimizeReport>
+where
+    F: Fn(&[kerf_model::world::ControlAnnotation]) -> Result<CoupledRolloutMetrics> + Sync,
+{
+    let (bindings, init_theta) =
+        collect_annotation_params(annotations, req.domain.as_deref(), req.port.as_deref());
+    if init_theta.is_empty() {
+        return Err(EngineError::msg(
+            "no numeric ControlAnnotation parameters matched domain/port filter",
+        ));
+    }
+    let energy = CoupledControlRolloutEnergy {
+        annotations,
+        bindings: &bindings,
+        req,
+        eval_rollout: &eval_rollout,
+    };
+    let init_eval = energy.evaluate(&init_theta);
+    let init_grad_norm = init_eval
+        .residual_grad
+        .iter()
+        .map(|g| g * g)
+        .sum::<f64>()
+        .sqrt();
+    let eff_grad_tol = if init_grad_norm > 0.0 {
+        req.grad_tol.min(init_grad_norm * 1e-4).max(1e-12)
+    } else {
+        req.grad_tol.max(1e-12)
+    };
+    let inv_mass: Vec<f64> = init_eval
+        .residual_grad
+        .iter()
+        .zip(&init_theta)
+        .map(|(&g, &x)| {
+            let scale = x.abs().max(1.0);
+            if g.abs() > 1e-12 {
+                (scale / g.abs()).clamp(1e-4, 100.0)
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let state = VariationalState {
+        q: init_theta.clone(),
+        q_tilde: init_theta,
+        inv_mass,
+        dt: 0.5,
+    };
+    let outcome = default_physics_optimizer(None)
+        .minimize(
+            &state,
+            &energy,
+            &OptimizeConfig {
+                max_iters: req.max_iters.max(1),
+                grad_tol: eff_grad_tol,
+                require_monotone_descent: true,
+            },
+            &SolveContext::default(),
+        )
+        .map_err(|e| EngineError::msg(format!("coupled control rollout L-BFGS failed: {e}")))?;
+
+    let opt_anns = apply_annotation_params(annotations, &bindings, &outcome.q);
+    let final_metrics = eval_rollout(&opt_anns).unwrap_or_default();
+    let optimized_annotations = opt_anns
+        .into_iter()
+        .map(|a| {
+            serde_json::from_str(&a.to_json())
+                .map_err(|e| EngineError::msg(format!("serializing optimized annotation: {e}")))
+        })
+        .collect::<Result<Vec<serde_json::Value>>>()?;
+    let optimized_annotation_ids = bindings
+        .iter()
+        .map(|b| annotations[b.ann_idx].id.clone())
+        .collect();
+    Ok(ControlAnnotationOptimizeReport {
+        name: req.name.clone(),
+        optimized_annotation_ids,
+        optimized_annotations,
+        initial_loss: outcome.initial_energy,
+        final_loss: outcome.final_energy,
+        grad_norm: outcome.grad_norm,
+        iterations: outcome.iterations,
+        converged: outcome.converged,
+        used_acoustic_adjoint: false,
+        used_coupled_multiphysics_rollout: true,
+        achieved_ee_pos: final_metrics.ee_pos,
+        achieved_chip_temps_k: final_metrics.chip_peak_temp_k,
+        achieved_audio_rms: if req.target_audio_rms.is_some() {
+            Some(final_metrics.audio_rms)
+        } else {
+            None
+        },
         parameter_count: outcome.q.len(),
     })
 }
@@ -1768,6 +2023,13 @@ mod tests {
             modal_sigma: sigma,
             target_waveform,
             target_spectrum: Vec::new(),
+            target_ee_pos: None,
+            target_body_pos: BTreeMap::new(),
+            target_chip_temp_k: BTreeMap::new(),
+            target_audio_rms: None,
+            rollout_steps: None,
+            seed: None,
+            coupled_rollout: false,
             sample_rate_hz: Some(48_000.0),
             steps: Some(n_steps),
             regularization: 0.0,

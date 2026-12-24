@@ -1549,6 +1549,185 @@ impl CochainFieldSolver {
         self.last_metrics = metrics;
         Ok(metrics)
     }
+
+    /// Extract the closed outer surface triangle mesh of this 2D/3D die displaced by `warpage_u`
+    /// and shaded by nodal thermal radiance $T - T_{\text{amb}}$.
+    pub fn surface_mesh_with_thermal_colors(&self) -> ChipThermalSurfaceMesh {
+        let [nx, ny, nz] = self.config.dims;
+        if nx < 2 || ny < 2 {
+            return ChipThermalSurfaceMesh::default();
+        }
+        let orig = self.config.origin;
+        let h = self.config.voxel_size.max(1e-5);
+        let temps = self.temperature_field();
+        let t_amb = self.config.ambient_temp_k;
+        let is_3d = nz >= 2;
+        let n0 = self.complex.node_pos.len();
+        let (mut pos, mut rest, mut tris, mut cols) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let node_w = |idx: usize, z_off: f64| -> ([f64; 3], [f64; 3]) {
+            let p = self.complex.node_pos.get(idx).copied().unwrap_or([0.0; 3]);
+            let r = [orig[0] + p[0], orig[1] + p[1], orig[2] + p[2] + z_off];
+            let d = if is_3d && 3 * idx + 2 < self.warpage_u.len() {
+                [
+                    self.warpage_u[3 * idx],
+                    self.warpage_u[3 * idx + 1],
+                    self.warpage_u[3 * idx + 2],
+                ]
+            } else if !is_3d && 2 * idx + 1 < self.warpage_u.len() {
+                [self.warpage_u[2 * idx], self.warpage_u[2 * idx + 1], 0.0]
+            } else {
+                [0.0; 3]
+            };
+            ([r[0] + d[0], r[1] + d[1], r[2] + d[2]], r)
+        };
+        let mut quad = |ids: [usize; 4], zs: [f64; 4]| {
+            let base = pos.len() as u32;
+            let mut t_sum = 0.0;
+            for (idx, z) in ids.into_iter().zip(zs) {
+                let (w, r) = node_w(idx, z);
+                pos.push(w);
+                rest.push(r);
+                t_sum += temps.get(idx).copied().unwrap_or(t_amb);
+            }
+            let u = ((0.25 * t_sum - t_amb).max(0.0) / 80.0).clamp(0.0, 1.0) as f32;
+            let rgb = [
+                (0.18 + 0.80 * u).clamp(0.0, 1.0),
+                (0.22 + 0.56 * u * (1.2 - 0.4 * u)).clamp(0.0, 1.0),
+                (0.28 * (1.0 - u) + 0.30 * u * u).clamp(0.0, 1.0),
+            ];
+            tris.push([base, base + 1, base + 2]);
+            tris.push([base, base + 2, base + 3]);
+            cols.push(rgb);
+            cols.push(rgb);
+        };
+        if !is_3d {
+            let hz = 0.5 * h;
+            let id = |i: usize, j: usize| (j * nx + i).min(n0.saturating_sub(1));
+            for j in 0..(ny - 1) {
+                for i in 0..(nx - 1) {
+                    let (a, b, c, d) = (id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
+                    quad([a, b, c, d], [hz; 4]);
+                    quad([a, d, c, b], [0.0; 4]);
+                }
+            }
+            for i in 0..(nx - 1) {
+                quad(
+                    [id(i, 0), id(i + 1, 0), id(i + 1, 0), id(i, 0)],
+                    [0.0, 0.0, hz, hz],
+                );
+                quad(
+                    [
+                        id(i + 1, ny - 1),
+                        id(i, ny - 1),
+                        id(i, ny - 1),
+                        id(i + 1, ny - 1),
+                    ],
+                    [0.0, 0.0, hz, hz],
+                );
+            }
+            for j in 0..(ny - 1) {
+                quad(
+                    [id(0, j + 1), id(0, j), id(0, j), id(0, j + 1)],
+                    [0.0, 0.0, hz, hz],
+                );
+                quad(
+                    [
+                        id(nx - 1, j),
+                        id(nx - 1, j + 1),
+                        id(nx - 1, j + 1),
+                        id(nx - 1, j),
+                    ],
+                    [0.0, 0.0, hz, hz],
+                );
+            }
+        } else {
+            let id =
+                |i: usize, j: usize, k: usize| ((k * ny + j) * nx + i).min(n0.saturating_sub(1));
+            for j in 0..(ny - 1) {
+                for i in 0..(nx - 1) {
+                    quad(
+                        [
+                            id(i, j, 0),
+                            id(i, j + 1, 0),
+                            id(i + 1, j + 1, 0),
+                            id(i + 1, j, 0),
+                        ],
+                        [0.0; 4],
+                    );
+                    quad(
+                        [
+                            id(i, j, nz - 1),
+                            id(i + 1, j, nz - 1),
+                            id(i + 1, j + 1, nz - 1),
+                            id(i, j + 1, nz - 1),
+                        ],
+                        [0.0; 4],
+                    );
+                }
+            }
+            for k in 0..(nz - 1) {
+                for i in 0..(nx - 1) {
+                    quad(
+                        [
+                            id(i, 0, k),
+                            id(i + 1, 0, k),
+                            id(i + 1, 0, k + 1),
+                            id(i, 0, k + 1),
+                        ],
+                        [0.0; 4],
+                    );
+                    quad(
+                        [
+                            id(i, ny - 1, k),
+                            id(i, ny - 1, k + 1),
+                            id(i + 1, ny - 1, k + 1),
+                            id(i + 1, ny - 1, k),
+                        ],
+                        [0.0; 4],
+                    );
+                }
+            }
+            for k in 0..(nz - 1) {
+                for j in 0..(ny - 1) {
+                    quad(
+                        [
+                            id(0, j, k),
+                            id(0, j, k + 1),
+                            id(0, j + 1, k + 1),
+                            id(0, j + 1, k),
+                        ],
+                        [0.0; 4],
+                    );
+                    quad(
+                        [
+                            id(nx - 1, j, k),
+                            id(nx - 1, j + 1, k),
+                            id(nx - 1, j + 1, k + 1),
+                            id(nx - 1, j, k + 1),
+                        ],
+                        [0.0; 4],
+                    );
+                }
+            }
+        }
+        ChipThermalSurfaceMesh {
+            positions: pos,
+            rest_positions: rest,
+            triangles: tris,
+            tri_colors: cols,
+        }
+    }
+}
+
+/// Closed outer surface mesh of a [`CochainFieldSolver`] die displaced by `warpage_u` and shaded
+/// by per-triangle thermal radiance $T - T_{\text{amb}}$.
+#[derive(Clone, Debug, Default)]
+pub struct ChipThermalSurfaceMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub rest_positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub tri_colors: Vec<[f32; 3]>,
 }
 
 #[cfg(test)]

@@ -12,8 +12,8 @@ use kerf_engine::world::env::{
     CameraAovFrame, DatasetExportRequest, DomainRandomizationSpec, EnvSpec, SimEnv, VecSimEnv,
 };
 use kerf_engine::world::scene_glb::{
-    run_control_annotation_optimize_for_physics, run_scene_request,
-    ControlAnnotationOptimizeRequest, SceneRequest,
+    run_control_annotation_optimize_for_world, run_scene_request, ControlAnnotationOptimizeRequest,
+    SceneRequest,
 };
 use kerf_model::world::{PhysicsDomainSpec, SpatialFrame, World};
 use kerf_model::Catalog;
@@ -621,9 +621,17 @@ pub(super) fn handle_world_optimize(
             .or_else(|| tmap.get("control"))
             .or_else(|| tmap.get("control_annotations"))
             .and_then(Value::as_object);
-        let has_top_acoustic =
-            tmap.contains_key("target_waveform") || tmap.contains_key("target_spectrum");
-        if control_obj.is_some() || has_top_acoustic {
+        let has_top_control = tmap.contains_key("target_waveform")
+            || tmap.contains_key("target_spectrum")
+            || tmap.contains_key("target_ee_pos")
+            || tmap.contains_key("target_body_pos")
+            || tmap.contains_key("target_chip_temp_k")
+            || tmap.contains_key("target_audio_rms")
+            || tmap
+                .get("coupled_rollout")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if control_obj.is_some() || has_top_control {
             let src = control_obj.unwrap_or(tmap);
             let mut cobj = src.clone();
             cobj.entry("name".to_owned())
@@ -645,8 +653,9 @@ pub(super) fn handle_world_optimize(
                         format!("building control annotation optimize request: {e}"),
                     )
                 })?;
-            let rep = run_control_annotation_optimize_for_physics(
-                parsed.world.physics.as_deref(),
+            let rep = run_control_annotation_optimize_for_world(
+                &parsed.world,
+                parsed.metres_per_frame_height,
                 &ctrl_req,
             )
             .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;

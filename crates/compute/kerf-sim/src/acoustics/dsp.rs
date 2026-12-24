@@ -9,7 +9,7 @@
 use std::f64::consts::{PI, SQRT_2, TAU};
 
 /// Deterministic SplitMix64 PRNG for bit-reproducible acoustic turbulence and noise.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rng {
     state: u64,
 }

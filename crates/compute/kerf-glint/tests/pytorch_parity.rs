@@ -1,7 +1,7 @@
 //! V3 PyTorch <-> Rust/WGPU numerical parity gate for `kerf-glint`.
 //!
 //! Reads the deterministic fixture directory generated from PyTorch `GlintFlowMatcher`
-//! (`KERF_GLINT_PARITY_DIR`, defaulting to the scratch fixture directory) and verifies:
+//! (`KERF_GLINT_PARITY_DIR`; skips cleanly when unset) and verifies:
 //! 1. `unet_only`: `< 1e-5` (FP32) and `< 1e-3` (FP16) on `raw_v` and `next_mem`.
 //! 2. `full_ode_cg`: `< 1e-5` (FP32), `< 1e-3` (FP16), bit-exact `zero_init` on 16x24 2-NFE Heun.
 //! 3. `footage_nyquist_retract`: `< 1e-5` on `ewa_weights`, `l_init_rgb`, `cond_phys`,
@@ -21,17 +21,10 @@ use kerf_gpu::optical::{
 };
 use std::path::{Path, PathBuf};
 
-const DEFAULT_PARITY_DIR: &str = "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/d38386de-c423-4c16-9e51-e4d0692a0d7d/scratch/glint_parity";
-
 fn parity_dir() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("KERF_GLINT_PARITY_DIR") {
-        let pb = PathBuf::from(p);
-        if pb.join("manifest.json").is_file() {
-            return Some(pb);
-        }
-    }
-    let def = PathBuf::from(DEFAULT_PARITY_DIR);
-    def.join("manifest.json").is_file().then_some(def)
+    let p = std::env::var("KERF_GLINT_PARITY_DIR").ok()?;
+    let pb = PathBuf::from(p);
+    pb.join("manifest.json").is_file().then_some(pb)
 }
 
 fn read_f32(path: &Path) -> Vec<f32> {

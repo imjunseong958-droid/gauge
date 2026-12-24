@@ -796,8 +796,9 @@ impl SettingsView {
             models_dir.as_deref(),
             &[
                 "glint.kmdl",
+                "glint_scaled.kmdl",
                 "glint_pro.kmdl",
-                "glint_core.kmdl",
+                "glint_research.kmdl",
                 "glint_nano.kmdl",
             ],
         );

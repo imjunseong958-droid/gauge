@@ -1003,11 +1003,20 @@ fn capsule_vs_body<S: SimScalar>(
                     let dy = h[1] - c[1].abs();
                     let dz = h[2] - c[2].abs();
                     let (n_loc, pen) = if dx <= dy && dx <= dz {
-                        ([if c[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0], radius + dx)
+                        (
+                            [if c[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0],
+                            radius + dx,
+                        )
                     } else if dy <= dz {
-                        ([0.0, if c[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0], radius + dy)
+                        (
+                            [0.0, if c[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0],
+                            radius + dy,
+                        )
                     } else {
-                        ([0.0, 0.0, if c[2] >= 0.0 { 1.0 } else { -1.0 }], radius + dz)
+                        (
+                            [0.0, 0.0, if c[2] >= 0.0 { 1.0 } else { -1.0 }],
+                            radius + dz,
+                        )
                     };
                     hits.push((box_pose.apply_point(c), box_pose.rot.rotate_vec(n_loc), pen));
                 }

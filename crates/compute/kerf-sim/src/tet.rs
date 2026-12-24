@@ -291,7 +291,8 @@ impl TetMeshSpec {
     pub fn from_geo_table(geo: &GeoTable, step_flicks: i64) -> SimSolveResult<Self> {
         if geo.positions.len() < 4 || step_flicks <= 0 {
             return Err(SimSolveError::InvalidInput(
-                "TetMeshSpec::from_geo_table requires >= 4 positions and step_flicks > 0".to_owned(),
+                "TetMeshSpec::from_geo_table requires >= 4 positions and step_flicks > 0"
+                    .to_owned(),
             ));
         }
         if !geo.positions.iter().flatten().all(|v| v.is_finite()) {

@@ -271,9 +271,12 @@ impl WorldArena {
                     .vel_param
                     .push([v[0] as f32, v[1] as f32, v[2] as f32, 0.0]);
                 self.nodes.aux_frame.push([0.0; 4]);
-                self.nodes
-                    .kind_owner
-                    .push([NodeKind::ClothVertex as u32, eid, ci as u32, vi as u32]);
+                self.nodes.kind_owner.push([
+                    NodeKind::ClothVertex as u32,
+                    eid,
+                    ci as u32,
+                    vi as u32,
+                ]);
                 self.scene_geo.positions.push(p);
                 self.scene_geo.prev_positions.push(p);
             }
@@ -398,9 +401,12 @@ impl WorldArena {
                     p.vol0 as f32,
                 ]);
                 self.nodes.aux_frame.push([p.jp as f32, 0.0, 0.0, 0.0]);
-                self.nodes
-                    .kind_owner
-                    .push([NodeKind::MpmParticle as u32, eid, mi as u32, pi as u32]);
+                self.nodes.kind_owner.push([
+                    NodeKind::MpmParticle as u32,
+                    eid,
+                    mi as u32,
+                    pi as u32,
+                ]);
             }
         }
         if !world.fluids.is_empty() {
@@ -447,7 +453,8 @@ impl WorldArena {
                                         d_sum += dens[cid];
                                         t_sum += temp[cid];
                                         s_sum += (ux * ux + vy * vy + wz * wz).sqrt();
-                                        m_sum += mp_rho.map_or(1.2 + dens[cid].max(0.0), |r| r[cid])
+                                        m_sum += mp_rho
+                                            .map_or(1.2 + dens[cid].max(0.0), |r| r[cid])
                                             * cell_vol;
                                         cnt += 1;
                                     }
@@ -459,9 +466,12 @@ impl WorldArena {
                                 || ms > 1e-4
                                 || mp_rho.is_some_and(|_| m_sum > 2.4 * cell_vol * cnt as f32);
                             total_active += u32::from(is_act);
-                            self.grid
-                                .cell_summary
-                                .push([md, mt, ms, if is_act { m_sum } else { 0.0 }]);
+                            self.grid.cell_summary.push([
+                                md,
+                                mt,
+                                ms,
+                                if is_act { m_sum } else { 0.0 },
+                            ]);
                         }
                     }
                 }

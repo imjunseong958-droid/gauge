@@ -2257,7 +2257,13 @@ fn run_sim_request_with_loader(
             let active_volume_blocks = world
                 .fluids
                 .first()
-                .map(|g| g.domain.grid.extract_sparse_volumes(1e-3).0.active_block_count())
+                .map(|g| {
+                    g.domain
+                        .grid
+                        .extract_sparse_volumes(1e-3)
+                        .0
+                        .active_block_count()
+                })
                 .or_else(|| {
                     world
                         .mpms
@@ -2288,7 +2294,9 @@ fn run_sim_request_with_loader(
                     for (li, track) in links.into_iter().enumerate() {
                         let mut link_xform = UsdXform::new(format!("link_{li}"));
                         link_xform.transform = UsdTransform::TimeSampledMatrices(track);
-                        if let Some(col) = world.articulations[ai].domain.skeleton.joints[li].collider {
+                        if let Some(col) =
+                            world.articulations[ai].domain.skeleton.joints[li].collider
+                        {
                             let proxy = match col.shape {
                                 kerf_geom::skel::LinkShape::Sphere { radius } => {
                                     kerf_geom::sop::seed_sphere(radius.max(1e-3), 1)

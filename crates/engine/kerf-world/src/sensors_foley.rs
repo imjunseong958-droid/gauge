@@ -729,32 +729,33 @@ fn build_env_dynamic_solids(env: &SimEnv) -> Vec<kerf_sim::DynamicSolid> {
     use kerf_sim::world::Collider;
 
     let mut solids = Vec::new();
-    let push_art = |solids: &mut Vec<DynamicSolid>, ai: usize, art: &kerf_sim::ArticulationState| {
-        for (li, j) in art.skeleton.joints.iter().enumerate() {
-            let pose = art.link_poses()[li];
-            let twist = art.link_twists()[li];
-            for col in j.all_colliders() {
-                let geometry = match col.shape {
-                    LinkShape::Sphere { radius } => SolidGeometry::Sphere { radius },
-                    LinkShape::Box { half_extents } => SolidGeometry::Box { half_extents },
-                    LinkShape::Capsule { radius, length } => {
-                        SolidGeometry::Capsule { radius, length }
-                    }
-                };
-                solids.push(DynamicSolid {
-                    owner: SolidOwner::ArticulationLink {
-                        articulation: ai,
-                        link: li,
-                    },
-                    geometry,
-                    pose: pose.compose(&col.local_pose),
-                    twist,
-                    friction: col.friction,
-                    drag_coeff: 1.0,
-                });
+    let push_art =
+        |solids: &mut Vec<DynamicSolid>, ai: usize, art: &kerf_sim::ArticulationState| {
+            for (li, j) in art.skeleton.joints.iter().enumerate() {
+                let pose = art.link_poses()[li];
+                let twist = art.link_twists()[li];
+                for col in j.all_colliders() {
+                    let geometry = match col.shape {
+                        LinkShape::Sphere { radius } => SolidGeometry::Sphere { radius },
+                        LinkShape::Box { half_extents } => SolidGeometry::Box { half_extents },
+                        LinkShape::Capsule { radius, length } => {
+                            SolidGeometry::Capsule { radius, length }
+                        }
+                    };
+                    solids.push(DynamicSolid {
+                        owner: SolidOwner::ArticulationLink {
+                            articulation: ai,
+                            link: li,
+                        },
+                        geometry,
+                        pose: pose.compose(&col.local_pose),
+                        twist,
+                        friction: col.friction,
+                        drag_coeff: 1.0,
+                    });
+                }
             }
-        }
-    };
+        };
     push_art(&mut solids, 0, &env.articulation);
     for (ei, extra) in env.extra_articulations.iter().enumerate() {
         push_art(&mut solids, ei + 1, &extra.domain);

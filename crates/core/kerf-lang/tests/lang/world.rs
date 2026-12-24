@@ -786,11 +786,16 @@ fn physics_advanced_domain_options_round_trip_losslessly() {
     project.sequences[0].world = Some(w);
     let text = printed(&project);
     assert!(text.contains("advection=\"covector_flow_map:6\""));
-    assert!(text.contains("integrator=\"implicit_cg:40,0.00001\"") || text.contains("integrator=\"implicit_cg:40,1e-5\""));
+    assert!(
+        text.contains("integrator=\"implicit_cg:40,0.00001\"")
+            || text.contains("integrator=\"implicit_cg:40,1e-5\"")
+    );
     assert!(text.contains("hydroelastic=true"));
     assert!(text.contains("self_collision=true"));
     assert!(text.contains("pins=0,2"));
-    assert!(text.contains("tet_fem jello youngs=4500 poisson=0.35 density=980 damping=0.05 pins=0,1 graph="));
+    assert!(text.contains(
+        "tet_fem jello youngs=4500 poisson=0.35 density=980 damping=0.05 pins=0,1 graph="
+    ));
     let parsed = read(&text);
     assert_eq!(parsed, project);
 }

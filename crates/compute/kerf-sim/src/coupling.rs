@@ -1136,8 +1136,7 @@ impl CoupledMultiphysicsWorld {
                         run_ipc(active_opt).or_else(|_| run_ipc(lbfgs_fb.as_ref()))
                     {
                         cloth.state = next;
-                        report.cloth_used_geode |=
-                            geode_driver.is_some() && !outcome.fallback_used;
+                        report.cloth_used_geode |= geode_driver.is_some() && !outcome.fallback_used;
                         if let Some(al) = al_opt {
                             report.contact_ssn_used = true;
                             report.contact_ssn_patch_augmentations += al.patch_augmentations;
@@ -1146,9 +1145,8 @@ impl CoupledMultiphysicsWorld {
                     }
                 } else {
                     let prev_pos = cloth.state.positions.clone();
-                    let opt = crate::accel::default_physics_optimizer(
-                        accel.is_active().then_some(accel),
-                    );
+                    let opt =
+                        crate::accel::default_physics_optimizer(accel.is_active().then_some(accel));
                     if let Ok(outcome) = crate::surface::step_surface_variational(
                         &cloth_spec,
                         &mut cloth.state,
@@ -2606,7 +2604,8 @@ mod tests {
         use crate::world::WorldSpec;
 
         // 1. Dynamic Capsule landing on y=0 plane and colliding with a dynamic sphere.
-        let mut cap = RigidBody::dynamic_capsule([0.0, 0.22, 0.0], [0.0, -1.5, 0.0], 0.08, 0.3, 1.2);
+        let mut cap =
+            RigidBody::dynamic_capsule([0.0, 0.22, 0.0], [0.0, -1.5, 0.0], 0.08, 0.3, 1.2);
         cap.restitution = 0.4;
         let sphere = RigidBody::dynamic_sphere([0.0, 0.50, 0.10], [0.0, -1.0, 0.0], 0.08, 0.6);
         let floor = RigidBody::static_plane([0.0, 1.0, 0.0], 0.0);
@@ -2634,7 +2633,8 @@ mod tests {
 
         // 2. Hollow static Cup catches a falling ball inside its open cavity (y_bottom = 0.04,
         //    rim at y = 0.30, inner_radius = 0.16) instead of blocking it at a solid AABB top!
-        let mut cup = RigidBody::dynamic_cup([0.0, 0.0, 0.0], [0.0; 3], 0.20, 0.16, 0.30, 0.04, 5.0);
+        let mut cup =
+            RigidBody::dynamic_cup([0.0, 0.0, 0.0], [0.0; 3], 0.20, 0.16, 0.30, 0.04, 5.0);
         cup.inv_mass = 0.0;
         cup.inv_inertia = [0.0; 3];
         let ball = RigidBody::dynamic_sphere([0.0, 0.38, 0.0], [0.0, -0.5, 0.0], 0.05, 0.2);
@@ -2834,8 +2834,18 @@ mod tests {
         assert!(world.mpms[0].domain.particles()[0].pos[1] < mpm_a_y0);
         assert!(world.mpms[1].domain.particles()[0].pos[1] < mpm_b_y0);
         // Both fluids injected density independently.
-        assert!(world.fluids[0].domain.grid.density_slice().iter().any(|&d| d > 0.0));
-        assert!(world.fluids[1].domain.grid.density_slice().iter().any(|&d| d > 0.0));
+        assert!(world.fluids[0]
+            .domain
+            .grid
+            .density_slice()
+            .iter()
+            .any(|&d| d > 0.0));
+        assert!(world.fluids[1]
+            .domain
+            .grid
+            .density_slice()
+            .iter()
+            .any(|&d| d > 0.0));
         // Both cloths (IPC and non-IPC variational) stepped and stayed above floor y=0.
         assert!(world.cloths[0].domain.state.positions[0][1] < cloth_ipc_y0);
         assert!(world.cloths[1].domain.state.positions[0][1] != cloth_var_y0);
@@ -2846,7 +2856,10 @@ mod tests {
             .iter()
             .all(|p| p[1] >= -1e-4));
         // Both fractures broke and emitted FractureBreak events.
-        assert!(total_breaks >= 2, "expected >= 2 breaks across 2 fracture domains, got {total_breaks}");
+        assert!(
+            total_breaks >= 2,
+            "expected >= 2 breaks across 2 fracture domains, got {total_breaks}"
+        );
         assert!(saw_break_event, "expected FractureBreak ArenaImpulseEvent");
 
         // WorldArena syncs all multi-domain instances cleanly.

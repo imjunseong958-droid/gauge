@@ -1328,6 +1328,7 @@ impl EnvSpec {
                         };
                         let has_maxwell = (resolved_mask & kerf_sim::AxiomMask::MAXWELL.0) != 0;
                         let has_poisson = (resolved_mask & kerf_sim::AxiomMask::POISSON.0) != 0;
+                        let drv = f64::from(!phys.annotations.iter().any(|a| a.domain == *id));
                         chip_fields.push(NamedDomain::new(
                             id.clone(),
                             CoupledChipSpec {
@@ -1335,8 +1336,8 @@ impl EnvSpec {
                                 voxel_size: *voxel_size,
                                 origin: lift_pt(*origin),
                                 axiom_mask: *axiom_mask,
-                                drive_current_a: if has_poisson { 1.0 } else { 0.0 },
-                                drive_edge_current_a: if has_maxwell { 5.0 } else { 0.0 },
+                                drive_current_a: f64::from(has_poisson) * drv,
+                                drive_edge_current_a: f64::from(has_maxwell) * 5.0 * drv,
                             },
                         ));
                     }

@@ -217,6 +217,8 @@ impl Default for UsdCamera {
 pub struct UsdVolume {
     pub name: String,
     pub file_path: String,
+    /// Optional per-frame sparse volume asset sequence (`asset filePath.timeSamples`).
+    pub file_path_time_samples: Vec<(f64, String)>,
     pub grid_name: String,
     pub voxel_size: f64,
     pub extent: [[f64; 3]; 2],
@@ -1287,82 +1289,51 @@ fn write_curves(out: &mut String, curves: &UsdCurves, depth: usize) {
 }
 
 fn write_camera(out: &mut String, cam: &UsdCamera, depth: usize) {
-    let name = sanitize_ident(&cam.name);
-    write_indent(out, depth);
-    let _ = writeln!(out, "def Camera \"{name}\"");
-    write_indent(out, depth);
-    out.push_str("{\n");
-    write_indent(out, depth + 1);
+    let (ind, ind1) = ("    ".repeat(depth), "    ".repeat(depth + 1));
     let _ = writeln!(
         out,
-        "float2 clippingRange = ({}, {})",
+        "{ind}def Camera \"{}\"\n{ind}{{\n{ind1}float2 clippingRange = ({}, {})\n{ind1}float focalLength = {}\n{ind1}float horizontalAperture = {}\n{ind1}float verticalAperture = {}",
+        sanitize_ident(&cam.name),
         fmt_f64(cam.clipping_range[0]),
-        fmt_f64(cam.clipping_range[1])
-    );
-    write_indent(out, depth + 1);
-    let _ = writeln!(out, "float focalLength = {}", fmt_f64(cam.focal_length_mm));
-    write_indent(out, depth + 1);
-    let _ = writeln!(
-        out,
-        "float horizontalAperture = {}",
-        fmt_f64(cam.horizontal_aperture_mm)
-    );
-    write_indent(out, depth + 1);
-    let _ = writeln!(
-        out,
-        "float verticalAperture = {}",
-        fmt_f64(cam.vertical_aperture_mm)
+        fmt_f64(cam.clipping_range[1]),
+        fmt_f64(cam.focal_length_mm),
+        fmt_f64(cam.horizontal_aperture_mm),
+        fmt_f64(cam.vertical_aperture_mm),
     );
     write_transform(out, &cam.transform, depth + 1);
-    write_indent(out, depth);
-    out.push_str("}\n");
+    let _ = writeln!(out, "{ind}}}");
 }
 
 fn write_volume(out: &mut String, vol: &UsdVolume, parent_path: &str, depth: usize) {
-    let name = sanitize_ident(&vol.name);
-    let field_rel = format!("{parent_path}/{name}/field");
-    let grid = sanitize_ident(&vol.grid_name);
-    write_indent(out, depth);
-    let _ = writeln!(out, "def Volume \"{name}\"");
-    write_indent(out, depth);
-    out.push_str("{\n");
-    write_indent(out, depth + 1);
-    let _ = writeln!(
-        out,
-        "float3[] extent = [({}, {}, {}), ({}, {}, {})]",
-        fmt_f64(vol.extent[0][0]),
-        fmt_f64(vol.extent[0][1]),
-        fmt_f64(vol.extent[0][2]),
-        fmt_f64(vol.extent[1][0]),
-        fmt_f64(vol.extent[1][1]),
-        fmt_f64(vol.extent[1][2])
+    let (ind, ind1, ind2) = (
+        "    ".repeat(depth),
+        "    ".repeat(depth + 1),
+        "    ".repeat(depth + 2),
     );
-    write_indent(out, depth + 1);
-    let _ = writeln!(out, "rel field:{grid} = <{field_rel}>");
-    write_indent(out, depth + 1);
+    let name = sanitize_ident(&vol.name);
+    let grid = sanitize_ident(&vol.grid_name);
     let _ = writeln!(
         out,
-        "custom double kerf:voxelSize = {}",
-        fmt_f64(vol.voxel_size)
+        "{ind}def Volume \"{name}\"\n{ind}{{\n{ind1}float3[] extent = [({}, {}, {}), ({}, {}, {})]\n{ind1}rel field:{grid} = <{parent_path}/{name}/field>\n{ind1}custom double kerf:voxelSize = {}",
+        fmt_f64(vol.extent[0][0]), fmt_f64(vol.extent[0][1]), fmt_f64(vol.extent[0][2]),
+        fmt_f64(vol.extent[1][0]), fmt_f64(vol.extent[1][1]), fmt_f64(vol.extent[1][2]),
+        fmt_f64(vol.voxel_size),
     );
     write_transform(out, &vol.transform, depth + 1);
-    out.push('\n');
-    write_indent(out, depth + 1);
-    out.push_str("def OpenVDBAsset \"field\"\n");
-    write_indent(out, depth + 1);
-    out.push_str("{\n");
-    write_indent(out, depth + 2);
     let _ = writeln!(
         out,
-        "token fieldName = \"{}\"",
-        escape_usd_string(&vol.grid_name)
+        "\n{ind1}def OpenVDBAsset \"field\"\n{ind1}{{\n{ind2}token fieldName = \"{}\"\n{ind2}asset filePath = @{}@",
+        escape_usd_string(&vol.grid_name),
+        vol.file_path,
     );
-    write_indent(out, depth + 2);
-    let _ = writeln!(out, "asset filePath = @{}@", vol.file_path);
-    write_indent(out, depth + 1);
-    out.push_str("}\n");
-    write_indent(out, depth);
-    out.push_str("}\n");
+    if !vol.file_path_time_samples.is_empty() {
+        let _ = writeln!(out, "{ind2}asset filePath.timeSamples = {{");
+        for (tc, path) in &vol.file_path_time_samples {
+            let _ = writeln!(out, "{ind2}    {}: @{}@,", fmt_f64(*tc), path);
+        }
+        let _ = writeln!(out, "{ind2}}}");
+    }
+    let _ = writeln!(out, "{ind1}}}\n{ind}}}");
 }
 
 fn write_token_array(out: &mut String, tokens: &[String]) {
@@ -2233,9 +2204,31 @@ pub fn read_usda_volumes(text: &str) -> Result<Vec<UsdVolume>, InterchangeError>
         };
         let body = &after_q1[body_start + 1..rb];
         let mut file_path = String::new();
+        let mut file_path_time_samples = Vec::new();
+        let mut in_fp_ts = false;
         let mut grid_name = "density".to_owned();
         for line in body.lines() {
             let l = line.trim();
+            if l.contains("filePath.timeSamples") {
+                in_fp_ts = true;
+                continue;
+            }
+            if in_fp_ts {
+                if l.starts_with('}') {
+                    in_fp_ts = false;
+                } else if let Some(colon) = l.find(':')
+                    && let Ok(tc) = l[..colon].trim().parse::<f64>()
+                    && let Some(a1) = l[colon + 1..].find('@')
+                    && let Some(a2) = l[colon + 1 + a1 + 1..].find('@')
+                {
+                    let p = &l[colon + 1 + a1 + 1..colon + 1 + a1 + 1 + a2];
+                    file_path_time_samples.push((tc, p.to_owned()));
+                    if file_path.is_empty() {
+                        file_path = p.to_owned();
+                    }
+                }
+                continue;
+            }
             if l.contains("filePath")
                 && let Some(a1) = l.find('@')
                 && let Some(a2) = l[a1 + 1..].find('@')
@@ -2252,6 +2245,7 @@ pub fn read_usda_volumes(text: &str) -> Result<Vec<UsdVolume>, InterchangeError>
             out.push(UsdVolume {
                 name,
                 file_path,
+                file_path_time_samples,
                 grid_name,
                 voxel_size: 0.05,
                 extent: [[0.0; 3]; 2],

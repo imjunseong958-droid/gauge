@@ -472,7 +472,22 @@ jobs:
       - name: Check the layers and the architecture lock
         run: cargo test --locked -p kerf-layers
       # Gate 10 (Waves 5-6): Verify generated GEODE/GLINT schema mirrors, HTTP residue removal,
-      # and PolyForm-Noncommercial-1.0.0 license parity (plus live mirror --check when sibling repos exist).
+      # and PolyForm-Noncommercial-1.0.0 license parity (plus live mirror --check when CROSS_REPO_TOKEN
+      # or sibling repos are available).
+      - name: Checkout GEODE mirror repo (when CROSS_REPO_TOKEN is configured)
+        if: ${{ secrets.CROSS_REPO_TOKEN != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: imjunseong958-droid/geode
+          path: .ci-mirrors/geode
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
+      - name: Checkout GLINT mirror repo (when CROSS_REPO_TOKEN is configured)
+        if: ${{ secrets.CROSS_REPO_TOKEN != '' }}
+        uses: actions/checkout@v7
+        with:
+          repository: imjunseong958-droid/glint
+          path: .ci-mirrors/glint
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
       - name: Check mirror schemas, HTTP residue guard, and license parity
         run: |
           set -euo pipefail
@@ -488,14 +503,21 @@ jobs:
             echo "ERROR: legacy HTTP URL residue found in local-only oracle modules" >&2
             exit 1
           fi
-          geode_repo="${GEODE_REPO_DIR:-../geode}"
+          geode_repo="${GEODE_REPO_DIR:-.ci-mirrors/geode}"
+          [ -f "$geode_repo/geode/export_rust_mirror.py" ] || geode_repo="../geode"
           if [ -f "$geode_repo/geode/export_rust_mirror.py" ]; then
             KERF_REPO_DIR="$PWD" PYTHONPATH="$geode_repo" python3 -m geode.export_rust_mirror --check
+          else
+            echo "::notice title=Gate 10::Sibling geode repo not checked out (configure secrets.CROSS_REPO_TOKEN to enable live cross-repo mirror --check)."
           fi
-          glint_repo="${GLINT_REPO_DIR:-../glint}"
+          glint_repo="${GLINT_REPO_DIR:-.ci-mirrors/glint}"
+          [ -f "$glint_repo/glint/export_rust_mirror.py" ] || glint_repo="../glint"
           if [ -f "$glint_repo/glint/export_rust_mirror.py" ]; then
             KERF_REPO_DIR="$PWD" PYTHONPATH="$glint_repo" python3 -m glint.export_rust_mirror --check
+          else
+            echo "::notice title=Gate 10::Sibling glint repo not checked out (configure secrets.CROSS_REPO_TOKEN to enable live cross-repo mirror --check)."
           fi
+          rm -rf .ci-mirrors
       # Neither of the two below decides anything: a lock in an older form, or
       # one that does not read, is the step above's to fail.
       - name: Say where the lock holds more than the tree

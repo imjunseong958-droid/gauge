@@ -5791,6 +5791,7 @@ fn kvdb_usda_volume_renders_in_compositor_with_mesh_z_occlusion() {
     stage.children.push(UsdPrim::Volume(UsdVolume {
         name: "PyroPlume".to_owned(),
         file_path: "plume.kvdb".to_owned(),
+        file_path_time_samples: Vec::new(),
         grid_name: "density".to_owned(),
         voxel_size: 0.1,
         extent: [

@@ -744,7 +744,7 @@ pub struct SimEnv {
     prev_prop_poses: Vec<Se3>,
     pub(crate) prev_cam_poses: Vec<Se3>,
     pub(crate) camera_pose_overrides: Vec<Option<Se3>>,
-    sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
+    pub(crate) sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
     last_sensors: Option<crate::sensors_foley::SensorSuiteReading>,
     /// Optional unified two-way multiphysics continuum/fluid/rod/fracture/tet/chip/cavity world.
     pub multiphysics: Option<CoupledMultiphysicsWorld>,
@@ -1167,7 +1167,7 @@ impl SimEnv {
             }
         }
         action_l2 = action_l2.sqrt();
-        crate::sensors_foley::apply_annotation_controls(self, frame_start_flicks, frame_span);
+        holdout::apply_annotation_controls(self, frame_start_flicks, frame_span);
 
         let (static_cols, static_mats) = self.build_static_colliders_with_materials();
         let g = self.spec.gravity;

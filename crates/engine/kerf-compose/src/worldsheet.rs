@@ -134,7 +134,7 @@ pub struct CompiledWorldsheet {
     catalog: Arc<Catalog>,
     /// The program's sequence, by its place in the project.
     sequence: usize,
-    /// Optional project directory used to resolve relative audio/MIDI/patch/foley sidecars.
+    /// Optional project directory used to resolve relative audio, physics, and foley sidecars.
     base_dir: Option<PathBuf>,
     heard: OnceLock<Heard>,
     runtime: OnceLock<Result<Arc<WorldRuntime>, ComposeError>>,
@@ -160,8 +160,8 @@ impl CompiledWorldsheet {
         Self::compile_in_dir(project, catalog, sequence, None)
     }
 
-    /// [`Self::compile`] resolving relative sidecar paths (synth patch/score JSON, SFX/Foley JSON)
-    /// against `base_dir` when provided.
+    /// [`Self::compile`] resolving relative sidecar paths (5-Atom acoustics/physics graphs, foley
+    /// and media sidecars) against `base_dir` when provided.
     pub fn compile_in_dir(
         project: &Project,
         catalog: &Catalog,

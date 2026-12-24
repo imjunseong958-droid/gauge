@@ -729,3 +729,80 @@ pub(super) fn build_sim_holdout(
         preserve_min_precision,
     })
 }
+
+/// Apply Flicks-indexed [`ControlAnnotation`] streams targeting `Articulation` actuators
+/// (`joint_torque`, `joint_target`, `action`) and `Camera`/`AcousticMic`/`Lidar`/`Imu` (`se3_pose`).
+pub(super) fn apply_annotation_controls(
+    env: &mut super::SimEnv,
+    frame_start_flicks: i64,
+    frame_span: i64,
+) {
+    use kerf_sim::port_hamiltonian::{evaluate_annotation_at_flicks, EvaluatedAnnotation};
+
+    env.camera_pose_overrides
+        .resize(env.spec.cameras.len(), None);
+    env.camera_pose_overrides.fill(None);
+    if let Some(ref mut rig) = env.sensor_rig {
+        rig.sensor_pose_overrides.clear();
+    }
+    if env.spec.annotations.is_empty() {
+        return;
+    }
+    for ann in &env.spec.annotations {
+        let Some(ev) = evaluate_annotation_at_flicks(ann, frame_start_flicks, frame_span) else {
+            continue;
+        };
+        if ann.domain == env.primary_articulation_id {
+            apply_articulation_annotation(&mut env.articulation, &ann.port, &ev);
+        } else if let Some(extra) = env
+            .extra_articulations
+            .iter_mut()
+            .find(|a| a.id == ann.domain)
+        {
+            apply_articulation_annotation(&mut extra.domain, &ann.port, &ev);
+        } else if matches!(ann.port.as_str(), "se3_pose" | "pose")
+            && let EvaluatedAnnotation::Se3 { pose, .. } = ev
+        {
+            if let Some(ci) = env.spec.cameras.iter().position(|c| c.name == ann.domain) {
+                env.camera_pose_overrides[ci] = Some(pose);
+            } else if let Some(ref mut rig) = env.sensor_rig {
+                rig.sensor_pose_overrides.insert(ann.domain.clone(), pose);
+            }
+        }
+    }
+}
+
+fn apply_articulation_annotation(
+    art: &mut kerf_sim::articulation::ArticulationState,
+    port: &str,
+    ev: &kerf_sim::port_hamiltonian::EvaluatedAnnotation,
+) {
+    let vs = ev.to_vec();
+    match port {
+        "joint_torque" | "torque" => {
+            for (i, act) in art.actuators.iter_mut().enumerate() {
+                if let Some(&tau) = vs.get(i).or_else(|| vs.first()) {
+                    act.kp = 0.0;
+                    act.kd = 0.0;
+                    act.feedforward_tau += tau;
+                    if act.max_effort <= 0.0 {
+                        act.max_effort = 150.0;
+                    }
+                }
+            }
+        }
+        "joint_target" | "q_target" | "action" => {
+            for (i, act) in art.actuators.iter_mut().enumerate() {
+                if let Some(&q) = vs.get(i).or_else(|| vs.first()) {
+                    act.target_q = q;
+                    if act.kp <= 0.0 {
+                        act.kp = 120.0;
+                        act.kd = 18.0;
+                        act.max_effort = 150.0;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}

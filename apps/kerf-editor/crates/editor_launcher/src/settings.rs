@@ -759,7 +759,10 @@ impl SettingsView {
                 .map_err(|error| format!("{} could not be written: {error}", home_relative(&file)))
         });
         self.kmdl_status = Some(match written {
-            Ok(()) => ("Saved local model settings".into(), false),
+            Ok(()) => {
+                kerf_bridge::init_unified_backends();
+                ("Saved and reloaded local model settings".into(), false)
+            }
             Err(why) => (why.into(), true),
         });
         self.reload_generation(cx);

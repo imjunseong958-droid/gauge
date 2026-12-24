@@ -373,7 +373,7 @@ enum Command {
         /// The JSON spec.
         spec: PathBuf,
     },
-    /// Run a procedural SFX, 3D spatial acoustics, or pure-code Sound Physics music studio op from a JSON spec (`sfx_render`, `spatial_render`, `list_recipes`, `render_synth`, `audition_sheet`, `analyze_wav`, `render_arrangement`, `export_kerf_project`). Paths are from the spec's folder. No project or daemon needed.
+    /// Run a 5-Atom physical acoustics or sound-physics op from a JSON spec (`render_atomic`, `render_vocal`, `render_bowed`, `analyze_wav`). Paths are from the spec's folder. No project or daemon needed.
     Audio {
         /// The JSON spec.
         spec: PathBuf,

@@ -65,14 +65,14 @@ type Heard = Result<(kerf_audio::Program, Vec<kerf_audio::PlanError>), kerf_audi
 /// Shared 4D world runtime backing both visual (`pictures`) and acoustic (`heard`) execution
 /// on a [`CompiledWorldsheet`], carrying the sequence's Layer-1 [`kerf_model::world::SpatialFrame`],
 /// `metres_per_frame_height` scale, compiled [`Planned`] physics/scene graph, and (when Layer-1
-/// `World::physics` is declared) its lowered [`kerf_world::env::EnvSpec`] + live
-/// [`kerf_world::env::SimEnv`].
+/// `World::physics` is declared) its lowered [`kerf_world::env::EnvSpec`] + the single shared
+/// [`crate::draw::SimEnvTimelineCache`] (Sheaf $H^0$ global section — zero duplicate `SimEnv`).
 pub struct WorldRuntime {
     pub(crate) planned: Arc<Planned>,
     pub frame: kerf_model::world::SpatialFrame,
     pub metres_per_frame_height: f64,
     pub env_spec: Option<kerf_world::env::EnvSpec>,
-    physics_env: Option<Mutex<kerf_world::env::SimEnv>>,
+    env_cache: Option<Arc<Mutex<crate::draw::SimEnvTimelineCache>>>,
 }
 
 impl WorldRuntime {
@@ -82,9 +82,49 @@ impl WorldRuntime {
         self.env_spec.as_ref()
     }
 
-    /// Access the live [`kerf_world::env::SimEnv`] lowered from Layer-1 `World::physics`.
-    pub fn physics_env(&self) -> Option<&Mutex<kerf_world::env::SimEnv>> {
-        self.physics_env.as_ref()
+    /// Borrow the single shared [`kerf_world::env::SimEnv`] at its active tick while holding the
+    /// timeline cache lock.
+    pub fn with_physics_env<R>(&self, f: impl FnOnce(&kerf_world::env::SimEnv) -> R) -> Option<R> {
+        let arc = self.env_cache.as_ref()?;
+        let guard = arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.current_env().map(f)
+    }
+
+    /// Mutably borrow the single shared [`kerf_world::env::SimEnv`] at its active tick while
+    /// refreshing `checkpoints[cur]` and invalidating strictly future checkpoints so rendering
+    /// and scrubbing stay causally consistent.
+    pub fn with_physics_env_mut<R>(
+        &self,
+        f: impl FnOnce(&mut kerf_world::env::SimEnv) -> R,
+    ) -> Option<R> {
+        let arc = self.env_cache.as_ref()?;
+        let mut guard = arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.with_current_env_mut(f)
+    }
+
+    /// Current integer simulation tick and corresponding sequence [`Time`] on the shared cache.
+    pub fn physics_tick_and_time(&self) -> Option<(u64, Time)> {
+        let arc = self.env_cache.as_ref()?;
+        let guard = arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tick = guard.current_tick();
+        Some((tick, guard.time_for_tick(tick)))
+    }
+
+    /// Shared handle to the single authoritative [`crate::draw::SimEnvTimelineCache`].
+    pub(crate) fn env_cache(&self) -> Option<Arc<Mutex<crate::draw::SimEnvTimelineCache>>> {
+        self.env_cache.as_ref().map(Arc::clone)
+    }
+
+    /// Pointer identity of the shared `Arc<Mutex<SimEnvTimelineCache>>` (for proving Sheaf $H^0$
+    /// single-instance sharing across [`CompiledWorldsheet`] and [`crate::Compositor`]).
+    pub fn env_cache_ptr(&self) -> Option<usize> {
+        self.env_cache.as_ref().map(|arc| Arc::as_ptr(arc) as usize)
     }
 }
 
@@ -375,28 +415,19 @@ impl CompiledWorldsheet {
                     kerf_model::world::SpatialFrame::LegacyFrameHeightsYDown,
                     |w| w.frame,
                 );
-                let (env_spec, physics_env) = match top
-                    .world
-                    .as_ref()
-                    .filter(|w| w.physics.is_some())
-                {
-                    Some(world) => {
-                        let spec =
-                            kerf_world::env::EnvSpec::from_world(top.id.as_str(), world, metres);
-                        let env =
-                            kerf_world::env::SimEnv::from_world(top.id.as_str(), world, metres, 0)
-                                .ok()
-                                .map(Mutex::new);
-                        (Some(spec), env)
-                    }
-                    None => (None, None),
-                };
+                let env_cache = planned.env_cache();
+                let env_spec = env_cache.as_ref().map(|arc| {
+                    arc.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .spec()
+                        .clone()
+                });
                 Ok(Arc::new(WorldRuntime {
                     planned,
                     frame,
                     metres_per_frame_height: metres,
                     env_spec,
-                    physics_env,
+                    env_cache,
                 }))
             })
             .as_ref()
@@ -408,18 +439,25 @@ impl CompiledWorldsheet {
         self.runtime_ref().map(Arc::clone).map_err(Clone::clone)
     }
 
-    /// Advance the sequence's Layer-1 `World::physics`-backed [`kerf_world::env::SimEnv`] by one
-    /// step when declared on the sequence's [`kerf_model::World`].
+    /// Pointer identity of the top sequence's single shared `Arc<Mutex<SimEnvTimelineCache>>`
+    /// (matches [`crate::Compositor::env_cache_ptr`] and [`WorldRuntime::env_cache_ptr`]).
+    pub fn env_cache_ptr(&self) -> Option<usize> {
+        self.world_runtime().ok()?.env_cache_ptr()
+    }
+
+    /// Advance the sequence's shared Layer-1 `World::physics`-backed [`kerf_world::env::SimEnv`]
+    /// by one tick via [`crate::draw::SimEnvTimelineCache::step_next`], recording the action so
+    /// subsequent visual/audio renders observe the exact stepped state.
     pub fn step_physics_env(
         &self,
         action: &kerf_world::env::EnvAction,
     ) -> Option<kerf_world::env::EnvStepResult> {
         let rt = self.world_runtime().ok()?;
-        let env_mutex = rt.physics_env()?;
-        let mut guard = env_mutex
+        let cache_arc = rt.env_cache()?;
+        let mut guard = cache_arc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.step(action).ok()
+        guard.step_next(action).ok()
     }
 
     fn pictures_arc(&self) -> Result<Arc<Planned>, ComposeError> {
@@ -1192,9 +1230,20 @@ sequence main rate=30 size=160x90 audio=48000
         let rt = ws.world_runtime().expect("world runtime");
         assert_eq!(rt.frame, kerf_model::world::SpatialFrame::MetricYUp);
         assert_eq!(rt.env_spec().expect("lowered EnvSpec").props.len(), 1);
+        let rt_arc = rt.env_cache().expect("runtime env_cache");
+        let plan_arc = ws
+            .pictures()
+            .expect("planned")
+            .env_cache()
+            .expect("plan env_cache");
+        assert!(
+            Arc::ptr_eq(&rt_arc, &plan_arc),
+            "WorldRuntime and Planned must share ONE Arc<Mutex<SimEnvTimelineCache>>"
+        );
         let step = ws
             .step_physics_env(&kerf_world::env::EnvAction { values: Vec::new() })
             .expect("step SimEnv from CompiledWorldsheet");
         assert!(step.obs.time_sec > 0.0);
+        assert_eq!(rt.physics_tick_and_time().map(|(t, _)| t), Some(1));
     }
 }

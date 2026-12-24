@@ -7,9 +7,12 @@
 //! `world_meta`, named: [`lift_world_anchor`] reads it into the sequence's world and takes
 //! the clip away.
 
-use kerf_model::world::{AutoLight, Entity, EntityRole, LensKey, LightSaid, PoseKey, Said};
+use kerf_model::world::{
+    AutoLight, Entity, EntityRole, FluidAdvectionDecl, FluidTurbulenceDecl, LensKey, LightSaid,
+    MpmIntegratorDecl, MultirateClockStrata, PhysicsDomainSpec, PhysicsSystem, PoseKey, Said,
+};
 use kerf_model::{Clip, Content, Id, Param, Project, Value, World};
-use serde_json::{Map, Value as Json};
+use serde_json::{json, Map, Value as Json};
 
 /// The role a clip whose document writes none has: a mesh named as an environment shell was
 /// before roles (`bg_shell…`) is one, and any other clip is a thing in front. A
@@ -316,10 +319,17 @@ fn pose_key(key: &Json) -> Option<PoseKey> {
 }
 
 /// A world as JSON, for a program that reads a document's world through the engine (`world`
-/// of a sequence in `kerf check --view`): `fps`, `seconds`, `base_camera`, `auto_lights`,
-/// `light_order`, `object_order` and `objects`, each only where the world says it.
+/// of a sequence in `kerf check --view`): `frame`, `clock_strata`, `fps`, `seconds`,
+/// `base_camera`, `auto_lights`, `light_order`, `object_order`, `objects`, and `physics`,
+/// each only where the world says it.
 pub fn world_json(world: &World) -> Json {
     let mut out = Map::new();
+    if world.frame.is_metric_y_up() {
+        out.insert("frame".into(), world.frame.id().into());
+    }
+    if let Some(strata) = world.clock_strata.as_deref() {
+        out.insert("clock_strata".into(), clock_strata_json(strata));
+    }
     if let Some(fps) = world.fps {
         out.insert("fps".into(), fps.into());
     }
@@ -331,7 +341,7 @@ pub fn world_json(world: &World) -> Json {
             .base_camera
             .iter()
             .map(|key| {
-                serde_json::json!({
+                json!({
                     "t": key.t, "x": key.x, "y": key.y, "z": key.z,
                     "pan": key.pan, "tilt": key.tilt, "roll": key.roll, "fov": key.fov,
                 })
@@ -349,7 +359,7 @@ pub fn world_json(world: &World) -> Json {
                 if let Some(light) = &light.said {
                     said.insert(
                         "said".into(),
-                        serde_json::json!({
+                        json!({
                             "kind": light.kind,
                             "pos": light.at,
                             "color": light.color,
@@ -379,7 +389,394 @@ pub fn world_json(world: &World) -> Json {
         let objects: Vec<Json> = world.entities.iter().map(entity_json).collect();
         out.insert("objects".into(), objects.into());
     }
+    if let Some(physics) = world.physics.as_deref() {
+        out.insert("physics".into(), physics_json(physics));
+    }
     Json::Object(out)
+}
+
+fn clock_strata_json(strata: &MultirateClockStrata) -> Json {
+    let mut out = Map::new();
+    out.insert("optical_hz".into(), strata.optical_hz.into());
+    out.insert("macro_hz".into(), strata.macro_hz.into());
+    out.insert("acoustic_hz".into(), strata.acoustic_hz.into());
+    if let Some(micro) = strata.micro_hz {
+        out.insert("micro_hz".into(), micro.into());
+    }
+    Json::Object(out)
+}
+
+fn physics_json(phys: &PhysicsSystem) -> Json {
+    let mut out = Map::new();
+    out.insert("gravity".into(), json!(phys.gravity));
+    out.insert(
+        "ground_y".into(),
+        phys.ground_y.map_or(Json::Null, Json::from),
+    );
+    out.insert("substeps".into(), phys.substeps.into());
+
+    let domains: Vec<Json> = phys.domains.iter().map(physics_domain_json).collect();
+    out.insert("domains".into(), Json::Array(domains));
+
+    let ports: Vec<Json> = phys
+        .ports
+        .iter()
+        .map(|p| {
+            let mut m = Map::new();
+            m.insert("id".into(), p.id.as_str().into());
+            m.insert("a".into(), p.endpoint_a.as_str().into());
+            m.insert("b".into(), p.endpoint_b.as_str().into());
+            m.insert("kind".into(), p.kind.id().into());
+            m.insert("z0".into(), p.z0_impedance.into());
+            if let Some(sub) = p.multirate_substeps {
+                m.insert("substeps".into(), sub.into());
+            }
+            Json::Object(m)
+        })
+        .collect();
+    out.insert("ports".into(), Json::Array(ports));
+
+    let sensors: Vec<Json> = phys
+        .sensors
+        .iter()
+        .map(|s| {
+            let mut m = Map::new();
+            m.insert("id".into(), s.id.as_str().into());
+            m.insert("kind".into(), s.kind.id().into());
+            m.insert("pos".into(), json!(s.pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([s.pose.rot.w, s.pose.rot.x, s.pose.rot.y, s.pose.rot.z]),
+            );
+            if let Some(mount) = &s.mount_domain {
+                m.insert("mount".into(), mount.as_str().into());
+            }
+            if let (Some(w), Some(h)) = (s.width, s.height) {
+                m.insert("width".into(), w.into());
+                m.insert("height".into(), h.into());
+            }
+            if let Some(fov) = s.fov_y_deg {
+                m.insert("fov".into(), fov.into());
+            }
+            Json::Object(m)
+        })
+        .collect();
+    out.insert("sensors".into(), Json::Array(sensors));
+
+    let emitters: Vec<Json> = phys
+        .emitters
+        .iter()
+        .map(|e| {
+            let mut m = Map::new();
+            m.insert("id".into(), e.id.as_str().into());
+            m.insert("kind".into(), e.kind.id().into());
+            m.insert("pos".into(), json!(e.position));
+            m.insert("vel".into(), json!(e.velocity));
+            m.insert("intensity".into(), e.intensity.into());
+            if let Some(r) = e.radius {
+                m.insert("radius".into(), r.into());
+            }
+            if let Some(f) = e.freq_hz {
+                m.insert("freq".into(), f.into());
+            }
+            Json::Object(m)
+        })
+        .collect();
+    out.insert("emitters".into(), Json::Array(emitters));
+
+    Json::Object(out)
+}
+
+fn physics_domain_json(domain: &PhysicsDomainSpec) -> Json {
+    let mut m = Map::new();
+    match domain {
+        PhysicsDomainSpec::RigidBody {
+            id,
+            pose,
+            linear_vel,
+            angular_vel,
+            mass,
+            restitution,
+            friction,
+            collider,
+            color,
+            is_static,
+        } => {
+            m.insert("kind".into(), "body".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("pos".into(), json!(pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([pose.rot.w, pose.rot.x, pose.rot.y, pose.rot.z]),
+            );
+            m.insert("vel".into(), json!(linear_vel));
+            m.insert("omega".into(), json!(angular_vel));
+            m.insert("mass".into(), (*mass).into());
+            m.insert("restitution".into(), (*restitution).into());
+            m.insert("friction".into(), (*friction).into());
+            m.insert("shape".into(), collider.format_spec().into());
+            m.insert("color".into(), json!(color));
+            m.insert("is_static".into(), (*is_static).into());
+        }
+        PhysicsDomainSpec::Fracture {
+            id,
+            graph,
+            density,
+            glue_strength,
+            restitution,
+            friction,
+        } => {
+            m.insert("kind".into(), "fracture".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("density".into(), (*density).into());
+            m.insert("glue".into(), (*glue_strength).into());
+            m.insert("restitution".into(), (*restitution).into());
+            m.insert("friction".into(), (*friction).into());
+            m.insert(
+                "graph".into(),
+                serde_json::to_value(graph).unwrap_or_else(|_| json!({})),
+            );
+        }
+        PhysicsDomainSpec::Cloth {
+            id,
+            graph,
+            stretch_stiffness,
+            bending_stiffness,
+            damping,
+            use_ipc,
+            pinned_vertices,
+            area_density,
+            contact_margin,
+            self_collision,
+        } => {
+            m.insert("kind".into(), "cloth".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("stretch".into(), (*stretch_stiffness).into());
+            m.insert("bend".into(), (*bending_stiffness).into());
+            m.insert("damping".into(), (*damping).into());
+            m.insert("ipc".into(), (*use_ipc).into());
+            m.insert("pins".into(), json!(pinned_vertices));
+            if let Some(rho) = area_density {
+                m.insert("area_density".into(), (*rho).into());
+            }
+            if let Some(margin) = contact_margin {
+                m.insert("contact_margin".into(), (*margin).into());
+            }
+            if *self_collision {
+                m.insert("self_collision".into(), true.into());
+            }
+            m.insert(
+                "graph".into(),
+                serde_json::to_value(graph).unwrap_or_else(|_| json!({})),
+            );
+        }
+        PhysicsDomainSpec::TetFem {
+            id,
+            graph,
+            youngs_modulus,
+            poisson_ratio,
+            density,
+            damping,
+            pinned_vertices,
+        } => {
+            m.insert("kind".into(), "tet_fem".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("youngs".into(), (*youngs_modulus).into());
+            m.insert("poisson".into(), (*poisson_ratio).into());
+            m.insert("density".into(), (*density).into());
+            if let Some(d) = damping {
+                m.insert("damping".into(), (*d).into());
+            }
+            if !pinned_vertices.is_empty() {
+                m.insert("pins".into(), json!(pinned_vertices));
+            }
+            m.insert(
+                "graph".into(),
+                serde_json::to_value(graph).unwrap_or_else(|_| json!({})),
+            );
+        }
+        PhysicsDomainSpec::Mpm {
+            id,
+            graph,
+            material,
+            dims,
+            voxel_size,
+            origin,
+            density,
+            field_wrangle,
+            particle_spacing,
+            initial_velocity,
+            integrator,
+            flip_ratio,
+            boundary_friction,
+            cfl,
+        } => {
+            m.insert("kind".into(), "mpm".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("material".into(), material.format_spec().into());
+            m.insert("dims".into(), json!(dims));
+            m.insert("voxel".into(), (*voxel_size).into());
+            m.insert("origin".into(), json!(origin));
+            m.insert("density".into(), (*density).into());
+            if let Some(sp) = particle_spacing {
+                m.insert("particle_spacing".into(), (*sp).into());
+            }
+            if *initial_velocity != [0.0; 3] {
+                m.insert("initial_velocity".into(), json!(initial_velocity));
+            }
+            if *integrator != MpmIntegratorDecl::ExplicitApic {
+                m.insert("integrator".into(), integrator.format_spec().into());
+            }
+            if *flip_ratio != 0.0 {
+                m.insert("flip_ratio".into(), (*flip_ratio).into());
+            }
+            if let Some(mu) = boundary_friction {
+                m.insert("boundary_friction".into(), (*mu).into());
+            }
+            if let Some(c) = cfl {
+                m.insert("cfl".into(), (*c).into());
+            }
+            if let Some(fw) = field_wrangle {
+                m.insert("wrangle".into(), fw.as_str().into());
+            }
+            m.insert(
+                "graph".into(),
+                serde_json::to_value(graph).unwrap_or_else(|_| json!({})),
+            );
+        }
+        PhysicsDomainSpec::Fluid {
+            id,
+            dims,
+            voxel_size,
+            origin,
+            buoyancy_beta,
+            vorticity_confinement,
+            field_wrangle,
+            advection,
+            turbulence,
+            open_top,
+            use_mgpcg,
+            density_dissipation,
+            temperature_cooling,
+        } => {
+            m.insert("kind".into(), "fluid".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("dims".into(), json!(dims));
+            m.insert("voxel".into(), (*voxel_size).into());
+            m.insert("origin".into(), json!(origin));
+            m.insert("buoyancy".into(), (*buoyancy_beta).into());
+            m.insert("vorticity".into(), (*vorticity_confinement).into());
+            if *advection != FluidAdvectionDecl::MacCormack {
+                m.insert("advection".into(), advection.format_spec().into());
+            }
+            if *turbulence != FluidTurbulenceDecl::LegacyVorticity {
+                m.insert("turbulence".into(), turbulence.format_spec().into());
+            }
+            if !*open_top {
+                m.insert("open_top".into(), false.into());
+            }
+            if !*use_mgpcg {
+                m.insert("use_mgpcg".into(), false.into());
+            }
+            if let Some(d) = density_dissipation {
+                m.insert("density_dissipation".into(), (*d).into());
+            }
+            if let Some(c) = temperature_cooling {
+                m.insert("temperature_cooling".into(), (*c).into());
+            }
+            if let Some(fw) = field_wrangle {
+                m.insert("wrangle".into(), fw.as_str().into());
+            }
+        }
+        PhysicsDomainSpec::Articulation {
+            id,
+            urdf_xml,
+            base_pose,
+            initial_q,
+            use_hydroelastic,
+            enable_self_collision,
+            hydroelastic_modulus,
+        } => {
+            m.insert("kind".into(), "articulation".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("pos".into(), json!(base_pose.trans));
+            m.insert(
+                "q_wxyz".into(),
+                json!([
+                    base_pose.rot.w,
+                    base_pose.rot.x,
+                    base_pose.rot.y,
+                    base_pose.rot.z
+                ]),
+            );
+            m.insert("q0".into(), json!(initial_q));
+            if *use_hydroelastic {
+                m.insert("use_hydroelastic".into(), true.into());
+            }
+            if *enable_self_collision {
+                m.insert("enable_self_collision".into(), true.into());
+            }
+            if let Some(e) = hydroelastic_modulus {
+                m.insert("hydroelastic_modulus".into(), (*e).into());
+            }
+            if let Some(xml) = urdf_xml {
+                m.insert("urdf".into(), xml.as_str().into());
+            }
+        }
+        PhysicsDomainSpec::CosseratRod {
+            id,
+            points,
+            radius,
+            density,
+            stretch_compliance,
+            bend_compliance,
+            twist_compliance,
+            pinned_nodes,
+        } => {
+            m.insert("kind".into(), "rod".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("points".into(), json!(points));
+            m.insert("radius".into(), (*radius).into());
+            m.insert("density".into(), (*density).into());
+            m.insert("stretch".into(), (*stretch_compliance).into());
+            m.insert("bend".into(), (*bend_compliance).into());
+            m.insert("twist".into(), (*twist_compliance).into());
+            if !pinned_nodes.is_empty() {
+                m.insert("pins".into(), json!(pinned_nodes));
+            }
+        }
+        PhysicsDomainSpec::AcousticCavity {
+            id,
+            dims,
+            voxel_size,
+            origin,
+            speed_of_sound,
+            air_density,
+        } => {
+            m.insert("kind".into(), "cavity".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("dims".into(), json!(dims));
+            m.insert("voxel".into(), (*voxel_size).into());
+            m.insert("origin".into(), json!(origin));
+            m.insert("c".into(), (*speed_of_sound).into());
+            m.insert("rho".into(), (*air_density).into());
+        }
+        PhysicsDomainSpec::ChipCochainField {
+            id,
+            axiom_mask,
+            dims,
+            voxel_size,
+            origin,
+        } => {
+            m.insert("kind".into(), "chip".into());
+            m.insert("id".into(), id.as_str().into());
+            m.insert("mask".into(), (*axiom_mask).into());
+            m.insert("dims".into(), json!(dims));
+            m.insert("voxel".into(), (*voxel_size).into());
+            m.insert("origin".into(), json!(origin));
+        }
+    }
+    Json::Object(m)
 }
 
 fn entity_json(entity: &Entity) -> Json {
@@ -442,4 +839,216 @@ fn entity_json(entity: &Entity) -> Json {
         }
     }
     Json::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_model::world::physics::{GeoGraphSpec, Quat, Se3};
+    use kerf_model::world::{
+        ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, MpmMaterialDecl,
+        SensorDecl, SensorKind,
+    };
+
+    #[test]
+    fn world_json_emits_frame_clock_strata_and_full_wave1_physics() {
+        let mut world = World::metric_y_up();
+        world.clock_strata = Some(Box::new(MultirateClockStrata {
+            optical_hz: 60,
+            macro_hz: 240,
+            acoustic_hz: 48_000,
+            micro_hz: Some(960_000),
+        }));
+        world.fps = Some(60.0);
+        world.seconds = Some(2.0);
+        let box_graph = GeoGraphSpec {
+            nodes: Vec::new(),
+            output: "out".into(),
+        };
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, -9.81, 0.0],
+            ground_y: Some(0.0),
+            substeps: 6,
+            domains: vec![
+                PhysicsDomainSpec::RigidBody {
+                    id: "hero".into(),
+                    pose: Se3::new(Quat::IDENTITY, [0.0, 1.0, 0.0]),
+                    linear_vel: [0.5, 0.0, 0.0],
+                    angular_vel: [0.0, 1.2, 0.0],
+                    mass: 2.0,
+                    restitution: 0.3,
+                    friction: 0.6,
+                    collider: ColliderDecl::Capsule {
+                        radius: 0.1,
+                        length: 0.5,
+                    },
+                    color: [0.75, 0.35, 0.22],
+                    is_static: false,
+                },
+                PhysicsDomainSpec::Cloth {
+                    id: "cape".into(),
+                    graph: box_graph.clone(),
+                    stretch_stiffness: 12.0,
+                    bending_stiffness: 0.2,
+                    damping: 0.03,
+                    use_ipc: true,
+                    pinned_vertices: vec![0, 1],
+                    area_density: Some(0.4),
+                    contact_margin: Some(0.02),
+                    self_collision: true,
+                },
+                PhysicsDomainSpec::TetFem {
+                    id: "gel".into(),
+                    graph: box_graph.clone(),
+                    youngs_modulus: 6000.0,
+                    poisson_ratio: 0.35,
+                    density: 1100.0,
+                    damping: Some(0.05),
+                    pinned_vertices: vec![0],
+                },
+                PhysicsDomainSpec::Mpm {
+                    id: "snow".into(),
+                    graph: box_graph.clone(),
+                    material: MpmMaterialDecl::NeoHookean {
+                        youngs_modulus: 4000.0,
+                        poisson_ratio: 0.25,
+                    },
+                    dims: [8, 8, 8],
+                    voxel_size: 0.1,
+                    origin: [-0.4, 0.0, -0.4],
+                    density: 900.0,
+                    field_wrangle: Some("v.y -= 1.0".into()),
+                    particle_spacing: Some(0.05),
+                    initial_velocity: [0.1, 0.0, 0.0],
+                    integrator: MpmIntegratorDecl::ImplicitCg {
+                        max_cg_iters: 24,
+                        tol: 1e-5,
+                    },
+                    flip_ratio: 0.25,
+                    boundary_friction: Some(0.4),
+                    cfl: Some(0.35),
+                },
+                PhysicsDomainSpec::Fluid {
+                    id: "smoke".into(),
+                    dims: [12, 12, 12],
+                    voxel_size: 0.1,
+                    origin: [-0.6, 0.0, -0.6],
+                    buoyancy_beta: 1.8,
+                    vorticity_confinement: 0.35,
+                    field_wrangle: Some("d *= 0.99".into()),
+                    advection: FluidAdvectionDecl::CovectorFlowMap { reinit_interval: 6 },
+                    turbulence: FluidTurbulenceDecl::WavePacketSgs {
+                        strength: 0.2,
+                        viscosity: 1e-4,
+                        energy_budget_eta: 0.1,
+                    },
+                    open_top: false,
+                    use_mgpcg: false,
+                    density_dissipation: Some(0.01),
+                    temperature_cooling: Some(0.02),
+                },
+                PhysicsDomainSpec::Articulation {
+                    id: "arm".into(),
+                    urdf_xml: Some("<robot/>".into()),
+                    base_pose: Se3::from_translation([0.0, 0.5, 0.0]),
+                    initial_q: vec![0.25],
+                    use_hydroelastic: true,
+                    enable_self_collision: true,
+                    hydroelastic_modulus: Some(1e5),
+                },
+                PhysicsDomainSpec::CosseratRod {
+                    id: "wire".into(),
+                    points: vec![[0.0, 1.0, 0.0], [0.2, 0.9, 0.0], [0.4, 1.0, 0.0]],
+                    radius: 0.01,
+                    density: 1200.0,
+                    stretch_compliance: 1e-4,
+                    bend_compliance: 1e-3,
+                    twist_compliance: 1e-3,
+                    pinned_nodes: vec![0, 2],
+                },
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "room".into(),
+                    dims: [8, 8, 8],
+                    voxel_size: 0.25,
+                    origin: [-1.0, 0.0, -1.0],
+                    speed_of_sound: 343.0,
+                    air_density: 1.225,
+                },
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "die".into(),
+                    axiom_mask: 0x46,
+                    dims: [8, 8, 2],
+                    voxel_size: 1e-4,
+                    origin: [0.0; 3],
+                },
+            ],
+            ports: vec![DiracPortDecl {
+                id: "p0".into(),
+                endpoint_a: "hero".into(),
+                endpoint_b: "room".into(),
+                kind: DiracCouplingKind::VibroAcoustic,
+                z0_impedance: 415.0,
+                multirate_substeps: Some(200),
+            }],
+            sensors: vec![SensorDecl {
+                id: "cam0".into(),
+                kind: SensorKind::Camera,
+                pose: Se3::from_translation([0.0, 0.8, 2.0]),
+                mount_domain: Some("arm".into()),
+                width: Some(320),
+                height: Some(180),
+                fov_y_deg: Some(45.0),
+            }],
+            emitters: vec![EmitterDecl {
+                id: "hum".into(),
+                kind: EmitterKind::AcousticSource,
+                position: [0.2, 0.5, 0.0],
+                velocity: [0.0; 3],
+                intensity: 0.8,
+                radius: Some(0.1),
+                freq_hz: Some(220.0),
+            }],
+        }));
+
+        let v = world_json(&world);
+        assert_eq!(v["frame"], "metric_y_up");
+        assert_eq!(v["clock_strata"]["optical_hz"], 60);
+        assert_eq!(v["clock_strata"]["micro_hz"], 960_000);
+        assert_eq!(v["physics"]["substeps"], 6);
+        assert_eq!(v["physics"]["ground_y"], 0.0);
+        let domains = v["physics"]["domains"].as_array().expect("domains array");
+        assert_eq!(domains.len(), 9);
+        assert_eq!(domains[0]["kind"], "body");
+        assert_eq!(domains[0]["shape"], "capsule:0.1,0.5");
+        assert_eq!(domains[1]["area_density"], 0.4);
+        assert_eq!(domains[1]["contact_margin"], 0.02);
+        assert_eq!(domains[1]["self_collision"], true);
+        assert_eq!(domains[2]["damping"], 0.05);
+        assert_eq!(domains[2]["pins"], json!([0]));
+        assert_eq!(domains[3]["particle_spacing"], 0.05);
+        assert_eq!(domains[3]["integrator"], "implicit_cg:24,0.00001");
+        assert_eq!(domains[3]["flip_ratio"], 0.25);
+        assert_eq!(domains[3]["boundary_friction"], 0.4);
+        assert_eq!(domains[3]["cfl"], 0.35);
+        assert_eq!(domains[4]["advection"], "covector_flow_map:6");
+        assert_eq!(domains[4]["open_top"], false);
+        assert_eq!(domains[4]["use_mgpcg"], false);
+        assert_eq!(domains[4]["density_dissipation"], 0.01);
+        assert_eq!(domains[4]["temperature_cooling"], 0.02);
+        assert_eq!(domains[5]["use_hydroelastic"], true);
+        assert_eq!(domains[5]["enable_self_collision"], true);
+        assert_eq!(domains[5]["hydroelastic_modulus"], 1e5);
+        assert_eq!(domains[6]["pins"], json!([0, 2]));
+        assert_eq!(domains[7]["kind"], "cavity");
+        assert_eq!(domains[8]["mask"], 0x46);
+        assert_eq!(v["physics"]["ports"][0]["substeps"], 200);
+        assert_eq!(v["physics"]["sensors"][0]["width"], 320);
+        assert_eq!(v["physics"]["emitters"][0]["freq"], 220.0);
+
+        // Legacy default world omits `frame`, `clock_strata`, and `physics`.
+        let legacy = world_json(&World::default());
+        assert!(legacy.get("frame").is_none());
+        assert!(legacy.get("clock_strata").is_none());
+        assert!(legacy.get("physics").is_none());
+    }
 }

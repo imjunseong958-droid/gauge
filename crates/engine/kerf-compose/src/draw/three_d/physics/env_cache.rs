@@ -5,9 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use kerf_draw::Image;
+use kerf_draw::{Blend, Image};
 use kerf_geom::acoustics::{AcousticEmitter, AcousticListener, AcousticScene, AcousticTransfer};
 use kerf_geom::lie::{Quat, Se3};
+use kerf_geom::place::Camera;
 use kerf_geom::vdb::SparseVolume;
 use kerf_gpu::Gpu;
 use kerf_model::time::FLICKS_PER_SECOND;
@@ -17,7 +18,7 @@ use kerf_raster::volume::{
     raymarch_sparse_volume_cpu_with_hooks, SparseVolumeView, VolumeRaymarchParams, VolumeShadeMode,
 };
 use kerf_world::backend::{MeshAovCamera, MeshAovSceneRequest};
-use kerf_world::env::{EnvAction, EnvSpec, SceneMeshSoup, SimEnv};
+use kerf_world::env::{EnvAction, EnvSpec, EnvStepResult, SceneMeshSoup, SimEnv};
 
 use crate::draw::SequencePlan;
 use crate::Pass;
@@ -27,6 +28,8 @@ use crate::Pass;
 const CHECKPOINT_STRIDE: u64 = 30;
 /// Maximum number of retained non-zero checkpoints (tick 0 is always retained).
 const MAX_CHECKPOINTS: usize = 32;
+/// Uncovered pixel depth sentinel matching `kerf-gpu`'s `by_depth.wgsl` (`NOT_THERE = 1e29`).
+pub(in crate::draw) const ENV_DEPTH_EMPTY: f32 = 1e30;
 
 /// Visual & physical snapshot extracted from [`SimEnvTimelineCache`] at a single optical frame tick.
 #[derive(Clone, Debug)]
@@ -43,19 +46,129 @@ pub(in crate::draw) struct SimEnvFrameSample {
     pub default_fov_y_deg: f64,
 }
 
+/// Rendered `SimEnv` pass separated into sky background and depth-bearing foreground layer
+/// (in compositor pixel depth units `d_px = d_m * h / metres_per_frame_height`).
+pub(in crate::draw) struct SimEnvRendered {
+    /// Sky gradient background for `Pass::Picture` (`None` on non-picture passes).
+    pub sky: Option<Image>,
+    /// Premultiplied foreground (SimEnv meshes, ground, Z-occluded fluid/MPM volumes); uncovered
+    /// pixels have `alpha == 0.0`.
+    pub picture: Image,
+    /// Camera-forward depth in compositor pixel units (`ENV_DEPTH_EMPTY` on uncovered pixels).
+    pub depth_px: Vec<f32>,
+}
+
+impl SimEnvRendered {
+    /// Flatten `sky` + `picture` into one image when a sequence has no 3D tracks to Z-test against.
+    pub(in crate::draw) fn into_flat_image(self) -> Image {
+        let Some(mut sky) = self.sky else {
+            return self.picture;
+        };
+        let n = (sky.w * sky.h).min(self.picture.w * self.picture.h);
+        for i in 0..n {
+            let base = 4 * i;
+            let a = self.picture.px[base + 3].clamp(0.0, 1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            let inv = 1.0 - a;
+            sky.px[base] = self.picture.px[base] + sky.px[base] * inv;
+            sky.px[base + 1] = self.picture.px[base + 1] + sky.px[base + 1] * inv;
+            sky.px[base + 2] = self.picture.px[base + 2] + sky.px[base + 2] * inv;
+            sky.px[base + 3] = (a + sky.px[base + 3] * inv).clamp(0.0, 1.0);
+        }
+        sky
+    }
+
+    /// Borrow this rendered `SimEnv` as a CPU [`super::super::Layer`] for `composite_by_depth`.
+    pub(in crate::draw) fn to_layer(&self, blend: Blend, hides: bool) -> super::super::Layer {
+        super::super::Layer {
+            picture: self.picture.clone(),
+            within: super::super::Within::all((self.picture.w, self.picture.h)),
+            depth: self.depth_px.clone(),
+            opacity: 1.0,
+            blend,
+            clears: false,
+            hides,
+        }
+    }
+}
+
+/// GPU-resident depth-bearing `SimEnv` foreground layer for `kerf-gpu`'s `by_depth` pass.
+pub(in crate::draw) struct GpuSimEnvLayer {
+    pic: kerf_gpu::Picture,
+    depth_px: Vec<f32>,
+    laid: bool,
+}
+
+impl GpuSimEnvLayer {
+    /// Upload `rendered` into a GPU canvas base and optional depth-tested foreground layer.
+    pub(in crate::draw) fn upload(
+        frame: &mut kerf_gpu::Frame<'static>,
+        rendered: Option<SimEnvRendered>,
+        depth_enabled: bool,
+        (w, h): (u32, u32),
+    ) -> (kerf_gpu::Picture, Option<Self>) {
+        match rendered {
+            Some(r) if depth_enabled => {
+                let bg = match r.sky.as_ref() {
+                    Some(s) => frame.image(s),
+                    None => frame.clear(w, h),
+                };
+                let layer = Self {
+                    pic: frame.image(&r.picture),
+                    depth_px: r.depth_px,
+                    laid: false,
+                };
+                (bg, Some(layer))
+            }
+            Some(r) => (frame.image(&r.into_flat_image()), None),
+            None => (frame.clear(w, h), None),
+        }
+    }
+
+    #[inline]
+    pub(in crate::draw) fn is_hiding(&self) -> bool {
+        self.laid
+    }
+
+    /// Lay this `SimEnv` layer into `layers` when its role (`as_hider`) matches `self.laid`.
+    pub(in crate::draw) fn lay(
+        &mut self,
+        frame: &mut kerf_gpu::Frame<'static>,
+        layers: &mut kerf_gpu::depth::Layers,
+        w: u32,
+        blend: Blend,
+        as_hider: bool,
+    ) {
+        if self.laid != as_hider {
+            return;
+        }
+        frame.lay_depths(layers, &self.depth_px, w);
+        frame.lay(layers, &self.pic, 1.0, blend);
+        self.laid = true;
+    }
+
+    pub(in crate::draw) fn release(self, frame: &mut kerf_gpu::Frame<'static>) {
+        frame.release(self.pic);
+    }
+}
+
 /// Deterministic checkpointed timeline cache over a [`SimEnv`] lowered from Layer-1
 /// [`kerf_model::World::physics`].
 ///
 /// Keyed by [`EnvSpec::content_digest`] and exact integer `step_flicks`, supporting:
-/// - $O(1)$ sequential stepping along forward playback,
+/// - $O(1)$ sequential stepping along forward playback and interactive `step_next(action)` calls,
 /// - $O(1)\text{--}O(30)$ tick restoration on random timeline scrubbing,
-/// - shared visual (`SceneMeshSoup` + fluid/MPM `SparseVolume`), `WorldArena`, Modal Foley, and
-///   4D BVH acoustic transfer evaluation from one physical state trajectory.
-pub(in crate::draw) struct SimEnvTimelineCache {
+/// - single-instance Sheaf $H^0$ sharing across `CompiledWorldsheet`, `WorldRuntime`, visual
+///   (`SceneMeshSoup` + fluid/MPM `SparseVolume`), `WorldArena`, Modal Foley, and 4D BVH acoustics.
+pub(crate) struct SimEnvTimelineCache {
     digest: u64,
     step_flicks: i64,
+    spec: EnvSpec,
     checkpoints: BTreeMap<u64, (SimEnv, Option<Se3>)>,
     lru_order: Vec<u64>,
+    actions: BTreeMap<u64, EnvAction>,
     last: Option<(u64, SimEnv)>,
     prev_cam_pose: Option<Se3>,
     transfers: kerf_sim::SceneTransferSolver,
@@ -78,7 +191,7 @@ impl SimEnvTimelineCache {
             } else {
                 (FLICKS_PER_SECOND as f64 / fps).round().max(1.0) as i64
             };
-        let mut env = SimEnv::new(spec).map_err(|e| e.to_string())?;
+        let mut env = SimEnv::new(spec.clone()).map_err(|e| e.to_string())?;
         let _ = env.reset(seed, None).map_err(|e| e.to_string())?;
         let init_cam = env.resolved_camera_poses().first().copied();
         let mut checkpoints = BTreeMap::new();
@@ -86,8 +199,10 @@ impl SimEnvTimelineCache {
         Ok(Self {
             digest,
             step_flicks,
+            spec,
             checkpoints,
             lru_order: Vec::new(),
+            actions: BTreeMap::new(),
             last: Some((0, env)),
             prev_cam_pose: init_cam,
             transfers: kerf_sim::SceneTransferSolver::default(),
@@ -100,6 +215,81 @@ impl SimEnvTimelineCache {
     }
 
     #[inline]
+    pub(crate) fn spec(&self) -> &EnvSpec {
+        &self.spec
+    }
+
+    #[inline]
+    pub(crate) fn current_tick(&self) -> u64 {
+        self.last.as_ref().map_or(0, |(t, _)| *t)
+    }
+
+    #[inline]
+    pub(crate) fn time_for_tick(&self, tick: u64) -> Time {
+        Time::from_flicks((tick as i64).saturating_mul(self.step_flicks.max(1)))
+    }
+
+    #[inline]
+    pub(crate) fn current_env(&self) -> Option<&SimEnv> {
+        self.last.as_ref().map(|(_, e)| e)
+    }
+
+    /// Mutate the active [`SimEnv`] at its current tick, invalidating strictly future checkpoints
+    /// and updating `checkpoints[cur]` with the post-mutation snapshot so scrubbing and audio
+    /// lookahead stay causally consistent with the mutation.
+    pub(crate) fn with_current_env_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut SimEnv) -> R,
+    ) -> Option<R> {
+        let (cur, env) = self.last.as_mut()?;
+        let cur = *cur;
+        let out = f(env);
+        let snapshot = env.clone();
+        self.checkpoints.retain(|&t, _| t < cur);
+        self.lru_order.retain(|&t| t < cur);
+        self.checkpoints.insert(cur, (snapshot, self.prev_cam_pose));
+        if cur > 0 {
+            self.lru_order.push(cur);
+            while self.lru_order.len() > MAX_CHECKPOINTS {
+                let evict = self.lru_order.remove(0);
+                self.checkpoints.remove(&evict);
+            }
+        }
+        Some(out)
+    }
+
+    /// Advance the shared [`SimEnv`] by one tick with `action`, recording the action and updating
+    /// checkpoints so subsequent visual/audio evaluation observes the exact stepped trajectory.
+    pub(crate) fn step_next(&mut self, action: &EnvAction) -> Result<EnvStepResult, String> {
+        let (mut cur, mut env) = self
+            .last
+            .take()
+            .ok_or_else(|| "SimEnvTimelineCache has no active SimEnv".to_owned())?;
+        let prev_cam = env.resolved_camera_poses().first().copied();
+        let res = match env.step(action) {
+            Ok(r) => r,
+            Err(e) => {
+                self.last = Some((cur, env));
+                return Err(e.to_string());
+            }
+        };
+        if action.values.is_empty() {
+            self.actions.remove(&cur);
+        } else {
+            self.actions.insert(cur, action.clone());
+        }
+        self.checkpoints.retain(|&t, _| t <= cur);
+        self.lru_order.retain(|&t| t <= cur);
+        cur += 1;
+        self.prev_cam_pose = prev_cam;
+        if cur.is_multiple_of(CHECKPOINT_STRIDE) {
+            self.record_checkpoint(cur, &env, prev_cam);
+        }
+        self.last = Some((cur, env));
+        Ok(res)
+    }
+
+    #[inline]
     pub(in crate::draw) fn tick_for(&self, at: Time) -> u64 {
         (at.flicks().max(0) / self.step_flicks.max(1)) as u64
     }
@@ -108,9 +298,7 @@ impl SimEnvTimelineCache {
         if tick == 0 || !tick.is_multiple_of(CHECKPOINT_STRIDE) {
             return;
         }
-        self.checkpoints
-            .entry(tick)
-            .or_insert_with(|| (env.clone(), prev_cam));
+        self.checkpoints.insert(tick, (env.clone(), prev_cam));
         self.lru_order.retain(|&t| t != tick);
         self.lru_order.push(tick);
         while self.lru_order.len() > MAX_CHECKPOINTS {
@@ -132,7 +320,8 @@ impl SimEnvTimelineCache {
                 for _ in 0..steps {
                     let prev_cam = env.resolved_camera_poses().first().copied();
                     self.prev_cam_pose = prev_cam;
-                    if env.step(&zero_action).is_err() {
+                    let action = self.actions.get(&cur).unwrap_or(&zero_action);
+                    if env.step(action).is_err() {
                         self.last = Some((cur, env));
                         return self.last.as_ref().map(|(_, e)| e);
                     }
@@ -157,7 +346,8 @@ impl SimEnvTimelineCache {
         let mut prev_cam = cp_prev_cam;
         while cur < tick {
             prev_cam = env.resolved_camera_poses().first().copied();
-            if env.step(&zero_action).is_err() {
+            let action = self.actions.get(&cur).unwrap_or(&zero_action);
+            if env.step(action).is_err() {
                 break;
             }
             cur += 1;
@@ -252,11 +442,16 @@ impl SimEnvTimelineCache {
         &mut self,
         duration: Time,
     ) -> Vec<kerf_audio::foley::FoleyEvent> {
+        let saved_last = self.last.clone();
+        let saved_cam = self.prev_cam_pose;
         let end_tick = self.tick_for(duration).max(1);
-        let Some(env) = self.env_at_tick(end_tick) else {
-            return Vec::new();
+        let events = match self.env_at_tick(end_tick) {
+            Some(env) => env.foley_events().to_vec(),
+            None => Vec::new(),
         };
-        env.foley_events().to_vec()
+        self.last = saved_last;
+        self.prev_cam_pose = saved_cam;
+        events
     }
 
     /// Solve 4D BVH [`AcousticTransfer`] from the live [`SimEnv`] geometry & dynamic emitters at
@@ -365,18 +560,20 @@ pub(in crate::draw) struct MetricCam {
 }
 
 /// Resolve the active Metric Y-Up camera for rendering `sample` on `sequence` at `at`:
-/// - When `sequence` declares an active `gen=camera@1` clip, project through that camera cleanly
-///   lifted into SI meters Y-up (`SpatialFrame::MetricYUp` & `LegacyFrameHeightsYDown`).
+/// - When `sequence` declares an active `gen=camera@1` clip OR has 3D tracks to Z-composite
+///   against `SimEnv`, project through the sequence's 3D camera lifted cleanly into SI meters
+///   Y-up (`legacy_camera_to_metric`) so `SimEnv` and 3D tracks share one exact frustum & Z-buffer.
 /// - Otherwise (e.g. a pure Layer-1 `MetricYUp` `World` using `SensorKind::Camera` or default
-///   camera), use `SimEnv`'s native Metric Y-Up camera directly with zero coordinate flip.
+///   camera with no 3D tracks), use `SimEnv`'s native Metric Y-Up camera directly.
 pub(in crate::draw) fn resolve_env_camera(
     sequence: &SequencePlan,
     sample: &SimEnvFrameSample,
     at: Time,
     step: Time,
     size: (usize, usize),
+    has_3d_tracks: bool,
 ) -> MetricCam {
-    if sequence.active_camera(at).is_some() {
+    if sequence.active_camera(at).is_some() || has_3d_tracks {
         let now_scene = super::super::Scene::at(sequence, at, size);
         let (pose, fov_y_deg) =
             legacy_camera_to_metric(&now_scene.camera, sequence.metres_per_frame_height);
@@ -399,6 +596,18 @@ pub(in crate::draw) fn resolve_env_camera(
         prev_pose: sample.default_prev_camera_pose,
         fov_y_deg: sample.default_fov_y_deg,
     }
+}
+
+/// Metric depth-pass normalization distance `unit_m = mpfh / (2 * tan(RESTING_FOV / 2))`,
+/// matching [`super::super::Scene::near_unit`] algebraically across Metric Y-Up & Legacy scenes.
+#[inline]
+pub(in crate::draw) fn metric_near_unit(metres_per_frame_height: f64) -> f32 {
+    let mpfh = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        metres_per_frame_height
+    } else {
+        1.0
+    };
+    (mpfh / (2.0 * (Camera::RESTING_FOV.to_radians() * 0.5).tan())) as f32
 }
 
 /// Raymarch a Y-up SI meter [`SparseVolume`] (fluid smoke/fire or MPM density) using `kerf-gpu`
@@ -487,26 +696,32 @@ fn composite_volume_over(
         image.px[base + 1] = vol_rgba[base + 1] + image.px[base + 1] * inv;
         image.px[base + 2] = vol_rgba[base + 2] + image.px[base + 2] * inv;
         image.px[base + 3] = (va + image.px[base + 3] * inv).clamp(0.0, 1.0);
-        if va > 0.5 && vd < mesh_depth[i] {
+        if !mesh_depth[i].is_finite() || (va > 0.5 && vd < mesh_depth[i]) {
             mesh_depth[i] = vd;
         }
     }
 }
 
-/// Render a [`SimEnvFrameSample`] (meshes + ground + fluid/MPM sparse volumes) into an [`Image`]
-/// for any `kerf-compose` [`Pass`] (`Picture`, `Depth`, `Relative`, `Normals`, `Motion`, `Ids`,
-/// `Clay`, `Cue`).
+/// Render a [`SimEnvFrameSample`] (meshes + ground + fluid/MPM sparse volumes) into a
+/// depth-bearing [`SimEnvRendered`] layer (separated sky + foreground RGBA + compositor pixel
+/// depth) for any `kerf-compose` [`Pass`] (`Picture`, `Depth`, `Relative`, `Normals`, `Motion`,
+/// `Ids`, `Clay`, `Cue`).
 pub(in crate::draw) fn render_sim_env_pass(
     sample: &SimEnvFrameSample,
     cam: MetricCam,
     (w, h): (usize, usize),
     pass: Pass,
+    metres_per_frame_height: f64,
     gpu: Option<&Gpu>,
     draw_sky: bool,
-) -> Image {
+) -> SimEnvRendered {
     let mut out = Image::new(w, h);
     if w == 0 || h == 0 {
-        return out;
+        return SimEnvRendered {
+            sky: None,
+            picture: out,
+            depth_px: Vec::new(),
+        };
     }
     let req = MeshAovSceneRequest {
         positions: &sample.soup.positions,
@@ -531,11 +746,28 @@ pub(in crate::draw) fn render_sim_env_pass(
     let (surface_aovs, packed_to_src) = crate::sim_gpu::rasterize_env_scene_aovs(&req, gpu);
     let mut aov = crate::sim_gpu::shade_env_surface_aovs(&req, &surface_aovs, &packed_to_src);
     let n = w * h;
+    let sky = (pass == Pass::Picture && draw_sky).then(|| {
+        let mut bg = Image::new(w, h);
+        for py in 0..h {
+            let sky_t = (py as f32 / h as f32).clamp(0.0, 1.0);
+            let r = 0.08 + 0.07 * sky_t;
+            let g = 0.11 + 0.08 * sky_t;
+            let b = 0.16 + 0.10 * sky_t;
+            let row = py * w;
+            for px in 0..w {
+                let base = 4 * (row + px);
+                bg.px[base] = r;
+                bg.px[base + 1] = g;
+                bg.px[base + 2] = b;
+                bg.px[base + 3] = 1.0;
+            }
+        }
+        bg
+    });
     match pass {
         Pass::Picture => {
             for i in 0..n {
-                let hit = aov.entity_id[i] != 0;
-                if hit || draw_sky {
+                if aov.entity_id[i] != 0 {
                     out.px[4 * i] = aov.rgb[3 * i];
                     out.px[4 * i + 1] = aov.rgb[3 * i + 1];
                     out.px[4 * i + 2] = aov.rgb[3 * i + 2];
@@ -568,10 +800,11 @@ pub(in crate::draw) fn render_sim_env_pass(
             }
         }
         Pass::Depth | Pass::Relative => {
+            let unit_m = metric_near_unit(metres_per_frame_height);
             for i in 0..n {
                 let d = aov.depth[i];
                 if d.is_finite() && d > 0.0 {
-                    let v = (1.0 / (1.0 + d * 0.25)).clamp(0.0, 1.0);
+                    let v = kerf_draw::color::to_linear((unit_m / (unit_m + d)).clamp(0.0, 1.0));
                     out.px[4 * i] = v;
                     out.px[4 * i + 1] = v;
                     out.px[4 * i + 2] = v;
@@ -582,9 +815,12 @@ pub(in crate::draw) fn render_sim_env_pass(
         Pass::Normals => {
             for i in 0..n {
                 if aov.entity_id[i] != 0 {
-                    out.px[4 * i] = (0.5 + 0.5 * aov.normals_cam[3 * i]).clamp(0.0, 1.0);
-                    out.px[4 * i + 1] = (0.5 + 0.5 * aov.normals_cam[3 * i + 1]).clamp(0.0, 1.0);
-                    out.px[4 * i + 2] = (0.5 + 0.5 * aov.normals_cam[3 * i + 2]).clamp(0.0, 1.0);
+                    let nx = aov.normals_cam[3 * i].clamp(-1.0, 1.0);
+                    let ny = (-aov.normals_cam[3 * i + 1]).clamp(-1.0, 1.0);
+                    let nz = (-aov.normals_cam[3 * i + 2]).clamp(-1.0, 1.0);
+                    out.px[4 * i] = kerf_draw::color::to_linear(0.5 + 0.5 * nx);
+                    out.px[4 * i + 1] = kerf_draw::color::to_linear(0.5 + 0.5 * ny);
+                    out.px[4 * i + 2] = kerf_draw::color::to_linear(0.5 + 0.5 * nz);
                     out.px[4 * i + 3] = 1.0;
                 }
             }
@@ -650,7 +886,24 @@ pub(in crate::draw) fn render_sim_env_pass(
             }
         }
     }
-    out
+    let mpfh = if metres_per_frame_height.is_finite() && metres_per_frame_height > 0.0 {
+        metres_per_frame_height
+    } else {
+        1.0
+    };
+    let px_per_m = (h as f64 / mpfh) as f32;
+    let mut depth_px = vec![ENV_DEPTH_EMPTY; n];
+    for i in 0..n {
+        let d = aov.depth[i];
+        if out.px[4 * i + 3] > 0.0 && d.is_finite() && d > 0.0 {
+            depth_px[i] = d * px_per_m;
+        }
+    }
+    SimEnvRendered {
+        sky,
+        picture: out,
+        depth_px,
+    }
 }
 
 /// Rasterize lossless visibility [`kerf_raster::zbuf::SurfaceAovs`] for `sample` (used by

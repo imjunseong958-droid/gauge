@@ -56,6 +56,9 @@ pub(super) struct Step<'p> {
     /// drawn from, kept as it was before it. None where that track is under the first laid:
     /// then it is drawn from nothing.
     pub(super) kept_from: Option<usize>,
+    /// True when the sequence's shared `SimEnv` layer went down in an earlier crossing step under
+    /// a flat layer and therefore hides parts of this crossing run.
+    pub(super) env_hides: bool,
 }
 
 impl<'p> Step<'p> {
@@ -179,15 +182,17 @@ impl Drawing {
     }
 
     /// Render the sequence's Layer-1 `World::physics` [`SimEnvTimelineCache`] (meshes + fluid/MPM
-    /// sparse volumes) at observer time `at` for the active [`Pass`], returning `None` when the
-    /// sequence declares no `World::physics`.
-    pub(super) fn draw_sim_env_frame(
+    /// sparse volumes) at observer time `at` for the active [`Pass`] into a depth-bearing
+    /// [`three_d::physics::env_cache::SimEnvRendered`] layer, returning `None` when the sequence
+    /// declares no `World::physics`.
+    pub(super) fn draw_sim_env_rendered(
         &self,
         plan: &SequencePlan,
         at: Time,
         size: (usize, usize),
         gpu: Option<&kerf_gpu::Gpu>,
-    ) -> Option<Image> {
+        has_3d_tracks: bool,
+    ) -> Option<three_d::physics::env_cache::SimEnvRendered> {
         let env_arc = plan.env_cache.as_ref()?;
         let world_at = plan
             .warp
@@ -199,14 +204,21 @@ impl Drawing {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.sample_frame(world_at)?
         };
-        let cam =
-            three_d::physics::env_cache::resolve_env_camera(plan, &sample, at, self.step, size);
+        let cam = three_d::physics::env_cache::resolve_env_camera(
+            plan,
+            &sample,
+            at,
+            self.step,
+            size,
+            has_3d_tracks,
+        );
         let draw_sky = self.current_pass() == Pass::Picture;
         Some(three_d::physics::env_cache::render_sim_env_pass(
             &sample,
             cam,
             size,
             self.current_pass(),
+            plan.metres_per_frame_height,
             gpu,
             draw_sky,
         ))
@@ -216,10 +228,17 @@ impl Drawing {
     pub(super) fn draw_of(&self, index: usize, at: Time, scale: f64, angle: Option<&Id>) -> Image {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
-        let mut canvas = self
-            .draw_sim_env_frame(plan, at, (w, h), None)
-            .unwrap_or_else(|| spare::clear(w, h));
         let tracks = self.in_order(plan, at, scale, angle);
+        let has_depth_run = tracks.iter().any(|track| track.lone_in_depth(at).is_some());
+        let (mut canvas, env_layer) =
+            match self.draw_sim_env_rendered(plan, at, (w, h), None, has_depth_run) {
+                Some(rendered) if has_depth_run => {
+                    let bg = rendered.sky.clone().unwrap_or_else(|| spare::clear(w, h));
+                    (bg, Some(rendered))
+                }
+                Some(rendered) => (rendered.into_flat_image(), None),
+                None => (spare::clear(w, h), None),
+            };
         // Lit by the whole scene, whatever of it is drawn.
         let scene = in_depth(&tracks, at).then(|| self.scene(plan, &tracks, at, scale, (w, h), 0));
         let moment = Moment {
@@ -230,7 +249,7 @@ impl Drawing {
             clears: index != 0,
             radiance: false,
         };
-        self.lay_tracks(&mut canvas, plan, &tracks, 0, &moment);
+        self.lay_tracks(&mut canvas, plan, &tracks, 0, &moment, env_layer.as_ref());
         let pass = self.current_pass();
         if pass == Pass::Picture
             && let Some(camera) = plan.active_camera(at)
@@ -295,8 +314,9 @@ impl Drawing {
         tracks: &[&TrackPlan],
         from: usize,
         moment: &Moment,
+        env_layer: Option<&three_d::physics::env_cache::SimEnvRendered>,
     ) {
-        let steps = self.steps(plan, tracks, from, moment);
+        let steps = self.steps(plan, tracks, from, moment, env_layer.is_some());
         // Whether a step after `after` wants the canvas as it was before step `kept`.
         let wanted = |kept: usize, after: usize| {
             steps[after + 1..]
@@ -305,6 +325,7 @@ impl Drawing {
         };
         let mut kept: Vec<Option<Image>> = steps.iter().map(|_| None).collect();
         let size = (canvas.w, canvas.h);
+        let mut env_laid = false;
         for (index, step) in steps.iter().enumerate() {
             if wanted(index, index) {
                 kept[index] = Some(canvas.clone());
@@ -326,14 +347,25 @@ impl Drawing {
                     }
                     None => (spare::clear(size.0, size.1), 0),
                 };
-                self.lay_tracks(&mut canvas, plan, &under, from, moment);
+                self.lay_tracks(&mut canvas, plan, &under, from, moment, None);
                 Some(canvas)
             };
-            let without: Option<&mut dyn FnMut() -> Option<Image>> = match step.hidden.is_empty() {
-                true => None,
-                false => Some(&mut without),
-            };
-            self.crossing(canvas, plan, &step.crossing, moment, without);
+            let without: Option<&mut dyn FnMut() -> Option<Image>> =
+                match step.hidden.is_empty() && !step.env_hides {
+                    true => None,
+                    false => Some(&mut without),
+                };
+            self.crossing(
+                canvas,
+                plan,
+                &step.crossing,
+                moment,
+                without,
+                env_layer.map(|env| (env, env_laid)),
+            );
+            if env_layer.is_some() {
+                env_laid = true;
+            }
         }
         kept.into_iter().flatten().for_each(spare::keep);
     }
@@ -346,14 +378,16 @@ impl Drawing {
         tracks: &[&'p TrackPlan],
         from: usize,
         moment: &Moment,
+        has_env: bool,
     ) -> Vec<Step<'p>> {
         // Only a picture has pixels that are partly one thing: a pass says one thing of each.
         let held_out = self.current_pass() == Pass::Picture && !self.is_hard();
         let mut firsts: Vec<usize> = Vec::new();
         let mut steps = Vec::new();
         let mut next = from;
+        let mut env_step: Option<usize> = None;
         while next < tracks.len() {
-            let crossing = self.crossing_run(plan, tracks, next, moment);
+            let crossing = self.crossing_run(plan, tracks, next, moment, has_env);
             let hides = crossing.hides.iter().filter(|_| held_out);
             let hidden: Vec<usize> = hides
                 .filter_map(|hides| {
@@ -364,10 +398,17 @@ impl Drawing {
                     })
                 })
                 .collect();
-            let kept_from = hidden
+            let env_hides = has_env && held_out && env_step.is_some() && !crossing.run.is_empty();
+            let mut kept_from = hidden
                 .iter()
                 .min()
                 .and_then(|lowest| firsts.iter().rposition(|first| first <= lowest));
+            if env_hides && let Some(es) = env_step {
+                kept_from = Some(kept_from.map_or(es, |kf| kf.min(es)));
+            }
+            if has_env && env_step.is_none() && !crossing.run.is_empty() {
+                env_step = Some(steps.len());
+            }
             firsts.push(next);
             let first = next;
             next += crossing.run.len().max(1);
@@ -376,6 +417,7 @@ impl Drawing {
                 crossing,
                 hidden,
                 kept_from,
+                env_hides,
             });
         }
         steps
@@ -604,6 +646,7 @@ impl Drawing {
         tracks: &[&'p TrackPlan],
         next: usize,
         moment: &Moment,
+        has_env: bool,
     ) -> Crossing<'p> {
         let Moment {
             at, scale, scene, ..
@@ -625,7 +668,7 @@ impl Drawing {
                 .collect(),
             _ => Vec::new(),
         };
-        if run.len() < 2 && under.is_empty() {
+        if run.is_empty() || (!has_env && run.len() < 2 && under.is_empty()) {
             return none;
         }
         // How far ahead each is matters only where one may hide another.
@@ -643,11 +686,12 @@ impl Drawing {
         // not always the way their middles have them: then they too are drawn by the pixel, so
         // that a floor is not drawn over what stands on it for having its middle the nearer.
         // A mesh has no one plane to be before or behind, so what stands with one is drawn by
-        // the pixel too.
+        // the pixel too. When `SimEnv` is active, any 3D run depth-composites against it.
         let meshes = run
             .iter()
             .any(|shown| matches!(shown.plan.source, Source::Mesh));
-        let crosses = !hides.is_empty()
+        let crosses = has_env
+            || !hides.is_empty()
             || run.len() >= 2
                 && (meshes
                     || planes.iter().enumerate().any(|(index, stands)| {
@@ -734,6 +778,7 @@ impl Drawing {
         crossing: &Crossing,
         moment: &Moment,
         without: Option<&mut dyn FnMut() -> Option<Image>>,
+        env_layer: Option<(&three_d::physics::env_cache::SimEnvRendered, bool)>,
     ) {
         if moment.scene.is_none() {
             return;
@@ -741,12 +786,32 @@ impl Drawing {
         let size = (canvas.w, canvas.h);
         // Those that hide first, so that a clip of the run at the depth of one is over it, as
         // its track is.
+        let mut layers: Vec<three_d::Layer> = Vec::with_capacity(
+            crossing.hides.len() + crossing.run.len() + usize::from(env_layer.is_some()),
+        );
+        if let Some((env, true)) = env_layer {
+            layers.push(env.to_layer(self.blend(Blend::Normal), true));
+        }
         let hides = crossing.hides.iter().map(|shown| (shown, true));
-        let layers: Vec<three_d::Layer> = hides
-            .chain(crossing.run.iter().map(|shown| (shown, false)))
-            .filter_map(|(shown, hides)| {
-                let mut layer = self.in_run(sequence, shown, moment, size)?;
+        for (shown, hides) in hides {
+            if let Some(mut layer) = self.in_run(sequence, shown, moment, size) {
                 layer.hides = hides;
+                if self.is_hard() {
+                    harden(
+                        &mut layer.picture,
+                        layer.opacity,
+                        &[self.id_color(&shown.plan.clip.id)],
+                    );
+                    layer.opacity = 1.0;
+                }
+                layers.push(layer);
+            }
+        }
+        if let Some((env, false)) = env_layer {
+            layers.push(env.to_layer(self.blend(Blend::Normal), false));
+        }
+        for shown in &crossing.run {
+            if let Some(mut layer) = self.in_run(sequence, shown, moment, size) {
                 if self.is_hard() {
                     // Whole or not at all, and so too where two cross.
                     harden(
@@ -756,10 +821,10 @@ impl Drawing {
                     );
                     layer.opacity = 1.0;
                 }
-                layer.clears = !hides && moment.clears && shown.plan.filmed;
-                Some(layer)
-            })
-            .collect();
+                layer.clears = moment.clears && shown.plan.filmed;
+                layers.push(layer);
+            }
+        }
         let without = without
             .filter(|_| three_d::seen_through(&layers, size))
             .and_then(|without| without());

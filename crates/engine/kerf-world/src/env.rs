@@ -14,6 +14,7 @@
 mod from_world;
 mod holdout;
 mod kpb2_export;
+pub use from_world::{prop_shape_mesh, EnvArticulationSpec, PlaneColliderSpec};
 pub use holdout::EpisodeHoldoutSpec;
 pub use kpb2_export::{
     encode_episode_kpb2, encode_episode_kpb2_with_holdout, export_dataset_batch,
@@ -24,26 +25,23 @@ pub use kpb2_export::{
 use kerf_color::Gamut;
 use kerf_generate_api::posterior::{AudioSource, Twist as PosteriorTwist, VisibleEntity};
 use kerf_geom::bvh::{TriangleBvh, UnifiedLBVH};
-use kerf_geom::geo::{AttrColumn, GeoTable};
+use kerf_geom::geo::GeoTable;
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::skel::Skeleton;
-use kerf_geom::sop::{seed_box, seed_sphere};
 use kerf_interchange::exr::{write_exr, ExrImage};
-use kerf_interchange::urdf::read_urdf;
 use kerf_media::error::{EngineError, Result};
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
-use kerf_sim::coupling::CoupledMultiphysicsWorld;
-use kerf_sim::mpm::MpmMaterial;
+use kerf_sim::coupling::{CoupledMultiphysicsWorld, NamedDomain};
 use kerf_sim::world::{Collider, RigidBody};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::geo_graph::{eval_geo_graph, GeoGraphSpec};
+use crate::geo_graph::eval_geo_graph;
 use crate::sensors_foley::{sync_env_arena_snapshot, SensorSuiteSpec};
 use crate::sim_graph::{
-    substep_flicks, Continua, CoupledClothSpec, CoupledFluidSpec, CoupledMpmSpec, CoupledRodSpec,
-    LoopConstraintSpec,
+    substep_flicks, Continua, CoupledClothSpec, CoupledFluidSpec, CoupledFractureSpec,
+    CoupledMpmSpec, CoupledRodSpec, CoupledTetFemSpec, LoopConstraintSpec,
 };
 
 /// Deterministic SplitMix64 PRNG for bit-identical domain randomization across threads/platforms.
@@ -136,8 +134,22 @@ fn default_true() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PropShapeSpec {
-    Box { half_extents: [f64; 3] },
-    Sphere { radius: f64 },
+    Box {
+        half_extents: [f64; 3],
+    },
+    Sphere {
+        radius: f64,
+    },
+    Capsule {
+        radius: f64,
+        length: f64,
+    },
+    Cup {
+        outer_radius: f64,
+        inner_radius: f64,
+        height: f64,
+        bottom_thickness: f64,
+    },
 }
 
 /// Dynamic rigid prop specification inside a [`SimEnv`].
@@ -150,6 +162,12 @@ pub struct EnvPropSpec {
     pub shape: PropShapeSpec,
     pub mass: f64,
     pub initial_pos: [f64; 3],
+    #[serde(default)]
+    pub initial_rot: Quat,
+    #[serde(default)]
+    pub initial_linear_vel: [f64; 3],
+    #[serde(default)]
+    pub initial_angular_vel: [f64; 3],
     #[serde(default = "default_prop_color")]
     pub color: [f64; 3],
     #[serde(default = "default_prop_friction")]
@@ -216,6 +234,9 @@ pub struct EnvCameraSpec {
     pub fov_y_deg: f64,
     pub eye: [f64; 3],
     pub target: [f64; 3],
+    /// Optional articulation index (`0` = primary, `1..` = extra) when `mount_link` is `Some`.
+    #[serde(default)]
+    pub mount_articulation: usize,
     /// Optional robot link index to rigidly mount this camera onto (e.g. wrist camera).
     #[serde(default)]
     pub mount_link: Option<usize>,
@@ -257,22 +278,21 @@ pub struct DiffusionMetadata {
     pub style_notes: String,
 }
 
-/// Complete declarative specification of a closed-loop [`SimEnv`].
+/// Complete declarative specification of a closed-loop multi-domain [`SimEnv`].
+///
+/// Backwards-compatible JSON deserialization via [`from_world::EnvSpecWire`] merges legacy
+/// single-field keys (`urdf_xml`, `skeleton`, `mpm`, `fluid`, `cloth`, bare `rods`) into the
+/// canonical `Vec<NamedDomain<T>>` domain lists.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "from_world::EnvSpecWire")]
 pub struct EnvSpec {
     pub name: String,
     #[serde(default)]
-    pub skeleton: Option<Skeleton>,
-    #[serde(default)]
-    pub urdf_xml: Option<String>,
-    #[serde(default)]
-    pub mesh_graph: Option<GeoGraphSpec>,
-    #[serde(default)]
-    pub base_pose: Se3,
-    #[serde(default)]
-    pub initial_q: Vec<f64>,
+    pub articulations: Vec<NamedDomain<EnvArticulationSpec>>,
     #[serde(default)]
     pub props: Vec<EnvPropSpec>,
+    #[serde(default)]
+    pub static_planes: Vec<NamedDomain<PlaneColliderSpec>>,
     #[serde(default = "default_ground_y")]
     pub ground_y: f64,
     #[serde(default = "default_gravity")]
@@ -307,19 +327,24 @@ pub struct EnvSpec {
     /// Modal foley acoustic material (`concrete`, `metal`, `wood`, `glass`, `ceramic`).
     #[serde(default = "default_foley_material")]
     pub foley_material: String,
-    /// Optional two-way coupled MLS-MPM continuum substrate (liquid, snow, soft elastic) interacting
-    /// bidirectionally with the articulated robot and dynamic props.
+    /// Multi-instance two-way coupled MLS-MPM continuum substrates.
     #[serde(default)]
-    pub mpm: Option<CoupledMpmSpec>,
-    /// Optional two-way coupled 3D MAC Eulerian fluid/smoke substrate.
+    pub mpms: Vec<NamedDomain<CoupledMpmSpec>>,
+    /// Multi-instance two-way coupled 3D MAC Eulerian fluid/smoke substrates.
     #[serde(default)]
-    pub fluid: Option<CoupledFluidSpec>,
-    /// Optional two-way coupled deformable DEC cloth substrate.
+    pub fluids: Vec<NamedDomain<CoupledFluidSpec>>,
+    /// Multi-instance two-way coupled deformable DEC cloth substrates.
     #[serde(default)]
-    pub cloth: Option<CoupledClothSpec>,
-    /// Optional two-way coupled 1D Cosserat elastic rods (cables, ropes, wires).
+    pub cloths: Vec<NamedDomain<CoupledClothSpec>>,
+    /// Multi-instance two-way coupled 1D Cosserat elastic rods (cables, ropes, wires).
     #[serde(default)]
-    pub rods: Vec<CoupledRodSpec>,
+    pub rods: Vec<NamedDomain<CoupledRodSpec>>,
+    /// Multi-instance Voronoi RBD fracture substrates.
+    #[serde(default)]
+    pub fractures: Vec<NamedDomain<CoupledFractureSpec>>,
+    /// Multi-instance 3D volumetric Stable Neo-Hookean Tet FEM substrates.
+    #[serde(default)]
+    pub tet_fems: Vec<NamedDomain<CoupledTetFemSpec>>,
     /// Optional `KernelDomain::Field` expression (`vec4(ax, ay, az, density_rate)`) injecting a
     /// programmable 3D spacetime acceleration/source field across props, MPM, and fluid.
     #[serde(default)]
@@ -330,12 +355,6 @@ pub struct EnvSpec {
     /// Optional 3D acoustic emitters (e.g. off-camera alarms, speakers, machines behind walls).
     #[serde(default)]
     pub acoustic_emitters: Vec<EnvAcousticEmitterSpec>,
-    /// Enable $C^1$-smooth analytical parabolic hydroelastic contact on articulated links.
-    #[serde(default)]
-    pub use_hydroelastic: bool,
-    /// Optional bilateral closed-loop KKT kinematic constraints (4-bar linkages, parallel grippers).
-    #[serde(default)]
-    pub loop_constraints: Vec<LoopConstraintSpec>,
     /// Unified Layer-1 radiative transport settings (PBR, BVH shadows, Split RC GI, specular, SSS, volumes).
     #[serde(default)]
     pub transport: crate::transport::TransportConfig,
@@ -645,10 +664,15 @@ impl CameraAovFrame {
 #[derive(Clone, Debug)]
 pub struct SimEnv {
     pub spec: EnvSpec,
+    pub(crate) primary_articulation_id: String,
     base_skeleton: Skeleton,
     rest_robot_geo: GeoTable,
+    extra_base_skeletons: Vec<Skeleton>,
+    extra_rest_robot_geos: Vec<GeoTable>,
     prop_meshes: Vec<GeoTable>,
     pub articulation: ArticulationState,
+    /// Additional articulated robots beyond the primary [`Self::articulation`] (indices `1..`).
+    pub extra_articulations: Vec<NamedDomain<ArticulationState>>,
     pub props: Vec<RigidBody>,
     pub prop_ids: Vec<u32>,
     pub prop_colors: Vec<[f64; 3]>,
@@ -660,15 +684,22 @@ pub struct SimEnv {
     light_intensity: f64,
     camera_offsets: Vec<[f64; 3]>,
     prev_link_poses: Vec<Se3>,
+    extra_prev_link_poses: Vec<Vec<Se3>>,
     prev_prop_poses: Vec<Se3>,
     prev_cam_poses: Vec<Se3>,
     sensor_rig: Option<crate::sensors_foley::MultimodalSensorRig>,
     last_sensors: Option<crate::sensors_foley::SensorSuiteReading>,
-    /// Optional unified two-way multiphysics continuum/fluid/rod world coupled to `articulation` & `props`.
+    /// Optional unified two-way multiphysics continuum/fluid/rod/fracture/tet world.
     pub multiphysics: Option<CoupledMultiphysicsWorld>,
+    fracture_shard_meshes: Vec<Vec<GeoTable>>,
+    prev_fracture_break_counts: Vec<usize>,
     last_momentum_residual: f64,
-    /// Optional compiled `KernelDomain::Field` external spacetime force field.
+    /// Optional global `KernelDomain::Field` external spacetime force field.
     pub(crate) field_kernel: Option<crate::sim_graph::CompiledFieldKernel>,
+    /// Per-MPM-domain compiled `KernelDomain::Field` kernels.
+    pub(crate) mpm_field_kernels: Vec<Option<crate::sim_graph::CompiledFieldKernel>>,
+    /// Per-Fluid-domain compiled `KernelDomain::Field` kernels.
+    pub(crate) fluid_field_kernels: Vec<Option<crate::sim_graph::CompiledFieldKernel>>,
     /// Step-indexed shared `UnifiedLBVH` cache across LiDAR, CPU AOVs, and 4D acoustics.
     bvh_cache: crate::sensors_foley::StepBvhCache,
     /// Amortized `GEODE 0006` BNN deflation basis cache reused across Real2Sim and PDE solves.
@@ -686,49 +717,87 @@ impl SimEnv {
         &mut self.deflation_cache
     }
 
+    /// Access any articulation by index (`0` = primary [`Self::articulation`], `1..` = `extra_articulations`).
+    pub fn articulation_at(&self, index: usize) -> Option<&ArticulationState> {
+        if index == 0 {
+            Some(&self.articulation)
+        } else {
+            self.extra_articulations.get(index - 1).map(|n| &n.domain)
+        }
+    }
+
+    fn build_static_colliders(&self) -> Vec<Collider> {
+        let mut out = Vec::with_capacity(1 + self.spec.static_planes.len());
+        out.push(Collider::Plane {
+            normal: [0.0, 1.0, 0.0],
+            offset: self.spec.ground_y,
+        });
+        for pl in &self.spec.static_planes {
+            let n_len = len3(pl.domain.normal);
+            let (normal, offset) = if n_len > 1e-12 && n_len.is_finite() {
+                (
+                    [
+                        pl.domain.normal[0] / n_len,
+                        pl.domain.normal[1] / n_len,
+                        pl.domain.normal[2] / n_len,
+                    ],
+                    pl.domain.offset / n_len,
+                )
+            } else {
+                ([0.0, 1.0, 0.0], pl.domain.offset)
+            };
+            out.push(Collider::Plane { normal, offset });
+        }
+        out
+    }
+
     /// Construct a new closed-loop environment from `spec` (initialized with default seed `0`).
     pub fn new(spec: EnvSpec) -> Result<Self> {
-        let field_kernel = match spec.field_wrangle.as_deref().map(str::trim) {
-            Some(code) if !code.is_empty() => {
-                Some(crate::sim_graph::CompiledFieldKernel::compile(code)?)
+        let compile_opt = |code: Option<&str>| -> Result<Option<crate::sim_graph::CompiledFieldKernel>> {
+            match code.map(str::trim) {
+                Some(s) if !s.is_empty() => Ok(Some(crate::sim_graph::CompiledFieldKernel::compile(s)?)),
+                _ => Ok(None),
             }
-            _ => None,
         };
-        let (base_skeleton, mut rest_robot_geo) = if let Some(xml) = &spec.urdf_xml {
-            let robot =
-                read_urdf(xml).map_err(|e| EngineError::msg(format!("parsing env URDF: {e}")))?;
-            (robot.skeleton, robot.visual_geo)
-        } else if let Some(skel) = &spec.skeleton {
-            skel.validate()
-                .map_err(|e| EngineError::msg(format!("invalid env skeleton: {e}")))?;
-            (skel.clone(), GeoTable::new())
-        } else {
-            return Err(EngineError::msg(
-                "EnvSpec requires either `skeleton` or `urdf_xml`",
-            ));
-        };
+        let field_kernel = compile_opt(spec.field_wrangle.as_deref())?;
+        let mpm_field_kernels = spec
+            .mpms
+            .iter()
+            .map(|m| compile_opt(m.domain.field_wrangle.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
+        let fluid_field_kernels = spec
+            .fluids
+            .iter()
+            .map(|f| compile_opt(f.domain.field_wrangle.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
 
-        if let Some(graph) = &spec.mesh_graph {
-            rest_robot_geo = eval_geo_graph(graph)?.geo;
+        if spec.articulations.is_empty() {
+            return Err(EngineError::msg(
+                "EnvSpec requires at least one articulation (`articulations`, `skeleton`, or `urdf_xml`)",
+            ));
+        }
+        let primary_articulation_id = spec.articulations[0].id.clone();
+        let (base_skeleton, rest_robot_geo) =
+            from_world::load_articulation_template(&spec.articulations[0].domain)?;
+        let mut extra_base_skeletons = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        let mut extra_rest_robot_geos = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        let mut extra_articulations = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        let mut extra_prev_link_poses = Vec::with_capacity(spec.articulations.len().saturating_sub(1));
+        for art_named in spec.articulations.iter().skip(1) {
+            let (sk, geo) = from_world::load_articulation_template(&art_named.domain)?;
+            let n_l = sk.joints.len();
+            let st = ArticulationState::new(sk.clone(), ArticulationConfig::default());
+            extra_base_skeletons.push(sk);
+            extra_rest_robot_geos.push(geo);
+            extra_articulations.push(NamedDomain::new(&art_named.id, st));
+            extra_prev_link_poses.push(vec![Se3::IDENTITY; n_l]);
         }
 
         let mut prop_meshes = Vec::with_capacity(spec.props.len());
         let mut prop_ids = Vec::with_capacity(spec.props.len());
         let mut prop_colors = Vec::with_capacity(spec.props.len());
         for (i, p) in spec.props.iter().enumerate() {
-            let g = match p.shape {
-                PropShapeSpec::Box { half_extents } => seed_box(
-                    [
-                        2.0 * half_extents[0],
-                        2.0 * half_extents[1],
-                        2.0 * half_extents[2],
-                    ],
-                    [1, 1, 1],
-                ),
-                PropShapeSpec::Sphere { radius } => seed_sphere(radius, 2),
-            }
-            .map_err(|e| EngineError::msg(format!("building prop `{}` mesh: {e}", p.name)))?;
-            prop_meshes.push(g);
+            prop_meshes.push(prop_shape_mesh(p.shape)?);
             prop_ids.push(if p.entity_id != 0 {
                 p.entity_id
             } else {
@@ -741,7 +810,6 @@ impl SimEnv {
             base_skeleton.clone(),
             ArticulationConfig {
                 gravity: spec.gravity,
-                use_hydroelastic: spec.use_hydroelastic,
                 ..ArticulationConfig::default()
             },
         );
@@ -762,20 +830,29 @@ impl SimEnv {
             },
             stiffness_scale: 1.0,
             prev_link_poses: vec![Se3::IDENTITY; n_links],
+            extra_prev_link_poses,
             prev_prop_poses: vec![Se3::IDENTITY; spec.props.len()],
             prev_cam_poses: vec![Se3::IDENTITY; n_cams],
             sensor_rig: None,
             last_sensors: None,
             multiphysics: None,
+            fracture_shard_meshes: Vec::new(),
+            prev_fracture_break_counts: Vec::new(),
             last_momentum_residual: 0.0,
             field_kernel,
+            mpm_field_kernels,
+            fluid_field_kernels,
             bvh_cache: crate::sensors_foley::StepBvhCache::default(),
             deflation_cache: kerf_sim::accel::AmortizedDeflationCache::default(),
             spec,
+            primary_articulation_id,
             base_skeleton,
             rest_robot_geo,
+            extra_base_skeletons,
+            extra_rest_robot_geos,
             prop_meshes,
             articulation,
+            extra_articulations,
             props: Vec::new(),
             prop_ids,
             prop_colors,
@@ -823,41 +900,32 @@ impl SimEnv {
             ]);
         }
 
-        // Apply mass & friction randomization onto a fresh skeleton clone.
-        let mut skel = self.base_skeleton.clone();
-        for j in &mut skel.joints {
-            j.inertia.mass *= mass_scale;
-            for row in &mut j.inertia.inertia {
-                for v in row {
-                    *v *= mass_scale;
-                }
-            }
-            if let Some(col) = &mut j.collider {
-                col.friction *= friction_scale;
-            }
-            if let Some(lim) = &mut j.limits {
-                lim.friction *= friction_scale;
-            }
-        }
-
-        self.articulation = ArticulationState::new(
-            skel,
-            ArticulationConfig {
-                gravity: self.spec.gravity,
-                use_hydroelastic: self.spec.use_hydroelastic,
-                ..ArticulationConfig::default()
-            },
+        // Rebuild primary and all extra articulations with deterministic mass/friction randomization.
+        let g = self.spec.gravity;
+        let q_noise = dr.initial_q_noise;
+        self.articulation = from_world::build_articulation_state(
+            &self.base_skeleton,
+            &self.spec.articulations[0].domain,
+            g,
+            mass_scale,
+            friction_scale,
+            || rng.sym(q_noise),
         );
-        for &lc in &self.spec.loop_constraints {
-            self.articulation.add_loop_constraint(lc.to_sim());
+        self.extra_articulations.clear();
+        self.extra_prev_link_poses.clear();
+        for (ei, art_named) in self.spec.articulations.iter().skip(1).enumerate() {
+            let art = from_world::build_articulation_state(
+                &self.extra_base_skeletons[ei],
+                &art_named.domain,
+                g,
+                mass_scale,
+                friction_scale,
+                || rng.sym(q_noise),
+            );
+            self.extra_prev_link_poses.push(art.link_poses().to_vec());
+            self.extra_articulations
+                .push(NamedDomain::new(&art_named.id, art));
         }
-        self.articulation.base_pose = self.spec.base_pose;
-        for i in 0..self.articulation.q.len() {
-            let base_q = self.spec.initial_q.get(i).copied().unwrap_or(0.0);
-            self.articulation.q[i] = base_q + rng.sym(dr.initial_q_noise);
-        }
-        self.articulation.skeleton.clamp_q(&mut self.articulation.q);
-        self.articulation.refresh_kinematics();
 
         // Build randomized dynamic props (and fixed static obstacles when `p.mass <= 0.0`).
         self.props.clear();
@@ -877,18 +945,37 @@ impl SimEnv {
             } else {
                 (p.mass * mass_scale).max(1e-4)
             };
+            let vel = if is_static { [0.0; 3] } else { p.initial_linear_vel };
             let mut body = match p.shape {
                 PropShapeSpec::Box { half_extents } => {
-                    RigidBody::dynamic_box(pos, [0.0; 3], half_extents, m)
+                    RigidBody::dynamic_box(pos, vel, half_extents, m)
                 }
-                PropShapeSpec::Sphere { radius } => {
-                    RigidBody::dynamic_sphere(pos, [0.0; 3], radius, m)
+                PropShapeSpec::Sphere { radius } => RigidBody::dynamic_sphere(pos, vel, radius, m),
+                PropShapeSpec::Capsule { radius, length } => {
+                    RigidBody::dynamic_capsule(pos, vel, radius, length, m)
                 }
+                PropShapeSpec::Cup {
+                    outer_radius,
+                    inner_radius,
+                    height,
+                    bottom_thickness,
+                } => RigidBody::dynamic_cup(
+                    pos,
+                    vel,
+                    outer_radius,
+                    inner_radius,
+                    height,
+                    bottom_thickness,
+                    m,
+                ),
             };
+            body.pose.rot = p.initial_rot.normalized();
             if is_static {
                 body.inv_mass = 0.0;
                 body.inv_inertia = [0.0; 3];
                 body.twist = kerf_geom::lie::Twist::ZERO;
+            } else {
+                body.twist.omega = p.initial_angular_vel;
             }
             body.friction = p.friction * friction_scale;
             body.restitution = p.restitution;
@@ -917,22 +1004,23 @@ impl SimEnv {
         self.prev_cam_poses = self.resolved_camera_poses();
         self.last_momentum_residual = 0.0;
 
-        // Initialize unified two-way multiphysics substrates (MPM, Fluid, Cloth, Rods) when requested.
+        // Initialize unified two-way multiphysics substrates (MPM, Fluid, Cloth, Rods, Fracture, TetFem).
         let continua = Continua {
-            mpm: self.spec.mpm.as_ref(),
-            fluid: self.spec.fluid.as_ref(),
-            cloth: self.spec.cloth.as_ref(),
+            mpms: &self.spec.mpms,
+            fluids: &self.spec.fluids,
+            cloths: &self.spec.cloths,
             rods: &self.spec.rods,
+            fractures: &self.spec.fractures,
+            tet_fems: &self.spec.tet_fems,
         };
-        self.multiphysics = if continua.is_empty() {
-            None
+        if continua.is_empty() {
+            self.multiphysics = None;
+            self.fracture_shard_meshes.clear();
+            self.prev_fracture_break_counts.clear();
         } else {
             let mut world = CoupledMultiphysicsWorld {
                 gravity: self.spec.gravity,
-                static_colliders: vec![Collider::Plane {
-                    normal: [0.0, 1.0, 0.0],
-                    offset: self.spec.ground_y,
-                }],
+                static_colliders: self.build_static_colliders(),
                 ..CoupledMultiphysicsWorld::default()
             };
             let fps = if self.spec.fps.is_finite() && self.spec.fps > 0.0 {
@@ -941,9 +1029,11 @@ impl SimEnv {
                 24.0
             };
             let step_flicks = substep_flicks(fps, self.spec.substeps.max(1));
-            continua.put_into(&mut world, step_flicks, "env")?;
-            Some(world)
-        };
+            let built = continua.put_into(&mut world, step_flicks, "env")?;
+            self.fracture_shard_meshes = built.fracture_shard_meshes;
+            self.prev_fracture_break_counts = vec![0; world.fractures.len()];
+            self.multiphysics = Some(world);
+        }
 
         if !self.spec.sensors.is_empty() || self.spec.record_foley {
             let mut rig = crate::sensors_foley::MultimodalSensorRig::new(
@@ -973,6 +1063,11 @@ impl SimEnv {
     /// Advance the closed-loop environment by one frame tick under `action`.
     pub fn step(&mut self, action: &EnvAction) -> Result<EnvStepResult> {
         self.prev_link_poses = self.articulation.link_poses().to_vec();
+        self.extra_prev_link_poses = self
+            .extra_articulations
+            .iter()
+            .map(|a| a.domain.link_poses().to_vec())
+            .collect();
         self.prev_prop_poses = self.props.iter().map(|b| b.pose).collect();
         self.prev_cam_poses = self.resolved_camera_poses();
 
@@ -1012,34 +1107,52 @@ impl SimEnv {
         }
         action_l2 = action_l2.sqrt();
 
-        let ground = [Collider::Plane {
-            normal: [0.0, 1.0, 0.0],
-            offset: self.spec.ground_y,
-        }];
+        let static_cols = self.build_static_colliders();
         let g = self.spec.gravity;
         let field_kernel = self.field_kernel.clone();
         let field_params = self.spec.field_params;
+        let mut new_break_events: Vec<kerf_sim::fracture::BreakEvent> = Vec::new();
         if let Some(mut world) = self.multiphysics.take() {
             let art = std::mem::replace(
                 &mut self.articulation,
                 ArticulationState::new(self.base_skeleton.clone(), ArticulationConfig::default()),
             );
+            let extras = std::mem::take(&mut self.extra_articulations);
             let props = std::mem::take(&mut self.props);
             world.articulations.clear();
-            world.articulations.push(art);
+            world
+                .articulations
+                .push(NamedDomain::new(self.primary_articulation_id.clone(), art));
+            world.articulations.extend(extras);
             world.rigid_bodies = props;
+            world.rigid_body_ids = self.spec.props.iter().map(|p| p.name.clone()).collect();
+            world.static_colliders = static_cols;
             world.gravity = g;
 
             let mut step_err: Option<EngineError> = None;
             for sub in 0..substeps {
+                let t_sec = (self.time_sec + sub as f64 * dt) as f32;
                 if let Some(ref kernel) = field_kernel {
-                    let t_sec = (self.time_sec + sub as f64 * dt) as f32;
                     kernel.apply_to_rigids(&mut world.rigid_bodies, field_params, t_sec, dt);
-                    if let Some(ref mut mpm) = world.mpm {
-                        kernel.apply_to_mpm(mpm, field_params, t_sec, dt);
+                }
+                for (mi, mpm_named) in world.mpms.iter_mut().enumerate() {
+                    if let Some(k) = self
+                        .mpm_field_kernels
+                        .get(mi)
+                        .and_then(|o| o.as_ref())
+                        .or(field_kernel.as_ref())
+                    {
+                        k.apply_to_mpm(&mut mpm_named.domain, field_params, t_sec, dt);
                     }
-                    if let Some(ref mut fluid) = world.fluid {
-                        kernel.apply_to_fluid(fluid, field_params, t_sec, dt as f32);
+                }
+                for (fi, fluid_named) in world.fluids.iter_mut().enumerate() {
+                    if let Some(k) = self
+                        .fluid_field_kernels
+                        .get(fi)
+                        .and_then(|o| o.as_ref())
+                        .or(field_kernel.as_ref())
+                    {
+                        k.apply_to_fluid(&mut fluid_named.domain.grid, field_params, t_sec, dt as f32);
                     }
                 }
                 match world.step(dt) {
@@ -1053,22 +1166,33 @@ impl SimEnv {
                     }
                 }
             }
-            if step_err.is_none()
-                && self.spec.transport.enable_multi_scatter_volume
-                && let Some(ref mut fluid) = world.fluid
-            {
-                let _ = crate::volume::apply_fluid_rhd_step(
-                    fluid,
-                    self.light_dir,
-                    self.spec.light_color,
-                    self.light_intensity,
-                    self.spec.ambient,
-                    dt_frame,
-                );
+            if step_err.is_none() && self.spec.transport.enable_multi_scatter_volume {
+                for fluid_named in &mut world.fluids {
+                    let _ = crate::volume::apply_fluid_rhd_step(
+                        &mut fluid_named.domain.grid,
+                        self.light_dir,
+                        self.spec.light_color,
+                        self.light_intensity,
+                        self.spec.ambient,
+                        dt_frame,
+                    );
+                }
             }
-            if let Some(art_back) = world.articulations.pop() {
-                self.articulation = art_back;
+            for (fi, fw_named) in world.fractures.iter().enumerate() {
+                let prev = self.prev_fracture_break_counts.get(fi).copied().unwrap_or(0);
+                let total = fw_named.domain.break_events.len();
+                if total > prev {
+                    new_break_events.extend_from_slice(&fw_named.domain.break_events[prev..total]);
+                    if let Some(slot) = self.prev_fracture_break_counts.get_mut(fi) {
+                        *slot = total;
+                    }
+                }
             }
+            let mut arts = std::mem::take(&mut world.articulations).into_iter();
+            if let Some(primary) = arts.next() {
+                self.articulation = primary.domain;
+            }
+            self.extra_articulations = arts.collect();
             self.props = std::mem::take(&mut world.rigid_bodies);
             self.multiphysics = Some(world);
             if let Some(err) = step_err {
@@ -1076,16 +1200,15 @@ impl SimEnv {
             }
         } else {
             for sub in 0..substeps {
-                // Advance articulation (two-way contact impulse exchange with `self.props`).
-                self.articulation.step(dt, &ground, &mut self.props);
-
+                self.articulation.step(dt, &static_cols, &mut self.props);
+                for extra in &mut self.extra_articulations {
+                    extra.domain.step(dt, &static_cols, &mut self.props);
+                }
                 if let Some(ref kernel) = field_kernel {
                     let t_sec = (self.time_sec + sub as f64 * dt) as f32;
                     kernel.apply_to_rigids(&mut self.props, field_params, t_sec, dt);
                 }
-
-                // Full XPBD rigid-body contact + Coulomb friction + rotational dynamics for props.
-                let _ = kerf_sim::step_rigid_bodies_xpbd(&mut self.props, &ground, g, dt, 2);
+                let _ = kerf_sim::step_rigid_bodies_xpbd(&mut self.props, &static_cols, g, dt, 2);
             }
         }
 
@@ -1132,11 +1255,9 @@ impl SimEnv {
         };
         let done = self.step_index >= self.spec.max_steps.max(1);
         if let Some(mut rig) = self.sensor_rig.take() {
-            let reading = rig.sample(
-                self,
-                dt_frame,
-                parse_foley_material(&self.spec.foley_material),
-            );
+            let mat = parse_foley_material(&self.spec.foley_material);
+            rig.record_fracture_breaks(&new_break_events, mat);
+            let reading = rig.sample(self, dt_frame, mat);
             self.last_sensors = if self.spec.sensors.is_empty() {
                 None
             } else {
@@ -1209,77 +1330,28 @@ impl SimEnv {
         };
         let dt_frame = 1.0 / fps;
 
-        // 1. Articulated robot mesh deformed by current & previous joint poses.
-        if self.rest_robot_geo.point_count() > 0 {
-            let cur_robot = self
-                .articulation
-                .skeleton
-                .skin_geo_dqs(&self.rest_robot_geo, &self.articulation.q)
-                .map_err(|e| EngineError::msg(format!("skinning env robot geo: {e}")))?;
-            let rest_world = self.articulation.skeleton.rest_world_poses();
-            let cur_world = self.articulation.link_poses();
-            let prev_world = &self.prev_link_poses;
-            let joint_attr = match self.rest_robot_geo.point_attrs.get("joint_index") {
-                Some(AttrColumn::Int(v)) => Some(v),
-                _ => None,
-            };
-            let color_attr = match self.rest_robot_geo.point_attrs.get("Cd") {
-                Some(AttrColumn::Vec3(v)) => Some(v),
-                _ => None,
-            };
-
-            let base_pt = soup.positions.len() as u32;
-            for (pt, &pos) in cur_robot.positions.iter().enumerate() {
-                let p_cur = self.articulation.base_pose.apply_point(pos);
-                soup.positions.push(p_cur);
-                let ji = joint_attr
-                    .and_then(|c| c.get(pt).copied())
-                    .unwrap_or(0)
-                    .max(0) as usize;
-                let p_prev =
-                    if ji < cur_world.len() && ji < prev_world.len() && ji < rest_world.len() {
-                        let p_local = cur_world[ji].inverse().apply_point(p_cur);
-                        prev_world[ji].apply_point(p_local)
-                    } else {
-                        p_cur
-                    };
-                soup.prev_positions.push(p_prev);
-                soup.rest_positions.push(
-                    self.rest_robot_geo
-                        .positions
-                        .get(pt)
-                        .copied()
-                        .unwrap_or(p_cur),
-                );
-            }
-
-            for tri in cur_robot.triangulate_point_indices() {
-                let a = tri[0] as usize;
-                let b = tri[1] as usize;
-                let c = tri[2] as usize;
-                let p0 = soup.positions[base_pt as usize + a];
-                let p1 = soup.positions[base_pt as usize + b];
-                let p2 = soup.positions[base_pt as usize + c];
-                let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                let ji = joint_attr
-                    .and_then(|col| col.get(a).copied())
-                    .unwrap_or(0)
-                    .max(0) as u32;
-                let rgb = color_attr
-                    .and_then(|col| col.get(a).copied())
-                    .map(|v| [v[0] as f32, v[1] as f32, v[2] as f32])
-                    .unwrap_or([0.52, 0.58, 0.66]);
-                soup.triangles
-                    .push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
-                soup.tri_normals.push(n);
-                soup.tri_colors.push(rgb);
-                soup.tri_entity_ids.push(2 + ji);
-                soup.tri_materials
-                    .push(kerf_geom::acoustics::AcousticMaterial::METAL);
-                let mut sm = crate::transport::SurfaceMaterial::from_albedo(rgb);
-                sm.roughness = 0.32;
-                sm.metallic = 0.65;
-                soup.tri_surface_materials.push(sm);
+        // 1. Primary and extra articulated robot meshes deformed by current & previous joint poses.
+        from_world::append_articulation_mesh_soup(
+            &mut soup,
+            &self.articulation,
+            &self.rest_robot_geo,
+            &self.prev_link_poses,
+            2,
+        )?;
+        for (ei, art_named) in self.extra_articulations.iter().enumerate() {
+            if let Some(rest_geo) = self.extra_rest_robot_geos.get(ei) {
+                let prev = self
+                    .extra_prev_link_poses
+                    .get(ei)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                from_world::append_articulation_mesh_soup(
+                    &mut soup,
+                    &art_named.domain,
+                    rest_geo,
+                    prev,
+                    200 + (ei as u32) * 64,
+                )?;
             }
         }
 
@@ -1327,190 +1399,14 @@ impl SimEnv {
             }
         }
 
-        // 3. Coupled continuum & slender substrates (Cloth, Cosserat rods, MPM particles).
+        // 3. Coupled continuum, volumetric FEM, fracture shard & slender substrates.
         if let Some(ref mp) = self.multiphysics {
-            // 3a. Coupled DEC cloth mesh (`entity_id = 7000`).
-            if let Some((ref spec, ref state)) = mp.cloth {
-                let base_pt = soup.positions.len() as u32;
-                let rest = spec.rest_positions();
-                for (vi, (&p, &v)) in state
-                    .positions
-                    .iter()
-                    .zip(state.velocities.iter())
-                    .enumerate()
-                {
-                    soup.positions.push(p);
-                    soup.prev_positions.push(sub3(p, mul3(v, dt_frame)));
-                    soup.rest_positions.push(rest.get(vi).copied().unwrap_or(p));
-                }
-                let mut cloth_mat =
-                    crate::transport::SurfaceMaterial::from_albedo([0.82, 0.76, 0.68]);
-                cloth_mat.roughness = 0.85;
-                for &tri in spec.triangles() {
-                    let p0 = soup.positions[base_pt as usize + tri[0] as usize];
-                    let p1 = soup.positions[base_pt as usize + tri[1] as usize];
-                    let p2 = soup.positions[base_pt as usize + tri[2] as usize];
-                    let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                    soup.triangles
-                        .push([base_pt + tri[0], base_pt + tri[1], base_pt + tri[2]]);
-                    soup.tri_normals.push(n);
-                    soup.tri_colors.push([0.82, 0.76, 0.68]);
-                    soup.tri_entity_ids.push(7000);
-                    soup.tri_materials
-                        .push(kerf_geom::acoustics::AcousticMaterial::FABRIC);
-                    soup.tri_surface_materials.push(cloth_mat);
-                }
-            }
-
-            // 3b. Cosserat rods (`entity_id = 7500 + ri`) tessellated into closed 4-sided tubes.
-            for (ri, rod) in mp.rods.iter().enumerate() {
-                let rad = rod.config.radius.max(0.008);
-                let eid = 7500 + ri as u32;
-                let color = [0.88f32, 0.62, 0.24];
-                let mut rod_mat = crate::transport::SurfaceMaterial::from_albedo(color);
-                rod_mat.roughness = 0.55;
-                for seg in 0..rod.positions.len().saturating_sub(1) {
-                    let a = rod.positions[seg];
-                    let b = rod.positions[seg + 1];
-                    let va = rod.velocities.get(seg).copied().unwrap_or([0.0; 3]);
-                    let vb = rod.velocities.get(seg + 1).copied().unwrap_or([0.0; 3]);
-                    let a_prev = sub3(a, mul3(va, dt_frame));
-                    let b_prev = sub3(b, mul3(vb, dt_frame));
-                    let tangent = normalize_or(sub3(b, a), [0.0, 1.0, 0.0]);
-                    let ref_up = if tangent[1].abs() < 0.9 {
-                        [0.0, 1.0, 0.0]
-                    } else {
-                        [1.0, 0.0, 0.0]
-                    };
-                    let u_ax = normalize_or(cross3(tangent, ref_up), [1.0, 0.0, 0.0]);
-                    let v_ax = cross3(tangent, u_ax);
-                    let ring_offs = [
-                        mul3(u_ax, rad),
-                        mul3(v_ax, rad),
-                        mul3(u_ax, -rad),
-                        mul3(v_ax, -rad),
-                    ];
-                    let base = soup.positions.len() as u32;
-                    let s0 = seg as f64 * rad * 2.0;
-                    let s1 = (seg + 1) as f64 * rad * 2.0;
-                    for (k, &off) in ring_offs.iter().enumerate() {
-                        let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
-                        soup.positions.push(add3(a, off));
-                        soup.prev_positions.push(add3(a_prev, off));
-                        soup.rest_positions
-                            .push([rad * ang.cos(), s0, rad * ang.sin()]);
-                    }
-                    for (k, &off) in ring_offs.iter().enumerate() {
-                        let ang = (k as f64) * std::f64::consts::FRAC_PI_2;
-                        soup.positions.push(add3(b, off));
-                        soup.prev_positions.push(add3(b_prev, off));
-                        soup.rest_positions
-                            .push([rad * ang.cos(), s1, rad * ang.sin()]);
-                    }
-                    for k in 0..4u32 {
-                        let kn = (k + 1) & 3;
-                        let q = [
-                            [base + k, base + kn, base + 4 + kn],
-                            [base + k, base + 4 + kn, base + 4 + k],
-                        ];
-                        for tri in q {
-                            let p0 = soup.positions[tri[0] as usize];
-                            let p1 = soup.positions[tri[1] as usize];
-                            let p2 = soup.positions[tri[2] as usize];
-                            let n =
-                                normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                            soup.triangles.push(tri);
-                            soup.tri_normals.push(n);
-                            soup.tri_colors.push(color);
-                            soup.tri_entity_ids.push(eid);
-                            soup.tri_materials
-                                .push(kerf_geom::acoustics::AcousticMaterial::FABRIC);
-                            soup.tri_surface_materials.push(rod_mat);
-                        }
-                    }
-                }
-            }
-
-            // 3c. MPM continuum particles (`entity_id = 8000`) tessellated as octahedral surface proxies.
-            if let Some(ref mpm) = mp.mpm {
-                let particles = mpm.particles();
-                if !particles.is_empty() {
-                    let stride = (particles.len() / 2048).max(1);
-                    let r = (mpm.config().voxel_size * 0.45).max(0.015);
-                    let color = match mpm.config().material {
-                        MpmMaterial::Liquid { .. } => [0.22f32, 0.54, 0.86],
-                        MpmMaterial::Snow { .. } => [0.92f32, 0.94, 0.97],
-                        MpmMaterial::NeoHookean { .. } => [0.82f32, 0.34, 0.48],
-                        MpmMaterial::Sand { .. } => [0.84f32, 0.72, 0.46],
-                        MpmMaterial::Metal { .. } => [0.74f32, 0.76, 0.80],
-                    };
-                    let mat = match mpm.config().material {
-                        MpmMaterial::Liquid { .. } => kerf_geom::acoustics::AcousticMaterial::GLASS,
-                        _ => kerf_geom::acoustics::AcousticMaterial::WOOD,
-                    };
-                    let mut mpm_surf = crate::transport::SurfaceMaterial::from_albedo(color);
-                    match mpm.config().material {
-                        MpmMaterial::Liquid { .. } => {
-                            mpm_surf.roughness = 0.08;
-                            mpm_surf.transmission = 0.75;
-                            mpm_surf.ior = 1.333;
-                        }
-                        MpmMaterial::Metal { .. } => {
-                            mpm_surf.roughness = 0.22;
-                            mpm_surf.metallic = 0.9;
-                        }
-                        MpmMaterial::Snow { .. } => {
-                            mpm_surf.roughness = 0.85;
-                            mpm_surf.sss_mfp = [0.025, 0.028, 0.032];
-                        }
-                        _ => {
-                            mpm_surf.roughness = 0.55;
-                        }
-                    }
-                    const OCT_VERTS: [[f64; 3]; 6] = [
-                        [1.0, 0.0, 0.0],
-                        [-1.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0],
-                        [0.0, -1.0, 0.0],
-                        [0.0, 0.0, 1.0],
-                        [0.0, 0.0, -1.0],
-                    ];
-                    const OCT_FACES: [[u32; 3]; 8] = [
-                        [2, 4, 0],
-                        [2, 1, 4],
-                        [2, 5, 1],
-                        [2, 0, 5],
-                        [3, 0, 4],
-                        [3, 4, 1],
-                        [3, 1, 5],
-                        [3, 5, 0],
-                    ];
-                    for p in particles.iter().step_by(stride) {
-                        let p_prev = sub3(p.pos, mul3(p.vel, dt_frame));
-                        let base = soup.positions.len() as u32;
-                        for v in OCT_VERTS {
-                            let off = mul3(v, r);
-                            soup.positions.push(add3(p.pos, off));
-                            soup.prev_positions.push(add3(p_prev, off));
-                            soup.rest_positions.push(off);
-                        }
-                        for [a, b, c] in OCT_FACES {
-                            let tri = [base + a, base + b, base + c];
-                            let p0 = soup.positions[tri[0] as usize];
-                            let p1 = soup.positions[tri[1] as usize];
-                            let p2 = soup.positions[tri[2] as usize];
-                            let n =
-                                normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 1.0, 0.0]);
-                            soup.triangles.push(tri);
-                            soup.tri_normals.push(n);
-                            soup.tri_colors.push(color);
-                            soup.tri_entity_ids.push(8000);
-                            soup.tri_materials.push(mat);
-                            soup.tri_surface_materials.push(mpm_surf);
-                        }
-                    }
-                }
-            }
+            from_world::append_multiphysics_soup(
+                &mut soup,
+                mp,
+                &self.fracture_shard_meshes,
+                dt_frame,
+            );
         }
 
         Ok(soup)
@@ -1739,7 +1635,9 @@ impl SimEnv {
             .map(|(i, cam)| {
                 let jitter = self.camera_offsets.get(i).copied().unwrap_or([0.0; 3]);
                 if let Some(link_idx) = cam.mount_link
-                    && let Some(link_pose) = self.articulation.link_poses().get(link_idx)
+                    && let Some(link_pose) = self
+                        .articulation_at(cam.mount_articulation)
+                        .and_then(|art| art.link_poses().get(link_idx))
                 {
                     let mounted = link_pose.compose(&cam.mount_offset);
                     Se3::new(mounted.rot, add3(mounted.trans, jitter))
@@ -1827,11 +1725,21 @@ impl SimEnv {
             });
         }
 
-        let fluid_volumes = self.multiphysics.as_ref().and_then(|mp| {
-            let fluid = mp.fluid.as_ref()?;
-            let (rho, temp) = fluid.extract_sparse_volumes(1e-3);
-            (rho.active_block_count() > 0 || temp.active_block_count() > 0).then_some((rho, temp))
-        });
+        let fluid_volumes: Vec<(usize, kerf_geom::vdb::SparseVolume, kerf_geom::vdb::SparseVolume)> =
+            self.multiphysics
+                .as_ref()
+                .map(|mp| {
+                    mp.fluids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(fi, f)| {
+                            let (rho, temp) = f.domain.grid.extract_sparse_volumes(1e-3);
+                            (rho.active_block_count() > 0 || temp.active_block_count() > 0)
+                                .then_some((fi, rho, temp))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
         let mut frames = Vec::with_capacity(self.spec.cameras.len());
         for (ci, cam) in self.spec.cameras.iter().enumerate() {
@@ -1973,14 +1881,17 @@ impl SimEnv {
 
             let mut volume_radiance: Option<Vec<f32>> = None;
 
-            // Z-composite unified sparse volumetric fluid/smoke/fire radiance over the camera AOV
-            // frame using the same GPU/CPU DDA + Volumetric RC-DSA raymarcher (`render_sparse_volume_exr`).
-            if let Some((ref rho, ref temp)) = fluid_volumes {
+            // Z-composite ALL active sparse volumetric fluid/smoke/fire domains over the camera AOV.
+            for (fi, rho, temp) in &fluid_volumes {
                 let vol_exr = crate::volume::render_camera_fluid_volume(
                     &crate::volume::EnvFluidVolumeInput {
                         rho,
                         temp,
-                        fluid: self.multiphysics.as_ref().and_then(|mp| mp.fluid.as_ref()),
+                        fluid: self
+                            .multiphysics
+                            .as_ref()
+                            .and_then(|mp| mp.fluids.get(*fi))
+                            .map(|f| &f.domain.grid),
                         width: w,
                         height: h,
                         pose,
@@ -1998,7 +1909,9 @@ impl SimEnv {
                     vol_exr.channels.get("A"),
                     vol_exr.channels.get("depth.Z"),
                 ) {
-                    let mut vol_buf = tcfg.emit_decomposed_aovs.then(|| vec![0.0f32; n_px * 3]);
+                    if tcfg.emit_decomposed_aovs && volume_radiance.is_none() {
+                        volume_radiance = Some(vec![0.0f32; n_px * 3]);
+                    }
                     for idx in 0..n_px {
                         let alpha = va[idx].clamp(0.0, 1.0);
                         let has_rad = vr[idx] > 1e-4 || vg[idx] > 1e-4 || vb[idx] > 1e-4;
@@ -2009,12 +1922,10 @@ impl SimEnv {
                             rgb[3 * idx] = vr[idx] + rgb[3 * idx] * inv_a;
                             rgb[3 * idx + 1] = vg[idx] + rgb[3 * idx + 1] * inv_a;
                             rgb[3 * idx + 2] = vb[idx] + rgb[3 * idx + 2] * inv_a;
-                            if let Some(ref mut vb_out) = vol_buf {
-                                vb_out[3 * idx] = vr[idx];
-                                vb_out[3 * idx + 1] = vg[idx];
-                                vb_out[3 * idx + 2] = vb[idx];
-                                // Attenuate behind-volume surface passes by (1 - alpha) so
-                                // direct + indirect_diffuse + indirect_specular + sss + volume == rgb.
+                            if let Some(ref mut vb_out) = volume_radiance {
+                                vb_out[3 * idx] = vr[idx] + vb_out[3 * idx] * inv_a;
+                                vb_out[3 * idx + 1] = vg[idx] + vb_out[3 * idx + 1] * inv_a;
+                                vb_out[3 * idx + 2] = vb[idx] + vb_out[3 * idx + 2] * inv_a;
                                 for buf in [
                                     direct_rgb.as_deref_mut(),
                                     indirect_diffuse.as_deref_mut(),
@@ -2031,7 +1942,7 @@ impl SimEnv {
                             }
                             if alpha > 0.5 && visible {
                                 depth[idx] = vz_i;
-                                entity_id[idx] = 9000; // fluid volume entity class
+                                entity_id[idx] = 9000 + *fi as u32;
                                 let py = (idx / (w as usize)) as f64;
                                 let px = (idx % (w as usize)) as f64;
                                 let u = (px + 0.5 - cx) / fx;
@@ -2060,7 +1971,6 @@ impl SimEnv {
                             }
                         }
                     }
-                    volume_radiance = vol_buf;
                 }
             }
 
@@ -2103,9 +2013,19 @@ impl SimEnv {
     }
 
     fn world_to_canonical_for_entity(&self, entity_id: u32, p_world: [f64; 3]) -> [f64; 3] {
-        if (2..1000).contains(&entity_id) {
+        if (2..200).contains(&entity_id) {
             let ji = (entity_id - 2) as usize;
             if let Some(pose) = self.articulation.link_poses().get(ji) {
+                return pose.inverse().apply_point(p_world);
+            }
+        } else if (200..1000).contains(&entity_id) {
+            let ei = ((entity_id - 200) / 64) as usize;
+            let ji = ((entity_id - 200) % 64) as usize;
+            if let Some(pose) = self
+                .extra_articulations
+                .get(ei)
+                .and_then(|a| a.domain.link_poses().get(ji))
+            {
                 return pose.inverse().apply_point(p_world);
             }
         }
@@ -2150,21 +2070,35 @@ impl SimEnv {
             None => Vec::new(),
         };
         let multiphysics = self.multiphysics.as_ref().map(|world| {
-            let (mpm_particle_count, mpm_center_of_mass) = match &world.mpm {
-                Some(mpm) if !mpm.particles().is_empty() => {
-                    let st = mpm.stats(0);
-                    (st.particle_count, Some(st.center_of_mass))
+            let mut mpm_particle_count = 0usize;
+            let mut com_sum = [0.0f64; 3];
+            for mpm_named in &world.mpms {
+                let n = mpm_named.domain.particles().len();
+                if n > 0 {
+                    let st = mpm_named.domain.stats(0);
+                    mpm_particle_count += st.particle_count;
+                    for k in 0..3 {
+                        com_sum[k] += st.center_of_mass[k] * st.particle_count as f64;
+                    }
                 }
-                _ => (0, None),
-            };
+            }
+            let mpm_center_of_mass = (mpm_particle_count > 0)
+                .then(|| com_sum.map(|v| v / mpm_particle_count as f64));
             let fluid_active_blocks = world
-                .fluid
-                .as_ref()
-                .map_or(0, |f| f.extract_sparse_volumes(1e-3).0.active_block_count());
+                .fluids
+                .iter()
+                .map(|f| {
+                    f.domain
+                        .grid
+                        .extract_sparse_volumes(1e-3)
+                        .0
+                        .active_block_count()
+                })
+                .sum();
             let rod_tip_positions = world
                 .rods
                 .iter()
-                .filter_map(|r| r.positions.last().copied())
+                .filter_map(|r| r.domain.positions.last().copied())
                 .collect();
             MultiphysicsSummary {
                 mpm_particle_count,
@@ -2202,6 +2136,32 @@ pub struct SceneMeshSoup {
     pub tri_surface_materials: Vec<crate::transport::SurfaceMaterial>,
     pub tri_entity_ids: Vec<u32>,
     pub tri_materials: Vec<kerf_geom::acoustics::AcousticMaterial>,
+}
+
+impl SceneMeshSoup {
+    pub(crate) fn push_tri_pbr(
+        &mut self,
+        tri: [u32; 3],
+        normal: [f64; 3],
+        entity_id: u32,
+        acoustic: kerf_geom::acoustics::AcousticMaterial,
+        (albedo, pbr, sss_mfp): ([f32; 3], [f32; 4], [f32; 3]),
+    ) {
+        self.triangles.push(tri);
+        self.tri_normals.push(normal);
+        self.tri_colors.push(albedo);
+        self.tri_entity_ids.push(entity_id);
+        self.tri_materials.push(acoustic);
+        self.tri_surface_materials
+            .push(crate::transport::SurfaceMaterial {
+                albedo,
+                roughness: pbr[0],
+                metallic: pbr[1],
+                transmission: pbr[2],
+                ior: pbr[3],
+                sss_mfp,
+            });
+    }
 }
 
 /// Shared posed [`UnifiedLBVH`] geometry + acoustic material metadata built once per scene frame
@@ -2520,11 +2480,14 @@ mod tests {
     fn sample_env_spec() -> EnvSpec {
         EnvSpec {
             name: "policy_arm".into(),
-            skeleton: None,
-            urdf_xml: Some(TEST_ARM_URDF.into()),
-            mesh_graph: None,
-            base_pose: Se3::IDENTITY,
-            initial_q: vec![0.0],
+            articulations: vec![NamedDomain::new(
+                "policy_arm",
+                EnvArticulationSpec {
+                    urdf_xml: Some(TEST_ARM_URDF.into()),
+                    initial_q: vec![0.0],
+                    ..Default::default()
+                },
+            )],
             props: vec![EnvPropSpec {
                 name: "cube".into(),
                 entity_id: 1001,
@@ -2533,6 +2496,9 @@ mod tests {
                 },
                 mass: 0.5,
                 initial_pos: [0.5, 0.3, 0.0],
+                initial_rot: Quat::IDENTITY,
+                initial_linear_vel: [0.0; 3],
+                initial_angular_vel: [0.0; 3],
                 color: [0.85, 0.2, 0.2],
                 friction: 0.5,
                 restitution: 0.2,
@@ -2543,6 +2509,7 @@ mod tests {
                 ior: 1.5,
                 sss_mfp: [0.0; 3],
             }],
+            static_planes: Vec::new(),
             ground_y: 0.0,
             gravity: [0.0, -9.81, 0.0],
             fps: 24.0,
@@ -2560,6 +2527,7 @@ mod tests {
                 fov_y_deg: 50.0,
                 eye: [0.4, 0.65, 1.5],
                 target: [0.3, 0.3, 0.0],
+                mount_articulation: 0,
                 mount_link: None,
                 mount_offset: Se3::IDENTITY,
             }],
@@ -2576,6 +2544,7 @@ mod tests {
             sensors: crate::sensors_foley::SensorSuiteSpec {
                 imus: vec![kerf_sim::sensors::ImuSpec {
                     name: "arm_imu".into(),
+                    articulation_index: 0,
                     link_index: 1,
                     local_pose: Se3::IDENTITY,
                     accel_noise_std: 0.01,
@@ -2587,15 +2556,15 @@ mod tests {
             },
             record_foley: true,
             foley_material: "metal".into(),
-            mpm: None,
-            fluid: None,
-            cloth: None,
+            mpms: Vec::new(),
+            fluids: Vec::new(),
+            cloths: Vec::new(),
             rods: Vec::new(),
+            fractures: Vec::new(),
+            tet_fems: Vec::new(),
             field_wrangle: None,
             field_params: [0.0; 8],
             acoustic_emitters: Vec::new(),
-            use_hydroelastic: false,
-            loop_constraints: Vec::new(),
             transport: crate::transport::TransportConfig::default(),
         }
     }
@@ -2603,8 +2572,8 @@ mod tests {
     #[test]
     fn sim_env_hydroelastic_and_closed_loop_kkt_integration() {
         let mut spec = sample_env_spec();
-        spec.use_hydroelastic = true;
-        spec.loop_constraints = vec![LoopConstraintSpec::Ball {
+        spec.articulations[0].domain.use_hydroelastic = true;
+        spec.articulations[0].domain.loop_constraints = vec![LoopConstraintSpec::Ball {
             link_a: 1,
             local_a: [0.0, 0.0, 0.0],
             link_b: None,
@@ -2707,7 +2676,6 @@ mod tests {
         assert!(report.info_path.is_file());
         assert!(report.episodes_meta_path.is_file());
 
-        // Verify episode 0 trajectory JSONL (including sensors), foley WAV, EXR, and `.kpb2`!
         let ep0 = &report.summaries[0];
         let ep1 = &report.summaries[1];
         assert_ne!(
@@ -2772,36 +2740,55 @@ mod tests {
     fn multiphysics_sim_env_couples_robot_mpm_rod_foley_and_vec_arena() {
         let mut spec = sample_env_spec();
         spec.substeps = 2;
-        spec.mpm = Some(CoupledMpmSpec {
-            graph: serde_json::from_value(serde_json::json!({
-                "nodes": [
-                    { "id": "b", "op": "seed_box", "size": [0.16, 0.16, 0.16], "divs": [1, 1, 1] },
-                    { "id": "t", "op": "transform", "input": "b", "translate": [0.0, 0.25, 0.0] }
-                ],
-                "output": "t"
-            }))
-            .unwrap(),
-            material: crate::sim_graph::MpmMaterialSpec::Liquid {
-                bulk_modulus: 400.0,
-                gamma: 7.0,
-                viscosity: 0.05,
+        spec.mpms.push(NamedDomain::new(
+            "water",
+            CoupledMpmSpec {
+                graph: serde_json::from_value(serde_json::json!({
+                    "nodes": [
+                        { "id": "b", "op": "seed_box", "size": [0.16, 0.16, 0.16], "divs": [1, 1, 1] },
+                        { "id": "t", "op": "transform", "input": "b", "translate": [0.0, 0.25, 0.0] }
+                    ],
+                    "output": "t"
+                }))
+                .unwrap(),
+                material: crate::sim_graph::MpmMaterialSpec::Liquid {
+                    bulk_modulus: 400.0,
+                    gamma: 7.0,
+                    viscosity: 0.05,
+                },
+                dims: [10, 10, 10],
+                voxel_size: 0.08,
+                origin: [-0.4, 0.0, -0.4],
+                particle_spacing: 0.06,
+                density: 1000.0,
+                initial_velocity: [0.0; 3],
+                integrator: crate::sim_graph::MpmIntegratorSpec::ExplicitApic,
+                flip_ratio: 0.0,
+                boundary_friction: None,
+                cfl: None,
+                field_wrangle: None,
             },
-            dims: [10, 10, 10],
-            voxel_size: 0.08,
-            origin: [-0.4, 0.0, -0.4],
-            particle_spacing: 0.06,
-            density: 1000.0,
-            initial_velocity: [0.0; 3],
-            integrator: crate::sim_graph::MpmIntegratorSpec::ExplicitApic,
-            flip_ratio: 0.0,
-        });
-        spec.rods = vec![CoupledRodSpec {
-            start: [0.0, 0.6, 0.2],
-            end: [0.4, 0.6, 0.2],
-            segments: 6,
-            radius: 0.015,
-            pinned_nodes: vec![0],
-        }];
+        ));
+        spec.rods.push(NamedDomain::new(
+            "rod_0",
+            CoupledRodSpec {
+                points: Vec::new(),
+                start: [0.0, 0.6, 0.2],
+                end: [0.4, 0.6, 0.2],
+                segments: 6,
+                radius: 0.015,
+                density: 0.4,
+                stretch_compliance: 1e-6,
+                bend_compliance: 2e-3,
+                twist_compliance: 4e-3,
+                linear_damping: 0.05,
+                angular_damping: 0.05,
+                friction: 0.4,
+                enable_self_collision: false,
+                pinned_nodes: vec![0],
+                pinned_orientations: Vec::new(),
+            },
+        ));
 
         let mut env = SimEnv::new(spec).unwrap();
         let obs0 = env.reset(42, None).unwrap();
@@ -2825,12 +2812,10 @@ mod tests {
         );
         assert!(mp1.mpm_center_of_mass.unwrap()[1].is_finite());
 
-        // Foley JSON stream must deserialize directly into `Vec<FoleyEvent>` (for `audio.foley`).
         let foley_json = env.export_foley_events_json().unwrap();
         let _events: Vec<kerf_audio::foley::FoleyEvent> =
             serde_json::from_str(&foley_json).expect("valid audio.foley JSON");
 
-        // 4D camera-Se3-coupled spatial audio oracle must emit finite non-silent stereo audio.
         let acoustic = env.render_spatial_audio(0, 48_000, 1024, None).unwrap();
         assert_eq!(acoustic.channels, 2);
         assert_eq!(acoustic.interleaved_f32.len(), 2048);
@@ -2845,7 +2830,6 @@ mod tests {
             "expected audible 4D spatial acoustics from SimEnv, got peak={peak_audio}"
         );
 
-        // Programmable `field_wrangle` must accelerate dynamic props in SimEnv.
         let mut field_spec = sample_env_spec();
         field_spec.field_wrangle = Some("vec4(0.0, 0.0, p0, 0.0)".into());
         field_spec.field_params[0] = 20.0;
@@ -2864,7 +2848,6 @@ mod tests {
             wind_env.props[0].pose.trans[2]
         );
 
-        // Batched parallel VecSimEnv arena must execute distinct actions deterministically.
         let mut vec_env = VecSimEnv::new(sample_env_spec(), 3).unwrap();
         let _ = vec_env.reset_all(&[10, 20, 30], None).unwrap();
         let stepped = vec_env
@@ -2880,8 +2863,6 @@ mod tests {
 
     #[test]
     fn sim_env_bvh_wall_occlusion_and_vec_spatial_audio() {
-        // Place camera at (1.2, 1.0, +2) looking toward -Z and off-camera alarm at (1.2, 1.0, -2)
-        // (clear of the robot base at the origin so the ground-plane bounce is unobstructed).
         let mut clear_spec = sample_env_spec();
         clear_spec.props.clear();
         clear_spec.cameras[0].eye = [1.2, 1.0, 2.0];
@@ -2895,7 +2876,6 @@ mod tests {
             freq_hz: Some(720.0),
         }];
 
-        // Add a tall concrete partition wall at z = 0 between camera (+2) and alarm (-2).
         let mut walled_spec = clear_spec.clone();
         walled_spec.props.push(EnvPropSpec {
             name: "concrete_wall".into(),
@@ -2905,6 +2885,9 @@ mod tests {
             },
             mass: 0.0,
             initial_pos: [0.0, 2.0, 0.0],
+            initial_rot: Quat::IDENTITY,
+            initial_linear_vel: [0.0; 3],
+            initial_angular_vel: [0.0; 3],
             color: [0.6, 0.6, 0.6],
             friction: 0.5,
             restitution: 0.1,
@@ -2964,13 +2947,11 @@ mod tests {
             rms(&f_clear.interleaved_f32),
             rms(&f_walled.interleaved_f32)
         );
-        // Even behind the concrete wall, the robot still hears the attenuated/muffled alarm!
         assert!(
             rms(&f_walled.interleaved_f32) > 1e-4,
             "robot must still detect muffled acoustic signal behind wall"
         );
 
-        // Batched VecSimEnv parallel spatial audio rendering.
         let vec_env = VecSimEnv::new(walled_spec, 2).unwrap();
         let frames = vec_env.render_spatial_audio_all(0, 48_000, 512).unwrap();
         assert_eq!(frames.len(), 2);
@@ -2984,36 +2965,55 @@ mod tests {
         spec.cameras[0].height = 30;
         spec.cameras[0].eye = [0.0, 0.7, 1.5];
         spec.cameras[0].target = [0.0, 0.5, 0.0];
-        spec.mpm = Some(CoupledMpmSpec {
-            graph: serde_json::from_value(serde_json::json!({
-                "nodes": [
-                    { "id": "b", "op": "seed_box", "size": [0.35, 0.35, 0.35], "divs": [1, 1, 1] },
-                    { "id": "t", "op": "transform", "input": "b", "translate": [0.0, 0.45, 0.0] }
-                ],
-                "output": "t"
-            }))
-            .unwrap(),
-            material: MpmMaterialSpec::Liquid {
-                bulk_modulus: 1200.0,
-                gamma: 3.0,
-                viscosity: 0.05,
+        spec.mpms.push(NamedDomain::new(
+            "liquid",
+            CoupledMpmSpec {
+                graph: serde_json::from_value(serde_json::json!({
+                    "nodes": [
+                        { "id": "b", "op": "seed_box", "size": [0.35, 0.35, 0.35], "divs": [1, 1, 1] },
+                        { "id": "t", "op": "transform", "input": "b", "translate": [0.0, 0.45, 0.0] }
+                    ],
+                    "output": "t"
+                }))
+                .unwrap(),
+                material: MpmMaterialSpec::Liquid {
+                    bulk_modulus: 1200.0,
+                    gamma: 3.0,
+                    viscosity: 0.05,
+                },
+                dims: [12, 12, 12],
+                voxel_size: 0.08,
+                origin: [-0.48, 0.0, -0.48],
+                particle_spacing: 0.07,
+                density: 1000.0,
+                initial_velocity: [0.0; 3],
+                integrator: MpmIntegratorSpec::ExplicitApic,
+                flip_ratio: 0.0,
+                boundary_friction: None,
+                cfl: None,
+                field_wrangle: None,
             },
-            dims: [12, 12, 12],
-            voxel_size: 0.08,
-            origin: [-0.48, 0.0, -0.48],
-            particle_spacing: 0.07,
-            density: 1000.0,
-            initial_velocity: [0.0; 3],
-            integrator: MpmIntegratorSpec::ExplicitApic,
-            flip_ratio: 0.0,
-        });
-        spec.rods = vec![CoupledRodSpec {
-            start: [-0.35, 0.65, 0.35],
-            end: [0.35, 0.65, 0.35],
-            segments: 6,
-            radius: 0.03,
-            pinned_nodes: vec![0, 6],
-        }];
+        ));
+        spec.rods.push(NamedDomain::new(
+            "rod_0",
+            CoupledRodSpec {
+                points: Vec::new(),
+                start: [-0.35, 0.65, 0.35],
+                end: [0.35, 0.65, 0.35],
+                segments: 6,
+                radius: 0.03,
+                density: 0.4,
+                stretch_compliance: 1e-6,
+                bend_compliance: 2e-3,
+                twist_compliance: 4e-3,
+                linear_damping: 0.05,
+                angular_damping: 0.05,
+                friction: 0.4,
+                enable_self_collision: false,
+                pinned_nodes: vec![0, 6],
+                pinned_orientations: Vec::new(),
+            },
+        ));
 
         let mut env = SimEnv::new(spec).unwrap();
         env.reset(7, None).unwrap();
@@ -3108,7 +3108,7 @@ mod tests {
     #[test]
     fn unified_radiative_transport_shadows_gi_specular_sss_and_kpb2_stream_a() {
         let mut spec = sample_env_spec();
-        spec.base_pose = Se3::from_translation([0.0, 0.0, -6.0]);
+        spec.articulations[0].domain.base_pose = Se3::from_translation([0.0, 0.0, -6.0]);
         spec.sensors = crate::sensors_foley::SensorSuiteSpec::default();
         spec.light_dir = [0.25, 0.95, 0.2];
         spec.light_color = [2.4, 2.4, 2.4];
@@ -3120,11 +3120,11 @@ mod tests {
             fov_y_deg: 55.0,
             eye: [0.0, 0.9, 2.4],
             target: [0.0, 0.45, 0.0],
+            mount_articulation: 0,
             mount_link: None,
             mount_offset: Se3::IDENTITY,
         }];
         spec.props = vec![
-            // Bright red bounce wall casting a BVH shadow and red GI bleed onto floor & neighbor.
             EnvPropSpec {
                 name: "red_wall".into(),
                 entity_id: 1001,
@@ -3133,6 +3133,9 @@ mod tests {
                 },
                 mass: 0.0,
                 initial_pos: [-0.65, 0.45, 0.0],
+                initial_rot: Quat::IDENTITY,
+                initial_linear_vel: [0.0; 3],
+                initial_angular_vel: [0.0; 3],
                 color: [0.95, 0.05, 0.05],
                 friction: 0.5,
                 restitution: 0.2,
@@ -3143,7 +3146,6 @@ mod tests {
                 ior: 1.5,
                 sss_mfp: [0.0; 3],
             },
-            // Chrome/glass glossy prop verifying 1-2 bounce indirect_specular + transmission.
             EnvPropSpec {
                 name: "chrome_cube".into(),
                 entity_id: 1002,
@@ -3152,6 +3154,9 @@ mod tests {
                 },
                 mass: 0.0,
                 initial_pos: [0.0, 0.22, 0.0],
+                initial_rot: Quat::IDENTITY,
+                initial_linear_vel: [0.0; 3],
+                initial_angular_vel: [0.0; 3],
                 color: [0.9, 0.92, 0.95],
                 friction: 0.4,
                 restitution: 0.2,
@@ -3162,13 +3167,15 @@ mod tests {
                 ior: 1.5,
                 sss_mfp: [0.0; 3],
             },
-            // Translucent wax/jade prop verifying 3D Mesh Screened-Poisson SSS.
             EnvPropSpec {
                 name: "wax_sphere".into(),
                 entity_id: 1003,
                 shape: PropShapeSpec::Sphere { radius: 0.24 },
                 mass: 0.0,
                 initial_pos: [0.68, 0.24, 0.0],
+                initial_rot: Quat::IDENTITY,
+                initial_linear_vel: [0.0; 3],
+                initial_angular_vel: [0.0; 3],
                 color: [0.92, 0.72, 0.58],
                 friction: 0.5,
                 restitution: 0.2,
@@ -3181,7 +3188,6 @@ mod tests {
             },
         ];
 
-        // 1. Compare shadowed vs unshadowed floor luminance directly under the red wall.
         let mut spec_noshadow = spec.clone();
         spec_noshadow.transport.enable_shadows = false;
         spec_noshadow.transport.enable_split_rc_gi = false;
@@ -3203,13 +3209,11 @@ mod tests {
         let f1 = env.render_multiview_aovs().unwrap();
         let f2 = env.render_multiview_aovs().unwrap();
 
-        // Single-shot Split RC GI + PBR transport must be bit-for-bit deterministic.
         assert_eq!(f1[0].rgb, f2[0].rgb);
         assert_eq!(f1[0].indirect_diffuse, f2[0].indirect_diffuse);
         assert_eq!(f1[0].indirect_specular, f2[0].indirect_specular);
         assert_eq!(f1[0].sss_radiance, f2[0].sss_radiance);
 
-        // Floor pixels exist and BVH shadows darken occluded regions relative to unshadowed.
         let n_px = (f1[0].width as usize) * (f1[0].height as usize);
         let floor_sum = |frame: &CameraAovFrame| -> f64 {
             (0..n_px)
@@ -3222,7 +3226,6 @@ mod tests {
             "BVH shadows must darken occluded floor pixels"
         );
 
-        // Split RC GI emits non-zero indirect_diffuse with red tint near the bright red wall.
         let ind_d = f1[0]
             .indirect_diffuse
             .as_ref()
@@ -3233,7 +3236,6 @@ mod tests {
             "expected non-zero Split RC GI indirect_diffuse, got {max_ind_d}"
         );
 
-        // Chrome cube emits non-zero indirect_specular reflections.
         let ind_s = f1[0]
             .indirect_specular
             .as_ref()
@@ -3247,7 +3249,6 @@ mod tests {
             "chrome cube must emit non-zero indirect_specular, got {chrome_spec_max}"
         );
 
-        // Wax sphere emits smooth positive sss_radiance with warmer red than blue.
         let sss_r = f1[0].sss_radiance.as_ref().expect("sss_radiance AOV");
         let mut sss_red = 0.0f32;
         let mut sss_blue = 0.0f32;
@@ -3262,7 +3263,6 @@ mod tests {
             "wax sphere must emit warm positive sss_radiance (R={sss_red}, B={sss_blue})"
         );
 
-        // Encode into Posterior v2 `.kpb2` and verify all Stream A transport tensors round-trip.
         let kpb2_bytes = encode_episode_kpb2(&f1, spec.fps, 0, &rand_sampled, &spec.diffusion)
             .expect("kpb2 encoding should succeed");
         let parsed = kerf_generate_api::kpb2::Container::parse(
@@ -3286,22 +3286,31 @@ mod tests {
         lit_spec.light_color = [18.0, 17.0, 16.0];
         lit_spec.ambient = [0.5, 0.5, 0.5];
         lit_spec.transport.enable_multi_scatter_volume = true;
-        lit_spec.fluid = Some(CoupledFluidSpec {
-            dims: [12, 12, 12],
-            voxel_size: 0.15,
-            origin: [-0.9, 0.0, -0.9],
-            buoyancy_beta: 0.25,
-            emitters: vec![crate::sim_graph::FluidEmitterSpec {
-                center: [0.0, 0.5, 0.0],
-                radius: 0.35,
-                density_rate: 12.0,
-                temperature: 300.0,
-                fuel_rate: 0.0,
-                velocity: [0.0, 0.1, 0.0],
-            }],
-            advection: crate::sim_graph::FluidAdvectionSpec::default(),
-            turbulence: crate::sim_graph::FluidTurbulenceSpec::default(),
-        });
+        lit_spec.fluids.push(NamedDomain::new(
+            "plume",
+            CoupledFluidSpec {
+                dims: [12, 12, 12],
+                voxel_size: 0.15,
+                origin: [-0.9, 0.0, -0.9],
+                buoyancy_beta: 0.25,
+                vorticity_confinement: 0.2,
+                emitters: vec![crate::sim_graph::FluidEmitterSpec {
+                    center: [0.0, 0.5, 0.0],
+                    radius: 0.35,
+                    density_rate: 12.0,
+                    temperature: 300.0,
+                    fuel_rate: 0.0,
+                    velocity: [0.0, 0.1, 0.0],
+                }],
+                advection: crate::sim_graph::FluidAdvectionSpec::default(),
+                turbulence: crate::sim_graph::FluidTurbulenceSpec::default(),
+                open_top: true,
+                use_mgpcg: true,
+                density_dissipation: None,
+                temperature_cooling: None,
+                field_wrangle: None,
+            },
+        ));
 
         let mut dark_spec = lit_spec.clone();
         dark_spec.light_color = [0.0, 0.0, 0.0];
@@ -3317,14 +3326,18 @@ mod tests {
         let lit_temps = env_lit
             .multiphysics
             .as_ref()
-            .and_then(|mp| mp.fluid.as_ref())
+            .and_then(|mp| mp.fluids.first())
             .expect("lit fluid")
+            .domain
+            .grid
             .temperature_slice();
         let dark_temps = env_dark
             .multiphysics
             .as_ref()
-            .and_then(|mp| mp.fluid.as_ref())
+            .and_then(|mp| mp.fluids.first())
             .expect("dark fluid")
+            .domain
+            .grid
             .temperature_slice();
         let t_lit: f64 = lit_temps.iter().map(|&t| f64::from(t)).sum();
         let t_dark: f64 = dark_temps.iter().map(|&t| f64::from(t)).sum();

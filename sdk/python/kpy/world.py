@@ -105,6 +105,7 @@ from .project import (
     _scan_kerf_ids,
     _coerce_role,
     _role_unsaid,
+    _world_num,
     world_lines,
 )
 
@@ -1600,20 +1601,50 @@ def _fnum(v: float) -> str:
     f = float(v)
     if not math.isfinite(f):
         raise ValueError(f"non-finite number: {v!r}")
-    if f == 0.0:
-        return "0"
-    if f.is_integer() and abs(f) < 1e15:
-        return str(int(f))
-    return repr(f)
+    return _world_num(f)
+
+
+def _parse_finite_float(text: str, context: str) -> float:
+    try:
+        v = float(text)
+    except ValueError as exc:
+        raise ValueError(f"`{text}` is not a finite number in `{context}`") from exc
+    if not math.isfinite(v):
+        raise ValueError(f"`{text}` is not a finite number in `{context}`")
+    return v
+
+
+def _vec3_finite(v: Sequence[float], label: str) -> list[float]:
+    vals = [float(c) for c in v]
+    if len(vals) != 3 or not all(math.isfinite(c) for c in vals):
+        raise ValueError(f"{label} must be 3 finite numbers, got {v!r}")
+    return vals
 
 
 def _norm_quat_wxyz(q: Sequence[float] | None) -> tuple[float, float, float, float]:
     if q is None:
         return (1.0, 0.0, 0.0, 0.0)
     vals = [float(c) for c in q]
-    if len(vals) != 4:
-        raise ValueError(f"quaternion must have 4 components (w, x, y, z), got {q!r}")
+    if len(vals) != 4 or not all(math.isfinite(c) for c in vals):
+        raise ValueError(f"quaternion must have 4 finite components (w, x, y, z), got {q!r}")
     return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _resolve_pose_fields(
+    pose: SE3 | None,
+    pos: Sequence[float] | None,
+    q_wxyz: Sequence[float] | None,
+) -> tuple[list[float], list[float]]:
+    if pose is not None:
+        if not isinstance(pose, SE3):
+            raise TypeError(f"expected SE3 for pose, got {type(pose).__name__}")
+        qx, qy, qz, qw = pose.to_quat_xyzw()
+        eff_pos = _vec3_finite(pos if pos is not None else pose.t, "pos")
+        eff_q = list(_norm_quat_wxyz(q_wxyz if q_wxyz is not None else (qw, qx, qy, qz)))
+        return eff_pos, eff_q
+    eff_pos = _vec3_finite(pos if pos is not None else (0.0, 0.0, 0.0), "pos")
+    eff_q = list(_norm_quat_wxyz(q_wxyz if q_wxyz is not None else (1.0, 0.0, 0.0, 0.0)))
+    return eff_pos, eff_q
 
 
 def _graph_to_spec_dict(graph: Any) -> dict[str, Any]:
@@ -1806,6 +1837,203 @@ class MpmMetal(MpmMaterial):
             f"metal:{_fnum(self.youngs_modulus)},{_fnum(self.poisson_ratio)},"
             f"{_fnum(self.yield_stress)},{_fnum(self.hardening)}"
         )
+
+
+@dataclass(frozen=True)
+class FluidAdvection:
+    """Declarative Eulerian fluid velocity advection scheme matching `kerf_model::world::FluidAdvectionDecl`."""
+
+    spec: str
+
+    @classmethod
+    def maccormack(cls) -> FluidAdvection:
+        return cls("maccormack")
+
+    @classmethod
+    def covector_flow_map(cls, reinit_interval: int = 4) -> FluidAdvection:
+        if isinstance(reinit_interval, bool) or int(reinit_interval) < 1:
+            raise ValueError(f"covector_flow_map requires reinit_interval >= 1, got {reinit_interval!r}")
+        return cls(f"covector_flow_map:{int(reinit_interval)}")
+
+    def format_spec(self) -> str:
+        return self.spec
+
+    @classmethod
+    def coerce(cls, value: FluidAdvection | str | None) -> str:
+        if value is None:
+            return "maccormack"
+        if isinstance(value, cls):
+            raw = value.format_spec().strip()
+        elif isinstance(value, str):
+            raw = value.strip()
+        else:
+            raise TypeError(f"expected FluidAdvection or advection spec string, got {type(value).__name__}")
+        low = raw.lower()
+        if low == "maccormack":
+            return "maccormack"
+        if low == "covector_flow_map":
+            return cls.covector_flow_map(4).format_spec()
+        if ":" in raw:
+            kind, rest = raw.split(":", 1)
+            if kind.strip().lower() == "covector_flow_map":
+                try:
+                    n = int(rest.strip())
+                except ValueError as exc:
+                    raise ValueError(f"invalid covector_flow_map reinit_interval `{rest}`") from exc
+                if n < 1:
+                    raise ValueError(f"invalid covector_flow_map reinit_interval `{rest}`")
+                return f"covector_flow_map:{n}"
+        raise ValueError(f"invalid fluid advection `{raw}`")
+
+
+@dataclass(frozen=True)
+class FluidTurbulence:
+    """Declarative Eulerian fluid subgrid turbulence model matching `kerf_model::world::FluidTurbulenceDecl`."""
+
+    spec: str
+
+    @classmethod
+    def legacy_vorticity(cls) -> FluidTurbulence:
+        return cls("legacy_vorticity")
+
+    @classmethod
+    def none(cls) -> FluidTurbulence:
+        return cls("none")
+
+    @classmethod
+    def wave_packet_sgs(
+        cls,
+        strength: float = 0.18,
+        viscosity: float = 2e-4,
+        energy_budget_eta: float = 0.0,
+    ) -> FluidTurbulence:
+        return cls(
+            f"wave_packet_sgs:{_fnum(strength)},{_fnum(viscosity)},{_fnum(energy_budget_eta)}"
+        )
+
+    @classmethod
+    def symplectic_reservoir_sgs(
+        cls,
+        gamma_helical: float = 0.25,
+        gamma_curl: float = 0.15,
+        eddy_viscosity: float = 0.02,
+        t_sgs_scale: float = 0.25,
+        vorticity_mode: bool = False,
+        seed: int = 0,
+    ) -> FluidTurbulence:
+        if isinstance(seed, bool) or int(seed) < 0:
+            raise ValueError(f"symplectic_reservoir_sgs requires seed >= 0, got {seed!r}")
+        vm = 1 if vorticity_mode else 0
+        return cls(
+            f"symplectic_reservoir_sgs:{_fnum(gamma_helical)},{_fnum(gamma_curl)},"
+            f"{_fnum(eddy_viscosity)},{_fnum(t_sgs_scale)},{vm},{int(seed)}"
+        )
+
+    def format_spec(self) -> str:
+        return self.spec
+
+    @classmethod
+    def coerce(cls, value: FluidTurbulence | str | None) -> str:
+        if value is None:
+            return "legacy_vorticity"
+        if isinstance(value, cls):
+            raw = value.format_spec().strip()
+        elif isinstance(value, str):
+            raw = value.strip()
+        else:
+            raise TypeError(f"expected FluidTurbulence or turbulence spec string, got {type(value).__name__}")
+        low = raw.lower()
+        if low == "legacy_vorticity":
+            return "legacy_vorticity"
+        if low == "none":
+            return "none"
+        if low == "wave_packet_sgs":
+            return cls.wave_packet_sgs().format_spec()
+        if low == "symplectic_reservoir_sgs":
+            return cls.symplectic_reservoir_sgs().format_spec()
+        if ":" in raw:
+            kind, rest = raw.split(":", 1)
+            klow = kind.strip().lower()
+            if klow == "wave_packet_sgs":
+                parts = [p.strip() for p in rest.split(",")]
+                if len(parts) != 3:
+                    raise ValueError(f"invalid wave_packet_sgs `{raw}`")
+                vals = [_parse_finite_float(p, raw) for p in parts]
+                return cls.wave_packet_sgs(vals[0], vals[1], vals[2]).format_spec()
+            if klow == "symplectic_reservoir_sgs":
+                parts = [p.strip() for p in rest.split(",")]
+                if len(parts) != 6:
+                    raise ValueError(f"symplectic_reservoir_sgs expects 6 params, got `{raw}`")
+                vals = [_parse_finite_float(p, raw) for p in parts[:4]]
+                vm_tok = parts[4].lower()
+                if vm_tok in ("0", "false"):
+                    vorticity_mode = False
+                elif vm_tok in ("1", "true"):
+                    vorticity_mode = True
+                else:
+                    raise ValueError(f"invalid vorticity_mode `{parts[4]}`")
+                try:
+                    seed_i = int(parts[5])
+                except ValueError as exc:
+                    raise ValueError(f"invalid seed `{parts[5]}`") from exc
+                if seed_i < 0:
+                    raise ValueError(f"invalid seed `{parts[5]}`")
+                return cls.symplectic_reservoir_sgs(
+                    vals[0], vals[1], vals[2], vals[3], vorticity_mode, seed_i
+                ).format_spec()
+        raise ValueError(f"invalid fluid turbulence `{raw}`")
+
+
+@dataclass(frozen=True)
+class MpmIntegrator:
+    """Declarative MPM time-integration scheme matching `kerf_model::world::MpmIntegratorDecl`."""
+
+    spec: str
+
+    @classmethod
+    def explicit_apic(cls) -> MpmIntegrator:
+        return cls("explicit_apic")
+
+    @classmethod
+    def implicit_cg(cls, max_cg_iters: int = 32, tol: float = 1e-4) -> MpmIntegrator:
+        if isinstance(max_cg_iters, bool) or int(max_cg_iters) < 1:
+            raise ValueError(f"implicit_cg requires max_cg_iters >= 1, got {max_cg_iters!r}")
+        tol_f = float(tol)
+        if not math.isfinite(tol_f) or tol_f <= 0.0:
+            raise ValueError(f"implicit_cg requires finite tol > 0, got {tol!r}")
+        return cls(f"implicit_cg:{int(max_cg_iters)},{_fnum(tol_f)}")
+
+    def format_spec(self) -> str:
+        return self.spec
+
+    @classmethod
+    def coerce(cls, value: MpmIntegrator | str | None) -> str:
+        if value is None:
+            return "explicit_apic"
+        if isinstance(value, cls):
+            raw = value.format_spec().strip()
+        elif isinstance(value, str):
+            raw = value.strip()
+        else:
+            raise TypeError(f"expected MpmIntegrator or integrator spec string, got {type(value).__name__}")
+        low = raw.lower()
+        if low == "explicit_apic":
+            return "explicit_apic"
+        if low == "implicit_cg":
+            return cls.implicit_cg().format_spec()
+        if ":" in raw:
+            kind, rest = raw.split(":", 1)
+            if kind.strip().lower() == "implicit_cg":
+                if "," not in rest:
+                    raise ValueError(f"implicit_cg expects `iters,tol`, got `{raw}`")
+                iters_s, tol_s = rest.split(",", 1)
+                try:
+                    iters = int(iters_s.strip())
+                except ValueError as exc:
+                    raise ValueError(f"invalid max_cg_iters `{iters_s}`") from exc
+                tol_f = _parse_finite_float(tol_s.strip(), raw)
+                return cls.implicit_cg(iters, tol_f).format_spec()
+        raise ValueError(f"invalid MPM integrator `{raw}`")
 
 
 @dataclass(frozen=True)
@@ -2021,10 +2249,14 @@ class World:
         self,
         id: str,
         *,
-        pos: Vec3 = (0.0, 0.0, 0.0),
-        q_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
+        pos: Vec3 | None = None,
+        q_wxyz: Sequence[float] | None = None,
+        pose: SE3 | None = None,
         vel: Vec3 = (0.0, 0.0, 0.0),
+        linear_vel: Vec3 | None = None,
         omega: Vec3 = (0.0, 0.0, 0.0),
+        ang_vel: Vec3 | None = None,
+        angular_vel: Vec3 | None = None,
         mass: float = 1.0,
         restitution: float = 0.2,
         friction: float = 0.5,
@@ -2035,6 +2267,12 @@ class World:
         static: bool | None = None,
     ) -> World:
         """Add a rigid-body domain (`body`) to this world's `PhysicsSystem`."""
+        eff_pos, eff_q = _resolve_pose_fields(pose, pos, q_wxyz)
+        eff_vel = _vec3_finite(linear_vel if linear_vel is not None else vel, "vel")
+        eff_omega = _vec3_finite(
+            angular_vel if angular_vel is not None else (ang_vel if ang_vel is not None else omega),
+            "omega",
+        )
         col = Collider.coerce(collider if collider is not None else shape)
         stat = bool(static) if static is not None else bool(is_static)
         self._replace_or_append_entry(
@@ -2042,10 +2280,10 @@ class World:
             {
                 "kind": "body",
                 "id": str(id),
-                "pos": [float(c) for c in pos],
-                "q_wxyz": list(_norm_quat_wxyz(q_wxyz)),
-                "vel": [float(c) for c in vel],
-                "omega": [float(c) for c in omega],
+                "pos": eff_pos,
+                "q_wxyz": eff_q,
+                "vel": eff_vel,
+                "omega": eff_omega,
                 "mass": float(mass),
                 "restitution": float(restitution),
                 "friction": float(friction),
@@ -2094,22 +2332,39 @@ class World:
         ipc: bool | None = None,
         pinned_vertices: Sequence[int] = (),
         pins: Sequence[int] | None = None,
+        area_density: float | None = None,
+        contact_margin: float | None = None,
+        margin: float | None = None,
+        self_collision: bool = False,
     ) -> World:
         """Add a DEC / IPC deformable cloth domain (`cloth`) seeded from a `Geo` DAG."""
         pin_list = [int(v) for v in (pins if pins is not None else pinned_vertices)]
-        self._replace_or_append_entry(
-            self._physics_domains,
-            {
-                "kind": "cloth",
-                "id": str(id),
-                "graph": _graph_to_spec_dict(graph),
-                "stretch": float(stretch),
-                "bend": float(bend),
-                "damping": float(damping),
-                "ipc": bool(ipc) if ipc is not None else bool(use_ipc),
-                "pins": pin_list,
-            },
-        )
+        if any(v < 0 for v in pin_list):
+            raise ValueError(f"cloth `{id}` pinned_vertices must be non-negative integers, got {pin_list!r}")
+        entry: dict[str, Any] = {
+            "kind": "cloth",
+            "id": str(id),
+            "graph": _graph_to_spec_dict(graph),
+            "stretch": float(stretch),
+            "bend": float(bend),
+            "damping": float(damping),
+            "ipc": bool(ipc) if ipc is not None else bool(use_ipc),
+            "pins": pin_list,
+        }
+        if area_density is not None:
+            rho = float(area_density)
+            if not math.isfinite(rho) or rho <= 0.0:
+                raise ValueError(f"cloth `{id}` requires area_density > 0, got {area_density!r}")
+            entry["area_density"] = rho
+        cm_raw = margin if margin is not None else contact_margin
+        if cm_raw is not None:
+            cm = float(cm_raw)
+            if not math.isfinite(cm) or cm <= 0.0:
+                raise ValueError(f"cloth `{id}` requires contact_margin > 0, got {cm_raw!r}")
+            entry["contact_margin"] = cm
+        if self_collision:
+            entry["self_collision"] = True
+        self._replace_or_append_entry(self._physics_domains, entry)
         return self
 
     def add_tet_fem(
@@ -2120,19 +2375,30 @@ class World:
         youngs: float = 5000.0,
         poisson: float = 0.3,
         density: float = 1000.0,
+        damping: float | None = None,
+        pinned_vertices: Sequence[int] = (),
+        pins: Sequence[int] | None = None,
     ) -> World:
         """Add a tetrahedral FEM volumetric solid domain (`tet_fem`)."""
-        self._replace_or_append_entry(
-            self._physics_domains,
-            {
-                "kind": "tet_fem",
-                "id": str(id),
-                "graph": _graph_to_spec_dict(graph),
-                "youngs": float(youngs),
-                "poisson": float(poisson),
-                "density": float(density),
-            },
-        )
+        pin_list = [int(v) for v in (pins if pins is not None else pinned_vertices)]
+        if any(v < 0 for v in pin_list):
+            raise ValueError(f"tet_fem `{id}` pinned_vertices must be non-negative integers, got {pin_list!r}")
+        entry: dict[str, Any] = {
+            "kind": "tet_fem",
+            "id": str(id),
+            "graph": _graph_to_spec_dict(graph),
+            "youngs": float(youngs),
+            "poisson": float(poisson),
+            "density": float(density),
+        }
+        if damping is not None:
+            damp = float(damping)
+            if not math.isfinite(damp) or damp < 0.0:
+                raise ValueError(f"tet_fem `{id}` requires damping >= 0, got {damping!r}")
+            entry["damping"] = damp
+        if pin_list:
+            entry["pins"] = pin_list
+        self._replace_or_append_entry(self._physics_domains, entry)
         return self
 
     def add_mpm(
@@ -2146,6 +2412,16 @@ class World:
         voxel: float | None = None,
         origin: Vec3 = (0.0, 0.0, 0.0),
         density: float = 1000.0,
+        particle_spacing: float | None = None,
+        spacing: float | None = None,
+        initial_velocity: Vec3 = (0.0, 0.0, 0.0),
+        vel: Vec3 | None = None,
+        integrator: MpmIntegrator | str | None = None,
+        flip_ratio: float = 0.0,
+        flip: float | None = None,
+        boundary_friction: float | None = None,
+        friction: float | None = None,
+        cfl: float | None = None,
         field_wrangle: str | None = None,
         wrangle: str | None = None,
     ) -> World:
@@ -2161,6 +2437,34 @@ class World:
             "origin": [float(c) for c in origin],
             "density": float(density),
         }
+        sp_raw = spacing if spacing is not None else particle_spacing
+        if sp_raw is not None:
+            sp = float(sp_raw)
+            if not math.isfinite(sp) or sp <= 0.0:
+                raise ValueError(f"mpm `{id}` requires particle_spacing > 0, got {sp_raw!r}")
+            entry["particle_spacing"] = sp
+        v0 = _vec3_finite(vel if vel is not None else initial_velocity, "initial_velocity")
+        if any(c != 0.0 for c in v0):
+            entry["initial_velocity"] = v0
+        integ = MpmIntegrator.coerce(integrator)
+        if integ != "explicit_apic":
+            entry["integrator"] = integ
+        fl = float(flip if flip is not None else flip_ratio)
+        if not math.isfinite(fl) or not (0.0 <= fl <= 1.0):
+            raise ValueError(f"mpm `{id}` requires flip_ratio in [0, 1], got {fl!r}")
+        if fl != 0.0:
+            entry["flip_ratio"] = fl
+        mu_raw = friction if friction is not None else boundary_friction
+        if mu_raw is not None:
+            mu = float(mu_raw)
+            if not math.isfinite(mu) or mu < 0.0:
+                raise ValueError(f"mpm `{id}` requires boundary_friction >= 0, got {mu_raw!r}")
+            entry["boundary_friction"] = mu
+        if cfl is not None:
+            cfl_f = float(cfl)
+            if not math.isfinite(cfl_f) or cfl_f <= 0.0:
+                raise ValueError(f"mpm `{id}` requires cfl > 0, got {cfl!r}")
+            entry["cfl"] = cfl_f
         if fw is not None:
             entry["wrangle"] = str(fw)
         self._replace_or_append_entry(self._physics_domains, entry)
@@ -2176,6 +2480,15 @@ class World:
         origin: Vec3 = (0.0, 0.0, 0.0),
         buoyancy: float = 1.5,
         vorticity: float = 0.2,
+        advection: FluidAdvection | str | None = None,
+        turbulence: FluidTurbulence | str | None = None,
+        open_top: bool = True,
+        use_mgpcg: bool = True,
+        mgpcg: bool | None = None,
+        density_dissipation: float | None = None,
+        dissipation: float | None = None,
+        temperature_cooling: float | None = None,
+        cooling: float | None = None,
         field_wrangle: str | None = None,
         wrangle: str | None = None,
     ) -> World:
@@ -2190,6 +2503,29 @@ class World:
             "buoyancy": float(buoyancy),
             "vorticity": float(vorticity),
         }
+        adv = FluidAdvection.coerce(advection)
+        if adv != "maccormack":
+            entry["advection"] = adv
+        turb = FluidTurbulence.coerce(turbulence)
+        if turb != "legacy_vorticity":
+            entry["turbulence"] = turb
+        if not bool(open_top):
+            entry["open_top"] = False
+        um = bool(mgpcg) if mgpcg is not None else bool(use_mgpcg)
+        if not um:
+            entry["use_mgpcg"] = False
+        diss_raw = dissipation if dissipation is not None else density_dissipation
+        if diss_raw is not None:
+            diss = float(diss_raw)
+            if not math.isfinite(diss) or diss < 0.0:
+                raise ValueError(f"fluid `{id}` requires density_dissipation >= 0, got {diss_raw!r}")
+            entry["density_dissipation"] = diss
+        cool_raw = cooling if cooling is not None else temperature_cooling
+        if cool_raw is not None:
+            cool = float(cool_raw)
+            if not math.isfinite(cool) or cool < 0.0:
+                raise ValueError(f"fluid `{id}` requires temperature_cooling >= 0, got {cool_raw!r}")
+            entry["temperature_cooling"] = cool
         if fw is not None:
             entry["wrangle"] = str(fw)
         self._replace_or_append_entry(self._physics_domains, entry)
@@ -2201,21 +2537,41 @@ class World:
         *,
         urdf: str | None = None,
         urdf_xml: str | None = None,
-        pos: Vec3 = (0.0, 0.0, 0.0),
-        q_wxyz: Sequence[float] = (1.0, 0.0, 0.0, 0.0),
+        pos: Vec3 | None = None,
+        q_wxyz: Sequence[float] | None = None,
+        pose: SE3 | None = None,
         initial_q: Sequence[float] = (),
         q0: Sequence[float] | None = None,
+        use_hydroelastic: bool = False,
+        hydroelastic: bool | None = None,
+        enable_self_collision: bool = False,
+        self_collision: bool | None = None,
+        hydroelastic_modulus: float | None = None,
+        hydro_modulus: float | None = None,
     ) -> World:
         """Add a Featherstone O(n) ABA articulated robot domain (`articulation`)."""
+        eff_pos, eff_q = _resolve_pose_fields(pose, pos, q_wxyz)
         xml = urdf_xml if urdf_xml is not None else urdf
         q_init = [float(v) for v in (q0 if q0 is not None else initial_q)]
+        uh = bool(hydroelastic) if hydroelastic is not None else bool(use_hydroelastic)
+        sc = bool(self_collision) if self_collision is not None else bool(enable_self_collision)
         entry: dict[str, Any] = {
             "kind": "articulation",
             "id": str(id),
-            "pos": [float(c) for c in pos],
-            "q_wxyz": list(_norm_quat_wxyz(q_wxyz)),
+            "pos": eff_pos,
+            "q_wxyz": eff_q,
             "q0": q_init,
         }
+        if uh:
+            entry["use_hydroelastic"] = True
+        if sc:
+            entry["enable_self_collision"] = True
+        hm_raw = hydro_modulus if hydro_modulus is not None else hydroelastic_modulus
+        if hm_raw is not None:
+            hm = float(hm_raw)
+            if not math.isfinite(hm) or hm <= 0.0:
+                raise ValueError(f"articulation `{id}` requires hydroelastic_modulus > 0, got {hm_raw!r}")
+            entry["hydroelastic_modulus"] = hm
         if xml is not None:
             entry["urdf"] = str(xml)
         self._replace_or_append_entry(self._physics_domains, entry)
@@ -2231,21 +2587,26 @@ class World:
         stretch: float = 1e-4,
         bend: float = 1e-3,
         twist: float = 1e-3,
+        pinned_nodes: Sequence[int] = (),
+        pins: Sequence[int] | None = None,
     ) -> World:
         """Add a 1D Cosserat rod domain (`rod`)."""
-        self._replace_or_append_entry(
-            self._physics_domains,
-            {
-                "kind": "rod",
-                "id": str(id),
-                "points": [[float(c) for c in pt] for pt in points],
-                "radius": float(radius),
-                "density": float(density),
-                "stretch": float(stretch),
-                "bend": float(bend),
-                "twist": float(twist),
-            },
-        )
+        pin_list = [int(v) for v in (pins if pins is not None else pinned_nodes)]
+        if any(v < 0 for v in pin_list):
+            raise ValueError(f"rod `{id}` pinned_nodes must be non-negative integers, got {pin_list!r}")
+        entry: dict[str, Any] = {
+            "kind": "rod",
+            "id": str(id),
+            "points": [[float(c) for c in pt] for pt in points],
+            "radius": float(radius),
+            "density": float(density),
+            "stretch": float(stretch),
+            "bend": float(bend),
+            "twist": float(twist),
+        }
+        if pin_list:
+            entry["pins"] = pin_list
+        self._replace_or_append_entry(self._physics_domains, entry)
         return self
 
     def add_acoustic_cavity(
@@ -6132,31 +6493,39 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 }
             )
         elif head == "cloth":
-            phys["domains"].append(
-                {
-                    "kind": "cloth",
-                    "id": eid,
-                    "stretch": float(kv.get("stretch", 10.0)),
-                    "bend": float(kv.get("bend", 0.1)),
-                    "damping": float(kv.get("damping", 0.02)),
-                    "ipc": kv.get("ipc", "false") == "true",
-                    "pins": _icsv(kv["pins"]) if kv.get("pins") else [],
-                    "graph": json.loads(kv["graph"]) if "graph" in kv else {},
-                }
-            )
-        elif head == "tet_fem":
-            phys["domains"].append(
-                {
-                    "kind": "tet_fem",
-                    "id": eid,
-                    "youngs": float(kv.get("youngs", 5000.0)),
-                    "poisson": float(kv.get("poisson", 0.3)),
-                    "density": float(kv.get("density", 1000.0)),
-                    "graph": json.loads(kv["graph"]) if "graph" in kv else {},
-                }
-            )
-        elif head == "mpm":
             entry: dict[str, Any] = {
+                "kind": "cloth",
+                "id": eid,
+                "stretch": float(kv.get("stretch", 10.0)),
+                "bend": float(kv.get("bend", 0.1)),
+                "damping": float(kv.get("damping", 0.02)),
+                "ipc": kv.get("ipc", "false") == "true",
+                "pins": _icsv(kv["pins"]) if kv.get("pins") else [],
+                "graph": json.loads(kv["graph"]) if "graph" in kv else {},
+            }
+            if "area_density" in kv:
+                entry["area_density"] = float(kv["area_density"])
+            if "margin" in kv:
+                entry["contact_margin"] = float(kv["margin"])
+            if kv.get("self_collision") == "true":
+                entry["self_collision"] = True
+            phys["domains"].append(entry)
+        elif head == "tet_fem":
+            entry = {
+                "kind": "tet_fem",
+                "id": eid,
+                "youngs": float(kv.get("youngs", 5000.0)),
+                "poisson": float(kv.get("poisson", 0.3)),
+                "density": float(kv.get("density", 1000.0)),
+                "graph": json.loads(kv["graph"]) if "graph" in kv else {},
+            }
+            if "damping" in kv:
+                entry["damping"] = float(kv["damping"])
+            if kv.get("pins"):
+                entry["pins"] = _icsv(kv["pins"])
+            phys["domains"].append(entry)
+        elif head == "mpm":
+            entry = {
                 "kind": "mpm",
                 "id": eid,
                 "material": kv.get("material", "liquid:300,3,0.04"),
@@ -6166,6 +6535,24 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 "density": float(kv.get("density", 1000.0)),
                 "graph": json.loads(kv["graph"]) if "graph" in kv else {},
             }
+            if "spacing" in kv:
+                entry["particle_spacing"] = float(kv["spacing"])
+            if "vel" in kv:
+                v0 = _fcsv(kv["vel"])
+                if any(c != 0.0 for c in v0):
+                    entry["initial_velocity"] = v0
+            if "integrator" in kv:
+                integ = MpmIntegrator.coerce(kv["integrator"])
+                if integ != "explicit_apic":
+                    entry["integrator"] = integ
+            if "flip" in kv:
+                fl = float(kv["flip"])
+                if fl != 0.0:
+                    entry["flip_ratio"] = fl
+            if "friction" in kv:
+                entry["boundary_friction"] = float(kv["friction"])
+            if "cfl" in kv:
+                entry["cfl"] = float(kv["cfl"])
             if "wrangle" in kv:
                 entry["wrangle"] = kv["wrangle"]
             phys["domains"].append(entry)
@@ -6179,6 +6566,22 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 "buoyancy": float(kv.get("buoyancy", 1.5)),
                 "vorticity": float(kv.get("vorticity", 0.2)),
             }
+            if "advection" in kv:
+                adv = FluidAdvection.coerce(kv["advection"])
+                if adv != "maccormack":
+                    entry["advection"] = adv
+            if "turbulence" in kv:
+                turb = FluidTurbulence.coerce(kv["turbulence"])
+                if turb != "legacy_vorticity":
+                    entry["turbulence"] = turb
+            if kv.get("open_top") == "false":
+                entry["open_top"] = False
+            if kv.get("mgpcg") == "false":
+                entry["use_mgpcg"] = False
+            if "dissipation" in kv:
+                entry["density_dissipation"] = float(kv["dissipation"])
+            if "cooling" in kv:
+                entry["temperature_cooling"] = float(kv["cooling"])
             if "wrangle" in kv:
                 entry["wrangle"] = kv["wrangle"]
             phys["domains"].append(entry)
@@ -6190,24 +6593,31 @@ def _extract_world_extras_from_lines(view: dict[str, Any], seq_id: str) -> dict[
                 "q_wxyz": _fcsv(kv.get("q", "1,0,0,0")),
                 "q0": _fcsv(kv["q0"]) if kv.get("q0") else [],
             }
+            if kv.get("hydroelastic") == "true":
+                entry["use_hydroelastic"] = True
+            if kv.get("self_collision") == "true":
+                entry["enable_self_collision"] = True
+            if "hydro_modulus" in kv:
+                entry["hydroelastic_modulus"] = float(kv["hydro_modulus"])
             if "urdf" in kv:
                 entry["urdf"] = kv["urdf"]
             phys["domains"].append(entry)
         elif head == "rod":
             pts_raw = kv.get("points", "")
             pts = [_fcsv(p) for p in pts_raw.split(";") if p.strip()]
-            phys["domains"].append(
-                {
-                    "kind": "rod",
-                    "id": eid,
-                    "points": pts,
-                    "radius": float(kv.get("radius", 0.01)),
-                    "density": float(kv.get("density", 1200.0)),
-                    "stretch": float(kv.get("stretch", 1e-4)),
-                    "bend": float(kv.get("bend", 1e-3)),
-                    "twist": float(kv.get("twist", 1e-3)),
-                }
-            )
+            entry = {
+                "kind": "rod",
+                "id": eid,
+                "points": pts,
+                "radius": float(kv.get("radius", 0.01)),
+                "density": float(kv.get("density", 1200.0)),
+                "stretch": float(kv.get("stretch", 1e-4)),
+                "bend": float(kv.get("bend", 1e-3)),
+                "twist": float(kv.get("twist", 1e-3)),
+            }
+            if kv.get("pins"):
+                entry["pins"] = _icsv(kv["pins"])
+            phys["domains"].append(entry)
         elif head == "cavity":
             phys["domains"].append(
                 {

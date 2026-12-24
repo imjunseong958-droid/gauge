@@ -57,6 +57,20 @@ pub(super) fn extended_finite_aabb<S: SimScalar>(
                 max: hi,
             })
         }
+        Collider::Capsule { radius, length } => {
+            let r = radius.max(1e-5);
+            let hz = 0.5 * length.max(0.0) + r;
+            Some(obb_aabb(index, pose, [-r, -r, -hz], [r, r, hz]))
+        }
+        Collider::Cup {
+            outer_radius,
+            height,
+            ..
+        } => {
+            let ro = outer_radius.max(1e-4);
+            let h = height.max(1e-4);
+            Some(obb_aabb(index, pose, [-ro, 0.0, -ro], [ro, h, ro]))
+        }
         _ => None,
     }
 }
@@ -175,6 +189,52 @@ pub(super) fn test_extended_pair_into<S: SimScalar>(
     }
     if let Collider::SignedDistanceField(sdf) = a.collider {
         body_vs_sdf(b, j, a, i, sdf, out);
+        return;
+    }
+
+    // 2b. Analytic hollow Cup contacts (symmetric, exact cup_sdf + ring-vs-plane).
+    if let Collider::Cup {
+        outer_radius,
+        inner_radius,
+        height,
+        bottom_thickness,
+    } = *b.collider
+    {
+        body_vs_cup(
+            a,
+            i,
+            b,
+            j,
+            (outer_radius, inner_radius, height, bottom_thickness),
+            out,
+        );
+        return;
+    }
+    if let Collider::Cup {
+        outer_radius,
+        inner_radius,
+        height,
+        bottom_thickness,
+    } = *a.collider
+    {
+        body_vs_cup(
+            b,
+            j,
+            a,
+            i,
+            (outer_radius, inner_radius, height, bottom_thickness),
+            out,
+        );
+        return;
+    }
+
+    // 2c. Exact Capsule contacts (segment along local +Z swept by radius).
+    if let Collider::Capsule { radius, length } = *a.collider {
+        capsule_vs_body(a, i, radius, length, b, j, out);
+        return;
+    }
+    if let Collider::Capsule { radius, length } = *b.collider {
+        capsule_vs_body(b, j, radius, length, a, i, out);
         return;
     }
 
@@ -625,6 +685,82 @@ fn body_vs_sdf<S: SimScalar>(
     sdf: &SparseSdf,
     out: &mut Vec<Contact<S>>,
 ) {
+    body_vs_sdf_eval(
+        body,
+        body_idx,
+        sdf_body,
+        sdf_idx,
+        |p| {
+            let d = sdf.sample(p);
+            let n = unit_or_fallback(sdf.gradient(p), [0.0, -1.0, 0.0]);
+            (d, n)
+        },
+        out,
+    );
+}
+
+fn cup_ring_samples(outer_radius: f64, height: f64) -> Vec<[f64; 3]> {
+    let mut pts = Vec::with_capacity(17);
+    pts.push([0.0, 0.0, 0.0]);
+    for k in 0..8 {
+        let th = (k as f64) * std::f64::consts::TAU / 8.0;
+        let (x, z) = (outer_radius * th.cos(), outer_radius * th.sin());
+        pts.push([x, 0.0, z]);
+        pts.push([x, height, z]);
+    }
+    pts
+}
+
+fn body_vs_cup<S: SimScalar>(
+    body: &DynBody<'_, S>,
+    body_idx: usize,
+    cup_body: &DynBody<'_, S>,
+    cup_idx: usize,
+    cup_params: (f64, f64, f64, f64),
+    out: &mut Vec<Contact<S>>,
+) {
+    let (ro, ri, h, b) = cup_params;
+    if let Collider::Plane { normal, offset } = *body.collider {
+        let cup_pose = Se3::new(cup_body.rot.to_quat(), val3(cup_body.trans));
+        let mut hits: Vec<([f64; 3], f64)> = Vec::new();
+        for lp in cup_ring_samples(ro, h) {
+            let wp = cup_pose.apply_point(lp);
+            let dist = dot(wp, normal) - offset;
+            if dist < 0.0 {
+                hits.push((wp, -dist));
+            }
+        }
+        hits.sort_by(|x, y| y.1.total_cmp(&x.1));
+        for (idx, (pt, pen)) in hits.into_iter().take(4).enumerate() {
+            out.push(Contact {
+                a: cup_idx,
+                b: body_idx,
+                normal: vec3_from_f64(normal),
+                penetration: S::from_f64(pen),
+                point: vec3_from_f64(pt),
+                feature_id: (idx as u32) + 1,
+            });
+        }
+        return;
+    }
+    body_vs_sdf_eval(
+        body,
+        body_idx,
+        cup_body,
+        cup_idx,
+        |p| crate::world::cup_sdf_and_normal(p, ro, ri, h, b),
+        out,
+    );
+}
+
+fn body_vs_sdf_eval<S: SimScalar>(
+    body: &DynBody<'_, S>,
+    body_idx: usize,
+    sdf_body: &DynBody<'_, S>,
+    sdf_idx: usize,
+    eval: impl Fn([f64; 3]) -> (f64, [f64; 3]),
+    out: &mut Vec<Contact<S>>,
+) {
     let sdf_pose = Se3::new(sdf_body.rot.to_quat(), val3(sdf_body.trans));
     let sdf_inv = sdf_pose.inverse();
     let body_pose = Se3::new(body.rot.to_quat(), val3(body.trans));
@@ -632,9 +768,8 @@ fn body_vs_sdf<S: SimScalar>(
     match body.collider {
         Collider::Sphere { radius } => {
             let p_loc = sdf_inv.apply_point(body_pose.trans);
-            let d = sdf.sample(p_loc);
+            let (d, n_loc) = eval(p_loc);
             if d < *radius {
-                let n_loc = unit_or_fallback(sdf.gradient(p_loc), [0.0, -1.0, 0.0]);
                 let pt_loc = sub(p_loc, scale(n_loc, d));
                 out.push(Contact {
                     a: body_idx,
@@ -646,8 +781,21 @@ fn body_vs_sdf<S: SimScalar>(
                 });
             }
         }
+        Collider::Capsule { radius, length } => {
+            let half = 0.5 * length.max(0.0);
+            let mut hits: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+            for s in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                let wp = body_pose.apply_point([0.0, 0.0, s * half]);
+                let p_loc = sdf_inv.apply_point(wp);
+                let (d, n_loc) = eval(p_loc);
+                if d < *radius {
+                    let pt_world = sdf_pose.apply_point(sub(p_loc, scale(n_loc, d)));
+                    hits.push((pt_world, sdf_pose.rot.rotate_vec(n_loc), *radius - d));
+                }
+            }
+            emit_top_contacts(body_idx, sdf_idx, hits, out);
+        }
         Collider::Box { half_extents: h } => {
-            // Sample 8 corners + 6 face centers + 12 edge midpoints for smooth flat/edge contact.
             let mut pts = Vec::with_capacity(26);
             pts.extend_from_slice(&box_corners(*h));
             for k in 0..3 {
@@ -664,46 +812,37 @@ fn body_vs_sdf<S: SimScalar>(
                     pts.push([s1 * h[0], s2 * h[1], 0.0]);
                 }
             }
-            sample_points_vs_sdf(body_pose, body_idx, sdf_pose, sdf_idx, sdf, &pts, out);
+            sample_points_vs_sdf_eval(body_pose, body_idx, sdf_pose, sdf_idx, &eval, &pts, out);
         }
         Collider::ConvexHull { vertices, .. } => {
-            sample_points_vs_sdf(body_pose, body_idx, sdf_pose, sdf_idx, sdf, vertices, out);
+            sample_points_vs_sdf_eval(body_pose, body_idx, sdf_pose, sdf_idx, &eval, vertices, out);
+        }
+        Collider::Cup {
+            outer_radius,
+            height,
+            ..
+        } => {
+            let pts = cup_ring_samples(*outer_radius, *height);
+            sample_points_vs_sdf_eval(body_pose, body_idx, sdf_pose, sdf_idx, &eval, &pts, out);
         }
         _ => {}
     }
 }
 
-fn sample_points_vs_sdf<S: SimScalar>(
-    body_pose: Se3,
-    body_idx: usize,
-    sdf_pose: Se3,
-    sdf_idx: usize,
-    sdf: &SparseSdf,
-    local_pts: &[[f64; 3]],
+fn emit_top_contacts<S: SimScalar>(
+    a: usize,
+    b: usize,
+    mut hits: Vec<([f64; 3], [f64; 3], f64)>,
     out: &mut Vec<Contact<S>>,
 ) {
-    let sdf_inv = sdf_pose.inverse();
-    let mut hits: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
-    for &lp in local_pts {
-        let wp = body_pose.apply_point(lp);
-        let p_loc = sdf_inv.apply_point(wp);
-        let d = sdf.sample(p_loc);
-        if d < 0.0 {
-            let n_loc = unit_or_fallback(sdf.gradient(p_loc), [0.0, -1.0, 0.0]);
-            let n_world = sdf_pose.rot.rotate_vec(n_loc);
-            let pt_world = sdf_pose.apply_point(sub(p_loc, scale(n_loc, d)));
-            hits.push((pt_world, n_world, -d));
-        }
-    }
     if hits.is_empty() {
         return;
     }
-    hits.sort_by(|a, b| b.2.total_cmp(&a.2));
-    // Emit up to 4 deepest contacts (ensuring stable multi-point support without blowing up count).
+    hits.sort_by(|x, y| y.2.total_cmp(&x.2));
     for (idx, (pt, n, pen)) in hits.into_iter().take(4).enumerate() {
         out.push(Contact {
-            a: body_idx,
-            b: sdf_idx,
+            a,
+            b,
             normal: vec3_from_f64(n),
             penetration: S::from_f64(pen),
             point: vec3_from_f64(pt),
@@ -712,8 +851,243 @@ fn sample_points_vs_sdf<S: SimScalar>(
     }
 }
 
+fn sample_points_vs_sdf_eval<S: SimScalar>(
+    body_pose: Se3,
+    body_idx: usize,
+    sdf_pose: Se3,
+    sdf_idx: usize,
+    eval: &impl Fn([f64; 3]) -> (f64, [f64; 3]),
+    local_pts: &[[f64; 3]],
+    out: &mut Vec<Contact<S>>,
+) {
+    let sdf_inv = sdf_pose.inverse();
+    let mut hits: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+    for &lp in local_pts {
+        let wp = body_pose.apply_point(lp);
+        let p_loc = sdf_inv.apply_point(wp);
+        let (d, n_loc) = eval(p_loc);
+        if d < 0.0 {
+            let n_world = sdf_pose.rot.rotate_vec(n_loc);
+            let pt_world = sdf_pose.apply_point(sub(p_loc, scale(n_loc, d)));
+            hits.push((pt_world, n_world, -d));
+        }
+    }
+    emit_top_contacts(body_idx, sdf_idx, hits, out);
+}
+
+#[inline]
+fn closest_point_on_segment(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    let ab = sub(b, a);
+    let denom = dot(ab, ab);
+    let t = if denom > 1e-18 {
+        (dot(sub(p, a), ab) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    add(a, scale(ab, t))
+}
+
+fn capsule_vs_body<S: SimScalar>(
+    cap: &DynBody<'_, S>,
+    cap_idx: usize,
+    radius: f64,
+    length: f64,
+    other: &DynBody<'_, S>,
+    other_idx: usize,
+    out: &mut Vec<Contact<S>>,
+) {
+    let cap_pose = Se3::new(cap.rot.to_quat(), val3(cap.trans));
+    let half = 0.5 * length.max(0.0);
+    let p0 = cap_pose.apply_point([0.0, 0.0, -half]);
+    let p1 = cap_pose.apply_point([0.0, 0.0, half]);
+
+    match other.collider {
+        Collider::Plane { normal, offset } => {
+            let endpoints = if half > 1e-9 {
+                vec![p0, p1]
+            } else {
+                vec![cap_pose.trans]
+            };
+            for (fid, ep) in endpoints.into_iter().enumerate() {
+                let dist = dot(ep, *normal) - offset;
+                if dist < radius {
+                    let pt = sub(ep, scale(*normal, dist));
+                    out.push(Contact {
+                        a: cap_idx,
+                        b: other_idx,
+                        normal: vec3_from_f64(*normal),
+                        penetration: S::from_f64(radius - dist),
+                        point: vec3_from_f64(pt),
+                        feature_id: fid as u32,
+                    });
+                }
+            }
+        }
+        Collider::Sphere { radius: rb } => {
+            let c = val3(other.trans);
+            let q = closest_point_on_segment(c, p0, p1);
+            let delta = sub(q, c);
+            let dist = dot(delta, delta).sqrt();
+            let sum = radius + *rb;
+            if dist < sum {
+                let n = unit_or_fallback(delta, [0.0, 1.0, 0.0]);
+                out.push(Contact {
+                    a: cap_idx,
+                    b: other_idx,
+                    normal: vec3_from_f64(n),
+                    penetration: S::from_f64(sum - dist),
+                    point: vec3_from_f64(add(c, scale(n, *rb))),
+                    feature_id: 0,
+                });
+            }
+        }
+        Collider::Capsule {
+            radius: rb,
+            length: lb,
+        } => {
+            let b_pose = Se3::new(other.rot.to_quat(), val3(other.trans));
+            let hb = 0.5 * lb.max(0.0);
+            let q0 = b_pose.apply_point([0.0, 0.0, -hb]);
+            let q1 = b_pose.apply_point([0.0, 0.0, hb]);
+            let (pa, pb, _, _) = crate::ipc::closest_points_segment_segment(p0, p1, q0, q1);
+            let delta = sub(pa, pb);
+            let dist = dot(delta, delta).sqrt();
+            let sum = radius + *rb;
+            if dist < sum {
+                let n = unit_or_fallback(delta, [0.0, 1.0, 0.0]);
+                out.push(Contact {
+                    a: cap_idx,
+                    b: other_idx,
+                    normal: vec3_from_f64(n),
+                    penetration: S::from_f64(sum - dist),
+                    point: vec3_from_f64(add(pb, scale(n, *rb))),
+                    feature_id: 0,
+                });
+            }
+        }
+        Collider::Box { half_extents: h } => {
+            let box_pose = Se3::new(other.rot.to_quat(), val3(other.trans));
+            let box_inv = box_pose.inverse();
+            let lp0 = box_inv.apply_point(p0);
+            let lp1 = box_inv.apply_point(p1);
+            let clamp_box = |p: [f64; 3]| {
+                [
+                    p[0].clamp(-h[0], h[0]),
+                    p[1].clamp(-h[1], h[1]),
+                    p[2].clamp(-h[2], h[2]),
+                ]
+            };
+            // Alternate projections between segment and box + endpoints for flat-side resting.
+            let mut seg_pt = scale(add(lp0, lp1), 0.5);
+            for _ in 0..4 {
+                let bp = clamp_box(seg_pt);
+                seg_pt = closest_point_on_segment(bp, lp0, lp1);
+            }
+            let candidates = [lp0, lp1, seg_pt];
+            let mut hits: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+            for c in candidates {
+                let bp = clamp_box(c);
+                let diff = sub(c, bp);
+                let dist = dot(diff, diff).sqrt();
+                if dist > 1e-10 {
+                    if dist < radius {
+                        let n_loc = scale(diff, 1.0 / dist);
+                        hits.push((
+                            box_pose.apply_point(bp),
+                            box_pose.rot.rotate_vec(n_loc),
+                            radius - dist,
+                        ));
+                    }
+                } else {
+                    let dx = h[0] - c[0].abs();
+                    let dy = h[1] - c[1].abs();
+                    let dz = h[2] - c[2].abs();
+                    let (n_loc, pen) = if dx <= dy && dx <= dz {
+                        ([if c[0] >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0], radius + dx)
+                    } else if dy <= dz {
+                        ([0.0, if c[1] >= 0.0 { 1.0 } else { -1.0 }, 0.0], radius + dy)
+                    } else {
+                        ([0.0, 0.0, if c[2] >= 0.0 { 1.0 } else { -1.0 }], radius + dz)
+                    };
+                    hits.push((box_pose.apply_point(c), box_pose.rot.rotate_vec(n_loc), pen));
+                }
+            }
+            emit_top_contacts(cap_idx, other_idx, hits, out);
+        }
+        Collider::ConvexHull { vertices, .. } => {
+            let mut hits: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+            for s in [-1.0, 0.0, 1.0] {
+                let wp = cap_pose.apply_point([0.0, 0.0, s * half]);
+                let probe = DynBody {
+                    trans: vec3_from_f64(wp),
+                    rot: cap.rot,
+                    v: cap.v,
+                    omega: cap.omega,
+                    inv_mass: cap.inv_mass,
+                    inv_inertia: cap.inv_inertia,
+                    collider: cap.collider,
+                    restitution: cap.restitution,
+                    friction: cap.friction,
+                    linear_damping: cap.linear_damping,
+                    angular_damping: cap.angular_damping,
+                    spawn_flicks: cap.spawn_flicks,
+                };
+                let mut sub_out = Vec::new();
+                sphere_vs_convex(
+                    &probe,
+                    cap_idx,
+                    radius,
+                    other,
+                    other_idx,
+                    vertices,
+                    &mut sub_out,
+                );
+                for c in sub_out {
+                    hits.push((val3(c.point), val3(c.normal), c.penetration.val()));
+                }
+            }
+            emit_top_contacts(cap_idx, other_idx, hits, out);
+        }
+        Collider::TriangleMesh(mesh) => {
+            if mesh.is_empty() {
+                return;
+            }
+            let mesh_pose = Se3::new(other.rot.to_quat(), val3(other.trans));
+            let mesh_inv = mesh_pose.inverse();
+            let lp0 = mesh_inv.apply_point(p0);
+            let lp1 = mesh_inv.apply_point(p1);
+            let q_min = [0, 1, 2].map(|k| lp0[k].min(lp1[k]) - radius);
+            let q_max = [0, 1, 2].map(|k| lp0[k].max(lp1[k]) + radius);
+            let mut hits: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+            mesh.query_aabb(q_min, q_max, |ti| {
+                let [v0, v1, v2] = mesh.triangles()[ti];
+                for s in [0.0, 0.5, 1.0] {
+                    let pt = add(lp0, scale(sub(lp1, lp0), s));
+                    let on = closest_point_on_triangle(pt, v0, v1, v2);
+                    let diff = sub(pt, on);
+                    let d = dot(diff, diff).sqrt();
+                    if d < radius {
+                        let n_loc = if d > 1e-10 {
+                            scale(diff, 1.0 / d)
+                        } else {
+                            mesh.normals()[ti]
+                        };
+                        hits.push((
+                            mesh_pose.apply_point(on),
+                            mesh_pose.rot.rotate_vec(n_loc),
+                            radius - d,
+                        ));
+                    }
+                }
+            });
+            emit_top_contacts(cap_idx, other_idx, hits, out);
+        }
+        _ => {}
+    }
+}
+
 /// Particle collision handler for extended collider shapes (`ConvexHull`, `Compound`,
-/// `SignedDistanceField`).
+/// `SignedDistanceField`, `Capsule`, `Cup`).
 pub(super) fn collide_particle_extended(
     p: &mut SimParticle,
     prev_pos: [f64; 3],
@@ -736,6 +1110,43 @@ pub(super) fn collide_particle_extended(
             let d = sdf.sample(local);
             if d < 0.0 {
                 let n_local = unit_or_fallback(sdf.gradient(local), [0.0, -1.0, 0.0]);
+                let out_local = sub(local, scale(n_local, d));
+                p.pos = apply_point(body.trans, body.rot, out_local);
+                let normal = body.rot.rotate_vec(n_local);
+                let vn = dot(p.vel, normal);
+                if vn < 0.0 {
+                    p.vel = sub(p.vel, scale(normal, (1.0 + bounce) * vn));
+                }
+            }
+        }
+        Collider::Capsule { radius, length } => {
+            let local = inverse_apply_point(body.trans, body.rot, p.pos);
+            let (d, n_local) = crate::world::capsule_sdf_and_normal(local, *radius, *length);
+            if d < 0.0 {
+                let out_local = sub(local, scale(n_local, d));
+                p.pos = apply_point(body.trans, body.rot, out_local);
+                let normal = body.rot.rotate_vec(n_local);
+                let vn = dot(p.vel, normal);
+                if vn < 0.0 {
+                    p.vel = sub(p.vel, scale(normal, (1.0 + bounce) * vn));
+                }
+            }
+        }
+        Collider::Cup {
+            outer_radius,
+            inner_radius,
+            height,
+            bottom_thickness,
+        } => {
+            let local = inverse_apply_point(body.trans, body.rot, p.pos);
+            let (d, n_local) = crate::world::cup_sdf_and_normal(
+                local,
+                *outer_radius,
+                *inner_radius,
+                *height,
+                *bottom_thickness,
+            );
+            if d < 0.0 {
                 let out_local = sub(local, scale(n_local, d));
                 p.pos = apply_point(body.trans, body.rot, out_local);
                 let normal = body.rot.rotate_vec(n_local);

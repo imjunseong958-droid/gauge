@@ -382,6 +382,48 @@ pub(super) fn sphere_vs_collider(
             }
             best
         }
+        Collider::Capsule {
+            radius: r_c,
+            length,
+        } => {
+            let local = col_pose.inverse().apply_point(center);
+            let (d, n_local) = crate::world::capsule_sdf_and_normal(local, *r_c, *length);
+            if d < radius {
+                let pt_local = sub3(local, mul3(n_local, d));
+                Some((
+                    col_pose.apply_point(pt_local),
+                    col_pose.rot.rotate_vec(n_local),
+                    radius - d,
+                ))
+            } else {
+                None
+            }
+        }
+        Collider::Cup {
+            outer_radius,
+            inner_radius,
+            height,
+            bottom_thickness,
+        } => {
+            let local = col_pose.inverse().apply_point(center);
+            let (d, n_local) = crate::world::cup_sdf_and_normal(
+                local,
+                *outer_radius,
+                *inner_radius,
+                *height,
+                *bottom_thickness,
+            );
+            if d < radius {
+                let pt_local = sub3(local, mul3(n_local, d));
+                Some((
+                    col_pose.apply_point(pt_local),
+                    col_pose.rot.rotate_vec(n_local),
+                    radius - d,
+                ))
+            } else {
+                None
+            }
+        }
         Collider::ConvexHull {
             bounding_radius, ..
         } => {

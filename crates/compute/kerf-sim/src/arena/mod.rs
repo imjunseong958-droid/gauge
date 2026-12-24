@@ -567,12 +567,18 @@ mod tests {
         )
         .unwrap();
         let cloth_state = cloth_spec.initial_state();
-        coupled.cloth = Some((cloth_spec, cloth_state));
-        coupled.rods.push(CosseratRod::straight(
-            [0.0, 1.5, 0.0],
-            [0.5, 1.5, 0.0],
-            4,
-            CosseratRodConfig::default(),
+        coupled.cloths.push(crate::coupling::NamedDomain::new(
+            "cloth_0",
+            crate::coupling::CoupledClothDomain::new(cloth_spec, cloth_state),
+        ));
+        coupled.rods.push(crate::coupling::NamedDomain::new(
+            "rod_0",
+            CosseratRod::straight(
+                [0.0, 1.5, 0.0],
+                [0.5, 1.5, 0.0],
+                4,
+                CosseratRodConfig::default(),
+            ),
         ));
 
         let mut arena = WorldArena::new();

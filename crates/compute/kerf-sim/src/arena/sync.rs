@@ -48,6 +48,20 @@ impl WorldArena {
                         r,
                     )
                 }
+                Collider::Capsule { radius, length } => (
+                    2u32,
+                    [radius as f32, length as f32, 0.0],
+                    (0.5 * length + radius) as f32,
+                ),
+                Collider::Cup {
+                    outer_radius,
+                    height,
+                    ..
+                } => (
+                    3u32,
+                    [outer_radius as f32, height as f32, outer_radius as f32],
+                    (outer_radius * outer_radius + height * height).sqrt() as f32,
+                ),
                 _ => (3u32, [0.1, 0.1, 0.1], 0.17),
             };
             let eid = next_entity;
@@ -110,7 +124,8 @@ impl WorldArena {
         }
 
         // 2. Articulation links
-        for (ai, art) in world.articulations.iter().enumerate() {
+        for (ai, art_named) in world.articulations.iter().enumerate() {
+            let art = &art_named.domain;
             for (li, j) in art.skeleton.joints.iter().enumerate() {
                 let pose = art.link_poses()[li];
                 let twist = art.link_twists()[li];
@@ -232,7 +247,8 @@ impl WorldArena {
         }
 
         // 4. Cloth vertices -> NodeSoA + SceneGeo
-        if let Some((spec, state)) = &world.cloth {
+        for (ci, cloth_named) in world.cloths.iter().enumerate() {
+            let (spec, state) = (&cloth_named.domain.spec, &cloth_named.domain.state);
             let eid = next_entity;
             next_entity += 1;
             let masses = spec.operator().mass();
@@ -257,7 +273,7 @@ impl WorldArena {
                 self.nodes.aux_frame.push([0.0; 4]);
                 self.nodes
                     .kind_owner
-                    .push([NodeKind::ClothVertex as u32, eid, 0, vi as u32]);
+                    .push([NodeKind::ClothVertex as u32, eid, ci as u32, vi as u32]);
                 self.scene_geo.positions.push(p);
                 self.scene_geo.prev_positions.push(p);
             }
@@ -286,7 +302,8 @@ impl WorldArena {
         }
 
         // 5. Cosserat rod nodes -> NodeSoA
-        for (ri, rod) in world.rods.iter().enumerate() {
+        for (ri, rod_named) in world.rods.iter().enumerate() {
+            let rod = &rod_named.domain;
             let eid = next_entity;
             next_entity += 1;
             let rad = rod.config.radius as f32;
@@ -320,7 +337,9 @@ impl WorldArena {
         }
 
         // 5b. 3D Tet FEM nodes -> NodeSoA (deformable Grade-1)
-        for (ti, (spec, state)) in world.tet_bodies.iter().enumerate() {
+        let cloth_group_base = world.cloths.len().max(1);
+        for (ti, tet_named) in world.tet_bodies.iter().enumerate() {
+            let (spec, state) = &tet_named.domain;
             let eid = next_entity;
             next_entity += 1;
             let vols = spec.nodal_volumes();
@@ -340,27 +359,31 @@ impl WorldArena {
                 self.nodes.kind_owner.push([
                     NodeKind::ClothVertex as u32,
                     eid,
-                    (ti + 1) as u32,
+                    (cloth_group_base + ti) as u32,
                     vi as u32,
                 ]);
             }
         }
         // 5c. Voronoi fracture shards -> BodySoA
-        if let Some(fw) = &world.fracture {
-            self.append_fracture_shards(fw, &mut next_entity);
+        for fw_named in &world.fractures {
+            self.append_fracture_shards(&fw_named.domain, &mut next_entity);
         }
 
         // 6. MPM particles -> NodeSoA & GridBrickPool metadata
-        if let Some(mpm) = &world.mpm {
+        for (mi, mpm_named) in world.mpms.iter().enumerate() {
+            let mpm = &mpm_named.domain;
             let eid = next_entity;
-            let cfg = mpm.config();
-            self.grid.dims = [cfg.dims[0] as u32, cfg.dims[1] as u32, cfg.dims[2] as u32];
-            self.grid.voxel_size = cfg.voxel_size as f32;
-            self.grid.origin = [
-                cfg.origin[0] as f32,
-                cfg.origin[1] as f32,
-                cfg.origin[2] as f32,
-            ];
+            next_entity += 1;
+            if mi == 0 {
+                let cfg = mpm.config();
+                self.grid.dims = [cfg.dims[0] as u32, cfg.dims[1] as u32, cfg.dims[2] as u32];
+                self.grid.voxel_size = cfg.voxel_size as f32;
+                self.grid.origin = [
+                    cfg.origin[0] as f32,
+                    cfg.origin[1] as f32,
+                    cfg.origin[2] as f32,
+                ];
+            }
             for (pi, p) in mpm.particles().iter().enumerate() {
                 self.nodes.pos_mass.push([
                     p.pos[0] as f32,
@@ -377,68 +400,73 @@ impl WorldArena {
                 self.nodes.aux_frame.push([p.jp as f32, 0.0, 0.0, 0.0]);
                 self.nodes
                     .kind_owner
-                    .push([NodeKind::MpmParticle as u32, eid, 0, pi as u32]);
+                    .push([NodeKind::MpmParticle as u32, eid, mi as u32, pi as u32]);
             }
         }
-        if let Some(fluid) = &world.fluid {
-            let (cfg, [nx, ny, nz]) = (&fluid.cfg, fluid.cfg.dims);
-            (self.grid.dims, self.grid.voxel_size, self.grid.origin) = (
-                [nx as u32, ny as u32, nz as u32],
-                cfg.voxel_size,
-                cfg.origin,
-            );
-            let ((bnx, bny, bnz), (dens, temp), (u_s, v_s, w_s)) = (
-                (nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4)),
-                (fluid.density_slice(), fluid.temperature_slice()),
-                fluid.velocity_slices(),
-            );
-            let (mp_rho, cell_vol) = (
-                fluid.multiphase().map(|m| m.rho.as_slice()),
-                cfg.voxel_size.powi(3),
-            );
-            let mut active = 0u32;
+        if !world.fluids.is_empty() {
+            let mut total_active = 0u32;
             self.grid.cell_summary.clear();
-            self.grid.cell_summary.reserve(bnx * bny * bnz);
-            for bz in 0..bnz {
-                for by in 0..bny {
-                    for bx in 0..bnx {
-                        let (mut d_sum, mut t_sum, mut s_sum, mut m_sum, mut cnt) =
-                            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
-                        for k in (bz * 4)..((bz * 4 + 4).min(nz)) {
-                            for j in (by * 4)..((by * 4 + 4).min(ny)) {
-                                for i in (bx * 4)..((bx * 4 + 4).min(nx)) {
-                                    let cid = i + nx * (j + ny * k);
-                                    let ux = 0.5
-                                        * (u_s[i + (nx + 1) * (j + ny * k)]
-                                            + u_s[i + 1 + (nx + 1) * (j + ny * k)]);
-                                    let vy = 0.5
-                                        * (v_s[i + nx * (j + (ny + 1) * k)]
-                                            + v_s[i + nx * (j + 1 + (ny + 1) * k)]);
-                                    let wz = 0.5
-                                        * (w_s[i + nx * (j + ny * k)]
-                                            + w_s[i + nx * (j + ny * (k + 1))]);
-                                    d_sum += dens[cid];
-                                    t_sum += temp[cid];
-                                    s_sum += (ux * ux + vy * vy + wz * wz).sqrt();
-                                    m_sum += mp_rho.map_or(1.2 + dens[cid].max(0.0), |r| r[cid])
-                                        * cell_vol;
-                                    cnt += 1;
+            for (fi, fluid_named) in world.fluids.iter().enumerate() {
+                let fluid = &fluid_named.domain.grid;
+                let (cfg, [nx, ny, nz]) = (&fluid.cfg, fluid.cfg.dims);
+                if fi == 0 {
+                    (self.grid.dims, self.grid.voxel_size, self.grid.origin) = (
+                        [nx as u32, ny as u32, nz as u32],
+                        cfg.voxel_size,
+                        cfg.origin,
+                    );
+                }
+                let ((bnx, bny, bnz), (dens, temp), (u_s, v_s, w_s)) = (
+                    (nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4)),
+                    (fluid.density_slice(), fluid.temperature_slice()),
+                    fluid.velocity_slices(),
+                );
+                let (mp_rho, cell_vol) = (
+                    fluid.multiphase().map(|m| m.rho.as_slice()),
+                    cfg.voxel_size.powi(3),
+                );
+                self.grid.cell_summary.reserve(bnx * bny * bnz);
+                for bz in 0..bnz {
+                    for by in 0..bny {
+                        for bx in 0..bnx {
+                            let (mut d_sum, mut t_sum, mut s_sum, mut m_sum, mut cnt) =
+                                (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
+                            for k in (bz * 4)..((bz * 4 + 4).min(nz)) {
+                                for j in (by * 4)..((by * 4 + 4).min(ny)) {
+                                    for i in (bx * 4)..((bx * 4 + 4).min(nx)) {
+                                        let cid = i + nx * (j + ny * k);
+                                        let ux = 0.5
+                                            * (u_s[i + (nx + 1) * (j + ny * k)]
+                                                + u_s[i + 1 + (nx + 1) * (j + ny * k)]);
+                                        let vy = 0.5
+                                            * (v_s[i + nx * (j + (ny + 1) * k)]
+                                                + v_s[i + nx * (j + 1 + (ny + 1) * k)]);
+                                        let wz = 0.5
+                                            * (w_s[i + nx * (j + ny * k)]
+                                                + w_s[i + nx * (j + ny * (k + 1))]);
+                                        d_sum += dens[cid];
+                                        t_sum += temp[cid];
+                                        s_sum += (ux * ux + vy * vy + wz * wz).sqrt();
+                                        m_sum += mp_rho.map_or(1.2 + dens[cid].max(0.0), |r| r[cid])
+                                            * cell_vol;
+                                        cnt += 1;
+                                    }
                                 }
                             }
+                            let inv_c = 1.0 / cnt.max(1) as f32;
+                            let (md, mt, ms) = (d_sum * inv_c, t_sum * inv_c, s_sum * inv_c);
+                            let is_act = md > 1e-4
+                                || ms > 1e-4
+                                || mp_rho.is_some_and(|_| m_sum > 2.4 * cell_vol * cnt as f32);
+                            total_active += u32::from(is_act);
+                            self.grid
+                                .cell_summary
+                                .push([md, mt, ms, if is_act { m_sum } else { 0.0 }]);
                         }
-                        let inv_c = 1.0 / cnt.max(1) as f32;
-                        let (md, mt, ms) = (d_sum * inv_c, t_sum * inv_c, s_sum * inv_c);
-                        let is_act = md > 1e-4
-                            || ms > 1e-4
-                            || mp_rho.is_some_and(|_| m_sum > 2.4 * cell_vol * cnt as f32);
-                        active += u32::from(is_act);
-                        self.grid
-                            .cell_summary
-                            .push([md, mt, ms, if is_act { m_sum } else { 0.0 }]);
                     }
                 }
             }
-            self.grid.active_bricks = active;
+            self.grid.active_bricks = total_active;
         }
 
         self.refresh_header(
@@ -560,6 +588,20 @@ impl WorldArena {
                         + half_extents[1] * half_extents[1]
                         + half_extents[2] * half_extents[2])
                         .sqrt() as f32,
+                ),
+                Collider::Capsule { radius, length } => (
+                    2u32,
+                    [radius as f32, length as f32, 0.0],
+                    (0.5 * length + radius) as f32,
+                ),
+                Collider::Cup {
+                    outer_radius,
+                    height,
+                    ..
+                } => (
+                    3u32,
+                    [outer_radius as f32, height as f32, outer_radius as f32],
+                    (outer_radius * outer_radius + height * height).sqrt() as f32,
                 ),
                 _ => (3u32, [0.1, 0.1, 0.1], 0.17),
             };

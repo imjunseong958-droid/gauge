@@ -105,6 +105,65 @@ pub struct TetState {
     pub velocities: Vec<V3>,
 }
 
+fn emit_hex_5_tets(even_parity: bool, c: [u32; 8], tets: &mut Vec<[u32; 4]>) {
+    let [c000, c100, c010, c110, c001, c101, c011, c111] = c;
+    if even_parity {
+        tets.extend_from_slice(&[
+            [c000, c100, c110, c101],
+            [c000, c110, c010, c011],
+            [c000, c001, c101, c011],
+            [c111, c110, c101, c011],
+            [c000, c110, c101, c011],
+        ]);
+    } else {
+        tets.extend_from_slice(&[
+            [c100, c110, c010, c111],
+            [c000, c100, c010, c001],
+            [c100, c101, c001, c111],
+            [c010, c011, c111, c001],
+            [c100, c010, c001, c111],
+        ]);
+    }
+}
+
+fn point_inside_surface_mesh(p: V3, positions: &[V3], tris: &[[u32; 3]]) -> bool {
+    // Slightly tilted +X ray avoids grazing axis-aligned box/grid edges and vertices.
+    let dir = [1.0, 1.37e-4, 2.71e-4];
+    let mut hits = 0usize;
+    for &[i0, i1, i2] in tris {
+        let (Some(&v0), Some(&v1), Some(&v2)) = (
+            positions.get(i0 as usize),
+            positions.get(i1 as usize),
+            positions.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let e1 = sub3(v1, v0);
+        let e2 = sub3(v2, v0);
+        let h = cross3(dir, e2);
+        let a = dot3(e1, h);
+        if a.abs() <= 1e-14 {
+            continue;
+        }
+        let f = 1.0 / a;
+        let s = sub3(p, v0);
+        let u = f * dot3(s, h);
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = cross3(s, e1);
+        let v = f * dot3(dir, q);
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = f * dot3(e2, q);
+        if t > 1e-9 {
+            hits += 1;
+        }
+    }
+    (hits & 1) == 1
+}
+
 impl TetMeshSpec {
     /// Construct a validated [`TetMeshSpec`], automatically orienting inverted rest tets to
     /// positive volume and computing per-vertex lumped volumes.
@@ -212,23 +271,153 @@ impl TetMeshSpec {
                         vid(i, j + 1, k + 1),
                         vid(i + 1, j + 1, k + 1),
                     );
-                    if ((i + j + k) & 1) == 0 {
-                        tets.extend_from_slice(&[
-                            [c000, c100, c110, c101],
-                            [c000, c110, c010, c011],
-                            [c000, c001, c101, c011],
-                            [c111, c110, c101, c011],
-                            [c000, c110, c101, c011],
-                        ]);
-                    } else {
-                        tets.extend_from_slice(&[
-                            [c100, c110, c010, c111],
-                            [c000, c100, c010, c001],
-                            [c100, c101, c001, c111],
-                            [c010, c011, c111, c001],
-                            [c100, c010, c001, c111],
-                        ]);
+                    emit_hex_5_tets(
+                        ((i + j + k) & 1) == 0,
+                        [c000, c100, c010, c110, c001, c101, c011, c111],
+                        &mut tets,
+                    );
+                }
+            }
+        }
+        Self::try_new(pts, tets, step_flicks)
+    }
+
+    /// Build a real 3D volumetric [`TetMeshSpec`] from a [`GeoTable`]:
+    /// - If `geo` already contains explicit non-degenerate 4-vertex tetrahedral primitives,
+    ///   constructs directly from those tetrahedra.
+    /// - Otherwise builds a conformal 5-tet-per-cell volumetric mesh sculpted to the interior of
+    ///   `geo`'s triangulated boundary (falling back to the full conformal AABB volume when the
+    ///   input mesh is open).
+    pub fn from_geo_table(geo: &GeoTable, step_flicks: i64) -> SimSolveResult<Self> {
+        if geo.positions.len() < 4 || step_flicks <= 0 {
+            return Err(SimSolveError::InvalidInput(
+                "TetMeshSpec::from_geo_table requires >= 4 positions and step_flicks > 0".to_owned(),
+            ));
+        }
+        if !geo.positions.iter().flatten().all(|v| v.is_finite()) {
+            return Err(SimSolveError::InvalidInput(
+                "TetMeshSpec::from_geo_table positions contain non-finite values".to_owned(),
+            ));
+        }
+
+        // 1. Direct path for explicit tetrahedral primitives (all 4-vert prims with non-zero 3D vol).
+        let prim_count = geo.prim_count();
+        if prim_count > 0 {
+            let mut explicit_tets = Vec::with_capacity(prim_count);
+            let mut all_valid_tets = true;
+            for p in 0..prim_count {
+                let Some(verts) = geo.prim_points(p) else {
+                    all_valid_tets = false;
+                    break;
+                };
+                if verts.len() != 4 {
+                    all_valid_tets = false;
+                    break;
+                }
+                let idx = [
+                    verts[0] as usize,
+                    verts[1] as usize,
+                    verts[2] as usize,
+                    verts[3] as usize,
+                ];
+                if idx.iter().any(|&v| v >= geo.positions.len()) {
+                    all_valid_tets = false;
+                    break;
+                }
+                let e1 = sub3(geo.positions[idx[1]], geo.positions[idx[0]]);
+                let e2 = sub3(geo.positions[idx[2]], geo.positions[idx[0]]);
+                let e3 = sub3(geo.positions[idx[3]], geo.positions[idx[0]]);
+                if dot3(e1, cross3(e2, e3)).abs() <= 1e-12 {
+                    all_valid_tets = false;
+                    break;
+                }
+                explicit_tets.push([verts[0], verts[1], verts[2], verts[3]]);
+            }
+            if all_valid_tets && !explicit_tets.is_empty() {
+                return Self::try_new(geo.positions.clone(), explicit_tets, step_flicks);
+            }
+        }
+
+        // 2. Conformal 5-tet-per-cell volumetric voxelization sculpted to surface interior.
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for &p in &geo.positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let mut size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let max_ext = size[0].max(size[1]).max(size[2]).max(1e-3);
+        let min_thick = (0.05 * max_ext).max(1e-3);
+        for k in 0..3 {
+            if size[k] < min_thick {
+                let c = 0.5 * (lo[k] + hi[k]);
+                lo[k] = c - 0.5 * min_thick;
+                hi[k] = c + 0.5 * min_thick;
+                size[k] = min_thick;
+            }
+        }
+        let dims = [0, 1, 2].map(|k| ((size[k] / max_ext) * 4.0).round().clamp(2.0, 4.0) as usize);
+        let [nx, ny, nz] = dims;
+        let tris = geo.triangulate_point_indices();
+
+        let mut active = vec![false; nx * ny * nz];
+        let mut active_count = 0usize;
+        if !tris.is_empty() {
+            for k in 0..nz {
+                let z = lo[2] + size[2] * ((k as f64 + 0.5) / nz as f64);
+                for j in 0..ny {
+                    let y = lo[1] + size[1] * ((j as f64 + 0.5) / ny as f64);
+                    for i in 0..nx {
+                        let x = lo[0] + size[0] * ((i as f64 + 0.5) / nx as f64);
+                        if point_inside_surface_mesh([x, y, z], &geo.positions, &tris) {
+                            active[(k * ny + j) * nx + i] = true;
+                            active_count += 1;
+                        }
                     }
+                }
+            }
+        }
+        if active_count == 0 {
+            return Self::box_grid(dims, size, lo, step_flicks);
+        }
+
+        let grid_verts = (nx + 1) * (ny + 1) * (nz + 1);
+        let mut remap = vec![u32::MAX; grid_verts];
+        let mut pts = Vec::new();
+        let mut tets = Vec::with_capacity(active_count * 5);
+        let mut get_vert = |i: usize, j: usize, k: usize| -> u32 {
+            let gid = (k * (ny + 1) + j) * (nx + 1) + i;
+            if remap[gid] == u32::MAX {
+                let id = pts.len() as u32;
+                remap[gid] = id;
+                pts.push([
+                    lo[0] + size[0] * (i as f64 / nx as f64),
+                    lo[1] + size[1] * (j as f64 / ny as f64),
+                    lo[2] + size[2] * (k as f64 / nz as f64),
+                ]);
+            }
+            remap[gid]
+        };
+
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    if !active[(k * ny + j) * nx + i] {
+                        continue;
+                    }
+                    let corners = [
+                        get_vert(i, j, k),
+                        get_vert(i + 1, j, k),
+                        get_vert(i, j + 1, k),
+                        get_vert(i + 1, j + 1, k),
+                        get_vert(i, j, k + 1),
+                        get_vert(i + 1, j, k + 1),
+                        get_vert(i, j + 1, k + 1),
+                        get_vert(i + 1, j + 1, k + 1),
+                    ];
+                    emit_hex_5_tets(((i + j + k) & 1) == 0, corners, &mut tets);
                 }
             }
         }

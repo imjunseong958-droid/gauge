@@ -4,8 +4,9 @@ use super::{name, numbers, places, read_number, read_numbers, Step};
 use crate::text::{number, quote, Fields};
 use kerf_model::world::physics::{GeoGraphSpec, Quat, Se3};
 use kerf_model::world::{
-    ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, MpmMaterialDecl,
-    PhysicsDomainSpec as D, PhysicsSystem, SensorDecl, SensorKind,
+    ColliderDecl, DiracCouplingKind, DiracPortDecl, EmitterDecl, EmitterKind, FluidAdvectionDecl,
+    FluidTurbulenceDecl, MpmIntegratorDecl, MpmMaterialDecl, PhysicsDomainSpec as D, PhysicsSystem,
+    SensorDecl, SensorKind,
 };
 use std::fmt::Write as _;
 
@@ -104,6 +105,9 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 damping,
                 use_ipc,
                 pinned_vertices,
+                area_density,
+                contact_margin,
+                self_collision,
             } => {
                 let _ = write!(
                     out,
@@ -117,6 +121,15 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     let pins: Vec<String> = pinned_vertices.iter().map(usize::to_string).collect();
                     let _ = write!(out, " pins={}", pins.join(","));
                 }
+                if let Some(rho) = area_density {
+                    let _ = write!(out, " area_density={}", number(*rho));
+                }
+                if let Some(margin) = contact_margin {
+                    let _ = write!(out, " margin={}", number(*margin));
+                }
+                if *self_collision {
+                    let _ = write!(out, " self_collision=true");
+                }
                 let _ = writeln!(out, " graph={}", gj(graph));
             }
             D::TetFem {
@@ -125,16 +138,26 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 youngs_modulus,
                 poisson_ratio,
                 density,
+                damping,
+                pinned_vertices,
             } => {
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "{p2}tet_fem {} youngs={} poisson={} density={} graph={}",
+                    "{p2}tet_fem {} youngs={} poisson={} density={}",
                     name(id),
                     number(*youngs_modulus),
                     number(*poisson_ratio),
                     number(*density),
-                    gj(graph)
                 );
+                if let Some(d) = damping {
+                    let _ = write!(out, " damping={}", number(*d));
+                }
+                if !pinned_vertices.is_empty() {
+                    let pins: Vec<String> =
+                        pinned_vertices.iter().map(ToString::to_string).collect();
+                    let _ = write!(out, " pins={}", pins.join(","));
+                }
+                let _ = writeln!(out, " graph={}", gj(graph));
             }
             D::Mpm {
                 id,
@@ -145,6 +168,12 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 origin,
                 density,
                 field_wrangle,
+                particle_spacing,
+                initial_velocity,
+                integrator,
+                flip_ratio,
+                boundary_friction,
+                cfl,
             } => {
                 let _ = write!(
                     out,
@@ -158,6 +187,24 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     numbers(origin),
                     number(*density)
                 );
+                if let Some(sp) = particle_spacing {
+                    let _ = write!(out, " spacing={}", number(*sp));
+                }
+                if *initial_velocity != [0.0; 3] {
+                    let _ = write!(out, " vel={}", numbers(initial_velocity));
+                }
+                if *integrator != MpmIntegratorDecl::ExplicitApic {
+                    let _ = write!(out, " integrator={}", quote(&integrator.format_spec()));
+                }
+                if *flip_ratio != 0.0 {
+                    let _ = write!(out, " flip={}", number(*flip_ratio));
+                }
+                if let Some(mu) = boundary_friction {
+                    let _ = write!(out, " friction={}", number(*mu));
+                }
+                if let Some(c) = cfl {
+                    let _ = write!(out, " cfl={}", number(*c));
+                }
                 if let Some(fw) = field_wrangle {
                     let _ = write!(out, " wrangle={}", quote(fw));
                 }
@@ -171,6 +218,12 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 buoyancy_beta,
                 vorticity_confinement,
                 field_wrangle,
+                advection,
+                turbulence,
+                open_top,
+                use_mgpcg,
+                density_dissipation,
+                temperature_cooling,
             } => {
                 let _ = write!(
                     out,
@@ -184,6 +237,24 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     number(*buoyancy_beta),
                     number(*vorticity_confinement)
                 );
+                if *advection != FluidAdvectionDecl::MacCormack {
+                    let _ = write!(out, " advection={}", quote(&advection.format_spec()));
+                }
+                if *turbulence != FluidTurbulenceDecl::LegacyVorticity {
+                    let _ = write!(out, " turbulence={}", quote(&turbulence.format_spec()));
+                }
+                if !*open_top {
+                    let _ = write!(out, " open_top=false");
+                }
+                if !*use_mgpcg {
+                    let _ = write!(out, " mgpcg=false");
+                }
+                if let Some(d) = density_dissipation {
+                    let _ = write!(out, " dissipation={}", number(*d));
+                }
+                if let Some(c) = temperature_cooling {
+                    let _ = write!(out, " cooling={}", number(*c));
+                }
                 if let Some(fw) = field_wrangle {
                     let _ = write!(out, " wrangle={}", quote(fw));
                 }
@@ -194,10 +265,22 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 urdf_xml,
                 base_pose,
                 initial_q,
+                use_hydroelastic,
+                enable_self_collision,
+                hydroelastic_modulus,
             } => {
                 let _ = write!(out, "{p2}articulation {} {}", name(id), fmt_pose(base_pose));
                 if !initial_q.is_empty() {
                     let _ = write!(out, " q0={}", numbers(initial_q));
+                }
+                if *use_hydroelastic {
+                    let _ = write!(out, " hydroelastic=true");
+                }
+                if *enable_self_collision {
+                    let _ = write!(out, " self_collision=true");
+                }
+                if let Some(e) = hydroelastic_modulus {
+                    let _ = write!(out, " hydro_modulus={}", number(*e));
                 }
                 if let Some(xml) = urdf_xml {
                     let _ = write!(out, " urdf={}", quote(xml));
@@ -212,9 +295,10 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                 stretch_compliance,
                 bend_compliance,
                 twist_compliance,
+                pinned_nodes,
             } => {
                 let pts: Vec<String> = points.iter().map(|p| numbers(p)).collect();
-                let _ = writeln!(
+                let _ = write!(
                     out,
                     "{p2}rod {} points={} radius={} density={} stretch={} bend={} twist={}",
                     name(id),
@@ -225,6 +309,11 @@ pub(super) fn print_physics(out: &mut String, phys: &PhysicsSystem, depth: usize
                     number(*bend_compliance),
                     number(*twist_compliance)
                 );
+                if !pinned_nodes.is_empty() {
+                    let pins: Vec<String> = pinned_nodes.iter().map(usize::to_string).collect();
+                    let _ = write!(out, " pins={}", pins.join(","));
+                }
+                out.push('\n');
             }
             D::AcousticCavity {
                 id,
@@ -406,6 +495,9 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                     .collect::<Step<Vec<_>>>()?,
                 _ => Vec::new(),
             };
+            let area_density = f.take_with("area_density", read_number)?;
+            let contact_margin = f.take_with("margin", read_number)?;
+            let self_collision = f.take_text("self_collision")?.is_some_and(|s| s == "true");
             let graph = parse_g(&mut f)?;
             f.finish(2)?;
             phys.domains.push(D::Cloth {
@@ -416,12 +508,23 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 damping,
                 use_ipc,
                 pinned_vertices,
+                area_density,
+                contact_margin,
+                self_collision,
             });
         }
         "tet_fem" => {
             let youngs_modulus = f.take_with("youngs", read_number)?.unwrap_or(5000.0);
             let poisson_ratio = f.take_with("poisson", read_number)?.unwrap_or(0.3);
             let density = f.take_with("density", read_number)?.unwrap_or(1000.0);
+            let damping = f.take_with("damping", read_number)?;
+            let pinned_vertices = match f.take_text("pins")? {
+                Some(s) if !s.is_empty() => s
+                    .split(',')
+                    .map(|p| p.parse::<usize>().map_err(|_| line.error(1, "bad pin")))
+                    .collect::<Step<Vec<_>>>()?,
+                _ => Vec::new(),
+            };
             let graph = parse_g(&mut f)?;
             f.finish(2)?;
             phys.domains.push(D::TetFem {
@@ -430,6 +533,8 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 youngs_modulus,
                 poisson_ratio,
                 density,
+                damping,
+                pinned_vertices,
             });
         }
         "mpm" => {
@@ -442,6 +547,15 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let voxel_size = f.take_with("voxel", read_number)?.unwrap_or(0.1);
             let origin = f.take_with("origin", places::<3>)?.unwrap_or([0.0; 3]);
             let density = f.take_with("density", read_number)?.unwrap_or(1000.0);
+            let particle_spacing = f.take_with("spacing", read_number)?;
+            let initial_velocity = f.take_with("vel", places::<3>)?.unwrap_or([0.0; 3]);
+            let integrator = match f.take_text("integrator")? {
+                Some(s) => MpmIntegratorDecl::parse_spec(s).map_err(|e| line.error(1, e))?,
+                None => MpmIntegratorDecl::ExplicitApic,
+            };
+            let flip_ratio = f.take_with("flip", read_number)?.unwrap_or(0.0);
+            let boundary_friction = f.take_with("friction", read_number)?;
+            let cfl = f.take_with("cfl", read_number)?;
             let field_wrangle = f.take_text("wrangle")?.map(str::to_owned);
             let graph = parse_g(&mut f)?;
             f.finish(2)?;
@@ -454,6 +568,12 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 origin,
                 density,
                 field_wrangle,
+                particle_spacing,
+                initial_velocity,
+                integrator,
+                flip_ratio,
+                boundary_friction,
+                cfl,
             });
         }
         "fluid" => {
@@ -462,6 +582,18 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let origin = f.take_with("origin", places::<3>)?.unwrap_or([0.0; 3]);
             let buoyancy_beta = f.take_with("buoyancy", read_number)?.unwrap_or(1.5);
             let vorticity_confinement = f.take_with("vorticity", read_number)?.unwrap_or(0.2);
+            let advection = match f.take_text("advection")? {
+                Some(s) => FluidAdvectionDecl::parse_spec(s).map_err(|e| line.error(1, e))?,
+                None => FluidAdvectionDecl::MacCormack,
+            };
+            let turbulence = match f.take_text("turbulence")? {
+                Some(s) => FluidTurbulenceDecl::parse_spec(s).map_err(|e| line.error(1, e))?,
+                None => FluidTurbulenceDecl::LegacyVorticity,
+            };
+            let open_top = f.take_text("open_top")?.is_none_or(|s| s != "false");
+            let use_mgpcg = f.take_text("mgpcg")?.is_none_or(|s| s != "false");
+            let density_dissipation = f.take_with("dissipation", read_number)?;
+            let temperature_cooling = f.take_with("cooling", read_number)?;
             let field_wrangle = f.take_text("wrangle")?.map(str::to_owned);
             f.finish(2)?;
             phys.domains.push(D::Fluid {
@@ -472,11 +604,20 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 buoyancy_beta,
                 vorticity_confinement,
                 field_wrangle,
+                advection,
+                turbulence,
+                open_top,
+                use_mgpcg,
+                density_dissipation,
+                temperature_cooling,
             });
         }
         "articulation" => {
             let base_pose = read_pose(&mut f)?;
             let initial_q = f.take_with("q0", read_numbers)?.unwrap_or_default();
+            let use_hydroelastic = f.take_text("hydroelastic")?.is_some_and(|s| s == "true");
+            let enable_self_collision = f.take_text("self_collision")?.is_some_and(|s| s == "true");
+            let hydroelastic_modulus = f.take_with("hydro_modulus", read_number)?;
             let urdf_xml = f.take_text("urdf")?.map(str::to_owned);
             f.finish(2)?;
             phys.domains.push(D::Articulation {
@@ -484,6 +625,9 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 urdf_xml,
                 base_pose,
                 initial_q,
+                use_hydroelastic,
+                enable_self_collision,
+                hydroelastic_modulus,
             });
         }
         "rod" => {
@@ -500,6 +644,13 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
             let stretch_compliance = f.take_with("stretch", read_number)?.unwrap_or(1e-4);
             let bend_compliance = f.take_with("bend", read_number)?.unwrap_or(1e-3);
             let twist_compliance = f.take_with("twist", read_number)?.unwrap_or(1e-3);
+            let pinned_nodes = match f.take_text("pins")? {
+                Some(s) if !s.is_empty() => s
+                    .split(',')
+                    .map(|p| p.parse::<usize>().map_err(|_| line.error(1, "bad pin")))
+                    .collect::<Step<Vec<_>>>()?,
+                _ => Vec::new(),
+            };
             f.finish(2)?;
             phys.domains.push(D::CosseratRod {
                 id,
@@ -509,6 +660,7 @@ pub(super) fn read_physics_entry(phys: &mut PhysicsSystem, word: &str, mut f: Fi
                 stretch_compliance,
                 bend_compliance,
                 twist_compliance,
+                pinned_nodes,
             });
         }
         "cavity" => {

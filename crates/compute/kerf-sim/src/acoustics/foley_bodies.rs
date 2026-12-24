@@ -383,6 +383,22 @@ pub fn collider_body_from_rigid(
             let (p, t, _) = build_rectangular_plate_mesh(4, 4, d, d, true);
             (p, t)
         }
+        crate::Collider::Capsule { radius, length } => {
+            let lx = (2.0 * radius).max(0.04);
+            let ly = (length + 2.0 * radius).max(0.04);
+            let (p, t, _) = build_rectangular_plate_mesh(4, 4, lx, ly, true);
+            (p, t)
+        }
+        crate::Collider::Cup {
+            outer_radius,
+            height,
+            ..
+        } => {
+            let lx = (2.0 * outer_radius).max(0.04);
+            let ly = height.max(0.04);
+            let (p, t, _) = build_rectangular_plate_mesh(4, 4, lx, ly, true);
+            (p, t)
+        }
         crate::Collider::TriangleMesh(tm) if !tm.triangles().is_empty() => {
             let mut vmap = std::collections::HashMap::<[i64; 3], u32>::new();
             let mut pos = Vec::new();

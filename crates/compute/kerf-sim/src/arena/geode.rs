@@ -1030,12 +1030,18 @@ mod tests {
         )
         .unwrap();
         let cloth_state = cloth_spec.initial_state();
-        coupled.cloth = Some((cloth_spec, cloth_state));
-        coupled.rods.push(CosseratRod::straight(
-            [0.0, 1.5, 0.0],
-            [0.4, 1.5, 0.0],
-            3,
-            CosseratRodConfig::default(),
+        coupled.cloths.push(crate::coupling::NamedDomain::new(
+            "cloth_0",
+            crate::coupling::CoupledClothDomain::new(cloth_spec, cloth_state),
+        ));
+        coupled.rods.push(crate::coupling::NamedDomain::new(
+            "rod_0",
+            CosseratRod::straight(
+                [0.0, 1.5, 0.0],
+                [0.4, 1.5, 0.0],
+                3,
+                CosseratRodConfig::default(),
+            ),
         ));
 
         let mut arena = WorldArena::new();
@@ -1330,7 +1336,10 @@ mod tests {
             velocity: [0.0, 1.5, 0.0],
         }];
         fluid.step(&em, 0.02);
-        world.fluid = Some(fluid);
+        world.fluids.push(crate::coupling::NamedDomain::new(
+            "plume",
+            crate::coupling::CoupledFluidDomain::new(fluid, Vec::new()),
+        ));
 
         let mut arena = WorldArena::new();
         arena.sync_from_coupled(&world, 1.0 / 60.0, 1, 1.0 / 60.0);
@@ -1443,7 +1452,13 @@ mod tests {
         )
         .unwrap();
         let coupled = CoupledMultiphysicsWorld {
-            cloth: Some((cloth_spec.clone(), cloth_spec.initial_state())),
+            cloths: vec![crate::coupling::NamedDomain::new(
+                "cloth_0",
+                crate::coupling::CoupledClothDomain::new(
+                    cloth_spec.clone(),
+                    cloth_spec.initial_state(),
+                ),
+            )],
             ..CoupledMultiphysicsWorld::default()
         };
         arena.sync_from_coupled(&coupled, 1.0 / 60.0, 0, 0.0);

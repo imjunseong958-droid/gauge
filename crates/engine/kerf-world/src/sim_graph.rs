@@ -30,7 +30,9 @@ use kerf_sim::accel::{
     default_physics_optimizer, physics_accelerator, OptimizeConfig, SolveContext, SolverBackendKind,
 };
 use kerf_sim::articulation::{ArticulationConfig, ArticulationState};
-use kerf_sim::coupling::{CoupledMultiphysicsWorld, DynamicSolid, SolidGeometry, SolidOwner};
+use kerf_sim::coupling::{
+    CoupledMultiphysicsWorld, DynamicSolid, NamedDomain, SolidGeometry, SolidOwner,
+};
 use kerf_sim::fluid::{FluidConfig, FluidEmitter, FluidGrid};
 use kerf_sim::fracture::{FractureSimConfig, FractureWorld};
 use kerf_sim::ipc::{step_surface_ipc, IpcConfig, IpcObstacle};
@@ -51,8 +53,8 @@ use crate::volume::{render_sparse_volume_exr, VolumeRenderConfig, VolumeRenderSt
 mod coupled;
 pub(crate) use coupled::Continua;
 pub use coupled::{
-    CoupledClothSpec, CoupledRodSpec, FluidAdvectionSpec, FluidTurbulenceSpec, LoopConstraintSpec,
-    TetFemSpec,
+    seed_capsule_mesh, seed_cup_mesh, CoupledClothSpec, CoupledFractureSpec, CoupledRodSpec,
+    CoupledTetFemSpec, FluidAdvectionSpec, FluidTurbulenceSpec, LoopConstraintSpec, TetFemSpec,
 };
 
 /// The flicks one of a frame's `substeps` takes at `fps`: the whole number of them nearest to
@@ -735,48 +737,7 @@ pub enum CoupledShapeSpec {
     },
 }
 
-pub use coupled::MpmIntegratorSpec;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CoupledMpmSpec {
-    pub graph: GeoGraphSpec,
-    #[serde(default)]
-    pub material: MpmMaterialSpec,
-    #[serde(default = "default_mpm_dims")]
-    pub dims: [usize; 3],
-    #[serde(default = "default_mpm_voxel_size")]
-    pub voxel_size: f64,
-    #[serde(default = "default_mpm_origin")]
-    pub origin: [f64; 3],
-    #[serde(default = "default_mpm_particle_spacing")]
-    pub particle_spacing: f64,
-    #[serde(default = "default_mpm_density")]
-    pub density: f64,
-    #[serde(default)]
-    pub initial_velocity: [f64; 3],
-    #[serde(default)]
-    pub integrator: MpmIntegratorSpec,
-    #[serde(default)]
-    pub flip_ratio: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CoupledFluidSpec {
-    #[serde(default = "default_fluid_dims")]
-    pub dims: [usize; 3],
-    #[serde(default = "default_fluid_voxel_size")]
-    pub voxel_size: f32,
-    #[serde(default = "default_fluid_origin")]
-    pub origin: [f32; 3],
-    #[serde(default = "default_buoyancy_beta")]
-    pub buoyancy_beta: f32,
-    #[serde(default)]
-    pub emitters: Vec<FluidEmitterSpec>,
-    #[serde(default)]
-    pub advection: FluidAdvectionSpec,
-    #[serde(default)]
-    pub turbulence: FluidTurbulenceSpec,
-}
+pub use coupled::{CoupledFluidSpec, CoupledMpmSpec, MpmIntegratorSpec};
 
 fn default_pd_kp() -> f64 {
     120.0
@@ -2114,26 +2075,31 @@ fn run_sim_request_with_loader(
                             half_extents,
                             s.mass,
                         ),
-                        CoupledShapeSpec::Capsule { radius, length } => RigidBody::dynamic_box(
+                        CoupledShapeSpec::Capsule { radius, length } => RigidBody::dynamic_capsule(
                             s.position,
                             s.linear_velocity,
-                            [radius, 0.5 * length + radius, radius],
+                            radius,
+                            length,
                             s.mass,
                         ),
                         CoupledShapeSpec::Cup {
                             outer_radius,
+                            inner_radius,
                             height,
-                            ..
-                        } => RigidBody::dynamic_box(
+                            bottom_thickness,
+                        } => RigidBody::dynamic_cup(
                             s.position,
                             s.linear_velocity,
-                            [outer_radius, 0.5 * height, outer_radius],
+                            outer_radius,
+                            inner_radius,
+                            height,
+                            bottom_thickness,
                             s.mass,
                         ),
                     };
                     rb.friction = s.friction;
                     rb.twist.omega = s.angular_velocity;
-                    world.rigid_bodies.push(rb);
+                    world.add_rigid_body_named(name.clone(), rb);
                     rb_names.push(name);
                     rb_shapes.push(s.shape.clone());
                 }
@@ -2149,23 +2115,49 @@ fn run_sim_request_with_loader(
                         ..ArticulationConfig::default()
                     },
                 );
-                world.articulations.push(art);
+                world
+                    .articulations
+                    .push(NamedDomain::new("articulation_0", art));
             }
 
             let step_flicks = substep_flicks(fps, substeps);
-            let cloth_base_geo = Continua {
-                mpm: mpm.as_deref(),
-                fluid: fluid.as_deref(),
-                cloth: cloth.as_deref(),
-                rods,
+            let mpm_v: Vec<_> = mpm
+                .as_deref()
+                .map(|m| NamedDomain::new("mpm_0", m.clone()))
+                .into_iter()
+                .collect();
+            let fluid_v: Vec<_> = fluid
+                .as_deref()
+                .map(|f| NamedDomain::new("fluid_0", f.clone()))
+                .into_iter()
+                .collect();
+            let cloth_v: Vec<_> = cloth
+                .as_deref()
+                .map(|c| NamedDomain::new("cloth_0", c.clone()))
+                .into_iter()
+                .collect();
+            let rod_v: Vec<_> = rods
+                .iter()
+                .enumerate()
+                .map(|(i, r)| NamedDomain::new(format!("rod_{i}"), r.clone()))
+                .collect();
+            let built = Continua {
+                mpms: &mpm_v,
+                fluids: &fluid_v,
+                cloths: &cloth_v,
+                rods: &rod_v,
+                fractures: &[],
+                tet_fems: &[],
             }
             .put_into(&mut world, step_flicks, "coupled")?;
+            let cloth_base_geo = built.cloth_rests.into_iter().next();
             if !phs_ports.is_empty()
-                && let Some((_, cloth_st)) = &world.cloth
+                && let Some(c0) = world.cloths.first()
             {
                 let body_pos: Vec<[f64; 3]> =
                     world.rigid_bodies.iter().map(|b| b.pose.trans).collect();
-                world.phs_ports = build_coupling_ports(phs_ports, &body_pos, &cloth_st.positions)?;
+                world.phs_ports =
+                    build_coupling_ports(phs_ports, &body_pos, &c0.domain.state.positions)?;
             }
 
             let mut max_speed = 0.0f64;
@@ -2177,7 +2169,7 @@ fn run_sim_request_with_loader(
             let mut art_tracks: Vec<Vec<MatrixTrack>> = world
                 .articulations
                 .iter()
-                .map(|art| vec![Vec::with_capacity(frames); art.skeleton.joints.len()])
+                .map(|art| vec![Vec::with_capacity(frames); art.domain.skeleton.joints.len()])
                 .collect();
 
             for f in 0..frames {
@@ -2191,8 +2183,8 @@ fn run_sim_request_with_loader(
                         UsdTransform::matrix_from_se3(rb.pose.trans, [q.x, q.y, q.z, q.w]),
                     ));
                 }
-                for (ai, art) in world.articulations.iter().enumerate() {
-                    for (li, pose) in art.link_poses().iter().enumerate() {
+                for (ai, art_named) in world.articulations.iter().enumerate() {
+                    for (li, pose) in art_named.domain.link_poses().iter().enumerate() {
                         min_y = min_y.min(pose.trans[1]);
                         let q = pose.rot;
                         art_tracks[ai][li].push((
@@ -2201,22 +2193,23 @@ fn run_sim_request_with_loader(
                         ));
                     }
                 }
-                if let Some((_, cloth_st)) = &world.cloth {
+                for cloth_named in &world.cloths {
+                    let cloth_st = &cloth_named.domain.state;
                     for (p, v) in cloth_st.positions.iter().zip(&cloth_st.velocities) {
                         min_y = min_y.min(p[1]);
                         max_speed = max_speed.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
                     }
                 }
-                if let Some(mpm_ref) = &world.mpm {
-                    for p in mpm_ref.particles() {
+                for mpm_named in &world.mpms {
+                    for p in mpm_named.domain.particles() {
                         min_y = min_y.min(p.pos[1]);
                         let s = (p.vel[0] * p.vel[0] + p.vel[1] * p.vel[1] + p.vel[2] * p.vel[2])
                             .sqrt();
                         max_speed = max_speed.max(s);
                     }
                 }
-                for rod in &world.rods {
-                    for p in &rod.positions {
+                for rod_named in &world.rods {
+                    for p in &rod_named.domain.positions {
                         min_y = min_y.min(p[1]);
                     }
                 }
@@ -2233,36 +2226,37 @@ fn run_sim_request_with_loader(
 
             let mut final_positions: Vec<[f64; 3]> =
                 world.rigid_bodies.iter().map(|b| b.pose.trans).collect();
-            if let Some((_, cloth_st)) = &world.cloth
-                && !cloth_st.positions.is_empty()
-            {
-                let inv_n = 1.0 / cloth_st.positions.len() as f64;
-                let mut com = [0.0; 3];
-                for p in &cloth_st.positions {
-                    com[0] += p[0] * inv_n;
-                    com[1] += p[1] * inv_n;
-                    com[2] += p[2] * inv_n;
+            for cloth_named in &world.cloths {
+                let cloth_st = &cloth_named.domain.state;
+                if !cloth_st.positions.is_empty() {
+                    let inv_n = 1.0 / cloth_st.positions.len() as f64;
+                    let mut com = [0.0; 3];
+                    for p in &cloth_st.positions {
+                        com[0] += p[0] * inv_n;
+                        com[1] += p[1] * inv_n;
+                        com[2] += p[2] * inv_n;
+                    }
+                    final_positions.push(com);
                 }
-                final_positions.push(com);
             }
-            if let Some(mpm_ref) = &world.mpm {
-                final_positions.push(mpm_ref.stats(0).center_of_mass);
+            for mpm_named in &world.mpms {
+                final_positions.push(mpm_named.domain.stats(0).center_of_mass);
             }
-            for rod in &world.rods {
-                if let Some(&tip) = rod.positions.last() {
+            for rod_named in &world.rods {
+                if let Some(&tip) = rod_named.domain.positions.last() {
                     final_positions.push(tip);
                 }
             }
 
             let active_volume_blocks = world
-                .fluid
-                .as_ref()
-                .map(|g| g.extract_sparse_volumes(1e-3).0.active_block_count())
+                .fluids
+                .first()
+                .map(|g| g.domain.grid.extract_sparse_volumes(1e-3).0.active_block_count())
                 .or_else(|| {
                     world
-                        .mpm
-                        .as_ref()
-                        .map(|m| m.extract_density_volume().active_block_count())
+                        .mpms
+                        .first()
+                        .map(|m| m.domain.extract_density_volume().active_block_count())
                 });
 
             let (usd_out, usd_bytes) = if let Some(rel) = &req.usd_out {
@@ -2288,7 +2282,7 @@ fn run_sim_request_with_loader(
                     for (li, track) in links.into_iter().enumerate() {
                         let mut link_xform = UsdXform::new(format!("link_{li}"));
                         link_xform.transform = UsdTransform::TimeSampledMatrices(track);
-                        if let Some(col) = world.articulations[ai].skeleton.joints[li].collider {
+                        if let Some(col) = world.articulations[ai].domain.skeleton.joints[li].collider {
                             let proxy = match col.shape {
                                 kerf_geom::skel::LinkShape::Sphere { radius } => {
                                     kerf_geom::sop::seed_sphere(radius.max(1e-3), 1)
@@ -2304,14 +2298,7 @@ fn run_sim_request_with_loader(
                                     )
                                 }
                                 kerf_geom::skel::LinkShape::Capsule { radius, length } => {
-                                    kerf_geom::sop::seed_box(
-                                        [
-                                            (radius * 2.0).max(1e-3),
-                                            (length + 2.0 * radius).max(1e-3),
-                                            (radius * 2.0).max(1e-3),
-                                        ],
-                                        [1, 1, 1],
-                                    )
+                                    seed_capsule_mesh(radius, length)
                                 }
                             };
                             if let Ok(geo) = proxy {
@@ -2324,26 +2311,32 @@ fn run_sim_request_with_loader(
                     }
                     stage.children.push(UsdPrim::Xform(art_xform));
                 }
-                if let (Some(mut cgeo), Some((_, cloth_st))) = (cloth_base_geo, &world.cloth) {
-                    cgeo.positions = cloth_st.positions.clone();
+                if let (Some(mut cgeo), Some(c0)) = (cloth_base_geo, world.cloths.first()) {
+                    cgeo.positions = c0.domain.state.positions.clone();
                     let _ = cgeo.compute_normals();
                     stage
                         .children
                         .push(UsdPrim::Mesh(UsdMesh::from_geo("cloth_surface", cgeo)));
                 }
-                if let Some(mpm_ref) = &world.mpm
-                    && !mpm_ref.particles().is_empty()
-                {
-                    let vox = (mpm_ref.config().voxel_size * 0.9).max(0.02);
-                    let rad = (vox * 1.35).max(0.025);
-                    if let Ok(surf) = mpm_ref.reconstruct_surface_geo(vox, rad) {
-                        stage
-                            .children
-                            .push(UsdPrim::Mesh(UsdMesh::from_geo("mpm_surface", surf)));
+                for (mi, mpm_named) in world.mpms.iter().enumerate() {
+                    let mpm_ref = &mpm_named.domain;
+                    if !mpm_ref.particles().is_empty() {
+                        let vox = (mpm_ref.config().voxel_size * 0.9).max(0.02);
+                        let rad = (vox * 1.35).max(0.025);
+                        if let Ok(surf) = mpm_ref.reconstruct_surface_geo(vox, rad) {
+                            let mname = if mi == 0 {
+                                "mpm_surface".to_owned()
+                            } else {
+                                format!("mpm_surface_{mi}")
+                            };
+                            stage
+                                .children
+                                .push(UsdPrim::Mesh(UsdMesh::from_geo(mname, surf)));
+                        }
                     }
                 }
-                for (ri, rod) in world.rods.iter().enumerate() {
-                    if let Ok(geo) = rod.to_geo_table() {
+                for (ri, rod_named) in world.rods.iter().enumerate() {
+                    if let Ok(geo) = rod_named.domain.to_geo_table() {
                         stage.children.push(UsdPrim::Curves(UsdCurves::from_geo(
                             format!("rod_{ri}"),
                             geo,
@@ -2359,8 +2352,12 @@ fn run_sim_request_with_loader(
             let piece_count = world.rigid_bodies.len()
                 + world.extra_solids.len()
                 + world.articulations.len()
-                + usize::from(world.cloth.is_some())
-                + world.mpm.as_ref().map_or(0, |m| m.particles().len())
+                + world.cloths.len()
+                + world
+                    .mpms
+                    .iter()
+                    .map(|m| m.domain.particles().len())
+                    .sum::<usize>()
                 + world.rods.len();
 
             Ok(SimReport {
@@ -2636,20 +2633,23 @@ fn sanitize_usd_name(raw: &str, fallback: &str) -> String {
 fn coupled_shape_proxy_geo(
     shape: &CoupledShapeSpec,
 ) -> std::result::Result<GeoTable, kerf_geom::geo::GeoError> {
-    let box_of = |x: f64, y: f64, z: f64| {
-        kerf_geom::sop::seed_box([x.max(1e-4), y.max(1e-4), z.max(1e-4)], [1, 1, 1])
-    };
     match *shape {
         CoupledShapeSpec::Sphere { radius } => kerf_geom::sop::seed_sphere(radius.max(1e-4), 1),
-        CoupledShapeSpec::Box { half_extents: h } => box_of(h[0] * 2.0, h[1] * 2.0, h[2] * 2.0),
-        CoupledShapeSpec::Capsule { radius, length } => {
-            box_of(radius * 2.0, length + radius * 2.0, radius * 2.0)
-        }
+        CoupledShapeSpec::Box { half_extents: h } => kerf_geom::sop::seed_box(
+            [
+                (h[0] * 2.0).max(1e-4),
+                (h[1] * 2.0).max(1e-4),
+                (h[2] * 2.0).max(1e-4),
+            ],
+            [1, 1, 1],
+        ),
+        CoupledShapeSpec::Capsule { radius, length } => seed_capsule_mesh(radius, length),
         CoupledShapeSpec::Cup {
             outer_radius,
+            inner_radius,
             height,
-            ..
-        } => box_of(outer_radius * 2.0, height, outer_radius * 2.0),
+            bottom_thickness,
+        } => seed_cup_mesh(outer_radius, inner_radius, height, bottom_thickness),
     }
 }
 

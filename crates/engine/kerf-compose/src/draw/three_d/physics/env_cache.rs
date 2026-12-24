@@ -32,8 +32,8 @@ const MAX_CHECKPOINTS: usize = 32;
 #[derive(Clone, Debug)]
 pub(in crate::draw) struct SimEnvFrameSample {
     pub soup: SceneMeshSoup,
-    pub fluid: Option<(SparseVolume, SparseVolume)>,
-    pub mpm_density: Option<SparseVolume>,
+    pub fluids: Vec<(SparseVolume, SparseVolume)>,
+    pub mpm_densities: Vec<SparseVolume>,
     pub ground_y: f64,
     pub light_dir: [f64; 3],
     pub light_color: [f32; 3],
@@ -182,8 +182,8 @@ impl SimEnvTimelineCache {
         let tick = self.tick_for(at);
         let (
             soup,
-            fluid,
-            mpm_density,
+            fluids,
+            mpm_densities,
             ground_y,
             light_dir,
             light_color,
@@ -193,7 +193,7 @@ impl SimEnvTimelineCache {
         ) = {
             let env = self.env_at_tick(tick)?;
             let soup = env.build_scene_soup().ok()?;
-            let (fluid, mpm_density) = env.extract_volume_fields();
+            let (fluids, mpm_densities) = env.extract_volume_fields();
             let cam_pose = env
                 .resolved_camera_poses()
                 .first()
@@ -213,8 +213,8 @@ impl SimEnvTimelineCache {
             ];
             (
                 soup,
-                fluid,
-                mpm_density,
+                fluids,
+                mpm_densities,
                 env.spec.ground_y,
                 env.active_light_dir(),
                 light_color,
@@ -230,8 +230,8 @@ impl SimEnvTimelineCache {
         };
         Some(SimEnvFrameSample {
             soup,
-            fluid,
-            mpm_density,
+            fluids,
+            mpm_densities,
             ground_y,
             light_dir,
             light_color,
@@ -542,7 +542,7 @@ pub(in crate::draw) fn render_sim_env_pass(
                     out.px[4 * i + 3] = 1.0;
                 }
             }
-            if let Some((ref rho, ref temp)) = sample.fluid {
+            for (rho, temp) in &sample.fluids {
                 let (vrgba, vdepth) = raymarch_metric_volume(
                     sample,
                     rho,
@@ -554,7 +554,7 @@ pub(in crate::draw) fn render_sim_env_pass(
                 );
                 composite_volume_over(&mut out, &mut aov.depth, &vrgba, &vdepth);
             }
-            if let Some(ref mpm_rho) = sample.mpm_density {
+            for mpm_rho in &sample.mpm_densities {
                 let (vrgba, vdepth) = raymarch_metric_volume(
                     sample,
                     mpm_rho,

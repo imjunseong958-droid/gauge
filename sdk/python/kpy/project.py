@@ -811,14 +811,29 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             pins = d.get("pins") or ()
             if pins:
                 line += " pins=" + ",".join(str(int(v)) for v in pins)
+            area_density = d.get("area_density")
+            if area_density is not None:
+                line += f" area_density={_world_num(area_density)}"
+            margin = d.get("margin") if d.get("margin") is not None else d.get("contact_margin")
+            if margin is not None:
+                line += f" margin={_world_num(margin)}"
+            if d.get("self_collision"):
+                line += " self_collision=true"
             line += f" graph={_gj(d['graph'])}"
             lines.append(line)
         elif kind == "tet_fem":
-            lines.append(
+            line = (
                 f"{p2}tet_fem {did} youngs={_world_num(d.get('youngs', 5000.0))}"
                 f" poisson={_world_num(d.get('poisson', 0.3))} density={_world_num(d.get('density', 1000.0))}"
-                f" graph={_gj(d['graph'])}"
             )
+            damping = d.get("damping")
+            if damping is not None:
+                line += f" damping={_world_num(damping)}"
+            pins = d.get("pins") if d.get("pins") is not None else d.get("pinned_vertices")
+            if pins:
+                line += " pins=" + ",".join(str(int(v)) for v in pins)
+            line += f" graph={_gj(d['graph'])}"
+            lines.append(line)
         elif kind == "mpm":
             dims = d.get("dims", (16, 16, 16))
             line = (
@@ -827,6 +842,26 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
                 f" voxel={_world_num(d.get('voxel', 0.1))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
                 f" density={_world_num(d.get('density', 1000.0))}"
             )
+            spacing = d.get("spacing") if d.get("spacing") is not None else d.get("particle_spacing")
+            if spacing is not None:
+                line += f" spacing={_world_num(spacing)}"
+            vel = d.get("vel") if d.get("vel") is not None else d.get("initial_velocity")
+            if vel is not None and any(float(c) != 0.0 for c in vel):
+                line += f" vel={_world_nums(vel)}"
+            integrator = d.get("integrator")
+            if integrator is not None:
+                integ_s = integrator.format_spec() if hasattr(integrator, "format_spec") else str(integrator).strip()
+                if integ_s and integ_s.lower() != "explicit_apic":
+                    line += f" integrator={_quote(integ_s)}"
+            flip = d.get("flip") if d.get("flip") is not None else d.get("flip_ratio")
+            if flip is not None and float(flip) != 0.0:
+                line += f" flip={_world_num(flip)}"
+            friction = d.get("friction") if d.get("friction") is not None else d.get("boundary_friction")
+            if friction is not None:
+                line += f" friction={_world_num(friction)}"
+            cfl = d.get("cfl")
+            if cfl is not None:
+                line += f" cfl={_world_num(cfl)}"
             if d.get("wrangle"):
                 line += f" wrangle={_quote(str(d['wrangle']))}"
             line += f" graph={_gj(d['graph'])}"
@@ -838,6 +873,31 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
                 f" voxel={_world_num(d.get('voxel', 0.1))} origin={_world_nums(d.get('origin', (0.0, 0.0, 0.0)))}"
                 f" buoyancy={_world_num(d.get('buoyancy', 1.5))} vorticity={_world_num(d.get('vorticity', 0.2))}"
             )
+            advection = d.get("advection")
+            if advection is not None:
+                adv_s = advection.format_spec() if hasattr(advection, "format_spec") else str(advection).strip()
+                if adv_s and adv_s.lower() != "maccormack":
+                    line += f" advection={_quote(adv_s)}"
+            turbulence = d.get("turbulence")
+            if turbulence is not None:
+                turb_s = turbulence.format_spec() if hasattr(turbulence, "format_spec") else str(turbulence).strip()
+                if turb_s and turb_s.lower() != "legacy_vorticity":
+                    line += f" turbulence={_quote(turb_s)}"
+            if not bool(d.get("open_top", True)):
+                line += " open_top=false"
+            mgpcg = d.get("mgpcg") if "mgpcg" in d else d.get("use_mgpcg", True)
+            if not bool(mgpcg):
+                line += " mgpcg=false"
+            dissipation = (
+                d.get("dissipation") if d.get("dissipation") is not None else d.get("density_dissipation")
+            )
+            if dissipation is not None:
+                line += f" dissipation={_world_num(dissipation)}"
+            cooling = (
+                d.get("cooling") if d.get("cooling") is not None else d.get("temperature_cooling")
+            )
+            if cooling is not None:
+                line += f" cooling={_world_num(cooling)}"
             if d.get("wrangle"):
                 line += f" wrangle={_quote(str(d['wrangle']))}"
             lines.append(line)
@@ -846,16 +906,29 @@ def _physics_lines(phys: dict[str, Any], depth: int) -> list[str]:
             q0 = d.get("q0") or ()
             if q0:
                 line += f" q0={_world_nums(q0)}"
+            if d.get("hydroelastic") or d.get("use_hydroelastic"):
+                line += " hydroelastic=true"
+            if d.get("self_collision") or d.get("enable_self_collision"):
+                line += " self_collision=true"
+            hydro_modulus = (
+                d.get("hydro_modulus") if d.get("hydro_modulus") is not None else d.get("hydroelastic_modulus")
+            )
+            if hydro_modulus is not None:
+                line += f" hydro_modulus={_world_num(hydro_modulus)}"
             if d.get("urdf"):
                 line += f" urdf={_quote(str(d['urdf']))}"
             lines.append(line)
         elif kind == "rod":
             pts = ";".join(_world_nums(pt) for pt in (d.get("points") or ()))
-            lines.append(
+            line = (
                 f"{p2}rod {did} points={_quote(pts)} radius={_world_num(d.get('radius', 0.01))}"
                 f" density={_world_num(d.get('density', 1200.0))} stretch={_world_num(d.get('stretch', 1e-4))}"
                 f" bend={_world_num(d.get('bend', 1e-3))} twist={_world_num(d.get('twist', 1e-3))}"
             )
+            pins = d.get("pins") if d.get("pins") is not None else d.get("pinned_nodes")
+            if pins:
+                line += " pins=" + ",".join(str(int(v)) for v in pins)
+            lines.append(line)
         elif kind == "cavity":
             dims = d.get("dims", (8, 8, 8))
             lines.append(

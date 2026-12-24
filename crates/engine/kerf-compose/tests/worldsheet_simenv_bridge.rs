@@ -94,6 +94,9 @@ fn build_unified_metric_project() -> (Project, World) {
                 urdf_xml: Some(MINI_ARM_URDF.to_owned()),
                 base_pose: Se3::from_translation([-0.6, 0.08, -0.15]),
                 initial_q: vec![0.35],
+                use_hydroelastic: false,
+                enable_self_collision: false,
+                hydroelastic_modulus: None,
             },
             // Coupled MPM liquid blob.
             PhysicsDomainSpec::Mpm {
@@ -109,6 +112,12 @@ fn build_unified_metric_project() -> (Project, World) {
                 origin: [-0.4, 0.0, -0.4],
                 density: 1000.0,
                 field_wrangle: None,
+                particle_spacing: None,
+                initial_velocity: [0.0; 3],
+                integrator: kerf_model::world::MpmIntegratorDecl::ExplicitApic,
+                flip_ratio: 0.0,
+                boundary_friction: None,
+                cfl: None,
             },
             // Coupled Eulerian smoke plume.
             PhysicsDomainSpec::Fluid {
@@ -119,6 +128,12 @@ fn build_unified_metric_project() -> (Project, World) {
                 buoyancy_beta: 1.5,
                 vorticity_confinement: 0.2,
                 field_wrangle: None,
+                advection: kerf_model::world::FluidAdvectionDecl::MacCormack,
+                turbulence: kerf_model::world::FluidTurbulenceDecl::LegacyVorticity,
+                open_top: true,
+                use_mgpcg: true,
+                density_dissipation: None,
+                temperature_cooling: None,
             },
             // Acoustic cavity for 5-Atom / room coupling.
             PhysicsDomainSpec::AcousticCavity {

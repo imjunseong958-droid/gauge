@@ -1,9 +1,10 @@
-//! DAW & Perceptual Performance Bridge over `kerf-sim::acoustics`.
+//! Layer-E Editorial & Perceptual ERB Bridge over `kerf-sim::acoustics` (Layer P).
 //!
-//! All 5-Atom Exterior-GENERIC acoustic physics, DEC modal compilers, 3-Band Hybrid Room
-//! Acoustics, and Flicks-exact Multirate Dirac couplers now live in [`kerf_sim::acoustics`].
-//! This module retains only perceptual ERB performance fitting ([`perform`]) and `.kerf` DAW
-//! clip lowering (`daw_clip`), re-exporting the unified kernel from `kerf-sim`.
+//! All 5-Atom Exterior-GENERIC physics (`AtomStorage`/`Storage`, `AtomWaveLine`/`WaveLine`,
+//! `AtomCochainField`/`ModalField`, `AtomPortLaw`/`PortLaw`, `AtomDiracPort`/`Junction`),
+//! DEC modal compilers, 3-Band Hybrid Room Acoustics, and Flicks-exact Multirate Dirac couplers
+//! live in `kerf-sim` (`port_hamiltonian` + `acoustics`). This Layer-E module retains only
+//! perceptual ERB timbre fitting (`perform`) and timeline `audio.atomic` clip lowering.
 
 mod daw_clip;
 mod perform;

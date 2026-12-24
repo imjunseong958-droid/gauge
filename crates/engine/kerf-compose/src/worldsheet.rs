@@ -336,24 +336,39 @@ impl CompiledWorldsheet {
             };
             p.extract_foley_for(req_seq_id, seq.duration(), mat, warp_ov)
         };
+        let world_audio_planned = planned.clone();
+        let world_audio_top_id = self.sequence().id.clone();
+        let world_audio_warp_ov = top_warp_override.cloned();
+        let world_audio_provider =
+            move |req_seq_id: &str, obs_dur: Time| -> Option<Arc<Vec<f32>>> {
+                let p = world_audio_planned.as_deref()?;
+                let warp_ov = if req_seq_id == world_audio_top_id.as_str() {
+                    world_audio_warp_ov.as_ref()
+                } else {
+                    None
+                };
+                p.extract_world_audio_for(req_seq_id, obs_dur, warp_ov)
+            };
         if lenient {
-            let (program, left) = kerf_audio::Program::lenient_in_dir_with_providers(
+            let (program, left) = kerf_audio::Program::lenient_in_dir_with_world_audio(
                 &self.project,
                 &self.catalog,
                 Some(seq_id),
                 self.base_dir.as_deref(),
                 Some(&foley_provider),
                 acoustic_provider,
+                Some(&world_audio_provider),
             )?;
             Ok((program.with_scene_digest(scene_digest), left))
         } else {
-            let program = kerf_audio::Program::new_in_dir_with_providers(
+            let program = kerf_audio::Program::new_in_dir_with_world_audio(
                 &self.project,
                 &self.catalog,
                 Some(seq_id),
                 self.base_dir.as_deref(),
                 Some(&foley_provider),
                 acoustic_provider,
+                Some(&world_audio_provider),
             )?;
             Ok((program.with_scene_digest(scene_digest), Vec::new()))
         }
@@ -1245,5 +1260,134 @@ sequence main rate=30 size=160x90 audio=48000
             .expect("step SimEnv from CompiledWorldsheet");
         assert!(step.obs.time_sec > 0.0);
         assert_eq!(rt.physics_tick_and_time().map(|(t, _)| t), Some(1));
+    }
+
+    #[test]
+    fn post_daw_world_acoustic_body_and_circuit_stream_into_compiled_worldsheet_sound() {
+        use kerf_geom::lie::Se3;
+        use kerf_model::time::FLICKS_PER_SECOND;
+        use kerf_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+            DiracCouplingKind, DiracPortDecl, PhysicsDomainSpec, PhysicsSystem, SensorDecl,
+            SensorKind,
+        };
+
+        let mut project = kerf_lang::parse_document(
+            r#"kerf 1
+
+sequence main rate=30 size=160x90 audio=48000
+  track v1 video
+    clip bg gen=solid@1 at=0s dur=0.5s
+"#,
+            Catalog::builtin(),
+        )
+        .expect("parse base sequence")
+        .project;
+        let mut world = kerf_model::World::metric_y_up();
+        world.fps = Some(30.0);
+        world.seconds = Some(0.5);
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, 0.0, 0.0],
+            ground_y: None,
+            substeps: 2,
+            domains: vec![
+                PhysicsDomainSpec::AcousticBody {
+                    id: "cello".to_owned(),
+                    pose: Se3::from_translation([0.8, 0.5, 0.0]),
+                    graph_json: "{}".to_owned(),
+                    material: "wood".to_owned(),
+                },
+                PhysicsDomainSpec::AnalogCircuit {
+                    id: "moog".to_owned(),
+                    pose: Se3::from_translation([-0.6, 0.5, 0.0]),
+                    graph_json: "{}".to_owned(),
+                },
+                PhysicsDomainSpec::AcousticCavity {
+                    id: "hall".to_owned(),
+                    dims: [6, 6, 6],
+                    voxel_size: 0.4,
+                    origin: [-1.2, 0.0, -1.2],
+                    speed_of_sound: 343.0,
+                    air_density: 1.225,
+                },
+            ],
+            ports: vec![DiracPortDecl {
+                id: "cello_room".to_owned(),
+                endpoint_a: "cello".to_owned(),
+                endpoint_b: "hall".to_owned(),
+                kind: DiracCouplingKind::VibroAcoustic,
+                z0_impedance: 413.0,
+                multirate_substeps: Some(200),
+            }],
+            sensors: vec![SensorDecl {
+                id: "mic0".to_owned(),
+                kind: SensorKind::AcousticMic,
+                pose: Se3::from_translation([0.0, 0.5, 0.5]),
+                mount_domain: None,
+                width: None,
+                height: None,
+                fov_y_deg: None,
+            }],
+            annotations: vec![
+                ControlAnnotation {
+                    id: "strike0".to_owned(),
+                    domain: "cello".to_owned(),
+                    port: "hammer".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND / 4),
+                    value: AnnotationValue::Scalar(4.0),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: Default::default(),
+                },
+                ControlAnnotation {
+                    id: "drive0".to_owned(),
+                    domain: "moog".to_owned(),
+                    port: "v_in".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND / 2),
+                    value: AnnotationValue::Scalar(2.0),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: Default::default(),
+                },
+            ],
+            ..Default::default()
+        }));
+        project.sequences[0].world = Some(world);
+
+        // ZERO audio tracks or DAW clips in the sequence — yet CompiledWorldsheet::sound()
+        // automatically streams unified Layer-P 48 kHz stereo PCM from the shared SimEnv!
+        assert!(project.sequences[0].tracks.len() == 1);
+        let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
+            .expect("compile Post-DAW worldsheet");
+        let prog = ws.sound().expect("Post-DAW CompiledWorldsheet::sound()");
+        assert!(
+            prog.tracks().any(|id| id == "__world_physics_audio"),
+            "synthetic __world_physics_audio track must be wired automatically"
+        );
+        let full = prog.render(Arc::new(SilentLibrary), 0, 24_000);
+        let peak = full.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            peak > 1e-4,
+            "Post-DAW Layer-P world audio must be audible through CompiledWorldsheet::sound(), peak={peak}"
+        );
+
+        // Chunk-size invariance across irregular block reads via Mixer.
+        let mut mixer = kerf_audio::Mixer::new(prog, Arc::new(SilentLibrary), 0);
+        let mut streamed = vec![0.0f32; 24_000 * 2];
+        let mut pos = 0usize;
+        let chunks = [137usize, 513, 1024, 71, 4096];
+        let mut ci = 0usize;
+        while pos < 24_000 {
+            let take = chunks[ci % chunks.len()].min(24_000 - pos);
+            mixer.pull(&mut streamed[pos * 2..(pos + take) * 2]);
+            pos += take;
+            ci += 1;
+        }
+        assert_eq!(full.len(), streamed.len());
+        for (i, (&a, &b)) in full.iter().zip(&streamed).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "chunk mismatch at sample {i}");
+        }
     }
 }

@@ -454,6 +454,69 @@ impl SimEnvTimelineCache {
         events
     }
 
+    /// Synthesize unified Layer-P 48 kHz stereo PCM (`AcousticBody` + `AnalogCircuit` +
+    /// `AcousticCavity` + collider foley captured by the active `AcousticMic`) over `[0, obs_duration]`,
+    /// applying continuous [`TimeWarp`] pullback resampling when present.
+    ///
+    /// Returns `None` when the world declares no sounding Layer-P domains (`AcousticBody`,
+    /// `AnalogCircuit`, or `AcousticCavity`), leaving legacy foley-only timelines bit-identical.
+    pub(in crate::draw) fn render_world_audio_up_to(
+        &mut self,
+        obs_duration: Time,
+        warp: Option<&TimeWarp>,
+    ) -> Option<std::sync::Arc<Vec<f32>>> {
+        if self.spec.acoustic_bodies.is_empty()
+            && self.spec.analog_circuits.is_empty()
+            && self.spec.acoustic_cavities.is_empty()
+        {
+            return None;
+        }
+        let world_duration = match warp {
+            Some(w) => {
+                let mut max_w = obs_duration.max(Time::ZERO);
+                for k in 0..=64usize {
+                    let frac = (k as f64) / 64.0;
+                    let obs_t =
+                        Time::from_flicks((obs_duration.flicks() as f64 * frac).round() as i64);
+                    max_w = max_w.max(w.eval(obs_t));
+                }
+                max_w
+            }
+            None => obs_duration,
+        };
+        let saved_last = self.last.clone();
+        let saved_cam = self.prev_cam_pose;
+        let end_tick = self.tick_for(world_duration).max(1);
+        let raw_pcm = self
+            .env_at_tick(end_tick)
+            .and_then(|env| env.render_world_audio_pcm(world_duration.seconds()));
+        self.last = saved_last;
+        self.prev_cam_pose = saved_cam;
+        let raw = raw_pcm?;
+        if raw.len() < 2 {
+            return None;
+        }
+        let Some(w) = warp else {
+            return Some(std::sync::Arc::new(raw));
+        };
+        let src_frames = raw.len() / 2;
+        let obs_frames = ((obs_duration.seconds().max(0.0) * 48_000.0).round() as usize).max(1);
+        let mut out = vec![0.0f32; obs_frames * 2];
+        let flicks_per_sample = FLICKS_PER_SECOND / 48_000;
+        for f in 0..obs_frames {
+            let obs_t = Time::from_flicks((f as i64).saturating_mul(flicks_per_sample));
+            let wt = w.eval(obs_t).seconds().max(0.0);
+            let pos = wt * 48_000.0;
+            let i0 = (pos.floor() as usize).min(src_frames.saturating_sub(1));
+            let i1 = (i0 + 1).min(src_frames.saturating_sub(1));
+            let frac = (pos - i0 as f64).clamp(0.0, 1.0) as f32;
+            let inv = 1.0 - frac;
+            out[2 * f] = raw[2 * i0] * inv + raw[2 * i1] * frac;
+            out[2 * f + 1] = raw[2 * i0 + 1] * inv + raw[2 * i1 + 1] * frac;
+        }
+        Some(std::sync::Arc::new(out))
+    }
+
     /// Solve 4D BVH [`AcousticTransfer`] from the live [`SimEnv`] geometry & dynamic emitters at
     /// observer time `obs_at` (with optional [`TimeWarp`] pullback).
     pub(in crate::draw) fn solve_acoustic_transfer(

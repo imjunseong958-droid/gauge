@@ -10,7 +10,8 @@ pub mod shapes;
 pub mod textures;
 pub use crate::inverse_design::{
     run_control_annotation_optimize, run_control_annotation_optimize_for_physics,
-    ControlAnnotationOptimizeReport, ControlAnnotationOptimizeRequest,
+    run_coupled_control_annotation_optimize, ControlAnnotationOptimizeReport,
+    ControlAnnotationOptimizeRequest, CoupledRolloutMetrics,
 };
 
 use std::collections::{BTreeSet, HashMap};
@@ -1352,4 +1353,186 @@ pub fn run_scene_spec(spec: &SceneSpec, base_dir: &Path) -> Result<SceneReport> 
         nodes,
         meshes,
     })
+}
+
+/// Unified `World.optimize()` entry point for `ControlAnnotation` curves across ALL Layer-P
+/// domains:
+/// - Acoustic waveform / ERB spectrum targets use exact discrete `SymplecticModalAdjoint` IFT.
+/// - Multi-domain physical targets (`target_ee_pos`, `target_body_pos`, `target_chip_temp_k`,
+///   `target_audio_rms`, or `coupled_rollout = true`) roll out the full coupled [`crate::env::SimEnv`]
+///   with Rayon-parallel L-BFGS optimization.
+pub fn run_control_annotation_optimize_for_world(
+    world: &kerf_model::World,
+    metres_per_frame_height: f64,
+    req: &ControlAnnotationOptimizeRequest,
+) -> Result<ControlAnnotationOptimizeReport> {
+    if !req.needs_coupled_rollout() {
+        return run_control_annotation_optimize_for_physics(world.physics.as_deref(), req);
+    }
+    let Some(phys) = world.physics.as_deref() else {
+        return Err(EngineError::msg(
+            "coupled control optimization requires a Layer-1 World::physics block",
+        ));
+    };
+    let steps = req.rollout_steps.unwrap_or(6).clamp(1, 240);
+    let seed = req.seed.unwrap_or(0);
+    let base_spec =
+        crate::env::EnvSpec::from_world(req.name.clone(), world, metres_per_frame_height);
+
+    run_coupled_control_annotation_optimize(&phys.annotations, req, |candidate_anns| {
+        let mut spec = base_spec.clone();
+        spec.annotations = candidate_anns.to_vec();
+        spec.max_steps = steps.max(1);
+        let mut env = crate::env::SimEnv::new(spec)?;
+        let _ = env.reset(seed, None)?;
+        let mut max_audio_rms = 0.0f64;
+        for _ in 0..steps {
+            let _ = env.step(&crate::env::EnvAction::default())?;
+            if let Some(mp) = env.multiphysics.as_ref() {
+                for ab in &mp.acoustic_bodies {
+                    max_audio_rms = max_audio_rms.max(ab.domain.last_rms);
+                }
+                for ac in &mp.analog_circuits {
+                    max_audio_rms = max_audio_rms.max(ac.domain.last_rms);
+                }
+            }
+        }
+        let ee_pos = env.articulation.link_poses().last().map(|p| p.trans);
+        let mut body_pos = std::collections::BTreeMap::new();
+        for (prop_spec, body) in env.spec.props.iter().zip(&env.props) {
+            body_pos.insert(prop_spec.name.clone(), body.pose.trans);
+        }
+        let mut chip_peak_temp_k = std::collections::BTreeMap::new();
+        if let Some(mp) = env.multiphysics.as_ref() {
+            for ch in &mp.chip_fields {
+                let peak = ch
+                    .domain
+                    .temperature_field()
+                    .iter()
+                    .copied()
+                    .fold(ch.domain.config.ambient_temp_k, f64::max);
+                chip_peak_temp_k.insert(ch.id.clone(), peak);
+            }
+        }
+        Ok(CoupledRolloutMetrics {
+            ee_pos,
+            body_pos,
+            chip_peak_temp_k,
+            audio_rms: max_audio_rms,
+        })
+    })
+}
+
+#[cfg(test)]
+mod coupled_opt_tests {
+    use super::*;
+    use kerf_geom::lie::Se3;
+    use kerf_model::time::FLICKS_PER_SECOND;
+    use kerf_model::world::{
+        AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ColliderDecl,
+        ControlAnnotation, PhysicsDomainSpec, PhysicsSystem,
+    };
+
+    #[test]
+    fn coupled_world_control_optimize_jointly_converges_chip_thermal_and_rigid_body_force() {
+        let mut world = kerf_model::World::metric_y_up();
+        world.fps = Some(30.0);
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, 0.0, 0.0],
+            ground_y: None,
+            substeps: 2,
+            domains: vec![
+                PhysicsDomainSpec::RigidBody {
+                    id: "slider".to_owned(),
+                    pose: Se3::from_translation([0.0, 0.5, 0.0]),
+                    linear_vel: [0.0; 3],
+                    angular_vel: [0.0; 3],
+                    mass: 1.0,
+                    restitution: 0.2,
+                    friction: 0.0,
+                    collider: ColliderDecl::Sphere { radius: 0.1 },
+                    color: [0.8, 0.3, 0.2],
+                    is_static: false,
+                },
+                PhysicsDomainSpec::ChipCochainField {
+                    id: "soc_die".to_owned(),
+                    axiom_mask: kerf_sim::accel::AxiomMask::CHIP_PDE.0,
+                    dims: [4, 4, 2],
+                    voxel_size: 1e-4,
+                    origin: [0.0, 0.0, 0.0],
+                },
+            ],
+            annotations: vec![
+                ControlAnnotation {
+                    id: "push_x".to_owned(),
+                    domain: "slider".to_owned(),
+                    port: "force".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND),
+                    value: AnnotationValue::Vec(vec![1.0, 0.0, 0.0]),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: Default::default(),
+                },
+                ControlAnnotation {
+                    id: "chip_vdd".to_owned(),
+                    domain: "soc_die".to_owned(),
+                    port: "vdd_pulse".to_owned(),
+                    t_flicks: 0,
+                    duration_flicks: Some(FLICKS_PER_SECOND),
+                    value: AnnotationValue::Scalar(1.0),
+                    interpolation: AnnotationInterpolation::StepZoh,
+                    origin: AnnotationOrigin::UserControl,
+                    tags: Default::default(),
+                },
+            ],
+            ..Default::default()
+        }));
+
+        // First measure a ground-truth coupled rollout with (force_x = 6.0, vdd = 3.0) so target is reachable.
+        let mut target_world = world.clone();
+        if let Some(phys) = target_world.physics.as_deref_mut() {
+            phys.annotations[0].value = AnnotationValue::Vec(vec![6.0, 0.0, 0.0]);
+            phys.annotations[1].value = AnnotationValue::Scalar(3.0);
+        }
+        let mut env_gt = crate::env::SimEnv::from_world("gt", &target_world, 1.0, 0).expect("gt");
+        for _ in 0..4 {
+            env_gt
+                .step(&crate::env::EnvAction::default())
+                .expect("step gt");
+        }
+        let gt_pos = env_gt.props[0].pose.trans;
+        let ch_gt = &env_gt.multiphysics.as_ref().unwrap().chip_fields[0].domain;
+        let gt_temp = ch_gt
+            .temperature_field()
+            .iter()
+            .copied()
+            .fold(ch_gt.config.ambient_temp_k, f64::max);
+        assert!(
+            gt_temp > ch_gt.config.ambient_temp_k + 0.1,
+            "gt_temp={gt_temp}"
+        );
+
+        let mut req: ControlAnnotationOptimizeRequest = serde_json::from_value(serde_json::json!({
+            "name": "joint_chip_rigid",
+            "target_body_pos": { "slider": gt_pos },
+            "target_chip_temp_k": { "soc_die": gt_temp },
+            "rollout_steps": 4,
+            "max_iters": 16,
+            "grad_tol": 1e-6
+        }))
+        .expect("parse req");
+        req.seed = Some(0);
+
+        let rep = run_control_annotation_optimize_for_world(&world, 1.0, &req)
+            .expect("coupled world control optimize");
+        assert!(rep.used_coupled_multiphysics_rollout);
+        assert_eq!(rep.optimized_annotation_ids.len(), 2);
+        assert!(
+            rep.final_loss < rep.initial_loss * 1e-2,
+            "coupled chip+rigid optimization must converge >100x: init={:.4e} final={:.4e}",
+            rep.initial_loss,
+            rep.final_loss
+        );
+    }
 }

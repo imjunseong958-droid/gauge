@@ -464,16 +464,15 @@ impl MultimodalSensorRig {
         encode_wav_stereo_48k(&pcm)
     }
 
-    /// Synthesize the episode's physics contacts from **real colliding body meshes and masses**
-    /// through the unified 5-Atom Exterior-GENERIC [`kerf_sim::acoustics`] multirate Dirac port
-    /// (`240 Hz -> 48 kHz`) + bidirectional SPR air radiation + 3-Band Hybrid Room Acoustics
-    /// captured by the active [`AcousticMicSpec`] (falling back to `camera_idx`'s `Se3` pose).
-    pub fn render_atomic_foley_wav(
+    /// Synthesize the episode's Layer-P physics contacts, 5-Atom `AcousticBody` / `AnalogCircuit`
+    /// boxes, and 3D DEC `AcousticCavity` radiation at the active [`AcousticMicSpec`] (or
+    /// `camera_idx`) into interleaved 48 kHz stereo `f32` PCM samples.
+    pub fn render_atomic_foley_pcm(
         &self,
         env: &SimEnv,
         camera_idx: usize,
         duration_sec: f64,
-    ) -> Vec<u8> {
+    ) -> Vec<f32> {
         let mesh = env.cached_acoustic_bvh_mesh();
         let mut scene = kerf_geom::acoustics::AcousticScene::new(&mesh.bvh, &mesh.normals);
         if !mesh.materials.is_empty() {
@@ -494,7 +493,7 @@ impl MultimodalSensorRig {
             listener,
         );
         // Unify ALL Layer-P sound sources (collider foley + 5-Atom AcousticBody + AnalogCircuit
-        // + 3D DEC AcousticCavity) into the single episode WAV at `listener_pose`.
+        // + 3D DEC AcousticCavity) into the single episode PCM at `listener_pose`.
         if let Some(mp) = env.multiphysics.as_ref() {
             let min_samples = ((duration_sec.max(0.05) * 48_000.0).round() as usize) * 2;
             let max_box_samples = mp
@@ -560,7 +559,20 @@ impl MultimodalSensorRig {
                 }
             }
         }
-        encode_wav_stereo_48k(&pcm)
+        pcm
+    }
+
+    /// Synthesize the episode's physics contacts from **real colliding body meshes and masses**
+    /// through the unified 5-Atom Exterior-GENERIC [`kerf_sim::acoustics`] multirate Dirac port
+    /// (`240 Hz -> 48 kHz`) + bidirectional SPR air radiation + 3-Band Hybrid Room Acoustics
+    /// captured by the active [`AcousticMicSpec`] (falling back to `camera_idx`'s `Se3` pose).
+    pub fn render_atomic_foley_wav(
+        &self,
+        env: &SimEnv,
+        camera_idx: usize,
+        duration_sec: f64,
+    ) -> Vec<u8> {
+        encode_wav_stereo_48k(&self.render_atomic_foley_pcm(env, camera_idx, duration_sec))
     }
 }
 

@@ -155,6 +155,9 @@ pub(crate) enum SourcePlan {
     Foley(Arc<FoleyVoicePlan>),
     /// 5-Atom declarative physical sound graph (`audio.atomic`).
     Atomic(Arc<AtomicVoicePlan>),
+    /// Unified Layer-P 48 kHz stereo PCM streamed directly from the sequence's shared 4D `World`
+    /// (`AcousticBody` + `AnalogCircuit` + `AcousticCavity` + collider foley at `AcousticMic`).
+    WorldPcm(Arc<Vec<f32>>),
 }
 
 /// A clip as it is heard.
@@ -179,6 +182,11 @@ pub(crate) struct VoicePlan {
 /// Callback supplying live 3D-physics-synchronized [`FoleyEvent`]s (in sequence time) for an
 /// `audio.foley` clip whose `events` parameter is `"physics"` or `"sequence"`.
 pub type PhysicsFoleyProvider = dyn Fn(&str, ModalMaterial) -> Vec<FoleyEvent> + Send + Sync;
+
+/// Callback supplying unified Layer-P 48 kHz interleaved stereo PCM (`AcousticBody` +
+/// `AnalogCircuit` + `AcousticCavity` + collider foley captured by `AcousticMic`) directly from
+/// a sequence's shared 4D [`kerf_model::World`] runtime without requiring manual DAW tracks.
+pub type WorldAudioProvider = dyn Fn(&str, Time) -> Option<Arc<Vec<f32>>> + Send + Sync;
 
 impl Program {
     /// The sound of `sequence` of `project` (the first when `None`).
@@ -222,6 +230,28 @@ impl Program {
         physics_foley: Option<&PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
     ) -> Result<Self, PlanError> {
+        Self::new_in_dir_with_world_audio(
+            project,
+            catalog,
+            sequence,
+            base_dir,
+            physics_foley,
+            acoustic_provider,
+            None,
+        )
+    }
+
+    /// [`Self::new_in_dir_with_providers`] with an optional Post-DAW [`WorldAudioProvider`]
+    /// streaming Layer-P `AcousticBody`/`AnalogCircuit`/`AcousticCavity` PCM from the shared 4D World.
+    pub fn new_in_dir_with_world_audio(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+        physics_foley: Option<&PhysicsFoleyProvider>,
+        acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
+        world_audio: Option<&WorldAudioProvider>,
+    ) -> Result<Self, PlanError> {
         let sequence = first_or(project, sequence)?;
         let mut planner = Planner::new(
             project,
@@ -230,6 +260,7 @@ impl Program {
             base_dir,
             physics_foley,
             acoustic_provider,
+            world_audio,
         );
         Ok(Self::of(planner.sequence(sequence, None)?.0))
     }
@@ -303,6 +334,27 @@ impl Program {
         physics_foley: Option<&PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
     ) -> Result<(Self, Vec<PlanError>), PlanError> {
+        Self::lenient_in_dir_with_world_audio(
+            project,
+            catalog,
+            sequence,
+            base_dir,
+            physics_foley,
+            acoustic_provider,
+            None,
+        )
+    }
+
+    /// Lenient variant of [`Self::new_in_dir_with_world_audio`].
+    pub fn lenient_in_dir_with_world_audio(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+        base_dir: Option<&Path>,
+        physics_foley: Option<&PhysicsFoleyProvider>,
+        acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
+        world_audio: Option<&WorldAudioProvider>,
+    ) -> Result<(Self, Vec<PlanError>), PlanError> {
         let sequence = first_or(project, sequence)?;
         let mut planner = Planner::new(
             project,
@@ -311,6 +363,7 @@ impl Program {
             base_dir,
             physics_foley,
             acoustic_provider,
+            world_audio,
         );
         let (sequence, _) = planner.sequence(sequence, None)?;
         Ok((Self::of(sequence), planner.left.unwrap_or_default()))
@@ -547,6 +600,7 @@ struct Planner<'a> {
     base_dir: PathBuf,
     physics_foley: Option<&'a PhysicsFoleyProvider>,
     acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
+    world_audio: Option<&'a WorldAudioProvider>,
     /// The nested sequences being planned, outermost first; not the one planned first, which a
     /// render's graph does not count either.
     nesting: Vec<Id>,
@@ -569,6 +623,7 @@ impl<'a> Planner<'a> {
         base_dir: Option<&Path>,
         physics_foley: Option<&'a PhysicsFoleyProvider>,
         acoustic_provider: Option<Arc<crate::spatial::AcousticTransferProvider>>,
+        world_audio: Option<&'a WorldAudioProvider>,
     ) -> Self {
         Self {
             project,
@@ -578,6 +633,7 @@ impl<'a> Planner<'a> {
                 .unwrap_or_else(|| PathBuf::from(".")),
             physics_foley,
             acoustic_provider,
+            world_audio,
             nesting: Vec::new(),
             planned: HashMap::new(),
             left,
@@ -766,10 +822,56 @@ impl<'a> Planner<'a> {
                 voices,
             });
         }
+        let mut duration = sequence.duration();
+        if duration <= Time::ZERO
+            && let Some(secs) = sequence.world.as_ref().and_then(|w| w.seconds)
+            && secs.is_finite()
+            && secs > 0.0
+        {
+            duration = Time::from_flicks(
+                (secs * (kerf_model::time::FLICKS_PER_SECOND as f64)).round() as i64,
+            );
+        }
+        if angle.is_none()
+            && duration > Time::ZERO
+            && let Some(provider) = self.world_audio
+            && let Some(pcm) = provider(sequence.id.as_str(), duration)
+            && pcm.len() >= crate::CHANNELS
+        {
+            let frames = (pcm.len() / crate::CHANNELS) as i64;
+            let hi = sample_of(duration).max(1).min(frames);
+            if hi > 0
+                && let Ok(world_track_id) = Id::new("__world_physics_audio")
+            {
+                let voice_dur = crate::time_of(hi);
+                tracks.push(TrackPlan {
+                    id: world_track_id,
+                    to: None,
+                    sends: Vec::new(),
+                    gain: Param::Static(Value::Number(0.0)),
+                    pan: Param::Static(Value::Number(0.0)),
+                    effects: Vec::new(),
+                    voices: vec![VoicePlan {
+                        lo: 0,
+                        hi,
+                        from: Time::ZERO,
+                        start: Time::ZERO,
+                        map: TimeMap::new(Time::ZERO, voice_dur, Time::ZERO, Speed::normal())
+                            .into_owned(),
+                        source: SourcePlan::WorldPcm(pcm),
+                        gain: Param::Static(Value::Number(0.0)),
+                        pan: Param::Static(Value::Number(0.0)),
+                        effects: Vec::new(),
+                        fade_in: None,
+                        fade_out: None,
+                    }],
+                });
+            }
+        }
         let plan = SeqPlan {
             tracks,
             buses,
-            duration: sequence.duration(),
+            duration,
         };
         Ok((Arc::new(plan), depth))
     }

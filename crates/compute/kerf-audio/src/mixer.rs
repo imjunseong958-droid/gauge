@@ -847,6 +847,17 @@ impl Reader for FoleyReader {
     }
 }
 
+/// Zero-copy, chunk-size-invariant [`Reader`] over unified Layer-P 48 kHz world PCM.
+struct WorldPcmReader {
+    pcm: Arc<Vec<f32>>,
+}
+
+impl Reader for WorldPcmReader {
+    fn read(&mut self, first: i64, out: &mut [f32]) {
+        copy_from(&self.pcm, first, out);
+    }
+}
+
 impl VoiceNode {
     fn new(
         plan: Arc<SeqPlan>,
@@ -896,6 +907,7 @@ impl VoiceNode {
                 pcm: None,
             }),
             SourcePlan::Atomic(spec) => Box::new(AtomicReader::new(spec)),
+            SourcePlan::WorldPcm(pcm) => Box::new(WorldPcmReader { pcm: pcm.clone() }),
         };
         let chain = Chain::new(&voice.effects, voice.start);
         let hi = voice.hi;

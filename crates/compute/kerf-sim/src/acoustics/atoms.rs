@@ -30,7 +30,7 @@ pub enum StorageKind {
 }
 
 /// Atom 1: 0D lumped Hamiltonian energy storage integrated via exact Implicit Midpoint.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Storage {
     pub port: Port,
     pub kind: StorageKind,
@@ -315,7 +315,7 @@ impl WaveLine {
 }
 
 /// Atom 4 kind: Constitutive effort-flow port law (`f = phi(e, state, ctrl)`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PortLawKind {
     LinearConductance {
         g: f64,
@@ -425,7 +425,7 @@ pub enum PortLawKind {
 }
 
 /// Atom 4 instance binding a [`PortLawKind`] to a [`Port`] with deterministic per-port PRNG.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PortLaw {
     pub port: Port,
     pub kind: PortLawKind,
@@ -847,7 +847,7 @@ impl PortLaw {
 }
 
 /// Atom 5: Power-conserving Dirac / scattering interconnection (`e_a f_a + e_b f_b = 0`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Junction {
     Transformer { a: Port, b: Port, ratio: f64 },
     Gyrator { a: Port, b: Port, g: f64 },

@@ -1,4 +1,4 @@
-//! DAW / timeline clip adapter for `audio.atomic` clips backed by `kerf-sim::acoustics`.
+//! Layer-E timeline clip adapter for `audio.atomic` clips backed by `kerf-sim::acoustics`.
 
 use kerf_sim::acoustics::AtomicGraphSpec;
 

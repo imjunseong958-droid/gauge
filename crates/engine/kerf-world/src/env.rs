@@ -1390,6 +1390,13 @@ impl SimEnv {
             .map_err(|e| EngineError::msg(format!("serializing env foley events: {e}")))
     }
 
+    /// Synthesize unified Layer-P 48 kHz interleaved stereo PCM (`AcousticBody` + `AnalogCircuit`
+    /// + `AcousticCavity` + collider foley captured at the active `AcousticMic`) over `duration_sec`.
+    pub fn render_world_audio_pcm(&self, duration_sec: f64) -> Option<Vec<f32>> {
+        let rig = self.sensor_rig.as_ref()?;
+        Some(rig.render_atomic_foley_pcm(self, 0, duration_sec.max(0.05)))
+    }
+
     /// Synthesize accumulated physics-synchronized 48 kHz stereo 5-Atom foley audio for the current
     /// episode through the scene's shared [`TriangleBvh`] acoustic transfer operator as 16-bit PCM
     /// WAV bytes (returns `None` when `record_foley` is disabled and no sensors are attached).
@@ -1505,7 +1512,7 @@ impl SimEnv {
             }
         }
 
-        // 3. Coupled continuum, volumetric FEM, fracture shard & slender substrates.
+        // 3. Coupled continuum, volumetric FEM, fracture shard, slender & DEC chip substrates.
         if let Some(ref mp) = self.multiphysics {
             from_world::append_multiphysics_soup(
                 &mut soup,
@@ -1513,6 +1520,33 @@ impl SimEnv {
                 &self.fracture_shard_meshes,
                 dt_frame,
             );
+            for (ci, chip_named) in mp.chip_fields.iter().enumerate() {
+                let mesh = chip_named.domain.surface_mesh_with_thermal_colors();
+                if mesh.triangles.is_empty() {
+                    continue;
+                }
+                let eid = 8500 + ci as u32;
+                let base = soup.positions.len() as u32;
+                for (p, r) in mesh.positions.into_iter().zip(mesh.rest_positions) {
+                    soup.positions.push(p);
+                    soup.prev_positions.push(p);
+                    soup.rest_positions.push(r);
+                }
+                for (t, color) in mesh.triangles.into_iter().zip(mesh.tri_colors) {
+                    let tri = [base + t[0], base + t[1], base + t[2]];
+                    let p0 = soup.positions[tri[0] as usize];
+                    let p1 = soup.positions[tri[1] as usize];
+                    let p2 = soup.positions[tri[2] as usize];
+                    let n = normalize_or(cross3(sub3(p1, p0), sub3(p2, p0)), [0.0, 0.0, 1.0]);
+                    soup.push_tri_pbr(
+                        tri,
+                        n,
+                        eid,
+                        kerf_geom::acoustics::AcousticMaterial::GLASS,
+                        (color, [0.28, 0.72, 0.0, 1.5], [0.0; 3]),
+                    );
+                }
+            }
         }
 
         Ok(soup)

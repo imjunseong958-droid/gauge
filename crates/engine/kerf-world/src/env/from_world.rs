@@ -3320,4 +3320,67 @@ mod tests {
         let d = n.max(1) as f64;
         ((sl / d).sqrt(), (sr / d).sqrt())
     }
+
+    #[test]
+    fn chip_cochain_field_renders_into_scene_soup_with_thermal_color_shift() {
+        use kerf_model::time::FLICKS_PER_SECOND;
+        use kerf_model::world::{
+            AnnotationInterpolation, AnnotationOrigin, AnnotationValue, ControlAnnotation,
+        };
+        let mut world = World::metric_y_up();
+        world.fps = Some(30.0);
+        world.physics = Some(Box::new(PhysicsSystem {
+            gravity: [0.0, 0.0, 0.0],
+            ground_y: None,
+            substeps: 2,
+            domains: vec![PhysicsDomainSpec::ChipCochainField {
+                id: "soc_die".to_owned(),
+                axiom_mask: kerf_sim::accel::AxiomMask::CHIP_PDE.0,
+                dims: [4, 4, 2],
+                voxel_size: 1e-4,
+                origin: [-0.0002, 0.2, -0.0001],
+            }],
+            annotations: vec![ControlAnnotation {
+                id: "vdd_heat".to_owned(),
+                domain: "soc_die".to_owned(),
+                port: "vdd_pulse".to_owned(),
+                t_flicks: 0,
+                duration_flicks: Some(FLICKS_PER_SECOND),
+                value: AnnotationValue::Scalar(10.0),
+                interpolation: AnnotationInterpolation::StepZoh,
+                origin: AnnotationOrigin::UserControl,
+                tags: Default::default(),
+            }],
+            ..Default::default()
+        }));
+
+        let mut env = SimEnv::from_world("chip_optical", &world, 1.0, 0).expect("SimEnv");
+        let soup0 = env.build_scene_soup().expect("initial soup");
+        let mean_red = |soup: &crate::env::SceneMeshSoup| -> f32 {
+            let mut sum = 0.0f32;
+            let mut cnt = 0usize;
+            for (&eid, col) in soup.tri_entity_ids.iter().zip(&soup.tri_colors) {
+                if eid == 8500 {
+                    sum += col[0];
+                    cnt += 1;
+                }
+            }
+            assert!(
+                cnt > 0,
+                "ChipCochainField triangles (eid=8500) must be present in soup"
+            );
+            sum / cnt as f32
+        };
+        let r0 = mean_red(&soup0);
+
+        for _ in 0..4 {
+            env.step(&EnvAction::default()).expect("step chip");
+        }
+        let soup1 = env.build_scene_soup().expect("heated soup");
+        let r1 = mean_red(&soup1);
+        assert!(
+            r1 > r0 + 1e-4,
+            "Joule-heated ChipCochainField must shift thermal RGB radiance in SceneMeshSoup: r0={r0:.4}, r1={r1:.4}"
+        );
+    }
 }

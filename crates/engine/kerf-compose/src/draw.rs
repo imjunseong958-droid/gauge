@@ -275,6 +275,24 @@ impl Planned {
         }
     }
 
+    /// Synthesize unified Layer-P 48 kHz stereo PCM (`AcousticBody` + `AnalogCircuit` +
+    /// `AcousticCavity` + collider foley at `AcousticMic`) for `seq_id` from its shared
+    /// [`SimEnvTimelineCache`] (with automatic [`kerf_model::TimeWarp`] pullback).
+    pub(crate) fn extract_world_audio_for(
+        &self,
+        seq_id: &str,
+        obs_duration: Time,
+        warp_override: Option<&kerf_model::TimeWarp>,
+    ) -> Option<Arc<Vec<f32>>> {
+        let plan = self.sequence_plan(seq_id)?;
+        let env_arc = plan.env_cache.as_ref()?;
+        let effective_warp = warp_override.or(plan.warp.as_ref());
+        let mut cache = env_arc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.render_world_audio_up_to(obs_duration, effective_warp)
+    }
+
     /// Snapshot the top sequence's unified 6-buffer OpenCL/GPU-ready [`kerf_sim::WorldArena`]
     /// at `at` from its shared Layer-1 [`SimEnvTimelineCache`] (when declared) or Merkle-cached
     /// [`kerf_sim::MultiphysicsTimeline`].

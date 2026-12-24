@@ -15,11 +15,18 @@
 
 use kerf_geom::dec::{CochainField, CochainGrade, CsrMatrix};
 
+/// 0D Kirchhoff lumped specializations unified under the 5 universal Exterior-GENERIC atoms.
+pub use crate::acoustics::{
+    Junction, Port, PortLaw, PortLawKind, Storage, StorageKind, TaperedSpec,
+};
+
 /// Atom 1: Reversible Hamiltonian energy or thermal capacity storage.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AtomStorage {
     /// Lumped quadratic storage $E(x) = \frac{1}{2} c x^2$ (mass, capacitance, inductance).
     Lumped { capacity: f64, state: f64 },
+    /// 0D Kirchhoff port-bound lumped capacitive/inductive storage integrated via Implicit Midpoint.
+    Kirchhoff(Storage),
     /// Distributed $k$-cochain Hodge metric storage $E(x) = \frac{1}{2} \sum_i w_i x_i^2$.
     Distributed {
         grade: CochainGrade,
@@ -35,11 +42,18 @@ pub enum AtomStorage {
     },
 }
 
+impl From<Storage> for AtomStorage {
+    fn from(s: Storage) -> Self {
+        Self::Kirchhoff(s)
+    }
+}
+
 impl AtomStorage {
     /// Total reversible stored energy $E$.
     pub fn energy(&self) -> f64 {
         match self {
             Self::Lumped { capacity, state } => 0.5 * capacity.max(0.0) * state * state,
+            Self::Kirchhoff(s) => s.energy().max(0.0),
             Self::Distributed { weights, state, .. } => {
                 0.5 * weights
                     .iter()
@@ -196,6 +210,8 @@ pub enum AtomPortLawKind {
     ConvexDissipation { coeff: f64, exponent: f64 },
     /// Unilateral inequality constraint cone $C u \ge g$ (contact / non-penetration).
     UnilateralCone { c_mat: CsrMatrix, gap: Vec<f64> },
+    /// 0D Kirchhoff nonlinear/passive constitutive port law (BJT, JFET, Stribeck, Hertz, magnetic, triode, opto).
+    Kirchhoff(Box<PortLaw>),
 }
 
 /// Atom 4: Irreversible dissipation or unilateral constraint with an optional Contact-Thermodynamic
@@ -206,6 +222,15 @@ pub struct AtomPortLaw {
     pub kind: AtomPortLawKind,
     /// Optional index of a [`AtomStorage::ThermalReservoir`] receiving dissipated heat $\mathcal{D} \ge 0$.
     pub thermal_target: Option<usize>,
+}
+
+impl From<PortLaw> for AtomPortLaw {
+    fn from(law: PortLaw) -> Self {
+        Self {
+            kind: AtomPortLawKind::Kirchhoff(Box::new(law)),
+            thermal_target: None,
+        }
+    }
 }
 
 impl AtomPortLaw {
@@ -237,6 +262,25 @@ impl AtomPortLaw {
                 (flow, diss.max(0.0))
             }
             AtomPortLawKind::UnilateralCone { .. } => (vec![0.0; effort.len()], 0.0),
+            AtomPortLawKind::Kirchhoff(law) => {
+                let dt = 1.0 / (crate::acoustics::AUDIO_RATE as f64);
+                let mut flow = Vec::with_capacity(effort.len());
+                let mut diss = 0.0;
+                for &e in effort {
+                    let (f, _) = law.eval_nl(e, dt);
+                    flow.push(f);
+                    diss += e * f;
+                }
+                (flow, diss.max(0.0))
+            }
+        }
+    }
+
+    /// Reversible potential energy held in a constitutive contact/magnetic port law (`0.0` for pure dissipation).
+    pub fn potential_energy(&self) -> f64 {
+        match &self.kind {
+            AtomPortLawKind::Kirchhoff(law) => law.potential_energy().max(0.0),
+            _ => 0.0,
         }
     }
 
@@ -330,6 +374,64 @@ pub struct AtomDiracPort {
 }
 
 impl AtomDiracPort {
+    /// Lift a lossless 0D Kirchhoff [`Junction`] (`Transformer`, `Gyrator`, or `OrthogonalScatter`)
+    /// into a skew-symmetric power-conserving [`AtomDiracPort`] over `num_nodes` free Kirchhoff nodes.
+    pub fn from_kirchhoff_junction(
+        name: impl Into<String>,
+        num_nodes: usize,
+        junction: &Junction,
+    ) -> Result<Self, kerf_geom::dec::DecError> {
+        let n = num_nodes.max(1);
+        let mut triplets: Vec<(usize, usize, f64)> = Vec::new();
+        let (n_rows, n_cols) = match junction {
+            Junction::Transformer { a, b, ratio } => {
+                if a.pos > 0 && a.pos <= n {
+                    triplets.push((0, a.pos - 1, 1.0));
+                }
+                if a.neg > 0 && a.neg <= n {
+                    triplets.push((0, a.neg - 1, -1.0));
+                }
+                if b.pos > 0 && b.pos <= n {
+                    triplets.push((0, b.pos - 1, -*ratio));
+                }
+                if b.neg > 0 && b.neg <= n {
+                    triplets.push((0, b.neg - 1, *ratio));
+                }
+                (1, n)
+            }
+            Junction::Gyrator { a, b, g } => {
+                let inc = |p: Port| -> [(Option<usize>, f64); 2] {
+                    [
+                        (p.pos.checked_sub(1).filter(|&i| i < n), 1.0),
+                        (p.neg.checked_sub(1).filter(|&i| i < n), -1.0),
+                    ]
+                };
+                for (rb, sb) in inc(*b) {
+                    for (ca, sa) in inc(*a) {
+                        if let (Some(r), Some(c)) = (rb, ca) {
+                            triplets.push((r, c, *g * sb * sa));
+                        }
+                    }
+                }
+                (n, n)
+            }
+            Junction::OrthogonalScatter { endpoints } => {
+                let k = endpoints.len().max(1);
+                for i in 0..k {
+                    triplets.push((i, i, 1.0));
+                }
+                (k, k)
+            }
+        };
+        let coupling_b = CsrMatrix::from_triplets(n_rows, n_cols, &triplets)?;
+        Ok(Self {
+            name: name.into(),
+            subsystem_a: 0,
+            subsystem_b: 1,
+            coupling_b,
+        })
+    }
+
     /// Apply the skew-symmetric Dirac interconnection $(e_a, e_b) \mapsto (f_a, f_b) = (B^\top e_b, -B e_a)$
     /// and return the exact power balance residual $|\langle e_a, f_a \rangle + \langle e_b, f_b \rangle|$
     /// (identically zero up to FP64 rounding).
@@ -1046,18 +1148,45 @@ fn eval_se3_spline_at(
     (pose, body_twist)
 }
 
-/// Compute stored Hamiltonian energy of a 5-Atom [`crate::acoustics::AtomicNetwork`].
+/// Decompose a compiled 0D/1D [`crate::acoustics::AtomicNetwork`] into the universal
+/// Exterior-GENERIC 5-Atom representation `(storages, port_laws, dirac_ports)`.
+pub fn decompose_atomic_network(
+    net: &crate::acoustics::AtomicNetwork,
+) -> (Vec<AtomStorage>, Vec<AtomPortLaw>, Vec<AtomDiracPort>) {
+    let storages: Vec<AtomStorage> = net
+        .storages
+        .iter()
+        .cloned()
+        .map(AtomStorage::from)
+        .collect();
+    let port_laws: Vec<AtomPortLaw> = net
+        .port_laws
+        .iter()
+        .cloned()
+        .map(AtomPortLaw::from)
+        .collect();
+    let free_nodes = net.num_nodes.saturating_sub(1).max(1);
+    let dirac_ports: Vec<AtomDiracPort> = net
+        .junctions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, j)| {
+            AtomDiracPort::from_kirchhoff_junction(format!("junction_{i}"), free_nodes, j).ok()
+        })
+        .collect();
+    (storages, port_laws, dirac_ports)
+}
+
+/// Compute stored Hamiltonian energy of a 5-Atom [`crate::acoustics::AtomicNetwork`] via the
+/// unified [`AtomStorage`] + [`AtomPortLaw::potential_energy`] + modal oscillator energy pathway.
 fn atomic_network_energy(net: &crate::acoustics::AtomicNetwork) -> f64 {
-    let mut e = 0.0;
-    for s in &net.storages {
-        e += match s.kind {
-            crate::acoustics::StorageKind::Capacitive { c } => {
-                0.5 * (c * s.scale).max(0.0) * s.e_prev * s.e_prev
-            }
-            crate::acoustics::StorageKind::Inductive { l } => {
-                0.5 * (l * s.scale).max(0.0) * s.f_prev * s.f_prev
-            }
-        };
+    let mut e: f64 = net
+        .storages
+        .iter()
+        .map(|s| AtomStorage::Kirchhoff(s.clone()).energy())
+        .sum();
+    for pl in &net.port_laws {
+        e += pl.potential_energy().max(0.0);
     }
     for m in &net.modals {
         for k in 0..m.omega.len() {
@@ -2032,5 +2161,67 @@ mod tests {
             "AnalogCircuit must output audible signal (peak={peak_circ})"
         );
         assert!(circ.entropy() >= 0.0);
+    }
+
+    #[test]
+    fn unified_kirchhoff_and_universal_five_atoms_parity() {
+        let spec = crate::acoustics::neve_bjt_ladder_spec(800.0, 0.4, 1.0, 1);
+        let compiled =
+            crate::acoustics::CompiledAtomicGraph::compile(&spec).expect("compile ladder");
+        let (storages, port_laws, dirac_ports) = decompose_atomic_network(&compiled.net);
+        assert_eq!(storages.len(), compiled.net.storages.len());
+        assert_eq!(port_laws.len(), compiled.net.port_laws.len());
+        assert_eq!(dirac_ports.len(), compiled.net.junctions.len());
+
+        // Atom 1: AtomStorage::Kirchhoff exact energy parity
+        let mut s_cap = Storage::capacitive(Port::grounded(1), 2e-3);
+        s_cap.e_prev = 3.0;
+        let u_cap = AtomStorage::from(s_cap.clone());
+        assert!((u_cap.energy() - s_cap.energy()).abs() < 1e-15);
+
+        // Atom 4: AtomPortLawKind::Kirchhoff non-negative dissipation
+        let pl = PortLaw::new(
+            Port::grounded(1),
+            PortLawKind::TanhJunction {
+                i_sat: 0.02,
+                v_t: 0.026,
+                bias: 0.0,
+                asym: 0.1,
+            },
+            7,
+        );
+        let u_pl = AtomPortLaw::from(pl);
+        let (flows, diss) = u_pl.eval_dissipation(&[0.5, -0.3]);
+        assert_eq!(flows.len(), 2);
+        assert!(diss > 0.0 && diss.is_finite());
+
+        // Atom 5: AtomDiracPort::from_kirchhoff_junction exact zero power residual
+        let gyr = Junction::Gyrator {
+            a: Port::grounded(1),
+            b: Port::grounded(2),
+            g: 1.5,
+        };
+        let d_gyr =
+            AtomDiracPort::from_kirchhoff_junction("gyr", 2, &gyr).expect("gyrator dirac port");
+        let mut fa = vec![0.0; 2];
+        let mut fb = vec![0.0; 2];
+        let res_g = d_gyr
+            .apply_power_conserving(&[1.2, -0.7], &[0.4, 2.1], &mut fa, &mut fb)
+            .expect("apply gyrator");
+        assert!(res_g < 1e-14, "gyrator power residual {res_g}");
+
+        let xf = Junction::Transformer {
+            a: Port::grounded(1),
+            b: Port::grounded(2),
+            ratio: 2.5,
+        };
+        let d_xf =
+            AtomDiracPort::from_kirchhoff_junction("xf", 2, &xf).expect("transformer dirac port");
+        let mut fa_x = vec![0.0; 2];
+        let mut fb_x = vec![0.0; 1];
+        let res_x = d_xf
+            .apply_power_conserving(&[0.9, -0.4], &[1.7], &mut fa_x, &mut fb_x)
+            .expect("apply transformer");
+        assert!(res_x < 1e-14, "transformer power residual {res_x}");
     }
 }

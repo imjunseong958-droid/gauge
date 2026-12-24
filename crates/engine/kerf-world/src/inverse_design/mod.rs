@@ -1092,6 +1092,89 @@ impl VariationalEnergy for ControlAnnotationAdjointEnergy<'_> {
     }
 }
 
+/// Optimize `ControlAnnotation` curves against the actual target `AcousticBody` or
+/// `AcousticCavity` declared in `phys` (extracting its real compiled modal spectrum when
+/// `req.modal_omega` is not explicitly overridden).
+pub fn run_control_annotation_optimize_for_physics(
+    phys: Option<&kerf_model::world::PhysicsSystem>,
+    req: &ControlAnnotationOptimizeRequest,
+) -> Result<ControlAnnotationOptimizeReport> {
+    let mut resolved = req.clone();
+    if resolved.modal_omega.is_empty()
+        && let Some(p) = phys
+    {
+        let target_dom = resolved.domain.as_deref();
+        for dom in &p.domains {
+            match dom {
+                kerf_model::world::PhysicsDomainSpec::AcousticBody {
+                    id,
+                    material,
+                    graph_json,
+                    ..
+                } if target_dom.is_none_or(|d| d == id) => {
+                    let parsed_spec: Option<kerf_sim::acoustics::AtomicGraphSpec> =
+                        serde_json::from_str(graph_json.trim()).ok();
+                    if let Ok(box_body) = kerf_sim::port_hamiltonian::AtomicAcousticBox::from_spec(
+                        id,
+                        kerf_geom::lie::Se3::IDENTITY,
+                        material,
+                        parsed_spec.as_ref(),
+                    ) {
+                        for m in &box_body.graph.net.modals {
+                            for (&w, &s) in m.omega.iter().zip(&m.sigma).take(8) {
+                                if w.is_finite() && w > 10.0 {
+                                    resolved.modal_omega.push(w);
+                                    resolved.modal_sigma.push(s.max(0.5));
+                                }
+                            }
+                        }
+                    }
+                    if !resolved.modal_omega.is_empty() {
+                        break;
+                    }
+                }
+                kerf_model::world::PhysicsDomainSpec::AcousticCavity {
+                    id,
+                    dims,
+                    voxel_size,
+                    origin,
+                    speed_of_sound,
+                    air_density,
+                    ..
+                } if target_dom.is_none_or(|d| d == id) => {
+                    if let Ok(cav) = kerf_sim::acoustics::CoupledAcousticCavity::new(
+                        *dims,
+                        *voxel_size,
+                        *origin,
+                        *speed_of_sound,
+                        *air_density,
+                        &[],
+                    ) {
+                        for (mi, &hz) in cav.modal_data.freqs_hz.iter().take(8).enumerate() {
+                            if hz.is_finite() && hz > 10.0 {
+                                resolved.modal_omega.push(2.0 * std::f64::consts::PI * hz);
+                                let sig = cav
+                                    .modal_data
+                                    .sigma
+                                    .get(mi)
+                                    .copied()
+                                    .unwrap_or(4.0 + 2.0 * mi as f64);
+                                resolved.modal_sigma.push(sig.max(0.5));
+                            }
+                        }
+                    }
+                    if !resolved.modal_omega.is_empty() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let annotations = phys.map(|p| p.annotations.as_slice()).unwrap_or(&[]);
+    run_control_annotation_optimize(annotations, &resolved)
+}
+
 /// Optimize `World` `ControlAnnotation` curves using exact discrete symplectic IFT adjoints
 /// (`kerf_sim::acoustics::SymplecticModalAdjoint`) + L-BFGS (`default_physics_optimizer`).
 pub fn run_control_annotation_optimize(

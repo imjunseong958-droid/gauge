@@ -611,7 +611,7 @@ impl CoupledMultiphysicsWorld {
         for (ai, art_named) in self.articulations.iter().enumerate() {
             let art = &art_named.domain;
             for (li, j) in art.skeleton.joints.iter().enumerate() {
-                if let Some(col) = j.collider {
+                for col in j.all_colliders() {
                     let link_pose = art.link_poses()[li];
                     let link_twist = art.link_twists()[li];
                     let world_pose = link_pose.compose(&col.local_pose);
@@ -1002,11 +1002,42 @@ impl CoupledMultiphysicsWorld {
             }
         }
 
-        // 4c. Voronoi RBD Fracture Worlds (Native 6-DOF structural equilibrium + GJK/EPA)
+        // 4c. Voronoi RBD Fracture Worlds (Native 6-DOF structural equilibrium + GJK/EPA + two-way
+        //     coupling against dynamic rigid bodies & articulation links)
         for (fi, fw_named) in self.fractures.iter_mut().enumerate() {
             let fw = &mut fw_named.domain;
             let prev_breaks = fw.break_events.len();
             fw.step_with_accelerator(accel.as_ref());
+            // Two-way elastic + frictional contact resolution between active fracture shards and
+            // dynamic solids (rigid bodies & articulation links).
+            for (si, solid) in solids.iter().enumerate() {
+                for piece in &mut fw.pieces {
+                    if piece.inv_mass <= 0.0 {
+                        continue;
+                    }
+                    let sample = solid.query(piece.pose.trans);
+                    let r = piece.bounding_radius.max(0.01);
+                    let pen = r - sample.phi;
+                    if pen > 0.0 {
+                        let v_rel = sub3(piece.vel, sample.surface_vel);
+                        let vn = dot3(v_rel, sample.normal);
+                        if vn < 0.0 {
+                            let e_rest = 0.25;
+                            let jn = (-(1.0 + e_rest) * vn / piece.inv_mass.max(1e-9)).max(0.0);
+                            let imp_n = mul3(sample.normal, jn);
+                            piece.vel = add3(piece.vel, mul3(imp_n, piece.inv_mass));
+                            piece.pose.trans = add3(piece.pose.trans, mul3(sample.normal, pen));
+                            let react = mul3(imp_n, -1.0);
+                            total_reactions[si].add_impulse_with_mass(
+                                piece.pose.trans,
+                                solid.pose.trans,
+                                react,
+                                piece.mass,
+                            );
+                        }
+                    }
+                }
+            }
             let new_breaks = &fw.break_events[prev_breaks..];
             report.fracture_breaks_this_step += new_breaks.len();
             let base_id = (fi as u32) * 1000;

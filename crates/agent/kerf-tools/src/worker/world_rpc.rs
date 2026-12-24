@@ -12,8 +12,8 @@ use kerf_engine::world::env::{
     CameraAovFrame, DatasetExportRequest, DomainRandomizationSpec, EnvSpec, SimEnv, VecSimEnv,
 };
 use kerf_engine::world::scene_glb::{
-    run_control_annotation_optimize, run_scene_request, ControlAnnotationOptimizeRequest,
-    SceneRequest,
+    run_control_annotation_optimize_for_physics, run_scene_request,
+    ControlAnnotationOptimizeRequest, SceneRequest,
 };
 use kerf_model::world::{PhysicsDomainSpec, SpatialFrame, World};
 use kerf_model::Catalog;
@@ -542,6 +542,7 @@ pub(super) fn handle_world_optimize(
         .or_else(|| params.remove("out"))
         .and_then(|v| v.as_str().map(str::to_owned));
 
+    let explicit_graph_or_wrangle = params.contains_key("graph") || params.contains_key("wrangle");
     let graph_val = params
         .remove("graph")
         .or(world_graph)
@@ -613,7 +614,7 @@ pub(super) fn handle_world_optimize(
     }
 
     let mut control_report: Option<Value> = None;
-    let mut has_geom_target = params.contains_key("graph") || params.contains_key("wrangle");
+    let mut has_geom_target = explicit_graph_or_wrangle;
     if let Some(tmap) = targets.as_object() {
         let control_obj = tmap
             .get("acoustic")
@@ -644,14 +645,11 @@ pub(super) fn handle_world_optimize(
                         format!("building control annotation optimize request: {e}"),
                     )
                 })?;
-            let annotations = parsed
-                .world
-                .physics
-                .as_deref()
-                .map(|p| p.annotations.as_slice())
-                .unwrap_or(&[]);
-            let rep = run_control_annotation_optimize(annotations, &ctrl_req)
-                .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
+            let rep = run_control_annotation_optimize_for_physics(
+                parsed.world.physics.as_deref(),
+                &ctrl_req,
+            )
+            .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
             control_report = Some(serde_json::to_value(&rep).map_err(|e| {
                 McpError::new(
                     McpCode::HandlerFailed,

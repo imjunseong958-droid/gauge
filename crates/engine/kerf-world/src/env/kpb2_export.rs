@@ -994,6 +994,16 @@ pub struct WorldBakeDomainCounts {
     pub rods: usize,
     pub fluids: usize,
     pub mpms: usize,
+    #[serde(default)]
+    pub chips: usize,
+    #[serde(default)]
+    pub acoustic_cavities: usize,
+    #[serde(default)]
+    pub acoustic_bodies: usize,
+    #[serde(default)]
+    pub analog_circuits: usize,
+    #[serde(default)]
+    pub cameras: usize,
 }
 
 /// Report returned by [`bake_sim_env_to_usd`].
@@ -1352,17 +1362,18 @@ pub fn bake_sim_env_to_usd(
             }
         }
 
-        // 7. Fluid (`.kvdb` sparse volume archive + `UsdVolume`)
-        let (fluid_vols, _mpm_vols) = env.extract_volume_fields();
-        for (fi, fluid_named) in mp.fluids.iter().enumerate() {
-            let Some((sparse_rho, sparse_temp)) = fluid_vols.get(fi) else {
+        // 7. Fluid (`.kvdb` sparse volume archive + `UsdVolume`, extracted per domain so inactive
+        // earlier fluids never shift later domain indices)
+        for fluid_named in &mp.fluids {
+            let (sparse_rho, sparse_temp) = fluid_named.domain.grid.extract_sparse_volumes(1e-3);
+            if sparse_rho.active_block_count() == 0 && sparse_temp.active_block_count() == 0 {
                 continue;
-            };
+            }
             let fid = sanitize_ident(&fluid_named.id);
             let kvdb_filename = format!("{fid}_fluid.kvdb");
             let mut archive = kerf_interchange::kvdb::KvdbArchive::new();
-            archive.insert("density", sparse_rho.clone());
-            archive.insert("temperature", sparse_temp.clone());
+            archive.insert("density", sparse_rho);
+            archive.insert("temperature", sparse_temp);
             let kvdb_bytes = kerf_interchange::kvdb::write_kvdb(&archive)
                 .map_err(|e| EngineError::msg(format!("encoding fluid kvdb `{fid}`: {e}")))?;
             if let Some(target) = resolved_out {
@@ -1403,7 +1414,7 @@ pub fn bake_sim_env_to_usd(
             counts.fluids += 1;
         }
 
-        // 8. MPM reconstructed surface `UsdMesh`
+        // 8. MPM reconstructed surface `UsdMesh` (falling back to particle AABB proxy when sparse)
         for mpm_named in &mp.mpms {
             let mpm = &mpm_named.domain;
             if mpm.particles().is_empty() {
@@ -1414,13 +1425,146 @@ pub fn bake_sim_env_to_usd(
             let surf = mpm
                 .reconstruct_surface_geo(vox, rad)
                 .ok()
-                .filter(|g| g.point_count() > 0);
+                .filter(|g| g.point_count() > 0)
+                .or_else(|| {
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for p in mpm.particles() {
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(p.pos[k]);
+                            hi[k] = hi[k].max(p.pos[k]);
+                        }
+                    }
+                    let size = [
+                        (hi[0] - lo[0]).max(0.04),
+                        (hi[1] - lo[1]).max(0.04),
+                        (hi[2] - lo[2]).max(0.04),
+                    ];
+                    let center = [
+                        0.5 * (lo[0] + hi[0]),
+                        0.5 * (lo[1] + hi[1]),
+                        0.5 * (lo[2] + hi[2]),
+                    ];
+                    kerf_geom::sop::seed_box(size, [1, 1, 1]).ok().map(|mut g| {
+                        for pos in &mut g.positions {
+                            pos[0] += center[0];
+                            pos[1] += center[1];
+                            pos[2] += center[2];
+                        }
+                        g
+                    })
+                });
             if let Some(geo) = surf {
                 let mesh = UsdMesh::from_geo(format!("Mpm_{}", sanitize_ident(&mpm_named.id)), geo);
                 stage.children.push(UsdPrim::Mesh(mesh));
                 counts.mpms += 1;
             }
         }
+
+        // 9. Chip/EM CochainField domains (`UsdMesh` bounding die with peak temp / Joule metadata)
+        for chip_named in &mp.chip_fields {
+            let chip = &chip_named.domain;
+            let vs = chip.config.voxel_size.max(1e-5);
+            let size = [
+                (chip.config.dims[0].max(1) as f64) * vs,
+                (chip.config.dims[1].max(1) as f64) * vs,
+                (chip.config.dims[2].max(1) as f64) * vs,
+            ];
+            let center = [
+                chip.config.origin[0] + 0.5 * size[0],
+                chip.config.origin[1] + 0.5 * size[1],
+                chip.config.origin[2] + 0.5 * size[2],
+            ];
+            if let Ok(mut geo) = kerf_geom::sop::seed_box(size, [1, 1, 1]) {
+                for p in &mut geo.positions {
+                    p[0] += center[0];
+                    p[1] += center[1];
+                    p[2] += center[2];
+                }
+                let peak_t = chip
+                    .temperature_field()
+                    .iter()
+                    .copied()
+                    .fold(chip.config.ambient_temp_k, f64::max);
+                geo.detail_attrs.insert(
+                    "chip_peak_temp_k".to_owned(),
+                    kerf_geom::geo::AttrValue::Float(peak_t),
+                );
+                let mesh =
+                    UsdMesh::from_geo(format!("Chip_{}", sanitize_ident(&chip_named.id)), geo);
+                stage.children.push(UsdPrim::Mesh(mesh));
+                counts.chips += 1;
+            }
+        }
+
+        // 10. AcousticCavity, AcousticBody, and AnalogCircuit domains
+        for cav_named in &mp.acoustic_cavities {
+            let ext = cav_named.domain.grid.extents_m();
+            let orig = cav_named.domain.grid.origin_m;
+            if let Ok(mut geo) = kerf_geom::sop::seed_box(ext, [1, 1, 1]) {
+                for p in &mut geo.positions {
+                    p[0] += orig[0] + 0.5 * ext[0];
+                    p[1] += orig[1] + 0.5 * ext[1];
+                    p[2] += orig[2] + 0.5 * ext[2];
+                }
+                geo.detail_attrs.insert(
+                    "air_cells".to_owned(),
+                    kerf_geom::geo::AttrValue::Float(cav_named.domain.air_cell_count() as f64),
+                );
+                let mesh = UsdMesh::from_geo(
+                    format!("AcousticCavity_{}", sanitize_ident(&cav_named.id)),
+                    geo,
+                );
+                stage.children.push(UsdPrim::Mesh(mesh));
+                counts.acoustic_cavities += 1;
+            }
+        }
+        for ab_named in &mp.acoustic_bodies {
+            let mut xf = UsdXform::new(format!("AcousticBody_{}", sanitize_ident(&ab_named.id)));
+            let p = ab_named.domain.pose;
+            let q = p.rot;
+            xf.transform =
+                UsdTransform::Matrix(UsdTransform::matrix_from_se3(p.trans, [q.x, q.y, q.z, q.w]));
+            stage.children.push(UsdPrim::Xform(xf));
+            counts.acoustic_bodies += 1;
+        }
+        for ac_named in &mp.analog_circuits {
+            let mut xf = UsdXform::new(format!("AnalogCircuit_{}", sanitize_ident(&ac_named.id)));
+            let p = ac_named.domain.pose;
+            let q = p.rot;
+            xf.transform =
+                UsdTransform::Matrix(UsdTransform::matrix_from_se3(p.trans, [q.x, q.y, q.z, q.w]));
+            stage.children.push(UsdPrim::Xform(xf));
+            counts.analog_circuits += 1;
+        }
+    }
+
+    // 11. World Cameras (`UsdCamera`)
+    let cam_poses = env.resolved_camera_poses();
+    for (ci, cam) in env.spec.cameras.iter().enumerate() {
+        let pose = cam_poses
+            .get(ci)
+            .copied()
+            .unwrap_or(kerf_geom::lie::Se3::IDENTITY);
+        let q = pose.rot;
+        let fov_rad = cam.fov_y_deg.clamp(5.0, 150.0).to_radians();
+        let v_ap = 24.0;
+        let focal = (0.5 * v_ap) / (0.5 * fov_rad).tan();
+        let aspect = (cam.width.max(1) as f64) / (cam.height.max(1) as f64);
+        stage
+            .children
+            .push(UsdPrim::Camera(kerf_interchange::usd::UsdCamera {
+                name: format!("Camera_{}", sanitize_ident(&cam.name)),
+                focal_length_mm: focal,
+                horizontal_aperture_mm: v_ap * aspect,
+                vertical_aperture_mm: v_ap,
+                clipping_range: [0.05, 1000.0],
+                transform: UsdTransform::Matrix(UsdTransform::matrix_from_se3(
+                    pose.trans,
+                    [q.x, q.y, q.z, q.w],
+                )),
+            }));
+        counts.cameras += 1;
     }
 
     let mut usd_bytes = 0usize;

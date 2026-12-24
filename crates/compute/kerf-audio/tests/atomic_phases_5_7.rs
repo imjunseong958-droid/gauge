@@ -1121,17 +1121,10 @@ fn wiring_declarative_ir_adaa_spr_qav_gibbs_and_waveline_morph() {
 }
 
 #[test]
-#[expect(
-    deprecated,
-    reason = "exercises legacy DAW/studio compatibility wiring"
-)]
 fn wiring_scene_btm_diffraction_daw_mixer_studio_and_adjoint() {
     use kerf_audio::atomic::{
         atomic_snare_spec, match_modal_timbre_adjoint, match_timbre, ClosedLoopBowedConfig,
         SymplecticAdjointParams, SymplecticModalAdjoint, TimbreMatchConfig, TimbreParamBound,
-    };
-    use kerf_audio::daw::{
-        daw_project_to_kerf_project, render_daw_project, DawProject, DawTrack, DawTrackSource,
     };
     use kerf_audio::spatial::{AcousticTransferNode, SpatialTransferConfig};
     use kerf_audio::studio::{
@@ -1228,45 +1221,44 @@ fn wiring_scene_btm_diffraction_daw_mixer_studio_and_adjoint() {
         "AcousticTransferNode must render audible BTM edge diffraction contribution, energy={diff_energy:.3e}"
     );
 
-    // 2) DawProject -> kerf_model::Project ("audio.atomic") -> Program -> Mixer streaming DAG!
+    // 2) Native audio.atomic clip -> Program -> Mixer streaming DAG (zero legacy DawProject)!
     let snare = atomic_snare_spec(185.0, 1.35, 1.0, 0.25, 5.0);
-    let daw = DawProject {
-        name: "atomic_daw_wiring".to_owned(),
-        tail_sec: 0.05,
-        tracks: vec![DawTrack {
-            id: "snare_5atom".to_owned(),
-            name: "5-Atom Snare".to_owned(),
-            source: DawTrackSource::AtomicGraph {
-                graph: Box::new(snare.clone()),
-                start_beat: 0.0,
-                duration_sec: Some(0.15),
-            },
-            gain_db: 0.0,
-            pan: 0.0,
-            mute: false,
-            solo: false,
-            fx_chain: Vec::new(),
-            bus: None,
-            sends: Vec::new(),
-        }],
-        ..DawProject::default()
-    };
     let tmp = std::env::temp_dir().join(format!("kerf_wiring_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let (proj, _) = daw_project_to_kerf_project(&daw, &tmp).expect("lower DawProject");
-    let has_atomic_clip = proj.sequences[0].tracks[0].clips.iter().any(|c| {
-        matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx.as_str() == "audio.atomic")
-    });
-    assert!(
-        has_atomic_clip,
-        "DawProject must emit native audio.atomic clip"
+    let snare_json = serde_json::to_string(&snare).unwrap();
+    let doc = format!(
+        "kerf 1\nproject name=\"wiring\"\nsequence s1 rate=24 size=64x36 audio=48000\n  track A1 audio\n    clip snare_5atom gen=audio.atomic@1 at=0s dur=0.15s\n      set graph={snare_json:?}\n"
     );
-    let mix = render_daw_project(&daw, &tmp, None).expect("render DawProject via Mixer");
+    let parsed =
+        kerf_lang::parse_document(&doc, kerf_model::Catalog::builtin()).expect("parse doc");
+    let prog = kerf_audio::Program::new_in_dir(
+        &parsed.project,
+        kerf_model::Catalog::builtin(),
+        Some("s1"),
+        Some(&tmp),
+    )
+    .expect("plan audio.atomic");
+    struct SilentLib;
+    impl kerf_audio::Library for SilentLib {
+        fn open(&self, _path: &str) -> Option<Box<dyn kerf_audio::Reader>> {
+            None
+        }
+    }
+    let pcm = prog.render(
+        std::sync::Arc::new(SilentLib),
+        0,
+        (0.15 * kerf_audio::RATE as f64) as usize,
+    );
+    let rms = (pcm
+        .iter()
+        .map(|&s| f64::from(s) * f64::from(s))
+        .sum::<f64>()
+        / pcm.len().max(1) as f64)
+        .sqrt();
     assert!(
-        mix.rms_db > -60.0 && !mix.master_pcm.is_empty(),
-        "audio.atomic clip must render audible PCM through Mixer, rms_db={:.2}",
-        mix.rms_db
+        rms > 1e-3,
+        "audio.atomic clip must render audible PCM through Mixer, rms={rms:.4}"
     );
 
     // 3) AudioStudioRequest::RenderVocal + RenderBowed + RenderAtomic with SpatialRoomSpec BTM!

@@ -2,46 +2,21 @@
 //!
 //! All physical acoustics (5-Atom Exterior-GENERIC sound physics, DEC modal compilers,
 //! 3-Band Hybrid Room Acoustics, Flicks-exact Multirate Dirac coupling, and real-body foley)
-//! live in [`kerf_sim::acoustics`] (Layer P); this crate is Kerf's Layer-E editorial/mastering
-//! mixer ([`Program`] / [`Mixer`]), perceptual ERB analysis ([`atlas`]), spatial adapter
-//! ([`spatial`]), and 16-bit PCM WAV I/O (`source`). Legacy MIDI/DAW/synth/SFX modules (`daw`,
-//! `studio`, `synth`, `sfx`) are deprecated in favor of Post-DAW `World` physics entities and
-//! `ControlAnnotation` streams.
-
-#![expect(
-    deprecated,
-    reason = "legacy Post-DAW deprecation shim for internal audio.synth/audio.sfx/audio.analog_fx compatibility"
-)]
+//! live in [`kerf_sim::acoustics`] (Layer P); this crate is Kerf's pure Layer-E editorial and
+//! mastering mixer ([`Program`] / [`Mixer`]), perceptual ERB analysis ([`atlas`]), spatial
+//! adapter ([`spatial`]), 5-Atom studio/analysis runner ([`studio`]), and 16-bit PCM WAV I/O
+//! (`source`).
 
 pub mod atlas;
 pub mod atomic;
 mod curve;
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
-pub mod daw;
 mod fx;
 mod mixer;
 mod program;
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
-pub mod sfx;
 mod source;
 pub mod spatial;
 mod stretch;
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
 pub mod studio;
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
-pub mod synth;
 
 pub use atlas::{
     build_audio_contact_sheet, erb_w1_slices, extract_fingerprint, AcousticFingerprint,
@@ -49,14 +24,6 @@ pub use atlas::{
 };
 pub use atomic::{
     render_atomic_graph, synthesize_atomic_foley_spatial, AtomicGraphSpec, CompiledAtomicGraph,
-};
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
-pub use daw::{
-    daw_project_to_kerf_project, render_daw_project, BusSend, DawBus, DawFxStage, DawMixResult,
-    DawProject, DawTrack, DawTrackSource, PlacedScore, TrackMixSummary,
 };
 pub use fx::KWeighting;
 pub use kerf_sim::acoustics::foley;
@@ -69,11 +36,6 @@ pub use kerf_sim::acoustics::{
 };
 pub use mixer::Mixer;
 pub use program::{PhysicsFoleyProvider, PlanError, Program};
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
-pub use sfx::{synthesize_sfx, SfxEvent};
 pub use source::{
     decode_wav_pcm16_stereo, decode_wav_pcm16_stereo_48k, read_wav_pcm16_stereo_48k,
     resample_stereo_to_48k, Decoded, Library, Reader,
@@ -81,19 +43,7 @@ pub use source::{
 pub use spatial::{
     AcousticTransferNode, AcousticTransferProvider, SpatialStage, SpatialTransferConfig,
 };
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
-pub use studio::{
-    run_studio_request, AcousticWallSpec, AudioStudioRequest, AuditionCandidateSpec,
-    SpatialRoomSpec,
-};
-#[deprecated(
-    since = "0.2.0",
-    note = "Post-DAW: use World.add_acoustic_body / World.add_circuit / World.annotate in Layer P; kerf-audio is Layer E editorial/mastering + PCM I/O"
-)]
-pub use synth::{TempoChange, TempoMap};
+pub use studio::{run_studio_request, AcousticWallSpec, AudioStudioRequest, SpatialRoomSpec};
 
 use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;

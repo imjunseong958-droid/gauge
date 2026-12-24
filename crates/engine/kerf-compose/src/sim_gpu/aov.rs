@@ -279,6 +279,13 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         glint_mode: &str,
         frame: &mut kerf_world::env::CameraAovFrame,
     ) -> Result<(), String> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        type SessionKey = (String, String, u32, u32);
+        type SessionEntry = (Box<dyn kerf_gpu::optical::OpticalResidualSession>, u64);
+        static SESSIONS: OnceLock<Mutex<HashMap<SessionKey, SessionEntry>>> = OnceLock::new();
+
         let mode = kerf_gpu::optical::OpticalMode::parse_str(glint_mode);
         if mode.is_off() {
             return Ok(());
@@ -292,20 +299,31 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
         if n_px == 0 || frame.rgb.len() != n_px * 3 {
             return Ok(());
         }
-        let spec = kerf_gpu::optical::OpticalSessionSpec {
-            width: w,
-            height: h,
-            ..Default::default()
-        };
-        let mut session = oracle
-            .open_session(kerf_gpu::shared(), &spec)
-            .map_err(|e| e.to_string())?;
+        let key: SessionKey = (glint_mode.to_owned(), frame.camera_name.clone(), w, h);
+        let cache = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.contains_key(&key) {
+            let spec = kerf_gpu::optical::OpticalSessionSpec {
+                width: w,
+                height: h,
+                ..Default::default()
+            };
+            let session = oracle
+                .open_session(kerf_gpu::shared(), &spec)
+                .map_err(|e| e.to_string())?;
+            guard.insert(key.clone(), (session, 0));
+        }
+        let (session, frame_counter) = guard.get_mut(&key).expect("session inserted");
+        let cur_idx = *frame_counter;
+        let is_cut_or_seek = cur_idx == 0;
         let base_is_beauty = frame.direct_rgb.is_none() || !frame.has_decomposed_indirect();
         let inputs = kerf_gpu::optical::OpticalFrameCpuInputs {
             width: w,
             height: h,
-            frame_index: 0,
-            is_cut_or_seek: true,
+            frame_index: cur_idx,
+            is_cut_or_seek,
             base_is_beauty,
             base_rgb: frame.direct_radiance_slice(),
             indirect_diffuse: frame.indirect_diffuse.as_deref(),
@@ -330,6 +348,7 @@ impl kerf_world::backend::AovRenderBackend for WgpuAovRenderBackend {
             nfe_override: None,
         };
         let out = session.refine_cpu(&inputs).map_err(|e| e.to_string())?;
+        *frame_counter = cur_idx.saturating_add(1);
         if out.hdr_rgb.len() == n_px * 3 {
             frame.rgb = out.hdr_rgb;
         }

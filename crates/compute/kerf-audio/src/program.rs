@@ -8,15 +8,11 @@
 use crate::curve::Fade;
 use crate::foley::{FoleyEvent, FoleyListener, ModalMaterial};
 use crate::fx::EffectPlan;
-use crate::sfx::SfxEvent;
+use crate::sample_of;
 use crate::spatial::AcousticTransferProvider;
-use crate::synth::{
-    compile_score_events, recipes, ScheduledScoreEvent, Score, SynthPatch, TempoChange, TempoMap,
-};
-use crate::{sample_of, RATE};
 use kerf_model::{
-    Catalog, Clip, Content, Domain, Id, Param, Project, Sequence, Speed, TempoSpec, Time, TimeMap,
-    Track, TrackKind, Value,
+    Catalog, Clip, Content, Domain, Id, Param, Project, Sequence, Speed, Time, TimeMap, Track,
+    TrackKind, Value,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -119,25 +115,6 @@ pub(crate) struct BusPlan {
     pub effects: Vec<EffectPlan>,
 }
 
-/// Planned pure-code Sound Physics instrument voice executed directly inside the unified streaming
-/// [`Mixer`](crate::Mixer) with zero latency and bit-exact chunk-size invariance.
-#[derive(Clone, Debug)]
-pub(crate) struct SynthVoicePlan {
-    pub patch: SynthPatch,
-    pub score: Arc<Score>,
-    pub events: Arc<Vec<ScheduledScoreEvent>>,
-    pub total_samples: usize,
-    pub external_files: Vec<PathBuf>,
-}
-
-/// Planned procedural SFX generator voice synthesized natively in Rust.
-#[derive(Clone, Debug)]
-pub(crate) struct SfxVoicePlan {
-    pub events: Arc<Vec<SfxEvent>>,
-    pub listener: FoleyListener,
-    pub duration_sec: f64,
-}
-
 /// Planned physics-synchronized modal foley generator voice.
 #[derive(Clone)]
 pub(crate) struct FoleyVoicePlan {
@@ -174,10 +151,6 @@ pub(crate) enum SourcePlan {
     Media(String),
     /// A nested sequence's own mix.
     Nested(Arc<SeqPlan>),
-    /// Pure-code continuous-time Sound Physics instrument (`audio.synth`).
-    Synth(Arc<SynthVoicePlan>),
-    /// In-engine procedural SFX generator (`audio.sfx`).
-    Sfx(Arc<SfxVoicePlan>),
     /// Physics-synchronized modal foley (`audio.foley`).
     Foley(Arc<FoleyVoicePlan>),
     /// 5-Atom declarative physical sound graph (`audio.atomic`).
@@ -391,11 +364,6 @@ impl Program {
                     }
                     match &voice.source {
                         SourcePlan::Nested(nested) => walk(nested, into),
-                        SourcePlan::Synth(synth) => {
-                            for path in &synth.external_files {
-                                into.insert(path.clone());
-                            }
-                        }
                         SourcePlan::Atomic(atomic) => {
                             for path in &atomic.external_files {
                                 into.insert(path.clone());
@@ -652,19 +620,6 @@ fn heard(track: &Track, angle: Option<&Id>, any_solo: bool) -> bool {
     }
 }
 
-fn tempo_map_from_spec(spec: &TempoSpec) -> TempoMap {
-    TempoMap {
-        changes: spec
-            .normalized()
-            .into_iter()
-            .map(|p| TempoChange {
-                beat: p.beat,
-                bpm: p.bpm,
-            })
-            .collect(),
-    }
-}
-
 fn resolve_sidecar(base_dir: &Path, raw: &str) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -893,197 +848,6 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn plan_synth_generator(
-        &self,
-        clip: &Clip,
-        params: &kerf_model::Params,
-        sequence: &Sequence,
-    ) -> Result<SynthVoicePlan, PlanError> {
-        let recipe = static_str(params, "recipe").unwrap_or_else(|| "sav_felt_piano".to_owned());
-        let seed = static_num(params, "seed", 1.0).max(0.0).round() as u64;
-        let fallback_bpm = static_num(params, "bpm", 120.0).clamp(10.0, 960.0);
-        let start_beat = static_num(params, "start_beat", 0.0).max(0.0);
-        let tail_s = static_num(params, "tail_s", 1.5).clamp(0.0, 60.0);
-
-        let mut external_files = Vec::new();
-        let patch: SynthPatch = if let Some(patch_json) = static_str(params, "patch") {
-            serde_json::from_str(&patch_json).map_err(|e| {
-                PlanError::Invalid(format!("clip `{}` audio.synth `patch` JSON: {e}", clip.id))
-            })?
-        } else if let Some(patch_file) = static_str(params, "patch_file") {
-            let resolved = resolve_sidecar(&self.base_dir, &patch_file);
-            external_files.push(resolved.clone());
-            let raw = std::fs::read_to_string(&resolved).map_err(|e| {
-                PlanError::Invalid(format!(
-                    "clip `{}` reading audio.synth `patch_file` `{}`: {e}",
-                    clip.id,
-                    resolved.display()
-                ))
-            })?;
-            serde_json::from_str(&raw).map_err(|e| {
-                PlanError::Invalid(format!(
-                    "clip `{}` parsing SynthPatch JSON `{patch_file}`: {e}",
-                    clip.id
-                ))
-            })?
-        } else {
-            recipes::by_name(&recipe, seed).ok_or_else(|| {
-                PlanError::Invalid(format!(
-                    "clip `{}` unknown audio.synth recipe `{recipe}`",
-                    clip.id
-                ))
-            })?
-        };
-
-        let seq_tempo = sequence.tempo.as_ref().map(tempo_map_from_spec);
-        let mut score: Score = if let Some(score_json) = static_str(params, "score") {
-            serde_json::from_str(&score_json).map_err(|e| {
-                PlanError::Invalid(format!("clip `{}` audio.synth `score` JSON: {e}", clip.id))
-            })?
-        } else if let Some(file_raw) = static_str(params, "file") {
-            let resolved = resolve_sidecar(&self.base_dir, &file_raw);
-            external_files.push(resolved.clone());
-            let raw = std::fs::read_to_string(&resolved).map_err(|e| {
-                PlanError::Invalid(format!(
-                    "clip `{}` reading audio.synth `file` `{}`: {e}",
-                    clip.id,
-                    resolved.display()
-                ))
-            })?;
-            serde_json::from_str(&raw).map_err(|e| {
-                PlanError::Invalid(format!(
-                    "clip `{}` parsing Score JSON `{file_raw}`: {e}",
-                    clip.id
-                ))
-            })?
-        } else {
-            Score::new(fallback_bpm)
-        };
-
-        let tempo = if let Some(st) = seq_tempo {
-            st
-        } else if !score.tempo_map.changes.is_empty() {
-            score.tempo_map.clone()
-        } else {
-            TempoMap::constant(fallback_bpm)
-        };
-        score.tempo_map = tempo;
-        if start_beat > 0.0 {
-            score = score.shifted(start_beat);
-        }
-
-        let sr = f64::from(RATE);
-        let (mut events, mut end_sample) = compile_score_events(&score, sr);
-        if start_beat > 0.0 {
-            let base_sample = score.tempo_map.beat_to_sample(start_beat).max(0) as usize;
-            for ev in &mut events {
-                ev.sample = ev.sample.saturating_sub(base_sample);
-            }
-            end_sample = end_sample.saturating_sub(base_sample);
-        }
-        let tail_samples = (tail_s * sr).round() as usize;
-        let clip_samples = (clip.duration.seconds().max(0.05) * sr).round() as usize;
-        let total_samples = (end_sample + tail_samples).max(clip_samples).max(1);
-
-        Ok(SynthVoicePlan {
-            patch,
-            score: Arc::new(score),
-            events: Arc::new(events),
-            total_samples,
-            external_files,
-        })
-    }
-
-    fn plan_sfx_generator(
-        &self,
-        clip: &Clip,
-        params: &kerf_model::Params,
-    ) -> Result<SfxVoicePlan, PlanError> {
-        let duration_sec = clip.duration.seconds().max(0.05);
-        let events: Vec<SfxEvent> = if let Some(ev_json) = static_str(params, "events") {
-            serde_json::from_str(&ev_json).map_err(|e| {
-                PlanError::Invalid(format!("clip `{}` audio.sfx `events` JSON: {e}", clip.id))
-            })?
-        } else if let Some(file_raw) = static_str(params, "file") {
-            let resolved = resolve_sidecar(&self.base_dir, &file_raw);
-            let raw = std::fs::read_to_string(&resolved).map_err(|e| {
-                PlanError::Invalid(format!(
-                    "clip `{}` reading audio.sfx file `{}`: {e}",
-                    clip.id,
-                    resolved.display()
-                ))
-            })?;
-            serde_json::from_str(&raw).map_err(|e| {
-                PlanError::Invalid(format!("clip `{}` parsing audio.sfx JSON: {e}", clip.id))
-            })?
-        } else {
-            let kind = static_str(params, "kind").unwrap_or_else(|| "impact".to_owned());
-            let intensity = static_num(params, "intensity", 0.8).clamp(0.0, 10.0);
-            let pitch_hz = static_num(params, "pitch_hz", 220.0).clamp(20.0, 12_000.0);
-            match kind.as_str() {
-                "fire" => vec![SfxEvent::Fire {
-                    time: Time::ZERO,
-                    duration_sec,
-                    intensity: intensity.clamp(0.05, 1.0),
-                    crackle_rate: 28.0,
-                    position: [0.0; 3],
-                    gain: 1.0,
-                }],
-                "wind" => vec![SfxEvent::Wind {
-                    time: Time::ZERO,
-                    duration_sec,
-                    speed: intensity.clamp(0.05, 1.0),
-                    gustiness: 0.45,
-                    position: [0.0; 3],
-                    gain: 1.0,
-                }],
-                "riser" => vec![SfxEvent::Riser {
-                    time: Time::ZERO,
-                    duration_sec,
-                    start_hz: (pitch_hz * 0.5).max(30.0),
-                    end_hz: (pitch_hz * 8.0).min(12_000.0),
-                    curve: 2.2,
-                    noise_mix: 0.55,
-                    stereo_spread: 0.75,
-                    gain: intensity.min(1.5),
-                }],
-                "downlifter" => vec![SfxEvent::Downlifter {
-                    time: Time::ZERO,
-                    duration_sec,
-                    start_hz: (pitch_hz * 8.0).min(12_000.0),
-                    end_hz: (pitch_hz * 0.25).max(25.0),
-                    curve: 2.0,
-                    noise_mix: 0.5,
-                    gain: intensity.min(1.5),
-                }],
-                "whoosh" => vec![SfxEvent::Whoosh {
-                    time: Time::ZERO,
-                    duration_sec,
-                    pan_from: -0.8,
-                    pan_to: 0.8,
-                    peak_hz: pitch_hz.max(120.0),
-                    width: 1.0,
-                    gain: intensity.min(1.5),
-                }],
-                _ => vec![SfxEvent::Impact {
-                    time: Time::ZERO,
-                    sub_hz: (pitch_hz * 0.5).clamp(40.0, 180.0),
-                    sub_end_hz: 32.0,
-                    decay_sec: duration_sec.min(1.5),
-                    punch: intensity.clamp(0.1, 1.0),
-                    brightness: 0.6,
-                    gain: intensity.min(1.5),
-                }],
-            }
-        };
-
-        Ok(SfxVoicePlan {
-            events: Arc::new(events),
-            listener: FoleyListener::default(),
-            duration_sec,
-        })
-    }
-
     fn plan_foley_generator(
         &self,
         clip: &Clip,
@@ -1166,10 +930,7 @@ impl<'a> Planner<'a> {
             Some(m) => m.into_owned(),
             None => match &clip.content {
                 Content::Generator { fx, .. }
-                    if matches!(
-                        fx.as_str(),
-                        "audio.synth" | "audio.sfx" | "audio.foley" | "audio.atomic"
-                    ) =>
+                    if matches!(fx.as_str(), "audio.foley" | "audio.atomic") =>
                 {
                     TimeMap::new(clip.start, clip.duration, Time::ZERO, Speed::normal())
                         .into_owned()
@@ -1237,14 +998,6 @@ impl<'a> Planner<'a> {
                 (SourcePlan::Nested(plan), depth + 1)
             }
             Content::Generator { fx, params, .. } => match fx.as_str() {
-                "audio.synth" => match self.plan_synth_generator(clip, params, sequence) {
-                    Ok(spec) => (SourcePlan::Synth(Arc::new(spec)), 0),
-                    Err(err) => return self.leave(err, false),
-                },
-                "audio.sfx" => match self.plan_sfx_generator(clip, params) {
-                    Ok(spec) => (SourcePlan::Sfx(Arc::new(spec)), 0),
-                    Err(err) => return self.leave(err, false),
-                },
                 "audio.foley" => match self.plan_foley_generator(clip, params, sequence) {
                     Ok(spec) => (SourcePlan::Foley(Arc::new(spec)), 0),
                     Err(err) => return self.leave(err, false),

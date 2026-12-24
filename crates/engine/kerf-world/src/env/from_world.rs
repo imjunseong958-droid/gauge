@@ -959,7 +959,11 @@ impl EnvSpec {
             if let Some(gy) = phys.ground_y {
                 ground_y = gy;
             }
-            substeps = phys.substeps.max(1) as usize;
+            if world.clock_strata.is_none()
+                || phys.substeps != kerf_model::world::PhysicsSystem::default().substeps
+            {
+                substeps = phys.substeps.max(1) as usize;
+            }
             dirac_ports = phys.ports.clone();
             annotations = phys.annotations.clone();
 

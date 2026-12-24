@@ -829,10 +829,12 @@ pub(in crate::draw) fn render_sim_env_pass(
             let hf = h as f64;
             for i in 0..n {
                 if aov.entity_id[i] != 0 {
+                    // `Pass::Motion` encodes forward motion (t -> t + step), whereas
+                    // `aov.motion_bwd` stores backward motion (t -> t - step).
                     let c = super::super::motion_color(
                         (
-                            f64::from(aov.motion_bwd[2 * i]),
-                            f64::from(aov.motion_bwd[2 * i + 1]),
+                            -f64::from(aov.motion_bwd[2 * i]),
+                            -f64::from(aov.motion_bwd[2 * i + 1]),
                         ),
                         hf,
                     );

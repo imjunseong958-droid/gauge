@@ -781,15 +781,15 @@ sequence main rate=24 size=320x180 audio=48000
       set physics=dynamic
       set y=-0.3
   track a1 audio
-    clip early_sfx gen=audio.sfx@1 at=0s dur=1s
-      set kind=riser
-      set gain=0.6
-    clip mid_sfx gen=audio.sfx@1 at=2s dur=1s
-      set kind=whoosh
-      set gain=0.7
-    clip late_sfx gen=audio.sfx@1 at=4s dur=1s
-      set kind=riser
-      set gain=0.6
+    clip early_foley gen=audio.foley@1 at=0s dur=1s
+      set material=metal
+      set scale=0.8
+    clip mid_foley gen=audio.foley@1 at=2s dur=1s
+      set material=wood
+      set scale=0.9
+    clip late_foley gen=audio.foley@1 at=4s dur=1s
+      set material=glass
+      set scale=0.8
 "#;
         let project = kerf_lang::parse_document(src, Catalog::builtin())
             .expect("parse causal slice project")
@@ -797,7 +797,7 @@ sequence main rate=24 size=320x180 audio=48000
         let ws = CompiledWorldsheet::compile(&project, Catalog::builtin(), Some("main"))
             .expect("compile worldsheet");
 
-        // Window [2s, 3s): precedes late_ball (which starts at 3s), overlaps only middle + mid_sfx.
+        // Window [2s, 3s): precedes late_ball (which starts at 3s), overlaps only middle + mid_foley.
         let win_mid = SpacetimeWindow::new(
             Time::from_seconds(2.0).unwrap(),
             Time::from_seconds(3.0).unwrap(),
@@ -833,7 +833,7 @@ sequence main rate=24 size=320x180 audio=48000
             .fold(0.0f32, f32::max);
         assert!(
             peak > 1e-3,
-            "expected audible whoosh in [2s, 3s), peak={peak}"
+            "expected audible foley in [2s, 3s), peak={peak}"
         );
 
         // Window [3s, 4s): overlaps late_ball -> physics_horizon must bound at Some(4s).
@@ -957,22 +957,22 @@ sequence main rate=24 size=320x180 audio=48000
     fn three_layer_audio_world_mic_bvh_occlusion_bypass_and_time_warp() {
         use kerf_model::{TimeWarp, WarpInterp, WarpKnot};
 
-        // 1. Non-spatial EDM riser vs audio.world_mic(bypass=1) must be bit-identical (P = I).
+        // 1. Non-spatial foley vs audio.world_mic(bypass=1) must be bit-identical (P = I).
         let dry_src = r#"kerf 1
 
 sequence main rate=24 size=320x180 audio=48000
   track a1 audio
-    clip r1 gen=audio.sfx@1 at=0s dur=0.5s
-      set kind=riser
-      set pitch_hz=440
+    clip r1 gen=audio.foley@1 at=0s dur=0.5s
+      set material=metal
+      set scale=1.0
 "#;
         let bypass_src = r#"kerf 1
 
 sequence main rate=24 size=320x180 audio=48000
   track a1 audio
-    clip r1 gen=audio.sfx@1 at=0s dur=0.5s
-      set kind=riser
-      set pitch_hz=440
+    clip r1 gen=audio.foley@1 at=0s dur=0.5s
+      set material=metal
+      set scale=1.0
       fx audio.world_mic@1 x=0 y=0 z=-2 bypass=1
 "#;
         let dry_proj = kerf_lang::parse_document(dry_src, Catalog::builtin())
@@ -999,7 +999,7 @@ sequence main rate=24 size=320x180 audio=48000
             "audio.world_mic bypass=1 (P=I) must match unbound non-spatial track bit-for-bit"
         );
 
-        // 2. Spatialized riser behind a static 3D wall in the sequence BVH must attenuate vs open air.
+        // 2. Spatialized foley behind a static 3D wall in the sequence BVH must attenuate vs open air.
         let open_src = r#"kerf 1
 
 sequence main rate=24 size=320x180 audio=48000
@@ -1011,9 +1011,9 @@ sequence main rate=24 size=320x180 audio=48000
       set scale_x=4.0
       set scale_y=0.1
   track a1 audio
-    clip turbine gen=audio.sfx@1 at=0s dur=0.6s
-      set kind=riser
-      set pitch_hz=600
+    clip turbine gen=audio.foley@1 at=0s dur=0.6s
+      set material=metal
+      set scale=1.0
       fx audio.world_mic@1 x=0 y=0 z=-2 listener_x=0 listener_y=0 listener_z=2
 "#;
         let walled_src = r#"kerf 1
@@ -1029,9 +1029,9 @@ sequence main rate=24 size=320x180 audio=48000
       set scale_x=6.0
       set scale_y=6.0
   track a1 audio
-    clip turbine gen=audio.sfx@1 at=0s dur=0.6s
-      set kind=riser
-      set pitch_hz=600
+    clip turbine gen=audio.foley@1 at=0s dur=0.6s
+      set material=metal
+      set scale=1.0
       fx audio.world_mic@1 x=0 y=0 z=-2 listener_x=0 listener_y=0 listener_z=2
 "#;
         let open_proj = kerf_lang::parse_document(open_src, Catalog::builtin())

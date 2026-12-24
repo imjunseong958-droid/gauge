@@ -410,9 +410,9 @@ jobs:
           python="$RUNNER_TEMP/kerf-python-bare/bin/python"
           if "$python" -c "import numpy" 2>/dev/null; then echo "NumPy is installed here" >&2; exit 1; fi
           "$python" -m unittest discover -s sdk/python/tests -t sdk/python -p "test_glb.py"
-      # Gate 4 (Wave 4): Post-DAW kpy.sfx / kpy.music isolation & legacy deprecation checks
-      # run in a fresh process so earlier tests importing `kpy.music` do not pollute sys.modules.
-      - name: Test Post-DAW audio SDK isolation
+      # Gate 4 (Wave 4): Post-DAW zero-legacy contract checks (verifying kpy.music / kpy.sfx
+      # are deleted and AtomicGraph / Sequence.audio_atomic work cleanly).
+      - name: Test Post-DAW zero-legacy audio SDK
         env:
           KERF_BIN: ${{ github.workspace }}/target/debug/kerf
           PYTHONPATH: ${{ github.workspace }}/sdk/python

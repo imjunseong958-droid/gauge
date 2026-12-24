@@ -1298,6 +1298,8 @@ class WorldObject:
         omega = tuple(existing["omega"]) if existing is not None and "omega" in existing else (0.0, 0.0, 0.0)
         color = tuple(existing["color"]) if existing is not None and "color" in existing else (0.75, 0.35, 0.22)
         inferred = False
+        mpfh = float(getattr(world, "meters_per_frame_height", 1.0) or 1.0)
+        is_legacy = self._world_frame() == "legacy_y_down"
         if collider is not None:
             shape_spec = Collider.coerce(collider).format_spec()
             self._collider_spec = shape_spec
@@ -1306,9 +1308,23 @@ class WorldObject:
         elif existing is not None and self.id not in world._mirrored_physics_ids and existing.get("shape"):
             shape_spec = str(existing["shape"])
         else:
-            shape_spec = self._infer_collider().format_spec()
+            hx, hy, hz = self._infer_half_extents()
+            if is_legacy:
+                hx, hy, hz = hx * mpfh, hy * mpfh, hz * mpfh
+            shape_spec = Collider.box((hx, hy, hz)).format_spec()
             inferred = True
         pose = self.effective_pose_at(0.0)
+        if is_legacy:
+            tx, ty, tz = pose.t
+            r0, r1, r2 = pose.R
+            pose = SE3(
+                R=(
+                    (r0[0], -r0[1], -r0[2]),
+                    (-r1[0], r1[1], r1[2]),
+                    (-r2[0], r2[1], r2[2]),
+                ),
+                t=(tx * mpfh, -ty * mpfh, -tz * mpfh),
+            )
         world.add_rigid(
             self.id,
             pose=pose,
@@ -1353,10 +1369,25 @@ class WorldObject:
         else:
             from .geo import Geo
 
+            mpfh = float(getattr(world, "meters_per_frame_height", 1.0) or 1.0)
+            is_legacy = self._world_frame() == "legacy_y_down"
             hx, hy, hz = self._infer_half_extents()
+            if is_legacy:
+                hx, hy, hz = hx * mpfh, hy * mpfh, hz * mpfh
             width = max(0.05, 2.0 * hx)
             depth = max(0.05, 2.0 * max(hy, hz))
             pose = self.effective_pose_at(0.0)
+            if is_legacy:
+                tx, ty, tz = pose.t
+                r0, r1, r2 = pose.R
+                pose = SE3(
+                    R=(
+                        (r0[0], -r0[1], -r0[2]),
+                        (-r1[0], r1[1], r1[2]),
+                        (-r2[0], r2[1], r2[2]),
+                    ),
+                    t=(tx * mpfh, -ty * mpfh, -tz * mpfh),
+                )
             rx, ry, rz = pose.to_kerf_euler_deg()
             graph_spec = (
                 Geo.grid(width, depth, 4, 4)
@@ -2899,7 +2930,7 @@ class World:
     ) -> World:
         """Add a 5-Atom Exterior-GENERIC physical acoustic instrument/resonator body (`acoustic_body`).
 
-        Accepts a `kpy.music.AtomicGraph`, a serialized graph `dict`, or a JSON string.
+        Accepts a `kpy.AtomicGraph`, a serialized graph `dict`, or a JSON string.
         """
         did = str(id).strip()
         if not did:
@@ -2941,7 +2972,7 @@ class World:
     ) -> World:
         """Add a 5-Atom Exterior-GENERIC nonlinear analog circuit domain (`circuit`).
 
-        Accepts a `kpy.music.AtomicGraph`, a serialized graph `dict`, or a JSON string.
+        Accepts a `kpy.AtomicGraph`, a serialized graph `dict`, or a JSON string.
         """
         did = str(id).strip()
         if not did:
@@ -4497,7 +4528,9 @@ class World:
 
         rand_payload: dict[str, Any] | None = None
         if randomization is not None:
-            if hasattr(randomization, "to_dict"):
+            if hasattr(randomization, "to_spec"):
+                rand_payload = randomization.to_spec()
+            elif hasattr(randomization, "to_dict"):
                 rand_payload = randomization.to_dict()
             elif isinstance(randomization, dict):
                 rand_payload = dict(randomization)
@@ -7042,3 +7075,421 @@ def segment_video(
         label_paths=[str(path) for path in report["label_paths"]] if out_dir is not None else [],
         frame_numbers=[int(n) for n in report["frame_numbers"]],
     )
+
+
+class AtomicGraph:
+    """Declarative Exterior-GENERIC 5-Atom physical sound/circuit graph builder.
+
+    Constructs arbitrary acoustic, mechanical, and nonlinear electronic systems strictly from
+    Kerf's unified Layer-P Exterior-GENERIC five physical primitives (`Storage`, `WaveLine`,
+    `ModalField` / `AtomCochainField`, `PortLaw`, `Junction` / `AtomDiracPort`) for direct use
+    with `World.add_acoustic_body`, `World.add_circuit`, and `Sequence.audio_atomic`.
+    """
+
+    def __init__(
+        self,
+        *,
+        oversample: int = 1,
+        output_gain: float = 1.0,
+        soft_clip: bool = False,
+    ) -> None:
+        self._num_nodes = 1
+        self.oversample = max(1, int(oversample))
+        self.output_gain = float(output_gain)
+        self.soft_clip = bool(soft_clip)
+        self.storages: list[dict[str, Any]] = []
+        self.wavelines: list[dict[str, Any]] = []
+        self.modals: list[dict[str, Any]] = []
+        self.port_laws: list[dict[str, Any]] = []
+        self.junctions: list[dict[str, Any]] = []
+        self.outputs: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []
+        self.curves: list[dict[str, Any]] = []
+
+    def node(self) -> int:
+        nid = self._num_nodes
+        self._num_nodes += 1
+        return nid
+
+    @staticmethod
+    def port(pos: int, neg: int = 0) -> dict[str, int]:
+        return {"pos": int(pos), "neg": int(neg)}
+
+    def add_capacitor(self, pos: int, c: float, *, neg: int = 0, initial_e: float = 0.0) -> int:
+        idx = len(self.storages)
+        self.storages.append(
+            {"kind": "capacitive", "port": self.port(pos, neg), "c": float(c), "initial_e": float(initial_e)}
+        )
+        return idx
+
+    def add_inductor(self, pos: int, l: float, *, neg: int = 0, initial_f: float = 0.0) -> int:
+        idx = len(self.storages)
+        self.storages.append(
+            {"kind": "inductive", "port": self.port(pos, neg), "l": float(l), "initial_f": float(initial_f)}
+        )
+        return idx
+
+    def add_waveline_uniform(
+        self,
+        left: tuple[int, int] | int,
+        right: tuple[int, int] | int,
+        *,
+        z0: float = 1.0,
+        delay_samples: float = 128.0,
+        loss_gain: float = 0.99,
+        lp_alpha: float = 0.15,
+    ) -> int:
+        pl = self.port(*left) if isinstance(left, tuple) else self.port(left)
+        pr = self.port(*right) if isinstance(right, tuple) else self.port(right)
+        idx = len(self.wavelines)
+        self.wavelines.append(
+            {
+                "kind": "uniform",
+                "port_left": pl,
+                "port_right": pr,
+                "z0": float(z0),
+                "delay_samples": float(delay_samples),
+                "loss_gain": float(loss_gain),
+                "lp_alpha": float(lp_alpha),
+            }
+        )
+        return idx
+
+    def add_waveline_tapered(
+        self,
+        left: tuple[int, int] | int,
+        right: tuple[int, int] | int,
+        *,
+        z_base: float = 1.0,
+        areas: Sequence[float],
+        total_delay_samples: float,
+        loss_gain: float = 0.99,
+        lp_alpha: float = 0.16,
+        burgers: float = 0.0,
+    ) -> int:
+        pl = self.port(*left) if isinstance(left, tuple) else self.port(left)
+        pr = self.port(*right) if isinstance(right, tuple) else self.port(right)
+        idx = len(self.wavelines)
+        self.wavelines.append(
+            {
+                "kind": "tapered",
+                "port_left": pl,
+                "port_right": pr,
+                "z_base": float(z_base),
+                "areas": [float(a) for a in areas],
+                "total_delay_samples": float(total_delay_samples),
+                "loss_gain": float(loss_gain),
+                "lp_alpha": float(lp_alpha),
+                "burgers": float(burgers),
+            }
+        )
+        return idx
+
+    def add_modal(
+        self,
+        source: dict[str, Any],
+        *,
+        mics: dict[str, Any] | None = None,
+        rmt_tail: dict[str, Any] | None = None,
+        initial_v: Sequence[tuple[int, float]] = (),
+    ) -> int:
+        idx = len(self.modals)
+        entry: dict[str, Any] = {
+            "source": dict(source),
+            "initial_v": [[int(m), float(v)] for m, v in initial_v],
+        }
+        if mics is not None:
+            entry["mics"] = dict(mics)
+        if rmt_tail is not None:
+            entry["rmt_tail"] = dict(rmt_tail)
+        self.modals.append(entry)
+        return idx
+
+    def add_port_law(self, spec: dict[str, Any]) -> int:
+        idx = len(self.port_laws)
+        self.port_laws.append(dict(spec))
+        return idx
+
+    def add_conductance(self, pos: int, g: float, *, neg: int = 0, seed: int = 1) -> int:
+        return self.add_port_law(
+            {"kind": "linear_conductance", "port": self.port(pos, neg), "g": float(g), "seed": int(seed)}
+        )
+
+    def add_flow_source(self, pos: int, value: float = 0.0, *, neg: int = 0, seed: int = 1) -> int:
+        return self.add_port_law(
+            {"kind": "flow_source", "port": self.port(pos, neg), "value": float(value), "seed": int(seed)}
+        )
+
+    def add_tanh_junction(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        i_sat: float = 1.0,
+        v_t: float = 1.0,
+        bias: float = 0.0,
+        asym: float = 0.0,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "tanh_junction",
+                "port": self.port(pos, neg),
+                "i_sat": float(i_sat),
+                "v_t": float(v_t),
+                "bias": float(bias),
+                "asym": float(asym),
+                "seed": int(seed),
+            }
+        )
+
+    def add_unilateral_contact(
+        self,
+        pos: int,
+        neg: int,
+        *,
+        stiffness: float,
+        alpha: float = 1.5,
+        beta: float = 0.0003,
+        gap: float = 0.0005,
+        disp: float = 0.0,
+        rattle_gain: float = 0.0,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "unilateral_contact",
+                "port": self.port(pos, neg),
+                "stiffness": float(stiffness),
+                "alpha": float(alpha),
+                "beta": float(beta),
+                "gap": float(gap),
+                "disp": float(disp),
+                "rattle_gain": float(rattle_gain),
+                "seed": int(seed),
+            }
+        )
+
+    def add_stribeck_bow(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        v_bow: float = 0.35,
+        f_normal: float = 6.0,
+        v_scale: float = 0.22,
+        mu_static: float = 1.25,
+        mu_dyn: float = 0.20,
+        rosin_noise: float = 0.025,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "stribeck_friction",
+                "port": self.port(pos, neg),
+                "v_bow": float(v_bow),
+                "f_normal": float(f_normal),
+                "v_scale": float(v_scale),
+                "mu_static": float(mu_static),
+                "mu_dyn": float(mu_dyn),
+                "rosin_noise": float(rosin_noise),
+                "seed": int(seed),
+            }
+        )
+
+    def add_magnetic_core(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        l_unsat: float = 0.010,
+        mu_ratio: float = 6.5,
+        phi_sat: float = 0.014,
+        k_pin: float = 0.35,
+        c_rev: float = 0.25,
+        g_loss: float = 0.40,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "magnetic_core",
+                "port": self.port(pos, neg),
+                "l_unsat": float(l_unsat),
+                "mu_ratio": float(mu_ratio),
+                "phi_sat": float(phi_sat),
+                "k_pin": float(k_pin),
+                "c_rev": float(c_rev),
+                "g_loss": float(g_loss),
+                "seed": int(seed),
+            }
+        )
+
+    def add_triode(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        g_plate: float = 1.4,
+        v_sat: float = 0.55,
+        asym: float = 0.30,
+        v_grid_knee: float = 0.30,
+        g_grid: float = 0.50,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "triode_valve",
+                "port": self.port(pos, neg),
+                "g_plate": float(g_plate),
+                "v_sat": float(v_sat),
+                "asym": float(asym),
+                "v_grid_knee": float(v_grid_knee),
+                "g_grid": float(g_grid),
+                "seed": int(seed),
+            }
+        )
+
+    def add_opto_cell(
+        self,
+        pos: int,
+        *,
+        neg: int = 0,
+        g_dark: float = 0.05,
+        g_max: float = 14.0,
+        v_thresh: float = 0.08,
+        gamma: float = 1.45,
+        tau_attack: float = 0.010,
+        tau_fast: float = 0.060,
+        tau_slow: float = 0.800,
+        slow_mix: float = 0.40,
+        sidechain_drive: float = -1.0,
+        seed: int = 1,
+    ) -> int:
+        return self.add_port_law(
+            {
+                "kind": "opto_cell",
+                "port": self.port(pos, neg),
+                "g_dark": float(g_dark),
+                "g_max": float(g_max),
+                "v_thresh": float(v_thresh),
+                "gamma": float(gamma),
+                "tau_attack": float(tau_attack),
+                "tau_fast": float(tau_fast),
+                "tau_slow": float(tau_slow),
+                "slow_mix": float(slow_mix),
+                "sidechain_drive": float(sidechain_drive),
+                "seed": int(seed),
+            }
+        )
+
+    def add_gyrator(self, a_pos: int, b_pos: int, g: float, *, a_neg: int = 0, b_neg: int = 0) -> int:
+        idx = len(self.junctions)
+        self.junctions.append(
+            {"kind": "gyrator", "a": self.port(a_pos, a_neg), "b": self.port(b_pos, b_neg), "g": float(g)}
+        )
+        return idx
+
+    def add_transformer(self, a_pos: int, b_pos: int, ratio: float, *, a_neg: int = 0, b_neg: int = 0) -> int:
+        idx = len(self.junctions)
+        self.junctions.append(
+            {
+                "kind": "transformer",
+                "a": self.port(a_pos, a_neg),
+                "b": self.port(b_pos, b_neg),
+                "ratio": float(ratio),
+            }
+        )
+        return idx
+
+    def add_orthogonal_scatter(self, endpoints: Sequence[tuple[int, bool]]) -> int:
+        idx = len(self.junctions)
+        self.junctions.append(
+            {"kind": "orthogonal_scatter", "endpoints": [[int(w), bool(r)] for w, r in endpoints]}
+        )
+        return idx
+
+    def tap_modal_stereo(self, modal_id: int, gain_l: float = 1.0, gain_r: float = 1.0) -> None:
+        self.outputs.append(
+            {"kind": "modal_stereo", "modal_id": int(modal_id), "gain_l": float(gain_l), "gain_r": float(gain_r)}
+        )
+
+    def tap_node(self, node: int, gain_l: float = 1.0, gain_r: float = 1.0) -> None:
+        self.outputs.append(
+            {"kind": "node_effort", "node": int(node), "gain_l": float(gain_l), "gain_r": float(gain_r)}
+        )
+
+    def tap_waveline(
+        self, waveline_id: int, *, is_right: bool = False, gain_l: float = 1.0, gain_r: float = 1.0
+    ) -> None:
+        self.outputs.append(
+            {
+                "kind": "wave_line_out",
+                "waveline_id": int(waveline_id),
+                "is_right": bool(is_right),
+                "gain_l": float(gain_l),
+                "gain_r": float(gain_r),
+            }
+        )
+
+    def strike(
+        self,
+        time_sec: float,
+        storage_id: int,
+        velocity: float,
+        *,
+        contact_id: int | None = None,
+        reset_disp: float | None = None,
+    ) -> None:
+        ev: dict[str, Any] = {
+            "op": "strike",
+            "time_sec": float(time_sec),
+            "storage_id": int(storage_id),
+            "velocity": float(velocity),
+        }
+        if contact_id is not None:
+            ev["contact_id"] = int(contact_id)
+        if reset_disp is not None:
+            ev["reset_disp"] = float(reset_disp)
+        self.events.append(ev)
+
+    def automate(self, target: dict[str, Any], points: Sequence[tuple[float, float]]) -> None:
+        self.curves.append(
+            {"target": dict(target), "points": [[float(t), float(v)] for t, v in points]}
+        )
+
+    def to_spec(self) -> dict[str, Any]:
+        return {
+            "num_nodes": self._num_nodes,
+            "oversample": self.oversample,
+            "storages": self.storages,
+            "wavelines": self.wavelines,
+            "modals": self.modals,
+            "port_laws": self.port_laws,
+            "junctions": self.junctions,
+            "outputs": self.outputs,
+            "events": self.events,
+            "curves": self.curves,
+            "output_gain": self.output_gain,
+            "soft_clip": self.soft_clip,
+        }
+
+
+def minimum_jerk_points(
+    t_start: float,
+    t_end: float,
+    v_start: float,
+    v_end: float,
+    *,
+    steps: int = 16,
+) -> list[tuple[float, float]]:
+    """Flash & Hogan (1985) C^2 minimum-jerk trajectory points for biomechanical phrasing."""
+    n = max(2, int(steps))
+    t0, t1 = float(t_start), float(t_end)
+    v0, v1 = float(v_start), float(v_end)
+    pts: list[tuple[float, float]] = []
+    for i in range(n + 1):
+        tau = i / n
+        s = (tau**3) * (10.0 + tau * (-15.0 + 6.0 * tau))
+        pts.append((t0 + (t1 - t0) * tau, v0 + (v1 - v0) * s))
+    return pts
+

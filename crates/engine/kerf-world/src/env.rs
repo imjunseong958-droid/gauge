@@ -1089,7 +1089,12 @@ impl SimEnv {
 
         from_world::init_multiphysics_world(self)?;
 
-        if !self.spec.sensors.is_empty() || self.spec.record_foley {
+        if !self.spec.sensors.is_empty()
+            || self.spec.record_foley
+            || !self.spec.annotations.is_empty()
+            || !self.props.is_empty()
+            || self.multiphysics.is_some()
+        {
             let mut rig = crate::sensors_foley::MultimodalSensorRig::new(
                 self.spec.sensors.clone(),
                 seed.wrapping_add(0x517c_c1b7_2722_0a95),
@@ -1724,6 +1729,19 @@ impl SimEnv {
                 dirty: false,
                 ref_hash: None,
             });
+        }
+        for (ei, extra) in self.extra_articulations.iter().enumerate() {
+            for (li, twist) in extra.domain.link_twists().iter().enumerate() {
+                visible_entities.push(VisibleEntity {
+                    inst_id: 200 + (ei as u32) * 64 + li as u32,
+                    velocity: PosteriorTwist {
+                        angular: twist.omega,
+                        linear: twist.v,
+                    },
+                    dirty: false,
+                    ref_hash: None,
+                });
+            }
         }
         for (pi, body) in self.props.iter().enumerate() {
             let eid = self.prop_ids.get(pi).copied().unwrap_or(1000 + pi as u32);

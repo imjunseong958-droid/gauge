@@ -1,12 +1,11 @@
 """`kpy` — Kerf Python authoring SDK for Industrial Kerf.
 
-Author unified 4D worlds (`World`, `Collider`, `MpmMaterial`, `ClockStrata`), timelines
-(`Project`, `Sequence`), procedural PBR `.glb` 3D scenes (`Scene3D`), Houdini-style SOP/VDB
-geometry (`Geo`), closed-loop Physical AI environments (`KerfEnv`, `KerfVecEnv`), E-Graph-fused
-programmable kernels & transitions (`Kernel`, `Transition`), procedural SFX (`kpy.sfx`),
-pure-code physical-modeling music (`kpy.music`), and native Rust vision/camera solvers
-(`kpy.solve`) in standard Python, compiling deterministically into canonical `.kerf` IR
-executed by Kerf's native Rust/WGPU engine.
+Author unified 4D worlds (`World`, `Collider`, `MpmMaterial`, `ClockStrata`, `AtomicGraph`),
+timelines (`Project`, `Sequence`), procedural PBR `.glb` 3D scenes (`Scene3D`), Houdini-style
+SOP/VDB geometry (`Geo`), closed-loop Physical AI environments (`KerfEnv`, `KerfVecEnv`),
+E-Graph-fused programmable kernels & transitions (`Kernel`, `Transition`), and native Rust
+vision/camera solvers (`kpy.solve`) in standard Python, compiling deterministically into
+canonical `.kerf` IR executed by Kerf's native Rust/WGPU engine.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_LAZY_SUBMODULES = frozenset({"env", "music", "sfx", "solve"})
+_LAZY_SUBMODULES = frozenset({"env", "solve"})
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # contract
@@ -23,14 +22,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "KerfError": (".contract", "KerfError"),
     "__version__": (".contract", "__version__"),
     "engine_contract": (".contract", "engine_contract"),
-    # sfx (always-on procedural timeline SFX)
-    "SfxDownlifter": (".sfx", "SfxDownlifter"),
-    "SfxFire": (".sfx", "SfxFire"),
-    "SfxImpact": (".sfx", "SfxImpact"),
-    "SfxRiser": (".sfx", "SfxRiser"),
-    "SfxWhoosh": (".sfx", "SfxWhoosh"),
-    "SfxWind": (".sfx", "SfxWind"),
-    "render_sfx": (".sfx", "render_sfx"),
     # env (pure runtime closed-loop Physical AI environments instantiated via World.to_env / to_vec_env)
     "DomainRandomization": (".env", "DomainRandomization"),
     "KerfEnv": (".env", "KerfEnv"),
@@ -86,7 +77,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "extract_foreground_mask": (".vision", "extract_foreground_mask"),
     "extract_instance_crop": (".vision", "extract_instance_crop"),
     "show_image": (".vision", "show_image"),
-    # world (Layer-1 canonical 4D World + Exterior-GENERIC PhysicsSystem)
+    # world (Layer-1 canonical 4D World + Exterior-GENERIC PhysicsSystem & 5-Atom graphs)
+    "AtomicGraph": (".world", "AtomicGraph"),
     "SE3": (".world", "SE3"),
     "CameraKey": (".world", "CameraKey"),
     "ClockStrata": (".world", "ClockStrata"),
@@ -106,11 +98,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "WorldCamera": (".world", "WorldCamera"),
     "WorldLight": (".world", "WorldLight"),
     "WorldObject": (".world", "WorldObject"),
+    "minimum_jerk_points": (".world", "minimum_jerk_points"),
 }
 
 __all__ = [
     "__version__",
     "engine_contract",
+    "AtomicGraph",
     "AudioKernel",
     "BLEND_MODES",
     "CameraKey",
@@ -147,12 +141,6 @@ __all__ = [
     "Project",
     "ProjectedTextures",
     "SE3",
-    "SfxDownlifter",
-    "SfxFire",
-    "SfxImpact",
-    "SfxRiser",
-    "SfxWhoosh",
-    "SfxWind",
     "SimReport",
     "STDLIB_ALL",
     "STDLIB_EFFECTS",
@@ -176,13 +164,11 @@ __all__ = [
     "extract_instance_crop",
     "gltf_to_world",
     "look",
-    "music",
+    "minimum_jerk_points",
     "project_mesh_textures",
     "read_glb",
     "read_project",
-    "render_sfx",
     "render_vdtm_view",
-    "sfx",
     "show_image",
     "solve",
     "tex_checker",

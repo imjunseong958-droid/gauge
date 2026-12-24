@@ -872,15 +872,16 @@ fn write_material(out: &mut String, root_ident: &str, mat: &UsdMaterial, depth: 
 }
 
 fn write_mesh(out: &mut String, mesh: &UsdMesh, depth: usize) {
+    write_mesh_bound(out, mesh, None, depth);
+}
+
+fn write_mesh_bound(out: &mut String, mesh: &UsdMesh, skel_path: Option<&str>, depth: usize) {
     let name = sanitize_ident(&mesh.name);
     let geo = &mesh.geo;
-
-    // Collect polygon primitives (preserving exact quad/n-gon topology) and their mapping from
-    // GeoTable primitive index -> emitted USD face index.
     let mut face_counts: Vec<usize> = Vec::new();
     let mut face_indices: Vec<u32> = Vec::new();
-    let mut poly_prims: Vec<usize> = Vec::new();
     let mut poly_vertex_slots: Vec<usize> = Vec::new();
+    let mut poly_prims: Vec<usize> = Vec::new();
     let mut prim_to_face: Vec<Option<usize>> = vec![None; geo.prim_count()];
 
     for prim_idx in 0..geo.prim_count() {
@@ -902,18 +903,34 @@ fn write_mesh(out: &mut String, mesh: &UsdMesh, depth: usize) {
         }
     }
 
+    let schemas: &[&str] = match (mesh.material_binding.is_some(), skel_path.is_some()) {
+        (true, true) => &["\"MaterialBindingAPI\"", "\"SkelBindingAPI\""],
+        (true, false) => &["\"MaterialBindingAPI\""],
+        (false, true) => &["\"SkelBindingAPI\""],
+        (false, false) => &[],
+    };
     write_indent(out, depth);
-    if mesh.material_binding.is_some() {
-        let _ = writeln!(out, "def Mesh \"{name}\" (");
-        write_indent(out, depth + 1);
-        out.push_str("prepend apiSchemas = [\"MaterialBindingAPI\"]\n");
-        write_indent(out, depth);
-        out.push_str(")\n");
+    if !schemas.is_empty() {
+        let ind = "    ".repeat(depth + 1);
+        let ind0 = "    ".repeat(depth);
+        let _ = write!(
+            out,
+            "def Mesh \"{name}\" (\n{ind}prepend apiSchemas = [{}]\n{ind0})\n{ind0}{{\n",
+            schemas.join(", ")
+        );
     } else {
-        let _ = writeln!(out, "def Mesh \"{name}\"");
+        let _ = write!(out, "def Mesh \"{name}\"\n{}{{\n", "    ".repeat(depth));
     }
-    write_indent(out, depth);
-    out.push_str("{\n");
+    if let Some(sp) = skel_path {
+        let i1 = "    ".repeat(depth + 1);
+        let i2 = "    ".repeat(depth + 2);
+        let _ = write!(
+            out,
+            "{i1}rel skel:skeleton = <{sp}>\n\
+             {i1}int[] primvars:skel:jointIndices = [0] (\n{i2}elementSize = 1\n{i2}interpolation = \"constant\"\n{i1})\n\
+             {i1}float[] primvars:skel:jointWeights = [1] (\n{i2}elementSize = 1\n{i2}interpolation = \"constant\"\n{i1})\n"
+        );
+    }
 
     if let Some((lo, hi)) = geo.bounds() {
         write_indent(out, depth + 1);
@@ -1470,11 +1487,10 @@ fn write_skel_root(out: &mut String, root: &UsdSkelRoot, parent_path: &str, dept
         out.push_str("}\n");
     }
 
-    // Bound child meshes (referencing `skel_path` via detail metadata if needed)
-    let _ = &skel_path;
+    // Bound child meshes referencing `skel_path` via `SkelBindingAPI`.
     for mesh in &root.meshes {
         out.push('\n');
-        write_mesh(out, mesh, depth + 1);
+        write_mesh_bound(out, mesh, Some(&skel_path), depth + 1);
     }
 
     write_indent(out, depth);
